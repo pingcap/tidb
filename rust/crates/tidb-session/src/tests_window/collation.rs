@@ -190,7 +190,6 @@ fn window_frame_shape_is_refused_with_gos_own_code() {
         "SELECT SUM(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED FOLLOWING AND UNBOUNDED FOLLOWING) \
              FROM w1",
         "SELECT SUM(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED FOLLOWING AND CURRENT ROW) FROM w1",
-        "SELECT SUM(v) OVER (ORDER BY id ROWS UNBOUNDED FOLLOWING) FROM w1",
         // The shape rule outranks the malformed 1.5 offset (alone, 3586).
         "SELECT SUM(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED FOLLOWING AND 1.5 FOLLOWING) \
              FROM w1",

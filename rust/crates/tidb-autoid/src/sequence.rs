@@ -207,6 +207,10 @@ pub trait SequenceCounter: std::fmt::Debug + Send + Sync {
     /// Go `AlterSequence` with `RESTART`: the stored counter goes one integer
     /// outside `with`, so the next congruence seek returns `with` itself.
     fn restart(&self, info: &SequenceInfo, with: i64);
+
+    /// Go `allocator.NextGlobalAutoID` of a sequence allocator: one past the
+    /// stored counter.
+    fn next_global_auto_id(&self) -> Result<i64, SequenceError>;
 }
 
 /// The process-local counter: Go's behaviour when the "meta store" is this
@@ -223,6 +227,10 @@ impl LocalSequenceCounter {
 }
 
 impl SequenceCounter for LocalSequenceCounter {
+    fn next_global_auto_id(&self) -> Result<i64, SequenceError> {
+        Ok(self.0.lock().expect("sequence store state").stored.wrapping_add(1))
+    }
+
     fn alloc_seq_cache(&self, info: &SequenceInfo) -> Result<(i64, i64, i64), SequenceError> {
         let size = if info.cache { info.cache_value } else { 1 };
         let mut store = self.0.lock().expect("sequence store state");

@@ -222,7 +222,7 @@ fn arg_charset_collation(expr: &Expression) -> (tidb_charset::CharsetName, tidb_
 fn display_name(func_name: &str) -> &str {
     match func_name {
         "eq" => "=",
-        "ne" => "<>",
+        "ne" => "!=",
         "lt" => "<",
         "le" => "<=",
         "gt" => ">",

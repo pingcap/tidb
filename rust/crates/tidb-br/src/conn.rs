@@ -83,7 +83,7 @@ pub fn get_all_tikv_stores(
     let stores = pd_client.get_all_stores(ctx, true)?;
     let mut out = Vec::with_capacity(stores.len());
     for store in stores {
-        let tiflash = version::is_tiflash(&store);
+        let tiflash = tidb_util_engine::is_tiflash(&store);
         if tiflash {
             match behavior {
                 StoreBehavior::SkipTiFlash => continue,
@@ -228,7 +228,7 @@ pub fn new_http_client(security: &tidb_pd_client::ClusterSecurity) -> Result<tid
     let mut builder = tidb_go_http::ClientBuilder::new();
     if security.is_tls_enabled() {
         let ca = std::fs::read(security.ca_path()).map_err(|e| errors::errorf(e.to_string()))?;
-        let identity = if security.cert_path().is_empty() {
+        let identity = if security.cert_path().is_empty() || security.key_path().is_empty() {
             None
         } else {
             Some((

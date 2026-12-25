@@ -27,7 +27,8 @@ mod tso_service_discovery;
 
 pub use self::client::PdRpcClient;
 pub use self::client::{get_store_liveness_timeout, set_store_liveness_timeout};
-pub use self::client::{PdClient, ReplicaRouting};
+pub use self::client::{LeaderUpdate, PdClient, ReplicaRouting};
+pub(crate) use self::cluster::grpc_error_text;
 pub use self::cluster::Cluster;
 pub use self::cluster::Connection;
 pub use self::codec::{CodecPdClient, PdRegionCodec};

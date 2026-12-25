@@ -350,19 +350,8 @@ fn create_mgr_client_for_starter(
         ));
     }
     // Go `clusterSecurity.ToTLSConfig()`, read before the parameters.
-    let tls = cluster_tls_client_builder(&cluster_security())?;
+    let tls = cluster_tls_client_builder(&tidb_store_driver_txn::cluster_http::global_cluster_security())?;
     Ok(Some(tidb_tidbmanager::new_client(&manager_addr, tls, &params.pod_name, &params.pod_ip, &params.pod_namespace)))
-}
-
-/// Go `cfg.Security.ClusterSecurity()`.
-fn cluster_security() -> tidb_pd_client::ClusterSecurity {
-    let security = tidb_config::config_tree::config::get_global_config().security.clone();
-    tidb_pd_client::ClusterSecurity::new(
-        security.cluster_ssl_ca,
-        security.cluster_ssl_cert,
-        security.cluster_ssl_key,
-        security.cluster_verify_cn,
-    )
 }
 
 /// Go `Security.ToTLSConfig` for the manager's HTTP client: `None` without a
@@ -426,7 +415,7 @@ fn listen_standby(controller: Arc<LoadKeyspaceController>) -> Box<dyn FnOnce() +
         }
     };
     // Go: `tls.NewListener(l, tlsConfig)` under the cluster security.
-    let tls = match crate::status_transport::server_tls_config(&cluster_security()) {
+    let tls = match crate::status_transport::server_tls_config(&tidb_store_driver_txn::cluster_http::global_cluster_security()) {
         Ok(tls) => tls,
         Err(error) => {
             tidb_logutil::bg_logger()
@@ -588,7 +577,7 @@ pub(crate) fn init_external_workload_manager(
     // Go `dialClient`: the cluster TLS configuration when the cluster CA is
     // set ("build external workload TLS config" under "init external
     // workload client").
-    let tls_config = match cluster_security().client_tls_config() {
+    let tls_config = match tidb_store_driver_txn::cluster_http::global_cluster_security().client_tls_config() {
         Ok(tls_config) => tls_config,
         Err(error) => {
             tidb_logutil::bg_logger().warn(

@@ -15,19 +15,13 @@
 //! Go `pkg/executor/statement_ru_result.go`: the statement-RU calculator,
 //! its scan evidence and finalized snapshot, and their publication.
 
-use tidb_resourcegroup_ruv2::{StmtResult, StmtUnits, StmtWeights};
+use tidb_resourcegroup_ruv2::{StatementRu, StmtResult, StmtUnits};
 
 use crate::statement_ru_reporting::{
     publish_statement_ru_failure_safely, publish_statement_ru_full_metrics, statement_ru_failed,
     StatementRuComputeUnits, StatementRuEngineResult, StatementRuFailureReason, StatementRuFullReport,
-    StatementRuOperatorState, STATEMENT_RU_ENGINE_COUNT, STATEMENT_RU_TIFLASH_MULTIPLIER,
+    StatementRuOperatorState, STATEMENT_RU_ENGINE_COUNT,
 };
-
-/// Go `currentStatementRUWeights`: the loaded config's statement weights
-/// (RU v3 shares the `ru-v2` section; not dynamically reloadable).
-pub(crate) fn current_statement_ru_weights() -> StmtWeights {
-    tidb_config::config_tree::config::get_global_config().ru_v2.stmt_weights
-}
 
 /// Go `statementRUCalibrationState`. The current producers cannot prove
 /// that all successful or canceled remote work contributed execution
@@ -181,21 +175,17 @@ pub(crate) fn classify_statement_ru_scan_evidence(
 impl StatementRuCalculator {
     /// Go `statementRUCalculator.finalize`.
     pub(crate) fn finalize(mut self) -> (StatementRuFinalizedSnapshot, bool) {
-        let weights = current_statement_ru_weights();
-        let Some(mut result) = tidb_resourcegroup_ruv2::calculate(self.units, weights) else {
+        let formula = crate::statement_ru_calculator::statement_ru_formula_calculator();
+        let calculated = formula
+            .as_ref()
+            .filter(|_| self.units.valid())
+            .and_then(|formula| formula.calculate(&self.engine_units()).ok())
+            .filter(|ru| [ru.total, ru.tidb, ru.tikv, ru.tiflash].iter().all(|ru| *ru >= 0.0 && ru.is_finite()));
+        let Some(StatementRu { tidb, tikv, tiflash, total }) = calculated else {
             return (statement_ru_failed(StatementRuOperatorState::Invalid), false);
         };
-        let mut engine_ru = self.engine_result(&weights);
-        // TotalRU already includes the original TiFlash RU: add only the
-        // extra (multiplier - 1) copies.
-        result.total_ru += engine_ru.tiflash * (STATEMENT_RU_TIFLASH_MULTIPLIER - 1.0);
-        // Keep the per-engine value consistent with the adjusted total.
-        engine_ru.tiflash *= STATEMENT_RU_TIFLASH_MULTIPLIER;
-        for ru in [result.total_ru, engine_ru.tidb, engine_ru.tikv, engine_ru.tiflash] {
-            if ru < 0.0 || !ru.is_finite() {
-                return (statement_ru_failed(StatementRuOperatorState::Invalid), false);
-            }
-        }
+        let result = StmtResult { total_ru: total };
+        let engine_ru = StatementRuEngineResult { tidb, tikv, tiflash };
         let report = self.report.take().map(|report| report.freeze(&self.units));
         (
             StatementRuFinalizedSnapshot {
@@ -289,4 +279,4 @@ fn publish_statement_ru_calibration_safely(connection_id: u64, snapshot: Stateme
 
 #[cfg(test)]
 #[path = "statement_ru_result_test.rs"]
-mod tests;
+pub(crate) mod tests;

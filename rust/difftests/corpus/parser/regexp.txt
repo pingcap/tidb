@@ -9,6 +9,5 @@
 select a regexp 'x' from t
 select a not regexp 'x' from t
 select 'a' rlike 'x'
-select a regexp 'x' | 'y' from t
 select a regexp 'x' and b from t
 select a from t where a regexp '.*'

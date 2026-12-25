@@ -14,6 +14,7 @@
 
 //! `partidx`'s tests over the planner's `DataSource`.
 
+use tidb_ranger::points::StatementRangerEvaluator;
 use tidb_datatype::{FieldType, FieldTypeCode};
 use tidb_expr::constant::Constant;
 use tidb_expr::column_resolver::NoResolver;
@@ -58,7 +59,7 @@ fn not_is_null(column: Expression) -> Expression {
 fn exact_match_is_a_multiset_and_empty_constraints_always_match() {
     let a = compare("gt", integer_column(1), integer(0));
     let b = compare("lt", integer_column(1), integer(10));
-    assert!(check_constraints(true, &[], &[]));
+    assert!(check_constraints(&StatementRangerEvaluator(&tidb_exprctx::NoColumns), true, &[], &[]));
     assert!(exact_match(&[a.clone(), b.clone()], &[b, a]));
     let duplicate = compare("eq", integer_column(1), integer(1));
     assert!(!exact_match(
@@ -73,19 +74,22 @@ fn comparison_and_not_null_implication_match_ranger_ranges() {
     let wider = compare("gt", column.clone(), integer(1));
     let narrower = compare("gt", column.clone(), integer(5));
     assert!(check_constraints(
+        &StatementRangerEvaluator(&tidb_exprctx::NoColumns),
         true,
         std::slice::from_ref(&wider),
         std::slice::from_ref(&narrower)
     ));
-    assert!(!check_constraints(true, &[narrower], &[wider]));
+    assert!(!check_constraints(&StatementRangerEvaluator(&tidb_exprctx::NoColumns), true, &[narrower], &[wider]));
 
     let pre = not_is_null(column.clone());
     assert!(check_constraints(
+        &StatementRangerEvaluator(&tidb_exprctx::NoColumns),
         true,
         std::slice::from_ref(&pre),
         &[compare("ge", column.clone(), integer(0))]
     ));
     assert!(!check_constraints(
+        &StatementRangerEvaluator(&tidb_exprctx::NoColumns),
         true,
         &[pre],
         &[call("isnull", vec![column])]
@@ -96,11 +100,13 @@ fn comparison_and_not_null_implication_match_ranger_ranges() {
 fn unsupported_predicates_only_match_exactly() {
     let pre = call("sin", vec![integer_column(1)]);
     assert!(check_constraints(
+        &StatementRangerEvaluator(&tidb_exprctx::NoColumns),
         true,
         std::slice::from_ref(&pre),
         std::slice::from_ref(&pre)
     ));
     assert!(!check_constraints(
+        &StatementRangerEvaluator(&tidb_exprctx::NoColumns),
         true,
         &[pre],
         &[compare("gt", integer_column(1), integer(0))]
@@ -130,6 +136,17 @@ fn plan_cache_not_null_proof_has_the_source_and_or_shape() {
             vec![target_gt.clone(), compare("lt", integer(0), target.clone())]
         )]
     ));
+    // `NOT (col IS NULL)` rejects a null inside the OR, that of another column
+    // does not.
+    for (column, met) in [(&target, true), (&other, false)] {
+        assert_eq!(
+            always_meet_constraints(
+                std::slice::from_ref(&pre),
+                &[call("or", vec![not_is_null(column.clone()), target_gt.clone()])]
+            ),
+            met
+        );
+    }
     assert!(!always_meet_constraints(
         std::slice::from_ref(&pre),
         &[compare("nulleq", target.clone(), integer(0))]
@@ -180,7 +197,7 @@ fn datasource_prunes_partial_paths_and_marks_the_ordinary_cached_plan() {
         tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()).into(),
     ];
     source.pushed_down_conds = vec![compare("lt", integer_column(1), integer(0))].into();
-    source.check_partial_indexes(&NoResolver, false, true);
+    source.check_partial_indexes(&NoResolver, &StatementRangerEvaluator(&tidb_exprctx::NoColumns), false, true);
     assert_eq!(
         source.all_possible_access_paths,
         vec![
@@ -194,7 +211,7 @@ fn datasource_prunes_partial_paths_and_marks_the_ordinary_cached_plan() {
         .insert(1, tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into());
     source.pushed_down_conds = vec![compare("gt", integer_column(1), integer(5))].into();
     source.path_by_index_id_mut(10).unwrap().forced = true;
-    source.check_partial_indexes(&NoResolver, true, true);
+    source.check_partial_indexes(&NoResolver, &StatementRangerEvaluator(&tidb_exprctx::NoColumns), true, true);
     assert_eq!(
         source.all_possible_access_paths,
         vec![tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into()]

@@ -73,6 +73,44 @@ pub fn low_resolution_tso_update_interval(interval: Duration) -> Result<(), VarE
     set.map_or(Ok(()), |set| set(interval))
 }
 
+/// Go's `EnableDDL` / `DisableDDL` and `EnableStatsOwner` /
+/// `DisableStatsOwner` function pairs as one: turns the ownership on or off.
+pub type OwnerSwitch = Arc<dyn Fn(bool) -> Result<(), VarError> + Send + Sync>;
+
+static SWITCH_DDL: RwLock<Option<OwnerSwitch>> = RwLock::new(None);
+static SWITCH_STATS: RwLock<Option<OwnerSwitch>> = RwLock::new(None);
+
+/// Go `variable.EnableDDL = d.EnableDDL` and `variable.DisableDDL = d.DisableDDL`.
+pub fn set_ddl_switch(switch: OwnerSwitch) {
+    *SWITCH_DDL.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(switch);
+}
+
+/// Go `variable.EnableStatsOwner = do.enableStatsOwner` and
+/// `variable.DisableStatsOwner = do.disableStatsOwner`.
+pub fn set_stats_owner_switch(switch: OwnerSwitch) {
+    *SWITCH_STATS.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(switch);
+}
+
+/// Go `switchDDL`: turns DDL on or off in this instance.
+///
+/// # Errors
+///
+/// The DDL's refusal.
+pub fn switch_ddl(on: bool) -> Result<(), VarError> {
+    let switch = SWITCH_DDL.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    switch.map_or(Ok(()), |switch| switch(on))
+}
+
+/// Go `switchStats`: turns the statistics owner on or off in this instance.
+///
+/// # Errors
+///
+/// The domain's refusal.
+pub fn switch_stats(on: bool) -> Result<(), VarError> {
+    let switch = SWITCH_STATS.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    switch.map_or(Ok(()), |switch| switch(on))
+}
+
 static EXTERNAL_TIMESTAMP: RwLock<Option<Arc<dyn crate::vars::ExternalTimestampProvider>>> = RwLock::new(None);
 
 /// Go `variable.SetExternalTimestamp = do.setExternalTimestamp` and

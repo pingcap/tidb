@@ -39,7 +39,7 @@ pub fn validate(
                 &tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[
                     (format!(
                 "auto_random option must be defined on `bigint` column, but not on `{}` column",
-                fields[offset].compact_str(true)
+                tidb_datatype::type_str(fields[offset].code())
             ))
                     .to_string()
                     .into(),

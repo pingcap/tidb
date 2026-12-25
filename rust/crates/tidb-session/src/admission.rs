@@ -53,7 +53,7 @@ fn sem_stmt_kind(stmt: &Stmt) -> tidb_sem_v2::StmtKind {
                     from_select: false,
                     path: path.clone(),
                 },
-                tidb_ast::ImportSource::Select { .. } => StmtKind::ImportInto {
+                tidb_ast::ImportSource::Select(_) => StmtKind::ImportInto {
                     from_select: true,
                     path: String::new(),
                 },
@@ -211,7 +211,7 @@ impl Session {
         if matches!(stmt, Stmt::Dml(dml) if matches!(dml.as_ref(), tidb_ast::DmlStmt::Batch(_))) {
             return Ok(());
         }
-        if self.staleness_requires_read_only() {
+        if self.staleness_requires_read_only() && !self.running_as_of {
             // Go master: COMPARE reads its snapshots on its own; only its
             // OUTPUT table is a write.
             if let Stmt::Admin(admin) = stmt {

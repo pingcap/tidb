@@ -15,7 +15,7 @@
 //! The Go runtime and standard-library semantics the port reproduces exactly
 //! wherever TiDB's Go code relies on them: shared slices and their growth
 //! (`go_runtime`), Go strings as byte sequences (`go_string`) and `strconv`'s
-//! number formatting (`go_strconv`).
+//! number formatting (`tidb-go-strconv`).
 
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
@@ -23,6 +23,8 @@ use tidb_jemalloc as _;
 
 pub mod go_bytes;
 pub mod go_crc64;
+pub mod go_duration;
+pub mod go_filepath;
 pub mod go_heap;
 pub mod go_hex;
 pub mod go_pdqsort;
@@ -55,10 +57,10 @@ pub mod recovered;
 pub mod thread;
 pub mod time;
 pub mod go_runtime;
-pub mod go_strconv;
+pub mod go_syscall;
 pub mod go_unicode;
 mod go_string;
 #[cfg(test)]
 mod bench_vs_go;
 
-pub use go_string::{append_go_json_string, decode_go_utf8_lossy, go_chars, GoChars, GoString, GoStringSource};
+pub use go_string::{append_go_json_string, decode_go_utf8_lossy, go_chars, go_json_literal, go_utf8_text, GoChars, GoString, GoStringSource};

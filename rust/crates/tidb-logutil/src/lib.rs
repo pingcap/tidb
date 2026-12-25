@@ -49,7 +49,6 @@ pub use tenant::{current_tenant, enter_tenant, TenantGuard};
 
 use std::collections::HashMap;
 use std::io;
-use std::path::Path;
 use std::sync::Arc;
 use tidb_goruntime::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -58,7 +57,7 @@ use chrono::{DateTime, FixedOffset};
 use tidb_log::{Entry, Field, Level, LoggerOptions, WriteSyncer};
 
 use tidb_hack::go_to_lower;
-use file_sink::{RotatingFile, SharedSink, Sink};
+use file_sink::{SharedSink, Sink};
 
 /// Default size of log files in MB (Go `DefaultLogMaxSize`).
 pub const DEFAULT_LOG_MAX_SIZE: i64 = 300;
@@ -327,25 +326,12 @@ fn sink_syncer(sink: &SharedSink) -> Arc<dyn WriteSyncer> {
     Arc::new(SinkSyncer(Arc::clone(sink)))
 }
 
-// `pingcap/log.initFileLog`: the file checks run before the compression
-// setting is validated.
+// `pingcap/log.InitLogger`'s sink.
 fn build_sink(file: &FileLogConfig) -> Result<SharedSink, String> {
     if file.filename.is_empty() {
         return Ok(Arc::new(Mutex::new(Sink::Stdout)));
     }
-    let mut rf = RotatingFile::open_with_max_days(
-        Path::new(&file.filename),
-        file.max_size,
-        file.max_backups,
-        file.max_days,
-        false,
-    )
-    .map_err(|e| e.to_string())?;
-    rf.compress = match file.compression.as_str() {
-        "" => false,
-        "gzip" => true,
-        other => return Err(format!("can't set compression to `{other}`")),
-    };
+    let rf = tidb_log::init_file_log(file).map_err(|error| error.to_string())?;
     Ok(Arc::new(Mutex::new(Sink::File(rf))))
 }
 
@@ -1184,54 +1170,6 @@ mod tests {
         let _ = std::fs::remove_file(&filename);
     }
 
-    /// Source: `pingcap/log.initFileLog` forwards `FileLogConfig.MaxDays` to
-    /// lumberjack's age-based cleanup. An invalid lookalike filename must not
-    /// be treated as a lumberjack backup.
-    #[test]
-    fn max_days_prunes_only_expired_lumberjack_backups() {
-        let _g = guard();
-        let dir = std::env::temp_dir().join(format!(
-            "tidb_logutil_max_days_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let filename = dir.join("max_days.log");
-        let expired = dir.join("max_days-2000-01-01T00-00-00.000.log");
-        let lookalike = dir.join("max_days-not-a-timestamp.log");
-        let directory = dir.join("max_days-2000-01-01T00-00-00.001.log");
-        std::fs::write(&filename, b"seed").unwrap();
-        std::fs::write(&expired, b"expired").unwrap();
-        std::fs::write(&lookalike, b"keep").unwrap();
-        std::fs::create_dir(&directory).unwrap();
-
-        let conf = new_log_config(
-            "info",
-            DEFAULT_LOG_FORMAT,
-            "",
-            "",
-            FileLogConfig {
-                filename: filename.to_string_lossy().to_string(),
-                max_size: 1,
-                max_days: 1,
-                ..Default::default()
-            },
-            false,
-        );
-        init_logger(&conf).unwrap();
-        // lumberjack mills (age-prunes) when the first write opens the
-        // existing file, before any rotation.
-        bg_logger().info("open the existing log", &[]);
-
-        assert!(!expired.exists(), "expired lumberjack backup was retained");
-        assert!(lookalike.exists(), "non-backup lookalike was deleted");
-        assert!(directory.exists(), "backup-looking directory was deleted");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
     // Go TestGlobalLoggerReplace.
     #[test]
     fn global_logger_replace() {
@@ -1628,76 +1566,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// lumberjack's thresholds: opening an existing file rotates when
-    /// `size + len >= max`, an open file rotates when `size + len > max`,
-    /// and a single write longer than `max` is refused without rotating.
-    #[test]
-    fn rotation_thresholds_follow_lumberjack() {
-        let _g = guard();
-        let dir = fresh_dir("threshold");
-        let filename = dir.join("tidb.log");
-        let max = 1024 * 1024;
-        let mut sink =
-            file_sink::RotatingFile::open(&filename, 1, 0, false).expect("rotating file");
-        // Existing file: exactly `max - 4` bytes; a 4-byte write reaches max.
-        std::fs::write(&filename, vec![b'a'; max - 4]).unwrap();
-        sink.write(b"bbbb").unwrap();
-        let backups = || {
-            std::fs::read_dir(&dir)
-                .unwrap()
-                .flatten()
-                .filter(|entry| entry.file_name() != "tidb.log")
-                .count()
-        };
-        assert_eq!(backups(), 1, "size + len >= max rotates on open");
-        assert_eq!(std::fs::read(&filename).unwrap(), b"bbbb");
-
-        // Open file: filling exactly to max does not rotate; one more byte
-        // does.
-        sink.write(&vec![b'c'; max - 4]).unwrap();
-        assert_eq!(backups(), 1);
-        assert_eq!(std::fs::metadata(&filename).unwrap().len(), max as u64);
-        // Backup names carry milliseconds (lumberjack's backupTimeFormat): a
-        // second rotation in the same millisecond reuses the first backup's
-        // name, as lumberjack's own does, so let the clock move on.
-        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(2));
-        sink.write(b"d").unwrap();
-        assert_eq!(backups(), 2, "size + len > max rotates");
-
-        let error = sink.write(&vec![b'e'; max + 1]).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            format!("write length {} exceeds maximum file size {max}", max + 1)
-        );
-        assert_eq!(backups(), 2);
-        assert_eq!(std::fs::read(&filename).unwrap(), b"d");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// `max-backups` keeps the newest backups, counting `x.log` and
-    /// `x.log.gz` as one.
-    #[test]
-    fn max_backups_keeps_newest_backups() {
-        let _g = guard();
-        let dir = fresh_dir("backups");
-        let filename = dir.join("tidb.log");
-        for (name, body) in [
-            ("tidb-2026-01-01T00-00-00.000.log", "oldest"),
-            ("tidb-2026-01-02T00-00-00.000.log", "middle"),
-            ("tidb-2026-01-03T00-00-00.000.log.gz", "newest"),
-        ] {
-            std::fs::write(dir.join(name), body).unwrap();
-        }
-        std::fs::write(&filename, b"seed").unwrap();
-        let mut sink =
-            file_sink::RotatingFile::open(&filename, 1, 2, false).expect("rotating file");
-        sink.write(b"line\n").unwrap();
-        assert!(!dir.join("tidb-2026-01-01T00-00-00.000.log").exists());
-        assert!(dir.join("tidb-2026-01-02T00-00-00.000.log").exists());
-        assert!(dir.join("tidb-2026-01-03T00-00-00.000.log.gz").exists());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
     /// `tracing` events from ported call sites land in the log file as
     /// unified-format entries with their structured fields.
     #[test]
@@ -1801,15 +1669,20 @@ pub fn zap_stack() -> tidb_log::Field {
     )
 }
 
+/// The text a panic was raised with (Go's recovered value printed).
+pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_default()
+}
+
 /// Go `util.Recover(metrics.LabelDomain, funcInfo, nil, false)`'s line for a
 /// domain worker whose panic surfaced when it was joined. The panicking
 /// thread's stack is gone by then, so the entry carries no `stack` field.
 pub fn log_recovered_panic(func_info: &str, payload: &(dyn std::any::Any + Send)) {
-    let recovered = payload
-        .downcast_ref::<&str>()
-        .map(|message| (*message).to_owned())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_default();
+    let recovered = panic_text(payload);
     crate::bg_logger().error(
         "panic in the recoverable goroutine",
         &[

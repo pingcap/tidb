@@ -24,9 +24,6 @@ use std::time::{Duration, Instant};
 use tidb_infoschema_issyncer::catalog_watch::InfoCache;
 use crate::binding_cache::SharedBindingCache;
 
-/// Go pkg/bindinfo.Lease, independent of the schema lease.
-const BINDING_LEASE: Duration = crate::binding_operator::LEASE;
-
 /// Go `NewBindingHandle`'s `sPool`: the domain's internal sessions. Each
 /// operation owns its transaction; no user transaction supplies storage.
 pub trait BindingSessionPool: Send + Sync {
@@ -163,13 +160,17 @@ pub fn start_binding_cache(
     });
     // Go `InitBindingHandle`'s `LoadFromStorageToCache(true, false)`.
     bindings.reload(true)?;
+    let lease = crate::binding_operator::lease();
+    if lease.is_zero() {
+        return Ok((bindings, BindingReloader { stop: None, worker: None }));
+    }
     owner.campaign_owner(&[]).map_err(|error| {
         bindings.close();
         error
     })?;
     let worker = BindingReloader::spawn(
         Arc::clone(&bindings),
-        [BINDING_LEASE, BINDING_LEASE * 100, BINDING_LEASE * 100],
+        [lease, lease * 100, lease * 100],
         || Duration::from_secs(rand::random_range(10_800..=21_600)),
     )?;
     Ok((bindings, worker))

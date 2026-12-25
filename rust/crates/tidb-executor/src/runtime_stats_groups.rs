@@ -161,28 +161,28 @@ impl<F: FnOnce() -> Box<dyn RuntimeStats> + Send + 'static> StatsOnClose for F {
 /// details into the statement's.
 pub(crate) struct PointSnapshotRegistration {
     pub(crate) source: std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>,
-    pub(crate) sink: Option<std::sync::Arc<dyn tidb_distsql::select_response::CopResponseSink>>,
+    pub(crate) dist_sql_stats: Option<std::sync::Arc<tidb_distsql::select_result_stats::DistSqlStats>>,
     pub(crate) stats: std::sync::Arc<tikv_client::SnapshotRuntimeStats>,
 }
 
 /// [`PointSnapshotRegistration`] once its collection is held beside it.
 pub(crate) struct PointSnapshotStatsOnClose {
-    sink: Option<std::sync::Arc<dyn tidb_distsql::select_response::CopResponseSink>>,
+    dist_sql_stats: Option<std::sync::Arc<tidb_distsql::select_result_stats::DistSqlStats>>,
     stats: std::sync::Arc<tikv_client::SnapshotRuntimeStats>,
 }
 
 impl StatsOnClose for PointSnapshotStatsOnClose {
     fn into_stats(self) -> Box<dyn RuntimeStats> {
-        if let Some(sink) = &self.sink {
-            sink.merge_read_pool_task_details(self.stats.read_pool_task_details().as_ref());
+        if let Some(dist_sql_stats) = &self.dist_sql_stats {
+            dist_sql_stats.merge_read_pool_task_details(self.stats.read_pool_task_details().as_ref());
         }
         Box::new(RuntimeStatsWithSnapshot::new(self.stats))
     }
 
     fn recreated(parts: &mut dyn std::any::Any) -> Option<(std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>, Self)> {
         let parts = parts.downcast_mut::<crate::point_get::PointGetRecreate>()?;
-        let PointSnapshotRegistration { source, sink, stats } = parts.registration.take()?;
-        Some((source, Self { sink, stats }))
+        let PointSnapshotRegistration { source, dist_sql_stats, stats } = parts.registration.take()?;
+        Some((source, Self { dist_sql_stats, stats }))
     }
 }
 
@@ -203,8 +203,8 @@ impl RegisterStatsOnClose<()> {
 
     /// A point reader registering its snapshot stats at `Close`.
     pub(crate) fn wrap_point_snapshot(child: Box<dyn Executor>, plan_id: i64, registration: PointSnapshotRegistration) -> Box<dyn Executor> {
-        let PointSnapshotRegistration { source, sink, stats } = registration;
-        Box::new(RegisterStatsOnClose { child, plan_id, register: Some((source, PointSnapshotStatsOnClose { sink, stats })) })
+        let PointSnapshotRegistration { source, dist_sql_stats, stats } = registration;
+        Box::new(RegisterStatsOnClose { child, plan_id, register: Some((source, PointSnapshotStatsOnClose { dist_sql_stats, stats })) })
     }
 }
 

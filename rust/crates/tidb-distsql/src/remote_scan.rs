@@ -61,11 +61,16 @@ pub struct PushdownStatementContext {
     pub memory: tidb_variable::mem_quota::StatementMemory,
     /// Go's TryCopLiteWorker permits only one inline reader per statement.
     pub cop_lite_worker: Arc<std::sync::atomic::AtomicBool>,
+    /// Go `DistSQLContext.KVVars`.
+    pub kv_vars: tidb_kv::KvVars,
     /// Go `DistSQLContext.EnabledRateLimitAction`.
     pub enabled_rate_limit_action: bool,
-    /// Go `DistSQLContext.Location`, the zone the region evaluates the
-    /// request's conditions in (`ConstructDAGReq`'s `timeutil.Zone`).
+    /// Go `DistSQLContext.Location` (`StmtCtx.TimeZone()`): key ranges and
+    /// default-encoded responses are in it.
     pub time_zone: SessionTimeZone,
+    /// Go `SessionVars.Location()`, the zone the region evaluates the request
+    /// in (`ConstructDAGReq`'s `timeutil.Zone`).
+    pub location: SessionTimeZone,
     /// Go `StatementContext.PushDownFlags()`.
     pub push_down_flags: u64,
     /// Go `SessionVars.DivPrecisionIncrement`, copied to every DAG request's
@@ -74,10 +79,10 @@ pub struct PushdownStatementContext {
     /// Go `DistSQLContext.MaxKeysRead`/`MaxKeysReadCounter`: the statement's
     /// `tidb_max_keys_read` budget and the counter `tidb_keys_examined` sums.
     pub keys_read: tidb_kv::keys_read::KeysReadBudget,
-    /// Go `selectResult`'s `ctx.ExecDetails`/`RuntimeStatsColl`: where each
-    /// response's `CopRuntimeStats` goes; `None` when the statement does not
-    /// collect execution info.
-    pub cop_response_sink: Option<Arc<dyn crate::select_response::CopResponseSink>>,
+    /// Go `DistSQLContext`'s statistics fields: where each response's
+    /// `CopRuntimeStats` goes; `None` when the statement does not collect
+    /// execution info.
+    pub dist_sql_stats: Option<Arc<crate::select_result_stats::DistSqlStats>>,
     /// Go `readReplicaScope` of the statement's readers.
     pub read_replica_scope: String,
     /// Go `isStaleness` of the statement's readers; not inferred from the

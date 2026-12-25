@@ -192,17 +192,14 @@ pub fn alter_sequence<S: MetaSnapshot>(
     snapshot: &mut S,
     schema: &str,
     name: &str,
-    if_exists: bool,
     options: &[tidb_ast::SequenceOption],
     job_context: &dyn DdlSessionContext,
     start_ts: u64,
     upgrading: bool,
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-    let warnings = Vec::new();
-    let built =
-        { build_alter_sequence_job(&catalog, schema, name, if_exists, options, job_context)? };
-    submit_create_object(snapshot, built, warnings, start_ts, upgrading)
+    let built = build_alter_sequence_job(&catalog, schema, name, options, job_context)?;
+    submit_create_object(snapshot, built, Vec::new(), start_ts, upgrading)
 }
 
 /// Go `createTableWithInfoJob` followed by `doDDLJob2`.
@@ -301,6 +298,7 @@ pub(crate) fn create_table_with_info_job<S: MetaSnapshot>(
         }
     }
     check_table_info_valid_extra(tiflash_stores, schema, &mut info, warnings)?;
+    super::alter_table::check_columnar_storage_enabled_for_new_table(&info, &|name| job_context.get_global_var(name))?;
     let action = if info.view.is_some() {
         ActionType::ACTION_CREATE_VIEW
     } else if info.sequence.is_some() {
@@ -824,29 +822,19 @@ fn build_alter_sequence_job(
     catalog: &SessionExtendedInfoSchema,
     schema: &str,
     name: &str,
-    if_exists: bool,
     options: &[tidb_ast::SequenceOption],
     job_context: &dyn DdlSessionContext,
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let Some(database) = find_database(catalog, schema) else {
-        return Err(DdlPlanError::from(
-            tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
-                .gen_with_stack_by_args(&[(schema.to_owned()).into()]),
-        ));
-    };
-    let Some(stored) = find_table(&catalog, &database.read(), name) else {
-        if if_exists {
-            return Ok(Some(AddIndexSubmission::AlreadySatisfied {
-                detail: format!("sequence `{schema}`.`{name}` does not exist"),
-                warnings: vec![crate::real_tikv_ddl::ddl_note(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[schema.into(), name.into()]),
-                )],
-            }));
-        }
+    // Go's preprocessor resolves the name before the executor runs, so a
+    // missing sequence or database is 1146, IF EXISTS or not.
+    let found = find_database(catalog, schema).and_then(|database| {
+        let stored = find_table(catalog, &database.read(), name)?;
+        Some((database, stored))
+    });
+    let Some((database, stored)) = found else {
         return Err(DdlPlanError::from(
             tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[(schema.to_owned()).into(), (name.to_owned()).into()]),
+                .gen_with_stack_by_args(&[schema.into(), name.into()]),
         ));
     };
     let stored = stored.read();

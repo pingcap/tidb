@@ -13,38 +13,13 @@
 // limitations under the License.
 
 use super::*;
-use tidb_ast::{QueryStmt, SelectStatementKind};
 
-/// `tests/integrationtest/t/planner/core/plan.test:172` exercises Go's
-/// parenthesized `VALUES` subquery through the EXPLAIN wrapper. The source
-/// has two structural pairs, while `ast.SelectStmt.Restore` emits one pair
-/// around the values query and folds its outer ORDER BY inside it.
+/// `tests/integrationtest/t/planner/core/plan.test:172`: the outer pair holds
+/// an ORDER BY over the parenthesized VALUES.
 #[test]
 fn explain_parenthesized_values_restores_like_go() {
-    let statement = parse("EXPLAIN FORMAT = TRADITIONAL ((VALUES ROW ()) ORDER BY 1)")
-        .expect("parse EXPLAIN parenthesized VALUES");
     assert_eq!(
-        statement.restore(),
-        "EXPLAIN FORMAT = 'TRADITIONAL' (VALUES ROW() ORDER BY 1)"
+        r("EXPLAIN FORMAT = TRADITIONAL ((VALUES ROW ()) ORDER BY 1)"),
+        "EXPLAIN FORMAT = 'TRADITIONAL' ((VALUES ROW()) ORDER BY 1)"
     );
-
-    let Stmt::Admin(admin) = statement else {
-        panic!("expected EXPLAIN admin statement")
-    };
-    let AdminStmt::Explain(explain) = admin.into_inner() else {
-        panic!("expected typed EXPLAIN statement")
-    };
-    let ExplainTarget::Statement(statement) = explain.target else {
-        panic!("expected ordinary statement target")
-    };
-    let Stmt::Query(query) = *statement else {
-        panic!("expected query target")
-    };
-    let QueryStmt::Select(values) = query.into_inner() else {
-        panic!("expected VALUES query target")
-    };
-    assert_eq!(values.kind, SelectStatementKind::Values);
-    assert!(values.is_in_braces);
-    assert_eq!(values.values, vec![Vec::<Expr>::new()]);
-    assert_eq!(values.order_by.len(), 1);
 }

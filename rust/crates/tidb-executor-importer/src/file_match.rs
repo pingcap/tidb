@@ -63,7 +63,7 @@ fn match_chunk<'a>(mut chunk: &[u8], mut s: &'a [u8]) -> Result<(&'a [u8], bool)
             b'[' => {
                 let mut r = '\0';
                 if !failed {
-                    let (c, n) = decode_rune(s);
+                    let (c, n) = tidb_go_strconv::decode_rune(s);
                     r = c;
                     s = &s[n..];
                 }
@@ -95,7 +95,7 @@ fn match_chunk<'a>(mut chunk: &[u8], mut s: &'a [u8]) -> Result<(&'a [u8], bool)
             b'?' => {
                 if !failed {
                     failed = s[0] == b'/';
-                    let (_, n) = decode_rune(s);
+                    let (_, n) = tidb_go_strconv::decode_rune(s);
                     s = &s[n..];
                 }
                 chunk = &chunk[1..];
@@ -129,7 +129,7 @@ fn get_esc(mut chunk: &[u8]) -> Result<(char, &[u8]), &'static str> {
             return Err(BAD_PATTERN);
         }
     }
-    let (r, n) = decode_rune(chunk);
+    let (r, n) = tidb_go_strconv::decode_rune(chunk);
     if r == '\u{fffd}' && n == 1 {
         return Err(BAD_PATTERN);
     }
@@ -138,15 +138,6 @@ fn get_esc(mut chunk: &[u8]) -> Result<(char, &[u8]), &'static str> {
         return Err(BAD_PATTERN);
     }
     Ok((r, chunk))
-}
-
-/// Go `utf8.DecodeRuneInString`; invalid bytes consume one byte.
-fn decode_rune(bytes: &[u8]) -> (char, usize) {
-    // An iterator error can cover several bytes. Go advances by just one.
-    match utf8_iter::ErrorReportingUtf8Chars::new(bytes).next() {
-        Some(Ok(ch)) => (ch, ch.len_utf8()),
-        _ => (char::REPLACEMENT_CHARACTER, 1),
-    }
 }
 
 #[cfg(test)]

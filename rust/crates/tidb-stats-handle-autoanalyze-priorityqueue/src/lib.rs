@@ -424,7 +424,7 @@ impl AnalysisJob {
                 indicators: IndicatorsJson {
                     change_percentage: format!("{:.2}%", indicators.change_percentage * 100.0),
                     table_size: format!("{:.2}", indicators.table_size),
-                    last_analysis_duration: format_go_duration(indicators.last_analysis_duration),
+                    last_analysis_duration: tidb_goruntime::go_duration::format_go_duration(indicators.last_analysis_duration),
                 },
                 has_newly_added_index: self.has_newly_added_index(),
             };
@@ -489,7 +489,7 @@ impl fmt::Display for AnalysisJob {
                 job.table_stats_version,
                 job.indicators.change_percentage,
                 job.indicators.table_size,
-                format_go_duration(job.indicators.last_analysis_duration),
+                tidb_goruntime::go_duration::format_go_duration(job.indicators.last_analysis_duration),
                 job.weight,
             ),
             Self::StaticPartitioned(job) => write!(
@@ -505,7 +505,7 @@ impl fmt::Display for AnalysisJob {
                 job.table_stats_version,
                 job.indicators.change_percentage,
                 job.indicators.table_size,
-                format_go_duration(job.indicators.last_analysis_duration),
+                tidb_goruntime::go_duration::format_go_duration(job.indicators.last_analysis_duration),
                 job.weight,
             ),
             Self::DynamicPartitioned(job) => write!(
@@ -520,7 +520,7 @@ impl fmt::Display for AnalysisJob {
                 job.table_stats_version,
                 job.indicators.change_percentage,
                 job.indicators.table_size,
-                format_go_duration(job.indicators.last_analysis_duration),
+                tidb_goruntime::go_duration::format_go_duration(job.indicators.last_analysis_duration),
                 job.weight,
             ),
         }
@@ -2097,7 +2097,7 @@ pub fn valid_to_analyze(last_failed: i64, average: i64) -> (bool, String) {
             false,
             format!(
                 "last failed analysis duration is less than {}",
-                format_go_duration(DEFAULT_FAILED_ANALYSIS_WAIT_TIME)
+                tidb_goruntime::go_duration::format_go_duration(DEFAULT_FAILED_ANALYSIS_WAIT_TIME)
             ),
         );
     }
@@ -2440,63 +2440,6 @@ pub fn get_partition_sql(prefix: &str, suffix: &str, partition_count: usize) -> 
     }
     sql.push_str(suffix);
     sql
-}
-
-fn format_go_duration(duration: i64) -> String {
-    if duration == 0 {
-        return "0s".to_owned();
-    }
-    let negative = duration.is_negative();
-    let nanos = duration.unsigned_abs();
-    if nanos < 1_000 {
-        return format!("{}{nanos}ns", if negative { "-" } else { "" });
-    }
-    let decimal_unit = |unit: u64, suffix: &str| {
-        let whole = nanos / unit;
-        let remainder = nanos % unit;
-        let sign = if negative { "-" } else { "" };
-        if remainder == 0 {
-            return format!("{sign}{whole}{suffix}");
-        }
-        let width = unit.ilog10() as usize;
-        let mut fraction = format!("{remainder:0width$}");
-        while fraction.ends_with('0') {
-            fraction.pop();
-        }
-        format!("{sign}{whole}.{fraction}{suffix}")
-    };
-    if nanos < 1_000_000 {
-        return decimal_unit(1_000, "µs");
-    }
-    if nanos < 1_000_000_000 {
-        return decimal_unit(1_000_000, "ms");
-    }
-    let seconds = nanos / 1_000_000_000;
-    let subsecond = nanos % 1_000_000_000;
-    let hours = seconds / 3600;
-    let minutes = (seconds % 3600) / 60;
-    let secs = seconds % 60;
-    let mut output = if negative {
-        "-".to_owned()
-    } else {
-        String::new()
-    };
-    if hours > 0 {
-        output.push_str(&format!("{hours}h"));
-    }
-    if minutes > 0 || hours > 0 {
-        output.push_str(&format!("{minutes}m"));
-    }
-    if subsecond == 0 {
-        output.push_str(&format!("{secs}s"));
-    } else {
-        let mut fraction = format!("{subsecond:09}");
-        while fraction.ends_with('0') {
-            fraction.pop();
-        }
-        output.push_str(&format!("{secs}.{fraction}s"));
-    }
-    output
 }
 
 #[cfg(test)]
@@ -3564,9 +3507,9 @@ mod tests {
             index_names: vec!["idx".to_owned()],
             ..NonPartitionedTableAnalysisJob::default()
         });
-        assert_eq!(format_go_duration(1_500), "1.5µs");
-        assert_eq!(format_go_duration(1_500_000), "1.5ms");
-        assert_eq!(format_go_duration(-1_500_000), "-1.5ms");
+        assert_eq!(tidb_goruntime::go_duration::format_go_duration(1_500), "1.5µs");
+        assert_eq!(tidb_goruntime::go_duration::format_go_duration(1_500_000), "1.5ms");
+        assert_eq!(tidb_goruntime::go_duration::format_go_duration(-1_500_000), "-1.5ms");
         assert_eq!(
             value.to_string(),
             "NonPartitionedTableAnalysisJob:\n\tAnalyzeType: analyzeIndex\n\tIndexes: idx\n\tSchema: test\n\tTable: t\n\tTableID: 1\n\tTableStatsVer: 2\n\tChangePercentage: 0.500000\n\tTableSize: 12.00\n\tLastAnalysisDuration: 1.5ms\n\tWeight: 3.250000\n"

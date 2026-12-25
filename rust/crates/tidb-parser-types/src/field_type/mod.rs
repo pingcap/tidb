@@ -28,7 +28,7 @@ use std::fmt::{self, Write as _};
 use std::hash::{Hash, Hasher};
 
 pub use builder::FieldTypeBuilder;
-pub use names::{str_to_type, type_str, type_to_str};
+pub use names::{str_to_type, type_str, type_to_str, GeometryType};
 
 /// Parser normalization used for ENUM/SET display length.
 pub fn enum_set_display_length(code: FieldTypeCode, elems: &[impl AsRef<str>]) -> i64 {
@@ -76,13 +76,20 @@ pub const MAX_DECIMAL_WIDTH: i64 = 65;
 /// Variable-width storage sentinel from the source package.
 pub const VAR_STORAGE_LEN: i64 = -1;
 
-/// Default for Go's process-wide `parsertypes.TiDBStrictIntegerDisplayWidth`.
-///
-/// A running TiDB node replaces the Go variable from
-/// `deprecate-integer-display-length` during process initialization. The Rust
-/// startup hook remains an integration seam, so source-shaped formatters keep
-/// accepting an explicit policy until that mutable process cell is wired.
-pub const STRICT_INTEGER_DISPLAY_WIDTH: bool = true;
+/// Go `parsertypes.TiDBStrictIntegerDisplayWidth`, which `setGlobalVars` sets
+/// from `deprecate-integer-display-length` (on by default).
+static STRICT_INTEGER_DISPLAY_WIDTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether types print without the deprecated integer display width.
+#[must_use]
+pub fn strict_integer_display_width() -> bool {
+    STRICT_INTEGER_DISPLAY_WIDTH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Sets Go `parsertypes.TiDBStrictIntegerDisplayWidth`.
+pub fn set_strict_integer_display_width(strict: bool) {
+    STRICT_INTEGER_DISPLAY_WIDTH.store(strict, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// MySQL/TiDB field flag bit positions from `pkg/parser/mysql/type.go`.
 ///
@@ -519,6 +526,9 @@ pub struct FieldType {
     elems: GoSharedSlice<GoString>,
     elems_is_binary_literal: GoSharedSlice<bool>,
     array: bool,
+    /// A variant of `code` with the same value representation, 0 for none.
+    /// For `TypeGeometry` it is a [`GeometryType`].
+    subtype: u8,
 }
 
 impl PartialEq for FieldType {
@@ -530,6 +540,7 @@ impl PartialEq for FieldType {
             || self.charset_name != other.charset_name
             || self.collation_name != other.collation_name
             || self.array != other.array
+            || self.subtype != other.subtype
         {
             return false;
         }
@@ -551,6 +562,7 @@ impl Hash for FieldType {
         self.elems.snapshot().hash(state);
         self.elems_is_binary_literal.snapshot().hash(state);
         self.array.hash(state);
+        self.subtype.hash(state);
     }
 }
 
@@ -582,6 +594,7 @@ impl FieldType {
             elems: GoSharedSlice::default(),
             elems_is_binary_literal: GoSharedSlice::default(),
             array: false,
+            subtype: 0,
         }
     }
 
@@ -599,6 +612,7 @@ impl FieldType {
             elems: GoSharedSlice::default(),
             elems_is_binary_literal: GoSharedSlice::default(),
             array: false,
+            subtype: 0,
         }
     }
 
@@ -620,6 +634,26 @@ impl FieldType {
     pub fn set_code(&mut self, code: FieldTypeCode) {
         self.code = code;
         self.array = false;
+        self.subtype = 0;
+    }
+
+    /// Mirrors `FieldType.SetGeometryType`.
+    pub fn set_geometry_type(&mut self, geometry: GeometryType) {
+        self.subtype = geometry as u8;
+    }
+
+    /// Mirrors `FieldType.GetGeometryType`.
+    pub fn geometry_type(&self) -> GeometryType {
+        GeometryType::from_wkb_code(self.subtype)
+    }
+
+    /// Mirrors `FieldType.typeStr`: the type's name without length or
+    /// attributes, such as varbinary, text or point.
+    fn type_name(&self) -> &'static str {
+        if self.code() == FieldTypeCode::Geometry {
+            return self.geometry_type().name();
+        }
+        type_to_str(self.code(), &self.charset_name)
     }
 
     /// Mirrors `FieldType.Init`, preserving unrelated metadata.
@@ -961,6 +995,7 @@ impl FieldType {
             && (ignore_decimal || self.decimal == other.decimal)
             && self.charset_name == other.charset_name
             && self.collation_name == other.collation_name
+            && self.subtype == other.subtype
             && flen_equal
             && self.is_unsigned() == other.is_unsigned()
             && self.elems.equal_elements(&other.elems)
@@ -1178,7 +1213,7 @@ impl FieldType {
     /// Formats the compact information-schema spelling. The boolean is the
     /// source `TiDBStrictIntegerDisplayWidth` switch.
     pub fn compact_str(&self, strict_integer_display_width: bool) -> String {
-        let name = type_to_str(self.code(), &self.charset_name);
+        let name = self.type_name();
         // InfoSchemaStr can append " unsigned" to a bare type name.
         let mut output = String::with_capacity(name.len() + " unsigned".len());
         output.push_str(name);
@@ -1285,7 +1320,7 @@ impl FieldType {
 
     /// Mirrors `FieldType.String` with TiDB's runtime display-width policy.
     pub fn source_string(&self) -> String {
-        let mut output = self.compact_str(STRICT_INTEGER_DISPLAY_WIDTH);
+        let mut output = self.compact_str(strict_integer_display_width());
         if self.is_unsigned() {
             output.push_str(" UNSIGNED");
         }
@@ -1313,7 +1348,8 @@ impl FieldType {
     /// which Go preserves rather than replacing.
     #[must_use]
     pub fn restore_bytes(&self) -> Vec<u8> {
-        let mut output = type_to_str(self.code(), &self.charset_name)
+        let mut output = self
+            .type_name()
             .to_ascii_uppercase()
             .into_bytes();
         let (precision, scale) = match self.code() {
@@ -1440,6 +1476,9 @@ impl FieldType {
             FieldTypeCode::Float => output.push_str("FLOAT"),
             FieldTypeCode::Year => output.push_str("YEAR"),
             FieldTypeCode::VectorFloat32 => output.push_str("VECTOR"),
+            FieldTypeCode::Geometry => {
+                output.push_str(&self.geometry_type().name().to_ascii_uppercase());
+            }
             _ => {}
         }
         if self.is_array() {

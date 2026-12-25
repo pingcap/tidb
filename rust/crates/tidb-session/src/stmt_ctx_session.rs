@@ -411,9 +411,9 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &mut self.statement_result_authority
     }
 
-    fn publish_statement_tracker(&self, tracker: &std::sync::Arc<tidb_memory::Tracker>) {
+    fn publish_statement_context(&self, tracker: &std::sync::Arc<tidb_memory::Tracker>) {
         if let Some(process) = &self.process {
-            process.set_statement_tracker(std::sync::Arc::clone(tracker));
+            process.set_statement_context(std::sync::Arc::clone(tracker), self.statement_exec_details());
         }
     }
 
@@ -436,6 +436,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         // Go's restricted executor reads the session's current values of the
         // variables it inherits: refreshed at every statement.
         let _ = self.restricted_sql_issuer();
+        let [sequence_latest, sequence_activator, sequence_process] = self.sequence_write_access_key();
         let key = [
             self.restricted_sql_executor_identity(),
             addr(&self.statement_handles.ddl_owner_info),
@@ -452,6 +453,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
             addr(&self.row_id_shards),
             addr(&self.planned_apply),
             self.phase_durations.identity(),
+            addr(&self.kv_vars().0),
             addr(&self.sql_cpu_usages),
             addr(&self.statement_plan_cache_unqualified),
             self.statement_kv_context.identity(),
@@ -465,6 +467,9 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
                 .map_or(0, addr),
             self.point_plan_val.as_ref().map_or(0, addr),
             self.temporary_table_data.as_ref().map_or(0, addr),
+            sequence_latest,
+            sequence_activator,
+            sequence_process,
         ];
         let mut cached = self.statement_handles.session_handles.borrow_mut();
         if let Some((built_from, handles)) = &*cached {
@@ -616,24 +621,18 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Session::statement_kv_context_cell(self)
     }
 
+    fn kv_vars(&self) -> tidb_kv::KvVars {
+        Session::kv_vars(self)
+    }
+
     fn statement_ruv2_metrics(&self) -> Option<std::sync::Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>> {
         self.statement_observation
             .as_ref()
             .map(|observation| std::sync::Arc::clone(&observation.ruv2_metrics))
     }
 
-    /// Go `tidb_enable_collect_execution_info`: the statement's consumer of
-    /// coprocessor response details, `None` while the instance switch is OFF
-    /// (Go's `copIteratorWorker.stats` is only created when it is ON).
-    fn statement_cop_response_sink(
-        &self,
-    ) -> Option<Arc<dyn tidb_distsql::select_response::CopResponseSink>> {
-        // The instance switch the sysvar reads (`get_tidb_enable_collect_execution_info`).
-        if !self.vars.enable_collect_execution_info() {
-            return None;
-        }
-        let stats = Arc::clone(&self.statement_observation.as_ref()?.cop_stats);
-        Some(stats)
+    fn statement_exec_details(&self) -> Option<Arc<tidb_execdetails::exec_details::SyncExecDetails>> {
+        self.statement_observation.as_ref().map(|observation| Arc::clone(&observation.cop_stats))
     }
 
     fn effective_replica_read(
@@ -683,26 +682,38 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         self.min_safe_ts_provider.clone()
     }
 
-    /// The session's half of `sequenceOperator.checkReadOnly`: the latest
-    /// schema's read-only databases (`GetLatestISWithoutSessExt`) and the
-    /// replica-writer bypass, for the statement context.
-    fn sequence_read_only_check(&self) -> Option<tidb_sessionctx::SequenceReadOnlyCheck> {
-        // The flags are read when the statement context is built: evaluation
-        // runs under the session's catalog lock.
-        let read_only = self.shared_catalog().lock().ok()?.read_only_stored_schemas();
-        if read_only.is_empty() {
-            return None;
+    /// Kept while the handles it closes over stay the same: they are part of
+    /// [`Self::statement_session_handles`]' key.
+    fn sequence_write_access(&self) -> Option<tidb_sessionctx::SequenceWriteAccess> {
+        let latest = self.latest_info_schema.clone()?;
+        let key = self.sequence_write_access_key();
+        let mut cached = self.statement_handles.sequence_write_access.borrow_mut();
+        if let Some((built_from, access)) = &*cached {
+            if *built_from == key {
+                return Some(std::sync::Arc::clone(access));
+            }
         }
-        let can_write = self.schema_read_only_write_check();
-        Some(std::sync::Arc::new(move |db: &str| {
-            let Some(name) = read_only.get(&tidb_hack::go_to_lower(&db)) else {
+        let process = self.process.as_ref().map(tidb_sessmgr::ProcessGuard::transaction_updater);
+        let activate = self.statement_txn_activator.clone();
+        let access: tidb_sessionctx::SequenceWriteAccess = std::sync::Arc::new(move |sequence_id, db: &str, can_write: &dyn Fn(&str) -> bool| {
+            if let Some(process) = &process {
+                process.transaction_related_table(sequence_id);
+            }
+            if let Some(activate) = &activate {
+                activate();
+            }
+            let latest = latest.latest();
+            let Some(database) = latest.schema_by_name(db) else {
                 return Ok(());
             };
-            if can_write.as_ref().is_some_and(|check| check(Some(&tidb_hack::go_to_lower(&name)))) {
+            let info = database.read();
+            if !info.read_only || can_write(info.name.lowercase()) {
                 return Ok(());
             }
-            Err(tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[name.clone().into()]))
-        }))
+            Err(tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[info.name.original().into()]))
+        });
+        *cached = Some((key, std::sync::Arc::clone(&access)));
+        Some(access)
     }
 
     fn statement_privilege_checks(&self) -> tidb_executor::stmt_ctx_build::StatementPrivilegeChecks {
@@ -804,7 +815,7 @@ fn differing_session_handles(
             .and_then(|any| any.downcast_ref::<std::sync::Arc<tidb_stats_handle::StatsHandle>>())
             .map(std::sync::Arc::as_ptr)
     };
-    let checks: [(&'static str, bool); 25] = [
+    let checks: [(&'static str, bool); 27] = [
         ("current_tso", kept.current_tso.identity() == fresh.current_tso.identity()),
         ("breakpoint_notify_func", same(&kept.breakpoint_notify_func, &fresh.breakpoint_notify_func)),
         ("point_plan_val", same(&kept.point_plan_val, &fresh.point_plan_val)),
@@ -816,6 +827,7 @@ fn differing_session_handles(
         ("telemetry_info", std::sync::Arc::ptr_eq(&kept.telemetry_info, &fresh.telemetry_info)),
         ("global_sysvars", same(&kept.global_sysvars, &fresh.global_sysvars)),
         ("advisory_locks", kept.advisory_locks.identity() == fresh.advisory_locks.identity()),
+        ("sequence_write_access", same(&kept.sequence_write_access, &fresh.sequence_write_access)),
         ("related_table_ids", same(&kept.related_table_ids, &fresh.related_table_ids)),
         ("rand_session", same(&kept.rand_session, &fresh.rand_session)),
         ("builtin_function_usage_inc", same(&kept.builtin_function_usage_inc, &fresh.builtin_function_usage_inc)),
@@ -824,6 +836,7 @@ fn differing_session_handles(
         ("row_id_shards", std::sync::Arc::ptr_eq(&kept.row_id_shards, &fresh.row_id_shards)),
         ("planned_apply", std::sync::Arc::ptr_eq(&kept.planned_apply, &fresh.planned_apply)),
         ("phase_durations", kept.phase_durations.identity() == fresh.phase_durations.identity()),
+        ("kv_vars", std::sync::Arc::ptr_eq(&kept.kv_vars.0, &fresh.kv_vars.0)),
         ("sql_cpu_usages", same(&kept.sql_cpu_usages, &fresh.sql_cpu_usages)),
         ("plan_cache_unqualified", same(&kept.plan_cache_unqualified, &fresh.plan_cache_unqualified)),
         (

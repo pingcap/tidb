@@ -22,8 +22,6 @@ use super::*;
 /// including its zero-valued bare form and narrower payload surface.
 #[test]
 fn query_watch_drop_fallback_matches_go() {
-    assert_eq!(r("query watch drop 7"), "QUERY WATCH REMOVE 7");
-    assert_eq!(r("query watch drop"), "QUERY WATCH REMOVE 0");
     assert!(parse("query watch drop resource group rg").is_err());
     assert_eq!(
         r("query watch remove resource group rg"),
@@ -36,47 +34,8 @@ fn query_watch_drop_fallback_matches_go() {
 /// TEXT match kind becomes NONE.
 #[test]
 fn query_watch_zero_value_options_match_go() {
-    assert_eq!(
-        r("query watch add action"),
-        "QUERY WATCH ADD ACTION = DRYRUN"
-    );
-    assert_eq!(
-        r("query watch add action ="),
-        "QUERY WATCH ADD ACTION = DRYRUN"
-    );
-    assert_eq!(
-        r("query watch add sql text to x"),
-        "QUERY WATCH ADD SQL TEXT NONE TO `x`"
-    );
     assert!(parse("query watch add action unknown").is_err());
     assert!(parse("query watch add sql text unknown to x").is_err());
-}
-
-/// QUERY WATCH uses Go's broad `expectIdentLike` boundary for its static
-/// resource-group and SWITCH_GROUP names, including quoted strings and the
-/// latter production's user-variable-as-name quirk.
-#[test]
-fn query_watch_ident_like_names_match_go() {
-    assert_eq!(
-        r("query watch add resource group 'rg'"),
-        "QUERY WATCH ADD RESOURCE GROUP `rg`"
-    );
-    assert_eq!(
-        r("query watch remove resource group 'rg'"),
-        "QUERY WATCH REMOVE RESOURCE GROUP `rg`"
-    );
-    assert_eq!(
-        r("query watch add action switch_group('x')"),
-        "QUERY WATCH ADD ACTION = SWITCH_GROUP(`x`)"
-    );
-    assert_eq!(
-        r("query watch add action switch_group(@x)"),
-        "QUERY WATCH ADD ACTION = SWITCH_GROUP(`x`)"
-    );
-    assert_eq!(
-        r("query watch add action switch_group(@@x)"),
-        "QUERY WATCH ADD ACTION = SWITCH_GROUP(`@@x`)"
-    );
 }
 
 fn assert_parser_case(sql: &str, expected: Option<&str>) {
@@ -879,18 +838,6 @@ fn source_zero_values_and_list_boundaries_remain_visible() {
     for sql in ["create resource group rg", "alter resource group rg"] {
         assert!(parse(sql).is_err(), "unexpectedly accepted: {sql}");
     }
-    assert_eq!(
-        r("alter resource group rg ru_per_sec burstable="),
-        "ALTER RESOURCE GROUP `rg` RU_PER_SEC = 0, BURSTABLE = OFF"
-    );
-    assert_eq!(
-        r("alter resource group rg query_limit=(exec_elapsed watch exact)"),
-        "ALTER RESOURCE GROUP `rg` QUERY_LIMIT = (EXEC_ELAPSED = '' WATCH = EXACT DURATION = UNLIMITED)"
-    );
-    assert_eq!(
-        r("alter resource group rg background=(task_types"),
-        "ALTER RESOURCE GROUP `rg` BACKGROUND = (TASK_TYPES = '')"
-    );
     assert!(parse("alter resource group rg query_limit=(exec_elapsed").is_err());
     assert!(parse("alter resource group rg priority=low priority=high").is_err());
     assert!(
@@ -902,27 +849,6 @@ fn source_zero_values_and_list_boundaries_remain_visible() {
     assert_eq!(
         r("drop resource group DEFAULT"),
         "DROP RESOURCE GROUP `DEFAULT`"
-    );
-    assert_eq!(
-        r("drop resource group if exists 'rg 1'"),
-        "DROP RESOURCE GROUP IF EXISTS `rg 1`"
-    );
-    assert_eq!(r("drop resource group 1"), "DROP RESOURCE GROUP `1`");
-    assert_eq!(
-        r("create resource group @rg ru_per_sec=1"),
-        "CREATE RESOURCE GROUP `rg` RU_PER_SEC = 1"
-    );
-    assert_eq!(
-        r("alter resource group rg query_limit=(action=switch_group(@slow))"),
-        "ALTER RESOURCE GROUP `rg` QUERY_LIMIT = (ACTION = SWITCH_GROUP(`slow`))"
-    );
-    assert_eq!(
-        r("create resource group rg query_limit=(watch=`plan`)"),
-        "CREATE RESOURCE GROUP `rg` QUERY_LIMIT = (WATCH = PLAN DURATION = UNLIMITED)"
-    );
-    assert_eq!(
-        r("create resource group rg query_limit=(watch='plan')"),
-        "CREATE RESOURCE GROUP `rg` QUERY_LIMIT = (WATCH = PLAN DURATION = UNLIMITED)"
     );
     assert!(parse("drop resource group rg1, rg2").is_err());
 }

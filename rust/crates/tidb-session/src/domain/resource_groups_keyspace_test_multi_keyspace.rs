@@ -168,7 +168,7 @@ fn each_keyspace_reads_its_own_resource_groups_controller() {
         let session = domain.new_session().unwrap();
         session
             .resource_group_runtime_state()
-            .and_then(|state| state("rg"))
+            .and_then(|state| state.has_limited_burst("rg"))
     };
     for a_first in [true, false] {
         if a_first {

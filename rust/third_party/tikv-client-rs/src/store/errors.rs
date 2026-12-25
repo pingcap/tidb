@@ -9,6 +9,9 @@ pub trait HasRegionError {
     /// Takes the region error out of the response.
     fn region_error(&mut self) -> Option<crate::proto::errorpb::Error>;
 
+    /// Puts `error` in the response, for a caller that wants the answer whole.
+    fn set_region_error(&mut self, error: crate::proto::errorpb::Error);
+
     /// Whether the response carries a region error, leaving it in place for
     /// the retry layer that owns it.
     fn has_region_error(&self) -> bool;
@@ -20,8 +23,6 @@ pub trait HasRegionError {
 /// construct the response type selected by their request at compile time.
 #[allow(dead_code)]
 pub trait RegionErrorResponse: HasRegionError + Default {
-    fn set_region_error(&mut self, error: crate::proto::errorpb::Error);
-
     fn from_region_error(error: crate::proto::errorpb::Error) -> Self {
         let mut response = Self::default();
         response.set_region_error(error);
@@ -49,6 +50,10 @@ macro_rules! has_region_error {
         impl HasRegionError for $type {
             fn region_error(&mut self) -> Option<crate::proto::errorpb::Error> {
                 self.region_error.take().map(|e| *e)
+            }
+
+            fn set_region_error(&mut self, error: crate::proto::errorpb::Error) {
+                self.region_error = Some(Box::new(error));
             }
 
             fn has_region_error(&self) -> bool {
@@ -101,13 +106,7 @@ has_region_error!(kvrpcpb::GetHealthFeedbackResponse);
 
 macro_rules! region_error_response {
     ($($type:ty),+ $(,)?) => {
-        $(
-            impl RegionErrorResponse for $type {
-                fn set_region_error(&mut self, error: crate::proto::errorpb::Error) {
-                    self.region_error = Some(Box::new(error));
-                }
-            }
-        )+
+        $(impl RegionErrorResponse for $type {})+
     };
 }
 
@@ -150,21 +149,8 @@ region_error_response!(
     kvrpcpb::GetHealthFeedbackResponse,
 );
 
-impl HasRegionError for coprocessor::Response {
-    fn region_error(&mut self) -> Option<crate::proto::errorpb::Error> {
-        self.region_error.take().map(|e| *e)
-    }
-
-    fn has_region_error(&self) -> bool {
-        self.region_error.is_some()
-    }
-}
-
-impl RegionErrorResponse for coprocessor::Response {
-    fn set_region_error(&mut self, error: crate::proto::errorpb::Error) {
-        self.region_error = Some(Box::new(error));
-    }
-}
+has_region_error!(coprocessor::Response);
+region_error_response!(coprocessor::Response);
 
 macro_rules! has_key_error {
     ($type:ty) => {
@@ -382,6 +368,12 @@ impl<T: HasRegionError, E> HasRegionError for Result<T, E> {
 
     fn has_region_error(&self) -> bool {
         self.as_ref().is_ok_and(HasRegionError::has_region_error)
+    }
+
+    fn set_region_error(&mut self, error: crate::proto::errorpb::Error) {
+        if let Ok(response) = self {
+            response.set_region_error(error);
+        }
     }
 }
 

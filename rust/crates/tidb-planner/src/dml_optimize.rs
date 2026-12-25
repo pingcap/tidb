@@ -30,7 +30,7 @@ use tidb_sessionctx::StmtContext;
 use crate::catalog_ctx::PlannerCatalogContext as _;
 use crate::from_scope::single_table_name;
 use crate::optimize::{
-    BuildVisits, BuilderParts, QueryBuild, ScalarSubqueryEvalCtx, ScalarSubqueryRegistry,
+    BuildVisits, BuilderParts, QueryBuild, ScalarSubqueryPlan, ScalarSubqueryRegistry,
 };
 use crate::plan_builder::PlanBuilder;
 use crate::point_get_plan::{PointPlanKind, handed_point_plan};
@@ -262,7 +262,7 @@ pub fn physical_dml_plan_and_scalar_subqueries(
 ) -> Result<
     (
         tidb_planner_core_operator_physicalop::PhysicalPlan,
-        Vec<std::sync::Arc<ScalarSubqueryEvalCtx>>,
+        Vec<std::sync::Arc<ScalarSubqueryPlan>>,
     ),
     DriverError,
 > {
@@ -299,7 +299,7 @@ pub fn physical_multi_dml_plan(
 ) -> Result<
     (
         tidb_planner_core_operator_physicalop::PhysicalPlan,
-        Vec<std::sync::Arc<ScalarSubqueryEvalCtx>>,
+        Vec<std::sync::Arc<ScalarSubqueryPlan>>,
     ),
     DriverError,
 > {
@@ -393,7 +393,7 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
 ) -> Result<
     (
         tidb_planner_core_operator_physicalop::PhysicalPlan,
-        Vec<std::sync::Arc<ScalarSubqueryEvalCtx>>,
+        Vec<std::sync::Arc<ScalarSubqueryPlan>>,
     ),
     DriverError,
 > {
@@ -464,11 +464,17 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
         Some(tidb_ast::QueryStmt::Select(select)) => {
             let multi_update =
                 update.filter(|update| matches!(update.kind, tidb_ast::UpdateKind::Multi { .. }));
+            let multi_delete = matches!(
+                write,
+                Some(MultiDmlRef::Delete(delete)) if !matches!(delete.kind, tidb_ast::DeleteKind::Single(_))
+            );
             // Go's `TryFastPlan` belongs to `planner.Optimize`, which a
             // cascade's `OptimizeForForeignKeyCascade` does not run, and
             // which tries it only when TiKV is an isolation read engine.
             // PREPARE's `destBuilder.Build` is the plan builder alone.
             let allow_fast_plan = multi_update.is_none()
+                // Go `tryDeletePointPlan`: `if delStmt.IsMultiTable { return nil }`.
+                && !multi_delete
                 && !matches!(visits, BuildVisits::Collect(_))
                 && cascade_plan_ids.is_none()
                 && ctx.isolation_read_contains_tikv()
@@ -927,7 +933,7 @@ pub fn multi_dml_physical_plan(
 ) -> Result<
     (
         tidb_planner_core_operator_physicalop::PhysicalPlan,
-        Vec<std::sync::Arc<ScalarSubqueryEvalCtx>>,
+        Vec<std::sync::Arc<ScalarSubqueryPlan>>,
     ),
     DriverError,
 > {
@@ -994,9 +1000,12 @@ pub fn multi_dml_physical_plan(
                 None,
             );
             crate::preprocess::validate_query_usage(&select, ctx)?;
-            for target in delete_targets(delete, catalog, current_db, ctx)
-                .map_err(crate::optimize::planner_error_to_driver)?
-            {
+            let targets = delete_targets(delete, catalog, current_db, ctx).map_err(|refusal| {
+                crate::optimize::planner_error_to_driver(crate::statement_plan::refusal_after_source(
+                    hooks, &select, refusal, catalog, current_db, ctx,
+                ))
+            })?;
+            for target in targets {
                 add_target(target.database, target.table, None);
             }
             delete_multi = Some(delete_multi_input(delete, catalog, current_db, ctx)?);
@@ -1045,7 +1054,7 @@ pub fn multi_dml_explain_plan(
 ) -> Result<
     Option<(
         tidb_planner_core_operator_physicalop::PhysicalPlan,
-        Vec<std::sync::Arc<ScalarSubqueryEvalCtx>>,
+        Vec<std::sync::Arc<ScalarSubqueryPlan>>,
     )>,
     DriverError,
 > {
@@ -1370,6 +1379,7 @@ pub fn physical_dml_source_plan_with_allocators(
             })
         })
     }?;
+    parts.keep_scalar_subqueries();
     let scalar_subqueries = registry.borrow().clone();
     Ok(DmlSourcePlan {
         scalar_subqueries,
@@ -1401,7 +1411,7 @@ pub struct DmlSourcePlan {
     pub single_assignments: Option<Vec<crate::plan_builder::single_update::SingleUpdateAssignment>>,
     /// The scalar subqueries the read evaluated while it was built (Go
     /// `SessionVars.MapScalarSubQ`), which EXPLAIN renders after the plan.
-    pub scalar_subqueries: Vec<std::sync::Arc<ScalarSubqueryEvalCtx>>,
+    pub scalar_subqueries: Vec<std::sync::Arc<ScalarSubqueryPlan>>,
     /// Go `builder.GetTableModeCheckTables()`: the tables the read's views
     /// expanded to.
     pub table_mode_check_tables: Vec<(String, tidb_model::TableMode)>,
@@ -1430,8 +1440,9 @@ pub fn point_update_ordered_list(
     let defaults = |database: &str, table: &str, column: &str| {
         hooks.field_default(ctx, database, table, column)
     };
-    let builder = PlanBuilder::new(&source, ctx, plan_ids, column_ids, ctx.session_zone())
+    let mut builder = PlanBuilder::new(&source, ctx, plan_ids, column_ids, ctx.session_zone())
         .with_default_evaluator(&defaults);
+    builder.init_session_vars();
     let mut list = builder.build_point_ordered_list(table_ref, schema, assignments)?;
     for expression in list.iter_mut().flatten() {
         tidb_expr::simple_expr::resolve_indices_in_place(expression, schema).map_err(|_| {

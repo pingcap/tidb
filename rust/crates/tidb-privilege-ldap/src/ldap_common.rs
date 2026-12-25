@@ -169,8 +169,7 @@ impl LdapAuthState {
             self.ca_pool = None;
             return Ok(());
         }
-        let ca_cert = std::fs::read(&self.ca_path)
-            .map_err(|error| format!("read ca certificate at {}: {error}", self.ca_path))?;
+        let ca_cert = tidb_goruntime::go_syscall::read_file(&self.ca_path)?;
         self.ca_pool = Some(ca_pool_from_pem(&ca_cert).ok_or("fail to parse ca certificate")?);
         Ok(())
     }

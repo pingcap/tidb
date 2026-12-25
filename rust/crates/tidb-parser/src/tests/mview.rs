@@ -253,18 +253,6 @@ fn materialized_view_create_option_order_and_purge_syntax() {
     }
 }
 
-/// Go master's `show materialized views from 'test'` and `show
-/// materialized view logs from 'test'` rows expect a syntax error: its yacc
-/// `DBName` takes an identifier. This branch's hand-written parser shares
-/// `parseShowDatabaseNameOpt` across every SHOW and accepts a string there
-/// (`SHOW TABLES FROM 'test'` parses on this branch), and so do these.
-#[test]
-fn show_database_name_opt_is_the_branchs_shared_one() {
-    for sql in ["show materialized views from 'test'", "show materialized view logs from 'test'"] {
-        assert!(parse(sql).is_ok(), "{sql}");
-    }
-}
-
 #[test]
 fn show_and_compare_materialized_view_statements() {
     run_test(&[
@@ -347,9 +335,9 @@ fn explain_and_frame_bound_syntax_errors_answer_go_masters_text() {
         ("EXPLAIN LOAD DATA INFILE 'x' INTO TABLE t", "line 1 column 12 near \"LOAD DATA INFILE 'x' INTO TABLE t\" "),
         ("EXPLAIN CALL p()", "line 1 column 12 near \"CALL p()\" "),
         ("EXPLAIN FORMAT='plan_tree' ANALYZE SELECT 1", "line 1 column 34 near \"ANALYZE SELECT 1\" "),
-        // This repository's Go parser (`parseAdminShow`, probed directly).
-        ("ADMIN SHOW TELEMETRY", "line 1 column 5 near \"ADMIN SHOW TELEMETRY\" "),
-        ("ADMIN SHOW NEXT_ROW_ID", "line 1 column 5 near \"ADMIN SHOW NEXT_ROW_ID\" "),
+        // Both words name a table, whose NEXT_ROW_ID is missing.
+        ("ADMIN SHOW TELEMETRY", "line 1 column 20 near \"\" "),
+        ("ADMIN SHOW NEXT_ROW_ID", "line 1 column 22 near \"\" "),
         ("ADMIN SHOW ALL JOBS", "line 1 column 14 near \"ALL JOBS\" "),
         (
             "select sum(a) over (order by a rows between 1+0 preceding and current row) from t",

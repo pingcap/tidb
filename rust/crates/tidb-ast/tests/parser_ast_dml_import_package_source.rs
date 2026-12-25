@@ -232,7 +232,6 @@ fn import_into_restore() {
     let union_xx_yy = SetOprStmt {
         with: None,
         is_in_braces: false,
-        with_before_braces: false,
         terms: vec![
             SetOprTerm {
                 op: None,
@@ -247,14 +246,11 @@ fn import_into_restore() {
         ],
         order_by: Vec::new(),
         limit: None,
-        outer_order_by: Vec::new(),
-        outer_limit: None,
     };
     // The CTE-scoped variant references `c` twice, per the Go row.
     let union_cc = SetOprStmt {
         with: Some(cte_c(select_star_from(&["xx"]))),
         is_in_braces: false,
-        with_before_braces: false,
         terms: vec![
             SetOprTerm {
                 op: None,
@@ -269,11 +265,9 @@ fn import_into_restore() {
         ],
         order_by: Vec::new(),
         limit: None,
-        outer_order_by: Vec::new(),
-        outer_limit: None,
     };
 
-    let cases: [(Stmt, String); 14] = [
+    let cases: [(Stmt, String); 13] = [
         (
             import_into_stmt(Vec::new(), Vec::new(), file("/file.csv"), Vec::new()),
             "IMPORT INTO `t` FROM '/file.csv'".to_string(),
@@ -281,9 +275,9 @@ fn import_into_restore() {
         (
             import_into_stmt(
                 vec![
-                    ColumnOrUserVar::Column("a".to_string()),
+                    ColumnOrUserVar::Column(["a"].into()),
                     ColumnOrUserVar::UserVar("1".to_string()),
-                    ColumnOrUserVar::Column("c".to_string()),
+                    ColumnOrUserVar::Column(["c"].into()),
                 ],
                 Vec::new(),
                 file("/file.csv"),
@@ -306,8 +300,8 @@ fn import_into_restore() {
         (
             import_into_stmt(
                 vec![
-                    ColumnOrUserVar::Column("b".to_string()),
-                    ColumnOrUserVar::Column("c".to_string()),
+                    ColumnOrUserVar::Column(["b"].into()),
+                    ColumnOrUserVar::Column(["c"].into()),
                 ],
                 vec![Assignment {
                     col: tidb_ast::name_path(["a"]),
@@ -381,10 +375,7 @@ fn import_into_restore() {
             import_into_stmt(
                 Vec::new(),
                 Vec::new(),
-                ImportSource::Select {
-                    query: select_star_from(&["xx"]),
-                    parenthesized: false,
-                },
+                ImportSource::Select(select_star_from(&["xx"])),
                 Vec::new(),
             ),
             "IMPORT INTO `t` FROM SELECT * FROM `xx`".to_string(),
@@ -394,11 +385,9 @@ fn import_into_restore() {
             import_into_stmt(
                 Vec::new(),
                 Vec::new(),
-                ImportSource::Select {
-                    query: NodeBox::new(QueryStmt::SetOpr(Box::new(SetOprStmt {
+                ImportSource::Select(NodeBox::new(QueryStmt::SetOpr(Box::new(SetOprStmt {
                         with: Some(cte_c(select_star_from(&["xx"]))),
                         is_in_braces: false,
-                        with_before_braces: false,
                         terms: vec![SetOprTerm {
                             op: None,
                             in_braces: false,
@@ -406,11 +395,7 @@ fn import_into_restore() {
                         }],
                         order_by: Vec::new(),
                         limit: None,
-                        outer_order_by: Vec::new(),
-                        outer_limit: None,
-                    }))),
-                    parenthesized: false,
-                },
+                    })))),
                 vec![option("thread", Some(int("1")))],
             ),
             "IMPORT INTO `t` FROM WITH `c` AS (SELECT * FROM `xx`) SELECT * FROM `c` WITH thread=1"
@@ -420,10 +405,7 @@ fn import_into_restore() {
             import_into_stmt(
                 Vec::new(),
                 Vec::new(),
-                ImportSource::Select {
-                    query: NodeBox::new(QueryStmt::SetOpr(Box::new(union_xx_yy))),
-                    parenthesized: false,
-                },
+                ImportSource::Select(NodeBox::new(QueryStmt::SetOpr(Box::new(union_xx_yy)))),
                 vec![option("thread", Some(int("1")))],
             ),
             "IMPORT INTO `t` FROM SELECT * FROM `xx` UNION SELECT * FROM `yy` WITH thread=1"
@@ -433,26 +415,11 @@ fn import_into_restore() {
             import_into_stmt(
                 Vec::new(),
                 Vec::new(),
-                ImportSource::Select {
-                    query: NodeBox::new(QueryStmt::SetOpr(Box::new(union_cc))),
-                    parenthesized: false,
-                },
+                ImportSource::Select(NodeBox::new(QueryStmt::SetOpr(Box::new(union_cc)))),
                 vec![option("thread", Some(int("1")))],
             ),
             "IMPORT INTO `t` FROM WITH `c` AS (SELECT * FROM `xx`) SELECT * FROM `c` UNION SELECT * FROM `c` WITH thread=1"
                 .to_string(),
-        ),
-        (
-            import_into_stmt(
-                Vec::new(),
-                Vec::new(),
-                ImportSource::Select {
-                    query: select_star_from(&["xx"]),
-                    parenthesized: true,
-                },
-                Vec::new(),
-            ),
-            "IMPORT INTO `t` FROM (SELECT * FROM `xx`)".to_string(),
         ),
     ];
     for (stmt, want) in cases {

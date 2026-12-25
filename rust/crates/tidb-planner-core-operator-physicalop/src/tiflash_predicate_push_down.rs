@@ -161,14 +161,54 @@ fn with_heavy_cost_function_for_tiflash_prefetch(cond: &Expression) -> bool {
     }
 }
 
+/// Go `splitForcedLateMaterializationConds`: the conditions whose columns are
+/// all forced, but for those the scan's inverted indexes serve.
+fn forced_late_materialization_conds(
+    conds: &[Expression],
+    ts: &PhysicalTableScan,
+    forced_column_ids: &[i64],
+) -> Vec<Expression> {
+    use tidb_proto::tipb::columnar_index_info::Index;
+    // FORCE INDEX can retain an inverted index even when its predicates did not
+    // pass the selectivity heuristic. Those predicates must also stay out of LM.
+    let has_inverted_index = |id: i64| {
+        ts.used_columnar_indexes.iter().any(|index| {
+            matches!(&index.query_info.index, Some(Index::InvertedQueryInfo(info)) if info.column_id == Some(id))
+        })
+    };
+    conds
+        .iter()
+        .filter(|cond| {
+            let columns = tidb_expr::simple_expr::extract_columns(cond);
+            !columns.is_empty()
+                && columns.iter().all(|column| forced_column_ids.contains(&column.unique_id))
+                && !(is_predicate_simple_compare(cond)
+                    && columns.iter().all(|column| has_inverted_index(column.id)))
+        })
+        .cloned()
+        .collect()
+}
+
 /// Go `predicatePushDownToTableScan`: pushes down some filter conditions to
 /// the table scan.
 fn predicate_push_down_to_table_scan(
     conds: &[Expression],
     ts: &mut PhysicalTableScan,
+    forced_column_ids: &[i64],
     selectivity: &dyn Fn(&[Expression]) -> Option<f64>,
 ) {
     if ts.has_full_text_index_push_down() {
+        return;
+    }
+    // A forced column list is exclusive from cost-based filter selection.
+    if !forced_column_ids.is_empty() {
+        let forced = forced_late_materialization_conds(conds, ts, forced_column_ids);
+        if !forced.is_empty() {
+            // Go `calcLateMaterializationSelectivity`.
+            ts.late_materialization_selectivity =
+                selectivity(&forced).unwrap_or(tidb_planner_core_cost::SELECTION_FACTOR);
+            ts.late_materialization_filter_condition = forced;
+        }
         return;
     }
     // group the conditions by columns and sort them by selectivity
@@ -233,17 +273,22 @@ fn is_predicate_simple_compare(cond: &Expression) -> bool {
 /// Go `handleTiFlashPredicatePushDown`: whether to use the table's inverted
 /// indexes, whether to push down the filter conditions to the table scan,
 /// and the scan's row count after them. `realtime_count` is Go's
-/// `ts.TblColHists.RealtimeCount`, `index_hints` the data source's.
+/// `ts.TblColHists.RealtimeCount`, `index_hints` the data source's, and
+/// `forced_column_ids` Go's `ts.ForcedLateMaterializationFilterColumnIDs`.
 pub fn handle_tiflash_predicate_push_down(
     ts: &mut PhysicalTableScan,
     realtime_count: i64,
     index_hints: &[tidb_ast::IndexHint],
     enable_late_materialization: bool,
+    forced_column_ids: &[i64],
     selectivity: &dyn Fn(&[Expression]) -> Option<f64>,
     skew_ratio: f64,
 ) {
-    // When the table is small, there is no need to push down the conditions.
-    if realtime_count <= TIFLASH_DATA_PACK_SIZE as i64 || ts.keep_order || ts.filter_condition.is_empty() {
+    // When the table is small, there is no need to push down the conditions,
+    // unless a hint forces their late materialization.
+    let small_table = realtime_count <= TIFLASH_DATA_PACK_SIZE as i64;
+    let forced_late_materialization = enable_late_materialization && !forced_column_ids.is_empty();
+    if (small_table && !forced_late_materialization) || ts.keep_order || ts.filter_condition.is_empty() {
         return;
     }
 
@@ -288,7 +333,8 @@ pub fn handle_tiflash_predicate_push_down(
     // Go's map from the indexed column's name to its inverted index: a later
     // index on the same column replaces an earlier one.
     let mut indexed_column_name_to_index_info: Vec<(String, tidb_model::GoShared<tidb_model::IndexInfo>)> = Vec::new();
-    if let Some(table) = &ts.table {
+    // The LM hint does not bypass the small-table heuristic for inverted indexes.
+    if let Some(table) = ts.table.as_ref().filter(|_| !small_table) {
         for index in table.read().indices.iter_deref() {
             let info = index.read();
             if info.is_public() && info.inverted_info.is_some() {
@@ -359,7 +405,7 @@ pub fn handle_tiflash_predicate_push_down(
             .filter(|cond| !tidb_expr::expr_util::predicates::contains(&selected_conditions, cond))
             .cloned()
             .collect();
-        predicate_push_down_to_table_scan(&remaining, ts, selectivity);
+        predicate_push_down_to_table_scan(&remaining, ts, forced_column_ids, selectivity);
     }
 
     // Update the row count of table scan.

@@ -123,8 +123,8 @@ pub fn build_copr_cache_key(
 pub struct CoprCacheValue {
     /// Cache key retained to detect hash collisions.
     pub key: Vec<u8>,
-    /// Encoded coprocessor response data, shared with the response it came
-    /// from and with every hit that restores it.
+    /// Encoded coprocessor response data, shared with every hit that restores
+    /// it.
     pub data: prost::bytes::Bytes,
     /// Transaction timestamp used to validate the result.
     pub timestamp: u64,
@@ -132,6 +132,8 @@ pub struct CoprCacheValue {
     pub region_id: u64,
     /// Region data version used to validate the result.
     pub region_data_version: u64,
+    /// The keys the cached response read, charged again by every hit.
+    pub keys_read: u64,
     /// Paging response range start.
     pub page_start: Option<Vec<u8>>,
     /// Paging response range end.
@@ -139,11 +141,11 @@ pub struct CoprCacheValue {
 }
 
 /// Go `coprCacheValueSize = unsafe.Sizeof(coprCacheValue{})` on the source's
-/// 64-bit target: four 24-byte slice headers and three 8-byte integers. The
+/// 64-bit target: four 24-byte slice headers and four 8-byte integers. The
 /// Rust value shares its data as `Bytes` (a 32-byte handle), so the Go
 /// constant, not `size_of::<Self>()`, keeps the cache's byte accounting
 /// identical to the source's.
-pub const GO_COPR_CACHE_VALUE_SIZE: usize = 120;
+pub const GO_COPR_CACHE_VALUE_SIZE: usize = 128;
 
 #[allow(clippy::len_without_is_empty)]
 impl CoprCacheValue {
@@ -436,8 +438,15 @@ impl CoprCache {
         // Go logs key-construction failure and continues the request without
         // cache fields; cache policy must never turn a valid SQL read into an
         // RPC error.
-        let Ok(key) = build_copr_cache_key(request) else {
-            return None;
+        let key = match build_copr_cache_key(request) {
+            Ok(key) => key,
+            Err(error) => {
+                tidb_logutil::bg_logger().warn(
+                    "Failed to build copr cache key",
+                    &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                );
+                return None;
+            }
         };
         let value = self.get(&key).filter(|value| {
             value.region_id == context.region_id && value.timestamp <= context.start_ts
@@ -495,10 +504,13 @@ impl CoprCache {
         }
 
         let value = CoprCacheValue {
-            data: response.data.clone(),
+            // A copy, as Go's: the response's own bytes are a slice of the
+            // connection's receive buffer and would keep all of it.
+            data: prost::bytes::Bytes::copy_from_slice(&response.data),
             timestamp: context.start_ts,
             region_id: context.region_id,
             region_data_version: response.cache_last_version,
+            keys_read: crate::cop_paging::processed_keys_of(response.exec_details_v2.as_deref()),
             page_start: response.range.as_ref().map(|range| range.start.to_vec()),
             page_end: response.range.as_ref().map(|range| range.end.to_vec()),
             ..CoprCacheValue::default()

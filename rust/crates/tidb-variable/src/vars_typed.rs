@@ -784,7 +784,7 @@ fn parse_pipelined_dml_resource_policy(value: &str) -> Option<crate::session_var
             "resolve_concurrency" => new_config.pipelined_resolve_lock_concurrency = concurrency(text)?,
             "write_throttle_ratio" => {
                 new_config.pipelined_write_throttle_ratio =
-                    crate::varsutil::parse_float(text).ok().filter(|ratio| (0.0..1.0).contains(ratio))?;
+                    crate::varsutil::parse_float(text).ok().filter(|ratio| !(*ratio < 0.0 || *ratio >= 1.0))?;
             }
             _ => return None,
         }
@@ -1507,6 +1507,12 @@ impl SessionVars {
     pub(crate) fn set_session_use_plan_baselines(&mut self, value: &str) -> Result<(), VarError> {
         self.use_plan_baselines = tidb_vardef::option_values::tidb_opt_on(value);
         Ok(())
+    }
+
+    /// Go's direct assignment of `SessionVars.UsePlanBaselines`, which leaves
+    /// the variable itself alone.
+    pub const fn set_use_plan_baselines(&mut self, enabled: bool) {
+        self.use_plan_baselines = enabled;
     }
 
     /// Go `SessionVars.UsePlanBaselines` (`tidb_use_plan_baselines`).

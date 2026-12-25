@@ -204,19 +204,15 @@ fn adjust_start_key(cp_op: Option<&Arc<dyn BackendCtx>>, start: &[u8], end: &[u8
         tidb_logutil::bg_logger().error(
             "invalid checkpoint key",
             &[
-                tidb_log::Field::new("last_process_key", tidb_log::Value::Str(hex_string(&cp_key))),
-                tidb_log::Field::new("start", tidb_log::Value::Str(hex_string(start))),
-                tidb_log::Field::new("end", tidb_log::Value::Str(hex_string(end))),
+                tidb_log::Field::new("last_process_key", tidb_log::Value::Str(tidb_goruntime::go_hex::encode_to_string(&cp_key))),
+                tidb_log::Field::new("start", tidb_log::Value::Str(tidb_goruntime::go_hex::encode_to_string(start))),
+                tidb_log::Field::new("end", tidb_log::Value::Str(tidb_goruntime::go_hex::encode_to_string(end))),
             ],
         );
         return (start.to_vec(), false);
     }
     let done = cp_key.as_slice() == end;
     (cp_key, done)
-}
-
-fn hex_string(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Go `TableScanTaskSource.generateTasks`.
@@ -1419,6 +1415,7 @@ impl<S: StoreClient + 'static> MergeTempIndexWorker<S> {
         let error = match step {
             Ok(BatchStep::Advanced { next_key, done, scanned, added, .. }) => {
                 self.total_count.fetch_add(scanned as i64, Ordering::SeqCst);
+                tidb_metrics::ddl_ingest_collector::ddl_set_temp_index_scan_and_merge(merge.physical_id, scanned, added);
                 return Ok(TempIdxResult { scan_count: scanned, add_count: added, next_key, done });
             }
             Ok(BatchStep::Interrupted) => PipelineError::Interrupted,

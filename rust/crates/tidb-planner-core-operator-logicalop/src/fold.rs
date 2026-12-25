@@ -113,6 +113,16 @@ pub enum Descend<D, U> {
     /// no `Down` at all, which is a rule bug, so [`fold_owned`] requires the
     /// lengths to match and pads with a clone-free `Default` otherwise.
     Children(Downs<D>),
+    /// Rewrite a two-child node's INNER child (the second) before its outer
+    /// one, with [`OwnedRewrite::inner_rewritten`] between the two. Go's
+    /// `LogicalApply.PruneColumns` needs it: what the pruned inner side still
+    /// reads decides what the outer side must produce.
+    InnerFirst {
+        /// What the outer child is asked, before `inner_rewritten`.
+        outer: D,
+        /// What the inner child is asked.
+        inner: D,
+    },
     /// Answer without touching the children at all. Go's `DataSource`,
     /// `LogicalCTE` and `LogicalTableDual` bodies do this.
     Stop(U),
@@ -144,6 +154,18 @@ pub trait OwnedRewrite {
         node: &mut LogicalPlan,
         down: Self::Down,
     ) -> Descend<Self::Down, Self::Up>;
+
+    /// Runs between the two children of a [`Descend::InnerFirst`] node:
+    /// `inner` is rewritten, `outer` is not, and `outer_down` is what it will
+    /// be asked. `node` holds no children here.
+    fn inner_rewritten(
+        &mut self,
+        _node: &mut LogicalPlan,
+        _outer: &LogicalPlan,
+        _inner: &mut LogicalPlan,
+        _outer_down: &mut Self::Down,
+    ) {
+    }
 
     /// Runs after the children have been rewritten and put back, and returns
     /// this node's replacement plus what it reports upward.
@@ -183,13 +205,20 @@ impl RewriteFailure {
 }
 
 /// A parked unit of work; see the module header.
-enum Task<D> {
+enum Task<D, U> {
     /// A node that has not been descended into, with what its parent asked.
     Enter(LogicalPlan, D),
     /// A node whose children have been MOVED OUT and which is waiting for
     /// `usize` results to appear on the `done` stack; the vector is its
     /// emptied child list, kept to hold the rewritten children again.
     Exit(LogicalPlan, usize, Vec<LogicalPlan>),
+    /// A [`Descend::InnerFirst`] node whose inner child's result is on top of
+    /// the `done` stack: the node, its outer child with what it is asked, and
+    /// the emptied child list.
+    Outer(LogicalPlan, LogicalPlan, D, Vec<LogicalPlan>),
+    /// The same node with only its inner child back, waiting for the outer
+    /// one; and what the inner one reported.
+    OuterDone(LogicalPlan, Vec<LogicalPlan>, U),
 }
 
 /// Rewrites `root` bottom-up with `rewrite`, without recursion.
@@ -206,7 +235,7 @@ where
 {
     // Inline for the plans most statements have: every rule pass folds the
     // tree, and a heap stack per pass was two allocations each.
-    let mut work: smallvec::SmallVec<[Task<R::Down>; 8]> = smallvec::SmallVec::new();
+    let mut work: smallvec::SmallVec<[Task<R::Down, R::Up>; 8]> = smallvec::SmallVec::new();
     work.push(Task::Enter(root, down));
     let mut done: smallvec::SmallVec<[(LogicalPlan, R::Up); 8]> = smallvec::SmallVec::new();
 
@@ -216,6 +245,15 @@ where
                 match rewrite.descend(&mut node, down) {
                     Descend::Stop(up) => done.push((node, up)),
                     Descend::Reenter(down) => work.push(Task::Enter(node, down)),
+                    Descend::InnerFirst { outer: outer_down, inner: inner_down } => {
+                        let mut children = node.base_mut().take_children();
+                        let inner = children.pop();
+                        let (Some(outer), Some(inner)) = (children.pop(), inner) else {
+                            unreachable!("only a two-child node rewrites its inner child first");
+                        };
+                        work.push(Task::Outer(node, outer, outer_down, children));
+                        work.push(Task::Enter(inner, inner_down));
+                    }
                     Descend::Children(mut downs) => {
                         // Park the parent WITHOUT its children; the children
                         // are pushed as their own work items. This is the step
@@ -232,6 +270,26 @@ where
                         }
                     }
                 }
+            }
+            Task::Outer(mut node, outer, mut outer_down, mut children) => {
+                let Some((mut inner, inner_up)) = done.pop() else {
+                    unreachable!("the inner child finished before its parent resumed");
+                };
+                rewrite.inner_rewritten(&mut node, &outer, &mut inner, &mut outer_down);
+                // The outer child is this same walk's next node; its result
+                // joins the inner one's in `Task::OuterDone`.
+                children.push(inner);
+                work.push(Task::OuterDone(node, children, inner_up));
+                work.push(Task::Enter(outer, outer_down));
+            }
+            Task::OuterDone(mut node, mut children, inner_up) => {
+                let Some((outer, outer_up)) = done.pop() else {
+                    unreachable!("the outer child finished before its parent resumed");
+                };
+                children.insert(0, outer);
+                node.set_children(children);
+                let ups = Ups::from_iter([outer_up, inner_up]);
+                done.push(rewrite.ascend(node, ups));
             }
             Task::Exit(mut node, child_count, mut children) => {
                 let mut ups = Ups::with_capacity(child_count);

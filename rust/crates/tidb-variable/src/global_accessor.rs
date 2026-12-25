@@ -66,13 +66,13 @@ pub trait GlobalVarAccessor: crate::GlobalSysvarAccessor + std::fmt::Debug {
         name: &str,
         value: String,
         zone: &tidb_datatype::SessionTimeZone,
-    ) -> Result<bool, VarError>;
+    ) -> Result<(), VarError>;
 
     /// Go `SetInstanceSysVar`.
     ///
     /// # Errors
     /// Go's scope and validation errors.
-    fn set_instance(&self, name: &str, value: String) -> Result<bool, VarError>;
+    fn set_instance(&self, name: &str, value: String) -> Result<(), VarError>;
 
     /// `SET GLOBAL name = DEFAULT`.
     ///
@@ -223,7 +223,7 @@ impl MockGlobalAccessor {
             .unwrap_or_else(|| crate::sysvar::effective_default(def)))
     }
 
-    fn store(&self, name: &str, value: String) -> Result<bool, VarError> {
+    fn store(&self, name: &str, value: String) -> Result<(), VarError> {
         let def = get_sys_var(name).ok_or_else(|| {
             tidb_terror::MysqlError::from_terror(
                 &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
@@ -241,9 +241,8 @@ impl MockGlobalAccessor {
             .vals
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let changed = vals.get(def.name) != Some(&value);
         vals.insert(def.name.to_owned(), value);
-        Ok(changed)
+        Ok(())
     }
 }
 
@@ -285,7 +284,7 @@ impl GlobalVarAccessor for MockGlobalAccessor {
         name: &str,
         value: String,
         _zone: &tidb_datatype::SessionTimeZone,
-    ) -> Result<bool, VarError> {
+    ) -> Result<(), VarError> {
         let def = get_sys_var(name).ok_or_else(|| {
             tidb_terror::MysqlError::from_terror(
                 &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
@@ -294,19 +293,18 @@ impl GlobalVarAccessor for MockGlobalAccessor {
         })?;
         let value = def
             .validate_in_scope(&value, crate::sysvar::SCOPE_GLOBAL)
-            .map(|validated| validated.value)
             .map_err(|error| crate::vars::validation_var_error(name, &value, error))?;
         self.store(name, value)
     }
 
-    fn set_instance(&self, name: &str, _value: String) -> Result<bool, VarError> {
+    fn set_instance(&self, name: &str, _value: String) -> Result<(), VarError> {
         get_sys_var(name).ok_or_else(|| {
             tidb_terror::MysqlError::from_terror(
                 &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
                     .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
             )
         })?;
-        Ok(false)
+        Ok(())
     }
 
     fn reset(&self, name: &str) -> Result<(), VarError> {

@@ -16,6 +16,7 @@ use fail::FailScenario;
 use log::info;
 use rand::thread_rng;
 use serial_test::serial;
+use tikv_client::transaction::gc::new_gc_resolve_lock_max_backoffer;
 use tikv_client::transaction::Client;
 use tikv_client::transaction::HeartbeatOption;
 use tikv_client::transaction::ResolveLocksOptions;
@@ -24,6 +25,7 @@ use tikv_client::CheckLevel;
 use tikv_client::Config;
 use tikv_client::Result;
 use tikv_client::RetryOptions;
+use tikv_client::TimestampExt;
 use tikv_client::TransactionClient;
 use tikv_client::TransactionOptions;
 
@@ -128,10 +130,8 @@ async fn txn_cleanup_locks_batch_size() -> Result<()> {
     let full_range = ..;
 
     configure_orphaned_prewrite_locks();
-    fail::cfg("before-cleanup-locks", "return").unwrap();
     defer! {{
         disable_orphaned_prewrite_locks();
-        fail::cfg("before-cleanup-locks", "off").unwrap();
     }}
 
     let client =
@@ -145,12 +145,11 @@ async fn txn_cleanup_locks_batch_size() -> Result<()> {
         async_commit_only: false,
         batch_size: 4,
     };
-    let res = client
+    client
         .cleanup_locks(full_range, &safepoint, options)
         .await?;
 
-    assert_eq!(res.resolved_locks, keys.len());
-    assert_eq!(count_locks(&client).await?, keys.len());
+    assert_eq!(count_locks(&client).await?, 0);
 
     scenario.teardown();
     Ok(())
@@ -346,11 +345,10 @@ async fn txn_resolve_locks() -> Result<()> {
 
     tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
 
-    let start_version = client.current_timestamp().await?;
-    let live_locks = client
-        .resolve_locks(locks, start_version, OPTIMISTIC_BACKOFF)
-        .await?;
-    assert!(live_locks.is_empty());
+    let start_version = client.current_timestamp().await?.version();
+    let bo = new_gc_resolve_lock_max_backoffer(Default::default());
+    let resolved = client.resolve_locks(&bo, start_version, locks).await?;
+    assert_eq!(resolved.ttl, 0);
     assert_eq!(count_locks(&client).await?, 0);
     must_rollbacked(&client, keys).await;
 

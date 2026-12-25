@@ -798,6 +798,10 @@ pub const TIDB_TTL_ENABLE_INDEX_SCAN: &str = "tidb_ttl_enable_index_scan";
 /// locks may upgrade to exclusive locks during pessimistic locking.
 pub const TIDB_ENABLE_SHARED_LOCK_UPGRADE: &str = "tidb_enable_shared_lock_upgrade";
 
+/// Go master `TiDBEnableOnDuplicateExpressionReuse` (f1303ccc41): whether the
+/// planner reuses expressions the ON DUPLICATE KEY UPDATE assignments share.
+pub const TIDB_ENABLE_ON_DUPLICATE_EXPRESSION_REUSE: &str = "tidb_enable_on_duplicate_expression_reuse";
+
 /// Go master `TiDBEnableTiKVShortCircuitExpression` (bb80c86a127): whether
 /// TiKV evaluates pushed-down expressions with short circuits.
 pub const TIDB_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION: &str = "tidb_enable_tikv_short_circuit_expression";

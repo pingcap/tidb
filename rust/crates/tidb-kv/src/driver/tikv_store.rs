@@ -483,11 +483,14 @@ impl TikvStore {
 }
 
 /// Go `config.Security.ClusterSecurity()` as client-rust takes it: the
-/// stored client configuration (Go `tikvcfg.GetGlobalConfig`) with the
-/// cluster TLS files `security` names.
+/// stored client configuration (Go `tikvcfg.GetGlobalConfig`) with its PD
+/// timeout and the cluster TLS files `security` names.
 #[must_use]
 pub fn cluster_security(security: &tidb_pd_client::ClusterSecurity) -> tikv_client::Config {
     let config = tikv_client::Config::clone(&tikv_client::config::get_global_config());
+    // Go `opt.WithCustomTimeoutOption(d.pdConfig.PDServerTimeout * time.Second)`.
+    let pd_timeout = std::time::Duration::from_secs(config.pd_client.pd_server_timeout);
+    let config = config.with_timeout(pd_timeout);
     if security.is_tls_enabled() {
         config.with_security(
             security.ca_path(),

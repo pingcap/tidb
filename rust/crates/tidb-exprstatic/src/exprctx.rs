@@ -905,7 +905,7 @@ mod tests {
         assert_eq!(collation, "gbk_chinese_ci");
         assert_eq!(
             (charset.to_owned(), collation.to_owned()),
-            session_vars.charset_info()
+            *session_vars.charset_info()
         );
 
         assert_eq!(

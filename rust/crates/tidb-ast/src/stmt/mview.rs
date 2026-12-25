@@ -16,13 +16,13 @@
 //! `CreateMaterializedViewStmt` .. `DropMaterializedViewLogStmt`, and
 //! `ast/misc.go`'s purge, cancel, refresh and compare statements).
 
-use crate::util::{back_quote, escape_string_literal, push_name_path};
+use crate::util::{back_quote, double_quotes, push_name_path};
 use crate::{Expr, NodeBox, QueryStmt, TableOption};
 
 /// Writes Go's `ctx.WriteString`: a single-quoted, escaped string.
 fn push_string(out: &mut String, value: &str) {
     out.push('\'');
-    out.push_str(&escape_string_literal(value));
+    out.push_str(&double_quotes(value));
     out.push('\'');
 }
 

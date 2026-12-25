@@ -154,6 +154,15 @@ enum CommitFailure {
 }
 
 impl SequenceCounter for ClusterSequenceCounter {
+    fn next_global_auto_id(&self) -> Result<i64, SequenceError> {
+        let mut transaction = self
+            .opener
+            .begin()
+            .map_err(|error| SequenceError::Store(error.to_string()))?;
+        let (stored, _) = self.read(&mut transaction).map_err(SequenceError::Store)?;
+        Ok(stored.wrapping_add(1))
+    }
+
     fn alloc_seq_cache(&self, info: &SequenceInfo) -> Result<(i64, i64, i64), SequenceError> {
         let size = if info.cache { info.cache_value } else { 1 };
         let mut conflicts = 0usize;

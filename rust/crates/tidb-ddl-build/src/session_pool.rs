@@ -98,6 +98,37 @@ pub trait DdlSysSession {
     ///
     /// The zone name is not one the session accepts.
     fn set_time_zone(&self, name: &str) -> Result<(), tidb_terror::MysqlError>;
+
+    /// Go `GetSessionVars().SetAnalyzeDistSQLScanConcurrency(n)`.
+    ///
+    /// # Errors
+    ///
+    /// The session's failure to set the variable.
+    fn set_analyze_dist_sql_scan_concurrency(&self, n: i64) -> Result<(), tidb_terror::MysqlError>;
+}
+
+/// Go `autoPreSplitStatsProvider` (`pkg/ddl/index_auto_presplit.go`): what
+/// the automatic index pre-split asks the statistics handle.
+pub trait AutoPreSplitStatsProvider: Send + Sync {
+    /// Go `GetPhysicalTableStats`; `None` stands for a `PseudoTable`.
+    fn get_physical_table_stats(
+        &self,
+        physical_table_id: i64,
+        tbl_info: &tidb_model::TableInfo,
+    ) -> Option<std::sync::Arc<tidb_stats::Table>>;
+
+    /// Go `ReadColumnDistributionStats`, on a session of its own under
+    /// `ctx`. `None` when the column has no histogram row.
+    ///
+    /// # Errors
+    ///
+    /// The read's own error.
+    fn read_column_distribution_stats(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        physical_table_id: i64,
+        col_info: &tidb_model::GoShared<tidb_model::ColumnInfo>,
+    ) -> Result<Option<tidb_stats::Column>, tidb_terror::MysqlError>;
 }
 
 /// Go `pkg/ddl/session.Pool` as the DDL package uses it: the sessions the
@@ -150,6 +181,12 @@ pub trait DdlSessionPool: Send + Sync {
     fn ddl_event_ch(
         &self,
     ) -> Option<tidb_goruntime::chan::Sender<tidb_ddl_notifier::SchemaChangeEvent>> {
+        None
+    }
+
+    /// Go `w.ddlCtx.statsHandle` as the automatic index pre-split reads it.
+    /// `None` where no node is bound.
+    fn auto_pre_split_stats_provider(&self) -> Option<std::sync::Arc<dyn AutoPreSplitStatsProvider>> {
         None
     }
 
@@ -268,6 +305,12 @@ pub trait DdlSessionPool: Send + Sync {
         Err(tidb_terror::MysqlError::unknown(
             "this DDL session pool has no store",
         ))
+    }
+
+    /// Go `ctx.GetDomain().GetGlobalVar(name)` over one of the pool's
+    /// sessions; `None` without a running node.
+    fn get_global_var(&self, _name: &str) -> Option<String> {
+        None
     }
 
     /// Go `sess.NewSession(sessPool.Get())`: a system session of the pool

@@ -18,7 +18,6 @@ crossbeam-channel = "0.5"
 parking_lot = "0.12"
 event-listener = "5.4"
 lock_api = "0.4"
-itoa = "1"
 libc = "0.2"
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }

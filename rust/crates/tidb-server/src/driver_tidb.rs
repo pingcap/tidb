@@ -99,6 +99,9 @@ impl QuerySession for Session {
     fn current_database(&self) -> &str {
         Session::current_database(self)
     }
+    fn session_alias(&self) -> &str {
+        self.vars().session_alias()
+    }
     fn auth_without_verification(&mut self) {
         Session::auth_without_verification(self);
     }
@@ -187,7 +190,7 @@ impl QuerySession for Session {
     }
 
     fn query_cancellation(&self) -> Option<Arc<dyn ActiveQueryCancellation>> {
-        Some(Arc::new(self.begin_query_cancellation()))
+        Some(Arc::new(self.begin_command()))
     }
 
     fn sql_killer(&self) -> Option<Arc<tidb_sqlkiller::SqlKiller>> {

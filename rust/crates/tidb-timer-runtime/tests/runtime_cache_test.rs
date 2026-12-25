@@ -33,7 +33,7 @@ use tidb_timeutil::{load_location, TimeZone};
 use common::new_test_timer;
 
 fn utc() -> TimeZone {
-    TimeZone::Named(chrono_tz::Tz::UTC)
+    TimeZone::Named(tidb_go_zoneinfo::Location::UTC)
 }
 
 /// Go `time.FixedZone(name, offset)`.

@@ -118,28 +118,6 @@ mod user_identity_serde {
     }
 }
 
-/// Go `time.Time.MarshalJSON`: RFC 3339 with nanosecond precision, trailing
-/// zeros in the fractional second removed. `chrono`'s own serde impls are
-/// behind a feature this crate does not enable, and would not match this
-/// trimming anyway.
-fn format_go_time(time: &DateTime<FixedOffset>) -> String {
-    let mut formatted = time.format("%Y-%m-%dT%H:%M:%S%.9f").to_string();
-    if formatted.contains('.') {
-        while formatted.ends_with('0') {
-            formatted.pop();
-        }
-        if formatted.ends_with('.') {
-            formatted.pop();
-        }
-    }
-    if time.offset().local_minus_utc() == 0 {
-        formatted.push('Z');
-    } else {
-        formatted.push_str(&time.format("%:z").to_string());
-    }
-    formatted
-}
-
 fn parse_go_time<E: serde::de::Error>(text: &str) -> Result<DateTime<FixedOffset>, E> {
     DateTime::parse_from_rfc3339(text).map_err(serde::de::Error::custom)
 }
@@ -163,17 +141,6 @@ impl<'de> serde::de::DeserializeSeed<'de> for GoTimeSeed<'_> {
         };
         *self.0 = parse_go_time(&text)?;
         Ok(())
-    }
-}
-
-mod go_time_serde {
-    use super::{format_go_time, DateTime, FixedOffset};
-
-    pub fn serialize<S: serde::Serializer>(
-        value: &DateTime<FixedOffset>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&format_go_time(value))
     }
 }
 
@@ -233,14 +200,14 @@ pub struct StatsWindowSettings {
     #[serde(
         rename = "window_start",
         default = "go_zero_time",
-        with = "go_time_serde"
+        serialize_with = "tidb_go_time_layout::go_time_json::serialize"
     )]
     pub window_start: DateTime<FixedOffset>,
     /// The window end time.
     #[serde(
         rename = "window_end",
         default = "go_zero_time",
-        with = "go_time_serde"
+        serialize_with = "tidb_go_time_layout::go_time_json::serialize"
     )]
     pub window_end: DateTime<FixedOffset>,
     /// How the window repeats.
@@ -325,8 +292,8 @@ impl serde::Serialize for StatsOptions {
         // Go emits the embedded struct's fields first, and skips them all when
         // the embedded pointer is nil.
         if let Some(window) = &self.stats_window_settings {
-            map.serialize_entry("window_start", &format_go_time(&window.window_start))?;
-            map.serialize_entry("window_end", &format_go_time(&window.window_end))?;
+            map.serialize_entry("window_start", &tidb_go_time_layout::go_time_json::marshal(&window.window_start).map_err(serde::ser::Error::custom)?)?;
+            map.serialize_entry("window_end", &tidb_go_time_layout::go_time_json::marshal(&window.window_end).map_err(serde::ser::Error::custom)?)?;
             map.serialize_entry("repeat_type", &window.repeat_type)?;
             map.serialize_entry("repeat_interval", &window.repeat_interval)?;
         }

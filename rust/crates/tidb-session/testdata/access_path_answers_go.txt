@@ -1,0 +1,894 @@
+## nulls_high_order
+create table t (id int primary key, a int, b int, c int, key ia(a), key icab(c, a, b))
+insert into t values (1, 2, null, 1), (2, null, 1, 1), (3, 1, 2, 2), (4, null, null, 2), (5, 3, 1, 1)
+create table tp (id int, a int, key ia(a)) partition by hash(id) partitions 3
+insert into tp select id, a from t
+create table tc (k varchar(10) primary key clustered, a int, key ia(a))
+insert into tc values ('x', 2), ('y', null), ('z', 1), ('w', null)
+explain format='plan_tree' select a from t use index(ia) order by a is null, a
+=> ROWS IndexReader|root||index:IndexFullScan;└─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:true, stats:pseudo
+select a from t use index(ia) order by a is null, a
+=> ROWS 1;2;3;NULL;NULL
+explain format='plan_tree' select a from t use index(ia) order by a is null desc, a desc
+=> ROWS IndexReader|root||index:IndexFullScan;└─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:true, desc, stats:pseudo
+select a from t use index(ia) order by a is null desc, a desc
+=> ROWS NULL;NULL;3;2;1
+explain format='plan_tree' select a from t use index(ia) order by a is null, a limit 2
+=> ROWS Limit|root||offset:0, count:2;└─IndexReader|root||index:Limit;  └─Limit|cop[tikv]||offset:0, count:2;    └─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:true, stats:pseudo
+select a from t use index(ia) order by a is null, a limit 2
+=> ROWS 1;2
+explain format='plan_tree' select a from t use index(ia) order by a is null desc, a desc limit 3
+=> ROWS Limit|root||offset:0, count:3;└─IndexReader|root||index:Limit;  └─Limit|cop[tikv]||offset:0, count:3;    └─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:true, desc, stats:pseudo
+select a from t use index(ia) order by a is null desc, a desc limit 3
+=> ROWS NULL;NULL;3
+explain format='plan_tree' select id from t use index(ia) order by a is null, a, id limit 4
+=> ROWS Limit|root||offset:0, count:4;└─IndexReader|root||index:Limit;  └─Limit|cop[tikv]||offset:0, count:4;    └─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:true, stats:pseudo
+select id from t use index(ia) order by a is null, a, id limit 4
+=> ROWS 3;1;5;2
+explain format='plan_tree' select id from t use index(ia) order by a is null desc, a desc, id desc limit 3
+=> ROWS Limit|root||offset:0, count:3;└─IndexReader|root||index:Limit;  └─Limit|cop[tikv]||offset:0, count:3;    └─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:true, desc, stats:pseudo
+select id from t use index(ia) order by a is null desc, a desc, id desc limit 3
+=> ROWS 4;2;5
+explain format='plan_tree' select a from t use index(ia) where a is null or a < 2 order by a is null, a
+=> ROWS IndexReader|root||index:IndexRangeScan;└─IndexRangeScan|cop[tikv]|table:t, index:ia(a)|range:[NULL,2), keep order:true, stats:pseudo
+select a from t use index(ia) where a is null or a < 2 order by a is null, a
+=> ROWS 1;NULL;NULL
+explain format='plan_tree' select a from t use index(ia) where a > 0 or a is null order by a is null, a
+=> ROWS IndexReader|root||index:IndexRangeScan;└─IndexRangeScan|cop[tikv]|table:t, index:ia(a)|range:[NULL,NULL], (0,+inf], keep order:true, stats:pseudo
+select a from t use index(ia) where a > 0 or a is null order by a is null, a
+=> ROWS 1;2;3;NULL;NULL
+explain format='plan_tree' select a from t use index(ia) where a > 1 order by a is null, a
+=> ROWS IndexReader|root||index:IndexRangeScan;└─IndexRangeScan|cop[tikv]|table:t, index:ia(a)|range:(1,+inf], keep order:true, stats:pseudo
+select a from t use index(ia) where a > 1 order by a is null, a
+=> ROWS 2;3
+explain format='plan_tree' select a, b from t use index(icab) where c = 1 order by a is null, a, b
+=> ROWS IndexReader|root||index:Projection;└─Projection|cop[tikv]||test.t.a, test.t.b;  └─IndexRangeScan|cop[tikv]|table:t, index:icab(c, a, b)|range:[1,1], keep order:true, stats:pseudo
+select a, b from t use index(icab) where c = 1 order by a is null, a, b
+=> ROWS 2|NULL;3|1;NULL|1
+explain format='plan_tree' select c, a, b from t use index(icab) where c in (1, 2) order by a is null, a, b
+=> ROWS Projection|root||test.t.c, test.t.a, test.t.b;└─IndexReader|root||index:IndexRangeScan;  └─IndexRangeScan|cop[tikv]|table:t, index:icab(c, a, b)|range:[1,1], [2,2], keep order:true, stats:pseudo
+select c, a, b from t use index(icab) where c in (1, 2) order by a is null, a, b
+=> ROWS 2|1|2;1|2|NULL;1|3|1;2|NULL|NULL;1|NULL|1
+explain format='plan_tree' select a from tp use index(ia) order by a is null, a limit 4
+=> ROWS Limit|root||offset:0, count:4;└─IndexReader|root|partition:all|index:Limit;  └─Limit|cop[tikv]||offset:0, count:4;    └─IndexFullScan|cop[tikv]|table:tp, index:ia(a)|keep order:true, stats:pseudo
+select a from tp use index(ia) order by a is null, a limit 4
+=> ROWS 1;2;3;NULL
+explain format='plan_tree' select k from tc use index(ia) order by a is null desc, a desc, k desc
+=> ROWS Projection|root||test.tc.k;└─IndexReader|root||index:IndexFullScan;  └─IndexFullScan|cop[tikv]|table:tc, index:ia(a)|keep order:true, desc, stats:pseudo
+select k from tc use index(ia) order by a is null desc, a desc, k desc
+=> ROWS y;w;x;z
+explain format='plan_tree' select a from t use index(ia) order by isnull(a) desc, a
+=> ROWS IndexReader|root||index:IndexFullScan;└─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:true, stats:pseudo
+select a from t use index(ia) order by isnull(a) desc, a
+=> ROWS NULL;NULL;1;2;3
+explain format='plan_tree' select a from t use index(ia) order by case when a is null then 1 else 0 end, a
+=> ROWS IndexReader|root||index:IndexFullScan;└─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:true, stats:pseudo
+select a from t use index(ia) order by case when a is null then 1 else 0 end, a
+=> ROWS 1;2;3;NULL;NULL
+explain format='plan_tree' select a from t use index(ia) order by case when a is null then 1 else 0 end, a limit 2
+=> ROWS Limit|root||offset:0, count:2;└─IndexReader|root||index:Limit;  └─Limit|cop[tikv]||offset:0, count:2;    └─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:true, stats:pseudo
+select a from t use index(ia) order by case when a is null then 1 else 0 end, a limit 2
+=> ROWS 1;2
+explain format='plan_tree' select a from t use index(ia) order by case when a is null then 1 else 0 end desc, a desc
+=> ROWS IndexReader|root||index:IndexFullScan;└─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:true, desc, stats:pseudo
+select a from t use index(ia) order by case when a is null then 1 else 0 end desc, a desc
+=> ROWS NULL;NULL;3;2;1
+explain format='plan_tree' select a from t use index(ia) order by case when a is null then 0 else 1 end, a desc
+=> ROWS IndexReader|root||index:IndexFullScan;└─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:true, desc, stats:pseudo
+select a from t use index(ia) order by case when a is null then 0 else 1 end, a desc
+=> ROWS NULL;NULL;3;2;1
+explain format='plan_tree' select a from t use index(ia) order by case when a is null then 0 else 1 end desc, a
+=> ROWS IndexReader|root||index:IndexFullScan;└─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:true, stats:pseudo
+select a from t use index(ia) order by case when a is null then 0 else 1 end desc, a
+=> ROWS 1;2;3;NULL;NULL
+explain format='plan_tree' select a from t use index(ia) order by case when a is not null then 0 else 1 end, a
+=> ROWS IndexReader|root||index:IndexFullScan;└─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:true, stats:pseudo
+select a from t use index(ia) order by case when a is not null then 0 else 1 end, a
+=> ROWS 1;2;3;NULL;NULL
+explain format='plan_tree' select a from t use index(ia) order by case when a is null then 1 end, a
+=> ROWS IndexReader|root||index:IndexFullScan;└─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:true, stats:pseudo
+select a from t use index(ia) order by case when a is null then 1 end, a
+=> ROWS 1;2;3;NULL;NULL
+explain format='plan_tree' select a from t use index(ia) order by case when a is null then 'z' else 'a' end, a
+=> ROWS IndexReader|root||index:IndexFullScan;└─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:true, stats:pseudo
+select a from t use index(ia) order by case when a is null then 'z' else 'a' end, a
+=> ROWS 1;2;3;NULL;NULL
+explain format='plan_tree' select a from t use index(ia) order by case when a is null then cast(1.5 as float) else cast(0.5 as float) end, a
+=> ROWS IndexReader|root||index:IndexFullScan;└─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:true, stats:pseudo
+select a from t use index(ia) order by case when a is null then cast(1.5 as float) else cast(0.5 as float) end, a
+=> ROWS 1;2;3;NULL;NULL
+explain format='plan_tree' select a from t use index(ia) order by case when a is null then X'01' else X'0002' end, a
+=> ROWS IndexReader|root||index:IndexFullScan;└─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:true, stats:pseudo
+select a from t use index(ia) order by case when a is null then X'01' else X'0002' end, a
+=> ROWS 1;2;3;NULL;NULL
+explain format='plan_tree' select a from t use index(ia) order by if(a is null, X'01', X'0002'), a
+=> ROWS IndexReader|root||index:IndexFullScan;└─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:true, stats:pseudo
+select a from t use index(ia) order by if(a is null, X'01', X'0002'), a
+=> ROWS 1;2;3;NULL;NULL
+explain format='plan_tree' select a from t use index(ia) order by case when a is null then X'0002' else b'1' end, a
+=> ROWS IndexReader|root||index:IndexFullScan;└─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:true, stats:pseudo
+select a from t use index(ia) order by case when a is null then X'0002' else b'1' end, a
+=> ROWS NULL;NULL;1;2;3
+explain format='plan_tree' select a from t use index(ia) order by if(a is null, 1, 0), a
+=> ROWS IndexReader|root||index:IndexFullScan;└─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:true, stats:pseudo
+select a from t use index(ia) order by if(a is null, 1, 0), a
+=> ROWS 1;2;3;NULL;NULL
+explain format='plan_tree' select a from t use index(ia) order by if(a is null, 0, 1), a
+=> ROWS IndexReader|root||index:IndexFullScan;└─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:true, stats:pseudo
+select a from t use index(ia) order by if(a is null, 0, 1), a
+=> ROWS NULL;NULL;1;2;3
+explain format='plan_tree' select a from t use index(ia) order by a is not null, a
+=> ROWS IndexReader|root||index:IndexFullScan;└─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:true, stats:pseudo
+select a from t use index(ia) order by a is not null, a
+=> ROWS NULL;NULL;1;2;3
+explain format='plan_tree' select id from t use index(ia) order by case when a is null then 1 else 0 end, a, id limit 4
+=> ROWS Limit|root||offset:0, count:4;└─IndexReader|root||index:Limit;  └─Limit|cop[tikv]||offset:0, count:4;    └─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:true, stats:pseudo
+select id from t use index(ia) order by case when a is null then 1 else 0 end, a, id limit 4
+=> ROWS 3;1;5;2
+explain format='plan_tree' select a, b from t use index(icab) where c = 1 order by case when a is null then 1 else 0 end, a, b
+=> ROWS IndexReader|root||index:Projection;└─Projection|cop[tikv]||test.t.a, test.t.b;  └─IndexRangeScan|cop[tikv]|table:t, index:icab(c, a, b)|range:[1,1], keep order:true, stats:pseudo
+select a, b from t use index(icab) where c = 1 order by case when a is null then 1 else 0 end, a, b
+=> ROWS 2|NULL;3|1;NULL|1
+explain format='plan_tree' select a, b from t use index(icab) where c = 1 order by a is null, a, b is null, b
+=> ROWS Projection|root||test.t.a, test.t.b;└─Sort|root||Column, test.t.a, Column, test.t.b;  └─Projection|root||test.t.a, test.t.b, isnull(test.t.a)->Column, isnull(test.t.b)->Column;    └─IndexReader|root||index:Projection;      └─Projection|cop[tikv]||test.t.a, test.t.b;        └─IndexRangeScan|cop[tikv]|table:t, index:icab(c, a, b)|range:[1,1], keep order:false, stats:pseudo
+select a, b from t use index(icab) where c = 1 order by a is null, a, b is null, b
+=> ROWS 2|NULL;3|1;NULL|1
+explain format='plan_tree' select a, count(*) from t use index(ia) group by a order by a is null, a
+=> ROWS Projection|root||test.t.a, Column;└─Sort|root||Column, test.t.a;  └─Projection|root||test.t.a, Column, isnull(test.t.a)->Column;    └─Projection|root||test.t.a, Column;      └─HashAgg|root||group by:test.t.a, funcs:count(Column)->Column, funcs:firstrow(test.t.a)->test.t.a;        └─IndexReader|root||index:HashAgg;          └─HashAgg|cop[tikv]||group by:test.t.a, funcs:count(1)->Column;            └─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:false, stats:pseudo
+select a, count(*) from t use index(ia) group by a order by a is null, a
+=> ROWS 1|1;2|1;3|1;NULL|2
+explain format='plan_tree' select /*+ merge_join(t1, t2) */ t1.a from t t1 left join t t2 on t1.a = t2.a order by t1.a is null, t1.a
+=> ROWS Projection|root||test.t.a;└─Sort|root||Column, test.t.a;  └─Projection|root||test.t.a, isnull(test.t.a)->Column;    └─MergeJoin|root||left outer join, left side:IndexReader, left key:test.t.a, right key:test.t.a;      ├─IndexReader(Build)|root||index:IndexFullScan;      │ └─IndexFullScan|cop[tikv]|table:t2, index:ia(a)|keep order:true, stats:pseudo;      └─IndexReader(Probe)|root||index:IndexFullScan;        └─IndexFullScan|cop[tikv]|table:t1, index:ia(a)|keep order:true, stats:pseudo
+select /*+ merge_join(t1, t2) */ t1.a from t t1 left join t t2 on t1.a = t2.a order by t1.a is null, t1.a
+=> ROWS 1;2;3;NULL;NULL
+explain format='plan_tree' select x.a from (select a from t use index(ia) order by a limit 10) x order by x.a is null, x.a
+=> ROWS Projection|root||test.t.a;└─Sort|root||Column, test.t.a;  └─Projection|root||test.t.a, isnull(test.t.a)->Column;    └─Limit|root||offset:0, count:10;      └─IndexReader|root||index:Limit;        └─Limit|cop[tikv]||offset:0, count:10;          └─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:true, stats:pseudo
+select x.a from (select a from t use index(ia) order by a limit 10) x order by x.a is null, x.a
+=> ROWS 1;2;3;NULL;NULL
+explain format='plan_tree' select /*+ use_index_merge(t, ia, icab) */ a from t where a = 1 or c = 2 order by a is null, a
+=> ROWS Projection|root||test.t.a;└─Sort|root||Column, test.t.a;  └─Projection|root||test.t.a, isnull(test.t.a)->Column;    └─Projection|root||test.t.a;      └─IndexMerge|root||type: union;        ├─IndexRangeScan(Build)|cop[tikv]|table:t, index:ia(a)|range:[1,1], keep order:false, stats:pseudo;        ├─IndexRangeScan(Build)|cop[tikv]|table:t, index:icab(c, a, b)|range:[2,2], keep order:false, stats:pseudo;        └─TableRowIDScan(Probe)|cop[tikv]|table:t|keep order:false, stats:pseudo
+select /*+ use_index_merge(t, ia, icab) */ a from t where a = 1 or c = 2 order by a is null, a
+=> ROWS 1;NULL
+explain format='plan_tree' select a from t use index(ia) order by case when a is null then 1 else 1 end, a
+=> ROWS Projection|root||test.t.a;└─Sort|root||Column, test.t.a;  └─Projection|root||test.t.a, case(isnull(test.t.a), 1, 1)->Column;    └─IndexReader|root||index:IndexFullScan;      └─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:false, stats:pseudo
+select a from t use index(ia) order by case when a is null then 1 else 1 end, a
+=> ROWS NULL;NULL;1;2;3
+explain format='plan_tree' select a from t use index(ia) order by case when a is null then cast(16777217 as float) else cast(16777216 as float) end, a
+=> ROWS Projection|root||test.t.a;└─Sort|root||Column, test.t.a;  └─Projection|root||test.t.a, case(isnull(test.t.a), 1.6777217e+07, 1.6777216e+07)->Column;    └─IndexReader|root||index:IndexFullScan;      └─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:false, stats:pseudo
+select a from t use index(ia) order by case when a is null then cast(16777217 as float) else cast(16777216 as float) end, a
+=> ROWS NULL;NULL;1;2;3
+explain format='plan_tree' select a from t use index(ia) order by case when a is null then b else 0 end, a
+=> ROWS Projection|root||test.t.a;└─Projection|root||test.t.a, test.t.b;  └─Sort|root||Column, test.t.a;    └─Projection|root||test.t.a, test.t.b, case(isnull(test.t.a), test.t.b, 0)->Column;      └─IndexLookUp|root||;        ├─IndexFullScan(Build)|cop[tikv]|table:t, index:ia(a)|keep order:false, stats:pseudo;        └─TableRowIDScan(Probe)|cop[tikv]|table:t|keep order:false, stats:pseudo
+select a from t use index(ia) order by case when a is null then b else 0 end, a
+=> ROWS NULL;1;2;3;NULL
+explain format='plan_tree' select a from t use index(ia) order by case when a is null then 1 when a > 2 then 2 else 0 end, a
+=> ROWS Projection|root||test.t.a;└─Sort|root||Column, test.t.a;  └─Projection|root||test.t.a, case(isnull(test.t.a), 1, gt(test.t.a, 2), 2, 0)->Column;    └─IndexReader|root||index:IndexFullScan;      └─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:false, stats:pseudo
+select a from t use index(ia) order by case when a is null then 1 when a > 2 then 2 else 0 end, a
+=> ROWS 1;2;NULL;NULL;3
+explain format='plan_tree' select a from t use index(ia) order by case when b is null then 1 else 0 end, a
+=> ROWS Projection|root||test.t.a;└─Projection|root||test.t.a, test.t.b;  └─Sort|root||Column, test.t.a;    └─Projection|root||test.t.a, test.t.b, case(isnull(test.t.b), 1, 0)->Column;      └─IndexLookUp|root||;        ├─IndexFullScan(Build)|cop[tikv]|table:t, index:ia(a)|keep order:false, stats:pseudo;        └─TableRowIDScan(Probe)|cop[tikv]|table:t|keep order:false, stats:pseudo
+select a from t use index(ia) order by case when b is null then 1 else 0 end, a
+=> ROWS NULL;1;3;NULL;2
+explain format='plan_tree' select a from t use index(ia) order by case when a is null then 1 else 0 end, b, a
+=> ROWS Projection|root||test.t.a;└─Projection|root||test.t.a, test.t.b;  └─Sort|root||Column, test.t.b, test.t.a;    └─Projection|root||test.t.a, test.t.b, case(isnull(test.t.a), 1, 0)->Column;      └─IndexLookUp|root||;        ├─IndexFullScan(Build)|cop[tikv]|table:t, index:ia(a)|keep order:false, stats:pseudo;        └─TableRowIDScan(Probe)|cop[tikv]|table:t|keep order:false, stats:pseudo
+select a from t use index(ia) order by case when a is null then 1 else 0 end, b, a
+=> ROWS 2;3;1;NULL;NULL
+begin
+insert into t values (6, null, 60, 3), (7, 0, 70, 3)
+explain format='plan_tree' select a from t use index(ia) order by a is null, a
+=> ROWS Projection|root||test.t.a;└─Sort|root||Column, test.t.a;  └─Projection|root||test.t.a, isnull(test.t.a)->Column;    └─Projection|root||test.t.a;      └─UnionScan|root||;        └─IndexReader|root||index:IndexFullScan;          └─IndexFullScan|cop[tikv]|table:t, index:ia(a)|keep order:false, stats:pseudo
+select a from t use index(ia) order by a is null, a
+=> ROWS 0;1;2;3;NULL;NULL;NULL
+rollback
+## nulls_high_correlated
+create table t (id int primary key, a int, b int, c int, key ia(a), key icab(c, a, b))
+insert into t values (1, 2, null, 1), (2, null, 1, 1), (3, 1, 2, 2), (4, null, null, 2), (5, 3, 1, 1)
+select id, (select t2.a from t t2 use index(icab) where t2.c = t1.c order by t2.a is null, t2.a limit 1) from t t1 order by id
+=> ROWS 1|2;2|2;3|1;4|1;5|2
+select id, (select t2.a from t t2 use index(icab) where t2.c = t1.c order by t2.a is null desc, t2.a desc limit 1) from t t1 order by id
+=> ROWS 1|NULL;2|NULL;3|NULL;4|NULL;5|NULL
+create table ti (id int primary key, c int, a int, b int, key ica(c, a))
+insert into ti values (1, 1, 5, 10), (2, 1, null, 40)
+create table o (id int primary key, x int)
+insert into o values (1, null), (2, 1)
+explain format='plan_tree' select o.id, (select i.b from ti i use index(ica) where i.c = o.x order by i.a is null, i.a limit 1) from o
+=> ROWS Projection|root||test.o.id, test.ti.b;└─Apply|root||CARTESIAN left outer join, left side:TableReader;  ├─TableReader(Build)|root||data:TableFullScan;  │ └─TableFullScan|cop[tikv]|table:o|keep order:false, stats:pseudo;  └─Projection(Probe)|root||test.ti.b;    └─Projection|root||test.ti.c, test.ti.a, test.ti.b;      └─IndexLookUp|root||limit embedded(offset:0, count:1);        ├─Limit(Build)|cop[tikv]||offset:0, count:1;        │ └─IndexRangeScan|cop[tikv]|table:i, index:ica(c, a)|range: decided by [eq(test.ti.c, test.o.x)], keep order:true, stats:pseudo;        └─TableRowIDScan(Probe)|cop[tikv]|table:i|keep order:false, stats:pseudo
+select o.id, (select i.b from ti i use index(ica) where i.c = o.x order by i.a is null desc, i.a desc limit 1) from o order by o.id
+=> ROWS 1|NULL;2|40
+select o.id, (select i.b from ti i use index(ica) where i.c = o.x order by i.a is null, i.a limit 1) from o order by o.id
+=> ROWS 1|NULL;2|10
+set sql_mode = ''
+create table tts (id int primary key, ts timestamp null, a int, b int, key itsa(ts, a))
+create table odt (id int primary key, dt datetime)
+insert into odt values (1, '2024-03-10 04:00:00'), (2, '2024-00-10 00:00:00')
+insert into tts values (1, '2024-03-10 04:00:00', null, 10), (2, '2024-03-10 04:00:00', 1, 20), (3, null, 0, 30)
+set sql_mode = default
+explain format='plan_tree' select o.id, (select i.b from tts i use index(itsa) where i.ts = o.dt order by i.a is null, i.a limit 1) from odt o
+=> ROWS Projection|root||test.odt.id, test.tts.b;└─Apply|root||CARTESIAN left outer join, left side:TableReader;  ├─TableReader(Build)|root||data:TableFullScan;  │ └─TableFullScan|cop[tikv]|table:o|keep order:false, stats:pseudo;  └─Projection(Probe)|root||test.tts.b;    └─TopN|root||Column, test.tts.a, offset:0, count:1;      └─Projection|root||test.tts.ts, test.tts.a, test.tts.b, isnull(test.tts.a)->Column;        └─IndexLookUp|root||;          ├─TopN(Build)|cop[tikv]||isnull(test.tts.a), test.tts.a, offset:0, count:1;          │ └─Selection|cop[tikv]||eq(test.tts.ts, test.odt.dt);          │   └─IndexRangeScan|cop[tikv]|table:i, index:itsa(ts, a)|range: decided by [eq(test.tts.ts, test.odt.dt)], keep order:false, stats:pseudo;          └─TableRowIDScan(Probe)|cop[tikv]|table:i|keep order:false, stats:pseudo
+explain format='plan_tree' select o.id, (select i.b from tts i where i.ts = o.dt order by i.a is null, i.a limit 1) from odt o order by o.id
+=> ROWS Projection|root||test.odt.id, test.tts.b;└─Apply|root||CARTESIAN left outer join, left side:TableReader;  ├─TableReader(Build)|root||data:TableFullScan;  │ └─TableFullScan|cop[tikv]|table:o|keep order:true, stats:pseudo;  └─Projection(Probe)|root||test.tts.b;    └─TopN|root||Column, test.tts.a, offset:0, count:1;      └─Projection|root||test.tts.ts, test.tts.a, test.tts.b, isnull(test.tts.a)->Column;        └─IndexLookUp|root||;          ├─TopN(Build)|cop[tikv]||isnull(test.tts.a), test.tts.a, offset:0, count:1;          │ └─Selection|cop[tikv]||eq(test.tts.ts, test.odt.dt);          │   └─IndexRangeScan|cop[tikv]|table:i, index:itsa(ts, a)|range: decided by [eq(test.tts.ts, test.odt.dt)], keep order:false, stats:pseudo;          └─TableRowIDScan(Probe)|cop[tikv]|table:i|keep order:false, stats:pseudo
+select o.id, (select i.b from tts i where i.ts = o.dt order by i.a is null, i.a limit 1) from odt o order by o.id
+=> ROWS 1|20;2|NULL
+explain format='plan_tree' select o.id, (select i.b from tts i where i.ts = o.dt order by i.a is null desc, i.a desc limit 1) from odt o order by o.id
+=> ROWS Projection|root||test.odt.id, test.tts.b;└─Apply|root||CARTESIAN left outer join, left side:TableReader;  ├─TableReader(Build)|root||data:TableFullScan;  │ └─TableFullScan|cop[tikv]|table:o|keep order:true, stats:pseudo;  └─Projection(Probe)|root||test.tts.b;    └─TopN|root||Column:desc, test.tts.a:desc, offset:0, count:1;      └─Projection|root||test.tts.ts, test.tts.a, test.tts.b, isnull(test.tts.a)->Column;        └─IndexLookUp|root||;          ├─TopN(Build)|cop[tikv]||isnull(test.tts.a):desc, test.tts.a:desc, offset:0, count:1;          │ └─Selection|cop[tikv]||eq(test.tts.ts, test.odt.dt);          │   └─IndexRangeScan|cop[tikv]|table:i, index:itsa(ts, a)|range: decided by [eq(test.tts.ts, test.odt.dt)], keep order:false, stats:pseudo;          └─TableRowIDScan(Probe)|cop[tikv]|table:i|keep order:false, stats:pseudo
+select o.id, (select i.b from tts i where i.ts = o.dt order by i.a is null desc, i.a desc limit 1) from odt o order by o.id
+=> ROWS 1|10;2|NULL
+explain format='plan_tree' select o.id, (select i.b from tts i use index(itsa) where i.ts = o.dt order by i.a is null, i.a limit 1) from odt o order by o.id
+=> ROWS Projection|root||test.odt.id, test.tts.b;└─Apply|root||CARTESIAN left outer join, left side:TableReader;  ├─TableReader(Build)|root||data:TableFullScan;  │ └─TableFullScan|cop[tikv]|table:o|keep order:true, stats:pseudo;  └─Projection(Probe)|root||test.tts.b;    └─TopN|root||Column, test.tts.a, offset:0, count:1;      └─Projection|root||test.tts.ts, test.tts.a, test.tts.b, isnull(test.tts.a)->Column;        └─IndexLookUp|root||;          ├─TopN(Build)|cop[tikv]||isnull(test.tts.a), test.tts.a, offset:0, count:1;          │ └─Selection|cop[tikv]||eq(test.tts.ts, test.odt.dt);          │   └─IndexRangeScan|cop[tikv]|table:i, index:itsa(ts, a)|range: decided by [eq(test.tts.ts, test.odt.dt)], keep order:false, stats:pseudo;          └─TableRowIDScan(Probe)|cop[tikv]|table:i|keep order:false, stats:pseudo
+select o.id, (select i.b from tts i use index(itsa) where i.ts = o.dt order by i.a is null, i.a limit 1) from odt o order by o.id
+=> ROWS 1|20;2|NULL
+explain format='plan_tree' select o.id, (select i.b from tts i use index(itsa) where i.ts = o.dt order by i.a is null desc, i.a desc limit 1) from odt o order by o.id
+=> ROWS Projection|root||test.odt.id, test.tts.b;└─Apply|root||CARTESIAN left outer join, left side:TableReader;  ├─TableReader(Build)|root||data:TableFullScan;  │ └─TableFullScan|cop[tikv]|table:o|keep order:true, stats:pseudo;  └─Projection(Probe)|root||test.tts.b;    └─TopN|root||Column:desc, test.tts.a:desc, offset:0, count:1;      └─Projection|root||test.tts.ts, test.tts.a, test.tts.b, isnull(test.tts.a)->Column;        └─IndexLookUp|root||;          ├─TopN(Build)|cop[tikv]||isnull(test.tts.a):desc, test.tts.a:desc, offset:0, count:1;          │ └─Selection|cop[tikv]||eq(test.tts.ts, test.odt.dt);          │   └─IndexRangeScan|cop[tikv]|table:i, index:itsa(ts, a)|range: decided by [eq(test.tts.ts, test.odt.dt)], keep order:false, stats:pseudo;          └─TableRowIDScan(Probe)|cop[tikv]|table:i|keep order:false, stats:pseudo
+select o.id, (select i.b from tts i use index(itsa) where i.ts = o.dt order by i.a is null desc, i.a desc limit 1) from odt o order by o.id
+=> ROWS 1|10;2|NULL
+## nulls_high_collation
+create table ts (id int primary key, s varchar(10) collate utf8mb4_general_ci, x int, key is_(s))
+insert into ts values (1, 'b', 1), (2, null, 2), (3, 'A', 3), (4, 'c', 4), (5, null, 5)
+set names utf8mb4 collate utf8mb4_general_ci
+explain format='plan_tree' select s, x from ts use index(is_) order by case when s is null then 'A' else 'a' end, s
+=> ROWS Projection|root||test.ts.s, test.ts.x;└─Sort|root||Column, test.ts.s;  └─Projection|root||test.ts.s, test.ts.x, case(isnull(test.ts.s), A, a)->Column;    └─IndexLookUp|root||;      ├─IndexFullScan(Build)|cop[tikv]|table:ts, index:is_(s)|keep order:false, stats:pseudo;      └─TableRowIDScan(Probe)|cop[tikv]|table:ts|keep order:false, stats:pseudo
+select s, x from ts use index(is_) order by case when s is null then 'A' else 'a' end, s
+=> ROWS NULL|2;NULL|5;A|3;b|1;c|4
+set names utf8mb4 collate utf8mb4_general_ci
+explain format='plan_tree' select s, x from ts use index(is_) order by if(s is null, 'A', 'a'), s
+=> ROWS Projection|root||test.ts.s, test.ts.x;└─Sort|root||Column, test.ts.s;  └─Projection|root||test.ts.s, test.ts.x, if(isnull(test.ts.s), A, a)->Column;    └─IndexLookUp|root||;      ├─IndexFullScan(Build)|cop[tikv]|table:ts, index:is_(s)|keep order:false, stats:pseudo;      └─TableRowIDScan(Probe)|cop[tikv]|table:ts|keep order:false, stats:pseudo
+select s, x from ts use index(is_) order by if(s is null, 'A', 'a'), s
+=> ROWS NULL|2;NULL|5;A|3;b|1;c|4
+set names utf8mb4 collate utf8mb4_general_ci
+explain format='plan_tree' select s, x from ts use index(is_) order by case when s is null then 'a ' else 'a' end, s
+=> ROWS Projection|root||test.ts.s, test.ts.x;└─Sort|root||Column, test.ts.s;  └─Projection|root||test.ts.s, test.ts.x, case(isnull(test.ts.s), a , a)->Column;    └─IndexLookUp|root||;      ├─IndexFullScan(Build)|cop[tikv]|table:ts, index:is_(s)|keep order:false, stats:pseudo;      └─TableRowIDScan(Probe)|cop[tikv]|table:ts|keep order:false, stats:pseudo
+select s, x from ts use index(is_) order by case when s is null then 'a ' else 'a' end, s
+=> ROWS NULL|2;NULL|5;A|3;b|1;c|4
+set names utf8mb4 collate utf8mb4_general_ci
+explain format='plan_tree' select s, x from ts use index(is_) order by if(s is null, 'a ', 'a'), s
+=> ROWS Projection|root||test.ts.s, test.ts.x;└─Sort|root||Column, test.ts.s;  └─Projection|root||test.ts.s, test.ts.x, if(isnull(test.ts.s), a , a)->Column;    └─IndexLookUp|root||;      ├─IndexFullScan(Build)|cop[tikv]|table:ts, index:is_(s)|keep order:false, stats:pseudo;      └─TableRowIDScan(Probe)|cop[tikv]|table:ts|keep order:false, stats:pseudo
+select s, x from ts use index(is_) order by if(s is null, 'a ', 'a'), s
+=> ROWS NULL|2;NULL|5;A|3;b|1;c|4
+set names utf8mb4 collate utf8mb4_bin
+explain format='plan_tree' select s, x from ts use index(is_) order by case when s is null then 'a ' else 'a' end, s
+=> ROWS Projection|root||test.ts.s, test.ts.x;└─Sort|root||Column, test.ts.s;  └─Projection|root||test.ts.s, test.ts.x, case(isnull(test.ts.s), a , a)->Column;    └─IndexLookUp|root||;      ├─IndexFullScan(Build)|cop[tikv]|table:ts, index:is_(s)|keep order:false, stats:pseudo;      └─TableRowIDScan(Probe)|cop[tikv]|table:ts|keep order:false, stats:pseudo
+select s, x from ts use index(is_) order by case when s is null then 'a ' else 'a' end, s
+=> ROWS NULL|2;NULL|5;A|3;b|1;c|4
+set names utf8mb4 collate utf8mb4_general_ci
+explain format='plan_tree' select s, x from ts use index(is_) order by case when s is null then 'B' else 'a' end, s
+=> ROWS Projection|root||test.ts.s, test.ts.x;└─IndexLookUp|root||;  ├─IndexFullScan(Build)|cop[tikv]|table:ts, index:is_(s)|keep order:true, stats:pseudo;  └─TableRowIDScan(Probe)|cop[tikv]|table:ts|keep order:false, stats:pseudo
+select s, x from ts use index(is_) order by case when s is null then 'B' else 'a' end, s
+=> ROWS A|3;b|1;c|4;NULL|2;NULL|5
+set names utf8mb4 collate utf8mb4_general_ci
+explain format='plan_tree' select s, x from ts use index(is_) order by if(s is null, 'B', 'a'), s
+=> ROWS Projection|root||test.ts.s, test.ts.x;└─IndexLookUp|root||;  ├─IndexFullScan(Build)|cop[tikv]|table:ts, index:is_(s)|keep order:true, stats:pseudo;  └─TableRowIDScan(Probe)|cop[tikv]|table:ts|keep order:false, stats:pseudo
+select s, x from ts use index(is_) order by if(s is null, 'B', 'a'), s
+=> ROWS A|3;b|1;c|4;NULL|2;NULL|5
+set names utf8mb4 collate utf8mb4_bin
+explain format='plan_tree' select s, x from ts use index(is_) order by case when s is null then 'B' else 'a' end, s
+=> ROWS Projection|root||test.ts.s, test.ts.x;└─IndexLookUp|root||;  ├─IndexFullScan(Build)|cop[tikv]|table:ts, index:is_(s)|keep order:true, stats:pseudo;  └─TableRowIDScan(Probe)|cop[tikv]|table:ts|keep order:false, stats:pseudo
+select s, x from ts use index(is_) order by case when s is null then 'B' else 'a' end, s
+=> ROWS NULL|2;NULL|5;A|3;b|1;c|4
+set names utf8mb4 collate utf8mb4_general_ci
+explain format='plan_tree' select s, x from ts use index(is_) order by case when s is null then 'B' collate utf8mb4_bin else 'a' end, s
+=> ROWS Projection|root||test.ts.s, test.ts.x;└─IndexLookUp|root||;  ├─IndexFullScan(Build)|cop[tikv]|table:ts, index:is_(s)|keep order:true, stats:pseudo;  └─TableRowIDScan(Probe)|cop[tikv]|table:ts|keep order:false, stats:pseudo
+select s, x from ts use index(is_) order by case when s is null then 'B' collate utf8mb4_bin else 'a' end, s
+=> ROWS NULL|2;NULL|5;A|3;b|1;c|4
+## nulls_high_plan_cache
+create table t (id int primary key, a int, c int, key ia(a), key ica(c, a))
+insert into t values (1, 2, 1), (2, null, 1), (3, 1, 2), (4, null, 2), (5, 3, 1)
+set @@tidb_enable_prepared_plan_cache = 1
+prepare st from 'select a from t use index(ia) where a <=> ? or a <=> ? order by a is null, a'
+set @x = 1, @y = 3
+execute st using @x, @y
+=> ROWS 1;3
+execute st using @x, @y
+=> ROWS 1;3
+select @@last_plan_from_cache
+=> ROWS 1
+set @x = null
+execute st using @x, @y
+=> ROWS 3;NULL;NULL
+prepare st from 'select a from t use index(ica) where c = ? order by a is null desc, a desc limit 2'
+set @x = 1
+execute st using @x
+=> ROWS NULL;3
+set @x = 2
+execute st using @x
+=> ROWS NULL;1
+select @@last_plan_from_cache
+=> ROWS 1
+create table t2 (c int, a int, key k(c, a))
+insert into t2 values (1, 7), (2, 3), (3, 1), (1, null)
+prepare st from 'select c, a from t2 use index(k) where c = ? or c = ? order by a is null, a'
+set @x = 1, @y = 3
+execute st using @x, @y
+=> ROWS 3|1;1|7;1|NULL
+execute st using @x, @y
+=> ROWS 3|1;1|7;1|NULL
+select @@last_plan_from_cache
+=> ROWS 1
+set @y = 2
+execute st using @x, @y
+=> ROWS 2|3;1|7;1|NULL
+set @y = 3
+execute st using @x, @y
+=> ROWS 3|1;1|7;1|NULL
+prepare st from 'select c, a from t2 use index(k) where c = ? or c = ? order by a'
+set @x = 1, @y = 3
+execute st using @x, @y
+=> ROWS 1|NULL;3|1;1|7
+execute st using @x, @y
+=> ROWS 1|NULL;3|1;1|7
+select @@last_plan_from_cache
+=> ROWS 1
+set @y = 2
+execute st using @x, @y
+=> ROWS 1|NULL;2|3;1|7
+prepare st from 'select c, a from t2 use index(k) where c in (?, ?) order by a is null, a'
+set @x = 1, @y = 3
+execute st using @x, @y
+=> ROWS 3|1;1|7;1|NULL
+execute st using @x, @y
+=> ROWS 3|1;1|7;1|NULL
+select @@last_plan_from_cache
+=> ROWS 1
+set @y = 2
+execute st using @x, @y
+=> ROWS 2|3;1|7;1|NULL
+set @y = 3
+execute st using @x, @y
+=> ROWS 3|1;1|7;1|NULL
+prepare st from 'select c, a from t2 use index(k) where c in (?, ?) order by a'
+set @x = 1, @y = 3
+execute st using @x, @y
+=> ROWS 1|NULL;3|1;1|7
+execute st using @x, @y
+=> ROWS 1|NULL;3|1;1|7
+select @@last_plan_from_cache
+=> ROWS 1
+set @y = 2
+execute st using @x, @y
+=> ROWS 1|NULL;2|3;1|7
+prepare st from 'select a from t use index(ia) order by case when a is null then ? else ? end, a'
+set @x = 1, @y = 0
+execute st using @x, @y
+=> ROWS 1;2;3;NULL;NULL
+set @x = 0, @y = 1
+execute st using @x, @y
+=> ROWS NULL;NULL;1;2;3
+## large_in_lists_on_a_unique_key
+create table p (id bigint primary key, state varchar(20) not null)
+create table i (id bigint primary key, p_id bigint not null, e_id bigint not null, excluded tinyint not null, unique key uk(p_id,e_id), key pe(p_id,excluded,e_id), key ep(excluded,p_id,e_id))
+insert into p with recursive c(n) as (select 1 union all select n+1 from c where n<1000) select n, if(n%9=0,'pending','paid') from c
+insert into i select p.id*10+k, p.id, p.id*10+k, (p.id*10+k)%6=0 from p join (select 0 k union all select 1 union all select 2 union all select 3 union all select 4 union all select 5) d
+analyze table p all columns
+analyze table i all columns
+set @@tidb_opt_range_max_count = 800
+explain format='plan_tree' select count(*), sum(i.id) from p join i on p.id=i.p_id where p.state in ('paid','pending') and i.excluded=0 and p.id in (100,107,114,121,128,135,142,149,156,163,170,177,184,191,198,205,212,219,226,233,240,247,254,261,268,275,282,289,296,303,310,317,324,331,338,345,352,359,366,373) and i.e_id in (1001,1071,1141,1211,1281,1351,1421,1491,1561,1631,1701,1771,1841,1911,1981,2051,2121,2191,2261,2331)
+=> ROWS HashAgg|root||funcs:count(1)->Column, funcs:sum(Column)->Column;└─Projection|root||cast(test.i.id, decimal(20,0) BINARY)->Column;  └─MergeJoin|root||inner join, left key:test.p.id, right key:test.i.p_id;    ├─Selection(Build)|root||eq(test.i.excluded, 0);    │ └─Batch_Point_Get|root|table:i, index:uk(p_id, e_id)|keep order:true, desc:false;    └─Selection(Probe)|root||in(test.p.state, "paid", "pending");      └─Batch_Point_Get|root|table:p|handle:[100 107 114 121 128 135 142 149 156 163 170 177 184 191 198 205 212 219 226 233 240 247 254 261 268 275 282 289 296 303 310 317 324 331 338 345 352 359 366 373], keep order:true, desc:false
+set @@tidb_opt_range_max_count = 799
+explain format='plan_tree' select count(*), sum(i.id) from p join i on p.id=i.p_id where p.state in ('paid','pending') and i.excluded=0 and p.id in (100,107,114,121,128,135,142,149,156,163,170,177,184,191,198,205,212,219,226,233,240,247,254,261,268,275,282,289,296,303,310,317,324,331,338,345,352,359,366,373) and i.e_id in (1001,1071,1141,1211,1281,1351,1421,1491,1561,1631,1701,1771,1841,1911,1981,2051,2121,2191,2261,2331)
+=> ROWS HashAgg|root||funcs:count(1)->Column, funcs:sum(Column)->Column;└─Projection|root||cast(test.i.id, decimal(20,0) BINARY)->Column;  └─MergeJoin|root||inner join, left key:test.p.id, right key:test.i.p_id;    ├─Selection(Build)|root||eq(test.i.excluded, 0);    │ └─Batch_Point_Get|root|table:i, index:uk(p_id, e_id)|keep order:true, desc:false;    └─Selection(Probe)|root||in(test.p.state, "paid", "pending");      └─Batch_Point_Get|root|table:p|handle:[100 107 114 121 128 135 142 149 156 163 170 177 184 191 198 205 212 219 226 233 240 247 254 261 268 275 282 289 296 303 310 317 324 331 338 345 352 359 366 373], keep order:true, desc:false
+select count(*), sum(i.id) from p join i on p.id=i.p_id where p.state in ('paid','pending') and i.excluded=0 and p.id in (100,107,114,121,128,135,142,149,156,163,170,177,184,191,198,205,212,219,226,233,240,247,254,261,268,275,282,289,296,303,310,317,324,331,338,345,352,359,366,373) and i.e_id in (1001,1071,1141,1211,1281,1351,1421,1491,1561,1631,1701,1771,1841,1911,1981,2051,2121,2191,2261,2331)
+=> ROWS 20|33320
+explain format='plan_tree' select count(*), sum(i.id) from p join i on p.id=i.p_id where p.state in ('paid','pending') and i.excluded=0 and p.id in (100,107) and i.e_id in (1001,1071)
+=> ROWS StreamAgg|root||funcs:count(1)->Column, funcs:sum(Column)->Column;└─Projection|root||cast(test.i.id, decimal(20,0) BINARY)->Column;  └─MergeJoin|root||inner join, left key:test.p.id, right key:test.i.p_id;    ├─Selection(Build)|root||eq(test.i.excluded, 0);    │ └─Batch_Point_Get|root|table:i, index:uk(p_id, e_id)|keep order:true, desc:false;    └─Selection(Probe)|root||in(test.p.state, "paid", "pending");      └─Batch_Point_Get|root|table:p|handle:[100 107], keep order:true, desc:false
+explain format='plan_tree' select count(*), sum(e_id) from i where p_id in (100,107,114,121,128,135,142,149,156,163,170,177,184,191,198,205,212,219,226,233) and e_id in (1001,1071,1141,1211,1281,1351,1421,1491,1561,1631,1701,1771,1841,1911,1981,2051,2121,2191,2261,2331,2401,2471,2541,2611,2681,2751,2821,2891,2961,3031,3101,3171,3241,3311,3381,3451,3521,3591,3661,3731)
+=> ROWS StreamAgg|root||funcs:count(Column)->Column, funcs:sum(Column)->Column;└─IndexReader|root||index:StreamAgg;  └─StreamAgg|cop[tikv]||funcs:count(1)->Column, funcs:sum(test.i.e_id)->Column;    └─Selection|cop[tikv]||in(test.i.e_id, 1001, 1071, 1141, 1211, 1281, 1351, 1421, 1491, 1561, 1631, 1701, 1771, 1841, 1911, 1981, 2051, 2121, 2191, 2261, 2331, 2401, 2471, 2541, 2611, 2681, 2751, 2821, 2891, 2961, 3031, 3101, 3171, 3241, 3311, 3381, 3451, 3521, 3591, 3661, 3731);      └─IndexRangeScan|cop[tikv]|table:i, index:uk(p_id, e_id)|range:[100,100], [107,107], [114,114], [121,121], [128,128], [135,135], [142,142], [149,149], [156,156], [163,163], [170,170], [177,177], [184,184], [191,191], [198,198], [205,205], [212,212], [219,219], [226,226], [233,233], keep order:false
+select count(*), sum(e_id) from i where p_id in (100,107,114,121,128,135,142,149,156,163,170,177,184,191,198,205,212,219,226,233) and e_id in (1001,1071,1141,1211,1281,1351,1421,1491,1561,1631,1701,1771,1841,1911,1981,2051,2121,2191,2261,2331,2401,2471,2541,2611,2681,2751,2821,2891,2961,3031,3101,3171,3241,3311,3381,3451,3521,3591,3661,3731)
+=> ROWS 20|33320
+explain format='plan_tree' select count(*), sum(e_id), sum(excluded) from i where p_id in (100,107,114,121,128,135,142,149,156,163,170,177,184,191,198,205,212,219,226,233) and e_id in (1001,1071,1141,1211,1281,1351,1421,1491,1561,1631,1701,1771,1841,1911,1981,2051,2121,2191,2261,2331,2401,2471,2541,2611,2681,2751,2821,2891,2961,3031,3101,3171,3241,3311,3381,3451,3521,3591,3661,3731)
+=> ROWS HashAgg|root||funcs:count(1)->Column, funcs:sum(Column)->Column, funcs:sum(Column)->Column;└─Projection|root||cast(test.i.e_id, decimal(20,0) BINARY)->Column, cast(test.i.excluded, decimal(3,0) BINARY)->Column;  └─Batch_Point_Get|root|table:i, index:uk(p_id, e_id)|keep order:false, desc:false
+select count(*), sum(e_id), sum(excluded) from i where p_id in (100,107,114,121,128,135,142,149,156,163,170,177,184,191,198,205,212,219,226,233) and e_id in (1001,1071,1141,1211,1281,1351,1421,1491,1561,1631,1701,1771,1841,1911,1981,2051,2121,2191,2261,2331,2401,2471,2541,2611,2681,2751,2821,2891,2961,3031,3101,3171,3241,3311,3381,3451,3521,3591,3661,3731)
+=> ROWS 20|33320|0
+set @@tidb_opt_range_max_count = 0
+explain format='plan_tree' select count(*), sum(i.id) from p join i on p.id=i.p_id where p.state in ('paid','pending') and i.excluded=0 and p.id in (100,107,114,121,128,135,142,149,156,163,170,177,184,191,198,205,212,219,226,233,240,247,254,261,268,275,282,289,296,303,310,317,324,331,338,345,352,359,366,373) and i.e_id in (1001,1071,1141,1211,1281,1351,1421,1491,1561,1631,1701,1771,1841,1911,1981,2051,2121,2191,2261,2331)
+=> ROWS HashAgg|root||funcs:count(1)->Column, funcs:sum(Column)->Column;└─Projection|root||cast(test.i.id, decimal(20,0) BINARY)->Column;  └─MergeJoin|root||inner join, left key:test.p.id, right key:test.i.p_id;    ├─Selection(Build)|root||eq(test.i.excluded, 0);    │ └─Batch_Point_Get|root|table:i, index:uk(p_id, e_id)|keep order:true, desc:false;    └─Selection(Probe)|root||in(test.p.state, "paid", "pending");      └─Batch_Point_Get|root|table:p|handle:[100 107 114 121 128 135 142 149 156 163 170 177 184 191 198 205 212 219 226 233 240 247 254 261 268 275 282 289 296 303 310 317 324 331 338 345 352 359 366 373], keep order:true, desc:false
+set @@tidb_opt_range_max_count = 32
+explain format='plan_tree' select count(*), sum(i.id) from p join i on p.id=i.p_id where p.state in ('paid','pending') and i.excluded=0 and p.id in (100,107,114,121,128,135,142,149,156,163,170,177,184,191,198,205,212,219,226,233,240,247,254,261,268,275,282,289,296,303,310,317,324,331,338,345,352,359,366,373) and i.e_id in (1001,1071,1141,1211,1281,1351,1421,1491,1561,1631,1701,1771,1841,1911,1981,2051,2121,2191,2261,2331)
+=> ROWS HashAgg|root||funcs:count(1)->Column, funcs:sum(Column)->Column;└─Projection|root||cast(test.i.id, decimal(20,0) BINARY)->Column;  └─MergeJoin|root||inner join, left key:test.p.id, right key:test.i.p_id;    ├─Selection(Build)|root||eq(test.i.excluded, 0);    │ └─Batch_Point_Get|root|table:i, index:uk(p_id, e_id)|keep order:true, desc:false;    └─Selection(Probe)|root||in(test.p.state, "paid", "pending");      └─Batch_Point_Get|root|table:p|handle:[100 107 114 121 128 135 142 149 156 163 170 177 184 191 198 205 212 219 226 233 240 247 254 261 268 275 282 289 296 303 310 317 324 331 338 345 352 359 366 373], keep order:true, desc:false
+set @@tidb_opt_range_max_count = default
+## correlated_index_merge_orders
+create table t (id int primary key, a int, b int, c int, key ia(a), key ib(b), key iac(a,c), key ibc(b,c))
+insert into t values (1,1,2,3),(2,2,1,5),(3,null,3,1),(4,3,3,2),(5,1,1,9),(6,2,null,4)
+create table o (id int primary key, x int, y int)
+insert into o values (1,1,3),(2,2,2),(3,null,1),(4,9,9)
+explain format='plan_tree' select o.id, (select /*+ use_index_merge(t, ia, ib) no_decorrelate() */ count(*) from t where t.a=o.x or t.b=o.y) from o
+=> ROWS Projection|root||test.o.id, Column;└─Apply|root||CARTESIAN left outer join, left side:TableReader;  ├─TableReader(Build)|root||data:TableFullScan;  │ └─TableFullScan|cop[tikv]|table:o|keep order:false, stats:pseudo;  └─MaxOneRow(Probe)|root||;    └─StreamAgg|root||funcs:count(Column)->Column;      └─TableReader|root||data:StreamAgg;        └─StreamAgg|cop[tikv]||funcs:count(1)->Column;          └─Selection|cop[tikv]||or(eq(test.t.a, test.o.x), eq(test.t.b, test.o.y));            └─TableFullScan|cop[tikv]|table:t|keep order:false, stats:pseudo
+select o.id, (select /*+ use_index_merge(t, ia, ib) no_decorrelate() */ count(*) from t where t.a=o.x or t.b=o.y) from o
+=> ROWS 1|4;2|3;3|2;4|0
+explain format='plan_tree' select o.id, (select /*+ use_index_merge(t, iac, ibc) no_decorrelate() */ c from t where t.a=o.x or t.b=o.y order by c limit 1) from o
+=> ROWS Projection|root||test.o.id, test.t.c;└─Apply|root||CARTESIAN left outer join, left side:TableReader;  ├─TableReader(Build)|root||data:TableFullScan;  │ └─TableFullScan|cop[tikv]|table:o|keep order:false, stats:pseudo;  └─MaxOneRow(Probe)|root||;    └─TopN|root||test.t.c, offset:0, count:1;      └─TableReader|root||data:TopN;        └─TopN|cop[tikv]||test.t.c, offset:0, count:1;          └─Selection|cop[tikv]||or(eq(test.t.a, test.o.x), eq(test.t.b, test.o.y));            └─TableFullScan|cop[tikv]|table:t|keep order:false, stats:pseudo
+select o.id, (select /*+ use_index_merge(t, iac, ibc) no_decorrelate() */ c from t where t.a=o.x or t.b=o.y order by c limit 1) from o
+=> ROWS 1|1;2|3;3|5;4|NULL
+explain format='plan_tree' select /*+ use_index_merge(t, iac, ibc) no_order_index(t, iac) */ c from t where a=1 or b=2 order by c limit 1
+=> ROWS TopN|root||test.t.c, offset:0, count:1;└─IndexLookUp|root||;  ├─IndexFullScan(Build)|cop[tikv]|table:t, index:iac(a, c)|keep order:false, stats:pseudo;  └─TopN(Probe)|cop[tikv]||test.t.c, offset:0, count:1;    └─Selection|cop[tikv]||or(eq(test.t.a, 1), eq(test.t.b, 2));      └─TableRowIDScan|cop[tikv]|table:t|keep order:false, stats:pseudo
+explain format='plan_tree' select /*+ use_index_merge(t, iac, ibc) */ c from t where a in (1,2) or b=2 order by c limit 1
+=> ROWS Projection|root||test.t.c;└─Projection|root||test.t.a, test.t.b, test.t.c;  └─IndexMerge|root||type: union, limit embedded(offset:0, count:1);    ├─Limit(Build)|cop[tikv]||offset:0, count:1;    │ └─IndexRangeScan|cop[tikv]|table:t, index:iac(a, c)|range:[1,1], [2,2], keep order:true, stats:pseudo;    ├─Limit(Build)|cop[tikv]||offset:0, count:1;    │ └─IndexRangeScan|cop[tikv]|table:t, index:ibc(b, c)|range:[2,2], keep order:true, stats:pseudo;    └─TableRowIDScan(Probe)|cop[tikv]|table:t|keep order:false, stats:pseudo
+create table nh (a int, b int, key(a))
+insert into nh values (1,2),(3,4)
+explain format='plan_tree' select * from nh order by _tidb_rowid
+=> ROWS Projection|root||test.nh.a, test.nh.b;└─TableReader|root||data:TableFullScan;  └─TableFullScan|cop[tikv]|table:nh|keep order:true, stats:pseudo
+explain format='plan_tree' select * from nh order by _tidb_rowid desc limit 1
+=> ROWS Limit|root||offset:0, count:1;└─TableReader|root||data:Limit;  └─Limit|cop[tikv]||offset:0, count:1;    └─TableFullScan|cop[tikv]|table:nh|keep order:true, desc, stats:pseudo
+explain format='plan_tree' select o.id, (select t.c from t use index(iac) where t.a=o.x order by t.c limit 1) from o
+=> ROWS Projection|root||test.o.id, test.t.c;└─Apply|root||CARTESIAN left outer join, left side:TableReader;  ├─TableReader(Build)|root||data:TableFullScan;  │ └─TableFullScan|cop[tikv]|table:o|keep order:false, stats:pseudo;  └─Limit(Probe)|root||offset:0, count:1;    └─IndexReader|root||index:Limit;      └─Limit|cop[tikv]||offset:0, count:1;        └─IndexRangeScan|cop[tikv]|table:t, index:iac(a, c)|range: decided by [eq(test.t.a, test.o.x)], keep order:true, stats:pseudo
+explain format='plan_tree' select o.id, (select /*+ no_decorrelate() */ t.c from t use index(iac) where t.a in (1,2) and t.id > o.x order by t.c limit 1) from o
+=> ROWS Projection|root||test.o.id, test.t.c;└─Apply|root||CARTESIAN left outer join, left side:TableReader;  ├─TableReader(Build)|root||data:TableFullScan;  │ └─TableFullScan|cop[tikv]|table:o|keep order:false, stats:pseudo;  └─MaxOneRow(Probe)|root||;    └─Limit|root||offset:0, count:1;      └─IndexReader|root||index:Limit;        └─Limit|cop[tikv]||offset:0, count:1;          └─Selection|cop[tikv]||gt(test.t.id, test.o.x);            └─IndexRangeScan|cop[tikv]|table:t, index:iac(a, c)|range:[1,1], [2,2], keep order:true, stats:pseudo
+select o.id, (select /*+ no_decorrelate() */ t.c from t use index(iac) where t.a in (1,2) and t.id > o.x order by t.c limit 1) from o
+=> ROWS 1|4;2|4;3|NULL;4|NULL
+## backoff_estimates_have_a_floor
+set @@global.tidb_enable_auto_analyze='OFF'
+create table t(a int, b varchar(20), c int, d int as (mod(c, 2)) stored, primary key(a, c), index iabc(a, b, c), index iabd(a, b, d))
+insert into t(a, b, c) select x.a, concat('v', mod(y.a, 50)), y.a from (with recursive x as (select 1 as a union all select a + 1 from x where a < 300) select a from x) as x, (with recursive y as (select 1 as a union all select a + 1 from y where a < 100) select a from y) as y
+insert into t(a, b, c) select 999, case when mod(y.a, 5) < 2 then 'big' when mod(y.a, 100) = 2 then 'mid' else concat('u', y.a) end, y.a from (select (x.a - 1) * 100 + y.a as a from (with recursive x as (select 1 as a union all select a + 1 from x where a < 120) select a from x) as x, (with recursive y as (select 1 as a union all select a + 1 from y where a < 100) select a from y) as y) as y
+set @@session.tidb_analyze_version=2
+set @@tidb_stats_load_sync_wait=60000
+analyze table t
+select count(*) from t where a = 999 and b = 'big'
+=> ROWS 4800
+explain format='brief' select c from t use index(iabc) where a = 999 and b = 'big'
+=> ROWS IndexReader|4620.00|root||index:Projection;└─Projection|4620.00|cop[tikv]||test.t.c;  └─IndexRangeScan|4620.00|cop[tikv]|table:t, index:iabc(a, b, c)|range:[999 "big",999 "big"], keep order:false
+explain format='brief' select d from t use index(iabd) where a = 999 and b = 'big'
+=> ROWS IndexReader|4620.00|root||index:Projection;└─Projection|4620.00|cop[tikv]||test.t.d;  └─IndexRangeScan|4800.00|cop[tikv]|table:t, index:iabd(a, b, d)|range:[999 "big",999 "big"], keep order:false
+explain format='brief' select c from t use index(iabc) where a = 999 and b = 'mid'
+=> ROWS IndexReader|64.14|root||index:Projection;└─Projection|64.14|cop[tikv]||test.t.c;  └─IndexRangeScan|64.14|cop[tikv]|table:t, index:iabc(a, b, c)|range:[999 "mid",999 "mid"], keep order:false
+explain format='brief' select c from t use index(iabc) where a = 7 and b = 'v7'
+=> ROWS IndexReader|11.95|root||index:Projection;└─Projection|11.95|cop[tikv]||test.t.c;  └─IndexRangeScan|11.95|cop[tikv]|table:t, index:iabc(a, b, c)|range:[7 "v7",7 "v7"], keep order:false
+create table t2(a int, b int, c int, index iabc(a, b, c))
+insert into t2 select case when y.a <= 4800 then 1 when y.a <= 8400 then 2 else 3 end, case when y.a <= 4800 then 1 when y.a <= 8400 then 2 else 3 end, mod(y.a, 2) from (select (x.a - 1) * 100 + y.a as a from (with recursive x as (select 1 as a union all select a + 1 from x where a < 120) select a from x) as x, (with recursive y as (select 1 as a union all select a + 1 from y where a < 100) select a from y) as y) as y
+analyze table t2
+explain format='brief' select c from t2 use index(iabc) where a = 1 and b = 1
+=> ROWS IndexReader|4800.00|root||index:Projection;└─Projection|4800.00|cop[tikv]||test.t2.c;  └─IndexRangeScan|4800.00|cop[tikv]|table:t2, index:iabc(a, b, c)|range:[1 1,1 1], keep order:false
+## partitioned_point_plans
+create table rp(a int primary key, b int) partition by range(a) (partition p0 values less than (10), partition p1 values less than (20))
+insert into rp values (1,1),(11,11)
+explain select * from rp where a in (100,200)
+=> ROWS Batch_Point_Get_1|2.00|root|table:rp|handle:[100 200], keep order:false, desc:false
+select * from rp where a in (100,200)
+=> ROWS 
+explain select * from rp where a in (1,100,11)
+=> ROWS Batch_Point_Get_1|3.00|root|table:rp, partition:p0,p1|handle:[1 11], keep order:false, desc:false
+select * from rp where a in (1,100,11)
+=> ROWS 1|1;11|11
+explain select * from rp where a = 100
+=> ROWS Point_Get_1|1.00|root|table:rp, partition:dual|handle:100
+select * from rp where a = 100
+=> ROWS 
+create table ru(a int, b int, unique key(a)) partition by range(a) (partition p0 values less than (10), partition p1 values less than (20))
+insert into ru values (1,1),(11,11)
+explain select * from ru where a in (100,200)
+=> ROWS Batch_Point_Get_1|2.00|root|table:ru, index:a(a)|keep order:false, desc:false
+explain select * from ru where a in (1,100,11)
+=> ROWS Batch_Point_Get_1|3.00|root|table:ru, partition:p0,p1, index:a(a)|keep order:false, desc:false
+select * from ru where a in (1,100,11)
+=> ROWS 1|1;11|11
+explain select * from ru where a=11
+=> ROWS Point_Get_1|1.00|root|table:ru, partition:p1, index:a(a)|
+explain select * from ru partition(p0) where a=11
+=> ROWS Point_Get_1|1.00|root|table:ru, partition:dual, index:a(a)|
+explain select * from ru partition(p1) where a=11
+=> ROWS Point_Get_1|1.00|root|table:ru, partition:p1, index:a(a)|
+select * from ru partition(p1) where a=11
+=> ROWS 11|11
+select * from ru partition(p0) where a=11
+=> ROWS 
+explain select * from ru where a=100
+=> ROWS Point_Get_1|1.00|root|table:ru, partition:dual, index:a(a)|
+explain select * from rp partition(p0) where a=11
+=> ROWS Point_Get_1|1.00|root|table:rp, partition:dual|handle:11
+explain select * from rp partition(p1) where a=11
+=> ROWS Point_Get_1|1.00|root|table:rp, partition:p1|handle:11
+explain select * from rp partition(px) where a=11
+=> ROWS Point_Get_1|1.00|root|table:rp, partition:dual|handle:11
+explain select * from ru partition(px) where a=11
+=> ROWS Point_Get_1|1.00|root|table:ru, partition:dual, index:a(a)|
+create table rc(a varchar(10), b int, primary key(a) clustered) partition by key(a) partitions 3
+insert into rc values ('x',1),('y',2),('Z',3)
+explain select * from rc where a='x'
+=> ROWS Point_Get_1|1.00|root|table:rc, partition:p0, clustered index:PRIMARY(a)|
+explain select * from rc partition(p1) where a='x'
+=> ROWS Point_Get_1|1.00|root|table:rc, partition:dual, clustered index:PRIMARY(a)|
+explain select * from rc where a in ('x','y')
+=> ROWS TableReader_6|25.00|root|partition:p0,p1|data:TableRangeScan_5;└─TableRangeScan_5|25.00|cop[tikv]|table:rc|range:["x","x"], ["y","y"], keep order:false, stats:pseudo
+select * from rc where a='z'
+=> ROWS 
+create table rn(a varchar(10) collate utf8mb4_general_ci, b int, unique key(a)) partition by list columns(a) (partition p0 values in ('a','B'), partition p1 values in ('c'))
+insert into rn values ('A',1),('b',2),('C',3)
+explain select * from rn where a='A'
+=> ROWS Point_Get_1|1.00|root|table:rn, partition:p0, index:a(a)|
+select * from rn where a='A'
+=> ROWS A|1
+select * from rn where a='B'
+=> ROWS b|2
+prepare rs from 'select * from rn where a=?'
+set @x='B',@y='c',@z='q'
+execute rs using @x
+=> ROWS b|2
+execute rs using @y
+=> ROWS C|3
+execute rs using @z
+=> ROWS 
+prepare rt from 'select * from ru where a=?'
+set @x=11,@y=1,@z=100
+execute rt using @x
+=> ROWS 11|11
+execute rt using @y
+=> ROWS 1|1
+execute rt using @z
+=> ROWS 
+execute rt using @x
+=> ROWS 11|11
+select @@last_plan_from_cache
+=> ROWS 1
+prepare ru2 from 'select * from ru where a in (?,?)'
+execute ru2 using @x,@y
+=> ROWS 11|11;1|1
+execute ru2 using @x,@z
+=> ROWS 11|11
+execute ru2 using @z,@z
+=> ROWS 
+prepare rp2 from 'select * from rp where a in (?,?)'
+execute rp2 using @x,@y
+=> ROWS 11|11;1|1
+execute rp2 using @x,@z
+=> ROWS 11|11
+execute rp2 using @z,@z
+=> ROWS 
+execute rp2 using @y,@y
+=> ROWS 1|1
+select @@last_plan_from_cache
+=> ROWS 1
+prepare rf from 'select * from rp where a in (?,?) for update'
+begin
+execute rf using @x,@y
+=> ROWS 11|11;1|1
+execute rf using @z,@y
+=> ROWS 1|1
+commit
+prepare up from 'update ru set b=b+1 where a=?'
+execute up using @x
+execute up using @z
+select @@last_plan_from_cache
+=> ROWS 1
+execute up using @y
+select * from ru order by a
+=> ROWS 1|2;11|12
+explain update ru set b=b+1 where a=11
+=> ROWS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:ru, partition:p1, index:a(a)|
+=> NEXTGEN ROWS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:ru, partition:p1, index:a(a)|lock
+explain delete from ru partition(p0) where a=11
+=> ROWS Delete_2|N/A|root||N/A;└─Point_Get_1|1.00|root|table:ru, partition:dual, index:a(a)|
+=> NEXTGEN ROWS Delete_2|N/A|root||N/A;└─Point_Get_1|1.00|root|table:ru, partition:dual, index:a(a)|lock
+explain delete from rc where a='x'
+=> ROWS Delete_2|N/A|root||N/A;└─Point_Get_1|1.00|root|table:rc, partition:p0, clustered index:PRIMARY(a)|
+=> NEXTGEN ROWS Delete_2|N/A|root||N/A;└─Point_Get_1|1.00|root|table:rc, partition:p0, clustered index:PRIMARY(a)|lock
+## planner_leftovers
+create table t16(id int primary key,b int,d varchar(10))
+insert into t16 values(1,1,'a'),(2,100,'b')
+prepare s from 'select id from t16 x where (x.b < ? or (x.d = ? and x.b <= ?)) and x.d = ?'
+set @a=2,@b='b',@c=100,@d='a'
+execute s using @a,@b,@c,@d
+=> ROWS 1
+set @b='a'
+execute s using @a,@b,@c,@d
+=> ROWS 1
+select @@last_plan_from_cache
+=> ROWS 0
+create table t17(id int primary key, b int, c int, key ic(c))
+prepare s17 from 'select /*+ order_index(t17, ic) */ * from t17 where b = ?'
+set @a=1
+execute s17 using @a
+=> ERR 1815 Internal : Can't find a proper physical plan for this query
+prepare s172 from 'select /*+ order_index(t17, ic) use_index_merge(t17) */ * from t17 where b=?'
+execute s172 using @a
+=> ERR 1815 Internal : Can't find a proper physical plan for this query
+create table z1(id int primary key,a int,b int,c int,f int,key ic(c))
+prepare s18 from 'select x.b from z1 x where exists (select /*+ no_decorrelate() */ 1 from z1 y where y.c < ? and x.c = y.c)'
+execute s18 using @a
+=> ROWS 
+explain select x.b from z1 x where not exists (select /*+ no_decorrelate() */ 1 from z1 y where y.c < NULL and x.c = y.c)
+=> ROWS Apply_13|8000.00|root||CARTESIAN anti semi join, left side:TableReader_15;├─TableReader_15(Build)|10000.00|root||data:TableFullScan_14;│ └─TableFullScan_14|10000.00|cop[tikv]|table:x|keep order:false, stats:pseudo;└─TableDual_16(Probe)|0.00|root||rows:0
+create table pt(a int primary key, b int) partition by hash(a) partitions 4
+insert into pt values (2,22),(5,55),(6,66),(15,15)
+set tidb_partition_prune_mode='static'
+explain select * from pt where a in (2,15)
+=> ROWS Batch_Point_Get_1|2.00|root|table:pt, partition:p2,p3|handle:[2 15], keep order:false, desc:false
+explain select * from pt where a in (2,15,6)
+=> ROWS Batch_Point_Get_1|3.00|root|table:pt, partition:p2,p3|handle:[2 15 6], keep order:false, desc:false
+explain select * from pt partition(p1) where a in (2,5,6)
+=> ROWS Batch_Point_Get_7|3.00|root|table:pt, partition:p1|handle:[5], keep order:false, desc:false
+explain select * from pt partition(p1,p2) where a in (2,5,6)
+=> ROWS PartitionUnion_9|6.00|root||;├─Batch_Point_Get_11|3.00|root|table:pt, partition:p1|handle:[5], keep order:false, desc:false;└─Batch_Point_Get_12|3.00|root|table:pt, partition:p2|handle:[2 6], keep order:false, desc:false
+create table pu(a int, b int, unique key(a)) partition by hash(a) partitions 4
+insert into pu values (2,22),(5,55),(6,66),(15,15)
+explain select * from pu where a in (2,15,6)
+=> ROWS Batch_Point_Get_1|3.00|root|table:pu, partition:p2,p3, index:a(a)|keep order:false, desc:false
+select * from pu where a in (2,15,6) order by a
+=> ROWS 2|22;6|66;15|15
+create table pc(a varchar(10) primary key clustered, b int) partition by key(a) partitions 4
+insert into pc values ('2',22),('5',55),('6',66),('15',15)
+explain select * from pc where a in ('2','15','6')
+=> ROWS PartitionUnion_9|90.00|root||;├─Batch_Point_Get_11|3.00|root|table:pc, partition:p0, clustered index:PRIMARY(a)|keep order:false, desc:false;├─Batch_Point_Get_12|3.00|root|table:pc, partition:p1, clustered index:PRIMARY(a)|keep order:false, desc:false;└─Batch_Point_Get_13|3.00|root|table:pc, partition:p2, clustered index:PRIMARY(a)|keep order:false, desc:false
+select * from pc where a in ('2','15','6') order by a
+=> ROWS 15|15;2|22;6|66
+prepare s11 from 'select * from pt where a in (?,?,?)'
+set @a=2,@b=5,@c=6
+execute s11 using @a,@b,@c
+=> ROWS 2|22;5|55;6|66
+execute s11 using @a,@b,@c
+=> ROWS 2|22;5|55;6|66
+select @@last_plan_from_cache
+=> ROWS 0
+execute s11 using @a,@b,@b
+=> ROWS 2|22;5|55
+select @@last_plan_from_cache
+=> ROWS 0
+execute s11 using @a,@b,@b
+=> ROWS 2|22;5|55
+select @@last_plan_from_cache
+=> ROWS 0
+set tidb_partition_prune_mode='dynamic'
+prepare s12 from 'select * from pt where a in (?,?,?)'
+execute s12 using @a,@b,@c
+=> ROWS 2|22;5|55;6|66
+execute s12 using @a,@b,@b
+=> ROWS 2|22;5|55
+select @@last_plan_from_cache
+=> ROWS 1
+create table ex(a int primary key, b int)
+prepare s13 from 'select * from ex where a in (?,?,?)'
+execute s13 using @a,@b,@c
+=> ROWS 
+execute s13 using @a,@b,@b
+=> ROWS 
+select @@last_plan_from_cache
+=> ROWS 1
+explain select a,b from nh2 order by a is null, a
+=> ERR 1146 Table 'test.nh2' doesn't exist
+create table g10(a int, b int, c int, key iab(a,b), unique key u(b,c))
+explain select * from g10 where b=1 and c in (1,2,3,4,5,6,7,8,9,10)
+=> ROWS Batch_Point_Get_5|10.00|root|table:g10, index:u(b, c)|keep order:false, desc:false
+## batch_point_get_orders
+create table pt(a int primary key, b int) partition by hash(a) partitions 4
+insert into pt values (2,22),(5,55),(6,66),(15,15)
+prepare s12 from 'select * from pt where a in (?,?,?)'
+set @a=2,@b=5,@c=6
+execute s12 using @a,@b,@c
+=> ROWS 2|22;5|55;6|66
+explain select * from pt where a in (@a,@b,@c)
+=> ROWS TableReader_6|3.00|root|partition:p1,p2|data:TableRangeScan_5;└─TableRangeScan_5|3.00|cop[tikv]|table:pt|range:[2,2], [5,5], [6,6], keep order:false, stats:pseudo
+select * from pt where a in (@a,@b,@c)
+=> RS 2|22;5|55;6|66
+explain select * from pt where a in (2,5,6) and b>0
+=> ROWS TableReader_7|1.00|root|partition:p1,p2|data:Selection_6;└─Selection_6|1.00|cop[tikv]||gt(test.pt.b, 0);  └─TableRangeScan_5|3.00|cop[tikv]|table:pt|range:[2,2], [5,5], [6,6], keep order:false, stats:pseudo
+select * from pt where a in (2,5,6) and b>0
+=> RS 2|22;5|55;6|66
+## batch_point_get_orders_when_prepared
+create table pt(a int primary key, b int) partition by hash(a) partitions 4
+insert into pt values (2,22),(5,55),(6,66),(15,15)
+select * from pt where a in (2,5,6)
+=> ROWS 2|22;5|55;6|66
+select * from pt where a in (6,5,2)
+=> ROWS 6|66;5|55;2|22
+explain select * from pt where a in (6,5,2)
+=> ROWS Batch_Point_Get_1|3.00|root|table:pt, partition:p1,p2|handle:[6 5 2], keep order:false, desc:false
+prepare s12 from 'select * from pt where a in (?,?,?)'
+set @a=2,@b=5,@c=6
+execute s12 using @a,@b,@c
+=> ROWS 2|22;5|55;6|66
+execute s12 using @a,@b,@c
+=> ROWS 2|22;5|55;6|66
+execute s12 using @c,@b,@a
+=> ROWS 6|66;5|55;2|22
+prepare s13 from 'select * from pt where a in (2,5,6)'
+execute s13
+=> ROWS 2|22;5|55;6|66
+## leading_over_static_partitions
+create table l1(a int, b int, c int)
+create table l3(a int, b int, d decimal(10,0), key ib(b)) partition by hash(a) partitions 2
+create table l4(a int, b decimal(10,0), c int)
+set tidb_partition_prune_mode='static'
+explain select /*+ leading(y,x) */ x.c, y.b from l1 x join l3 y on x.b = y.b
+=> ROWS HashJoin_14|12487.50|root||inner join, equal:[eq(test.l1.b, test.l3.b)];├─TableReader_29(Build)|9990.00|root||data:Selection_28;│ └─Selection_28|9990.00|cop[tikv]||not(isnull(test.l1.b));│   └─TableFullScan_27|10000.00|cop[tikv]|table:x|keep order:false, stats:pseudo;└─PartitionUnion_30(Probe)|19980.00|root||;  ├─IndexReader_33|9990.00|root||index:IndexFullScan_32;  │ └─IndexFullScan_32|9990.00|cop[tikv]|table:y, partition:p0, index:ib(b)|keep order:false, stats:pseudo;  └─IndexReader_35|9990.00|root||index:IndexFullScan_34;    └─IndexFullScan_34|9990.00|cop[tikv]|table:y, partition:p1, index:ib(b)|keep order:false, stats:pseudo
+explain select /*+ leading(y,x) */ x.c, y.b from l4 x join l3 y on x.b = y.b
+=> ROWS HashJoin_17|12500.00|root||inner join, equal:[eq(test.l4.b, Column#11)];├─TableReader_31(Build)|10000.00|root||data:TableFullScan_30;│ └─TableFullScan_30|10000.00|cop[tikv]|table:x|keep order:false, stats:pseudo;└─Projection_34(Probe)|20000.00|root||test.l3.b, cast(test.l3.b, decimal(10,0) BINARY)->Column#11;  └─PartitionUnion_35|20000.00|root||;    ├─IndexReader_40|10000.00|root||index:IndexFullScan_39;    │ └─IndexFullScan_39|10000.00|cop[tikv]|table:y, partition:p0, index:ib(b)|keep order:false, stats:pseudo;    └─IndexReader_44|10000.00|root||index:IndexFullScan_43;      └─IndexFullScan_43|10000.00|cop[tikv]|table:y, partition:p1, index:ib(b)|keep order:false, stats:pseudo
+explain select /*+ leading(x,y) */ x.c, y.b from l4 x join l3 y on x.b = y.b
+=> ROWS HashJoin_17|12500.00|root||inner join, equal:[eq(test.l4.b, Column#11)];├─TableReader_31(Build)|10000.00|root||data:TableFullScan_30;│ └─TableFullScan_30|10000.00|cop[tikv]|table:x|keep order:false, stats:pseudo;└─Projection_34(Probe)|20000.00|root||test.l3.b, cast(test.l3.b, decimal(10,0) BINARY)->Column#11;  └─PartitionUnion_35|20000.00|root||;    ├─IndexReader_40|10000.00|root||index:IndexFullScan_39;    │ └─IndexFullScan_39|10000.00|cop[tikv]|table:y, partition:p0, index:ib(b)|keep order:false, stats:pseudo;    └─IndexReader_44|10000.00|root||index:IndexFullScan_43;      └─IndexFullScan_43|10000.00|cop[tikv]|table:y, partition:p1, index:ib(b)|keep order:false, stats:pseudo
+explain select /*+ leading(y,x) */ x.c, y.b from l4 x join l3 y on x.b = y.b join l1 z on z.a=x.a
+=> ROWS HashJoin_23|15609.38|root||inner join, equal:[eq(test.l4.b, Column#16)];├─HashJoin_36(Build)|12487.50|root||inner join, equal:[eq(test.l4.a, test.l1.a)];│ ├─TableReader_55(Build)|9990.00|root||data:Selection_54;│ │ └─Selection_54|9990.00|cop[tikv]||not(isnull(test.l1.a));│ │   └─TableFullScan_53|10000.00|cop[tikv]|table:z|keep order:false, stats:pseudo;│ └─TableReader_52(Probe)|9990.00|root||data:Selection_51;│   └─Selection_51|9990.00|cop[tikv]||not(isnull(test.l4.a));│     └─TableFullScan_50|10000.00|cop[tikv]|table:x|keep order:false, stats:pseudo;└─Projection_66(Probe)|20000.00|root||test.l3.b, cast(test.l3.b, decimal(10,0) BINARY)->Column#16;  └─PartitionUnion_67|20000.00|root||;    ├─IndexReader_72|10000.00|root||index:IndexFullScan_71;    │ └─IndexFullScan_71|10000.00|cop[tikv]|table:y, partition:p0, index:ib(b)|keep order:false, stats:pseudo;    └─IndexReader_76|10000.00|root||index:IndexFullScan_75;      └─IndexFullScan_75|10000.00|cop[tikv]|table:y, partition:p1, index:ib(b)|keep order:false, stats:pseudo
+explain select /*+ leading(y) */ x.c, y.b from l1 x join l3 y on x.b = y.b join l1 z on z.a=x.a
+=> ROWS HashJoin_22|15593.77|root||inner join, equal:[eq(test.l1.b, test.l3.b)];├─HashJoin_35(Build)|12475.01|root||inner join, equal:[eq(test.l1.a, test.l1.a)];│ ├─TableReader_54(Build)|9990.00|root||data:Selection_53;│ │ └─Selection_53|9990.00|cop[tikv]||not(isnull(test.l1.a));│ │   └─TableFullScan_52|10000.00|cop[tikv]|table:z|keep order:false, stats:pseudo;│ └─TableReader_51(Probe)|9980.01|root||data:Selection_50;│   └─Selection_50|9980.01|cop[tikv]||not(isnull(test.l1.a)), not(isnull(test.l1.b));│     └─TableFullScan_49|10000.00|cop[tikv]|table:x|keep order:false, stats:pseudo;└─PartitionUnion_63(Probe)|19980.00|root||;  ├─IndexReader_66|9990.00|root||index:IndexFullScan_65;  │ └─IndexFullScan_65|9990.00|cop[tikv]|table:y, partition:p0, index:ib(b)|keep order:false, stats:pseudo;  └─IndexReader_68|9990.00|root||index:IndexFullScan_67;    └─IndexFullScan_67|9990.00|cop[tikv]|table:y, partition:p1, index:ib(b)|keep order:false, stats:pseudo
+explain select /*+ hash_join_build(y) */ x.c, y.b from l1 x join l3 y on x.b = y.b
+=> ROWS HashJoin_13|12487.50|root||inner join, equal:[eq(test.l1.b, test.l3.b)];├─PartitionUnion_17(Build)|19980.00|root||;│ ├─IndexReader_20|9990.00|root||index:IndexFullScan_19;│ │ └─IndexFullScan_19|9990.00|cop[tikv]|table:y, partition:p0, index:ib(b)|keep order:false, stats:pseudo;│ └─IndexReader_22|9990.00|root||index:IndexFullScan_21;│   └─IndexFullScan_21|9990.00|cop[tikv]|table:y, partition:p1, index:ib(b)|keep order:false, stats:pseudo;└─TableReader_16(Probe)|9990.00|root||data:Selection_15;  └─Selection_15|9990.00|cop[tikv]||not(isnull(test.l1.b));    └─TableFullScan_14|10000.00|cop[tikv]|table:x|keep order:false, stats:pseudo
+explain select /*+ hash_join_build(y) */ x.c, y.b from l4 x join l3 y on x.b = y.b
+=> ROWS HashJoin_16|12500.00|root||inner join, equal:[eq(test.l4.b, Column#11)];├─Projection_19(Build)|20000.00|root||test.l3.b, cast(test.l3.b, decimal(10,0) BINARY)->Column#11;│ └─PartitionUnion_20|20000.00|root||;│   ├─IndexReader_25|10000.00|root||index:IndexFullScan_24;│   │ └─IndexFullScan_24|10000.00|cop[tikv]|table:y, partition:p0, index:ib(b)|keep order:false, stats:pseudo;│   └─IndexReader_29|10000.00|root||index:IndexFullScan_28;│     └─IndexFullScan_28|10000.00|cop[tikv]|table:y, partition:p1, index:ib(b)|keep order:false, stats:pseudo;└─TableReader_18(Probe)|10000.00|root||data:TableFullScan_17;  └─TableFullScan_17|10000.00|cop[tikv]|table:x|keep order:false, stats:pseudo
+set tidb_partition_prune_mode='dynamic'
+explain select /*+ leading(y,x) */ x.c, y.b from l4 x join l3 y on x.b = y.b
+=> ROWS Projection_10|12500.00|root||test.l4.c, test.l3.b;└─HashJoin_12|12500.00|root||inner join, equal:[eq(Column#11, test.l4.b)];  ├─Projection_25(Build)|10000.00|root||test.l3.b, cast(test.l3.b, decimal(10,0) BINARY)->Column#11;  │ └─IndexReader_29|10000.00|root|partition:all|index:IndexFullScan_28;  │   └─IndexFullScan_28|10000.00|cop[tikv]|table:y, index:ib(b)|keep order:false, stats:pseudo;  └─TableReader_33(Probe)|10000.00|root||data:TableFullScan_32;    └─TableFullScan_32|10000.00|cop[tikv]|table:x|keep order:false, stats:pseudo
+explain select /*+ leading(x,y) */ x.c, y.b from l4 x join l1 y on x.b = y.b
+=> ROWS HashJoin_11|12500.00|root||inner join, equal:[eq(test.l4.b, Column#11)];├─Projection_29(Build)|10000.00|root||test.l1.b, cast(test.l1.b, decimal(10,0) BINARY)->Column#11;│ └─TableReader_31|10000.00|root||data:TableFullScan_30;│   └─TableFullScan_30|10000.00|cop[tikv]|table:y|keep order:false, stats:pseudo;└─TableReader_26(Probe)|10000.00|root||data:TableFullScan_25;  └─TableFullScan_25|10000.00|cop[tikv]|table:x|keep order:false, stats:pseudo
+set tidb_partition_prune_mode='static'
+set tidb_opt_enable_advanced_join_reorder=off
+explain select /*+ leading(y,x) */ x.c, y.b from l4 x join l3 y on x.b = y.b
+=> ROWS HashJoin_16|12500.00|root||inner join, equal:[eq(test.l4.b, Column#11)];├─TableReader_30(Build)|10000.00|root||data:TableFullScan_29;│ └─TableFullScan_29|10000.00|cop[tikv]|table:x|keep order:false, stats:pseudo;└─Projection_33(Probe)|20000.00|root||test.l3.b, cast(test.l3.b, decimal(10,0) BINARY)->Column#11;  └─PartitionUnion_34|20000.00|root||;    ├─IndexReader_39|10000.00|root||index:IndexFullScan_38;    │ └─IndexFullScan_38|10000.00|cop[tikv]|table:y, partition:p0, index:ib(b)|keep order:false, stats:pseudo;    └─IndexReader_43|10000.00|root||index:IndexFullScan_42;      └─IndexFullScan_42|10000.00|cop[tikv]|table:y, partition:p1, index:ib(b)|keep order:false, stats:pseudo
+explain select /*+ leading(y,x) */ x.c, y.b from l1 x join l3 y on x.b = y.b
+=> ROWS HashJoin_13|12487.50|root||inner join, equal:[eq(test.l1.b, test.l3.b)];├─TableReader_28(Build)|9990.00|root||data:Selection_27;│ └─Selection_27|9990.00|cop[tikv]||not(isnull(test.l1.b));│   └─TableFullScan_26|10000.00|cop[tikv]|table:x|keep order:false, stats:pseudo;└─PartitionUnion_29(Probe)|19980.00|root||;  ├─IndexReader_32|9990.00|root||index:IndexFullScan_31;  │ └─IndexFullScan_31|9990.00|cop[tikv]|table:y, partition:p0, index:ib(b)|keep order:false, stats:pseudo;  └─IndexReader_34|9990.00|root||index:IndexFullScan_33;    └─IndexFullScan_33|9990.00|cop[tikv]|table:y, partition:p1, index:ib(b)|keep order:false, stats:pseudo
+## warnings_of_a_statement_that_fails_to_plan
+create table z1(id int primary key,a int,b int,c int,f int,key ic(c))
+create table o1(id int primary key,a int,b int,key ia(a),key ib(b))
+explain select /*+ hash_join_build(x,y) order_index(x, ic) */ x.a,count(*) from z1 x left join z1 y on x.b=y.f where x.a in (null,'2024-01-06') group by x.a
+=> ERR 1815 Internal : Can't find a proper physical plan for this query
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DOUBLE value: '2024-01-06';Warning|1292|Truncated incorrect DOUBLE value: '2024-01-06';Warning|1815|Join hints conflict after join reorder phase, you can only specify one type of join;Warning|1815|Join hints conflict after join reorder phase, you can only specify one type of join;Error|1815|Internal : Can't find a proper physical plan for this query
+select /*+ hash_join_build(x,y) order_index(x, ic) */ x.a,count(*) from z1 x left join z1 y on x.b=y.f where x.a in (null,'2024-01-06') group by x.a
+=> ERR 1815 Internal : Can't find a proper physical plan for this query
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DOUBLE value: '2024-01-06';Warning|1292|Truncated incorrect DOUBLE value: '2024-01-06';Warning|1815|Join hints conflict after join reorder phase, you can only specify one type of join;Warning|1815|Join hints conflict after join reorder phase, you can only specify one type of join;Error|1815|Internal : Can't find a proper physical plan for this query
+explain select /*+ order_index(o1, ia) use_index_merge(o1) */ * from o1 where b=1
+=> ERR 1815 Internal : Can't find a proper physical plan for this query
+show warnings
+=> ROWS Warning|1105|IndexMerge is inapplicable or disabled. No available filter or available index.;Error|1815|Internal : Can't find a proper physical plan for this query
+select /*+ order_index(o1, ia) use_index_merge(o1) */ * from o1 where b=1
+=> ERR 1815 Internal : Can't find a proper physical plan for this query
+show warnings
+=> ROWS Warning|1105|IndexMerge is inapplicable or disabled. No available filter or available index.;Error|1815|Internal : Can't find a proper physical plan for this query
+explain select /*+ order_index(o1, ia) nosuchhint() */ * from o1 where b=1
+=> ROWS IndexLookUp_7|10.00|root||;├─IndexRangeScan_5(Build)|10.00|cop[tikv]|table:o1, index:ib(b)|range:[1,1], keep order:false, stats:pseudo;└─TableRowIDScan_6(Probe)|10.00|cop[tikv]|table:o1|keep order:false, stats:pseudo
+show warnings
+=> ROWS Warning|1064|Optimizer hint syntax error at line 1 column 51 near ") */" 
+select /*+ order_index(o1, ia) use_index(o1,nosuch) */ * from o1 where b=1
+=> ERR 1815 Internal : Can't find a proper physical plan for this query
+show warnings
+=> ROWS Warning|1176|Key 'nosuch' doesn't exist in table 'o1';Error|1815|Internal : Can't find a proper physical plan for this query
+select /*+ order_index(o1, ia) use_index(o3,nosuch) */ * from o1 where b=1 and a='1x'
+=> ERR 1815 Internal : Can't find a proper physical plan for this query
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1815|use_index(test.o3, nosuch) is inapplicable, check whether the table(test.o3) exists;Error|1815|Internal : Can't find a proper physical plan for this query
+delete /*+ order_index(o1, ia) use_index_merge(o1) */ from o1 where b='1x'
+=> ERR 1815 Internal : Can't find a proper physical plan for this query
+show warnings
+=> ROWS Warning|1105|IndexMerge is inapplicable or disabled. No available filter or available index.;Error|1815|Internal : Can't find a proper physical plan for this query
+insert into o1 select /*+ order_index(o1, ia) use_index_merge(o1) */ * from o1 where b='1x'
+=> ERR 1815 Internal : Can't find a proper physical plan for this query
+show warnings
+=> ROWS Warning|1105|IndexMerge is inapplicable or disabled. No available filter or available index.;Error|1815|Internal : Can't find a proper physical plan for this query
+select a+'1x' from o1 where a in ('1x','2y') and nosuch=1
+=> ERR 1054 Unknown column 'nosuch' in 'where clause'
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1292|Truncated incorrect DOUBLE value: '2y';Warning|1292|Truncated incorrect DOUBLE value: '2y';Error|1054|Unknown column 'nosuch' in 'where clause'
+prepare s from 'select /*+ order_index(o1, ia) use_index_merge(o1) */ * from o1 where b=? and a=1'
+show warnings
+=> ROWS 
+set @a='1x'
+execute s using @a
+=> ERR 1815 Internal : Can't find a proper physical plan for this query
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1105|skip prepared plan-cache: '1x' may be converted to INT;Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1105|IndexMerge is inapplicable or disabled. No available filter or available index.;Error|1815|Internal : Can't find a proper physical plan for this query
+prepare s from 'select /*+ order_index(o1, ia) use_index_merge(o1) */ * from o1 where b=?'
+show warnings
+=> ROWS 
+execute s using @a
+=> ERR 1815 Internal : Can't find a proper physical plan for this query
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1105|skip prepared plan-cache: '1x' may be converted to INT;Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1105|IndexMerge is inapplicable or disabled. No available filter or available index.;Error|1815|Internal : Can't find a proper physical plan for this query
+## exists_without_decorrelation
+create table z1(id int primary key,a int,b int,c int,f int,key ic(c))
+explain select x.b from z1 x where not exists (select /*+ no_decorrelate() */ 1 from z1 y where y.c < NULL and x.c = y.c)
+=> ROWS Apply_13|8000.00|root||CARTESIAN anti semi join, left side:TableReader_15;├─TableReader_15(Build)|10000.00|root||data:TableFullScan_14;│ └─TableFullScan_14|10000.00|cop[tikv]|table:x|keep order:false, stats:pseudo;└─TableDual_16(Probe)|0.00|root||rows:0
+explain select x.b from z1 x where not exists (select /*+ no_decorrelate() */ 1 from z1 y where false and x.c = y.c)
+=> ROWS TableReader_12|10000.00|root||data:TableFullScan_11;└─TableFullScan_11|10000.00|cop[tikv]|table:x|keep order:false, stats:pseudo;ScalarSubQuery_8|N/A|root||Output: ScalarQueryCol#14, ScalarQueryCol#15, ScalarQueryCol#16, ScalarQueryCol#17, ScalarQueryCol#18, ScalarQueryCol#19;└─TableDual_7|0.00|root||rows:0
+explain select x.b from z1 x where exists (select /*+ no_decorrelate() */ 1 from z1 y where y.c < NULL and x.c = y.c)
+=> ROWS Apply_13|8000.00|root||CARTESIAN semi join, left side:TableReader_15;├─TableReader_15(Build)|10000.00|root||data:TableFullScan_14;│ └─TableFullScan_14|10000.00|cop[tikv]|table:x|keep order:false, stats:pseudo;└─TableDual_16(Probe)|0.00|root||rows:0
+explain select x.b from z1 x where x.a not in (select /*+ no_decorrelate() */ y.a from z1 y where y.c < NULL and x.c = y.c)
+=> ROWS Projection_9|8000.00|root||test.z1.b;└─Apply_12|8000.00|root||Null-aware anti semi join, left side:TableReader_14, equal:[eq(test.z1.a, test.z1.a)];  ├─TableReader_14(Build)|10000.00|root||data:TableFullScan_13;  │ └─TableFullScan_13|10000.00|cop[tikv]|table:x|keep order:false, stats:pseudo;  └─TableDual_15(Probe)|0.00|root||rows:0
+explain select x.b from z1 x where x.a in (select /*+ no_decorrelate() */ y.a from z1 y where y.c < NULL and x.c = y.c)
+=> ROWS Projection_9|7992.00|root||test.z1.b;└─Apply_12|7992.00|root||semi join, left side:TableReader_15, equal:[eq(test.z1.a, test.z1.a)];  ├─TableReader_15(Build)|9990.00|root||data:Selection_14;  │ └─Selection_14|9990.00|cop[tikv]||not(isnull(test.z1.a));  │   └─TableFullScan_13|10000.00|cop[tikv]|table:x|keep order:false, stats:pseudo;  └─TableDual_16(Probe)|0.00|root||rows:0
+insert into z1 values (1,1,1,1,1),(2,2,2,2,2)
+select x.b from z1 x where not exists (select /*+ no_decorrelate() */ 1 from z1 y where y.c < NULL and x.c = y.c)
+=> ROWS 1;2
+select x.b from z1 x where not exists (select /*+ no_decorrelate() */ 1 from z1 y where false and x.c = y.c)
+=> ROWS 1;2
+select x.b from z1 x where exists (select /*+ no_decorrelate() */ 1 from z1 y where y.c < NULL and x.c = y.c)
+=> ROWS 
+select x.b from z1 x where x.a not in (select /*+ no_decorrelate() */ y.a from z1 y where y.c < NULL and x.c = y.c)
+=> ROWS 1;2
+select x.b from z1 x where x.a in (select /*+ no_decorrelate() */ y.a from z1 y where y.c < NULL and x.c = y.c)
+=> ROWS 
+explain with recursive r(x) as (select 1 union all select r.x+1 from r where r.x < 3) select * from r where exists (select /*+ no_decorrelate() */ 1 from z1 where z1.a = r.x)
+=> ROWS Apply_26|1.44|root||CARTESIAN semi join, left side:CTEFullScan_27;├─CTEFullScan_27(Build)|1.80|root|CTE:r|data:CTE_0;└─Limit_28(Probe)|1.80|root||offset:0, count:1;  └─TableReader_34|1.80|root||data:Limit_33;    └─Limit_33|1.80|cop[tikv]||offset:0, count:1;      └─Selection_32|1.80|cop[tikv]||eq(test.z1.a, Column#6);        └─TableFullScan_31|1800.00|cop[tikv]|table:z1|keep order:false, stats:pseudo;CTE_0|1.80|root||Recursive CTE;├─Projection_19(Seed Part)|1.00|root||1->Column#2;│ └─TableDual_20|1.00|root||rows:1;└─Projection_21(Recursive Part)|0.80|root||cast(plus(Column#3, 1), bigint BINARY)->Column#5;  └─Selection_22|0.80|root||lt(Column#3, 3);    └─CTETable_23|1.00|root||Scan on CTE_0
+with recursive r(x) as (select 1 union all select r.x+1 from r where r.x < 3) select * from r where exists (select /*+ no_decorrelate() */ 1 from z1 where z1.a = r.x)
+=> ROWS 1;2
+explain with c as (select * from z1 where exists (select /*+ no_decorrelate() */ 1 from z1 y where y.a=z1.b)), d as (with recursive r(x) as (select 1 union all select r.x+1 from r join c on c.a=r.x) select * from r) select * from d
+=> ROWS CTEFullScan_84|1.80|root|CTE:r|data:CTE_3;CTE_3|1.80|root||Recursive CTE;├─Projection_35(Seed Part)|1.00|root||1->Column#27;│ └─TableDual_36|1.00|root||rows:1;└─Projection_59(Recursive Part)|0.80|root||cast(plus(Column#28, 1), bigint BINARY)->Column#35;  └─HashJoin_62|0.80|root||inner join, equal:[eq(Column#28, test.z1.a)];    ├─Selection_75(Build)|0.80|root||not(isnull(Column#28));    │ └─CTETable_76|1.00|root||Scan on CTE_3;    └─Selection_81(Probe)|6400.00|root||not(isnull(test.z1.a));      └─CTEFullScan_82|8000.00|root|CTE:c|data:CTE_0;CTE_0|8000.00|root||Non-Recursive CTE;└─Apply_43(Seed Part)|8000.00|root||CARTESIAN semi join, left side:TableReader_45;  ├─TableReader_45(Build)|10000.00|root||data:TableFullScan_44;  │ └─TableFullScan_44|10000.00|cop[tikv]|table:z1|keep order:false, stats:pseudo;  └─Limit_46(Probe)|10000.00|root||offset:0, count:1;    └─TableReader_52|10000.00|root||data:Limit_51;      └─Limit_51|10000.00|cop[tikv]||offset:0, count:1;        └─Selection_50|10000.00|cop[tikv]||eq(test.z1.a, test.z1.b);          └─TableFullScan_49|10000000.00|cop[tikv]|table:y|keep order:false, stats:pseudo
+explain select /*+ limit_to_cop() */ x.b from z1 x where exists (select /*+ no_decorrelate() */ 1 from z1 y where x.c = y.a)
+=> ROWS Projection_11|8000.00|root||test.z1.b;└─Apply_14|8000.00|root||CARTESIAN semi join, left side:TableReader_16;  ├─TableReader_16(Build)|10000.00|root||data:TableFullScan_15;  │ └─TableFullScan_15|10000.00|cop[tikv]|table:x|keep order:false, stats:pseudo;  └─Limit_17(Probe)|10000.00|root||offset:0, count:1;    └─TableReader_23|10000.00|root||data:Limit_22;      └─Limit_22|10000.00|cop[tikv]||offset:0, count:1;        └─Selection_21|10000.00|cop[tikv]||eq(test.z1.c, test.z1.a);          └─TableFullScan_20|10000000.00|cop[tikv]|table:y|keep order:false, stats:pseudo
+## aggregates_over_a_unique_key
+create table t(a int, b int, c int, primary key(a), key ib(b))
+explain select max_count(b) from t
+=> ROWS HashAgg_5|1.00|root||funcs:max_count(test.t.b)->Column#5;└─IndexReader_12|10000.00|root||index:IndexFullScan_11;  └─IndexFullScan_11|10000.00|cop[tikv]|table:t, index:ib(b)|keep order:false, stats:pseudo
+explain select a,max_count(b) from t group by a
+=> ROWS Projection_6|8000.00|root||test.t.a, Column#5;└─HashAgg_7|8000.00|root||group by:test.t.a, funcs:max_count(test.t.b)->Column#5, funcs:firstrow(test.t.a)->test.t.a;  └─IndexReader_14|10000.00|root||index:IndexFullScan_13;    └─IndexFullScan_13|10000.00|cop[tikv]|table:t, index:ib(b)|keep order:false, stats:pseudo
+explain select c,max_count(b) from t group by c
+=> ROWS Projection_4|8000.00|root||test.t.c, Column#5;└─HashAgg_5|8000.00|root||group by:test.t.c, funcs:max_count(test.t.b)->Column#5, funcs:firstrow(test.t.c)->test.t.c;  └─TableReader_9|10000.00|root||data:TableFullScan_8;    └─TableFullScan_8|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+explain select /*+ hash_agg() */ a,max_count(b) from t group by a
+=> ROWS Projection_6|8000.00|root||test.t.a, Column#5;└─HashAgg_7|8000.00|root||group by:test.t.a, funcs:max_count(test.t.b)->Column#5, funcs:firstrow(test.t.a)->test.t.a;  └─IndexReader_12|10000.00|root||index:IndexFullScan_11;    └─IndexFullScan_11|10000.00|cop[tikv]|table:t, index:ib(b)|keep order:false, stats:pseudo
+explain select /*+ stream_agg() */ a,max_count(b) from t group by a
+=> ROWS Projection_6|8000.00|root||test.t.a, Column#5;└─StreamAgg_10|8000.00|root||group by:test.t.a, funcs:max_count(test.t.b)->Column#5, funcs:firstrow(test.t.a)->test.t.a;  └─TableReader_16|10000.00|root||data:TableFullScan_15;    └─TableFullScan_15|10000.00|cop[tikv]|table:t|keep order:true, stats:pseudo
+explain select b,max_count(b) from t group by b
+=> ROWS Projection_4|8000.00|root||test.t.b, Column#5;└─HashAgg_5|8000.00|root||group by:test.t.b, funcs:max_count(test.t.b)->Column#5, funcs:firstrow(test.t.b)->test.t.b;  └─IndexReader_12|10000.00|root||index:IndexFullScan_11;    └─IndexFullScan_11|10000.00|cop[tikv]|table:t, index:ib(b)|keep order:false, stats:pseudo
+explain select b,max_count(a) from t group by b
+=> ROWS Projection_4|8000.00|root||test.t.b, Column#5;└─HashAgg_5|8000.00|root||group by:test.t.b, funcs:max_count(test.t.a)->Column#5, funcs:firstrow(test.t.b)->test.t.b;  └─IndexReader_12|10000.00|root||index:IndexFullScan_11;    └─IndexFullScan_11|10000.00|cop[tikv]|table:t, index:ib(b)|keep order:false, stats:pseudo
+create table n(a int, b int, c int)
+explain select a,max_count(b) from n group by a
+=> ROWS Projection_4|8000.00|root||test.n.a, Column#6;└─HashAgg_5|8000.00|root||group by:test.n.a, funcs:max_count(test.n.b)->Column#6, funcs:firstrow(test.n.a)->test.n.a;  └─TableReader_9|10000.00|root||data:TableFullScan_8;    └─TableFullScan_8|10000.00|cop[tikv]|table:n|keep order:false, stats:pseudo
+explain select /*+ stream_agg() */ a,max_count(b) from n group by a
+=> ROWS Projection_4|8000.00|root||test.n.a, Column#6;└─StreamAgg_10|8000.00|root||group by:test.n.a, funcs:max_count(test.n.b)->Column#6, funcs:firstrow(test.n.a)->test.n.a;  └─Sort_16|10000.00|root||test.n.a;    └─TableReader_15|10000.00|root||data:TableFullScan_14;      └─TableFullScan_14|10000.00|cop[tikv]|table:n|keep order:false, stats:pseudo
+explain select a,group_concat(b) from n group by a
+=> ROWS Projection_4|8000.00|root||test.n.a, Column#6;└─HashAgg_5|8000.00|root||group by:Column#8, funcs:group_concat(Column#7 separator ",")->Column#6, funcs:firstrow(Column#8)->test.n.a;  └─Projection_12|10000.00|root||cast(test.n.b, var_string(20))->Column#7, test.n.a->Column#8;    └─TableReader_9|10000.00|root||data:TableFullScan_8;      └─TableFullScan_8|10000.00|cop[tikv]|table:n|keep order:false, stats:pseudo
+explain select a,group_concat(b) from t group by a
+=> ROWS Projection_4|8000.00|root||test.t.a, Column#5;└─StreamAgg_8|8000.00|root||group by:Column#7, funcs:group_concat(Column#6 separator ",")->Column#5, funcs:firstrow(Column#7)->test.t.a;  └─Projection_21|10000.00|root||cast(test.t.b, var_string(20))->Column#6, test.t.a->Column#7;    └─TableReader_18|10000.00|root||data:TableFullScan_17;      └─TableFullScan_17|10000.00|cop[tikv]|table:t|keep order:true, stats:pseudo
+explain select b,group_concat(a) from t group by b
+=> ROWS Projection_4|8000.00|root||test.t.b, Column#5;└─StreamAgg_8|8000.00|root||group by:Column#7, funcs:group_concat(Column#6 separator ",")->Column#5, funcs:firstrow(Column#7)->test.t.b;  └─Projection_21|10000.00|root||cast(test.t.a, var_string(20))->Column#6, test.t.b->Column#7;    └─IndexReader_18|10000.00|root||index:IndexFullScan_17;      └─IndexFullScan_17|10000.00|cop[tikv]|table:t, index:ib(b)|keep order:true, stats:pseudo
+## collated_order_by_limit
+create table tc(id int primary key, a varchar(10) collate utf8mb4_bin, b int, key ia(a))
+insert into tc values (1,'b',1),(2,'Ä',2),(3,'a',3),(4,'A',4),(5,'B',5),(6,'c',6),(7,'Ā',7)
+explain select a from tc order by a collate utf8mb4_general_ci limit 3
+=> ROWS Projection_19|3.00|root||test.tc.a;└─TopN_7|3.00|root||Column#5, offset:0, count:3;  └─Projection_20|3.00|root||test.tc.a, cast(test.tc.a, varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci)->Column#5;    └─IndexReader_14|3.00|root||index:TopN_13;      └─TopN_13|3.00|cop[tikv]||cast(test.tc.a, varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci), offset:0, count:3;        └─IndexFullScan_12|10000.00|cop[tikv]|table:tc, index:ia(a)|keep order:false, stats:pseudo
+select id from tc order by a collate utf8mb4_general_ci, id limit 4
+=> ROWS 2;3;4;7
+explain select id from tc order by a collate utf8mb4_general_ci, id limit 4
+=> ROWS Projection_20|4.00|root||test.tc.id;└─TopN_8|4.00|root||Column#6, test.tc.id, offset:0, count:4;  └─Projection_21|4.00|root||test.tc.id, test.tc.a, cast(test.tc.a, varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci)->Column#6;    └─IndexReader_15|4.00|root||index:TopN_14;      └─TopN_14|4.00|cop[tikv]||cast(test.tc.a, varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci), test.tc.id, offset:0, count:4;        └─IndexFullScan_13|10000.00|cop[tikv]|table:tc, index:ia(a)|keep order:false, stats:pseudo
+explain select id from tc order by a collate utf8mb4_unicode_ci desc, id limit 4
+=> ROWS Projection_20|4.00|root||test.tc.id;└─TopN_8|4.00|root||Column#6:desc, test.tc.id, offset:0, count:4;  └─Projection_21|4.00|root||test.tc.id, test.tc.a, cast(test.tc.a, varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci)->Column#6;    └─IndexReader_15|4.00|root||index:TopN_14;      └─TopN_14|4.00|cop[tikv]||cast(test.tc.a, varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci):desc, test.tc.id, offset:0, count:4;        └─IndexFullScan_13|10000.00|cop[tikv]|table:tc, index:ia(a)|keep order:false, stats:pseudo
+select id from tc order by a collate utf8mb4_unicode_ci desc, id limit 4
+=> ROWS 6;1;5;2
+explain select id from tc order by a limit 4
+=> ROWS Limit_13|4.00|root||offset:0, count:4;└─IndexReader_26|4.00|root||index:Limit_25;  └─Limit_25|4.00|cop[tikv]||offset:0, count:4;    └─IndexFullScan_24|4.00|cop[tikv]|table:tc, index:ia(a)|keep order:true, stats:pseudo
+select id,a from tc order by a limit 4
+=> ROWS 4|A;5|B;3|a;1|b
+explain select id from tc use index(ia) order by a collate utf8mb4_general_ci limit 2
+=> ROWS Projection_17|2.00|root||test.tc.id;└─TopN_8|2.00|root||Column#6, offset:0, count:2;  └─Projection_18|2.00|root||test.tc.id, test.tc.a, cast(test.tc.a, varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci)->Column#6;    └─IndexReader_14|2.00|root||index:TopN_13;      └─TopN_13|2.00|cop[tikv]||cast(test.tc.a, varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci), offset:0, count:2;        └─IndexFullScan_12|10000.00|cop[tikv]|table:tc, index:ia(a)|keep order:false, stats:pseudo
+explain select id from tc order by concat(a,'x') collate utf8mb4_general_ci, id limit 4
+=> ROWS Projection_20|4.00|root||test.tc.id;└─TopN_8|4.00|root||Column#6, test.tc.id, offset:0, count:4;  └─Projection_21|4.00|root||test.tc.id, test.tc.a, concat(test.tc.a, x)->Column#6;    └─IndexReader_15|4.00|root||index:TopN_14;      └─TopN_14|4.00|cop[tikv]||concat(test.tc.a, "x"), test.tc.id, offset:0, count:4;        └─IndexFullScan_13|10000.00|cop[tikv]|table:tc, index:ia(a)|keep order:false, stats:pseudo
+select id from tc order by concat(a,'x') collate utf8mb4_general_ci, id limit 4
+=> ROWS 2;3;4;7
+explain select id from tc order by b, a collate utf8mb4_general_ci limit 4
+=> ROWS Projection_17|4.00|root||test.tc.id;└─TopN_8|4.00|root||test.tc.b, Column#6, offset:0, count:4;  └─Projection_18|4.00|root||test.tc.id, test.tc.a, test.tc.b, cast(test.tc.a, varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci)->Column#6;    └─TableReader_14|4.00|root||data:TopN_13;      └─TopN_13|4.00|cop[tikv]||test.tc.b, cast(test.tc.a, varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci), offset:0, count:4;        └─TableFullScan_12|10000.00|cop[tikv]|table:tc|keep order:false, stats:pseudo
+## filters_on_a_virtual_column_run_in_tidb
+create table im(a int,b int,c int,key ab(a,b),key kc(c))
+insert into im with recursive s(n) as (select 1 union all select n+1 from s where n<600) select n%60, n%31, n from s
+create table w(a int,b int,g int as (a+b) virtual,key(g))
+insert into w(a,b) select a,b from im
+analyze table w all columns
+explain select * from w ignore index(g) where g<=20
+=> ROWS Selection_7|199.40|root||le(test.w.g, 20);└─TableReader_6|600.00|root||data:TableFullScan_5;  └─TableFullScan_5|600.00|cop[tikv]|table:w|keep order:false, stats:partial[g:unInitialized]
+explain select * from w ignore index(g) where g<=20 and a<30
+=> ROWS Selection_8|99.70|root||le(test.w.g, 20);└─TableReader_7|300.00|root||data:Selection_6;  └─Selection_6|300.00|cop[tikv]||lt(test.w.a, 30);    └─TableFullScan_5|600.00|cop[tikv]|table:w|keep order:false, stats:partial[g:unInitialized]
+explain select * from w ignore index(g) where g<=20 and a<30 and b>3
+=> ROWS Selection_8|86.57|root||le(test.w.g, 20);└─TableReader_7|260.50|root||data:Selection_6;  └─Selection_6|260.50|cop[tikv]||gt(test.w.b, 3), lt(test.w.a, 30);    └─TableFullScan_5|600.00|cop[tikv]|table:w|keep order:false, stats:partial[g:unInitialized]
+explain select * from w where g<=20
+=> ROWS Selection_7|199.40|root||le(test.w.g, 20);└─TableReader_6|600.00|root||data:TableFullScan_5;  └─TableFullScan_5|600.00|cop[tikv]|table:w|keep order:false, stats:partial[g:unInitialized]
+## cost_model_version_1_of_merges_and_batch_point_reads
+create table im(a int,b int,c int,key ab(a,b),key kc(c))
+insert into im with recursive s(n) as (select 1 union all select n+1 from s where n<600) select n%60, n%31, n from s
+analyze table im all columns
+create table g1(a int,b int,c int,primary key(a,b) clustered,key ic(c))
+insert into g1 values (1,1,1),(1,2,2),(1,3,3),(2,1,1),(2,2,2),(2,3,3),(3,1,1),(3,2,2)
+analyze table g1 all columns
+create table g2(a int primary key,b int,c int,unique key ub(b))
+insert into g2 values (1,1,1),(2,2,2),(3,3,3)
+analyze table g2 all columns
+set tidb_cost_model_version=1
+explain format='verbose' select /*+ use_index_merge(im) */ * from im where (a=8 or c=12) and b<>2
+=> ROWS IndexMerge_9|10.62|117.13|root||type: union;├─IndexRangeScan_5(Build)|10.00|705.00|cop[tikv]|table:im, index:ab(a, b)|range:[8,8], keep order:false;├─IndexRangeScan_6(Build)|1.00|57.00|cop[tikv]|table:im, index:kc(c)|range:[12,12], keep order:false;└─Selection_8(Probe)|10.62|476.13|cop[tikv]||ne(test.im.b, 2);  └─TableRowIDScan_7|10.98|443.18|cop[tikv]|table:im|keep order:false
+explain format='verbose' select /*+ use_index_merge(im, ab, kc) */ * from im where a=8 and c=12 and b<>2
+=> ROWS IndexMerge_8|1.00|85.38|root||type: intersection;├─IndexRangeScan_5(Build)|12.05|849.18|cop[tikv]|table:im, index:ab(a, b)|range:[8 -inf,8 2), (8 2,8 +inf], keep order:false;├─IndexRangeScan_6(Build)|1.00|57.00|cop[tikv]|table:im, index:kc(c)|range:[12,12], keep order:false;└─TableRowIDScan_7(Probe)|1.00|40.35|cop[tikv]|table:im|keep order:false
+explain format='verbose' select * from g1 where (a,b) in ((1,1),(2,2)) and c>0
+=> ROWS Selection_6|2.00|13.60|root||gt(test.g1.c, 0);└─Batch_Point_Get_5|2.00|7.60|root|table:g1, clustered index:PRIMARY(a, b)|keep order:false, desc:false
+explain format='verbose' select * from g1 where a=1 and b=1 and c>0
+=> ROWS Selection_6|1.00|6.80|root||gt(test.g1.c, 0);└─Point_Get_5|1.00|3.80|root|table:g1, clustered index:PRIMARY(a, b)|
+explain format='verbose' select * from g2 where a in (1,2) and c>0
+=> ROWS Selection_6|2.00|13.07|root||gt(test.g2.c, 0);└─Batch_Point_Get_5|2.00|7.07|root|table:g2|handle:[1 2], keep order:false, desc:false
+explain format='verbose' select * from g2 where a=1 and c>0
+=> ROWS Selection_6|1.00|6.53|root||gt(test.g2.c, 0);└─Point_Get_5|1.00|3.53|root|table:g2|handle:1
+explain format='verbose' select * from g2 where b in (1,2) and c>0
+=> ROWS Selection_6|2.00|16.00|root||gt(test.g2.c, 0);└─Batch_Point_Get_5|2.00|10.00|root|table:g2, index:ub(b)|keep order:false, desc:false
+explain format='verbose' select b from g2 where b in (1,2) and b+1>0
+=> ROWS Selection_6|1.60|12.40|root||gt(plus(test.g2.b, 1), 0);└─Batch_Point_Get_5|2.00|6.40|root|table:g2, index:ub(b)|keep order:false, desc:false

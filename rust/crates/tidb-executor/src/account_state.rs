@@ -188,10 +188,12 @@ impl AccountState {
     /// rows; its error is the table's error (`infoschema_reader.go:382`).
     pub fn set_data_for_user_attributes(
         &self,
+        ctx: &tidb_gocontext::Context,
     ) -> Result<Vec<Vec<tidb_datatype::Datum>>, DriverError> {
         let rows = crate::memtable_reader::exec_restricted_sql_over(
+            ctx,
             self.restricted_sql.as_deref(),
-            tidb_kv::INTERNAL_TXN_PRIVILEGE,
+            tidb_kv::INTERNAL_TXN_OTHERS,
             "SELECT User, Host, JSON_UNQUOTE(JSON_EXTRACT(User_attributes, '$.metadata')) \
              FROM mysql.user",
             &[],
@@ -384,12 +386,12 @@ impl MemTableRetriever for AccountRetriever {
         &self,
         read: &MemTableRead,
         _catalog: &SessionExtendedInfoSchema,
-        _ctx: &tidb_sessionctx::StmtContext,
+        ctx: &tidb_sessionctx::StmtContext,
     ) -> Result<Vec<Vec<Datum>>, DriverError> {
         Ok(if read.table_name.go_lower_eq("USER_PRIVILEGES") {
             self.account.user_privileges_rows()
         } else {
-            self.account.set_data_for_user_attributes()?
+            self.account.set_data_for_user_attributes(&ctx.statement_memory().execution_context())?
         })
     }
 }

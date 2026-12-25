@@ -251,6 +251,8 @@ pub struct StoreHealthStatus {
     client_side_slow_score: SlowScoreStat,
     tikv_side_slow_score: TikvSideSlowScore,
     is_slow: AtomicBool,
+    noisy_groups: NoisyGroups,
+    accepted_feedback: Mutex<Option<AcceptedFeedback>>,
 }
 
 #[derive(Debug, Default)]
@@ -378,7 +380,102 @@ impl StoreHealthStatus {
             client_side_slow_score: SlowScoreStat::default(),
             tikv_side_slow_score: TikvSideSlowScore::default(),
             is_slow: AtomicBool::new(false),
+            noisy_groups: NoisyGroups::default(),
+            accepted_feedback: Mutex::new(None),
         }
+    }
+}
+
+/// client-go `healthFeedbackFreshDuration`: how long an accepted feedback's
+/// sequence number, and the resource groups it blames, are trusted.
+pub(crate) const HEALTH_FEEDBACK_FRESH_DURATION: Duration = Duration::from_secs(5);
+
+/// client-go `noisyReport`: the resource groups a store said overload it, and
+/// when this client adopted the statement.
+#[derive(Debug)]
+struct NoisyReport {
+    groups: Vec<String>,
+    at: Instant,
+}
+
+/// client-go `noisyGroups`: the resource groups a store blames for its own
+/// overload, from its last `HealthFeedback`. Empty until the first report,
+/// which means unknown, not "nobody is noisy".
+#[derive(Debug, Default)]
+pub(crate) struct NoisyGroups {
+    report: ArcSwapOption<NoisyReport>,
+}
+
+impl NoisyGroups {
+    /// Adopts the reported groups as of `now`; none clears the set.
+    pub(crate) fn replace(&self, groups: &[String], now: Instant) {
+        self.report
+            .store(Some(Arc::new(NoisyReport { groups: groups.to_vec(), at: now })));
+    }
+
+    /// Whether the store named `group` recently enough for the report to
+    /// still be trusted. `now` is read only when a report names it.
+    pub(crate) fn contains(&self, group: &str, now: impl FnOnce() -> Instant) -> bool {
+        if group.is_empty() {
+            return false;
+        }
+        let report = self.report.load();
+        report.as_ref().is_some_and(|report| {
+            report.groups.iter().any(|name| name == group)
+                && now().saturating_duration_since(report.at) < HEALTH_FEEDBACK_FRESH_DURATION
+        })
+    }
+}
+
+/// client-go `Store.feedbackMu`'s baseline: the last accepted feedback.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AcceptedFeedback {
+    pub(crate) seq: u64,
+    pub(crate) at: Instant,
+}
+
+impl AcceptedFeedback {
+    /// client-go `acceptHealthFeedback`: whether feedback `seq` is new to
+    /// `baseline`, which it then becomes. A store that numbers none sends 0,
+    /// always accepted and never the baseline; an old number is accepted again
+    /// once the baseline is stale, so a restarted store is heard.
+    pub(crate) fn accept(baseline: &mut Option<Self>, seq: u64, now: Instant) -> bool {
+        if seq == 0 {
+            return true;
+        }
+        if baseline.is_some_and(|last| {
+            seq <= last.seq
+                && now.saturating_duration_since(last.at) < HEALTH_FEEDBACK_FRESH_DURATION
+        }) {
+            return false;
+        }
+        *baseline = Some(Self { seq, at: now });
+        true
+    }
+}
+
+impl StoreHealthStatus {
+    /// client-go `Store.recordHealthFeedback`: a feedback older than the last
+    /// accepted one is dropped; an absent group report leaves the last one.
+    pub(crate) fn record_health_feedback(
+        &self,
+        feedback: &crate::proto::kvrpcpb::HealthFeedback,
+        now: Instant,
+    ) {
+        let mut accepted = self.accepted_feedback.lock().unwrap_or_else(|e| e.into_inner());
+        if !AcceptedFeedback::accept(&mut accepted, feedback.feedback_seq_no, now) {
+            return;
+        }
+        self.record_tikv_slow_score(i64::from(feedback.slow_score), now);
+        if let Some(noisy) = &feedback.noisy_groups {
+            self.noisy_groups.replace(&noisy.names, now);
+        }
+    }
+
+    /// client-go `storeBlamesRequestGroup`: whether the store's last health
+    /// feedback names the request's own resource group as overloading it.
+    pub(crate) fn blames(&self, resource_group: &str) -> bool {
+        self.noisy_groups.contains(resource_group, Instant::now)
     }
 }
 
@@ -392,6 +489,12 @@ impl StoreHealthStatus {
             client_side_slow_score: self.client_side_slow_score.score() as i64,
             tikv_side_slow_score: self.tikv_side_slow_score.score.load(Ordering::Acquire),
         }
+    }
+
+    /// client-go `clientSideSlowScore.intervalUpdCount`.
+    #[cfg(test)]
+    pub(crate) fn client_side_samples(&self) -> u64 {
+        self.client_side_slow_score.interval_update_count.load(Ordering::Relaxed)
     }
 
     pub fn record_client_side_latency(&self, timecost: Duration) {
@@ -541,9 +644,21 @@ pub struct ReplicaSelectorState {
     leader_busy_probed: bool,
     suspect_not_leader: HashSet<u64>,
     force_leader: bool,
+    /// Source `req.SetReplicaReadType(ReplicaReadLeader)`: the reply changed
+    /// the request itself, not only where the selector sends it.
+    request_is_leader_read: bool,
     no_leader: HashSet<u64>,
     server_busy: HashSet<u64>,
     busy_threshold_disabled: bool,
+    /// Source `regionInvalidatedForRetry`: this request's own RegionNotFound
+    /// invalidated the region, and its one retry may still use it.
+    region_invalidated_for_retry: bool,
+    /// That retry goes out with the flags of the attempt it repeats
+    /// (`onRegionNotFound` leaves `req.StaleRead` as it is).
+    leader_retry_is_stale_read: bool,
+    /// Source `pinnedByNoisyReply`: a busy or timed-out attempt landed on a
+    /// store that blames the request's own resource group.
+    pinned_by_noisy_reply: bool,
     pending_backoffs: HashMap<u64, PendingBackoff>,
 }
 
@@ -617,6 +732,17 @@ impl Eq for ReplicaAttempts {}
 const MAX_REPLICA_ATTEMPTS: u8 = 10;
 const MAX_REPLICA_ATTEMPT_TIME: Duration = Duration::from_secs(50);
 
+/// What a route depends on of the request itself.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RouteRequest<'a> {
+    /// client-go `isReadReq`.
+    pub is_read: bool,
+    /// The resource group the request runs in; empty for none.
+    pub resource_group: &'a str,
+    /// client-go `SendReqCtx`'s `et`: the kind of store the request goes to.
+    pub endpoint_type: crate::store::EndpointType,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct PendingBackoff {
     config: RetryConfig,
@@ -643,6 +769,7 @@ impl ReplicaSelectorState {
     }
 
     pub(crate) fn record_attempt(&mut self, peer_id: u64) {
+        self.region_invalidated_for_retry = false;
         let entry = self.attempts.entry(peer_id);
         entry.attempts = Some(entry.attempts.map_or(1, |attempts| attempts.saturating_add(1)));
     }
@@ -765,11 +892,35 @@ impl ReplicaSelectorState {
         }
         self.no_leader.remove(&leader_peer_id);
         self.suspect_not_leader.remove(&leader_peer_id);
+    }
+
+    /// The hinted leader takes the rest of the request (client-go
+    /// `onNotLeader`), unless this request has already spent it.
+    pub(crate) fn follow_hinted_leader(&mut self, leader_peer_id: u64) {
         if self.is_leader_candidate(leader_peer_id) {
             self.force_leader = true;
         }
     }
 
+    /// Source `replicaReadType = ReplicaReadLeader`, set by a reply that
+    /// sends the rest of the request to the leader: the request's own read
+    /// type no longer routes it.
+    pub(crate) fn reads_leader(&self) -> bool {
+        self.force_leader
+    }
+
+    fn read_from_leader(&mut self) {
+        self.force_leader = true;
+        self.request_is_leader_read = true;
+    }
+
+    /// Source `req.ReplicaReadType`, which is the request's own until a reply
+    /// turns the request into a leader read.
+    pub(crate) fn request_is_leader_read(&self) -> bool {
+        self.request_is_leader_read
+    }
+
+    #[cfg(test)]
     pub(crate) fn should_force_leader(&self, leader_peer_id: u64) -> bool {
         self.force_leader && self.is_leader_selectable(leader_peer_id)
     }
@@ -791,12 +942,42 @@ impl ReplicaSelectorState {
     /// Source `onRegionNotFound` invalidates the shared region immediately
     /// but gives this selector one chance to retry an untried cached leader.
     /// This differs from flashback, which also clears the busy threshold.
-    pub(crate) fn force_leader_after_region_not_found(&mut self, leader_peer_id: u64) -> bool {
+    pub(crate) fn force_leader_after_region_not_found(
+        &mut self,
+        leader_peer_id: u64,
+        stale_read: bool,
+    ) -> bool {
         if self.attempts(leader_peer_id) != 0 {
             return false;
         }
-        self.force_leader = true;
+        self.read_from_leader();
+        self.region_invalidated_for_retry = true;
+        self.leader_retry_is_stale_read = stale_read;
         true
+    }
+
+    /// Whether the leader reads this request now makes are stale reads.
+    pub(crate) fn leader_retry_is_stale_read(&self) -> bool {
+        self.leader_retry_is_stale_read
+    }
+
+    /// Whether the next attempt may use a region that is no longer valid.
+    pub(crate) fn region_invalidated_for_retry(&self) -> bool {
+        self.region_invalidated_for_retry
+    }
+
+    /// Source `pinRetryToLeader`: a busy or timed-out attempt on a store that
+    /// blames the request's own resource group. A follower read would come
+    /// back to the same leader as a ReadIndex, so the retries stay there.
+    pub(crate) fn pin_retry_to_leader(&mut self) {
+        self.read_from_leader();
+        self.leader_retry_is_stale_read = false;
+        self.disable_busy_threshold();
+        self.pinned_by_noisy_reply = true;
+    }
+
+    pub(crate) fn is_pinned_by_noisy_reply(&self) -> bool {
+        self.pinned_by_noisy_reply
     }
 
     pub(crate) fn record_server_busy(&mut self, peer_id: u64) {
@@ -805,6 +986,23 @@ impl ReplicaSelectorState {
 
     pub fn is_server_busy(&self, peer_id: u64) -> bool {
         self.server_busy.contains(&peer_id)
+    }
+
+    /// Source `canFastRetry`: a busy reply is answered by the next replica at
+    /// once, unless the retry would go to the same leader. Suspecting the
+    /// leader of having moved does not count: its probe waits too.
+    pub(crate) fn can_fast_retry(
+        &self,
+        read_type: crate::kv::ReplicaReadType,
+        leader_peer_id: Option<u64>,
+        leader_unreachable: bool,
+    ) -> bool {
+        if !self.reads_leader() && !matches!(read_type, crate::kv::ReplicaReadType::Leader) {
+            return true;
+        }
+        leader_unreachable
+            || !leader_peer_id
+                .is_some_and(|leader| self.is_leader_candidate(leader) && !self.is_server_busy(leader))
     }
 
     pub(crate) fn disable_busy_threshold(&mut self) {
@@ -851,7 +1049,7 @@ impl ReplicaSelectorState {
     /// Source `onFlashbackInProgress` abandons a replica read and retries
     /// through the leader without a busy threshold.
     pub(crate) fn force_leader_after_flashback(&mut self) {
-        self.force_leader = true;
+        self.read_from_leader();
         self.disable_busy_threshold();
     }
 
@@ -874,6 +1072,10 @@ pub struct MixedReplicaSelection {
     pub labels_requested: bool,
     pub busy_threshold: Duration,
 }
+
+/// client-go's tests' `randIntn = func(n int) int { return 0 }`.
+#[cfg(test)]
+pub(crate) static PICK_FIRST_TIED_REPLICA: AtomicBool = AtomicBool::new(false);
 
 impl MixedReplicaSelection {
     /// Returns the highest source score and all tied candidates. Callers pick
@@ -904,6 +1106,10 @@ impl MixedReplicaSelection {
     /// deliberately randomizes only candidates with the same highest score.
     pub fn choose(self, replicas: &[ReplicaCandidate]) -> Option<ReplicaCandidate> {
         let (_, tied) = self.highest_scored(replicas);
+        #[cfg(test)]
+        if PICK_FIRST_TIED_REPLICA.load(Ordering::Relaxed) {
+            return tied.first().copied().copied();
+        }
         tied.choose(&mut rand::rng()).copied().copied()
     }
 
@@ -984,6 +1190,112 @@ mod tests {
     /// every peer's records stay its own however many peers a request tries,
     /// and two selectors that tried the same peers alike are equal.
     #[test]
+    #[allow(non_snake_case)]
+    fn source_go_noisy_groups_TestNoisyGroupsReplaceAndLookup() {
+        let noisy = NoisyGroups::default();
+        let now = Instant::now();
+        let names = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect::<Vec<_>>();
+        // Nothing reported yet says nothing about anyone.
+        assert!(!noisy.contains("uds_006", || now));
+
+        noisy.replace(&names(&["uds_006", "uds_007"]), now);
+        assert!(noisy.contains("uds_006", || now));
+        assert!(noisy.contains("uds_007", || now));
+        assert!(!noisy.contains("uds_008", || now));
+        assert!(!noisy.contains("", || now));
+
+        // A report replaces the one before it.
+        noisy.replace(&names(&["uds_008"]), now);
+        assert!(!noisy.contains("uds_006", || now));
+        assert!(noisy.contains("uds_008", || now));
+        noisy.replace(&[], now);
+        assert!(!noisy.contains("uds_008", || now));
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn source_go_noisy_groups_TestNoisyGroupsFreshness() {
+        let noisy = NoisyGroups::default();
+        let now = Instant::now();
+        noisy.replace(&["uds_006".to_owned()], now);
+        assert!(noisy.contains("uds_006", || now));
+        let last = now + HEALTH_FEEDBACK_FRESH_DURATION - Duration::from_millis(1);
+        assert!(noisy.contains("uds_006", || last));
+        // Feedback that stops arriving stops meaning anything.
+        assert!(!noisy.contains("uds_006", || now + HEALTH_FEEDBACK_FRESH_DURATION));
+        assert!(!noisy.contains("uds_006", || now + Duration::from_secs(60)));
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn source_go_noisy_groups_TestAcceptHealthFeedbackOrder() {
+        let mut last = None;
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        // The first feedback sets the baseline; a higher sequence advances it.
+        assert!(AcceptedFeedback::accept(&mut last, 100, now));
+        assert!(AcceptedFeedback::accept(&mut last, 102, now + ms(1000)));
+        // A duplicate and one overtaken on another connection are dropped.
+        assert!(!AcceptedFeedback::accept(&mut last, 102, now + ms(1001)));
+        assert!(!AcceptedFeedback::accept(&mut last, 101, now + ms(1001)));
+        assert_eq!(last.unwrap().seq, 102);
+        // An unset sequence is applied without moving the baseline.
+        assert!(AcceptedFeedback::accept(&mut last, 0, now + ms(2000)));
+        assert_eq!(last.unwrap().seq, 102);
+        assert!(!AcceptedFeedback::accept(&mut last, 101, now + ms(2000)));
+        // Past the freshness bound a lower sequence is taken: TiKV restarted.
+        let later = now + ms(1000) + HEALTH_FEEDBACK_FRESH_DURATION;
+        assert!(AcceptedFeedback::accept(&mut last, 7, later));
+        assert_eq!(last.unwrap().seq, 7);
+        assert!(!AcceptedFeedback::accept(&mut last, 6, later));
+    }
+
+    fn noisy_feedback(seq: u64, groups: Option<&[&str]>) -> crate::proto::kvrpcpb::HealthFeedback {
+        crate::proto::kvrpcpb::HealthFeedback {
+            store_id: 1,
+            feedback_seq_no: seq,
+            slow_score: 1,
+            noisy_groups: groups.map(|groups| crate::proto::kvrpcpb::NoisyGroups {
+                names: groups.iter().map(|&group| group.to_owned()).collect(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn source_go_noisy_groups_TestRecordHealthFeedbackDropsStaleFeedback() {
+        let store = StoreHealthStatus::new(1);
+        let now = Instant::now();
+        // Report 103 names no groups but is the store's newest word, so the
+        // overtaken report 102 is dropped whole.
+        store.record_health_feedback(&noisy_feedback(101, Some(&["uds_006"])), now);
+        store.record_health_feedback(&noisy_feedback(103, None), now);
+        store.record_health_feedback(&noisy_feedback(102, Some(&[])), now);
+        assert!(store.blames("uds_006"));
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn source_go_noisy_groups_TestRecordHealthFeedbackNoisyGroups() {
+        let store = StoreHealthStatus::new(1);
+        let now = Instant::now();
+        // A store that does not report the set leaves what is known as it is.
+        store.record_health_feedback(&noisy_feedback(0, None), now);
+        assert!(!store.blames("uds_006"));
+        store.record_health_feedback(&noisy_feedback(100, Some(&["uds_006"])), now);
+        assert!(store.blames("uds_006"));
+        store.record_health_feedback(&noisy_feedback(101, None), now);
+        assert!(store.blames("uds_006"));
+        // Only a store that reports the set may clear it, by reporting empty.
+        store.record_health_feedback(&noisy_feedback(102, Some(&[])), now);
+        assert!(!store.blames("uds_006"));
+        // A report that was overtaken on another connection arrives late.
+        store.record_health_feedback(&noisy_feedback(101, Some(&["uds_006"])), now);
+        assert!(!store.blames("uds_006"));
+    }
+
+    #[test]
     fn each_tried_replica_keeps_its_attempts_and_time() {
         let mut state = ReplicaSelectorState::default();
         for peer in 1..=7 {
@@ -1026,6 +1338,7 @@ mod tests {
         }
         exhausted.record_attempted_time(2, Duration::from_secs(1));
         exhausted.record_not_leader(1, 2);
+        exhausted.follow_hinted_leader(2);
         assert_eq!(exhausted.attempts(2), MAX_REPLICA_ATTEMPTS - 1);
         assert_eq!(exhausted.attempted_time(2), Duration::ZERO);
     }
@@ -1166,6 +1479,7 @@ mod tests {
         // The probe is selector-global. A hinted leader clears its replica
         // flag, but this request never fires a second probe.
         state.record_not_leader(1, 2);
+        state.follow_hinted_leader(2);
         assert!(!state.should_probe_busy_leader(2));
         state.record_busy_leader(2);
         state.record_busy_leader(2);
@@ -1219,11 +1533,11 @@ mod tests {
     #[test]
     fn source_region_not_found_forces_only_an_untried_leader() {
         let mut state = ReplicaSelectorState::default();
-        assert!(state.force_leader_after_region_not_found(1));
+        assert!(state.force_leader_after_region_not_found(1, false));
         assert!(state.should_force_leader(1));
 
         state.record_attempt(1);
-        assert!(!state.force_leader_after_region_not_found(1));
+        assert!(!state.force_leader_after_region_not_found(1, false));
         assert!(state.should_force_leader(1));
     }
 
@@ -1285,6 +1599,7 @@ mod tests {
         let mut state = ReplicaSelectorState::default();
         state.record_attempt(1);
         state.record_not_leader(1, 2);
+        state.follow_hinted_leader(2);
         assert!(state.has_no_leader(1));
         assert!(state.should_force_leader(2));
         assert_eq!(state.attempts(2), 0);
@@ -1296,6 +1611,7 @@ mod tests {
         let mut state = ReplicaSelectorState::default();
         state.record_attempt(1);
         state.record_not_leader(1, 3);
+        state.follow_hinted_leader(3);
         assert!(state.should_force_leader(3));
         assert!(!state.should_force_leader(1));
         assert!(!state.has_no_leader(2));
@@ -1310,6 +1626,7 @@ mod tests {
             state.record_attempt(2);
         }
         state.record_not_leader(1, 2);
+        state.follow_hinted_leader(2);
         assert!(state.should_force_leader(2));
         assert_eq!(state.attempts(2), MAX_REPLICA_ATTEMPTS - 1);
     }
@@ -1451,6 +1768,7 @@ mod tests {
         let mut state = ReplicaSelectorState::default();
         state.record_attempt(1);
         state.record_not_leader(1, 2);
+        state.follow_hinted_leader(2);
         assert!(state.should_force_leader(2));
         state.record_attempt(2);
         assert_eq!(state.total_attempts(), 2);
@@ -1700,6 +2018,7 @@ mod tests {
         assert!(!state.is_leader_candidate(1));
 
         state.record_not_leader(1, 2);
+        state.follow_hinted_leader(2);
         assert!(state.should_force_leader(2));
     }
 
@@ -1764,6 +2083,7 @@ mod tests {
         let mut state = ReplicaSelectorState::default();
         state.record_attempt(1);
         state.record_not_leader(1, 2);
+        state.follow_hinted_leader(2);
         assert!(state.should_force_leader(2));
 
         state.mark_deadline_exceeded(2);
@@ -1848,10 +2168,10 @@ mod tests {
     #[allow(non_snake_case)]
     fn source_go_replica_selector_TestReplicaReadAccessPathByCase2() {
         let mut state = ReplicaSelectorState::default();
-        assert!(state.force_leader_after_region_not_found(1));
+        assert!(state.force_leader_after_region_not_found(1, false));
         assert!(state.should_force_leader(1));
         state.record_attempt(1);
-        assert!(!state.force_leader_after_region_not_found(1));
+        assert!(!state.force_leader_after_region_not_found(1, false));
 
         let mut flashback = ReplicaSelectorState::default();
         flashback.force_leader_after_flashback();
@@ -1869,6 +2189,7 @@ mod tests {
         assert!(state.is_leader_candidate(2));
 
         state.record_not_leader(1, 3);
+        state.follow_hinted_leader(3);
         assert!(state.should_force_leader(3));
     }
 
@@ -1956,6 +2277,7 @@ mod tests {
         assert!(state.restore_suspect_leader(1));
 
         state.record_not_leader(1, 3);
+        state.follow_hinted_leader(3);
         assert!(state.should_force_leader(3));
     }
 
@@ -1971,6 +2293,7 @@ mod tests {
         assert!(!state.is_leader_candidate(1));
 
         state.record_not_leader(1, 2);
+        state.follow_hinted_leader(2);
         assert!(state.should_force_leader(2));
     }
 

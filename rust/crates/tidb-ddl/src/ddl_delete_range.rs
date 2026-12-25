@@ -425,8 +425,8 @@ fn batch_delete_indices_range(
         wrapper.append_params_list(
             job_id,
             elem_id,
-            hex_encode(&start_key),
-            hex_encode(&end_key),
+            tidb_goruntime::go_hex::encode_to_string(&start_key),
+            tidb_goruntime::go_hex::encode_to_string(&end_key),
         );
     }
     wrapper.consume_delete_range(&sql)
@@ -441,23 +441,28 @@ fn batch_delete_tables_range(
 ) -> Result<(), DdlPlanError> {
     let mut sql = String::from(INSERT_DELETE_RANGE_SQL_PREFIX);
     wrapper.prepare_params_list(table_ids.len() * 5);
-    for (i, table_id) in table_ids.iter().enumerate() {
+    let mut row_count = 0;
+    for table_id in table_ids {
         let Some(table_id) = wrapper.rewrite_table_id(*table_id) else {
             continue;
         };
         let start_key = tidb_tablecodec::table_key::encode_table_prefix(table_id);
         let end_key = tidb_tablecodec::table_key::encode_table_prefix(table_id + 1);
-        sql.push_str(INSERT_DELETE_RANGE_SQL_VALUE);
-        if i != table_ids.len() - 1 {
+        if row_count > 0 {
             sql.push(',');
         }
+        sql.push_str(INSERT_DELETE_RANGE_SQL_VALUE);
         let elem_id = alloc.alloc_for_physical_id(table_id);
         wrapper.append_params_list(
             job_id,
             elem_id,
-            hex_encode(&start_key),
-            hex_encode(&end_key),
+            tidb_goruntime::go_hex::encode_to_string(&start_key),
+            tidb_goruntime::go_hex::encode_to_string(&end_key),
         );
+        row_count += 1;
+    }
+    if row_count == 0 {
+        return Ok(());
     }
     wrapper.consume_delete_range(&sql)
 }
@@ -744,8 +749,8 @@ pub fn update_delete_range(
     old_start_key: &[u8],
 ) -> Result<(), tidb_terror::MysqlError> {
     use tidb_sqlescape::SqlArg;
-    let new_start_key_hex = hex_encode(new_start_key);
-    let old_start_key_hex = hex_encode(old_start_key);
+    let new_start_key_hex = tidb_goruntime::go_hex::encode_to_string(new_start_key);
+    let old_start_key_hex = tidb_goruntime::go_hex::encode_to_string(old_start_key);
     execute_internal(
         &internal_ddl_context(),
         sctx,
@@ -758,17 +763,6 @@ pub fn update_delete_range(
         ],
     )?;
     Ok(())
-}
-
-/// Go `hex.EncodeToString`: lowercase.
-fn hex_encode(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(DIGITS[usize::from(byte >> 4)] as char);
-        out.push(DIGITS[usize::from(byte & 0x0f)] as char);
-    }
-    out
 }
 
 /// Go `hex.DecodeString`: either case, an even number of digits.

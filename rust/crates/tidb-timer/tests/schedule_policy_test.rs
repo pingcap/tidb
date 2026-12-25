@@ -21,7 +21,7 @@ use tidb_timer::timer::{
 use tidb_timeutil::TimeZone;
 
 fn utc() -> TimeZone {
-    TimeZone::Named(chrono_tz::Tz::UTC)
+    TimeZone::Named(tidb_go_zoneinfo::Location::UTC)
 }
 
 /// Go `TestIntervalPolicy`.

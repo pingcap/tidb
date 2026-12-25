@@ -17,7 +17,7 @@
 use std::collections::HashSet;
 use tidb_mysql::to_lowercase as identifier_to_lower;
 
-use crate::util::{back_quote, escape_string_literal, redact_url};
+use crate::util::{back_quote, double_quotes, redact_url};
 
 /// A traffic-capture, traffic-replay, or traffic-job command.
 ///
@@ -301,7 +301,7 @@ impl StatsObject {
 
 fn push_plain_string(out: &mut String, value: &str) {
     out.push('\'');
-    out.push_str(&escape_string_literal(value));
+    out.push_str(&double_quotes(value));
     out.push('\'');
 }
 

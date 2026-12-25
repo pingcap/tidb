@@ -418,7 +418,7 @@ pub fn compare_candidates(
     let uses_ratio = ratio_counts.is_some();
     if uses_ratio {
         // Go reads the fix control's threshold here.
-        tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_45132);
+        tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_45132, "1000");
     }
     if let Some((left_count, right_count)) = ratio_counts.filter(|_| row_count_ratio_threshold > 0.0) {
         if left_count / right_count > row_count_ratio_threshold && risk <= 0 {
@@ -803,10 +803,14 @@ mod skyline_tests {
 /// same index whose ranges use only its first `cutoff` index columns, so the
 /// dropped IN-lists become filters. `Ok(None)` when the cutoff leaves nothing
 /// to prune or the ranges are empty; the error is the ranger's.
+/// `unique_point_lookup` says `original` probes single unique keys, whose
+/// CountAfterAccess reflects the probe count (at most one row per key,
+/// including misses) rather than the matching rows (bb878540a95).
 pub(super) fn build_pruned_range_access_path(
     ds: &tidb_planner_core_operator_logicalop::DataSource,
     original: &tidb_planner_util::path::AccessPath,
     cutoff: usize,
+    unique_point_lookup: bool,
     ctx: &super::dispatch::DispatchContext<'_>,
 ) -> Result<Option<tidb_planner_util::path::AccessPath>, String> {
     if cutoff >= original.idx_cols.len() || cutoff < 1 {
@@ -833,7 +837,6 @@ pub(super) fn build_pruned_range_access_path(
     pruned.is_dnf_cond = detached.is_dnf_cond;
     pruned.min_access_conds_for_dnf_cond = 0;
     pruned.correlated_access_count = 0;
-    pruned.const_col_ids = Vec::new();
     pruned.const_cols = (0..original.idx_cols.len())
         .map(|i| detached.column_values.get(i).is_some_and(Option::is_some))
         .collect();
@@ -860,12 +863,22 @@ pub(super) fn build_pruned_range_access_path(
         &derivation,
     )
     .map_err(|error| error.to_string())?;
-    // The pruned ranges are a superset of the original ranges, so they
-    // cannot return fewer rows. Bound the estimate by the original path's
-    // CountAfterAccess, which has already been through
-    // adjustCountAfterAccess; adjusting again would charge the selection
-    // factor penalty twice.
-    let count_after_access = count.est.max(original.count_after_access().unwrap_or(0.0));
+    let filtered_rows = ds.base.base.stats_info().map_or(0.0, |stats| stats.row_count());
+    let (count_after_access, filtered_lower_bound) = if unique_point_lookup {
+        // A sparse prefix can scan fewer rows than there are probes (where max
+        // would inflate the scan cost), while a dense prefix can scan many more
+        // (where min would undercount it). Use the prefix estimate directly and
+        // cap the post-filter floor so CountAfterIndex cannot exceed
+        // CountAfterAccess.
+        (count.est, filtered_rows.min(count.est))
+    } else {
+        // Prefix ranges are a superset of the original ranges, so they cannot
+        // return fewer rows. Floor by the original path's CountAfterAccess,
+        // which already passed through adjustCountAfterAccess; adjusting again
+        // would charge the selection factor penalty twice whenever summed
+        // per-range estimates exceed the coarser prefix estimate.
+        (count.est.max(original.count_after_access().unwrap_or(0.0)), filtered_rows)
+    };
     pruned.row_estimate = Some(tidb_stats::RowEstimate::new(
         count_after_access,
         count.min_est,
@@ -875,7 +888,7 @@ pub(super) fn build_pruned_range_access_path(
         count_after_access
     } else {
         (count_after_access * crate::access_path::ordinary::filter_selectivity(ds, &pruned.index_filters, &derivation))
-            .max(ds.base.base.stats_info().map_or(0.0, |stats| stats.row_count()))
+            .max(filtered_lower_bound)
     });
     Ok(Some(pruned))
 }
@@ -924,21 +937,28 @@ pub(super) fn append_pruned_range_candidates(
         // handles `a IN (1,2) AND b = 1 AND c IN (1,2)`, where EqCondCount =
         // 0 but b is an equality.
         let in_list_count = (0..path.eq_or_in_cond_count)
-            .filter(|&i| i < path.const_cols.len() && !const_col(path, i))
+            .filter(|&i| path.const_cols.get(i) == Some(&false))
             .count();
         if (path.eq_cond_count <= 1 && in_list_count < 2) || !index_has_analyzed_stats(ds, index) {
             continue;
         }
-        // Full-key ranges on a unique index read at most one row each and
-        // can become a [Batch]PointGet; shortening them saves no meaningful
-        // work.
-        if index.read().unique && ranges_cover_all_index_columns(path, index) {
+        // Full-key ranges on a unique index match at most one row each and
+        // can become a [Batch]PointGet, so shortening them normally adds scan
+        // work for no benefit. Above a positive RangeMaxCount, still consider
+        // shorter prefixes in case probing many missing keys costs more than
+        // scanning a prefix.
+        let threshold = usize::try_from(ctx.range_max_count).unwrap_or(0);
+        if index.read().unique
+            && ranges_cover_all_index_columns(path, index)
+            && (threshold == 0 || path.ranges.len() <= threshold)
+        {
             continue;
         }
+        let unique_point_lookup = super::dispatch::is_point_get_path(path);
         for cutoff in path.eq_cond_count.max(1)..path.eq_or_in_cond_count {
             // The pruned path is only an optional alternative: if building it
             // fails, log it and keep the original path.
-            let pruned = match build_pruned_range_access_path(ds, path, cutoff, ctx) {
+            let pruned = match build_pruned_range_access_path(ds, path, cutoff, unique_point_lookup, ctx) {
                 Ok(pruned) => pruned,
                 Err(error) => {
                     // Go `logSkippedPrunedRangePath`.
@@ -966,12 +986,6 @@ pub(super) fn append_pruned_range_candidates(
         }
     }
     derived
-}
-
-/// Go `ConstCols[i]`: the ranger's value or `markConstCol`'s mark.
-fn const_col(path: &tidb_planner_util::path::AccessPath, i: usize) -> bool {
-    path.const_cols.get(i).copied().unwrap_or(false)
-        || path.idx_cols.get(i).is_some_and(|(column, _)| path.const_col_ids.contains(&column.unique_id))
 }
 
 /// Go `rangesCoverAllIndexColumns`: whether every range of `path` fixes all

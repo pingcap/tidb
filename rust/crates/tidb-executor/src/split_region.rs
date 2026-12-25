@@ -30,6 +30,7 @@ use tidb_tablecodec::table_key::{encode_record_key, encode_table_index_prefix, R
 use tidb_datatype::{Datum, FieldType, FieldTypeCode, FieldTypeFlags, SessionTimeZone};
 use tidb_hack::GoCaseCompare;
 use tidb_hack::GoToLower;
+use tidb_log::{Field, Value};
 
 /// Go `config.SplitRegionMaxNum`'s default.
 const SPLIT_REGION_MAX_NUM: i64 = 1000;
@@ -73,6 +74,8 @@ const CHECK_SCATTER_REGION_FINISH_BACKOFF: i64 = 50;
 pub fn split_region(
     stmt: &tidb_ast::SplitRegionStmt,
     table: &TableCommon,
+    catalog: &crate::SessionExtendedInfoSchema,
+    current_db: &str,
     ctx: &StmtContext,
     wait_finish: bool,
     timeout: std::time::Duration,
@@ -94,26 +97,13 @@ pub fn split_region(
                 .gen_with_stack_by_args(&[]),
         ));
     }
-    let columns: Vec<(String, FieldType)> = table
-        .columns()
-        .iter()
-        .map(|column| (column.read().name.original().to_owned(), column.read().field_type.clone()))
-        .collect();
-    let converter = ValueConverter {
-        resolver: crate::driver::TableResolver {
-            table_name,
-            database: None,
-            columns: &columns,
-            constant_context: ctx.clone(),
-            zone: ctx.session_zone(),
-            no_unsigned_subtraction: ctx.no_unsigned_subtraction(),
-            div_precision_increment: ctx.div_precision_increment(),
-            // Go's builder rewrites outside any clause (`unknowClause`).
-            clause_message: "",
-            subquery_constants: &[],
-        },
-        ctx,
+    let database = match &*stmt.table {
+        [database, _] => database.as_str(),
+        _ => current_db,
     };
+    let meta = table.meta();
+    let meta = meta.read();
+    let converter = ValueConverter { catalog, current_db, table: (database, &meta), ctx };
     let keys = match stmt.index.as_deref() {
         Some(index_name) if !index_name.is_empty() => {
             let (index, values) =
@@ -137,21 +127,42 @@ pub fn split_region(
     // failed split is logged, and the regions it did create are reported.
     let start = std::time::Instant::now();
     let store = ctx.region_store();
-    let (region_ids, _error) = store.split_regions(keys, true, Some(table.table_id()));
+    let call = statement_call(ctx);
+    let (call, _cancel) = tidb_gocontext::Context::with_timeout(&call, timeout);
+    let index = stmt.index.as_deref().filter(|index| !index.is_empty());
+    // Go `splitTableRegion` splits as a DDL's internal request;
+    // `splitIndexRegion` as the statement's own.
+    let call = match index {
+        Some(_) => call,
+        None => tidb_kv::with_internal_source_type(&call, tidb_kv::INTERNAL_TXN_DDL),
+    };
+    let log_failure = |message: &str, region_id: Option<u64>, error: String| {
+        let mut fields = Vec::with_capacity(4);
+        fields.extend(region_id.map(|id| Field::new("regionID", Value::U64(id))));
+        fields.push(Field::new("table", Value::Str(meta.name.lowercase().to_owned())));
+        fields.extend(index.map(|index| Field::new("index", Value::Str(tidb_hack::go_to_lower(index).to_string()))));
+        fields.push(Field::new("error", Value::Str(error)));
+        tidb_logutil::bg_logger().warn(message, &fields);
+    };
+    let (region_ids, error) = store.split_regions(&call, keys, true, Some(table.table_id()));
+    if let Some(error) = error {
+        let message = if index.is_some() { "split table index region failed" } else { "split table region failed" };
+        log_failure(message, None, error);
+    }
     let regions = region_ids.len();
     let mut finished = 0;
     if regions > 0 && wait_finish {
         // Go `waitScatterRegionFinish`: each region waits for what remains of
         // the split's budget, or the short backoff once it is spent.
         for region_id in region_ids {
-            let elapsed = start.elapsed();
-            let remain = if elapsed >= timeout {
+            let remain = if call.err().is_some() {
                 CHECK_SCATTER_REGION_FINISH_BACKOFF
             } else {
-                i64::try_from((timeout - elapsed).as_millis()).unwrap_or(i64::MAX)
+                i64::try_from(timeout.saturating_sub(start.elapsed()).as_millis()).unwrap_or(i64::MAX)
             };
-            if store.wait_scatter_region_finish(region_id, remain).is_ok() {
-                finished += 1;
+            match store.wait_scatter_region_finish(&call, region_id, remain) {
+                Ok(()) => finished += 1,
+                Err(error) => log_failure("wait scatter region failed", Some(region_id), error),
             }
         }
     }
@@ -161,6 +172,16 @@ pub fn split_region(
         0.0
     };
     Ok(vec![Datum::Int(regions as i64), Datum::Real(ratio)])
+}
+
+/// Go's `ctx` of the statement's executors: its cancel, and the values a
+/// client call reads from it.
+fn statement_call(ctx: &StmtContext) -> tidb_gocontext::Context {
+    let call = ctx.statement_memory().execution_context();
+    match ctx.statement_kv_context().and_then(|kv| kv.with(tidb_kv::StatementKvContext::trace_context)) {
+        Some(trace) => tidb_gocontext::Context::with_value::<tidb_kv::TraceContextKey, _>(&call, trace),
+        None => call,
+    }
 }
 
 /// The converted values of one statement: Go `SplitRegion.ValueLists`, or its
@@ -587,14 +608,23 @@ fn datums_text(values: &[Datum]) -> String {
 /// evaluated and converted to its column's type under the SPLIT statement's
 /// strict type flags.
 struct ValueConverter<'a> {
-    resolver: crate::driver::TableResolver<'a>,
+    catalog: &'a crate::SessionExtendedInfoSchema,
+    current_db: &'a str,
+    table: (&'a str, &'a tidb_model::TableInfo),
     ctx: &'a StmtContext,
 }
 
 impl ValueConverter<'_> {
     fn convert(&self, value: &tidb_ast::Expr, column: &tidb_model::ColumnInfo) -> Result<Datum, DriverError> {
-        let built = tidb_expr::column_resolver::rewrite_expr_resolved(value, &self.resolver)
-            .map_err(ExecError::Eval)?;
+        let built = crate::driver::planner_bridge::rewrite_statement_value(
+            &crate::driver::planner_bridge::driver_hooks(self.catalog),
+            value,
+            self.table,
+            self.catalog,
+            self.current_db,
+            self.ctx,
+        )
+        .map_err(crate::driver::planner_error_to_driver)?;
         if !matches!(built, tidb_expr::expression::Expression::Constant(_)) {
             return Err(unknown("Expect constant values".to_owned()));
         }

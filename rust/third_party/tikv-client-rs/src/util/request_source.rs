@@ -83,8 +83,11 @@ pub fn build_request_source(internal: bool, source_type: &str, explicit_source_t
     let origin = if internal { INTERNAL_REQUEST } else { EXTERNAL_REQUEST };
     let source = if source_type.is_empty() { SOURCE_UNKNOWN } else { source_type };
     let explicit = (!explicit_source_type.is_empty() && explicit_source_type != source_type).then_some(explicit_source_type);
-    let mut value =
-        String::with_capacity(origin.len() + 1 + source.len() + explicit.map_or(0, |explicit| 1 + explicit.len()));
+    // With room for the replica a read's sender puts before it
+    // (`patchRequestSource`), so that it needs no second allocation.
+    let mut value = String::with_capacity(
+        "stale_follower_".len() + origin.len() + 1 + source.len() + explicit.map_or(0, |explicit| 1 + explicit.len()),
+    );
     value.push_str(origin);
     value.push('_');
     value.push_str(source);

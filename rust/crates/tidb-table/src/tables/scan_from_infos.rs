@@ -150,7 +150,7 @@ pub fn set_pb_columns_default_value(
                     let source = if c.version >= tidb_model::column::COLUMN_INFO_VERSION1 {
                         tidb_datatype::SessionTimeZone::utc()
                     } else {
-                        crate::column_default::system_location_as_session_zone()
+                        tidb_timeutil::system_location().into()
                     };
                     time.convert_time_zone(&source, zone).map_err(|err| err.to_string())?;
                 }

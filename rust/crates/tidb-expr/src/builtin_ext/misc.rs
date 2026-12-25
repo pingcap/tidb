@@ -768,16 +768,9 @@ fn uuid_has_separators(body: &[u8]) -> bool {
 }
 
 fn hex_pair(high: u8, low: u8) -> Option<u8> {
-    Some((hex_nibble(high)? << 4) | hex_nibble(low)?)
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+    let mut byte = [0];
+    tidb_goruntime::go_hex::decode_pairs(&mut byte, &[[high, low]]).ok()?;
+    Some(byte[0])
 }
 
 #[cfg(test)]
@@ -1401,11 +1394,11 @@ use tidb_charset::Collation;
     struct MvccRegions(std::collections::HashMap<Vec<u8>, tikv_client::proto::kvrpcpb::MvccGetByKeyResponse>);
 
     impl tidb_kv::region_map::RegionStore for MvccRegions {
-        fn split_regions(&self, _: Vec<Vec<u8>>, _: bool, _: Option<i64>) -> (Vec<u64>, Option<String>) {
+        fn split_regions(&self, _: &tidb_gocontext::Context, _: Vec<Vec<u8>>, _: bool, _: Option<i64>) -> (Vec<u64>, Option<String>) {
             unreachable!()
         }
 
-        fn wait_scatter_region_finish(&self, _: u64, _: i64) -> Result<(), String> {
+        fn wait_scatter_region_finish(&self, _: &tidb_gocontext::Context, _: u64, _: i64) -> Result<(), String> {
             unreachable!()
         }
 

@@ -381,7 +381,7 @@ fn an_index_request_pages_by_the_session_and_holds_the_first_batch() {
         worker.statement.request.paging.enabled = enable_paging;
         worker.statement.request.paging.size_bytes = 7;
         worker.index_look_up_push_down = push_down;
-        let _ = worker.select_result(0, Vec::new(), 1).unwrap();
+        let _ = worker.select_result(0, Vec::new(), 1, None, None).unwrap();
         let sent = client.0.lock().unwrap().pop().unwrap();
         sent
     };

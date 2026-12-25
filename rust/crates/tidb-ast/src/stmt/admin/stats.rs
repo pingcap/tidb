@@ -69,7 +69,7 @@ impl LoadStatsStmt {
         // Go's `LoadStatsStmt.Restore` uses `WriteString`, unlike ordinary
         // scalar string expressions which use `_UTF8MB4` under default flags.
         out.push('\'');
-        out.push_str(&escape_string_literal(&self.path));
+        out.push_str(&double_quotes(&self.path));
         out.push('\'');
     }
 }

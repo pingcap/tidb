@@ -51,7 +51,7 @@ fn assert_token(sql: &str, kind: TokenKind, text: &str) {
 /// maps (`tokenMap`, `btFuncTokenMap`, `windowFuncTokenMap`), read from the
 /// source: a word Go-master adds is an identifier to this branch's lexer.
 #[test]
-fn keyword_tables_are_this_branchs_misc_go_token_maps() {
+fn keyword_tables_are_misc_go_token_maps() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../pkg/parser/misc.go");
     let source = std::fs::read_to_string(&path).expect("read pkg/parser/misc.go");
     let go_map = |name: &str| {
@@ -77,10 +77,29 @@ fn keyword_tables_are_this_branchs_misc_go_token_maps() {
             .map(|word| (*word).to_owned())
             .collect::<std::collections::BTreeSet<_>>()
     };
-    assert_eq!(table(crate::keywords::GENERAL_KEYWORDS), go_map("tokenMap"));
+    // The words Go master has and this branch's older `pkg/parser` has not.
+    let master = |map: &str, words: &[&str]| {
+        let mut table = go_map(map);
+        table.extend(words.iter().map(|word| (*word).to_owned()));
+        table
+    };
+    assert_eq!(
+        table(crate::keywords::GENERAL_KEYWORDS),
+        master(
+            "tokenMap",
+            &[
+                "ALERT", "ASYNC", "AUTO", "COMPARE", "COMPLETE", "DELIMITER", "DELTA", "FAST",
+                "GEOMCOLLECTION", "GEOMETRY", "GEOMETRYCOLLECTION", "GRANULARITY", "IMMEDIATE",
+                "LINESTRING", "LOWER_CASE", "MATERIALIZED", "MAX_GRAM", "MIN_GRAM",
+                "MULTILINESTRING", "MULTILINGUAL", "MULTIPOINT", "MULTIPOLYGON", "NGRAM",
+                "OPERATE", "OUTPUT", "PATH_HIERARCHY", "PLACE", "POLYGON", "RESULT", "RETURN",
+                "SRID", "STANDARD", "TRANSITIONS", "VIEWS",
+            ]
+        )
+    );
     assert_eq!(
         table(crate::keywords::BUILTIN_FUNC_KEYWORDS),
-        go_map("btFuncTokenMap")
+        master("btFuncTokenMap", &["FTS_MATCH_WORD", "MAX_COUNT", "MIN_COUNT"])
     );
     assert_eq!(
         table(crate::keywords::WINDOW_FUNC_KEYWORDS),
@@ -103,7 +122,7 @@ fn test_token_id() {
     for word in crate::keywords::BUILTIN_FUNC_KEYWORDS {
         let input = format!("{word}(");
         let token = first(&input);
-        assert_eq!(token.kind, TokenKind::Keyword, "word={word}");
+        assert_eq!(token.kind, TokenKind::BuiltinFunc, "word={word}");
         assert_eq!(token.text, *word, "word={word}");
     }
 }
@@ -1324,7 +1343,7 @@ fn test_builtin_func_as_identifier() {
         );
         assert_eq!(
             first(&format!("{name}(")).kind,
-            TokenKind::Keyword,
+            TokenKind::BuiltinFunc,
             "{name}( must be the builtin keyword"
         );
         let spaced = first(&format!("{name} ("));
@@ -1343,7 +1362,7 @@ fn test_builtin_func_as_identifier() {
         }
         assert_eq!(
             first_with_mode(&format!("{name} ("), ignore_space).kind,
-            TokenKind::Keyword,
+            TokenKind::BuiltinFunc,
             "IGNORE_SPACE must still treat {name} ( as the builtin keyword"
         );
     }
@@ -1536,4 +1555,18 @@ fn quoted_string_search_handles_utf8_escapes_and_end_of_input() {
         Lexer::new("'a\\'").with_sql_mode(no_backslash).next_literal(),
         LiteralValue::String(b"a\\".to_vec()),
     );
+}
+
+/// A token list ends at an invalid token, as Go's parser never scans past
+/// one: the empty token of `.1e` would come back forever.
+#[test]
+fn a_token_list_ends_at_an_invalid_token() {
+    use crate::{Lexer, TokenKind};
+
+    for sql in ["select .1e from t", "select 1 .1e+", "select 'a", "select 0x1 .2E"] {
+        let kinds: Vec<TokenKind> = Lexer::new(sql).tokenize().iter().map(|token| token.kind).collect();
+        assert!(kinds.ends_with(&[TokenKind::Invalid, TokenKind::Eof]), "{sql}: {kinds:?}");
+        assert!(kinds.len() < 6, "{sql}: {kinds:?}");
+        assert_eq!(Lexer::new(sql).tokenize_borrowed().len(), kinds.len(), "{sql}");
+    }
 }

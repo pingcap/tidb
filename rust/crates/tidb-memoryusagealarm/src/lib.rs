@@ -519,7 +519,7 @@ impl MemoryUsageAlarm {
                 break;
             }
             buf.push_str(&format!("SQL {i}: \n"));
-            let mut fields = gen_log_fields(self.cost_time(info), info);
+            let mut fields = gen_log_fields(self.cost_time(info), info, false);
             fields.push(Field::new(
                 "tidb_mem_oom_action",
                 Value::Str(oom_action.to_owned()),
@@ -659,22 +659,9 @@ fn write_heap_profile(record_dir: &Path) -> io::Result<()> {
         log_profile_error("create heap profile file fail", &err);
         return Err(err);
     }
-    #[cfg(feature = "jemalloc")]
-    {
-        return tidb_allocator_stats::dump(&profile).inspect_err(|err| {
-            log_profile_error("write heap profile file fail", err);
-        });
-    }
-
-    #[cfg(not(feature = "jemalloc"))]
-    {
-        let err = io::Error::new(
-            io::ErrorKind::Unsupported,
-            "heap profiling requires the production jemalloc build",
-        );
-        log_profile_error("write heap profile file fail", &err);
-        Err(err)
-    }
+    tidb_allocator_stats::dump(&profile).inspect_err(|err| {
+        log_profile_error("write heap profile file fail", err);
+    })
 }
 
 const GOROUTINE_PROFILE_BUFFER_SIZE: usize = 1 << 26;
@@ -813,7 +800,7 @@ fn get_plan_string(info: &ProcessInfo) -> String {
 /// held, so Go's `RefCountOfStmtCtx.TryIncrease` lifetime guard has no
 /// separate runtime branch here.
 #[must_use]
-pub fn gen_log_fields(cost_time: ChronoDuration, info: &ProcessInfo) -> Vec<Field> {
+pub fn gen_log_fields(cost_time: ChronoDuration, info: &ProcessInfo, need_truncate_sql: bool) -> Vec<Field> {
     let mut log_fields = Vec::with_capacity(20);
     let nanos = cost_time.num_nanoseconds().unwrap_or_else(|| {
         if cost_time < ChronoDuration::zero() {
@@ -827,6 +814,10 @@ pub fn gen_log_fields(cost_time: ChronoDuration, info: &ProcessInfo) -> Vec<Fiel
         "cost_time",
         Value::Str(format!("{}s", format_go_float(secs))),
     ));
+    if let Some(exec_details) = &info.stmt_exec_details {
+        log_fields.extend(exec_details.exec_details().to_zap_fields());
+        log_fields.extend(exec_details.cop_tasks_details().iter().flat_map(|details| details.to_zap_fields()));
+    }
     if !info.stats_info.is_empty() {
         let mut buf = String::new();
         let mut first_comma = false;
@@ -911,7 +902,11 @@ pub fn gen_log_fields(cost_time: ChronoDuration, info: &ProcessInfo) -> Vec<Fiel
             log_fields.push(Field::new("mem_arbitration", Value::Str(s)));
         }
     }
-    let sql = tidb_parser::normalize(&info.info, info.redact_sql);
+    const LOG_SQL_LEN: usize = 1024 * 8;
+    let mut sql = tidb_parser::normalize(&info.info, info.redact_sql);
+    if sql.len() > LOG_SQL_LEN && need_truncate_sql {
+        sql = format!("{} len({})", String::from_utf8_lossy(&sql.as_bytes()[..LOG_SQL_LEN]), sql.len());
+    }
     log_fields.push(Field::new("sql", Value::Str(sql)));
     log_fields.push(Field::new(
         "session_alias",
@@ -923,7 +918,7 @@ pub fn gen_log_fields(cost_time: ChronoDuration, info: &ProcessInfo) -> Vec<Fiel
 
 /// Go `strconv.FormatFloat(v, 'f', -1, 64)`.
 fn format_go_float(v: f64) -> String {
-    tidb_goruntime::go_strconv::format_float(v, b'f', -1, 64)
+    tidb_go_strconv::format_float(v, b'f', -1, 64)
 }
 
 #[cfg(test)]
@@ -1082,6 +1077,90 @@ mod tests {
             process_info_list.push(Arc::new(process_info));
         }
         process_info_list
+    }
+
+    /// Go test `TestLogFormat`, but for the memory arbitrator's part: the
+    /// expensive-query log cuts a long statement, the alarm's does not. With
+    /// what the statement's coprocessor tasks cost, where Go puts it.
+    #[test]
+    fn test_log_format() {
+        let mem = Tracker::new(-1, -1);
+        let _ = mem.consume((1 << 30) + (1 << 29) + (1 << 28) + (1 << 27));
+        let mut info = ProcessInfo {
+            id: 233,
+            user: "PingCAP".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            db: "Database".to_owned(),
+            info: "select * from table where a > 1".to_owned(),
+            cur_txn_start_ts: 23333,
+            mem_tracker: Some(mem),
+            session_alias: "alias123".to_owned(),
+            ..ProcessInfo::default()
+        };
+        let fields = |info: &ProcessInfo, need_truncate_sql: bool| {
+            gen_log_fields(ChronoDuration::seconds(233), info, need_truncate_sql)
+                .into_iter()
+                .map(|field| match field.value {
+                    Value::Str(value) => (field.key.to_string(), value),
+                    Value::U64(value) => (field.key.to_string(), value.to_string()),
+                    Value::I64(value) => (field.key.to_string(), value.to_string()),
+                    value => panic!("{}: {value:?}", field.key),
+                })
+                .collect::<Vec<_>>()
+        };
+        let pairs = |want: &[(&str, &str)]| {
+            want.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            fields(&info, true),
+            pairs(&[
+                ("cost_time", "233s"),
+                ("conn", "233"),
+                ("user", "PingCAP"),
+                ("database", "Database"),
+                ("txn_start_ts", "23333"),
+                ("mem_max", "2013265920 Bytes (1.88 GB)"),
+                ("sql", "select * from table where a > 1"),
+                ("session_alias", "alias123"),
+                ("affected rows", "0"),
+            ])
+        );
+        info.redact_sql = tidb_parser::RedactMode::Marker;
+        assert_eq!(fields(&info, true)[6].1, "select * from table where `a` > ‹1›");
+        info.redact_sql = tidb_parser::RedactMode::Disabled;
+
+        info.info = "\0".repeat(1024 * 9);
+        let cut = &fields(&info, true)[6].1;
+        assert_eq!((cut.len(), cut.ends_with(" len(9216)")), (1024 * 8 + 10, true));
+        assert_eq!(fields(&info, false)[6].1.len(), 1024 * 9);
+
+        let details = tidb_execdetails::exec_details::SyncExecDetails::default();
+        details.merge_cop_exec_details(
+            Some(&tidb_execdetails::exec_details::CopExecDetails {
+                callee_address: "store1".to_owned(),
+                time_detail: tidb_execdetails::exec_details::TimeDetail {
+                    process_time: Duration::from_millis(30),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            Duration::from_millis(40),
+        );
+        info.stmt_exec_details = Some(Arc::new(details));
+        assert_eq!(
+            fields(&info, true)[..9],
+            pairs(&[
+                ("cost_time", "233s"),
+                ("cop_time", "0.04s"),
+                ("process_time", "0.03s"),
+                ("request_count", "1"),
+                ("num_cop_tasks", "1"),
+                ("process_avg_time", "0.03s"),
+                ("process_p90_time", "0.03s"),
+                ("process_max_time", "0.03s"),
+                ("process_max_addr", "store1"),
+            ])
+        );
     }
 
     /// Go test `TestGetTop10Sql`. Expected strings are byte-exact from the

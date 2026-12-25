@@ -193,10 +193,6 @@ fn add_nanos(time: DateTime<FixedOffset>, nanos: i64) -> DateTime<FixedOffset> {
     time + chrono::Duration::nanoseconds(nanos)
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 fn category() -> Field {
     Field::new("category", Value::Str("gc worker".to_owned()))
 }
@@ -1225,8 +1221,8 @@ impl GcJobContext {
                     &[
                         category(),
                         str_field("uuid", self.uuid.clone()),
-                        str_field("startKey", hex_encode(&range.start_key)),
-                        str_field("endKey", hex_encode(&range.end_key)),
+                        str_field("startKey", tidb_goruntime::go_hex::encode_to_string(&range.start_key)),
+                        str_field("endKey", tidb_goruntime::go_hex::encode_to_string(&range.end_key)),
                         error_field(&error),
                     ],
                 );
@@ -1291,8 +1287,8 @@ impl GcJobContext {
                     &[
                         category(),
                         str_field("uuid", self.uuid.clone()),
-                        str_field("startKey", hex_encode(&range.start_key)),
-                        str_field("endKey", hex_encode(&range.end_key)),
+                        str_field("startKey", tidb_goruntime::go_hex::encode_to_string(&range.start_key)),
+                        str_field("endKey", tidb_goruntime::go_hex::encode_to_string(&range.end_key)),
                         error_field(&error),
                     ],
                 );
@@ -1355,8 +1351,8 @@ impl GcJobContext {
                     &[
                         category(),
                         str_field("uuid", self.uuid.clone()),
-                        str_field("startKey", hex_encode(&range.start_key)),
-                        str_field("endKey", hex_encode(&range.end_key)),
+                        str_field("startKey", tidb_goruntime::go_hex::encode_to_string(&range.start_key)),
+                        str_field("endKey", tidb_goruntime::go_hex::encode_to_string(&range.end_key)),
                         error_field(&error),
                     ],
                 );
@@ -1368,8 +1364,8 @@ impl GcJobContext {
                     &[
                         category(),
                         str_field("uuid", self.uuid.clone()),
-                        str_field("startKey", hex_encode(&range.start_key)),
-                        str_field("endKey", hex_encode(&range.end_key)),
+                        str_field("startKey", tidb_goruntime::go_hex::encode_to_string(&range.start_key)),
+                        str_field("endKey", tidb_goruntime::go_hex::encode_to_string(&range.end_key)),
                         error_field(&error),
                     ],
                 );
@@ -1653,8 +1649,8 @@ impl GcJobContext {
                             category(),
                             str_field("uuid", self.uuid.clone()),
                             Field::new("txnSafePoint", Value::U64(txn_safe_point)),
-                            str_field("subRangeStartKey", hex_encode(range_start)),
-                            str_field("subRangeEndKey", hex_encode(range_end)),
+                            str_field("subRangeStartKey", tidb_goruntime::go_hex::encode_to_string(range_start)),
+                            str_field("subRangeEndKey", tidb_goruntime::go_hex::encode_to_string(range_end)),
                             error_field(&error),
                         ],
                     );

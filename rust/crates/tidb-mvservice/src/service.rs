@@ -943,7 +943,7 @@ impl MVService {
             Ok(Err(err)) => (GoTime::zero(), Some(err)),
             Err(panic) => {
                 self.log_panic("refresh MV task panicked", &panic);
-                (GoTime::zero(), Some(MvsError::Other(format!("refresh MV task panicked: {}", panic_text(&panic)))))
+                (GoTime::zero(), Some(MvsError::Other(format!("refresh MV task panicked: {}", tidb_logutil::panic_text(&*panic)))))
             }
         };
         self.observe_task_duration(MV_TASK_DURATION_TYPE_REFRESH, &task_start, err.as_ref());
@@ -966,7 +966,7 @@ impl MVService {
             Ok(Err(err)) => (GoTime::zero(), Some(err)),
             Err(panic) => {
                 self.log_panic("purge MV log task panicked", &panic);
-                (GoTime::zero(), Some(MvsError::Other(format!("purge MV log task panicked: {}", panic_text(&panic)))))
+                (GoTime::zero(), Some(MvsError::Other(format!("purge MV log task panicked: {}", tidb_logutil::panic_text(&*panic)))))
             }
         };
         self.observe_task_duration(MV_TASK_DURATION_TYPE_PURGE, &task_start, err.as_ref());
@@ -1009,7 +1009,7 @@ impl MVService {
             }
             Err(panic) => {
                 self.log_panic("analyze MV log task panicked", &panic);
-                Some(MvsError::Other(format!("analyze MV log task panicked: {}", panic_text(&panic))))
+                Some(MvsError::Other(format!("analyze MV log task panicked: {}", tidb_logutil::panic_text(&*panic))))
             }
         };
         self.observe_task_duration(MV_TASK_DURATION_TYPE_MLOG_ANALYZE, &task_start, err.as_ref());
@@ -1769,14 +1769,6 @@ impl MVService {
         self.purge_executor.set_backpressure_controller(controller.clone());
         self.mlog_analyze_executor.set_backpressure_controller(controller);
     }
-}
-
-fn panic_text(panic: &Box<dyn std::any::Any + Send>) -> String {
-    panic
-        .downcast_ref::<&str>()
-        .map(|s| (*s).to_owned())
-        .or_else(|| panic.downcast_ref::<String>().cloned())
-        .unwrap_or_default()
 }
 
 /// Go `getRefreshAlertExecutionState`.

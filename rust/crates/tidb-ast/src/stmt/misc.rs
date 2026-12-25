@@ -16,7 +16,7 @@
 
 #![allow(missing_docs)]
 
-use crate::util::{back_quote, escape_string_literal, push_name_path};
+use crate::util::{back_quote, double_quotes, push_name_path};
 use crate::{Expr, Stmt};
 
 /// `TRACE [FORMAT = ... | PLAN [TARGET = ...]] statement`.
@@ -95,12 +95,6 @@ pub enum RecommendIndexStmt {
     Apply(i64),
     Ignore(i64),
     Set(Vec<RecommendIndexOption>),
-    Status,
-    Cancel,
-    /// A sub-command Go's hand parser accepts without knowing (it records the
-    /// lower-cased token) and the planner then refuses with "unsupported
-    /// action".
-    Unknown(String),
 }
 
 /// Extended-statistics kind.
@@ -146,7 +140,6 @@ pub enum CalibrateResourceOption {
     EndTime(Expr),
     DurationString(String),
     DurationInterval { value: Expr, unit: String },
-    Duration(Expr),
 }
 
 /// `CALIBRATE RESOURCE` payload.
@@ -163,12 +156,12 @@ impl TraceStmt {
             out.push_str("PLAN ");
             if !self.trace_plan_target.is_empty() {
                 out.push_str("TARGET = '");
-                out.push_str(&escape_string_literal(&self.trace_plan_target));
+                out.push_str(&double_quotes(&self.trace_plan_target));
                 out.push_str("' ");
             }
         } else if self.format != "row" {
             out.push_str("FORMAT = '");
-            out.push_str(&escape_string_literal(&self.format));
+            out.push_str(&double_quotes(&self.format));
             out.push_str("' ");
         }
         self.statement.restore_into(out);
@@ -178,7 +171,7 @@ impl TraceStmt {
 impl ExplainForStmt {
     pub(crate) fn restore_into(&self, out: &mut String) {
         out.push_str("EXPLAIN FORMAT = '");
-        out.push_str(&escape_string_literal(&self.format));
+        out.push_str(&double_quotes(&self.format));
         out.push_str("' FOR CONNECTION ");
         out.push_str(&self.connection_id.to_string());
     }
@@ -187,7 +180,7 @@ impl ExplainForStmt {
 impl BinlogStmt {
     pub(crate) fn restore_into(&self, out: &mut String) {
         out.push_str("BINLOG '");
-        out.push_str(&escape_string_literal(&self.value));
+        out.push_str(&double_quotes(&self.value));
         out.push('\'');
     }
 }
@@ -213,10 +206,11 @@ impl SetConfigStmt {
     pub(crate) fn restore_into(&self, out: &mut String) {
         out.push_str("SET CONFIG ");
         match &self.target {
+            SetConfigTarget::Component(component) if component.is_empty() => out.push_str("''"),
             SetConfigTarget::Component(component) => out.push_str(&component.to_ascii_uppercase()),
             SetConfigTarget::Instance(instance) => {
                 out.push('\'');
-                out.push_str(&escape_string_literal(instance));
+                out.push_str(&double_quotes(instance));
                 out.push('\'');
             }
         }
@@ -243,14 +237,14 @@ impl RecommendIndexStmt {
                 out.push_str(" RUN");
                 if let Some(sql) = sql {
                     out.push_str(" FOR '");
-                    out.push_str(&escape_string_literal(sql));
+                    out.push_str(&double_quotes(sql));
                     out.push('\'');
                 }
                 restore_recommend_options(out, " WITH ", options);
             }
             Self::ReturnResult { sql, options } => {
                 out.push_str(" RETURN RESULT FOR '");
-                out.push_str(&escape_string_literal(sql));
+                out.push_str(&double_quotes(sql));
                 out.push('\'');
                 restore_recommend_options(out, " WITH ", options);
             }
@@ -258,12 +252,6 @@ impl RecommendIndexStmt {
             Self::Apply(id) => out.push_str(&format!(" APPLY {id}")),
             Self::Ignore(id) => out.push_str(&format!(" IGNORE {id}")),
             Self::Set(options) => restore_recommend_options(out, " SET ", options),
-            Self::Status => out.push_str(" STATUS"),
-            Self::Cancel => out.push_str(" CANCEL"),
-            Self::Unknown(action) => {
-                out.push(' ');
-                out.push_str(action);
-            }
         }
     }
 }
@@ -312,7 +300,7 @@ impl ServerControlStmt {
             Self::Restart => out.push_str("RESTART"),
             Self::Help(topic) => {
                 out.push_str("HELP '");
-                out.push_str(&escape_string_literal(topic));
+                out.push_str(&double_quotes(topic));
                 out.push('\'');
             }
         }
@@ -345,7 +333,7 @@ impl CalibrateResourceStmt {
                 }
                 CalibrateResourceOption::DurationString(value) => {
                     out.push_str("DURATION '");
-                    out.push_str(&escape_string_literal(value));
+                    out.push_str(&double_quotes(value));
                     out.push('\'');
                 }
                 CalibrateResourceOption::DurationInterval { value, unit } => {
@@ -353,10 +341,6 @@ impl CalibrateResourceStmt {
                     value.restore_into(out);
                     out.push(' ');
                     out.push_str(&unit.to_ascii_uppercase());
-                }
-                CalibrateResourceOption::Duration(expr) => {
-                    out.push_str("DURATION ");
-                    expr.restore_into(out);
                 }
             }
         }
@@ -673,11 +657,6 @@ impl crate::Visitable for RecommendIndexStmt {
                 }
                 let _ = field_0;
             }
-            Self::Status => {}
-            Self::Cancel => {}
-            Self::Unknown(field_0) => {
-                let _ = field_0;
-            }
         }
         visitor.leave(self)
     }
@@ -717,11 +696,6 @@ impl crate::Visitable for RecommendIndexStmt {
                         return false;
                     }
                 }
-                let _ = field_0;
-            }
-            Self::Status => {}
-            Self::Cancel => {}
-            Self::Unknown(field_0) => {
                 let _ = field_0;
             }
         }
@@ -889,12 +863,6 @@ impl crate::Visitable for CalibrateResourceOption {
                 let _ = value;
                 let _ = unit;
             }
-            Self::Duration(field_0) => {
-                if !crate::Visitable::accept(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
-            }
         }
         visitor.leave(self)
     }
@@ -925,12 +893,6 @@ impl crate::Visitable for CalibrateResourceOption {
                 }
                 let _ = value;
                 let _ = unit;
-            }
-            Self::Duration(field_0) => {
-                if !crate::Visitable::accept_ref(field_0, visitor) {
-                    return false;
-                }
-                let _ = field_0;
             }
         }
         visitor.leave(self)

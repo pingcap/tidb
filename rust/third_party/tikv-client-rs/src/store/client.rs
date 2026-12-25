@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use futures::Stream;
 use tokio::sync::Notify;
 use tonic::codec::CompressionEncoding;
+use tonic::codegen::http;
 use tonic::metadata::MetadataValue;
 use crate::go::transport::Channel;
 use tonic::IntoRequest;
@@ -162,7 +163,16 @@ pub trait KvConnect: Sized + Send + Sync + 'static {
     ) -> Result<Self::KvClient> {
         self.connect(address).await
     }
+
+    /// client-go `NewRPCClient(WithCodec(codec))`, for a codec of keyspace
+    /// `keyspace_id`: a connector to TiKV names it on every connection.
+    fn with_keyspace_id(self, _keyspace_id: u32) -> Self {
+        self
+    }
 }
+
+/// client-go `keyspaceIdMetadataKey`.
+const KEYSPACE_ID_METADATA_KEY: http::HeaderName = http::HeaderName::from_static("tikv-keyspace-id");
 
 #[derive(Clone)]
 pub struct TikvConnect {
@@ -178,36 +188,54 @@ pub struct TikvConnect {
     grpc_connection_count: usize,
     batch_config: crate::config::TiKvClient,
     open_tracing_enable: bool,
+    /// client-go `option.codec.GetKeyspaceID()`; `None` for `NullspaceID`.
+    keyspace_id: Option<u32>,
 }
 
 impl TikvConnect {
+    /// client-go `newConnPool`: it dials nothing, so a store that cannot be
+    /// reached fails the request that is sent to it, like one that went away.
     async fn connect_channels(&self, address: &str) -> Result<KvRpcClient> {
-        self.connect_channels_with_count(address, self.grpc_connection_count)
+        self.connect_channels_with_count(address, self.grpc_connection_count, false)
             .await
     }
 
+    /// A pool of `connection_count` connections, dialed now if `dial`.
     pub(super) async fn connect_channels_with_count(
         &self,
         address: &str,
         connection_count: usize,
+        dial: bool,
     ) -> Result<KvRpcClient> {
         let connection_count = connection_count.max(1);
         let mut clients = Vec::with_capacity(connection_count);
         let mut debug_clients = Vec::with_capacity(connection_count);
         let mut channels = Vec::with_capacity(connection_count);
         for _ in 0..connection_count {
-            let channel = self
-                .security_mgr
-                .connect_with_http2_settings_and_timeout(
-                    address,
-                    self.grpc_keepalive_time,
-                    self.grpc_keepalive_timeout,
-                    self.grpc_initial_stream_window_size,
-                    self.grpc_initial_connection_window_size,
-                    Some(self.dial_timeout),
-                    |channel| channel,
-                )
-                .await?;
+            let channel = if dial {
+                self.security_mgr
+                    .connect_with_http2_settings_and_timeout(
+                        address,
+                        self.grpc_keepalive_time,
+                        self.grpc_keepalive_timeout,
+                        self.grpc_initial_stream_window_size,
+                        self.grpc_initial_connection_window_size,
+                        Some(self.dial_timeout),
+                        |channel| channel,
+                    )
+                    .await?
+            } else {
+                self.security_mgr
+                    .lazy_channel(
+                        address,
+                        self.grpc_keepalive_time,
+                        self.grpc_keepalive_timeout,
+                        self.grpc_initial_stream_window_size,
+                        self.grpc_initial_connection_window_size,
+                        self.dial_timeout,
+                    )
+                    .await?
+            };
             let debug_client = DebugClient::new(channel.clone())
                 .max_decoding_message_size(self.grpc_max_decoding_message_size)
                 .accept_compressed(CompressionEncoding::Gzip);
@@ -215,6 +243,12 @@ impl TikvConnect {
                 debug_client.send_compressed(CompressionEncoding::Gzip)
             } else {
                 debug_client
+            };
+            // The keyspace, so TiKV can identify the tenant before decoding
+            // the message. Debug requests go without.
+            let channel = match self.keyspace_id {
+                Some(id) => channel.with_header(KEYSPACE_ID_METADATA_KEY, id.into()),
+                None => channel,
             };
             let client = TikvClient::new(channel.clone())
                 .max_decoding_message_size(self.grpc_max_decoding_message_size)
@@ -316,6 +350,7 @@ impl TikvConnect {
             grpc_connection_count,
             batch_config: crate::config::TiKvClient::default(),
             open_tracing_enable: false,
+            keyspace_id: None,
         }
     }
 
@@ -338,6 +373,11 @@ impl TikvConnect {
 #[async_trait]
 impl KvConnect for TikvConnect {
     type KvClient = KvRpcClient;
+
+    fn with_keyspace_id(mut self, keyspace_id: u32) -> Self {
+        self.keyspace_id = Some(keyspace_id);
+        self
+    }
 
     async fn connect(&self, address: &str) -> Result<KvRpcClient> {
         self.connect_with_store_type(address, super::EndpointType::TiKv)
@@ -687,6 +727,106 @@ mod tests {
         client.close();
         let _ = shutdown.send(());
         server.await.unwrap().unwrap();
+    }
+
+    fn single_connection_connector(max_batch_size: u64) -> TikvConnect {
+        let mut connector = TikvConnect::new_with_grpc_compression(
+            Arc::new(SecurityManager::default()),
+            Duration::from_secs(5),
+            4 * 1024 * 1024,
+            "none",
+            Duration::from_secs(10),
+            Duration::from_secs(3),
+            Some(1 << 27),
+            Some(1 << 27),
+            1,
+        );
+        connector.batch_config.max_batch_size = max_batch_size;
+        connector
+    }
+
+    /// client-go `TestKeyspaceMetadata`: every unary call, stream and batch
+    /// stream names the keyspace of the client's codec, forwarded or not.
+    #[tokio::test]
+    async fn source_test_keyspace_metadata() {
+        for (keyspace_id, want) in [(None, None), (Some(42), Some("42")), (Some(0), Some("0"))] {
+            for transport in ["unary", "stream", "batch"] {
+                let (mut server, _) = crate::store::mockserver::start_mock_tikv_service()
+                    .await
+                    .unwrap();
+                let (received, mut calls) = tokio::sync::mpsc::unbounded_channel();
+                server.set_metadata_checker(Some(Arc::new(move |metadata| {
+                    let text = |name: &str| {
+                        metadata.get(name).map(|value| value.to_str().unwrap().to_owned())
+                    };
+                    received
+                        .send((text("tikv-keyspace-id"), text("tikv-forwarded-host")))
+                        .unwrap();
+                    Ok(())
+                })));
+                let mut connector = single_connection_connector(if transport == "batch" { 128 } else { 0 });
+                if let Some(keyspace_id) = keyspace_id {
+                    connector = KvConnect::with_keyspace_id(connector, keyspace_id);
+                }
+                let address = server.addr().unwrap().to_string();
+                for _pool in 0..2 {
+                    let client = connector.connect(&address).await.unwrap();
+                    for host in ["", "127.0.0.1:6666"] {
+                        for _ in 0..2 {
+                            if transport == "stream" {
+                                let request = crate::store::CoprocessorStreamRequest::new(
+                                    crate::proto::coprocessor::Request::default(),
+                                );
+                                client.dispatch_with_forwarded_host(&request, host).await
+                            } else {
+                                let request = kvrpcpb::PrewriteRequest::default();
+                                client.dispatch_with_forwarded_host(&request, host).await
+                            }
+                            .unwrap();
+                        }
+                        // BatchCommands sends headers once per stream.
+                        for _ in 0..if transport == "batch" { 1 } else { 2 } {
+                            assert_eq!(
+                                calls.try_recv().unwrap(),
+                                (
+                                    want.map(str::to_owned),
+                                    (!host.is_empty()).then(|| host.to_owned())
+                                ),
+                                "{keyspace_id:?} {transport} {host}"
+                            );
+                        }
+                        assert!(calls.try_recv().is_err(), "{keyspace_id:?} {transport} {host}");
+                    }
+                    client.close();
+                }
+                server.stop().await.unwrap();
+            }
+        }
+    }
+
+    /// client-go `newConnPool` dials nothing: a store that cannot be reached
+    /// has a client, and the request sent to it fails.
+    #[tokio::test]
+    async fn an_unreachable_store_fails_its_request_not_its_client() {
+        let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = unused.local_addr().unwrap().to_string();
+        drop(unused);
+        for max_batch_size in [0, 128] {
+            let client = single_connection_connector(max_batch_size)
+                .connect(&address)
+                .await
+                .expect("a connection dials on its first request");
+            let error = client
+                .dispatch_with_timeout_and_forwarded_host(
+                    &kvrpcpb::PrewriteRequest::default(),
+                    Some(Duration::from_secs(1)),
+                    "",
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::Connection { .. } | Error::GrpcAPI(_)), "{error:?}");
+            client.close();
+        }
     }
 
     #[tokio::test]

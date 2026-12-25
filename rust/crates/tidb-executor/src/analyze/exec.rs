@@ -87,14 +87,14 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         // bytes they record under it.
         let statement_context = self.analyze_statement_context();
         vars.runtime_stats = crate::analyze::AnalyzeRuntimeStats {
-            source: statement_context.executor_runtime_stats_source().cloned(),
+            dctx: statement_context.dist_sql_stats(),
             plan_id: i64::from(plan.id),
         };
         statement_context.record_statement_ru_plan(
             crate::StoredPlan::new(Arc::new(plan.clone())),
-            vars.runtime_stats
-                .source
-                .clone()
+            statement_context
+                .executor_runtime_stats_source()
+                .cloned()
                 .map(|source| crate::StoredPlan::of_any(source as _)),
         );
         // Go's session `InfoSchema` holds the LOCAL temporary tables beside
@@ -295,20 +295,10 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
             on(tidb_vardef::tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS);
         statement.enable_ddl_analyze_exec_opt = self.session_vars().enable_ddl_analyze_exec_opt;
         statement.analyze_snapshot = on(tidb_vardef::tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT);
-        statement.scan_concurrency = self
-            .session_vars()
-            .system_value(analyze_scan_concurrency_variable(statement.auto_analyze))
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(tidb_vardef::defaults::DEF_ANALYZE_DIST_SQL_SCAN_CONCURRENCY);
+        statement.scan_concurrency =
+            analyze_scan_concurrency(self.session_vars(), statement.auto_analyze, statement.enable_ddl_analyze_exec_opt);
         statement.store_batch_size = self.session_vars().analyze_store_batch_size();
-        // Go `getBuildStatsConcurrency`: the session or global value.
-        statement.build_stats_concurrency = self
-            .session_vars()
-            .system_value(tidb_vardef::tidb_vars::TIDB_BUILD_STATS_CONCURRENCY)
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(tidb_vardef::defaults::DEF_BUILD_STATS_CONCURRENCY as usize);
+        statement.build_stats_concurrency = build_stats_concurrency(self.session_vars(), statement.auto_analyze);
         statement.analyze_partition_concurrency = self
             .session_vars()
             .system_value(tidb_vardef::tidb_vars::TIDB_ANALYZE_PARTITION_CONCURRENCY)
@@ -403,15 +393,35 @@ fn is_tidb_rpc_reachable_for_test(addr: &str) -> bool {
     })
 }
 
-/// The scan-concurrency variable an analyze reads: an auto-analyze uses the
-/// system-process one.
+/// Go `getBuildStatsConcurrency`, after `ExecStmt.Exec` gave a restricted
+/// ANALYZE `tidb_auto_build_stats_concurrency` as its build concurrency.
 #[must_use]
-pub fn analyze_scan_concurrency_variable(auto_analyze: bool) -> &'static str {
-    if auto_analyze {
+pub fn build_stats_concurrency(vars: &tidb_variable::SessionVars, in_restricted_sql: bool) -> usize {
+    let name = if in_restricted_sql {
+        tidb_vardef::tidb_vars::TIDB_AUTO_BUILD_STATS_CONCURRENCY
+    } else {
+        tidb_vardef::tidb_vars::TIDB_BUILD_STATS_CONCURRENCY
+    };
+    vars.system_value(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(tidb_vardef::defaults::DEF_BUILD_STATS_CONCURRENCY as usize)
+}
+
+/// Go `ExecStmt.Exec`: a system session's ANALYZE scans with
+/// `tidb_sysproc_scan_concurrency`, but the one a DDL waits for with the
+/// concurrency the DDL set on the session.
+#[must_use]
+pub fn analyze_scan_concurrency(vars: &tidb_variable::SessionVars, in_restricted_sql: bool, ddl_analyze: bool) -> i64 {
+    let name = if in_restricted_sql && !ddl_analyze {
         tidb_vardef::tidb_vars::TIDB_SYS_PROC_SCAN_CONCURRENCY
     } else {
         tidb_vardef::tidb_vars::TIDB_ANALYZE_DIST_SQL_SCAN_CONCURRENCY
-    }
+    };
+    vars.system_value(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(tidb_vardef::defaults::DEF_ANALYZE_DIST_SQL_SCAN_CONCURRENCY)
 }
 
 /// Go `pkg/executor/analyze_utils_test.go`.

@@ -1005,10 +1005,19 @@ impl<'a, 'w> Diagnostics<'a, 'w> {
         }
     }
 
-    pub(crate) fn truncated_numeric_input(&mut self, input: &str) {
+    pub(crate) fn truncated_numeric_input(&mut self, input: &[u8]) {
+        self.wrong_double(|| crate::float_warning_input(input));
+    }
+
+    /// `StrToFloat`'s range error names the text its own prefix scan left whole.
+    pub(crate) fn numeric_input_out_of_range(&mut self, input: &[u8]) {
+        self.wrong_double(|| String::from_utf8_lossy(input));
+    }
+
+    fn wrong_double<'t>(&mut self, text: impl FnOnce() -> std::borrow::Cow<'t, str>) {
         self.truncate(|| {
             ERR_TRUNCATED_WRONG_VALUE
-                .generate(crate::types_errors::truncated_wrong_value_text("DOUBLE", input))
+                .generate(crate::types_errors::truncated_wrong_value_text("DOUBLE", text()))
         });
     }
 

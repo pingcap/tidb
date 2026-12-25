@@ -153,13 +153,8 @@ fn set_needs_db(set: &SetOprStmt) -> bool {
         SetOprTermBody::Select(select) => select_needs_db(select),
         SetOprTermBody::Nested(nested) => set_needs_db(nested),
     }) || set.with.as_ref().is_some_and(with_needs_db)
-        || set
-            .order_by
-            .iter()
-            .chain(&set.outer_order_by)
-            .any(|item| expr_needs_db(&item.expr))
+        || set.order_by.iter().any(|item| expr_needs_db(&item.expr))
         || set.limit.as_ref().is_some_and(visit_for_implicit_db)
-        || set.outer_limit.as_ref().is_some_and(visit_for_implicit_db)
 }
 
 fn select_needs_db(select: &SelectStmt) -> bool {

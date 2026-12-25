@@ -37,7 +37,7 @@ pub(super) fn convert_tz(
                 let to = std::str::from_utf8(to).ok().and_then(tz::parse_conv_tz);
                 if let (Some(from), Some(to)) = (from, to) {
                     let time = Time::from_go_raw_like_go(u64::from_ne_bytes(*output));
-                    if let Some(time) = tz::convert_packed(time, &from, &to, fsp) {
+                    if let Some(time) = tz::convert_tz(time, &from, &to, fsp) {
                         *output = time.go_raw().to_ne_bytes();
                         continue;
                     }
@@ -275,7 +275,7 @@ mod tests {
         }
 
         fn time_zone(&self) -> SessionTimeZone {
-            SessionTimeZone::Named(chrono_tz::Europe::Paris)
+            SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("Europe/Paris").unwrap())
         }
     }
 

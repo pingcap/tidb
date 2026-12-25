@@ -132,6 +132,10 @@ fn new_line_fields_info_all_go_vectors() {
             "load data infile 'a' into table t lines terminated by 'aa'",
             ("\t", "", "\\", false, "", "aa"),
         ),
+        (
+            "load data infile 'a' into table t fields terminated by 0x2c enclosed by b'100010' lines terminated by x'0d0a'",
+            (",", "\"", "\\", false, "", "\r\n"),
+        ),
     ];
 
     for (sql, expected) in cases {
@@ -142,11 +146,23 @@ fn new_line_fields_info_all_go_vectors() {
             panic!("expected LOAD DATA")
         };
         let actual = new_line_fields_info(Some(&load.fields), Some(&load.lines));
-        assert_eq!(actual.fields_terminated_by, expected.0, "{sql}");
-        assert_eq!(actual.fields_enclosed_by, expected.1, "{sql}");
-        assert_eq!(actual.fields_escaped_by, expected.2, "{sql}");
+        assert_eq!(actual.fields_terminated_by, expected.0.as_bytes(), "{sql}");
+        assert_eq!(actual.fields_enclosed_by, expected.1.as_bytes(), "{sql}");
+        assert_eq!(actual.fields_escaped_by, expected.2.as_bytes(), "{sql}");
         assert_eq!(actual.fields_opt_enclosed, expected.3, "{sql}");
-        assert_eq!(actual.lines_starting_by, expected.4, "{sql}");
-        assert_eq!(actual.lines_terminated_by, expected.5, "{sql}");
+        assert_eq!(actual.lines_starting_by, expected.4.as_bytes(), "{sql}");
+        assert_eq!(actual.lines_terminated_by, expected.5.as_bytes(), "{sql}");
     }
+}
+
+/// A delimiter need not be UTF-8: Go keeps the literal's bytes.
+#[test]
+fn a_binary_delimiter_keeps_its_bytes() {
+    let sql = "load data infile 'a' into table t fields terminated by 0xff escaped by b'' lines terminated by 0xfeff";
+    let Stmt::Dml(dml) = tidb_parser::parse(sql).unwrap() else { panic!("expected DML") };
+    let DmlStmt::LoadData(load) = &*dml else { panic!("expected LOAD DATA") };
+    let info = new_line_fields_info(Some(&load.fields), Some(&load.lines));
+    assert_eq!(info.fields_terminated_by, b"\xff");
+    assert_eq!(info.fields_escaped_by, b"");
+    assert_eq!(info.lines_terminated_by, b"\xfe\xff");
 }

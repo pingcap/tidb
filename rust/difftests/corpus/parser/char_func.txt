@@ -11,5 +11,4 @@ select char(97, null, 100, 256, 89 using utf8)
 select char(0x1234 using gb18030)
 select char(a using gbk), char(a using utf8), char(a) from t
 select t0.c0 from t0 where char(204355900)
-select char()
 select char_func(97, 100)

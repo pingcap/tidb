@@ -36,12 +36,12 @@ pub enum ExplainFormat {
     /// Go's hint report (`Explain.prepareHintInfo`): the statement's
     /// rendered hint string beside its binding status.
     Hint,
-    /// Go's cost trace (`ExplainFormatCostTrace`): the row planner's own
-    /// per-operator cost formulas beside the estimates. The format is
-    /// ADMITTED here; its renderer needs go's `CostVer2` formula-trace
-    /// port (`plan_cost_ver2.go`'s per-operator formula closures) and
-    /// answers `renderer is not translated` until that lands.
+    /// Go `ExplainFormatCostTrace`: the row format with each operator's cost
+    /// and the formula the optimizer priced it by.
     CostTrace,
+    /// Go `ExplainFormatTrueCardCost`: `CostTrace` over the rows the statement
+    /// read, so it cannot work without `ANALYZE`.
+    TrueCardCost,
     /// Go's JSON plan report (`ExplainFormatJSON`): the row planner renders
     /// the plan tree as one JSON document per root.
     Json,
@@ -58,6 +58,9 @@ pub enum ExplainFormat {
     /// Go `ExplainFormatRU`: `EXPLAIN ANALYZE` with each operator's RU
     /// (`explainRUResultInRUFormat`); it cannot work without `ANALYZE`.
     Ru,
+    /// Go `ExplainFormatVars`: the optimizer variables and fix controls
+    /// planning the statement consulted, not its plan.
+    Vars,
 }
 
 impl ExplainFormat {
@@ -81,6 +84,8 @@ impl ExplainFormat {
             Some(Self::Hint)
         } else if format.eq_ignore_ascii_case("cost_trace") {
             Some(Self::CostTrace)
+        } else if format.eq_ignore_ascii_case("true_card_cost") {
+            Some(Self::TrueCardCost)
         } else if format.eq_ignore_ascii_case("json") {
             Some(Self::Json)
         } else if format.eq_ignore_ascii_case("plan_cache") {
@@ -91,6 +96,8 @@ impl ExplainFormat {
             Some(Self::Binary)
         } else if format.eq_ignore_ascii_case("ru") {
             Some(Self::Ru)
+        } else if format.eq_ignore_ascii_case("vars") {
+            Some(Self::Vars)
         } else {
             None
         }

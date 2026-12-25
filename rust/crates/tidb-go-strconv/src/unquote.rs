@@ -30,10 +30,10 @@ fn unhex(b: u8) -> Option<u32> {
 
 /// Go `utf8.DecodeRune`: the rune and its width; `U+FFFD` and 1 for an
 /// invalid encoding.
-fn decode_rune(s: &[u8]) -> (u32, usize) {
+pub fn decode_rune(s: &[u8]) -> (char, usize) {
     match utf8_iter::ErrorReportingUtf8Chars::new(s).next() {
-        Some(Ok(ch)) => (ch as u32, ch.len_utf8()),
-        _ => (0xFFFD, 1),
+        Some(Ok(ch)) => (ch, ch.len_utf8()),
+        _ => (char::REPLACEMENT_CHARACTER, 1),
     }
 }
 
@@ -66,7 +66,7 @@ pub fn unquote_char(s: &[u8], quote: u8) -> Result<(u32, bool, &[u8]), SyntaxErr
     }
     if c >= 0x80 {
         let (r, size) = decode_rune(s);
-        return Ok((r, true, &s[size..]));
+        return Ok((r as u32, true, &s[size..]));
     }
     if c != b'\\' {
         return Ok((u32::from(c), false, &s[1..]));

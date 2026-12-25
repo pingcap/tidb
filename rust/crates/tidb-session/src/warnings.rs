@@ -231,6 +231,8 @@ impl Session {
             previous.statement_memory().finish_statement();
         }
         self.in_execute = false;
+        self.executing_preprocessed = false;
+        self.vars.set_prepared_charset_info(None);
         self.context_of_stmt_reset = false;
         self.statement_boundary_open = true;
         self.parse_warnings = None;
@@ -253,6 +255,7 @@ impl Session {
     /// Go `session.Parse` of one statement, after loading the common global
     /// variables.
     pub fn parse_at_statement_boundary(&mut self, sql: &str) -> Result<Stmt, DriverError> {
+        Self::check_sql_regexp_dump_trigger(sql);
         let previous = self.open_statement_boundary()?;
         let parse_started = std::time::Instant::now();
         let (mut stmt, parse_warnings) = match tidb_parser::parse_with_sql_mode_config_and_warnings(
@@ -392,6 +395,9 @@ impl Session {
             self.reset_text_prepared_params(stmt);
             return;
         }
+        if !self.binary_prepared_execution {
+            self.vars.set_prepared_charset_info(None);
+        }
         self.reset_text_prepared_params(stmt);
         self.reset_plan_cache_tracker();
         let previous = std::mem::take(&mut self.warnings);
@@ -404,7 +410,13 @@ impl Session {
         {
             return;
         }
-        self.prepared_params = None;
+        // An EXECUTE routed by its statement's kind carries its values on
+        // the statement's markers.
+        self.prepared_params = if self.binary_prepared_execution {
+            tidb_executor::bound_parameter_values(stmt).ok().flatten()
+        } else {
+            None
+        };
     }
 
     /// Starts a statement boundary for an AST retained by PREPARE.
@@ -498,6 +510,13 @@ impl Session {
                     return;
                 }
             }
+        }
+        // Go `HandleNonTransactionalDML` resets no context for the BATCH
+        // itself, only for the statements it runs.
+        if matches!(stmt, Stmt::Dml(dml) if matches!(dml.as_ref(), tidb_ast::DmlStmt::Batch(_))) {
+            self.warnings = previous;
+            self.in_show_warning = false;
+            return;
         }
         self.set_previous_warning_counts(&previous);
         // go `clientConn.handleLoadData`: a LOCAL load without the client

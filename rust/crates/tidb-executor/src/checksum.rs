@@ -81,6 +81,8 @@ struct RequestSettings {
     /// The statement ctx's values the requests carry: its `RUDetails`, which
     /// the sends charge, and its `StmtCtx.GetResourceGroupTagger`.
     kv_context: tidb_kv::StatementKvContext,
+    /// Go `SessionVars.KVVars`.
+    kv_vars: tidb_kv::KvVars,
 }
 
 /// Go `ChecksumTableExec`.
@@ -91,6 +93,21 @@ pub struct ChecksumTableExec {
 }
 
 impl ChecksumContext {
+    /// Go `newChecksumContext` of a view or a sequence: a table id with no
+    /// index and no partition, under which no row is stored.
+    #[must_use]
+    pub fn without_rows(db_name: &str, table_name: &str, table_id: i64) -> Self {
+        Self {
+            db_name: db_name.to_owned(),
+            table_name: table_name.to_owned(),
+            table_id,
+            partition_ids: Vec::new(),
+            public_index_ids: Vec::new(),
+            is_common_handle: false,
+            response: tipb::ChecksumResponse::default(),
+        }
+    }
+
     /// Go `newChecksumContext`, from the table's metadata.
     #[must_use]
     pub fn new(db_name: &str, table: &tidb_table::tables::TableCommon) -> Self {
@@ -229,7 +246,8 @@ fn finish_request(
         })?;
     Ok(request
         .with_rpc_interceptor(settings.rpc_interceptor.clone())
-        .with_kv_context(settings.kv_context.clone()))
+        .with_kv_context(settings.kv_context.clone())
+        .with_variables(Arc::clone(&settings.kv_vars.0)))
 }
 
 /// Go `updateChecksumResponse`.
@@ -281,6 +299,7 @@ impl ChecksumTableExec {
                     .statement_kv_context()
                     .map(|context| context.get())
                     .unwrap_or_default(),
+                kv_vars: ctx.kv_vars().clone(),
             },
         }
     }
@@ -370,17 +389,21 @@ impl ChecksumTableExec {
         };
         let backend = |error: String| DriverError::from(StorageError::Backend(error));
         let mut result = tidb_distsql::checksum(client.as_ref(), request).map_err(backend)?;
-        while let Some(data) = result
-            .next_raw()
-            .map_err(|error| backend(error.to_string()))?
-        {
-            let checksum = tipb::ChecksumResponse::decode(data.as_slice()).map_err(|error| {
-                DriverError::Exec(ExecError::Internal(error.to_string().into()))
-            })?;
-            update_checksum_response(&mut response, &checksum);
-            self.handle_signal()?;
-        }
-        Ok(response)
+        let read = (|| {
+            while let Some(data) = result
+                .next_raw()
+                .map_err(|error| backend(error.to_string()))?
+            {
+                let checksum = tipb::ChecksumResponse::decode(data.as_slice()).map_err(|error| {
+                    DriverError::Exec(ExecError::Internal(error.to_string().into()))
+                })?;
+                update_checksum_response(&mut response, &checksum);
+                self.handle_signal()?;
+            }
+            Ok(())
+        })();
+        result.close().map_err(|error| backend(error.to_string()))?;
+        read.map(|()| response)
     }
 
     /// Go `SQLKiller.HandleSignal`.
@@ -406,6 +429,7 @@ mod tests {
             statement: crate::StatementMemory::default(),
             rpc_interceptor: Default::default(),
             kv_context: Default::default(),
+            kv_vars: Default::default(),
         }
     }
 

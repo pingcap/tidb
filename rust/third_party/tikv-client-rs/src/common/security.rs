@@ -227,6 +227,43 @@ impl SecurityManager {
         Ok(factory(channel.into()))
     }
 
+    /// [`Self::connect_with_http2_settings_and_timeout`] without the dial: the
+    /// first call on the channel dials, and so does the first one after the
+    /// connection ends (grpc-go's non-blocking `DialContext`).
+    pub(crate) async fn lazy_channel(
+        &self,
+        addr: &str,
+        keepalive_time: Duration,
+        keepalive_timeout: Duration,
+        initial_stream_window_size: Option<u32>,
+        initial_connection_window_size: Option<u32>,
+        dial_timeout: Duration,
+    ) -> Result<Channel> {
+        if let Some(transport) = crate::go::transport::shared() {
+            let settings = self
+                .transport_settings(
+                    addr,
+                    keepalive_time,
+                    keepalive_timeout,
+                    initial_stream_window_size,
+                    initial_connection_window_size,
+                    dial_timeout,
+                )
+                .await?;
+            return Ok((transport.connect_lazy)(settings));
+        }
+        let endpoint = self
+            .channel_endpoint(
+                addr,
+                keepalive_time,
+                keepalive_timeout,
+                initial_stream_window_size,
+                initial_connection_window_size,
+            )
+            .await?;
+        Ok(endpoint.connect_timeout(dial_timeout).executor(crate::go::LocalExecutor).connect_lazy().into())
+    }
+
     /// The embedder's settings for a connection to `addr`: its origin and
     /// TLS material, keepalive, flow-control windows and dial deadline.
     pub(crate) async fn transport_settings(

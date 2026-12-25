@@ -279,9 +279,8 @@ fn test_the_seam_builds_a_real_logical_plan() {
     let LogicalPlan::Projection(projection) = &sort.base.children()[0] else {
         panic!("expected a Projection under the Sort");
     };
-    // `a+1` plus the hidden `a` the ORDER BY needed.
+    // `a+1` plus the `a` the ORDER BY needed.
     assert_eq!(projection.exprs.len(), 2);
-    assert!(projection.base.base.output_names()[1].hidden);
     // `a+1` is a scalar function over the data source's `a`, not a bare column.
     assert!(matches!(projection.exprs[0], Expression::ScalarFunction(_)));
     assert!(matches!(projection.exprs[1], Expression::Column(_)));
@@ -633,6 +632,27 @@ fn test_projection_names_follow_go_s_two_rules() {
     assert!(names[2].names.table.original.is_empty());
 }
 
+/// Go `buildProjectionField`: a column a USING join merged away keeps the
+/// table and column it came from, which `org_table` reports.
+#[test]
+fn a_merged_column_keeps_its_own_origin() {
+    let harness = Harness::new();
+    let mut builder = harness.builder();
+    let (plan, _) = builder
+        .build_select(&parse_select("SELECT t2.a, t2.a AS x, a FROM t t1 JOIN t t2 USING(a)"))
+        .expect("the join builds");
+    let origins: Vec<_> = plan
+        .output_names()
+        .iter()
+        .map(|name| {
+            let names = &name.names;
+            [&names.table, &names.original_table, &names.original_column].map(|part| part.original.to_string())
+        })
+        .collect();
+    let origin = |table: &str| [table.to_owned(), "t".to_owned(), "a".to_owned()];
+    assert_eq!(origins, [origin("t2"), origin("t2"), origin("t1")]);
+}
+
 #[test]
 fn test_table_alias_renames_the_output_names() {
     let harness = Harness::new();
@@ -714,6 +734,7 @@ fn indexed_virtual_generated_expression_is_substituted_by_the_ordinary_rule() {
         &names,
         &types,
         &SessionTimeZone::default(),
+        &|_, _| Ok(Datum::Null),
     )
     .expect("the generation expression resolves");
     let generated = &mut std::sync::Arc::make_mut(&mut harness.tables_mut()[0].columns)[1];

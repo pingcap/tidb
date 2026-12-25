@@ -1154,6 +1154,9 @@ fn create_table<S: MetaSnapshot>(
         return Ok(Ok(Vec::new()));
     }
     normalize_diff_loaded_table_info(&mut table);
+    if table.indices.iter_deref().all(|index| index.read().state == tidb_model::SchemaState::PUBLIC) {
+        tidb_metrics::ddl_ingest_collector::ddl_reset_temp_index_write(table.id);
+    }
     let mut ids = Vec::new();
     affected_ids(&table, &mut ids);
     catalog.edit_schema_by_id(db_id, |database| {

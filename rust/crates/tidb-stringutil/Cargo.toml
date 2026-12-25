@@ -11,6 +11,7 @@ description = "TiDB util/stringutil: Go pkg/util/stringutil (Rust rewrite)."
 workspace = true
 
 [dependencies]
+tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-mysql = { path = "../tidb-mysql" }
 memchr = "2"

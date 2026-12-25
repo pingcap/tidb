@@ -394,10 +394,10 @@ impl KvTableBackfill for TableCommon {
         let (rows, mut batch) = self.fetch_reorg_rows(store, start, end, batch_count, decode_context)?;
         // Go `batchCheckUniqueKey`: the batch's distinct keys read once; a key
         // the batch itself files counts for the rows after it.
-        let mut filed: HashMap<Vec<u8>, TableHandle> = HashMap::new();
+        let mut filed: HashMap<Vec<u8>, usize> = HashMap::new();
         // Go `len(idxRecords)`: one record per index entry the rows make.
         let mut idx_record_num = 0usize;
-        for (row_key, handle, row) in &rows {
+        for (row_ordinal, (row_key, handle, row)) in rows.iter().enumerate() {
             batch.scanned += 1;
             // Go `fetchRowColVals`: a row outside the partial index's
             // predicate keeps one skipped record, so it is never unique-checked
@@ -418,7 +418,7 @@ impl KvTableBackfill for TableCommon {
                     // The row a key belongs to: a global index's entry names its
                     // partition too, since partitions number rows on their own.
                     let existing = match filed.get(&entry.key) {
-                        Some(owner) => Some((owner.clone(), physical_id)),
+                        Some(&owner) => Some((rows[owner].1.clone(), physical_id, None)),
                         None => match store.get(&Key::from_bytes(entry.key.clone())) {
                             Ok(value) if !value.is_empty() => {
                                 if entry.distinct {
@@ -432,9 +432,10 @@ impl KvTableBackfill for TableCommon {
                                                     "index value contains no handle".to_owned(),
                                                 )
                                             })?;
-                                    Some((convert_handle(&stored), stored.partition_id().unwrap_or(physical_id)))
+                                    let partition = stored.partition_id().unwrap_or(physical_id);
+                                    Some((convert_handle(&stored), partition, Some(value)))
                                 } else {
-                                    Some((handle.clone(), physical_id))
+                                    Some((handle.clone(), physical_id, Some(value)))
                                 }
                             }
                             Ok(_) | Err(tidb_kv::storage::StorageError::NotFound) => None,
@@ -442,23 +443,46 @@ impl KvTableBackfill for TableCommon {
                         },
                     };
                     match existing {
-                        Some((owner, partition)) if entry.distinct && (owner != *handle || partition != physical_id) => {
-                            return Err(KvTableError::Mysql(
-                                tidb_terror::MysqlError::from_terror(
-                                    &tidb_kv::kv_errors::ERR_KEY_EXISTS.fast_gen_by_args(
-                                        &[
-                                            self.index_duplicate_value_text(&index, row).into(),
-                                            (self.qualified_key(index.read().name.original())).into(),
-                                        ],
-                                    ),
+                        Some((owner, partition, value)) if entry.distinct && (owner != *handle || partition != physical_id) => {
+                            // Go `checkHandleExists`: the entry already there
+                            // names the duplicate; one this batch files has
+                            // the value its own row gives it.
+                            let value = match value {
+                                Some(value) => value,
+                                None => {
+                                    let (_, _, owner_row) = &rows[filed[&entry.key]];
+                                    self.index_entries_for_write(&index, owner_row, &owner, physical_id, &zone)?
+                                        .iter()
+                                        .find(|filed| filed.key == entry.key)
+                                        .map(|filed| {
+                                            self.gen_index_value(
+                                                &index,
+                                                &filed.values,
+                                                owner_row,
+                                                &owner,
+                                                filed.distinct,
+                                                physical_id,
+                                                &zone,
+                                            )
+                                        })
+                                        .transpose()?
+                                        .unwrap_or_default()
+                                }
+                            };
+                            return Err(KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
+                                &crate::reorg_errors::gen_key_exists_err(
+                                    &entry.key,
+                                    &value,
+                                    &index.read(),
+                                    &self.read_meta(),
                                 ),
-                            ));
+                            )));
                         }
                         Some(_) => {}
                         None => {
                             skip = false;
                             if entry.distinct {
-                                filed.insert(entry.key.clone(), handle.clone());
+                                filed.insert(entry.key.clone(), row_ordinal);
                             }
                         }
                     }
@@ -790,7 +814,11 @@ impl KvTableBackfill for TableCommon {
             != tidb_datatype::FieldTypeCode::Timestamp)
             .then(|| tidb_table::tables::null_timestamp_substitute(&target.read().field_type, cast_context))
             .flatten();
-        let flags = cast_context.reorg_type_flags_with_sql_mode();
+        // Go `newBackfillCtx(..., isUpdateColumn: true)`: only a strict mode
+        // refuses a zero number for a date.
+        let flags = cast_context
+            .reorg_type_flags_with_sql_mode()
+            .with_ignore_zero_date_err(!cast_context.strict_sql_mode());
         let checksum_needed =
             tidb_vardef::ENABLE_ROW_LEVEL_CHECKSUM.load(std::sync::atomic::Ordering::SeqCst);
         let statement_warnings = cast_context.take_warnings();

@@ -579,8 +579,8 @@ get_global! { |vd|
     get_tidb_enable_gc_aware_memory_track => on_off(tidb_memory::ENABLE_GC_AWARE_MEMORY_TRACK.load(SeqCst));
     get_tidb_gogc_tuner_max_value => tidb_memory::gctuner::max_gc_percent().to_string();
     get_tidb_gogc_tuner_min_value => tidb_memory::gctuner::min_gc_percent().to_string();
-    get_tidb_gogc_tuner_threshold => tidb_goruntime::go_strconv::format_float(tidb_vardef::gogc_tuner_threshold(), b'f', -1, 64);
-    get_tidb_server_memory_limit_gc_trigger => tidb_goruntime::go_strconv::format_float(tidb_memory::gctuner::memory_limit_percentage(), b'f', -1, 64);
+    get_tidb_gogc_tuner_threshold => tidb_go_strconv::format_float(tidb_vardef::gogc_tuner_threshold(), b'f', -1, 64);
+    get_tidb_server_memory_limit_gc_trigger => tidb_go_strconv::format_float(tidb_memory::gctuner::memory_limit_percentage(), b'f', -1, 64);
     // Go `memory.ServerMemoryLimitOriginText.Load()`.
     get_tidb_server_memory_limit => tidb_memory::server_memory_limit_origin_text();
     // Go `memory.ServerMemoryLimitSessMinSize.String()`.
@@ -617,6 +617,9 @@ set_global! {
         *vd.analyze_column_options().write().unwrap_or_else(std::sync::PoisonError::into_inner) =
             s.to_ascii_uppercase();
     };
+    set_tidb_plan_replayer_file_retention_time => |vd, s| if let Ok(d) = tidb_config_configtypes::parse_duration(s) {
+        tidb_vardef::set_plan_replayer_file_retention_time(d);
+    };
     set_tidb_advancer_check_point_lag_limit => |vd, s| if let Ok(d) = tidb_config_configtypes::parse_duration(s) {
         vd.advancer_check_point_lag_limit().store(d, SeqCst);
     };
@@ -631,7 +634,7 @@ set_global! {
 }
 
 get_global! { |vd|
-    get_tidb_prepared_plan_cache_memory_guard_ratio => tidb_goruntime::go_strconv::format_float(
+    get_tidb_prepared_plan_cache_memory_guard_ratio => tidb_go_strconv::format_float(
         f64::from_bits(tidb_vardef::PREPARED_PLAN_CACHE_MEMORY_GUARD_RATIO.load(SeqCst)),
         b'f',
         -1,
@@ -641,6 +644,9 @@ get_global! { |vd|
         let value = vd.analyze_column_options().read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if value.is_empty() { tidb_vardef::defaults::DEF_TIDB_ANALYZE_COLUMN_OPTIONS.to_owned() } else { value.clone() }
     };
+    get_tidb_plan_replayer_file_retention_time => tidb_config_configtypes::format_go_duration(
+        tidb_vardef::plan_replayer_file_retention_time(),
+    );
     get_tidb_advancer_check_point_lag_limit => tidb_config_configtypes::format_go_duration(
         vd.advancer_check_point_lag_limit().load(SeqCst),
     );
@@ -712,20 +718,32 @@ set_global! {
         let value = crate::varsutil::tidb_opt_int64(s, 0) as u32;
         tidb_config::config_tree::config::update_global(|c| c.instance.max_connections = value);
     };
-    // Go also switches the DDL / statistics owner (`switchDDL`,
-    // `switchStats`), which the node does where it reads the switch.
-    set_tidb_enable_ddl => |vd, s| {
-        let value = on(s);
-        tidb_config::config_tree::config::update_global(|c| c.instance.tidb_enable_ddl.0 = value);
-    };
-    set_tidb_enable_stats_owner => |vd, s| {
-        let value = on(s);
-        tidb_config::config_tree::config::update_global(|c| c.instance.tidb_enable_stats_owner.0 = value);
-    };
     // Go also replaces the logger with the new file retention.
     set_tidb_log_file_max_days => |vd, s| if let Ok(max_age) = s.parse::<i32>() {
         tidb_config::config_tree::config::update_global(|c| c.log.file.max_days = max_age as _);
     };
+}
+
+/// Go `tidb_enable_ddl`'s `SetGlobal`: a change starts or ends this
+/// instance's campaign for the DDL owner.
+pub(super) fn set_tidb_enable_ddl(_vars: &mut SessionVars, val: &str) -> Result<(), VarError> {
+    let new_val = on(val);
+    if tidb_config::config_tree::config::get_global_config().instance.tidb_enable_ddl.load() != new_val {
+        crate::domain_slots::switch_ddl(new_val)?;
+        tidb_config::config_tree::config::update_global(|c| c.instance.tidb_enable_ddl.0 = new_val);
+    }
+    Ok(())
+}
+
+/// Go `tidb_enable_stats_owner`'s `SetGlobal`, as [`set_tidb_enable_ddl`]
+/// for the statistics owner.
+pub(super) fn set_tidb_enable_stats_owner(_vars: &mut SessionVars, val: &str) -> Result<(), VarError> {
+    let new_val = on(val);
+    if tidb_config::config_tree::config::get_global_config().instance.tidb_enable_stats_owner.load() != new_val {
+        crate::domain_slots::switch_stats(new_val)?;
+        tidb_config::config_tree::config::update_global(|c| c.instance.tidb_enable_stats_owner.0 = new_val);
+    }
+    Ok(())
 }
 
 /// Go `tidb_ddl_reorg_max_write_speed`'s `SetGlobal`.
@@ -733,9 +751,7 @@ pub(super) fn set_tidb_ddl_reorg_max_write_speed(vars: &mut SessionVars, val: &s
     let vd = vars.vardef();
     /// Go `units.PiB`.
     const PIB: i64 = 1 << 50;
-    // Go `units.RAMInBytes`' error.
-    let size = crate::varsutil::ram_in_bytes(val)
-        .ok_or_else(|| VarError::unknown(format!("invalid size: '{val}'")))?;
+    let size = tidb_config_configtypes::ram_in_bytes(val).map_err(VarError::unknown)?;
     if !(0..=PIB).contains(&size) {
         // Here we limit the max value to 1 PiB instead of math.MaxInt64, since:
         // 1. it is large enough

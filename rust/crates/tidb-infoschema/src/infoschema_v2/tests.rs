@@ -1245,7 +1245,7 @@ fn v2_loads_intermediate_table_states_but_plans_only_public_tables() {
         let built = tidb_table::table_from_meta::table_from_meta(&info, &auto);
         if state == SchemaState::NONE {
             assert_eq!(
-                built.unwrap_err(),
+                built.unwrap_err().error_string(),
                 "[table:8042]table test can't be in none state"
             );
             continue;

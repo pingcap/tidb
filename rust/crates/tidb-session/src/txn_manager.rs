@@ -39,6 +39,8 @@ use std::sync::Arc;
 
 use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
+
+use crate::session_traceevent::CommitTrace;
 use tidb_store_driver_txn::cluster_storage::{BufferCheckpoint, MutationBuffer};
 use tidb_kv::transaction::SchemaLeaseChecker;
 
@@ -333,7 +335,9 @@ impl TxnManager {
     /// `start_ts` (Go `TxnCtx.StartTS`).
     fn on_txn_end(&mut self, session: &Session, start_ts: u64) {
         let vars = session.vars();
-        self.events.on_txn_end(vars.slow_txn_threshold(), vars.connection_id.unwrap_or(0), start_ts);
+        let (duration, slow) =
+            self.events.on_txn_end(vars.slow_txn_threshold(), vars.connection_id.unwrap_or(0), start_ts);
+        session.trace_txn_end(duration, slow);
     }
 
     /// Go `LazyTxn.GoString`.
@@ -474,6 +478,7 @@ impl TxnManager {
         inputs: EnterNewTxnInputs<'_>,
     ) -> Result<(), SqlQueryError> {
         self.enter_new_provider(session, request, inputs)?;
+        session.trace_txn_enter(request.tp);
         // Go `EnterNewTxn`: `resetEvents`, `recordEvent("enter txn")`.
         self.events.on_enter_txn();
         Ok(())
@@ -992,6 +997,7 @@ impl TxnManager {
             session.vars.last_commit_ts = commit_ts;
             session.last_commit_ts_cell.store(commit_ts, std::sync::atomic::Ordering::Release);
         }
+        tidb_metrics::ddl_ingest_collector::ddl_commit_temp_index_write(session.connection_id());
         Ok(())
     }
 
@@ -1037,13 +1043,22 @@ impl TxnManager {
         }
         // Go `doCommitWithRetry`'s deferred `OnTxnEnd`.
         let start_ts = session.txn_ctx_start_ts();
-        let outcome = self.commit_autocommit_txn(session, hooks);
+        let mut commit_trace = None;
+        let outcome = self.commit_autocommit_txn(session, hooks, &mut commit_trace);
+        if let Some(commit_trace) = commit_trace {
+            commit_trace.finish(session, &outcome);
+        }
         self.on_txn_end(session, start_ts);
         outcome
     }
 
     /// Go `CommitTxn` of an autocommit statement's transaction.
-    fn commit_autocommit_txn(&mut self, session: &mut Session, hooks: &CommitHooksSource<'_>) -> Result<(), SqlQueryError> {
+    fn commit_autocommit_txn(
+        &mut self,
+        session: &mut Session,
+        hooks: &CommitHooksSource<'_>,
+        commit_trace: &mut Option<CommitTrace>,
+    ) -> Result<(), SqlQueryError> {
         // Go `doCommitWithRetry` returns for `!txn.Valid()` and `doCommit`
         // for `txn.IsReadOnly()`: a lazy transaction no statement activated,
         // or one that cannot write (a point read at MaxTS), commits nothing,
@@ -1065,6 +1080,7 @@ impl TxnManager {
         };
         let write_details = self.buffer_write_details();
         self.autocommit_txn_bytes = write_details.0.unsigned_abs();
+        *commit_trace = CommitTrace::start(session, &*transaction, self.buffer.is_pipelined(), write_details.0);
         // Go `autoCommitAfterStmt` -> `LazyTxn.Commit`: the transaction is
         // committing from here on.
         session.publish_transaction_committing();
@@ -1185,7 +1201,11 @@ impl TxnManager {
         hooks: &dyn CommitHooks,
     ) -> Result<(), SqlQueryError> {
         let start_ts = session.txn_ctx_start_ts();
-        let result = self.commit_once(session, hooks);
+        let mut commit_trace = None;
+        let result = self.commit_once(session, hooks, &mut commit_trace);
+        if let Some(commit_trace) = commit_trace {
+            commit_trace.finish(session, &result);
+        }
         // Go `doCommitWithRetry`'s deferred `OnTxnEnd`.
         self.on_txn_end(session, start_ts);
         // Go COMMIT's `FinishExecuteStmt` after `CommitTxn` ran.
@@ -1220,6 +1240,7 @@ impl TxnManager {
         &mut self,
         session: &mut Session,
         hooks: &dyn CommitHooks,
+        commit_trace: &mut Option<CommitTrace>,
     ) -> Result<(), SqlQueryError> {
         // Go `session.CommitTxn` (`pkg/session/session.go:544-554`): prevent a
         // non-read-only explicit transaction from committing after read-only
@@ -1270,6 +1291,7 @@ impl TxnManager {
         // (`session.go:897`): the transaction's wall-clock duration since
         // `BEGIN` and its statement count, labeled by pessimistic/optimistic
         // mode and the commit's outcome.
+        *commit_trace = CommitTrace::start(session, &*transaction, self.buffer.is_pipelined(), write_details.0);
         let pessimistic = transaction.is_pessimistic();
         let txn_opened_at = transaction.opened_at();
         let txn_statement_count = transaction.statement_count() as f64;
@@ -1334,6 +1356,7 @@ impl TxnManager {
     pub fn rollback(&mut self, session: &mut Session) -> Result<(), SqlQueryError> {
         // Go `RollbackTxn`'s `OnTxnEnd`, at its end.
         let start_ts = session.txn_ctx_start_ts();
+        session.trace_txn_rollback();
         let result = self.rollback_explicit(session);
         self.on_txn_end(session, start_ts);
         result
@@ -1696,14 +1719,16 @@ impl TxnEvents {
     /// Go `OnTxnEnd`'s events: a transaction that took at least
     /// `threshold_ms` (when set) is logged with them, and the raw SQL kept
     /// for redaction is released.
-    pub(crate) fn on_txn_end(&mut self, threshold_ms: u64, conn: u64, start_ts: u64) {
+    /// Answers the transaction's duration and whether it was slow.
+    pub(crate) fn on_txn_end(&mut self, threshold_ms: u64, conn: u64, start_ts: u64) -> (std::time::Duration, bool) {
         self.events.push(TxnEvent {
             event: "txn end".into(),
             duration: since(self.last_instant),
             redact_mode: String::new(),
         });
         let duration = since(self.enter_txn_instant);
-        if threshold_ms > 0 && u64::try_from(duration.as_millis()).unwrap_or(u64::MAX) >= threshold_ms {
+        let slow = threshold_ms > 0 && u64::try_from(duration.as_millis()).unwrap_or(u64::MAX) >= threshold_ms;
+        if slow {
             tidb_logutil::bg_logger().info(
                 "slow transaction",
                 &[
@@ -1724,6 +1749,7 @@ impl TxnEvents {
         self.events.clear();
         self.deferred_sql_bytes = 0;
         self.last_instant = Some(tidb_goruntime::time::Instant::now());
+        (duration, slow)
     }
 }
 

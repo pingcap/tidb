@@ -23,10 +23,8 @@ use crate::request::Collect;
 use crate::request::CollectSingle;
 use crate::request::CollectWithShard;
 use crate::request::DefaultProcessor;
-use crate::request::HasNextBatch;
 use crate::request::KvRequest;
 use crate::request::Merge;
-use crate::request::NextBatch;
 use crate::request::Process;
 use crate::request::RangeRequest;
 use crate::request::ResponseWithShard;
@@ -589,6 +587,10 @@ impl HasRegionError for ScannerBatchResponse {
         self.region_error.take()
     }
 
+    fn set_region_error(&mut self, error: crate::proto::errorpb::Error) {
+        self.region_error = Some(error);
+    }
+
     fn has_region_error(&self) -> bool {
         self.region_error.is_some()
     }
@@ -663,10 +665,10 @@ pub fn new_batch_resolve_lock_request(txn_infos: Vec<TxnInfo>) -> kvrpcpb::Resol
     req
 }
 
-// Note: ResolveLockRequest is a special one: it can be sent to a specified
-// region without keys. So it's not Shardable. And we don't automatically retry
-// on its region errors (in the Plan level). The region error must be manually
-// handled (in the upper level).
+// A ResolveLockRequest goes to the region its caller names, with or without
+// keys; the caller handles a region error, as client-go's do.
+region_pinned!(kvrpcpb::ResolveLockRequest);
+
 impl_txn_v2_response!(
     kvrpcpb::ResolveLockRequest,
     kvrpcpb::ResolveLockResponse,
@@ -1795,23 +1797,6 @@ impl Shardable for kvrpcpb::ScanLockRequest {
     }
 }
 
-impl HasNextBatch for kvrpcpb::ScanLockResponse {
-    fn has_next_batch(&self) -> Option<(Vec<u8>, Vec<u8>)> {
-        self.locks.last().map(|lock| {
-            // TODO: if last key is larger or equal than ScanLockRequest.end_key, return None.
-            let mut start_key: Vec<u8> = lock.key.clone();
-            start_key.push(0);
-            (start_key, vec![])
-        })
-    }
-}
-
-impl NextBatch for kvrpcpb::ScanLockRequest {
-    fn next_batch(&mut self, range: (Vec<u8>, Vec<u8>)) {
-        self.start_key = range.0;
-    }
-}
-
 impl Merge<kvrpcpb::ScanLockResponse> for Collect {
     type Out = Vec<kvrpcpb::LockInfo>;
 
@@ -2532,6 +2517,8 @@ pub fn new_split_region_request(
     }
 }
 
+region_pinned!(kvrpcpb::SplitRegionRequest);
+
 impl_txn_v2_only_response!(
     kvrpcpb::SplitRegionRequest,
     kvrpcpb::SplitRegionResponse,
@@ -2714,6 +2701,10 @@ impl crate::store::HasKeyErrors for kvrpcpb::BroadcastTxnStatusResponse {
 impl crate::store::HasRegionError for kvrpcpb::BroadcastTxnStatusResponse {
     fn region_error(&mut self) -> Option<crate::proto::errorpb::Error> {
         None
+    }
+
+    fn set_region_error(&mut self, _: crate::proto::errorpb::Error) {
+        unreachable!("a store request has no region error")
     }
 
     fn has_region_error(&self) -> bool {

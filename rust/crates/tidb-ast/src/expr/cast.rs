@@ -178,7 +178,7 @@ pub enum CastType {
         /// The length, if given; `None` means unspecified (no truncation
         /// at evaluation time), NOT zero-length — `CHAR(0)` is a real,
         /// distinct, sane case (truncates to the empty string).
-        len: Option<u32>,
+        len: Option<i64>,
         /// The charset name, if given (see this variant's own doc for the
         /// restore rule — not modelled computationally at evaluation time,
         /// same boundary as [`Expr::ConvertUsing`]'s own `charset` field).
@@ -192,7 +192,7 @@ pub enum CastType {
     Binary {
         /// The length, if given; `None` means unspecified (no
         /// truncation/padding).
-        len: Option<u32>,
+        len: Option<i64>,
     },
     /// `DECIMAL[(flen[, scale])]`. `flen == 0` (written literally as
     /// `DECIMAL(0)`, or defaulted from a bare `DECIMAL(0, scale)`) is
@@ -210,9 +210,9 @@ pub enum CastType {
     /// clamp, not unspecified).
     Decimal {
         /// The total digit count, or `0` for "unspecified" (see above).
-        flen: u32,
+        flen: i64,
         /// The fractional digit count (`0` if not given).
-        scale: u32,
+        scale: i64,
     },
     /// `DATE`.
     Date,
@@ -222,13 +222,13 @@ pub enum CastType {
     /// all (see `tidb_expr::date_fn`'s own doc).
     DateTime {
         /// The fractional-seconds-precision digit, if given.
-        fsp: Option<u32>,
+        fsp: Option<i64>,
     },
     /// `TIME[(fsp)]`, MySQL's elapsed-time domain. Evaluation maps it to
     /// `Datum::Duration`, which can exceed 24 hours and be negative.
     Time {
         /// The fractional-seconds-precision digit, if given.
-        fsp: Option<u32>,
+        fsp: Option<i64>,
     },
     /// `YEAR`.
     Year,
@@ -258,11 +258,14 @@ pub enum CastType {
     /// `VECTOR`.
     Vector {
         /// Expected vector dimension, if specified.
-        dimensions: Option<u32>,
+        dimensions: Option<i64>,
     },
     /// `JSON`. Parses and restores fully, but evaluation is deliberately
     /// `Unsupported` — this crate has no JSON value domain at all yet.
     Json,
+    /// A geometry subtype, spelled as Go's `GeometryType.String` spells it.
+    /// The preprocessor refuses it.
+    Geometry(&'static str),
 }
 
 /// Restores a typed date/time/timestamp expression. Bare SQL typed literals
@@ -360,7 +363,7 @@ pub(crate) fn restore_cast_type_kw(ty: &CastType, array: bool, lowercase: bool, 
         CastType::Date => kw("DATE", out),
         CastType::DateTime { fsp } => {
             kw("DATETIME", out);
-            if let Some(n) = fsp {
+            if let Some(n) = fsp.filter(|&n| n > 0) {
                 out.push('(');
                 out.push_str(&n.to_string());
                 out.push(')');
@@ -368,7 +371,7 @@ pub(crate) fn restore_cast_type_kw(ty: &CastType, array: bool, lowercase: bool, 
         }
         CastType::Time { fsp } => {
             kw("TIME", out);
-            if let Some(n) = fsp {
+            if let Some(n) = fsp.filter(|&n| n > 0) {
                 out.push('(');
                 out.push_str(&n.to_string());
                 out.push(')');
@@ -379,6 +382,7 @@ pub(crate) fn restore_cast_type_kw(ty: &CastType, array: bool, lowercase: bool, 
         CastType::Float => kw("FLOAT", out),
         CastType::Vector { .. } => kw("VECTOR", out),
         CastType::Json => kw("JSON", out),
+        CastType::Geometry(name) => kw(name, out),
     }
     if array {
         if lowercase {
@@ -512,6 +516,9 @@ impl crate::Visitable for CastType {
                 let _ = dimensions;
             }
             Self::Json => {}
+            Self::Geometry(field_0) => {
+                let _ = field_0;
+            }
         }
         visitor.leave(self)
     }
@@ -548,6 +555,9 @@ impl crate::Visitable for CastType {
                 let _ = dimensions;
             }
             Self::Json => {}
+            Self::Geometry(field_0) => {
+                let _ = field_0;
+            }
         }
         visitor.leave(self)
     }

@@ -113,6 +113,8 @@ pub struct DistSQLContext {
     pub replica_read: ReplicaReadType,
     /// TiFlash node-selection policy projected into client-send metadata.
     pub tiflash_replica_read: ReplicaRead,
+    /// The session's TiFlash limits.
+    pub tiflash_conf_vars: TiFlashConfVars,
     /// Whether weak consistency is enabled.
     pub weak_consistency: bool,
     /// Whether RC timestamp checking is enabled.
@@ -164,6 +166,7 @@ impl Default for DistSQLContext {
             session: SessionContext::default(),
             replica_read: ReplicaReadType::default(),
             tiflash_replica_read: ReplicaRead::default(),
+            tiflash_conf_vars: TiFlashConfVars::default(),
             weak_consistency: false,
             rc_check_ts: false,
             not_fill_cache: false,
@@ -184,6 +187,101 @@ impl Default for DistSQLContext {
             query_cop_store_limiter: None,
             runaway_checker: None,
         }
+    }
+}
+
+/// Go `DistSQLContext`'s `TiFlash*` limits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TiFlashConfVars {
+    /// `TiFlashMaxThreads`; -1 leaves it to TiFlash, as below.
+    pub max_threads: i64,
+    /// `TiFlashMaxBytesBeforeExternalJoin`.
+    pub max_bytes_before_external_join: i64,
+    /// `TiFlashMaxBytesBeforeExternalGroupBy`.
+    pub max_bytes_before_external_group_by: i64,
+    /// `TiFlashMaxBytesBeforeExternalSort`.
+    pub max_bytes_before_external_sort: i64,
+    /// `TiFlashMaxQueryMemoryPerNode`; 0 is no limit.
+    pub max_query_memory_per_node: i64,
+    /// `TiFlashQuerySpillRatio`.
+    pub query_spill_ratio: f64,
+    /// `joinversion.IsOptimizedVersion(TiFlashHashJoinVersion)`.
+    pub use_hash_join_v2: bool,
+}
+
+impl Default for TiFlashConfVars {
+    fn default() -> Self {
+        use tidb_vardef::defaults;
+        Self {
+            max_threads: defaults::DEF_TIFLASH_MAX_THREADS,
+            max_bytes_before_external_join: defaults::DEF_TIFLASH_MAX_BYTES_BEFORE_EXTERNAL_JOIN,
+            max_bytes_before_external_group_by: defaults::DEF_TIFLASH_MAX_BYTES_BEFORE_EXTERNAL_GROUP_BY,
+            max_bytes_before_external_sort: defaults::DEF_TIFLASH_MAX_BYTES_BEFORE_EXTERNAL_SORT,
+            max_query_memory_per_node: defaults::DEF_TIFLASH_MEM_QUOTA_QUERY_PER_NODE,
+            query_spill_ratio: defaults::DEF_TIFLASH_QUERY_SPILL_RATIO,
+            // `DefTiFlashHashJoinVersion` is the legacy one.
+            use_hash_join_v2: false,
+        }
+    }
+}
+
+/// Go `SetTiFlashConfVarsInContext`: every request sent under `ctx` carries
+/// the session's TiFlash limits in its gRPC header.
+pub fn set_tiflash_conf_vars_in_context(ctx: &mut tidb_kv::StatementKvContext, vars: &TiFlashConfVars) {
+    use tidb_vardef::tidb_vars;
+    let mut pairs = Vec::with_capacity(7);
+    for (name, value) in [
+        (tidb_vars::TIDB_MAX_TIFLASH_THREADS, vars.max_threads),
+        (tidb_vars::TIDB_MAX_BYTES_BEFORE_TIFLASH_EXTERNAL_JOIN, vars.max_bytes_before_external_join),
+        (tidb_vars::TIDB_MAX_BYTES_BEFORE_TIFLASH_EXTERNAL_GROUP_BY, vars.max_bytes_before_external_group_by),
+        (tidb_vars::TIDB_MAX_BYTES_BEFORE_TIFLASH_EXTERNAL_SORT, vars.max_bytes_before_external_sort),
+    ] {
+        if value != -1 {
+            pairs.push((name, value.to_string()));
+        }
+    }
+    pairs.push((tidb_vars::TIFLASH_MEM_QUOTA_QUERY_PER_NODE, vars.max_query_memory_per_node.max(0).to_string()));
+    pairs.push((tidb_vars::TIFLASH_QUERY_SPILL_RATIO, vars.query_spill_ratio.to_string()));
+    pairs.push(("tiflash_use_hash_join_v2", vars.use_hash_join_v2.to_string()));
+    let caller = ctx.caller_context.take().unwrap_or_default();
+    ctx.caller_context = Some(tikv_client::trace::context_with_outgoing_metadata(&caller, pairs));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Go `SetTiFlashConfVarsInContext`'s header.
+    #[test]
+    fn tiflash_limits_go_into_the_request_header() {
+        let header = |vars: &TiFlashConfVars| {
+            let mut ctx = tidb_kv::StatementKvContext::default();
+            set_tiflash_conf_vars_in_context(&mut ctx, vars);
+            let ctx = ctx.trace_context().unwrap();
+            tikv_client::trace::outgoing_metadata_from_context(&ctx)
+                .iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert_eq!(
+            header(&TiFlashConfVars { max_query_memory_per_node: -5, ..Default::default() }),
+            "tiflash_mem_quota_query_per_node=0 tiflash_query_spill_ratio=0.7 tiflash_use_hash_join_v2=false"
+        );
+        assert_eq!(
+            header(&TiFlashConfVars {
+                max_threads: 8,
+                max_bytes_before_external_join: 1,
+                max_bytes_before_external_group_by: 0,
+                max_bytes_before_external_sort: 3,
+                max_query_memory_per_node: 444,
+                query_spill_ratio: 0.0,
+                use_hash_join_v2: true,
+            }),
+            "tidb_max_tiflash_threads=8 tidb_max_bytes_before_tiflash_external_join=1 \
+             tidb_max_bytes_before_tiflash_external_group_by=0 tidb_max_bytes_before_tiflash_external_sort=3 \
+             tiflash_mem_quota_query_per_node=444 tiflash_query_spill_ratio=0 tiflash_use_hash_join_v2=true"
+        );
     }
 }
 

@@ -882,7 +882,7 @@ fn gbk_client_identifiers_survive_binding_and_ddl_reparse() {
     session.run("INSERT INTO gbk_t VALUES (1, 7)").unwrap();
     session.run("SET NAMES gbk").unwrap();
     let select = client_sql(&session, b"SELECT `\xd6\xd0` FROM gbk_t WHERE id = ?");
-    match session.run_with_params(&select, &[Datum::Int(1)]).unwrap() {
+    match session.run_with_params(&select, &[tidb_param::PreparedValue::SignedLongLong(1)]).unwrap() {
         StmtOutput::Rows { rows, .. } => assert_eq!(rows, vec![vec![Datum::Int(7)]]),
         other => panic!("expected rows: {other:?}"),
     }

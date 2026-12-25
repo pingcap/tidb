@@ -36,19 +36,6 @@ pub(crate) fn check_materialized_view_enabled(context: &dyn DdlSessionContext) -
     Ok(())
 }
 
-/// The expression context Go's DDL builds a schedule expression in: no
-/// columns, the session's time zone.
-struct SessionExprContext<'a>(&'a dyn DdlSessionContext);
-
-impl tidb_expr::column_resolver::ColumnResolver for SessionExprContext<'_> {
-    fn resolve(&self, _path: &[tidb_ast::Name]) -> Option<(usize, tidb_datatype::FieldType, i64)> {
-        None
-    }
-    fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
-        self.0.session_zone()
-    }
-}
-
 /// Go `executor.CreateMaterializedViewLog` up to `DoDDLJobWrapper`: the job,
 /// and the schema it creates the log in.
 ///
@@ -108,7 +95,7 @@ pub(crate) fn create_materialized_view_log_job(
     }
     let mlog = tidb_ddl_build::materialized_view::build_materialized_view_log_table_info(
         &context.metabuild_context(),
-        &SessionExprContext(context),
+        &tidb_expr::column_resolver::ContextResolver(context.metabuild_context().get_expr_ctx().get_eval_ctx()),
         &schema_name,
         &schema.charset,
         &schema.collate,
@@ -298,7 +285,8 @@ pub(crate) fn alter_materialized_view_log_steps(
         .collect();
     let mut mlog_columns: Vec<String> =
         mlog.columns.iter_deref().map(|column| column.read().name.lowercase().to_owned()).collect();
-    let expr_ctx = SessionExprContext(context);
+    let build_ctx = context.metabuild_context();
+    let expr_ctx = tidb_expr::column_resolver::ContextResolver(build_ctx.get_expr_ctx().get_eval_ctx());
     // Go's first pass validates every action before any job runs.
     for action in &stmt.actions {
         match action {
@@ -429,11 +417,15 @@ const SCHEDULE_INFO_UPDATE_LOCK_WAIT_TIMEOUT_SEC: i64 = 10;
 /// code when it has them, else a plain error with its message.
 pub(crate) fn cause_mysql_error(error: &(dyn std::error::Error + 'static)) -> MysqlError {
     let mut cause = error;
-    while let Some(source) = cause.source() {
-        cause = source;
-    }
-    if let Some(error) = cause.downcast_ref::<tidb_store_driver_error::sql_query_error::SqlQueryError>() {
-        return MysqlError::from(error.clone());
+    loop {
+        // A statement's error is the one its client reads, whatever raised it.
+        if let Some(error) = cause.downcast_ref::<tidb_store_driver_error::sql_query_error::SqlQueryError>() {
+            return MysqlError::from(error.clone());
+        }
+        match cause.source() {
+            Some(source) => cause = source,
+            None => break,
+        }
     }
     if let Some(error) = cause.downcast_ref::<MysqlError>() {
         return error.clone();
@@ -583,15 +575,15 @@ pub(crate) fn analyze_stored_materialized_view_query(
     mlog_columns: &[String],
     sql: &str,
 ) -> Result<MViewQueryAnalysis, MysqlError> {
-    let (charset, collation, time_zone) = match context {
+    let (charset, collation, build_ctx) = match context {
         Some(context) => {
             let (charset, collation) = context.connection_charset_info();
-            (charset.to_owned(), collation.to_owned(), context.session_zone())
+            (charset.to_owned(), collation.to_owned(), context.metabuild_context())
         }
         None => (
             tidb_mysql::DefaultCharset.to_owned(),
             tidb_mysql::DefaultCollationName.to_owned(),
-            tidb_datatype::SessionTimeZone::default(),
+            tidb_metabuild::Context::new([]),
         ),
     };
     let stmt = tidb_parser::parse_with_connection(sql, &charset, &collation)
@@ -599,7 +591,7 @@ pub(crate) fn analyze_stored_materialized_view_query(
     let tidb_ast::Stmt::Query(query) = stmt else {
         return Err(MysqlError::unknown("expected select statement"));
     };
-    validate_create_materialized_view_query(time_zone, base_schema, base.name.original(), base, mlog_columns, &query)
+    validate_create_materialized_view_query(&build_ctx, base_schema, base.name.original(), base, mlog_columns, &query)
 }
 
 /// Go master `checkBaseTableDependentMViewMinMaxIndexConstraintsWithEffectiveTable`:
@@ -792,15 +784,52 @@ fn collect_column_names_in_expr(expr: &tidb_ast::Expr) -> Vec<tidb_ast::NamePath
 }
 
 /// Go master `isCountStarOrOne`: the integer literal 1 (`COUNT(*)` is
-/// parsed as `COUNT(1)`).
+/// parsed as `COUNT(1)`), which `TRUE` is too.
 fn is_count_star_or_one(arg: &tidb_ast::Expr) -> bool {
-    matches!(arg, tidb_ast::Expr::Int(text) if text.parse::<i64>() == Ok(1))
+    match arg {
+        tidb_ast::Expr::Int(text) => text.parse::<i64>() == Ok(1),
+        tidb_ast::Expr::Bool(value) => *value,
+        _ => false,
+    }
+}
+
+/// What planning the SELECT writes into its GROUP BY (Go `gbyResolver`): a
+/// position becomes the select field it counts to, and a name that is no
+/// column of the table the field it is the alias of. The planner has refused
+/// what does not resolve.
+fn resolve_group_by_items(select: &mut tidb_ast::SelectStmt, base: &tidb_model::TableInfo) {
+    let is_base_column = |name: &tidb_ast::Name| {
+        let lower = tidb_hack::go_to_lower(name.as_str());
+        base.columns.iter_deref().any(|column| {
+            let column = column.read();
+            column.name.lowercase() == lower && !column.hidden && column.state == tidb_model::SchemaState::PUBLIC
+        })
+    };
+    let fields = select.fields.fields();
+    for item in &mut select.group_by {
+        let field = match &item.expr {
+            tidb_ast::Expr::Int(position) => {
+                position.parse::<usize>().ok().and_then(|position| fields.get(position.wrapping_sub(1)))
+            }
+            tidb_ast::Expr::Column(path) => match path.as_slice() {
+                [name] if !is_base_column(name) => fields.iter().find(|field| {
+                    matches!(field, tidb_ast::SelectField::Expr { alias: Some(alias), .. }
+                        if tidb_hack::go_to_lower(alias) == tidb_hack::go_to_lower(name.as_str()))
+                }),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(tidb_ast::SelectField::Expr { expr, .. }) = field {
+            item.expr = expr.clone();
+        }
+    }
 }
 
 /// Go master `buildMViewSingleTableExpr`'s column scope: the base table's
 /// columns, named by the alias when there is one.
 struct MViewBaseColumns<'a> {
-    time_zone: tidb_datatype::SessionTimeZone,
+    context: tidb_expr::column_resolver::ContextResolver<'a>,
     schema: String,
     table: String,
     columns: &'a [tidb_model::ColumnInfo],
@@ -827,8 +856,54 @@ impl tidb_expr::column_resolver::ColumnResolver for MViewBaseColumns<'_> {
             .find(|(_, base)| base.name.lowercase() == column)
             .map(|(offset, base)| (offset, base.field_type.clone(), base.id))
     }
+    /// The planner has built the statement, so the column has a default; its
+    /// value does not decide what the view supports.
+    fn resolve_default_in_query(
+        &self,
+        path: &[tidb_ast::Name],
+    ) -> Option<Result<tidb_expr::expression::Expression, tidb_exprctx::EvalError>> {
+        let (_, field_type, _) = self.resolve(path)?;
+        Some(Ok(tidb_expr::expression::Expression::Constant(tidb_expr::constant::Constant::new(
+            tidb_datatype::Datum::Null,
+            field_type,
+        ))))
+    }
     fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
-        self.time_zone.clone()
+        self.context.time_zone()
+    }
+    fn date_modes(&self) -> tidb_datatype::DateModes {
+        self.context.date_modes()
+    }
+    fn connection_charset_info(&self) -> (&str, &str) {
+        self.context.connection_charset_info()
+    }
+    fn like_default_escape(&self) -> u8 {
+        self.context.like_default_escape()
+    }
+    fn no_unsigned_subtraction(&self) -> bool {
+        self.context.no_unsigned_subtraction()
+    }
+    fn comparison_context(&self) -> Option<&dyn tidb_exprctx::context::Columns> {
+        self.context.comparison_context()
+    }
+    fn div_precision_increment(&self) -> u32 {
+        self.context.div_precision_increment()
+    }
+    fn current_database(&self) -> Option<String> {
+        self.context.current_database()
+    }
+    fn fold_constant(
+        &self,
+        expression: &mut tidb_expr::expression::Expression,
+        mode: tidb_expr::constant_fold::ConstantFoldMode,
+    ) {
+        self.context.fold_constant(expression, mode);
+    }
+    fn eval_constant(
+        &self,
+        expression: &tidb_expr::expression::Expression,
+    ) -> Result<tidb_datatype::Datum, tidb_exprctx::EvalError> {
+        self.context.eval_constant(expression)
     }
 }
 
@@ -836,7 +911,7 @@ impl tidb_expr::column_resolver::ColumnResolver for MViewBaseColumns<'_> {
 /// aggregation a materialized view keeps, its GROUP BY keys and whether it
 /// needs a MIN/MAX index; every column it reads must be in the log.
 pub(crate) fn validate_create_materialized_view_query(
-    time_zone: tidb_datatype::SessionTimeZone,
+    build_ctx: &tidb_metabuild::Context,
     base_schema: &str,
     base_table: &str,
     base: &tidb_model::TableInfo,
@@ -905,7 +980,7 @@ pub(crate) fn validate_create_materialized_view_query(
 
     if let Some(condition) = &select.where_clause {
         let scope = MViewBaseColumns {
-            time_zone: time_zone.clone(),
+            context: tidb_expr::column_resolver::ContextResolver(build_ctx.get_expr_ctx().get_eval_ctx()),
             schema: base_schema.to_owned(),
             table: alias.filter(|alias| !alias.is_empty()).unwrap_or(base_table).to_owned(),
             columns: &base_columns,
@@ -1068,6 +1143,9 @@ fn normalize_mv_definition_hint_db_names(query: &mut tidb_ast::QueryStmt, defaul
                 };
                 match &mut hint.kind {
                     tidb_ast::HintKind::Tables { tables, .. } => tables.iter_mut().for_each(fill),
+                    tidb_ast::HintKind::ReadFromStorage { tables, .. } => {
+                        tables.iter_mut().for_each(fill);
+                    }
                     tidb_ast::HintKind::Index { table, .. } => fill(table),
                     _ => {}
                 }
@@ -1129,12 +1207,15 @@ pub(crate) fn create_materialized_view_plan(
     let (base_path, _) = extract_single_table_name_and_alias_from_select(select_stmt)?;
     let (mut base_schema, base_table) = split_table_path(&base_path);
     if base_schema.is_empty() {
-        // Go sets the TableName's schema in the statement, so the restored
-        // definition names it.
-        base_schema = schema_name.clone();
+        // Go's preprocessor gives the TableName the current database, so the
+        // restored definition names it.
+        if current_db.is_empty() {
+            return Err(MysqlError::from_terror(&tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
+        }
+        base_schema = current_db.to_owned();
         if let Some(from) = &mut select_stmt.from {
             if let tidb_ast::JoinNode::Table(table) = &mut from.left {
-                table.name = tidb_ast::name_path([schema_name.as_str(), base_table.as_str()]);
+                table.name = tidb_ast::name_path([current_db, base_table.as_str()]);
             }
         }
     }
@@ -1149,6 +1230,7 @@ pub(crate) fn create_materialized_view_plan(
         ));
     };
     let base = base.read().clone_like_go();
+    resolve_group_by_items(select_stmt, &base);
     crate::cluster_ddl::materialized_view::validate_materialized_view_source_state(&schema_name, &base)?;
     crate::cluster_ddl::materialized_view::validate_materialized_view_nesting_depth(
         &base,
@@ -1188,7 +1270,7 @@ pub(crate) fn create_materialized_view_plan(
     let log = mlog.materialized_view_log.as_ref().expect("validate_materialized_view_source_mlog checked the log");
     let mlog_columns: Vec<String> = log.read().columns.iter().map(|column| column.original().to_owned()).collect();
     let analysis =
-        validate_create_materialized_view_query(context.session_zone(), &base_schema, &base_table, &base, &mlog_columns, &select)?;
+        validate_create_materialized_view_query(&context.metabuild_context(), &base_schema, &base_table, &base, &mlog_columns, &select)?;
     // FAST refresh starts from the stored SUM. Clipping it on overflow would
     // lose information later refreshes need.
     if analysis.has_sum && !tidb_mysql::SqlMode(context.ddl_sql_mode()).has_strict_mode() {
@@ -1241,7 +1323,7 @@ pub(crate) fn create_materialized_view_job(
         .analysis
         .group_by_infos
         .iter()
-        .map(|info| tidb_ast::IndexPart::Column { name: stmt.cols[info.select_idx].clone(), prefix_len: None, desc: false })
+        .map(|info| tidb_ast::IndexPart::Column { qualifier: Default::default(), name: stmt.cols[info.select_idx].clone(), prefix_len: None, desc: false, parsers: Vec::new() })
         .collect();
     let key = tidb_ast::IndexConstraintDefinition {
         kind: if all_not_null { tidb_ast::IndexConstraintKind::PrimaryKey } else { tidb_ast::IndexConstraintKind::Unique },
@@ -1276,7 +1358,8 @@ pub(crate) fn create_materialized_view_job(
     .map_err(|error| error.to_mysql_error())?;
     tidb_ddl_build::table_info_build::inherit_database_placement(&mut info, plan.schema.placement_policy_ref.as_ref());
     info.comment = plan.comment.clone();
-    let expr_ctx = SessionExprContext(context);
+    let build_ctx = context.metabuild_context();
+    let expr_ctx = tidb_expr::column_resolver::ContextResolver(build_ctx.get_expr_ctx().get_eval_ctx());
     let (refresh_method, refresh_start_with, refresh_next) =
         tidb_ddl_build::materialized_view::build_mview_refresh_meta(&expr_ctx, stmt.refresh.as_ref())?;
     let (alert_warning_sec, alert_overdue_sec, alert_refresh_failed) =
@@ -1586,7 +1669,8 @@ pub(crate) fn alter_materialized_view_steps(
             "MATERIALIZED VIEW".into(),
         ])));
     }
-    let expr_ctx = SessionExprContext(context);
+    let build_ctx = context.metabuild_context();
+    let expr_ctx = tidb_expr::column_resolver::ContextResolver(build_ctx.get_expr_ctx().get_eval_ctx());
     // Go's `validateCommentLength(..., &action.Comment, ...)` truncates a
     // too-long comment in place outside strict mode.
     let mut validated_comments = Vec::new();

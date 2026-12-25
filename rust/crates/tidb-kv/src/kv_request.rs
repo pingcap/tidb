@@ -145,6 +145,34 @@ impl std::fmt::Debug for SessionMemTracker {
     }
 }
 
+/// Go `*tikvstore.Variables` as `SessionVars.KVVars` holds it: one value the
+/// session's requests share.
+#[derive(Clone, Default)]
+pub struct KvVars(pub Arc<tikv_client::Variables>);
+
+impl KvVars {
+    /// Whether `vars` holds the same settings and kill signal.
+    #[must_use]
+    pub fn same(&self, vars: &tikv_client::Variables) -> bool {
+        let kept = &self.0;
+        kept.backoff_lock_fast == vars.backoff_lock_fast
+            && kept.backoff_weight == vars.backoff_weight
+            && kept.disable_txn_file == vars.disable_txn_file
+            && kept.txn_file_min_mutation_size == vars.txn_file_min_mutation_size
+            && Arc::ptr_eq(&kept.killed, &vars.killed)
+    }
+}
+
+impl std::fmt::Debug for KvVars {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("KvVars")
+            .field("backoff_lock_fast", &self.0.backoff_lock_fast)
+            .field("backoff_weight", &self.0.backoff_weight)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Immutable request metadata plus an explicit transport binding state.
 ///
 /// `bind` returns a new snapshot rather than mutating the original request.

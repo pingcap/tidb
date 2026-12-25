@@ -1,0 +1,1063 @@
+## a_filter_on_a_wide_unique_key
+create table e2(id int, a int, b int, unique key ub(b), unique key uab(a,b))
+insert into e2 values (1,1,1),(2,2,2)
+select * from e2 where a=2 and b=1
+=> RS 
+select * from e2 where a=1 and b=1
+=> RS 1|1|1
+update e2 set id=7 where a=2 and b=1
+delete from e2 where a=2 and b=1
+select * from e2
+=> RS 1|1|1;2|2|2
+create table g4(u varchar(20), t varchar(20), v int, primary key(u) clustered, unique key ut(u,t))
+insert into g4 values ('alice','x',1),('bob','y',2)
+delete from g4 where u='alice' and t='nope'
+select * from g4
+=> RS alice|x|1;bob|y|2
+explain select * from g4 where u='alice'
+=> RS Point_Get_1|1.00|root|table:g4, clustered index:PRIMARY(u)|
+explain select * from e2 where a=2 and b=1
+=> RS Point_Get_1|1.00|root|table:e2, index:uab(a, b)|
+## point_plans_check_the_qualifier
+create table t(id int primary key, a int, unique key ua(a))
+insert into t values(1,1),(2,2),(3,3)
+delete from t where x.id in (1,2)
+=> ERR 1054 Unknown column 'x.id' in 'where clause'
+update t set a=a+10 where nodb.x.a in (3)
+=> ERR 1054 Unknown column 'nodb.x.a' in 'where clause'
+select * from t as y where t.id in (3)
+=> ERR 1054 Unknown column 't.id' in 'where clause'
+select * from t as y where y.id in (3)
+=> RS 3|3
+select * from test.t where test.t.id in (3)
+=> RS 3|3
+create table tr(a int, b int, c int, primary key(a,b) clustered)
+insert into tr values (1,1,1),(2,2,2)
+delete from tr where (x.a,y.b) in ((1,1))
+=> ERR 1054 Unknown column 'x.a' in 'where clause'
+delete from tr where (tr.a,tr.b) in ((1,1))
+select * from tr
+=> RS 2|2|2
+select * from t
+=> RS 1|1;2|2;3|3
+## point_plans_skip_prefix_primary_keys
+create table tp(a varchar(10), b int, c int, primary key(a(2),b) clustered)
+insert into tp values('abcd',1,1),('abce',2,2),('xyz',3,3)
+delete from tp where (a,b) in (('abcd',1))
+update tp set c=100 where (a,b) in (('abce',2),('xyz',3))
+select * from tp
+=> RS abce|2|100;xyz|3|100
+## a_partial_multi_valued_index_is_not_cached
+create table p1(id int primary key, a int, c int, j json, index m1((cast(j->'$.a' as signed array))) where c > 5)
+insert into p1 values (1,1,1,'{"a":[1,2]}'),(2,1,10,'{"a":[1,2]}'),(3,1,7,'{"a":[1]}'),(4,1,3,'{"a":[1]}')
+prepare s from 'select id from p1 where 1 member of (j->"$.a") and c > ?'
+set @a=5,@b=0
+execute s using @a
+=> RS 2;3
+execute s using @a
+=> RS 2;3
+select @@last_plan_from_cache
+=> RS 0
+execute s using @b
+=> RS 1;2;3;4
+select @@last_plan_from_cache
+=> RS 0
+prepare d from 'delete from p1 where 1 member of (j->"$.a") and c > ?'
+execute d using @a
+execute d using @b
+select * from p1
+=> RS 
+## a_partial_index_with_a_parameter
+create table p1(id int primary key, a int, c int, index ka(a) where c > 5)
+insert into p1 values (1,1,6),(2,1,7),(3,1,8)
+prepare s from 'select /*+ use_index(p1, ka) */ id from p1 where a=1 and c > ?'
+set @a=6,@b=4
+execute s using @a
+=> RS 2;3
+show warnings
+=> RS Warning|1105|skip prepared plan-cache: IndexScan of partial index is uncacheable
+execute s using @a
+=> RS 2;3
+select @@last_plan_from_cache
+=> RS 0
+execute s using @b
+=> RS 1;2;3
+## index_merge_of_a_partial_index
+create table t1(a int, b int, c int, d int, key ia(a) where c > 0, key ib(b))
+insert into t1 values (1,1,1,1),(1,1,0,2),(1,2,1,3)
+explain format='plan_tree' select /*+ use_index_merge(t1, ia, ib) */ * from t1 where a=1 and b=1 and c>0
+=> RS   └─TableRowIDScan|cop[tikv]|table:t1|keep order:false, stats:pseudo;IndexMerge|root||type: intersection;└─Selection(Probe)|cop[tikv]||gt(test.t1.c, 0);├─IndexRangeScan(Build)|cop[tikv]|table:t1, index:ia(a)|range:[1,1], keep order:false, stats:pseudo;├─IndexRangeScan(Build)|cop[tikv]|table:t1, index:ib(b)|range:[1,1], keep order:false, stats:pseudo
+show warnings
+=> RS 
+select /*+ use_index_merge(t1, ia, ib) */ * from t1 where a=1 and b=1 and c>0
+=> RS 1|1|1|1
+prepare s from 'select /*+ use_index_merge(t1, ia, ib) */ * from t1 where a=1 and b=1 and c>?'
+set @a=0
+execute s using @a
+=> RS 1|1|1|1
+execute s using @a
+=> RS 1|1|1|1
+select @@last_plan_from_cache
+=> RS 0
+## truncate_of_a_null_supplied_scale
+create table t1 (a int primary key, b int)
+create table t2 (a int, u bigint unsigned not null)
+insert into t1 values (1,1),(2,2),(3,3)
+insert into t2 values (1,1),(2,2)
+select t1.a, t2.u from t1 left join t2 on t1.a=t2.a where truncate(t1.b, t2.u) is null
+=> RS 3|NULL
+update t1 left join t2 on t1.a=t2.a set t1.b=100 where truncate(t1.b, t2.u) is null
+select * from t1
+=> RS 1|1;2|2;3|100
+select t1.a, t2.u from t1 left join t2 on t1.a=t2.a where truncate(t2.u, 1) is null
+=> RS 3|NULL
+select t1.a, t2.u from t1 left join t2 on t1.a=t2.a where truncate(t2.u, t1.a) > 0
+=> RS 1|1;2|2
+drop table t1
+drop table t2
+create table t1 (a int primary key, b int)
+create table t2 (a int, u bigint unsigned not null)
+insert into t1 values (1,1),(2,2),(3,3)
+insert into t2 values (1,1),(2,2)
+select t1.a from t1 left join t2 on t1.a=t2.a where truncate(5, t2.u) is null
+=> RS 3
+select t1.a from t1 left join t2 on t1.a=t2.a where coalesce(truncate(5, t2.u), 9) = 9
+=> RS 3
+select t1.a from t2 right join t1 on t1.a=t2.a where if(truncate(5, t2.u) is null, 1, 0)
+=> RS 3
+explain format='brief' select t1.a from t1 left join t2 on t1.a=t2.a where truncate(5, t2.u) = 5
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:t1|keep order:false, stats:pseudo;HashJoin|9990.00|root||inner join, equal:[eq(test.t2.a, test.t1.a)];│     └─TableFullScan|10000.00|cop[tikv]|table:t2|keep order:false, stats:pseudo;│   └─Selection|9990.00|cop[tikv]||not(isnull(test.t2.a));│ └─TableReader|9990.00|root||data:Selection;└─TableReader(Probe)|10000.00|root||data:TableFullScan;├─Selection(Build)|7992.00|root||eq(truncate(5, test.t2.u), 5)
+update t1 left join t2 on t1.a=t2.a set t1.b=100 where truncate(5, t2.u) is null
+select * from t1
+=> RS 1|1;2|2;3|100
+## null_rejection_looks_through_coalesce
+create table t1(a int, b int)
+create table t2(a int, b int)
+insert into t1 values (1,1),(2,2),(3,3)
+insert into t2 values (1,1),(2,null)
+explain format='brief' select * from t1 left join t2 on t1.a=t2.a where coalesce(t2.b+t1.b,0)>0
+=> RS     └─TableFullScan|10000.00|cop[tikv]|table:t1|keep order:false, stats:pseudo;  └─Selection|9990.00|cop[tikv]||not(isnull(test.t1.a));HashJoin|12487.50|root||inner join, equal:[eq(test.t1.a, test.t2.a)], other cond:gt(coalesce(plus(test.t2.b, test.t1.b), 0), 0);│   └─TableFullScan|10000.00|cop[tikv]|table:t2|keep order:false, stats:pseudo;│ └─Selection|9990.00|cop[tikv]||not(isnull(test.t2.a));└─TableReader(Probe)|9990.00|root||data:Selection;├─TableReader(Build)|9990.00|root||data:Selection
+select * from t1 left join t2 on t1.a=t2.a where coalesce(t2.b+t1.b,0)>0
+=> RS 1|1|1|1
+select * from t1 left join t2 on t1.a=t2.a where ifnull(t2.b+t1.b,1)>0
+=> RS 1|1|1|1;2|2|2|NULL;3|3|NULL|NULL
+## a_correlated_row_id
+create table r1 (a int, b int)
+create table r2 (a int, b int)
+insert into r1 values (1,1),(2,2),(3,3),(null,4)
+insert into r2 values (1,10),(2,20),(3,30),(2,40)
+select a, (select b from r2 where r2._tidb_rowid = r1.a) x from r1
+=> RS 1|10;2|20;3|30;NULL|NULL
+select a, (select sum(b) from r2 where r2._tidb_rowid = r1.a) x from r1
+=> RS 1|10;2|20;3|30;NULL|NULL
+drop table r1
+drop table r2
+create table r1 (a int, b int)
+create table r2 (a int, b int)
+insert into r1 values (1,1),(2,2),(3,3),(null,4)
+insert into r2 values (1,10),(2,20),(3,30),(2,40)
+select a, (select t2.b from r2 t2 where t2._tidb_rowid = t1.a limit 1) x from r1 t1
+=> RS 1|10;2|20;3|30;NULL|NULL
+select a, (select /*+ no_decorrelate() */ sum(t2.b) from r2 t2 where t2._tidb_rowid = t1.a) x from r1 t1
+=> RS 1|10;2|20;3|30;NULL|NULL
+update r1 set b=(select r2.b from r2 where r2._tidb_rowid=r1.a limit 1)
+select * from r1
+=> RS 1|10;2|20;3|30;NULL|NULL
+## constant_join_conditions
+create table w1(a int,b int,c varchar(20),primary key(a,b))
+create table w2(a int,b int,key(a))
+insert into w1 values (1,1,'a'),(2,2,'b')
+insert into w2 values (1,1),(2,2),(3,3),(4,4)
+explain format='brief' select * from w1 join w2 on 0.0
+=> RS TableDual|0.00|root||rows:0
+explain format='brief' select * from w1 join w2 on '0'
+=> RS TableDual|0.00|root||rows:0
+explain format='brief' select * from w1 join w2 on 'x'
+=> RS TableDual|0.00|root||rows:0
+select * from w1 join w2 on 'x'
+=> RS 
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: 'x'
+select * from w1 left join w2 on '0'
+=> RS 1|1|a|NULL|NULL;2|2|b|NULL|NULL
+explain format='brief' select * from w1 join w2 on '1'
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:w1|keep order:false, stats:pseudo;HashJoin|100000000.00|root||CARTESIAN inner join;│ └─TableFullScan|10000.00|cop[tikv]|table:w2|keep order:false, stats:pseudo;└─TableReader(Probe)|10000.00|root||data:TableFullScan;├─TableReader(Build)|10000.00|root||data:TableFullScan
+select * from w1 join w2 on 'x'
+=> RS 
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: 'x'
+select * from w1 left join w2 on 'x'
+=> RS 1|1|a|NULL|NULL;2|2|b|NULL|NULL
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: 'x'
+select * from w1 where 'x'
+=> RS 
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: 'x'
+select * from w1 where '1x'
+=> RS 1|1|a;2|2|b
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: '1x'
+select * from w1 right join w2 on 'x'
+=> RS NULL|NULL|NULL|1|1;NULL|NULL|NULL|2|2;NULL|NULL|NULL|3|3;NULL|NULL|NULL|4|4
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: 'x'
+select * from w1 where a in (select a from w2 where 'x')
+=> RS 
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: 'x'
+select count(*) from w1 having 'x'
+=> RS 
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: 'x'
+## a_partition_expression_overflows
+create table ov (a bigint, b int, c int, primary key(a), unique key u(b,a)) partition by hash (a*a) partitions 3
+insert into ov values (1,1,1),(20,2,2)
+select * from ov where a=4000000000
+=> ERR 1690 BIGINT value is out of range in '(ov.a * ov.a)'
+select * from ov where a in (4000000000,1)
+=> RS 1|1|1
+update ov set c=1 where a=4000000000
+=> ERR 1690 BIGINT value is out of range in '(ov.a * ov.a)'
+delete from ov where a=4000000000
+=> ERR 1690 BIGINT value is out of range in '(ov.a * ov.a)'
+select * from ov where b=1 and a=4000000000
+=> ERR 1690 BIGINT value is out of range in '(ov.a * ov.a)'
+select * from ov where (b,a) in ((1,4000000000),(1,1))
+=> RS 1|1|1
+insert into ov values (4000000000,3,3)
+=> ERR 1690 BIGINT value is out of range in '(ov.a * ov.a)'
+insert ignore into ov values (4000000000,3,3)
+=> ERR 1690 BIGINT value is out of range in '(ov.a * ov.a)'
+show warnings
+=> RS Error|1690|BIGINT value is out of range in '(ov.a * ov.a)'
+update ov set a=4000000000 where a=1
+=> ERR 1690 BIGINT value is out of range in '(ov.a * ov.a)'
+select * from ov
+=> RS 1|1|1;20|2|2
+## overflow_errors_name_the_column
+create table ov (a bigint, b int, c int, primary key(a), unique key u(b,a)) partition by hash (a*a) partitions 3
+insert into ov values (1,1,1),(20,2,2)
+select * from ov where a=4000000000
+=> ERR 1690 BIGINT value is out of range in '(ov.a * ov.a)'
+insert into ov values (4000000000,3,3)
+=> ERR 1690 BIGINT value is out of range in '(ov.a * ov.a)'
+insert ignore into ov values (4000000000,3,3)
+=> ERR 1690 BIGINT value is out of range in '(ov.a * ov.a)'
+show warnings
+=> RS Error|1690|BIGINT value is out of range in '(ov.a * ov.a)'
+update ov set a=4000000000 where a=1
+=> ERR 1690 BIGINT value is out of range in '(ov.a * ov.a)'
+create table gc(a bigint, b bigint as (a*a) stored, c bigint as (a+a) virtual)
+insert into gc(a) values (4000000000)
+=> ERR 1690 BIGINT value is out of range in '(test.gc.a * test.gc.a)'
+insert into gc(a) values (9000000000000000000)
+=> ERR 1690 BIGINT value is out of range in '(test.gc.a * test.gc.a)'
+create table gv(a bigint, c bigint as (a+a) virtual, id int primary key)
+insert into gv(a,id) values (9000000000000000000,1)
+=> ERR 1690 BIGINT value is out of range in '(test.gv.a + test.gv.a)'
+set @@global.tidb_enable_check_constraint=1
+create table ck2(a bigint, constraint k check (a*a > 1))
+insert into ck2 values (4000000000)
+=> ERR 1690 BIGINT value is out of range in '(test.ck2.a * test.ck2.a)'
+create table ei(a bigint, key k((a*a)))
+insert into ei values (4000000000)
+=> ERR 1690 BIGINT value is out of range in '(test.ei.a * test.ei.a)'
+create table lp(a bigint, b int) partition by list (a*a) (partition p0 values in (1,4))
+insert into lp values (4000000000,1)
+=> ERR 1690 BIGINT value is out of range in '(lp.a * lp.a)'
+create table rp(a bigint, b int) partition by range (a*a) (partition p0 values less than (100))
+insert into rp values (4000000000,1)
+=> ERR 1690 BIGINT value is out of range in '(rp.a * rp.a)'
+set @@global.tidb_enable_check_constraint=0
+## a_join_hint_on_a_correlated_subquery
+create table t1(a int primary key,b int,key(b))
+create table t2(a int,b int,key(a))
+explain format='brief' select /*+ MERGE_JOIN(t1,t2) */ a from t1 where b > (select sum(b) from t2 where t2.a=t1.a)
+=> RS           └─TableFullScan|10000.00|cop[tikv]|table:t1|keep order:true, stats:pseudo;        │     └─TableFullScan|10000.00|cop[tikv]|table:t2|keep order:false, stats:pseudo;        │   └─Selection|9990.00|cop[tikv]||not(isnull(test.t2.a));        │ └─TableReader|9990.00|root||data:Selection;        └─TableReader(Probe)|10000.00|root||data:TableFullScan;        ├─Sort(Build)|9990.00|root||test.t2.a;      └─MergeJoin|12487.50|root||left outer join, left side:TableReader, left key:test.t1.a, right key:test.t2.a;    └─Projection|12487.50|root||test.t1.a->Column#14, test.t1.b->Column#15, cast(test.t2.b, decimal(10,0) BINARY)->Column#16;  └─HashAgg|8000.00|root||group by:Column#14, funcs:firstrow(Column#14)->test.t1.a, funcs:firstrow(Column#15)->test.t1.b, funcs:sum(Column#16)->Column#8;Projection|6400.00|root||test.t1.a;└─Selection|6400.00|root||gt(cast(test.t1.b, decimal(10,0) BINARY), Column#8)
+show warnings
+=> RS Warning|1815|There are no matching table names for (t2) in optimizer hint /*+ MERGE_JOIN(t1, t2) */ or /*+ TIDB_SMJ(t1, t2) */. Maybe you can use the table alias name
+explain format='brief' select /*+ INL_JOIN(t2) */ a from t1 where b > (select sum(b) from t2 where t2.a=t1.a)
+=> RS           └─IndexFullScan|10000.00|cop[tikv]|table:t1, index:b(b)|keep order:false, stats:pseudo;        │   └─TableFullScan|10000.00|cop[tikv]|table:t2|keep order:false, stats:pseudo;        │ └─Selection|9990.00|cop[tikv]||not(isnull(test.t2.a));        └─IndexReader(Probe)|10000.00|root||index:IndexFullScan;        ├─TableReader(Build)|9990.00|root||data:Selection;      └─HashJoin|12487.50|root||left outer join, left side:IndexReader, equal:[eq(test.t1.a, test.t2.a)];    └─Projection|12487.50|root||test.t1.a->Column#13, test.t1.b->Column#14, cast(test.t2.b, decimal(10,0) BINARY)->Column#15;  └─HashAgg|8000.00|root||group by:Column#13, funcs:firstrow(Column#13)->test.t1.a, funcs:firstrow(Column#14)->test.t1.b, funcs:sum(Column#15)->Column#8;Projection|6400.00|root||test.t1.a;└─Selection|6400.00|root||gt(cast(test.t1.b, decimal(10,0) BINARY), Column#8)
+show warnings
+=> RS Warning|1815|There are no matching table names for (t2) in optimizer hint /*+ INL_JOIN(t2) */ or /*+ TIDB_INLJ(t2) */. Maybe you can use the table alias name
+## user_variables_in_point_plans
+create table t(id int primary key,a int,b varchar(10),key(a))
+insert into t values (1,1,'a'),(2,2,'b')
+set @x=2
+explain format='brief' update t set b='z' where id=@x
+=> RS Update|N/A|root||N/A;└─Point_Get|1.00|root|table:t|handle:2
+=> NEXTGEN RS Update|N/A|root||N/A;└─Point_Get|1.00|root|table:t|handle:2, lock
+explain format='brief' delete from t where id=@x
+=> RS Delete|N/A|root||N/A;└─Point_Get|1.00|root|table:t|handle:2
+=> NEXTGEN RS Delete|N/A|root||N/A;└─Point_Get|1.00|root|table:t|handle:2, lock
+explain format='brief' insert into t select id+10,a,b from t where id=@x
+=> RS   └─Point_Get|1.00|root|table:t|handle:2;Insert|N/A|root||N/A;└─Projection|1.00|root||plus(test.t.id, 10)->Column#8, test.t.a, test.t.b
+update t set b='z' where id=@x
+select * from t
+=> RS 1|1|a;2|2|z
+## a_dirty_global_index_of_one_partition
+create table g(a int, b int, c int, unique key ub(b) global, key kc(c) global) partition by hash(a) partitions 3
+insert into g values (1,1,1),(2,2,2)
+begin
+insert into g values (3,3,3),(4,4,4),(5,5,5)
+select b from g partition(p0) use index(ub) where b>0
+=> RS 3
+select c from g partition(p1) use index(kc) where c>0
+=> RS 1;4
+create table h(b int)
+commit
+begin
+insert into g values (6,6,6),(7,7,7)
+insert into h select b from g partition(p0) use index(ub) where b>0
+select * from h
+=> RS 3;6
+commit
+drop table g
+create table g (id int, a int, b int, c varchar(10), primary key(id) nonclustered, unique key ua(a) global, key gb(b,a) global) partition by range(id) (partition p0 values less than (10), partition p1 values less than (20), partition p2 values less than (30))
+create table tgt(b int, a int)
+insert into g values (1,100,1,'a'),(2,90,2,'b'),(11,80,1,'c'),(12,70,2,'d'),(21,60,1,'e'),(22,50,2,'f')
+begin
+insert into g values (3,55,1,'x')
+update g set a=81 where id=11
+delete from g where id=21
+select b,a from g partition(p1) where b=1
+=> RS 1|81
+select count(*) from g partition(p1) use index(ua)
+=> RS 2
+insert into tgt select b,a from g partition(p1) where b=1
+select * from tgt
+=> RS 1|81
+commit
+## delete_from_an_alias
+create table m1(id int primary key,a int, unique key(a))
+insert into m1 values (1,1),(2,2),(3,3),(4,4)
+delete m1 from m1 where id=1
+delete x from m1 as x where x.id=3
+delete from x using m1 as x where x.a=2
+prepare d from 'delete m1 from m1 where id=?'
+set @a=4
+execute d using @a
+select * from m1
+=> RS 
+## locks_of_a_subquery_over_partitions
+create table p(id int primary key,a int,key(a)) partition by hash(id) partitions 3
+insert into p values(1,1),(2,2),(3,3),(4,1)
+begin
+update p set a=a+1 where id in (select a from p)
+select * from p where a in (select a from p) for update
+=> RS 1|2;2|3;3|4;4|1
+select * from p where a in (select a from p)
+=> RS 1|2;2|3;3|4;4|1
+delete from p where not exists(select 1 from p q where q.a=p.id)
+commit
+select * from p
+=> RS 1|2;2|3;3|4;4|1
+## a_dirty_table_filter_that_cannot_be_pushed
+create table t(id int primary key,b int)
+begin
+insert into t values(1,1)
+delete from t where b='A'
+=> ERR 1292 Truncated incorrect DOUBLE value: 'A'
+update t set b=2 where b='A'
+=> ERR 1292 Truncated incorrect DOUBLE value: 'A'
+delete from t where b=9223372036854775807+id
+=> ERR 1690 BIGINT value is out of range in '(9223372036854775807 + test.t.id)'
+select * from t
+=> RS 1|1
+rollback
+## an_index_that_ends_with_the_handle
+create table a(id int primary key,c int,key k(c,id))
+insert into a values(1,1),(2,1)
+select c from a
+=> RS 1;1
+select c, id from a use index(k) where c=1
+=> RS 1|1;1|2
+## isolation_read_names_the_alias
+create table t(a int primary key, b int, d varchar(10))
+insert into t values (1,1,'a'),(2,2,'b')
+set tidb_isolation_read_engines='tiflash'
+select * from t t1
+=> ERR 1815 Internal : No access path for table 't1' is found with 'tidb_isolation_read_engines' = 'tiflash', valid values can be 'tikv'. Please check tiflash replica.
+select * from t
+=> ERR 1815 Internal : No access path for table 't' is found with 'tidb_isolation_read_engines' = 'tiflash', valid values can be 'tikv'. Please check tiflash replica.
+set tidb_isolation_read_engines='tikv,tiflash,tidb'
+## a_failed_topn_estimate
+set tidb_analyze_version=2
+create table t(a int primary key, b int, d varchar(10))
+insert into t values (1,1,'a'),(2,2,'b')
+analyze table t
+select * from t where d regexp '('
+=> ERR 1105 Got error 'error parsing regexp: missing closing ): `(`' from regexp
+show warnings
+=> RS Warning|1105|Error when using TopN-assisted estimation: [expression:1139]Got error 'error parsing regexp: missing closing ): `(`' from regexp
+## a_stream_agg_hint_that_cannot_apply
+create table s1 (a int, b int, key(a), key(b))
+explain select /*+ stream_agg() */ group_concat(b order by a) from s1 group by b,a order by b desc, a
+=> RS           └─TableFullScan_19|10000.00|cop[tikv]|table:s1|keep order:false, stats:pseudo;        └─TableReader_20|10000.00|root||data:TableFullScan_19;      └─Sort_21|10000.00|root||test.s1.b, test.s1.a;    └─Projection_29|10000.00|root||cast(test.s1.b, var_string(20))->Column#7, test.s1.a->Column#8, test.s1.a->Column#9, test.s1.b->Column#10;  └─StreamAgg_15|8000.00|root||group by:Column#10, Column#8, funcs:group_concat(Column#7 order by Column#8 separator ",")->Column#5, funcs:firstrow(Column#9)->test.s1.a, funcs:firstrow(Column#10)->test.s1.b;Projection_6|8000.00|root||Column#5->Column#6;└─Sort_8|8000.00|root||test.s1.b:desc, test.s1.a
+show warnings
+=> RS Warning|1815|Optimizer Hint STREAM_AGG is inapplicable
+## an_apply_keeps_one_row
+create table t1 (a int, b int, key(a))
+create table t2 (a int primary key, b int)
+insert into t1 values (1,1),(2,2),(3,3)
+insert into t2 values (1,1),(2,2)
+explain format='brief' select a, (select x+q from (select b x, (select count(*) from t1 k where k.b > t2.b) q from t2 where t2.a = t1.a) y) s from t1
+=> RS             └─TableFullScan|100000000.00|cop[tikv]|table:k|keep order:false, stats:pseudo;          └─Selection|80000000.00|cop[tikv]||gt(test.t1.b, test.t2.b);        └─HashAgg|10000.00|cop[tikv]||funcs:count(1)->Column#38;      └─TableReader|10000.00|root||data:HashAgg;    │ └─TableRangeScan|10000.00|cop[tikv]|table:t2|range: decided by [eq(test.t2.a, test.t1.a)], keep order:false, stats:pseudo;    └─HashAgg(Probe)|10000.00|root||funcs:count(Column#38)->Column#35;    ├─TableReader(Build)|10000.00|root||data:TableRangeScan;  │ └─IndexFullScan|10000.00|cop[tikv]|table:t1, index:a(a)|keep order:false, stats:pseudo;  └─Apply(Probe)|100000.00|root||CARTESIAN left outer join, left side:TableReader;  ├─IndexReader(Build)|10000.00|root||index:IndexFullScan;Projection|10000.00|root||test.t1.a, plus(test.t2.b, Column#35)->Column#36;└─Apply|10000.00|root||CARTESIAN left outer join, left side:IndexReader
+select a, (select x+q from (select b x, (select count(*) from t1 k where k.b > t2.b) q from t2 where t2.a = t1.a) y) s from t1
+=> RS 1|3;2|3;3|NULL
+## batch_point_handles_are_signed
+create table u1 (a bigint unsigned primary key, b int)
+insert into u1 values (18446744073709551615,1),(1,1)
+explain select * from u1 where a in (18446744073709551615,1)
+=> RS Batch_Point_Get_1|2.00|root|table:u1|handle:[-1 1], keep order:false, desc:false
+select * from u1 where a in (18446744073709551615,1)
+=> RS 18446744073709551615|1;1|1
+## a_shuffle_inside_an_apply
+create table s1 (a int, b int, key(a))
+create table s2 (a int, b int, key(a))
+explain format='brief' select * from s1 where exists(select sum(b) over (partition by a order by b rows between 1 preceding and current row) x from s2 where s2.a=s1.a)
+=> RS           └─TableRowIDScan(Probe)|100000.00|cop[tikv]|table:s2|keep order:false, stats:pseudo;          ├─IndexRangeScan(Build)|100000.00|cop[tikv]|table:s2, index:a(a)|range: decided by [eq(test.s2.a, test.s1.a)], keep order:false, stats:pseudo;        └─IndexLookUp|100000.00|root||;      └─ShuffleReceiver|10.00|root||;    └─Sort|100000.00|root||test.s2.a, test.s2.b;  └─Window|100000.00|root||sum(cast(test.s2.b, decimal(10,0) BINARY))->Column#10 over(partition by test.s2.a order by test.s2.b rows between 1 preceding and current row);Apply|8000.00|root||CARTESIAN semi join, left side:TableReader;│ └─TableFullScan|10000.00|cop[tikv]|table:s1|keep order:false, stats:pseudo;└─Shuffle(Probe)|100000.00|root||execution info: concurrency:5, data sources:[IndexLookUp];├─TableReader(Build)|10000.00|root||data:TableFullScan
+## hash_join_costs
+create table t(a int, b varchar(10))
+create table t2(a int,b varchar(10))
+set tidb_cost_model_version=1
+explain format='verbose' select * from t2 where a not in (select a from t2 o where o.b>t2.b)
+=> RS   └─TableFullScan_10|10000.00|570000.00|cop[tikv]|table:t2|keep order:false, stats:pseudo;HashJoin_9|8000.00|131447.33|root||Null-aware anti semi join, left side:TableReader_11, equal:[eq(test.t2.a, test.t2.a)], other cond:gt(test.t2.b, test.t2.b);│ └─TableFullScan_12|10000.00|570000.00|cop[tikv]|table:o|keep order:false, stats:pseudo;└─TableReader_11(Probe)|10000.00|48834.67|root||data:TableFullScan_10;├─TableReader_13(Build)|10000.00|48834.67|root||data:TableFullScan_12
+set tidb_enable_full_outer_join=1
+explain format='verbose' select * from t full outer join t2 on t.b=t2.b
+=> RS   └─TableFullScan_8|10000.00|570000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;HashJoin_6|12500.00|141197.33|root||full outer join, left side:TableReader_9, equal:[eq(test.t.b, test.t2.b)];│ └─TableFullScan_10|10000.00|570000.00|cop[tikv]|table:t2|keep order:false, stats:pseudo;└─TableReader_9(Probe)|10000.00|48834.67|root||data:TableFullScan_8;├─TableReader_11(Build)|10000.00|48834.67|root||data:TableFullScan_10
+set tidb_cost_model_version=2
+explain format='verbose' select * from t full outer join t2 on t.b=t2.b
+=> RS   └─TableFullScan_8|10000.00|4594098.94|cop[tikv]|table:t|keep order:false, stats:pseudo;HashJoin_6|12500.00|2158963.53|root||full outer join, left side:TableReader_9, equal:[eq(test.t.b, test.t2.b)];│ └─TableFullScan_10|10000.00|4594098.94|cop[tikv]|table:t2|keep order:false, stats:pseudo;└─TableReader_9(Probe)|10000.00|396033.26|root||data:TableFullScan_8;├─TableReader_11(Build)|10000.00|396033.26|root||data:TableFullScan_10
+explain format='cost_trace' select * from t full outer join t2 on t.b=t2.b
+=> RS   └─TableFullScan_8|10000.00|4594098.94|((scan(10000*logrowsize(50)*tikv_scan_factor(40.7))) + (scan(10000*logrowsize(50)*tikv_scan_factor(40.7))))*1.00|cop[tikv]|table:t|keep order:false, stats:pseudo;HashJoin_6|12500.00|2158963.53|((cpu(10*3*tidb_cpu_factor(49.9))) + ((((((scan(10000*logrowsize(50)*tikv_scan_factor(40.7))) + (scan(10000*logrowsize(50)*tikv_scan_factor(40.7))))*1.00) + (net(10000*rowsize(34)*tidb_kv_net_factor(3.96))))/15.00)*1.00) + ((((((scan(10000*logrowsize(50)*tikv_scan_factor(40.7))) + (scan(10000*logrowsize(50)*tikv_scan_factor(40.7))))*1.00) + (net(10000*rowsize(34)*tidb_kv_net_factor(3.96))))/15.00)*1.00) + ((hashkey(10000*1*tidb_cpu_factor(49.9))) + (hashmem(10000*34*tidb_mem_factor(0.2))) + (hashbuild(10000*tidb_cpu_factor(49.9)))) + (cpu(10000*filters(0)*tidb_cpu_factor(49.9))) + (((cpu(10000*filters(0)*tidb_cpu_factor(49.9))) + ((hashkey(10000*1*tidb_cpu_factor(49.9))) + (hashprobe(10000*tidb_cpu_factor(49.9)))) + (scanBuildUnmatched(10000*tidb_cpu_factor(49.9))))/5.00))*1.00|root||full outer join, left side:TableReader_9, equal:[eq(test.t.b, test.t2.b)];│ └─TableFullScan_10|10000.00|4594098.94|((scan(10000*logrowsize(50)*tikv_scan_factor(40.7))) + (scan(10000*logrowsize(50)*tikv_scan_factor(40.7))))*1.00|cop[tikv]|table:t2|keep order:false, stats:pseudo;└─TableReader_9(Probe)|10000.00|396033.26|(((((scan(10000*logrowsize(50)*tikv_scan_factor(40.7))) + (scan(10000*logrowsize(50)*tikv_scan_factor(40.7))))*1.00) + (net(10000*rowsize(34)*tidb_kv_net_factor(3.96))))/15.00)*1.00|root||data:TableFullScan_8;├─TableReader_11(Build)|10000.00|396033.26|(((((scan(10000*logrowsize(50)*tikv_scan_factor(40.7))) + (scan(10000*logrowsize(50)*tikv_scan_factor(40.7))))*1.00) + (net(10000*rowsize(34)*tidb_kv_net_factor(3.96))))/15.00)*1.00|root||data:TableFullScan_10
+## index_merge_costs
+create table a(id int primary key, a int, b int, key(a), key(b))
+explain format='verbose' select /*+ use_index_merge(a) */ * from a where a=1 or b=1 limit 1
+=> RS IndexMerge_16|1.00|49.35|root||type: union, limit embedded(offset:0, count:1);│ └─IndexRangeScan_11|0.50|101.80|cop[tikv]|table:a, index:a(a)|range:[1,1], keep order:false, stats:pseudo;│ └─IndexRangeScan_12|0.50|101.80|cop[tikv]|table:a, index:b(b)|range:[1,1], keep order:false, stats:pseudo;└─TableRowIDScan_13(Probe)|1.00|227.31|cop[tikv]|table:a|keep order:false, stats:pseudo;├─Limit_14(Build)|0.50|101.80|cop[tikv]||offset:0, count:1;├─Limit_15(Build)|0.50|101.80|cop[tikv]||offset:0, count:1
+## failed_statements_and_their_warnings
+create table t(a bigint unsigned, d varchar(10))
+insert into t values (1,'a'),(18446744073709551615,'b')
+select a+1 from t
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(test.t.a + 1)'
+show warnings
+=> RS 
+select * from t where d regexp '('
+=> ERR 1105 Got error 'error parsing regexp: missing closing ): `(`' from regexp
+show warnings
+=> RS 
+analyze table t
+select * from t where d regexp '('
+=> ERR 1105 Got error 'error parsing regexp: missing closing ): `(`' from regexp
+show warnings
+=> RS Warning|1105|Error when using TopN-assisted estimation: [expression:1139]Got error 'error parsing regexp: missing closing ): `(`' from regexp
+select * from t where a+1 > 3
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(Column#0 + 1)'
+show warnings
+=> RS 
+select /*+ read_from_storage(tikv[t]) */ sum(a+1) from t
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(Column#0 + 1)'
+show warnings
+=> RS 
+select nosuch from t
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+show warnings
+=> RS Error|1054|Unknown column 'nosuch' in 'field list'
+insert into t values ('x','y')
+=> ERR 1366 Incorrect bigint value: 'x' for column 'a' at row 1
+show warnings
+=> RS Error|1366|Incorrect bigint value: 'x' for column 'a' at row 1
+select 18446744073709551615+1
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(18446744073709551615 + 1)'
+show warnings
+=> RS 
+select period_add(99999999,1)
+=> ERR 1210 Incorrect arguments to period_add
+show warnings
+=> RS 
+select json_objectagg(null,1) from t
+=> ERR 3158 JSON documents may not contain NULL member names.
+show warnings
+=> RS 
+select json_extract('[1','$')
+=> ERR 3140 Invalid JSON text: The document root must not be followed by other values.
+show warnings
+=> RS 
+select get_lock(null,1)
+=> ERR 3057 Incorrect user-level lock name 'NULL'.
+show warnings
+=> RS 
+select ntile(0) over () from t
+=> ERR 1210 Incorrect arguments to ntile
+show warnings
+=> RS Error|1210|Incorrect arguments to ntile
+create table t2(a bigint, j json)
+insert into t2 values (1,'{}')
+insert into t2 select a+1,null from t
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(test.t.a + 1)'
+show warnings
+=> RS Error|1690|BIGINT UNSIGNED value is out of range in '(test.t.a + 1)'
+insert into t2 values (period_add(99999999,1),null)
+=> ERR 1210 Incorrect arguments to period_add
+show warnings
+=> RS Error|1210|Incorrect arguments to period_add
+insert into t2 values (18446744073709551615+1,null)
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(18446744073709551615 + 1)'
+show warnings
+=> RS Error|1690|BIGINT UNSIGNED value is out of range in '(18446744073709551615 + 1)'
+update t2 set a=9223372036854775807+a
+=> ERR 1690 BIGINT value is out of range in '(9223372036854775807 + test.t2.a)'
+show warnings
+=> RS Error|1690|BIGINT value is out of range in '(9223372036854775807 + test.t2.a)'
+update t2 set j='[1'
+=> ERR 3140 Invalid JSON text: The document root must not be followed by other values.
+show warnings
+=> RS Error|3140|Invalid JSON text: The document root must not be followed by other values.
+delete from t2 where 9223372036854775807+a > 3
+=> ERR 1690 BIGINT value is out of range in '(9223372036854775807 + Column#0)'
+show warnings
+=> RS Error|1690|BIGINT value is out of range in '(9223372036854775807 + Column#0)'
+select 9223372036854775807+a from t2 where a=1
+=> ERR 1690 BIGINT value is out of range in '(9223372036854775807 + test.t2.a)'
+show warnings
+=> RS 
+select (select a from t)
+=> ERR 1242 Subquery returns more than 1 row
+show warnings
+=> RS Error|1242|Subquery returns more than 1 row
+select * from t where a = (select a from t)
+=> ERR 1242 Subquery returns more than 1 row
+show warnings
+=> RS Error|1242|Subquery returns more than 1 row
+select 1/0, cast('x' as signed)
+=> RS NULL|0
+show warnings
+=> RS Warning|1292|Truncated incorrect INTEGER value: 'x';Warning|1365|Division by 0
+select str_to_date('x','%Y') , a+1 from t
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(test.t.a + 1)'
+show warnings
+=> RS Warning|1292|Incorrect datetime value: '0000-00-00 00:00:00'
+select sleep(null)
+=> ERR 1210 Incorrect arguments to sleep
+show warnings
+=> RS 
+set @x=18446744073709551615+1
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(18446744073709551615 + 1)'
+show warnings
+=> RS Error|1690|BIGINT UNSIGNED value is out of range in '(18446744073709551615 + 1)'
+prepare s from 'select a+? from t'
+set @y=1
+execute s using @y
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(test.t.a + 1)'
+show warnings
+=> RS 
+select a+1 from t limit 0
+=> RS 
+show warnings
+=> RS 
+select * from t where a+1 > 3 union all select * from t
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(Column#0 + 1)'
+show warnings
+=> RS 
+select a, sum(a+1) from t group by a
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(test.t.a + 1)'
+show warnings
+=> RS 
+select json_arrayagg(a+1) from t
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(test.t.a + 1)'
+show warnings
+=> RS 
+select 'a' regexp '('
+=> ERR 1139 Got error 'error parsing regexp: missing closing ): `(`' from regexp
+show warnings
+=> RS 
+select a from t order by a+1
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(test.t.a + 1)'
+show warnings
+=> RS 
+select uuid_to_bin('x')
+=> ERR 1411 Incorrect string value: 'x' for function uuid_to_bin
+show warnings
+=> RS 
+do 18446744073709551615+1
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(18446744073709551615 + 1)'
+show warnings
+=> RS Error|1690|BIGINT UNSIGNED value is out of range in '(18446744073709551615 + 1)'
+## sixty_three_conditions_on_an_analyzed_table
+create table t (a int, b int)
+insert into t values (1,1),(2,2),(300,3)
+analyze table t
+select * from t where a<100 and a<101 and a<102 and a<103 and a<104 and a<105 and a<106 and a<107 and a<108 and a<109 and a<110 and a<111 and a<112 and a<113 and a<114 and a<115 and a<116 and a<117 and a<118 and a<119 and a<120 and a<121 and a<122 and a<123 and a<124 and a<125 and a<126 and a<127 and a<128 and a<129 and a<130 and a<131 and a<132 and a<133 and a<134 and a<135 and a<136 and a<137 and a<138 and a<139 and a<140 and a<141 and a<142 and a<143 and a<144 and a<145 and a<146 and a<147 and a<148 and a<149 and a<150 and a<151 and a<152 and a<153 and a<154 and a<155 and a<156 and a<157 and a<158 and a<159 and a<160 and a<161
+=> RS 1|1;2|2
+select * from t where a<100 and a<101 and a<102 and a<103 and a<104 and a<105 and a<106 and a<107 and a<108 and a<109 and a<110 and a<111 and a<112 and a<113 and a<114 and a<115 and a<116 and a<117 and a<118 and a<119 and a<120 and a<121 and a<122 and a<123 and a<124 and a<125 and a<126 and a<127 and a<128 and a<129 and a<130 and a<131 and a<132 and a<133 and a<134 and a<135 and a<136 and a<137 and a<138 and a<139 and a<140 and a<141 and a<142 and a<143 and a<144 and a<145 and a<146 and a<147 and a<148 and a<149 and a<150 and a<151 and a<152 and a<153 and a<154 and a<155 and a<156 and a<157 and a<158 and a<159 and a<160 and a<161 and a<162
+=> RS 1|1;2|2
+select * from t where a<100 and a<101 and a<102 and a<103 and a<104 and a<105 and a<106 and a<107 and a<108 and a<109 and a<110 and a<111 and a<112 and a<113 and a<114 and a<115 and a<116 and a<117 and a<118 and a<119 and a<120 and a<121 and a<122 and a<123 and a<124 and a<125 and a<126 and a<127 and a<128 and a<129 and a<130 and a<131 and a<132 and a<133 and a<134 and a<135 and a<136 and a<137 and a<138 and a<139 and a<140 and a<141 and a<142 and a<143 and a<144 and a<145 and a<146 and a<147 and a<148 and a<149 and a<150 and a<151 and a<152 and a<153 and a<154 and a<155 and a<156 and a<157 and a<158 and a<159 and a<160 and a<161 and a<162 and a<163
+=> RS 1|1;2|2
+## nextval_keeps_a_real_start_timestamp
+create sequence s
+create table t(id int primary key, a int)
+insert into t values (1,1)
+select a from t where id=1
+=> RS 1
+select json_extract(@@tidb_last_query_info,'$.start_ts')=18446744073709551615
+=> RS 1
+select a+1 from t where id=1
+=> RS 2
+select json_extract(@@tidb_last_query_info,'$.start_ts')=18446744073709551615
+=> RS 1
+select nextval(s), a from t where id=1
+=> RS 1|1
+select json_extract(@@tidb_last_query_info,'$.start_ts')=18446744073709551615
+=> RS 0
+select a+setval(s,10) from t where id=1
+=> RS 11
+select json_extract(@@tidb_last_query_info,'$.start_ts')=18446744073709551615
+=> RS 0
+select lastval(s), a from t where id=1
+=> RS 1|1
+select json_extract(@@tidb_last_query_info,'$.start_ts')=18446744073709551615
+=> RS 1
+## bindings_and_point_plans
+create table t (a int primary key, b int, c int, key ib(b), unique key uc(c))
+insert into t values (1,1,1),(2,2,2),(3,3,3)
+create binding for select * from t where a=1 using select /*+ use_index(t, ib) */ * from t where a=1
+create binding for select * from t where b=1 using select /*+ ignore_index(t, ib) */ * from t where b=1
+create binding for update t set b=1 where a=1 using update /*+ use_index(t, ib) */ t set b=1 where a=1
+create binding for delete from t where a=1 using delete /*+ use_index(t, ib) */ from t where a=1
+create binding for select * from t where a in (1,2) using select /*+ use_index(t, ib) */ * from t where a in (1,2)
+select * from t where a=1
+=> RS 1|1|1
+select @@last_plan_from_binding
+=> RS 0
+select /*+ use_index(t, ib) */ * from t where a=1
+=> RS 1|1|1
+show warnings
+=> RS Warning|1105|The system ignores the hints in the current query and uses the hints specified in the bindSQL: SELECT /*+ use_index(`t` `ib`)*/ * FROM `test`.`t` WHERE `a` = 1
+select @@last_plan_from_binding
+=> RS 0
+select * from t where b=1
+=> RS 1|1|1
+select @@last_plan_from_binding
+=> RS 1
+select /*+ use_index(t, ib) */ * from t where b=1
+=> RS 1|1|1
+show warnings
+=> RS Warning|1105|The system ignores the hints in the current query and uses the hints specified in the bindSQL: SELECT /*+ ignore_index(`t` `ib`)*/ * FROM `test`.`t` WHERE `b` = 1
+update t set b=1 where a=1
+select @@last_plan_from_binding
+=> RS 0
+update t set b=1 where a=9
+select @@last_plan_from_binding
+=> RS 0
+delete from t where a=9
+select @@last_plan_from_binding
+=> RS 0
+select * from t where a in (1,2)
+=> RS 1|1|1;2|2|2
+select @@last_plan_from_binding
+=> RS 0
+begin
+select * from t where a=1
+=> RS 1|1|1
+select @@last_plan_from_binding
+=> RS 0
+commit
+set tidb_isolation_read_engines='tidb'
+select @@last_plan_from_binding
+=> RS 0
+set tidb_isolation_read_engines='tikv,tiflash,tidb'
+explain format='brief' select * from t where a=1
+=> RS IndexLookUp|1.00|root||;│ └─IndexFullScan|10000.00|cop[tikv]|table:t, index:ib(b)|keep order:false, stats:pseudo;└─TableRowIDScan(Probe)|1.00|cop[tikv]|table:t|keep order:false, stats:pseudo;├─Selection(Build)|1.00|cop[tikv]||eq(test.t.a, 1)
+show warnings
+=> RS 
+select @@last_plan_from_binding
+=> RS 0
+explain format='verbose' select * from t where a=1
+=> RS IndexLookUp_8|1.00|170871.92|root||;│ └─IndexFullScan_5|10000.00|2035000.00|cop[tikv]|table:t, index:ib(b)|keep order:false, stats:pseudo;└─TableRowIDScan_6(Probe)|1.00|227.31|cop[tikv]|table:t|keep order:false, stats:pseudo;├─Selection_7(Build)|1.00|2534000.00|cop[tikv]||eq(test.t.a, 1)
+show warnings
+=> RS Note|1105|Using the bindSQL: SELECT /*+ use_index(`t` `ib`)*/ * FROM `test`.`t` WHERE `a` = 1
+explain format='verbose' select * from t where b=1
+=> RS   └─TableFullScan_5|10000.00|4546159.48|cop[tikv]|table:t|keep order:false, stats:pseudo;TableReader_7|10.00|336470.69|root||data:Selection_6;└─Selection_6|10.00|5045159.48|cop[tikv]||eq(test.t.b, 1)
+show warnings
+=> RS Note|1105|Using the bindSQL: SELECT /*+ ignore_index(`t` `ib`)*/ * FROM `test`.`t` WHERE `b` = 1;Note|1105|[t] remain after pruning paths for t given Prop{SortItems: [], TaskTp: rootTask}
+select @@last_plan_from_binding
+=> RS 0
+explain format='verbose' select /*+ use_index(t, ib) */ * from t where b=1
+=> RS   └─TableFullScan_5|10000.00|4546159.48|cop[tikv]|table:t|keep order:false, stats:pseudo;TableReader_7|10.00|336470.69|root||data:Selection_6;└─Selection_6|10.00|5045159.48|cop[tikv]||eq(test.t.b, 1)
+show warnings
+=> RS Note|1105|Using the bindSQL: SELECT /*+ ignore_index(`t` `ib`)*/ * FROM `test`.`t` WHERE `b` = 1;Note|1105|[t] remain after pruning paths for t given Prop{SortItems: [], TaskTp: rootTask};Warning|1105|The system ignores the hints in the current query and uses the hints specified in the bindSQL: SELECT /*+ ignore_index(`t` `ib`)*/ * FROM `test`.`t` WHERE `b` = 1
+explain format='brief' select /*+ use_index(t, ib) */ * from t where b=1
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;TableReader|10.00|root||data:Selection;└─Selection|10.00|cop[tikv]||eq(test.t.b, 1)
+show warnings
+=> RS Warning|1105|The system ignores the hints in the current query and uses the hints specified in the bindSQL: SELECT /*+ ignore_index(`t` `ib`)*/ * FROM `test`.`t` WHERE `b` = 1
+explain format='plan_cache' select * from t where b=1
+=> RS   └─TableFullScan_5|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;TableReader_7|10.00|root||data:Selection_6;└─Selection_6|10.00|cop[tikv]||eq(test.t.b, 1)
+show warnings
+=> RS 
+explain format='plan_cache' select /*+ use_index(t, ib) */ * from t where b=1
+=> RS   └─TableFullScan_5|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;TableReader_7|10.00|root||data:Selection_6;└─Selection_6|10.00|cop[tikv]||eq(test.t.b, 1)
+show warnings
+=> RS Warning|1105|The system ignores the hints in the current query and uses the hints specified in the bindSQL: SELECT /*+ ignore_index(`t` `ib`)*/ * FROM `test`.`t` WHERE `b` = 1
+explain format='verbose' update t set b=1 where a=1
+=> RS   │ └─IndexFullScan_6|10000.00|2035000.00|cop[tikv]|table:t, index:ib(b)|keep order:false, stats:pseudo;  └─TableRowIDScan_7(Probe)|1.00|227.31|cop[tikv]|table:t|keep order:false, stats:pseudo;  ├─Selection_8(Build)|1.00|2534000.00|cop[tikv]||eq(test.t.a, 1);Update_4|N/A|N/A|root||N/A;└─IndexLookUp_9|1.00|170871.92|root||
+=> NEXTGEN RS     │ └─IndexFullScan_8|10000.00|2035000.00|cop[tikv]|table:t, index:ib(b)|keep order:false, stats:pseudo;    └─TableRowIDScan_9(Probe)|1.00|227.31|cop[tikv]|table:t|keep order:false, stats:pseudo;    ├─Selection_10(Build)|1.00|2534000.00|cop[tikv]||eq(test.t.a, 1);  └─IndexLookUp_11|1.00|170871.92|root||;Update_5|N/A|N/A|root||N/A;└─SelectLock_7|1.00|170871.92|root||for update 0
+show warnings
+=> RS Note|1105|Using the bindSQL: UPDATE /*+ use_index(`t` `ib`)*/ `test`.`t` SET `b`=1 WHERE `a` = 1
+explain format='verbose' delete from t where a=1
+=> RS   │ └─IndexFullScan_6|10000.00|2035000.00|cop[tikv]|table:t, index:ib(b)|keep order:false, stats:pseudo;  └─TableRowIDScan_7(Probe)|1.00|227.31|cop[tikv]|table:t|keep order:false, stats:pseudo;  ├─Selection_8(Build)|1.00|2534000.00|cop[tikv]||eq(test.t.a, 1);Delete_3|N/A|N/A|root||N/A;└─IndexLookUp_9|1.00|170871.92|root||
+=> NEXTGEN RS     │ └─IndexFullScan_8|10000.00|2035000.00|cop[tikv]|table:t, index:ib(b)|keep order:false, stats:pseudo;    └─TableRowIDScan_9(Probe)|1.00|227.31|cop[tikv]|table:t|keep order:false, stats:pseudo;    ├─Selection_10(Build)|1.00|2534000.00|cop[tikv]||eq(test.t.a, 1);  └─IndexLookUp_11|1.00|170871.92|root||;Delete_4|N/A|N/A|root||N/A;└─SelectLock_7|1.00|170871.92|root||for update 0
+show warnings
+=> RS Note|1105|Using the bindSQL: DELETE /*+ use_index(`t` `ib`)*/ FROM `test`.`t` WHERE `a` = 1
+show warnings
+=> RS Note|1105|Using the bindSQL: DELETE /*+ use_index(`t` `ib`)*/ FROM `test`.`t` WHERE `a` = 1
+prepare p from 'select * from t where a=?'
+set @x=1
+execute p using @x
+=> RS 1|1|1
+select @@last_plan_from_binding, @@last_plan_from_cache
+=> RS 0|0
+execute p using @x
+=> RS 1|1|1
+select @@last_plan_from_binding, @@last_plan_from_cache
+=> RS 1|1
+execute p using @x
+=> RS 1|1|1
+select @@last_plan_from_binding, @@last_plan_from_cache
+=> RS 1|1
+prepare q from 'select * from t where b=?'
+execute q using @x
+=> RS 1|1|1
+select @@last_plan_from_binding, @@last_plan_from_cache
+=> RS 1|0
+execute q using @x
+=> RS 1|1|1
+select @@last_plan_from_binding, @@last_plan_from_cache
+=> RS 1|1
+prepare u from 'update t set b=1 where a=?'
+execute u using @x
+select @@last_plan_from_binding, @@last_plan_from_cache
+=> RS 0|0
+execute u using @x
+select @@last_plan_from_binding, @@last_plan_from_cache
+=> RS 1|1
+set tidb_enable_prepared_plan_cache=0
+prepare p2 from 'select * from t where a=?'
+execute p2 using @x
+=> RS 1|1|1
+select @@last_plan_from_binding, @@last_plan_from_cache
+=> RS 0|0
+set tidb_enable_prepared_plan_cache=1
+set tidb_enable_non_prepared_plan_cache=1
+select * from t where b=2
+=> RS 2|2|2
+select @@last_plan_from_binding, @@last_plan_from_cache
+=> RS 1|0
+select * from t where b=2
+=> RS 2|2|2
+select @@last_plan_from_binding, @@last_plan_from_cache
+=> RS 1|1
+select * from t where a=2
+=> RS 2|2|2
+select @@last_plan_from_binding, @@last_plan_from_cache
+=> RS 0|0
+select * from t where a=2
+=> RS 2|2|2
+select @@last_plan_from_binding, @@last_plan_from_cache
+=> RS 1|1
+## bindings_of_hinted_and_prepared_statements
+create table t (a int primary key, b int, c int, key ib(b), unique key uc(c))
+insert into t values (1,1,1),(2,2,2),(3,3,3)
+create binding for select * from t where a=1 using select /*+ use_index(t, ib) */ * from t where a=1
+create binding for select * from t where b=1 using select /*+ ignore_index(t, ib) */ * from t where b=1
+create binding for update t set b=1 where a=1 using update /*+ use_index(t, ib) */ t set b=1 where a=1
+create binding for select * from t where c=1 using select * from t where c=1
+set @x=1
+prepare p from 'select /*+ use_index(t, ib) */ * from t where a=?'
+execute p using @x
+=> RS 1|1|1
+show warnings
+=> RS Warning|1105|The system ignores the hints in the current query and uses the hints specified in the bindSQL: SELECT /*+ use_index(`t` `ib`)*/ * FROM `test`.`t` WHERE `a` = 1
+execute p using @x
+=> RS 1|1|1
+show warnings
+=> RS 
+execute p using @x
+=> RS 1|1|1
+select @@last_plan_from_binding, @@last_plan_from_cache
+=> RS 1|1
+prepare q from 'select /*+ use_index(t, ib) */ * from t where b=?'
+execute q using @x
+=> RS 1|1|1
+show warnings
+=> RS Warning|1105|The system ignores the hints in the current query and uses the hints specified in the bindSQL: SELECT /*+ ignore_index(`t` `ib`)*/ * FROM `test`.`t` WHERE `b` = 1
+execute q using @x
+=> RS 1|1|1
+show warnings
+=> RS 
+execute q using @x
+=> RS 1|1|1
+select @@last_plan_from_binding, @@last_plan_from_cache
+=> RS 1|1
+select /*+ use_index(t, uc) */ * from t where c=1
+=> RS 1|1|1
+show warnings
+=> RS 
+explain format='verbose' select /*+ use_index(t, uc) */ * from t where c=1
+=> RS Point_Get_1|1.00|0.00|root|table:t, index:uc(c)|
+show warnings
+=> RS Note|1105|Using the bindSQL: SELECT * FROM `test`.`t` WHERE `c` = 1;Warning|1105|The system ignores the hints in the current query and uses the hints specified in the bindSQL: SELECT * FROM `test`.`t` WHERE `c` = 1
+explain format='verbose' select * from t where c=1
+=> RS Point_Get_1|1.00|0.00|root|table:t, index:uc(c)|
+show warnings
+=> RS Note|1105|Using the bindSQL: SELECT * FROM `test`.`t` WHERE `c` = 1
+prepare r from 'select * from t where a=?'
+execute r using @x
+=> RS 1|1|1
+execute r using @x
+=> RS 1|1|1
+select @@last_plan_from_binding, @@last_plan_from_cache
+=> RS 1|1
+set @x='1x'
+execute r using @x
+=> RS 1|1|1
+select @@last_plan_from_binding, @@last_plan_from_cache
+=> RS 0|0
+set @x=1
+select * from t where a=@x
+=> RS 1|1|1
+select @@last_plan_from_binding, @@last_plan_from_cache
+=> RS 0|0
+select /*+ use_index(t, nosuch) */ * from t where b=1
+=> RS 1|1|1
+show warnings
+=> RS Warning|1105|The system ignores the hints in the current query and uses the hints specified in the bindSQL: SELECT /*+ ignore_index(`t` `ib`)*/ * FROM `test`.`t` WHERE `b` = 1
+set tidb_enable_non_prepared_plan_cache=1
+update t set b=1 where a=3
+select @@last_plan_from_binding, @@last_plan_from_cache
+=> RS 0|0
+update t set b=1 where a=3
+select @@last_plan_from_binding, @@last_plan_from_cache
+=> RS 1|1
+## row_ids_in_point_plans
+create table t(a int, b int, key ib(b))
+create table pg1(a int, b int) partition by hash(a) partitions 3
+create table pk1(a int primary key, b int) partition by hash(a) partitions 3
+create table lc(a int primary key, b int) partition by range(a) (partition p0 values less than (10), partition p1 values less than (20))
+explain select _tidb_rowid,b from t where _tidb_rowid=1
+=> RS Point_Get_1|1.00|root|table:t|handle:1
+explain select b from t where _tidb_rowid=1
+=> RS Point_Get_1|1.00|root|table:t|handle:1
+explain select _tidb_rowid from t where _tidb_rowid=1
+=> RS Point_Get_1|1.00|root|table:t|handle:1
+explain select b+1 from t where _tidb_rowid=1
+=> RS Projection_4|8000.00|root||plus(test.t.b, 1)->Column#5;└─Point_Get_5|1.00|root|table:t|handle:1
+explain select _tidb_rowid,b from t where _tidb_rowid in (1,2)
+=> RS Projection_4|8000.00|root||test.t._tidb_rowid, test.t.b;└─Batch_Point_Get_5|2.00|root|table:t|handle:[1 2], keep order:false, desc:false
+explain select _tidb_rowid,b from pg1 where _tidb_rowid=1
+=> RS   └─TableRangeScan_5|10000.00|cop[tikv]|table:pg1|range:[1,1], keep order:false, stats:pseudo;Projection_4|8000.00|root||test.pg1._tidb_rowid, test.pg1.b;└─TableReader_6|10000.00|root|partition:all|data:TableRangeScan_5
+explain select _tidb_rowid,b from pg1 partition(p1) where _tidb_rowid=1
+=> RS Projection_4|8000.00|root||test.pg1._tidb_rowid, test.pg1.b;└─Point_Get_5|1.00|root|table:pg1, partition:p1|handle:1
+explain select b from pg1 partition(p1,p2) where _tidb_rowid=1
+=> RS   └─TableRangeScan_8|10000.00|cop[tikv]|table:pg1|range:[1,1], keep order:false, stats:pseudo;TableReader_9|8000.00|root|partition:p1,p2|data:Projection_5;└─Projection_5|8000.00|cop[tikv]||test.pg1.b
+explain select b from pg1 where _tidb_rowid=1
+=> RS   └─TableRangeScan_8|10000.00|cop[tikv]|table:pg1|range:[1,1], keep order:false, stats:pseudo;TableReader_9|8000.00|root|partition:all|data:Projection_5;└─Projection_5|8000.00|cop[tikv]||test.pg1.b
+explain update pg1 set b=1 where _tidb_rowid=1
+=> RS   └─TableRangeScan_6|10000.00|cop[tikv]|table:pg1|range:[1,1], keep order:false, stats:pseudo;Update_4|N/A|root||N/A;└─TableReader_7|10000.00|root|partition:all|data:TableRangeScan_6
+=> NEXTGEN RS       └─TableRangeScan_9|10000.00|cop[tikv]|table:pg1|range:[1,1], keep order:false, stats:pseudo;    └─TableReader_10|10000.00|root|partition:all|data:TableRangeScan_9;  └─SelectLock_8|8000.00|root||for update 0;Update_5|N/A|root||N/A;└─Projection_6|8000.00|root||test.pg1.a, test.pg1.b, test.pg1._tidb_rowid
+explain update t set b=1 where _tidb_rowid=1
+=> RS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1
+=> NEXTGEN RS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1, lock
+explain delete from t where _tidb_rowid=1 and b>1
+=> RS   └─Point_Get_6|1.00|root|table:t|handle:1;Delete_3|N/A|root||N/A;└─Selection_7|2666.67|root||gt(test.t.b, 1)
+=> NEXTGEN RS   └─Point_Get_8|1.00|root|table:t|handle:1, lock;Delete_4|N/A|root||N/A;└─Selection_9|2666.67|root||gt(test.t.b, 1)
+explain select b from t where _tidb_rowid=1 and b>1
+=> RS   └─Point_Get_6|1.00|root|table:t|handle:1;Projection_4|2666.67|root||test.t.b;└─Selection_7|2666.67|root||gt(test.t.b, 1)
+explain select b from t where _tidb_rowid=1 for update
+=> RS Point_Get_1|1.00|root|table:t|handle:1
+set tidb_partition_prune_mode='static'
+explain select b from pg1 where _tidb_rowid=1
+=> RS     └─TableRangeScan_31|10000.00|cop[tikv]|table:pg1, partition:p2|range:[1,1], keep order:false, stats:pseudo;  └─Projection_28|8000.00|cop[tikv]||test.pg1.b;PartitionUnion_13|24000.00|root||;│   └─TableRangeScan_19|10000.00|cop[tikv]|table:pg1, partition:p0|range:[1,1], keep order:false, stats:pseudo;│   └─TableRangeScan_25|10000.00|cop[tikv]|table:pg1, partition:p1|range:[1,1], keep order:false, stats:pseudo;│ └─Projection_16|8000.00|cop[tikv]||test.pg1.b;│ └─Projection_22|8000.00|cop[tikv]||test.pg1.b;└─TableReader_32|8000.00|root||data:Projection_28;├─TableReader_20|8000.00|root||data:Projection_16;├─TableReader_26|8000.00|root||data:Projection_22
+explain select b from pg1 partition(p1) where _tidb_rowid=1
+=> RS Projection_6|8000.00|root||test.pg1.b;└─Point_Get_8|1.00|root|table:pg1, partition:p1|handle:1
+explain select b from pg1 partition(p1,p2) where _tidb_rowid=1
+=> RS     └─TableRangeScan_23|10000.00|cop[tikv]|table:pg1, partition:p2|range:[1,1], keep order:false, stats:pseudo;  └─Projection_20|8000.00|cop[tikv]||test.pg1.b;PartitionUnion_11|16000.00|root||;│   └─TableRangeScan_17|10000.00|cop[tikv]|table:pg1, partition:p1|range:[1,1], keep order:false, stats:pseudo;│ └─Projection_14|8000.00|cop[tikv]||test.pg1.b;└─TableReader_24|8000.00|root||data:Projection_20;├─TableReader_18|8000.00|root||data:Projection_14
+explain select b from pg1 where _tidb_rowid in (1,2)
+=> RS     └─TableRangeScan_31|10000.00|cop[tikv]|table:pg1, partition:p2|range:[1,1], [2,2], keep order:false, stats:pseudo;  └─Projection_28|8000.00|cop[tikv]||test.pg1.b;PartitionUnion_13|24000.00|root||;│   └─TableRangeScan_19|10000.00|cop[tikv]|table:pg1, partition:p0|range:[1,1], [2,2], keep order:false, stats:pseudo;│   └─TableRangeScan_25|10000.00|cop[tikv]|table:pg1, partition:p1|range:[1,1], [2,2], keep order:false, stats:pseudo;│ └─Projection_16|8000.00|cop[tikv]||test.pg1.b;│ └─Projection_22|8000.00|cop[tikv]||test.pg1.b;└─TableReader_32|8000.00|root||data:Projection_28;├─TableReader_20|8000.00|root||data:Projection_16;├─TableReader_26|8000.00|root||data:Projection_22
+explain select b from pk1 where a=1
+=> RS Point_Get_1|1.00|root|table:pk1, partition:p1|handle:1
+explain select b from pk1 where a in (1,2)
+=> RS Batch_Point_Get_1|2.00|root|table:pk1, partition:p1,p2|handle:[1 2], keep order:false, desc:false
+explain select b from lc where a in (1,12)
+=> RS Batch_Point_Get_1|2.00|root|table:lc, partition:p0,p1|handle:[1 12], keep order:false, desc:false
+explain select b from lc where a in (1,2)
+=> RS Batch_Point_Get_1|2.00|root|table:lc, partition:p0|handle:[1 2], keep order:false, desc:false
+explain select * from pk1 where a=1 and b=2
+=> RS Selection_8|1.00|root||eq(test.pk1.b, 2);└─Point_Get_7|1.00|root|table:pk1, partition:p1|handle:1
+explain delete from pg1 where _tidb_rowid=1
+=> RS     └─TableRangeScan_17|10000.00|cop[tikv]|table:pg1, partition:p2|range:[1,1], keep order:false, stats:pseudo;  │ └─TableRangeScan_13|10000.00|cop[tikv]|table:pg1, partition:p0|range:[1,1], keep order:false, stats:pseudo;  │ └─TableRangeScan_15|10000.00|cop[tikv]|table:pg1, partition:p1|range:[1,1], keep order:false, stats:pseudo;  └─TableReader_18|10000.00|root||data:TableRangeScan_17;  ├─TableReader_14|10000.00|root||data:TableRangeScan_13;  ├─TableReader_16|10000.00|root||data:TableRangeScan_15;Delete_3|N/A|root||N/A;└─PartitionUnion_11|24000.00|root||
+=> NEXTGEN RS         └─TableRangeScan_20|10000.00|cop[tikv]|table:pg1, partition:p2|range:[1,1], keep order:false, stats:pseudo;      │ └─TableRangeScan_16|10000.00|cop[tikv]|table:pg1, partition:p0|range:[1,1], keep order:false, stats:pseudo;      │ └─TableRangeScan_18|10000.00|cop[tikv]|table:pg1, partition:p1|range:[1,1], keep order:false, stats:pseudo;      └─TableReader_21|10000.00|root||data:TableRangeScan_20;      ├─TableReader_17|10000.00|root||data:TableRangeScan_16;      ├─TableReader_19|10000.00|root||data:TableRangeScan_18;    └─PartitionUnion_14|24000.00|root||;  └─SelectLock_13|24000.00|root||for update 0;Delete_4|N/A|root||N/A;└─Projection_11|24000.00|root||test.pg1.a, test.pg1.b, test.pg1._tidb_rowid
+## row_ids_read_by_point_plans
+create table pg1(a int, b int) partition by hash(a) partitions 3
+insert into pg1 values (1,1),(2,2),(3,3),(4,4),(5,5),(6,6),(1,7),(1,8)
+select _tidb_rowid,a,b from pg1 partition(p0) order by 1
+=> RS 3|3|3;6|6|6
+select _tidb_rowid,a,b from pg1 partition(p1) order by 1
+=> RS 1|1|1;4|4|4;7|1|7;8|1|8
+select _tidb_rowid,a,b from pg1 partition(p2) order by 1
+=> RS 2|2|2;5|5|5
+select a,b from pg1 partition(p1) where _tidb_rowid in (1,2,4,7,8) order by b
+=> RS 1|1;1|7;1|8;4|4
+select a,b from pg1 where _tidb_rowid in (1,2,4,7,8) order by b
+=> RS 1|1;1|7;1|8;2|2;4|4
+set tidb_partition_prune_mode='static'
+select a,b from pg1 where _tidb_rowid in (1,2,4,7,8) order by b
+=> RS 1|1;1|7;1|8;2|2;4|4
+select b from pg1 partition(p1) where _tidb_rowid=7
+=> RS 7
+select _tidb_rowid from pg1 partition(p1) where _tidb_rowid=7
+=> RS 7
+select b,_tidb_rowid,a from pg1 where _tidb_rowid=7
+=> RS 7|7|1
+select _tidb_rowid as x, b from pg1 where _tidb_rowid=7 for update
+=> RS 7|7
+## a_statement_wide_straight_join
+create table t1(a int, b int, key ka(a))
+create table t2(a int, b int, key ka(a))
+create table t3(a int, b int, key ka(a))
+insert into o values (1,1,'2024-01-01'),(2,2,'2024-01-02'),(3,3,null)
+=> ERR 1146 Table 'test.o' doesn't exist
+insert into t1 values (1,1),(2,2),(3,3),(4,4),(5,5),(6,6),(7,7),(8,8)
+insert into t2 values (1,1),(2,2)
+insert into t3 values (1,1)
+analyze table t1,t2,t3 all columns
+explain format='brief' select /*+ straight_join() */ * from t1,t2,t3 where t1.a=t2.a and t2.a=t3.a
+=> RS       └─TableFullScan|8.00|cop[tikv]|table:t1|keep order:false;    └─Selection|8.00|cop[tikv]||not(isnull(test.t1.a));  │ │ └─IndexRangeScan|1.00|cop[tikv]|table:t2, index:ka(a)|range: decided by [eq(test.t2.a, test.t3.a)], keep order:false;  │ └─TableRowIDScan(Probe)|1.00|cop[tikv]|table:t2|keep order:false;  │ ├─Selection(Build)|1.00|cop[tikv]||not(isnull(test.t2.a));  └─TableReader(Probe)|8.00|root||data:Selection;  ├─IndexLookUp(Build)|1.00|root||;IndexHashJoin|1.00|root||inner join, inner:HashJoin, outer key:test.t3.a, inner key:test.t2.a, equal cond:eq(test.t3.a, test.t2.a);│   └─TableFullScan|1.00|cop[tikv]|table:t3|keep order:false;│ └─Selection|1.00|cop[tikv]||not(isnull(test.t3.a));└─HashJoin(Probe)|2.00|root||inner join, equal:[eq(test.t1.a, test.t2.a)];├─TableReader(Build)|1.00|root||data:Selection
+explain format='brief' select /*+ straight_join() */ 1 from t1,t2,t3 where t1.a=t2.a and t2.a=t3.a union all select 1 from t1,t2,t3 where t1.a=t2.a and t2.a=t3.a
+=> RS         └─IndexFullScan|8.00|cop[tikv]|table:t1, index:ka(a)|keep order:true;      │ └─IndexFullScan|2.00|cop[tikv]|table:t2, index:ka(a)|keep order:true;      └─IndexReader(Probe)|8.00|root||index:IndexFullScan;      ├─IndexReader(Build)|2.00|root||index:IndexFullScan;    │ └─IndexFullScan|1.00|cop[tikv]|table:t3, index:ka(a)|keep order:true;    └─MergeJoin(Probe)|2.00|root||inner join, left key:test.t1.a, right key:test.t2.a;    ├─IndexReader(Build)|1.00|root||index:IndexFullScan;  └─MergeJoin|1.00|root||inner join, left key:test.t2.a, right key:test.t3.a;Union|2.00|root||;│       └─IndexFullScan|8.00|cop[tikv]|table:t1, index:ka(a)|keep order:true;│     │ └─IndexFullScan|2.00|cop[tikv]|table:t2, index:ka(a)|keep order:true;│     └─IndexReader(Probe)|8.00|root||index:IndexFullScan;│     ├─IndexReader(Build)|2.00|root||index:IndexFullScan;│   │ └─IndexFullScan|1.00|cop[tikv]|table:t3, index:ka(a)|keep order:true;│   └─MergeJoin(Probe)|2.00|root||inner join, left key:test.t1.a, right key:test.t2.a;│   ├─IndexReader(Build)|1.00|root||index:IndexFullScan;│ └─MergeJoin|1.00|root||inner join, left key:test.t2.a, right key:test.t3.a;└─Projection|1.00|root||1->Column#27;├─Projection|1.00|root||1->Column#27
+explain format='brief' with c as (select t1.a from t1,t2,t3 where t1.a=t2.a and t2.a=t3.a) select /*+ straight_join() */ * from c x, c y where x.a=y.a
+=> RS       └─IndexFullScan|8.00|cop[tikv]|table:t1, index:ka(a)|keep order:true;    │ └─IndexFullScan|2.00|cop[tikv]|table:t2, index:ka(a)|keep order:true;    └─IndexReader(Probe)|8.00|root||index:IndexFullScan;    ├─IndexReader(Build)|2.00|root||index:IndexFullScan;  │ └─IndexFullScan|1.00|cop[tikv]|table:t3, index:ka(a)|keep order:true;  └─CTEFullScan|1.00|root|CTE:c AS x|data:CTE_0;  └─MergeJoin(Probe)|2.00|root||inner join, left key:test.t1.a, right key:test.t2.a;  ├─IndexReader(Build)|1.00|root||index:IndexFullScan;CTE_0|1.00|root||Non-Recursive CTE;HashJoin|0.64|root||inner join, equal:[eq(test.t1.a, test.t1.a)];│ └─CTEFullScan|1.00|root|CTE:c AS y|data:CTE_0;└─MergeJoin(Seed Part)|1.00|root||inner join, left key:test.t2.a, right key:test.t3.a;└─Selection(Probe)|0.80|root||not(isnull(test.t1.a));├─Selection(Build)|0.80|root||not(isnull(test.t1.a))
+explain format='brief' select /*+ straight_join() */ * from t3 join (select t1.a from t1,t2,t3 where t1.a=t2.a and t2.a=t3.a) s on s.a=t3.a
+=> RS     └─TableFullScan|1.00|cop[tikv]|table:t3|keep order:false;  └─Selection|1.00|cop[tikv]||not(isnull(test.t3.a));HashJoin|1.00|root||inner join, equal:[eq(test.t3.a, test.t1.a)];│     └─IndexFullScan|8.00|cop[tikv]|table:t1, index:ka(a)|keep order:true;│   │ └─IndexFullScan|2.00|cop[tikv]|table:t2, index:ka(a)|keep order:true;│   └─IndexReader(Probe)|8.00|root||index:IndexFullScan;│   ├─IndexReader(Build)|2.00|root||index:IndexFullScan;│ │ └─IndexFullScan|1.00|cop[tikv]|table:t3, index:ka(a)|keep order:true;│ └─MergeJoin(Probe)|2.00|root||inner join, left key:test.t1.a, right key:test.t2.a;│ ├─IndexReader(Build)|1.00|root||index:IndexFullScan;└─TableReader(Probe)|1.00|root||data:Selection;├─MergeJoin(Build)|1.00|root||inner join, left key:test.t2.a, right key:test.t3.a
+explain format='brief' select * from t3 join (select /*+ straight_join() */ t1.a from t1,t2,t3 where t1.a=t2.a and t2.a=t3.a) s on s.a=t3.a
+=> RS     └─TableFullScan|1.00|cop[tikv]|table:t3|keep order:false;  └─Selection|1.00|cop[tikv]||not(isnull(test.t3.a));HashJoin|1.00|root||inner join, equal:[eq(test.t3.a, test.t1.a)];│     └─IndexFullScan|8.00|cop[tikv]|table:t1, index:ka(a)|keep order:true;│   │ └─IndexFullScan|2.00|cop[tikv]|table:t2, index:ka(a)|keep order:true;│   └─IndexReader(Probe)|8.00|root||index:IndexFullScan;│   ├─IndexReader(Build)|2.00|root||index:IndexFullScan;│ │ └─IndexFullScan|1.00|cop[tikv]|table:t3, index:ka(a)|keep order:true;│ └─MergeJoin(Probe)|2.00|root||inner join, left key:test.t1.a, right key:test.t2.a;│ ├─IndexReader(Build)|1.00|root||index:IndexFullScan;└─TableReader(Probe)|1.00|root||data:Selection;├─MergeJoin(Build)|1.00|root||inner join, left key:test.t2.a, right key:test.t3.a
+## partial_index_predicates_and_global_indexes
+create table px(a int, b int, key pa(b) where a is not null)
+explain select b from px use index(pa) where b=1 and (not (a is null))
+=> RS   └─IndexRangeScan_8|10.00|cop[tikv]|table:px, index:pa(b)|range:[1,1], keep order:false, stats:pseudo;IndexReader_9|9.99|root||index:Projection_5;└─Projection_5|9.99|cop[tikv]||test.px.b
+explain select b from px use index(pa) where b=1 and ((not (a is null) and b>0) or (a>1 and b<9))
+=> RS     └─TableRowIDScan_7|10.00|cop[tikv]|table:px|keep order:false, stats:pseudo;  └─Selection_8(Probe)|9.99|cop[tikv]||or(not(isnull(test.px.a)), gt(test.px.a, 1));  ├─IndexRangeScan_6(Build)|10.00|cop[tikv]|table:px, index:pa(b)|range:[1,1], keep order:false, stats:pseudo;Projection_4|9.99|root||test.px.b;└─IndexLookUp_9|9.99|root||
+explain select b from px use index(pa) where b=1 and (a is not null or a>3)
+=> RS     └─TableRowIDScan_7|10.00|cop[tikv]|table:px|keep order:false, stats:pseudo;  └─Selection_8(Probe)|9.99|cop[tikv]||or(not(isnull(test.px.a)), gt(test.px.a, 3));  ├─IndexRangeScan_6(Build)|10.00|cop[tikv]|table:px, index:pa(b)|range:[1,1], keep order:false, stats:pseudo;Projection_4|9.99|root||test.px.b;└─IndexLookUp_9|9.99|root||
+explain select b from px use index(pa) where b=1 and (a is null or a>3)
+=> RS     └─TableFullScan_9|10000.00|cop[tikv]|table:px|keep order:false, stats:pseudo;  └─Selection_10|3.34|cop[tikv]||eq(test.px.b, 1), or(isnull(test.px.a), gt(test.px.a, 3));TableReader_11|3.34|root||data:Projection_5;└─Projection_5|3.34|cop[tikv]||test.px.b
+create table g(a int, b int, unique key ub(b) global) partition by hash(a) partitions 3
+explain select * from g where b=1
+=> RS Point_Get_1|1.00|root|table:g, index:ub(b)|
+## prepare_reports_its_warnings
+create table e3(id int primary key, d date)
+prepare a from 'select 1/0'
+show warnings
+=> RS Warning|1365|Division by 0
+prepare a from 'select 1/0 from e3 where cast("y" as signed)=0 and ?'
+show warnings
+=> RS Warning|1365|Division by 0
+prepare a from 'select id/0 from e3'
+show warnings
+=> RS 
+prepare a from 'update e3 set id=1/0 where cast("y" as signed)=0'
+show warnings
+=> RS Warning|1365|Division by 0
+prepare a from 'insert into e3 values (1/0, null)'
+show warnings
+=> RS Warning|1365|Division by 0
+prepare a from 'select /*+ nosuch() */ 1, cast("9q" as signed) from e3'
+show warnings
+=> RS 
+create table o(id int primary key)
+prepare a from 'select o.id, 1/0, cast(? as signed)+cast("x" as signed) from o'
+show warnings
+=> RS Warning|1365|Division by 0
+## cost_formulas
+create table t(a int primary key, b int, c int, key ib(b))
+create table s(a int, b int, key ia(a))
+insert into t values (1,1,1),(2,2,2),(3,3,3),(4,4,4)
+insert into s values (1,1),(2,2),(3,3)
+analyze table t,s all columns
+explain format='true_card_cost' select * from t
+=> ERR 1105 'explain format=true_card_cost' cannot work without 'analyze', please use 'explain analyze format=true_card_cost'
+show warnings
+=> RS Error|1105|'explain format=true_card_cost' cannot work without 'analyze', please use 'explain analyze format=true_card_cost'
+explain analyze format='true_card_cost' select * from t where b>1
+show warnings
+=> RS Warning|1105|cost formula: ((((cpu(4*filters(1)*tikv_cpu_factor(49.9))) + ((scan(4*logrowsize(48)*tikv_scan_factor(40.7)))*1.00)) + (net(3*rowsize(48)*tidb_kv_net_factor(3.96))))/15.00)*1.00;Warning|1105|factor costs: {"tidb_kv_net_factor":38.016,"tikv_cpu_factor":13.306666666666667,"tikv_scan_factor":60.61545967449362};Warning|1105|factor weights: {"tidb_kv_net_factor":9.6,"tikv_cpu_factor":0.26666666666666666,"tikv_scan_factor":1.4893233335256417}
+explain analyze format='true_card_cost' select * from t use index(ib) where b=2
+show warnings
+=> RS Warning|1105|cost formula: ((((net(1*rowsize(16.25)*tidb_kv_net_factor(3.96))) + ((scan(1*logrowsize(32)*tikv_scan_factor(40.7)))*1.00))/15.00) + (((((net(1*rowsize(24.375)*tidb_kv_net_factor(3.96))) + ((scan(1*logrowsize(48)*tikv_scan_factor(40.7)))*1.00))/15.00) + ((double-read-cpu(1*tidb_cpu_factor(49.9))) + (doubleRead(tasks(0.0016)*tidb_request_factor(6e+06)))))/5.00))*1.00;Warning|1105|factor costs: {"tidb_cpu_factor":9.98,"tidb_kv_net_factor":5.577,"tidb_request_factor":1920,"tikv_scan_factor":16.597439650391347};Warning|1105|factor weights: {"tidb_cpu_factor":0.2,"tidb_kv_net_factor":1.4083333333333334,"tidb_request_factor":0.00032,"tikv_scan_factor":0.4077995000096154}
+explain analyze format='true_card_cost' select t.a,sum(s.b) from t join s on t.a=s.a group by t.a order by 1 limit 2
+show warnings
+=> RS Warning|1105|cost formula: ((((((((((((((net(3*rowsize(16.25)*tidb_kv_net_factor(3.96))) + ((scan(3*logrowsize(32)*tikv_scan_factor(40.7)))*1.00))/15.00) + (((((net(3*rowsize(24.375)*tidb_kv_net_factor(3.96))) + ((scan(3*logrowsize(48)*tikv_scan_factor(40.7)))*1.00))/15.00) + ((double-read-cpu(3*tidb_cpu_factor(49.9))) + (doubleRead(tasks(0.0048)*tidb_request_factor(6e+06)))))/5.00))*0.60)*1.00) + ((cpu(3*filters(0.02)*tidb_cpu_factor(49.9)))/5.00)) + (((((scan(4*logrowsize(48)*tikv_scan_factor(40.7)))*1.00) + (net(4*rowsize(16)*tidb_kv_net_factor(3.96))))/15.00)*1.00) + ((cpu(3*filters(0)*tidb_cpu_factor(49.9))) + (cpu(4*filters(0)*tidb_cpu_factor(49.9))) + (cpu(7*filters(0)*tidb_cpu_factor(49.9)))) + ((group(3*cols(0.01)*tidb_cpu_factor(49.9))) + (group(4*cols(0.01)*tidb_cpu_factor(49.9)))))*1.00) + ((cpu(3*filters(0.02)*tidb_cpu_factor(49.9)))/5.00)) + ((cpu(3*filters(1.01)*tidb_cpu_factor(49.9)))/5.00)) + (agg(3*aggs(2)*tidb_cpu_factor(49.9))) + (group(3*cols(0.01)*tidb_cpu_factor(49.9))))*1.00)) + ((cpu(2*filters(0.02)*tidb_cpu_factor(49.9)))/5.00);Warning|1105|factor costs: {"tidb_cpu_factor":354.1902,"tidb_kv_net_factor":26.934600000000003,"tidb_request_factor":3455.9999999999995,"tikv_scan_factor":90.49085104519804};Warning|1105|factor weights: {"tidb_cpu_factor":7.098,"tidb_kv_net_factor":6.801666666666668,"tidb_request_factor":0.0005759999999999999,"tikv_scan_factor":2.2233624335429494}
+explain analyze format='true_card_cost' select * from t where a=1
+show warnings
+=> RS 
+explain analyze format='true_card_cost' update t set c=c+1 where b=2
+show warnings
+=> RS Warning|1105|'explain format=true_card_cost' cannot support this plan
+explain format='cost_trace' select * from t where b=2
+=> RS   └─TableFullScan_5|4.00|909.23|(scan(4*logrowsize(48)*tikv_scan_factor(40.7)))*1.00|cop[tikv]|table:t|keep order:false;TableReader_7|1.00|86.59|((((cpu(4*filters(1)*tikv_cpu_factor(49.9))) + ((scan(4*logrowsize(48)*tikv_scan_factor(40.7)))*1.00)) + (net(1*rowsize(48)*tidb_kv_net_factor(3.96))))/15.00)*1.00|root||data:Selection_6;└─Selection_6|1.00|1108.83|(cpu(4*filters(1)*tikv_cpu_factor(49.9))) + ((scan(4*logrowsize(48)*tikv_scan_factor(40.7)))*1.00)|cop[tikv]||eq(test.t.b, 2)
+show warnings
+=> RS 
+explain format='cost_trace' select t.a,sum(s.b) from t join s on t.a=s.a group by t.a order by 1 limit 2
+=> RS               └─TableRowIDScan_83(Probe)|2.00|454.62|(scan(2*logrowsize(48)*tikv_scan_factor(40.7)))*1.00|cop[tikv]|table:s|keep order:false;              ├─IndexFullScan_82(Build)|2.00|407.00|(scan(2*logrowsize(32)*tikv_scan_factor(40.7)))*1.00|cop[tikv]|table:s, index:ia(a)|keep order:true;            └─IndexLookUp_84|2.00|2342.59|(((((net(2*rowsize(16.25)*tidb_kv_net_factor(3.96))) + ((scan(2*logrowsize(32)*tikv_scan_factor(40.7)))*1.00))/15.00) + (((((net(2*rowsize(24.375)*tidb_kv_net_factor(3.96))) + ((scan(2*logrowsize(48)*tikv_scan_factor(40.7)))*1.00))/15.00) + ((double-read-cpu(2*tidb_cpu_factor(49.9))) + (doubleRead(tasks(0.0032)*tidb_request_factor(6e+06)))))/5.00))*0.60)*1.00|root||;          │ └─TableFullScan_86|2.69|611.44|(scan(2.6898999999999997*logrowsize(48)*tikv_scan_factor(40.7)))*1.00|cop[tikv]|table:t|keep order:true;          └─Projection_85(Probe)|2.00|2342.98|((((((net(2*rowsize(16.25)*tidb_kv_net_factor(3.96))) + ((scan(2*logrowsize(32)*tikv_scan_factor(40.7)))*1.00))/15.00) + (((((net(2*rowsize(24.375)*tidb_kv_net_factor(3.96))) + ((scan(2*logrowsize(48)*tikv_scan_factor(40.7)))*1.00))/15.00) + ((double-read-cpu(2*tidb_cpu_factor(49.9))) + (doubleRead(tasks(0.0032)*tidb_request_factor(6e+06)))))/5.00))*0.60)*1.00) + ((cpu(2*filters(0.02)*tidb_cpu_factor(49.9)))/5.00)|root||test.s.a, test.s.b;          ├─TableReader_87(Build)|2.69|52.12|((((scan(2.6898999999999997*logrowsize(48)*tikv_scan_factor(40.7)))*1.00) + (net(2.6898999999999997*rowsize(16)*tidb_kv_net_factor(3.96))))/15.00)*1.00|root||data:TableFullScan_86;        └─MergeJoin_75|2.00|2397.45|((((((((net(2*rowsize(16.25)*tidb_kv_net_factor(3.96))) + ((scan(2*logrowsize(32)*tikv_scan_factor(40.7)))*1.00))/15.00) + (((((net(2*rowsize(24.375)*tidb_kv_net_factor(3.96))) + ((scan(2*logrowsize(48)*tikv_scan_factor(40.7)))*1.00))/15.00) + ((double-read-cpu(2*tidb_cpu_factor(49.9))) + (doubleRead(tasks(0.0032)*tidb_request_factor(6e+06)))))/5.00))*0.60)*1.00) + ((cpu(2*filters(0.02)*tidb_cpu_factor(49.9)))/5.00)) + (((((scan(2.6898999999999997*logrowsize(48)*tikv_scan_factor(40.7)))*1.00) + (net(2.6898999999999997*rowsize(16)*tidb_kv_net_factor(3.96))))/15.00)*1.00) + ((cpu(2*filters(0)*tidb_cpu_factor(49.9))) + (cpu(2.6898999999999997*filters(0)*tidb_cpu_factor(49.9))) + (cpu(4.6899*filters(0)*tidb_cpu_factor(49.9)))) + ((group(2*cols(0.01)*tidb_cpu_factor(49.9))) + (group(2.6898999999999997*cols(0.01)*tidb_cpu_factor(49.9)))))*1.00|root||inner join, left key:test.s.a, right key:test.t.a;      └─Projection_74|2.00|2397.85|(((((((((net(2*rowsize(16.25)*tidb_kv_net_factor(3.96))) + ((scan(2*logrowsize(32)*tikv_scan_factor(40.7)))*1.00))/15.00) + (((((net(2*rowsize(24.375)*tidb_kv_net_factor(3.96))) + ((scan(2*logrowsize(48)*tikv_scan_factor(40.7)))*1.00))/15.00) + ((double-read-cpu(2*tidb_cpu_factor(49.9))) + (doubleRead(tasks(0.0032)*tidb_request_factor(6e+06)))))/5.00))*0.60)*1.00) + ((cpu(2*filters(0.02)*tidb_cpu_factor(49.9)))/5.00)) + (((((scan(2.6898999999999997*logrowsize(48)*tikv_scan_factor(40.7)))*1.00) + (net(2.6898999999999997*rowsize(16)*tidb_kv_net_factor(3.96))))/15.00)*1.00) + ((cpu(2*filters(0)*tidb_cpu_factor(49.9))) + (cpu(2.6898999999999997*filters(0)*tidb_cpu_factor(49.9))) + (cpu(4.6899*filters(0)*tidb_cpu_factor(49.9)))) + ((group(2*cols(0.01)*tidb_cpu_factor(49.9))) + (group(2.6898999999999997*cols(0.01)*tidb_cpu_factor(49.9)))))*1.00) + ((cpu(2*filters(0.02)*tidb_cpu_factor(49.9)))/5.00)|root||test.t.a, test.s.b;    └─Projection_88|2.00|2418.01|((((((((((net(2*rowsize(16.25)*tidb_kv_net_factor(3.96))) + ((scan(2*logrowsize(32)*tikv_scan_factor(40.7)))*1.00))/15.00) + (((((net(2*rowsize(24.375)*tidb_kv_net_factor(3.96))) + ((scan(2*logrowsize(48)*tikv_scan_factor(40.7)))*1.00))/15.00) + ((double-read-cpu(2*tidb_cpu_factor(49.9))) + (doubleRead(tasks(0.0032)*tidb_request_factor(6e+06)))))/5.00))*0.60)*1.00) + ((cpu(2*filters(0.02)*tidb_cpu_factor(49.9)))/5.00)) + (((((scan(2.6898999999999997*logrowsize(48)*tikv_scan_factor(40.7)))*1.00) + (net(2.6898999999999997*rowsize(16)*tidb_kv_net_factor(3.96))))/15.00)*1.00) + ((cpu(2*filters(0)*tidb_cpu_factor(49.9))) + (cpu(2.6898999999999997*filters(0)*tidb_cpu_factor(49.9))) + (cpu(4.6899*filters(0)*tidb_cpu_factor(49.9)))) + ((group(2*cols(0.01)*tidb_cpu_factor(49.9))) + (group(2.6898999999999997*cols(0.01)*tidb_cpu_factor(49.9)))))*1.00) + ((cpu(2*filters(0.02)*tidb_cpu_factor(49.9)))/5.00)) + ((cpu(2*filters(1.01)*tidb_cpu_factor(49.9)))/5.00)|root||cast(test.s.b, decimal(10,0) BINARY)->Column#17, test.t.a->Column#18;  └─StreamAgg_73|2.00|2598.45|(((((((((((net(2*rowsize(16.25)*tidb_kv_net_factor(3.96))) + ((scan(2*logrowsize(32)*tikv_scan_factor(40.7)))*1.00))/15.00) + (((((net(2*rowsize(24.375)*tidb_kv_net_factor(3.96))) + ((scan(2*logrowsize(48)*tikv_scan_factor(40.7)))*1.00))/15.00) + ((double-read-cpu(2*tidb_cpu_factor(49.9))) + (doubleRead(tasks(0.0032)*tidb_request_factor(6e+06)))))/5.00))*0.60)*1.00) + ((cpu(2*filters(0.02)*tidb_cpu_factor(49.9)))/5.00)) + (((((scan(2.6898999999999997*logrowsize(48)*tikv_scan_factor(40.7)))*1.00) + (net(2.6898999999999997*rowsize(16)*tidb_kv_net_factor(3.96))))/15.00)*1.00) + ((cpu(2*filters(0)*tidb_cpu_factor(49.9))) + (cpu(2.6898999999999997*filters(0)*tidb_cpu_factor(49.9))) + (cpu(4.6899*filters(0)*tidb_cpu_factor(49.9)))) + ((group(2*cols(0.01)*tidb_cpu_factor(49.9))) + (group(2.6898999999999997*cols(0.01)*tidb_cpu_factor(49.9)))))*1.00) + ((cpu(2*filters(0.02)*tidb_cpu_factor(49.9)))/5.00)) + (agg(2*aggs(2)*tidb_cpu_factor(49.9))) + (group(2*cols(0.01)*tidb_cpu_factor(49.9))))*1.00|root||group by:Column#18, funcs:sum(Column#17)->Column#9, funcs:firstrow(Column#18)->test.t.a;Projection_13|2.00|2598.85|(((((((((((((net(2*rowsize(16.25)*tidb_kv_net_factor(3.96))) + ((scan(2*logrowsize(32)*tikv_scan_factor(40.7)))*1.00))/15.00) + (((((net(2*rowsize(24.375)*tidb_kv_net_factor(3.96))) + ((scan(2*logrowsize(48)*tikv_scan_factor(40.7)))*1.00))/15.00) + ((double-read-cpu(2*tidb_cpu_factor(49.9))) + (doubleRead(tasks(0.0032)*tidb_request_factor(6e+06)))))/5.00))*0.60)*1.00) + ((cpu(2*filters(0.02)*tidb_cpu_factor(49.9)))/5.00)) + (((((scan(2.6898999999999997*logrowsize(48)*tikv_scan_factor(40.7)))*1.00) + (net(2.6898999999999997*rowsize(16)*tidb_kv_net_factor(3.96))))/15.00)*1.00) + ((cpu(2*filters(0)*tidb_cpu_factor(49.9))) + (cpu(2.6898999999999997*filters(0)*tidb_cpu_factor(49.9))) + (cpu(4.6899*filters(0)*tidb_cpu_factor(49.9)))) + ((group(2*cols(0.01)*tidb_cpu_factor(49.9))) + (group(2.6898999999999997*cols(0.01)*tidb_cpu_factor(49.9)))))*1.00) + ((cpu(2*filters(0.02)*tidb_cpu_factor(49.9)))/5.00)) + (agg(2*aggs(2)*tidb_cpu_factor(49.9))) + (group(2*cols(0.01)*tidb_cpu_factor(49.9))))*1.00)) + ((cpu(2*filters(0.02)*tidb_cpu_factor(49.9)))/5.00)|root||test.t.a, Column#9;└─Limit_20|2.00|2598.45|((((((((((((net(2*rowsize(16.25)*tidb_kv_net_factor(3.96))) + ((scan(2*logrowsize(32)*tikv_scan_factor(40.7)))*1.00))/15.00) + (((((net(2*rowsize(24.375)*tidb_kv_net_factor(3.96))) + ((scan(2*logrowsize(48)*tikv_scan_factor(40.7)))*1.00))/15.00) + ((double-read-cpu(2*tidb_cpu_factor(49.9))) + (doubleRead(tasks(0.0032)*tidb_request_factor(6e+06)))))/5.00))*0.60)*1.00) + ((cpu(2*filters(0.02)*tidb_cpu_factor(49.9)))/5.00)) + (((((scan(2.6898999999999997*logrowsize(48)*tikv_scan_factor(40.7)))*1.00) + (net(2.6898999999999997*rowsize(16)*tidb_kv_net_factor(3.96))))/15.00)*1.00) + ((cpu(2*filters(0)*tidb_cpu_factor(49.9))) + (cpu(2.6898999999999997*filters(0)*tidb_cpu_factor(49.9))) + (cpu(4.6899*filters(0)*tidb_cpu_factor(49.9)))) + ((group(2*cols(0.01)*tidb_cpu_factor(49.9))) + (group(2.6898999999999997*cols(0.01)*tidb_cpu_factor(49.9)))))*1.00) + ((cpu(2*filters(0.02)*tidb_cpu_factor(49.9)))/5.00)) + (agg(2*aggs(2)*tidb_cpu_factor(49.9))) + (group(2*cols(0.01)*tidb_cpu_factor(49.9))))*1.00)|root||offset:0, count:2
+show warnings
+=> RS 
+explain format='cost_trace' select * from t where a=1
+=> RS Point_Get_1|1.00|0.00|N/A|root|table:t|handle:1
+explain analyze format='cost_trace' select * from t where b=2
+set tidb_cost_model_version=1
+explain analyze format='true_card_cost' select * from t where b>1
+show warnings
+=> RS 
+explain format='cost_trace' select * from t where b=2
+=> RS   └─TableFullScan_5|4.00|144.00|N/A|cop[tikv]|table:t|keep order:false;TableReader_7|1.00|13.36|N/A|root||data:Selection_6;└─Selection_6|1.00|156.00|N/A|cop[tikv]||eq(test.t.b, 2)
+show warnings
+=> RS 
+## parameters_that_decide_a_condition_are_not_cached
+create table pn_a (k varchar(32) not null default ' ', i int)
+create table pn_b (k varchar(32) not null default ' ', s varchar(1) not null default ' ')
+insert into pn_a values ('a', 1)
+set @a = 2, @b = 1
+prepare s from "select * from pn_a a where ? = 1 or a.k > 'z'"
+execute s using @a
+=> RS 
+execute s using @b
+=> RS a|1
+select @@last_plan_from_cache
+=> RS 0
+execute s using @a
+=> RS 
+prepare s from "select * from pn_a a left join pn_b b on 1 where ? = 1 or b.s is not null"
+execute s using @a
+=> RS 
+execute s using @b
+=> RS a|1|NULL|NULL
+select @@last_plan_from_cache
+=> RS 0
+execute s using @a
+=> RS 
+prepare s from "select * from pn_a a left join pn_b b on a.k = b.k where ? = 1 or b.s > 'a'"
+execute s using @a
+=> RS 
+execute s using @b
+=> RS a|1|NULL|NULL
+select @@last_plan_from_cache
+=> RS 0
+execute s using @a
+=> RS 
+prepare s from "select * from pn_a a left join pn_b b on (? = 1 or b.s > 'a') and a.k > b.k"
+execute s using @a
+=> RS a|1|NULL|NULL
+execute s using @b
+=> RS a|1|NULL|NULL
+select @@last_plan_from_cache
+=> RS 0

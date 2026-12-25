@@ -14,7 +14,7 @@
 
 //! `pkg/meta/model/masking_policy.go`: the masking-policy metadata.
 
-use chrono::{DateTime, Datelike, FixedOffset, TimeZone, Timelike};
+use chrono::{DateTime, FixedOffset, TimeZone};
 use tidb_ast::{CiString, MaskingPolicyRestrictOps};
 
 use crate::schema_state::SchemaState;
@@ -182,51 +182,6 @@ fn restrict_ops_is_empty(value: &MaskingPolicyRestrictOps) -> bool {
     value.is_empty()
 }
 
-fn format_go_time(value: &DateTime<FixedOffset>) -> Result<String, &'static str> {
-    if !(0..=9999).contains(&value.year()) {
-        return Err("Time.MarshalJSON: year outside of range [0,9999]");
-    }
-    let offset = value.offset().local_minus_utc();
-    if offset % 60 != 0 {
-        return Err("Time.MarshalJSON: timezone offset has seconds");
-    }
-
-    let mut encoded = value.format("%Y-%m-%dT%H:%M:%S").to_string();
-    if value.nanosecond() != 0 {
-        let mut fraction = format!("{:09}", value.nanosecond());
-        while fraction.ends_with('0') {
-            fraction.pop();
-        }
-        encoded.push('.');
-        encoded.push_str(&fraction);
-    }
-    if offset == 0 {
-        encoded.push('Z');
-    } else {
-        let sign = if offset < 0 { '-' } else { '+' };
-        let absolute = offset.unsigned_abs();
-        encoded.push(sign);
-        encoded.push_str(&format!(
-            "{:02}:{:02}",
-            absolute / 3600,
-            (absolute / 60) % 60
-        ));
-    }
-    Ok(encoded)
-}
-
-mod go_time_serde {
-    use super::{format_go_time, DateTime, FixedOffset};
-    use serde::ser::Error as _;
-
-    pub fn serialize<S: serde::Serializer>(
-        value: &DateTime<FixedOffset>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&format_go_time(value).map_err(S::Error::custom)?)
-    }
-}
-
 /// Go `MaskingPolicyInfo`: the stored definition of a column masking policy.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct MaskingPolicyInfo {
@@ -255,10 +210,10 @@ pub struct MaskingPolicyInfo {
     #[serde(skip_serializing_if = "restrict_ops_is_empty")]
     pub restrict_ops: MaskingPolicyRestrictOps,
     /// When the policy was created.
-    #[serde(serialize_with = "go_time_serde::serialize")]
+    #[serde(serialize_with = "tidb_go_time_layout::go_time_json::serialize")]
     pub created_at: DateTime<FixedOffset>,
     /// When the policy was last updated.
-    #[serde(serialize_with = "go_time_serde::serialize")]
+    #[serde(serialize_with = "tidb_go_time_layout::go_time_json::serialize")]
     pub updated_at: DateTime<FixedOffset>,
     /// Who created the policy.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -395,6 +350,7 @@ pub fn clone_masking_policy_info(policy: Option<&MaskingPolicyInfo>) -> Option<M
 
 #[cfg(test)]
 mod tests {
+    use chrono::Timelike as _;
     use super::*;
     use crate::serde_helpers::to_go_json;
 

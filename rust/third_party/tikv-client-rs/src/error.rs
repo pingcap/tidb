@@ -666,7 +666,7 @@ fn redact_debug_info(debug_info: &mut kvrpcpb::DebugInfo) {
     }
 }
 
-pub(crate) fn protobuf_text<M>(message: &M) -> String
+pub fn protobuf_text<M>(message: &M) -> String
 where
     M: Message + Name,
 {

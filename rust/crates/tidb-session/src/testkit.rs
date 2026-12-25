@@ -33,6 +33,16 @@ use crate::{Session, StmtResult};
 mod stepped;
 pub use stepped::SteppedTestKit;
 
+/// Before an ANALYZE, waits for the session's background secondary commits:
+/// ANALYZE reads no locks, so it misses rows still being committed. Go's
+/// tests rely on being slow enough (with `tikvclient/beforeCommitSecondaries`
+/// delaying the commits, Go's ANALYZE counts too few rows as well).
+pub fn commits_land_before_analyze(session: &Session, sql: &str) {
+    if sql.trim_start().get(..7).is_some_and(|verb| verb.eq_ignore_ascii_case("analyze")) {
+        session.commit_wait_group().wait();
+    }
+}
+
 /// Go `testkit.TestKit`: one connection to a mock store.
 pub struct TestKit {
     session: Session,
@@ -138,6 +148,7 @@ impl TestKit {
             }
             return Ok(first.expect("at least one statement"));
         }
+        commits_land_before_analyze(&self.session, sql);
         let result = self.session.run(sql).map_err(|error| error.to_mysql_error());
         self.affected_rows = match &result {
             Ok(StmtResult::Affected(rows)) => *rows,

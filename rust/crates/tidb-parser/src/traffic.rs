@@ -18,10 +18,9 @@ use tidb_ast::{
     AdminStmt, RefreshStatsMode, RefreshStatsStmt, StatsObject, TrafficCaptureOption,
     TrafficReplayOption, TrafficStmt,
 };
-use tidb_lexer::TokenKind;
 use tidb_lexer::kw;
 
-use crate::{is_ident_like_name, PResult, Parser};
+use crate::{PResult, Parser};
 
 impl<'sql> Parser<'sql> {
     pub(crate) fn is_traffic_source_statement(&self) -> bool {
@@ -51,77 +50,54 @@ impl<'sql> Parser<'sql> {
         if self.is_kw(kw::CAPTURE) {
             self.advance();
             self.expect_kw(kw::TO)?;
-            let dir = self.parse_traffic_string("expected TRAFFIC CAPTURE path string")?;
-            let mut options = Vec::new();
-            while !self.at_eof() && !self.is_op(";") {
-                let option = self.bump();
-                if self.is_op("=") {
-                    self.advance();
-                }
-                if option.text.eq_ignore_ascii_case("DURATION") {
-                    let value = self.parse_traffic_string("expected DURATION string")?;
-                    if value.as_bytes().last().is_some_and(u8::is_ascii_digit) {
-                        return Err(self.err_here("invalid TRAFFIC CAPTURE duration"));
-                    }
-                    options.push(TrafficCaptureOption::Duration(value));
-                } else if option.text.eq_ignore_ascii_case("ENCRYPTION_METHOD") {
-                    options.push(TrafficCaptureOption::EncryptionMethod(
-                        self.parse_traffic_string("expected ENCRYPTION_METHOD string")?,
-                    ));
-                } else if option.text.eq_ignore_ascii_case("COMPRESS") {
-                    let value = self.bump();
-                    if value.kind == TokenKind::Str
-                        || (!value.text.eq_ignore_ascii_case("TRUE")
-                            && !value.text.eq_ignore_ascii_case("FALSE"))
-                    {
-                        return Err(self.err_here("invalid boolean value for COMPRESS"));
-                    }
-                    options.push(TrafficCaptureOption::Compress(
-                        value.text.eq_ignore_ascii_case("TRUE"),
-                    ));
-                } else {
-                    return Err(self.err_here("unknown TRAFFIC CAPTURE option"));
-                }
+            let dir = self.parse_string_lit()?;
+            let mut options = vec![self.parse_traffic_capture_option()?];
+            while !self.at_statement_end() {
+                options.push(self.parse_traffic_capture_option()?);
             }
-            Ok(TrafficStmt::Capture { dir, options })
-        } else if self.is_kw(kw::REPLAY) {
-            self.advance();
-            self.expect_kw(kw::FROM)?;
-            let dir = self.parse_traffic_string("expected TRAFFIC REPLAY path string")?;
-            let mut options = Vec::new();
-            while !self.at_eof() && !self.is_op(";") {
-                let option = self.bump();
-                if self.is_op("=") {
-                    self.advance();
-                }
-                if option.text.eq_ignore_ascii_case("USER") {
-                    options.push(TrafficReplayOption::User(
-                        self.parse_traffic_string("expected TRAFFIC REPLAY USER string")?,
-                    ));
-                } else if option.text.eq_ignore_ascii_case("PASSWORD") {
-                    options.push(TrafficReplayOption::Password(
-                        self.parse_traffic_string("expected TRAFFIC REPLAY PASSWORD string")?,
-                    ));
-                } else if option.text.eq_ignore_ascii_case("SPEED") {
-                    let value = self.bump();
-                    options.push(TrafficReplayOption::Speed(traffic_token_value(
-                        self, &value,
-                    )));
-                } else if option.text.eq_ignore_ascii_case("READ_ONLY")
-                    || option.text.eq_ignore_ascii_case("READONLY")
-                {
-                    let value = self.bump();
-                    options.push(TrafficReplayOption::ReadOnly(
-                        traffic_token_value(self, &value).eq_ignore_ascii_case("TRUE"),
-                    ));
-                } else {
-                    return Err(self.err_here("unknown TRAFFIC REPLAY option"));
-                }
-            }
-            Ok(TrafficStmt::Replay { dir, options })
-        } else {
-            Err(self.err_here("expected TRAFFIC CAPTURE or REPLAY"))
+            return Ok(TrafficStmt::Capture { dir, options });
         }
+        self.expect_kw(kw::REPLAY)?;
+        self.expect_kw(kw::FROM)?;
+        let dir = self.parse_string_lit()?;
+        let mut options = vec![self.parse_traffic_replay_option()?];
+        while !self.at_statement_end() {
+            options.push(self.parse_traffic_replay_option()?);
+        }
+        Ok(TrafficStmt::Replay { dir, options })
+    }
+
+    fn parse_traffic_capture_option(&mut self) -> PResult<TrafficCaptureOption> {
+        let keyword = self.peek().keyword;
+        if !matches!(keyword, kw::DURATION | kw::ENCRYPTION_METHOD | kw::COMPRESS) {
+            return Err(self.err_here("expected a TRAFFIC CAPTURE option"));
+        }
+        self.advance();
+        self.accept_eq();
+        Ok(match keyword {
+            kw::DURATION => {
+                let value = self.parse_string_lit()?;
+                self.check_go_duration("DURATION", &value)?;
+                TrafficCaptureOption::Duration(value)
+            }
+            kw::ENCRYPTION_METHOD => TrafficCaptureOption::EncryptionMethod(self.parse_string_lit()?),
+            _ => TrafficCaptureOption::Compress(self.parse_boolean()?),
+        })
+    }
+
+    fn parse_traffic_replay_option(&mut self) -> PResult<TrafficReplayOption> {
+        let keyword = self.peek().keyword;
+        if !matches!(keyword, kw::USER | kw::PASSWORD | kw::SPEED | kw::READ_ONLY) {
+            return Err(self.err_here("expected a TRAFFIC REPLAY option"));
+        }
+        self.advance();
+        self.accept_eq();
+        Ok(match keyword {
+            kw::USER => TrafficReplayOption::User(self.parse_string_lit()?),
+            kw::PASSWORD => TrafficReplayOption::Password(self.parse_string_lit()?),
+            kw::SPEED => TrafficReplayOption::Speed(self.parse_num_text()?),
+            _ => TrafficReplayOption::ReadOnly(self.parse_boolean()?),
+        })
     }
 
     fn parse_traffic_jobs(&mut self, statement: TrafficStmt) -> PResult<AdminStmt> {
@@ -167,29 +143,25 @@ impl<'sql> Parser<'sql> {
                 self.expect_op(".")?;
                 self.expect_op("*")?;
                 StatsObject::Global
-            } else if is_ident_like_name(self.peek()) {
-                let first = self.bump().text;
+            } else {
+                let first = self.parse_identifier()?;
                 if self.is_op(".") {
                     self.advance();
                     if self.is_op("*") {
                         self.advance();
-                        StatsObject::Database(first.into_owned())
-                    } else if is_ident_like_name(self.peek()) {
-                        StatsObject::Table {
-                            database: Some(first.into_owned()),
-                            table: self.bump().text.into_owned(),
-                        }
+                        StatsObject::Database(first)
                     } else {
-                        return Err(self.err_here("expected table name or '*'"));
+                        StatsObject::Table {
+                            database: Some(first).filter(|name| !name.is_empty()),
+                            table: self.parse_identifier()?,
+                        }
                     }
                 } else {
                     StatsObject::Table {
                         database: None,
-                        table: first.into_owned(),
+                        table: first,
                     }
                 }
-            } else {
-                return Err(self.err_here("expected statistics object"));
             };
             objects.push(object);
             if !self.is_op(",") {
@@ -197,20 +169,5 @@ impl<'sql> Parser<'sql> {
             }
             self.advance();
         }
-    }
-
-    fn parse_traffic_string(&mut self, message: &str) -> PResult<String> {
-        if self.peek().kind != TokenKind::Str {
-            return Err(self.err_here(message));
-        }
-        Ok(self.bumped_string())
-    }
-}
-
-fn traffic_token_value(parser: &Parser<'_>, token: &tidb_lexer::BorrowedToken<'_>) -> String {
-    if token.kind == TokenKind::Str {
-        parser.decode_string(&token.text)
-    } else {
-        token.text.as_ref().to_owned()
     }
 }

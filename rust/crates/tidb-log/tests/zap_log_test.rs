@@ -395,8 +395,12 @@ fn test_rotate_log_with_compress() {
         logger.info(&data, &[]);
         data.clear();
     }
-    let files: Vec<_> = fs::read_dir(&dir).unwrap().map(Result::unwrap).collect();
-    assert_eq!(files.len(), 2);
+    // Waiting rotation finished, it's async.
+    let mut files: Vec<_> = Vec::new();
+    wait_until(Duration::from_secs(30), || {
+        files = fs::read_dir(&dir).unwrap().map(Result::unwrap).collect();
+        files.len() == 2
+    });
     assert!(files
         .iter()
         .any(|file| file.path().extension().is_some_and(|ext| ext == "gz")));
@@ -465,10 +469,10 @@ fn test_rotate_backup_name_uses_timestamp_format() {
     let mut cfg = file_config(&dir);
     cfg.file.max_size = 1;
     let (logger, _) = init_logger(&cfg).unwrap();
-    let long = "x".repeat(2 * 1024 * 1024);
     // The first write seeds the active file; the second crosses the limit
     // and rotates it.
-    logger.info("seed", &[]);
+    let long = "x".repeat(600 * 1024);
+    logger.info("seed", &[Field::new("msg", Value::Str(long.clone()))]);
     logger.info("rotate me", &[Field::new("msg", Value::Str(long))]);
     wait_until(Duration::from_secs(5), || {
         let names: Vec<String> = fs::read_dir(&dir)

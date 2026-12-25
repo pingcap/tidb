@@ -92,7 +92,18 @@ impl PeerService {
     }
 
     fn handle(&self, request: coprocessor::Request) -> coprocessor::Response {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.execute(request))) {
+        // Go `copHandlerCtx`: the work done here names the statement the
+        // request came from.
+        let mut ctx = tikv_client::trace::TraceContext::new();
+        if let Some(source) = request.context.as_ref().and_then(|context| context.source_stmt.as_ref()) {
+            ctx = ctx.with_source_stmt(tikv_client::proto::kvrpcpb::SourceStmt {
+                connection_id: source.connection_id,
+                session_alias: source.session_alias.clone(),
+                ..Default::default()
+            });
+        }
+        let execute = || tikv_client::trace::with_trace_context_blocking(ctx, || self.execute(request));
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(execute)) {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => error_response(error),
             Err(_) => error_response("panic while executing TiDB coprocessor request".into()),
@@ -127,18 +138,13 @@ impl PeerService {
             session.set_server_info_syncer(info.clone());
         }
         // Go ConstructTimeZone prefers the name to the offset, including System.
-        let zone = match tidb_timeutil::construct_time_zone(
-            dag.time_zone_name.as_deref().unwrap_or(""),
-            dag.time_zone_offset.unwrap_or(0) as i32,
-        )
-        .map_err(|e| e.to_string())?
-        {
-            tidb_timeutil::TimeZone::Local => SessionTimeZone::Local,
-            tidb_timeutil::TimeZone::Named(zone) => SessionTimeZone::Named(zone),
-            tidb_timeutil::TimeZone::Fixed { name, offset_secs } => {
-                SessionTimeZone::Fixed { name: name.into(), offset_secs }
-            }
-        };
+        let zone = SessionTimeZone::from(
+            tidb_timeutil::construct_time_zone(
+                dag.time_zone_name.as_deref().unwrap_or(""),
+                dag.time_zone_offset.unwrap_or(0) as i32,
+            )
+            .map_err(|e| e.to_string())?,
+        );
         // Go `core.NewPBPlanBuilder(sctx, is, req.Ranges).Build(executors)`.
         let ctx = tidb_sessionctx::StmtContext::for_query().with_time_zone(zone.clone());
         let plan = tidb_executor::coprocessor::PBPlanBuilder::new(&ctx, &request.ranges)

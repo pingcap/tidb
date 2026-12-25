@@ -101,6 +101,16 @@ fn source_2pc_is_locked(cluster: &crate::mock::mocktikv::Cluster, key: &[u8]) ->
     info.lock.is_some() || !info.shared_locks.is_empty()
 }
 
+/// The rollback of a lock runs in the background (client-go
+/// `asyncPessimisticRollback`).
+fn source_2pc_wait_unlocked(cluster: &crate::mock::mocktikv::Cluster, key: &[u8]) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while source_2pc_is_locked(cluster, key) {
+        assert!(Instant::now() < deadline, "{key:?} is still locked");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn source_2pc_assert_primary(
     cluster: &crate::mock::mocktikv::Cluster,
     key: &[u8],
@@ -1286,7 +1296,7 @@ fn source_go_integration_tests_2pc_test_TestAggressiveLocking() {
             transaction.retry_aggressive_locking().await.unwrap();
             assert!(source_2pc_is_locked(&cluster, &keys[0]));
             assert!(source_2pc_is_locked(&cluster, &keys[1]));
-            assert!(!source_2pc_is_locked(&cluster, &keys[2]));
+            source_2pc_wait_unlocked(&cluster, &keys[2]);
             assert!(source_2pc_is_locked(&cluster, &keys[3]));
             assert!(source_2pc_is_locked(&cluster, &keys[4]));
 
@@ -1302,7 +1312,11 @@ fn source_go_integration_tests_2pc_test_TestAggressiveLocking() {
                     .into_iter()
                     .enumerate()
                 {
-                    assert_eq!(source_2pc_is_locked(&cluster, &keys[index]), expected);
+                    if expected {
+                        assert!(source_2pc_is_locked(&cluster, &keys[index]));
+                    } else {
+                        source_2pc_wait_unlocked(&cluster, &keys[index]);
+                    }
                 }
             } else {
                 transaction.cancel_aggressive_locking().await.unwrap();
@@ -1310,11 +1324,70 @@ fn source_go_integration_tests_2pc_test_TestAggressiveLocking() {
                     .into_iter()
                     .enumerate()
                 {
-                    assert_eq!(source_2pc_is_locked(&cluster, &keys[index]), expected);
+                    if expected {
+                        assert!(source_2pc_is_locked(&cluster, &keys[index]));
+                    } else {
+                        source_2pc_wait_unlocked(&cluster, &keys[index]);
+                    }
                 }
             }
             transaction.rollback().await.unwrap();
         }
+    });
+}
+
+/// client-go `lockKeys` checks a key that must not exist against the locks it
+/// already holds, those of the previous fair-locking stage included, and
+/// names the first duplicate in the caller's order.
+#[test]
+fn source_lock_keys_checks_the_locks_it_already_holds() {
+    source_2pc_run(|| async move {
+        let (cluster, pd) = source_integration_store();
+        let keys = ["a", "b"].map(|name| source_2pc_key("held-duplicate", name));
+        let mut seed = source_integration_transaction(&pd, false).await;
+        for key in &keys {
+            seed.put(key.clone(), b"v".to_vec()).await.unwrap();
+        }
+        Box::pin(seed.commit()).await.unwrap();
+        let presume = |transaction: &mut _, key: &Vec<u8>| {
+            let transaction: &mut Transaction<_> = transaction;
+            transaction.get_mem_buffer().update_flags(key, &[crate::FlagsOp::SetPresumeKeyNotExists]);
+        };
+
+        // Held from the previous stage, and reused without a request.
+        let mut transaction = source_2pc_pessimistic_transaction(&pd).await;
+        let mut context =
+            LockContext::new(transaction.start_timestamp().version(), 0, SystemTime::now());
+        transaction.start_aggressive_locking();
+        transaction.lock_keys_with_context(&mut context, [keys[0].clone()]).await.unwrap();
+        transaction.retry_aggressive_locking().await.unwrap();
+        presume(&mut transaction, &keys[0]);
+        let error =
+            transaction.lock_keys_with_context(&mut context, [keys[0].clone()]).await.unwrap_err();
+        assert!(crate::error::is_key_exists(&error), "{error:?}");
+        transaction.cancel_aggressive_locking().await.unwrap();
+        transaction.rollback().await.unwrap();
+        // The rollback gives its locks back in the background, as in Go.
+        source_2pc_wait_unlocked(&cluster, &keys[0]);
+
+        // The caller's order, not the keys'.
+        let mut transaction = source_2pc_pessimistic_transaction(&pd).await;
+        let mut context =
+            LockContext::new(transaction.start_timestamp().version(), 0, SystemTime::now());
+        transaction
+            .lock_keys_with_context(&mut context, [keys[0].clone(), keys[1].clone()])
+            .await
+            .unwrap();
+        for key in &keys {
+            presume(&mut transaction, key);
+        }
+        let error = transaction
+            .lock_keys_with_context(&mut context, [keys[1].clone(), keys[0].clone()])
+            .await
+            .unwrap_err();
+        let Error::KeyExists(error) = error else { panic!("{error:?}") };
+        assert_eq!(error.already_exist.key, keys[1]);
+        transaction.rollback().await.unwrap();
     });
 }
 
@@ -1561,7 +1634,7 @@ fn source_go_integration_tests_2pc_test_TestAggressiveLockingSwitchPrimary() {
             .unwrap();
         source_2pc_assert_primary(&cluster, &keys[3], &keys[3]);
         source_2pc_assert_primary(&cluster, &keys[4], &keys[3]);
-        assert!(!source_2pc_is_locked(&cluster, &keys[1]));
+        source_2pc_wait_unlocked(&cluster, &keys[1]);
 
         for_update_ts += 1;
         transaction.retry_aggressive_locking().await.unwrap();
@@ -1576,8 +1649,8 @@ fn source_go_integration_tests_2pc_test_TestAggressiveLockingSwitchPrimary() {
             .unwrap();
         source_2pc_assert_primary(&cluster, &keys[4], &keys[4]);
         source_2pc_assert_primary(&cluster, &keys[5], &keys[4]);
-        assert!(!source_2pc_is_locked(&cluster, &keys[0]));
-        assert!(!source_2pc_is_locked(&cluster, &keys[2]));
+        source_2pc_wait_unlocked(&cluster, &keys[0]);
+        source_2pc_wait_unlocked(&cluster, &keys[2]);
 
         for_update_ts += 1;
         transaction.retry_aggressive_locking().await.unwrap();
@@ -1601,7 +1674,7 @@ fn source_go_integration_tests_2pc_test_TestAggressiveLockingSwitchPrimary() {
         source_2pc_assert_primary(&cluster, &keys[5], &keys[5]);
         transaction.cancel_aggressive_locking().await.unwrap();
         for key in &keys {
-            assert!(!source_2pc_is_locked(&cluster, key));
+            source_2pc_wait_unlocked(&cluster, key);
         }
         transaction.rollback().await.unwrap();
 
@@ -1645,11 +1718,11 @@ fn source_go_integration_tests_2pc_test_TestAggressiveLockingSwitchPrimary() {
         transaction.cancel_aggressive_locking().await.unwrap();
         assert!(source_2pc_is_locked(&cluster, &keys[0]));
         assert!(source_2pc_is_locked(&cluster, &keys[1]));
-        assert!(!source_2pc_is_locked(&cluster, &keys[2]));
-        assert!(!source_2pc_is_locked(&cluster, &keys[3]));
+        source_2pc_wait_unlocked(&cluster, &keys[2]);
+        source_2pc_wait_unlocked(&cluster, &keys[3]);
         transaction.rollback().await.unwrap();
-        assert!(!source_2pc_is_locked(&cluster, &keys[0]));
-        assert!(!source_2pc_is_locked(&cluster, &keys[1]));
+        source_2pc_wait_unlocked(&cluster, &keys[0]);
+        source_2pc_wait_unlocked(&cluster, &keys[1]);
     });
 }
 
@@ -1796,7 +1869,7 @@ fn source_go_integration_tests_2pc_test_TestAggressiveLockingExitIfInapplicable(
             .await
             .unwrap();
         assert!(!transaction.is_in_aggressive_locking_mode());
-        assert!(!source_2pc_is_locked(&cluster, &keys[0]));
+        source_2pc_wait_unlocked(&cluster, &keys[0]);
         for key in &keys[1..] {
             assert!(source_2pc_is_locked(&cluster, key));
         }
@@ -2802,7 +2875,7 @@ fn source_go_integration_tests_2pc_test_TestResolveMixed() {
         .await
         .unwrap()
         .is_empty());
-        assert!(!source_2pc_is_locked(&cluster, &pessimistic));
+        source_2pc_wait_unlocked(&cluster, &pessimistic);
 
         let mut transaction2 = source_2pc_pessimistic_transaction(&pd).await;
         let mut no_wait = LockContext::new(

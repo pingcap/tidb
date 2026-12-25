@@ -171,7 +171,9 @@ pub fn get_proj(
     wrap_with_projection(ctx, child)
 }
 
-/// The pass-through projection of [`get_proj`], over whatever `child` is.
+/// The pass-through projection of [`get_proj`], over whatever `child` is. As
+/// Go's, it has no names of its own: they are the child's when they are asked
+/// for, which static partition pruning may have replaced by a nameless union.
 pub fn wrap_with_projection(
     ctx: &RuleContext<'_>,
     child: &mut LogicalPlan,
@@ -186,7 +188,6 @@ pub fn wrap_with_projection(
         .cloned()
         .map(Expression::Column)
         .collect();
-    let output_names = child.output_names_shared().cloned();
     let query_block_offset = child.base().base.query_block_offset();
     let owned = std::mem::replace(child, LogicalPlan::TableDual(Box::new(LogicalTableDual::default())));
     let mut projection = LogicalProjection::new(
@@ -194,7 +195,6 @@ pub fn wrap_with_projection(
         expressions,
     );
     projection.base.base.set_schema_shared(Some(schema));
-    projection.base.base.set_output_names_shared(output_names);
     projection.base.set_children(vec![owned]);
     *child = LogicalPlan::Projection(Box::new(projection));
     Ok(())
@@ -585,10 +585,12 @@ enum PendingPredicates {
     /// `LogicalSelection` above it via `logicalop.AddSelection`, and the
     /// carried vector is what this node reports upward.
     AddSelection(Vec<Expression>),
-    /// The tail `LogicalUnionScan` and `LogicalSequence` take: the child's
-    /// leftover keeps travelling upward, joined with what this node could
-    /// not push.
+    /// `LogicalSequence`'s tail: the child's leftover keeps travelling upward,
+    /// joined with what this node could not push.
     PassThrough(Vec<Expression>),
+    /// `LogicalUnionScan`'s tail: as [`Self::PassThrough`], but a child that
+    /// became a `LogicalTableDual` replaces the node.
+    UnionScan(Vec<Expression>),
     /// Go `BaseLogicalPlan.PredicatePushDown`'s tail
     /// (`base_logical_plan.go:128`): the child's leftovers are attached as a
     /// `Selection` ABOVE the child (`AddSelection(p.self, newChild, rest, 0)`)
@@ -691,7 +693,7 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                             valid,
                         )
                     },
-                    |conditions| super::join::propagate_constant(self.ctx, conditions),
+                    |conditions| super::join::propagate_constant(self.ctx, conditions, None),
                 );
                 if let Some(conds) = &split.dual_conditions {
                     if let Some(dual) =
@@ -744,7 +746,7 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                             valid,
                         )
                     },
-                    |conditions| super::join::propagate_constant(self.ctx, conditions),
+                    |conditions| super::join::propagate_constant(self.ctx, conditions, None),
                 );
                 if let Some(conds) = &split.dual_conditions {
                     if let Some(dual) =
@@ -783,7 +785,7 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                 let split = LogicalUnionScan::predicate_push_down(&predicates);
                 op.conditions = split.without_virtual_column.clone();
                 self.stash
-                    .push(PendingPredicates::PassThrough(split.with_virtual_column));
+                    .push(PendingPredicates::UnionScan(split.with_virtual_column));
                 Descend::Children(crate::fold::Downs::from_iter([split.without_virtual_column]))
             }
             // Go `LogicalUnionAll.PredicatePushDown`
@@ -997,7 +999,11 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                 }
                 (node, ret)
             }
-            PendingPredicates::PassThrough(mut extra) => {
+            PendingPredicates::UnionScan(_) if matches!(node.children(), [LogicalPlan::TableDual(_)]) => {
+                let dual = node.base_mut().take_children().remove(0);
+                (dual, Vec::new())
+            }
+            PendingPredicates::PassThrough(mut extra) | PendingPredicates::UnionScan(mut extra) => {
                 let mut up: Vec<Expression> = child_ups.into_iter().flatten().collect();
                 up.append(&mut extra);
                 (node, up)
@@ -1091,6 +1097,9 @@ enum PendingColumns {
     /// `LogicalUnionAll`: add Go's identity projection above a child that
     /// retained condition-only columns after the union schema was pruned.
     RepairUnionChildren(bool),
+    /// `DataSource` under an enforced MPP plan: a projection of the parent's
+    /// columns goes above a source that keeps more for its filters.
+    ProjectParentColumns(Vec<Column>),
 }
 
 struct PruneColumns<'a, 'ctx> {
@@ -1111,7 +1120,6 @@ impl PruneColumns<'_, '_> {
         let child_is_table_dual =
             matches!(node.children().first(), Some(LogicalPlan::TableDual(_)));
         let schemas = child_schemas(node);
-        let empty = Schema::default();
         // Go `LogicalApply.PruneColumns` (`logical_apply.go:112`) drops a
         // scalar subquery's left outer apply whose inner columns nothing
         // uses, and prunes the outer child in its place with the parent's
@@ -1120,13 +1128,7 @@ impl PruneColumns<'_, '_> {
             &*node,
             LogicalPlan::Apply(op) if op.can_eliminate_apply(
                 self.ctx.allow_eliminate_apply,
-                op.prune_columns_local(
-                    &parent_used_cols,
-                    schemas.first().map(|schema| &**schema).unwrap_or(&empty),
-                    schemas.get(1).map(|schema| &**schema).unwrap_or(&empty),
-                )
-                .1
-                .is_empty(),
+                op.join.extract_used_cols(&parent_used_cols).1.is_empty(),
             )
         );
         if eliminate_apply {
@@ -1178,32 +1180,17 @@ impl PruneColumns<'_, '_> {
             }
             // Go `LogicalJoin.PruneColumns` (`logical_join.go:339`).
             LogicalPlan::Join(op) => {
-                let used_schemas = op
-                    .base
-                    .children()
-                    .iter()
-                    .map(used_column_schema)
-                    .collect::<Vec<_>>();
-                let (left, right) = op.extract_used_cols(
-                    &parent_used_cols,
-                    used_schemas.first().copied().flatten().unwrap_or(&empty),
-                    used_schemas.get(1).copied().flatten().unwrap_or(&empty),
-                );
+                let (left, right) = op.extract_used_cols(&parent_used_cols);
                 self.stash
                     .push(PendingColumns::MergeSchema(parent_used_cols));
                 Descend::Children(crate::fold::Downs::from_iter([left, right]))
             }
             // Go `LogicalApply.PruneColumns` (`logical_apply.go:118`).
             LogicalPlan::Apply(op) => {
-                let (mut left, right) = op.prune_columns_local(
-                    &parent_used_cols,
-                    schemas.first().map(|schema| &**schema).unwrap_or(&empty),
-                    schemas.get(1).map(|schema| &**schema).unwrap_or(&empty),
-                );
-                let _outer_count = op.widen_outer_used_cols(&mut left);
+                let (outer, inner) = op.join.extract_used_cols(&parent_used_cols);
                 self.stash
                     .push(PendingColumns::MergeSchema(parent_used_cols));
-                Descend::Children(crate::fold::Downs::from_iter([left, right]))
+                Descend::InnerFirst { outer, inner }
             }
             // Go `LogicalAggregation.PruneColumns` (`logical_aggregation.go:113`).
             LogicalPlan::Aggregation(op) => {
@@ -1314,11 +1301,26 @@ impl PruneColumns<'_, '_> {
             // the local half reports the emptied case and the repair is the
             // catalogue-owning batch's.
             LogicalPlan::DataSource(op) => {
-                op.prune_columns_local(&parent_used_cols, std::sync::Arc::make_mut(own_schema));
+                let add_one_handle =
+                    op.prune_columns_local(&parent_used_cols, std::sync::Arc::make_mut(own_schema));
                 // The refresh reads the pruned schema, whose positions are
                 // those of the pruned column list.
                 op.base.base.set_schema_shared(Some(own_schema.clone()));
                 op.refresh_single_scan_of_index_paths(self.ctx.opt_prefix_index_single_scan);
+                // The data source holds all the filters on this table, and
+                // the columns they use stay in its schema even if its parent
+                // does not need them, so a projection prunes them. Limited to
+                // MPP tasks, because TiKV can't benefit from it. If the parent
+                // needs no column, the smallest one is kept without one.
+                if !add_one_handle
+                    && own_schema.len() > parent_used_cols.len()
+                    && !parent_used_cols.is_empty()
+                    && self.ctx.mpp_enforced
+                    && op.has_tiflash_replica_info()
+                {
+                    self.stash.push(PendingColumns::ProjectParentColumns(parent_used_cols));
+                    return Descend::Children(crate::fold::Downs::new());
+                }
                 Descend::Stop(())
             }
             // Go `LogicalCTE.PruneColumns` (`logical_cte.go:132`), whose whole
@@ -1408,6 +1410,18 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
         descend
     }
 
+    fn inner_rewritten(
+        &mut self,
+        node: &mut LogicalPlan,
+        outer: &LogicalPlan,
+        inner: &mut LogicalPlan,
+        outer_down: &mut Self::Down,
+    ) {
+        if let LogicalPlan::Apply(op) = node {
+            op.refresh_cor_cols(outer, inner, outer_down);
+        }
+    }
+
     fn ascend(
         &mut self,
         mut node: LogicalPlan,
@@ -1419,6 +1433,17 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
         let schemas = child_schemas(&node);
         match pending {
             PendingColumns::Nothing => (node, ()),
+            PendingColumns::ProjectParentColumns(parent_used_cols) => {
+                let base = &node.base().base;
+                let mut projection = LogicalProjection::new(
+                    BaseLogicalPlan::new(self.ctx.allocator, LogicalProjection::TYPE, base.query_block_offset()),
+                    parent_used_cols.iter().cloned().map(Expression::Column).collect(),
+                );
+                projection.base.base.set_stats_shared(base.stats_shared().cloned());
+                projection.base.base.set_schema(Some(Schema::new(parent_used_cols)));
+                projection.base.set_children(vec![node]);
+                (LogicalPlan::Projection(Box::new(projection)), ())
+            }
             PendingColumns::ProjectionEmptied => {
                 // Go: "If its columns are all pruned, we directly use its
                 // child." (`logical_projection.go:139`)

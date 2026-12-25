@@ -20,16 +20,16 @@
 use prometheus::{Counter, CounterVec, Opts};
 use std::sync::LazyLock;
 
-fn register<C: prometheus::core::Collector + Clone + 'static>(collector: prometheus::Result<C>) -> C {
-    let collector = collector.expect("valid metric definition");
-    prometheus::default_registry()
-        .register(Box::new(collector.clone()))
-        .expect("metric registered once");
-    collector
-}
-
 /// Go `LblRUV2Unit`.
 pub const LBL_RUV2_UNIT: &str = "unit";
+/// Go `LblRUV2UnitExprLike`.
+pub const LBL_RUV2_UNIT_EXPR_LIKE: &str = "expr_like";
+/// Go `LblRUV2UnitExprJSON`.
+pub const LBL_RUV2_UNIT_EXPR_JSON: &str = "expr_json";
+/// Go `LblRUV2UnitExprRegexp`.
+pub const LBL_RUV2_UNIT_EXPR_REGEXP: &str = "expr_regexp";
+/// Go `LblRUV2UnitExprHash`.
+pub const LBL_RUV2_UNIT_EXPR_HASH: &str = "expr_hash";
 /// Go `LblRUV2UnitCPUWork`.
 pub const LBL_RUV2_UNIT_CPU_WORK: &str = "cpu_work";
 /// Go `LblRUV2UnitScanBytes`.
@@ -66,7 +66,7 @@ const LBL_ENGINE_TIFLASH: &str = "tiflash";
 
 /// Go `RUV2TTLTotal`.
 pub static RUV2_TTL_TOTAL: LazyLock<Counter> = LazyLock::new(|| {
-    register(Counter::with_opts(Opts::new(
+    crate::register(Counter::with_opts(Opts::new(
         "tidb_ruv2_ttl_ru_total",
         "Counter of RU v2 consumption from TTL user-table scans and deletes, including their commits; included in ru_total.",
     )))
@@ -74,7 +74,7 @@ pub static RUV2_TTL_TOTAL: LazyLock<Counter> = LazyLock::new(|| {
 
 /// Go `RUV2Total`.
 pub static RUV2_TOTAL: LazyLock<Counter> = LazyLock::new(|| {
-    register(Counter::with_opts(Opts::new(
+    crate::register(Counter::with_opts(Opts::new(
         "tidb_ruv2_ru_total",
         "Counter of resource unit consumption for RU v2.",
     )))
@@ -82,7 +82,7 @@ pub static RUV2_TOTAL: LazyLock<Counter> = LazyLock::new(|| {
 
 /// Go `RUV2BySQLType`.
 pub static RUV2_BY_SQL_TYPE: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new(
             "tidb_ruv2_ru_by_sql_type_total",
             "Counter of resource unit consumption by SQL type for RU v2.",
@@ -96,7 +96,7 @@ pub static RUV2_BY_SQL_TYPE_DDL: LazyLock<Counter> = LazyLock::new(|| RUV2_BY_SQ
 
 /// Go `RUV2ByEngine`.
 pub static RUV2_BY_ENGINE: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new(
             "tidb_ruv2_ru_by_engine_total",
             "Counter of resource unit consumption by engine for RU v2.",
@@ -110,7 +110,7 @@ pub static RUV2_BY_ENGINE_TIKV: LazyLock<Counter> = LazyLock::new(|| RUV2_BY_ENG
 
 /// Go `RUV2Unit`.
 pub static RUV2_UNIT: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new("tidb_ruv2_unit_total", "Counter of raw statement units for RU v2."),
         &[LBL_ENGINE, "opclass", LBL_RUV2_UNIT],
     ))
@@ -118,7 +118,7 @@ pub static RUV2_UNIT: LazyLock<CounterVec> = LazyLock::new(|| {
 
 /// Go `RUV2Statements`.
 pub static RUV2_STATEMENTS: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new(
             "tidb_ruv2_statements_total",
             "Counter of RU v2 calculation outcomes in full report mode; success with incomplete evidence remains best effort.",

@@ -364,14 +364,7 @@ impl Datum {
 }
 
 fn numeric_bytes_to_float(bytes: &[u8]) -> Result<f64, DatumValueError> {
-    // Go's `string` values are byte sequences, and `getValidFloatPrefix`
-    // stops at the first non-ASCII byte while retaining the accepted prefix.
-    // A lossy view is safe here: every byte that can participate in the
-    // numeric prefix is ASCII, while an invalid sequence becomes a non-ASCII
-    // replacement character and therefore triggers the same zero/truncation
-    // result instead of a Rust-only UTF-8 refusal.
-    let text = String::from_utf8_lossy(bytes);
-    Ok(str_to_float(&text, false).value)
+    Ok(str_to_float(bytes, false).value)
 }
 
 /// Go `ParseDuration(ctx, text, MaxFsp)`, which reads a datetime too.
@@ -382,8 +375,7 @@ fn compare_duration_bytes(
     allow_invalid_date: bool,
     timezone: &SessionTimeZone,
 ) -> Result<Ordering, DatumValueError> {
-    let text = String::from_utf8_lossy(bytes);
-    let parsed = parse_mysql_duration(&text, 6, timezone, allow_zero_in_date, allow_invalid_date)
+    let parsed = parse_mysql_duration(bytes, 6, timezone, allow_zero_in_date, allow_invalid_date)
         .map_err(|error| DatumValueError::Comparison(error.to_string()))?;
     Ok(parsed.nanoseconds().cmp(&value.nanoseconds()))
 }
@@ -395,8 +387,7 @@ fn compare_time_bytes(
     allow_invalid_date: bool,
     timezone: &SessionTimeZone,
 ) -> Result<Ordering, DatumValueError> {
-    let text = String::from_utf8_lossy(bytes);
-    let parsed = parse_datetime(&text, timezone, allow_zero_in_date, allow_invalid_date)
+    let parsed = parse_datetime(bytes, timezone, allow_zero_in_date, allow_invalid_date)
         .map_err(|error| DatumValueError::Comparison(error.to_string()))?;
     Ok(parsed.time.compare(value))
 }
@@ -462,9 +453,8 @@ fn string_comparison_event(left: &Datum, right: &Datum) -> Option<String> {
         )
     );
     if numeric_domain {
-        let text = String::from_utf8_lossy(bytes);
-        return str_to_float(&text, false).event.map(|_| {
-            crate::types_errors::truncated_wrong_value_text("DOUBLE", String::from_utf8_lossy(bytes))
+        return str_to_float(bytes, false).event.map(|_| {
+            crate::types_errors::truncated_wrong_value_text("DOUBLE", crate::float_warning_input(bytes))
         });
     }
     None
@@ -537,7 +527,7 @@ mod tests {
         let enum_one = || Datum::new_enum(parse_enum_value(&["a"], 1).unwrap(), Collation::Binary);
         let set_one = || Datum::new_set(parse_set_value(&["a"], 1).unwrap(), Collation::Binary);
         let zero_time = Datum::new_time(
-            parse_datetime("0000-00-00 00:00:00", &chrono_tz::UTC, true, false)
+            parse_datetime("0000-00-00 00:00:00", &tidb_go_zoneinfo::Location::UTC, true, false)
                 .unwrap()
                 .time,
         );
@@ -545,12 +535,12 @@ mod tests {
         // instants preserve the intended ordering without making the test
         // depend on wall-clock time.
         let current_time = Datum::new_time(
-            parse_datetime("2026-08-10 12:00:00", &chrono_tz::UTC, true, false)
+            parse_datetime("2026-08-10 12:00:00", &tidb_go_zoneinfo::Location::UTC, true, false)
                 .unwrap()
                 .time,
         );
         let future_time = Datum::new_time(
-            parse_datetime("2026-08-10 12:00:10", &chrono_tz::UTC, true, false)
+            parse_datetime("2026-08-10 12:00:10", &tidb_go_zoneinfo::Location::UTC, true, false)
                 .unwrap()
                 .time,
         );
@@ -739,7 +729,7 @@ mod tests {
     #[test]
     fn compare_with_error_keeps_temporal_ordering_beside_parse_error() {
         let value = Datum::new_time(
-            parse_datetime("2011-01-01 00:00:00", &chrono_tz::UTC, true, false)
+            parse_datetime("2011-01-01 00:00:00", &tidb_go_zoneinfo::Location::UTC, true, false)
                 .unwrap()
                 .time,
         );
@@ -840,7 +830,7 @@ mod tests {
     #[test]
     fn test_null_not_equal_with_others() {
         let zero_time = Datum::new_time(
-            parse_datetime("0000-00-00 00:00:00", &chrono_tz::UTC, true, false)
+            parse_datetime("0000-00-00 00:00:00", &tidb_go_zoneinfo::Location::UTC, true, false)
                 .unwrap()
                 .time,
         );

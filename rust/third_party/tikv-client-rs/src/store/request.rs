@@ -80,19 +80,6 @@ pub(super) fn fill_default_request_origin(context: &mut kvrpcpb::Context) {
     }
 }
 
-fn dispatch_context_matches(
-    context: Option<&kvrpcpb::Context>,
-    trace_id: Option<&[u8]>,
-    trace_flags: u64,
-) -> bool {
-    context.is_some_and(|context| {
-        context.trace_control_flags == trace_flags
-            && trace_id.is_none_or(|id| id == context.trace_id)
-            && (context.request_origin != kvrpcpb::RequestOrigin::Unknown as i32
-                || get_default_request_origin() == kvrpcpb::RequestOrigin::Unknown)
-    })
-}
-
 pub(super) fn fill_context_default_request_origin(context: &mut Option<kvrpcpb::Context>) {
     fill_default_request_origin(context.get_or_insert_with(kvrpcpb::Context::default));
 }
@@ -488,16 +475,10 @@ pub trait Request: Any + Sync + Send + 'static {
     }
 
     /// Mutable access to the protobuf context slot for requests that carry a
-    /// TiKV region context, allowing `Dispatch::execute_attempt` to apply and
-    /// restore attempt-scoped context fields without cloning the whole request.
+    /// TiKV region context, allowing `Dispatch::execute_attempt` to write its
+    /// trace fields without cloning the whole request.
     fn tikv_context_mut(&mut self) -> Option<&mut Option<kvrpcpb::Context>> {
         None
-    }
-
-    /// Whether attaching the attempt's trace fields and default origin would leave
-    /// the request unchanged. Custom request types retain their attachment hook.
-    fn dispatch_context_matches(&self, _trace_id: Option<&[u8]>, _trace_flags: u64) -> bool {
-        false
     }
 
     /// Replaces the concrete protobuf context at the transport boundary.
@@ -867,6 +848,7 @@ fn with_forwarded_host<T>(
     forwarded_host: &str,
 ) -> Result<tonic::Request<T>> {
     crate::trace::inject_current_grpc_trace_metadata(request.metadata_mut());
+    crate::trace::append_outgoing_metadata(request.metadata_mut());
     if !forwarded_host.is_empty() {
         request.metadata_mut().insert(
             "tikv-forwarded-host",
@@ -1113,10 +1095,6 @@ macro_rules! impl_request {
 
             fn tikv_context_mut(&mut self) -> Option<&mut Option<kvrpcpb::Context>> {
                 $accepts_context.then_some(&mut self.context)
-            }
-
-            fn dispatch_context_matches(&self, trace_id: Option<&[u8]>, trace_flags: u64) -> bool {
-                $accepts_context && dispatch_context_matches(self.context.as_ref(), trace_id, trace_flags)
             }
 
             fn attach_context(&mut self, mut context: kvrpcpb::Context) -> bool {
@@ -1701,10 +1679,6 @@ impl Request for coprocessor::Request {
         Some(&mut self.context)
     }
 
-    fn dispatch_context_matches(&self, trace_id: Option<&[u8]>, trace_flags: u64) -> bool {
-        dispatch_context_matches(self.context.as_ref(), trace_id, trace_flags)
-    }
-
     fn attach_context(&mut self, mut context: kvrpcpb::Context) -> bool {
         fill_default_request_origin(&mut context);
         self.context = Some(context);
@@ -2188,7 +2162,7 @@ impl Request for mpp::DispatchTaskRequest {
 
 #[cfg(test)]
 mod resource_control_patch_tests {
-    use super::{Request, ResourceControlPatch};
+    use super::{with_forwarded_host, Request, ResourceControlPatch};
     use crate::proto::{kvrpcpb, resource_manager};
 
     fn patches() -> Vec<ResourceControlPatch> {
@@ -2249,6 +2223,28 @@ mod resource_control_patch_tests {
 
     /// The batch transport's copy carries the patch; the plan's request is
     /// left as it was.
+    /// Go `metadata.AppendToOutgoingContext`: how TiDB hands TiFlash the
+    /// session's limits.
+    #[tokio::test]
+    async fn a_call_carries_its_contexts_outgoing_metadata() {
+        let context = crate::trace::context_with_outgoing_metadata(
+            &crate::trace::TraceContext::new(),
+            vec![("tidb_max_tiflash_threads", "8".to_owned()), ("tiflash_query_spill_ratio", "0.7".to_owned())],
+        );
+        let header = |call: &tonic::Request<()>, key: &str| {
+            call.metadata().get(key).map(|value| value.to_str().unwrap().to_owned())
+        };
+        crate::trace::with_trace_context(context, async {
+            let call = with_forwarded_host(tonic::Request::new(()), "store2").unwrap();
+            assert_eq!(header(&call, "tidb_max_tiflash_threads").as_deref(), Some("8"));
+            assert_eq!(header(&call, "tiflash_query_spill_ratio").as_deref(), Some("0.7"));
+            assert_eq!(header(&call, "tikv-forwarded-host").as_deref(), Some("store2"));
+        })
+        .await;
+        let call = with_forwarded_host(tonic::Request::new(()), "").unwrap();
+        assert_eq!(header(&call, "tidb_max_tiflash_threads"), None);
+    }
+
     #[test]
     fn the_batch_copy_carries_the_patch() {
         let get = kvrpcpb::GetRequest { key: b"key".to_vec(), ..Default::default() };
@@ -2626,16 +2622,7 @@ mod tests {
             context: Some(kvrpcpb::Context::default()),
             ..Default::default()
         };
-        assert!(!request.dispatch_context_matches(None, 0));
-        assert!(request.attach_context(kvrpcpb::Context {
-            trace_id: b"existing".to_vec(),
-            trace_control_flags: 7,
-            ..Default::default()
-        }));
-        assert!(request.dispatch_context_matches(None, 7));
-        assert!(request.dispatch_context_matches(Some(b"existing"), 7));
-        assert!(!request.dispatch_context_matches(Some(b"new"), 7));
-        assert!(!request.dispatch_context_matches(None, 0));
+        assert!(request.attach_context(kvrpcpb::Context::default()));
 
         for mut request in [
             Box::new(kvrpcpb::GetRequest::default()) as Box<dyn Request>,

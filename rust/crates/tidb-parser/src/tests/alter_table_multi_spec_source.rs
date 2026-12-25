@@ -102,12 +102,12 @@ fn multi_spec_long_mixed_statement_preserves_each_action() {
                 ..
             }
         ] if column.name == "d"
-            && name == "a"
-            && z == "z"
+            && name == &["a"][..]
+            && z == &["z"][..]
             && e.name == "e"
             && i2 == "i2"
             && f.name == "f"
-            && b == "b"
+            && b == &["b"][..]
             && i1 == "i1"
             && c.name == "c"
     ));

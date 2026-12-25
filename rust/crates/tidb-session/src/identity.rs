@@ -459,7 +459,10 @@ impl Session {
         {
             return Ok(());
         }
-        let requests = self.collect_table_privileges_in(stmt, false, in_explain)?;
+        let ctx = self
+            .statement_context_for_stmt(stmt, false)
+            .with_in_explain_stmt(in_explain);
+        let requests = self.collect_table_privileges_in(stmt, &ctx)?;
         self.check_table_privilege_requests(&requests)
     }
 
@@ -488,29 +491,54 @@ impl Session {
         stmt: &tidb_ast::Stmt,
         preparing: bool,
     ) -> Result<Vec<tidb_executor::table_privilege::TablePrivilegeRequest>, DriverError> {
-        self.collect_table_privileges_in(stmt, preparing, false)
+        let ctx = self.statement_context_for_stmt(stmt, false);
+        if preparing {
+            self.collect_table_privileges_in(stmt, &Self::with_unbound_params(ctx, stmt))
+        } else {
+            self.collect_table_privileges_in(stmt, &ctx)
+        }
+    }
+
+    /// Go initializes each PREPARE marker to NULL before building its plan.
+    /// EXECUTE uses the actual bound statement values.
+    fn with_unbound_params(
+        ctx: tidb_sessionctx::StmtContext,
+        stmt: &tidb_ast::Stmt,
+    ) -> tidb_sessionctx::StmtContext {
+        ctx.with_prepared_params(
+            vec![tidb_datatype::Datum::Null; tidb_executor::parsed_parameter_count(stmt)].into(),
+        )
+    }
+
+    /// [`Self::collect_table_privileges`] of a statement being prepared. For
+    /// an INSERT, UPDATE or DELETE this is Go `GeneratePlanCacheStmtWithAST`'s
+    /// only build, whose warnings PREPARE reports. A text `PREPARE` builds
+    /// under its own statement context (`ResetContextOfStmt`'s default arm),
+    /// which ignores truncation.
+    pub(crate) fn collect_prepared_privileges(
+        &mut self,
+        stmt: &tidb_ast::Stmt,
+        in_prepare_stmt: bool,
+    ) -> Result<Vec<tidb_executor::table_privilege::TablePrivilegeRequest>, DriverError> {
+        let mut ctx = Self::with_unbound_params(self.statement_context_for_stmt(stmt, false), stmt);
+        if in_prepare_stmt {
+            ctx = ctx.with_truncate_level(tidb_exprctx::ErrorLevel::Ignore);
+        }
+        let requests = self.collect_table_privileges_in(stmt, &ctx)?;
+        if matches!(stmt, tidb_ast::Stmt::Dml(_)) {
+            self.drain_eval_warnings(&ctx);
+        }
+        Ok(requests)
     }
 
     fn collect_table_privileges_in(
         &self,
         stmt: &tidb_ast::Stmt,
-        preparing: bool,
-        in_explain: bool,
+        ctx: &tidb_sessionctx::StmtContext,
     ) -> Result<Vec<tidb_executor::table_privilege::TablePrivilegeRequest>, DriverError> {
         self.deny_missing_tables_without_privileges(stmt, None)?;
         // Both resolvers plan against the same catalog image the executor will
         // use, under the statement's own context.
-        let mut ctx = self
-            .statement_context_for_stmt(stmt, false)
-            .with_in_explain_stmt(in_explain);
-        if preparing {
-            // Go initializes each PREPARE marker to NULL before building
-            // its plan. EXECUTE uses the actual bound statement values.
-            ctx = ctx.with_prepared_params(
-                vec![tidb_datatype::Datum::Null; tidb_executor::parsed_parameter_count(stmt)]
-                    .into(),
-            );
-        }
         tidb_executor::table_privilege::required_table_privileges(
             stmt,
             &self.vars.current_db,
@@ -520,16 +548,16 @@ impl Session {
                         dml,
                         catalog,
                         &self.vars.current_db,
-                        &ctx,
+                        ctx,
                     )
                 })
             },
             |query| {
                 self.with_planning_catalog(|catalog| {
-                    tidb_executor::driver::query_visit_info(query, catalog, &self.vars.current_db, &ctx)
+                    tidb_executor::driver::query_visit_info(query, catalog, &self.vars.current_db, ctx)
                 })
             },
-            |stmt| self.statement_visit_infos(stmt, &ctx),
+            |stmt| self.statement_visit_infos(stmt, ctx),
         )
     }
 
@@ -693,8 +721,9 @@ impl Session {
         // the funnel's compile phase takes over (`take_precompiled_preprocess`).
         let mut walked = stmt.clone();
         let scan = tidb_planner::preprocess::preprocess(&mut walked, &*self)
-            .and_then(|scan| scan.check_param_marker().map(|()| scan))
             .map_err(tidb_executor::driver::planner_error_to_driver)?;
+        self.check_param_marker(&scan)?;
+        self.deny_missing_tables_without_privileges(stmt, None)?;
         // What the build notes is filed by the executor's own compile, which
         // builds the plan again; a DDL job's lowering notes its own.
         let Some((plan, visits, build_ctx)) = self.build_statement_plan(stmt)? else {
@@ -752,6 +781,7 @@ impl Session {
         DriverError,
     > {
         self.validate_ddl_preprocess(stmt)?;
+        self.deny_missing_tables_without_privileges(stmt, None)?;
         self.build_statement_plan(stmt)
     }
 
@@ -808,24 +838,14 @@ impl Session {
     /// walk found (`PreprocessorReturn::table_names`): while each resolves, as
     /// nearly always, no table is missing and the statement is not walked
     /// again.
-    fn deny_missing_tables_without_privileges(
+    pub(crate) fn deny_missing_tables_without_privileges(
         &self,
         stmt: &tidb_ast::Stmt,
         table_names: Option<&[(String, String)]>,
     ) -> Result<(), DriverError> {
-        let Some((_, user, host)) = self.privilege_context() else {
+        if self.privilege_context().is_none() {
             return Ok(());
-        };
-        let command = match stmt {
-            tidb_ast::Stmt::Query(_) => "SELECT",
-            tidb_ast::Stmt::Dml(dml) => match &**dml {
-                tidb_ast::DmlStmt::Insert(_) => "INSERT",
-                tidb_ast::DmlStmt::Update(_) => "UPDATE",
-                tidb_ast::DmlStmt::Delete(_) => "DELETE",
-                _ => return Ok(()),
-            },
-            _ => return Ok(()),
-        };
+        }
         if let Some(names) = table_names {
             let catalog = self.lock_catalog()?;
             let mut ids = self.statement_handles.mdl_name_ids.borrow_mut();
@@ -836,36 +856,14 @@ impl Session {
                 return Ok(());
             }
         }
-        let (user, host) = (user.to_owned(), host.to_owned());
-        let missing: Vec<(String, String)> = {
-            let catalog = self.lock_catalog()?;
-            // Go's preprocessor resolves every `TableName`, an INSERT's
-            // target first.
-            let insert_target = match stmt {
-                tidb_ast::Stmt::Dml(dml) => match &**dml {
-                    tidb_ast::DmlStmt::Insert(insert) => {
-                        tidb_executor::table_privilege::split_path(&insert.table, &self.vars.current_db)
-                    }
-                    _ => None,
-                },
-                _ => None,
-            };
-            insert_target
-                .into_iter()
-                .chain(tidb_executor::table_privilege::read_tables(stmt, &self.vars.current_db))
-                .filter(|(schema, table)| {
-                    catalog.table_in(schema, table).is_none()
-                        && !self.is_local_temporary_table(schema, table)
-                })
-                .collect()
-        };
-        for (schema, table) in missing {
-            if !self.has_any_scoped_privilege(&schema, &table, u64::MAX) {
-                return Err(DriverError::from(
-                    tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(
-                        &[command.into(), user.into(), host.into(), table.into()],
-                    ),
-                ));
+        for (path, verb) in tidb_planner::preprocess::table_names_by_verb(stmt) {
+            // Only the refusal: the statement's own executor reports a table
+            // that is merely missing.
+            if let Err(error) = tidb_planner::preprocess::PreprocessContext::table_by_name(self, &path, verb) {
+                let error = tidb_executor::driver::planner_error_to_driver(error).to_mysql_error();
+                if error.code == tidb_errno::errcode::ErrTableaccessDenied {
+                    return Err(error.into());
+                }
             }
         }
         Ok(())
@@ -898,14 +896,24 @@ impl Session {
             .map_err(tidb_executor::driver::planner_error_to_driver)
     }
 
+    /// Refuses a parameter marker outside PREPARE and EXECUTE, where it has
+    /// no value.
+    pub(crate) fn check_param_marker(
+        &self,
+        scan: &tidb_planner::preprocess::PreprocessorReturn,
+    ) -> Result<(), DriverError> {
+        if tidb_planner::preprocess::PreprocessContext::in_prepare(self) {
+            return Ok(());
+        }
+        scan.check_param_marker()
+            .map_err(tidb_executor::driver::planner_error_to_driver)
+    }
+
     /// Go `Preprocess`, whose errors precede both grant checking and
     /// implicit commits.
     pub fn validate_ddl_preprocess(&mut self, stmt: &tidb_ast::Stmt) -> Result<(), DriverError> {
         let mut scan = self.ddl_preprocess(stmt)?;
-        if !tidb_planner::preprocess::PreprocessContext::in_prepare(self) {
-            scan.check_param_marker()
-                .map_err(tidb_executor::driver::planner_error_to_driver)?;
-        }
+        self.check_param_marker(&scan)?;
         self.record_preprocess_effects(&mut scan);
         Ok(())
     }
@@ -1875,6 +1883,10 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
 
     fn in_prepare(&self) -> bool {
         self.in_prepare || self.binary_prepared_execution
+    }
+
+    fn preprocessed_at_prepare(&self) -> bool {
+        self.executing_preprocessed
     }
 
     fn table_by_name(&self, path: &[tidb_ast::Name], verb: &'static str) -> Result<(), tidb_planner_core_base::PlanError> {

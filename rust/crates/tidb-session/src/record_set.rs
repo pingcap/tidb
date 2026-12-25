@@ -74,7 +74,7 @@ impl tidb_executor::record_set::RecordSetSession for Session {
     }
 
     fn finish_statement_state(&mut self, result: &Result<StatementCompletion, DriverError>) {
-        Session::finish_statement_state(self, result);
+        Session::finish_statement_state(self, result, true);
     }
 
     fn set_found_rows(&mut self, rows: u64) {

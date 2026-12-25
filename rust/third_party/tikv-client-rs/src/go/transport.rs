@@ -35,11 +35,12 @@ pub struct Tls {
 }
 
 pub struct Transport {
-    /// A connection dialed now (grpc-go `DialContext` with `WithBlock`):
-    /// TiKV's, whose `NewRPCClient` connects before the first request.
+    /// A connection dialed now, for a pool that takes over from one in use:
+    /// a thread's own, which the store's serves until then.
     pub connect: fn(Settings) -> BoxFuture<'static, crate::Result<Channel>>,
     /// A connection dialed by its first call and redialed by the first call
-    /// after it ends (grpc-go's non-blocking `DialContext`): the PD client's
+    /// after it ends (grpc-go's non-blocking `DialContext`): a store's
+    /// (client-go `connPool.Init`) and the PD client's
     /// (`grpcutil.GetClientConn`).
     pub connect_lazy: fn(Settings) -> Channel,
     pub spawn: fn(Job),
@@ -92,6 +93,41 @@ impl std::fmt::Debug for Channel {
 }
 
 impl Channel {
+    /// This channel, with `name: value` in the headers of every call and raw
+    /// stream (`metadata.AppendToOutgoingContext` before each of them).
+    pub(crate) fn with_header(self, name: http::HeaderName, value: http::HeaderValue) -> Self {
+        let add = move |headers: &mut http::HeaderMap| {
+            headers.insert(name.clone(), value.clone());
+        };
+        match self {
+            Self::Tonic(channel) => Self::Shared(Arc::new(move |mut req| {
+                add(req.headers_mut());
+                let mut channel = channel.clone();
+                Box::pin(async move {
+                    std::future::poll_fn(|cx| channel.poll_ready(cx)).await?;
+                    channel.call(req).await.map_err(Into::into)
+                })
+            })),
+            Self::Shared(send) => Self::Shared(Arc::new(move |mut req| {
+                add(req.headers_mut());
+                send(req)
+            })),
+            Self::Streams { call, open } => {
+                let add_to_stream = add.clone();
+                Self::Streams {
+                    call: Arc::new(move |mut req| {
+                        add(req.headers_mut());
+                        call(req)
+                    }),
+                    open: Arc::new(move |mut req| {
+                        add_to_stream(req.headers_mut());
+                        open(req)
+                    }),
+                }
+            }
+        }
+    }
+
     /// The channel's raw stream opener, when it has one.
     pub(crate) fn raw_streams(
         &self,

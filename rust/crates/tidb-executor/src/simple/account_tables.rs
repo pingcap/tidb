@@ -85,36 +85,6 @@ pub fn sql_str(value: &str) -> String {
     out
 }
 
-/// Renders one JSON string literal -- the role Go's `json.Marshal(oldPwd)`
-/// plays in `buildAdditionalPasswordEntry` and `GlobalPrivValue`. Escapes what
-/// `encoding/json` escapes: quote, backslash, control characters (`\b`, `\f`,
-/// `\n`, `\r`, `\t` short forms), and the HTML-safe set `<`, `>`, `&`,
-/// U+2028 and U+2029.
-pub fn json_string_literal(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '<' | '>' | '&' | '\u{2028}' | '\u{2029}' => {
-                out.push_str(&format!("\\u{:04x}", ch as u32));
-            }
-            control if (control as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", control as u32));
-            }
-            _ => out.push(ch),
-        }
-    }
-    out.push('"');
-    out
-}
-
 /// Which statement writes an account's `mysql.global_priv` row: Go's GRANT,
 /// CREATE USER and ALTER USER each use their own statement form.
 pub enum GlobalPrivWrite {
@@ -144,7 +114,7 @@ fn go_global_priv_json(json: &str) -> String {
                 fields.push(format!("\"{key}\":{number}"));
             }
             Some(serde_json::Value::String(text)) if !text.is_empty() => {
-                fields.push(format!("\"{key}\":{}", json_string_literal(text)));
+                fields.push(format!("\"{key}\":{}", tidb_goruntime::go_json_literal(text)));
             }
             _ => {}
         }
@@ -273,6 +243,32 @@ pub trait UserTableExec: AccountSession {
     ) -> Result<bool, DriverError> {
         let policy = self.username_policy();
         retry_username_variants(&policy, name, |user| self.user_exists(user, host))
+    }
+
+    fn user_exists_internal_with_retry_variants(
+        &mut self,
+        name: &mut String,
+        host: &str,
+    ) -> Result<Option<(String, String)>, DriverError> {
+        let policy = self.username_policy();
+        let mut row = None;
+        retry_username_variants(&policy, name, |user| {
+            row = self.user_exists_internal(user, host)?;
+            Ok(row.is_some())
+        })?;
+        Ok(row)
+    }
+
+    /// Go `userExistsInternal`: the account's plugin and authentication
+    /// string from its row, locked in the statement's own transaction;
+    /// `None` without a row.
+    fn user_exists_internal(&mut self, user: &str, host: &str) -> Result<Option<(String, String)>, DriverError> {
+        let rows = self.user_table_rows(&format!(
+            "SELECT plugin, authentication_string FROM mysql.user WHERE User={} AND Host={} FOR UPDATE;",
+            sql_str(user),
+            sql_str(&host.to_lowercase())
+        ))?;
+        Ok(rows.first().map(|row| (datum_text(&row[0]), datum_text(&row[1]))))
     }
 
     /// Go `isRole`: a locked account with an expired password.

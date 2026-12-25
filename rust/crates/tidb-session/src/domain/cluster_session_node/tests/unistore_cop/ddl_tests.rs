@@ -4238,7 +4238,7 @@ fn table_metadata_answers_follow_go() {
         .unwrap_err();
     let fulltext = format!("{fulltext:?}");
     assert!(
-        fulltext.contains("FULLTEXT index is only supported in starter deployment mode"),
+        fulltext.contains("Unsupported add columnar index: unsupported TiFlash store count is 0"),
         "{fulltext}"
     );
     let invisible = session

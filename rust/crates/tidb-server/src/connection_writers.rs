@@ -39,28 +39,6 @@ use crate::resultset_writer::{ResultSetSink, SinkWriteError};
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_variable::wire_status::WireStatus;
 
-/// Writes the OK packet that answers a successful prepared write.
-pub(crate) fn write_affected_rows_ok<O: ConnectionPacketOutput + ?Sized>(
-    output: &mut O,
-    sequence: u8,
-    affected_rows: u64,
-    last_insert_id: u64,
-    status: WireStatus,
-    warnings: u16,
-    protocol_41: bool,
-) -> Result<(), MysqlConnectionError> {
-    write_affected_rows_ok_with_info(
-        output,
-        sequence,
-        affected_rows,
-        last_insert_id,
-        status,
-        warnings,
-        protocol_41,
-        &[],
-    )
-}
-
 /// Writes an OK packet with the Go-compatible length-encoded info string.
 fn push_lenenc_u64_buf(buf: &mut [u8], pos: &mut usize, value: u64) {
     if value < 251 {
@@ -126,13 +104,12 @@ pub(crate) fn write_affected_rows_ok_with_info<O: ConnectionPacketOutput + ?Size
     write_payload(output, sequence, &payload)
 }
 
-pub(crate) fn prepared_statement_id(payload: &[u8]) -> Result<u32, &'static str> {
-    let bytes = payload.get(..4).ok_or("truncated prepared statement ID")?;
-    let statement_id = u32::from_le_bytes(bytes.try_into().expect("four-byte statement ID"));
-    if statement_id == 0 {
-        return Err("prepared statement ID must be nonzero");
-    }
-    Ok(statement_id)
+/// Go `mysql.ErrMalformPacket` as `clientConn.writeError` sends it.
+pub(crate) fn write_malformed_packet<O: ConnectionPacketOutput + ?Sized>(
+    output: &mut O,
+    protocol_41: bool,
+) -> Result<(), MysqlConnectionError> {
+    write_error(output, 1, crate::mysql_connection::ER_UNKNOWN_ERROR, *b"HY000", tidb_mysql::errors::ERR_MALFORM_PACKET, protocol_41)
 }
 
 pub(crate) fn prepared_parameter_column() -> ColumnInfo {

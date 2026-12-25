@@ -296,10 +296,6 @@ fn materialize_with_json(fields: &[(String, String)]) -> String {
     ))
 }
 
-fn json_string(text: &str) -> String {
-    tidb_stringutil::go_json_marshal(&serde_json::Value::String(text.to_owned()))
-}
-
 fn varchar() -> FieldType {
     FieldType::new(FieldTypeCode::VarString)
 }
@@ -491,9 +487,9 @@ pub fn json_format(
     fn annotation(key: &str, value: Option<&str>) -> String {
         let value = value.map_or_else(
             || "null".to_owned(),
-            |value| json_string(&base64(value.as_bytes())),
+            |value| tidb_goruntime::go_json_literal(&base64(value.as_bytes())),
         );
-        format!("{{\"Key\":{},\"Value\":{value}}}", json_string(key))
+        format!("{{\"Key\":{},\"Value\":{value}}}", tidb_goruntime::go_json_literal(key))
     }
     fn node(
         span: &Span,
@@ -580,23 +576,44 @@ pub fn render(
     }
 }
 
-/// Go `TraceExec` argument checks, before the statement runs.
+/// Go `Compile` of a TRACE: `Preprocess`, which walks the traced statement
+/// too, and `buildTrace`.
 ///
 /// # Errors
-/// Go's message for an unknown format or plan target.
-pub fn check_options(trace: &tidb_ast::TraceStmt) -> Result<(), String> {
+/// What the preprocessor refuses in the traced statement, or Go's message for
+/// an unknown format or plan target.
+pub fn check(
+    trace: &tidb_ast::TraceStmt,
+    ctx: &dyn tidb_planner::preprocess::PreprocessContext,
+) -> Result<(), crate::DriverError> {
+    tidb_planner::preprocess::preprocess_traced(&trace.statement, ctx)
+        .map_err(crate::driver::planner_error_to_driver)?;
+    check_options(trace).map_err(|message| crate::DriverError::Mysql(crate::MysqlError::unknown(message)))
+}
+
+/// Go `buildTrace`'s argument checks.
+fn check_options(trace: &tidb_ast::TraceStmt) -> Result<(), String> {
     if trace.trace_plan {
-        if !trace.trace_plan_target.is_empty()
-            && !trace.trace_plan_target.eq_ignore_ascii_case("estimation")
-        {
-            return Err("trace plan target should only be 'estimation'".to_owned());
-        }
-        return Err("this feature has been deprecated".to_owned());
+        return match trace.trace_plan_target.as_str() {
+            "" | "estimation" | "debug" => Ok(()),
+            _ => Err("trace plan target should only be 'estimation'".to_owned()),
+        };
     }
-    match trace.format.to_lowercase().as_str() {
-        "" | "row" | "json" | "log" => Ok(()),
+    match trace.format.as_str() {
+        "row" | "json" | "log" => Ok(()),
         _ => Err("trace format should be one of 'row', 'log' or 'json'".to_owned()),
     }
+}
+
+/// Go `TraceExec.Next` of `TRACE PLAN`.
+///
+/// # Errors
+/// Always for `TRACE PLAN`: the optimizer trace is gone.
+pub fn refuse_trace_plan(trace: &tidb_ast::TraceStmt) -> Result<(), String> {
+    if trace.trace_plan {
+        return Err("this feature has been deprecated".to_owned());
+    }
+    Ok(())
 }
 
 /// The traced statement's text as written (Go's `QueryString`), falling back

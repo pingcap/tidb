@@ -18,7 +18,6 @@
 //! adapter arguments do not define another TOML schema.
 
 use std::fmt;
-use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -99,8 +98,9 @@ pub struct NodeConfig {
     /// Go `cfg.IsolationRead.Engines` (default `tikv,tiflash,tidb`), the
     /// startup value of `@@tidb_isolation_read_engines`.
     pub isolation_read_engines: Vec<String>,
-    /// Address on which MySQL protocol connections are accepted.
-    pub host: IpAddr,
+    /// Go `cfg.Host`: the address or host name on which MySQL protocol
+    /// connections are accepted.
+    pub host: String,
     /// Go `--advertise-address`: the address a PEER should dial, which is
     /// what this node publishes in `/tidb/server/info`. Go resolves an
     /// unset one from the bind host unless that host is the wildcard, and
@@ -142,6 +142,10 @@ pub struct NodeConfig {
     /// Go `parseDuration(cfg.Performance.PlanReplayerGCLease)`, which
     /// `main` stores with `vardef.SetPlanReplayerGCLease`.
     pub plan_replayer_gc_lease: Duration,
+    /// Go `performance.bind-info-lease`; zero stops the binding refresh.
+    pub bind_info_lease: Duration,
+    /// Go `tikv-client.commit-timeout`.
+    pub commit_timeout: Duration,
     /// Server certificate for inbound TLS on the MySQL port (TiDB's
     /// `[security] ssl-cert`). `None` with [`Self::auto_tls`] set generates a
     /// self-signed pair instead.
@@ -349,7 +353,7 @@ impl NodeConfig {
             store => return Err(NodeConfigError::UnsupportedStore(store.to_owned())),
         };
         let skip_grant_table = global_config.security.skip_grant_table;
-        let host = parse_ip("--host", &global_config.host)?;
+        let host = nonempty(global_config.host.clone()).ok_or_else(|| invalid("--host", "must not be empty"))?;
         let port = u16::try_from(global_config.port)
             .map_err(|_| invalid("-P", "expected a port number"))?;
         let pd_endpoints = match store_kind {
@@ -361,6 +365,9 @@ impl NodeConfig {
         };
         let schema_lease = parse_file_schema_lease(&global_config.lease)?;
         let stats_lease = parse_stats_lease(&global_config.performance.stats_lease)?;
+        let bind_info_lease =
+            parse_lease_duration("performance.bind-info-lease", &global_config.performance.bind_info_lease)?;
+        let commit_timeout = parse_lease_duration("tikv-client.commit-timeout", &global_config.tikv_client.commit_timeout)?;
         let plan_replayer_gc_lease = parse_lease_duration(
             "performance.plan-replayer-gc-lease",
             &global_config.performance.plan_replayer_gc_lease,
@@ -381,12 +388,14 @@ impl NodeConfig {
             quota_bytes: global_config.temp_storage_quota,
             encryption: spill_encryption,
         };
-        let cluster_security = build_cluster_security(
-            nonempty(global_config.security.cluster_ssl_ca.clone()),
-            nonempty(global_config.security.cluster_ssl_cert.clone()),
-            nonempty(global_config.security.cluster_ssl_key.clone()),
+        // Go `Security.ClusterSecurity`: every combination is taken, and
+        // `ToTLSConfig` reads what it needs of it.
+        let cluster_security = ClusterSecurity::new(
+            global_config.security.cluster_ssl_ca.clone(),
+            global_config.security.cluster_ssl_cert.clone(),
+            global_config.security.cluster_ssl_key.clone(),
             global_config.security.cluster_verify_cn.clone(),
-        )?;
+        );
         let status_port = u16::try_from(global_config.status.status_port)
             .map_err(|_| invalid("--status", "expected a port number"))?;
         // Empty instance strings mean "leave the system-variable default" in
@@ -431,6 +440,8 @@ impl NodeConfig {
             run_ddl: global_config.instance.tidb_enable_ddl.load(),
             stats_lease,
             plan_replayer_gc_lease,
+            bind_info_lease,
+            commit_timeout,
             ssl_cert: nonempty(global_config.security.ssl_cert.clone()).map(PathBuf::from),
             ssl_key: nonempty(global_config.security.ssl_key.clone()).map(PathBuf::from),
             ssl_ca: nonempty(global_config.security.ssl_ca.clone()).map(PathBuf::from),
@@ -461,12 +472,6 @@ impl NodeConfig {
     }
 }
 
-fn parse_ip(option: &str, value: &str) -> Result<IpAddr, NodeConfigError> {
-    value
-        .parse()
-        .map_err(|_| invalid(option, "expected an IP address"))
-}
-
 fn parse_pd_endpoints(value: String) -> Result<Vec<String>, NodeConfigError> {
     let endpoints = value
         .split(',')
@@ -490,46 +495,6 @@ fn parse_pd_endpoints(value: String) -> Result<Vec<String>, NodeConfigError> {
     Ok(endpoints)
 }
 
-/// Assembles the cluster transport security from the parsed `[security]`
-/// options, mirroring client-go's `Security.ToTLSConfig`: TLS engages only
-/// when a CA is set, and the client key pair is loaded only when both the
-/// cert and key are present. A cert or key without a CA, or one without the
-/// other, is a misconfiguration the node rejects at startup rather than
-/// silently ignore.
-fn build_cluster_security(
-    ca: Option<String>,
-    cert: Option<String>,
-    key: Option<String>,
-    verify_cn: Vec<String>,
-) -> Result<ClusterSecurity, NodeConfigError> {
-    if ca.is_none() && (cert.is_some() || key.is_some()) {
-        return Err(invalid(
-            "security.cluster-ssl-ca",
-            "cluster TLS material requires cluster-ssl-ca; without a CA the transport stays plaintext",
-        ));
-    }
-    match (&cert, &key) {
-        (Some(_), None) => {
-            return Err(invalid(
-                "security.cluster-ssl-key",
-                "cluster-ssl-cert requires cluster-ssl-key",
-            ))
-        }
-        (None, Some(_)) => {
-            return Err(invalid(
-                "security.cluster-ssl-cert",
-                "cluster-ssl-key requires cluster-ssl-cert",
-            ))
-        }
-        _ => {}
-    }
-    Ok(ClusterSecurity::new(
-        ca.unwrap_or_default(),
-        cert.unwrap_or_default(),
-        key.unwrap_or_default(),
-        verify_cn,
-    ))
-}
 /// An option whose value the node refuses, and why.
 pub fn invalid(option: &str, reason: &str) -> NodeConfigError {
     NodeConfigError::InvalidValue {

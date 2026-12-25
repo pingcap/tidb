@@ -203,7 +203,6 @@ pub fn build_handle_cols_for_split(tb_info: &TableInfo) -> Result<SplitHandleCol
         &tidb_table::table_from_meta::AutoIdSource::Unavailable,
     )
     .map(|table| SplitHandleCols::Common(Box::new(table)))
-    .map_err(MysqlError::unknown)
 }
 
 fn handle_bytes(handle: &RecordHandle) -> &[u8] {
@@ -309,10 +308,8 @@ pub fn get_split_index_keys(
     let table = tidb_table::table_from_meta::table_from_meta(
         tb_info,
         &tidb_table::table_from_meta::AutoIdSource::Unavailable,
-    )
-    .map_err(MysqlError::unknown)?;
-    let index = tidb_table::table_from_meta::kv_index(index_info, table.deletable_columns())
-        .map_err(MysqlError::unknown)?;
+    )?;
+    let index = tidb_table::table_from_meta::kv_index(index_info, table.deletable_columns())?;
     let gen_index_key = |values: &[Datum]| {
         // Go `GenIndexKey` with `kv.IntHandle(math.MinInt64)`, which does not
         // affect the split point.
@@ -338,7 +335,8 @@ pub fn get_split_index_keys(
 }
 
 /// Go `datumSliceToString`.
-fn datum_slice_to_string(ds: &[Datum]) -> String {
+#[must_use]
+pub fn datum_slice_to_string(ds: &[Datum]) -> String {
     let mut parts = Vec::with_capacity(ds.len());
     for d in ds {
         match d.sql_string() {

@@ -422,7 +422,7 @@ pub fn selectivity(
     }
 
     // The full set; `remained` holds at most 63 conditions.
-    let mut mask: i64 = (1_i64 << remained.len()) - 1;
+    let mut mask: i64 = (1_i64 << remained.len()).wrapping_sub(1);
     for set in get_usable_sets_by_greedy(&mut nodes) {
         mask &= !set.mask;
         ret *= set.selectivity;
@@ -590,7 +590,14 @@ pub fn selectivity(
                         mask &= !(1 << offset);
                         false
                     }
-                    _ => true,
+                    Ok(None) => true,
+                    Err(error) => {
+                        ctx.evaluate.append_warning(
+                            1105,
+                            &format!("Error when using TopN-assisted estimation: {error}"),
+                        );
+                        true
+                    }
                 }
             });
         }

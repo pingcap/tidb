@@ -15,7 +15,7 @@
 //! SET payloads translated from
 //! `pkg/parser/set_explain_parser.go` and `pkg/parser/ast/misc.go`.
 
-use crate::util::{back_quote, escape_string_literal, redact_url};
+use crate::util::{back_quote, double_quotes, redact_url};
 use crate::Expr;
 
 /// Go `ast.SetNames`: the [`VariableAssignment::name`] of a `SET NAMES`
@@ -160,7 +160,7 @@ pub struct SetSessionStatesStmt {
 impl SetSessionStatesStmt {
     pub(crate) fn restore_into(&self, out: &mut String) {
         out.push_str("SET SESSION_STATES '");
-        out.push_str(&escape_string_literal(&self.session_states));
+        out.push_str(&double_quotes(&self.session_states));
         out.push('\'');
     }
 }

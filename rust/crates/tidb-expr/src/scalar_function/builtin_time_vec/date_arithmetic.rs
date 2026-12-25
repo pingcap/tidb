@@ -205,7 +205,7 @@ fn interval(unit: &str, value: Datum, decimal: i64, ctx: &dyn Columns) -> Result
         Datum::Null => return Ok(Datum::Null),
         Datum::Int(value) => value.to_string(),
         Datum::UInt(value) => value.to_string(),
-        Datum::Real(value) => tidb_goruntime::go_strconv::format_float(
+        Datum::Real(value) => tidb_go_strconv::format_float(
             value,
             b'f',
             i32::try_from(decimal).unwrap_or(-1),
@@ -291,8 +291,7 @@ fn date(unit: &str, value: Datum, ctx: &dyn Columns) -> Result<Datum, EvalError>
             tidb_datatype::parse_time_from_decimal(number, zero, invalid, &zone)
         }
         value => {
-            let bytes = crate::arg_eval_type::eval_string(value)?.expect("date string");
-            let text = tidb_goruntime::GoString::from_bytes(bytes).to_utf8_lossy_go();
+            let text = crate::arg_eval_type::eval_string(value)?.expect("date string");
             let kind = if !clock && tidb_datatype::is_date_format(&text) {
                 TimeType::Date
             } else {
@@ -327,8 +326,7 @@ fn date(unit: &str, value: Datum, ctx: &dyn Columns) -> Result<Datum, EvalError>
                     }
                 }
                 _ => {
-                    let bytes = crate::arg_eval_type::eval_string(&value)?.expect("date string");
-                    let text = tidb_goruntime::GoString::from_bytes(bytes).to_utf8_lossy_go();
+                    let text = crate::arg_eval_type::eval_string(&value)?.expect("date string");
                     tidb_datatype::parse_time_error_text(
                         &text,
                         TimeType::DateTime,
@@ -406,8 +404,20 @@ fn operation(
             tidb_datatype::MySqlDuration::from_raw_parts(value.nanoseconds(), field.decimal()),
         ));
     }
-    if matches!(date, Datum::Duration(_)) {
-        date = crate::cast::cast_arg_as_datetime(&date, function.args[0].static_type(), ctx)?;
+    if let Datum::Duration(duration) = date {
+        // Go `Duration.ConvertToTime`: today by the clock, whatever
+        // `@@timestamp` says.
+        let today = chrono::Utc::now().with_timezone(&ctx.time_zone());
+        let flags = ctx.type_flags();
+        date = duration
+            .convert_to_time(
+                today,
+                TimeType::DateTime,
+                flags.ignore_zero_in_date_err(),
+                flags.ignore_invalid_date_err(),
+            )
+            .map(Datum::Time)
+            .map_err(|error| EvalError::Raw(error.to_string()))?;
     }
     let Datum::Time(time) = date else {
         return Ok(Datum::Null);

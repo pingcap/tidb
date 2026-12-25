@@ -30,6 +30,20 @@ pub fn check_column_qualifier(
     check_column_qualifier_part(qualifier, 1, table, false)
 }
 
+/// Go `ChangeColumn`'s checks: both database names, new column first, then both
+/// table names.
+pub fn check_change_column_qualifiers(
+    new: &[tidb_ast::Name],
+    old: &[tidb_ast::Name],
+    database: &str,
+    table: &str,
+) -> Result<(), MysqlError> {
+    check_column_qualifier_part(new, 2, database, true)?;
+    check_column_qualifier_part(old, 2, database, true)?;
+    check_column_qualifier_part(new, 1, table, false)?;
+    check_column_qualifier_part(old, 1, table, false)
+}
+
 /// One part of a column qualifier: the schema (`from_end == 2`, written as
 /// `db.t.c`) or the table (`from_end == 1`), compared case-insensitively
 /// with the altered table's, `ErrWrongDBName` / `ErrWrongTableName` when it

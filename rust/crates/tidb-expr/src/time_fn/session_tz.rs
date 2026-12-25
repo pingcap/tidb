@@ -35,7 +35,7 @@
 //! - The zero-argument `UNIX_TIMESTAMP()` needs the statement clock and
 //!   declines when [`Columns::now`] is absent.
 
-use chrono::{Datelike, NaiveDateTime, Timelike, Utc};
+use chrono::{Datelike, NaiveDateTime, Offset as _, TimeZone as _, Timelike, Utc};
 
 use tidb_datatype::SessionTimeZone;
 use crate::{Columns, Datum, Decimal, EvalError};
@@ -47,15 +47,9 @@ const MAX_UNIX_MICROS: i64 = 32_536_771_199_999_999;
 
 /// Renders the instant `secs`+`micros` (unix epoch) as a local wall clock in
 /// the session zone.
-fn instant_to_local(secs: i64, micros: u32, tz: &SessionTimeZone) -> Option<NaiveDateTime> {
-    let utc = chrono::DateTime::<Utc>::from_timestamp(secs, micros * 1000)?;
-    Some(match tz {
-        SessionTimeZone::Local => utc.with_timezone(&chrono::Local).naive_local(),
-        SessionTimeZone::Fixed { offset_secs, .. } => {
-            (utc + chrono::Duration::seconds(i64::from(*offset_secs))).naive_utc()
-        }
-        SessionTimeZone::Named(tz) => named_to_local(tz, utc),
-    })
+fn instant_to_local(secs: i64, micros: u32, zone: &SessionTimeZone) -> Option<NaiveDateTime> {
+    let utc = chrono::DateTime::<Utc>::from_timestamp(secs, micros * 1000)?.naive_utc();
+    Some(utc + zone.offset_from_utc_datetime(&utc).fix())
 }
 
 /// Builds the packed result of Go `evalFromUnixTime` after decimal conversion.
@@ -97,17 +91,10 @@ pub(crate) fn unix_timestamp_current(_: &[Datum], cols: &dyn Columns) -> Result<
 /// reads them; 0 is a value outside the range or one no Go time can hold.
 /// `adjust_gap` is `AdjustedGoTime` (the integer signature) against `GoTime`.
 pub(crate) fn unix_micros(core: CoreTime, zone: &SessionTimeZone, adjust_gap: bool) -> i64 {
-    let instant = match zone {
-        SessionTimeZone::Fixed { offset_secs, .. } => return fixed_unix_micros(core, *offset_secs),
-        SessionTimeZone::Named(tz) => core
-            .to_datetime(&Utc)
-            .ok()
-            .and_then(|wall| named_wall_clock(tz, wall.naive_utc(), adjust_gap)),
-        SessionTimeZone::Local => core
-            .to_datetime(&Utc)
-            .ok()
-            .and_then(|wall| local_to_instant(&chrono::Local, &wall.naive_utc(), adjust_gap)),
-    };
+    if let SessionTimeZone::Fixed { offset_secs, .. } = zone {
+        return fixed_unix_micros(core, *offset_secs);
+    }
+    let instant = if adjust_gap { core.adjusted_datetime(zone) } else { core.to_datetime(zone) };
     in_unix_range(instant.map_or(0, |instant| instant.timestamp_micros()))
 }
 
@@ -117,177 +104,6 @@ fn in_unix_range(micros: i64) -> i64 {
     } else {
         0
     }
-}
-
-/// Go `time.Date` for a NAMED zone: the instant a wall clock names.
-///
-/// chrono answers this as a three-way `LocalResult`, and mapping those three
-/// onto Go's answer case by case gets the AMBIGUOUS case wrong. On the autumn
-/// transition 02:30 occurs twice, and Go takes the SECOND occurrence --
-/// captured from a real session, `UNIX_TIMESTAMP('2025-10-26 02:30:00')` in
-/// `Europe/Paris` is 1761442200, an hour after chrono's `earliest`.
-///
-/// Go never chooses between occurrences at all, which is why a case analysis
-/// mis-models it: `time.Date` reads the offset in force at the wall clock
-/// READ AS UTC and subtracts it, re-reading the offset once if the result
-/// crossed a transition. The second occurrence is simply what that arithmetic
-/// produces. Doing the same here leaves one rule and no cases -- try that
-/// offset, then the offset at the instant it names, and take the first that
-/// renders back to the wall clock we started from.
-///
-/// A wall clock that renders back from NEITHER exists in no offset at all: it
-/// is inside a spring-forward gap, which is [`dst_gap_bound`]'s subject.
-pub(super) fn local_to_instant<TZ: chrono::TimeZone>(
-    tz: &TZ,
-    naive: &NaiveDateTime,
-    adjust_gap: bool,
-) -> Option<chrono::DateTime<Utc>> {
-    let first = *naive - chrono::Duration::seconds(i64::from(offset_at(tz, naive)));
-    let second = *naive - chrono::Duration::seconds(i64::from(offset_at(tz, &first)));
-    for candidate in [first, second] {
-        if candidate.and_utc().with_timezone(tz).naive_local() == *naive {
-            return Some(candidate.and_utc());
-        }
-    }
-    adjust_gap.then(|| dst_gap_bound(tz, naive)).flatten()
-}
-
-fn go_wall_clock_guess(tz: &chrono_tz::Tz, naive: NaiveDateTime) -> chrono::DateTime<Utc> {
-    let first = naive - chrono::Duration::seconds(i64::from(offset_at(tz, &naive)));
-    (naive - chrono::Duration::seconds(i64::from(offset_at(tz, &first)))).and_utc()
-}
-
-/// Resolves a local clock with Go Date's overlap choice. AdjustedGoTime is
-/// the variant that snaps a nonexistent clock to a nearby transition.
-pub(super) fn named_wall_clock(
-    tz: &chrono_tz::Tz,
-    naive: NaiveDateTime,
-    adjust_gap: bool,
-) -> Option<chrono::DateTime<Utc>> {
-    use chrono::{LocalResult, TimeZone as _};
-    if let Some(rules) = extended_zone(tz, naive.year()) {
-        return extended_wall_clock(&rules, naive, adjust_gap);
-    }
-    match tz.from_local_datetime(&naive) {
-        LocalResult::Single(value) => Some(value.with_timezone(&Utc)),
-        LocalResult::Ambiguous(_, _) => Some(go_wall_clock_guess(tz, naive)),
-        LocalResult::None if adjust_gap => {
-            let bound = chrono_tz::GapInfo::new(&naive, tz)?
-                .end?
-                .with_timezone(&Utc);
-            let normalized = go_wall_clock_guess(tz, naive);
-            ((bound - normalized).abs() <= chrono::Duration::hours(4)).then_some(bound)
-        }
-        LocalResult::None => None,
-    }
-}
-
-/// chrono-tz's generated recurring transitions stop after 2099. TZif's
-/// POSIX footer continues those rules and is also used by Go's time package.
-fn extended_zone(tz: &chrono_tz::Tz, year: i32) -> Option<jiff::tz::TimeZone> {
-    if year < 2100 {
-        return None;
-    }
-    jiff::tz::TimeZone::get(tz.name()).ok()
-}
-
-pub(super) fn named_to_local(tz: &chrono_tz::Tz, instant: chrono::DateTime<Utc>) -> NaiveDateTime {
-    if let Some(rules) = extended_zone(tz, instant.year()) {
-        if let Ok(stamp) =
-            jiff::Timestamp::new(instant.timestamp(), instant.timestamp_subsec_nanos() as i32)
-        {
-            let offset = rules.to_offset(stamp).seconds();
-            return (instant + chrono::Duration::seconds(i64::from(offset))).naive_utc();
-        }
-    }
-    instant.with_timezone(tz).naive_local()
-}
-
-fn extended_wall_clock(
-    tz: &jiff::tz::TimeZone,
-    wall: NaiveDateTime,
-    adjust_gap: bool,
-) -> Option<chrono::DateTime<Utc>> {
-    let wall = wall.and_utc();
-    let nanos = wall.timestamp_subsec_nanos();
-    let stamp = |second| jiff::Timestamp::new(second, nanos as i32).ok();
-    let secs = wall.timestamp();
-    let offset = |stamp| i64::from(tz.to_offset(stamp).seconds());
-    let first = stamp(secs - offset(stamp(secs)?))?;
-    let second = stamp(secs - offset(first))?;
-    if second.as_second() + offset(second) == secs {
-        return chrono::DateTime::from_timestamp(second.as_second(), nanos);
-    }
-    if !adjust_gap {
-        return None;
-    }
-    // AdjustedGoTime chooses the nearest end of the active zone period and
-    // rejects values farther than four hours away. Ties choose its start.
-    let before = tz.preceding(second).next().map(|t| t.timestamp());
-    let after = tz.following(second).next().map(|t| t.timestamp());
-    let bound = before
-        .into_iter()
-        .chain(after)
-        .min_by_key(|bound| (bound.as_nanosecond() - second.as_nanosecond()).abs())?;
-    if (bound.as_nanosecond() - second.as_nanosecond()).abs() > 14_400_000_000_000 {
-        return None;
-    }
-    chrono::DateTime::from_timestamp(bound.as_second(), bound.subsec_nanosecond() as u32)
-}
-
-/// The zone's offset east of UTC at a UTC instant (Go's `Location.lookup`).
-fn offset_at<TZ: chrono::TimeZone>(tz: &TZ, instant: &NaiveDateTime) -> i32 {
-    use chrono::Offset as _;
-    tz.offset_from_utc_datetime(instant).fix().local_minus_utc()
-}
-
-/// Go `types.CoreTime.AdjustedGoTime` (`pkg/types/core_time.go`), reached
-/// from `adjustTimestampErrForDST` whenever a TIMESTAMP's wall clock falls in
-/// a daylight-saving gap.
-///
-/// Go does not reject such a value. `time.Date` normalizes it into the new
-/// offset, `ZoneBounds` then names the transition either side of that
-/// instant, and the CLOSER bound becomes the answer -- unless both are more
-/// than four hours away, which is Go's own guard against a zone whose
-/// transition this heuristic would not really be describing.
-///
-/// `2025-03-30 02:30:00` in `Europe/Paris` is the recorded case: the clock
-/// jumps 02:00 -> 03:00, so the value lands on the transition itself and
-/// `UNIX_TIMESTAMP` answers 1743296400 rather than 0.
-///
-/// The transition is found by bisecting the UTC offset over the day either
-/// side of the value, because chrono-tz publishes offsets rather than the
-/// transition table itself. Within a gap the PRECEDING bound is always the
-/// nearer one -- the following transition is a season away -- so the bisection
-/// only has to find that one.
-fn dst_gap_bound<TZ: chrono::TimeZone>(
-    tz: &TZ,
-    naive: &NaiveDateTime,
-) -> Option<chrono::DateTime<Utc>> {
-    use chrono::Offset as _;
-    let offset_at =
-        |instant: &NaiveDateTime| tz.offset_from_utc_datetime(instant).fix().local_minus_utc();
-    let mut before = *naive - chrono::Duration::hours(24);
-    let mut after = *naive + chrono::Duration::hours(24);
-    let (offset_before, offset_after) = (offset_at(&before), offset_at(&after));
-    if offset_before == offset_after {
-        return None;
-    }
-    while after - before > chrono::Duration::seconds(1) {
-        let middle = before + (after - before) / 2;
-        if offset_at(&middle) == offset_before {
-            before = middle;
-        } else {
-            after = middle;
-        }
-    }
-    // Go's own normalization of the nonexistent wall clock: the instant it
-    // names using the offset still in force before the transition.
-    let normalized = *naive - chrono::Duration::seconds(i64::from(offset_before));
-    if (after - normalized).abs() > chrono::Duration::hours(4) {
-        return None;
-    }
-    Some(after.and_utc())
 }
 
 /// Go's strict packed datetime conversion in a zone with a fixed offset.
@@ -482,7 +298,7 @@ mod tests {
         }
 
         fn time_zone(&self) -> SessionTimeZone {
-            SessionTimeZone::Named(chrono_tz::Europe::Paris)
+            SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("Europe/Paris").unwrap())
         }
     }
 

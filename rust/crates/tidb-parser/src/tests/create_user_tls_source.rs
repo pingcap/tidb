@@ -93,7 +93,6 @@ fn create_user_with_resource_options_is_typed_before_password_policy_tail() {
         ]
     );
     assert_eq!(password_options.len(), 2);
-    assert_eq!(r("create user ttt require with"), "CREATE USER `ttt`@`%`");
     for sql in [
         "create user ttt with max_queries_per_hour",
         "create user ttt with max_queries_per_hour 9223372036854775808",

@@ -159,6 +159,27 @@ pub static TELEMETRY_REORGANIZE_PARTITION_CNT: LazyLock<Counter> =
 /// Go `TelemetryDistReorgCnt`.
 pub static TELEMETRY_DIST_REORG_CNT: LazyLock<Counter> =
     LazyLock::new(|| counter("distributed_reorg_count", "Counter of usage of distributed reorg DDL tasks count"));
+/// Go `CurrentCoprCacheHitRatioGTE0Count` (`pkg/telemetry`, which reads and resets
+/// it; `pkg/distsql` counts it).
+pub static CURRENT_COPR_CACHE_HIT_RATIO_GTE0_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Go `CurrentCoprCacheHitRatioGTE1Count` (`pkg/telemetry`, which reads and resets
+/// it; `pkg/distsql` counts it).
+pub static CURRENT_COPR_CACHE_HIT_RATIO_GTE1_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Go `CurrentCoprCacheHitRatioGTE10Count` (`pkg/telemetry`, which reads and resets
+/// it; `pkg/distsql` counts it).
+pub static CURRENT_COPR_CACHE_HIT_RATIO_GTE10_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Go `CurrentCoprCacheHitRatioGTE20Count` (`pkg/telemetry`, which reads and resets
+/// it; `pkg/distsql` counts it).
+pub static CURRENT_COPR_CACHE_HIT_RATIO_GTE20_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Go `CurrentCoprCacheHitRatioGTE40Count` (`pkg/telemetry`, which reads and resets
+/// it; `pkg/distsql` counts it).
+pub static CURRENT_COPR_CACHE_HIT_RATIO_GTE40_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Go `CurrentCoprCacheHitRatioGTE80Count` (`pkg/telemetry`, which reads and resets
+/// it; `pkg/distsql` counts it).
+pub static CURRENT_COPR_CACHE_HIT_RATIO_GTE80_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Go `CurrentCoprCacheHitRatioGTE100Count` (`pkg/telemetry`, which reads and resets
+/// it; `pkg/distsql` counts it).
+pub static CURRENT_COPR_CACHE_HIT_RATIO_GTE100_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Go `TelemetryStoreBatchedQueryCnt`.
 pub static TELEMETRY_STORE_BATCHED_QUERY_CNT: LazyLock<Counter> = LazyLock::new(|| {
     counter("store_batched_query", "Counter of queries which use store batched coprocessor tasks")

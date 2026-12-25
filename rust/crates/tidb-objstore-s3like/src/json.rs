@@ -139,29 +139,6 @@ pub(crate) fn parse_string_object(s: &[u8]) -> Option<BTreeMap<String, String>> 
     (p.i == s.len()).then_some(values)
 }
 
-/// Go `appendString` with `escapeHTML` (what `json.Marshal` uses).
-fn append_string(out: &mut String, s: &str) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '\\' | '"' => {
-                out.push('\\');
-                out.push(c);
-            }
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\0'..='\u{1f}' | '<' | '>' | '&' | '\u{2028}' | '\u{2029}' => {
-                out.push_str(&format!("\\u{:04x}", u32::from(c)));
-            }
-            _ => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
 /// Go `json.Marshal(map[string]string)`: keys in byte order.
 pub(crate) fn marshal_string_map(values: &BTreeMap<String, String>) -> String {
     let mut out = String::from("{");
@@ -169,9 +146,9 @@ pub(crate) fn marshal_string_map(values: &BTreeMap<String, String>) -> String {
         if i > 0 {
             out.push(',');
         }
-        append_string(&mut out, key);
+        tidb_goruntime::append_go_json_string(&mut out, key.as_bytes());
         out.push(':');
-        append_string(&mut out, value);
+        tidb_goruntime::append_go_json_string(&mut out, value.as_bytes());
     }
     out.push('}');
     out

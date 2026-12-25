@@ -91,6 +91,9 @@ pub struct RegionStore {
     /// Force a follower transport route to retain source leader-read context.
     /// This is used only by the busy-leader NotLeader-hint probe.
     pub(crate) force_leader_read: bool,
+    /// An idle replica serves a read whose leader is too busy: client-go
+    /// marks it a replica read beside whatever the request already was.
+    pub(crate) idle_replica_read: bool,
     /// This route was selected by source `ReplicaReadLeader` policy. The wire
     /// replica-read bit alone cannot preserve that distinction when mixed
     /// reads happen to select the cached leader.
@@ -130,6 +133,7 @@ impl RegionStore {
             busy_threshold_ms: 0,
             busy_threshold_disabled: false,
             force_leader_read: false,
+            idle_replica_read: false,
             source_leader_read: false,
             restores_suspect_leader: false,
             health_status: None,
@@ -199,6 +203,11 @@ impl RegionStore {
         self
     }
 
+    pub(crate) fn with_idle_replica_read(mut self) -> Self {
+        self.idle_replica_read = true;
+        self
+    }
+
     pub(crate) fn with_source_leader_read(mut self) -> Self {
         self.source_leader_read = true;
         self
@@ -254,10 +263,36 @@ impl RegionStore {
         region
     }
 
+    /// client-go `RPCContext.ProxyStore`: the store a forwarded request goes
+    /// through; `None` when it is sent to its own store.
+    pub(crate) fn proxy_store_id(&self) -> Option<StoreId> {
+        self.physical_store_id.filter(|_| !self.forwarded_host.is_empty())
+    }
+
+    /// client-go `storeBlamesRequestGroup` for the store this route targets.
+    pub(crate) fn blames(&self, resource_group: &str) -> bool {
+        self.health_status.is_some_and(|health| health.blames(resource_group))
+    }
+
+    /// Whether the latency of `request`, sent on this route, counts in the
+    /// store's client-side slow score: not that of a group the store blames
+    /// when the request is sent (client-go `blamedAtSend`), nor TiDB's own
+    /// work.
+    pub(crate) fn measures_slow_score_with(&self, request: &(impl Request + ?Sized)) -> bool {
+        self.record_client_side_slow_score
+            && !self.blames(request.resource_group_name().unwrap_or_default())
+            && !request
+                .tikv_context()
+                .is_some_and(|context| crate::util::request_source::is_internal_request(&context.request_source))
+    }
+
     /// Source `tikvrpc.Request.ReplicaRead` is set only when a non-leader
     /// peer was selected. Forwarding a leader through a proxy is still a
     /// leader read and therefore remains false.
     pub fn is_replica_read(&self) -> bool {
+        if self.idle_replica_read {
+            return true;
+        }
         if self.stale_read || self.force_leader_read {
             return false;
         }
@@ -273,7 +308,7 @@ impl RegionStore {
     pub(crate) fn successful_forced_leader_peer(&self) -> Option<metapb::Peer> {
         let target = self.target_peer.as_ref()?;
         let leader = self.region_with_leader.leader.as_ref()?;
-        (self.force_leader_read && target.id != leader.id).then(|| target.clone())
+        (self.force_leader_read && !self.stale_read && target.id != leader.id).then(|| target.clone())
     }
 }
 
@@ -552,6 +587,35 @@ mod tests {
 
         let threshold_route = stale_route.with_busy_threshold(123);
         assert_eq!(threshold_route.busy_threshold_ms, 123);
+    }
+
+    /// client-go `SendReqCtx`'s condition for `recordClientSideSlowScore`.
+    #[test]
+    fn a_route_measures_neither_a_blamed_group_nor_internal_work() {
+        let health: &'static StoreHealthStatus = Box::leak(Box::new(StoreHealthStatus::new(1)));
+        let feedback = kvrpcpb::HealthFeedback {
+            feedback_seq_no: 1,
+            noisy_groups: Some(kvrpcpb::NoisyGroups { names: vec!["noisy".to_owned()] }),
+            ..Default::default()
+        };
+        health.record_health_feedback(&feedback, std::time::Instant::now());
+        let request = |group: &str, source: &str| kvrpcpb::GetRequest {
+            context: Some(kvrpcpb::Context {
+                request_source: source.to_owned(),
+                resource_control_context: Some(kvrpcpb::ResourceControlContext {
+                    resource_group_name: group.to_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let route = RegionStore::new(RegionWithLeader::default(), Arc::new(NoopClient)).with_health_status(health);
+        assert!(!route.measures_slow_score_with(&request("quiet", "external_Select")));
+        let route = route.with_prefer_leader_slow_score(true);
+        assert!(route.measures_slow_score_with(&request("quiet", "external_Select")));
+        assert!(!route.measures_slow_score_with(&request("noisy", "external_Select")));
+        assert!(!route.measures_slow_score_with(&request("quiet", "internal_stats")));
     }
 
     #[test]

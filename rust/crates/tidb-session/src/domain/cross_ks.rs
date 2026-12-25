@@ -442,17 +442,15 @@ impl StoreFactory {
     /// Go `getOrCreateStore`.
     fn get_or_create_store(
         &self,
+        ctx: &tidb_gocontext::Context,
         target: &str,
     ) -> Result<tidb_kv::driver::tikv_store::TikvStore, String> {
         let open = || {
-            let mut config =
-                tidb_kv::driver::tikv_store::cluster_security(&self.config.cluster_security);
-            if !target.is_empty() {
-                config = config.with_keyspace(target);
-            }
-            tidb_kv::driver::tikv_store::TikvStore::connect(
-                self.config.pd_endpoints.clone(),
-                config,
+            tidb_store::init_storage_with_context(
+                ctx,
+                &self.config.pd_endpoints,
+                &self.config.cluster_security,
+                target,
             )
         };
         if target != "SYSTEM" {
@@ -475,24 +473,13 @@ impl StoreFactory {
         Arc<dyn tidb_domain_crossks::SessionManager<dyn tidb_dxf_storage::SessionContext>>,
         String,
     > {
-        // Go `RunWithRetryContext` checks cancellation before an open attempt.
-        if let Some(error) = ctx.err() {
-            return Err(error.to_string());
-        }
-        let store = self.get_or_create_store(target)?;
+        let store = self.get_or_create_store(ctx, target)?;
         let prepared = (|| {
             // A driver open runs to completion even if the acquisition is canceled.
             if let Some(error) = ctx.err() {
                 return Err(error.to_string());
             }
-            let mut client = tidb_pd_client::EtcdClient::connect_with_security(
-                self.config.pd_endpoints.clone(),
-                Duration::from_secs(5),
-                Arc::new(self.config.cluster_security.clone()),
-                store.io_runtime().clone(),
-            )
-            .map_err(|error| error.to_string())?;
-            client.set_etcd_cli_by_namespace(&tidb_keyspace::make_keyspace_etcd_namespace(&store));
+            let client = tidb_store::new_etcd_cli(&store, &self.config.cluster_security)?;
             let opener = TikvStorage::from_capabilities(
                 store.clone(),
                 Duration::from_secs(60),
@@ -521,7 +508,7 @@ impl StoreFactory {
         SessionManager::create_session_manager(
             &self.current_keyspace,
             opener,
-            Some(Arc::new(client)),
+            client.map(Arc::new),
             info,
             self.config.schema_lease,
             None,

@@ -227,7 +227,7 @@ pub fn div_cost_ver2(cost: &CostVer2, denominator: f64) -> CostVer2 {
         trace.formula = format!(
             "({})/{}",
             source.formula,
-            format_float_fixed_two(denominator)
+            tidb_go_strconv::format_float(denominator, b'f', 2, 64)
         );
         trace
     });
@@ -246,7 +246,7 @@ pub fn mul_cost_ver2(cost: &CostVer2, scale: f64) -> CostVer2 {
                 .factor_costs
                 .insert(*factor, factor_cost * scale);
         }
-        trace.formula = format!("({})*{}", source.formula, format_float_fixed_two(scale));
+        trace.formula = format!("({})*{}", source.formula, tidb_go_strconv::format_float(scale, b'f', 2, 64));
         trace
     });
     CostVer2 {
@@ -259,18 +259,6 @@ pub fn mul_cost_ver2(cost: &CostVer2, scale: f64) -> CostVer2 {
 pub fn add_cost_without_trace(mut cost: CostVer2, additional_cost: f64) -> CostVer2 {
     cost.cost += additional_cost;
     cost
-}
-
-fn format_float_fixed_two(value: f64) -> String {
-    if value.is_nan() {
-        "NaN".to_owned()
-    } else if value == f64::INFINITY {
-        "+Inf".to_owned()
-    } else if value == f64::NEG_INFINITY {
-        "-Inf".to_owned()
-    } else {
-        format!("{value:.2}")
-    }
 }
 
 /// The source package's pre-defined untraced zero cost.

@@ -200,6 +200,7 @@ fn without_projection_inline<'a>(context: &RuleContext<'a>) -> RuleContext<'a> {
         disabled_rules: context.disabled_rules.clone(),
         statistics_load: context.statistics_load,
         opt_index_prune_threshold: context.opt_index_prune_threshold,
+        skip_scan_enabled: context.skip_scan_enabled,
         opt_prefix_index_single_scan: context.opt_prefix_index_single_scan,
         index_merge_enabled: context.index_merge_enabled,
         no_index_merge_hint: context.no_index_merge_hint,

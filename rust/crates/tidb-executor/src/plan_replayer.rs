@@ -145,7 +145,8 @@ pub trait PlanReplayerExec: PlanReplayerSession {
                 } else {
                     self.register_capture_task(sql_digest, plan_digest)?;
                 }
-                Ok(Some(StmtOutput::Rows { columns: item_value_columns(), rows: Vec::new() }))
+                // Go builds this executor without a schema.
+                Ok(Some(StmtOutput::Done(true)))
             }
             // Go `PlanReplayerLoadExec.Next`: the load waits on the session
             // (Go's `PlanReplayerLoadVarKey`) for the client's file.
@@ -392,9 +393,7 @@ pub trait PlanReplayerLoad: PlanReplayerLoadSession {
         if path.trim().is_empty() {
             return Err(unknown("plan replayer: file path is empty"));
         }
-        let data = std::fs::read(path).map_err(|error| {
-            unknown(format!("open {path}: {}", crate::select_into::go_errno_text(&error)))
-        })?;
+        let data = tidb_goruntime::go_syscall::read_file(path).map_err(unknown)?;
         let target_sql = extract_plan_replayer_target_sql(&data)?;
         self.plan_replayer_load_update(&data)?;
         Ok(target_sql)

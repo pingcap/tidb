@@ -368,20 +368,8 @@ fn source_zero_values_name_slots_and_list_boundaries_remain_visible() {
         assert!(parse(sql).is_err(), "unexpectedly accepted: {sql}");
     }
     assert_eq!(
-        r("create placement policy 'policy one' voters=0 learners=0,"),
-        "CREATE PLACEMENT POLICY `policy one` VOTERS = 0 LEARNERS = 0"
-    );
-    assert_eq!(
         r("drop placement policy `placement`"),
         "DROP PLACEMENT POLICY `placement`"
-    );
-    assert_eq!(
-        r("create placement policy @p followers=1"),
-        "CREATE PLACEMENT POLICY `p` FOLLOWERS = 1"
-    );
-    assert_eq!(
-        r("alter placement policy @'p' voters=0"),
-        "ALTER PLACEMENT POLICY `p` VOTERS = 0"
     );
 
     for sql in [

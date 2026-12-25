@@ -77,6 +77,7 @@ members = [
     "crates/tidb-go-regexp",
     "crates/tidb-go-strconv",
     "crates/tidb-dumpformat-parquetfile",
+    "crates/tidb-go-jsonschema",
     "crates/tidb-go-rand",
     "crates/tidb-go-httpproxy",
     "crates/tidb-go-net",
@@ -88,6 +89,7 @@ members = [
     "crates/tidb-objstore",
     "crates/tidb-objstore-s3like",
     "crates/tidb-go-time-layout",
+    "crates/tidb-go-zoneinfo",
     "crates/tidb-intest",
     "crates/tidb-intset",
     "crates/tidb-israce",
@@ -201,6 +203,7 @@ members = [
     "crates/tidb-executor-internal-applycache",
     "crates/tidb-executor-join-joinversion",
     "crates/tidb-executor-internal-vecgroupchecker",
+    "crates/tidb-store",
     "crates/tidb-store-helper",
     "crates/tidb-pdhelper",
     "crates/tidb-lock",
@@ -369,6 +372,7 @@ members = [
     "crates/tidb-util-config",
     "crates/tidb-util-serviceurl",
     "crates/tidb-util-regionsplit",
+    "crates/tidb-util-engine",
     "crates/tidb-variable",
     "crates/tidb-autoid",
     "crates/tidb-autoid-service",
@@ -512,20 +516,14 @@ ryu = "1.0"
 # Go's `unicode.IsPunct` classifies `%.'` in STR_TO_DATE by Unicode general
 # category, rather than Rust's ASCII-only punctuation helper.
 unicode-general-category = "1.1"
-# `JSON_SCHEMA_VALID` follows TiDB's qri-io validator at draft 2019-09,
-# including its file and HTTP(S) retrieval of external `$ref` schemas.
-jsonschema = { version = "0.66", default-features = false, features = ["resolve-file", "resolve-http", "tls-ring"] }
 # PD's placement-rule API is HTTP-only -- `pd/client/http` is what Go reaches
 # it through, and neither this tree's gRPC PD client nor `tikv/client-rust`
-# exposes it. Already in the lock as a transitive dependency of `jsonschema`,
-# so naming it directly adds no crate to the build.
+# exposes it.
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde = { version = "1", features = ["derive"] }
-# MySQL temporal values require proleptic calendar arithmetic and IANA timezone
-# transitions. These replace Go's time.Time and time.Location without embedding
-# a partial hand-maintained timezone table.
+# MySQL temporal values require proleptic calendar arithmetic. This replaces
+# Go's time.Time; `tidb-go-zoneinfo` is its time.Location.
 chrono = "0.4"
-chrono-tz = "0.10"
 # MySQL compressed protocol uses the same two standardized wire codecs as
 # TiDB's Go packetio owner. Keep codec choice separate from packet framing.
 flate2 = { version = "1", features = ["zlib-rs"] }
@@ -546,16 +544,13 @@ hashbrown = "0.17"
 # distribution, rather than storing a test-only marker disconnected from map
 # behavior.
 foldhash = "0.2"
-# Inbound TLS on the MySQL port (Go's `pkg/server`: `crypto/tls` +
-# `tls.LoadX509KeyPair`, with a self-signed pair generated under `auto-tls`).
-# rustls is already in this lockfile through the TiKV client's gRPC transport,
-# and the `ring` provider it uses is likewise already built, so the MySQL port
-# reuses that same TLS stack rather than introducing a second one. `rcgen` is
-# the counterpart of Go's `createTLSCertificates`.
+# TLS on the status port and inside tests' own clients. rustls is already in
+# this lockfile through the TiKV client's gRPC transport. The MySQL port runs
+# on OpenSSL, which serves the certificates Go's `crypto/tls` serves (X.509 v1,
+# short RSA keys) and rustls refuses.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pemfile = "2"
-# Default features drag in `x509-parser` (for reading an existing CA) which
-# this node never does: it only emits one self-signed leaf.
+# Certificates for the TLS tests.
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 
 [workspace.lints.rust]

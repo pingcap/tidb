@@ -809,6 +809,7 @@ mod tests {
                 .map(|column| ByItems {
                     expr: Expression::Column(column.clone()),
                     desc: false,
+                    nulls_high: false,
                 })
                 .collect()
         }
@@ -1221,8 +1222,8 @@ mod tests {
         c1.index = 1;
         let mixed_schema = Schema::new(vec![c0.clone(), c1.clone()]);
         let by = vec![
-            ByItems { expr: Expression::Column(c0), desc: false },
-            ByItems { expr: Expression::Column(c1), desc: true },
+            ByItems { expr: Expression::Column(c0), desc: false, nulls_high: false },
+            ByItems { expr: Expression::Column(c1), desc: true, nulls_high: false },
         ];
         let mut mixed_exec = SortExec::new(
             ExecutorMeta::new(mixed_schema.clone(), 0, 32, 32),

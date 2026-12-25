@@ -104,7 +104,7 @@ pub fn normalize_split_policy(
                 ]),
         ));
     }
-    let loc = timeutil_location(location);
+    let loc = tidb_timeutil::TimeZone::from(location.clone());
     let expr_ctx = split_policy_expr_ctx(&loc);
     let policy = RegionSplitPolicy {
         lower: tidb_goruntime::go_runtime::GoSharedSlice::from_vec(normalize_split_policy_bounds(
@@ -186,7 +186,7 @@ pub fn parse_values_to_datums(
     values: &[String],
     cols: &[tidb_model::GoShared<tidb_model::ColumnInfo>],
 ) -> Result<Vec<tidb_datatype::Datum>, MysqlError> {
-    let expr_ctx = split_policy_expr_ctx(&timeutil_location(location));
+    let expr_ctx = split_policy_expr_ctx(&tidb_timeutil::TimeZone::from(location.clone()));
     let convert = cols.len() == values.len();
     values
         .iter()
@@ -257,27 +257,9 @@ pub fn split_policy_apply_zone(
     if time_zone.is_empty() {
         return Ok(session_zone.clone());
     }
-    let parsed = tidb_timeutil::parse_time_zone(time_zone)
-        .map_err(|error| MysqlError::from_terror(&error))?;
-    Ok(match parsed {
-        tidb_timeutil::TimeZone::Local => tidb_datatype::SessionTimeZone::Local,
-        tidb_timeutil::TimeZone::Named(zone) => tidb_datatype::SessionTimeZone::Named(zone),
-        tidb_timeutil::TimeZone::Fixed { name, offset_secs } => {
-            tidb_datatype::SessionTimeZone::Fixed { name: name.into(), offset_secs }
-        }
-    })
-}
-
-/// Go `*time.Location` of a session zone.
-fn timeutil_location(zone: &tidb_datatype::SessionTimeZone) -> tidb_timeutil::TimeZone {
-    match zone {
-        tidb_datatype::SessionTimeZone::Local => tidb_timeutil::TimeZone::Local,
-        tidb_datatype::SessionTimeZone::Named(zone) => tidb_timeutil::TimeZone::Named(*zone),
-        tidb_datatype::SessionTimeZone::Fixed { name, offset_secs } => tidb_timeutil::TimeZone::Fixed {
-            name: name.to_string(),
-            offset_secs: *offset_secs,
-        },
-    }
+    tidb_timeutil::parse_time_zone(time_zone)
+        .map(Into::into)
+        .map_err(|error| MysqlError::from_terror(&error))
 }
 
 /// Go `splitPolicyIndexColumns`: the columns an index split policy bound is

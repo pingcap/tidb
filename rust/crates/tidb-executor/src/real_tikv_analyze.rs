@@ -34,7 +34,7 @@ use tidb_sqlkiller::SqlKiller;
 
 use crate::cluster_analyze::{analyze_independent_index_with_progress, AnalyzeError, AnalyzeStatement};
 use tidb_planner::plan_builder::analyze::{
-    Analyze, AnalyzeColumnsTask, AnalyzeIndexTask, AnalyzeOptionType, AnalyzeOpts, AnalyzeTableID,
+    Analyze, AnalyzeColumnsTask, AnalyzeIndexTask, AnalyzeOptionType, AnalyzeOpts, AnalyzeResets, AnalyzeTableID,
 };
 use tidb_stats_handle_storage::save::{AnalyzeResults as AnalyzeResults_, STATS_VERSION_2};
 use tidb_stats_handle_storage::stats_read_writer::{self, StatsSessionPool};
@@ -157,7 +157,7 @@ fn build_analyze<'a>(
     vars: &AnalyzeStatement,
     stats: &tidb_stats_handle_syncload::stats_watch::SharedStats,
     approximate_counts: &dyn ApproximateTableCountProvider,
-    resource_group: &str,
+    ctx: &tidb_gocontext::Context,
     stats_pool: &dyn StatsSessionPool,
     snapshot: u64,
     notes: &mut Vec<(bool, u16, String)>,
@@ -170,7 +170,7 @@ fn build_analyze<'a>(
             vars,
             stats,
             approximate_counts,
-            resource_group,
+            ctx,
             stats_pool,
             snapshot,
             notes,
@@ -206,7 +206,7 @@ fn build_analyze_sampling_pushdown<'a>(
     vars: &AnalyzeStatement,
     stats: &tidb_stats_handle_syncload::stats_watch::SharedStats,
     approximate_counts: &dyn ApproximateTableCountProvider,
-    resource_group: &str,
+    ctx: &tidb_gocontext::Context,
     stats_pool: &dyn StatsSessionPool,
     snapshot: u64,
     notes: &mut Vec<(bool, u16, String)>,
@@ -237,7 +237,7 @@ fn build_analyze_sampling_pushdown<'a>(
         let (rate, reason) = automatic_sample_rate(
             Some(realtime_count),
             approximate_counts,
-            resource_group,
+            ctx,
             physical_id,
             &info.db_name,
             &info.table_name,
@@ -267,7 +267,7 @@ fn build_analyze_sampling_pushdown<'a>(
         || {
             approximate_counts
                 .approximate_table_count(
-                    resource_group,
+                    ctx,
                     info.table_id.get_statistics_id(),
                     &info.db_name,
                     &info.table_name,
@@ -360,7 +360,7 @@ fn choose_ndv_rate(
         table.push_str("'s partition ");
         table.push_str(&info.partition_name);
     }
-    let g = |value: f64| tidb_goruntime::go_strconv::format_float(value, b'g', -1, 64);
+    let g = |value: f64| tidb_go_strconv::format_float(value, b'g', -1, 64);
     notes.push((
         true,
         1105,
@@ -506,7 +506,7 @@ fn prepare_analyze_columns_job_info(
         b.push_str(&format!("{} samplerate", options.sample_rate.unwrap_or(1.0)));
     }
     if let Some(rate) = options.ndv_rate {
-        b.push_str(&format!(", {} ndvrate", tidb_goruntime::go_strconv::format_float(rate, b'g', -1, 64)));
+        b.push_str(&format!(", {} ndvrate", tidb_go_strconv::format_float(rate, b'g', -1, 64)));
     }
     b
 }
@@ -514,14 +514,14 @@ fn prepare_analyze_columns_job_info(
 fn automatic_sample_rate(
     realtime_count: Option<i64>,
     approximate_counts: &dyn ApproximateTableCountProvider,
-    resource_group: &str,
+    ctx: &tidb_gocontext::Context,
     physical_id: i64,
     database: &str,
     table: &str,
     partition: &str,
 ) -> (f64, String) {
     let (approximate_count, has_pd) = approximate_counts.approximate_table_count(
-        resource_group,
+        ctx,
         physical_id,
         database,
         table,
@@ -602,6 +602,50 @@ pub fn save_analyze_options(
     }
     stats_pool.call_with_sctx(
         &mut |sctx| tidb_stats_handle_util::exec_rows(sctx, &sql, &args).map(|_| ()),
+        &[],
+    )?;
+    if !dynamic_prune {
+        return Ok(());
+    }
+    let resets = options_map.values().flat_map(|opts| &opts.reset_opts).copied().collect();
+    let partition_ids = options_map
+        .iter()
+        .filter(|(_, opts)| opts.is_partition)
+        .map(|(id, _)| *id)
+        .collect::<Vec<_>>();
+    reset_analyze_options_for_partitions(stats_pool, &resets, &partition_ids)
+}
+
+/// Go `resetAnalyzeOptionsForPartitions`: clears the options an ANALYZE of the
+/// whole table reset from the partitions' own rows. Dynamic pruning saves only
+/// the table's row, but the partitions' would apply again under static pruning.
+fn reset_analyze_options_for_partitions(
+    stats_pool: &dyn StatsSessionPool,
+    resets: &AnalyzeResets,
+    partition_ids: &[i64],
+) -> Result<(), SqlQueryError> {
+    let columns = [
+        (AnalyzeOptionType::NumSamples, "sample_num=DEFAULT"),
+        (AnalyzeOptionType::SampleRate, "sample_rate=DEFAULT"),
+        (AnalyzeOptionType::NumBuckets, "buckets=DEFAULT"),
+        (AnalyzeOptionType::NumTopN, "topn=DEFAULT"),
+        (AnalyzeOptionType::NdvRate, "ndv_rate=DEFAULT"),
+    ]
+    .into_iter()
+    .filter(|(opt_type, _)| resets.contains(opt_type))
+    .map(|(_, column)| column)
+    .collect::<Vec<_>>();
+    if columns.is_empty() || partition_ids.is_empty() {
+        return Ok(());
+    }
+    let ids = partition_ids.iter().map(i64::to_string).collect::<Vec<_>>();
+    let sql = format!(
+        "UPDATE mysql.analyze_options SET {} WHERE table_id IN ({})",
+        columns.join(","),
+        ids.join(",")
+    );
+    stats_pool.call_with_sctx(
+        &mut |sctx| tidb_stats_handle_util::exec_rows(sctx, &sql, &[]).map(|_| ()),
         &[],
     )
 }
@@ -887,7 +931,7 @@ pub fn analyze_exec_next<S: StoreClient>(
         vars,
         stats,
         approximate_counts,
-        resource_group,
+        &vars.eval_context.statement_memory().execution_context(),
         stats_pool,
         snapshot,
         &mut report.build_diagnostics,
@@ -1431,20 +1475,19 @@ mod tests {
     use std::time::Duration;
 
     struct RecordingApproximateCount {
-        call: tidb_goruntime::sync::Mutex<Option<(String, i64, String, String, String)>>,
+        call: tidb_goruntime::sync::Mutex<Option<(i64, String, String, String)>>,
     }
 
     impl ApproximateTableCountProvider for RecordingApproximateCount {
         fn approximate_table_count(
             &self,
-            resource_group: &str,
+            _ctx: &tidb_gocontext::Context,
             physical_id: i64,
             database: &str,
             table: &str,
             partition: &str,
         ) -> (f64, bool) {
             *self.call.lock().unwrap() = Some((
-                resource_group.to_owned(),
                 physical_id,
                 database.to_owned(),
                 table.to_owned(),
@@ -1460,13 +1503,12 @@ mod tests {
             call: tidb_goruntime::sync::Mutex::new(None),
         };
         assert_eq!(
-            automatic_sample_rate(Some(10_000), &provider, "oltp", 42, "test", "orders", "p0",).0,
+            automatic_sample_rate(Some(10_000), &provider, &tidb_gocontext::Context::background(), 42, "test", "orders", "p0",).0,
             0.15
         );
         assert_eq!(
             provider.call.into_inner().unwrap(),
             Some((
-                "oltp".to_owned(),
                 42,
                 "test".to_owned(),
                 "orders".to_owned(),

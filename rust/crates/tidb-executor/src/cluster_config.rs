@@ -30,15 +30,11 @@ impl ClusterConfigClient {
     pub fn new(security: &ClusterSecurity) -> Result<Self, String> {
         Ok(Self {
             http: tidb_store_driver_txn::cluster_http::internal_http_client(security)?,
-            scheme: if security.is_tls_enabled() {
-                "https"
-            } else {
-                "http"
-            },
+            scheme: tidb_store_driver_txn::cluster_http::internal_http_schema(security),
         })
     }
 
-    /// Go `util.InternalHTTPSchema()`.
+    /// The scheme of its requests.
     #[must_use]
     pub fn scheme(&self) -> &'static str {
         self.scheme

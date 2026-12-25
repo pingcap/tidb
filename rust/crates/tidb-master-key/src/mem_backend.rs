@@ -16,7 +16,7 @@
 //! held in memory. Every other backend delegates its actual crypto here.
 
 use super::common::{
-    Iv, METADATA_KEY_AES_GCM_TAG, METADATA_KEY_IV, METADATA_KEY_METHOD, METADATA_METHOD_AES256_GCM,
+    Iv, IvType, GCM_IV_12, METADATA_KEY_AES_GCM_TAG, METADATA_KEY_IV, METADATA_KEY_METHOD, METADATA_METHOD_AES256_GCM,
 };
 use super::gcm::Aes256Gcm;
 use super::kms::{CryptographyType, PlainKey};
@@ -98,6 +98,9 @@ impl MemAesGcmBackend {
             return Err(format!("metadata {METADATA_KEY_IV} not found"));
         };
         let iv = Iv::new_iv_from_slice(iv_value)?;
+        if iv.iv_type != IvType::Gcm {
+            return Err(format!("invalid IV length for AES-GCM: expected {GCM_IV_12}, got {}", iv_value.len()));
+        }
 
         let Some(tag) = content.metadata.get(METADATA_KEY_AES_GCM_TAG) else {
             return Err(GCM_TAG_NOT_FOUND.to_owned());
@@ -149,6 +152,22 @@ mod tests {
             decrypted, plaintext,
             "Decrypted text doesn't match original"
         );
+    }
+
+    /// Go `TestDecryptWithInvalidIV` (Go f7539bdeae).
+    #[test]
+    fn test_decrypt_with_invalid_iv() {
+        let backend = MemAesGcmBackend::new(&[0u8; 32]).unwrap();
+        let mut encrypted = backend.encrypt_content(b"data", &Iv::new_iv_gcm().unwrap()).unwrap();
+        for size in [0, 11, 13, 16, 17] {
+            encrypted.metadata.insert(METADATA_KEY_IV.to_owned(), vec![0; size]);
+            let want = if size == 16 {
+                "invalid IV length for AES-GCM: expected 12, got 16".to_owned()
+            } else {
+                format!("invalid IV length, must be 12 or 16 bytes, got {size}")
+            };
+            assert_eq!(error_of(backend.decrypt_content(&encrypted)), want);
+        }
     }
 
     /// Go `TestDecryptWithWrongKey`.

@@ -534,23 +534,26 @@ pub fn key_needs_pessimistic_lock(
     index_kv_is_unique(value) || flags.has_need_locked()
 }
 
+/// What client-go's `KVTxn.LockKeys` sets on a key it locks exclusively in an
+/// optimistic transaction.
+pub(crate) const OPTIMISTIC_LOCK_FLAGS: [tikv_client::kv::FlagsOp; 4] = [
+    tikv_client::kv::FlagsOp::SetKeyLocked,
+    tikv_client::kv::FlagsOp::DelNeedCheckExists,
+    tikv_client::kv::FlagsOp::SetKeyLockedValueExists,
+    tikv_client::kv::FlagsOp::SetKeyLockedInExclusiveMode,
+];
+
 impl MutationBuffer {
     /// Go `KVTxn.LockKeys` in an optimistic transaction: no lock request,
     /// only the buffer flags client-go's exclusive lock sets, so COMMIT
     /// prewrites each key as an `Op_Lock` mutation that conflicts with a
     /// write a peer committed after the transaction started.
     pub fn lock_keys_optimistically(&self, keys: &[Vec<u8>]) {
-        use tikv_client::kv::FlagsOp;
         self.state().memdb.write(|buffer| {
             for key in keys {
                 buffer.update_flags(
                     key,
-                    &[
-                        FlagsOp::SetKeyLocked,
-                        FlagsOp::DelNeedCheckExists,
-                        FlagsOp::SetKeyLockedValueExists,
-                        FlagsOp::SetKeyLockedInExclusiveMode,
-                    ],
+                    &OPTIMISTIC_LOCK_FLAGS,
                 );
             }
         });
@@ -735,7 +738,8 @@ impl MutationBuffer {
 
     /// Go `MemBuffer.InspectStage(h, f)`.
     pub fn inspect_stage(&self, handle: usize, inspect: &mut dyn FnMut(&Key, tidb_kv::KeyFlags, &[u8])) {
-        let mut current = Key::from_bytes(Vec::new());
+        // Room for most row and index keys, which come in growing lengths.
+        let mut current = Key::from_bytes(Vec::with_capacity(64));
         self.owned_state().memdb.inspect_stage(handle, |key, flags, value| {
             current.assign(key);
             inspect(

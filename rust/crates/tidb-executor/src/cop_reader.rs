@@ -109,6 +109,8 @@ pub(crate) struct TableRead<D = tidb_proto::tipb::DagRequest> {
     pub partition_id_and_ranges: Vec<tidb_kv::PartitionIdAndRanges>,
     /// Go `SetAllowBatchCop(e.batchCop)`.
     pub batch_cop: bool,
+    /// Go `TableReaderExecutor.isFTS`.
+    pub requires_fts: bool,
     /// Go `SetFromInfoSchema`'s `SchemaVar`.
     pub schema_version: i64,
     pub start_ts: u64,
@@ -135,6 +137,11 @@ pub(crate) struct TableRead<D = tidb_proto::tipb::DagRequest> {
     pub intermediate_output_types: Vec<Vec<FieldType>>,
     /// Go `SetTiDBServerID`: the one TiDB a `kv.TiDB` read goes to.
     pub tidb_server_id: Option<u64>,
+    /// Go `SetConcurrency` ahead of `SetDAGRequest`: the read's own
+    /// concurrency in place of the statement's.
+    pub concurrency: Option<u64>,
+    /// Go `SetCoprRequestLimiter`.
+    pub copr_request_limiter: Option<Arc<tidb_kv::CoprRequestLimiter>>,
 }
 
 impl<D> TableRead<D> {
@@ -153,6 +160,7 @@ impl<D> TableRead<D> {
             key_ranges: key_ranges.into(),
             partition_id_and_ranges: Vec::new(),
             batch_cop: false,
+            requires_fts: false,
             schema_version: 0,
             start_ts,
             keep_order: false,
@@ -166,6 +174,8 @@ impl<D> TableRead<D> {
             mem_tracker: None,
             intermediate_output_types: Vec::new(),
             tidb_server_id: None,
+            concurrency: None,
+            copr_request_limiter: None,
         }
     }
 }
@@ -300,7 +310,11 @@ pub(crate) fn open_table_read<'a>(
             // region's response as it completes.
             .set_allow_unordered_response(!read.keep_order)
             .set_desc(read.desc)
-            .set_mem_tracker(memory_tracker.clone());
+            .set_mem_tracker(memory_tracker.clone())
+            .set_copr_request_limiter(read.copr_request_limiter);
+        if let Some(concurrency) = read.concurrency {
+            builder.set_concurrency(concurrency);
+        }
         // Go reads `builder.Request.ReplicaRead`, which an RC-check read has
         // turned to the leader.
         let adjuster = closest_read_adjuster(
@@ -322,6 +336,7 @@ pub(crate) fn open_table_read<'a>(
                 builder
                     .set_store_type(tidb_kv::StoreType::TiFlash)
                     .set_allow_batch_cop(read.batch_cop)
+                    .set_requires_fts(read.requires_fts)
                     .set_schema_version(read.schema_version)
                     .set_partition_id_and_ranges(read.partition_id_and_ranges);
             }
@@ -333,7 +348,7 @@ pub(crate) fn open_table_read<'a>(
         let result = tidb_distsql::select_with_runtime_stats_over_client(
             client,
             &request,
-            SelectInput::default(),
+            SelectInput { in_restricted_sql: statement.request.in_restricted_sql, ..SelectInput::default() },
             // THE SESSION'S collector, not a fresh one: `response_channel`
             // appends TiKV's warnings in Go's order into whatever it is
             // given, and a fresh collector is dropped with them inside.
@@ -341,12 +356,11 @@ pub(crate) fn open_table_read<'a>(
                 .with_time_zone(statement.time_zone.clone()),
             cop_plan_ids,
             read.root_plan_id,
-            true,
         )
         .map_err(|error| error.to_string())?;
         Ok(result
             .into_select_iter(intermediate_output_types)
-            .with_cop_response_sink(statement.cop_response_sink.clone())
+            .with_dist_sql_stats(statement.dist_sql_stats.clone())
             .with_memory_tracker(memory_tracker))
     })
 }
@@ -357,7 +371,7 @@ fn send_request(
     statement: &PushdownStatementContext,
     builder: &mut RequestBuilder,
 ) -> Result<tidb_kv::TransportRequest, String> {
-    let kv_context = statement
+    let mut kv_context = statement
         .kv_context
         .as_ref()
         .map(tidb_kv::StatementKvContextCell::get)
@@ -375,20 +389,22 @@ fn send_request(
             .unwrap_or_else(|| panic!("TryCopLiteWorker: expected int, got {val:?}"));
         statement.cop_lite_worker.store(n != 0, std::sync::atomic::Ordering::SeqCst);
     });
+    // Go `distsql.Select`: `if kvReq.StoreType == kv.TiFlash { ctx =
+    // SetTiFlashConfVarsInContext(ctx, dctx); option.AppendWarning =
+    // dctx.AppendWarning }`.
     let request = builder
         .build_transport_request(statement.memory.coprocessor_request_cancellation())
         .map_err(|error| format!("{error:?}"))?
+        .with_variables(Arc::clone(&statement.kv_vars.0))
         .with_cop_lite_worker(Arc::clone(&statement.cop_lite_worker))
         .with_session_mem_tracker(Arc::clone(statement.memory.session_tracker()), statement.enabled_rate_limit_action)
-        .with_rpc_interceptor(statement.rpc_interceptor.clone())
-        .with_kv_context(kv_context);
-    // Go `distsql.Select`: `if kvReq.StoreType == kv.TiFlash {
-    // option.AppendWarning = dctx.AppendWarning }`.
+        .with_rpc_interceptor(statement.rpc_interceptor.clone());
     if request.metadata().store_type != tidb_kv::StoreType::TiFlash {
-        return Ok(request);
+        return Ok(request.with_kv_context(kv_context));
     }
+    tidb_distsql::set_tiflash_conf_vars_in_context(&mut kv_context, &statement.request.tiflash_conf_vars);
     let warnings = statement.request.warning_handler.clone();
-    Ok(request.with_append_warning(tidb_kv::AppendWarning(Arc::new(move |warning| {
+    Ok(request.with_kv_context(kv_context).with_append_warning(tidb_kv::AppendWarning(Arc::new(move |warning| {
         warnings.append_warning(warning);
     }))))
 }
@@ -464,8 +480,16 @@ fn closest_read_adjuster(
 
 pub(crate) fn select_response_error(error: tidb_copr::response_channel::ResponseChannelError) -> StorageError {
     match error {
-        // Go `selectResult.fetchResp`: a `SelectResponse` error is
-        // `ClassTiKV.Synthesize`d; the iterator's own error is returned as is.
+        // Go `selectRespError`: a `tidb_max_keys_read` stop is the error TiDB
+        // raises itself; any other `SelectResponse` error is
+        // `ClassTiKV.Synthesize`d. The iterator's own error is returned as is.
+        tidb_copr::response_channel::ResponseChannelError::SelectResponse { code, .. }
+            if code == i32::from(tidb_errno::errcode::ErrMaxKeysReadExceeded) =>
+        {
+            StorageError::Sql(tidb_terror::MysqlError::from_terror(
+                &tidb_exeerrors::ERR_MAX_KEYS_READ_EXCEEDED.gen_with_stack_by_args(&[]),
+            ))
+        }
         tidb_copr::response_channel::ResponseChannelError::SelectResponse { code, message } => {
             StorageError::Sql(tidb_dbterror::ErrClass::synthesize_tikv(code as u16, message))
         }
@@ -566,14 +590,30 @@ pub(crate) fn column_parts_to_proto(
 mod tests {
     use super::*;
 
+    /// Go `selectRespError`: TiKV stopping at `tidb_max_keys_read` is TiDB's
+    /// own error, whatever TiKV calls it; another code keeps TiKV's text.
+    #[test]
+    fn a_stores_key_limit_stop_is_tidbs_own_error() {
+        let answer = |code| {
+            let message = "keys read limit".to_owned();
+            match select_response_error(tidb_copr::response_channel::ResponseChannelError::SelectResponse { code, message }) {
+                StorageError::Sql(error) => (error.code, error.message.to_string()),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(answer(8274), (8274, "tidb_max_keys_read limit exceeded".to_owned()));
+        assert_eq!(answer(1690), (1690, "keys read limit".to_owned()));
+    }
+
     /// Go `SetFromSessionVars` copies the statement DistSQL context's
     /// `PagingSizeBytes` and `TiFlashReplicaRead` onto every request a table
-    /// read sends.
+    /// read sends; `distsql.Select` sends a TiFlash request with the session's
+    /// TiFlash limits in its header (`SetTiFlashConfVarsInContext`).
     #[test]
     fn a_table_read_sends_the_statements_paging_byte_budget_and_tiflash_replica_read() {
         use tidb_proto::tipb::{DagRequest, ExecType, TableScan};
         #[derive(Debug, Default)]
-        struct Capture(tidb_goruntime::sync::Mutex<Vec<(u64, tidb_tiflash::ReplicaRead)>>);
+        struct Capture(tidb_goruntime::sync::Mutex<Vec<(u64, tidb_tiflash::ReplicaRead, Option<String>)>>);
         struct Done;
         impl tidb_kv::Response for Done {
             fn next(&mut self) -> Result<Option<tidb_kv::QueryResultSubset>, tidb_kv::QueryResponseError> {
@@ -586,7 +626,12 @@ mod tests {
         impl tidb_kv::Client for Capture {
             fn send(&self, request: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
                 let metadata = request.metadata();
-                self.0.lock().unwrap().push((metadata.paging.size_bytes, metadata.tiflash_replica_read));
+                let ctx = request.kv_context().trace_context().unwrap_or_default();
+                let threads = tikv_client::trace::outgoing_metadata_from_context(&ctx)
+                    .iter()
+                    .find(|(key, _)| *key == "tidb_max_tiflash_threads")
+                    .map(|(_, value)| value.clone());
+                self.0.lock().unwrap().push((metadata.paging.size_bytes, metadata.tiflash_replica_read, threads));
                 Box::new(Done)
             }
             fn is_request_type_supported(&self, _request_type: i64, _sub_type: i64) -> bool {
@@ -606,9 +651,10 @@ mod tests {
             output_offsets: vec![0],
             ..Default::default()
         };
-        let read = TableRead::new(
+        statement.request.tiflash_conf_vars.max_threads = 8;
+        let read = || TableRead::new(
             &statement,
-            dag,
+            dag.clone(),
             tidb_kv::PartitionedKeyRanges::new_non_partitioned(vec![tidb_kv::KeyRange {
                 start_key: tidb_kv::Key::from_bytes(b"a".to_vec()),
                 end_key: tidb_kv::Key::from_bytes(b"b".to_vec()),
@@ -616,8 +662,17 @@ mod tests {
             7,
             vec![FieldType::new(FieldTypeCode::LongLong)],
         );
-        let _ = open_table_read(&client, &statement, read);
-        assert_eq!(*client.0.lock().unwrap(), [(4_194_304, tidb_tiflash::ReplicaRead::ClosestReplicas)]);
+        let _ = open_table_read(&client, &statement, read());
+        let _ = open_table_read(
+            &client,
+            &statement,
+            TableRead { store_type: tidb_kv::store_type::StoreType::TiFlash, ..read() },
+        );
+        let policy = tidb_tiflash::ReplicaRead::ClosestReplicas;
+        assert_eq!(
+            *client.0.lock().unwrap(),
+            [(4_194_304, policy, None), (4_194_304, policy, Some("8".to_owned()))]
+        );
     }
 
     /// Go TestIssue54969: a combined Scan -> Limit request uses the

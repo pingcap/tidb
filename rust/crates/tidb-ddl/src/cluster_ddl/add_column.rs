@@ -158,6 +158,7 @@ fn check_add_column(
     }
     // Go `CheckAfterPositionExists`, answered as `ErrColumnExists`.
     if let tidb_ast::ColumnPosition::After(anchor) = &position {
+        let anchor = anchor.last().map(|name| name.as_str()).unwrap_or_default();
         if tidb_model::column::find_column_info(&info.columns, anchor).is_none() {
             active.job.state = JobState::CANCELLED;
             return Err(column_exists(name.original()));

@@ -1,0 +1,3828 @@
+E line 1 column 15 near "" 
+E line 1 column 26 near "" 
+E line 1 column 29 near "" 
+E line 1 column 28 near ",1" 
+E line 1 column 32 near "" 
+E line 1 column 35 near "" 
+E line 1 column 41 near "" 
+E line 1 column 14 near "'t' next_row_id" 
+E line 1 column 13 near "@t next_row_id" 
+E line 1 column 21 near "'t' status" 
+E line 1 column 26 near "'t'" 
+E line 1 column 21 near "ignored primary" 
+E line 1 column 15 near "" 
+E line 1 column 20 near "" 
+E line 1 column 21 near "" 
+E line 1 column 13 near "" 
+E line 1 column 21 near "" 
+E line 1 column 17 near "foo p1" 
+E line 1 column 24 near "'p'" 
+E line 1 column 27 near "select" 
+E line 1 column 33 near ":= -3, BATCH_SIZE = +100" 
+E line 1 column 28 near "'Foo'=2" 
+E line 1 column 27 near "@foo=2" 
+E line 1 column 24 near "3=2" 
+E line 1 column 24 near "" 
+E line 1 column 20 near "job 1" 
+E line 1 column 20 near "foo 1" 
+E line 1 column 19 near "job 1" 
+E line 1 column 19 near "foo 1" 
+E line 1 column 20 near "job 1" 
+E line 1 column 20 near "foo 1" 
+E line 1 column 29 near "@a DROP DEFAULT" 
+E line 1 column 31 near "'a' TO @b" 
+E line 1 column 30 near "'a' TO @b" 
+E line 1 column 36 near "fourreplicas" 
+E line 1 column 35 near "'t' partition @p index @i,@j with 1 topn,2 buckets" 
+E line 1 column 31 near "all columns with 2 topn" 
+E line 1 column 37 near "predicate columns" 
+E line 1 column 35 near "columns a,b with 1 buckets" 
+E line 1 column 34 near "update histogram on a with 1 buckets" 
+E line 1 column 49 near "'digest'" 
+E line 1 column 22 near "grant select on t to u" 
+E line 1 column 29 near "grant select on t to u" 
+E line 1 column 14 near "" 
+E line 1 column 33 near "" 
+E line 1 column 50 near "" 
+E line 1 column 12 near "" 
+E line 1 column 28 near "ignored" 
+E line 1 column 32 near "" 
+E line 1 column 68 near "split region table by (1)" 
+E line 1 column 40 near "@idx by (1)" 
+E line 1 column 28 near "with" 
+E line 1 column 43 near "-1" 
+E line 1 column 43 near "+2" 
+E line 1 column 43 near "-9223372036854775808" 
+E line 1 column 29 near "unexpected view v as select 1" 
+E line 1 column 21 near "'app'" 
+E line 1 column 29 near "utf8 placement 123" 
+E line 1 column 20 near "'db1' charset utf8" 
+E line 1 column 29 near "utf8 placement p" 
+A SPLIT TABLE `t` BY ()
+E line 1 column 12 near "1 ON 't'" 
+E line 1 column 16 near "'a' TO 'b'" 
+E line 1 column 13 near "'v' CASCADE" 
+E line 1 column 12 near "'t'" 
+E line 1 column 29 near "'db'.'p'" 
+E line 1 column 14 near "'t' PARTITION @p" 
+E line 1 column 17 near "'t' PARTITION 'p' INDEX 'i',@j WITH 1 TOPN" 
+E line 1 column 26 near "@a,'b'" 
+E line 1 column 38 near "@a,'b'" 
+E line 1 column 26 near "tikv" 
+E line 1 column 35 near "'p'" 
+E line 1 column 37 near "'p' with table a.1" 
+E line 1 column 33 near "'p', @q" 
+E line 1 column 27 near "'x'" 
+A ALTER TABLE `t` ADD INDEX `idx`(`a`) COMMENT 'new' GLOBAL INVISIBLE WHERE `b`>2
+E line 1 column 36 near "'s' cardinality ('a',@b)" 
+E line 1 column 47 near "'s'" 
+E line 1 column 35 near "@a" 
+E line 1 column 25 near "@a DESC" 
+E line 1 column 79 near "'s' COMMENT 'x'))" 
+E line 1 column 25 near "TABLE BY 1,2" 
+E line 1 column 28 near "@i BY (1)" 
+E line 1 column 26 near "REGION" 
+E line 1 column 34 near "@p INDEX @i,@j WITH 1 TOPN,2 BUCKETS" 
+E line 1 column 44 near "float4>(16384)" 
+A CREATE TABLE `t` (`a` INT,INDEX `idx`(`a`) COMMENT 'new' GLOBAL INVISIBLE WHERE `a`>2)
+E line 1 column 43 near "4096" 
+E line 1 column 41 near "encryption = 'Y'" 
+E line 1 column 40 near "placement policy = p1" 
+E line 1 column 22 near "to 'c'" 
+E line 1 column 22 near "'t' CREATE TABLE t (a int)" 
+E line 1 column 18 near "'t'" 
+E line 1 column 17 near "@t" 
+E line 1 column 20 near "_utf8" 
+E line 1 column 20 near "'x'" 
+E line 1 column 22 near "'M' to 123" 
+E line 1 column 8 near "'x'()" 
+E line 1 column 7 near "@x()" 
+E line 1 column 8 near "@@x()" 
+E line 1 column 10 near "@@x()" 
+E line 1 column 8 near "-()" 
+E line 1 column 18 near ") from '/file.csv'" 
+E line 1 column 92 near ":=1" 
+E line 1 column 22 near ":= 1" 
+E line 1 column 30 near ":= 1" 
+E line 1 column 29 near ":= 1" 
+E line 1 column 34 near "like 'test_%'" 
+E line 1 column 20 near "from t" 
+E line 1 column 10 near "dec from t" 
+A SELECT _UTF8MB4'2024-01-01'
+E line 1 column 12 near ", trim, json_sum_crc32 from t" 
+E line 1 column 30 near ", timestampadd, timestampdiff, get_format, adddate, subdate from t" 
+E line 1 column 37 near "distinct a) from t" 
+E line 1 column 30 near "array) from t" 
+A CREATE TABLE `t` (`a` INT UNSIGNED,`b` INT UNSIGNED,`c` INT UNSIGNED ZEROFILL,`d` INT UNSIGNED ZEROFILL,`e` TINYINT(1) UNSIGNED ZEROFILL,`f` YEAR(4))
+E line 1 column 23 near "), b set())" 
+A SELECT `a` FROM `t` ## [parser:1064]Optimizer hint syntax error at line 1 column 41 near "@sel_2.@sel_3) */" 
+A SELECT `a` FROM `t` ## [parser:1064]Optimizer hint syntax error at line 1 column 37 near "@sel_2) */" 
+A SELECT * FROM (`t1`) JOIN `t2` ## [parser:1064]Optimizer hint syntax error at line 1 column 45 near ") use_index(t2, idx2) */" 
+A SELECT 1 FROM `t1` ## [parser:1064]Optimizer hint syntax error at line 1 column 34 near ") */" 
+A CREATE INDEX `i` ON `t` (`a`) GLOBAL VISIBLE
+E line 1 column 49 near "'a'))" 
+E line 1 column 36 near "'c' unique(a))" 
+E line 1 column 60 near ")" 
+E line 1 column 64 near ")" 
+E line 1 column 58 near "on delete cascade)" 
+E line 1 column 15 near "on t(a)" 
+E line 1 column 16 near "'i' on t(a)" 
+E line 1 column 25 near "'p' on 'db'.'t'('c') as c restrict on ('ctas')" 
+E line 1 column 39 near "'p' set 'expression' = c" 
+E line 1 column 19 near "1 (bogus) on a.1(c)" 
+E line 1 column 21 near "'x' (dependency) on 't'(@c)" 
+E line 1 column 15 near "" 
+E line 1 column 18 near "@x" 
+E line 1 column 4 near "slow query" 
+E line 1 column 4 near "slow query where a=1 order by b limit 2" 
+E line 1 column 14 near "@id" 
+E line 1 column 44 near "THAN (10)" 
+E line 1 column 44 near "THAN (10) IF EXISTS FIRST PARTITION LESS THAN (20)" 
+E line 1 column 27 near "'p' comment='x'" 
+E line 1 column 26 near "@p engine=innodb" 
+E line 1 column 34 near "affinity='table'" 
+E line 1 column 65 near "'idx' global, @idx2 local)" 
+E line 1 column 48 near "range(a) (partition p values less than (1))" 
+E line 1 column 47 near "list(a) (partition p values in (1))" 
+E line 1 column 54 near "system_time (partition h history,partition c current)" 
+E line 1 column 57 near ":= 2 (c1)" 
+E line 1 column 36 near "'policy one' voters=0 learners=0," 
+E line 1 column 26 near "@p followers=1" 
+E line 1 column 27 near "@'p' voters=0" 
+E line 1 column 16 near "drop 7" 
+E line 1 column 16 near "drop" 
+E line 1 column 22 near "" 
+E line 1 column 24 near "" 
+E line 1 column 27 near "to x" 
+E line 1 column 35 near "'rg'" 
+E line 1 column 38 near "'rg'" 
+E line 1 column 39 near "'x')" 
+E line 1 column 38 near "@x)" 
+E line 1 column 39 near "@@x)" 
+E line 1 column 44 near "burstable=" 
+E line 1 column 55 near "watch exact)" 
+E line 1 column 46 near "" 
+E line 1 column 36 near "'rg 1'" 
+E line 1 column 21 near "1" 
+E line 1 column 25 near "@rg ru_per_sec=1" 
+E line 1 column 62 near "@slow))" 
+E line 1 column 50 near "`plan`)" 
+E line 1 column 50 near "'plan')" 
+E line 1 column 32 near "order by a" 
+E line 1 column 32 near "limit 1" 
+E line 1 column 29 near "order by a" 
+E line 1 column 55 near "order by a" 
+E line 1 column 52 near "order by a" 
+E line 1 column 63 near "order by a" 
+E line 1 column 30 near "asc)" 
+E line 1 column 30 near "key)" 
+E line 1 column 32 near "'idx')" 
+E line 1 column 34 near "region()" 
+E line 1 column 25 near "tablesample regions()" 
+E line 1 column 20 near "of timestamp @a" 
+A SELECT 1 UNION SELECT 2 INTO OUTFILE '/tmp/x'
+A SELECT * FROM `t1` AS `x` AS OF TIMESTAMP @`a`
+E line 1 column 19 near "'s'" 
+E line 1 column 17 near "@s restart" 
+E line 1 column 17 near "'s', @t" 
+E line 1 column 39 near "cycle engine=InnoDB row_format=compact" 
+E line 1 column 33 near "primary_region='us'" 
+E line 1 column 14 near "@r placement policy @p" 
+E line 1 column 23 near "'RELOAD' 'TLS'" 
+E line 1 column 23 near "'reload' tls" 
+E line 1 column 22 near "@reload @tls" 
+E line 1 column 17 near "" 
+E line 1 column 21 near "current_user" 
+E line 1 column 30 near "()" 
+A SET @@SESSION.`xx.xx.xx`=666
+A SET NAMES 'utf8';;SET @@SESSION.`autocommit`=1
+E line 1 column 22 near "" 
+E line 1 column 16 near "" 
+E line 1 column 16 near "'databases'" 
+E line 1 column 13 near "@engines" 
+E line 1 column 13 near "'grants'" 
+E line 1 column 15 near "'bindings'" 
+E line 1 column 16 near "'placement' 'labels'" 
+E line 1 column 14 near "'profile' cpu" 
+E line 1 column 11 near "'open' tables" 
+E line 1 column 12 near "'table' status" 
+E line 1 column 15 near "'extended' columns from t" 
+E line 1 column 12 near "'slave' status" 
+E line 1 column 13 near "'backup' logs status" 
+E line 1 column 9 near "'br' job 1" 
+E line 1 column 21 near "'t'" 
+E line 1 column 24 near "123" 
+E line 1 column 20 near "" 
+E line 1 column 23 near "'placement' 'policy' @p" 
+E line 1 column 22 near "'resource' 'group' 123" 
+E line 1 column 23 near "-1" 
+E line 1 column 24 near "+2" 
+E line 1 column 20 near "123" 
+E line 1 column 28 near "123" 
+E line 1 column 26 near "123" 
+E line 1 column 34 near "distributions" 
+E line 1 column 17 near "'log' status" 
+E line 1 column 22 near "'errors'" 
+E line 1 column 22 near "'bindings'" 
+E line 1 column 34 near "partition p0, p1" 
+E line 1 column 14 near "'a'" 
+E line 1 column 29 near "select,1" 
+E line 1 column 25 near "" 
+E line 1 column 27 near "sche.tabl colum" 
+E line 1 column 20 near "sche.tabl" 
+E line 1 column 8 near "'db'" 
+E line 1 column 7 near "@db" 
+E line 1 column 8 near "@@db" 
+E line 1 column 37 near ""The DURATION option is not a valid duration: time: invalid duration "" 
+E line 1 column 34 near "x read_only=garbage" 
+E line 1 column 38 near "'1.2' read_only='true'" 
+E line 1 column 66 near "'rg 2'" 
+E line 1 column 22 near "" 
+E line 1 column 19 near "" 
+A INSERT INTO `t` VALUES (1) ON DUPLICATE KEY UPDATE `c`=(VALUES(`c`)+1)
+A INSERT INTO `t` VALUES (1) ON DUPLICATE KEY UPDATE `c`=VALUES(`c`)+(VALUES(`a`)>1)
+A SELECT `a` IN (VALUES(`a`),2) FROM `t`
+A SELECT CAST(`a` AS BINARY(3))
+A SELECT CAST(`a` AS BINARY)
+A SELECT CAST(`a` AS BINARY)
+A SELECT CAST(`a` AS BINARY)
+A SELECT CAST(`a` AS CHAR)
+A SELECT CAST(`a` AS CHAR)
+A SELECT CAST(`a` AS CHAR CHARSET LATIN1)
+E [parser:1115]Unknown character set: 'nosuch'
+A CREATE TABLE `t` (`a` CHAR(3) BINARY CHARACTER SET LATIN1)
+E line 1 column 54 near "binary)" 
+A CREATE TABLE `t` (`a` CHAR(3) BINARY CHARACTER SET LATIN1)
+E line 1 column 35 near "= latin1)" 
+A CREATE TABLE `t` (`a` TEXT CHARACTER SET LATIN1)
+A CREATE TABLE `t` (`a` BLOB)
+E [parser:1115]Unknown character set: 'ucs2'
+A CREATE TABLE `t` (`a` MEDIUMBLOB)
+A CREATE TABLE `t` (`a` MEDIUMBLOB)
+A CREATE TABLE `t` (`a` ENUM('a'))
+A CREATE TABLE `t` (`a` CHAR(3) CHARACTER SET LATIN1)
+A CREATE TABLE `t` (`a` VARCHAR(3) BINARY)
+A CREATE TABLE `t` (`a` INT) DEFAULT CHARACTER SET = UTF8
+E [parser:1115]Unknown character set: 'tb'
+A CREATE TABLE `t` (`a` INT) DEFAULT COLLATE = BINARY
+A CREATE TABLE `t` (`a` INT) DEFAULT CHARACTER SET = BINARY
+A CREATE TABLE `t` (`a` INT) ENGINE_ATTRIBUTE = 'abc'
+E line 1 column 38 near "binary" 
+E line 1 column 39 near "'x'" 
+A CREATE TABLE `t` (`a` INT) ROW_FORMAT = DYNAMIC
+A CREATE TABLE `t` (`a` INT) INSERT_METHOD = LAST
+E line 1 column 37 near "'x'" 
+A CREATE TABLE `t` (`a` INT) SECONDARY_ENGINE = 'x' SECONDARY_ENGINE = NULL ## line 1 column 60 near "secondary_engine = null"The SECONDARY_ENGINE clause is parsed but ignored by all storage engines.  ## line 1 column 67 near ""The SECONDARY_ENGINE clause is parsed but ignored by all storage engines. 
+E line 1 column 38 near "comment 'x'" 
+E line 1 column 37 near "engine = innodb" 
+E line 1 column 40 near "placement policy p" 
+A CREATE TABLE `t` (`a` INT) PLACEMENT POLICY = `default`
+E line 1 column 41 near "encryption 'y'" 
+A SELECT `a` COLLATE binary
+A SELECT `a` COLLATE utf8mb4_bin
+A SELECT CONVERT(`a` USING 'binary')
+A SELECT CONVERT(`a` USING 'latin1')
+E line 1 column 41 near "charset utf8" 
+A LOAD DATA INFILE 'a' INTO TABLE `t` CHARACTER SET utf8
+E [parser:1115]Unknown character set: 'nosuch'
+A CREATE DATABASE `d` CHARACTER SET = utf8
+E line 1 column 27 near "utf8" 
+A CREATE DATABASE `d` CHARACTER SET = binary COLLATE = binary
+E line 1 column 33 near "+2))" 
+E line 1 column 33 near "1)))" 
+A CREATE TABLE `t` (`a` INT DEFAULT 1)
+A CREATE TABLE `t` (`a` INT DEFAULT -1)
+A CREATE TABLE `t` (`a` INT DEFAULT -1)
+A CREATE TABLE `t` (`a` INT DEFAULT +1.5)
+A CREATE TABLE `t` (`a` INT DEFAULT (`a`))
+E line 1 column 32 near ")" 
+A CREATE TABLE `t` (`a` INT DEFAULT (CURRENT_DATE()))
+A CREATE TABLE `t` (`a` INT DEFAULT (CURRENT_DATE()))
+A CREATE TABLE `t` (`a` INT DEFAULT (CURRENT_DATE()))
+E line 1 column 37 near "curtime())" 
+E line 1 column 42 near "current_time)" 
+A CREATE TABLE `t` (`a` INT DEFAULT CURRENT_TIMESTAMP(3))
+A CREATE TABLE `t` (`a` INT DEFAULT (NEXTVAL(`s`)))
+A CREATE TABLE `t` (`a` INT DEFAULT (NEXTVAL(`s`.`t`)))
+E line 1 column 34 near "user())" 
+A CREATE TABLE `t` (`a` INT DEFAULT (RAND()))
+A CREATE TABLE `t` (`a` INT DEFAULT (RAND()))
+A CREATE TABLE `t` (`a` INT DEFAULT (UPPER(SUBSTRING_INDEX(USER(), _UTF8MB4'@', 1))))
+E line 1 column 35 near "cast(1 as signed)))" 
+A CREATE TABLE `t` (`a` INT DEFAULT (JSON_OBJECT(_UTF8MB4'a', 1)))
+A CREATE TABLE `t` (`a` INT DEFAULT (UUID_TO_BIN(UUID())))
+A CREATE TABLE `t` (`a` INT DEFAULT (UUID()))
+A CREATE TABLE `t` (`a` INT DEFAULT (REPLACE(_UTF8MB4'a', _UTF8MB4'b', _UTF8MB4'c')))
+A CREATE TABLE `t` (`a` INT DEFAULT (DATE_FORMAT(NOW(), _UTF8MB4'%Y')))
+A CREATE TABLE `t` (`a` INT DEFAULT _UTF8'a')
+A CREATE TABLE `t` (`a` INT DEFAULT _UTF8MB4'ab')
+A CREATE TABLE `t` (`a` INT DEFAULT x'12')
+A CREATE TABLE `t` (`a` INT DEFAULT x'12')
+A CREATE TABLE `t` (`a` INT DEFAULT TRUE)
+A CREATE TABLE `t` (`a` INT DEFAULT NULL)
+E line 1 column 34 near "date '2020-01-01')" 
+A CREATE TABLE `t` (`a` INT DEFAULT (VEC_FROM_TEXT(_UTF8MB4'[1]')))
+E line 1 column 38 near "sysdate()))" 
+A CREATE TABLE `t` (`a` INT DEFAULT _UTF8'a' COLLATE utf8_bin)
+A CREATE TABLE `t` (`a` INT DEFAULT 1 COLLATE utf8_bin)
+E line 1 column 35 near "+ 1)" 
+E line 1 column 33 near "now)" 
+A CREATE TABLE `t` (`a` INT DEFAULT CURRENT_TIMESTAMP())
+A CREATE TABLE `t` (`a` INT ON UPDATE CURRENT_DATE())
+E line 1 column 33 near "(now()))" 
+A CREATE TABLE `t` (`a` INT) AS SELECT 1
+A CREATE TABLE `t` (`a` INT) AS (SELECT 1)
+E line 1 column 22 near "select 1)" 
+A CREATE TABLE `t` AS (SELECT 1)
+A CREATE TABLE `t` (`a` INT) AS (SELECT 1) ORDER BY 1
+A CREATE TABLE `t` (`a` INT) AS (SELECT 1) UNION (SELECT 2)
+A CREATE TABLE `t` AS SELECT 1 UNION SELECT 2
+E line 1 column 20 near "with x as (select 1) select * from x)" 
+A CREATE TABLE `t` AS WITH `x` AS (SELECT 1) SELECT * FROM `x`
+A CREATE TABLE `t` ENGINE = innodb AS (SELECT 1)
+A CREATE TABLE `t` IGNORE AS (SELECT 1)
+A CREATE TABLE `t` LIKE `t2`
+E line 1 column 56 near "select 1)" 
+E line 1 column 51 near "select 1)" 
+A ALTER TABLE `t` PARTITION `p0` 
+A ALTER TABLE `t` PARTITION `p0` COMMENT = 'a'
+A ALTER TABLE `t` PARTITION `p0` COMMENT = 'a' ENGINE = innodb
+E line 1 column 36 near ""expected AFFINITY_POLICY 
+A ALTER TABLE `t` PARTITION `p0` ATTRIBUTES='x'
+A ALTER TABLE `t` AFFINITY = 'x'
+A ALTER TABLE `t` AFFINITY = 'x'
+A ALTER TABLE `t` AFFINITY_POLICY = 'x'
+A ALTER TABLE `t` ALGORITHM = INPLACE, PARTITION `p0` 
+A ALTER TABLE `t` COMMENT = 'a', PARTITION `p0` 
+E line 1 column 41 near "partition p0 comment 'a'" 
+E line 1 column 22 near "order by 1" 
+E line 1 column 32 near "limit 1" 
+A SELECT 1 FROM `t` ORDER BY 1 FOR UPDATE INTO OUTFILE 'a'
+E line 1 column 36 near "for update" 
+E line 1 column 21 near "order by a" 
+E line 1 column 27 near "order by 1" 
+E line 1 column 24 near "order by 1" 
+E line 1 column 25 near "for update" 
+E line 1 column 37 near "order by 1" 
+A SELECT 1 LIMIT 1 UNION SELECT 2
+E line 1 column 41 near "order by 1" 
+E line 1 column 30 near "order by a" 
+E line 1 column 27 near "order by a" 
+E line 1 column 22 near "" 
+E line 1 column 33 near "" 
+E line 1 column 34 near "of timestamp now()" 
+A START TRANSACTION READ ONLY AS OF TIMESTAMP DATE_SUB(NOW(), INTERVAL 1 SECOND)
+E line 1 column 10 near "read only" 
+A DROP ROLE `a`@`b`, `c`@`d`, `e`@`%`
+E line 1 column 18 near "" 
+A DROP ROLE `issuer`@`a`
+A CREATE TABLE `t` (`a` POINT SRID 4326)
+A CREATE TABLE `t` (`a` POINT SRID 16)
+E [parser:1690]SRID value is out of range in 'SRID'
+E [parser:1690]SRID value is out of range in 'SRID'
+A CREATE TABLE `t` (`a` INT,SPATIAL `k`(`a`))
+A CREATE TABLE `t` (`a` INT,SPATIAL(`a`) COMMENT 'x')
+E line 1 column 44 near "using btree (a))" 
+A ALTER TABLE `t` ADD SPATIAL `k`(`a`)
+A SELECT CAST(`a` AS POINT ARRAY)
+A SELECT JSON_SUM_CRC32(`a` AS POINT ARRAY)
+E line 1 column 25 near "geometry)" 
+A CREATE TABLE `t` (`a` DECIMAL(3))
+A ALTER TABLE `t` ALTER COLUMN `a` SET DEFAULT (1+2)
+E line 1 column 38 near "date '2020-01-01'" 
+A ALTER TABLE `t` ALTER COLUMN `a` SET DEFAULT _UTF8'x'
+A ALTER TABLE `t` ALTER COLUMN `a` SET DEFAULT _UTF8MB4'xy'
+A ALTER TABLE `t` ALTER COLUMN `a` SET DEFAULT (NOW())
+A ALTER RANGE `r` PLACEMENT POLICY = `x`
+A ALTER RANGE `r` PLACEMENT POLICY = `default`
+A ALTER RANGE `r` PLACEMENT POLICY = `default`
+A ALTER DATABASE `d` PLACEMENT POLICY = `default`
+A GRANT LOAD FROM S3 ON *.* TO `u`@`%`
+E line 1 column 17 near "x on *.* to u" 
+A GRANT SELECT INTO S3 ON *.* TO `u`@`%`
+E line 1 column 20 near "on *.* to u" 
+A GRANT CREATE MASKING POLICY ON *.* TO `u`@`%`
+E line 1 column 22 near "x on *.* to u" 
+A GRANT SELECT ON *.* TO `u`@`%`
+A ALTER TABLE `t` ADD COLUMN `a` INT, ALGORITHM = INPLACE
+A ALTER TABLE `t` ALGORITHM = INPLACE, ADD COLUMN `a` INT
+A ALTER TABLE `t` ADD COLUMN `a` INT REMOVE PARTITIONING
+E line 1 column 38 near "remove partitioning" 
+A ALTER TABLE `t` ADD COLUMN `a` INT PARTITION BY HASH (`a`) PARTITIONS 2
+A ALTER TABLE `t`
+A ALTER TABLE `t` ADD COLUMN `a` INT
+A LOAD DATA INFILE 'a' INTO TABLE `t` IGNORE 1 LINES
+E line 1 column 42 near "x" 
+A ADMIN SHOW DDL
+A ADMIN SHOW DDL JOBS 3 WHERE `a`=1
+A ADMIN SHOW DDL JOB QUERIES 1, 2
+A ADMIN SHOW DDL JOB QUERIES LIMIT 0, 2
+E line 1 column 42 near ") (partition p0)" 
+A SELECT /*+ HASH_JOIN(`t1`)*/ 1 ## [parser:8061]Optimizer hint foo is not supported by TiDB and is ignored
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 30 near ") */" 
+A SELECT /*+ HASH_JOIN(`t1`) TIDB_INLJ(@`qb` `t2`, `t3`)*/ 1 ## [parser:8061]Optimizer hint bka is not supported by TiDB and is ignored
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 26 near ", bka(t1) */" 
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 28 near "" 
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 13 near "" 
+A SELECT /*+ USE_INDEX(`t` ) USE_INDEX(`t` `idx`) USE_INDEX(`t` `a`, `b`) USE_INDEX(@`q` `t`@`r` `a`)*/ 1
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 26 near "b) */" 
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 22 near ") */" 
+A SELECT /*+ USE_INDEX(`db`.`t` PARTITION(`p0`, `p1`, `p2`) `a`)*/ 1
+A SELECT /*+ SKIP_SCAN(`t` `a`) NO_SKIP_SCAN(`t` `a`, `b`) NO_SKIP_SCAN() NO_SKIP_SCAN(`t`) TIFLASH_LM_FILTER(`t`, `a`, `b`) TIFLASH_LM_FILTER(`t`)*/ 1
+A SELECT /*+ HYPO_INDEX() INDEX_JOIN() MERGE() MERGE(@`q`) MERGE() INDEX_MERGE_JOIN(@`q` )*/ 1
+A SELECT /*+ LEADING((@`q` `a`, `b`), `c`) LEADING((`a`@`x`, `b`), `c`) LEADING(`a`, (`b`, (`c`, `d`))) LEADING(((`a`)))*/ 1
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 20 near ") */" 
+A SELECT /*+ MAX_EXECUTION_TIME(18446744073709551615) NTH_PLAN(-1) MAX_EXECUTION_TIME(@`q` 7)*/ 1
+A SELECT 1 ## [parser:8065]integer value is out of range in '18446744073709551616' ## [parser:1064]Optimizer hint syntax error at line 1 column 50 near "18446744073709551616) */" 
+A SELECT 1 ## [parser:8062]Cannot use decimal number '1.5' (tok = 58246) in an optimizer hint ## [parser:1064]Optimizer hint syntax error at line 1 column 33 near "1.5) */" 
+A SELECT 1 ## [parser:8062]Cannot use floating point number '1e5' (tok = 58245) in an optimizer hint ## [parser:1064]Optimizer hint syntax error at line 1 column 33 near "1e5) */" 
+A SELECT 1 ## [parser:8062]Cannot use hexadecimal literal 'x'10'' (tok = 58248) in an optimizer hint ## [parser:1064]Optimizer hint syntax error at line 1 column 35 near "x'10') */" 
+A SELECT 1 ## [parser:8062]Cannot use bit-value literal 'b'10'' (tok = 58249) in an optimizer hint ## [parser:1064]Optimizer hint syntax error at line 1 column 35 near "b'10') */" 
+A SELECT 1 ## [parser:8062]Cannot use hexadecimal literal '0X10' (tok = 58248) in an optimizer hint ## [parser:1064]Optimizer hint syntax error at line 1 column 34 near "0X10) */" 
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 34 near "0B10) */" 
+A SELECT 1 ## [parser:8062]Cannot use unknown token '<=' (tok = 58254) in an optimizer hint ## [parser:1064]Optimizer hint syntax error at line 1 column 32 near "<= 1) */" 
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 31 near "a -> 1) */" 
+A SELECT 1 ## [parser:8062]Cannot use unknown token '' (tok = 58255) in an optimizer hint ## [parser:1064]Optimizer hint syntax error at line 1 column 32 near "-> 1) */" 
+A SELECT 1 ## [parser:8062]Cannot use unknown token '' (tok = 58256) in an optimizer hint ## [parser:1064]Optimizer hint syntax error at line 1 column 33 near "->> 1) */" 
+A SELECT 1 ## [parser:8062]Cannot use unknown token '?' (tok = 58261) in an optimizer hint ## [parser:1064]Optimizer hint syntax error at line 1 column 31 near "? 1) */" 
+A SELECT 1 ## [parser:8062]Cannot use unknown token '\N' (tok = 57504) in an optimizer hint ## [parser:1064]Optimizer hint syntax error at line 1 column 32 near "\N) */" 
+A SELECT 1 ## [parser:8062]Cannot use unknown token 'utf8' (tok = 57353) in an optimizer hint ## [parser:1064]Optimizer hint syntax error at line 1 column 31 near "N'a') */" 
+A SELECT 1 ## [parser:8062]Cannot use unknown token '@@a' (tok = 57356) in an optimizer hint ## [parser:1064]Optimizer hint syntax error at line 1 column 33 near "@@a) */" 
+A SELECT 1 ## [parser:8062]Cannot use unknown token '' (tok = 57357) in an optimizer hint ## [parser:1064]Optimizer hint syntax error at line 1 column 38 near "'abc) */" 
+A SELECT 1 ## [parser:8062]Cannot use unknown token '' (tok = 57357) in an optimizer hint ## [parser:1064]Optimizer hint syntax error at line 1 column 30 near ".1e) */" 
+A SELECT 1 ## [parser:8062]Cannot use unknown token '&&' (tok = 57359) in an optimizer hint ## [parser:1064]Optimizer hint syntax error at line 1 column 32 near "&& || &^ := ) */" 
+A SELECT 1 ## [parser:8062]Cannot use unknown token '||' (tok = 57360) in an optimizer hint ## [parser:1064]Optimizer hint syntax error at line 1 column 32 near "||) */" 
+A SELECT 1 ## [parser:8062]Cannot use unknown token '&^' (tok = 58250) in an optimizer hint ## [parser:1064]Optimizer hint syntax error at line 1 column 32 near "&^) */" 
+A SELECT 1 ## [parser:8062]Cannot use unknown token ':=' (tok = 58251) in an optimizer hint ## [parser:1064]Optimizer hint syntax error at line 1 column 32 near ":=) */" 
+A SELECT 1 ## [parser:8062]Cannot use unknown token '>=' (tok = 58253) in an optimizer hint ## [parser:1064]Optimizer hint syntax error at line 1 column 32 near ">=) */" 
+A SELECT 1 ## [parser:8062]Cannot use unknown token '<<' (tok = 58257) in an optimizer hint ## [parser:1064]Optimizer hint syntax error at line 1 column 32 near "<<) */" 
+A SELECT 1 ## [parser:8062]Cannot use unknown token '>>' (tok = 58262) in an optimizer hint ## [parser:1064]Optimizer hint syntax error at line 1 column 32 near ">>) */" 
+A SELECT 1 ## [parser:8062]Cannot use unknown token '!=' (tok = 58258) in an optimizer hint ## [parser:1064]Optimizer hint syntax error at line 1 column 32 near "!=) */" 
+A SELECT 1 ## [parser:8062]Cannot use unknown token '<>' (tok = 58259) in an optimizer hint ## [parser:1064]Optimizer hint syntax error at line 1 column 32 near "<>) */" 
+A SELECT 1 ## [parser:8062]Cannot use unknown token '<=>' (tok = 58260) in an optimizer hint ## [parser:1064]Optimizer hint syntax error at line 1 column 33 near "<=>) */" 
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 31 near "{) */" 
+A SELECT /*+ SET_VAR(a = '1.5') SET_VAR(a = '-1.5') SET_VAR(a = '1e5') SET_VAR(a = '0') SET_VAR(a = '7') SET_VAR(a = 'x') SET_VAR(a = 'on') SET_VAR(a = '0x10') SET_VAR(a = '-5')*/ 1
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 42 near ") */"the Signed Value should be at the range of [-9223372036854775808, 9223372036854775807]. 
+A SELECT /*+ SET_VAR(a = '-9223372036854775808')*/ 1
+A SELECT 1 ## [parser:8065]integer value is out of range in '99999999999999999999' ## [parser:1064]Optimizer hint syntax error at line 1 column 41 near "99999999999999999999) */" 
+A SELECT 1 ## [parser:8062]Cannot use hexadecimal literal 'x'10'' (tok = 58248) in an optimizer hint ## [parser:1064]Optimizer hint syntax error at line 1 column 26 near "x'10') */" 
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 22 near ") */" 
+A SELECT 1 ## [parser:8062]Cannot use decimal number '1.5' (tok = 58246) in an optimizer hint ## [parser:1064]Optimizer hint syntax error at line 1 column 20 near "1.5) */" 
+A SELECT 1 ## [parser:8061]Optimizer hint foo is not supported by TiDB and is ignored ## [parser:8061]Optimizer hint foo is not supported by TiDB and is ignored ## [parser:8061]Optimizer hint foo is not supported by TiDB and is ignored ## [parser:8061]Optimizer hint foo is not supported by TiDB and is ignored ## [parser:8061]Optimizer hint foo is not supported by TiDB and is ignored ## [parser:8061]Optimizer hint foo is not supported by TiDB and is ignored ## [parser:8061]Optimizer hint foo is not supported by TiDB and is ignored ## [parser:8061]Optimizer hint hash_join is not supported by TiDB and is ignored ## [parser:8061]Optimizer hint 0x1a is not supported by TiDB and is ignored
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 18 near ") */" 
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 19 near "a) */" 
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 17 near "" 
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 15 near "olap(a) */" 
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 30 near "partition a) */" 
+A SELECT /*+ USE_INDEX(`partition` `a`)*/ 1
+A SELECT /*+ MEMORY_QUOTA(1024 MB) MEMORY_QUOTA(@`q` 5 MB)*/ 1 ## [parser:8063]Max value of MEMORY_QUOTA is 9223372036854775807 bytes, ignore this invalid limit
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 28 near "KB) */" 
+A SELECT /*+ TIME_RANGE('a', 'b') TIME_RANGE('a', 'b')*/ 1
+A SELECT /*+ QB_NAME(`a` , ``) QB_NAME(`a` , `b`. `c`@`d`) QB_NAME(`a` , ``@`d`. ``@`e`) QB_NAME(`a`) QB_NAME(`a` , ``. ``. `b`)*/ 1
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 35 near "@sel_2) */" 
+A SELECT /*+ QB_NAME(`a` , `b`. `c`)*/ 1
+A SELECT /*+ READ_FROM_STORAGE(TIKV[`a`, `b`]) READ_FROM_STORAGE(TIFLASH[`c`@`d`]) READ_FROM_STORAGE(@`q` TIKV[`a`])*/ 1
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 34 near ") */" 
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 35 near "]) */" 
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 32 near "foo[a]) */" 
+A SELECT /*+ USE_TOJA(TRUE) USE_CASCADES(@`q` FALSE) QUERY_TYPE(OLAP) QUERY_TYPE(@`q` OLTP)*/ 1
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 21 near "1) */" 
+A SELECT /*+ RESOURCE_GROUP(`rg`) RESOURCE_GROUP(`default`) RESOURCE_GROUP(`default`)*/ 1
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 28 near "@q rg) */" 
+A SELECT /*+ HASH_AGG() HASH_AGG(@`a`) SEMI_JOIN_REWRITE(@`q` ) NO_DECORRELATE(@`q`) WRITE_SLOW_LOG()*/ 1
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 26 near "(true) */" 
+A SELECT 1 ## [parser:8061]Optimizer hint semijoin is not supported by TiDB and is ignored ## [parser:8061]Optimizer hint semijoin is not supported by TiDB and is ignored ## [parser:8061]Optimizer hint no_semijoin is not supported by TiDB and is ignored ## [parser:8061]Optimizer hint join_order is not supported by TiDB and is ignored ## [parser:8061]Optimizer hint join_fixed_order is not supported by TiDB and is ignored
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 23 near ") */" 
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 30 near "" 
+E near '/*+ hash_join(t1) -- x' at line 1
+A SELECT /*+ HASH_JOIN(`t1`)*/ 1
+A SELECT /*+ HASH_JOIN(`t1`)*/ 1
+A SELECT 1 ## [parser:8061]Optimizer hint _utf8 is not supported by TiDB and is ignored ## [parser:8061]Optimizer hint _binary is not supported by TiDB and is ignored ## [parser:8061]Optimizer hint n is not supported by TiDB and is ignored ## [parser:8061]Optimizer hint as is not supported by TiDB and is ignored ## [parser:8061]Optimizer hint of is not supported by TiDB and is ignored ## [parser:8061]Optimizer hint foo is not supported by TiDB and is ignored ## [parser:8061]Optimizer hint foo is not supported by TiDB and is ignored ## [parser:8061]Optimizer hint count is not supported by TiDB and is ignored
+A UPDATE `t` SET `a`=1 ## [parser:8061]Optimizer hint foo is not supported by TiDB and is ignored
+A DELETE FROM `t` ## [parser:1064]Optimizer hint syntax error at line 1 column 25 near "" 
+A INSERT INTO `t` VALUES (1) ## [parser:8061]Optimizer hint foo is not supported by TiDB and is ignored
+A REPLACE INTO `t` VALUES (1) ## [parser:8061]Optimizer hint foo is not supported by TiDB and is ignored
+A SELECT DISTINCT 1 ## [parser:8066]Optimizer hint can only be followed by certain keywords like SELECT, INSERT, etc.
+A SELECT 1 FROM `t` FOR UPDATE ## near '/*+' at line 1
+A SELECT 1 FROM `t` ## [parser:8066]Optimizer hint can only be followed by certain keywords like SELECT, INSERT, etc.
+A LOAD DATA INFILE 'a' INTO TABLE `t` ## [parser:8066]Optimizer hint can only be followed by certain keywords like SELECT, INSERT, etc.
+A IMPORT INTO `t` FROM 'a' ## [parser:8066]Optimizer hint can only be followed by certain keywords like SELECT, INSERT, etc.
+A ALTER TABLE `x` UNION = (`y`) ## line 1 column 26 near "; ; "The UNION option is parsed but ignored by all storage engines. 
+A ALTER TABLE `t` SECONDARY_LOAD ## line 1 column 29 near ""The SECONDARY_LOAD clause is parsed but not implement yet. 
+A ALTER TABLE `t` SECONDARY_LOAD ## line 1 column 28 near ""The SECONDARY_LOAD clause is parsed but not implement yet. 
+A CREATE TABLE `t` (`a` INT) ENGINE_ATTRIBUTE = 'a'
+A CREATE TABLE `t` (`a` INT STORAGE DISK) ## line 1 column 35 near ")"The STORAGE clause is parsed but ignored by all storage engines. 
+A CREATE TABLE `t` (`a` INT STORAGE MEMORY DEFAULT 1,`b` INT) ## line 1 column 44 near "default 1, b int)"The STORAGE clause is parsed but ignored by all storage engines. 
+A CREATE DATABASE `d` ENCRYPTION = 'Y' ## line 1 column 32 near ""The ENCRYPTION clause is parsed but ignored by all storage engines. 
+A CREATE DATABASE `d` ENCRYPTION = 'y' CHARACTER SET = utf8 ## line 1 column 40 near "charset utf8"The ENCRYPTION clause is parsed but ignored by all storage engines. 
+A CREATE TABLE `t` (`a` INT) ENCRYPTION = 'Y' ## line 1 column 37 near ""The ENCRYPTION clause is parsed but ignored by all storage engines.  ## line 1 column 37 near ""The ENCRYPTION option is parsed but ignored by all storage engines. 
+A CREATE TABLE `t` (`a` INT) ENCRYPTION = 'n' COMMENT = 'a' ## line 1 column 45 near "comment 'a'"The ENCRYPTION option is parsed but ignored by all storage engines. 
+A CREATE USER `u`@`%` WITH MAX_QUERIES_PER_HOUR 5 ## line 1 column 41 near ""TiDB does not support WITH ConnectionOptions but MAX_USER_CONNECTIONS now, they would be parsed but ignored. 
+A CREATE USER `u`@`%` WITH MAX_USER_CONNECTIONS 5 MAX_QUERIES_PER_HOUR 5 ACCOUNT LOCK ## line 1 column 72 near "account lock"TiDB does not support WITH ConnectionOptions but MAX_USER_CONNECTIONS now, they would be parsed but ignored. 
+A CREATE USER `u`@`%` WITH MAX_USER_CONNECTIONS 5
+A ALTER USER `u`@`%` WITH MAX_QUERIES_PER_HOUR 5 COMMENT 'a' ## line 1 column 48 near "comment 'a'"TiDB does not support WITH ConnectionOptions but MAX_USER_CONNECTIONS now, they would be parsed but ignored. 
+A ALTER TABLE `t` ADD PARTITION NO_WRITE_TO_BINLOG ## line 1 column 46 near ""The NO_WRITE_TO_BINLOG option is parsed but ignored for now. 
+A ALTER TABLE `t` ADD PARTITION NO_WRITE_TO_BINLOG PARTITIONS 5 ## line 1 column 46 near ""The NO_WRITE_TO_BINLOG option is parsed but ignored for now. 
+A ALTER TABLE `t` ADD PARTITION IF NOT EXISTS NO_WRITE_TO_BINLOG (PARTITION `p` VALUES LESS THAN (1)), ADD COLUMN `a` INT ## line 1 column 83 near ", add column a int"The NO_WRITE_TO_BINLOG option is parsed but ignored for now. 
+A ALTER TABLE `t` LAST PARTITION LESS THAN (5) NO_WRITE_TO_BINLOG ## line 1 column 61 near ""The NO_WRITE_TO_BINLOG option is parsed but ignored for now. 
+A ALTER TABLE `t` COALESCE PARTITION NO_WRITE_TO_BINLOG 5 ## line 1 column 40 near ""The NO_WRITE_TO_BINLOG option is parsed but ignored for now. 
+A ALTER TABLE `t` COALESCE PARTITION NO_WRITE_TO_BINLOG 5, ADD COLUMN `b` INT ## line 1 column 41 near ", add column b int"The NO_WRITE_TO_BINLOG option is parsed but ignored for now. 
+A ALTER TABLE `t` REORGANIZE PARTITION NO_WRITE_TO_BINLOG
+A ALTER TABLE `t` OPTIMIZE PARTITION NO_WRITE_TO_BINLOG ALL
+A ALTER TABLE `t` CHECK PARTITION ALL ## line 1 column 33 near ""The CHECK PARTITIONING clause is parsed but not implement yet. 
+A ALTER TABLE `t` CHECK PARTITION `p`,`q` ## line 1 column 34 near ""The CHECK PARTITIONING clause is parsed but not implement yet. 
+A ALTER TABLE `t` DISCARD PARTITION `p` TABLESPACE ## line 1 column 44 near ""The DISCARD PARTITION TABLESPACE clause is parsed but ignored by all storage engines. 
+A ALTER TABLE `t` IMPORT TABLESPACE ## line 1 column 31 near ""The IMPORT TABLESPACE clause is parsed but ignored by all storage engines. 
+A ALTER TABLE `t` DISCARD TABLESPACE, ADD COLUMN `a` INT ## line 1 column 33 near ", add column a int"The DISCARD TABLESPACE clause is parsed but ignored by all storage engines. 
+A CREATE TABLE `t` (`a` INT,FULLTEXT(`a`) WITH PARSER NGRAM)
+A CREATE TABLE `t` (`a` INT REFERENCES `t`(`a`) MATCH FULL ON DELETE SET DEFAULT) ## line 1 column 51 near "on delete set default)"The MATCH clause is parsed but ignored by all storage engines.  ## line 1 column 71 near ")"The SET DEFAULT clause is parsed but ignored by all storage engines. 
+A CREATE TABLE `t` (`a` INT REFERENCES `t`(`a`) MATCH FULL) ## line 1 column 49 near ")"The MATCH clause is parsed but ignored by all storage engines. 
+A ALTER TABLE `t` PASSWORD = 'a' ## line 1 column 26 near ""The PASSWORD option is parsed but ignored by all storage engines. 
+A CREATE TABLE `t` (`a` INT) SECONDARY_ENGINE = NULL ## line 1 column 44 near ""The SECONDARY_ENGINE clause is parsed but ignored by all storage engines. 
+A CREATE TABLE `t` (`a` INT) SECONDARY_ENGINE = 'x' ## line 1 column 45 near ""The SECONDARY_ENGINE clause is parsed but ignored by all storage engines. 
+A CREATE TABLE `t` (`a` INT) UNION = (`a`,`b`) COMMENT = 'x' ## line 1 column 42 near "comment 'x'"The UNION option is parsed but ignored by all storage engines. 
+A CREATE TABLE `t` (`a` INT) UNION = (`a`,`b`) COMMENT = 'x' ## line 1 column 35 near ", comment 'x'"The UNION option is parsed but ignored by all storage engines. 
+A DROP STATS `t` GLOBAL ## [parser:1287]'DROP STATS ... GLOBAL' is deprecated and will be removed in a future release. Please use DROP STATS ... instead
+A DROP STATS `t` PARTITION `p`,`q` ## [parser:1681]'DROP STATS ... PARTITION ...' is deprecated and will be removed in a future release.
+A DROP STATS `t`
+A SELECT `a` FROM `t` ## [parser:8066]Optimizer hint can only be followed by certain keywords like SELECT, INSERT, etc.
+E line 1 column 20 near "/*+ foo(1) */ table t (a int)" 
+A SELECT _UTF8MB4'xff'
+A SELECT _BINARY'xff',1
+E [types:1367]Illegal double '1e400' value found during parsing
+E [types:1367]Illegal double '1.1e400' value found during parsing
+A INSERT INTO `t` VALUES (1) ## [parser:1064]Optimizer hint syntax error at line 1 column 13 near "" 
+A SELECT 1,0.5,0.50,0.0,0,123.4500,1.23456789012345678901234567890123456789012345678901234567890123456789,0.000
+A SELECT 1e+05,1.5e+10,1e-05,1e+00,1e+100,1.2345678901234568e+29,0e+00,0e+00,1.7976931348623157e+308,100000000000000000000.0,1e+21,1e+20
+A SELECT 99999999999999999999,18446744073709551615,18446744073709551616,7
+A SELECT 12345678901234567890123456789012345678901234567890123456789012345678901234567890
+A SELECT 0.123456789012345678901234567890123456789012345678901234567890123456789012
+A SELECT 1234567890123456789012345678901234567890123456789012345678901234567890123
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 29 near ")*/" 
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 27 near "" 
+A SELECT 1 ## [parser:8062]Cannot use hexadecimal literal 'x'10'' (tok = 58248) in an optimizer hint ## [parser:1064]Optimizer hint syntax error at line 1 column 24 near "x'10')*/" 
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 20 near "a ->> 1)*/" 
+A SELECT 1 ## [parser:1064]Optimizer hint syntax error at line 1 column 43 near ")*/"the Signed Value should be at the range of [-9223372036854775808, 9223372036854775807]. 
+A DO ROW_NUMBER() OVER (PARTITION BY `a` DESC)
+A DO ROW_NUMBER() OVER (PARTITION BY `a` DESC, `b`)
+A DO ROW_NUMBER() OVER (PARTITION BY 1, _UTF8MB4'a')
+A TRAFFIC REPLAY FROM 'd' SPEED = 150
+A TRAFFIC REPLAY FROM 'd' SPEED = 1e+21
+A TRAFFIC REPLAY FROM 'd' SPEED = 1e+20
+A TRAFFIC REPLAY FROM 'd' SPEED = 1e-05
+A TRAFFIC REPLAY FROM 'd' SPEED = 0.0001
+A TRAFFIC REPLAY FROM 'd' SPEED = 1.23456789e+08
+A TRAFFIC REPLAY FROM 'd' SPEED = 1.50
+A CREATE TABLE `x` STATS_SAMPLE_RATE = 150
+A CREATE TABLE `x` STATS_SAMPLE_RATE = 1e+21
+A CREATE TABLE `x` STATS_SAMPLE_RATE = 1e-05
+A CREATE TABLE `x` STATS_SAMPLE_RATE = 0.0001
+A CREATE TABLE `x` STATS_SAMPLE_RATE = 1.50
+A CREATE TABLE `x` STATS_SAMPLE_RATE = 0.5
+A ANALYZE TABLE `x` WITH 150 SAMPLERATE
+A ANALYZE TABLE `x` WITH 1e+21 SAMPLERATE
+A ANALYZE TABLE `x` WITH 1e-05 SAMPLERATE
+A ANALYZE TABLE `x` WITH 0.0001 SAMPLERATE
+A ANALYZE TABLE `x` WITH 1.50 SAMPLERATE
+A ANALYZE TABLE `x` WITH 0.5 SAMPLERATE
+A DO 1e+02, 1.5e+02, 1e+21, 1e-05, 0.50, 1
+A SET @`a`=1e+02
+A SET BINDING ENABLED FOR SQL DIGEST ''
+E line 1 column 21 near ""d"" 
+A UPDATE (`a`) JOIN `b` SET `a`.`x`=1 RETURNING `a`
+E line 1 column 35 near "ORDER BY a" 
+A UPDATE `a` JOIN `b` SET `a`.`x`=1 WHERE 1 ORDER BY `a` LIMIT 1
+E line 1 column 36 near "RETURNING a" 
+E [parser:1221]Incorrect usage of ALL and DISTINCT
+E [parser:1221]Incorrect usage of ALL and DISTINCT
+E [parser:1221]Incorrect usage of ALL and DISTINCT
+A SELECT DISTINCT `a` FROM `t`
+A SELECT ALL `a` FROM `t`
+A CREATE USER `a`@`%` IDENTIFIED AS 'x'
+A CREATE USER `a`@`%` IDENTIFIED
+A CREATE USER `a`@`%` IDENTIFIED WITH 'mysql_native_password' AS '2'
+E line 1 column 34 near "0x32" 
+A CREATE USER `a`@`%` IDENTIFIED WITH 'mysql_native_password' AS '2'
+A ALTER TABLE `t` ALTER COLUMN `a` SET DEFAULT (-1)
+A ALTER TABLE `t` ALTER COLUMN `a` SET DEFAULT 1
+A ALTER TABLE `t` ALTER COLUMN `a` SET DEFAULT 1
+A ALTER TABLE `t` ALTER COLUMN `a` SET DEFAULT (-1)
+A CREATE INDEX `i` ON `t` (`a`) PRE_SPLIT_REGIONS = AUTO
+A CREATE INDEX `i` ON `t` (`a`) PRE_SPLIT_REGIONS = 4
+A GRANT SELECT (`a`.`b`,`c`) ON `t` TO `s`@`%`
+A GRANT SELECT (`a`.`b`,`c`.`d`.`e`) ON `t` TO `s`@`%`
+A SET @@SESSION.`a.b.c`=1
+A SELECT @@`a.b.c`
+A SELECT @@`a.b.c.d`
+A SELECT `a`.`action`()
+A SELECT `a`.`Action`()
+A SELECT `a`.`now`()
+A SELECT `a`.`action`()
+A SET PASSWORD='s'
+A SET @@SESSION.`PASSWORD`=_UTF8MB4's'
+A SET PASSWORD='s' RETAIN CURRENT PASSWORD
+E line 1 column 26 near "RETAIN CURRENT PASSWORD" 
+A SET PASSWORD='s'
+A SET @@SESSION.`PASSWORD`=PASSWORD(_UTF8MB4's')
+E line 1 column 16 near "1" 
+E line 1 column 19 near ", a = 1" 
+A SET PASSWORD FOR `a`@`%`='s'
+A SET PASSWORD FOR `a`@`%`='s'
+A SET PASSWORD FOR `a`@`%`='s' RETAIN CURRENT PASSWORD
+E line 1 column 22 near "DEFAULT" 
+A SET @@SESSION.`a`=1, @@SESSION.`PASSWORD`=_UTF8MB4's'
+A SET @@SESSION.`xx.yy.zz.w`=1
+A SET @@GLOBAL.`a.b.c`=1
+A SET @@SESSION.`a.b.c`=1
+A SET @@INSTANCE.`a.b.c`=1
+E line 1 column 13 near "`yy`.zz = 1" 
+E line 1 column 8 near ".c = 1" 
+A FLUSH TABLES `*`.`x`
+A FLUSH TABLES `*`.`x`, `a`.`b` WITH READ LOCK
+A FLUSH TABLES WITH READ LOCK
+E line 1 column 23 near "-1" 
+E line 1 column 24 near "+2" 
+E line 1 column 41 near ""9999999999999999999 is out of range [–9223372036854775808,9223372036854775807] 
+E line 1 column 29 near "WHERE a = 1" 
+E line 1 column 34 near "DISTRIBUTIONS" 
+A SHOW TABLE `t` PARTITION(`p`) INDEX `i` REGIONS
+E line 1 column 48 near "DISTRIBUTIONS" 
+E line 1 column 30 near "WHERE a=1" 
+E line 1 column 38 near "NEXT_ROW_ID" 
+E line 1 column 25 near "PARTITION p" 
+A LOCK STATS `a` PARTITION(`p`)
+E line 1 column 27 near "PARTITION (p)" 
+A LOCK STATS `a` PARTITION(`p`, `q`)
+E line 1 column 18 near "" 
+E line 1 column 11 near "x'F'"hex literal: invalid hexadecimal format, must even numbers, but 1 
+E line 1 column 11 near "0XFF"hex literal: invalid hexadecimal format 0XFF 
+E line 1 column 10 near "0XF"hex literal: invalid hexadecimal format 0XF 
+E line 1 column 13 near "x'ABC'"hex literal: invalid hexadecimal format, must even numbers, but 3 
+E line 1 column 17 near "x'F'"hex literal: invalid hexadecimal format, must even numbers, but 1 
+E [ddl:1115]Unsupported character introducer: 'gbk'
+E line 1 column 16 near "0XF"hex literal: invalid hexadecimal format 0XF 
+A SELECT _UTF8MB4'2020-01-01'
+A SELECT DATE '2020-01-01'
+A SELECT _UTF8MB4'10:10:10'
+A SELECT TIMESTAMP '2020-01-01'
+E line 1 column 30 near "ARRAY)" 
+A SELECT CAST(`a` AS SIGNED ARRAY)
+E line 1 column 32 near ")"Only VECTOR is supported for now 
+E line 1 column 35 near ")"Only VECTOR is supported for now 
+E line 1 column 30 near "FLOAT4>)" 
+E line 1 column 33 near ")"Only VECTOR is supported for now 
+E line 1 column 39 near "NOT NULL)"Only VECTOR is supported for now 
+E line 1 column 24 near "))" 
+A CREATE TABLE `t` (`a` INT UNSIGNED)
+E line 1 column 23 near "(36))" 
+E [parser:1149]You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use
+A CREATE TABLE `t` (`a` YEAR)
+A CREATE TABLE `t` (`a` CHAR)
+A CREATE TABLE `t` (`a` INT)
+A CREATE TABLE `t` (`a` BIT(1))
+A CREATE TABLE `t` (`a` VARCHAR)
+A CREATE TABLE `t` (`a` DATETIME)
+A CREATE TABLE `t` (`a` DECIMAL)
+A CREATE TABLE `t` (`a` DECIMAL)
+A CREATE TABLE `t` (`a` FLOAT)
+A CREATE TABLE `t` (`a` FLOAT)
+A CREATE TABLE `t` (`a` VECTOR)
+A CREATE TABLE `t` (`a` CHAR(-9223372036854775808))
+A CREATE TABLE `t` (`a` DATETIME(-9223372036854775808))
+A SELECT CAST(`a` AS CHAR)
+A SELECT CAST(`a` AS CHAR(4294967296))
+A SELECT CAST(`a` AS CHAR(-9223372036854775808))
+A SELECT CAST(`a` AS BINARY)
+A SELECT CAST(`a` AS DATETIME)
+A SELECT CAST(`a` AS DATETIME),CAST(`a` AS TIME)
+A SELECT CAST(`a` AS DECIMAL(10))
+A SELECT CAST(`a` AS DECIMAL(4294967296, 4294967296))
+A SELECT CAST(`a` AS VECTOR)
+A SELECT WEIGHT_STRING(`a` AS CHAR(-1))
+A SELECT WEIGHT_STRING(`a` AS CHAR(-9223372036854775808))
+E [parser:1064]Multiple COLLATE clauses line 1 column 69 near ")" 
+E [parser:1064]Multiple COLLATE clauses line 1 column 78 near ", b int)" 
+A CREATE TABLE `t` (`a` VARCHAR(9) NOT NULL COLLATE utf8mb4_bin COLLATE utf8mb4_bin)
+E [ddl:1273]Unknown collation: 'nosuch'
+E [parser:1149]You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use
+E [parser:1149]You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use
+E line 1 column 30 near "x)" 
+E line 1 column 40 near "now)" 
+E line 1 column 40 near "now, b INT)" 
+E line 1 column 44 near "curdate)" 
+A CREATE TABLE `t` (`a` DATETIME ON UPDATE CURRENT_TIMESTAMP(1))
+E line 1 column 66 near "DELETE CASCADE)" 
+E line 1 column 84 near "DELETE CASCADE)" 
+E line 1 column 66 near "UPDATE CASCADE)" 
+E line 1 column 70 near "UPDATE CURRENT_TIMESTAMP)" 
+E line 1 column 84 near "CURRENT_TIMESTAMP)" 
+E line 1 column 61 near "x)" 
+E line 1 column 83 near "DELETE CASCADE)" 
+E line 1 column 48 near "RANGE (a) (PARTITION p VALUES LESS THAN (1))" 
+E line 1 column 47 near "LIST (a)" 
+A CREATE TABLE `t` (`a` INT) PARTITION BY LINEAR HASH (`a`) PARTITIONS 1
+E line 1 column 68 near "LIMIT 3" 
+E line 1 column 64 near "INTERVAL 1 DAY" 
+E line 1 column 52 near ":= 1 (a)" 
+E [parser:1149]You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use
+E [parser:1149]You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use
+E line 1 column 55 near "a" 
+E line 1 column 67 near "RANGE (a)" 
+A CREATE TABLE `t` (`a` INT) PARTITION BY RANGE (`a`) SUBPARTITION BY LINEAR KEY (`a`) SUBPARTITIONS 2 (PARTITION `p` VALUES LESS THAN (1))
+E line 1 column 44 near "THAN (3)" 
+A ALTER TABLE `t` FIRST PARTITION LESS THAN (3)
+A ALTER TABLE `t` FIRST PARTITION LESS THAN (3)
+A ALTER TABLE `t` MERGE FIRST PARTITION LESS THAN (3)
+E line 1 column 34 near "" 
+A ALTER TABLE `t` DROP COLUMN `first`
+A ALTER TABLE `t` DROP COLUMN `first`
+A ALTER TABLE `t` DROP PARTITION `p`
+E line 1 column 34 near "REGION ()" 
+A SELECT * FROM `t` TABLESAMPLE REGION ()
+E line 1 column 28 near "TIMESTAMP '2020-01-01'" 
+E line 1 column 31 near "TIMESTAMP '2020-01-01'" 
+E line 1 column 22 near "TSO 12" 
+E line 1 column 18 near "TO TIMESTAMP x" 
+E line 1 column 25 near "TSO 12" 
+E line 1 column 20 near "TO TIMESTAMP x" 
+E line 1 column 20 near "TO TSO 'a'" 
+E line 1 column 26 near ""Invalid TSO value provided: 0 
+E line 1 column 34 near "" 
+E line 1 column 36 near "SET DEFAULT" 
+A ALTER TABLE `t` PLACEMENT POLICY = `DEFAULT`
+A UPDATE LATERAL (SELECT 1) AS `x` SET `a`=1
+A UPDATE `a` SET `b`=1
+A UPDATE (`a`) JOIN `c` SET `b`=1
+E line 1 column 27 near "LIMIT 1" 
+E line 1 column 27 near "LIMIT a" 
+A UPDATE `a` FULL OUTER JOIN `b` ON 1 SET `x`=1
+A UPDATE `a` AS OF TIMESTAMP _UTF8MB4'1' SET `x`=1
+A UPDATE `a` TABLESAMPLE SYSTEM () SET `x`=1
+E line 1 column 27 near ", 2" 
+E line 1 column 33 near "OFFSET 2" 
+E line 1 column 19 near "OF TIMESTAMP '1'" 
+E line 1 column 25 near "TABLESAMPLE SYSTEM ()" 
+A DELETE FROM `t` AS `x` USE INDEX (`i`) WHERE 1
+A DELETE FROM `t` USING `t`
+A DELETE FROM `t2`,`t3` USING (`t2`) JOIN `t3`
+E line 1 column 33 near "USING t" 
+A DELETE FROM `a`.`b` USING `t`
+E line 1 column 17 near "c USING t" 
+E line 1 column 27 near "ORDER BY a" 
+E line 1 column 27 near "LIMIT 1" 
+E line 1 column 33 near "a" 
+E line 1 column 15 near "" 
+E line 1 column 21 near "ORDER BY a" 
+E line 1 column 29 near "LIMIT 1" 
+A DELETE `t` FROM `t`
+E line 1 column 21 near "USING t" 
+E line 1 column 21 near "USING t" 
+A DELETE FROM `*`.`t`
+E line 1 column 8 near "*.t FROM t" 
+E line 1 column 21 near "USING t" 
+E line 1 column 19 near "" 
+E line 1 column 8 near "" 
+E line 1 column 9 near "" 
+E line 1 column 14 near "" 
+E [parser:1149]You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use
+E [parser:1149]You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use
+E [parser:1149]You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use
+E line 1 column 33 near "ON DUPLICATE KEY UPDATE a = 1" 
+E line 1 column 28 near "ON DUPLICATE KEY UPDATE a = 1" 
+E line 1 column 35 near "RETURNING a" 
+E [parser:1149]You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use
+A INSERT INTO `t` VALUES (1) AS `x`(`a`, `b`) ON DUPLICATE KEY UPDATE `a`=1
+A DISTRIBUTE TABLE `t` RULE = 'a' ENGINE = 'b'
+A DISTRIBUTE TABLE `t` RULE = 'a' ENGINE = 'b' TIMEOUT = 'c'
+A DISTRIBUTE TABLE `t`
+E line 1 column 25 near "ENGINE = 'b' RULE = 'a'" 
+E line 1 column 27 near "" 
+A DISTRIBUTE TABLE `t` PARTITION(`p`, `q`) RULE = 'a' ENGINE = 'b'
+E line 1 column 35 near ""Cannot use user variable(b) in IMPORT INTO FROM SELECT statement. 
+E line 1 column 52 near ""Cannot use user variable(b) in IMPORT INTO FROM SELECT statement. 
+E line 1 column 41 near ""Cannot use SET clause in IMPORT INTO FROM SELECT statement. 
+E line 1 column 54 near ""Cannot use SET clause in IMPORT INTO FROM SELECT statement. 
+A IMPORT INTO `t` (`a`.`b`.`c`) FROM SELECT 1
+A IMPORT INTO `t` (`a`.`b`) FROM 'x'
+A IMPORT INTO `t` FROM (SELECT 1)
+A IMPORT INTO `t` FROM (SELECT 1)
+A IMPORT INTO `t` FROM (SELECT 1) UNION SELECT 2
+A IMPORT INTO `t` FROM (SELECT 1) LIMIT 1
+A IMPORT INTO `t` FROM (WITH `a` AS (SELECT 1) SELECT 1)
+A IMPORT INTO `t` FROM (TABLE `a`)
+A IMPORT INTO `t` FROM VALUES ROW(1)
+E line 1 column 27 near "(1)" 
+E line 1 column 21 near "a)" 
+A LOAD DATA INFILE 'x' INTO TABLE `t` (`a`.`b`,@`c`)
+A GRANT SELECT ON `a` TO `b`@`%` WITH GRANT OPTION
+A GRANT SELECT ON `a` TO `b`@`%`
+A GRANT SELECT ON `a` TO `b`@`%`
+E line 1 column 50 near "-1" 
+E line 1 column 56 near "GRANT OPTION" 
+E line 1 column 29 near "x" 
+A GRANT PROXY ON `a`@`%` TO `b`@`%`
+A GRANT PROXY ON `a`@`%` TO `b`@`%` WITH GRANT OPTION
+E line 1 column 33 near ""d"" 
+E can't convert to RoleIdentity, type *ast.PrivElem
+E can't convert to RoleIdentity, type *ast.PrivElem
+E line 1 column 26 near "c" 
+E can't convert to RoleIdentity, type *ast.PrivElem
+E line 1 column 20 near "b" 
+E can't convert to RoleIdentity, type *ast.PrivElem
+E can't convert to PrivElem, type *auth.RoleIdentity
+E can't convert to PrivElem, type *auth.RoleIdentity
+E line 1 column 21 near "x" 
+A EXPLAIN FORMAT = 'row' ANALYZE TABLE `t` PARTITION `p`
+A EXPLAIN FORMAT = 'row' ALTER TABLE `t` COMPACT
+A EXPLAIN FORMAT = 'row' ALTER TABLE `t` ADD COLUMN `a` INT
+A EXPLAIN ANALYZE 
+A EXPLAIN FORMAT = 'row' 
+A EXPLAIN FORMAT = 'row' 'a'
+A EXPLAIN FORMAT = 'brief' 
+A EXPLAIN EXPLORE 
+A EXPLAIN ANALYZE EXPLORE 
+A EXPLAIN EXPLORE 
+A PLAN REPLAYER DUMP EXPLAIN SLOW QUERY
+A PLAN REPLAYER DUMP EXPLAIN ANALYZE SLOW QUERY
+A PLAN REPLAYER LOAD ''
+A PLAN REPLAYER CAPTURE '' ''
+A PLAN REPLAYER CAPTURE REMOVE '' ''
+A PLAN REPLAYER DUMP EXPLAIN WITH `a` AS (SELECT 1) UPDATE `t` SET `a`=1
+A PLAN REPLAYER DUMP EXPLAIN WITH `a` AS (SELECT 1) DELETE FROM `t`
+A PLAN REPLAYER DUMP EXPLAIN WITH `a` AS (SELECT 1) SELECT 1
+A PLAN REPLAYER DUMP EXPLAIN ALTER TABLE `t` COMPACT
+E line 1 column 31 near "SHOW TABLES" 
+E line 1 column 33 near "CREATE TABLE t (a INT)" 
+A BATCH LIMIT 1 WITH `a` AS (SELECT 1) UPDATE `t` SET `a`=1
+A BATCH LIMIT 1 WITH `a` AS (SELECT 1) DELETE FROM `t`
+E line 1 column 41 near "SELECT 1" 
+A BATCH LIMIT 1 DRY RUN WITH `a` AS (SELECT 1) DELETE FROM `t`
+A BATCH LIMIT 1 INSERT INTO `t` WITH `a` AS (SELECT 1) SELECT 1
+A TRACE WITH `a` AS (SELECT 1) UPDATE `t` SET `a`=1
+A TRACE WITH `a` AS (SELECT 1) DELETE FROM `t`
+A TRACE FORMAT = '' SELECT 1
+A CREATE PROCEDURE `p`() WITH `a` AS (SELECT 1) UPDATE `t` SET `a`=1
+A CREATE PROCEDURE `p`() WITH `a` AS (SELECT 1) DELETE FROM `t`
+A DROP SESSION BINDING FOR SQL DIGEST 
+A DROP SESSION BINDING FOR SQL DIGEST 'a', 
+A DROP SESSION BINDING FOR SQL DIGEST 'a', , @`b`
+A CREATE SESSION BINDING FROM HISTORY USING PLAN DIGEST 'd', 
+A CREATE SESSION BINDING FROM HISTORY USING PLAN DIGEST 
+A CREATE SESSION BINDING FOR DELETE FROM `a` USING DELETE FROM `a`
+A DROP SESSION BINDING FOR DELETE FROM `a` USING DELETE FROM `a`
+A SET BINDING ENABLED FOR DELETE FROM `a` USING DELETE FROM `a`
+E line 1 column 45 near "a" 
+E line 1 column 40 near "a USING DELETE FROM a USING a" 
+E line 1 column 33 near ", b USING DELETE FROM a" 
+A CREATE SESSION BINDING FOR DELETE FROM `a` WHERE 1 USING DELETE FROM `a` WHERE 1
+A DROP SESSION BINDING FOR DELETE FROM `a` USING WITH `b` AS (SELECT 1) SELECT 1
+A DROP SESSION BINDING FOR DELETE FROM `a` USING (SELECT 1)
+A DROP SESSION BINDING FOR DELETE FROM `a` USING TABLE `b`
+A DROP SESSION BINDING FOR DELETE FROM `a` USING VALUES ROW(1)
+E line 1 column 44 near "DELETE FROM a" 
+A CREATE SESSION BINDING FOR SELECT 1 INTO OUTFILE 'a' USING SELECT 1 INTO OUTFILE 'a'
+A CREATE SESSION BINDING FOR WITH `a` AS (SELECT 1) SELECT 1 USING WITH `a` AS (SELECT 1) SELECT 1
+A CREATE SESSION BINDING FOR WITH `a` AS (SELECT 1) UPDATE `t` SET `a`=1 USING WITH `a` AS (SELECT 1) UPDATE `t` SET `a`=1
+E line 1 column 44 near ", 1)"18446744073709551615 is out of range [–9223372036854775808,9223372036854775807] 
+A ADMIN CHECK INDEX `t` i (1,2), (3,4)
+A CREATE USER `a`@`%` IDENTIFIED BY ''
+E line 1 column 17 near "" 
+E line 1 column 38 near "" 
+A ALTER USER `a`@`%` WITH MAX_QUERIES_PER_HOUR 1 ## line 1 column 40 near ""TiDB does not support WITH ConnectionOptions but MAX_USER_CONNECTIONS now, they would be parsed but ignored. 
+A CREATE INDEX `i` ON `t` (`a`) PRE_SPLIT_REGIONS = (BETWEEN () AND () REGIONS 0)
+A CREATE INDEX `i` ON `t` (`a`) PRE_SPLIT_REGIONS = (BETWEEN () AND () REGIONS 0)
+A CREATE INDEX `i` ON `t` (`a`) COMMENT 'a' PRE_SPLIT_REGIONS = AUTO
+A CREATE INDEX `i` ON `t` (`a`) COMMENT 'a' PRE_SPLIT_REGIONS = AUTO
+E line 1 column 19 near "'x'" 
+E line 1 column 22 near "'x'" 
+E line 1 column 28 near "'x'" 
+A SELECT `t`.*,`action`.*,`a`.`action`.* FROM `t`
+E line 1 column 13 near ".* FROM t" 
+A SELECT `a`.`b`.* FROM `t`
+A ROLLBACK TO savepoint
+A ROLLBACK TO savepoint
+A ROLLBACK TO SAVEPOINT
+A ROLLBACK TO a
+A CANCEL DISTRIBUTION JOB 1
+E line 1 column 43 near ""9999999999999999999 is out of range [–9223372036854775808,9223372036854775807] 
+E line 1 column 27 near "'a'" 
+A ALTER TABLE `t` ALTER COLUMN `a` SET DEFAULT (+1)
+A ALTER TABLE `t` ALTER COLUMN `a` SET DEFAULT (-1.5)
+A ALTER TABLE `t` ALTER COLUMN `a` SET DEFAULT _UTF8MB4'a'
+A ALTER TABLE `t` ALTER COLUMN `a` SET DEFAULT TRUE
+E line 1 column 37 near "now()" 
+A ALTER TABLE `t` ALTER COLUMN `a` SET DEFAULT (`a`+1)
+A DO `b`.ACTION()
+A DO `b`.NOW()
+A DO `b`.`foo`()
+A DO `b`.`FOO`()
+A DO `b`.`COUNT`()
+E line 1 column 28 near "WITH PARSER ngram, b)" 
+E line 1 column 35 near "WITH PARSER ngram)" 
+A SELECT FTS_MATCH_WORD()
+A SELECT `FTS_MATCH_WORD`
+A SELECT `FTS_MATCH_WORD` FROM `FTS_MATCH_WORD`
+E line 1 column 29 near "(1)" 
+A WITH `FTS_MATCH_WORD` (`a`) AS (SELECT 1) SELECT 1
+E [parser:1800]Unknown ALGORITHM 'algorithm'
+E [parser:1800]Unknown ALGORITHM 'Algorithm'
+E [parser:1800]Unknown ALGORITHM 'algorithm'
+E line 1 column 30 near "lock" 
+E [parser:1801]Unknown LOCK type 'xyz'
+A ALTER TABLE `t` LOCK = NONE
+A ALTER TABLE `t` LOCK = DEFAULT
+E [parser:1801]Unknown LOCK type 'share'
+E [parser:1800]Unknown ALGORITHM 'algorithm'
+E [parser:1801]Unknown LOCK type 'xyz'
+E line 1 column 38 near "lock none" 
+E line 1 column 48 near "algorithm copy" 
+A CREATE TABLE `t` (`a` INT,FULLTEXT ``(`a`))
+A CREATE TABLE `t` (`a` INT,SPATIAL ``(`a`))
+A CREATE TABLE `t` (`a` INT,INDEX ``(`a`))
+A CREATE TABLE `t` (`a` INT,INDEX ``(`a`))
+A CREATE TABLE `t` (`a` INT,INDEX ``(`a`))
+A CREATE TABLE `t` (`a` INT,UNIQUE `c`(`a`) USING HASH)
+E line 1 column 37 near "btree (a))" 
+A CREATE TABLE `t` (`a` INT,INDEX `k`(`a`) USING BTREE)
+A CREATE TABLE `t` (`a` INT,INDEX(`a`) USING BTREE)
+E line 1 column 42 near "vector index (a))" 
+A CREATE TABLE `t` (`a` INT,INDEX `columnar`(`a`))
+E line 1 column 37 near "vector index (a)" 
+A ALTER TABLE `t` ADD VECTOR INDEX IF NOT EXISTS `v`(`a`)
+E line 1 column 28 near "int" 
+E line 1 column 30 near "int" 
+E line 1 column 29 near "int" 
+E line 1 column 30 near "int" 
+E line 1 column 28 near "key int" 
+A ALTER TABLE `t` ADD CHECK(`a`>1) ENFORCED
+A ALTER TABLE `t` ADD CONSTRAINT `c` CHECK(`a`>1) NOT ENFORCED
+A ALTER TABLE `t` ADD CONSTRAINT `c` FOREIGN KEY (`a`) REFERENCES `t2`(`a`)
+A ALTER TABLE `t` ADD CONSTRAINT `f` FOREIGN KEY IF NOT EXISTS (`a`) REFERENCES `t2`(`a`)
+A ALTER TABLE `t` ADD COLUMN (`a` INT, INDEX `k`(`a`), CHECK(`a`>1) ENFORCED)
+A ALTER TABLE `t` ADD COLUMN IF NOT EXISTS (`a` INT)
+E line 1 column 26 near "tikv replica" 
+E line 1 column 29 near "" 
+A ALTER TABLE `t` COMPACT PARTITION `p0`,`p1` TIFLASH REPLICA
+E line 1 column 25 near ", add column a int" 
+A ALTER TABLE `t` ADD COLUMN `a` INT, REMOVE TTL
+E line 1 column 45 near ""AFFINITY_POLICY must be the only ALTER TABLE action 
+A ALTER TABLE `t` ALGORITHM = COPY AFFINITY_POLICY = 'x'
+E line 1 column 64 near ""AFFINITY_POLICY must be the only ALTER TABLE action 
+E line 1 column 35 near ""expected AFFINITY_POLICY 
+A ALTER TABLE `t` PARTITION BY HASH (`a`) PARTITIONS 2
+E line 1 column 41 near "partition by hash (a)" 
+A ALTER TABLE `t` REORGANIZE PARTITION
+A ALTER TABLE `t` SPLIT INDEX `i` BETWEEN (1) AND (2) REGIONS 3
+E line 1 column 32 near "split index i between (1) and (2) regions 3" 
+A ALTER TABLE `t` COMMENT = 'a', SPLIT INDEX `i` BETWEEN (1) AND (2) REGIONS 3
+A ALTER TABLE `t` COMMENT = 'a', ENGINE = innodb COMMENT = 'b'
+E line 1 column 37 near "without validation" 
+A ALTER TABLE `t` FORCE /* AlterTableForce is not supported */ , FORCE /* AlterTableForce is not supported */ 
+A ALTER TABLE `t` FORCE AUTO_INCREMENT = 3
+A CREATE TABLE `t` (`a` INT) FORCE AUTO_INCREMENT = 3
+A CREATE TABLE `t` (`a` INT) FORCE AUTO_RANDOM_BASE = 3 COMMENT = 'a'
+E line 1 column 35 near "" 
+E line 1 column 45 near "partition by hash(a) partitions 3" 
+A CREATE TABLE `t` (`a` INT) PASSWORD = 'x' ## line 1 column 35 near ""The PASSWORD option is parsed but ignored by all storage engines. 
+A CREATE TABLE `t` (`a` INT) TTL = `a` + INTERVAL 1 DAY
+E line 1 column 44 near "+1 day" 
+E line 1 column 50 near "xday" 
+E line 1 column 39 near ""The TTL_ENABLE option has to be set 'ON' or 'OFF' 
+E line 1 column 45 near ""The TTL_JOB_INTERVAL option is not a valid duration: fail to read an integer 
+E line 1 column 44 near ""The value of STATS_AUTO_RECALC must be one of [0|1|DEFAULT]. 
+E [parser:1525]Incorrect argument (should be Y or N) value: 'x'
+E line 1 column 37 near ")" 
+E line 1 column 66 near "collate utf8_bin)" 
+A CREATE TABLE `t` (`a` INT) PARTITION BY HASH (`a`) (PARTITION `p0` COMMENT = 'a' MAX_ROWS = 3 PLACEMENT POLICY = `p`)
+E line 1 column 36 near "start 3" 
+A CREATE USER `s`@`d`
+E line 1 column 20 near ""d"" 
+A CREATE USER `s`@`d`
+E line 1 column 18 near "d" 
+E line 1 column 19 near "d" 
+A CREATE USER `s`@`d`
+E line 1 column 19 near "'d'" 
+A CREATE USER `s`@`d`
+E line 1 column 18 near "'d'" 
+E line 1 column 19 near "`d`" 
+A CREATE USER `s`@``
+A CREATE USER `s`@``
+A SELECT @`` AS `a`
+A SELECT @`` AS `a`
+A SELECT @`` AS `a`
+A SELECT @`a`,@`a`,@`a`
+A SELECT @``
+E line 1 column 15 near ""d" TO a" 
+E line 1 column 15 near ""d" ON a TO a" 
+E line 1 column 13 near ""d" TO a" 
+E can't convert to RoleIdentity, type *ast.PrivElem
+A FLASHBACK TABLE `a` TO TIMESTAMP '2020-01-01'
+A FLASHBACK TABLE `a` TO `TIMESTAMP`
+E line 1 column 32 near "x" 
+E line 1 column 18 near "TO" 
+E line 1 column 18 near "TO x" 
+E line 1 column 18 near "to TO y" 
+E line 1 column 21 near "TO" 
+E line 1 column 19 near "TO TSO a" 
+E line 1 column 20 near "TO TIMESTAMP" 
+E line 1 column 17 near "" 
+E line 1 column 33 near "WITH MAX_USER_CONNECTIONS 1" 
+E line 1 column 18 near "" 
+E line 1 column 26 near "COMMENT 'x'" 
+A ALTER TABLE `t` DROP COLUMN `first`, ADD COLUMN `a` INT
+A ALTER TABLE `t` DROP COLUMN `FIRST` PARTITION BY HASH (`a`) PARTITIONS 1
+A ALTER TABLE `t` DROP COLUMN `first`
+E line 1 column 44 near "THAN (3) IF EXISTS" 
+E line 1 column 64 near "LAST PARTITION LESS THAN (3)" 
+E line 1 column 89 near "" 
+E line 1 column 94 near "NULL PARTITION" 
+E [parser:1221]Incorrect usage of ALL and DISTINCT
+E [parser:1221]Incorrect usage of ALL and DISTINCT
+E [parser:1221]Incorrect usage of ALL and DISTINCT
+E [parser:1221]Incorrect usage of ALL and DISTINCT
+A SELECT ALL 1
+A SELECT DISTINCT 1
+E [parser:1221]Incorrect usage of ALL and DISTINCT
+E [parser:1221]Incorrect usage of ALL and DISTINCT
+A SELECT ROW_NUMBER() OVER (PARTITION BY `a` DESC, `b` ORDER BY `c`)
+A SELECT ROW_NUMBER() OVER (PARTITION BY `a`)
+A SELECT `action`.*,`action`.`b`.* FROM `t`
+A SELECT `x y`.* FROM `t`
+A SELECT `status`.* FROM `t`
+A SELECT `now`.* FROM `t`
+A SELECT `a`.`now`.*,`count`.* FROM `t`
+A SELECT `select`.* FROM `t`
+A DO `b`.`Action`()
+A DO `b`.ACTION()
+A DO `b`.`now`()
+A DO `b`.`now`()
+A DO `b`.`foo`()
+A DO `b`.`a``b`()
+A DO `b`.`a b`()
+A DO `b`.`count`()
+A DO `b`.SELECT()
+A DO `b`.`select`()
+A DO `b`.`sum`(1)
+A DO `b`.`database`()
+A DO `b`.`now`(3)
+A DO `b`.NOW()
+A DO `b`.SUBSTRING()
+A DO `b`.CAST()
+A DO `b`.SUM()
+A ALTER TABLE `b` ALTER COLUMN `a` SET DEFAULT (-1)
+A ALTER TABLE `b` ALTER COLUMN `a` SET DEFAULT (+1)
+A ALTER TABLE `b` ALTER COLUMN `a` SET DEFAULT 1
+A ALTER TABLE `b` ALTER COLUMN `a` SET DEFAULT TRUE
+E line 1 column 38 near "DATE '2020-01-01'" 
+A ALTER TABLE `b` ALTER COLUMN `a` SET DEFAULT NULL
+A ALTER TABLE `b` ALTER COLUMN `a` SET DEFAULT NULL
+A ALTER TABLE `b` ALTER COLUMN `a` SET DEFAULT (1+1)
+A ALTER TABLE `b` ALTER COLUMN `a` SET DEFAULT x'31'
+A ALTER TABLE `b` ALTER COLUMN `a` SET DEFAULT _UTF8'31'
+A CREATE TABLE `t` (`a` INT DEFAULT +1)
+A CREATE TABLE `t` (`a` INT DEFAULT -1)
+A CREATE PROCEDURE `p`( IN `a` CHAR(1)) COMMIT
+A CREATE PROCEDURE `p`( IN `a` CHAR(7)) COMMIT
+A CREATE PROCEDURE `p`( IN `a` VARCHAR(7)) COMMIT
+E line 1 column 39 near "collate utf8_bin) commit" 
+A CREATE PROCEDURE `p`( IN `a` VARCHAR(7)) COMMIT
+A CREATE PROCEDURE `p`( IN `a` ENUM('A')) COMMIT
+A CREATE PROCEDURE `p`() BEGIN DECLARE `a` CHAR(7); END
+E line 1 column 65 near "collate utf8_bin default 'a'; end" 
+A SELECT `action`.*
+A SELECT `action`.`b`.*
+A SELECT `admin`.`b`.*
+A SELECT `now`.*
+A SELECT `fts_match_word`.*
+A SELECT `a`.`action`.*
+A SELECT `a`.`select`.*
+A SELECT (SELECT 1) AS `a` FROM `t`
+E line 1 column 37 near "'invalid'" 
+E line 1 column 34 near "'invalid'" 
+E line 1 column 28 near "'invalid'" 
+E line 1 column 20 near "1" 
+E line 1 column 25 near "select" 
+E line 1 column 23 near "'x' join s)" 
+A PLAN REPLAYER DUMP EXPLAIN SLOW QUERY LIMIT 1
+A PLAN REPLAYER DUMP EXPLAIN SLOW QUERY LIMIT 2
+A PLAN REPLAYER DUMP EXPLAIN SLOW QUERY LIMIT 2,1
+A CREATE TABLE `x` STATS_SAMPLE_RATE = 1e+20
+A CREATE TABLE `x` STATS_SAMPLE_RATE = 1.23456789e+08
+A CREATE TABLE `x` STATS_SAMPLE_RATE = 1e+06
+A ANALYZE TABLE `x` WITH 1e+20 SAMPLERATE
+A ANALYZE TABLE `x` WITH 1.23456789e+08 SAMPLERATE
+A ANALYZE TABLE `x` WITH 100000 SAMPLERATE
+A TRAFFIC REPLAY FROM 'd' SPEED = 0
+A CREATE TABLE `t` (`a` FLOAT(-2,2))
+A CREATE TABLE `t` (`a` FLOAT(9223372036854775807))
+A CREATE TABLE `t` (`a` FLOAT)
+A CREATE TABLE `t` (`a` FLOAT(54))
+A CREATE TABLE `t` (`a` DOUBLE(54,3))
+A CREATE INDEX `i` ON `t` (`a`) USING HASH
+A CREATE INDEX `i` ON `t` (`a`) USING BTREE
+A CREATE INDEX `i` ON `t` (`a`) USING BTREE
+A CREATE INDEX `i` ON `t` (`a`) USING HASH
+A CREATE TABLE `t` (`a` INT,PRIMARY KEY `i`(`a`) USING BTREE)
+A CREATE TABLE `t` (`a` INT,UNIQUE `i`(`a`) USING BTREE)
+A CREATE TABLE `t` (`a` INT,UNIQUE `i`(`a`) USING BTREE)
+A CREATE TABLE `t` (`a` INT,INDEX `i`(`a`) USING BTREE)
+A CREATE TABLE `t` (`a` INT,INDEX `i`(`a`) USING BTREE)
+A CREATE TABLE `t` (`a` INT,INDEX `i`(`a`) USING BTREE)
+A CREATE TABLE `t` (`a` INT,INDEX(`a`) USING BTREE)
+A CREATE TABLE `t` (`a` INT,INDEX `i`(`a`) USING HASH)
+A CREATE TABLE `t` (`a` INT,INDEX `i`(`a`) USING BTREE COMMENT 'x')
+A CREATE TABLE `t` (`a` INT,VECTOR INDEX `i`((VEC_COSINE_DISTANCE(`a`))) USING HNSW)
+A CREATE TABLE `t` (`a` INT,VECTOR INDEX `i`((VEC_COSINE_DISTANCE(`a`))) USING HNSW)
+A ALTER TABLE `t` ADD VECTOR INDEX `i`((VEC_COSINE_DISTANCE(`a`))) USING HNSW
+A CREATE VECTOR INDEX `i` ON `t` ((VEC_COSINE_DISTANCE(`a`))) USING HASH
+A CREATE COLUMNAR INDEX `i` ON `t` (`a`) USING HASH
+E line 1 column 39 near "using btree (a) using hash)" 
+A CREATE TABLE `t` (`a` INT,FULLTEXT `i`(`a`) USING HASH)
+E line 1 column 38 near "using btree (a) using hash)" 
+E line 1 column 11 near "a)" 
+E line 1 column 11 near "1)" 
+E line 1 column 17 near "bit_and)" 
+E line 1 column 17 near "bit_and )" 
+A DO UUID(`bit_and`)
+A DO UUID(`bit_and`)
+A SELECT `bit_and` FROM `t`
+A SELECT `count` FROM `t`
+A DO (`count`)
+A DO (`count`)
+A KILL REPLACE(1, 2, 3)
+E line 1 column 14 near ")" 
+A DO REPLACE()
+A KILL CONNECTION_ID()
+A KILL CONNECTION_ID()
+E line 1 column 12 near ":= 2" 
+A DO (@`u`:=2)+1
+A DO 1+(@`u`:=2)
+A DO 1=@`u`:=2
+A DO 1=@`u`:=2+3
+A DO 1=@`u`:=2 AND 3
+A DO 1=@`u`:=2=3
+A DO 1=@`u`:=2 IN (3)
+E line 1 column 16 near "not 2" 
+E line 1 column 18 near ":= 2" 
+A DO NOT @`u`:=2
+E line 1 column 9 near ":= 2" 
+E line 1 column 9 near ":= 2" 
+A DO 1 AND @`u`:=2
+A DO 1 AND @`u`:=2 AND 3
+A DO @`u`:=2 AND 3
+A DO 1 IN (@`u`:=2)
+E line 1 column 18 near ":= 2 and 3" 
+E line 1 column 15 near ":= 2" 
+A DO 1=ANY (SELECT 1)=@`u`:=1
+E line 1 column 15 near ":= 1" 
+A DO DATE_ADD(`a`, INTERVAL @`u`:=1 DAY)
+E line 1 column 14 near "= @u := 2" 
+A DO CASE @`u`:=1 WHEN 1 THEN @`u`:=2 END
+A DO @`u`:=1 IS NULL
+A DO 1=@`u`:=1 IS NULL
+A DO 1=@`u`:=2 OR 3
+A DO 1=@`u`:=2 NOT IN (3)
+E line 1 column 18 near "" 
+A FLUSH TIDB PLUGINS a
+A FLUSH TIDB PLUGINS a, b
+A FLUSH NO_WRITE_TO_BINLOG TIDB PLUGINS a
+A CREATE ROLE `s`@``
+A CREATE ROLE `s`@``
+A CREATE ROLE `s`@`%`
+A CREATE USER `s`@``
+A DROP ROLE `s`@``
+A DROP USER `s`@``
+A GRANT `r` TO `u`@`%`
+A SET DEFAULT ROLE `r` TO `u`@``
+E line 1 column 34 near "" 
+A SHOW GRANTS FOR `1`@`%` USING `a`@`%`
+A SHOW GRANTS FOR `1`@`%` USING `required`@`x`
+E line 1 column 37 near "" 
+E line 1 column 21 near "explain select 1" 
+A PLAN REPLAYER LOAD 'x'
+A PLAN REPLAYER DUMP EXPLAIN SELECT 1
+A SELECT 1.890000000000000000000000000000000000000000000000000000000000000000000000
+A SELECT 0.000000000000000000000000000000000000000000000000000000000000000000000000
+E line 1 column 10 near "* ), 1" 
+E line 1 column 37 near "'s'" 
+E line 1 column 40 near "policy 's'" 
+E line 1 column 29 near "x" 
+E line 1 column 17 near "x" 
+E line 1 column 18 near "x" 
+E line 1 column 16 near "x" 
+E line 1 column 26 near "x" 
+E line 1 column 20 near "x" 
+E line 1 column 21 near "x" 
+E line 1 column 19 near "x" 
+E line 1 column 23 near "x" 
+E line 1 column 16 near "x" 
+E line 1 column 19 near "x" 
+E line 1 column 22 near "x" 
+E line 1 column 22 near "ORDER BY a LIMIT 1);" 
+E line 1 column 22 near "LIMIT 1);" 
+E line 1 column 22 near "UNION SELECT 2);" 
+E line 1 column 22 near "ORDER BY a);" 
+A SELECT * FROM ((SELECT 1) ORDER BY 1 LIMIT 1) AS `x`
+A ((SELECT 1) ORDER BY 1 LIMIT 1)
+E line 1 column 31 near "order by 1 limit 1);" 
+A SELECT EXISTS ((SELECT 1) ORDER BY 1 LIMIT 1)
+A INSERT INTO `t` ((SELECT 1) ORDER BY 1 LIMIT 1)
+A DO ((SELECT 1) ORDER BY `a` LIMIT 1)
+A DO ((SELECT 1) LIMIT 1)
+A DO ((SELECT 1) LIMIT 1)
+A DO (((SELECT 1) LIMIT 1) LIMIT 2)
+E line 1 column 41 near ";" 
+E line 1 column 44 near ";" 
+E line 1 column 46 near "lastval;" 
+A ALTER TABLE `t` FORCE /* AlterTableForce is not supported */  DISCARD TABLESPACE ## line 1 column 40 near ";"The DISCARD TABLESPACE clause is parsed but ignored by all storage engines. 
+A ALTER TABLE `t` FORCE /* AlterTableForce is not supported */  IMPORT TABLESPACE ## line 1 column 39 near ";"The IMPORT TABLESPACE clause is parsed but ignored by all storage engines. 
+A ALTER TABLE `t` DISCARD TABLESPACE, FORCE /* AlterTableForce is not supported */  ## line 1 column 33 near ", force;"The DISCARD TABLESPACE clause is parsed but ignored by all storage engines. 
+A ALTER TABLE `t` ADD COLUMN `a` INT DISCARD TABLESPACE ## line 1 column 51 near ";"The DISCARD TABLESPACE clause is parsed but ignored by all storage engines. 
+E line 1 column 38 near "remove partitioning;" 
+E line 1 column 15 near "@c on test.* to x;" 
+E line 1 column 16 near "@'c' to x;" 
+E line 1 column 43 near "i (a);" 
+E line 1 column 42 near "x;" 
+E line 1 column 23 near ", index i (a);" 
+E line 1 column 33 near "i;" 
+A TRACE LOAD DATA INFILE 'x' INTO TABLE `t`
+A TRACE LOAD DATA INFILE 'x' INTO TABLE `t`
+E line 1 column 12 near "x;" 
+E line 1 column 23 near "- 1;" 
+A DO 1>=ANY (SELECT 1) IS NULL
+E line 1 column 13 near "- is false;" 
+A SHOW BINARY LOG STATUS
+E line 1 column 16 near "logs;" 
+A SHOW IMPORT GROUP 'x'
+E line 1 column 23 near "group;" 
+A EXPLAIN FORMAT = 'row' IMPORT INTO `t` FROM 'x'
+A DESC `import` `x`
+E line 1 column 21 near "from 'x';" 
+E line 1 column 34 near "from b;" 
+A SHOW MATERIALIZED VIEW LOGS IN `b`
+E line 1 column 47 near "password;" 
+E line 1 column 15 near "1);" 
+A SELECT VALUES(`a`)
+E line 1 column 33 near ", 'b');" 
+E line 1 column 43 near "require ssl;" 
+E line 1 column 46 near "account lock;" 
+A SELECT ((SELECT 1))+1
+A SELECT (((SELECT 1)))
+A SELECT 1 IN ((SELECT 1))
+A SELECT DATE_ADD(_UTF8MB4'2020-01-01', INTERVAL ((SELECT 1)) DAY)
+E line 1 column 13 near "@x on t to u;" 
+E line 1 column 18 near "select@'x';" 
+E line 1 column 12 near ":= 2;" 
+A DO 1=@`u`:=2, @`a`:=@`b`:=3, (@`c`:=1), NOT @`u`:=1, 1 AND @`u`:=2
+A DO 1=@`u`+1
+A DO 1=@`u` IS NULL
+A KILL UUID()
+E line 1 column 11 near "1);" 
+E line 1 column 19 near ";" 
+A CREATE ROLE `s`@``
+E line 1 column 35 near ";" 
+E line 1 column 21 near "explain select 1;" 
+A CREATE TABLE `t` (`a` VARCHAR)
+E line 1 column 26 near ");" 
+A CREATE TABLE `t` (`a` VARCHAR)
+A CREATE TABLE `t` (`a` VARCHAR)
+A CREATE TABLE `t` (`a` VARBINARY)
+A CREATE TABLE `t` (`a` CHAR,`b` BINARY,`c` BIT(1))
+A CREATE PROCEDURE `p`( IN `a` VARCHAR(5)) SELECT 1
+A CREATE PROCEDURE `p`( IN `a` VARCHAR(5), IN `b` CHAR(1), IN `c` BINARY(1), IN `d` CHAR(1), IN `e` BIT(1), IN `f` DECIMAL(10,0), IN `g` FLOAT) SELECT 1
+A SELECT (VALUES(`a`)>1)
+A SELECT ROW(VALUES(`a`),2)
+A SELECT (VALUES(`a`))
+A SELECT ((VALUES(`a`))+1)
+A SELECT `a` IN (VALUES(`a`),2)
+E line 1 column 22 near "(a));" 
+A SELECT (VALUES ROW(1))
+A SELECT DATE_ADD(`b`, INTERVAL (VALUES(`a`)) DAY)
+E line 1 column 17 near "stats_locked.x;" 
+E line 1 column 20 near "`stats_buckets`;" 
+E line 1 column 18 near "stats_buckets.x;" 
+A SHOW PROFILE LIMIT 1
+A SHOW PROFILE CPU FOR QUERY 1 LIMIT 2
+E line 1 column 21 near "table a;" 
+E line 1 column 24 near "table a;" 
+E line 1 column 20 near "x;" 
+E line 1 column 87 near "a);" 
+E [ddl:1500]It is only possible to mix RANGE/LIST partitioning with HASH/KEY partitioning for subpartitioning
+E line 1 column 31 near "by 'x';" 
+E line 1 column 11 near "tso 0;" 
+A ALTER TABLE `t` ADD COLUMN `masking` TEXT
+A ALTER TABLE `t` DROP COLUMN `masking`
+A ALTER TABLE `t` MODIFY COLUMN `masking` INT
+E line 1 column 30 near "x;" 
+E line 1 column 34 near ";" 
+A SHOW COLLATION
+E line 1 column 16 near "`collation`;" 
+A SHOW OPEN TABLES
+A SHOW EXTENDED FULL COLUMNS IN `t`
+A SHOW EXTENDED COLUMNS IN `t`
+E line 1 column 14 near "@triggers;" 
+A SHOW REPLICA STATUS
+A SHOW BINDING_CACHE STATUS
+A SHOW PLACEMENT LABELS
+A SHOW PLACEMENT
+A SHOW TABLE STATUS
+A SHOW MATERIALIZED VIEW `a` REMAIN_LOGS
+A SHOW MATERIALIZED VIEWS
+A INSERT INTO `t` VALUES (1) ON DUPLICATE KEY UPDATE `c`=(VALUES(`c`)+1)
+E line 1 column 8 near "(a));" 
+E line 1 column 7 near "(a);" 
+E line 1 column 15 near ");" 
+E line 1 column 22 near "(a));" 
+E [ddl:1221]Incorrect usage of AUTO_INCREMENT and generated column
+E [ddl:1221]Incorrect usage of AUTO_INCREMENT and generated column
+E [ddl:1221]Incorrect usage of AUTO_INCREMENT and generated column
+E [ddl:1221]Incorrect usage of AUTO_INCREMENT and generated column
+E [ddl:1221]Incorrect usage of AUTO_INCREMENT and generated column
+E [ddl:1221]Incorrect usage of AUTO_INCREMENT and generated column
+E [ddl:1221]Incorrect usage of AUTO_INCREMENT and generated column
+E [ddl:1221]Incorrect usage of AUTO_INCREMENT and generated column
+E line 1 column 40 near "value as (1));" 
+E line 1 column 40 near "value on update now());" 
+E [ddl:1221]Incorrect usage of AUTO_INCREMENT and generated column
+E [ddl:1221]Incorrect usage of AUTO_INCREMENT and generated column
+E [parser:1149]You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use
+E [parser:1149]You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use
+A CREATE TABLE `t` (`a` INT) MAX_ROWS = 7
+E line 1 column 55 near "99999999999999999999999" 
+A CREATE TABLE `t` (`a` INT) TTL = `a` + INTERVAL NULL DAY
+A CREATE TABLE `t` (`a` INT) TTL = `a` + INTERVAL _UTF8MB4'ab' DAY
+A CREATE TABLE `t` (`a` INT) TTL = `a` + INTERVAL _UTF8'a' DAY
+E line 1 column 43 near "-1 day" 
+E line 1 column 45 near "'dynamic'" 
+E line 1 column 39 near "foo" 
+A CREATE TABLE `t` (`a` INT) STATS_SAMPLE_RATE = 1.50
+A CREATE TABLE `t` (`a` INT) INSERT_METHOD = LAST
+A CREATE TABLE `t` (`a` INT) INSERT_METHOD = FIRST
+A CREATE TABLE `t` (`a` INT) INSERT_METHOD = NO
+E [parser:1149]You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use
+E [parser:1690]SRID value is out of range in 'SRID'
+E [parser:1690]SRID value is out of range in 'SRID'
+E line 1 column 31 near "0b11)" 
+E line 1 column 30 near "1.5)" 
+A SELECT GROUP_CONCAT(`a`, _UTF8MB4';') OVER () FROM `t`
+A SELECT GROUP_CONCAT(DISTINCT `a`, `b`, _UTF8MB4',') OVER `w` FROM `t`
+E line 1 column 80 near "geometry)" 
+E line 1 column 33 near ")" 
+E line 1 column 40 near "1);" 
+E line 1 column 36 near "1);" 
+A ALTER TABLE `t` ADD COLUMN `b` INT DEFAULT (`quick`)
+E line 1 column 39 near "(1));" 
+E line 1 column 37 near "quick 1;" 
+E line 1 column 37 near "quick;" 
+A UPDATE `t` SET `a`.`b`.`c`=1
+A INSERT INTO `t` SET `a`.`b`.`c`=1
+A INSERT INTO `t` (`a`.`b`.`c`) VALUES (1)
+A INSERT INTO `t` VALUES (1) ON DUPLICATE KEY UPDATE `a`.`b`.`c`=1
+A UPDATE `t` SET `a`.`b`.`c`=DEFAULT
+A SELECT `a`.`b`.`c` FROM `t`
+A DELETE FROM `t` ORDER BY `a`.`b`.`c`
+A LOAD DATA INFILE 'x' INTO TABLE `t` (`a`.`b`.`c`) SET `a`.`b`.`c`=1
+E line 1 column 28 near ", primary;" 
+E line 1 column 28 near ", a;" 
+A ANALYZE INCREMENTAL TABLE `t` INDEX `a`
+E line 1 column 27 near "* 2;" 
+A SELECT 1=@`u`:=2 LIKE 3 IS NULL
+A SELECT 1=@`u`:=2=3
+A SELECT 1=@`u`:=2 AND 3
+E line 1 column 21 near "7;" 
+A CREATE TABLE `a` DATA DIRECTORY = 'x'
+E line 1 column 17 near "default names, @v = a;" 
+E line 1 column 17 near "default role x;" 
+E line 1 column 16 near "x;" 
+A WITH `b` AS (SELECT 1) UPDATE `t` SET `b`.`c`=1
+A WITH `b` AS (SELECT 1) SELECT `b`.`c` FROM `t`
+A WITH `b` AS (SELECT `b`.`b`.`c`) SELECT 1
+A WITH `b` AS (SELECT 1) DELETE FROM `t` WHERE `b`.`c`=1
+A WITH `b` AS (SELECT 1) UPDATE `t` SET `a`=`b`.`c`
+A WITH `b` AS (SELECT 1) UPDATE (`t`) JOIN `b`.`x` SET `a`=1
+A WITH `b` AS (SELECT 1) SELECT `b`.`x`.* FROM `b`.`x`
+A WITH `b` AS (SELECT 1) SELECT 1 FROM (`t` USE INDEX (`a`)) JOIN `b`.`b`
+A BATCH ON `b`.`b`.`c` LIMIT 1 UPDATE `t` SET `b`.`b`.`c`=1
+A WITH RECURSIVE `b` AS (SELECT 1) SELECT * FROM `t` JOIN `u` USING (`b`.`c`)
+E line 1 column 17 near "* 2;" 
+E line 1 column 27 near "+ 2;" 
+A SELECT 1=@`u`:=2 BETWEEN 1 AND 3*2
+E line 1 column 27 near "* 2;" 
+E line 1 column 21 near "* 2;" 
+E line 1 column 29 near "* 2;" 
+E line 1 column 16 near "1;" 
+E line 1 column 12 near ";" 
+A TRACE SET @`a`=1
+E line 1 column 22 near ";" 
+A TRACE SET PASSWORD='x'
+A TRACE SET NAMES 'utf8'
+A TRACE SET CHARSET 'utf8'
+A TRACE SET @@SESSION.`tx_read_only`=_UTF8MB4'1'
+A TRACE SET CONFIG TIKV A = 1
+A TRACE SET SESSION_STATES 'x'
+A TRACE SET RESOURCE GROUP `x`
+E line 1 column 14 near "x;" 
+E line 1 column 13 near "x;" 
+E line 1 column 11 near ";" 
+E line 1 column 21 near ";" 
+E line 1 column 11 near "set a = 1;" 
+E line 1 column 28 near ";" 
+E line 1 column 40 near ";" 
+A ANALYZE INCREMENTAL TABLE `t` PARTITION `p`,`q` INDEX
+E line 1 column 41 near "x;" 
+E line 1 column 32 near "with 1 buckets;" 
+E line 1 column 31 near "all columns;" 
+E line 1 column 34 near "update histogram on a;" 
+E line 1 column 17 near "default x;" 
+E line 1 column 17 near "default names;" 
+E line 1 column 19 near "none;" 
+E line 1 column 16 near ";" 
+E line 1 column 13 near ";" 
+E line 1 column 17 near ";" 
+E line 1 column 20 near ";" 
+E line 1 column 19 near "x = 1;" 
+A TRACE SET @@SESSION.`x`=1
+A TRACE SET @@SESSION.`x`=1, NAMES 'utf8'
+E line 1 column 29 near "default role x;" 
+A TRACE SET @@SESSION.`tx_read_only`=_UTF8MB4'1'
+A TRACE SET PASSWORD FOR `u`@`%`='x'
+E line 1 column 19 near ";" 
+E line 1 column 16 near "x, y;" 
+E line 1 column 22 near "default;" 
+E line 1 column 18 near "all except x;" 
+E line 1 column 10 near ";" 
+E line 1 column 39 near "1);" 
+A ALTER TABLE `t` ADD COLUMN `b` INT DEFAULT (`next`)
+E line 1 column 42 near "1);" 
+A ALTER TABLE `t` ADD COLUMN `b` INT DEFAULT (`nextval`)
+A ALTER TABLE `t` ADD COLUMN `b` INT DEFAULT (`uuid`)
+E line 1 column 39 near "1);" 
+E line 1 column 39 near "quick 1));" 
+E line 1 column 39 near "quick));" 
+E line 1 column 43 near "1);" 
+A ALTER TABLE `t` ADD COLUMN `b` INT DEFAULT (STANDARD(1))
+E line 1 column 38 near "1);" 
+E line 1 column 47 near "1);" 
+E line 1 column 42 near "1);" 
+E line 1 column 39 near "1);" 
+E line 1 column 37 near ".b);" 
+E line 1 column 37 near ".b(1));" 
+E line 1 column 27 near "insert into t (b.b.c) values (1);" 
+A WITH `b` AS (SELECT 1) SELECT MATCH (`b`.`c`) AGAINST (_UTF8MB4'x')
+A WITH `b` AS (SELECT 1) SELECT DEFAULT(`b`.`c`),VALUES(`b`.`c`)
+A INSERT INTO `t` WITH `b` AS (SELECT 1) SELECT 1 ON DUPLICATE KEY UPDATE `b`.`b`.`c`=1
+A LOAD DATA INFILE 'x' INTO TABLE `t` (`b`.`b`.`c`) SET `b`.`b`.`c`=1
+E line 1 column 22 near "7;" 
+E line 1 column 28 near ";" 
+E line 1 column 30 near "i (b);" 
+E line 1 column 41 near "7;" 
+E line 1 column 23 near ", data 7;" 
+E line 1 column 43 near "7;" 
+E line 1 column 39 near "primary;" 
+E line 1 column 20 near "7;" 
+E line 1 column 21 near "7;" 
+A ALTER TABLE `t` DATA DIRECTORY = 'x'
+E line 1 column 34 near "i;" 
+E line 1 column 32 near "x;" 
+E line 1 column 35 near "data 7;" 
+E line 1 column 34 near "7;" 
+E line 1 column 24 near "7;" 
+E line 1 column 63 near "7);" 
+E line 1 column 23 near "x;" 
+E line 1 column 27 near "media x;" 
+E line 1 column 35 near "x;" 
+E line 1 column 32 near "x;" 
+A CREATE TABLE `t` (`a` INT) ENGINE = x
+E line 1 column 66 near "x);" 
+E line 1 column 23 near ";" 
+E line 1 column 30 near ";"syntax error: expected REMAIN_LOGS 
+E line 1 column 35 near "where;" 
+E line 1 column 31 near "y;" 
+A SHOW MATERIALIZED VIEW LOGS
+A SHOW MATERIALIZED VIEW LOGS IN `a`
+A SHOW MATERIALIZED VIEW LOGS WHERE 1
+A SHOW MATERIALIZED VIEW LOGS IN `a` LIKE _UTF8MB4'x'
+E line 1 column 29 near ";"syntax error: expected REMAIN_LOGS 
+E line 1 column 25 near "a;" 
+E line 1 column 25 near "a where 1;" 
+E line 1 column 25 near ";" 
+E line 1 column 27 near ";"syntax error: expected REMAIN_LOGS 
+E line 1 column 26 near "not;" 
+E line 1 column 19 near ";" 
+A SELECT @`v`:=1=1 IN (1)
+A SELECT @`v`:=1+1
+E line 1 column 21 near ";" 
+A SELECT (@`v`:=1)+1
+E line 1 column 23 near "+ 1;" 
+A SELECT (@`v`:=1)=1
+A SELECT 1+(@`v`:=1)+1
+A CREATE TABLE `t` (`vector` INT)
+E line 1 column 29 near ")" 
+A CREATE TABLE `t` (`columnar` INT)
+E line 1 column 32 near "int)" 
+E line 1 column 34 near "int" 
+A ALTER TABLE `t` ADD COLUMNAR INDEX(`a`)
+A ALTER TABLE `t` ADD COLUMN `vector` INT
+A ALTER TABLE `t` ADD COLUMN (`vector` INT)
+A CREATE TABLE `t` AS VALUES ROW(1)
+E line 1 column 22 near "(3)" 
+A INSERT INTO `t` VALUES ROW(1)
+A INSERT INTO `t` (`a`) VALUES ROW(1)
+E line 1 column 15 near "" 
+E line 1 column 19 near "" 
+A INSERT INTO `t` (SELECT 1)
+E line 1 column 16 near "" 
+E line 1 column 18 near ", 'r2'" 
+E line 1 column 16 near "" 
+E line 1 column 20 near ", 'r2'" 
+E line 1 column 15 near "" 
+E line 1 column 18 near ", account" 
+E line 1 column 15 near "to u" 
+E line 1 column 21 near "" 
+E line 1 column 29 near "ssl" 
+E line 1 column 29 near "and x509" 
+E line 1 column 30 near "x509" 
+A CREATE USER `u`@`%` REQUIRE NONE
+A CREATE USER `u`@`%` REQUIRE SUBJECT 'a' AND SUBJECT 'b'
+E line 1 column 27 near "" 
+A ANALYZE INCREMENTAL TABLE `t` INDEX
+A ANALYZE INCREMENTAL TABLE `t` INDEX `a`
+E line 1 column 4 near "slow" 
+E line 1 column 6 near "t" 
+A HELP 't'
+E line 1 column 8 near "t" 
+E line 1 column 28 near "" 
+A SELECT * FROM (SELECT 1) AS `t`
+E line 1 column 33 near "limit 1" 
+E line 1 column 39 near ""GLOBAL TEMPORARY and ON COMMIT DELETE ROWS must appear together 
+E line 1 column 49 near "" 
+E line 1 column 54 near ""GLOBAL TEMPORARY and ON COMMIT DELETE ROWS must appear together 
+E line 1 column 44 near ""GLOBAL TEMPORARY and ON COMMIT DELETE ROWS must appear together 
+E line 1 column 44 near ""GLOBAL TEMPORARY and ON COMMIT DELETE ROWS must appear together 
+E [parser:1149]You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use
+E line 1 column 29 near "sql_variant)" 
+E line 1 column 47 near "a" 
+E [ddl:1492]For RANGE partitions each partition must be defined
+E [ddl:1504]Number of partitions = 0 is not an allowed value
+E line 1 column 29 near "partition p0" 
+A ALTER TABLE `t` MERGE FIRST PARTITION LESS THAN (60)
+E line 1 column 17 near "" 
+A ALTER TABLE `t` SET TIFLASH REPLICA 1
+E line 1 column 22 near "" 
+A DESC `format`
+A EXPLAIN ANALYZE FORMAT = 'brief' SELECT 1
+E line 1 column 13 near "on *.* to u" 
+E line 1 column 18 near "config on *.* to u" 
+E line 1 column 18 near "" 
+E line 1 column 18 near "" 
+E line 1 column 10 near "" 
+E line 1 column 14 near "role primary" 
+E line 1 column 13 near ")" 
+E line 1 column 23 near ")" 
+E line 1 column 13 near "select" 
+E line 1 column 33 near ")" 
+E line 1 column 35 near ")" 
+E line 1 column 28 near ")" 
+E line 1 column 6 near "" 
+E line 1 column 4 near "" 
+E line 1 column 6 near "1" 
+A SELECT * FROM `t` AS OF TIMESTAMP @`a`
+E line 1 column 31 near "" 
+E line 1 column 12 near "" 
+A ADMIN SHOW `t` NEXT_ROW_ID
+E line 1 column 22 near "" 
+A ADMIN SHOW `next_row_id` NEXT_ROW_ID
+E line 1 column 13 near "" 
+E line 1 column 14 near "all jobs" 
+E line 1 column 18 near "" 
+E line 1 column 23 near "2" 
+E line 1 column 14 near "" 
+E line 1 column 20 near "" 
+E line 1 column 13 near "" 
+E line 1 column 19 near "" 
+E line 1 column 24 near "" 
+A ADMIN CLEANUP TABLE LOCK `t`
+E line 1 column 18 near "jobs" 
+E line 1 column 11 near "" 
+E line 1 column 13 near "t" 
+E line 1 column 19 near "" 
+A ADMIN FLUSH GLOBAL PLAN_CACHE
+E line 1 column 12 near "" 
+E line 1 column 22 near "x" 
+E line 1 column 11 near "" 
+E line 1 column 15 near "" 
+E line 1 column 20 near "" 
+E line 1 column 14 near "x" 
+E line 1 column 18 near "x" 
+E line 1 column 13 near "" 
+E line 1 column 15 near "x" 
+E line 1 column 12 near "" 
+E line 1 column 12 near "" 
+E line 1 column 23 near "x" 
+E line 1 column 15 near "x" 
+E line 1 column 9 near "" 
+E line 1 column 13 near "" 
+E line 1 column 15 near "x" 
+E line 1 column 18 near "" 
+E line 1 column 20 near "x" 
+E line 1 column 17 near "x" 
+E line 1 column 11 near "" 
+E line 1 column 13 near "x" 
+E line 1 column 20 near "" 
+E line 1 column 11 near "" 
+E line 1 column 13 near "x" 
+E line 1 column 13 near "" 
+E line 1 column 15 near "x" 
+E line 1 column 12 near "" 
+E line 1 column 20 near "" 
+E line 1 column 14 near "" 
+E line 1 column 16 near "x" 
+E line 1 column 5 near "" 
+E line 1 column 7 near "x" 
+E line 1 column 54 near "check option" 
+E line 1 column 57 near "cascaded check option" 
+A CREATE ALGORITHM = UNDEFINED DEFINER = CURRENT_USER SQL SECURITY DEFINER VIEW `v` AS SELECT `a` FROM `t`
+E [ddl:1492]For RANGE partitions each partition must be defined
+E [ddl:1492]For RANGE partitions each partition must be defined
+E [ddl:1492]For RANGE partitions each partition must be defined
+E line 1 column 46 near "," 
+E line 1 column 53 near "comment 'a'" 
+E [ddl:1492]For RANGE partitions each partition must be defined
+E [ddl:1492]For RANGE partitions each partition must be defined
+E line 1 column 38 near "a" 
+E line 1 column 37 near ", add column b int" 
+E line 1 column 61 near ", " 
+E [ddl:1492]For RANGE partitions each partition must be defined
+E line 1 column 51 near "index" 
+E line 1 column 19 near "of timestamp 1" 
+E line 1 column 16 near "as x" 
+E line 1 column 16 near "as" 
+E line 1 column 23 near "1" 
+E line 1 column 19 near "of" 
+E line 1 column 18 near "" 
+E line 1 column 20 near "x)" 
+A SELECT * FROM ((SELECT 1) UNION SELECT 2) AS `t`
+E line 1 column 40 near "" 
+A SELECT * FROM ((SELECT 1) LIMIT 1) AS `t`
+A SELECT * FROM (SELECT 1) AS `t`, `t2`
+E line 1 column 38 near "" 
+E line 1 column 31 near "of" 
+E line 1 column 27 near "+ 1) t" 
+E line 1 column 30 near "x" 
+E line 1 column 23 near "" 
+A SELECT * FROM (SELECT 1)
+E line 1 column 16 near "x" 
+E line 1 column 14 near "" 
+E line 1 column 20 near "" 
+E line 1 column 36 near "x" 
+E line 1 column 38 near "x" 
+E line 1 column 34 near "x" 
+E line 1 column 37 near "x" 
+E line 1 column 38 near "x)" 
+E line 1 column 51 near "x)" 
+E line 1 column 45 near "x)" 
+E line 1 column 44 near "x)" 
+E line 1 column 37 near "x" 
+E line 1 column 39 near "x)" 
+E line 1 column 50 near "x)" 
+E line 1 column 11 near "" 
+E line 1 column 13 near "x" 
+E line 1 column 21 near "" 
+A DESC `*`.`t`
+E line 1 column 8 near "*" 
+E line 1 column 10 near "*" 
+E line 1 column 18 near "*" 
+E line 1 column 16 near "" 
+E line 1 column 12 near "" 
+E line 1 column 16 near "(a int)" 
+E line 1 column 46 near "character set utf8" 
+E line 1 column 37 near "= 1" 
+E [parser:1115]Unknown character set: 'utf9'
+E [parser:1115]Unknown character set: 'utf9'
+E [parser:1115]Unknown character set: 'utf9'
+E [parser:1115]Unknown character set: 'utf9'
+E [parser:1115]Unknown character set: 'utf9'
+E [ddl:1273]Unknown collation: 'a'
+E [ddl:1273]Unknown collation: 'a'
+E [parser:1115]Unknown character set: 'utf9'
+E [parser:1115]Unknown character set: 'utf9'
+E [parser:1115]Unknown character set: 'utf9'
+E line 1 column 40 near "" 
+E line 1 column 42 near "x" 
+E line 1 column 47 near "" 
+E line 1 column 67 near "x" 
+E line 1 column 65 near "delete cascade)" 
+E line 1 column 91 near "cascade)" 
+E line 1 column 65 near "current_timestamp)" 
+E line 1 column 40 near "primary key)" 
+E line 1 column 42 near "primary key)" 
+A CREATE TABLE `t` (`a` INT CONSTRAINT `c` CHECK(1) ENFORCED)
+A CREATE TABLE `t` (`a` INT CHECK(1) ENFORCED)
+E line 1 column 38 near "not enforced)" 
+E line 1 column 19 near "" 
+E line 1 column 25 near "on *.* to u" 
+A GRANT CREATE TEMPORARY TABLES ON *.* TO `u`@`%`
+E line 1 column 13 near "x on *.* to u" 
+E line 1 column 20 near "on *.* to u" 
+E line 1 column 19 near "x on *.* to u" 
+E line 1 column 13 near "on *.* to u" 
+E line 1 column 13 near "on *.* to u" 
+E line 1 column 12 near "x on *.* to u" 
+E line 1 column 16 near "on *.* to u" 
+E line 1 column 15 near "on *.* to u" 
+E [parser:1149]You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use
+E line 1 column 14 near "on *.* to u" 
+E line 1 column 15 near "x on *.* to u" 
+E line 1 column 56 near ""GLOBAL TEMPORARY and ON COMMIT DELETE ROWS must appear together 
+E line 1 column 39 near ""GLOBAL TEMPORARY and ON COMMIT DELETE ROWS must appear together 
+E line 1 column 41 near "a" 
+E line 1 column 32 near "" 
+E line 1 column 27 near "x" 
+E line 1 column 39 near "" 
+E line 1 column 46 near ""GLOBAL TEMPORARY and ON COMMIT DELETE ROWS must appear together 
+A CREATE GLOBAL TEMPORARY TABLE `t` (`a` INT) ON COMMIT PRESERVE ROWS
+E line 1 column 23 near "" 
+A CREATE SEQUENCE `s` DATA DIRECTORY = 'a'
+E line 1 column 19 near "a" 
+E line 1 column 23 near "" 
+E line 1 column 35 near "transaction" 
+E line 1 column 36 near "cache 3" 
+E line 1 column 35 near "cache 3" 
+E near '/* abc' at line 1
+E near '/* abc' at line 1
+E near '/* abc' at line 1
+A SELECT 1 AS `abc`
+E near '/*+ abc' at line 1
+E line 1 column 15 near "/*+ x */ view v as select 1" 
+A ANALYZE TABLE `t` WITH DEFAULT BUCKETS, DEFAULT TOPN, DEFAULT SAMPLES, DEFAULT SAMPLERATE, DEFAULT NDVRATE
+A ANALYZE TABLE `t` WITH 4 BUCKETS, DEFAULT TOPN
+A ANALYZE TABLE `t` PARTITION `a` WITH DEFAULT BUCKETS
+E line 1 column 37 near "cmsketch width" 
+E line 1 column 32 near "buckets" 
+A ANALYZE TABLE `t` WITH 0.5 SAMPLERATE, 3 TOPN
+E line 1 column 31 near "" 
+E line 1 column 20 near "" 
+E line 1 column 25 near "index a" 
+E line 1 column 29 near "partition p" 
+E line 1 column 27 near "columns a" 
+A ANALYZE TABLE `t`,`t2` ALL COLUMNS
+E line 1 column 26 near "update histogram on a" 
+E line 1 column 34 near "update histogram on a" 
+E line 1 column 22 near "" 
+A ANALYZE TABLE `t` UPDATE HISTOGRAM ON `a` WITH 3 BUCKETS
+E line 1 column 40 near "with 3 buckets" 
+A ANALYZE TABLE `t` DROP HISTOGRAM ON `a`
+E line 1 column 23 near "" 
+E line 1 column 25 near "" 
+A ANALYZE TABLE `t` INDEX `primary`,`a`
+A ANALYZE TABLE `t` INDEX `a`
+A ANALYZE TABLE `t` INDEX
+A ANALYZE TABLE `t` PARTITION `p` INDEX WITH 3 BUCKETS
+E line 1 column 28 near ", t2 index a" 
+A ANALYZE INCREMENTAL TABLE `t` PARTITION `p` INDEX `a`
+E line 1 column 47 near "columns a" 
+A ANALYZE NO_WRITE_TO_BINLOG TABLE `t`
+A ANALYZE TABLE `t` PARTITION `p` INDEX
+A ANALYZE TABLE `t` PARTITION `p` INDEX `primary`
+A ANALYZE TABLE `t` PARTITION `p` WITH DEFAULT TOPN
+E line 1 column 41 near "columns a" 
+E line 1 column 24 near "= utf8" 
+E line 1 column 27 near "utf8" 
+E line 1 column 29 near "'utf8'" 
+A ALTER DATABASE `CHARSET` CHARACTER SET = utf8
+A ALTER DATABASE `CHARSET` ENCRYPTION = 'N'
+A ALTER DATABASE `CHARSET` CHARACTER SET = utf8
+A ALTER DATABASE `CHARSET` CHARACTER SET = utf8
+A ALTER DATABASE `CHARSET` READ ONLY = 1
+A ALTER DATABASE CHARACTER SET = utf8
+A ALTER DATABASE CHARACTER SET = utf8
+A ALTER DATABASE CHARACTER SET = utf8
+A ALTER DATABASE CHARACTER SET = utf8
+E line 1 column 27 near "= 'N'" 
+E line 1 column 29 near "'N'" 
+A ALTER DATABASE `ENCRYPTION` ENCRYPTION = 'N'
+A ALTER DATABASE `ENCRYPTION` CHARACTER SET = utf8
+A ALTER DATABASE `ENCRYPTION` READ ONLY = 1
+A ALTER DATABASE ENCRYPTION = 'N'
+A ALTER DATABASE PLACEMENT POLICY = `x`
+A ALTER DATABASE `x` PLACEMENT POLICY = `x`
+E [parser:1149]You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use
+E [parser:1149]You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use
+E [parser:1149]You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use
+A ALTER DATABASE `x` READ ONLY = 0
+E line 1 column 38 near "charset utf8" 
+E line 1 column 34 near "READ ONLY = 0" 
+E line 1 column 28 near "" 
+E line 1 column 23 near "x" 
+E line 1 column 22 near "-ONLY" 
+E line 1 column 57 near "18446744073709551616" 
+A ALTER DATABASE `x` SET TIFLASH REPLICA 1 LOCATION LABELS 'a', 'b'
+E line 1 column 28 near "SET TIFLASH REPLICA 1" 
+E line 1 column 16 near "" 
+E line 1 column 30 near ", collate utf8_bin" 
+E line 1 column 26 near ""Invalid TSO value provided: 0 
+E line 1 column 29 near ""Invalid TSO value provided: 0 
+E line 1 column 48 near "18446744073709551616" 
+A FLASHBACK DATABASE `a` TO `tso`
+A FLASHBACK DATABASE `a` TO `timestamp`
+E line 1 column 35 near "5" 
+A FLASHBACK TABLE `a` TO `timestamp`
+E line 1 column 32 near "x" 
+E line 1 column 23 near "TO x" 
+E line 1 column 20 near "" 
+A FLASHBACK TABLE `a`, `b` TO TIMESTAMP 'x'
+E line 1 column 20 near "TO timestamp now()" 
+E line 1 column 20 near "TO x" 
+A FLASHBACK TABLE `a` TO `tso`
+E line 1 column 36 near "'x'" 
+E [parser:1801]Unknown LOCK type 'x'
+A DROP INDEX `a` ON `t` ALGORITHM = COPY LOCK = SHARED
+E line 1 column 36 near "LOCK = none" 
+E [parser:1800]Unknown ALGORITHM 'ALGORITHM'
+E line 1 column 32 near "ALGORITHM = copy" 
+A DROP INDEX `a` ON `t` ALGORITHM = COPY LOCK = NONE
+E [parser:1801]Unknown LOCK type 'x'
+E line 1 column 29 near "unexpected VIEW v AS SELECT 1" 
+E line 1 column 45 near "CASCADED CHECK OPTION" 
+E line 1 column 29 near "SQL SECURITY INVOKER" 
+E line 1 column 61 near ""9223372036854775808 is out of range [–9223372036854775808,9223372036854775807] 
+E line 1 column 40 near ""9223372036854775808 is out of range [–9223372036854775808,9223372036854775807] 
+E line 1 column 35 near ""9223372036854775808 is out of range [–9223372036854775808,9223372036854775807] 
+E line 1 column 16 near "" 
+E line 1 column 20 near "" 
+E line 1 column 21 near "'a'" 
+E line 1 column 17 near "" 
+E line 1 column 19 near "'a'" 
+E line 1 column 35 near ""9223372036854775808 is out of range [–9223372036854775808,9223372036854775807] 
+E line 1 column 42 near ""9223372036854775808 is out of range [–9223372036854775808,9223372036854775807] 
+E line 1 column 24 near "x" 
+E line 1 column 58 near ""9223372036854775808 is out of range [–9223372036854775808,9223372036854775807] 
+E line 1 column 61 near "day"9223372036854775808 is out of range [–9223372036854775808,9223372036854775807] 
+E line 1 column 51 near ""9223372036854775808 is out of range [–9223372036854775808,9223372036854775807] 
+E line 1 column 54 near ""9223372036854775808 is out of range [–9223372036854775808,9223372036854775807] 
+A ALTER USER `a`@`%` PASSWORD HISTORY 9223372036854775807
+E MONTH is not a constant time interval and cannot be used here
+A RESTORE DATABASE * FROM 's' SNAPSHOT = 1000000 MICROSECOND AGO
+A RESTORE DATABASE * FROM 's' SNAPSHOT = 1000000 MICROSECOND AGO
+E line 1 column 47 near "" 
+E QUARTER is not a constant time interval and cannot be used here
+E line 1 column 48 near "second ago" 
+A RESTORE DATABASE * FROM 's' CSV_HEADER = COLUMNS
+A RESTORE DATABASE * FROM 's' CSV_HEADER = 5
+A RESTORE DATABASE * FROM 's' CSV_HEADER = COLUMNS
+A RESTORE DATABASE * FROM 's' CHECKSUM = REQUIRED
+A RESTORE DATABASE * FROM 's' CHECKSUM = OPTIONAL ANALYZE = OFF
+E line 1 column 71 near ""9223372036854775808 is out of range [–9223372036854775808,9223372036854775807] 
+A RESTORE DATABASE * FROM 's' ON_DUPLICATE = 'replace' BACKEND = 'local'
+A RESTORE DATABASE * FROM 's' ON_DUPLICATE = 'ignore' BACKEND = 'x'
+E line 1 column 44 near "true" 
+A RESTORE DATABASE * FROM 's' ONLINE = 1
+A RESTORE DATABASE * FROM 's' RATE_LIMIT = 5 MB/SECOND
+E line 1 column 50 near "minute" 
+E line 1 column 40 near "" 
+A RESTORE DATABASE * FROM 's' ENCRYPTION_KEY_FILE = 'x'
+E line 1 column 34 near "nosuch 'x'" 
+E line 1 column 18 near ".y to 's'" 
+E line 1 column 23 near "gc_ttl 'x'" 
+E line 1 column 25 near "gc_ttl 'x'" 
+A PAUSE BACKUP LOGS GC_TTL = 'x'
+E line 1 column 28 near "5" 
+E line 1 column 31 near ""9223372036854775808 is out of range [–9223372036854775808,9223372036854775807] 
+E line 1 column 15 near "x" 
+E line 1 column 8 near "coalesce x" 
+E line 1 column 53 near "18446744073709551616" 
+E line 1 column 32 near "18446744073709551616 delete from t" 
+E line 1 column 35 near "1.5" 
+E line 1 column 52 near "18446744073709551616" 
+E line 1 column 42 near "18446744073709551616" 
+E line 1 column 61 near "18446744073709551616 lines" 
+A ALTER TABLE `t` ALTER COLUMN `a` SET DEFAULT 18446744073709551616
+E line 1 column 57 near "18446744073709551616))" 
+E line 1 column 46 near "18446744073709551616))" 
+E line 1 column 42 near "18446744073709551616))" 
+E line 1 column 46 near "18446744073709551616, 5))" 
+E line 1 column 47 near "18446744073709551616))" 
+E line 1 column 59 near "18446744073709551616))" 
+E line 1 column 61 near "18446744073709551616))" 
+E line 1 column 75 near "18446744073709551616" 
+E line 1 column 58 near "18446744073709551616" 
+E line 1 column 61 near "18446744073709551616" 
+E line 1 column 39 near "-1" 
+A CREATE TABLE `t` (`a` INT) STORAGE DISK ## line 1 column 35 near ""The STORAGE clause is parsed but ignored by all storage engines. 
+A CREATE TABLE `t` (`a` INT) STORAGE MEMORY ## line 1 column 37 near ""The STORAGE clause is parsed but ignored by all storage engines. 
+A CREATE TABLE `t` (`a` INT) STORAGE DISK AUTOEXTEND_SIZE = a IETF_QUOTES = yes ## line 1 column 51 near "autoextend_size a ietf_quotes yes"The STORAGE clause is parsed but ignored by all storage engines.  ## line 1 column 65 near "ietf_quotes yes"The AUTOEXTEND_SIZE option is parsed but ignored by all storage engines.  ## line 1 column 69 near ""The IETF_QUOTES option is parsed but ignored by all storage engines. 
+E line 1 column 35 near "start 3" 
+A CREATE TABLE `t` (`id` INT) SPLIT BETWEEN () AND () REGIONS 0
+E line 1 column 36 near "region primary (1)" 
+A SPLIT TABLE `t` BY (1),()
+A IMPORT INTO `t` FROM (WITH `c` AS (SELECT 1) SELECT * FROM `c`)
+A ALTER TABLE `t` COALESCE PARTITION NO_WRITE_TO_BINLOG 1 ## line 1 column 40 near ""The NO_WRITE_TO_BINLOG option is parsed but ignored for now. 
+A LOCK TABLES `*`.`a` READ
+E line 1 column 21 near "" 
+A SELECT NEXTVAL(`c`)
+A SELECT SETVAL(`c`, 1)
+A SET @@SESSION.`charset`=`utf8mb4`
+E line 1 column 11 near "" 
+E line 1 column 18 near "" 
+A SHOW DATABASES WHERE `Database` LIKE _UTF8MB4'test_%'
+A SHOW DATABASES WHERE DATABASE()=1
+A SELECT 1 AS `a`
+A SELECT _UTF8MB4'abc'
+E [ddl:1115]Unsupported character introducer: 'gbk'
+E line 1 column 50 near "vector index inline_vector (a))" 
+E line 1 column 45 near "columnar index i (a) using inverted)" 
+A CREATE TABLE `t` (`a` INT,FULLTEXT `c`(`a`))
+E line 1 column 53 near "asc)" 
+E line 1 column 11 near "rows FROM t" 
+A CREATE INDEX `i` ON `t` (`a`) PRE_SPLIT_REGIONS = (BETWEEN () AND () REGIONS 0)
+E line 1 column 32 near "by (1)" 
+E [parser:1102]Incorrect database name 'test '
+E line 1 column 37 near "DISTINCT a) FROM t" 
+E line 1 column 40 near "DISTINCTROW a) FROM t" 
+E line 1 column 32 near "ALL a) FROM t" 
+E line 1 column 30 near "*) FROM t" 
+E line 1 column 35 near "ALL b) FROM t" 
+A SELECT APPROX_COUNT_DISTINCT(`a`, `b`) FROM `t`
+E line 1 column 36 near "OVER () FROM t" 
+A SELECT APPROX_PERCENTILE(`a`, 50) FROM `t`
+E line 1 column 36 near "OVER w FROM t" 
+E line 1 column 33 near "DISTINCT a) FROM t" 
+A SELECT APPROX_PERCENTILE(`a`) FROM `t`
+A SELECT JSON_ARRAYAGG(`a`) OVER () FROM `t`
+A SELECT 1 AS `FETCH`
+E line 1 column 20 near "" 
+E line 1 column 22 near "" 
+E line 1 column 30 near "='mysql'" 
+E line 1 column 47 near ")" 
+E line 1 column 49 near "ON update NO ACTION)" 
+E line 1 column 35 near "'test'" 
+E line 1 column 39 near "'test'" 
+E line 1 column 53 near "ASC)" 
+E line 1 column 68 near "(parent_id+1)))" 
+A SELECT LASTVAL(`c`)
+A SELECT LASTVAL(`c`)
+E line 1 column 18 near "+ 1)" 
+E line 1 column 90 near ")" 
+E line 1 column 31 near ""The DURATION option is not a valid duration: fail to read an integer 
+E line 1 column 32 near ""The DURATION option is not a valid duration: unknown unit s 
+A CREATE TABLE `t` (`a` INT,PRIMARY KEY(`a`) PRE_SPLIT_REGIONS = AUTO)
+E [parser:1102]Incorrect database name 'test '
+E [parser:1102]Incorrect database name ' '
+E [parser:1102]Incorrect database name ''
+A SELECT * FROM `t`.``
+A SELECT * FROM `t `
+A SELECT `a `.`b` FROM `t`
+E [parser:1102]Incorrect database name 'test '
+A CREATE DATABASE `test `
+A USE `test `
+A SHOW TABLES IN `test `
+E [parser:1102]Incorrect database name 'test '
+E [parser:1102]Incorrect database name 'test '
+E [parser:1102]Incorrect database name 'test '
+A SELECT `test `.`t`.* FROM `x`
+A DELETE `test `.`t` FROM `t`
+A GRANT SELECT ON `test `.`t` TO `u`@`%`
+A SHOW COLUMNS IN `t` IN `test `
+E [parser:1102]Incorrect database name 'test '
+E [parser:1102]Incorrect database name 'test '
+E [parser:1102]Incorrect database name 'test '
+E line 1 column 21 near "default role `a `" 
+A CALL `test `.`p`()
+A SELECT `test `.`f`(1)
+E [parser:1102]Incorrect database name 'test '
+E [parser:1102]Incorrect database name 'test '
+A SELECT `test `.`a`.`b`
+E [parser:1102]Incorrect database name 'test '
+A ALTER TABLE `t` ADD COLUMN `masking`.`x` INT
+E line 1 column 27 near "*" 
+A ALTER TABLE `t` ADD COLUMN `masking` INT
+A ALTER TABLE `t` ADD COLUMN `masking`.`x` INT
+A ALTER TABLE `t` DROP COLUMN `masking`.`x`
+A ALTER TABLE `t` MODIFY COLUMN `masking`.`x` INT
+A ALTER TABLE `t` ADD STATS_EXTENDED `s` CARDINALITY(`a`.`b`, `c`)
+A ALTER TABLE `t` ADD STATS_EXTENDED `s` DEPENDENCY(`a`.`b`.`c`)
+A ALTER TABLE `t` ADD STATS_EXTENDED `s` CORRELATION(`b`, `c`)
+A ALTER TABLE `t` DROP STATS_EXTENDED `s`
+A DO `x`.`setval`(`a`)
+A DO `x`.`nextval`(`a`)
+A DO `x`.`count`(`a`)
+A DO `x`.`lastval`(`a`)
+A DO `x`.`now`()
+A DO `x`.`Setval`(`a`)
+A DO `x`.`fOo`(`a`)
+A DO `x`.`quarter`(`a`)
+A DO `x`.`date_format`(`a`, 1)
+E line 1 column 38 near ")" 
+A CREATE TABLE `t` (`a` INT DEFAULT (NEXTVAL(`s`)))
+E line 1 column 35 near ")" 
+A CREATE TABLE `t` (`a` INT DEFAULT (NEXTVAL(`s`)))
+E line 1 column 37 near "lastval(s))" 
+E line 1 column 36 near "setval(s, 1))" 
+E line 1 column 22 near "full outer join" 
+E line 1 column 28 near "outer" 
+A FLUSH STATS_DELTA `full`
+A FLUSH STATS_DELTA `full`.`a`
+E line 1 column 17 near "full outer join" 
+E line 1 column 42 near ":= 1" 
+E line 1 column 49 near ":= 2" 
+E line 1 column 42 near ":= default" 
+E line 1 column 22 near ":= 1 from 'x'" 
+E line 1 column 10 near "query expansion" 
+E line 1 column 10 near "query x" 
+E line 1 column 10 near "query watch 1" 
+E line 1 column 15 near "x" 
+E line 1 column 17 near "x" 
+E line 1 column 6 near "x" 
+E line 1 column 30 near "()))" 
+E line 1 column 30 near "(1)))" 
+A CREATE SESSION BINDING FOR (VALUES ROW(1)) USING (VALUES ROW(1))
+E line 1 column 28 near "(1))) using select 1" 
+A SET CONFIG '' A = 1
+A SET CONFIG A B = 1
+A SET CONFIG A B = 1
+A SET CONFIG '' A = 1
+A SET CONFIG 'x' A = 1
+E line 1 column 29 near "last" 
+E line 1 column 30 near "exact" 
+A SHOW MATERIALIZED VIEW `a` REMAIN_LOGS
+E line 1 column 36 near "last" 
+E line 1 column 13 near "over ``" 
+A SELECT COUNT(1) OVER (ORDER BY `a`) FROM `t`
+A SELECT * FROM `t` WINDOW ()
+A SELECT COUNT(1) OVER (`w`) FROM `t` WINDOW `w` AS ()
+A DO `a`
+A CALL `a`()
+E line 1 column 10 near ".b" 
+A SELECT * FROM `t`
+A SELECT `a`.* FROM `t`
+A SELECT * FROM `t`
+A SELECT `a` FROM `t`
+A SELECT `a`.`b` FROM `t`
+A SELECT `f`(1)
+A SHOW INDEX IN `t`
+A SHOW COLUMNS IN `t`
+A SHOW TABLES
+E [parser:1102]Incorrect database name ''
+A USE ``
+A DROP DATABASE ``
+A GRANT SELECT ON `t` TO `u`@`%`
+A GRANT SELECT ON * TO `u`@`%`
+A SELECT 1
+A SELECT * FROM `t`
+A SELECT * FROM ``
+A SELECT * FROM (SELECT 1)
+A CREATE USER ``@`%`
+A CREATE USER ``@``
+A SELECT @``
+A SELECT @@``
+A SET @``=1
+E [parser:1115]Unknown character set: ''
+A CREATE INDEX `` ON `t` (`a`)
+A CREATE TABLE `t` (INDEX ``(`a`))
+A CREATE TABLE `t` (PRIMARY KEY ``(`a`))
+A CREATE TABLE `t` (UNIQUE ``(`a`))
+A CREATE TABLE `t` (CHECK(`a`) ENFORCED)
+A ALTER TABLE `t` ADD CONSTRAINT FOREIGN KEY (`a`) REFERENCES `b`(`c`)
+E [parser:1102]Incorrect database name ''
+A ALTER TABLE `t` ORDER BY `a`
+E [parser:1102]Incorrect database name ''
+A CREATE ALGORITHM = UNDEFINED DEFINER = CURRENT_USER SQL SECURITY DEFINER VIEW `v` (``) AS SELECT 1
+A INSERT INTO `t` (`a`) VALUES (1)
+A INSERT INTO `t` () VALUES ()
+A DELETE `t` FROM `t`
+A UPDATE `t` SET `a`=1
+A LOAD DATA INFILE 'x' INTO TABLE `t` (`a`,@``)
+A PREPARE `` FROM 'x'
+A EXECUTE ``
+A CREATE SEQUENCE `` START WITH 1
+E [parser:1102]Incorrect database name ''
+A SAVEPOINT 
+E [parser:1102]Incorrect database name ''
+E line 1 column 26 near "" 
+A ALTER TABLE `t` PLACEMENT POLICY = ``
+A ALTER TABLE `t` ENGINE = ''
+E [parser:1115]Unknown character set: ''
+A CREATE TABLE `t` (`a` INT) PARTITION BY HASH (`a`) (PARTITION ``)
+E [ddl:1273]Unknown collation: ''
+E [ddl:1273]Unknown collation: ''
+A FLUSH STATS_DELTA ``.*
+A FLUSH STATS_DELTA `t`
+E [parser:1102]Incorrect database name ''
+A ANALYZE TABLE `t` INDEX ``
+A ANALYZE TABLE `t` PARTITION ``
+A EXPLAIN FORMAT = '' SELECT 1
+A DESC `t` ``
+A DESC `t` `a`
+E line 1 column 9 near "1" 
+A CREATE RESOURCE GROUP `` RU_PER_SEC = 1
+A SET ROLE ``@`%`
+A CREATE ROLE ``@`%`
+A GRANT ``@`%` TO `u`@`%`
+A REVOKE ``@`%` FROM `u`@`%`
+A WITH `` AS (SELECT 1) SELECT 1
+A WITH `a` (``) AS (SELECT 1) SELECT 1
+A ALTER USER `u`@`%` ATTRIBUTE ''
+A CREATE STATISTICS `` (CARDINALITY) ON `t`(`a`)
+E line 1 column 35 near "start transaction" 
+A CREATE SEQUENCE `s` START WITH 3 COMMENT = 'a'
+E line 1 column 24 near "comment 'a' start 3" 
+E line 1 column 30 near "3" 
+E line 1 column 42 near "3" 
+E line 1 column 43 near "3" 
+A SHOW TABLE `status` NEXT_ROW_ID
+A SHOW TABLE `status` REGIONS
+A SHOW TABLE `status` PARTITION(`p`) REGIONS
+A SHOW TABLE `status` INDEX `i` REGIONS
+A SHOW TABLE `status`.`t` REGIONS
+A SHOW TABLE `status` DISTRIBUTIONS
+A SHOW TABLE STATUS
+A SHOW TABLE STATUS IN `a` LIKE _UTF8MB4'x'
+E line 1 column 19 near "x" 
+A ROLLBACK
+A ROLLBACK
+A SPLIT TABLE `t` BY (1)
+A SPLIT TABLE `t` BETWEEN (1) AND (2) REGIONS 3
+A ALTER TABLE `t` SPLIT INDEX `` BETWEEN (1) AND (2) REGIONS 3
+A CREATE TABLE `t` (`a` FLOAT)
+E line 1 column 27 near "" 
+E line 1 column 29 near "" 
+A ALTER TABLE `t` ADD COLUMN `masking`.`x`.`y` INT
+E line 1 column 26 near "" 
+E line 1 column 28 near "," 
+E line 1 column 32 near "" 
+A ALTER TABLE `t` DROP COLUMN `masking`.`x`.`y`
+A ADMIN SHOW `ddl` NEXT_ROW_ID
+A ADMIN SHOW `slow` NEXT_ROW_ID
+A ADMIN SHOW `ddl`.`t` NEXT_ROW_ID
+A ADMIN SHOW DDL JOBS
+A ADMIN SHOW `bdr` NEXT_ROW_ID
+E line 1 column 30 near "next_row_id" 
+E line 1 column 14 near "full outer join" 
+E line 1 column 14 near "" 
+E line 1 column 13 near "full outer join" 
+E line 1 column 10 near "full outer join to u" 
+E line 1 column 16 near "full outer join" 
+A INSERT INTO `t` VALUES (1)
+A INSERT INTO `t` VALUES (1)
+A INSERT INTO `t` VALUES (1) AS `a`(``)
+A SET DEFAULT ROLE `none`@`x` TO `u`@`%`
+A SET DEFAULT ROLE `none`@`x` TO `u`@`%`
+E line 1 column 22 near ", a to u" 
+A SET DEFAULT ROLE NONE TO `u`@`%`
+E line 1 column 22 near "@x to u" 
+A SET DEFAULT ROLE ALL TO `u`@`%`
+A SET ROLE `none`@`x`
+E line 1 column 14 near ", a" 
+E line 1 column 18 near "@x" 
+A SET ROLE ALL EXCEPT `none`@`x`
+E line 1 column 46 near "" 
+E line 1 column 50 near "" 
+A SELECT INTERVAL((SELECT 1), 2)
+E line 1 column 25 near "" 
+A SELECT DATE_ADD(1, INTERVAL (WITH `a` AS (SELECT 1) SELECT 1) DAY)
+E line 1 column 27 near ". x . y" 
+E line 1 column 27 near ". action . y" 
+E line 1 column 34 near "" 
+A ALTER TABLE `t` ADD COLUMN `masking`.`action` INT
+E line 1 column 27 near ". action int" 
+E line 1 column 27 near ". policy int" 
+E line 1 column 27 near ". policy p on (a) as b" 
+E line 1 column 27 near ". x int" 
+E line 1 column 27 near ".x int" 
+A ALTER TABLE `t` ADD COLUMN `masking`.`x` INT
+E line 1 column 27 near ". *" 
+A SELECT !INTERVAL((SELECT 1), 2)
+E line 1 column 29 near ")" 
+E line 1 column 29 near ") day" 
+E line 1 column 24 near "select 1)" 
+E line 1 column 34 near "union select 2)" 
+A SELECT !INTERVAL((SELECT 1)+1, 2)
+E line 1 column 28 near "row(1))" 
+E line 1 column 23 near "table t)" 
+E line 1 column 19 near "1 day" 
+E line 1 column 19 near ")" 
+E line 1 column 20 near ")" 
+E line 1 column 20 near ") day" 
+E line 1 column 24 near "" 
+E line 1 column 28 near "" 
+A ADMIN SHOW DDL JOBS 5
+E line 1 column 31 near "next_row_id" 
+A ADMIN SHOW SLOW RECENT 5
+A ADMIN SHOW BDR ROLE
+A ADMIN SHOW `telemetry` NEXT_ROW_ID
+A ADMIN SHOW `ddl`.`ddl` NEXT_ROW_ID
+E line 1 column 30 near ". x int" 
+A ALTER TABLE `t` CHANGE COLUMN `a` `masking`.`x` INT
+A ALTER TABLE `t` CHANGE COLUMN `masking`.`a` `masking` INT
+A ALTER TABLE `t` ADD COLUMN `masking`.`x` INT
+E line 1 column 27 near ". x int after b" 
+A ALTER TABLE `t` ADD COLUMN `masking` INT AFTER `masking`.`x`
+E line 1 column 28 near ". x" 
+A ALTER TABLE `t` ADD COLUMN (`masking`.`x` INT)
+A CREATE TABLE `t` (`masking`.`x` INT)
+E line 1 column 20 near "timestamp 'x'" 
+A GRANT `a`@`%` TO `timestamp`@`%`
+E line 1 column 14 near "tso 5" 
+E line 1 column 30 near "timestamp 'x'" 
+E line 1 column 27 near "timestamp 'x'" 
+E line 1 column 33 near "timestamp 'x'" 
+E line 1 column 31 near "timestamp 'x'" 
+E line 1 column 26 near "timestamp 'x'" 
+E line 1 column 21 near "timestamp 'x'" 
+E line 1 column 15 near "tso 5" 
+E line 1 column 14 near "firewall x to timestamp 'x'" 
+A EXPLAIN FORMAT = '\N' SELECT 1
+A EXPLAIN FORMAT = '\N' SELECT 1
+A EXPLAIN FORMAT = 'a''b' SELECT 1
+A EXPLAIN FORMAT = 'a''b' SELECT 1
+A TRACE FORMAT = 'a\b' SELECT 1
+E line 1 column 10 near "full outer join on t to u" 
+E line 1 column 13 near "full outer join to u" 
+E line 1 column 11 near "full outer join from u" 
+E line 1 column 13 near "to u" 
+E line 1 column 16 near "outer to u" 
+A SELECT _UTF8MB4'a\\b',_UTF8MB4'a\\b',x'5c',CONCAT(_UTF8MB4'\\')
+A CREATE TABLE `t` (`a` INT COMMENT 'a\\b',`b` ENUM('x\y'),`c` VARCHAR(5) DEFAULT _UTF8MB4'p\\q',CHECK(`c`!=_UTF8MB4'\\') ENFORCED) COMMENT = 'c\d'
+A CREATE ALGORITHM = UNDEFINED DEFINER = CURRENT_USER SQL SECURITY DEFINER VIEW `v` AS SELECT _UTF8MB4'a\\b'
+A CREATE USER `a\b`@`%` IDENTIFIED BY 'x\y'
+A SELECT * FROM `t` WHERE `a` LIKE _UTF8MB4'x\\%'
+A SELECT * FROM `t` WHERE `a` LIKE _UTF8MB4'x\\%' ESCAPE '|'
+A SELECT `a` AS `x\y` FROM `t`
+A SELECT `a\b` FROM `t\u`
+A SET @`a`=_UTF8MB4'x\\y'
+A SET NAMES 'utf8' COLLATE 'x\\y'
+A LOAD DATA INFILE 'a\b' INTO TABLE `t` FIELDS ESCAPED BY '\' LINES TERMINATED BY '\n'
+E line 1 column 56 near "from t" 
+A CREATE GLOBAL BINDING FOR SELECT _UTF8MB4'a\\b' USING SELECT _UTF8MB4'a\\b'
+A CREATE TABLE `t` (`a` INT) PARTITION BY LIST COLUMNS (`a`) (PARTITION `p` VALUES IN (_UTF8MB4'\\'))
+A PREPARE `s` FROM 'select ''a\\b'''
+A SELECT GROUP_CONCAT(`a` SEPARATOR '\\')
+A SELECT JSON_EXTRACT(`a`, _UTF8MB4'$\\')
+A SELECT /*+ SET_VAR(a = 'x\y')*/ 1
+A BACKUP DATABASE * TO 'local:///a\b'
+A IMPORT INTO `t` FROM 'a\b' WITH x=_UTF8MB4'\\'
+A SPLIT TABLE `t` BETWEEN (_UTF8MB4'\\') AND (_UTF8MB4'x') REGIONS 2
+E line 1 column 56 near ")"The EXEC_ELAPSED option is not a valid duration: time: unknown unit "\\s" in duration "1\\s" 
+A CREATE PLACEMENT POLICY `x` CONSTRAINTS = '\'
+E line 1 column 7 near "comment" 
+A GRANT SELECT ON `a\b`.* TO `u\`@`\`
+A SHOW TABLES LIKE _UTF8MB4'a\\b'
+A FLASHBACK TABLE `t` TO `a\b`
+A ADMIN SHOW DDL JOBS WHERE `a`=_UTF8MB4'\\'
+E line 1 column 15 near "'x\\'" 
+A ANALYZE TABLE `t` WITH 5 BUCKETS
+A CREATE PROCEDURE `p`() BEGIN DECLARE `a` VARCHAR(5) DEFAULT _UTF8MB4'\\'; END
+E [ddl:1273]Unknown collation: 'x\'
+A SELECT JSON_EXTRACT(`a`, _UTF8MB4'$\\') FROM `t`
+A PLAN REPLAYER LOAD 'a\b'
+A CREATE RESOURCE GROUP `x` RU_PER_SEC = 5, BACKGROUND = (TASK_TYPES = 'a\b')
+A SHOW GRANTS FOR `a`@`%` USING ``, `b`@`x`
+E line 1 column 9 near "full outer join" 
+A SHOW FULL TABLES
+E line 1 column 9 near "" 
+E line 1 column 14 near "x" 
+E line 1 column 15 near "" 
+E line 1 column 7 near "" 
+E can't convert to RoleIdentity, type *ast.PrivElem
+A REVOKE A ON `t` FROM `u`@`%`
+E line 1 column 10 near "" 
+E line 1 column 44 near "optionally enclosed x" 
+E line 1 column 44 near "optionally enclosed by.x" 
+E line 1 column 44 near "optionally x" 
+E line 1 column 44 near "optionally" 
+E line 1 column 44 near "optionally enclosed" 
+E line 1 column 58 near "x" 
+A SHOW SESSION_STATES
+A SHOW SESSION_STATES LIKE _UTF8MB4'a'
+A SHOW SESSION_STATES WHERE `a`=1
+A SHOW SESSION_STATES LIKE @@SESSION.`x`
+E line 1 column 24 near "from a" 
+A FLASHBACK DATABASE `b`
+A FLASHBACK DATABASE `b`
+A FLASHBACK TABLE `b`
+E line 1 column 6 near "undrop table b" 
+A QUERY WATCH REMOVE 0
+A QUERY WATCH REMOVE RESOURCE GROUP `a`
+A QUERY WATCH REMOVE 0
+E symbols should not be length 0
+E symbols should not be length 0
+A GRANT ``@`%` TO `u`@`%`
+A GRANT `a`@`%`, ``@`%` TO `u`@`%`
+A REVOKE ``@`%` FROM `u`@`%`
+E symbols should not be length 0
+A GRANT SELECT,   ON `t` TO `u`@`%`
+A GRANT A B,  C ON `t` TO `u`@`%`
+E line 1 column 37 near "" 
+E line 1 column 39 near "= 1" 
+A ALTER TABLE `t` DELAY_KEY_WRITE = 0, FORCE /* AlterTableForce is not supported */ 
+E line 1 column 21 near "= 1" 
+A ALTER TABLE `t` DELAY_KEY_WRITE = 0 FORCE AUTO_INCREMENT = 5
+A ALTER TABLE `t` COMMENT = 'a' FORCE AUTO_RANDOM_BASE = 5
+E line 1 column 33 near "x" 
+E line 1 column 40 near "" 
+A CREATE TABLE `t` (`a` INT) FORCE AUTO_INCREMENT = 5
+E line 1 column 28 near "" 
+E line 1 column 30 near "x" 
+E line 1 column 35 near "" 
+E line 1 column 38 near "union select 2" 
+E line 1 column 30 near "union select 2" 
+E line 1 column 25 near "(select 1)" 
+E line 1 column 34 near "intersect x" 
+A EXPLAIN EXPLORE 'x'
+A EXPLAIN ANALYZE EXPLORE 'x'
+E line 1 column 30 near "insert into t values (1)" 
+E line 1 column 28 near "with a as (select 1) select * from a" 
+A EXPLAIN ANALYZE EXPLORE TABLE `t`
+A EXPLAIN ANALYZE EXPLORE VALUES ROW(1)
+A EXPLAIN ANALYZE EXPLORE SELECT 1 FOR UPDATE
+A EXPLAIN ANALYZE EXPLORE SELECT 1 INTO OUTFILE 'x'
+A SELECT SQL_NO_CACHE 1
+A SELECT SQL_NO_CACHE 1
+A SELECT SQL_NO_CACHE DISTINCT 1
+A SELECT SQL_NO_CACHE DISTINCT 1
+A SELECT SQL_NO_CACHE ALL 1
+A SELECT SQL_NO_CACHE 1
+A SELECT 1
+A SELECT HIGH_PRIORITY SQL_NO_CACHE 1
+E line 1 column 30 near "varchar(10))" 
+A CREATE TABLE `t` (`a` VARCHAR(10))
+E line 1 column 30 near "varchar)" 
+E line 1 column 35 near "varchar(10))" 
+A CREATE TABLE `t` (`a` VARCHAR(10))
+A CREATE TABLE `t` (`a` VARCHAR(10))
+A CREATE TABLE `t` (`a` VARCHAR(10))
+A CREATE TABLE `t` (`a` VARCHAR(10))
+A CREATE TABLE `t` (`a` VARCHAR(10))
+E line 1 column 39 near "varchar(10))" 
+A CREATE TABLE `t` (`a` VARCHAR(10))
+A CREATE TABLE `t` (`a` VARCHAR(10))
+E line 1 column 33 near "varying(10))" 
+A CREATE TABLE `t` (`a` VARCHAR(10))
+A CREATE TABLE `t` (`a` MEDIUMTEXT)
+A CREATE TABLE `t` (`a` MEDIUMTEXT)
+A CREATE TABLE `t` (`a` MEDIUMTEXT)
+E line 1 column 35 near "varchar)" 
+A CREATE TABLE `t` (`a` MEDIUMTEXT)
+A CREATE TABLE `t` (`a` MEDIUMBLOB)
+A CREATE TABLE `t` (`a` INT CHECK(`a`) ENFORCED)
+A GRANT `proxy`@`u` TO `b`@`%`
+A GRANT `proxy`@`x` TO `b`@`%`
+E line 1 column 14 near "to b" 
+A GRANT PROXY ON `a`@`%` TO `b`@`%`
+E line 1 column 13 near "x to b" 
+E line 1 column 12 near ", a to b" 
+E line 1 column 17 near ".b to b" 
+E line 1 column 12 near "(a) on t to b" 
+A GRANT PROXY ON `a` TO `b`@`%`
+E line 1 column 15 near "on a from b" 
+E line 1 column 17 near "from b" 
+A REVOKE `proxy`@`x` FROM `b`@`%`
+E line 1 column 17 near "'x' to b" 
+E line 1 column 13 near "'x' to b" 
+E line 1 column 46 near ""Dupliated options specified 
+E line 1 column 66 near ""Dupliated options specified 
+E line 1 column 56 near ""Dupliated options specified 
+E line 1 column 56 near ""Dupliated options specified 
+E line 1 column 48 near ""Dupliated options specified 
+E line 1 column 25 near "5" 
+E line 1 column 31 near "" 
+E line 1 column 37 near "5" 
+E line 1 column 30 near "5" 
+E line 1 column 21 near "5" 
+E line 1 column 31 near "" 
+A CREATE PROCEDURE `p`( IN `a` ENUM('A\NB','C''D','E\F','G\0H','I\RJ','K	L')) SELECT 1
+A CREATE PROCEDURE `p`( IN `a` SET('A''B')) SELECT 1
+E line 1 column 12 near "c from t" 
+E line 1 column 13 near "c from t" 
+E line 1 column 17 near "alter from t" 
+A DELETE `` FROM `t`
+A DELETE `a`.`b` FROM `t`
+A DELETE `a`.`` FROM `t`
+A SELECT @`a`:=1+1
+A SELECT TIMESTAMP '2020-01-01'+1
+A SELECT (@`a`:=1)+1
+A SELECT @`a`:=1+1^2
+A SELECT CASE WHEN @`a`:=1 THEN 2 END+1
+E line 1 column 23 near "+ 1" 
+A SELECT IF(1, @`a`:=2, 3)+1
+A SHOW ENGINES
+A SHOW ENGINES LIKE _UTF8MB4'a'
+A SHOW ENGINES WHERE `a`=1
+E line 1 column 27 near "WHERE b" 
+E line 1 column 27 near "LIMIT 1" 
+E line 1 column 17 near "FROM z" 
+E line 1 column 15 near "IN z LIKE 'a'" 
+E line 1 column 18 near "LIMIT 1" 
+E line 1 column 18 near "ORDER BY a" 
+E line 1 column 18 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 14 near "z" 
+A SHOW DATABASES
+A SHOW DATABASES LIKE _UTF8MB4'a'
+A SHOW DATABASES WHERE `a`=1
+E line 1 column 29 near "WHERE b" 
+E line 1 column 29 near "LIMIT 1" 
+E line 1 column 19 near "FROM z" 
+E line 1 column 17 near "IN z LIKE 'a'" 
+E line 1 column 20 near "LIMIT 1" 
+E line 1 column 20 near "ORDER BY a" 
+E line 1 column 20 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 16 near "z" 
+A SHOW CONFIG
+A SHOW CONFIG LIKE _UTF8MB4'a'
+A SHOW CONFIG WHERE `a`=1
+E line 1 column 26 near "WHERE b" 
+E line 1 column 26 near "LIMIT 1" 
+E line 1 column 16 near "FROM z" 
+E line 1 column 14 near "IN z LIKE 'a'" 
+E line 1 column 17 near "LIMIT 1" 
+E line 1 column 17 near "ORDER BY a" 
+E line 1 column 17 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 13 near "z" 
+A SHOW TABLES
+A SHOW TABLES LIKE _UTF8MB4'a'
+A SHOW TABLES WHERE `a`=1
+E line 1 column 26 near "WHERE b" 
+E line 1 column 26 near "LIMIT 1" 
+A SHOW TABLES IN `z`
+A SHOW TABLES IN `z` LIKE _UTF8MB4'a'
+E line 1 column 17 near "LIMIT 1" 
+E line 1 column 17 near "ORDER BY a" 
+E line 1 column 17 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 13 near "z" 
+A SHOW TABLES IN `a`
+A SHOW TABLES IN `a` LIKE _UTF8MB4'a'
+A SHOW TABLES IN `a` WHERE `a`=1
+E line 1 column 33 near "WHERE b" 
+E line 1 column 33 near "LIMIT 1" 
+E line 1 column 23 near "FROM z" 
+E line 1 column 21 near "IN z LIKE 'a'" 
+E line 1 column 24 near "LIMIT 1" 
+E line 1 column 24 near "ORDER BY a" 
+E line 1 column 24 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 20 near "z" 
+A SHOW TABLE STATUS LIKE _UTF8MB4'a'
+A SHOW TABLE STATUS WHERE `a`=1
+E line 1 column 32 near "WHERE b" 
+E line 1 column 32 near "LIMIT 1" 
+A SHOW TABLE STATUS IN `z`
+A SHOW TABLE STATUS IN `z` LIKE _UTF8MB4'a'
+E line 1 column 23 near "LIMIT 1" 
+E line 1 column 23 near "ORDER BY a" 
+E line 1 column 23 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 19 near "z" 
+A SHOW FULL TABLES LIKE _UTF8MB4'a'
+A SHOW FULL TABLES WHERE `a`=1
+E line 1 column 31 near "WHERE b" 
+E line 1 column 31 near "LIMIT 1" 
+A SHOW FULL TABLES IN `z`
+A SHOW FULL TABLES IN `z` LIKE _UTF8MB4'a'
+E line 1 column 22 near "LIMIT 1" 
+E line 1 column 22 near "ORDER BY a" 
+E line 1 column 22 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 18 near "z" 
+A SHOW COLUMNS IN `a`
+A SHOW COLUMNS IN `a` LIKE _UTF8MB4'a'
+A SHOW COLUMNS IN `a` WHERE `a`=1
+E line 1 column 34 near "WHERE b" 
+E line 1 column 34 near "LIMIT 1" 
+A SHOW COLUMNS IN `a` IN `z`
+A SHOW COLUMNS IN `a` IN `z` LIKE _UTF8MB4'a'
+E line 1 column 25 near "LIMIT 1" 
+E line 1 column 25 near "ORDER BY a" 
+E line 1 column 25 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 21 near "z" 
+A SHOW FULL COLUMNS IN `a` IN `b`
+A SHOW FULL COLUMNS IN `a` IN `b` LIKE _UTF8MB4'a'
+A SHOW FULL COLUMNS IN `a` IN `b` WHERE `a`=1
+E line 1 column 43 near "WHERE b" 
+E line 1 column 43 near "LIMIT 1" 
+E line 1 column 33 near "FROM z" 
+E line 1 column 31 near "IN z LIKE 'a'" 
+E line 1 column 34 near "LIMIT 1" 
+E line 1 column 34 near "ORDER BY a" 
+E line 1 column 34 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 30 near "z" 
+A SHOW EXTENDED COLUMNS IN `a`
+A SHOW EXTENDED COLUMNS IN `a` LIKE _UTF8MB4'a'
+A SHOW EXTENDED COLUMNS IN `a` WHERE `a`=1
+E line 1 column 43 near "WHERE b" 
+E line 1 column 43 near "LIMIT 1" 
+A SHOW EXTENDED COLUMNS IN `a` IN `z`
+A SHOW EXTENDED COLUMNS IN `a` IN `z` LIKE _UTF8MB4'a'
+E line 1 column 34 near "LIMIT 1" 
+E line 1 column 34 near "ORDER BY a" 
+E line 1 column 34 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 30 near "z" 
+A SHOW OPEN TABLES
+A SHOW OPEN TABLES LIKE _UTF8MB4'a'
+A SHOW OPEN TABLES WHERE `a`=1
+E line 1 column 31 near "WHERE b" 
+E line 1 column 31 near "LIMIT 1" 
+A SHOW OPEN TABLES IN `z`
+A SHOW OPEN TABLES IN `z` LIKE _UTF8MB4'a'
+E line 1 column 22 near "LIMIT 1" 
+E line 1 column 22 near "ORDER BY a" 
+E line 1 column 22 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 18 near "z" 
+A SHOW WARNINGS
+A SHOW WARNINGS LIKE _UTF8MB4'a'
+A SHOW WARNINGS WHERE `a`=1
+E line 1 column 28 near "WHERE b" 
+E line 1 column 28 near "LIMIT 1" 
+E line 1 column 18 near "FROM z" 
+E line 1 column 16 near "IN z LIKE 'a'" 
+E line 1 column 19 near "LIMIT 1" 
+E line 1 column 19 near "ORDER BY a" 
+E line 1 column 19 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 15 near "z" 
+A SHOW WARNINGS
+A SHOW WARNINGS LIKE _UTF8MB4'a'
+A SHOW WARNINGS WHERE `a`=1
+E line 1 column 37 near "WHERE b" 
+E line 1 column 37 near "LIMIT 1" 
+E line 1 column 27 near "FROM z" 
+E line 1 column 25 near "IN z LIKE 'a'" 
+E line 1 column 28 near "LIMIT 1" 
+E line 1 column 28 near "ORDER BY a" 
+E line 1 column 28 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 24 near "z" 
+A SHOW ERRORS
+A SHOW ERRORS LIKE _UTF8MB4'a'
+A SHOW ERRORS WHERE `a`=1
+E line 1 column 26 near "WHERE b" 
+E line 1 column 26 near "LIMIT 1" 
+E line 1 column 16 near "FROM z" 
+E line 1 column 14 near "IN z LIKE 'a'" 
+E line 1 column 17 near "LIMIT 1" 
+E line 1 column 17 near "ORDER BY a" 
+E line 1 column 17 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 13 near "z" 
+A SHOW ERRORS
+A SHOW ERRORS LIKE _UTF8MB4'a'
+A SHOW ERRORS WHERE `a`=1
+E line 1 column 35 near "WHERE b" 
+E line 1 column 35 near "LIMIT 1" 
+E line 1 column 25 near "FROM z" 
+E line 1 column 23 near "IN z LIKE 'a'" 
+E line 1 column 26 near "LIMIT 1" 
+E line 1 column 26 near "ORDER BY a" 
+E line 1 column 26 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 22 near "z" 
+A SHOW GLOBAL VARIABLES
+A SHOW GLOBAL VARIABLES LIKE _UTF8MB4'a'
+A SHOW GLOBAL VARIABLES WHERE `a`=1
+E line 1 column 36 near "WHERE b" 
+E line 1 column 36 near "LIMIT 1" 
+E line 1 column 26 near "FROM z" 
+E line 1 column 24 near "IN z LIKE 'a'" 
+E line 1 column 27 near "LIMIT 1" 
+E line 1 column 27 near "ORDER BY a" 
+E line 1 column 27 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 23 near "z" 
+A SHOW SESSION VARIABLES
+A SHOW SESSION VARIABLES LIKE _UTF8MB4'a'
+A SHOW SESSION VARIABLES WHERE `a`=1
+E line 1 column 37 near "WHERE b" 
+E line 1 column 37 near "LIMIT 1" 
+E line 1 column 27 near "FROM z" 
+E line 1 column 25 near "IN z LIKE 'a'" 
+E line 1 column 28 near "LIMIT 1" 
+E line 1 column 28 near "ORDER BY a" 
+E line 1 column 28 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 24 near "z" 
+A SHOW SESSION VARIABLES
+A SHOW SESSION VARIABLES LIKE _UTF8MB4'a'
+A SHOW SESSION VARIABLES WHERE `a`=1
+E line 1 column 29 near "WHERE b" 
+E line 1 column 29 near "LIMIT 1" 
+E line 1 column 19 near "FROM z" 
+E line 1 column 17 near "IN z LIKE 'a'" 
+E line 1 column 20 near "LIMIT 1" 
+E line 1 column 20 near "ORDER BY a" 
+E line 1 column 20 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 16 near "z" 
+A SHOW GLOBAL STATUS
+A SHOW GLOBAL STATUS LIKE _UTF8MB4'a'
+A SHOW GLOBAL STATUS WHERE `a`=1
+E line 1 column 33 near "WHERE b" 
+E line 1 column 33 near "LIMIT 1" 
+E line 1 column 23 near "FROM z" 
+E line 1 column 21 near "IN z LIKE 'a'" 
+E line 1 column 24 near "LIMIT 1" 
+E line 1 column 24 near "ORDER BY a" 
+E line 1 column 24 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 20 near "z" 
+A SHOW SESSION STATUS
+A SHOW SESSION STATUS LIKE _UTF8MB4'a'
+A SHOW SESSION STATUS WHERE `a`=1
+E line 1 column 26 near "WHERE b" 
+E line 1 column 26 near "LIMIT 1" 
+E line 1 column 16 near "FROM z" 
+E line 1 column 14 near "IN z LIKE 'a'" 
+E line 1 column 17 near "LIMIT 1" 
+E line 1 column 17 near "ORDER BY a" 
+E line 1 column 17 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 13 near "z" 
+A SHOW GLOBAL BINDINGS
+A SHOW GLOBAL BINDINGS LIKE _UTF8MB4'a'
+A SHOW GLOBAL BINDINGS WHERE `a`=1
+E line 1 column 35 near "WHERE b" 
+E line 1 column 35 near "LIMIT 1" 
+E line 1 column 25 near "FROM z" 
+E line 1 column 23 near "IN z LIKE 'a'" 
+E line 1 column 26 near "LIMIT 1" 
+E line 1 column 26 near "ORDER BY a" 
+E line 1 column 26 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 22 near "z" 
+A SHOW SESSION BINDINGS
+A SHOW SESSION BINDINGS LIKE _UTF8MB4'a'
+A SHOW SESSION BINDINGS WHERE `a`=1
+E line 1 column 28 near "WHERE b" 
+E line 1 column 28 near "LIMIT 1" 
+E line 1 column 18 near "FROM z" 
+E line 1 column 16 near "IN z LIKE 'a'" 
+E line 1 column 19 near "LIMIT 1" 
+E line 1 column 19 near "ORDER BY a" 
+E line 1 column 19 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 15 near "z" 
+A SHOW COLLATION
+A SHOW COLLATION LIKE _UTF8MB4'a'
+A SHOW COLLATION WHERE `a`=1
+E line 1 column 29 near "WHERE b" 
+E line 1 column 29 near "LIMIT 1" 
+E line 1 column 19 near "FROM z" 
+E line 1 column 17 near "IN z LIKE 'a'" 
+E line 1 column 20 near "LIMIT 1" 
+E line 1 column 20 near "ORDER BY a" 
+E line 1 column 20 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 16 near "z" 
+A SHOW TRIGGERS
+A SHOW TRIGGERS LIKE _UTF8MB4'a'
+A SHOW TRIGGERS WHERE `a`=1
+E line 1 column 28 near "WHERE b" 
+E line 1 column 28 near "LIMIT 1" 
+A SHOW TRIGGERS IN `z`
+A SHOW TRIGGERS IN `z` LIKE _UTF8MB4'a'
+E line 1 column 19 near "LIMIT 1" 
+E line 1 column 19 near "ORDER BY a" 
+E line 1 column 19 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 15 near "z" 
+A SHOW TRIGGERS IN `a`
+A SHOW TRIGGERS IN `a` LIKE _UTF8MB4'a'
+A SHOW TRIGGERS IN `a` WHERE `a`=1
+E line 1 column 35 near "WHERE b" 
+E line 1 column 35 near "LIMIT 1" 
+E line 1 column 25 near "FROM z" 
+E line 1 column 23 near "IN z LIKE 'a'" 
+E line 1 column 26 near "LIMIT 1" 
+E line 1 column 26 near "ORDER BY a" 
+E line 1 column 26 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 22 near "z" 
+A SHOW BINDING_CACHE STATUS
+A SHOW BINDING_CACHE STATUS LIKE _UTF8MB4'a'
+A SHOW BINDING_CACHE STATUS WHERE `a`=1
+E line 1 column 40 near "WHERE b" 
+E line 1 column 40 near "LIMIT 1" 
+E line 1 column 30 near "FROM z" 
+E line 1 column 28 near "IN z LIKE 'a'" 
+E line 1 column 31 near "LIMIT 1" 
+E line 1 column 31 near "ORDER BY a" 
+E line 1 column 31 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 27 near "z" 
+A SHOW PROCEDURE STATUS
+A SHOW PROCEDURE STATUS LIKE _UTF8MB4'a'
+A SHOW PROCEDURE STATUS WHERE `a`=1
+E line 1 column 36 near "WHERE b" 
+E line 1 column 36 near "LIMIT 1" 
+E line 1 column 26 near "FROM z" 
+E line 1 column 24 near "IN z LIKE 'a'" 
+E line 1 column 27 near "LIMIT 1" 
+E line 1 column 27 near "ORDER BY a" 
+E line 1 column 27 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 23 near "z" 
+E line 1 column 9 near "pump status" 
+E line 1 column 9 near "pump status LIKE 'a'" 
+E line 1 column 9 near "pump status WHERE a = 1" 
+E line 1 column 9 near "pump status LIKE 'a' WHERE b" 
+E line 1 column 9 near "pump status LIKE 'a' LIMIT 1" 
+E line 1 column 9 near "pump status FROM z" 
+E line 1 column 9 near "pump status IN z LIKE 'a'" 
+E line 1 column 9 near "pump status LIMIT 1" 
+E line 1 column 9 near "pump status ORDER BY a" 
+E line 1 column 9 near "pump status ORDER BY a LIMIT 2, 1" 
+E line 1 column 9 near "pump status z" 
+E line 1 column 12 near "drainer status" 
+E line 1 column 12 near "drainer status LIKE 'a'" 
+E line 1 column 12 near "drainer status WHERE a = 1" 
+E line 1 column 12 near "drainer status LIKE 'a' WHERE b" 
+E line 1 column 12 near "drainer status LIKE 'a' LIMIT 1" 
+E line 1 column 12 near "drainer status FROM z" 
+E line 1 column 12 near "drainer status IN z LIKE 'a'" 
+E line 1 column 12 near "drainer status LIMIT 1" 
+E line 1 column 12 near "drainer status ORDER BY a" 
+E line 1 column 12 near "drainer status ORDER BY a LIMIT 2, 1" 
+E line 1 column 12 near "drainer status z" 
+A SHOW FUNCTION STATUS
+A SHOW FUNCTION STATUS LIKE _UTF8MB4'a'
+A SHOW FUNCTION STATUS WHERE `a`=1
+E line 1 column 35 near "WHERE b" 
+E line 1 column 35 near "LIMIT 1" 
+E line 1 column 25 near "FROM z" 
+E line 1 column 23 near "IN z LIKE 'a'" 
+E line 1 column 26 near "LIMIT 1" 
+E line 1 column 26 near "ORDER BY a" 
+E line 1 column 26 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 22 near "z" 
+A SHOW EVENTS
+A SHOW EVENTS LIKE _UTF8MB4'a'
+A SHOW EVENTS WHERE `a`=1
+E line 1 column 26 near "WHERE b" 
+E line 1 column 26 near "LIMIT 1" 
+A SHOW EVENTS IN `z`
+A SHOW EVENTS IN `z` LIKE _UTF8MB4'a'
+E line 1 column 17 near "LIMIT 1" 
+E line 1 column 17 near "ORDER BY a" 
+E line 1 column 17 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 13 near "z" 
+A SHOW EVENTS IN `a`
+A SHOW EVENTS IN `a` LIKE _UTF8MB4'a'
+A SHOW EVENTS IN `a` WHERE `a`=1
+E line 1 column 33 near "WHERE b" 
+E line 1 column 33 near "LIMIT 1" 
+E line 1 column 23 near "FROM z" 
+E line 1 column 21 near "IN z LIKE 'a'" 
+E line 1 column 24 near "LIMIT 1" 
+E line 1 column 24 near "ORDER BY a" 
+E line 1 column 24 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 20 near "z" 
+A SHOW PLUGINS
+A SHOW PLUGINS LIKE _UTF8MB4'a'
+A SHOW PLUGINS WHERE `a`=1
+E line 1 column 27 near "WHERE b" 
+E line 1 column 27 near "LIMIT 1" 
+E line 1 column 17 near "FROM z" 
+E line 1 column 15 near "IN z LIKE 'a'" 
+E line 1 column 18 near "LIMIT 1" 
+E line 1 column 18 near "ORDER BY a" 
+E line 1 column 18 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 14 near "z" 
+A SHOW SESSION_STATES LIKE _UTF8MB4'a'
+A SHOW SESSION_STATES WHERE `a`=1
+E line 1 column 34 near "WHERE b" 
+E line 1 column 34 near "LIMIT 1" 
+E line 1 column 24 near "FROM z" 
+E line 1 column 22 near "IN z LIKE 'a'" 
+E line 1 column 25 near "LIMIT 1" 
+E line 1 column 25 near "ORDER BY a" 
+E line 1 column 25 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 21 near "z" 
+A SHOW PLACEMENT LABELS
+A SHOW PLACEMENT LABELS LIKE _UTF8MB4'a'
+A SHOW PLACEMENT LABELS WHERE `a`=1
+E line 1 column 36 near "WHERE b" 
+E line 1 column 36 near "LIMIT 1" 
+E line 1 column 26 near "FROM z" 
+E line 1 column 24 near "IN z LIKE 'a'" 
+E line 1 column 27 near "LIMIT 1" 
+E line 1 column 27 near "ORDER BY a" 
+E line 1 column 27 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 23 near "z" 
+A SHOW PLACEMENT
+A SHOW PLACEMENT LIKE _UTF8MB4'a'
+A SHOW PLACEMENT WHERE `a`=1
+E line 1 column 29 near "WHERE b" 
+E line 1 column 29 near "LIMIT 1" 
+E line 1 column 19 near "FROM z" 
+E line 1 column 17 near "IN z LIKE 'a'" 
+E line 1 column 20 near "LIMIT 1" 
+E line 1 column 20 near "ORDER BY a" 
+E line 1 column 20 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 16 near "z" 
+A SHOW PLACEMENT FOR DATABASE `a`
+E line 1 column 34 near "LIKE 'a'" 
+E line 1 column 35 near "WHERE a = 1" 
+E line 1 column 34 near "LIKE 'a' WHERE b" 
+E line 1 column 34 near "LIKE 'a' LIMIT 1" 
+E line 1 column 34 near "FROM z" 
+E line 1 column 32 near "IN z LIKE 'a'" 
+E line 1 column 35 near "LIMIT 1" 
+E line 1 column 35 near "ORDER BY a" 
+E line 1 column 35 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 31 near "z" 
+A SHOW PLACEMENT FOR TABLE `a`
+E line 1 column 31 near "LIKE 'a'" 
+E line 1 column 32 near "WHERE a = 1" 
+E line 1 column 31 near "LIKE 'a' WHERE b" 
+E line 1 column 31 near "LIKE 'a' LIMIT 1" 
+E line 1 column 31 near "FROM z" 
+E line 1 column 29 near "IN z LIKE 'a'" 
+E line 1 column 32 near "LIMIT 1" 
+E line 1 column 32 near "ORDER BY a" 
+E line 1 column 32 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 28 near "z" 
+A SHOW PLACEMENT FOR TABLE `a` PARTITION `p`
+E line 1 column 43 near "LIKE 'a'" 
+E line 1 column 44 near "WHERE a = 1" 
+E line 1 column 43 near "LIKE 'a' WHERE b" 
+E line 1 column 43 near "LIKE 'a' LIMIT 1" 
+E line 1 column 43 near "FROM z" 
+E line 1 column 41 near "IN z LIKE 'a'" 
+E line 1 column 44 near "LIMIT 1" 
+E line 1 column 44 near "ORDER BY a" 
+E line 1 column 44 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 40 near "z" 
+A SHOW MASKING POLICIES FOR `a`
+E line 1 column 32 near "LIKE 'a'" 
+A SHOW MASKING POLICIES FOR `a` WHERE `a`=1
+E line 1 column 32 near "LIKE 'a' WHERE b" 
+E line 1 column 32 near "LIKE 'a' LIMIT 1" 
+E line 1 column 32 near "FROM z" 
+E line 1 column 30 near "IN z LIKE 'a'" 
+E line 1 column 33 near "LIMIT 1" 
+E line 1 column 33 near "ORDER BY a" 
+E line 1 column 33 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 29 near "z" 
+A SHOW STATS_EXTENDED
+A SHOW STATS_EXTENDED LIKE _UTF8MB4'a'
+A SHOW STATS_EXTENDED WHERE `a`=1
+E line 1 column 34 near "WHERE b" 
+E line 1 column 34 near "LIMIT 1" 
+E line 1 column 24 near "FROM z" 
+E line 1 column 22 near "IN z LIKE 'a'" 
+E line 1 column 25 near "LIMIT 1" 
+E line 1 column 25 near "ORDER BY a" 
+E line 1 column 25 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 21 near "z" 
+A SHOW STATS_META
+A SHOW STATS_META LIKE _UTF8MB4'a'
+A SHOW STATS_META WHERE `a`=1
+E line 1 column 30 near "WHERE b" 
+E line 1 column 30 near "LIMIT 1" 
+E line 1 column 20 near "FROM z" 
+E line 1 column 18 near "IN z LIKE 'a'" 
+E line 1 column 21 near "LIMIT 1" 
+E line 1 column 21 near "ORDER BY a" 
+E line 1 column 21 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 17 near "z" 
+A SHOW STATS_HISTOGRAMS
+A SHOW STATS_HISTOGRAMS LIKE _UTF8MB4'a'
+A SHOW STATS_HISTOGRAMS WHERE `a`=1
+E line 1 column 36 near "WHERE b" 
+E line 1 column 36 near "LIMIT 1" 
+E line 1 column 26 near "FROM z" 
+E line 1 column 24 near "IN z LIKE 'a'" 
+E line 1 column 27 near "LIMIT 1" 
+E line 1 column 27 near "ORDER BY a" 
+E line 1 column 27 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 23 near "z" 
+A SHOW STATS_TOPN
+A SHOW STATS_TOPN LIKE _UTF8MB4'a'
+A SHOW STATS_TOPN WHERE `a`=1
+E line 1 column 30 near "WHERE b" 
+E line 1 column 30 near "LIMIT 1" 
+E line 1 column 20 near "FROM z" 
+E line 1 column 18 near "IN z LIKE 'a'" 
+E line 1 column 21 near "LIMIT 1" 
+E line 1 column 21 near "ORDER BY a" 
+E line 1 column 21 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 17 near "z" 
+A SHOW STATS_BUCKETS
+A SHOW STATS_BUCKETS LIKE _UTF8MB4'a'
+A SHOW STATS_BUCKETS WHERE `a`=1
+E line 1 column 33 near "WHERE b" 
+E line 1 column 33 near "LIMIT 1" 
+E line 1 column 23 near "FROM z" 
+E line 1 column 21 near "IN z LIKE 'a'" 
+E line 1 column 24 near "LIMIT 1" 
+E line 1 column 24 near "ORDER BY a" 
+E line 1 column 24 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 20 near "z" 
+A SHOW STATS_HEALTHY
+A SHOW STATS_HEALTHY LIKE _UTF8MB4'a'
+A SHOW STATS_HEALTHY WHERE `a`=1
+E line 1 column 33 near "WHERE b" 
+E line 1 column 33 near "LIMIT 1" 
+E line 1 column 23 near "FROM z" 
+E line 1 column 21 near "IN z LIKE 'a'" 
+E line 1 column 24 near "LIMIT 1" 
+E line 1 column 24 near "ORDER BY a" 
+E line 1 column 24 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 20 near "z" 
+A SHOW STATS_LOCKED
+A SHOW STATS_LOCKED LIKE _UTF8MB4'a'
+A SHOW STATS_LOCKED WHERE `a`=1
+E line 1 column 32 near "WHERE b" 
+E line 1 column 32 near "LIMIT 1" 
+E line 1 column 22 near "FROM z" 
+E line 1 column 20 near "IN z LIKE 'a'" 
+E line 1 column 23 near "LIMIT 1" 
+E line 1 column 23 near "ORDER BY a" 
+E line 1 column 23 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 19 near "z" 
+A SHOW HISTOGRAMS_IN_FLIGHT
+A SHOW HISTOGRAMS_IN_FLIGHT LIKE _UTF8MB4'a'
+A SHOW HISTOGRAMS_IN_FLIGHT WHERE `a`=1
+E line 1 column 40 near "WHERE b" 
+E line 1 column 40 near "LIMIT 1" 
+E line 1 column 30 near "FROM z" 
+E line 1 column 28 near "IN z LIKE 'a'" 
+E line 1 column 31 near "LIMIT 1" 
+E line 1 column 31 near "ORDER BY a" 
+E line 1 column 31 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 27 near "z" 
+A SHOW COLUMN_STATS_USAGE
+A SHOW COLUMN_STATS_USAGE LIKE _UTF8MB4'a'
+A SHOW COLUMN_STATS_USAGE WHERE `a`=1
+E line 1 column 38 near "WHERE b" 
+E line 1 column 38 near "LIMIT 1" 
+E line 1 column 28 near "FROM z" 
+E line 1 column 26 near "IN z LIKE 'a'" 
+E line 1 column 29 near "LIMIT 1" 
+E line 1 column 29 near "ORDER BY a" 
+E line 1 column 29 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 25 near "z" 
+A SHOW ANALYZE STATUS
+A SHOW ANALYZE STATUS LIKE _UTF8MB4'a'
+A SHOW ANALYZE STATUS WHERE `a`=1
+E line 1 column 34 near "WHERE b" 
+E line 1 column 34 near "LIMIT 1" 
+E line 1 column 24 near "FROM z" 
+E line 1 column 22 near "IN z LIKE 'a'" 
+E line 1 column 25 near "LIMIT 1" 
+E line 1 column 25 near "ORDER BY a" 
+E line 1 column 25 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 21 near "z" 
+A SHOW BACKUPS
+A SHOW BACKUPS LIKE _UTF8MB4'a'
+A SHOW BACKUPS WHERE `a`=1
+E line 1 column 27 near "WHERE b" 
+E line 1 column 27 near "LIMIT 1" 
+E line 1 column 17 near "FROM z" 
+E line 1 column 15 near "IN z LIKE 'a'" 
+E line 1 column 18 near "LIMIT 1" 
+E line 1 column 18 near "ORDER BY a" 
+E line 1 column 18 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 14 near "z" 
+A SHOW RESTORES
+A SHOW RESTORES LIKE _UTF8MB4'a'
+A SHOW RESTORES WHERE `a`=1
+E line 1 column 28 near "WHERE b" 
+E line 1 column 28 near "LIMIT 1" 
+E line 1 column 18 near "FROM z" 
+E line 1 column 16 near "IN z LIKE 'a'" 
+E line 1 column 19 near "LIMIT 1" 
+E line 1 column 19 near "ORDER BY a" 
+E line 1 column 19 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 15 near "z" 
+E line 1 column 12 near "imports" 
+E line 1 column 12 near "imports LIKE 'a'" 
+E line 1 column 12 near "imports WHERE a = 1" 
+E line 1 column 12 near "imports LIKE 'a' WHERE b" 
+E line 1 column 12 near "imports LIKE 'a' LIMIT 1" 
+E line 1 column 12 near "imports FROM z" 
+E line 1 column 12 near "imports IN z LIKE 'a'" 
+E line 1 column 12 near "imports LIMIT 1" 
+E line 1 column 12 near "imports ORDER BY a" 
+E line 1 column 12 near "imports ORDER BY a LIMIT 2, 1" 
+E line 1 column 12 near "imports z" 
+A SHOW IMPORT JOBS
+A SHOW IMPORT JOBS LIKE _UTF8MB4'a'
+A SHOW IMPORT JOBS WHERE `a`=1
+E line 1 column 31 near "WHERE b" 
+E line 1 column 31 near "LIMIT 1" 
+E line 1 column 21 near "FROM z" 
+E line 1 column 19 near "IN z LIKE 'a'" 
+E line 1 column 22 near "LIMIT 1" 
+E line 1 column 22 near "ORDER BY a" 
+E line 1 column 22 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 18 near "z" 
+A SHOW IMPORT JOB 1
+E line 1 column 22 near "LIKE 'a'" 
+E line 1 column 23 near "WHERE a = 1" 
+E line 1 column 22 near "LIKE 'a' WHERE b" 
+E line 1 column 22 near "LIKE 'a' LIMIT 1" 
+E line 1 column 22 near "FROM z" 
+E line 1 column 20 near "IN z LIKE 'a'" 
+E line 1 column 23 near "LIMIT 1" 
+E line 1 column 23 near "ORDER BY a" 
+E line 1 column 23 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 19 near "z" 
+A SHOW IMPORT GROUPS
+A SHOW IMPORT GROUPS LIKE _UTF8MB4'a'
+A SHOW IMPORT GROUPS WHERE `a`=1
+E line 1 column 33 near "WHERE b" 
+E line 1 column 33 near "LIMIT 1" 
+E line 1 column 23 near "FROM z" 
+E line 1 column 21 near "IN z LIKE 'a'" 
+E line 1 column 24 near "LIMIT 1" 
+E line 1 column 24 near "ORDER BY a" 
+E line 1 column 24 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 20 near "z" 
+A SHOW IMPORT GROUP 'a'
+A SHOW IMPORT GROUP 'a'
+A SHOW IMPORT GROUP 'a'
+E line 1 column 36 near "WHERE b" 
+E line 1 column 36 near "LIMIT 1" 
+E line 1 column 26 near "FROM z" 
+E line 1 column 24 near "IN z LIKE 'a'" 
+E line 1 column 27 near "LIMIT 1" 
+E line 1 column 27 near "ORDER BY a" 
+E line 1 column 27 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 23 near "z" 
+A SHOW RAW IMPORT JOB 1
+E line 1 column 26 near "LIKE 'a'" 
+E line 1 column 27 near "WHERE a = 1" 
+E line 1 column 26 near "LIKE 'a' WHERE b" 
+E line 1 column 26 near "LIKE 'a' LIMIT 1" 
+E line 1 column 26 near "FROM z" 
+E line 1 column 24 near "IN z LIKE 'a'" 
+E line 1 column 27 near "LIMIT 1" 
+E line 1 column 27 near "ORDER BY a" 
+E line 1 column 27 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 23 near "z" 
+A SHOW RAW IMPORT JOBS
+A SHOW RAW IMPORT JOBS LIKE _UTF8MB4'a'
+A SHOW RAW IMPORT JOBS WHERE `a`=1
+E line 1 column 35 near "WHERE b" 
+E line 1 column 35 near "LIMIT 1" 
+E line 1 column 25 near "FROM z" 
+E line 1 column 23 near "IN z LIKE 'a'" 
+E line 1 column 26 near "LIMIT 1" 
+E line 1 column 26 near "ORDER BY a" 
+E line 1 column 26 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 22 near "z" 
+A SHOW CREATE TABLE `a`
+E line 1 column 24 near "LIKE 'a'" 
+E line 1 column 25 near "WHERE a = 1" 
+E line 1 column 24 near "LIKE 'a' WHERE b" 
+E line 1 column 24 near "LIKE 'a' LIMIT 1" 
+E line 1 column 24 near "FROM z" 
+E line 1 column 22 near "IN z LIKE 'a'" 
+E line 1 column 25 near "LIMIT 1" 
+E line 1 column 25 near "ORDER BY a" 
+E line 1 column 25 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 21 near "z" 
+A SHOW CREATE VIEW `a`
+E line 1 column 23 near "LIKE 'a'" 
+E line 1 column 24 near "WHERE a = 1" 
+E line 1 column 23 near "LIKE 'a' WHERE b" 
+E line 1 column 23 near "LIKE 'a' LIMIT 1" 
+E line 1 column 23 near "FROM z" 
+E line 1 column 21 near "IN z LIKE 'a'" 
+E line 1 column 24 near "LIMIT 1" 
+E line 1 column 24 near "ORDER BY a" 
+E line 1 column 24 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 20 near "z" 
+A SHOW CREATE DATABASE `a`
+E line 1 column 27 near "LIKE 'a'" 
+E line 1 column 28 near "WHERE a = 1" 
+E line 1 column 27 near "LIKE 'a' WHERE b" 
+E line 1 column 27 near "LIKE 'a' LIMIT 1" 
+E line 1 column 27 near "FROM z" 
+E line 1 column 25 near "IN z LIKE 'a'" 
+E line 1 column 28 near "LIMIT 1" 
+E line 1 column 28 near "ORDER BY a" 
+E line 1 column 28 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 24 near "z" 
+A SHOW CREATE USER `a`@`%`
+E line 1 column 23 near "LIKE 'a'" 
+E line 1 column 24 near "WHERE a = 1" 
+E line 1 column 23 near "LIKE 'a' WHERE b" 
+E line 1 column 23 near "LIKE 'a' LIMIT 1" 
+E line 1 column 23 near "FROM z" 
+E line 1 column 21 near "IN z LIKE 'a'" 
+E line 1 column 24 near "LIMIT 1" 
+E line 1 column 24 near "ORDER BY a" 
+E line 1 column 24 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 20 near "z" 
+A SHOW CREATE SEQUENCE `a`
+E line 1 column 27 near "LIKE 'a'" 
+E line 1 column 28 near "WHERE a = 1" 
+E line 1 column 27 near "LIKE 'a' WHERE b" 
+E line 1 column 27 near "LIKE 'a' LIMIT 1" 
+E line 1 column 27 near "FROM z" 
+E line 1 column 25 near "IN z LIKE 'a'" 
+E line 1 column 28 near "LIMIT 1" 
+E line 1 column 28 near "ORDER BY a" 
+E line 1 column 28 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 24 near "z" 
+A SHOW CREATE PLACEMENT POLICY `a`
+E line 1 column 35 near "LIKE 'a'" 
+E line 1 column 36 near "WHERE a = 1" 
+E line 1 column 35 near "LIKE 'a' WHERE b" 
+E line 1 column 35 near "LIKE 'a' LIMIT 1" 
+E line 1 column 35 near "FROM z" 
+E line 1 column 33 near "IN z LIKE 'a'" 
+E line 1 column 36 near "LIMIT 1" 
+E line 1 column 36 near "ORDER BY a" 
+E line 1 column 36 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 32 near "z" 
+A SHOW CREATE RESOURCE GROUP `a`
+E line 1 column 33 near "LIKE 'a'" 
+E line 1 column 34 near "WHERE a = 1" 
+E line 1 column 33 near "LIKE 'a' WHERE b" 
+E line 1 column 33 near "LIKE 'a' LIMIT 1" 
+E line 1 column 33 near "FROM z" 
+E line 1 column 31 near "IN z LIKE 'a'" 
+E line 1 column 34 near "LIMIT 1" 
+E line 1 column 34 near "ORDER BY a" 
+E line 1 column 34 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 30 near "z" 
+A SHOW CREATE PROCEDURE `a`
+E line 1 column 28 near "LIKE 'a'" 
+E line 1 column 29 near "WHERE a = 1" 
+E line 1 column 28 near "LIKE 'a' WHERE b" 
+E line 1 column 28 near "LIKE 'a' LIMIT 1" 
+E line 1 column 28 near "FROM z" 
+E line 1 column 26 near "IN z LIKE 'a'" 
+E line 1 column 29 near "LIMIT 1" 
+E line 1 column 29 near "ORDER BY a" 
+E line 1 column 29 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 25 near "z" 
+E line 1 column 18 near "import 'a'" 
+E line 1 column 18 near "import 'a' LIKE 'a'" 
+E line 1 column 18 near "import 'a' WHERE a = 1" 
+E line 1 column 18 near "import 'a' LIKE 'a' WHERE b" 
+E line 1 column 18 near "import 'a' LIKE 'a' LIMIT 1" 
+E line 1 column 18 near "import 'a' FROM z" 
+E line 1 column 18 near "import 'a' IN z LIKE 'a'" 
+E line 1 column 18 near "import 'a' LIMIT 1" 
+E line 1 column 18 near "import 'a' ORDER BY a" 
+E line 1 column 18 near "import 'a' ORDER BY a LIMIT 2, 1" 
+E line 1 column 18 near "import 'a' z" 
+A SHOW CREATE MATERIALIZED VIEW `a`
+E line 1 column 36 near "LIKE 'a'" 
+E line 1 column 37 near "WHERE a = 1" 
+E line 1 column 36 near "LIKE 'a' WHERE b" 
+E line 1 column 36 near "LIKE 'a' LIMIT 1" 
+E line 1 column 36 near "FROM z" 
+E line 1 column 34 near "IN z LIKE 'a'" 
+E line 1 column 37 near "LIMIT 1" 
+E line 1 column 37 near "ORDER BY a" 
+E line 1 column 37 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 33 near "z" 
+A SHOW CREATE MATERIALIZED VIEW LOG ON `a`
+E line 1 column 43 near "LIKE 'a'" 
+E line 1 column 44 near "WHERE a = 1" 
+E line 1 column 43 near "LIKE 'a' WHERE b" 
+E line 1 column 43 near "LIKE 'a' LIMIT 1" 
+E line 1 column 43 near "FROM z" 
+E line 1 column 41 near "IN z LIKE 'a'" 
+E line 1 column 44 near "LIMIT 1" 
+E line 1 column 44 near "ORDER BY a" 
+E line 1 column 44 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 40 near "z" 
+A SHOW MATERIALIZED VIEWS
+A SHOW MATERIALIZED VIEWS LIKE _UTF8MB4'a'
+A SHOW MATERIALIZED VIEWS WHERE `a`=1
+E line 1 column 38 near "WHERE b" 
+E line 1 column 38 near "LIMIT 1" 
+A SHOW MATERIALIZED VIEWS IN `z`
+A SHOW MATERIALIZED VIEWS IN `z` LIKE _UTF8MB4'a'
+E line 1 column 29 near "LIMIT 1" 
+E line 1 column 29 near "ORDER BY a" 
+E line 1 column 29 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 25 near "z" 
+A SHOW MATERIALIZED VIEWS IN `a`
+A SHOW MATERIALIZED VIEWS IN `a` LIKE _UTF8MB4'a'
+A SHOW MATERIALIZED VIEWS IN `a` WHERE `a`=1
+E line 1 column 45 near "WHERE b" 
+E line 1 column 45 near "LIMIT 1" 
+E line 1 column 35 near "FROM z" 
+E line 1 column 33 near "IN z LIKE 'a'" 
+E line 1 column 36 near "LIMIT 1" 
+E line 1 column 36 near "ORDER BY a" 
+E line 1 column 36 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 32 near "z" 
+A SHOW MATERIALIZED VIEW LOGS
+A SHOW MATERIALIZED VIEW LOGS LIKE _UTF8MB4'a'
+A SHOW MATERIALIZED VIEW LOGS WHERE `a`=1
+E line 1 column 42 near "WHERE b" 
+E line 1 column 42 near "LIMIT 1" 
+A SHOW MATERIALIZED VIEW LOGS IN `z`
+A SHOW MATERIALIZED VIEW LOGS IN `z` LIKE _UTF8MB4'a'
+E line 1 column 33 near "LIMIT 1" 
+E line 1 column 33 near "ORDER BY a" 
+E line 1 column 33 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 29 near ""syntax error: expected REMAIN_LOGS 
+A SHOW MATERIALIZED VIEW LOGS IN `a`
+A SHOW MATERIALIZED VIEW LOGS IN `a` LIKE _UTF8MB4'a'
+A SHOW MATERIALIZED VIEW LOGS IN `a` WHERE `a`=1
+E line 1 column 49 near "WHERE b" 
+E line 1 column 49 near "LIMIT 1" 
+E line 1 column 39 near "FROM z" 
+E line 1 column 37 near "IN z LIKE 'a'" 
+E line 1 column 40 near "LIMIT 1" 
+E line 1 column 40 near "ORDER BY a" 
+E line 1 column 40 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 36 near "z" 
+A SHOW MATERIALIZED VIEW `a` REMAIN_LOGS
+E line 1 column 41 near "LIKE 'a'" 
+E line 1 column 42 near "WHERE a = 1" 
+E line 1 column 41 near "LIKE 'a' WHERE b" 
+E line 1 column 41 near "LIKE 'a' LIMIT 1" 
+E line 1 column 41 near "FROM z" 
+E line 1 column 39 near "IN z LIKE 'a'" 
+E line 1 column 42 near "LIMIT 1" 
+E line 1 column 42 near "ORDER BY a" 
+E line 1 column 42 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 38 near "z" 
+A SHOW TABLE `a` REGIONS
+E line 1 column 25 near "LIKE 'a'" 
+A SHOW TABLE `a` REGIONS WHERE `a`=1
+E line 1 column 25 near "LIKE 'a' WHERE b" 
+E line 1 column 25 near "LIKE 'a' LIMIT 1" 
+E line 1 column 25 near "FROM z" 
+E line 1 column 23 near "IN z LIKE 'a'" 
+E line 1 column 26 near "LIMIT 1" 
+E line 1 column 26 near "ORDER BY a" 
+E line 1 column 26 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 22 near "z" 
+A SHOW TABLE `a` INDEX `b` REGIONS
+E line 1 column 33 near "LIKE 'a'" 
+A SHOW TABLE `a` INDEX `b` REGIONS WHERE `a`=1
+E line 1 column 33 near "LIKE 'a' WHERE b" 
+E line 1 column 33 near "LIKE 'a' LIMIT 1" 
+E line 1 column 33 near "FROM z" 
+E line 1 column 31 near "IN z LIKE 'a'" 
+E line 1 column 34 near "LIMIT 1" 
+E line 1 column 34 near "ORDER BY a" 
+E line 1 column 34 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 30 near "z" 
+A SHOW TABLE `a` PARTITION(`p`) REGIONS
+E line 1 column 39 near "LIKE 'a'" 
+A SHOW TABLE `a` PARTITION(`p`) REGIONS WHERE `a`=1
+E line 1 column 39 near "LIKE 'a' WHERE b" 
+E line 1 column 39 near "LIKE 'a' LIMIT 1" 
+E line 1 column 39 near "FROM z" 
+E line 1 column 37 near "IN z LIKE 'a'" 
+E line 1 column 40 near "LIMIT 1" 
+E line 1 column 40 near "ORDER BY a" 
+E line 1 column 40 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 36 near "z" 
+A SHOW TABLE `a` DISTRIBUTIONS
+E line 1 column 31 near "LIKE 'a'" 
+A SHOW TABLE `a` DISTRIBUTIONS WHERE `a`=1
+E line 1 column 31 near "LIKE 'a' WHERE b" 
+E line 1 column 31 near "LIKE 'a' LIMIT 1" 
+E line 1 column 31 near "FROM z" 
+E line 1 column 29 near "IN z LIKE 'a'" 
+E line 1 column 32 near "LIMIT 1" 
+E line 1 column 32 near "ORDER BY a" 
+E line 1 column 32 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 28 near "z" 
+A SHOW TABLE `a` PARTITION(`p`) DISTRIBUTIONS
+E line 1 column 45 near "LIKE 'a'" 
+A SHOW TABLE `a` PARTITION(`p`) DISTRIBUTIONS WHERE `a`=1
+E line 1 column 45 near "LIKE 'a' WHERE b" 
+E line 1 column 45 near "LIKE 'a' LIMIT 1" 
+E line 1 column 45 near "FROM z" 
+E line 1 column 43 near "IN z LIKE 'a'" 
+E line 1 column 46 near "LIMIT 1" 
+E line 1 column 46 near "ORDER BY a" 
+E line 1 column 46 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 42 near "z" 
+A SHOW TABLE `a` NEXT_ROW_ID
+E line 1 column 29 near "LIKE 'a'" 
+E line 1 column 30 near "WHERE a = 1" 
+E line 1 column 29 near "LIKE 'a' WHERE b" 
+E line 1 column 29 near "LIKE 'a' LIMIT 1" 
+E line 1 column 29 near "FROM z" 
+E line 1 column 27 near "IN z LIKE 'a'" 
+E line 1 column 30 near "LIMIT 1" 
+E line 1 column 30 near "ORDER BY a" 
+E line 1 column 30 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 26 near "z" 
+A SHOW DISTRIBUTION JOBS
+A SHOW DISTRIBUTION JOBS LIKE _UTF8MB4'a'
+A SHOW DISTRIBUTION JOBS WHERE `a`=1
+E line 1 column 37 near "WHERE b" 
+E line 1 column 37 near "LIMIT 1" 
+E line 1 column 27 near "FROM z" 
+E line 1 column 25 near "IN z LIKE 'a'" 
+E line 1 column 28 near "LIMIT 1" 
+E line 1 column 28 near "ORDER BY a" 
+E line 1 column 28 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 24 near "z" 
+A SHOW DISTRIBUTION JOB 1
+E line 1 column 28 near "LIKE 'a'" 
+E line 1 column 29 near "WHERE a = 1" 
+E line 1 column 28 near "LIKE 'a' WHERE b" 
+E line 1 column 28 near "LIKE 'a' LIMIT 1" 
+E line 1 column 28 near "FROM z" 
+E line 1 column 26 near "IN z LIKE 'a'" 
+E line 1 column 29 near "LIMIT 1" 
+E line 1 column 29 near "ORDER BY a" 
+E line 1 column 29 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 25 near "z" 
+A SHOW GRANTS
+E line 1 column 16 near "LIKE 'a'" 
+E line 1 column 17 near "WHERE a = 1" 
+E line 1 column 16 near "LIKE 'a' WHERE b" 
+E line 1 column 16 near "LIKE 'a' LIMIT 1" 
+E line 1 column 16 near "FROM z" 
+E line 1 column 14 near "IN z LIKE 'a'" 
+E line 1 column 17 near "LIMIT 1" 
+E line 1 column 17 near "ORDER BY a" 
+E line 1 column 17 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 13 near "z" 
+A SHOW GRANTS FOR `a`@`%`
+E line 1 column 22 near "LIKE 'a'" 
+E line 1 column 23 near "WHERE a = 1" 
+E line 1 column 22 near "LIKE 'a' WHERE b" 
+E line 1 column 22 near "LIKE 'a' LIMIT 1" 
+E line 1 column 22 near "FROM z" 
+E line 1 column 20 near "IN z LIKE 'a'" 
+E line 1 column 23 near "LIMIT 1" 
+E line 1 column 23 near "ORDER BY a" 
+E line 1 column 23 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 19 near "z" 
+A SHOW MASTER STATUS
+E line 1 column 23 near "LIKE 'a'" 
+E line 1 column 24 near "WHERE a = 1" 
+E line 1 column 23 near "LIKE 'a' WHERE b" 
+E line 1 column 23 near "LIKE 'a' LIMIT 1" 
+E line 1 column 23 near "FROM z" 
+E line 1 column 21 near "IN z LIKE 'a'" 
+E line 1 column 24 near "LIMIT 1" 
+E line 1 column 24 near "ORDER BY a" 
+E line 1 column 24 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 20 near "z" 
+A SHOW BINARY LOG STATUS
+E line 1 column 27 near "LIKE 'a'" 
+E line 1 column 28 near "WHERE a = 1" 
+E line 1 column 27 near "LIKE 'a' WHERE b" 
+E line 1 column 27 near "LIKE 'a' LIMIT 1" 
+E line 1 column 27 near "FROM z" 
+E line 1 column 25 near "IN z LIKE 'a'" 
+E line 1 column 28 near "LIMIT 1" 
+E line 1 column 28 near "ORDER BY a" 
+E line 1 column 28 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 24 near "z" 
+A SHOW REPLICA STATUS
+E line 1 column 24 near "LIKE 'a'" 
+E line 1 column 25 near "WHERE a = 1" 
+E line 1 column 24 near "LIKE 'a' WHERE b" 
+E line 1 column 24 near "LIKE 'a' LIMIT 1" 
+E line 1 column 24 near "FROM z" 
+E line 1 column 22 near "IN z LIKE 'a'" 
+E line 1 column 25 near "LIMIT 1" 
+E line 1 column 25 near "ORDER BY a" 
+E line 1 column 25 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 21 near "z" 
+A SHOW PROCESSLIST
+E line 1 column 21 near "LIKE 'a'" 
+E line 1 column 22 near "WHERE a = 1" 
+E line 1 column 21 near "LIKE 'a' WHERE b" 
+E line 1 column 21 near "LIKE 'a' LIMIT 1" 
+E line 1 column 21 near "FROM z" 
+E line 1 column 19 near "IN z LIKE 'a'" 
+E line 1 column 22 near "LIMIT 1" 
+E line 1 column 22 near "ORDER BY a" 
+E line 1 column 22 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 18 near "z" 
+A SHOW FULL PROCESSLIST
+E line 1 column 26 near "LIKE 'a'" 
+E line 1 column 27 near "WHERE a = 1" 
+E line 1 column 26 near "LIKE 'a' WHERE b" 
+E line 1 column 26 near "LIKE 'a' LIMIT 1" 
+E line 1 column 26 near "FROM z" 
+E line 1 column 24 near "IN z LIKE 'a'" 
+E line 1 column 27 near "LIMIT 1" 
+E line 1 column 27 near "ORDER BY a" 
+E line 1 column 27 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 23 near "z" 
+A SHOW PROFILES
+E line 1 column 18 near "LIKE 'a'" 
+E line 1 column 19 near "WHERE a = 1" 
+E line 1 column 18 near "LIKE 'a' WHERE b" 
+E line 1 column 18 near "LIKE 'a' LIMIT 1" 
+E line 1 column 18 near "FROM z" 
+E line 1 column 16 near "IN z LIKE 'a'" 
+E line 1 column 19 near "LIMIT 1" 
+E line 1 column 19 near "ORDER BY a" 
+E line 1 column 19 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 15 near "z" 
+A SHOW PROFILE
+E line 1 column 17 near "LIKE 'a'" 
+E line 1 column 18 near "WHERE a = 1" 
+E line 1 column 17 near "LIKE 'a' WHERE b" 
+E line 1 column 17 near "LIKE 'a' LIMIT 1" 
+E line 1 column 17 near "FROM z" 
+E line 1 column 15 near "IN z LIKE 'a'" 
+A SHOW PROFILE LIMIT 1
+E line 1 column 18 near "ORDER BY a" 
+E line 1 column 18 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 14 near "z" 
+A SHOW PROFILE CPU
+E line 1 column 21 near "LIKE 'a'" 
+E line 1 column 22 near "WHERE a = 1" 
+E line 1 column 21 near "LIKE 'a' WHERE b" 
+E line 1 column 21 near "LIKE 'a' LIMIT 1" 
+E line 1 column 21 near "FROM z" 
+E line 1 column 19 near "IN z LIKE 'a'" 
+A SHOW PROFILE CPU LIMIT 1
+E line 1 column 22 near "ORDER BY a" 
+E line 1 column 22 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 18 near "z" 
+A SHOW PROFILE CPU FOR QUERY 1
+E line 1 column 33 near "LIKE 'a'" 
+E line 1 column 34 near "WHERE a = 1" 
+E line 1 column 33 near "LIKE 'a' WHERE b" 
+E line 1 column 33 near "LIKE 'a' LIMIT 1" 
+E line 1 column 33 near "FROM z" 
+E line 1 column 31 near "IN z LIKE 'a'" 
+A SHOW PROFILE CPU FOR QUERY 1 LIMIT 1
+E line 1 column 34 near "ORDER BY a" 
+E line 1 column 34 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 30 near "z" 
+A SHOW PRIVILEGES
+E line 1 column 20 near "LIKE 'a'" 
+E line 1 column 21 near "WHERE a = 1" 
+E line 1 column 20 near "LIKE 'a' WHERE b" 
+E line 1 column 20 near "LIKE 'a' LIMIT 1" 
+E line 1 column 20 near "FROM z" 
+E line 1 column 18 near "IN z LIKE 'a'" 
+E line 1 column 21 near "LIMIT 1" 
+E line 1 column 21 near "ORDER BY a" 
+E line 1 column 21 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 17 near "z" 
+A SHOW BUILTINS
+E line 1 column 18 near "LIKE 'a'" 
+E line 1 column 19 near "WHERE a = 1" 
+E line 1 column 18 near "LIKE 'a' WHERE b" 
+E line 1 column 18 near "LIKE 'a' LIMIT 1" 
+E line 1 column 18 near "FROM z" 
+E line 1 column 16 near "IN z LIKE 'a'" 
+E line 1 column 19 near "LIMIT 1" 
+E line 1 column 19 near "ORDER BY a" 
+E line 1 column 19 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 15 near "z" 
+A SHOW CHARSET
+A SHOW CHARSET LIKE _UTF8MB4'a'
+A SHOW CHARSET WHERE `a`=1
+E line 1 column 27 near "WHERE b" 
+E line 1 column 27 near "LIMIT 1" 
+E line 1 column 17 near "FROM z" 
+E line 1 column 15 near "IN z LIKE 'a'" 
+E line 1 column 18 near "LIMIT 1" 
+E line 1 column 18 near "ORDER BY a" 
+E line 1 column 18 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 14 near "z" 
+A SHOW CHARSET
+A SHOW CHARSET LIKE _UTF8MB4'a'
+A SHOW CHARSET WHERE `a`=1
+E line 1 column 33 near "WHERE b" 
+E line 1 column 33 near "LIMIT 1" 
+E line 1 column 23 near "FROM z" 
+E line 1 column 21 near "IN z LIKE 'a'" 
+E line 1 column 24 near "LIMIT 1" 
+E line 1 column 24 near "ORDER BY a" 
+E line 1 column 24 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 20 near "z" 
+A SHOW CHARSET
+A SHOW CHARSET LIKE _UTF8MB4'a'
+A SHOW CHARSET WHERE `a`=1
+E line 1 column 28 near "WHERE b" 
+E line 1 column 28 near "LIMIT 1" 
+E line 1 column 18 near "FROM z" 
+E line 1 column 16 near "IN z LIKE 'a'" 
+E line 1 column 19 near "LIMIT 1" 
+E line 1 column 19 near "ORDER BY a" 
+E line 1 column 19 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 15 near "z" 
+A SHOW INDEX IN `a`
+A SHOW INDEX IN `a` LIKE _UTF8MB4'a'
+A SHOW INDEX IN `a` WHERE `a`=1
+E line 1 column 32 near "WHERE b" 
+E line 1 column 32 near "LIMIT 1" 
+A SHOW INDEX IN `z`.`a`
+A SHOW INDEX IN `z`.`a` LIKE _UTF8MB4'a'
+E line 1 column 23 near "LIMIT 1" 
+E line 1 column 23 near "ORDER BY a" 
+E line 1 column 23 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 19 near "z" 
+A SHOW INDEX IN `a`
+A SHOW INDEX IN `a` LIKE _UTF8MB4'a'
+A SHOW INDEX IN `a` WHERE `a`=1
+E line 1 column 31 near "WHERE b" 
+E line 1 column 31 near "LIMIT 1" 
+A SHOW INDEX IN `z`.`a`
+A SHOW INDEX IN `z`.`a` LIKE _UTF8MB4'a'
+E line 1 column 22 near "LIMIT 1" 
+E line 1 column 22 near "ORDER BY a" 
+E line 1 column 22 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 18 near "z" 
+A SHOW INDEX IN `b`.`a`
+A SHOW INDEX IN `b`.`a` LIKE _UTF8MB4'a'
+A SHOW INDEX IN `b`.`a` WHERE `a`=1
+E line 1 column 39 near "WHERE b" 
+E line 1 column 39 near "LIMIT 1" 
+E line 1 column 29 near "FROM z" 
+E line 1 column 27 near "IN z LIKE 'a'" 
+E line 1 column 30 near "LIMIT 1" 
+E line 1 column 30 near "ORDER BY a" 
+E line 1 column 30 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 26 near "z" 
+E line 1 column 28 near "WHERE b" 
+E line 1 column 28 near "LIMIT 1" 
+E line 1 column 18 near "FROM z" 
+E line 1 column 16 near "IN z LIKE 'a'" 
+E line 1 column 19 near "LIMIT 1" 
+E line 1 column 19 near "ORDER BY a" 
+E line 1 column 19 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 15 near "z" 
+A SHOW BACKUP LOGS STATUS
+E line 1 column 28 near "LIKE 'a'" 
+E line 1 column 29 near "WHERE a = 1" 
+E line 1 column 28 near "LIKE 'a' WHERE b" 
+E line 1 column 28 near "LIKE 'a' LIMIT 1" 
+E line 1 column 28 near "FROM z" 
+E line 1 column 26 near "IN z LIKE 'a'" 
+E line 1 column 29 near "LIMIT 1" 
+E line 1 column 29 near "ORDER BY a" 
+E line 1 column 29 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 25 near "z" 
+A SHOW BACKUP LOGS METADATA FROM 'a'
+E line 1 column 39 near "LIKE 'a'" 
+E line 1 column 40 near "WHERE a = 1" 
+E line 1 column 39 near "LIKE 'a' WHERE b" 
+E line 1 column 39 near "LIKE 'a' LIMIT 1" 
+E line 1 column 39 near "FROM z" 
+E line 1 column 37 near "IN z LIKE 'a'" 
+E line 1 column 40 near "LIMIT 1" 
+E line 1 column 40 near "ORDER BY a" 
+E line 1 column 40 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 36 near "z" 
+A SHOW BACKUP METADATA FROM 'a'
+E line 1 column 34 near "LIKE 'a'" 
+E line 1 column 35 near "WHERE a = 1" 
+E line 1 column 34 near "LIKE 'a' WHERE b" 
+E line 1 column 34 near "LIKE 'a' LIMIT 1" 
+E line 1 column 34 near "FROM z" 
+E line 1 column 32 near "IN z LIKE 'a'" 
+E line 1 column 35 near "LIMIT 1" 
+E line 1 column 35 near "ORDER BY a" 
+E line 1 column 35 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 31 near "z" 
+A SHOW BR JOB 1
+E line 1 column 18 near "LIKE 'a'" 
+E line 1 column 19 near "WHERE a = 1" 
+E line 1 column 18 near "LIKE 'a' WHERE b" 
+E line 1 column 18 near "LIKE 'a' LIMIT 1" 
+E line 1 column 18 near "FROM z" 
+E line 1 column 16 near "IN z LIKE 'a'" 
+E line 1 column 19 near "LIMIT 1" 
+E line 1 column 19 near "ORDER BY a" 
+E line 1 column 19 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 15 near "z" 
+A SHOW BR JOB QUERY 1
+E line 1 column 24 near "LIKE 'a'" 
+E line 1 column 25 near "WHERE a = 1" 
+E line 1 column 24 near "LIKE 'a' WHERE b" 
+E line 1 column 24 near "LIKE 'a' LIMIT 1" 
+E line 1 column 24 near "FROM z" 
+E line 1 column 22 near "IN z LIKE 'a'" 
+E line 1 column 25 near "LIMIT 1" 
+E line 1 column 25 near "ORDER BY a" 
+E line 1 column 25 near "ORDER BY a LIMIT 2, 1" 
+E line 1 column 21 near "z" 
+E line 1 column 14 near "telemetry" 
+E line 1 column 14 near "telemetry LIKE 'a'" 
+E line 1 column 14 near "telemetry WHERE a = 1" 
+E line 1 column 14 near "telemetry LIKE 'a' WHERE b" 
+E line 1 column 14 near "telemetry LIKE 'a' LIMIT 1" 
+E line 1 column 14 near "telemetry FROM z" 
+E line 1 column 14 near "telemetry IN z LIKE 'a'" 
+E line 1 column 14 near "telemetry LIMIT 1" 
+E line 1 column 14 near "telemetry ORDER BY a" 
+E line 1 column 14 near "telemetry ORDER BY a LIMIT 2, 1" 
+E line 1 column 14 near "telemetry z" 
+E line 1 column 25 near "partition (x1)" 
+E line 1 column 24 near "(x1)" 
+A DROP STATS `a` PARTITION `x1` ## [parser:1681]'DROP STATS ... PARTITION ...' is deprecated and will be removed in a future release.
+A DROP STATS `a` PARTITION `x1`,`x2` ## [parser:1681]'DROP STATS ... PARTITION ...' is deprecated and will be removed in a future release.
+A DROP STATS `a`, `b`
+A DROP STATS `a` GLOBAL ## [parser:1287]'DROP STATS ... GLOBAL' is deprecated and will be removed in a future release. Please use DROP STATS ... instead
+E line 1 column 22 near "global" 
+E line 1 column 26 near "(a)" 
+A DROP STATS `*`.`x` GLOBAL ## [parser:1287]'DROP STATS ... GLOBAL' is deprecated and will be removed in a future release. Please use DROP STATS ... instead
+E line 1 column 22 near "" 
+E line 1 column 25 near "partition" 
+A DROP STATS `*`.`x`
+A ADMIN SHOW `ddl`.`t` NEXT_ROW_ID
+E [parser:1149]You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use
+A REPLACE INTO `t` VALUES (1)
+E line 1 column 16 near "_utf8 read" 
+E line 1 column 18 near "_utf8 read" 
+A CREATE TABLE `a` (`id` INT PRIMARY KEY) PAGE_CHECKSUM = 1 ENGINE = InnoDB ## line 1 column 52 near ", ENGINE=InnoDB"The PAGE_CHECKSUM option is parsed but ignored by all storage engines. 
+A CREATE TABLE `a` (`id` INT PRIMARY KEY) ENCRYPTION = 'Y' STATS_AUTO_RECALC = 1 STATS_SAMPLE_PAGES = DEFAULT ## line 1 column 68 near "STATS_AUTO_RECALC=1 STATS_SAMPLE_PAGES=DEFAULT"The ENCRYPTION clause is parsed but ignored by all storage engines.  ## line 1 column 68 near "STATS_AUTO_RECALC=1 STATS_SAMPLE_PAGES=DEFAULT"The ENCRYPTION option is parsed but ignored by all storage engines.  ## line 1 column 89 near "STATS_SAMPLE_PAGES=DEFAULT"The STATS_AUTO_RECALC is parsed but ignored by all storage engines.  ## line 1 column 97 near ""The STATS_SAMPLE_PAGES is parsed but ignored by all storage engines. 
+A CREATE TABLE `a` (`id` INT PRIMARY KEY) SECONDARY_ENGINE = NULL STORAGE DISK UNION = (`t1`,`t2`) SEQUENCE = 1 IETF_QUOTES = YES TRANSACTIONAL = 1 ## line 1 column 65 near "STORAGE DISK UNION=(t1,t2) SEQUENCE=1 IETF_QUOTES=YES TRANSACTIONAL=1"The SECONDARY_ENGINE clause is parsed but ignored by all storage engines.  ## line 1 column 76 near "UNION=(t1,t2) SEQUENCE=1 IETF_QUOTES=YES TRANSACTIONAL=1"The STORAGE clause is parsed but ignored by all storage engines.  ## line 1 column 93 near "SEQUENCE=1 IETF_QUOTES=YES TRANSACTIONAL=1"The UNION option is parsed but ignored by all storage engines.  ## line 1 column 107 near "IETF_QUOTES=YES TRANSACTIONAL=1"The SEQUENCE option is parsed but ignored by all storage engines. Use CREATE SEQUENCE instead.  ## line 1 column 125 near "TRANSACTIONAL=1"The IETF_QUOTES option is parsed but ignored by all storage engines.  ## line 1 column 127 near ""The TRANSACTIONAL option is parsed but ignored by all storage engines. 
+A CREATE TABLE `c` (`a` INT,CONSTRAINT FOREIGN KEY (`a`) REFERENCES `p`(`a`) MATCH FULL ON DELETE SET DEFAULT) ## line 1 column 68 near "ON DELETE SET DEFAULT)"The MATCH clause is parsed but ignored by all storage engines.  ## line 1 column 88 near ")"The SET DEFAULT clause is parsed but ignored by all storage engines. 
+A CREATE TABLE `d` (`a` INT,FULLTEXT `i`(`a`) WITH PARSER NGRAM)
+A CREATE INDEX `i` ON `t` (`a`) WITH PARSER `p`
+A CREATE FULLTEXT INDEX `i` ON `t` (`a`) WITH PARSER NGRAM
+A CREATE TABLE `t` (`a` INT,CONSTRAINT FOREIGN KEY (`a`) REFERENCES `x` ON DELETE SET DEFAULT) ## line 1 column 72 near ")"The SET DEFAULT clause is parsed but ignored by all storage engines. 
+E line 1 column 51 near "'in''ner' JOIN t ON 1)) 'ou''ter' JOIN u ON 1)" 
+E line 1 column 28 near "'x'" 
+E line 1 column 31 near "'x'" 
+E line 1 column 19 near "'x'" 
+E [parser:1149]You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use
+A ALTER TABLE `t` ADD PARTITION NO_WRITE_TO_BINLOG ## line 1 column 46 near ""The NO_WRITE_TO_BINLOG option is parsed but ignored for now. 
+A ALTER TABLE `t` COALESCE PARTITION NO_WRITE_TO_BINLOG 1 ## line 1 column 40 near ""The NO_WRITE_TO_BINLOG option is parsed but ignored for now. 
+A ALTER TABLE `t` LAST PARTITION LESS THAN (10) NO_WRITE_TO_BINLOG ## line 1 column 49 near ""The NO_WRITE_TO_BINLOG option is parsed but ignored for now. 
+A ALTER TABLE `t` CHECK PARTITION ALL ## line 1 column 33 near ""The CHECK PARTITIONING clause is parsed but not implement yet. 
+A ALTER TABLE `t` IMPORT TABLESPACE ## line 1 column 31 near ""The IMPORT TABLESPACE clause is parsed but ignored by all storage engines. 
+A ALTER TABLE `t` DISCARD PARTITION ALL TABLESPACE ## line 1 column 46 near ""The DISCARD PARTITION TABLESPACE clause is parsed but ignored by all storage engines. 
+A ALTER TABLE `t` SECONDARY_LOAD ## line 1 column 28 near ""The SECONDARY_LOAD clause is parsed but not implement yet. 
+A ALTER TABLE `t` SECONDARY_UNLOAD ## line 1 column 30 near ""The SECONDARY_UNLOAD VALIDATION clause is parsed but not implement yet. 
+A CREATE TABLE `a` (`id` INT PRIMARY KEY) AUTOEXTEND_SIZE = 4M ## line 1 column 54 near ""The AUTOEXTEND_SIZE option is parsed but ignored by all storage engines. 
+A CREATE TABLE `a` (`id` INT PRIMARY KEY) ENCRYPTION = 'Y' STATS_AUTO_RECALC = 1 STATS_SAMPLE_PAGES = DEFAULT ## line 1 column 69 near "STATS_AUTO_RECALC=1 STATS_SAMPLE_PAGES=DEFAULT"The ENCRYPTION clause is parsed but ignored by all storage engines.  ## line 1 column 69 near "STATS_AUTO_RECALC=1 STATS_SAMPLE_PAGES=DEFAULT"The ENCRYPTION option is parsed but ignored by all storage engines.  ## line 1 column 90 near "STATS_SAMPLE_PAGES=DEFAULT"The STATS_AUTO_RECALC is parsed but ignored by all storage engines.  ## line 1 column 98 near ""The STATS_SAMPLE_PAGES is parsed but ignored by all storage engines. 
+A CREATE TABLE `t` (`a` INT,CONSTRAINT FOREIGN KEY (`a`) REFERENCES `x` MATCH FULL) ## line 1 column 61 near ")"The MATCH clause is parsed but ignored by all storage engines. 
+A CREATE TABLE `t` (`a` GEOMETRY,`b` POINT,`c` LINESTRING,`d` POLYGON,`e` MULTIPOINT,`f` MULTILINESTRING,`g` MULTIPOLYGON,`h` GEOMCOLLECTION,`i` GEOMCOLLECTION)
+A ALTER TABLE `t` ADD COLUMN `p` POINT, MODIFY COLUMN `l` LINESTRING, CHANGE COLUMN `a` `b` GEOMCOLLECTION
+E line 1 column 24 near "(10))" 
+E line 1 column 32 near "unsigned)" 
+E line 1 column 30 near "binary)" 
+E line 1 column 33 near "character set utf8mb4)" 
+E line 1 column 31 near "charset binary)" 
+A CREATE TABLE `t` (`p` POINT SRID 4326)
+A CREATE TABLE `t` (`p` POINT SRID 4326 NOT NULL,`q` POINT NOT NULL SRID 0)
+A CREATE TABLE `t` (`p` POINT DEFAULT NULL SRID 0 COMMENT 'c' SRID 4326)
+A CREATE TABLE `t` (`p` POINT GENERATED ALWAYS AS(POINT(1, 2)) STORED SRID 0)
+A ALTER TABLE `t` ADD COLUMN `p` POINT SRID 4326, MODIFY COLUMN `q` GEOMETRY SRID 0, CHANGE COLUMN `r` `s` POLYGON SRID 4326
+A CREATE TABLE `t` (`a` INT SRID 4326)
+A CREATE TABLE `t` (`p` POINT NOT NULL SRID 4326)
+A CREATE TABLE `t` (`p` POINT SRID 4326)
+A CREATE TABLE `t` (`p` POINT SRID 4294967295)
+A CREATE TABLE `t` (`p` POINT SRID 4326,`q` POINT SRID 4326)
+A CREATE TABLE `t` (`p` POINT SRID 4326,`q` POINT SRID 4326)
+A CREATE TABLE `t` (`p` POINT SRID 4326,`q` POINT SRID 4294967295)
+A CREATE TABLE `t` (`p` POINT SRID 0,`q` POINT SRID 0)
+E line 1 column 29 near ")" 
+E line 1 column 35 near "4326.0)" 
+E line 1 column 36 near "4.326e3)" 
+E line 1 column 49 near "18446744073709551616)" 
+E line 1 column 45 near "b'1000011100110')" 
+E line 1 column 44 near "0b1000011100110)" 
+E line 1 column 30 near "-1)" 
+E line 1 column 30 near "+4326)" 
+E line 1 column 35 near "'4326')" 
+E line 1 column 30 near "(4326))" 
+E line 1 column 32 near "+ 4326)" 
+E line 1 column 30 near "(0 + 4326))" 
+E line 1 column 33 near "cast(4326 as unsigned))" 
+E line 1 column 31 near "@v)" 
+A CREATE TABLE `geometry` (`geometry` GEOMETRY,`point` POINT,`linestring` LINESTRING,`polygon` POLYGON,`multipoint` MULTIPOINT,`multilinestring` MULTILINESTRING,`multipolygon` MULTIPOLYGON,`geometrycollection` GEOMCOLLECTION,`geomcollection` GEOMCOLLECTION,`srid` INT SRID 0)
+A SELECT `geometry`,`srid`,`geomcollection` AS `geometrycollection` FROM `srid` AS `linestring`
+A SELECT POINT(1, 2),LINESTRING(POINT(0, 0), POINT(1, 1)),POLYGON(LINESTRING(POINT(0, 0), POINT(1, 0), POINT(0, 1), POINT(0, 0)))
+A SELECT MULTIPOINT(`p`),MULTILINESTRING(`l`),MULTIPOLYGON(`y`),GEOMETRYCOLLECTION(`p`, `l`),GEOMCOLLECTION(`p`, `l`)
+E line 1 column 16 near "(p)" 
+E line 1 column 12 near "(p)" 
+A CREATE TABLE `t` (`g` POINT NOT NULL SRID 4326,SPATIAL `sk`(`g`))
+A CREATE TABLE `t` (`g` GEOMETRY NOT NULL,SPATIAL(`g`),SPATIAL(`g`) COMMENT 'c' INVISIBLE)
+A ALTER TABLE `t` ADD SPATIAL `ai`(`g`), ADD SPATIAL(`g`)
+A CREATE SPATIAL INDEX `si` ON `t` (`g`)
+E line 1 column 40 near "spatial)" 
+A SELECT CAST(`g` AS POINT),CAST(`g` AS LINESTRING),CONVERT(`g`, POLYGON),CAST(`g` AS MULTIPOINT),CAST(`g` AS MULTILINESTRING),CAST(`g` AS MULTIPOLYGON),CAST(`g` AS GEOMCOLLECTION),CAST(`g` AS GEOMCOLLECTION) FROM `t`
+A SELECT CAST(x'00000000010100000000000000000000000000000000000000' AS POINT)
+A SELECT CAST(`g` AS POINT ARRAY) FROM `t`
+E line 1 column 25 near "geometry) from t" 
+E line 1 column 27 near "srid 4326) from t" 
+E [parser:1690]SRID value is out of range in 'SRID'
+E [parser:1690]SRID value is out of range in 'SRID'
+E [parser:1690]SRID value is out of range in 'SRID'
+E [parser:1690]SRID value is out of range in 'SRID'
+E [parser:1690]SRID value is out of range in 'SRID'
+A ANALYZE TABLE `t` WITH DEFAULT BUCKETS
+A ANALYZE TABLE `t` WITH DEFAULT TOPN
+A ANALYZE TABLE `t` WITH DEFAULT SAMPLES
+A ANALYZE TABLE `t` WITH DEFAULT SAMPLERATE
+A ANALYZE TABLE `t` WITH DEFAULT SAMPLES, 0.1 SAMPLERATE
+A ANALYZE TABLE `t` WITH DEFAULT BUCKETS, DEFAULT TOPN, DEFAULT SAMPLES, DEFAULT SAMPLERATE
+E line 1 column 37 near "cmsketch depth" 
+A ANALYZE TABLE `t` WITH DEFAULT NDVRATE
+E line 1 column 35 near "0X10E6)"hex literal: invalid hexadecimal format 0X10E6 
+E line 1 column 13 near "0X10E6"hex literal: invalid hexadecimal format 0X10E6 
+A SELECT x'10e6'
+A SELECT `0xg`
+A SELECT `0Xg`
+A SELECT `0x`
+A SELECT `0X`
+A SELECT `0X1G`
+A SELECT `0B01`
+A SELECT b'1'
+A SELECT `0b2`
+A SELECT `0b`
+A SELECT `0B`
+A SELECT `0b012`
+A SELECT x'10'
+E line 1 column 11 near "x'1'"hex literal: invalid hexadecimal format, must even numbers, but 1 
+E line 1 column 9 near "X'zz'" 
+A SELECT b'1'
+E line 1 column 9 near "b'2'" 
+E line 1 column 11 near "B'012'" 
+E line 1 column 15 near "0X10"hex literal: invalid hexadecimal format 0X10 
+A SELECT `a`.`0X10` FROM `a`
+E line 1 column 11 near "0X10 a"hex literal: invalid hexadecimal format 0X10 
+E line 1 column 26 near "0XFF)"hex literal: invalid hexadecimal format 0XFF 
+E line 1 column 34 near "0XFF)"hex literal: invalid hexadecimal format 0XFF 
+E line 1 column 11 near "0X10; select 1"hex literal: invalid hexadecimal format 0X10 
+E line 1 column 22 near "0X4142"hex literal: invalid hexadecimal format 0X4142 
+A SELECT x'4142'
+E line 1 column 59 near "0X2c"hex literal: invalid hexadecimal format 0X2c 
+E line 1 column 76 near "0X22"hex literal: invalid hexadecimal format 0X22 
+E line 1 column 58 near "0X0a"hex literal: invalid hexadecimal format 0X0a 
+E line 1 column 61 near "0X0a"hex literal: invalid hexadecimal format 0X0a 
+E line 1 column 35 near "0X10E6 not null)"hex literal: invalid hexadecimal format 0X10E6 
+E line 1 column 42 near "0X1)"hex literal: invalid hexadecimal format 0X1 
+E line 1 column 27 near "0X41))"hex literal: invalid hexadecimal format 0X41 
+E line 1 column 33 near "0X42))"hex literal: invalid hexadecimal format 0X42 
+E line 1 column 26 near "0X41))"hex literal: invalid hexadecimal format 0X41 
+E line 1 column 32 near "0X41"hex literal: invalid hexadecimal format 0X41 
+E line 1 column 61 near "0X41"hex literal: invalid hexadecimal format 0X41 
+A CREATE USER `a`@`%` IDENTIFIED WITH 'mysql_native_password' AS 'A'
+E [ddl:1273]Unknown collation: 'utf8'
+E line 1 column 27 near "0X10) and (0X20) regions 4"hex literal: invalid hexadecimal format 0X10 
+E line 1 column 20 near "0X10 day + 1"hex literal: invalid hexadecimal format 0X10 
+A LOAD DATA INFILE 'a' INTO TABLE `t` FIELDS TERMINATED BY ''
+A LOAD DATA INFILE 'a' INTO TABLE `t` FIELDS TERMINATED BY ''
+A LOAD DATA INFILE 'a' INTO TABLE `t` FIELDS TERMINATED BY ','
+A LOAD DATA INFILE 'a' INTO TABLE `t` LINES TERMINATED BY ''
+A CREATE USER `a`@`%` IDENTIFIED WITH 'mysql_native_password' AS ''
+A CREATE USER `a`@`%` IDENTIFIED WITH 'mysql_native_password' AS ''
+A CREATE USER `a`@`%` IDENTIFIED WITH 'mysql_native_password' AS 'Aé'
+A CREATE TABLE `t` (`p` POINT SRID 0)
+E line 1 column 33 near "x'1')"hex literal: invalid hexadecimal format, must even numbers, but 1 
+A CREATE TABLE `t` (`p` POINT SRID 1)
+A UPDATE `t` SET `a`.`b`=1
+A UPDATE `t` SET `a`.`b`=1
+A UPDATE `t` SET `b`=1
+A SELECT `a`.`b` FROM `t`
+A SELECT DEFAULT(`a`.`b`) FROM `t`
+A INSERT INTO `t` (`a`.`b`) VALUES (1)
+A INSERT INTO `t` SET `a`.`b`=1
+A CREATE TABLE `t` (`a`.`b` INT)
+A SELECT `a`.`b`+1 FROM `t` GROUP BY `a`.`b`
+A LOAD DATA INFILE 'a' INTO TABLE `t` (`a`.`b`)
+A CREATE INDEX `i` ON `t` (`a`.`b`)
+A ALTER TABLE `t` DROP COLUMN `a`.`b`
+A ALTER TABLE `t` ADD COLUMN `c` INT AFTER `a`.`b`
+E line 1 column 21 near "using (a.``.b)" 
+A SELECT * FROM `t` JOIN `s` USING (`a`.`b`)
+A INSERT INTO `t` VALUES (1) ON DUPLICATE KEY UPDATE `a`.`b`=1
+A GRANT SELECT (`a`.`b`) ON `t` TO `u`@`%`
+E line 1 column 49 near "@@x" 
+A CREATE SESSION BINDING FROM HISTORY USING PLAN DIGEST @`x`
+E line 1 column 49 near "@@x, @y" 
+E line 1 column 56 near "@@global.x" 
+A CREATE SESSION BINDING FROM HISTORY USING PLAN DIGEST @`x`
+A CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST 'a', @`x`
+E line 1 column 31 near "@@x" 
+A DROP SESSION BINDING FOR SQL DIGEST @`x`
+E line 1 column 38 near "@@x" 
+E line 1 column 37 near "@x" 
+A CREATE SESSION BINDING FROM HISTORY USING PLAN DIGEST @``
+E line 1 column 9 near "full outer join . a" 
+E line 1 column 9 near "" 
+E line 1 column 15 near "outer" 
+E line 1 column 9 near "full outer join" 
+E line 1 column 9 near "full outer join ()" 
+E line 1 column 17 near "outer join" 
+E line 1 column 15 near "@@x" 
+E line 1 column 19 near "@@x" 
+E line 1 column 23 near "@@y" 
+E line 1 column 18 near "@@x" 
+A PREPARE `p` FROM @`x`
+E line 1 column 12 near "@@x" 
+E line 1 column 8 near "@@x" 
+E line 1 column 20 near "@@x = 'a'" 
+E line 1 column 16 near "@@x" 
+A CREATE USER `a`@`x`
+E line 1 column 16 near "@@x identified by 'x'" 
+E line 1 column 25 near "@@x" 
+E line 1 column 27 near "@@x" 
+A CALL `p`(@@`x`)
+E line 1 column 19 near "@@y" 
+E line 1 column 38 near "@@x)" 
+A LOAD DATA INFILE 'a' INTO TABLE `t` (@`x`)
+E line 1 column 18 near "@@x) from 'a'" 
+E line 1 column 7 near "@x" 
+A SET @@SESSION.`x`=1
+E line 1 column 5 near "fetch c into @@x" 
+A SPLIT TABLE `t` BETWEEN (@@`x`) AND (2) REGIONS 3
+E line 1 column 5 near "limit @@x" 
+E line 1 column 18 near "@@x" 
+E line 1 column 30 near "@@x" 
+E line 1 column 21 near "@x using select 1" 
+E line 1 column 36 near "@@x" 
+A QUERY WATCH ADD SQL DIGEST @@`x`
+A QUERY WATCH ADD SQL DIGEST @`x`
+A QUERY WATCH ADD SQL DIGEST _UTF8MB4'a'
+A QUERY WATCH ADD SQL TEXT EXACT TO @@`x`
+E line 1 column 20 near "@@x" 
+E line 1 column 14 near "@@x" 
+E line 1 column 16 near "@@x to b@@y" 
+E line 1 column 15 near "@@x account lock" 
+E line 1 column 14 near "@@x" 
+E line 1 column 13 near "@@x" 

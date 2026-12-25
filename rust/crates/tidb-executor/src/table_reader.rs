@@ -76,7 +76,7 @@ fn resource_group_allows_paging_size_bytes(ctx: &crate::StmtContext, resource_gr
     }
     if let Some(has_limited_burst) = ctx
         .resource_group_runtime_state()
-        .and_then(|state| state(resource_group_name))
+        .and_then(|state| state.has_limited_burst(resource_group_name))
     {
         return has_limited_burst;
     }
@@ -105,11 +105,18 @@ mod paging_size_bytes_tests {
     fn a_dist_sql_context_captures_the_gated_paging_byte_budget() {
         let previous = tidb_vardef::PAGING_SIZE_BYTES.swap(4_194_304, SeqCst);
         let previous_rc = tidb_vardef::ENABLE_RESOURCE_CONTROL.swap(true, SeqCst);
-        let controller: super::ResourceGroupRuntimeState = Arc::new(|name: &str| match name {
-            "rg1" => Some(true),
-            "rg2" => Some(false),
-            _ => None,
-        });
+        struct Controller;
+        impl tidb_distsql::select_result_stats::ResourceGroupController for Controller {
+            fn has_limited_burst(&self, name: &str) -> Option<bool> {
+                match name {
+                    "rg1" => Some(true),
+                    "rg2" => Some(false),
+                    _ => None,
+                }
+            }
+            fn report_consumption(&self, _: &str, _: &tidb_proto::resource_manager::Consumption) {}
+        }
+        let controller: super::ResourceGroupRuntimeState = Arc::new(Controller);
         let ctx = |allows: bool| {
             crate::StmtContext::for_query_with_session(
                 tidb_variable::mem_quota::StatementMemory::default(),
@@ -257,6 +264,8 @@ pub struct TableReaderExecutor {
     desc: bool,
     /// Go `batchCop`.
     batch_cop: bool,
+    /// Go `isFTS`.
+    is_fts: bool,
     /// Go `startTS`.
     start_ts: u64,
     /// Go `SetFromInfoSchema`'s schema version.
@@ -386,6 +395,7 @@ impl TableReaderExecutor {
             keep_order: false,
             desc: false,
             batch_cop: false,
+            is_fts: false,
             start_ts: e.start_ts,
             schema_version: 0,
             columns: e.columns,
@@ -620,6 +630,7 @@ impl TableReaderExecutor {
             keep_order: ts.keep_order,
             desc: ts.desc,
             batch_cop,
+            is_fts: ts.has_full_text_index_push_down(),
             start_ts: store.start_ts(),
             schema_version: is.metadata_version() as i64,
             columns: plan_memo.columns(&ts.columns),
@@ -770,6 +781,7 @@ impl TableReaderExecutor {
                 Ok(tidb_expression_aggregation::ByItems {
                     expr: tidb_expr::expression::Expression::Column(column),
                     desc: item.desc,
+                    nulls_high: item.nulls_high,
                 })
             })
             .collect()
@@ -825,6 +837,7 @@ impl TableReaderExecutor {
                 store_type: self.store_type,
                 partition_id_and_ranges,
                 batch_cop: self.batch_cop,
+                requires_fts: self.is_fts,
                 schema_version: self.schema_version,
                 keep_order: self.keep_order,
                 desc: self.desc,
@@ -1073,10 +1086,9 @@ impl Executor for TableReaderExecutor {
         // `groupedRanges` with them when it was set.
         if let Some(rebuild) = &self.range_rebuild {
             let ranges = rebuild().map_err(|error| ExecError::Internal(format!("{error:?}").into()))?;
-            if !self.group_by_col_idxs.is_empty() {
-                self.grouped_ranges = tidb_planner::find_best_task::dispatch::group_ranges_by_cols(&ranges, &self.group_by_col_idxs)
+            self.grouped_ranges =
+                tidb_planner::find_best_task::match_property::group_ranges_by_cols(&ranges, &self.group_by_col_idxs, &[])
                     .map_err(|error| ExecError::Internal(error.into()))?;
-            }
             self.ranges = ranges.into();
         }
         // To make the code more clean, we use a unified `groupedRanges` to

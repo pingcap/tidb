@@ -129,13 +129,14 @@ fn usage_workers_stop_before_the_shutdown_delta_flush() {
     });
     let workers = StatsUsageWorkers {
         stop,
-        threads: vec![thread],
-        flush_on_drop: true,
+        threads: Mutex::new(vec![thread]),
+        flush_on_exit: true,
     };
 
-    if workers.stop_before_shutdown_flush() {
+    if workers.stop() {
         events.lock().unwrap().push("flush");
     }
+    assert!(!workers.stop(), "a second stop has nothing to flush");
     assert_eq!(*events.lock().unwrap(), ["stopped", "flush"]);
 }
 
@@ -423,16 +424,29 @@ fn analyze_with_insert_and_select_on_the_table_reaches_the_seam() {
     );
 }
 
+/// Go `ExecStmt.Exec`: `tidb_sysproc_scan_concurrency` is for background
+/// ANALYZE only; the one a DDL waits for scans as the DDL set its session.
 #[test]
 fn analyze_scan_concurrency_uses_system_setting_only_for_auto_analyze() {
-    assert_eq!(
-        tidb_executor::analyze::exec::analyze_scan_concurrency_variable(false),
-        tidb_vardef::tidb_vars::TIDB_ANALYZE_DIST_SQL_SCAN_CONCURRENCY
-    );
-    assert_eq!(
-        tidb_executor::analyze::exec::analyze_scan_concurrency_variable(true),
-        tidb_vardef::tidb_vars::TIDB_SYS_PROC_SCAN_CONCURRENCY
-    );
+    let mut vars = tidb_variable::SessionVars::default();
+    vars.set_global_vars_accessor(Arc::new(tidb_variable::MockGlobalAccessor::new()));
+    vars.set_system(tidb_vardef::tidb_vars::TIDB_ANALYZE_DIST_SQL_SCAN_CONCURRENCY, "23".to_owned()).unwrap();
+    let scan = |restricted, ddl| tidb_executor::analyze::exec::analyze_scan_concurrency(&vars, restricted, ddl);
+    assert_eq!(scan(false, false), 23);
+    assert_eq!(scan(true, false), tidb_vardef::defaults::DEF_ANALYZE_DIST_SQL_SCAN_CONCURRENCY);
+    assert_eq!(scan(true, true), 23);
+}
+
+/// Go `ExecStmt.Exec`: a background ANALYZE builds with
+/// `tidb_auto_build_stats_concurrency`.
+#[test]
+fn a_background_analyze_builds_with_the_auto_concurrency() {
+    let mut vars = tidb_variable::SessionVars::default();
+    vars.set_global_vars_accessor(Arc::new(tidb_variable::MockGlobalAccessor::new()));
+    vars.set_system(tidb_vardef::tidb_vars::TIDB_BUILD_STATS_CONCURRENCY, "5".to_owned()).unwrap();
+    vars.set_global(tidb_vardef::tidb_vars::TIDB_AUTO_BUILD_STATS_CONCURRENCY, "7".to_owned()).unwrap();
+    let build = |restricted| tidb_executor::analyze::exec::build_stats_concurrency(&vars, restricted);
+    assert_eq!((build(false), build(true)), (5, 7));
 }
 
 /// Go `LoadStatsExec` only parks the file request; the connection serves it

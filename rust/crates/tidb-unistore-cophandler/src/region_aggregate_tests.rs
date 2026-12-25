@@ -70,7 +70,13 @@ fn region_aggregate_matches_go_wire_fixture() {
                         .unwrap()
                         .eval(ctx.as_ref(), tidb_chunk::row::Row::empty())
                         .unwrap();
-                    agg.update(&[value]).map_err(|e| ("error".to_owned(), e))?;
+                    agg.update(&[value]).map_err(|e| {
+                        let text = match e {
+                            crate::CopExecError::Sql(error) => format!("[{}]{}", error.code, error.message),
+                            crate::CopExecError::Other(message) => message,
+                        };
+                        ("error".to_owned(), text)
+                    })?;
                 }
                 let rows = agg.finish();
                 assert_eq!(rows.len(), 1);

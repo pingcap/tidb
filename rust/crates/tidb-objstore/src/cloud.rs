@@ -360,18 +360,26 @@ impl storeapi::Copier for CloudStorage {
         let (from, to) = (source.key(&spec.from), self.key(&spec.to));
         let copy = async {
             match (&self.client, &source.client) {
-                // Go `KS3Storage.CopyFrom`: a CopyObject in KS3, which
-                // `opendal` sends (and the KS3 transport signs) within one
-                // bucket.
-                (CloudClient::S3(_), _) if self.flavor == Flavor::Ks3 => {
-                    if source.bucket != self.bucket {
-                        return Err(Error::other("a KS3 CopyFrom across buckets is not supported by this storage"));
+                // Go `KS3Storage.CopyFrom`: the source's client sends the
+                // copy. KS3 refuses one onto an existing object, which S3
+                // replaces, so that object goes first.
+                (CloudClient::S3(client), CloudClient::S3(source_client)) if self.flavor == Flavor::Ks3 => {
+                    let client = crate::s3client::S3Client {
+                        credentials: source_client.credentials.clone(),
+                        ..client.clone()
+                    };
+                    loop {
+                        let Err((code, error)) = client.copy_object(&source.bucket, &from, &to).await else {
+                            return Ok(());
+                        };
+                        if !crate::ks3::maybe_object_already_exists(&code) {
+                            return Err(error
+                                .annotate(format!("failed to copy object, bucket={} from={from} to={to}", self.bucket)));
+                        }
+                        self.op.delete(&to).await.map_err(|e| {
+                            native_error(&e).annotate("during deleting an exist object for making place for copy".to_owned())
+                        })?;
                     }
-                    self.op
-                        .copy(&from, &to)
-                        .await
-                        .map(|_| ())
-                        .map_err(|e| native_error(&e).annotate(format!("failed to copy object, bucket={} from={from} to={to}", self.bucket)))
                 }
                 (CloudClient::Oss(client), _) => client
                     .copy_object(&source.bucket, &from, &self.bucket, &to)
@@ -380,7 +388,7 @@ impl storeapi::Copier for CloudStorage {
                 (CloudClient::S3(client), _) => client
                     .copy_object(&source.bucket_prefix.bucket, &from, &to)
                     .await
-                    .map_err(|e| e.annotate(format!("failed to copy object, bucket={} from={from} to={to}", self.bucket))),
+                    .map_err(|(_, e)| e.annotate(format!("failed to copy object, bucket={} from={from} to={to}", self.bucket))),
                 (CloudClient::Gcs(client), _) => client
                     .rewrite(&source.bucket, &from, &self.bucket, &to)
                     .await

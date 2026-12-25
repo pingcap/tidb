@@ -1,5 +1,5 @@
 use crate::{
-    request::plan::CleanupLocksResult,
+    transaction::gc::CleanupLocksResult,
     transaction::{
         client::Client, sync_snapshot::SyncSnapshot, sync_transaction::SyncTransaction,
         ResolveLocksOptions,

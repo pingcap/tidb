@@ -59,6 +59,45 @@ pub struct IndexEntryForCheck {
     pub physical_id: i64,
 }
 
+/// Go `tables.GenIndexValueFromIndex`: the indexed columns' values of one
+/// index KV, rendered as text, time values in `time.Local`.
+///
+/// # Errors
+/// The key or the value does not decode as an entry of `index`, or a part
+/// names no column of `table`.
+pub fn gen_index_value_from_index(
+    use_new_collation: bool,
+    key: &[u8],
+    value: &[u8],
+    table: &tidb_model::TableInfo,
+    index: &tidb_model::IndexInfo,
+) -> Result<Vec<Vec<u8>>, KvTableError> {
+    // Go `BuildRowcodecColInfoForIndexColumns`.
+    let columns = index
+        .columns
+        .iter_deref()
+        .map(|part| {
+            let part = part.read();
+            let stored = usize::try_from(part.offset)
+                .ok()
+                .filter(|offset| *offset < table.columns.len())
+                .and_then(|offset| table.columns.get(offset))
+                .ok_or_else(|| KvTableError::Decode("invalid index column offset".to_owned()))?;
+            let column = stored.read();
+            let built = tidb_rowcodec::ColumnInfo {
+                id: column.id,
+                is_pk_handle: table.pk_is_handle
+                    && column.field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY),
+                virtual_generated: false,
+                field_type: tidb_model::get_idx_changing_field_type(&part, &column).clone(),
+            };
+            Ok(built)
+        })
+        .collect::<Result<Vec<_>, KvTableError>>()?;
+    render_index_values_from_columns(use_new_collation, Some(&SessionTimeZone::Local), &columns, key, value)
+        .map_err(|error| KvTableError::Decode(format!("{error:?}")))
+}
+
 /// One entry key a row files under one index (see
 /// [`TableCommon::index_entry_keys`]).
 pub struct IndexEntryKey<V = Datum> {
@@ -764,15 +803,7 @@ impl TableCommon {
     /// # Errors
     /// The key or the value does not decode as an entry of `index`.
     pub fn gen_index_value_from_index(&self, index: &Index, key: &[u8], value: &[u8]) -> Result<Vec<Vec<u8>>, KvTableError> {
-        let columns = self.index_entry_columns(index)?;
-        render_index_values_from_columns(
-            self.use_new_collation,
-            Some(&SessionTimeZone::Local),
-            &columns,
-            key,
-            value,
-        )
-        .map_err(|error| KvTableError::Decode(format!("{error:?}")))
+        gen_index_value_from_index(self.use_new_collation, key, value, &self.read_meta(), &index.read())
     }
 
     fn index_entry_columns(&self, index: &Index) -> Result<Vec<tidb_rowcodec::ColumnInfo>, KvTableError> {
@@ -1004,6 +1035,7 @@ impl TableCommon {
         handle: &TableHandle,
         physical_id: i64,
         zone: &SessionTimeZone,
+        connection_id: Option<u64>,
         lazy_dup_check: bool,
         pessimistic: bool,
         check_in_prewrite: bool,
@@ -1045,6 +1077,7 @@ impl TableCommon {
                 handle,
                 physical_id,
                 zone,
+                connection_id,
                 lazy_dup_check,
                 pessimistic,
                 check_in_prewrite,
@@ -1246,6 +1279,7 @@ impl TableCommon {
         handle: &TableHandle,
         physical_id: i64,
         zone: &SessionTimeZone,
+        connection_id: Option<u64>,
     ) -> Result<(), KvTableError> {
         let (indexes, nonpublic) = self.partition_index_sets(physical_id);
         for index in indexes.iter() {
@@ -1268,7 +1302,7 @@ impl TableCommon {
             if !self.index_condition_holds(&index.index, row, zone)? {
                 continue;
             }
-            self.remove_nonpublic_index_entries(store, index, row, handle, physical_id, zone)?;
+            self.remove_nonpublic_index_entries(store, index, row, handle, physical_id, zone, connection_id)?;
         }
         Ok(())
     }
@@ -1297,6 +1331,7 @@ impl TableCommon {
         handle: &TableHandle,
         physical_id: i64,
         zone: &SessionTimeZone,
+        connection_id: Option<u64>,
         lazy_dup_check: bool,
         pessimistic: bool,
         check_in_prewrite: bool,
@@ -1315,6 +1350,7 @@ impl TableCommon {
             handle,
             physical_id,
             zone,
+            connection_id,
             lazy_dup_check,
             pessimistic,
             check_in_prewrite,
@@ -1652,8 +1688,10 @@ impl TableCommon {
                             *slot = value.clone();
                         }
                     }
+                    // Go `BatchPointGetPlan.getPartitionIdxs` skips a key on
+                    // any routing error.
                     match self.row_partition_route(&row, ctx) {
-                        Some((_, id)) if physical_ids.contains(&id) => id,
+                        Ok(Some((_, id))) if physical_ids.contains(&id) => id,
                         _ => {
                             keys.push(None);
                             routes.push(None);
@@ -1828,9 +1866,18 @@ pub fn duplicate_value_text(values: &[Datum]) -> String {
     duplicate_value_text_parts(values.iter())
 }
 
-fn duplicate_value_text_parts(values: impl Iterator<Item = impl Borrow<Datum>>) -> String {
+pub(super) fn duplicate_value_text_parts(values: impl Iterator<Item = impl Borrow<Datum>>) -> String {
     values
-        .map(|value| datum_text(value.borrow()))
+        .map(|value| match value.borrow() {
+            Datum::Bytes(bytes) => super::fmt_non_ascii_printable_char_to_hex(bytes),
+            Datum::Bit(literal) | Datum::BinaryLiteral(literal) => {
+                super::fmt_non_ascii_printable_char_to_hex(literal.as_bytes())
+            }
+            Datum::String(text) if text.collation() == tidb_charset::Collation::Binary => {
+                super::fmt_non_ascii_printable_char_to_hex(text.bytes())
+            }
+            value => datum_text(value),
+        })
         .collect::<Vec<_>>()
         .join("-")
 }
@@ -1995,16 +2042,15 @@ mod tests {
     #[test]
     fn changing_index_type_preserves_projected_values_and_key_prefix() {
         let binary = FieldType::new(FieldTypeCode::Varchar).with_collation(Collation::Binary);
+        let changing = FieldType::new(FieldTypeCode::Varchar).with_collation(Collation::Utf8Mb4Bin);
         let column = Column::new(GoShared::new(ColumnInfo {
             id: 1,
             field_type: binary,
+            changing_field_type: Some(GoShared::new(changing.clone())),
             ..Default::default()
         }));
         let mut table = TableCommon::with_collation(1, vec![column], false);
-        table.set_changing_field_type(
-            0,
-            FieldType::new(FieldTypeCode::Varchar).with_collation(Collation::Utf8Mb4Bin),
-        );
+        table.set_changing_field_type(0, changing);
         table.set_changing_index_parts(2, vec![0]);
         let index = Index::new(
             IndexInfo {
@@ -2013,6 +2059,7 @@ mod tests {
                 columns: vec![IndexColumn {
                     offset: 0,
                     length: 1,
+                    use_changing_type: true,
                     ..Default::default()
                 }]
                 .into(),

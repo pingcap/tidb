@@ -14,7 +14,7 @@
 
 //! SHOW CREATE table/view text and stored definition formatting.
 
-use tidb_datatype::{Datum, STRICT_INTEGER_DISPLAY_WIDTH};
+use tidb_datatype::{Datum, strict_integer_display_width};
 
 use super::columns::{literal_column_default_text, NOT_NULL_FLAG};
 use crate::DriverError;
@@ -212,7 +212,7 @@ pub fn construct_result_of_show_create_table(
         let mut clause = format!(
             "  {} {}",
             escape_name(column.read().name.original(), ansi_quotes),
-            column.read().field_type.type_desc(STRICT_INTEGER_DISPLAY_WIDTH)
+            column.read().field_type.type_desc(strict_integer_display_width())
         );
         clause.push_str(&column_charset_clause(&column.read().field_type, table_charset));
         // Captured from Go: `` `b` int(11) GENERATED ALWAYS AS (`a` + 1)

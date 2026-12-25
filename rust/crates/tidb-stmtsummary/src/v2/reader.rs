@@ -47,7 +47,7 @@ use crate::v2::record::{nanos_to_duration, StmtRecord};
 use crate::v2::stmtsummary::{time_now, LockedStmtRecord, StmtSummary, StmtWindow};
 
 /// Go `logFileTimeFormat`: depends on lumberjack's `backupTimeFormat`.
-pub(crate) const LOG_FILE_TIME_FORMAT: &str = "%Y-%m-%dT%H-%M-%S%.3f";
+const LOG_FILE_TIME_FORMAT: &str = "%Y-%m-%dT%H-%M-%S%.3f";
 /// Go `maxLineSize`: 1 GiB.
 const MAX_LINE_SIZE: usize = 1_073_741_824;
 /// Go `batchScanSize`.
@@ -664,7 +664,7 @@ fn parse_end_ts_in<Tz: TimeZone>(path: &Path, local: &Tz) -> Result<i64, String>
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     // .log
-    let ext = filepath_ext(&configured);
+    let ext = tidb_goruntime::go_filepath::ext(&configured);
     // tidb-statements
     let prefix = &configured[..configured.len() - ext.len()];
 
@@ -673,7 +673,7 @@ fn parse_end_ts_in<Tz: TimeZone>(path: &Path, local: &Tz) -> Result<i64, String>
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     // .log
-    let name_ext = filepath_ext(&name);
+    let name_ext = tidb_goruntime::go_filepath::ext(&name);
     // tidb-statements-2022-12-27T16-21-20.245
     let stem = &name[..name.len() - name_ext.len()];
 
@@ -681,8 +681,7 @@ fn parse_end_ts_in<Tz: TimeZone>(path: &Path, local: &Tz) -> Result<i64, String>
         return Ok(0);
     };
     // 2022-12-27T16-21-20.245
-    // chrono's `%.3f` formats three digits but only `%.f` parses them back.
-    let naive = NaiveDateTime::parse_from_str(time_str, "%Y-%m-%dT%H-%M-%S%.f")
+    let naive = NaiveDateTime::parse_from_str(time_str, LOG_FILE_TIME_FORMAT)
         .map_err(|error| error.to_string())?;
     // Rotation names contain local wall time without an offset. A repeated
     // time can denote a later instant, so it is not a safe pruning bound;
@@ -691,7 +690,7 @@ fn parse_end_ts_in<Tz: TimeZone>(path: &Path, local: &Tz) -> Result<i64, String>
     // (8d826c0273a: `timeutil.IsUniqueLocalTime`).
     match local.from_local_datetime(&naive) {
         chrono::LocalResult::Single(end) => {
-            if end.naive_local().format("%Y-%m-%dT%H-%M-%S%.3f").to_string() != time_str {
+            if end.naive_local().format(LOG_FILE_TIME_FORMAT).to_string() != time_str {
                 return Ok(0);
             }
             Ok(end.timestamp())
@@ -790,7 +789,7 @@ pub(crate) fn new_stmt_files_with_read_dir(
     read_dir: impl Fn(&Path) -> std::io::Result<Vec<DirEntryLike>>,
 ) -> Result<StmtFiles, String> {
     let filename = stmt_summary_filename();
-    let ext = filepath_ext(&filename);
+    let ext = tidb_goruntime::go_filepath::ext(&filename);
     let prefix = &filename[..filename.len() - ext.len()];
 
     if token.is_done() {
@@ -828,7 +827,7 @@ pub(crate) fn new_stmt_files_with_read_dir(
         });
     }
 
-    let dir = filepath_dir(&filename);
+    let dir = tidb_goruntime::go_filepath::dir(&filename);
     let entries = {
         let result = read_dir(Path::new(&dir));
         match result {
@@ -897,7 +896,7 @@ pub(crate) fn new_stmt_files_with_read_dir(
     };
 
     for entry in &entries {
-        let path = filepath_join(&dir, &entry.name);
+        let path = tidb_goruntime::go_filepath::join(&[&dir, &entry.name]);
         if let Err(error) = walk(path, entry) {
             let mut opened = StmtFiles {
                 files,
@@ -920,33 +919,6 @@ fn stmt_summary_filename() -> String {
         .instance
         .stmt_summary_filename
         .clone()
-}
-
-/// Go `filepath.Ext`: the suffix beginning at the final dot in the final
-/// slash-separated element, including the dot.
-fn filepath_ext(path: &str) -> &str {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    match name.rfind('.') {
-        Some(index) => &name[index..],
-        None => "",
-    }
-}
-
-/// Go `filepath.Dir`.
-fn filepath_dir(path: &str) -> String {
-    match path.rfind('/') {
-        Some(0) => "/".to_owned(),
-        Some(index) => path[..index].to_owned(),
-        None => ".".to_owned(),
-    }
-}
-
-/// Go `filepath.Join` for exactly two clean parts.
-fn filepath_join(dir: &str, name: &str) -> String {
-    if dir == "." {
-        return name.to_owned();
-    }
-    format!("{dir}/{name}")
 }
 
 /// Go `stmtScanWorker`.
@@ -2405,16 +2377,16 @@ mod rotation_time_zone_tests {
     fn stmt_file_rotation_time_zone() {
         let prefix = {
             let filename = stmt_summary_filename();
-            let ext = filepath_ext(&filename);
+            let ext = tidb_goruntime::go_filepath::ext(&filename);
             filename[..filename.len() - ext.len()].to_owned()
         };
         for (name, zone, stamp, unbounded) in [
-            ("NewYorkFold", chrono_tz::America::New_York, "2024-11-03T01-45-00.000", true),
-            ("NewYorkGap", chrono_tz::America::New_York, "2024-03-10T02-30-00.000", true),
-            ("LordHoweFold", chrono_tz::Australia::Lord_Howe, "2024-04-07T01-45-00.000", true),
-            ("LordHoweGap", chrono_tz::Australia::Lord_Howe, "2024-10-06T02-15-00.000", true),
-            ("NewYorkAfterFold", chrono_tz::America::New_York, "2024-11-03T03-45-00.000", false),
-            ("UTC", chrono_tz::UTC, "2024-11-03T01-45-00.000", false),
+            ("NewYorkFold", tidb_go_zoneinfo::Location::load("America/New_York").unwrap(), "2024-11-03T01-45-00.000", true),
+            ("NewYorkGap", tidb_go_zoneinfo::Location::load("America/New_York").unwrap(), "2024-03-10T02-30-00.000", true),
+            ("LordHoweFold", tidb_go_zoneinfo::Location::load("Australia/Lord_Howe").unwrap(), "2024-04-07T01-45-00.000", true),
+            ("LordHoweGap", tidb_go_zoneinfo::Location::load("Australia/Lord_Howe").unwrap(), "2024-10-06T02-15-00.000", true),
+            ("NewYorkAfterFold", tidb_go_zoneinfo::Location::load("America/New_York").unwrap(), "2024-11-03T03-45-00.000", false),
+            ("UTC", tidb_go_zoneinfo::Location::UTC, "2024-11-03T01-45-00.000", false),
         ] {
             let path = std::path::PathBuf::from(format!("/tmp/{prefix}-{stamp}.log"));
             let end = parse_end_ts_in(&path, &zone).unwrap();

@@ -2793,6 +2793,7 @@ fn column_distribution_stats_read_on_a_statistics_session_as_go() {
             .call_with_sctx(
                 &mut |sctx| {
                     column = tidb_stats_handle_storage::read::read_column_distribution_stats(
+                        &tidb_gocontext::Context::background(),
                         sctx, table_id, info,
                     )?;
                     Ok(())
@@ -3441,9 +3442,6 @@ fn global_stats_merge_combined_matches_go() {
     rows(&mut session, "INSERT INTO t (a) VALUES (1),(2),(3),(4),(5),(6),(7),(8),(9),(10)");
     // increase by 10 ^ 5 rows
     rows(&mut session, "INSERT INTO t (a) SELECT NULL FROM t, t t2, t t3, t t4, t t5");
-    // The bulk insert's background secondaries must land before ANALYZE
-    // reads at MaxUint64 (Go wins this race by timing only).
-    session.commit_wait_group().wait();
     rows(&mut session, "ANALYZE TABLE t WITH 1 TOPN, 3 BUCKETS");
 
     let mut topn = displayed(rows(&mut session, "SHOW STATS_TOPN WHERE table_name = 't' AND partition_name = 'global'"));
@@ -3508,4 +3506,97 @@ fn global_stats_merge_combined_matches_go() {
         ));
         assert_eq!(buckets.len(), 3, "partition p{i} column a should have 3 buckets");
     }
+}
+
+/// Go `switchStats` and `switchDDL`: `tidb_enable_stats_owner` gives the
+/// statistics ownership up and takes it back while the node runs, and the
+/// only node of a cluster keeps the DDL owner.
+#[test]
+fn the_owner_variables_rule_the_running_campaigns() {
+    let (stack, _users) = cop_backed_stack();
+    let factory = &stack.factory;
+    let owner = factory.stats_owner.as_ref().unwrap();
+    let mut session = factory.open_session(session_context(91)).unwrap();
+    let wait = |owns: bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while owner.is_owner() != owns {
+            assert!(std::time::Instant::now() < deadline, "the ownership did not become {owns}");
+            tidb_goruntime::proc::sleep(Duration::from_millis(10));
+        }
+    };
+    wait(true);
+    rows(&mut session, "SET GLOBAL tidb_enable_stats_owner = OFF");
+    wait(false);
+    assert_eq!(displayed(rows(&mut session, "SELECT @@global.tidb_enable_stats_owner")), [["0"]]);
+    rows(&mut session, "SET GLOBAL tidb_enable_stats_owner = ON");
+    wait(true);
+
+    let ddl_owner = factory.ddl.owner_manager().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !ddl_owner.is_owner() {
+        assert!(std::time::Instant::now() < deadline, "the only node owns DDL");
+        tidb_goruntime::proc::sleep(Duration::from_millis(10));
+    }
+    let error = session.node_conn().execute_internal("SET GLOBAL tidb_enable_ddl = OFF").unwrap_err();
+    assert_eq!(
+        (error.code, error.message.as_str()),
+        (
+            8246,
+            "Error happened when disabling DDL: can not disable ddl owner when it is the only one tidb instance"
+        )
+    );
+    assert_eq!(displayed(rows(&mut session, "SELECT @@global.tidb_enable_ddl")), [["1"]]);
+    // A node that is not the owner may stop campaigning, and start again.
+    ddl_owner.campaign_cancel();
+    rows(&mut session, "SET GLOBAL tidb_enable_ddl = OFF");
+    assert_eq!(displayed(rows(&mut session, "SELECT @@global.tidb_enable_ddl")), [["0"]]);
+    rows(&mut session, "SET GLOBAL tidb_enable_ddl = ON");
+    rows(&mut session, "CREATE TABLE test.after_ddl_is_back (a INT)");
+}
+
+/// Go `deltaUpdateTickerWorkerExitPreprocessing`: the row counts that no
+/// periodic dump has written yet reach `mysql.stats_meta` as the domain
+/// closes.
+#[test]
+fn closing_the_domain_flushes_the_pending_row_counts() {
+    let (stack, _users) = cop_backed_stack();
+    let factory = &stack.factory;
+    factory.start_stats_usage_workers(tidb_domain_core::node_config::StatsLease::Positive(Duration::from_secs(3)));
+    let mut session = factory.open_session(session_context(92)).unwrap();
+    rows(&mut session, "CREATE TABLE test.flushed (a INT)");
+    rows(&mut session, "INSERT INTO test.flushed VALUES (1),(2),(3)");
+    let table_id = {
+        let (_, table) = factory.catalog_snapshot().table_info_by_name("test", "flushed").unwrap();
+        let id = table.read().id;
+        id
+    };
+    let counts = format!("SELECT count, modify_count FROM mysql.stats_meta WHERE table_id = {table_id}");
+    assert_ne!(displayed(rows(&mut session, &counts)), [["3", "3"]], "nothing has dumped the delta yet");
+    factory.close();
+    assert_eq!(displayed(rows(&mut session, &counts)), [["3", "3"]]);
+}
+
+/// Go `updateRecord`: a row that moves to a new clustered key is a
+/// `RemoveRecord` and an `AddRecord`, two modifications; one that stays is
+/// one.
+#[test]
+fn a_moved_row_counts_two_modifications() {
+    let (stack, _users) = cop_backed_stack();
+    let factory = &stack.factory;
+    let mut session = factory.open_session(session_context(93)).unwrap();
+    rows(&mut session, "CREATE TABLE test.moved (a INT PRIMARY KEY CLUSTERED, b INT, KEY (b))");
+    rows(&mut session, "INSERT INTO test.moved VALUES (1,1),(2,2),(3,3)");
+    let mut counts = |statement: &str| {
+        rows(&mut session, statement);
+        factory.dump_stats_delta_to_kv(true, &[]).unwrap();
+        displayed(rows(
+            &mut session,
+            "SELECT modify_count, count FROM mysql.stats_meta WHERE table_id = \
+             (SELECT tidb_table_id FROM information_schema.tables WHERE table_schema = 'test' AND table_name = 'moved')",
+        ))
+    };
+    assert_eq!(counts("SELECT 1"), [["3", "3"]]);
+    assert_eq!(counts("UPDATE test.moved SET b = b + 1 WHERE a = 1"), [["4", "3"]]);
+    assert_eq!(counts("UPDATE test.moved SET a = a + 100 WHERE a <= 2"), [["8", "3"]]);
+    assert_eq!(counts("INSERT INTO test.moved VALUES (3, 1) ON DUPLICATE KEY UPDATE a = 500"), [["10", "3"]]);
 }

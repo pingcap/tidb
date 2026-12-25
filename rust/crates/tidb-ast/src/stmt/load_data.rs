@@ -14,7 +14,7 @@
 
 //! `LOAD DATA` payloads translated from `pkg/parser/ast/dml.go`.
 
-use crate::util::{back_quote, escape_string_literal, push_name_path};
+use crate::util::{back_quote, double_quotes, push_name_path};
 use crate::{Assignment, Expr};
 
 /// TiDB's duplicate-key action in `LOAD DATA`.
@@ -39,8 +39,8 @@ pub enum LoadDataOnDuplicate {
 /// restores.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ColumnOrUserVar {
-    /// A destination table column.
-    Column(String),
+    /// A destination table column, as written: its last part names it.
+    Column(crate::NamePath),
     /// A source user-variable name, without its leading `@`.
     UserVar(String),
 }
@@ -48,7 +48,7 @@ pub enum ColumnOrUserVar {
 impl ColumnOrUserVar {
     pub(crate) fn restore_into(&self, out: &mut String) {
         match self {
-            Self::Column(name) => out.push_str(&back_quote(name)),
+            Self::Column(name) => push_name_path(out, name),
             Self::UserVar(name) => {
                 out.push('@');
                 out.push_str(&back_quote(name));
@@ -266,7 +266,7 @@ impl LoadDataStmt {
 
 fn restore_load_string(out: &mut String, value: &str) {
     out.push('\'');
-    out.push_str(&escape_string_literal(value));
+    out.push_str(&double_quotes(value));
     out.push('\'');
 }
 

@@ -22,6 +22,7 @@ pub mod memory_errors;
 mod action;
 mod arbitrator;
 mod arbitrator_utils;
+mod heap_profile;
 mod mem_state_recorder;
 mod pool;
 mod process;

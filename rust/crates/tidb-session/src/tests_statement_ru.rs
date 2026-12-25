@@ -22,6 +22,32 @@ fn run(session: &mut Session, sql: &str) {
     session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
 }
 
+/// Go `statement_ru_test.go`'s setup: the RU formulas until the guard drops.
+struct FormulaGuard(Option<std::sync::Arc<tidb_resourcegroup_ruv2::CompiledFormula>>);
+
+fn use_formula(formula: &tidb_config::config_tree::sections::RuFormula) -> FormulaGuard {
+    let calculator = std::sync::Arc::new(formula.compile().unwrap());
+    FormulaGuard(tidb_executor::statement_ru_calculator::set_statement_ru_formula_calculator(Some(calculator)))
+}
+
+impl Drop for FormulaGuard {
+    fn drop(&mut self) {
+        tidb_executor::statement_ru_calculator::set_statement_ru_formula_calculator(self.0.take());
+    }
+}
+
+/// Every unit counting once, and ten times on TiFlash.
+fn unit_formula() -> tidb_config::config_tree::sections::RuFormula {
+    let units = "(cpuwork + scanbyte + netbyte + frontendcompilebyte + hashstaterow + joinoutputrow \
+                 + writestatement + operatornum + writekey + writebyte)";
+    tidb_config::config_tree::sections::RuFormula {
+        total_ru: "tidbRU + tikvRU + tiflashRU".to_owned(),
+        tidb_ru: units.to_owned(),
+        tikv_ru: units.to_owned(),
+        tiflash_ru: format!("{units} * 10"),
+    }
+}
+
 /// The statement RU the last statement left in `LastQueryInfo`.
 fn last_statement_ru(session: &Session) -> f64 {
     session.vars.last_query_info.ru_v2_consumption
@@ -35,6 +61,7 @@ fn statement_ru_reaches_the_terminal_for_reads_writes_and_commit() {
         // Go: "statement RU collection requires NextGen".
         return;
     }
+    let _formula = use_formula(&unit_formula());
     let mut session = Session::new();
     run(&mut session, "create table t (a int primary key, b int, key idx_b (b))");
 
@@ -92,10 +119,12 @@ fn statement_ru_reaches_the_terminal_for_reads_writes_and_commit() {
 }
 
 /// Go `tests/integrationtest/r/executor/ru_write_units.result`: the
-/// replay cannot compare EXPLAIN ANALYZE rows, so the recorded RU rows are
-/// pinned here.
+/// replay cannot compare EXPLAIN ANALYZE rows, so the RU rows are pinned
+/// here: the recorded ones, zero under the default formulas, and those of
+/// the unit formula Go's tests use.
 #[test]
 fn explain_analyze_ru_format_matches_go_recording() {
+    let default_formula = use_formula(&tidb_config::config_tree::sections::RuFormula::default());
     let mut session = Session::new();
     let rows = |session: &mut Session, sql: &str| -> Vec<String> {
         let (columns, rows) = crate::tests_support::query_rows(session, sql);
@@ -112,6 +141,17 @@ fn explain_analyze_ru_format_matches_go_recording() {
             })
             .collect()
     };
+    assert_eq!(
+        rows(&mut session, "explain analyze format='ru' select 1"),
+        ["Projection_3\troot\t1\t0.00\t0.00\t0.00%\t", "\u{2514}\u{2500}TableDual_4\troot\t1\t0.00\t0.00\t0.00%\t"]
+    );
+    // Without a formula (Go's nil calculator) the RU fields are blank.
+    drop(default_formula);
+    assert_eq!(
+        rows(&mut session, "explain analyze format='ru' select 1"),
+        ["Projection_3\troot\t1\t\t\t\t", "\u{2514}\u{2500}TableDual_4\troot\t1\t\t\t\t"]
+    );
+    let _formula = use_formula(&unit_formula());
     run(&mut session, "create table ru_write_units (id int primary key, v varchar(10000))");
     for (sql, want) in [
         (

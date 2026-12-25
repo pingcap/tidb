@@ -76,10 +76,8 @@
 //!   instead of replacing the pointer, because the eviction closure holds the
 //!   same cell; the two are observationally identical.
 //! - `newStmtLogStorage` lives in Go `v2/logger.go`, whose zap plumbing is
-//!   narrowed to the [`StmtLogWriter`] boundary. [`RotatingFileLogWriter`]
-//!   mirrors the lumberjack sink pingcap/log wires behind it: size-based
-//!   rotation with `<base>-<local timestamp><ext>` backups, pruned by
-//!   `Config`'s `file_max_backups` count and `file_max_days` age. The no-op
+//!   narrowed to the [`StmtLogWriter`] boundary. Its file is
+//!   `tidb-log`'s, as Go's is pingcap/log's. The no-op
 //!   `stmtLogEncoder` and zap-core wrapping are ecosystem machinery the
 //!   boundary absorbs. Tests may pass their own [`StmtStorage`].
 //! - `logutil.BgLogger()` has no boundary here: the sync failure and the
@@ -87,7 +85,6 @@
 //!   [`StmtSummary::evicted_dropped`] instead of a logger.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use tidb_goruntime::chan::{bounded, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
@@ -103,11 +100,9 @@ use crate::statement_summary::{
     StmtDigestKey, StmtExecInfo, WindowMetricsSink, STMT_SUMMARY_BY_DIGEST_MAP,
 };
 use crate::v2::column::timestamp_datum;
-use crate::v2::reader::LOG_FILE_TIME_FORMAT;
 use crate::v2::record::{
     marshal_evicted_stmt_record, marshal_stmt_record, new_stmt_record, StmtRecord,
 };
-use chrono::NaiveDateTime;
 
 /// Go `defaultEnabled`.
 pub const DEFAULT_ENABLED: bool = true;
@@ -941,10 +936,9 @@ pub fn new_stmt_summary(cfg: &Config) -> Result<Arc<StmtSummary>, InitError> {
     // These options can be changed dynamically at runtime. The default values
     // here are just placeholders, and the real values in
     // sessionctx/variables/tidb_vars.go will overwrite them after TiDB starts.
-    let writer = RotatingFileLogWriter::from_config(cfg);
-    // Validate before publishing ownership or starting workers. Go initializes
-    // the logger synchronously and refuses a sink that would lose records.
-    writer.initialize().map_err(InitError::Storage)?;
+    // Go initializes the logger synchronously and refuses a sink that would
+    // lose records.
+    let writer = FileLogWriter::from_config(cfg).map_err(InitError::Storage)?;
     let storage: Arc<dyn StmtStorage> = Arc::new(StmtLogStorage::new(Arc::new(writer)));
     let (summary, rx) = StmtSummary::with_options(
         DEFAULT_MAX_STMT_COUNT,
@@ -1231,200 +1225,30 @@ pub trait StmtLogWriter: Send + Sync {
     fn sync(&self) -> std::io::Result<()>;
 }
 
-/// A [`StmtLogWriter`] that appends lines to a file, opening it lazily on the
-/// The rotating file sink behind `newStmtLogStorage`: `github.com/pingcap/log`
-/// hands zap a lumberjack writer sized by `Config`, which rotates when the
-/// active file exceeds the size limit, names backups
-/// `<base>-<local timestamp><ext>` and prunes them by `MaxBackups` count and
-/// `MaxDays` age (zero disables each dimension).
-pub struct RotatingFileLogWriter {
-    path: PathBuf,
-    /// Active-file rotation threshold in bytes (Go `MaxSize` MB).
-    max_size_bytes: u64,
-    max_days: i64,
-    max_backups: i64,
-    state: Mutex<WriterState>,
-}
+/// The file sink `newStmtLogStorage` gets from `pingcap/log.InitLogger`.
+struct FileLogWriter(Arc<dyn tidb_log::WriteSyncer>);
 
-#[derive(Default)]
-struct WriterState {
-    file: Option<std::fs::File>,
-    size: u64,
-}
-
-impl RotatingFileLogWriter {
-    /// Go `newStmtLogStorage(cfg)`: sizes the sink from the static config.
-    /// `file_max_size` is in megabytes, exactly like Go's `MaxSize`.
-    pub fn from_config(cfg: &Config) -> Self {
-        let max_size_bytes = if cfg.file_max_size <= 0 {
-            0
-        } else {
-            #[allow(clippy::cast_sign_loss)]
-            (cfg.file_max_size as u64).saturating_mul(1024 * 1024)
-        };
-        Self {
-            path: PathBuf::from(&cfg.filename),
-            max_size_bytes,
+impl FileLogWriter {
+    fn from_config(cfg: &Config) -> std::io::Result<Self> {
+        tidb_log::file_write_syncer(&tidb_log::FileLogConfig {
+            filename: cfg.filename.clone(),
+            max_size: cfg.file_max_size,
             max_days: cfg.file_max_days,
             max_backups: cfg.file_max_backups,
-            state: Mutex::new(WriterState::default()),
-        }
-    }
-
-    #[cfg(test)]
-    fn for_test(
-        path: impl Into<PathBuf>,
-        max_size_bytes: u64,
-        max_days: i64,
-        max_backups: i64,
-    ) -> Self {
-        Self {
-            path: path.into(),
-            max_size_bytes,
-            max_days,
-            max_backups,
-            state: Mutex::new(WriterState::default()),
-        }
-    }
-
-    fn initialize(&self) -> std::io::Result<()> {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
-        let size = file.metadata()?.len();
-        *self
-            .state
-            .lock()
-            .expect("statement log writer lock poisoned") = WriterState {
-            file: Some(file),
-            size,
-        };
-        Ok(())
-    }
-
-    fn open_state(&self, state: &mut WriterState) {
-        if state.file.is_some() {
-            return;
-        }
-        state.file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .ok();
-        state.size = state
-            .file
-            .as_ref()
-            .and_then(|file| file.metadata().ok())
-            .map_or(0, |meta| meta.len());
-    }
-
-    /// lumberjack's `rotate`: swap the active file to
-    /// `<base>-<timestamp><ext>` and prune old backups.
-    fn rotate(&self, state: &mut WriterState) {
-        state.file = None;
-        let Some(ext) = filepath_ext_of(&self.path) else {
-            return;
-        };
-        let Some(stem) = self.path.file_stem().and_then(|stem| stem.to_str()) else {
-            return;
-        };
-        let timestamp = chrono::Local::now().format(LOG_FILE_TIME_FORMAT);
-        let backup = self.path.with_file_name(format!("{stem}-{timestamp}{ext}"));
-        let _ = std::fs::rename(&self.path, &backup);
-        self.prune_backups(stem, &ext);
-        state.size = 0;
-    }
-
-    /// lumberjack's `removeOldBackups`: drop backups beyond `max_backups` and
-    /// those older than `max_days` (zero disables either dimension).
-    /// `stem`/`ext` are the active file's parts, so the backup prefix is
-    /// `<stem>-`.
-    fn prune_backups(&self, stem: &str, ext: &str) {
-        let Some(dir) = self.path.parent() else {
-            return;
-        };
-        let prefix = format!("{stem}-");
-        let mut backups: Vec<(String, chrono::DateTime<chrono::Utc>)> = Vec::new();
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let Some(name) = file_name.to_str() else {
-                continue;
-            };
-            if !name.starts_with(&prefix) || !name.ends_with(ext) {
-                continue;
-            }
-            // Sort by the parsed timestamp, unparsable names first (oldest),
-            // exactly like lumberjack's `sortByFormatDesc`.
-            let stamp = NaiveDateTime::parse_from_str(
-                &name[prefix.len()..name.len() - ext.len()],
-                "%Y-%m-%dT%H-%M-%S%.f",
-            )
-            .map_or(chrono::DateTime::<chrono::Utc>::MIN_UTC, |naive| {
-                use chrono::TimeZone as _;
-                chrono::Local
-                    .from_local_datetime(&naive)
-                    .single()
-                    .unwrap_or_default()
-                    .with_timezone(&chrono::Utc)
-            });
-            backups.push((name.to_owned(), stamp));
-        }
-        backups.sort_by_key(|(_, stamp)| *stamp);
-
-        let cutoff = if self.max_days > 0 {
-            chrono::Local::now()
-                .with_timezone(&chrono::Utc)
-                .checked_sub_signed(chrono::Duration::days(self.max_days))
-        } else {
-            None
-        };
-        for (index, (name, stamp)) in backups.iter().enumerate() {
-            // `backups` is oldest first, so the kept newest `max_backups` sit
-            // at the tail.
-            let by_count =
-                self.max_backups > 0 && (backups.len() as i64 - index as i64) > self.max_backups;
-            let by_age = cutoff.is_some_and(|cutoff| *stamp < cutoff);
-            if by_count || by_age {
-                let _ = std::fs::remove_file(dir.join(name));
-            }
-        }
+            ..Default::default()
+        })
+        .map(Self)
     }
 }
 
-/// Go `filepath.Ext` including the dot, for a `Path`.
-fn filepath_ext_of(path: &Path) -> Option<String> {
-    let name = path.file_name()?.to_str()?;
-    let index = name.rfind('.')?;
-    Some(name[index..].to_owned())
-}
-
-impl StmtLogWriter for RotatingFileLogWriter {
+impl StmtLogWriter for FileLogWriter {
     fn write_line(&self, line: &str) {
-        let mut state = self.state.lock().expect("rotating writer poisoned");
-        self.open_state(&mut state);
-        // lumberjack rotates BEFORE the write when the limit would be crossed.
-        if self.max_size_bytes > 0 && state.size + line.len() as u64 + 1 > self.max_size_bytes {
-            self.rotate(&mut state);
-            self.open_state(&mut state);
-        }
-        if let Some(file) = state.file.as_mut() {
-            use std::io::Write;
-            if writeln!(file, "{line}").is_ok() {
-                state.size += line.len() as u64 + 1;
-            }
-        }
+        // zap reports a failed write to its error output, which is this file.
+        let _ = self.0.write(format!("{line}\n").as_bytes());
     }
 
     fn sync(&self) -> std::io::Result<()> {
-        let state = self.state.lock().expect("rotating writer poisoned");
-        match state.file.as_ref() {
-            Some(file) => file.sync_all(),
-            None => Ok(()),
-        }
+        self.0.sync()
     }
 }
 
@@ -2017,36 +1841,13 @@ mod tests {
         assert_eq!(storage.windows().len(), 3);
     }
 
-    /// lumberjack size rotation: crossing the limit swaps the active file to
-    /// a timestamped backup and every written line survives across
-    /// current + backups.
-    #[test]
-    fn test_rotating_writer_rotates_on_size() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tidb-statements.log");
-        let writer = RotatingFileLogWriter::for_test(&path, 64, 0, 0);
-
-        for i in 0..20 {
-            writer.write_line(&format!("line-{i}-0123456789abcdef"));
-            // Backup names carry millisecond timestamps (lumberjack would
-            // overwrite same-millisecond backups); pace the writes so each
-            // rotation lands in its own millisecond.
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(2));
-        }
-
-        let backups = backup_paths(&path);
-        assert!(!backups.is_empty(), "the size limit must have rotated");
-        let mut recovered = String::new();
-        for backup in &backups {
-            recovered.push_str(&std::fs::read_to_string(backup).unwrap());
-        }
-        recovered.push_str(&std::fs::read_to_string(&path).unwrap());
-        for i in 0..20 {
-            assert!(recovered.contains(&format!("line-{i}-0123456789abcdef")));
-        }
-        for backup in &backups {
-            assert_ne!(path.canonicalize().unwrap(), backup.canonicalize().unwrap());
-        }
+    fn full_statement_log(dir: &std::path::Path, set: impl FnOnce(&mut Config)) -> (std::path::PathBuf, FileLogWriter) {
+        let path = dir.join("tidb-statements.log");
+        std::fs::write(&path, vec![b'a'; 1024 * 1024]).unwrap();
+        let mut cfg = Config { filename: path.display().to_string(), file_max_size: 1, ..Config::default() };
+        set(&mut cfg);
+        let writer = FileLogWriter::from_config(&cfg).unwrap();
+        (path, writer)
     }
 
     /// The backup naming must interoperate with the v2 reader: a produced
@@ -2060,15 +1861,12 @@ mod tests {
             conf.instance.stmt_summary_filename = "tidb-statements.log".to_owned();
         });
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tidb-statements.log");
-        let writer = RotatingFileLogWriter::for_test(&path, 64, 0, 0);
-        for i in 0..20 {
-            writer.write_line(&format!("line-{i}-0123456789abcdef"));
-            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(2));
-        }
+        let (path, writer) = full_statement_log(dir.path(), |_| {});
+        writer.write_line("the line that rotates");
 
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "the line that rotates\n");
         let backups = backup_paths(&path);
-        assert!(!backups.is_empty());
+        assert_eq!(backups.len(), 1);
         let (opened, end) = crate::v2::reader::tests_support::open_stmt_file_for_test(&backups[0]);
         opened.unwrap_or_else(|error| {
             panic!(
@@ -2083,49 +1881,23 @@ mod tests {
         );
     }
 
-    /// lumberjack count pruning: with `max_backups = 2` only the two newest
-    /// backups survive repeated rotations.
+    /// lumberjack removes only files it wrote: a name without its timestamp
+    /// is someone else's, however old.
     #[test]
-    fn test_rotating_writer_prunes_by_backup_count() {
+    fn retention_leaves_other_files_alone() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tidb-statements.log");
-        let writer = RotatingFileLogWriter::for_test(&path, 64, 0, 2);
-
-        for i in 0..60 {
-            writer.write_line(&format!("line-{i}-0123456789abcdef"));
+        let expired = dir.path().join("tidb-statements-2020-01-01T00-00-00.000.log");
+        let other = dir.path().join("tidb-statements-archive.log");
+        std::fs::write(&expired, "expired").unwrap();
+        std::fs::write(&other, "keep").unwrap();
+        let (_, writer) = full_statement_log(dir.path(), |cfg| cfg.file_max_days = 1);
+        writer.write_line("the line that rotates");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while expired.exists() {
+            assert!(std::time::Instant::now() < deadline, "the aged backup must be pruned");
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(5));
         }
-
-        assert_eq!(2, backup_paths(&path).len());
-    }
-
-    /// lumberjack age pruning: a backup older than `max_days` is removed on
-    /// the next rotation even when the backup count is unlimited.
-    #[test]
-    fn test_rotating_writer_prunes_by_age() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tidb-statements.log");
-        let writer = RotatingFileLogWriter::for_test(&path, 64, 30, 0);
-
-        // An aged backup, named in the lumberjack backup format.
-        let old_stamp = chrono::Local::now()
-            .checked_sub_signed(chrono::Duration::days(40))
-            .unwrap()
-            .format(crate::v2::reader::LOG_FILE_TIME_FORMAT);
-        let old_backup = path.with_file_name(format!("tidb-statements-{old_stamp}.log"));
-        std::fs::write(
-            &old_backup,
-            "old
-",
-        )
-        .unwrap();
-
-        // First line creates the active file; the second crosses the limit
-        // and rotates.
-        writer.write_line("seed");
-        writer.write_line(&"x".repeat(80));
-
-        assert!(!old_backup.exists(), "the aged backup must be pruned");
-        assert_eq!(1, backup_paths(&path).len());
+        assert!(other.exists());
     }
 
     /// Collect the rotation backups of `path`, oldest first.
@@ -2213,8 +1985,7 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tidb-statements.log");
-        let writer = RotatingFileLogWriter::for_test(path, 8, 0, 1);
+        let (_, writer) = full_statement_log(dir.path(), |cfg| cfg.file_max_backups = 1);
         writer.write_line("seed");
         writer.write_line("cross-the-limit");
     }

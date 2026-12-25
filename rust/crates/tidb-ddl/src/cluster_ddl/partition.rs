@@ -525,6 +525,7 @@ fn clean_global_index_entries_from_dropped_partitions(
     let request =
         |active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob, stage: ReorgStageRequest| AddIndexReorg {
             job_id: active.job.id,
+            schema_name: active.job.schema_name.clone(),
             query: active.job.query.clone(),
             stage,
             table: Box::new(old_info.clone_like_go()),
@@ -856,7 +857,8 @@ pub(super) fn on_add_table_partition(
                     &info,
                     &adding_ids,
                     &scatter_scope,
-                    &crate::pre_split::system_session_zone(),
+                    &tidb_timeutil::system_location().into(),
+                    crate::pre_split::SPLIT_REGION_TIMEOUT,
                 );
             }
             {

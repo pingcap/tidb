@@ -680,6 +680,9 @@ fn a_tenant_cannot_set_process_variables() {
     let store = MockStoreDomain::create().unwrap();
     let mut session = store.new_session().unwrap();
     let process_variables = [
+        "set global tidb_plan_replayer_file_retention_time = '24h'",
+        "set instance tidb_enable_ddl = off",
+        "set instance tidb_enable_stats_owner = off",
         "set global tidb_enable_instance_plan_cache = on",
         "set global tidb_schema_cache_size = 1073741824",
         "set global tidb_memory_usage_alarm_ratio = 0.5",
@@ -717,6 +720,9 @@ fn a_tenant_cannot_set_process_variables() {
         assert_eq!(refusal(&mut session, sql), None, "{sql}");
     }
     for sql in [
+        "set global tidb_plan_replayer_file_retention_time = default",
+        "set instance tidb_enable_ddl = on",
+        "set instance tidb_enable_stats_owner = on",
         "set global tidb_enable_instance_plan_cache = default",
         "set global tidb_schema_cache_size = default",
         "set global tidb_memory_usage_alarm_ratio = default",

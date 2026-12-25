@@ -18,7 +18,7 @@
 
 use crate::{
     AlterTableAction, AlterTableStmt, ColumnDef, ColumnOption, ColumnPosition, CreateIndexStmt,
-    CreateTableStmt, CreateTableTemporary, DdlStmt, DropIndexLock, DropIndexStmt, DropTableStmt,
+    CreateTableStmt, CreateTableTemporary, DdlStmt, DropIndexStmt, DropTableStmt,
     DropTemporary, Expr, ForeignKeyConstraintDefinition, MatchType, ReferenceDef,
     IndexConstraintDefinition, IndexConstraintKind, IndexKind, IndexPart, NodeBox, Stmt,
     TableConstraint, ViewCheckOption, ViewSecurity,
@@ -78,9 +78,11 @@ fn stmt_ddl(ddl: DdlStmt) -> Target {
 
 fn named_part(name: &str) -> IndexPart {
     IndexPart::Column {
+        qualifier: Default::default(),
         name: name.to_string(),
         prefix_len: None,
         desc: false,
+        parsers: Vec::new(),
     }
 }
 
@@ -225,8 +227,7 @@ fn ddl_visitor_cover() {
                 if_exists: false,
                 name: String::new(),
                 table: crate::name_path([String::new()]),
-                algorithm: None,
-                lock: None::<DropIndexLock>,
+                online: crate::IndexOnlineDdl::default(),
             }))),
             0,
         ),
@@ -269,7 +270,7 @@ fn ddl_visitor_cover() {
                     AlterTableAction::AddColumn {
                         if_not_exists: false,
                         column: plain_column("old"),
-                        position: ColumnPosition::After("b".to_string()),
+                        position: ColumnPosition::After(["b"].into()),
                     },
                     AlterTableAction::SetAttributes(crate::AttributesSpec { attributes: None }),
                 ],
@@ -336,7 +337,7 @@ fn ddl_visitor_cover() {
         // {&ColumnOption{Expr: ce}}
         (Target::Option(ColumnOption::Default(ce.clone())), 1),
         // {&ColumnPosition{RelativeColumn: &ColumnName{}}}
-        (Target::Position(ColumnPosition::After("c".to_string())), 0),
+        (Target::Position(ColumnPosition::After(["c"].into())), 0),
         // {&Constraint{Keys, Refer, Option}}
         (
             Target::Constraint(TableConstraint::Index(key_constraint())),

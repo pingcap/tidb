@@ -18,8 +18,7 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use std::borrow::Cow;
-use tidb_goruntime::decode_go_utf8_lossy;
+use tidb_goruntime::go_utf8_text;
 use tidb_goruntime::GoString;
 use tidb_goruntime::GoStringSource;
 
@@ -36,14 +35,6 @@ pub const TREE_LAST_NODE: char = '└';
 pub const TREE_GAP: char = ' ';
 /// Replaces the [`TREE_GAP`] once we need to attach a node to a sub-tree.
 pub const TREE_NODE_IDENTIFIER: char = '─';
-
-// Go converts the indentation through []rune, replacing each invalid byte.
-fn indent_text(indent: &[u8]) -> Cow<'_, str> {
-    match std::str::from_utf8(indent) {
-        Ok(text) => Cow::Borrowed(text),
-        Err(_) => Cow::Owned(decode_go_utf8_lossy(indent)),
-    }
-}
 
 fn branch_parts<'a>(indent: &'a str, replacement: &'a [u8]) -> [&'a [u8]; 3] {
     if let Some((prefix, suffix)) = indent.rsplit_once(TREE_BODY) {
@@ -83,7 +74,7 @@ where
     if indent.is_empty() {
         return GoString::try_inline_snapshot("│ ".as_bytes()).expect("a single branch fits inline");
     }
-    let indent = indent_text(indent);
+    let indent = go_utf8_text(indent);
     let mut body = [0; 4];
     let mut gap = [0; 4];
     let gap = TREE_GAP.encode_utf8(&mut gap).as_bytes();
@@ -113,7 +104,7 @@ where
         return id.to_go_string();
     }
 
-    let indent = indent_text(indent);
+    let indent = go_utf8_text(indent);
     let mut prefix = indent.chars();
     let last = prefix.next_back();
     let mut branch = [0; 4];

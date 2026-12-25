@@ -215,6 +215,10 @@ pub fn build_field_type(
             let (base, _) = code.default_length_and_decimal();
             flen = if fsp == 0 { base } else { base + 1 + fsp };
         }
+        FieldTypeCode::Geometry => {
+            let geometry = tidb_datatype::GeometryType::from_name(&declared.name);
+            field_type.set_geometry_type(geometry.expect("the name gave the code"));
+        }
         FieldTypeCode::VectorFloat32 => {
             decimal = 0;
             match declared.args.as_slice() {
@@ -407,6 +411,43 @@ pub fn process_column_flags(field_type: &mut FieldType) {
     }
 }
 
+/// Go `types.IsVarcharTooBigFieldLength` (`field_type.go:1470`): the declared
+/// length is in CHARACTERS, so a wider charset lowers the ceiling.
+///
+/// # Errors
+///
+/// `ErrTooBigFieldLength` (1074) naming the column and its charset's ceiling.
+pub fn is_varchar_too_big_field_length(
+    flen: i64,
+    name: &str,
+    charset: &str,
+) -> Result<(), tidb_terror::TerrorError> {
+    const MAX_FIELD_VARCHAR_LENGTH: i64 = 65535;
+    let Ok(maxlen) = get_charset_maxlen(charset) else {
+        return Ok(());
+    };
+    let maximum = MAX_FIELD_VARCHAR_LENGTH / i64::try_from(maxlen).unwrap_or(1);
+    if flen == UNSPECIFIED_LENGTH || flen <= maximum {
+        return Ok(());
+    }
+    Err(tidb_datatype::types_errors::ERR_TOO_BIG_FIELD_LENGTH.gen_with_stack(format!(
+        "Column length too big for column '{name}' (max = {maximum}); use BLOB or TEXT instead"
+    )))
+}
+
+/// Go `checkColumnFieldLength` (`add_column.go:1323`), the last check of
+/// `processAndCheckDefaultValueAndColumn`.
+///
+/// # Errors
+///
+/// As [`is_varchar_too_big_field_length`].
+pub fn check_column_field_length(field_type: &FieldType, name: &str) -> Result<(), tidb_terror::TerrorError> {
+    if field_type.code() == FieldTypeCode::Varchar {
+        is_varchar_too_big_field_length(field_type.flen(), name, field_type.charset_name())?;
+    }
+    Ok(())
+}
+
 /// Go `checkTooBigFieldLengthAndTryAutoConvert` (issue #30328): outside
 /// strict mode a VARCHAR longer than its charset allows becomes the BLOB or
 /// TEXT that holds it. Returns the 1246 warning naming the conversion.
@@ -415,22 +456,13 @@ pub fn check_too_big_field_length_and_try_auto_convert(
     name: &str,
     strict: bool,
 ) -> Result<Option<String>, ColumnTypeError> {
-    const MAX_FIELD_VARCHAR_LENGTH: i64 = 65535;
-    if strict || field_type.code() != FieldTypeCode::Varchar {
-        return Ok(None);
-    }
-    let charset = field_type.charset_name();
     // Go attempts conversion only when IsVarcharTooBigFieldLength returns
     // ErrTooBigFieldLength. Charset lookup errors do not trigger conversion.
-    let Ok(maxlen) = get_charset_maxlen(charset) else {
-        return Ok(None);
-    };
-    let maximum = MAX_FIELD_VARCHAR_LENGTH / i64::try_from(maxlen).unwrap_or(1);
-    let flen = field_type.flen();
-    if flen == UNSPECIFIED_LENGTH || flen <= maximum {
+    if strict || check_column_field_length(field_type, name).is_ok() {
         return Ok(None);
     }
-    let charset = charset.to_owned();
+    let flen = field_type.flen();
+    let charset = field_type.charset_name().to_owned();
     field_type.set_code(FieldTypeCode::Blob);
     adjust_blob_flen(field_type, FieldTypeCode::Blob, flen, &charset)?;
     let (from, to) = if charset == BINARY_CHARSET {
@@ -502,6 +534,46 @@ mod tests {
     use super::{build_field_type, check_column_attributes, process_column_flags};
     use tidb_ast::{ColumnType, ColumnTypeArg};
     use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
+
+    /// Go `TestGeometryFieldType` (`pkg/parser/types/field_type_test.go`).
+    #[test]
+    fn test_geometry_field_type() {
+        use tidb_datatype::GeometryType as G;
+        let sql = "create table t (a geometry, b point, c linestring, d polygon, e multipoint, f multilinestring, g multipolygon, h geometrycollection, i geomcollection)";
+        let tidb_ast::Stmt::Ddl(ddl) = tidb_parser::parse(sql).unwrap() else { panic!("not a DDL") };
+        let tidb_ast::DdlStmt::CreateTable(create) = &*ddl else { panic!("not CREATE TABLE") };
+        let types: Vec<FieldType> =
+            create.columns.iter().map(|column| build_field_type(&column.name, &column.ty, "utf8mb4", "utf8mb4_bin").unwrap()).collect();
+        let expected = [
+            (G::Geometry, "geometry"),
+            (G::Point, "point"),
+            (G::LineString, "linestring"),
+            (G::Polygon, "polygon"),
+            (G::MultiPoint, "multipoint"),
+            (G::MultiLineString, "multilinestring"),
+            (G::MultiPolygon, "multipolygon"),
+            (G::GeometryCollection, "geomcollection"),
+            (G::GeometryCollection, "geomcollection"),
+        ];
+        assert_eq!(types.len(), expected.len());
+        for (field, (geometry, name)) in types.iter().zip(expected) {
+            assert_eq!((field.code(), field.geometry_type()), (FieldTypeCode::Geometry, geometry));
+            assert_eq!((field.charset_name(), field.collation_name()), ("binary", "binary"));
+            assert_ne!(field.flags() & FieldTypeFlags::BINARY, 0);
+            assert_eq!((field.compact_str(false).as_str(), field.info_schema_str(false).as_str()), (name, name));
+            // The subtype is persisted, omitted for GEOMETRY.
+            let json = serde_json::to_value(field).unwrap();
+            assert_eq!(serde_json::from_value::<FieldType>(json.clone()).unwrap(), *field);
+            let subtype = json.get("Subtype").and_then(serde_json::Value::as_u64);
+            assert_eq!(subtype, (geometry != G::Geometry).then_some(geometry as u64), "{json}");
+        }
+        assert_ne!(types[0], types[1]);
+        // Changing the type drops the subtype.
+        let mut field = types[1].clone();
+        field.set_code(FieldTypeCode::Blob);
+        field.set_code(FieldTypeCode::Geometry);
+        assert_eq!(field.geometry_type(), G::Geometry);
+    }
 
     #[test]
     fn enum_constraint_reports_first_member_error_and_checks_charset() {
@@ -818,6 +890,8 @@ pub enum ColumnAttributeError {
     InvalidEnumSetCharset(tidb_charset::CharsetError),
     /// Go `types.CheckVectorDimValid`'s plain HY000 error.
     InvalidVectorDimension(String),
+    /// Go `dbterror.ErrNotSupportedYet` (1235) for a geometry column.
+    Geometry,
 }
 
 impl ColumnAttributeError {
@@ -852,6 +926,8 @@ impl ColumnAttributeError {
             Self::InvalidVectorDimension(message) => {
                 return tidb_terror::MysqlError::unknown(message.as_str())
             }
+            Self::Geometry => tidb_dbterror::ERR_NOT_SUPPORTED_YET
+                .gen_with_stack_by_args(&["geometry columns".into()]),
         };
         tidb_terror::MysqlError::from_terror(&error)
     }
@@ -912,6 +988,7 @@ pub fn check_column_attributes(field_type: &FieldType) -> Result<(), ColumnAttri
             tidb_datatype::check_vector_dim_valid(dimensions)
                 .map_err(|error| ColumnAttributeError::InvalidVectorDimension(error.to_string()))?;
         }
+        FieldTypeCode::Geometry => return Err(ColumnAttributeError::Geometry),
         _ => {}
     }
     Ok(())

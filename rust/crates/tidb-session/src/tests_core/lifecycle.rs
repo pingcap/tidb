@@ -574,7 +574,7 @@ fn mpp_statement_contexts_share_counters_until_completion() {
     assert_eq!(retry.mpp_query_info.query_id(retry.mpp_server_id), id);
     assert_eq!(retry.mpp_query_info.alloc_task_id(), 2);
     assert_eq!(retry.mpp_query_info.alloc_gather_id(), 2);
-    session.finish_statement_state(&Ok(StatementCompletion::Affected(0)));
+    session.finish_statement_state(&Ok(StatementCompletion::Affected(0)), false);
     let next = session.statement_context(false);
     assert_ne!(
         next.mpp_query_info().query_id(0).local_query_id,
@@ -694,6 +694,32 @@ fn compute_topology_batch_policy_reaches_statement_and_pushdown() {
     session.run("SET tiflash_compute_dispatch_policy = 'consistent_hash'").unwrap();
     assert_eq!(request.tiflash_compute_dispatch_policy, "round_robin");
     assert_eq!(session.statement_context(false).tiflash_compute_dispatch_policy(), "consistent_hash");
+
+    // Go `GetDistSQLCtx`: the session's TiFlash limits.
+    assert_eq!(*session.statement_context(false).tiflash_conf_vars(), tidb_distsql::TiFlashConfVars::default());
+    for set in [
+        "SET tidb_max_tiflash_threads = 8",
+        "SET tidb_max_bytes_before_tiflash_external_join = 11",
+        "SET tidb_max_bytes_before_tiflash_external_group_by = 12",
+        "SET tidb_max_bytes_before_tiflash_external_sort = 13",
+        "SET tiflash_mem_quota_query_per_node = 14",
+        "SET tiflash_query_spill_ratio = 0.5",
+        "SET tiflash_hash_join_version = 'optimized'",
+    ] {
+        session.run(set).unwrap();
+    }
+    assert_eq!(
+        *session.statement_context(false).tiflash_conf_vars(),
+        tidb_distsql::TiFlashConfVars {
+            max_threads: 8,
+            max_bytes_before_external_join: 11,
+            max_bytes_before_external_group_by: 12,
+            max_bytes_before_external_sort: 13,
+            max_query_memory_per_node: 14,
+            query_spill_ratio: 0.5,
+            use_hash_join_v2: true,
+        }
+    );
 }
 
 #[test]

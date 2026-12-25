@@ -425,6 +425,14 @@ pub struct MViewCompleteDeltaApply {
     pub root: Option<PhysicalPlan>,
 }
 
+/// Go `hasSequenceWrite`: whether `expr` calls NEXTVAL or SETVAL.
+fn has_sequence_write(expr: &tidb_expr::expression::Expression) -> bool {
+    let tidb_expr::expression::Expression::ScalarFunction(function) = expr else {
+        return false;
+    };
+    matches!(function.func_name.lowercase(), "nextval" | "setval") || function.get_args().iter().any(has_sequence_write)
+}
+
 /// Go `IsPointGetWithPKOrUniqueKeyByAutoCommit` (`common_plans.go`): whether
 /// `plan` reads one row by its primary key or a unique key in a single read,
 /// so an autocommit statement may read it at `math.MaxUint64`.
@@ -437,6 +445,10 @@ pub fn is_point_get_with_pk_or_unique_key_by_auto_commit(auto_commit_txn: bool, 
 
     // check plan
     let plan = match plan {
+        // A sequence's value changes in a metadata transaction of its own: the
+        // statement keeps a real start timestamp, so that a database becoming
+        // read-only can wait for it.
+        PhysicalPlan::Projection(projection) if projection.exprs.iter().any(has_sequence_write) => return false,
         PhysicalPlan::Projection(_) => match plan.children().first() {
             Some(child) => child,
             None => return false,

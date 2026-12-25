@@ -51,8 +51,9 @@ pub struct Handle {
 /// The log times Go stores on `ProcessInfo`, per connection.
 #[derive(Default)]
 struct LogTimes {
-    /// Go `ExpensiveLogTime`, with the statement start it belongs to.
-    query: HashMap<u64, (Option<Instant>, Instant)>,
+    /// Go `ExpensiveLogTime`, with the `ProcessInfo.time` of its statement.
+    /// `started_instant` is no identity: every snapshot computes it anew.
+    query: HashMap<u64, (chrono::DateTime<chrono::Utc>, Instant)>,
     /// Go `ExpensiveTxnLogTime`, with the transaction it belongs to.
     txn: HashMap<u64, (u64, Instant)>,
 }
@@ -231,7 +232,7 @@ fn check_processes(
         let logged = log_times
             .query
             .get(&info.id)
-            .filter(|(statement, _)| *statement == info.started_instant)
+            .filter(|(statement, _)| *statement == info.time)
             .map(|(_, at)| *at);
         if logged.is_none_or(|at| at.elapsed() > Duration::from_secs(60))
             && cost_time >= Duration::from_secs(threshold)
@@ -240,7 +241,7 @@ fn check_processes(
             log_expensive_query(cost_time, info, "expensive_query");
             log_times
                 .query
-                .insert(info.id, (info.started_instant, Instant::now()));
+                .insert(info.id, (info.time, Instant::now()));
         }
         if info.max_execution_time > 0 && cost_time > Duration::from_millis(info.max_execution_time)
         {
@@ -299,7 +300,7 @@ fn check_processes(
 /// Go `logExpensiveQuery`.
 fn log_expensive_query(cost_time: Duration, info: &ProcessInfo, msg: &str) {
     let cost_time = chrono::Duration::from_std(cost_time).unwrap_or(chrono::Duration::MAX);
-    tidb_logutil::bg_logger().warn(msg, &gen_log_fields(cost_time, info));
+    tidb_logutil::bg_logger().warn(msg, &gen_log_fields(cost_time, info, true));
 }
 
 /// Go `zap.Duration`.
@@ -337,4 +338,34 @@ fn process_info_text(info: &ProcessInfo) -> String {
             tidb_sessmgr::truncate_process_info(&info.info, false)
         }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Go keeps `ProcessInfo.ExpensiveLogTime` with the statement: one that
+    /// runs over the threshold is logged once a minute, not at every tick.
+    #[test]
+    fn a_running_statement_is_logged_once() {
+        let registry = tidb_sessmgr::ProcessRegistry::default();
+        let _guard = registry.register(7, "root".into(), "%".into(), "test".into(), None);
+        registry.statement_started(7, "select sleep(100)", "");
+        let (observer, logs) = tidb_logutil::observer::new(tidb_log::Level::Warn);
+        let restore = tidb_log::replace_globals(observer);
+        let mut log_times = LogTimes::default();
+        let mut ticks = |count: usize| {
+            for _ in 0..count {
+                check_processes(&registry, 0, u64::MAX, false, &mut log_times);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            logs.filter_message("expensive_query").len()
+        };
+        assert_eq!(ticks(5), 1);
+        // The connection's next statement has a log time of its own.
+        registry.statement_finished(7, "test", "");
+        registry.statement_started(7, "select sleep(200)", "");
+        assert_eq!(ticks(5), 2);
+        restore.restore();
+    }
 }

@@ -32,7 +32,7 @@ use tidb_model::TableItemID;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
 use tidb_planner_core_operator_logicalop::data_source::DataSource;
 use tidb_planner_core_operator_logicalop::fold::{Descend, OwnedRewrite, fold_owned};
-use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
+use tidb_planner_core_operator_logicalop::plan_context::{HintWarningSink, LogicalOptRule, RuleContext};
 use crate::rule_prune_indexes::prune_data_source_with_options;
 use tidb_planner_core_base::PlanError;
 
@@ -71,12 +71,17 @@ impl LogicalOptRule for CollectPredicateColumnsPoint {
         ctx: &RuleContext<'_>,
         plan: LogicalPlan,
     ) -> Result<(LogicalPlan, bool), (LogicalPlan, PlanError)> {
-        let (plan, usage) = collect_column_stats_usage_with_options(
+        let (plan, usage) = collect_column_stats_usage_with_pruner(
             plan,
-            ctx.opt_index_prune_threshold,
-            ctx.opt_prefix_index_single_scan,
-            ctx.prefer_index_merge_by_fix_control,
-            ctx.scale_ndv_skew_ratio,
+            InterestingColumnPruner {
+                threshold: ctx.opt_index_prune_threshold,
+                prefix_single_scan: ctx.opt_prefix_index_single_scan,
+                prefer_index_merge_by_fix_control: ctx.prefer_index_merge_by_fix_control,
+                scale_ndv_skew_ratio: ctx.scale_ndv_skew_ratio,
+                skip_scan_enabled: ctx.skip_scan_enabled,
+                hint_warning_sink: ctx.hint_warning_sink,
+                kept_index_ids: HashMap::new(),
+            },
         );
         if let Some(requester) = ctx.statistics_load {
             if let Err(error) = requester.request(&usage) {
@@ -207,11 +212,14 @@ struct InterestingColumnsDown {
     asked_col_groups: Vec<Vec<Column>>,
 }
 
-struct InterestingColumnPruner {
+struct InterestingColumnPruner<'a> {
     threshold: i32,
     prefix_single_scan: bool,
     prefer_index_merge_by_fix_control: bool,
     scale_ndv_skew_ratio: f64,
+    /// [`RuleContext::skip_scan_enabled`].
+    skip_scan_enabled: &'a dyn Fn() -> bool,
+    hint_warning_sink: Option<&'a dyn HintWarningSink>,
     kept_index_ids: HashMap<i64, HashSet<i64>>,
 }
 
@@ -220,7 +228,7 @@ pub fn refresh_source_group_ndvs_with_scale_ratio(source: &mut DataSource, ratio
     InterestingColumnPruner::refresh_group_ndvs(source, ratio);
 }
 
-impl InterestingColumnPruner {
+impl InterestingColumnPruner<'_> {
     fn record_asked_groups(source: &mut DataSource, groups: &[Vec<Column>], scale_ndv_skew_ratio: f64) {
         if tidb_filter::is_system_schema(&tidb_mysql::to_lowercase(&source.db_name)) {
             return;
@@ -395,18 +403,40 @@ impl InterestingColumnPruner {
 
     fn prune_source(&mut self, source: &mut DataSource, down: &InterestingColumnsDown) {
         source.interesting_columns = Self::collect_for_source(source, down);
-        if let Some(kept) =
-            prune_data_source_with_options(source, self.threshold, self.prefix_single_scan, self.prefer_index_merge_by_fix_control)
-        {
-            self.kept_index_ids
-                .entry(source.physical_table_id)
-                .or_default()
-                .extend(kept);
+        self.prune_source_indexes(source);
+    }
+
+    /// Go `pruneIndexesForDataSource`.
+    fn prune_source_indexes(&mut self, source: &mut DataSource) {
+        let hinted_index = source
+            .all_possible_access_paths
+            .iter()
+            .find(|path| path.force_skip_scan)
+            .and_then(|path| path.index.as_ref())
+            .map(|index| index.read().id);
+        let Some(kept) = prune_data_source_with_options(
+            source,
+            self.threshold,
+            self.prefix_single_scan,
+            self.prefer_index_merge_by_fix_control,
+        ) else {
+            return;
+        };
+        if hinted_index.is_some_and(|id| !kept.contains(&id)) && (self.skip_scan_enabled)() {
+            if let Some(sink) = self.hint_warning_sink {
+                sink.set_hint_warning(
+                    "skip_scan is inapplicable because the named index is missing from the remaining access paths",
+                );
+            }
         }
+        self.kept_index_ids
+            .entry(source.physical_table_id)
+            .or_default()
+            .extend(kept);
     }
 }
 
-impl OwnedRewrite for InterestingColumnPruner {
+impl OwnedRewrite for InterestingColumnPruner<'_> {
     type Down = InterestingColumnsDown;
     type Up = ();
 
@@ -433,12 +463,7 @@ impl OwnedRewrite for InterestingColumnPruner {
                     // Go does not populate InterestingColumns for scan-source
                     // wrappers in `CollectColumnStatsUsage`.
                     if self.threshold >= 0 {
-                        if let Some(kept) = prune_data_source_with_options(source, self.threshold, self.prefix_single_scan, self.prefer_index_merge_by_fix_control) {
-                            self.kept_index_ids
-                                .entry(source.physical_table_id)
-                                .or_default()
-                                .extend(kept);
-                        }
+                        self.prune_source_indexes(source);
                     }
                 }
                 down.asked_col_groups = child_groups;
@@ -448,12 +473,7 @@ impl OwnedRewrite for InterestingColumnPruner {
                 if let Some(source) = scan.source.as_deref_mut() {
                     Self::record_asked_groups(source, &down.asked_col_groups, self.scale_ndv_skew_ratio);
                     if self.threshold >= 0 {
-                        if let Some(kept) = prune_data_source_with_options(source, self.threshold, self.prefix_single_scan, self.prefer_index_merge_by_fix_control) {
-                            self.kept_index_ids
-                                .entry(source.physical_table_id)
-                                .or_default()
-                                .extend(kept);
-                        }
+                        self.prune_source_indexes(source);
                     }
                 }
                 down.asked_col_groups = child_groups;
@@ -793,23 +813,24 @@ pub fn collect_column_stats_usage(
     plan: LogicalPlan,
     opt_index_prune_threshold: i32,
 ) -> (LogicalPlan, ColumnStatsUsage) {
-    collect_column_stats_usage_with_options(plan, opt_index_prune_threshold, false, false, tidb_planner_cardinality::derive_stats::DEF_SCALE_NDV_SKEW_RATIO)
+    collect_column_stats_usage_with_pruner(
+        plan,
+        InterestingColumnPruner {
+            threshold: opt_index_prune_threshold,
+            prefix_single_scan: false,
+            prefer_index_merge_by_fix_control: false,
+            scale_ndv_skew_ratio: tidb_planner_cardinality::derive_stats::DEF_SCALE_NDV_SKEW_RATIO,
+            skip_scan_enabled: &|| false,
+            hint_warning_sink: None,
+            kept_index_ids: HashMap::new(),
+        },
+    )
 }
 
-fn collect_column_stats_usage_with_options(
+fn collect_column_stats_usage_with_pruner(
     plan: LogicalPlan,
-    opt_index_prune_threshold: i32,
-    prefix_single_scan: bool,
-    prefer_index_merge_by_fix_control: bool,
-    scale_ndv_skew_ratio: f64,
+    mut preparation: InterestingColumnPruner<'_>,
 ) -> (LogicalPlan, ColumnStatsUsage) {
-    let mut preparation = InterestingColumnPruner {
-        threshold: opt_index_prune_threshold,
-        prefix_single_scan,
-        prefer_index_merge_by_fix_control,
-        scale_ndv_skew_ratio,
-        kept_index_ids: HashMap::new(),
-    };
     let (plan, ()) = fold_owned(&mut preparation, plan, InterestingColumnsDown::default());
     let mut usage = collect_column_stats_usage_readonly(&plan);
     usage.kept_index_ids = preparation.kept_index_ids;

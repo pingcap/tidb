@@ -205,7 +205,8 @@ impl<'a> Normalizer<'a> {
             Lexer::new(sql).with_keep_hint()
         } else {
             Lexer::new(sql)
-        };
+        }
+        .with_scan_only();
         // `NewScanner` leaves window-function keyword recognition disabled;
         // the parser enables it separately, while the digester does not.
         lexer.set_support_window_func(false);
@@ -296,7 +297,9 @@ impl<'a> Normalizer<'a> {
             // Go identifies bare NULL as a keyword after the marker reducer.
             TokenKind::Keyword if raw.eq_ignore_ascii_case("null") => Kind::Ident,
             TokenKind::Keyword if raw == r"\N" => Kind::NullLiteral,
-            TokenKind::Keyword => Kind::Keyword,
+            // The one function name Go's digester leaves an identifier.
+            TokenKind::BuiltinFunc if token.keyword == tidb_lexer::kw::FTS_MATCH_WORD => Kind::Ident,
+            TokenKind::Keyword | TokenKind::BuiltinFunc => Kind::Keyword,
             TokenKind::HintComment => Kind::Hint,
             TokenKind::Op if token.text == "?" => Kind::Param,
             _ => Kind::Other,

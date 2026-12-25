@@ -23,6 +23,12 @@ use std::time::Duration;
 
 use chrono::{DateTime, Local};
 use serde::{Serialize, Serializer};
+pub use tidb_metrics::telemetry::{
+    CURRENT_COPR_CACHE_HIT_RATIO_GTE0_COUNT, CURRENT_COPR_CACHE_HIT_RATIO_GTE100_COUNT,
+    CURRENT_COPR_CACHE_HIT_RATIO_GTE10_COUNT, CURRENT_COPR_CACHE_HIT_RATIO_GTE1_COUNT,
+    CURRENT_COPR_CACHE_HIT_RATIO_GTE20_COUNT, CURRENT_COPR_CACHE_HIT_RATIO_GTE40_COUNT,
+    CURRENT_COPR_CACHE_HIT_RATIO_GTE80_COUNT,
+};
 
 /// Go `CurrentExecuteCount`.
 pub static CURRENT_EXECUTE_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -30,20 +36,6 @@ pub static CURRENT_EXECUTE_COUNT: AtomicU64 = AtomicU64::new(0);
 pub static CURRENT_TIFLASH_PUSH_DOWN_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Go `CurrentTiFlashExchangePushDownCount`.
 pub static CURRENT_TIFLASH_EXCHANGE_PUSH_DOWN_COUNT: AtomicU64 = AtomicU64::new(0);
-/// Go `CurrentCoprCacheHitRatioGTE0Count`.
-pub static CURRENT_COPR_CACHE_HIT_RATIO_GTE0_COUNT: AtomicU64 = AtomicU64::new(0);
-/// Go `CurrentCoprCacheHitRatioGTE1Count`.
-pub static CURRENT_COPR_CACHE_HIT_RATIO_GTE1_COUNT: AtomicU64 = AtomicU64::new(0);
-/// Go `CurrentCoprCacheHitRatioGTE10Count`.
-pub static CURRENT_COPR_CACHE_HIT_RATIO_GTE10_COUNT: AtomicU64 = AtomicU64::new(0);
-/// Go `CurrentCoprCacheHitRatioGTE20Count`.
-pub static CURRENT_COPR_CACHE_HIT_RATIO_GTE20_COUNT: AtomicU64 = AtomicU64::new(0);
-/// Go `CurrentCoprCacheHitRatioGTE40Count`.
-pub static CURRENT_COPR_CACHE_HIT_RATIO_GTE40_COUNT: AtomicU64 = AtomicU64::new(0);
-/// Go `CurrentCoprCacheHitRatioGTE80Count`.
-pub static CURRENT_COPR_CACHE_HIT_RATIO_GTE80_COUNT: AtomicU64 = AtomicU64::new(0);
-/// Go `CurrentCoprCacheHitRatioGTE100Count`.
-pub static CURRENT_COPR_CACHE_HIT_RATIO_GTE100_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Go `CurrentTiflashTableScanCount`: TiFlash table and partition-table
 /// scans.
 pub static CURRENT_TIFLASH_TABLE_SCAN_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -64,7 +56,7 @@ const MAX_SUB_WINDOW_LENGTH_IN_WINDOW: usize = (WINDOW_SIZE.as_secs() / SUB_WIND
 /// Go `windowData`.
 #[derive(Clone, Debug, Serialize)]
 pub struct WindowData {
-    #[serde(rename = "beginAt", serialize_with = "go_time_json")]
+    #[serde(rename = "beginAt", serialize_with = "tidb_go_time_layout::go_time_json::serialize")]
     pub begin_at: DateTime<Local>,
     #[serde(rename = "executeCount")]
     pub execute_count: u64,
@@ -220,31 +212,6 @@ pub(crate) fn get_window_data() -> Vec<WindowData> {
         results.push(this_window);
     }
     results
-}
-
-/// Go `time.Time.MarshalJSON`: RFC 3339 with nanoseconds, trailing zeros
-/// trimmed, and `Z` for a zero offset.
-fn go_time_json<S: Serializer>(time: &DateTime<Local>, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(&go_rfc3339_nano(time))
-}
-
-/// Go `time.RFC3339Nano` formatting.
-pub(crate) fn go_rfc3339_nano(time: &DateTime<Local>) -> String {
-    use chrono::{Offset, Timelike};
-    let mut out = time.format("%Y-%m-%dT%H:%M:%S").to_string();
-    let nanos = time.nanosecond() % 1_000_000_000;
-    if nanos != 0 {
-        let digits = format!("{nanos:09}");
-        out.push('.');
-        out.push_str(digits.trim_end_matches('0'));
-    }
-    let offset = time.offset().fix().local_minus_utc();
-    if offset == 0 {
-        out.push('Z');
-    } else {
-        out.push_str(&time.format("%:z").to_string());
-    }
-    out
 }
 
 fn sorted_map<S: Serializer>(usage: &BuiltinFunctionsUsage, serializer: S) -> Result<S::Ok, S::Error> {

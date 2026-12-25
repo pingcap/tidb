@@ -94,13 +94,13 @@ fn raising_max_index_length_admits_wider_indexed_columns() {
     let _restore = update_global_config(|conf| conf.max_index_length = 12_288);
     let mut tk = TestKit::new();
     // Go's raised MaxIndexLength admits a 3073-byte ASCII key.
-    tk.must_exec("create table wide3073 (a varchar(3073) ascii, key idx(a))");
+    tk.must_exec("create table wide3073 (a varchar(3073) character set ascii, key idx(a))");
     // Go's DefMaxOfMaxIndexLength admits a 12288-byte ASCII key.
-    tk.must_exec("create table wide12288 (a varchar(12288) ascii, key idx(a))");
+    tk.must_exec("create table wide12288 (a varchar(12288) character set ascii, key idx(a))");
 
     // Go refuses a key one byte beyond MaxIndexLength.
     let error = tk.must_get_err_code(
-        "create table wide12289 (a varchar(12289) ascii, key idx(a))",
+        "create table wide12289 (a varchar(12289) character set ascii, key idx(a))",
         1071,
     );
     assert_eq!(

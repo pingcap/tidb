@@ -67,7 +67,7 @@ impl PlanReplayerStmt {
         match self {
             Self::Load(file) => {
                 out.push_str("PLAN REPLAYER LOAD '");
-                out.push_str(&escape_string_literal(file));
+                out.push_str(&double_quotes(file));
                 out.push('\'');
             }
             Self::Capture {
@@ -80,9 +80,9 @@ impl PlanReplayerStmt {
                     out.push_str("REMOVE ");
                 }
                 out.push('\'');
-                out.push_str(&escape_string_literal(sql_digest));
+                out.push_str(&double_quotes(sql_digest));
                 out.push_str("' '");
-                out.push_str(&escape_string_literal(plan_digest));
+                out.push_str(&double_quotes(plan_digest));
                 out.push('\'');
             }
             Self::Dump {
@@ -113,7 +113,7 @@ impl PlanReplayerTarget {
             Self::Statement(statement) => statement.restore_into(out),
             Self::File(file) => {
                 out.push('\'');
-                out.push_str(&escape_string_literal(file));
+                out.push_str(&double_quotes(file));
                 out.push('\'');
             }
             Self::Statements(statements) => {
@@ -123,7 +123,7 @@ impl PlanReplayerTarget {
                         out.push_str(", ");
                     }
                     out.push('\'');
-                    out.push_str(&escape_string_literal(statement));
+                    out.push_str(&double_quotes(statement));
                     out.push('\'');
                 }
                 out.push(')');
@@ -144,7 +144,7 @@ impl PlanReplayerTarget {
                         if index > 0 {
                             out.push(',');
                         }
-                        item.restore_into(out);
+                        item.restore_into_with_context(out, &crate::RestoreContext::default());
                     }
                 }
                 if let Some(limit) = limit {

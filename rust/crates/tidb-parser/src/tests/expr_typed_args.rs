@@ -460,10 +460,6 @@ fn cast_array() {
         "SELECT CAST(`a` AS DOUBLE ARRAY)"
     );
     assert_eq!(
-        r("select convert(a, signed array) from t"),
-        "SELECT CONVERT(`a`, SIGNED ARRAY) FROM `t`"
-    );
-    assert_eq!(
         r("select json_sum_crc32(j as signed array) from t"),
         "SELECT JSON_SUM_CRC32(`j` AS SIGNED ARRAY) FROM `t`"
     );

@@ -45,6 +45,7 @@ use tidb_ddl_build::plan_error::DdlPlanError;
 use crate::ddl_job_scheduler::{must_reload_schemas, SchemaLoader};
 use tidb_ddl_systable::MinJobIdRefresher;
 use tidb_store_driver_error::pessimistic_lock_error::LockSqlError;
+use tidb_tracing::TraceCategory;
 use tidb_infoschema_issyncer::real_tikv_catalog::reload;
 use crate::real_tikv_ddl::{
     load_history_persisted_ddl_job, run_persisted_ddl_job,
@@ -744,6 +745,21 @@ fn detect_and_update_classic_compatibility_once(
     Ok(())
 }
 
+fn dead_table_lock_cleaner<S: StoreClient>(
+    scheduler: &PersistedDdlScheduler<S>,
+    submitter: crate::job_submitter::JobSubmitter,
+    info_cache: Arc<InfoCache>,
+) -> crate::dead_table_lock::DeadTableLockCleaner<S> {
+    crate::dead_table_lock::DeadTableLockCleaner {
+        ctx: scheduler.server_state_context.clone(),
+        info_cache,
+        submitter,
+        ddl_job_done_ch_map: Arc::clone(&scheduler.ddl_job_done_ch_map),
+        opener: Arc::clone(&scheduler.opener),
+        session_pool: Arc::clone(&scheduler.session_pool),
+    }
+}
+
 /// Go `CleanUpTempDirLoop`'s ticker.
 const CLEAN_UP_TEMP_DIR_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -1271,6 +1287,7 @@ where
         // Go `schedule`: the scheduler's one session of `s.sessPool`.
         let mut se: Option<(Arc<tidb_ddl_session::DynPool>, Arc<dyn tidb_ddl_session::SessionContext>)> =
             None;
+        let trace_ctx = tidb_traceevent::recorded_context(&tikv_client::trace::TraceContext::new());
         while !stop.load(Ordering::Acquire) {
             // The wake generation is read BEFORE the jobs are loaded: a job
             // submitted while this pass runs bumps it, and the wait below then
@@ -1311,11 +1328,13 @@ where
                 Ok(Vec::new())
             } else {
                 match &se {
-                    Some((_, sess_ctx)) => load_ddl_jobs(
-                        &tidb_ddl_session::Session::new(Arc::clone(sess_ctx)),
-                        min_job_id,
-                        &running_jobs.all_ids(),
-                    ),
+                    Some((_, sess_ctx)) => tikv_client::trace::with_trace_context_blocking(trace_ctx.clone(), || {
+                        load_ddl_jobs(
+                            &tidb_ddl_session::Session::new(Arc::clone(sess_ctx)),
+                            min_job_id,
+                            &running_jobs.all_ids(),
+                        )
+                    }),
                     None => Err(crate::real_tikv_ddl::ClusterDdlError::NotCommitted(
                         "the DDL session pool has no sessions".to_owned(),
                     )),
@@ -1327,9 +1346,6 @@ where
                         let job = job_w.job.as_ref().expect("loaded job").read().clone();
                         if stop.load(Ordering::Acquire) {
                             break;
-                        }
-                        if !crate::cluster_ddl::supports_persisted_ddl_job(job.type_) {
-                            continue;
                         }
                         let target_pool = if reorg_job {
                             &reorg_worker_pool
@@ -1365,6 +1381,7 @@ where
                         }
                         target_pool.get();
                         // Go `deliveryJob`.
+                        trace_delivery_job(&trace_ctx, &job);
                         running_jobs.add_running(job.id, &involving);
                         let job_id = job.id;
                         // A job runs backfill and ingest, whose TiKV import client still blocks
@@ -1484,6 +1501,7 @@ where
             }
             // Go `defer s.runningJobs.resetAllPending()`.
             running_jobs.reset_all_pending();
+            tidb_traceevent::discard_or_flush_client(&trace_ctx);
 
             loop {
                 let (generation, condvar) = &*wake;
@@ -1668,6 +1686,9 @@ where
     /// Go `ddl.Start`'s `CleanUpTempDirLoop`, while the ingest environment
     /// is initialized.
     clean_up_temp_dir_loop: Mutex<Option<(Sender<()>, JoinHandle<()>)>>,
+    /// Go `startCleanDeadTableLock`'s goroutine, which ends with the DDL's
+    /// context.
+    clean_dead_table_lock_loop: Mutex<Option<JoinHandle<()>>>,
     /// Go `detectAndUpdateJobVersion`'s background re-detection, while some
     /// peer is still older than job version 2 / global index V1.
     job_version_detector: Mutex<Option<(Sender<()>, JoinHandle<()>)>>,
@@ -1675,6 +1696,42 @@ where
     submitter: crate::job_submitter::JobSubmitter,
     /// Go `enableTiFlashPoll`: whether `PollTiFlashRoutine` polls.
     enable_tiflash_poll: AtomicBool,
+}
+
+/// Go `ddl.EnableDDL` and `ddl.DisableDDL` over the DDL's owner manager; a
+/// DDL that is gone switches nothing.
+fn ddl_switch(
+    owner: &Arc<dyn tidb_owner::Manager>,
+    server_info: Arc<tidb_domain_serverinfo::serverinfo_syncer::Syncer>,
+) -> tidb_variable::domain_slots::OwnerSwitch {
+    let owner = Arc::downgrade(owner);
+    Arc::new(move |enable| {
+        let Some(owner) = owner.upgrade() else {
+            return Ok(());
+        };
+        if enable {
+            return owner.campaign_owner(&[]).map_err(tidb_terror::MysqlError::unknown);
+        }
+        if owner.is_owner() {
+            // If there is only one node, we should NOT disable ddl.
+            let servers = server_info.get_all_server_info().map_err(|error| {
+                tidb_ddl_logutil::ddl_logger()
+                    .error("error when GetAllServerInfo", &[tidb_logutil::zap_error(&error)]);
+                tidb_terror::MysqlError::unknown(error)
+            })?;
+            if servers.len() <= 1 {
+                return Err(tidb_terror::MysqlError::from_terror(
+                    &tidb_dbterror::ERR_DDL_SETTING.gen_with_stack_by_args(&[
+                        "disabling".into(),
+                        "can not disable ddl owner when it is the only one tidb instance".into(),
+                    ]),
+                ));
+            }
+        }
+        // disable campaign by interrupting campaignLoop
+        owner.campaign_cancel();
+        Ok(())
+    })
 }
 
 /// Go `ddl.Start`'s owner half.
@@ -1901,7 +1958,7 @@ where
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&owner));
         // The PD journal cutover checks a label rule's ranges against the
         // catalog's tables, read from a fresh snapshot.
-        let catalog: tidb_ddl_pdjournal::owner::CatalogTables = {
+        let journal_catalog: tidb_ddl_pdjournal::owner::CatalogTables = {
             let opener = Arc::clone(&opener);
             Arc::new(move |db: &str| {
                 let mut txn = opener.begin().map_err(|error| error.to_string())?;
@@ -1909,7 +1966,7 @@ where
                 crate::real_tikv_ddl::pd_baseline::catalog_tables(&mut snapshot, db)
             })
         };
-        owner.set_listener(tidb_ddl_pdjournal::owner::with_scheduler(Arc::new(tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::clone(&opener), timeout)), { let pool = Arc::clone(&scheduler.session_pool); Arc::new(move || pool.info_syncer()) }, catalog, &owner, scheduler.clone()));
+        owner.set_listener(tidb_ddl_pdjournal::owner::with_scheduler(Arc::new(tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::clone(&opener), timeout)), { let pool = Arc::clone(&scheduler.session_pool); Arc::new(move || pool.info_syncer()) }, journal_catalog, &owner, scheduler.clone()));
         crate::real_tikv_ddl::add_index_reorg::dist::register_backfill_task(Arc::new(
             crate::real_tikv_ddl::add_index_reorg::dist::BackfillDdl {
                 opener:opener.clone(),timeout,etcd:notifier.clone(),
@@ -1922,6 +1979,20 @@ where
                 }}),
             }
         ));
+        if !tidb_keyspace::is_multi_keyspace_mode() {
+            tidb_variable::domain_slots::set_ddl_switch(ddl_switch(&owner, server_info));
+        }
+        let clean_dead_table_lock_loop = match notifier.as_ref() {
+            Some(etcd) if tidb_config::config_tree::config::table_lock_enabled() => {
+                let cleaner = dead_table_lock_cleaner(&scheduler, submitter.clone(), Arc::clone(&catalog));
+                let (owner, etcd) = (Arc::clone(&owner), Arc::clone(etcd));
+                let worker = sql_worker_thread("ddl-clean-dead-table-lock")
+                    .spawn(move || cleaner.run(owner.as_ref(), &etcd))
+                    .map_err(|error| error.to_string())?;
+                Some(worker)
+            }
+            _ => None,
+        };
         start_owner(owner.as_ref(), campaign_owner, start_mode)?;
         let clean_up_temp_dir_loop = init_ingest_env(&scheduler.session_pool);
         Ok(Self {
@@ -1941,9 +2012,17 @@ where
             min_job_id_stop,
             min_job_id_worker: Mutex::new(Some(min_job_id_worker)),
             clean_up_temp_dir_loop: Mutex::new(clean_up_temp_dir_loop),
+            clean_dead_table_lock_loop: Mutex::new(clean_dead_table_lock_loop),
             job_version_detector: Mutex::new(job_version_detector),
             enable_tiflash_poll: AtomicBool::new(true),
         })
+    }
+
+    /// Test support: one round of Go `startCleanDeadTableLock` when only
+    /// `alive_servers` are alive.
+    pub fn clean_dead_table_lock_for_test(&self, alive_servers: &std::collections::HashSet<String>) {
+        dead_table_lock_cleaner(&self.scheduler, self.submitter.clone(), Arc::clone(&self.schema_sync.catalog))
+            .clean(alive_servers);
     }
 
     /// Go `EnableTiFlashPoll`.
@@ -2004,6 +2083,21 @@ where
         job_context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
         spec: tidb_ddl_jobsubmit::JobSpec,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
+        if let Some(trace_info) = spec.job.trace_info.as_ref().filter(|_| tidb_traceevent::is_enabled(TraceCategory::DDL_JOB)) {
+            let trace_info = trace_info.read();
+            tidb_traceevent::trace_client_event(
+                &tikv_client::trace::current_trace_context(),
+                TraceCategory::DDL_JOB,
+                "ddlDelieverJobTask",
+                vec![
+                    tidb_log::Field::new("ConnID", tidb_log::Value::U64(trace_info.connection_id)),
+                    tidb_log::Field::new(
+                        "SessionAlias",
+                        tidb_log::Value::Str(trace_info.session_alias.to_utf8_lossy_go().to_string()),
+                    ),
+                ],
+            );
+        }
         let twice = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockParallelSameDDLJobTwice")
             .is_some_and(|val| val.bool())
             .then(|| spec.clone());
@@ -2742,6 +2836,7 @@ mod schema_sync_tests {
             waits: Mutex::new(Vec::new()),
             cleaned: Mutex::new(Vec::new()),
         };
+        let retry_waits = std::sync::atomic::AtomicUsize::new(0);
         let run = |id,
                    notifier: Option<&dyn SchemaVersionNotifier>,
                    check: &(dyn Fn() -> Result<(), String> + Sync)| {
@@ -2754,7 +2849,10 @@ mod schema_sync_tests {
                 &test_backfiller(&opener),
                 &barrier,
                 check,
-                &|_| panic!("this job must not wait after an action error"),
+                &|_| {
+                    retry_waits.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
             )
         };
         let before = tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout)
@@ -2779,7 +2877,13 @@ mod schema_sync_tests {
             load_active_persisted_ddl_jobs(opener.clone(), timeout, 0).unwrap()[0].state,
             JobState::QUEUEING
         );
+        assert_eq!(retry_waits.load(Ordering::Relaxed), 0);
         assert!(run(500, Some(&FailedNotifier), &|| Ok(())).is_err());
+        assert_eq!(
+            retry_waits.load(Ordering::Relaxed),
+            1,
+            "a step whose schema version was not synchronized waits before the next try"
+        );
         // The attempt that lost ownership before committing had generated
         // its version in a transaction of its own (Go `setSchemaVersion`),
         // so the committed step takes the next one.
@@ -3955,6 +4059,9 @@ where
             let _ = stop.send(());
             let _ = worker.join();
         }
+        if let Some(worker) = take_slot(&self.clean_dead_table_lock_loop) {
+            let _ = worker.join();
+        }
         self.owner.break_campaign_loop();
         if !self.owner_is_global {
             self.owner.close();
@@ -4865,7 +4972,7 @@ impl IndexBackfiller for KvTableIndexBackfiller {
                     ids: &ids,
                 },
             )
-            .map_err(exchange_validation_internal)?
+            .map_err(LockSqlError::from)?
             .with_new_collation_mode(tidb_datatype::new_collation_enabled());
             return table
                 .reorg_partition_batch(
@@ -4962,7 +5069,7 @@ impl IndexBackfiller for KvTableIndexBackfiller {
                 end,
                 batch_size,
             } | AddIndexReorgWork::Ingest { physical_id,start,end,batch_size } => {
-                let decode = RowDecodeContext::for_write(context);
+                let decode = RowDecodeContext::for_write(context).with_qualifier(&reorg.schema_name.to_string(), reorg.table.name.original());
                 // Go `tableScanWorker.scanRecords`: the ingest scan reads the
                 // rows; the ingest workers encode them (`writeChunk`).
                 if ingest {
@@ -5071,7 +5178,7 @@ impl IndexBackfiller for KvTableIndexBackfiller {
     ) -> Result<(), LockSqlError> {
         let mut storage = ClusterTableStorage::new(buffer.clone(), snapshot);
         let mut probe = cluster_table(table, &AutoIdSource::Unavailable)
-            .map_err(exchange_validation_internal)?;
+            .map_err(LockSqlError::from)?;
         probe.enable_cache(&mut storage).map_err(|error| {
             let error = match error {
                 tidb_table::tables::KvTableError::Mysql(error) => error,
@@ -5151,7 +5258,7 @@ fn reorg_table(
         }
     }
     Ok(cluster_table(&info, &AutoIdSource::Unavailable)
-        .map_err(exchange_validation_internal)?
+        .map_err(LockSqlError::from)?
         .with_new_collation_mode(tidb_datatype::new_collation_enabled()))
 }
 
@@ -5297,7 +5404,7 @@ mod reorg_context_tests {
                 name: ("+08:00".to_owned()).into(),
                 offset_secs: 8 * 3600,
             },
-            SessionTimeZone::Named(chrono_tz::America::New_York),
+            SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("America/New_York").unwrap()),
         ];
         for mode in modes {
             let sql_mode = tidb_mysql::get_sql_mode(mode).expect("a valid SQL mode").0;
@@ -5531,4 +5638,24 @@ mod classic_compatibility_tests {
         reset();
         tidb_vardef::set_legacy_ecdsa_session_token_disabled(original_disabled);
     }
+}
+
+/// Go `deliveryJob`'s event, for a job whose statement had a trace ID.
+fn trace_delivery_job(ctx: &tikv_client::trace::TraceContext, job: &tidb_model::Job) {
+    if !tidb_traceevent::is_enabled(TraceCategory::DDL_JOB) {
+        return;
+    }
+    let trace_id = crate::real_tikv_ddl::job_trace_id(job);
+    if trace_id.is_empty() {
+        return;
+    }
+    tidb_traceevent::trace_client_event(
+        ctx,
+        TraceCategory::DDL_JOB,
+        "deliveryJob",
+        vec![
+            tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)),
+            tidb_log::Field::new("traceID", tidb_log::Value::Str(hex::encode(trace_id))),
+        ],
+    );
 }

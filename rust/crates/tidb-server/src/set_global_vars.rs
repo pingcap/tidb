@@ -24,8 +24,8 @@
 //! Dispositions of the rest of Go's function, by name:
 //! * `hostname` — already written: startup calls `sem::disable()`/`enable()`,
 //!   which `SetSysVar` it as Go's do. Not repeated here.
-//! * `version` and `version_comment` — initialized from the same process-wide
-//!   package variables Go updates before this function runs.
+//! * `version` — initialized from the same process-wide package variable Go
+//!   updates before this function runs.
 //! * `tidb_slow_query_file` — the registry's effective default reads the
 //!   same config field (`effective_default`).
 //! * Plan-cache sizing (`PreparedPlanCacheMaxMemory`) — no prepared-plan
@@ -54,12 +54,17 @@ pub fn set_global_vars_for_keyspace(config: &NodeConfig, globals: &GlobalSysvars
 /// The `setGlobalVars` writes to a keyspace's sysvar registry.
 fn seed_registry(config: &NodeConfig, globals: &GlobalSysvars) {
     globals.set_sys_var("version", tidb_mysql::runtime_versions().server_version);
+    let version_comment = &config.global_config.version_comment;
     globals.set_sys_var(
         "version_comment",
-        format!(
-            "TiDB Server (Apache License 2.0) {} Edition, MySQL 8.0 compatible",
-            tidb_versioninfo::tidb_edition()
-        ),
+        if version_comment.is_empty() {
+            format!(
+                "TiDB Server (Apache License 2.0) {} Edition, MySQL 8.0 compatible",
+                tidb_versioninfo::tidb_edition()
+            )
+        } else {
+            version_comment.clone()
+        },
     );
     if !config.global_config.performance.enable_stats_cache_mem_quota {
         tidb_logutil::bg_logger().warn(
@@ -118,9 +123,6 @@ fn seed_registry(config: &NodeConfig, globals: &GlobalSysvars) {
         globals.set_sys_var(tidb_vardef::tidb_vars::TIDB_SERVICE_SCOPE, scope);
     }
     let source = &config.global_config;
-    if source.split_table {
-        tidb_ddl::ENABLE_SPLIT_TABLE_REGION.store(1, std::sync::atomic::Ordering::Relaxed);
-    }
     let on_off = |enabled: bool| if enabled { "ON" } else { "OFF" }.to_owned();
     // Go `variable.SetSysVar(vardef.TiDBForcePriority,
     // mysql.Priority2Str[mysql.Str2Priority(cfg.Instance.ForcePriority)])`.
@@ -177,6 +179,24 @@ fn seed_registry(config: &NodeConfig, globals: &GlobalSysvars) {
 /// The process settings `setGlobalVars` seeds directly, bypassing the
 /// registry: once per node.
 fn seed_process_settings(config: &NodeConfig) {
+    let source = &config.global_config;
+    if source.split_table {
+        tidb_ddl::ENABLE_SPLIT_TABLE_REGION.store(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    // Go `plannercore.AllowCartesianProduct.Store(cfg.Performance.CrossJoin)`.
+    tidb_planner::optimizer::ALLOW_CARTESIAN_PRODUCT.store(source.performance.cross_join, std::sync::atomic::Ordering::Relaxed);
+    // Go `bindinfo.Lease = parseDuration(cfg.Performance.BindInfoLease)`.
+    tidb_bindinfo::binding_operator::set_lease(config.bind_info_lease);
+    tidb_stats::RATIO_OF_PSEUDO_ESTIMATE.store(source.performance.pseudo_estimate_ratio);
+    // Go `atomic.StoreUint64(&transaction.CommitMaxBackoff,
+    // uint64(parseDuration(cfg.TiKVClient.CommitTimeout).Seconds()*1000))`.
+    tikv_client::COMMIT_MAX_BACKOFF.store(
+        u64::try_from(config.commit_timeout.as_millis()).unwrap_or(u64::MAX),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    tikv_client::set_region_cache_ttl_secs(i64::from(source.tikv_client.region_cache_ttl));
+    tidb_datatype::set_strict_integer_display_width(source.deprecate_integer_display_width);
+    tidb_chunk::alloc::init_chunk_alloc_size(source.tidb_max_reuse_chunk, source.tidb_max_reuse_column);
     let instance = &config.global_config.instance;
     // Go: `vardef.ServiceScope.Store(strings.ToLower(cfg.Instance.TiDBServiceScope))`.
     if !instance.tidb_service_scope.is_empty() {
@@ -308,8 +328,11 @@ mod tests {
         );
 
         // Another keyspace opens: its registry is seeded, the process kept.
+        let previous_timeout = tikv_client::COMMIT_MAX_BACKOFF.load(SeqCst);
+        tikv_client::COMMIT_MAX_BACKOFF.store(1234, SeqCst);
         let tenant = GlobalSysvars::before_domain().with_keyspace_vardef();
         set_global_vars_for_keyspace(&config, &tenant);
+        assert_eq!(tikv_client::COMMIT_MAX_BACKOFF.swap(previous_timeout, SeqCst), 1234);
         assert_eq!(tenant.get("port").expect("readable"), "4159");
         assert_eq!(
             (
@@ -324,6 +347,49 @@ mod tests {
         set_global_vars(&config, &GlobalSysvars::before_domain());
         assert_eq!(tidb_vardef::PROCESS_GENERAL_LOG.load(SeqCst), config.global_config.instance.tidb_general_log);
         assert_eq!(tidb_vardef::DDL_SLOW_OPR_THRESHOLD.load(SeqCst), config.global_config.instance.ddl_slow_opr_threshold);
+    }
+
+    /// Go's `setGlobalVars`/`main`: every configured value reaches the
+    /// process variable its owner reads.
+    #[test]
+    fn set_global_vars_stores_the_configured_process_values() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let configure = |change: fn(&mut tidb_config::config_tree::config::Config)| {
+            let config = NodeConfig::with_defaults(
+                |config| {
+                    config.store = tidb_config::store::StoreType("unistore".to_owned());
+                    change(config);
+                },
+                NodeOptions::default(),
+            )
+            .expect("parses");
+            let globals = GlobalSysvars::before_domain();
+            set_global_vars(&config, &globals);
+            globals
+        };
+        let globals = configure(|_| {});
+        assert!(globals.get("version_comment").expect("readable").starts_with("TiDB Server"));
+        // Go's `performance.pseudo-estimate-ratio` default, not the
+        // package's 0.7; `tikv-client.commit-timeout` defaults to 41s.
+        assert_eq!(tidb_stats::RATIO_OF_PSEUDO_ESTIMATE.load(), 0.8);
+        assert_eq!(tikv_client::COMMIT_MAX_BACKOFF.load(Relaxed), 41_000);
+        assert_eq!(tidb_bindinfo::binding_operator::lease(), std::time::Duration::from_secs(3));
+        assert!(tidb_datatype::strict_integer_display_width());
+        let globals = configure(|config| {
+            config.version_comment = "mine".to_owned();
+            config.performance.pseudo_estimate_ratio = 0.5;
+            config.performance.bind_info_lease = "7s".to_owned();
+            config.performance.cross_join = false;
+            config.tikv_client.commit_timeout = "9s".to_owned();
+            config.deprecate_integer_display_width = false;
+        });
+        assert_eq!(globals.get("version_comment").expect("readable"), "mine");
+        assert_eq!(tidb_stats::RATIO_OF_PSEUDO_ESTIMATE.load(), 0.5);
+        assert_eq!(tikv_client::COMMIT_MAX_BACKOFF.load(Relaxed), 9_000);
+        assert_eq!(tidb_bindinfo::binding_operator::lease(), std::time::Duration::from_secs(7));
+        assert!(!tidb_planner::optimizer::ALLOW_CARTESIAN_PRODUCT.load(Relaxed));
+        assert!(!tidb_datatype::strict_integer_display_width());
+        configure(|_| {});
     }
 
     /// `TestSetGlobalVars` (`cmd/tidb-server/main_test.go:97`), transcreated

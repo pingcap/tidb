@@ -94,10 +94,18 @@ impl TransactionReadError for TikvMemBufferError {
     }
 }
 
-fn map_read_error(error: TikvStaticError) -> TikvMemBufferError {
-    match error {
-        TikvStaticError::NotExist => TikvMemBufferError::NotFound,
-        other => TikvMemBufferError::Backend(other.to_string()),
+/// Go `derr.ToTiDBErr`. A pipelined buffer reads its flushed rows back from
+/// the store, whose errors keep their SQL identity.
+fn map_read_error(error: impl Into<tikv_client::Error>) -> TikvMemBufferError {
+    let error = error.into();
+    if matches!(error, tikv_client::Error::Static(TikvStaticError::NotExist)) {
+        return TikvMemBufferError::NotFound;
+    }
+    match tidb_store_driver_error::driver_error::to_tidb_err(&error) {
+        tidb_store_driver_error::driver_error::ConvertedDriverError::Terror(error) => TikvMemBufferError::Kv(error),
+        tidb_store_driver_error::driver_error::ConvertedDriverError::Passthrough => {
+            TikvMemBufferError::Backend(error.to_string())
+        }
     }
 }
 

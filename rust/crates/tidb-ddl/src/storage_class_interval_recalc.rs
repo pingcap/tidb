@@ -90,7 +90,7 @@ pub(crate) fn eval_storage_class_interval_changes(
     };
     let partition = partition.read().clone();
     let columns = tbl_info.columns.iter_deref().collect::<Vec<_>>();
-    let spec = tidb_table::table_from_meta::partition_spec_for(&columns, &partition)?;
+    let spec = tidb_table::table_from_meta::partition_spec_for(tbl_info.name.original(), &columns, &partition)?;
     let partitions = partition.definitions.snapshot();
     let partition_refs = partitions.iter().collect::<Vec<_>>();
     // Go matches under a fresh `exprstatic.NewExprContext()`.
@@ -470,7 +470,7 @@ mod tests {
                 .unwrap();
         let partition = info.partition.as_ref().unwrap().read().clone();
         let columns = info.columns.iter_deref().collect::<Vec<_>>();
-        let spec = tidb_table::table_from_meta::partition_spec_for(&columns, &partition).unwrap();
+        let spec = tidb_table::table_from_meta::partition_spec_for("t", &columns, &partition).unwrap();
         let definitions = partition.definitions.snapshot();
         let refs = definitions.iter().collect::<Vec<_>>();
         let classes = tidb_ddl_build::storage_class::build_storage_class_for_partitions(

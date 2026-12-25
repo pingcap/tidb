@@ -23,8 +23,11 @@ pub enum TokenKind {
     Invalid,
     /// An identifier (bare, backtick-quoted, or ANSI double-quoted).
     Ident,
-    /// A recognized keyword or builtin-function keyword.
+    /// A recognized keyword.
     Keyword,
+    /// The name of a function with its own grammar, directly before its `(`
+    /// (Go `btFuncTokenMap`): `COUNT(`, `NOW(`. It is never a name.
+    BuiltinFunc,
     /// A character-set introducer immediately preceding a string literal
     /// (`_utf8mb4'x'`, `_latin1'x'`, `N'x'`/`n'x'`) — a GENUINELY DIFFERENT
     /// token class from [`TokenKind::Keyword`] in real TiDB's own scanner
@@ -68,7 +71,8 @@ pub struct BorrowedToken<'a> {
     pub end_offset: usize,
     /// The same text as the owned token, sharing raw spans when possible.
     pub text: std::borrow::Cow<'a, str>,
-    /// The keyword a [`TokenKind::Keyword`] token is, so consumers compare
+    /// The word a [`TokenKind::Keyword`] or [`TokenKind::BuiltinFunc`] token
+    /// is, so consumers compare
     /// keywords as integers; [`crate::KeywordId::NONE`] for every other token.
     pub keyword: crate::KeywordId,
 }
@@ -99,7 +103,7 @@ impl Token {
             // SAME `KW:<name>` label `godump` uses for a plain keyword —
             // confirmed via the existing `charset_introducer` lexer test,
             // unaffected by promoting this out of `TokenKind::Keyword`.
-            TokenKind::Keyword | TokenKind::CharsetIntroducer => {
+            TokenKind::Keyword | TokenKind::BuiltinFunc | TokenKind::CharsetIntroducer => {
                 format!("KW:{}", ascii_upper(&self.text))
             }
             TokenKind::Str => "STR".to_string(),

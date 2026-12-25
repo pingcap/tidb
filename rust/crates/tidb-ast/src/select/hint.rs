@@ -315,39 +315,15 @@ pub enum HintKind {
         /// [`HintTable::qb_name`].
         views: Vec<HintTable>,
     },
-    /// `NAME([@qb_name] STORE_TYPE[table, ...], STORE_TYPE2[table, ...],
-    /// ...)` — `READ_FROM_STORAGE`. `STORE_TYPE` is always `TIKV` or
-    /// `TIFLASH`, canonicalized to uppercase on restore regardless of
-    /// how it was written (confirmed via `godump restore`:
-    /// `read_from_storage(TiKv[t1])` restores as
-    /// `` READ_FROM_STORAGE(TIKV[`t1`]) ``, real TiDB's own hand-written
-    /// parser DOES preserve the written case internally, per
-    /// `pkg/parser/hintparser.go`'s own `parseStorageHint` comment, but
-    /// its `Restore` uses `WriteKeyWord`, which always uppercases). A
-    /// genuine, real STRUCTURAL asymmetry from every other [`HintKind`]
-    /// here: real TiDB's own `parseStorageHint` produces ONE
-    /// `ast.TableOptimizerHint` PER storage-type group (all sharing the
-    /// SAME `qb_name`, parsed once before the group loop), each
-    /// restoring as its OWN, SEPARATE `` READ_FROM_STORAGE(...) ``
-    /// occurrence — confirmed via `godump restore`:
-    /// `read_from_storage(tikv[t1], tiflash[t2])` restores as
-    /// `` READ_FROM_STORAGE(TIKV[`t1`]) READ_FROM_STORAGE(TIFLASH[`t2`])``,
-    /// TWO separate hint blocks from the ONE written occurrence — so
-    /// [`Hint::restore_into`] special-cases this variant to bypass its
-    /// own generic `NAME(...)` wrapper and print `groups.len()` of them
-    /// directly, space-separated, rather than trying to force this
-    /// one-write/many-print shape through the uniform
-    /// one-`Hint`-per-`parse_one_hint`-call model every other variant
-    /// here already assumes (hints have no execution semantics in this
-    /// crate, so a single `Hint` printing multiple blocks is
-    /// byte-identical to the alternative of `parse_hint_comment`
-    /// pushing multiple `Hint`s per occurrence — the smaller, more
-    /// targeted change).
+    /// `READ_FROM_STORAGE([@qb_name] TIKV[table, ...])`. Go's parser makes a
+    /// hint of its own for every engine the source lists.
     ReadFromStorage {
-        /// The optional leading query-block name, shared by every group.
+        /// The optional leading query-block name.
         qb_name: Option<String>,
-        /// Each `(STORE_TYPE, tables)` group, in written order.
-        groups: Vec<(String, Vec<HintTable>)>,
+        /// `TIKV` or `TIFLASH`, as written.
+        store: String,
+        /// The hinted tables, in written order.
+        tables: Vec<HintTable>,
     },
 }
 
@@ -406,18 +382,80 @@ impl KeywordCase {
     }
 }
 
-fn restore_leading_elements(out: &mut String, elements: &[LeadingElement]) {
+/// How a hint's names and keywords restore.
+#[derive(Clone, Copy)]
+struct HintStyle {
+    keyword_case: KeywordCase,
+    back_quotes: bool,
+    schema_names: bool,
+}
+
+impl HintStyle {
+    const DEFAULT: Self = Self {
+        keyword_case: KeywordCase::Upper,
+        back_quotes: true,
+        schema_names: true,
+    };
+
+    fn write_name(self, out: &mut String, name: &str) {
+        if self.back_quotes {
+            out.push_str(&back_quote(name));
+        } else {
+            out.push_str(name);
+        }
+    }
+
+    /// `@qb `, when the hint names a query block.
+    fn write_query_block(self, out: &mut String, qb_name: Option<&str>) {
+        if let Some(qb_name) = qb_name.filter(|name| !name.is_empty()) {
+            out.push('@');
+            self.write_name(out, qb_name);
+            out.push(' ');
+        }
+    }
+}
+
+fn restore_hint_tables(out: &mut String, tables: &[HintTable], style: HintStyle) {
+    for (index, table) in tables.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        table.restore_into(out, style);
+    }
+}
+
+/// Go `LeadingList.RestoreWithQB`: the hint's query block goes to the first
+/// table, however deep.
+fn restore_leading_elements(
+    out: &mut String,
+    elements: &[LeadingElement],
+    mut qb_name: Option<&str>,
+    style: HintStyle,
+) {
     for (index, element) in elements.iter().enumerate() {
         if index > 0 {
             out.push_str(", ");
         }
         match element {
-            LeadingElement::Table(table) => table.restore_into(out),
+            LeadingElement::Table(table) => {
+                style.write_query_block(out, qb_name.take());
+                table.restore_into(out, style);
+            }
             LeadingElement::Group(group) => {
                 out.push('(');
-                restore_leading_elements(out, group);
+                restore_leading_elements(out, group, qb_name.take(), style);
                 out.push(')');
             }
+        }
+    }
+}
+
+/// The first table of a `LEADING` hint, however deep.
+fn first_leading_table(mut elements: &[LeadingElement]) -> Option<&HintTable> {
+    loop {
+        match elements.first()? {
+            LeadingElement::Table(table) => return Some(table),
+            LeadingElement::Group(group) => elements = group,
         }
     }
 }
@@ -435,12 +473,17 @@ impl Hint {
     /// name keeps its written case and names are not back-quoted.
     pub fn restore_unflagged(&self) -> String {
         let mut out = String::new();
-        self.restore_into_styled(&mut out, self.written_name(), KeywordCase::Written, false);
+        let style = HintStyle {
+            keyword_case: KeywordCase::Written,
+            back_quotes: false,
+            schema_names: true,
+        };
+        self.restore_into_styled(&mut out, self.written_name(), style);
         out
     }
 
     pub(crate) fn restore_into(&self, out: &mut String) {
-        self.restore_into_styled(out, &self.name, KeywordCase::Upper, true);
+        self.restore_into_styled(out, &self.name, HintStyle::DEFAULT);
     }
 
     /// Go `ctx.WriteKeyWord(n.HintName.String())`: the written name unless a
@@ -464,12 +507,12 @@ impl Hint {
             }
             KeywordCase::Written => self.written_name(),
         };
-        self.restore_into_styled(
-            out,
-            hint_name,
-            case,
-            flags.contains(crate::RestoreFlags::NAME_BACK_QUOTES),
-        );
+        let style = HintStyle {
+            keyword_case: case,
+            back_quotes: flags.contains(crate::RestoreFlags::NAME_BACK_QUOTES),
+            schema_names: !flags.contains(crate::RestoreFlags::WITHOUT_SCHEMA_NAME),
+        };
+        self.restore_into_styled(out, hint_name, style);
     }
 
     /// Go `HintName.O` (`HintName.String()`): the name as written.
@@ -503,246 +546,164 @@ impl Hint {
         }
     }
 
-    fn restore_into_styled(
-        &self,
-        out: &mut String,
-        hint_name: &str,
-        keyword_case: KeywordCase,
-        back_quote_names: bool,
-    ) {
-        let back_quote = |name: &str| {
-            if back_quote_names {
-                back_quote(name)
-            } else {
-                name.to_owned()
-            }
-        };
-        // The lexer accepts names by their uppercase spelling. Restore
-        // dispatches on the lowercase written spelling, which can differ
-        // for Unicode names such as HAſH_JOIN. Go still writes the prefix.
-        if self.written_name.as_deref().is_some_and(|written| {
-            !written.is_ascii() && !tidb_mysql::lowercase_equal(written, &self.name)
-        }) {
-            let count = match &self.kind {
-                HintKind::ReadFromStorage { groups, .. } => groups.len(),
-                _ => 1,
-            };
-            for i in 0..count {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                out.push_str(hint_name);
-                out.push('(');
-                if let Some(qb) = self.target_qb_name().filter(|qb| !qb.is_empty()) {
-                    out.push('@');
-                    out.push_str(&back_quote(qb));
-                    out.push(' ');
-                }
-                out.push(')');
-            }
-            return;
-        }
-        // `ReadFromStorage` bypasses the generic `NAME(...)` wrapper
-        // below entirely — see its own doc for why one written
-        // occurrence restores as MULTIPLE separate `NAME(...)` blocks.
-        if let HintKind::ReadFromStorage { qb_name, groups } = &self.kind {
-            // Go's parser emits one TableOptimizerHint per engine group and
-            // `RestoreOptimizerHints` joins them with ", ", so the restored
-            // text must be comma-joined to stay byte-identical.
-            for (i, (store, tables)) in groups.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                out.push_str(hint_name);
-                out.push('(');
-                if let Some(qb) = qb_name {
-                    out.push('@');
-                    out.push_str(&back_quote(qb));
-                    out.push(' ');
-                }
-                // Go `ctx.WriteKeyWord(n.HintData.(CIStr).String())`.
-                out.push_str(&keyword_case.apply(store));
-                // The brackets themselves are only written when at
-                // least one table is present — confirmed via `godump
-                // restore`: a bare `TIKV` with no list at all restores
-                // as bare `TIKV`, not `TIKV[]` (real TiDB's own
-                // `TableOptimizerHint.Restore` only ever writes `[`/`]`
-                // from INSIDE its loop over `n.Tables`, never
-                // unconditionally).
-                if !tables.is_empty() {
-                    out.push('[');
-                    for (j, t) in tables.iter().enumerate() {
-                        if j > 0 {
-                            out.push_str(", ");
-                        }
-                        t.restore_into(out);
-                    }
-                    out.push(']');
-                }
-                out.push(')');
-            }
-            return;
-        }
+    fn restore_into_styled(&self, out: &mut String, hint_name: &str, style: HintStyle) {
         out.push_str(hint_name);
         out.push('(');
+        // Go's scanner knows a hint by its uppercase name, but `Restore` by
+        // the lowercase one, which for `HA\u{17F}H_JOIN` is no hint's: only
+        // the query block is written.
+        let known = self.written_name.as_deref().is_none_or(|written| {
+            written.is_ascii() || tidb_mysql::lowercase_equal(written, &self.name)
+        });
+        let qb_name = self.target_qb_name();
+        if known {
+            self.restore_arguments(out, qb_name, style);
+        } else {
+            style.write_query_block(out, qb_name);
+        }
+        out.push(')');
+    }
+
+    fn restore_arguments(&self, out: &mut String, qb_name: Option<&str>, style: HintStyle) {
         match &self.kind {
-            HintKind::Nullary { qb_name } => {
+            // The hint-level query block goes to the first table, unless that
+            // names its own.
+            HintKind::Leading { elements, .. } => {
+                let on_table = first_leading_table(elements).is_some_and(|table| table.qb_name.is_some());
+                let qb_name = qb_name.filter(|_| !on_table);
+                return restore_leading_elements(out, elements, qb_name, style);
+            }
+            // These hints end right after the query block.
+            HintKind::Nullary { .. } | HintKind::Tables { .. }
+                if !matches!(self.name.as_str(), "SEMI_JOIN_REWRITE" | "WRITE_SLOW_LOG")
+                    && (self.name == "MERGE" || matches!(self.kind, HintKind::Nullary { .. })) =>
+            {
                 if let Some(qb_name) = qb_name {
                     out.push('@');
-                    out.push_str(&back_quote(qb_name));
+                    style.write_name(out, qb_name);
+                }
+                return;
+            }
+            _ => style.write_query_block(out, qb_name),
+        }
+        match &self.kind {
+            HintKind::Nullary { .. } | HintKind::Leading { .. } => {}
+            // Go's `Restore` has no case for the other names.
+            HintKind::Tables { tables, .. } => {
+                if matches!(
+                    self.name.as_str(),
+                    "TIDB_HJ"
+                        | "TIDB_SMJ"
+                        | "TIDB_INLJ"
+                        | "HASH_JOIN"
+                        | "HASH_JOIN_BUILD"
+                        | "HASH_JOIN_PROBE"
+                        | "MERGE_JOIN"
+                        | "INL_JOIN"
+                        | "BROADCAST_JOIN"
+                        | "SHUFFLE_JOIN"
+                        | "INL_HASH_JOIN"
+                        | "INL_MERGE_JOIN"
+                        | "NO_HASH_JOIN"
+                        | "NO_MERGE_JOIN"
+                        | "NO_INDEX_JOIN"
+                        | "NO_INDEX_HASH_JOIN"
+                        | "NO_INDEX_MERGE_JOIN"
+                ) {
+                    restore_hint_tables(out, tables, style);
                 }
             }
-            HintKind::Tables { qb_name, tables } => {
-                if self.name.eq_ignore_ascii_case("MERGE") {
-                    // Go restores MERGE from its argument-less bucket while
-                    // retaining Tables for ParsePlanHints validation.
-                    out.push(')');
-                    return;
-                }
-                if let Some(qb) = qb_name {
-                    out.push('@');
-                    out.push_str(&back_quote(qb));
-                    // Unconditional, even when `tables` is empty —
-                    // matches real TiDB's own `TableOptimizerHint
-                    // .Restore`, which writes this space right after
-                    // the qb name whenever it's present, before ever
-                    // checking whether any table follows.
-                    out.push(' ');
-                }
-                for (i, t) in tables.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
+            HintKind::Index { table, indexes, .. } => {
+                table.restore_into(out, style);
+                // Go writes the space with or without an index, but for
+                // NO_SKIP_SCAN.
+                let first = match self.name.as_str() {
+                    "TIFLASH_LM_FILTER" => ", ",
+                    "NO_SKIP_SCAN" => " ",
+                    _ => {
+                        out.push(' ');
+                        ""
                     }
-                    t.restore_into(out);
-                }
-            }
-            HintKind::Leading { qb_name, elements } => {
-                if let Some(qb) = qb_name {
-                    out.push('@');
-                    out.push_str(&back_quote(qb));
-                    out.push(' ');
-                }
-                restore_leading_elements(out, elements);
-            }
-            HintKind::Index {
-                qb_name,
-                table,
-                indexes,
-            } => {
-                if let Some(qb) = qb_name {
-                    out.push('@');
-                    out.push_str(&back_quote(qb));
-                    out.push(' ');
-                }
-                table.restore_into(out);
-                if !indexes.is_empty() {
-                    out.push(' ');
-                    for (i, idx) in indexes.iter().enumerate() {
-                        if i > 0 {
-                            out.push_str(", ");
-                        }
-                        out.push_str(&back_quote(idx));
-                    }
+                };
+                for (i, index) in indexes.iter().enumerate() {
+                    out.push_str(if i == 0 { first } else { ", " });
+                    style.write_name(out, index);
                 }
             }
             HintKind::SetVar { var_name, value } => {
                 out.push_str(var_name);
                 out.push_str(" = '");
-                out.push_str(&escape_string_literal(value));
+                out.push_str(&double_quotes(value));
                 out.push('\'');
             }
-            HintKind::Bool { qb_name, value } => {
-                if let Some(qb_name) = qb_name {
-                    out.push('@');
-                    out.push_str(&back_quote(qb_name));
-                    out.push(' ');
-                }
-                // Go `TableOptimizerHint.Restore` writes TRUE/FALSE only for
-                // `use_toja` / `use_cascades`; WRITE_SLOW_LOG's value has no
-                // case there and is not written.
-                if self.lower_name() != "write_slow_log" {
-                    out.push_str(if *value { "TRUE" } else { "FALSE" });
-                }
-            }
-            HintKind::Name { qb_name, name } => {
-                if let Some(qb_name) = qb_name {
-                    out.push('@');
-                    out.push_str(&back_quote(qb_name));
-                    out.push(' ');
-                }
-                out.push_str(&back_quote(name));
-            }
-            HintKind::Keyword { qb_name, value } => {
-                if let Some(qb_name) = qb_name {
-                    out.push('@');
-                    out.push_str(&back_quote(qb_name));
-                    out.push(' ');
-                }
-                // Go `ctx.WriteKeyWord(n.HintData.(CIStr).String())`.
-                out.push_str(&keyword_case.apply(value));
-            }
-            HintKind::MemoryQuota { qb_name, bytes } => {
-                if let Some(qb_name) = qb_name {
-                    out.push('@');
-                    out.push_str(&back_quote(qb_name));
-                    out.push(' ');
-                }
+            HintKind::Bool { value, .. } => out.push_str(if *value { "TRUE" } else { "FALSE" }),
+            HintKind::Name { name, .. } => style.write_name(out, name),
+            HintKind::Keyword { value, .. } => out.push_str(&style.keyword_case.apply(value)),
+            HintKind::MemoryQuota { bytes, .. } => {
                 out.push_str(&(bytes / 1_048_576).to_string());
                 out.push_str(" MB");
             }
             HintKind::TimeRange { from, to } => {
                 out.push('\'');
-                out.push_str(&escape_string_literal(from));
+                out.push_str(&double_quotes(from));
                 out.push_str("', '");
-                out.push_str(&escape_string_literal(to));
+                out.push_str(&double_quotes(to));
                 out.push('\'');
             }
-            HintKind::Number { qb_name, value } => {
-                if let Some(qb) = qb_name {
-                    out.push('@');
-                    out.push_str(&back_quote(qb));
-                    out.push(' ');
-                }
-                out.push_str(&value.to_string());
-            }
+            HintKind::Number { .. } => out.push_str(&self.number_text()),
             HintKind::QbName { qb_name, views } => {
-                out.push_str(&back_quote(qb_name));
+                style.write_name(out, qb_name);
                 if !views.is_empty() {
                     out.push_str(" , ");
                     for (i, view) in views.iter().enumerate() {
                         if i > 0 {
                             out.push_str(". ");
                         }
-                        view.restore_into(out);
+                        view.restore_into(out, style);
                     }
                 }
             }
-            HintKind::ReadFromStorage { .. } => {
-                unreachable!("handled by the early return above")
+            HintKind::ReadFromStorage { store, tables, .. } => {
+                out.push_str(&style.keyword_case.apply(store));
+                out.push('[');
+                restore_hint_tables(out, tables, style);
+                out.push(']');
             }
         }
-        out.push(')');
+    }
+
+    /// The argument of `MAX_EXECUTION_TIME`, which Go keeps unsigned, or of
+    /// `NTH_PLAN`, which it keeps signed.
+    pub fn number_text(&self) -> String {
+        match self.kind {
+            HintKind::Number { value, .. } if self.name == "NTH_PLAN" => value.to_string(),
+            HintKind::Number { value, .. } => (value as u64).to_string(),
+            _ => String::new(),
+        }
     }
 }
 
 impl HintTable {
-    fn restore_into(&self, out: &mut String) {
-        if let Some(db) = &self.db_name {
-            out.push_str(&back_quote(db));
+    fn restore_into(&self, out: &mut String, style: HintStyle) {
+        if let Some(db) = self.db_name.as_deref().filter(|_| style.schema_names) {
+            style.write_name(out, db);
             out.push('.');
         }
-        out.push_str(&back_quote(&self.name));
+        style.write_name(out, &self.name);
         if let Some(qb) = &self.qb_name {
             out.push('@');
-            out.push_str(&back_quote(qb));
+            style.write_name(out, qb);
         }
         if !self.partitions.is_empty() {
-            out.push_str(" PARTITION(");
+            out.push_str(match style.keyword_case {
+                KeywordCase::Lower => " partition(",
+                _ => " PARTITION(",
+            });
             for (index, partition) in self.partitions.iter().enumerate() {
                 if index > 0 {
                     out.push_str(", ");
                 }
-                out.push_str(&back_quote(partition));
+                style.write_name(out, partition);
             }
             out.push(')');
         }
@@ -963,16 +924,19 @@ impl crate::Visitable for HintKind {
                 let _ = qb_name;
                 let _ = views;
             }
-            Self::ReadFromStorage { qb_name, groups } => {
-                for value in groups.iter_mut() {
-                    for value in &mut value.1.iter_mut() {
-                        if !crate::Visitable::accept(value, visitor) {
-                            return false;
-                        }
+            Self::ReadFromStorage {
+                qb_name,
+                store,
+                tables,
+            } => {
+                for value in tables.iter_mut() {
+                    if !crate::Visitable::accept(value, visitor) {
+                        return false;
                     }
                 }
                 let _ = qb_name;
-                let _ = groups;
+                let _ = store;
+                let _ = tables;
             }
         }
         visitor.leave(self)
@@ -1053,16 +1017,19 @@ impl crate::Visitable for HintKind {
                 let _ = qb_name;
                 let _ = views;
             }
-            Self::ReadFromStorage { qb_name, groups } => {
-                for value in groups.iter() {
-                    for value in value.1.iter() {
-                        if !crate::Visitable::accept_ref(value, visitor) {
-                            return false;
-                        }
+            Self::ReadFromStorage {
+                qb_name,
+                store,
+                tables,
+            } => {
+                for value in tables.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
                     }
                 }
                 let _ = qb_name;
-                let _ = groups;
+                let _ = store;
+                let _ = tables;
             }
         }
         visitor.leave(self)

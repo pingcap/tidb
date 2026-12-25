@@ -187,6 +187,13 @@ pub fn restore_node_to_canonical_sql(expr: &Expr) -> String {
     )
 }
 
+fn simple_expr_mysql_error(error: &tidb_expr::simple_expr::SimpleExprError) -> MysqlError {
+    match error {
+        tidb_expr::simple_expr::SimpleExprError::Build(error) => tidb_expr::EvalErrorSql::to_mysql_error(error),
+        _ => MysqlError::unknown(error.to_string()),
+    }
+}
+
 /// Go `BuildAndValidateMViewScheduleExpr`: the expression's canonical SQL,
 /// when its type is DATE, DATETIME or TIMESTAMP.
 ///
@@ -201,7 +208,7 @@ pub fn build_and_validate_mview_schedule_expr(
 ) -> Result<String, MysqlError> {
     let sql = restore_node_to_canonical_sql(expr);
     let built = tidb_expr::simple_expr::build_simple_expr(ctx, expr, &tidb_expr::simple_expr::BuildOptions::default())
-        .map_err(|error| MysqlError::unknown(error.to_string()))?;
+        .map_err(|error| simple_expr_mysql_error(&error))?;
     let Some(field_type) = built.static_type() else {
         return Err(MysqlError::unknown(format!("failed to infer expression type for {clause}")));
     };
@@ -285,29 +292,6 @@ pub fn build_mview_refresh_meta(
     }
 }
 
-/// Go `strconv.Quote` (`%q`): a double-quoted string with Go's escapes.
-fn go_quote(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('"');
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{7}' => out.push_str("\\a"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\u{b}' => out.push_str("\\v"),
-            ch if (ch as u32) < 0x20 || ch as u32 == 0x7f => out.push_str(&format!("\\x{:02x}", ch as u32)),
-            ch => out.push(ch),
-        }
-    }
-    out.push('"');
-    out
-}
-
 /// Go master `mviewAttrAlertWarning`.
 pub const MVIEW_ATTR_ALERT_WARNING: &str = "mview_alert_warning";
 /// Go master `mviewAttrAlertOverdue`.
@@ -337,12 +321,12 @@ pub fn parse_mview_attributes(attrs: &str) -> Result<(i64, i64, bool), MysqlErro
         }
         let pos = kv.find('=');
         let Some(pos) = pos.filter(|&pos| pos > 0 && pos < kv.len() - 1) else {
-            return Err(plain(format!("invalid ATTRIBUTES format: {}", go_quote(kv))));
+            return Err(plain(format!("invalid ATTRIBUTES format: {}", tidb_go_strconv::quote_bytes(kv.as_bytes()))));
         };
         let key = tidb_hack::go_to_lower(kv[..pos].trim());
         let value = kv[pos + 1..].trim();
         if key.is_empty() || value.is_empty() {
-            return Err(plain(format!("invalid ATTRIBUTES format: {}", go_quote(kv))));
+            return Err(plain(format!("invalid ATTRIBUTES format: {}", tidb_go_strconv::quote_bytes(kv.as_bytes()))));
         }
         if seen.contains(&key) {
             return Err(plain(format!("duplicate ATTRIBUTES key: {key}")));
@@ -638,7 +622,7 @@ pub fn eval_materialized_schedule_expr(
     )
     .map_err(|error| MysqlError::unknown(error.compatibility_message(expr_sql)))?;
     let built = tidb_expr::simple_expr::build_simple_expr(&ctx, &expr, &tidb_expr::simple_expr::BuildOptions::default())
-        .map_err(|error| MysqlError::unknown(error.to_string()))?;
+        .map_err(|error| simple_expr_mysql_error(&error))?;
     let value = built.eval(&ctx, tidb_chunk::row::Row::empty()).map_err(|error| tidb_expr::EvalErrorSql::to_mysql_error(&error))?;
     let wrong = |what: &str| {
         MysqlError::unknown(format!(

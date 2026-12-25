@@ -83,7 +83,7 @@ pub(super) fn extremum(
     }
     let allocate = matches!(
         domain,
-        EvalType::Datetime | EvalType::Timestamp | EvalType::Duration
+        EvalType::Datetime | EvalType::Timestamp
     );
     if allocate {
         crate::chunk_executor::allocate(domain, input.num_rows(), result);
@@ -101,8 +101,9 @@ pub(super) fn extremum(
         result.merge_nulls(&[&buffer]);
         let source = buffer.raw_cells();
         match domain {
-            // Go's integer extrema always compare the signed carriers.
-            EvalType::Int => replace_extremum(result, source.fixed_cells(), wanted, |a, b| {
+            // Go's integer extrema always compare the signed carriers, and its
+            // TIME ones the nanoseconds.
+            EvalType::Int | EvalType::Duration => replace_extremum(result, source.fixed_cells(), wanted, |a, b| {
                 Some(i64::from_ne_bytes(a).cmp(&i64::from_ne_bytes(b)))
             }),
             // Go's extrema use < and >, retaining the first argument on NaN
@@ -115,7 +116,7 @@ pub(super) fn extremum(
             }),
             _ => {}
         }
-        if matches!(domain, EvalType::Int | EvalType::Real | EvalType::Decimal) {
+        if !allocate {
             continue;
         }
         for i in 0..input.num_rows() {

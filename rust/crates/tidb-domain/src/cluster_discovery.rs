@@ -41,11 +41,7 @@ impl PdClusterDiscovery {
             http: tidb_store_driver_txn::cluster_http::internal_http_client(security)?,
             store,
             timeout,
-            scheme: if security.is_tls_enabled() {
-                "https"
-            } else {
-                "http"
-            },
+            scheme: tidb_store_driver_txn::cluster_http::internal_http_schema(security),
         })
     }
 

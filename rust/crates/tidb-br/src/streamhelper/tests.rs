@@ -1276,3 +1276,85 @@ fn test_get_log_backup_flush_interval_from_tikv_config() {
     let err = get_log_backup_flush_interval_from_tikv_config(&ctx, &fetch(vec![])).unwrap_err();
     assert!(err.to_string().contains("no TiKV config found"), "{err}");
 }
+
+/// Every scan of a page is counted, as Go's defer does.
+#[test]
+fn a_page_scan_is_counted() {
+    let regions = ConstantRegions(vec![RegionWithLeader::default()]);
+    let count = || {
+        tidb_metrics::log_backup::REGION_CHECKPOINT_FAILURE.with_label_values(&["retryable-scan-region"]).get()
+    };
+    let before = count();
+    iterate_region(&regions, b"", b"").next(&Context::background()).unwrap();
+    assert!(count() > before);
+}
+
+/// A store that accepts every request and never answers.
+struct SilentStore;
+
+#[tonic::async_trait]
+impl tidb_proto::logbackup::log_backup_server::LogBackup for SilentStore {
+    type SubscribeFlushEventStream = std::pin::Pin<
+        Box<
+            dyn tonic::codegen::tokio_stream::Stream<
+                    Item = std::result::Result<tidb_proto::logbackup::SubscribeFlushEventResponse, tonic::Status>,
+                > + Send,
+        >,
+    >;
+    async fn get_last_flush_ts_of_region(
+        &self,
+        _: tonic::Request<tidb_proto::logbackup::GetLastFlushTsOfRegionRequest>,
+    ) -> std::result::Result<tonic::Response<tidb_proto::logbackup::GetLastFlushTsOfRegionResponse>, tonic::Status> {
+        std::future::pending().await
+    }
+    async fn subscribe_flush_event(
+        &self,
+        _: tonic::Request<tidb_proto::logbackup::SubscribeFlushEventRequest>,
+    ) -> std::result::Result<tonic::Response<Self::SubscribeFlushEventStream>, tonic::Status> {
+        std::future::pending().await
+    }
+    async fn flush_now(
+        &self,
+        _: tonic::Request<tidb_proto::logbackup::FlushNowRequest>,
+    ) -> std::result::Result<tonic::Response<tidb_proto::logbackup::FlushNowResponse>, tonic::Status> {
+        std::future::pending().await
+    }
+}
+
+/// A store that never answers holds neither the subscription, which Go opens
+/// without waiting, nor a call or a receive whose context ends.
+#[test]
+fn a_silent_store_does_not_hold_the_advancer() {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap(),
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    runtime.spawn(
+        tonic::transport::Server::builder()
+            .add_service(tidb_proto::logbackup::log_backup_server::LogBackupServer::new(SilentStore))
+            .serve(addr),
+    );
+    let conn = loop {
+        let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{addr}")).unwrap();
+        match runtime.block_on(endpoint.connect()) {
+            Ok(conn) => break conn,
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    let client = super::advancer_env::GrpcLogBackupClient { conn, runtime };
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (ctx, cancel) = Context::with_cancel(&Context::background());
+        let mut stream = client.subscribe_flush_event(&ctx, Default::default()).unwrap();
+        cancel.cancel();
+        let received = stream.recv().unwrap_err().to_string();
+        let (ctx, _cancel) = Context::with_timeout(&Context::background(), Duration::from_millis(50));
+        let called = client.get_last_flush_ts_of_region(&ctx, Default::default()).unwrap_err().to_string();
+        let _ = done.send((received, called));
+    });
+    let (received, called) = finished.recv_timeout(Duration::from_secs(20)).expect("the client waits for the store");
+    assert!(received.contains("context canceled"), "{received}");
+    assert_eq!(called, "context deadline exceeded");
+}

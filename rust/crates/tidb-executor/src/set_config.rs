@@ -191,7 +191,7 @@ pub fn convert_config_item_2_json(
             }
         }
         (Datum::Real(f) | Datum::Float32(f), EvalType::Real) => {
-            tidb_goruntime::go_strconv::format_float(*f, b'g', -1, 64)
+            tidb_go_strconv::format_float(*f, b'g', -1, 64)
         }
         (Datum::Decimal(d), EvalType::Decimal) => d.to_string(),
         _ => return Err(errorf("unsupported config value type".to_owned())),

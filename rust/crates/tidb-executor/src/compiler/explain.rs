@@ -28,6 +28,60 @@ use tidb_ast::Stmt;
 
 use crate::{DriverError, StmtOutput};
 
+/// The format an EXPLAIN names, or Go's refusal of it: the preprocessor's
+/// unknown name and `buildExplainPlan`'s formats that need ANALYZE or refuse it.
+///
+/// # Errors
+///
+/// Go's message for the format.
+pub fn explain_format(explain: &tidb_ast::ExplainStmt) -> Result<crate::ExplainFormat, DriverError> {
+    if explain.format.is_empty() {
+        // go's schema builder answers an EMPTY format from its `default:`
+        // arm with the unsupported-format 1105 (oracle:
+        // `EXPLAIN FORMAT=''` answers
+        // `explain format '' is not supported now`).
+        return Err(DriverError::unsupported(format!(
+            "explain format '{}' is not supported now",
+            explain.format
+        )));
+    }
+    // Go `buildExplain`: the true-cardinality cost format needs the
+    // actual row counts only ANALYZE produces.
+    if !explain.analyze && explain.format.eq_ignore_ascii_case("true_card_cost") {
+        return Err(DriverError::unsupported(format!(
+            "'explain format=true_card_cost' cannot work without 'analyze', please use \
+             'explain analyze format=true_card_cost'"
+        )));
+    }
+    // Go `buildExplainPlan`: RU output needs the execution only ANALYZE
+    // produces.
+    if !explain.analyze && explain.format.eq_ignore_ascii_case("ru") {
+        return Err(DriverError::unsupported(
+            "'explain format=ru' cannot work without 'analyze', please use 'explain analyze format=ru'".to_owned(),
+        ));
+    }
+    if explain.analyze && explain.format.eq_ignore_ascii_case("vars") {
+        return Err(DriverError::unsupported(
+            "'explain format=vars' only works on a statement, without 'analyze' or 'explore'",
+        ));
+    }
+    let Some(format) = crate::ExplainFormat::parse(&explain.format) else {
+        // go `plannererrors.ErrUnknownExplainFormat` (1791) names the
+        // format it could not match (oracle: `EXPLAIN FORMAT='tree'`
+        // answers `Unknown EXPLAIN format name: 'tree'`).
+        return Err(DriverError::from(
+            tidb_plannererrors::ERR_UNKNOWN_EXPLAIN_FORMAT
+                .gen_with_stack_by_args(&[explain.format.clone().into()]),
+        ));
+    };
+    if explain.analyze && matches!(format, crate::ExplainFormat::PlanTree) {
+        return Err(DriverError::unsupported(
+            "explain format 'plan_tree' with analyze is not supported now",
+        ));
+    }
+    Ok(format)
+}
+
 /// Go `ExplainExec` over the compiled statement, with the plan caches and hints it plans through.
 pub trait ExplainCompile: super::CompilerSession {
     // Go's preprocessor rejects an unrecognized format name with this exact
@@ -58,6 +112,9 @@ pub trait ExplainCompile: super::CompilerSession {
         // planned (`buildExplain` builds no target plan for EXPLORE).
         if let Some(sql_or_digest) = match &explain.target {
             tidb_ast::ExplainTarget::ExploreStatement(statement) => {
+                // Go's `Preprocess` walks the explored statement too.
+                tidb_planner::preprocess::preprocess_traced(statement, self.preprocess_context())
+                    .map_err(crate::driver::planner_error_to_driver)?;
                 let text = String::from_utf8_lossy(statement.text()).into_owned();
                 if text.is_empty() {
                     return Err(DriverError::Mysql(crate::driver::MysqlError::unknown(
@@ -76,48 +133,11 @@ pub trait ExplainCompile: super::CompilerSession {
             }
             _ => None,
         } {
+            self.stmt_ctx_shared().set_reading_rows();
             let plans = self.explore_plans_for_sql(&sql_or_digest, explain.analyze)?;
             return Ok(Some(explore_output(&plans)));
         }
-        if explain.format.is_empty() {
-            // go's schema builder answers an EMPTY format from its `default:`
-            // arm with the unsupported-format 1105 (oracle:
-            // `EXPLAIN FORMAT=''` answers
-            // `explain format '' is not supported now`).
-            return Err(DriverError::unsupported(format!(
-                "explain format '{}' is not supported now",
-                explain.format
-            )));
-        }
-        // Go `buildExplain`: the true-cardinality cost format needs the
-        // actual row counts only ANALYZE produces.
-        if !explain.analyze && explain.format.eq_ignore_ascii_case("true_card_cost") {
-            return Err(DriverError::unsupported(format!(
-                "'explain format=true_card_cost' cannot work without 'analyze', please use \
-                 'explain analyze format=true_card_cost'"
-            )));
-        }
-        // Go `buildExplainPlan`: RU output needs the execution only ANALYZE
-        // produces.
-        if !explain.analyze && explain.format.eq_ignore_ascii_case("ru") {
-            return Err(DriverError::unsupported(
-                "'explain format=ru' cannot work without 'analyze', please use 'explain analyze format=ru'".to_owned(),
-            ));
-        }
-        let Some(format) = crate::ExplainFormat::parse(&explain.format) else {
-            // go `plannererrors.ErrUnknownExplainFormat` (1791) names the
-            // format it could not match (oracle: `EXPLAIN FORMAT='tree'`
-            // answers `Unknown EXPLAIN format name: 'tree'`).
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_UNKNOWN_EXPLAIN_FORMAT
-                    .gen_with_stack_by_args(&[explain.format.clone().into()]),
-            ));
-        };
-        if explain.analyze && matches!(format, crate::ExplainFormat::PlanTree) {
-            return Err(DriverError::unsupported(
-                "explain format 'plan_tree' with analyze is not supported now",
-            ));
-        }
+        let format = explain_format(explain)?;
         // Go `buildExplain`: `explain [analyze] '<plan digest>'` explains the
         // statement summary's hinted statement for that digest.
         let hinted;
@@ -135,7 +155,22 @@ pub trait ExplainCompile: super::CompilerSession {
         // normalizing), so `EXPLAIN <query>` shows the plan the binding
         // produces -- which is how TiDB's own `bindinfo` suite checks that a
         // binding took effect at all.
-        let bound = self.bind_statement_hints(target);
+        let mut binding = self.bind_explained_statement(target);
+        let mut notes_binding = None;
+        let bound = binding.as_mut().and_then(|binding| {
+            notes_binding = Some((format!("Using the bindSQL: {}", binding.bind_sql), binding.replaced_hints_warning()));
+            binding.statement.take()
+        });
+        // Go `optimizeNoCache` reports the binding once the statement is
+        // planned with it.
+        let note_binding = |ctx: &crate::StmtContext| {
+            if let Some((note, warning)) = &notes_binding {
+                ctx.append_planner_note(note.clone());
+                if let Some(warning) = warning {
+                    ctx.append_warning_parts(1105, warning);
+                }
+            }
+        };
         if let Some(bound) = bound.as_ref() {
             self.apply_set_var_hints(bound)?;
         }
@@ -194,7 +229,7 @@ pub trait ExplainCompile: super::CompilerSession {
         let mut ctx = self.with_plan_privilege_check(ctx, target)?;
         // Go `buildExplain` optimizes the target through `optimizeNoCache`,
         // which plans a target that is not read-only without TiFlash.
-        if self.tiflash_engine_removed_due_to_strict_sql_mode(target) {
+        if self.tiflash_engine_removed_due_to_strict_sql_mode(target.is_read_only(true)) {
             ctx = ctx.with_tiflash_engine_removed_due_to_strict_sql_mode();
         }
         let ctx = match target {
@@ -214,23 +249,64 @@ pub trait ExplainCompile: super::CompilerSession {
         } else {
             ctx
         };
+        // Go `buildExplain` for FORMAT = 'plan_cache' optimizes the statement
+        // through the non-prepared plan cache (`OptimizeAstNode`, not
+        // `OptimizeAstNodeNoCache`): what follows explains the plan it gets
+        // over the parameterized statement, whose constants are this
+        // execution's parameters.
+        let cached = if format == crate::ExplainFormat::PlanCache {
+            self.plan_from_non_prepared_cache(target)?
+        } else {
+            None
+        };
+        let (target, ctx, planned) = match &cached {
+            Some((statement, physical, parameters)) => (
+                statement,
+                ctx.with_prepared_params(std::sync::Arc::clone(parameters)),
+                Some(physical),
+            ),
+            None => (target, ctx, None),
+        };
+        let explained = self.explain_target(explain, target, &ctx, planned, &current_db, format);
+        if explained.is_ok() {
+            note_binding(&ctx);
+        }
+        // Planning an `EXPLAIN` raises the same plan-time warnings planning
+        // the statement itself does -- an inapplicable optimizer hint is 1815
+        // under `EXPLAIN` too -- and they stay when it fails afterwards.
+        self.drain_eval_warnings(&ctx);
+        let (columns, rows) = explained?;
         if explain.analyze {
-            if format == crate::ExplainFormat::PlanCache {
-                if let Some(output) =
-                    self.explain_through_non_prepared_cache(target, &ctx, format, true)?
-                {
-                    self.drain_eval_warnings(&ctx);
-                    return Ok(Some(output));
-                }
-            }
-            let (columns, rows) = match target {
-                Stmt::Query(query) => self.with_catalog_retrieving(&ctx, |catalog| match &**query {
+            // The analyzed write ran its executor's `Close` (Go `setMessage`)
+            // and `AddAffectedRows`; the result set's OK packet reports both.
+            self.set_statement_result(ctx.message(), ctx.affected_rows());
+        }
+        Ok(Some(StmtOutput::Rows { columns, rows }))
+    }
+
+    /// The rows of an EXPLAIN whose target -- or its cached plan, `planned` --
+    /// runs or is only planned under `ctx`.
+    fn explain_target(
+        &mut self,
+        explain: &tidb_ast::ExplainStmt,
+        target: &Stmt,
+        ctx: &crate::StmtContext,
+        planned: Option<&std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
+        current_db: &str,
+        format: crate::ExplainFormat,
+    ) -> Result<crate::SelectMeta, DriverError> {
+        if explain.analyze {
+            return Ok(match target {
+                Stmt::Query(_) if planned.is_some() => self.with_catalog_retrieving(ctx, |catalog| {
+                    crate::explain_analyze_physical_plan(planned.expect("matched"), catalog, ctx, format)
+                })?,
+                Stmt::Query(query) => self.with_catalog_retrieving(ctx, |catalog| match &**query {
                     tidb_ast::QueryStmt::Select(select) => {
                         crate::explain_analyze_select_stmt(
                             select,
                             catalog,
-                            &current_db,
-                            &ctx,
+                            current_db,
+                            ctx,
                             format,
                         )
                     }
@@ -238,45 +314,48 @@ pub trait ExplainCompile: super::CompilerSession {
                         crate::explain_analyze_set_opr_stmt(
                             set_opr,
                             catalog,
-                            &current_db,
-                            &ctx,
+                            current_db,
+                            ctx,
                             format,
                         )
                     }
                 })?,
                 Stmt::Dml(dml) => {
                     let analyzed = match &**dml {
-                    tidb_ast::DmlStmt::Insert(insert) => self.retrieving_memory_tables(&ctx, |session| {
+                    tidb_ast::DmlStmt::Insert(insert) => self.retrieving_memory_tables(ctx, |session| {
                         session.with_batch_dml_catalog(|catalog, batch| {
                             crate::explain_analyze_insert_stmt(
                                 insert,
                                 catalog,
-                                &current_db,
-                                &ctx,
+                                current_db,
+                                ctx,
                                 format,
+                                planned.cloned(),
                                 batch,
                             )
                         })
                     })?,
-                    tidb_ast::DmlStmt::Update(update) => self.retrieving_memory_tables(&ctx, |session| {
+                    tidb_ast::DmlStmt::Update(update) => self.retrieving_memory_tables(ctx, |session| {
                         session.with_staged_catalog(|catalog| {
                             crate::explain_analyze_update_stmt(
                                 update,
                                 catalog,
-                                &current_db,
-                                &ctx,
+                                current_db,
+                                ctx,
                                 format,
+                                planned.cloned(),
                             )
                         })
                     })?,
-                    tidb_ast::DmlStmt::Delete(delete) => self.retrieving_memory_tables(&ctx, |session| {
+                    tidb_ast::DmlStmt::Delete(delete) => self.retrieving_memory_tables(ctx, |session| {
                         session.with_batch_dml_catalog(|catalog, batch| {
                             crate::explain_analyze_delete_stmt(
                                 delete,
                                 catalog,
-                                &current_db,
-                                &ctx,
+                                current_db,
+                                ctx,
                                 format,
+                                planned.cloned(),
                                 batch,
                             )
                         })
@@ -301,54 +380,49 @@ pub trait ExplainCompile: super::CompilerSession {
                 }
                 // Go's `DDLExec` ran in `handleNoDelay` before the EXPLAIN
                 // renders (the server node runs the target first).
-                Stmt::Ddl(_) => crate::explain::explain_ddl_plan(&ctx, format, true)?,
+                Stmt::Ddl(_) => crate::explain::explain_ddl_plan(ctx, format, true)?,
                 other => {
                     return Err(DriverError::unsupported(format!(
                         "EXPLAIN ANALYZE of {} is not supported yet",
                         stmt_kind_name(other)
                     )));
                 }
-            };
-            self.drain_eval_warnings(&ctx);
-            // The analyzed write ran its executor's `Close` (Go `setMessage`)
-            // and `AddAffectedRows`; the result set's OK packet reports both.
-            self.set_statement_result(ctx.message(), ctx.affected_rows());
-            return Ok(Some(StmtOutput::Rows { columns, rows }));
+            });
         }
-        if format == crate::ExplainFormat::PlanCache {
-            if let Some(output) =
-                self.explain_through_non_prepared_cache(target, &ctx, format, false)?
-            {
-                self.drain_eval_warnings(&ctx);
-                return Ok(Some(output));
-            }
+        if let Some(physical) = planned {
+            return self.with_catalog_retrieving(ctx, |catalog| {
+                crate::explain_physical_plan(physical, catalog, ctx, format)
+            });
         }
+        // Go `buildExplain`: "Ask the optimizer to record every optimizer
+        // variable and fix control it consults."
+        let relevant = (format == crate::ExplainFormat::Vars).then(tidb_variable::relevant_opt::record_scope);
         let explain_query =
             |query: &tidb_ast::QueryStmt, catalog: &crate::SessionExtendedInfoSchema| match query {
                 tidb_ast::QueryStmt::Select(select) => {
-                    crate::explain_select_stmt(select, catalog, &current_db, &ctx, format)
+                    crate::explain_select_stmt(select, catalog, current_db, ctx, format)
                 }
                 tidb_ast::QueryStmt::SetOpr(set_opr) => {
-                    crate::explain_set_opr_stmt(set_opr, catalog, &current_db, &ctx, format)
+                    crate::explain_set_opr_stmt(set_opr, catalog, current_db, ctx, format)
                 }
             };
         let (columns, rows) = match target {
             Stmt::Query(query) => {
-                self.with_catalog_retrieving(&ctx, |catalog| explain_query(query, catalog))?
+                self.with_catalog_retrieving(ctx, |catalog| explain_query(query, catalog))?
             }
             // A write's plan is the same plan recorder run over the read path
             // the driver's write executes; nothing is executed -- no row is
             // read or written -- which is also what Go does (`EXPLAIN
             // INSERT` inserts no row, captured).
             Stmt::Dml(dml) => match &**dml {
-                tidb_ast::DmlStmt::Insert(insert) => self.with_catalog_retrieving(&ctx, |catalog| {
-                    crate::explain_insert_stmt(insert, catalog, &current_db, &ctx, format)
+                tidb_ast::DmlStmt::Insert(insert) => self.with_catalog_retrieving(ctx, |catalog| {
+                    crate::explain_insert_stmt(insert, catalog, current_db, ctx, format)
                 })?,
-                tidb_ast::DmlStmt::Update(update) => self.with_catalog_retrieving(&ctx, |catalog| {
-                    crate::explain_update_stmt(update, catalog, &current_db, &ctx, format)
+                tidb_ast::DmlStmt::Update(update) => self.with_catalog_retrieving(ctx, |catalog| {
+                    crate::explain_update_stmt(update, catalog, current_db, ctx, format)
                 })?,
-                tidb_ast::DmlStmt::Delete(delete) => self.with_catalog_retrieving(&ctx, |catalog| {
-                    crate::explain_delete_stmt(delete, catalog, &current_db, &ctx, format)
+                tidb_ast::DmlStmt::Delete(delete) => self.with_catalog_retrieving(ctx, |catalog| {
+                    crate::explain_delete_stmt(delete, catalog, current_db, ctx, format)
                 })?,
                 other => {
                     return Err(DriverError::unsupported(format!(
@@ -357,7 +431,7 @@ pub trait ExplainCompile: super::CompilerSession {
                     )));
                 }
             },
-            Stmt::Ddl(_) => crate::explain::explain_ddl_plan(&ctx, format, false)?,
+            Stmt::Ddl(_) => crate::explain::explain_ddl_plan(ctx, format, false)?,
             other => {
                 return Err(DriverError::unsupported(format!(
                     "EXPLAIN of {} is not supported yet",
@@ -365,88 +439,103 @@ pub trait ExplainCompile: super::CompilerSession {
                 )));
             }
         };
-        // Planning an `EXPLAIN` raises the same plan-time warnings planning
-        // the statement itself does -- an inapplicable optimizer hint is 1815
-        // under `EXPLAIN` too, captured -- so the buffer is drained here for
-        // the same reason the `EXPLAIN ANALYZE` arm above drains it. Nothing
-        // is executed on this path, so no evaluation warning can arrive that
-        // Go, which also executes nothing, would not have raised.
-        self.drain_eval_warnings(&ctx);
-        Ok(Some(StmtOutput::Rows { columns, rows }))
+        match relevant.map(|scope| scope.recorded()) {
+            Some(relevant) => self.render_result_for_vars(&relevant),
+            None => Ok((columns, rows)),
+        }
     }
 
-    /// Go `buildExplain` for FORMAT = 'plan_cache': the statement is
-    /// optimized through the non-prepared plan cache (`OptimizeAstNode`, not
-    /// `OptimizeAstNodeNoCache`), and the plan it gets is the one reported.
-    /// A statement the cache refuses says why (`skip non-prepared
-    /// plan-cache: <reason>`, `getPlanFromNonPreparedPlanCache`) and is
-    /// planned as usual: `None` hands it to the ordinary EXPLAIN. ANALYZE
-    /// runs the plan it got.
-    fn explain_through_non_prepared_cache(
+    /// Go `Explain.renderResultForVars`: "lists the optimizer variables and
+    /// fix controls that are relevant to the statement, with their current
+    /// and default values". A fix control that is not set runs at its default.
+    fn render_result_for_vars(
+        &self,
+        relevant: &tidb_variable::relevant_opt::RelevantOpts,
+    ) -> Result<(Vec<(String, tidb_datatype::FieldType)>, Vec<Vec<tidb_datatype::Datum>>), DriverError> {
+        let vars = self.session_vars();
+        let mut rows = Vec::with_capacity(relevant.vars.len() + relevant.fixes.len());
+        for name in &relevant.vars {
+            let default = tidb_variable::sysvar::get_sys_var(name).map_or("", |var| var.value);
+            rows.push(["variable".to_owned(), name.clone(), vars.system_value(name)?.into_owned(), default.to_owned()]);
+        }
+        for (fix, defaults) in &relevant.fixes {
+            let default = defaults.iter().copied().collect::<Vec<_>>().join(",");
+            let value = vars.optimizer_fix_control().get_str(*fix).unwrap_or(&default).to_owned();
+            rows.push(["fix_control".to_owned(), fix.to_string(), value, default]);
+        }
+        let field_type = tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::VarString);
+        Ok((
+            ["type", "name", "value", "default"].map(|name| (name.to_owned(), field_type.clone())).into(),
+            rows.into_iter().map(|row| row.map(tidb_datatype::Datum::new_string_datum).into()).collect(),
+        ))
+    }
+
+    /// Go `getPlanFromNonPreparedPlanCache` for an EXPLAIN: the parameterized
+    /// statement, its plan and its parameters. A statement the cache refuses
+    /// says why (`skip non-prepared plan-cache: <reason>`) and is planned as
+    /// usual: `None`.
+    fn plan_from_non_prepared_cache(
         &mut self,
         target: &Stmt,
-        ctx: &crate::StmtContext,
-        format: crate::ExplainFormat,
-        analyze: bool,
-    ) -> Result<Option<StmtOutput>, DriverError> {
-        let Stmt::Query(query) = target else {
-            return Ok(None);
-        };
-        if !matches!(&**query, tidb_ast::QueryStmt::Select(_))
-            || !self.non_prepared_plan_cache_enabled()
-        {
+    ) -> Result<Option<NonPreparedCachedPlan>, DriverError> {
+        if !self.non_prepared_plan_cache_enabled() {
             return Ok(None);
         }
-        if self.non_prepared_hint_only_refuses(target) {
-            self.append_sql_warning(tidb_context::SqlWarn::with_code(tidb_context::WarningLevel::Warning, 1105,
-                "skip non-prepared plan-cache: plan cache strategy is hint_only and \
-                 use_plan_cache hint is absent"
-                    .to_owned(),
+        let skip = |session: &mut Self, reason: &str| {
+            session.append_sql_warning(tidb_context::SqlWarn::with_code(
+                tidb_context::WarningLevel::Warning,
+                1105,
+                format!("skip non-prepared plan-cache: {reason}"),
             ));
+        };
+        if self.non_prepared_hint_only_refuses(target) {
+            skip(self, "plan cache strategy is hint_only and use_plan_cache hint is absent");
             return Ok(None);
         }
-        let parameterized = match self.parameterize_non_prepared_select_or_refusal(target) {
+        let parameterized = match self.parameterize_non_prepared_or_refusal(target) {
             Ok(parameterized) => parameterized,
             Err(refusal) => {
-                self.append_sql_warning(tidb_context::SqlWarn::with_code(tidb_context::WarningLevel::Warning, 1105,
-                    format!("skip non-prepared plan-cache: {}", refusal.reason),
-                ));
+                skip(self, &refusal.reason);
                 return Ok(None);
             }
         };
-        let Some(execution) = self.bind_non_prepared_select_warning(
-            &parameterized,
-            &parameterized.statement,
-            None,
-            true,
-        )?
-        else {
+        if tidb_hint::contain_table_hint_in_stmt_node(target, "ignore_plan_cache") {
+            // Go `optimizeCache`'s `SetSkipPlanCache`: such a plan is built
+            // for this statement alone, as the ordinary EXPLAIN does.
+            skip(self, "ignore_plan_cache hint used in SQL query");
+            return Ok(None);
+        }
+        let execution = if matches!(target, Stmt::Dml(_)) {
+            self.bind_non_prepared_dml(&parameterized, &parameterized.statement, None, true)?
+                .map(|(execution, _)| execution)
+        } else {
+            self.bind_non_prepared_select_warning(&parameterized, &parameterized.statement, None, true)?
+        };
+        let Some(execution) = execution else {
             return Ok(None);
         };
         for warning in execution.take_planning_warnings() {
             self.append_sql_warning(warning);
         }
-        // The cached plan's constants are this execute's parameters.
-        let ctx = ctx.clone().with_prepared_params(execution.parameters());
-        let rendered = execution.with_plan(|tidb_planner::plan_cache::CachedPlanParts { physical, .. }| {
-            self.with_catalog_retrieving(&ctx, |catalog| {
-                if analyze {
-                    crate::explain_analyze_physical_plan(&mut *physical, catalog, &ctx, format)
-                } else {
-                    crate::explain_physical_plan(&mut *physical, catalog, &ctx, format)
-                }
-            })
+        let planned = execution.with_plan(|tidb_planner::plan_cache::CachedPlanParts { statement, physical, .. }| {
+            (statement.clone(), std::sync::Arc::new(physical.deep_clone()), execution.parameters())
         });
-        let Some(rendered) = rendered else {
-            return Ok(None);
-        };
-        let (columns, rows) = rendered?;
-        self.session_vars_mut().found_in_plan_cache = execution.cache_hit();
-        Ok(Some(StmtOutput::Rows { columns, rows }))
+        if planned.is_some() {
+            self.session_vars_mut().found_in_plan_cache = execution.cache_hit();
+        }
+        Ok(planned)
     }
 }
 
 impl<T: super::CompilerSession> ExplainCompile for T {}
+
+/// A parameterized statement, the plan the non-prepared cache has for it and
+/// the values of its parameters.
+type NonPreparedCachedPlan = (
+    Stmt,
+    std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
+    std::sync::Arc<[tidb_datatype::Datum]>,
+);
 
 /// Names the AST variant behind a refused statement, for a "not supported
 /// yet" message that says WHAT it refused instead of just that it did.

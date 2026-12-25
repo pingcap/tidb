@@ -14,16 +14,15 @@
 
 //! Time-zone inference, loading, construction, and parsing.
 
-use std::collections::HashMap;
 use std::fmt;
-use std::str::FromStr;
-use std::sync::{LazyLock, Once};
+use std::sync::Once;
 use tidb_goruntime::sync::RwLock;
 
 use chrono::{Local, Offset, TimeZone as _, Utc};
-use chrono_tz::Tz;
+use tidb_go_zoneinfo::Location;
 
 use super::ERR_UNKNOWN_TIME_ZONE;
+use tidb_datatype::SessionTimeZone;
 use tidb_terror::TerrorError;
 
 /// The Rust shape of Go's `*time.Location`.
@@ -31,8 +30,8 @@ use tidb_terror::TerrorError;
 pub enum TimeZone {
     /// Go `time.Local` — the process-local zone (`"System"` to MySQL).
     Local,
-    /// An IANA zone (Go `time.LoadLocation`), backed by `chrono-tz`.
-    Named(Tz),
+    /// An IANA zone (Go `time.LoadLocation`).
+    Named(Location),
     /// Go `time.FixedZone(name, offset)`.
     Fixed {
         /// The zone's display name; empty for pure-offset zones.
@@ -40,6 +39,28 @@ pub enum TimeZone {
         /// Seconds east of UTC.
         offset_secs: i32,
     },
+}
+
+/// Go passes the one `*time.Location` around; the datum layer has its own shape
+/// of it, [`SessionTimeZone`].
+impl From<TimeZone> for SessionTimeZone {
+    fn from(zone: TimeZone) -> Self {
+        match zone {
+            TimeZone::Local => Self::Local,
+            TimeZone::Named(zone) => Self::Named(zone),
+            TimeZone::Fixed { name, offset_secs } => Self::Fixed { name: name.into(), offset_secs },
+        }
+    }
+}
+
+impl From<SessionTimeZone> for TimeZone {
+    fn from(zone: SessionTimeZone) -> Self {
+        match zone {
+            SessionTimeZone::Local => Self::Local,
+            SessionTimeZone::Named(zone) => Self::Named(zone),
+            SessionTimeZone::Fixed { name, offset_secs } => Self::Fixed { name: name.into_owned(), offset_secs },
+        }
+    }
 }
 
 /// Error mirroring the source's `fmt.Errorf` failures (`GetSystemTZ`,
@@ -134,7 +155,7 @@ pub fn infer_system_tz() -> String {
                 Err(err) => tracing::error!(%err, "locate timezone files failed"),
             }
         }
-        Ok(tz) if !tz.is_empty() && tz != "UTC" && (tz == "Local" || Tz::from_str(&tz).is_ok()) => {
+        Ok(tz) if !tz.is_empty() && tz != "UTC" && (tz == "Local" || Location::load(&tz).is_ok()) => {
             return tz;
         }
         _ => {} // $TZ="" or "UTC" (or an unloadable name) means UTC.
@@ -142,130 +163,17 @@ pub fn infer_system_tz() -> String {
     "UTC".to_string()
 }
 
-// Go's location cache remembers successful lookups. Canonical IANA names
-// already use chrono-tz's static lookup table.
-static FILE_ZONES: LazyLock<RwLock<HashMap<String, Tz>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
-
 /// Loads a [`TimeZone`] by IANA name (Go `LoadLocation`; `"System"` is the
 /// local zone).
 pub fn load_location(name: &str) -> Result<TimeZone, TimeZoneError> {
     match name {
-        "" | "UTC" => return Ok(TimeZone::Named(Tz::UTC)),
+        "" | "UTC" => return Ok(TimeZone::Named(Location::UTC)),
         "Local" | "System" => return Ok(TimeZone::Local),
         _ => {}
     }
-    Tz::from_str(name)
-        .ok()
-        .or_else(|| {
-            if let Some(zone) = FILE_ZONES.read().unwrap().get(name).copied() {
-                return Some(zone);
-            }
-            let zone = zoneinfo_file_zone(name)?;
-            let mut zones = FILE_ZONES.write().unwrap();
-            Some(*zones.entry(name.to_owned()).or_insert(zone))
-        })
+    Location::load(name)
         .map(TimeZone::Named)
-        .ok_or_else(|| TimeZoneError(format!("invalid name for timezone {name}")))
-}
-
-/// Go `zoneinfo_unix.go`'s `platformZoneSources`.
-const PLATFORM_ZONE_SOURCES: &[&str] = &[
-    "/usr/share/zoneinfo/",
-    "/usr/share/lib/zoneinfo/",
-    "/usr/lib/locale/TZ/",
-    "/etc/zoneinfo",
-];
-
-/// Go `LoadLocation` reads the zone from the file `$ZONEINFO/<name>`, then
-/// from each of [`PLATFORM_ZONE_SOURCES`], so a name resolves wherever the
-/// file system opens a file by it -- `utc` on a case-insensitive macOS
-/// volume, never on a case-sensitive one. The rules here come from
-/// `chrono-tz`, so this answers the zone of the file the file system opened,
-/// by its on-disk name.
-fn zoneinfo_file_zone(name: &str) -> Option<Tz> {
-    // Go: "No valid IANA Time Zone name contains a single dot, much less dot
-    // dot. Likewise, none begin with a slash."
-    if name.contains("..") || name.starts_with('/') || name.starts_with('\\') {
-        return None;
-    }
-    let zoneinfo = std::env::var("ZONEINFO").unwrap_or_default();
-    // A `.zip` $ZONEINFO (Go `loadTzinfoFromZip`) is not read here.
-    let env_source =
-        (!zoneinfo.is_empty() && !zoneinfo.ends_with(".zip")).then_some(zoneinfo.as_str());
-    env_source
-        .into_iter()
-        .chain(PLATFORM_ZONE_SOURCES.iter().copied())
-        .find_map(|source| file_zone_in(std::path::Path::new(source), name))
-}
-
-fn file_zone_in(dir: &std::path::Path, name: &str) -> Option<Tz> {
-    let path = dir.join(name);
-    let metadata = std::fs::symlink_metadata(&path).ok()?;
-    if metadata.is_file() {
-        if let Some(zone) = canonical_file_zone(dir, &path, name) {
-            return Some(zone);
-        }
-    } else if !metadata.is_symlink() || !path.is_file() {
-        return None;
-    }
-    on_disk_zone_name(dir, name).and_then(|actual| Tz::from_str(&actual).ok())
-}
-
-/// Recovers a regular file's spelling without crossing any symlink between
-/// it and the zone directory. A symlink can name a different IANA zone.
-fn canonical_file_zone(dir: &std::path::Path, path: &std::path::Path, name: &str) -> Option<Tz> {
-    let actual = std::fs::canonicalize(path).ok()?;
-    let mut prefix = actual.as_path();
-    for _ in name.split('/') {
-        prefix = prefix.parent()?;
-    }
-    let suffix = actual.strip_prefix(prefix).ok()?.to_str()?;
-    if !suffix.eq_ignore_ascii_case(name) {
-        return None;
-    }
-    let zone = Tz::from_str(suffix).ok()?;
-    // The zoneinfo directory itself can be a link. Only the spelling of
-    // its descendants matters, and their symlinks go through the fallback.
-    for parent in path.ancestors().skip(1).take_while(|&parent| parent != dir) {
-        if std::fs::symlink_metadata(parent).ok()?.is_symlink() {
-            return None;
-        }
-    }
-    Some(zone)
-}
-
-/// The on-disk spelling of `dir/name`, component by component: the entry
-/// spelled exactly so, or else the differently-cased entry that is the same
-/// file the file system opened.
-fn on_disk_zone_name(dir: &std::path::Path, name: &str) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-    let mut current = dir.to_path_buf();
-    let mut parts = Vec::new();
-    for component in name.split('/') {
-        let opened = std::fs::metadata(current.join(component)).ok()?;
-        let entries = std::fs::read_dir(&current)
-            .ok()?
-            .filter_map(|entry| entry.ok()?.file_name().into_string().ok());
-        let mut actual = None;
-        for entry in entries {
-            if entry == component {
-                actual = Some(entry);
-                break;
-            }
-            if actual.is_none()
-                && entry.eq_ignore_ascii_case(component)
-                && std::fs::metadata(current.join(&entry))
-                    .is_ok_and(|meta| meta.dev() == opened.dev() && meta.ino() == opened.ino())
-            {
-                actual = Some(entry);
-            }
-        }
-        let actual = actual?;
-        current.push(&actual);
-        parts.push(actual);
-    }
-    Some(parts.join("/"))
+        .map_err(|_| TimeZoneError(format!("invalid name for timezone {name}")))
 }
 
 /// Returns TiDB's global timezone location (Go `SystemLocation`), the local
@@ -283,7 +191,6 @@ pub fn zone(loc: &TimeZone) -> (String, i64) {
             "System".to_string(),
             i64::from(Local::now().offset().fix().local_minus_utc()),
         ),
-        TimeZone::Named(Tz::UTC) => ("UTC".to_owned(), 0),
         TimeZone::Named(tz) => {
             let offset = tz
                 .offset_from_utc_datetime(&Utc::now().naive_utc())
@@ -513,11 +420,12 @@ mod tests {
         };
         assert_eq!(
             load_location("utc").ok(),
-            opens("utc").then_some(TimeZone::Named(Tz::UTC))
+            opens("utc").then(|| TimeZone::Named(Location::load("utc").unwrap()))
         );
         assert_eq!(
             load_location("asia/shanghai").ok(),
-            opens("asia/shanghai").then_some(TimeZone::Named(Tz::Asia__Shanghai))
+            opens("asia/shanghai")
+                .then(|| TimeZone::Named(Location::load("asia/shanghai").unwrap()))
         );
         assert!(load_location("../zoneinfo/UTC").is_err());
         assert!(load_location("no_such/zone").is_err());
@@ -533,24 +441,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn zoneinfo_symlink_keeps_the_alias_name() {
-        let dir = std::env::temp_dir().join(format!("tidb-zoneinfo-alias-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("UTC"), b"").unwrap();
-        std::os::unix::fs::symlink("UTC", dir.join("GMT")).unwrap();
-        let zone = file_zone_in(&dir, "UTC");
-        let symlink_zone = file_zone_in(&dir, "GMT");
-        std::fs::remove_dir_all(&dir).unwrap();
-
-        assert_eq!(zone, Some(Tz::UTC));
-        assert_eq!(symlink_zone, Some(Tz::GMT));
-    }
-
     /// Source: `pkg/util/timeutil/time_zone_test.go::TestZoneName`.
     #[test]
     fn test_zone_name() {
-        assert_eq!(zone_name(&TimeZone::Named(Tz::UTC)), "UTC");
+        assert_eq!(zone_name(&TimeZone::Named(Location::UTC)), "UTC");
         assert_eq!(
             zone_name(&TimeZone::Fixed {
                 name: String::new(),

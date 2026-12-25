@@ -418,8 +418,8 @@ pub(crate) fn pow(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError>
         value: "DOUBLE",
         expression: format!(
             "pow({}, {})",
-            tidb_goruntime::go_strconv::format_float(b, b'f', -1, 64),
-            tidb_goruntime::go_strconv::format_float(e, b'f', -1, 64)
+            tidb_go_strconv::format_float(b, b'f', -1, 64),
+            tidb_go_strconv::format_float(e, b'f', -1, 64)
         ),
     })
 }
@@ -501,7 +501,7 @@ pub(crate) fn cot(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError>
         value: "DOUBLE",
         expression: format!(
             "cot({})",
-            tidb_goruntime::go_strconv::format_float(x, b'f', -1, 64)
+            tidb_go_strconv::format_float(x, b'f', -1, 64)
         ),
     })
 }
@@ -639,7 +639,7 @@ fn rand_seed(value: &Datum, cols: &dyn Columns) -> Result<i64, EvalError> {
 /// and the warning half is [`report_int_truncation`]'s -- the SAME pair the
 /// string-cast tier already verifies, so the two callers cannot drift.
 fn rand_string_seed(text: &[u8], datum: &Datum, cols: &dyn Columns) -> Result<i64, EvalError> {
-    let seed = crate::cast::str_int_prefix(&crate::string_signature::go_utf8_text(text));
+    let seed = crate::cast::str_int_prefix(&tidb_goruntime::go_utf8_text(text));
     crate::cast::report_int_truncation(datum, cols)?;
     Ok(seed)
 }

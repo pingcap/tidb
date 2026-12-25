@@ -20,8 +20,7 @@ use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
-use tidb_goruntime::sync::{Condvar, Mutex, RwLock};
-use std::time::Duration;
+use tidb_goruntime::sync::RwLock;
 
 use bytes::Bytes;
 use tokio::sync::Notify;
@@ -392,11 +391,6 @@ pub struct CoprRequestLimiter {
     capacity: usize,
     in_use: AtomicUsize,
     available: Notify,
-    blocking_wait: Condvar,
-    blocking_guard: Mutex<()>,
-    /// Drivers that found the limiter full and yielded instead of blocking
-    /// (see `register_waker`); each release wakes one queued driver.
-    waiters: Mutex<std::collections::VecDeque<std::task::Waker>>,
 }
 
 impl fmt::Debug for CoprRequestLimiter {
@@ -415,44 +409,6 @@ impl CoprRequestLimiter {
             capacity,
             in_use: AtomicUsize::new(0),
             available: Notify::new(),
-            blocking_wait: Condvar::new(),
-            blocking_guard: Mutex::new(()),
-            waiters: Mutex::new(std::collections::VecDeque::new()),
-        }
-    }
-
-    /// Registers a driver to wake on the next release. A driver that keeps
-    /// attempts of its own in flight must not wait here while holding their
-    /// tokens (Go's worker holds none while it waits: one synchronous request
-    /// per worker, released before the next acquire), so it yields, settles
-    /// what is pending, and comes back when woken. Re-check `try_acquire`
-    /// after registering: a release between the failed acquire and the
-    /// registration wakes nobody.
-    pub fn register_waker(&self, waker: std::task::Waker) {
-        // FIFO parking: the oldest parked driver is woken first, so a
-        // saturated limiter cannot starve an early registrant. The dedup
-        // keeps one entry per driver across spurious re-polls.
-        let mut waiters = self.waiters.lock().unwrap_or_else(|p| p.into_inner());
-        if !waiters.iter().any(|known| known.will_wake(&waker)) {
-            waiters.push_back(waker);
-        }
-    }
-
-    /// Removes a driver's registration after it acquired a token or finished.
-    /// If release already selected this driver but it leaves a slot free,
-    /// pass the notification to another queued driver.
-    pub fn deregister_waker(&self, waker: &std::task::Waker) {
-        let successor = {
-            let mut waiters = self.waiters.lock().unwrap_or_else(|p| p.into_inner());
-            waiters.retain(|known| !known.will_wake(waker));
-            if self.in_use.load(AtomicOrdering::Acquire) < self.capacity {
-                waiters.pop_front()
-            } else {
-                None
-            }
-        };
-        if let Some(successor) = successor {
-            successor.wake();
         }
     }
 
@@ -517,20 +473,7 @@ impl CoprRequestLimiter {
                 AtomicOrdering::Acquire,
             ) {
                 Ok(_) => {
-                    // One released token admits exactly one waiter: wake the
-                    // OLDEST parked driver (FIFO, no starvation) and keep the
-                    // rest parked. The wake-all herd was the top contended
-                    // futex of the SF50 q10 probe.
-                    let waiter = self
-                        .waiters
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .pop_front();
                     self.available.notify_one();
-                    self.blocking_wait.notify_one();
-                    if let Some(waiter) = waiter {
-                        waiter.wake();
-                    }
                     return;
                 }
                 Err(observed) => current = observed,
@@ -538,39 +481,17 @@ impl CoprRequestLimiter {
         }
     }
 
-    /// Blocks a synchronous coprocessor caller until one request attempt is
-    /// admitted or the supplied cancellation/deadline predicate returns true.
-    ///
-    /// Go's `AcquireWithContext` is synchronous at the client-go request
-    /// boundary. Rust's direct-unary response owner is also synchronous, so a
-    /// small condition-variable wait preserves the same admission contract
-    /// without polling or entering a nested async runtime. Returns `true` when
-    /// the caller should abort, otherwise the caller owns one token and must
-    /// call [`Self::release`].
-    pub fn acquire_blocking_with_context(&self, cancelled: impl Fn() -> bool) -> bool {
-        let mut guard = self
-            .blocking_guard
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        loop {
-            if cancelled() {
-                return true;
-            }
-            if self.try_acquire() {
-                return false;
-            }
-            guard = self
-                .blocking_wait
-                .wait_timeout(guard, Duration::from_millis(1))
-                .map(|(guard, _)| guard)
-                .unwrap_or_else(|poisoned| poisoned.into_inner().0);
-        }
-    }
-
     /// Returns the maximum number of concurrent request attempts.
     #[must_use]
     pub const fn capacity(&self) -> usize {
         self.capacity
+    }
+}
+
+/// The token one request attempt took goes back when the attempt ends.
+impl tikv_client::AttemptCapacity for CoprRequestLimiter {
+    fn release(&self) {
+        CoprRequestLimiter::release(self);
     }
 }
 
@@ -717,6 +638,9 @@ pub struct Request {
     pub schema_version: i64,
     /// Batch-coprocessor marker.
     pub batch_cop: bool,
+    /// Whether the TiFlash nodes chosen must be able to run full-text index
+    /// scans.
+    pub requires_fts: bool,
     /// Statement task ID.
     pub task_id: u64,
     /// Target TiDB server ID.
@@ -853,116 +777,3 @@ pub fn find_keys_in_stage(
 
 /// Default/global replica scope.
 pub const GLOBAL_REPLICA_SCOPE: &str = "global";
-
-#[cfg(test)]
-mod tests {
-    use tidb_goruntime::chan as mpsc;
-    use std::time::Duration;
-
-    use super::new_copr_request_limiter;
-
-    #[test]
-    fn blocking_request_limiter_waits_for_release() {
-        let limiter = new_copr_request_limiter(1).expect("positive capacity");
-        assert!(limiter.try_acquire());
-
-        let waiting = std::sync::Arc::clone(&limiter);
-        let (ready, done) = mpsc::unbounded();
-        let thread = std::thread::spawn(move || {
-            let cancelled = waiting.acquire_blocking_with_context(|| false);
-            ready.send(cancelled).expect("waiting thread is alive");
-            waiting.release();
-        });
-
-        assert!(done.recv_timeout(Duration::from_millis(10)).is_err());
-        limiter.release();
-        assert!(!done
-            .recv_timeout(Duration::from_secs(1))
-            .expect("release wakes the waiting request"));
-        thread.join().expect("waiting thread joins");
-    }
-
-    /// A registered driver is woken by the release that frees a token, and a
-    /// release before registration is not lost to a driver that re-checks.
-    #[test]
-    fn registered_waker_is_woken_by_release() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::task::{Wake, Waker};
-        struct Count(AtomicUsize);
-        impl Wake for Count {
-            fn wake(self: std::sync::Arc<Self>) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-        let count = std::sync::Arc::new(Count(AtomicUsize::new(0)));
-        let waker = Waker::from(std::sync::Arc::clone(&count));
-        let limiter = new_copr_request_limiter(1).expect("positive capacity");
-        assert!(limiter.try_acquire());
-        assert!(!limiter.try_acquire());
-        limiter.register_waker(waker.clone());
-        limiter.register_waker(waker.clone());
-        assert_eq!(count.0.load(Ordering::SeqCst), 0);
-        limiter.release();
-        assert_eq!(
-            count.0.load(Ordering::SeqCst),
-            1,
-            "one wake per registration"
-        );
-        assert!(limiter.try_acquire());
-        limiter.release();
-        assert_eq!(
-            count.0.load(Ordering::SeqCst),
-            1,
-            "a consumed registration stays consumed"
-        );
-    }
-
-    #[test]
-    fn cancelled_selected_limiter_waiter_passes_free_capacity_to_next_driver() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
-        use std::task::{Wake, Waker};
-        struct Count(AtomicUsize);
-        impl Wake for Count {
-            fn wake(self: Arc<Self>) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-        for cancel_before_release in [false, true] {
-            let first = Arc::new(Count(AtomicUsize::new(0)));
-            let second = Arc::new(Count(AtomicUsize::new(0)));
-            let third = Arc::new(Count(AtomicUsize::new(0)));
-            let first_waker = Waker::from(Arc::clone(&first));
-            let second_waker = Waker::from(Arc::clone(&second));
-            let third_waker = Waker::from(Arc::clone(&third));
-            let limiter = new_copr_request_limiter(1).unwrap();
-            assert!(limiter.try_acquire());
-            limiter.register_waker(first_waker.clone());
-            limiter.register_waker(second_waker.clone());
-            limiter.register_waker(third_waker.clone());
-            if cancel_before_release {
-                limiter.deregister_waker(&first_waker);
-                assert_eq!(second.0.load(Ordering::SeqCst), 0);
-                limiter.release();
-                assert_eq!(first.0.load(Ordering::SeqCst), 0);
-            } else {
-                limiter.release();
-                assert_eq!(first.0.load(Ordering::SeqCst), 1);
-                assert_eq!(second.0.load(Ordering::SeqCst), 0);
-                // The selected driver cancels before acquiring. No other
-                // request owns a token whose release could wake the next.
-                limiter.deregister_waker(&first_waker);
-            }
-            assert_eq!(second.0.load(Ordering::SeqCst), 1);
-            assert_eq!(third.0.load(Ordering::SeqCst), 0, "wake only one successor");
-            assert!(limiter.try_acquire());
-            limiter.deregister_waker(&second_waker);
-            assert_eq!(third.0.load(Ordering::SeqCst), 0, "the slot is occupied");
-            limiter.release();
-            assert_eq!(third.0.load(Ordering::SeqCst), 1);
-            assert!(limiter.try_acquire());
-            limiter.deregister_waker(&third_waker);
-            limiter.release();
-        }
-    }
-}

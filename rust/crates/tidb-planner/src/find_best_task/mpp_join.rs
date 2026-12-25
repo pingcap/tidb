@@ -85,6 +85,7 @@ pub(crate) fn mpp_join_head(
                 ctx,
                 "The MPP join hints are in conflict, and you can only specify join method hints that are currently supported by MPP mode now",
             );
+            ctx.reset_hints(op.base.base.id());
             *prefer_join_type = 0;
         } else {
             raise(
@@ -128,7 +129,7 @@ pub(crate) fn mpp_join_head(
 /// Go `canTryMPPJoinForJoin`: both sides reach TiFlash and TiFlash is an
 /// isolation-read engine -- or the strict-SQL-mode removal of TiFlash hides
 /// sources that do have TiFlash replicas.
-fn can_try_mpp_join_for_join(plan: &LogicalPlan, ctx: &DispatchContext<'_>) -> bool {
+pub(super) fn can_try_mpp_join_for_join(plan: &LogicalPlan, ctx: &DispatchContext<'_>) -> bool {
     let has_tiflash = plan.base().has_tiflash();
     (has_tiflash && ctx.tiflash_in_isolation_read)
         || (ctx.tiflash_engine_removed_due_to_strict_sql_mode && has_tiflash_replica_for_mpp(plan, ctx))
@@ -579,6 +580,7 @@ fn try_to_get_mpp_hash_join(
     base.base.set_schema_shared(op.base.base.schema_shared().cloned());
     base.set_children_req_props(children_props.into_iter().collect());
     vec![PhysicalPlan::HashJoin(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalHashJoin {
+        runtime_filter_list: Vec::new(),
         base,
         concurrency: ctx.mpp_join.tiflash_concurrency_factor as usize,
         join_type: op.join_type,

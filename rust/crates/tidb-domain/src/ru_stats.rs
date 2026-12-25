@@ -806,7 +806,7 @@ mod tests {
     use std::cell::RefCell;
 
     use chrono::{FixedOffset, Utc};
-    use chrono_tz::Tz;
+    use tidb_go_zoneinfo::Location;
 
     use super::*;
 
@@ -815,7 +815,7 @@ mod tests {
     /// takes over on the next one after ownership moves.
     #[test]
     fn a_non_owner_round_writes_nothing_and_keeps_the_boundary() {
-        let local = Tz::UTC;
+        let local = Location::UTC;
         let at = Utc
             .with_ymd_and_hms(2026, 10, 8, 13, 30, 0)
             .unwrap()
@@ -835,7 +835,7 @@ mod tests {
     /// exceeds `maxRetryCount`, then still returns the aligned wait.
     #[test]
     fn an_owner_round_retries_a_failing_write_up_to_gos_bound() {
-        let local = Tz::UTC;
+        let local = Location::UTC;
         let at = Utc
             .with_ymd_and_hms(2026, 10, 8, 6, 0, 0)
             .unwrap()
@@ -924,11 +924,11 @@ mod tests {
         }
     }
 
-    fn shanghai() -> Tz {
+    fn shanghai() -> Location {
         "Asia/Shanghai".parse().unwrap()
     }
 
-    fn lord_howe() -> Tz {
+    fn lord_howe() -> Location {
         "Australia/Lord_Howe".parse().unwrap()
     }
 
@@ -940,7 +940,7 @@ mod tests {
     /// case for case, for the two zones the upstream test names explicitly.
     #[test]
     fn get_last_expected_time_matches_upstream_cases() {
-        for tz in [shanghai(), lord_howe(), Tz::UTC] {
+        for tz in [shanghai(), lord_howe(), Location::UTC] {
             check_get_last_expected_time_matches_upstream_cases(tz);
         }
         check_get_last_expected_time_matches_upstream_cases(chrono::Local);
@@ -1095,7 +1095,7 @@ mod tests {
     /// alone, then nothing, then 50 for `default` alone.
     #[test]
     fn write_ru_statistics_day_by_day() {
-        for tz in [shanghai(), lord_howe(), Tz::UTC] {
+        for tz in [shanghai(), lord_howe(), Location::UTC] {
             check_write_ru_statistics_day_by_day(tz);
         }
         check_write_ru_statistics_day_by_day(chrono::Local);
@@ -1167,7 +1167,7 @@ mod tests {
     /// the boundary as inclusive.
     #[test]
     fn gc_boundary_is_inclusive_of_the_endpoint() {
-        for tz in [shanghai(), lord_howe(), Tz::UTC] {
+        for tz in [shanghai(), lord_howe(), Location::UTC] {
             check_gc_boundary(tz);
         }
         check_gc_boundary(chrono::Local);
@@ -1208,7 +1208,7 @@ mod tests {
     /// WRITTEN. An empty table runs no delete at all.
     #[test]
     fn gc_with_no_rows_issues_only_the_count() {
-        let tz = Tz::UTC;
+        let tz = Location::UTC;
         let deps = MockDeps {
             gc_count: Some(0),
             ..MockDeps::default()
@@ -1222,7 +1222,7 @@ mod tests {
     /// TRANSCREATED. Go indexes `rows[0]` without checking the result length.
     #[test]
     fn gc_panics_on_a_missing_count_row_like_go() {
-        let tz = Tz::UTC;
+        let tz = Location::UTC;
         let deps = MockDeps {
             gc_count_missing: true,
             ..MockDeps::default()
@@ -1240,7 +1240,7 @@ mod tests {
     /// undone, as in Go.
     #[test]
     fn gc_stops_at_the_first_failing_batch() {
-        let tz = Tz::UTC;
+        let tz = Location::UTC;
         let deps = MockDeps {
             gc_count: Some(3500),
             // count(*) is statement 1; allow one delete, fail the next.
@@ -1260,7 +1260,7 @@ mod tests {
     /// 24h before `end_time`, even when the writer's interval is not 24h.
     #[test]
     fn the_probe_start_time_uses_the_constant_not_the_writers_interval() {
-        let tz = Tz::UTC;
+        let tz = Location::UTC;
         let mut w = writer(default_and_test_groups(), at(tz, 2024, 5, 1, 7, 30, 0), tz);
         w.interval = Duration::hours(6);
         w.do_write_ru_statistics().unwrap();
@@ -1391,7 +1391,7 @@ mod tests {
     /// a PD group with no infoschema entry is dropped.
     #[test]
     fn fetch_uses_infoschema_identity_and_drops_unknown_groups() {
-        let tz = Tz::UTC;
+        let tz = Location::UTC;
         let deps = MockDeps {
             groups: RefCell::new(vec![
                 ResourceGroupWithRuStats {
@@ -1425,7 +1425,7 @@ mod tests {
     /// `Previous`, so the chain advances by exactly one day per write.
     #[test]
     fn persisted_previous_is_the_old_latest() {
-        let tz = Tz::UTC;
+        let tz = Location::UTC;
         let deps = default_and_test_groups();
         *deps.stored.borrow_mut() = Some(RuStats {
             latest: Some(DailyRuStats {
@@ -1476,7 +1476,7 @@ mod tests {
     /// says the row is already there.
     #[test]
     fn an_already_inserted_bucket_short_circuits_everything() {
-        let tz = Tz::UTC;
+        let tz = Location::UTC;
         let deps = default_and_test_groups();
         *deps.inserted_probe.borrow_mut() = true;
         let w = writer(deps, at(tz, 2024, 5, 1, 3, 0, 0), tz);

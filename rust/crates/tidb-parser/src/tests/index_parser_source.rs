@@ -63,28 +63,6 @@ fn go_parser_column_references_rows_match() {
     ], 10);
 }
 
-/// Go `parseReferenceDef` consumes a bare MATCH token and leaves the
-/// following reference actions intact.  This is a source-fidelity regression:
-/// the clause is ignored when no FULL/PARTIAL/SIMPLE mode follows it.
-#[test]
-fn go_parser_bare_match_reference_clause_is_ignored() {
-    assert_source_cases(
-        &[
-            (
-                "create table a (id int REFERENCES a (id) MATCH)",
-                true,
-                "CREATE TABLE `a` (`id` INT REFERENCES `a`(`id`))",
-            ),
-            (
-                "create table a (id int REFERENCES a (id) MATCH ON update NO ACTION)",
-                true,
-                "CREATE TABLE `a` (`id` INT REFERENCES `a`(`id`) ON UPDATE NO ACTION)",
-            ),
-        ],
-        2,
-    );
-}
-
 /// `pkg/parser/parser_test.go:3288-3310`: ALTER index options, including
 /// PRE_SPLIT, GLOBAL/LOCAL, and canonical INDEX/UNIQUE restore.
 #[test]
@@ -163,20 +141,26 @@ fn go_parser_alter_foreign_key_and_reference_rows_match() {
     ], 7);
 }
 
-/// This branch's parser has no AUTO index pre-split, and its lexer does not
-/// tokenize the words Go master adds: they are identifiers, as master's
-/// unreserved keywords are. The materialized view statements follow Go
-/// master's grammar (`tests::mview`), which needs the column list.
+/// Unreserved words of the materialized view statements and of `PRE_SPLIT_REGIONS
+/// = AUTO`, which only an index takes.
 #[test]
-fn go_master_only_syntax_is_rejected_and_its_words_are_identifiers() {
+fn materialized_view_and_auto_words_stay_identifiers() {
     assert_source_cases(
         &[
             ("create materialized view mv as select 1", false, ""),
             ("create materialized view log on t", false, ""),
             ("drop materialized view mv", true, "DROP MATERIALIZED VIEW `mv`"),
             ("create table pk (a int primary key) pre_split_regions = auto", false, ""),
-            ("create table pk2 (a int, primary key (a) pre_split_regions = auto)", false, ""),
-            ("ALTER TABLE t ADD INDEX (a) PRE_SPLIT_REGIONS = AUTO", false, ""),
+            (
+                "create table pk2 (a int, primary key (a) pre_split_regions = auto)",
+                true,
+                "CREATE TABLE `pk2` (`a` INT,PRIMARY KEY(`a`) PRE_SPLIT_REGIONS = AUTO)",
+            ),
+            (
+                "ALTER TABLE t ADD INDEX (a) PRE_SPLIT_REGIONS = AUTO",
+                true,
+                "ALTER TABLE `t` ADD INDEX(`a`) PRE_SPLIT_REGIONS = AUTO",
+            ),
             (
                 "create table auto (fast int, immediate int, alert int, operate int, materialized int)",
                 true,

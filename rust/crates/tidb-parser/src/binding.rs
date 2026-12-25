@@ -12,12 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! SQL-binding grammar translated from `pkg/parser/binding_parser.go` and its
-//! CREATE/DROP/SET/SHOW dispatch branches.
+//! The SQL-binding productions of Go `pkg/parser/parser.y`:
+//! `CreateBindingStmt`, `DropBindingStmt`, `SetBindingStmt` and the
+//! `BINDINGS` arm of `ShowStmt`.
 
 use tidb_ast::{
     BindingScope, BindingStatementTarget, BindingStatus, BindingValue, CreateBindingSource,
-    CreateBindingStmt, DropBindingStmt, DropBindingTarget, SetBindingStmt, SetBindingTarget,
+    CreateBindingStmt, DmlStmt, DropBindingStmt, DropBindingTarget, SetBindingStmt, SetBindingTarget,
     Stmt,
 };
 use tidb_lexer::TokenKind;
@@ -40,21 +41,13 @@ impl<'sql> Parser<'sql> {
         }
     }
 
-    /// Parses a digest list which, in Go, accepts only a string literal or a
-    /// user variable. This must not reuse expression parsing: accepting a
-    /// computed expression would add a binding grammar form TiDB does not
-    /// support.
+    /// Go `StringLitOrUserVariableList`: one or more string literals or user
+    /// variables, never a computed expression.
     fn parse_binding_values(&mut self) -> PResult<Vec<BindingValue>> {
-        let mut values = Vec::new();
-        loop {
-            if !matches!(self.peek().kind, TokenKind::Str | TokenKind::UserVar) {
-                break;
-            }
-            values.push(self.parse_binding_value()?);
-            if !self.is_op(",") {
-                break;
-            }
+        let mut values = vec![self.parse_binding_value()?];
+        while self.is_op(",") {
             self.advance();
+            values.push(self.parse_binding_value()?);
         }
         Ok(values)
     }
@@ -66,7 +59,7 @@ impl<'sql> Parser<'sql> {
                 self.advance();
                 Ok(BindingValue::String(self.decode_string(&token.text)))
             }
-            TokenKind::UserVar => {
+            TokenKind::UserVar if self.at_user_variable() => {
                 self.advance();
                 Ok(BindingValue::UserVar(self.decode_at_name(&token.text)))
             }
@@ -74,12 +67,39 @@ impl<'sql> Parser<'sql> {
         }
     }
 
-    /// Parses the statement payload owned by a SQL binding. The Go parser
-    /// calls its ordinary statement parser here; semantic bindability checks
-    /// belong to preprocessing, not this grammar boundary.
+    /// Go `BindableStmt`: a query, `UPDATE`, `DELETE` without `USING`,
+    /// `INSERT` or `REPLACE`. A `WITH` clause leads a query or an `UPDATE`.
     fn parse_binding_statement(&mut self) -> PResult<Box<Stmt>> {
+        let bindable = [
+            kw::SELECT,
+            kw::TABLE,
+            kw::VALUES,
+            kw::WITH,
+            kw::UPDATE,
+            kw::DELETE,
+            kw::INSERT,
+            kw::REPLACE,
+        ];
+        if !bindable.into_iter().any(|keyword| self.is_kw(keyword)) && !self.starts_parenthesized_query() {
+            // `(` starts a query.
+            let parens = self.open_parens_len();
+            let values = usize::from(parens > 0 && self.is_kw_at(parens, kw::VALUES));
+            return Err(self.err_at(parens + values, "expected a statement a binding can name"));
+        }
         let start = self.peek().offset;
-        let mut statement = self.parse_statement()?;
+        let mut statement = if self.is_kw(kw::DELETE) {
+            // USING belongs to the binding.
+            let delete = self.parse_delete_with(false)?;
+            Stmt::Dml(tidb_ast::NodeBox::new(DmlStmt::Delete(Box::new(delete))))
+        } else if self.is_kw(kw::WITH) {
+            let with = self.parse_with_clause()?;
+            if self.is_kw(kw::DELETE) {
+                return Err(self.err_here("a binding names a DELETE without WITH"));
+            }
+            self.parse_statement_after_with(with)?
+        } else {
+            self.parse_statement()?
+        };
         let end = if self.at_eof() {
             self.source.len()
         } else {
@@ -93,10 +113,7 @@ impl<'sql> Parser<'sql> {
         Ok(Box::new(statement))
     }
 
-    /// Direct translation of Go's `parseCreateBindingStmt` plus CREATE's
-    /// scope dispatch. Nested SQL uses the ordinary statement parser—never a
-    /// raw-text compatibility path—so unsupported inner statements remain
-    /// unsupported.
+    /// Go `CreateBindingStmt`.
     pub(crate) fn parse_create_binding(&mut self) -> PResult<CreateBindingStmt> {
         self.expect_kw(kw::CREATE)?;
         let scope = self.parse_binding_scope();
@@ -115,87 +132,72 @@ impl<'sql> Parser<'sql> {
             }
         } else if self.is_kw(kw::FROM) {
             self.advance();
-            self.advance(); // Go consumes the HISTORY slot without validating it.
+            self.expect_kw(kw::HISTORY)?;
             self.expect_kw(kw::USING)?;
-            // `PLAN` and `DIGEST` are optional keywords in Go's hand parser.
-            if self.is_kw(kw::PLAN) {
-                self.advance();
-            }
-            if self.is_kw(kw::DIGEST) {
-                self.advance();
-            }
+            self.expect_kw(kw::PLAN)?;
+            self.expect_kw(kw::DIGEST)?;
             CreateBindingSource::History {
                 plan_digests: self.parse_binding_values()?,
             }
-        } else if self.is_kw(kw::USING) {
-            self.advance();
+        } else {
+            self.expect_kw(kw::USING)?;
             let hinted = self.parse_binding_statement()?;
-            // Go's wildcard form stores the same statement as both origin and
-            // hint, then restores the canonical explicit `FOR ... USING ...`.
+            // One statement is both the origin and the hinted one, and
+            // restores as the explicit `FOR ... USING ...`.
             CreateBindingSource::Statement {
                 target: BindingStatementTarget {
                     origin: hinted.clone(),
                     hinted: Some(hinted),
                 },
             }
-        } else {
-            // The zero-value Go AST restores through its history branch.
-            CreateBindingSource::History {
-                plan_digests: Vec::new(),
-            }
         };
 
         Ok(CreateBindingStmt { scope, source })
     }
 
-    /// Direct translation of Go's `parseDropBindingStmt` plus DROP's scope
-    /// dispatch.
+    /// Go `DropBindingStmt`.
     pub(crate) fn parse_drop_binding(&mut self) -> PResult<DropBindingStmt> {
         self.expect_kw(kw::DROP)?;
         let scope = self.parse_binding_scope();
         self.expect_kw(kw::BINDING)?;
-        let target = if self.is_kw(kw::FOR) {
+        self.expect_kw(kw::FOR)?;
+        let target = if self.is_kw(kw::SQL) {
             self.advance();
-            if self.is_kw(kw::SQL) {
-                self.advance();
-                self.advance(); // Go consumes the DIGEST slot without validating it.
-                DropBindingTarget::SqlDigests(self.parse_binding_values()?)
-            } else {
-                let origin = self.parse_binding_statement()?;
-                let hinted = if self.is_kw(kw::USING) {
-                    self.advance();
-                    Some(self.parse_binding_statement()?)
-                } else {
-                    None
-                };
-                DropBindingTarget::Statement(BindingStatementTarget { origin, hinted })
-            }
+            self.expect_kw(kw::DIGEST)?;
+            DropBindingTarget::SqlDigests(self.parse_binding_values()?)
         } else {
-            // The zero-value Go AST restores as an empty SQL-digest target.
-            DropBindingTarget::SqlDigests(Vec::new())
+            DropBindingTarget::Statement(self.parse_binding_target()?)
         };
-
         Ok(DropBindingStmt { scope, target })
     }
 
-    /// Direct translation of Go's `parseSetBindingStmt` branch.
+    /// `BindableStmt ["USING" BindableStmt]`, as DROP and SET write it.
+    fn parse_binding_target(&mut self) -> PResult<BindingStatementTarget> {
+        let origin = self.parse_binding_statement()?;
+        let hinted = if self.is_kw(kw::USING) {
+            self.advance();
+            Some(self.parse_binding_statement()?)
+        } else {
+            None
+        };
+        Ok(BindingStatementTarget { origin, hinted })
+    }
+
+    /// Go `SetBindingStmt`.
     pub(crate) fn parse_set_binding_stmt(&mut self) -> PResult<SetBindingStmt> {
         self.expect_kw(kw::SET)?;
         self.expect_kw(kw::BINDING)?;
         let status = if self.is_kw(kw::ENABLED) {
             self.advance();
             BindingStatus::Enabled
-        } else if self.is_kw(kw::DISABLED) {
-            self.advance();
-            BindingStatus::Disabled
         } else {
-            return Err(self.err_here("expected ENABLED or DISABLED after SET BINDING"));
+            self.expect_kw(kw::DISABLED)?;
+            BindingStatus::Disabled
         };
         self.expect_kw(kw::FOR)?;
-
-        let target = if self.is_kw(kw::SQL) && self.is_kw_at(1, kw::DIGEST) {
+        let target = if self.is_kw(kw::SQL) {
             self.advance();
-            self.advance();
+            self.expect_kw(kw::DIGEST)?;
             let token = self.peek().clone();
             if token.kind != TokenKind::Str {
                 return Err(self.err_here("expected a string SQL digest"));
@@ -203,26 +205,17 @@ impl<'sql> Parser<'sql> {
             self.advance();
             SetBindingTarget::SqlDigest(self.decode_string(&token.text))
         } else {
-            let origin = self.parse_binding_statement()?;
-            let hinted = if self.is_kw(kw::USING) {
-                self.advance();
-                Some(self.parse_binding_statement()?)
-            } else {
-                None
-            };
-            SetBindingTarget::Statement(BindingStatementTarget { origin, hinted })
+            SetBindingTarget::Statement(self.parse_binding_target()?)
         };
-
         Ok(SetBindingStmt { status, target })
     }
 
-    /// Direct translation of the `BINDINGS` arm in Go's
-    /// `parseShowScopedStmt`, including its shared LIKE/WHERE grammar.
+    /// Go `ShowStmt`'s `GlobalScope "BINDINGS"` target with its LIKE or WHERE.
     pub(crate) fn parse_show_bindings(&mut self) -> PResult<tidb_ast::ShowStmt> {
         self.expect_kw(kw::SHOW)?;
         let mut show = tidb_ast::ShowStmt::new(tidb_ast::ShowStmtType::Bindings);
         show.global_scope = self.parse_binding_scope() == BindingScope::Global;
-        self.expect_token_literal("BINDINGS")?;
+        self.expect_kw(kw::BINDINGS)?;
         self.parse_show_like_or_where(&mut show)?;
         Ok(show)
     }

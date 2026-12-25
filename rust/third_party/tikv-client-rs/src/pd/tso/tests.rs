@@ -2447,6 +2447,18 @@ impl tonic::server::UnaryService<keyspacepb::LoadKeyspaceRequest> for KeyspaceSe
         self.0.keyspace_loads.fetch_add(1, Ordering::SeqCst);
         let name = request.into_inner().name;
         Box::pin(async move {
+            if name == "nosuch" {
+                return Ok(tonic::Response::new(keyspacepb::LoadKeyspaceResponse {
+                    header: Some(pdpb::ResponseHeader {
+                        cluster_id: 42,
+                        error: Some(pdpb::Error {
+                            r#type: pdpb::ErrorType::EntryNotFound as i32,
+                            message: "keyspace does not exist".to_owned(),
+                        }),
+                    }),
+                    keyspace: None,
+                }));
+            }
             Ok(tonic::Response::new(keyspacepb::LoadKeyspaceResponse {
                 // Go's generated getters accept a nil error header.
                 header: None,
@@ -4496,4 +4508,26 @@ async fn async_timestamp_poll_during_cluster_write_does_not_deadlock_cluster_loc
 
     client.close().await;
     drop(server);
+}
+
+/// Go PD client `LoadKeyspace`: PD's refusal, whose error type tells TiDB
+/// whether opening the store is worth another attempt.
+#[tokio::test]
+async fn a_missing_keyspace_names_pds_error_type() {
+    let pd = Server::start(Reply::Timestamp).await;
+    let endpoints = [pd.service.endpoint.clone()];
+    let refused = Connection::new(Arc::new(SecurityManager::default()))
+        .connect_cluster_for_keyspace(&endpoints, Duration::from_secs(1), Some("nosuch"))
+        .await
+        .err()
+        .expect("PD has no such keyspace");
+    let expected = r#"Load keyspace nosuch failed: type:ENTRY_NOT_FOUND message:"keyspace does not exist" "#;
+    assert_eq!(refused.to_string(), expected);
+
+    let cluster = pd.cluster(Duration::from_secs(1)).await;
+    let refused = cluster
+        .load_keyspace("nosuch", Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.to_string(), expected);
 }

@@ -38,8 +38,8 @@ use tikv_client::tikv::{KvStore, MockSafePointKv};
 
 use crate::tikv_store::TikvStoreClient;
 use tikv_client::transaction::gc::{
-    new_gc_resolve_lock_max_backoff, resolve_locks_for_range, BaseRegionLockResolver, KeyLocation,
-    RegionLockResolver,
+    new_gc_resolve_lock_max_backoffer, resolve_locks_for_range, BaseRegionLockResolver, KeyLocation,
+    RegionLockResolver, SharedBackoffer,
 };
 
 use crate::gc_worker::*;
@@ -1402,7 +1402,7 @@ impl<PdC: tikv_client::PdClient> RegionLockResolver for MockGcWorkerLockResolver
 
     async fn resolve_locks_in_one_region(
         &self,
-        backoff: &mut tikv_client::Backoff,
+        bo: &SharedBackoffer,
         locks: Vec<kvrpcpb::LockInfo>,
         location: Option<KeyLocation>,
     ) -> tikv_client::Result<Option<KeyLocation>> {
@@ -1411,7 +1411,7 @@ impl<PdC: tikv_client::PdClient> RegionLockResolver for MockGcWorkerLockResolver
             Some(batch) => batch(&locks, location),
             None => {
                 self.inner
-                    .resolve_locks_in_one_region(backoff, locks, location)
+                    .resolve_locks_in_one_region(bo, locks, location)
                     .await
             }
         }
@@ -1419,7 +1419,7 @@ impl<PdC: tikv_client::PdClient> RegionLockResolver for MockGcWorkerLockResolver
 
     async fn scan_locks_in_one_region(
         &self,
-        backoff: &mut tikv_client::Backoff,
+        bo: &SharedBackoffer,
         key: &[u8],
         end_key: &[u8],
         max_version: u64,
@@ -1427,7 +1427,7 @@ impl<PdC: tikv_client::PdClient> RegionLockResolver for MockGcWorkerLockResolver
     ) -> tikv_client::Result<(Vec<kvrpcpb::LockInfo>, Option<KeyLocation>)> {
         let (mut locks, mut location) = self
             .inner
-            .scan_locks_in_one_region(backoff, key, end_key, max_version, scan_limit)
+            .scan_locks_in_one_region(bo, key, end_key, max_version, scan_limit)
             .await?;
         let scan = self.scan_locks.lock().unwrap().clone();
         if let Some(scan) = scan {
@@ -1438,6 +1438,11 @@ impl<PdC: tikv_client::PdClient> RegionLockResolver for MockGcWorkerLockResolver
         }
         Ok((locks, location))
     }
+}
+
+/// Go `tikv.NewGcResolveLockMaxBackoffer` with a budget that ends at once.
+fn small_budget_backoffer(cancellation: tikv_client::async_util::Cancellation) -> SharedBackoffer {
+    SharedBackoffer::new(tokio::sync::Mutex::new(tikv_client::retry::RetryBackoffer::new(cancellation, 1)))
 }
 
 /// Go `tikv.NewRegionVerID(id, confVer, ver)` as a location with no bounds.
@@ -1480,7 +1485,7 @@ fn test_resolve_lock_range_infine() {
         1,
         vec![0],
         vec![1],
-        &tikv_client::Backoff::no_backoff,
+        &small_budget_backoffer,
         10,
     ));
     assert!(result.is_err());
@@ -1529,7 +1534,7 @@ fn test_resolve_lock_range_meet_region_cache_miss() {
         safepoint_ts,
         vec![0],
         vec![10],
-        &tikv_client::Backoff::no_backoff,
+        &small_budget_backoffer,
         10,
     ));
     result.unwrap();
@@ -1642,7 +1647,7 @@ fn test_resolve_lock_range_meet_region_enlarge_caused_by_region_merge() {
         1,
         Vec::new(),
         b"z".to_vec(),
-        &new_gc_resolve_lock_max_backoff,
+        &new_gc_resolve_lock_max_backoffer,
         10,
     ));
     result.unwrap();

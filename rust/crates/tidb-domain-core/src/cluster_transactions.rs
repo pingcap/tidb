@@ -212,6 +212,7 @@ pub trait ClusterTransactions: Send + Sync {
     /// table's record range. Embedded stores have no PD HTTP authority.
     fn record_region_stats(
         &self,
+        _ctx: &tidb_gocontext::Context,
         _table_id: i64,
     ) -> Result<Option<tidb_pdhelper::RegionCountStats>, String> {
         Ok(None)
@@ -1057,6 +1058,7 @@ where
 
     fn record_region_stats(
         &self,
+        ctx: &tidb_gocontext::Context,
         table_id: i64,
     ) -> Result<Option<tidb_pdhelper::RegionCountStats>, String> {
         let store = self.opener.store();
@@ -1065,6 +1067,7 @@ where
         };
         store
             .block_on(tidb_pdhelper::load_record_region_stats(
+                ctx,
                 &pd_http_client,
                 table_id,
                 self.timeout,

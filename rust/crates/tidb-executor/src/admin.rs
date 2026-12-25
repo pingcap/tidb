@@ -123,7 +123,7 @@ pub fn show_imports() -> StmtOutput {
 /// `CancelDDLJobsExec` and its siblings) over the session primitives.
 /// Go `executor.TakeSnapshot`: the workload repository's manual snapshot,
 /// installed by the repository when it is set up (`SetupRepository`).
-pub type TakeSnapshot = std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+pub type TakeSnapshot = std::sync::Arc<dyn Fn() -> Result<(), tidb_terror::MysqlError> + Send + Sync>;
 
 /// Go `processJobs`' answer when `mysql.tidb_ddl_job` holds none of the
 /// ids: `ErrDDLJobNotFound` for each.
@@ -184,19 +184,13 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         split: &tidb_ast::SplitRegionStmt,
     ) -> Result<StmtOutput, DriverError> {
         let (database, name) = self.split_table_path(&split.table)?;
+        let current_db = self.session_vars().current_db.clone();
         let ctx = self.statement_context(false);
         let wait_finish = self
             .session_vars()
             .system_value(tidb_vardef::tidb_vars::TIDB_WAIT_SPLIT_REGION_FINISH)
             .is_ok_and(|value| value.eq_ignore_ascii_case("ON") || value == "1");
-        // Go `GetSplitRegionTimeout`: `tidb_wait_split_region_timeout` seconds.
-        let timeout = std::time::Duration::from_secs(
-            self.session_vars()
-                .system_value(tidb_vardef::tidb_vars::TIDB_WAIT_SPLIT_REGION_TIMEOUT)
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(300),
-        );
+        let timeout = self.session_vars().split_region_timeout();
         let row = self.with_catalog_mut(|catalog| {
             let catalog = &*catalog;
             match catalog.table_in(&database, &name) {
@@ -204,6 +198,8 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                     crate::split_region::split_region(
                         split,
                         table,
+                        catalog,
+                        &current_db,
                         &ctx,
                         wait_finish,
                         timeout,
@@ -214,7 +210,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 )),
                 None => Err(DriverError::from(
                     tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[(&database).into(), (&name).into()]),
+                        .gen_with_stack_by_args(&[tidb_hack::go_to_lower(&database).into(), (&name).into()]),
                 )),
             }
         })?;
@@ -255,15 +251,20 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                             database, table,
                         ));
                     }
-                    Some(_) => {
-                        return Err(DriverError::unsupported(
-                            "checksum reads stored tables only",
-                        ))
+                    Some(crate::TableEntry::View(view)) => {
+                        contexts.push(crate::checksum::ChecksumContext::without_rows(
+                            database, &view.name, view.id,
+                        ));
+                    }
+                    Some(crate::TableEntry::Sequence(sequence)) => {
+                        contexts.push(crate::checksum::ChecksumContext::without_rows(
+                            database, &sequence.name, sequence.id,
+                        ));
                     }
                     None => {
                         return Err(DriverError::from(
                             tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                                .gen_with_stack_by_args(&[(&database).into(), (&name).into()]),
+                                .gen_with_stack_by_args(&[tidb_hack::go_to_lower(&database).into(), (&name).into()]),
                         ))
                     }
                 }
@@ -308,11 +309,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 ]
             })
             .collect();
-        // Go `buildColumnWithName` flags every non-string column unsigned.
-        let ulonglong = || {
-            FieldType::new(FieldTypeCode::LongLong)
-                .with_flags(tidb_datatype::FieldTypeFlags::UNSIGNED)
-        };
+        let ulonglong = || unsigned_column(FieldTypeCode::LongLong);
         Ok(StmtOutput::Rows {
             columns: vec![
                 ("Db_name".to_owned(), FieldType::new(FieldTypeCode::Varchar)),
@@ -429,31 +426,40 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                     Datum::Int(i64::from(record.internal)),
                     Datum::Bytes(record.digest.into_bytes()),
                     Datum::Bytes(record.sess_alias.into_bytes()),
+                    Datum::UInt(record.ia_remote_read_segment_count),
+                    Datum::UInt(record.ia_remote_read_segment_size),
+                    Datum::Real(record.ia_remote_read_segment_wait_time.as_secs_f64()),
                 ]
             })
             .collect();
         Ok(StmtOutput::Rows {
             columns: vec![
                 ("SQL".to_owned(), varchar()),
-                (
-                    "START".to_owned(),
-                    FieldType::new(FieldTypeCode::Timestamp),
-                ),
-                ("DURATION".to_owned(), FieldType::new(FieldTypeCode::Duration)),
+                ("START".to_owned(), unsigned_column(FieldTypeCode::Timestamp)),
+                ("DURATION".to_owned(), unsigned_column(FieldTypeCode::Duration)),
                 ("DETAILS".to_owned(), varchar()),
-                ("SUCC".to_owned(), FieldType::new(FieldTypeCode::Tiny)),
-                ("CONN_ID".to_owned(), FieldType::new(FieldTypeCode::LongLong)),
-                (
-                    "TRANSACTION_TS".to_owned(),
-                    FieldType::new(FieldTypeCode::LongLong),
-                ),
+                ("SUCC".to_owned(), unsigned_column(FieldTypeCode::Tiny)),
+                ("CONN_ID".to_owned(), unsigned_column(FieldTypeCode::LongLong)),
+                ("TRANSACTION_TS".to_owned(), unsigned_column(FieldTypeCode::LongLong)),
                 ("USER".to_owned(), varchar()),
                 ("DB".to_owned(), varchar()),
                 ("TABLE_IDS".to_owned(), varchar()),
                 ("INDEX_IDS".to_owned(), varchar()),
-                ("INTERNAL".to_owned(), FieldType::new(FieldTypeCode::Tiny)),
+                ("INTERNAL".to_owned(), unsigned_column(FieldTypeCode::Tiny)),
                 ("DIGEST".to_owned(), varchar()),
                 ("SESSION_ALIAS".to_owned(), varchar()),
+                (
+                    "IA_REMOTE_READ_SEGMENT_COUNT".to_owned(),
+                    unsigned_column(FieldTypeCode::LongLong),
+                ),
+                (
+                    "IA_REMOTE_READ_SEGMENT_SIZE".to_owned(),
+                    unsigned_column(FieldTypeCode::LongLong),
+                ),
+                (
+                    "IA_REMOTE_READ_SEGMENT_WAIT_TIME".to_owned(),
+                    unsigned_column(FieldTypeCode::Double),
+                ),
             ],
             rows,
         })
@@ -572,6 +578,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             })?;
             ctx.show_retrieval().supply(plan_id, rows);
         }
+        ctx.set_reading_rows();
         let (columns, rows) = self.with_catalog_retrieving(&ctx, |catalog| {
             crate::driver::open_show_plan(&mut physical, catalog, &ctx)?.collect()
         })?;
@@ -736,13 +743,14 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     ) -> Result<StmtOutput, DriverError> {
         let (database, name) = self.split_table_path(&recover.table)?;
         let index = recover.index.clone();
-        let table = self.with_catalog_mut(|catalog| Ok(admin_index_table_mut(catalog, &database, &name)?.clone()))?;
+        let table =
+            self.with_catalog_mut(|catalog| Ok(admin_index_table_mut(catalog, &database, &name, &index)?.clone()))?;
         let table_name = table.name().to_owned();
         let admin = self.admin_index_context()?;
         let mut exec = crate::admin_index_exec::RecoverIndexExec::build(admin, table, &index)
             .ok_or_else(|| secondary_index_not_found(&index, &table_name))?;
         let (added, scanned) = exec.next().map_err(DriverError::from)?;
-        let count = tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong);
+        let count = unsigned_column(FieldTypeCode::LongLong);
         Ok(StmtOutput::Rows {
             columns: vec![
                 ("ADDED_COUNT".to_owned(), count.clone()),
@@ -761,7 +769,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         let (database, name) = self.split_table_path(&cleanup.table)?;
         let index = cleanup.index.clone();
         let removed = self.with_catalog_mut(|catalog| {
-            let table = admin_index_table_mut(catalog, &database, &name)?;
+            let table = admin_index_table_mut(catalog, &database, &name, &index)?;
             let table_name = table.name().to_owned();
             // Go `buildCleanupIndex` refuses a columnar index.
             let columnar = table.read_meta().indices.iter_deref().any(|info| {
@@ -785,7 +793,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         Ok(StmtOutput::Rows {
             columns: vec![(
                 "REMOVED_COUNT".to_owned(),
-                tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
+                unsigned_column(FieldTypeCode::LongLong),
             )],
             rows: vec![vec![Datum::UInt(removed)]],
         })
@@ -1122,24 +1130,12 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 "statistics statements run on the session's node",
             )),
             tidb_ast::AdminStmt::CreateWorkloadSnapshot => {
+                // Go's repository installs `TakeSnapshot` before a connection
+                // is served; a session outside a server has none.
                 let take_snapshot = self.take_snapshot().ok_or_else(|| {
-                    DriverError::from(
-                        tidb_plannererrors::ERR_NOT_SUPPORTED_YET
-                            .gen_with_stack_by_args(&[
-                                "Workload repository is not enabled".into()
-                            ]),
-                    )
+                    DriverError::unsupported("the workload repository is not set up")
                 })?;
-                take_snapshot().map_err(|error| {
-                    if error == "Workload repository is not enabled" {
-                        DriverError::from(
-                            tidb_plannererrors::ERR_NOT_SUPPORTED_YET
-                                .gen_with_stack_by_args(&[error.into()]),
-                        )
-                    } else {
-                        DriverError::unsupported(error)
-                    }
-                })?;
+                take_snapshot()?;
                 Ok(Some(StmtOutput::Done(true)))
             }
             // `ADMIN RELOAD <blacklist>`: Go's `ReloadExprPushdownBlacklist`
@@ -1293,12 +1289,8 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             tidb_ast::AdminStmt::AdminCleanupIndex(cleanup) => {
                 self.admin_cleanup_index_stmt(cleanup.as_ref()).map(Some)
             }
-            // Go `fetchShowCreateProcedure`'s object is not stored here: the
-            // statement answers nothing.
-            tidb_ast::AdminStmt::Show(show)
-                if show.tp == tidb_ast::ShowStmtType::CreateProcedure =>
-            {
-                Ok(None)
+            tidb_ast::AdminStmt::Show(show) if crate::show::answers_no_columns(show.tp) => {
+                Ok(Some(StmtOutput::Affected(0)))
             }
             // Go `SimpleExec.executeShutdown` + `asyncDelayShutdown`
             // (pkg/executor/simple.go:3584-3611): the statement answers
@@ -1596,7 +1588,9 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         &mut self,
         trace: &tidb_ast::TraceStmt,
     ) -> Result<Option<StmtOutput>, DriverError> {
-        crate::trace::check_options(trace)
+        crate::trace::check(trace, self.preprocess_context())?;
+        self.stmt_ctx_shared().set_reading_rows();
+        crate::trace::refuse_trace_plan(trace)
             .map_err(|message| DriverError::Mysql(crate::MysqlError::unknown(message)))?;
         let inner_sql = crate::trace::statement_text(&trace.statement);
         let inner = (*trace.statement).clone();
@@ -1744,7 +1738,7 @@ pub(crate) fn admin_check_table_mut<'a>(
     let Some(entry) = catalog.table_mut_in(database, name) else {
         return Err(DriverError::from(
             tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[(&database).into(), (&name).into()]),
+                .gen_with_stack_by_args(&[tidb_hack::go_to_lower(&database).into(), (&name).into()]),
         ));
     };
     match entry {
@@ -1774,17 +1768,26 @@ pub(crate) fn admin_index_table_mut<'a>(
     catalog: &'a mut crate::SessionExtendedInfoSchema,
     database: &str,
     name: &str,
+    index: &str,
 ) -> Result<&'a mut tidb_table::tables::TableCommon, DriverError> {
     match catalog.table_mut_in(database, name) {
         Some(crate::TableEntry::Kv(table)) => Ok(std::sync::Arc::make_mut(table)),
-        Some(_) => Err(DriverError::unsupported(
-            "ADMIN RECOVER/CLEANUP INDEX needs a storage-backed table",
-        )),
+        // A view and a sequence have no index.
+        Some(crate::TableEntry::View(view)) => Err(secondary_index_not_found(index, &view.name)),
+        Some(crate::TableEntry::Sequence(sequence)) => {
+            Err(secondary_index_not_found(index, &sequence.name))
+        }
         None => Err(DriverError::from(
             tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[(&database).into(), (&name).into()]),
+                .gen_with_stack_by_args(&[tidb_hack::go_to_lower(&database).into(), (&name).into()]),
         )),
     }
+}
+
+/// Go `buildColumnWithName`'s type: every column that is not a string is
+/// unsigned.
+fn unsigned_column(code: tidb_datatype::FieldTypeCode) -> tidb_datatype::FieldType {
+    tidb_datatype::FieldType::new(code).with_flags(tidb_datatype::FieldTypeFlags::UNSIGNED)
 }
 
 /// Go `executorBuilder.buildRecoverIndex`/`buildCleanupIndex`'s

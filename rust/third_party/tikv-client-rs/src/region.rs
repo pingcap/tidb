@@ -204,6 +204,21 @@ impl RegionWithLeader {
         })
     }
 
+    /// The cached bucket boundaries inside this region, for a split by
+    /// buckets. Those outside it come from stale metadata: client-go
+    /// `clampBucketToRegion` counts them.
+    pub fn bucket_keys_inside(&self) -> impl Iterator<Item = &Vec<u8>> {
+        let (start, end) = (&self.region.start_key, &self.region.end_key);
+        let keys = self.buckets.as_ref().map_or(&[][..], |buckets| buckets.keys.as_slice());
+        let clamped = keys.first().is_some_and(|key| key < start)
+            || (!end.is_empty() && keys.last().is_some_and(|key| key.is_empty() || key > end));
+        if clamped {
+            crate::stats::increment_bucket_clamped();
+        }
+        keys.iter()
+            .filter(move |key| *key > start && (end.is_empty() || *key < end))
+    }
+
     #[cfg(test)]
     /// Returns the bucket containing `key`, including client-go's defensive
     /// fallback for holes at either end of stale bucket metadata. A key outside
@@ -409,6 +424,23 @@ mod test {
                 end_key: vec![]
             })
         );
+    }
+
+    #[test]
+    fn a_split_by_buckets_stays_inside_the_region_and_counts_stale_bounds() {
+        let clamped = || crate::stats::metric_now("TiKVBucketClampedCounter", &[]).0;
+        for (start, end, keys, inside, stale) in [
+            (&b"f"[..], &b"m"[..], &[&b"f"[..], b"h", b"m"][..], &[&b"h"[..]][..], 0.0),
+            (b"f", b"m", &[b"a", b"h", b"m"], &[b"h"], 1.0),
+            (b"f", b"m", &[b"f", b"h", b"z"], &[b"h"], 1.0),
+            (b"f", b"m", &[b"f", b"h", b""], &[b"h"], 1.0),
+            (b"", b"", &[b"", b"h", b""], &[b"h"], 0.0),
+        ] {
+            let region = region_with_buckets(start, end, keys);
+            let before = clamped();
+            assert_eq!(region.bucket_keys_inside().collect::<Vec<_>>(), inside);
+            assert_eq!(clamped() - before, stale, "{keys:?}");
+        }
     }
 
     #[test]

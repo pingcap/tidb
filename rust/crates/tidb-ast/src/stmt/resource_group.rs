@@ -15,7 +15,7 @@
 //! RESOURCE GROUP`, owned by Go's `ddl_resource_group_parser.go` source
 //! domain.
 
-use crate::util::{back_quote, escape_string_literal};
+use crate::util::{back_quote, double_quotes};
 use crate::Expr;
 
 /// A `CREATE RESOURCE GROUP` statement.
@@ -311,7 +311,7 @@ impl ResourceGroupRunawayRule {
         match self {
             Self::ExecElapsed(duration) => {
                 out.push_str("EXEC_ELAPSED = '");
-                out.push_str(&escape_string_literal(duration));
+                out.push_str(&double_quotes(duration));
                 out.push('\'');
             }
             Self::ProcessedKeys(keys) => {
@@ -349,7 +349,7 @@ impl ResourceGroupRunawayWatch {
         out.push_str(" DURATION = ");
         if let Some(duration) = &self.duration {
             out.push('\'');
-            out.push_str(&escape_string_literal(duration));
+            out.push_str(&double_quotes(duration));
             out.push('\'');
         } else {
             out.push_str("UNLIMITED");
@@ -372,6 +372,8 @@ impl DropQueryWatchStmt {
         out.push_str("QUERY WATCH REMOVE ");
         match &self.target {
             QueryWatchRemoveTarget::Id(id) => out.push_str(&id.to_string()),
+            // Go tells the targets apart by the name.
+            QueryWatchRemoveTarget::ResourceGroup(name) if name.is_empty() => out.push('0'),
             QueryWatchRemoveTarget::ResourceGroup(name) => {
                 out.push_str("RESOURCE GROUP ");
                 out.push_str(&back_quote(name));
@@ -423,7 +425,7 @@ impl ResourceGroupBackgroundOption {
         match self {
             Self::TaskTypes(tasks) => {
                 out.push_str("TASK_TYPES = '");
-                out.push_str(&escape_string_literal(tasks));
+                out.push_str(&double_quotes(tasks));
                 out.push('\'');
             }
             Self::UtilizationLimit(limit) => {

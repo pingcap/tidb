@@ -58,21 +58,13 @@ pub const EVENT_EXPIRED_FILE_CLEANUP_FAILED: &str = "expired-file-cleanup-failed
 /// Go `EventMeterWriteFailed`.
 pub const EVENT_METER_WRITE_FAILED: &str = "meter-write-failed";
 
-fn register<C: PromCollector + Clone + 'static>(collector: prometheus::Result<C>) -> C {
-    let collector = collector.expect("valid metric definition");
-    prometheus::default_registry()
-        .register(Box::new(collector.clone()))
-        .expect("metric registered once");
-    collector
-}
-
 /// Go `UsedSlotsGauge`, which `tidb-metrics` registers with the global-sort
 /// families.
 pub static USED_SLOTS_GAUGE: &LazyLock<GaugeVec> = &tidb_metrics::globalsort::USED_SLOTS;
 
 /// Go `WorkerCount`.
 pub static WORKER_COUNT: LazyLock<GaugeVec> = LazyLock::new(|| {
-    register(GaugeVec::new(
+    tidb_metrics::register(GaugeVec::new(
         Opts::new("worker_count", "Gauge of DXF worker count.").namespace(NAMESPACE_TIDB).subsystem(SUBSYSTEM_DXF),
         &[LBL_TYPE],
     ))
@@ -80,7 +72,7 @@ pub static WORKER_COUNT: LazyLock<GaugeVec> = LazyLock::new(|| {
 
 /// Go `FinishedTaskCounter`.
 pub static FINISHED_TASK_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    tidb_metrics::register(CounterVec::new(
         Opts::new("finished_task_total", "Counter of finished DXF tasks.")
             .namespace(NAMESPACE_TIDB)
             .subsystem(SUBSYSTEM_DXF),
@@ -90,7 +82,7 @@ pub static FINISHED_TASK_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
 
 /// Go `ScheduleEventCounter`.
 pub static SCHEDULE_EVENT_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    tidb_metrics::register(CounterVec::new(
         Opts::new("schedule_event_total", "Counter of DXF schedule events fo tasks.")
             .namespace(NAMESPACE_TIDB)
             .subsystem(SUBSYSTEM_DXF),
@@ -101,7 +93,7 @@ pub static SCHEDULE_EVENT_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
 /// Go `ExecuteEventCounter`: by task id rather than subtask id, to keep the
 /// series few.
 pub static EXECUTE_EVENT_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    tidb_metrics::register(CounterVec::new(
         Opts::new("execute_event_total", "Counter of DXF execute events fo tasks.")
             .namespace(NAMESPACE_TIDB)
             .subsystem(SUBSYSTEM_DXF),

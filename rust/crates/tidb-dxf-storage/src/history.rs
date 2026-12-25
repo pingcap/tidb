@@ -57,13 +57,13 @@ pub struct HistoryTaskSummary {
     /// Go `ErrorCategory`.
     pub error_category: String,
     /// Go `StartTime`.
-    #[serde(serialize_with = "tidb_dxf::schstatus::serialize_go_time")]
+    #[serde(serialize_with = "tidb_go_time_layout::go_time_json::serialize")]
     pub start_time: DateTime<FixedOffset>,
     /// Go `StateUpdateTime`.
-    #[serde(serialize_with = "tidb_dxf::schstatus::serialize_go_time")]
+    #[serde(serialize_with = "tidb_go_time_layout::go_time_json::serialize")]
     pub state_update_time: DateTime<FixedOffset>,
     /// Go `EndTime`.
-    #[serde(serialize_with = "tidb_dxf::schstatus::serialize_go_time")]
+    #[serde(serialize_with = "tidb_go_time_layout::go_time_json::serialize")]
     pub end_time: DateTime<FixedOffset>,
 }
 

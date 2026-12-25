@@ -104,96 +104,13 @@ pub fn gen_unique_changing_index_name(table: &TableInfo, index: &IndexInfo) -> S
     })
 }
 
-/// Full-text-parser-type values (Go `ast.FullTextParserType`, a string;
-/// `FullTextAnalyzerType` is its alias).
-pub mod full_text_parser_type {
-    /// An invalid/unknown parser type.
-    pub const INVALID: &str = "INVALID";
-    /// The standard v1 parser, for English texts.
-    pub const STANDARD_V1: &str = "STANDARD_V1";
-    /// The multilingual v1 parser.
-    pub const MULTILINGUAL_V1: &str = "MULTILINGUAL_V1";
-    /// Go `FullTextParserTypeNgramV1` (dcce6845eaa).
-    pub const NGRAM_V1: &str = "NGRAM_V1";
-    /// Go `FullTextParserTypeExactV1`: the whole input as one exact token.
-    pub const EXACT_VALUE_V1: &str = "EXACT_VALUE_V1";
-    /// Go `FullTextParserTypePathHierarchyV1`: delimiter-separated path
-    /// prefixes.
-    pub const PATH_HIERARCHY_V1: &str = "PATH_HIERARCHY_V1";
-}
-
-/// Go `DefaultFullTextNgramMinGram`.
-pub const DEFAULT_FULL_TEXT_NGRAM_MIN_GRAM: u64 = 3;
-/// Go `DefaultFullTextNgramMaxGram`.
-pub const DEFAULT_FULL_TEXT_NGRAM_MAX_GRAM: u64 = 3;
-/// Go `DefaultFullTextNgramLowerCase`.
-pub const DEFAULT_FULL_TEXT_NGRAM_LOWER_CASE: bool = true;
-/// Go `DefaultFullTextPathHierarchyDelimiter`.
-pub const DEFAULT_FULL_TEXT_PATH_HIERARCHY_DELIMITER: &str = "/";
-
-/// Go `FullTextNgramGranularity` values.
-pub mod full_text_ngram_granularity {
-    /// Go `FullTextNgramGranularityWord`: tokenizes by word before
-    /// generating ngrams.
-    pub const WORD: &str = "WORD";
-    /// Go `FullTextNgramGranularityChar`: ngrams on character windows.
-    pub const CHAR: &str = "CHAR";
-}
-
-/// Go `DefaultFullTextNgramGranularity`.
-pub const DEFAULT_FULL_TEXT_NGRAM_GRANULARITY: &str = full_text_ngram_granularity::WORD;
-
-/// Go `GetFullTextNgramGranularityBySQLName`.
-pub fn get_full_text_ngram_granularity_by_sql_name(name: &str) -> Option<&'static str> {
-    match tidb_mysql::to_uppercase(name).as_str() {
-        full_text_ngram_granularity::WORD => Some(full_text_ngram_granularity::WORD),
-        full_text_ngram_granularity::CHAR => Some(full_text_ngram_granularity::CHAR),
-        _ => None,
-    }
-}
-
-/// Go `FullTextParserType.SQLName`: the SQL keyword for a parser type,
-/// without any version or internal suffix.
-pub fn full_text_parser_sql_name(parser_type: &str) -> &'static str {
-    match parser_type {
-        full_text_parser_type::STANDARD_V1 => "STANDARD",
-        full_text_parser_type::MULTILINGUAL_V1 => "MULTILINGUAL",
-        full_text_parser_type::NGRAM_V1 => "NGRAM",
-        full_text_parser_type::EXACT_VALUE_V1 => "EXACT",
-        full_text_parser_type::PATH_HIERARCHY_V1 => "PATH_HIERARCHY",
-        _ => "INVALID",
-    }
-}
-
-/// Go `GetFullTextParserTypeBySQLName`: the parser type for a SQL keyword
-/// (case-insensitive; unknown -> `INVALID`).
-pub fn get_full_text_parser_type_by_sql_name(name: &str) -> &'static str {
-    match tidb_mysql::to_uppercase(name).as_str() {
-        "STANDARD" => full_text_parser_type::STANDARD_V1,
-        "MULTILINGUAL" => full_text_parser_type::MULTILINGUAL_V1,
-        "NGRAM" => full_text_parser_type::NGRAM_V1,
-        "EXACT" => full_text_parser_type::EXACT_VALUE_V1,
-        "PATH_HIERARCHY" => full_text_parser_type::PATH_HIERARCHY_V1,
-        _ => full_text_parser_type::INVALID,
-    }
-}
-
-/// Go `GetFullTextParserTypeByName`: a SQL keyword, or a stored parser type
-/// name (case-insensitive).
-pub fn get_full_text_parser_type_by_name(name: &str) -> &'static str {
-    let parser_type = get_full_text_parser_type_by_sql_name(name);
-    if parser_type != full_text_parser_type::INVALID {
-        return parser_type;
-    }
-    match tidb_mysql::to_uppercase(name).as_str() {
-        full_text_parser_type::STANDARD_V1 => full_text_parser_type::STANDARD_V1,
-        full_text_parser_type::MULTILINGUAL_V1 => full_text_parser_type::MULTILINGUAL_V1,
-        full_text_parser_type::NGRAM_V1 => full_text_parser_type::NGRAM_V1,
-        full_text_parser_type::EXACT_VALUE_V1 => full_text_parser_type::EXACT_VALUE_V1,
-        full_text_parser_type::PATH_HIERARCHY_V1 => full_text_parser_type::PATH_HIERARCHY_V1,
-        _ => full_text_parser_type::INVALID,
-    }
-}
+pub use tidb_ast::index_full_text::{
+    full_text_ngram_granularity, full_text_parser_sql_name, full_text_parser_type,
+    get_full_text_ngram_granularity_by_sql_name, get_full_text_parser_type_by_name,
+    get_full_text_parser_type_by_sql_name, DEFAULT_FULL_TEXT_NGRAM_GRANULARITY,
+    DEFAULT_FULL_TEXT_NGRAM_LOWER_CASE, DEFAULT_FULL_TEXT_NGRAM_MAX_GRAM,
+    DEFAULT_FULL_TEXT_NGRAM_MIN_GRAM, DEFAULT_FULL_TEXT_PATH_HIERARCHY_DELIMITER,
+};
 
 /// Go `n == 0` for the `omitempty` check on a `uint8` field.
 fn is_zero_u8(value: &u8) -> bool {

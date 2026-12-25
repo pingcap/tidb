@@ -119,6 +119,10 @@ fn test_stmt_units_valid() {
     assert!(StmtUnits::default().valid(), "zero StmtUnits should be valid");
     for (name, units) in [
         ("negative", StmtUnits { operator_num: -1.0, ..StmtUnits::default() }),
+        (
+            "negative expression count",
+            StmtUnits { expr: ExprUnits { json: -1.0, ..ExprUnits::default() }, ..StmtUnits::default() },
+        ),
         ("NaN", StmtUnits { hash_state_rows: f64::NAN, ..StmtUnits::default() }),
         ("infinite", StmtUnits { join_output_rows: f64::NEG_INFINITY, ..StmtUnits::default() }),
     ] {
@@ -139,6 +143,7 @@ fn test_stmt_units_arithmetic() {
         operator_num: 8.0,
         write_keys: 9.0,
         write_bytes: 10.0,
+        expr: ExprUnits { like: 1.0, json: 2.0, regexp: 3.0, hash: 4.0 },
         ..StmtUnits::default()
     };
     let right = StmtUnits {
@@ -152,6 +157,7 @@ fn test_stmt_units_arithmetic() {
         operator_num: 3.0,
         write_keys: 2.0,
         write_bytes: 1.0,
+        expr: ExprUnits { like: 5.0, json: 6.0, regexp: 7.0, hash: 8.0 },
         ..StmtUnits::default()
     };
     // Go checks Add does not mutate its receiver; the Rust receiver is a copy.
@@ -167,6 +173,7 @@ fn test_stmt_units_arithmetic() {
         operator_num: 11.0,
         write_keys: 11.0,
         write_bytes: 11.0,
+        expr: ExprUnits { like: 6.0, json: 8.0, regexp: 10.0, hash: 12.0 },
         ..StmtUnits::default()
     };
     assert_eq!(got, want);

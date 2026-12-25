@@ -122,10 +122,10 @@ impl TableCommon {
     }
 
     /// Applies Go's explicit-value, rebase, retry, allocation, and composition
-    /// rules to the auto-random column in `row`.
+    /// rules to `value`, a row's auto-random column.
     pub fn apply_auto_random(
         &self,
-        row: &mut [Datum],
+        value: &mut Datum,
         step: (u64, u64),
         explicit_allowed: bool,
         reuse: impl FnOnce() -> Option<u64>,
@@ -138,23 +138,23 @@ impl TableCommon {
         // replay must write the losing attempt's complete, already-composed
         // ID even when the expression would now produce something else.
         if let Some(id) = reuse() {
-            row[spec.offset] = if spec.unsigned {
+            *value = if spec.unsigned {
                 Datum::UInt(id)
             } else {
                 Datum::Int(id as i64)
             };
             return Ok(AutoRandom::Reused(id));
         }
-        let current = match row.get(spec.offset) {
-            Some(Datum::Int(value)) => *value as u64,
-            Some(Datum::UInt(value)) => *value,
+        let current = match &*value {
+            Datum::Int(value) => *value as u64,
+            Datum::UInt(value) => *value,
             _ => 0,
         };
         if current != 0 {
             if !explicit_allowed {
                 return Err(AutoRandomError::ExplicitInsertDisabled);
             }
-            let negative = matches!(row.get(spec.offset), Some(Datum::Int(value)) if *value < 0);
+            let negative = matches!(&*value, Datum::Int(value) if *value < 0);
             if !negative {
                 // The insert arm (`insert_common.go:1141`) rebases with
                 // allocIDs=true, reserving a window on the store crossing.
@@ -177,7 +177,7 @@ impl TableCommon {
             return Err(AutoRandomError::AutoId(AutoIdError::Exhausted));
         }
         let id = spec.compose(shard, incremental);
-        row[spec.offset] = if spec.unsigned {
+        *value = if spec.unsigned {
             Datum::UInt(id)
         } else {
             Datum::Int(id as i64)

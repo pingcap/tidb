@@ -17,47 +17,33 @@
 
 use tidb_ast::{
     Assignment, BatchDml, BatchDmlDryRun, BatchDmlStmt, ColumnOrUserVar, DeleteKind, DeleteStmt,
-    DistributeTableStmt, Expr, Hint, ImportIntoStmt, ImportSource, InsertStmt, LoadDataOption,
+    DistributeTableStmt, Expr, ImportIntoStmt, ImportSource, InsertStmt,
     StatementPriority, UnaryOp, UpdateKind, UpdateStmt,
 };
 
-use crate::{prec, select::parse_hint_comment, PResult, Parser};
+use crate::{prec, PResult, Parser};
 use tidb_lexer::kw;
 use tidb_lexer::TokenKind;
 
 impl<'sql> Parser<'sql> {
     pub(crate) fn parse_call(&mut self) -> PResult<tidb_ast::CallStmt> {
         self.expect_kw(kw::CALL)?;
-        // Directly preserve `admin_query_parser.go::parseCallStmt` instead
-        // of reusing the generic three-part column/table path parser. CALL
-        // accepts at most `[schema.]procedure`; its first component is an
-        // identifier-like token, while the source deliberately consumes the
-        // token after `.` without validating its class.
-        let first = self.bump();
-        let first_name: tidb_ast::Name = match first.kind {
-            TokenKind::Ident => tidb_ast::Name::new(&*first.text),
-            TokenKind::Keyword if !crate::keyword_token_reserved(&first) => tidb_ast::Name::new(&*first.text),
-            TokenKind::Str => self.decode_string(&first.text).into(),
-            TokenKind::UserVar if first.text.starts_with("@@") => tidb_ast::Name::new(&*first.text),
-            TokenKind::UserVar => self.decode_at_name(&first.text).into(),
-            _ => return Err(self.err_here("expected procedure name after CALL")),
-        };
+        // Go `ProcedureCall`: a bare name is a word that is no keyword, a
+        // qualified one takes any identifier.
+        let bare = self.is_plain_name() || self.is_kw(kw::FTS_MATCH_WORD);
+        if !bare && !self.is_op_at(1, ".") {
+            let named = crate::is_identifier(self.peek()) && !self.is_full_outer_join_at(0);
+            return Err(self.err_at(usize::from(named), "expected procedure name after CALL"));
+        }
         let mut name = tidb_ast::NamePath::new();
-        name.push(first_name);
+        if self.peek().kind == TokenKind::BuiltinFunc {
+            name.push(tidb_ast::Name::new(&*self.bump().text));
+        } else {
+            name.push(self.parse_identifier_name()?);
+        }
         if self.is_op(".") {
             self.advance();
-            if self.at_eof() {
-                return Err(self.err_here("expected procedure name after schema"));
-            }
-            let procedure = self.bump();
-            name.push(match procedure.kind {
-                TokenKind::Str => self.decode_string(&procedure.text).into(),
-                TokenKind::UserVar if procedure.text.starts_with("@@") => {
-                    tidb_ast::Name::new(&*procedure.text)
-                }
-                TokenKind::UserVar => self.decode_at_name(&procedure.text).into(),
-                _ => tidb_ast::Name::new(&*procedure.text),
-            });
+            name.qualify(self.parse_identifier_name()?);
         }
         let mut args = Vec::new();
         if self.is_op("(") {
@@ -77,14 +63,21 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_distribute_table(&mut self) -> PResult<DistributeTableStmt> {
         self.expect_kw(kw::DISTRIBUTE)?;
         self.expect_kw(kw::TABLE)?;
-        let table = self.parse_name_path()?;
+        let table = self.parse_table_name()?;
         let partitions = self.parse_partition_opt()?;
-        let rule = self.parse_distribute_string_option("RULE")?;
-        let engine = self.parse_distribute_string_option("ENGINE")?;
-        let timeout = self.parse_distribute_string_option("TIMEOUT")?;
-        if rule.is_none() && engine.is_none() && timeout.is_none() {
-            return Err(self.err_here("DISTRIBUTE TABLE requires RULE, ENGINE, or TIMEOUT"));
-        }
+        self.expect_kw(kw::RULE)?;
+        self.accept_eq();
+        let rule = self.parse_string_lit()?;
+        self.expect_kw(kw::ENGINE)?;
+        self.accept_eq();
+        let engine = self.parse_string_lit()?;
+        let timeout = if self.is_kw(kw::TIMEOUT) {
+            self.advance();
+            self.accept_eq();
+            self.parse_string_lit()?
+        } else {
+            String::new()
+        };
         Ok(DistributeTableStmt {
             table,
             partitions,
@@ -92,20 +85,6 @@ impl<'sql> Parser<'sql> {
             engine,
             timeout,
         })
-    }
-
-    fn parse_distribute_string_option(&mut self, name: &str) -> PResult<Option<String>> {
-        if !self.is_kw(name) {
-            return Ok(None);
-        }
-        self.advance();
-        if self.is_op("=") {
-            self.advance();
-        }
-        if self.peek().kind != TokenKind::Str {
-            return Err(self.err_here("DISTRIBUTE TABLE option requires a string"));
-        }
-        Ok(Some(self.bumped_string()))
     }
 
     /// Direct Rust translation of Go's `parseImportIntoStmt` in
@@ -124,47 +103,16 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_import_into_stmt(&mut self) -> PResult<ImportIntoStmt> {
         self.expect_kw(kw::IMPORT)?;
         self.expect_kw(kw::INTO)?;
-        let table = self.parse_name_path()?;
+        let table = self.parse_table_name()?;
 
-        let columns_and_user_vars = if self.is_op("(") {
-            self.advance();
-            let mut columns = Vec::new();
-            // Go's hand parser accepts the same empty/trailing-comma shape
-            // as its `for { item; if !comma { break } }` loop: neither
-            // should be tightened incidentally while translating IMPORT.
-            while !self.is_op(")") {
-                if self.peek().kind == TokenKind::UserVar {
-                    let token = self.bump();
-                    let Some(name) = token.text.strip_prefix('@') else {
-                        return Err(self.err_here("expected an IMPORT user variable"));
-                    };
-                    // `@@x` is a system variable in expression grammar, but
-                    // Go's IMPORT column list accepts only single-@ vars.
-                    if name.starts_with('@') {
-                        return Err(self.err_here("expected a single-@ IMPORT user variable"));
-                    }
-                    columns.push(ColumnOrUserVar::UserVar(self.decode_at_name(&token.text)));
-                } else {
-                    columns.push(ColumnOrUserVar::Column(self.parse_name_or_keyword()?));
-                }
-                if self.is_op(",") {
-                    self.advance();
-                } else {
-                    break;
-                }
-            }
-            self.expect_op(")")?;
-            columns
-        } else {
-            Vec::new()
-        };
+        let columns_and_user_vars = self.parse_columns_and_user_vars()?;
 
         let column_assignments = if self.is_kw(kw::SET) {
             self.advance();
-            let mut assignments = vec![self.parse_assignment(false)?];
+            let mut assignments = vec![self.parse_load_data_set_item()?];
             while self.is_op(",") {
                 self.advance();
-                assignments.push(self.parse_assignment(false)?);
+                assignments.push(self.parse_load_data_set_item()?);
             }
             assignments
         } else {
@@ -185,67 +133,27 @@ impl<'sql> Parser<'sql> {
             };
             ImportSource::File { path, format }
         } else {
-            let parenthesized = self.is_op("(");
-            let query = if parenthesized {
-                self.advance();
-                // Go's `FROM (SELECT ...)` branch invokes its select parser
-                // directly; unlike the unparenthesized source branch it
-                // does not admit a leading WITH clause inside these parens.
-                if !self.is_kw(kw::SELECT) {
-                    return Err(self.err_here("expected SELECT after IMPORT FROM ("));
-                }
-                let query = self.parse_select_or_setopr()?;
-                self.expect_op(")")?;
-                query
-            } else if self.is_kw(kw::WITH) {
-                self.parse_with_select()?
-            } else if self.is_kw(kw::SELECT) {
-                self.parse_select_or_setopr()?
-            } else {
-                return Err(self.err_here("expected IMPORT file path or SELECT source"));
-            };
-
-            // Go rejects these mappings only for a SELECT source. Keep the
-            // test here, after the source is known, rather than making the
-            // AST represent a semantically impossible combination.
-            if columns_and_user_vars
-                .iter()
-                .any(|column| matches!(column, ColumnOrUserVar::UserVar(_)))
+            if !(self.is_op("(")
+                || [kw::SELECT, kw::TABLE, kw::VALUES, kw::WITH].into_iter().any(|word| self.is_kw(word)))
             {
-                let message = format!(
-                    "Cannot use user variable({}) in IMPORT INTO FROM SELECT statement",
-                    columns_and_user_vars
-                        .iter()
-                        .find_map(|column| match column {
-                            ColumnOrUserVar::UserVar(name) => Some(name.as_str()),
-                            ColumnOrUserVar::Column(_) => None,
-                        })
-                        .expect("user variable was found")
-                );
-                return Err(self.err_here(&message));
+                return Err(self.err_here("expected IMPORT file path or SELECT source"));
+            }
+            ImportSource::Select(tidb_ast::NodeBox::new(self.parse_query()?))
+        };
+
+        let options = self.parse_load_data_options()?;
+        if matches!(source, ImportSource::Select(_)) {
+            for column in &columns_and_user_vars {
+                if let ColumnOrUserVar::UserVar(name) = column {
+                    return Err(self.err_action(&format!(
+                        "Cannot use user variable({name}) in IMPORT INTO FROM SELECT statement."
+                    )));
+                }
             }
             if !column_assignments.is_empty() {
-                return Err(
-                    self.err_here("Cannot use SET clause in IMPORT INTO FROM SELECT statement.")
-                );
+                return Err(self.err_action("Cannot use SET clause in IMPORT INTO FROM SELECT statement."));
             }
-            ImportSource::Select {
-                query: tidb_ast::NodeBox::new(query),
-                parenthesized,
-            }
-        };
-
-        let options = if self.is_kw(kw::WITH) {
-            self.advance();
-            let mut options = vec![self.parse_import_option()?];
-            while self.is_op(",") {
-                self.advance();
-                options.push(self.parse_import_option()?);
-            }
-            options
-        } else {
-            Vec::new()
-        };
+        }
 
         Ok(ImportIntoStmt {
             table,
@@ -253,27 +161,6 @@ impl<'sql> Parser<'sql> {
             column_assignments,
             source,
             options,
-        })
-    }
-
-    /// Go's `LoadDataOpt`: a raw lowercased option name plus an optional
-    /// `SignedLiteral` payload. It intentionally does not validate known
-    /// option names; that is import-job semantic validation, not grammar.
-    fn parse_import_option(&mut self) -> PResult<LoadDataOption> {
-        let token = self.peek().clone();
-        if !matches!(token.kind, TokenKind::Ident | TokenKind::Keyword) {
-            return Err(self.err_here("expected IMPORT option name"));
-        }
-        self.advance();
-        let value = if self.is_op("=") || self.is_op(":=") {
-            self.advance();
-            Some(self.parse_import_signed_literal()?)
-        } else {
-            None
-        };
-        Ok(LoadDataOption {
-            name: token.text.to_ascii_lowercase(),
-            value,
         })
     }
 
@@ -327,20 +214,12 @@ impl<'sql> Parser<'sql> {
         self.expect_kw(kw::BATCH)?;
         let shard_column = if self.is_kw(kw::ON) {
             self.advance();
-            Some(self.parse_name_path()?)
+            Some(self.parse_column_name()?)
         } else {
             None
         };
         self.expect_kw(kw::LIMIT)?;
-        let limit_token = self.peek().clone();
-        if limit_token.kind != tidb_lexer::TokenKind::IntLit {
-            return Err(self.err_here("expected BATCH LIMIT integer"));
-        }
-        self.advance();
-        let limit = limit_token
-            .text
-            .parse::<u64>()
-            .map_err(|_| self.err_here("BATCH LIMIT integer is out of range"))?;
+        let limit = self.parse_length_num()?;
 
         let dry_run = if self.is_kw(kw::DRY) {
             self.advance();
@@ -357,12 +236,23 @@ impl<'sql> Parser<'sql> {
 
         let dml = if self.is_kw(kw::INSERT) || self.is_kw(kw::REPLACE) {
             BatchDml::Insert(Box::new(self.parse_insert()?))
-        } else if self.is_kw(kw::UPDATE) {
-            BatchDml::Update(Box::new(self.parse_update()?))
-        } else if self.is_kw(kw::DELETE) {
-            BatchDml::Delete(Box::new(self.parse_delete()?))
         } else {
-            return Err(self.err_here("expected INSERT, REPLACE, UPDATE, or DELETE after BATCH"));
+            let with = if self.is_kw(kw::WITH) {
+                Some(self.parse_with_clause()?)
+            } else {
+                None
+            };
+            if self.is_kw(kw::UPDATE) {
+                let mut update = self.parse_update()?;
+                update.with = with;
+                BatchDml::Update(Box::new(update))
+            } else if self.is_kw(kw::DELETE) {
+                let mut delete = self.parse_delete()?;
+                delete.with = with;
+                BatchDml::Delete(Box::new(delete))
+            } else {
+                return Err(self.err_here("expected INSERT, REPLACE, UPDATE, or DELETE after BATCH"));
+            }
         };
 
         Ok(BatchDmlStmt {
@@ -384,7 +274,7 @@ impl<'sql> Parser<'sql> {
         } else {
             self.expect_kw(kw::INSERT)?;
         }
-        let hints = self.parse_dml_hints()?;
+        let hints = self.parse_optimizer_hints()?;
         let priority = self.parse_statement_priority();
         let ignore = if !replace && self.is_kw(kw::IGNORE) {
             self.advance();
@@ -395,7 +285,7 @@ impl<'sql> Parser<'sql> {
         if self.is_kw(kw::INTO) {
             self.advance();
         }
-        let table = self.parse_name_path()?;
+        let table = self.parse_table_name()?;
         // `PARTITION (...)` comes right after the table name, before the
         // column list (confirmed via `godump restore`; the reverse order
         // is a genuine `ParseError`).
@@ -406,21 +296,22 @@ impl<'sql> Parser<'sql> {
         // than flattening its SQL so execution still uses the normal typed
         // INSERT ... SELECT path.
         let mut source = None;
-        let mut source_parenthesized = false;
         let mut columns_specified = false;
-        let columns = if self.is_parenthesized_insert_source() {
-            source = Some(self.parse_parenthesized_insert_source()?);
-            source_parenthesized = true;
+        let columns = if self.is_insert_source() {
+            source = Some(tidb_ast::NodeBox::new(self.parse_query()?));
             Vec::new()
         } else if self.is_op("(") {
+            if self.is_op_at(1, "(") {
+                return Err(self.err_no_query());
+            }
             self.advance();
             columns_specified = true;
             let mut cols = Vec::new();
             if !self.is_op(")") {
-                cols.push(self.parse_name_path()?);
+                cols.push(self.parse_column_name()?);
                 while self.is_op(",") {
                     self.advance();
-                    cols.push(self.parse_name_path()?);
+                    cols.push(self.parse_column_name()?);
                 }
             }
             self.expect_op(")")?;
@@ -450,21 +341,10 @@ impl<'sql> Parser<'sql> {
             let (set_cols, set_vals) = self.parse_set_assignment_list()?;
             set_columns = set_cols;
             rows.push(set_vals);
-        } else if self.is_kw(kw::WITH) {
-            // Go's InsertStmt has no separate CTE field: `WITH` belongs to
-            // its typed query source (`InsertStmt.Select`). Keep that same
-            // ownership boundary by reusing the shared query parser rather
-            // than making INSERT carry a text-only prefix.
-            source = Some(tidb_ast::NodeBox::new(self.parse_with_select()?));
-        } else if self.is_kw(kw::SELECT) {
-            source = Some(tidb_ast::NodeBox::new(self.parse_select_or_setopr()?));
-        } else if self.is_kw(kw::TABLE) {
-            source = Some(tidb_ast::NodeBox::new(tidb_ast::QueryStmt::Select(
-                Box::new(self.parse_table_statement()?),
-            )));
-        } else if self.is_parenthesized_insert_source() {
-            source = Some(self.parse_parenthesized_insert_source()?);
-            source_parenthesized = true;
+        } else if self.is_insert_source() {
+            source = Some(tidb_ast::NodeBox::new(self.parse_query()?));
+        } else if self.is_op("(") {
+            return Err(self.err_no_query());
         } else {
             // `VALUE` is an accepted synonym for `VALUES` (real MySQL/TiDB
             // grammar; both restore as `VALUES` — confirmed via `godump
@@ -481,26 +361,37 @@ impl<'sql> Parser<'sql> {
                 rows.push(self.parse_value_row(width)?);
             }
         }
+        let mut aliased = false;
         let (row_alias, column_aliases) =
             if self.is_kw(kw::AS) && (set_syntax || (source.is_none() && !rows.is_empty())) {
                 self.advance();
-                let alias = self.parse_name()?;
+                let alias = self.parse_identifier()?;
                 let mut aliases = Vec::new();
                 if self.is_op("(") {
                     self.advance();
-                    aliases.push(self.parse_name()?);
+                    aliases.push(self.parse_identifier()?);
                     while self.is_op(",") {
                         self.advance();
-                        aliases.push(self.parse_name()?);
+                        aliases.push(self.parse_identifier()?);
                     }
                     self.expect_op(")")?;
                 }
-                (Some(alias), aliases)
+                aliased = !alias.is_empty() || !aliases.is_empty();
+                // An empty name names no row.
+                if alias.is_empty() {
+                    (None, Vec::new())
+                } else {
+                    (Some(alias), aliases)
+                }
             } else {
                 (None, Vec::new())
             };
-        if replace && row_alias.is_some() {
-            return Err(self.err_here("REPLACE does not support a row alias"));
+        if replace && aliased {
+            return Err(if self.at_statement_end() {
+                self.err_coded(&crate::parser_errors::ERR_SYNTAX, crate::ddl::SYNTAX_ERROR_TEXT)
+            } else {
+                self.err_here("REPLACE does not support a row alias")
+            });
         }
         // `REPLACE` never carries `ON DUPLICATE KEY UPDATE`.
         let on_duplicate = if !replace && self.is_kw(kw::ON) {
@@ -511,10 +402,10 @@ impl<'sql> Parser<'sql> {
             // Go routes this through `parseAssignment`, whose RHS is
             // `parseExprOrDefault`: `col=DEFAULT` is legal here just as it
             // is in INSERT VALUES/SET and a single-table UPDATE.
-            let mut assignments = vec![self.parse_assignment(true)?];
+            let mut assignments = vec![self.parse_assignment()?];
             while self.is_op(",") {
                 self.advance();
-                assignments.push(self.parse_assignment(true)?);
+                assignments.push(self.parse_assignment()?);
             }
             assignments
         } else {
@@ -536,7 +427,6 @@ impl<'sql> Parser<'sql> {
             set_columns,
             rows,
             source,
-            source_parenthesized,
             set_syntax,
             on_duplicate,
             row_alias,
@@ -546,32 +436,16 @@ impl<'sql> Parser<'sql> {
         })
     }
 
-    /// Go's `parseInsertStmt` accepts a result-set source inside one pair of
-    /// INSERT-owned parentheses both immediately after the target table and
-    /// after an explicit target-column list. Restrict this leaf to the
-    /// already typed SELECT/WITH result-set family.
-    fn is_parenthesized_insert_source(&self) -> bool {
-        self.is_op("(") && (self.is_kw_at(1, kw::SELECT) || self.is_kw_at(1, kw::WITH))
-    }
-
-    fn parse_parenthesized_insert_source(
-        &mut self,
-    ) -> PResult<tidb_ast::NodeBox<tidb_ast::QueryStmt>> {
-        self.expect_op("(")?;
-        let start = self.peek().offset;
-        let source = if self.is_kw(kw::WITH) {
-            self.parse_with_select()?
-        } else {
-            self.parse_select_or_setopr()?
-        };
-        let end = self.peek().offset;
-        let mut source = tidb_ast::NodeBox::new(source);
-        if end > start {
-            let (encoding, text) = self.source_text(&self.source[start..end]);
-            source.set_text(encoding, text);
-        }
-        self.expect_op(")")?;
-        Ok(source)
+    /// Whether an INSERT's query source starts here, rather than a column
+    /// list or `VALUES`.
+    pub(crate) fn is_insert_source(&self) -> bool {
+        self.is_kw(kw::SELECT)
+            || self.is_kw(kw::TABLE)
+            || self.is_kw(kw::WITH)
+            || (self.is_kw(kw::VALUES) && self.is_kw_at(1, kw::ROW))
+            || self.starts_parenthesized_query()
+            // No column has the name: a query with its ROW missing.
+            || (self.is_op("(") && self.is_kw_at(self.open_parens_len(), kw::VALUES))
     }
 
     /// Parses `col=val, ...` for `INSERT ... SET`, retaining each LHS as a
@@ -581,7 +455,7 @@ impl<'sql> Parser<'sql> {
         let mut cols = Vec::new();
         let mut vals = Vec::new();
         loop {
-            let assignment = self.parse_assignment(true)?;
+            let assignment = self.parse_assignment()?;
             cols.push(assignment.col);
             vals.push(assignment.value);
             if self.is_op(",") {
@@ -635,7 +509,7 @@ impl<'sql> Parser<'sql> {
 
     pub(crate) fn parse_update(&mut self) -> PResult<UpdateStmt> {
         self.expect_kw(kw::UPDATE)?;
-        let hints = self.parse_dml_hints()?;
+        let hints = self.parse_optimizer_hints()?;
         let priority = self.parse_statement_priority();
         let ignore = if self.is_kw(kw::IGNORE) {
             self.advance();
@@ -643,35 +517,17 @@ impl<'sql> Parser<'sql> {
         } else {
             false
         };
-        // Single-table `UPDATE tbl SET` vs multi-table `UPDATE join SET`.
-        // Parse one table ref and peek: if `SET` follows it's single-table;
-        // otherwise a `,`/`JOIN` continues a join source, so rewind and
-        // parse the full `FROM`-style join.
-        let kind = if self.is_op("(") {
-            // A derived table begins with `(`, which cannot enter the
-            // single-table `parse_table_ref` probe below. Go parses the full
-            // table-reference grammar directly, so route this source-backed
-            // shape through the existing typed join tree instead of rejecting
-            // it before its `SET` clause can be reached.
-            let (from, comma_join) = self.parse_from_with_comma()?;
-            UpdateKind::Multi {
+        // One plain table is the single-table form; everything else is a
+        // join source.
+        let (from, comma_join) = self.parse_from_with_comma()?;
+        let kind = match from {
+            tidb_ast::Join { left: tidb_ast::JoinNode::Table(table), right: None, explicit_parens: false, .. } => {
+                UpdateKind::Single(table)
+            }
+            from => UpdateKind::Multi {
                 from: Box::new(from),
                 comma_join,
-            }
-        } else {
-            let save = self.pos;
-            let _ = self.parse_table_ref()?;
-            if self.is_kw(kw::SET) {
-                self.pos = save;
-                UpdateKind::Single(self.parse_table_ref()?)
-            } else {
-                self.pos = save;
-                let (from, comma_join) = self.parse_from_with_comma()?;
-                UpdateKind::Multi {
-                    from: Box::new(from),
-                    comma_join,
-                }
-            }
+            },
         };
         self.expect_kw(kw::SET)?;
         // Go's `parseAssignment` always routes the RHS through
@@ -680,10 +536,10 @@ impl<'sql> Parser<'sql> {
         // uniform here too; executor support remains its own boundary (for
         // example, derived-table UPDATE is parsed/restored then rejected
         // before mutation).
-        let mut assignments = vec![self.parse_assignment(true)?];
+        let mut assignments = vec![self.parse_assignment()?];
         while self.is_op(",") {
             self.advance();
-            assignments.push(self.parse_assignment(true)?);
+            assignments.push(self.parse_assignment()?);
         }
         let where_clause = if self.is_kw(kw::WHERE) {
             self.advance();
@@ -691,17 +547,12 @@ impl<'sql> Parser<'sql> {
         } else {
             None
         };
-        let (order_by, limit) = self.parse_dml_order_limit()?;
-        if matches!(
-            &kind,
-            UpdateKind::Multi {
-                comma_join: true,
-                ..
-            }
-        ) && (!order_by.is_empty() || limit.is_some())
-        {
-            return Err(self.err_here("UPDATE comma-join does not allow ORDER BY or LIMIT"));
-        }
+        // The comma-separated form ends with its WHERE clause.
+        let (order_by, limit) = if matches!(&kind, UpdateKind::Multi { comma_join: true, .. }) {
+            (Vec::new(), None)
+        } else {
+            self.parse_dml_order_limit()?
+        };
         let returning = self.parse_returning_fields()?;
         Ok(UpdateStmt {
             with: None,
@@ -717,24 +568,38 @@ impl<'sql> Parser<'sql> {
         })
     }
 
-    pub(crate) fn parse_assignment(&mut self, allow_bare_default: bool) -> PResult<Assignment> {
-        let col = self.parse_name_path()?;
+    /// Go `LoadDataSetItem`, which takes no `:=`.
+    pub(crate) fn parse_load_data_set_item(&mut self) -> PResult<Assignment> {
+        let col = self.parse_column_name()?;
+        self.expect_op("=")?;
+        Ok(Assignment {
+            col,
+            value: self.parse_expr_or_default()?,
+        })
+    }
+
+    pub(crate) fn parse_assignment(&mut self) -> PResult<Assignment> {
+        let col = self.parse_column_name()?;
         if self.is_op("=") || self.is_op(":=") {
             self.advance();
         } else {
             return Err(self.err_here("expected '=' or ':='"));
         }
-        let value = if allow_bare_default {
-            self.parse_expr_or_default()?
-        } else {
-            self.parse_expr(prec::NONE)?
-        };
-        Ok(Assignment { col, value })
+        Ok(Assignment {
+            col,
+            value: self.parse_expr_or_default()?,
+        })
     }
 
     pub(crate) fn parse_delete(&mut self) -> PResult<DeleteStmt> {
+        self.parse_delete_with(true)
+    }
+
+    /// Go `DeleteFromStmt`, or its `DeleteWithoutUsingStmt` alone when
+    /// `using` is false.
+    pub(crate) fn parse_delete_with(&mut self, using: bool) -> PResult<DeleteStmt> {
         self.expect_kw(kw::DELETE)?;
-        let hints = self.parse_dml_hints()?;
+        let hints = self.parse_optimizer_hints()?;
         let priority = self.parse_statement_priority();
         let quick = if self.is_kw(kw::QUICK) {
             self.advance();
@@ -750,16 +615,15 @@ impl<'sql> Parser<'sql> {
         };
         let kind = if self.is_kw(kw::FROM) {
             self.advance();
-            // Either single-table `FROM tbl` or multi-table `FROM targets
-            // USING join`. Parse a name path and peek: a following `,` or
-            // `USING` means the multi-table `USING` spelling; otherwise it's
-            // an ordinary single-table delete (re-parse the full `TableRef`
-            // from the same position, since it may carry an alias/hints).
-            let save = self.pos;
-            let _ = self.parse_name_path()?;
-            if self.is_op(",") || self.is_kw(kw::USING) || (self.is_op(".") && self.is_op_at(1, "*"))
+            // `FROM targets USING join` goes on after its first name with a
+            // comma, USING or `.*`; anything else is one table.
+            let after_name = if self.is_op_at(1, ".") && !self.is_op_at(2, "*") { 3 } else { 1 };
+            if using
+                && !self.is_op("*")
+                && (self.is_op_at(after_name, ",")
+                    || self.is_op_at(after_name, ".")
+                    || self.is_kw_at(after_name, kw::USING))
             {
-                self.pos = save;
                 let targets = self.parse_delete_targets()?;
                 self.expect_kw(kw::USING)?;
                 let from = Box::new(self.parse_from()?);
@@ -769,7 +633,6 @@ impl<'sql> Parser<'sql> {
                     from,
                 }
             } else {
-                self.pos = save;
                 DeleteKind::Single(self.parse_delete_table_ref()?)
             }
         } else {
@@ -789,14 +652,12 @@ impl<'sql> Parser<'sql> {
         } else {
             None
         };
-        let (order_by, limit) = self.parse_dml_order_limit()?;
-        if matches!(&kind, DeleteKind::Multi { .. }) && (!order_by.is_empty() || limit.is_some()) {
-            return Err(self.err_here("multi-table DELETE does not allow ORDER BY or LIMIT"));
-        }
-        let returning = if matches!(&kind, DeleteKind::Multi { .. }) {
-            tidb_ast::SelectFieldList::default()
+        // The multi-table forms end with their WHERE clause.
+        let (order_by, limit, returning) = if matches!(&kind, DeleteKind::Multi { .. }) {
+            (Vec::new(), None, tidb_ast::SelectFieldList::default())
         } else {
-            self.parse_returning_fields()?
+            let (order_by, limit) = self.parse_dml_order_limit()?;
+            (order_by, limit, self.parse_returning_fields()?)
         };
         Ok(DeleteStmt {
             with: None,
@@ -860,7 +721,7 @@ impl<'sql> Parser<'sql> {
     /// `LimitClauseSimple`, unlike SELECT: offsets and `OFFSET` are not part
     /// of this production.
     fn parse_dml_limit(&mut self) -> PResult<tidb_ast::Limit> {
-        let count = self.parse_expr(prec::NONE)?;
+        let count = self.parse_limit_option()?;
         if self.is_op(",") || self.is_kw(kw::OFFSET) {
             return Err(self.err_here("UPDATE/DELETE LIMIT accepts row_count only"));
         }
@@ -868,21 +729,6 @@ impl<'sql> Parser<'sql> {
             offset: None,
             count,
         })
-    }
-
-    /// Parses the optional optimizer-hint block immediately after a bindable
-    /// DML verb. It reuses SELECT's typed hint parser rather than preserving
-    /// raw comment text, matching Go's shared `parseOptHints` call.
-    fn parse_dml_hints(&mut self) -> PResult<Vec<Hint>> {
-        if self.peek().kind == TokenKind::HintComment {
-            let token = self.bump();
-            let result =
-                parse_hint_comment(&token.text, self.source_line(token.offset), token.offset);
-            self.warnings.extend(result.diagnostics);
-            Ok(result.hints)
-        } else {
-            Ok(Vec::new())
-        }
     }
 
     /// Parses a multi-table `DELETE`'s comma-separated target table list
@@ -897,12 +743,21 @@ impl<'sql> Parser<'sql> {
         Ok(targets)
     }
 
+    /// Go `TableNameOptWild`: `[schema.]table[.*]`.
     fn parse_delete_target(&mut self) -> PResult<tidb_ast::NamePath> {
-        let name = self.parse_name_path()?;
-        // `t1.*` — the `.*` is a redundant wildcard on a delete target.
-        if self.is_op(".") && self.is_op_at(1, "*") {
+        let mut name = tidb_ast::name_path([self.parse_identifier_name()?]);
+        let mut parts = 1;
+        while self.is_op(".") {
             self.advance();
-            self.advance();
+            if self.is_op("*") {
+                self.advance();
+                break;
+            }
+            if parts == 2 {
+                return Err(self.err_here("expected `*` after the table name"));
+            }
+            parts += 1;
+            name.qualify(self.parse_identifier_name()?);
         }
         Ok(name)
     }

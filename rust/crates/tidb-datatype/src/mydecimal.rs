@@ -39,6 +39,8 @@
 
 use smallvec::SmallVec;
 
+use tidb_goruntime::go_unicode::trim_space;
+
 use crate::decimal::codec::{self, MyDecimalWords};
 use crate::decimal::{DecimalCodecError, INLINE_DECIMAL_DIGITS};
 
@@ -183,7 +185,7 @@ fn pow10(exp: i32) -> f64 {
 /// diagnostic carries.
 #[must_use]
 pub fn format_float_g_shortest(f: f64) -> String {
-    crate::go_strconv::format_float(f, b'g', -1, 64)
+    tidb_go_strconv::format_float(f, b'g', -1, 64)
 }
 
 /// Go `isSpace` (`helper.go`): only a space or a tab.
@@ -271,7 +273,7 @@ fn str_to_int(str: &[u8]) -> (i64, Option<DecimalError>) {
     const UINT_CUT_OFF: u64 = MAX_UINT / 10 + 1;
     const INT_CUT_OFF: u64 = (i64::MAX as u64) + 1;
 
-    let trimmed = trim_go_space(str);
+    let trimmed = trim_space(str);
     if trimmed.is_empty() {
         return (0, Some(DecimalError::Truncated));
     }
@@ -323,67 +325,6 @@ fn str_to_int(str: &[u8]) -> (i64, Option<DecimalError>) {
     (r as i64, err)
 }
 
-/// Go `strings.TrimSpace` over a raw byte string.
-///
-/// Valid UTF-8 whitespace is decoded as a Unicode scalar, while invalid bytes
-/// remain significant just as they do when Go ranges over a string containing
-/// malformed UTF-8. This keeps the parser byte-oriented without dropping
-/// Unicode whitespace that Go accepts.
-fn trim_go_space(bytes: &[u8]) -> &[u8] {
-    let mut start = 0;
-    let mut end = bytes.len();
-
-    while start < end {
-        let Some(width) = utf8_char_width(bytes[start]) else {
-            break;
-        };
-        if start + width > end {
-            break;
-        }
-        let Ok(text) = std::str::from_utf8(&bytes[start..start + width]) else {
-            break;
-        };
-        let mut chars = text.chars();
-        let Some(ch) = chars.next() else {
-            break;
-        };
-        if chars.next().is_some() || !ch.is_whitespace() {
-            break;
-        }
-        start += width;
-    }
-
-    while end > start {
-        let mut char_start = end - 1;
-        while char_start > start && (bytes[char_start] & 0xc0) == 0x80 {
-            char_start -= 1;
-        }
-        let Ok(text) = std::str::from_utf8(&bytes[char_start..end]) else {
-            break;
-        };
-        let mut chars = text.chars();
-        let Some(ch) = chars.next() else {
-            break;
-        };
-        if chars.next().is_some() || !ch.is_whitespace() {
-            break;
-        }
-        end = char_start;
-    }
-
-    &bytes[start..end]
-}
-
-fn utf8_char_width(first: u8) -> Option<usize> {
-    match first {
-        0x00..=0x7f => Some(1),
-        0xc2..=0xdf => Some(2),
-        0xe0..=0xef => Some(3),
-        0xf0..=0xf4 => Some(4),
-        _ => None,
-    }
-}
-
 impl MyDecimal {
     pub(crate) fn from_bin_words(
         words: crate::decimal::codec::MyDecimalWords,
@@ -400,6 +341,30 @@ impl MyDecimal {
             value.negative = false;
         }
         value
+    }
+
+    /// The value with every digit of its last fraction word counted, and how
+    /// many of them `digitsFrac` leaves out. Only a product has such digits:
+    /// `DecimalMul` cuts `digitsFrac` to 31 and keeps the whole word, which
+    /// later arithmetic reads.
+    pub(crate) fn with_hidden_digits(mut self) -> (Self, u8) {
+        if self.digits_frac != crate::decimal::MAX_PRODUCT_FRACTION as i8 {
+            return (self, 0);
+        }
+        let words = digits_to_words(self.digits_int.into()) + digits_to_words(self.digits_frac.into());
+        let hidden = digits_to_words(self.digits_frac.into()) * DIGITS_PER_WORD
+            - i32::from(self.digits_frac);
+        if self.word_buf[words as usize - 1] % POWERS10[hidden as usize] == 0 {
+            return (self, 0);
+        }
+        self.digits_frac += hidden as i8;
+        (self, hidden as u8)
+    }
+
+    /// Undoes [`Self::with_hidden_digits`].
+    pub(crate) fn hide_digits(mut self, hidden: u8) -> Self {
+        self.digits_frac -= hidden as i8;
+        self
     }
 
     /// Builds the Go `MyDecimal` layout from an already normalized decimal
@@ -1201,7 +1166,7 @@ impl MyDecimal {
                         err = Some(shift_err);
                     }
                 }
-            } else if !trim_go_space(&str[end_idx..]).is_empty() {
+            } else if !trim_space(&str[end_idx..]).is_empty() {
                 err = Some(DecimalError::Truncated);
             }
         }

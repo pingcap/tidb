@@ -216,8 +216,8 @@ pub fn modify_task_param_loop(
                 Field::new("newRequiredSlots", Value::I64(required_slots)),
                 Field::new("oldBatchSize", Value::I64(last_batch_size)),
                 Field::new("newBatchSize", Value::I64(batch_size)),
-                Field::new("oldMaxWriteSpeed", Value::Str(human_size(last_max_write_speed as f64))),
-                Field::new("newMaxWriteSpeed", Value::Str(human_size(max_write_speed as f64))),
+                Field::new("oldMaxWriteSpeed", Value::Str(tidb_config_configtypes::human_size(last_max_write_speed as f64))),
+                Field::new("newMaxWriteSpeed", Value::Str(tidb_config_configtypes::human_size(max_write_speed as f64))),
             ],
         );
         last_required_slots = required_slots;
@@ -278,15 +278,7 @@ fn estimate_row_size_from_region<S: tikv_client::PdClient>(
         .pd_http_client()
         .ok_or_else(|| "pd http client is not available".to_owned())?;
     let (sk, ek) = tidb_tablecodec::table_key::get_table_handle_key_range(table_id);
-    let (start, end) = match store.store().keyspace() {
-        tikv_client::request::Keyspace::Enable { keyspace_id } => {
-            tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)
-                .map_err(|error| error.to_string())?
-                .encode_region_range(&sk, &ek)
-        }
-        _ => tikv_client::request::ApiV1Codec::new(tikv_client::request::KeyMode::Txn)
-            .encode_region_range(&sk, &ek),
-    };
+    let (start, end) = store.store().keyspace().encode_region_range(&sk, &ek);
     // We use the second region to prevent the influence of the front and back tables.
     let region_limit = 3;
     let region_infos = tidb_store_driver_txn::cluster_http::block_on_pd_http(
@@ -308,17 +300,6 @@ fn estimate_row_size_from_region<S: tikv_client::PdClient>(
 /// zap `zap.Error(err)`.
 fn zap_error(error: &dyn std::fmt::Display) -> Field {
     Field::new("error", Value::Str(error.to_string()))
-}
-
-/// go-units `HumanSize`: `%.4g` of the size in decimal (1000) units.
-fn human_size(mut size: f64) -> String {
-    const ABBRS: [&str; 9] = ["B", "kB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB"];
-    let mut i = 0;
-    while size >= 1000.0 && i < ABBRS.len() - 1 {
-        size /= 1000.0;
-        i += 1;
-    }
-    format!("{}{}", tidb_goruntime::go_strconv::format_float(size, b'g', 4, 64), ABBRS[i])
 }
 
 /// Go `adjustConcurrency`.

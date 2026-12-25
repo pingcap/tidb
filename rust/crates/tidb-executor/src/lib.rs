@@ -74,7 +74,8 @@ pub mod stats_exec;
 pub mod record_set;
 pub mod staticrecordset;
 pub mod stmt_ctx_build;
-pub mod statement_cop_stats;
+pub mod statement_ru_calculator;
+mod statement_ru_expr;
 mod statement_ru_mpp;
 pub mod statement_ru_plan_walk;
 mod statement_ru_reporting;
@@ -152,7 +153,6 @@ pub mod driver;
 pub mod explain;
 pub(crate) mod foreign_key;
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};
-use tidb_distsql::select_response::CopResponseSink;
 #[cfg(test)]
 mod tests_generated_column_ddl;
 use tidb_distsql::split_ranges_across_int64_boundary;
@@ -229,9 +229,9 @@ pub use driver::{
         build_prepared_select_plan, PreparedPlanCacheEnvironment, PlanCacheExecution,
         PlanCacheStmt,
     },
-    bind_parameters, bind_prepared_statement, bind_statement, bound_parameter_values, check_bind,
+    bind_statement, bound_parameter_values, check_bind,
     build_prepared_dml_plan, parameter_count, parsed_parameter_count,
-    plan_query_meta_stmt, plan_query_meta_stmt_with_subqueries, plan_query_result_columns, PlannedResultColumns,
+    plan_query_meta_stmt_with_subqueries, prepared_query_columns, PlannedResultColumns,
     run_delete_in, run_delete_on, run_delete_stmt, run_delete_stmt_with_physical, run_insert_in,
     run_insert_on, run_insert_reporting, run_insert_stmt, run_insert_stmt_with_physical,
     run_query_meta_stmt_with_physical, run_select, run_select_meta_in, run_select_meta_on,

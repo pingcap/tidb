@@ -120,7 +120,7 @@ impl KvTablePartitionReorg for TableCommon {
                     }
                     // Go `RemoveRecord` + `AddRecord` in the source
                     // partition, which gives the row a fresh handle.
-                    self.remove_record(store, physical_id, &row, &handle, &zone)?;
+                    self.remove_record(store, physical_id, &row, &handle, &zone, ctx.connection_id())?;
                     handle = self.handle_of_row(&row, &zone, 0, Some(ctx))?;
                     self.add_partition_copy(
                         store,
@@ -128,6 +128,7 @@ impl KvTablePartitionReorg for TableCommon {
                         &row,
                         &handle,
                         &zone,
+                        ctx.connection_id(),
                         false,
                         false,
                         false,

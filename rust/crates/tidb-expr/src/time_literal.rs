@@ -400,7 +400,7 @@ mod tests {
     #[test]
     fn the_fractional_carry_rounds_in_the_session_zone() {
         let utc = tidb_datatype::SessionTimeZone::utc();
-        let la = tidb_datatype::SessionTimeZone::Named(chrono_tz::America::Los_Angeles);
+        let la = tidb_datatype::SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap());
         let modes = tidb_datatype::DateModes::default();
         for (input, in_utc, in_la) in [
             (

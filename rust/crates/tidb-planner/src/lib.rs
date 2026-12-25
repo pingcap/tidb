@@ -123,6 +123,7 @@ pub mod statement_plan;
 mod partidx_tests;
 pub mod post_optimize;
 mod fine_grained_shuffle;
+mod runtime_filter_generator;
 #[cfg(test)]
 mod physical_tests;
 pub mod chunk_reuse;

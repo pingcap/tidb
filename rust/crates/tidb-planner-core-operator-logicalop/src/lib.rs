@@ -148,6 +148,20 @@ use tidb_planner_property::stats_info::StatsInfo;
 /// Go `logicalop.ApplyGenFromXFDeCorrelateRuleFlag` (`base_logical_plan.go:38`).
 pub const APPLY_GEN_FROM_XF_DECORRELATE_RULE_FLAG: u64 = 1 << 0;
 
+/// The reload arm Go's `DeriveStats` overrides share: a plan that keeps its
+/// statistics still takes its children's current group NDVs.
+pub(crate) fn reload_group_ndvs(
+    base: &mut BasePlan,
+    group_ndvs: Vec<tidb_planner_property::stats_info::GroupNdv>,
+) -> Option<StatsInfo> {
+    let mut stats = base.stats_info()?.clone();
+    if stats.group_ndvs() != group_ndvs {
+        stats.set_group_ndvs(group_ndvs);
+        base.set_stats(Some(stats.clone()));
+    }
+    Some(stats)
+}
+
 /// Go `logicalop.BaseLogicalPlan` (`base_logical_plan.go:42`).
 ///
 /// # Narrowings, by name
@@ -358,6 +372,7 @@ macro_rules! base_arms {
 
 pub mod aggregation;
 pub mod apply;
+pub mod correlated_misc;
 pub mod cte;
 pub mod data_source;
 pub mod expand;
@@ -818,26 +833,45 @@ impl LogicalPlan {
         }
     }
 
-    /// Go `BuildKeyInfo(selfSchema, childSchema)` (`<3rd>`), dispatched to the
-    /// ported operators.
-    ///
-    /// The base half — `maxOneRow` from `HasMaxOneRow(self, childMaxOneRow)` —
-    /// still needs `logicalop.HasMaxOneRow`, whose table covers operators this
-    /// batch does not port; the single-child propagation it performs is
-    /// preserved here, and the per-operator overrides run on top.
-    pub fn build_key_info(&mut self, self_schema: &mut Schema, child_schema: &[std::sync::Arc<Schema>]) {
-        // Go `BaseLogicalPlan.BuildKeyInfo` (`base_logical_plan.go:196`): a
-        // single-child operator inherits its child's `maxOneRow`.
-        if self.base().child_len() == 1 {
-            let inherited = self.base().children()[0].base().max_one_row();
-            if inherited {
-                self.base_mut().set_max_one_row(true);
-            }
+    /// Go `HasMaxOneRow(p, childMaxOneRow)`: whether the operator returns at
+    /// most one row, from what its children return.
+    fn has_max_one_row(&self) -> bool {
+        let children = self.base().children();
+        let child = |idx: usize| children.get(idx).is_some_and(|child| child.base().max_one_row());
+        match self {
+            _ if children.is_empty() => false,
+            Self::Lock(_)
+            | Self::Limit(_)
+            | Self::Sort(_)
+            | Self::Selection(_)
+            | Self::Apply(_)
+            | Self::Projection(_)
+            | Self::Window(_)
+            | Self::Aggregation(_) => child(0),
+            Self::MaxOneRow(_) => true,
+            Self::Join(join) => match join.join_type {
+                tidb_planner_core_base::LogicalJoinType::Semi
+                | tidb_planner_core_base::LogicalJoinType::AntiSemi
+                | tidb_planner_core_base::LogicalJoinType::LeftOuterSemi
+                | tidb_planner_core_base::LogicalJoinType::AntiLeftOuterSemi => child(0),
+                _ => child(0) && child(1),
+            },
+            _ => false,
         }
+    }
+
+    /// Go `BuildKeyInfo(selfSchema, childSchema)` (`<3rd>`), dispatched to the
+    /// ported operators: the base half first, then each operator's own.
+    pub fn build_key_info(&mut self, self_schema: &mut Schema, child_schema: &[std::sync::Arc<Schema>]) {
+        // Go `BaseLogicalPlan.BuildKeyInfo`.
+        let max_one_row = self.has_max_one_row();
+        self.base_mut().set_max_one_row(max_one_row);
         match self {
             Self::Selection(op) => op.build_key_info(child_schema),
             Self::Projection(op) => op.build_key_info(self_schema, child_schema),
             Self::Join(op) => op.build_key_info(self_schema, child_schema),
+            // Go `LogicalApply` embeds `LogicalJoin` and its `BuildKeyInfo`.
+            Self::Apply(op) => op.join.build_key_info(self_schema, child_schema),
             Self::Aggregation(op) => op.build_key_info(self_schema, child_schema),
             Self::DataSource(op) => {
                 let (index_keys, nullable_unique_keys) = op.index_keys(self_schema);
@@ -876,7 +910,6 @@ impl LogicalPlan {
                 schema_producer::propagate_child_keys(self_schema, child_schema);
             }
             Self::Sort(_)
-            | Self::Apply(_)
             | Self::UnionAll(_)
             | Self::PartitionUnionAll(_)
             | Self::Window(_)

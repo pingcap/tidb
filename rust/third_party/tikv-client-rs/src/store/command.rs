@@ -91,6 +91,28 @@ impl CommandType {
     /// Native spelling of client-go's `CmdGetKeyTTL = CmdRawGetKeyTTL` alias.
     pub const GET_KEY_TTL: Self = Self::RawGetKeyTtl;
 
+    /// client-go `isReadReqForBusy`: whether TiKV's read path serves the
+    /// command, so that a `ServerIsBusy` answer tells of the store's read
+    /// health. A write refused by write flow control tells nothing of it.
+    pub(crate) fn is_served_by_read_path(self) -> bool {
+        matches!(
+            self,
+            Self::Get
+                | Self::BatchGet
+                | Self::Scan
+                | Self::BufferBatchGet
+                | Self::RawGet
+                | Self::RawBatchGet
+                | Self::RawScan
+                | Self::RawGetKeyTtl
+                | Self::RawChecksum
+                | Self::ScanLock
+                | Self::Coprocessor
+                | Self::CoprocessorStream
+                | Self::BatchCoprocessor
+        )
+    }
+
     /// Maps the stable Rust transport label back to client-go's dynamic
     /// command identity. Native-only or currently unsupported commands remain
     /// `None` and are reported as `Unknown`, matching `CmdType.String`'s
@@ -1536,6 +1558,42 @@ impl BatchCommandResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every command is told apart here, so a new one does not compile until
+    /// it is.
+    #[test]
+    #[allow(non_snake_case)]
+    fn source_go_replica_selector_TestIsReadReqForBusyCoversAllCmdTypes() {
+        use CommandType::*;
+        fn is_read(command: CommandType) -> bool {
+            match command {
+                Get | BatchGet | Scan | BufferBatchGet | RawGet | RawBatchGet | RawScan | RawGetKeyTtl
+                | RawChecksum | ScanLock | Coprocessor | CoprocessorStream | BatchCoprocessor => true,
+                Prewrite | Commit | Cleanup | BatchRollback | ResolveLock | Gc | DeleteRange
+                | PessimisticLock | PessimisticRollback | TxnHeartBeat | CheckTxnStatus
+                | CheckSecondaryLocks | FlashbackToVersion | PrepareFlashbackToVersion | Flush | RawPut
+                | RawBatchPut | RawDelete | RawBatchDelete | RawDeleteRange | RawCompareAndSwap
+                | UnsafeDestroyRange | RegisterLockObserver | CheckLockObserver | RemoveLockObserver
+                | PhysicalScanLock | StoreSafeTs | LockWaitInfo | GetHealthFeedback | BroadcastTxnStatus
+                | DispatchMppTask | EstablishMppConnection | CancelMppTask | IsMppAlive | MvccGetByKey
+                | MvccGetByStartTs | SplitRegion | DebugGetRegionProperties | Compact
+                | GetTiFlashSystemTable | Empty => false,
+            }
+        }
+        for command in [
+            Get, Scan, Prewrite, Commit, Cleanup, BatchGet, BatchRollback, ScanLock, ResolveLock, Gc,
+            DeleteRange, PessimisticLock, PessimisticRollback, TxnHeartBeat, CheckTxnStatus,
+            CheckSecondaryLocks, FlashbackToVersion, PrepareFlashbackToVersion, Flush, BufferBatchGet,
+            RawGet, RawBatchGet, RawPut, RawBatchPut, RawDelete, RawBatchDelete, RawDeleteRange, RawScan,
+            RawGetKeyTtl, RawCompareAndSwap, RawChecksum, UnsafeDestroyRange, RegisterLockObserver,
+            CheckLockObserver, RemoveLockObserver, PhysicalScanLock, StoreSafeTs, LockWaitInfo,
+            GetHealthFeedback, BroadcastTxnStatus, Coprocessor, CoprocessorStream, BatchCoprocessor,
+            DispatchMppTask, EstablishMppConnection, CancelMppTask, IsMppAlive, MvccGetByKey,
+            MvccGetByStartTs, SplitRegion, DebugGetRegionProperties, Compact, GetTiFlashSystemTable, Empty,
+        ] {
+            assert_eq!(command.is_served_by_read_path(), is_read(command), "{command:?}");
+        }
+    }
 
     #[test]
     fn source_command_values_and_names_are_stable() {

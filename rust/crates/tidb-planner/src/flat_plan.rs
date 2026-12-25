@@ -47,6 +47,7 @@ pub fn planner_explain_format(format: ExplainFormat) -> PlannerExplainFormat {
         // Hint renders through the empty hint pair, never the row planner.
         ExplainFormat::Hint => PlannerExplainFormat::Row,
         ExplainFormat::CostTrace => PlannerExplainFormat::CostTrace,
+        ExplainFormat::TrueCardCost => PlannerExplainFormat::TrueCardCost,
         ExplainFormat::Json => PlannerExplainFormat::Json,
         ExplainFormat::PlanCache => PlannerExplainFormat::Row,
         // Both render through their own encoders in `render_physical_plan`.
@@ -54,6 +55,8 @@ pub fn planner_explain_format(format: ExplainFormat) -> PlannerExplainFormat {
         // The schema only: RU rows render from the flat plan
         // (`explain_ru_format_rows`).
         ExplainFormat::Ru => PlannerExplainFormat::Ru,
+        // The session answers with what planning consulted.
+        ExplainFormat::Vars => PlannerExplainFormat::Row,
     }
 }
 
@@ -1102,18 +1105,6 @@ fn point_handle_text(range: &tidb_ranger::types::Range) -> String {
         .unwrap_or_default()
 }
 
-/// Go `physical_batch_point_get.go:206`: with `UnsignedHandle`, the batch's
-/// handle values print as their uint64 reading (`strconv.FormatUint`) — a
-/// `BIGINT UNSIGNED` handle's `u64::MAX` is `18446744073709551615`, never the
-/// signed reinterpretation `-1`.
-fn point_handle_text_unsigned(range: &tidb_ranger::types::Range) -> String {
-    match range.low_val.first() {
-        Some(tidb_datatype::Datum::Int(value)) => format!("{}", *value as u64),
-        Some(value) => value.sql_string().unwrap_or_default(),
-        None => String::new(),
-    }
-}
-
 /// The session facts a memory-table extractor's `ExplainInfo` reads.
 struct MemTableExplainSession<'a> {
     eval_ctx: &'a dyn tidb_exprctx::Columns,
@@ -1346,7 +1337,31 @@ fn physical_operator_info(
     {
         info.push_str(&format!(", stream_count: {stream_count}"));
     }
+    if let PhysicalPlan::HashJoin(join) = plan {
+        info.push_str(&runtime_filters_text(eval_ctx, &join.runtime_filter_list, true));
+    }
     info
+}
+
+/// Go's `, runtime filter:` part of a hash join's or a table scan's
+/// `ExplainInfo`; empty without filters.
+fn runtime_filters_text(
+    eval_ctx: &dyn tidb_exprctx::Columns,
+    filters: &[tidb_planner_core_operator_physicalop::runtime_filter::RuntimeFilter],
+    is_build_node: bool,
+) -> String {
+    if filters.is_empty() {
+        return String::new();
+    }
+    let filters: Vec<_> = filters
+        .iter()
+        .map(|filter| {
+            filter.explain_info(is_build_node, |column| {
+                expression_text(eval_ctx, &tidb_expr::expression::Expression::Column(column.clone()))
+            })
+        })
+        .collect();
+    format!(", runtime filter:{}", filters.join(", "))
 }
 
 fn physical_operator_own_info(
@@ -1589,8 +1604,13 @@ fn physical_operator_own_info(
             {
                 parts.push("PartitionTableScan:true".to_owned());
             }
-            parts.extend(explain_columnar_indexes(eval_ctx, scan, false));
-            parts.join(", ")
+            let mut text = parts.join(", ");
+            text.push_str(&runtime_filters_text(eval_ctx, &scan.runtime_filter_list, false));
+            if let Some(indexes) = explain_columnar_indexes(eval_ctx, scan, false) {
+                text.push_str(", ");
+                text.push_str(&indexes);
+            }
+            text
         }
         PhysicalPlan::TableDual(dual) => dual.explain_info(),
         PhysicalPlan::TableSample(_) => String::new(),
@@ -1719,14 +1739,9 @@ fn physical_operator_own_info(
             let prefix = if batch.index_id.is_none() && !common_handle {
                 let redact = eval_ctx.tidb_redact_log();
                 let handle_text = |range: &tidb_ranger::types::Range| {
-                    write_redact(
-                        &if batch.unsigned_handle {
-                            point_handle_text_unsigned(range)
-                        } else {
-                            point_handle_text(range)
-                        },
-                        &redact,
-                    )
+                    // Go prints `IntHandle.String()`, the signed number, also
+                    // for an unsigned key.
+                    write_redact(&point_handle_text(range), &redact)
                 };
                 let handles = batch
                     .ranges
@@ -1877,23 +1892,7 @@ fn physical_explain_operator(
     // matching Go's cached GetPlanCostVer2 during top-down EXPLAIN rendering.
     let priced = costs
         .filter(|_| !matches!(plan, PhysicalPlan::Dml(_)))
-        .map(|coster| match coster.cost_option() {
-            Some(option) => coster.plan_cost_with_option(
-                plan,
-                tidb_planner_property::task_type::TaskType::Root,
-                false,
-                *option,
-            ),
-            None => coster.plan_cost(
-                plan,
-                tidb_planner_property::task_type::TaskType::Root,
-                false,
-            ),
-        });
-    let estimated_cost = priced.as_ref().map(|cost| cost.value());
-    let cost_formula = priced
-        .as_ref()
-        .and_then(|cost| cost.trace().map(|trace| trace.formula().to_owned()));
+        .map(|coster| coster.plan_cost(plan, tidb_planner_property::task_type::TaskType::Root, false));
     let mut children = match plan {
         PhysicalPlan::ShuffleReceiver(receiver) => vec![physical_explain_operator(
             costs,
@@ -2194,14 +2193,16 @@ fn physical_explain_operator(
             operator = operator.with_access_object(access_object);
         }
     }
-    operator.estimated_cost = estimated_cost;
-    operator.cost_formula = cost_formula;
+    operator.set_cost(priced);
     operator.label = label;
     operator.build_side_swapped = build_side_swapped;
     if let Some(rows) = plan
         .stats_info()
         .map(tidb_planner_property::stats_info::StatsInfo::row_count)
     {
+        // The executor builds a receiver after Go propagated the probe
+        // parents, so it has none.
+        let probe_count = if matches!(plan, PhysicalPlan::ShuffleReceiver(_)) { 1.0 } else { probe_count };
         operator = operator.with_estimated_rows(rows * probe_count);
     }
     if let Some(rows) = runtime_rows(statement_context, plan, runtime) {
@@ -2344,6 +2345,9 @@ fn cte_definitions(
         definition.estimated_rows = plan
             .stats_info()
             .map(tidb_planner_property::stats_info::StatsInfo::row_count);
+        definition.set_cost(
+            costs.map(|coster| coster.plan_cost(plan, tidb_planner_property::task_type::TaskType::Root, false)),
+        );
         // Go renders the definition from the first reader met
         // (`CTEDefinition(*p)`), so it reports that plan's runtime: its
         // rows, execution info, memory and disk.
@@ -2457,7 +2461,7 @@ pub fn physical_explain_roots(
     catalog: &SessionExtendedInfoSchema,
     runtime: bool,
     ignore_explain_id_suffix: bool,
-    scalar_subqueries: &[std::sync::Arc<crate::optimize::ScalarSubqueryEvalCtx>],
+    scalar_subqueries: &[std::sync::Arc<crate::optimize::ScalarSubqueryPlan>],
 ) -> Vec<ExplainOperator> {
     let mut roots = vec![physical_explain_operator(
         costs,
@@ -2499,6 +2503,48 @@ pub fn physical_explain_roots(
     roots
 }
 
+/// Go `Explain.RenderResult` for `true_card_cost`: prices the plan again by
+/// the rows its operators returned, and reports the cost formula, the cost of
+/// each factor and its weight as warnings, which calibrate cost model 2.
+pub fn price_by_true_cardinality(statement_context: &StmtContext, physical: &PhysicalPlan) {
+    let warn = |message: &str| statement_context.append_warning_parts(1105, message);
+    if matches!(physical, PhysicalPlan::Dml(_)) {
+        warn("'explain format=true_card_cost' cannot support this plan");
+        return;
+    }
+    let Some(stats) = statement_context.executor_runtime_stats_source() else {
+        return;
+    };
+    let mut option = tidb_planner_costusage::PlanCostOption::new();
+    option.with_cost_flag(
+        tidb_planner_costusage::COST_FLAG_RECALCULATE
+            | tidb_planner_costusage::COST_FLAG_USE_TRUE_CARDINALITY
+            | tidb_planner_costusage::COST_FLAG_TRACE,
+    );
+    let cost = Ver2Coster::from_env(crate::stmt_ctx::PlannerStmtCtx::optimizer_cost_env(statement_context))
+        .with_scan_penalty_vars(statement_context.allow_prefer_range_scan(), statement_context.get_index_force())
+        .with_cost_option(option)
+        .with_actual_rows(physical, &**stats)
+        .plan_cost(physical, tidb_planner_property::task_type::TaskType::Root, false);
+    let Some(trace) = cost.trace() else {
+        return;
+    };
+    // Go `json.Marshal` of a map: sorted keys.
+    let json = |costs: std::collections::BTreeMap<&'static str, f64>| {
+        let fields: Vec<_> =
+            costs.iter().map(|(name, cost)| format!("\"{name}\":{}", tidb_stringutil::go_json_float(*cost))).collect();
+        format!("{{{}}}", fields.join(","))
+    };
+    warn(&format!("cost formula: {}", trace.formula()));
+    warn(&format!("factor costs: {}", json(trace.factor_costs().iter().map(|(name, cost)| (*name, *cost)).collect())));
+    // cost = [factors] * [weights]
+    let factors = crate::plan_cost_ver2::Ver2Factors::default();
+    let weights = factors.tolist().into_iter().filter(|factor| factor.value() > 0.0).filter_map(|factor| {
+        Some((factor.name(), trace.factor_costs().get(factor.name())? / factor.value()))
+    });
+    warn(&format!("factor weights: {}", json(weights.collect())));
+}
+
 /// Go `FlatPhysicalPlan.flattenScalarSubQRecursively` (`flat_plan.go:553`):
 /// the registered `ScalarSubqueryEvalCtx` is its own EXPLAIN root, whose
 /// `ExplainInfo` lists the output column ids the folded constants carry and
@@ -2508,7 +2554,7 @@ fn scalar_subquery_root(
     eval_ctx: &dyn tidb_exprctx::Columns,
     statement_context: &StmtContext,
     brief_binary: bool,
-    subquery: &crate::optimize::ScalarSubqueryEvalCtx,
+    subquery: &crate::optimize::ScalarSubqueryPlan,
     catalog: &SessionExtendedInfoSchema,
     runtime: bool,
     ignore_explain_id_suffix: bool,
@@ -2647,57 +2693,50 @@ fn with_runtime_stats(ctx: &StmtContext, operator: &ExplainOperator) -> bool {
 }
 
 /// Go `GetBriefBinaryPlan`: encodes the retained ordinary physical tree with
-/// build-side-first traversal and brief operator metadata.
+/// build-side-first traversal and brief operator metadata. `before_execution`
+/// asks for the plan as it is before its executors are built
+/// ([`drop_shuffle_receivers`]).
 #[must_use]
 pub fn brief_binary_plan(
     statement_context: &StmtContext,
     physical: &PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
+    scalar_subqueries: &[std::sync::Arc<crate::optimize::ScalarSubqueryPlan>],
+    before_execution: bool,
 ) -> String {
-    let full = physical_explain_roots(
-        None,
-        statement_context,
-        statement_context,
-        false,
-        physical,
-        catalog,
-        false,
-        false,
-        &[],
-    );
-    binary_plan_from_roots(statement_context, physical, catalog, full)
-}
-
-fn binary_plan_from_roots(
-    statement_context: &StmtContext,
-    physical: &PhysicalPlan,
-    catalog: &SessionExtendedInfoSchema,
-    mut full: Vec<ExplainOperator>,
-) -> String {
-    let mut brief = physical_explain_roots(
-        None,
-        statement_context,
-        statement_context,
-        true,
-        physical,
-        catalog,
-        false,
-        true,
-        &[],
-    );
+    let roots = |brief| {
+        let mut roots = physical_explain_roots(
+            None,
+            statement_context,
+            statement_context,
+            brief,
+            physical,
+            catalog,
+            false,
+            brief,
+            scalar_subqueries,
+        );
+        if before_execution {
+            drop_shuffle_receivers(&mut roots);
+        }
+        roots
+    };
+    let (mut full, mut brief) = (roots(false), roots(true));
     if full.is_empty() || brief.is_empty() {
         return String::new();
     }
     let with_runtime_stats = with_runtime_stats(statement_context, &full[0]);
     let main = binary_operator(statement_context, full.remove(0), brief.remove(0));
-    let ctes = full
+    let mut ctes: Vec<_> = full
         .into_iter()
         .zip(brief)
         .map(|(full, brief)| binary_operator(statement_context, full, brief))
         .collect();
+    let subqueries = ctes.split_off(ctes.len().saturating_sub(scalar_subqueries.len()));
     let data = ExplainData {
         main: Some(main),
         ctes,
+        subqueries,
         with_runtime_stats,
         ..Default::default()
     };
@@ -2859,48 +2898,45 @@ pub fn collect_executor_process_fields(
 /// `statistics.PseudoVersion` (zero) for a pseudo table.
 pub fn collect_stats_info(
     plan: &PhysicalPlan,
-    ctx: &StmtContext,
     catalog: &SessionExtendedInfoSchema,
     stats_info: &mut std::collections::HashMap<String, u64>,
 ) {
-    let stats_version = |physical_table_id| {
-        crate::stats::stats_table::get_stats_table(ctx, catalog, physical_table_id)
-            .filter(|statistics| !statistics.hist_coll.pseudo)
-            .map_or(tidb_stats::PSEUDO_VERSION, |statistics| statistics.version)
+    let stats_version = |stats: Option<&tidb_planner_property::stats_info::StatsInfo>| {
+        stats.map_or(tidb_stats::PSEUDO_VERSION, tidb_planner_property::stats_info::StatsInfo::stats_version)
     };
     for child in plan.children() {
-        collect_stats_info(child, ctx, catalog, stats_info);
+        collect_stats_info(child, catalog, stats_info);
     }
     match plan {
         PhysicalPlan::ShuffleReceiver(receiver) => {
-            collect_stats_info(&receiver.data_source, ctx, catalog, stats_info);
+            collect_stats_info(&receiver.data_source, catalog, stats_info);
         }
         PhysicalPlan::TableReader(reader) => {
             if let Some(inner) = reader.table_plan.as_deref() {
-                collect_stats_info(inner, ctx, catalog, stats_info);
+                collect_stats_info(inner, catalog, stats_info);
             }
         }
         PhysicalPlan::IndexReader(reader) => {
             if let Some(inner) = reader.index_plan.as_deref() {
-                collect_stats_info(inner, ctx, catalog, stats_info);
+                collect_stats_info(inner, catalog, stats_info);
             }
         }
         PhysicalPlan::IndexLookUpReader(reader) => {
             if let Some(inner) = reader.index_plan.as_deref() {
-                collect_stats_info(inner, ctx, catalog, stats_info);
+                collect_stats_info(inner, catalog, stats_info);
             }
         }
         PhysicalPlan::IndexScan(scan) => {
             let name = table_name(catalog, scan.physical_table_id, None);
-            stats_info.insert(name, stats_version(scan.physical_table_id));
+            stats_info.insert(name, stats_version(plan.stats_info()));
         }
         PhysicalPlan::TableScan(scan) => {
             let name = table_name(catalog, scan.physical_table_id, None);
-            stats_info.insert(name, stats_version(scan.physical_table_id));
+            stats_info.insert(name, stats_version(plan.stats_info()));
         }
         PhysicalPlan::Dml(root) => {
             if let Some(select) = root.select_plan.as_deref() {
-                collect_stats_info(select, ctx, catalog, stats_info);
+                collect_stats_info(select, catalog, stats_info);
             }
         }
         _ => {}
@@ -2908,8 +2944,9 @@ pub fn collect_stats_info(
 }
 
 // Go EncodeFlatPlan's build-side-first tree, using the existing codec rather
-// than serializing display rows. Access objects belong to ExplainInfo in this
-// format; the binary format keeps them in its typed field.
+// than serializing display rows. A scan's access object belongs to ExplainInfo
+// in this format, a reader's partitions do not; the binary format keeps both in
+// its typed field.
 /// See the Go function this renders for.
 pub fn encode_observed_operator(operator: &ExplainOperator, depth: isize, output: &mut String) {
     let task = match &operator.task {
@@ -2926,6 +2963,7 @@ pub fn encode_observed_operator(operator: &ExplainOperator, depth: isize, output
     let mut info = operator
         .access_object
         .as_ref()
+        .filter(|access| !matches!(access, tidb_planner_core_access::AccessObject::DynamicPartitions(_)))
         .map(ToString::to_string)
         .unwrap_or_default();
     if !operator.operator_info.is_empty() {
@@ -3241,7 +3279,14 @@ fn physical_normalized_info(
 ) -> String {
     let access = |plan: &PhysicalPlan| {
         physical_access(plan, catalog, statement_context.hypo_indexes())
-            .map(|object| object.normalized_string())
+            .map(|mut object| {
+                // Go names a point read's partition from `PartitionIdx(s)`,
+                // which execution sets: a digest never has it.
+                if let (PhysicalPlan::PointGet(_) | PhysicalPlan::BatchPointGet(_), AccessObject::Scan(scan)) = (plan, &mut object) {
+                    scan.partitions.clear();
+                }
+                object.normalized_string()
+            })
             .unwrap_or_default()
     };
     // Go `Table/IndexScan.OperatorInfo(true)`'s range section: nothing for a
@@ -3280,7 +3325,11 @@ fn physical_normalized_info(
             &aggregation.group_by_items,
             aggregation.base.base.schema(),
         ),
-        PhysicalPlan::HashJoin(join) => hash_join_normalized_info(statement_context, join),
+        PhysicalPlan::HashJoin(join) => {
+            let mut text = hash_join_normalized_info(statement_context, join);
+            text.push_str(&runtime_filters_text(eval_ctx, &join.runtime_filter_list, true));
+            text
+        }
         // `PhysicalApply` embeds `PhysicalHashJoin`, so it inherits the method.
         PhysicalPlan::Apply(apply) => {
             hash_join_normalized_info(statement_context, &apply.hash_join)
@@ -3316,6 +3365,7 @@ fn physical_normalized_info(
             text.push_str(&ranges);
             text.push_str(&pushed_down_filter);
             push_scan_keep_order(&mut text, scan.keep_order, scan.desc, scan.skip_scan, scan.skip_scan_prefix_column_count);
+            text.push_str(&runtime_filters_text(eval_ctx, &scan.runtime_filter_list, false));
             text.push_str(&columnar_indexes);
             text
         }
@@ -3574,6 +3624,36 @@ pub fn explain_tidb_json(roots: &[ExplainOperator], analyze: bool) -> String {
     text
 }
 
+/// The roots of an executed statement's own plan, whose flat form Go keeps
+/// from before the executors were built (`getFlatPlan`): the planner's
+/// `PhysicalShuffleReceiverStub` has neither a type nor an id yet, so
+/// `flattenSingle` drops it and its data source takes its place.
+pub fn drop_shuffle_receivers(roots: &mut [ExplainOperator]) {
+    for operator in roots {
+        for child in &mut operator.children {
+            if child.operator == "ShuffleReceiver" {
+                if let Some(source) = child.children.pop() {
+                    *child = source;
+                }
+            }
+        }
+        drop_shuffle_receivers(&mut operator.children);
+    }
+}
+
+/// Reorders the CTE definitions among `roots`, which
+/// [`physical_explain_roots`] lists build side first, as Go's
+/// `FlattenPhysicalPlan(plan, false)` meets them, and answers how many roots
+/// come before the scalar subqueries.
+pub fn ctes_into_plan_order(physical: &PhysicalPlan, roots: &mut [ExplainOperator]) -> usize {
+    let flat = flatten_physical_plan(physical, false, &[]);
+    let order: Vec<i32> = flat.ctes.iter().filter_map(|cte| Some(cte.first()?.origin.id())).collect();
+    if let Some(ctes) = roots.get_mut(1..=order.len()) {
+        ctes.sort_by_key(|cte| order.iter().position(|id| *id == cte.id));
+    }
+    order.len() + 1
+}
+
 /// Undoes the build-side-first swap, giving Go's `FlattenPhysicalPlan(plan,
 /// false)` child order, which the binary format encodes.
 pub fn into_plan_order(mut operator: ExplainOperator) -> ExplainOperator {
@@ -3584,12 +3664,14 @@ pub fn into_plan_order(mut operator: ExplainOperator) -> ExplainOperator {
     operator
 }
 
-/// Go `BinaryPlanStrFromFlatPlan(flat, false)`: the main tree and its CTEs
-/// in plan order, each operator with its ver2 cost and no brief fields, and
+/// Go `BinaryPlanStrFromFlatPlan(flat, false)`: the main tree, its CTEs and
+/// scalar subqueries in plan order, each operator with its ver2 cost and no brief fields, and
 /// the runtime stats the statement's `RuntimeStatsColl` holds for it (a plain
 /// EXPLAIN's executors are built and register empty basic records, Go
 /// `buildExplain`).
-pub fn explain_binary_plan(ctx: &StmtContext, roots: Vec<ExplainOperator>) -> String {
+pub fn explain_binary_plan(ctx: &StmtContext, physical: &PhysicalPlan, mut roots: Vec<ExplainOperator>) -> String {
+    let subqueries = ctes_into_plan_order(physical, &mut roots);
+    let subqueries = roots.split_off(subqueries.min(roots.len()));
     let mut roots = roots.into_iter().map(into_plan_order);
     let Some(main) = roots.next() else {
         return String::new();
@@ -3603,6 +3685,7 @@ pub fn explain_binary_plan(ctx: &StmtContext, roots: Vec<ExplainOperator>) -> St
     let data = ExplainData {
         main: Some(encode(main)),
         ctes: roots.map(encode).collect(),
+        subqueries: subqueries.into_iter().map(into_plan_order).map(encode).collect(),
         with_runtime_stats,
         ..Default::default()
     };
@@ -3990,7 +4073,7 @@ mod tests {
                 ..Default::default()
             }));
         assert!(
-            !super::brief_binary_plan(&ctx, &plan, &tidb_infoschema_perfschema::mock_catalog())
+            !super::brief_binary_plan(&ctx, &plan, &tidb_infoschema_perfschema::mock_catalog(), &[], true)
                 .is_empty()
         );
     }

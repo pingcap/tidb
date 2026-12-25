@@ -55,7 +55,7 @@ pub enum StmtKind {
 }
 
 pub(crate) use tidb_executor::sessionctx::{
-    statement_kind_of, statement_priority_of, StatementKind,
+    statement_kind_of, StatementKind,
 };
 
 /// Whether the plan Go builds for this statement has a non-empty schema, so
@@ -146,13 +146,16 @@ fn admin_plan_has_result_schema(admin: &tidb_ast::AdminStmt) -> bool {
         | AdminStmt::CreateProcedure(_)
         | AdminStmt::DropProcedure(_)
         | AdminStmt::CompactTable(_) => false,
-        // `buildShow`, `buildExplain`, `buildExplainFor`, `buildTrace`,
-        // `buildPlanReplayer` and `buildSplitRegion` all set a schema.
-        AdminStmt::Show(_)
-        | AdminStmt::Trace(_)
+        // `buildPlanReplayer`'s executor: only a dump has the schema.
+        AdminStmt::PlanReplayer(replayer) => {
+            matches!(replayer.as_ref(), tidb_ast::PlanReplayerStmt::Dump { .. })
+        }
+        // `buildShow`, `buildExplain`, `buildExplainFor`, `buildTrace` and
+        // `buildSplitRegion` all set a schema.
+        AdminStmt::Show(show) => !tidb_executor::show::answers_no_columns(show.tp),
+        AdminStmt::Trace(_)
         | AdminStmt::ExplainFor(_)
         | AdminStmt::Explain(_)
-        | AdminStmt::PlanReplayer(_)
         | AdminStmt::SplitRegion(_) => true,
         // `buildCreateBindPlan`/`buildDropBindPlan`/
         // `buildSetBindingStatusPlan` -> `SQLBindPlan`; `buildAnalyze`,

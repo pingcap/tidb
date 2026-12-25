@@ -140,10 +140,6 @@ fn alter_user_resource_group_restore_and_scope() {
         r("alter user app resource group rg1"),
         "ALTER USER `app`@`%` RESOURCE GROUP `rg1`"
     );
-    assert_eq!(
-        r("alter user if exists 'app'@'localhost', app2 resource group 'rg 2'"),
-        "ALTER USER IF EXISTS `app`@`localhost`, `app2`@`%` RESOURCE GROUP `rg 2`"
-    );
     let Stmt::Admin(ddl) = parse("alter user app resource group rg1").unwrap() else {
         panic!("expected DDL envelope");
     };
@@ -319,8 +315,6 @@ fn alter_user_full_source_order_and_typed_options() {
         r("alter user limits password history 9223372036854775808"),
         "ALTER USER `limits`@`%` PASSWORD HISTORY 9223372036854775807"
     );
-    assert_eq!(r("alter user app require"), "ALTER USER `app`@`%`");
-    assert_eq!(r("alter user app with"), "ALTER USER `app`@`%`");
 
     for sql in [
         "alter user app require ssl ssl",

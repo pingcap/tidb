@@ -68,21 +68,6 @@ fn sysvar_native_expr(name: &str, value: String) -> tidb_ast::Expr {
     }
 }
 
-fn is_set_literal(expr: &tidb_ast::Expr) -> bool {
-    matches!(
-        expr,
-        tidb_ast::Expr::Int(_)
-            | tidb_ast::Expr::Decimal(_)
-            | tidb_ast::Expr::Float(_)
-            | tidb_ast::Expr::Hex(_)
-            | tidb_ast::Expr::Bit(_)
-            | tidb_ast::Expr::String(_)
-            | tidb_ast::Expr::RawString(_)
-            | tidb_ast::Expr::Bool(_)
-            | tidb_ast::Expr::Null
-    )
-}
-
 /// One complete mutable AST pass for variable substitution.
 ///
 /// The AST owns the child graph, including functions, CASE, casts, windows,
@@ -418,13 +403,15 @@ impl Session {
         Ok(self.statement_resource_group(&stmt).into_owned())
     }
 
-    /// Go `Compile` and `runStmt` for one `SET` statement: `buildSet` (its
-    /// values rewritten, subqueries evaluated), `CheckPrivilege` over the
-    /// visit infos -- SYSTEM_VARIABLES_ADMIN for GLOBAL/INSTANCE,
-    /// RESTRICTED_VARIABLES_ADMIN under SEM -- so a denied assignment leaves
-    /// the earlier ones unapplied, then `SetExecutor`.
-    #[inline(never)] // seldom run: kept out of its hot caller
-    fn run_set_stmt(&mut self, set: &tidb_ast::SetStmt) -> Result<(), DriverError> {
+    /// Go `Compile` of one `SET` statement: `buildSet` (its values rewritten,
+    /// subqueries evaluated) and `CheckPrivilege` over the visit infos --
+    /// SYSTEM_VARIABLES_ADMIN for GLOBAL/INSTANCE, RESTRICTED_VARIABLES_ADMIN
+    /// under SEM -- so a denied assignment leaves the earlier ones unapplied.
+    pub(crate) fn plan_set(
+        &mut self,
+        set: &tidb_ast::SetStmt,
+        ctx: &tidb_sessionctx::StmtContext,
+    ) -> Result<tidb_planner::common_plans::Set, DriverError> {
         // Go's `rewriteSystemVariable` reads a system variable while the
         // value is built: `SET @@x = 7, @y = @@x` stores the OLD `@@x`.
         let mut set = set.clone();
@@ -436,16 +423,25 @@ impl Session {
                 variable.value = self.bind_variables_in(&variable.value)?;
             }
         }
+        let database = self.current_database().to_owned();
+        let (plan, visits) = self.with_catalog_retrieving(ctx, |catalog| {
+            tidb_executor::driver::plan_set_stmt(&set, catalog, &database, ctx)
+        })?;
+        self.check_visit_infos(&visits)?;
+        refuse_process_variables_to_tenants(&set)?;
+        Ok(plan)
+    }
+
+    /// Go `Compile` and `runStmt` for one `SET` statement: [`Self::plan_set`],
+    /// then `SetExecutor`.
+    #[inline(never)] // seldom run: kept out of its hot caller
+    fn run_set_stmt(&mut self, set: &tidb_ast::SetStmt) -> Result<(), DriverError> {
         // Go `ResetContextOfStmt`'s `default` branch (SET is none of its
         // cases): `WithIgnoreTruncateErr(true)`, so a truncation in a value
         // is neither an error nor a warning.
         let ctx = self.statement_context(false).with_truncate_level(tidb_exprctx::ErrorLevel::Ignore);
-        let database = self.current_database().to_owned();
-        let (plan, visits) = self.with_catalog_retrieving(&ctx, |catalog| {
-            tidb_executor::driver::plan_set_stmt(&set, catalog, &database, &ctx)
-        })?;
-        self.check_visit_infos(&visits)?;
-        refuse_process_variables_to_tenants(&set)?;
+        let plan = self.plan_set(set, &ctx)?;
+        self.in_no_delay_executor = true;
         // Go `ResetContextOfStmt`'s `sc.StmtType = "Set"` for this statement.
         self.vars.stmt_type_is_set = true;
         let result = tidb_executor::set::execute_set(self, &ctx, &plan);
@@ -617,7 +613,7 @@ impl Session {
         // Go SetExecutor evaluates constants directly, without allocating a
         // SELECT result under the previous query quota. In particular, SET
         // must be able to raise a quota after a cancelled query.
-        if is_set_literal(bound) {
+        if bound.is_value_expr() {
             return tidb_expr::eval(bound)
                 .map_err(|error| DriverError::Exec(tidb_driver_error::ExecError::Eval(error)));
         }
@@ -792,7 +788,7 @@ impl Session {
 
     /// Substitutes variables in a standalone expression, such as a `SET`
     /// value, through the same complete visitor a query uses.
-    fn bind_variables_in(&mut self, expr: &tidb_ast::Expr) -> Result<tidb_ast::Expr, DriverError> {
+    pub(crate) fn bind_variables_in(&mut self, expr: &tidb_ast::Expr) -> Result<tidb_ast::Expr, DriverError> {
         let mut bound = expr.clone();
         let mut binder = VariableBinder {
             session: self,
@@ -819,18 +815,24 @@ impl Session {
     /// including after an execution error.
     ///
     pub(crate) fn apply_set_var_hints(&mut self, stmt: &Stmt) -> Result<(), DriverError> {
+        let from_cached_plan = std::mem::take(&mut self.hints_from_cached_plan);
         let Some(hints) = statement_hints(stmt) else {
             return Ok(());
         };
         if hints.is_empty() {
             return Ok(());
         }
-        self.apply_hints(stmt, hints)
+        self.apply_hints(stmt, hints, from_cached_plan)
     }
 
     /// [`Self::apply_set_var_hints`] of a statement that carries hints.
     #[inline(never)] // seldom run: kept out of its hot caller
-    fn apply_hints(&mut self, stmt: &Stmt, hints: &tidb_ast::HintList) -> Result<(), DriverError> {
+    fn apply_hints(
+        &mut self,
+        stmt: &Stmt,
+        hints: &tidb_ast::HintList,
+        from_cached_plan: bool,
+    ) -> Result<(), DriverError> {
         let current_database = self.vars.current_db.clone();
         let (mut stmt_hints, _, warnings) = {
             let catalog = self.lock_catalog()?;
@@ -856,13 +858,17 @@ impl Session {
                 REPLICA_READ_FOLLOWER,
             )
         };
-        for warning in warnings {
-            self.append_sql_warning(tidb_context::SqlWarn::from_error(
-                tidb_context::WarningLevel::Warning,
-                warning.code,
-                warning.message,
-                warning.identity,
-            ));
+        // Go takes a cached plan's hints from the entry (`StmtHints`), whose
+        // parse warned when the plan was built.
+        if !from_cached_plan {
+            for warning in warnings {
+                self.append_sql_warning(tidb_context::SqlWarn::from_error(
+                    tidb_context::WarningLevel::Warning,
+                    warning.code,
+                    warning.message,
+                    warning.identity,
+                ));
+            }
         }
         let set_vars = std::mem::take(&mut stmt_hints.set_vars);
         self.stmt_hints = stmt_hints;
@@ -876,113 +882,31 @@ impl Session {
         }
         for (name, value) in set_vars {
             let name = name.to_ascii_lowercase();
-            let is_fix_control = name == tidb_vardef::tidb_vars::TIDB_OPT_FIX_CONTROL;
-            if is_fix_control {
-                match tidb_fixcontrol::OptimizerFixControl::parse(&value) {
-                    Ok((_parsed, warnings)) => {
-                        for warning in warnings {
-                            self.append_warning(
-                                tidb_context::WarningLevel::Warning,
-                                1105,
-                                warning,
-                            );
-                        }
-                    }
-                    Err(error) => {
-                        self.append_warning(
-                            tidb_context::WarningLevel::Warning,
-                            1105,
-                            error.to_string(),
-                        );
-                        continue;
-                    }
+            let snapshot = self.vars.snapshot_system(&name);
+            self.vars.note_set_var_hint(&name);
+            // Go `Optimize` applies the hint before planning and again in its
+            // deferred tail, which alone runs for a cached plan; each pass
+            // warns about a value the variable clamps or refuses.
+            let mut applied = false;
+            for _ in 0..if from_cached_plan { 1 } else { 2 } {
+                let result = self.vars.set_system_var_with_old_state_as_ret(&name, value.clone());
+                self.take_var_warnings();
+                match result {
+                    Ok(_) => applied = true,
+                    Err(error) => self.append_driver_error(tidb_context::WarningLevel::Warning, &var_error(error)),
                 }
             }
-            // Go's `SetSystemVarWithRelaxedValidation`: the hook still
-            // runs and still decides the value, but its error and its
-            // warnings are dropped.
-            let value = self.relaxed_noop_gated_value(&name, value);
-            let snapshot = self.vars.snapshot_system(&name);
-            let original_value = value.clone();
-            self.vars.note_set_var_hint(&name);
-            match self.vars.set_system(&name, value) {
-                Ok(_) => {
-                    // Go `StatementContext.AddSetVarHintRestore` stores the value that
-                    // preceded the FIRST overlay for a name. This matters when
-                    // the query and its matched binding both carry SET_VAR for
-                    // the same variable: restoring the binding-time snapshot
-                    // would leave the query-time overlay installed.
-                    for (key, previous) in snapshot {
-                        if !self
-                            .set_var_hint_restore
-                            .iter()
-                            .any(|(saved, _)| saved == &key)
-                        {
-                            self.set_var_hint_restore.push((key, previous));
-                        }
+            if applied {
+                // Go `StatementContext.AddSetVarHintRestore` stores the value that
+                // preceded the FIRST overlay for a name. This matters when
+                // the query and its matched binding both carry SET_VAR for
+                // the same variable: restoring the binding-time snapshot
+                // would leave the query-time overlay installed.
+                for (key, previous) in snapshot {
+                    if !self.set_var_hint_restore.iter().any(|(saved, _)| saved == &key) {
+                        self.set_var_hint_restore.push((key, previous));
                     }
                 }
-                Err(error)
-                    if !is_fix_control
-                        && error.equal(&tidb_variable::variable_errors::ERR_WRONG_VALUE_FOR_VAR) =>
-                {
-                    // go's SET_VAR application validates the hint's variables
-                    // TWICE (the plan build and the execute pass), and each
-                    // pass's refusal lands in the warning buffer through the
-                    // statement error door (oracle m21/g-hint:
-                    // SET_VAR(sql_mode=STRICT) carries the 1231 row twice).
-                    // Go `mysql.SQLError.Error()`: `ERROR %d (%s): %s`.
-                    let message = format!(
-                        "ERROR {} ({}): {}",
-                        error.code,
-                        String::from_utf8_lossy(&error.state),
-                        error.message
-                    );
-                    for _ in 0..2 {
-                        self.append_warning(
-                            tidb_context::WarningLevel::Warning,
-                            1105,
-                            message.clone(),
-                        );
-                    }
-                }
-                Err(_) if !is_fix_control && name == "sql_mode" => {
-                    // go's SET_VAR application validates the hint's variables
-                    // TWICE (the plan build and the execute pass), and each
-                    // pass's refusal lands in the warning buffer through the
-                    // statement error door (oracle m21/g-hint:
-                    // SET_VAR(sql_mode=STRICT) carries the 1231 row twice;
-                    // the sql_mode parse refuses through the validation-refused
-                    // arm, so key this arm on the variable name).
-                    let message = format!(
-                        "ERROR 1231 (42000): Variable 'sql_mode' can't be set to the value of '{original_value}'"
-                    );
-                    for _ in 0..2 {
-                        self.append_warning(
-                            tidb_context::WarningLevel::Warning,
-                            1105,
-                            message.clone(),
-                        );
-                    }
-                }
-                Err(_) if is_fix_control => {
-                    unreachable!("the source-shaped fix-control pre-validation just succeeded");
-                }
-                // Go `optimize`: `SetSystemVarWithOldStateAsRet` refuses a
-                // GLOBAL-only variable's session overlay, and
-                // `StmtCtx.AppendWarning(err)` keeps the refusal; the hint is
-                // applied on both of the statement's passes, so the warning
-                // appears twice (Go master's sessionctx/setvar recording).
-                Err(error) if error.equal(&tidb_variable::variable_errors::ERR_GLOBAL_VARIABLE) => {
-                    for _ in 0..2 {
-                        self.append_warning(
-                            tidb_context::WarningLevel::Warning,
-                            error.code,
-                            error.message.clone(),
-                        );
-                    }
-                }
-                Err(_) => {}
             }
         }
         Ok(())
@@ -997,11 +921,24 @@ impl Session {
     /// statement that DOES write a LIMIT is left alone, even one asking for
     /// more rows than the cap, and `SELECT ... INTO OUTFILE` is excluded.
     pub(crate) fn try_add_extra_limit(&self, stmt: &mut Stmt) {
-        let cap = self.vars.select_limit();
-        if cap == u64::MAX || self.vars.restricted_sql {
-            return;
+        if let Some(cap) = self.extra_limit() {
+            add_extra_limit(stmt, cap);
         }
-        add_extra_limit(stmt, cap);
+    }
+
+    /// [`Self::try_add_extra_limit`] of a retained statement.
+    pub(crate) fn with_extra_limit<'a>(&self, stmt: &'a Stmt) -> std::borrow::Cow<'a, Stmt> {
+        let mut stmt = std::borrow::Cow::Borrowed(stmt);
+        if let Some(cap) = self.extra_limit() {
+            add_extra_limit(stmt.to_mut(), cap);
+        }
+        stmt
+    }
+
+    /// The `LIMIT` that `sql_select_limit` adds to a statement without one.
+    fn extra_limit(&self) -> Option<u64> {
+        let cap = self.vars.select_limit();
+        (cap != u64::MAX && !self.vars.restricted_sql).then_some(cap)
     }
 }
 

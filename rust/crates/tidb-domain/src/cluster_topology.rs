@@ -15,7 +15,6 @@
 //! Go infoschema cluster discovery and Domain.checkReplicaRead's shared topology.
 
 use std::collections::HashMap;
-use std::net::ToSocketAddrs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -322,26 +321,11 @@ fn join_port(host: &str, port: &str) -> String {
     }
 }
 
-/// Go ResolveLoopBackAddr: substitute the public peer IP, preserving each port.
-fn resolve_loopback(server: &mut ClusterServer) {
-    let resolve = |address: &str| address.to_socket_addrs().ok()?.next();
-    let (Some(address), Some(status)) = (resolve(&server.address), resolve(&server.status_address))
-    else {
-        return;
-    };
-    let local = |ip: std::net::IpAddr| ip.is_loopback() || ip.is_unspecified();
-    if local(address.ip()) && !local(status.ip()) {
-        server.address = std::net::SocketAddr::new(status.ip(), address.port()).to_string();
-    } else if !local(address.ip()) && local(status.ip()) {
-        server.status_address = std::net::SocketAddr::new(address.ip(), status.port()).to_string();
-    }
-}
-
 fn resolve_servers(servers: &mut [ClusterServer]) -> Result<(), String> {
     resolve_servers_with(
         servers,
         std::thread::available_parallelism().map_or(1, usize::from),
-        &resolve_loopback,
+        &|server| tidb_infoschema::resolve_loop_back_addr(&mut server.address, &mut server.status_address),
     )
 }
 

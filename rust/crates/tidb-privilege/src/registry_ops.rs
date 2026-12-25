@@ -56,7 +56,10 @@ fn compare_host(left: &str, right: &str) -> Comparison {
     }
 }
 
-fn host_matches(pattern: &str, host: &str) -> bool {
+/// Go `UserRecord`'s host match: an IPv4 network with its mask, `localhost` for a
+/// loopback address, else a pattern.
+#[must_use]
+pub fn host_matches(pattern: &str, host: &str) -> bool {
     if let Some((network, mask)) = parse_ipv4_network(pattern) {
         if let Ok(IpAddr::V4(address)) = host.parse::<IpAddr>() {
             return network
@@ -1864,7 +1867,11 @@ impl PrivilegeRegistry {
         // between the privilege name and its `(`.
         let mut column_groups: BTreeMap<(String, String), Vec<(String, u64)>> = BTreeMap::new();
         for row in self.lock_column().iter() {
-            if owns(&row.user, &row.host) {
+            // Go `collectColumnGrant` matches the record's host pattern.
+            let matched = identities
+                .iter()
+                .any(|(user, host)| row.user == *user && host_matches(&row.host, host));
+            if matched {
                 column_groups
                     .entry((row.database.clone(), row.table.clone()))
                     .or_default()

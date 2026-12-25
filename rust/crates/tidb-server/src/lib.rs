@@ -71,6 +71,7 @@ pub mod http_status;
 /// Go `IngestConcurrencyHandler`.
 pub mod ingest_handler;
 mod mvcc_routes;
+mod net_listen;
 mod region_routes;
 pub mod upgrade_handler;
 pub mod tikv_handler;
@@ -82,6 +83,7 @@ pub mod main_flags;
 mod mysql_connection;
 pub mod node_flags;
 mod mysql_tls;
+mod tls_conn;
 pub(crate) use tidb_session::domain::native_password;
 pub(crate) use tidb_domain_core::node_config;
 pub mod peer_rpc;
@@ -178,6 +180,14 @@ pub fn run_configured_node(config: NodeConfig) -> Result<(), RunConfiguredNodeEr
     tidb_keyspace::set_multi_keyspace_mode(crate::keyspace_registry::MultiKeyspaceDev::for_node(&config).is_some());
     setup_log()?;
     setup_extensions()?;
+    // Go `main`: the RU formulas compile once, after standby activation and
+    // before any statement runs.
+    let ru_calculator = tidb_config::config_tree::config::get_global_config()
+        .ru_v2
+        .ru_formula
+        .compile()
+        .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+    tidb_executor::statement_ru_calculator::set_statement_ru_formula_calculator(Some(std::sync::Arc::new(ru_calculator)));
     // Go `main`: `signal.SetupUSR1Handler()` before `registerStores`.
     crate::shutdown_signal::setup_usr1_handler()
         .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string())))?;

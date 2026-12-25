@@ -583,8 +583,7 @@ const TIMING_DEPENDENT_RECORDINGS: &[&str] = &[
 ];
 
 /// Statements whose recording is older than the Go this rewrite follows,
-/// each confirmed against that Go: Go now prints `USE_INDEX(`t`)` where the
-/// recording has `USE_INDEX(`t` )`, and Go master's `executor/show` result
+/// each confirmed against that Go: Go master's `executor/show` result
 /// lists SOUNDEX (7844a33138d) in `SHOW BUILTINS`; Go master's
 /// `ddl/column_modify` result (307fb3d6ead) allows converting a binary
 /// column to utf8, utf8mb4 and latin1, leaving it `varchar(10) CHARACTER SET
@@ -598,16 +597,11 @@ const TIMING_DEPENDENT_RECORDINGS: &[&str] = &[
 /// `[topic]` matches that topic's statement only. Exact: a statement that
 /// stops diverging leaves the list.
 const STALE_RECORDINGS: &[&str] = &[
-    "batch on a limit 10 dry run insert into t1 select /*+ USE_INDEX(t) */ * from t;",
-    "batch on a limit 10 dry run insert into t1 select /*+ USE_INDEX(t) */ * from t on duplicate key update t1.b=t.b;",
-    "batch on a limit 10 dry run delete /*+ USE_INDEX(t) */ from t;",
     "show builtins;",
     "[ddl/column_modify] alter table t modify column a varchar(10) charset utf8 collate utf8_bin;",
     "[ddl/column_modify] alter table t modify column a varchar(10) charset utf8mb4 collate utf8mb4_bin;",
     "[ddl/column_modify] alter table t modify column a varchar(10) charset latin1 collate latin1_bin;",
     "[planner/core/lateral_join] select * from t1 left join lateral (select b from t2 where t2.a = t1.a limit 1) as lat on true order by t1.a;",
-    // Go 8a50dc0273 (#72256) changed the plan; this is its new recording.
-    "[explain_generate_column_substitute] explain format = 'plan_tree' select /*+ agg_to_cop() */ * from t1 where c_decimal in (select c_decimal from t2 where t2.c_int + 1 = 8 + 1);",
     "[expression/noop_functions] SELECT SQL_CALC_FOUND_ROWS * FROM t1 LIMIT 1;",
     "[sessionctx/setvar] select /*+ set_var(tidb_paging_size_bytes=1048576) */ @@tidb_paging_size_bytes;",
     "[sessionctx/setvar] select @@tidb_paging_size_bytes;",

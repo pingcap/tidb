@@ -153,7 +153,8 @@ pub fn table_from_meta(
     cached_table_session: Option<&CachedTableSessionFactory>,
 ) -> Result<tidb_table::tables::TableCommon, String> {
     let auto = AutoIdSource::In { db_id, ids: auto_ids };
-    prepare_cached_table(cluster_table(table, &auto)?, cached_table_session)
+    let table = cluster_table(table, &auto).map_err(|error| error.message)?;
+    prepare_cached_table(table, cached_table_session)
 }
 
 fn prepare_cached_table(
@@ -263,6 +264,7 @@ fn build_cluster_session_catalog(
             }
             drop(table);
             let built = cluster_table_from_shared_meta(source, &auto)
+                .map_err(|error| error.message)
                 .and_then(|table| prepare_cached_table(table, cached_table_session));
             match built {
                 Ok(kv_table) => Some(TableEntry::Kv(Arc::new(kv_table))),
@@ -416,11 +418,10 @@ use tidb_store_driver_txn::cluster_storage::ClusterTableStorage;
             state: SchemaState::PUBLIC,
             ..TableInfo::default()
         };
-        let Err(message) = cluster_table(&table, &AutoIdSource::Unavailable) else {
+        let Err(error) = cluster_table(&table, &AutoIdSource::Unavailable) else {
             panic!("an invalid generated expression must not become an ordinary column");
         };
-        assert!(message.contains("generated column v"));
-        assert!(message.contains("missing"));
+        assert_eq!(error.message, "can't find column missing in t");
     }
 
     #[test]
@@ -1294,7 +1295,7 @@ impl tidb_infoschema::infoschema_v2::TableLoader for InfoSchemaV2TableLoader {
                     ids: self.auto_ids.as_ref(),
                 },
             )
-            .map_err(ClusterCatalogError::Decode)?;
+            .map_err(|error| ClusterCatalogError::Decode(error.message))?;
             if let Some(cached) = table.cached_table() {
                 let exec = (self.cached_table_session)().map_err(ClusterCatalogError::Snapshot)?;
                 cached.init(Box::new(

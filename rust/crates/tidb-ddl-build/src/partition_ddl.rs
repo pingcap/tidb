@@ -26,7 +26,7 @@ use tidb_hack::GoCaseCompare;
 use tidb_model::index::IndexInfo;
 use tidb_model::table_info::TableInfo;
 use tidb_model::partition::{partition_name_position, PartitionDefinition as StoredDefinition};
-use tidb_table::partition_routing::{PartitionKind, PartitionExpr, RangeBound, RangeColumnBound};
+use tidb_table::partition_routing::{PartitionKind, PartitionExpr, RangeColumnBound};
 
 use crate::table_partition::self;
 
@@ -55,7 +55,7 @@ impl<'a> PartitionedTable<'a> {
             .get_partition_info()
             .map(|partition| {
                 let columns = meta.columns.iter_deref().collect::<Vec<_>>();
-                tidb_table::table_from_meta::partition_spec_for(&columns, &partition.read())
+                tidb_table::table_from_meta::partition_spec_for(meta.name.original(), &columns, &partition.read())
             })
             .transpose()?;
         Ok(Self { meta, partition })
@@ -76,6 +76,14 @@ impl<'a> PartitionedTable<'a> {
         self.meta
             .get_partition_info()
             .map(|pi| pi.read().definitions.snapshot())
+            .unwrap_or_default()
+    }
+
+    /// Go `Meta().GetPartitionInfo().Expr`.
+    fn partition_expr(&self) -> String {
+        self.meta
+            .get_partition_info()
+            .map(|pi| pi.read().expr.clone())
             .unwrap_or_default()
     }
 
@@ -250,7 +258,13 @@ pub fn hash_partition_management(
     host.handle_partition_placement(&mut definitions)?;
     // Go `buildPartitionDefinitionsInfo` ->
     // `rebuildStorageClassForPartitionDefinitions` over the reorganized list.
-    assign_partition_storage_classes(table, &partition.kind, &[], &mut definitions, ctx)?;
+    crate::storage_class::rebuild_storage_class_for_partitions(
+        &table.meta.engine_attribute,
+        &partition.kind,
+        &table.partition_expr(),
+        &mut definitions,
+        ctx,
+    )?;
     // Every partition gets a fresh physical id, as Go's reorganize does.
     for definition in &mut definitions {
         definition.id = host.allocate_table_id();
@@ -289,9 +303,6 @@ pub fn hash_partition_management(
     Ok(PartitionReorgPlan {
         source_ids,
         interval_rewrite: None,
-        // Go `ReorganizePartitions` warns on success, which both ADD and
-        // COALESCE reach (oracle m24: COALESCE answers ok with this warning).
-        warning: Some(STATS_OUTDATED_RELATED),
         stored: Some(stored),
     })
 }
@@ -475,469 +486,116 @@ fn drop_partition_ordinals(
     ))
 }
 
-/// The method Go prints for a RANGE or LIST table's partitioning (`RANGE`,
-/// `LIST`); anything else falls to the list spelling the old message used.
-fn non_hash_partition_method(table: &PartitionedTable<'_>) -> &'static str {
-    table
-        .partition()
-        .map_or("LIST", |partition| match partition.kind.sql() {
-            "RANGE" => "RANGE",
-            _ => "LIST",
-        })
+/// What new definitions of an existing RANGE or LIST table are built against:
+/// Go `BuildAddedPartitionInfo`'s copy of the table's `Type` and `Columns`,
+/// with the columns' types and `isPartExprUnsigned`.
+struct ExistingMethod<'a> {
+    kind: PartitionType,
+    columns: &'a [String],
+    field_types: &'a [FieldType],
+    unsigned: bool,
 }
 
-/// Go `AddTablePartitions` for a RANGE or LIST table (`buildAddedPartitionInfo`,
-/// `checkAddPartition`, `CheckAndUpdateAddedPartitionDefinitions`): the
-/// definitions `ADD PARTITION spec` appends to `table`, without ids, and the
-/// partitioning after the append; `None` when `IF NOT EXISTS` met an
-/// existing name (Go's note is left on `ctx`).
+impl<'a> ExistingMethod<'a> {
+    /// `None` for a method whose definitions carry no values.
+    fn of(partition: &'a PartitionExpr) -> Option<Self> {
+        let columns = partition.dependencies.as_slice();
+        let (kind, columns, field_types, unsigned) = match &partition.kind {
+            PartitionKind::Range { unsigned, .. } => (PartitionType::RANGE, &[][..], &[][..], *unsigned),
+            PartitionKind::List { unsigned, .. } => (PartitionType::LIST, &[][..], &[][..], *unsigned),
+            PartitionKind::RangeColumns { field_types, .. } => {
+                (PartitionType::RANGE, columns, field_types.as_slice(), false)
+            }
+            PartitionKind::ListColumns { field_types, .. } => {
+                (PartitionType::LIST, columns, field_types.as_slice(), false)
+            }
+            PartitionKind::Hash | PartitionKind::Key | PartitionKind::None => return None,
+        };
+        Some(Self { kind, columns, field_types, unsigned })
+    }
+
+    /// Go `buildPartitionDefinitionsInfo`, over `definitions`.
+    fn build(
+        &self,
+        definitions: &[PartitionDefinition],
+        ctx: &tidb_metabuild::Context,
+    ) -> Result<table_partition::BuiltPartitions, MysqlError> {
+        table_partition::build_partition_definitions_info(
+            self.kind,
+            self.field_types,
+            self.unsigned,
+            definitions,
+            0,
+            &mut || 0,
+            ctx,
+        )
+    }
+}
+
+/// Go `AddTablePartitions` for a RANGE or LIST table: `BuildAddedPartitionInfo`
+/// and `CheckAndUpdateAddedPartitionDefinitions`, which checks the table's
+/// definitions and the added ones as one list. Answers the added definitions,
+/// without ids; `None` when `IF NOT EXISTS` met an existing name (Go's note is
+/// left on `ctx`).
 pub fn add_table_partitions(
     table: &PartitionedTable<'_>,
     if_not_exists: bool,
     spec: &tidb_ast::AddPartitionSpec,
     ctx: &tidb_metabuild::Context,
 ) -> Result<Option<(Vec<StoredDefinition>, PartitionKind)>, MysqlError> {
-    if table.partition().is_some() {
-        refuse_affinity(table, "ADD PARTITION")?;
-    }
-    let definitions = match spec {
-        tidb_ast::AddPartitionSpec::Definitions(definitions) => definitions,
-        // Go `BuildAddedPartitionInfo`: a RANGE/LIST table needs its
-        // definitions written out; a bare count carries none.
-        tidb_ast::AddPartitionSpec::Count(_) => {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_ast::ast_errors::ERR_PARTITIONS_MUST_BE_DEFINED
-                    .gen_with_stack_by_args(&[(non_hash_partition_method(table))
-                        .to_string()
-                        .into()]),
-            ));
-        }
+    let Some(partition) = table.partition() else {
+        return Err(MysqlError::from_terror(
+            &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED.gen_with_stack_by_args(&[]),
+        ));
     };
-    if definitions.is_empty() {
-        return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_ast::ast_errors::ERR_PARTITIONS_MUST_BE_DEFINED.gen_with_stack_by_args(
-                &[(non_hash_partition_method(table)).to_string().into()],
-            ),
+    refuse_affinity(table, "ADD PARTITION")?;
+    let Some(method) = ExistingMethod::of(partition) else {
+        return Err(MysqlError::from_terror(
+            &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTITION.gen_with_stack_by_args(&[]),
+        ));
+    };
+    // A bare count carries no definitions.
+    let written = match spec {
+        tidb_ast::AddPartitionSpec::Definitions(definitions) => definitions.as_slice(),
+        tidb_ast::AddPartitionSpec::Count(_) => &[],
+    };
+    if written.is_empty() {
+        return Err(MysqlError::from_terror(
+            &tidb_ast::ast_errors::ERR_PARTITIONS_MUST_BE_DEFINED
+                .gen_with_stack_by_args(&[method.kind.sql().into()]),
         ));
     }
-    // Go `checkListPartitions` / `buildRangePartitionDefinitions`: a definition
-    // without its VALUES clause is 1479 naming the clause the method needs.
-    let method = non_hash_partition_method(table);
-    if let Some(clause) = match method {
-        "LIST" => Some("IN"),
-        "RANGE" => Some("LESS THAN"),
-        _ => None,
-    } {
-        if definitions.iter().any(|definition| {
-            matches!(definition.clause, tidb_ast::PartitionDefinitionClause::None)
-        }) {
-            return Err(MysqlError::from_terror(
-                &tidb_ast::ast_errors::ERR_PARTITION_REQUIRES_VALUES
-                    .gen_with_stack_by_args(&[method.into(), clause.into()]),
-            ));
-        }
-    }
-    // Go reads a definition's comment and placement policy and ignores its
-    // other options (`ENGINE`, `DATA DIRECTORY`, ...); subpartitions are not
-    // ported.
-    // The comments the RANGE loop validated (and, outside strict mode,
-    // truncated); the other kinds take theirs verbatim.
-    let mut validated_comments: Vec<Option<String>> = vec![None; definitions.len()];
-    if definitions
-        .iter()
-        .any(|definition| !definition.sub_partitions.is_empty())
-    {
-        return Err(tidb_terror::MysqlError::unknown(
-            "ALTER TABLE ... ADD PARTITION subpartitions are not supported yet",
+    let existing = table.definitions();
+    let mut definitions = tidb_table::partition_metadata::stored_definitions_as_ast(&existing)?;
+    definitions.extend_from_slice(written);
+    let built = method.build(&definitions, ctx)?;
+    if matches!(
+        partition.kind,
+        PartitionKind::List { default_partition: Some(_), .. }
+            | PartitionKind::ListColumns { default_partition: Some(_), .. }
+    ) {
+        return Err(MysqlError::from_terror(
+            &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&["ADD List partition, already contains DEFAULT partition. Please use REORGANIZE PARTITION instead".into()]),
         ));
     }
-
-    let added_kind = {
-        let Some(partition) = table.partition() else {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED
-                    .gen_with_stack_by_args(&[]),
-            ));
-        };
-        if table.definitions().len() + definitions.len()
-            > crate::table_partition::MAX_PARTITIONS as usize
-        {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_TOO_MANY_PARTITIONS.gen_with_stack_by_args(&[]),
-            ));
+    let (mut checked, kind) = match built.check_constraints(method.columns) {
+        Ok(checked) => checked,
+        Err(error) if if_not_exists && error.identity == Some(tidb_dbterror::ERR_SAME_NAME_PARTITION.identity()) => {
+            note(ctx, &tidb_dbterror::ERR_SAME_NAME_PARTITION, error.message);
+            return Ok(None);
         }
-        for definition in definitions {
-            let duplicate_existing = table.definitions().iter().any(|old| {
-                crate::table_partition::partition_names_equal(old.name.original(), &definition.name)
-            });
-            let duplicate_added = definitions
-                .iter()
-                .filter(|candidate| {
-                    crate::table_partition::partition_names_equal(&candidate.name, &definition.name)
-                })
-                .count()
-                > 1;
-            if duplicate_existing || duplicate_added {
-                if if_not_exists {
-                    note(
-                        ctx,
-                        &tidb_dbterror::ERR_SAME_NAME_PARTITION,
-                        format!("Duplicate partition name {}", definition.name),
-                    );
-                    return Ok(None);
-                }
-                return Err(tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_SAME_NAME_PARTITION.gen_with_stack_by_args(&[
-                        (definition.name.clone()).to_string().into(),
-                    ]),
-                ));
-            }
-        }
-
-        let (names, types) = visible_names_and_types(table);
-        match &partition.kind {
-            // A table wearing `PartitionTypeNone` is mid-`ALTER ...
-            // PARTITION BY`; it has no LIST values for a definition to join.
-            PartitionKind::None => {
-                return Err(tidb_terror::MysqlError::unknown(
-                    "ADD PARTITION while the table is being repartitioned".to_owned(),
-                ))
-            }
-            PartitionKind::List {
-                values,
-                null_partition,
-                default_partition,
-                unsigned,
-            } => {
-                if default_partition.is_some() {
-                    // Go `dbterror.ErrGeneralUnsupportedDDL` (8200,
-                    // "Unsupported %s"), `pkg/ddl/executor.go:2315`.
-                    return Err(MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&["ADD List partition, already contains DEFAULT partition. Please use REORGANIZE PARTITION instead".into()])));
-                }
-                // On the ALTER path the added definitions are checked on
-                // their own, so a collision among them is raised here rather
-                // than deferred: there is no earlier partition-level check
-                // for it to lose to.
-                let (added, duplicate) =
-                    tidb_table::partition_fold::build_list_values_with_unsigned(
-                        definitions,
-                        *unsigned,
-                        ctx,
-                        // Go reaches these builders through the SAME
-                        // `buildPartitionDefinitionsInfo` loop a CREATE uses, so
-                        // an added partition's name faces the 64-rune rule at the
-                        // same point. Go's LIST loop takes the comment verbatim,
-                        // so there is no comment length to validate.
-                        &mut |ordinal: usize| {
-                            definitions.get(ordinal).map_or(Ok(()), |definition| {
-                                crate::table_partition::check_too_long_table(
-                                    &definition.name,
-                                )
-                            })
-                        },
-                    )?;
-                if let Some(duplicate) = duplicate {
-                    return Err(duplicate.into());
-                }
-                let PartitionKind::List {
-                    values: added_values,
-                    null_partition: added_null,
-                    default_partition: added_default,
-                    ..
-                } = &added
-                else {
-                    unreachable!()
-                };
-                if added_values
-                    .iter()
-                    .any(|(value, _)| values.iter().any(|(old, _)| *old as u64 == *value as u64))
-                    || (null_partition.is_some() && added_null.is_some())
-                    || (default_partition.is_some() && added_default.is_some())
-                {
-                    return Err(tidb_terror::MysqlError::from_terror(
-                        &tidb_dbterror::ERR_MULTIPLE_DEF_CONST_IN_LIST_PART
-                            .gen_with_stack_by_args(&[]),
-                    ));
-                }
-                added
-            }
-            PartitionKind::ListColumns {
-                keys,
-                default_partition,
-                ..
-            } => {
-                if default_partition.is_some() {
-                    // Go `dbterror.ErrGeneralUnsupportedDDL` (8200,
-                    // "Unsupported %s"), `pkg/ddl/executor.go:2315`.
-                    return Err(MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&["ADD List partition, already contains DEFAULT partition. Please use REORGANIZE PARTITION instead".into()])));
-                }
-                let columns = partition
-                    .dependencies
-                    .iter()
-                    .map(|name| tidb_ast::name_path([name]))
-                    .collect::<Vec<_>>();
-                let (_, added) = crate::table_partition_list::build_list_columns_values(
-                    &columns,
-                    definitions,
-                    &names,
-                    &types,
-                    ctx,
-                    // The added definitions are new metadata this statement
-                    // is writing, so they face the CREATE-time rules.
-                    // Go reaches these builders through the SAME
-                    // `buildPartitionDefinitionsInfo` loop a CREATE uses, so
-                    // an added partition's name faces the 64-rune rule at the
-                    // same point. Go's LIST loop takes the comment verbatim,
-                    // so there is no comment length to validate.
-                    &mut |ordinal: usize| {
-                        definitions.get(ordinal).map_or(Ok(()), |definition| {
-                            crate::table_partition::check_too_long_table(&definition.name)
-                        })
-                    },
-                )?;
-                let PartitionKind::ListColumns {
-                    keys: added_keys,
-                    default_partition: added_default,
-                    ..
-                } = &added
-                else {
-                    unreachable!()
-                };
-                if added_keys.keys().any(|key| keys.contains_key(key))
-                    || (default_partition.is_some() && added_default.is_some())
-                {
-                    return Err(tidb_terror::MysqlError::from_terror(
-                        &tidb_dbterror::ERR_MULTIPLE_DEF_CONST_IN_LIST_PART
-                            .gen_with_stack_by_args(&[]),
-                    ));
-                }
-                added
-            }
-            PartitionKind::Range {
-                less_than,
-                unsigned,
-            } => {
-                // `ALTER TABLE ... ADD PARTITION` is a WRITTEN clause, so it
-                // validates like a CREATE.
-                let added = crate::table_partition_range::build_range_bounds_with_unsigned(
-                    definitions,
-                    *unsigned,
-                    ctx,
-                    &mut |ordinal: usize| {
-                        definitions.get(ordinal).map_or(Ok(()), |definition| {
-                            // Go's RANGE loop validates the comment length
-                            // (1793) before the name's.
-                            validated_comments[ordinal] =
-                                Some(crate::table_partition::partition_definition_comment(
-                                    definition, ctx, true,
-                                )?);
-                            crate::table_partition::check_too_long_table(&definition.name)
-                        })
-                    },
-                )?;
-                // Go `checkAddPartitionValue` (`ddl/partition.go:428`) walks
-                // EVERY added definition, not just the first. It reads the
-                // last EXISTING bound as the running value, refuses outright
-                // if that one is already MAXVALUE, and then for each new
-                // definition in order: a MAXVALUE at the last position ends
-                // the check, a MAXVALUE anywhere else is 1481, and any other
-                // bound must be strictly greater than the running value.
-                //
-                // Comparing only `less_than.last()` against `added.first()`
-                // let `ADD PARTITION (p2 VALUES LESS THAN (30), p3 VALUES
-                // LESS THAN (20))` through -- Go answers 1493.
-                crate::table_partition_range::check_partition_by_range_err();
-                let mut current = match less_than.last() {
-                    Some(RangeBound::MaxValue) => {
-                        return Err(tidb_terror::MysqlError::from_terror(
-                            &tidb_dbterror::ERR_PARTITION_MAXVALUE
-                                .gen_with_stack_by_args(&[]),
-                        ))
-                    }
-                    Some(RangeBound::Value(value)) => Some(*value),
-                    None => None,
-                };
-                for (index, bound) in added.iter().enumerate() {
-                    match bound {
-                        RangeBound::MaxValue => {
-                            if index == added.len() - 1 {
-                                break;
-                            }
-                            return Err(tidb_terror::MysqlError::from_terror(
-                                &tidb_dbterror::ERR_PARTITION_MAXVALUE
-                                    .gen_with_stack_by_args(&[]),
-                            ));
-                        }
-                        RangeBound::Value(value) => {
-                            if let Some(previous) = current {
-                                let increases = if *unsigned {
-                                    (*value as u64) > (previous as u64)
-                                } else {
-                                    *value > previous
-                                };
-                                if !increases {
-                                    return Err(tidb_terror::MysqlError::from_terror(
-                                        &tidb_dbterror::ERR_RANGE_NOT_INCREASING
-                                            .gen_with_stack_by_args(&[]),
-                                    ));
-                                }
-                            }
-                            current = Some(*value);
-                        }
-                    }
-                }
-                PartitionKind::Range {
-                    less_than: added,
-                    unsigned: *unsigned,
-                }
-            }
-            PartitionKind::RangeColumns {
-                less_than,
-                field_types,
-            } => {
-                let columns = partition
-                    .dependencies
-                    .iter()
-                    .map(|name| tidb_ast::name_path([name]))
-                    .collect::<Vec<_>>();
-                let (_, added_types, added_bounds) =
-                    crate::table_partition_range::build_range_columns_bounds(
-                        &columns,
-                        definitions,
-                        &names,
-                        &types,
-                        ctx,
-                        &mut |ordinal: usize| {
-                            definitions.get(ordinal).map_or(Ok(()), |definition| {
-                                // Go's RANGE loop (COLUMNS too) validates the
-                                // comment length before the name's.
-                                validated_comments[ordinal] =
-                                    Some(crate::table_partition::partition_definition_comment(
-                                        definition, ctx, true,
-                                    )?);
-                                crate::table_partition::check_too_long_table(
-                                    &definition.name,
-                                )
-                            })
-                        },
-                    )?;
-                // Go validates an addition by CONCATENATING it onto the
-                // existing definitions and running the whole CREATE-time
-                // battery over the result --
-                // `CheckAndUpdateAddedPartitionDefinitions`
-                // (`ddl/executor.go`) appends
-                // `clonePartitionDefinitions(meta.Partition.Definitions)`
-                // ahead of the added ones and calls
-                // `checkPartitionDefinitionConstraints` on the combined list.
-                //
-                // RANGE COLUMNS reaches that battery and NOTHING else:
-                // `checkAddPartitionValue` runs its increase loop only when
-                // `len(meta.Partition.Columns) == 0`, which is the scalar
-                // form. So comparing one pair here was the only check this
-                // method had, and additions that did not increase among
-                // THEMSELVES were accepted.
-                let mut combined = less_than.clone();
-                combined.extend(added_bounds.iter().cloned());
-                crate::table_partition_range::check_partition_by_range_err();
-                crate::table_partition_range::check_partition_by_range(
-                    &combined,
-                    field_types,
-                )?;
-                PartitionKind::RangeColumns {
-                    less_than: added_bounds.clone(),
-                    field_types: added_types,
-                }
-            }
-            PartitionKind::Hash | PartitionKind::Key => {
-                return Err(tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_ONLY_ON_RANGE_LIST_PARTITION
-                        .gen_with_stack_by_args(&["ADD".into()]),
-                ));
-            }
-        }
+        Err(error) => return Err(error),
     };
-
-    // The added partitions carry the same STORED text a CREATE would give
-    // them, because `SHOW CREATE TABLE` prints from it: an empty `InValues`
-    // is Go's own marker for a bare `DEFAULT` partition
-    // (`ddl/partition.go:5210`), so leaving it empty here would print an
-    // added LIST partition as `DEFAULT` and lose the values it was given.
-    //
-    let list_field_types = match &added_kind {
-        PartitionKind::ListColumns { field_types, .. } => field_types.clone(),
-        _ => Vec::new(),
-    };
-    // The bound TEXT a RANGE addition prints, rendered from the folded bound
-    // by the SAME helper a CREATE uses, so the two cannot drift.
-    let range_bound_text = |ordinal: usize| -> Result<Vec<String>, MysqlError> {
-        Ok(match &added_kind {
-            PartitionKind::Range {
-                less_than,
-                unsigned,
-            } => less_than
-                .get(ordinal)
-                .map(|bound| {
-                    vec![crate::table_partition::stored_range_bound_text(
-                        *bound, *unsigned,
-                    )]
-                })
-                .unwrap_or_default(),
-            PartitionKind::RangeColumns {
-                less_than,
-                field_types,
-            } => crate::table_partition::stored_range_columns_bound_text(
-                less_than.get(ordinal).map_or(&[][..], Vec::as_slice),
-                field_types,
-            )?,
-            _ => Vec::new(),
-        })
-    };
-    let mut added_definitions = Vec::with_capacity(definitions.len());
-    for (ordinal, definition) in definitions.iter().enumerate() {
-        // The id is allocated once every check has passed, as Go's
-        // `assignPartitionIDs` runs last. Go `buildPartitionDefinitionsInfo`
-        // keeps the definition's comment and placement policy (resolved by
-        // the executor's `handlePartitionPlacement`).
-        let comment = match validated_comments[ordinal].take() {
-            Some(comment) => comment,
-            None => crate::table_partition::partition_definition_comment(definition, ctx, false)?,
-        };
-        added_definitions.push(StoredDefinition {
-            name: tidb_ast::CiString::from(definition.name.as_str()),
-            comment,
-            placement_policy_ref: crate::table_partition::partition_definition_placement(definition)
-                .map(tidb_model::GoShared::new),
-            less_than: range_bound_text(ordinal)?.into(),
-            in_values: crate::table_partition::stored_in_values(
-                Some(definition),
-                &list_field_types,
-                ctx,
-            )?
-            .into_iter()
-            .map(Into::into)
-            .collect::<Vec<_>>()
-            .into(),
-            ..StoredDefinition::default()
-        });
-    }
-    // Go `CheckAndUpdateAddedPartitionDefinitions`: the storage classes are
-    // resolved over the existing definitions followed by the added ones, and
-    // only the added ones take the result.
-    {
-        let partition = table
-            .partition()
-            .expect("ADD PARTITION was admitted for a partitioned table");
-        let existing = table.definitions();
-        let existing = existing.iter().collect::<Vec<_>>();
-        assign_partition_storage_classes(
-            table,
-            &partition.kind,
-            &existing,
-            &mut added_definitions,
-            ctx,
-        )?;
-    }
-    Ok(Some((added_definitions, added_kind)))
+    table_partition::fill_stored_bounds(&definitions, &kind, &mut checked, ctx)?;
+    crate::storage_class::rebuild_storage_class_for_partitions(
+        &table.meta.engine_attribute,
+        &kind,
+        &table.partition_expr(),
+        &mut checked,
+        ctx,
+    )?;
+    let added = checked.split_off(existing.len());
+    Ok(Some((added, kind)))
 }
 
 /// Go `DropTablePartition` for `FIRST PARTITION LESS THAN (expr)` over
@@ -1079,58 +737,10 @@ pub fn plan_last_partition_less_than(
     Ok((added_definitions, added_kind, rewrite))
 }
 
-/// Go `rebuildStorageClassForPartitions`: resolves the table's
-/// ENGINE_ATTRIBUTE over `preceding` followed by `definitions` and stores the
-/// result on `definitions`. A table whose attribute names no storage class
-/// leaves them unset.
-fn assign_partition_storage_classes(
-    table: &PartitionedTable<'_>,
-    kind: &PartitionKind,
-    preceding: &[&StoredDefinition],
-    definitions: &mut [StoredDefinition],
-    ctx: &tidb_metabuild::Context,
-) -> Result<(), MysqlError> {
-    let Some(settings) = crate::storage_class::get_storage_class_settings_from_table_info(&table.meta.engine_attribute)?
-    else {
-        return Ok(());
-    };
-    let combined = preceding
-        .iter()
-        .copied()
-        .chain(definitions.iter())
-        .collect::<Vec<_>>();
-    let expr = table
-        .meta
-        .partition
-        .as_ref()
-        .map(|partition| partition.read().expr.clone())
-        .unwrap_or_default();
-    let classes = crate::storage_class::build_storage_class_for_partitions(
-        &settings,
-        crate::storage_class::StorageClassPartitionKey { kind, expr: &expr },
-        &combined,
-        ctx,
-    )?;
-    for (definition, class) in definitions
-        .iter_mut()
-        .zip(classes.into_iter().skip(preceding.len()))
-    {
-        definition.storage_class_tier = class.0;
-        definition.storage_class_transitions = class.1.into();
-    }
-    Ok(())
-}
-
-
-/// Go `ReorganizePartitions`' success warning.
-pub const STATS_OUTDATED_RELATED: &str = "The statistics of related partitions will be outdated after reorganizing partitions. Please use 'ANALYZE TABLE' statement if you want to update it now";
-const STATS_OUTDATED_NEW: &str = "The statistics of new partitions will be outdated after reorganizing partitions. Please use 'ANALYZE TABLE' statement if you want to update it now";
-
 /// Go `TableInfo.Columns`' names and types, the list the partition builders
 /// resolve against.
-fn visible_names_and_types(table: &PartitionedTable<'_>) -> (Vec<String>, Vec<FieldType>) {
-    table
-        .meta
+fn names_and_types(meta: &TableInfo) -> (Vec<String>, Vec<FieldType>) {
+    meta
         .columns
         .iter_deref()
         .map(|column| {
@@ -1140,12 +750,12 @@ fn visible_names_and_types(table: &PartitionedTable<'_>) -> (Vec<String>, Vec<Fi
         .unzip()
 }
 
-/// The clustered primary key's column offsets in [`visible_names_and_types`]:
+/// The clustered primary key's column offsets in [`names_and_types`]:
 /// Go `GetPkColInfo` for an integer handle, the PRIMARY index's columns for a
 /// common handle, none for a heap table.
 fn handle_offsets(table: &PartitionedTable<'_>) -> Vec<usize> {
     let meta = table.meta;
-    let names = visible_names_and_types(table).0;
+    let names = names_and_types(table.meta).0;
     let offset_of = |name: &str| names.iter().position(|candidate| candidate.go_lower_eq(name));
     if meta.pk_is_handle {
         return meta
@@ -1193,8 +803,6 @@ pub struct PartitionReorgPlan {
     /// Go `rewritePartitionQueryString`: INTERVAL sugar's job query records
     /// the partitions it generated, as (written, generated) text.
     pub interval_rewrite: Option<(String, String)>,
-    /// The warning the job raises.
-    pub warning: Option<&'static str>,
     /// The partition metadata the table stores afterwards, rendered as Go
     /// stores it (folded COLUMNS bounds, written expression bounds), the new
     /// definitions under the host's placeholder ids; `None` once
@@ -1202,66 +810,21 @@ pub struct PartitionReorgPlan {
     pub stored: Option<tidb_model::partition::PartitionInfo>,
 }
 
-/// The method of an existing partitioned table, as the clause that would
-/// have created it: what Go's `BuildAddedPartitionInfo` copies into the new
-/// `PartitionInfo` (`Type`, `Expr`, `Columns`).
-fn existing_method(table: &PartitionedTable<'_>) -> Result<PartitionMethod, MysqlError> {
-    let partition = table
-        .partition()
-        .expect("REORGANIZE PARTITION admits partitioned tables only");
-    let expr_text = table
-        .meta
-        .get_partition_info()
-        .map(|pi| pi.read().expr.clone())
-        .unwrap_or_default();
-    let columns = || {
-        partition
-            .dependencies
-            .iter()
-            .map(|name| tidb_ast::name_path([name]))
-            .collect::<Vec<_>>()
-    };
-    let expression = || {
-        tidb_model::generated_expr::parse_expression(&expr_text)
-            .map(Some)
-            .map_err(|error| {
-                tidb_terror::MysqlError::from_terror(&tidb_util::misc::syntax_error(
-                    error.message,
-                ))
-            })
-    };
-    let (kind, expr, columns) = match &partition.kind {
-        PartitionKind::Range { .. } => (PartitionType::RANGE, expression()?, Vec::new()),
-        PartitionKind::RangeColumns { .. } => (PartitionType::RANGE, None, columns()),
-        PartitionKind::List { .. } => (PartitionType::LIST, expression()?, Vec::new()),
-        PartitionKind::ListColumns { .. } => (PartitionType::LIST, None, columns()),
-        PartitionKind::Hash | PartitionKind::Key | PartitionKind::None => {
-            unreachable!("REORGANIZE PARTITION admits RANGE and LIST only")
-        }
-    };
-    Ok(PartitionMethod {
-        kind,
-        linear: false,
-        expr,
-        columns,
-        key_algorithm: None,
-        unit: None,
-        limit: 0,
-        count: 0,
-        interval: None,
-    })
-}
-
-/// Go `getReplacedPartitionIDs`: the ordinals of the named partitions, with
-/// the first and last of them.
-fn replaced_partitions(
-    partition: &PartitionExpr,
-    existing: &[StoredDefinition],
+/// Go `getReplacedPartitionIDs`: the ordinals of the named partitions, in
+/// order.
+///
+/// # Errors
+///
+/// An unknown name (1735), one given twice (1517), RANGE partitions that are
+/// not adjacent, or not every partition of a HASH or KEY table (8200).
+pub fn get_replaced_partition_ids(
     names: &[String],
-) -> Result<(usize, usize, Vec<usize>), MysqlError> {
+    partition: &tidb_model::partition::PartitionInfo,
+) -> Result<Vec<usize>, MysqlError> {
+    let definitions = partition.definitions.snapshot();
     let mut ordinals: Vec<usize> = Vec::with_capacity(names.len());
     for name in names {
-        let Some(ordinal) = existing.iter().position(|definition| {
+        let Some(ordinal) = definitions.iter().position(|definition| {
             table_partition::partition_names_equal(definition.name.original(), name)
         })
         else {
@@ -1271,31 +834,105 @@ fn replaced_partitions(
         };
         if ordinals.contains(&ordinal) {
             // Go returns the bare error, so the name slot stays unformatted.
-            return Err(MysqlError::from_terror(
-                &tidb_dbterror::ERR_SAME_NAME_PARTITION,
-            ));
+            return Err(MysqlError::from_terror(&tidb_dbterror::ERR_SAME_NAME_PARTITION));
         }
         ordinals.push(ordinal);
     }
-    let first = *ordinals.iter().min().expect("the grammar requires a name");
-    let last = *ordinals.iter().max().expect("the grammar requires a name");
-    if matches!(
-        partition.kind,
-        PartitionKind::Range { .. } | PartitionKind::RangeColumns { .. }
-    ) && ordinals.len() != last - first + 1
-    {
-        return Err(MysqlError::from_terror(
-            &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[
-                "REORGANIZE PARTITION of RANGE; not adjacent partitions".into(),
-            ]),
-        ));
-    }
     ordinals.sort_unstable();
-    Ok((first, last, ordinals))
+    let refused = match partition.partition_type {
+        PartitionType::RANGE if span(&ordinals) != ordinals.len() => {
+            "REORGANIZE PARTITION of RANGE; not adjacent partitions"
+        }
+        PartitionType::HASH | PartitionType::KEY if ordinals.len() != definitions.len() => {
+            "REORGANIZE PARTITION of HASH/RANGE; must reorganize all partitions"
+        }
+        _ => return Ok(ordinals),
+    };
+    Err(MysqlError::from_terror(
+        &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[refused.into()]),
+    ))
 }
 
-/// Go `ReorganizePartitions` and the `checkReorgPartitionDefs` battery,
-/// planned against `table`.
+/// Go's `lastPartIdx - firstPartIdx + 1`; both are -1 when no partition was
+/// named, which counts as one.
+fn span(ordinals: &[usize]) -> usize {
+    match (ordinals.first(), ordinals.last()) {
+        (Some(first), Some(last)) => last - first + 1,
+        _ => 1,
+    }
+}
+
+/// Go `getReorganizedDefinitions`: `definitions` with `added` where the first
+/// of the `replaced` ordinals stood, or at the end when there is none.
+#[must_use]
+pub fn get_reorganized_definitions<T>(definitions: Vec<T>, added: Vec<T>, replaced: &[usize]) -> Vec<T> {
+    let at = replaced.first().copied().unwrap_or(definitions.len());
+    let mut kept = definitions
+        .into_iter()
+        .enumerate()
+        .filter(|(ordinal, _)| !replaced.contains(ordinal))
+        .map(|(_, definition)| definition)
+        .collect::<Vec<_>>();
+    kept.splice(at..at, added);
+    kept
+}
+
+/// Go `checkAndNormalizeReorgPartitionDefinitions` for REORGANIZE PARTITION
+/// of a RANGE or LIST table: the `written` definitions, evaluated and checked
+/// within the list the reorganization leaves.
+fn check_and_normalize_reorg_partition_definitions(
+    table: &PartitionedTable<'_>,
+    partition: &PartitionExpr,
+    method: &ExistingMethod<'_>,
+    replaced: &[usize],
+    written: &[PartitionDefinition],
+    ctx: &tidb_metabuild::Context,
+) -> Result<Vec<StoredDefinition>, MysqlError> {
+    let existing = tidb_table::partition_metadata::stored_definitions_as_ast(&table.definitions())?;
+    let count = existing.len();
+    let definitions = get_reorganized_definitions(existing, written.to_vec(), replaced);
+    let (mut checked, kind) = method.build(&definitions, ctx)?.check_constraints(method.columns)?;
+    table_partition::fill_stored_bounds(&definitions, &kind, &mut checked, ctx)?;
+    crate::storage_class::rebuild_storage_class_for_partitions(
+        &table.meta.engine_attribute,
+        &kind,
+        &table.partition_expr(),
+        &mut checked,
+        ctx,
+    )?;
+    let (Some(&first), Some(&last)) = (replaced.first(), replaced.last()) else {
+        return Err(MysqlError::unknown(format!(
+            "invalid partition definition range [-1, {}) for {} final definitions",
+            written.len() as i64 - 1,
+            checked.len()
+        )));
+    };
+    // Unless the last partition is replaced, the new last bound must equal
+    // the old one.
+    if last != count - 1 {
+        let new_last = first + written.len() - 1;
+        let same_end = match (&partition.kind, &kind) {
+            (
+                PartitionKind::Range { less_than: old, .. },
+                PartitionKind::Range { less_than: new, .. },
+            ) => old[last] == new[new_last],
+            (
+                PartitionKind::RangeColumns { less_than: old, field_types },
+                PartitionKind::RangeColumns { less_than: new, .. },
+            ) => range_columns_bounds_equal(&old[last], &new[new_last], field_types)?,
+            _ => true,
+        };
+        if !same_end {
+            return Err(MysqlError::from_terror(
+                &tidb_dbterror::ERR_RANGE_NOT_INCREASING.gen_with_stack_by_args(&[]),
+            ));
+        }
+    }
+    Ok(checked.drain(first..first + written.len()).collect())
+}
+
+/// Go `ReorganizePartitions`, planned against `table`. The answer stores only
+/// the new definitions.
 pub fn reorganize_partitions(
     table: &PartitionedTable<'_>,
     names: &[String],
@@ -1303,184 +940,168 @@ pub fn reorganize_partitions(
     ctx: &tidb_metabuild::Context,
     host: &mut dyn ReorgHost,
 ) -> Result<PartitionReorgPlan, MysqlError> {
-    let (mut info, source_ids, new_offset) = {
-        let Some(partition) = table.partition() else {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED
-                    .gen_with_stack_by_args(&[]),
-            ));
-        };
-        refuse_affinity(table, "REORGANIZE PARTITION")?;
-        if !matches!(
-            partition.kind,
-            PartitionKind::Range { .. }
-                | PartitionKind::RangeColumns { .. }
-                | PartitionKind::List { .. }
-                | PartitionKind::ListColumns { .. }
-        ) {
-            return Err(MysqlError::from_terror(
-                &tidb_dbterror::ERR_UNSUPPORTED_REORGANIZE_PARTITION
-                    .gen_with_stack_by_args(&[]),
-            ));
-        }
-        let old = &table.definitions();
-        let (_, last, dropped) = replaced_partitions(partition, old, names)?;
-        // Go `BuildAddedPartitionInfo`: RANGE and LIST need written
-        // definitions.
-        if definitions.is_empty() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_ast::ast_errors::ERR_PARTITIONS_MUST_BE_DEFINED
-                    .gen_with_stack_by_args(&[(partition.kind.sql()).to_string().into()]),
-            ));
-        }
-
-        // Go `getReorganizedDefinitions`: RANGE splices the new definitions
-        // over the replaced run; LIST puts them where the first replaced
-        // definition stood.
-        let mut layout: Vec<Option<&StoredDefinition>> = Vec::new();
-        let mut written_at = Vec::new();
-        let mut placed = false;
-        for (ordinal, definition) in old.iter().enumerate() {
-            if dropped.contains(&ordinal) {
-                if !placed {
-                    written_at.push(layout.len());
-                    layout.extend(std::iter::repeat_n(None, definitions.len()));
-                    placed = true;
-                }
-                continue;
-            }
-            layout.push(Some(definition));
-        }
-        let new_offset = written_at[0];
-        let mut written = definitions.iter();
-        let ast_definitions = layout
-            .iter()
-            .map(|slot| match slot {
-                Some(definition) => {
-                    Ok(
-                        tidb_table::partition_metadata::stored_definitions_as_ast(std::slice::from_ref(
-                            *definition,
-                        ))?
-                        .remove(0),
-                    )
-                }
-                None => Ok(written
-                    .next()
-                    .expect("one slot per written definition")
-                    .clone()),
-            })
-            .collect::<Result<Vec<_>, MysqlError>>()?;
-        let clause = TablePartitioning {
-            method: existing_method(table)?,
-            subpartition: None,
-            definitions: ast_definitions,
-            update_indexes: Vec::new(),
-        };
-        let (names, types) = visible_names_and_types(table);
-        let mut ids = layout
-            .iter()
-            .map(|slot| slot.map_or(0, |definition| definition.id))
-            .collect::<std::collections::VecDeque<_>>();
-        let (spec, mut info) = table_partition::build_table_partition_info(
-            &clause,
-            None,
-            None,
-            &names,
-            &types,
-            &table.indexes(),
-            &handle_offsets(table),
-            &mut || ids.pop_front().unwrap_or(0),
-            ctx,
-        )?;
-        let mut built = info.definitions.snapshot();
-        // The surviving definitions keep everything Go keeps on them.
-        for (built, slot) in built.iter_mut().zip(&layout) {
-            if let Some(definition) = slot {
-                built.comment.clone_from(&definition.comment);
-                built
-                    .placement_policy_ref
-                    .clone_from(&definition.placement_policy_ref);
-                built.storage_class_tier.clone_from(&definition.storage_class_tier);
-                built.storage_class_transitions =
-                    definition.storage_class_transitions.snapshot().into();
-            }
-        }
-        // Go `updatePartInfoDefinitionsFromFinalDefinitions`: storage classes
-        // resolve over the final list, and only the new definitions take
-        // theirs.
-        if let Some(classes) = crate::storage_class::partition_storage_classes(
-            &table.meta.engine_attribute,
-            &spec,
-            &info.expr,
-            &built,
-            ctx,
-        )? {
-            for (offset, (tier, transitions)) in classes.into_iter().enumerate() {
-                if layout[offset].is_none() {
-                    built[offset].storage_class_tier = tier;
-                    built[offset].storage_class_transitions = transitions.into();
-                }
-            }
-        }
-        // Go `checkReorgPartitionDefs`: unless the last partition is replaced,
-        // the new last bound must equal the old one.
-        if last != old.len() - 1 {
-            let new_last = new_offset + definitions.len() - 1;
-            let same_end = match (&partition.kind, &spec.kind) {
-                (
-                    PartitionKind::Range {
-                        less_than,
-                        unsigned,
-                    },
-                    PartitionKind::Range {
-                        less_than: built, ..
-                    },
-                ) => match (less_than[last], built[new_last]) {
-                    (
-                        tidb_table::partition_routing::RangeBound::Value(old),
-                        tidb_table::partition_routing::RangeBound::Value(new),
-                    ) => {
-                        if *unsigned {
-                            old as u64 == new as u64
-                        } else {
-                            old == new
-                        }
-                    }
-                    (old, new) => old == new,
-                },
-                (
-                    PartitionKind::RangeColumns {
-                        less_than,
-                        field_types,
-                    },
-                    PartitionKind::RangeColumns {
-                        less_than: built, ..
-                    },
-                ) => range_columns_bounds_equal(&less_than[last], &built[new_last], field_types)?,
-                _ => true,
-            };
-            if !same_end {
-                return Err(tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_RANGE_NOT_INCREASING.gen_with_stack_by_args(&[]),
-                ));
-            }
-        }
-        host.handle_partition_placement(&mut built[new_offset..new_offset + definitions.len()])?;
-        info.definitions = built.into();
-        let source_ids = dropped.iter().map(|ordinal| old[*ordinal].id).collect();
-        (info, source_ids, new_offset)
+    let (Some(partition), Some(info)) = (table.partition(), table.meta.get_partition_info()) else {
+        return Err(MysqlError::from_terror(
+            &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED.gen_with_stack_by_args(&[]),
+        ));
     };
-    let mut built = info.definitions.snapshot();
-    for definition in &mut built[new_offset..new_offset + definitions.len()] {
+    refuse_affinity(table, "REORGANIZE PARTITION")?;
+    let Some(method) = ExistingMethod::of(partition) else {
+        return Err(MysqlError::from_terror(
+            &tidb_dbterror::ERR_UNSUPPORTED_REORGANIZE_PARTITION.gen_with_stack_by_args(&[]),
+        ));
+    };
+    let mut info = info.read().clone_like_go();
+    let replaced = get_replaced_partition_ids(names, &info)?;
+    // Go `BuildAddedPartitionInfo`: RANGE and LIST need written definitions.
+    if definitions.is_empty() {
+        return Err(MysqlError::from_terror(
+            &tidb_ast::ast_errors::ERR_PARTITIONS_MUST_BE_DEFINED
+                .gen_with_stack_by_args(&[method.kind.sql().into()]),
+        ));
+    }
+    let mut added = check_and_normalize_reorg_partition_definitions(
+        table, partition, &method, &replaced, definitions, ctx,
+    )?;
+    host.handle_partition_placement(&mut added)?;
+    for definition in &mut added {
         definition.id = host.allocate_table_id();
     }
-    info.definitions = built.into();
+    let old = info.definitions.snapshot();
+    info.definitions = added.into();
     Ok(PartitionReorgPlan {
-        source_ids,
+        source_ids: replaced.iter().map(|ordinal| old[*ordinal].id).collect(),
         interval_rewrite: None,
-        warning: Some(STATS_OUTDATED_RELATED),
         stored: Some(info),
     })
+}
+
+/// The part of Go `validateReorganizePartition` that checks the definitions
+/// a job adds against the table the job finds, which another job may have
+/// changed since the statement was admitted. `part_info` keeps the
+/// definitions as they are evaluated now.
+///
+/// # Errors
+///
+/// What the statement would answer for the table as it is now.
+pub fn recheck_reorg_partition(
+    meta: &TableInfo,
+    schema: &str,
+    action: tidb_model::ActionType,
+    part_names: &[String],
+    part_info: &mut tidb_model::partition::PartitionInfo,
+    ctx: &tidb_metabuild::Context,
+) -> Result<(), MysqlError> {
+    let current = meta
+        .partition
+        .as_ref()
+        .expect("getReorgPartitionInfo gives the table a partitioning")
+        .read()
+        .clone_like_go();
+    let replaced = get_replaced_partition_ids(part_names, &current)?;
+    let mut added = part_info.definitions.snapshot();
+    let written = tidb_table::partition_metadata::stored_definitions_as_ast(&added)?;
+    let checked = if action == tidb_model::ActionType::ACTION_REORGANIZE_PARTITION {
+        let table = PartitionedTable::new(meta)?;
+        let partition = table.partition().expect("a reorganized table is partitioned");
+        match ExistingMethod::of(partition) {
+            Some(method) => check_and_normalize_reorg_partition_definitions(
+                &table, partition, &method, &replaced, &written, ctx,
+            )?,
+            None => {
+                let mut checked = added.clone();
+                crate::storage_class::rebuild_storage_class_for_partitions(
+                    &meta.engine_attribute,
+                    &partition.kind,
+                    &current.expr,
+                    &mut checked,
+                    ctx,
+                )?;
+                checked
+            }
+        }
+    } else {
+        let checked = if action == tidb_model::ActionType::ACTION_ALTER_TABLE_PARTITIONING {
+            rebuild_table_partitioning(meta, schema, part_info, written, ctx)?
+        } else {
+            added.clone()
+        };
+        // Every partition is to be replaced; one added since is not.
+        if span(&replaced) != current.definitions.len() {
+            return Err(MysqlError::from_terror(&tidb_dbterror::ERR_ALTER_OPERATION_NOT_SUPPORTED));
+        }
+        checked
+    };
+    for (added, checked) in added.iter_mut().zip(checked) {
+        added.less_than = checked.less_than;
+        added.in_values = checked.in_values;
+        added.storage_class_tier = checked.storage_class_tier;
+        added.storage_class_transitions = checked.storage_class_transitions;
+    }
+    part_info.definitions = added.into();
+    Ok(())
+}
+
+/// ALTER TABLE ... PARTITION BY's definitions, built again from the job's
+/// `part_info` over the columns of `meta`.
+fn rebuild_table_partitioning(
+    meta: &TableInfo,
+    schema: &str,
+    part_info: &tidb_model::partition::PartitionInfo,
+    definitions: Vec<PartitionDefinition>,
+    ctx: &tidb_metabuild::Context,
+) -> Result<Vec<StoredDefinition>, MysqlError> {
+    let expr = if part_info.expr.is_empty() {
+        None
+    } else {
+        Some(tidb_model::generated_expr::parse_expression(&part_info.expr).map_err(|error| {
+            MysqlError::from_terror(&tidb_util::misc::syntax_error(error.message))
+        })?)
+    };
+    let clause = TablePartitioning {
+        method: PartitionMethod {
+            kind: part_info.partition_type,
+            linear: false,
+            expr,
+            columns: part_info
+                .columns
+                .snapshot()
+                .iter()
+                .map(|name| tidb_ast::name_path([name.original()]))
+                .collect(),
+            key_algorithm: None,
+            unit: None,
+            limit: 0,
+            count: definitions.len() as u64,
+            interval: None,
+        },
+        subpartition: None,
+        definitions,
+        update_indexes: Vec::new(),
+    };
+    let (names, types) = names_and_types(meta);
+    // The indexes are checked on their own, one by one, as the job stages
+    // their replacements.
+    let (spec, info) = table_partition::build_table_partition_info(
+        &clause,
+        None,
+        Some((schema, meta.name.lowercase())),
+        &names,
+        &types,
+        &[],
+        &[],
+        &mut || 0,
+        ctx,
+    )?;
+    let mut checked = info.definitions.snapshot();
+    crate::storage_class::rebuild_storage_class_for_partitions(
+        &meta.engine_attribute,
+        &spec.kind,
+        &info.expr,
+        &mut checked,
+        ctx,
+    )?;
+    Ok(checked)
 }
 
 /// Go `checkTwoRangeColumns` in both directions: neither bound is above the
@@ -1524,7 +1145,7 @@ pub fn alter_table_partitioning(
 ) -> Result<PartitionReorgPlan, MysqlError> {
     let (spec, mut info, source_ids) = {
         refuse_affinity(table, "ALTER TABLE PARTITIONING")?;
-        let (names, types) = visible_names_and_types(table);
+        let (names, types) = names_and_types(table.meta);
         let handle_offsets = handle_offsets(table);
         let table_name = table.meta.name.lowercase().to_owned();
         let (spec, mut info) = table_partition::build_table_partition_info(
@@ -1545,24 +1166,10 @@ pub fn alter_table_partitioning(
                 &tidb_dbterror::ERR_PARTITION_NO_TEMPORARY.gen_with_stack_by_args(&[]),
             ));
         }
-        if table
-            .meta
-            .indices
-            .iter_deref()
-            .any(|index| index.read().has_condition())
-        {
-            return Err(MysqlError::from_terror(
-                &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX
-                    .gen_with_stack_by_args(&[
-                        "partial index is not supported on partitioned table".into(),
-                    ]),
-            )
-            .into());
-        }
         let mut built = info.definitions.snapshot();
         crate::storage_class::rebuild_storage_class_for_partitions(
             &table.meta.engine_attribute,
-            &spec,
+            &spec.kind,
             &info.expr,
             &mut built,
             ctx,
@@ -1612,7 +1219,6 @@ pub fn alter_table_partitioning(
     Ok(PartitionReorgPlan {
         source_ids,
         interval_rewrite,
-        warning: Some(STATS_OUTDATED_NEW),
         stored: Some(info),
     })
 }
@@ -1634,7 +1240,6 @@ pub fn remove_partitioning(table: &PartitionedTable<'_>) -> Result<PartitionReor
     Ok(PartitionReorgPlan {
         source_ids,
         interval_rewrite: None,
-        warning: None,
         stored: None,
     })
 }

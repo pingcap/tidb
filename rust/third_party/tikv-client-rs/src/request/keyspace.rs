@@ -89,6 +89,15 @@ impl Keyspace {
         }
     }
 
+    /// Go `Store.GetCodec().EncodeRegionRange(start, end)` of a
+    /// transactional store in this keyspace: the bounds as PD stores them.
+    pub fn encode_region_range(&self, start: &[u8], end: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        match self.response_codec(KeyMode::Txn) {
+            Some(codec) => codec.encode_region_range(start, end),
+            None => ApiV1Codec::new(KeyMode::Txn).encode_region_range(start, end),
+        }
+    }
+
     pub(crate) fn response_codec(&self, mode: KeyMode) -> Option<ApiV2Codec> {
         match self {
             Self::Enable { keyspace_id } => Some(

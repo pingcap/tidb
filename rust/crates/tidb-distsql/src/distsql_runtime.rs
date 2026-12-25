@@ -18,7 +18,6 @@
 //! and transport belong to their concrete request/response owners; complete
 //! TiFlash configuration propagation remains an unimplemented Go obligation.
 
-use std::collections::BTreeMap;
 
 
 use crate::{RequestSource, StoreType};
@@ -98,64 +97,6 @@ pub struct SelectResultMetadata {
     pub root_plan_id: Option<isize>,
 }
 
-impl SelectResultMetadata {
-    /// Creates the runtime-stat accumulator consumed by select responses.
-    #[must_use]
-    pub fn runtime_stats(&self) -> SelectResultRuntimeStats {
-        SelectResultRuntimeStats::default()
-    }
-}
-
-use tidb_kv::LimiterWaitStats;
-
-/// The bounded runtime statistics updated while consuming select responses.
-///
-/// Durations are nanoseconds, matching the checked-in tipb summary contract.
-/// TiKV scan/RPC detail, RU accounting, telemetry, and percentile histograms
-/// remain with their unported concrete owners.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct SelectResultRuntimeStats {
-    backoff_sleep_ns: BTreeMap<String, u64>,
-    /// Request-limiter wait aggregate, equivalent to Go's `limiterWait`.
-    pub limiter_wait: LimiterWaitStats,
-}
-
-impl SelectResultRuntimeStats {
-    /// Applies the source `updateCopRuntimeStats` gates to the response's
-    /// backoff totals, merged once a collector and root plan exist. Its
-    /// execution summaries go to the statement's `RuntimeStatsColl`, as Go's
-    /// `RecordOneCopTask` sends them.
-    pub fn update(
-        &mut self,
-        metadata: &SelectResultMetadata,
-        collector_enabled: bool,
-        callee_address: &str,
-        request_rpc_stats_present: bool,
-        backoff_sleep_ns: impl IntoIterator<Item = (String, u64)>,
-    ) {
-        if !collector_enabled
-            || metadata.root_plan_id.is_none_or(|plan_id| plan_id <= 0)
-            || (callee_address.is_empty() && !request_rpc_stats_present)
-        {
-            return;
-        }
-        for (kind, duration) in backoff_sleep_ns {
-            *self.backoff_sleep_ns.entry(kind).or_default() += duration;
-        }
-    }
-
-    /// Returns accumulated sleep for one backoff kind.
-    #[must_use]
-    pub fn backoff_sleep_ns(&self, kind: &str) -> u64 {
-        self.backoff_sleep_ns.get(kind).copied().unwrap_or_default()
-    }
-
-    /// Records one request-limiter wait from a coprocessor response.
-    pub fn record_limiter_wait(&mut self, wait_ns: u64) {
-        self.limiter_wait.record(wait_ns);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,29 +109,6 @@ mod tests {
         assert_eq!(metadata.store_type, StoreType::TiFlash);
         assert_eq!(*metadata.cop_plan_ids, [7]);
         assert_eq!(metadata.root_plan_id, Some(8));
-    }
-
-    #[test]
-    fn source_limiter_wait_stats_merge_total_and_max() {
-        let mut stats = SelectResultRuntimeStats::default();
-        assert!(LimiterWaitStats::default().is_zero());
-        stats.record_limiter_wait(5);
-        stats.record_limiter_wait(3);
-        assert_eq!(
-            stats.limiter_wait,
-            LimiterWaitStats {
-                total_ns: 8,
-                max_ns: 5
-            }
-        );
-
-        let mut additional = LimiterWaitStats::default();
-        additional.record(10);
-        additional.record(2);
-        stats.limiter_wait.merge(additional);
-        assert_eq!(stats.limiter_wait.total_ns, 20);
-        assert_eq!(stats.limiter_wait.max_ns, 10);
-        assert!(!stats.limiter_wait.is_zero());
     }
 }
 

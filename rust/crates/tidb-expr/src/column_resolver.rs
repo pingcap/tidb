@@ -97,6 +97,13 @@ pub trait MatchAgainstPlanCtx {
 /// schema/name resolution Go's `expression_rewriter` performs against the
 /// plan's schema (`resolveColumn`).
 pub trait ColumnResolver {
+    /// Go `er.planCtx != nil`: whether the expression is rewritten for a
+    /// plan. A table's own expressions are built without one, and refuse the
+    /// nodes that need it (`requirePlanCtx`).
+    fn has_plan_ctx(&self) -> bool {
+        true
+    }
+
     /// Go `er.planCtx` for a MATCH AGAINST; a rewrite outside the planner
     /// has none.
     fn match_against_plan_ctx(&self) -> Option<&dyn MatchAgainstPlanCtx> {
@@ -271,6 +278,14 @@ pub trait ColumnResolver {
         crate::collation_derive::connection_charset_info()
     }
 
+    /// The charset/collation Go's parser stamps on string literals and
+    /// `CAST(... AS CHAR)`: those of the session when it parsed the statement.
+    fn parser_charset_info(&self) -> (&str, &str) {
+        self.comparison_context()
+            .and_then(tidb_exprctx::Columns::parser_charset_info)
+            .unwrap_or_else(|| self.connection_charset_info())
+    }
+
     /// Go `GetDefaultCollationForUTF8MB4`: the collation a `_utf8mb4'...'`
     /// literal takes (`adjustUTF8MB4Collation`). A resolver bound to a live
     /// statement reads the session variable through it.
@@ -366,6 +381,9 @@ pub trait ColumnResolver {
 // Keep a borrowed resolver's complete context, including trait objects, when
 // passing it through the rewriter's statically dispatched recursive helpers.
 impl<T: ColumnResolver + ?Sized> ColumnResolver for &T {
+    fn has_plan_ctx(&self) -> bool {
+        (**self).has_plan_ctx()
+    }
     fn match_against_plan_ctx(&self) -> Option<&dyn MatchAgainstPlanCtx> {
         (**self).match_against_plan_ctx()
     }

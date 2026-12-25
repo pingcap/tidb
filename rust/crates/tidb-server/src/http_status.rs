@@ -18,7 +18,6 @@ use tidb_goruntime::proc::GoBlockOn as _;
 use crate::sql_node::ConnectionTracker;
 #[cfg(test)]
 use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::sync::Arc;
 
 /// Owns the status socket, connections and runtime until node shutdown.
@@ -259,7 +258,7 @@ pub fn start_status_listener_with_routes(
 ) -> std::io::Result<StatusServer> {
     crate::server_metrics::init();
     let tls = crate::status_transport::tls_acceptor(&routes.security)?;
-    let listener = TcpListener::bind((host, port))?;
+    let listener = crate::net_listen::listen_tcp(host, port, false)?;
     listener.set_nonblocking(true)?;
     let local_addr = listener.local_addr()?;
     let (stop, stopped) = tokio::sync::watch::channel(false);
@@ -990,7 +989,7 @@ fn handle_download_file(file: &DownloadFile, is_forwarded: bool, routes: &Status
         Ok(client) => client,
         Err(error) => return write_error(error),
     };
-    let scheme = if config.security.cluster_ssl_ca.is_empty() { "http" } else { "https" };
+    let scheme = tidb_store_driver_txn::cluster_http::internal_http_schema(&routes.security);
     for topo in topos {
         if topo.ip == address && topo.status_port as usize == status_port {
             continue;
@@ -1434,7 +1433,7 @@ mod tests {
         let address = server.local_addr();
         drop(server);
         assert!(
-            TcpListener::bind(address).is_ok(),
+            std::net::TcpListener::bind(address).is_ok(),
             "status owner leaked its listening socket"
         );
     }
@@ -2192,6 +2191,18 @@ fn find_table_by_id(
     catalog.table_info_by_id(id)
 }
 
+/// Go `getTableByIDStr`: the table of a table or partition ID.
+fn get_table_by_id_str(
+    catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+    table_id: &str,
+) -> Result<tidb_model::GoShared<tidb_model::TableInfo>, String> {
+    let id = crate::dxf_handler::atoi(table_id)? as i64;
+    Some(id)
+        .filter(|id| *id >= 0)
+        .and_then(|id| find_table_by_id(catalog, id).or_else(|| catalog.physical_table_info_by_id(id)))
+        .ok_or_else(|| format!("[schema:1146]Table which ID = {table_id} does not exist."))
+}
+
 /// Go `SchemaHandler.ServeHTTP` (`tikvhandler/tikv_handler.go`): the three
 /// `/schema` routes and the three form values they read, answered from the
 /// node's current catalog.
@@ -2233,47 +2244,30 @@ fn schema_response(
     // Go reads `table_id`/`table_ids` BEFORE falling through to all
     // databases, so they only apply to the bare `/schema` route.
     if parts.is_empty() {
+        // Go `len(...) > 0`: an empty value is no value.
+        let form = |name: &str| form(name).filter(|value| !value.is_empty());
+        let table_json = |id: &str| -> Result<(i64, String), String> {
+            let found = get_table_by_id_str(&catalog, id)?;
+            let found = found.read();
+            encode(tidb_infoschema::cluster_catalog::stored_table_info_json(&found)).map(|body| (found.id, body))
+        };
         if let Some(id) = form("table_id") {
-            return Some(match id.parse::<i64>() {
-                Ok(id) => match find_table_by_id(&catalog, id) {
-                    Some(found) => {
-                        encode(tidb_infoschema::cluster_catalog::stored_table_info_json(&found.read()))
-                    }
-                    // Go `getTableByIDStr`'s own message.
-                    None => Err(format!(
-                        "[schema:1146]Table which ID = {id} does not exist."
-                    )),
-                },
-                Err(error) => Err(error.to_string()),
-            });
+            return Some(table_json(id).map(|(_, body)| body));
         }
         if let Some(ids) = form("table_ids") {
-            // Go builds a map keyed by the id, skipping ids it cannot find,
-            // and errors only when NONE resolved.
-            let mut out = String::from("{");
-            let mut found_any = false;
-            for id in ids.split(',').filter_map(|id| id.parse::<i64>().ok()) {
-                let Some(found) = find_table_by_id(&catalog, id) else {
-                    continue;
-                };
-                let found = found.read();
-                match encode(tidb_infoschema::cluster_catalog::stored_table_info_json(&found)) {
-                    Ok(body) => {
-                        if found_any {
-                            out.push(',');
-                        }
-                        out.push_str(&format!("\"{id}\":{body}"));
-                        found_any = true;
-                    }
-                    Err(error) => return Some(Err(error)),
-                }
+            // Go builds a map keyed by the table's id, skipping ids it
+            // cannot find, and errors only when NONE resolved; its JSON
+            // orders the keys as text.
+            let found: std::collections::BTreeMap<String, String> = ids
+                .split(',')
+                .filter_map(|id| table_json(id).ok())
+                .map(|(id, body)| (id.to_string(), body))
+                .collect();
+            if found.is_empty() {
+                return Some(Err("All tables are not found".to_owned()));
             }
-            out.push('}');
-            return Some(if found_any {
-                Ok(out)
-            } else {
-                Err("All tables are not found".to_owned())
-            });
+            let members: Vec<String> = found.iter().map(|(id, body)| format!("\"{id}\":{body}")).collect();
+            return Some(Ok(format!("{{{}}}", members.join(","))));
         }
     }
     match parts.as_slice() {
@@ -2714,6 +2708,17 @@ mod schema_route_tests {
             missing.contains("1146") && missing.contains("999999"),
             "{missing}"
         );
+
+        // An empty value is no value; a bad one is `strconv.Atoi`'s error.
+        let all = schema_response("/schema", source.as_ref()).unwrap().unwrap();
+        for empty in ["/schema?table_id=", "/schema?table_ids="] {
+            assert_eq!(schema_response(empty, source.as_ref()).unwrap().unwrap(), all, "{empty}");
+        }
+        assert_eq!(
+            schema_response("/schema?table_id=abc", source.as_ref()).unwrap().unwrap_err(),
+            r#"strconv.Atoi: parsing "abc": invalid syntax"#
+        );
+        assert_eq!(schema_response("/schema?table_ids=32,31,32", source.as_ref()).unwrap().unwrap(), many);
     }
 
     /// Go `SchemaHandler.ServeHTTP`: three routes over the live catalog.

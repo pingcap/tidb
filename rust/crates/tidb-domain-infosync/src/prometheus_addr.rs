@@ -171,7 +171,7 @@ fn compose_url(address: &str, path: &str, security: &ClusterSecurity) -> String 
     if address.starts_with("http://") || address.starts_with("https://") {
         return format!("{address}{path}");
     }
-    let schema = if security.is_tls_enabled() { "https" } else { "http" };
+    let schema = tidb_store_driver_txn::cluster_http::internal_http_schema(security);
     format!("{schema}://{address}{path}")
 }
 

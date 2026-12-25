@@ -122,7 +122,15 @@ pub(super) fn materialize_physical_expression(expression: &mut Expression) {
         Expression::Column(_) | Expression::CorrelatedColumn(_) | Expression::ScalarSubQuery(_) => {
         }
         Expression::Constant(constant) => {
-            constant.param_marker = None;
+            // Go's `GetType` infers a parameter's type from this execution's
+            // value, and a vector evaluation of a deferred constant is its
+            // expression's own, so neither rounds a decimal to the scale the
+            // plan was built with. Only that scale shows in the result, so
+            // the other types keep theirs.
+            let reevaluated = constant.param_marker.take().is_some() || constant.deferred_expr.is_some();
+            if reevaluated && matches!(constant.value, tidb_datatype::Datum::Decimal(_)) {
+                constant.ret_type = Some(tidb_datatype::infer_param_type_from_datum(&constant.value).into());
+            }
             // A deferred constant no rebuild has evaluated (a fresh plan's,
             // such as a masking policy's `CURRENT_USER()`, which Go builds as
             // `Constant{Value: nil, DeferredExpr: fn}`) keeps its expression:
@@ -142,7 +150,7 @@ pub(super) fn materialize_physical_expression(expression: &mut Expression) {
     }
 }
 
-pub(crate) use tidb_planner::optimize::{BuildVisits, ScalarSubqueryEvalCtx};
+pub(crate) use tidb_planner::optimize::{BuildVisits, ScalarSubqueryPlan};
 
 /// Go `optimizeForTest`'s build and optimize: the logical plan (whose
 /// output names Go's tests read) and the physical plan.

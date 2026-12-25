@@ -250,61 +250,95 @@ impl CharsetConvertor {
             )
     }
 
-    /// Go `Decode`: the source charset to utf8mb4.
+    /// Go `Decode`: the source charset to utf8mb4. A byte that starts no
+    /// character is an invalid character of its own; what follows it is read
+    /// as usual.
     pub fn decode(&self, src: &[u8]) -> Vec<u8> {
-        if !self.converts(src) {
+        if !self.converts(src) || src.is_ascii() {
             return src.to_vec();
         }
-        let decoded: Vec<u8> = match self.source {
-            SourceCharset::Latin1 => {
-                let (text, _, _) = encoding_rs::WINDOWS_1252.decode(src);
-                text.into_owned().into_bytes()
+        let mut out = Vec::with_capacity(src.len() * 3 / 2);
+        let invalid = self.invalid_char_replacement.as_bytes();
+        let mut rest = src;
+        while let Some(&first) = rest.first() {
+            let (width, bytes) = match self.source {
+                SourceCharset::Latin1 => (1, windows_1252_char(first)),
+                // `simplifiedchinese.GBK`, which unlike TiDB's own GBK reads
+                // 0x80 as the euro sign.
+                SourceCharset::Gbk if first == 0x80 => (1, Some('€')),
+                SourceCharset::Gbk => gb_char(tidb_charset::Encoding::Gbk, rest, tidb_charset::Encoding::Gbk.mb_len(rest)),
+                SourceCharset::Gb18030 => {
+                    gb_char(tidb_charset::Encoding::Gb18030, rest, tidb_charset::Encoding::Gb18030.peek(rest).len())
+                }
+                _ => unreachable!("converts() admitted only converting charsets"),
+            };
+            match bytes {
+                Some(c) => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+                None => out.extend_from_slice(invalid),
             }
-            SourceCharset::Gbk | SourceCharset::Gb18030 => {
-                let encoding = if self.source == SourceCharset::Gbk {
-                    tidb_charset::Encoding::Gbk
-                } else {
-                    tidb_charset::Encoding::Gb18030
-                };
-                let mut out = Vec::with_capacity(src.len() * 3 / 2);
-                encoding.foreach(src, tidb_charset::TransformOp::default(), |_, to, _| {
-                    out.extend_from_slice(to);
-                    true
-                });
-                out
-            }
-            _ => unreachable!("converts() admitted only converting charsets"),
-        };
-        // Go `strings.ReplaceAll(res, string(utf8.RuneError), replacement)`.
-        let text = String::from_utf8_lossy(&decoded);
-        text.replace('\u{FFFD}', &self.invalid_char_replacement)
-            .into_bytes()
+            rest = &rest[width..];
+        }
+        out
     }
 
     /// Go `Encode`: utf8mb4 to the source charset.
-    pub fn encode(&self, src: &[u8]) -> Vec<u8> {
-        if !self.converts(src) {
-            return src.to_vec();
+    ///
+    /// # Errors
+    ///
+    /// A character the source charset does not have.
+    pub fn encode(&self, src: &[u8]) -> Result<Vec<u8>, CsvError> {
+        if !self.converts(src) || src.is_ascii() {
+            return Ok(src.to_vec());
         }
-        let text = String::from_utf8_lossy(src);
-        match self.source {
-            SourceCharset::Latin1 => {
-                let (bytes, _, _) = encoding_rs::WINDOWS_1252.encode(&text);
-                bytes.into_owned()
+        let mut out = Vec::with_capacity(src.len());
+        for c in String::from_utf8_lossy(src).chars() {
+            let mut bytes = [0; 4];
+            let width = match self.source {
+                _ if c.is_ascii() => {
+                    bytes[0] = c as u8;
+                    Some(1)
+                }
+                SourceCharset::Latin1 => (0x80..=0xff).find(|&byte| windows_1252_char(byte) == Some(c)).map(|byte| {
+                    bytes[0] = byte;
+                    1
+                }),
+                SourceCharset::Gbk if c == '€' => {
+                    bytes[0] = 0x80;
+                    Some(1)
+                }
+                SourceCharset::Gbk => tidb_charset::Encoding::Gbk.encode_gb_character(c, &mut bytes),
+                SourceCharset::Gb18030 => tidb_charset::Encoding::Gb18030.encode_gb_character(c, &mut bytes),
+                _ => unreachable!("converts() admitted only converting charsets"),
             }
-            SourceCharset::Gbk | SourceCharset::Gb18030 => {
-                let encoding = if self.source == SourceCharset::Gbk {
-                    tidb_charset::Encoding::Gbk
-                } else {
-                    tidb_charset::Encoding::Gb18030
-                };
-                encoding
-                    .transform(src, tidb_charset::TransformOp::ENCODE_REPLACE)
-                    .into_parts()
-                    .0
-            }
-            _ => unreachable!("converts() admitted only converting charsets"),
+            .ok_or_else(|| CsvError::Other("encoding: rune not supported by encoding.".to_owned()))?;
+            out.extend_from_slice(&bytes[..width]);
         }
+        Ok(out)
+    }
+}
+
+/// The character of `byte` in Go's `charmap.Windows1252`, which has none for
+/// five bytes.
+fn windows_1252_char(byte: u8) -> Option<char> {
+    if matches!(byte, 0x81 | 0x8d | 0x8f | 0x90 | 0x9d) {
+        return None;
+    }
+    encoding_rs::WINDOWS_1252.decode_without_bom_handling(&[byte]).0.chars().next()
+}
+
+/// The first character of `src`, `width` bytes long, and the bytes it takes:
+/// a byte that starts no character is one invalid character.
+fn gb_char(encoding: tidb_charset::Encoding, src: &[u8], width: usize) -> (usize, Option<char>) {
+    let width = width.max(1);
+    let mut decoded = None;
+    encoding.foreach(&src[..width], tidb_charset::TransformOp::default(), |_, to, _| {
+        decoded = std::str::from_utf8(to).ok().and_then(|text| text.chars().next());
+        false
+    });
+    match decoded {
+        // Four bytes of the right form past the last code point.
+        None => (1, None),
+        Some(c) => (width, Some(c).filter(|&c| c != char::REPLACEMENT_CHARACTER)),
     }
 }
 
@@ -479,9 +513,9 @@ impl CsvParser {
                 config.lines_terminated_by.clone(),
             ),
             Some(convertor) => (
-                convertor.encode(&config.fields_terminated_by),
-                convertor.encode(&config.fields_enclosed_by),
-                convertor.encode(&config.lines_terminated_by),
+                convertor.encode(&config.fields_terminated_by)?,
+                convertor.encode(&config.fields_enclosed_by)?,
+                convertor.encode(&config.lines_terminated_by)?,
             ),
         };
         let mut quote_stop_set = Vec::new();
@@ -1294,5 +1328,38 @@ mod tests {
         assert_eq!(gbk.decode(b"\xc4\xe3"), "你".as_bytes());
         let latin1 = CharsetConvertor::new("latin1", "\u{FFFD}").unwrap();
         assert_eq!(latin1.decode(b"\xe9\x80"), "é€".as_bytes());
+    }
+
+    /// Go's own answers (`testdata/charset_convertor_go.txt`): broken bytes,
+    /// byte order marks, the euro sign, and characters a charset lacks.
+    #[test]
+    fn charset_conversions_match_go() {
+        let bytes = |hex: &str| -> Vec<u8> {
+            hex.as_bytes().chunks(2).map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()).collect()
+        };
+        let mut wrong = Vec::new();
+        for line in include_str!("../testdata/charset_convertor_go.txt").lines().filter(|line| !line.starts_with('#')) {
+            let mut parts = line.splitn(5, ' ');
+            let [operation, charset, input, output] = std::array::from_fn(|_| parts.next().unwrap());
+            let convertor = CharsetConvertor::new(charset, "\u{FFFD}").unwrap();
+            let go = parts.next().map_or(Ok(bytes(output)), |error| Err(error.to_owned()));
+            let ours = match operation {
+                "d" => Ok(convertor.decode(&bytes(input))),
+                _ => convertor.encode(&bytes(input)).map_err(|error| error.to_string()),
+            };
+            if ours != go {
+                wrong.push(format!("{operation} {charset} {input}: {ours:x?}, Go {go:x?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{} differences\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// Go `encodeSpecialSymbols`: a terminator the file's charset cannot
+    /// represent refuses the file.
+    #[test]
+    fn a_terminator_the_charset_lacks_is_refused() {
+        let latin1 = CharsetConvertor::new("latin1", "\u{FFFD}").unwrap();
+        let error = CsvParser::from_bytes(&load_data_config("你", "\""), b"1&#20320;2\n".to_vec(), Some(latin1)).err().unwrap();
+        assert_eq!(error.to_string(), "encoding: rune not supported by encoding.");
     }
 }

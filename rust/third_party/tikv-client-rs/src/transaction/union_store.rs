@@ -79,8 +79,8 @@ impl<PdC: PdClient> UnionStore<PdC> {
         };
         match memdb.get(<&[u8]>::from(key)) {
             Ok(value) => Ok(Some((!value.is_empty()).then_some(value))),
-            Err(StaticError::NotExist) => Ok(None),
-            Err(error) => Err(error.into()),
+            Err(crate::Error::Static(StaticError::NotExist)) => Ok(None),
+            Err(error) => Err(error),
         }
     }
 

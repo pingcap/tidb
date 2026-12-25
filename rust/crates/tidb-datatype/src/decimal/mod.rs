@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use tidb_goruntime::go_unicode::trim_space;
 use std::cmp::Ordering;
 use std::ops::Deref;
 
@@ -109,7 +110,7 @@ impl std::fmt::Display for DecimalDigits {
 
 /// The most fraction digits a product keeps: `DecimalMul` caps `digitsFrac` at
 /// `notFixedDec`, so a product of a product has fraction words to spare.
-const MAX_PRODUCT_FRACTION: u32 = 31;
+pub(crate) const MAX_PRODUCT_FRACTION: u32 = 31;
 
 /// A fixed-point decimal value: `(-1)^negative * digits * 10^-scale`, where
 /// `digits` is an unsigned decimal digit string (no separators) at least
@@ -146,6 +147,9 @@ pub struct Decimal {
     /// not print. Normal literals and exact arithmetic keep this equal to
     /// `scale`.
     storage_scale: u32,
+    /// How many of the `storage_scale` digits Go's `digitsFrac` leaves out; see
+    /// [`MyDecimal::with_hidden_digits`]. Only `ToString` can tell.
+    hidden_digits: u8,
     /// The DECLARED `DECIMAL(M, D)` shape this value was converted into for a
     /// column, or `None` when no column is involved (a literal, an expression
     /// result, an intermediate).
@@ -245,6 +249,7 @@ impl Decimal {
             digits,
             scale,
             storage_scale,
+            hidden_digits: 0,
             declared_shape: None,
         }
     }
@@ -303,16 +308,17 @@ impl Decimal {
             None => (false, text.strip_prefix('+').unwrap_or(text)),
         };
         let (int_part, frac_part) = magnitude.split_once('.').unwrap_or((magnitude, ""));
-        Self::from_digit_parts(negative, int_part, frac_part)
+        Self::from_digit_parts(negative, int_part.as_bytes(), frac_part.as_bytes())
     }
 
-    fn from_digit_parts(negative: bool, integer: &str, fraction: &str) -> Self {
+    fn from_digit_parts(negative: bool, integer: &[u8], fraction: &[u8]) -> Self {
         // Go `FromString` counts the leading zeros it read.
         let written_integer_digits = integer.len();
-        let integer = integer.trim_start_matches('0');
+        let zeros = integer.iter().take_while(|digit| **digit == b'0').count();
+        let integer = &integer[zeros..];
         let mut digits = SmallVec::with_capacity(integer.len() + fraction.len());
-        digits.extend_from_slice(integer.as_bytes());
-        digits.extend_from_slice(fraction.as_bytes());
+        digits.extend_from_slice(integer);
+        digits.extend_from_slice(fraction);
         if digits.is_empty() {
             digits.push(b'0');
         }
@@ -335,6 +341,7 @@ impl Decimal {
     /// base-1e9 fraction digits retained for later arithmetic.
     #[must_use]
     pub fn from_my_decimal(value: &MyDecimal) -> Self {
+        let (value, hidden_digits) = value.with_hidden_digits();
         let (negative, digits, storage_scale, result_scale) = value.to_decimal_parts();
         let storage_scale = storage_scale.max(result_scale);
         let digits: DecimalDigits = if storage_scale == value.digits_frac().max(0) as u32 {
@@ -347,8 +354,10 @@ impl Decimal {
             )
             .into()
         };
-        Self::new_with_storage(negative, digits, result_scale, storage_scale)
-            .with_integer_digits(value.digits_int().max(0) as usize)
+        let mut decimal = Self::new_with_storage(negative, digits, result_scale, storage_scale)
+            .with_integer_digits(value.digits_int().max(0) as usize);
+        decimal.hidden_digits = hidden_digits;
+        decimal
     }
 
     /// Converts this value to Go's exact `MyDecimal` storage shape without
@@ -361,6 +370,7 @@ impl Decimal {
             self.scale,
             self.stored_integer_digits(),
         )
+        .map(|value| value.hide_digits(self.hidden_digits))
     }
 
     /// Compares this datum to a decimal chunk cell after applying the target's
@@ -416,6 +426,7 @@ impl Decimal {
             self.scale,
             self.stored_integer_digits().max(1),
         )
+        .map(|value| value.hide_digits(self.hidden_digits))
     }
 
     /// Converts this value to the fixed `MyDecimal` cell used by Go's chunk
@@ -470,22 +481,22 @@ impl Decimal {
 
     /// Source `MyDecimal.FromString`, including the fixed word buffer,
     /// exponent parsing, prefix acceptance, and exact error disposition.
-    pub fn parse_mysql(text: &str) -> (Self, Option<DecimalParseError>) {
-        Self::parse_mysql_with_word_limit(text, CODEC_WORD_BUF_LEN)
+    pub fn parse_mysql(text: impl AsRef<[u8]>) -> (Self, Option<DecimalParseError>) {
+        Self::parse_mysql_with_word_limit(text.as_ref(), CODEC_WORD_BUF_LEN)
     }
 
     pub(crate) fn parse_mysql_with_word_limit(
-        text: &str,
+        text: &[u8],
         word_limit: usize,
     ) -> (Self, Option<DecimalParseError>) {
-        let input = text.trim_start_matches([' ', '\t']);
-        if input.is_empty() {
+        let blanks = text.iter().take_while(|byte| matches!(byte, b' ' | b'\t')).count();
+        let bytes = &text[blanks..];
+        if bytes.is_empty() {
             return (
                 Self::from_int(0),
                 Some(DecimalParseError::TruncatedWrongValue),
             );
         }
-        let bytes = input.as_bytes();
         let (negative, start) = match bytes[0] {
             b'-' => (true, 1),
             b'+' => (false, 1),
@@ -531,13 +542,13 @@ impl Decimal {
         };
 
         let int_begin = integer_end.saturating_sub(kept_integer_digits);
-        let integer = &input[int_begin..integer_end];
+        let integer = &bytes[int_begin..integer_end];
         let fraction_end = (fraction_start + kept_fraction_digits).min(end);
-        let fraction = &input[fraction_start..fraction_end];
+        let fraction = &bytes[fraction_start..fraction_end];
         let mut value = Self::from_digit_parts(negative, integer, fraction);
 
-        if end < input.len() && matches!(bytes[end], b'e' | b'E') {
-            let (exponent, exponent_error) = parse_mysql_exponent(&input[end + 1..]);
+        if end < bytes.len() && matches!(bytes[end], b'e' | b'E') {
+            let (exponent, exponent_error) = parse_mysql_exponent(&bytes[end + 1..]);
             match exponent_error {
                 Some(DecimalParseError::BadNumber) => {
                     // Go zeroes the parsed value for a bad exponent but keeps
@@ -571,7 +582,7 @@ impl Decimal {
                     value = Self::max_or_min(negative, (word_limit * DIGITS_PER_WORD) as u32, 0);
                 }
             }
-        } else if !input[end..].trim().is_empty() {
+        } else if !trim_space(&bytes[end..]).is_empty() {
             disposition = Some(DecimalParseError::Truncated);
         }
         (value, disposition)
@@ -600,7 +611,7 @@ impl Decimal {
         if !value.is_finite() {
             return None;
         }
-        let rendered = crate::go_strconv::format_float(value, b'g', -1, 64);
+        let rendered = tidb_go_strconv::format_float(value, b'g', -1, 64);
         Some(Self::from_signed_literal(&rendered))
     }
 
@@ -1148,13 +1159,26 @@ impl Decimal {
             return (Decimal::new(false, "0".to_owned(), result_scale), warning);
         }
 
+        let mut hidden_digits = 0;
+        if product.digits_frac == MAX_PRODUCT_FRACTION as i32 {
+            // The last word can hold digits that `digitsFrac` leaves out.
+            let words = digits_to_words(product.digits_frac as usize);
+            let hidden = words * DIGITS_PER_WORD - product.digits_frac as usize;
+            if product.word_buf[words_int as usize + words - 1] % CODEC_POWERS10[hidden] != 0 {
+                product.digits_frac += hidden as i32;
+                hidden_digits = hidden as u8;
+            }
+        }
         let value = product.to_decimal();
         let storage_scale = value.storage_scale.max(result_scale);
+        // `resultFrac` limits what is printed, not what is stored.
+        let digits = pad_scale(&value.digits, value.storage_scale, storage_scale);
         let mut value =
-            value.round_or_truncate_to_scale_with_storage(result_scale as i32, true, storage_scale);
+            Decimal::new_with_storage(value.negative, digits, result_scale, storage_scale);
         // Go drops the leading zero words of the product, down to one word.
         let words = digits_to_words(value.significant_integer_digits()).max(1);
         value.integer_digits = stored_integer_width(words * DIGITS_PER_WORD);
+        value.hidden_digits = hidden_digits;
         (value, warning)
     }
 
@@ -1396,11 +1420,14 @@ impl Decimal {
     /// MyDecimal `ToString`, which exposes stored fraction words without the
     /// `resultFrac` presentation rounding used by `String`.
     pub fn storage_string(&self) -> String {
+        let hidden = self.hidden_digits as usize;
+        let digits = &self.digits.as_bytes()[..self.digits.len() - hidden];
+        let scale = self.storage_scale - hidden as u32;
         Decimal::new_with_storage(
             self.negative,
-            self.digits.clone(),
-            self.storage_scale,
-            self.storage_scale,
+            DecimalDigits::from_ascii(SmallVec::from_slice(digits)),
+            scale,
+            scale,
         )
         .to_string()
     }
@@ -2153,12 +2180,11 @@ fn digit_mul(a: &str, b: &str) -> String {
     }
 }
 
-fn parse_mysql_exponent(text: &str) -> (i64, Option<DecimalParseError>) {
-    let text = text.trim();
-    if text.is_empty() {
+fn parse_mysql_exponent(text: &[u8]) -> (i64, Option<DecimalParseError>) {
+    let bytes = trim_space(text);
+    if bytes.is_empty() {
         return (0, Some(DecimalParseError::Truncated));
     }
-    let bytes = text.as_bytes();
     let (negative, mut index) = match bytes[0] {
         b'-' => (true, 1),
         b'+' => (false, 1),

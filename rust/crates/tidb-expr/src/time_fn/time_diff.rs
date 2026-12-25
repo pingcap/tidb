@@ -125,7 +125,7 @@ fn operand(
         ),
         (TimeDiffArg::String, _) => {
             let Some(text) =
-                crate::coerce::coerce_str(&crate::cast::cast_arg_as_string(value, None, cols)?)?
+                crate::coerce::coerce_str_bytes(&crate::cast::cast_arg_as_string(value, None, cols)?)?
             else {
                 return Ok(None);
             };
@@ -136,19 +136,19 @@ fn operand(
 
 /// Go `convertStringToDuration` + `types.StrToDuration`.
 pub(crate) fn convert_string_to_duration(
-    text: &str,
+    text: &[u8],
     fsp: i64,
     zone: &SessionTimeZone,
     cols: &dyn Columns,
 ) -> Result<Operand, EvalError> {
     let mut fsp = fsp;
-    if let Some(dot) = text.find('.') {
+    if let Some(dot) = text.iter().position(|byte| *byte == b'.') {
         let fraction_len = (text.len() - dot - 1) as i64;
         if fraction_len <= MAX_FSP {
             fsp = fsp.max(fraction_len);
         }
     }
-    let trimmed = text.trim();
+    let trimmed = tidb_goruntime::go_unicode::trim_space(text);
     match tidb_datatype::str_to_duration(trimmed, fsp, zone) {
         Ok(converted) => match converted.value {
             // `StrToDateTime` succeeded; its own truncation is a plain
@@ -157,7 +157,7 @@ pub(crate) fn convert_string_to_duration(
                 if converted.event.is_some() {
                     cols.append_go_warning(
                         &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
-                        &tidb_datatype::types_errors::truncated_wrong_value_text("datetime", &trimmed),
+                        &tidb_datatype::types_errors::truncated_wrong_value_text("datetime", String::from_utf8_lossy(trimmed)),
                     );
                 }
                 Ok(Operand::Time(time))
@@ -182,8 +182,8 @@ pub(crate) fn convert_string_to_duration(
     }
 }
 
-fn truncated_time(text: &str, cols: &dyn Columns) -> Result<(), EvalError> {
-    cols.handle_truncate_error(tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL.generate(tidb_datatype::types_errors::truncated_wrong_value_text("time", &text)))
+fn truncated_time(text: &[u8], cols: &dyn Columns) -> Result<(), EvalError> {
+    cols.handle_truncate_error(tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL.generate(tidb_datatype::types_errors::truncated_wrong_value_text("time", String::from_utf8_lossy(text))))
 }
 
 /// The tail of `calculateTimeDiff` / `calculateDurationTimeDiff`:

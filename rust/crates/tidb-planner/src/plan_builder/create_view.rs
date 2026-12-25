@@ -387,11 +387,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             tidb_mysql::to_lowercase(&view_name),
         ));
         let outer_expanded = std::mem::take(&mut self.expanded_selects);
-        let outer_correlated_aggs = std::mem::take(&mut self.expanded_correlated_aggs);
+        let outer_correlated_aggs = std::mem::take(&mut self.replaced_correlated_aggs);
         let node = tidb_resolve::NodeW::new((*create.query).clone());
         let built = self.build_query_node(&node, false);
         let expanded = std::mem::replace(&mut self.expanded_selects, outer_expanded);
-        self.expanded_correlated_aggs = outer_correlated_aggs;
+        self.replaced_correlated_aggs = outer_correlated_aggs;
         self.is_create_view = outer_is_create_view;
         self.can_expand_ast = outer_can_expand_ast;
         self.renaming_view_name = outer_renaming_view;
@@ -579,21 +579,40 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// leaves the AST alone).
     fn written_expr(&self, expr: &Expr) -> Expr {
         let mut expr = expr.clone();
-        if self.expanded_correlated_aggs.is_empty() {
-            return expr;
-        }
-        visit_exprs(&mut expr, &mut |node| {
-            let Some(marker) = PlanMarker::from_expr(node) else {
-                return false;
-            };
-            if marker.kind != MarkerKind::CorrelatedAgg {
-                return false;
-            }
-            if let Some(aggregate) = self.expanded_correlated_aggs.get(&marker.index) {
-                *node = aggregate.clone();
-            }
-            true
-        });
+        self.restore_correlated_aggs(&mut expr, 0);
         expr
+    }
+
+    /// Puts back in `expr`, its subqueries included, the aggregates of the
+    /// slots from `base` on.
+    pub(super) fn restore_correlated_aggs(&self, expr: &mut Expr, base: usize) {
+        if self.replaced_correlated_aggs.is_empty() {
+            return;
+        }
+        struct Restorer<'a> {
+            replaced: &'a BTreeMap<usize, Expr>,
+            base: usize,
+        }
+        impl tidb_ast::Visitor for Restorer<'_> {
+            fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
+                let Some(node) = node.downcast_mut::<Expr>() else {
+                    return false;
+                };
+                let Some(marker) = PlanMarker::from_expr(node) else {
+                    return false;
+                };
+                if marker.kind == MarkerKind::CorrelatedAgg && marker.index >= self.base {
+                    if let Some(aggregate) = self.replaced.get(&marker.index) {
+                        *node = aggregate.clone();
+                    }
+                }
+                true
+            }
+            fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
+                true
+            }
+        }
+        let mut restorer = Restorer { replaced: &self.replaced_correlated_aggs, base };
+        tidb_ast::Visitable::accept(expr, &mut restorer);
     }
 }

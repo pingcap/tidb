@@ -51,6 +51,9 @@ pub struct DdlStepWorker {
     pub auto_ids: Option<Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>>,
     /// Go `jobCtx.oldDDLCtx.startMode`.
     pub start_mode: crate::StartMode,
+    /// Whether this node still runs the job: Go `jobContext.ctx`, which ends
+    /// with the ownership or the DDL.
+    pub check_owner: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
     /// Go `jobContext`'s per-step state (`mustRollbackTxnOnError`,
     /// `multiSchemaDiff`). Fresh for each step.
     pub step_ctx: crate::job_txn::JobStepContextRef,
@@ -1688,10 +1691,10 @@ mod recover_gc_barrier_tests {
     }
 
     impl RegionStore for BarrierStore {
-        fn split_regions(&self, _: Vec<Vec<u8>>, _: bool, _: Option<i64>) -> (Vec<u64>, Option<String>) {
+        fn split_regions(&self, _: &tidb_gocontext::Context, _: Vec<Vec<u8>>, _: bool, _: Option<i64>) -> (Vec<u64>, Option<String>) {
             (Vec::new(), None)
         }
-        fn wait_scatter_region_finish(&self, _: u64, _: i64) -> Result<(), String> {
+        fn wait_scatter_region_finish(&self, _: &tidb_gocontext::Context, _: u64, _: i64) -> Result<(), String> {
             Ok(())
         }
         fn check_region_in_scattering(&self, _: u64) -> Result<bool, String> {

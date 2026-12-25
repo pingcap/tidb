@@ -538,6 +538,11 @@ pub struct Session {
     context_values: HashMap<String, Box<dyn std::any::Any + Send + Sync>>,
     /// Shared with every executor context built for the current attempt.
     executor_first_run_breakpoint: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the statement's executor has started and answers no columns:
+    /// Go runs it in `ExecStmt.handleNoDelay`, so its failure ends a
+    /// pessimistic transaction with deferred uniqueness checks
+    /// (`handlePessimisticDML`). A statement `Compile` refused never sets it.
+    pub(crate) in_no_delay_executor: bool,
     /// Go `StmtCtx.RunawayChecker` of the running statement, replaced when
     /// each statement starts.
     statement_runaway: Arc<tidb_sessionctx::StatementRunaway>,
@@ -574,6 +579,9 @@ pub struct Session {
     pub(crate) statement_detached: bool,
     /// Go `StmtCtx.IsStaleness`, cleared by FinishExecuteStmt.
     statement_is_staleness: bool,
+    /// The statement runs in the stale transaction opened for it alone; its
+    /// read-only checks came before that transaction, as Go's do.
+    running_as_of: bool,
     /// Go `sessiontxn.AssertLockErr` failpoint assertion data.
     assert_lock_errors: Option<std::collections::BTreeMap<String, usize>>,
     /// Go `sctx.Value(sessiontxn.AssertRecordsKey)`.
@@ -590,6 +598,10 @@ pub struct Session {
     /// The `util.ExecDetailsKey` value of the ctx a Go testkit
     /// `MustQueryWithContext` hands `ExecuteStmt`, for the next statement.
     ctx_exec_details: Option<Arc<tikv_client::util::ExecDetails>>,
+    /// Go `SessionVars.PrevTraceID` and the running statement's own.
+    stmt_trace_ids: session_traceevent::StmtTraceIds,
+    /// Go `TxnCtx.StatementCount`.
+    txn_statement_count: std::cell::Cell<u64>,
     routed_statement_observation_depth: u32,
     /// The outer routed statement's kind, for Go `ResetContextOfStmt`'s
     /// `ROW_COUNT()` promotion that a routed statement does not reach
@@ -680,6 +692,9 @@ pub struct Session {
     /// without `use_plan_cache()`, or an `ignore_plan_cache()` hint),
     /// reported after the uncached statement's boundary.
     pending_plan_cache_refusal: Option<&'static str>,
+    /// The statement's plan is a cached one, whose hints were parsed when it
+    /// was built (Go `PlanCacheValue.StmtHints`).
+    hints_from_cached_plan: bool,
     /// Go `StatementContext.InShowWarning`: set for exactly the statements
     /// that inherit the buffer, and the reason `WarningCount()` reports 0 for
     /// them. See [`Session::wire_warning_count`].
@@ -1125,6 +1140,11 @@ pub struct Session {
     /// Go `PlanCacheStmt.SnapshotTSEvaluator` of the prepared statement the
     /// running EXECUTE runs, which its preprocess hands the stale read
     /// processor (`resolveExecuteStmt`).
+    /// The statement an EXECUTE runs was preprocessed at PREPARE under this
+    /// schema version ([`PreprocessContext::preprocessed_at_prepare`]).
+    ///
+    /// [`PreprocessContext::preprocessed_at_prepare`]: tidb_planner::preprocess::PreprocessContext::preprocessed_at_prepare
+    executing_preprocessed: bool,
     executing_snapshot_ts_evaluator: Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
     /// Go `currentPlan` is nil for the running statement: a binary-protocol
     /// EXECUTE, whose process info keeps the last valid plan.
@@ -1210,6 +1230,7 @@ impl Session {
             pending_privilege_users: None,
             context_values: HashMap::new(),
             executor_first_run_breakpoint: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            in_no_delay_executor: false,
             statement_runaway: Arc::default(),
             external_executor_breakpoint_scope: false,
             session_memory: tidb_executor::SessionMemory::new(
@@ -1223,6 +1244,7 @@ impl Session {
             statement_observation: None,
             statement_detached: false,
             statement_is_staleness: false,
+            running_as_of: false,
             assert_lock_errors: None,
             assert_records: None,
             assert_txn_info_schema: None,
@@ -1230,6 +1252,8 @@ impl Session {
             tso_counters: std::sync::Arc::default(),
             pending_observation_parse: None,
             pending_statement_exec_details: None,
+            stmt_trace_ids: Default::default(),
+            txn_statement_count: Default::default(),
             ctx_exec_details: None,
             routed_statement_observation_depth: 0,
             routed_statement_kind: None,
@@ -1259,6 +1283,7 @@ impl Session {
             warnings: Vec::new(),
             deferred_multi_statement_warning: false,
             pending_plan_cache_refusal: None,
+            hints_from_cached_plan: false,
             in_show_warning: false,
             advisory_locks: tidb_sessionctx::advisory_lock_state::AdvisoryLockSession::default(),
             locked_tables: tidb_sessionctx::SessionTableLocks::default(),
@@ -1400,6 +1425,7 @@ impl Session {
             last_ruv2_metrics: None,
             binary_prepared_execution: false,
             in_execute: false,
+            executing_preprocessed: false,
             executing_snapshot_ts_evaluator: None,
             current_plan_nil: false,
             pending_explain_analyze: None,
@@ -1529,6 +1555,7 @@ mod compiler_session;
 mod stmt_ctx_session;
 mod tiflash_cluster;
 mod execute_prepared;
+mod prepare_build;
 pub use binding_arm::GlobalBindingWriter;
 use tidb_executor::blacklist;
 /// Go `pkg/testkit` for this crate's tests and its integration suites.
@@ -1682,10 +1709,44 @@ impl Session {
         }
     }
 
+    /// Go `SessionVars.KVVars`: the backoff knobs of the session's variables
+    /// and its kill signal and handler. One value until a variable changes
+    /// one of them.
+    pub(crate) fn kv_vars(&self) -> tidb_kv::KvVars {
+        let generation = self.vars.generation();
+        let mut cached = self.statement_handles.kv_vars.borrow_mut();
+        if let Some((kept_generation, kept)) = &*cached {
+            if *kept_generation == generation && Arc::ptr_eq(&kept.0.killed, &self.session_memory.sql_killer().signal) {
+                return kept.clone();
+            }
+        }
+        let kill_signal = self.kv_kill_signal();
+        let options = self.txn_options_from_vars();
+        let mut vars = tikv_client::Variables::new(kill_signal.killed);
+        vars.backoff_lock_fast = options.backoff_lock_fast;
+        vars.backoff_weight = options.backoff_weight;
+        vars.disable_txn_file = options.disable_txn_file;
+        vars.txn_file_min_mutation_size = options.txn_file_min_mutation_size;
+        vars.kill_signal_handler = Some(kill_signal.handler);
+        let kept = match cached.take() {
+            Some((_, kept)) if kept.same(&vars) => kept,
+            _ => tidb_kv::KvVars(Arc::new(vars)),
+        };
+        *cached = Some((generation, kept.clone()));
+        kept
+    }
+
     /// Starts the cancellation lifetime for the next wire command.
     #[must_use]
     pub fn begin_query_cancellation(&self) -> tidb_sqlkiller::StatementCancellation {
         self.session_memory.begin_query_cancellation()
+    }
+
+    /// Starts one wire command: its kill also ends the store requests the
+    /// command waits for (Go server `killQuery`).
+    #[must_use]
+    pub fn begin_command(&self) -> tidb_variable::mem_quota::CommandCancellation {
+        self.session_memory.begin_command()
     }
 
     /// Captures the internal session's live process and a fresh cancellation scope.
@@ -1933,6 +1994,18 @@ impl Session {
             .as_ref()
             .filter(|_| tidb_vardef::is_mdl_enabled(false))
             .filter(|_| self.snapshot_schema.is_none() && !self.is_staleness_txn())
+    }
+
+    /// What [`Session::sequence_write_access`] closes over, by identity.
+    pub(crate) fn sequence_write_access_key(&self) -> [usize; 3] {
+        fn addr<T: ?Sized>(handle: &std::sync::Arc<T>) -> usize {
+            std::sync::Arc::as_ptr(handle) as *const () as usize
+        }
+        [
+            self.latest_info_schema.as_ref().map_or(0, addr),
+            self.statement_txn_activator.as_ref().map_or(0, addr),
+            self.process.as_ref().map_or(0, tidb_sessmgr::ProcessGuard::entry_identity),
+        ]
     }
 
     pub(crate) fn cluster_schema_version_now(&self) -> i64 {
@@ -2436,7 +2509,7 @@ impl Session {
     pub fn refresh_process_status(&self) {
         self.materialize_brief_binary_plan_if_pending();
         if let Some(guard) = &self.process {
-            guard.statement_finished(&self.vars.current_db, self.server_status_2_str_static());
+            guard.statement_finished(&self.vars.current_db, self.server_status_2_str_static(), self.vars.snapshot_ts());
         }
     }
 
@@ -2691,46 +2764,6 @@ impl Session {
         .map(|(output, _)| output)
     }
 
-    /// [`Self::exec_statement_parsed`] over the text of a statement whose
-    /// markers take `params`.
-    #[inline(never)] // seldom run: kept out of its hot caller
-    pub(crate) fn exec_statement_with_params(
-        &mut self,
-        sql: &str,
-        params: &[Datum],
-    ) -> Result<StmtOutput, DriverError> {
-        // The count is checked even when no values were sent, so a statement
-        // with an unbound marker is Go's ErrWrongParamCount.
-        if params.is_empty() && self.parameter_count(sql)? == 0 {
-            return self
-                .run_with_columns_using(sql, false, |session| session.execute_statement(sql))
-                .map(|(output, _)| output);
-        }
-        let bound = tidb_executor::bind_statement(self.parse(sql)?, params)?;
-        self.exec_statement_parsed(bound, sql)
-    }
-
-    /// Runs one statement with its prepared-statement parameters bound.
-    ///
-    /// Go installs the execute-time values on the parsed statement's own
-    /// markers, so this door parses the text once -- in the client's
-    /// encodings, as the prepare did -- binds the values onto that tree and
-    /// runs it, with no restored text to lex again.
-    pub fn run_with_params(
-        &mut self,
-        sql: &str,
-        params: &[Datum],
-    ) -> Result<StmtOutput, DriverError> {
-        // The count is checked even when no values were sent, so a statement
-        // with an unbound marker is Go's ErrWrongParamCount rather than a
-        // parse-time surprise deeper in.
-        if params.is_empty() && self.parameter_count(sql)? == 0 {
-            return self.run_with_columns(sql);
-        }
-        let bound = tidb_executor::bind_statement(self.parse(sql)?, params)?;
-        self.run_with_columns_parsed(bound, sql)
-    }
-
     /// Plans a bound prepared query for its result metadata without opening
     /// or draining a storage reader. Go's `PrepareExec` builds the
     /// `PlanCacheStmt` and takes its schema from the plan; it does not execute
@@ -2761,7 +2794,7 @@ impl Session {
         // Go `PrepareExec`: `e.Fields = colNames2ResultFields(p.Schema(),
         // p.OutputNames(), vars.CurrentDB)`.
         let (columns, names) = self.with_catalog_retrieving(&ctx, |catalog| {
-            tidb_executor::plan_query_result_columns(&query, catalog, &current_db, &ctx)
+            tidb_executor::prepared_query_columns(&query, catalog, &current_db, &ctx)
         })?;
         Ok(crate::domain::pipeline_session::result_set_fields(
             &columns,
@@ -2781,6 +2814,7 @@ impl Session {
             bound,
             prepared.sql(),
             prepared.privilege_requests(),
+            prepared.uncacheable_reason(),
         )
     }
 
@@ -2791,9 +2825,10 @@ impl Session {
         bound: tidb_ast::Stmt,
         sql: &str,
         privilege_requests: &[tidb_executor::table_privilege::TablePrivilegeRequest],
+        uncacheable_reason: Option<&str>,
     ) -> Result<StmtOutput, DriverError> {
         self.run_with_columns_using(sql, false, move |session| {
-            session.execute_statement_parsed(bound, sql, privilege_requests)
+            session.execute_statement_parsed(bound, sql, privilege_requests, uncacheable_reason)
         })
         .map(|(output, _)| output)
     }
@@ -3476,6 +3511,7 @@ impl Session {
             previous.statement_memory().finish_statement();
         }
         self.stmt_hints = tidb_hint::StmtHints::default();
+        self.hints_from_cached_plan = false;
         self.statement_kind = StatementKind::Other;
         self.vars.in_set_session_states_stmt = false;
         self.statement_message.clear();
@@ -3601,7 +3637,7 @@ impl Session {
             .as_ref()
             .map(StatementCompletion::from)
             .map_err(Clone::clone);
-        self.finish_statement_state(&completion);
+        self.finish_statement_state(&completion, self.stmt_ctx_shared.reading_rows());
         self.chunk_alloc_failed = result.is_err();
         result
     }
@@ -3655,14 +3691,18 @@ impl Session {
         // path may have already recorded it (HandleStatusErr in the
         // executor's own error handling). Skip the duplicate so SHOW
         // WARNINGS matches go's single row.
-        if self
-            .warnings
-            .last()
-            .map_or(false, |w| w.code() == code && w.message() == message)
-        {
+        if self.last_row_is_error(code, &message) {
             return;
         }
         self.append_sql_warning(SqlWarn::from_error(WarningLevel::Error, code, message, identity));
+    }
+
+    /// Whether the buffer ends with this error's own row. A warning that says
+    /// the same (a key too long under a lax SQL mode) is another row.
+    fn last_row_is_error(&self, code: u16, message: &str) -> bool {
+        self.warnings.last().is_some_and(|row| {
+            row.warning_level() == WarningLevel::Error && row.code() == code && row.message() == message
+        })
     }
 
     /// Clears the statement warning buffer (go `ResetContextOfStmt`'s
@@ -3701,7 +3741,13 @@ impl Session {
         self.stmt_ctx_shared.read_from_table_cache()
     }
 
-    fn finish_statement_state(&mut self, result: &Result<StatementCompletion, DriverError>) {
+    /// `reading_rows`: the statement had returned its record set, and `result`
+    /// is how reading it ended.
+    fn finish_statement_state(
+        &mut self,
+        result: &Result<StatementCompletion, DriverError>,
+        reading_rows: bool,
+    ) {
         // Go `FinishExecuteStmt`: "Clean the stale read flag when statement
         // execution finish", record sets included.
         self.statement_is_staleness = false;
@@ -3739,6 +3785,7 @@ impl Session {
                     affected_rows,
                     &self.vars.current_db,
                     self.server_status_2_str_static(),
+                    self.vars.snapshot_ts(),
                 );
             }
         } else if let Some(guard) = &self.process {
@@ -3752,55 +3799,24 @@ impl Session {
             // so this door is the drain they get.
             self.drain_fold_stash();
             let reported = error.clone().to_mysql_error();
-            // Go's wire behavior is asymmetric per error class (captured on
-            // the oracle with SHOW WARNINGS after each failure): 3140/3143/
-            // 1411 leave the statement warning buffer EMPTY, while 3146/
-            // 1305/1235 and every parse/plan/executor failure show their own
-            // error row there.
+            // Go `TiDBContext.ExecuteStmt` files the error `ExecuteStmt`
+            // returned with `StmtCtx.AppendError`. A record set's `Next`
+            // error comes after that call and is not filed; the context's own
+            // sink here may have filed it, so its row goes.
+            if reading_rows {
+                self.warnings
+                    .retain(|w| !(w.code() == reported.code && w.message() == reported.message));
+            }
             // 1148 is go's `handleLoadData` refusal: it fires BEFORE any
             // statement context reset, so the buffer keeps the PREVIOUS
             // statement's rows and never gains its own row (oracle-captured),
             // whichever classification the error carries.
-            // 3057 (`Incorrect user-level lock name`) is go's
-            // handleSingleGetLock refusal: it errors bare, without its own
-            // warning row (oracle g-err3: get_lock('x') over a missing
-            // timeout).
-            // 1210 (`Incorrect arguments to <function>`) splits by origin: an
-            // EVALUATION raise (PERIOD_ADD over a bad period -- g-fsp) never
-            // lands a warning row, while the window executor's own build-time
-            // refusal does (oracle g-window2: `NTILE(0)` errors 1210 WITH its
-            // error row).
-            // The completion error's own variant decides: a record-set
-            // execution failure that IS the evaluation's fatal error (the
-            // aggregate raised it mid-scan) takes the empty-buffer arm even
-            // though `to_mysql_error` on the DRIVER error carries no
-            // evaluation-origin marker.
-            let eval_fatal = error.equal(&tidb_datatype::types_errors::ERR_JSON_DOCUMENT_NULL_KEY)
-                || (reported.is_from_evaluation()
-                    && matches!(
-                        reported.code,
-                        3140 | 3143 | 1411 | 1690 | 1105 | 1210 | 3158
-                    ));
-            if eval_fatal {
-                // Go's warning buffer stays EMPTY for these: the evaluation
-                // raised the error through `HandleError` at Error level, so
-                // the context never filed a row. The eval-side drain here
-                // did, though (the context's own sink fires before the
-                // level check) — drop the row that duplicates the fatal
-                // error (oracle g-group: `JSON_OBJECTAGG(NULL, 1)` answers
-                // 3158 with an EMPTY SHOW WARNINGS).
-                self.warnings
-                    .retain(|w| !(w.code() == reported.code && w.message() == reported.message));
-            }
-            if reported.code != 1148 && reported.code != 3057 && !eval_fatal {
+            else if reported.code != 1148 {
                 // The inner execution may have already filed this exact
                 // error row (the SET arm's `handleErr` append through the
                 // delegated-account route); go's SHOW WARNINGS carries it
                 // once.
-                let duplicated = self.warnings.last().map_or(false, |w| {
-                    w.code() == reported.code && w.message() == reported.message
-                });
-                if !duplicated {
+                if !self.last_row_is_error(reported.code, &reported.message) {
                     error_row = Some(reported);
                 }
             }
@@ -4182,6 +4198,7 @@ impl tidb_planner::plan_builder::stmt_build::SessionPlanContext for Session {
     ) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_planner_core_base::PlanError> {
         // Go `kv.InternalTxnStatsForegroundPriority`.
         tidb_executor::memtable_reader::exec_restricted_sql_over(
+            &tidb_gocontext::Context::background(),
             self.restricted_sql_executor().as_deref(),
             "StatsForegroundPriority",
             sql,
@@ -4272,6 +4289,7 @@ impl tidb_executor::sessionctx::PrivilegeManager for Session {
 
 
 mod extension;
+mod session_traceevent;
 
 pub mod extensionimpl;
 
@@ -4586,6 +4604,9 @@ pub(crate) struct StatementHandles {
     /// Go `vars.KVVars.Killed` / `KillSignalHandler = &vars.SQLKiller`,
     /// set once for the session's killer.
     pub(crate) kv_kill_signal: std::cell::RefCell<Option<tidb_store_driver_txn::session_commit_protocol::KvKillSignal>>,
+    /// Go `SessionVars.KVVars`, kept for the variable-table generation it was
+    /// last read at.
+    kv_vars: std::cell::RefCell<Option<(u64, tidb_kv::KvVars)>>,
     /// The last statement's sequence snapshot, which the next one over the
     /// same catalog image reuses (Go reads the session's infoschema in
     /// place).
@@ -4651,10 +4672,12 @@ pub(crate) struct StatementHandles {
     /// mode and the identities of what it records into.
     pub(crate) mdl_recorder:
         std::cell::RefCell<Option<(MdlStatementLocks, [usize; 6], tidb_variable::MdlRelatedTableRecorder)>>,
+    /// [`Session::sequence_write_access`], with the handles it was built from.
+    pub(crate) sequence_write_access: std::cell::RefCell<Option<([usize; 3], tidb_sessionctx::SequenceWriteAccess)>>,
     /// The statement contexts' shared session handles, with the identities
     /// of the session handles they were built from.
     pub(crate) session_handles:
-        std::cell::RefCell<Option<([usize; 25], std::sync::Arc<tidb_sessionctx::StmtSessionHandles>)>>,
+        std::cell::RefCell<Option<([usize; 29], std::sync::Arc<tidb_sessionctx::StmtSessionHandles>)>>,
     /// The statement chunk pool composed over the session's `chunk_alloc` (Go
     /// `SetAlloc`'s), kept across statements with its hook re-armed, keyed by
     /// the allocator it wraps.
@@ -4794,6 +4817,7 @@ impl Default for StatementHandles {
             txn_options_from_vars: Default::default(),
             pipelined_dml_decision: Default::default(),
             kv_kill_signal: Default::default(),
+            kv_vars: Default::default(),
             sequence_snapshot_cache: std::cell::RefCell::new(None),
             runaway_manager: std::cell::OnceCell::new(),
             ddl_owner_manager: None,
@@ -4810,6 +4834,7 @@ impl Default for StatementHandles {
             column_stats_usage: std::sync::OnceLock::new(),
             tiflash_cluster: std::sync::OnceLock::new(),
             current_db: std::cell::RefCell::new(None),
+            sequence_write_access: std::cell::RefCell::new(None),
             session_handles: std::cell::RefCell::new(None),
             statement_chunk_pool_allocator: std::cell::RefCell::default(),
             mdl_recorder: std::cell::RefCell::new(None),
@@ -4848,7 +4873,7 @@ impl StatementHandles {
 /// statement reuses ([`StatementHandles::spent_observation`]).
 pub(crate) struct SpentObservation {
     pub(crate) phases: std::sync::Arc<tidb_goruntime::sync::Mutex<tidb_executor::exec_stmt_observation::StatementPhases>>,
-    pub(crate) cop_stats: std::sync::Arc<tidb_executor::statement_cop_stats::StatementCopStats>,
+    pub(crate) cop_stats: std::sync::Arc<tidb_execdetails::exec_details::SyncExecDetails>,
 }
 
 /// A statement's preprocessing done before the compile funnel, which takes

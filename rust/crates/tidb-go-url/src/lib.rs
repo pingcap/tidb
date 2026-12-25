@@ -4,7 +4,7 @@
 //!
 //! Go strings are byte strings, so every component is `Vec<u8>`: a
 //! percent-escape can decode to bytes that are not UTF-8.
-//! `ResolveReference`, `JoinPath` and the binary marshalers are not ported.
+//! `JoinPath` and the binary marshalers are not ported.
 
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
@@ -328,6 +328,47 @@ impl URL {
         rendered_text(self.render_bytes::<true>())
     }
 
+    /// Go `URL.ResolveReference`: `reference` as seen from this URL.
+    pub fn resolve_reference(&self, reference: &URL) -> URL {
+        let mut url = reference.clone();
+        if reference.scheme.is_empty() {
+            url.scheme.clone_from(&self.scheme);
+        }
+        if !reference.scheme.is_empty() || !reference.host.is_empty() || reference.user.is_some() {
+            url.set_resolved_path(&reference.escaped_path(), b"");
+            return url;
+        }
+        if !reference.opaque.is_empty() {
+            url.user = None;
+            url.host.clear();
+            url.path.clear();
+            return url;
+        }
+        if reference.path.is_empty() && !reference.force_query && reference.raw_query.is_empty() {
+            url.raw_query.clone_from(&self.raw_query);
+            if reference.fragment.is_empty() {
+                url.fragment.clone_from(&self.fragment);
+                url.raw_fragment.clone_from(&self.raw_fragment);
+            }
+        }
+        if reference.path.is_empty() && !self.opaque.is_empty() {
+            url.opaque.clone_from(&self.opaque);
+            url.user = None;
+            url.host.clear();
+            url.path.clear();
+            return url;
+        }
+        url.host.clone_from(&self.host);
+        url.user.clone_from(&self.user);
+        url.set_resolved_path(&self.escaped_path(), &reference.escaped_path());
+        url
+    }
+
+    fn set_resolved_path(&mut self, base: &[u8], reference: &[u8]) {
+        // Go ignores the error too: an escaped path always unescapes.
+        let _ = self.set_path(&resolve_path(base, reference));
+    }
+
     /// Go `URL.IsAbs`.
     pub fn is_abs(&self) -> bool {
         !self.scheme.is_empty()
@@ -391,3 +432,48 @@ fn split_host_port(host_port: &[u8]) -> (&[u8], &[u8]) {
 
 #[cfg(test)]
 mod tests;
+
+/// Go `resolvePath`: joins the two escaped paths and applies their `.` and
+/// `..` elements.
+fn resolve_path(base: &[u8], reference: &[u8]) -> Vec<u8> {
+    let full = if reference.is_empty() {
+        base.to_vec()
+    } else if reference[0] != b'/' {
+        let folder = base.iter().rposition(|&c| c == b'/').map_or(0, |slash| slash + 1);
+        [&base[..folder], reference].concat()
+    } else {
+        reference.to_vec()
+    };
+    if full.is_empty() {
+        return full;
+    }
+    let mut path = vec![b'/'];
+    let mut first = true;
+    let mut last: &[u8] = b"";
+    for element in full.split(|&c| c == b'/') {
+        last = element;
+        match element {
+            b"." => first = false,
+            b".." => {
+                let parent = path[1..].iter().rposition(|&c| c == b'/').map_or(1, |slash| slash + 1);
+                path.truncate(parent);
+                first = path.len() == 1;
+            }
+            _ => {
+                if !first {
+                    path.push(b'/');
+                }
+                path.extend_from_slice(element);
+                first = false;
+            }
+        }
+    }
+    if last == b"." || last == b".." {
+        path.push(b'/');
+    }
+    // The first '/' is written above; a rooted path brought its own.
+    if path.starts_with(b"//") {
+        path.remove(0);
+    }
+    path
+}

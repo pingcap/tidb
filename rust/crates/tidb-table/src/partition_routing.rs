@@ -842,6 +842,9 @@ mod tests {
         fn column_name(&self) -> String {
             self.0.to_owned()
         }
+        fn column_default(&self, _zone: &tidb_datatype::SessionTimeZone) -> Result<Datum, tidb_exprctx::EvalError> {
+            Ok(Datum::Null)
+        }
     }
 
     #[test]

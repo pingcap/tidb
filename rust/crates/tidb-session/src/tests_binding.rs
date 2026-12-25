@@ -96,32 +96,23 @@ fn a_session_with_no_binding_reports_no_match() {
     assert_eq!(matched(&mut session), "0");
 }
 
-/// Go's `mayHaveSQLBinding` excludes INSERT/REPLACE value forms from the
-/// plan-binding matcher. A binding is still accepted and stored, but it must
-/// not mark the subsequent DML (or EXPLAIN of that DML) as bound.
+/// Go's `CreateBindingStmt` check takes an INSERT or REPLACE only with a SELECT
+/// source, and the matcher (`mayHaveSQLBinding`) skips the VALUES forms.
 #[test]
-fn insert_values_bindings_do_not_match() {
+fn insert_values_have_no_binding() {
     let mut session = binding_session();
-    session
-        .run(
-            "create session binding for insert into t values (4,40) \
-             using insert into t values (4,40)",
-        )
-        .expect("create insert binding");
-    session.run("insert into t values (4,40)").expect("insert");
-    assert_eq!(matched(&mut session), "0");
-
-    session
-        .run(
-            "create session binding for replace into t values (5,50) \
-             using replace into t values (5,50)",
-        )
-        .expect("create replace binding");
-    session
-        .run("replace into t values (5,50)")
-        .expect("replace");
-    assert_eq!(matched(&mut session), "0");
-
+    for values in ["insert into t values (4,40)", "replace into t values (5,50)"] {
+        let error = session
+            .run(&format!("create session binding for {values} using {values}"))
+            .unwrap_err()
+            .to_mysql_error();
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (1105, "create binding only supports INSERT / REPLACE INTO SELECT")
+        );
+        session.run(values).expect(values);
+        assert_eq!(matched(&mut session), "0");
+    }
     session
         .run("explain insert into t values (6,60)")
         .expect("explain insert");

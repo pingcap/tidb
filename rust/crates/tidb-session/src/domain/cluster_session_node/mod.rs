@@ -584,6 +584,10 @@ impl ClusterServerSession<'_> {
         // driver session would otherwise edit when it drops.
         // A cross-keyspace session has no Domain to ask for a DDL executor.
         if self.session.has_locked_tables() && tidb_config::config_tree::config::table_lock_enabled() {
+            let delay = tidb_config::config_tree::config::table_lock_delay_clean();
+            if delay > 0 {
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(delay));
+            }
             let held = self.session.get_all_table_locks();
             let failed = self
                 .node
@@ -1169,6 +1173,10 @@ impl<'s> ClusterServerSession<'s> {
                     .map(|prepared| prepared.statement.clone())
                     .filter(|prepared| classify_transaction_control_stmt(prepared).is_some());
                 if let Some(prepared) = prepared {
+                    // Read-only mode asks about the EXECUTE, not what it runs.
+                    self.session
+                        .validate_statement_read_only_mode(stmt)
+                        .map_err(map_error)?;
                     return self.control_transaction_parsed_inner(sql, &prepared);
                 }
             }
@@ -1188,6 +1196,9 @@ impl<'s> ClusterServerSession<'s> {
             self
                 .session
                 .check_sandbox_mode(sql)
+                .map_err(map_error)?;
+            self.session
+                .validate_statement_read_only_mode(stmt)
                 .map_err(map_error)?;
             self.session.restore_statement_variables();
         }
@@ -1243,6 +1254,10 @@ impl<'s> ClusterServerSession<'s> {
                 if self.node.txn.explicit().is_some() && !self.session.in_transaction() {
                     self.discard_explicit()?;
                 }
+                // Every transaction statement is a `SimpleExec`, without
+                // result columns.
+                self.session.in_no_delay_executor = true;
+                let error = self.lifecycle().abort_txn_of_lazy_uniqueness_check(error);
                 return Err(redact(error));
             }
         };
@@ -1330,7 +1345,13 @@ impl<'s> ClusterServerSession<'s> {
         mut self,
         trace: &tidb_ast::TraceStmt,
     ) -> Result<QueryResult<'s>, SqlQueryError> {
-        tidb_executor::trace::check_options(trace).map_err(SqlQueryError::unknown)?;
+        // Go `Compile`'s errors, which `TiDBContext.ExecuteStmt` files.
+        if let Err(error) = tidb_executor::trace::check(trace, &*self.session) {
+            let error = map_error(error);
+            self.session.record_ddl_failure(error.code, error.message.clone(), error.identity);
+            return Err(error);
+        }
+        tidb_executor::trace::refuse_trace_plan(trace).map_err(SqlQueryError::unknown)?;
         // Go writeChunks allocates the TraceExec record set's chunk before
         // Next calls executeChild. The materialized row builder must reserve
         // those columns before any of the child's executors can take them.
@@ -1599,6 +1620,7 @@ impl<'s> ClusterServerSession<'s> {
             .vars()
             .scatter_region().to_owned();
         let session_zone = self.session.vars().session_time_zone();
+        let timeout = self.session.vars().split_region_timeout();
         let loaded = self.node.catalog.get_latest();
         for id in created {
             let found = loaded.table_info_by_id(*id);
@@ -1608,6 +1630,7 @@ impl<'s> ClusterServerSession<'s> {
                     &table.read(),
                     &scatter_scope,
                     &session_zone,
+                    timeout,
                 );
             }
         }
@@ -2016,9 +2039,9 @@ impl<'s> ClusterServerSession<'s> {
             });
             return Ok(Executed::Done(WriteOutcome::default()));
         }
-        // A text `EXECUTE` of a prepared DDL runs that DDL (Go `ExecuteExec`
-        // builds the prepared plan as its body).
-        if let Some((body_sql, body)) = self.session.prepared_ddl_body(stmt) {
+        // A text `EXECUTE` of a statement this node runs runs that statement
+        // (Go `ExecuteExec` builds the prepared plan as its body).
+        if let Some((body_sql, body)) = self.session.prepared_node_body(stmt) {
             let previous = std::mem::replace(&mut self.session.in_prepare, true);
             let result = self.run_statement(&body_sql, &body, record_failure);
             self.session.in_prepare = previous;
@@ -2192,9 +2215,6 @@ impl<'s> ClusterServerSession<'s> {
                     .prepare_ast_parsed(sql, parsed.clone())
                     .map_err(map_error)
             })?;
-        self.session
-            .note_prepared_plan_cache_refusal(prepared_ast.statement())
-            .map_err(map_error)?;
         let parameter_count = prepared_ast.parameter_count();
         let kind = self.session.statement_kind_parsed(prepared_ast.statement());
         if kind == StmtKind::Write {
@@ -2222,11 +2242,7 @@ impl<'s> ClusterServerSession<'s> {
             // dedicated SQL route at EXECUTE and must not be run through the
             // ordinary statement driver.
             if !matches!(prepared_ast.statement(), tidb_ast::Stmt::Dml(_)) {
-                return Ok(PreparedGeneral::new(
-                    sql.to_owned(),
-                    parameter_count,
-                    Vec::new(),
-                ));
+                return Ok(PreparedGeneral::with_routed_ast(prepared_ast));
             }
             return Ok(PreparedGeneral::with_prepared_ast(prepared_ast, Vec::new()));
         }
@@ -2296,17 +2312,23 @@ impl<'s> ClusterServerSession<'s> {
         // timestamp and a racing writer never detected. Routed here the state
         // cannot diverge, whoever calls this.
         if statement.template().is_none() {
-            // Go executes the prepared control node, including its original
-            // savepoint identifier. Text-only handles still use the session parser.
-            let text_node;
+            // Go executes the prepared node, its values on its markers. Values
+            // that do not convert are reported by the lifecycle below.
+            let bound;
             let parsed = match statement.transaction_control() {
-                Some(retained) => retained,
+                Some(retained) => Some(retained),
                 None => {
-                    text_node = (*self.session).parse_statement(statement.sql()).map_err(map_error)?;
-                    &text_node
+                    let template = statement.routed_ast().map(crate::PreparedAst::statement);
+                    bound = self
+                        .session
+                        .exec_binary_param(template, values)
+                        .ok()
+                        .zip(template)
+                        .and_then(|(params, template)| tidb_executor::bind_statement(template.clone(), &params).ok());
+                    bound.as_ref()
                 }
             };
-            if classify_transaction_control_stmt(parsed).is_some() {
+            if let Some(parsed) = parsed.filter(|parsed| classify_transaction_control_stmt(parsed).is_some()) {
                 self.session.count_stmt_node(parsed);
                 self.session.set_binary_prepared_execution(true);
                 let result = self.control_transaction_parsed(statement.sql(), parsed);
@@ -2319,32 +2341,16 @@ impl<'s> ClusterServerSession<'s> {
                     last_insert_id: 0,
                 }));
             }
-            self.session.set_binary_prepared_execution(true);
-            let result = self.execute_write_parsed(statement.sql(), parsed);
-            self.session.set_binary_prepared_execution(false);
-            if let Some(outcome) = result? {
-                self.node.ok_packet = outcome;
-                return Ok(GeneralExecuteOutcome::Write(outcome));
+            if let Some(parsed) = parsed {
+                self.session.set_binary_prepared_execution(true);
+                let result = self.execute_write_parsed(statement.sql(), parsed);
+                self.session.set_binary_prepared_execution(false);
+                if let Some(outcome) = result? {
+                    self.node.ok_packet = outcome;
+                    return Ok(GeneralExecuteOutcome::Write(outcome));
+                }
             }
         }
-        // Bind and classify against the catalog and transaction that this
-        // execution will use, not the state preceding the statement refresh.
-        let sql = statement.sql();
-        let prepared_ast = statement.prepared_ast();
-        let snapshot_ts_evaluator = prepared_ast.and_then(crate::PreparedAst::snapshot_ts_evaluator);
-        self.session.set_executing_snapshot_ts_evaluator(snapshot_ts_evaluator);
-        let retained = statement.template();
-        let (effective_template, binding_sql) = retained.map_or((None, None), |template| {
-            let (effective, binding_sql) =
-                self.session.prepared_statement_with_binding(template);
-            (Some(effective), binding_sql)
-        });
-        let effective = effective_template.as_deref();
-        // Go `Compile` of the EXECUTE counts the prepared statement once its
-        // `Optimize` planned it: a cached plan when it binds, a rebuilt one
-        // when the compile boundary succeeds (counted once, however many
-        // attempts the statement takes).
-        let compiles = self.session.successful_compiles();
         // Plan-cache validation must see the current schema before the read
         // policy is declared. Rebuilding only inside the statement lifecycle
         // would let a stale row-handle plan choose MaxTS and then fall back to
@@ -2355,6 +2361,28 @@ impl<'s> ClusterServerSession<'s> {
             .lock_catalog()
             .map_err(map_error)?
             .schema_version();
+        // Bind and classify against the catalog and transaction that this
+        // execution will use, not the state preceding the statement refresh.
+        let sql = statement.sql();
+        let prepared_ast = statement.prepared_ast();
+        let snapshot_ts_evaluator = prepared_ast.and_then(crate::PreparedAst::snapshot_ts_evaluator);
+        let charset_info = prepared_ast.map(|prepared| prepared.charset_info().clone());
+        let schema_unchanged = prepared_ast.is_some_and(|prepared| prepared.schema_version() == schema_version);
+        self.session.set_executing_prepared(snapshot_ts_evaluator, charset_info, schema_unchanged);
+        let retained = statement.template();
+        let (effective_template, binding) = retained.map_or((None, None), |template| {
+            let (effective, binding) = self.session.prepared_statement_with_binding(template, |session| {
+                session.exec_binary_param(Some(template), values).unwrap_or_default()
+            });
+            (Some(effective), binding)
+        });
+        let binding_sql = binding.as_ref().map(|binding| binding.bind_sql.as_str());
+        let effective = effective_template.as_deref();
+        // Go `Compile` of the EXECUTE counts the prepared statement once its
+        // `Optimize` planned it: a cached plan when it binds, a rebuilt one
+        // when the compile boundary succeeds (counted once, however many
+        // attempts the statement takes).
+        let compiles = self.session.successful_compiles();
         // The statement's resource group, resolved once for both its
         // statement count and its context.
         let resource_group = match effective {
@@ -2535,7 +2563,7 @@ impl<'s> ClusterServerSession<'s> {
                             plan,
                             &params,
                             effective.expect("cacheable prepared SELECT retains a statement"),
-                            binding_sql.as_deref(),
+                            binding_sql,
                         ) {
                             Ok(cached) => cached,
                             // Go `generateNewPlan`'s error is the statement's.
@@ -2577,6 +2605,9 @@ impl<'s> ClusterServerSession<'s> {
                     }
                 })();
                 session.set_binary_prepared_execution(false);
+                if let (Some(binding), Ok(_)) = (&binding, &opened) {
+                    session.note_prepared_binding(binding);
+                }
                 if cached_select_served || session.successful_compiles() != compiles {
                     if let Some(count) = stmt_node_count.take() {
                         count.record();
@@ -2610,13 +2641,15 @@ impl<'s> ClusterServerSession<'s> {
         }
         let attempt = self.with_prelocked_statement(shape, &resource_group, is_write, |session| {
             if let Some(failure) = &generate_new_plan_error {
+                let prepared = prepared_ast
+                    .or(statement.routed_ast())
+                    .expect("a prepared statement retains its definition");
                 return session
                     .run_failed_generate_new_plan_for(
-                        effective.expect("a cached plan retains its statement"),
+                        effective.unwrap_or(prepared.statement()),
                         &params,
                         failure.clone(),
-                        prepared_ast
-                            .expect("a cached plan retains its definition"),
+                        prepared,
                     )
                     .map_err(map_error);
             }
@@ -2624,7 +2657,7 @@ impl<'s> ClusterServerSession<'s> {
                 let template = effective.expect("cacheable prepared DML retains a statement");
                 let prepared = prepared_ast
                     .expect("direct prepared DML has its retained definition");
-                match session.get_plan_from_plan_cache(plan, &params, template, binding_sql.as_deref()) {
+                match session.get_plan_from_plan_cache(plan, &params, template, binding_sql) {
                     Ok(Some(cached)) => {
                         return session.execute_cached_prepared_dml_for(&cached, prepared).map_err(map_error);
                     }
@@ -2651,9 +2684,12 @@ impl<'s> ClusterServerSession<'s> {
                     )
                     .map_err(map_error)
             } else {
-                session
-                    .exec_statement_with_params(&sql, &params)
-                    .map_err(map_error)
+                let prepared = statement
+                    .routed_ast()
+                    .expect("a statement without a template is a routed one");
+                let bound = tidb_executor::bind_statement(prepared.statement().clone(), &params)
+                    .map_err(|error| map_error(error.into()))?;
+                session.run_parsed_bound_owned_for(bound, prepared).map_err(map_error)
             }
         });
         let attempt = attempt.map_err(|error| match prepared_ast {
@@ -2674,6 +2710,9 @@ impl<'s> ClusterServerSession<'s> {
             }
         }
         if attempt.is_ok() {
+            if let Some(binding) = &binding {
+                self.session.note_prepared_binding(binding);
+            }
             self.session.count_executed_statement();
         }
         if observed_write {
@@ -2950,11 +2989,28 @@ impl<'s> ClusterServerSession<'s> {
         ),
         SqlQueryError,
     > {
-        let stmt = self
-            .session
-            .parse_at_statement_boundary(sql)
-            .map_err(map_error)?;
-        self.execute_internal_stmt(sql, &stmt)
+        self.execute_internal_fields_under(None, sql)
+    }
+
+    /// Go `ExecuteInternal(ctx, sql)`; `context` holds `ctx`'s trace values.
+    fn execute_internal_fields_under(
+        &mut self,
+        context: Option<&tikv_client::trace::TraceContext>,
+        sql: &str,
+    ) -> Result<
+        (
+            Vec<Vec<tidb_datatype::Datum>>,
+            Vec<tidb_executor::adapter::ResultFieldMetadata>,
+        ),
+        SqlQueryError,
+    > {
+        crate::session_traceevent::with_internal_trace(context, sql, || {
+            let stmt = self
+                .session
+                .parse_at_statement_boundary(sql)
+                .map_err(map_error)?;
+            self.execute_internal_stmt(sql, &stmt)
+        })
     }
 
     /// [`Self::execute_internal_fields`] of a statement whose boundary is
@@ -3026,6 +3082,7 @@ impl<'s> ClusterServerSession<'s> {
         if self.node.txn.explicit().is_none() {
             self.session.start_statement_transaction_scope();
         }
+        self.session.count_txn_statement(self.node.txn.explicit().is_none());
         self.session.clear_statement_message();
         // No plan the previous statement compiled outlives it.
         self.session.clear_precompiled_statement();
@@ -3462,6 +3519,14 @@ impl tidb_ddl_build::session_pool::DdlSysSession for SystemSqlExecutor {
             .set_session_sys_var("time_zone", name.to_owned())
             .map_err(|error| error.to_mysql_error())
     }
+
+    fn set_analyze_dist_sql_scan_concurrency(&self, n: i64) -> Result<(), tidb_terror::MysqlError> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_session_sys_var(tidb_vardef::tidb_vars::TIDB_ANALYZE_DIST_SQL_SCAN_CONCURRENCY, n.to_string())
+            .map_err(|error| error.to_mysql_error())
+    }
 }
 
 impl tidb_sqlexec::RestrictedSqlExecutor for SystemSqlExecutor {
@@ -3657,11 +3722,9 @@ pub(crate) fn execute_internal_under(
     if let Some(source) = sessions::context_request_source(context) {
         session.set_internal_request_source(&source.source_type);
     }
-    // Go `executeStmtImpl`: "honor a canceled caller before executing the
-    // next statement".
-    sessions::honor_canceled_caller(context)?;
+    let _caller = sessions::enter_caller(session, context)?;
     let restricted = std::mem::replace(&mut session.vars.restricted_sql, true);
-    let result = session.node_conn().execute_internal_fields(sql);
+    let result = session.node_conn().execute_internal_fields_under(sessions::context_trace(context), sql);
     session.vars.restricted_sql = restricted;
     let (rows, fields) = result.map_err(boxed_sql_query_error)?;
     Ok((rows, sessions::stats_result_fields(fields)))
@@ -3952,12 +4015,16 @@ mod tests;
 mod login_policy;
 mod settings;
 
-/// Go `executeStmtImpl`: honor a canceled restricted SQL caller.
-pub(crate) fn prepare_restricted_caller(session: &mut Session, context: &dyn tidb_sqlexec::ExecutionContext) -> tidb_sqlexec::Result<()> {
+/// Go `ExecuteInternal(ctx, ...)` before the statement: `ctx`'s request
+/// source, and its cancellation until the guard drops.
+pub(crate) fn prepare_restricted_caller(
+    session: &mut Session,
+    context: &dyn tidb_sqlexec::ExecutionContext,
+) -> tidb_sqlexec::Result<Option<tidb_variable::mem_quota::CallerContext>> {
     if let Some(source) = sessions::context_request_source(context) {
         session.set_internal_request_source(&source.source_type);
     }
-    sessions::honor_canceled_caller(context)
+    sessions::enter_caller(session, context)
 }
 
 /// A traced statement's record set as Go's `drainRecordSet` pulls it.

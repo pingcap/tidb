@@ -26,19 +26,9 @@
 use prometheus::{GaugeVec, Opts};
 use std::sync::LazyLock;
 
-fn register<C: prometheus::core::Collector + Clone + 'static>(
-    collector: prometheus::Result<C>,
-) -> C {
-    let collector = collector.expect("valid metric definition");
-    prometheus::default_registry()
-        .register(Box::new(collector.clone()))
-        .expect("metric registered once");
-    collector
-}
-
 /// Go `StmtSummaryWindowEvictedCount` (`pkg/metrics`).
 pub static WINDOW_EVICTED_COUNT: LazyLock<GaugeVec> = LazyLock::new(|| {
-    register(GaugeVec::new(
+    crate::register(GaugeVec::new(
         Opts::new(
             "tidb_stmt_summary_window_evicted_count",
             "The number of LRU evictions in the current statement summary window.",
@@ -49,7 +39,7 @@ pub static WINDOW_EVICTED_COUNT: LazyLock<GaugeVec> = LazyLock::new(|| {
 
 /// Go `StmtSummaryWindowRecordCount` (`pkg/metrics`).
 pub static WINDOW_RECORD_COUNT: LazyLock<GaugeVec> = LazyLock::new(|| {
-    register(GaugeVec::new(
+    crate::register(GaugeVec::new(
         Opts::new(
             "tidb_stmt_summary_window_record_count",
             "The number of statement summary records currently tracked by statement summary.",

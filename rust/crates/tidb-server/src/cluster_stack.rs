@@ -97,6 +97,30 @@ impl ClusterStack {
     }
 }
 
+/// Go `createStoreDDLOwnerMgrAndDomain`: PD runs the kernel type of this
+/// binary, asked before anything is written to its cluster.
+fn check_kernel_type(pd_http_client: Option<tikv_client::pd_http::Client>) -> Result<(), RunConfiguredNodeError> {
+    let refused = |error: String| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error));
+    let Some(client) = pd_http_client else {
+        return Ok(());
+    };
+    let status = tidb_kv::driver::tikv_store::block_on_store_runtime(async move { client.get_status().await })
+        .map_err(refused)?
+        .map_err(|error| refused(error.to_string()))?;
+    let pd = status.map(|status| status.kernel_type).unwrap_or_default();
+    if tidb_config_kerneltype::is_match(&pd) {
+        return Ok(());
+    }
+    tidb_log::error(
+        "kernel type mismatch",
+        &[
+            tidb_log::Field::new("pd", tidb_log::Value::Str(pd)),
+            tidb_log::Field::new("tidb", tidb_log::Value::Str(tidb_config_kerneltype::name().to_owned())),
+        ],
+    );
+    Err(refused("kernel type mismatch".to_owned()))
+}
+
 /// Builds the TiKV cluster node's domain; see the module documentation. The
 /// store authority comes back beside the stack: the process shuts it down
 /// after every worker and the factory are gone.
@@ -109,17 +133,15 @@ pub fn cluster_session_stack(
 ) -> Result<(ClusterStack, ProductionReadProcessAuthority), RunConfiguredNodeError> {
     // Go `tikv.NewKVStore` in `driver.TiKVDriver.Open`: the node's one
     // client-rust store, which loads the txn safe point before serving.
-    let mut store_config = tidb_kv::driver::tikv_store::cluster_security(&config.cluster_security);
-    // Go `TiKVDriver.OpenWithOptions`: an empty name selects API V1; a
-    // nonempty name resolves PD metadata and selects the API V2 codec.
-    if !config.global_config.keyspace_name.is_empty() {
-        store_config = store_config.with_keyspace(&config.global_config.keyspace_name);
-    }
-    let tikv_store = tidb_kv::driver::tikv_store::TikvStore::connect(
-        config.pd_endpoints.clone(),
-        store_config,
+    // An empty keyspace name selects API V1; a nonempty name resolves PD
+    // metadata and selects the API V2 codec.
+    let tikv_store = tidb_store::init_storage(
+        &config.pd_endpoints,
+        &config.cluster_security,
+        &config.global_config.keyspace_name,
     )
     .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+    check_kernel_type(tikv_store.pd_http_client())?;
     // Go `InfoSyncer`: this runtime's PD managers (design §6.2), which its
     // domains (the bootstrap's and the serving one) and their DDL use. The
     // configured keyspace's is also the process's, which a thread that
@@ -280,6 +302,23 @@ pub fn cluster_session_stack(
         },
     )
     .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+    {
+        let config = tidb_config::config_tree::config::get_global_config();
+        if config.disaggregated_tiflash && !config.use_auto_scaler {
+            // Weak: the loop must not hold the store past its close.
+            let pd = Arc::downgrade(&authority.tikv_store().store().pd_client());
+            factory
+                .watch_tiflash_compute_node_change(
+                    etcd.as_deref(),
+                    Arc::new(move || {
+                        if let Some(pd) = pd.upgrade() {
+                            tikv_client::PdClient::invalidate_tiflash_compute_stores(&*pd);
+                        }
+                    }),
+                )
+                .map_err(engine_error)?;
+        }
+    }
     // Go `BootstrapSession`: extension bootstrap follows InitBindingHandle.
     tidb_session::extensionimpl::bootstrap::bootstrap(
         Arc::new(tidb_sqlexec::BackgroundContext),
@@ -330,19 +369,9 @@ pub fn cluster_session_stack(
             .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
     }
 
-    if tidb_config::config_tree::config::get_global_config()
-        .instance
-        .tidb_enable_stats_owner
-        .load()
-    {
-        factory
-            .campaign_stats_owner(config.stats_lease)
-            .map_err(|error| {
-                RunConfiguredNodeError::Engine(SqlQueryError::unknown(format!(
-                    "campaign stats owner failed: {error}"
-                )))
-            })?;
-    }
+    factory.start_stats_owner(config.stats_lease).map_err(|error| {
+        RunConfiguredNodeError::Engine(SqlQueryError::unknown(format!("campaign stats owner failed: {error}")))
+    })?;
     factory.start_stats_usage_workers(config.stats_lease);
     let stats_maintenance = tidb_domain_core::domain::stats_maintenance::StatsMaintenanceWorker::start(
         &factory,
@@ -1617,5 +1646,31 @@ mod tests {
             "get resource group rg1 failed, rpc error: code = Unknown desc = [PD:resourcemanager:ErrGroupNotExists]the rg1 resource group does not exist"
         ));
         assert!(!super::is_group_not_exists("rpc error: code = Unavailable desc = connection refused"));
+    }
+
+    /// Go `createStoreDDLOwnerMgrAndDomain`: a PD of the other kernel type
+    /// ends the start, and one that names none is Classic.
+    #[test]
+    fn a_pd_of_another_kernel_type_is_refused() {
+        let ask = |kernel_type: &'static str| {
+            let (address, requests) = crate::region_routes::hot_scatter_tests::pd_fixture(move |_, _| {
+                format!(r#"{{"version":"v8.5.0","kernel_type":"{kernel_type}"}}"#)
+            });
+            let client = tidb_kv::driver::tikv_store::new_pd_http_client_with_mock_service_discovery(
+                "test",
+                &[format!("http://{address}")],
+                Vec::new(),
+            )
+            .unwrap();
+            let answer = super::check_kernel_type(Some(client)).map_err(|error| error.to_string());
+            assert_eq!(requests.lock().unwrap()[0].1, "/pd/api/v1/status");
+            answer
+        };
+        let next_gen = tidb_config_kerneltype::is_next_gen();
+        assert_eq!(ask("").is_ok(), !next_gen);
+        assert_eq!(ask("Classic").is_ok(), !next_gen);
+        assert_eq!(ask("Next Generation").is_ok(), next_gen);
+        let refused = ask(if next_gen { "Classic" } else { "Next Generation" }).unwrap_err();
+        assert!(refused.ends_with("kernel type mismatch"), "{refused}");
     }
 }

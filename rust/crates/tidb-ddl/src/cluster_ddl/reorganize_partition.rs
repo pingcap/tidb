@@ -22,6 +22,7 @@
 //! -> public -> none, DML double writing both partition sets meanwhile.
 
 use super::add_index::{action_step, job_batch_size, job_concurrency, get_ddl_reorg_handle, reorg_step, reorg_sub_job, table_step_with_diff, AddIndexReorg, AddIndexSubmission, PartitionReorgPhase, ReorgOutcome, ReorgResult, ReorgStageRequest, COLUMN_ELEMENT_KEY};
+use tidb_ddl_build::partition_ddl::{get_reorganized_definitions, get_replaced_partition_ids, recheck_reorg_partition};
 use tidb_ddl_build::session_pool::ReorgSessionVars;
 use super::*;
 use tidb_hack::GoCaseCompare;
@@ -75,6 +76,14 @@ impl tidb_ddl_build::partition_ddl::ReorgHost for AdmissionReorgHost {
             return Ok(());
         }
         for definition in definitions {
+            // Go `checkAndNormalizePlacementPolicy`: `default` removes the placement.
+            if definition
+                .placement_policy_ref
+                .as_ref()
+                .is_some_and(|reference| reference.read().name.lowercase() == "default")
+            {
+                definition.placement_policy_ref = None;
+            }
             if let Some(reference) = definition.placement_policy_ref.as_ref() {
                 let mut reference = reference.write();
                 let Some(found) = self
@@ -234,16 +243,6 @@ pub(crate) fn reorganize_partitions_job<S: MetaSnapshot>(
             .lowercase()
             .to_owned()],
     };
-    let old_ids = old
-        .as_ref()
-        .map(|old| {
-            old.definitions
-                .snapshot()
-                .iter()
-                .map(|definition| definition.id)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
     let mut part_info = match (&planned.stored, job_action) {
         (Some(final_metadata), ActionType::ACTION_ALTER_TABLE_PARTITIONING) => {
             let mut info = final_metadata.clone();
@@ -265,14 +264,8 @@ pub(crate) fn reorganize_partitions_job<S: MetaSnapshot>(
         }
         (Some(final_metadata), _) => {
             // Only the definitions the job adds, under the table's scheme.
-            let rebuilt = final_metadata.clone();
             let old = old.as_ref().expect("a reorganized table is partitioned");
-            let added = rebuilt
-                .definitions
-                .snapshot()
-                .into_iter()
-                .filter(|definition| !old_ids.contains(&definition.id))
-                .collect::<Vec<_>>();
+            let added = final_metadata.definitions.snapshot();
             tidb_model::partition::PartitionInfo {
                 partition_type: old.partition_type,
                 expr: old.expr.clone(),
@@ -345,13 +338,7 @@ pub(crate) fn reorganize_partitions_job<S: MetaSnapshot>(
         part_info: GoField::new(Some(GoShared::new(part_info))),
         ..tidb_model::TablePartitionArgs::default()
     };
-    let warnings = host
-        .placement_note()
-        .into_iter()
-        .chain(planned.warning.map(|warning| {
-            tidb_context::SqlWarn::with_code(WarningLevel::Warning, 1105, warning.to_owned())
-        }))
-        .collect();
+    let warnings = host.placement_note().into_iter().collect();
     let built = AddIndexSubmission::Job(
         Box::new(tidb_ddl_jobsubmit::JobSpec {
             job,
@@ -392,89 +379,6 @@ fn check_reorg_partition_names(
         }
     }
     Ok(())
-}
-
-/// Go `getReplacedPartitionIDs`: the positions of the replaced partitions,
-/// and the first and last of them.
-fn get_replaced_partition_ids(
-    names: &[String],
-    partition: &tidb_model::partition::PartitionInfo,
-) -> Result<(usize, usize, std::collections::BTreeSet<usize>), DdlPlanError> {
-    let definitions = partition.definitions.snapshot();
-    let mut positions = std::collections::BTreeSet::new();
-    for name in names {
-        let lower = name.go_to_lower();
-        let Some(position) = definitions
-            .iter()
-            .position(|definition| definition.name.lowercase() == lower)
-        else {
-            return Err(coded_refusal(
-                &tidb_dbterror::ERR_WRONG_PARTITION_NAME,
-                "Incorrect partition name",
-            ));
-        };
-        if !positions.insert(position) {
-            return Err(coded_refusal(
-                &tidb_dbterror::ERR_SAME_NAME_PARTITION,
-                format!("Duplicate partition name {}", definitions[position].name),
-            ));
-        }
-    }
-    let first = positions.iter().next().copied().unwrap_or(0);
-    let last = positions.iter().next_back().copied().unwrap_or(0);
-    match partition.partition_type {
-        tidb_ast::PartitionType::RANGE if positions.len() != last - first + 1 => {
-            return Err(coded_refusal(
-                &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL,
-                "Unsupported REORGANIZE PARTITION of RANGE; not adjacent partitions",
-            ))
-        }
-        tidb_ast::PartitionType::HASH | tidb_ast::PartitionType::KEY
-            if positions.len() != definitions.len() =>
-        {
-            return Err(coded_refusal(
-                &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL,
-                "Unsupported REORGANIZE PARTITION of HASH/RANGE; must reorganize all partitions",
-            ))
-        }
-        _ => {}
-    }
-    Ok((first, last, positions))
-}
-
-/// Go `getReorganizedDefinitions`: the definitions once the job is done.
-fn get_reorganized_definitions(
-    partition: &tidb_model::partition::PartitionInfo,
-    first: usize,
-    last: usize,
-    replaced: &std::collections::BTreeSet<usize>,
-) -> Vec<tidb_model::partition::PartitionDefinition> {
-    let definitions = partition.definitions.snapshot();
-    let adding = partition.adding_definitions.snapshot();
-    let mut result = Vec::with_capacity(definitions.len() + adding.len());
-    if partition.partition_type == tidb_ast::PartitionType::LIST {
-        let mut placed = false;
-        for (position, definition) in definitions.into_iter().enumerate() {
-            if replaced.contains(&position) {
-                if !placed {
-                    result.extend(adding.iter().cloned());
-                    placed = true;
-                }
-                continue;
-            }
-            result.push(definition);
-        }
-        if !placed {
-            result.extend(adding);
-        }
-        return result;
-    }
-    result.extend(definitions[..first].iter().cloned());
-    result.extend(adding);
-    if definitions.len() > last + 1 {
-        result.extend(definitions[last + 1..].iter().cloned());
-    }
-    result
 }
 
 /// Go `getNewGlobal`: an index's locality after the job, as `UPDATE
@@ -563,7 +467,7 @@ pub(super) fn on_reorganize_partition(
     if active.job.is_rollingback() {
         return super::partition::rollback_like_drop_partition(txn, active, start_ts);
     }
-    let (part_names, part_info) = {
+    let (part_names, mut part_info) = {
         let args = args.read();
         (
             args.part_names
@@ -641,12 +545,18 @@ pub(super) fn on_reorganize_partition(
                     Ok(())
                 })
                 .and_then(|()| check_reorg_partition_names(&current, &part_names, &part_info))
-                .and_then(|()| get_replaced_partition_ids(&part_names, &current).map(|_| ()))
-            };
-            // The shared partition implementation checked the new
-            // definitions against the table at admission (Go
-            // `checkReorgPartitionDefs`, `checkColumnsPartitionType` and
-            // `checkPartitionFuncType` repeat that here).
+            }
+            .and_then(|()| {
+                recheck_reorg_partition(
+                    &info,
+                    &schema,
+                    active.job.type_,
+                    &part_names,
+                    &mut part_info,
+                    &tidb_metabuild::Context::new([]),
+                )
+                .map_err(DdlPlanError::from_mysql_error)
+            });
             if let Err(error) = checked {
                 return Err(cancel_ddl_job(active, error));
             }
@@ -742,7 +652,8 @@ pub(super) fn on_reorganize_partition(
                     &info,
                     &adding_ids,
                     crate::pre_split::SCATTER_TABLE,
-                    &crate::pre_split::system_session_zone(),
+                    &tidb_timeutil::system_location().into(),
+                    crate::pre_split::SPLIT_REGION_TIMEOUT,
                 );
             }
             if active.job.type_ == ActionType::ACTION_REORGANIZE_PARTITION {
@@ -890,8 +801,13 @@ pub(super) fn on_reorganize_partition(
             }
             let new_definitions = {
                 let current = partition.read();
-                let (first, last, replaced) = get_replaced_partition_ids(&part_names, &current)?;
-                get_reorganized_definitions(&current, first, last, &replaced)
+                let replaced = get_replaced_partition_ids(&part_names, &current)
+                    .map_err(DdlPlanError::from_mysql_error)?;
+                get_reorganized_definitions(
+                    current.definitions.snapshot(),
+                    current.adding_definitions.snapshot(),
+                    &replaced,
+                )
             };
             {
                 let mut partition = partition.write();
@@ -1170,6 +1086,7 @@ fn do_partition_reorg_work(
         let (physical_ids, index_ids) = phase_scope(info, phase);
         AddIndexReorg {
             job_id: active.job.id,
+            schema_name: active.job.schema_name.clone(),
             query: active.job.query.clone(),
             stage,
             table: Box::new(info.clone_like_go()),

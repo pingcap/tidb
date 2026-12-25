@@ -168,7 +168,7 @@ pub(crate) fn build_create_view(
     current_db: &str,
     ctx: &crate::StmtContext,
 ) -> Result<Vec<FieldType>, DriverError> {
-    validate_query_sequence_names(&create.query, ctx)?;
+    validate_sequence_names(&create.query, ctx)?;
     tidb_planner::preprocess::validate_query_usage(&create.query, ctx)?;
     planner_bridge::build_create_view(&crate::driver::planner_bridge::driver_hooks(catalog), create, view_schema, catalog, current_db, ctx)
         .map_err(planner_error_to_driver)
@@ -192,8 +192,12 @@ pub(crate) fn try_fill_view_column_type(
 /// builtin before it constructs a physical executor. Keep that ordering for
 /// Rust's row/chunk evaluators: a later invalid projection item must not allow
 /// an earlier `NEXTVAL` item to consume a value first.
-fn validate_query_sequence_names(
-    query: &QueryStmt,
+///
+/// # Errors
+///
+/// 1146 for a missing name, 1347 for a table that is no sequence.
+pub fn validate_sequence_names(
+    node: &impl tidb_ast::Visitable,
     ctx: &crate::StmtContext,
 ) -> Result<(), DriverError> {
     struct SequenceNameValidator<'a> {
@@ -233,7 +237,7 @@ fn validate_query_sequence_names(
     }
 
     let mut validator = SequenceNameValidator { ctx, error: None };
-    tidb_ast::Visitable::accept_ref(query, &mut validator);
+    node.accept_ref(&mut validator);
     validator.error.map_or(Ok(()), Err)
 }
 
@@ -363,7 +367,7 @@ pub(crate) fn optimize_query_stmt_with_scalar_subqueries(
 ) -> Result<
     (
         tidb_planner_core_operator_physicalop::PhysicalPlan,
-        Vec<std::sync::Arc<planner_bridge::ScalarSubqueryEvalCtx>>,
+        Vec<std::sync::Arc<planner_bridge::ScalarSubqueryPlan>>,
     ),
     DriverError,
 > {
@@ -440,7 +444,7 @@ pub fn open_query_meta_stmt_with_physical(
 ) -> Result<RecordSet, DriverError> {
     match physical {
         Some(physical) => {
-            validate_query_sequence_names(query, ctx)?;
+            validate_sequence_names(query, ctx)?;
             physical_builder::open_query(query, physical, catalog, ctx)
         }
         None => {
@@ -463,7 +467,7 @@ pub fn compile_query_plan(
     current_db: &str,
     ctx: &crate::StmtContext,
 ) -> Result<tidb_planner_core_operator_physicalop::PhysicalPlan, DriverError> {
-    validate_query_sequence_names(query, ctx)?;
+    validate_sequence_names(query, ctx)?;
     tidb_planner::preprocess::validate_query_usage(query, ctx)?;
     let optimize = start_optimize_region();
     let physical = optimize_query_stmt(query, catalog, current_db, ctx)?;
@@ -522,6 +526,30 @@ pub fn plan_show_stmt(
 > {
     planner_bridge::physical_show_plan(&crate::driver::planner_bridge::driver_hooks(catalog), show, catalog, current_db, ctx)
         .map_err(planner_error_to_driver)
+}
+
+/// Go `buildAdminCheckTable` for a statement being prepared, whose plan is
+/// discarded: `ADMIN CHECK TABLE t` / `ADMIN CHECK INDEX t index`.
+///
+/// # Errors
+///
+/// The builder's own refusals.
+pub fn plan_admin_check(
+    check: &tidb_ast::AdminCheckStmt,
+    catalog: &SessionExtendedInfoSchema,
+    current_db: &str,
+    ctx: &crate::StmtContext,
+) -> Result<(), DriverError> {
+    let (path, index) = match check {
+        tidb_ast::AdminCheckStmt::Table { tables } => (&tables[0], None),
+        tidb_ast::AdminCheckStmt::Index { table, index, .. } => (table, Some(index.as_str())),
+    };
+    let (database, name) = split_table_path(path, current_db)?;
+    // A view or a sequence has no index to read, so its plan is empty.
+    if index.is_none() && catalog.get_in(database, name).is_some_and(|table| table.is_view() || table.is_sequence()) {
+        return Ok(());
+    }
+    planner_bridge::admin_check_table_plan(catalog, current_db, ctx, database, name, index).map(drop)
 }
 
 /// Go `Compile`'s build for a statement that is not a query or DML:
@@ -623,6 +651,25 @@ pub fn plan_set_stmt(
     planner_bridge::set_plan(&crate::driver::planner_bridge::driver_hooks(catalog), set, catalog, current_db, ctx).map_err(planner_error_to_driver)
 }
 
+/// Go `plannerutil.EvalAstExprWithPlanCtx`: the value of an expression that
+/// belongs to no statement's plan. Its system variables are already read.
+///
+/// # Errors
+///
+/// The expression's rewrite, subquery or evaluation error.
+pub fn eval_ast_expr_with_plan_ctx(
+    expr: &tidb_ast::Expr,
+    catalog: &SessionExtendedInfoSchema,
+    current_db: &str,
+    ctx: &crate::StmtContext,
+) -> Result<Datum, DriverError> {
+    let hooks = crate::driver::planner_bridge::driver_hooks(catalog);
+    tidb_planner::statement_plan::rewrite_ast_expr_with_plan_ctx(&hooks, expr, catalog, current_db, ctx)
+        .map_err(planner_error_to_driver)?
+        .eval(ctx, tidb_chunk::row::Row::empty())
+        .map_err(|error| DriverError::Exec(ExecError::Eval(error)))
+}
+
 /// The `PhysicalShow` a planned SHOW reads: the node whose rows the session
 /// fetches (Go `ShowExec.fetchAll`) and supplies through
 /// [`crate::StmtContext::show_retrieval`] before [`open_show_plan`].
@@ -683,23 +730,7 @@ pub fn open_show_plan(
     physical_builder::open_show(physical, catalog, ctx)
 }
 
-/// Builds the ordinary physical query tree without opening an executor.
-///
-/// Information-schema execution uses this to inspect the resolved, pruned
-/// `PhysicalMemTable.Columns` before Go's retriever decides whether its
-/// process-wide table-size cache needs a fresh restricted read.
-pub fn plan_query_meta_stmt(
-    query: &QueryStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-) -> Result<tidb_planner_core_operator_physicalop::PhysicalPlan, DriverError> {
-    validate_query_sequence_names(query, ctx)?;
-    planner_bridge::physical_query_plan(&crate::driver::planner_bridge::driver_hooks(catalog), query, catalog, current_db, ctx)
-        .map_err(planner_error_to_driver)
-}
-
-/// [`plan_query_meta_stmt`], also handing back the optimized child of every
+/// Plans one parsed query, also handing back the optimized child of every
 /// uncorrelated subquery the build evaluated: Go's `EvalSubqueryFirstRow`
 /// runs each one, memory-table retrievers included, while the statement is
 /// still being planned.
@@ -715,7 +746,7 @@ pub fn plan_query_meta_stmt_with_subqueries(
     ),
     DriverError,
 > {
-    validate_query_sequence_names(query, ctx)?;
+    validate_sequence_names(query, ctx)?;
     planner_bridge::physical_query_plan_with_scalar_subqueries(&crate::driver::planner_bridge::driver_hooks(catalog), query,
         catalog,
         current_db,
@@ -732,22 +763,28 @@ pub fn plan_query_meta_stmt_with_subqueries(
     .map_err(planner_error_to_driver)
 }
 
-/// Plans one parsed `SELECT` and returns only its result-column metadata.
-///
-/// The ordinary planner still builds the exact executor pipeline, including
-/// access-path selection and output type derivation, but a plan-only trace
-/// stops before the pipeline is opened or drained.
-pub fn plan_query_result_columns(
+/// Go `PrepareExec`: builds a query's plan, which refuses what does not
+/// resolve, and answers its columns (`colNames2ResultFields(p.Schema(),
+/// p.OutputNames(), ..)`).
+pub fn prepared_query_columns(
     query: &QueryStmt,
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
 ) -> Result<PlannedResultColumns, DriverError> {
-    let physical = plan_query_meta_stmt(query, catalog, current_db, ctx)?;
-    physical_builder::planned_result_columns(query, &physical)
+    validate_sequence_names(query, ctx)?;
+    let hooks = planner_bridge::driver_hooks(catalog);
+    let plan = tidb_planner::statement_plan::prepared_query_plan(&hooks, query, catalog, current_db, ctx)
+        .map_err(planner_error_to_driver)?;
+    let schema = plan
+        .schema()
+        .ok_or_else(|| DriverError::unsupported("a query plan has no schema"))?;
+    let columns = physical_builder::planned_result_columns(query, schema, plan.output_names());
+    plan.dismantle();
+    Ok(columns)
 }
 
-/// A planned query's result columns and the plan's output names (Go
+/// A built query's result columns and the plan's output names (Go
 /// `p.Schema()` and `p.OutputNames()`), which `colNames2ResultFields` turns
 /// into the result fields.
 pub type PlannedResultColumns = (Vec<(String, FieldType)>, Vec<tidb_datatype::FieldNameMetadata>);
@@ -1031,43 +1068,6 @@ fn next_executor(
     exec.next(req)?;
     memory.check()?;
     Ok(())
-}
-
-
-#[cfg(test)]
-mod limit_bound_tests {
-    use tidb_planner::point_get_plan::eval_limit_bound;
-    use tidb_ast::Expr;
-    use tidb_datatype::Datum;
-
-    #[test]
-    fn accepts_execute_time_integer_parameter() {
-        let marker = Expr::ParamMarker {
-            offset: 0,
-            order: 0,
-            state: tidb_ast::ParamSlot::bound(tidb_ast::ParamValue::new(Datum::Int(7))),
-            projection_offset: 0,
-        };
-        assert_eq!(eval_limit_bound(&marker).unwrap(), 7);
-    }
-
-    #[test]
-    fn rejects_unbound_or_negative_parameter() {
-        let unbound = Expr::ParamMarker {
-            offset: 0,
-            order: 0,
-            state: tidb_ast::ParamSlot::default(),
-            projection_offset: 0,
-        };
-        assert!(eval_limit_bound(&unbound).is_err());
-        let negative = Expr::ParamMarker {
-            offset: 0,
-            order: 0,
-            state: tidb_ast::ParamSlot::bound(tidb_ast::ParamValue::new(Datum::Int(-1))),
-            projection_offset: 0,
-        };
-        assert!(eval_limit_bound(&negative).is_err());
-    }
 }
 
 #[cfg(test)]

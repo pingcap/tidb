@@ -423,7 +423,7 @@ mod tests {
     fn column_args_encode_like_go() {
         let after_a = || {
             GoShared::new(tidb_ast::JobColumnPosition::from_statement(
-                &tidb_ast::ColumnPosition::After("a".to_owned()),
+                &tidb_ast::ColumnPosition::After(["a"].into()),
             ))
         };
         let add = |version| {

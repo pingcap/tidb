@@ -307,8 +307,7 @@ async fn send_prepare_flashback_to_version_rpc<S: tikv_client::PdClient>(
             Err(error) => return (task_stat, Err(error)),
         };
         if !response.error.is_empty() {
-            let reason = format!("unexpected prepare flashback to version err: {}", response.error);
-            if let Err(error) = flashback_backoff(&bo, BO_TIKV_RPC, reason).await {
+            if let Err(error) = flashback_backoff(&bo, BO_TIKV_RPC, response.error).await {
                 return (task_stat, Err(error));
             }
             continue;
@@ -396,12 +395,13 @@ async fn send_flashback_to_version_rpc<S: tikv_client::PdClient>(
 impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
     fn split_regions(
         &self,
+        ctx: &tidb_gocontext::Context,
         keys: Vec<Vec<u8>>,
         scatter: bool,
         table_id: Option<i64>,
     ) -> (Vec<u64>, Option<String>) {
         let (region_ids, result) =
-            self.block_on(self.store.store().split_regions(keys, scatter, table_id));
+            self.block_on(crate::rpc::with_client_ctx(ctx, self.store.store().split_regions(keys, scatter, table_id)));
         (region_ids, result.err().map(|error| error.to_string()))
     }
 
@@ -439,12 +439,16 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
             .map_err(|error| error.to_string())
     }
 
-    fn wait_scatter_region_finish(&self, region_id: u64, backoff_ms: i64) -> Result<(), String> {
-        self.block_on(
-            self.store
-                .store()
-                .wait_scatter_region_finish(region_id, backoff_ms),
-        )
+    fn wait_scatter_region_finish(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        region_id: u64,
+        backoff_ms: i64,
+    ) -> Result<(), String> {
+        self.block_on(crate::rpc::with_client_ctx(
+            ctx,
+            self.store.store().wait_scatter_region_finish(region_id, backoff_ms),
+        ))
         .map_err(|error| error.to_string())
     }
 

@@ -936,19 +936,19 @@ fn prepared_statement_parameters() {
     session
         .run_with_params(
             "INSERT INTO t (a,b,c) VALUES (?,?,?)",
-            &[Datum::Int(1), Datum::Bytes(b"one".to_vec()), Datum::Int(10)],
+            &[tidb_param::PreparedValue::SignedLongLong(1), tidb_param::PreparedValue::String(b"one".to_vec()), tidb_param::PreparedValue::SignedLongLong(10)],
         )
         .unwrap();
     session
         .run_with_params(
             "INSERT INTO t (a,b,c) VALUES (?,?,?)",
-            &[Datum::Int(2), Datum::Bytes(b"two".to_vec()), Datum::Int(20)],
+            &[tidb_param::PreparedValue::SignedLongLong(2), tidb_param::PreparedValue::String(b"two".to_vec()), tidb_param::PreparedValue::SignedLongLong(20)],
         )
         .unwrap();
 
     // A SELECT binds in WHERE, and the markers keep their source order.
     let output = session
-        .run_with_params("SELECT b FROM t WHERE a = ?", &[Datum::Int(2)])
+        .run_with_params("SELECT b FROM t WHERE a = ?", &[tidb_param::PreparedValue::SignedLongLong(2)])
         .unwrap();
     match output {
         StmtOutput::Rows { rows, .. } => {
@@ -959,7 +959,7 @@ fn prepared_statement_parameters() {
     let output = session
         .run_with_params(
             "SELECT a FROM t WHERE c BETWEEN ? AND ? ORDER BY a",
-            &[Datum::Int(5), Datum::Int(15)],
+            &[tidb_param::PreparedValue::SignedLongLong(5), tidb_param::PreparedValue::SignedLongLong(15)],
         )
         .unwrap();
     match output {
@@ -974,9 +974,9 @@ fn prepared_statement_parameters() {
         session.run_with_params(
             "INSERT INTO t (a,b,c) VALUES (?,?,?)",
             &[
-                Datum::Int(3),
-                Datum::Bytes(vec![0xff, 0xfe, b'z']),
-                Datum::Int(30),
+                tidb_param::PreparedValue::SignedLongLong(3),
+                tidb_param::PreparedValue::String(vec![0xff, 0xfe, b'z']),
+                tidb_param::PreparedValue::SignedLongLong(30),
             ],
         ),
         1366,
@@ -991,11 +991,11 @@ fn prepared_statement_parameters() {
     session
         .run_with_params(
             "INSERT INTO tv (a,b) VALUES (?,?)",
-            &[Datum::Int(3), Datum::Bytes(vec![0xff, 0xfe, b'z'])],
+            &[tidb_param::PreparedValue::SignedLongLong(3), tidb_param::PreparedValue::String(vec![0xff, 0xfe, b'z'])],
         )
         .unwrap();
     match session
-        .run_with_params("SELECT b FROM tv WHERE a = ?", &[Datum::Int(3)])
+        .run_with_params("SELECT b FROM tv WHERE a = ?", &[tidb_param::PreparedValue::SignedLongLong(3)])
         .unwrap()
     {
         StmtOutput::Rows { rows, .. } => {
@@ -1013,7 +1013,7 @@ fn prepared_statement_parameters() {
     session
         .run_with_params(
             "INSERT INTO t (a,b,c) VALUES (?,?,?)",
-            &[Datum::Int(4), Datum::Null, Datum::Int(40)],
+            &[tidb_param::PreparedValue::SignedLongLong(4), tidb_param::PreparedValue::Null, tidb_param::PreparedValue::SignedLongLong(40)],
         )
         .unwrap();
     assert_eq!(
@@ -1033,7 +1033,7 @@ fn prepared_statement_parameters() {
     }
     match session.run_with_params(
         "SELECT a FROM t WHERE a = ?",
-        &[Datum::Int(1), Datum::Int(2)],
+        &[tidb_param::PreparedValue::SignedLongLong(1), tidb_param::PreparedValue::SignedLongLong(2)],
     ) {
         Ok(_) => panic!("an extra value should fail"),
         Err(error) => assert_eq!(error.to_mysql_error().code, 8112),
@@ -1739,3 +1739,35 @@ fn show_session_states_signs_a_token_for_the_logged_in_user_like_go() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A prepared statement the plan cache keeps no plan of still takes its
+/// parameters at EXECUTE.
+#[test]
+fn a_prepared_statement_without_a_plan_binds_its_parameters() {
+    use tidb_param::PreparedValue::SignedLongLong;
+    let mut session = Session::new();
+    session.run("CREATE TABLE t (a BIGINT PRIMARY KEY, b BIGINT)").unwrap();
+    session.run("INSERT INTO t VALUES (1, 10), (2, 20)").unwrap();
+    let mut failures = Vec::new();
+    for (sql, count) in [
+        ("SET @a = ?", 1),
+        ("SET @a = ? + ?", 2),
+        ("SET @a = (SELECT b FROM t WHERE a = ?)", 1),
+        ("DO ?", 1),
+        ("DO (SELECT b FROM t WHERE a = ?)", 1),
+        ("DO @b := ?", 1),
+        ("SET max_execution_time = ?", 1),
+        ("SET GLOBAL max_execution_time = ?", 1),
+        ("SHOW TABLES WHERE ? = 1", 1),
+        ("EXPLAIN SELECT * FROM t WHERE a = ?", 1),
+        ("EXPLAIN ANALYZE UPDATE t SET b = ? WHERE a = 2", 1),
+    ] {
+        if let Err(error) = session.run_with_params(sql, &vec![SignedLongLong(1); count]) {
+            failures.push(format!("{sql}: {error:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    let StmtOutput::Rows { rows, .. } = session.run_with_params("SELECT @a, @b, @@max_execution_time", &[]).unwrap() else {
+        panic!("SELECT answers rows");
+    };
+    assert_eq!(rows, vec![vec![Datum::Int(10), Datum::Int(1), Datum::Int(1)]]);
+}

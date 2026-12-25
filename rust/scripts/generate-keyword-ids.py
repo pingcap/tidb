@@ -69,7 +69,7 @@ def main() -> None:
     def entry(upper: str, cls: int) -> str:
         return f'    KeywordEntry {{ upper: "{upper}", lower: "{upper.lower()}", classes: {cls} }},'
 
-    out = [GENERATED_HEADER, "", "use crate::{KeywordEntry, KeywordId};", ""]
+    out = [GENERATED_HEADER, "", "use crate::KeywordEntry;", ""]
     total = len(entries) + len(MERGED) + 1
     out.append("/// Every keyword once; entry 0 is [`KeywordId::NONE`].")
     out.append(f"pub(crate) static KEYWORD_ENTRIES: [KeywordEntry; {total}] = [")

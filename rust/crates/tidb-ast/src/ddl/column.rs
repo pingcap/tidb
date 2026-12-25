@@ -14,7 +14,7 @@
 
 //! Shared `CREATE`/`ALTER TABLE` column-definition AST and restore boundary.
 
-use crate::util::{back_quote, escape_string_literal};
+use crate::util::{back_quote, double_quotes, escape_string_literal};
 use crate::{Expr, PrimaryKeyStorage, RestoreContext, RestoreFlags};
 
 use super::{CheckConstraintDefinition, ColumnType, ReferenceDef};
@@ -197,6 +197,8 @@ pub enum ColumnOption {
     AutoRandom(AutoRandomOption),
     /// `SECONDARY_ENGINE_ATTRIBUTE [=] 'json'` on a column.
     SecondaryEngineAttribute(String),
+    /// `SRID n`, for a geometry column.
+    Srid(u32),
     /// MariaDB system-versioned column marker, enabled only under the
     /// parser's MariaDB mode. It has no execution semantics by itself.
     MariaDbRowStart,
@@ -418,8 +420,12 @@ impl ColumnOption {
             ColumnOption::AutoRandom(option) => restore_auto_random(out, option),
             ColumnOption::SecondaryEngineAttribute(value) => {
                 out.push_str("SECONDARY_ENGINE_ATTRIBUTE = '");
-                out.push_str(&escape_string_literal(value));
+                out.push_str(&double_quotes(value));
                 out.push('\'');
+            }
+            ColumnOption::Srid(srid) => {
+                out.push_str("SRID ");
+                out.push_str(&srid.to_string());
             }
             ColumnOption::MariaDbRowStart => out.push_str("GENERATED ALWAYS AS ROW START"),
             ColumnOption::MariaDbRowEnd => out.push_str("GENERATED ALWAYS AS ROW END"),
@@ -616,6 +622,9 @@ impl crate::Visitable for ColumnOption {
             Self::SecondaryEngineAttribute(field_0) => {
                 let _ = field_0;
             }
+            Self::Srid(field_0) => {
+                let _ = field_0;
+            }
             Self::MariaDbRowStart => {}
             Self::MariaDbRowEnd => {}
         }
@@ -694,6 +703,9 @@ impl crate::Visitable for ColumnOption {
                 let _ = field_0;
             }
             Self::SecondaryEngineAttribute(field_0) => {
+                let _ = field_0;
+            }
+            Self::Srid(field_0) => {
                 let _ = field_0;
             }
             Self::MariaDbRowStart => {}

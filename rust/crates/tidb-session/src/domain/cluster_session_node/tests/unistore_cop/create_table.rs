@@ -127,3 +127,13 @@ fn binary_column_zero_pads_to_its_length() {
     exec_all(&mut tk, &["CREATE TABLE tb (b BINARY(3), vb VARBINARY(3))", "INSERT INTO tb VALUES ('ab','ab')"]);
     assert_eq!(q(&mut tk, "SELECT HEX(b), HEX(vb) FROM tb"), [["616200", "6162"]]);
 }
+
+go_answers! { "grammar_answers_go.txt":
+    /// Go `TestGeometryColumnNotSupported` (`pkg/ddl/db_integration_test.go`)
+    /// and the spatial rows of `TestValidator` (`preprocess_test.go`).
+    geometry_columns,
+    statistics_extended_columns,
+    words_added_to_the_grammar,
+    binary_password_hashes,
+    empty_foreign_key_names,
+}

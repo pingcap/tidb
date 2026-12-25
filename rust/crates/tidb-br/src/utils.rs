@@ -23,6 +23,7 @@ pub mod key;
 pub mod misc;
 pub mod register;
 pub mod retry;
+pub(crate) mod rpc;
 pub mod store_manager;
 pub mod storewatch;
 pub mod worker_pool;
@@ -64,12 +65,16 @@ pub fn is_log_backup_in_use() -> bool {
 pub fn decrypt(content: &[u8], cipher: Option<&tidb_proto::backup::CipherInfo>, iv: &[u8]) -> Result<Vec<u8>, String> {
     use tidb_proto::encryptionpb::EncryptionMethod;
     let Some(cipher) = cipher.filter(|_| !content.is_empty()) else { return Ok(content.to_vec()) };
+    let invalid = |text| crate::errors::annotatef(&crate::errors::ERR_INVALID_ARGUMENT, text).to_string();
     match EncryptionMethod::try_from(cipher.cipher_type) {
         Ok(EncryptionMethod::Plaintext) => Ok(content.to_vec()),
         Ok(EncryptionMethod::Aes128Ctr | EncryptionMethod::Aes192Ctr | EncryptionMethod::Aes256Ctr) => {
-            if iv.len() != 16 { return Err("bad IV length".into()); }
+            if iv.len() != 16 {
+                return Err(invalid(format!("invalid IV length: expected 16, got {}", iv.len())));
+            }
             tidb_encrypt::aes_decrypt_with_ctr(content, &cipher.cipher_key, iv).map_err(|e| e.to_string())
         },
-        _ => Err("cipher type invalid [BR:Common:ErrInvalidArgument]invalid argument".into()),
+        Ok(method) => Err(invalid(format!("cipher type invalid {}", method.as_str_name()))),
+        Err(_) => Err(invalid(format!("cipher type invalid {}", cipher.cipher_type))),
     }
 }

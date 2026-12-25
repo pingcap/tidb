@@ -419,8 +419,7 @@ impl DropIndexStub {
             if_exists: false,
             name: String::new(),
             table: tidb_ast::NamePath::new(),
-            algorithm: None,
-            lock: None,
+            online: tidb_ast::IndexOnlineDdl::default(),
         }
     }
 }
@@ -965,19 +964,21 @@ fn table_optimizer_hint_restore() {
         (
             hint("READ_FROM_STORAGE", HintKind::ReadFromStorage {
                 qb_name: Some("sel".to_string()),
-                groups: vec![("TIFLASH".to_string(), vec![table("t1"), table("t2")])],
+                store: "TIFLASH".to_string(),
+                tables: vec![table("t1"), table("t2")],
             }),
             "READ_FROM_STORAGE(@`sel` TIFLASH[`t1`, `t2`])",
         ),
         (
             hint("READ_FROM_STORAGE", HintKind::ReadFromStorage {
                 qb_name: Some("sel".to_string()),
-                groups: vec![("TIFLASH".to_string(), vec![HintTable {
+                store: "TIFLASH".to_string(),
+                tables: vec![HintTable {
                     db_name: None,
                     name: "t1".to_string(),
                     qb_name: None,
                     partitions: vec!["p0".to_string()],
-                }])],
+                }],
             }),
             "READ_FROM_STORAGE(@`sel` TIFLASH[`t1` PARTITION(`p0`)])",
         ),

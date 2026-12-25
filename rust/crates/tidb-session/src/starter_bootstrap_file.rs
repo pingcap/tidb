@@ -377,15 +377,6 @@ fn cost_field(start_time: Instant) -> tidb_log::Field {
     )
 }
 
-/// Go `strconv.ParseBool`.
-fn parse_bool(value: &str) -> Option<bool> {
-    match value {
-        "1" | "t" | "T" | "TRUE" | "true" | "True" => Some(true),
-        "0" | "f" | "F" | "FALSE" | "false" | "False" => Some(false),
-        _ => None,
-    }
-}
-
 /// Go `parsePrivilegeReset`.
 pub fn parse_privilege_reset(
     keyspace_config: &HashMap<String, String>,
@@ -395,7 +386,7 @@ pub fn parse_privilege_reset(
         let Some(value) = keyspace_config.get(key).filter(|value| !value.is_empty()) else {
             continue;
         };
-        let Some(complete) = parse_bool(value) else {
+        let Ok(complete) = tidb_go_strconv::parse_bool(value) else {
             return Err(format!("invalid starter privilege reset marker {key}={value:?}"));
         };
         if complete {

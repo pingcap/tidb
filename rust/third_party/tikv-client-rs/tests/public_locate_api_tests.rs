@@ -34,7 +34,7 @@ async fn downstream_can_drive_tiflash_routing(
     let _: TiFlashRpcContextUnavailableReason = failure.detail().reason;
     let _ = cache.valid_tiflash_store_ids(region, 0, &[]).await;
     let _ = cache
-        .on_send_fail_for_tiflash(&region.ver_id(), 0, region.region.peers.len(), true, true)
+        .on_send_fail_for_tiflash(&region.ver_id(), 0, region.region.peers.len(), true, Some("send fail"), true)
         .await;
     let _: Arc<CodecPdClient<RetryClient<Cluster>>> = cache.pd_client();
     cache.update_buckets_if_needed(region.ver_id(), 0, 1);

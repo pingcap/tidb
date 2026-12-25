@@ -234,6 +234,13 @@ pub struct IndexArg {
     /// Hidden generated columns.
     #[serde(default, skip_serializing_if = "shared_pointer_slice_is_empty")]
     pub hidden_cols: GoSharedPointerSlice<ColumnInfo>,
+    /// The columns of a FULLTEXT index with their parsers.
+    #[serde(
+        rename = "fulltext_index_part_specifications",
+        default,
+        skip_serializing_if = "shared_pointer_slice_is_empty"
+    )]
+    pub full_text_index_part_specifications: GoSharedPointerSlice<tidb_ast::FullTextIndexPartSpecification>,
     /// Vector/columnar functional expression text.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub func_expr: String,

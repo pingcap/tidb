@@ -116,6 +116,7 @@ fn routes_the_same_way(sql: &str) {
         .map(|column| column.original().to_owned())
         .collect::<Vec<_>>();
     let reloaded = partition_spec_from_metadata(
+        "t",
         stored.partition_type,
         &stored.expr,
         &columns,

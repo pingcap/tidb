@@ -21,6 +21,8 @@ use std::sync::{Arc, Mutex};
 mod shortcuts;
 pub use shortcuts::{ShortcutKind, ShortcutSpec, CLIENT_GO_SHORTCUT_SPECS};
 
+pub use crate::stats::observe_coprocessor_regions;
+
 /// The default namespace used by client-go.
 pub const DEFAULT_NAMESPACE: &str = "tikv";
 /// The default subsystem used by client-go.
@@ -259,6 +261,10 @@ pub const CLIENT_GO_METRIC_SPECS: &[MetricSpec] = &[
     metric_spec!("TiKVTSFutureWaitDuration", MetricKind::Histogram, "ts_future_wait_seconds", "Bucketed histogram of seconds cost for waiting timestamp future.", &[], BucketSpec::Exponential { start: 0.000005, factor: 2.0, count: 30 }, MetricSubsystem::Configured, false),
     metric_spec!("TiKVSafeTSUpdateCounter", MetricKind::CounterVec, "safets_update_counter", "Counter of tikv safe_ts being updated.", &["result", "store"], BucketSpec::None, MetricSubsystem::Configured, true),
     metric_spec!("TiKVMinSafeTSGapSeconds", MetricKind::GaugeVec, "min_safets_gap_seconds", "The minimal (non-zero) SafeTS gap for each store.", &["store"], BucketSpec::None, MetricSubsystem::Configured, true),
+    metric_spec!("TiKVNoisyTenantServerBusyCounter", MetricKind::Counter, "noisy_tenant_server_busy_total", "Counter of ServerIsBusy responses from a store whose health feedback blames the request's own resource group, which are retried on the leader rather than redirected to a follower.", &[], BucketSpec::None, MetricSubsystem::Configured, false),
+    metric_spec!("TiKVNoisyTenantReadTimeoutCounter", MetricKind::Counter, "noisy_tenant_read_timeout_total", "Counter of read requests that hit their configurable timeout against a store that blames the request's own resource group, which back off instead of retrying the same store at once.", &[], BucketSpec::None, MetricSubsystem::Configured, false),
+    metric_spec!("TiKVNoisyTenantStaleRetryBackoffCounter", MetricKind::Counter, "noisy_tenant_stale_retry_backoff_total", "Counter of stale-read retries that backed off before being sent to a store that blames the request's own resource group, whatever the reason for the retry.", &[], BucketSpec::None, MetricSubsystem::Configured, false),
+    metric_spec!("TiKVNoisyTenantLeaderPinnedCounter", MetricKind::Counter, "noisy_tenant_leader_pinned_total", "Counter of replica-selection attempts steered to the leader because the leader's store reported that this request's own resource group was overloading it.", &[], BucketSpec::None, MetricSubsystem::Configured, false),
     metric_spec!("TiKVReplicaSelectorFailureCounter", MetricKind::CounterVec, "replica_selector_failure_counter", "Counter of the reason why the replica selector cannot yield a potential leader.", &["type"], BucketSpec::None, MetricSubsystem::Configured, false),
     metric_spec!("TiKVRequestRetryTimesHistogram", MetricKind::Histogram, "request_retry_times", "Bucketed histogram of how many times a region request retries.", &[], BucketSpec::Explicit(&[1.0, 2.0, 3.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0]), MetricSubsystem::Configured, false),
     metric_spec!("TiKVTxnCommitBackoffSeconds", MetricKind::Histogram, "txn_commit_backoff_seconds", "Bucketed histogram of the total backoff duration in committing a transaction.", &[], BucketSpec::Exponential { start: 0.001, factor: 2.0, count: 22 }, MetricSubsystem::Configured, false),
@@ -1481,7 +1487,7 @@ impl ClientGoMetrics {
     ) -> prometheus::Result<Self> {
         let namespace = namespace.into();
         let subsystem = subsystem.into();
-        let mut collectors = ByName::with_capacity_and_hasher(97, Default::default());
+        let mut collectors = ByName::with_capacity_and_hasher(101, Default::default());
         for spec in CLIENT_GO_METRIC_SPECS {
             if spec.initialized {
                 collectors.insert(
@@ -1593,7 +1599,7 @@ impl ClientGoMetrics {
         self.shortcuts.get(source_name)
     }
 
-    /// Registers all 97 source-registered collectors in source order.
+    /// Registers all 101 source-registered collectors in source order.
     pub fn register_metrics(&self, registry: &Registry) -> prometheus::Result<()> {
         for spec in CLIENT_GO_METRIC_SPECS {
             if let Some(collector) = self.collectors.get(spec.source_name) {
@@ -2165,13 +2171,13 @@ mod tests {
 
     #[test]
     fn source_inventory_is_atomic_unique_and_preserves_nil_globals() {
-        assert_eq!(CLIENT_GO_METRIC_SPECS.len(), 98);
+        assert_eq!(CLIENT_GO_METRIC_SPECS.len(), 102);
         assert_eq!(
             CLIENT_GO_METRIC_SPECS
                 .iter()
                 .filter(|spec| spec.initialized)
                 .count(),
-            97
+            101
         );
         assert_eq!(
             CLIENT_GO_METRIC_SPECS
@@ -2216,7 +2222,7 @@ mod tests {
             .filter(|spec| spec.initialized)
             .map(|spec| (spec.subsystem, spec.metric_name))
             .collect();
-        assert_eq!(registered_names.len(), 97);
+        assert_eq!(registered_names.len(), 101);
 
         assert_eq!(CLIENT_GO_SHORTCUT_SPECS.len(), 151);
         assert_eq!(
@@ -2246,7 +2252,7 @@ mod tests {
         let mut const_labels = HashMap::new();
         const_labels.insert("cluster".to_owned(), "source-test".to_owned());
         let metrics = ClientGoMetrics::new("custom", "client", const_labels).unwrap();
-        assert_eq!(metrics.collectors.len(), 97);
+        assert_eq!(metrics.collectors.len(), 101);
         assert_eq!(metrics.shortcuts.len(), 149);
         assert!(metrics
             .collector("TiKVPessimisticLockKeysDuration")
@@ -2265,7 +2271,7 @@ mod tests {
         let registry = Registry::new();
         metrics.register_metrics(&registry).unwrap();
         let families = registry.gather();
-        assert_eq!(families.len(), 97);
+        assert_eq!(families.len(), 101);
 
         for spec in CLIENT_GO_METRIC_SPECS
             .iter()

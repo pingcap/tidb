@@ -15,9 +15,7 @@
 //! Virtual values belong to the sample schema, but not to stored histograms.
 use super::{AnalyzeError, AnalyzePlan};
 use tidb_datatype::{Datum, FieldType};
-use tidb_ddl_build::generated_column;
-use tidb_table::generated_column::GeneratedColumnSlot;
-use tidb_table::generated_column::GeneratedColumn;
+use tidb_table::generated_column::{self, GeneratedColumn, GeneratedColumnSlot};
 use tidb_exprctx::Columns;
 use tidb_model::TableInfo;
 
@@ -25,6 +23,8 @@ struct SampleColumn {
     name: String,
     field_type: FieldType,
     generated: Option<GeneratedColumn>,
+    table_name: String,
+    info: tidb_model::GoShared<tidb_model::ColumnInfo>,
 }
 
 impl GeneratedColumnSlot for SampleColumn {
@@ -36,6 +36,12 @@ impl GeneratedColumnSlot for SampleColumn {
     }
     fn column_name(&self) -> String {
         self.name.clone()
+    }
+    fn column_default(
+        &self,
+        zone: &tidb_datatype::SessionTimeZone,
+    ) -> Result<Datum, tidb_exprctx::EvalError> {
+        tidb_table::table_from_meta::default_value_from_meta(&self.table_name, &self.info.read(), zone)
     }
 }
 
@@ -70,32 +76,44 @@ impl VirtualSamples {
             .iter()
             .map(|column| column.field_type.clone())
             .collect();
+        let infos = plan
+            .columns()
+            .iter()
+            .map(|column| {
+                table
+                    .cols()
+                    .iter_deref()
+                    .find(|source| source.read().id == column.id)
+                    .ok_or_else(|| {
+                        AnalyzeError::unsupported(format!("ANALYZE column {} is missing", column.id))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let defaults = |offset: usize, zone: &tidb_datatype::SessionTimeZone| {
+            tidb_table::table_from_meta::default_value_from_meta(
+                table.name.original(),
+                &infos[offset].read(),
+                zone,
+            )
+        };
         let mut columns = Vec::with_capacity(names.len());
         let mut has_virtual = false;
-        for column in plan.columns() {
-            let metadata = table
-                .cols()
-                .iter_deref()
-                .find(|source| source.read().id == column.id)
-                .ok_or_else(|| {
-                    AnalyzeError::unsupported(format!("ANALYZE column {} is missing", column.id))
-                })?;
-            let metadata = metadata.read();
+        for (column, info) in plan.columns().iter().zip(&infos) {
+            let metadata = info.read();
             let generated = if metadata.is_virtual_generated() {
                 has_virtual = true;
                 let source =
                     tidb_model::generated_expr::parse_expression(&metadata.generated_expr_string)
                         .map_err(|error| AnalyzeError::unsupported(error.message))?;
                 Some(
-                    generated_column::build_added_generated_column_with_like_default_escape(
-                        &column.name,
+                    generated_column::resolve_generated_expr(
                         &source,
                         false,
                         &names,
                         &types,
                         &context.time_zone(),
                         context.like_default_escape(),
-                        "utf8mb4",
+                        Some(&defaults),
                     )
                     .map_err(|error| {
                         AnalyzeError::unsupported(format!(
@@ -111,6 +129,8 @@ impl VirtualSamples {
                 name: column.name.clone(),
                 field_type: column.field_type.clone(),
                 generated,
+                table_name: table.name.original().to_owned(),
+                info: info.clone(),
             });
         }
         Ok(Self {

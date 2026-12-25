@@ -24,8 +24,6 @@
 
 use tidb_ast::{CastExpr, CastStyle, CastType, Expr};
 use tidb_lexer::kw;
-use tidb_charset::known_charset_name;
-use tidb_lexer::TokenKind;
 
 use crate::{prec, PResult, Parser};
 
@@ -57,18 +55,7 @@ impl<'sql> Parser<'sql> {
         let expr = self.parse_expr(prec::NONE)?;
         if self.is_kw(kw::USING) {
             self.advance();
-            let raw = self.parse_using_charset_name()?;
-            // Go `parseConvertFunc`: a name `charset.GetCharsetInfo` cannot
-            // resolve is `ErrUnknownCharacterSet` (`[parser:1115]`) naming
-            // the token, not a positional syntax error.
-            let charset = known_charset_name(&raw)
-                .ok_or_else(|| {
-                    self.err_coded(
-                        &crate::parser_errors::ERR_UNKNOWN_CHARACTER_SET,
-                        &format!("Unknown character set: '{raw}'"),
-                    )
-                })?
-                .to_string();
+            let charset = self.parse_charset_name()?;
             self.expect_op(")")?;
             return Ok(Expr::ConvertUsing {
                 expr: Box::new(expr),
@@ -77,13 +64,12 @@ impl<'sql> Parser<'sql> {
         }
         self.expect_op(",")?;
         let cast_type = self.parse_cast_type()?;
-        let array = self.parse_array_suffix();
         self.expect_op(")")?;
         Ok(Expr::Cast(CastExpr {
             expr: Box::new(expr),
             cast_type,
             style: CastStyle::Convert,
-            array,
+            array: false,
         }))
     }
 
@@ -111,7 +97,7 @@ impl<'sql> Parser<'sql> {
     /// `JSON_SUM_CRC32(j AS SIGNED)`, with no `ARRAY`, is a genuine
     /// `ParseError` — real TiDB's own `parseJsonSumCrc32Func` rejects a
     /// non-array target type explicitly, `"JSON_SUM_CRC32 requires ARRAY
-    /// type"`), unlike `CAST`/`CONVERT`'s own OPTIONAL suffix.
+    /// type"`), unlike `CAST`'s own OPTIONAL suffix.
     pub(crate) fn parse_json_sum_crc32(&mut self) -> PResult<Expr> {
         self.advance(); // JSON_SUM_CRC32
         self.expect_op("(")?;
@@ -131,7 +117,7 @@ impl<'sql> Parser<'sql> {
     }
 
     /// Parses an optional trailing `ARRAY` suffix after a `CAST`/
-    /// `CONVERT`/`JSON_SUM_CRC32` target type — see
+    /// `JSON_SUM_CRC32` target type — see
     /// [`tidb_ast::CastExpr::array`]'s own doc.
     fn parse_array_suffix(&mut self) -> bool {
         if self.is_kw(kw::ARRAY) {
@@ -155,27 +141,14 @@ impl<'sql> Parser<'sql> {
             Ok(CastType::Unsigned)
         } else if self.is_kw(kw::CHAR) || self.is_kw(kw::CHARACTER) {
             self.advance();
-            let len = self.parse_optional_paren_uint()?;
-            // Go's `Char OptFieldLen OptBinary` production accepts a bare
-            // `BINARY` suffix as the binary charset. It is checked before
-            // the longer CHARACTER SET / CHARSET forms and restores as a
-            // BINARY cast type (`CHAR(3) BINARY` -> `BINARY(3)`).
-            let charset = if self.is_kw(kw::BINARY) {
-                self.advance();
-                Some("BINARY".to_string())
+            let len = self.parse_optional_length()?;
+            // Go `OptBinary`: with `BINARY` the type is binary, whatever
+            // charset is named beside it.
+            let (binary, charset) = self.parse_opt_binary()?;
+            let charset = if binary {
+                Some("BINARY".to_owned())
             } else {
-                let charset = self.parse_optional_charset_clause()?;
-                // Go's Char rule resolves the charset's default collation at
-                // parse time (`charset.GetDefaultCollation`, parser.y:9971):
-                // an unknown name refuses the statement.
-                if let Some(name) = &charset {
-                    if known_charset_name(name).is_none() {
-                        return Err(
-                            self.err_here(&format!("Get collation error for charset: {name}"))
-                        );
-                    }
-                }
-                charset
+                charset.map(|name| name.to_ascii_uppercase())
             };
             // `len` and `charset` are independent — both may be given
             // together (see `tidb_ast::CastType::Char`'s own doc for why
@@ -185,21 +158,24 @@ impl<'sql> Parser<'sql> {
             Ok(CastType::Char { len, charset })
         } else if self.is_kw(kw::BINARY) {
             self.advance();
-            let len = self.parse_optional_paren_uint()?;
+            let len = self.parse_optional_length()?;
             Ok(CastType::Binary { len })
-        } else if self.is_kw(kw::DECIMAL) {
+        } else if self.is_kw(kw::DECIMAL) || self.is_kw(kw::DEC) {
             self.advance();
             if self.is_op("(") {
                 self.advance();
-                let flen = self.parse_uint_arg()?;
+                let flen = self.parse_type_length()?;
                 let scale = if self.is_op(",") {
                     self.advance();
-                    self.parse_uint_arg()?
+                    self.parse_type_length()?
                 } else {
-                    0
+                    None
                 };
                 self.expect_op(")")?;
-                Ok(CastType::Decimal { flen, scale })
+                Ok(CastType::Decimal {
+                    flen: flen.unwrap_or(10),
+                    scale: scale.unwrap_or(0),
+                })
             } else {
                 // A bare `DECIMAL` with NO parens is a real (10, 0)
                 // default, NOT "unspecified" — see `CastType::Decimal`'s
@@ -211,11 +187,11 @@ impl<'sql> Parser<'sql> {
             Ok(CastType::Date)
         } else if self.is_kw(kw::DATETIME) {
             self.advance();
-            let fsp = self.parse_optional_paren_uint()?;
+            let fsp = self.parse_optional_length()?;
             Ok(CastType::DateTime { fsp })
         } else if self.is_kw(kw::TIME) {
             self.advance();
-            let fsp = self.parse_optional_paren_uint()?;
+            let fsp = self.parse_optional_length()?;
             Ok(CastType::Time { fsp })
         } else if self.is_kw(kw::YEAR) {
             self.advance();
@@ -237,20 +213,20 @@ impl<'sql> Parser<'sql> {
             self.parse_float_cast_type()
         } else if self.is_kw(kw::VECTOR) {
             self.advance();
-            if self.is_op("<") {
-                self.advance();
-                if self.is_kw(kw::FLOAT) || self.is_kw(kw::FLOAT4) {
-                    self.advance();
-                } else {
-                    return Err(self.err_here("only VECTOR<FLOAT> is supported"));
-                }
-                self.expect_op(">")?;
+            let double = self.parse_vector_element_type()?;
+            let dimensions = self.parse_optional_length()?;
+            if double {
+                return Err(self.err_action("Only VECTOR is supported for now"));
             }
-            let dimensions = self.parse_optional_paren_uint()?;
             Ok(CastType::Vector { dimensions })
         } else if self.is_kw(kw::JSON) {
             self.advance();
             Ok(CastType::Json)
+        } else if let Some(name) = crate::ddl::geometry_type_name(self.peek().keyword)
+            .filter(|&name| name != "GEOMETRY")
+        {
+            self.advance();
+            Ok(CastType::Geometry(name))
         } else {
             Err(self.err_here("expected a CAST/CONVERT target type"))
         }
@@ -269,10 +245,10 @@ impl<'sql> Parser<'sql> {
             return Ok(CastType::Float);
         }
         self.advance();
-        let m = self.parse_uint_arg()?;
+        let m = self.parse_type_length()?.unwrap_or(0);
         if self.is_op(",") {
             self.advance();
-            self.parse_uint_arg()?;
+            self.parse_type_length()?;
         }
         self.expect_op(")")?;
         if m > 53 {
@@ -291,42 +267,34 @@ impl<'sql> Parser<'sql> {
         })
     }
 
-    /// Consumes an optional `(n)`, `n` a plain non-negative integer.
-    fn parse_optional_paren_uint(&mut self) -> PResult<Option<u32>> {
-        if self.is_op("(") {
-            self.advance();
-            let n = self.parse_uint_arg()?;
-            self.expect_op(")")?;
-            Ok(Some(n))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// Consumes an optional `CHARACTER SET name` / `CHARSET name` clause.
-    fn parse_optional_charset_clause(&mut self) -> PResult<Option<String>> {
-        if self.is_kw(kw::CHARACTER) {
-            self.advance();
-            self.expect_kw(kw::SET)?;
-        } else if self.is_kw(kw::CHARSET) {
-            self.advance();
-        } else {
+    /// Go `OptFieldLen`.
+    fn parse_optional_length(&mut self) -> PResult<Option<i64>> {
+        if !self.is_op("(") {
             return Ok(None);
         }
-        Ok(Some(self.parse_charset_name()?.to_ascii_uppercase()))
+        self.advance();
+        let length = self.parse_type_length()?;
+        self.expect_op(")")?;
+        Ok(length)
     }
 
-    /// Parses one non-negative integer inside a type's `(...)` argument
-    /// list.
-    fn parse_uint_arg(&mut self) -> PResult<u32> {
-        if self.peek().kind == TokenKind::IntLit {
-            self.bump()
-                .text
-                .parse()
-                .map_err(|_| self.err_here("invalid integer type argument"))
-        } else {
-            Err(self.err_here("expected integer type argument"))
+    /// Go `OptBinary`: `[BINARY [CharsetKw CharsetName]]` or `CharsetKw
+    /// CharsetName [BINARY]`.
+    pub(crate) fn parse_opt_binary(&mut self) -> PResult<(bool, Option<String>)> {
+        let mut binary = self.is_kw(kw::BINARY);
+        if binary {
+            self.advance();
         }
+        if !self.starts_charset_kw() {
+            return Ok((binary, None));
+        }
+        self.parse_charset_kw()?;
+        let charset = self.parse_charset_name()?;
+        if !binary && self.is_kw(kw::BINARY) {
+            self.advance();
+            binary = true;
+        }
+        Ok((binary, Some(charset)))
     }
 
     /// Consumes an optional `INT`/`INTEGER` suffix on `SIGNED`/`UNSIGNED` —

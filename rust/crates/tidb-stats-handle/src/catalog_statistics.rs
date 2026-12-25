@@ -100,15 +100,15 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
         };
         for requested in needed.async_load_items() {
             let item = requested.table_item_id;
-            let valid_metadata = if item.is_index {
-                self.kv_table_by_id(item.table_id)
-                    .is_some_and(|table| table.indexes().iter().any(|index| index.read().id == item.id))
-            } else {
-                item.id > 0
-                    && self.kv_table_by_id(item.table_id).is_some_and(|table| {
-                        table.columns().iter().any(|column| column.read().id == item.id)
-                    })
-            };
+            // Go `TableInfoGetter.TableInfoByID`: a partition's statistics have
+            // its table's columns and indexes.
+            let valid_metadata = self.table_by_id(item.table_id).is_some_and(|(_, table)| {
+                if item.is_index {
+                    table.indexes().iter().any(|index| index.read().id == item.id)
+                } else {
+                    item.id > 0 && table.columns().iter().any(|column| column.read().id == item.id)
+                }
+            });
             let load_needed = handle
                 .table_statistics(item.table_id, || self.statistics_schema(item.table_id))
                 .is_some_and(|statistics| {
@@ -172,10 +172,6 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
                 // handle, not `GetStatsTable`'s planner copy: an analyzed
                 // table whose count is zero still asks for a load.
                 let mut has_full = false;
-                statistics.hist_coll.for_each_column(|_, column| {
-                    has_full = column.is_full_load();
-                    has_full
-                });
                 statistics.hist_coll.for_each_index(|_, index| {
                     has_full |= index.is_full_load()
                         && !index.info.as_ref().is_some_and(|info| info.read().mv_index);
@@ -194,6 +190,10 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
                         .is_none_or(|generated| generated.stored)
                         && has_analyzed(&statistics, column.read().id, false)
                 }) {
+                    // Go looks at the first eligible column alone.
+                    if statistics.hist_coll.get_column(column.read().id).is_some_and(|stats| stats.is_full_load()) {
+                        continue;
+                    }
                     columns.insert(
                         tidb_model::TableItemID {
                             table_id: *table_id,

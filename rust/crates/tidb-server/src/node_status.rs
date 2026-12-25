@@ -746,21 +746,21 @@ mod tests {
             [
                 [
                     "select * from `bh1` . `t` where `b` = ?",
-                    "SELECT /*+ use_index(@`sel_1` `bh1`.`t`) no_order_index(@`sel_1` `bh1`.`t` `primary`)*/ * FROM `bh1`.`t` WHERE `b` = 2",
+                    "SELECT /*+ use_index(@`sel_1` `bh1`.`t` ) no_order_index(@`sel_1` `bh1`.`t` `primary`)*/ * FROM `bh1`.`t` WHERE `b` = 2",
                     "bh1", "enabled", "utf8mb4", "utf8mb4_general_ci", "history",
                     "859898f263e060dc0f7e3f98d6b1b676127b047c0e4bc332524fa75bdf1bb7aa",
                     "ddbd56d504e06fd3d48488e68ac58e7d084ddfd86eac943d609b4b70a9c6e575",
                 ],
                 [
                     "select * from `bh1` . `t` where `c` > ?",
-                    "SELECT /*+ use_index(@`sel_1` `bh1`.`t`) no_order_index(@`sel_1` `bh1`.`t` `primary`)*/ * FROM `bh1`.`t` WHERE `c` > 5",
+                    "SELECT /*+ use_index(@`sel_1` `bh1`.`t` ) no_order_index(@`sel_1` `bh1`.`t` `primary`)*/ * FROM `bh1`.`t` WHERE `c` > 5",
                     "bh1", "enabled", "utf8mb4", "utf8mb4_general_ci", "history",
                     "b6d21e1ea8c2ce350cdee0dce9d442878d9437ea491a5a3179894d1b39cfb5c6",
                     "37da0e4188d56394b943d77850b13c70ea2c8b962a72de5ce6700ff3a5d34d9f",
                 ],
                 [
                     "select `t` . `a` from `bh1` . `t` join `bh1` . `u` on `t` . `a` = `u` . `a` where `t` . `b` > ?",
-                    "SELECT /*+ merge_join(`bh1`.`u`) use_index(@`sel_1` `bh1`.`u` `ia`) order_index(@`sel_1` `bh1`.`u` `ia`) use_index(@`sel_1` `bh1`.`t`) order_index(@`sel_1` `bh1`.`t` `primary`)*/ `t`.`a` FROM `bh1`.`t` JOIN `bh1`.`u` ON `t`.`a` = `u`.`a` WHERE `t`.`b` > 0",
+                    "SELECT /*+ merge_join(`bh1`.`u`) use_index(@`sel_1` `bh1`.`u` `ia`) order_index(@`sel_1` `bh1`.`u` `ia`) use_index(@`sel_1` `bh1`.`t` ) order_index(@`sel_1` `bh1`.`t` `primary`)*/ `t`.`a` FROM `bh1`.`t` JOIN `bh1`.`u` ON `t`.`a` = `u`.`a` WHERE `t`.`b` > 0",
                     "bh1", "enabled", "utf8mb4", "utf8mb4_general_ci", "history",
                     "28597854f0874fca45c632da580407490e8ba7ed63f267ab6449e5e2f06c5346",
                     "900f2884f174fbe7eef63c4e3e582e61db570e297feffbf7ec39994b8e6cc639",

@@ -335,6 +335,7 @@ fn fresh_access_path(src: &AccessPath) -> AccessPath {
         forced: src.forced,
         force_keep_order: src.force_keep_order,
         force_no_keep_order: src.force_no_keep_order,
+        force_skip_scan: src.force_skip_scan,
         is_uk_shard_index_path: src.is_uk_shard_index_path,
         index_lookup_push_down_by: src.index_lookup_push_down_by,
         noncacheable_reason: src.noncacheable_reason.clone(),

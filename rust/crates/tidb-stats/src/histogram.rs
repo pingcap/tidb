@@ -1072,6 +1072,7 @@ impl Histogram {
         let in_valid_bucket = less_count_a != less_count_b;
         if let Some(skew_ratio) = skew {
             if in_valid_bucket && bkt_index_a == bkt_index_b {
+                tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_RISK_RANGE_SKEW_RATIO);
                 let bucket = &self.buckets[bkt_index_a];
                 let mut skew_estimate = self.bucket_count(bkt_index_a);
                 if less_count_b <= (bucket.count - bucket.repeat) as f64 {
@@ -1213,6 +1214,7 @@ impl Histogram {
         let mut max_added_rows = added_rows;
 
         let mut est_rows = one_value;
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_RISK_RANGE_SKEW_RATIO);
         if total_percent > 0.0 {
             // 50% of the changed rows are assumed to land outside the analyzed
             // range unless the session overrides that share.

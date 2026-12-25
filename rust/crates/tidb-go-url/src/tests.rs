@@ -312,3 +312,19 @@ fn unescape_checks_triplets_across_blocks_in_source_order() {
         }
     }
 }
+
+/// Go 1.27.3 `resolveReferenceTests` as `TestResolveReference` runs them:
+/// base, reference, result. An opaque reference replaces any base.
+#[test]
+fn resolve_reference_matches_go() {
+    let opaque = URL { scheme: b"scheme".to_vec(), opaque: b"opaque".to_vec(), ..URL::default() };
+    for line in include_str!("../testdata/resolve_reference_go.txt").lines() {
+        let [base, reference, resolved] = line.split('\t').collect::<Vec<_>>()[..] else {
+            panic!("three columns: {line}");
+        };
+        let base = parse(base).unwrap();
+        let url = base.resolve_reference(&parse(reference).unwrap());
+        assert_eq!(url.string(), resolved, "{line}");
+        assert_eq!(base.resolve_reference(&opaque), opaque, "{line}");
+    }
+}

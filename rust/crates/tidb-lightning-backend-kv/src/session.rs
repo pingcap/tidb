@@ -121,7 +121,7 @@ pub struct Session {
 /// `tidb_enable_row_level_checksum` (`NewSessionVars`) and needs row format
 /// v2 (`IsRowLevelChecksumEnabled`).
 fn session_vars(options: &SessionOptions) -> ImportSessionVars {
-    let mut zone = session_zone(tidb_timeutil::system_location());
+    let mut zone = SessionTimeZone::from(tidb_timeutil::system_location());
     // `NewSessionVars` leaves `RowEncoder.Enable` off.
     let mut row_format_v2 = false;
     let mut div_precision_increment = 4;
@@ -132,7 +132,7 @@ fn session_vars(options: &SessionOptions) -> ImportSessionVars {
         match name.as_str() {
             "time_zone" => {
                 if let Ok(parsed) = tidb_timeutil::parse_time_zone(value) {
-                    zone = session_zone(parsed);
+                    zone = parsed.into();
                 }
             }
             // TypeUnsigned 1..=2, clamped.
@@ -178,17 +178,6 @@ fn session_vars(options: &SessionOptions) -> ImportSessionVars {
         default_week_format,
         block_encryption_mode,
         max_allowed_packet,
-    }
-}
-
-/// Go's `*time.Location` as the zone the table layer reads.
-fn session_zone(zone: tidb_timeutil::TimeZone) -> SessionTimeZone {
-    match zone {
-        tidb_timeutil::TimeZone::Local => SessionTimeZone::Local,
-        tidb_timeutil::TimeZone::Named(zone) => SessionTimeZone::Named(zone),
-        tidb_timeutil::TimeZone::Fixed { name, offset_secs } => {
-            SessionTimeZone::Fixed { name: name.into(), offset_secs }
-        }
     }
 }
 

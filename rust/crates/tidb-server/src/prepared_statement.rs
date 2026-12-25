@@ -609,22 +609,13 @@ pub fn decode_prepared_statement_send_long_data(
     })
 }
 
-/// Decodes the four-byte `COM_STMT_CLOSE` payload.
+/// Decodes the statement ID that `COM_STMT_CLOSE` and `COM_STMT_RESET` start
+/// with; Go reads the first four bytes and no more.
 ///
 /// A successful decode intentionally returns no response payload: MySQL close
 /// is silent, and the server registry alone owns idempotent handle removal.
 pub fn decode_prepared_statement_close(payload: &[u8]) -> Result<u32, PreparedStatementError> {
-    let mut cursor = PacketCursor::new(payload);
-    let statement_id = cursor.read_u32("statement ID")?;
-    if statement_id == 0 {
-        return Err(PreparedStatementError::ZeroStatementId);
-    }
-    if cursor.remaining() != 0 {
-        return Err(PreparedStatementError::TrailingBytes {
-            bytes: cursor.remaining(),
-        });
-    }
-    Ok(statement_id)
+    PacketCursor::new(payload).read_u32("statement ID")
 }
 
 /// Encodes a `COM_STMT_PREPARE` success response and its metadata packets.
@@ -1683,10 +1674,6 @@ impl<'a> PacketCursor<'a> {
         let (head, tail) = self.remaining.split_at(length);
         self.remaining = tail;
         Ok(head)
-    }
-
-    const fn remaining(&self) -> usize {
-        self.remaining.len()
     }
 
     const fn remaining_bytes(&self) -> &'a [u8] {

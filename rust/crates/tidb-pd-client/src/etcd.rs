@@ -1932,10 +1932,21 @@ async fn wait_until_cancelled(is_cancelled: &Cancelled) {
     }
 }
 
-/// Runs one watch stream to its end. `next_revision` follows clientv3's
-/// `serveSubstream`: a created response pins a current-revision watch to the
-/// store revision, and every response the consumer took moves it past its
-/// last event, or past its header revision when it has no events.
+/// Where a watch resumes after `response` if its stream breaks, as clientv3's
+/// `serveSubstream`. A watcher that is behind gets its events in batches whose
+/// header already carries the store's current revision: only the last event
+/// tells how far this one has read.
+fn resume_revision(next_revision: i64, response: &tidb_proto::etcdserverpb::WatchResponse) -> i64 {
+    let header_revision = response.header.as_ref().map_or(0, |header| header.revision);
+    match response.events.last() {
+        Some(last) => last.kv.as_ref().map_or(0, |kv| kv.mod_revision) + 1,
+        None if response.created && next_revision != 0 => next_revision,
+        None if response.created => header_revision,
+        None => header_revision + 1,
+    }
+}
+
+/// Runs one watch stream to its end.
 #[allow(clippy::too_many_arguments)]
 async fn watch_one_stream(
     connections: &EtcdConnections,
@@ -1994,42 +2005,24 @@ async fn watch_one_stream(
             return WatchEnd::Disconnected;
         };
         let header_revision = response.header.as_ref().map_or(0, |header| header.revision);
-        if response.created {
-            if *next_revision == 0 {
-                *next_revision = header_revision;
-            }
+        let created = response.created;
+        let resume_revision = resume_revision(*next_revision, &response);
+        if created {
+            *next_revision = resume_revision;
             continue;
         }
-        // clientv3 `serveSubstream`: a response's header revision is the
-        // store's progress, so an empty response (a progress notification)
-        // moves the watch past it; a response with events moves it past its
-        // last event only, since a response replayed from history carries a
-        // header revision past events not sent yet. (Fragments are merged
-        // before this in clientv3 and are not requested here; a compaction
-        // cancels the watch, which then ends.)
-        let mut resume_revision = *next_revision;
-        if header_revision != 0 {
-            resume_revision = header_revision + 1;
-        }
-        let mut last_event_revision = None;
-        let raw_events = response.events;
-        let mut events = Vec::with_capacity(raw_events.len());
-        for event in raw_events {
+        let mut events = Vec::with_capacity(response.events.len());
+        for event in response.events {
             let deleted = event.r#type == EventType::Delete as i32;
-            let (key, value, mod_revision) = event.kv.map_or_else(
-                || (Vec::new(), Vec::new(), 0),
-                |kv| (kv.key, kv.value, kv.mod_revision),
-            );
-            last_event_revision = Some(mod_revision);
+            let (key, value, mod_revision) = event
+                .kv
+                .map_or_else(|| (Vec::new(), Vec::new(), 0), |kv| (kv.key, kv.value, kv.mod_revision));
             events.push(EtcdWatchEvent {
                 key,
                 deleted,
                 value,
                 mod_revision,
             });
-        }
-        if let Some(last) = last_event_revision {
-            resume_revision = last + 1;
         }
         let delivered = events.len() as u64;
         let canceled = response.canceled;
@@ -2064,6 +2057,28 @@ mod tests {
         static IO: std::sync::OnceLock<IoRuntime> = std::sync::OnceLock::new();
         IO.get_or_init(|| IoRuntime::new(2, "etcd-test-io").unwrap())
             .clone()
+    }
+
+    /// clientv3 `serveSubstream`: a watcher that catches up in batches, each
+    /// stamped with the store's revision, resumes after its last event.
+    #[test]
+    fn a_watch_resumes_after_its_last_event() {
+        let response = |created, revision, events: &[i64]| tidb_proto::etcdserverpb::WatchResponse {
+            header: Some(tidb_proto::etcdserverpb::ResponseHeader { revision, ..Default::default() }),
+            created,
+            events: events
+                .iter()
+                .map(|&mod_revision| tidb_proto::mvccpb::Event {
+                    kv: Some(KeyValue { mod_revision, ..Default::default() }),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(resume_revision(0, &response(true, 90, &[])), 90);
+        assert_eq!(resume_revision(5, &response(true, 90, &[])), 5);
+        assert_eq!(resume_revision(5, &response(false, 90, &[5, 17])), 18);
+        assert_eq!(resume_revision(18, &response(false, 90, &[])), 91);
     }
 
     #[test]

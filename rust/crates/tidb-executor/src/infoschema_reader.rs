@@ -27,7 +27,7 @@
 //! provider gaps are tracked in the structural parity register.
 
 use tidb_datatype::{
-    Datum, FieldType, FieldTypeCode, STRICT_INTEGER_DISPLAY_WIDTH, UNSPECIFIED_LENGTH,
+    Datum, FieldType, FieldTypeCode, strict_integer_display_width, UNSPECIFIED_LENGTH,
 };
 use tidb_privilege::PrivilegeTypeExt;
 use crate::{SessionExtendedInfoSchema, TableCommon, TableEntry};
@@ -2027,7 +2027,7 @@ fn column_row(
         datetime_precision,
         charset_name,
         collation_name,
-        text(&field_type.info_schema_str(STRICT_INTEGER_DISPLAY_WIDTH)),
+        text(&field_type.info_schema_str(strict_integer_display_width())),
         text(&crate::show::columns::column_key_flag(table, offset)),
         text(&crate::show::columns::column_extra(
             field_type,
@@ -2187,7 +2187,7 @@ fn view_column_row(
         // column, which carries no charset or collation.
         Datum::Null,
         Datum::Null,
-        text(&field_type.info_schema_str(STRICT_INTEGER_DISPLAY_WIDTH)),
+        text(&field_type.info_schema_str(strict_integer_display_width())),
         text(""),
         text(""),
         text(privileges),
@@ -2590,7 +2590,7 @@ fn go_sprint_json(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::Null => "<nil>".to_owned(),
         serde_json::Value::Bool(value) => value.to_string(),
-        serde_json::Value::Number(number) => tidb_goruntime::go_strconv::format_float(
+        serde_json::Value::Number(number) => tidb_go_strconv::format_float(
             number.as_f64().unwrap_or_default(),
             b'g',
             -1,

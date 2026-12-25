@@ -22,7 +22,6 @@
 //! password check and does not claim an authenticated session.
 
 use std::cmp::Ordering;
-use std::net::IpAddr;
 
 /// Go's default authentication plugin used by the SkipWithGrant path.
 pub const DEFAULT_AUTH_PLUGIN: &str = "mysql_native_password";
@@ -267,8 +266,8 @@ impl IdentityLookupPolicy {
 ///
 /// Rows are sorted with the same source ordering before matching: exact and
 /// longer host patterns precede suffix wildcards, and `%` is the least
-/// specific catch-all. DNS reverse lookup is deliberately injected as
-/// `reverse_hosts`; this leaf never performs network I/O.
+/// specific catch-all. The reverse lookup is the caller's; this leaf never
+/// performs network I/O.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IdentityCatalog {
     records: Vec<MatchedIdentity>,
@@ -291,21 +290,24 @@ impl IdentityCatalog {
 
     /// Resolves a requested user/host to its canonical row.
     ///
-    /// `reverse_hosts` must be the already-resolved names for the remote host
-    /// when the caller permits name resolution. Passing an empty slice is the
-    /// source-shaped no-fallback case; no DNS lookup is attempted here.
+    /// `lookup_addr` (Go `net.LookupAddr`) names the remote host. As in Go
+    /// `matchIdentity` it is asked only when the host itself matches no row of
+    /// a user that has some, and the request allows name resolution.
     #[must_use]
     pub fn resolve(
         &self,
         request: &IdentityLookupRequest,
-        reverse_hosts: &[&str],
+        lookup_addr: impl FnOnce(&str) -> Vec<String>,
     ) -> IdentityLookupResult {
         if let Some(identity) = self.find(request.username(), request.remote_host()) {
             return IdentityLookupResult::Matched(identity.clone());
         }
-        if !request.skip_name_resolve() && request.remote_host() != "localhost" {
-            for reverse_host in reverse_hosts {
-                if let Some(identity) = self.find(request.username(), reverse_host) {
+        if !request.skip_name_resolve()
+            && request.remote_host() != "localhost"
+            && self.records.iter().any(|identity| identity.username == request.username())
+        {
+            for name in lookup_addr(request.remote_host()) {
+                if let Some(identity) = self.find(request.username(), &name) {
                     return IdentityLookupResult::Matched(identity.clone());
                 }
             }
@@ -323,7 +325,7 @@ impl IdentityCatalog {
         &self,
         policy: IdentityLookupPolicy,
         request: &IdentityLookupRequest,
-        reverse_hosts: &[&str],
+        lookup_addr: impl FnOnce(&str) -> Vec<String>,
     ) -> IdentityLookupResult {
         if policy.skip_with_grant() {
             return IdentityLookupResult::Bypassed(MatchedIdentity::new(
@@ -331,7 +333,7 @@ impl IdentityCatalog {
                 request.remote_host(),
             ));
         }
-        self.resolve(request, reverse_hosts)
+        self.resolve(request, lookup_addr)
     }
 
     /// Performs Go `ConnectionVerification`'s exact user/host row check.
@@ -348,7 +350,7 @@ impl IdentityCatalog {
     fn find(&self, username: &str, host: &str) -> Option<&MatchedIdentity> {
         self.records
             .iter()
-            .find(|identity| identity.username == username && host_matches(&identity.host, host))
+            .find(|identity| identity.username == username && tidb_privilege::host_matches(&identity.host, host))
     }
 }
 
@@ -386,88 +388,3 @@ fn compare_host(left: &str, right: &str) -> Ordering {
     left.cmp(right)
 }
 
-fn host_matches(pattern: &str, host: &str) -> bool {
-    if let Some((network, mask)) = parse_ipv4_network(pattern) {
-        if let Ok(IpAddr::V4(address)) = host.parse::<IpAddr>() {
-            return network
-                .octets()
-                .iter()
-                .zip(mask.octets())
-                .zip(address.octets())
-                .all(|((network, mask), address)| network & mask == address & mask);
-        }
-    }
-    if pattern == "localhost"
-        && host
-            .parse::<IpAddr>()
-            .map(|address| address.is_loopback())
-            .unwrap_or(false)
-    {
-        return true;
-    }
-    wildcard_match(host.as_bytes(), pattern.as_bytes())
-}
-
-fn parse_ipv4_network(pattern: &str) -> Option<(std::net::Ipv4Addr, std::net::Ipv4Addr)> {
-    let (network, mask) = pattern.split_once('/')?;
-    let network = network.parse().ok()?;
-    let mask = mask.parse().ok()?;
-    let network_bits = u32::from(network);
-    let mask_bits = u32::from(mask);
-    (network_bits & mask_bits == network_bits).then_some((network, mask))
-}
-
-fn wildcard_match(value: &[u8], pattern: &[u8]) -> bool {
-    let mut value_index = 0;
-    let mut pattern_index = 0;
-    let mut wildcard_pattern = None;
-    let mut wildcard_value = 0;
-
-    while value_index < value.len() {
-        if pattern_index < pattern.len() {
-            match pattern[pattern_index] {
-                b'\\' if pattern_index + 1 < pattern.len() => {
-                    if value[value_index] == pattern[pattern_index + 1] {
-                        value_index += 1;
-                        pattern_index += 2;
-                        continue;
-                    }
-                }
-                b'\\' if value[value_index] == b'\\' => {
-                    value_index += 1;
-                    pattern_index += 1;
-                    continue;
-                }
-                b'%' => {
-                    wildcard_pattern = Some(pattern_index);
-                    wildcard_value = value_index;
-                    pattern_index += 1;
-                    continue;
-                }
-                b'_' => {
-                    value_index += 1;
-                    pattern_index += 1;
-                    continue;
-                }
-                literal if literal == value[value_index] => {
-                    value_index += 1;
-                    pattern_index += 1;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        if let Some(wildcard_pattern) = wildcard_pattern {
-            pattern_index = wildcard_pattern + 1;
-            wildcard_value += 1;
-            value_index = wildcard_value;
-            continue;
-        }
-        return false;
-    }
-
-    while pattern_index < pattern.len() && pattern[pattern_index] == b'%' {
-        pattern_index += 1;
-    }
-    pattern_index == pattern.len()
-}

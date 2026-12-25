@@ -414,13 +414,14 @@ impl<'a> MppExecBuilder<'a> {
     /// Go `buildMPPSel`.
     fn build_mpp_sel(&mut self, sel: &tipb::Selection) -> Result<SelExec<'a>, String> {
         let ch_exec = self.build_mpp_executor(body(sel.child.as_deref(), "selection child")?)?;
-        let ctx = self.child_ctx(ch_exec.as_ref());
+        let field_types = ch_exec.get_field_types().to_vec();
         let conditions = sel
             .conditions
             .iter()
-            .map(|pb_expr| convert_expr_with_context(pb_expr, &ctx))
+            .map(|pb_expr| {
+                tidb_expr::distsql_builtin::pb_to_expr_in(pb_expr, &field_types, &self.sctx.zone)
+            })
             .collect::<Result<Vec<_>, _>>()?;
-        let field_types = ch_exec.get_field_types().to_vec();
         Ok(SelExec {
             base: self.base(vec![ch_exec], field_types),
             conditions,
@@ -468,7 +469,7 @@ impl<'a> MppExecBuilder<'a> {
                     return Err("Hash key must be column type".to_owned());
                 }
                 let (_, offset) = tidb_codec::decode_int(partition_key.val.as_deref().unwrap_or_default())
-                    .map_err(|err| format!("{err:?}"))?;
+                    .map_err(|err| err.to_string())?;
                 let offset = usize::try_from(offset).map_err(|_| "Hash key must be column type".to_owned())?;
                 hash_key_offsets.push(offset);
                 hash_key_types.push(field_types[offset].clone());
@@ -531,7 +532,7 @@ impl<'a> MppExecBuilder<'a> {
             if key.tp() != tipb::ExprType::ColumnRef {
                 return Err("a join key must be a column".to_owned());
             }
-            let (_, index) = tidb_codec::decode_int(key.val.as_deref().unwrap_or_default()).map_err(|err| format!("{err:?}"))?;
+            let (_, index) = tidb_codec::decode_int(key.val.as_deref().unwrap_or_default()).map_err(|err| err.to_string())?;
             usize::try_from(index).map_err(|_| "a join key must be a column".to_owned())
         };
         let left_key = column_index(pb.left_join_keys.first())?;

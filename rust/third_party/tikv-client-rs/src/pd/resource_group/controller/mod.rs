@@ -33,20 +33,9 @@
 //! - **`OnRequestWait` / `OnResponseWait` error results** carry no wait
 //!   duration: Go returns the time already waited next to the error, which
 //!   every client-go caller discards.
-//! - **client-rust interceptor settlement**: the synchronous
-//!   `ResourceGroupController::on_response_wait` hook is Go's non-waiting
-//!   `OnResponse` (client-go uses it for txn-file commits). Go's waiting
-//!   `OnResponseWait` is `ResourceGroupsController::on_response_wait` and the
-//!   interceptor's `on_response_wait_async`; client-rust's dispatch path
-//!   holds a non-`Send` response across settlement and so still settles
-//!   synchronously, letting a large response of a throttled group go into
-//!   debt instead of waiting.
-//! - **client-rust interceptor background check**: the synchronous
-//!   `ResourceGroupController::is_background_request` hook answers from the
-//!   local group cache; on a miss it starts the fetch Go performs inline and
-//!   answers `false` until the group (or the default group it falls back to)
-//!   is cached. `ResourceGroupsController::is_background_request` is Go's
-//!   fetching version.
+//! - **client-rust interceptor hooks** come in pairs: a `try_..._sync` one
+//!   that answers at once, for the requests that wait for nothing, and Go's,
+//!   which the dispatch calls when the first has no answer.
 //! - **Negative durations** in the controller configuration are rejected:
 //!   Go's `time.Duration` is signed, `std::time::Duration` is not.
 //! - **`getSysProcessCPUTime`** reads `getrusage(RUSAGE_SELF)` instead of
@@ -70,6 +59,7 @@ mod group_controller;
 mod limiter;
 pub mod metrics;
 mod model;
+mod ru_timeline;
 mod testutil;
 mod util;
 
@@ -87,6 +77,7 @@ pub use self::global_controller::{
     ResourceControlCreateOption, ResourceGroupKVInterceptor, ResourceGroupProvider,
     ResourceGroupRuntimeState, ResourceGroupsController, FROM_LOW_RU, FROM_PERIOD_REPORT,
 };
+pub(crate) use self::limiter::is_throttled_error;
 pub use self::limiter::{
     every, new_limiter, new_limiter_with_cfg, wait_reservations, FillRate, Limiter, LimiterOption,
     NotifyMsg, Reservation, TokenBucketReconfigureArgs, INF, INF_DURATION,
@@ -108,6 +99,8 @@ mod group_controller_tests;
 mod limiter_tests;
 #[cfg(test)]
 mod model_tests;
+#[cfg(test)]
+mod ru_timeline_tests;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]

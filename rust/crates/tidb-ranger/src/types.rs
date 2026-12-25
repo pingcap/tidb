@@ -805,7 +805,7 @@ fn append_datum(output: &mut String, datum: &Datum) {
         // Go's default arm is fmt.Sprintf("%v", d.GetValue()). A float32
         // datum keeps 32-bit shortest form even though Rust stores it as f64.
         Datum::Real(v) => output.push_str(&go_g_float(*v)),
-        Datum::Float32(v) => output.push_str(&tidb_goruntime::go_strconv::format_float(
+        Datum::Float32(v) => output.push_str(&tidb_go_strconv::format_float(
             f64::from(*v as f32),
             b'g',
             -1,
@@ -949,7 +949,7 @@ fn datum_equals(a: &Datum, b: &Datum) -> bool {
 
 /// Go `strconv.FormatFloat(v, 'g', -1, 64)`, `fmt`'s `%v` for a float64.
 pub(super) fn go_g_float(value: f64) -> String {
-    tidb_goruntime::go_strconv::format_float(value, b'g', -1, 64)
+    tidb_go_strconv::format_float(value, b'g', -1, 64)
 }
 
 /// Go `kv.Key.PrefixNext`: the next prefix key. Each byte from the end is

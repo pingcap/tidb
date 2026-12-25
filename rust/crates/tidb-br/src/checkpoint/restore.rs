@@ -80,10 +80,10 @@ pub fn value_marshaler_for_restore(
         .map(|v| {
             let mut fields = Vec::new();
             if !v.range_key.is_empty() {
-                fields.push(format!("\"range-key\":{}", gojson::string(&v.range_key)));
+                fields.push(format!("\"range-key\":{}", tidb_goruntime::go_json_literal(&v.range_key)));
             }
             if !v.name.is_empty() {
-                fields.push(format!("\"name\":{}", gojson::string(&v.name)));
+                fields.push(format!("\"name\":{}", tidb_goruntime::go_json_literal(&v.name)));
             }
             format!("{{{}}}", fields.join(","))
         })

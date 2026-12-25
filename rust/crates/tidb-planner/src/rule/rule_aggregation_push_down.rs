@@ -43,6 +43,7 @@ use tidb_planner_core_operator_physicalop::final_mode_agg::{build_final_mode_agg
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_base::PlanError;
 
+use super::rule_aggregation_elimination::{convert_agg_to_proj, projection_over, try_to_eliminate_aggregation};
 use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
 use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalAggregation, LogicalJoin, LogicalPlan, LogicalProjection, LogicalUnionAll};
 
@@ -513,23 +514,8 @@ fn push_agg_cross_union(
     let tmp_schema = Schema::new(new_agg.get_group_by_cols());
     for key in &child_schema.pk_or_uk {
         if tmp_schema.columns_indices(key).is_some() {
-            if let Some(expressions) = convert_agg_to_proj(ctx, &new_agg)? {
-                let mut proj_base = BaseLogicalPlan::new(
-                    ctx.allocator,
-                    LogicalProjection::TYPE,
-                    new_agg.base.base.query_block_offset(),
-                );
-                proj_base
-                    .base
-                    .set_schema_shared(new_agg.base.base.schema_shared().cloned());
-                proj_base
-                    .base
-                    .set_output_names_shared(new_agg.base.base.output_names_shared().cloned());
-                proj_base.set_children(vec![union_child]);
-                return Ok(LogicalPlan::Projection(Box::new(LogicalProjection::new(
-                    proj_base,
-                    expressions,
-                ))));
+            if let Some(proj) = convert_agg_to_proj(ctx, &new_agg)? {
+                return Ok(projection_over(proj, union_child));
             }
             break;
         }
@@ -580,102 +566,6 @@ fn try_agg_push_down_for_union(
     union.base.base.set_schema(Some(schema));
     union.base.set_children(new_children);
     Ok((union, true))
-}
-
-/// Go `rewriteExpr`/`ConvertAggToProj` (`rule_aggregation_elimination.go`):
-/// the per-function rewrite. `None` is Go's `ok = false`.
-fn convert_agg_to_proj(
-    ctx: &RuleContext<'_>,
-    agg: &LogicalAggregation,
-) -> Result<Option<Vec<Expression>>, PlanError> {
-    let mut expressions = Vec::with_capacity(agg.agg_funcs.len());
-    for func in &agg.agg_funcs {
-        match super::rule_aggregation_elimination::rewrite_aggregate(ctx, func)? {
-            Some(expression) => expressions.push(expression),
-            None => return Ok(None),
-        }
-    }
-    Ok(Some(expressions))
-}
-
-/// Go `CheckCanConvertAggToProj` (`rule_aggregation_elimination.go`): refuse
-/// when an aggregate argument can be NULL-filled by the outer join's inner
-/// side — the projection rewrite would mis-count those NULL rows.
-fn check_can_convert_agg_to_proj(agg: &LogicalAggregation, child: &LogicalPlan) -> bool {
-    let LogicalPlan::Join(join) = child else {
-        return true;
-    };
-    let may_null_child = match join.join_type {
-        LogicalJoinType::LeftOuter => join.base.children().get(1),
-        LogicalJoinType::RightOuter => join.base.children().first(),
-        _ => return true,
-    };
-    let Some(may_null_child) = may_null_child else {
-        return true;
-    };
-    let may_null_schema = may_null_child.schema_or_empty();
-    for func in &agg.agg_funcs {
-        let may_null_cols = extract_columns_map_from_expressions(
-            Some(&|column: &Column| may_null_schema.contains(column)),
-            func.args(),
-        );
-        if !may_null_cols.is_empty() {
-            return false;
-        }
-    }
-    true
-}
-
-/// Go `tryToEliminateAggregation` (`rule_aggregation_elimination.go:52`) with
-/// the checker's `oldAggEliminationCheck` flag made explicit. `child` is the
-/// aggregation's (current) child — Go reads it live through the plan pointer.
-fn try_to_eliminate_aggregation(
-    ctx: &RuleContext<'_>,
-    agg: &LogicalAggregation,
-    child: &LogicalPlan,
-    old_check: bool,
-) -> Result<Option<Vec<Expression>>, PlanError> {
-    if agg
-        .agg_funcs
-        .iter()
-        .any(|func| func.name() == names::GROUP_CONCAT)
-    {
-        return Ok(None);
-    }
-    let schema_by_groupby = Schema::new(agg.get_group_by_cols());
-    let child_schema = child.schema_or_empty();
-    let covered_by_unique_key = child_schema
-        .pk_or_uk
-        .iter()
-        .any(|key| schema_by_groupby.columns_indices(key).is_some());
-    if covered_by_unique_key {
-        if old_check && !check_can_convert_agg_to_proj(agg, child) {
-            return Ok(None);
-        }
-        return convert_agg_to_proj(ctx, agg);
-    }
-    Ok(None)
-}
-
-/// Builds Go's `proj.SetChildren(agg.Children()[0])` / `SetSchema(agg.Schema())`
-/// projection, carrying the aggregation's output names like the aggregation
-/// elimination fold does.
-fn elimination_projection(
-    ctx: &RuleContext<'_>,
-    agg: &LogicalAggregation,
-    expressions: Vec<Expression>,
-    child: LogicalPlan,
-) -> LogicalPlan {
-    let mut base = BaseLogicalPlan::new(
-        ctx.allocator,
-        LogicalProjection::TYPE,
-        agg.base.base.query_block_offset(),
-    );
-    base.base.set_schema_shared(agg.base.base.schema_shared().cloned());
-    base.base
-        .set_output_names_shared(agg.base.base.output_names_shared().cloned());
-    base.set_children(vec![child]);
-    LogicalPlan::Projection(Box::new(LogicalProjection::new(base, expressions)))
 }
 
 /// The expression's evaluation type, Go `expr.GetType(ectx).EvalType()`. An
@@ -979,16 +869,14 @@ fn push_down_over_join(
         let Some(pushed_child) = pushed_agg.base.children().first().cloned() else {
             continue;
         };
-        if let Some(expressions) =
-            try_to_eliminate_aggregation(ctx, pushed_agg, &pushed_child, false)?
-        {
+        if let Some(proj) = try_to_eliminate_aggregation(ctx, pushed_agg, &pushed_child, false)? {
             let grand = pushed_agg
                 .base
                 .take_children()
                 .into_iter()
                 .next()
                 .ok_or_else(|| PlanError::internal("pushed aggregation has no child"))?;
-            *child = elimination_projection(ctx, pushed_agg, expressions, grand);
+            *child = projection_over(proj, grand);
             changed = true;
         }
     }
@@ -1001,8 +889,8 @@ fn push_down_over_join(
         );
     }
 
-    if let Some(expressions) = outer_eliminated {
-        Ok(elimination_projection(ctx, &agg, expressions, join_plan))
+    if let Some(proj) = outer_eliminated {
+        Ok(projection_over(proj, join_plan))
     } else {
         agg.base.set_children(vec![join_plan]);
         Ok(LogicalPlan::Aggregation(Box::new(agg)))
@@ -1019,14 +907,14 @@ fn agg_push_down(ctx: &RuleContext<'_>, plan: LogicalPlan) -> Result<LogicalPlan
             .first()
             .ok_or_else(|| PlanError::internal("aggregation has no child"))?;
         let eliminated = try_to_eliminate_aggregation(ctx, &agg, initial_child, false)?;
-        if let Some(expressions) = eliminated {
+        if let Some(proj) = eliminated {
             let child = agg
                 .base
                 .take_children()
                 .into_iter()
                 .next()
                 .ok_or_else(|| PlanError::internal("aggregation has no child"))?;
-            plan = elimination_projection(ctx, &agg, expressions, child);
+            plan = projection_over(proj, child);
         } else {
             let child = agg
                 .base

@@ -451,10 +451,11 @@ impl LogicalWindow {
         reloads: &[bool],
     ) -> Option<(StatsInfo, bool)> {
         let reload = reloads.len() == 1 && reloads[0];
-        if !reload {
-            if let Some(existing) = self.base.base.stats_info() {
-                return Some((existing.clone(), false));
-            }
+        // Go `LogicalWindow.GetGroupNDVs`: the child's.
+        if !reload && self.base.base.stats_info().is_some() {
+            // Reload GroupNDVs since colGroups may have changed.
+            let group_ndvs = child_stats[0].group_ndvs().to_vec();
+            return crate::reload_group_ndvs(&mut self.base.base, group_ndvs).map(|stats| (stats, false));
         }
         let child = &child_stats[0];
         let child_len = self_schema
@@ -477,7 +478,8 @@ impl LogicalWindow {
                 ndvs.push((column.unique_id, child.row_count()));
             }
         }
-        let stats = StatsInfo::new(child.row_count(), ndvs);
+        let mut stats = StatsInfo::new(child.row_count(), ndvs);
+        stats.set_group_ndvs(child.group_ndvs().to_vec());
         self.base.base.set_stats(Some(stats.clone()));
         Some((stats, true))
     }

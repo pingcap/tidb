@@ -14,7 +14,7 @@
 
 //! Describe, statistics-lock, and explain statement payloads.
 
-use crate::util::{back_quote, escape_string_literal, push_name_path};
+use crate::util::{back_quote, double_quotes, push_name_path};
 use crate::Stmt;
 
 /// One table target of `LOCK STATS` or `UNLOCK STATS`. Go attaches an
@@ -131,14 +131,15 @@ impl ExplainStmt {
         }
         match &self.target {
             ExplainTarget::ExploreDigest(value) => {
-                out.push_str("EXPLORE '");
-                out.push_str(&escape_string_literal(value));
-                out.push('\'');
+                out.push_str("EXPLORE ");
+                restore_string_unless_empty(out, value);
             }
             ExplainTarget::ExploreReplayer(file) => {
-                out.push_str("EXPLORE REPLAYER '");
-                out.push_str(&escape_string_literal(file));
-                out.push('\'');
+                out.push_str("EXPLORE ");
+                if !file.is_empty() {
+                    out.push_str("REPLAYER ");
+                }
+                restore_string_unless_empty(out, file);
             }
             ExplainTarget::ExploreStatement(statement) => {
                 out.push_str("EXPLORE ");
@@ -148,9 +149,7 @@ impl ExplainStmt {
                 if !self.analyze || !self.format.eq_ignore_ascii_case("row") {
                     restore_format(out, &self.format);
                 }
-                out.push('\'');
-                out.push_str(&escape_string_literal(digest));
-                out.push('\'');
+                restore_string_unless_empty(out, digest);
             }
             ExplainTarget::Statement(statement) => {
                 if !self.analyze || !self.format.eq_ignore_ascii_case("row") {
@@ -162,9 +161,19 @@ impl ExplainStmt {
     }
 }
 
+/// Go tells the targets of `ExplainStmt` apart by which field is set, so an
+/// empty digest or file restores as nothing.
+fn restore_string_unless_empty(out: &mut String, value: &str) {
+    if !value.is_empty() {
+        out.push('\'');
+        out.push_str(&double_quotes(value));
+        out.push('\'');
+    }
+}
+
 fn restore_format(out: &mut String, format: &str) {
     out.push_str("FORMAT = '");
-    out.push_str(&escape_string_literal(format));
+    out.push_str(&double_quotes(format));
     out.push_str("' ");
 }
 

@@ -60,12 +60,12 @@ fn interval_partition_source_rows_restore_like_go() {
             "ALTER TABLE `t` FIRST PARTITION LESS THAN (1000)",
         ),
         (
-            "CREATE TABLE t (a int) PARTITION BY RANGE (a) INTERVAL (1) FIRST PARTITION LESS THAN (1 OR 0) LAST PARTITION LESS THAN (10)",
-            "CREATE TABLE `t` (`a` INT) PARTITION BY RANGE (`a`) INTERVAL (1) FIRST PARTITION LESS THAN (1 OR 0) LAST PARTITION LESS THAN (10)",
+            "CREATE TABLE t (a int) PARTITION BY RANGE (a) INTERVAL (1) FIRST PARTITION LESS THAN (1 | 0) LAST PARTITION LESS THAN (10)",
+            "CREATE TABLE `t` (`a` INT) PARTITION BY RANGE (`a`) INTERVAL (1) FIRST PARTITION LESS THAN (1|0) LAST PARTITION LESS THAN (10)",
         ),
         (
-            "ALTER TABLE t LAST PARTITION LESS THAN (1 OR 0)",
-            "ALTER TABLE `t` LAST PARTITION LESS THAN (1 OR 0)",
+            "ALTER TABLE t LAST PARTITION LESS THAN (1 | 0)",
+            "ALTER TABLE `t` LAST PARTITION LESS THAN (1|0)",
         ),
     ] {
         assert_eq!(r(sql), expected, "source SQL: {sql}");
@@ -75,6 +75,10 @@ fn interval_partition_source_rows_restore_like_go() {
 #[test]
 fn interval_partition_source_rows_reject_like_go() {
     for sql in [
+        // Go's grammar takes a `BitExpr` here.
+        "CREATE TABLE t (a int) PARTITION BY RANGE (a) INTERVAL (1) FIRST PARTITION LESS THAN (1 OR 0) LAST PARTITION LESS THAN (10)",
+        "ALTER TABLE t LAST PARTITION LESS THAN (1 OR 0)",
+        "ALTER TABLE t ADD PARTITION (PARTITION p VALUES LESS THAN (1 AND 2))",
         "CREATE TABLE t (c1 int, c2 date) PARTITION BY RANGE COLUMNS (c2) INTERVAL (1 year) first partition less than (\"2022-02-01\")",
         "CREATE TABLE t (a int) PARTITION BY RANGE (a) INTERVAL (1 SELECT)",
         "CREATE TABLE t (a int) PARTITION BY SYSTEM_TIME INTERVAL 1 SELECT (PARTITION h HISTORY,PARTITION c CURRENT)",

@@ -389,10 +389,9 @@ fn a_begin_resolves_its_transaction_mode_from_the_keyword_then_the_variable() {
 }
 
 /// Go `optimizeDupKeyCheckForNormalInsert` (`pkg/executor/insert.go:331-337`)
-/// sees the implicit pessimistic transaction created for an autocommit DML,
-/// not only an explicit `BEGIN`. The statement context must therefore carry
-/// lazy duplicate checking on a normal user connection before the transaction
-/// exists; changing the mode or constraint variable keeps the same Go matrix.
+/// asks the statement's own transaction, which `decideTxnMode` makes
+/// optimistic for an autocommit DML: `tidb_constraint_check_in_place` holds
+/// there, and is ignored in a pessimistic transaction.
 #[test]
 fn normal_insert_duplicate_mode_matches_go_for_autocommit_and_explicit_modes() {
     let mut session = Session::new();
@@ -400,7 +399,7 @@ fn normal_insert_duplicate_mode_matches_go_for_autocommit_and_explicit_modes() {
 
     let default = session.statement_context(true);
     assert!(!default.constraint_check_in_place());
-    assert!(default.pessimistic_lazy_dup_check());
+    assert!(!default.pessimistic_lazy_dup_check());
 
     session
         .apply_set("SET tidb_txn_mode = 'optimistic'")
@@ -1138,6 +1137,22 @@ fn kv_vars_backoff_knobs_reach_the_transaction_options() {
     session.run("SET tidb_backoff_weight = 6").unwrap();
     assert_eq!(options(&session).backoff_lock_fast, 50);
     assert_eq!(options(&session).backoff_weight, 6);
+}
+
+/// Go `DistSQLContext.KVVars` (`SessionVars.KVVars`): one value for every
+/// statement until a variable changes it, with the session's kill signal.
+#[test]
+fn kv_vars_reach_the_statement_context() {
+    let mut session = Session::new();
+    let kept = session.kv_vars();
+    assert_eq!((kept.0.backoff_lock_fast, kept.0.backoff_weight), (10, 2));
+    session.run("SET tidb_distsql_scan_concurrency = 7").unwrap();
+    assert!(std::sync::Arc::ptr_eq(&kept.0, &session.kv_vars().0), "another variable replaces nothing");
+    session.run("SET tidb_backoff_lock_fast = 50").unwrap();
+    session.run("SET tidb_backoff_weight = 6").unwrap();
+    let vars = tidb_executor::stmt_ctx_build::build_statement_session_handles(&session).kv_vars;
+    assert_eq!((vars.0.backoff_lock_fast, vars.0.backoff_weight), (50, 6));
+    assert!(std::sync::Arc::ptr_eq(&vars.0.killed, &session.sql_killer().signal));
 }
 
 /// Go `TestTxnFileSysVars` (1f946991340): `tidb_enable_txn_file` (OFF) is

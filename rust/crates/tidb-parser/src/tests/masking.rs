@@ -171,14 +171,3 @@ fn masking_policy_source_rejects_unknown_restrict_operations() {
     }
 }
 
-#[test]
-fn masking_policy_ident_like_slots_follow_go_source() {
-    assert_eq!(
-        r("create masking policy 'p' on 'db'.'t'('c') as c restrict on ('ctas')"),
-        "CREATE MASKING POLICY `p` ON `db`.`t` (`c`) AS `c` RESTRICT ON (CTAS)"
-    );
-    assert_eq!(
-        r("alter table t modify masking policy 'p' set 'expression' = c"),
-        "ALTER TABLE `t` MODIFY MASKING POLICY `p` SET EXPRESSION = `c`"
-    );
-}

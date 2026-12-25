@@ -176,7 +176,7 @@ fn advisor_reports_go_s_columns_and_restored_queries() {
 fn advisor_options_follow_go() {
     let mut session = Session::new();
     session.run("use test").unwrap();
-    let shown = rows(&mut session, "recommend index show");
+    let shown = rows(&mut session, "recommend index show option");
     let names: Vec<&str> = shown.iter().map(|row| row[0].as_str()).collect();
     assert_eq!(
         names,
@@ -191,7 +191,7 @@ fn advisor_options_follow_go() {
     session
         .run("recommend index set max_num_index=3, timeout='10s'")
         .unwrap();
-    let shown = rows(&mut session, "recommend index show");
+    let shown = rows(&mut session, "recommend index show option");
     assert_eq!((shown[0][1].as_str(), shown[3][1].as_str()), ("3", "10s"));
     assert_eq!(
         error(&mut session, "recommend index set max_num_index=0"),
@@ -212,15 +212,10 @@ fn advisor_options_follow_go() {
             "invalid value type int64 for timeout, expected a duration string".to_owned()
         )
     );
-    // A non-literal value makes Go's parser drop the whole list.
-    assert_eq!(
-        error(&mut session, "recommend index set max_num_index=-1"),
-        (1105, "option is empty".to_owned())
-    );
-    assert_eq!(
-        error(&mut session, "recommend index frobnicate"),
-        (1105, "unsupported action frobnicate".to_owned())
-    );
+    // The grammar takes only a literal value and Go's own actions.
+    for sql in ["recommend index set max_num_index=-1", "recommend index frobnicate"] {
+        assert_eq!(error(&mut session, sql).0, 1064, "{sql}");
+    }
     assert_eq!(
         error(&mut session, "recommend index apply 1"),
         (1105, "unsupported action apply".to_owned())

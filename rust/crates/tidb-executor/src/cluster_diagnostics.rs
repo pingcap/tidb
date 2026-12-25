@@ -21,6 +21,7 @@
 //! TiDB and TiProxy serve the diagnostics service on their status address;
 //! every other component serves it on its client address.
 
+use tidb_br::errors::GrpcStatus;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,30 +46,6 @@ impl std::fmt::Debug for ClusterDiagnosticsClient {
         f.debug_struct("ClusterDiagnosticsClient")
             .finish_non_exhaustive()
     }
-}
-
-/// Go's `status.Error` text for a gRPC failure.
-fn go_status_error(status: &tonic::Status) -> String {
-    let code = match status.code() {
-        tonic::Code::Ok => "OK",
-        tonic::Code::Cancelled => "Canceled",
-        tonic::Code::Unknown => "Unknown",
-        tonic::Code::InvalidArgument => "InvalidArgument",
-        tonic::Code::DeadlineExceeded => "DeadlineExceeded",
-        tonic::Code::NotFound => "NotFound",
-        tonic::Code::AlreadyExists => "AlreadyExists",
-        tonic::Code::PermissionDenied => "PermissionDenied",
-        tonic::Code::ResourceExhausted => "ResourceExhausted",
-        tonic::Code::FailedPrecondition => "FailedPrecondition",
-        tonic::Code::Aborted => "Aborted",
-        tonic::Code::OutOfRange => "OutOfRange",
-        tonic::Code::Unimplemented => "Unimplemented",
-        tonic::Code::Internal => "Internal",
-        tonic::Code::Unavailable => "Unavailable",
-        tonic::Code::DataLoss => "DataLoss",
-        tonic::Code::Unauthenticated => "Unauthenticated",
-    };
-    format!("rpc error: code = {code} desc = {}", status.message())
 }
 
 /// Go `context.WithTimeout`'s expiry as a gRPC call reports it.
@@ -159,13 +136,13 @@ where
 {
     tokio::pin!(call);
     tokio::select! {
-        result = &mut call => return result.map_err(|status| go_status_error(&status)),
+        result = &mut call => return result.map_err(|status| GrpcStatus(status).to_string()),
         _ = tokio::time::sleep(MIN_CONNECT_TIMEOUT) => {}
     }
     if !heard.load(Ordering::Acquire) {
         return Err("rpc error: code = Unavailable desc = connection error: desc = \"error reading server preface: deadline exceeded\"".to_owned());
     }
-    call.await.map_err(|status| go_status_error(&status))
+    call.await.map_err(|status| GrpcStatus(status).to_string())
 }
 
 /// Go `serverInfoItemToRows`: one row per pair.
@@ -337,7 +314,7 @@ impl ClusterDiagnosticsClient {
                 let call = cli.server_info(pb::ServerInfoRequest { tp: tp as i32 });
                 let items = match tokio::time::timeout(Duration::from_secs(10), call).await {
                     Err(_) => return Err(DEADLINE_EXCEEDED.to_owned()),
-                    Ok(Err(status)) => return Err(go_status_error(&status)),
+                    Ok(Err(status)) => return Err(GrpcStatus(status).to_string()),
                     Ok(Ok(response)) => response.into_inner().items,
                 };
                 Ok(server_info_item_to_rows(
@@ -407,7 +384,7 @@ impl ClusterDiagnosticsClient {
                         Ok(None) => return stream,
                         Ok(Some(res)) => stream.batches.push_back(Ok(res.messages)),
                         Err(status) => {
-                            stream.batches.push_back(Err(go_status_error(&status)));
+                            stream.batches.push_back(Err(GrpcStatus(status).to_string()));
                             return stream;
                         }
                     }
@@ -525,11 +502,11 @@ mod tests {
     #[test]
     fn grpc_errors_render_as_go_status_errors() {
         assert_eq!(
-            go_status_error(&tonic::Status::unimplemented("unexpected HTTP status code received from server: 404 (Not Found)")),
+            GrpcStatus(tonic::Status::unimplemented("unexpected HTTP status code received from server: 404 (Not Found)")).to_string(),
             "rpc error: code = Unimplemented desc = unexpected HTTP status code received from server: 404 (Not Found)"
         );
         assert_eq!(
-            go_status_error(&tonic::Status::cancelled("context canceled")),
+            GrpcStatus(tonic::Status::cancelled("context canceled")).to_string(),
             "rpc error: code = Canceled desc = context canceled"
         );
     }

@@ -252,6 +252,7 @@ pub const TOPICS: &[&str] = &[
     "generated_columns",
     "explain_generate_column_substitute",
     "cte",
+    "planner/core/skip_scan_hints",
 ];
 
 #[cfg(test)]

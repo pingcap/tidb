@@ -39,6 +39,8 @@ pub const TEMP_INDEX_PREFIX: i64 = 0x7fff_0000_0000_0000;
 pub struct AddIndexReorg {
     /// The job.
     pub job_id: i64,
+    /// Go `job.SchemaName`.
+    pub schema_name: tidb_goruntime::GoString,
     /// Go `job.Query`, which the reorganization's workers attach to Top SQL.
     pub query: tidb_goruntime::GoString,
     /// What to do.
@@ -218,7 +220,7 @@ pub enum ReorgResult {
     Interrupted,
     /// A column check ran: `None` when every row fits, else the error Go's
     /// `checkModifyColumnData` answers (`checked == true`).
-    Checked(Option<(u16, String)>),
+    Checked(Option<tidb_store_driver_error::pessimistic_lock_error::LockSqlError>),
     /// An index reorganization (Go `addTableIndex`) returned this error,
     /// which the next step handles as Go's `runReorgJobAndHandleErr`.
     Error(DdlPlanError),
@@ -302,6 +304,13 @@ fn check_index_name_and_columns(
     Ok((index_name, warnings))
 }
 
+/// Go `ast.ColumnName` of a key part.
+fn job_column_name(qualifier: &tidb_ast::NamePath, name: &str) -> Box<tidb_ast::ColumnName> {
+    let mut path = qualifier.clone();
+    path.push(name);
+    Box::new(tidb_ast::ColumnName::from_path(&path))
+}
+
 /// The key parts a columnar index job carries: Go's
 /// `IndexPartSpecification`s with a vector index's `Expr` cleared, since
 /// `FuncExpr` carries it as text.
@@ -309,11 +318,14 @@ fn columnar_job_parts(parts: &[tidb_ast::IndexPart]) -> Vec<tidb_ast::IndexPartS
     parts
         .iter()
         .map(|part| match part {
-            tidb_ast::IndexPart::Column { name, prefix_len, desc } => tidb_ast::IndexPartSpecification {
-                column: Some(Box::new(tidb_ast::ColumnName {
-                    name: CiString::new(name.clone()),
-                    ..tidb_ast::ColumnName::default()
-                })),
+            tidb_ast::IndexPart::Column {
+                qualifier,
+                name,
+                prefix_len,
+                desc,
+                parsers: _,
+            } => tidb_ast::IndexPartSpecification {
+                column: Some(job_column_name(qualifier, name)),
                 length: prefix_len.unwrap_or(-1),
                 desc: *desc,
                 expr: None,
@@ -328,19 +340,61 @@ fn columnar_job_parts(parts: &[tidb_ast::IndexPart]) -> Vec<tidb_ast::IndexPartS
         .collect()
 }
 
+/// Go `stmt.FullTextIndexPartSpecifications` of a FULLTEXT index job.
+fn full_text_job_parts(parts: &[tidb_ast::IndexPart]) -> Vec<tidb_ast::FullTextIndexPartSpecification> {
+    parts
+        .iter()
+        .filter_map(|part| match part {
+            tidb_ast::IndexPart::Column {
+                qualifier,
+                name,
+                parsers,
+                ..
+            } => Some(tidb_ast::FullTextIndexPartSpecification {
+                column: Some(job_column_name(qualifier, name)),
+                parser_specs: parsers.clone(),
+            }),
+            tidb_ast::IndexPart::Expr { .. } => None,
+        })
+        .collect()
+}
+
 /// The key parts `BuildIndexInfo` reads back from a columnar index job: a
-/// vector index's part is `FuncExpr` parsed again (Go `onCreateColumnarIndex`).
+/// FULLTEXT index's columns with their parsers, and a vector index's part as
+/// `FuncExpr` parsed again (Go `onCreateColumnarIndex`).
 fn columnar_parts_of_job(arg: &tidb_model::IndexArg) -> Result<Vec<tidb_ast::IndexPart>, DdlPlanError> {
+    let column_part = |column: &tidb_ast::ColumnName, length: i64, desc, parsers| {
+        let mut qualifier = column.to_path();
+        qualifier.pop();
+        tidb_ast::IndexPart::Column {
+            qualifier,
+            name: column.name.original().to_owned(),
+            prefix_len: (length != -1).then_some(length),
+            desc,
+            parsers,
+        }
+    };
+    if !arg.full_text_index_part_specifications.is_empty() {
+        return arg
+            .full_text_index_part_specifications
+            .iter_deref()
+            .map(|part| {
+                let part = part.read();
+                let column = part.column.as_deref().ok_or_else(|| {
+                    DdlPlanError::from(tidb_dbterror::ERR_UNSUPPORTED_ADD_COLUMNAR_INDEX.fast_gen_by_args(&[
+                        "fulltext index must specify column names".into(),
+                    ]))
+                })?;
+                Ok(column_part(column, -1, false, part.parser_specs.clone()))
+            })
+            .collect();
+    }
     arg.index_part_specifications
         .iter_deref()
         .map(|part| {
             let part = part.read();
             Ok(match &part.column {
-                Some(column) => tidb_ast::IndexPart::Column {
-                    name: column.name.original().to_owned(),
-                    prefix_len: (part.length != -1).then_some(part.length),
-                    desc: part.desc,
-                },
+                Some(column) => column_part(column, part.length, part.desc, Vec::new()),
                 None => tidb_ast::IndexPart::Expr {
                     expr: tidb_model::generated_expr::parse_expression(&arg.func_expr)
                         .map_err(|error| DdlPlanError::Encode(error.message))?,
@@ -373,11 +427,8 @@ fn create_columnar_index(
             tidb_dbterror::ERR_UNSUPPORTED_INDEX_TYPE.gen_with_stack_by_args(&[tp.sql().into()]),
         ));
     };
-    if columnar_index_type == tidb_model::ColumnarIndexType::FULLTEXT {
-        tidb_ddl_build::table_info_build::check_full_text_supported_in_starter()
-            .map_err(DdlPlanError::Admission)?;
-    }
     check_table_type_for_columnar_index(stored)?;
+    super::alter_table::check_columnar_storage_enabled_for_index(&|name| context.0.get_global_var(name))?;
     let (index_name, warnings) =
         check_index_name_and_columns(stored, spec, columnar_index_type, if_not_exists)?;
     let index_name = CiString::new(index_name);
@@ -406,6 +457,13 @@ fn create_columnar_index(
     )
     .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error)))?;
 
+    let full_text_parts = if columnar_index_type == tidb_model::ColumnarIndexType::FULLTEXT {
+        option.fill_legacy_full_text_parser_name();
+        full_text_job_parts(&spec.parts)
+    } else {
+        Vec::new()
+    };
+
     // Go `buildAddIndexJobWithoutTypeAndArgs`.
     let mut job = Job::default();
     job.version = get_job_ver_in_use();
@@ -424,7 +482,7 @@ fn create_columnar_index(
     job.cdc_write_source = context.0.ddl_cdc_write_source();
     job.trace_info = Some(GoShared::new(TraceInfo {
         session_alias: context.0.ddl_session_alias().into(),
-        trace_id: context.0.ddl_trace_id().to_vec().into(),
+        trace_id: context.0.ddl_trace_id().into(),
         connection_id: context.0.ddl_connection_id(),
     }));
     job.session_vars = Some(GoShared::new(std::collections::BTreeMap::new()));
@@ -432,6 +490,7 @@ fn create_columnar_index(
     let arg = tidb_model::IndexArg {
         index_name,
         index_part_specifications: columnar_job_parts(&spec.parts).into(),
+        full_text_index_part_specifications: full_text_parts.into(),
         index_option: Some(GoShared::new(option)),
         func_expr: columnar.func_expr,
         is_columnar: true,
@@ -463,7 +522,7 @@ fn build_index_presplit_opt(
     };
     // Go `ast.SplitOption`: `PRE_SPLIT_REGIONS = n` is `{Num: n}`.
     let (lower, upper, num, value_lists) = match opt {
-        None => return Ok(None),
+        None | Some(tidb_ast::IndexPreSplitRegions::Auto) => return Ok(None),
         Some(tidb_ast::IndexPreSplitRegions::Count(num)) => (Vec::new(), Vec::new(), *num, Vec::new()),
         Some(tidb_ast::IndexPreSplitRegions::Boundaries(tidb_ast::SplitOption::By(lists))) => {
             (Vec::new(), Vec::new(), 0, lists.iter().map(|list| restore(list)).collect::<Vec<_>>())
@@ -680,6 +739,7 @@ pub(crate) fn create_index_with_info<S: MetaSnapshot>(
         unique: index.unique,
         index_name: CiString::new(name.clone()),
         split_opt: split_opt.map(GoShared::new),
+        auto_pre_split: matches!(pre_split_regions, Some(tidb_ast::IndexPreSplitRegions::Auto)),
         index_part_specifications: parts.into(),
         index_option: Some(GoShared::new(option)),
         hidden_cols: hidden_cols.into(),
@@ -716,7 +776,7 @@ pub(crate) fn create_index_with_info<S: MetaSnapshot>(
     job.cdc_write_source = context.0.ddl_cdc_write_source();
     job.trace_info = Some(GoShared::new(TraceInfo {
         session_alias: context.0.ddl_session_alias().into(),
-        trace_id: context.0.ddl_trace_id().to_vec().into(),
+        trace_id: context.0.ddl_trace_id().into(),
         connection_id: context.0.ddl_connection_id(),
     }));
     let mut session_vars = std::collections::BTreeMap::new();
@@ -728,6 +788,10 @@ pub(crate) fn create_index_with_info<S: MetaSnapshot>(
     session_vars.insert(
         tidb_vardef::tidb_vars::TIDB_ANALYZE_VERSION.to_owned(),
         vars.analyze_version.clone().into(),
+    );
+    session_vars.insert(
+        tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY.to_owned(),
+        vars.dist_sql_scan_concurrency.to_string().into(),
     );
     job.session_vars = Some(GoShared::new(session_vars));
     job.reorg_meta = Some(GoShared::new(reorg_meta));
@@ -1210,11 +1274,8 @@ fn check_and_build_index_info(
                 ));
             }
             return Err(DdlPlanError::from(
-                tidb_dbterror::ERR_DUP_KEY_NAME.gen_with_stack_by_args(&[(arg
-                    .index_name
-                    .original()
-                    .to_owned())
-                .into()]),
+                tidb_dbterror::ERR_DUP_KEY_NAME
+                    .gen_with_stack(format!("index already exist {}", arg.index_name.original())),
             ));
         }
         return Ok(existing);
@@ -1452,14 +1513,44 @@ pub(super) fn plan_persisted_add_index_job_step(
                     }
                 }
             }
-            if let Err(error) = crate::index_presplit::pre_split_index_regions(
-                txn.region_store().as_deref(),
-                &info,
-                &indexes,
-                reorg_type,
-                &args.read(),
-                &tidb_ddl_build::session_pool::ReorgSessionVars::of_job(&active.job),
-            ) {
+            if reorg_type == tidb_model::ReorgType::TXN_MERGE {
+                if let Err(error) = check_partial_index_on_txn_merge(&info, &indexes) {
+                    return Err(cancel_ddl_job(active, error));
+                }
+            }
+            // Only a split waits, so only one needs the step's context.
+            let pre_split = if index_args.iter().any(|arg| arg.split_opt.is_some() || arg.auto_pre_split) {
+                crate::real_tikv_ddl::add_index_reorg::with_step_ctx(
+                    sessions.sess_pool.as_ref(),
+                    active.job.id,
+                    sessions.check_owner.as_ref(),
+                    |ctx| {
+                        crate::index_presplit::pre_split_index_regions(
+                            ctx,
+                            txn.region_store().as_deref(),
+                            &info,
+                            &indexes,
+                            reorg_type,
+                            &args.read(),
+                            &tidb_ddl_build::session_pool::ReorgSessionVars::of_job(&active.job),
+                            crate::pre_split::SPLIT_REGION_TIMEOUT,
+                            index_args
+                                .iter()
+                                .any(|arg| arg.auto_pre_split)
+                                .then(|| sessions.sess_pool.auto_pre_split_stats_provider())
+                                .flatten()
+                                .as_deref(),
+                        )
+                    },
+                )
+            } else {
+                Ok(())
+            };
+            if let Err(error) = pre_split {
+                // Go: the step of a paused job ends as it is.
+                if error.mysql_error_code() == Some(tidb_errno::errcode::ErrPausedDDLJob) {
+                    return Ok(action_step(job_only_write(active.job.id, Vec::new())));
+                }
                 if !crate::real_tikv_ddl::is_retryable_job_error(
                     &error,
                     active.job.error_count,
@@ -1468,11 +1559,6 @@ pub(super) fn plan_persisted_add_index_job_step(
                     return Err(cancel_ddl_job(active, error));
                 }
                 return Err(error);
-            }
-            if reorg_type == tidb_model::ReorgType::TXN_MERGE {
-                if let Err(error) = check_partial_index_on_txn_merge(&info, &indexes) {
-                    return Err(cancel_ddl_job(active, error));
-                }
             }
             for index in &indexes {
                 let mut index = index.write();
@@ -1559,6 +1645,13 @@ pub(super) fn on_create_columnar_index(
     let original_state = index.read().state;
     match original_state {
         SchemaState::NONE | SchemaState::DELETE_ONLY | SchemaState::WRITE_ONLY => {
+            // Refused before the first schema change: Columnar Storage may
+            // have been turned off since the job was submitted.
+            if original_state == SchemaState::NONE {
+                let pool = txn.session().pool;
+                super::alter_table::check_columnar_storage_enabled_for_index(&|name| pool.get_global_var(name))
+                    .map_err(|error| cancel_ddl_job(active, error))?;
+            }
             // none -> delete only -> write only -> reorganization
             let next = match original_state {
                 SchemaState::NONE => SchemaState::DELETE_ONLY,
@@ -1687,7 +1780,7 @@ fn check_columnar_index_process(
 /// Go `checkColumnarIndexProcessFromTiKV` checks the backfill process of a
 /// columnar index from TiKV.
 pub(crate) fn check_columnar_index_process_from_tikv(table: &TableInfo, index_id: i64) -> Result<bool, DdlPlanError> {
-    use tidb_domain_infosync::{info_syncer, tiflash_manager};
+    use tidb_domain_infosync::info_syncer;
     let Some(index) = table.find_index_by_id(index_id) else {
         return Err(DdlPlanError::Encode(format!("could not find indexInfo by {index_id}")));
     };
@@ -1702,7 +1795,7 @@ pub(crate) fn check_columnar_index_process_from_tikv(table: &TableInfo, index_id
     let tikv_stores: Vec<_> = tikv_stats
         .stores
         .into_iter()
-        .filter(|store| !tiflash_manager::is_tiflash_http_resp(&store.store))
+        .filter(|store| !tidb_util_engine::is_tiflash_http_resp(&store.store))
         .collect();
     let progress =
         info_syncer::calculate_columnar_index_progress(table.id, index_id, columnar_index_type, &tikv_stores)
@@ -1821,17 +1914,7 @@ fn check_primary_key_not_null(
     if !index.primary {
         return Ok(None);
     }
-    // Go `checkSchemaExistAndCancelNotExistJob`.
-    let Some(db_info) = job_schema(txn, active.job.schema_id)? else {
-        return Err(cancel_ddl_job(
-            active,
-            DdlPlanError::from(
-                tidb_dbterror::CLASS_SCHEMA
-                    .new_std(tidb_errno::errcode::ErrBadDB)
-                    .generate(format!("Unknown database '(Schema ID {})'", active.job.schema_id)),
-            ),
-        ));
-    };
+    let db_info = check_schema_exist_and_cancel_not_exist_job(txn, active)?;
     let db_name = db_info.read().name.lowercase().to_owned();
     let null_cols = get_null_col_infos(info, &index);
     if null_cols.is_empty() {
@@ -2037,6 +2120,7 @@ pub(super) fn do_reorg_work_for_create_index(
     let request =
         |active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob, stage: ReorgStageRequest| AddIndexReorg {
             job_id: active.job.id,
+            schema_name: active.job.schema_name.clone(),
             query: active.job.query.clone(),
             stage,
             table: Box::new(info.clone_like_go()),

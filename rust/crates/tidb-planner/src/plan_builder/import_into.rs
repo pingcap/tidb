@@ -25,7 +25,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 let (path, local) = check_import_source_path(path, &keyspace)?;
                 (path, format.clone(), local)
             }
-            ImportSource::Select { .. } => (String::new(), None, false),
+            ImportSource::Select(_) => (String::new(), None, false),
         };
         let mock = self.build_table_dual();
         let mut options = Vec::with_capacity(stmt.options.len());
@@ -129,6 +129,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             table: table.table_name().to_string(),
             columns: Vec::new(),
             generated: Vec::new(),
+            hidden: Vec::new(),
             offsets: Vec::new(),
             extra_handle_offset: None,
         };
@@ -138,7 +139,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .flatten()
             .collect();
         let (schema, names, select_plan) = match &stmt.source {
-            ImportSource::Select { query, .. } => {
+            ImportSource::Select(query) => {
                 let select = self.build_query_stmt(query, false)?;
                 let expected = if stmt.columns_and_user_vars.is_empty() {
                     table

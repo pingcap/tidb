@@ -26,7 +26,7 @@ use tidb_ast::{
 use tidb_lexer::TokenKind;
 use tidb_lexer::kw;
 
-use crate::{ParseError, PResult, Parser};
+use crate::{PResult, Parser};
 
 #[path = "admin/ddl_job_alter.rs"]
 mod ddl_job_alter;
@@ -46,6 +46,11 @@ impl<'sql> Parser<'sql> {
         }
         if let Some(alter) = ddl_job_alter::parse(self)? {
             return Ok(AdminStmt::AlterDdlJobs(Box::new(alter)));
+        }
+        if self.is_kw_at(1, kw::SHOW) && (self.is_kw_at(3, kw::NEXT_ROW_ID) || self.is_op_at(3, ".")) {
+            return Ok(AdminStmt::ShowNextRowId(Box::new(
+                self.parse_admin_show_next_row_id()?,
+            )));
         }
         if (self.is_kw_at(1, kw::SET) || self.is_kw_at(1, kw::UNSET)) && self.is_kw_at(2, kw::BDR) {
             return self.parse_admin_bdr_role();
@@ -74,13 +79,8 @@ impl<'sql> Parser<'sql> {
                 self.parse_admin_show_ddl_job_queries()?,
             )));
         }
-        if self.is_kw_at(1, kw::SHOW) && self.is_kw_at(2, kw::DDL) {
+        if self.is_kw_at(1, kw::SHOW) && self.is_kw_at(2, kw::DDL) && !self.is_kw_at(3, kw::JOB) {
             return self.parse_admin_show_ddl();
-        }
-        if self.is_admin_show_next_row_id() {
-            return Ok(AdminStmt::ShowNextRowId(Box::new(
-                self.parse_admin_show_next_row_id()?,
-            )));
         }
         if self.is_kw_at(1, kw::RELOAD) {
             return Ok(AdminStmt::Reload(self.parse_admin_reload()?));
@@ -89,9 +89,7 @@ impl<'sql> Parser<'sql> {
             self.expect_kw(kw::ADMIN)?;
             self.expect_kw(kw::CREATE)?;
             self.expect_kw(kw::WORKLOAD)?;
-            if self.is_kw(kw::SNAPSHOT) {
-                self.advance();
-            }
+            self.expect_kw(kw::SNAPSHOT)?;
             return Ok(AdminStmt::CreateWorkloadSnapshot);
         }
         if self.is_kw_at(1, kw::PLUGINS) {
@@ -133,78 +131,27 @@ impl<'sql> Parser<'sql> {
         if self.is_kw_at(1, kw::CHECK) {
             return Ok(AdminStmt::AdminCheck(Box::new(self.parse_admin_check()?)));
         }
-        // go's yacc grammar: the ADMIN sub-productions consume their keywords
-        // and fail AT the first unrecognized token (captured: ADMIN CLEANUP
-        // ALL JOBS answers column 17 near "ALL JOBS"). The expect chains
-        // reproduce those positions byte-for-byte.
-        // Each two-word arm consumes ADMIN first: expect_kw checks the
-        // CURRENT token, and the error must anchor at the token AFTER the
-        // verb (oracle: ADMIN SHOW NEXT_ROW_ID errors at NEXT_ROW_ID,
-        // column 22; ADMIN FLUSH STATS_META at STATS_META, column 22;
-        // ADMIN SHOW ALL JOBS at ALL, column 14).
-        if self.is_kw_at(1, kw::CLEANUP) {
-            self.advance();
-            self.expect_kw(kw::CLEANUP)?;
-            self.expect_kw(kw::JOBS)?;
-            return Err(self.err_here("expected a job id list"));
+        if self.is_kw_at(1, kw::SHOW)
+            && ![kw::BDR, kw::DDL].contains(&self.peek_n(2).keyword)
+            && (crate::is_identifier(self.peek_n(2)) || self.is_op_at(2, "*"))
+        {
+            return Ok(AdminStmt::ShowNextRowId(Box::new(
+                self.parse_admin_show_next_row_id()?,
+            )));
         }
-        if self.is_kw_at(1, kw::FLUSH) {
-            self.advance();
-            self.expect_kw(kw::FLUSH)?;
-            return Err(self.err_here("expected an ADMIN FLUSH target"));
-        }
-        if self.is_kw_at(1, kw::SHOW) {
-            // Go `parseAdminShow`: a name target (`TELEMETRY`, or
-            // `NEXT_ROW_ID` read as the table of `SHOW table NEXT_ROW_ID`)
-            // parses as a table name, finds no `NEXT_ROW_ID` after it and
-            // returns no statement, which `parseStatement` reports at the
-            // statement's first token (column 5 near the whole text). A
-            // keyword target (ALL of ALL JOBS) fails AT the keyword.
-            let statement_start = self.peek().clone();
-            self.advance();
-            self.expect_kw(kw::SHOW)?;
-            if self.is_kw(kw::NEXT_ROW_ID) || self.peek().kind != TokenKind::Keyword {
-                return Err(ParseError {
-                    message: "expected an ADMIN SHOW target".to_owned(),
-                    offset: statement_start.end_offset,
-                    near_offset: statement_start.offset,
-                    terror: None,
-                    message_follows_near: false,
-                });
-            }
-            return Err(self.err_here("expected an ADMIN SHOW target"));
-        }
-        // go's yacc: the ADMIN production consumed ADMIN and fails AT the
-        // verb token no sub-production matched (oracle: ADMIN UPDATE
-        // STATS_META ... errors at UPDATE, column 12; ADMIN PLUG-IN ... at
-        // PLUG, column 10 — the col is the verb token's end and near is the
-        // rest of the input from its start). Consuming ADMIN puts the verb
-        // under err_here's anchor.
-        self.advance();
-        Err(self.err_here("unsupported ADMIN command"))
+        Err(self.err_in_phrases(ADMIN_HEADS, "unsupported ADMIN command"))
     }
 
     fn parse_admin_plugins(&mut self) -> PResult<AdminStmt> {
         self.expect_kw(kw::ADMIN)?;
         self.expect_kw(kw::PLUGINS)?;
-        let enable = if self.is_kw(kw::ENABLE) {
+        let enable = self.is_kw(kw::ENABLE);
+        if enable {
             self.advance();
-            true
         } else {
-            // Go selects DISABLE for every non-ENABLE token and consumes
-            // that token without validating it, including EOF.
-            self.advance();
-            false
-        };
-        let mut plugins = Vec::new();
-        while !self.at_eof() && !self.is_op(";") {
-            plugins.push(self.bumped_table_name());
-            if self.is_op(",") {
-                self.advance();
-            } else {
-                break;
-            }
+            self.expect_kw(kw::DISABLE)?;
         }
+        let plugins = self.parse_identifier_list()?;
         Ok(AdminStmt::Plugins { enable, plugins })
     }
 
@@ -243,14 +190,14 @@ impl<'sql> Parser<'sql> {
             // Go's `parseName` is deliberately narrower than table-name
             // parsing: an index name must be an identifier, not an arbitrary
             // non-reserved keyword.
-            let index = self.parse_name_or_keyword()?;
+            let index = self.parse_identifier()?;
             let mut handle_ranges = Vec::new();
             if self.is_op("(") {
                 loop {
                     self.expect_op("(")?;
-                    let begin = self.parse_admin_check_handle()?;
+                    let begin = self.parse_int64_num()?;
                     self.expect_op(",")?;
-                    let end = self.parse_admin_check_handle()?;
+                    let end = self.parse_int64_num()?;
                     self.expect_op(")")?;
                     handle_ranges.push(AdminCheckHandleRange { begin, end });
                     if self.is_op(",") {
@@ -292,16 +239,8 @@ impl<'sql> Parser<'sql> {
         self.expect_kw(kw::ADMIN)?;
         self.expect_kw(operation)?;
         self.expect_kw(kw::INDEX)?;
-        // go's `tableName` production takes the lexer's identifier (or
-        // quoted-identifier) token only: a KEYWORD token in the table
-        // position is a syntax error AT it (oracle: ADMIN CLEANUP INDEX
-        // LOCK adm ib errors at LOCK, column 24, not after consuming it as
-        // the table name).
-        if self.peek().kind != TokenKind::Ident {
-            return Err(self.err_here(""));
-        }
         let table = self.parse_table_name()?;
-        let index = self.parse_name_or_keyword()?;
+        let index = self.parse_identifier()?;
         Ok(AdminRecoverIndexStmt { table, index })
     }
 
@@ -317,8 +256,7 @@ impl<'sql> Parser<'sql> {
             false
         };
         self.expect_kw(kw::BDR)?;
-        // Go consumes the noun token without checking that it spells ROLE.
-        self.advance();
+        self.expect_kw(kw::ROLE)?;
         if !is_set {
             return Ok(AdminStmt::UnsetBdrRole);
         }
@@ -351,29 +289,11 @@ impl<'sql> Parser<'sql> {
             Ok(AdminReloadKind::Bindings)
         } else if self.is_kw(kw::CLUSTER) {
             self.advance();
-            if self.is_kw(kw::BINDINGS) {
-                self.advance();
-            }
+            self.expect_kw(kw::BINDINGS)?;
             Ok(AdminReloadKind::ClusterBindings)
         } else {
             Err(self.err_here("unsupported ADMIN RELOAD target"))
         }
-    }
-
-    /// Parses the unsigned integer tokens Go converts into signed handle
-    /// endpoints and rejects values above `i64::MAX`.
-    fn parse_admin_check_handle(&mut self) -> PResult<i64> {
-        let token = self.peek().clone();
-        if token.kind != TokenKind::IntLit {
-            return Err(self.err_here("expected an ADMIN CHECK INDEX integer handle"));
-        }
-        self.advance();
-        let value: u64 = token.text.parse().map_err(|_| {
-            self.err_here("ADMIN CHECK INDEX handle is out of range for signed 64-bit")
-        })?;
-        value.try_into().map_err(|_| {
-            self.err_here("ADMIN CHECK INDEX handle is out of range for signed 64-bit")
-        })
     }
 
     /// Parses `ADMIN SHOW SLOW {RECENT | TOP [INTERNAL | ALL]} count`.
@@ -381,12 +301,6 @@ impl<'sql> Parser<'sql> {
         self.expect_kw(kw::ADMIN)?;
         self.expect_kw(kw::SHOW)?;
         self.expect_kw(kw::SLOW)?;
-        if self.at_eof() || self.is_op(";") {
-            return Ok(AdminShowSlowStmt {
-                mode: AdminShowSlowMode::Top(AdminShowSlowTopScope::Default),
-                count: 0,
-            });
-        }
         let mode = if self.is_kw(kw::RECENT) {
             self.advance();
             AdminShowSlowMode::Recent
@@ -405,15 +319,7 @@ impl<'sql> Parser<'sql> {
         } else {
             return Err(self.err_here("expected RECENT or TOP after ADMIN SHOW SLOW"));
         };
-        let token = self.peek().clone();
-        if token.kind != TokenKind::IntLit {
-            return Err(self.err_here("expected an integer count after ADMIN SHOW SLOW mode"));
-        }
-        self.advance();
-        let count = token
-            .text
-            .parse()
-            .map_err(|_| self.err_here("expected an integer count after ADMIN SHOW SLOW mode"))?;
+        let count = self.parse_length_num()?;
         Ok(AdminShowSlowStmt { mode, count })
     }
 
@@ -425,10 +331,7 @@ impl<'sql> Parser<'sql> {
         self.expect_kw(kw::DDL)?;
         self.expect_kw(kw::JOBS)?;
         let job_number = if self.peek().kind == TokenKind::IntLit {
-            let token = self.bump();
-            token.text.parse().map_err(|_| {
-                self.err_here("ADMIN SHOW DDL JOBS number is out of signed 64-bit range")
-            })?
+            self.parse_int64_num()?
         } else {
             0
         };
@@ -452,52 +355,31 @@ impl<'sql> Parser<'sql> {
         self.expect_kw(kw::DDL)?;
         self.expect_kw(kw::JOB)?;
         self.expect_kw(kw::QUERIES)?;
-        if self.is_kw(kw::LIMIT) {
+        if !self.is_kw(kw::LIMIT) {
+            return Ok(AdminShowDdlJobQueriesStmt::JobIds(self.parse_num_list()?));
+        }
+        self.advance();
+        let first = self.parse_length_num()?;
+        let (offset, count) = if self.is_op(",") {
             self.advance();
-            let mut count = 0;
-            let mut offset = 0;
-            if self.peek().kind == TokenKind::IntLit {
-                count =
-                    self.bump().text.parse().map_err(|_| {
-                        self.err_here("DDL job query LIMIT integer is out of range")
-                    })?;
-                if self.is_op(",") {
-                    self.advance();
-                    offset = count;
-                    if self.peek().kind == TokenKind::IntLit {
-                        count = self.bump().text.parse().map_err(|_| {
-                            self.err_here("DDL job query LIMIT integer is out of range")
-                        })?;
-                    }
-                } else if self.is_kw(kw::OFFSET) {
-                    self.advance();
-                    if self.peek().kind == TokenKind::IntLit {
-                        offset = self.bump().text.parse().map_err(|_| {
-                            self.err_here("DDL job query LIMIT integer is out of range")
-                        })?;
-                    }
-                }
-            }
-            return Ok(AdminShowDdlJobQueriesStmt::Limit { offset, count });
-        }
+            (first, self.parse_length_num()?)
+        } else if self.is_kw(kw::OFFSET) {
+            self.advance();
+            (self.parse_length_num()?, first)
+        } else {
+            (0, first)
+        };
+        Ok(AdminShowDdlJobQueriesStmt::Limit { offset, count })
+    }
 
-        let mut job_ids = Vec::new();
-        loop {
-            if self.peek().kind == TokenKind::IntLit {
-                job_ids.push(
-                    self.bump()
-                        .text
-                        .parse()
-                        .map_err(|_| self.err_here("DDL job query ID is out of range"))?,
-                );
-            }
-            if self.is_op(",") {
-                self.advance();
-            } else {
-                break;
-            }
+    /// Go `NumList`.
+    pub(crate) fn parse_num_list(&mut self) -> PResult<Vec<i64>> {
+        let mut numbers = vec![self.parse_int64_num()?];
+        while self.is_op(",") {
+            self.advance();
+            numbers.push(self.parse_int64_num()?);
         }
-        Ok(AdminShowDdlJobQueriesStmt::JobIds(job_ids))
+        Ok(numbers)
     }
 
     /// Parses Go's value-less `ADMIN SHOW DDL` leaf after its typed JOBS and
@@ -509,38 +391,36 @@ impl<'sql> Parser<'sql> {
         Ok(AdminStmt::ShowDdl)
     }
 
-    /// Detects only Go's `ADMIN SHOW table NEXT_ROW_ID` production.
-    fn is_admin_show_next_row_id(&self) -> bool {
-        if !(self.is_kw(kw::ADMIN) && self.is_kw_at(1, kw::SHOW)) {
-            return false;
-        }
-        let mut offset = 2;
-        if self.is_op_at(offset, "*") && self.is_op_at(offset + 1, ".") {
-            offset += 3;
-        } else {
-            if !crate::is_table_name_first_token(self.peek_n(offset)) {
-                return false;
-            }
-            offset += 1;
-            if self.is_op_at(offset, ".") && !self.is_op_at(offset + 1, "*") {
-                offset += 2;
-            }
-        }
-        self.is_kw_at(offset, kw::NEXT_ROW_ID)
-    }
-
-    /// Parses the typed table payload selected by
-    /// [`Self::is_admin_show_next_row_id`].
+    /// Go's `ADMIN SHOW table NEXT_ROW_ID`.
     fn parse_admin_show_next_row_id(&mut self) -> PResult<AdminShowNextRowIdStmt> {
         self.expect_kw(kw::ADMIN)?;
         self.expect_kw(kw::SHOW)?;
         let table = self.parse_table_name()?;
-        if !self.is_kw(kw::NEXT_ROW_ID) {
-            // go consumed the whole input (NEXT_ROW_ID taken as the table
-            // name) and failed AT EOF: column 22, near EMPTY.
-            return Err(self.err_at_eof("expected NEXT_ROW_ID"));
-        }
         self.expect_kw(kw::NEXT_ROW_ID)?;
         Ok(AdminShowNextRowIdStmt { table })
     }
 }
+
+/// The leading words of the `ADMIN` commands, to find where a statement of
+/// none of them goes wrong.
+const ADMIN_HEADS: &[&[tidb_lexer::KeywordId]] = &[
+    &[kw::ADMIN, kw::ALTER, kw::DDL, kw::JOBS],
+    &[kw::ADMIN, kw::CANCEL, kw::DDL, kw::JOBS],
+    &[kw::ADMIN, kw::CAPTURE, kw::BINDINGS],
+    &[kw::ADMIN, kw::CLEANUP, kw::INDEX],
+    &[kw::ADMIN, kw::CLEANUP, kw::TABLE, kw::LOCK],
+    &[kw::ADMIN, kw::CREATE, kw::WORKLOAD],
+    &[kw::ADMIN, kw::EVOLVE, kw::BINDINGS],
+    &[kw::ADMIN, kw::FLUSH, kw::BINDINGS],
+    &[kw::ADMIN, kw::FLUSH, kw::GLOBAL, kw::PLAN_CACHE],
+    &[kw::ADMIN, kw::FLUSH, kw::INSTANCE, kw::PLAN_CACHE],
+    &[kw::ADMIN, kw::FLUSH, kw::PLAN_CACHE],
+    &[kw::ADMIN, kw::FLUSH, kw::SESSION, kw::PLAN_CACHE],
+    &[kw::ADMIN, kw::PAUSE, kw::DDL, kw::JOBS],
+    &[kw::ADMIN, kw::REPAIR, kw::TABLE],
+    &[kw::ADMIN, kw::RESUME, kw::DDL, kw::JOBS],
+    &[kw::ADMIN, kw::SET, kw::BDR],
+    &[kw::ADMIN, kw::SHOW, kw::BDR, kw::ROLE],
+    &[kw::ADMIN, kw::SHOW, kw::DDL, kw::JOB, kw::QUERIES],
+    &[kw::ADMIN, kw::UNSET, kw::BDR],
+];

@@ -17,19 +17,9 @@
 use prometheus::{CounterVec, HistogramOpts, HistogramVec, Opts};
 use std::sync::LazyLock;
 
-fn register<C: prometheus::core::Collector + Clone + 'static>(
-    collector: prometheus::Result<C>,
-) -> C {
-    let collector = collector.expect("valid TopSQL metric definition");
-    prometheus::default_registry()
-        .register(Box::new(collector.clone()))
-        .expect("TopSQL metric registered once");
-    collector
-}
-
 /// Go `TopSQLIgnoredCounter` (`pkg/metrics`).
 pub static TOPSQL_IGNORED_TOTAL: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new(
             "tidb_topsql_ignored_total",
             "Counter of ignored top-sql metrics (register-sql, register-plan, collect-data and report-data), normally it should be 0.",
@@ -40,7 +30,7 @@ pub static TOPSQL_IGNORED_TOTAL: LazyLock<CounterVec> = LazyLock::new(|| {
 
 /// Go `TopSQLReportDurationHistogram` (`pkg/metrics`).
 pub static TOPSQL_REPORT_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_topsql_report_duration_seconds",
             "Bucket histogram of reporting time (s) to the top-sql agent",
@@ -52,7 +42,7 @@ pub static TOPSQL_REPORT_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
 
 /// Go `TopSQLReportDataHistogram` (`pkg/metrics`).
 pub static TOPSQL_REPORT_DATA: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_topsql_report_data_total",
             "Bucket histogram of reporting records/sql/plan count to the top-sql agent.",

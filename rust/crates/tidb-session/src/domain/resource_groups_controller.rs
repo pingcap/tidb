@@ -173,12 +173,7 @@ pub fn bind_resource_groups_controller(
     domain: &tidb_domain_core::domain::Domain,
     controller: &Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController>,
 ) {
-    let runtime = Arc::clone(controller);
-    domain.install_resource_group_runtime_state(Arc::new(move |name: &str| {
-        runtime
-            .get_resource_group_runtime_state(name)
-            .map(|state| state.has_limited_burst)
-    }));
+    domain.install_resource_group_runtime_state(controller.clone());
     domain.install_ru_version_provider(Arc::new(DomainRuVersion(Arc::clone(controller))));
 }
 

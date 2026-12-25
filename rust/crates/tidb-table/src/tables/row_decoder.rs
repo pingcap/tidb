@@ -720,7 +720,7 @@ impl RowDecoder {
             // already final, so there is nothing left to evaluate.
             return Ok(());
         };
-        crate::generated_column::materialize_with(
+        let evaluated = crate::generated_column::materialize_with(
             evaluation_columns,
             &mut row.values,
             false,
@@ -746,12 +746,36 @@ impl RowDecoder {
                 };
                 cast.map_err(|error| KvTableError::Mysql(error.to_mysql_error()))
             },
-        )?;
+        );
+        if let Err(error) = evaluated {
+            return Err(self.qualify_error(error, evaluation_columns, row));
+        }
         for offset in &self.generated_offsets {
             row.by_id
                 .insert(self.columns[*offset].read().id, row.values[*offset].clone());
         }
         Ok(())
+    }
+
+    fn qualify_error(
+        &self,
+        error: KvTableError,
+        columns: &[crate::column::Column],
+        row: &DecodedRow,
+    ) -> KvTableError {
+        match (error, self.context.qualifier()) {
+            (KvTableError::Generation { column, detail, eval: eval @ Some(_) }, Some(qualifier)) => {
+                crate::generated_column::qualify_error(
+                    crate::generated_column::GenerationError { column, detail, eval },
+                    columns,
+                    &row.values,
+                    self.context.expression(),
+                    qualifier.to_owned(),
+                )
+                .into()
+            }
+            (error, _) => error,
+        }
     }
 
     /// Decodes a record `key`/`value` into its handle and row.
@@ -1107,7 +1131,7 @@ mod tests {
         let columns: Vec<_> = ids.iter().zip(&types).map(|(id, field)| column(*id, field.clone())).collect();
         let nulls = vec![Datum::Null; types.len()];
         let handle = TableHandle::Int(7);
-        for zone in [SessionTimeZone::utc(), SessionTimeZone::Named(chrono_tz::Tz::Asia__Shanghai)] {
+        for zone in [SessionTimeZone::utc(), SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("Asia/Shanghai").unwrap())] {
             let table = TableCommon::new(21, columns.clone());
             let values = decoded_both_ways(&table, &handle, &encode(&zone, &ids, &stored), &zone);
             for ((value, stored), field) in values.iter().zip(&stored).zip(&types) {

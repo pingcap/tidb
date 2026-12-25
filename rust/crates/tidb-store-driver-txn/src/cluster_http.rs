@@ -48,6 +48,30 @@ pub fn internal_http_client(
     Ok(client)
 }
 
+/// Go `util.InternalHTTPSchema()`: the scheme [`internal_http_client`]'s
+/// requests use.
+#[must_use]
+pub fn internal_http_schema(security: &tidb_pd_client::ClusterSecurity) -> &'static str {
+    if security.is_tls_enabled() {
+        "https"
+    } else {
+        "http"
+    }
+}
+
+/// Go `config.GetGlobalConfig().Security.ClusterSecurity()`.
+#[must_use]
+pub fn global_cluster_security() -> tidb_pd_client::ClusterSecurity {
+    let config = tidb_config::config_tree::config::get_global_config();
+    let security = &config.security;
+    tidb_pd_client::ClusterSecurity::new(
+        security.cluster_ssl_ca.clone(),
+        security.cluster_ssl_cert.clone(),
+        security.cluster_ssl_key.clone(),
+        security.cluster_verify_cn.clone(),
+    )
+}
+
 /// A client over Go's `http.DefaultTransport`, whose `Proxy` is
 /// `ProxyFromEnvironment`: `HTTP_PROXY` / `HTTPS_PROXY` (upper case first)
 /// minus `NO_PROXY`, never for a loopback host -- and never the operating

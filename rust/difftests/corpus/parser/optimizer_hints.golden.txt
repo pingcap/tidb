@@ -14,7 +14,7 @@ SELECT /*+ USE_INDEX_MERGE(`t` `idx1`, `idx2`)*/ `a` FROM `t`
 SELECT /*+ STRAIGHT_JOIN()*/ `a` FROM `t`
 #END
 #IDX 5
-SELECT /*+ STRAIGHT_JOIN()*/ `a` FROM `t`
+SELECT `a` FROM `t`
 #END
 #IDX 6
 SELECT /*+ NO_DECORRELATE()*/ `a` FROM `t`

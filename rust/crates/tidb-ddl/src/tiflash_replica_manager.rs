@@ -601,11 +601,11 @@ impl TiFlashReplicaManager {
                 // Go `updateTiFlashWriteStores`: the TiFlash read nodes are
                 // ignored, every other store is a TiKV one.
                 Ok(tikv_stats) => {
-                    let is_tiflash = tidb_domain_infosync::tiflash_manager::is_tiflash_http_resp;
+                    let is_tiflash = tidb_util_engine::is_tiflash_http_resp;
                     let (tiflash_stores, tikv_stores): (Vec<_>, Vec<_>) = tikv_stats
                         .stores
                         .into_iter()
-                        .filter(|store| !is_tiflash(&store.store) || is_tiflash_write_http_resp(&store.store))
+                        .filter(|store| !is_tiflash(&store.store) || tidb_util_engine::is_tiflash_write_http_resp(&store.store))
                         .partition(|store| is_tiflash(&store.store));
                     state.ctx.tiflash_stores = tiflash_stores;
                     state.ctx.tikv_stores = tikv_stores;
@@ -862,16 +862,6 @@ impl Drop for TiFlashReplicaManager {
         let _scope = self.scope.as_ref().map(KeyspaceScope::enter);
         tidb_domain_infosync::info_syncer::clean_tiflash_progress_cache();
     }
-}
-
-/// Go `engine.IsTiFlashWriteHTTPResp`: a TiFlash node under the classic
-/// kernel or a TiFlash write node under the next-gen one, never a TiFlash
-/// compute node.
-fn is_tiflash_write_http_resp(store: &pd_http::MetaStore) -> bool {
-    store
-        .labels
-        .iter()
-        .any(|label| label.key == "engine" && label.value == "tiflash")
 }
 
 /// zap `zap.Error(err)`.

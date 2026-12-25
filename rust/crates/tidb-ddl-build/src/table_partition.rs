@@ -182,7 +182,7 @@ pub fn build_table_partition_info(
         allocate_id,
         ctx,
     )?;
-    fill_stored_bounds(partitioning, &spec, &mut definitions, ctx)?;
+    fill_stored_bounds(&partitioning.definitions, &spec.kind, &mut definitions, ctx)?;
     let info = partition_info_for(partitioning, &spec, expr_text, definitions);
     Ok((spec, info))
 }
@@ -241,325 +241,286 @@ fn build_table_partitioning_inner(
         ));
     }
 
-    // Go `generatePartitionDefinitionsFromInterval`: INTERVAL expands into
-    // ordinary RANGE definitions right after `checkColumnsPartitionType` and
-    // the partition expression's own checks, and the expansion is then built
-    // like a written clause.
-    if method.interval.is_some() {
-        let mut column = None;
-        let mut unsigned = false;
-        if let Some(expr) = &method.expr {
-            let (_, built, _, _) = build_partition_expression(
+    // The partition expression with Go `checkPartitionFuncValid`, or the
+    // column list with `checkColumnsPartitionType`.
+    let mut unresolved_with_keys = false;
+    let (expr_text, built, dependencies, field_types) = match &method.expr {
+        Some(expr) => {
+            let (text, built, dependencies, _) = build_partition_expression(
                 expr,
                 names,
                 types,
                 &ctx.get_expr_ctx().get_eval_ctx().time_zone(),
                 ctx.get_expr_ctx().get_eval_ctx().like_default_escape(),
             )?;
-            unsigned = tidb_table::partition_fold::is_part_expr_unsigned(&built);
-        } else if let [path] = method.columns.as_slice() {
-            let name = path.last().ok_or_else(|| {
-                tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_WRONG_TYPE_COLUMN_VALUE
-                        .gen_with_stack_by_args(&[]),
-                )
-            })?;
-            let offset = names
+            (text, built, dependencies, Vec::new())
+        }
+        None => {
+            let (dependencies, field_types) = if method.kind == PartitionType::KEY {
+                let (dependencies, unresolved) =
+                    build_key_partition_columns(&method.columns, names, types, handle_offsets, indexes)?;
+                unresolved_with_keys = unresolved;
+                (dependencies, Vec::new())
+            } else {
+                resolve_partition_columns(&method.columns, names, types)?
+            };
+            // A column list has no expression to evaluate.
+            let none = tidb_expr::expression::Expression::Constant(
+                tidb_expr::expression::Constant::new(Datum::Null, FieldType::new(FieldTypeCode::LongLong)),
+            );
+            (String::new(), none, dependencies, field_types)
+        }
+    };
+    let unsigned = tidb_table::partition_fold::is_part_expr_unsigned(&built);
+    let generated = match &method.interval {
+        Some(_) => Some(super::partition_interval::generate_partition_definitions_from_interval(
+            partitioning,
+            field_types.first(),
+            unsigned,
+            ctx,
+        )?),
+        None => None,
+    };
+    let partitions = build_partition_definitions_info(
+        method.kind,
+        &field_types,
+        unsigned,
+        generated.as_deref().unwrap_or(&partitioning.definitions),
+        method.count,
+        allocate_id,
+        ctx,
+    )?;
+    let dependency_offsets = dependencies
+        .iter()
+        .map(|name| {
+            names
                 .iter()
                 .position(|candidate| candidate.go_lower_eq(name))
-                .ok_or_else(|| {
-                    tidb_terror::MysqlError::from_terror(
-                        &tidb_dbterror::ERR_FIELD_NOT_FOUND_PART
-                            .gen_with_stack_by_args(&[]),
-                    )
-                })?;
-            if !super::table_partition_list::list_columns_type_allowed(&types[offset]) {
-                return Err(tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_NOT_ALLOWED_TYPE_IN_PARTITION
-                        .gen_with_stack_by_args(&[(name.clone()).to_string().into()]),
-                ));
-            }
-            column = Some(&types[offset]);
-        }
-        let definitions =
-            super::partition_interval::generate_partition_definitions_from_interval(partitioning, column, unsigned, ctx)?;
-        let mut expanded = partitioning.clone();
-        expanded.definitions = definitions;
-        expanded.method.interval = None;
-        expanded.subpartition = None;
-        return build_table_partitioning_inner(
-            &expanded,
-            source_table,
-            stored_names,
-            names,
-            types,
-            indexes,
-            handle_offsets,
-            allocate_id,
-            ctx,
-        );
-    }
-
-    if method.kind == PartitionType::KEY {
-        // Go's order, which four separate errors depend on:
-        //   phase 1 `buildTablePartitionInfo` -- resolve the column list,
-        //     `checkColumnsPartitionType` (1488/1659), then
-        //     `buildHashPartitionDefinitions`, whose FIRST act is the
-        //     partition-count cap (1499, `partition.go:1455`);
-        //   phase 2 `checkPartitionDefinitionConstraints` -- 1517, 1499,
-        //     1652, then `checkPartitionByHash`'s 1504;
-        //   last, `checkPartitioningKeysConstraints` -- 1105 and 1503.
-        let (dependencies, unresolved_with_keys) =
-            build_key_partition_columns(&method.columns, names, types, handle_offsets, indexes)?;
-        let definitions =
-            build_hash_partition_definitions(partitioning, method.count, allocate_id, ctx)?;
-        check_partition_name_unique(&definitions)?;
-        if definitions.len() as u64 > MAX_PARTITIONS {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_TOO_MANY_PARTITIONS.gen_with_stack_by_args(&[]),
-            ));
-        }
-        check_partition_columns_unique(&dependencies)?;
-        if definitions.is_empty() {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_ast::ast_errors::ERR_NO_PARTS
-                    .gen_with_stack_by_args(&["partitions".into()]),
-            ));
-        }
-        if unresolved_with_keys {
-            return Err(tidb_terror::MysqlError::unknown("Table partition metadata not correct, neither partition expression or list of partition columns"));
-        }
-        let dependency_offsets = dependencies
-            .iter()
-            .map(|name| {
-                names
-                    .iter()
-                    .position(|candidate| candidate.go_lower_eq(name))
-                    .expect("KEY names resolved above")
-            })
-            .collect::<Vec<_>>();
-        let indexes = apply_update_indexes(partitioning, indexes, handle_offsets)?;
-        check_unique_keys_include_partition_columns(&indexes, names, handle_offsets, &dependency_offsets)?;
-        let spec = PartitionExpr {
-            kind: PartitionKind::Key,
-            expr: tidb_expr::expression::Expression::Constant(
-                tidb_expr::expression::Constant::new(
-                    tidb_datatype::Datum::Null,
-                    FieldType::new(FieldTypeCode::LongLong),
-                ),
-            ),
-            dependencies,
-        };
-        return Ok((spec, definitions, String::new()));
-    }
-
-    if method.kind == PartitionType::LIST && method.expr.is_none() {
-        let mut definitions = Vec::with_capacity(partitioning.definitions.len());
-        let (dependencies, kind) = super::table_partition_list::build_list_columns_values(
-            &method.columns,
-            &partitioning.definitions,
-            names,
-            types,
-            ctx,
-            &mut definition_tail(partitioning, &mut definitions, allocate_id, ctx, false),
-        )?;
-        check_partition_name_unique(&definitions)?;
-        if definitions.len() as u64 > MAX_PARTITIONS {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_TOO_MANY_PARTITIONS.gen_with_stack_by_args(&[]),
-            ));
-        }
-        check_partition_columns_unique(&dependencies)?;
-        let dependency_offsets = dependencies
-            .iter()
-            .map(|name| {
-                names
-                    .iter()
-                    .position(|candidate| candidate.go_lower_eq(name))
-                    .expect("LIST COLUMNS names resolved above")
-            })
-            .collect::<Vec<_>>();
-        let indexes = apply_update_indexes(partitioning, indexes, handle_offsets)?;
-        check_unique_keys_include_partition_columns(&indexes, names, handle_offsets, &dependency_offsets)?;
-        let spec = PartitionExpr {
-            kind,
-            expr: tidb_expr::expression::Expression::Constant(
-                tidb_expr::expression::Constant::new(
-                    tidb_datatype::Datum::Null,
-                    FieldType::new(FieldTypeCode::LongLong),
-                ),
-            ),
-            dependencies,
-        };
-        return Ok((spec, definitions, String::new()));
-    }
-
-    if method.kind == PartitionType::RANGE && method.expr.is_none() {
-        let mut definitions = Vec::with_capacity(partitioning.definitions.len());
-        let (dependencies, field_types, less_than) =
-            super::table_partition_range::build_range_columns_bounds(
-                &method.columns,
-                &partitioning.definitions,
-                names,
-                types,
-                ctx,
-                &mut definition_tail(partitioning, &mut definitions, allocate_id, ctx, true),
-            )?;
-        // Go `checkPartitionDefinitionConstraints` order: 1517, 1499, 1652,
-        // and only then `checkPartitionByRange`'s 1493.
-        check_partition_name_unique(&definitions)?;
-        if definitions.len() as u64 > MAX_PARTITIONS {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_TOO_MANY_PARTITIONS.gen_with_stack_by_args(&[]),
-            ));
-        }
-        check_partition_columns_unique(&dependencies)?;
-        super::table_partition_range::check_partition_by_range_err();
-        super::table_partition_range::check_partition_by_range(
-            &less_than,
-            &field_types,
-        )?;
-        let dependency_offsets = dependencies
-            .iter()
-            .map(|name| {
-                names
-                    .iter()
-                    .position(|candidate| candidate.go_lower_eq(name))
-                    .expect("RANGE COLUMNS names resolved above")
-            })
-            .collect::<Vec<_>>();
-        let indexes = apply_update_indexes(partitioning, indexes, handle_offsets)?;
-        check_unique_keys_include_partition_columns(&indexes, names, handle_offsets, &dependency_offsets)?;
-        let spec = PartitionExpr {
-            kind: PartitionKind::RangeColumns {
-                less_than,
-                field_types,
-            },
-            expr: tidb_expr::expression::Expression::Constant(
-                tidb_expr::expression::Constant::new(
-                    tidb_datatype::Datum::Null,
-                    FieldType::new(FieldTypeCode::LongLong),
-                ),
-            ),
-            dependencies,
-        };
-        return Ok((spec, definitions, String::new()));
-    }
-
-    let Some(expr) = &method.expr else {
-        // A column list rather than an expression is Go's KEY-shaped path
-        // (`HASH COLUMNS`), which this tier does not route.
-        let name = method.kind.sql();
-        return Err(tidb_terror::MysqlError::unknown(format!(
-            "CREATE TABLE ... PARTITION BY {name} COLUMNS is not supported by this node"
-        )));
-    };
-    let (expr_text, built, dependencies, dependency_offsets) = build_partition_expression(
-        expr,
-        names,
-        types,
-        &ctx.get_expr_ctx().get_eval_ctx().time_zone(),
-        ctx.get_expr_ctx().get_eval_ctx().like_default_escape(),
-    )?;
-    // `deferred` carries the LIST duplicate-constant refusal (1495) that Go
-    // raises from `checkPartitionByList`, i.e. after 1517 and 1499.
-    let mut written = Vec::with_capacity(partitioning.definitions.len());
-    let (kind, definitions, deferred) = match method.kind {
-        PartitionType::RANGE => {
-            let (less_than, unsigned) = super::table_partition_range::build_range_bounds(
-                &built,
-                &partitioning.definitions,
-                ctx,
-                &mut definition_tail(partitioning, &mut written, allocate_id, ctx, true),
-            )?;
-            (
-                PartitionKind::Range {
-                    less_than,
-                    unsigned,
-                },
-                written,
-                None,
-            )
-        }
-        PartitionType::LIST => {
-            let (kind, duplicate) = tidb_table::partition_fold::build_list_values(
-                &built,
-                &partitioning.definitions,
-                ctx,
-                &mut definition_tail(partitioning, &mut written, allocate_id, ctx, false),
-            )?;
-            (kind, written, duplicate)
-        }
-        _ => (
-            PartitionKind::Hash,
-            build_hash_partition_definitions(partitioning, method.count, allocate_id, ctx)?,
-            None,
-        ),
-    };
-    check_partition_name_unique(&definitions)?;
-    if definitions.len() as u64 > MAX_PARTITIONS {
-        return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_TOO_MANY_PARTITIONS.gen_with_stack_by_args(&[]),
-        ));
-    }
-    // Go checks the partition definition constraints before
-    // `checkPartitionFuncType` (`create_table.go:517-533`).  Keep the same
-    // order: malformed VALUES (including an early MAXVALUE or a non-integer
-    // LIST bound) must win over a non-integral partition expression.
-    if let Some(table) = source_table {
-        // Go builds the written expression again here, against the table.
-        let resolver = TableColumnResolver::with_like_default_escape(
-            names,
-            types,
-            ctx.get_expr_ctx().get_eval_ctx().time_zone(),
-            ctx.get_expr_ctx().get_eval_ctx().like_default_escape(),
-        )
-        .with_source_table(table);
-        let rebuilt = tidb_expr::column_resolver::rewrite_expr_resolved(expr, &resolver);
-        if let (Err(_), Some(missing)) = (rebuilt, resolver.missing_name()) {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
-                    go_to_lower(&missing).into(),
-                    "expression".to_owned().into(),
-                ]),
-            ));
-        }
-    }
-    check_partition_expression_type(expr, &built, stored_names)?;
-    // Go's type-specific branch of `checkPartitionDefinitionConstraints`,
-    // which runs AFTER 1517 and 1499: `checkPartitionByRange` is where 1493
-    // lives, so a duplicate partition name beside a non-increasing bound
-    // reports the duplicate, as Go does.
-    if let PartitionKind::Range {
-        less_than,
-        unsigned,
-    } = &kind
-    {
-        super::table_partition_range::check_partition_by_range_err();
-        super::table_partition_range::check_range_partition_value(less_than, *unsigned)?;
-    }
-    if let Some(duplicate) = deferred {
-        return Err(duplicate);
-    }
-    // Go `checkNoHashPartitions`. The parser now rejects a written
-    // `PARTITIONS 0` itself (as Go's does), so this check is defensive:
-    // no SQL text reaches it with zero definitions.
-    if definitions.is_empty() {
-        return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_ast::ast_errors::ERR_NO_PARTS
-                .gen_with_stack_by_args(&["partitions".into()]),
-        ));
-    }
+                .expect("the partition columns were resolved")
+        })
+        .collect::<Vec<_>>();
     let indexes = apply_update_indexes(partitioning, indexes, handle_offsets)?;
     check_unique_keys_include_partition_columns(&indexes, names, handle_offsets, &dependency_offsets)?;
 
-    let spec = PartitionExpr {
-        kind,
-        expr: built,
-        dependencies,
-    };
-    Ok((spec, definitions, expr_text))
+    let columns = if method.expr.is_some() { &[][..] } else { dependencies.as_slice() };
+    let (definitions, kind) = partitions.check_constraints(columns)?;
+
+    if let Some(expr) = &method.expr {
+        if let Some(table) = source_table {
+            // Go builds the written expression again here, against the table.
+            let resolver = TableColumnResolver::with_like_default_escape(
+                names,
+                types,
+                ctx.get_expr_ctx().get_eval_ctx().time_zone(),
+                ctx.get_expr_ctx().get_eval_ctx().like_default_escape(),
+            )
+            .with_source_table(table);
+            let rebuilt = tidb_expr::column_resolver::rewrite_expr_resolved(expr, &resolver);
+            if let (Err(_), Some(missing)) = (rebuilt, resolver.missing_name()) {
+                return Err(MysqlError::from_terror(
+                    &tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
+                        go_to_lower(&missing).into(),
+                        "expression".to_owned().into(),
+                    ]),
+                ));
+            }
+        }
+        check_partition_expression_type(expr, &built, stored_names)?;
+    }
+    // Go `getPartitionColSlices`, from CREATE TABLE's
+    // `checkPartitioningKeysConstraints`.
+    if unresolved_with_keys && source_table.is_some() {
+        return Err(MysqlError::unknown("Table partition metadata not correct, neither partition expression or list of partition columns"));
+    }
+    Ok((PartitionExpr { kind, expr: built, dependencies }, definitions, expr_text))
 }
+
+/// Go `checkColumnsPartitionType` for RANGE COLUMNS and LIST COLUMNS: the
+/// listed columns' names and types.
+fn resolve_partition_columns(
+    columns: &[tidb_ast::NamePath],
+    names: &[String],
+    types: &[FieldType],
+) -> Result<(Vec<String>, Vec<FieldType>), MysqlError> {
+    columns
+        .iter()
+        .map(|path| {
+            let name = path.last().map(ToString::to_string).unwrap_or_default();
+            let offset = names
+                .iter()
+                .position(|candidate| candidate.go_lower_eq(&name))
+                .ok_or_else(|| {
+                    MysqlError::from_terror(
+                        &tidb_dbterror::ERR_FIELD_NOT_FOUND_PART.gen_with_stack_by_args(&[]),
+                    )
+                })?;
+            if !super::table_partition_list::list_columns_type_allowed(&types[offset]) {
+                return Err(MysqlError::from_terror(
+                    &tidb_dbterror::ERR_NOT_ALLOWED_TYPE_IN_PARTITION
+                        .gen_with_stack_by_args(&[name.into()]),
+                ));
+            }
+            Ok((name, types[offset].clone()))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(|columns| columns.into_iter().unzip())
+}
+
+/// The definitions of one partitioning, built but not yet checked against
+/// each other (Go `buildPartitionDefinitionsInfo`'s answer).
+pub(crate) struct BuiltPartitions {
+    pub(crate) definitions: Vec<StoredDefinition>,
+    values: BuiltValues,
+}
+
+enum BuiltValues {
+    /// HASH and KEY definitions have no values.
+    Kind(PartitionKind),
+    Range { less_than: Vec<Result<RangeBound, MysqlError>>, unsigned: bool },
+    /// A LIST kind, and the 1495 of a repeated value.
+    List(PartitionKind, Option<MysqlError>),
+}
+
+/// Go `buildPartitionDefinitionsInfo` over `kind` partitioning: the written
+/// definitions with their values evaluated, checked one definition at a time.
+/// `field_types` are the types of a COLUMNS list, empty for an expression;
+/// `count` is HASH and KEY's number of partitions.
+///
+/// # Errors
+///
+/// What is wrong with one definition alone: its clause (1479, 1480, 1653,
+/// 1657), a value (1054, 1563, 1564, 1566, 1654, 1697), its comment's or
+/// name's length (1793, 1059); or 1499 for HASH and KEY.
+pub(crate) fn build_partition_definitions_info(
+    kind: PartitionType,
+    field_types: &[FieldType],
+    unsigned: bool,
+    written: &[PartitionDefinition],
+    count: u64,
+    allocate_id: &mut dyn FnMut() -> i64,
+    ctx: &tidb_metabuild::Context,
+) -> Result<BuiltPartitions, MysqlError> {
+    let mut definitions = Vec::with_capacity(written.len());
+    let mut definition_tail = |ordinal: usize| {
+        let definition = &written[ordinal];
+        // Go validates the comment length only in its RANGE loop; the LIST
+        // loop and `buildHashPartitionDefinitions` store what was written.
+        let comment = partition_definition_comment(definition, ctx, kind == PartitionType::RANGE)?;
+        check_too_long_table(&definition.name)?;
+        // LIST COLUMNS stores its values already evaluated, unchecked.
+        let written_values = match &definition.clause {
+            PartitionDefinitionClause::LessThan(values) => values.as_slice(),
+            PartitionDefinitionClause::In(values) if field_types.is_empty() => values.as_slice(),
+            _ => &[],
+        };
+        for value in written_values {
+            if let PartitionValue::Expr(expr) = value {
+                check_partition_expr_allowed(expr, None)?;
+            }
+        }
+        // `LessThan` / `InValues` are filled by `fill_stored_bounds`; the
+        // storage class is resolved from the table's ENGINE_ATTRIBUTE once
+        // the table is built (`rebuildStorageClassForPartitions`).
+        definitions.push(StoredDefinition {
+            id: allocate_id(),
+            name: tidb_ast::CiString::from(definition.name.as_str()),
+            comment,
+            placement_policy_ref: partition_definition_placement(definition)
+                .map(tidb_model::GoShared::new),
+            ..StoredDefinition::default()
+        });
+        Ok(())
+    };
+    let columns = !field_types.is_empty();
+    let values = match kind {
+        PartitionType::RANGE if columns => {
+            BuiltValues::Kind(PartitionKind::RangeColumns {
+                less_than: super::table_partition_range::build_range_columns_bounds(
+                    field_types,
+                    written,
+                    ctx,
+                    &mut definition_tail,
+                )?,
+                field_types: field_types.to_vec(),
+            })
+        }
+        PartitionType::RANGE => BuiltValues::Range {
+            less_than: super::table_partition_range::build_range_bounds(
+                written,
+                unsigned,
+                ctx,
+                &mut definition_tail,
+            )?,
+            unsigned,
+        },
+        PartitionType::LIST => {
+            let (kind, duplicate) = if columns {
+                super::table_partition_list::build_list_columns_values(
+                    field_types,
+                    written,
+                    ctx,
+                    &mut definition_tail,
+                )?
+            } else {
+                tidb_table::partition_fold::build_list_values(
+                    written,
+                    unsigned,
+                    ctx,
+                    &mut definition_tail,
+                )?
+            };
+            BuiltValues::List(kind, duplicate)
+        }
+        _ => {
+            let kind = if kind == PartitionType::KEY { PartitionKind::Key } else { PartitionKind::Hash };
+            return Ok(BuiltPartitions {
+                definitions: build_hash_partition_definitions(written, count, allocate_id, ctx)?,
+                values: BuiltValues::Kind(kind),
+            });
+        }
+    };
+    Ok(BuiltPartitions { definitions, values })
+}
+
+impl BuiltPartitions {
+    /// Go `checkPartitionDefinitionConstraints`: the definitions checked as
+    /// one list, in Go's order -- a repeated name (1517), too many of them
+    /// (1499), a repeated COLUMNS column (1652), and then the values.
+    pub(crate) fn check_constraints(
+        self,
+        columns: &[String],
+    ) -> Result<(Vec<StoredDefinition>, PartitionKind), MysqlError> {
+        check_partition_name_unique(&self.definitions)?;
+        if self.definitions.len() as u64 > MAX_PARTITIONS {
+            return Err(MysqlError::from_terror(
+                &tidb_dbterror::ERR_TOO_MANY_PARTITIONS.gen_with_stack_by_args(&[]),
+            ));
+        }
+        check_partition_columns_unique(columns)?;
+        let kind = match self.values {
+            BuiltValues::Range { less_than, unsigned } => {
+                super::table_partition_range::check_partition_by_range_err();
+                PartitionKind::Range {
+                    less_than: super::table_partition_range::check_range_partition_value(
+                        less_than, unsigned,
+                    )?,
+                    unsigned,
+                }
+            }
+            BuiltValues::Kind(kind) => {
+                if let PartitionKind::RangeColumns { less_than, field_types } = &kind {
+                    super::table_partition_range::check_partition_by_range_err();
+                    super::table_partition_range::check_partition_by_range(less_than, field_types)?;
+                }
+                kind
+            }
+            BuiltValues::List(_, Some(duplicate)) => return Err(duplicate),
+            BuiltValues::List(kind, None) => kind,
+        };
+        Ok((self.definitions, kind))
+    }
+}
+
 /// Go `buildTablePartitionInfo`'s `UPDATE INDEXES (name GLOBAL|LOCAL, ...)`:
 /// the table's indexes with each named one's locality replaced, which the
 /// unique-key rule then reads. An unknown or repeated name is 1280; naming
@@ -833,7 +794,7 @@ fn build_partition_expression(
     // rule (1486) all belong to `checkPartitionFuncValid`, which Go calls
     // from `buildTablePartitionInfo` (`partition.go:615`). The loader
     // (`tidb_table::partition_metadata`) only parses and builds.
-    check_partition_expression_allowed(expr, names, types)?;
+    check_partition_expr_allowed(expr, Some((names, types)))?;
     // Go `checkPartitionFuncValid` (`ddl/partition.go:1855`): after the
     // walk, an expression that extracted NO column is 1486 however
     // well-formed it is. `PARTITION BY HASH (1+1)` is constant, so every
@@ -931,37 +892,38 @@ const ALLOWED_PARTITION_FUNCTIONS: &[&str] = &[
 /// `AllowedPartition4UnaryOpMap` (unary `+ -`), and the leaf forms: a column
 /// reference, parentheses, a literal, `MAXVALUE`, `DEFAULT`, a time unit.
 /// Everything else -- `rand()` being the captured case -- is refused.
-fn check_partition_expression_allowed(
+///
+/// `columns` are the names and types of the table whose partition expression
+/// this is; a partition's own values are checked without them.
+fn check_partition_expr_allowed(
     expr: &Expr,
-    names: &[String],
-    types: &[FieldType],
+    columns: Option<(&[String], &[FieldType])>,
 ) -> Result<(), MysqlError> {
     // Go runs `checkPartitionExprArgs` as the FIRST processor on every node
     // of a PRE-ORDER walk (`partition.go:1849`), so the parent's argument
     // rule fires before its children are looked at: `unix_timestamp(date(dt))`
     // is 1486 from the outer call and never reaches `date` to report 1564
     // (`ddl/tests/partition/db_partition_test.go:315`).
-    check_partition_expr_args(expr, names, types)?;
+    if let Some((names, types)) = columns {
+        check_partition_expr_args(expr, names, types)?;
+    }
+    // Go's operator nodes return `checkNoTimestampArgs` of their operands
+    // before the walk descends.
+    let no_timestamp_args = |args: &[&Expr]| match columns {
+        Some((names, types)) => check_no_timestamp_args(args, names, types),
+        None => Ok(()),
+    };
     match expr {
-        Expr::Column(_)
-        | Expr::Int(_)
-        | Expr::Decimal(_)
-        | Expr::Float(_)
-        | Expr::Hex(_)
-        | Expr::Bit(_)
-        | Expr::String(_)
-        | Expr::Bool(_)
-        // Go's allowed-leaf list is `*driver.ValueExpr`, which a NULL literal
-        // IS -- so `hash(-null)` reaches the no-column rule and is 1486, not
-        // the whitelist's 1564.
-        | Expr::Null
-        | Expr::Default(_) => Ok(()),
-        Expr::Paren(inner) => check_partition_expression_allowed(inner, names, types),
-        Expr::Extract { value, .. } => check_partition_expression_allowed(value, names, types),
+        // Go's leaves: a column, a literal (`driver.ValueExpr`, which NULL
+        // and a string with a charset introducer are too) and DEFAULT.
+        Expr::Column(_) | Expr::Default(_) => Ok(()),
+        _ if expr.is_value_expr() => Ok(()),
+        Expr::Paren(inner) => check_partition_expr_allowed(inner, columns),
+        Expr::Extract { value, .. } => check_partition_expr_allowed(value, columns),
         // Go `AllowedPartition4UnaryOpMap`.
         Expr::Unary(tidb_ast::UnaryOp::Plus | tidb_ast::UnaryOp::Minus, inner) => {
-            check_no_timestamp_args(&[inner.as_ref()], names, types)?;
-            check_partition_expression_allowed(inner, names, types)
+            no_timestamp_args(&[inner.as_ref()])?;
+            check_partition_expr_allowed(inner, columns)
         }
         // Go `AllowedPartition4BinaryOpMap`.
         Expr::Binary(
@@ -973,22 +935,18 @@ fn check_partition_expression_allowed(
             left,
             right,
         ) => {
-            // Go returns `checkNoTimestampArgs(tb, v.L, v.R)` from the
-            // operator node itself and only then descends, so a TIMESTAMP
-            // operand is 1486 here rather than something the children raise.
-            check_no_timestamp_args(&[left.as_ref(), right.as_ref()], names, types)?;
-            check_partition_expression_allowed(left, names, types)?;
-            check_partition_expression_allowed(right, names, types)
+            no_timestamp_args(&[left.as_ref(), right.as_ref()])?;
+            check_partition_expr_allowed(left, columns)?;
+            check_partition_expr_allowed(right, columns)
         }
         Expr::Func { name, args, .. }
             if ALLOWED_PARTITION_FUNCTIONS.contains(&name.to_ascii_lowercase().as_str()) =>
         {
-            for arg in args {
-                check_partition_expression_allowed(arg, names, types)?;
-            }
-            Ok(())
+            args.iter().try_for_each(|arg| check_partition_expr_allowed(arg, columns))
         }
-        _ => Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_PARTITION_FUNCTION_IS_NOT_ALLOWED.gen_with_stack_by_args(&[]))),
+        _ => Err(MysqlError::from_terror(
+            &tidb_dbterror::ERR_PARTITION_FUNCTION_IS_NOT_ALLOWED.gen_with_stack_by_args(&[]),
+        )),
     }
 }
 
@@ -1067,7 +1025,7 @@ fn unwrap_parentheses(expr: &Expr) -> &Expr {
 /// Go `buildHashPartitionDefinitions`: `n` partitions, named `p0..pn-1`
 /// unless the statement named them itself.
 fn build_hash_partition_definitions(
-    partitioning: &tidb_ast::TablePartitioning,
+    written: &[PartitionDefinition],
     count: u64,
     allocate_id: &mut dyn FnMut() -> i64,
     ctx: &tidb_metabuild::Context,
@@ -1089,7 +1047,6 @@ fn build_hash_partition_definitions(
     // A HASH partition definition carries no VALUES -- `tidb_parser`'s
     // `validate_definition` already rejects them -- so the written
     // definitions contribute their names and their comments.
-    let written = &partitioning.definitions[..];
     debug_assert!(written
         .iter()
         .all(|definition| matches!(definition.clause, PartitionDefinitionClause::None)));
@@ -1141,15 +1098,20 @@ const MAX_PARTITION_COMMENT_LENGTH: usize = 1024;
 pub fn partition_definition_placement(
     definition: &PartitionDefinition,
 ) -> Option<tidb_model::PolicyRefInfo> {
-    definition.options.iter().find_map(|option| match option {
-        // The ID is left at zero here and stamped where the catalog is in
-        // reach (the DDL jobs that store the table). Go resolves a table's and its partitions' references in ONE
-        // place for the same reason (`CreateTableWithInfo`): the policy has
-        // to exist, and the reference is BY id once it does.
-        tidb_ast::TableOption::PlacementPolicy(name) => Some(tidb_model::PolicyRefInfo {
-            id: 0,
-            name: tidb_ast::CiString::from(name.as_str()),
-        }),
+    // The ID is left at zero here and stamped where the catalog is in reach
+    // (the DDL jobs that store the table), as Go resolves a table's and its
+    // partitions' references in one place (`CreateTableWithInfo`).
+    written_placement_policy(&definition.options).map(|name| tidb_model::PolicyRefInfo {
+        id: 0,
+        name: tidb_ast::CiString::from(name),
+    })
+}
+
+/// The `PLACEMENT POLICY` an option list names. Go assigns the options in
+/// order, so the last one wins.
+pub fn written_placement_policy(options: &[tidb_ast::TableOption]) -> Option<&str> {
+    options.iter().rev().find_map(|option| match option {
+        tidb_ast::TableOption::PlacementPolicy(name) => Some(name.as_str()),
         _ => None,
     })
 }
@@ -1647,47 +1609,6 @@ pub fn partition_names_equal(left: &str, right: &str) -> bool {
     go_to_lower(left) == go_to_lower(right)
 }
 
-/// Go's per-definition remainder of `buildPartitionDefinitionsInfo`: the
-/// comment and the name, checked for THIS definition before the loop reads
-/// the NEXT one's values (`ddl/partition.go:1565-1578` for LIST,
-/// `:1661-1679` for RANGE).
-///
-/// Running the value folding and this as two separate passes reported the
-/// wrong error whenever a statement was wrong in both ways -- a 65-character
-/// name on definition 0 beside a bad bound on definition 1 is 1059 in Go, and
-/// was the bound's error here.
-///
-/// Go validates the comment LENGTH only in its RANGE loop; the LIST loop and
-/// `buildHashPartitionDefinitions` store whatever was written.
-fn definition_tail<'a>(
-    partitioning: &'a tidb_ast::TablePartitioning,
-    built: &'a mut Vec<StoredDefinition>,
-    allocate_id: &'a mut dyn FnMut() -> i64,
-    ctx: &'a tidb_metabuild::Context,
-    validate_comment_length: bool,
-) -> impl FnMut(usize) -> Result<(), MysqlError> + 'a {
-    move |ordinal: usize| {
-        let Some(definition) = partitioning.definitions.get(ordinal) else {
-            return Ok(());
-        };
-        let comment = partition_definition_comment(definition, ctx, validate_comment_length)?;
-        check_too_long_table(&definition.name)?;
-        // `LessThan` / `InValues` are filled by `fill_stored_bounds` once
-        // the spec is complete; the storage class is resolved from the
-        // table's ENGINE_ATTRIBUTE once the table is built
-        // (`rebuildStorageClassForPartitions`).
-        built.push(StoredDefinition {
-            id: allocate_id(),
-            name: tidb_ast::CiString::from(definition.name.as_str()),
-            comment,
-            placement_policy_ref: partition_definition_placement(definition)
-                .map(tidb_model::GoShared::new),
-            ..StoredDefinition::default()
-        });
-        Ok(())
-    }
-}
-
 /// Go `checkPartitionColumnsUnique` (`ddl/partition.go:4664`), which
 /// `checkPartitionDefinitionConstraints` runs AFTER the name-uniqueness and
 /// partition-count checks (`:5285`).
@@ -1794,42 +1715,44 @@ fn check_unique_keys_include_partition_columns(
     dependencies: &[usize],
 ) -> Result<(), MysqlError> {
     for index in indexes {
-        if !index.unique {
-            continue;
+        let covers = || {
+            let (offsets, lengths) = index_key_parts(index, names);
+            dependencies
+                .iter()
+                .all(|offset| check_unique_key_include_part_key(&offsets, &lengths, *offset))
+        };
+        if index.unique && !covers() {
+            // Go `ddl/partition.go:700` reports the CLUSTERED primary key as
+            // `CLUSTERED INDEX` (1503) rather than by name, and does so BEFORE
+            // the global exemption below -- a clustered primary key is the row
+            // key itself and can never be a global index.
+            //
+            // Only a COMMON handle reaches here: a `pk_is_handle` table encodes
+            // its primary key as the handle and builds no index for it, so there
+            // is no PRIMARY entry in this list to test.
+            if !handle_offsets.is_empty() && index.primary {
+                return Err(tidb_terror::MysqlError::from_terror(
+                    &tidb_dbterror::ERR_UNIQUE_KEY_NEED_ALL_FIELDS_IN_PF
+                        .gen_with_stack_by_args(&[("CLUSTERED INDEX".to_owned())
+                            .to_string()
+                            .into()]),
+                ));
+            }
+            // Go `ddl/partition.go:703`: a GLOBAL index is exempt because its
+            // entries share the logical table's index keyspace.
+            if !index.global {
+                return Err(MysqlError::from_terror(
+                    &tidb_dbterror::ERR_GLOBAL_INDEX_NOT_EXPLICITLY_SET
+                        .gen_with_stack_by_args(&[index.name.original().to_owned().into()]),
+                ));
+            }
         }
-        let (offsets, lengths) = index_key_parts(index, names);
-        if dependencies
-            .iter()
-            .all(|offset| check_unique_key_include_part_key(&offsets, &lengths, *offset))
-        {
-            continue;
-        }
-        // Go `ddl/partition.go:700` reports the CLUSTERED primary key as
-        // `CLUSTERED INDEX` (1503) rather than by name, and does so BEFORE
-        // the global exemption below -- a clustered primary key is the row
-        // key itself and can never be a global index.
-        //
-        // Only a COMMON handle reaches here: a `pk_is_handle` table encodes
-        // its primary key as the handle and builds no index for it, so there
-        // is no PRIMARY entry in this list to test.
-        if !handle_offsets.is_empty() && index.primary {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_UNIQUE_KEY_NEED_ALL_FIELDS_IN_PF
-                    .gen_with_stack_by_args(&[("CLUSTERED INDEX".to_owned())
-                        .to_string()
-                        .into()]),
+        if index.has_condition() {
+            return Err(MysqlError::from_terror(
+                &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX
+                    .gen_with_stack_by_args(&["partial index is not supported on partitioned table".into()]),
             ));
         }
-        // Go `ddl/partition.go:703`: a GLOBAL index is exempt because its
-        // entries share the logical table's index keyspace.
-        if index.global {
-            continue;
-        }
-        return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_GLOBAL_INDEX_NOT_EXPLICITLY_SET.gen_with_stack_by_args(
-                &[(index.name.original().to_owned()).to_string().into()],
-            ),
-        ));
     }
     // A clustered primary key is no entry in `indexes` -- its encoding IS the
     // row key -- so Go checks it separately, and reports it as
@@ -1939,15 +1862,15 @@ fn partition_info_for(
 /// expression forms (`expr.Format`). Both are reproduced from the routing
 /// spec, which holds the folded values, and the clause, which holds the
 /// written ones.
-fn fill_stored_bounds(
-    partitioning: &tidb_ast::TablePartitioning,
-    spec: &PartitionExpr,
+pub(crate) fn fill_stored_bounds(
+    written: &[PartitionDefinition],
+    kind: &PartitionKind,
     definitions: &mut [StoredDefinition],
     ctx: &tidb_metabuild::Context,
 ) -> Result<(), MysqlError> {
     for (ordinal, entry) in definitions.iter_mut().enumerate() {
-        let written = partitioning.definitions.get(ordinal);
-        match &spec.kind {
+        let written = written.get(ordinal);
+        match kind {
             // HASH, KEY and NONE definitions carry a name and nothing else.
             PartitionKind::Hash | PartitionKind::Key | PartitionKind::None => {}
             PartitionKind::Range {
@@ -1973,7 +1896,7 @@ fn fill_stored_bounds(
             PartitionKind::List { .. } | PartitionKind::ListColumns { .. } => {
                 entry.in_values = stored_in_values(
                     written,
-                    match &spec.kind {
+                    match kind {
                         PartitionKind::ListColumns { field_types, .. } => field_types.as_slice(),
                         _ => &[],
                     },
@@ -2128,26 +2051,25 @@ pub fn stored_in_values(
     Ok(tuples)
 }
 
-/// One written LIST value as stored text.
-///
-/// Under LIST COLUMNS Go stores the value FOLDED through the column's type;
-/// under plain LIST it stores the written expression. Both are re-parsed on
-/// load, so the difference is only in which normalization the text has
-/// already had.
+/// One written LIST value as stored text: the value converted to its column's
+/// type under LIST COLUMNS, the evaluated integer under plain LIST (Go
+/// `checkAndNormalizePartitionDefinitions`).
 fn stored_list_component(
     expr: &Expr,
     field_type: Option<&FieldType>,
     ctx: &tidb_metabuild::Context,
 ) -> Result<String, MysqlError> {
-    match field_type {
-        Some(field_type) => {
-            let datum = tidb_table::partition_fold::fold_column_value(expr, field_type, ctx)?;
-            stored_value_text(&datum, Some(field_type))
-        }
-        None => Ok(expr.restore_with_flags(partition_restore_flags())),
+    let datum = match field_type {
+        Some(field_type) => tidb_table::partition_fold::fold_column_value(expr, field_type, ctx)?,
+        None => tidb_table::partition_fold::eval_column_value(expr, ctx)?,
+    };
+    match (&datum, field_type) {
+        (_, Some(_)) => stored_value_text(&datum, field_type),
+        (Datum::Int(value), None) => Ok(value.to_string()),
+        (Datum::UInt(value), None) => Ok(value.to_string()),
+        _ => Ok("NULL".to_owned()),
     }
 }
-
 
 #[cfg(test)]
 mod load_permissiveness_tests {
@@ -2206,6 +2128,7 @@ mod load_permissiveness_tests {
         // unopenable.
         let (names, types) = int_column();
         let spec = partition_spec_from_metadata(
+            "t",
             PartitionType::LIST,
             "`a`",
             &[],
@@ -2233,6 +2156,7 @@ mod load_permissiveness_tests {
         // `checkPartitionByRange`'s 1493 is CREATE-only for the same reason.
         let (names, types) = int_column();
         partition_spec_from_metadata(
+            "t",
             PartitionType::RANGE,
             "`a`",
             &[],
@@ -2255,6 +2179,7 @@ mod load_permissiveness_tests {
         // length of the reorg.
         let (names, types) = int_column();
         let spec = partition_spec_from_metadata(
+            "t",
             PartitionType::NONE,
             "",
             &[],

@@ -538,7 +538,7 @@ fn reverse(
         }
         let bytes = result.get_bytes(i);
         reversed.clear();
-        reversed.extend(crate::string_signature::go_utf8_text(&bytes).chars().rev());
+        reversed.extend(tidb_goruntime::go_utf8_text(&bytes).chars().rev());
         drop(bytes);
         result.set_raw(i, reversed.as_bytes());
     }
@@ -1242,7 +1242,7 @@ fn search_position<const BINARY: bool, const CI: bool>(
         } else {
             // Go uses string([]rune(hay)[offset:]), normalizing invalid bytes
             // in the suffix even for a case-sensitive collation.
-            text = crate::string_signature::go_utf8_text(hay);
+            text = tidb_goruntime::go_utf8_text(hay);
             if text
                 .chars()
                 .count()
@@ -1583,7 +1583,7 @@ fn insert_row<const UTF8: bool>(
             let end = start.saturating_add(length).min(source.len());
             Some((&source[..start], &source[end..]))
         } else {
-            text = crate::string_signature::go_utf8_text(source);
+            text = tidb_goruntime::go_utf8_text(source);
             text.char_indices().nth(start).map(|(start, _)| {
                 let tail = &text[start..];
                 let end = tail
@@ -2303,7 +2303,8 @@ fn pad_malformed_text(
     left: bool,
     output: &mut ByteRow<'_>,
 ) -> Result<(), EvalError> {
-    use crate::{build::go_utf8_rune_count, string_signature::go_utf8_text};
+    use crate::build::go_utf8_rune_count;
+    use tidb_goruntime::go_utf8_text;
     let units = go_utf8_rune_count(source);
     if width <= units {
         let text = go_utf8_text(source);

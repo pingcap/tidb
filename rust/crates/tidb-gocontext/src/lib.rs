@@ -414,6 +414,12 @@ impl Context {
         }
     }
 
+    /// Go `ctx.Done() != nil`: whether anything can end this context, which
+    /// nothing does to `context.Background()`.
+    pub fn can_end(&self) -> bool {
+        self.inner.is_some()
+    }
+
     /// Go `<-ctx.Done()` in async code: resolves once the context ends;
     /// `Background()`'s never does.
     pub fn done_async(&self) -> DoneFuture {

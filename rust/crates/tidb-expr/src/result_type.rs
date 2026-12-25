@@ -64,7 +64,7 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
         CastType::Char { len, charset } => {
             let mut ft = FieldType::new(FieldTypeCode::VarString);
             if let Some(len) = len {
-                ft.set_flen(i64::from(*len));
+                ft.set_flen(*len);
             }
             // Go's `CHAR OptFieldLen OptBinary` rule: the `BINARY` suffix is
             // `IsBinary` (BinaryFlag + binary charset/collation); a named
@@ -94,7 +94,7 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
             });
             set_binary_charset(&mut ft);
             if let Some(len) = len {
-                ft.set_flen(i64::from(*len));
+                ft.set_flen(*len);
             }
             ft
         }
@@ -102,8 +102,8 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
         // charset/collation/flag.
         CastType::Decimal { flen, scale } => {
             let mut ft = FieldType::new(FieldTypeCode::NewDecimal);
-            ft.set_flen(i64::from(*flen));
-            ft.set_decimal(i64::from(*scale));
+            ft.set_flen(*flen);
+            ft.set_decimal(*scale);
             set_binary_charset(&mut ft);
             ft
         }
@@ -115,7 +115,7 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
             ft
         }
         CastType::DateTime { fsp } => {
-            let decimal = i64::from(fsp.unwrap_or(0));
+            let decimal = fsp.unwrap_or(0);
             let mut ft = FieldType::new(FieldTypeCode::Datetime);
             ft.set_flen(if decimal > 0 { 20 + decimal } else { 19 });
             ft.set_decimal(decimal);
@@ -123,7 +123,7 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
             ft
         }
         CastType::Time { fsp } => {
-            let decimal = i64::from(fsp.unwrap_or(0));
+            let decimal = fsp.unwrap_or(0);
             let mut ft = FieldType::new(FieldTypeCode::Duration);
             ft.set_flen(if decimal > 0 { 11 + decimal } else { 10 });
             ft.set_decimal(decimal);
@@ -160,6 +160,12 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
             set_binary_charset(&mut ft);
             ft
         }
+        CastType::Geometry(name) => {
+            let mut ft = FieldType::new(FieldTypeCode::Geometry);
+            ft.set_geometry_type(tidb_parser_types::GeometryType::from_name(name)?);
+            set_binary_charset(&mut ft);
+            ft
+        }
         // parser.y `"JSON"`: TypeJSON + BinaryFlag|ParseToJSONFlag + the
         // default utf8mb4 charset/collation.
         CastType::Json => {
@@ -179,7 +185,7 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
         CastType::Vector { dimensions } => {
             let mut ft = FieldType::new(FieldTypeCode::VectorFloat32);
             if let Some(dimensions) = dimensions {
-                ft.set_flen(i64::from(*dimensions));
+                ft.set_flen(*dimensions);
             }
             ft.set_decimal(0);
             ft.set_charset_name("binary");
@@ -362,7 +368,7 @@ pub fn int_literal_type(printed_len: usize, unsigned: bool) -> FieldType {
 /// `DOUBLE` as wide as the shortest printed form and of unspecified scale.
 pub fn float_literal_type(value: f64) -> FieldType {
     let mut ft = FieldType::new(FieldTypeCode::Double);
-    ft.set_flen(tidb_goruntime::go_strconv::format_float(value, b'f', -1, 64).len() as i64);
+    ft.set_flen(tidb_go_strconv::format_float(value, b'f', -1, 64).len() as i64);
     ft.set_decimal(-1);
     set_binary_charset(&mut ft);
     ft.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);

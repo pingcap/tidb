@@ -19,49 +19,56 @@ use super::*;
 use tidb_lexer::kw;
 
 impl<'sql> Parser<'sql> {
-    /// Parses a plain table reference with an optional `PARTITION
-    /// (...)` clause, alias, and any trailing `USE`/`FORCE`/`IGNORE
-    /// INDEX` hints — in that exact order (confirmed via `godump
-    /// restore`: `PARTITION` comes BEFORE the alias, hints come AFTER
-    /// it). Also used by `crate::dml`'s single-table `UPDATE`/`DELETE`
-    /// (confirmed via `godump restore` that both accept `PARTITION`/
-    /// index hints too, not just `SELECT`'s own `FROM` clause).
-    pub(crate) fn parse_table_ref(&mut self) -> PResult<TableRef> {
-        self.parse_table_ref_with(false)
-    }
-
-    /// [`Parser::parse_table_ref`] for the table clause of a single-table
-    /// `DELETE FROM`, where Go's `parseDeleteStmt` sets the one-shot
-    /// `disallowReturningAlias` so a following RETURNING starts the
-    /// RETURNING clause instead of naming the table.
+    /// The table of a single-table `DELETE FROM`: it takes no AS OF and no
+    /// TABLESAMPLE, and a following RETURNING starts the RETURNING clause
+    /// instead of naming the table (Go `TableAsNameOptDelete`).
     pub(crate) fn parse_delete_table_ref(&mut self) -> PResult<TableRef> {
-        self.parse_table_ref_with(true)
-    }
-
-    fn parse_table_ref_with(&mut self, disallow_returning_alias: bool) -> PResult<TableRef> {
         let name = self.parse_table_name_path()?;
         let partitions = self.parse_partition_opt()?;
-        // `AS OF TIMESTAMP expr` and a plain alias are mutually exclusive
-        // at this SAME grammar position (confirmed via `godump restore`,
-        // in either order) — see `tidb_ast::TableRef::as_of`'s own doc.
-        // `tidb_lexer` already merges `AS OF` into ONE keyword token
-        // (`"AS OF"`, matching real TiDB's own lexer-level `AS OF`/
-        // `MEMBER OF` two-word merges), so this checks for that single
-        // token, not two.
-        let (alias, as_of) = if self.is_kw(kw::AS_OF) {
-            self.advance(); // AS OF
-            self.expect_kw(kw::TIMESTAMP)?;
-            (None, Some(Box::new(self.parse_expr(prec::NONE)?)))
+        let alias = if self.is_kw(kw::AS_OF) {
+            None
         } else {
-            (
-                self.parse_opt_table_alias_with(disallow_returning_alias)?,
-                None,
-            )
+            self.parse_opt_table_alias_with(true)?
         };
+        Ok(TableRef {
+            identity: Default::default(),
+            name: name.into(),
+            partitions,
+            alias,
+            as_of: None,
+            hints: self.parse_index_hints()?,
+            sample: None,
+        })
+    }
+
+    fn parse_index_hints(&mut self) -> PResult<Vec<tidb_ast::IndexHint>> {
         let mut hints = Vec::new();
         while self.is_kw(kw::USE) || self.is_kw(kw::FORCE) || self.is_kw(kw::IGNORE) {
             hints.push(self.parse_index_hint()?);
         }
+        Ok(hints)
+    }
+
+    /// Go `TableName PartitionNameListOpt TableAsNameOpt AsOfClauseOpt
+    /// IndexHintListOpt TableSampleOpt`.
+    pub(crate) fn parse_table_ref(&mut self) -> PResult<TableRef> {
+        let name = self.parse_table_name_path()?;
+        let partitions = self.parse_partition_opt()?;
+        // Go `TableAsNameOpt AsOfClauseOpt`. `tidb_lexer` merges `AS OF`
+        // into one keyword token, so it is no alias.
+        let alias = if self.is_kw(kw::AS_OF) {
+            None
+        } else {
+            self.parse_opt_table_alias_with(false)?
+        };
+        let as_of = if self.is_kw(kw::AS_OF) {
+            self.advance();
+            self.expect_kw(kw::TIMESTAMP)?;
+            Some(Box::new(self.parse_expr(prec::NONE)?))
+        } else {
+            None
+        };
+        let hints = self.parse_index_hints()?;
         let sample = self.parse_table_sample_opt()?;
         Ok(TableRef {
             identity: Default::default(),
@@ -80,15 +87,15 @@ impl<'sql> Parser<'sql> {
     /// wildcard bindings. Keeping it at this boundary prevents `*` from
     /// becoming a general identifier in DDL or expression paths.
     pub(crate) fn parse_table_name_path(&mut self) -> PResult<tidb_ast::NamePath> {
-        if self.is_op("*") && self.is_op_at(1, ".") && is_name_or_keyword(self.peek_n(2)) {
+        if self.is_op("*") && self.is_op_at(1, ".") && is_identifier(self.peek_n(2)) {
             self.advance(); // wildcard schema
             self.advance(); // '.'
-            return Ok(tidb_ast::name_path([tidb_ast::Name::new_inline("*"), self.parse_name_or_keyword_name()?]));
+            return Ok(tidb_ast::name_path([tidb_ast::Name::new_inline("*"), self.parse_identifier_name()?]));
         }
-        self.parse_name_path()
+        self.parse_table_name()
     }
 
-    /// Parses an optional `TABLESAMPLE [SYSTEM|BERNOULLI|REGION|REGIONS]
+    /// Parses an optional `TABLESAMPLE [SYSTEM|BERNOULLI|REGIONS]
     /// (expr [PERCENT|ROWS]) [REPEATABLE(seed)]` clause — see
     /// `tidb_ast::TableSample`'s own doc. Mirrors real TiDB's own
     /// hand-written parser (`pkg/parser/join_parser.go`)'s inline handling
@@ -104,7 +111,7 @@ impl<'sql> Parser<'sql> {
         } else if self.is_kw(kw::BERNOULLI) {
             self.advance();
             Some(SampleMethod::Bernoulli)
-        } else if self.is_kw(kw::REGION) || self.is_kw(kw::REGIONS) {
+        } else if self.is_kw(kw::REGIONS) {
             self.advance();
             Some(SampleMethod::Region)
         } else {
@@ -196,33 +203,13 @@ impl<'sql> Parser<'sql> {
             tidb_ast::IndexHintScope::All
         };
         self.expect_op("(")?;
-        let mut indexes = Vec::new();
-        if !self.is_op(")") {
-            indexes.push(self.parse_index_hint_name()?);
-            while self.is_op(",") {
-                self.advance();
-                indexes.push(self.parse_index_hint_name()?);
-            }
-        }
+        let indexes = self.parse_index_name_list()?;
         self.expect_op(")")?;
         Ok(tidb_ast::IndexHint {
             kind,
             scope,
             indexes,
         })
-    }
-
-    /// Parses one table-level index-hint name.  Go's `parseIndexHint`
-    /// consumes the next token directly rather than requiring an identifier,
-    /// so a quoted string is accepted and restored as a backquoted index name
-    /// (`USE INDEX ('idx')` -> `USE INDEX (`idx`)`).  Keep this widening local
-    /// to table hints: other charset/name positions intentionally retain
-    /// their narrower token contracts.
-    fn parse_index_hint_name(&mut self) -> PResult<String> {
-        if self.peek().kind == TokenKind::Str {
-            return Ok(self.bumped_string());
-        }
-        self.parse_charset_name()
     }
 
     /// Parses the `FROM` clause into a join tree matching the Go AST's
@@ -240,7 +227,7 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_from_with_comma(&mut self) -> PResult<(Join, bool)> {
         // The first `EscapedTableRef`: use a join directly, otherwise wrap a
         // bare table.
-        let mut refs = match self.parse_join_table()? {
+        let mut refs = match self.parse_escaped_table_ref()? {
             JoinNode::Join(j) => *j,
             // A bare table or derived-table leaf is wrapped as a single-table
             // `TableRefs` node.
@@ -259,7 +246,7 @@ impl<'sql> Parser<'sql> {
         while self.is_op(",") {
             has_comma = true;
             self.advance();
-            let right = self.parse_join_table()?;
+            let right = self.parse_escaped_table_ref()?;
             refs = Join {
                 left: JoinNode::Join(Box::new(refs)),
                 right: Some(right),
@@ -274,7 +261,20 @@ impl<'sql> Parser<'sql> {
         Ok((refs, has_comma))
     }
 
-    /// Parses one `EscapedTableRef`: a table factor followed by zero or more
+    /// Go `EscapedTableRef`: a table reference, or the ODBC form
+    /// `{ OJ table_ref }`, whose word may be any identifier.
+    fn parse_escaped_table_ref(&mut self) -> PResult<JoinNode> {
+        if !self.is_op("{") {
+            return self.parse_join_table();
+        }
+        self.advance();
+        self.parse_identifier_name()?;
+        let node = self.parse_join_table()?;
+        self.expect_op("}")?;
+        Ok(node)
+    }
+
+    /// Parses one `TableRef`: a table factor followed by zero or more
     /// explicit joins (`t`, `t1 JOIN t2 ON ...`, `t1 NATURAL JOIN t2`),
     /// left-associatively. Leaves are bare tables (no single-table wrapper).
     fn parse_join_table(&mut self) -> PResult<JoinNode> {
@@ -308,7 +308,7 @@ impl<'sql> Parser<'sql> {
                 }
                 break;
             };
-            self.consume_join_kind();
+            self.consume_join_kind()?;
             let right = if natural || straight {
                 self.parse_table_factor()?
             } else {
@@ -435,27 +435,18 @@ impl<'sql> Parser<'sql> {
         // after `LATERAL` is unambiguous.
         if self.is_kw(kw::LATERAL) {
             self.advance();
-            self.expect_op("(")?;
-            let query_start = self.peek().offset;
-            let subquery = self.parse_derived_query_payload()?;
-            let query_end = self.peek().offset;
-            let mut subquery = tidb_ast::NodeBox::new(subquery);
-            if query_end > query_start {
-                let (encoding, text) = self.source_text(&self.source[query_start..query_end]);
-                subquery.set_text(encoding, text);
-            }
-            self.expect_op(")")?;
+            let subquery = self.parse_query_subquery()?;
             if self.is_kw(kw::AS) {
                 self.advance();
             }
-            let alias = self.parse_ident_name()?;
+            let alias = self.parse_identifier_name()?;
             let mut column_names = Vec::new();
             if self.is_op("(") {
                 self.advance();
-                column_names.push(self.parse_name()?);
+                column_names.push(self.parse_identifier()?);
                 while self.is_op(",") {
                     self.advance();
-                    column_names.push(self.parse_name()?);
+                    column_names.push(self.parse_identifier()?);
                 }
                 self.expect_op(")")?;
             }
@@ -482,16 +473,7 @@ impl<'sql> Parser<'sql> {
             return Ok(JoinNode::Join(Box::new(grouped)));
         }
         if self.looks_like_derived_table() {
-            self.advance(); // (
-            let query_start = self.peek().offset;
-            let subquery = self.parse_derived_query_payload()?;
-            let query_end = self.peek().offset;
-            let mut subquery = tidb_ast::NodeBox::new(subquery);
-            if query_end > query_start {
-                let (encoding, text) = self.source_text(&self.source[query_start..query_end]);
-                subquery.set_text(encoding, text);
-            }
-            self.expect_op(")")?;
+            let subquery = self.parse_query_subquery()?;
             // Unlike `LATERAL`, a plain derived table's alias is
             // OPTIONAL (confirmed via `godump restore`: `SELECT * FROM
             // (SELECT 1)` alone, with no alias, parses and restores
@@ -532,22 +514,6 @@ impl<'sql> Parser<'sql> {
         Ok(JoinNode::Table(self.parse_table_ref()?))
     }
 
-    /// Parses the query after a derived table's structural opening `(`.
-    ///
-    /// Consecutive whole-query wrappers collapse into the one pair owned by
-    /// the table source. Only leading `((` pairs are peeled here: a single
-    /// `(SELECT ...)` may instead be the first parenthesized term of a set
-    /// operation, whose braces Go preserves.
-    fn parse_derived_query_payload(&mut self) -> PResult<QueryStmt> {
-        let mut query = if self.is_kw(kw::WITH) {
-            self.parse_with_select()?
-        } else {
-            self.parse_select_or_setopr()?
-        };
-        clear_derived_query_outer_braces(&mut query);
-        Ok(query)
-    }
-
     /// Reports whether the current position starts a derived table: `(`,
     /// then zero or more FURTHER `(` (each one a parenthesized set-
     /// operation TERM, not this table factor's own wrapper), then
@@ -569,6 +535,7 @@ impl<'sql> Parser<'sql> {
         n > 0
             && (self.is_kw_at(n, kw::SELECT)
                 || self.is_kw_at(n, kw::WITH)
+                || self.is_kw_at(n, kw::TABLE)
                 || self.is_kw_at(n, kw::VALUES))
     }
 
@@ -579,7 +546,7 @@ impl<'sql> Parser<'sql> {
     /// grammar keeps ordinary nested derived-table parentheses and parenthesized
     /// set-operation terms (`((SELECT 1) UNION (SELECT 2)) AS u`) on the
     /// derived-table path.
-    fn starts_parenthesized_derived_join(&mut self) -> bool {
+    fn starts_parenthesized_derived_join(&self) -> bool {
         let n = self.open_parens_len();
         if n < 2 {
             return false;
@@ -599,33 +566,12 @@ impl<'sql> Parser<'sql> {
             let Some(offset) = self.matching_paren_offset(depth) else {
                 return false;
             };
-            if is_join_or_comma_at(self, offset + 1) {
+            // The inner derived table's `AS alias` or bare alias.
+            if is_join_or_comma_at(self, offset + 1)
+                || self.is_kw_at(offset + 1, kw::AS)
+                || self.is_implicit_alias_at(offset + 1)
+            {
                 return true;
-            }
-            // The factor after an inner derived table's closing paren is
-            // `AS alias` or a bare alias followed by `)`, `,`, or a join.
-            let alias_offset = if self.is_kw_at(offset + 1, kw::AS) {
-                offset + 2
-            } else {
-                offset + 1
-            };
-            let after_alias = alias_offset + 1;
-            if !(self.is_op_at(after_alias, ")") || is_join_or_comma_at(self, after_alias)) {
-                continue;
-            }
-            // Lookahead does not consume the token. Keep a decoded string alias
-            // for the table factor that will consume it after parsing the query.
-            let pos = self.pos + alias_offset;
-            if self.lookahead_aliases.contains_key(&pos) {
-                return true;
-            }
-            match self.implicit_alias_at(alias_offset) {
-                Some(std::borrow::Cow::Owned(decoded)) => {
-                    self.lookahead_aliases.insert(pos, decoded);
-                    return true;
-                }
-                Some(std::borrow::Cow::Borrowed(_)) => return true,
-                None => {}
             }
         }
         false
@@ -658,10 +604,10 @@ impl<'sql> Parser<'sql> {
 
     /// Consumes a join-kind prefix: `JOIN`, `INNER JOIN`, `CROSS JOIN`,
     /// `STRAIGHT_JOIN`, `{LEFT|RIGHT} [OUTER] JOIN`, or `FULL OUTER JOIN`.
-    fn consume_join_kind(&mut self) {
+    fn consume_join_kind(&mut self) -> PResult<()> {
         if self.is_kw(kw::STRAIGHT_JOIN) {
             self.advance();
-            return;
+            return Ok(());
         }
         if self.is_kw(kw::INNER) || self.is_kw(kw::CROSS) {
             self.advance();
@@ -671,10 +617,7 @@ impl<'sql> Parser<'sql> {
                 self.advance();
             }
         }
-        // The trailing JOIN keyword (present for every form except STRAIGHT_JOIN).
-        if self.is_kw(kw::JOIN) {
-            self.advance();
-        }
+        self.expect_kw(kw::JOIN)
     }
 
     /// Parses an optional `ON expr` or `USING (col, ...)` join condition.
@@ -685,46 +628,15 @@ impl<'sql> Parser<'sql> {
         } else if self.is_kw(kw::USING) {
             self.advance();
             self.expect_op("(")?;
-            let mut names = vec![self.parse_name_path()?];
+            let mut names = vec![self.parse_column_name()?];
             while self.is_op(",") {
                 self.advance();
-                names.push(self.parse_name_path()?);
+                names.push(self.parse_column_name()?);
             }
             self.expect_op(")")?;
             Ok((None, names))
         } else {
             Ok((None, Vec::new()))
         }
-    }
-
-    /// Parses `(SELECT ...)`/`(WITH ... SELECT ...)` in a subquery position
-    /// that preserves a top-level `UNION`/`EXCEPT`/`INTERSECT`. TiDB's Go
-    /// `parseExistsSubquery` uses the general `parseSubquery` path, so an
-    /// every scalar, `EXISTS`, `IN`, and `ANY`/`ALL` body can retain a set
-    /// operation without narrowing to one select term.
-    pub(crate) fn parse_query_subquery(&mut self) -> PResult<tidb_ast::NodeBox<QueryStmt>> {
-        self.expect_op("(")?;
-        let start = self.peek().offset;
-        let mut query = if self.is_kw(kw::WITH) {
-            self.parse_with_select()?
-        } else {
-            self.parse_select_or_setopr()?
-        };
-        clear_derived_query_outer_braces(&mut query);
-        let end = self.peek().offset;
-        let mut query = tidb_ast::NodeBox::new(query);
-        if end > start {
-            let (encoding, text) = self.source_text(&self.source[start..end]);
-            query.set_text(encoding, text);
-        }
-        self.expect_op(")")?;
-        Ok(query)
-    }
-}
-
-fn clear_derived_query_outer_braces(query: &mut QueryStmt) {
-    match query {
-        QueryStmt::Select(select) => select.is_in_braces = false,
-        QueryStmt::SetOpr(setopr) => setopr.is_in_braces = false,
     }
 }

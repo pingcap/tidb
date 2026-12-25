@@ -16,7 +16,6 @@
 
 use tidb_ast::{AdminDdlJobControlKind, AdminDdlJobControlStmt};
 use tidb_lexer::kw;
-use tidb_lexer::TokenKind;
 
 use crate::{PResult, Parser};
 
@@ -31,42 +30,13 @@ pub(super) fn parse(parser: &mut Parser) -> PResult<Option<AdminDdlJobControlStm
         return Ok(None);
     };
 
-    if !parser.is_kw_at(2, kw::DDL) {
+    if !parser.is_kw_at(2, kw::DDL) || !parser.is_kw_at(3, kw::JOBS) {
         return Ok(None);
     }
-
-    parser.expect_kw(kw::ADMIN)?;
-    parser.bump(); // CANCEL, PAUSE, or RESUME
-    parser.expect_kw(kw::DDL)?;
-
-    // Keep Go's `parseAdminDDLJobs` transit exactly: it calls `next()` for
-    // this token without checking its spelling, then restores it as `JOBS`.
-    // EOF is the sole non-token case and must not become an implicit noun.
-    if parser.peek().kind == TokenKind::Eof {
-        return Err(parser.err_here("expected DDL job noun"));
-    }
-    parser.bump();
-
-    let mut job_ids = vec![parse_job_id(parser)?];
-    while parser.is_op(",") {
+    for _ in 0..4 {
         parser.bump();
-        if parser.peek().kind == TokenKind::IntLit {
-            job_ids.push(parse_job_id(parser)?);
-        } else {
-            break;
-        }
     }
-    Ok(Some(AdminDdlJobControlStmt { kind, job_ids }))
-}
 
-fn parse_job_id(parser: &mut Parser) -> PResult<i64> {
-    let token = parser.peek().clone();
-    if token.kind != TokenKind::IntLit {
-        return Err(parser.err_here("expected a DDL job ID"));
-    }
-    parser.bump();
-    token
-        .text
-        .parse()
-        .map_err(|_| parser.err_here("DDL job ID is out of signed 64-bit range"))
+    let job_ids = parser.parse_num_list()?;
+    Ok(Some(AdminDdlJobControlStmt { kind, job_ids }))
 }

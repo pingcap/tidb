@@ -146,7 +146,7 @@ impl TiFlashReplicaManagerCtx {
     /// Go `helper.SyncTableSchemaToTiFlash`: only a failed request is an
     /// error; the response is dropped.
     fn sync_table_schema_to_tiflash(&self, status_address: &str, table_id: i64) -> Result<(), String> {
-        let schema = if self.security.is_tls_enabled() { "https" } else { "http" };
+        let schema = tidb_store_driver_txn::cluster_http::internal_http_schema(&self.security);
         let stat_url = format!(
             "{schema}://{status_address}/tiflash/sync-schema/keyspace/{}/table/{table_id}",
             self.keyspace_id(),
@@ -853,7 +853,7 @@ pub fn collect_columnar_status(
     table_id: i64,
     index_id: Option<i64>,
 ) -> Result<ColumnarStatusResp, String> {
-    let schema = if security.is_tls_enabled() { "https" } else { "http" };
+    let schema = tidb_store_driver_txn::cluster_http::internal_http_schema(security);
     let mut stat_url = format!(
         "{schema}://{status_address}/kvengine/columnar_status?keyspace_id={keyspace_id}&table_id={table_id}",
     );
@@ -894,14 +894,7 @@ pub fn collect_columnar_status(
     Ok(columnar_status)
 }
 
-/// Go `engine.IsTiFlashHTTPResp` tests whether the store is a TiFlash node
-/// from a PD HTTP response.
-pub fn is_tiflash_http_resp(store: &pd_http::MetaStore) -> bool {
-    store
-        .labels
-        .iter()
-        .any(|label| label.key == "engine" && (label.value == "tiflash_compute" || label.value == "tiflash"))
-}
+pub use tidb_util_engine::{is_tiflash_http_resp, is_tiflash_write_http_resp};
 
 /// Go `helper.ComputeTiFlashStatus`: a count line followed by
 /// space-separated region IDs.
@@ -953,11 +946,7 @@ pub fn collect_tiflash_status(
     keyspace_id: u32,
     table_id: i64,
 ) -> Result<Vec<i64>, String> {
-    let schema = if security.is_tls_enabled() {
-        "https"
-    } else {
-        "http"
-    };
+    let schema = tidb_store_driver_txn::cluster_http::internal_http_schema(security);
     let stat_url = format!(
         "{schema}://{status_address}/tiflash/sync-status/keyspace/{keyspace_id}/table/{table_id}",
     );
@@ -1040,16 +1029,6 @@ pub fn calculate_tiflash_progress(
         (peer_count as f64 / (region_count * replica_count as f64)).min(1.0);
     let one_replica_progress = regions_with_peer.len() as f64 / region_count;
     Ok((full_replica_progress, one_replica_progress))
-}
-
-/// Go `engine.IsTiFlashWriteHTTPResp`: a TiFlash node under the classic
-/// kernel or a TiFlash write node under the next-gen one.
-#[must_use]
-pub fn is_tiflash_write_http_resp(store: &pd_http::MetaStore) -> bool {
-    store
-        .labels
-        .iter()
-        .any(|label| label.key == "engine" && label.value == "tiflash")
 }
 
 /// Go `MakeRuleID`: the rule ID for TiFlash with the given table ID.
@@ -1199,13 +1178,13 @@ mod tests {
     /// store.
     #[test]
     fn tiflash_write_stores_exclude_compute_nodes() {
-        assert!(is_tiflash_write_http_resp(
+        assert!(tidb_util_engine::is_tiflash_write_http_resp(
             &store("Up", &[("engine", "tiflash")], "").store
         ));
-        assert!(!is_tiflash_write_http_resp(
+        assert!(!tidb_util_engine::is_tiflash_write_http_resp(
             &store("Up", &[("engine", "tiflash_compute")], "").store
         ));
-        assert!(is_tiflash_http_resp(
+        assert!(tidb_util_engine::is_tiflash_http_resp(
             &store("Up", &[("engine", "tiflash_compute")], "").store
         ));
     }

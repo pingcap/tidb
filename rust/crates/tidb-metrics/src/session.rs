@@ -27,19 +27,9 @@ use prometheus::{Counter, CounterVec, Histogram, HistogramOpts, HistogramVec, Op
 use std::sync::LazyLock;
 
 
-fn register<C: prometheus::core::Collector + Clone + 'static>(
-    collector: prometheus::Result<C>,
-) -> C {
-    let collector = collector.expect("valid metric definition");
-    prometheus::default_registry()
-        .register(Box::new(collector.clone()))
-        .expect("metric registered once");
-    collector
-}
-
 /// Go `SessionRetryErrorCounter` (`pkg/metrics/session.go`).
 pub static SESSION_RETRY_ERROR: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new(
             "tidb_session_retry_error_total",
             "Counter of session retry error.",
@@ -50,7 +40,7 @@ pub static SESSION_RETRY_ERROR: LazyLock<CounterVec> = LazyLock::new(|| {
 
 /// Go `ResourceGroupQueryTotalCounter` (`pkg/metrics`).
 pub static RESOURCE_GROUP_QUERY_TOTAL: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new(
             "tidb_session_resource_group_query_total",
             "Counter of the total number of queries for the resource group",
@@ -61,7 +51,7 @@ pub static RESOURCE_GROUP_QUERY_TOTAL: LazyLock<CounterVec> = LazyLock::new(|| {
 
 /// Go `SessionRestrictedSQLCounter` (`pkg/metrics`).
 pub static RESTRICTED_SQL_TOTAL: LazyLock<Counter> = LazyLock::new(|| {
-    register(Counter::new(
+    crate::register(Counter::new(
         "tidb_session_restricted_sql_total",
         "Counter of internal restricted sql.",
     ))
@@ -69,7 +59,7 @@ pub static RESTRICTED_SQL_TOTAL: LazyLock<Counter> = LazyLock::new(|| {
 
 /// Go `FairLockingUsageCounter` (`pkg/metrics`).
 pub static TRANSACTION_FAIR_LOCKING_USAGE: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new("tidb_session_transaction_fair_locking_usage", "The counter of statements and transactions in which fair locking is used or takes effect"),
         &["type"],
     ))
@@ -92,7 +82,7 @@ pub static FAIR_LOCKING_TXN_EFFECTIVE: LazyLock<Counter> =
 
 /// Go `NonTransactionalDMLCount` (`pkg/metrics/session.go`).
 pub static NON_TRANSACTIONAL_DML_COUNT: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new(
             "tidb_session_non_transactional_dml_count",
             "Counter of non-transactional delete",
@@ -113,7 +103,7 @@ pub static LAZY_PESSIMISTIC_UNIQUE_CHECK_SET_COUNT: LazyLock<Counter> = LazyLock
 
 /// Go `TxnStateEnteringCounter` (`pkg/metrics`).
 pub static TXN_STATE_ENTERING_COUNT: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new(
             "tidb_session_txn_state_entering_count",
             "How many times transactions enter this state",
@@ -211,7 +201,7 @@ pub fn init_dashboard_series() {
 
 /// Go `SessionExecuteParseDuration` (`pkg/metrics`).
 pub static SESSION_PARSE: LazyLock<tikv_client::metrics::ShardedHistogramVec> = LazyLock::new(|| {
-    register(tikv_client::metrics::ShardedHistogramVec::new(
+    crate::register(tikv_client::metrics::ShardedHistogramVec::new(
         HistogramOpts::new(
             "tidb_session_parse_duration_seconds",
             "Bucketed histogram of processing time (s) in parse SQL.",
@@ -223,7 +213,7 @@ pub static SESSION_PARSE: LazyLock<tikv_client::metrics::ShardedHistogramVec> = 
 
 /// Go `SessionExecuteCompileDuration` (`pkg/metrics`).
 pub static SESSION_COMPILE: LazyLock<tikv_client::metrics::ShardedHistogramVec> = LazyLock::new(|| {
-    register(tikv_client::metrics::ShardedHistogramVec::new(
+    crate::register(tikv_client::metrics::ShardedHistogramVec::new(
         HistogramOpts::new(
             "tidb_session_compile_duration_seconds",
             "Bucketed histogram of processing time (s) in query optimize.",
@@ -235,7 +225,7 @@ pub static SESSION_COMPILE: LazyLock<tikv_client::metrics::ShardedHistogramVec> 
 
 /// Go `SessionExecuteRunDuration` (`pkg/metrics`).
 pub static SESSION_EXECUTE: LazyLock<tikv_client::metrics::ShardedHistogramVec> = LazyLock::new(|| {
-    register(tikv_client::metrics::ShardedHistogramVec::new(
+    crate::register(tikv_client::metrics::ShardedHistogramVec::new(
         HistogramOpts::new(
             "tidb_session_execute_duration_seconds",
             "Bucketed histogram of processing time (s) in running executor.",
@@ -247,7 +237,7 @@ pub static SESSION_EXECUTE: LazyLock<tikv_client::metrics::ShardedHistogramVec> 
 
 /// Go `SessionRetry` (`pkg/metrics`).
 pub static SESSION_RETRY: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_session_retry_num",
             "Bucketed histogram of session retry count.",
@@ -263,7 +253,7 @@ pub static SESSION_RETRY: LazyLock<HistogramVec> = LazyLock::new(|| {
 /// thread (`tikv_client::metrics::ShardedHistogram`), exported as Go's
 /// label-less histogram.
 pub static STATEMENT_LOCK_KEYS_COUNT: LazyLock<tikv_client::metrics::ShardedHistogram> = LazyLock::new(|| {
-    register(tikv_client::metrics::ShardedHistogram::with_opts(
+    crate::register(tikv_client::metrics::ShardedHistogram::with_opts(
         HistogramOpts::new(
             "tidb_session_statement_lock_keys_count",
             "Keys locking for a single statement",
@@ -276,7 +266,7 @@ pub static STATEMENT_LOCK_KEYS_COUNT: LazyLock<tikv_client::metrics::ShardedHist
 ///
 /// Sharded per thread, as [`STATEMENT_LOCK_KEYS_COUNT`].
 pub static STATEMENT_PESSIMISTIC_RETRY_COUNT: LazyLock<tikv_client::metrics::ShardedHistogram> = LazyLock::new(|| {
-    register(tikv_client::metrics::ShardedHistogram::with_opts(
+    crate::register(tikv_client::metrics::ShardedHistogram::with_opts(
         HistogramOpts::new(
             "tidb_session_statement_pessimistic_retry_count",
             "Bucketed histogram of statement pessimistic retry count",
@@ -287,7 +277,7 @@ pub static STATEMENT_PESSIMISTIC_RETRY_COUNT: LazyLock<tikv_client::metrics::Sha
 
 /// Go `StatementSharedLockKeysCount` (`pkg/metrics`).
 pub static STATEMENT_SHARED_LOCK_KEYS_COUNT: LazyLock<Histogram> = LazyLock::new(|| {
-    register(Histogram::with_opts(
+    crate::register(Histogram::with_opts(
         HistogramOpts::new(
             "tidb_session_statement_shared_lock_keys_count",
             "Keys locking for a single statement",
@@ -298,7 +288,7 @@ pub static STATEMENT_SHARED_LOCK_KEYS_COUNT: LazyLock<Histogram> = LazyLock::new
 
 /// Go `TransactionDuration` (`pkg/metrics`).
 pub static TRANSACTION_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_session_transaction_duration_seconds",
             "Bucketed histogram of a transaction execution duration, including retry.",
@@ -310,7 +300,7 @@ pub static TRANSACTION_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
 
 /// Go `StatementPerTransaction` (`pkg/metrics`).
 pub static STATEMENT_PER_TRANSACTION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_session_transaction_statement_num",
             "Bucketed histogram of statements count in each transaction.",
@@ -322,7 +312,7 @@ pub static STATEMENT_PER_TRANSACTION: LazyLock<HistogramVec> = LazyLock::new(|| 
 
 /// Go `TxnDurationHistogram` (`pkg/metrics`).
 pub static TXN_STATE_SECONDS: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_session_txn_state_seconds",
             "Bucketed histogram of different states of a transaction.",

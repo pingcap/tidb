@@ -59,20 +59,13 @@ impl AnalyzeOptionType {
             Self::NdvRate => "NDVRATE",
         }
     }
-
-    const ALL: [Self; 7] = [
-        Self::NumBuckets,
-        Self::NumTopN,
-        Self::CmSketchDepth,
-        Self::CmSketchWidth,
-        Self::NumSamples,
-        Self::SampleRate,
-        Self::NdvRate,
-    ];
 }
 
 /// Go `map[ast.AnalyzeOptionType]uint64`.
 pub type AnalyzeOpts = BTreeMap<AnalyzeOptionType, u64>;
+
+/// Go `map[ast.AnalyzeOptionType]struct{}`: the options given as `DEFAULT`.
+pub type AnalyzeResets = BTreeSet<AnalyzeOptionType>;
 
 /// Go `ast.ColumnChoice`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -141,6 +134,8 @@ pub struct V2AnalyzeOptions {
     pub raw_opts: AnalyzeOpts,
     /// Go `FilledOpts`: [`Self::raw_opts`] with the defaults filled in.
     pub filled_opts: AnalyzeOpts,
+    /// Go `ResetOpts`: the options an ANALYZE of the whole table resets.
+    pub reset_opts: AnalyzeResets,
     /// Go `ColChoice`.
     pub col_choice: ColumnChoice,
     /// Go `ColumnList`.
@@ -293,9 +288,12 @@ fn errorf(message: String) -> PlanError {
     PlanError::internal(message)
 }
 
-/// Go `handleAnalyzeOptions`: validates the options the statement names.
-fn handle_analyze_options(opts: &[tidb_ast::AnalyzeOption]) -> Result<AnalyzeOpts, PlanError> {
+/// Go `handleAnalyzeOptions`: validates the options the statement names, and
+/// returns those with a value and those given as `DEFAULT`, which clears the
+/// saved value. The last mention of an option wins.
+fn handle_analyze_options(opts: &[tidb_ast::AnalyzeOption]) -> Result<(AnalyzeOpts, AnalyzeResets), PlanError> {
     let mut opt_map = AnalyzeOpts::new();
+    let mut reset_opts = AnalyzeResets::new();
     let (mut sample_num, mut sample_rate, mut ndv_rate) = (0_u64, 0.0_f64, 0.0_f64);
     // Go `datumValue.GetUint64()` of the literal; a decimal literal reads as
     // its integer part's bits, which the limits then refuse.
@@ -310,9 +308,21 @@ fn handle_analyze_options(opts: &[tidb_ast::AnalyzeOption]) -> Result<AnalyzeOpt
             tidb_ast::AnalyzeOptionKind::SampleRate => AnalyzeOptionType::SampleRate,
             tidb_ast::AnalyzeOptionKind::NdvRate => AnalyzeOptionType::NdvRate,
         };
+        let Some(value) = &opt.value else {
+            opt_map.remove(&opt_type);
+            reset_opts.insert(opt_type);
+            match opt_type {
+                AnalyzeOptionType::NumSamples => sample_num = 0,
+                AnalyzeOptionType::SampleRate => sample_rate = 0.0,
+                AnalyzeOptionType::NdvRate => ndv_rate = 0.0,
+                _ => {}
+            }
+            continue;
+        };
+        reset_opts.remove(&opt_type);
         match opt_type {
             AnalyzeOptionType::NumTopN => {
-                let v = uint64(&opt.value);
+                let v = uint64(value);
                 if v > analyze_option_limit(opt_type) {
                     return Err(errorf(format!(
                         "Value of analyze option {} should not be larger than {}",
@@ -323,7 +333,7 @@ fn handle_analyze_options(opts: &[tidb_ast::AnalyzeOption]) -> Result<AnalyzeOpt
                 opt_map.insert(opt_type, v);
             }
             AnalyzeOptionType::SampleRate | AnalyzeOptionType::NdvRate => {
-                let f_val = opt.value.parse::<f64>().map_err(|error| errorf(error.to_string()))?;
+                let f_val = value.parse::<f64>().map_err(|error| errorf(error.to_string()))?;
                 let limit = f64::from_bits(analyze_option_limit(opt_type));
                 if f_val <= 0.0 || f_val > limit {
                     return Err(errorf(format!(
@@ -339,7 +349,7 @@ fn handle_analyze_options(opts: &[tidb_ast::AnalyzeOption]) -> Result<AnalyzeOpt
                 opt_map.insert(opt_type, f_val.to_bits());
             }
             _ => {
-                let v = uint64(&opt.value);
+                let v = uint64(value);
                 if opt_type == AnalyzeOptionType::NumSamples {
                     sample_num = v;
                 }
@@ -362,14 +372,14 @@ fn handle_analyze_options(opts: &[tidb_ast::AnalyzeOption]) -> Result<AnalyzeOpt
     }
     // TiKV draws the TopN and histogram rows from the rows selected for NDV.
     if ndv_rate > 0.0 && ndv_rate < sample_rate {
-        let g = |value: f64| tidb_goruntime::go_strconv::format_float(value, b'g', -1, 64);
+        let g = |value: f64| tidb_go_strconv::format_float(value, b'g', -1, 64);
         return Err(errorf(format!(
             "{} NDVRATE must not be smaller than {} SAMPLERATE, because TopN and histograms sample only the rows selected for NDV",
             g(ndv_rate),
             g(sample_rate)
         )));
     }
-    Ok(opt_map)
+    Ok((opt_map, reset_opts))
 }
 
 /// Go `fillAnalyzeOptions`, over the process's defaults.
@@ -387,16 +397,16 @@ pub fn fill_analyze_options_with(opt_map: &AnalyzeOpts, vars: &AnalyzePlanVars) 
         .collect()
 }
 
-/// Go `mergeAnalyzeOptions`.
-fn merge_analyze_options(stmt_opts: &AnalyzeOpts, saved_opts: &AnalyzeOpts) -> AnalyzeOpts {
-    let mut merged = AnalyzeOpts::new();
-    for opt_type in AnalyzeOptionType::ALL {
-        if let Some(stmt_opt) = stmt_opts.get(&opt_type) {
-            merged.insert(opt_type, *stmt_opt);
-        } else if let Some(saved_opt) = saved_opts.get(&opt_type) {
-            merged.insert(opt_type, *saved_opt);
-        }
-    }
+/// Go `mergeAnalyzeOptions`: a statement's option wins over the saved one,
+/// and a statement's reset drops it.
+fn merge_analyze_options(
+    stmt_opts: &AnalyzeOpts,
+    stmt_resets: &AnalyzeResets,
+    saved_opts: &AnalyzeOpts,
+) -> AnalyzeOpts {
+    let mut merged = saved_opts.clone();
+    merged.retain(|opt_type, _| !stmt_resets.contains(opt_type));
+    merged.extend(stmt_opts);
     merged
 }
 
@@ -546,7 +556,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let stats_version = vars.analyze_version;
         // Require INSERT and SELECT privilege for tables.
         self.require_insert_and_select_priv(analyze.tables.iter());
-        let opts = handle_analyze_options(&analyze.options)?;
+        // Without saved options DEFAULT only means this run's default, which
+        // filling in the options gives.
+        let (opts, _) = handle_analyze_options(&analyze.options)?;
         if let Some(bits) = opts.get(&AnalyzeOptionType::NdvRate) {
             if f64::from_bits(*bits) < 1.0 && vars.analyze_sampled_ndv_threshold == 0 {
                 return Err(errorf(format!(
@@ -581,14 +593,23 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if schema.is_empty() {
             return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
         }
+        // Go `buildAnalyzeTable`'s refusals: the planner's catalog answers a
+        // view and a sequence apart from the tables.
+        let (schema_l, name_l) = (tidb_hack::go_to_lower(&schema), tidb_hack::go_to_lower(&name));
+        if self.source.try_find_view(&schema_l, &name_l)?.is_some() {
+            return Err(errorf(format!("analyze view {name} is not supported now")));
+        }
+        if self.source.find_sequence(&schema_l, &name_l).is_some() {
+            return Err(errorf(format!("analyze sequence {name} is not supported now")));
+        }
         let table = self
             .source
-            .try_find_table(&tidb_hack::go_to_lower(&schema), &tidb_hack::go_to_lower(&name))
+            .try_find_table(&schema_l, &name_l)
             .map_err(PlanError::from)?
             .and_then(|table| table.table_info.clone());
         let Some(table_info) = table else {
             return Err(PlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[schema.as_str().into(), name.as_str().into()]),
+                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[tidb_hack::go_to_lower(schema).into(), name.as_str().into()]),
             ));
         };
         Ok(TableNameW { schema, name, table_info })
@@ -608,16 +629,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let use_persisted_options = vars.persist_analyze_options;
         // Construct tasks for each table.
         for tbl in tables {
-            let (is_view, is_sequence) = {
-                let info = tbl.table_info.read();
-                (info.is_view(), info.is_sequence())
-            };
-            if is_view {
-                return Err(errorf(format!("analyze view {} is not supported now", tbl.name)));
-            }
-            if is_sequence {
-                return Err(errorf(format!("analyze sequence {} is not supported now", tbl.name)));
-            }
             // Go master `CheckMViewReadable`.
             crate::util::check_mview_readable(
                 &crate::util::MViewSessionVars::of(self.ctx),
@@ -678,7 +689,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             _ => (false, &[][..]),
         };
         let all_special_global_index = self.check_is_all_special_global_index(analyze, tbl)?;
-        let ast_opts = handle_analyze_options(&analyze.options)?;
+        let (ast_opts, ast_resets) = handle_analyze_options(&analyze.options)?;
         // Get all column info which need to be analyzed.
         let (ast_col_choice, column_names) = match &analyze.target {
             tidb_ast::AnalyzeTarget::AllColumns => (ColumnChoice::All, &[][..]),
@@ -731,6 +742,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             is_analyze_table,
             &physical_ids,
             &ast_opts,
+            &ast_resets,
             ast_col_choice,
             &ast_col_list,
             &mut predicate_cols,
@@ -1142,6 +1154,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         is_analyze_table: bool,
         physical_ids: &[i64],
         ast_opts: &AnalyzeOpts,
+        ast_resets: &AnalyzeResets,
         ast_col_choice: ColumnChoice,
         ast_col_list: &[GoShared<ColumnInfo>],
         predicate_cols: &mut CalcOnceMap,
@@ -1154,9 +1167,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if !persist {
             return Ok((options_map, cols_info_map));
         }
-        let (mut ast_opts, mut ast_col_choice, mut ast_col_list) = (ast_opts.clone(), ast_col_choice, ast_col_list.to_vec());
-        if !is_analyze_table && vars.dynamic_prune && (!ast_opts.is_empty() || ast_col_choice != ColumnChoice::Default) {
+        let (mut ast_opts, mut ast_resets) = (ast_opts.clone(), ast_resets.clone());
+        let (mut ast_col_choice, mut ast_col_list) = (ast_col_choice, ast_col_list.to_vec());
+        if !is_analyze_table
+            && vars.dynamic_prune
+            && (!ast_opts.is_empty() || !ast_resets.is_empty() || ast_col_choice != ColumnChoice::Default)
+        {
             ast_opts = AnalyzeOpts::new();
+            ast_resets = AnalyzeResets::new();
             ast_col_choice = ColumnChoice::Default;
             ast_col_list = Vec::new();
             self.append_analyze_warning("Ignore columns and options when analyze partition in dynamic mode".to_owned());
@@ -1168,7 +1186,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut tbl_col_choice = tbl_saved_col_choice;
         let mut tbl_col_list = tbl_saved_col_list.clone();
         if is_analyze_table {
-            tbl_opts = merge_analyze_options(&ast_opts, &tbl_saved_opts);
+            tbl_opts = merge_analyze_options(&ast_opts, &ast_resets, &tbl_saved_opts);
             (tbl_col_choice, tbl_col_list) =
                 pick_column_list(ast_col_choice, &ast_col_list, tbl_saved_col_choice, &tbl_saved_col_list);
         }
@@ -1189,6 +1207,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 phy_table_id: table_id,
                 raw_opts: tbl_opts.clone(),
                 filled_opts: tbl_filled_opts.clone(),
+                reset_opts: if is_analyze_table { ast_resets.clone() } else { AnalyzeResets::new() },
                 col_choice: tbl_col_choice,
                 column_list: tbl_col_list.clone(),
                 is_partition: false,
@@ -1207,6 +1226,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         phy_table_id: physical_id,
                         raw_opts: tbl_opts.clone(),
                         filled_opts: tbl_filled_opts.clone(),
+                        reset_opts: AnalyzeResets::new(),
                         col_choice: tbl_col_choice,
                         column_list: tbl_col_list.clone(),
                         is_partition: true,
@@ -1215,13 +1235,23 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 cols_info_map.insert(physical_id, tbl_cols_info.clone());
                 continue;
             }
-            let (par_saved_opts, par_saved_col_choice, par_saved_col_list) = self.get_saved_analyze_opts(physical_id, tbl)?;
-            // Merge partition level options with table level options first.
-            let saved_opts = merge_analyze_options(&par_saved_opts, &tbl_saved_opts);
+            let (mut par_saved_opts, par_saved_col_choice, par_saved_col_list) =
+                self.get_saved_analyze_opts(physical_id, tbl)?;
+            // An ANALYZE of the partition resets the partition's own saved
+            // value alone, so the table's applies again.
+            let mut stmt_resets = ast_resets.clone();
+            if !is_analyze_table {
+                par_saved_opts.retain(|opt_type, _| !ast_resets.contains(opt_type));
+                stmt_resets.clear();
+            }
+            // Go `overrideAnalyzeOptions`: the partition's options over the
+            // table's.
+            let mut saved_opts = tbl_saved_opts.clone();
+            saved_opts.extend(&par_saved_opts);
             let (saved_col_choice, saved_col_list) =
                 pick_column_list(par_saved_col_choice, &par_saved_col_list, tbl_saved_col_choice, &tbl_saved_col_list);
             // Then merge statement level options.
-            let merged_opts = merge_analyze_options(&ast_opts, &saved_opts);
+            let merged_opts = merge_analyze_options(&ast_opts, &stmt_resets, &saved_opts);
             let filled_merged_opts = fill_analyze_options_with(&merged_opts, &self.analyze_plan_vars());
             let (final_col_choice, merged_col_list) =
                 pick_column_list(ast_col_choice, &ast_col_list, saved_col_choice, &saved_col_list);
@@ -1241,6 +1271,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     phy_table_id: physical_id,
                     raw_opts: merged_opts,
                     filled_opts: filled_merged_opts,
+                    reset_opts: AnalyzeResets::new(),
                     col_choice: final_col_choice,
                     column_list: final_col_list,
                     is_partition: false,
@@ -1370,11 +1401,11 @@ mod tests {
 
     use super::{
         fill_analyze_options, get_physical_ids_and_partition_names, handle_analyze_options, merge_analyze_options,
-        AnalyzeOptionType, AnalyzeOpts, CMSKETCH_SIZE_LIMIT,
+        AnalyzeOptionType, AnalyzeOpts, AnalyzeResets, CMSKETCH_SIZE_LIMIT,
     };
 
     fn option(value: &str, kind: tidb_ast::AnalyzeOptionKind) -> tidb_ast::AnalyzeOption {
-        tidb_ast::AnalyzeOption { value: value.to_owned(), kind }
+        tidb_ast::AnalyzeOption { value: (value != "DEFAULT").then(|| value.to_owned()), kind }
     }
 
     /// Go `mergeAnalyzeOptions` then `fillAnalyzeOptions`: a statement option
@@ -1387,7 +1418,7 @@ mod tests {
             (AnalyzeOptionType::SampleRate, 0.25f64.to_bits()),
         ]);
         let statement = AnalyzeOpts::from([(AnalyzeOptionType::NumBuckets, 11), (AnalyzeOptionType::NumSamples, 9)]);
-        let merged = merge_analyze_options(&statement, &saved);
+        let merged = merge_analyze_options(&statement, &AnalyzeResets::new(), &saved);
         assert_eq!(merged.get(&AnalyzeOptionType::NumBuckets), Some(&11));
         assert_eq!(merged.get(&AnalyzeOptionType::NumTopN), Some(&0));
         assert_eq!(merged.get(&AnalyzeOptionType::NumSamples), Some(&9));
@@ -1395,6 +1426,62 @@ mod tests {
         let filled = fill_analyze_options(&AnalyzeOpts::new());
         assert_eq!(filled.get(&AnalyzeOptionType::CmSketchWidth), Some(&2048));
         assert_eq!(filled.get(&AnalyzeOptionType::SampleRate), Some(&(-1f64).to_bits()));
+    }
+
+    /// Go `TestHandleAnalyzeOptionsWithDefault`.
+    #[test]
+    fn default_options_are_resets() {
+        use tidb_ast::AnalyzeOptionKind::{Buckets, SampleRate, Samples, TopN};
+        type Options = (AnalyzeOpts, AnalyzeResets);
+        let handle = |options: &[(&str, tidb_ast::AnalyzeOptionKind)]| {
+            handle_analyze_options(&options.iter().map(|(value, kind)| option(value, *kind)).collect::<Vec<_>>())
+        };
+        let rate = 0.1f64.to_bits();
+        let cases: [(&[(&str, tidb_ast::AnalyzeOptionKind)], Options); 6] = [
+            (
+                &[("DEFAULT", Buckets), ("DEFAULT", Samples), ("0.1", SampleRate)],
+                (
+                    [(AnalyzeOptionType::SampleRate, rate)].into(),
+                    [AnalyzeOptionType::NumBuckets, AnalyzeOptionType::NumSamples].into(),
+                ),
+            ),
+            (
+                &[("DEFAULT", SampleRate), ("100", Samples)],
+                ([(AnalyzeOptionType::NumSamples, 100)].into(), [AnalyzeOptionType::SampleRate].into()),
+            ),
+            (
+                &[("100", Samples), ("DEFAULT", Samples), ("0.1", SampleRate)],
+                ([(AnalyzeOptionType::SampleRate, rate)].into(), [AnalyzeOptionType::NumSamples].into()),
+            ),
+            (&[("10", TopN), ("DEFAULT", TopN)], ([].into(), [AnalyzeOptionType::NumTopN].into())),
+            (&[("DEFAULT", TopN), ("10", TopN)], ([(AnalyzeOptionType::NumTopN, 10)].into(), [].into())),
+            (&[("0", TopN)], ([(AnalyzeOptionType::NumTopN, 0)].into(), [].into())),
+        ];
+        for (options, want) in cases {
+            assert_eq!(handle(options).unwrap(), want, "{options:?}");
+        }
+        assert!(handle(&[("100", Samples), ("0.1", SampleRate)])
+            .unwrap_err()
+            .message()
+            .contains("You can only either set the value of the sample num or set the value of the sample rate"));
+    }
+
+    /// Go `TestMergeAnalyzeOptionsWithResets`.
+    #[test]
+    fn a_reset_drops_the_saved_option() {
+        let saved = AnalyzeOpts::from([(AnalyzeOptionType::NumBuckets, 100), (AnalyzeOptionType::NumTopN, 20)]);
+        assert_eq!(
+            merge_analyze_options(
+                &[(AnalyzeOptionType::NumSamples, 1000)].into(),
+                &[AnalyzeOptionType::NumBuckets].into(),
+                &saved,
+            ),
+            [(AnalyzeOptionType::NumTopN, 20), (AnalyzeOptionType::NumSamples, 1000)].into()
+        );
+        assert_eq!(
+            merge_analyze_options(&[(AnalyzeOptionType::NumTopN, 0)].into(), &AnalyzeResets::new(), &saved),
+            [(AnalyzeOptionType::NumBuckets, 100), (AnalyzeOptionType::NumTopN, 0)].into()
+        );
     }
 
     /// Go `analyzeOptionLimit`'s CMSketch bound, `kv.TxnEntrySizeLimit /

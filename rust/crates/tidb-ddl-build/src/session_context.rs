@@ -55,8 +55,12 @@ pub trait DdlSessionContext: Send + Sync {
     fn ddl_cdc_write_source(&self) -> u64;
     /// The variables a reorganizing job's `ReorgMeta` records.
     fn ddl_reorg_vars(&self) -> &DdlReorgVars;
+    /// Go `ctx.GetDomain().GetGlobalVar(name)`; `None` outside a node.
+    fn get_global_var(&self, _name: &str) -> Option<String> {
+        None
+    }
     /// The statement's trace id.
-    fn ddl_trace_id(&self) -> &[u8];
+    fn ddl_trace_id(&self) -> Vec<u8>;
     /// `tidb_session_alias`.
     fn ddl_session_alias(&self) -> &str;
     /// `tidb_ddl_reorg_priority`.
@@ -259,7 +263,11 @@ impl<T: DdlSessionContext + ?Sized> DdlSessionContext for std::sync::Arc<T> {
         (**self).ddl_reorg_vars()
     }
 
-    fn ddl_trace_id(&self) -> &[u8] {
+    fn get_global_var(&self, name: &str) -> Option<String> {
+        (**self).get_global_var(name)
+    }
+
+    fn ddl_trace_id(&self) -> Vec<u8> {
         (**self).ddl_trace_id()
     }
 

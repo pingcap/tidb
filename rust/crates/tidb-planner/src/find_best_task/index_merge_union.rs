@@ -18,6 +18,7 @@ use crate::access_path::index_merge::compare_alternatives;
 use tidb_planner_util::path::AccessPath;
 use crate::access_path::index_merge::is_mv_alternative;
 use crate::find_best_task::dispatch::DispatchContext;
+use crate::find_best_task::match_property::{match_property, OrderMatch};
 use tidb_planner_core_operator_logicalop::DataSource;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_planner_core_base::PlanError;
@@ -47,188 +48,52 @@ pub fn build_union_index_merge_task(
         .transpose()
 }
 
-/// Go `matchProperty` over one partial path: `None` when it cannot deliver
-/// the order, else the group-by columns of its merge sort (empty when the
-/// path is ordered outright).
-fn partial_matches_order(
+/// Go `matchPropForIndexMergeAlternatives`'s match of one alternative: every
+/// path of it must match, else the alternative cannot deliver the order.
+fn match_alternative(
     ds: &DataSource,
-    partial: &[tidb_planner_util::path::SharedAccessPath],
-    items: &[tidb_planner_property::SortItem],
-) -> Option<Vec<usize>> {
-    let first = items.first()?;
-    if items.iter().any(|item| item.desc != first.desc) {
-        return None;
-    }
-    // Go `matchProperty` reads the partial's plan-time ranges. A partial
-    // whose own access conditions are correlated has its ranges rebuilt per
-    // outer row (in Go they are full ranges at plan time), so it keeps its
-    // order only outright; a correlated condition elsewhere (a table filter,
-    // an index filter on top of constant ranges) leaves the range groups
-    // valid, as in Go.
-    let allow_groups = |access_conds: &[tidb_expr::expression::Expression]| {
-        !tidb_expr::expr_util::predicates::contain_correlated_column(access_conds)
-    };
-    let lead = &partial[0];
-    if is_mv_alternative(partial) {
-        // Go `isMatchPropForIndexMerge`: every MV partial path must match,
-        // its equality on the array value fixing that key position.
-        let index = lead.index_info().expect("an MV alternative reads its index");
-        return partial
-            .iter()
-            .all(|path| {
-                index_partial_matches_order(ds, index, path, items, false)
-                    .is_some()
-            })
-            .then(Vec::new);
-    }
-    if lead.is_table_path() {
-        // Go `matchProperty` over a table path: the integer handle alone, or
-        // a clustered common handle's key columns (its `IdxCols`) after the
-        // prefix its ranges pin.
-        if ds.handle_is_int {
-            return (items.len() == 1
-                && ds
-                    .handle_cols
-                    .first()
-                    .is_some_and(|column| column.unique_id == first.col.unique_id))
-            .then(Vec::new);
-        }
-        if !ds.is_common_handle()
-            || ds.tikv_table_path().is_some_and(|path| path.force_no_keep_order)
-        {
-            return None;
-        }
-        return key_columns_match_order(
-            &lead.idx_cols,
-            &lead.ranges,
-            items,
-            allow_groups(&lead.access_conds),
-        );
-    }
-    index_partial_matches_order(
-        ds,
-        lead.index_info().expect("an index alternative reads its index"),
-        lead,
-        items,
-        allow_groups(&lead.access_conds),
-    )
+    alternative: &[tidb_planner_util::path::SharedAccessPath],
+    prop: &tidb_planner_property::PhysicalProperty,
+) -> Option<Vec<OrderMatch>> {
+    alternative
+        .iter()
+        .map(|path| Some(match_property(ds, path, prop)).filter(OrderMatch::matched))
+        .collect()
 }
 
-/// Go `isMatchProp` over one index partial path: the sort columns follow
-/// the key after a prefix every range pins to one value.
-fn index_partial_matches_order(
-    ds: &DataSource,
-    index: &tidb_model::GoShared<tidb_model::IndexInfo>,
-    path: &AccessPath,
-    items: &[tidb_planner_property::SortItem],
-    allow_groups: bool,
-) -> Option<Vec<usize>> {
-    if ds.path_by_index_id(index.read().id).is_some_and(|path| path.force_no_keep_order) {
-        return None;
-    }
-    // Match the same normalized key layout used by ordinary ranges,
-    // including eligible appended handles after fixed declared keys.
-    key_columns_match_order(&path.idx_cols, &path.ranges, items, allow_groups)
-}
-
-/// Go `isMatchProp` over one partial path's key columns: each sort column
-/// is a full-length key column reached after columns every range pins to a
-/// single value (Case 2) or to one value per range (Case 3, the group-by
-/// columns of a merge sort over the range groups).
-fn key_columns_match_order(
-    columns: &[(tidb_expr::column::Column, i64)],
-    ranges: &[tidb_ranger::types::Range],
-    items: &[tidb_planner_property::SortItem],
-    allow_groups: bool,
-) -> Option<Vec<usize>> {
-    key_columns_match_order_with_cols(columns, ranges, items, allow_groups).map(|(groups, _)| groups)
-}
-
-/// [`key_columns_match_order`] with Go `matchProperty`'s second answer: the
-/// key columns that satisfied the sort items, in sort-item order.
-fn key_columns_match_order_with_cols(
-    columns: &[(tidb_expr::column::Column, i64)],
-    ranges: &[tidb_ranger::types::Range],
-    items: &[tidb_planner_property::SortItem],
-    allow_groups: bool,
-) -> Option<(Vec<usize>, Vec<tidb_expr::column::Column>)> {
-    let mut matched_cols = Vec::with_capacity(items.len());
-    let mut offset = 0;
-    let mut group_by_col_idxs = Vec::new();
-    for item in items {
-        let mut found = false;
-        while let Some((column, length)) = columns.get(offset) {
-            let position = offset;
-            offset += 1;
-            let full_length = *length < 0
-                || column
-                    .ret_type
-                    .as_deref()
-                    .is_some_and(|ty| ty.flen() == *length);
-            if full_length && super::dispatch::sort_item_matches_index_column(&item.col, column) {
-                found = true;
-                matched_cols.push(column.clone());
-                break;
-            }
-            let fixed = ranges.first().and_then(|range| range.low_val.get(position));
-            if fixed.is_some_and(|value| {
-                ranges.iter().all(|range| {
-                    range.low_val.get(position) == Some(value)
-                        && range.high_val.get(position) == Some(value)
-                })
-            }) {
-                continue;
-            }
-            let point_per_range = !ranges.is_empty()
-                && ranges.iter().all(|range| {
-                    range.low_val.len() > position
-                        && range.high_val.len() > position
-                        && range.low_val[position]
-                            .compare(&range.high_val[position], range.collators[position])
-                            .is_ok_and(|order| order == std::cmp::Ordering::Equal)
-                });
-            if !(allow_groups && point_per_range) {
-                return None;
-            }
-            group_by_col_idxs.push(position);
-        }
-        if !found {
-            return None;
-        }
-    }
-    if !group_by_col_idxs.is_empty()
-        && super::dispatch::property_range_groups(ranges, &group_by_col_idxs)?.is_empty()
-    {
-        group_by_col_idxs.clear();
-    }
-    Some((group_by_col_idxs, matched_cols))
-}
-
-/// Go `convertToIndexMergeScan` (dbbbaf900ca): each partial index has its
-/// own generated-column IDs, so an ordered partial index scan sorts by the
-/// key columns that satisfied its ordering (`matchedSortCols`).
+/// Go `convertToIndexMergeScan` (dbbbaf900ca): each partial index has its own
+/// generated-column IDs, so an ordered partial index scan sorts by the key
+/// columns that satisfied its ordering (`matchedSortCols`).
 fn partial_index_by_items(
-    path: &AccessPath,
+    order: &OrderMatch,
     by_items: &[tidb_expression_aggregation::ByItems],
 ) -> Vec<tidb_expression_aggregation::ByItems> {
-    let items: Option<Vec<tidb_planner_property::SortItem>> = by_items
+    debug_assert_eq!(order.matched_cols.len(), by_items.len());
+    by_items
         .iter()
-        .map(|item| {
-            item.expr.as_column().map(|col| tidb_planner_property::SortItem { col: col.clone(), desc: item.desc })
-        })
-        .collect();
-    let matched = items.and_then(|items| key_columns_match_order_with_cols(&path.idx_cols, &path.ranges, &items, true));
-    match matched {
-        Some((_, cols)) if cols.len() == by_items.len() => by_items
-            .iter()
-            .zip(cols)
-            .map(|(item, col)| tidb_expression_aggregation::ByItems {
-                expr: tidb_expr::expression::Expression::Column(col),
-                desc: item.desc,
-            })
-            .collect(),
-        _ => by_items.to_vec(),
+        .zip(&order.matched_cols)
+        .map(|(item, column)| tidb_expression_aggregation::ByItems::new(Expression::Column(column.clone()), item.desc))
+        .collect()
+}
+
+/// The property an index merge's partial paths are matched against: `prop`,
+/// or -- when it asks for no order but carries advisory sort items -- one of
+/// those items (Go `useAdvisorySortItems`), and whether it is the latter.
+///
+/// `None` when an index merge cannot take the property at all: its reader's
+/// merge sort does not support NULLs-high order, and reads one direction.
+fn partial_match_prop(
+    prop: &tidb_planner_property::PhysicalProperty,
+) -> Option<(std::borrow::Cow<'_, tidb_planner_property::PhysicalProperty>, bool)> {
+    if prop.has_nulls_high() || !prop.all_same_order().0 {
+        return None;
     }
+    if !prop.is_sort_item_empty() || prop.advisory_sort_items.is_empty() {
+        return Some((std::borrow::Cow::Borrowed(prop), false));
+    }
+    let mut advisory = prop.clone_essential_fields();
+    advisory.sort_items = prop.advisory_sort_items.clone();
+    Some((std::borrow::Cow::Owned(advisory), true))
 }
 
 #[cfg(test)]
@@ -250,57 +115,34 @@ pub(super) fn converge_union_index_merge_path<'a>(
     prop: &tidb_planner_property::PhysicalProperty,
     ctx: &DispatchContext<'_>,
 ) -> Option<ConvergedUnionPath<'a>> {
-    use tidb_planner_property::PhysicalPropMatchResult;
-    let advisory = prop.sort_items.is_empty()
-        && !prop.advisory_sort_items.is_empty()
-        && prop
-            .advisory_sort_items
-            .iter()
-            .all(|item| item.desc == prop.advisory_sort_items[0].desc);
-    let sort_items = if advisory {
-        &prop.advisory_sort_items
-    } else {
-        &prop.sort_items
-    };
+    let (match_prop, advisory) = partial_match_prop(prop)?;
+    let sort_items = &match_prop.sort_items;
     let source_filter = path
         .index_merge_or_source_filter
         .as_ref()
         .expect("a union index merge keeps its source OR filter");
     let mut partials = Vec::with_capacity(path.partial_alternative_index_paths.len());
     let mut partial_matches = Vec::with_capacity(path.partial_alternative_index_paths.len());
-    let mut partial_groups = Vec::with_capacity(path.partial_alternative_index_paths.len());
     for branch in &path.partial_alternative_index_paths {
         let matched = branch
             .iter()
             .map(Vec::as_slice)
-            .filter_map(|partial| {
-                partial_matches_order(ds, partial, sort_items).map(|groups| (partial, groups))
-            })
+            .filter_map(|partial| match_alternative(ds, partial, &match_prop).map(|orders| (partial, orders)))
             .min_by(|left, right| compare_alternatives(left.0, right.0, true));
-        let (partial, result, groups) = if let Some((partial, groups)) = matched {
-            let result = if groups.is_empty() {
-                PhysicalPropMatchResult::Matched
-            } else {
-                PhysicalPropMatchResult::MatchedNeedMergeSort
-            };
-            (partial, result, groups)
-        } else {
-            if !prop.sort_items.is_empty() {
-                return None;
-            }
-            (
-                branch
+        let (partial, orders) = match matched {
+            Some(matched) => matched,
+            None if !prop.sort_items.is_empty() => return None,
+            None => {
+                let partial = branch
                     .iter()
                     .map(Vec::as_slice)
                     .min_by(|left, right| compare_alternatives(left, right, true))
-                    .expect("prepared branches are nonempty"),
-                PhysicalPropMatchResult::NotMatched,
-                Vec::new(),
-            )
+                    .expect("prepared branches are nonempty");
+                (partial, vec![OrderMatch::NOT_MATCHED; partial.len()])
+            }
         };
         partials.push(partial);
-        partial_matches.push(result);
-        partial_groups.push(groups);
+        partial_matches.push(orders);
     }
     let desc = sort_items.first().is_some_and(|item| item.desc);
     let total_rows = crate::access_path::index_merge::estimate_union_access(
@@ -367,7 +209,6 @@ pub(super) fn converge_union_index_merge_path<'a>(
     Some(ConvergedUnionPath {
         partials,
         partial_matches,
-        partial_groups,
         advisory,
         desc,
         total_rows,
@@ -394,10 +235,7 @@ fn sort_by_items(
                 .iter()
                 .find(|column| column.unique_id == item.col.unique_id)
                 .unwrap_or(&item.col);
-            tidb_expression_aggregation::ByItems {
-                expr: Expression::Column(column.clone()),
-                desc: item.desc,
-            }
+            tidb_expression_aggregation::ByItems::new(Expression::Column(column.clone()), item.desc)
         })
         .collect()
 }
@@ -412,49 +250,20 @@ pub(super) fn converge_finished_index_merge_path<'a>(
     path: &'a AccessPath,
     prop: &tidb_planner_property::PhysicalProperty,
 ) -> Option<ConvergedUnionPath<'a>> {
-    use tidb_planner_property::PhysicalPropMatchResult;
     debug_assert!(!path.index_merge_is_intersection);
-    let all_same_order =
-        |items: &[tidb_planner_property::SortItem]| items.iter().all(|item| item.desc == items[0].desc);
-    let advisory = prop.is_sort_item_empty()
-        && !prop.advisory_sort_items.is_empty()
-        && all_same_order(&prop.advisory_sort_items);
-    let sort_items = if advisory {
-        &prop.advisory_sort_items
-    } else {
-        &prop.sort_items
-    };
+    let (match_prop, advisory) = partial_match_prop(prop)?;
+    let sort_items = &match_prop.sort_items;
     let partials: Vec<&[tidb_planner_util::path::SharedAccessPath]> =
         path.partial_index_paths.iter().map(std::slice::from_ref).collect();
-    let matched = if sort_items.is_empty() || !all_same_order(sort_items) {
-        None
-    } else {
-        partials
-            .iter()
-            .map(|partial| partial_matches_order(ds, partial, sort_items))
-            .collect::<Option<Vec<_>>>()
-    };
+    let matched: Option<Vec<_>> =
+        partials.iter().map(|partial| match_alternative(ds, partial, &match_prop)).collect();
     if matched.is_none() && !prop.is_sort_item_empty() {
         return None;
     }
-    let (partial_matches, partial_groups) = match matched {
-        Some(groups) => groups
-            .into_iter()
-            .map(|groups| {
-                let result = if groups.is_empty() {
-                    PhysicalPropMatchResult::Matched
-                } else {
-                    PhysicalPropMatchResult::MatchedNeedMergeSort
-                };
-                (result, groups)
-            })
-            .unzip(),
-        None => (vec![PhysicalPropMatchResult::NotMatched; partials.len()], vec![Vec::new(); partials.len()]),
-    };
+    let partial_matches = matched.unwrap_or_else(|| vec![vec![OrderMatch::NOT_MATCHED]; partials.len()]);
     Some(ConvergedUnionPath {
         partials,
         partial_matches,
-        partial_groups,
         advisory,
         desc: sort_items.first().is_some_and(|item| item.desc),
         total_rows: path.count_after_access().unwrap_or(0.0),
@@ -477,10 +286,9 @@ impl<'a> ConvergedUnionPath<'a> {
 
 pub(super) struct ConvergedUnionPath<'a> {
     partials: Vec<&'a [tidb_planner_util::path::SharedAccessPath]>,
-    partial_matches: Vec<tidb_planner_property::PhysicalPropMatchResult>,
-    /// Go `GroupByColIdxs` of each partial path, empty when it is ordered
-    /// outright or unordered.
-    partial_groups: Vec<Vec<usize>>,
+    /// Go `partialPathMatchResults`: `matchProperty`'s answer for each path of
+    /// each partial.
+    partial_matches: Vec<Vec<OrderMatch>>,
     advisory: bool,
     desc: bool,
     total_rows: f64,
@@ -538,7 +346,6 @@ pub(super) fn build_converged_union_index_merge_task(
     let ConvergedUnionPath {
         partials,
         partial_matches,
-        partial_groups,
         advisory,
         desc,
         total_rows,
@@ -593,13 +400,9 @@ pub(super) fn build_converged_union_index_merge_task(
     // Go `globalRemainingFilters`: each partial's unpushable conditions, in
     // partial order, ahead of the table scan's own.
     let mut partial_remaining = Vec::new();
-    for ((partial, matched), groups) in partials
-        .iter()
-        .copied()
-        .zip(partial_matches)
-        .zip(partial_groups)
-    {
-        let lead = &partial[0];
+    for (partial, orders) in partials.iter().copied().zip(partial_matches) {
+        // The paths of one partial match together (`match_alternative`).
+        let (lead, matched) = (&partial[0], &orders[0]);
         if lead.is_table_path() {
             let rows = &lead.count_after_access().unwrap_or(0.0);
             let ranges = &lead.ranges;
@@ -642,6 +445,7 @@ pub(super) fn build_converged_union_index_merge_task(
                 .set_schema(Some(tidb_expr::schema::Schema::new(schema_columns)));
             partial_plans_raw.push(PhysicalPlan::TableScan(
                 tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
+                    runtime_filter_list: Vec::new(),
                     // Go `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
                     used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
                     handle_idx: Vec::new(),
@@ -652,9 +456,8 @@ pub(super) fn build_converged_union_index_merge_task(
                     // Go `convertToPartialTableScan`: `ts.ByItems = byItems`
                     // when the order matches.
                     by_items: if matched.matched() { partial_by_items.clone() } else { Vec::new() },
-                    group_by_col_idxs: groups.clone(),
-                    grouped_ranges: super::dispatch::grouped_ranges(ranges, &groups)
-                        .map_err(PlanError::internal)?,
+                    group_by_col_idxs: matched.group_by_col_idxs.clone(),
+                    grouped_ranges: matched.grouped_ranges.clone(),
                     base,
                     physical_table_id: ds.physical_table_id,
                     is_partition: ds.partition_def_idx.is_some(),
@@ -689,6 +492,7 @@ pub(super) fn build_converged_union_index_merge_task(
                     ),
                     skip_scan: false,
                     skip_scan_prefix_column_count: 0,
+                    skip_scan_hinted: false,
                 }),
             ));
             let scan = partial_plans_raw
@@ -736,14 +540,14 @@ pub(super) fn build_converged_union_index_merge_task(
                     tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                         base,
                         conditions: filters.into(),
-                        from_data_source: true,
+                        from_data_source: false,
                     }),
                 ));
             }
         } else if is_mv_alternative(partial) {
             // Go builds one partial scan per path of the MV alternative.
             let index = lead.index_info().expect("an MV alternative reads its index");
-            for path in partial {
+            for (path, order) in partial.iter().zip(orders) {
                 let scan_rows = partial_rows(
                     path.count_after_access().unwrap_or(0.0),
                     matched.matched(),
@@ -757,9 +561,8 @@ pub(super) fn build_converged_union_index_merge_task(
                     path,
                     path.count_after_access().unwrap_or(0.0),
                     scan_rows,
-                    matched.matched(),
+                    order,
                     desc,
-                    &[],
                     partial_by_items,
                     &mut partial_plans_raw,
                 )?);
@@ -776,9 +579,8 @@ pub(super) fn build_converged_union_index_merge_task(
                 lead,
                 *rows,
                 scan_rows,
-                matched.matched(),
+                matched,
                 desc,
-                groups,
                 partial_by_items,
                 &mut partial_plans_raw,
             )?);
@@ -799,7 +601,7 @@ pub(super) fn build_converged_union_index_merge_task(
             idx_merge_mv_covered_conds: mv_covered_conds.clone(),
             idx_merge_order: Some(tidb_planner_core_operator_physicalop::task::IndexMergeOrder {
                 advisory,
-                partial_matches: partial_matches.clone(),
+                partial_matches: partial_matches.iter().flatten().map(|order| order.result).collect(),
                 by_items: by_items.clone(),
             }),
             stats_context: ctx.task_stats_context(ds, &root_task_conds),
@@ -826,6 +628,7 @@ pub(super) fn build_converged_union_index_merge_task(
         )));
         Box::new(PhysicalPlan::TableScan(
             tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
+                runtime_filter_list: Vec::new(),
                 // Go `BuildIndexMergeTableScan`: `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
                 used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
                 handle_idx: Vec::new(),
@@ -868,6 +671,7 @@ pub(super) fn build_converged_union_index_merge_task(
                 )),
                 skip_scan: false,
                 skip_scan_prefix_column_count: 0,
+                skip_scan_hinted: false,
             }),
         ))
     });
@@ -911,7 +715,7 @@ pub(super) fn build_converged_union_index_merge_task(
             tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                 base,
                 conditions: pushed_filters.into(),
-                from_data_source: true,
+                from_data_source: false,
             }),
         )));
     }
@@ -927,7 +731,7 @@ pub(super) fn build_converged_union_index_merge_task(
             .flatten(),
         idx_merge_order: Some(tidb_planner_core_operator_physicalop::task::IndexMergeOrder {
             advisory,
-            partial_matches: partial_matches.clone(),
+            partial_matches: partial_matches.iter().flatten().map(|order| order.result).collect(),
             by_items: by_items.clone(),
         }),
         idx_merge_access_mv_index: *access_mv_index,
@@ -1155,13 +959,13 @@ pub(super) fn push_index_partial(
     path: &AccessPath,
     rows: f64,
     scan_rows: f64,
-    matched: bool,
+    order: &OrderMatch,
     desc: bool,
-    group_by_col_idxs: &[usize],
     by_items: &[tidb_expression_aggregation::ByItems],
     partial_plans_raw: &mut Vec<PhysicalPlan>,
 ) -> Result<Vec<tidb_expr::expression::Expression>, PlanError> {
     let ranges = &path.ranges;
+    let matched = order.matched();
     let source_index = index;
     let mut schema_columns = partial_index_schema(ds, path, ctx)?;
     // Go `ConvertToPartialIndexScan`: an ordered partial of a dynamically
@@ -1179,6 +983,10 @@ pub(super) fn push_index_partial(
         ds.base.base.query_block_offset(),
     );
     base.base.set_stats(Some(merge_scan_stats(ds, scan_rows, ctx)));
+    // Go `is.SetNoncacheableReason(path.NoncacheableReason)`.
+    if let Some(reason) = &path.noncacheable_reason {
+        base.base.set_noncacheable_reason(reason.clone());
+    }
     base.base
         .set_schema(Some(tidb_expr::schema::Schema::new(schema_columns)));
     partial_plans_raw.push(PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
@@ -1191,10 +999,10 @@ pub(super) fn push_index_partial(
         need_common_handle: ds.is_common_handle(),
         // Go `ConvertToPartialIndexScan`: "Add sort items for index scan for
         // merge-sort operation between partitions or range groups."
-        by_items: if matched { partial_index_by_items(path, by_items) } else { Vec::new() },
-        group_by_col_idxs: group_by_col_idxs.to_vec(),
-        grouped_ranges: super::dispatch::grouped_ranges(ranges, group_by_col_idxs)
-            .map_err(PlanError::internal)?,
+        by_items: if matched { partial_index_by_items(order, by_items) } else { Vec::new() },
+        group_by_col_idxs: order.group_by_col_idxs.clone(),
+        nulls_high_col_idxs: Vec::new(),
+        grouped_ranges: order.grouped_ranges.clone(),
         base,
         physical_table_id: ds.physical_table_id,
         is_partition: ds.partition_def_idx.is_some(),
@@ -1221,6 +1029,7 @@ pub(super) fn push_index_partial(
         pk_is_handle_col: ds.pk_is_handle().then(|| ds.handle_cols.first().cloned()).flatten(),
         skip_scan: false,
         skip_scan_prefix_column_count: 0,
+        skip_scan_hinted: false,
     })));
     let global_partition_filter = super::dispatch::add_selection_condition_for_global_index(
         ctx.allocator,
@@ -1266,7 +1075,7 @@ pub(super) fn push_index_partial(
         partial_plans_raw.push(PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
             base,
             conditions: pushed.into(),
-            from_data_source: true,
+            from_data_source: false,
         })));
     }
     Ok(remaining)

@@ -2160,8 +2160,8 @@ pub struct Context {
     #[prost(uint64, tag = "35")]
     pub cluster_id: u64,
     /// The trace id of the request, will be used for tracing the request's execution's inner steps.
-    #[prost(bytes = "vec", tag = "36")]
-    pub trace_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "bytes", tag = "36")]
+    pub trace_id: ::prost::bytes::Bytes,
     /// Control flags for trace logging behavior.
     /// Bit 0: immediate_log - Force immediate logging without buffering
     /// Bit 1: category_req_resp - Enable request/response tracing

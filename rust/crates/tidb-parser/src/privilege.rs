@@ -15,18 +15,56 @@
 //! GRANT/REVOKE privilege grammar translated from
 //! `pkg/parser/grant_revoke_parser.go`.
 
-#[path = "privilege/role_grant.rs"]
-mod role_grant;
-
 use tidb_ast::{
-    GrantLevel, ObjectTypeType, GrantPrivilege, GrantProxyStmt, GrantStmt, RevokeStmt,
+    AdminStmt, CreateUserSpec, GrantLevel, GrantPrivilege, GrantProxyStmt, GrantRoleStmt, GrantStmt,
+    ObjectTypeType, RevokeRoleStmt, RevokeStmt, RoleIdentity,
 };
 use tidb_lexer::TokenKind;
 use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
 
+/// Go `RoleOrPriv`, one item of a GRANT or REVOKE list before the clause
+/// after the list says what the items are.
+enum RoleOrPriv {
+    /// `PrivElem`.
+    Privilege(GrantPrivilege),
+    /// `RolenameWithoutIdent`.
+    Role(RoleIdentity),
+    /// Words that are a dynamic privilege or a role's name.
+    Symbols(String),
+}
+
+impl RoleOrPriv {
+    fn is_privilege(&self, name: &str) -> bool {
+        matches!(self, Self::Privilege(privilege) if privilege.name == name && privilege.columns.is_empty())
+    }
+}
+
 impl<'sql> Parser<'sql> {
+    /// Go `WithGrantOptionOpt`: whether the grant can be passed on. The
+    /// resource limits are read and mean nothing.
+    fn parse_with_grant_option_opt(&mut self) -> PResult<bool> {
+        if !self.is_kw(kw::WITH) {
+            return Ok(false);
+        }
+        self.advance();
+        let limits = [
+            kw::MAX_QUERIES_PER_HOUR,
+            kw::MAX_UPDATES_PER_HOUR,
+            kw::MAX_CONNECTIONS_PER_HOUR,
+            kw::MAX_USER_CONNECTIONS,
+        ];
+        if limits.into_iter().any(|word| self.is_kw(word)) {
+            self.advance();
+            self.parse_length_num()?;
+            return Ok(false);
+        }
+        self.expect_kw(kw::GRANT)?;
+        self.expect_kw(kw::OPTION)?;
+        Ok(true)
+    }
+
     /// Direct translation of Go's special `GRANT PROXY` branch.
     pub(crate) fn parse_grant_proxy_stmt(&mut self) -> PResult<GrantProxyStmt> {
         self.expect_kw(kw::GRANT)?;
@@ -39,14 +77,7 @@ impl<'sql> Parser<'sql> {
             self.advance();
             external_users.push(self.parse_user_spec()?);
         }
-        let with_grant = if self.is_kw(kw::WITH) {
-            self.advance();
-            self.expect_kw(kw::GRANT)?;
-            self.expect_kw(kw::OPTION)?;
-            true
-        } else {
-            false
-        };
+        let with_grant = self.parse_with_grant_option_opt()?;
         Ok(GrantProxyStmt {
             local_user,
             external_users,
@@ -58,7 +89,7 @@ impl<'sql> Parser<'sql> {
     /// account owns an optional `USING` role list.
     pub(crate) fn parse_show_grants(&mut self) -> PResult<tidb_ast::ShowStmt> {
         self.expect_kw(kw::SHOW)?;
-        self.expect_token_literal("GRANTS")?;
+        self.expect_kw(kw::GRANTS)?;
         let user = if self.is_kw(kw::FOR) {
             self.advance();
             Some(self.parse_user_spec()?)
@@ -71,11 +102,7 @@ impl<'sql> Parser<'sql> {
                 return Err(self.err_here("SHOW GRANTS USING requires FOR user"));
             }
             self.advance();
-            roles.push(self.parse_user_spec()?);
-            while self.is_op(",") {
-                self.advance();
-                roles.push(self.parse_user_spec()?);
-            }
+            roles = self.parse_rolename_list()?;
         }
         let mut show = tidb_ast::ShowStmt::new(tidb_ast::ShowStmtType::Grants);
         show.user = user;
@@ -83,16 +110,17 @@ impl<'sql> Parser<'sql> {
         Ok(show)
     }
 
-    /// Direct translation of Go's `parseGrantStmt` privilege branch. It
-    /// retains per-account `IDENTIFIED` authentication in the same typed
-    /// account payload used by CREATE USER and carries the statement-level
-    /// `REQUIRE` TLS payload before the optional grant flag.
-    pub(crate) fn parse_grant_privilege_stmt(&mut self) -> PResult<GrantStmt> {
+    /// Go `GrantStmt` and `GrantRoleStmt`.
+    pub(crate) fn parse_grant_stmt(&mut self) -> PResult<AdminStmt> {
         self.expect_kw(kw::GRANT)?;
-        let mut privileges = vec![self.parse_grant_privilege()?];
-        while self.is_op(",") {
-            self.advance();
-            privileges.push(self.parse_grant_privilege()?);
+        let items = self.parse_role_or_priv_list()?;
+        if !self.is_kw(kw::ON) {
+            self.expect_kw(kw::TO)?;
+            let users = self.parse_username_list()?;
+            return Ok(AdminStmt::GrantRole(Box::new(GrantRoleStmt {
+                roles: self.convert_to_role(items)?,
+                users,
+            })));
         }
         self.expect_kw(kw::ON)?;
         let object_type = self.parse_grant_object_type();
@@ -105,123 +133,57 @@ impl<'sql> Parser<'sql> {
         }
         let tls_options = if self.is_kw(kw::REQUIRE) {
             self.advance();
-            self.parse_grant_tls_options()?
+            self.parse_require_list()?
         } else {
             Vec::new()
         };
-        let with_grant = if self.is_kw(kw::WITH) {
-            self.advance();
-            self.expect_kw(kw::GRANT)?;
-            self.expect_kw(kw::OPTION)?;
-            true
-        } else {
-            false
-        };
-        Ok(GrantStmt {
-            privileges,
+        let with_grant = self.parse_with_grant_option_opt()?;
+        Ok(AdminStmt::Grant(Box::new(GrantStmt {
+            privileges: self.convert_to_priv(items)?,
             object_type,
             level,
             users,
             tls_options,
             with_grant,
-        })
+        })))
     }
 
-    fn parse_grant_tls_options(&mut self) -> PResult<Vec<tidb_ast::AlterUserTlsOption>> {
-        let mut options = Vec::new();
-        loop {
-            let option = if self.is_kw(kw::NONE) {
-                self.advance();
-                tidb_ast::AlterUserTlsOption::None
-            } else if self.is_kw(kw::SSL) {
-                self.advance();
-                tidb_ast::AlterUserTlsOption::Ssl
-            } else if self.is_kw(kw::X509) {
-                self.advance();
-                tidb_ast::AlterUserTlsOption::X509
-            } else if self.is_kw(kw::CIPHER) {
-                self.advance();
-                tidb_ast::AlterUserTlsOption::Cipher(self.parse_grant_tls_value()?)
-            } else if self.is_kw(kw::ISSUER) {
-                self.advance();
-                tidb_ast::AlterUserTlsOption::Issuer(self.parse_grant_tls_value()?)
-            } else if self.is_kw(kw::SUBJECT) {
-                self.advance();
-                tidb_ast::AlterUserTlsOption::Subject(self.parse_grant_tls_value()?)
-            } else if self.is_kw(kw::SAN) {
-                self.advance();
-                tidb_ast::AlterUserTlsOption::San(self.parse_grant_tls_value()?)
-            } else if self.is_kw(kw::TOKEN_ISSUER) {
-                self.advance();
-                tidb_ast::AlterUserTlsOption::TokenIssuer(self.parse_grant_tls_value()?)
-            } else {
-                break;
-            };
-            let duplicate_simple = matches!(
-                option,
-                tidb_ast::AlterUserTlsOption::None
-                    | tidb_ast::AlterUserTlsOption::Ssl
-                    | tidb_ast::AlterUserTlsOption::X509
-            ) && options.iter().any(|existing| existing == &option);
-            if duplicate_simple {
-                return Err(self.err_here("duplicate GRANT TLS option"));
-            }
-            options.push(option);
-            if self.is_kw(kw::AND) {
-                self.advance();
-            }
-        }
-        if options.is_empty() {
-            return Err(self.err_here("expected GRANT REQUIRE option"));
-        }
-        Ok(options)
-    }
-
-    fn parse_grant_tls_value(&mut self) -> PResult<String> {
-        let token = self.peek().clone();
-        if token.kind != TokenKind::Str {
-            return Err(self.err_here("expected GRANT TLS option string"));
-        }
-        self.advance();
-        Ok(self.decode_string(&token.text))
-    }
-
-    /// Direct translation of the privilege branch in Go's `parseRevokeStmt`.
-    /// Identifier-only dynamic privileges are retained as a typed
-    /// [`GrantPrivilege::dynamic`] payload. Go's `REVOKE ALL, GRANT OPTION
-    /// FROM ...` production is converted to the same `RevokeStmt` shape as
-    /// the `ON ... FROM ...` branch, with an implicit global level; detect
-    /// that exact two-privilege form before requiring `ON`.
-    pub(crate) fn parse_revoke_privilege_stmt(&mut self) -> PResult<RevokeStmt> {
-        self.expect_kw(kw::REVOKE)?;
-        let mut privileges = vec![self.parse_revoke_privilege()?];
+    fn parse_username_list(&mut self) -> PResult<Vec<tidb_ast::UserSpec>> {
+        let mut users = vec![self.parse_user_spec()?];
         while self.is_op(",") {
             self.advance();
-            privileges.push(self.parse_revoke_privilege()?);
+            users.push(self.parse_user_spec()?);
         }
+        Ok(users)
+    }
+
+    /// Go `RevokeStmt` and `RevokeRoleStmt`. `REVOKE ALL, GRANT OPTION FROM
+    /// ...` has the role form but revokes privileges at the global level.
+    pub(crate) fn parse_revoke_stmt(&mut self) -> PResult<AdminStmt> {
+        self.expect_kw(kw::REVOKE)?;
+        let items = self.parse_role_or_priv_list()?;
         if self.is_kw(kw::FROM) {
-            let is_all_grant_option = privileges.len() == 2
-                && privileges[0].name == "ALL"
-                && privileges[0].columns.is_empty()
-                && !privileges[0].dynamic
-                && privileges[1].name == "GRANT OPTION"
-                && privileges[1].columns.is_empty()
-                && !privileges[1].dynamic;
-            if !is_all_grant_option {
-                return Err(self.err_here("expected ON in REVOKE privilege statement"));
-            }
             self.advance();
-            let mut users = vec![self.parse_create_user_spec()?];
-            while self.is_op(",") {
-                self.advance();
-                users.push(self.parse_create_user_spec()?);
+            let users = self.parse_username_list()?;
+            if matches!(items.as_slice(), [all, grant] if all.is_privilege("ALL") && grant.is_privilege("GRANT OPTION")) {
+                return Ok(AdminStmt::Revoke(Box::new(RevokeStmt {
+                    privileges: self.convert_to_priv(items)?,
+                    object_type: None,
+                    level: GrantLevel::Global,
+                    users: users
+                        .into_iter()
+                        .map(|user| CreateUserSpec {
+                            user,
+                            auth: None,
+                            dual_password: None,
+                        })
+                        .collect(),
+                })));
             }
-            return Ok(RevokeStmt {
-                privileges,
-                object_type: None,
-                level: GrantLevel::Global,
+            return Ok(AdminStmt::RevokeRole(Box::new(RevokeRoleStmt {
+                roles: self.convert_to_role(items)?,
                 users,
-            });
+            })));
         }
         self.expect_kw(kw::ON)?;
         let object_type = self.parse_grant_object_type();
@@ -232,20 +194,72 @@ impl<'sql> Parser<'sql> {
             self.advance();
             users.push(self.parse_create_user_spec()?);
         }
-        Ok(RevokeStmt {
-            privileges,
+        Ok(AdminStmt::Revoke(Box::new(RevokeStmt {
+            privileges: self.convert_to_priv(items)?,
             object_type,
             level,
             users,
-        })
+        })))
     }
 
-    /// Go's `ExtendedPriv` grammar accepts any identifier-only privilege name
-    /// on the `REVOKE ... ON ... FROM ...` branch. Keep that arbitrary name
-    /// in the typed dynamic payload; executor support remains a separate
-    /// capability boundary.
-    fn parse_revoke_privilege(&mut self) -> PResult<GrantPrivilege> {
-        self.parse_grant_privilege()
+    /// Go `RoleOrPrivElemList`.
+    fn parse_role_or_priv_list(&mut self) -> PResult<Vec<RoleOrPriv>> {
+        let mut items = vec![self.parse_role_or_priv()?];
+        while self.is_op(",") {
+            self.advance();
+            items.push(self.parse_role_or_priv()?);
+        }
+        Ok(items)
+    }
+
+    /// The error of a finished statement; a token that cannot follow it comes
+    /// first.
+    fn err_conversion(&self, message: &str) -> crate::ParseError {
+        if self.at_statement_end() {
+            self.err_plain(message)
+        } else {
+            self.err_here(message)
+        }
+    }
+
+    /// Go `convertToRole`.
+    fn convert_to_role(&self, items: Vec<RoleOrPriv>) -> PResult<Vec<RoleIdentity>> {
+        items
+            .into_iter()
+            .map(|item| match item {
+                RoleOrPriv::Role(role) => Ok(role),
+                RoleOrPriv::Symbols(role) => Ok(RoleIdentity {
+                    role,
+                    host: "%".to_string(),
+                }),
+                RoleOrPriv::Privilege(_) => {
+                    Err(self.err_conversion("can't convert to RoleIdentity, type *ast.PrivElem"))
+                }
+            })
+            .collect()
+    }
+
+    /// Go `convertToPriv`. Go keeps a dynamic privilege's name as written and
+    /// every consumer reads `strings.ToUpper` of it (`grantDynamicPriv`,
+    /// `IsDynamicPrivilege`, `WriteKeyWord`).
+    fn convert_to_priv(&self, items: Vec<RoleOrPriv>) -> PResult<Vec<GrantPrivilege>> {
+        items
+            .into_iter()
+            .map(|item| match item {
+                RoleOrPriv::Privilege(privilege) => Ok(privilege),
+                RoleOrPriv::Symbols(name) if name.is_empty() => {
+                    Err(self.err_conversion("symbols should not be length 0"))
+                }
+                RoleOrPriv::Symbols(name) => Ok(GrantPrivilege {
+                    name: tidb_mysql::to_uppercase(&name),
+                    columns: Vec::new(),
+                    dynamic: true,
+                }),
+                RoleOrPriv::Role(_) => {
+                    Err(self.err_conversion("can't convert to PrivElem, type *auth.RoleIdentity"))
+                }
+            })
+            .collect()
     }
 
     /// Go's shared `parseObjectType` helper for privilege GRANT/REVOKE.
@@ -276,7 +290,7 @@ impl<'sql> Parser<'sql> {
             }
             return Ok(GrantLevel::Database(None));
         }
-        let first = self.parse_name_or_keyword()?;
+        let first = self.parse_identifier()?;
         if !self.is_op(".") {
             return Ok(GrantLevel::Table {
                 database: None,
@@ -284,223 +298,146 @@ impl<'sql> Parser<'sql> {
             });
         }
         self.advance();
+        let database = Some(first).filter(|name| !name.is_empty());
         if self.is_op("*") {
             self.advance();
-            Ok(GrantLevel::Database(Some(first)))
+            Ok(GrantLevel::Database(database))
         } else {
             Ok(GrantLevel::Table {
-                database: Some(first),
-                table: self.parse_name_or_keyword()?,
+                database,
+                table: self.parse_identifier()?,
             })
         }
     }
 
-    /// Direct translation of Go's `tryParsePrivilege` plus its
-    /// `ExtendedPriv` fallback. Dynamic privileges are identifier-only and
-    /// restore as the canonical uppercase phrase just like Go's
-    /// `format.RestoreCtx.WriteKeyWord` path.
-    fn parse_grant_privilege(&mut self) -> PResult<GrantPrivilege> {
-        self.parse_privilege(true)
-    }
-
-    fn parse_privilege(&mut self, allow_extended: bool) -> PResult<GrantPrivilege> {
-        let known_multiword_dynamic = allow_extended
-            && ((self.is_kw(kw::LOAD) && self.is_kw_at(1, kw::FROM))
-                || (self.is_kw(kw::SELECT) && self.is_kw_at(1, kw::INTO))
-                || self.is_kw("INVOKE"));
-        // Go master `RoleOrPrivElem`: `"CREATE" | "ALTER" | "DROP"
-        // "MASKING" "POLICY"`, a dynamic privilege of three words.
-        let masking_policy = (self.is_kw(kw::CREATE) || self.is_kw(kw::ALTER) || self.is_kw(kw::DROP))
-            && self.is_kw_at(1, "MASKING")
-            && self.is_kw_at(2, "POLICY");
-        let (name, dynamic) = if masking_policy {
-            let verb = tidb_mysql::to_uppercase(&self.bump().text);
-            self.advance();
-            self.advance();
-            (format!("{verb} MASKING POLICY"), true)
-        } else if known_multiword_dynamic {
-            let mut words = Vec::new();
-            while matches!(self.peek().kind, TokenKind::Ident | TokenKind::Keyword)
-                && !self.is_kw(kw::ON)
-            {
-                words.push(tidb_mysql::to_uppercase(&self.bump().text));
+    /// Go `RoleOrPrivElem`.
+    fn parse_role_or_priv(&mut self) -> PResult<RoleOrPriv> {
+        let phrases = [
+            [kw::CREATE, kw::MASKING, kw::POLICY],
+            [kw::ALTER, kw::MASKING, kw::POLICY],
+            [kw::DROP, kw::MASKING, kw::POLICY],
+            [kw::LOAD, kw::FROM, kw::S3],
+            [kw::SELECT, kw::INTO, kw::S3],
+        ];
+        for phrase in phrases {
+            if (0..phrase.len()).all(|at| self.is_kw_at(at, phrase[at])) {
+                let words = phrase.map(|_| tidb_mysql::to_uppercase(&self.bump().text));
+                return Ok(RoleOrPriv::Symbols(words.join(" ")));
             }
-            (words.join(" "), true)
-        } else if self.is_kw(kw::ALL) {
-            self.advance();
-            if self.is_kw(kw::PRIVILEGES) {
-                self.advance();
-            }
-            ("ALL".to_string(), false)
-        } else if self.is_kw(kw::SELECT) {
-            self.advance();
-            ("SELECT".to_string(), false)
-        } else if self.is_kw(kw::INSERT) {
-            self.advance();
-            ("INSERT".to_string(), false)
-        } else if self.is_kw(kw::UPDATE) {
-            self.advance();
-            ("UPDATE".to_string(), false)
-        } else if self.is_kw(kw::DELETE) {
-            self.advance();
-            ("DELETE".to_string(), false)
-        } else if self.is_kw(kw::DROP) {
-            self.advance();
-            if self.is_kw(kw::ROLE) {
-                self.advance();
-                ("DROP ROLE".to_string(), false)
-            } else {
-                ("DROP".to_string(), false)
-            }
-        } else if self.is_kw(kw::GRANT) {
-            self.advance();
-            self.expect_kw(kw::OPTION)?;
-            ("GRANT OPTION".to_string(), false)
-        } else if self.is_kw(kw::INDEX) {
-            self.advance();
-            ("INDEX".to_string(), false)
-        } else if self.is_kw(kw::ALTER) {
-            self.advance();
-            if self.is_kw(kw::ROUTINE) {
-                self.advance();
-                ("ALTER ROUTINE".to_string(), false)
-            } else {
-                ("ALTER".to_string(), false)
-            }
-        } else if self.is_kw(kw::EXECUTE) {
-            self.advance();
-            ("EXECUTE".to_string(), false)
-        } else if self.is_kw(kw::CONFIG) {
-            self.advance();
-            ("CONFIG".to_string(), false)
-        } else if self.is_kw(kw::REFERENCES) {
-            self.advance();
-            ("REFERENCES".to_string(), false)
-        } else if self.is_kw(kw::USAGE) {
-            self.advance();
-            ("USAGE".to_string(), false)
-        } else if self.is_kw(kw::PROCESS) {
-            self.advance();
-            ("PROCESS".to_string(), false)
-        } else if self.is_kw(kw::SUPER) {
-            self.advance();
-            ("SUPER".to_string(), false)
-        } else if self.is_kw(kw::EVENT) {
-            self.advance();
-            ("EVENT".to_string(), false)
-        } else if self.is_kw(kw::FILE) {
-            self.advance();
-            ("FILE".to_string(), false)
-        } else if self.is_kw(kw::TRIGGER) {
-            self.advance();
-            ("TRIGGER".to_string(), false)
-        } else if self.is_kw(kw::SHUTDOWN) {
-            self.advance();
-            ("SHUTDOWN".to_string(), false)
-        } else if self.is_kw(kw::RELOAD) {
-            self.advance();
-            ("RELOAD".to_string(), false)
-        } else if self.is_kw(kw::REPLICATION) {
-            self.advance();
-            if self.is_kw(kw::CLIENT) {
-                self.advance();
-                ("REPLICATION CLIENT".to_string(), false)
-            } else if self.is_kw(kw::SLAVE) {
-                self.advance();
-                ("REPLICATION SLAVE".to_string(), false)
-            } else {
-                return Err(self.err_here("expected CLIENT or SLAVE after REPLICATION"));
-            }
-        } else if self.is_kw(kw::BINLOG) {
-            // MariaDB aliases BINLOG MONITOR to MySQL's REPLICATION CLIENT.
-            // Go recognizes this through the standard-privilege branch only
-            // when MariaDB compatibility is enabled; BINLOG is a keyword, so
-            // it must not fall through to the identifier-only dynamic-
-            // privilege grammar in strict MySQL mode.
-            if !self.enable_mariadb || !self.is_kw_at(1, kw::MONITOR) {
-                return Err(self.err_here("BINLOG MONITOR requires MariaDB compatibility mode"));
-            }
-            self.advance();
-            self.advance();
-            ("REPLICATION CLIENT".to_string(), false)
-        } else if self.is_kw(kw::CREATE) {
-            self.advance();
-            if self.is_kw(kw::VIEW) {
-                self.advance();
-                ("CREATE VIEW".to_string(), false)
-            } else if self.is_kw(kw::USER) {
-                self.advance();
-                ("CREATE USER".to_string(), false)
-            } else if self.is_kw(kw::ROLE) {
-                self.advance();
-                ("CREATE ROLE".to_string(), false)
-            } else if self.is_kw(kw::TEMPORARY) {
-                self.advance();
-                self.expect_kw(kw::TABLES)?;
-                ("CREATE TEMPORARY TABLES".to_string(), false)
-            } else if self.is_kw(kw::TABLESPACE) {
-                self.advance();
-                ("CREATE TABLESPACE".to_string(), false)
-            } else if self.is_kw(kw::ROUTINE) {
-                self.advance();
-                ("CREATE ROUTINE".to_string(), false)
-            } else {
-                ("CREATE".to_string(), false)
-            }
-        } else if self.is_kw(kw::SHOW) {
-            self.advance();
-            if self.is_kw(kw::DATABASES) {
-                self.advance();
-                ("SHOW DATABASES".to_string(), false)
-            } else if self.is_kw(kw::VIEW) {
-                self.advance();
-                ("SHOW VIEW".to_string(), false)
-            } else {
-                return Err(self.err_here("expected DATABASES or VIEW after SHOW"));
-            }
-        } else if self.peek().kind == TokenKind::Ident
-            && self.peek().text.eq_ignore_ascii_case("OPERATE")
-            && self.is_kw_at(1, kw::VIEW)
+        }
+        if self.peek().kind == TokenKind::Str
+            || (crate::is_identifier(self.peek()) && self.is_account_host_at(1))
         {
-            // Go's `identifier` arm: OPERATE is no keyword on this branch, so
-            // the static `Operate View` privilege is an identifier followed by
-            // VIEW (`IsKeyword` compares the literal).
-            self.advance();
-            self.advance();
-            ("OPERATE VIEW".to_string(), false)
-        } else if self.is_kw(kw::LOCK) {
-            self.advance();
-            self.expect_kw(kw::TABLES)?;
-            ("LOCK TABLES".to_string(), false)
-        } else {
-            if !allow_extended {
-                return Err(self.err_here("expected a standard privilege"));
+            return Ok(RoleOrPriv::Role(self.parse_rolename()?));
+        }
+        // Go on as far as one of the phrases does; LOAD starts nothing else.
+        let begun = phrases.iter().any(|phrase| {
+            self.is_kw(phrase[0]) && (self.is_kw_at(1, phrase[1]) || phrase[0] == kw::LOAD)
+        });
+        if begun {
+            return Err(self.err_in_phrases(
+                &phrases.each_ref().map(|phrase| &phrase[..]),
+                "expected a privilege",
+            ));
+        }
+        if self.is_plain_name() {
+            let mut words = self.parse_identifier()?;
+            while self.is_plain_name() {
+                words.push(' ');
+                words.push_str(&self.parse_identifier()?);
             }
-            // Go keeps the name as written and every consumer reads
-            // `strings.ToUpper` of it (`grantDynamicPriv`, `IsDynamicPrivilege`).
-            let mut words = Vec::new();
-            while self.peek().kind == TokenKind::Ident {
-                words.push(tidb_mysql::to_uppercase(&self.bump().text));
+            return Ok(RoleOrPriv::Symbols(words));
+        }
+        let name = match self.parse_priv_type() {
+            // Another keyword is a role name only before its host.
+            Err(error) if error.terror.is_none() && crate::is_identifier(self.peek()) => {
+                let named = usize::from(!self.is_full_outer_join_at(0));
+                return Err(self.err_at(named, "expected a role's host"));
             }
-            if words.is_empty() {
-                return Err(self.err_here("expected a privilege"));
-            }
-            (words.join(" "), true)
+            name => name?,
         };
         let mut columns = Vec::new();
         if self.is_op("(") {
             self.advance();
-            columns.push(self.parse_name_or_keyword()?);
+            columns.push(self.parse_column_name()?);
             while self.is_op(",") {
                 self.advance();
-                columns.push(self.parse_name_or_keyword()?);
+                columns.push(self.parse_column_name()?);
             }
             self.expect_op(")")?;
         }
-        Ok(GrantPrivilege {
-            name,
+        Ok(RoleOrPriv::Privilege(GrantPrivilege {
+            name: name.to_string(),
             columns,
-            dynamic,
-        })
+            dynamic: false,
+        }))
+    }
+
+    /// Go `PrivType`, by the spelling Go restores.
+    fn parse_priv_type(&mut self) -> PResult<&'static str> {
+        let phrases: &[(&[tidb_lexer::KeywordId], &'static str)] = &[
+            (&[kw::ALL, kw::PRIVILEGES], "ALL"),
+            (&[kw::ALL], "ALL"),
+            (&[kw::ALTER, kw::ROUTINE], "ALTER ROUTINE"),
+            (&[kw::ALTER], "ALTER"),
+            (&[kw::CREATE, kw::USER], "CREATE USER"),
+            (&[kw::CREATE, kw::TABLESPACE], "CREATE TABLESPACE"),
+            (&[kw::CREATE, kw::TEMPORARY, kw::TABLES], "CREATE TEMPORARY TABLES"),
+            (&[kw::CREATE, kw::VIEW], "CREATE VIEW"),
+            (&[kw::CREATE, kw::ROLE], "CREATE ROLE"),
+            (&[kw::CREATE, kw::ROUTINE], "CREATE ROUTINE"),
+            (&[kw::CREATE], "CREATE"),
+            (&[kw::TRIGGER], "TRIGGER"),
+            (&[kw::DELETE], "DELETE"),
+            (&[kw::DROP, kw::ROLE], "DROP ROLE"),
+            (&[kw::DROP], "DROP"),
+            (&[kw::PROCESS], "PROCESS"),
+            (&[kw::EXECUTE], "EXECUTE"),
+            (&[kw::INDEX], "INDEX"),
+            (&[kw::INSERT], "INSERT"),
+            (&[kw::SELECT], "SELECT"),
+            (&[kw::SUPER], "SUPER"),
+            (&[kw::SHOW, kw::DATABASES], "SHOW DATABASES"),
+            (&[kw::SHOW, kw::VIEW], "SHOW VIEW"),
+            (&[kw::UPDATE], "UPDATE"),
+            (&[kw::GRANT, kw::OPTION], "GRANT OPTION"),
+            (&[kw::REFERENCES], "REFERENCES"),
+            (&[kw::REPLICATION, kw::SLAVE], "REPLICATION SLAVE"),
+            (&[kw::REPLICATION, kw::CLIENT], "REPLICATION CLIENT"),
+            (&[kw::BINLOG, kw::MONITOR], "REPLICATION CLIENT"),
+            (&[kw::USAGE], "USAGE"),
+            (&[kw::RELOAD], "RELOAD"),
+            (&[kw::FILE], "FILE"),
+            (&[kw::CONFIG], "CONFIG"),
+            (&[kw::LOCK, kw::TABLES], "LOCK TABLES"),
+            (&[kw::OPERATE, kw::VIEW], "OPERATE VIEW"),
+            (&[kw::EVENT], "EVENT"),
+            (&[kw::SHUTDOWN], "SHUTDOWN"),
+        ];
+        let matched = |words: &[tidb_lexer::KeywordId]| {
+            (0..words.len())
+                .take_while(|&n| self.is_kw_at(n, words[n]))
+                .count()
+        };
+        // An LALR parser goes on as far as any privilege allows.
+        let longest = phrases.iter().map(|(words, _)| matched(words)).max().unwrap_or(0);
+        let Some((_, name)) = phrases
+            .iter()
+            .find(|(words, _)| words.len() == longest && matched(words) == longest)
+        else {
+            return Err(self.err_at(longest, "expected a privilege"));
+        };
+        // MariaDB's alias of MySQL's REPLICATION CLIENT.
+        if self.is_kw(kw::BINLOG) && !self.enable_mariadb {
+            return Err(self.err_coded(
+                &crate::parser_errors::ERR_SYNTAX,
+                "You have an error in your SQL syntax; check the manual that corresponds \
+                 to your MySQL server version for the right syntax to use",
+            ));
+        }
+        for _ in 0..longest {
+            self.advance();
+        }
+        Ok(name)
     }
 }

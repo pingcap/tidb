@@ -15,10 +15,13 @@
 //! Pull-based ownership boundary corresponding to Go's `kv.Response` and
 //! `selectResult`.
 
+use std::sync::Arc;
+
 use tidb_datatype::{FieldType, SessionTimeZone};
 
 use crate::distsql_runtime::SelectResultMetadata;
 use crate::select_response::SelectResponseIter;
+use crate::select_result_stats::{DistSqlStats, SelectResultRuntimeStats};
 use tidb_kv::QueryResponseError;
 use crate::WarningCollector;
 
@@ -40,17 +43,21 @@ pub struct QuerySelectResult<R: QueryResponse> {
     final_field_types: Vec<FieldType>,
     time_zone: SessionTimeZone,
     warnings: WarningCollector,
-    runtime_stats_collector_enabled: Option<bool>,
     raw_runtime_stats: Option<RawRuntimeStats>,
+    /// Go `selectResult.partialCount`: number of partial results.
+    partial_count: u64,
     closed: bool,
+    /// Go `selectResult.closeErr`.
+    close_err: Result<(), QueryResponseError>,
 }
 
-/// Go `selectResult`'s raw-response statistics (`collectExecDetailsForRaw`):
-/// the statement's collector, the `rootPlanID` they are attributed to, and
-/// `scanDetailForRaw`, the request's merged scan details.
+/// Go `selectResult`'s raw-response statistics (`collectExecDetailsForRaw`).
 struct RawRuntimeStats {
-    source: std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>,
-    root_plan_id: i64,
+    /// Go `selectResult.ctx`'s statistics.
+    ctx: Arc<DistSqlStats>,
+    /// Go `selectResult.stats`.
+    stats: Option<Box<SelectResultRuntimeStats>>,
+    /// Go `scanDetailForRaw`: the request's merged scan details.
     scan_detail: tikv_client::util::ScanDetail,
 }
 
@@ -61,7 +68,6 @@ impl<R: QueryResponse> QuerySelectResult<R> {
         final_field_types: Vec<FieldType>,
         time_zone: SessionTimeZone,
         warnings: WarningCollector,
-        runtime_stats_collector_enabled: Option<bool>,
     ) -> Self {
         Self {
             response: Some(response),
@@ -69,24 +75,22 @@ impl<R: QueryResponse> QuerySelectResult<R> {
             final_field_types,
             time_zone,
             warnings,
-            runtime_stats_collector_enabled,
             raw_runtime_stats: None,
+            partial_count: 0,
             closed: false,
+            close_err: Ok(()),
         }
     }
 
     /// Go `distsql.Analyze`'s `collectExecDetailsForRaw: collectExecutionInfo`
     /// with `ctx: dctx` and `rootPlanID: planID`: the raw responses' statistics
-    /// are recorded on `source`'s collector for `root_plan_id`.
+    /// are recorded in `dctx` for `root_plan_id`.
     #[must_use]
-    pub(super) fn with_raw_runtime_stats(
-        mut self,
-        source: Option<std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
-        root_plan_id: i64,
-    ) -> Self {
-        self.raw_runtime_stats = source.map(|source| RawRuntimeStats {
-            source,
-            root_plan_id,
+    pub(super) fn with_raw_runtime_stats(mut self, dctx: Option<Arc<DistSqlStats>>, root_plan_id: i64) -> Self {
+        self.metadata.root_plan_id = Some(root_plan_id as isize);
+        self.raw_runtime_stats = dctx.map(|ctx| RawRuntimeStats {
+            ctx,
+            stats: None,
             scan_detail: tikv_client::util::ScanDetail::default(),
         });
         self
@@ -95,22 +99,18 @@ impl<R: QueryResponse> QuerySelectResult<R> {
     /// Go `selectResult.recordCopRuntimeStatsForRaw`: one response's
     /// coprocessor statistics, without decoding it, attributed to the root
     /// plan.
-    fn record_cop_runtime_stats_for_raw(&mut self, runtime: &tidb_kv::ResponseRuntimeStats) {
-        let store_type = self.metadata.store_type.runtime_store_type();
+    fn record_cop_runtime_stats_for_raw(&mut self, cop_stats: &tidb_kv::ResponseRuntimeStats) {
         let Some(raw) = &mut self.raw_runtime_stats else {
             return;
         };
-        if let Some(coll) = raw.source.runtime_stats_coll().filter(|_| raw.root_plan_id > 0) {
-            coll.record_cop_stats(
-                raw.root_plan_id,
-                store_type,
-                runtime.scan_detail.as_ref(),
-                runtime.time_detail,
-                runtime.read_pool_task_details.as_ref(),
-                None,
-            );
-        }
-        if let Some(scan_detail) = &runtime.scan_detail {
+        let response = &self.response;
+        raw.ctx.record_cop_runtime_stats_for_raw(
+            &self.metadata,
+            &mut raw.stats,
+            &|| response.as_ref().and_then(|response| response.cop_info()),
+            cop_stats,
+        );
+        if let Some(scan_detail) = &cop_stats.scan_detail {
             raw.scan_detail.merge(scan_detail);
         }
     }
@@ -137,7 +137,9 @@ impl<R: QueryResponse> QuerySelectResult<R> {
             .response
             .as_mut()
             .expect("an open query result owns its response");
-        match response.next() {
+        let next = response.next();
+        self.partial_count += 1;
+        match next {
             // Raw consumers own their copy; the shared buffer stays with
             // the select path, which decodes from it without copying.
             Ok(Some(subset)) => {
@@ -146,13 +148,13 @@ impl<R: QueryResponse> QuerySelectResult<R> {
                 }
                 Ok(Some(subset.data.to_vec()))
             }
-            Ok(None) => {
-                self.close()?;
-                Ok(None)
-            }
+            Ok(None) => Ok(None),
             Err(error) => {
-                // The fetch's error is the statement's.
-                let _ = self.close();
+                if let Some(cop_stats) =
+                    self.response.as_mut().and_then(|response| response.take_failed_response_stats())
+                {
+                    self.record_cop_runtime_stats_for_raw(&cop_stats);
+                }
                 Err(error)
             }
         }
@@ -175,18 +177,14 @@ impl<R: QueryResponse> QuerySelectResult<R> {
             .take()
             .expect("an open query result owns its response");
         self.closed = true;
-        let limiter_wait = response.limiter_wait_stats();
-        let mut iter = SelectResponseIter::from_query_response(
+        SelectResponseIter::from_query_response(
             Box::new(response),
             self.final_field_types.clone(),
             intermediate_output_types,
             self.time_zone.clone(),
             self.warnings.clone(),
             self.metadata.clone(),
-            self.runtime_stats_collector_enabled,
-        );
-        iter.record_limiter_wait(limiter_wait);
-        iter
+        )
     }
 
     /// Closes the raw response owner, once.
@@ -195,28 +193,41 @@ impl<R: QueryResponse> QuerySelectResult<R> {
     /// Go `Response.Close`'s error.
     pub fn close(&mut self) -> Result<(), QueryResponseError> {
         if self.closed {
-            return Ok(());
+            return self.close_err.clone();
         }
         self.closed = true;
-        let closed = match &mut self.response {
+        self.close_err = match &mut self.response {
             Some(response) => response.close(),
             None => Ok(()),
         };
-        // Go `selectResult.close`: one logical Analyze request's scan-byte
-        // estimate, from its merged raw scan details.
-        if let Some(raw) = &self.raw_runtime_stats {
-            if let Some(coll) = raw.source.runtime_stats_coll().filter(|_| raw.root_plan_id > 0) {
-                if let Some(scan_bytes) = tidb_execdetails::runtime_stats::estimate_scan_bytes(
-                    raw.scan_detail.total_keys,
-                    raw.scan_detail.processed_keys,
-                    raw.scan_detail.processed_keys_size,
-                    raw.scan_detail.total_keys_size,
-                ) {
-                    coll.record_analyze_scan_bytes(raw.root_plan_id, scan_bytes);
-                }
+        tidb_metrics::distsql::DISTSQL_PARTIAL_NUM.observe(self.partial_count as f64);
+        if self.raw_runtime_stats.is_some() {
+            let unconsumed =
+                self.response.as_mut().map(|response| response.collect_unconsumed_cop_runtime_stats());
+            for mut cop_stats in unconsumed.unwrap_or_default() {
+                cop_stats.resp_time = std::time::Duration::ZERO;
+                self.record_cop_runtime_stats_for_raw(&cop_stats);
             }
         }
-        closed
+        if let (Some(raw), Some(root_plan_id)) =
+            (&mut self.raw_runtime_stats, self.metadata.root_plan_id.filter(|plan_id| *plan_id > 0))
+        {
+            let coll = &raw.ctx.runtime_stats_coll;
+            if let Some(stats) = raw.stats.take() {
+                coll.register_stats(root_plan_id as i64, stats);
+            }
+            // One logical Analyze request's scan-byte estimate, from its
+            // merged raw scan details.
+            if let Some(scan_bytes) = tidb_execdetails::runtime_stats::estimate_scan_bytes(
+                raw.scan_detail.total_keys,
+                raw.scan_detail.processed_keys,
+                raw.scan_detail.processed_keys_size,
+                raw.scan_detail.total_keys_size,
+            ) {
+                coll.record_analyze_scan_bytes(root_plan_id as i64, scan_bytes);
+            }
+        }
+        self.close_err.clone()
     }
 
     /// Reports whether this result has closed or transferred its response.

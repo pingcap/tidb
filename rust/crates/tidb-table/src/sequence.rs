@@ -218,6 +218,15 @@ impl SequenceAllocator {
         self.store.alloc_seq_cache(&self.info)
     }
 
+    /// Go `Allocator.NextGlobalAutoID`, which `ADMIN SHOW s NEXT_ROW_ID`
+    /// prints.
+    ///
+    /// # Errors
+    /// The shared counter could not be read.
+    pub fn next_global_auto_id(&self) -> Result<i64, SequenceError> {
+        self.store.next_global_auto_id()
+    }
+
     /// Refill one table instance's local cache from [`Self::alloc_seq_cache`].
     fn refill(&self, state: &mut SequenceState) -> Result<(), SequenceError> {
         let (base, end, round) = self.alloc_seq_cache()?;

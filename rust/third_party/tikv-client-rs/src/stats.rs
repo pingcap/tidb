@@ -339,6 +339,41 @@ static TIKV_PIPELINED_FLUSH_SIZE_HISTOGRAM: ClientHistogram =
     ClientHistogram("TiKVPipelinedFlushSizeHistogram");
 static TIKV_PIPELINED_FLUSH_DURATION_HISTOGRAM: ClientHistogram =
     ClientHistogram("TiKVPipelinedFlushDuration");
+static TIKV_PIPELINED_FLUSH_THROTTLE_SECONDS_HISTOGRAM: ClientHistogram =
+    ClientHistogram("TiKVPipelinedFlushThrottleSecondsHistogram");
+static TIKV_TTL_MANAGER_HISTOGRAM: ClientHistogram = ClientHistogram("TiKVTTLManagerHistogram");
+static TIKV_TTL_LIFE_TIME_REACH_COUNTER: ClientCounter = ClientCounter("TiKVTTLLifeTimeReachCounter");
+static TIKV_TXN_HEART_BEAT_HISTOGRAM: ClientObserverVec = ClientObserverVec("TiKVTxnHeartBeatHistogram");
+static TIKV_RPC_ERROR_COUNTER: ClientCounterVec = ClientCounterVec("TiKVRPCErrorCounter");
+static TIKV_FORWARD_REQUEST_COUNTER: ClientCounterVec = ClientCounterVec("TiKVForwardRequestCounter");
+static TIKV_REPLICA_SELECTOR_FAILURE_COUNTER: ClientCounterVec =
+    ClientCounterVec("TiKVReplicaSelectorFailureCounter");
+static TIKV_REQUEST_RETRY_TIMES_HISTOGRAM: ClientHistogram =
+    ClientHistogram("TiKVRequestRetryTimesHistogram");
+static TIKV_STALE_READ_COUNTER: ClientCounterVec = ClientCounterVec("TiKVStaleReadCounter");
+static TIKV_ASYNC_SEND_REQ_COUNTER: ClientCounterVec = ClientCounterVec("TiKVAsyncSendReqCounter");
+static TIKV_LOAD_REGION_COUNTER: ClientCounterVec = ClientCounterVec("TiKVLoadRegionCounter");
+static TIKV_STALE_BUCKET_FROM_PD: ClientCounter = ClientCounter("TiKVStaleBucketFromPDCounter");
+static TIKV_STATUS_COUNTER: ClientCounterVec = ClientCounterVec("TiKVStatusCounter");
+static TIKV_STATUS_DURATION: ClientObserverVec = ClientObserverVec("TiKVStatusDuration");
+static TIKV_TOKEN_WAIT_DURATION: ClientHistogram = ClientHistogram("TiKVTokenWaitDuration");
+static TIKV_LOCAL_LATCH_WAIT_TIME_HISTOGRAM: ClientHistogram =
+    ClientHistogram("TiKVLocalLatchWaitTimeHistogram");
+static TIKV_TXN_COMMIT_BACKOFF_SECONDS: ClientHistogram = ClientHistogram("TiKVTxnCommitBackoffSeconds");
+static TIKV_TXN_COMMIT_BACKOFF_COUNT: ClientHistogram = ClientHistogram("TiKVTxnCommitBackoffCount");
+static TIKV_TXN_WRITE_KV_COUNT_HISTOGRAM: ClientObserverVec =
+    ClientObserverVec("TiKVTxnWriteKVCountHistogram");
+static TIKV_TXN_WRITE_SIZE_HISTOGRAM: ClientObserverVec = ClientObserverVec("TiKVTxnWriteSizeHistogram");
+static TIKV_PREWRITE_ASSERTION_USAGE_COUNTER: ClientCounterVec =
+    ClientCounterVec("TiKVPrewriteAssertionUsageCounter");
+static TIKV_SECONDARY_LOCK_CLEANUP_FAILURE_COUNTER: ClientCounterVec =
+    ClientCounterVec("TiKVSecondaryLockCleanupFailureCounter");
+static TIKV_ONE_PC_TXN_COUNTER: ClientCounterVec = ClientCounterVec("TiKVOnePCTxnCounter");
+static TIKV_TXN_FILE_REQUEST_COUNTER: ClientCounterVec = ClientCounterVec("TiKVTxnFileRequestCounter");
+static TIKV_TXN_FILE_WRITE_BYTES: ClientCounterVec = ClientCounterVec("TiKVTxnFileWriteBytes");
+static TIKV_TXN_FILE_MUTATION_SIZE_HISTOGRAM: ClientObserverVec =
+    ClientObserverVec("TiKVTxnFileMutationSizeHistogram");
+static TIKV_TXN_FILE_DURATION: ClientObserverVec = ClientObserverVec("TiKVTxnFileDuration");
 static TIKV_TXN_CMD_DURATION: ClientObserverVec = ClientObserverVec("TiKVTxnCmdHistogram");
 static TIKV_TXN_REGIONS_NUM: ClientObserverVec = ClientObserverVec("TiKVTxnRegionsNumHistogram");
 static TIKV_TXN_LAG_COMMIT_TS_WAIT: ClientObserverVec =
@@ -358,6 +393,7 @@ static TIKV_RANGE_TASK_PUSH_DURATION: ClientObserverVec =
 static TIKV_REGION_CACHE_OPERATIONS: ClientCounterVec = ClientCounterVec("TiKVRegionCacheCounter");
 static TIKV_LOAD_REGION_CACHE_DURATION: ClientObserverVec =
     ClientObserverVec("TiKVLoadRegionCacheHistogram");
+static TIKV_BUCKET_CLAMPED: ClientCounter = ClientCounter("TiKVBucketClampedCounter");
 static TIKV_STALE_REGION_FROM_PD: ClientCounter = ClientCounter("TiKVStaleRegionFromPDCounter");
 static TIKV_STORE_LIMIT_ERROR_COUNTER: ClientCounterVec =
     ClientCounterVec("TiKVStoreLimitErrorCounter");
@@ -776,14 +812,217 @@ pub(crate) fn increment_unsafe_destroy_range_failure(kind: &'static str) {
         .inc();
 }
 
-/// Records the three observations emitted by client-go's pipelined MemDB
-/// worker: the immutable generation's entry count, logical size, and flush
-/// execution time. The high-level metrics package owns global registration
-/// policy; this helper keeps the unionstore call site behaviorally complete.
-pub(crate) fn observe_pipelined_flush(len: usize, size: usize, duration: Duration) {
-    TIKV_PIPELINED_FLUSH_LEN_HISTOGRAM.observe(len as f64);
-    TIKV_PIPELINED_FLUSH_SIZE_HISTOGRAM.observe(size as f64);
-    TIKV_PIPELINED_FLUSH_DURATION_HISTOGRAM.observe(duration_to_sec(duration));
+/// client-go `PipelinedMemDB.Flush`'s worker: the generation's entries and
+/// size, then how long its flush took, failed or not.
+pub(crate) struct PipelinedFlushTimer(Instant);
+
+impl PipelinedFlushTimer {
+    pub(crate) fn start(len: usize, size: usize) -> Self {
+        TIKV_PIPELINED_FLUSH_LEN_HISTOGRAM.observe(len as f64);
+        TIKV_PIPELINED_FLUSH_SIZE_HISTOGRAM.observe(size as f64);
+        Self(Instant::now())
+    }
+}
+
+impl Drop for PipelinedFlushTimer {
+    fn drop(&mut self) {
+        TIKV_PIPELINED_FLUSH_DURATION_HISTOGRAM.observe(duration_to_sec(self.0.elapsed()));
+    }
+}
+
+pub(crate) fn observe_pipelined_flush_throttle(sleep: Duration) {
+    TIKV_PIPELINED_FLUSH_THROTTLE_SECONDS_HISTOGRAM.observe(duration_to_sec(sleep));
+}
+
+/// client-go `keepAlive`'s deferred `TiKVTTLManagerHistogram` observation.
+pub(crate) struct TtlManagerTimer(Instant);
+
+impl TtlManagerTimer {
+    pub(crate) fn start() -> Self {
+        Self(Instant::now())
+    }
+}
+
+impl Drop for TtlManagerTimer {
+    fn drop(&mut self) {
+        TIKV_TTL_MANAGER_HISTOGRAM.observe(duration_to_sec(self.0.elapsed()));
+    }
+}
+
+/// client-go `TiKVRPCErrorCounter`: why a send to a store failed.
+pub(crate) fn increment_rpc_error(kind: &str, store_id: Option<u64>) {
+    let store_id = store_id.map_or_else(|| "nil".to_owned(), |store_id| store_id.to_string());
+    TIKV_RPC_ERROR_COUNTER.with_label_values(&[kind, &store_id]).inc();
+}
+
+/// client-go `TiKVForwardRequestCounter`: a request sent through a proxy store.
+pub(crate) fn increment_forward_request(proxy_store_id: u64, store_id: u64, command: &str, succeeded: bool) {
+    TIKV_FORWARD_REQUEST_COUNTER
+        .with_label_values(&[
+            &proxy_store_id.to_string(),
+            &store_id.to_string(),
+            command,
+            if succeeded { "ok" } else { "fail" },
+        ])
+        .inc();
+}
+
+static TIKV_NOISY_TENANT_SERVER_BUSY_COUNTER: ClientCounter =
+    ClientCounter("TiKVNoisyTenantServerBusyCounter");
+static TIKV_NOISY_TENANT_READ_TIMEOUT_COUNTER: ClientCounter =
+    ClientCounter("TiKVNoisyTenantReadTimeoutCounter");
+static TIKV_NOISY_TENANT_STALE_RETRY_BACKOFF_COUNTER: ClientCounter =
+    ClientCounter("TiKVNoisyTenantStaleRetryBackoffCounter");
+static TIKV_NOISY_TENANT_LEADER_PINNED_COUNTER: ClientCounter =
+    ClientCounter("TiKVNoisyTenantLeaderPinnedCounter");
+
+pub(crate) fn increment_noisy_tenant_server_busy() {
+    TIKV_NOISY_TENANT_SERVER_BUSY_COUNTER.inc();
+}
+
+pub(crate) fn increment_noisy_tenant_read_timeout() {
+    TIKV_NOISY_TENANT_READ_TIMEOUT_COUNTER.inc();
+}
+
+pub(crate) fn increment_noisy_tenant_stale_retry_backoff() {
+    TIKV_NOISY_TENANT_STALE_RETRY_BACKOFF_COUNTER.inc();
+}
+
+pub(crate) fn increment_noisy_tenant_leader_pinned() {
+    TIKV_NOISY_TENANT_LEADER_PINNED_COUNTER.inc();
+}
+
+pub(crate) fn increment_replica_selector_failure(reason: &'static str) {
+    TIKV_REPLICA_SELECTOR_FAILURE_COUNTER.with_label_values(&[reason]).inc();
+}
+
+/// client-go `SendReqCtx`'s deferred metrics: how often one region request
+/// was sent again, and whether its first send answered a stale read.
+#[inline]
+pub(crate) fn observe_send_req_ctx(sends: u32, stale_read: bool) {
+    if sends > 1 {
+        TIKV_REQUEST_RETRY_TIMES_HISTOGRAM.observe(f64::from(sends - 1));
+    }
+    if stale_read {
+        TIKV_STALE_READ_COUNTER
+            .with_label_values(&[if sends == 1 { "hit" } else { "miss" }])
+            .inc();
+    }
+}
+
+/// client-go `AsyncSendReqCounterWith*`: the outcome of a `SendReqAsync`'s
+/// one asynchronous send.
+pub(crate) fn increment_async_send_req(result: &'static str) {
+    TIKV_ASYNC_SEND_REQ_COUNTER.with_label_values(&[result]).inc();
+}
+
+/// client-go `observeLoadRegion`.
+pub(crate) fn increment_load_region(kind: &'static str, reason: &'static str) {
+    TIKV_LOAD_REGION_COUNTER.with_label_values(&[kind, reason]).inc();
+}
+
+pub(crate) fn increment_stale_bucket_from_pd() {
+    TIKV_STALE_BUCKET_FROM_PD.inc();
+}
+
+/// client-go `invokeKVStatusAPI`'s deferred metrics.
+pub(crate) fn observe_kv_status(store: &str, reachable: bool, duration: Duration) {
+    TIKV_STATUS_COUNTER.with_label_values(&[if reachable { "ok" } else { "err" }]).inc();
+    TIKV_STATUS_DURATION.observe_with_label_values(&[store], duration_to_sec(duration));
+}
+
+/// client-go `batchExecutor.tokenWaitDuration`, in nanoseconds.
+pub(crate) fn observe_token_wait(nanoseconds: u64) {
+    TIKV_TOKEN_WAIT_DURATION.observe(nanoseconds as f64);
+}
+
+pub(crate) fn observe_local_latch_wait(duration: Duration) {
+    if !duration.is_zero() {
+        TIKV_LOCAL_LATCH_WAIT_TIME_HISTOGRAM.observe(duration_to_sec(duration));
+    }
+}
+
+/// client-go `KVTxn.Commit`'s deferred backoff metrics.
+pub(crate) fn observe_txn_commit_backoff(detail: &crate::util::CommitDetails) {
+    TIKV_TXN_COMMIT_BACKOFF_SECONDS.observe(detail.detail.commit_backoff_time_ns as f64 / 1e9);
+    TIKV_TXN_COMMIT_BACKOFF_COUNT
+        .observe((detail.detail.prewrite_backoff_types.len() + detail.detail.commit_backoff_types.len()) as f64);
+}
+
+fn request_scope(internal: bool) -> &'static str {
+    if internal {
+        "internal"
+    } else {
+        "general"
+    }
+}
+
+/// client-go `initKeysAndMutations`' size of the transaction.
+pub(crate) fn observe_txn_write(internal: bool, keys: usize, size: u64) {
+    let scope = [request_scope(internal)];
+    TIKV_TXN_WRITE_KV_COUNT_HISTOGRAM.observe_with_label_values(&scope, keys as f64);
+    TIKV_TXN_WRITE_SIZE_HISTOGRAM.observe_with_label_values(&scope, size as f64);
+}
+
+/// client-go `PrewriteAssertionUsageCounter*`, one transaction's mutations
+/// at a time: those without an assertion, asserted to exist, asserted not to
+/// exist, and marked unknown.
+pub(crate) fn add_prewrite_assertion_usage(counts: [u64; 4]) {
+    for (kind, count) in ["none", "exist", "not-exist", "unknown"].into_iter().zip(counts) {
+        if count > 0 {
+            TIKV_PREWRITE_ASSERTION_USAGE_COUNTER.with_label_values(&[kind]).inc_by(count as f64);
+        }
+    }
+}
+
+pub(crate) fn increment_secondary_lock_cleanup_failure(action: &'static str) {
+    TIKV_SECONDARY_LOCK_CLEANUP_FAILURE_COUNTER.with_label_values(&[action]).inc();
+}
+
+pub(crate) fn increment_one_pc_fallback() {
+    TIKV_ONE_PC_TXN_COUNTER.with_label_values(&["fallback"]).inc();
+}
+
+/// client-go `reportSuccessMetrics` and `reportFailureMetrics` of a
+/// file-based transaction: the size it wrote and how long its steps took.
+pub(crate) fn record_txn_file(internal: bool, written: Option<(u64, Duration)>) {
+    let Some((mutation_bytes, duration)) = written else {
+        TIKV_TXN_FILE_REQUEST_COUNTER.with_label_values(&["err"]).inc();
+        return;
+    };
+    let scope = [request_scope(internal)];
+    TIKV_TXN_FILE_REQUEST_COUNTER.with_label_values(&["ok"]).inc();
+    TIKV_TXN_FILE_WRITE_BYTES.with_label_values(&scope).inc_by(mutation_bytes as f64);
+    TIKV_TXN_FILE_MUTATION_SIZE_HISTOGRAM.observe_with_label_values(&scope, mutation_bytes as f64);
+    TIKV_TXN_FILE_DURATION.observe_with_label_values(&scope, duration_to_sec(duration));
+}
+
+/// The value of a client-go metric now: a counter's count, or a histogram's
+/// number of observations and their sum.
+#[cfg(test)]
+pub(crate) fn metric_now(name: &'static str, labels: &[&str]) -> (f64, f64) {
+    let metrics = crate::metrics::global_metrics();
+    if metrics.counter(name).is_some() {
+        return (ClientCounter(name).metric().get(), 0.0);
+    }
+    if metrics.counter_vec(name).is_some() {
+        return (ClientCounterVec(name).with_label_values(labels).get(), 0.0);
+    }
+    if metrics.histogram(name).is_some() {
+        let metric = ClientHistogram(name).metric();
+        return (metric.get_sample_count() as f64, metric.get_sample_sum());
+    }
+    let metric = ClientObserverVec(name).with_label_values(labels);
+    (metric.get_sample_count() as f64, metric.get_sample_sum())
+}
+
+pub(crate) fn increment_ttl_lifetime_reach() {
+    TIKV_TTL_LIFE_TIME_REACH_COUNTER.inc();
+}
+
+pub(crate) fn observe_txn_heart_beat(succeeded: bool, duration: Duration) {
+    TIKV_TXN_HEART_BEAT_HISTOGRAM
+        .observe_with_label_values(&[if succeeded { "ok" } else { "err" }], duration_to_sec(duration));
 }
 
 pub(crate) struct SnapshotCommandTimer {
@@ -818,6 +1057,12 @@ pub(crate) fn observe_snapshot_regions(internal: bool, regions: usize) {
         &["snapshot", if internal { "internal" } else { "general" }],
         regions as f64,
     );
+}
+
+/// client-go `metrics.TxnRegionsNumHistogramWithCoprocessor`, whose type label
+/// is the batch coprocessor's in client-go too.
+pub fn observe_coprocessor_regions(regions: usize) {
+    TIKV_TXN_REGIONS_NUM.observe_with_label_values(&["batch_coprocessor", "general"], regions as f64);
 }
 
 pub(crate) fn increment_async_batch_get(result: &'static str) {
@@ -930,6 +1175,11 @@ pub(crate) fn region_cache_loads(load: &str) -> (u64, u64, u64) {
     let count = |result| TIKV_REGION_CACHE_OPERATIONS.with_label_values(&[load, result]).get() as u64;
     let timed = TIKV_LOAD_REGION_CACHE_DURATION.with_label_values(&[load]).get_sample_count();
     (timed, count("ok"), count("err"))
+}
+
+/// client-go `TiKVBucketClampedCounter`.
+pub(crate) fn increment_bucket_clamped() {
+    TIKV_BUCKET_CLAMPED.inc();
 }
 
 /// Source `TiKVStaleRegionFromPDCounter` for malformed, incomplete, or

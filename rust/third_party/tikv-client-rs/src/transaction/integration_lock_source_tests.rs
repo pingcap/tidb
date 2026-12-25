@@ -724,17 +724,15 @@ async fn source_go_integration_tests_lock_test_TestBatchResolveLocks() {
         .map(source_proto_shared_lock)
         .collect::<Vec<_>>();
     assert_eq!(locks.len(), 4);
-    let store = crate::pd::PdClient::store_for_key(
-        Arc::clone(&pd),
-        &Key::from(b"~lock/batch-resolve/k1".to_vec()),
-    )
+    let region = crate::pd::PdClient::region_for_key(&*pd, &Key::from(b"~lock/batch-resolve/k1".to_vec()))
     .await
     .unwrap();
     let mut resolver = crate::transaction::LockResolver::new(ResolveLocksContext::default());
-    resolver
-        .cleanup_locks(store, locks, Arc::clone(&pd), Keyspace::Disable, None)
+    let bo = crate::transaction::gc::new_gc_resolve_lock_max_backoffer(Default::default());
+    assert!(resolver
+        .batch_resolve_locks(&bo, Arc::clone(&pd), Keyspace::Disable, None, locks, region)
         .await
-        .unwrap();
+        .unwrap());
     let reader = source_integration_transaction(&pd, false).await;
     assert_eq!(reader.get(normal_secondary).await.unwrap(), None);
     assert_eq!(
@@ -920,14 +918,15 @@ async fn source_go_integration_tests_lock_test_TestBatchResolveTxnFallenBackFrom
         .into_iter()
         .map(source_proto_shared_lock)
         .collect::<Vec<_>>();
-    let store = crate::pd::PdClient::store_for_key(Arc::clone(&pd), &Key::from(primary.clone()))
+    let region = crate::pd::PdClient::region_for_key(&*pd, &Key::from(primary.clone()))
         .await
         .unwrap();
     let mut resolver = crate::transaction::LockResolver::new(ResolveLocksContext::default());
-    resolver
-        .cleanup_locks(store, locks, Arc::clone(&pd), Keyspace::Disable, None)
+    let bo = crate::transaction::gc::new_gc_resolve_lock_max_backoffer(Default::default());
+    assert!(resolver
+        .batch_resolve_locks(&bo, Arc::clone(&pd), Keyspace::Disable, None, locks, region)
         .await
-        .unwrap();
+        .unwrap());
     assert!(cluster.engine().mvcc_get_by_key(&primary).lock.is_none());
     assert!(cluster.engine().mvcc_get_by_key(&secondary).lock.is_none());
     let reader = source_integration_transaction(&pd, false).await;
@@ -1641,14 +1640,15 @@ async fn source_go_integration_tests_lock_with_tikv_test_TestBatchResolveLocks()
             kvrpcpb::Op::PessimisticLock,
         ]
     );
-    let store = crate::pd::PdClient::store_for_key(Arc::clone(&pd), &Key::from(key1.clone()))
+    let region = crate::pd::PdClient::region_for_key(&*pd, &Key::from(key1.clone()))
         .await
         .unwrap();
     let mut resolver = crate::transaction::LockResolver::new(ResolveLocksContext::default());
-    resolver
-        .cleanup_locks(store, locks, Arc::clone(&pd), Keyspace::Disable, None)
+    let bo = crate::transaction::gc::new_gc_resolve_lock_max_backoffer(Default::default());
+    assert!(resolver
+        .batch_resolve_locks(&bo, Arc::clone(&pd), Keyspace::Disable, None, locks, region)
         .await
-        .unwrap();
+        .unwrap());
     assert!(cluster
         .engine()
         .scan_locks(b"~lock/tikv-batch/", b"~lock/tikv-batch0", u64::MAX)

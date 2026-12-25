@@ -12,15 +12,13 @@ use crate::backoff::Backoff;
 use crate::interceptor::RpcInterceptorChain;
 use crate::kv::ReplicaReadConfig;
 use crate::pd::PdClient;
-use crate::request::plan::{CleanupLocks, InFlight, RegionRetryState, RetryableAllStores};
+use crate::request::plan::{InFlight, RegionRetryState, RetryableAllStores};
 use crate::request::plan::{SnapshotLockBackoff, SnapshotRegionBackoff};
-use crate::request::shard::HasNextBatch;
 use crate::request::Dispatch;
 use crate::request::ExtractError;
 use crate::request::KvRequest;
 use crate::request::Merge;
 use crate::request::MergeResponse;
-use crate::request::NextBatch;
 use crate::request::Plan;
 use crate::request::Process;
 use crate::request::ProcessResponse;
@@ -39,7 +37,6 @@ use crate::transaction::HasLocks;
 use crate::transaction::Priority;
 use crate::transaction::ReadLockContext;
 use crate::transaction::ResolveLocksContext;
-use crate::transaction::ResolveLocksOptions;
 use crate::Result;
 use crate::Timestamp;
 
@@ -97,6 +94,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 predicted_read_bytes: 0,
                 store_token_count: None,
                 store_token_store_id: 0,
+                proxy_store_id: None,
                 logical_peer_id: None,
                 logical_store_id: None,
                 request_stale_read: false,
@@ -104,15 +102,17 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 network_stale_read: false,
                 v1_response_codec,
                 last_dispatched_target: None,
+                read_source: Default::default(),
                 env: std::sync::Arc::new(crate::request::plan::DispatchEnv {
                 request_shard_decorator: None,
                 request_preparer: None,
                 request_timeout: None,
-                retry_request_timeout: None,
+                round_timeouts: None,
                 read_timestamp_validation: None,
                 snapshot_replica_read_adjuster: None,
                 ru_details: None,
                 region_request_runtime_stats: None,
+                request_attempt_limiter: None,
                 interceptor: None,
                 execution_details_trace_handler:
                     crate::trace::current_execution_details_trace_handler(),
@@ -235,6 +235,37 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         self.plan.request.set_request_source(request_source.into());
     }
 
+    /// client-go `tikvrpc.Request.InputRequestSource`: a read's source, which
+    /// the sender sends with the replica that serves it put before it.
+    pub(crate) fn input_request_source(mut self, request_source: impl Into<String>) -> Self {
+        self.set_input_request_source(request_source);
+        self
+    }
+
+    /// The source the request was built with is its
+    /// [`Self::input_request_source`].
+    pub(crate) fn source_is_input(mut self) -> Self {
+        self.plan.read_source.input = true;
+        self
+    }
+
+    /// In place [`Self::input_request_source`].
+    pub(crate) fn set_input_request_source(&mut self, request_source: impl Into<String>) {
+        self.set_request_source(request_source);
+        self.plan.read_source.input = true;
+    }
+
+    /// client-go `tikvrpc.Request`'s `ReadType` with `IsRetryRequest`: this
+    /// request goes on with a read whose first request read `read_type`.
+    /// Empty leaves the request a first one.
+    pub(crate) fn first_read_type(mut self, read_type: &'static str) -> Self {
+        if !read_type.is_empty() {
+            self.plan.read_source.read_type = read_type;
+            self.plan.request.set_is_retry_request();
+        }
+        self
+    }
+
     /// Select replicas for this read using client-go's region selector. The
     /// setting is retained through shard and retry clones; leader is default.
     pub fn replica_read(mut self, config: ReplicaReadConfig) -> Self {
@@ -273,6 +304,26 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         self
     }
 
+    /// client-go `tikvrpc.Request.RequestAttemptLimiter`: admits every
+    /// physical RPC attempt of this request.
+    pub(crate) fn request_attempt_limiter(
+        mut self,
+        limiter: Option<Arc<dyn crate::RequestAttemptLimiter>>,
+    ) -> Self {
+        if limiter.is_some() {
+            self.plan.env_mut().request_attempt_limiter = limiter;
+        }
+        self
+    }
+
+    /// client-go `SendReqCtx`'s `et`: the kind of store this request goes to.
+    pub(crate) fn endpoint_type(mut self, endpoint_type: crate::store::EndpointType) -> Self {
+        if endpoint_type != crate::store::EndpointType::TiKv {
+            self.plan.env_mut().endpoint_type = endpoint_type;
+        }
+        self
+    }
+
     /// Set TiKV's server-side maximum execution duration before this request
     /// is cloned for shards and retries.
     pub(crate) fn max_execution_duration(mut self, duration: Duration) -> Self {
@@ -287,9 +338,9 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         self
     }
 
-    /// Configure a source snapshot's initial and retry deadlines. The source
-    /// uses an optional `SetKVReadTimeout` override only for the initial Get
-    /// or BatchGet send; every resend returns to `retry_timeout`.
+    /// Configure a source snapshot's deadlines: `timeout` (`SetKVReadTimeout`)
+    /// for the first round of a Get or BatchGet, `retry_timeout` for the
+    /// rounds after it.
     pub(crate) fn snapshot_read_timeout(mut self, timeout: Option<Duration>,
         retry_timeout: Duration) -> Self {
         self.set_snapshot_read_timeout(timeout, retry_timeout);
@@ -304,7 +355,8 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         let duration_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
         self.plan.request.set_max_execution_duration_ms(duration_ms);
         self.plan.env_mut().request_timeout = Some(timeout);
-        self.plan.env_mut().retry_request_timeout = Some(retry_timeout);
+        self.plan.env_mut().round_timeouts =
+            Some(super::plan::RoundTimeouts { first: timeout, later: retry_timeout });
     }
 
     /// Validate every physical snapshot read timestamp before dispatch.
@@ -764,45 +816,6 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
         }
     }
 
-    pub fn cleanup_locks(
-        self,
-        ctx: ResolveLocksContext,
-        options: ResolveLocksOptions,
-        backoff: Backoff,
-        keyspace: Keyspace,
-    ) -> PlanBuilder<PdC, CleanupLocks<P, PdC>, Ph>
-    where
-        P: Shardable + NextBatch,
-        P::Result: HasLocks + HasNextBatch + HasRegionError + HasKeyErrors,
-    {
-        let mut ctx = ctx;
-        ctx.trace_context = crate::trace::current_trace_context();
-        ctx.resource_group_name = crate::util::resolver_resource_group_name(&ctx.trace_context);
-        if ctx.ru_details.is_none() {
-            ctx.ru_details = self.ru_details.clone();
-        }
-        PlanBuilder {
-            pd_client: self.pd_client.clone(),
-            plan: CleanupLocks {
-                inner: self.plan,
-                ctx,
-                options,
-                store: None,
-                backoff,
-                pd_client: self.pd_client,
-                keyspace,
-                keyspace_name: self.keyspace_name.clone(),
-                rpc_interceptor: self.rpc_interceptor.clone(),
-                resource_control: self.resource_control.clone(),
-            },
-            keyspace_name: self.keyspace_name,
-            rpc_interceptor: self.rpc_interceptor,
-            resource_control: self.resource_control,
-            ru_details: self.ru_details,
-            phantom: PhantomData,
-        }
-    }
-
     /// Merge the results of a request. Usually used where a request is sent to multiple regions
     /// to combine the responses from each region.
     pub fn merge<In, M: Merge<In>>(self, merge: M) -> PlanBuilder<PdC, MergeResponse<P, In, M>, Ph>
@@ -938,15 +951,9 @@ where
     /// make that transaction commit successfully.
     pub(crate) fn prewrite_lock_conflict(
         mut self,
-        caller_start_ts: u64,
-        no_resolve: bool,
-        optimistic: bool,
+        conflict: crate::request::plan::PrewriteLockConflict,
     ) -> Self {
-        self.plan.prewrite_lock_conflict = Some(crate::request::plan::PrewriteLockConflict {
-            caller_start_ts,
-            no_resolve,
-            optimistic,
-        });
+        self.plan.prewrite_lock_conflict = Some(conflict);
         self
     }
 }
@@ -1188,6 +1195,36 @@ where
     }
 }
 
+impl<PdC: PdClient, R: KvRequest + Shardable> PlanBuilder<PdC, Dispatch<R>, NoTarget>
+where
+    R::Response: HasKeyErrors + HasRegionError,
+{
+    /// client-go `KVStore.SendReq(bo, req, regionID, timeout)` for the
+    /// client's own requests: the request, as built, to `region`, retried by
+    /// the region sender on `backoffer`. TiKV's answer comes back whole, but
+    /// for a region error the caller must locate its keys again after, which
+    /// is [`crate::Error::RegionError`].
+    pub(crate) async fn send_req(
+        mut self,
+        region: crate::region::RegionWithLeader,
+        backoffer: &Arc<tokio::sync::Mutex<RetryBackoffer>>,
+        timeout: Duration,
+    ) -> Result<R::Response> {
+        if crate::store::Request::max_execution_duration_ms(&self.plan.request) == 0 {
+            self = self.max_execution_duration(timeout);
+        }
+        let cancellation = backoffer.lock().await.cancellation().clone();
+        self.request_timeout(timeout)
+            .retry_region_request(crate::request::plan::SenderBackoffer::new(
+                Arc::clone(backoffer),
+                cancellation,
+            ))
+            .plan()
+            .send_req(region)
+            .await
+    }
+}
+
 impl<PdC: PdClient, R: KvRequest> PlanBuilder<PdC, Dispatch<R>, NoTarget> {
     /// Target the request at a single region; caller supplies the store to target.
     pub async fn single_region_with_store(
@@ -1334,15 +1371,16 @@ fn set_single_region_store<PdC: PdClient, R: KvRequest>(
     plan.request_stale_read = store.stale_read;
     plan.request_replica_read = store.is_replica_read();
     plan.store_token_store_id = store.target_peer.as_ref().map_or(0, |peer| peer.store_id);
+    plan.proxy_store_id = store.proxy_store_id();
     plan.store_token_count = store.store_token_count;
     if store.busy_threshold_disabled {
         plan.replica_selector_state.disable_busy_threshold();
     }
+    plan.record_client_side_slow_score = store.measures_slow_score_with(&plan.request);
     plan.kv_client = Some(store.client);
     plan.target = store.target;
     plan.forwarded_host = store.forwarded_host;
     plan.store_health = store.health_status;
-    plan.record_client_side_slow_score = store.record_client_side_slow_score;
     plan.physical_endpoint_type = store.physical_endpoint_type;
     Ok(PlanBuilder {
         plan,
@@ -1408,64 +1446,33 @@ mod tests {
 
     #[test]
     fn source_snapshot_read_timeout_sets_transport_and_tikv_deadlines() {
-        let timeout = Duration::from_millis(17);
-        let builder = PlanBuilder::new(
-            Arc::new(MockPdClient::default()),
-            Keyspace::Disable,
-            kvrpcpb::GetRequest::default(),
-        )
-        .snapshot_read_timeout(Some(timeout), Duration::from_secs(30));
+        let (first, later) = (Duration::from_millis(17), Duration::from_secs(30));
+        let build = |timeout| {
+            PlanBuilder::new(
+                Arc::new(MockPdClient::default()),
+                Keyspace::Disable,
+                kvrpcpb::GetRequest::default(),
+            )
+            .snapshot_read_timeout(timeout, later)
+            .plan
+        };
+        let deadlines = |plan: &Dispatch<kvrpcpb::GetRequest>| {
+            let context = plan.request.context.as_ref().unwrap();
+            (plan.env.request_timeout.unwrap(), context.max_execution_duration_ms)
+        };
 
-        assert_eq!(builder.plan.env.request_timeout, Some(timeout));
-        assert_eq!(
-            builder.plan.env.retry_request_timeout,
-            Some(Duration::from_secs(30))
-        );
-        assert_eq!(
-            builder
-                .plan
-                .request
-                .context
-                .as_ref()
-                .unwrap()
-                .max_execution_duration_ms,
-            17
-        );
+        assert_eq!(deadlines(&build(None)), (later, 30_000));
 
-        let disabled = PlanBuilder::new(
-            Arc::new(MockPdClient::default()),
-            Keyspace::Disable,
-            kvrpcpb::GetRequest::default(),
-        )
-        .snapshot_read_timeout(None, Duration::from_secs(30));
-        assert_eq!(disabled.plan.env.request_timeout, Some(Duration::from_secs(30)));
-        assert_eq!(
-            disabled.plan.env.retry_request_timeout,
-            Some(Duration::from_secs(30))
-        );
-        assert_eq!(
-            disabled
-                .plan
-                .request
-                .context
-                .as_ref()
-                .unwrap()
-                .max_execution_duration_ms,
-            30_000
-        );
-
-        let mut retried = builder.plan;
-        retried.mark_retry_request();
-        assert_eq!(retried.env.request_timeout, Some(Duration::from_secs(30)));
-        assert_eq!(
-            retried
-                .request
-                .context
-                .as_ref()
-                .unwrap()
-                .max_execution_duration_ms,
-            30_000
-        );
+        let mut plan = build(Some(first));
+        assert_eq!(deadlines(&plan), (first, 17));
+        // Another replica of the same round.
+        plan.mark_retry_request();
+        assert_eq!(deadlines(&plan), (first, 17));
+        // The caller's loop goes round again, then starts over.
+        plan.start_round(false);
+        assert_eq!(deadlines(&plan), (later, 30_000));
+        plan.start_round(true);
+        assert_eq!(deadlines(&plan), (first, 17));
     }
 
     #[test]

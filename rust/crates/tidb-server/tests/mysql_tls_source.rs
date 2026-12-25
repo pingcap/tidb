@@ -54,10 +54,10 @@ fn no_material_and_no_auto_tls_leaves_the_port_plaintext() {
 
 #[test]
 fn auto_tls_generates_material_when_none_is_configured() {
-    let resolved =
-        resolve_server_tls(&tls_config(None, None, true)).expect("self-signed generation");
-    let tls = resolved.expect("auto-tls must produce material");
-    assert_eq!(tls.origin(), "auto-generated self-signed");
+    let config = tls_config(None, None, true);
+    let resolved = resolve_server_tls(&config).expect("self-signed generation");
+    assert!(resolved.is_some(), "auto-tls must produce material");
+    assert!(config.spill_storage.path.join("cert.pem").exists());
 }
 
 #[test]
@@ -76,10 +76,10 @@ fn a_half_configured_pair_follows_go_auto_tls_fallback() {
 fn configured_pem_material_is_loaded_and_wins_over_auto_tls() {
     let directory = temporary_directory("tls-material");
     let (cert_path, key_path) = write_self_signed_pem(&directory);
-    let tls = resolve_server_tls(&tls_config(Some(&cert_path), Some(&key_path), true))
-        .expect("configured PEM material loads")
-        .expect("configured material is always TLS");
-    assert_eq!(tls.origin(), "configured ssl-cert/ssl-key");
+    let config = tls_config(Some(&cert_path), Some(&key_path), true);
+    let resolved = resolve_server_tls(&config).expect("configured PEM material loads");
+    assert!(resolved.is_some(), "configured material is always TLS");
+    assert!(!config.spill_storage.path.join("cert.pem").exists(), "nothing is generated");
     std::fs::remove_dir_all(&directory).expect("remove temporary directory");
 }
 

@@ -68,6 +68,8 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     /// Go `infoschema`'s `TableSizeStats` image: the statement's catalog
     /// with the table-size cache folded in.
     fn table_storage_statistics_catalog(&mut self) -> Result<crate::SessionExtendedInfoSchema, DriverError>;
+    /// The `ctx` Go hands `ShowExec.Next`: the running command's.
+    fn execution_context(&self) -> tidb_gocontext::Context;
     /// Go `ExecRestrictedSQL` with `options` on the session's restricted
     /// executor: the rows.
     ///
@@ -76,7 +78,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     /// The statement's failure.
     fn exec_restricted_sql_with_options(
         &mut self,
-        ctx: &tikv_client::trace::TraceContext,
+        ctx: &tidb_gocontext::Context,
         options: &[tidb_sqlexec::OptionFuncAlias],
         sql: &str,
         args: &[tidb_sqlescape::SqlArg],
@@ -97,8 +99,8 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         } else {
             u64::try_from(vars.current_tso.value()).unwrap_or_default()
         };
-        let context = tikv_client::util::with_internal_source_type(
-            &tikv_client::trace::TraceContext::new(),
+        let context = tidb_kv::with_internal_source_type(
+            &self.execution_context(),
             tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
         );
         let options = [
@@ -463,12 +465,24 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             let Some(entry) = catalog.table_in(&database, &table_name) else {
                 return Err(DriverError::from(
                     tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[(&database).into(), (&table_name).into()]),
+                        .gen_with_stack_by_args(&[tidb_hack::go_to_lower(&database).into(), (&table_name).into()]),
                 ));
             };
+            // Go prints the object's stored name (`TableInfo.Name.O`), not the
+            // name as written.
+            let wrong_object = match entry {
+                crate::TableEntry::View(_) => want_sequence.then_some("SEQUENCE"),
+                crate::TableEntry::Sequence(_) => want_view.then_some("VIEW"),
+                crate::TableEntry::Kv(_) if want_view => Some("VIEW"),
+                crate::TableEntry::Kv(_) => want_sequence.then_some("SEQUENCE"),
+            };
+            if let Some(wanted) = wrong_object {
+                return Err(DriverError::from(
+                    tidb_infoschema::infoschema_errors::ERR_WRONG_OBJECT
+                        .gen_with_stack_by_args(&[(&database).into(), entry.stored_name().into(), wanted.into()]),
+                ));
+            }
             match entry {
-                // Go prints the object's stored name
-                // (`TableInfo.Name.O`), not the name as written.
                 crate::TableEntry::View(view) => Ok((
                     crate::show::create::construct_result_of_show_create_view(view, ansi_quotes),
                     view.name.clone(),
@@ -477,20 +491,10 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                         view.collation_connection.clone(),
                     )),
                 )),
-                _ if want_view => Err(DriverError::from(
-                    tidb_infoschema::infoschema_errors::ERR_WRONG_OBJECT.gen_with_stack_by_args(
-                        &[(&database).into(), (&table_name).into(), "VIEW".into()],
-                    ),
-                )),
                 crate::TableEntry::Sequence(sequence) => Ok((
                     crate::show_create_sequence(sequence),
                     sequence.name.clone(),
                     None,
-                )),
-                _ if want_sequence => Err(DriverError::from(
-                    tidb_infoschema::infoschema_errors::ERR_WRONG_OBJECT.gen_with_stack_by_args(
-                        &[(&database).into(), (&table_name).into(), "SEQUENCE".into()],
-                    ),
                 )),
                 crate::TableEntry::Kv(table) => {
                     let stored = match table.name() {
@@ -550,17 +554,24 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             let Some(entry) = catalog.persistent_table_in(database, table_name) else {
                 return Err(DriverError::from(
                     tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[(&database).into(), (&table_name).into()]),
+                        .gen_with_stack_by_args(&[tidb_hack::go_to_lower(&database).into(), (&table_name).into()]),
                 ));
             };
-            let crate::TableEntry::Kv(table) = entry else {
-                return Err(DriverError::unsupported(
-                    "SHOW TABLE NEXT_ROW_ID needs a storage-backed table",
-                ));
-            };
-            table
-                .next_global_row_ids(Some(&ctx as &dyn tidb_tblctx::MutateContext))
-                .map_err(|error| DriverError::from(tidb_terror::MysqlError::unknown(error.0)))
+            // Go gives every table without an integer primary key a row id
+            // allocator; a view's and a sequence's hands out nothing.
+            let unused_row_id = || (tidb_model::column::EXTRA_HANDLE_NAME.to_owned(), 1, "_TIDB_ROWID");
+            match entry {
+                crate::TableEntry::Kv(table) => table
+                    .next_global_row_ids(Some(&ctx as &dyn tidb_tblctx::MutateContext))
+                    .map_err(|error| DriverError::from(tidb_terror::MysqlError::unknown(error.0))),
+                crate::TableEntry::View(_) => Ok(vec![unused_row_id()]),
+                crate::TableEntry::Sequence(sequence) => {
+                    let next = sequence.allocator.next_global_auto_id().map_err(|error| {
+                        DriverError::from(tidb_terror::MysqlError::unknown(error.to_string()))
+                    })?;
+                    Ok(vec![unused_row_id(), (String::new(), next, "SEQUENCE")])
+                }
+            }
         })?;
         Ok(ids
             .into_iter()
@@ -797,7 +808,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                         return Err(DriverError::from(
                             tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
                                 .gen_with_stack_by_args(&[
-                                    (&database).into(),
+                                    tidb_hack::go_to_lower(&database).into(),
                                     (&table_name).into(),
                                 ]),
                         ));
@@ -811,7 +822,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     };
                     // Go `GetPhysicalTableStats(tb.Meta().ID, ...)`.
                     let statistics = catalog.table_statistics_in(&stats_handle, table.table_id());
-                    Ok(crate::show::index::show_index_rows(&table_name, table, |column_id| {
+                    Ok(crate::show::index::show_index_rows(&table.name(), table, |column_id| {
                         statistics
                             .as_ref()
                             .and_then(|statistics| statistics.hist_coll.get_column(column_id))
@@ -930,7 +941,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             let Some(entry) = catalog.table_in(&database, &table_name) else {
                 return Err(DriverError::from(
                     tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[(&database).into(), (&table_name).into()]),
+                        .gen_with_stack_by_args(&[tidb_hack::go_to_lower(&database).into(), (&table_name).into()]),
                 ));
             };
             if let crate::TableEntry::View(view) = entry {
@@ -946,10 +957,11 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     .map(|(name, field_type)| crate::show::columns::view_column_description(name, field_type, full))
                     .collect::<Vec<_>>());
             }
-            let crate::TableEntry::Kv(table) = entry else {
-                return Err(DriverError::unsupported(
-                    "SHOW COLUMNS needs a storage-backed table",
-                ));
+            let table = match entry {
+                crate::TableEntry::Kv(table) => table,
+                // A sequence has no columns.
+                crate::TableEntry::Sequence(_) => return Ok(Vec::new()),
+                _ => return Err(DriverError::unsupported("SHOW COLUMNS needs a storage-backed table")),
             };
             // `EXTENDED` adds the hidden columns MySQL keeps internally
             // (`tb.Cols()` rather than `tb.VisibleCols()`).
@@ -1040,14 +1052,14 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     /// jobs the session may see, with a running job's progress estimate.
     fn analyze_status_rows(&mut self) -> Result<Vec<Vec<Datum>>, DriverError> {
         let provider = self.analyze_status_provider();
-        let resource_group = self.active_resource_group().to_owned();
+        let ctx = self.execution_context();
         let visibility = self.schema_visibility();
         let zone = self.session_time_zone();
         let stats_handle = self.stats_handle();
         self.with_catalog_mut(|catalog| {
             data_for_analyze_status_helper(
                 provider.as_deref(),
-                &resource_group,
+                &ctx,
                 &visibility,
                 &zone,
                 &stats_handle,

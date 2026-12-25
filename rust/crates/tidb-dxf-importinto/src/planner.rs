@@ -335,7 +335,7 @@ pub fn build_controller_for_plan(plan: &Plan, stmt: &str) -> Result<LoadDataCont
     let meta = plan.table_info.clone().ok_or_else(|| plain("import plan has no table info"))?;
     let new_collate = plan.get_use_new_collate_or_default(tidb_datatype::new_collation_enabled());
     let table = tidb_table::table_from_meta::table_from_meta(&meta, &tidb_table::table_from_meta::AutoIdSource::Unavailable)
-        .map_err(plain)?
+        .map_err(|error| crate::driver(error.into()))?
         .with_new_collation_mode(new_collate);
     let ast_args = ast_args_from_stmt(stmt)?;
     LoadDataController::new(plan.clone(), table, ast_args).map_err(crate::driver)

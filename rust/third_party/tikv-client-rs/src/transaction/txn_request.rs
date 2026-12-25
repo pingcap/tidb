@@ -315,10 +315,6 @@ impl Request for TxnRequest {
         self.wire_mut().tikv_context_mut()
     }
 
-    fn dispatch_context_matches(&self, trace_id: Option<&[u8]>, trace_flags: u64) -> bool {
-        self.wire().dispatch_context_matches(trace_id, trace_flags)
-    }
-
     fn attach_context(&mut self, context: kvrpcpb::Context) -> bool {
         self.wire_mut().attach_context(context)
     }
@@ -525,6 +521,10 @@ impl Shardable for TxnRequest {
 impl HasRegionError for TxnResponse {
     fn region_error(&mut self) -> Option<crate::proto::errorpb::Error> {
         with_command!(self, response => response.region_error())
+    }
+
+    fn set_region_error(&mut self, error: crate::proto::errorpb::Error) {
+        with_command!(self, response => response.set_region_error(error))
     }
 
     fn has_region_error(&self) -> bool {

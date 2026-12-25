@@ -82,7 +82,7 @@ impl SelectIntoExec {
             .create_new(true)
             .open(&self.file_name);
         let file = file.map_err(|error| {
-            driver_unknown(format!("open {}: {}", self.file_name, go_errno_text(&error)))
+            driver_unknown(format!("open {}: {}", self.file_name, tidb_goruntime::go_syscall::errno_text(&error)))
         })?;
         self.writer = Some(std::io::BufWriter::new(file));
         self.line_buf = Vec::with_capacity(1024);
@@ -134,13 +134,13 @@ impl SelectIntoExec {
         double_enclosure: bool,
     ) -> Vec<u8> {
         let info = &self.line_fields_info;
-        let escaped_by = info.fields_escaped_by.as_bytes();
+        let escaped_by = info.fields_escaped_by.as_slice();
         let has_escape = !escaped_by.is_empty();
         if !has_escape && !double_enclosure {
             return f.to_vec();
         }
-        let terminated_by = info.fields_terminated_by.as_bytes();
-        let lines_terminated_by = info.lines_terminated_by.as_bytes();
+        let terminated_by = info.fields_terminated_by.as_slice();
+        let lines_terminated_by = info.lines_terminated_by.as_slice();
         self.escape_buf.clear();
         for &byte in f {
             let mut b = byte;
@@ -177,13 +177,13 @@ impl SelectIntoExec {
     /// escaping and enclosure.
     fn dump_to_outfile(&mut self, chk: &Chunk, cols: &[FieldType]) -> Result<(), DriverError> {
         let info = self.line_fields_info.clone();
-        let (enclose_flag, enclose_byte, enclose_opt) = match info.fields_enclosed_by.as_bytes().first() {
+        let (enclose_flag, enclose_byte, enclose_opt) = match info.fields_enclosed_by.first() {
             Some(&byte) => (true, byte, info.fields_opt_enclosed),
             None => (false, 0, false),
         };
-        let escaped_by = info.fields_escaped_by.as_bytes();
-        let enclosed_by = info.fields_enclosed_by.as_bytes();
-        let lines_terminated_by = info.lines_terminated_by.as_bytes();
+        let escaped_by = info.fields_escaped_by.as_slice();
+        let enclosed_by = info.fields_enclosed_by.as_slice();
+        let lines_terminated_by = info.lines_terminated_by.as_slice();
         // "A matching line prefix can swallow the opening enclosure or look
         // like a doubled closing enclosure to LOAD DATA."
         let optional_enclosure_starts_line_terminator =
@@ -204,18 +204,18 @@ impl SelectIntoExec {
         // quoted fields. Preserve legacy BIT bytes when both use the same
         // character."
         let keep_bit_literal = enclose_flag && info.fields_escaped_by == info.fields_enclosed_by;
-        let null_term: Vec<u8> = match info.fields_escaped_by.as_bytes().first() {
+        let null_term: Vec<u8> = match info.fields_escaped_by.first() {
             Some(&escape) => vec![escape, b'N'],
             None => b"NULL".to_vec(),
         };
-        let starting_by = info.lines_starting_by.as_bytes();
+        let starting_by = info.lines_starting_by.as_slice();
         for i in 0..chk.num_rows() {
             let row = chk.get_row(i);
             self.line_buf.clear();
             self.line_buf.extend_from_slice(starting_by);
             for (j, col) in cols.iter().enumerate() {
                 if j != 0 {
-                    self.line_buf.extend_from_slice(info.fields_terminated_by.as_bytes());
+                    self.line_buf.extend_from_slice(info.fields_terminated_by.as_slice());
                 }
                 if row.is_null(j) {
                     self.line_buf.extend_from_slice(&null_term);
@@ -330,7 +330,7 @@ impl SelectIntoExec {
                     self.line_buf.push(enclose_byte);
                 }
             }
-            self.line_buf.extend_from_slice(info.lines_terminated_by.as_bytes());
+            self.line_buf.extend_from_slice(info.lines_terminated_by.as_slice());
             self.writer
                 .as_mut()
                 .expect("SelectIntoExec writes after Open")
@@ -354,26 +354,6 @@ impl SelectIntoExec {
     }
 }
 
-/// Go `os.OpenFile`'s error text without the Go path prefix: the errno's
-/// lowercase description (`file exists`, `no such file or directory`).
-pub fn go_errno_text(error: &std::io::Error) -> String {
-    match error.kind() {
-        std::io::ErrorKind::AlreadyExists => "file exists".to_owned(),
-        std::io::ErrorKind::NotFound => "no such file or directory".to_owned(),
-        std::io::ErrorKind::PermissionDenied => "permission denied".to_owned(),
-        _ => {
-            let text = error.to_string();
-            // Rust's `Display` appends ` (os error N)`; Go's does not.
-            let text = text.split(" (os error").next().unwrap_or(&text);
-            let mut chars = text.chars();
-            chars
-                .next()
-                .map(|first| first.to_lowercase().chain(chars).collect())
-                .unwrap_or_default()
-        }
-    }
-}
-
 fn driver_unknown(message: String) -> DriverError {
     DriverError::Mysql(crate::MysqlError::unknown(message))
 }
@@ -392,7 +372,7 @@ pub fn dump_real_outfile(real_buf: &mut Vec<u8>, line_buf: &mut Vec<u8>, v: f64,
         && (abs_v >= EXP_FORMAT_BIG || (abs_v != 0.0 && abs_v < EXP_FORMAT_SMALL))
     {
         real_buf.clear();
-        tidb_goruntime::go_strconv::append_float(real_buf, v, b'e', prec, 64);
+        tidb_go_strconv::append_float(real_buf, v, b'e', prec, 64);
         if let Some(idx) = real_buf.iter().position(|&b| b == b'+') {
             line_buf.extend_from_slice(&real_buf[..idx]);
             line_buf.extend_from_slice(&real_buf[idx + 1..]);
@@ -400,7 +380,7 @@ pub fn dump_real_outfile(real_buf: &mut Vec<u8>, line_buf: &mut Vec<u8>, v: f64,
             line_buf.extend_from_slice(real_buf);
         }
     } else {
-        tidb_goruntime::go_strconv::append_float(line_buf, v, b'f', prec, 64);
+        tidb_go_strconv::append_float(line_buf, v, b'f', prec, 64);
     }
 }
 

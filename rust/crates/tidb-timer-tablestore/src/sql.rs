@@ -25,7 +25,7 @@ use tidb_timer::go_time::{GoTime, SECOND};
 use tidb_timer::store::{Cond, OperatorTp, TimerCond, TimerUpdate};
 use tidb_timer::timer::{EventExtra, ManualRequest, SchedEventStatus, TimerRecord};
 
-use super::json::{parse, write_json_string, JsonValue};
+use super::json::{parse, JsonValue};
 
 /// `boundary:` Go's `[]any` SQL argument list, whose elements the upstream
 /// tests compare with `require.Equal` including their dynamic type.
@@ -163,14 +163,14 @@ fn write_string_array(out: &mut String, values: &[String]) {
         if index > 0 {
             out.push(',');
         }
-        write_json_string(out, value);
+        tidb_goruntime::append_go_json_string(out, value.as_bytes());
     }
     out.push(']');
 }
 
 fn write_optional_string(out: &mut String, value: &Option<String>) {
     match value {
-        Some(text) => write_json_string(out, text),
+        Some(text) => tidb_goruntime::append_go_json_string(out, text.as_bytes()),
         None => out.push_str("null"),
     }
 }
@@ -684,7 +684,7 @@ pub fn build_update_criteria(
             if index > 0 {
                 encoded.push(',');
             }
-            write_json_string(&mut encoded, key);
+            tidb_goruntime::append_go_json_string(&mut encoded, key.as_bytes());
             encoded.push(':');
             encoded.push_str(value);
         }

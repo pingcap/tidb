@@ -241,14 +241,20 @@ fn plan_replayer_dump_writes_gos_archive_and_status() {
         [["SELECT * FROM replayed WHERE a = 1".to_owned(), token, "NULL".to_owned()]]
     );
 
-    rows(&mut session, "PLAN REPLAYER CAPTURE '123' '123'");
+    // Go builds the capture's executor without a schema: the client reads an
+    // OK packet, not a result set.
+    let captured = |session: &mut Session, sql: &str| {
+        let output = session.run(sql).unwrap();
+        assert!(matches!(output, crate::StmtResult::Affected(0)), "{sql}: {output:?}");
+    };
+    captured(&mut session, "PLAN REPLAYER CAPTURE '123' '123'");
     assert_eq!(
         displayed(rows(&mut session, "SELECT sql_digest, plan_digest FROM mysql.plan_replayer_task")),
         [["123", "123"]]
     );
     let again = session.run("PLAN REPLAYER CAPTURE '123' '123'").unwrap_err();
     assert_eq!(again.to_mysql_error().message, "plan replayer capture task already exists");
-    rows(&mut session, "PLAN REPLAYER CAPTURE REMOVE '123' '123'");
+    captured(&mut session, "PLAN REPLAYER CAPTURE REMOVE '123' '123'");
     assert!(rows(&mut session, "SELECT * FROM mysql.plan_replayer_task").is_empty());
     // Go master `buildPlanReplayer` (#72730): both digests reach internal SQL,
     // so only hexadecimal ones (or `*` for the plan) are accepted.
@@ -270,8 +276,8 @@ fn plan_replayer_dump_writes_gos_archive_and_status() {
     }
     let long = "a".repeat(129);
     assert!(session.run(&format!("PLAN REPLAYER CAPTURE '{long}' '*'")).is_err());
-    rows(&mut session, "PLAN REPLAYER CAPTURE 'ABCdef0' '*'");
-    rows(&mut session, "PLAN REPLAYER CAPTURE REMOVE 'ABCdef0' '*'");
+    captured(&mut session, "PLAN REPLAYER CAPTURE 'ABCdef0' '*'");
+    captured(&mut session, "PLAN REPLAYER CAPTURE REMOVE 'ABCdef0' '*'");
     assert!(rows(&mut session, "SELECT * FROM mysql.plan_replayer_task").is_empty());
     tidb_planner_extstore::set_global_ext_storage_for_test(None);
     std::fs::remove_dir_all(&base).unwrap();
@@ -585,7 +591,7 @@ fn plan_replayer_capture_dumps_a_matching_statement_and_gc_expires_files() {
     let sql = "SELECT * FROM captured WHERE a = 1";
     let (_, digest) = tidb_parser::normalize_digest(sql);
     let digest = digest.as_str().to_owned();
-    rows(&mut session, &format!("PLAN REPLAYER CAPTURE '{digest}' '*'"));
+    session.run(&format!("PLAN REPLAYER CAPTURE '{digest}' '*'")).unwrap();
     // Go `registerCaptureTask` reloads the handle's tasks at once.
     let handle = stack.factory.plan_replayer_handle().expect("the handle started");
     assert_eq!(
@@ -2212,7 +2218,7 @@ fn explain_format_hint_reproduces_the_plan_like_go() {
     };
     assert_eq!(
         hint(&mut session, "SELECT * FROM hint_t1 WHERE a > 2 ORDER BY a"),
-        "use_index(@`sel_1` `test`.`hint_t1`), order_index(@`sel_1` `test`.`hint_t1` `primary`)"
+        "use_index(@`sel_1` `test`.`hint_t1` ), order_index(@`sel_1` `test`.`hint_t1` `primary`)"
     );
     assert_eq!(
         hint(&mut session, "SELECT b FROM hint_t1 WHERE b > 1"),
@@ -2232,7 +2238,7 @@ fn explain_format_hint_reproduces_the_plan_like_go() {
     );
     assert_eq!(
         hint(&mut session, "UPDATE hint_t1 SET c = 1 WHERE b = 2"),
-        "use_index(@`upd_1` `test`.`hint_t1`), no_order_index(@`upd_1` `test`.`hint_t1` `primary`)"
+        "use_index(@`upd_1` `test`.`hint_t1` ), no_order_index(@`upd_1` `test`.`hint_t1` `primary`)"
     );
     // A point get is a complete plan that needs no hint.
     assert_eq!(hint(&mut session, "SELECT * FROM hint_t1 WHERE a = 1"), "");
@@ -2554,7 +2560,7 @@ fn rejected_statements_answer_with_go_codes_and_messages() {
         // `EvalSimpleAst`, against no columns: a column it names is unknown
         // whether or not the table has it.
         (
-            "CREATE TABLE q1 (x INT, y INT DEFAULT (x + 1))",
+            "CREATE TABLE q1 (x INT, y INT DEFAULT (`x`))",
             1054,
             "Unknown column 'x' in 'expression'",
         ),
@@ -2564,20 +2570,20 @@ fn rejected_statements_answer_with_go_codes_and_messages() {
             "Unknown column 'x' in 'expression'",
         ),
         (
-            "ALTER TABLE pt ADD COLUMN z INT DEFAULT (a + 1)",
+            "ALTER TABLE pt ADD COLUMN z INT DEFAULT (a)",
             1054,
             "Unknown column 'a' in 'expression'",
         ),
-        // Go `expressionRewriter.requirePlanCtx` with no plan.
+        // The grammar's `BuiltinFunction` rule takes no variable or subquery.
         (
             "CREATE TABLE q4 (a INT DEFAULT (@@max_connections))",
-            1105,
-            "planCtx is required when rewriting node: '*ast.VariableExpr', accessing system variable requires plan context",
+            1064,
+            "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 49 near \"@@max_connections))\" ",
         ),
         (
             "CREATE TABLE q6 (a INT DEFAULT ((SELECT 1)))",
-            1105,
-            "planCtx is required when rewriting node: '*ast.SubqueryExpr'",
+            1064,
+            "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 39 near \"SELECT 1)))\" ",
         ),
         (
             "ALTER TABLE ge ADD COLUMN cc INT, AUTO_ID_CACHE = 10",
@@ -4145,7 +4151,6 @@ fn test_ordering_idx_selectivity_ratio_for_semi_merge_join() {
     ] {
         rows(&mut tk, sql);
     }
-    tk.commit_wait_group().wait();
     rows(&mut tk, "analyze table t, s");
 
     let mut plan_cost = |query: &str, ratio: &str| -> f64 {
@@ -4256,7 +4261,6 @@ fn test_lateral_join_cardinality() {
     ] {
         rows(&mut tk, &sql);
     }
-    tk.commit_wait_group().wait();
     rows(&mut tk, "analyze table tl_inner all columns");
     rows(&mut tk, "analyze table tl_outer all columns");
     let mut apply_row_counts = |sql: &str| -> (f64, f64) {
@@ -4305,7 +4309,6 @@ fn test_clustered_primary_key_statistics_estimate_the_table_rows() {
     ] {
         rows(&mut tk, sql);
     }
-    tk.commit_wait_group().wait();
     rows(&mut tk, "analyze table ct1 all columns with 2 topn, 3 buckets");
     for (sql, est) in [
         ("explain format = 'brief' select * from ct1 where pk>='1' and pk <='4'", "3.00"),

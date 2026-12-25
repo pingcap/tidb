@@ -28,6 +28,7 @@ use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{compose_cnf_condition, compose_dnf_condition};
 
+use tidb_planner_core_operator_logicalop::join::{propagate_constant, propagate_constant_for_join};
 use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
 use tidb_planner_core_operator_logicalop::LogicalPlan;
 use tidb_planner_core_base::PlanError;
@@ -449,14 +450,7 @@ fn is_unsatisfiable(ctx: &RuleContext<'_>, left: &Expression, right: &Expression
     ) else {
         return false;
     };
-    let outcome = tidb_expr::constant_propagation::propagate_constant(
-        ctx.builder,
-        ctx.use_plan_cache,
-        vec![comparison],
-        None,
-    );
-    outcome
-        .conditions
+    propagate_constant(ctx, vec![comparison], None)
         .first()
         .is_some_and(|condition| is_unsatisfiable_expression(ctx, condition))
 }
@@ -565,35 +559,50 @@ pub fn is_true_predicate(ctx: &RuleContext<'_>, expression: &Expression) -> bool
 pub fn apply_predicate_simplification(
     ctx: &RuleContext<'_>,
     predicates: Vec<Expression>,
-    propagate_constant: bool,
+    propagate: bool,
+    valid: Option<&dyn Fn(&Expression) -> bool>,
+) -> Vec<Expression> {
+    apply_predicate_simplification_helper(ctx, predicates, None, propagate, valid)
+}
+
+/// Go `applyPredicateSimplificationForJoin`.
+#[must_use]
+pub fn apply_predicate_simplification_for_join(
+    ctx: &RuleContext<'_>,
+    predicates: Vec<Expression>,
+    left_schema: &Schema,
+    right_schema: &Schema,
+    propagate: bool,
+    valid: Option<&dyn Fn(&Expression) -> bool>,
+) -> Vec<Expression> {
+    apply_predicate_simplification_helper(ctx, predicates, Some((left_schema, right_schema)), propagate, valid)
+}
+
+/// Go `applyPredicateSimplificationHelper`; `join` is its two schemas when it
+/// simplifies a join's conditions.
+fn apply_predicate_simplification_helper(
+    ctx: &RuleContext<'_>,
+    predicates: Vec<Expression>,
+    join: Option<(&Schema, &Schema)>,
+    propagate: bool,
     valid: Option<&dyn Fn(&Expression) -> bool>,
 ) -> Vec<Expression> {
     if predicates.is_empty() {
         return predicates;
     }
     let mut predicates = push_down_nots(predicates, ctx.builder);
-    if propagate_constant {
-        let outcome = tidb_expr::constant_propagation::propagate_constant(
-            ctx.builder,
-            ctx.use_plan_cache,
-            predicates,
-            valid,
-        );
-        if let (Some(marker), Some(reason)) =
-            (ctx.plan_cache_marker, outcome.skip_plan_cache_reason)
-        {
-            marker.set_skip_plan_cache(reason);
+    match join {
+        Some((left, right)) if propagate => {
+            predicates = propagate_constant_for_join(ctx, left, right, predicates, valid);
         }
-        predicates = outcome.conditions;
-    } else {
-        let outcome = tidb_expr::constant_propagation::propagate_constant(
-            ctx.builder,
-            ctx.use_plan_cache,
-            predicates.clone(),
-            valid,
-        );
-        if outcome.conditions.len() == 1 {
-            predicates = outcome.conditions;
+        _ if propagate => predicates = propagate_constant(ctx, predicates, valid),
+        // Only a simplification is wanted: a propagation that decided the
+        // whole condition is one.
+        _ => {
+            let propagated = propagate_constant(ctx, predicates.clone(), valid);
+            if propagated.len() == 1 {
+                predicates = propagated;
+            }
         }
     }
     predicates = short_circuit(ctx, predicates);
@@ -604,60 +613,6 @@ pub fn apply_predicate_simplification(
         .collect();
     predicates = prune_empty_or_branches(ctx, predicates);
     tidb_planner_core_constraint::delete_true_exprs(ctx.use_plan_cache, ctx.eval_context, predicates)
-}
-
-/// Go `applyPredicateSimplificationForJoin`.
-#[must_use]
-pub fn apply_predicate_simplification_for_join(
-    ctx: &RuleContext<'_>,
-    predicates: Vec<Expression>,
-    left_schema: &Schema,
-    right_schema: &Schema,
-    propagate_constant: bool,
-    valid: Option<&dyn Fn(&Expression) -> bool>,
-) -> Vec<Expression> {
-    if predicates.is_empty() {
-        return predicates;
-    }
-    let mut predicates = push_down_nots(predicates, ctx.builder);
-    if propagate_constant {
-        let outcome = tidb_expr::constant_propagation::propagate_constant_for_join(
-            ctx.builder,
-            ctx.use_plan_cache,
-            ctx.always_keep_join_key,
-            left_schema,
-            right_schema,
-            predicates,
-            valid,
-        );
-        if let (Some(marker), Some(reason)) =
-            (ctx.plan_cache_marker, outcome.skip_plan_cache_reason)
-        {
-            marker.set_skip_plan_cache(reason);
-        }
-        predicates = outcome.conditions;
-    } else {
-        let outcome = tidb_expr::constant_propagation::propagate_constant(
-            ctx.builder,
-            ctx.use_plan_cache,
-            predicates.clone(),
-            valid,
-        );
-        if outcome.conditions.len() == 1 {
-            predicates = outcome.conditions;
-        }
-    }
-    predicates = short_circuit(ctx, predicates);
-    predicates = merge_in_and_not_equal(ctx, predicates);
-    predicates = predicates
-        .into_iter()
-        .map(|predicate| remove_redundant_or(ctx, predicate))
-        .collect();
-    predicates = prune_empty_or_branches(ctx, predicates);
-    predicates
-        .into_iter()
-        .filter(|predicate| predicate_type(ctx, predicate).1 != PredicateType::True)
-        .collect()
 }
 
 /// The rule package's bodies behind `ruleutil`'s variables (Go `rule_init.go`).

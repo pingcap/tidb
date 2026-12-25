@@ -38,7 +38,7 @@
 //! plus `buildSelectLock` (`planbuilder.go:1610`) as
 //! [`PlanBuilder::build_select_lock`], and `checkNonUniqTableAlias`
 //! (`preprocess.go:1139`) / `isTableAliasDuplicate` (`preprocess.go:1158`) as
-//! [`check_non_uniq_table_alias`] / [`is_table_alias_duplicate`], which a
+//! [`check_non_uniq_table_alias_in_join`] / [`is_table_alias_duplicate`], which a
 //! survey confirmed were not ported anywhere in the workspace.
 //!
 //! Join method selection belongs to physical planning. This builder owns
@@ -182,38 +182,6 @@ pub fn set_preferred_join_type_and_order(
         f::NO_INDEX_MERGE_JOIN,
     ];
     for flag in symmetric {
-        // go `addMPPHintCalls`-era semantics: the broadcast/shuffle join
-        // hints request MPP pushdown, which a tier without the MPP engine
-        // cannot serve — go warns `The join can not push down to the MPP
-        // side, the X() hint is invalid` (Warning 1815) and ignores the
-        // hint entirely.
-        if matches!(flag, f::BC_JOIN | f::SHUFFLE_JOIN) {
-            // Run the table-name matching FIRST (go MatchTableName marks the
-            // hinted entries), so a MATCHED MPP hint warns the invalid-
-            // push-down warning while an unmatched name keeps its own
-            // no-matching-table warning.
-            // BOTH sides must run their matching: the || short-circuit
-            // would skip the rhs pass when the lhs matched, leaving the
-            // rhs hint entry unmarked and firing go's no-matching-table
-            // warning beside the MPP warning.
-            let matched_lhs = hints.prefers(lhs.as_ref(), flag);
-            let matched_rhs = hints.prefers(rhs.as_ref(), flag);
-            let matched_any = matched_lhs || matched_rhs;
-            if matched_any {
-                ctx.append_go_warning(
-                    &tidb_plannererrors::ERR_INTERNAL,
-                    &format!(
-                        "The join can not push down to the MPP side, the {}() hint is invalid",
-                        if flag == f::BC_JOIN {
-                            "broadcast_join"
-                        } else {
-                            "shuffle_join"
-                        }
-                    ),
-                );
-            }
-            continue;
-        }
         if hints.prefers(lhs.as_ref(), flag) {
             join.prefer_join_type |= flag;
             join.left_prefer_join_type |= flag;
@@ -322,28 +290,45 @@ fn contain_different_join_types(prefer_join_type: u32) -> bool {
 #[must_use]
 pub fn find_join_full_schema(plan: &LogicalPlan) -> Option<(&Schema, &[FieldName])> {
     let mut plan = plan;
-    loop {
-        match plan {
-            LogicalPlan::Join(join) => {
-                return join
-                    .full_schema
-                    .as_ref()
-                    .map(|schema| (schema, join.full_names.as_slice()))
-            }
-            LogicalPlan::Apply(apply) => {
-                return apply
-                    .join
-                    .full_schema
-                    .as_ref()
-                    .map(|schema| (schema, apply.join.full_names.as_slice()))
-            }
-            LogicalPlan::Selection(selection) => match selection.base.children() {
-                [child] => plan = child,
-                _ => return None,
-            },
-            _ => return None,
-        }
+    while let LogicalPlan::Selection(selection) = plan {
+        let [child] = selection.base.children() else {
+            return None;
+        };
+        plan = child;
     }
+    join_full_schema(plan)
+}
+
+/// Go `findColFromNaturalUsingJoin(p, col)`: the name of a column that only a
+/// USING/NATURAL join's `FullSchema` holds.
+pub(super) fn find_col_from_natural_using_join<'p>(plan: &'p LogicalPlan, column: &Column) -> Option<&'p FieldName> {
+    match plan {
+        LogicalPlan::Limit(_)
+        | LogicalPlan::Selection(_)
+        | LogicalPlan::TopN(_)
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::MaxOneRow(_)
+        | LogicalPlan::Apply(_) => find_col_from_natural_using_join(plan.children().first()?, column),
+        LogicalPlan::Join(_) => join_full_schema(plan)
+            .and_then(|(schema, names)| names.get(usize::try_from(schema.column_index(column)).ok()?))
+            .or_else(|| {
+                plan.children().iter().find_map(|child| find_col_from_natural_using_join(child, column))
+            }),
+        _ => None,
+    }
+}
+
+/// The `FullSchema`/`FullNames` pair of a plan that is itself a join.
+#[must_use]
+pub fn join_full_schema(plan: &LogicalPlan) -> Option<(&Schema, &[FieldName])> {
+    let join = match plan {
+        LogicalPlan::Join(join) => join,
+        LogicalPlan::Apply(apply) => &apply.join,
+        _ => return None,
+    };
+    join.full_schema
+        .as_ref()
+        .map(|schema| (schema, join.full_names.as_slice()))
 }
 
 /// Go `containsLateralTableSource(node)` (`:676`): is there a `LATERAL` table
@@ -477,29 +462,16 @@ pub fn is_table_alias_duplicate(
     Ok(())
 }
 
-/// Go `preprocessor.checkNonUniqTableAlias(stmt)` (`preprocess.go:1139`).
+/// Go `preprocessor.checkNonUniqTableAlias(stmt)` (`preprocess.go:1589`)
+/// over a query block's whole `FROM` join.
 ///
-/// Go threads `p.flag&parentIsJoin` and a STACK of alias maps so that one
-/// `ast.Join` tree shares one map while a nested query block starts a fresh
-/// one. The traversal here is that stack made explicit: one call covers one
-/// join tree, recursing through nested `Join` nodes into the same map and
-/// stopping at a derived table, which is its own block.
+/// Go threads `p.flag&parentIsJoin` and a stack of alias maps through its
+/// walk. A join entered as another's left side shares that one's map; the
+/// tables visited there clear the flag, so a join on the right side, `t join
+/// (u join t)`, starts a map of its own, as a nested query block does.
 ///
 /// Go skips the whole check under `SQLMode` `ORACLE`; that session mode has no
 /// carrier on this seam, so `oracle_mode` is a parameter.
-///
-/// # Errors
-///
-/// `ErrNonUniqTable` for the first duplicate alias found.
-pub fn check_non_uniq_table_alias(node: &JoinNode, oracle_mode: bool) -> Result<(), PlanError> {
-    if oracle_mode {
-        return Ok(());
-    }
-    let mut aliases = BTreeMap::new();
-    check_join_aliases(node, &mut aliases)
-}
-
-/// [`check_non_uniq_table_alias`] over a query block's whole `FROM` join.
 ///
 /// # Errors
 ///
@@ -512,28 +484,24 @@ pub fn check_non_uniq_table_alias_in_join(join: &Join, oracle_mode: bool) -> Res
     if join.right.is_none() && !matches!(join.left, JoinNode::Join(_)) {
         return Ok(());
     }
-    let mut aliases = BTreeMap::new();
-    check_join_aliases(&join.left, &mut aliases)?;
-    match &join.right {
-        Some(right) => check_join_aliases(right, &mut aliases),
-        None => Ok(()),
-    }
+    check_join_aliases(join, &mut BTreeMap::new())
 }
 
 fn check_join_aliases(
-    node: &JoinNode,
+    join: &Join,
     aliases: &mut BTreeMap<TableAliasKey, String>,
 ) -> Result<(), PlanError> {
-    match node {
-        JoinNode::Join(join) => {
-            check_join_aliases(&join.left, aliases)?;
-            match &join.right {
-                Some(right) => check_join_aliases(right, aliases),
-                None => Ok(()),
-            }
-        }
-        other => is_table_alias_duplicate(other, aliases),
+    is_table_alias_duplicate(&join.left, aliases)?;
+    if let Some(right) = &join.right {
+        is_table_alias_duplicate(right, aliases)?;
     }
+    if let JoinNode::Join(left) = &join.left {
+        check_join_aliases(left, aliases)?;
+    }
+    if let Some(JoinNode::Join(right)) = &join.right {
+        check_join_aliases(right, &mut BTreeMap::new())?;
+    }
+    Ok(())
 }
 
 /// The RAII form of Go `checkRecursiveView`'s returned `func()`.
@@ -687,16 +655,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             }
         }
 
-        // `:567` "Duplicate column name in one table is not allowed."
-        let mut seen = BTreeSet::new();
-        for name in &names {
-            if !seen.insert(name.names.column.original.clone()) {
-                return Err(PlanError::from(
-                    tidb_infoschema::infoschema_errors::ERR_COLUMN_EXISTS
-                        .gen_with_stack_by_args(&[name.names.column.original.as_str().into()]),
-                ));
-            }
-        }
         // NOT `LogicalPlan::set_output_names`: that is Go
         // `BaseLogicalPlan.SetOutputNames`, which FORWARDS to `children[0]`.
         // A derived table's alias belongs to the projection at its root.
@@ -824,9 +782,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let (left_schema, left_names) = snapshot_schema_and_names(&left_plan);
         let (right_schema, right_names) = snapshot_schema_and_names(&right_plan);
         let left_len = left_schema.columns.len();
-        let left_full = find_join_full_schema(&left_plan)
+        // Only a child that is itself a join has one: an inner join with ON is
+        // a selection here, and shows its visible schema.
+        let left_full = join_full_schema(&left_plan)
             .map(|(schema, names)| (schema.clone(), names.to_vec()));
-        let right_full = find_join_full_schema(&right_plan)
+        let right_full = join_full_schema(&right_plan)
             .map(|(schema, names)| (schema.clone(), names.to_vec()));
 
         let mut join_plan = LogicalJoin::new(
@@ -927,27 +887,15 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             )?;
         } else if let Some(on) = join_node.on.as_ref() {
             self.cur_clause = ClauseCode::On;
-            // Go `b.rewrite(ctx, joinNode.On.Expr, joinPlan, nil, false)`:
-            // the ON clause is rewritten over the join, so an uncorrelated
-            // scalar or EXISTS subquery is planned and evaluated into a
-            // constant; one that would replace the join with an apply or a
-            // semi-join (`newPlan != joinPlan`) is refused.
-            let on_plan = LogicalPlan::Join(Box::new(join_plan.clone()));
-            let on_plan_id = on_plan.id();
-            let mut scratch = Self::clause_scratch(on);
-            let (on_plan, lowered) = self.lower_scalar_subqueries(on_plan, &mut scratch)?;
-            if on_plan.id() != on_plan_id {
-                return Err(PlanError::from(tidb_terror::MysqlError::unknown(
-                    "ON condition doesn't support subqueries yet",
-                )));
-            }
-            let mut markers = BTreeMap::new();
-            if lowered {
-                let (schema, _) = snapshot_schema_and_names(&on_plan);
-                markers.insert(MarkerKind::Column, schema.columns.clone());
-            }
-            let on_expr = self.rewrite_scalar_with_plan(&scratch, &on_plan, &markers)?;
-            let on_condition = into_cnf_items(on_expr);
+            let on_condition = self.rewrite_on_condition(
+                on,
+                LogicalPlan::Join(Box::new(join_plan.clone())),
+                || {
+                    PlanError::from(tidb_terror::MysqlError::unknown(
+                        "ON condition doesn't support subqueries yet",
+                    ))
+                },
+            )?;
             // `:930` "Keep these expressions as a LogicalSelection upon the
             // inner join, in order to apply possible decorrelate
             // optimizations. The ON clause is actually treated as a WHERE
@@ -965,6 +913,31 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             join_plan.attach_on_conds(&on_condition, &left_schema, &right_schema, &opts);
         }
         Ok(LogicalPlan::Join(Box::new(join_plan)))
+    }
+
+    /// Go `b.rewrite(ctx, joinNode.On.Expr, join, nil, false)`: the ON clause
+    /// is rewritten over the join, so an uncorrelated scalar or EXISTS
+    /// subquery is planned and evaluated into a constant; one that would
+    /// replace the join with an apply or a semi-join (`newPlan != join`) is
+    /// `refused`.
+    fn rewrite_on_condition(
+        &mut self,
+        on: &tidb_ast::Expr,
+        join: LogicalPlan,
+        refused: impl FnOnce() -> PlanError,
+    ) -> Result<Vec<Expression>, PlanError> {
+        let join_id = join.id();
+        let mut scratch = Self::clause_scratch(on);
+        let (join, lowered) = self.lower_scalar_subqueries(join, &mut scratch, &BTreeMap::new())?;
+        if join.id() != join_id {
+            return Err(refused());
+        }
+        let mut markers = BTreeMap::new();
+        if lowered {
+            let (schema, _) = snapshot_schema_and_names(&join);
+            markers.insert(MarkerKind::Column, schema.columns.clone());
+        }
+        Ok(into_cnf_items(self.rewrite_scalar_with_plan(&scratch, &join, &markers)?))
     }
 
     /// Go `buildLateralJoin(ctx, leftPlan, rightPlan, joinNode)` (`:956`):
@@ -1086,20 +1059,19 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 
         if let Some(on) = join_node.on.as_ref() {
             self.cur_clause = ClauseCode::On;
-            let on_plan = LogicalPlan::Apply(Box::new(apply.clone()));
-            let on_expr = self.rewrite_scalar_with_plan(
-                &Self::clause_scratch(on),
-                &on_plan,
-                &BTreeMap::new(),
+            let on_condition = self.rewrite_on_condition(
+                on,
+                LogicalPlan::Apply(Box::new(apply.clone())),
+                || {
+                    PlanError::from(
+                        tidb_plannererrors::ERR_INVALID_LATERAL_JOIN
+                            .gen_with_stack_by_args(&["ON condition contains subqueries".into()]),
+                    )
+                },
             )?;
             let builder = RealFunctionBuilder::new(self.ctx);
             let opts = SubstituteOptions::new(&builder);
-            apply.join.attach_on_conds(
-                &into_cnf_items(on_expr),
-                &left_schema,
-                &right_schema,
-                &opts,
-            );
+            apply.join.attach_on_conds(&on_condition, &left_schema, &right_schema, &opts);
         }
 
         self.handle_helper.pop_two_and_merge().ok_or_else(|| {
@@ -1858,6 +1830,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     pub(super) fn set_extra_phys_tbl_id_cols(
         &mut self,
         plan: &mut LogicalPlan,
+        locked: &dyn Fn(&tidb_planner_core_operator_logicalop::DataSource) -> bool,
         columns: &mut BTreeMap<i64, Column>,
     ) {
         if let LogicalPlan::DataSource(source) = plan {
@@ -1870,7 +1843,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 .rev()
                 .find(|column| column.id == tidb_model::column::EXTRA_PHYS_TBL_ID)
             {
-                columns.insert(source.table_id(), column.clone());
+                if locked(source) {
+                    columns.insert(source.table_id(), column.clone());
+                }
                 return;
             }
             let mut column = Column::new(
@@ -1905,10 +1880,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             names.push(name);
             source.base.base.set_output_names(names);
             std::sync::Arc::make_mut(&mut source.table_columns).push(column.clone());
-            columns.insert(source.table_id(), column);
+            if locked(source) {
+                columns.insert(source.table_id(), column);
+            }
         } else {
             for child in plan.base_mut().children_mut() {
-                self.set_extra_phys_tbl_id_cols(child, columns);
+                self.set_extra_phys_tbl_id_cols(child, locked, columns);
             }
         }
     }
@@ -1942,7 +1919,20 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .map(|(table_id, handles)| (*table_id, handles.clone()))
             .collect();
         let mut physical_columns = BTreeMap::new();
-        self.set_extra_phys_tbl_id_cols(&mut src, &mut physical_columns);
+        // Go keeps the last `DataSource` of a table, which may be a subquery's:
+        // its column is not in the locked rows, and Go then locks a key of the
+        // logical table, which no row has. Only a locked handle's own
+        // `DataSource` gives the column here.
+        let locked_handles: std::collections::BTreeSet<i64> =
+            tbl_id2_handle
+                .values()
+                .flatten()
+                .flat_map(|handle| (0..handle.num_cols()).map(|idx| handle.get_col(idx).unique_id))
+                .collect();
+        let locked = |source: &tidb_planner_core_operator_logicalop::DataSource| {
+            source.handle_cols.iter().any(|column| locked_handles.contains(&column.unique_id))
+        };
+        self.set_extra_phys_tbl_id_cols(&mut src, &locked, &mut physical_columns);
         let mut lock = LogicalLock::new(self.base(LogicalLock::TYPE), lock_info);
         lock.tbl_id2_phys_tbl_id_col = physical_columns;
         lock.tbl_id2_handle = tbl_id2_handle;

@@ -35,6 +35,7 @@ use crate::locate::{
 #[doc(hidden)]
 pub use crate::locate::{MixedReplicaSelection, ReplicaCandidate, ReplicaLiveness};
 use crate::pd::Cluster;
+use crate::pd::LeaderUpdate;
 use crate::pd::RegionScanOptions;
 use crate::pd::RetryClient;
 use crate::pd::RetryClientTrait;
@@ -108,6 +109,38 @@ impl std::fmt::Display for InvalidReason {
             Self::StoreNotFound => "StoreNotFound",
             Self::NoLeader => "NoLeader",
         })
+    }
+}
+
+/// Why a lookup must load its region (client-go `observeLoadRegion`'s
+/// `reason`), and the cached region to go on with if a reload fails.
+#[derive(Debug)]
+struct RegionMiss {
+    reason: &'static str,
+    reload: Option<(RegionVerId, RegionWithLeader)>,
+}
+
+impl RegionMiss {
+    const MISSING: Self = Self { reason: "Missing", reload: None };
+
+    fn expired(region: &CachedRegion) -> Self {
+        Self { reason: region.expired_load_reason(), reload: None }
+    }
+
+    fn reload(flags: u8, ver_id: RegionVerId, region: RegionWithLeader) -> Self {
+        let reason = if flags & NEED_RELOAD_ON_ACCESS != 0 { "Reload:OnAccess" } else { "Reload:Delayed" };
+        Self { reason, reload: Some((ver_id, region)) }
+    }
+
+    /// The reason client-go gives the second load after PD answered an older
+    /// region: that of the region just loaded, still judged by whether the
+    /// cached one had expired.
+    fn retry_reason(reason: &str, loaded: &RegionWithLeader) -> &'static str {
+        match (reason.starts_with("Expired"), loaded.down_peers.is_empty()) {
+            (false, _) => "Unknown",
+            (true, false) => "Expired:Frozen",
+            (true, true) => "Expired:Normal",
+        }
     }
 }
 
@@ -205,6 +238,19 @@ impl CachedRegion {
             return 0;
         }
         self.sync_flags.fetch_and(!flags, Ordering::AcqRel) & flags
+    }
+
+    /// client-go `observeLoadRegion`'s reason to load an entry past its TTL.
+    fn expired_load_reason(&self) -> &'static str {
+        match self.invalid_reason {
+            InvalidReason::Ok if self.has_sync_flags(NEED_EXPIRE_AFTER_TTL) => "Expired:Frozen",
+            InvalidReason::Ok => "Expired:Normal",
+            InvalidReason::NoLeader => "Expired:Invalid:NoLeader",
+            InvalidReason::RegionNotFound => "Expired:Invalid:RegionNotFound",
+            InvalidReason::EpochNotMatch => "Expired:Invalid:EpochNotMatch",
+            InvalidReason::StoreNotFound => "Expired:Invalid:StoreNotFound",
+            InvalidReason::Other => "Expired:Invalid:Other",
+        }
     }
 
     /// Source `Region.checkRegionCacheTTL`: whether the entry is live at
@@ -1906,16 +1952,16 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         key: &Key,
         backoffer: Option<&mut RetryBackoffer>,
     ) -> Result<RegionWithLeader> {
-        let reload = match self.search_cached_region_by_key(key) {
+        let miss = match self.search_cached_region_by_key(key) {
             Ok(region) => return Ok(region),
-            Err(reload) => reload,
+            Err(miss) => miss,
         };
         // client-go `findRegionByKey`: a cached region has answered above.
         // The PD load (`loadRegion`) is a future of its own behind one box,
         // so a caller that awaits this lookup inline (every routed request,
         // every key group) carries a pointer for the load, not its whole
         // state: the retry budget, the PD call and the cache insert.
-        Box::pin(self.load_region_by_key(key, reload, backoffer)).await
+        Box::pin(self.load_region_by_key(key, miss, backoffer)).await
     }
 
     /// [`Self::get_region_by_key`] on the caller's goroutine: client-go
@@ -1924,7 +1970,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     pub fn get_region_by_key_blocking(&self, key: &Key) -> Result<RegionWithLeader> {
         match self.search_cached_region_by_key(key) {
             Ok(region) => Ok(region),
-            Err(reload) => crate::go::block_on(Box::pin(self.load_region_by_key(key, reload, None))),
+            Err(miss) => crate::go::block_on(Box::pin(self.load_region_by_key(key, miss, None))),
         }
     }
 
@@ -1944,14 +1990,10 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     }
 
     /// Source `searchCachedRegionByKey` (`mu.RLock`; the entry's TTL and
-    /// sync flags are atomics): the cached region of `key`, or what a load
-    /// must reload (`None` when nothing usable is cached).
-    #[allow(clippy::type_complexity)]
-    fn search_cached_region_by_key(
-        &self,
-        key: &Key,
-    ) -> std::result::Result<RegionWithLeader, Option<(RegionVerId, RegionWithLeader)>> {
-        let reload = {
+    /// sync flags are atomics): the cached region of `key`, or why it must be
+    /// loaded.
+    fn search_cached_region_by_key(&self, key: &Key) -> std::result::Result<RegionWithLeader, RegionMiss> {
+        let miss = {
             let region_cache_guard = self.read_regions();
             let res = region_cache_guard
                 .key_to_ver_id
@@ -1965,21 +2007,46 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                     .get(&candidate_region_ver_id)
                     .unwrap();
 
-                if region.region.contains(key) && region.check_ttl(now_epoch_secs()) {
+                if !region.region.contains(key) {
+                    RegionMiss::MISSING
+                } else if !region.check_ttl(now_epoch_secs()) {
+                    RegionMiss::expired(region)
+                } else {
                     let flags =
                         region.take_sync_flags(NEED_RELOAD_ON_ACCESS | NEED_DELAYED_RELOAD_READY);
                     if flags == 0 {
                         return Ok(region.region.clone());
                     }
-                    Some((candidate_region_ver_id, region.region.clone()))
-                } else {
-                    None
+                    RegionMiss::reload(flags, candidate_region_ver_id, region.region.clone())
                 }
             } else {
-                None
+                RegionMiss::MISSING
             }
         };
-        Err(reload)
+        Err(miss)
+    }
+
+    /// client-go's failed reload of a cached region: the old one still
+    /// answers, and the next access tries again.
+    fn keep_unreloaded_region(
+        &self,
+        ver_id: &RegionVerId,
+        old_region: RegionWithLeader,
+        key: Option<&Key>,
+        error: &Error,
+    ) -> RegionWithLeader {
+        match key {
+            Some(key) => log::error!(
+                key:% = crate::redact::key(key.into()),
+                error:% = error;
+                "load region failure"
+            ),
+            None => log::error!(regionID = ver_id.id, error:% = error; "load region failure"),
+        }
+        if let Some(region) = self.read_regions().ver_id_to_region.get(ver_id) {
+            region.set_sync_flags(NEED_RELOAD_ON_ACCESS);
+        }
+        old_region
     }
 
     /// client-go `findRegionByKey`'s miss: load the region from PD, or
@@ -1987,9 +2054,10 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     async fn load_region_by_key(
         &self,
         key: &Key,
-        reload: Option<(RegionVerId, RegionWithLeader)>,
+        miss: RegionMiss,
         backoffer: Option<&mut RetryBackoffer>,
     ) -> Result<RegionWithLeader> {
+        crate::stats::increment_load_region("ByKey", miss.reason);
         // Only a PD load needs its own cancellation state and retry
         // accounting.
         let mut default_backoffer;
@@ -2003,7 +2071,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 &mut default_backoffer
             }
         };
-        if let Some((ver_id, old_region)) = reload {
+        if let Some((ver_id, old_region)) = miss.reload {
             let loaded = self
                 .query_region_with_backoff(key, false, false, backoffer)
                 .await;
@@ -2019,18 +2087,10 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                     self.insert_region_to_cache(&mut region).await;
                     Ok(region)
                 }
-                Err(_) => {
-                    if let Some(region) = self.write_regions()
-                        .ver_id_to_region
-                        .get_mut(&ver_id)
-                    {
-                        region.set_sync_flags(NEED_RELOAD_ON_ACCESS);
-                    }
-                    Ok(old_region)
-                }
+                Err(error) => Ok(self.keep_unreloaded_region(&ver_id, old_region, Some(key), &error)),
             };
         }
-        self.read_through_region_by_key_with_backoff(key.clone(), backoffer)
+        self.load_region_with_backoff(key.clone(), false, miss.reason, backoffer)
             .await
     }
 
@@ -2110,7 +2170,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     /// by reverse scans so an exact region boundary belongs to the preceding
     /// region rather than the following one.
     pub async fn get_region_by_end_key(&self, key: &Key) -> Result<RegionWithLeader> {
-        let reload = {
+        let miss = {
             let region_cache_guard = self.read_regions();
             let candidate = region_cache_guard
                 .key_to_ver_id
@@ -2121,22 +2181,26 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 let region = region_cache_guard.ver_id_to_region.get(&candidate).unwrap();
                 if region.region.start_key() < *key
                     && (region.region.end_key().is_empty() || *key <= region.region.end_key())
-                    && region.check_ttl(now_epoch_secs())
                 {
+                    if region.check_ttl(now_epoch_secs()) {
                     let flags =
                         region.take_sync_flags(NEED_RELOAD_ON_ACCESS | NEED_DELAYED_RELOAD_READY);
                     if flags == 0 {
                         return Ok(region.region.clone());
                     }
-                    Some((candidate, region.region.clone()))
+                    RegionMiss::reload(flags, candidate, region.region.clone())
+                    } else {
+                        RegionMiss::expired(region)
+                    }
                 } else {
-                    None
+                    RegionMiss::MISSING
                 }
             } else {
-                None
+                RegionMiss::MISSING
             }
         };
-        if let Some((ver_id, old_region)) = reload {
+        crate::stats::increment_load_region("ByEndKey", miss.reason);
+        if let Some((ver_id, old_region)) = miss.reload {
             let loaded = self
                 .query_region_with_backoff(
                     key,
@@ -2160,19 +2224,11 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                     self.insert_region_to_cache(&mut region).await;
                     Ok(region)
                 }
-                Err(_) => {
-                    if let Some(region) = self.write_regions()
-                        .ver_id_to_region
-                        .get_mut(&ver_id)
-                    {
-                        region.set_sync_flags(NEED_RELOAD_ON_ACCESS);
-                    }
-                    Ok(old_region)
-                }
+                Err(error) => Ok(self.keep_unreloaded_region(&ver_id, old_region, Some(key), &error)),
             };
         }
         let region = self
-            .load_region_by_end_key_with_stale_retry(key.clone())
+            .load_region_by_end_key_with_stale_retry(key.clone(), miss.reason)
             .await?;
         Ok(region)
     }
@@ -2180,26 +2236,27 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     // Retrieve cache entry by RegionId. If there's no entry, query PD and update cache.
     pub async fn get_region_by_id(&self, id: RegionId) -> Result<RegionWithLeader> {
         for _ in 0..=MAX_RETRY_WAITING_CONCURRENT_REQUEST {
-            let (reload, notified) = {
+            let (miss, notified) = {
                 let regions = self.read_regions();
-                let cached = regions.id_to_ver_id.get(&id).and_then(|version| {
-                    let region = regions.ver_id_to_region.get(version).unwrap();
-                    region.check_ttl(now_epoch_secs()).then_some((version, region))
-                });
-                if let Some((version, region)) = cached {
+                let cached = regions
+                    .id_to_ver_id
+                    .get(&id)
+                    .map(|version| (version, regions.ver_id_to_region.get(version).unwrap()));
+                if let Some((version, region)) = cached.filter(|(_, region)| region.check_ttl(now_epoch_secs())) {
                     let flags =
                         region.take_sync_flags(NEED_RELOAD_ON_ACCESS | NEED_DELAYED_RELOAD_READY);
                     if flags == 0 {
                         return Ok(region.region.clone());
                     }
-                    (Some((version.clone(), region.region.clone())), None)
+                    (RegionMiss::reload(flags, version.clone(), region.region.clone()), None)
                 } else {
                     // Register under the index lock, before a loader can notify its waiters.
                     let notified = regions.on_my_way_id.get(&id).cloned().map(Notify::notified_owned);
-                    (None, notified)
+                    (cached.map_or(RegionMiss::MISSING, |(_, region)| RegionMiss::expired(region)), notified)
                 }
             };
-            if let Some((ver_id, old_region)) = reload {
+            if let Some((ver_id, old_region)) = miss.reload {
+                crate::stats::increment_load_region("ByID", miss.reason);
                 let loaded = crate::trace::detached_client_span(
                     "loadRegionByID",
                     pd_region_meta_call(
@@ -2217,21 +2274,14 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                         self.insert_region_to_cache(&mut region).await;
                         Ok(region)
                     }
-                    Err(_) => {
-                        if let Some(region) = self.write_regions()
-                            .ver_id_to_region
-                            .get_mut(&ver_id)
-                        {
-                            region.set_sync_flags(NEED_RELOAD_ON_ACCESS);
-                        }
-                        Ok(old_region)
-                    }
+                    Err(error) => Ok(self.keep_unreloaded_region(&ver_id, old_region, None, &error)),
                 };
             }
             if let Some(n) = notified {
                 n.await;
                 continue;
             } else {
+                crate::stats::increment_load_region("ByID", miss.reason);
                 return self.read_through_region_by_id(id).await;
             }
         }
@@ -2296,7 +2346,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         key: Key,
         backoffer: &mut RetryBackoffer,
     ) -> Result<RegionWithLeader> {
-        self.load_region_with_backoff(key, false, backoffer).await
+        self.load_region_with_backoff(key, false, "Missing", backoffer).await
     }
 
     async fn load_region_by_key_with_stale_retry(&self, key: Key) -> Result<RegionWithLeader> {
@@ -2304,16 +2354,20 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             self.background_cancellation.child(),
             REGION_LOOKUP_BACKOFF_MS,
         );
-        self.load_region_with_backoff(key, false, &mut backoffer)
+        self.load_region_with_backoff(key, false, "Missing", &mut backoffer)
             .await
     }
 
-    async fn load_region_by_end_key_with_stale_retry(&self, key: Key) -> Result<RegionWithLeader> {
+    async fn load_region_by_end_key_with_stale_retry(
+        &self,
+        key: Key,
+        reason: &'static str,
+    ) -> Result<RegionWithLeader> {
         let mut backoffer = RetryBackoffer::new(
             self.background_cancellation.child(),
             REGION_LOOKUP_BACKOFF_MS,
         );
-        self.load_region_with_backoff(key, true, &mut backoffer)
+        self.load_region_with_backoff(key, true, reason, &mut backoffer)
             .await
     }
 
@@ -2321,6 +2375,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         &self,
         key: Key,
         previous: bool,
+        reason: &'static str,
         backoffer: &mut RetryBackoffer,
     ) -> Result<RegionWithLeader> {
         let region = self
@@ -2335,6 +2390,10 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         }
         // findRegionByKey retries a rejected cache insertion once. Keep the
         // same budget, and force that second load to the PD leader too.
+        crate::stats::increment_load_region(
+            if previous { "ByEndKey:Retry" } else { "ByKey:Retry" },
+            RegionMiss::retry_reason(reason, &region),
+        );
         let region = self
             .query_region_with_backoff(&key, previous, true, backoffer)
             .await?;
@@ -2828,6 +2887,11 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     /// Returns the exact cached version without applying TTL or reload flags,
     /// matching `GetCachedRegionWithRLock`'s diagnostic/internal contract.
     pub async fn get_cached_region(&self, ver_id: &RegionVerId) -> Option<RegionWithLeader> {
+        self.cached_region(ver_id)
+    }
+
+    /// Source `GetCachedRegionWithRLock`.
+    pub(crate) fn cached_region(&self, ver_id: &RegionVerId) -> Option<RegionWithLeader> {
         self.read_regions()
             .ver_id_to_region
             .get(ver_id)
@@ -3196,6 +3260,17 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
 
         if let Some(ver_id) = cache.id_to_ver_id.get(&region.id()) {
             if ver_id.ver > new_ver_id.ver || ver_id.conf_ver > new_ver_id.conf_ver {
+                let ver_id = ver_id.clone();
+                drop(cache);
+                crate::stats::increment_stale_region_from_pd();
+                log::debug!(
+                    region = new_ver_id.id,
+                    "new-ver" = new_ver_id.ver,
+                    "new-conf" = new_ver_id.conf_ver,
+                    "old-ver" = ver_id.ver,
+                    "old-conf" = ver_id.conf_ver;
+                    "get stale region"
+                );
                 return false;
             }
             if ver_id != &new_ver_id {
@@ -3275,13 +3350,14 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             )
         });
         let inherited_tiflash_cursor = inherited_state.as_ref().map(|state| state.0);
-        if let Some(inherited_buckets) = inherited_state.and_then(|state| state.1) {
-            if region
-                .buckets
-                .as_ref()
-                .is_none_or(|buckets| buckets.version < inherited_buckets.version)
-            {
-                region.buckets = Some(inherited_buckets);
+        if let Some((_, inherited_buckets)) = inherited_state {
+            // Like the source, PD's answer without buckets counts as stale
+            // whether or not the cached region had any.
+            if region.buckets.as_ref().is_none_or(|buckets| {
+                inherited_buckets.as_ref().is_some_and(|inherited| buckets.version < inherited.version)
+            }) {
+                crate::stats::increment_stale_bucket_from_pd();
+                region.buckets = inherited_buckets;
             }
         }
 
@@ -3310,10 +3386,10 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         &self,
         ver_id: crate::region::RegionVerId,
         leader: metapb::Peer,
-    ) -> Result<()> {
+    ) -> Result<LeaderUpdate> {
         let mut cache = self.write_regions();
-        let Some(region) = cache.ver_id_to_region.get(&ver_id) else {
-            return Ok(());
+        let Some(region) = cache.ver_id_to_region.get_mut(&ver_id) else {
+            return Ok(LeaderUpdate::Ignored);
         };
         // `replicaSelector.updateLeader` only accepts a NotLeader hint that
         // refers to a peer in the cached region. A different peer proves this
@@ -3326,22 +3402,47 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             .iter()
             .any(|peer| peer.id == leader.id && peer.store_id == leader.store_id);
         if is_known_peer {
-            let region = cache
-                .ver_id_to_region
-                .get_mut(&ver_id)
-                .expect("cached region disappeared while write-locked");
+            // With hibernated regions an unreachable old leader is replaced
+            // only once a follower is asked: no request goes to it meanwhile.
+            let store_id = leader.store_id;
+            if self
+                .store_liveness(store_id)
+                .is_some_and(|liveness| liveness != StoreLiveness::Reachable)
+            {
+                return Ok(LeaderUpdate::Ignored);
+            }
+            let expected_epoch = region.store_epochs.get(&store_id).copied();
             region.region.leader = Some(leader);
+            drop(cache);
+            let current_epoch = self
+                .store_cache
+                .read()
+                .unwrap()
+                .get(&store_id)
+                .map(|store| store.epoch.load(Ordering::Acquire));
+            log::debug!(
+                regionID = ver_id.id,
+                leaderStoreID = store_id;
+                "switch region leader to specific leader due to kv return NotLeader"
+            );
+            let store_failed = expected_epoch
+                .zip(current_epoch)
+                .is_some_and(|(expected, current)| expected != current);
+            Ok(if store_failed { LeaderUpdate::OnFailedStore } else { LeaderUpdate::Updated })
         } else {
             // Source: invalidate region cache due to cannot find peer when
             // updating leader.
-            cache
-                .ver_id_to_region
-                .get_mut(&ver_id)
-                .expect("cached region disappeared while write-locked")
-                .invalidate(InvalidReason::StoreNotFound, true);
+            region.invalidate(InvalidReason::StoreNotFound, true);
+            Ok(LeaderUpdate::Ignored)
         }
+    }
 
-        Ok(())
+    /// client-go `Region.switchWorkLeaderToPeer`, for a peer that has just
+    /// served a leader read.
+    pub(crate) fn switch_leader(&self, ver_id: &RegionVerId, leader: metapb::Peer) {
+        if let Some(region) = self.write_regions().ver_id_to_region.get_mut(ver_id) {
+            region.region.leader = Some(leader);
+        }
     }
 
     /// Applies TiKV's direct `BucketVersionNotMatch` refresh to the cached
@@ -3384,6 +3485,13 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     ) where
         C: 'static,
     {
+        let cached_version = match self.read_regions().ver_id_to_region.get(&ver_id) {
+            Some(region) => region.region.buckets_version(),
+            None => return,
+        };
+        if (request_version != 0 && request_version < cached_version) || cached_version >= latest_version {
+            return;
+        }
         let cancellation = self.background_cancellation.child();
         if cancellation.is_cancelled() || !self.bucket_refreshes.lock().unwrap().insert(ver_id.id) {
             return;
@@ -3400,23 +3508,21 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         tasks.retain(|task| !task.is_finished());
         tasks.push(crate::go::spawn(async move {
             let _refresh_guard = refresh_guard;
-            let needs_refresh = {
-                let regions = cache.read_regions();
-                let Some(region) = regions.ver_id_to_region.get(&ver_id) else {
-                    return;
-                };
-                let cached_version = region.region.buckets_version();
-                !(request_version != 0 && request_version < cached_version)
-                    && cached_version < latest_version
-            };
-            if !needs_refresh {
-                return;
-            }
+            crate::stats::increment_load_region("ByID", "UpdateBuckets");
             tokio::select! {
                 _ = cancellation.cancelled() => {}
                 loaded = cache.load_region_by_id_from_pd(ver_id.id) => {
-                    if let Ok(region) = loaded {
-                        cache.add_region(region).await;
+                    match loaded {
+                        Ok(region) => {
+                            cache.add_region(region).await;
+                        }
+                        Err(error) => log::error!(
+                            region:% = ver_id,
+                            bucketsVer = cached_version,
+                            latestBucketsVer = latest_version,
+                            error:% = error;
+                            "failed to update buckets"
+                        ),
                     }
                 }
             }
@@ -3651,9 +3757,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             .get(&feedback.store_id)
             .map(|store| store.health_status);
         match health_status {
-            Some(health_status) => {
-                health_status.record_tikv_slow_score(i64::from(feedback.slow_score), now)
-            }
+            Some(health_status) => health_status.record_health_feedback(feedback, now),
             None => log::info!(
                 storeID = feedback.store_id;
                 "dropped health feedback info due to unknown store id"
@@ -3677,6 +3781,17 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             .unwrap()
             .get(&store_id)
             .map(|store| store.health_status.clone())
+    }
+
+    /// client-go `storeBlamesRequestGroup` for a store by id.
+    pub(crate) fn store_blames(&self, store_id: StoreId, resource_group: &str) -> bool {
+        !resource_group.is_empty()
+            && self
+                .store_cache
+                .read()
+                .unwrap()
+                .get(&store_id)
+                .is_some_and(|store| store.health_status.blames(resource_group))
     }
 
     pub(crate) fn store_liveness(&self, store_id: StoreId) -> Option<StoreLiveness> {
@@ -3765,9 +3880,32 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         ))
     }
 
+    /// client-go's selector routes by the cached region itself; a request
+    /// here holds a copy. Brings the copy's leader up to date and answers
+    /// whether the cached region is still valid (`Region.isValid`), with the
+    /// epoch it captured of the leader's store. The region's lookup already
+    /// judged its TTL by the clock; an invalidated one has none left.
+    pub(crate) fn refresh_region(&self, region: &mut RegionWithLeader) -> (bool, Option<u32>) {
+        let regions = self.read_regions();
+        let Some(cached) = regions.ver_id_to_region.get(&region.ver_id()) else {
+            return (false, None);
+        };
+        if region.leader != cached.region.leader {
+            region.leader.clone_from(&cached.region.leader);
+        }
+        let epoch = region
+            .leader
+            .as_ref()
+            .and_then(|leader| cached.store_epochs.get(&leader.store_id).copied());
+        (
+            cached.ttl() != EXPIRED_TTL && !cached.has_sync_flags(NEED_RELOAD_ON_ACCESS),
+            epoch,
+        )
+    }
+
     /// [`Self::leader_store_state`] from the store cache alone: `None` when
     /// the store is not resolved there (the caller loads it).
-    pub(crate) fn cached_leader_store_state(
+    fn cached_leader_store_state(
         &self,
         ver_id: &RegionVerId,
         store_id: StoreId,
@@ -3777,6 +3915,16 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             .ver_id_to_region
             .get(ver_id)
             .and_then(|region| region.store_epochs.get(&store_id).copied());
+        self.cached_store_state(store_id, expected)
+    }
+
+    /// Whether `store_id` is reachable, and whether its failure epoch moved
+    /// past `expected`; `None` when the store is not resolved in the cache.
+    pub(crate) fn cached_store_state(
+        &self,
+        store_id: StoreId,
+        expected: Option<u32>,
+    ) -> Option<Result<(Option<StoreLiveness>, bool)>> {
         self.store_cache.read().unwrap().get(&store_id).and_then(|store| {
             match store.resolve_state() {
                 StoreResolveState::Resolved | StoreResolveState::NeedCheck => Some(Ok((
@@ -3985,6 +4133,17 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_store_epoch(&self, store_id: StoreId) {
+        self.store_cache.read().unwrap()[&store_id].epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_leader_store(&self, ver_id: &RegionVerId) -> Option<StoreId> {
+        let regions = self.read_regions();
+        regions.ver_id_to_region.get(ver_id)?.region.get_store_id().ok()
+    }
+
     /// Records the source `ServerIsBusy.estimated_wait_ms` signal for the
     /// resolved store. Unknown stores intentionally remain untouched.
     pub(crate) fn record_server_load(&self, store_id: StoreId, estimated_wait_ms: u32) {
@@ -4001,7 +4160,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         self.estimated_store_wait_at(store_id, Instant::now())
     }
 
-    fn estimated_store_wait_at(&self, store_id: StoreId, now: Instant) -> Option<Duration> {
+    pub(crate) fn estimated_store_wait_at(&self, store_id: StoreId, now: Instant) -> Option<Duration> {
         self.store_cache
             .read()
             .unwrap()
@@ -4491,7 +4650,8 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         failed_store_id: StoreId,
         previous_peer_count: usize,
         schedule_reload: bool,
-        has_error: bool,
+        error: Option<&str>,
+        skip_switch_peer_log: bool,
     ) -> bool {
         let (cursor, peers) = {
             let regions = self.read_regions();
@@ -4499,6 +4659,16 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 return false;
             };
             if cached.region.region.peers.len() != previous_peer_count {
+                let new_peers = cached.region.region.peers.len();
+                drop(regions);
+                log::info!(
+                    region = ver_id.to_string().as_str(),
+                    needReload = schedule_reload,
+                    oldPeers = previous_peer_count,
+                    newPeers = new_peers,
+                    error = error.unwrap_or_default();
+                    "retry and refresh current region after send request fail and up/down stores length changed"
+                );
                 return false;
             }
             (cached.tiflash_cursor.clone(), cached.region.clone())
@@ -4521,9 +4691,10 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             .iter()
             .position(|store_id| *store_id == failed_store_id)
         else {
+            log::warn!("can not get access index for region {ver_id}");
             return false;
         };
-        if has_error {
+        if error.is_some() {
             self.invalidate_store_epoch_for_region(ver_id, failed_store_id)
                 .await;
         }
@@ -4531,6 +4702,14 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             (failed_index + 1) % tiflash_store_ids.len(),
             Ordering::Relaxed,
         );
+        if !skip_switch_peer_log {
+            log::info!(
+                region = ver_id.to_string().as_str(),
+                needReload = schedule_reload,
+                error = error.unwrap_or_default();
+                "switch region tiflash peer to next due to send request fail"
+            );
+        }
         if schedule_reload {
             self.mark_region_reload_on_access(ver_id).await;
         }
@@ -4794,7 +4973,7 @@ fn is_grpc_unavailable(error: &Error) -> bool {
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
     use std::collections::BTreeMap;
     use std::collections::HashMap;
     use std::collections::HashSet;
@@ -4881,7 +5060,7 @@ mod test {
     }
 
     #[derive(Default)]
-    struct MockRetryClient {
+    pub(crate) struct MockRetryClient {
         pub regions: Mutex<HashMap<RegionId, RegionWithLeader>>,
         pub stores: Mutex<Vec<metapb::Store>>,
         pub get_region_count: AtomicU64,
@@ -5170,7 +5349,7 @@ mod test {
             let cache = RegionCache::new(client.clone());
             let mut backoffer = RetryBackoffer::new(Cancellation::background(), 1000);
             let result = cache
-                .load_region_with_backoff(b"b".to_vec().into(), previous, &mut backoffer)
+                .load_region_with_backoff(b"b".to_vec().into(), previous, "Missing", &mut backoffer)
                 .await
                 .unwrap();
             assert_eq!(result.id(), 42);
@@ -5611,9 +5790,9 @@ mod test {
         let leader = crate::ReplicaReadConfig::default();
         // The first route resolves the store and dials it; the fast path
         // needs both cached.
-        let slow = client.route_replica(region.clone(), &leader, &state, false).await?;
+        let slow = client.route_replica(region.clone(), &leader, &state, crate::locate::RouteRequest { is_read: false, resource_group: "", ..Default::default() }).await?;
         let fast = client
-            .cached_leader_route(region.clone(), &leader, &state, false)
+            .cached_leader_route(region.clone(), &leader, &state, crate::locate::RouteRequest { is_read: false, resource_group: "", ..Default::default() })
             .unwrap_or_else(|_| panic!("a cached leader route is taken"));
         assert_eq!(fast.target, slow.target);
         assert_eq!(fast.target_peer, slow.target_peer);
@@ -5638,18 +5817,18 @@ mod test {
         // Inputs route_replica sends elsewhere: a stale read, a follower or
         // mixed read, a busy-threshold read.
         let stale = crate::ReplicaReadConfig { stale_read: true, ..Default::default() };
-        assert!(client.cached_leader_route(region.clone(), &stale, &state, true).is_err());
+        assert!(client.cached_leader_route(region.clone(), &stale, &state, crate::locate::RouteRequest { is_read: true, resource_group: "", ..Default::default() }).is_err());
         let follower = crate::ReplicaReadConfig {
             read_type: crate::ReplicaReadType::Follower,
             ..Default::default()
         };
-        assert!(client.cached_leader_route(region.clone(), &follower, &state, true).is_err());
+        assert!(client.cached_leader_route(region.clone(), &follower, &state, crate::locate::RouteRequest { is_read: true, resource_group: "", ..Default::default() }).is_err());
         // A busy-threshold read on a leader that is not busy falls through
         // route_replica's busy branch to the leader: the same route.
         let busy = crate::ReplicaReadConfig { busy_threshold_ms: 50, ..Default::default() };
-        let slow = client.route_replica(region.clone(), &busy, &state, true).await?;
+        let slow = client.route_replica(region.clone(), &busy, &state, crate::locate::RouteRequest { is_read: true, resource_group: "", ..Default::default() }).await?;
         let fast = client
-            .cached_leader_route(region.clone(), &busy, &state, true)
+            .cached_leader_route(region.clone(), &busy, &state, crate::locate::RouteRequest { is_read: true, resource_group: "", ..Default::default() })
             .unwrap_or_else(|_| panic!("a leader that is not busy is routed directly"));
         assert_eq!(fast.target_peer, slow.target_peer);
         assert_eq!(fast.busy_threshold_ms, slow.busy_threshold_ms);
@@ -5658,7 +5837,7 @@ mod test {
         let leader_store = region.leader.as_ref().unwrap().store_id;
         client.record_server_load(leader_store, 1_000);
         assert_eq!(
-            client.cached_leader_route(region.clone(), &busy, &state, true).is_err(),
+            client.cached_leader_route(region.clone(), &busy, &state, crate::locate::RouteRequest { is_read: true, resource_group: "", ..Default::default() }).is_err(),
             !cfg!(feature = "nextgen"),
             "a busy leader takes the busy branch (NextGen disables it)"
         );
@@ -6572,6 +6751,153 @@ mod test {
         let cached = &regions.ver_id_to_region[&cached.ver_id()];
         assert_eq!(cached.ttl(), now);
         assert!(cached.has_sync_flags(NEED_EXPIRE_AFTER_TTL));
+    }
+
+    /// client-go `observeLoadRegion`: each load says what asked for it and
+    /// what was wrong with the cached region.
+    #[tokio::test]
+    async fn a_region_load_records_its_reason() {
+        let client = Arc::new(MockRetryClient::default());
+        let old = region(1, vec![], vec![]);
+        client.regions.lock().await.insert(1, old.clone());
+        let load = |kind: &str, reason: &str| crate::stats::metric_now("TiKVLoadRegionCounter", &[kind, reason]).0;
+        let key: Key = vec![1].into();
+        type Prepare = fn(&super::CachedRegion);
+        let expire: Prepare = |region| region.ttl.store(0, std::sync::atomic::Ordering::Relaxed);
+        let freeze: Prepare = |region| {
+            region.ttl.store(0, std::sync::atomic::Ordering::Relaxed);
+            region.set_sync_flags(NEED_EXPIRE_AFTER_TTL);
+        };
+        let reload: Prepare = |region| region.set_sync_flags(NEED_RELOAD_ON_ACCESS);
+        let delayed: Prepare = |region| region.set_sync_flags(NEED_DELAYED_RELOAD_READY);
+        let reasons = [
+            ("Missing", None),
+            ("Expired:Normal", Some(expire)),
+            ("Expired:Frozen", Some(freeze)),
+            ("Reload:OnAccess", Some(reload)),
+            ("Reload:Delayed", Some(delayed)),
+        ];
+        for kind in ["ByKey", "ByEndKey", "ByID"] {
+            for (reason, prepare) in reasons {
+                let cache = RegionCache::new(client.clone());
+                if let Some(prepare) = prepare {
+                    assert!(cache.add_region(old.clone()).await);
+                    prepare(&cache.read_regions().ver_id_to_region[&old.ver_id()]);
+                }
+                let before = load(kind, reason);
+                for _ in 0..2 {
+                    let found = match kind {
+                        "ByKey" => cache.get_region_by_key(&key).await,
+                        "ByEndKey" => cache.get_region_by_end_key(&key).await,
+                        _ => cache.get_region_by_id(1).await,
+                    };
+                    assert_eq!(found.unwrap().id(), 1);
+                }
+                assert_eq!(load(kind, reason) - before, 1.0, "{kind} {reason}: one load, then the cache");
+            }
+        }
+
+        // An entry invalidated by a request names that request's reason.
+        let cache = RegionCache::new(client.clone());
+        assert!(cache.add_region(old.clone()).await);
+        let before = load("ByKey", "Expired:Invalid:EpochNotMatch");
+        cache
+            .invalidate_cached_region_with_reason(old.ver_id(), super::InvalidReason::EpochNotMatch)
+            .await;
+        cache.get_region_by_key(&key).await.unwrap();
+        assert_eq!(load("ByKey", "Expired:Invalid:EpochNotMatch") - before, 1.0);
+
+        // PD answered an older region than the cached one: loaded again.
+        let setup = |id, start: &[u8], end: &[u8], version| {
+            let mut region = region_with_leader(id, start, end);
+            region.region.region_epoch.as_mut().unwrap().version = version;
+            region
+        };
+        let client = Arc::new(MockRetryClient::default());
+        let cache = RegionCache::new(client.clone());
+        assert!(cache.add_region(setup(10, b"b", b"d", 2)).await);
+        client
+            .get_region_responses
+            .lock()
+            .await
+            .extend([Ok(setup(11, b"", b"c", 1)), Ok(setup(12, b"", b"b", 3))]);
+        let before = load("ByKey:Retry", "Unknown");
+        cache.get_region_by_key(&b"a".to_vec().into()).await.unwrap();
+        assert_eq!(load("ByKey:Retry", "Unknown") - before, 1.0);
+    }
+
+    /// client-go `insertRegionToCache`: buckets PD gave that are older than
+    /// the cached ones, or none at all, are counted as stale.
+    #[tokio::test]
+    async fn stale_buckets_from_pd_are_counted() {
+        let cache = RegionCache::new(Arc::new(MockRetryClient::default()));
+        let stale = || crate::stats::metric_now("TiKVStaleBucketFromPDCounter", &[]).0;
+        let with_buckets = |version: Option<u64>| {
+            let mut region = region(1, vec![], vec![10]);
+            region.buckets = version.map(|version| metapb::Buckets {
+                region_id: 1,
+                version,
+                keys: vec![vec![], vec![10]],
+                ..Default::default()
+            });
+            region
+        };
+        let before = stale();
+        for (version, counted) in [(Some(2), 0.0), (Some(2), 0.0), (Some(1), 1.0), (None, 2.0), (Some(3), 2.0)] {
+            assert!(cache.add_region(with_buckets(version)).await);
+            assert_eq!(stale() - before, counted, "{version:?}");
+        }
+    }
+
+    /// client-go keeps answering with a region it could not reload, and says
+    /// so in the log.
+    #[tokio::test]
+    async fn a_region_that_could_not_be_reloaded_is_kept_and_logged() {
+        crate::logutil::test_capture::install();
+        let key: Key = b"reload-95001".to_vec().into();
+        for kind in ["ByKey", "ByEndKey", "ByID"] {
+            let client = Arc::new(MockRetryClient::default());
+            let cache = RegionCache::new(client.clone());
+            let old = region(95_001, vec![], vec![]);
+            assert!(cache.add_region(old.clone()).await);
+            cache.mark_region_reload_on_access(&old.ver_id()).await;
+            let refused = || Err(Error::StringError("PD is away".to_owned()));
+            client.get_region_responses.lock().await.push_back(refused());
+            // Ends the retries of the lookups that have a budget.
+            cache.background_cancellation.cancel();
+            let found = match kind {
+                "ByKey" => cache.get_region_by_key(&key).await,
+                "ByEndKey" => cache.get_region_by_end_key(&key).await,
+                _ => cache.get_region_by_id(95_001).await,
+            };
+            assert_eq!(found.unwrap().id(), 95_001, "{kind}");
+            assert!(cache.read_regions().ver_id_to_region[&old.ver_id()].has_sync_flags(NEED_RELOAD_ON_ACCESS));
+        }
+        let logged = |what: &str| {
+            crate::logutil::test_capture::lines()
+                .iter()
+                .filter(|line| line.starts_with("ERROR load region failure") && line.contains(what))
+                .count()
+        };
+        assert_eq!(logged(&crate::redact::key(b"reload-95001").to_string()), 2);
+        assert_eq!(logged("regionID=95001"), 1);
+    }
+
+    /// client-go `insertRegionToCache` counts a region PD gave that is older
+    /// than the cached one.
+    #[tokio::test]
+    async fn a_stale_region_from_pd_is_counted() {
+        let cache = RegionCache::new(Arc::new(MockRetryClient::default()));
+        let mut latest = region(1, vec![], vec![]);
+        latest.region.region_epoch.as_mut().unwrap().version = 2;
+        assert!(cache.add_region(latest.clone()).await);
+        let stale = || crate::stats::metric_now("TiKVStaleRegionFromPDCounter", &[]).0;
+        let before = stale();
+        assert!(cache.add_region(latest.clone()).await);
+        assert_eq!(stale() - before, 0.0);
+        latest.region.region_epoch.as_mut().unwrap().version = 1;
+        assert!(!cache.add_region(latest).await);
+        assert_eq!(stale() - before, 1.0);
     }
 
     /// A route's target as the cache reads it: the store's address, id,
@@ -8169,7 +8495,7 @@ mod test {
 
         assert!(
             cache
-                .on_send_fail_for_tiflash(&region.ver_id(), 2, 3, false, false)
+                .on_send_fail_for_tiflash(&region.ver_id(), 2, 3, false, None, true)
                 .await
         );
         assert_eq!(
@@ -8235,7 +8561,7 @@ mod test {
         );
         assert!(
             cache
-                .on_send_fail_for_tiflash(&region.ver_id(), 2, 3, true, false)
+                .on_send_fail_for_tiflash(&region.ver_id(), 2, 3, true, None, true)
                 .await
         );
         assert_eq!(

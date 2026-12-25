@@ -24,7 +24,7 @@ use tidb_lexer::kw;
 #[path = "analyze/incremental.rs"]
 mod incremental;
 
-use crate::{is_ident_like_name, PResult, Parser};
+use crate::{PResult, Parser};
 
 impl<'sql> Parser<'sql> {
     /// Parses Go's complete `AnalyzeTableStmt` grammar.
@@ -38,73 +38,71 @@ impl<'sql> Parser<'sql> {
         };
         self.expect_kw(kw::TABLE)?;
 
-        self.parse_analyze_table_body(no_write_to_binlog)
+        self.parse_analyze_table_body(no_write_to_binlog, false)
     }
 
     pub(crate) fn parse_analyze_table_body(
         &mut self,
         no_write_to_binlog: bool,
+        incremental: bool,
     ) -> PResult<AnalyzeTableStmt> {
         let mut tables = vec![self.parse_table_name()?];
-        while self.is_op(",") {
+        while !incremental && self.is_op(",") {
             self.advance();
             tables.push(self.parse_table_name()?);
         }
-
+        // Only one table alone may name partitions, indexes or columns.
+        let single = tables.len() == 1;
         let mut partitions = Vec::new();
-        if self.is_kw(kw::PARTITION) {
+        if single && self.is_kw(kw::PARTITION) {
             self.advance();
-            partitions = self.parse_ident_like_name_list()?;
+            partitions = self.parse_identifier_list()?;
         }
+        let histogram = single && partitions.is_empty();
 
-        let target =
-            if (self.is_kw(kw::UPDATE) || self.is_kw(kw::DROP)) && self.is_kw_at(1, kw::HISTOGRAM) {
-                let operation = if self.is_kw(kw::UPDATE) {
-                    HistogramOperation::Update
-                } else {
-                    HistogramOperation::Drop
-                };
-                self.advance();
-                self.advance();
-                self.expect_kw(kw::ON)?;
-                let columns = self.parse_analyze_simple_column_names()?;
-                AnalyzeTarget::Histogram { operation, columns }
-            } else if self.is_kw(kw::INDEX) {
-                self.advance();
-                let mut indexes = Vec::new();
-                if self.is_kw(kw::PRIMARY) {
-                    indexes.push(self.bump().text.into_owned());
-                } else if is_ident_like_name(self.peek()) {
-                    indexes.push(self.parse_ident_like_name()?);
-                }
-                while self.is_op(",") {
-                    self.advance();
-                    if self.is_kw(kw::PRIMARY) {
-                        indexes.push(self.bump().text.into_owned());
-                    } else if is_ident_like_name(self.peek()) {
-                        indexes.push(self.parse_ident_like_name()?);
-                    } else {
-                        return Err(self.err_here("expected index name after ','"));
-                    }
-                }
-                AnalyzeTarget::Index(indexes)
-            } else if self.is_kw(kw::ALL) {
-                self.advance();
-                self.expect_kw(kw::COLUMNS)?;
-                AnalyzeTarget::AllColumns
-            } else if self.is_kw(kw::PREDICATE) {
-                self.advance();
-                self.expect_kw(kw::COLUMNS)?;
-                AnalyzeTarget::PredicateColumns
-            } else if self.is_kw(kw::COLUMNS) {
-                self.advance();
-                let columns = self.parse_analyze_simple_column_names()?;
-                AnalyzeTarget::Columns(columns)
+        let target = if single && self.is_kw(kw::INDEX) {
+            self.advance();
+            AnalyzeTarget::Index(self.parse_index_name_list()?)
+        } else if incremental {
+            return Err(self.err_here("expected INDEX"));
+        } else if histogram && (self.is_kw(kw::UPDATE) || self.is_kw(kw::DROP)) {
+            let operation = if self.is_kw(kw::UPDATE) {
+                HistogramOperation::Update
             } else {
-                AnalyzeTarget::Default
+                HistogramOperation::Drop
             };
+            self.advance();
+            self.expect_kw(kw::HISTOGRAM)?;
+            self.expect_kw(kw::ON)?;
+            let columns = self.parse_identifier_list()?;
+            AnalyzeTarget::Histogram { operation, columns }
+        } else if self.is_kw(kw::ALL) {
+            self.advance();
+            self.expect_kw(kw::COLUMNS)?;
+            AnalyzeTarget::AllColumns
+        } else if self.is_kw(kw::PREDICATE) {
+            self.advance();
+            self.expect_kw(kw::COLUMNS)?;
+            AnalyzeTarget::PredicateColumns
+        } else if single && self.is_kw(kw::COLUMNS) {
+            self.advance();
+            AnalyzeTarget::Columns(self.parse_identifier_list()?)
+        } else {
+            AnalyzeTarget::Default
+        };
 
-        let options = self.parse_analyze_options()?;
+        let drops_histogram = matches!(
+            target,
+            AnalyzeTarget::Histogram {
+                operation: HistogramOperation::Drop,
+                ..
+            }
+        );
+        let options = if drops_histogram {
+            Vec::new()
+        } else {
+            self.parse_analyze_options()?
+        };
         Ok(AnalyzeTableStmt {
             tables,
             partitions,
@@ -114,81 +112,64 @@ impl<'sql> Parser<'sql> {
         })
     }
 
+    /// Go `AnalyzeOptionListOpt`: options with commas between them or none.
     pub(crate) fn parse_analyze_options(&mut self) -> PResult<Vec<AnalyzeOption>> {
         let mut options = Vec::new();
-        if self.is_kw(kw::WITH) {
-            self.advance();
-            loop {
-                let token = self.peek().clone();
-                if !matches!(
-                    token.kind,
-                    TokenKind::IntLit | TokenKind::DecLit | TokenKind::FloatLit
-                ) {
-                    return Err(self.err_here("expected ANALYZE option number"));
-                }
+        if !self.is_kw(kw::WITH) {
+            return Ok(options);
+        }
+        self.advance();
+        loop {
+            options.push(self.parse_analyze_option()?);
+            if self.is_op(",") {
                 self.advance();
-                let kind = if self.is_kw(kw::TOPN) {
-                    self.advance();
-                    AnalyzeOptionKind::TopN
-                } else if self.is_kw(kw::BUCKETS) {
-                    self.advance();
-                    AnalyzeOptionKind::Buckets
-                } else if self.is_kw(kw::CMSKETCH) {
-                    self.advance();
-                    if self.is_kw(kw::WIDTH) {
-                        self.advance();
-                        AnalyzeOptionKind::CmSketchWidth
-                    } else if self.is_kw(kw::DEPTH) {
-                        self.advance();
-                        AnalyzeOptionKind::CmSketchDepth
-                    } else {
-                        return Err(self.err_here("expected WIDTH or DEPTH after CMSKETCH"));
-                    }
-                } else if self.is_kw(kw::SAMPLES) {
-                    self.advance();
-                    AnalyzeOptionKind::Samples
-                } else if self.is_kw(kw::SAMPLERATE) {
-                    self.advance();
-                    AnalyzeOptionKind::SampleRate
-                } else if self.is_kw(kw::NDVRATE) {
-                    self.advance();
-                    AnalyzeOptionKind::NdvRate
-                } else {
-                    return Err(self.err_here("expected ANALYZE option name after number"));
-                };
-                options.push(AnalyzeOption {
-                    value: token.text.into_owned(),
-                    kind,
-                });
-                if self.is_op(",") {
-                    self.advance();
-                } else if matches!(
-                    self.peek().kind,
-                    TokenKind::IntLit | TokenKind::DecLit | TokenKind::FloatLit
-                ) {
-                    continue;
-                } else {
-                    break;
-                }
+            } else if !self.starts_analyze_option() {
+                return Ok(options);
             }
         }
-
-        Ok(options)
     }
 
-    fn parse_analyze_simple_column_names(&mut self) -> PResult<Vec<String>> {
-        let mut columns = Vec::new();
-        loop {
-            let token = self.bump();
-            if self.is_op(".") {
-                return Err(self.err_here("ANALYZE column names must be unqualified"));
-            }
-            columns.push(self.table_name_token_text(token));
-            if !self.is_op(",") {
-                break;
-            }
-            self.advance();
+    fn starts_analyze_option(&self) -> bool {
+        self.is_kw(kw::DEFAULT)
+            || matches!(
+                self.peek().kind,
+                TokenKind::IntLit | TokenKind::DecLit | TokenKind::FloatLit
+            )
+    }
+
+    fn parse_analyze_option(&mut self) -> PResult<AnalyzeOption> {
+        if !self.starts_analyze_option() {
+            return Err(self.err_here("expected an ANALYZE option"));
         }
-        Ok(columns)
+        // Only the rates take a number that is no integer, and only the
+        // sketch sizes have no default.
+        let integer = self.peek().kind == TokenKind::IntLit;
+        // DEFAULT resets the saved value.
+        let value = if self.is_kw(kw::DEFAULT) {
+            self.advance();
+            None
+        } else {
+            Some(self.parse_num_text()?)
+        };
+        let kind = match self.peek().keyword {
+            kw::BUCKETS if value.is_none() || integer => AnalyzeOptionKind::Buckets,
+            kw::TOPN if value.is_none() || integer => AnalyzeOptionKind::TopN,
+            kw::SAMPLES if value.is_none() || integer => AnalyzeOptionKind::Samples,
+            kw::SAMPLERATE => AnalyzeOptionKind::SampleRate,
+            kw::NDVRATE => AnalyzeOptionKind::NdvRate,
+            kw::CMSKETCH if integer => {
+                self.advance();
+                if self.is_kw(kw::DEPTH) {
+                    AnalyzeOptionKind::CmSketchDepth
+                } else if self.is_kw(kw::WIDTH) {
+                    AnalyzeOptionKind::CmSketchWidth
+                } else {
+                    return Err(self.err_here("expected WIDTH or DEPTH after CMSKETCH"));
+                }
+            }
+            _ => return Err(self.err_here("expected an ANALYZE option name")),
+        };
+        self.advance();
+        Ok(AnalyzeOption { value, kind })
     }
 }

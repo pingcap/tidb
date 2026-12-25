@@ -171,6 +171,58 @@ fn ddl_index_option() {
     );
 }
 
+/// `pkg/parser/ast/ddl_test.go::TestDDLIndexOptionFullTextParserSpec`.
+#[test]
+fn ddl_index_option_full_text_parser_spec() {
+    run_node_restore_test(
+        "CREATE INDEX idx ON t (a) %s",
+        &[
+            case(
+                "with parser ngram (min_gram = 2, max_gram = 3)",
+                "WITH PARSER NGRAM(MIN_GRAM = 2, MAX_GRAM = 3)",
+            ),
+            case(
+                "with parser ngram (min_gram = 3, max_gram = 3, granularity = 'char')",
+                "WITH PARSER NGRAM(MIN_GRAM = 3, MAX_GRAM = 3, GRANULARITY = 'char')",
+            ),
+            case(
+                "with parser ngram (min_gram = 3, max_gram = 3, lower_case = false)",
+                "WITH PARSER NGRAM(MIN_GRAM = 3, MAX_GRAM = 3, LOWER_CASE = FALSE)",
+            ),
+        ],
+        index_options_fragment,
+    );
+}
+
+/// `pkg/parser/ast/ddl_test.go::TestIndexOptionLegacyFullTextParserWireCompatibility`.
+#[test]
+fn index_option_legacy_full_text_parser_wire_compatibility() {
+    use tidb_ast::index_full_text::full_text_parser_type::{MULTILINGUAL_V1, NGRAM_V1, STANDARD_V1};
+    let filled = |parser_type| {
+        let mut option = tidb_ast::IndexOption {
+            full_text_parser: Some(Box::new(tidb_ast::FullTextParserSpec::of_type(parser_type))),
+            ..Default::default()
+        };
+        option.fill_legacy_full_text_parser_name();
+        option
+    };
+    let new_option = filled(MULTILINGUAL_V1);
+    let encoded = serde_json::to_value(&new_option).unwrap();
+    // What an older server reads, and writes back.
+    let name = encoded["ParserName"].clone();
+    assert_eq!(name, serde_json::json!({"O": "MULTILINGUAL", "L": "multilingual"}));
+    let decoded: tidb_ast::IndexOption = serde_json::from_value(serde_json::json!({
+        "KeyBlockSize": 0, "Tp": 0, "Comment": "", "ParserName": name, "Visibility": 0, "PrimaryKeyTp": 0,
+        "Global": false, "SecondaryEngineAttr": "", "AddColumnarReplicaOnDemand": 0,
+    }))
+    .unwrap();
+    assert!(decoded.full_text_parser.is_none());
+    assert_eq!(decoded.normalized_full_text_parser().as_deref(), new_option.full_text_parser.as_deref());
+
+    assert_eq!(filled(NGRAM_V1).parser_name.original(), "");
+    assert_eq!(filled(STANDARD_V1).parser_name.original(), "STANDARD");
+}
+
 /// `pkg/parser/ast/ddl_test.go::TestTableToTableRestore`.
 #[test]
 fn table_to_table_restore() {
@@ -276,10 +328,6 @@ fn ddl_constraint_restore() {
         case(
             "fulltext INDEX full_id (parent_id)",
             "FULLTEXT `full_id`(`parent_id`)",
-        ),
-        case(
-            "fulltext INDEX full_id ((parent_id+1))",
-            "FULLTEXT `full_id`((`parent_id`+1))",
         ),
         case("PRIMARY KEY (id)", "PRIMARY KEY(`id`)"),
         case(

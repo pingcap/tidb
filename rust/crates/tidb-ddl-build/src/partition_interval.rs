@@ -295,18 +295,12 @@ pub fn generate_partition_definitions_from_interval(
     let unit = time_unit(interval.unit.as_deref())?;
     match column {
         Some(column) => {
-            tidb_table::partition_fold::fold_range_column_value(first, column, ctx)?;
-            tidb_table::partition_fold::fold_range_column_value(last, column, ctx)?;
+            tidb_table::partition_fold::check_and_convert_column_value(first, column, ctx)?;
+            tidb_table::partition_fold::check_and_convert_column_value(last, column, ctx)?;
         }
         None => {
-            // Go's generation takes a NULL end as it comes (its own 8200s
-            // report it); only a value the expansion would accept is folded
-            // as an ordinary RANGE bound here.
             for (bound, name) in [(first, "FIRST PARTITION"), (last, "LAST PARTITION")] {
-                if matches!(eval(bound, ctx), Ok(Datum::Null)) {
-                    continue;
-                }
-                super::table_partition_range::fold_range_bound(bound, name, unsigned, ctx)?;
+                tidb_table::partition_fold::partition_value_int(bound, name, unsigned, ctx)?;
             }
         }
     }

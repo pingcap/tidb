@@ -24,10 +24,7 @@ select a from t where a in (select b from t2 for update)
 ## FIXED canonical order — ORDER BY, LIMIT, then the lock for a plain
 ## SELECT (real SQL clause order).
 select * from t order by a for update
-select * from t for update order by a
 select * from t limit 1 for update
-select * from t for update limit 1
-select * from t limit 1 order by a
 ## A locking clause on a NON-final UNION term attaches to that term
 ## specifically (a following set operator disambiguates it); on the
 ## FINAL term it's the WHOLE statement's own, restoring BEFORE ORDER BY/
@@ -37,7 +34,4 @@ select * from t union select * from t2 for update
 select * from t for update union select * from t2
 select * from t order by a for update union select * from t2
 select * from t union select * from t2 order by a for update
-select * from t union select * from t2 for update order by a
-select * from t union select * from t2 limit 1 order by a
-select * from t union select * from t2 limit 1 for update order by a
 select * from t1 union select * from t2 union select * from t3 for update

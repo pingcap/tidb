@@ -739,7 +739,7 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
             MysqlTlsManager::new(config).map_err(|error| SqlNodeError::Tls(error.to_string()))?;
         // Go's listener blocks in `Accept`; shutdown and a panicked serving
         // thread wake it (`AcceptWaker`).
-        let bound = TcpListener::bind((config.host, config.port));
+        let bound = crate::net_listen::listen_tcp(&config.host, config.port, config.global_config.enable_tcp4_only);
         // Go `standbyController.PrepareForActivation(svr)`: the activation
         // API answers once the listener is bound (or with its failure).
         if let Some(controller) = crate::standby_node::standby_controller() {
@@ -760,7 +760,7 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
                 )],
             );
         }
-        crate::log_mysql_listening(&config.host.to_string(), config.port);
+        crate::log_mysql_listening(&config.host, config.port);
         let socket = (!config.socket.is_empty())
             .then(|| SocketListener::bind(&config.socket))
             .transpose()?;
@@ -1162,7 +1162,7 @@ impl Acceptors {
         let tcp = listener.try_clone().map_err(SqlNodeError::Listener)?;
         threads.push(Self::spawn(&stop, &sender, move || {
             tcp.accept()
-                .map(|(stream, address)| (ClientSocket::from(stream), PeerAddress::Tcp(address)))
+                .map(|(stream, address)| (ClientSocket::from(stream), PeerAddress::Tcp(crate::net_listen::canonical_peer(address))))
         })?);
         #[cfg(unix)]
         if let Some(socket) = socket {
@@ -1521,21 +1521,15 @@ impl std::error::Error for SqlNodeError {
     }
 }
 
-/// readies one accepted MySQL socket for serving, exactly as the production
-/// accept loop does.
-///
-/// TCP_NODELAY comes first because Go puts it on every accepted connection:
-/// `net.setDefaultListenerSockopts` runs `setNoDelayConn` on each fd out of
-/// `Accept`, so a Go TiDB never lets Nagle hold a response segment back. A
-/// server that skips it pays ~40ms per statement whenever a response leaves in
-/// more than one small write and the client's delayed ACK loses that race --
-/// which is precisely what an OLTP pooler's request/response pattern produces
-/// through any proxy or tunnel hop between the peers.
+/// Go `Server.newConn`'s socket options for one accepted connection.
 ///
 /// No deadline is set: Go's `PacketIO` reads the handshake with none and
 /// writes with none; the command loop reads under `@@wait_timeout`.
 pub(crate) fn prepare_accepted_stream(stream: &ClientSocket) -> Result<(), SqlNodeError> {
-    stream.set_nodelay(true).map_err(SqlNodeError::Listener)?;
+    if let Some(tcp) = stream.tcp() {
+        let config = tidb_config::config_tree::config::get_global_config();
+        crate::net_listen::configure_accepted(tcp, config.performance.tcp_keep_alive, config.performance.tcp_no_delay);
+    }
     stream
         .set_nonblocking(false)
         .map_err(SqlNodeError::Listener)
@@ -1675,7 +1669,7 @@ mod tests {
             socket: String::new(),
             isolation_read_engines: Vec::new(),
             store_kind: crate::node_config::StoreKind::TiKv,
-            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            host: "127.0.0.1".to_owned(),
             port: 0,
             affinity_cpus: Vec::new(),
             pd_endpoints: vec!["127.0.0.1:2379".to_owned()],
@@ -1698,6 +1692,8 @@ mod tests {
             run_ddl: true,
             stats_lease: crate::node_config::StatsLease::Positive(Duration::from_secs(3)),
             plan_replayer_gc_lease: Duration::from_secs(600),
+            bind_info_lease: Duration::from_secs(3),
+            commit_timeout: Duration::from_secs(41),
             cluster_security: tidb_pd_client::ClusterSecurity::plaintext(),
             spill_storage: tidb_spill_storage::SpillStorageSpec {
                 path: std::env::temp_dir().join("tidb-sql-node-unit-spill"),

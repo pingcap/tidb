@@ -388,7 +388,6 @@ fn ignore_space_mode_promotes_the_complete_builtin_function_set() {
             format!("select {name}({args})"),
             format!("select {name} ({args})"),
         ] {
-            parse(&sql).unwrap_or_else(|error| panic!("default mode {sql}: {error:?}"));
             parse_with_sql_mode(&sql, mode).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
         }
         for sql in [

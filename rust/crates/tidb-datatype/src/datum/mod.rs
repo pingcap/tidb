@@ -893,9 +893,9 @@ impl Datum {
             Self::Null => "<nil>".to_owned(),
             Self::Int(value) => value.to_string(),
             Self::UInt(value) => value.to_string(),
-            Self::Real(value) => tidb_goruntime::go_strconv::format_float(*value, b'g', -1, 64),
+            Self::Real(value) => tidb_go_strconv::format_float(*value, b'g', -1, 64),
             Self::Float32(value) => {
-                tidb_goruntime::go_strconv::format_float(f64::from(*value), b'g', -1, 32)
+                tidb_go_strconv::format_float(f64::from(*value), b'g', -1, 32)
             }
             Self::String(value) => unquoted(value.bytes()),
             Self::Bytes(value) | Self::Raw(value) => unquoted(value),
@@ -978,8 +978,7 @@ pub(super) fn decimal_from_bytes(bytes: &[u8]) -> Result<Converted<Decimal>, Dat
     // non-numeric byte; it does not require the source `string` to be UTF-8.
     // Decimal comparison/conversion therefore keeps the best-effort zero (or
     // numeric prefix) and its truncation event for arbitrary octets.
-    let text = String::from_utf8_lossy(bytes);
-    Ok(crate::convert::decimal_from_text(&text))
+    Ok(crate::convert::decimal_from_text(bytes))
 }
 
 /// Deep-copies a datum row.
@@ -1372,7 +1371,7 @@ mod tests {
     #[test]
     fn test_datums_to_string() {
         let zero_time = Datum::new_time(
-            parse_datetime("0000-00-00 00:00:00", &chrono_tz::UTC, true, false)
+            parse_datetime("0000-00-00 00:00:00", &tidb_go_zoneinfo::Location::UTC, true, false)
                 .unwrap()
                 .time,
         );

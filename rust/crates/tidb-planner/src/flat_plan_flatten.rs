@@ -29,7 +29,7 @@ use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_operator_physicalop::physical_table_reader::ReadReqType;
 use tidb_planner_core_operator_physicalop::{FkTriggerNode, PhysicalPlan};
 
-use crate::optimize::ScalarSubqueryEvalCtx;
+use crate::optimize::ScalarSubqueryPlan;
 
 /// Go `OperatorLabel`: some additional information to the name, usually its
 /// relationship with its parent.
@@ -71,7 +71,7 @@ pub enum FlatOrigin<'a> {
     /// parts it owns.
     CteDefinition(&'a PhysicalPlan),
     /// Go `ScalarSubqueryEvalCtx`.
-    ScalarSubquery(&'a ScalarSubqueryEvalCtx),
+    ScalarSubquery(&'a ScalarSubqueryPlan),
     /// Go `physicalop.FKCheck` / `physicalop.FKCascade`.
     FkTrigger(&'a FkTriggerNode),
     /// Go `plannercore.Analyze`, a statement plan without children.
@@ -217,7 +217,7 @@ fn indent_4_child(indent: &str, is_last_child: bool) -> String {
 pub fn flatten_physical_plan<'a>(
     plan: &'a PhysicalPlan,
     build_side_first: bool,
-    scalar_subqueries: &'a [std::sync::Arc<ScalarSubqueryEvalCtx>],
+    scalar_subqueries: &'a [std::sync::Arc<ScalarSubqueryPlan>],
 ) -> FlatPhysicalPlan<'a> {
     let mut res = FlatPhysicalPlan {
         build_side_first,
@@ -523,7 +523,7 @@ impl<'a> FlatPhysicalPlan<'a> {
     /// Go `flattenScalarSubQRecursively`.
     fn flatten_scalar_sub_q_recursively(
         &mut self,
-        subquery: &'a ScalarSubqueryEvalCtx,
+        subquery: &'a ScalarSubqueryPlan,
         info: OperatorCtx,
         target: &mut FlatPlanTree<'a>,
     ) {

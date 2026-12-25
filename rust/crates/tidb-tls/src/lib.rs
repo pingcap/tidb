@@ -24,8 +24,10 @@ use std::sync::LazyLock;
 
 const VERSION_TLS10: u16 = 0x0301;
 const VERSION_TLS11: u16 = 0x0302;
-const VERSION_TLS12: u16 = 0x0303;
-const VERSION_TLS13: u16 = 0x0304;
+/// Go `tls.VersionTLS`.
+pub const VERSION_TLS12: u16 = 0x0303;
+/// Go `tls.VersionTLS`.
+pub const VERSION_TLS13: u16 = 0x0304;
 const VERSION_SSL30: u16 = 0x0300;
 
 /// Process-wide `require_secure_transport` value.

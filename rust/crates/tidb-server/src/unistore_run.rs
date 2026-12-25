@@ -69,6 +69,7 @@ pub fn run_unistore_cluster_session(
         _resource_groups,
         mock_tiflash_stores: _,
         set_tiflash_poll: _,
+        clean_dead_table_lock: _,
         mock_region_manager: _,
         dist_task_loop: _,
         // Go `PollTiFlashRoutine`: lives as long as the server (last here,
@@ -104,6 +105,8 @@ pub fn run_unistore_cluster_session(
     let _dist_task_loop = factory
         .init_dist_task_loop()
         .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+    // Go `repository.SetupRepository(dom)` in the server's main.
+    let workload_repository = tidb_workloadrepo::node::setup_repository(&factory);
     let stats_receipt = stats.receipt();
 
     let node = ConcurrentSqlNode::bind(&config, Arc::clone(&factory), Arc::clone(&users))
@@ -206,6 +209,8 @@ pub fn run_unistore_cluster_session(
         stats_receipt.pseudo,
     );
     let result = node.run().map_err(|error| RunConfiguredNodeError::Node(Box::new(error)));
+    // Go `StopRepository`, before the domain closes.
+    workload_repository.stop();
     // Go `Domain.Close` stops the TTL job manager first.
     drop(ttl_job_manager);
     drop(mv_service);
@@ -216,5 +221,7 @@ pub fn run_unistore_cluster_session(
     drop(stats_reloader);
     drop(binding_reloader);
     drop(schema_sync_ack);
+    // Go `closeDomainAndStorage`'s `dom.Close()`.
+    factory.close();
     result
 }

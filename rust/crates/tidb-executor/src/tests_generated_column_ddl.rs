@@ -62,6 +62,9 @@ impl GeneratedColumnSlot for Slot {
     fn column_name(&self) -> String {
         self.name.clone()
     }
+    fn column_default(&self, _zone: &tidb_datatype::SessionTimeZone) -> Result<Datum, tidb_exprctx::EvalError> {
+        Ok(Datum::Null)
+    }
 }
 
 fn int_type() -> FieldType {

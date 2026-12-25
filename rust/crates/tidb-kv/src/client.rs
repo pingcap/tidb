@@ -15,12 +15,9 @@
 //! TiKV client metadata translated from TiDB's driver boundary.
 //!
 //! This module owns no client: the calls go through client-rust. It provides
-//! source-exact enum mappings, trace metadata injection, and
-//! already-observed backoff stats.
+//! source-exact enum mappings and already-observed backoff stats.
 
 use std::collections::BTreeMap;
-
-use tidb_proto::{KvrpcContext, KvrpcSourceStmt};
 
 /// TiKV client-go replica-read values.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -37,6 +34,18 @@ pub enum ClientReplicaReadType {
     Learner = 3,
     /// Prefer the leader and fall back to followers.
     PreferLeader = 4,
+}
+
+impl From<ClientReplicaReadType> for tikv_client::kv::ReplicaReadType {
+    fn from(read_type: ClientReplicaReadType) -> Self {
+        match read_type {
+            ClientReplicaReadType::Leader => Self::Leader,
+            ClientReplicaReadType::Follower => Self::Follower,
+            ClientReplicaReadType::Mixed => Self::Mixed,
+            ClientReplicaReadType::Learner => Self::Learner,
+            ClientReplicaReadType::PreferLeader => Self::PreferLeader,
+        }
+    }
 }
 
 /// Maps TiDB's `kv.ReplicaReadType` numeric contract to client-go.
@@ -78,31 +87,6 @@ pub const fn endpoint_type(source: u8, disaggregated_tiflash: bool) -> EndpointT
         2 => EndpointType::TiDb,
         _ => EndpointType::TiKv,
     }
-}
-
-/// Trace identity attached by TiDB's `injectTraceClient`.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct TraceInfo {
-    /// Connection identifier from the tracing context.
-    pub connection_id: u64,
-    /// User-assigned session alias from the tracing context.
-    pub session_alias: String,
-}
-
-/// Injects trace identity into the request context's SourceStmt.
-///
-/// A missing trace is a strict no-op. A present trace creates SourceStmt when
-/// absent and replaces only connection ID and session alias, preserving its
-/// start timestamp and statement ID exactly like the Go wrapper.
-pub fn inject_source_stmt(context: &mut KvrpcContext, trace: Option<&TraceInfo>) {
-    let Some(trace) = trace else {
-        return;
-    };
-    let source_stmt = context
-        .source_stmt
-        .get_or_insert_with(KvrpcSourceStmt::default);
-    source_stmt.connection_id = trace.connection_id;
-    source_stmt.session_alias.clone_from(&trace.session_alias);
 }
 
 /// Already-observed backoff metadata, with no sleeping or retry scheduling.

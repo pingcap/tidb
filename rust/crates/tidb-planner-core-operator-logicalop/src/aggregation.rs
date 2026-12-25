@@ -624,27 +624,35 @@ impl LogicalAggregation {
         group_ndv_skew_ratio: f64,
     ) -> Option<(StatsInfo, bool)> {
         let reload = reloads.len() == 1 && reloads[0];
-        if !reload {
-            if let Some(existing) = self.base.base.stats_info() {
-                return Some((existing.clone(), false));
-            }
-        }
         let child = &child_stats[0];
         let mut gby_cols = Vec::new();
         for item in &self.group_by_items {
             gby_cols.extend(column_refs(item).into_iter().cloned());
         }
+        // Go `getGroupNDVs`: the child's NDV of exactly the GROUP BY columns.
+        // They may not be the exact GROUP BY items, e.g. GROUP BY a+b, but no
+        // other approach estimates those except the independent assumption.
+        let group_ndvs: Vec<_> = child.get_group_ndv_4_cols(&gby_cols).cloned().into_iter().collect();
+        if !reload && self.base.base.stats_info().is_some() {
+            // Reload GroupNDVs since colGroups may have changed.
+            return crate::reload_group_ndvs(&mut self.base.base, group_ndvs).map(|stats| (stats, false));
+        }
         let group_ids = gby_cols
             .iter()
             .map(|column| column.unique_id)
             .collect::<Vec<_>>();
-        let (ndv, _) = tidb_planner_cardinality::derive_stats::
+        let (mut ndv, _) = tidb_planner_cardinality::derive_stats::
             estimate_cols_ndv_with_matched_len_and_skew_ratio(
                 &group_ids,
                 child,
                 group_ndv_skew_ratio,
             );
-        let stats = StatsInfo::new(
+        // If the grouping columns determine a non-null unique key of the
+        // input, each group contains one row.
+        if self_schema.len() == 1 && self.deduplicates_filtered_key() {
+            ndv = child.row_count();
+        }
+        let mut stats = StatsInfo::new(
             ndv,
             self_schema
                 .columns
@@ -652,8 +660,76 @@ impl LogicalAggregation {
                 .map(|column| (column.unique_id, ndv)),
         );
         self.input_count = child.row_count();
+        stats.set_group_ndvs(group_ndvs);
         self.base.base.set_stats(Some(stats.clone()));
         Some((stats, true))
+    }
+
+    /// Go `deduplicatesFilteredKey`: a non-null key whose other columns are
+    /// fixed. `PKOrUK` omits prefix lengths. Equal BINARY values have equal
+    /// byte prefixes, whereas collation-equivalent text values can have
+    /// distinct indexed prefixes.
+    fn deduplicates_filtered_key(&self) -> bool {
+        let ([Expression::Column(group)], [agg], [crate::LogicalPlan::DataSource(ds)]) =
+            (self.group_by_items.as_slice(), self.agg_funcs.as_slice(), self.base.children())
+        else {
+            return false;
+        };
+        let is_supported_key_type = |tp: &tidb_datatype::FieldType| {
+            tp.code().is_integer_type()
+                || (tp.code() == tidb_datatype::FieldTypeCode::String && tp.is_binary_string())
+        };
+        if !group.ret_type.as_deref().is_some_and(is_supported_key_type)
+            || agg.name() != tidb_expression_aggregation::names::FIRST_ROW
+            || !self.is_complete_mode_agg()
+            || agg.has_distinct
+            || !agg.order_by_items.is_empty()
+            || agg.base.args.len() != 1
+            || !group.equal_column(&agg.base.args[0])
+        {
+            return false;
+        }
+        let Some(schema) = ds.base.base.schema() else {
+            return false;
+        };
+        if schema.pk_or_uk.is_empty() || ds.pushed_down_conds.is_empty() {
+            return false;
+        }
+        let mut fixed = Vec::new();
+        for cond in ds.pushed_down_conds.iter() {
+            let Some((col, con)) = tidb_expr::constant_propagation::extract_column_equal_constant(cond) else {
+                continue;
+            };
+            if con.const_level() != ConstLevel::STRICT {
+                continue;
+            }
+            let (Some(tp), Some(con_tp)) = (col.ret_type.as_deref(), con.get_static_type()) else {
+                continue;
+            };
+            if !is_supported_key_type(tp)
+                || tidb_expr::builtin_compare::get_accurate_cmp_type(
+                    tidb_expr::builtin_compare::CmpOperand::column(tp),
+                    tidb_expr::builtin_compare::CmpOperand::constant(con_tp),
+                ) != tp.eval_type()
+            {
+                continue;
+            }
+            if tp.eval_type() == tidb_datatype::EvalType::String
+                && !matches!(cond, Expression::ScalarFunction(eq)
+                    if eq.collation.charset_and_collation().1 == tp.collation_name())
+            {
+                continue;
+            }
+            fixed.push(col.unique_id);
+        }
+        if fixed.is_empty() || fixed.contains(&group.unique_id) {
+            return false;
+        }
+        schema.pk_or_uk.iter().any(|key| {
+            key.len() >= 2
+                && key.iter().any(|col| col.unique_id == group.unique_id)
+                && key.iter().all(|col| col.unique_id == group.unique_id || fixed.contains(&col.unique_id))
+        })
     }
 
     /// Go `LogicalAggregation.Hash64(h)`

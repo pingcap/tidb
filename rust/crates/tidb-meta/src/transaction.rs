@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use tidb_goruntime::sync::{Mutex, MutexGuard};
 
-use chrono::{DateTime, FixedOffset, SecondsFormat};
+use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 use tidb_ast::{CiString, MEDIUM_PRIORITY_VALUE};
 use tidb_dxf::schstatus::TtlTuneFactors;
@@ -572,8 +572,8 @@ pub struct DailyRuStats {
     /// End of the aggregation period.
     #[serde(
         rename = "date",
-        serialize_with = "serialize_go_time",
-        deserialize_with = "deserialize_go_time"
+        serialize_with = "tidb_go_time_layout::go_time_json::serialize",
+        deserialize_with = "tidb_go_time_layout::go_time_json::deserialize"
     )]
     /// Go marshals a `time.Time` with its own offset, which `!=` later
     /// compares, so the offset is kept.
@@ -1564,7 +1564,7 @@ impl<T: MetaTransaction> Mutator<T> {
     }
 
     fn set_float_setting(&self, logical_key: &[u8], setting: f64) -> Result<()> {
-        let stored = go_fixed_two(setting);
+        let stored = tidb_go_strconv::format_float(setting, b'f', 2, 64);
         let mut transaction = self.lock()?;
         meta_structure(&mut *transaction).set(logical_key, stored.as_bytes())
     }

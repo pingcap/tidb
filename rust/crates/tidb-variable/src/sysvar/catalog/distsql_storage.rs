@@ -606,7 +606,7 @@ pub(super) static ENTRIES: [SysVarDef; 51] = [
         max_value: 18446744073709551615,
         possible_values: &[],
         auto_convert_negative_bool: false,
-        validation: None,
+        validation: Some(super::super::validation::tidb_max_keys_read),
         set_session: Some(crate::vars::SessionVars::set_session_tidb_max_keys_read),
         set_global: None,
         get_session: None,

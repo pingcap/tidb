@@ -12,11 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go master's materialized view statements (`parser.y`'s "Materialized
-//! View Statements" section and `mview_stmt_options.go`). This branch's
-//! lexer has no token for the words Go master added (`MATERIALIZED`,
-//! `FAST`, `COMPLETE`, ...); they are unreserved keywords there, so a bare
-//! identifier with that spelling is the same token here.
+//! Go's materialized view statements (`parser.y`'s "Materialized View
+//! Statements" section and `mview_stmt_options.go`).
 
 use tidb_ast::{
     AdminStmt, AlterMaterializedViewAction, AlterMaterializedViewLogAction,
@@ -27,39 +24,14 @@ use tidb_ast::{
     PurgeMaterializedViewLogStmt, RefreshMaterializedViewMode, RefreshMaterializedViewObserveType,
     RefreshMaterializedViewStmt, TableOption,
 };
-use tidb_lexer::TokenKind;
 use tidb_lexer::kw;
 
 use crate::{prec, PResult, Parser};
 
 impl<'sql> Parser<'sql> {
-    /// The bare word `word` `n` tokens ahead: a keyword, or an unquoted
-    /// identifier spelled `word` (Go master's unreserved keyword).
-    pub(crate) fn is_word_at(&self, n: usize, word: &str) -> bool {
-        let token = self.peek_n(n);
-        match token.kind {
-            TokenKind::Keyword => token.text.eq_ignore_ascii_case(word),
-            // A Go master token this branch's token map lacks: only its bare
-            // spelling scans as that token; a quoted one is an identifier.
-            TokenKind::Ident => {
-                token.text.eq_ignore_ascii_case(word)
-                    && !matches!(self.source.as_bytes().get(token.offset), Some(b'`' | b'"'))
-            }
-            _ => false,
-        }
-    }
-
-    pub(crate) fn expect_word(&mut self, word: &str) -> PResult<()> {
-        if !self.is_word_at(0, word) {
-            return Err(self.err_here(&format!("expected {word}")));
-        }
-        self.advance();
-        Ok(())
-    }
-
     /// `<verb> MATERIALIZED VIEW` at the current token.
     fn is_materialized_view_after(&self, verb: &str) -> bool {
-        self.is_kw(verb) && self.is_word_at(1, "MATERIALIZED") && self.is_kw_at(2, kw::VIEW)
+        self.is_kw(verb) && self.is_kw_at(1, kw::MATERIALIZED) && self.is_kw_at(2, kw::VIEW)
     }
 
     /// The statements of this file that are Go DDL nodes.
@@ -70,7 +42,7 @@ impl<'sql> Parser<'sql> {
     /// The statements of this file that are Go `stmtNode`s.
     pub(crate) fn is_materialized_view_misc_statement(&self) -> bool {
         ["PURGE", "CANCEL", "REFRESH"].iter().any(|verb| self.is_materialized_view_after(verb))
-            || (self.is_word_at(0, "COMPARE") && self.is_word_at(1, "MATERIALIZED") && self.is_kw_at(2, kw::VIEW))
+            || (self.is_kw(kw::COMPARE) && self.is_kw_at(1, kw::MATERIALIZED) && self.is_kw_at(2, kw::VIEW))
     }
 
     /// Go `CreateMaterializedViewStmt`, `CreateMaterializedViewLogStmt`,
@@ -78,7 +50,7 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_materialized_view_ddl_statement(&mut self) -> PResult<DdlStmt> {
         let verb = self.peek().text.to_ascii_uppercase();
         self.advance();
-        self.expect_word("MATERIALIZED")?;
+        self.expect_kw(kw::MATERIALIZED)?;
         self.expect_kw(kw::VIEW)?;
         // Go master: CREATE and DROP take `LOG IF [NOT] EXISTS ON`.
         let log = self.is_kw(kw::LOG)
@@ -120,7 +92,7 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_materialized_view_misc_statement(&mut self) -> PResult<AdminStmt> {
         let verb = self.peek().text.to_ascii_uppercase();
         self.advance();
-        self.expect_word("MATERIALIZED")?;
+        self.expect_kw(kw::MATERIALIZED)?;
         self.expect_kw(kw::VIEW)?;
         match verb.as_str() {
             "PURGE" => {
@@ -139,14 +111,14 @@ impl<'sql> Parser<'sql> {
                     CancelMaterializedViewJobType::LogPurge
                 };
                 self.expect_kw(kw::JOB)?;
-                let job_id = self.parse_mview_int64_num()?;
+                let job_id = self.parse_int64_num()?;
                 Ok(AdminStmt::CancelMaterializedViewJob(Box::new(CancelMaterializedViewJobStmt { tp, job_id })))
             }
             "REFRESH" => self.parse_refresh_materialized_view().map(|s| AdminStmt::RefreshMaterializedView(Box::new(s))),
             _ => {
                 let view_name = self.parse_table_name_path()?;
                 let as_of = self.parse_mview_as_of_clause()?;
-                let output_table = if self.is_word_at(0, "OUTPUT") {
+                let output_table = if self.is_kw(kw::OUTPUT) {
                     self.advance();
                     self.expect_kw(kw::INTO)?;
                     self.expect_kw(kw::TABLE)?;
@@ -176,35 +148,9 @@ impl<'sql> Parser<'sql> {
     /// Go `'(' ColumnList ')'`.
     fn parse_mview_column_list(&mut self) -> PResult<Vec<String>> {
         self.expect_op("(")?;
-        let cols = self.parse_comma_list(Self::parse_name_or_keyword)?;
+        let cols = self.parse_comma_list(Self::parse_identifier)?;
         self.expect_op(")")?;
         Ok(cols)
-    }
-
-    /// Go `Int64Num`.
-    fn parse_mview_int64_num(&mut self) -> PResult<i64> {
-        let token = self.peek().clone();
-        if token.kind != TokenKind::IntLit {
-            return Err(self.err_here("expected an integer"));
-        }
-        let value = token.text.parse::<i64>().map_err(|_| self.err_here("integer out of range"))?;
-        self.advance();
-        Ok(value)
-    }
-
-    /// Go `SignedNum`: an optionally signed `Int64Num`.
-    fn parse_mview_signed_num(&mut self) -> PResult<i64> {
-        let negative = if self.is_op("-") {
-            self.advance();
-            true
-        } else {
-            if self.is_op("+") {
-                self.advance();
-            }
-            false
-        };
-        let value = self.parse_mview_int64_num()?;
-        Ok(if negative { -value } else { value })
     }
 
     /// Go `AsOfClause`: `AS OF TIMESTAMP Expression`.
@@ -216,7 +162,7 @@ impl<'sql> Parser<'sql> {
 
     /// Go `EqOpt stringLit`.
     fn parse_mview_eq_string(&mut self) -> PResult<String> {
-        self.accept_optional_equals();
+        self.accept_eq();
         self.parse_string_literal("expected a string literal")
     }
 
@@ -260,9 +206,7 @@ impl<'sql> Parser<'sql> {
                 }
             } else if self.is_kw(kw::SHARD_ROW_ID_BITS) || self.is_kw(kw::PRE_SPLIT_REGIONS) {
                 let keyword = self.peek().text.to_ascii_uppercase();
-                self.advance();
-                self.accept_optional_equals();
-                let value = self.parse_table_option_integer(&keyword)?;
+                let value = self.table_option_number()?;
                 let (seen, option) = if keyword == "SHARD_ROW_ID_BITS" {
                     (&mut has_shard, TableOption::ShardRowIdBits(value))
                 } else {
@@ -288,7 +232,7 @@ impl<'sql> Parser<'sql> {
         let options = self.parse_mview_create_options("CREATE MATERIALIZED VIEW", Some(&mut comment))?;
         let refresh = if self.is_kw(kw::REFRESH) {
             self.advance();
-            self.expect_word("FAST")?;
+            self.expect_kw(kw::FAST)?;
             let (start_with, next) = self.parse_mview_start_with_or_next_opt()?;
             Some(MViewRefreshClause { method: MViewRefreshMethod::Fast, start_with, next })
         } else {
@@ -315,10 +259,10 @@ impl<'sql> Parser<'sql> {
         let cols = self.parse_mview_column_list()?;
         let options = self.parse_mview_create_options("CREATE MATERIALIZED VIEW LOG", None)?;
         let purge = if self.is_kw(kw::PURGE) { Some(self.parse_mlog_purge_clause(false)?) } else { None };
-        let accumulation_alert = if self.is_word_at(0, "ALERT") {
+        let accumulation_alert = if self.is_kw(kw::ALERT) {
             self.advance();
             self.expect_kw(kw::ROWS)?;
-            Some(MLogAccumulationAlertClause { rows: self.parse_mview_signed_num()? })
+            Some(MLogAccumulationAlertClause { rows: self.parse_signed_num()? })
         } else {
             None
         };
@@ -329,7 +273,7 @@ impl<'sql> Parser<'sql> {
     /// e`), and with `bare_allowed` Go `AlterMLogPurgeClause`'s bare `PURGE`.
     fn parse_mlog_purge_clause(&mut self, bare_allowed: bool) -> PResult<MLogPurgeClause> {
         self.expect_kw(kw::PURGE)?;
-        if self.is_word_at(0, "IMMEDIATE") {
+        if self.is_kw(kw::IMMEDIATE) {
             self.advance();
             return Ok(MLogPurgeClause { immediate: true, start_with: None, next: None });
         }
@@ -387,34 +331,34 @@ impl<'sql> Parser<'sql> {
     fn parse_refresh_materialized_view(&mut self) -> PResult<RefreshMaterializedViewStmt> {
         let view_name = self.parse_table_name_path()?;
         // Go `RefreshWithAsyncModeOpt`.
-        let with_async_mode = if self.is_kw(kw::WITH) && self.is_word_at(1, "ASYNC") {
+        let with_async_mode = if self.is_kw(kw::WITH) {
             self.advance();
-            self.advance();
+            self.expect_kw(kw::ASYNC)?;
             self.expect_kw(kw::MODE)?;
             true
         } else {
             false
         };
-        let (mode, as_of) = if self.is_word_at(0, "COMPLETE") {
+        let (mode, as_of) = if self.is_kw(kw::COMPLETE) {
             self.advance();
             // Go `RefreshCompleteMode`.
             let mode = if self.is_kw(kw::IN) {
                 self.advance();
-                self.expect_word("PLACE")?;
+                self.expect_kw(kw::PLACE)?;
                 RefreshMaterializedViewMode::CompleteInPlace
             } else if self.is_kw(kw::OUT) {
                 self.advance();
                 self.expect_kw(kw::OF)?;
-                self.expect_word("PLACE")?;
+                self.expect_kw(kw::PLACE)?;
                 RefreshMaterializedViewMode::CompleteOutOfPlace
             } else {
-                self.expect_word("DELTA")?;
+                self.expect_kw(kw::DELTA)?;
                 self.expect_kw(kw::APPLY)?;
                 RefreshMaterializedViewMode::CompleteDeltaApply
             };
             (mode, None)
         } else {
-            self.expect_word("FAST")?;
+            self.expect_kw(kw::FAST)?;
             // Go `AsOfClauseOpt`.
             let as_of = if self.is_kw(kw::AS_OF) { Some(self.parse_mview_as_of_clause()?) } else { None };
             (RefreshMaterializedViewMode::Fast, as_of)

@@ -113,6 +113,78 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   interface the object-safe one should become; `scan` / `scan_regions`
   are Go `Iter` drained.
 
+### F. Table access planning in Go's shape (user's decision, 2026-12-25)
+
+`find_best_task_4_logical_data_source_paths` (`tidb-planner/src/find_best_task/
+dispatch.rs`, 2,257 lines) holds what Go writes as `skylinePruning`,
+`convertToPointGet`, `convertToBatchPointGet`, `convertToTableScan`,
+`convertToIndexScan`, `convertToIndexMergeScan`, `constructDS2TableScanTask` and
+`constructDS2IndexScanTask` (`find_best_task.go`, `exhaust_physical_plans.go`).
+Facts Go keeps on `util.AccessPath` are looked up again by index id, and
+`matchProperty` is ported twice. Done when each of those Go functions has one
+Rust function of its name, which reads its facts from the path or the candidate
+it is given. No behaviour of our own; moves and behaviour changes are separate
+commits.
+
+- [x] F1 One `match_property(ds, path, prop)`; `ConstCols` by position on the
+  path (`const_col_ids` goes); Go 36e8a30ec4 (NULLs-high order) lands on it.
+- [ ] F2 `CandidatePath` (Go `candidatePath`: path, match result, matched sort
+  columns, column maps) built once by `get_table_candidate` /
+  `get_index_candidate` in `skyline_pruning`, and passed to every conversion.
+- [ ] F3 `convert_to_point_get` / `convert_to_batch_point_get` out of the loop.
+- [ ] F4 `convert_to_table_scan` (TiKV and TiFlash) and `convert_to_index_scan`,
+  with `add_pushed_down_selection_4_physical_*`.
+- [ ] F5 `construct_ds_2_table_scan_task` / `construct_ds_2_index_scan_task`:
+  the index-join probe leaves the ordinary conversions.
+- [ ] F6 `find_best_task.go`, `exhaust_physical_plans.go` and `task.go`:
+  one Rust file per Go file, functions under Go's names
+  (`scripts/go-name-audit.py`).
+- [ ] F7 Random tables and queries against Go: plans, rows, warnings (the
+  planner's counterpart of `difftests/compare-parsers.py`), in the pre-gate.
+
+- [x] F8 (user's todo, 2026-12-25; moved before F2 on the user's "we must make
+  sure the code shapes are aligned with Go") The harness finds shape
+  debt itself. The 2,257-line function above passed every gate: the checks
+  compare answers and narrow rules (locks, failpoints, blocking calls), never
+  the shape of a function against Go's. A `scripts/go-shape-audit.py` ratchet
+  in the pre-gate, with a baseline that may only shrink, reports:
+  1. a Rust function much longer than the Go function it ports (length
+     against Go's, not a fixed limit: Go has long functions too);
+  2. one Rust function that cites many Go functions which have no Rust
+     function of their own (merged ports);
+  3. a Go function ported twice (two bodies citing it as their source);
+  4. a Go function of an audited file with no Rust counterpart by name.
+  Its first run lists the next restructuring targets outside the planner; it
+  must report this function on the commit before F1, or it is not done.
+
+- [x] F9 (user, 2026-12-25: "detect that a single implementation with multiple
+  copies") `scripts/go-copy-audit.py` in the pre-gate: a run of code shared by
+  two functions, a helper's name or a message in more crates than Go has it.
+  Run on the commit before the errno text was merged, it reports that helper.
+
+### G. The other merged functions (user, 2026-12-25; after F)
+
+Measured on 2026-12-25 against Go master: 47 Rust functions over 400 lines, 17 in
+Go. `match` tables are fine; these merge Go functions and are split one Rust
+function per Go function, moves and behaviour changes in separate commits:
+
+- [ ] G1 The rest of the plan search: `exhaust_physical_plans` (894 lines),
+  `attach2_task_in` (973), `price_uncached` (803): one function per operator.
+- [ ] G2 `run_insert_rows` (`tidb-executor/src/driver/dml.rs`, 1,299 lines, names
+  33 Go functions): Go's `InsertValues`, `InsertExec`, `ReplaceExec`.
+- [ ] G3 `plan_persisted_alter_table_job_step` (877), `build_alter_table_spec`
+  (920), `on_reorganize_partition` (559, Go's 93): Go's `onXxx` job functions.
+- [ ] G4 `serve_connection_inner` (663; Go `clientConn.Run`, `dispatch`) and
+  `build_with_state` (526; Go's `buildXxx`).
+- [ ] G5 Files: `tidb-sessionctx/src/stmt_context.rs`,
+  `tidb-executor/src/driver/physical_builder.rs`, then `tidb-session`: one Rust
+  file per Go file.
+- [ ] G6 The copies `go-copy-audit.py --list` reports between crates, each moved
+  to the lowest crate its callers share, a wrong copy replaced by the right one.
+  First: Go's `strconv.Quote` and JSON quoting (5), durations (5), `datum_u64`
+  and its kin (7), `net.SplitHostPort` (4), `path.Clean` (3), base64 and hex (3
+  each), account host matching (2), auto_random and resource-group checks (2).
+
 ### D. Continuous
 
 - [ ] R3-3 (recon 2026-12-01) `UnaryCallContext` (236 refs / 42 files),

@@ -99,35 +99,6 @@ const MAX_PROGRESS_IN_SUMMARY: usize = 5;
 pub const SUBTASK_SPEED_UPDATE_INTERVAL: Duration =
     Duration::from_secs(3 * MAX_PROGRESS_IN_SUMMARY as u64);
 
-/// Go `time.Time`'s JSON form (`RFC3339Nano`, trailing zeros of the
-/// fraction trimmed).
-mod go_time_json {
-    use chrono::{DateTime, FixedOffset, SecondsFormat};
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub(crate) fn format(time: &DateTime<FixedOffset>) -> String {
-        let text = time.to_rfc3339_opts(SecondsFormat::Nanos, true);
-        // `.000000000` -> nothing, `.500000000` -> `.5`.
-        match (text.find('.'), text.rfind(['Z', '+', '-'])) {
-            (Some(dot), Some(zone)) if zone > dot => {
-                let fraction = text[dot + 1..zone].trim_end_matches('0');
-                let separator = if fraction.is_empty() { "" } else { "." };
-                format!("{}{separator}{fraction}{}", &text[..dot], &text[zone..])
-            }
-            _ => text,
-        }
-    }
-
-    pub(crate) fn serialize<S: Serializer>(time: &DateTime<FixedOffset>, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&format(time))
-    }
-
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DateTime<FixedOffset>, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        DateTime::parse_from_rfc3339(&text).map_err(serde::de::Error::custom)
-    }
-}
-
 fn is_zero(value: &i64) -> bool {
     *value == 0
 }
@@ -143,7 +114,7 @@ pub struct Progress {
     #[serde(rename = "bytes", default, skip_serializing_if = "is_zero")]
     pub processed: i64,
     /// Go `UpdateTime`: when this progress was stored.
-    #[serde(rename = "update_time", with = "go_time_json")]
+    #[serde(rename = "update_time", with = "tidb_go_time_layout::go_time_json")]
     pub update_time: DateTime<FixedOffset>,
 }
 

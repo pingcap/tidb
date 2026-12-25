@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 
 TOOLCHAIN = "go1.27.4"
-OUTPUT = Path(__file__).resolve().parents[1] / "crates/tidb-goruntime/src/go_strconv/powers.rs"
+OUTPUT = Path(__file__).resolve().parents[1] / "crates/tidb-go-strconv/src/float/powers.rs"
 
 
 def main() -> None:

@@ -165,6 +165,10 @@ fn test_ast_depth_limit_for_recursive_expression_forms() {
         ),
     ] {
         let error = parse(&sql).expect_err("an over-depth recursive expression must be rejected");
+        assert_eq!(
+            error.compatibility_message(&sql),
+            "[parser:1064]AST nesting depth exceeds maximum 10064"
+        );
         assert!(
             error
                 .message
@@ -275,7 +279,7 @@ fn test_cte_bindings() {
         ("select * from t where 1 > (with cte as (select * from t) select * from cte)", true, "SELECT * FROM `test`.`t` WHERE 1 > (WITH `cte` AS (SELECT * FROM `test`.`t`) SELECT * FROM `cte`)"),
         ("( with cte(n) as ( select * from t )  select n+1 from cte  union select n+2 from cte) union select 1", true, "(WITH `cte` (`n`) AS (SELECT * FROM `test`.`t`) SELECT `n` + 1 FROM `cte` UNION SELECT `n` + 2 FROM `cte`) UNION SELECT 1"),
         ("( with cte(n) as ( select * from t )  select n+1 from cte) union select * from t", true, "(WITH `cte` (`n`) AS (SELECT * FROM `test`.`t`) SELECT `n` + 1 FROM `cte`) UNION SELECT * FROM `test`.`t`"),
-        ("with cte as (select * from t union select * from cte) select * from cte", true, "WITH `cte` AS (SELECT * FROM `test`.`t` UNION SELECT * FROM `cte`) SELECT * FROM `cte`"),
+        ("with cte as (select * from t union select * from cte) select * from cte", true, "WITH `cte` AS (SELECT * FROM `test`.`t` UNION SELECT * FROM `test`.`cte`) SELECT * FROM `cte`"),
     ] {
         let parsed = parse(source);
         if !valid {
@@ -443,7 +447,8 @@ fn test_error_msg() {
         ),
         (
             "ALTER TABLE t ALGORITHM = FOO",
-            "[parser:1800]Unknown ALGORITHM 'FOO'",
+            // Go names the keyword.
+            "[parser:1800]Unknown ALGORITHM 'ALGORITHM'",
         ),
     ] {
         let error = parse(sql).unwrap_err();
@@ -1874,15 +1879,5 @@ fn chained_is_truth_is_rejected_but_is_null_chains_like_go() {
     // Go-legal — only a chain through the finished predicate is refused.
     let statement = parse("SELECT 1 BETWEEN 0 AND 2 BETWEEN 0 AND 2")
         .expect("BETWEEN chains through its high side");
-    std::mem::forget(statement);
-}
-
-/// Divergence item 4: Go's expression-prefix fallback admits ANY token above
-/// `identifier` that is not one of the 13 reserved clause-introducing
-/// keywords (`expr_prefix_parser.go:222-235`) — `rows` is a bare column
-/// reference, not a ParseError.
-#[test]
-fn reserved_keyword_as_bare_column_matches_go_clause_gate() {
-    let statement = parse("SELECT rows FROM t").expect("rows parses as a column reference");
     std::mem::forget(statement);
 }

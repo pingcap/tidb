@@ -528,7 +528,7 @@ fn test_two_ctes_with_the_same_name_are_refused() {
     // `buildWith`'s `ErrNonUniqTable` (`:7998`).
     assert_eq!(
         build_err("WITH c AS (SELECT a FROM t), c AS (SELECT b FROM t) SELECT a FROM c"),
-        "Not unique table/alias"
+        "Not unique table/alias: '%-.192s'"
     );
 }
 

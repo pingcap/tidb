@@ -500,6 +500,7 @@ fn access_paths_for_conds(
             return None;
         }
         let mut new_path = AccessPath::index_path(index.clone());
+        new_path.noncacheable_reason = path.noncacheable_reason.clone();
         super::ordinary::fill_index_path(ds, &mut new_path, conditions, ctx).ok()?;
         super::ordinary::split_index_filter_conditions(
             ds,

@@ -46,6 +46,10 @@ impl<'a> FoldModeResolver<'a> {
 }
 
 impl ColumnResolver for FoldModeResolver<'_> {
+    fn has_plan_ctx(&self) -> bool {
+        self.base.has_plan_ctx()
+    }
+
     fn masking_sources(&self) -> Option<&tidb_expr::substitute_source::SubstituteSources> {
         self.base.masking_sources()
     }

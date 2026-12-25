@@ -32,7 +32,7 @@ impl<'sql> Parser<'sql> {
         if kind == BrieKind::Backup && self.is_kw(kw::LOGS) {
             self.advance();
             self.expect_kw(kw::TO)?;
-            let storage = self.parse_brie_string()?;
+            let storage = self.parse_string_lit()?;
             return Ok(BrieStmt {
                 kind: BrieKind::StreamStart,
                 schemas: Vec::new(),
@@ -45,7 +45,7 @@ impl<'sql> Parser<'sql> {
         if kind == BrieKind::Restore && self.is_kw(kw::POINT) {
             self.advance();
             self.expect_kw(kw::FROM)?;
-            let storage = self.parse_brie_string()?;
+            let storage = self.parse_string_lit()?;
             return Ok(BrieStmt {
                 kind: BrieKind::RestorePoint,
                 schemas: Vec::new(),
@@ -63,18 +63,18 @@ impl<'sql> Parser<'sql> {
             if self.is_op("*") {
                 self.advance();
             } else {
-                schemas.push(self.parse_name_or_keyword()?);
+                schemas.push(self.parse_identifier()?);
                 while self.is_op(",") {
                     self.advance();
-                    schemas.push(self.parse_name_or_keyword()?);
+                    schemas.push(self.parse_identifier()?);
                 }
             }
         } else if self.is_kw(kw::TABLE) {
             self.advance();
-            tables.push(self.parse_name_path()?);
+            tables.push(self.parse_table_name()?);
             while self.is_op(",") {
                 self.advance();
-                tables.push(self.parse_name_path()?);
+                tables.push(self.parse_table_name()?);
             }
         } else {
             return Err(self.err_here("expected BACKUP/RESTORE DATABASE or TABLE"));
@@ -84,7 +84,7 @@ impl<'sql> Parser<'sql> {
         } else {
             "FROM"
         })?;
-        let storage = self.parse_brie_string()?;
+        let storage = self.parse_string_lit()?;
         Ok(BrieStmt {
             kind,
             schemas,
@@ -108,13 +108,18 @@ impl<'sql> Parser<'sql> {
         self.advance();
         self.expect_kw(kw::BACKUP)?;
         self.expect_kw(kw::LOGS)?;
+        let options = if kind == BrieKind::StreamPause {
+            self.parse_brie_options()?
+        } else {
+            Vec::new()
+        };
         Ok(BrieStmt {
             kind,
             schemas: Vec::new(),
             tables: Vec::new(),
             storage: String::new(),
             job_id: 0,
-            options: self.parse_brie_options()?,
+            options,
         })
     }
 
@@ -123,7 +128,7 @@ impl<'sql> Parser<'sql> {
         self.expect_kw(kw::BACKUP)?;
         self.expect_kw(kw::LOGS)?;
         self.expect_kw(kw::FROM)?;
-        let storage = self.parse_brie_string()?;
+        let storage = self.parse_string_lit()?;
         Ok(BrieStmt {
             kind: BrieKind::StreamPurge,
             schemas: Vec::new(),
@@ -136,7 +141,7 @@ impl<'sql> Parser<'sql> {
 
     pub(crate) fn parse_show_brie(&mut self) -> PResult<BrieStmt> {
         self.expect_kw(kw::SHOW)?;
-        if self.token_literal_is_at(0, "BR") {
+        if self.is_kw(kw::BR) {
             self.advance();
             self.expect_kw(kw::JOB)?;
             let kind = if self.is_kw(kw::QUERY) {
@@ -150,11 +155,11 @@ impl<'sql> Parser<'sql> {
                 schemas: Vec::new(),
                 tables: Vec::new(),
                 storage: String::new(),
-                job_id: self.parse_brie_job_id()?,
+                job_id: self.parse_int64_num()?,
                 options: Vec::new(),
             });
         }
-        self.expect_token_literal("BACKUP")?;
+        self.expect_kw(kw::BACKUP)?;
         let kind = if self.is_kw(kw::LOGS) {
             self.advance();
             if self.is_kw(kw::STATUS) {
@@ -173,7 +178,7 @@ impl<'sql> Parser<'sql> {
             BrieKind::StreamMetadata | BrieKind::ShowBackupMetadata
         ) {
             self.expect_kw(kw::FROM)?;
-            self.parse_brie_string()?
+            self.parse_string_lit()?
         } else {
             String::new()
         };
@@ -196,160 +201,146 @@ impl<'sql> Parser<'sql> {
             schemas: Vec::new(),
             tables: Vec::new(),
             storage: String::new(),
-            job_id: self.parse_brie_job_id()?,
+            job_id: self.parse_int64_num()?,
             options: Vec::new(),
         })
     }
 
-    fn parse_brie_job_id(&mut self) -> PResult<i64> {
-        let token = self.bump();
-        if token.kind != TokenKind::IntLit {
-            return Err(self.err_here("expected BR job ID"));
-        }
-        token
-            .text
-            .parse::<i64>()
-            .map_err(|_| self.err_here("expected BR job ID"))
-    }
-
-    fn parse_brie_string(&mut self) -> PResult<String> {
-        let token = self.bump();
-        if token.kind != TokenKind::Str {
-            return Err(self.err_here("expected external-storage URL"));
-        }
-        Ok(self.decode_string(&token.text))
-    }
-
+    /// Go `BRIEOptions`.
     fn parse_brie_options(&mut self) -> PResult<Vec<BrieOption>> {
         let mut options = Vec::new();
-        while self.peek().kind != TokenKind::Eof && !self.is_op(";") {
-            let source_name = self.bump().text.to_ascii_uppercase();
-            let name = canonical_brie_option_name(&source_name).to_string();
-            if self.is_op("=") {
-                self.advance();
-            }
-            let value = if self.peek().kind == TokenKind::Str {
-                BrieOptionValue::String(self.bumped_string())
-            } else if self.is_kw(kw::OFF) || self.is_kw(kw::FALSE) {
-                self.advance();
-                brie_level_value(&name, BrieOptionLevel::Off)
-            } else if self.is_kw(kw::REQUIRED) || self.is_kw(kw::TRUE) {
-                self.advance();
-                brie_level_value(&name, BrieOptionLevel::Required)
-            } else if self.is_kw(kw::OPTIONAL) {
-                self.advance();
-                brie_level_value(&name, BrieOptionLevel::Optional)
-            } else if self.is_kw(kw::COLUMNS) {
-                self.advance();
-                BrieOptionValue::CsvHeaderColumns
-            } else {
-                let token = self.bump();
-                if token.kind != TokenKind::IntLit {
-                    return Err(self.err_here("expected BRIE option value"));
-                }
-                let mut value = token
-                    .text
-                    .parse::<u64>()
-                    .map_err(|_| self.err_here("expected BRIE unsigned option value"))?;
-                if name == "RATE_LIMIT" && self.is_kw(kw::MB) {
-                    self.advance();
-                    if self.is_op("/") {
-                        self.advance();
-                    }
-                    self.expect_kw(kw::SECOND)?;
-                    value *= 1_048_576;
-                    BrieOptionValue::RateLimitBytes(value)
-                } else if (name == "SNAPSHOT" || name == "LAST_BACKUP")
-                    && brie_time_unit(self.peek().text.as_ref()).is_some()
-                {
-                    let multiplier =
-                        brie_time_unit(self.bump().text.as_ref()).expect("time unit was checked");
-                    if self.is_kw(kw::AGO) {
-                        self.advance();
-                    }
-                    BrieOptionValue::MicrosecondsAgo(value * multiplier * 1_000)
-                } else if name == "CHECKSUM" || name == "ANALYZE" {
-                    BrieOptionValue::Level(match value {
-                        0 => BrieOptionLevel::Off,
-                        1 => BrieOptionLevel::Required,
-                        2 => BrieOptionLevel::Optional,
-                        value => BrieOptionLevel::Other(value),
-                    })
-                } else {
-                    BrieOptionValue::Unsigned(value)
-                }
-            };
-            options.push(BrieOption { name, value });
+        while let Some(option) = self.parse_brie_option()? {
+            options.push(option);
         }
         Ok(options)
     }
-}
 
-fn brie_level_value(name: &str, level: BrieOptionLevel) -> BrieOptionValue {
-    if name == "CHECKSUM" || name == "ANALYZE" {
-        BrieOptionValue::Level(level)
-    } else {
-        BrieOptionValue::Unsigned(match level {
-            BrieOptionLevel::Off => 0,
-            BrieOptionLevel::Required => 1,
-            BrieOptionLevel::Optional => 2,
-            BrieOptionLevel::Other(value) => value,
-        })
+    /// Go `BRIEOption`.
+    fn parse_brie_option(&mut self) -> PResult<Option<BrieOption>> {
+        let word = self.peek().keyword;
+        let name = match word {
+            kw::ENCRYPTION_KEYFILE => "ENCRYPTION_KEY_FILE".to_owned(),
+            kw::ON => "ON_DUPLICATE".to_owned(),
+            _ => self.peek().text.to_ascii_uppercase(),
+        };
+        let value: fn(&mut Self) -> PResult<BrieOptionValue> = match word {
+            kw::CONCURRENCY | kw::RESUME | kw::CHECKSUM_CONCURRENCY | kw::COMPRESSION_LEVEL => {
+                |parser| parser.parse_length_num().map(BrieOptionValue::Unsigned)
+            }
+            kw::SEND_CREDENTIALS_TO_TIKV
+            | kw::ONLINE
+            | kw::CHECKPOINT
+            | kw::SKIP_SCHEMA_FILES
+            | kw::STRICT_FORMAT
+            | kw::CSV_NOT_NULL
+            | kw::CSV_BACKSLASH_ESCAPE
+            | kw::CSV_TRIM_LAST_SEPARATORS
+            | kw::WAIT_TIFLASH_READY
+            | kw::WITH_SYS_TABLE
+            | kw::IGNORE_STATS
+            | kw::LOAD_STATS => |parser| parser.parse_boolean().map(|on| BrieOptionValue::Unsigned(u64::from(on))),
+            kw::TIKV_IMPORTER
+            | kw::CSV_SEPARATOR
+            | kw::CSV_DELIMITER
+            | kw::CSV_NULL
+            | kw::COMPRESSION_TYPE
+            | kw::ENCRYPTION_METHOD
+            | kw::ENCRYPTION_KEYFILE
+            | kw::FULL_BACKUP_STORAGE
+            | kw::RESTORED_TS
+            | kw::START_TS
+            | kw::UNTIL_TS
+            | kw::GC_TTL => |parser| parser.parse_string_lit().map(BrieOptionValue::String),
+            kw::BACKEND | kw::ON_DUPLICATE | kw::ON => Self::parse_brie_keyword_value,
+            kw::SNAPSHOT => Self::parse_brie_snapshot,
+            kw::LAST_BACKUP => |parser| {
+                if parser.peek().kind == TokenKind::Str {
+                    return parser.parse_string_lit().map(BrieOptionValue::String);
+                }
+                parser.parse_length_num().map(BrieOptionValue::Unsigned)
+            },
+            kw::RATE_LIMIT => |parser| {
+                let megabytes = parser.parse_length_num()?;
+                parser.expect_kw(kw::MB)?;
+                parser.expect_op("/")?;
+                parser.expect_kw(kw::SECOND)?;
+                Ok(BrieOptionValue::RateLimitBytes(megabytes.wrapping_mul(1 << 20)))
+            },
+            kw::CSV_HEADER => |parser| {
+                if parser.is_kw(kw::FIELDS) || parser.is_kw(kw::COLUMNS) {
+                    parser.advance();
+                    return Ok(BrieOptionValue::CsvHeaderColumns);
+                }
+                Ok(match parser.parse_length_num()? {
+                    // Go's `BRIECSVHeaderIsColumns`.
+                    u64::MAX => BrieOptionValue::CsvHeaderColumns,
+                    lines => BrieOptionValue::Unsigned(lines),
+                })
+            },
+            kw::CHECKSUM | kw::ANALYZE => |parser| parser.parse_brie_level().map(BrieOptionValue::Level),
+            _ => return Ok(None),
+        };
+        self.advance();
+        if word == kw::ON {
+            self.expect_kw(kw::DUPLICATE)?;
+        }
+        self.accept_eq();
+        let value = value(self)?;
+        Ok(Some(BrieOption { name, value }))
     }
-}
 
-fn brie_time_unit(unit: &str) -> Option<u64> {
-    Some(match crate::ascii_upper(&unit).as_bytes() {
-        b"MICROSECOND" => 1,
-        b"SECOND" => 1_000_000,
-        b"MINUTE" => 60_000_000,
-        b"HOUR" => 3_600_000_000,
-        b"DAY" => 86_400_000_000,
-        b"WEEK" => 604_800_000_000,
-        b"MONTH" => 2_592_000_000_000,
-        b"YEAR" => 31_536_000_000_000,
-        _ => return None,
-    })
-}
+    /// Go `StringNameOrBRIEOptionKeyword`, in lower case.
+    fn parse_brie_keyword_value(&mut self) -> PResult<BrieOptionValue> {
+        let value = if self.is_kw(kw::IGNORE) || self.is_kw(kw::REPLACE) {
+            self.bump().text.into_owned()
+        } else {
+            self.parse_string_name()?
+        };
+        Ok(BrieOptionValue::String(tidb_hack::go_to_lower(value)))
+    }
 
-fn canonical_brie_option_name(name: &str) -> &str {
-    match name {
-        "ENCRYPTION_KEYFILE" => "ENCRYPTION_KEY_FILE",
-        "SNAPSHOT"
-        | "LAST_BACKUP"
-        | "RATE_LIMIT"
-        | "CONCURRENCY"
-        | "CHECKSUM"
-        | "SEND_CREDENTIALS_TO_TIKV"
-        | "CHECKPOINT"
-        | "ONLINE"
-        | "ANALYZE"
-        | "BACKEND"
-        | "ON_DUPLICATE"
-        | "CSV_DELIMITER"
-        | "CSV_HEADER"
-        | "CSV_NULL"
-        | "CSV_SEPARATOR"
-        | "CSV_BACKSLASH_ESCAPE"
-        | "CSV_NOT_NULL"
-        | "CSV_TRIM_LAST_SEPARATORS"
-        | "FULL_BACKUP_STORAGE"
-        | "RESTORED_TS"
-        | "START_TS"
-        | "UNTIL_TS"
-        | "GC_TTL"
-        | "ENCRYPTION_METHOD"
-        | "IGNORE_STATS"
-        | "LOAD_STATS"
-        | "WAIT_TIFLASH_READY"
-        | "WITH_SYS_TABLE"
-        | "CHECKSUM_CONCURRENCY"
-        | "COMPRESSION_LEVEL"
-        | "COMPRESSION_TYPE"
-        | "SKIP_SCHEMA_FILES"
-        | "STRICT_FORMAT"
-        | "TIKV_IMPORTER"
-        | "RESUME" => name,
-        _ => "RATE_LIMIT",
+    /// `SNAPSHOT`: a time, a TSO or `n unit AGO`.
+    fn parse_brie_snapshot(&mut self) -> PResult<BrieOptionValue> {
+        if self.peek().kind == TokenKind::Str {
+            return self.parse_string_lit().map(BrieOptionValue::String);
+        }
+        let number = self.parse_length_num()?;
+        let Ok(unit) = self.parse_timestamp_unit() else {
+            return Ok(BrieOptionValue::Unsigned(number));
+        };
+        self.expect_kw(kw::AGO)?;
+        // Go `TimeUnitType.Duration`.
+        let microseconds: u64 = match unit.as_str() {
+            "MICROSECOND" => 1,
+            "SECOND" => 1_000_000,
+            "MINUTE" => 60_000_000,
+            "HOUR" => 3_600_000_000,
+            "DAY" => 86_400_000_000,
+            "WEEK" => 604_800_000_000,
+            _ => {
+                return Err(self.err_plain(&format!(
+                    "{unit} is not a constant time interval and cannot be used here"
+                )))
+            }
+        };
+        Ok(BrieOptionValue::MicrosecondsAgo(number.wrapping_mul(microseconds * 1_000)))
+    }
+
+    /// Go `Boolean` or `OptionLevel`.
+    fn parse_brie_level(&mut self) -> PResult<BrieOptionLevel> {
+        let level = match self.peek().keyword {
+            kw::OFF => BrieOptionLevel::Off,
+            kw::OPTIONAL => BrieOptionLevel::Optional,
+            kw::REQUIRED => BrieOptionLevel::Required,
+            _ => {
+                return Ok(if self.parse_boolean()? {
+                    BrieOptionLevel::Required
+                } else {
+                    BrieOptionLevel::Off
+                })
+            }
+        };
+        self.advance();
+        Ok(level)
     }
 }

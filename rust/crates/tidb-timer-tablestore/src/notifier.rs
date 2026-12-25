@@ -30,7 +30,7 @@ use tidb_timer::store::{
     Context, TimerWatchEventNotifier, WatchTimerChan, WatchTimerEvent, WatchTimerEventType,
     WatchTimerResponse,
 };
-use crate::json::{parse, write_json_string, JsonValue};
+use crate::json::{parse, JsonValue};
 use tidb_timer::uuid::new_uuid_hex;
 
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -370,9 +370,9 @@ fn encode_notify_message(events: &[NotifyEvent]) -> String {
         }
         output.push('{');
         output.push_str(r#""tp":"#);
-        write_json_string(&mut output, &event.tp);
+        tidb_goruntime::append_go_json_string(&mut output, event.tp.as_bytes());
         output.push_str(r#","timer_id":"#);
-        write_json_string(&mut output, &event.timer_id);
+        tidb_goruntime::append_go_json_string(&mut output, event.timer_id.as_bytes());
         output.push_str(r#","timestamp":"#);
         output.push_str(&event.timestamp.to_string());
         output.push('}');

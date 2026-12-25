@@ -14,7 +14,6 @@ use super::{format_bytes, format_duration};
 struct CommitDetailsContextKey;
 struct LockKeysDetailsContextKey;
 struct CommitterDetailContextKey;
-struct ExecDetailsContextKey;
 struct RuDetailsContextKey;
 
 /// client-go's `CommitDetailCtxKey` value, a `**util.CommitDetails`: unset
@@ -69,11 +68,13 @@ pub fn context_with_exec_details(
     context: &TraceContext,
     details: Arc<ExecDetails>,
 ) -> TraceContext {
-    context.with_value::<ExecDetailsContextKey, _>(details)
+    let mut derived = context.clone();
+    derived.exec_details = Some(details);
+    derived
 }
 
 pub fn exec_details_from_context(context: &TraceContext) -> Option<&Arc<ExecDetails>> {
-    context.value::<ExecDetailsContextKey, Arc<ExecDetails>>()
+    context.exec_details.as_ref()
 }
 
 pub fn context_with_ru_details(

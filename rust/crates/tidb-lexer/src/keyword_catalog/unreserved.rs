@@ -58,6 +58,11 @@ pub(super) static KEYWORDS_UNRESERVED: &[Keyword] = &[
         section: "unreserved",
     },
     Keyword {
+        word: "ALERT",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
         word: "ALGORITHM",
         reserved: false,
         section: "unreserved",
@@ -83,12 +88,22 @@ pub(super) static KEYWORDS_UNRESERVED: &[Keyword] = &[
         section: "unreserved",
     },
     Keyword {
+        word: "ASYNC",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
         word: "ATTRIBUTE",
         reserved: false,
         section: "unreserved",
     },
     Keyword {
         word: "ATTRIBUTES",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
+        word: "AUTO",
         reserved: false,
         section: "unreserved",
     },
@@ -338,6 +353,16 @@ pub(super) static KEYWORDS_UNRESERVED: &[Keyword] = &[
         section: "unreserved",
     },
     Keyword {
+        word: "COMPARE",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
+        word: "COMPLETE",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
         word: "COMPRESSED",
         reserved: false,
         section: "unreserved",
@@ -478,6 +503,16 @@ pub(super) static KEYWORDS_UNRESERVED: &[Keyword] = &[
         section: "unreserved",
     },
     Keyword {
+        word: "DELIMITER",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
+        word: "DELTA",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
         word: "DIGEST",
         reserved: false,
         section: "unreserved",
@@ -608,6 +643,11 @@ pub(super) static KEYWORDS_UNRESERVED: &[Keyword] = &[
         section: "unreserved",
     },
     Keyword {
+        word: "EXACT",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
         word: "EXCHANGE",
         reserved: false,
         section: "unreserved",
@@ -644,6 +684,11 @@ pub(super) static KEYWORDS_UNRESERVED: &[Keyword] = &[
     },
     Keyword {
         word: "FAILED_LOGIN_ATTEMPTS",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
+        word: "FAST",
         reserved: false,
         section: "unreserved",
     },
@@ -708,12 +753,32 @@ pub(super) static KEYWORDS_UNRESERVED: &[Keyword] = &[
         section: "unreserved",
     },
     Keyword {
+        word: "GEOMCOLLECTION",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
+        word: "GEOMETRY",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
+        word: "GEOMETRYCOLLECTION",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
         word: "GLOBAL",
         reserved: false,
         section: "unreserved",
     },
     Keyword {
         word: "GRANTS",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
+        word: "GRANULARITY",
         reserved: false,
         section: "unreserved",
     },
@@ -769,6 +834,11 @@ pub(super) static KEYWORDS_UNRESERVED: &[Keyword] = &[
     },
     Keyword {
         word: "IGNORE_STATS",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
+        word: "IMMEDIATE",
         reserved: false,
         section: "unreserved",
     },
@@ -883,6 +953,11 @@ pub(super) static KEYWORDS_UNRESERVED: &[Keyword] = &[
         section: "unreserved",
     },
     Keyword {
+        word: "LINESTRING",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
         word: "LIST",
         reserved: false,
         section: "unreserved",
@@ -913,6 +988,11 @@ pub(super) static KEYWORDS_UNRESERVED: &[Keyword] = &[
         section: "unreserved",
     },
     Keyword {
+        word: "LOWER_CASE",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
         word: "MASKING",
         reserved: false,
         section: "unreserved",
@@ -923,7 +1003,17 @@ pub(super) static KEYWORDS_UNRESERVED: &[Keyword] = &[
         section: "unreserved",
     },
     Keyword {
+        word: "MATERIALIZED",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
         word: "MAX_CONNECTIONS_PER_HOUR",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
+        word: "MAX_GRAM",
         reserved: false,
         section: "unreserved",
     },
@@ -993,6 +1083,11 @@ pub(super) static KEYWORDS_UNRESERVED: &[Keyword] = &[
         section: "unreserved",
     },
     Keyword {
+        word: "MIN_GRAM",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
         word: "MIN_ROWS",
         reserved: false,
         section: "unreserved",
@@ -1009,6 +1104,26 @@ pub(super) static KEYWORDS_UNRESERVED: &[Keyword] = &[
     },
     Keyword {
         word: "MONTH",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
+        word: "MULTILINESTRING",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
+        word: "MULTILINGUAL",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
+        word: "MULTIPOINT",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
+        word: "MULTIPOLYGON",
         reserved: false,
         section: "unreserved",
     },
@@ -1039,6 +1154,11 @@ pub(super) static KEYWORDS_UNRESERVED: &[Keyword] = &[
     },
     Keyword {
         word: "NEXTVAL",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
+        word: "NGRAM",
         reserved: false,
         section: "unreserved",
     },
@@ -1148,7 +1268,17 @@ pub(super) static KEYWORDS_UNRESERVED: &[Keyword] = &[
         section: "unreserved",
     },
     Keyword {
+        word: "OPERATE",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
         word: "OPTIONAL",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
+        word: "OUTPUT",
         reserved: false,
         section: "unreserved",
     },
@@ -1208,6 +1338,11 @@ pub(super) static KEYWORDS_UNRESERVED: &[Keyword] = &[
         section: "unreserved",
     },
     Keyword {
+        word: "PATH_HIERARCHY",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
         word: "PAUSE",
         reserved: false,
         section: "unreserved",
@@ -1228,6 +1363,11 @@ pub(super) static KEYWORDS_UNRESERVED: &[Keyword] = &[
         section: "unreserved",
     },
     Keyword {
+        word: "PLACE",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
         word: "PLUGINS",
         reserved: false,
         section: "unreserved",
@@ -1239,6 +1379,11 @@ pub(super) static KEYWORDS_UNRESERVED: &[Keyword] = &[
     },
     Keyword {
         word: "POLICY",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
+        word: "POLYGON",
         reserved: false,
         section: "unreserved",
     },
@@ -1418,12 +1563,22 @@ pub(super) static KEYWORDS_UNRESERVED: &[Keyword] = &[
         section: "unreserved",
     },
     Keyword {
+        word: "RESULT",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
         word: "RESUME",
         reserved: false,
         section: "unreserved",
     },
     Keyword {
         word: "RETAIN",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
+        word: "RETURN",
         reserved: false,
         section: "unreserved",
     },
@@ -1683,6 +1838,16 @@ pub(super) static KEYWORDS_UNRESERVED: &[Keyword] = &[
         section: "unreserved",
     },
     Keyword {
+        word: "SRID",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
+        word: "STANDARD",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
         word: "START",
         reserved: false,
         section: "unreserved",
@@ -1873,6 +2038,11 @@ pub(super) static KEYWORDS_UNRESERVED: &[Keyword] = &[
         section: "unreserved",
     },
     Keyword {
+        word: "TRANSITIONS",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
         word: "TRIGGERS",
         reserved: false,
         section: "unreserved",
@@ -1969,6 +2139,11 @@ pub(super) static KEYWORDS_UNRESERVED: &[Keyword] = &[
     },
     Keyword {
         word: "VIEW",
+        reserved: false,
+        section: "unreserved",
+    },
+    Keyword {
+        word: "VIEWS",
         reserved: false,
         section: "unreserved",
     },

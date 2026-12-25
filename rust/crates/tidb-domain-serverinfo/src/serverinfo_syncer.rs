@@ -830,7 +830,13 @@ impl SyncerRunner {
     /// nothing to keep alive if the first store never landed.
     pub fn start(syncer: Arc<Syncer>, intervals: SyncIntervals) -> Result<Self, String> {
         syncer.new_session_and_store_server_info()?;
-        syncer.new_topology_session_and_store_server_info()?;
+        // Go `InfoSyncer.init` and `Domain.Start`: no topology entry or loop
+        // under `skip-register-to-dashboard`.
+        let skip_register_to_dashboard =
+            tidb_config::config_tree::config::get_global_config().skip_register_to_dashboard;
+        if !skip_register_to_dashboard {
+            syncer.new_topology_session_and_store_server_info()?;
+        }
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut threads = Vec::with_capacity(2);
 
@@ -848,7 +854,7 @@ impl SyncerRunner {
                             // The lease is gone: Go's `Done` fired.
                             let _ = keepalive_syncer.restart();
                         }
-                        if keepalive_syncer.keep_topology_alive_once().is_err() {
+                        if !skip_register_to_dashboard && keepalive_syncer.keep_topology_alive_once().is_err() {
                             let _ = keepalive_syncer.restart_topology();
                         }
                     }
@@ -856,6 +862,9 @@ impl SyncerRunner {
                 .map_err(|error| error.to_string())?,
         );
 
+        if skip_register_to_dashboard {
+            return Ok(Self { syncer, stop, threads });
+        }
         let topology_syncer = Arc::clone(&syncer);
         let topology_stop = Arc::clone(&stop);
         let topology_refresh = intervals.topology_refresh;

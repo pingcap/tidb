@@ -634,6 +634,9 @@ pub(crate) fn weight_string(function: &ScalarFunction, ctx: &dyn Columns, row: R
 pub(crate) fn find_in_set(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
     let collation = function.derived_collation();
     let needle = function.args[0].eval_arg(ctx, row)?;
+    if needle.is_null() {
+        return Ok(Datum::Null);
+    }
     if function.args[1].const_level() >= ConstLevel::ONLY_IN_CONTEXT {
         let lookup = function
             .extra.get_or_init().find_in_set_cache

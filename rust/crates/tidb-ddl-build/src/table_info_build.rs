@@ -442,6 +442,12 @@ fn build_table_info_with_column_types(
                 })?);
             }
             TableOption::PreSplitRegions(value) => {
+                if temporary != tidb_model::TempTableType::NONE {
+                    return Err(DdlAdmissionError::from_terror(
+                        &tidb_dbterror::ERR_OPT_ON_TEMPORARY_TABLE
+                            .gen_with_stack_by_args(&["pre split regions".into()]),
+                    ));
+                }
                 pre_split_regions = Some(value.parse::<u64>().map_err(|_| {
                     DdlAdmissionError::plain("PRE_SPLIT_REGIONS needs an integer value")
                 })?);
@@ -749,7 +755,7 @@ fn build_table_info_with_column_types(
             let mut definitions = metadata.definitions.snapshot();
             crate::storage_class::rebuild_storage_class_for_partitions(
                 &table.engine_attribute,
-                &spec,
+                &spec.kind,
                 &metadata.expr,
                 &mut definitions,
                 context,
@@ -778,19 +784,6 @@ fn build_table_info_with_column_types(
                     .into();
             }
             table.partition = Some(GoShared::new(metadata.clone()));
-            // Go `buildTablePartitionInfo`.
-            if table
-                .indices
-                .iter_deref()
-                .any(|index| index.read().has_condition())
-            {
-                return Err(DdlAdmissionError::from_terror(
-                    &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX
-                        .gen_with_stack_by_args(&[
-                            "partial index is not supported on partitioned table".into(),
-                        ]),
-                ));
-            }
         }
     }
     // Go `validateTableAffinity`, right after `buildTablePartitionInfo`.
@@ -902,11 +895,11 @@ pub fn set_create_table_split_policies(
 ) -> Refusal<()> {
     for split in &create.splits {
         let target = match &split.target {
-            tidb_ast::CreateTableSplitTarget::Table => crate::split_region::SplitPolicyTarget::Table,
-            tidb_ast::CreateTableSplitTarget::PrimaryKey => {
+            tidb_ast::SplitTarget::Table => crate::split_region::SplitPolicyTarget::Table,
+            tidb_ast::SplitTarget::PrimaryKey => {
                 crate::split_region::SplitPolicyTarget::PrimaryKey
             }
-            tidb_ast::CreateTableSplitTarget::Index(name) => {
+            tidb_ast::SplitTarget::Index(name) => {
                 crate::split_region::SplitPolicyTarget::Index(name)
             }
         };
@@ -980,14 +973,15 @@ pub fn check_table_info_valid_extra(
     check_too_many_indexes(tb_info.indices.len()).map_err(default_admission_error)?;
     for column in &columns {
         let column = column.read();
-        crate::column_field_type::check_column_attributes(&column.field_type).map_err(|error| {
-            DdlAdmissionError::from_mysql_error(error.refusal(column.name.original()))
-        })?;
+        check_column_attributes(column.name.original(), &column.field_type)?;
     }
     check_global_indexes(append_warning, tb_info)?;
     check_columnar_index_if_need_tiflash_replica(tiflash_stores, db_name, tb_info)?;
     check_charset_and_collation(&tb_info.charset, &tb_info.collate)?;
-    check_table_info_valid(tb_info)
+    let old_state = std::mem::replace(&mut tb_info.state, tidb_model::SchemaState::PUBLIC);
+    let checked = check_table_info_valid(tb_info);
+    tb_info.state = old_state;
+    checked
 }
 
 /// Go `checkDuplicateColumn`: `ErrColumnExists` (1060) naming the second
@@ -1100,17 +1094,24 @@ pub fn check_charset_and_collation(cs: &str, co: &str) -> Refusal<()> {
     Ok(())
 }
 
-/// Go `checkTableInfoValid`: Go also loads the table (`TableFromMeta`), which
-/// this port's loader does when the table is opened. What the DDL sees of it
-/// is that the CHECK constraints of missing columns leave `tbl_info`, and
+/// Go `checkTableInfoValid`: the table must build from `tbl_info`
+/// (`TableFromMeta`, which drops the CHECK constraints of missing columns
+/// from it), so that a job never stores a definition no server can load; and
 /// `checkInvisibleIndexOnPK`, since a change can turn an invisible unique
 /// index into the implicit primary key.
 ///
 /// # Errors
 ///
-/// 3522 for an invisible primary key.
+/// What building the table raises, or 3522 for an invisible primary key.
 pub fn check_table_info_valid(tbl_info: &mut TableInfo) -> Refusal<()> {
     tidb_table::table_from_meta::remove_invalid_check_constraints_info(tbl_info);
+    if !tbl_info.is_view() && !tbl_info.is_sequence() {
+        tidb_table::table_from_meta::table_from_meta(
+            tbl_info,
+            &tidb_table::table_from_meta::AutoIdSource::Unavailable,
+        )
+        .map_err(DdlAdmissionError::from_mysql_error)?;
+    }
     check_invisible_index_on_pk(tbl_info)
 }
 
@@ -1406,9 +1407,7 @@ pub fn append_check_constraints(
         mode,
         context,
     )
-    .map_err(|error| {
-        DdlAdmissionError::from_terror(&error.proto.gen_with_stack(error.message))
-    })?;
+    .map_err(DdlAdmissionError::from_mysql_error)?;
     for info in infos {
         table.constraints.push_go(info);
     }
@@ -1433,8 +1432,8 @@ struct Constraint {
     invisible: bool,
     global: bool,
     index_type: Option<IndexType>,
-    /// Go `IndexOption.ParserName`.
-    parser_name: String,
+    /// Go `IndexOption.FullTextParser`.
+    full_text_parser: Option<tidb_ast::FullTextParserSpec>,
     /// A partial index's `WHERE`.
     condition: Option<Expr>,
     /// Go `Keys` as written, which a columnar index's `BuildIndexInfo`
@@ -1543,6 +1542,7 @@ fn lower_table_constraint(constraint: &TableConstraint) -> Refusal<Constraint> {
             | IndexConstraintKind::Columnar => {
                 unreachable!("checkIndexGrammar makes every such key columnar")
             }
+            IndexConstraintKind::Spatial => unreachable!("the preprocessor refuses it"),
         }
     };
     // Go `BuildTableInfo`: `CLUSTERED` / `NONCLUSTERED` written on anything
@@ -1560,6 +1560,7 @@ fn lower_table_constraint(constraint: &TableConstraint) -> Refusal<Constraint> {
                 name,
                 prefix_len,
                 desc,
+                ..
             } => {
                 parts.push(KeyPart {
                     name: name.clone(),
@@ -1591,7 +1592,7 @@ fn lower_table_constraint(constraint: &TableConstraint) -> Refusal<Constraint> {
         invisible: index.options.visibility == Some(tidb_ast::IndexVisibility::Invisible),
         global: index.options.global,
         index_type,
-        parser_name: index.options.parser_name.clone().unwrap_or_default(),
+        full_text_parser: index.options.full_text_parser.clone(),
         condition: index.options.condition.clone(),
         keys: index.parts.clone(),
     })
@@ -1623,6 +1624,7 @@ pub fn check_index_grammar(
             (true, IndexType::VECTOR)
         }
         tidb_ast::IndexKind::Fulltext => {
+            check_full_text_parser_names(parts.iter().flat_map(column_parsers))?;
             if declared != IndexType::INVALID {
                 return refusal("'USING %s' is not supported for FULLTEXT INDEX");
             }
@@ -1650,13 +1652,7 @@ fn check_index_options(is_columnar: bool, tp: IndexType, options: &IndexOptions)
         match tp {
             IndexType::VECTOR | IndexType::INVERTED => {}
             IndexType::FULLTEXT => {
-                let parser_name = options.parser_name.as_deref().unwrap_or_default();
-                if !parser_name.is_empty()
-                    && tidb_model::index::get_full_text_parser_type_by_sql_name(parser_name)
-                        == tidb_model::index::full_text_parser_type::INVALID
-                {
-                    return refusal("Unsupported parser '%s'", parser_name);
-                }
+                check_full_text_parser_names(options.full_text_parser.as_ref())?;
             }
             IndexType::INVALID => {
                 return Err(DdlAdmissionError::from_terror(
@@ -1680,6 +1676,31 @@ fn check_index_options(is_columnar: bool, tp: IndexType, options: &IndexOptions)
             refusal("'USING %s' can be only used for COLUMNAR INDEX", tp.sql())
         }
         _ => Ok(()),
+    }
+}
+
+/// Go `checkFullTextColumnParserNames`, and the same check of an index's own
+/// parser.
+fn check_full_text_parser_names<'a>(
+    parsers: impl IntoIterator<Item = &'a tidb_ast::FullTextParserSpec>,
+) -> Refusal<()> {
+    match parsers
+        .into_iter()
+        .find(|parser| parser.parser_type == tidb_model::index::full_text_parser_type::INVALID)
+    {
+        None => Ok(()),
+        Some(parser) => Err(DdlAdmissionError::from_terror(
+            &tidb_dbterror::ERR_UNSUPPORTED_INDEX_TYPE
+                .fast_gen("Unsupported parser '%s'", &[parser.parser_name.original().into()]),
+        )),
+    }
+}
+
+/// The parsers a key part names itself.
+fn column_parsers(part: &IndexPart) -> &[tidb_ast::FullTextParserSpec] {
+    match part {
+        IndexPart::Column { parsers, .. } => parsers,
+        IndexPart::Expr { .. } => &[],
     }
 }
 
@@ -1713,85 +1734,104 @@ fn check_index_specs(tp: IndexType, parts: &[IndexPart]) -> Refusal<()> {
     }
 }
 
-/// Go `checkFullTextSupportedInStarter`.
-///
-/// # Errors
-/// A deployment that is not the starter one.
-pub fn check_full_text_supported_in_starter() -> Refusal<()> {
-    if !tidb_config_deploymode::is_starter() {
-        return Err(DdlAdmissionError::from_terror(
-            &tidb_dbterror::ERR_UNSUPPORTED_ADD_COLUMNAR_INDEX.fast_gen(
-                "FULLTEXT index is only supported in starter deployment mode",
-                &[],
-            ),
-        ));
-    }
-    Ok(())
-}
-
-/// Go `buildFullTextInfoWithCheck` (dcce6845eaa) for the generic,
-/// column-only projection: the hparser branch has no column-level parser
-/// grammar, so every column takes the index-level parser
-/// (`NormalizeLegacyFullTextParserName`; STANDARD when none is named).
-/// `checkIndexSpecs` has already refused a part that is not a column.
+/// Go `buildFullTextInfoWithCheck` (dcce6845eaa), `shared_parser` being the
+/// index's own `WITH PARSER`.
 fn build_full_text_info_with_check(
-    parts: &[KeyPart],
-    parser_name: &str,
+    parts: &[IndexPart],
+    shared_parser: Option<&tidb_ast::FullTextParserSpec>,
     table: &TableInfo,
 ) -> Refusal<tidb_model::index::FullTextIndexInfo> {
-    use tidb_model::index::full_text_parser_type;
-    check_full_text_supported_in_starter()?;
+    use tidb_model::index::{full_text_parser_sql_name, full_text_parser_type};
     let refusal = |message: String| {
         Err(DdlAdmissionError::from_terror(
             &tidb_dbterror::ERR_UNSUPPORTED_ADD_COLUMNAR_INDEX.fast_gen_by_args(&[message.into()]),
         ))
     };
+    let mut columns = Vec::with_capacity(parts.len());
     for part in parts {
-        if part.prefix_len != UNSPECIFIED_LENGTH {
+        let IndexPart::Column {
+            name,
+            prefix_len,
+            desc,
+            parsers,
+            ..
+        } = part
+        else {
+            return refusal("fulltext index must specify column names".to_owned());
+        };
+        if prefix_len.is_some() {
             return refusal("fulltext index does not support prefix length".to_owned());
         }
-        if part.desc {
+        if *desc {
             return refusal("fulltext index does not support DESC order".to_owned());
         }
+        columns.push((name, parsers));
     }
-    if parts.is_empty() {
+    if columns.is_empty() {
         return refusal("fulltext index must specify at least one column".to_owned());
     }
-    let shared_parser = if parser_name.is_empty() {
-        full_text_parser_type::STANDARD_V1
-    } else {
-        tidb_model::index::get_full_text_parser_type_by_sql_name(parser_name)
+    let has_column_parsers = columns.iter().any(|(_, parsers)| !parsers.is_empty());
+    if has_column_parsers && shared_parser.is_some() {
+        return refusal("fulltext index cannot mix index-level and column-level parser definitions".to_owned());
+    }
+    let shared_parser = match shared_parser {
+        Some(parser) => std::borrow::Cow::Borrowed(parser),
+        None => std::borrow::Cow::Owned(tidb_ast::FullTextParserSpec::of_type(full_text_parser_type::STANDARD_V1)),
     };
-    let shared_field_option = crate::index::build_full_text_index_field_option(shared_parser)
-        .map_err(DdlAdmissionError::from_mysql_error)?;
+    if !has_column_parsers {
+        // A bad index-level parser is refused before the columns are read.
+        crate::index::build_full_text_index_field_option(&shared_parser)
+            .map_err(DdlAdmissionError::from_mysql_error)?;
+    }
 
-    let mut seen_columns = std::collections::HashSet::with_capacity(parts.len());
-    let mut index_fields = Vec::with_capacity(parts.len());
-    for part in parts {
-        let name_l = tidb_hack::go_to_lower(&part.name);
+    let mut seen_columns = std::collections::HashSet::with_capacity(columns.len());
+    let mut index_fields = Vec::with_capacity(columns.len());
+    for (name, parsers) in columns {
+        let name_l = tidb_hack::go_to_lower(name);
         if !seen_columns.insert(name_l.clone()) {
-            return refusal(format!("duplicate fulltext index column {}", part.name));
+            return refusal(format!("duplicate fulltext index column {name}"));
         }
-        let Some(column) = table
-            .columns
-            .iter_deref()
-            .find(|column| column.read().name.lowercase() == name_l)
-        else {
+        let Some(column) = find_column_by_name(&name_l, table) else {
             return Err(DdlAdmissionError::from_terror(
                 &tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS
                     .gen_with_stack_by_args(&[name_l.into(), table.name.original().into()]),
             ));
         };
         let column = column.read();
-        crate::index::check_full_text_parser_column_type(&column, shared_parser)
-            .map_err(DdlAdmissionError::from_mysql_error)?;
-        index_fields.push(tidb_model::index::FullTextIndexFieldInfo {
-            column_id: column.id,
-            index_field_option: shared_field_option.clone(),
-        });
+        let parsers = if has_column_parsers {
+            parsers.as_slice()
+        } else {
+            std::slice::from_ref(shared_parser.as_ref())
+        };
+        if parsers.is_empty() {
+            return refusal("every fulltext index column must specify at least one parser".to_owned());
+        }
+        for (index, parser) in parsers.iter().enumerate() {
+            if parser.parser_type == full_text_parser_type::INVALID {
+                return refusal("fulltext index must specify a valid parser".to_owned());
+            }
+            crate::index::check_full_text_parser_column_type(&column, &parser.parser_type)
+                .map_err(DdlAdmissionError::from_mysql_error)?;
+            if parsers[..index].iter().any(|seen| seen.parser_type == parser.parser_type) {
+                return refusal(format!(
+                    "duplicate fulltext parser {} for column {}",
+                    full_text_parser_sql_name(&parser.parser_type),
+                    column.name.original()
+                ));
+            }
+            index_fields.push(tidb_model::index::FullTextIndexFieldInfo {
+                column_id: column.id,
+                index_field_option: crate::index::build_full_text_index_field_option(parser)
+                    .map_err(DdlAdmissionError::from_mysql_error)?,
+            });
+        }
     }
     Ok(tidb_model::index::FullTextIndexInfo {
-        parser_type: shared_parser.to_owned(),
+        parser_type: if has_column_parsers {
+            String::new()
+        } else {
+            shared_parser.parser_type.clone()
+        },
         index_fields: Some(index_fields),
     })
 }
@@ -1978,35 +2018,22 @@ fn build_inverted_info_with_check(
 pub fn build_columnar_info_with_check(
     columnar_index_type: ColumnarIndexType,
     parts: &[IndexPart],
-    parser_name: &str,
+    full_text_parser: Option<&tidb_ast::FullTextParserSpec>,
     table: &TableInfo,
 ) -> Refusal<ColumnarInfo> {
     match columnar_index_type {
         ColumnarIndexType::VECTOR => build_vector_info_with_check(parts, table),
         ColumnarIndexType::INVERTED => build_inverted_info_with_check(parts, table),
         _ => {
-            let key_parts: Vec<KeyPart> = parts
-                .iter()
-                .filter_map(|part| match part {
-                    IndexPart::Column {
-                        name,
-                        prefix_len,
-                        desc,
-                    } => Some(KeyPart {
-                        name: name.clone(),
-                        prefix_len: prefix_len.unwrap_or(UNSPECIFIED_LENGTH),
-                        desc: *desc,
-                    }),
-                    IndexPart::Expr { .. } => None,
-                })
-                .collect();
-            let full_text_info = build_full_text_info_with_check(&key_parts, parser_name, table)?;
-            let part = &key_parts[0];
+            let full_text_info = build_full_text_info_with_check(parts, full_text_parser, table)?;
+            let Some(IndexPart::Column { name, .. }) = parts.first() else {
+                unreachable!("a full-text index names its columns")
+            };
             Ok(ColumnarInfo {
                 full_text_info: Some(full_text_info),
-                column: CiString::from(part.name.as_str()),
-                length: part.prefix_len,
-                desc: part.desc,
+                column: CiString::from(name.as_str()),
+                length: UNSPECIFIED_LENGTH,
+                desc: false,
                 ..ColumnarInfo::default()
             })
         }
@@ -2032,7 +2059,7 @@ pub fn build_columnar_index_info(
     let columnar = build_columnar_info_with_check(
         columnar_index_type,
         parts,
-        index_option.parser_name.original(),
+        index_option.normalized_full_text_parser().as_deref(),
         table,
     )?;
     let columns: Vec<tidb_model::column::ColumnInfo> = table
@@ -2300,6 +2327,8 @@ pub fn hidden_index_column_info(
 /// (`ast.ColumnDef.Tp`, ALTER MATERIALIZED VIEW LOG ADD COLUMN), which the
 /// declared `ty` then does not override.
 pub fn build_added_column(
+    schema: &str,
+    table: &str,
     column: &ColumnDef,
     built_type: Option<&FieldType>,
     table_charset: &str,
@@ -2308,6 +2337,14 @@ pub fn build_added_column(
     enable_check_constraint: bool,
     generated_preceding: &[ColumnInfo],
 ) -> Refusal<ColumnInfo> {
+    // Go `checkAndCreateNewColumn`, before `CreateNewColumn`.
+    match built_type {
+        Some(built) => check_column_attributes(&column.name, built)?,
+        None => check_column_attributes(
+            &column.name,
+            &build_field_type(&column.name, &column.ty, table_charset, table_collate)?,
+        )?,
+    }
     // Go `CreateNewColumn`: a default that calls one of these would give the
     // existing rows a value no replica can reproduce, so it is refused before
     // the column is built.
@@ -2344,6 +2381,8 @@ pub fn build_added_column(
             _ => {}
         }
     }
+    crate::generated_column::find_depended_column_names(schema, table, column)
+        .map_err(default_admission_error)?;
     let (mut info, _constraints) = build_column(
         0,
         column,
@@ -2403,6 +2442,7 @@ pub fn new_modified_column(
     context: &tidb_metabuild::Context,
 ) -> Refusal<ColumnInfo> {
     let field_type = build_column_field_type(column, table_charset, table_collate, context)?;
+    check_column_attributes(&column.name, &field_type)?;
     Ok(ColumnInfo {
         id: 0,
         name: CiString::from(column.name.as_str()),
@@ -2548,6 +2588,17 @@ pub fn process_modify_column_options_of(
             ColumnOption::Collate(collate) => field_type.set_collation_name(collate.clone()),
             ColumnOption::Reference(_) => return Err(unsupported("can't modify with references")),
             ColumnOption::Check(_) => return Err(unsupported("can't modify with check")),
+            ColumnOption::Srid(_) => {
+                // A geometry column was refused with its attributes.
+                if field_type.code() != FieldTypeCode::Geometry {
+                    return Err(DdlAdmissionError::from_terror(
+                        &tidb_dbterror::ERR_WRONG_USAGE.gen_with_stack_by_args(&[
+                            "SRID".into(),
+                            "non-geometry column".into(),
+                        ]),
+                    ));
+                }
+            }
             // Handled by `checkAutoRandom` later.
             ColumnOption::AutoRandom(_) => {}
             // Go's default arm names the `ast.ColumnOptionType` number.
@@ -2601,7 +2652,8 @@ pub fn process_modify_column_options_of(
     if let Some(staged_default) = staged_default {
         persist_column_default(&name, info, staged_default, context)?;
     }
-    Ok(())
+    crate::column_field_type::check_column_field_length(&info.field_type, &name)
+        .map_err(|error| DdlAdmissionError::from_terror(&error))
 }
 
 /// Go `ProcessModifyColumnOptions`' restore flags for a generated
@@ -2957,7 +3009,7 @@ fn built_column_field_type(
 /// `OverwriteCollationWithBinaryFlag` over the table's pair, the type with its
 /// flen and decimal (`setCharsetCollationFlenDecimal`, which also turns a
 /// too-long VARCHAR into a TEXT outside strict mode), the deprecated display
-/// width warning, and `checkColumnAttributes`.
+/// width warning.
 fn build_column_field_type(
     column: &ColumnDef,
     table_charset: &str,
@@ -3014,12 +3066,15 @@ fn build_column_field_type(
             ));
         }
     }
-    // Go `checkColumnAttributes` -- each refusal carries go's own errno and
-    // text (1426/1427/3505); flattening them to a generic 1105 turned them
-    // into a Rust Debug leak on the wire.
-    crate::column_field_type::check_column_attributes(&field_type)
-        .map_err(|error| DdlAdmissionError::from_mysql_error(error.refusal(name)))?;
     Ok(field_type)
+}
+
+/// Go `checkColumnAttributes`, which ADD COLUMN and MODIFY COLUMN run on the
+/// declared type and CREATE TABLE on the whole table
+/// ([`check_table_info_valid_extra`]).
+fn check_column_attributes(name: &str, field_type: &FieldType) -> Refusal<()> {
+    crate::column_field_type::check_column_attributes(field_type)
+        .map_err(|error| DdlAdmissionError::from_mysql_error(error.refusal(name)))
 }
 
 /// Go `buildColumnAndConstraint` + `columnDefToCol` for one column.
@@ -3051,6 +3106,10 @@ fn build_column(
         Some(built) => built_column_field_type(&column.name, built.clone(), table_charset, table_collate, context)?,
         None => build_column_field_type(column, table_charset, table_collate, context)?,
     };
+    // Go `columnDefToCol` refuses a geometry column before its options.
+    if field_type.code() == FieldTypeCode::Geometry {
+        check_column_attributes(name, &field_type)?;
+    }
     // Go `checkColumnValueConstraint` (1291 for a duplicate ENUM/SET member),
     // asked of the declared type, as this builder always has.
     crate::column_field_type::check_column_value_constraint(&field_type)
@@ -3116,7 +3175,7 @@ fn build_column(
                             invisible: false,
                             global: inline.global,
                             index_type: None,
-                            parser_name: String::new(),
+                            full_text_parser: None,
                             condition: None,
                             keys: Vec::new(),
                         },
@@ -3141,7 +3200,7 @@ fn build_column(
                             invisible: false,
                             global: inline.global,
                             index_type: None,
-                            parser_name: String::new(),
+                            full_text_parser: None,
                             condition: None,
                             keys: Vec::new(),
                         },
@@ -3205,6 +3264,17 @@ fn build_column(
                     )));
                 }
                 field_type.add_flags(FieldTypeFlags::AUTO_INCREMENT | FieldTypeFlags::NOT_NULL);
+            }
+            ColumnOption::Srid(_) => {
+                // A geometry column was refused with its attributes.
+                if field_type.code() != FieldTypeCode::Geometry {
+                    return Err(DdlAdmissionError::from_terror(
+                        &tidb_dbterror::ERR_WRONG_USAGE.gen_with_stack_by_args(&[
+                            "SRID".into(),
+                            "non-geometry column".into(),
+                        ]),
+                    ));
+                }
             }
             // The persisted bit layout is validated and installed after the
             // clustered handle has been selected, because that decision is
@@ -3367,6 +3437,8 @@ fn build_column(
     if let Some(staged_default) = staged_default {
         persist_column_default(name, &mut info, staged_default, context)?;
     }
+    crate::column_field_type::check_column_field_length(&info.field_type, name)
+        .map_err(|error| DdlAdmissionError::from_terror(&error))?;
     Ok((info, constraints))
 }
 
@@ -3451,20 +3523,24 @@ pub fn alter_column(
 /// under STRICT_TRANS_TABLES even though MODIFY COLUMN accepts the same
 /// spelling.
 pub fn recheck_column_default_in_reorg_context(info: &ColumnInfo) -> Refusal<()> {
-    // An expression default or a clock marker has no literal to convert;
-    // Go's `getColDefaultValue` evaluates it (`GetTimeValue` takes
-    // CURRENT_TIMESTAMP and CURRENT_DATE on a time column), which cannot fail
-    // here once the session pass admitted it.
-    if info.default_is_expr || tidb_table::table_from_meta::stored_clock_marker(info).is_some() {
+    // A clock marker has no literal to convert; Go's `getColDefaultValue`
+    // evaluates it (`GetTimeValue` takes CURRENT_TIMESTAMP and CURRENT_DATE on
+    // a time column), which cannot fail here once the session pass admitted it.
+    if !info.default_is_expr && tidb_table::table_from_meta::stored_clock_marker(info).is_some() {
         return Ok(());
     }
-    let Some(text) = info.get_default_value().builtin_string().cloned() else {
+    // The job's arguments are JSON, and the check reads `DefaultValue` from
+    // them, where each byte of a BIT default that is not UTF-8 is U+FFFD.
+    let Some(text) = info.default_value.builtin_string().map(|text| {
+        tidb_goruntime::decode_go_utf8_lossy(text.as_bytes())
+    }) else {
         return Ok(());
     };
     if matches!(
         info.field_type.code(),
         FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp
-    ) && text.as_bytes().eq_ignore_ascii_case(b"CURRENT_DATE")
+    ) && !info.default_is_expr
+        && text.eq_ignore_ascii_case("CURRENT_DATE")
     {
         return Ok(());
     }
@@ -3492,8 +3568,9 @@ pub fn recheck_column_default_in_reorg_context(info: &ColumnInfo) -> Refusal<()>
             ),
         ));
     }
-    // `checkDefaultValue` runs only when the column keeps a default.
-    if info.field_type.has_flag(FieldTypeFlags::NO_DEFAULT_VALUE) {
+    // `checkDefaultValue` runs only when the column keeps a default, and does
+    // not evaluate an expression.
+    if info.field_type.has_flag(FieldTypeFlags::NO_DEFAULT_VALUE) || info.default_is_expr {
         return Ok(());
     }
     crate::column_defaults::check_default_value(
@@ -3729,7 +3806,7 @@ fn build_table(
                 build_columnar_info_with_check(
                     columnar_index_type,
                     &constraint.keys,
-                    &constraint.parser_name,
+                    constraint.full_text_parser.as_ref(),
                     &table,
                 )?,
             )),
@@ -4205,8 +4282,7 @@ mod tests {
     }
 }
 
-/// Go `index_full_text_test.go` (dcce6845eaa) for the syntax the hparser
-/// grammar has: the index-level parser shared by every column.
+/// Go `index_full_text_test.go`.
 #[cfg(test)]
 mod full_text_tests {
     use super::*;
@@ -4302,39 +4378,43 @@ mod full_text_tests {
     /// and PATH_HIERARCHY store their defaults.
     #[test]
     fn test_build_full_text_index_field_option_defaults() {
-        let ngram = crate::index::build_full_text_index_field_option(full_text_parser_type::NGRAM_V1).unwrap();
+        let ngram = crate::index::build_full_text_index_field_option(&spec("NGRAM")).unwrap();
         assert!(ngram.enable_bm25);
         let options = ngram.ngram.unwrap();
         assert_eq!((options.min_gram, options.max_gram, options.lower_case), (3, 3, true));
         assert_eq!(options.granularity, "WORD");
         let path =
-            crate::index::build_full_text_index_field_option(full_text_parser_type::PATH_HIERARCHY_V1).unwrap();
+            crate::index::build_full_text_index_field_option(&spec("PATH_HIERARCHY")).unwrap();
         assert_eq!(path.path_hierarchy.unwrap().delimiter, "/");
-        let standard = crate::index::build_full_text_index_field_option(full_text_parser_type::STANDARD_V1).unwrap();
+        let standard = crate::index::build_full_text_index_field_option(&spec("STANDARD")).unwrap();
         assert!(standard.ngram.is_none() && standard.path_hierarchy.is_none());
-        let error = crate::index::build_full_text_index_field_option(full_text_parser_type::INVALID).unwrap_err();
+        let error = crate::index::build_full_text_index_field_option(&spec("nosuch")).unwrap_err();
         assert_eq!(error.message, "Unsupported add columnar index: fulltext index must specify a valid parser");
     }
 
-    fn key_part(name: &str) -> KeyPart {
-        KeyPart {
+    fn spec(name: &str) -> tidb_ast::FullTextParserSpec {
+        tidb_ast::FullTextParserSpec::by_sql_name(name)
+    }
+
+    fn key_part(name: &str) -> IndexPart {
+        with_parsers(name, Vec::new())
+    }
+
+    fn with_parsers(name: &str, parsers: Vec<tidb_ast::FullTextParserSpec>) -> IndexPart {
+        IndexPart::Column {
+            qualifier: Default::default(),
             name: name.to_owned(),
-            prefix_len: UNSPECIFIED_LENGTH,
+            prefix_len: None,
             desc: false,
+            parsers,
         }
     }
 
     /// Go `TestBuildFullTextInfoLegacySharedParser` and
     /// `TestBuildFullTextInfoAllowsOverlappingIndexes` with the index-level
-    /// parser; starter mode is NextGen-only, as Go's `setupStarterFTSTest`
-    /// skips.
+    /// parser.
     #[test]
     fn test_build_full_text_info_shared_parser() {
-        if !tidb_config_kerneltype::is_next_gen() {
-            return;
-        }
-        let previous = tidb_config_deploymode::get();
-        tidb_config_deploymode::set(tidb_config_deploymode::Mode::Starter).unwrap();
         let mut table = TableInfo {
             name: tidb_ast::CiString::new("t"),
             ..Default::default()
@@ -4345,7 +4425,7 @@ mod full_text_tests {
         ]);
         let parts = [key_part("col1"), key_part("col2")];
 
-        let info = build_full_text_info_with_check(&parts, "", &table).unwrap();
+        let info = build_full_text_info_with_check(&parts, None, &table).unwrap();
         assert_eq!(info.parser_type, full_text_parser_type::STANDARD_V1);
         let fields = info.index_fields.unwrap();
         assert_eq!(fields.iter().map(|field| field.column_id).collect::<Vec<_>>(), [1, 2]);
@@ -4353,13 +4433,13 @@ mod full_text_tests {
             .iter()
             .all(|field| field.index_field_option.analyzer_type == full_text_parser_type::STANDARD_V1));
 
-        let info = build_full_text_info_with_check(&parts[..1], "MULTILINGUAL", &table).unwrap();
+        let info = build_full_text_info_with_check(&parts[..1], Some(&spec("MULTILINGUAL")), &table).unwrap();
         assert_eq!(info.parser_type, full_text_parser_type::MULTILINGUAL_V1);
         let fields = info.index_fields.unwrap();
         assert_eq!(fields[0].index_field_option.analyzer_type, full_text_parser_type::MULTILINGUAL_V1);
         assert!(fields[0].index_field_option.ngram.is_none());
 
-        let info = build_full_text_info_with_check(&parts, "ngram", &table).unwrap();
+        let info = build_full_text_info_with_check(&parts, Some(&spec("ngram")), &table).unwrap();
         assert_eq!(info.index_fields.unwrap()[1].index_field_option.ngram.as_ref().unwrap().min_gram, 3);
         // Each column is checked against the shared parser.
         let mut binary_table = table.clone();
@@ -4368,23 +4448,153 @@ mod full_text_tests {
             "col1",
             FieldType::new(FieldTypeCode::Blob),
         )]);
-        build_full_text_info_with_check(&parts[..1], "STANDARD", &binary_table).unwrap();
-        let error = build_full_text_info_with_check(&parts[..1], "NGRAM", &binary_table).unwrap_err().reason;
+        build_full_text_info_with_check(&parts[..1], Some(&spec("STANDARD")), &binary_table).unwrap();
+        let error = build_full_text_info_with_check(&parts[..1], Some(&spec("NGRAM")), &binary_table).unwrap_err().reason;
         assert!(error.contains("non-binary string-like column"), "{error}");
 
-        let refusal = |parts: &[KeyPart], parser: &str| {
-            build_full_text_info_with_check(parts, parser, &table).unwrap_err().reason
+        let refusal = |parts: &[IndexPart], parser: &str| {
+            let parser = (!parser.is_empty()).then(|| spec(parser));
+            build_full_text_info_with_check(parts, parser.as_ref(), &table).unwrap_err().reason
         };
         assert!(refusal(&[key_part("col1"), key_part("COL1")], "").contains("duplicate fulltext index column COL1"));
         assert!(refusal(&[], "").contains("fulltext index must specify at least one column"));
         assert!(refusal(&[key_part("col1")], "bogus").contains("fulltext index must specify a valid parser"));
-        let mut prefixed = key_part("col1");
-        prefixed.prefix_len = 3;
-        assert!(refusal(&[prefixed], "").contains("fulltext index does not support prefix length"));
-        let mut desc = key_part("col1");
-        desc.desc = true;
-        assert!(refusal(&[desc], "").contains("fulltext index does not support DESC order"));
-        tidb_config_deploymode::set(previous).unwrap();
+        let ordered = |prefix_len, desc| IndexPart::Column {
+            qualifier: Default::default(),
+            name: "col1".to_owned(),
+            prefix_len,
+            desc,
+            parsers: Vec::new(),
+        };
+        assert!(refusal(&[ordered(Some(3), false)], "").contains("fulltext index does not support prefix length"));
+        assert!(refusal(&[ordered(None, true)], "").contains("fulltext index does not support DESC order"));
+    }
+
+    fn two_columns() -> TableInfo {
+        TableInfo {
+            name: tidb_ast::CiString::new("t"),
+            columns: tidb_model::go_runtime::GoSharedPointerSlice::from(vec![
+                column(20, "col1", FieldType::new(FieldTypeCode::Varchar)),
+                column(10, "col2", text()),
+            ]),
+            ..Default::default()
+        }
+    }
+
+    /// Go `TestBuildFullTextInfoWithPerColumnParsers`.
+    #[test]
+    fn test_build_full_text_info_with_per_column_parsers() {
+        let ngram = tidb_ast::FullTextParserSpec {
+            ngram: Some(tidb_ast::FullTextNgramParserParams {
+                min_gram: Some(2),
+                max_gram: Some(4),
+                ..Default::default()
+            }),
+            ..spec("NGRAM")
+        };
+        let path = tidb_ast::FullTextParserSpec {
+            path_hierarchy: Some(tidb_ast::FullTextPathHierarchyParserParams {
+                delimiter: Some("/".to_owned()),
+            }),
+            ..spec("PATH_HIERARCHY")
+        };
+        let parts = [
+            with_parsers("col1", vec![spec("MULTILINGUAL"), ngram]),
+            with_parsers("col2", vec![spec("EXACT"), path]),
+        ];
+        let info = build_full_text_info_with_check(&parts, None, &two_columns()).unwrap();
+        assert_eq!(info.parser_type, "");
+        let fields = info.index_fields.unwrap();
+        assert_eq!(
+            fields
+                .iter()
+                .map(|field| (field.column_id, field.index_field_option.analyzer_type.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (20, full_text_parser_type::MULTILINGUAL_V1),
+                (20, full_text_parser_type::NGRAM_V1),
+                (10, full_text_parser_type::EXACT_VALUE_V1),
+                (10, full_text_parser_type::PATH_HIERARCHY_V1),
+            ]
+        );
+        let ngram = fields[1].index_field_option.ngram.as_ref().unwrap();
+        assert_eq!((ngram.min_gram, ngram.max_gram), (2, 4));
+        assert_eq!(fields[3].index_field_option.path_hierarchy.as_ref().unwrap().delimiter, "/");
+    }
+
+    /// Go `TestBuildFullTextInfoRejectsInvalidParserAssignments`.
+    #[test]
+    fn test_build_full_text_info_rejects_invalid_parser_assignments() {
+        let exact_with_ngram = tidb_ast::FullTextParserSpec {
+            ngram: Some(Default::default()),
+            ..spec("EXACT")
+        };
+        for (parts, shared, message) in [
+            (
+                vec![with_parsers("col1", vec![spec("EXACT")])],
+                Some(spec("STANDARD")),
+                "cannot mix index-level and column-level parser definitions",
+            ),
+            (
+                vec![with_parsers("col1", vec![spec("EXACT")]), key_part("col2")],
+                None,
+                "every fulltext index column must specify at least one parser",
+            ),
+            (
+                vec![key_part("col1"), key_part("col1")],
+                None,
+                "duplicate fulltext index column col1",
+            ),
+            (
+                vec![with_parsers("col1", vec![spec("EXACT"), spec("EXACT")])],
+                None,
+                "duplicate fulltext parser EXACT for column col1",
+            ),
+            (
+                vec![with_parsers("col1", vec![exact_with_ngram])],
+                None,
+                "fulltext parser EXACT does not support parameters",
+            ),
+        ] {
+            let error = build_full_text_info_with_check(&parts, shared.as_ref(), &two_columns()).unwrap_err().reason;
+            assert!(error.contains(message), "{error}");
+        }
+    }
+
+    /// Go `TestBuildFullTextParserOptions`.
+    #[test]
+    fn test_build_full_text_parser_options() {
+        let ngram = |params: tidb_ast::FullTextNgramParserParams| {
+            crate::index::build_full_text_index_field_option(&tidb_ast::FullTextParserSpec {
+                ngram: Some(params),
+                ..spec("NGRAM")
+            })
+            .map(|option| option.ngram.unwrap())
+        };
+        let option = ngram(tidb_ast::FullTextNgramParserParams {
+            min_gram: Some(3),
+            max_gram: Some(5),
+            granularity: Some("char".to_owned()),
+            lower_case: Some(false),
+        })
+        .unwrap();
+        assert_eq!((option.min_gram, option.max_gram, option.lower_case), (3, 5, false));
+        assert_eq!(option.granularity, "CHAR");
+        let error = ngram(tidb_ast::FullTextNgramParserParams {
+            max_gram: Some(6),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(error.message.contains("MAX_GRAM must be less than or equal to 5"), "{}", error.message);
+
+        let path = crate::index::build_full_text_index_field_option(&tidb_ast::FullTextParserSpec {
+            path_hierarchy: Some(tidb_ast::FullTextPathHierarchyParserParams {
+                delimiter: Some(".".to_owned()),
+            }),
+            ..spec("PATH_HIERARCHY")
+        })
+        .unwrap();
+        assert_eq!(path.path_hierarchy.unwrap().delimiter, ".");
     }
 
     #[test]

@@ -96,6 +96,7 @@ async fn build_batch_cop_tasks<S: tikv_client::PdClient>(
         ranges_for_each_physical_table,
         partition_ids,
         ctx,
+        req.requires_fts,
         false,
         false,
         0,
@@ -157,6 +158,7 @@ pub fn send_batch<S: tikv_client::PdClient + 'static>(
             .unzip()
     };
     let mut bo = crate::cop_client::new_backoffer_with_vars(
+        cancellation.client().clone(),
         crate::batch_cop_tasks::COP_BUILD_TASK_MAX_BACKOFF,
         request.variables(),
     );
@@ -209,6 +211,7 @@ pub fn send_batch<S: tikv_client::PdClient + 'static>(
         store: store.clone(),
         start_ts,
         cancellation,
+        vars: request.variables(),
         resp_chan: receiver,
         workers,
         closed: false,
@@ -219,7 +222,7 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
     /// The statement's stop, else `error`.
     fn after_stop(&self, error: QueryResponseError) -> QueryResponseError {
         if self.cancellation.is_cancelled() {
-            return QueryResponseError::Cancelled;
+            return crate::cop_client::cancelled_error(self.vars.as_deref());
         }
         error
     }
@@ -233,7 +236,7 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
                 bo_max_sleep = 2;
             }
         });
-        let mut bo = crate::cop_client::new_backoffer_with_vars(bo_max_sleep, self.vars.clone());
+        let mut bo = crate::cop_client::new_backoffer_with_vars(self.cancellation.client().clone(), bo_max_sleep, self.vars.clone());
         let mut tasks = vec![task];
         let mut idx = 0;
         while idx < tasks.len() {
@@ -366,7 +369,6 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
         let sent = mpp_setup(
             Some(&self.ctx),
             Some(MPP_RECEIVE_TIMEOUT),
-            "batch coprocessor",
             send_mpp::<_, _, BatchCoprocessorStreamResponse>(
                 &target.store,
                 &target.address,
@@ -387,7 +389,7 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
                 // error; an exhausted TiFlash RPC backoff is the server
                 // timeout.
                 if error.canceled() {
-                    return Err(QueryResponseError::Source(error.cause()));
+                    return Err(QueryResponseError::Source(error.cause().to_string()));
                 }
                 Err(sql_error(&tidb_kv::tikv_errors::ERR_TI_FLASH_SERVER_TIMEOUT))
             }
@@ -410,7 +412,6 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
             let received = mpp_setup(
                 Some(&self.ctx),
                 None,
-                "batch coprocessor recv",
                 response.message(),
             )
             .await;
@@ -424,13 +425,21 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
                         bo,
                         &self.ctx,
                         tikv_client::retry::BO_TIKV_RPC,
-                        error.to_string(),
+                        format!("recv stream response error: {error}, task store addr: {}", task.address),
                     )
                     .await
                     {
                         return Err(QueryResponseError::Source(error.to_string()));
                     }
                     // No coprocessor.Response for network error, rebuild task based on the last success one.
+                    tidb_logutil::bg_logger().info(
+                        if matches!(error.cause(), tikv_client::Error::ContextCanceled) {
+                            "stream recv timeout"
+                        } else {
+                            "stream unknown error"
+                        },
+                        &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                    );
                     return Err(sql_error(&tidb_kv::tikv_errors::ERR_TI_FLASH_SERVER_TIMEOUT));
                 }
             }
@@ -445,15 +454,28 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
         bo: &Backoffer,
     ) -> Result<(), QueryResponseError> {
         if !response.other_error.is_empty() {
-            return Err(QueryResponseError::Source(format!(
-                "other error: {}",
-                response.other_error
-            )));
+            let error = format!("other error: {}", response.other_error);
+            tidb_logutil::bg_logger().warn(
+                "other error",
+                &[
+                    tidb_log::Field::new("txnStartTS", tidb_log::Value::U64(self.req.start_ts)),
+                    tidb_log::Field::new("storeAddr", tidb_log::Value::Str(task.address.clone())),
+                    tidb_log::Field::new("error", tidb_log::Value::Str(error.clone())),
+                ],
+            );
+            return Err(QueryResponseError::Source(error));
         }
         if !response.retry_regions.is_empty() {
             // multiple regions are stale and need to be refreshed
             let stale = response.retry_regions.len().min(MAX_INVALIDATED_RETRY_REGIONS);
-            invalidate_mpp_retry_regions(&self.store, &response.retry_regions[..stale]).await;
+            tidb_logutil::bg_logger().info(
+                "multiple regions are stale and need to be refreshed",
+                &[tidb_log::Field::new("region size", tidb_log::Value::I64(response.retry_regions.len() as i64))],
+            );
+            invalidate_mpp_retry_regions(&self.store, &response.retry_regions[..stale], stale).await;
+            if stale == MAX_INVALIDATED_RETRY_REGIONS {
+                tidb_logutil::bg_logger().info("stale regions are too many, so we omit the rest ones", &[]);
+            }
             return Ok(());
         }
         // Go `handleCollectExecutionInfo`: under execution-info collection,
@@ -483,6 +505,8 @@ pub struct BatchCopIterator<S: tikv_client::PdClient> {
     start_ts: u64,
     /// Go `ctx`'s `Done`.
     cancellation: Arc<CancelHandle>,
+    /// Go `b.vars`.
+    vars: Option<Arc<tikv_client::Variables>>,
     /// Go `respChan`: Batch results are stored in respChan.
     resp_chan: tokio::sync::mpsc::Receiver<Result<QueryResultSubset, QueryResponseError>>,
     /// Go `wg`'s goroutines, which `rpcCancel` stops.
@@ -499,10 +523,11 @@ impl<S: tikv_client::PdClient> BatchCopIterator<S> {
     ) -> Result<Option<Result<QueryResultSubset, QueryResponseError>>, QueryResponseError> {
         let cancellation = &self.cancellation;
         let resp_chan = &mut self.resp_chan;
+        let vars = self.vars.as_deref();
         self.store.block_on(async move {
             loop {
                 if cancellation.is_cancelled() {
-                    return Err(QueryResponseError::Cancelled);
+                    return Err(crate::cop_client::cancelled_error(vars));
                 }
                 tokio::select! {
                     biased;

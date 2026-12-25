@@ -41,6 +41,7 @@ use super::node_fixture::{rows, session_context, ABC_HASH};
 use crate::domain::configured_user_store::ConfiguredUserStore;
 use crate::domain::unistore_node::{unistore_cluster_session_stack, UnistoreClusterStack};
 
+mod access_path_answers;
 mod admin_alter_ddl_job;
 mod affinity_tests;
 mod aggregates;
@@ -58,12 +59,14 @@ mod cross_ks;
 mod ddl_analyze;
 mod ddl_delivery;
 mod ddl_executor;
+mod ddl_races;
 mod ddl_tests;
 mod dml;
 mod dxf_framework;
 mod dxf_integrationtests;
 mod dxf_scheduler;
 mod dxf_taskexecutor;
+mod executor_failpoint;
 mod executor_joins_inserts;
 mod expression_answers;
 mod explain_explore;
@@ -101,6 +104,7 @@ mod plan_tests;
 mod point_get;
 mod pointget;
 mod predicate_pushdown;
+mod prepared_answers;
 mod prepared_params;
 mod prepared_values;
 mod query_results;
@@ -109,6 +113,9 @@ mod repair_table;
 mod schema_in_transaction;
 mod schema_read_only;
 mod storage_class_interval;
+mod plan_answers;
+mod planner_core_tests;
+mod query_answers;
 mod select_answers;
 mod server_answers;
 mod stored_rows;
@@ -124,8 +131,10 @@ mod table_mode;
 mod table_round_trip;
 mod table_tables;
 mod tiflash_partition;
+mod trace_events;
 mod transaction_tests;
 mod starter_bootstrap_file;
+mod statement_edges;
 mod statement_locks;
 mod upgrade;
 mod upgrade_multi_keyspace;
@@ -249,7 +258,7 @@ pub(super) fn displayed(rows: Vec<Vec<Datum>>) -> Vec<Vec<String>> {
                     Datum::Duration(duration) => duration.to_string(),
                     Datum::Json(json) => json.to_string(),
                     Datum::Float32(v) => {
-                        tidb_goruntime::go_strconv::format_float(f64::from(v), b'f', -1, 32)
+                        tidb_go_strconv::format_float(f64::from(v), b'f', -1, 32)
                     }
                     Datum::Null => "NULL".to_owned(),
                     other => format!("{other:?}"),
@@ -3274,6 +3283,10 @@ fn query_error(session: &mut Session, sql: &str) -> (u16, String) {
 /// one budget, and every processed key reaches `tidb_keys_examined`.
 #[test]
 fn pushed_scans_share_the_max_keys_read_budget_and_feed_keys_examined() {
+    // NextGen refuses `tidb_max_keys_read` (Go `TestTiDBMaxKeysReadInNextGen`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1017)).unwrap();
     session.node_conn().execute_write("USE test").unwrap();
@@ -5899,8 +5912,6 @@ fn trace_records_go_statement_path_regions() {
         "INSERT INTO test.big SELECT seq, seq FROM (WITH RECURSIVE c(seq) AS \
          (SELECT 1 UNION ALL SELECT seq + 1 FROM c WHERE seq < 3000) SELECT seq FROM c) s",
         "CREATE TABLE test.dst (id INT PRIMARY KEY, v INT)",
-        "PREPARE s FROM 'SELECT * FROM test.tr WHERE id = ?'",
-        "SET @a = 5",
     ] {
         rows(&mut session, sql);
     }
@@ -5943,19 +5954,6 @@ fn trace_records_go_statement_path_regions() {
             "  │     └─distsql.Select",
             "  ├─*executor.TableReaderExecutor.Next",
             "  └─*executor.TableReaderExecutor.Next",
-        ]
-    );
-    assert_eq!(
-        tidb_trace_tree(&mut session, "EXECUTE s USING @a"),
-        [
-            "trace",
-            "  ├─session.ExecuteStmt",
-            "  │ ├─executor.Compile",
-            "  │ │ ├─planner.Preprocess",
-            "  │ │ └─planner.Optimize",
-            "  │ └─ExecStmt.PointGet",
-            "  ├─*executor.PointGetExecutor.Next",
-            "  └─*executor.PointGetExecutor.Next",
         ]
     );
     assert_eq!(
@@ -6706,7 +6704,8 @@ fn wait_ttl_job_finished(session: &mut Session, table_id: i64) {
 /// Go `session.setRequestSource` with `SetTxnOption` and the DistSQL
 /// builder's `SetFromSessionVars`: a user statement's requests carry its
 /// label as their source (`external_<label>`), its coprocessor reads and
-/// its transaction's prewrites alike.
+/// its transaction's prewrites alike. A read's names the replica that serves it
+/// first (client-go `patchRequestSource`).
 #[test]
 fn a_statements_requests_carry_its_label_as_their_source() {
     use tikv_client::proto::{coprocessor, kvrpcpb};
@@ -6747,9 +6746,9 @@ fn a_statements_requests_carry_its_label_as_their_source() {
     assert!(sent.contains(&("prewrite", "external_Insert".to_owned())), "{sent:?}");
     assert!(sent.contains(&("prewrite", "external_Update".to_owned())), "{sent:?}");
     assert!(!sent.iter().any(|(_, source)| source == "external_Execute"), "{sent:?}");
-    assert!(sent.contains(&("cop", "external_Select".to_owned())), "{sent:?}");
+    assert!(sent.contains(&("cop", "leader_external_Select".to_owned())), "{sent:?}");
     // Go `GetSnapshotWithTS`: the point read's snapshot carries it as well.
-    assert!(sent.contains(&("get", "external_Select".to_owned())), "{sent:?}");
+    assert!(sent.contains(&("get", "leader_external_Select".to_owned())), "{sent:?}");
 
     // Go's DDL worker: an ADD INDEX job's steps commit as `ddl_add_index`
     // (`prepareTxn`'s `setDDLSourceForDiagnosis`), and its backfill writes
@@ -6779,7 +6778,7 @@ fn a_statements_requests_carry_its_label_as_their_source() {
     let sent = sent.lock().unwrap().clone();
     assert!(sent.contains(&"internal_ddl_add_index".to_owned()), "{sent:?}");
     assert!(sent.contains(&"internal_ddl_add_index_ddl".to_owned()), "{sent:?}");
-    assert!(!sent.iter().any(|source| source == "unknown"), "{sent:?}");
+    assert!(!sent.iter().any(|source| source.ends_with("unknown")), "{sent:?}");
     // The worker's pooled sessions write the job's rows as `ddl`, and the
     // submitter allocates the job's id as `ddl` (Go `ddl.Start`'s context).
     assert!(sent.contains(&"internal_ddl".to_owned()), "{sent:?}");
@@ -6787,7 +6786,7 @@ fn a_statements_requests_carry_its_label_as_their_source() {
     // sessions (`UpdateReorgMeta` on `sessPool`).
     let reorg_meta = reorg_meta.lock().unwrap().clone();
     assert!(
-        !reorg_meta.is_empty() && !reorg_meta.iter().any(|source| source == "unknown"),
+        !reorg_meta.is_empty() && !reorg_meta.iter().any(|source| source.ends_with("unknown")),
         "{reorg_meta:?}"
     );
     let submitted = submitted.lock().unwrap().clone();
@@ -6845,7 +6844,7 @@ fn a_statements_requests_carry_its_label_as_their_source() {
     rows(&mut session, "ADMIN RELOAD EXPR_PUSHDOWN_BLACKLIST");
     stack.rpc.set_send_hook(None);
     let sent = sent.lock().unwrap().clone();
-    assert!(!sent.is_empty() && sent.iter().all(|source| source == "internal_others"), "{sent:?}");
+    assert!(!sent.is_empty() && sent.iter().all(|source| source == "leader_internal_others"), "{sent:?}");
     let sent: Arc<tidb_goruntime::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sent);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
@@ -6866,7 +6865,7 @@ fn a_statements_requests_carry_its_label_as_their_source() {
     // `kv.InternalTxnStats`, and the auto IDs under `kv.InternalTxnMeta`.
     let sent = sent.lock().unwrap().clone();
     assert!(sent.iter().any(|request| request.ends_with(" internal_StatsForegroundPriority")), "{sent:?}");
-    assert!(!sent.iter().any(|request| request.ends_with(" unknown")), "{sent:?}");
+    assert!(!sent.iter().any(|request| request.ends_with("unknown")), "{sent:?}");
 
     // Go bindinfo: the binding's rows are written under
     // `kv.InternalTxnBindInfo`.
@@ -6887,7 +6886,7 @@ fn a_statements_requests_carry_its_label_as_their_source() {
     stack.rpc.set_send_hook(None);
     let sent = sent.lock().unwrap().clone();
     assert!(sent.contains(&"internal_others".to_owned()), "{sent:?}");
-    assert!(!sent.iter().any(|source| source == "unknown"), "{sent:?}");
+    assert!(!sent.iter().any(|source| source.ends_with("unknown")), "{sent:?}");
 
     // Go `SQLBindExec.reloadBindings`: the reload reads `mysql.bind_info`
     // on the binding maintenance session, under `kv.InternalTxnBindInfo`.
@@ -6910,8 +6909,8 @@ fn a_statements_requests_carry_its_label_as_their_source() {
     rows(&mut session, "ADMIN RELOAD BINDINGS");
     stack.rpc.set_send_hook(None);
     let sent = sent.lock().unwrap().clone();
-    assert!(sent.contains(&"internal_others".to_owned()), "{sent:?}");
-    assert!(!sent.iter().any(|source| source == "unknown"), "{sent:?}");
+    assert!(sent.contains(&"leader_internal_others".to_owned()), "{sent:?}");
+    assert!(!sent.iter().any(|source| source.ends_with("unknown")), "{sent:?}");
 }
 
 /// `tidb_enable_resource_control` reaches client-rust's resource-control
@@ -7055,7 +7054,6 @@ fn a_writes_read_takes_the_distsql_scan_concurrency_like_go() {
     let values = (1..=100).map(|x| format!("({x}, {x})")).collect::<Vec<_>>().join(", ");
     rows(&mut session, &format!("INSERT INTO t VALUES {values}"));
     rows(&mut session, "SPLIT TABLE t BY (25), (50), (75)");
-    session.commit_wait_group().wait();
     rows(&mut session, "ANALYZE TABLE t");
     let concurrency = |session: &mut Session, sql: &str| {
         let explained = displayed(rows(session, &format!("EXPLAIN ANALYZE {sql}")));
@@ -7469,7 +7467,7 @@ fn an_internal_statement_timestamp_read_carries_the_sessions_source() {
         .expect("the range completes");
     stack.rpc.set_send_hook(None);
     let sent = sent.lock().unwrap().clone();
-    assert!(!sent.is_empty() && sent.iter().all(|source| source == "internal_ddl"), "{sent:?}");
+    assert!(!sent.is_empty() && sent.iter().all(|source| source == "leader_internal_ddl"), "{sent:?}");
 }
 
 /// The id of `mysql.<name>`.

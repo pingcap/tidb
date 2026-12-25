@@ -72,6 +72,9 @@ pub trait RecommendIndexExec: crate::bind_exec::SqlBindExec {
         statement: &tidb_ast::RecommendIndexStmt,
     ) -> Result<StmtOutput> {
         use tidb_ast::RecommendIndexStmt as Stmt;
+        if matches!(statement, Stmt::Run { .. } | Stmt::ReturnResult { .. } | Stmt::ShowOption) {
+            self.stmt_ctx_shared().set_reading_rows();
+        }
         match statement {
             Stmt::Run { .. } | Stmt::ReturnResult { .. } => {
                 let (sql, options, persist) = match statement {
@@ -168,9 +171,6 @@ pub trait RecommendIndexExec: crate::bind_exec::SqlBindExec {
             }
             Stmt::Apply(_) => Err(advisor_error("unsupported action apply")),
             Stmt::Ignore(_) => Err(advisor_error("unsupported action ignore")),
-            Stmt::Status => Err(advisor_error("unsupported action status")),
-            Stmt::Cancel => Err(advisor_error("unsupported action cancel")),
-            Stmt::Unknown(action) => Err(advisor_error(format!("unsupported action {action}"))),
         }
     }
 

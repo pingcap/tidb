@@ -145,6 +145,20 @@ pub enum OutOfBoundReason {
     InvalidStartGreaterThanEnd,
 }
 
+impl OutOfBoundReason {
+    /// The reason as Go logs it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::StartBeforeLocationStart => "start_before_location_start",
+            Self::StartAfterOrEqLocationEnd => "start_after_or_eq_location_end",
+            Self::EndInfiniteButLocationFinite => "end_infinite_but_location_finite",
+            Self::EndAfterLocationEnd => "end_after_location_end",
+            Self::InvalidStartGreaterThanEnd => "invalid_start_greater_than_end",
+        }
+    }
+}
+
 /// Go `firstOutOfBoundKeyRangeInLocation`.
 #[must_use]
 pub fn first_out_of_bound_key_range_in_location(

@@ -1,0 +1,2065 @@
+## parameters_as_positions
+create table t(id int primary key,a int,b int)
+insert into t values (1,3,1),(2,2,1),(3,1,3),(4,1,1)
+create table t2(x int,y int)
+insert into t2 values(1,2),(3,4),(9,1)
+prepare p from 'select id,a,b from t order by ?, id limit 2'
+set @p0=1
+execute p using @p0
+=> RS 1|3|1;2|2|1
+set @p0=2
+execute p using @p0
+=> RS 3|1|3;4|1|1
+set @p0=3
+execute p using @p0
+=> RS 1|3|1;2|2|1
+set @p0='2'
+execute p using @p0
+=> RS 3|1|3;4|1|1
+set @p0=' 2'
+execute p using @p0
+=> RS 1|3|1;2|2|1
+set @p0='+2'
+execute p using @p0
+=> RS 3|1|3;4|1|1
+set @p0='2a'
+execute p using @p0
+=> RS 1|3|1;2|2|1
+set @p0='0'
+execute p using @p0
+=> ERR 1054 Unknown column '?' in 'order clause'
+set @p0=0
+execute p using @p0
+=> ERR 1054 Unknown column '?' in 'order clause'
+set @p0=-1
+execute p using @p0
+=> ERR 1054 Unknown column '?' in 'order clause'
+set @p0=9
+execute p using @p0
+=> ERR 1054 Unknown column '?' in 'order clause'
+set @p0='9'
+execute p using @p0
+=> ERR 1054 Unknown column '?' in 'order clause'
+set @p0=2.0
+execute p using @p0
+=> RS 1|3|1;2|2|1
+set @p0=2.5
+execute p using @p0
+=> RS 1|3|1;2|2|1
+set @p0=null
+execute p using @p0
+=> RS 1|3|1;2|2|1
+set @p0=''
+execute p using @p0
+=> RS 1|3|1;2|2|1
+set @p0=1e0
+execute p using @p0
+=> RS 1|3|1;2|2|1
+set @p0=true
+execute p using @p0
+=> RS 1|3|1;2|2|1
+prepare p from 'select id,a,b from t order by ? desc, id'
+set @p0=2
+execute p using @p0
+=> RS 1|3|1;2|2|1;3|1|3;4|1|1
+set @p0='3'
+execute p using @p0
+=> RS 1|3|1;2|2|1;3|1|3;4|1|1
+prepare p from 'select id,a,b,row_number() over (order by ?, id) r from t order by id'
+set @p0=2
+execute p using @p0
+=> RS 1|3|1|4;2|2|1|3;3|1|3|1;4|1|1|2
+set @p0='2'
+execute p using @p0
+=> RS 1|3|1|4;2|2|1|3;3|1|3|1;4|1|1|2
+set @p0='x'
+execute p using @p0
+=> RS 1|3|1|1;2|2|1|2;3|1|3|3;4|1|1|4
+set @p0=-1
+execute p using @p0
+=> ERR 1054 Unknown column '?' in 'field list'
+set @p0=9
+execute p using @p0
+=> ERR 1054 Unknown column '?' in 'field list'
+set @p0=null
+execute p using @p0
+=> RS 1|3|1|1;2|2|1|2;3|1|3|3;4|1|1|4
+prepare p from 'select id,a,b,row_number() over (partition by ? order by id) r from t order by id'
+set @p0=2
+execute p using @p0
+=> RS 1|3|1|1;2|2|1|1;3|1|3|1;4|1|1|2
+set @p0=3
+execute p using @p0
+=> RS 1|3|1|1;2|2|1|2;3|1|3|1;4|1|1|3
+set @p0='3'
+execute p using @p0
+=> RS 1|3|1|1;2|2|1|2;3|1|3|1;4|1|1|3
+set @p0='x'
+execute p using @p0
+=> RS 1|3|1|1;2|2|1|2;3|1|3|3;4|1|1|4
+set @p0=-1
+execute p using @p0
+=> ERR 1054 Unknown column '?' in 'field list'
+set @p0=9
+execute p using @p0
+=> ERR 1054 Unknown column '?' in 'field list'
+set @p0=null
+execute p using @p0
+=> RS 1|3|1|1;2|2|1|2;3|1|3|3;4|1|1|4
+set @p0=2.5
+execute p using @p0
+=> RS 1|3|1|1;2|2|1|2;3|1|3|3;4|1|1|4
+select id,row_number() over (partition by 3 order by id) r from t order by id
+=> ERR 1054 Unknown column '3' in 'field list'
+select id,row_number() over (partition by 9 order by id) r from t order by id
+=> ERR 1054 Unknown column '9' in 'field list'
+prepare p from 'select id,a,b from t order by a*?, id'
+set @p0=2
+execute p using @p0
+=> RS 1|3|1;2|2|1;3|1|3;4|1|1
+set @p0=3
+execute p using @p0
+=> RS 1|3|1;2|2|1;3|1|3;4|1|1
+set @p0='2'
+execute p using @p0
+=> RS 1|3|1;2|2|1;3|1|3;4|1|1
+set @p0=9
+execute p using @p0
+=> RS 1|3|1;2|2|1;3|1|3;4|1|1
+set @p0=null
+execute p using @p0
+=> RS 1|3|1;2|2|1;3|1|3;4|1|1
+prepare p from 'select id,a,b from t order by -?, id'
+set @p0=2
+execute p using @p0
+=> RS 1|3|1;2|2|1;3|1|3;4|1|1
+set @p0=3
+execute p using @p0
+=> RS 1|3|1;2|2|1;3|1|3;4|1|1
+prepare p from 'select id,a from t union select id,b from t order by ?, 1'
+set @p0=2
+execute p using @p0
+=> RS 1|1;1|3;2|1;2|2;3|1;3|3;4|1
+set @p0='2'
+execute p using @p0
+=> RS 1|1;1|3;2|1;2|2;3|1;3|3;4|1
+set @p0=-1
+execute p using @p0
+=> ERR 1054 Unknown column '?' in 'order clause'
+set @p0=9
+execute p using @p0
+=> ERR 1054 Unknown column '?' in 'order clause'
+prepare p from 'select id,a from t order by (?), id'
+set @p0=2
+execute p using @p0
+=> RS 1|3;2|2;3|1;4|1
+set @p0='2'
+execute p using @p0
+=> RS 1|3;2|2;3|1;4|1
+prepare p from 'select id,a from t order by (select max(x) from t2 where y>=? and x>t.a), id'
+set @p0=1
+execute p using @p0
+=> RS 1|3;2|2;3|1;4|1
+set @p0=4
+execute p using @p0
+=> RS 1|3;2|2;3|1;4|1
+prepare p from 'delete from t order by ? limit 1'
+set @p0='2'
+execute p using @p0
+select * from t
+=> RS 1|3|1;2|2|1;4|1|1
+prepare p from 'update t set a=a+10 order by ? desc limit 1'
+set @p0=3
+execute p using @p0
+set @p0='2'
+execute p using @p0
+select * from t
+=> RS 1|23|1;2|2|1;4|1|1
+prepare p from 'select a,count(*) from t group by ?'
+=> ERR 1055 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.a' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+set @p0=1
+execute p using @p0
+set @p0='1'
+execute p using @p0
+set @p0=2
+execute p using @p0
+set @p0=9
+execute p using @p0
+=> ERR 1054 Unknown column '?' in 'order clause'
+set @p0=-1
+execute p using @p0
+=> ERR 1054 Unknown column '?' in 'order clause'
+set @p0=null
+execute p using @p0
+prepare p from 'select b,count(*) c from t group by b order by ?'
+set @p0=2
+execute p using @p0
+=> RS 1|3
+set @p0='2'
+execute p using @p0
+=> RS 1|3
+set @p0=1
+execute p using @p0
+=> RS 1|3
+prepare p from 'select group_concat(a,b order by ?) from t'
+set @p0=1
+execute p using @p0
+=> RS 21,211,431
+set @p0='2'
+execute p using @p0
+=> RS 431,21,211
+set @p0=2
+execute p using @p0
+=> RS 431,21,211
+set @p0=9
+execute p using @p0
+=> ERR 1054 Unknown column '?' in 'order clause'
+set @p0=-1
+execute p using @p0
+=> RS 431,21,211
+prepare p from 'select distinct a from t order by ?'
+set @p0=1
+execute p using @p0
+=> RS 2;21;43
+set @p0='1'
+execute p using @p0
+=> RS 2;21;43
+set @p0=2
+execute p using @p0
+=> ERR 1054 Unknown column '?' in 'order clause'
+prepare p from 'select id,sum(a) over (order by ? rows ? preceding) s from t'
+set @p0=1,@p1=1
+execute p using @p0,@p1
+=> RS 1|43;2|45;4|23
+set @p0='1',@p1=0
+execute p using @p0,@p1
+=> RS 1|43;2|2;4|21
+## set_var_time_zone_and_charset
+create table t(a varchar(10) collate utf8mb4_bin, k int)
+insert into t values ('A',1)
+prepare s from "select 'a'='A', cast('a' as char)=cast('A' as char), charset('a'), collation('a'), collation(cast(1 as char)), collation(concat(1))"
+execute s
+=> RS 0|0|utf8mb4|utf8mb4_bin|utf8mb4_bin|utf8mb4_bin
+set collation_connection=utf8mb4_general_ci
+execute s
+=> RS 0|0|utf8mb4|utf8mb4_bin|utf8mb4_bin|utf8mb4_general_ci
+select 'a'='A', cast('a' as char)=cast('A' as char), charset('a'), collation('a'), collation(cast(1 as char)), collation(concat(1))
+=> RS 1|1|utf8mb4|utf8mb4_general_ci|utf8mb4_general_ci|utf8mb4_general_ci
+set collation_connection=utf8mb4_bin
+execute s
+=> RS 0|0|utf8mb4|utf8mb4_bin|utf8mb4_bin|utf8mb4_bin
+select /*+ set_var(collation_connection='utf8mb4_general_ci') */ 'a'='A', cast('a' as char)=cast('A' as char), charset('a'), collation('a'), collation(cast(1 as char)), collation(concat(1))
+=> RS 0|0|utf8mb4|utf8mb4_bin|utf8mb4_bin|utf8mb4_general_ci
+select /*+ set_var(character_set_connection='latin1') */ charset('a'), charset(concat(1)), charset(cast(1 as char)), charset(user()), charset(now()), charset(date_format(now(),'%Y'))
+=> RS utf8mb4|latin1|utf8mb4|utf8mb4|binary|latin1
+prepare p from "select collation(?), ?='A'"
+set @a='a'
+execute p using @a, @a
+=> RS utf8mb4_bin|0
+set collation_connection=utf8mb4_general_ci
+execute p using @a, @a
+=> RS utf8mb4_bin|0
+set @b='a'
+execute p using @b, @b
+=> RS utf8mb4_general_ci|0
+create view v as select 'a'='A' as c, collation('b') d
+set collation_connection=utf8mb4_bin
+select * from v
+=> RS 0|utf8mb4_bin
+prepare i from "insert into t select concat('a','b')='AB', 5"
+set collation_connection=utf8mb4_general_ci
+execute i
+select * from t where k=5
+=> RS 0|5
+set collation_connection=utf8mb4_bin
+set time_zone='+08:00'
+create table z(id int primary key, ts timestamp, dt datetime, key(ts))
+insert into z values (1,'2020-01-01 03:00:00','2020-01-01 03:00:00'),(2,'2020-06-01 03:00:00','2020-06-01 03:00:00')
+select /*+ set_var(time_zone='+01:00') */ * from z
+=> RS 1|2019-12-31 20:00:00|2020-01-01 03:00:00;2|2020-05-31 20:00:00|2020-06-01 03:00:00
+select /*+ set_var(time_zone='+01:00') */ * from z where id=1
+=> RS 1|2019-12-31 20:00:00|2020-01-01 03:00:00
+select /*+ set_var(time_zone='+01:00') */ * from z where id in (1,2)
+=> RS 1|2019-12-31 20:00:00|2020-01-01 03:00:00;2|2020-05-31 20:00:00|2020-06-01 03:00:00
+select /*+ set_var(time_zone='+01:00') */ ts from z where ts='2020-01-01 03:00:00'
+=> RS 2019-12-31 20:00:00
+select /*+ set_var(time_zone='+01:00') */ ts from z use index() where ts='2020-01-01 03:00:00'
+=> RS 
+select /*+ set_var(time_zone='+01:00') */ ts from z use index() where ts>'2020-01-01 01:00:00' and unix_timestamp(ts)<1577840000
+=> RS 
+select /*+ set_var(time_zone='+01:00') */ from_unixtime(0), unix_timestamp(dt), cast('2020-01-01 00:00:00+00:00' as datetime), unix_timestamp(ts) from z
+=> RS 1970-01-01 08:00:00|1577818800|2020-01-01 08:00:00|1577793600;1970-01-01 08:00:00|1590951600|2020-01-01 08:00:00|1590926400
+select /*+ set_var(time_zone='+01:00') */ hour(ts), date_format(ts,'%H'), concat(ts), cast(ts as char) from z
+=> RS 20|20|2019-12-31 20:00:00|2019-12-31 20:00:00;20|20|2020-05-31 20:00:00|2020-05-31 20:00:00
+select /*+ set_var(time_zone='+01:00') */ max(ts), min(ts) from z
+=> RS 2020-05-31 20:00:00|2019-12-31 20:00:00
+begin
+insert into z values (3,'2020-01-01 05:00:00','2020-01-01 05:00:00')
+select /*+ set_var(time_zone='+01:00') */ * from z
+=> RS 1|2019-12-31 20:00:00|2020-01-01 03:00:00;2|2020-05-31 20:00:00|2020-06-01 03:00:00;3|2019-12-31 22:00:00|2020-01-01 05:00:00
+select /*+ set_var(time_zone='+01:00') */ * from z where id=3
+=> RS 3|2019-12-31 22:00:00|2020-01-01 05:00:00
+select /*+ set_var(time_zone='+01:00') */ ts from z where ts>='2020-01-01 03:00:00'
+=> RS 2019-12-31 20:00:00;2020-05-31 20:00:00
+select /*+ set_var(time_zone='+01:00') */ ts, unix_timestamp(ts) from z where ts>='2020-01-01 03:00:00'
+=> RS 2019-12-31 20:00:00|1577793600;2020-05-31 20:00:00|1590926400
+rollback
+select /*+ set_var(sql_mode='ALLOW_INVALID_DATES') */ cast('2020-02-31' as date)
+=> RS NULL
+select /*+ set_var(sql_mode='') */ 1/0, cast('x' as signed)
+=> RS NULL|0
+select /*+ set_var(sql_mode='NO_UNSIGNED_SUBTRACTION') */ cast(1 as unsigned)-2
+=> RS -1
+select /*+ set_var(sql_mode='PIPES_AS_CONCAT') */ 1||0
+=> RS 1
+select /*+ set_var(sql_mode='') */ a, count(*) from t
+=> RS A|2
+select /*+ set_var(sql_mode='PAD_CHAR_TO_FULL_LENGTH') */ @@sql_mode, @@time_zone
+=> RS PAD_CHAR_TO_FULL_LENGTH|+08:00
+## default_collation_and_sql_mode_hints
+set default_collation_for_utf8mb4='utf8mb4_general_ci'
+select _utf8mb4'a'='A', collation(_utf8mb4'a'), coercibility(_utf8mb4'a'), 'A'=_utf8mb4'a'
+=> RS 0|utf8mb4_general_ci|4|0
+prepare dc from "select _utf8mb4'a'='A', collation(_utf8mb4'a')"
+execute dc
+=> RS 0|utf8mb4_general_ci
+set default_collation_for_utf8mb4='utf8mb4_bin'
+select _utf8mb4'a'='A', collation(_utf8mb4'a')
+=> RS 0|utf8mb4_bin
+execute dc
+=> RS 0|utf8mb4_general_ci
+set sql_mode='ALLOW_INVALID_DATES'
+select cast('2020-02-31' as date)
+=> RS 2020-02-31
+select /*+ set_var(sql_mode='') */ cast('2020-02-31' as date)
+=> RS 2020-02-31
+select /*+ set_var(sql_mode='NO_ZERO_DATE') */ cast('0000-00-00' as date), date('2020-02-31'), date_add('2020-02-31', interval 1 day)
+=> RS NULL|2020-02-31|NULL
+set sql_mode=default
+select /*+ set_var(sql_mode='ALLOW_INVALID_DATES') */ cast('2020-02-31' as date), date('2020-02-31'), timestamp('2020-02-31'), date_add('2020-02-31', interval 1 day), str_to_date('2020-02-31','%Y-%m-%d')
+=> RS NULL|NULL|NULL|NULL|NULL
+select /*+ set_var(sql_mode='') */ cast('0000-00-00' as date), date('0000-00-00'), date('2020-00-01')
+=> RS 0000-00-00|0000-00-00|2020-00-01
+select /*+ set_var(sql_mode='') */ make_set(1,'a'), 1/0, date_format('2020-02-31','%d')
+=> RS a|NULL|NULL
+## sql_mode_hints_of_writes
+create table t(a int primary key,d date)
+insert into t values(1,'2020-01-01')
+replace /*+ SET_VAR(sql_mode='ALLOW_INVALID_DATES') */ into t values (2,'2004-04-31')
+insert /*+ SET_VAR(sql_mode='ALLOW_INVALID_DATES') */ into t values (3,'2004-04-31')
+update /*+ SET_VAR(sql_mode='ALLOW_INVALID_DATES') */ t set d='2004-04-31' where a=1
+=> ERR 1292 Incorrect datetime value: '2004-4-31'
+select /*+ SET_VAR(sql_mode='ALLOW_INVALID_DATES') */ cast('2004-04-31' as date)
+=> RS NULL
+insert /*+ SET_VAR(sql_mode='ALLOW_INVALID_DATES') */ into t select 5,'2004-04-31'
+insert /*+ SET_VAR(sql_mode='ALLOW_INVALID_DATES') */ into t values (6,cast('2004-04-31' as date))
+=> ERR 1292 Incorrect datetime value: '2004-4-31'
+insert /*+ SET_VAR(sql_mode='ALLOW_INVALID_DATES') */ into t values (7,date_add('2004-04-31',interval 1 day))
+=> ERR 1292 Incorrect datetime value: '2004-4-31'
+insert /*+ SET_VAR(sql_mode='') */ into t values (8,'2004-04-31')
+insert /*+ SET_VAR(sql_mode='') */ into t values (9,'0000-00-00')
+delete /*+ SET_VAR(sql_mode='ALLOW_INVALID_DATES') */ from t where d='2004-04-31'
+=> ERR 1292 Incorrect datetime value: '2004-4-31'
+select * from t
+=> RS 1|2020-01-01;2|0000-00-00;3|0000-00-00;5|0000-00-00;8|0000-00-00;9|0000-00-00
+set sql_mode='ALLOW_INVALID_DATES'
+insert /*+ SET_VAR(sql_mode='STRICT_TRANS_TABLES') */ into t values (12,'2004-04-31')
+update /*+ SET_VAR(sql_mode='STRICT_TRANS_TABLES') */ t set d='2004-04-31' where a=1
+insert /*+ SET_VAR(sql_mode='STRICT_TRANS_TABLES') */ into t values (13,cast('2004-04-31' as date))
+select * from t
+=> RS 12|2004-04-31;13|2004-04-31;1|2004-04-31;2|0000-00-00;3|0000-00-00;5|0000-00-00;8|0000-00-00;9|0000-00-00
+## sql_mode_hints_of_writes_after_a_mode
+create table t(a int primary key,d date,ts timestamp,n int not null default 1)
+set sql_mode=''
+insert into t(a,d) values(1,'2004-04-31')
+insert /*+ SET_VAR(sql_mode='STRICT_TRANS_TABLES') */ into t(a,d) values(2,'2004-04-31')
+=> ERR 1292 Incorrect date value: '2004-04-31' for column 'd' at row 1
+insert /*+ SET_VAR(sql_mode='STRICT_TRANS_TABLES') */ into t(a,ts) values(3,'2004-04-31')
+=> ERR 1292 Incorrect timestamp value: '2004-04-31' for column 'ts' at row 1
+insert /*+ SET_VAR(sql_mode='STRICT_TRANS_TABLES,NO_ZERO_DATE') */ into t(a,d) values(4,'0000-00-00')
+=> ERR 1292 Incorrect date value: '0000-00-00' for column 'd' at row 1
+insert /*+ SET_VAR(sql_mode='STRICT_TRANS_TABLES,NO_ZERO_IN_DATE') */ into t(a,d) values(5,'2004-00-31')
+=> ERR 1292 Incorrect date value: '2004-00-31' for column 'd' at row 1
+insert /*+ SET_VAR(sql_mode='STRICT_TRANS_TABLES') */ ignore into t(a,d) values(6,'2004-04-31')
+insert /*+ SET_VAR(sql_mode='STRICT_TRANS_TABLES') */ into t(a,n) values(7,'x')
+insert /*+ SET_VAR(sql_mode='STRICT_TRANS_TABLES') */ into t(a,n) values(8,null),(9,null)
+update /*+ SET_VAR(sql_mode='STRICT_TRANS_TABLES') */ t set d='2004-04-31' where a=6
+update /*+ SET_VAR(sql_mode='STRICT_TRANS_TABLES') */ t set n='abc' where a=6
+select * from t
+=> RS 1|0000-00-00|NULL|1;6|NULL|NULL|0;7|NULL|NULL|0;8|NULL|NULL|0;9|NULL|NULL|0
+set sql_mode=default
+insert into t(a,d) values(11,'2004-04-31')
+=> ERR 1292 Incorrect date value: '2004-04-31' for column 'd' at row 1
+insert /*+ SET_VAR(sql_mode='') */ into t(a,d) values(12,'2004-04-31')
+insert /*+ SET_VAR(sql_mode='') */ into t(a,ts) values(13,'2004-04-31')
+show warnings
+=> RS Warning|1292|Incorrect timestamp value: '2004-04-31' for column 'ts' at row 1
+insert /*+ SET_VAR(sql_mode='') */ into t(a,d) values(14,'0000-00-00')
+insert /*+ SET_VAR(sql_mode='') */ into t(a,d) values(15,'2004-00-31')
+insert /*+ SET_VAR(sql_mode='') */ into t(a,n) values(17,'x')
+=> ERR 1366 Incorrect int value: 'x' for column 'n' at row 1
+insert /*+ SET_VAR(sql_mode='') */ into t(a,n) values(18,null),(19,null)
+=> ERR 1048 Column 'n' cannot be null
+insert /*+ SET_VAR(sql_mode='NO_ZERO_DATE,NO_ZERO_IN_DATE') */ into t(a,d) values(20,'0000-00-00'),(21,'2004-00-31')
+show warnings
+=> RS Warning|1292|Incorrect date value: '0000-00-00' for column 'd' at row 1;Warning|1292|Incorrect date value: '2004-00-31' for column 'd' at row 2
+update /*+ SET_VAR(sql_mode='') */ t set d='2004-04-31' where a=1
+=> ERR 1292 Incorrect datetime value: '2004-4-31'
+update /*+ SET_VAR(sql_mode='') */ t set d='0000-00-00' where a=12
+insert /*+ SET_VAR(sql_mode='') */ into t(a,d) values(12,'2004-04-30') on duplicate key update d='2004-04-31'
+select * from t
+=> RS 12|0000-00-00|NULL|1;13|NULL|0000-00-00 00:00:00|1;14|0000-00-00|NULL|1;15|0000-00-00|NULL|1;1|0000-00-00|NULL|1;20|0000-00-00|NULL|1;21|0000-00-00|NULL|1;6|NULL|NULL|0;7|NULL|NULL|0;8|NULL|NULL|0;9|NULL|NULL|0
+## statements_that_prepare
+create table t(a int primary key,b int,key(b))
+insert into t values(1,1),(2,2)
+prepare s from 'analyze table t'
+execute s
+execute s
+prepare s from 'analyze table t index b'
+execute s
+prepare s from 'analyze incremental table t index b'
+=> ERR 1105 the incremental analyze feature has already been removed in TiDB v7.5.0, so this will have no effect
+execute s
+prepare s from 'lock stats t'
+execute s
+show stats_locked
+=> RS test|t||locked
+prepare s from 'unlock stats t'
+execute s
+show stats_locked
+=> RS 
+prepare s from 'refresh stats t'
+execute s
+prepare s from 'flush stats_delta *.*'
+execute s
+prepare s from 'drop stats t'
+execute s
+prepare s from 'admin reload bindings'
+execute s
+prepare s from 'admin flush bindings'
+execute s
+prepare s from 'create user zu1'
+execute s
+prepare s from 'grant select on *.* to zu1'
+execute s
+prepare s from 'show grants for zu1'
+execute s
+prepare s from 'set password for zu1 = "abc"'
+execute s
+prepare s from 'alter user zu1 identified by "x"'
+execute s
+prepare s from 'revoke select on *.* from zu1'
+execute s
+prepare s from 'drop user zu1'
+execute s
+prepare s from 'set global tidb_mem_quota_query=1073741824'
+execute s
+prepare s from 'admin show bdr role'
+execute s
+=> RS 
+prepare s from 'create table zz1(a int)'
+execute s
+prepare s from 'drop table zz1'
+execute s
+prepare s from 'create sequence sq1'
+execute s
+prepare s from 'drop sequence sq1'
+execute s
+prepare s from 'truncate table t'
+execute s
+prepare s from 'load stats "/nosuch"'
+execute s
+prepare s from 'flush tables'
+execute s
+prepare s from 'flush privileges'
+execute s
+prepare s from 'admin check table t'
+execute s
+execute s
+prepare s from 'lock tables t read'
+execute s
+prepare s from 'unlock tables'
+execute s
+prepare s from 'create binding for select * from t where a=1 using select * from t where a=1'
+execute s
+prepare s from 'drop binding for select * from t where a=1'
+execute s
+prepare s from 'begin'
+execute s
+prepare s from 'insert into t values(5,5)'
+execute s
+prepare s from 'analyze table t'
+execute s
+rollback
+select * from t
+=> RS 
+prepare s from 'kill tidb 0'
+execute s
+prepare s from 'do 1'
+execute s
+prepare s from 'explain analyze select 1'
+execute s
+prepare s from 'trace select 1'
+## explain_plan_cache_reasons
+create table t(a int primary key,b int,c int,key(b))
+insert into t values(1,1,1),(2,2,2)
+set tidb_enable_non_prepared_plan_cache=1
+explain format='plan_cache' select 1 from t union select 2 from t
+=> RS       └─IndexFullScan_22|10000.00|cop[tikv]|table:t, index:b(b)|keep order:false, stats:pseudo;    └─IndexReader_23|10000.00|root||index:IndexFullScan_22;  │   └─IndexFullScan_17|10000.00|cop[tikv]|table:t, index:b(b)|keep order:false, stats:pseudo;  │ └─IndexReader_18|10000.00|root||index:IndexFullScan_17;  └─Projection_19|10000.00|root||2->Column#11;  ├─Projection_14|10000.00|root||1->Column#11;HashAgg_11|2.00|root||group by:Column#11, funcs:firstrow(Column#11)->Column#11;└─Union_12|20000.00|root||
+show warnings
+=> RS Warning|1105|skip non-prepared plan-cache: not a SELECT/UPDATE/INSERT/DELETE statement
+explain format='plan_cache' select /*+ ignore_plan_cache() */ * from t where a=1
+=> RS Point_Get_1|1.00|root|table:t|handle:1
+show warnings
+=> RS Warning|1105|skip non-prepared plan-cache: ignore_plan_cache hint used in SQL query
+explain format='plan_cache' with x as (select * from t) select * from x
+=> RS TableReader_9|10000.00|root||data:TableFullScan_8;└─TableFullScan_8|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+show warnings
+=> RS Warning|1105|skip non-prepared plan-cache: query has some unsupported Node
+explain format='plan_cache' select * from t where a in (select b from t)
+=> RS   └─TableFullScan_28|10000.00|cop[tikv]|table:t|keep order:true, stats:pseudo;MergeJoin_15|9990.00|root||inner join, left key:test.t.a, right key:test.t.b;│     └─IndexFullScan_32|9990.00|cop[tikv]|table:t, index:b(b)|keep order:true, stats:pseudo;│   └─StreamAgg_30|7992.00|cop[tikv]||group by:test.t.b, ;│ └─IndexReader_34|7992.00|root||index:StreamAgg_30;└─TableReader_29(Probe)|10000.00|root||data:TableFullScan_28;├─StreamAgg_33(Build)|7992.00|root||group by:test.t.b, funcs:firstrow(test.t.b)->test.t.b
+show warnings
+=> RS Warning|1105|skip non-prepared plan-cache: query has some unsupported Node
+explain format='plan_cache' select * from (select a from t) x
+=> RS IndexReader_8|10000.00|root||index:IndexFullScan_7;└─IndexFullScan_7|10000.00|cop[tikv]|table:t, index:b(b)|keep order:false, stats:pseudo
+show warnings
+=> RS Warning|1105|skip non-prepared plan-cache: queries that have sub-queries are not supported
+explain format='plan_cache' select * from t where a>1 for update
+=> RS   └─TableRangeScan_7|3333.33|cop[tikv]|table:t|range:(1,+inf], keep order:false, stats:pseudo;SelectLock_6|3333.33|root||for update 0;└─TableReader_8|3333.33|root||data:TableRangeScan_7
+show warnings
+=> RS 
+explain format='plan_cache' update t set b=2 where a=1
+=> RS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1
+=> NEXTGEN RS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1, lock
+show warnings
+=> RS 
+select @@last_plan_from_cache
+=> RS 0
+explain format='plan_cache' update t set b=2 where a=1
+=> RS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1
+=> NEXTGEN RS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1, lock
+select @@last_plan_from_cache
+=> RS 1
+explain format='plan_cache' delete from t where a=1
+=> RS Delete_2|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1
+=> NEXTGEN RS Delete_2|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1, lock
+show warnings
+=> RS 
+explain format='plan_cache' delete from t where a=1
+=> RS Delete_2|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1
+=> NEXTGEN RS Delete_2|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1, lock
+select @@last_plan_from_cache
+=> RS 1
+explain format='plan_cache' insert into t values(5,5,5)
+=> RS Insert_1|N/A|root||N/A
+show warnings
+=> RS 
+explain format='plan_cache' insert into t values(5,5,5)
+=> RS Insert_1|N/A|root||N/A
+select @@last_plan_from_cache
+=> RS 1
+explain format='plan_cache' insert into t select * from t where a=9
+=> RS Insert_1|N/A|root||N/A;└─Point_Get_7|1.00|root|table:t|handle:9
+show warnings
+=> RS 
+explain format='plan_cache' insert into t select a+100,b,c from t where a=9
+=> RS   └─Point_Get_7|1.00|root|table:t|handle:9;Insert_1|N/A|root||N/A;└─Projection_6|1.00|root||plus(test.t.a, 100)->Column#8, test.t.b, test.t.c
+select @@last_plan_from_cache
+=> RS 0
+explain format='plan_cache' replace into t values(5,5,5)
+=> RS Insert_1|N/A|root||N/A
+show warnings
+=> RS 
+set tidb_enable_non_prepared_plan_cache_for_dml=1
+explain format='plan_cache' update t set b=2 where a=1
+=> RS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1
+=> NEXTGEN RS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1, lock
+show warnings
+=> RS 
+select @@last_plan_from_cache
+=> RS 0
+explain format='plan_cache' update t set b=2 where a=1
+=> RS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1
+=> NEXTGEN RS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1, lock
+select @@last_plan_from_cache
+=> RS 1
+explain format='plan_cache' update t set b=3 where a=2
+=> RS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:2
+=> NEXTGEN RS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:2, lock
+show warnings
+=> RS 
+select @@last_plan_from_cache
+=> RS 0
+explain format='plan_cache' delete from t where a=1
+=> RS Delete_2|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1
+=> NEXTGEN RS Delete_2|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1, lock
+explain format='plan_cache' delete from t where a=1
+=> RS Delete_2|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1
+=> NEXTGEN RS Delete_2|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1, lock
+show warnings
+=> RS 
+select @@last_plan_from_cache
+=> RS 0
+explain format='plan_cache' insert into t values(5,5,5)
+=> RS Insert_1|N/A|root||N/A
+explain format='plan_cache' insert into t values(5,5,5)
+=> RS Insert_1|N/A|root||N/A
+show warnings
+=> RS 
+select @@last_plan_from_cache
+=> RS 0
+explain format='plan_cache' insert into t select a+100,b,c from t where a=9
+=> RS   └─Point_Get_7|1.00|root|table:t|handle:9;Insert_1|N/A|root||N/A;└─Projection_6|1.00|root||plus(test.t.a, 100)->Column#8, test.t.b, test.t.c
+explain format='plan_cache' insert into t select a+100,b,c from t where a=9
+=> RS   └─Point_Get_7|1.00|root|table:t|handle:9;Insert_1|N/A|root||N/A;└─Projection_6|1.00|root||plus(test.t.a, 100)->Column#8, test.t.b, test.t.c
+show warnings
+=> RS 
+select @@last_plan_from_cache
+=> RS 0
+explain format='plan_cache' replace into t values(5,5,5)
+=> RS Insert_1|N/A|root||N/A
+explain format='plan_cache' replace into t values(5,5,5)
+=> RS Insert_1|N/A|root||N/A
+show warnings
+=> RS 
+select @@last_plan_from_cache
+=> RS 0
+explain format='plan_cache' update t set b=2 where b in (select a from t)
+=> RS       └─TableFullScan_37|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;    └─Selection_38|9990.00|cop[tikv]||not(isnull(test.t.b));  │ └─IndexFullScan_57|10000.00|cop[tikv]|table:t, index:b(b)|keep order:false, stats:pseudo;  └─TableReader_39(Probe)|9990.00|root||data:Selection_38;  ├─IndexReader_58(Build)|10000.00|root||index:IndexFullScan_57;Update_8|N/A|root||N/A;└─HashJoin_15|12487.50|root||inner join, equal:[eq(test.t.b, test.t.a)]
+=> NEXTGEN RS         └─TableFullScan_39|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;      └─Selection_40|9990.00|cop[tikv]||not(isnull(test.t.b));    │ └─IndexFullScan_59|10000.00|cop[tikv]|table:t, index:b(b)|keep order:false, stats:pseudo;    └─TableReader_41(Probe)|9990.00|root||data:Selection_40;    ├─IndexReader_60(Build)|10000.00|root||index:IndexFullScan_59;  └─HashJoin_17|12487.50|root||inner join, equal:[eq(test.t.b, test.t.a)];Update_9|N/A|root||N/A;└─SelectLock_15|12487.50|root||for update 0
+show warnings
+=> RS Warning|1105|skip non-prepared plan-cache: query has some unsupported Node
+explain format='plan_cache' update t x, t y set x.b=2 where x.a=y.a
+=> RS     └─TableFullScan_25|10000.00|cop[tikv]|table:x|keep order:true, stats:pseudo;  │ └─TableFullScan_27|10000.00|cop[tikv]|table:y|keep order:true, stats:pseudo;  └─TableReader_26(Probe)|10000.00|root||data:TableFullScan_25;  ├─TableReader_28(Build)|10000.00|root||data:TableFullScan_27;Update_6|N/A|root||N/A;└─MergeJoin_12|12500.00|root||inner join, left key:test.t.a, right key:test.t.a
+show warnings
+=> RS 
+explain format='plan_cache' delete from t order by a limit 1
+=> RS       └─TableFullScan_24|100.99|cop[tikv]|table:t|keep order:true, stats:pseudo;    └─Limit_25|1.00|cop[tikv]||offset:0, count:1;  └─TableReader_26|1.00|root||data:Limit_25;Delete_4|N/A|root||N/A;└─Limit_13|1.00|root||offset:0, count:1
+=> NEXTGEN RS         └─TableFullScan_26|100.99|cop[tikv]|table:t|keep order:true, stats:pseudo;      └─Limit_27|1.00|cop[tikv]||offset:0, count:1;    └─TableReader_28|1.00|root||data:Limit_27;  └─Limit_15|1.00|root||offset:0, count:1;Delete_5|N/A|root||N/A;└─SelectLock_9|1.00|root||for update 0
+show warnings
+=> RS 
+explain format='plan_cache' update /*+ ignore_plan_cache() */ t set b=2 where a=1
+=> RS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1
+=> NEXTGEN RS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1, lock
+show warnings
+=> RS Warning|1105|skip non-prepared plan-cache: not support update statement with table hints
+explain analyze format='plan_cache' update t set b=2 where a=1
+select @@last_plan_from_cache
+=> RS 1
+select * from t
+=> RS 1|2|1;2|2|2
+explain format='plan_cache' select * from information_schema.tables where table_name='zz'
+=> RS Selection_5|8000.00|root||eq(Column#3, "zz");└─MemTableScan_6|10000.00|root|table:TABLES|table_name:["zz"]
+show warnings
+=> RS Warning|1105|skip non-prepared plan-cache: access tables in system schema
+explain format='plan_cache' select * from t where a=@x
+=> RS TableDual_6|0.00|root||rows:0
+show warnings
+=> RS Warning|1105|skip non-prepared plan-cache: query has some unsupported Node
+explain format='plan_cache' create table q(a int)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 34 near "create table q(a int)" 
+explain format='plan_cache' select * from t where b=1
+=> RS IndexLookUp_7|10.00|root||;└─TableRowIDScan_6(Probe)|10.00|cop[tikv]|table:t|keep order:false, stats:pseudo;├─IndexRangeScan_5(Build)|10.00|cop[tikv]|table:t, index:b(b)|range:[1,1], keep order:false, stats:pseudo
+explain format='plan_cache' select * from t where b=2
+=> RS IndexLookUp_7|10.00|root||;└─TableRowIDScan_6(Probe)|10.00|cop[tikv]|table:t|keep order:false, stats:pseudo;├─IndexRangeScan_5(Build)|10.00|cop[tikv]|table:t, index:b(b)|range:[2,2], keep order:false, stats:pseudo
+show warnings
+=> RS 
+select @@last_plan_from_cache
+=> RS 0
+set tidb_plan_cache_strategy='hint_only'
+explain format='plan_cache' select 1 from t union select 2 from t
+=> RS       └─IndexFullScan_22|10000.00|cop[tikv]|table:t, index:b(b)|keep order:false, stats:pseudo;    └─IndexReader_23|10000.00|root||index:IndexFullScan_22;  │   └─IndexFullScan_17|10000.00|cop[tikv]|table:t, index:b(b)|keep order:false, stats:pseudo;  │ └─IndexReader_18|10000.00|root||index:IndexFullScan_17;  └─Projection_19|10000.00|root||2->Column#11;  ├─Projection_14|10000.00|root||1->Column#11;HashAgg_11|2.00|root||group by:Column#11, funcs:firstrow(Column#11)->Column#11;└─Union_12|20000.00|root||
+show warnings
+=> RS Warning|1105|skip non-prepared plan-cache: plan cache strategy is hint_only and use_plan_cache hint is absent
+explain format='plan_cache' update t set b=2 where a=1
+=> RS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1
+=> NEXTGEN RS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1, lock
+show warnings
+=> RS Warning|1105|skip non-prepared plan-cache: plan cache strategy is hint_only and use_plan_cache hint is absent
+explain format='plan_cache' update /*+ use_plan_cache() */ t set b=2 where a=1
+=> RS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1
+=> NEXTGEN RS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1, lock
+show warnings
+=> RS Warning|1105|skip non-prepared plan-cache: not support update statement with table hints
+## plan_cache_admission_and_key
+create table t1(a int primary key, b int, key(b))
+insert into t1 values(1,1),(2,2),(3,3)
+set @a=0,@l=20000,@s='2',@n=-1,@z=5
+prepare p1 from 'select /*+ set_var(sql_select_limit=1) */ * from t1'
+execute p1
+=> RS 1|1
+execute p1
+=> RS 1|1
+select @@last_plan_from_cache
+=> RS 1
+prepare p2 from 'select /*+ set_var(sql_select_limit=1) */ * from t1 where a>?'
+execute p2 using @a
+=> RS 1|1
+execute p2 using @a
+=> RS 1|1
+select @@last_plan_from_cache, @@sql_select_limit
+=> RS 1|18446744073709551615
+prepare p3 from 'select /*+ set_var(sql_mode="NO_UNSIGNED_SUBTRACTION") */ cast(a as unsigned)-5 from t1 where b>?'
+execute p3 using @a
+=> RS -2;-3;-4
+execute p3 using @a
+=> RS -2;-3;-4
+prepare p4 from 'select /*+ set_var(timestamp=100) */ now(), a from t1 where b>?'
+execute p4 using @a
+=> RS 1970-01-01 08:01:40|1;1970-01-01 08:01:40|2;1970-01-01 08:01:40|3
+execute p4 using @a
+=> RS 1970-01-01 08:01:40|1;1970-01-01 08:01:40|2;1970-01-01 08:01:40|3
+select @@last_plan_from_cache
+=> RS 1
+prepare p5 from 'select /*+ set_var(tidb_isolation_read_engines="tidb") */ * from t1 where b>?'
+execute p5 using @a
+=> ERR 1815 Internal : No access path for table 't1' is found with 'tidb_isolation_read_engines' = 'tidb', valid values can be 'tikv'.
+show warnings
+=> RS Error|1815|Internal : No access path for table 't1' is found with 'tidb_isolation_read_engines' = 'tidb', valid values can be 'tikv'.
+select @@tidb_isolation_read_engines
+=> RS tikv,tiflash,tidb
+prepare p6 from 'select /*+ set_var(nosuch=1) */ * from t1 where b>?'
+execute p6 using @a
+=> RS 1|1;2|2;3|3
+show warnings
+=> RS Warning|3128|Unresolved name 'nosuch' for set_var hint
+execute p6 using @a
+=> RS 1|1;2|2;3|3
+show warnings
+=> RS 
+prepare p7 from 'select * from t1 where a>? order by a limit ?'
+execute p7 using @a,@l
+=> RS 1|1;2|2;3|3
+show warnings
+=> RS Warning|1105|skip prepared plan-cache: limit count is too large
+execute p7 using @a,@s
+=> ERR 1210 Incorrect arguments to LIMIT
+show warnings
+=> RS Error|1210|Incorrect arguments to LIMIT;Warning|1105|skip prepared plan-cache: unexpected value after LIMIT
+execute p7 using @a,@n
+=> ERR 1210 Incorrect arguments to LIMIT
+show warnings
+=> RS Error|1210|Incorrect arguments to LIMIT;Warning|1105|skip prepared plan-cache: unexpected value after LIMIT
+create table p1(a int, c int, key ka(a) where c > 5)
+prepare d1 from 'delete from p1 where a=1 and c > ?'
+execute d1 using @z
+show warnings
+=> RS Warning|1105|skip prepared plan-cache: IndexScan of partial index is uncacheable
+execute d1 using @z
+show warnings
+=> RS Warning|1105|skip prepared plan-cache: IndexScan of partial index is uncacheable
+prepare u1 from 'update p1 set c=1 where a=1 and c > ?'
+execute u1 using @z
+show warnings
+=> RS Warning|1105|skip prepared plan-cache: IndexScan of partial index is uncacheable
+prepare i1 from 'insert into t1 select a+10, c from p1 where a=1 and c > ?'
+execute i1 using @z
+show warnings
+=> RS Warning|1105|skip prepared plan-cache: IndexScan of partial index is uncacheable
+create temporary table tmp1(a int primary key)
+prepare m1 from 'select * from tmp1 where a>?'
+show warnings
+=> RS Warning|1105|skip prepared plan-cache: query accesses temporary tables is un-cacheable
+execute m1 using @a
+=> RS 
+show warnings
+=> RS Warning|1105|skip prepared plan-cache: query accesses temporary tables is un-cacheable
+prepare q from 'select * from t1 where b>?'
+execute q using @a
+=> RS 1|1;2|2;3|3
+execute q using @a
+=> RS 1|1;2|2;3|3
+select @@last_plan_from_cache
+=> RS 1
+set tidb_max_keys_read=1000
+=> NEXTGEN ERR 1235 tidb_max_keys_read is not supported in the next generation of TiDB
+execute q using @a
+=> RS 1|1;2|2;3|3
+select @@last_plan_from_cache
+=> RS 0
+=> NEXTGEN RS 1
+set tidb_max_keys_read=2000
+=> NEXTGEN ERR 1235 tidb_max_keys_read is not supported in the next generation of TiDB
+execute q using @a
+=> RS 1|1;2|2;3|3
+select @@last_plan_from_cache
+=> RS 1
+set tidb_max_keys_read=default
+set tidb_opt_enable_skip_scan=1
+execute q using @a
+=> RS 1|1;2|2;3|3
+select @@last_plan_from_cache
+=> RS 0
+set tidb_opt_enable_skip_scan=default
+set sql_select_limit=2
+execute q using @a
+=> RS 1|1;2|2
+execute q using @a
+=> RS 1|1;2|2
+select @@last_plan_from_cache
+=> RS 1
+set sql_select_limit=1
+execute q using @a
+=> RS 1|1
+select @@last_plan_from_cache
+=> RS 0
+execute q using @a
+=> RS 1|1
+select @@last_plan_from_cache
+=> RS 1
+set sql_select_limit=default
+execute q using @a
+=> RS 1|1;2|2;3|3
+select @@last_plan_from_cache
+=> RS 1
+set tidb_enable_prepared_plan_cache=0
+execute q using @a
+=> RS 1|1;2|2;3|3
+show warnings
+=> RS 
+prepare q2 from 'select * from t1 where b>?'
+show warnings
+=> RS 
+execute q2 using @a
+=> RS 1|1;2|2;3|3
+show warnings
+=> RS Warning|1105|skip prepared plan-cache: plan cache is disabled
+prepare q3 from 'create table zz(a int)'
+show warnings
+=> RS 
+set tidb_enable_prepared_plan_cache=1
+execute q2 using @a
+=> RS 1|1;2|2;3|3
+show warnings
+=> RS Warning|1105|skip prepared plan-cache: plan cache is disabled
+execute q2 using @a
+=> RS 1|1;2|2;3|3
+show warnings
+=> RS Warning|1105|skip prepared plan-cache: plan cache is disabled
+select @@last_plan_from_cache
+=> RS 0
+prepare q4 from 'update /*+ set_var(sql_select_limit=1) */ t1 set b=b+1 where a in (select * from (select a from t1 where a>?) x)'
+execute q4 using @a
+select * from t1
+=> RS 1|2;2|3;3|4
+prepare q5 from 'select /*+ ignore_plan_cache() */ * from t1 where b>?'
+execute q5 using @a
+=> RS 1|2;2|3;3|4
+show warnings
+=> RS Warning|1105|skip prepared plan-cache: ignore_plan_cache hint used in SQL query
+prepare q6 from '(select a from t1 where a>?) union all (select a from t1)'
+set sql_select_limit=2
+execute q6 using @a
+=> RS 1;2
+execute q6 using @a
+=> RS 1;2
+select @@last_plan_from_cache
+=> RS 1
+set sql_select_limit=default
+prepare z1 from 'select o.a from t1 o where exists(select /*+ no_decorrelate() */ 1 from t1 i where i.a=o.a and i.b>?)'
+show warnings
+=> RS 
+execute z1 using @a
+=> RS 1;2;3
+## read_time_variables
+create table t(a int)
+set tidb_snapshot='2024-01-01'
+=> ERR 1105 can not get 'tikv_gc_safe_point'
+select @@tidb_snapshot
+=> RS 2024-01-01
+set tidb_snapshot='x'
+=> ERR 1292 Incorrect datetime value: 'x'
+select @@tidb_snapshot
+=> RS 2024-01-01
+select * from t
+=> RS 
+set tidb_snapshot=''
+set tx_read_ts='2024-01-01'
+set tidb_snapshot='x'
+=> ERR 1292 Incorrect datetime value: 'x'
+select @@tx_read_ts,@@tidb_snapshot
+=> RS 2024-01-01|
+select count(*) from t
+=> ERR 1146 Table 'test.t' doesn't exist
+set tx_read_ts=''
+set tx_read_ts='2024-01-01'
+set tx_read_ts='x'
+=> ERR 1292 Incorrect datetime value: 'x'
+select @@tx_read_ts
+=> RS 2024-01-01
+select count(*) from t
+=> ERR 1146 Table 'test.t' doesn't exist
+set tx_read_ts=''
+set tidb_read_staleness=-1
+set tidb_snapshot='2024-01-01'
+=> ERR 1105 tidb_read_staleness should be clear before setting tidb_snapshot
+set tidb_read_staleness=0
+set tidb_snapshot='2024-01-01'
+=> ERR 1105 can not get 'tikv_gc_safe_point'
+set tidb_read_staleness=-1
+set tidb_snapshot=''
+select * from t where a in (select a from t)
+=> ERR 1146 Table 'test.t' doesn't exist
+## incorrect_time_texts
+create table ts(a timestamp(6) null,b datetime,c date)
+insert into ts(a) values('1.5')
+=> ERR 1292 Incorrect timestamp value: '1.5' for column 'a' at row 1
+insert into ts(b) values('1.5')
+=> ERR 1292 Incorrect datetime value: '1.5' for column 'b' at row 1
+insert into ts(c) values('1.5')
+=> ERR 1292 Incorrect date value: '1.5' for column 'c' at row 1
+select cast('1.5' as datetime)
+=> RS NULL
+show warnings
+=> RS Warning|1292|Incorrect datetime value: '1.5'
+select cast('1' as datetime)
+=> RS NULL
+show warnings
+=> RS Warning|1292|Incorrect time value: '1'
+insert into ts(a) values('1')
+=> ERR 1292 Incorrect timestamp value: '1' for column 'a' at row 1
+insert into ts(a) values('1.5.5')
+insert into ts(a) values('12.5')
+=> ERR 1292 Incorrect timestamp value: '12.5' for column 'a' at row 1
+insert into ts(a) values('123.5')
+=> ERR 1292 Incorrect timestamp value: '123.5' for column 'a' at row 1
+insert into ts(a) values('12345.5')
+=> ERR 1292 Incorrect timestamp value: '12345.5' for column 'a' at row 1
+insert into ts(a) values('1234567.5')
+=> ERR 1292 Incorrect timestamp value: '1234567.5' for column 'a' at row 1
+insert into ts(a) values('.5')
+=> ERR 1292 Incorrect timestamp value: '.5' for column 'a' at row 1
+insert into ts(a) values('1.')
+=> ERR 1292 Incorrect timestamp value: '1.' for column 'a' at row 1
+insert into ts(a) values('1:5')
+=> ERR 1292 Incorrect timestamp value: '1:5' for column 'a' at row 1
+insert into ts(a) values('1 5')
+=> ERR 1292 Incorrect timestamp value: '1 5' for column 'a' at row 1
+insert into ts(a) values('-1.5')
+=> ERR 1292 Incorrect timestamp value: '-1.5' for column 'a' at row 1
+insert into ts(a) values(1.5)
+=> ERR 1292 Incorrect timestamp value: '1.5' for column 'a' at row 1
+insert into ts(b) values(1.5)
+=> ERR 1292 Incorrect datetime value: '1.5' for column 'b' at row 1
+set session tx_read_ts='1.5'
+=> ERR 1292 Incorrect datetime value: '1.5'
+set session tx_read_ts='12345.5'
+=> ERR 1292 Incorrect datetime value: '12345.5'
+set session tx_read_ts='1:5'
+=> ERR 1292 Incorrect datetime value: '1:5'
+set session tx_read_ts='-1'
+=> ERR 1292 Incorrect datetime value: '-1'
+## limits_with_parameters
+create table t(a int primary key,b int)
+insert into t values(1,1),(2,2),(3,3)
+prepare p from 'select a from t order by a limit ?'
+prepare q from 'select a from t order by a limit ?,?'
+set @a=1,@s='2',@n=-1,@f=1.5,@z=null,@e='x',@u=18446744073709551615
+execute p using @a
+=> RS 1
+execute p using @s
+=> ERR 1210 Incorrect arguments to LIMIT
+execute p using @n
+=> ERR 1210 Incorrect arguments to LIMIT
+execute p using @f
+=> ERR 1210 Incorrect arguments to LIMIT
+execute p using @z
+=> ERR 1210 Incorrect arguments to LIMIT
+execute p using @e
+=> ERR 1210 Incorrect arguments to LIMIT
+execute p using @u
+=> RS 1;2;3
+execute q using @a,@a
+=> RS 2
+execute q using @a,@s
+=> ERR 1210 Incorrect arguments to LIMIT
+execute q using @n,@a
+=> ERR 1210 Incorrect arguments to LIMIT
+execute q using @u,@u
+=> RS 
+set tidb_enable_prepared_plan_cache=0
+execute p using @a
+=> RS 1
+execute p using @s
+=> ERR 1210 Incorrect arguments to LIMIT
+execute p using @n
+=> ERR 1210 Incorrect arguments to LIMIT
+execute p using @f
+=> ERR 1210 Incorrect arguments to LIMIT
+execute p using @z
+=> ERR 1210 Incorrect arguments to LIMIT
+execute p using @u
+=> RS 1;2;3
+execute q using @s,@a
+=> ERR 1210 Incorrect arguments to LIMIT
+prepare r from 'select a from t order by a limit ?'
+execute r using @s
+=> ERR 1210 Incorrect arguments to LIMIT
+execute r using @n
+=> ERR 1210 Incorrect arguments to LIMIT
+prepare d from 'delete from t order by a limit ?'
+execute d using @s
+=> ERR 1210 Incorrect arguments to LIMIT
+execute d using @a
+select * from t
+=> RS 2|2;3|3
+select a from t limit -1
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 23 near "-1" 
+select a from t limit 1.5
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 25 near "1.5" 
+select a from t limit '1'
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 25 near "'1'" 
+## prepare_builds_the_plan
+create table t(a int primary key,b int)
+create view v as select a from t
+prepare p from 'select nosuch from t'
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+prepare p from 'select a from nosuch where a=?'
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+prepare p from 'insert into t(nosuch) values(?)'
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+prepare p from 'insert into t values(?)'
+=> ERR 1136 Column count doesn't match value count at row 1
+prepare p from 'update t set nosuch=?'
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+prepare p from 'delete from v where a=?'
+=> ERR 1105 delete view v is not supported now
+prepare p from 'insert into v values(?)'
+=> ERR 1105 insert into view v is not supported now
+prepare p from 'create table x(a int default ?)'
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 30 near "?)" 
+prepare p from 'select ? from t group by nosuch'
+=> ERR 1054 Unknown column 'nosuch' in 'group statement'
+prepare p from 'select a from t; select 1'
+=> ERR 8115 Can not prepare multiple statements
+prepare p from ''
+=> ERR 8115 Can not prepare multiple statements
+prepare p from 'set @x=?'
+set @a=7
+execute p using @a
+select @x
+=> RS 7
+execute p
+=> ERR 8112 Wrong parameter count
+prepare p from 'do ?'
+execute p using @a
+prepare p from 'set max_execution_time=?'
+execute p using @a
+select @@max_execution_time
+=> RS 7
+prepare p from 'show tables like ?'
+prepare p from 'show tables where ?=1'
+set @a=1
+execute p using @a
+=> RS t;v
+## refused_variable_values
+set session tidb_enable_column_tracking=1
+=> ERR 1229 Variable 'tidb_enable_column_tracking' is a GLOBAL variable and should be set with SET GLOBAL
+show warnings
+=> RS Error|1229|Variable 'tidb_enable_column_tracking' is a GLOBAL variable and should be set with SET GLOBAL
+set session tidb_enable_tiflash_pipeline_model=1
+=> ERR 1229 Variable 'tidb_enable_tiflash_pipeline_model' is a GLOBAL variable and should be set with SET GLOBAL
+show warnings
+=> RS Error|1229|Variable 'tidb_enable_tiflash_pipeline_model' is a GLOBAL variable and should be set with SET GLOBAL
+set session tidb_auto_analyze_partition_batch_size=5
+=> ERR 1229 Variable 'tidb_auto_analyze_partition_batch_size' is a GLOBAL variable and should be set with SET GLOBAL
+show warnings
+=> RS Error|1229|Variable 'tidb_auto_analyze_partition_batch_size' is a GLOBAL variable and should be set with SET GLOBAL
+set session tidb_historical_stats_duration='1h'
+=> ERR 1229 Variable 'tidb_historical_stats_duration' is a GLOBAL variable and should be set with SET GLOBAL
+show warnings
+=> RS Error|1229|Variable 'tidb_historical_stats_duration' is a GLOBAL variable and should be set with SET GLOBAL
+set session tidb_enable_historical_stats_for_capture=1
+=> ERR 1229 Variable 'tidb_enable_historical_stats_for_capture' is a GLOBAL variable and should be set with SET GLOBAL
+show warnings
+=> RS Error|1229|Variable 'tidb_enable_historical_stats_for_capture' is a GLOBAL variable and should be set with SET GLOBAL
+set session tidb_mem_arbitrator_wait_averse='x'
+=> ERR 1105 tidb_mem_arbitrator_wait_averse: 0 (disable); 1 (enable); nolimit;
+set session tidb_mem_arbitrator_query_reserved='x'
+=> ERR 1105 tidb_mem_arbitrator_query_reserved: 0 (default); (1, server-limit] integer bytes;
+set session tidb_mem_arbitrator_query_reserved='-1'
+=> ERR 1105 tidb_mem_arbitrator_query_reserved: 0 (default); (1, server-limit] integer bytes;
+set global tidb_ddl_reorg_max_write_speed=' a '
+=> ERR 1105 strconv.ParseFloat: parsing " a": invalid syntax
+=> NEXTGEN ERR 1235 setting tidb_ddl_reorg_max_write_speed is not supported in the next generation of TiDB
+set global tidb_ddl_reorg_max_write_speed='1x'
+=> ERR 1105 invalid suffix: 'x'
+=> NEXTGEN ERR 1235 setting tidb_ddl_reorg_max_write_speed is not supported in the next generation of TiDB
+set global tidb_ddl_reorg_max_write_speed='1.5MiB'
+=> NEXTGEN ERR 1235 setting tidb_ddl_reorg_max_write_speed is not supported in the next generation of TiDB
+select @@global.tidb_ddl_reorg_max_write_speed
+=> RS 1572864
+=> NEXTGEN RS 0
+set global tidb_ddl_reorg_max_write_speed=default
+=> NEXTGEN ERR 1235 setting tidb_ddl_reorg_max_write_speed is not supported in the next generation of TiDB
+set global tidb_server_memory_limit_gc_trigger=' 0.8 '
+=> ERR 1105 strconv.ParseFloat: parsing " 0.8 ": invalid syntax
+set global tidb_server_memory_limit_gc_trigger='+90%'
+=> ERR 1105 strconv.ParseFloat: parsing "+90%": invalid syntax
+set global tidb_server_memory_limit_gc_trigger='99 %'
+select @@global.tidb_server_memory_limit_gc_trigger
+=> RS 0.99
+set global tidb_server_memory_limit_gc_trigger='nan'
+set global tidb_server_memory_limit_gc_trigger='101%'
+=> ERR 1105 strconv.ParseFloat: parsing "101%": invalid syntax
+set global tidb_server_memory_limit_gc_trigger='0.3'
+=> ERR 1231 Variable 'tidb_server_memory_limit_gc_trigger' can't be set to the value of '0.3'
+set global tidb_server_memory_limit_gc_trigger='60%x'
+=> ERR 1105 strconv.ParseFloat: parsing "60%x": invalid syntax
+select @@global.tidb_server_memory_limit_gc_trigger
+=> RS NaN
+set global tidb_server_memory_limit_gc_trigger=default
+set global tidb_mem_arbitrator_soft_limit=''
+=> ERR 1105 strconv.ParseFloat: parsing "": invalid syntax
+set global tidb_mem_arbitrator_soft_limit='auto '
+=> ERR 1105 strconv.ParseFloat: parsing "auto ": invalid syntax
+set global tidb_mem_arbitrator_soft_limit='AUTO'
+set global tidb_mem_arbitrator_soft_limit='x'
+=> ERR 1105 strconv.ParseFloat: parsing "x": invalid syntax
+set global tidb_mem_arbitrator_soft_limit='0.5'
+select @@global.tidb_mem_arbitrator_soft_limit
+=> RS 0.5
+set global tidb_mem_arbitrator_soft_limit=default
+set tidb_pipelined_dml_resource_policy='custom{write_throttle_ratio=nan}'
+select @@tidb_pipelined_dml_resource_policy
+=> RS custom{write_throttle_ratio=nan}
+set tidb_pipelined_dml_resource_policy='custom{concurrency=x}'
+=> ERR 1231 Variable 'tidb_pipelined_dml_resource_policy' can't be set to the value of 'custom{concurrency=x}'
+set tidb_pipelined_dml_resource_policy=default
+## a_prepared_statement_keeps_its_database
+create database zz1
+create database zz2
+create table zz1.tr(a int)
+create table zz2.tr(a int)
+insert into zz1.tr values(1)
+insert into zz2.tr values(2)
+create table zz1.r1(a int)
+create table zz2.r1(a int)
+create view zz1.dv as select 1
+create view zz2.dv as select 1
+create sequence zz1.ds
+create sequence zz2.ds
+create sequence zz1.al
+create sequence zz2.al
+create table zz1.exn(a int)
+create table zz2.exn(a int)
+use zz1
+prepare q1 from 'truncate table tr'
+prepare q2 from 'rename table r1 to r2'
+prepare q3 from 'drop view dv'
+prepare q4 from 'drop sequence ds'
+prepare q5 from 'alter sequence al cache 77'
+prepare q6 from 'alter table exn rename to exn3'
+prepare q7 from 'admin check table exn3'
+=> ERR 1146 Table 'zz1.exn3' doesn't exist
+prepare q8 from 'with c as (select a from tr) select * from c'
+use zz2
+execute q8
+=> RS 1
+execute q1
+select 1,a from zz1.tr union all select 2,a from zz2.tr
+=> RS 2|2
+execute q2
+execute q3
+execute q4
+execute q5
+execute q6
+select table_schema,table_name,table_type from information_schema.tables where table_schema in ('zz1','zz2') order by 1,2
+=> RS zz1|al|SEQUENCE;zz1|exn3|BASE TABLE;zz1|r2|BASE TABLE;zz1|tr|BASE TABLE;zz2|al|SEQUENCE;zz2|ds|SEQUENCE;zz2|dv|VIEW;zz2|exn|BASE TABLE;zz2|r1|BASE TABLE;zz2|tr|BASE TABLE
+show create sequence zz1.al
+=> RS al|CREATE SEQUENCE `al` start with 1 minvalue 1 maxvalue 9223372036854775806 increment by 1 cache 77 nocycle ENGINE=InnoDB
+show create sequence zz2.al
+=> RS al|CREATE SEQUENCE `al` start with 1 minvalue 1 maxvalue 9223372036854775806 increment by 1 cache 1000 nocycle ENGINE=InnoDB
+## a_stale_read_and_locks
+create table t(a int primary key,b int)
+insert into t values(1,1),(2,2)
+prepare w from 'insert into t values(9,9)'
+prepare u from 'update t set b=5 where a=1'
+prepare u2 from 'update t set b=5 where b=1'
+prepare d from 'delete from t where a=2'
+prepare r from 'select * from t'
+prepare f from 'select * from t for update'
+prepare f1 from 'select * from t where a=1 for update'
+prepare x from 'explain select * from t for update'
+prepare ddl from 'create table t9(a int)'
+prepare an from 'analyze table t'
+do sleep(6.3)
+set @@tidb_read_staleness=-5
+execute w
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+execute u
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+execute u2
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+execute d
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+execute r
+=> RS 1|1;2|2
+execute f
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+execute f1
+=> RS 1|1
+execute x
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+select * from t
+=> RS 1|1;2|2
+select * from t for update
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+select * from t where a=1 for update
+=> RS 1|1
+select * from (select * from t for update) x
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+select * from (select * from t where a=1 for update) x
+=> RS 1|1
+select * from t where a in (select a from t for update)
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+select * from t union (select * from t for update)
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+(select * from t for update) union select * from t
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+with c as (select * from t for update) select * from c
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+explain select * from t for update
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+explain select * from t where a=1 for update
+=> RS Point_Get_1|1.00|root|table:t|handle:1
+explain select * from t
+=> RS TableReader_5|10000.00|root||data:TableFullScan_4;└─TableFullScan_4|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+explain update t set b=1
+=> RS   └─TableFullScan_5|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;Update_3|N/A|root||N/A;└─TableReader_6|10000.00|root||data:TableFullScan_5
+=> NEXTGEN RS     └─TableFullScan_7|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  └─TableReader_8|10000.00|root||data:TableFullScan_7;Update_4|N/A|root||N/A;└─SelectLock_6|10000.00|root||for update 0
+explain insert into t values(7,7)
+=> RS Insert_1|N/A|root||N/A
+explain insert into t select * from t
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+explain delete from t
+=> RS   └─TableFullScan_5|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;Delete_2|N/A|root||N/A;└─TableReader_6|10000.00|root||data:TableFullScan_5
+=> NEXTGEN RS     └─TableFullScan_7|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  └─TableReader_8|10000.00|root||data:TableFullScan_7;Delete_3|N/A|root||N/A;└─SelectLock_6|10000.00|root||for update 0
+explain analyze select * from t
+explain analyze select * from t for update
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+explain analyze update t set b=1
+insert into t values(7,7)
+update t set b=3
+delete from t
+replace into t values(7,7)
+insert into t select * from t
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+select * from t lock in share mode
+=> ERR 1235 function LOCK IN SHARE MODE has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions
+select * from t for share
+=> ERR 1235 function LOCK IN SHARE MODE has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions
+create view v as select * from t for update
+=> ERR 1356 View 'test.v' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them
+select * from v
+=> ERR 1146 Table 'test.v' doesn't exist
+create table t3(a int)
+execute ddl
+execute an
+analyze table t
+begin
+select * from t
+=> RS 7|7
+insert into t values(8,8)
+execute w
+execute f
+=> RS 7|7;8|8;9|9
+rollback
+set @@tidb_read_staleness=0
+select * from t
+=> RS 7|7
+start transaction read only as of timestamp now()-interval 5 second
+select * from t
+=> RS 1|1;2|2
+execute w
+=> ERR 1105 only support read-only statement during read-only staleness transactions
+execute u
+=> ERR 1105 only support read-only statement during read-only staleness transactions
+execute u2
+=> ERR 1105 only support read-only statement during read-only staleness transactions
+execute f
+=> ERR 1105 only support read-only statement during read-only staleness transactions
+execute f1
+=> ERR 1105 only support read-only statement during read-only staleness transactions
+execute x
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+select * from (select * from t for update) x
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+explain select * from t for update
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+explain update t set b=1
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+insert into t values(7,7)
+=> ERR 1105 only support read-only statement during read-only staleness transactions
+select * from t for update
+=> ERR 1105 select lock hasn't been supported in stale read yet
+commit
+set @@tidb_enable_noop_functions=1
+prepare w2 from 'insert into t select a+100,b from t'
+set transaction read only as of timestamp now()-interval 5 second
+execute w2
+=> ERR 1105 only support read-only statement during read-only staleness transactions
+set transaction read only as of timestamp now()-interval 5 second
+execute w
+=> ERR 1105 only support read-only statement during read-only staleness transactions
+select * from t
+=> RS 1|1;2|2
+## a_stale_read_without_autocommit
+create table t(a int primary key,b int)
+insert into t values(1,1),(2,2)
+do sleep(6.3)
+set autocommit=0
+set @@tidb_read_staleness=-5
+select * from t
+=> RS 1|1;2|2
+select @@in_transaction
+=> ERR 1193 Unknown system variable 'in_transaction'
+insert into t values(3,3)
+=> ERR 1105 only support read-only statement during read-only staleness transactions
+select @@in_transaction
+=> ERR 1193 Unknown system variable 'in_transaction'
+select * from t
+=> RS 1|1;2|2
+select * from t for update
+=> ERR 1105 select lock hasn't been supported in stale read yet
+rollback
+select * from t
+=> RS 1|1;2|2
+update t set b=9
+=> ERR 1105 only support read-only statement during read-only staleness transactions
+select * from t
+=> RS 1|1;2|2
+set tidb_read_staleness=0
+select * from t
+=> RS 1|1;2|2
+rollback
+set tx_read_ts=now()-interval 5 second
+select * from t for update
+=> ERR 1105 select lock hasn't been supported in stale read yet
+set tx_read_ts=now()-interval 5 second
+select * from t
+=> RS 1|1;2|2
+select @@in_transaction
+=> ERR 1193 Unknown system variable 'in_transaction'
+insert into t values(4,4)
+=> ERR 1105 only support read-only statement during read-only staleness transactions
+select * from t
+=> RS 1|1;2|2
+rollback
+set autocommit=1
+set @@tidb_read_staleness=-5
+select @@in_transaction
+=> ERR 1193 Unknown system variable 'in_transaction'
+select * from t
+=> RS 1|1;2|2
+insert into t select * from (select a+10,b from t) x
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+insert into t values((select max(b)+1 from t),1)
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+update t set b=(select max(b) from (select * from t) z) where a=1
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+update t set b=7 where b in (select 1 from dual)
+delete from t where a in (select x.a from (select a+100 a from t) x)
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+insert into t values(20,20) on duplicate key update b=1
+insert into t with c as (select * from t) select a+50,b from c
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+replace into t select a+30,b from t
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+insert into t select 99,99
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+create table t5 select 1
+=> ERR 1105 'CREATE TABLE ... SELECT' is not implemented yet
+do (select a from t limit 1)
+set @z=(select max(b) from t)
+select @z
+=> RS 2
+explain update t set b=(select max(b) from (select * from t) z) where a=1
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+table t
+=> RS 1|1;2|2
+values row(1,2)
+=> ERR 1051 Unknown table ''
+select 1 for update
+=> RS 1
+select * from t where a=1 for update
+=> RS 1|1
+select * from t where a in (1,2) for update
+=> RS 1|1;2|2
+begin
+select * from t where a=1 for update
+=> RS 1|7
+commit
+trace format='row' select 1
+## a_stale_read_inside_set
+create table t(a int primary key,b int)
+insert into t values(1,1),(2,2)
+do sleep(6.3)
+set @@tidb_read_staleness=-5
+insert into t values(20,20)
+set @z=(select max(b) from t)
+select @z
+=> RS 2
+do (select a from t where a=20)
+set @z=(select count(*) from t), @y=(select max(b) from t)
+select @z,@y
+=> RS 2|2
+set @w=5, tidb_mem_quota_query=(select 1073741824+max(b)*0 from t)
+select @@tidb_mem_quota_query,@w
+=> RS 1073741824|5
+set autocommit=0, @z=(select max(b) from t)
+select @@autocommit,@z
+=> RS 0|2
+set @z=(select max(b) from t)
+select @z
+=> RS 2
+insert into t values(21,21)
+=> ERR 1105 only support read-only statement during read-only staleness transactions
+rollback
+set autocommit=1, @z=(select max(b) from t)
+select @@autocommit,@z
+=> RS 1|2
+insert into t values(22,22)
+prepare s from 'set @z=(select max(b) from t)'
+execute s
+select @z
+=> RS 2
+execute s
+select @z
+=> RS 2
+set @@tidb_read_staleness=0
+insert into t values(30,30)
+set tx_read_ts=now()-interval 5 second
+set @z=(select max(b) from t)
+select @z
+=> RS 2
+set @z=(select max(b) from t)
+select @z
+=> RS 30
+insert into t select a+1000,b from t as of timestamp now()-interval 5 second
+=> ERR 8135 can not set different time in the as of
+start transaction read only as of timestamp now()-interval 5 second
+set @z=(select max(b) from t)
+select @z
+=> RS 2
+select * from (select * from t for update) x
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+commit
+set @z=(select max(b) from t as of timestamp now()-interval 5 second)
+select @z
+=> RS 2
+set @@tidb_read_staleness=-5
+show tables like 'a%'
+=> RS 
+insert into t values(40,40)
+show tables where tables_in_test in (select 't')
+=> RS t
+begin
+set @z=(select max(b) from t)
+select @z
+=> RS 40
+commit
+## as_of_inside_set_and_writes
+create table t(a int primary key,b int)
+insert into t values(1,1),(2,2)
+do sleep(6.3)
+insert into t values(30,30)
+start transaction read only as of timestamp now()-interval 5 second
+select max(b),count(*) from t
+=> RS 2|2
+set @z=(select max(b) from t)
+select @z
+=> RS 2
+set @z=(select count(*) from t)
+select @z
+=> RS 2
+set @z=(select max(b) from t)
+select @z
+=> RS 2
+commit
+set @z=(select max(b) from t as of timestamp now()-interval 5 second)
+select @z
+=> RS 2
+set @z=(select count(*) from t as of timestamp now()-interval 5 second)
+select @z
+=> RS 2
+set @z=(select max(b) from t as of timestamp now()-interval 5 second)
+select @z
+=> RS 2
+set @z=(select a from t as of timestamp now()-interval 5 second where a=30)
+select @z
+=> RS NULL
+select max(b) from t as of timestamp now()-interval 5 second
+=> RS 2
+set @@tidb_read_staleness=-5
+set @z=(select max(b) from t)
+select @z
+=> RS 2
+set @z=(select max(b) from t)
+select @z
+=> RS 2
+do sleep((select count(*) from t))
+insert into t select a+1000,b from t as of timestamp now()-interval 5 second
+=> ERR 8135 can not set different time in the as of
+update t set b=(select max(b) from (select * from t as of timestamp now()-interval 5 second) z) where a=1
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+delete from t where a in (select b from (select b+500 b from t as of timestamp now()-interval 5 second) z)
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+insert into t values((select max(b)+1 from t as of timestamp now()-interval 5 second),1)
+=> ERR 1105 GetForUpdateTS not supported for stalenessTxnProvider
+## a_kept_stale_transaction
+create table t(a int primary key,b int)
+insert into t values(1,1),(2,2)
+do sleep(6.3)
+set @@tidb_read_staleness=-5
+set autocommit=0, @z=(select count(*) from t)
+insert into t values(21,21)
+rollback
+set autocommit=1
+set autocommit=0
+set @z=(select count(*) from t)
+select @z
+=> RS 2
+insert into t values(22,21)
+=> ERR 1105 only support read-only statement during read-only staleness transactions
+rollback
+set @z=(select count(*) from t)
+select 1
+=> RS 1
+insert into t values(23,21)
+=> ERR 1105 only support read-only statement during read-only staleness transactions
+rollback
+set @z=(select count(*) from t)
+set @y=1
+insert into t values(24,21)
+=> ERR 1105 only support read-only statement during read-only staleness transactions
+rollback
+select count(*) from t
+=> RS 2
+select 1
+=> RS 1
+insert into t values(25,21)
+=> ERR 1105 only support read-only statement during read-only staleness transactions
+rollback
+select count(*) from t
+=> RS 2
+set @y=1
+insert into t values(26,21)
+=> ERR 1105 only support read-only statement during read-only staleness transactions
+rollback
+set autocommit=1
+## as_of_values
+create table t(a int primary key,b int)
+insert into t values(1,1),(2,2)
+create table one(a int primary key,s varchar(40))
+insert into one values(1,'2020-01-01')
+do sleep(6.3)
+select * from t as of timestamp cast('"2020-01-01"' as json)
+=> ERR 1146 Table 'test.t' doesn't exist
+select * from t as of timestamp rank() over ()
+=> ERR 3593 You cannot use the window function 'rank' in this context.'
+select * from t as of timestamp (select a from one)
+=> ERR 8135 invalid as of timestamp: invalid TSO timestamp: TSO is before 2013-01-01
+select * from t as of timestamp (select s from one)
+=> ERR 8135 can not set different time in the as of
+select * from t as of timestamp (select now()-interval 5 second)
+=> RS 1|1;2|2
+select * from t as of timestamp '+400036728571461633'
+=> ERR 8135 invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+select * from t as of timestamp '400036728571461633'
+=> ERR 1146 Table 'test.t' doesn't exist
+select * from t as of timestamp ' 400036728571461633'
+=> ERR 8135 invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+select * from t as of timestamp 1/0
+=> ERR 8135 invalid as of timestamp: as of timestamp cannot be NULL
+show warnings
+=> RS Error|8135|invalid as of timestamp: as of timestamp cannot be NULL;Warning|1365|Division by 0
+select * from t as of timestamp cast('x' as signed)
+=> ERR 8135 invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+show warnings
+=> RS Error|8135|invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO;Warning|1292|Truncated incorrect INTEGER value: 'x'
+select * from t as of timestamp '2039-01-01'
+=> ERR 8135 invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+select * from t as of timestamp '3000-01-01'
+=> ERR 8135 invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+select * from t as of timestamp 20390101
+=> ERR 8135 invalid as of timestamp: invalid TSO timestamp: TSO is before 2013-01-01
+select * from t as of timestamp cast('2039-01-01' as datetime)
+=> ERR 8135 invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+select * from t as of timestamp '2020-13-01'
+=> ERR 8135 invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+show warnings
+=> RS Error|8135|invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+select * from t as of timestamp '0000-00-00'
+=> ERR 8135 invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+select * from t as of timestamp 0
+=> ERR 8135 invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+select * from t as of timestamp ''
+=> ERR 8135 invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+select * from t as of timestamp 1.5
+=> ERR 8135 invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+select * from t as of timestamp 20200101000000.5
+=> ERR 1146 Table 'test.t' doesn't exist
+select * from t as of timestamp 2.0200101e7
+=> ERR 8135 invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+select * from t as of timestamp true
+=> ERR 8135 invalid as of timestamp: invalid TSO timestamp: TSO is before 2013-01-01
+select * from t as of timestamp x'323032302d30312d3031'
+=> ERR 8135 invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+select * from t as of timestamp 0x20
+=> ERR 8135 invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+select * from t as of timestamp b'1'
+=> ERR 8135 invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+select * from t as of timestamp date '2020-01-01'
+=> ERR 1146 Table 'test.t' doesn't exist
+select * from t as of timestamp cast('00:00:01' as time)
+=> ERR 1146 Table 'test.t' doesn't exist
+select * from t as of timestamp cast('-240:00:01' as time)
+=> ERR 1146 Table 'test.t' doesn't exist
+select count(*) from t as of timestamp now()-interval 5 second
+=> RS 2
+select count(*) from t as of timestamp now(3)-interval 5 second
+=> RS 2
+select count(*) from t as of timestamp date_sub(now(6),interval 1000 microsecond)
+=> RS 2
+select * from t as of timestamp cast(2020 as year)
+=> ERR 8135 invalid as of timestamp: invalid TSO timestamp: TSO is before 2013-01-01
+select * from t as of timestamp a
+=> ERR 1054 Unknown column 'a' in 'expression'
+select * from t as of timestamp t.a
+=> ERR 1054 Unknown column 't.a' in 'expression'
+select * from t as of timestamp count(*)
+=> ERR 1111 Invalid use of group function
+select * from t as of timestamp default
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 39 near "" 
+select * from t as of timestamp default(a)
+=> ERR 1054 Unknown column 'a' in 'field list'
+select * from t as of timestamp (1,2)
+=> ERR 1241 Operand should contain 1 column(s)
+select * from t as of timestamp exists(select 1)
+=> ERR 8135 invalid as of timestamp: invalid TSO timestamp: TSO is before 2013-01-01
+select * from t as of timestamp (select a,s from one)
+=> ERR 1241 Operand should contain 1 column(s)
+select * from t as of timestamp (select 1 union select 2)
+=> ERR 1242 Subquery returns more than 1 row
+select * from t as of timestamp nosuch()
+=> ERR 1305 FUNCTION test.nosuch does not exist
+select * from t as of timestamp nosuch(1)
+=> ERR 1305 FUNCTION test.nosuch does not exist
+select * from t as of timestamp if(1,'2020-01-01','x')
+=> ERR 1146 Table 'test.t' doesn't exist
+select * from t as of timestamp concat('2020-01-01','x')
+=> ERR 8135 invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+show warnings
+=> RS Error|8135|invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+select * from t as of timestamp cast('[1]' as json)
+=> ERR 8135 invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+select * from t as of timestamp cast('{"a":1}' as json)
+=> ERR 8135 invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+select * from t as of timestamp cast('1' as json)
+=> ERR 8135 invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+select * from t as of timestamp cast('400036728571461633' as json)
+=> ERR 8135 invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+select * from t as of timestamp null
+=> ERR 8135 invalid as of timestamp: as of timestamp cannot be NULL
+select * from t as of timestamp '2020-01-01 00:00:00+08:00'
+=> ERR 1146 Table 'test.t' doesn't exist
+select * from t as of timestamp '2020-01-01 25:00:00'
+=> ERR 8135 invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+select * from t as of timestamp '20-1-1'
+=> ERR 1146 Table 'test.t' doesn't exist
+select * from t as of timestamp -1
+=> ERR 8135 invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+select * from t as of timestamp 18446744073709551615
+=> ERR 1105 cannot set read ts to max uint64 for stale read
+select * from t as of timestamp '18446744073709551616'
+=> ERR 8135 invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+set @d='2020-01-01'
+select * from t as of timestamp @d
+=> ERR 1146 Table 'test.t' doesn't exist
+select * from t as of timestamp @nosuch
+=> ERR 8135 invalid as of timestamp: as of timestamp cannot be NULL
+select * from t as of timestamp @@tidb_current_ts
+=> ERR 8135 invalid as of timestamp: invalid TSO timestamp: TSO is before 2013-01-01
+select * from t as of timestamp @@nosuch
+=> ERR 1193 Unknown system variable 'nosuch'
+start transaction read only as of timestamp rank() over ()
+=> ERR 3593 You cannot use the window function 'rank' in this context.'
+start transaction read only as of timestamp 1/0
+=> ERR 8135 invalid as of timestamp: as of timestamp cannot be NULL
+start transaction read only as of timestamp '2039-01-01'
+=> ERR 8135 invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+start transaction read only as of timestamp cast('"2020-01-01"' as json)
+rollback
+set transaction read only as of timestamp 1/0
+set transaction read only as of timestamp '2039-01-01'
+=> ERR 1292 Incorrect time value: '{2039 1 1 0 0 0 0}'
+set transaction read only as of timestamp '+400036728571461633'
+=> ERR 1292 Incorrect datetime value: '+400036728571461633'
+set transaction read only as of timestamp (select a from one)
+=> ERR 1292 Incorrect time value: '1'
+set tx_read_ts='2039-01-01'
+=> ERR 1292 Incorrect time value: '{2039 1 1 0 0 0 0}'
+set tx_read_ts=1
+=> ERR 1292 Incorrect time value: '1'
+set tx_read_ts='x'
+=> ERR 1292 Incorrect datetime value: 'x'
+set tx_read_ts=null
+set tx_read_ts='2020-01-01'
+set tx_read_ts=''
+set session tx_read_ts=1.5
+=> ERR 1292 Incorrect datetime value: '1.5'
+set session tx_read_ts=400036728571461633
+=> ERR 1292 Incorrect time value: '400036728571461633'
+set session tx_read_ts='400036728571461633'
+=> ERR 1292 Incorrect time value: '400036728571461633'
+set tx_read_ts=''
+set tidb_snapshot='2039-01-01'
+=> ERR 1292 Incorrect time value: '{2039 1 1 0 0 0 0}'
+set tidb_snapshot=1
+=> ERR 1105 can not get 'tikv_gc_safe_point'
+set tidb_snapshot='x'
+=> ERR 1292 Incorrect datetime value: 'x'
+set tidb_snapshot=''
+## the_limit_grammar
+create table t(a int primary key,b int)
+insert into t values(1,1),(2,2),(3,3)
+select a from t limit '1'
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 25 near "'1'" 
+select a from t limit 1+1
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 24 near "+1" 
+select a from t limit (1)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 23 near "(1)" 
+select a from t limit -1
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 23 near "-1" 
+select a from t limit 1.5
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 25 near "1.5" 
+select a from t limit 0x1
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 25 near "0x1" 
+select a from t limit b'1'
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 26 near "b'1'" 
+select a from t limit a
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 23 near "a" 
+select a from t limit @a
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 24 near "@a" 
+select a from t limit null
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 26 near "null" 
+select a from t limit 1 offset '1'
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 34 near "'1'" 
+select a from t limit 1, a
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 26 near "a" 
+select a from t limit 1, 1+1
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 27 near "+1" 
+select a from t limit
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 21 near "" 
+select a from t limit ,1
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 23 near ",1" 
+select a from t limit 18446744073709551616
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 42 near "18446744073709551616" 
+select a from t limit 18446744073709551615
+=> RS 1;2;3
+select a from t limit 1e0
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 25 near "1e0" 
+select a from t limit ?
+=> ERR 1149 syntax error, unexpected '?'
+delete from t limit '1'
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 23 near "'1'" 
+delete from t limit 1+1
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 22 near "+1" 
+delete from t limit 1,1
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 22 near ",1" 
+delete from t limit 1 offset 1
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 28 near "offset 1" 
+delete from t limit -1
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 21 near "-1" 
+delete from t limit 1.5
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 23 near "1.5" 
+update t set b=1 limit '1'
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 26 near "'1'" 
+update t set b=1 limit 99999999999999999999
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 43 near "99999999999999999999" 
+update t set b=1 limit 1,2
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 25 near ",2" 
+select a from t fetch first '1' rows only
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 31 near "'1' rows only" 
+select a from t fetch first 1+1 rows only
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 30 near "+1 rows only" 
+select a from t fetch first 1 rows only
+=> RS 1
+select a from t fetch first -1 rows only
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 29 near "-1 rows only" 
+## prepare_refuses_what_does_not_plan
+create table t(a int primary key,b int,key kb(b))
+create view v as select a from t
+prepare p from 'explain select nosuch from t'
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+prepare p from 'explain analyze select nosuch from t'
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+prepare p from 'explain update t set nosuch=1'
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+prepare p from 'explain insert into v values(1)'
+=> ERR 1105 insert into view v is not supported now
+prepare p from 'explain delete from nosuch'
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+prepare p from 'explain create table t(a int)'
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 14 near "create table t(a int)" 
+prepare p from 'explain t'
+prepare p from 'desc t nosuch'
+prepare p from 'desc nosuch'
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+prepare p from 'explain format="bogus" select 1'
+=> ERR 1791 Unknown EXPLAIN format name: 'bogus'
+prepare p from 'explain format="brief" select a from t'
+prepare p from 'set @a=(select nosuch from t)'
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+prepare p from 'set @a=nosuch'
+prepare p from 'set sql_mode=(select nosuch from t)'
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+prepare p from 'set @a=(select 1,2)'
+=> ERR 1241 Operand should contain 1 column(s)
+prepare p from 'set nosuch=(select 1,2)'
+=> ERR 1241 Operand should contain 1 column(s)
+prepare p from 'do (select nosuch from t)'
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+prepare p from 'do (select 1,2)'
+=> ERR 1241 Operand should contain 1 column(s)
+prepare p from 'do nosuchf()'
+=> ERR 1305 FUNCTION test.nosuchf does not exist
+prepare p from 'do sum(1)'
+prepare p from 'show tables where nosuch=1'
+=> ERR 1054 Unknown column 'nosuch' in 'where clause'
+prepare p from 'show tables from nosuchdb'
+prepare p from 'show databases like "a" '
+prepare p from 'show columns from t where nosuch=1'
+=> ERR 1054 Unknown column 'nosuch' in 'where clause'
+prepare p from 'show columns from information_schema.tables'
+prepare p from 'show create view t'
+prepare p from 'show create view v'
+prepare p from 'show create table nosuchdb.t'
+=> ERR 1146 Table 'nosuchdb.t' doesn't exist
+prepare p from 'show create database nosuchdb'
+prepare p from 'show create user nosuch'
+prepare p from 'show index from v'
+prepare p from 'show grants for nosuch'
+prepare p from 'show variables where nosuch=1'
+=> ERR 1054 Unknown column 'nosuch' in 'where clause'
+prepare p from 'show variables like "a%"'
+prepare p from 'show stats_meta where nosuch=1'
+=> ERR 1054 Unknown column 'nosuch' in 'where clause'
+prepare p from 'show table t index nosuch regions'
+prepare p from 'show table t next_row_id'
+prepare p from 'split table t index nosuch regions 4'
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 34 near "regions 4" 
+prepare p from 'split table t between ("a") and (2) regions 2'
+prepare p from 'admin show ddl jobs where nosuch=1'
+=> ERR 1054 Unknown column 'nosuch' in 'where clause'
+prepare p from 'admin check index t kb'
+prepare p from 'admin check index t kb (1,2)'
+prepare p from 'admin recover index t nosuch'
+prepare p from 'admin recover index t kb'
+prepare p from 'admin cleanup index t kb'
+prepare p from 'admin check table v'
+prepare p from 'admin checksum table v'
+prepare p from 'admin show v next_row_id'
+prepare p from 'analyze table v'
+=> ERR 1105 analyze view v is not supported now
+prepare p from 'analyze table t index nosuch'
+=> ERR 8109 Index 'nosuch' in field list does not exist in table 't'
+prepare p from 'analyze table t partition p'
+=> ERR 1505 Partition management on a not partitioned table is not possible
+prepare p from 'analyze table t columns nosuch'
+=> ERR 8137 Column 'nosuch' in ANALYZE column option does not exist in table 't'
+prepare p from 'lock stats t partition p0'
+prepare p from 'lock tables t read, v read'
+prepare p from 'lock tables t read, t read'
+prepare p from 'trace select nosuch from t'
+prepare p from 'trace format="x" select 1'
+=> ERR 1105 trace format should be one of 'row', 'log' or 'json'
+prepare p from 'trace select 1 from nosuch'
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+prepare p from 'create binding for select * from nosuch using select * from nosuch'
+prepare p from 'create binding for select * from t using select b from t'
+=> ERR 1105 hinted sql and origin sql don't match when hinted sql erase the hint info, after erase hint info, originSQL:select * from `test` . `t`, hintedSQL:select `b` from `test` . `t`
+prepare p from 'create binding for select a from t using select /*+ use_index(t,kb)*/ a from t'
+prepare p from 'use nosuchdb'
+prepare p from 'kill 5'
+prepare p from 'flush tables'
+prepare p from 'flush tables nosuch with read lock'
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+prepare p from 'flush stats_delta nosuch.*'
+prepare p from 'compact table nosuch'
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 7 near "compact table nosuch" 
+prepare p from 'compact table t'
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 7 near "compact table t" 
+prepare p from 'recommend index run'
+prepare p from 'set config tikv a=nosuch'
+=> ERR 1054 Unknown column 'nosuch' in ''
+prepare p from 'set password for nosuch="x"'
+prepare p from 'set role nosuch'
+prepare p from 'create user if not exists u1 identified by "x"'
+prepare p from 'grant select on nosuch to u1'
+prepare p from 'grant nosuch on t to u1'
+prepare p from 'load stats "x"'
+prepare p from 'drop stats nosuch'
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+prepare p from 'drop stats t'
+prepare p from 'refresh stats nosuch'
+prepare p from 'plan replayer dump explain select nosuch from t'
+prepare p from 'import into t from "x"'
+=> ERR 1295 This command is not supported in the prepared statement protocol yet
+prepare p from 'batch limit 1 delete from t'
+=> ERR 1295 This command is not supported in the prepared statement protocol yet
+prepare p from 'checksum table nosuch'
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 8 near "checksum table nosuch" 
+prepare p from 'optimize table nosuch'
+=> ERR 8200 OPTIMIZE TABLE is not supported
+prepare p from 'begin'
+prepare p from 'savepoint s'
+prepare p from 'backup table nosuch to "x"'
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+prepare p from 'truncate table nosuch'
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+prepare p from 'create index i on nosuch(a)'
+prepare p from 'drop index i on nosuch'
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+prepare p from 'drop index nosuch on t'
+prepare p from 'alter table nosuch rename to b'
+prepare p from 'alter table t drop column nosuch'
+prepare p from 'create table t(a int)'
+prepare p from 'create view v as select nosuch from t'
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+prepare p from 'create view v3 as select a from t'
+prepare p from 'drop view nosuch'
+prepare p from 'rename table nosuch to b'
+prepare p from 'drop sequence nosuch'
+prepare p from 'alter sequence nosuch cache 5'
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+prepare p from 'create table x like nosuch'
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+prepare p from 'create table x like t'
+prepare p from 'select nextval(nosuch)'
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+prepare p from 'select nextval(t)'
+=> ERR 1347 'test.t' is not SEQUENCE
+prepare p from 'replace into v values(1)'
+=> ERR 1105 replace into view v is not supported now
+prepare p from 'update v set a=1'
+=> ERR 1288 The target table v of the UPDATE is not updatable
+prepare p from 'delete from v'
+=> ERR 1105 delete view v is not supported now
+prepare p from 'insert into t select nosuch from t'
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+prepare p from 'insert into t(a) values(1) on duplicate key update nosuch=1'
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+prepare p from 'load data infile "x" into table t'
+=> ERR 1295 This command is not supported in the prepared statement protocol yet
+prepare p from 'values row(1,2),row(1)'
+=> ERR 1051 Unknown table ''
+prepare p from 'table nosuch'
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+prepare p from 'select 1 into outfile "x"'
+=> ERR 1295 This command is not supported in the prepared statement protocol yet
+prepare p from 'recover table nosuch'
+prepare p from 'flashback table nosuch'
+prepare p from 'flashback cluster to timestamp "x"'
+prepare p from 'alter user nosuch identified by "x"'
+prepare p from 'drop user nosuch'
+prepare p from 'alter database nosuch character set utf8'
+prepare p from 'drop database nosuch'
+prepare p from 'create placement policy x followers=1'
+prepare p from 'show tables where Tables_in_test=?'
+set @a='v'
+execute p using @a
+=> RS v
+prepare p from 'set @b=?'
+execute p using @a
+select @b
+=> RS v
+prepare p from 'set @b=(select b+? from t where a=1)'
+prepare p from 'do ?+1'
+execute p using @a
+prepare p from 'explain select * from t where a=?'
+create sequence sq
+prepare p from 'insert into sq values(1)'
+=> ERR 1105 insert into sequence sq is not supported now
+prepare p from 'replace into sq values(1)'
+=> ERR 1105 replace into sequence sq is not supported now
+prepare p from 'analyze table sq'
+=> ERR 1105 analyze sequence sq is not supported now
+insert into v values(1)
+=> ERR 1105 insert into view v is not supported now
+replace into v values(1)
+=> ERR 1105 replace into view v is not supported now
+insert into sq values(1)
+=> ERR 1105 insert into sequence sq is not supported now
+insert into v select 1
+=> ERR 1105 insert into view v is not supported now
+insert into v(nosuch) values(1)
+=> ERR 1105 insert into view v is not supported now
+analyze table v
+=> ERR 1105 analyze view v is not supported now
+analyze table sq
+=> ERR 1105 analyze sequence sq is not supported now
+prepare p from 'set @a=nextval(nosuch)'
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+prepare p from 'do nextval(t)'
+=> ERR 1347 'test.t' is not SEQUENCE
+prepare p from 'do row_number() over ()'
+=> ERR 3593 You cannot use the window function 'row_number' in this context.'
+prepare p from 'explain do 1'
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 12 near "1" 
+prepare p from 'insert into v values(?)'
+=> ERR 1105 insert into view v is not supported now
+prepare p from 'insert into v values(1)'
+=> ERR 1105 insert into view v is not supported now
+prepare p from 'insert into v select 1'
+=> ERR 1105 insert into view v is not supported now
+prepare q7 from 'admin check table exn3'
+=> ERR 1146 Table 'test.exn3' doesn't exist
+prepare q7 from 'admin checksum table exn3'
+=> ERR 1146 Table 'test.exn3' doesn't exist
+prepare q7 from 'admin check index exn3 a'
+=> ERR 1146 Table 'test.exn3' doesn't exist
+prepare q7 from 'admin check index t nosuch'
+=> ERR 1105 secondary index nosuch does not exist
+prepare q7 from 'admin show exn3 next_row_id'
+=> ERR 1146 Table 'test.exn3' doesn't exist
+prepare q7 from 'admin recover index exn3 a'
+=> ERR 1146 Table 'test.exn3' doesn't exist
+prepare q7 from 'admin recover index t a'
+prepare q7 from 'admin cleanup index exn3 a'
+=> ERR 1146 Table 'test.exn3' doesn't exist
+prepare q7 from 'admin cleanup index t a'
+prepare q7 from 'truncate table exn3'
+=> ERR 1146 Table 'test.exn3' doesn't exist
+prepare q7 from 'drop table exn3'
+prepare q7 from 'analyze table exn3'
+=> ERR 1146 Table 'test.exn3' doesn't exist
+prepare q7 from 'lock stats exn3'
+=> ERR 1146 Table 'test.exn3' doesn't exist
+prepare q7 from 'load stats "x"'
+prepare q7 from 'split table exn3 between (1) and (2) regions 2'
+=> ERR 1146 Table 'test.exn3' doesn't exist
+prepare q7 from 'load data infile "x" into table exn3'
+=> ERR 1295 This command is not supported in the prepared statement protocol yet
+prepare q7 from 'show create table exn3'
+=> ERR 1146 Table 'test.exn3' doesn't exist
+prepare q7 from 'show columns from exn3'
+=> ERR 1146 Table 'test.exn3' doesn't exist
+prepare q7 from 'show index from exn3'
+=> ERR 1146 Table 'test.exn3' doesn't exist
+prepare q7 from 'explain select * from exn3'
+=> ERR 1146 Table 'test.exn3' doesn't exist
+prepare q7 from 'do (select 1 from exn3)'
+=> ERR 1146 Table 'test.exn3' doesn't exist
+prepare q7 from 'set @a=(select 1 from exn3)'
+=> ERR 1146 Table 'test.exn3' doesn't exist
+prepare q7 from 'set nosuch=1'
+prepare q7 from 'alter table exn3 add column a int'
+prepare q7 from 'create index i on exn3(a)'
+prepare q7 from 'rename table exn3 to b'
+prepare q7 from 'grant select on exn3 to root'
+prepare q7 from 'lock tables exn3 read'
+=> ERR 1146 Table 'test.exn3' doesn't exist
+prepare q7 from 'recover table exn3'
+prepare q7 from 'flashback table exn3'

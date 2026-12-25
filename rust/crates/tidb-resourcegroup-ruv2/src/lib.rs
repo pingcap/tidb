@@ -13,16 +13,61 @@
 // limitations under the License.
 
 //! Go `pkg/resourcegroup/ruv2`: the raw units and weighting model used to
-//! calculate RU v3 (Go master 727915525b9, `model.go`).
+//! calculate RU v3 (`model.go`) and the configured formulas (`formula.go`), at
+//! Go master 51bb5e8ece9, d2ee89f32e2 and a2188e086a2.
 
 #[cfg(test)]
 use tidb_jemalloc as _;
 
 use serde::{Deserialize, Serialize};
 
+mod formula;
+mod formula_parser;
+pub use formula::{
+    compile_formula, CompiledFormula, StatementRu, StatementUnits, MAX_RU_FORMULA_BYTES, MAX_RU_FORMULA_DEPTH,
+};
+
+/// Go `ExprUnits`: the evaluations of the expression families priced apart
+/// from the common expression work.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ExprUnits {
+    /// Go `ExprLike`.
+    pub like: f64,
+    /// Go `ExprJSON`.
+    pub json: f64,
+    /// Go `ExprRegexp`.
+    pub regexp: f64,
+    /// Go `ExprHash`.
+    pub hash: f64,
+}
+
+impl ExprUnits {
+    /// The field-by-field sum.
+    #[must_use]
+    pub fn add(mut self, other: ExprUnits) -> ExprUnits {
+        self.like += other.like;
+        self.json += other.json;
+        self.regexp += other.regexp;
+        self.hash += other.hash;
+        self
+    }
+
+    /// The field-by-field difference.
+    #[must_use]
+    pub fn sub(mut self, other: ExprUnits) -> ExprUnits {
+        self.like -= other.like;
+        self.json -= other.json;
+        self.regexp -= other.regexp;
+        self.hash -= other.hash;
+        self
+    }
+}
+
 /// Go `StmtUnits`: the raw work measured for one RU v3 calculation.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StmtUnits {
+    /// Go's embedded `ExprUnits`.
+    pub expr: ExprUnits,
     /// One for a write DML, including one affecting no rows.
     pub write_statement: f64,
     /// Chargeable plan occurrences, including pushed operators.
@@ -148,7 +193,7 @@ pub fn default_ddl_weights() -> DdlWeights {
 fn invalid_weight(name: &str, value: f64) -> String {
     format!(
         "{name} must be finite and non-negative, got {}",
-        tidb_goruntime::go_strconv::format_float(value, b'g', -1, 64)
+        tidb_go_strconv::format_float(value, b'g', -1, 64)
     )
 }
 
@@ -185,6 +230,10 @@ impl StmtUnits {
                 self.operator_num,
                 self.write_keys,
                 self.write_bytes,
+                self.expr.like,
+                self.expr.json,
+                self.expr.regexp,
+                self.expr.hash,
             ])
     }
 
@@ -192,6 +241,7 @@ impl StmtUnits {
     /// [`Self::valid`] or [`calculate`].
     #[must_use]
     pub fn add(mut self, other: StmtUnits) -> StmtUnits {
+        self.expr = self.expr.add(other.expr);
         self.cpu_work += other.cpu_work;
         self.scan_bytes += other.scan_bytes;
         self.net_bytes += other.net_bytes;
@@ -210,6 +260,7 @@ impl StmtUnits {
     /// to [`Self::valid`] or [`calculate`].
     #[must_use]
     pub fn sub(mut self, other: StmtUnits) -> StmtUnits {
+        self.expr = self.expr.sub(other.expr);
         self.cpu_work -= other.cpu_work;
         self.scan_bytes -= other.scan_bytes;
         self.net_bytes -= other.net_bytes;

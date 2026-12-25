@@ -24,6 +24,7 @@
 //! a statement may enter that cache.
 
 use std::any::Any;
+use std::borrow::Cow;
 
 use tidb_ast::{
     Expr, GroupByItem, IsTarget, JoinNode, OrderItem, QueryStmt, SelectField, SelectStmt, Stmt, Visitable, Visitor,
@@ -145,8 +146,8 @@ struct CacheableChecker<'a> {
 }
 
 impl CacheableChecker<'_> {
-    fn refuse(&mut self, reason: impl Into<String>) -> bool {
-        self.refusal = Some(reason.into());
+    fn refuse(&mut self, reason: impl Into<Cow<'static, str>>) -> bool {
+        self.refusal = Some(reason.into().into_owned());
         // Skipping children is enough; `leave` keeps returning `true` so the
         // walk winds down without visiting further subtrees' contents, and
         // the FIRST reason -- Go's -- is the one reported.
@@ -179,35 +180,56 @@ impl CacheableChecker<'_> {
         } else {
             self.context.current_database
         };
-        let Some(entry) = self.context.catalog.table_in(database, table) else {
-            return self.refuse(format!("find table {database}.{table} failed"));
-        };
-        let TableEntry::Kv(table) = entry else {
-            return false;
-        };
+        match check_table_cacheable(&self.context, database, table, false) {
+            Ok(()) => false,
+            Err(reason) => self.refuse(reason),
+        }
+    }
+}
+
+/// Go `checkTableCacheable`: whether a plan over this table may be cached;
+/// the non-prepared cache also refuses a table that stores no rows.
+fn check_table_cacheable(
+    context: &CacheableContext<'_>,
+    database: &str,
+    table: &str,
+    is_non_prep: bool,
+) -> Result<(), Cow<'static, str>> {
+    let Some(entry) = context.catalog.table_in(database, table) else {
+        return Err(format!(
+            "find table {database}.{table} failed: [schema:1146]Table '{database}.{table}' doesn't exist"
+        )
+        .into());
+    };
+    if let TableEntry::Kv(table) = entry {
         if table.partition().is_some() {
-            if !self.context.dynamic_partition_prune {
-                return self.refuse(
-                    "query accesses partitioned tables is un-cacheable if tidb_partition_pruning_mode = 'static'",
+            if !context.dynamic_partition_prune {
+                return Err(
+                    "query accesses partitioned tables is un-cacheable if tidb_partition_pruning_mode = 'static'".into(),
                 );
             }
-            if self.context.disable_partition_cache {
-                return self.refuse("Fix33031 fix-control set and partitioned table");
+            if context.disable_partition_cache {
+                return Err("Fix33031 fix-control set and partitioned table".into());
             }
         }
-        if !self.context.enable_generated_columns
-            && table
-                .columns()
-                .iter()
-                .any(|column| column.generated.is_some())
+        if !context.enable_generated_columns
+            && table.columns().iter().any(|column| column.generated.is_some())
         {
-            return self.refuse("query accesses generated columns is un-cacheable");
+            return Err("query accesses generated columns is un-cacheable".into());
         }
         if table.temp_table_type() != tidb_model::TempTableType::NONE {
-            return self.refuse("query accesses temporary tables is un-cacheable");
+            return Err("query accesses temporary tables is un-cacheable".into());
         }
-        false
     }
+    if is_non_prep {
+        if entry.is_view() {
+            return Err("queries that access views are not supported".into());
+        }
+        if entry.is_sequence() {
+            return Err("queries that access in-memory tables".into());
+        }
+    }
+    Ok(())
 }
 
 impl Visitor for CacheableChecker<'_> {
@@ -361,10 +383,10 @@ impl Visitor for CacheableChecker<'_> {
 /// The payload is Go's own reason string, verbatim, so a future
 /// `tidb_last_plan_cache_reason`-style surface reports what TiDB reports and
 /// so a divergence in the refusal itself is visible rather than silent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     /// Go's own reason string, verbatim.
-    pub reason: &'static str,
+    pub reason: Cow<'static, str>,
     /// Whether Go increments `GetNonPrepPlanCacheUnsupportedCounter` for
     /// this refusal: checker-walk refusals set `cacheable=false` and count
     /// (`plan_cacheable_checker.go:470-476`), while the clause-level
@@ -375,17 +397,17 @@ pub struct Refusal {
 
 impl Refusal {
     /// A checker-walk refusal: counted by the unsupported counter.
-    pub fn walk(reason: &'static str) -> Self {
+    pub fn walk(reason: impl Into<Cow<'static, str>>) -> Self {
         Self {
-            reason,
+            reason: reason.into(),
             counted: true,
         }
     }
 
     /// A clause-level fast-check refusal: not counted.
-    pub fn fast(reason: &'static str) -> Self {
+    pub fn fast(reason: impl Into<Cow<'static, str>>) -> Self {
         Self {
-            reason,
+            reason: reason.into(),
             counted: false,
         }
     }
@@ -406,134 +428,39 @@ pub struct ParameterizedSelect {
     pub exact_decimal_param_offsets: Vec<usize>,
 }
 
-/// Go `NonPreparedPlanCacheableWithCtx`'s UPDATE/INSERT/DELETE arms plus the
-/// checker walk and `paramReplacer` over the DML tree: SET values, `VALUES`
-/// rows, `ON DUPLICATE KEY UPDATE` values, and the WHERE predicate are
-/// parameterized; ORDER BY and LIMIT literals stay verbatim (Go's replacer
-/// skips those node kinds so different limit values plan differently).
-pub fn parameterize_dml(
+/// Go `NonPreparedPlanCacheableWithCtx` followed by `GetParamSQLFromAST`: the
+/// statement-kind and clause refusals, the checker's walk, then a copy of the
+/// statement whose literals are ordered markers, and those literals.
+///
+/// # Errors
+///
+/// Go's reason for a statement the non-prepared plan cache does not take.
+pub fn get_param_sql_from_ast(
     stmt: &Stmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    enable_param_limit: bool,
+    context: CacheableContext<'_>,
+    enable_for_dml: bool,
     string_collation: Collation,
-    max_num_param: usize,
 ) -> Result<ParameterizedSelect, Refusal> {
+    let plain_select = matches!(stmt, Stmt::Query(query)
+        if matches!(&**query, QueryStmt::Select(select) if select.lock.is_none()));
+    if !enable_for_dml && !plain_select {
+        return Err(Refusal::fast("not a SELECT statement"));
+    }
     let mut walk = Walk {
-        catalog,
-        current_db,
-        enable_param_limit,
+        context,
         tables: Vec::new(),
         params: Vec::new(),
         string_collation,
         const_count: 0,
-        sum_in_list_len: 0,
         filter_depth: 0,
-        max_num_param,
         admit_coalesce: false,
         exact_decimal_param_offsets: Vec::new(),
     };
-    let statement = match stmt {
-        Stmt::Dml(dml) => match &**dml {
-            tidb_ast::DmlStmt::Update(update) => {
-                if !update.hints.is_empty() {
-                    return Err(Refusal::fast(
-                        "not support update statement with table hints",
-                    ));
-                }
-                if matches!(update.kind, tidb_ast::UpdateKind::Multi { .. }) {
-                    return Err(Refusal::fast(
-                        "not support multiple tables update statements",
-                    ));
-                }
-                let mut statement = Stmt::Dml(tidb_ast::NodeBox::new(tidb_ast::DmlStmt::Update(
-                    update.clone(),
-                )));
-                if let Stmt::Dml(dml) = &mut statement {
-                    let tidb_ast::DmlStmt::Update(update) = &mut **dml else {
-                        unreachable!("cloned the matched update")
-                    };
-                    walk.dml_table(match &update.kind {
-                        tidb_ast::UpdateKind::Single(table) => &table.name,
-                        tidb_ast::UpdateKind::Multi { .. } => unreachable!("refused above"),
-                    })?;
-                    walk.table_names_cacheable()?;
-                    walk.update(update)?;
-                }
-                statement
-            }
-            tidb_ast::DmlStmt::Insert(insert) => {
-                if !insert.hints.is_empty() {
-                    return Err(Refusal::fast(
-                        "not support insert statement with table hints",
-                    ));
-                }
-                let mut statement = Stmt::Dml(tidb_ast::NodeBox::new(tidb_ast::DmlStmt::Insert(
-                    insert.clone(),
-                )));
-                if let Stmt::Dml(dml) = &mut statement {
-                    let tidb_ast::DmlStmt::Insert(insert) = &mut **dml else {
-                        unreachable!("cloned the matched insert")
-                    };
-                    walk.dml_table(&insert.table)?;
-                    walk.table_names_cacheable()?;
-                    if insert.rows.is_empty() {
-                        // `INSERT ... SELECT`: Go admits only a plain SELECT
-                        // source and fast-checks it before the walk.
-                        let Some(source) = insert.source.as_deref_mut() else {
-                            return Err(Refusal::fast("not a SELECT statement"));
-                        };
-                        let tidb_ast::QueryStmt::Select(select) = source else {
-                            return Err(Refusal::fast("not a select statement"));
-                        };
-                        walk.select(select)?;
-                    } else {
-                        let n_rows = insert.rows.len();
-                        let n_cols = insert.rows.first().map_or(0, Vec::len);
-                        if n_rows * n_cols > walk.max_num_param {
-                            return Err(Refusal::fast("too many values in the insert statement"));
-                        }
-                        walk.insert(insert)?;
-                    }
-                }
-                statement
-            }
-            tidb_ast::DmlStmt::Delete(delete) => {
-                if !delete.hints.is_empty() {
-                    // Go's own message names INSERT for every statement kind.
-                    return Err(Refusal::fast(
-                        "not support insert statement with table hints",
-                    ));
-                }
-                if matches!(delete.kind, tidb_ast::DeleteKind::Multi { .. }) {
-                    return Err(Refusal::fast(
-                        "not support multiple tables delete statements",
-                    ));
-                }
-                let mut statement = Stmt::Dml(tidb_ast::NodeBox::new(tidb_ast::DmlStmt::Delete(
-                    delete.clone(),
-                )));
-                if let Stmt::Dml(dml) = &mut statement {
-                    let tidb_ast::DmlStmt::Delete(delete) = &mut **dml else {
-                        unreachable!("cloned the matched delete")
-                    };
-                    walk.dml_table(match &delete.kind {
-                        tidb_ast::DeleteKind::Single(table) => &table.name,
-                        tidb_ast::DeleteKind::Multi { .. } => unreachable!("refused above"),
-                    })?;
-                    walk.table_names_cacheable()?;
-                    walk.delete(delete)?;
-                }
-                statement
-            }
-            _ => return Err(Refusal::fast("not a SELECT/UPDATE/INSERT/DELETE statement")),
-        },
-        _ => return Err(Refusal::fast("not a SELECT/UPDATE/INSERT/DELETE statement")),
-    };
-
-    walk.table_names_cacheable()?;
+    let admitted = walk.check(stmt)?;
+    let mut statement = stmt.clone();
+    walk.replace(&mut statement, &admitted)?;
     let mut key = String::with_capacity(64);
-    key.push_str(current_db);
+    key.push_str(context.current_database);
     key.push('|');
     key.push_str(&statement.restore());
     Ok(ParameterizedSelect {
@@ -545,209 +472,232 @@ pub fn parameterize_dml(
 }
 
 impl Walk<'_> {
-    /// Go `extractTableNames` for a DML target: the dotted name path is
-    /// lowered exactly like a SELECT's table reference.
-    fn dml_table(&mut self, name: &[tidb_ast::Name]) -> Result<(), Refusal> {
-        let Some(table_name) = name.last() else {
-            return Err(Refusal::walk("some column is not found in table schema"));
+    /// Go `NonPreparedPlanCacheableWithCtx` past its first gate, visiting in
+    /// the order `ast.Walk` does: the first refusal is the one reported.
+    /// Answers, for an UPDATE, which assignments may keep their COALESCE.
+    fn check(&mut self, stmt: &Stmt) -> Result<Vec<bool>, Refusal> {
+        let unsupported = || Refusal::fast("not a SELECT/UPDATE/INSERT/DELETE statement");
+        let dml = match stmt {
+            Stmt::Query(query) => {
+                let QueryStmt::Select(select) = &**query else {
+                    return Err(unsupported());
+                };
+                self.fast_check(select)?;
+                self.check_select(select)?;
+                return Ok(Vec::new());
+            }
+            Stmt::Dml(dml) => &**dml,
+            _ => return Err(unsupported()),
         };
-        let schema = if name.len() >= 2 {
-            &name[name.len() - 2]
-        } else {
-            self.current_db
-        };
-        self.tables
-            .push((go_simple_lowercase(schema), go_simple_lowercase(table_name)));
+        match dml {
+            tidb_ast::DmlStmt::Update(update) => {
+                if !update.hints.is_empty() {
+                    return Err(Refusal::fast("not support update statement with table hints"));
+                }
+                // Go has a refusal for `UpdateStmt.MultipleTable`, which its
+                // parser never sets: an UPDATE over a join is taken.
+                let join = match &update.kind {
+                    tidb_ast::UpdateKind::Single(table) => {
+                        self.push_table(&table.name);
+                        None
+                    }
+                    tidb_ast::UpdateKind::Multi { from, .. } => {
+                        self.extract_table_names(from)?;
+                        Some(from)
+                    }
+                };
+                let one_table = self.tables.len() == 1;
+                let admitted: Vec<bool> = update
+                    .assignments
+                    .iter()
+                    .map(|assignment| one_table && self.supported_coalesce_assignment(assignment))
+                    .collect();
+                self.check_dml_with(update.with.is_some())?;
+                self.check_tables(0)?;
+                if let Some(join) = join {
+                    self.check_join_conditions(join)?;
+                }
+                for (assignment, &admitted) in update.assignments.iter().zip(&admitted) {
+                    self.admit_coalesce = admitted;
+                    let checked = self.check_expr(&assignment.value);
+                    self.admit_coalesce = false;
+                    checked?;
+                }
+                self.check_filter_order_limit(
+                    update.where_clause.as_ref(),
+                    &update.order_by,
+                    update.limit.as_ref(),
+                )?;
+                Ok(admitted)
+            }
+            tidb_ast::DmlStmt::Insert(insert) => {
+                if !insert.hints.is_empty() {
+                    return Err(Refusal::fast("not support insert statement with table hints"));
+                }
+                if let Some(source) = insert.source.as_deref() {
+                    let QueryStmt::Select(select) = source else {
+                        return Err(Refusal::fast("not a select statement"));
+                    };
+                    self.fast_check(select)?;
+                    self.push_table(&insert.table);
+                    // Go `extractTableNames` counts the target with the
+                    // tables the SELECT reads.
+                    self.check_table_count()?;
+                    self.check_select(select)?;
+                    // The target follows the SELECT's own tables.
+                    self.check_tables(self.tables.len() - 1)?;
+                } else {
+                    let columns = insert.rows.first().map_or(0, Vec::len);
+                    if insert.rows.len() * columns > self.context.max_num_param {
+                        return Err(Refusal::fast("too many values in the insert statement"));
+                    }
+                    self.push_table(&insert.table);
+                    self.check_tables(0)?;
+                }
+                for value in insert.rows.iter().flatten() {
+                    self.check_expr(value)?;
+                }
+                for assignment in &insert.on_duplicate {
+                    self.check_expr(&assignment.value)?;
+                }
+                Ok(Vec::new())
+            }
+            tidb_ast::DmlStmt::Delete(delete) => {
+                if !delete.hints.is_empty() {
+                    // Go's own message names INSERT here.
+                    return Err(Refusal::fast("not support insert statement with table hints"));
+                }
+                let tidb_ast::DeleteKind::Single(table) = &delete.kind else {
+                    return Err(Refusal::fast("not support multiple tables delete statements"));
+                };
+                self.push_table(&table.name);
+                self.check_dml_with(delete.with.is_some())?;
+                self.check_tables(0)?;
+                self.check_filter_order_limit(
+                    delete.where_clause.as_ref(),
+                    &delete.order_by,
+                    delete.limit.as_ref(),
+                )?;
+                Ok(Vec::new())
+            }
+            _ => Err(unsupported()),
+        }
+    }
+
+    /// Go `ParameterizeAST` over a statement [`Self::check`] admitted.
+    fn replace(&mut self, stmt: &mut Stmt, admitted: &[bool]) -> Result<(), Refusal> {
+        match stmt {
+            Stmt::Query(query) => {
+                if let QueryStmt::Select(select) = &mut **query {
+                    self.replace_select(select)?;
+                }
+            }
+            Stmt::Dml(dml) => match &mut **dml {
+                tidb_ast::DmlStmt::Update(update) => {
+                    if let tidb_ast::UpdateKind::Multi { from, .. } = &mut update.kind {
+                        self.replace_join_conditions(from)?;
+                    }
+                    for (assignment, &admitted) in update.assignments.iter_mut().zip(admitted) {
+                        let first = self.params.len();
+                        self.replace_expr(&mut assignment.value)?;
+                        // Go `GeneratePlanCacheStmtWithAST`: every marker of
+                        // an admitted assignment sits inside its COALESCE.
+                        if admitted {
+                            self.exact_decimal_param_offsets.extend(first..self.params.len());
+                        }
+                    }
+                    if let Some(where_clause) = update.where_clause.as_mut() {
+                        self.replace_expr(where_clause)?;
+                    }
+                }
+                tidb_ast::DmlStmt::Insert(insert) => {
+                    if let Some(QueryStmt::Select(select)) = insert.source.as_deref_mut() {
+                        self.replace_select(select)?;
+                    }
+                    for value in insert.rows.iter_mut().flatten() {
+                        self.replace_expr(value)?;
+                    }
+                    for assignment in &mut insert.on_duplicate {
+                        self.replace_expr(&mut assignment.value)?;
+                    }
+                }
+                tidb_ast::DmlStmt::Delete(delete) => {
+                    if let Some(where_clause) = delete.where_clause.as_mut() {
+                        self.replace_expr(where_clause)?;
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
         Ok(())
     }
 
-    /// Go's checker walk over `*ast.UpdateStmt` plus the replacer pass: SET
-    /// values and ON DUPLICATE values are parameterized, ORDER BY and LIMIT
-    /// literals stay verbatim.
-    fn update(&mut self, update: &mut tidb_ast::UpdateStmt) -> Result<(), Refusal> {
-        // Go's visitor enters `UpdateStmt.With` first, a node its checker
-        // does not list.
-        if update.with.is_some() {
+    /// Go's visitor enters `UpdateStmt.With` and `DeleteStmt.With` first, a
+    /// node its checker does not list.
+    fn check_dml_with(&self, has_with: bool) -> Result<(), Refusal> {
+        if has_with {
             return Err(Refusal::walk("query has some unsupported Node"));
         }
-        // Go `NonPreparedPlanCacheableWithCtx`: only a single-table UPDATE's
-        // assignments may admit COALESCE.
-        let admitted: Vec<bool> = update
-            .assignments
-            .iter()
-            .map(|assignment| self.tables.len() == 1 && self.supported_coalesce_assignment(assignment))
-            .collect();
-        for (assignment, &admitted) in update.assignments.iter().zip(&admitted) {
-            self.admit_coalesce = admitted;
-            let checked = self.check_expr(&assignment.value);
-            self.admit_coalesce = false;
-            checked?;
+        Ok(())
+    }
+
+    /// The clauses an UPDATE, a DELETE and a SELECT end with.
+    fn check_filter_order_limit(
+        &mut self,
+        where_clause: Option<&Expr>,
+        order_by: &[OrderItem],
+        limit: Option<&tidb_ast::Limit>,
+    ) -> Result<(), Refusal> {
+        if let Some(where_clause) = where_clause {
+            self.check_expr(where_clause)?;
         }
-        if let Some(where_clause) = update.where_clause.as_ref() {
-            self.check_inside_filter(|walk| walk.check_expr(where_clause))?;
-        }
-        self.order_by(&update.order_by)?;
-        if let Some(limit) = update.limit.as_ref() {
-            if !self.enable_param_limit {
+        self.order_by(order_by)?;
+        if let Some(limit) = limit {
+            if !self.context.enable_param_limit {
                 return Err(Refusal::walk("query has 'limit ?' is un-cacheable"));
             }
+            self.check_expr(&limit.count)?;
             if let Some(offset) = limit.offset.as_ref() {
                 self.check_expr(offset)?;
             }
-            self.check_expr(&limit.count)?;
-        }
-        for (assignment, admitted) in update.assignments.iter_mut().zip(admitted) {
-            let first = self.params.len();
-            self.replace_expr(&mut assignment.value)?;
-            // Go `GeneratePlanCacheStmtWithAST`: every marker of an admitted
-            // assignment sits inside its COALESCE.
-            if admitted {
-                self.exact_decimal_param_offsets.extend(first..self.params.len());
-            }
-        }
-        if let Some(where_clause) = update.where_clause.as_mut() {
-            self.replace_expr(where_clause)?;
         }
         Ok(())
     }
 
-    /// Go's checker walk over `*ast.InsertStmt` plus the replacer pass:
-    /// VALUES rows and ON DUPLICATE values are parameterized; the SELECT
-    /// source (when present) goes through the full SELECT walk.
-    fn insert(&mut self, insert: &mut tidb_ast::InsertStmt) -> Result<(), Refusal> {
-        for row in &mut insert.rows {
-            for value in row.iter_mut() {
-                self.check_expr(value)?;
-            }
-        }
-        for assignment in &mut insert.on_duplicate {
-            self.check_expr(&assignment.value)?;
-        }
-        // Go's `extractTableNames` for the INSERT-SELECT source accumulates
-        // the target + source tables and refuses when the combined count
-        // exceeds two (plan_cacheable_checker.go:394).
+    /// Go `extractTableNames`'s `*ast.TableName`: the name with the current
+    /// database filled in.
+    fn push_table(&mut self, name: &[tidb_ast::Name]) {
+        let table = name.last().map_or("", tidb_ast::Name::as_str);
+        let schema = match name {
+            [.., schema, _] => schema.as_str(),
+            _ => self.context.current_database,
+        };
+        self.tables.push((go_simple_lowercase(schema), go_simple_lowercase(table)));
+    }
+
+    fn check_table_count(&self) -> Result<(), Refusal> {
         if self.tables.len() > 2 {
-            return Err(Refusal::walk(
-                "queries that have more than 2 tables are not supported",
-            ));
-        }
-        for row in &mut insert.rows {
-            for value in row.iter_mut() {
-                self.replace_expr(value)?;
-            }
-        }
-        for assignment in &mut insert.on_duplicate {
-            self.replace_expr(&mut assignment.value)?;
+            return Err(Refusal::fast("queries that have more than 2 tables are not supported"));
         }
         Ok(())
     }
-
-    /// Go's checker walk over `*ast.DeleteStmt` plus the replacer pass.
-    fn delete(&mut self, delete: &mut tidb_ast::DeleteStmt) -> Result<(), Refusal> {
-        // As for UPDATE: `DeleteStmt.With` is an unlisted node.
-        if delete.with.is_some() {
-            return Err(Refusal::walk("query has some unsupported Node"));
-        }
-        if let Some(where_clause) = delete.where_clause.as_ref() {
-            self.check_inside_filter(|walk| walk.check_expr(where_clause))?;
-        }
-        self.order_by(&delete.order_by)?;
-        if let Some(limit) = delete.limit.as_ref() {
-            if !self.enable_param_limit {
-                return Err(Refusal::walk("query has 'limit ?' is un-cacheable"));
-            }
-            if let Some(offset) = limit.offset.as_ref() {
-                self.check_expr(offset)?;
-            }
-            self.check_expr(&limit.count)?;
-        }
-        if let Some(where_clause) = delete.where_clause.as_mut() {
-            self.replace_expr(where_clause)?;
-        }
-        Ok(())
-    }
-}
-
-/// Go `GetParamSQLFromAST`: clone the admitted statement, replace its filter
-/// literals with ordered markers, and retain the literal datums for physical
-/// planning and later recursive rebuilds.
-pub fn get_param_sql_from_ast(
-    stmt: &Stmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    enable_param_limit: bool,
-    enable_for_dml: bool,
-    string_collation: Collation,
-    max_num_param: usize,
-) -> Result<ParameterizedSelect, Refusal> {
-    let Stmt::Query(query) = stmt else {
-        return Err(Refusal::fast("not a SELECT/UPDATE/INSERT/DELETE statement"));
-    };
-    let QueryStmt::Select(select) = &**query else {
-        // Go reaches a `UNION` through `ast.SetOprStmt`, which is not in the
-        // admitted node list.
-        return Err(Refusal::walk("query has some unsupported Node"));
-    };
-
-    let mut walk = Walk {
-        catalog,
-        current_db,
-        enable_param_limit,
-        tables: Vec::new(),
-        params: Vec::new(),
-        string_collation,
-        const_count: 0,
-        sum_in_list_len: 0,
-        filter_depth: 0,
-        max_num_param,
-        admit_coalesce: false,
-        exact_decimal_param_offsets: Vec::new(),
-    };
-    // Go `NonPreparedPlanCacheableWithCtx`: a locking read is "not a SELECT
-    // statement" only while `tidb_enable_non_prepared_plan_cache_for_dml` is
-    // off; with it on the read is admitted like any SELECT.
-    if select.lock.is_some() && !enable_for_dml {
-        return Err(Refusal::fast("not a SELECT statement"));
-    }
-    let mut parameterized = (**select).clone();
-    walk.fast_check(&parameterized)?;
-    walk.select(&mut parameterized)?;
-
-    let mut key = String::with_capacity(64);
-    key.push_str(current_db);
-    key.push('|');
-    let statement = Stmt::Query(tidb_ast::NodeBox::new(QueryStmt::Select(Box::new(
-        parameterized,
-    ))));
-    key.push_str(&statement.restore());
-    Ok(ParameterizedSelect {
-        key,
-        statement,
-        values: walk.params,
-        exact_decimal_param_offsets: walk.exact_decimal_param_offsets,
-    })
 }
 
 /// The admitting walk: Go's `nonPreparedPlanCacheableChecker`, whose `Enter`
 /// admits a fixed node list and refuses everything else.
 struct Walk<'a> {
-    catalog: &'a SessionExtendedInfoSchema,
-    current_db: &'a str,
-    enable_param_limit: bool,
+    context: CacheableContext<'a>,
     /// Go `checker.tableNodes`: the at-most-two tables the query reads, whose
     /// schemas the filter-column rule consults.
     tables: Vec<(String, String)>,
     params: Vec<Datum>,
     string_collation: Collation,
     const_count: usize,
-    /// Go accumulates the lengths of every IN-list before visiting their
-    /// values, so its dedicated refusal wins over the general literal cap.
-    sum_in_list_len: usize,
     /// Go `checker.filterCnt`: non-zero while inside a filter, which is what
     /// makes the column-type rule apply to `col = 1` but not to a select
     /// field.
     filter_depth: usize,
-    max_num_param: usize,
     /// Go `checker.coalesceAssignments`: set while checking an UPDATE
     /// assignment whose whole COALESCE tree `supported_coalesce_assignment`
     /// admitted, so its COALESCE nodes are not un-cacheable functions.
@@ -773,15 +723,9 @@ impl Walk<'_> {
                 "queries using window-functions are not supported",
             ));
         }
-        if select.limit.is_some() && !self.enable_param_limit {
+        if select.limit.is_some() && !self.context.enable_param_limit {
             return Err(Refusal::fast(
                 "queries with limit clauses are not supported",
-            ));
-        }
-        if select.with.is_some() {
-            // A CTE reaches Go as a sub-query node, which the visitor refuses.
-            return Err(Refusal::fast(
-                "queries that have sub-queries are not supported",
             ));
         }
         let Some(from) = &select.from else {
@@ -799,27 +743,13 @@ impl Walk<'_> {
         if let Some(right) = &join.right {
             self.extract_from_node(right)?;
         }
-        if self.tables.len() > 2 {
-            return Err(Refusal::walk(
-                "queries that have more than 2 tables are not supported",
-            ));
-        }
-        Ok(())
+        self.check_table_count()
     }
 
     fn extract_from_node(&mut self, node: &JoinNode) -> Result<(), Refusal> {
         match node {
             JoinNode::Table(table) => {
-                let Some(table_name) = table.name.last() else {
-                    return Err(Refusal::fast("some column is not found in table schema"));
-                };
-                let schema = if table.name.len() >= 2 {
-                    &table.name[table.name.len() - 2]
-                } else {
-                    self.current_db
-                };
-                self.tables
-                    .push((go_simple_lowercase(schema), go_simple_lowercase(table_name)));
+                self.push_table(&table.name);
                 Ok(())
             }
             JoinNode::Join(inner) => self.extract_table_names(inner),
@@ -831,38 +761,29 @@ impl Walk<'_> {
         }
     }
 
-    /// Walks the admitted `SELECT` shape, parameterizing as it goes.
-    fn select(&mut self, select: &mut SelectStmt) -> Result<(), Refusal> {
-        self.table_names_cacheable()?;
-        // Go first runs `nonPreparedPlanCacheableChecker` over the complete
-        // tree. Its later `paramReplacer` skips SelectField, GroupByClause,
-        // OrderByClause and Limit, so validate those nodes without replacing
-        // their literals.
+    /// Go's checker over the `SELECT` shape [`Self::fast_check`] let through,
+    /// in `SelectStmt.Accept`'s order.
+    fn check_select(&mut self, select: &SelectStmt) -> Result<(), Refusal> {
+        self.check_dml_with(select.with.is_some())?;
         for field in select.fields.fields() {
             if let SelectField::Expr { expr, .. } = field {
                 self.check_expr(expr)?;
             }
         }
-        if let Some(from) = select.from.as_mut() {
+        self.check_tables(0)?;
+        if let Some(from) = select.from.as_ref() {
             self.check_join_conditions(from)?;
         }
         if let Some(where_clause) = select.where_clause.as_ref() {
             self.check_expr(where_clause)?;
         }
         self.group_by(&select.group_by)?;
-        self.order_by(&select.order_by)?;
-        if let Some(limit) = select.limit.as_ref() {
-            if !self.enable_param_limit {
-                return Err(Refusal::walk("query has 'limit ?' is un-cacheable"));
-            }
-            if let Some(offset) = limit.offset.as_ref() {
-                self.check_expr(offset)?;
-            }
-            self.check_expr(&limit.count)?;
-        }
+        self.check_filter_order_limit(None, &select.order_by, select.limit.as_ref())
+    }
 
-        // This is the separate `paramReplacer` pass. Only predicates are
-        // mutable here; the four skipped Go node types above stay verbatim.
+    /// Go `paramReplacer` over a `SELECT`: it skips the select fields, GROUP
+    /// BY, ORDER BY and LIMIT, whose literals stay.
+    fn replace_select(&mut self, select: &mut SelectStmt) -> Result<(), Refusal> {
         if let Some(from) = select.from.as_mut() {
             self.replace_join_conditions(from)?;
         }
@@ -902,7 +823,7 @@ impl Walk<'_> {
     fn group_by(&mut self, items: &[GroupByItem]) -> Result<(), Refusal> {
         for item in items {
             if !matches!(item.expr, Expr::Column(_)) {
-                return Err(Refusal::fast("only support group by {columns}'"));
+                return Err(Refusal::walk("only support group by {columns}'"));
             }
         }
         Ok(())
@@ -912,7 +833,7 @@ impl Walk<'_> {
     fn order_by(&mut self, items: &[OrderItem]) -> Result<(), Refusal> {
         for item in items {
             if !matches!(item.expr, Expr::Column(_)) {
-                return Err(Refusal::fast("only support order by {columns}'"));
+                return Err(Refusal::walk("only support order by {columns}'"));
             }
         }
         Ok(())
@@ -954,10 +875,6 @@ impl Walk<'_> {
             Expr::CharsetString { .. } | Expr::CharsetBinary { .. } => {
                 Err(Refusal::walk("query has values with under-score charset"))
             }
-            // Go's checker refuses a user-defined variable outright.
-            Expr::UserVar(_) => Err(Refusal::walk(
-                "query has user-defined variables is un-cacheable",
-            )),
             Expr::Paren(inner) => self.check_expr(inner),
             Expr::Binary(_, left, right) => self.check_inside_filter(|walk| {
                 walk.check_expr(left)?;
@@ -975,19 +892,13 @@ impl Walk<'_> {
                 walk.check_expr(low)?;
                 walk.check_expr(high)
             }),
-            Expr::In { expr, list, .. } => {
-                self.sum_in_list_len = self.sum_in_list_len.saturating_add(list.len());
-                if self.sum_in_list_len > self.max_num_param {
-                    return Err(Refusal::walk("too many values in in-list"));
+            Expr::In { expr, list, .. } => self.check_inside_filter(|walk| {
+                walk.check_expr(expr)?;
+                for item in list {
+                    walk.check_expr(item)?;
                 }
-                self.check_inside_filter(|walk| {
-                    walk.check_expr(expr)?;
-                    for item in list {
-                        walk.check_expr(item)?;
-                    }
-                    Ok(())
-                })
-            }
+                Ok(())
+            }),
             Expr::Row(items) => {
                 for item in items {
                     self.check_expr(item)?;
@@ -995,6 +906,11 @@ impl Walk<'_> {
                 Ok(())
             }
             Expr::Func { name, args, .. } | Expr::GenericFuncCall { name, args, .. } => {
+                // Go parses `VALUES(col)` as a node of its own, which the
+                // checker does not list.
+                if name.eq_ignore_ascii_case("values") {
+                    return Err(Refusal::walk("query has some unsupported Node"));
+                }
                 let admitted = self.admit_coalesce && name.eq_ignore_ascii_case("coalesce");
                 if !admitted && UNCACHEABLE_FUNCTIONS.contains(&name.to_ascii_lowercase().as_str()) {
                     return Err(Refusal::walk("query has un-cacheable functions"));
@@ -1043,16 +959,8 @@ impl Walk<'_> {
                 self.check_expr(expr)?;
                 self.check_expr(array)
             }
-            // A sub-query in any of its shapes is Go's
-            // "query has sub-queries is un-cacheable".
-            Expr::Subquery(_)
-            | Expr::Exists { .. }
-            | Expr::InSubquery { .. }
-            | Expr::CompareSubquery { .. } => {
-                Err(Refusal::walk("query has sub-queries is un-cacheable"))
-            }
             // Everything else -- unary operations, CASE, casts, windows,
-            // LIKE, REGEXP, system variables, and specialized nodes absent
+            // LIKE, REGEXP, variables, sub-queries, and specialized nodes absent
             // from Go's admitted-node switch -- lands on Go's final
             // "unexpected cases" arm. This catch-all is the whole reason the
             // port is safe: a node this walk has never been taught cannot
@@ -1155,7 +1063,7 @@ impl Walk<'_> {
 
     fn count_literal(&mut self) -> Result<(), Refusal> {
         self.const_count += 1;
-        if self.const_count > self.max_num_param {
+        if self.const_count > self.context.max_num_param {
             Err(Refusal::walk("query has too many constants"))
         } else {
             Ok(())
@@ -1217,7 +1125,7 @@ impl Walk<'_> {
         let [(schema, table)] = self.tables.as_slice() else {
             return false;
         };
-        let Some(entry) = self.catalog.table_in(schema, table) else {
+        let Some(entry) = self.context.catalog.table_in(schema, table) else {
             return false;
         };
         let columns = entry.column_types();
@@ -1252,7 +1160,7 @@ impl Walk<'_> {
         };
         let mut found = false;
         for (schema, table) in &self.tables {
-            let Some(entry) = self.catalog.table_in(schema, table) else {
+            let Some(entry) = self.context.catalog.table_in(schema, table) else {
                 continue;
             };
             for (held, field_type) in entry.column_types() {
@@ -1274,25 +1182,13 @@ impl Walk<'_> {
         }
     }
 
-    /// Go's `TableName` arm plus `checkTableCacheable`: a system schema, a
-    /// view and a sequence are all refused before any expression is examined.
-    fn table_names_cacheable(&self) -> Result<(), Refusal> {
-        for (schema, table) in &self.tables {
+    /// Go's `TableName` arm over the statement's tables from the `first`th on.
+    fn check_tables(&self, first: usize) -> Result<(), Refusal> {
+        for (schema, table) in &self.tables[first..] {
             if is_system_schema(schema) {
                 return Err(Refusal::walk("access tables in system schema"));
             }
-            let Some(entry) = self.catalog.table_in(schema, table) else {
-                // An unknown table is not this check's error to report -- the
-                // statement's own resolution will raise it -- but it must not
-                // be cached either.
-                return Err(Refusal::walk("some column is not found in table schema"));
-            };
-            if entry.is_view() {
-                return Err(Refusal::walk("queries that access views are not supported"));
-            }
-            if entry.is_sequence() {
-                return Err(Refusal::walk("queries that access in-memory tables"));
-            }
+            check_table_cacheable(&self.context, schema, table, true).map_err(Refusal::walk)?;
         }
         Ok(())
     }
@@ -1339,6 +1235,37 @@ fn is_unparameterizable_type(field_type: &tidb_datatype::FieldType) -> bool {
     )
 }
 
+/// The session state both checkers read.
+pub fn cacheable_context<'a, S: crate::plan_cache_utils::PlanCacheSessionContext + ?Sized>(
+    session: &'a S,
+    catalog: &'a tidb_infoschema::SessionExtendedInfoSchema,
+) -> CacheableContext<'a> {
+    let vars = session.get_session_vars();
+    let fix_control = vars.optimizer_fix_control();
+    CacheableContext {
+        catalog,
+        current_database: vars.current_db.as_str(),
+        enable_param_limit: vars.system_bool(
+            tidb_vardef::tidb_vars::TIDB_ENABLE_PLAN_CACHE_FOR_PARAM_LIMIT,
+            tidb_vardef::defaults::DEF_TIDB_ENABLE_PLAN_CACHE_FOR_PARAM_LIMIT,
+        ),
+        enable_subquery: vars.system_bool(
+            tidb_vardef::tidb_vars::TIDB_ENABLE_PLAN_CACHE_FOR_SUBQUERY,
+            tidb_vardef::defaults::DEF_TIDB_ENABLE_PLAN_CACHE_FOR_SUBQUERY,
+        ),
+        dynamic_partition_prune: vars.partition_prune_mode().eq_ignore_ascii_case("dynamic"),
+        disable_partition_cache: fix_control.get_bool_with_default(tidb_fixcontrol::FIX_33031, false),
+        enable_generated_columns: fix_control.get_bool_with_default(tidb_fixcontrol::FIX_45798, true),
+        // Go `getMaxParamLimit`: zero is no limit.
+        max_num_param: match fix_control
+            .get_int_with_default(tidb_fixcontrol::FIX_44823, MAX_NUM_PARAM as i64)
+        {
+            0 => usize::MAX,
+            value => usize::try_from(value).unwrap_or(MAX_NUM_PARAM),
+        },
+    }
+}
+
 /// Go `IsASTCacheable` with the session's variables and current infoschema:
 /// the single PREPARE-time admission authority for SQL and binary-protocol
 /// prepared statements.
@@ -1351,42 +1278,7 @@ pub fn prepared_statement_cacheable<S: crate::plan_cache_utils::PlanCacheSession
     stmt: &mut tidb_ast::Stmt,
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
 ) -> Result<(), String> {
-    let configured_max = session
-        .get_session_vars()
-        .optimizer_fix_control()
-        .get_int_with_default(tidb_fixcontrol::FIX_44823, MAX_NUM_PARAM as i64);
-    let max_num_param = match configured_max {
-        0 => usize::MAX,
-        value if value > 0 => usize::try_from(value).unwrap_or(usize::MAX),
-        _ => MAX_NUM_PARAM,
-    };
-    let verdict = stmt_cacheable(
-        stmt,
-        CacheableContext {
-            catalog,
-            current_database: session.get_session_vars().current_db.as_str(),
-            enable_param_limit: session.get_session_vars().system_bool(
-                tidb_vardef::tidb_vars::TIDB_ENABLE_PLAN_CACHE_FOR_PARAM_LIMIT,
-                tidb_vardef::defaults::DEF_TIDB_ENABLE_PLAN_CACHE_FOR_PARAM_LIMIT,
-            ),
-            enable_subquery: session.get_session_vars().system_bool(
-                tidb_vardef::tidb_vars::TIDB_ENABLE_PLAN_CACHE_FOR_SUBQUERY,
-                tidb_vardef::defaults::DEF_TIDB_ENABLE_PLAN_CACHE_FOR_SUBQUERY,
-            ),
-            dynamic_partition_prune: session
-                .get_session_vars()
-                .partition_prune_mode().eq_ignore_ascii_case("dynamic"),
-            disable_partition_cache: session
-                .get_session_vars()
-                .optimizer_fix_control()
-                .get_bool_with_default(tidb_fixcontrol::FIX_33031, false),
-            enable_generated_columns: session
-                .get_session_vars()
-                .optimizer_fix_control()
-                .get_bool_with_default(tidb_fixcontrol::FIX_45798, true),
-            max_num_param,
-        },
-    );
+    let verdict = stmt_cacheable(stmt, cacheable_context(session, catalog));
     if verdict.is_err()
         && session
             .get_session_vars()

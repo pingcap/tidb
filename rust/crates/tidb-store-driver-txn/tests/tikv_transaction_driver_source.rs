@@ -376,6 +376,31 @@ fn sql_mutation_assertions_reach_the_authoritative_memdb() {
     txn.kv_rollback().unwrap();
 }
 
+/// client-go's optimistic `LockKeys`: a key a transaction locks without
+/// writing it conflicts with another transaction's write of it, as a DDL
+/// backfill needs of the rows it copies.
+#[test]
+fn a_lock_only_key_conflicts_with_a_concurrent_write() {
+    use tidb_kv::transaction::BufferMutation;
+    let runtime = runtime();
+    let pd = mock_store();
+    let mut seed = driver(&pd, &runtime);
+    seed.set(k("row"), b"v1".to_vec()).unwrap();
+    seed.kv_commit().unwrap();
+    for (other_writes, conflicts) in [(false, false), (true, true)] {
+        let mut backfill = driver(&pd, &runtime);
+        backfill.stage_mutation(&BufferMutation::lock_only(b"row".to_vec()).unwrap()).unwrap();
+        backfill.set(k("copy"), b"v1".to_vec()).unwrap();
+        if other_writes {
+            let mut writer = driver(&pd, &runtime);
+            writer.set(k("row"), b"v2".to_vec()).unwrap();
+            writer.kv_commit().unwrap();
+        }
+        let committed = backfill.kv_commit();
+        assert_eq!(committed.is_err(), conflicts, "{committed:?}");
+    }
+}
+
 #[test]
 fn deleting_a_lazy_insert_preserves_its_constraint_check() {
     use tidb_kv::transaction::BufferMutation;

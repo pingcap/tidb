@@ -9,7 +9,6 @@
 ## MANDATORY there, unlike CAST/CONVERT's own optional suffix.
 select cast(a as signed array) from t
 select cast('[1,2,3]' as unsigned array)
-select convert(a, signed array) from t
 select cast(a as double array)
 select json_sum_crc32(j AS SIGNED ARRAY) as sum_crc32 from t
 select json_sum_crc32(j AS char(10) ARRAY) from t

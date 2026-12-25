@@ -14,27 +14,34 @@
 
 use super::*;
 
-/// The Go parser's `parseSubquery`/`maybeParseUnion` pair keeps a leading
-/// parenthesized set operation as one `SetOprStmt` with `IsInBraces=true`.
-/// Its trailing statement-level ORDER BY is consequently restored before the
-/// closing parenthesis, rather than after the whole wrapper.
+/// Go `SubSelect OrderBy SelectStmtLimit`: a tail written after a query's
+/// parentheses belongs to a set operation of that one term, so it stays
+/// outside them and each pair of parentheses keeps its own.
 #[test]
-fn parenthesized_setopr_keeps_statement_wrapper_and_tail() {
+fn a_tail_after_the_parentheses_is_a_set_operation_of_one_term() {
     let statement = parse("(select 1 union select 2) order by 1").expect("parse");
-    let restored = statement.restore();
     let Stmt::Query(query) = statement else {
         panic!("expected query statement")
     };
     let tidb_ast::QueryStmt::SetOpr(setopr) = query.into_inner() else {
         panic!("expected set operation")
     };
-    assert!(setopr.is_in_braces);
-    assert_eq!(setopr.terms.len(), 2);
-    assert!(setopr.order_by.is_empty());
-    assert_eq!(setopr.limit, None);
-    assert_eq!(setopr.outer_order_by.len(), 1);
-    assert_eq!(setopr.outer_limit, None);
-    assert_eq!(restored, "(SELECT 1 UNION SELECT 2 ORDER BY 1)");
+    assert!(!setopr.is_in_braces);
+    assert_eq!((setopr.terms.len(), setopr.order_by.len()), (1, 1));
+    for sql in [
+        "(SELECT 1 UNION SELECT 2) ORDER BY 1",
+        "((SELECT 1 UNION SELECT 2) ORDER BY 1 LIMIT 2) LIMIT 1",
+        "(SELECT `a` FROM `t`) LIMIT 1",
+        "WITH `c` AS (SELECT 1) (SELECT * FROM `c`) LIMIT 1",
+        "WITH `c` AS (SELECT 1) (SELECT * FROM `c`) UNION SELECT 2",
+        "WITH `c` AS (SELECT 1) (SELECT * FROM `c`)",
+        "INSERT INTO `t` (SELECT 1) LIMIT 1",
+        "INSERT INTO `t` (`a`) (SELECT 1 UNION SELECT 2)",
+        "SELECT 1 IN ((SELECT 1) LIMIT 1),((SELECT 1) UNION SELECT 2)",
+        "SELECT 1 IN ((SELECT 1)),1 IN ((SELECT 1),2),1 IN ((SELECT 1)+1)",
+    ] {
+        assert_eq!(r(sql), sql);
+    }
 }
 
 #[test]

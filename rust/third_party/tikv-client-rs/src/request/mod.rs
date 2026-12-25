@@ -39,8 +39,6 @@ pub use self::plan_builder::PlanBuilder;
 pub use self::plan_builder::SingleKey;
 pub(crate) use self::shard::key_batches;
 pub use self::shard::Batchable;
-pub use self::shard::HasNextBatch;
-pub use self::shard::NextBatch;
 pub use self::shard::RangeRequest;
 pub use self::shard::RegionPinned;
 pub use self::shard::Shardable;
@@ -229,6 +227,10 @@ mod test {
                 self.region_error.clone()
             }
 
+            fn set_region_error(&mut self, error: crate::proto::errorpb::Error) {
+                self.region_error = Some(error);
+            }
+
             fn has_region_error(&self) -> bool {
                 self.region_error.is_some()
             }
@@ -399,6 +401,8 @@ mod test {
                 None
             }
 
+            fn set_region_error(&mut self, _: crate::proto::errorpb::Error) {}
+
             fn has_region_error(&self) -> bool {
                 false
             }
@@ -484,8 +488,8 @@ mod test {
                 &self,
                 _ver_id: RegionVerId,
                 _leader: metapb::Peer,
-            ) -> Result<()> {
-                Ok(())
+            ) -> Result<crate::pd::LeaderUpdate> {
+                Ok(crate::pd::LeaderUpdate::Updated)
             }
 
             async fn invalidate_region_cache(&self, _ver_id: RegionVerId) {
@@ -628,6 +632,8 @@ mod test {
                 None
             }
 
+            fn set_region_error(&mut self, _: crate::proto::errorpb::Error) {}
+
             fn has_region_error(&self) -> bool {
                 false
             }
@@ -707,8 +713,8 @@ mod test {
                 &self,
                 _ver_id: RegionVerId,
                 _leader: metapb::Peer,
-            ) -> Result<()> {
-                Ok(())
+            ) -> Result<crate::pd::LeaderUpdate> {
+                Ok(crate::pd::LeaderUpdate::Updated)
             }
 
             async fn on_send_failure(self: Arc<Self>, _route: Option<&RegionStore>) -> bool {

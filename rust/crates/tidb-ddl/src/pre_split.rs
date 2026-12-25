@@ -24,6 +24,9 @@
 use tidb_tablecodec::table_key::{
     encode_row_key_with_handle, encode_table_index_prefix, gen_table_prefix, RecordHandle,
 };
+use std::time::Duration;
+
+use tidb_gocontext::Context;
 use tidb_kv::region_map::RegionStore;
 use tidb_log::{Field, Value};
 use tidb_model::TableInfo;
@@ -76,6 +79,7 @@ pub fn pre_split_and_scatter(
     table: &TableInfo,
     scatter_scope: &str,
     session_zone: &tidb_datatype::SessionTimeZone,
+    timeout: Duration,
 ) {
     let partitions: Vec<i64> = table
         .get_partition_info()
@@ -88,19 +92,21 @@ pub fn pre_split_and_scatter(
                 .collect()
         })
         .unwrap_or_default();
-    pre_split_and_scatter_parts(store, table, &partitions, scatter_scope, session_zone);
+    pre_split_and_scatter_parts(store, table, &partitions, scatter_scope, session_zone, timeout);
 }
 
 /// Go `preSplitAndScatter`: the table's regions, or only the given
 /// partitions' when there are any.
 /// `session_zone` is the session's zone (Go `ctx.GetSessionVars().Location()`),
-/// in which a split policy stored without its own zone is applied.
+/// in which a split policy stored without its own zone is applied; `timeout`
+/// is its `GetSplitRegionTimeout()`.
 pub fn pre_split_and_scatter_parts(
     store: &dyn RegionStore,
     table: &TableInfo,
     partitions: &[i64],
     scatter_scope: &str,
     session_zone: &tidb_datatype::SessionTimeZone,
+    timeout: Duration,
 ) {
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/preSplitAndScatter", &mut scatter_scope.to_owned());
     if table.temp_table_type != tidb_model::TempTableType::NONE {
@@ -115,22 +121,9 @@ pub fn pre_split_and_scatter_parts(
     // Go runs the split in the background when nothing is scattered; the
     // regions it leaves are the same.
     if partitions.is_empty() {
-        split_table_region(store, table, scatter_scope, session_zone);
+        split_table_region(store, table, scatter_scope, session_zone, timeout);
     } else {
-        split_partition_table_region(store, table, partitions, scatter_scope, session_zone);
-    }
-}
-
-/// The zone of an internal (DDL worker) session, whose `time_zone` is
-/// `SYSTEM` (Go `w.sess`).
-#[must_use]
-pub fn system_session_zone() -> tidb_datatype::SessionTimeZone {
-    match tidb_timeutil::system_location() {
-        tidb_timeutil::TimeZone::Local => tidb_datatype::SessionTimeZone::Local,
-        tidb_timeutil::TimeZone::Named(zone) => tidb_datatype::SessionTimeZone::Named(zone),
-        tidb_timeutil::TimeZone::Fixed { name, offset_secs } => {
-            tidb_datatype::SessionTimeZone::Fixed { name: name.into(), offset_secs }
-        }
+        split_partition_table_region(store, table, partitions, scatter_scope, session_zone, timeout);
     }
 }
 
@@ -148,23 +141,37 @@ fn has_explicit_region_split_config(table: &TableInfo) -> bool {
     has_split_policies(table) || (sharding_bits(table) > 0 && table.pre_split_regions > 0)
 }
 
+/// Go `GetSplitRegionTimeout` of a session that keeps the default
+/// `tidb_wait_split_region_timeout`: a DDL worker's, the bootstrap's.
+pub const SPLIT_REGION_TIMEOUT: Duration =
+    Duration::from_secs(tidb_vardef::defaults::DEF_WAIT_SPLIT_REGION_TIMEOUT.unsigned_abs());
+
+/// Go `context.WithTimeout(context.Background(), GetSplitRegionTimeout())`
+/// with `kv.InternalTxnDDL` as its request source.
+fn split_context(timeout: Duration) -> Context {
+    let (ctx, _cancel) = Context::with_timeout(&Context::background(), timeout);
+    tidb_kv::with_internal_source_type(&ctx, tidb_kv::INTERNAL_TXN_DDL)
+}
+
 /// Go `splitTableRegion`.
 fn split_table_region(
     store: &dyn RegionStore,
     table: &TableInfo,
     scope: &str,
     session_zone: &tidb_datatype::SessionTimeZone,
+    timeout: Duration,
 ) {
+    let ctx = split_context(timeout);
     let region_ids = if has_split_policies(table) {
         let policies = prepare_split_policies_for_table(session_zone, table);
-        apply_split_policies_for_table(store, table, table.id, scope, &policies)
+        apply_split_policies_for_table(&ctx, store, table, table.id, scope, &policies)
     } else if has_explicit_region_split_config(table) {
-        pre_split_physical_table_by_shard_row_id(store, table, table.id, scope)
+        pre_split_physical_table_by_shard_row_id(&ctx, store, table, table.id, scope)
     } else {
-        vec![split_record_region(store, table, table.id, scope)]
+        vec![split_record_region(&ctx, store, table, table.id, scope)]
     };
     if !scope.is_empty() {
-        wait_scatter_region_finish(store, &region_ids);
+        wait_scatter_region_finish(&ctx, store, &region_ids);
     }
 }
 
@@ -175,13 +182,15 @@ pub(crate) fn split_partition_table_region(
     partitions: &[i64],
     scope: &str,
     session_zone: &tidb_datatype::SessionTimeZone,
+    timeout: Duration,
 ) {
+    let ctx = split_context(timeout);
     let mut region_ids = Vec::new();
     if has_split_policies(table) {
         let policies = prepare_split_policies_for_table(session_zone, table);
-        region_ids.extend(apply_split_policies_for_table(store, table, table.id, scope, &policies));
+        region_ids.extend(apply_split_policies_for_table(&ctx, store, table, table.id, scope, &policies));
         for &partition in partitions {
-            region_ids.extend(apply_split_policies_for_table(store, table, partition, scope, &policies));
+            region_ids.extend(apply_split_policies_for_table(&ctx, store, table, partition, scope, &policies));
         }
     } else if has_explicit_region_split_config(table) {
         let (scatter, scatter_group_id) = scatter_config(scope, table.id);
@@ -189,16 +198,16 @@ pub(crate) fn split_partition_table_region(
         region_ids.extend(split_index_region(store, table, scatter, table.id, scatter_group_id));
         for &partition in partitions {
             region_ids.extend(pre_split_physical_table_by_shard_row_id(
-                store, table, partition, scope,
+                &ctx, store, table, partition, scope,
             ));
         }
     } else {
         for &partition in partitions {
-            region_ids.push(split_record_region(store, table, partition, scope));
+            region_ids.push(split_record_region(&ctx, store, table, partition, scope));
         }
     }
     if !scope.is_empty() {
-        wait_scatter_region_finish(store, &region_ids);
+        wait_scatter_region_finish(&ctx, store, &region_ids);
     }
 }
 
@@ -301,6 +310,7 @@ fn prepare_split_policies_for_table(
 /// one), then each index policy over its own physical table (a global
 /// index's on the logical table).
 fn apply_split_policies_for_table(
+    ctx: &Context,
     store: &dyn RegionStore,
     table: &TableInfo,
     physical_id: i64,
@@ -334,7 +344,7 @@ fn apply_split_policies_for_table(
                 ],
             ),
             Ok(keys) => {
-                let (ids, error) = store.split_regions(keys, scatter, Some(scatter_group_id));
+                let (ids, error) = store.split_regions(ctx, keys, scatter, Some(scatter_group_id));
                 match error {
                     Some(error) => tidb_ddl_logutil::ddl_logger()
                         .warn("split regions failed", &[zap_error(&error)]),
@@ -373,7 +383,7 @@ fn apply_split_policies_for_table(
                 continue;
             }
         };
-        let (ids, error) = store.split_regions(keys, scatter, Some(scatter_group_id));
+        let (ids, error) = store.split_regions(ctx, keys, scatter, Some(scatter_group_id));
         if let Some(error) = error {
             tidb_ddl_logutil::ddl_logger().warn("split regions failed", &[zap_error(&error)]);
             continue;
@@ -386,6 +396,7 @@ fn apply_split_policies_for_table(
 /// Go `preSplitPhysicalTableByShardRowID`: `2^PRE_SPLIT_REGIONS` record
 /// regions over the shard bits, then the index regions.
 fn pre_split_physical_table_by_shard_row_id(
+    ctx: &Context,
     store: &dyn RegionStore,
     table: &TableInfo,
     physical_id: i64,
@@ -417,7 +428,7 @@ fn pre_split_physical_table_by_shard_row_id(
         shard += step;
     }
     let (scatter, scatter_group_id) = scatter_config(scope, table.id);
-    let (mut region_ids, error) = store.split_regions(keys, scatter, Some(scatter_group_id));
+    let (mut region_ids, error) = store.split_regions(ctx, keys, scatter, Some(scatter_group_id));
     if let Some(error) = error {
         log_pre_split_failure(
             "pre split some table regions failed",
@@ -433,6 +444,7 @@ fn pre_split_physical_table_by_shard_row_id(
 /// Go `SplitRecordRegion`: one split at the physical table's prefix; the
 /// region id when exactly one was created, else 0.
 fn split_record_region(
+    ctx: &Context,
     store: &dyn RegionStore,
     table: &TableInfo,
     physical_id: i64,
@@ -440,7 +452,7 @@ fn split_record_region(
 ) -> u64 {
     let (scatter, table_id) = scatter_config(scope, table.id);
     let (region_ids, error) =
-        store.split_regions(vec![gen_table_prefix(physical_id)], scatter, Some(table_id));
+        store.split_regions(ctx, vec![gen_table_prefix(physical_id)], scatter, Some(table_id));
     if let Some(error) = error {
         // It will be automatically split by TiKV later.
         tidb_ddl_logutil::ddl_logger().warn("split table region failed", &[zap_error(&error)]);
@@ -474,7 +486,7 @@ fn split_index_region(
         let id = if index.global { index.id } else { index.id + 1 };
         keys.push(encode_table_index_prefix(physical_id, id));
     }
-    let (region_ids, error) = store.split_regions(keys, scatter, Some(scatter_group_id));
+    let (region_ids, error) = store.split_regions(&Context::background(), keys, scatter, Some(scatter_group_id));
     if let Some(error) = error {
         log_pre_split_failure(
             "pre split some table index regions failed",
@@ -488,9 +500,9 @@ fn split_index_region(
 
 /// Go `WaitScatterRegionFinish`: waits for each region in turn, giving up at
 /// the first failure that is not PD's.
-fn wait_scatter_region_finish(store: &dyn RegionStore, region_ids: &[u64]) {
+fn wait_scatter_region_finish(ctx: &Context, store: &dyn RegionStore, region_ids: &[u64]) {
     for &region_id in region_ids {
-        if let Err(error) = store.wait_scatter_region_finish(region_id, 0) {
+        if let Err(error) = store.wait_scatter_region_finish(ctx, region_id, 0) {
             tidb_ddl_logutil::ddl_logger().warn(
                 "wait scatter region failed",
                 &[
@@ -515,14 +527,15 @@ pub fn split_bootstrap_tables(
 ) {
     for group in &splits.global_batches {
         let keys = group.iter().map(|id| gen_table_prefix(*id)).collect();
-        let (_, error) = store.split_regions(keys, false, Some(GLOBAL_SCATTER_GROUP_ID));
+        let (ctx, _cancel) = Context::with_timeout(&Context::background(), SPLIT_REGION_TIMEOUT);
+        let (_, error) = store.split_regions(&ctx, keys, false, Some(GLOBAL_SCATTER_GROUP_ID));
         // Go `splitAndScatterTable`.
         if let Some(error) = error {
             tidb_logutil::bg_logger().warn("split table region failed", &[zap_error(&error)]);
         }
     }
     for id in &splits.table_ids {
-        let (_, error) = store.split_regions(vec![gen_table_prefix(*id)], false, Some(*id));
+        let (_, error) = store.split_regions(&split_context(SPLIT_REGION_TIMEOUT), vec![gen_table_prefix(*id)], false, Some(*id));
         // Go's `CREATE TABLE` runs `SplitRecordRegion`.
         if let Some(error) = error {
             tidb_ddl_logutil::ddl_logger().warn("split table region failed", &[zap_error(&error)]);
@@ -560,11 +573,11 @@ mod tests {
     }
 
     impl RegionStore for FakeSplitStore {
-        fn split_regions(&self, keys: Vec<Vec<u8>>, scatter: bool, table_id: Option<i64>) -> (Vec<u64>, Option<String>) {
+        fn split_regions(&self, _: &tidb_gocontext::Context, keys: Vec<Vec<u8>>, scatter: bool, table_id: Option<i64>) -> (Vec<u64>, Option<String>) {
             self.calls.lock().unwrap().push((keys, scatter, table_id));
             (Vec::new(), None)
         }
-        fn wait_scatter_region_finish(&self, _: u64, _: i64) -> Result<(), String> {
+        fn wait_scatter_region_finish(&self, _: &tidb_gocontext::Context, _: u64, _: i64) -> Result<(), String> {
             Ok(())
         }
         fn check_region_in_scattering(&self, _: u64) -> Result<bool, String> {
@@ -598,7 +611,7 @@ mod tests {
         .unwrap();
         for (scope, expected_group_id) in [("table", table_id), ("global", GLOBAL_SCATTER_GROUP_ID)] {
             let store = FakeSplitStore::default();
-            split_partition_table_region(&store, &table, &[p0, p1], scope, SessionTimeZone::utc_ref());
+            split_partition_table_region(&store, &table, &[p0, p1], scope, SessionTimeZone::utc_ref(), SPLIT_REGION_TIMEOUT);
             let mut key_table_ids = Vec::new();
             let mut index_keys = Vec::new();
             for (i, (keys, scatter, group_id)) in store.calls.lock().unwrap().iter().enumerate() {
@@ -652,7 +665,7 @@ mod tests {
         tidb_ddl_build::table_info_build::set_create_table_split_policies(&create, &mut info, define)
             .expect("the policy normalizes");
         let store = FakeSplitStore::default();
-        split_table_region(&store, &info, "", apply);
+        split_table_region(&store, &info, "", apply, SPLIT_REGION_TIMEOUT);
         let calls = store.calls.lock().unwrap();
         assert_eq!(calls.len(), 1, "{create_sql}");
         calls[0].0.clone()
@@ -669,7 +682,7 @@ mod tests {
 
     fn calls_of(info: &TableInfo) -> Vec<Vec<Vec<u8>>> {
         let store = FakeSplitStore::default();
-        split_table_region(&store, info, "", SessionTimeZone::utc_ref());
+        split_table_region(&store, info, "", SessionTimeZone::utc_ref(), SPLIT_REGION_TIMEOUT);
         let calls = store.calls.lock().unwrap().iter().map(|(keys, _, _)| keys.clone()).collect();
         calls
     }
@@ -804,7 +817,7 @@ mod tests {
         local.write().region_split_policy = Some(policy("0", "10000", 2));
         global.write().region_split_policy = Some(policy("0", "10000", 2));
         let store = FakeSplitStore::default();
-        split_partition_table_region(&store, &info, &[p0, p1], "", SessionTimeZone::utc_ref());
+        split_partition_table_region(&store, &info, &[p0, p1], "", SessionTimeZone::utc_ref(), SPLIT_REGION_TIMEOUT);
         let (mut records, mut globals, mut locals) = (Vec::new(), Vec::new(), Vec::new());
         for (keys, _, _) in store.calls.lock().unwrap().iter() {
             assert!(!keys.is_empty());

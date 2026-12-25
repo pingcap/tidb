@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use lazy_static::lazy_static;
 
 use crate::proto::kvrpcpb;
@@ -1141,8 +1142,22 @@ impl<V: ?Sized> Drop for ContextValue<V> {
 #[derive(Clone, Default)]
 pub struct TraceContext {
     values: Option<Arc<ContextValue>>,
-    trace_id: Option<Arc<[u8]>>,
+    /// Go `ContextWithTraceID`: shared with every request sent under the
+    /// context.
+    trace_id: Option<Bytes>,
+    // The values every request reads have a field, which a derived context
+    // sets without an allocation and a reader finds without a walk.
+    /// client-go `retry.TxnStartKey`.
+    pub(crate) txn_start_ts: Option<u64>,
+    /// client-go `util.ExecDetailsKey`.
+    pub(crate) exec_details: Option<Arc<crate::util::ExecDetails>>,
+    /// client-go's `interceptorCtxKey`.
+    pub(crate) rpc_interceptor: Option<Arc<crate::interceptor::RpcInterceptorChain>>,
 }
+
+/// The statement a context's requests name in `kvrpcpb.Context.source_stmt`
+/// (TiDB `tracing.TraceInfo`).
+struct SourceStmtKey;
 
 impl TraceContext {
     pub fn new() -> Self {
@@ -1152,7 +1167,11 @@ impl TraceContext {
     /// True when neither values nor a trace ID are attached.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.values.is_none() && self.trace_id.is_none()
+        self.values.is_none()
+            && self.trace_id.is_none()
+            && self.txn_start_ts.is_none()
+            && self.exec_details.is_none()
+            && self.rpc_interceptor.is_none()
     }
 
     /// Return a derived context with a value keyed by the marker type `K`.
@@ -1161,14 +1180,13 @@ impl TraceContext {
         K: 'static,
         V: Any + Send + Sync,
     {
-        Self {
-            values: Some(Arc::new(ContextValue {
-                key: TypeId::of::<K>(),
-                parent: self.values.clone(),
-                value,
-            })),
-            trace_id: self.trace_id.clone(),
-        }
+        let mut derived = self.clone();
+        derived.values = Some(Arc::new(ContextValue {
+            key: TypeId::of::<K>(),
+            parent: derived.values.take(),
+            value,
+        }));
+        derived
     }
 
     pub fn value<K, V>(&self) -> Option<&V>
@@ -1187,14 +1205,56 @@ impl TraceContext {
         None
     }
 
-    pub fn with_trace_id(&self, trace_id: impl Into<Vec<u8>>) -> Self {
+    pub fn with_trace_id(&self, trace_id: impl Into<Bytes>) -> Self {
         let mut derived = self.clone();
-        derived.trace_id = Some(Arc::from(trace_id.into()));
+        derived.set_trace_id(trace_id);
         derived
+    }
+
+    /// [`Self::with_trace_id`] on a context its caller owns.
+    pub fn set_trace_id(&mut self, trace_id: impl Into<Bytes>) {
+        self.trace_id = Some(trace_id.into());
+    }
+
+    /// A context whose requests carry `source` (TiDB
+    /// `tracing.ContextWithTraceInfo`, which its `injectTraceClient` writes
+    /// into every request).
+    pub fn with_source_stmt(&self, source: kvrpcpb::SourceStmt) -> Self {
+        self.with_value::<SourceStmtKey, _>(source)
+    }
+
+    /// The statement the context's requests come from.
+    pub fn source_stmt(&self) -> Option<&kvrpcpb::SourceStmt> {
+        self.value::<SourceStmtKey, _>()
+    }
+
+    /// Writes the context's trace fields into a request's: client-go
+    /// `SendReqCtx`'s `req.TraceId` (when the context has one) and
+    /// `req.TraceControlFlags`, and TiDB `injectTraceClient`'s source
+    /// statement.
+    pub(crate) fn stamp(&self, context: &mut kvrpcpb::Context) {
+        if let Some(trace_id) = self.shared_trace_id() {
+            context.trace_id = trace_id.clone();
+        }
+        context.trace_control_flags = trace_control_flags(self).0;
+        self.stamp_source_stmt(context);
+    }
+
+    pub(crate) fn stamp_source_stmt(&self, context: &mut kvrpcpb::Context) {
+        if let Some(source) = self.source_stmt() {
+            let slot = context.source_stmt.get_or_insert_with(Default::default);
+            slot.connection_id = source.connection_id;
+            slot.session_alias.clone_from(&source.session_alias);
+        }
     }
 
     pub fn trace_id(&self) -> Option<&[u8]> {
         self.trace_id.as_deref()
+    }
+
+    /// The non-empty trace ID, as the bytes its requests share.
+    pub(crate) fn shared_trace_id(&self) -> Option<&Bytes> {
+        self.trace_id.as_ref().filter(|trace_id| !trace_id.is_empty())
     }
 }
 
@@ -1357,7 +1417,7 @@ match (trace_ctx, bg_cancel, client_span) {
 
 
 /// Look at the active trace context without cloning it.
-pub(crate) fn with_active_trace_context<R>(read: impl FnOnce(&TraceContext) -> R) -> Option<R> {
+pub fn with_active_trace_context<R>(read: impl FnOnce(&TraceContext) -> R) -> Option<R> {
     ACTIVE_TRACE_CONTEXT.try_with(read).ok()
 }
 
@@ -1436,6 +1496,34 @@ where
     F: Future,
 {
     GRPC_OPEN_TRACING_ENABLED.scope(enabled, future)
+}
+
+struct OutgoingMetadataKey;
+
+/// Go `metadata.AppendToOutgoingContext`: every gRPC call made under the
+/// returned context sends `pairs` in its header.
+pub fn context_with_outgoing_metadata(
+    context: &TraceContext,
+    pairs: Vec<(&'static str, String)>,
+) -> TraceContext {
+    context.with_value::<OutgoingMetadataKey, _>(pairs)
+}
+
+pub fn outgoing_metadata_from_context(context: &TraceContext) -> &[(&'static str, String)] {
+    context
+        .value::<OutgoingMetadataKey, Vec<(&'static str, String)>>()
+        .map_or(&[], Vec::as_slice)
+}
+
+/// Adds the running context's outgoing metadata to one gRPC call.
+pub(crate) fn append_outgoing_metadata(call: &mut tonic::metadata::MetadataMap) {
+    with_active_trace_context(|context| {
+        for (key, value) in outgoing_metadata_from_context(context) {
+            if let Ok(value) = value.parse() {
+                call.append(*key, value);
+            }
+        }
+    });
 }
 
 pub(crate) fn inject_current_grpc_trace_metadata(metadata: &mut tonic::metadata::MetadataMap) {

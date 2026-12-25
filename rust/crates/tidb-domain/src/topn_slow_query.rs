@@ -25,8 +25,8 @@
 //! `Domain.topNSlowQueryLoop` (the serving goroutine), which arrives with
 //! the domain run loop; [`TopNSlowQueries::close`] keeps the observable
 //! `closed` latch. `SlowQueryInfo.Detail` (`execdetails.ExecDetails`, which
-//! lives above this crate) is kept as the one thing its only reader, `ADMIN
-//! SHOW SLOW`, takes from it: its `String()`.
+//! lives above this crate) is kept as what its only reader, `ADMIN SHOW
+//! SLOW`, takes from it: its `String()` and its remote-read statistics.
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -66,6 +66,12 @@ pub struct SlowQueryInfo {
     pub internal: bool,
     /// Go `Succ`.
     pub succ: bool,
+    /// Go `GetIARemoteReadSegmentStats(Detail.ScanDetail)`: its `Count`.
+    pub ia_remote_read_segment_count: u64,
+    /// Its `Bytes`.
+    pub ia_remote_read_segment_size: u64,
+    /// Its `WaitTime`.
+    pub ia_remote_read_segment_wait_time: Duration,
 }
 
 /// Go `slowQueryHeap`: a MIN-heap on duration, kept as Go's

@@ -17,7 +17,7 @@ use tidb_model::PlacementSettings;
 use tidb_tablecodec::table_key::gen_table_prefix;
 
 use super::{
-    encode_bytes_owned, get_range_start_and_end_key_hex, hex_encode, new_bundle,
+    encode_bytes_owned, get_range_start_and_end_key_hex, new_bundle,
     new_bundle_from_constraints_options, new_bundle_from_options, new_bundle_from_options_untidied,
     new_bundle_from_sugar_options, Bundle,
 };
@@ -1012,10 +1012,10 @@ fn test_reset_bundle_with_single_rule() {
     assert_eq!(1, bundle.rules.len());
     assert_eq!(bundle.id, bundle.rules[0].group_id);
 
-    let start_key = hex_encode(&encode_bytes_owned(&gen_table_prefix(3)));
+    let start_key = tidb_goruntime::go_hex::encode_to_string(&encode_bytes_owned(&gen_table_prefix(3)));
     assert_eq!(start_key, bundle.rules[0].start_key_hex);
 
-    let end_key = hex_encode(&encode_bytes_owned(&gen_table_prefix(4)));
+    let end_key = tidb_goruntime::go_hex::encode_to_string(&encode_bytes_owned(&gen_table_prefix(4)));
     assert_eq!(end_key, bundle.rules[0].end_key_hex);
 }
 
@@ -1035,7 +1035,7 @@ fn test_reset_bundle_with_multi_rules() {
     .expect("valid options");
     assert_eq!(3, bundle.rules.len());
 
-    let key = |id: i64| hex_encode(&encode_bytes_owned(&gen_table_prefix(id)));
+    let key = |id: i64| tidb_goruntime::go_hex::encode_to_string(&encode_bytes_owned(&gen_table_prefix(id)));
 
     // Test if all the three rules are basic rules even if the start key is
     // not set.

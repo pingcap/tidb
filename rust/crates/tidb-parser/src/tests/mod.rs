@@ -25,13 +25,14 @@
 use super::*;
 use tidb_ast::{
     AlterTableAction, ColumnDef, ColumnOption, ColumnPosition, ColumnType, ColumnTypeArg,
-    CompactReplicaKind, Expr, IndexPart, InlineKeyOption, PrimaryKeyStorage, SelectField,
+    CompactReplicaKind, DdlStmt, Expr, IndexPart, InlineKeyOption, PrimaryKeyStorage, SelectField,
     TableConstraint, TableOption,
 };
 
 /// Parses and restores, asserting the canonical SQL output.
+#[track_caller]
 fn r(sql: &str) -> String {
-    parse(sql).expect("parse").restore()
+    parse(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}")).restore()
 }
 
 /// Unwraps a parsed statement to a specific DDL payload, shared by the
@@ -52,9 +53,11 @@ fn plain_key_parts(names: &[&str]) -> Vec<IndexPart> {
     names
         .iter()
         .map(|name| IndexPart::Column {
+            qualifier: Default::default(),
             name: (*name).to_string(),
             prefix_len: None,
             desc: false,
+            parsers: Vec::new(),
         })
         .collect()
 }

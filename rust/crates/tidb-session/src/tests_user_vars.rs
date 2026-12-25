@@ -463,7 +463,7 @@ fn one_set_mixes_user_system_and_names_assignments() {
 /// Go `convertReadonlyVarToConst`: a user variable a SELECT reads and the
 /// statement never assigns is planned as the constant it holds, so it
 /// builds ranges; one the statement assigns, or reads outside a SELECT,
-/// stays `getvar`. Captured from Go (operator, operator info):
+/// stays `getvar` unless a point plan reads it. Captured from Go (operator, operator info):
 ///
 /// ```text
 /// select * from rv where a = @i                          Point_Get handle:1
@@ -475,8 +475,8 @@ fn one_set_mixes_user_system_and_names_assignments() {
 /// select * from rv where a = @undefined                  TableDual rows:0
 /// select @i := 2, a from rv where a = @i                 Selection eq(test.rv.a, getvar("i"))
 /// select a from rv where a = @i and (@i := 3) > 0        Selection eq(test.rv.a, getvar("i")), gt(setvar("i", 3), 0)
-/// update rv set b = 'z' where a = @i                     Selection eq(test.rv.a, getvar("i"))
-/// delete from rv where a = @i                            Selection eq(test.rv.a, getvar("i"))
+/// update rv set b = 'z' where a = @i                     Point_Get handle:1
+/// delete from rv where a = @i                            Point_Get handle:1
 /// insert into rv select a + 10, b, c from rv where a = @i   Point_Get handle:1
 /// select coercibility(@s), collation(@s), charset(@x), collation(@x)   2 utf8mb4_bin binary binary
 /// select * from rv where b = @x                          1 A 1.5
@@ -517,8 +517,8 @@ fn a_user_variable_a_select_only_reads_is_planned_as_its_constant() {
             "SELECT a FROM rv WHERE a = @i AND (@i := 3) > 0",
             &[r#"eq(rovar.rv.a, getvar("i")), gt(setvar("i", 3), 0)"#],
         ),
-        ("UPDATE rv SET b = 'z' WHERE a = @i", &[r#"eq(rovar.rv.a, getvar("i"))"#]),
-        ("DELETE FROM rv WHERE a = @i", &[r#"eq(rovar.rv.a, getvar("i"))"#]),
+        ("UPDATE rv SET b = 'z' WHERE a = @i", &["Point_Get", "handle:1"]),
+        ("DELETE FROM rv WHERE a = @i", &["Point_Get", "handle:1"]),
         ("INSERT INTO rv SELECT a + 10, b, c FROM rv WHERE a = @i", &["Point_Get", "handle:1"]),
     ] {
         let plan = explain(sql);

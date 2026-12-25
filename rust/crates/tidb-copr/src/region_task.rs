@@ -162,6 +162,25 @@ pub struct RegionTaskEnvelope {
     pub batch_task_list: Vec<RegionTaskEnvelope>,
     /// Whether this task's selected peer is eligible for TiKV store batching.
     pub store_batch_eligible: bool,
+    /// Go `copTask.firstReadType`: the replica read of the task's first send,
+    /// when this task is what remained of it.
+    pub first_read_type: &'static str,
+    /// Go `copTask.meetLockFallback`: the task met a lock, so its next send
+    /// is an ordinary leader read.
+    pub meet_lock_fallback: bool,
+    /// Go `copTask.skipBuckets`: the task was built without its regions'
+    /// buckets.
+    pub skip_buckets: bool,
+    /// Go `copTask.exceedsBoundRetry`: how often the task was rebuilt after
+    /// TiKV refused its ranges as out of the region's bounds.
+    pub exceeds_bound_retry: u32,
+    /// Go `copTask.pagingTaskIdx`: which of the read's paging sends this was.
+    pub paging_task_idx: u32,
+    /// Go `copTask.storeAddr`: where the task's last send went.
+    pub store_addr: tikv_client::StoreAddr,
+    /// Go `copTask.buildLocStartKey` and `buildLocEndKey`: the location a
+    /// task without buckets was built from.
+    pub build_location: Option<Box<(Vec<u8>, Vec<u8>)>>,
 }
 
 impl Default for RegionTaskEnvelope {
@@ -182,32 +201,18 @@ impl Default for RegionTaskEnvelope {
             tikv_client_read_timeout_ms: 0,
             batch_task_list: Vec::new(),
             store_batch_eligible: true,
+            first_read_type: "",
+            meet_lock_fallback: false,
+            skip_buckets: false,
+            exceeds_bound_retry: 0,
+            paging_task_idx: 0,
+            store_addr: tikv_client::StoreAddr::default(),
+            build_location: None,
         }
     }
 }
 
 impl RegionTaskEnvelope {
-    /// The task alone, without the children batched behind it.
-    pub(crate) fn without_batched(&self) -> Self {
-        Self {
-            region_id: self.region_id,
-            region_epoch: self.region_epoch,
-            peer: self.peer,
-            ranges: self.ranges.clone(),
-            task_id: self.task_id,
-            versioned_ranges: self.versioned_ranges.clone(),
-            buckets_version: self.buckets_version,
-            paging: self.paging,
-            paging_size: self.paging_size,
-            row_count_hint: self.row_count_hint,
-            response_channel_capacity: self.response_channel_capacity,
-            store_busy_threshold_ms: self.store_busy_threshold_ms,
-            tikv_client_read_timeout_ms: self.tikv_client_read_timeout_ms,
-            batch_task_list: Vec::new(),
-            store_batch_eligible: self.store_batch_eligible,
-        }
-    }
-
     /// Encodes the exact `StoreBatchTask` protobuf field numbers.
     #[must_use]
     pub fn encode_to_vec(&self) -> Vec<u8> {
@@ -311,7 +316,7 @@ pub fn build_region_tasks(
     build_region_tasks_for_ranges(metadata, topology, &ranges, hints.as_deref(), None)
 }
 
-fn build_region_tasks_for_ranges(
+pub(crate) fn build_region_tasks_for_ranges(
     metadata: &KvRequestMetadata,
     topology: &[RegionTaskTopology],
     ranges: &[impl Borrow<KeyRange>],
@@ -441,6 +446,7 @@ fn build_sorted_region_tasks(
                     tikv_client_read_timeout_ms: metadata.tikv_client_read_timeout_ms,
                     batch_task_list: Vec::new(),
                     store_batch_eligible: region.store_batch_eligible,
+                    ..RegionTaskEnvelope::default()
                 });
                 i = next_i;
             }
@@ -816,7 +822,7 @@ mod tests {
     }
 }
 
-fn batch_tasks(
+pub(crate) fn batch_tasks(
     tasks: Vec<RegionTaskEnvelope>,
     batch_size: u64,
     allow_unhinted_merge: bool,
@@ -853,12 +859,10 @@ fn batch_tasks(
         parent.store_busy_threshold_ms = 0;
         parent.paging = false;
         parent.paging_size = 0;
-        parent.row_count_hint =
-            if allow_unhinted_merge && (parent.row_count_hint <= 0 || task.row_count_hint <= 0) {
-                -1
-            } else {
-                parent.row_count_hint.saturating_add(task.row_count_hint)
-            };
+        // Go `batchStoreTaskBuilder.handle`: only a known hint adds up.
+        if task.row_count_hint > 0 {
+            parent.row_count_hint = parent.row_count_hint.saturating_add(task.row_count_hint);
+        }
         parent.batch_task_list.push(task);
     }
     result

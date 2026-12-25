@@ -45,19 +45,28 @@ static GLOBAL_ALLOCATOR: counting::Counting = counting::Counting;
 /// read-only 4,828 and 4,689 against 4,712 and 4,683). A background purging
 /// thread (with or without longer decay) cost both (write-only 9,308 and
 /// 9,182 against 9,760), so purging stays inline.
-#[cfg(target_os = "linux")]
+///
+/// `prof:true` sets the heap profiler up and `prof_active:false` keeps it from
+/// sampling until a dump asks for it (`tidb_allocator_stats::dump`): a sampled
+/// allocation pays a DWARF unwind, up to 9% of the CPU of an index lookup,
+/// where Go's `MemProfileRate` walks frame pointers. `lg_prof_sample:19` is
+/// Go's rate, 512 KiB.
+///
+/// `oversize_threshold:0` keeps freed allocations above 8 MiB for reuse until
+/// the ordinary decay, as Go's page heap does. By default jemalloc returns them
+/// to the system at once, and every large coprocessor response faulted its
+/// pages in again (TPC-H Q9: 600k faults, 0.7 s of CPU).
 #[allow(unsafe_code)]
 mod malloc_conf {
-    // The C allocator reads a single pointer. Keep profiling dormant
-    // until a heap dump activates it, as in tidb-allocator-stats.
     macro_rules! options {
-        ($prefix:literal) => {
-            concat!($prefix, "thp:always,metadata_thp:always,tcache_nslots_small_max:1000,lg_tcache_nslots_mul:2,tcache_nslots_large:100", "\0")
+        ($system:literal) => {
+            concat!("prof:true,prof_active:false,lg_prof_sample:19,oversize_threshold:0", $system, "\0")
         };
     }
-    #[cfg(feature = "profiling")]
-    const OPTIONS: &str = options!("prof:true,prof_active:false,lg_prof_sample:19,oversize_threshold:0,");
-    #[cfg(not(feature = "profiling"))]
+    #[cfg(target_os = "linux")]
+    const OPTIONS: &str =
+        options!(",thp:always,metadata_thp:always,tcache_nslots_small_max:1000,lg_tcache_nslots_mul:2,tcache_nslots_large:100");
+    #[cfg(not(target_os = "linux"))]
     const OPTIONS: &str = options!("");
 
     /// A C `const char *`, as jemalloc declares it.
@@ -66,6 +75,29 @@ mod malloc_conf {
     static MALLOC_CONF: Option<&std::ffi::c_char> =
         // SAFETY: OPTIONS is a nonempty, static NUL-terminated string.
         Some(unsafe { &*OPTIONS.as_ptr().cast() });
+}
+
+/// The comparison behind every `==` of strings and slices. An empty one points
+/// at address 1, and glibc's AVX-512 `memcmp` loads from its arguments even at
+/// length 0, masked: on a Xeon 8573C the suppressed fault cost 89-114 ns, where
+/// a comparison of 30 bytes takes 2.3 ns.
+#[allow(unsafe_code)]
+mod empty_compare {
+    use std::ffi::{c_int, c_void};
+
+    /// # Safety
+    ///
+    /// C's `bcmp`: `a` and `b` are readable for `len` bytes.
+    // Not inlined: LLVM turns the `memcmp` of an inlined copy into `bcmp` again.
+    #[inline(never)]
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn bcmp(a: *const c_void, b: *const c_void, len: usize) -> c_int {
+        if len == 0 {
+            return 0;
+        }
+        // SAFETY: the caller's contract.
+        unsafe { libc::memcmp(a, b, len) }
+    }
 }
 
 #[cfg(feature = "count-allocations")]

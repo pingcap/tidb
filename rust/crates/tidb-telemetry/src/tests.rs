@@ -20,7 +20,7 @@ use chrono::TimeZone;
 use tidb_datatype::Datum;
 
 use super::*;
-use crate::data_window::{get_window_data, go_rfc3339_nano};
+use crate::data_window::get_window_data;
 use crate::ttl::TtlUsageCounter;
 
 struct MockSession {
@@ -117,7 +117,7 @@ fn window_begin_at_is_gos_rfc3339_nano() {
     let offset = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
     let time = offset.with_ymd_and_hms(2026, 11, 4, 9, 30, 0).unwrap() + chrono::Duration::nanoseconds(120_000_000);
     let local = time.with_timezone(&chrono::Local);
-    let text = go_rfc3339_nano(&local);
+    let text = tidb_go_time_layout::format_rfc3339_nano(&local);
     assert!(text.contains(".12"), "{text}");
     assert!(!text.contains(".120"), "{text}");
 }

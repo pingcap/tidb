@@ -433,6 +433,21 @@ impl PrevStmtText {
     }
 }
 
+/// Go `SessionVars.GetCharsetInfo`: a connection charset and collation.
+pub type CharsetInfo = std::sync::Arc<(String, String)>;
+
+/// What `SET_VAR` hints replaced that the running statement took before they
+/// applied.
+#[derive(Clone, Debug)]
+pub struct BeforeSetVarHint {
+    /// `sql_mode` as Go's `ResetContextOfStmt` read it.
+    pub sql_mode: tidb_mysql::SqlMode,
+    /// The time zone Go's `ResetContextOfStmt` read.
+    pub time_zone: tidb_datatype::SessionTimeZone,
+    /// The charset the statement was parsed with.
+    charset_info: CharsetInfo,
+}
+
 #[derive(Clone, Debug)]
 pub struct SessionVars {
     systems: HashMap<String, String>,
@@ -441,7 +456,9 @@ pub struct SessionVars {
     /// session moves onto the statement (see `crate::set_hooks`).
     pub(crate) stmt_warnings: Vec<tidb_context::SqlWarn>,
     /// See [`Self::before_set_var_hint`].
-    before_set_var_hint: Option<(tidb_mysql::SqlMode, tidb_datatype::SessionTimeZone)>,
+    before_set_var_hint: Option<BeforeSetVarHint>,
+    /// See [`Self::set_prepared_charset_info`].
+    prepared_charset_info: Option<CharsetInfo>,
     /// Go's typed `ServerStatusAutocommit` bit.
     ///
     /// The normalized system-variable text remains the SQL read authority;
@@ -1058,13 +1075,7 @@ fn resolve_session_time_zone_value(written: &str) -> tidb_datatype::SessionTimeZ
     // SYSTEM is TiDB's process-wide SystemLocation, not an offset snapshot.
     // Preserve a resolved IANA zone (and therefore DST), with the process
     // local zone as the same fallback Go uses.
-    match tidb_timeutil::system_location() {
-        tidb_timeutil::TimeZone::Local => SessionTimeZone::Local,
-        tidb_timeutil::TimeZone::Named(zone) => SessionTimeZone::Named(zone),
-        tidb_timeutil::TimeZone::Fixed { name, offset_secs } => {
-            SessionTimeZone::Fixed { name: name.into(), offset_secs }
-        }
-    }
+    tidb_timeutil::system_location().into()
 }
 
 /// Go `crypto/tls.ConnectionState`, the fields TiDB reads.
@@ -1292,6 +1303,7 @@ impl Default for SessionVars {
             batch_insert: crate::vars_typed::registry_batch_insert(),
             cdc_write_source: 0,
             before_set_var_hint: None,
+            prepared_charset_info: None,
             low_resolution_tso: crate::vars_typed::registry_low_resolution_tso(),
             read_consistency_weak: crate::vars_typed::registry_read_consistency_weak(),
             plan_cache_strategy_hint_only: crate::vars_typed::registry_plan_cache_strategy_hint_only(),
@@ -1672,6 +1684,18 @@ impl SessionVars {
     #[must_use]
     pub fn scatter_region(&self) -> &str {
         &self.scatter_region
+    }
+
+    /// Go `SessionVars.GetSplitRegionTimeout`: `tidb_wait_split_region_timeout`
+    /// seconds.
+    #[must_use]
+    pub fn split_region_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(
+            self.system_value(tidb_vardef::tidb_vars::TIDB_WAIT_SPLIT_REGION_TIMEOUT)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(tidb_vardef::defaults::DEF_WAIT_SPLIT_REGION_TIMEOUT.unsigned_abs()),
+        )
     }
 
     /// Go `SessionVars.EnablePlanReplayedContinuesCapture`.
@@ -2384,17 +2408,49 @@ impl SessionVars {
             .collect()
     }
 
-    /// `sql_mode` and the time zone Go's `ResetContextOfStmt` read, when a
-    /// `SET_VAR` hint of the running statement replaced one of them since.
+    /// Go `SessionVars.GetCharsetInfo`.
     #[must_use]
-    pub const fn before_set_var_hint(&self) -> Option<&(tidb_mysql::SqlMode, tidb_datatype::SessionTimeZone)> {
+    pub fn charset_info(&self) -> CharsetInfo {
+        let value = |name, default: &str| self.get_system(name).unwrap_or_else(|_| default.to_owned());
+        std::sync::Arc::new((
+            value("character_set_connection", "utf8mb4"),
+            value("collation_connection", "utf8mb4_bin"),
+        ))
+    }
+
+    /// The charset the statement an EXECUTE runs was parsed with, at PREPARE;
+    /// `None` when the running statement is no prepared one.
+    pub fn set_prepared_charset_info(&mut self, info: Option<CharsetInfo>) {
+        self.prepared_charset_info = info;
+    }
+
+    /// The charset the running statement was parsed with (Go
+    /// `SessionVars.GetParseParams`), which its literals keep, where it may
+    /// differ from [`Self::charset_info`].
+    #[must_use]
+    pub fn parser_charset_info(&self) -> Option<&CharsetInfo> {
+        self.prepared_charset_info
+            .as_ref()
+            .or_else(|| self.before_set_var_hint.as_ref().map(|before| &before.charset_info))
+    }
+
+    /// What the statement took before its `SET_VAR` hints, once one of them
+    /// replaced a variable that matters to it.
+    #[must_use]
+    pub const fn before_set_var_hint(&self) -> Option<&BeforeSetVarHint> {
         self.before_set_var_hint.as_ref()
     }
 
     /// A `SET_VAR` hint is about to set `name`.
     pub fn note_set_var_hint(&mut self, name: &str) {
-        if self.before_set_var_hint.is_none() && matches!(name, "sql_mode" | "time_zone") {
-            self.before_set_var_hint = Some((self.sql_mode(), self.session_time_zone()));
+        if self.before_set_var_hint.is_none()
+            && matches!(name, "sql_mode" | "time_zone" | "character_set_connection" | "collation_connection")
+        {
+            self.before_set_var_hint = Some(BeforeSetVarHint {
+                sql_mode: self.sql_mode(),
+                time_zone: self.session_time_zone(),
+                charset_info: self.charset_info(),
+            });
         }
     }
 
@@ -2535,12 +2591,9 @@ impl SessionVars {
     /// GLOBAL-only variable is Go's `ErrGlobalVariable` (1229): `SET
     /// SESSION`/plain `SET` cannot touch it, only `SET GLOBAL` can.
     ///
-    /// Answers whether the value was clamped: Go's clamping checks
-    /// (`checkUInt64SystemVar` and friends, plus the per-variable `Validation`
-    /// closures modelled in [`sysvar`]) do not fail the statement, they append
-    /// `ErrTruncatedWrongValue` (1292) to it, so the caller with the statement
-    /// context in hand is the one that can report it.
-    pub fn set_system(&mut self, name: &str, value: String) -> Result<bool, VarError> {
+    /// The warnings of the check are dropped here; [`Self::set_system_var`]
+    /// is the form that reports them to the statement.
+    pub fn set_system(&mut self, name: &str, value: String) -> Result<(), VarError> {
         let def = get_sys_var(name).ok_or_else(|| {
             tidb_terror::MysqlError::from_terror(
                 &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
@@ -2583,8 +2636,7 @@ impl SessionVars {
             .validate_in_scope_with_lookup(&value, SCOPE_SESSION, Some(&lookup))
             .map_err(|error| validation_var_error(name, &value, error))?;
         let key = name.to_ascii_lowercase();
-        self.set_session_from_hook(key, validated.value)?;
-        Ok(validated.truncated)
+        self.set_session_from_hook(key, validated)
     }
 
     /// Go `SessionVars.SetSystemVarWithoutValidation`: stores `value` for a
@@ -2635,14 +2687,14 @@ impl SessionVars {
     /// `SET GLOBAL name = value`: writes only the shared table, never this
     /// session's own `@@name`. Go's `ErrLocalVariable` (1228) when the
     /// variable is SESSION-only, so there is no global copy to set.
-    pub fn set_global(&mut self, name: &str, value: String) -> Result<bool, VarError> {
+    pub fn set_global(&mut self, name: &str, value: String) -> Result<(), VarError> {
         self.globals()
             .set_with_time_zone(name, value, &self.time_zone)
     }
 
     /// `SET INSTANCE name = value`: writes the node-local tier, never this
     /// session's own copy (an instance-scoped variable has none).
-    pub fn set_instance(&mut self, name: &str, value: String) -> Result<bool, VarError> {
+    pub fn set_instance(&mut self, name: &str, value: String) -> Result<(), VarError> {
         self.globals().set_instance(name, value)
     }
 
@@ -2784,7 +2836,7 @@ impl SessionVars {
 
 /// Go `strconv.FormatFloat(value, 'f', -1, 64)`.
 fn format_double(value: f64) -> String {
-    tidb_goruntime::go_strconv::format_float(value, b'f', -1, 64)
+    tidb_go_strconv::format_float(value, b'f', -1, 64)
 }
 
 
@@ -2802,29 +2854,28 @@ pub fn parse_read_timestamp(
             return Ok(ts);
         }
     }
-    let invalid = || {
-        tidb_terror::MysqlError::from_sql_error(tidb_mysql::errors::SqlError::new_f(
-            tidb_mysql::errors::errcode::ErrTruncatedWrongValue,
-            "Incorrect datetime value: '%s'",
-            &[0],
-            &[tidb_mysql::errors::FormatArg::from(value)],
-        ))
+    // Go `parseTSFromTime`: `ParseTime(TypeTimestamp, MaxFsp)` in the
+    // session zone, then `GoTime`.
+    let mut target = tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Timestamp);
+    target.set_decimal(6);
+    let conversion = tidb_datatype::ConversionContext::new(
+        tidb_datatype::STRICT_FLAGS,
+        tidb_datatype::ConversionLocation::from_time_zone(zone),
+        &tidb_context::IGNORE_CONVERSION_WARNINGS,
+    );
+    let parsed = tidb_datatype::Datum::new_string_datum(value)
+        .convert_to_in_context(&target, &conversion, zone)
+        .map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))?;
+    if let Some(error) = parsed.error {
+        return Err(tidb_terror::MysqlError::from_owned_terror(error));
+    }
+    let tidb_datatype::Datum::Time(time) = parsed.value else {
+        unreachable!("a TIMESTAMP conversion yields a time");
     };
-    let time = tidb_datatype::parse_time(
-        value,
-        tidb_datatype::TimeType::Timestamp,
-        6,
-        false,
-        false,
-        false,
-        zone,
-    )
-    .map_err(|_| invalid())?;
     let instant = time
-        .time
         .core_time()
         .to_datetime(zone)
-        .map_err(|_| invalid())?;
+        .map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))?;
     Ok(tikv_client::oracle::compose_ts(instant.timestamp_millis(), 0))
 }
 
@@ -3420,6 +3471,8 @@ impl SessionVars {
             "MARKER" => tidb_mysql::errors::RedactionMode::Marker,
             _ => tidb_mysql::errors::RedactionMode::Disabled,
         });
+        // client-go reads the same singleton (`util/redact.NeedRedact`).
+        tikv_client::redact::set_redact_log_mode(value);
         Ok(())
     }
 

@@ -42,16 +42,10 @@ fn kv_table(tk: &TestKit, name: &str) -> TableCommon {
     }
 }
 
-/// Go `ast.ErrPartitionsMustBeDefined` (1492): this tier raises it from the
-/// parser layer, so the wire error is the syntax error carrying
-/// `[ddl:1492]` in its text.
+/// Go `ast.ErrPartitionsMustBeDefined` (1492).
 fn assert_partitions_must_be_defined(tk: &mut TestKit, sql: &str) {
-    let error = tk.must_exec_to_err(sql);
-    assert!(
-        error.message.contains("[ddl:1492]"),
-        "Go ErrPartitionsMustBeDefined row: {}",
-        error.error_string()
-    );
+    let error = tk.must_get_err_code(sql, 1492);
+    assert!(error.message.ends_with("partitions each partition must be defined"), "{}", error.message);
 }
 
 // --- TestSubPartitioning (pkg/ddl/tests/partition/db_partition_test.go:422) ---
@@ -114,8 +108,7 @@ fn sub_partitioning_hash_key_mix_errors_1500() {
 fn create_table_with_range_column_partition_error_matrix() {
     let mut tk = TestKit::new();
     // "create table t (id int) partition by range columns (id);" ->
-    // ast.ErrPartitionsMustBeDefined (1492); this tier raises the same
-    // code+message from the parser layer.
+    // ast.ErrPartitionsMustBeDefined (1492).
     assert_partitions_must_be_defined(&mut tk, "create table t (id int) partition by range columns (id)");
     let cases: &[(&str, u16)] = &[
         // "'2000-02-01'" then "'20000102'" -> ErrRangeNotIncreasing.
@@ -1415,6 +1408,84 @@ fn truncate_partition_with_global_index() {
     tk.must_query("select c from test_global use index(idx_c) where c = 15").check(["15"]);
     tk.must_query("explain format='brief' select b from test_global use index(idx_b) where b = 15").check_contain("Point_Get");
     tk.must_query("explain format='brief' select c from test_global use index(idx_c) where c = 15").check_contain("Point_Get");
+}
+
+/// Go `BatchPointGetExec.initialize` locks every index key under repeatable
+/// read, those of a partition being dropped (`IDsInDDLToIgnore`) included, so
+/// no other transaction inserts the key while the reader holds it.
+#[test]
+fn a_batch_point_get_locks_the_keys_of_a_dropped_partition() {
+    use tidb_model::{ActionType, SchemaState};
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec(
+        "create table g (a int, b int, unique key ub (b) global) partition by range (a) (partition p1 values less than (10), partition p2 values less than (20))",
+    );
+    tk.must_exec("insert into g values (1, 1), (11, 11)");
+    let observed: Observed = Default::default();
+    let kits = tidb_goruntime::sync::Mutex::new((tk.new_tk(), tk.new_tk()));
+    let record = observed.clone();
+    let _hook = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |arg| {
+        let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
+        if job.type_ != ActionType::ACTION_DROP_TABLE_PARTITION || job.schema_state != SchemaState::DELETE_REORGANIZATION {
+            return;
+        }
+        let (reader, writer) = &mut *kits.lock().unwrap();
+        let push = |label, value| record.lock().unwrap().push((SchemaState::DELETE_REORGANIZATION, label, value));
+        reader.must_exec("use test");
+        reader.must_exec("begin pessimistic");
+        push("read", observe(reader, "select * from g where b in (1, 11) for update"));
+        writer.must_exec("use test");
+        writer.must_exec("set innodb_lock_wait_timeout = 1");
+        writer.must_exec("begin pessimistic");
+        push("insert", observe(writer, "insert into g values (12, 1)"));
+        writer.must_exec("rollback");
+        reader.must_exec("rollback");
+    });
+    tk.must_exec("alter table g drop partition p1");
+    drop(_hook);
+
+    let observed = observed.lock().unwrap();
+    let get = |label: &str| -> String {
+        observed.iter().find(|(_, l, _)| *l == label).unwrap_or_else(|| panic!("{label} not observed")).2.clone()
+    };
+    assert_eq!(get("read"), r#"[["11", "11"]]"#);
+    assert!(get("insert").contains("Lock wait timeout exceeded"), "{}", get("insert"));
+}
+
+/// Go `checkTblIndexForPointPlan` skips a global index while its table's
+/// partitions change, so the ordinary planner plans the read (its plan ids do
+/// not start at the point get).
+#[test]
+fn a_fast_point_plan_skips_a_global_index_while_partitions_change() {
+    use tidb_model::{ActionType, SchemaState};
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec(
+        "create table g (a int, b int, unique key ub (b) global) partition by range (a) (partition p1 values less than (10), partition p2 values less than (20))",
+    );
+    tk.must_exec("insert into g values (1, 1), (11, 11)");
+    let sql = "explain select * from g where b = 11";
+    assert!(observe(&mut tk, sql).contains("Point_Get_1\""));
+    let observed: Observed = Default::default();
+    let reader = tidb_goruntime::sync::Mutex::new(tk.new_tk());
+    let record = observed.clone();
+    let _hook = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |arg| {
+        let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
+        if job.type_ != ActionType::ACTION_DROP_TABLE_PARTITION || job.schema_state != SchemaState::DELETE_REORGANIZATION {
+            return;
+        }
+        let mut reader = reader.lock().unwrap();
+        reader.must_exec("use test");
+        record.lock().unwrap().push((SchemaState::DELETE_REORGANIZATION, "plan", observe(&mut reader, sql)));
+        record.lock().unwrap().push((SchemaState::DELETE_REORGANIZATION, "rows", observe(&mut reader, "select * from g where b in (1, 11)")));
+    });
+    tk.must_exec("alter table g drop partition p1");
+    drop(_hook);
+    let observed = observed.lock().unwrap();
+    let plan = &observed.iter().find(|(_, label, _)| *label == "plan").expect("the plan").2;
+    assert!(plan.contains("Point_Get_") && !plan.contains("Point_Get_1\""), "{plan}");
+    assert_eq!(observed.iter().find(|(_, label, _)| *label == "rows").expect("the rows").2, r#"[["11", "11"]]"#);
 }
 
 /// Go `TestGlobalIndexReaderInDropPartition`: in DROP PARTITION p1's

@@ -1,0 +1,95 @@
+	invalid tidbRU expression
+1	=1
+cpuwork *	invalid tidbRU expression
+unknown	invalid tidbRU expression: unknown variable
+tikvRU	invalid tidbRU expression: unknown variable
+sqrt(cpuwork)	invalid tidbRU expression: unsupported expression
+sqrt(cpuwork	invalid tidbRU expression
+sqrt()	invalid tidbRU expression: unsupported expression
+sqrt(1, 2,)	invalid tidbRU expression: unsupported expression
+sqrt(1 2)	invalid tidbRU expression
+cpuwork / 2	invalid tidbRU expression: unsupported binary operator
+cpuwork % 2	invalid tidbRU expression: unsupported binary operator
+cpuwork // 1000	invalid tidbRU expression: comments are not supported
+cpuwork /* c */ * 2	invalid tidbRU expression: comments are not supported
+"1"	invalid tidbRU expression: unsupported literal
+'a'	invalid tidbRU expression: unsupported literal
+'ab'	invalid tidbRU expression
+'\n'	invalid tidbRU expression: unsupported literal
+`raw`	invalid tidbRU expression: unsupported literal
+"unclosed	invalid tidbRU expression
+1e999	invalid tidbRU expression: invalid numeric literal
+1e308	=1e+308
+0x10	invalid tidbRU expression: invalid numeric literal
+0x1p4	=16
+0x1.8p1	=3
+0x1.8	invalid tidbRU expression
+0b11	invalid tidbRU expression: invalid numeric literal
+0o17	invalid tidbRU expression: invalid numeric literal
+017	=17
+08	invalid tidbRU expression
+08.5	=8.5
+08e1	=80
+1_000	=1000
+1__000	invalid tidbRU expression
+_1	invalid tidbRU expression: unknown variable
+1_	invalid tidbRU expression
+0x_1p4	=16
+0_7	=7
+1.	=1
+.5	=0.5
+1.5e	invalid tidbRU expression
+1.5e+3	=1500
+1e+	invalid tidbRU expression
+1e1_0	=1e+10
+1p3	invalid tidbRU expression
+0x1e3	invalid tidbRU expression: invalid numeric literal
+2i	invalid tidbRU expression: unsupported literal
+0b1.5	invalid tidbRU expression
+0b12	invalid tidbRU expression
+cpuwork + + 1	=4
+cpuwork ++1	invalid tidbRU expression
+cpuwork - -1	=4
+cpuwork --1	invalid tidbRU expression
+-cpuwork + 2	invalid tidbRU result
++cpuwork	=3
+!cpuwork	invalid tidbRU expression: unsupported unary operator
+^cpuwork	invalid tidbRU expression: unsupported unary operator
+&cpuwork	invalid tidbRU expression: unsupported unary operator
+*cpuwork	invalid tidbRU expression: unsupported expression
+<-cpuwork	invalid tidbRU expression: unsupported unary operator
+cpuwork += 1	invalid tidbRU expression
+cpuwork == 1	invalid tidbRU expression: unsupported binary operator
+cpuwork && 1 || 2	invalid tidbRU expression: unsupported binary operator
+cpuwork << 2	invalid tidbRU expression: unsupported binary operator
+cpuwork &^ 2	invalid tidbRU expression: unsupported binary operator
+a.b	invalid tidbRU expression: unsupported expression
+a.1	invalid tidbRU expression
+a[1]	invalid tidbRU expression: unsupported expression
+a[]	invalid tidbRU expression
+(1	invalid tidbRU expression
+1)	invalid tidbRU expression
+()	invalid tidbRU expression
+(cpuwork)(scanbyte)	invalid tidbRU expression: unsupported expression
+cpuwork scanbyte	invalid tidbRU expression
+2cpuwork	invalid tidbRU expression
+cpuwork;	invalid tidbRU expression
+\n1	=1
+1\n	=1
+1\n\n	=1
+1 +\n2	=3
+1\n+ 2	invalid tidbRU expression
+(1\n)	invalid tidbRU expression
+(1 +\n2)	=3
+func	invalid tidbRU expression
+map	invalid tidbRU expression
+if	invalid tidbRU expression
+1 $ 2	invalid tidbRU expression
+1 # 2	invalid tidbRU expression
+é	invalid tidbRU expression: unknown variable
+1 + unknown / 2	invalid tidbRU expression: unsupported binary operator
+unknown + "a"	invalid tidbRU expression: unknown variable
+scan_bytes*2+(net_bytes-1)	=16
+CPUWORK	invalid tidbRU expression: unknown variable
+1,2	invalid tidbRU expression
+...	invalid tidbRU expression

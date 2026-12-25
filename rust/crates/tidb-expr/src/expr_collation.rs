@@ -251,7 +251,7 @@ pub fn is_unicode_collation(ch: &str) -> bool {
 /// "sortkey == raw data" test); see the Go comment. `gbk_bin` is listed here
 /// but is not sortkey-identity, and `binary` is the reverse.
 #[must_use]
-pub fn is_bin_collation(collate: &str) -> bool {
+pub(crate) fn is_bin_collation(collate: &str) -> bool {
     collate == COLLATION_ASCII
         || collate == COLLATION_LATIN1
         || collate == COLLATION_UTF8

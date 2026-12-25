@@ -30,7 +30,6 @@ use tidb_model::{ActionType, Job};
 use tidb_proto::backup::BackupMeta;
 
 use super::common::Config;
-use crate::checkpoint::gojson;
 use crate::checkpoint::manager::{new_snapshot_table_meta_manager, SnapshotMetaManager};
 use crate::checkpoint::restore::PreallocIDs as CheckpointPreallocIDs;
 use crate::checkpoint::storage::{is_checkpoint_db, SNAPSHOT_RESTORE_CHECKPOINT_DATABASE_NAME};
@@ -271,16 +270,16 @@ impl RestoreConfig {
                 self.config
                     .filter_str
                     .iter()
-                    .map(|f| gojson::string(f))
+                    .map(|f| tidb_goruntime::go_json_literal(f))
                     .collect::<Vec<_>>()
                     .join(",")
             )
         };
         format!(
             "{{\"CmdName\":{},\"UpstreamClusterID\":{},\"Storage\":{},\"ExplictFilter\":{},\"FilterStr\":{filters},\"WithSysTable\":{},\"FastLoadSysTables\":{},\"LoadStats\":{}}}",
-            gojson::string(cmd_name),
+            tidb_goruntime::go_json_literal(cmd_name),
             self.upstream_cluster_id,
-            gojson::string(storage),
+            tidb_goruntime::go_json_literal(storage),
             b(false),
             b(self.with_sys_table),
             b(self.fast_load_sys_tables),
@@ -678,6 +677,13 @@ fn register_task_to_pd(
     Ok(register)
 }
 
+/// Go `setOperationContextRestoreID`: the locks this command takes in a
+/// backup storage name its restore.
+fn set_operation_context_restore_id(operation_context: &mut crate::operation::Context, restore_id: u64) {
+    let value = if restore_id == 0 { String::new() } else { restore_id.to_string() };
+    operation_context.set_hint_field("restore_id", &value);
+}
+
 /// Go `RegisterRestoreIfNeeded`: a registration in the restore registry,
 /// with its heartbeat, unless the cluster predates it.
 fn register_restore_if_needed(
@@ -687,6 +693,7 @@ fn register_restore_if_needed(
     dom: &Arc<dyn Domain>,
 ) -> Result<()> {
     if cfg.restore_id != 0 {
+        set_operation_context_restore_id(&mut cfg.config.operation_context, cfg.restore_id);
         tidb_log::info(
             "restore task already registered, skipping re-registration",
             &[
@@ -720,6 +727,7 @@ fn register_restore_if_needed(
     // A snapshot restore never has a user-specified restored TS.
     let (restore_id, resolved) = registry.resume_or_create_registration(ctx, info, false)?;
     cfg.restore_id = restore_id;
+    set_operation_context_restore_id(&mut cfg.config.operation_context, restore_id);
     if resolved != cfg.restore_ts {
         tidb_log::info(
             "registry resolved a different RestoreTS, updating config",
@@ -941,14 +949,6 @@ pub fn check_store_space(necessary: u64, store: &tikv_client::pd_http::StoreInfo
     Ok(())
 }
 
-/// Go `engine.IsTiFlashHTTPResp`.
-fn is_tiflash_http_resp(store: &tikv_client::pd_http::MetaStore) -> bool {
-    store
-        .labels
-        .iter()
-        .any(|l| l.key == "engine" && (l.value == "tiflash" || l.value == "tiflash_compute"))
-}
-
 /// Go `checkDiskSpace`: every store has room for its share, with 10%
 /// (TiKV) or 40% (TiFlash) to spare.
 fn check_disk_space(
@@ -963,7 +963,7 @@ fn check_disk_space(
     let tiflash_cnt = stores
         .stores
         .iter()
-        .filter(|s| is_tiflash_http_resp(&s.store))
+        .filter(|s| tidb_util_engine::is_tiflash_http_resp(&s.store))
         .count() as u64;
     let tikv_cnt = stores.stores.len() as u64 - tiflash_cnt;
     // Go's `base * uint64(ratio*10) / 10`, below 1000 PB.
@@ -987,7 +987,7 @@ fn check_disk_space(
         ctx,
         || {
             for store in get_stores(ctx, mgr)?.stores {
-                let need = if is_tiflash_http_resp(&store.store) {
+                let need = if tidb_util_engine::is_tiflash_http_resp(&store.store) {
                     tiflash_usage
                 } else {
                     tikv_usage

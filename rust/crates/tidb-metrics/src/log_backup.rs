@@ -25,19 +25,9 @@ use std::sync::LazyLock;
 
 use prometheus::{CounterVec, Gauge, GaugeVec, HistogramOpts, HistogramVec, Opts};
 
-fn register<C: prometheus::core::Collector + Clone + 'static>(
-    collector: prometheus::Result<C>,
-) -> C {
-    let collector = collector.expect("valid log_backup metric definition");
-    prometheus::default_registry()
-        .register(Box::new(collector.clone()))
-        .expect("log_backup metric registered once");
-    collector
-}
-
 /// Go `LastCheckpoint` (`pkg/metrics/log_backup.go`).
 pub static LAST_CHECKPOINT: LazyLock<GaugeVec> = LazyLock::new(|| {
-    register(GaugeVec::new(
+    crate::register(GaugeVec::new(
         Opts::new("last_checkpoint", "The last global checkpoint of log backup.")
             .namespace("tidb")
             .subsystem("log_backup"),
@@ -47,7 +37,7 @@ pub static LAST_CHECKPOINT: LazyLock<GaugeVec> = LazyLock::new(|| {
 
 /// Go `ExternalStorageCheckpoint` (`pkg/metrics/log_backup.go`).
 pub static EXTERNAL_STORAGE_CHECKPOINT: LazyLock<GaugeVec> = LazyLock::new(|| {
-    register(GaugeVec::new(
+    crate::register(GaugeVec::new(
         Opts::new(
             "external_storage_checkpoint",
             "The global checkpoint that has been successfully persisted to external storage.",
@@ -60,7 +50,7 @@ pub static EXTERNAL_STORAGE_CHECKPOINT: LazyLock<GaugeVec> = LazyLock::new(|| {
 
 /// Go `AdvancerOwner` (`pkg/metrics/log_backup.go`).
 pub static ADVANCER_OWNER: LazyLock<Gauge> = LazyLock::new(|| {
-    register(Gauge::with_opts(
+    crate::register(Gauge::with_opts(
         Opts::new(
             "advancer_owner",
             "If the node is the owner of advancers, set this to `1`, otherwise `0`.",
@@ -72,7 +62,7 @@ pub static ADVANCER_OWNER: LazyLock<Gauge> = LazyLock::new(|| {
 
 /// Go `AdvancerTickDuration` (`pkg/metrics/log_backup.go`).
 pub static ADVANCER_TICK_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "advancer_tick_duration_sec",
             "The time cost of each step during advancer ticking.",
@@ -86,7 +76,7 @@ pub static ADVANCER_TICK_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
 
 /// Go `GetCheckpointBatchSize` (`pkg/metrics/log_backup.go`).
 pub static GET_CHECKPOINT_BATCH_SIZE: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "advancer_batch_size",
             "The batch size of scanning region or get region checkpoint.",
@@ -100,7 +90,7 @@ pub static GET_CHECKPOINT_BATCH_SIZE: LazyLock<HistogramVec> = LazyLock::new(|| 
 
 /// Go `RegionCheckpointRequest` (`pkg/metrics/log_backup.go`).
 pub static REGION_CHECKPOINT_REQUEST: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new(
             "region_request",
             "The failure / success stat requesting region checkpoints.",
@@ -113,7 +103,7 @@ pub static REGION_CHECKPOINT_REQUEST: LazyLock<CounterVec> = LazyLock::new(|| {
 
 /// Go `RegionCheckpointFailure` (`pkg/metrics/log_backup.go`).
 pub static REGION_CHECKPOINT_FAILURE: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new(
             "region_request_failure",
             "The failure reasons of requesting region checkpoints.",
@@ -126,7 +116,7 @@ pub static REGION_CHECKPOINT_FAILURE: LazyLock<CounterVec> = LazyLock::new(|| {
 
 /// Go `RegionCheckpointSubscriptionEvent` (`pkg/metrics/log_backup.go`).
 pub static REGION_CHECKPOINT_SUBSCRIPTION_EVENT: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new("region_checkpoint_event", "The region flush event size.")
             .namespace("tidb")
             .subsystem("log_backup")
@@ -137,7 +127,7 @@ pub static REGION_CHECKPOINT_SUBSCRIPTION_EVENT: LazyLock<HistogramVec> = LazyLo
 
 /// Go `LogBackupCurrentLastRegionID` (`pkg/metrics/log_backup.go`).
 pub static LOG_BACKUP_CURRENT_LAST_REGION_ID: LazyLock<Gauge> = LazyLock::new(|| {
-    register(Gauge::with_opts(
+    crate::register(Gauge::with_opts(
         Opts::new(
             "current_last_region_id",
             "The id of the region have minimal checkpoint ts in the current running task.",
@@ -149,7 +139,7 @@ pub static LOG_BACKUP_CURRENT_LAST_REGION_ID: LazyLock<Gauge> = LazyLock::new(||
 
 /// Go `LogBackupCurrentLastRegionLeaderStoreID` (`pkg/metrics/log_backup.go`).
 pub static LOG_BACKUP_CURRENT_LAST_REGION_LEADER_STORE_ID: LazyLock<Gauge> = LazyLock::new(|| {
-    register(Gauge::with_opts(
+    crate::register(Gauge::with_opts(
         Opts::new(
             "current_last_region_leader_store_id",
             "The leader's store id of the region have minimal checkpoint ts in the current running task.",

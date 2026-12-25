@@ -270,7 +270,7 @@ fn install_pd_client_dynamic_option(policy: Arc<RwLock<Option<Arc<dyn PdRegionPo
 
 /// Go `SysVar.SetGlobal` registered by a package outside the variable
 /// registry (`variable.RegisterSysVar`): run with the stored GLOBAL value.
-pub type SetGlobalHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+pub type SetGlobalHook = Arc<dyn Fn(&str) -> Result<(), VarError> + Send + Sync>;
 
 #[derive(Clone, Default)]
 struct SetGlobalHooks(Arc<RwLock<HashMap<String, SetGlobalHook>>>);
@@ -336,7 +336,7 @@ impl tidb_variable::GlobalVarAccessor for GlobalSysvars {
             .get(&name.to_ascii_lowercase())
             .cloned();
         match hook {
-            Some(hook) => hook(value).map_err(tidb_terror::MysqlError::unknown),
+            Some(hook) => hook(value),
             None => Ok(()),
         }
     }
@@ -358,11 +358,11 @@ impl tidb_variable::GlobalVarAccessor for GlobalSysvars {
         name: &str,
         value: String,
         zone: &tidb_datatype::SessionTimeZone,
-    ) -> Result<bool, VarError> {
+    ) -> Result<(), VarError> {
         GlobalSysvars::set_with_time_zone(self, name, value, zone)
     }
 
-    fn set_instance(&self, name: &str, value: String) -> Result<bool, VarError> {
+    fn set_instance(&self, name: &str, value: String) -> Result<(), VarError> {
         GlobalSysvars::set_instance(self, name, value)
     }
 
@@ -692,8 +692,8 @@ impl GlobalSysvars {
         // Go session.GetGlobalSysVar: the cache retains the stored value;
         // the accessor does type validation for values written by older
         // versions, without rerunning the variable's Validation hook.
-        def.normalize_by_type(&value, SCOPE_GLOBAL)
-            .map_or_else(|_| self.registry_value(def), |validated| validated.value)
+        def.normalize_by_type(&value, SCOPE_GLOBAL, None)
+            .unwrap_or_else(|_| self.registry_value(def))
     }
 
     /// Go `SysVar.Value` as this process has it: the registry default, or the
@@ -1113,7 +1113,7 @@ impl GlobalSysvars {
     ///
     /// Answers whether Go's validation clamped the value, which the caller
     /// turns into `ErrTruncatedWrongValue` (1292) on the statement.
-    pub fn set(&self, name: &str, value: String) -> Result<bool, VarError> {
+    pub fn set(&self, name: &str, value: String) -> Result<(), VarError> {
         // Go `validateScope` (`variable.go:265`): `SET GLOBAL` is admitted by
         // `sv.HasGlobalScope() || sv.HasInstanceScope()`, so `SET GLOBAL
         // tidb_general_log = 1` is legal and lands in the instance tier.
@@ -1132,7 +1132,7 @@ impl GlobalSysvars {
         name: &str,
         value: String,
         zone: &tidb_datatype::SessionTimeZone,
-    ) -> Result<bool, VarError> {
+    ) -> Result<(), VarError> {
         let value = match get_sys_var(name) {
             Some(def) if def.var_type == tidb_variable::sysvar::TypeFlag::Time => {
                 tidb_variable::sysvar::check_time_system_var(&value, zone)
@@ -1149,7 +1149,7 @@ impl GlobalSysvars {
     /// Go `validateScope`: `scope == ScopeInstance && !sv.HasInstanceScope()`
     /// is `errLocalVariable` (1228), the same error a `SET GLOBAL` on a
     /// session-only variable gets.
-    pub fn set_instance(&self, name: &str, value: String) -> Result<bool, VarError> {
+    pub fn set_instance(&self, name: &str, value: String) -> Result<(), VarError> {
         let def = get_sys_var(name).ok_or_else(|| {
             tidb_terror::MysqlError::from_terror(
                 &tidb_variable::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
@@ -1294,7 +1294,7 @@ impl GlobalSysvars {
 
     /// Go `session.SetGlobalSysVar` / `SetInstanceSysVar`: validate the value
     /// and apply its explicit setter hook before notifying the cache.
-    fn write(&self, name: &str, value: String, scope: u8) -> Result<bool, VarError> {
+    fn write(&self, name: &str, value: String, scope: u8) -> Result<(), VarError> {
         let def = get_sys_var(name).ok_or_else(|| {
             tidb_terror::MysqlError::from_terror(
                 &tidb_variable::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
@@ -1344,10 +1344,10 @@ impl GlobalSysvars {
             }
         }
         if key == tidb_vardef::tidb_vars::TIDB_OPT_FIX_CONTROL {
-            OptimizerFixControl::parse(&validated.value)
+            OptimizerFixControl::parse(&validated)
                 .map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))?;
         }
-        let stored_value = validated.value;
+        let stored_value = validated;
         if key == tidb_vardef::tidb_vars::TIDB_CLOUD_STORAGE_URI {
             // The URI is a process setting (design §6.3).
             if self.publishes_process_settings() {
@@ -1401,7 +1401,7 @@ impl GlobalSysvars {
             self.apply_set_global_hook(&key, &stored_value);
             self.refresh_resolved();
             self.record_instance_mutation(InstanceMutation::Set(key.clone(), stored_value));
-            return Ok(validated.truncated);
+            return Ok(());
         }
         // Go `SetGlobalSysVar` calls `SetGlobalFromHook` before
         // `replaceGlobalVariablesTableValue` notifies the cache. The
@@ -1448,7 +1448,7 @@ impl GlobalSysvars {
                 }
             }
         }
-        Ok(validated.truncated)
+        Ok(())
     }
 
     /// The length floor the `validate_password` coupling requires right now:
@@ -1783,7 +1783,7 @@ impl crate::sysvar_cache::SysVarCacheDeps for SysVarCacheRebuild<'_> {
         // value as given when validation refuses it.
         get_sys_var(&sv.name)
             .and_then(|def| def.validate_in_scope(value, SCOPE_GLOBAL).ok())
-            .map_or_else(|| value.to_owned(), |validated| validated.value)
+            .unwrap_or_else(|| value.to_owned())
     }
 
     fn set_global(

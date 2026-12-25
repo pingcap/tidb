@@ -99,8 +99,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                             PlanError::from(
                                 tidb_plannererrors::ERR_UNKNOWN_COLUMN
                                     .gen_with_stack_by_args(&[
-                                        tidb_hack::go_to_lower(&column.column.original)
-                                            .into(),
+                                        column.column.original.as_str().into(),
                                         "field list".into(),
                                     ]),
                             )
@@ -186,7 +185,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     // Go `buildUpdateLists`' `enterMaskedValueContext`: an
                     // assignment stores its value.
                     builder.mask_scalar_subquery_value += 1;
-                    let lowered = builder.lower_scalar_subqueries(plan, &mut scratch);
+                    let lowered = builder.lower_scalar_subqueries(plan, &mut scratch, &BTreeMap::new());
                     builder.mask_scalar_subquery_value -= 1;
                     let (next_plan, _) = lowered?;
                     plan = next_plan;

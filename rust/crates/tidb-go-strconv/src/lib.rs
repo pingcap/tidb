@@ -10,8 +10,10 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+mod float;
+pub use float::{append_float, format_float, parse_float64, ParseFloatError};
 mod unquote;
-pub use unquote::{unquote, unquote_char, unquote_view, SyntaxError};
+pub use unquote::{decode_rune, unquote, unquote_char, unquote_view, SyntaxError};
 
 const IS_PRINT16: &[u16] = &[
     0x0020, 0x007e, 0x00a1, 0x0377, 0x037a, 0x037f, 0x0384, 0x0556, 0x0559, 0x058a, 0x058d, 0x05c7,
@@ -416,6 +418,28 @@ pub fn parse_uint(s: &str, base: u32, bit_size: u32) -> Result<u64, (u64, NumErr
     })
 }
 
+/// Go `strconv.ParseFloat(s, 64)`; on a range error the value is the signed
+/// infinity, as Go returns it.
+pub fn parse_float(s: &str) -> Result<f64, (f64, NumError)> {
+    parse_float64(s).map_err(|error| {
+        let (value, error) = match error {
+            ParseFloatError::Syntax => (0.0, IntegerError::Syntax),
+            ParseFloatError::Range if s.starts_with('-') => (f64::NEG_INFINITY, IntegerError::Range(0)),
+            ParseFloatError::Range => (f64::INFINITY, IntegerError::Range(0)),
+        };
+        (value, num_error("ParseFloat", s, error, 10, 64))
+    })
+}
+
+/// Go `strconv.ParseBool`.
+pub fn parse_bool(s: &str) -> Result<bool, NumError> {
+    match s {
+        "1" | "t" | "T" | "TRUE" | "true" | "True" => Ok(true),
+        "0" | "f" | "F" | "FALSE" | "false" | "False" => Ok(false),
+        _ => Err(num_error("ParseBool", s, IntegerError::Syntax, 10, 64)),
+    }
+}
+
 fn unsigned_max(bit_size: u32) -> u64 {
     match bit_size {
         0 | 64 => u64::MAX,
@@ -555,7 +579,41 @@ pub fn parse_int(s: &str, base: u32, bit_size: u32) -> Result<i64, (i64, NumErro
 
 #[cfg(test)]
 mod tests {
-    use super::{is_print, quote_bytes, quote_rune};
+    use super::{format_float, is_print, parse_bool, parse_float, quote_bytes, quote_rune};
+
+    /// Go `%.4g`, including its non-finite spellings.
+    #[test]
+    fn test_format_g4() {
+        assert_eq!(format_float(0.0001, b'g', 4, 64), "0.0001");
+        assert_eq!(format_float(0.00001, b'g', 4, 64), "1e-05");
+        assert_eq!(format_float(0.5, b'g', 4, 64), "0.5");
+        assert_eq!(format_float(9999.0, b'g', 4, 64), "9999");
+        assert_eq!(format_float(10000.0, b'g', 4, 64), "1e+04");
+        // Rounding to four significant digits can push the value into the
+        // exponent branch.
+        assert_eq!(format_float(9999.5, b'g', 4, 64), "1e+04");
+        assert_eq!(format_float(1.0006, b'g', 4, 64), "1.001");
+        // `1.0005` is stored as 1.00049999...; both Go and Rust round it down.
+        assert_eq!(format_float(1.0005, b'g', 4, 64), "1");
+        assert_eq!(format_float(f64::NAN, b'g', 4, 64), "NaN");
+        assert_eq!(format_float(f64::INFINITY, b'g', 4, 64), "+Inf");
+        assert_eq!(format_float(f64::NEG_INFINITY, b'g', 4, 64), "-Inf");
+    }
+
+    #[test]
+    fn parse_float_and_bool_as_go() {
+        assert_eq!(parse_float("0x1p-2"), Ok(0.25));
+        for (text, value, message) in [
+            ("1e999", f64::INFINITY, "strconv.ParseFloat: parsing \"1e999\": value out of range"),
+            ("-1e999", f64::NEG_INFINITY, "strconv.ParseFloat: parsing \"-1e999\": value out of range"),
+            ("1\u{200b}", 0.0, "strconv.ParseFloat: parsing \"1\\u200b\": invalid syntax"),
+        ] {
+            let (actual, error) = parse_float(text).unwrap_err();
+            assert_eq!((actual, error.error().as_str()), (value, message));
+        }
+        assert_eq!((parse_bool("T"), parse_bool("False")), (Ok(true), Ok(false)));
+        assert_eq!(parse_bool("tRUE").unwrap_err().error(), "strconv.ParseBool: parsing \"tRUE\": invalid syntax");
+    }
 
     #[test]
     fn quote_rune_matches_go_strconv_quote_rune() {

@@ -284,6 +284,17 @@ pub struct DataSource {
     /// Go `IndexMergeHints`. An empty `index_names` list is a general
     /// `USE_INDEX_MERGE(table)` hint; `partitions` scopes it per static child.
     pub index_merge_hints: Vec<DataSourceIndexMergeHint>,
+    /// Go `SkipScanHint`: the lowercase index name of the bound `SKIP_SCAN`
+    /// hint, or empty.
+    pub skip_scan_hint: String,
+    /// Go `NoSkipScan`: `NO_SKIP_SCAN(t)` keeps every access path of this
+    /// source from a skip scan.
+    pub no_skip_scan: bool,
+    /// Go `NoSkipScanIndexes`: `NO_SKIP_SCAN(t, idx, ...)`'s indexes.
+    pub no_skip_scan_indexes: Vec<String>,
+    /// Go `TiFlashLMFilterColumnIDs`: the sorted unique ids of the columns
+    /// `TIFLASH_LM_FILTER` forces as late-materialization filter columns.
+    pub tiflash_lm_filter_column_ids: Vec<i64>,
     /// Go `TableStats`: the table-level profile before any filtering.
     pub table_stats: Option<StatsInfo>,
     /// Go `TblColHists` (`StatisticTable.ID2UniqueID(TblCols)`): every
@@ -1057,6 +1068,14 @@ impl DataSource {
         })
     }
 
+    /// `TableInfo.TiFlashReplica != nil || UsedHypoTiFlashReplicas(..)`: a
+    /// replica that may not be available yet counts.
+    #[must_use]
+    pub fn has_tiflash_replica_info(&self) -> bool {
+        self.used_hypo_tiflash_replica
+            || self.table_info.as_ref().is_some_and(|info| info.read().tiflash_replica.is_some())
+    }
+
     /// Sets `TableInfo.TiFlashReplica` on a copy.
     pub fn set_tiflash_replica(&mut self, replica: Option<tidb_model::TiFlashReplicaInfo>) {
         self.update_table_info(|info| info.tiflash_replica = replica.map(tidb_model::GoShared::new));
@@ -1154,6 +1173,7 @@ impl DataSource {
     pub fn check_partial_indexes(
         &mut self,
         resolver: &dyn ColumnResolver,
+        evaluate: &tidb_ranger::points::ExpressionEvaluator<'_>,
         use_plan_cache: bool,
         opt_prefix_index_single_scan: bool,
     ) {
@@ -1186,6 +1206,7 @@ impl DataSource {
                 continue;
             };
             if !tidb_planner_core_partidx::check_constraints(
+                evaluate,
                 opt_prefix_index_single_scan,
                 &predicates,
                 &self.pushed_down_conds,
@@ -1739,6 +1760,10 @@ impl DataSource {
             interesting_columns: self.interesting_columns.clone(),
             force_no_index_lookup_push_down: self.force_no_index_lookup_push_down,
             index_merge_hints: self.index_merge_hints.clone(),
+            skip_scan_hint: self.skip_scan_hint.clone(),
+            no_skip_scan: self.no_skip_scan,
+            no_skip_scan_indexes: self.no_skip_scan_indexes.clone(),
+            tiflash_lm_filter_column_ids: self.tiflash_lm_filter_column_ids.clone(),
             table_stats: self.table_stats.clone(),
             tbl_col_hists: self.tbl_col_hists.clone(),
             possible_access_paths: self.possible_access_paths.clone(),
@@ -1749,6 +1774,50 @@ impl DataSource {
 }
 
 impl crate::DataSource {
+    /// Go `MarkSkipScanHintPath`: marks the TiKV path the bound `SKIP_SCAN`
+    /// hint names, and reports whether there is one.
+    pub fn mark_skip_scan_hint_path(&mut self) -> bool {
+        if self.skip_scan_hint.is_empty() || self.no_skip_scan {
+            return false;
+        }
+        let hint = &self.skip_scan_hint;
+        let named = self.all_possible_access_paths.iter_mut().find(|path| {
+            path.store_type == tidb_kv::store_type::StoreType::TiKv
+                && path.index.as_ref().is_some_and(|index| index.read().name.lowercase() == hint)
+        });
+        match named {
+            Some(path) => {
+                path.force_skip_scan = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The `skip_scan(db.table, index) is inapplicable because <reason>`
+    /// warning of the bound hint, naming the table's alias when it has one.
+    #[must_use]
+    pub fn skip_scan_hint_inapplicable(&self, reason: &str) -> String {
+        let table = self
+            .table_as_name
+            .clone()
+            .filter(|alias| !alias.is_empty())
+            .unwrap_or_else(|| self.table_name());
+        format!(
+            "skip_scan({}.{table}, {}) is inapplicable because {reason}",
+            self.db_name, self.skip_scan_hint
+        )
+    }
+
+    /// Go `WarnUnavailableSkipScanHint`: clears an unavailable `SKIP_SCAN`
+    /// target and returns the warning that reports it.
+    #[must_use]
+    pub fn unavailable_skip_scan_hint(&mut self) -> String {
+        let warning = self.skip_scan_hint_inapplicable("the named index is unavailable");
+        self.skip_scan_hint.clear();
+        warning
+    }
+
     /// Go `refreshSingleScanOfIndexPaths` (b7007a1a7ef): recompute
     /// `IsSingleScan` of the index paths after column pruning changed
     /// `ColsRequiringFullLen`. Stats -- and with them `IsSingleScan` -- can

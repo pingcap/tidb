@@ -183,6 +183,7 @@ impl OwnedRewrite for ResultReorderRewrite<'_, '_> {
                             sort.by_items.push(ByItems {
                                 expr: Expression::Column(col),
                                 desc: false,
+                                nulls_high: false,
                             });
                         }
                     }
@@ -225,6 +226,7 @@ impl OwnedRewrite for ResultReorderRewrite<'_, '_> {
                     .map(|col| ByItems {
                         expr: Expression::Column(col),
                         desc: false,
+                        nulls_high: false,
                     })
                     .collect();
                 let base =

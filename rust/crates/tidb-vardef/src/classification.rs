@@ -91,7 +91,7 @@ pub const PROCESS_STATICS: &[ProcessStatic] = &[
     ProcessStatic { name: "MEMORY_USAGE_ALARM_RATIO", sysvar: Some("tidb_memory_usage_alarm_ratio"), scope: StaticScope::Instance, governs: "process memory" },
     ProcessStatic { name: "FORCE_PRIORITY", sysvar: Some("tidb_force_priority"), scope: StaticScope::Instance, governs: "Go `ScopeInstance`" },
     ProcessStatic { name: "MEMORY_USAGE_ALARM_KEEP_RECORD_NUM", sysvar: Some("tidb_memory_usage_alarm_keep_record_num"), scope: StaticScope::Instance, governs: "process memory" },
-    ProcessStatic { name: "PLAN_REPLAYER_FILE_RETENTION_TIME", sysvar: None, scope: StaticScope::Internal, governs: "no SetGlobal writer" },
+    ProcessStatic { name: "PLAN_REPLAYER_FILE_RETENTION_TIME", sysvar: Some("tidb_plan_replayer_file_retention_time"), scope: StaticScope::Instance, governs: "the node's shared plan replayer files" },
     ProcessStatic { name: "CONNECT_ATTRS_SIZE", sysvar: Some("performance_schema_session_connect_attrs_size"), scope: StaticScope::Global, governs: "the keyspace's connections" },
     ProcessStatic { name: "CONNECT_ATTRS_LONGEST_SEEN", sysvar: None, scope: StaticScope::Internal, governs: "status counter" },
     ProcessStatic { name: "CONNECT_ATTRS_LOST", sysvar: None, scope: StaticScope::Internal, governs: "status counter" },

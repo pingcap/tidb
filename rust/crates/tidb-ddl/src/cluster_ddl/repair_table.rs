@@ -136,14 +136,8 @@ pub fn repair_table_with_info<S: MetaSnapshot>(
     let mut new_table_info = build
         .for_database(&old_table_info.charset, &old_table_info.collate)
         .map_err(DdlPlanError::Admission)?;
-    let written_policy = build
-        .create
-        .table_options
-        .iter()
-        .find_map(|option| match option {
-            tidb_ast::TableOption::PlacementPolicy(name) => Some(name.clone()),
-            _ => None,
-        });
+    let written_policy =
+        tidb_ddl_build::table_partition::written_placement_policy(&build.create.table_options);
     if let Some(name) = written_policy {
         new_table_info.placement_policy_ref =
             Some(tidb_model::GoShared::new(tidb_model::PolicyRefInfo {
@@ -168,7 +162,9 @@ pub fn repair_table_with_info<S: MetaSnapshot>(
     check_and_override_partition_id(&new_table_info, &old_table_info)?;
     new_table_info.auto_inc_id = old_table_info.auto_inc_id;
     // If any old columnInfo has lost, that means the old column ID lost too,
-    // repair failed.
+    // repair failed. FULLTEXT field references are recorded by the freshly
+    // built column IDs, so they are remapped together with the columns.
+    let mut column_ids = std::collections::HashMap::new();
     for new_one in new_table_info.columns.iter_deref() {
         let mut new_one = new_one.write();
         let Some(old) = old_table_info.find_public_column_by_name(new_one.name.lowercase()) else {
@@ -193,7 +189,17 @@ pub fn repair_table_with_info<S: MetaSnapshot>(
                 &[],
             );
         }
+        column_ids.insert(new_one.id, old.id);
         new_one.id = old.id;
+    }
+    for index in new_table_info.indices.iter_deref() {
+        if let Some(info) = &index.read().full_text_info {
+            for field in info.write().index_fields.iter_mut().flatten() {
+                if let Some(&old_id) = column_ids.get(&field.column_id) {
+                    field.column_id = old_id;
+                }
+            }
+        }
     }
     // If any old indexInfo has lost, that means the index ID lost too, so
     // did the data, repair failed.

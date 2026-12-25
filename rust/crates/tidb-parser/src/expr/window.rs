@@ -23,170 +23,102 @@ use super::*;
 use tidb_lexer::kw;
 
 impl<'sql> Parser<'sql> {
-    /// Parses an aggregate call `NAME([DISTINCT|ALL] arg [, arg ...])`;
-    /// `COUNT(*)` is modelled as the single-element literal `1` (matching
-    /// the Go AST's `COUNT(1)` restore). A comma-separated arg list is
-    /// syntactically accepted for any aggregate name here, then rejected
-    /// (a `ParseError`) unless the name allows it — see
-    /// [`tidb_ast::Expr::Aggregate`]'s own doc for the exact name-keyed
-    /// rule, read directly from `pkg/parser/expr_func_parser.go`'s
-    /// `parseAggregateFuncCall` rather than guessed. If `OVER` follows,
-    /// this is instead a window AGGREGATE ([`Expr::Window`], sharing this
-    /// same argument-parsing shape and preserving `DISTINCT`).
-    pub(crate) fn parse_aggregate(&mut self) -> PResult<Expr> {
-        let written = self.bump().text.clone();
-        let name = tidb_ast::Name::new_static(agg_canonical(&written).expect("aggregate name"));
-        let window_name = window_name_as_written(&written);
+    /// Go `SumExpr` but `GROUP_CONCAT`. `COUNT(*)` is `COUNT(1)`, as in Go.
+    /// `OVER` makes it a window function.
+    pub(super) fn parse_aggregate(&mut self) -> PResult<Expr> {
+        let keyword = self.peek().keyword;
+        let written = self.bump().text;
+        let name = aggregate_name(keyword);
         self.expect_op("(")?;
-        if self.is_op("*") {
-            self.advance();
-            self.expect_op(")")?;
-            let arg = Expr::Int("1".into());
-            if self.is_kw(kw::OVER) {
+        let mut distinct = false;
+        let mut windowing = true;
+        let args = match keyword {
+            kw::APPROX_COUNT_DISTINCT | kw::APPROX_PERCENTILE => {
+                windowing = false;
+                self.parse_expr_list()?
+            }
+            kw::COUNT if self.is_op("*") => {
                 self.advance();
-                let over = self.parse_over_clause()?;
-                return Ok(Expr::Window {
-                    name: window_name,
-                    args: vec![arg],
-                    distinct: false,
-                    ignore_nulls: false,
-                    from_last: false,
-                    over,
-                });
+                vec![Expr::Int("1".into())]
             }
-            return Ok(Expr::Aggregate {
-                name,
-                written: Some(window_name),
-                distinct: false,
-                args: vec![arg],
-            });
-        }
-        // Go master's `builtinMaxCount '(' ["ALL"] Expression ')'`: no
-        // DISTINCT and one argument, so the error is AT that token.
-        let single_plain_argument = matches!(name.as_str(), "MAX_COUNT" | "MIN_COUNT");
-        if single_plain_argument && (self.is_kw(kw::DISTINCT) || self.is_kw(kw::DISTINCTROW)) {
-            return Err(self.err_here(""));
-        }
-        let distinct = if self.is_kw(kw::DISTINCT) || self.is_kw(kw::DISTINCTROW) {
-            self.advance();
-            true
-        } else {
-            if self.is_kw(kw::ALL) {
-                self.advance(); // ALL is the default
+            kw::COUNT if self.eat_distinct() => {
+                distinct = true;
+                windowing = false;
+                self.parse_expr_list()?
             }
-            false
+            kw::JSON_OBJECTAGG => {
+                let key = self.parse_all_expr()?;
+                self.expect_op(",")?;
+                vec![key, self.parse_all_expr()?]
+            }
+            kw::COUNT
+            | kw::BIT_AND
+            | kw::BIT_OR
+            | kw::BIT_XOR
+            | kw::MAX_COUNT
+            | kw::MIN_COUNT
+            | kw::JSON_ARRAYAGG => vec![self.parse_all_expr()?],
+            _ => {
+                distinct = self.eat_distinct();
+                vec![self.parse_all_expr()?]
+            }
         };
-        if distinct && self.is_kw(kw::ALL) {
-            if name == "COUNT" {
-                return Err(self.err_here("COUNT does not accept DISTINCT ALL"));
-            }
-            self.advance();
-        }
-        if distinct
-            && matches!(
-                name.as_str(),
-                "BIT_AND" | "BIT_OR" | "BIT_XOR" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG"
-            )
-        {
-            return Err(self.err_here("this aggregate does not accept DISTINCT"));
-        }
-        // Go's argument loop accepts a redundant `ALL` before EVERY argument,
-        // not just the first (`JSON_OBJECTAGG(c1, ALL c2)` parses).
-        let mut args = vec![self.parse_expr(prec::NONE)?];
-        // Go parseAggregateFuncCall saves the first comma for arity
-        // errors, but still parses the remaining expressions first.
-        let first_separator = (self.peek().offset, self.peek().end_offset);
-        if single_plain_argument && self.is_op(",") {
-            return Err(self.err_here(""));
-        }
-        while self.is_op(",") {
-            self.advance();
-            if self.is_kw(kw::ALL) {
-                self.advance();
-            }
-            args.push(self.parse_expr(prec::NONE)?);
-        }
         self.expect_op(")")?;
-        if args.len() > 1 {
-            let multi_arg_allowed = match name.as_str() {
-                "COUNT" => distinct,
-                "APPROX_COUNT_DISTINCT" | "APPROX_PERCENTILE" => true,
-                // Go's grammar spells JSON_OBJECTAGG with exactly two
-                // arguments, so two is the ONLY legal count -- one is a
-                // syntax error the same way three is.
-                "JSON_OBJECTAGG" => args.len() == 2,
-                _ => false,
-            };
-            if !multi_arg_allowed {
-                let mut error = self.err_here("this aggregate does not accept multiple arguments");
-                if name != "JSON_OBJECTAGG" {
-                    (error.near_offset, error.offset) = first_separator;
-                }
-                return Err(error);
-            }
-        }
-        if name == "JSON_OBJECTAGG" && args.len() != 2 {
-            return Err(self.err_here("JSON_OBJECTAGG takes exactly two arguments"));
-        }
-        if self.is_kw(kw::OVER) {
-            self.advance();
-            let over = self.parse_over_clause()?;
+        let written = window_name_as_written(&written);
+        if windowing && self.is_kw(kw::OVER) {
             return Ok(Expr::Window {
-                name: window_name,
+                name: written,
                 args,
                 distinct,
                 ignore_nulls: false,
                 from_last: false,
-                over,
+                over: self.parse_windowing_clause()?,
             });
         }
         Ok(Expr::Aggregate {
-            name,
-            written: Some(window_name),
+            name: tidb_ast::Name::new_static(name),
+            written: Some(written),
             distinct,
             args,
         })
     }
 
-    /// Parses `NAME(args...) OVER (window_spec)` for every window function
-    /// that ISN'T an aggregate name (so not sharing `parse_aggregate`'s own
-    /// `OVER`-detection path): the zero-argument ranking functions
-    /// `ROW_NUMBER`/`RANK`/`DENSE_RANK`; `FIRST_VALUE`/`LAST_VALUE` (one
-    /// argument) and `NTH_VALUE` (two: value, then a 1-based position);
-    /// and `LAG`/`LEAD` (one to three: value, an optional offset, an
-    /// optional out-of-range default) — see [`tidb_ast::Expr::Window`]'s
-    /// own doc for the exact arity of each. Optional `FROM FIRST|LAST` and
-    /// `IGNORE|RESPECT NULLS` modifiers are preserved in the AST.
-    pub(crate) fn parse_window_func(&mut self) -> PResult<Expr> {
-        let written = self.bump().text.clone();
-        let name = window_func_canonical(&written)
-            .expect("window function name")
-            .to_string();
+    /// `DistinctKwd`, if it is next.
+    fn eat_distinct(&mut self) -> bool {
+        let distinct = self.is_kw(kw::DISTINCT) || self.is_kw(kw::DISTINCTROW);
+        if distinct {
+            self.advance();
+        }
+        distinct
+    }
+
+    /// `["ALL"] Expression`.
+    fn parse_all_expr(&mut self) -> PResult<Expr> {
+        if self.is_kw(kw::ALL) {
+            self.advance();
+        }
+        self.parse_expr(prec::NONE)
+    }
+
+    /// Go `WindowFuncCall`: the functions that are nothing but window
+    /// functions.
+    pub(super) fn parse_window_func(&mut self) -> PResult<Expr> {
+        let keyword = self.peek().keyword;
+        let name = tidb_ast::Name::new(&*self.bump().text);
         self.expect_op("(")?;
-        let args = match name.as_str() {
-            "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "PERCENT_RANK" | "CUME_DIST" => Vec::new(),
-            "FIRST_VALUE" | "LAST_VALUE" | "NTILE" => vec![self.parse_expr(prec::NONE)?],
-            "NTH_VALUE" => {
+        let args = match keyword {
+            kw::NTILE => vec![self.parse_expr(prec::UNARY)?],
+            kw::FIRST_VALUE | kw::LAST_VALUE => vec![self.parse_expr(prec::NONE)?],
+            kw::NTH_VALUE => {
                 let value = self.parse_expr(prec::NONE)?;
                 self.expect_op(",")?;
-                let pos = self.parse_expr(prec::NONE)?;
-                vec![value, pos]
+                vec![value, self.parse_expr(prec::UNARY)?]
             }
-            // LAG/LEAD.
-            _ => {
+            kw::LEAD | kw::LAG => {
                 let mut args = vec![self.parse_expr(prec::NONE)?];
                 if self.is_op(",") {
                     self.advance();
-                    // go's yacc grammar for the offset slot refuses a unary
-                    // minus AT the sign token (oracle g-window2:
-                    // `LAG(v, -1) OVER ...` errors 1064 near "-1) OVER ...",
-                    // before any argument validation could raise 1210).
-                    if name == "LAG" || name == "LEAD" {
-                        if self.is_op("-") {
-                            return Err(self.err_here(""));
-                        }
-                    }
-                    args.push(self.parse_expr(prec::NONE)?);
+                    args.push(self.parse_num_literal_or_marker()?);
                     if self.is_op(",") {
                         self.advance();
                         args.push(self.parse_expr(prec::NONE)?);
@@ -194,63 +126,61 @@ impl<'sql> Parser<'sql> {
                 }
                 args
             }
+            _ => Vec::new(),
         };
         self.expect_op(")")?;
-        let from_last = if self.is_kw(kw::FROM) && self.is_kw_at(1, kw::LAST) {
+        let mut from_last = false;
+        if keyword == kw::NTH_VALUE && self.is_kw(kw::FROM) {
             self.advance();
-            self.advance();
-            true
-        } else {
-            if self.is_kw(kw::FROM) && self.is_kw_at(1, kw::FIRST) {
-                self.advance();
-                self.advance();
-            } else if self.is_kw(kw::FROM) {
-                // go's nth_value production consumes `FROM` expecting
-                // FIRST|LAST: a stray FROM (the query's own clause, when the
-                // OVER was forgotten) errors AT the token after it (oracle
-                // g-window2: `NTH_VALUE(s, 2) FROM w2` errors 1064 near
-                // "w2").
-                if name == "NTH_VALUE" {
-                    self.advance();
-                    return Err(self.err_here(""));
-                }
+            from_last = self.is_kw(kw::LAST);
+            if !from_last && !self.is_kw(kw::FIRST) {
+                return Err(self.err_here("expected FIRST or LAST"));
             }
-            false
-        };
-        let ignore_nulls = if self.is_kw(kw::IGNORE) && self.is_kw_at(1, kw::NULLS) {
             self.advance();
+        }
+        let ignore_nulls = self.is_kw(kw::IGNORE);
+        let null_treatment = matches!(
+            keyword,
+            kw::LEAD | kw::LAG | kw::FIRST_VALUE | kw::LAST_VALUE | kw::NTH_VALUE
+        );
+        if null_treatment && (ignore_nulls || self.is_kw(kw::RESPECT)) {
             self.advance();
-            true
-        } else {
-            if self.is_kw(kw::RESPECT) && self.is_kw_at(1, kw::NULLS) {
-                self.advance();
-                self.advance();
-            }
-            false
-        };
-        self.expect_kw(kw::OVER)?;
-        let over = self.parse_over_clause()?;
+            self.expect_kw(kw::NULLS)?;
+        }
         Ok(Expr::Window {
-            name: window_name_as_written(&written),
+            name,
             args,
             distinct: false,
             ignore_nulls,
             from_last,
-            over,
+            over: self.parse_windowing_clause()?,
         })
     }
 
-    /// Parses the `OVER` clause itself (the `OVER` keyword is already
-    /// consumed by the caller): a bare window name (`OVER w`, no
-    /// parentheses at all) or a parenthesized definition (`OVER (...)`,
-    /// covering a fully inline spec, a bare name reference, and a name
-    /// plus its own extension alike) — see [`WindowOver`]'s own doc for
-    /// why the two restore differently even when equivalent.
-    fn parse_over_clause(&mut self) -> PResult<WindowOver> {
+    /// `NumLiteral` or `paramMarker`.
+    fn parse_num_literal_or_marker(&mut self) -> PResult<Expr> {
+        let token = self.peek();
+        if matches!(token.kind, TokenKind::IntLit | TokenKind::FloatLit | TokenKind::DecLit)
+            || (token.kind == TokenKind::Op && token.text == "?")
+        {
+            return self.parse_prefix(prec::UNARY);
+        }
+        Err(self.err_here("expected a number"))
+    }
+
+    /// `WindowingClause`: `"OVER" WindowNameOrSpec`. The two forms restore
+    /// differently, see [`WindowOver`].
+    fn parse_windowing_clause(&mut self) -> PResult<WindowOver> {
+        self.expect_kw(kw::OVER)?;
         if self.is_op("(") {
             Ok(WindowOver::Def(Box::new(self.parse_window_def_body()?)))
         } else {
-            Ok(WindowOver::Name(self.parse_ident_name()?))
+            let name = self.parse_identifier_name()?;
+            // An empty name names no window: `()`.
+            if name.is_empty() {
+                return Ok(WindowOver::Def(Box::default()));
+            }
+            Ok(WindowOver::Name(name))
         }
     }
 
@@ -278,8 +208,8 @@ impl<'sql> Parser<'sql> {
     /// (see [`WindowFrame`]'s own doc), not here.
     pub(crate) fn parse_window_def_body(&mut self) -> PResult<WindowDef> {
         self.expect_op("(")?;
-        let base = if self.peek().kind == TokenKind::Ident {
-            Some(self.parse_name()?)
+        let base = if crate::is_identifier(self.peek()) {
+            Some(self.parse_identifier()?).filter(|name| !name.is_empty())
         } else {
             None
         };
@@ -287,7 +217,7 @@ impl<'sql> Parser<'sql> {
         if self.is_kw(kw::PARTITION) {
             self.advance();
             self.expect_kw(kw::BY)?;
-            partition_by = self.parse_expr_list()?;
+            partition_by = self.parse_order_list()?;
         }
         let mut order_by = Vec::new();
         if self.is_kw(kw::ORDER) {
@@ -327,12 +257,12 @@ impl<'sql> Parser<'sql> {
     fn parse_window_frame(&mut self, kind: FrameKind) -> PResult<WindowFrame> {
         if self.is_kw(kw::BETWEEN) {
             self.advance();
-            let start = self.parse_frame_bound()?;
+            let start = self.parse_frame_bound(true)?;
             self.expect_kw(kw::AND)?;
-            let end = self.parse_frame_bound()?;
+            let end = self.parse_frame_bound(true)?;
             Ok(WindowFrame { kind, start, end })
         } else {
-            let start = self.parse_frame_bound()?;
+            let start = self.parse_frame_bound(false)?;
             Ok(WindowFrame {
                 kind,
                 start,
@@ -341,48 +271,33 @@ impl<'sql> Parser<'sql> {
         }
     }
 
-    /// Parses one frame boundary: `UNBOUNDED PRECEDING`/`UNBOUNDED
-    /// FOLLOWING`, `CURRENT ROW`, or `expr PRECEDING`/`expr FOLLOWING`.
-    /// The offset expression is parsed at `PREDICATE + 1` — ABOVE
-    /// `AND`/`OR`'s own precedence — the same technique
-    /// `parse_predicate`'s own `BETWEEN low AND high` already uses so the
-    /// bound's own `AND` separator is never swallowed as part of a
-    /// (nonsensical) boolean expression.
-    fn parse_frame_bound(&mut self) -> PResult<FrameBound> {
-        if self.is_kw(kw::UNBOUNDED) {
-            self.advance();
-            if self.is_kw(kw::PRECEDING) {
-                self.advance();
-                return Ok(FrameBound::UnboundedPreceding);
-            }
-            self.expect_kw(kw::FOLLOWING)?;
-            return Ok(FrameBound::UnboundedFollowing);
-        }
+    /// `WindowFrameBound`, or `WindowFrameStart`, which has no `FOLLOWING`.
+    fn parse_frame_bound(&mut self, following: bool) -> PResult<FrameBound> {
         if self.is_kw(kw::CURRENT) {
             self.advance();
             self.expect_kw(kw::ROW)?;
             return Ok(FrameBound::CurrentRow);
         }
-        // Go `parseFrameBound`: `INTERVAL expr unit`, or else only a number
-        // literal or a `?` marker, as the yacc grammar's `NumLiteral` /
-        // `paramMarker`; any other token is a syntax error at that token.
-        let n = if self.is_kw(kw::INTERVAL) {
-            self.parse_expr(prec::PREDICATE + 1)?
-        } else {
-            let token = self.peek();
-            let literal = matches!(token.kind, TokenKind::IntLit | TokenKind::FloatLit | TokenKind::DecLit)
-                || (token.kind == TokenKind::Op && token.text == "?");
-            if !literal {
-                return Err(self.err_here("expected a frame bound"));
-            }
-            self.parse_prefix(prec::PREDICATE + 1)?
-        };
-        if self.is_kw(kw::PRECEDING) {
+        let offset = if self.is_kw(kw::UNBOUNDED) {
             self.advance();
-            return Ok(FrameBound::Preceding(Box::new(n)));
+            None
+        } else if self.is_kw(kw::INTERVAL) {
+            Some(Box::new(self.parse_interval_value()?))
+        } else {
+            Some(Box::new(self.parse_num_literal_or_marker()?))
+        };
+        let follows = following && self.is_kw(kw::FOLLOWING);
+        if follows {
+            self.advance();
+        } else {
+            self.expect_kw(kw::PRECEDING)?;
         }
-        self.expect_kw(kw::FOLLOWING)?;
-        Ok(FrameBound::Following(Box::new(n)))
+        Ok(match (offset, follows) {
+            (None, false) => FrameBound::UnboundedPreceding,
+            (None, true) => FrameBound::UnboundedFollowing,
+            (Some(offset), false) => FrameBound::Preceding(offset),
+            (Some(offset), true) => FrameBound::Following(offset),
+        })
     }
 
     /// Parses `GROUP_CONCAT([DISTINCT] expr [, expr ...] [SEPARATOR 'str'])`,
@@ -401,17 +316,11 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_group_concat(&mut self) -> PResult<Expr> {
         let written = self.bump().text.clone(); // GROUP_CONCAT
         self.expect_op("(")?;
-        let distinct = if self.is_kw(kw::DISTINCT) || self.is_kw(kw::DISTINCTROW) {
+        let distinct = self.eat_distinct();
+        if self.is_kw(kw::ALL) {
             self.advance();
-            true
-        } else {
-            false
-        };
-        let mut args = vec![self.parse_expr(prec::NONE)?];
-        while self.is_op(",") {
-            self.advance();
-            args.push(self.parse_expr(prec::NONE)?);
         }
+        let mut args = self.parse_expr_list()?;
         // `ORDER BY` controls the row order within the concatenated
         // result — reuses the SAME item grammar (including positional
         // references) the outer `SELECT`'s own `ORDER BY` does, via the
@@ -437,13 +346,10 @@ impl<'sql> Parser<'sql> {
         };
         self.expect_op(")")?;
         if self.is_kw(kw::OVER) {
-            self.advance();
-            let over = self.parse_over_clause()?;
-            // `order_by`/`separator` were consumed above to stay on-grammar
-            // (Go's own hand-written parser parses them into the aggregate
-            // node before converting it), but neither survives the
-            // aggregate-to-window conversion — see this function's own doc.
-            let _ = (order_by, separator);
+            let over = self.parse_windowing_clause()?;
+            // Go keeps the separator, the last argument of the aggregate, and
+            // drops the order.
+            args.push(Expr::String(separator.to_string().into()));
             return Ok(Expr::Window {
                 name: "GROUP_CONCAT".into(),
                 args,
@@ -467,9 +373,6 @@ impl<'sql> Parser<'sql> {
     }
 }
 
-/// Returns the canonical restore name for a (supported) window function, or
-/// `None`. Scope: only the zero-argument ranking functions — a frame-based
-/// window function (`SUM(x) OVER (...)`, `LEAD`/`LAG`/...) is not modelled.
 /// Go `parseWindowFuncExpr`'s `Name`: the function name AS WRITTEN, except
 /// that the `STD`/`STDDEV`/`VARIANCE` synonyms become `STDDEV_POP`/`VAR_POP`.
 /// The spelling is observable: `NewWindowFuncDesc` matches its NOT NULL
@@ -482,53 +385,11 @@ fn window_name_as_written(written: &str) -> tidb_ast::Name {
     }
 }
 
-pub(super) fn window_func_canonical(name: &str) -> Option<&'static str> {
-    match crate::ascii_upper(&name).as_bytes() {
-        b"ROW_NUMBER" => Some("ROW_NUMBER"),
-        b"RANK" => Some("RANK"),
-        b"DENSE_RANK" => Some("DENSE_RANK"),
-        b"LAG" => Some("LAG"),
-        b"LEAD" => Some("LEAD"),
-        b"FIRST_VALUE" => Some("FIRST_VALUE"),
-        b"LAST_VALUE" => Some("LAST_VALUE"),
-        b"NTH_VALUE" => Some("NTH_VALUE"),
-        b"NTILE" => Some("NTILE"),
-        b"PERCENT_RANK" => Some("PERCENT_RANK"),
-        b"CUME_DIST" => Some("CUME_DIST"),
-        _ => None,
-    }
-}
-
-/// Returns the canonical restore name for an aggregate function, or `None` if
-/// the name is not a (supported) aggregate. The `STD*`/`VAR*` synonyms fold to
-/// their canonical population forms, matching the Go AST.
-pub(super) fn agg_canonical(name: &str) -> Option<&'static str> {
-    match crate::ascii_upper(&name).as_bytes() {
-        b"COUNT" => Some("COUNT"),
-        b"SUM" => Some("SUM"),
-        // Go `builtinFnSumInt` (`builtin_func.go`'s `isAggregateFunc`).
-        b"SUM_INT" => Some("SUM_INT"),
-        b"AVG" => Some("AVG"),
-        b"MAX" => Some("MAX"),
-        b"MIN" => Some("MIN"),
-        // Go master `builtinMaxCount` / `builtinMinCount`: one argument, an
-        // optional ALL, no DISTINCT.
-        b"MAX_COUNT" => Some("MAX_COUNT"),
-        b"MIN_COUNT" => Some("MIN_COUNT"),
-        b"STD" | b"STDDEV" | b"STDDEV_POP" => Some("STDDEV_POP"),
-        b"STDDEV_SAMP" => Some("STDDEV_SAMP"),
-        b"VARIANCE" | b"VAR_POP" => Some("VAR_POP"),
-        b"VAR_SAMP" => Some("VAR_SAMP"),
-        b"BIT_AND" => Some("BIT_AND"),
-        b"BIT_OR" => Some("BIT_OR"),
-        b"BIT_XOR" => Some("BIT_XOR"),
-        // Go's approximate aggregates share argument modifiers and OVER parsing.
-        b"APPROX_COUNT_DISTINCT" => Some("APPROX_COUNT_DISTINCT"),
-        // JSON aggregates reject DISTINCT and fix their arity (1 and 2).
-        // APPROX_PERCENTILE permits multiple arguments like APPROX_COUNT_DISTINCT.
-        b"JSON_ARRAYAGG" => Some("JSON_ARRAYAGG"),
-        b"JSON_OBJECTAGG" => Some("JSON_OBJECTAGG"),
-        b"APPROX_PERCENTILE" => Some("APPROX_PERCENTILE"),
-        _ => None,
+/// The name Go's `AggregateFuncExpr` gives the aggregate function `keyword`.
+fn aggregate_name(keyword: tidb_lexer::KeywordId) -> &'static str {
+    match keyword {
+        kw::STD | kw::STDDEV | kw::STDDEV_POP => "STDDEV_POP",
+        kw::VARIANCE | kw::VAR_POP => "VAR_POP",
+        _ => keyword.upper(),
     }
 }

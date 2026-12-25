@@ -169,6 +169,10 @@ pub(super) fn build_multi_schema_job(
             tidb_vardef::tidb_vars::TIDB_ANALYZE_VERSION.to_owned(),
             vars.analyze_version.clone().into(),
         ),
+        (
+            tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY.to_owned(),
+            vars.dist_sql_scan_concurrency.to_string().into(),
+        ),
     ])));
     Ok(tidb_ddl_jobsubmit::JobSpec {
         job,

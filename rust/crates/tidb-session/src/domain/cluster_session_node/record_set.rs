@@ -180,6 +180,7 @@ impl<'s> ClusterServerSession<'s> {
                                 write.render(commit_details.as_ref())
                             })
                             .map(|(columns, rows)| StmtOutput::Rows { columns, rows });
+                        self.session.drain_eval_warnings(write.statement_context());
                         self.session
                             .finish_statement_execution(rendered)
                             .map_err(|error| self.record_statement_failure(sql_query_error(error)))?
@@ -328,6 +329,11 @@ impl ResultSetSource for ClusterRecordSet<'_> {
         }
         // Go `plannercore.IsAutoCommitTxn`.
         if !(session.is_autocommit() && !session.in_transaction()) {
+            return TryDetach::NotDetached;
+        }
+        // A detached record set leaves the statement that redacts its
+        // diagnostics.
+        if session.stmt_ctx_shared.redact_diagnostics() {
             return TryDetach::NotDetached;
         }
         let Some(detached) = self.state.try_detach() else {

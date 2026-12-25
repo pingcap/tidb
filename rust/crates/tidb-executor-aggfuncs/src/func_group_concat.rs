@@ -483,17 +483,17 @@ pub struct TopNRows {
     collators: Vec<Collation>,
 }
 
-/// Go `compareByItem`: two ORDER BY values as a plain ORDER BY compares them,
-/// ENUM and SET by their number and not by their name.
+/// Two ORDER BY values as a plain ORDER BY compares them: ENUM and SET by
+/// their number, any other as Go `Datum.Compare` (a NULL above a JSON value).
 fn compare_by_item(
     left: &Datum,
     right: &Datum,
     collation: Collation,
-) -> Result<Ordering, tidb_exprctx::EvalError> {
+) -> Result<Ordering, tidb_datatype::DatumValueError> {
     match (left, right) {
         (Datum::Enum(left, _), Datum::Enum(right, _)) => Ok(left.value().cmp(&right.value())),
         (Datum::Set(left, _), Datum::Set(right, _)) => Ok(left.value().cmp(&right.value())),
-        _ => tidb_expr::compare_datums_with_collation(left, right, collation),
+        _ => left.compare(right, collation),
     }
 }
 

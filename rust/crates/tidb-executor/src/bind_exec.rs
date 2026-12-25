@@ -43,6 +43,32 @@ pub(crate) fn parse_one_stmt(sql: &str, plan_digest: &str) -> Result<Stmt, Drive
     })
 }
 
+/// Go `bindableStmtType`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BindableStmtType {
+    Select,
+    SetOpr,
+    Delete,
+    Update,
+    Insert,
+}
+
+fn bindable_stmt_type(stmt: &Stmt) -> Option<BindableStmtType> {
+    match stmt {
+        Stmt::Query(query) => Some(match query.as_ref() {
+            tidb_ast::QueryStmt::Select(_) => BindableStmtType::Select,
+            tidb_ast::QueryStmt::SetOpr(_) => BindableStmtType::SetOpr,
+        }),
+        Stmt::Dml(dml) => match dml.as_ref() {
+            tidb_ast::DmlStmt::Delete(_) => Some(BindableStmtType::Delete),
+            tidb_ast::DmlStmt::Update(_) => Some(BindableStmtType::Update),
+            tidb_ast::DmlStmt::Insert(_) => Some(BindableStmtType::Insert),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Go's `\(len:\d+\)$` over a summary sample the length limit cut.
 pub(crate) fn truncated_sample_text(query: &str) -> bool {
     let Some(open) = query.rfind("(len:") else {
@@ -64,7 +90,7 @@ pub trait SqlBindExec:
             &dyn tidb_bindinfo::binding_operator::BindingOperatorSession,
         ) -> Result<u64, DriverError>,
     ) -> Result<u64, DriverError>;
-    /// Go `bindinfo.CheckBindingStmt` over the hinted statement.
+    /// Go `checkBindingValidation` over the hinted statement.
     fn validate_binding_statement(&mut self, hinted: &Stmt) -> Result<(), DriverError>;
     /// The statement clock as a binding's `create_time` / `update_time`.
     fn binding_timestamp(&self) -> String;
@@ -74,8 +100,9 @@ pub trait SqlBindExec:
         sql: &str,
         ctx: &crate::StmtContext,
     ) -> Result<Vec<Vec<Datum>>, DriverError>;
-    /// Go's warning-to-error escalation for hints the binding parse dropped.
-    fn escalate_vanished_binding_hints(&self, bind_sql: &str) -> Result<(), DriverError>;
+    /// Go `checkHintedSQL`: a hinted statement whose hints all are invalid
+    /// fails with the first warning about them.
+    fn check_hinted_sql(&self, sql: &str) -> Result<(), DriverError>;
     /// Go `character_set_connection` as the binding records it.
     fn binding_charset(&self) -> String;
     /// Go `collation_connection` as the binding records it.
@@ -93,9 +120,16 @@ pub trait SqlBindExec:
     ) -> Result<StmtOutput, DriverError> {
         let digest = match &set.target {
             tidb_ast::SetBindingTarget::Statement(target) => {
+                self.check_binding_tables_exist(target.origin.as_ref())?;
+                if let Some(hinted) = &target.hinted {
+                    self.check_binding_tables_exist(hinted)?;
+                }
                 let current_db = self.session_vars().current_db.clone();
                 let (_, digest) = binding::normalize_stmt_for_binding(target.origin.as_ref(), &current_db);
                 digest
+            }
+            tidb_ast::SetBindingTarget::SqlDigest(digest) if digest.is_empty() => {
+                return Err(plain_error("sql digest is empty"));
             }
             tidb_ast::SetBindingTarget::SqlDigest(digest) => digest.clone(),
         };
@@ -114,6 +148,57 @@ pub trait SqlBindExec:
             ));
         }
         Ok(StmtOutput::Affected(0))
+    }
+
+    /// Go `preprocessor.handleTableName` over the statements of SET BINDING,
+    /// the one binding statement whose tables the preprocessor resolves.
+    fn check_binding_tables_exist(&mut self, stmt: &Stmt) -> Result<(), DriverError> {
+        let current_db = self.session_vars().current_db.clone();
+        let mut stmt = stmt.clone();
+        tidb_planner::preprocess::pin_current_database(&mut stmt, &current_db)?;
+        let names = tidb_planner::preprocess::resolve_ctx_table_names(&stmt);
+        self.with_catalog_mut(|catalog| {
+            for path in &names {
+                let [schema, table] = path.as_slice() else {
+                    continue;
+                };
+                if catalog.table_in(schema, table).is_none() {
+                    return Err(DriverError::from(
+                        tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                            .gen_with_stack_by_args(&[schema.to_string().into(), table.to_string().into()]),
+                    ));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Go `preprocessor.checkBindGrammar`: two statements of one bindable
+    /// kind, no temporary table, and identical once their hints are erased.
+    /// Answers the normalized origin and its digest.
+    fn check_bind_grammar(&mut self, origin: &Stmt, hinted: &Stmt) -> Result<(String, String), DriverError> {
+        let (Some(origin_type), Some(hinted_type)) = (bindable_stmt_type(origin), bindable_stmt_type(hinted)) else {
+            return Err(plain_error("create binding doesn't support this type of query"));
+        };
+        if origin_type != hinted_type {
+            return Err(plain_error("hinted sql and original sql have different query types"));
+        }
+        let selects = |stmt: &Stmt| match stmt {
+            Stmt::Dml(dml) => match dml.as_ref() {
+                tidb_ast::DmlStmt::Insert(insert) => insert.source.is_some(),
+                _ => true,
+            },
+            _ => true,
+        };
+        if !selects(origin) || !selects(hinted) {
+            return Err(plain_error("create binding only supports INSERT / REPLACE INTO SELECT"));
+        }
+        let current_db = self.session_vars().current_db.clone();
+        self.refuse_binding_on_temporary_table(origin)?;
+        let normalized = binding::normalize_stmt_for_binding(origin, &current_db);
+        let (hinted_normalized, _) = binding::normalize_stmt_for_binding(hinted, &current_db);
+        binding::check_origin_matches_hinted(&normalized.0, &hinted_normalized)?;
+        Ok(normalized)
     }
 
     /// Go `SQLBindExec`'s create half, for `CREATE [SESSION] BINDING FOR
@@ -149,12 +234,10 @@ pub trait SqlBindExec:
         } else {
             binding::get_default_db(origin, &current_db)
         };
-        self.refuse_binding_on_temporary_table(origin)?;
-        let (original_sql, sql_digest) = binding::normalize_stmt_for_binding(origin, &current_db);
-        let (hinted_normalized, _) = binding::normalize_stmt_for_binding(hinted, &current_db);
-        // Go's preprocessor check: erasing the hints must leave two identical
-        // statements.
-        binding::check_origin_matches_hinted(&original_sql, &hinted_normalized)?;
+        let (original_sql, sql_digest) = self.check_bind_grammar(origin, hinted)?;
+        // The hints as they were written: restoring the statement drops the
+        // invalid ones.
+        self.check_hinted_sql(&String::from_utf8_lossy(hinted.text()))?;
         // Go `checkBindingValidation` runs `EXPLAIN FORMAT='hint'` over the
         // hinted SQL, so a binding naming a table or index that does not
         // exist fails at CREATE time with that statement's own error (1146 /
@@ -168,7 +251,8 @@ pub trait SqlBindExec:
         }
 
         let bind_sql = binding::restore_with_default_db(hinted, &current_db);
-        self.escalate_vanished_binding_hints(&bind_sql)?;
+        // Go `prepareHints` parses the stored text once more.
+        self.check_hinted_sql(&bind_sql)?;
         // Go's `Preprocess` ran `handleTableName` over the nested statements
         // before this plan was built, so the names a binding is matched by
         // (`Binding.TableNames`) carry the database current at CREATE -- the
@@ -212,7 +296,7 @@ pub trait SqlBindExec:
         scope: BindingScope,
         plan_digests: &[tidb_ast::BindingValue],
     ) -> Result<StmtOutput, DriverError> {
-        let digests = self.collect_plan_digests(plan_digests)?;
+        let digests = self.collect_str_or_user_var_list(plan_digests)?;
         if digests.is_empty() {
             return Err(plain_error("plan digest is empty"));
         }
@@ -255,7 +339,7 @@ pub trait SqlBindExec:
 
     /// Go `collectStrOrUserVarList`: each value is a literal or a user
     /// variable, split on commas with blanks dropped.
-    fn collect_plan_digests(
+    fn collect_str_or_user_var_list(
         &self,
         values: &[tidb_ast::BindingValue],
     ) -> Result<Vec<String>, DriverError> {
@@ -470,34 +554,22 @@ pub trait SqlBindExec:
     ) -> Result<StmtOutput, DriverError> {
         let digests: Vec<String> = match &drop.target {
             DropBindingTarget::Statement(target) => {
-                // Go `preprocessor` reaches `checkBindGrammar` for a
-                // `DropBindingStmt` only when it carries a hinted statement
-                // too (`preprocess.go:355`), so `DROP BINDING FOR <sql>`
-                // alone is NOT refused over a temporary table -- which is the
-                // point of the "drop table -> drop binding" comment inside
-                // the check.
-                if target.hinted.is_some() {
-                    self.refuse_binding_on_temporary_table(target.origin.as_ref())?;
+                // Go `preprocessor` checks the pair, so a DROP of the origin
+                // alone may name a dropped or a temporary table.
+                if let Some(hinted) = &target.hinted {
+                    vec![self.check_bind_grammar(&target.origin, hinted)?.1]
+                } else {
+                    let current_db = self.session_vars().current_db.clone();
+                    vec![binding::normalize_stmt_for_binding(&target.origin, &current_db).1]
                 }
-                let current_db = self.session_vars().current_db.clone();
-                let (_, digest) = binding::normalize_stmt_for_binding(target.origin.as_ref(), &current_db);
-                vec![digest]
             }
-            DropBindingTarget::SqlDigests(values) => values
-                .iter()
-                .map(|value| match value {
-                    tidb_ast::BindingValue::String(text) => Ok(text.clone()),
-                    // A `@var` digest is read at execution time from the
-                    // session's user variables; refusing is better than
-                    // silently dropping nothing.
-                    tidb_ast::BindingValue::UserVar(name) => self
-                        .user_vars()
-                        .get_user_var_val(&tidb_hack::go_to_lower(name))
-                        .as_ref()
-                        .and_then(tidb_datatype::datum_text::sysvar_datum_text)
-                        .ok_or_else(|| DriverError::unsupported("sql digest is null")),
-                })
-                .collect::<Result<Vec<_>, _>>()?,
+            DropBindingTarget::SqlDigests(values) => {
+                let digests = self.collect_str_or_user_var_list(values)?;
+                if digests.is_empty() {
+                    return Err(plain_error("sql digest is empty"));
+                }
+                digests
+            }
         };
         if drop.scope == BindingScope::Global {
             // Go `bindingOperator.DropBinding`: a drop is an UPDATE to

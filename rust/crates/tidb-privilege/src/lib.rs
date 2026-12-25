@@ -85,7 +85,7 @@ mod password_history;
 mod password_lock;
 mod privs;
 mod registry_ops;
-pub use registry_ops::global_priv_require_str;
+pub use registry_ops::{global_priv_require_str, host_matches};
 mod tls_policy;
 pub mod connection_verification;
 pub mod verification;

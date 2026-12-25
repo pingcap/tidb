@@ -27,7 +27,7 @@ use tidb_model::serde_helpers::go_json_field_matches;
 use tidb_model::StorageClassTransitRule;
 
 use tidb_model::partition::PartitionDefinition;
-use tidb_table::partition_routing::{PartitionKind, PartitionExpr};
+use tidb_table::partition_routing::PartitionKind;
 use tidb_terror::MysqlError;
 
 use tidb_table::partition_routing::StorageClass;
@@ -510,43 +510,28 @@ pub fn build_storage_class_for_table(defs: &[StorageClassDef]) -> StorageClass {
 
 /// Go `rebuildStorageClassForPartitions` over every definition in
 /// `definitions`. An attribute that names no storage class leaves them unset.
+/// `expr` is Go `PartitionInfo.Expr` of the key `kind` was built from.
 pub fn rebuild_storage_class_for_partitions(
     engine_attribute: &str,
-    spec: &PartitionExpr,
+    kind: &PartitionKind,
     expr: &str,
     definitions: &mut [PartitionDefinition],
     ctx: &tidb_metabuild::Context,
 ) -> Result<(), MysqlError> {
-    if let Some(classes) = partition_storage_classes(engine_attribute, spec, expr, definitions, ctx)? {
-        for (definition, (tier, transitions)) in definitions.iter_mut().zip(classes) {
-            definition.storage_class_tier = tier;
-            definition.storage_class_transitions = transitions.into();
-        }
+    let Some(settings) = get_storage_class_settings_from_table_info(engine_attribute)? else {
+        return Ok(());
+    };
+    let classes = build_storage_class_for_partitions(
+        &settings,
+        StorageClassPartitionKey { kind, expr },
+        &definitions.iter().collect::<Vec<_>>(),
+        ctx,
+    )?;
+    for (definition, (tier, transitions)) in definitions.iter_mut().zip(classes) {
+        definition.storage_class_tier = tier;
+        definition.storage_class_transitions = transitions.into();
     }
     Ok(())
-}
-
-/// The classes [`rebuild_storage_class_for_partitions`] assigns, one per
-/// definition, or `None` when the attribute names no storage class. `expr`
-/// is Go `PartitionInfo.Expr` of the key `spec` was built from.
-pub fn partition_storage_classes(
-    engine_attribute: &str,
-    spec: &PartitionExpr,
-    expr: &str,
-    definitions: &[PartitionDefinition],
-    ctx: &tidb_metabuild::Context,
-) -> Result<Option<Vec<StorageClass>>, MysqlError> {
-    let Some(settings) = get_storage_class_settings_from_table_info(engine_attribute)? else {
-        return Ok(None);
-    };
-    let definitions = definitions.iter().collect::<Vec<_>>();
-    build_storage_class_for_partitions(
-        &settings,
-        StorageClassPartitionKey { kind: &spec.kind, expr },
-        &definitions,
-        ctx,
-    )
-    .map(Some)
 }
 
 /// The partition method as `checkStorageClassPartitionScope` reads it from

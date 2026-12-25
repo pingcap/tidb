@@ -21,9 +21,7 @@ use tidb_lexer::kw;
 use crate::{PResult, Parser};
 
 impl<'sql> Parser<'sql> {
-    /// Parses only the `INCREMENTAL` branch of Go's common ANALYZE TABLE
-    /// production. Ordinary ANALYZE and all other incremental payloads retain
-    /// their existing, separate ownership boundaries.
+    /// Parses Go's `ANALYZE INCREMENTAL TABLE`, which only takes indexes.
     pub(crate) fn parse_analyze_incremental(&mut self) -> PResult<AnalyzeIncrementalStmt> {
         self.expect_kw(kw::ANALYZE)?;
         let no_write_to_binlog = if self.is_kw(kw::NO_WRITE_TO_BINLOG) || self.is_kw(kw::LOCAL) {
@@ -34,7 +32,7 @@ impl<'sql> Parser<'sql> {
         };
         self.expect_kw(kw::INCREMENTAL)?;
         self.expect_kw(kw::TABLE)?;
-        let ordinary = self.parse_analyze_table_body(no_write_to_binlog)?;
+        let ordinary = self.parse_analyze_table_body(no_write_to_binlog, true)?;
         Ok(AnalyzeIncrementalStmt {
             no_write_to_binlog: ordinary.no_write_to_binlog,
             tables: ordinary.tables,

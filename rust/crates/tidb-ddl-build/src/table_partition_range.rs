@@ -37,108 +37,68 @@
 
 use std::cmp::Ordering;
 
-use tidb_ast::{Expr, PartitionDefinition, PartitionDefinitionClause, PartitionValue};
+use tidb_ast::{PartitionDefinition, PartitionDefinitionClause, PartitionValue};
 use tidb_datatype::FieldType;
 
 use tidb_table::partition_routing::{RangeBound, RangeColumnBound};
 use tidb_terror::MysqlError;
 
-use tidb_table::partition_fold::is_part_expr_unsigned;
-use tidb_hack::GoCaseCompare;
 
 /// The DDL-owned metadata that becomes one routed `RANGE COLUMNS` spec.
 pub type RangeColumnsMetadata = (Vec<String>, Vec<FieldType>, Vec<Vec<RangeColumnBound>>);
 
-/// The exclusive upper bounds of a RANGE table's partitions, in definition
-/// order, and whether they compare as unsigned.
+/// Go `buildRangePartitionDefinitions` for a scalar RANGE table: each
+/// definition's exclusive upper bound, compared as unsigned when `unsigned`.
+/// A bound that evaluates to NULL is carried as the 1659 that
+/// [`check_range_partition_value`] raises when it reaches it.
 ///
-/// `names`/`types` are the table's own columns and `dependencies` the offsets
-/// the partition expression reads, which decide the comparison's signedness
-/// (Go `isPartExprUnsigned`).
+/// `definition_tail` runs after each definition's value: Go checks one
+/// definition's comment, name and functions before it reads the next one's
+/// value.
 ///
 /// # Errors
 ///
-/// The captured `CREATE` rejections for a RANGE table: 1480 (a `VALUES IN`
-/// clause under RANGE), 1481 (`MAXVALUE` before the last partition), 1492 (no
-/// definitions at all), 1493 (bounds that do not strictly increase), 1563 (a
-/// negative bound under an unsigned expression), 1659 (a `NULL` bound) and
-/// 1697 (a bound that is not an integer).
+/// 1563 (a negative bound under an unsigned
+/// expression), 1697 (a bound that is not an integer), and whatever
+/// `definition_tail` raises.
 pub fn build_range_bounds(
-    built: &tidb_expr::expression::Expression,
-    definitions: &[tidb_ast::PartitionDefinition],
-    ctx: &tidb_metabuild::Context,
-    definition_tail: &mut dyn FnMut(usize) -> Result<(), MysqlError>,
-) -> Result<(Vec<RangeBound>, bool), MysqlError> {
-    // Go `buildPartitionDefinitionsInfo`: a RANGE table with no definitions
-    // is 1492, checked before any bound is read.
-    if definitions.is_empty() {
-        return Err(tidb_terror::MysqlError::from_terror(&tidb_ast::ast_errors::ERR_PARTITIONS_MUST_BE_DEFINED.gen_with_stack_by_args(&["RANGE".into()])));
-    }
-    let unsigned = is_part_expr_unsigned(built);
-    let bounds =
-        build_range_bounds_with_unsigned(definitions, unsigned, ctx, definition_tail)?;
-    Ok((bounds, unsigned))
-}
-
-/// The RANGE partitions' bounds, compared as unsigned when `unsigned`.
-pub fn build_range_bounds_with_unsigned(
     definitions: &[PartitionDefinition],
     unsigned: bool,
     ctx: &tidb_metabuild::Context,
-    // Go's definition loop checks THIS definition's comment and name before
-    // it reads the NEXT one's values (`ddl/partition.go:1650-1670`), so the
-    // two cannot be run as separate passes without changing which error a
-    // statement that is wrong twice reports.
     definition_tail: &mut dyn FnMut(usize) -> Result<(), MysqlError>,
-) -> Result<Vec<RangeBound>, MysqlError> {
-    if definitions.is_empty() {
-        return Err(tidb_terror::MysqlError::from_terror(&tidb_ast::ast_errors::ERR_PARTITIONS_MUST_BE_DEFINED.gen_with_stack_by_args(&["RANGE".into()])));
-    }
-
+) -> Result<Vec<Result<RangeBound, MysqlError>>, MysqlError> {
     let mut bounds = Vec::with_capacity(definitions.len());
     for (index, definition) in definitions.iter().enumerate() {
-        let values = match &definition.clause {
-            PartitionDefinitionClause::LessThan(values) => values,
-            // Go `PartitionDefinitionClause.Validate`: only RANGE takes
-            // `VALUES LESS THAN`, and only LIST takes `VALUES IN`, so the
-            // wrong clause under RANGE names LIST as the owner.
-            PartitionDefinitionClause::In(_) => {
-                return Err(tidb_terror::MysqlError::from_terror(&tidb_ast::ast_errors::ERR_PARTITION_WRONG_VALUES.gen_with_stack_by_args(&["LIST".into(), "IN".into()])))
-            }
-            _ => return Err(tidb_terror::MysqlError::from_terror(&tidb_ast::ast_errors::ERR_PARTITIONS_MUST_BE_DEFINED.gen_with_stack_by_args(&["RANGE".into()]))),
+        definition
+            .clause
+            .validate(tidb_ast::PartitionType::RANGE, 0)
+            .map_err(|error| MysqlError::from_terror(&error.to_terror()))?;
+        let PartitionDefinitionClause::LessThan(values) = &definition.clause else {
+            unreachable!("the clause was validated");
         };
-        // RANGE COLUMNS is the only form with more than one bound per
-        // partition, and it is refused before this point.
-        let [value] = values.as_slice() else {
-            return Err(tidb_terror::MysqlError::from_terror(&tidb_ast::ast_errors::ERR_PARTITIONS_MUST_BE_DEFINED.gen_with_stack_by_args(&["RANGE".into()])));
-        };
-        let bound = match value {
-            PartitionValue::MaxValue => {
-                // Go `checkRangePartitionValue` strips a TRAILING `MAXVALUE`
-                // and then reports 1481 for any other one it meets.
-                if index + 1 != definitions.len() {
-                    return Err(tidb_terror::MysqlError::from_terror(
-                        &tidb_dbterror::ERR_PARTITION_MAXVALUE
-                            .gen_with_stack_by_args(&[]),
-                    ));
-                }
-                RangeBound::MaxValue
-            }
+        bounds.push(match &values[0] {
+            PartitionValue::MaxValue => Ok(RangeBound::MaxValue),
             PartitionValue::Expr(expr) => {
-                RangeBound::Value(fold_range_bound(expr, &definition.name, unsigned, ctx)?)
+                tidb_table::partition_fold::partition_value_int(expr, &definition.name, unsigned, ctx)?
+                    .map(RangeBound::Value)
+                    .ok_or_else(|| {
+                        // Go `getRangeValue` over the bound's text.
+                        MysqlError::from_terror(
+                            &tidb_dbterror::ERR_NOT_ALLOWED_TYPE_IN_PARTITION.gen_with_stack_by_args(&[expr
+                                .restore_with_flags(super::table_partition::partition_restore_flags())
+                                .into()]),
+                        )
+                    })
             }
             PartitionValue::Default | PartitionValue::Tuple(_) => {
-                return Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_VALUES_IS_NOT_INT_TYPE.gen_with_stack_by_args(&[(definition.name.clone()).to_string().into()])))
+                return Err(MysqlError::from_terror(
+                    &tidb_dbterror::ERR_VALUES_IS_NOT_INT_TYPE
+                        .gen_with_stack_by_args(&[definition.name.to_string().into()]),
+                ))
             }
-        };
-        bounds.push(bound);
+        });
         definition_tail(index)?;
     }
-    // Go's strictly-increasing rule lives in `checkPartitionByRange`, which
-    // `checkPartitionDefinitionConstraints` runs after 1517/1499/1652 -- so
-    // the caller raises it, not this folder. It is CREATE-only either way
-    // (`ddl/partition.go:1938`): the loader never re-judges bounds it did not
-    // write.
     Ok(bounds)
 }
 
@@ -150,96 +110,46 @@ pub fn build_range_bounds_with_unsigned(
 /// ordinary lexicographic upper bound rather than a fabricated string or
 /// integer maximum.
 pub fn build_range_columns_bounds(
-    columns: &[tidb_ast::NamePath],
+    field_types: &[FieldType],
     definitions: &[PartitionDefinition],
-    names: &[String],
-    types: &[FieldType],
     ctx: &tidb_metabuild::Context,
     definition_tail: &mut dyn FnMut(usize) -> Result<(), MysqlError>,
-) -> Result<RangeColumnsMetadata, MysqlError> {
-    if columns.is_empty() || definitions.is_empty() {
-        return Err(tidb_terror::MysqlError::from_terror(&tidb_ast::ast_errors::ERR_PARTITIONS_MUST_BE_DEFINED.gen_with_stack_by_args(&["RANGE".into()])));
-    }
-    // Go checks the bound tuple arity before resolving the named partition
-    // columns.  That ordering is observable for a missing column paired with
-    // a malformed tuple: both shapes report ErrPartitionColumnList (1653),
-    // rather than the later 1488 missing-field error.
-    if definitions.iter().any(|definition| {
-        matches!(
-            &definition.clause,
-            PartitionDefinitionClause::LessThan(values) if values.len() != columns.len()
-        )
-    }) {
-        return Err(tidb_terror::MysqlError::from_terror(&tidb_ast::ast_errors::ERR_PARTITION_COLUMN_LIST.gen_with_stack_by_args(&[])));
-    }
-    let mut dependency_names = Vec::with_capacity(columns.len());
-    let mut field_types = Vec::with_capacity(columns.len());
-    for path in columns {
-        let name = path
-            .last()
-            .ok_or_else(|| tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_WRONG_TYPE_COLUMN_VALUE.gen_with_stack_by_args(&[])))?;
-        // Go `checkPartitionColumnsUnique` (`ddl/partition.go:4664`).
-        if dependency_names
-            .iter()
-            .any(|candidate: &String| candidate.go_lower_eq(name))
-        {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_SAME_NAME_PARTITION_FIELD
-                    .gen_with_stack_by_args(&[(name.clone()).to_string().into()]),
-            ));
-        }
-        let offset = names
-            .iter()
-            .position(|candidate| candidate.go_lower_eq(name))
-            // Go `checkColumnsPartitionType` (`partition.go:787`) reports a
-            // column list's missing name as `ErrFieldNotFoundPart` (1488),
-            // not the 1054 the expression path raises.
-            .ok_or_else(|| tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_FIELD_NOT_FOUND_PART.gen_with_stack_by_args(&[])))?;
-        let field_type = types[offset].clone();
-        // Go `checkColumnsPartitionType` (`ddl/partition.go:785`).
-        if !super::table_partition_list::list_columns_type_allowed(&field_type) {
-            return Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_NOT_ALLOWED_TYPE_IN_PARTITION.gen_with_stack_by_args(&[(name.clone()).to_string().into()])));
-        }
-        dependency_names.push(name.to_string());
-        field_types.push(field_type);
-    }
-
+) -> Result<Vec<Vec<RangeColumnBound>>, MysqlError> {
     let mut less_than = Vec::with_capacity(definitions.len());
     for (index, definition) in definitions.iter().enumerate() {
+        definition
+            .clause
+            .validate(tidb_ast::PartitionType::RANGE, field_types.len())
+            .map_err(|error| MysqlError::from_terror(&error.to_terror()))?;
         let PartitionDefinitionClause::LessThan(values) = &definition.clause else {
-            return match &definition.clause {
-                PartitionDefinitionClause::In(_) => {
-                    Err(tidb_terror::MysqlError::from_terror(&tidb_ast::ast_errors::ERR_PARTITION_WRONG_VALUES.gen_with_stack_by_args(&["LIST".into(), "IN".into()])))
-                }
-                _ => Err(tidb_terror::MysqlError::from_terror(&tidb_ast::ast_errors::ERR_PARTITIONS_MUST_BE_DEFINED.gen_with_stack_by_args(&["RANGE".into()]))),
-            };
+            unreachable!("the clause was validated");
         };
         let bound = values
             .iter()
-            .zip(&field_types)
+            .zip(field_types)
             .map(|(value, field_type)| match value {
                 PartitionValue::MaxValue => Ok(RangeColumnBound::MaxValue),
                 PartitionValue::Expr(expr) => {
-                    let value =
-                        tidb_table::partition_fold::fold_range_column_value(expr, field_type, ctx)?;
-                    // Go `ErrNullInValuesLessThan` (`ddl/partition.go:1691`).
-                    if value.is_null() {
-                        return Err(tidb_terror::MysqlError::from_terror(
-                            &tidb_dbterror::ERR_NULL_IN_VALUES_LESS_THAN
-                                .gen_with_stack_by_args(&[]),
-                        ));
-                    }
-                    Ok(RangeColumnBound::Value(value))
+                    tidb_table::partition_fold::check_and_convert_column_value(expr, field_type, ctx)
+                        .map(RangeColumnBound::Value)
                 }
-                PartitionValue::Default | PartitionValue::Tuple(_) => {
-                    Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_WRONG_TYPE_COLUMN_VALUE.gen_with_stack_by_args(&[])))
-                }
+                PartitionValue::Default | PartitionValue::Tuple(_) => Err(MysqlError::from_terror(
+                    &tidb_dbterror::ERR_WRONG_TYPE_COLUMN_VALUE.gen_with_stack_by_args(&[]),
+                )),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        less_than.push(bound);
         definition_tail(index)?;
+        if bound
+            .iter()
+            .any(|bound| matches!(bound, RangeColumnBound::Value(value) if value.is_null()))
+        {
+            return Err(MysqlError::from_terror(
+                &tidb_dbterror::ERR_NULL_IN_VALUES_LESS_THAN.gen_with_stack_by_args(&[]),
+            ));
+        }
+        less_than.push(bound);
     }
-    Ok((dependency_names, field_types, less_than))
+    Ok(less_than)
 }
 
 /// The failpoint of `checkPartitionDefinitionConstraints`'s RANGE branch
@@ -302,57 +212,43 @@ pub fn range_columns_bound_increases(
     Ok(false)
 }
 
-/// Go `checkPartitionValuesIsInt` over the shared `EvalSimpleAst` fold
-/// ([`tidb_table::partition_fold::fold_range_bound`]): a NEGATIVE bound under
-/// an unsigned partition expression is out of the function's domain (1563).
-/// The check lives in `buildPartitionDefinitionsInfo`, so the loader, which
-/// takes the stored bound as given, does not make it.
-pub fn fold_range_bound(
-    expr: &Expr,
-    partition: &str,
-    unsigned: bool,
-    ctx: &tidb_metabuild::Context,
-) -> Result<i64, MysqlError> {
-    // Go checkPartitionValuesIsInt rejects DEFAULT(column) before EvalSimpleAst.
-    if matches!(expr, Expr::Default(Some(_))) {
-        return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_PARTITION_CONST_DOMAIN.gen_with_stack_by_args(&[]),
-        ));
-    }
-    match tidb_table::partition_fold::fold_range_bound(expr, partition, ctx)? {
-        tidb_table::partition_fold::FoldedRangeBound::Signed(value) if unsigned && value < 0 => {
-            Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_PARTITION_CONST_DOMAIN.gen_with_stack_by_args(&[])))
-        }
-        folded => Ok(folded.stored()),
-    }
-}
-
-/// Go `checkRangePartitionValue`: the bounds must strictly increase, with a
-/// trailing `MAXVALUE` exempt because it is above all of them by definition.
+/// Go `checkRangePartitionValue`: only the last bound may be `MAXVALUE`
+/// (1481), none may be NULL (1659), and they strictly increase (1493).
 pub fn check_range_partition_value(
-    bounds: &[RangeBound],
+    bounds: Vec<Result<RangeBound, MysqlError>>,
     unsigned: bool,
-) -> Result<(), MysqlError> {
+) -> Result<Vec<RangeBound>, MysqlError> {
+    let count = bounds.len();
     let mut previous: Option<i64> = None;
-    for bound in bounds {
-        let RangeBound::Value(value) = *bound else {
-            continue;
-        };
-        if let Some(previous) = previous {
-            let increasing = if unsigned {
-                (value as u64) > (previous as u64)
-            } else {
-                value > previous
-            };
-            if !increasing {
-                return Err(tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_RANGE_NOT_INCREASING.gen_with_stack_by_args(&[]),
-                ));
+    let mut checked = Vec::with_capacity(count);
+    for (index, bound) in bounds.into_iter().enumerate() {
+        let bound = bound?;
+        match bound {
+            RangeBound::MaxValue if index + 1 == count => {}
+            RangeBound::MaxValue => {
+                return Err(MysqlError::from_terror(
+                    &tidb_dbterror::ERR_PARTITION_MAXVALUE.gen_with_stack_by_args(&[]),
+                ))
+            }
+            RangeBound::Value(value) => {
+                let increases = previous.map_or(true, |previous| {
+                    if unsigned {
+                        (value as u64) > (previous as u64)
+                    } else {
+                        value > previous
+                    }
+                });
+                if !increases {
+                    return Err(MysqlError::from_terror(
+                        &tidb_dbterror::ERR_RANGE_NOT_INCREASING.gen_with_stack_by_args(&[]),
+                    ));
+                }
+                previous = Some(value);
             }
         }
-        previous = Some(value);
+        checked.push(bound);
     }
-    Ok(())
+    Ok(checked)
 }
 
 #[cfg(test)]
@@ -363,10 +259,11 @@ mod tests {
     fn range_bound_rejects_named_default_before_evaluation() {
         let mut column = tidb_ast::NamePath::new();
         column.push("a");
-        let expr = Expr::Default(Some(column));
+        let expr = tidb_ast::Expr::Default(Some(column));
         let ctx = tidb_metabuild::Context::new([]);
         for unsigned in [false, true] {
-            let error = fold_range_bound(&expr, "p0", unsigned, &ctx).unwrap_err();
+            let error = tidb_table::partition_fold::partition_value_int(&expr, "p0", unsigned, &ctx)
+                .unwrap_err();
             assert_eq!(error.code, 1563);
         }
     }
@@ -395,36 +292,20 @@ mod tests {
         );
     }
 
-    /// A trailing `MAXVALUE` is exempt from the increasing rule; one before
-    /// the end never reaches it, because 1481 fires first.
+    /// A trailing `MAXVALUE` is above every bound; one before the end is 1481.
     #[test]
     fn only_strictly_increasing_bounds_are_accepted() {
-        assert!(check_range_partition_value(
-            &[
-                RangeBound::Value(10),
-                RangeBound::Value(20),
-                RangeBound::MaxValue
-            ],
-            false
-        )
-        .is_ok());
-        assert!(
-            check_range_partition_value(&[RangeBound::Value(10), RangeBound::Value(5)], false)
-                .is_err()
-        );
-        assert!(
-            check_range_partition_value(&[RangeBound::Value(10), RangeBound::Value(10)], false)
-                .is_err()
-        );
-        // Read as unsigned, the pattern -1 is ABOVE 10 and the same pair is
-        // increasing rather than not.
-        assert!(
-            check_range_partition_value(&[RangeBound::Value(10), RangeBound::Value(-1)], true)
-                .is_ok()
-        );
-        assert!(
-            check_range_partition_value(&[RangeBound::Value(10), RangeBound::Value(-1)], false)
-                .is_err()
-        );
+        let check = |bounds: &[RangeBound], unsigned| {
+            check_range_partition_value(bounds.iter().copied().map(Ok).collect(), unsigned)
+                .map_err(|error| error.code)
+        };
+        let (ten, twenty, max) = (RangeBound::Value(10), RangeBound::Value(20), RangeBound::MaxValue);
+        assert_eq!(check(&[ten, twenty, max], false), Ok(vec![ten, twenty, max]));
+        assert_eq!(check(&[ten, RangeBound::Value(5)], false), Err(1493));
+        assert_eq!(check(&[ten, ten], false), Err(1493));
+        assert_eq!(check(&[ten, max, twenty], false), Err(1481));
+        // Read as unsigned, the pattern -1 is above 10.
+        assert!(check(&[ten, RangeBound::Value(-1)], true).is_ok());
+        assert_eq!(check(&[ten, RangeBound::Value(-1)], false), Err(1493));
     }
 }

@@ -96,8 +96,8 @@ pub use checker::{
     REQ_TYPE_SELECT,
 };
 pub use client::{
-    endpoint_type, inject_source_stmt, map_replica_read_type, BackoffMetadata,
-    ClientReplicaReadType, EndpointType, TraceInfo,
+    endpoint_type, map_replica_read_type, BackoffMetadata,
+    ClientReplicaReadType, EndpointType,
 };
 pub use counter::{get_int64, inc_int64, CounterError, CounterStorage};
 pub use error::{
@@ -142,10 +142,10 @@ pub use kv_contract::{
     DEFAULT_TXN_TOTAL_SIZE_LIMIT, GLOBAL_REPLICA_SCOPE, SUPER_LARGE_TXN_SIZE, UNCOMMITTED_INDEX_KV_FLAG,
 };
 pub use kv_request::{
-    AppendWarning, KvRequestMetadata, TransportBinding, TransportRequest, TransportRequestError,
+    AppendWarning, KvRequestMetadata, KvVars, TransportBinding, TransportRequest, TransportRequestError,
 };
 pub use kv_response::{
-    CopInfo, LimiterWaitStats, StoreBatchCounts, QueryResponseError, QueryResultSubset, RequestStatsSample,
+    CopInfo, LimiterWaitStats, QueryResponseError, QueryResultSubset, RequestStatsSample,
     ResponseRuntimeStats,
 };
 pub use mem_storage::{MemIterator, MemStorage, MemStorageError};

@@ -326,14 +326,15 @@ select date_add(tm,interval 9999999 second) from q
 => RS NULL
 show warnings
 => RS Warning|1441|Datetime function: time field overflow
-select date_add(tm,interval '1-1' year_month) from q
-=> RS 2028-01-24 10:00:00
+set timestamp=1700000000
+select date_add(tm,interval '1-1' year_month)=timestamp(date_format(sysdate(),'%Y-%m-%d'),tm)+interval '1-1' year_month from q
+=> RS 1
 show warnings
 => RS 
-select date_add(tm,interval '1 25' day_hour) from q
-=> RS 2026-12-26 11:00:00
-select date_add(tm,interval '99 1' day_hour) from q
-=> RS 2027-04-02 11:00:00
+select date_add(tm,interval '1 25' day_hour)=timestamp(date_format(sysdate(),'%Y-%m-%d'),tm)+interval '1 25' day_hour from q
+=> RS 1
+select date_add(tm,interval '99 1' day_hour)=timestamp(date_format(sysdate(),'%Y-%m-%d'),tm)+interval '99 1' day_hour from q
+=> RS 1
 show warnings
 => RS 
 update q set s=date_add(tm,interval 900 hour)

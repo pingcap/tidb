@@ -5,9 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Go strconv.IsPrint and strconv.Quote, for TiDB's %q compatibility formatting (Rust rewrite)."
+description = "Go strconv: quoting, numbers and their errors (Rust rewrite)."
 
 [dependencies]
+itoa = "1"
 simdutf8 = { version = "0.1.5", features = ["aarch64_neon"] }
 utf8_iter = "1"
 memchr = "2"

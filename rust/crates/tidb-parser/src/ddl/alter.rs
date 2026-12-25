@@ -14,14 +14,12 @@
 
 //! Source-owned `ALTER TABLE` grammar leaves.
 
-#[path = "alter/auto_id_options.rs"]
-pub(super) mod auto_id_options;
 #[path = "alter/cache.rs"]
 pub(super) mod cache;
 #[path = "alter/check.rs"]
 pub(super) mod check;
 #[path = "alter/column_default.rs"]
-pub(super) mod column_default;
+pub(crate) mod column_default;
 #[path = "alter/drop_check.rs"]
 pub(super) mod drop_check;
 #[path = "alter/drop_foreign_key.rs"]
@@ -40,3 +38,5 @@ pub(super) mod rename_index;
 pub(super) mod repartition;
 #[path = "alter/ttl.rs"]
 pub(super) mod ttl;
+
+pub(crate) use column_default::{parse_signed_literal, starts_signed_literal};

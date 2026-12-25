@@ -1735,6 +1735,11 @@ pub fn get_index_row_count_for_stats_v2(
                 backoff.multiply_all(index.total_row_count());
 
                 let mut upper_limit = backoff.est;
+                // The TopN values inside [l, r) are counted exactly, so the
+                // range holds at least their rows, also when the histogram is
+                // empty (Go 1b97e6d563e).
+                let topn_count = index.top_n.as_ref().map_or(0, |topn| topn.between_count(&lb, &rb)) as f64;
+                let mut lower_limit = topn_count;
                 if !index.histogram.is_empty() {
                     let lower_bkt = index
                         .histogram
@@ -1749,15 +1754,27 @@ pub fn get_index_row_count_for_stats_v2(
                     } else {
                         0.0
                     };
-                    upper_limit = index.histogram.buckets[upper_bkt].count as f64 - pre_count;
-                    upper_limit += index
-                        .top_n
-                        .as_ref()
-                        .map_or(0, |topn| topn.between_count(&lb, &rb))
-                        as f64;
+                    upper_limit = index.histogram.buckets[upper_bkt].count as f64 - pre_count + topn_count;
+                    // The buckets after the one of l and before the one of r
+                    // lie inside [l, r) as a whole, so the range holds their
+                    // rows too. The buckets of l and r themselves may lie
+                    // partly outside it.
+                    if upper_bkt > lower_bkt + 1 {
+                        lower_limit += (index.histogram.buckets[upper_bkt - 1].count
+                            - index.histogram.buckets[lower_bkt].count) as f64;
+                    }
                 }
                 if backoff.est > upper_limit {
                     backoff.est = upper_limit;
+                }
+                // The exponential backoff assumes the columns are partly
+                // independent. When the values of one column are concentrated
+                // in a few values of another, it estimates too few rows, and
+                // the rows the index statistics counted inside the range are a
+                // floor.
+                if backoff.est < lower_limit {
+                    backoff.est = lower_limit;
+                    backoff.max_est = backoff.max_est.max(lower_limit);
                 }
                 count.add(backoff);
             }

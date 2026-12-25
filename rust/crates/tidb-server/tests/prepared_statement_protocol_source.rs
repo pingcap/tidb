@@ -393,10 +393,7 @@ fn prepare_metadata_and_silent_close_match_mysql_packet_contract() {
             available: 3,
         })
     );
-    assert_eq!(
-        decode_prepared_statement_close(&[7, 0, 0, 0, 1]),
-        Err(PreparedStatementError::TrailingBytes { bytes: 1 })
-    );
+    assert_eq!(decode_prepared_statement_close(&[7, 0, 0, 0, 1]), Ok(7));
 }
 
 #[test]

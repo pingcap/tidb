@@ -14,7 +14,7 @@
 //! `INSERT`/`UPDATE`/`DELETE` statements and their restore.
 
 use crate::select::restore_partition_clause;
-use crate::util::{back_quote, escape_string_literal, push_name_path, redact_url};
+use crate::util::{back_quote, double_quotes, push_name_path, redact_url};
 use crate::{
     ColumnOrUserVar, Expr, Hint, Join, Limit, LoadDataOption, OrderItem, QueryStmt, RestoreContext,
     SelectField, TableRef, WithClause,
@@ -42,12 +42,12 @@ pub struct DistributeTableStmt {
     pub table: crate::NamePath,
     /// Optional partition list.
     pub partitions: Vec<String>,
-    /// Optional distribution rule.
-    pub rule: Option<String>,
-    /// Optional target engine.
-    pub engine: Option<String>,
-    /// Optional operation timeout.
-    pub timeout: Option<String>,
+    /// Distribution rule.
+    pub rule: String,
+    /// Target engine.
+    pub engine: String,
+    /// Operation timeout, empty when absent.
+    pub timeout: String,
 }
 
 impl DistributeTableStmt {
@@ -60,11 +60,11 @@ impl DistributeTableStmt {
             ("ENGINE", &self.engine),
             ("TIMEOUT", &self.timeout),
         ] {
-            if let Some(value) = value {
+            if !value.is_empty() {
                 out.push(' ');
                 out.push_str(name);
                 out.push_str(" = '");
-                out.push_str(&escape_string_literal(value));
+                out.push_str(&double_quotes(value));
                 out.push('\'');
             }
         }
@@ -123,13 +123,6 @@ pub struct InsertStmt {
     /// after the table/column list with no `VALUES` keyword. When
     /// present, `rows` is empty.
     pub source: Option<crate::NodeBox<QueryStmt>>,
-    /// Whether [`Self::source`] was enclosed in the source-position
-    /// parentheses accepted by TiDB's `InsertStmt` grammar: `INSERT INTO t
-    /// (SELECT ...)` or `INSERT INTO t (a) (SELECT ...)`. This is separate
-    /// from a parenthesized subquery *inside* the query source: the outer
-    /// pair belongs to the INSERT production and Go's `InsertStmt.Restore`
-    /// preserves it.
-    pub source_parenthesized: bool,
     /// The `ON DUPLICATE KEY UPDATE` assignments, if present. An assignment's
     /// value may reference `VALUES(col)` (restored as `Expr::Func{name:
     /// "VALUES", ..}`), the row that would have been inserted.
@@ -220,13 +213,7 @@ impl InsertStmt {
             // after the table/column list, with a single separating
             // space and no `VALUES` keyword.
             out.push(' ');
-            if self.source_parenthesized {
-                out.push('(');
-            }
             source.restore_into_with_context(out, context);
-            if self.source_parenthesized {
-                out.push(')');
-            }
         } else {
             out.push_str(" VALUES ");
             for (i, row) in self.rows.iter().enumerate() {
@@ -257,15 +244,8 @@ pub enum ImportSource {
         /// Optional decoded `FORMAT` value.
         format: Option<String>,
     },
-    /// A query source. `parenthesized` corresponds to Go's `IsInBraces`
-    /// restore-visible query flag when the source was written `FROM (SELECT
-    /// ...)`.
-    Select {
-        /// Source query.
-        query: crate::NodeBox<QueryStmt>,
-        /// Whether the source query was enclosed in parentheses.
-        parenthesized: bool,
-    },
+    /// A query source.
+    Select(crate::NodeBox<QueryStmt>),
 }
 
 /// TiDB's `IMPORT INTO` parser/restore envelope.
@@ -319,27 +299,16 @@ impl ImportIntoStmt {
                 // `WriteString` path, unlike a normal expression string
                 // literal (which gains `_UTF8MB4`).
                 out.push('\'');
-                out.push_str(&escape_string_literal(path));
+                out.push_str(&double_quotes(path));
                 out.push('\'');
                 if let Some(format) = format {
                     out.push_str(" FORMAT ");
                     out.push('\'');
-                    out.push_str(&escape_string_literal(format));
+                    out.push_str(&double_quotes(format));
                     out.push('\'');
                 }
             }
-            ImportSource::Select {
-                query,
-                parenthesized,
-            } => {
-                if *parenthesized {
-                    out.push('(');
-                }
-                query.restore_into(out);
-                if *parenthesized {
-                    out.push(')');
-                }
-            }
+            ImportSource::Select(query) => query.restore_into(out),
         }
         if !self.options.is_empty() {
             out.push_str(" WITH ");
@@ -468,8 +437,8 @@ impl UpdateStmt {
             out.push_str(" WHERE ");
             w.restore_into_with_context(out, context);
         }
-        restore_dml_order_limit(out, &self.order_by, &self.limit);
-        restore_returning(out, &self.returning);
+        restore_dml_order_limit(out, &self.order_by, &self.limit, context);
+        restore_returning(out, &self.returning, context);
     }
 }
 
@@ -576,8 +545,8 @@ impl DeleteStmt {
             out.push_str(" WHERE ");
             w.restore_into_with_context(out, context);
         }
-        restore_dml_order_limit(out, &self.order_by, &self.limit);
-        restore_returning(out, &self.returning);
+        restore_dml_order_limit(out, &self.order_by, &self.limit, context);
+        restore_returning(out, &self.returning, context);
     }
 }
 
@@ -601,23 +570,18 @@ fn restore_dml_hints(out: &mut String, hints: &[Hint], context: &RestoreContext)
 /// Restores the fixed `ORDER BY` then `LIMIT` tail used by UPDATE and DELETE.
 /// Unlike SELECT's tail loop, TiDB's DML parser accepts each clause at most
 /// once and in this grammar order.
-fn restore_dml_order_limit(out: &mut String, order_by: &[OrderItem], limit: &Option<Limit>) {
+fn restore_dml_order_limit(out: &mut String, order_by: &[OrderItem], limit: &Option<Limit>, context: &RestoreContext) {
     if !order_by.is_empty() {
         out.push_str(" ORDER BY ");
         for (index, item) in order_by.iter().enumerate() {
             if index > 0 {
                 out.push(',');
             }
-            item.restore_into(out);
+            item.restore_into_with_context(out, context);
         }
     }
     if let Some(limit) = limit {
-        out.push_str(" LIMIT ");
-        if let Some(offset) = &limit.offset {
-            offset.restore_into(out);
-            out.push(',');
-        }
-        limit.count.restore_into(out);
+        limit.restore_into_with_context(out, context);
     }
 }
 
@@ -668,10 +632,10 @@ fn restore_insert_tail(statement: &InsertStmt, out: &mut String, context: &Resto
             assignment.restore_into_with_context(out, context);
         }
     }
-    restore_returning(out, &statement.returning);
+    restore_returning(out, &statement.returning, context);
 }
 
-fn restore_returning(out: &mut String, fields: &[SelectField]) {
+fn restore_returning(out: &mut String, fields: &[SelectField], context: &RestoreContext) {
     if fields.is_empty() {
         return;
     }
@@ -680,7 +644,7 @@ fn restore_returning(out: &mut String, fields: &[SelectField]) {
         if index > 0 {
             out.push_str(", ");
         }
-        field.restore_into(out);
+        field.restore_into_with_context(out, context);
     }
 }
 
@@ -707,7 +671,7 @@ impl Assignment {
 
     /// Go `Assignment.Restore(ctx)`: the value follows the context's flags.
     pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
-        push_name_path(out, &self.col);
+        crate::expr::restore_path_with_context(&self.col, out, context);
         out.push('=');
         self.value.restore_into_with_context(out, context);
     }
@@ -799,7 +763,6 @@ impl crate::Visitable for InsertStmt {
             set_columns,
             rows,
             source,
-            source_parenthesized,
             on_duplicate,
             row_alias,
             column_aliases,
@@ -847,7 +810,6 @@ impl crate::Visitable for InsertStmt {
         let _ = set_columns;
         let _ = rows;
         let _ = source;
-        let _ = source_parenthesized;
         let _ = on_duplicate;
         let _ = row_alias;
         let _ = column_aliases;
@@ -872,7 +834,6 @@ impl crate::Visitable for InsertStmt {
             set_columns,
             rows,
             source,
-            source_parenthesized,
             on_duplicate,
             row_alias,
             column_aliases,
@@ -920,7 +881,6 @@ impl crate::Visitable for InsertStmt {
         let _ = set_columns;
         let _ = rows;
         let _ = source;
-        let _ = source_parenthesized;
         let _ = on_duplicate;
         let _ = row_alias;
         let _ = column_aliases;
@@ -941,15 +901,11 @@ impl crate::Visitable for ImportSource {
                 let _ = path;
                 let _ = format;
             }
-            Self::Select {
-                query,
-                parenthesized,
-            } => {
+            Self::Select(query) => {
                 if !crate::Visitable::accept(query.as_mut(), visitor) {
                     return false;
                 }
                 let _ = query;
-                let _ = parenthesized;
             }
         }
         visitor.leave(self)
@@ -964,15 +920,11 @@ impl crate::Visitable for ImportSource {
                 let _ = path;
                 let _ = format;
             }
-            Self::Select {
-                query,
-                parenthesized,
-            } => {
+            Self::Select(query) => {
                 if !crate::Visitable::accept_ref(query.as_ref(), visitor) {
                     return false;
                 }
                 let _ = query;
-                let _ = parenthesized;
             }
         }
         visitor.leave(self)

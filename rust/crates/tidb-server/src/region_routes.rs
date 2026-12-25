@@ -514,7 +514,7 @@ fn add_scatter_schedule(
     );
     let schedule_url = format!(
         "{}://{}{}",
-        internal_http_schema(security),
+        tidb_store_driver_txn::cluster_http::internal_http_schema(security),
         pd_addrs[0],
         tikv_client::pd_http::SCHEDULERS
     );
@@ -536,7 +536,7 @@ fn delete_scatter_schedule(
     let pd_addrs = get_pd_addr(store)?;
     let schedule_url = format!(
         "{}://{}{}",
-        internal_http_schema(security),
+        tidb_store_driver_txn::cluster_http::internal_http_schema(security),
         pd_addrs[0],
         tikv_client::pd_http::scatter_range_scheduler_with_name(name)
     );
@@ -545,15 +545,6 @@ fn delete_scatter_schedule(
         .send()
         .map_err(|error| error.to_string())?;
     Ok(())
-}
-
-/// Go `util.InternalHTTPSchema`.
-fn internal_http_schema(security: &tidb_pd_client::ClusterSecurity) -> &'static str {
-    if security.is_tls_enabled() {
-        "https"
-    } else {
-        "http"
-    }
 }
 
 /// Go `TableHandler.handleScatterTableRequest`.
@@ -674,10 +665,10 @@ pub(crate) mod hot_scatter_tests {
     }
 
     impl RegionStore for Store {
-        fn split_regions(&self, _: Vec<Vec<u8>>, _: bool, _: Option<i64>) -> (Vec<u64>, Option<String>) {
+        fn split_regions(&self, _: &tidb_gocontext::Context, _: Vec<Vec<u8>>, _: bool, _: Option<i64>) -> (Vec<u64>, Option<String>) {
             unreachable!()
         }
-        fn wait_scatter_region_finish(&self, _: u64, _: i64) -> Result<(), String> {
+        fn wait_scatter_region_finish(&self, _: &tidb_gocontext::Context, _: u64, _: i64) -> Result<(), String> {
             unreachable!()
         }
         fn check_region_in_scattering(&self, _: u64) -> Result<bool, String> {

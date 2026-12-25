@@ -237,7 +237,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     return Err(PlanError::internal("Unknown DEFAULT for SET CONFIG"));
                 }
                 // `b.rewrite(ctx, v.Value, mockTablePlan, nil, true)`.
-                let value = self.rewrite_ast_expr_with_plan_ctx(&set_config.value)?;
+                let mock_table_plan = self.columnless_dual();
+                let value = self.rewrite_over_mock_table_plan(&set_config.value, mock_table_plan)?;
                 let (tp, instance) = match &set_config.target {
                     tidb_ast::SetConfigTarget::Component(tp) => (tp.clone(), String::new()),
                     tidb_ast::SetConfigTarget::Instance(instance) => (String::new(), instance.clone()),
@@ -839,8 +840,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .table_info
             .clone()
             .ok_or_else(|| PlanError::internal("DISTRIBUTE TABLE target has no table info"))?;
-        let rule = node.rule.clone().unwrap_or_default();
-        let engine = node.engine.clone().unwrap_or_default();
+        let rule = node.rule.clone();
+        let engine = node.engine.clone();
         if !RULE_LIST.contains(&rule.as_str()) {
             return Err(wrong("rule must be leader-scatter, peer-scatter or learner-scatter"));
         }
@@ -856,18 +857,20 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             partition_names: node.partitions.iter().map(|name| tidb_ast::CiString::new(name.as_str())).collect(),
             engine,
             rule,
-            timeout: node.timeout.clone().unwrap_or_default(),
+            timeout: node.timeout.clone(),
         })))
     }
 
     fn build_split_region(&mut self, split: &tidb_ast::SplitRegionStmt) -> Result<Plan, PlanError> {
         let (database, table, _) = self.qualified(&split.table);
+        let mut mock_table_plan = None;
         if let Some(info) = self
             .source
             .try_find_table(&database, &table)?
             .and_then(|source| source.table_info.clone())
         {
             let info = info.read();
+            mock_table_plan = Some(self.mock_table_plan_of(&database, &info));
             if info.temp_table_type != tidb_model::TempTableType::NONE {
                 return Err(PlanError::from(
                     tidb_plannererrors::ERR_OPT_ON_TEMPORARY_TABLE
@@ -879,6 +882,22 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     tidb_plannererrors::ERR_PARTITION_CLAUSE_ON_NONPARTITIONED
                         .gen_with_stack_by_args(&[]),
                 ));
+            }
+        }
+        // The executor half evaluates the values; what their subqueries read
+        // is checked with the statement's other visits.
+        let values: Vec<&tidb_ast::Expr> = match &split.option {
+            tidb_ast::SplitOption::By(lists) => lists.iter().flatten().collect(),
+            tidb_ast::SplitOption::Between { lower, upper, .. } => lower.iter().chain(upper).collect(),
+        };
+        let mut subqueries = Vec::new();
+        for value in values {
+            super::window::collect_subqueries(value, &mut subqueries)?;
+        }
+        if !subqueries.is_empty() {
+            let dual = mock_table_plan.unwrap_or_else(|| self.columnless_dual());
+            for subquery in subqueries {
+                self.build_expression_subquery(&dual, &subquery.query, subquery.ctx)?.0.dismantle();
             }
         }
         Ok(Plan::SplitRegion(Box::new(split.clone())))

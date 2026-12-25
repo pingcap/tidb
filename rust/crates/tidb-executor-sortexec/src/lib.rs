@@ -135,6 +135,10 @@ pub fn less_row(
                 tidb_expr::collation_derive::collation_of_node(&item.expr),
             )?,
         };
+        if item.nulls_high && matches!(a[i], Datum::Null) != matches!(b[i], Datum::Null) {
+            // The comparison sorts NULL as the smallest value.
+            cmp = cmp.reverse();
+        }
         if item.desc {
             cmp = cmp.reverse();
         }
@@ -985,6 +989,7 @@ mod tests {
             vec![ByItems {
                 expr: col_expr(0),
                 desc: false,
+                nulls_high: false,
             }],
             memory.clone(),
         );
@@ -1018,6 +1023,7 @@ mod tests {
             vec![ByItems {
                 expr: col_expr(0),
                 desc: false,
+                nulls_high: false,
             }],
             memory.clone(),
         );
@@ -1038,6 +1044,7 @@ mod tests {
             vec![ByItems {
                 expr: col_expr(0),
                 desc: false,
+                nulls_high: false,
             }],
             memory.clone(),
         );
@@ -1086,6 +1093,7 @@ mod tests {
             vec![ByItems {
                 expr: col_expr(0),
                 desc: false,
+                nulls_high: false,
             }],
         );
         assert_eq!(collect(&mut e), rows1(&[Some(1), Some(2), Some(3)]));
@@ -1098,6 +1106,7 @@ mod tests {
             vec![ByItems {
                 expr: col_expr(0),
                 desc: true,
+                nulls_high: false,
             }],
         );
         assert_eq!(collect(&mut e), rows1(&[Some(3), Some(2), Some(1)]));
@@ -1113,6 +1122,7 @@ mod tests {
             vec![ByItems {
                 expr: scalar_plus_col_expr(0),
                 desc: false,
+                nulls_high: false,
             }],
         );
         e.open().unwrap();
@@ -1137,6 +1147,7 @@ mod tests {
         let by = [ByItems {
             expr: Expression::Constant(constant),
             desc: false,
+            nulls_high: false,
         }];
         let fields = vec![long()];
         let mut chunk = Chunk::new_chunk_with_capacity(&fields, 1);
@@ -1164,10 +1175,12 @@ mod tests {
                 ByItems {
                     expr: col_expr(0),
                     desc: false,
+                    nulls_high: false,
                 },
                 ByItems {
                     expr: col_expr(1),
                     desc: true,
+                    nulls_high: false,
                 },
             ],
         );
@@ -1190,6 +1203,7 @@ mod tests {
             vec![ByItems {
                 expr: col_expr(0),
                 desc: false,
+                nulls_high: false,
             }],
         );
         assert_eq!(collect(&mut e), rows1(&[None, Some(1), Some(2)]));
@@ -1203,6 +1217,7 @@ mod tests {
             vec![ByItems {
                 expr: col_expr(0),
                 desc: true,
+                nulls_high: false,
             }],
         );
         assert_eq!(collect(&mut e), rows1(&[Some(2), Some(1), None]));
@@ -1215,6 +1230,7 @@ mod tests {
             vec![ByItems {
                 expr: col_expr(0),
                 desc: false,
+                nulls_high: false,
             }],
         );
         e.open().unwrap();
@@ -1249,6 +1265,7 @@ mod tests {
             vec![ByItems {
                 expr: col_expr(0),
                 desc: false,
+                nulls_high: false,
             }],
         );
         e.open().unwrap();
@@ -1268,6 +1285,7 @@ mod tests {
             vec![ByItems {
                 expr: col_expr(0),
                 desc: false,
+                nulls_high: false,
             }],
         );
         assert_eq!(collect(&mut e), Vec::<Vec<Option<i64>>>::new());
@@ -1314,6 +1332,7 @@ mod tests {
         vec![ByItems {
             expr: col_expr(0),
             desc: false,
+            nulls_high: false,
         }]
     }
 
@@ -1553,6 +1572,7 @@ mod tests {
             vec![ByItems {
                 expr: col_expr(0),
                 desc: true,
+                nulls_high: false,
             }],
             256,
             memory,
@@ -1582,6 +1602,7 @@ mod tests {
             vec![ByItems {
                 expr: col_expr(0),
                 desc: false,
+                nulls_high: false,
             }],
             memory,
         );
@@ -1633,6 +1654,7 @@ mod tests {
             vec![ByItems {
                 expr: col_expr(1),
                 desc: false,
+                nulls_high: false,
             }],
             Box::new(source),
             NoColumns,

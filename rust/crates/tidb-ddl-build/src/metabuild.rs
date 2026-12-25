@@ -110,7 +110,11 @@ impl crate::session_context::DdlSessionContext for StmtContext {
         StmtContext::ddl_reorg_vars(self)
     }
 
-    fn ddl_trace_id(&self) -> &[u8] {
+    fn get_global_var(&self, name: &str) -> Option<String> {
+        StmtContext::get_global_var(self, name)
+    }
+
+    fn ddl_trace_id(&self) -> Vec<u8> {
         StmtContext::ddl_trace_id(self)
     }
 

@@ -15,7 +15,7 @@
 //! to, mirroring the `Restore`/`Format` methods Go hangs off its expression
 //! nodes in `pkg/parser/ast/expressions.go`.
 
-use super::cast::{restore_cast_type, restore_typed_literal};
+use super::cast::restore_typed_literal;
 use super::*;
 use crate::format::{RestoreParentOp, RestoreParentSide};
 use tidb_mysql::to_lowercase as identifier_to_lower;
@@ -133,7 +133,7 @@ impl Expr {
                         out,
                     );
                     out.push_str(", ");
-                    out.push_str(&len.to_string());
+                    out.push_str(&(*len as i64).to_string());
                 }
                 out.push(')');
             }
@@ -379,7 +379,7 @@ impl Expr {
         match self {
             Expr::Column(path) => restore_path_with_context(path, out, context),
             // Go `TableNameExpr.Restore` -> `TableName.Restore`.
-            Expr::TableName(path) => push_name_path(out, path),
+            Expr::TableName(path) => crate::select::restore_table_name(path, out, context),
             Expr::ParamMarker { .. } => out.push('?'),
             // Integer literals restore as their decimal value, so leading
             // zeros are dropped (`0000` -> `0`, `01` -> `1`).
@@ -492,13 +492,7 @@ impl Expr {
                     parent,
                     RestoreParentSide::Left,
                 );
-                if context.flags().has_spaces_around_binary_operation() {
-                    out.push(' ');
-                    restore_keyword(out, op.restore().trim(), context);
-                    out.push(' ');
-                } else {
-                    restore_keyword(out, op.restore(), context);
-                }
+                restore_binary_op(out, *op, context);
                 restore_binary_operand(
                     out,
                     r,
@@ -576,9 +570,16 @@ impl Expr {
             Expr::GenericFuncCall {
                 schema, name, args, ..
             } => {
-                out.push_str(&back_quote(schema));
-                out.push('.');
-                out.push_str(&back_quote(name));
+                if !schema.is_empty() {
+                    out.push_str(&back_quote(schema));
+                    out.push('.');
+                }
+                // Go `isInTokenMap`: a keyword in upper case is no name.
+                if !name.contains(|c: char| c.is_ascii_lowercase()) && tidb_lexer::keyword_lookup(name).is_general() {
+                    restore_keyword(out, name, context);
+                } else {
+                    out.push_str(&back_quote(name));
+                }
                 out.push('(');
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
@@ -640,7 +641,7 @@ impl Expr {
                         if i > 0 {
                             out.push(',');
                         }
-                        item.restore_into(out);
+                        item.restore_into_with_context(out, context);
                     }
                 }
                 restore_keyword(out, " SEPARATOR '", context);
@@ -683,7 +684,7 @@ impl Expr {
                     WindowOver::Name(name) => out.push_str(&back_quote(name)),
                     WindowOver::Def(def) => {
                         out.push('(');
-                        restore_window_def(def, out);
+                        restore_window_def(def, out, context);
                         out.push(')');
                     }
                 }
@@ -718,7 +719,8 @@ impl Expr {
                         WeightStringType::Binary => "BINARY",
                     }, context);
                     out.push('(');
-                    out.push_str(&len.to_string());
+                    // Go keeps the length as an `int`.
+                    out.push_str(&(*len as i64).to_string());
                     out.push(')');
                 }
                 out.push(')');
@@ -901,7 +903,7 @@ impl Expr {
                     out,
                     &context.restore_expr_with_binary_op_parent(RestoreParentOp::Binary(*op), RestoreParentSide::Left),
                 );
-                restore_keyword(out, op.restore(), context);
+                restore_binary_op(out, *op, context);
                 restore_keyword(out, if *all { "ALL (" } else { "ANY (" }, context);
                 subquery.restore_into_with_context(out, &context.restore_with_reset_parent_context());
                 out.push(')');
@@ -957,10 +959,11 @@ impl Expr {
                 CastStyle::TimeLiteral => restore_typed_literal("TIME", &cast.expr, out),
                 CastStyle::TimestampLiteral => restore_typed_literal("TIMESTAMP", &cast.expr, out),
                 CastStyle::JsonSumCrc32 => {
+                    let lowercase = context.flags().has_keyword_lowercase();
                     restore_keyword(out, "JSON_SUM_CRC32(", context);
                     cast.expr.restore_into_with_context(out, context);
                     restore_keyword(out, " AS ", context);
-                    restore_cast_type(&cast.cast_type, cast.array, out);
+                    super::cast::restore_cast_type_kw(&cast.cast_type, cast.array, lowercase, out);
                     out.push(')');
                 }
             },
@@ -1028,6 +1031,17 @@ pub(crate) fn write_key_word(context: &RestoreContext, text: &str) -> String {
         text.to_ascii_lowercase()
     } else {
         text.to_owned()
+    }
+}
+
+/// Go `restoreBinaryOpWithSpacesAround`.
+fn restore_binary_op(out: &mut String, op: crate::BinaryOp, context: &RestoreContext) {
+    if context.flags().has_spaces_around_binary_operation() {
+        out.push(' ');
+        restore_keyword(out, op.restore().trim(), context);
+        out.push(' ');
+    } else {
+        restore_keyword(out, op.restore(), context);
     }
 }
 

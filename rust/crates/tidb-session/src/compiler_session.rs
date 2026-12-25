@@ -40,6 +40,14 @@ impl tidb_executor::compiler::CompilerSession for Session {
     }
 
 
+    fn reset_statement_related_table_ids(&self) {
+        self.statement_handles
+            .stmt_related_table_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     fn statement_related_table_ids(&self) -> Vec<i64> {
         self.statement_handles
             .stmt_related_table_ids
@@ -141,9 +149,20 @@ impl tidb_executor::compiler::CompilerSession for Session {
         Session::with_plan_privilege_check(self, ctx, stmt)
     }
 
-    fn bind_statement_hints(&mut self, stmt: &Stmt) -> Option<Stmt> {
-        self.bind_statement_hints_with_sql(stmt)
-            .map(|(statement, _)| statement)
+    fn bind_explained_statement(&mut self, stmt: &Stmt) -> Option<tidb_planner::optimize::SqlBinding> {
+        tidb_planner::optimize::bind_sql_binding(self, stmt, |_| false)
+    }
+
+    fn build_prepared_statement(&mut self, stmt: &Stmt, ctx: &tidb_sessionctx::StmtContext) -> Result<(), DriverError> {
+        Session::build_prepared_statement(self, stmt, ctx)
+    }
+
+    fn collect_prepared_privileges(
+        &mut self,
+        stmt: &Stmt,
+        in_prepare_stmt: bool,
+    ) -> Result<Vec<tidb_executor::table_privilege::TablePrivilegeRequest>, DriverError> {
+        Session::collect_prepared_privileges(self, stmt, in_prepare_stmt)
     }
 
     fn try_add_extra_limit(&self, stmt: &mut Stmt) {
@@ -250,6 +269,10 @@ impl tidb_planner::optimize::PlanCacheContext for Session {
         Session::session_plan_cache_capacity(self)
     }
 
+    fn deny_missing_tables_without_privileges(&self, stmt: &tidb_ast::Stmt) -> Result<(), DriverError> {
+        Session::deny_missing_tables_without_privileges(self, stmt, None)
+    }
+
     fn collect_table_privileges(&self, stmt: &tidb_ast::Stmt, preparing: bool) -> Result<Vec<tidb_executor::table_privilege::TablePrivilegeRequest>, DriverError> {
         Session::collect_table_privileges(self, stmt, preparing)
     }
@@ -265,6 +288,16 @@ impl tidb_planner::optimize::PlanCacheContext for Session {
             Some(extended) => PlanCacheCatalog::Extended(Box::new(extended)),
             None => PlanCacheCatalog::Session(catalog),
         })
+    }
+
+    fn apply_hints_of_new_plan(&mut self, statement: &tidb_ast::Stmt) -> Result<Vec<tidb_context::SqlWarn>, DriverError> {
+        let kept = self.warnings.len();
+        Session::apply_set_var_hints(self, statement)?;
+        Ok(self.warnings.split_off(kept))
+    }
+
+    fn with_extra_limit<'a>(&self, statement: &'a tidb_ast::Stmt) -> std::borrow::Cow<'a, tidb_ast::Stmt> {
+        Session::with_extra_limit(self, statement)
     }
 
     fn non_prepared_statement_context(&self) -> tidb_sessionctx::StmtContext {

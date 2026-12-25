@@ -37,51 +37,17 @@ use crate::plan_cache_utils::{
 
 use crate::plan_cache_rebuild::RebuildPlanForCache as _;
 
-/// Binds a prepared statement's parameters, replacing every `?` marker with
-/// the literal for its execute-time value.
+/// Binds execute-time values into a copy of a prepared statement.
 ///
-/// Go keeps the parsed statement and installs the values on the markers
-/// themselves; this tier reaches execution through SQL text, so the markers
-/// become literals and the statement is restored. That round trip is exact
-/// for every value kind `datum_to_literal` covers, and a byte string that is
-/// not UTF-8 becomes a hex literal rather than a lossy conversion.
+/// Go keeps the parsed AST on the prepared statement and sets the value of its
+/// parameter-marker nodes for each execute: the markers stay, so what depends
+/// on a value having been a parameter still sees one.
 ///
-/// Returns the bound SQL, or `ErrWrongParamCount` when the count does not
-/// match the markers the statement carries.
-pub fn bind_parameters(
-    sql: &str,
-    values: &[Datum],
-    // The scanner `sql_mode` the statement was PREPARED under: binding
-    // re-parses the prepared text, and the restore below then writes it in
-    // the parser's canonical form, exactly as Go's stored AST would.
-    sql_mode: tidb_lexer::SqlMode,
-) -> Result<String, DriverError> {
-    let stmt = tidb_parser::parse_with_sql_mode(sql, sql_mode)
-        .map_err(|e| DriverError::from(tidb_util::misc::syntax_error(format!("{e:?}"))))?;
-    bind_statement(stmt, values).map(|stmt| stmt.restore())
-}
-
-/// Binds execute-time values into an already parsed prepared statement.
+/// # Errors
 ///
-/// Go keeps the parsed AST on the prepared statement and changes only its
-/// parameter-marker nodes for each execute.  Keeping this seam separate from
-/// [`bind_parameters`] lets the wire front end reuse that parse without
-/// changing the ordinary text-query path.
-///
-/// SQL text has no literal for some values (a DATETIME, a TIME, a JSON): a
-/// statement given one keeps its markers and carries every value on them.
+/// `ErrWrongParamCount` when the count does not match the markers.
 pub fn bind_statement(mut stmt: Stmt, values: &[Datum]) -> Result<Stmt, DriverError> {
-    let mut bound = 0usize;
-    if values.iter().all(has_literal) {
-        bind_statement_markers(&mut stmt, values, &mut bound)?;
-    } else {
-        install_statement_marker_values(&mut stmt, values, &mut bound)?;
-    }
-    if bound != values.len() {
-        return Err(DriverError::from(
-            tidb_plannererrors::ERR_WRONG_PARAM_COUNT.gen_with_stack_by_args(&[]),
-        ));
-    }
+    bind_prepared_statement_in_place(&mut stmt, values)?;
     Ok(stmt)
 }
 
@@ -130,24 +96,6 @@ pub fn check_bind(orders: &[usize], values: &[Datum]) -> Result<(), DriverError>
     Ok(())
 }
 
-/// Binds execute-time values into a clone of the AST retained by PREPARE.
-///
-/// Go stores `PlanCacheStmt.PreparedAst` and assigns values to its parameter
-/// markers without lexing the SQL text again. Cloning before binding keeps the
-/// retained tree immutable across executions and retries while preserving the
-/// SQL mode that gave the statement its meaning at PREPARE time.
-pub fn bind_prepared_statement(stmt: &Stmt, values: &[Datum]) -> Result<Stmt, DriverError> {
-    let mut bound_stmt = stmt.clone();
-    let mut bound = 0usize;
-    install_statement_marker_values(&mut bound_stmt, values, &mut bound)?;
-    if bound != values.len() {
-        return Err(DriverError::from(
-            tidb_plannererrors::ERR_WRONG_PARAM_COUNT.gen_with_stack_by_args(&[]),
-        ));
-    }
-    Ok(bound_stmt)
-}
-
 /// Recover the current parameters at the owned, marker-bearing AST entry.
 /// Cached executions carry this snapshot directly and do not walk the AST.
 pub fn bound_parameter_values(
@@ -186,7 +134,7 @@ pub fn bind_prepared_statement_in_place(
     values: &[Datum],
 ) -> Result<(), DriverError> {
     let mut bound = 0usize;
-    install_statement_marker_values(stmt, values, &mut bound)?;
+    install_marker_values(stmt, values, &mut bound)?;
     if bound != values.len() {
         return Err(DriverError::from(
             tidb_plannererrors::ERR_WRONG_PARAM_COUNT.gen_with_stack_by_args(&[]),
@@ -199,14 +147,6 @@ pub fn bind_prepared_statement_in_place(
 /// `ParamMarkerExpr` embeds a `ValueExpr`, so the ordinary planner sees both
 /// the current datum and the stable marker order. Cached physical expressions
 /// can then retain `Constant.ParamMarker` and rebind it recursively.
-fn install_statement_marker_values(
-    stmt: &mut Stmt,
-    values: &[Datum],
-    bound: &mut usize,
-) -> Result<(), DriverError> {
-    install_marker_values(stmt, values, bound)
-}
-
 fn install_marker_values<T: tidb_ast::Visitable>(
     node: &mut T,
     values: &[Datum],
@@ -392,64 +332,9 @@ fn read_markers(stmt: &Stmt, visit: &mut dyn FnMut(&tidb_ast::Expr)) {
     tidb_ast::Visitable::accept_ref(stmt, &mut MarkerReader { visit });
 }
 
-/// Replaces each marker with its value, in the parser's own left-to-right
-/// marker order.
-fn bind_statement_markers<N: tidb_ast::Visitable>(
-    stmt: &mut N,
-    values: &[Datum],
-    bound: &mut usize,
-) -> Result<(), DriverError> {
-    let mut failure = None;
-    walk_markers(stmt, &mut |expr| {
-        let order = match expr {
-            tidb_ast::Expr::ParamMarker { order, .. } => *order,
-            _ => return,
-        };
-        match values.get(order) {
-            Some(value) => match datum_to_literal(value) {
-                Ok(literal) => {
-                    *expr = literal;
-                    *bound += 1;
-                }
-                Err(error) => failure = Some(error),
-            },
-            None => {
-                failure = Some(DriverError::from(
-                    tidb_plannererrors::ERR_WRONG_PARAM_COUNT.gen_with_stack_by_args(&[]),
-                ))
-            }
-        }
-    });
-    match failure {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
-}
-
-#[cfg(test)]
-mod literal_check_tests {
-    use super::*;
-
-    /// The check answers exactly as building the literal does.
-    #[test]
-    fn literal_check_matches_literal_building() {
-        let values = [
-            Datum::Null,
-            Datum::Int(-3),
-            Datum::UInt(7),
-            Datum::Real(1.5),
-            Datum::Bytes(vec![0xff, 0x00]),
-            Datum::Duration(Default::default()),
-        ];
-        for value in &values {
-            assert_eq!(has_literal(value), datum_to_literal(value).is_ok(), "{value:?}");
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{bind_parameters, parameter_count};
+    use super::parameter_count;
     use tidb_datatype::Datum;
 
     /// `check_bind` over a statement's marker orders reports what binding a
@@ -518,39 +403,21 @@ mod tests {
     }
 
     #[test]
-    fn markers_in_derived_tables_and_join_conditions_are_counted_and_bound() {
-        let sql = "SELECT COUNT(*) FROM (SELECT o.o_id FROM orders o \
-                   LEFT JOIN order_line ol ON ol.ol_o_id = ? \
-                   WHERE o.o_w_id = ?) AS t WHERE t.o_id > 0";
-        let mode = tidb_lexer::SqlMode::default();
-
-        assert_eq!(parameter_count(sql, mode).unwrap(), 2);
-        let bound = bind_parameters(sql, &[Datum::Int(7), Datum::Int(3)], mode).unwrap();
-        assert_eq!(parameter_count(&bound, mode).unwrap(), 0);
-        assert!(bound.contains("`ol`.`ol_o_id`=7"), "{bound}");
-        assert!(bound.contains("`o`.`o_w_id`=3"), "{bound}");
-    }
-
-    #[test]
-    fn markers_inside_row_in_are_bound_in_order() {
-        let sql = "SELECT o_d_id FROM orders WHERE (o_w_id, o_d_id, o_id) IN ((?,?,?),(?,?,?))";
-        let mode = tidb_lexer::SqlMode::default();
-        let bound = bind_parameters(
-            sql,
-            &[
-                Datum::Int(1),
-                Datum::Int(2),
-                Datum::Int(3),
-                Datum::Int(4),
-                Datum::Int(5),
-                Datum::Int(6),
-            ],
-            mode,
-        )
-        .unwrap();
-        assert_eq!(parameter_count(&bound, mode).unwrap(), 0);
-        assert!(bound.contains("ROW(1,2,3)"), "{bound}");
-        assert!(bound.contains("ROW(4,5,6)"), "{bound}");
+    fn markers_in_derived_tables_join_conditions_and_row_in_are_bound() {
+        for (sql, count) in [
+            (
+                "SELECT COUNT(*) FROM (SELECT o.o_id FROM orders o \
+                 LEFT JOIN order_line ol ON ol.ol_o_id = ? \
+                 WHERE o.o_w_id = ?) AS t WHERE t.o_id > 0",
+                2,
+            ),
+            ("SELECT o_d_id FROM orders WHERE (o_w_id, o_d_id, o_id) IN ((?,?,?),(?,?,?))", 6),
+        ] {
+            assert_eq!(parameter_count(sql, tidb_lexer::SqlMode::default()).unwrap(), count);
+            let values: Vec<Datum> = (1..=count as i64).map(Datum::Int).collect();
+            let bound = super::bind_statement(tidb_parser::parse(sql).unwrap(), &values).unwrap();
+            assert_eq!(super::bound_parameter_values(&bound).unwrap().unwrap().to_vec(), values, "{sql}");
+        }
     }
 
     #[test]
@@ -867,86 +734,39 @@ pub fn cached_physical_query_plan(
     if ctx.skip_plan_cache() {
         return Ok(Some((physical, false)));
     }
-    // Go `generateNewPlan`: an uncacheable physical plan still executes, and
-    // `SetSkipPlanCache` says why.
-    if let Err(reason) = crate::plan_cache_rebuild::is_plan_cacheable(&physical, cacheability) {
-        ctx.set_skip_plan_cache(reason);
-        return Ok(Some((physical, false)));
-    }
-    Ok(Some((physical, true)))
+    let cacheable = keeps_plan(&physical, ctx, cacheability);
+    Ok(Some((physical, cacheable)))
 }
 
-/// The lowercase, even-length hex digits an `Expr::Hex` carries.
-fn hex_digits(bytes: &[u8]) -> tidb_ast::Name {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut digits = tidb_ast::NameBuilder::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        digits.push(char::from(HEX[usize::from(byte >> 4)]));
-        digits.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    digits.finish()
-}
-
-/// Whether [`datum_to_literal`] can write `value`.
-fn has_literal(value: &Datum) -> bool {
-    matches!(
-        value,
-        Datum::Null
-        | Datum::Int(_)
-        | Datum::UInt(_)
-        | Datum::Real(_)
-        | Datum::Decimal(_)
-        | Datum::String(_)
-        | Datum::Bytes(_)
-        | Datum::BinaryLiteral(_)
-        | Datum::Bit(_)
-    )
-}
-
-fn datum_to_literal(value: &Datum) -> Result<tidb_ast::Expr, DriverError> {
-    use tidb_ast::Expr;
-    Ok(match value {
-        Datum::Null => Expr::Null,
-        Datum::Int(v) => {
-            // A negative literal is a unary minus over a positive one, which
-            // is how the parser itself represents it.
-            if *v < 0 {
-                Expr::Unary(
-                    tidb_ast::UnaryOp::Minus,
-                    Box::new(Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&v.unsigned_abs()))),
-                )
-            } else {
-                Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&v))
-            }
+/// Go `generateNewPlan`'s `isPlanCacheable`: an uncacheable plan still
+/// executes, and `SetSkipPlanCache` says why it is not kept.
+fn keeps_plan(
+    physical: &PhysicalPlan,
+    ctx: &StmtContext,
+    cacheability: crate::plan_cache_rebuild::PlanCacheabilityContext,
+) -> bool {
+    match crate::plan_cache_rebuild::is_plan_cacheable(physical, cacheability) {
+        Ok(()) => true,
+        Err(reason) => {
+            ctx.set_skip_plan_cache(reason);
+            false
         }
-        Datum::UInt(v) => Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&v)),
-        Datum::Real(v) => Expr::Float(*v),
-        Datum::Decimal(d) => Expr::Decimal(tidb_ast::ToSmolStr::to_smolstr(&d)),
-        // A byte string that is not UTF-8 becomes a hex literal, which is
-        // lossless where a lossy string conversion would corrupt it.
-        Datum::String(s) => bytes_to_literal(s.bytes()),
-        Datum::Bytes(b) => bytes_to_literal(b),
-        Datum::BinaryLiteral(literal) | Datum::Bit(literal) => {
-            Expr::Hex(hex_digits(literal.as_bytes()))
-        }
-        _ => {
-            return Err(DriverError::unsupported(
-                "this subquery result kind is not supported yet",
-            ));
-        }
-    })
+    }
 }
 
-/// Go turns a subquery's result `Datum` into an `expression.Constant`; the
-/// same value has to travel back through the AST here, so it becomes the
-/// literal that parses to it.
-/// A byte string as a literal expression: readable text stays a string, and
-/// anything that is not UTF-8 becomes a hex literal so no byte is lost.
-fn bytes_to_literal(bytes: &[u8]) -> tidb_ast::Expr {
-    match std::str::from_utf8(bytes) {
-        Ok(text) => tidb_ast::Expr::String(text.to_owned()),
-        Err(_) => tidb_ast::Expr::Hex(hex_digits(bytes)),
+/// Go `NewPlanCacheKey`'s value of a `LIMIT ?`, or why the statement cannot
+/// be cached with it (`CheckParamTypeInt64orUint64`, `MaxCacheableLimitCount`).
+fn get_valid_limit_val(value: Option<&Datum>) -> Result<u64, &'static str> {
+    const MAX_CACHEABLE_LIMIT_COUNT: u64 = 10_000;
+    let value = match value {
+        Some(Datum::Int(value)) if *value >= 0 => *value as u64,
+        Some(Datum::UInt(value)) => *value,
+        _ => return Err("unexpected value after LIMIT"),
+    };
+    if value > MAX_CACHEABLE_LIMIT_COUNT {
+        return Err("limit count is too large");
     }
+    Ok(value)
 }
 
 /// A cached entry, shared by its executions.
@@ -1753,13 +1573,19 @@ impl PlanCacheStmt {
             .collect();
 
         let mut limit_values: smallvec::SmallVec<[u64; 2]> = smallvec::SmallVec::new();
+        let mut limit_refusal = None;
         if !self.limit_parameter_orders.is_empty() {
             for order in &self.limit_parameter_orders {
-                match values.get(*order) {
-                    Some(Datum::Int(value)) if (0..=10_000).contains(value) => limit_values.push(*value as u64),
-                    Some(Datum::UInt(value)) if *value <= 10_000 => limit_values.push(*value),
-                    _ => return Ok(None),
+                match get_valid_limit_val(values.get(*order)) {
+                    Ok(value) => limit_values.push(value),
+                    Err(reason) => {
+                        limit_refusal = Some(reason);
+                        break;
+                    }
                 }
+            }
+            if limit_refusal.is_some() && ctx.is_none() {
+                return Ok(None);
             }
             let Ok(mut last_limit_values) = self.last_limit_values.lock() else {
                 return Ok(None);
@@ -1790,7 +1616,7 @@ impl PlanCacheStmt {
             crate::calc_found_rows::revalidate_sql_calc_found_rows(statement, ctx)
                 .map_err(crate::optimize::planner_error_to_driver)?;
         }
-        let refusal = environment.refusal(self.stmt_info);
+        let refusal = environment.refusal(self.stmt_info).or(limit_refusal);
         let admitted = refusal.is_none() && !ctx.is_some_and(StmtContext::ignore_calc_found_rows);
         let cached = admitted
             .then(|| cache.get_borrowed(&cache_key_ref, &parameter_types))
@@ -1894,7 +1720,7 @@ fn new_plan_for_cache(
     generate_new_plan: impl FnOnce(Stmt, &StmtContext) -> Result<Option<(CachedPlan, bool)>, DriverError>,
 ) -> Result<Option<(Arc<Mutex<CachedPlan>>, u64)>, DriverError> {
     let ctx = ctx.clone().with_prepared_params(Arc::clone(parameters));
-    let Ok(bound) = bind_prepared_statement(statement, values) else {
+    let Ok(bound) = bind_statement(statement.clone(), values) else {
         return Ok(None);
     };
     let Some((plan, cacheable)) = generate_new_plan(bound, &ctx)? else {
@@ -1950,10 +1776,8 @@ pub fn cached_dml_physical_plan(
         if ctx.skip_plan_cache() {
             return Ok(Some((root, false)));
         }
-        if crate::plan_cache_rebuild::is_plan_cacheable(&root, cacheability).is_err() {
-            return Ok(None);
-        }
-        return Ok(Some((root, true)));
+        let cacheable = keeps_plan(&root, ctx, cacheability);
+        return Ok(Some((root, cacheable)));
     }
     let (operator, source, write) = match dml.as_ref() {
         tidb_ast::DmlStmt::Update(update) => (
@@ -1983,10 +1807,8 @@ pub fn cached_dml_physical_plan(
         if ctx.skip_plan_cache() {
             return Ok(Some((root, false)));
         }
-        if crate::plan_cache_rebuild::is_plan_cacheable(&root, cacheability).is_err() {
-            return Ok(None);
-        }
-        return Ok(Some((root, true)));
+        let cacheable = keeps_plan(&root, ctx, cacheability);
+        return Ok(Some((root, cacheable)));
     };
     let source = Some(source);
     let write = Some(write);
@@ -2020,10 +1842,8 @@ pub fn cached_dml_physical_plan(
     if ctx.skip_plan_cache() {
         return Ok(Some((root, false)));
     }
-    if crate::plan_cache_rebuild::is_plan_cacheable(&root, cacheability).is_err() {
-        return Ok(None);
-    }
-    Ok(Some((root, true)))
+    let cacheable = keeps_plan(&root, ctx, cacheability);
+    Ok(Some((root, cacheable)))
 }
 
 /// One execution lease on a cache-owned, recursively rebuilt physical tree

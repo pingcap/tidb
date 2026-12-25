@@ -602,18 +602,21 @@ function_class!(
 string_class!(
     /// Go `charFunctionClass`.
     CharFunctionClass, |func_name, ctx, args| {
-        let mut arg_tps = vec![EvalType::Int; args.len() - 1];
-        arg_tps.push(EvalType::String);
-        let mut bf =
-            new_base_builtin_func_with_tp(ctx, func_name, args, EvalType::String, &arg_tps)?;
-        // The last argument represents the charset name after "using".
-        let last = bf.args.last().expect("char_func has its charset argument");
+        // The last argument represents the charset name after "using". It is
+        // read before the string cast, which a context that does not fold
+        // leaves around it.
+        let last = args.last().expect("char_func has its charset argument");
         if !matches!(last, Expression::Constant(_)) {
             return Err(EvalError::Conversion(
                 crate::expression_errors::ERR_INCORRECT_ARGS.clone(),
             ));
         }
-        match ctx.eval_constant(last)? {
+        let charset_name = ctx.eval_constant(last)?;
+        let mut arg_tps = vec![EvalType::Int; args.len() - 1];
+        arg_tps.push(EvalType::String);
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, func_name, args, EvalType::String, &arg_tps)?;
+        match charset_name {
             // Use the default charset binary if it is nil.
             Datum::Null => set_bin_chs_cln_flag(&mut bf.tp),
             charset_name => {

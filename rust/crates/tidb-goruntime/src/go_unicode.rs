@@ -63,11 +63,42 @@ pub const fn is_digit_byte(b: u8) -> bool {
     b.is_ascii_digit()
 }
 
-/// Go `strings.TrimSpace`.
-pub fn trim_space(text: &[u8]) -> &[u8] {
-    match std::str::from_utf8(text) {
-        Ok(text) => text.trim().as_bytes(),
-        // An invalid sequence is no space; only the ASCII ones are cut here.
-        Err(_) => text.trim_ascii(),
+/// Go `strings.TrimSpace`: only the ends are read, and a byte that is not
+/// UTF-8 is no space.
+pub fn trim_space(mut text: &[u8]) -> &[u8] {
+    // `unicode.White_Space`, spelled in UTF-8.
+    loop {
+        text = match text {
+            [9..=13 | b' ', rest @ ..]
+            | [0xc2, 0x85 | 0xa0, rest @ ..]
+            | [0xe1, 0x9a, 0x80, rest @ ..]
+            | [0xe2, 0x80, 0x80..=0x8a | 0xa8 | 0xa9 | 0xaf, rest @ ..]
+            | [0xe2, 0x81, 0x9f, rest @ ..]
+            | [0xe3, 0x80, 0x80, rest @ ..]
+            | [rest @ .., 9..=13 | b' ']
+            | [rest @ .., 0xc2, 0x85 | 0xa0]
+            | [rest @ .., 0xe1, 0x9a, 0x80]
+            | [rest @ .., 0xe2, 0x80, 0x80..=0x8a | 0xa8 | 0xa9 | 0xaf]
+            | [rest @ .., 0xe2, 0x81, 0x9f]
+            | [rest @ .., 0xe3, 0x80, 0x80] => rest,
+            _ => return text,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_space_knows_every_go_space_and_keeps_invalid_bytes() {
+        for space in (0..=char::MAX as u32).filter_map(char::from_u32).filter(|c| c.is_whitespace()) {
+            let text = format!("{space}a{space}b{space}{space}");
+            assert_eq!(trim_space(text.as_bytes()), format!("a{space}b").as_bytes(), "{space:?}");
+        }
+        assert_eq!(trim_space("\u{200b}a\u{180e}".as_bytes()), "\u{200b}a\u{180e}".as_bytes());
+        assert_eq!(trim_space(b" \xffa\x85 "), b"\xffa\x85");
+        assert_eq!(trim_space(b" \x80\x80\t"), b"\x80\x80");
+        assert_eq!(trim_space(b" \t\n"), b"");
     }
 }

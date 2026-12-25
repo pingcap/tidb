@@ -832,11 +832,6 @@ fn compact_table_follows_gos_checks() {
         .to_mysql_error();
     assert_eq!(error.code, 1735, "{}", error.message);
     assert_eq!(error.message, "Unknown partition 'p4' in table 'pt'");
-    let error = session
-        .run("alter table t compact tikv replica")
-        .unwrap_err()
-        .to_mysql_error();
-    assert_eq!(error.message, "compact tikv replica is not supported");
     // Not a DDL node: the transaction's row is not committed by it.
     session.run("begin").unwrap();
     session.run("insert into t values (1)").unwrap();

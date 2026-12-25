@@ -1601,15 +1601,15 @@ impl TableCommon {
         handles: &[TableHandle],
         zone: &SessionTimeZone,
         ctx: &dyn tidb_exprctx::Columns,
-    ) -> Vec<Option<(usize, i64)>> {
+    ) -> Result<Vec<Option<(usize, i64)>>, KvTableError> {
         if self.partition.is_none() {
-            return vec![None; handles.len()];
+            return Ok(vec![None; handles.len()]);
         }
         handles
             .iter()
             .map(|handle| {
                 let mut row = vec![Datum::Null; self.public_columns.len()];
-                self.fill_handle_columns(&mut row, handle, zone).ok()?;
+                self.fill_handle_columns(&mut row, handle, zone)?;
                 self.row_partition_route(&row, ctx)
             })
             .collect()
@@ -1620,16 +1620,23 @@ impl TableCommon {
     /// Go's common-handle batch point get uses `IndexValues`, not the encoded
     /// handle, because a collation sort key may not contain the original SQL
     /// value. Integer-handle callers can still build the row from the handle.
+    ///
+    /// `None` is Go's `ErrNoPartitionForGivenValue`; any other error of the
+    /// partition expression is the statement's.
     pub fn row_partition_route(
         &self,
         row: &[Datum],
         ctx: &dyn tidb_exprctx::Columns,
-    ) -> Option<(usize, i64)> {
-        self.partition.as_ref()?;
-        let (ordinal, id) = self.locate_partition_idx(row, true, ctx).ok()?;
-        self.record_physical_ids()
-            .contains(&id)
-            .then_some((ordinal, id))
+    ) -> Result<Option<(usize, i64)>, KvTableError> {
+        if self.partition.is_none() {
+            return Ok(None);
+        }
+        let (ordinal, id) = match self.locate_partition_idx(row, true, ctx) {
+            Ok(route) => route,
+            Err(crate::partition_routing::RoutingError::NoPartitionForValue(_)) => return Ok(None),
+            Err(error) => return Err(routing_error(error)),
+        };
+        Ok(self.record_physical_ids().contains(&id).then_some((ordinal, id)))
     }
 
     /// Every physical table id a READ of this table has to touch, ascending.
@@ -2333,6 +2340,21 @@ impl TableCommon {
         zone: &tidb_datatype::SessionTimeZone,
         like_default_escape: u8,
     ) -> Result<KvCheckConstraint, KvTableError> {
+        // Go `WithTableInfo("", tblInfo)`.
+        let qualifier = self.meta.read().name.original().to_owned();
+        self.compile_check_constraint_in(name, expression, zone, like_default_escape, qualifier)
+    }
+
+    /// [`Self::compile_check_constraint`] naming the columns
+    /// `qualifier.column`.
+    fn compile_check_constraint_in(
+        &self,
+        name: &str,
+        expression: &tidb_ast::Expr,
+        zone: &tidb_datatype::SessionTimeZone,
+        like_default_escape: u8,
+        qualifier: String,
+    ) -> Result<KvCheckConstraint, KvTableError> {
         let names = self
             .public_columns
             .iter()
@@ -2348,13 +2370,14 @@ impl TableCommon {
             &types,
             zone.clone(),
             like_default_escape,
-        );
+        )
+        .with_qualifier(qualifier);
         let expr =
             tidb_expr::column_resolver::rewrite_expr_resolved(expression, &resolver).map_err(|error| {
                 KvTableError::CheckConstraint {
                     name: name.to_owned(),
                     detail: format!("{error:?}"),
-                    eval: None,
+                    eval: Some(error),
                 }
             })?;
         if let Some(missing) = resolver.missing_name() {
@@ -2383,46 +2406,41 @@ impl TableCommon {
         ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<(), KvTableError> {
         for constraint in self.check_constraints.iter() {
-            let rebuilt;
-            let expression = if (constraint.zone_sensitive
-                && constraint.build_zone != ctx.time_zone())
+            let compile = |qualifier| {
+                self.compile_check_constraint_in(
+                    &constraint.name,
+                    &constraint.source,
+                    &ctx.time_zone(),
+                    ctx.like_default_escape(),
+                    qualifier,
+                )
+            };
+            let evaluate = |constraint: &KvCheckConstraint| {
+                crate::generated_column::eval_over_dependencies(
+                    &constraint.expr,
+                    &constraint.dependencies,
+                    &*self.public_columns,
+                    row,
+                    ctx,
+                )
+            };
+            let table = || self.meta.read().name.original().to_owned();
+            let value = if (constraint.zone_sensitive && constraint.build_zone != ctx.time_zone())
                 || (constraint.like_default_escape_sensitive
                     && constraint.build_like_default_escape != ctx.like_default_escape())
             {
-                let names = self
-                    .public_columns
-                    .iter()
-                    .map(|column| column.read().name.original().to_owned())
-                    .collect::<Vec<_>>();
-                let types = self
-                    .public_columns
-                    .iter()
-                    .map(|column| column.read().field_type.clone())
-                    .collect::<Vec<_>>();
-                let resolver =
-                    crate::generated_column::TableColumnResolver::with_like_default_escape(
-                        &names,
-                        &types,
-                        ctx.time_zone(),
-                        ctx.like_default_escape(),
-                    );
-                rebuilt = tidb_expr::column_resolver::rewrite_expr_resolved(&constraint.source, &resolver)
-                    .map_err(|error| KvTableError::CheckConstraint {
-                        name: constraint.name.clone(),
-                        detail: format!("{error:?}"),
-                        eval: None,
-                    })?;
-                &rebuilt
+                evaluate(&compile(table())?)
             } else {
-                &constraint.expr
+                evaluate(constraint)
             };
-            let value = crate::generated_column::eval_over_dependencies(
-                expression,
-                &constraint.dependencies,
-                &*self.public_columns,
-                row,
-                ctx,
-            )
+            // Go builds the expression for each row, in the current database,
+            // which an error names. It is built that way only for the error.
+            let value = match (value, ctx.current_database()) {
+                (Err(_), Some(database)) if !database.is_empty() => {
+                    evaluate(&compile(format!("{database}.{}", table()))?)
+                }
+                (value, _) => value,
+            }
             .map_err(|error| KvTableError::CheckConstraint {
                 name: constraint.name.clone(),
                 detail: format!("{error:?}"),
@@ -2461,7 +2479,10 @@ impl TableCommon {
         let (base, max) = self
             .row_id_allocator_in(ctx)
             .alloc_batch_in(
-                &tidb_autoid::AutoIdCall::with_timeout(std::time::Duration::from_secs(30)),
+                &ctx.map_or_else(
+                    || tidb_autoid::AutoIdCall::with_timeout(std::time::Duration::from_secs(30)),
+                    |ctx| ctx.auto_id_call(),
+                ),
                 n,
                 1,
                 1,
@@ -4173,6 +4194,10 @@ impl TableCommon {
         // Go AddRecord receives a row completed by the mutation executor.
         // Re-evaluation here would duplicate warnings and could replace its
         // converted/NULL-substituted generated values before index encoding.
+        //
+        // Go `partitionedTableAddRecord` finds the row's partition first, whose
+        // own `addRecord` checks the constraints.
+        let physical_id = self.record_physical_id(row, ctx)?;
         self.check_row_constraint_with_datum(row, ctx)?;
         self.check_data_for_modify_column(row, stats_ctx)?;
         // Go `AddRecord` writes `WritableCols`: past the public columns, the
@@ -4213,7 +4238,6 @@ impl TableCommon {
             tidb_tblctx::RowEncodingConfig::default,
             tidb_tblctx::MutateContext::row_encoding_config,
         );
-        let physical_id = self.record_physical_id(row, ctx)?;
         let key = Key::from_bytes(encode_row_key_with_handle(
             physical_id,
             &handle.record_handle(),
@@ -4275,6 +4299,7 @@ impl TableCommon {
             &handle,
             physical_id,
             &zone,
+            ctx.connection_id(),
             lazy_dup_check,
             pessimistic,
             check_in_prewrite,
@@ -4446,6 +4471,9 @@ impl TableCommon {
     ) -> Result<(), KvTableError> {
         let zone = ctx.session_zone();
         // The shared update owner has already completed generated values.
+        // Go `partitionedTableUpdateRecord` finds the new row's partition
+        // before that partition's own update checks the constraints.
+        let new_physical_id = self.record_physical_id(row, ctx)?;
         self.check_row_constraint_with_datum(row, ctx)?;
         self.check_data_for_modify_column(row, Some(ctx))?;
         // Go reads `WritableCols` for an UPDATE: the old and new rows carry
@@ -4531,7 +4559,6 @@ impl TableCommon {
         } else {
             handle.clone()
         };
-        let new_physical_id = self.record_physical_id(row, ctx)?;
         // The retained input row identifies its physical partition even when
         // another partition contains the same hidden row handle.
         let stored_in = match old_row {
@@ -4630,6 +4657,7 @@ impl TableCommon {
                             handle,
                             new_physical_id,
                             &zone,
+                            ctx.connection_id(),
                             lazy_dup_check,
                             pessimistic,
                             check_in_prewrite,
@@ -4639,12 +4667,13 @@ impl TableCommon {
                         }
                     }
                     Some(old) => {
-                        self.delete_index_entries(store, old, handle, old_physical_id, &zone)?;
+                        self.delete_index_entries(store, old, handle, old_physical_id, &zone, ctx.connection_id())?;
                         if let Err(error) = self.write_index_entries(store, 
                             row,
                             &new_handle,
                             new_physical_id,
                             &zone,
+                            ctx.connection_id(),
                             lazy_dup_check,
                             pessimistic,
                             check_in_prewrite,
@@ -4658,6 +4687,7 @@ impl TableCommon {
                             &new_handle,
                             new_physical_id,
                             &zone,
+                            ctx.connection_id(),
                             lazy_dup_check,
                             pessimistic,
                             check_in_prewrite,
@@ -4726,11 +4756,13 @@ impl TableCommon {
         if ctx.enable_mutation_checker() {
             self.check_data_consistency(&*store, &zone, new_physical_id, Some(row), old_row, sh)?;
         }
-        if old_physical_id == new_physical_id {
-            ctx.update_delta_for_table(old_physical_id, 0, 1);
-        } else {
+        if left.is_some() {
+            // Go `updateRecord`: a row that moves is `RemoveRecord` and
+            // `AddRecord`, which count one modification each.
             ctx.update_delta_for_table(old_physical_id, -1, 1);
             ctx.update_delta_for_table(new_physical_id, 1, 1);
+        } else {
+            ctx.update_delta_for_table(old_physical_id, 0, 1);
         }
         Ok(())
     }
@@ -4780,7 +4812,7 @@ impl TableCommon {
             if let Some(row) = self.read_row(store, handle, &RowDecodeContext::for_write(ctx))? {
                 // Go removes the `DeletableCols` row.
                 let row = self.delete_write_row(store, physical_id, handle, &row, ctx)?.unwrap_or(row);
-                self.delete_index_entries(store, &row, handle, physical_id, &ctx.session_zone())?;
+                self.delete_index_entries(store, &row, handle, physical_id, &ctx.session_zone(), ctx.connection_id())?;
                 removed_row = Some(row);
             }
         }
@@ -4848,7 +4880,7 @@ impl TableCommon {
         let write_row = self.delete_write_row(store, physical_id, handle, old_row, ctx)?;
         let old_row = write_row.as_deref().unwrap_or(old_row);
         if !self.indexes.is_empty() || !self.nonpublic_indexes.is_empty() {
-            self.delete_index_entries(store, old_row, handle, physical_id, &zone)?;
+            self.delete_index_entries(store, old_row, handle, physical_id, &zone, ctx.connection_id())?;
         }
         ctx.staged_writes().note_table(self.table_id);
         store
@@ -4966,36 +4998,26 @@ fn primary_duplicate_hint(
 }
 
 fn clustered_key_text(table: &TableCommon, row: &[Datum]) -> String {
+    if let Some(offset) = table.pk_handle_offset {
+        return row.get(offset).map(datum_text).unwrap_or_default();
+    }
     // Go reports the values the handle holds, so a prefix key column shows
-    // only its leading part (`TruncateIndexValues`).
-    let offsets = if table.pk_handle_offset.is_some() {
-        table.pk_handle_offset.as_slice()
-    } else {
-        &table.common_handle_offsets
-    };
-    offsets.iter()
-        .enumerate()
-        .map(|(position, offset)| {
-            let Some(value) = row.get(*offset) else {
-                return String::new();
-            };
-            if table.pk_handle_offset.is_none() {
-                if let (Some(length), Some(column)) = (
-                    table.common_handle_prefix_lengths.get(position),
-                    table.public_columns.get(*offset),
-                ) {
-                    let prefix = tidb_tablecodec::datum_with_prefix_len(
-                        value,
-                        *length,
-                        &column.read().field_type,
-                    );
-                    return datum_text(prefix.as_ref());
+    // only its leading part (`TruncateIndexValues`), through the renderer of
+    // every other index (`genIndexKeyStrs`).
+    index_entries::duplicate_value_text_parts(table.common_handle_offsets.iter().enumerate().map(
+        |(position, offset)| {
+            let value = row.get(*offset).unwrap_or(&Datum::Null);
+            match (
+                table.common_handle_prefix_lengths.get(position),
+                table.public_columns.get(*offset),
+            ) {
+                (Some(length), Some(column)) => {
+                    tidb_tablecodec::datum_with_prefix_len(value, *length, &column.read().field_type)
                 }
+                _ => Cow::Borrowed(value),
             }
-            datum_text(value)
-        })
-        .collect::<Vec<_>>()
-        .join("-")
+        },
+    ))
 }
 
 /// A datum as MySQL prints it inside an error message.

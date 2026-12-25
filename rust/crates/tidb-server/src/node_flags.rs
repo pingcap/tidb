@@ -421,17 +421,16 @@ mod tests {
         let error = parse_node_config(["tidb-server", "--cluster-verify-cn", "tidb,tikv"]).unwrap_err();
         assert!(error.to_string().contains("flag provided but not defined: -cluster-verify-cn"), "{error}");
 
-        // Cert without key is rejected.
-        assert!(matches!(
-            parse("cluster-ssl-ca = \"/tls/ca.pem\"\ncluster-ssl-cert = \"/tls/cert.pem\"\n"),
-            Err(NodeConfigError::InvalidValue { .. })
-        ));
-
-        // Client material without a CA is rejected.
-        assert!(matches!(
-            parse("cluster-ssl-cert = \"/tls/cert.pem\"\ncluster-ssl-key = \"/tls/key.pem\"\n"),
-            Err(NodeConfigError::InvalidValue { .. })
-        ));
+        // Go `ToTLSConfig` ignores half a client pair, and client material
+        // without a CA.
+        let half = parse("cluster-ssl-ca = \"/tls/ca.pem\"\ncluster-ssl-cert = \"/tls/cert.pem\"\n").unwrap();
+        assert!(half.cluster_security.is_tls_enabled());
+        for ignored in [
+            "cluster-ssl-cert = \"/tls/cert.pem\"\ncluster-ssl-key = \"/tls/key.pem\"\n",
+            "cluster-ssl-key = \"/tls/key.pem\"\n",
+        ] {
+            assert!(!parse(ignored).unwrap().cluster_security.is_tls_enabled());
+        }
     }
 
     /// Go has one flag set and one account source, the store's

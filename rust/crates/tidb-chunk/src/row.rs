@@ -778,7 +778,7 @@ impl<'a> Row<'a> {
                             FieldTypeCode::Double => (column.get_float64(self.idx), 64),
                             _ => unreachable!("only FLOAT and DOUBLE have real eval type"),
                         };
-                        tidb_goruntime::go_strconv::append_float(output, value, b'f', -1, bits);
+                        tidb_go_strconv::append_float(output, value, b'f', -1, bits);
                     }
                     EvalType::VectorFloat32 => {
                         let cell = column.get_bytes(self.idx);

@@ -83,7 +83,7 @@ fn test_timer_validate() {
 /// Go `TestTimerNextEventTime`.
 #[test]
 fn test_timer_next_event_time() {
-    let now = GoTime::now().in_location(&TimeZone::Named(chrono_tz::Tz::UTC));
+    let now = GoTime::now().in_location(&TimeZone::Named(tidb_go_zoneinfo::Location::UTC));
     let mut record = TimerRecord {
         spec: TimerSpec {
             sched_policy_type: SchedPolicyType::interval(),

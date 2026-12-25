@@ -89,7 +89,8 @@ pub fn validate_comment_length(
         CommentOwner::Table => MAX_COMMENT_LENGTH * 2,
         CommentOwner::Field | CommentOwner::Index => MAX_COMMENT_LENGTH,
     };
-    if comment.len() <= max_len {
+    let bytes = tidb_hack::raw_bytes::str_to_bytes(comment);
+    if bytes.len() <= max_len {
         return Ok(comment.to_owned());
     }
     // `%-.64s`: the name as Go prints it.
@@ -104,11 +105,9 @@ pub fn validate_comment_length(
         return Err(MysqlError::from_terror(&proto.gen_with_stack(message)));
     }
     ctx.append_warning(tidb_context::WarnErr::Terror(proto.generate(message)));
-    let mut end = max_len;
-    while !comment.is_char_boundary(end) {
-        end -= 1;
-    }
-    Ok(comment[..end].to_owned())
+    // Go cuts at the byte, and meta JSON writes each byte of a cut character
+    // as U+FFFD.
+    Ok(tidb_goruntime::decode_go_utf8_lossy(&bytes[..max_len]))
 }
 
 /// Go `model.NewTableAffinityInfoWithLevel` with `ErrInvalidTableAffinity`

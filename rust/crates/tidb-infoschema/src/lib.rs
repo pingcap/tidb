@@ -22,6 +22,8 @@
 //! once a name has reached a table, it binds the column references in that
 //! table's scope.
 
+#![recursion_limit = "256"]
+
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
@@ -130,6 +132,8 @@ mod bundle_builder;
 mod read_only_schemas;
 pub mod metric_table_def;
 pub mod session_tables;
+mod tables;
+pub use tables::resolve_loop_back_addr;
 pub mod virtual_tables;
 pub mod infoschema_meta;
 pub mod metricsschema;
@@ -1158,6 +1162,16 @@ pub enum TableEntry {
 }
 
 impl TableEntry {
+    /// The object's name as created (Go `TableInfo.Name.O`).
+    #[must_use]
+    pub fn stored_name(&self) -> String {
+        match self {
+            TableEntry::Kv(table) => table.name(),
+            TableEntry::View(view) => view.name.clone(),
+            TableEntry::Sequence(sequence) => sequence.name.clone(),
+        }
+    }
+
     /// The table's columns as `(name, type)` in schema order.
     ///
     /// HIDDEN columns are not here. This is the schema every user-facing

@@ -31,4 +31,7 @@ go_answers! { "server_answers_go.txt":
     vector_added_not_null,
     window_inside_aggregate,
     year_defaults,
+    /// The mock store answers a pushed-down expression's own error, wherever
+    /// the expression is.
+    pushed_expression_errors,
 }

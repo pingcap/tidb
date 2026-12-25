@@ -378,18 +378,6 @@ fn check_global_id(generated: i64) -> Result<()> {
     Ok(())
 }
 
-fn go_fixed_two(value: f64) -> String {
-    if value.is_nan() {
-        "NaN".to_owned()
-    } else if value == f64::INFINITY {
-        "+Inf".to_owned()
-    } else if value == f64::NEG_INFINITY {
-        "-Inf".to_owned()
-    } else {
-        format!("{value:.2}")
-    }
-}
-
 fn is_zero_f64(value: &f64) -> bool {
     *value == 0.0
 }
@@ -398,18 +386,3 @@ fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
 
-/// Go `time.Time.MarshalJSON`: RFC 3339 with nanoseconds and the value's own
-/// offset (`Z` at UTC).
-fn serialize_go_time<S: serde::Serializer>(
-    value: &DateTime<FixedOffset>,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error> {
-    serializer.serialize_str(&value.to_rfc3339_opts(SecondsFormat::AutoSi, true))
-}
-
-fn deserialize_go_time<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<DateTime<FixedOffset>, D::Error> {
-    let value = String::deserialize(deserializer)?;
-    DateTime::parse_from_rfc3339(&value).map_err(serde::de::Error::custom)
-}

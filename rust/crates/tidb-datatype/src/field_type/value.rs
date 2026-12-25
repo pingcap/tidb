@@ -417,12 +417,12 @@ pub fn parser_default_field_type_for_value(
 
 /// Go `strconv.FormatFloat(value, 'f', -1, 32)`.
 fn go_fixed_shortest_f32(value: f32) -> String {
-    crate::go_strconv::format_float(f64::from(value), b'f', -1, 32)
+    tidb_go_strconv::format_float(f64::from(value), b'f', -1, 32)
 }
 
 /// Go `strconv.FormatFloat(value, 'f', -1, 64)`.
 fn go_fixed_shortest_f64(value: f64) -> String {
-    crate::go_strconv::format_float(value, b'f', -1, 64)
+    tidb_go_strconv::format_float(value, b'f', -1, 64)
 }
 
 const fn signed_display_len(value: i64) -> i64 {

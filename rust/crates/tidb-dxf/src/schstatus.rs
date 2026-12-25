@@ -14,10 +14,10 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Datelike, FixedOffset};
+use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 
-use crate::task::{format_rfc3339_nano, go_zero_time};
+use crate::task::go_zero_time;
 
 /// Go `Version`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
@@ -80,8 +80,8 @@ pub struct TtlInfo {
     /// Flag or tuning-factor expiration time.
     #[serde(
         default = "go_zero_time",
-        serialize_with = "serialize_go_time",
-        deserialize_with = "deserialize_go_time"
+        serialize_with = "tidb_go_time_layout::go_time_json::serialize",
+        deserialize_with = "tidb_go_time_layout::go_time_json::deserialize"
     )]
     pub expire_time: DateTime<FixedOffset>,
 }
@@ -214,19 +214,6 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// Go `time.Time.MarshalJSON`.
-pub fn serialize_go_time<S: serde::Serializer>(
-    value: &DateTime<FixedOffset>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    if !(0..=9999).contains(&value.year()) {
-        return Err(serde::ser::Error::custom(
-            "time: year outside of range [0,9999]",
-        ));
-    }
-    serializer.serialize_str(&format_rfc3339_nano(value))
-}
-
 fn serialize_go_f64<S: serde::Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
     if !value.is_finite() {
         return Err(serde::ser::Error::custom(format!(
@@ -234,13 +221,6 @@ fn serialize_go_f64<S: serde::Serializer>(value: &f64, serializer: S) -> Result<
         )));
     }
     serializer.serialize_f64(*value)
-}
-
-fn deserialize_go_time<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<DateTime<FixedOffset>, D::Error> {
-    let value = String::deserialize(deserializer)?;
-    DateTime::parse_from_rfc3339(&value).map_err(serde::de::Error::custom)
 }
 
 #[cfg(test)]

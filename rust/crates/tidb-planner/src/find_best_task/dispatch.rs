@@ -50,6 +50,7 @@
 
 use tidb_planner_property::stats_info::HistCollExt as _;
 use tidb_planner_core_operator_logicalop::data_source::{index_covers_condition, index_path_is_single_scan};
+use super::match_property::{match_property, OrderMatch};
 use hashbrown::{HashMap, HashSet};
 
 use tidb_planner_core_operator_physicalop::enforce::enforce_property_in;
@@ -229,6 +230,8 @@ pub struct DispatchContext<'a> {
     pub enable_skip_scan: bool,
     /// Go `SessionVars.SQLMode.HasOnlyFullGroupBy()`.
     pub only_full_group_by: bool,
+    /// Go `StmtCtx.DisableSkipScan`.
+    pub disable_skip_scan: bool,
     /// Go `SessionVars.TxnCtx.IsExplicit`.
     pub txn_is_explicit: bool,
     /// Go `SessionVars.GetIsolationReadEngines()`.
@@ -265,9 +268,10 @@ pub struct DispatchContext<'a> {
     /// Go AccessPath.ForcePartialOrder survives the partial candidate search.
     /// DataSource object identity keeps separate table occurrences independent.
     pub(super) forced_partial_order_paths: HashSet<(usize, i64)>,
-    /// Aggregations whose conflicting hints were already reset: Go clears
-    /// `PreferAggType` on the first exhaust, so it warns once.
-    hint_reset_aggregations: std::cell::RefCell<HashSet<i32>>,
+    /// Aggregations and joins whose conflicting hints were already reset: Go
+    /// clears `PreferAggType` / `PreferJoinType` on the first exhaust, so it
+    /// warns once and nothing reads the hints afterwards.
+    hint_reset_plans: std::cell::RefCell<HashSet<i32>>,
     /// Go `SessionVars.AllocPlanColumnID`: the column-id allocator the
     /// aggregate partial/final split draws fresh columns from. `None` keeps
     /// pre-split searches working; a search that can push aggregates sets it
@@ -276,6 +280,21 @@ pub struct DispatchContext<'a> {
 }
 
 impl<'a> DispatchContext<'a> {
+    /// Go's `PreferAggType = 0` / `PreferJoinType = 0` on the logical plan
+    /// `id`; true the first time.
+    pub(super) fn reset_hints(&self, id: i32) -> bool {
+        self.hint_reset_plans.borrow_mut().insert(id)
+    }
+
+    /// Go `LogicalJoin.PreferJoinType`, 0 once a conflict reset it.
+    pub(super) fn prefer_join_type(&self, join: &tidb_planner_core_operator_logicalop::LogicalJoin) -> u32 {
+        if join.prefer_join_type == 0 || self.hint_reset_plans.borrow().contains(&join.base.base.id()) {
+            0
+        } else {
+            join.prefer_join_type
+        }
+    }
+
     /// Go `buildPhysPlanPartInfo(ds)`, built once per search.
     pub(super) fn phys_plan_part_info(
         &mut self,
@@ -358,6 +377,7 @@ impl<'a> DispatchContext<'a> {
             opt_prefix_index_single_scan: true,
             enable_skip_scan: false,
             only_full_group_by: true,
+            disable_skip_scan: false,
             txn_is_explicit: false,
             isolation_read: crate::access_path::IsolationRead::default(),
             mpp_warning_sink: None,
@@ -372,7 +392,7 @@ impl<'a> DispatchContext<'a> {
             task_key: Vec::with_capacity(64),
             part_infos: Vec::new(),
             forced_partial_order_paths: HashSet::new(),
-            hint_reset_aggregations: std::cell::RefCell::new(HashSet::new()),
+            hint_reset_plans: std::cell::RefCell::new(HashSet::new()),
             column_ids: None,
         }
     }
@@ -396,19 +416,16 @@ impl<'a> DispatchContext<'a> {
     ) -> Option<tidb_planner_property::stats_info::StatsInfo> {
         let record_used_item =
             |item_id, is_index| source.record_used_item(self.used_stats_recorder, item_id, is_index);
-        let selectivity = source
-            .table_stats
-            .as_ref()
-            .and_then(|stats| {
-                crate::stats::analyzed_filter_selectivity_in(
-                    stats,
-                    filters,
-                    &self.access_path_derivation_context(),
-                    None,
-                    Some(&record_used_item),
-                )
-            })
-            .unwrap_or(self.selectivity_factor);
+        // Go `addPushedDownSelection4Physical{Table,Index}Scan`:
+        // `cardinality.Selectivity(ctx, copTask.TblColHists, conds, nil)`.
+        let selectivity = crate::stats::analyzed_filter_selectivity_in(
+            source.tbl_col_hists.as_deref().map(tidb_planner_property::stats_info::TableColHists::get),
+            filters,
+            &self.access_path_derivation_context(),
+            None,
+            Some(&record_used_item),
+        )
+        .unwrap_or(self.selectivity_factor);
         input.map(|stats| stats.scale(selectivity, self.skew_ratio))
     }
 
@@ -419,11 +436,7 @@ impl<'a> DispatchContext<'a> {
         root_filters: &[tidb_expr::expression::Expression],
     ) -> tidb_planner_core_operator_physicalop::task::TaskStatsContext {
         tidb_planner_core_operator_physicalop::task::TaskStatsContext {
-            root_filter_stats: if root_filters.is_empty() {
-                None
-            } else {
-                source.table_stats.clone().map(std::sync::Arc::new)
-            },
+            tbl_col_hists: source.tbl_col_hists.clone().filter(|_| !root_filters.is_empty()),
             estimator_options: self.estimator_options.clone(),
             scale_ndv_skew_ratio: self.skew_ratio,
             mv_index_filters: Some(&crate::access_path::mv_index::PlannerMvIndexFilters),
@@ -766,11 +779,18 @@ impl<'a> DispatchContext<'a> {
         self
     }
 
-    /// Carries the session's skip-scan switch and `ONLY_FULL_GROUP_BY`.
+    /// Carries the session's skip-scan switch and `ONLY_FULL_GROUP_BY`, and
+    /// the statement's `NO_SKIP_SCAN()`.
     #[must_use]
-    pub const fn with_skip_scan_session(mut self, enable_skip_scan: bool, only_full_group_by: bool) -> Self {
+    pub const fn with_skip_scan_session(
+        mut self,
+        enable_skip_scan: bool,
+        only_full_group_by: bool,
+        disable_skip_scan: bool,
+    ) -> Self {
         self.enable_skip_scan = enable_skip_scan;
         self.only_full_group_by = only_full_group_by;
+        self.disable_skip_scan = disable_skip_scan;
         self
     }
 
@@ -1063,11 +1083,7 @@ fn exhaust_physical_plans(
             let both = tidb_hint::PREFER_HASH_AGG
                 | tidb_hint::PREFER_STREAM_AGG;
             if prefer_agg_type & both == both {
-                if ctx
-                    .hint_reset_aggregations
-                    .borrow_mut()
-                    .insert(op.base.base.id())
-                {
+                if ctx.reset_hints(op.base.base.id()) {
                     if let Some(sink) = ctx.mpp_warning_sink {
                         sink.set_hint_warning("Optimizer aggregation hints are conflicted");
                     }
@@ -1089,7 +1105,7 @@ fn exhaust_physical_plans(
                 &ctx.tiflash_pre_agg_mode,
                 &ctx.expr_pushdown_blacklist,
                 ctx.tiflash_in_isolation_read,
-                &tidb_planner_core_operator_physicalop::enforce::push_down_reporter(ctx.mpp_warning_sink),
+                ctx.mpp_warning_sink,
             );
             if !hash_aggs.is_empty() && prefer_hash {
                 return Ok((vec![hash_aggs], true));
@@ -1101,8 +1117,15 @@ fn exhaust_physical_plans(
                 ctx.skew_ratio,
                 prefer_agg_type,
                 ctx.allow_distinct_agg_push_down,
-                &|| ctx.only_full_group_by && ctx.get_enable_skip_scan(),
+                &|| !ctx.disable_skip_scan && ctx.only_full_group_by && ctx.get_enable_skip_scan(),
             );
+            // Go's nil: a stream aggregation can not serve `prop` at all.
+            if stream_aggs.is_none() && prefer_stream && !prop.is_sort_item_empty() {
+                if let Some(sink) = ctx.mpp_warning_sink {
+                    sink.set_hint_warning("Optimizer Hint STREAM_AGG is inapplicable");
+                }
+            }
+            let stream_aggs = stream_aggs.unwrap_or_default();
             if !stream_aggs.is_empty() && prefer_stream {
                 return Ok((vec![stream_aggs], true));
             }
@@ -1115,7 +1138,7 @@ fn exhaust_physical_plans(
 
             // Go's MPP head runs before `getHashJoins`; a hint conflict
             // clears the join's hints for everything after it.
-            let mut prefer_join_type = op.prefer_join_type;
+            let mut prefer_join_type = ctx.prefer_join_type(op);
             let mpp_joins = match super::mpp_join::mpp_join_head(op, plan, prop, &mut prefer_join_type, ctx) {
                 super::mpp_join::MppJoinHead::Return(joins, hint_can_work) => return Ok((one(joins).0, hint_can_work)),
                 super::mpp_join::MppJoinHead::Continue(joins) => joins,
@@ -1448,6 +1471,7 @@ fn exhaust_physical_plans(
                 let physical = match strategy {
                     JoinStrategy::Hash(shape) => {
                         PhysicalPlan::HashJoin(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalHashJoin {
+                            runtime_filter_list: Vec::new(),
                             base: {
                                 let mut base = base;
                                 // Go's `Init` stores the physical join's own TP.
@@ -1623,7 +1647,7 @@ fn exhaust_physical_plans(
                         hash_hints.forced && tidb_hash_join(candidate)
                     } else {
                         matches!(candidate, PhysicalPlan::MergeJoin(_))
-                            && logical_join_hint_applies(plan, candidate)
+                            && logical_join_hint_applies(ctx, plan, candidate)
                     }
                 }) {
                     joins.retain(|candidate| {
@@ -1739,6 +1763,7 @@ fn exhaust_physical_plans(
             base.set_children_req_props(vec![Some(outer_prop), Some(inner_prop)]);
             let apply = tidb_planner_core_operator_physicalop::PhysicalApply {
                 hash_join: tidb_planner_core_operator_physicalop::PhysicalHashJoin {
+                    runtime_filter_list: Vec::new(),
                     base,
                     concurrency: ctx.hash_join_concurrency,
                     join_type: op.join.join_type,
@@ -2193,7 +2218,16 @@ fn find_best_task_uncached(
     new_prop.index_join_prop = prop.index_join_prop.clone();
     // Enumeration still uses the same request and needs its scan constraints.
     new_prop.skip_scan_info = prop.skip_scan_info.clone();
-    let (mut plans_fits_prop, hint_works_with_prop) = exhaust_physical_plans(plan, &new_prop, ctx)?;
+    // Go `canPassNullsHighProp`: whether the operator passes a NULLs-high sort
+    // property (`SortItem::nulls_high`) to its child unchanged. Operators that
+    // order or merge rows themselves (merge join, stream agg, union scan...)
+    // only know the default NULL order, so they must not receive one.
+    let can_pass_nulls_high = matches!(plan, LogicalPlan::Selection(_) | LogicalPlan::Projection(_));
+    let (mut plans_fits_prop, hint_works_with_prop) = if new_prop.has_nulls_high() && !can_pass_nulls_high {
+        (Vec::new(), true)
+    } else {
+        exhaust_physical_plans(plan, &new_prop, ctx)?
+    };
     if !hint_works_with_prop
         && !new_prop.is_sort_item_empty()
         && new_prop.index_join_prop.is_none()
@@ -2273,6 +2307,7 @@ fn find_best_task_4_logical_mem_table(
             ctx.expression_evaluator,
             ctx.mpp_warning_sink,
             &crate::task_attach::CoreTaskAttacher,
+            None,
         );
     }
 
@@ -2361,42 +2396,9 @@ fn sort_items_to_by_items(items: &[tidb_planner_property::SortItem]) -> Vec<tidb
         .map(|item| tidb_expression_aggregation::ByItems {
             expr: tidb_expr::expression::Expression::Column(item.col.clone()),
             desc: item.desc,
+            nulls_high: item.nulls_high,
         })
         .collect()
-}
-
-/// Go `matchProperty`'s verdict for one access path: whether it delivers the
-/// required order, and the index columns whose per-range constants force the
-/// reader to merge-sort the range groups (`AccessPath.GroupByColIdxs`) and
-/// those groups (`AccessPath.GroupedRanges`).
-pub(super) struct OrderMatch {
-    pub result: tidb_planner_property::PhysicalPropMatchResult,
-    pub group_by_col_idxs: Vec<usize>,
-    pub grouped_ranges: Vec<tidb_ranger::types::Ranges>,
-    /// Go `matchProperty`'s second answer (dbbbaf900ca): the index columns
-    /// satisfying the sort items, in sort-item order; empty for a failed
-    /// match and for the integer-handle path.
-    pub matched_cols: Vec<tidb_expr::column::Column>,
-}
-
-impl OrderMatch {
-    pub(super) const NOT_MATCHED: Self = Self {
-        result: tidb_planner_property::PhysicalPropMatchResult::NotMatched,
-        group_by_col_idxs: Vec::new(),
-        grouped_ranges: Vec::new(),
-        matched_cols: Vec::new(),
-    };
-
-    pub(super) fn matched(&self) -> bool {
-        self.result.matched()
-    }
-
-    /// Go `convertToBatchPointGet`: "we don't try to satisfy the sort
-    /// property with an extra merge sort", which more than one point needs.
-    fn allows_point_get(&self, points: usize) -> bool {
-        points == 1
-            || self.result != tidb_planner_property::PhysicalPropMatchResult::MatchedNeedMergeSort
-    }
 }
 
 /// Go `BatchPointGetPlan.PrunePartitionsAndValues` under `SinglePartition`: a
@@ -2414,296 +2416,20 @@ fn ranges_of_single_partition(
         return ranges;
     };
     let offsets = offsets(table);
+    // `_tidb_rowid` names no column, so every key stays: it says nothing of
+    // its row's partition. (Go routes it as the first column's value and
+    // loses the rows that disagree.)
+    if offsets.is_empty() {
+        return ranges;
+    }
     let mut row = vec![tidb_datatype::Datum::Null; table.columns().len()];
     ranges.retain(|range| {
         for (offset, value) in offsets.iter().zip(&range.low_val) {
             row[*offset] = value.clone();
         }
-        table.row_partition_route(&row, ctx).is_some_and(|(_, id)| id == physical_id)
+        matches!(table.row_partition_route(&row, ctx), Ok(Some((_, id))) if id == physical_id)
     });
     ranges
-}
-
-/// Go `matchProperty`'s sort-item walk over `idxCols` (Cases 1-4) and the
-/// `GroupRangesByCols` group cap. `columns` carries each column with its
-/// prefix length, `fixed` the columns an equality condition pins (Go
-/// `ConstCols`).
-fn match_sort_items(
-    columns: &[(tidb_expr::column::Column, i64)],
-    const_cols: &[bool],
-    prop: &PhysicalProperty,
-    ranges: Option<&tidb_ranger::types::Ranges>,
-) -> OrderMatch {
-    if columns.len() < prop.sort_items.len() {
-        return OrderMatch::NOT_MATCHED;
-    }
-    let mut matched_cols = Vec::with_capacity(prop.sort_items.len());
-    let mut group_by_col_idxs = Vec::new();
-    let mut col_idx = 0;
-    for item in &prop.sort_items {
-        let mut found = false;
-        while let Some((column, length)) = columns.get(col_idx) {
-            // Case 1: the index column satisfies this sort item.
-            if *length == tidb_datatype::UNSPECIFIED_LENGTH && sort_item_matches_index_column(&item.col, column) {
-                found = true;
-                matched_cols.push(column.clone());
-                col_idx += 1;
-                break;
-            }
-            // Case 2: the accessed range on this index column is a single
-            // constant value (Go `path.ConstCols[colIdx]`); skip it.
-            if const_cols.get(col_idx).copied().unwrap_or(false) {
-                col_idx += 1;
-                continue;
-            }
-            // Case 3: a constant in each range respectively; skip the column
-            // but record it, because the ranges must be read as groups and
-            // merge-sorted.
-            let all_ranges_point = ranges.is_some_and(|ranges| ranges.iter().all(|range| {
-                range.low_val.len() > col_idx
-                    && range.high_val.len() > col_idx
-                    && range.low_val[col_idx]
-                        .compare(&range.high_val[col_idx], range.collators[col_idx])
-                        .is_ok_and(|order| order == std::cmp::Ordering::Equal)
-            }));
-            if all_ranges_point {
-                group_by_col_idxs.push(col_idx);
-                col_idx += 1;
-                continue;
-            }
-            // Case 4: this path cannot satisfy the sort item.
-            return OrderMatch::NOT_MATCHED;
-        }
-        if !found {
-            return OrderMatch::NOT_MATCHED;
-        }
-    }
-    if group_by_col_idxs.is_empty() {
-        return OrderMatch {
-            result: tidb_planner_property::PhysicalPropMatchResult::Matched,
-            group_by_col_idxs: Vec::new(),
-            grouped_ranges: Vec::new(),
-            matched_cols,
-        };
-    }
-    match property_range_groups(ranges.map_or(&[][..], |ranges| &ranges[..]), &group_by_col_idxs) {
-        None => OrderMatch::NOT_MATCHED,
-        Some(groups) if groups.is_empty() => OrderMatch {
-            result: tidb_planner_property::PhysicalPropMatchResult::Matched,
-            group_by_col_idxs: Vec::new(),
-            grouped_ranges: Vec::new(),
-            matched_cols,
-        },
-        Some(grouped_ranges) => OrderMatch {
-            result: tidb_planner_property::PhysicalPropMatchResult::MatchedNeedMergeSort,
-            group_by_col_idxs,
-            grouped_ranges,
-            matched_cols,
-        },
-    }
-}
-
-/// Go `matchProperty`'s Case 1 test (dbbbaf900ca): the index column is the
-/// sort column, or -- `EqualByExprAndID`, since several expression indexes
-/// repeating one expression each own a hidden generated column and the sort
-/// item was substituted with only one of them -- a generated column of the
-/// same expression with the same nullability (INSERT IGNORE can coerce NULL
-/// to a zero value in a NOT NULL generated column, so equal expressions
-/// alone do not guarantee equal ordering).
-pub(super) fn sort_item_matches_index_column(
-    sort_col: &tidb_expr::column::Column,
-    index_col: &tidb_expr::column::Column,
-) -> bool {
-    let not_null = |column: &tidb_expr::column::Column| {
-        column
-            .ret_type
-            .as_deref()
-            .is_some_and(|field_type| field_type.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL))
-    };
-    sort_col.unique_id == index_col.unique_id
-        || (not_null(sort_col) == not_null(index_col) && sort_col.equal_by_expr_and_id_column(index_col))
-}
-
-/// Go `GroupRangesByCols` plus `matchProperty`'s `maxGroupCount`: the range
-/// groups the ranges form on the group-by columns (ranges that agree on them
-/// are one group, keyed by the value encoding with collation ignored).
-/// `None` means the path cannot take the merge sort -- the encoding failed,
-/// or Go's cap is exceeded. Multiple ranges fit one cop task but groups are
-/// forced apart, so the cap bounds that overhead.
-pub(super) fn property_range_groups(
-    ranges: &[tidb_ranger::types::Range],
-    group_by_col_idxs: &[usize],
-) -> Option<Vec<tidb_ranger::types::Ranges>> {
-    // Multiple ranges can be put into one cop task. But when we group them,
-    // they are forced to be split into multiple cop tasks. This can cause
-    // large overhead besides the merge sort operation itself.
-    const MAX_GROUP_COUNT: usize = 2048;
-    let groups = group_ranges_by_cols(ranges, group_by_col_idxs).ok()?;
-    (groups.len() <= MAX_GROUP_COUNT).then_some(groups)
-}
-
-/// Go `GroupRangesByCols`: ranges that agree on the group-by columns form
-/// one group. Go collects a map's values, so its group order is
-/// unspecified; the first-appearance order used here is one valid order.
-///
-/// The grouping holds only where those columns have one value in each range.
-/// New parameters can break that: `c = ? OR c = ?` has two point ranges for
-/// (1, 3) and one range [1,2] for (1, 2).
-///
-/// # Errors
-/// A range that is not a point on a group column, with which a cached plan is
-/// abandoned and the statement planned again; or a value that does not encode.
-pub fn group_ranges_by_cols(
-    ranges: &[tidb_ranger::types::Range],
-    group_by_col_idxs: &[usize],
-) -> Result<Vec<tidb_ranger::types::Ranges>, String> {
-    let mut positions: hashbrown::HashMap<Vec<u8>, usize> = hashbrown::HashMap::new();
-    let mut groups: Vec<tidb_ranger::types::Ranges> = Vec::new();
-    for range in ranges {
-        let datums = group_by_col_idxs
-            .iter()
-            .map(|&index| {
-                range_col_is_point(range, index)
-                    .then(|| range.low_val[index].clone())
-                    .ok_or_else(|| format!("unexpected range {} when grouping by index column {index}", range.to_display_string()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        // We just use it to group the values, so any time zone is ok.
-        let key = tidb_codec::encode_value(&datums).map_err(|error| format!("{error:?}"))?;
-        let position = *positions.entry(key).or_insert_with(|| {
-            groups.push(Vec::new());
-            groups.len() - 1
-        });
-        groups[position].push(range.clone());
-    }
-    Ok(groups)
-}
-
-/// Go `rangeColIsPoint`: whether the range restricts index column `index` to
-/// one value.
-fn range_col_is_point(range: &tidb_ranger::types::Range, index: usize) -> bool {
-    let (Some(low), Some(high)) = (range.low_val.get(index), range.high_val.get(index)) else {
-        return false;
-    };
-    let collation = range.collators.get(index).copied().unwrap_or(tidb_charset::Collation::Binary);
-    matches!(low.compare(high, collation), Ok(std::cmp::Ordering::Equal))
-}
-
-/// The ranges Case 3 may group. A correlated access condition's ranges are
-/// rebuilt per outer row at execution, so the plan-time groups would be stale;
-/// such a path keeps the Sort instead.
-fn grouping_ranges<'a>(
-    ds: &tidb_planner_core_operator_logicalop::DataSource,
-    ranges: Option<&'a tidb_ranger::types::Ranges>,
-) -> Option<&'a tidb_ranger::types::Ranges> {
-    ranges.filter(|_| {
-        !tidb_expr::expr_util::predicates::contain_correlated_column(&ds.pushed_down_conds)
-    })
-}
-
-/// Whether the table handle columns deliver the required order. Go
-/// `matchProperty` checks integer handles directly and common-handle prefixes
-/// through the schema columns retained after pruning.
-pub(super) fn table_path_matches_order(
-    ds: &tidb_planner_core_operator_logicalop::DataSource,
-    prop: &PhysicalProperty,
-    ranges: Option<&tidb_ranger::types::Ranges>,
-) -> OrderMatch {
-    // Go `matchProperty`: "TableScan with cluster table can't keep order."
-    if ds.is_cluster_table && !prop.sort_items.is_empty() {
-        return OrderMatch::NOT_MATCHED;
-    }
-    if ds.handle_is_int {
-        let Some(pk_col) = ds.handle_cols.first() else {
-            return OrderMatch::NOT_MATCHED;
-        };
-        let [item] = prop.sort_items.as_slice() else {
-            return OrderMatch::NOT_MATCHED;
-        };
-        if item.col.unique_id != pk_col.unique_id {
-            return OrderMatch::NOT_MATCHED;
-        }
-        // Go: the integer-handle path returns no column mapping.
-        return OrderMatch {
-            result: tidb_planner_property::PhysicalPropMatchResult::Matched,
-            group_by_col_idxs: Vec::new(),
-            grouped_ranges: Vec::new(),
-            matched_cols: Vec::new(),
-        };
-    }
-    let (all_same, _) = prop.all_same_order();
-    if !all_same || prop.sort_items.is_empty() {
-        return OrderMatch::NOT_MATCHED;
-    }
-    let columns = ds
-        .common_handle_cols
-        .iter()
-        .zip(&ds.common_handle_lens)
-        .map(|(column, length)| (column.clone(), *length))
-        .collect::<Vec<_>>();
-    // Go `path.ConstCols` of the common-handle table path
-    // (`detachCondAndBuildRangeForPath`, `markConstCol`), by position.
-    let const_cols = match ds.tikv_table_path() {
-        Some(path) => columns
-            .iter()
-            .enumerate()
-            .map(|(position, (column, _))| {
-                path.const_cols.get(position).copied().unwrap_or(false)
-                    || path.const_col_ids.contains(&column.unique_id)
-            })
-            .collect(),
-        None => Vec::new(),
-    };
-    match_sort_items(&columns, &const_cols, prop, grouping_ranges(ds, ranges))
-}
-
-pub(super) fn index_path_matches_order(
-    ds: &tidb_planner_core_operator_logicalop::DataSource,
-    index: &tidb_model::GoShared<tidb_model::IndexInfo>,
-    prop: &PhysicalProperty,
-    ranges: Option<&tidb_ranger::types::Ranges>,
-) -> OrderMatch {
-    let (all_same, _) = prop.all_same_order();
-    if prop.is_sort_item_empty() || !all_same {
-        return OrderMatch::NOT_MATCHED;
-    }
-    // Go's `idxCols`: the leading resolved index columns plus the integer
-    // handle `fillIndexPath` appends to a non-unique index, whose entries
-    // really are ordered by (index columns, handle).
-    let mut columns = ds.index_range_columns(index);
-    // A non-unique secondary index on a common-handle table stores
-    // (index columns, handle columns); Go extends `idxCols` with the handle
-    // columns the index does not hold -- except where a v0 handle keeps
-    // collation sort keys instead of values.
-    if !index.read().unique
-        && !index.read().primary
-        && !ds.common_handle_cols.is_empty()
-        && ds.index_info_2_full_cols(index).iter().all(Option::is_some)
-        && !ds.has_v0_new_collation_string_handle()
-    {
-        for (handle, length) in ds.common_handle_cols.iter().zip(&ds.common_handle_lens) {
-            if !columns
-                .iter()
-                .any(|(column, _)| column.unique_id == handle.unique_id)
-            {
-                columns.push((handle.clone(), *length));
-            }
-        }
-    }
-    // Go `path.ConstCols`: the ranger's single values and `markConstCol`'s
-    // marks, by position in the path's `IdxCols`.
-    let const_cols = match ds.path_by_index_id(index.read().id) {
-        Some(path) => columns
-            .iter()
-            .enumerate()
-            .map(|(position, (column, _))| {
-                path.const_cols.get(position).copied().unwrap_or(false)
-                    || path.const_col_ids.contains(&column.unique_id)
-            })
-            .collect(),
-        None => Vec::new(),
-    };
-    match_sort_items(&columns, &const_cols, prop, grouping_ranges(ds, ranges))
 }
 
 /// Go `AddExtraPhysTblIDColumn`: appends the partition id an index entry or
@@ -2730,22 +2456,6 @@ pub(super) fn add_extra_phys_tbl_id_column(
     column.orig_name = tidb_ast::Name::new_static("_tidb_tid");
     schema.push(column);
     true
-}
-
-/// Go's `GroupedRanges` rebuild (`if len(GroupByColIdxs) > 0 {
-/// GroupedRanges, err = GroupRangesByCols(...) }`): the ranges grouped by
-/// `group_by_col_idxs`, empty without them.
-///
-/// # Errors
-/// [`group_ranges_by_cols`]'s.
-pub fn grouped_ranges(
-    ranges: &[tidb_ranger::types::Range],
-    group_by_col_idxs: &[usize],
-) -> Result<Vec<tidb_ranger::types::Ranges>, String> {
-    if group_by_col_idxs.is_empty() {
-        return Ok(Vec::new());
-    }
-    group_ranges_by_cols(ranges, group_by_col_idxs)
 }
 
 /// Go `ds.HandleCols` as `util.HandleCols`: the integer handle's column, or
@@ -2967,7 +2677,7 @@ fn index_join_probe_access_rows_floor(
     }
     // This adjustment shares the Fix44855 switch with the NDV-based upper
     // bound, but defaults to ON: setting 44855:OFF disables both.
-    tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_44855);
+    tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_44855, "ON");
     if !ctx.index_join_access_rows_floor {
         return 0.0;
     }
@@ -3186,19 +2896,7 @@ fn index_join_candidate(
             candidate.count_after_access,
             ds.table_stats.as_ref(),
             full_idx_cols,
-            &state.map_or_else(Vec::new, |path| {
-                // Go `path.ConstCols`: the ranger's single values and
-                // `markConstCol`'s marks, by index position.
-                (0..full_idx_cols.len())
-                    .map(|position| {
-                        path.const_cols.get(position).copied().unwrap_or(false)
-                            || path
-                                .idx_cols
-                                .get(position)
-                                .is_some_and(|(column, _)| path.const_col_ids.contains(&column.unique_id))
-                    })
-                    .collect()
-            }),
+            state.map_or(&[], |path| &path.const_cols),
             &core.idx_off2_key_off,
             core.index_join_cols,
         );
@@ -3390,8 +3088,20 @@ fn index_join_int_pk_info(
     })
 }
 
+/// Go `splitLargeInListFiltersForIndexJoinProbe` as the index join's probe
+/// scans call it: the filters the scan may push down, then those TiDB keeps.
+fn keep_large_in_lists(
+    prop: &PhysicalProperty,
+    filters: tidb_expr::expression::SharedConditions,
+) -> (tidb_expr::expression::SharedConditions, Vec<tidb_expr::expression::Expression>) {
+    if prop.index_join_prop.is_none() {
+        return (filters, Vec::new());
+    }
+    tidb_planner_core_operator_physicalop::pushdown::split_large_in_list_filters_for_index_join_probe(filters)
+}
+
 /// Go `isPointGetPath`.
-fn is_point_get_path(path: &tidb_planner_util::path::AccessPath) -> bool {
+pub(super) fn is_point_get_path(path: &tidb_planner_util::path::AccessPath) -> bool {
     if path.ranges.is_empty() {
         return false;
     }
@@ -3457,7 +3167,18 @@ fn find_best_task_4_logical_data_source(
         ctx.expression_evaluator,
         ctx.mpp_warning_sink,
         &crate::task_attach::CoreTaskAttacher,
+        None,
     )?;
+    // Go `validateTableSamplePlan`: a sampled read answers in no order, and
+    // the order an enforcer would add is refused.
+    if ds.sample_info.is_some()
+        && !enforced.invalid()
+        && !matches!(enforced.plan(), Some(PhysicalPlan::TableSample(_)))
+    {
+        return Err(PlanError::from(
+            tidb_expr::expression_errors::ERR_INVALID_TABLE_SAMPLE.gen_with_stack_by_args(&["plan not supported".into()]),
+        ));
+    }
     if compare_task_cost(ctx.coster, &direct, &enforced)? {
         return Ok(direct);
     }
@@ -4028,18 +3749,21 @@ fn find_best_task_4_logical_data_source_paths(
     // Go `skylinePruning` (5d9691285f3): a skip-scan request needs a plain
     // TiKV read of an analyzed table, priced at the grouping prefix's NDV.
     let skip_scan_ndv = if prop.skip_scan_info.is_some() {
-        if prop.is_flash_prop()
-            || ds.is_for_update_read
-            || ds.sample_info.is_some()
-            || ds.prefer_store_type & tidb_planner_core_operator_logicalop::data_source::PREFER_TIFLASH != 0
-            || !ds.all_conds.is_empty()
-            || !ds.pushed_down_conds.is_empty()
-            || !ctx.isolation_read.tikv
-        {
+        if !super::skip_scan::skip_scan_skyline_checking(ds, prop, ctx.isolation_read.tikv) {
+            super::skip_scan::warn_skip_scan_before_path_matching(
+                ds,
+                "the query does not meet the Skip Scan requirements",
+                ctx.mpp_warning_sink,
+            );
             return Ok(Task::invalid_task());
         }
         let ndv = super::skip_scan::estimate_skip_scan_ndv(ds, &prop.sort_items, ctx.group_ndv_skew_ratio);
         if !(ndv > 0.0) {
+            super::skip_scan::warn_skip_scan_before_path_matching(
+                ds,
+                "statistics for the grouping columns are unavailable",
+                ctx.mpp_warning_sink,
+            );
             return Ok(Task::invalid_task());
         }
         Some(ndv)
@@ -4071,8 +3795,6 @@ fn find_best_task_4_logical_data_source_paths(
     }
     let ordinary = |path: &&tidb_planner_util::path::AccessPath| {
         path.partial_index_paths.is_empty() && path.partial_alternative_index_paths.is_empty()
-            // Go `skylinePruning`: a skip-scan request keeps the matching paths.
-            && (skip_scan_ndv.is_none() || super::skip_scan::matches_skip_scan_path(ds, path, prop))
     };
     // Declared first: `ordinary_paths` borrows from it.
     let pruned_paths;
@@ -4081,6 +3803,9 @@ fn find_best_task_4_logical_data_source_paths(
     } else {
         ds.possible_paths_or_all_iter().filter(ordinary).collect()
     };
+    // Go `skylinePruning`: a skip-scan request keeps the matching paths.
+    let skip_scan_hinted = skip_scan_ndv.is_some()
+        && super::skip_scan::retain_skip_scan_paths(ds, &mut ordinary_paths, prop, ctx.mpp_warning_sink);
     let preparation = super::candidate_preparation::prepare_access_paths(
         ds, &ordinary_paths, prop, ctx, table_pseudo,
     );
@@ -4180,8 +3905,9 @@ fn find_best_task_4_logical_data_source_paths(
                 }
                 // Go `convertToTableScan` refuses a scan against an order
                 // hint; `convertToPointGet`, tried first, does not look at it.
-                let order_refused = (!ordered && path.force_keep_order)
-                    || (ordered && path.force_no_keep_order);
+                // Nor does an index join's probe (`getBestIndexJoinInnerTaskByProp`).
+                let order_refused = prop.index_join_prop.is_none()
+                    && ((!ordered && path.force_keep_order) || (ordered && path.force_no_keep_order));
                 // Go `getBestIndexJoinInnerTaskByProp` builds the inner cop task
                 // whatever single/multi-read kind the parent asked for; only a
                 // root request converts it afterwards.
@@ -4192,14 +3918,10 @@ fn find_best_task_4_logical_data_source_paths(
                 let read_type_refused = cop_multi_read && prop.index_join_prop.is_none();
                 let keep_order = ordered;
                 let order_match = if keep_order {
-                    let ranges = ds
-                        .possible_access_paths
-                        .as_ref()
-                        .and_then(|_| ds.tikv_table_path())
-                        .filter(|_| prop.index_join_prop.is_none())
-                        .map(|path| &*path.ranges);
-                    let order_match = table_path_matches_order(ds, prop, ranges);
-                    if !order_match.matched() {
+                    let order_match = match_property(ds, path, prop);
+                    // Go `buildDataSource2TableScanByIndexJoinProp` keeps the
+                    // probe's order only under `PropMatched`.
+                    if !order_match.matched() || (prop.index_join_prop.is_some() && !order_match.allows_point_get(0)) {
                         continue 'paths;
                     }
                     order_match
@@ -4332,7 +4054,7 @@ fn find_best_task_4_logical_data_source_paths(
                             // Go passes ds.PossibleAccessPaths; once derived,
                             // each path's IdxCols equal Idx2ColUniqueIDs.
                             crate::stats::analyzed_filter_selectivity_in(
-                                stats,
+                                stats.hist_coll().map(std::convert::AsRef::as_ref),
                                 &residual_table_filters,
                                 &ctx.access_path_derivation_context(),
                                 None,
@@ -4437,6 +4159,12 @@ fn find_best_task_4_logical_data_source_paths(
                             && range.low_val == range.high_val
                             && range.low_val.iter().all(|value| !value.is_null())
                     })
+                    // Go: a partitioned table cannot turn `_tidb_rowid` into a
+                    // point get unless one partition is named.
+                    && (ds.partition_definition_ids().is_empty()
+                        || ds.pk_is_handle()
+                        || common_handle.is_some()
+                        || ds.partition_names.len() == 1)
                     && (ds.partition_definition_ids().is_empty()
                         || ds.physical_table_id != ds.table_id()
                         || explicit_physical_id.is_some()
@@ -4483,6 +4211,13 @@ fn find_best_task_4_logical_data_source_paths(
                     let routed_partition = !ds.partition_definition_ids().is_empty()
                         && ds.physical_table_id == ds.table_id()
                         && (ds.pk_is_handle() || common_handle.is_some() || explicit_physical_id.is_some());
+                    let access_cols = if common_handle.is_some() {
+                        tidb_planner_core_operator_physicalop::PointAccessCols::Index(std::sync::Arc::new(
+                            table_path.idx_cols.iter().map(|(column, _)| column.clone()).collect(),
+                        ))
+                    } else {
+                        tidb_planner_core_operator_physicalop::PointAccessCols::Row(ds.table_columns.clone())
+                    };
                     let mut point = if ranges.len() == 1 {
                         PhysicalPlan::PointGet(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PointGetPlan {
                             masking_exprs: None,
@@ -4495,7 +4230,7 @@ fn find_best_task_4_logical_data_source_paths(
                                 partition_idx: None,
                             }),
                             index_id: None,
-                            access_cols: Some(ds.table_columns.clone()),
+                            access_cols: Some(access_cols),
                             ranges: ranges.into_inner(),
                             range_rebuild: table_range_rebuild(ds, table_path, &table_access_conds)
                                 .map(tidb_planner_core_operator_physicalop::range_rebuild::PointRangeRebuild::Table),
@@ -4510,7 +4245,7 @@ fn find_best_task_4_logical_data_source_paths(
                             base: point_base,
                             table_id: explicit_physical_id.unwrap_or(ds.physical_table_id),
                             index_id: None,
-                            access_cols: Some(ds.table_columns.clone()),
+                            access_cols: Some(access_cols),
                             ranges: ranges_of_single_partition(
                                 ds,
                                 explicit_physical_id.unwrap_or(ds.physical_table_id),
@@ -4565,11 +4300,14 @@ fn find_best_task_4_logical_data_source_paths(
                     continue 'paths;
                 }
                 base.base.set_id(ctx.allocator.alloc());
-                let (table_filters, root_task_conds) = tidb_planner_core_operator_physicalop::pushdown::split_scan_filters(
+                let (table_filters, mut root_task_conds) = keep_large_in_lists(prop, table_filters);
+                let (table_filters, refused_filters) = tidb_planner_core_operator_physicalop::pushdown::split_scan_filters(
                     table_filters, tidb_kv::store_type::StoreType::TiKv,
                     &ctx.expr_pushdown_blacklist,
                     &tidb_planner_core_operator_physicalop::enforce::push_down_reporter(ctx.mpp_warning_sink),
                 );
+                let has_refused_filters = !refused_filters.is_empty();
+                root_task_conds.extend(refused_filters);
                 // Go `PhysicalTableScan.IsFullScan`: `len(p.RangeInfo) > 0 ||
                 // p.haveCorCol()` short-circuits to "not full" before the
                 // ranges are even inspected. An index-join inner probe's
@@ -4610,6 +4348,7 @@ fn find_best_task_4_logical_data_source_paths(
                     None => None,
                 };
                 let scan = PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
+                    runtime_filter_list: Vec::new(),
                     // Go `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
                     used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
                     handle_idx: Vec::new(),
@@ -4688,6 +4427,7 @@ fn find_best_task_4_logical_data_source_paths(
                     )),
                     skip_scan: false,
                     skip_scan_prefix_column_count: 0,
+                    skip_scan_hinted: false,
                 }));
                 let table_plan = if table_filters.is_empty() {
                     scan
@@ -4711,7 +4451,7 @@ fn find_best_task_4_logical_data_source_paths(
                     // from the DataSource's post-filter estimate.
                     selection_base
                         .base
-                        .set_stats(if !root_task_conds.is_empty() {
+                        .set_stats(if has_refused_filters {
                             ctx.pushed_filter_stats(ds, scan.stats_info(), &table_filters)
                         } else if prop.index_join_prop.is_some() {
                             stats
@@ -4765,19 +4505,7 @@ fn find_best_task_4_logical_data_source_paths(
                     .index
                     .as_ref()
                     .filter(|index| index.read().vector_info.is_some());
-                let matched = match (&prop.vector_prop.search_info, vector_index) {
-                    (Some(vs), Some(index)) => {
-                        let index = index.read();
-                        let column_id = index.columns.get(0).and_then(|column| {
-                            let offset = usize::try_from(column.read().offset).ok()?;
-                            ds.table_info.as_ref()?.read().columns.get(offset).map(|column| column.read().id)
-                        });
-                        column_id == Some(vs.column.id)
-                            && tidb_model::indexable_fn_name_to_distance_metric(&vs.distance_fn_name.to_lowercase())
-                                == index.vector_info.as_ref().map(|info| info.read().distance_metric.clone()).as_deref()
-                    }
-                    _ => table_path_matches_order(ds, prop, None).matched(),
-                };
+                let matched = match_property(ds, path, prop).matched();
                 if keep_order && !matched {
                     continue 'paths;
                 }
@@ -4865,6 +4593,7 @@ fn find_best_task_4_logical_data_source_paths(
                     tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableScanKind::Range
                 };
                 let mut scan = tidb_planner_core_operator_physicalop::PhysicalTableScan {
+                    runtime_filter_list: Vec::new(),
                     // Go `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
                     used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
                     handle_idx: Vec::new(),
@@ -4911,6 +4640,7 @@ fn find_best_task_4_logical_data_source_paths(
                     )),
                     skip_scan: false,
                     skip_scan_prefix_column_count: 0,
+                    skip_scan_hinted: false,
                 };
                 // Go `convertToTableScan`'s MPP arm: the vector index the
                 // property matched answers the TopN's ANN query, so the scan
@@ -4952,6 +4682,7 @@ fn find_best_task_4_logical_data_source_paths(
                         tbl_col_hists.map_or(0, |hist_coll| hist_coll.realtime_count()),
                         &ds.ast_index_hints,
                         ctx.enable_late_materialization,
+                        &ds.tiflash_lm_filter_column_ids,
                         &|conds| {
                             table_stats.as_ref().and_then(|stats| {
                                 crate::stats::analyzed_filter_selectivity_with_evaluator(
@@ -5132,14 +4863,15 @@ fn find_best_task_4_logical_data_source_paths(
                 }
                 // Go `buildDataSource2IndexScanByIndexJoinProp`: an index-join
                 // probe keeps order only when `matchProperty` matches.
-                let probe_order_match = (prop.index_join_prop.is_some() && ordered).then(|| {
-                    index_path_matches_order(ds, source_index, prop, index_join_probe.is_none().then_some(&ranges))
-                });
+                let probe_order_match = (prop.index_join_prop.is_some() && ordered).then(|| match_property(ds, path, prop));
                 // Go `getBestIndexJoinInnerTaskByProp`: this path bypasses
                 // normal property enforcement, so an ordered parent such as
                 // StreamAgg must not consume a probe task that cannot
                 // preserve the required order.
-                if probe_order_match.as_ref().is_some_and(|order_match| !order_match.matched()) {
+                if probe_order_match
+                    .as_ref()
+                    .is_some_and(|order_match| order_match.result != tidb_planner_property::PhysicalPropMatchResult::Matched)
+                {
                     continue 'paths;
                 }
                 let keep_order = match &probe_order_match {
@@ -5156,17 +4888,13 @@ fn find_best_task_4_logical_data_source_paths(
                 }
                 // Go `convertToIndexScan` refuses a scan against an order
                 // hint; `convertToPointGet`, tried first, does not look at it.
-                let order_refused = (!keep_order && path.force_keep_order)
-                    || (keep_order && path.force_no_keep_order);
+                // Nor does an index join's probe (`getBestIndexJoinInnerTaskByProp`).
+                let order_refused = prop.index_join_prop.is_none()
+                    && ((!keep_order && path.force_keep_order) || (keep_order && path.force_no_keep_order));
                 let order_match = if let Some(order_match) = probe_order_match {
                     if order_match.matched() { order_match } else { OrderMatch::NOT_MATCHED }
                 } else if ordered {
-                    let order_match = index_path_matches_order(
-                        ds,
-                        source_index,
-                        prop,
-                        index_join_probe.is_none().then_some(&ranges),
-                    );
+                    let order_match = match_property(ds, path, prop);
                     if !order_match.matched() {
                         continue 'paths;
                     }
@@ -5395,11 +5123,11 @@ fn find_best_task_4_logical_data_source_paths(
                                     partition_idx: None,
                                 }),
                             index_id: Some(source_index.read().id),
-                            access_cols: Some(if single_scan {
+                            access_cols: Some(tidb_planner_core_operator_physicalop::PointAccessCols::Index(if single_scan {
                                 std::sync::Arc::new(index_cols)
                             } else {
                                 ds.table_columns.clone()
-                            }),
+                            })),
                             ranges: ranges.to_vec(),
                             range_rebuild: index_range_rebuild
                                 .clone()
@@ -5415,11 +5143,11 @@ fn find_best_task_4_logical_data_source_paths(
                             base: point_base,
                             table_id: ds.physical_table_id,
                             index_id: Some(source_index.read().id),
-                            access_cols: Some(if single_scan {
+                            access_cols: Some(tidb_planner_core_operator_physicalop::PointAccessCols::Index(if single_scan {
                                 std::sync::Arc::new(index_cols)
                             } else {
                                 ds.table_columns.clone()
-                            }),
+                            })),
                             ranges: ranges_of_single_partition(
                                 ds,
                                 ds.physical_table_id,
@@ -5597,7 +5325,7 @@ fn find_best_task_4_logical_data_source_paths(
                     // larger than (total row count / NDV of join key
                     // columns)": only the join-key columns that are not a
                     // prefix column count.
-                    tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_44855);
+                    tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_44855, "OFF");
                     let upper_bound = if ctx.index_join_row_count_upper_bound {
                         let used_columns = probe
                             .core
@@ -5634,7 +5362,7 @@ fn find_best_task_4_logical_data_source_paths(
                         }
                         table_stats.as_ref().and_then(|stats| {
                             crate::stats::analyzed_filter_selectivity_in(
-                                stats, filters, &ctx.access_path_derivation_context(), None, Some(&record_used_item),
+                                stats.hist_coll().map(std::convert::AsRef::as_ref), filters, &ctx.access_path_derivation_context(), None, Some(&record_used_item),
                             )
                         }).filter(|ratio| *ratio > 0.0)
                             .unwrap_or(tidb_planner_core_cost::SELECTION_FACTOR)
@@ -5720,6 +5448,7 @@ fn find_best_task_4_logical_data_source_paths(
                     desc,
                     ranges: ranges.clone(),
                     group_by_col_idxs: order_match.group_by_col_idxs.clone(),
+                    nulls_high_col_idxs: order_match.nulls_high_col_idxs.clone(),
                     grouped_ranges: order_match.grouped_ranges.clone(),
                     // Go `convertToIndexScan`: "keep order between partitions
                     // (only required for a local index)" and "between range
@@ -5763,7 +5492,11 @@ fn find_best_task_4_logical_data_source_paths(
                     pk_is_handle_col: ds.pk_is_handle().then(|| ds.handle_cols.first().cloned()).flatten(),
                     skip_scan: false,
                     skip_scan_prefix_column_count: 0,
+                    skip_scan_hinted: false,
                 }));
+                let (index_filters, mut large_in_lists) = keep_large_in_lists(prop, index_filters);
+                let (table_filters, large_in_lists_of_table) = keep_large_in_lists(prop, table_filters);
+                large_in_lists.extend(large_in_lists_of_table);
                 let (table_filters, mut virtual_table_filters) =
                     tidb_planner_core_operator_physicalop::pushdown::split_virtual_column_filters(table_filters);
                 // Go `addPushedDownSelection4PhysicalIndexScan` splits only the
@@ -5845,6 +5578,7 @@ fn find_best_task_4_logical_data_source_paths(
                             }));
                         table_base.base.set_schema_shared(ds.base.base.schema_shared().cloned());
                         let table_scan = PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
+                            runtime_filter_list: Vec::new(),
                             // Go `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
                             used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
                             handle_idx: Vec::new(),
@@ -5891,6 +5625,7 @@ fn find_best_task_4_logical_data_source_paths(
                             ),
                             skip_scan: false,
                             skip_scan_prefix_column_count: 0,
+                            skip_scan_hinted: false,
                         }));
                         (Some(Box::new(table_scan)), rejected_table_filters)
                     }
@@ -5899,7 +5634,8 @@ fn find_best_task_4_logical_data_source_paths(
                 // index predicates, then the remaining rejected table predicates.
                 virtual_table_filters.append(&mut rejected_index_filters);
                 virtual_table_filters.extend(root_task_conds);
-                root_task_conds = virtual_table_filters;
+                large_in_lists.extend(virtual_table_filters);
+                root_task_conds = large_in_lists;
                 let index_plan = if index_filters.is_empty() && global_partition_filter.is_none() {
                     scan
                 } else {
@@ -6123,7 +5859,7 @@ fn find_best_task_4_logical_data_source_paths(
         // statistics.
         if let Some(ndv) = skip_scan_ndv {
             let applied = match &mut cop {
-                Task::Cop(cop) => super::skip_scan::apply_skip_scan_to_cop_task(prop.sort_items.len(), ndv, cop),
+                Task::Cop(cop) => super::skip_scan::apply_skip_scan_to_cop_task(prop.sort_items.len(), ndv, skip_scan_hinted, cop),
                 _ => false,
             };
             if !applied {
@@ -6440,6 +6176,16 @@ fn enumerate_physical_plans_4_task(
         let mut normal_prefer_task = Task::invalid_task();
         let mut hint_task = Task::invalid_task();
         let mut state = EnumerateState::default();
+        // Only an MPP exchange reads the dependencies, so only an MPP
+        // property derives them.
+        let fd = (add_enforcer
+            && prop.task_tp == TaskType::Mpp
+            && !ops.is_empty()
+            && !plan.children().is_empty()
+            && matches!(plan, LogicalPlan::Join(_) | LogicalPlan::Aggregation(_)))
+        .then(|| {
+            plan.extract_fd(tidb_planner_core_operator_physicalop::enforce::get_expr_ctx(ctx.mpp_warning_sink))
+        });
         for pp in ops {
             let child_len = ge.map_or(plan.children().len(), |ge| ge.memo.ge(ge.ge).inputs_len());
             let child_tasks = if matches!(plan, LogicalPlan::Sequence(_)) {
@@ -6494,6 +6240,7 @@ fn enumerate_physical_plans_4_task(
             // cop task before its parent can push LIMIT into the partials.
             let hint_applicable =
                 logical_hint_applies(
+                    ctx,
                     plan,
                     &pp,
                     child_is_cop,
@@ -6553,15 +6300,19 @@ fn enumerate_physical_plans_4_task(
             if !matches!(cur_task, Task::Root(_)) && prop.task_tp == TaskType::Root {
                 cur_task = cur_task.convert_to_root_task_in(ctx.allocator, ctx.expression_evaluator)?;
             }
+            // Go `applySkipScanHint`.
+            let hint_applicable =
+                hint_applicable || cur_task.plan().is_some_and(super::skip_scan::has_hinted_skip_scan);
             if add_enforcer {
                 cur_task = enforce_property_in(
-            prop,
-            cur_task,
-            ctx.allocator,
-            ctx.expression_evaluator,
-            ctx.mpp_warning_sink,
-            &crate::task_attach::CoreTaskAttacher,
-        )?;
+                    prop,
+                    cur_task,
+                    ctx.allocator,
+                    ctx.expression_evaluator,
+                    ctx.mpp_warning_sink,
+                    &crate::task_attach::CoreTaskAttacher,
+                    fd.as_ref(),
+                )?;
             }
             // A column-only NominalSort returns its ordered child task directly.
             // Rewriting that child here would invalidate the ORDER BY contract
@@ -6605,7 +6356,7 @@ fn enumerate_physical_plans_4_task(
         // "It means there is no hint or hint is not applicable. So record
         // hint warning if necessary."
         if !slice_is_hint && !slice_task.invalid() {
-            if let Some(warning) = record_warnings(plan, prop, add_enforcer) {
+            if let Some(warning) = record_warnings(plan, prop, add_enforcer, ctx) {
                 slice_task.append_warning(warning);
             }
         }
@@ -6630,7 +6381,12 @@ fn enumerate_physical_plans_4_task(
 
 /// Go `recordWarnings` (`exhaust_physical_plans.go:1332`): the warning an
 /// operator records when none of its hinted physical plans was applicable.
-fn record_warnings(plan: &LogicalPlan, prop: &PhysicalProperty, in_enforce: bool) -> Option<String> {
+fn record_warnings(
+    plan: &LogicalPlan,
+    prop: &PhysicalProperty,
+    in_enforce: bool,
+    ctx: &DispatchContext<'_>,
+) -> Option<String> {
     match plan {
         LogicalPlan::Aggregation(aggregation) => aggregation
             .prefer_agg_to_cop
@@ -6641,22 +6397,34 @@ fn record_warnings(plan: &LogicalPlan, prop: &PhysicalProperty, in_enforce: bool
         LogicalPlan::Limit(limit) => limit
             .prefer_limit_to_cop
             .then(|| "Optimizer Hint LIMIT_TO_COP is inapplicable".to_owned()),
-        LogicalPlan::Join(join) => record_index_join_hint_warnings(join, prop, in_enforce),
+        LogicalPlan::Join(join) => record_index_join_hint_warnings(join, plan, prop, in_enforce, ctx),
         _ => None,
     }
 }
 
-/// Go `recordIndexJoinHintWarnings` (`exhaust_physical_plans.go:1371`).
-///
-/// Go handles the MPP join hints first; the plan builder here reports a
-/// matched `BROADCAST_JOIN`/`SHUFFLE_JOIN` as invalid and never sets those
-/// preference bits, so only the index-join arm can fire.
+/// Go `recordIndexJoinHintWarnings` (`exhaust_physical_plans.go:1460`).
 fn record_index_join_hint_warnings(
     join: &tidb_planner_core_operator_logicalop::LogicalJoin,
+    plan: &LogicalPlan,
     prop: &PhysicalProperty,
     in_enforce: bool,
+    ctx: &DispatchContext<'_>,
 ) -> Option<String> {
     use tidb_hint::join_hint_flags as hint;
+    if ctx.prefer_join_type(join) == 0 {
+        return None;
+    }
+    // handle mpp join hints first.
+    if join.prefer_any(&[hint::SHUFFLE_JOIN, hint::BC_JOIN]) {
+        // "When MPP join enumeration is skipped because the subtree has no
+        // usable TiFlash path, exhaustPhysicalPlans4LogicalJoin has already
+        // recorded the hint warning directly."
+        if prop.index_join_prop.is_none() && !super::mpp_join::can_try_mpp_join_for_join(plan, ctx) {
+            return None;
+        }
+        let hint = if join.prefer_any(&[hint::SHUFFLE_JOIN]) { "shuffle_join" } else { "broadcast_join" };
+        return Some(format!("The join can not push down to the MPP side, the {hint}() hint is invalid"));
+    }
     if !join.prefer_any(&[
         hint::RIGHT_AS_INLJ_INNER,
         hint::RIGHT_AS_INLHJ_INNER,
@@ -6713,6 +6481,7 @@ fn task_type_satisfied(required: &PhysicalProperty, task: &Task) -> bool {
 }
 
 fn logical_hint_applies(
+    ctx: &DispatchContext<'_>,
     plan: &LogicalPlan,
     physical: &PhysicalPlan,
     child_is_cop: bool,
@@ -6720,7 +6489,7 @@ fn logical_hint_applies(
     child_is_mpp: bool,
     allow_distinct_agg_push_down: bool,
 ) -> bool {
-    if logical_join_hint_applies(plan, physical) {
+    if logical_join_hint_applies(ctx, plan, physical) {
         return true;
     }
     match plan {
@@ -6781,11 +6550,14 @@ fn normal_preference_applies(
 /// candidate and both child tasks have been built successfully.  A valid
 /// hinted task outranks ordinary candidates regardless of cost; multiple
 /// valid hinted tasks still compare by cost.
-fn logical_join_hint_applies(plan: &LogicalPlan, physical: &PhysicalPlan) -> bool {
+fn logical_join_hint_applies(ctx: &DispatchContext<'_>, plan: &LogicalPlan, physical: &PhysicalPlan) -> bool {
     use tidb_hint::join_hint_flags as hint;
     let LogicalPlan::Join(join) = plan else {
         return false;
     };
+    if ctx.prefer_join_type(join) == 0 {
+        return false;
+    }
     match physical {
         PhysicalPlan::MergeJoin(_) => join.prefer_any(&[hint::MERGE_JOIN]),
         PhysicalPlan::IndexJoin(index) => {
@@ -6806,6 +6578,15 @@ fn logical_join_hint_applies(plan: &LogicalPlan, physical: &PhysicalPlan) -> boo
             if force_left_to_build && force_right_to_build {
                 force_left_to_build = false;
                 force_right_to_build = false;
+            }
+            // Go `preferHashJoin`: "the priority is: shuffle join / broadcast
+            // join > normal hash join"; the build side hints of an MPP join
+            // are handled in the enumeration phase.
+            let shuffle = join.prefer_any(&[hint::SHUFFLE_JOIN]);
+            if shuffle || join.prefer_any(&[hint::BC_JOIN]) {
+                return hash.store_tp == tidb_kv::store_type::StoreType::TiFlash
+                    && hash.mpp_shuffle_join == shuffle
+                    && plan.base().has_tiflash();
             }
             let hash_hint = join.prefer_any(&[hint::HASH_JOIN]);
             if hash_hint && !force_left_to_build && !force_right_to_build {
@@ -6866,6 +6647,10 @@ mod tests {
 
         fn set_hint_warning(&self, message: &str) {
             self.0.borrow_mut().push(message.to_owned());
+        }
+
+        fn has_warning(&self, message: &str) -> bool {
+            self.0.borrow().iter().any(|warning| warning == message)
         }
 
         fn append_warning(&self, message: &str) {
@@ -7355,6 +7140,14 @@ mod tests {
         );
     }
 
+    /// The public column of an integer primary key that is the handle.
+    fn handle_column_info() -> tidb_model::GoShared<tidb_model::ColumnInfo> {
+        let mut info = tidb_model::ColumnInfo { id: 1, state: tidb_model::SchemaState::PUBLIC, ..Default::default() };
+        info.field_type = tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong);
+        info.field_type.add_flags(tidb_datatype::FieldTypeFlags::PRI_KEY);
+        tidb_model::GoShared::new(info)
+    }
+
     #[test]
     fn a_handle_ordered_requirement_admits_a_keep_order_scan() {
         // `matchProperty`'s int-handle arm (`find_best_task.go:1082`): ONE
@@ -7372,11 +7165,14 @@ mod tests {
         let source = |ctx_alloc: &PlanIdAllocator| {
             let mut base = BaseLogicalPlan::new(ctx_alloc, "DataSource", 0);
             base.base.set_stats(Some(StatsInfo::new(50.0, [])));
+            let handle = Column::new(9, FieldType::new(FieldTypeCode::LongLong));
+            base.base.set_schema(Some(Schema { columns: vec![handle.clone()], ..Schema::default() }));
             LogicalPlan::DataSource(Box::new(DataSource {
             table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo { pk_is_handle: true, ..tidb_model::TableInfo::default() })),
                 base,
                 handle_is_int: true,
-                handle_cols: vec![Column::new(9, FieldType::new(FieldTypeCode::LongLong))],
+                columns: vec![handle_column_info()],
+                handle_cols: vec![handle],
                 all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
                 ..DataSource::default()
             }))
@@ -8071,6 +7867,12 @@ mod tests {
         let mut ctx = DispatchContext::new(&allocator, &coster, 1.0).with_column_ids(&column_ids);
         let build = |index_columns: Vec<tidb_model::IndexColumn>| {
             let mut base = BaseLogicalPlan::new(&allocator, "DataSource", 0);
+            let idx_cols = index_columns
+                .iter()
+                .map(|column| {
+                    (Column::new(11 + i64::from(column.offset), FieldType::new(FieldTypeCode::LongLong)), i64::from(column.length))
+                })
+                .collect();
             base.base.set_stats(Some(StatsInfo::new(50.0, [])));
             let index_0 = tidb_model::GoShared::new(tidb_model::IndexInfo {
                     id: 3,
@@ -8110,7 +7912,7 @@ mod tests {
                 ],
                 all_possible_access_paths: vec![
                     AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
-                    tidb_planner_util::path::AccessPath::index_path(index_0.clone()).into(),
+                    AccessPath { idx_cols, ..AccessPath::index_path(index_0.clone()) }.into(),
                 ],
                 ..DataSource::default()
             }))
@@ -8494,10 +8296,11 @@ mod tests {
         // Go `path.ConstCols`: `a = 1` pins the path's first column.
         let mut path = tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone());
         path.const_cols = vec![true, false];
+        path.idx_cols = source.index_range_columns(&source.table_indices()[0]);
         source.all_possible_access_paths = vec![path.into()];
         let order_by_b = PhysicalProperty::new(TaskType::Root, &tidb_planner_property::columns_with_unique_ids(&[12]), false, f64::MAX, false);
 
-        assert!(index_path_matches_order(&source, &source.table_indices()[0], &order_by_b, None).matched());
+        assert!(match_property(&source, &source.all_possible_access_paths[0], &order_by_b).matched());
     }
 
     #[test]
@@ -8536,11 +8339,12 @@ mod tests {
         // 1` pins its first column.
         let mut path = tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, true, None);
         path.const_cols = vec![true, false];
+        path.idx_cols = source.common_handle_cols.iter().cloned().map(|column| (column, UNSPECIFIED_LENGTH)).collect();
         source.all_possible_access_paths = vec![path.into()];
         let order_by_district =
             PhysicalProperty::new(TaskType::Root, &tidb_planner_property::columns_with_unique_ids(&[12]), false, f64::MAX, false);
 
-        assert!(table_path_matches_order(&source, &order_by_district, None).matched());
+        assert!(match_property(&source, &source.all_possible_access_paths[0], &order_by_district).matched());
     }
 
     #[test]
@@ -8624,14 +8428,15 @@ mod tests {
         let source = {
             let mut base = BaseLogicalPlan::new(&allocator, "DataSource", 0);
             base.base.set_stats(Some(StatsInfo::new(100.0, [])));
-            base.base
-                .set_schema(Some(tidb_expr::schema::Schema::default()));
+            let handle = Column::new(9, FieldType::new(FieldTypeCode::LongLong));
+            base.base.set_schema(Some(Schema { columns: vec![handle.clone()], ..Schema::default() }));
             LogicalPlan::DataSource(Box::new(DataSource {
             table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo { pk_is_handle: true, ..tidb_model::TableInfo::default() })),
                 base,
                 physical_table_id: 5,
                 handle_is_int: true,
-                handle_cols: vec![Column::new(9, FieldType::new(FieldTypeCode::LongLong))],
+                columns: vec![handle_column_info()],
+                handle_cols: vec![handle],
                 all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
                 ..DataSource::default()
             }))

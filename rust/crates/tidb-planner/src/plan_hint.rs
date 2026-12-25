@@ -305,10 +305,8 @@ impl HintContext<'_> {
                         "READ_FROM_STORAGE",
                         HintKind::ReadFromStorage {
                             qb_name: qb(),
-                            groups: vec![(
-                                "TIFLASH".to_owned(),
-                                vec![plain_table(&names.db, &names.table)],
-                            )],
+                            store: "TIFLASH".to_owned(),
+                            tables: vec![plain_table(&names.db, &names.table)],
                         },
                     ));
                     return;

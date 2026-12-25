@@ -168,18 +168,15 @@ fn field_type_compatibility_aliases_restore_like_go() {
     assert!(parse("create table t (a real precision)").is_err());
 }
 
-/// `parseFieldType` has one geometry storage type but accepts the reserved
-/// POINT/SPATIAL spellings and the identifier aliases from
-/// `geometryTypeNames`. Every accepted alias restores as `GEOMETRY`; the
-/// literal `GEOMETRY` token itself is intentionally not in that Go map and is
-/// rejected at the same parser boundary.
+/// Go `GeometryTypeName`: a geometry column keeps its subtype, and SPATIAL is
+/// not a type.
 #[test]
 fn field_type_geometry_aliases_restore_like_go() {
     assert_eq!(
-        r("create table t (a point,b spatial,c linestring,d polygon,e multipoint,f multilinestring,g multipolygon,h geometrycollection)"),
-        "CREATE TABLE `t` (`a` GEOMETRY,`b` GEOMETRY,`c` GEOMETRY,`d` GEOMETRY,`e` GEOMETRY,`f` GEOMETRY,`g` GEOMETRY,`h` GEOMETRY)"
+        r("create table t (a point,b geometry,c linestring,d polygon,e multipoint,f multilinestring,g multipolygon,h geometrycollection,i geomcollection)"),
+        "CREATE TABLE `t` (`a` POINT,`b` GEOMETRY,`c` LINESTRING,`d` POLYGON,`e` MULTIPOINT,`f` MULTILINESTRING,`g` MULTIPOLYGON,`h` GEOMCOLLECTION,`i` GEOMCOLLECTION)"
     );
-    assert!(parse("create table t (a geometry)").is_err());
+    assert!(parse("create table t (a spatial)").is_err());
 }
 
 /// Exact rows from `pkg/parser/parser_test.go:TestCompatTypes`. Keep this
@@ -383,17 +380,6 @@ fn go_test_type_field_type_rows_match() {
     assert!(parse("create table t (c1 set)").is_err());
 }
 
-/// `parseIntegerOptions` is an ordered state machine, not two optional
-/// keywords. Preserve the independent final flags, including the deliberately
-/// unusual but source-valid `ZEROFILL SIGNED` result.
-#[test]
-fn field_type_numeric_modifier_state_machine_matches_go() {
-    assert_eq!(
-        r("create table t (a int unsigned signed,b int signed unsigned,c int zerofill signed,d int zerofill signed unsigned,e boolean zerofill signed,f year(4) unsigned zerofill signed)"),
-        "CREATE TABLE `t` (`a` INT,`b` INT UNSIGNED,`c` INT ZEROFILL,`d` INT UNSIGNED ZEROFILL,`e` TINYINT(1) ZEROFILL,`f` YEAR(4))"
-    );
-}
-
 /// `pkg/parser/ddl_fieldtype_parser.go` does not have a generic comma-list
 /// production for field-type arguments. Integer/string/time/vector families
 /// accept at most one length, while FLOAT/DOUBLE/DECIMAL accept at most
@@ -487,10 +473,6 @@ fn field_type_binary_string_options_match_go_normal_form() {
 /// because the member was written as a binary literal.
 #[test]
 fn field_type_enum_set_binary_members_match_go() {
-    assert_eq!(
-        r("create table t(a enum(), b set())"),
-        "CREATE TABLE `t` (`a` ENUM(),`b` SET())"
-    );
     assert_eq!(
         r("create table t(a enum(x''), b set(b''))"),
         "CREATE TABLE `t` (`a` ENUM(''),`b` SET(''))"

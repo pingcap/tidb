@@ -148,17 +148,18 @@ impl NetworkCollector<'_> {
         request: &dyn crate::store::Request,
         response: &dyn std::any::Any,
         request_size: Option<u64>,
-    ) -> Option<u64> {
+        response_size: Option<u64>,
+    ) {
         let observe_replica_read = matches!(
             self.access_location,
             crate::kv::AccessLocationType::LocalZone | crate::kv::AccessLocationType::CrossZone
         ) && request.is_network_read_request();
         if !self.observes_traffic() && !observe_replica_read {
-            return None;
+            return;
         }
-        let size = crate::store::network_response_size(response);
+        let size = response_size.unwrap_or_else(|| crate::store::network_response_size(response));
         if size == 0 {
-            return Some(0);
+            return;
         }
         let cross_zone = self.access_location == crate::kv::AccessLocationType::CrossZone;
         let size_i64 = i64::try_from(size).unwrap_or(i64::MAX);
@@ -183,7 +184,6 @@ impl NetworkCollector<'_> {
                 self.access_location,
             );
         }
-        Some(size)
     }
 }
 
@@ -295,7 +295,7 @@ mod tests {
             AccessLocationType::LocalZone,
             EndpointType::TiKv,
         )
-        .on_response(&ordinary, &ordinary_response, None);
+        .on_response(&ordinary, &ordinary_response, None, None);
         let stale_in_before = crate::stats::stale_read_bytes("local", "in");
         collector(
             details.clone(),
@@ -303,7 +303,7 @@ mod tests {
             AccessLocationType::LocalZone,
             EndpointType::TiKv,
         )
-        .on_response(&stale, &stale_response, None);
+        .on_response(&stale, &stale_response, None, None);
         assert_eq!(details.snapshot().received_kv_total, 20);
         assert_eq!(details.snapshot().received_kv_cross_zone, 0);
         assert_eq!(
@@ -335,7 +335,7 @@ mod tests {
             EndpointType::TiFlash,
         );
         let request_size = mpp.on_request(&mpp_request);
-        mpp.on_response(&mpp_request, &mpp_response, request_size);
+        mpp.on_response(&mpp_request, &mpp_response, request_size, None);
         let snapshot = details.snapshot();
         assert_eq!(
             snapshot.sent_mpp_total,
@@ -371,7 +371,7 @@ mod tests {
             EndpointType::TiKv,
         );
         let request_size = follower_traffic.on_request(&follower);
-        follower_traffic.on_response(&follower, &response, request_size);
+        follower_traffic.on_response(&follower, &response, request_size, None);
         let after = crate::stats::read_request_bytes_samples("follower", "cross-zone");
         assert_eq!(after.0 - before.0, 1);
         assert_eq!(

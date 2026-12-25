@@ -52,7 +52,7 @@ impl Session {
         let tidb_ast::DmlStmt::ImportInto(stmt) = dml.into_inner() else {
             return Err(unknown("import query requires a SELECT"));
         };
-        let tidb_ast::ImportSource::Select { query, .. } = &stmt.source else {
+        let tidb_ast::ImportSource::Select(query) = &stmt.source else {
             return Err(unknown("import query requires a SELECT"));
         };
         let query = (**query).clone();
@@ -130,7 +130,7 @@ impl Session {
         // Preprocess the IMPORT INTO statement as it is, then plan its SELECT.
         tidb_planner::preprocess::check_param_marker(&import_stmt).map_err(DriverError::from)?;
         // Each statement starts with no related tables.
-        self.statement_handles.stmt_related_table_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        tidb_executor::compiler::CompilerSession::reset_statement_related_table_ids(self);
         let stmt = tidb_ast::Stmt::Dml(tidb_ast::NodeBox::new(tidb_ast::DmlStmt::ImportInto(Box::new(import_stmt))));
         // Go's preprocessor (`staleReadProcessor.OnSelectTable`) marks a
         // statement whose SELECT reads a table AS OF a time stale.
@@ -207,7 +207,7 @@ impl Session {
         // `StalenessTxnContextProvider` over `is`), and `SnapshotTS` /
         // `SnapshotInfoschema` are the query's.
         self.bind_snapshot(q.read_ts, is);
-        self.open_stale_transaction(q.read_ts, false)?;
+        self.open_stale_transaction(q.read_ts, false, false)?;
         Ok((tidb_ast::Stmt::Dml(tidb_ast::NodeBox::new(tidb_ast::DmlStmt::ImportInto(Box::new(import_stmt)))), node))
     }
 

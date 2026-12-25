@@ -312,7 +312,9 @@ impl AdmissibilityScan {
             | Expr::RawString(_)
             | Expr::CharsetString { .. }
             | Expr::Null
-            | Expr::Bool(_) => {}
+            | Expr::Bool(_)
+            // The sequence a NEXTVAL names (Go `TableNameExpr`).
+            | Expr::TableName(_) => {}
             // `_charset X'..'` is the same introduced literal one level down.
             Expr::CharsetBinary { value, .. } => self.walk(value),
 
@@ -394,6 +396,11 @@ impl AdmissibilityScan {
                     self.not_ga_func = true;
                     return;
                 }
+                // Go `*ast.JSONSumCrc32Expr`, whose ARRAY type is not a cast's.
+                if cast.style == tidb_ast::CastStyle::JsonSumCrc32 {
+                    self.walk(&cast.expr);
+                    return;
+                }
                 // An ordinary `*ast.FuncCastExpr` is not a function call, so
                 // it never meets the GA list -- `((cast(a as char(10))))` is
                 // ACCEPTED by Go, captured. The ARRAY form makes the key part
@@ -460,7 +467,8 @@ impl AdmissibilityScan {
 
             // Neither is a `FuncCallExpr` to Go's walk. A generated column
             // leaves them to the expression builder.
-            Expr::ParamMarker { .. } | Expr::Default(_) if self.gen_type == GenType::Column => {}
+            Expr::Default(_) => {}
+            Expr::ParamMarker { .. } if self.gen_type == GenType::Column => {}
             // Go `*ast.MatchAgainst` (2cceb0728ea): not allowed, its
             // children unvisited.
             Expr::MatchAgainst { .. } => self.match_against = true,

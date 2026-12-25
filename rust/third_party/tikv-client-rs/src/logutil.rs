@@ -304,8 +304,27 @@ fn go_field_name(json_name: &str) -> String {
 
 /// zap's `zap.Duration` value as TiDB's logger encodes it (Go
 /// `time.Duration.String()`), for structured log fields.
-pub(crate) fn go_duration(duration: std::time::Duration) -> String {
+pub fn go_duration(duration: std::time::Duration) -> String {
     crate::trace::format_go_duration(duration)
+}
+
+/// `units.HumanSize` of docker/go-units: four significant digits and a
+/// decimal unit.
+pub(crate) fn human_size(size: f64) -> String {
+    const UNITS: [&str; 9] = ["B", "kB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB"];
+    let (mut value, mut unit) = (size, 0);
+    while value >= 1000.0 && unit < UNITS.len() - 1 {
+        value /= 1000.0;
+        unit += 1;
+    }
+    // Go's `%.4g`.
+    let integer_digits = (value as u64).checked_ilog10().map_or(1, |digits| digits as usize + 1);
+    let text = format!("{value:.*}", 4_usize.saturating_sub(integer_digits));
+    let text = match text.contains('.') {
+        true => text.trim_end_matches('0').trim_end_matches('.'),
+        false => &text,
+    };
+    format!("{text}{}", UNITS[unit])
 }
 
 /// zap's `zap.Time` value as TiDB's logger encodes it: pingcap/log's
@@ -955,6 +974,25 @@ mod go_encoding_tests {
         assert_eq!(go_json_float(1e-7, 64), "1e-7");
         assert_eq!(go_json_float(0.25, 64), "0.25");
         assert_eq!(base64_std(b"ab"), "YWI=");
+    }
+
+    /// Answers of docker/go-units v0.5.0's `HumanSize`.
+    #[test]
+    fn human_size_matches_go_units() {
+        for (size, text) in [
+            (0.0, "0B"),
+            (1.0, "1B"),
+            (999.0, "999B"),
+            (1000.0, "1kB"),
+            (1024.0, "1.024kB"),
+            (12_345.0, "12.35kB"),
+            (999_990.0, "1000kB"),
+            (1_000_000.0, "1MB"),
+            (104_857_600.0, "104.9MB"),
+            (2_748_779_069_440.0, "2.749TB"),
+        ] {
+            assert_eq!(human_size(size), text);
+        }
     }
 
     #[test]

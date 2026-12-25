@@ -192,11 +192,20 @@ impl DecorrelateSolver {
         mut apply: LogicalApply,
         group_by_column: &mut BTreeSet<i64>,
     ) -> Result<LogicalPlan, PlanError> {
+        // Go: a LATERAL side reads the names a USING/NATURAL join merged away
+        // too.
         let outer_schema = apply
             .base()
             .children()
             .first()
-            .and_then(LogicalPlan::schema)
+            .and_then(|outer| {
+                let full = if apply.is_lateral {
+                    crate::plan_builder::from::find_join_full_schema(outer).map(|(schema, _)| schema)
+                } else {
+                    None
+                };
+                full.or_else(|| outer.schema())
+            })
             .cloned()
             .unwrap_or_default();
         let inner_schema = apply

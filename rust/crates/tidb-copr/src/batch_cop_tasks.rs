@@ -150,6 +150,7 @@ pub(crate) async fn build_batch_cop_tasks<S: tikv_client::PdClient>(
     mut ranges_for_each_physical_table: Vec<Ranges>,
     partition_ids: &[i64],
     ctx: &tidb_gocontext::Context,
+    requires_fts: bool,
     is_mpp: bool,
     balance_with_continuity: bool,
     balance_continuous_region_count: usize,
@@ -173,7 +174,7 @@ pub(crate) async fn build_batch_cop_tasks<S: tikv_client::PdClient>(
             )
             .await?);
         }
-        let tasks = if config.use_auto_scaler {
+        let tasks = if should_dispatch_to_auto_scaler_for_disaggregated_tiflash(&config, requires_fts) {
             build_batch_cop_tasks_consistent_hash(
                 store,
                 &ranges_for_each_physical_table,
@@ -198,6 +199,15 @@ pub(crate) async fn build_batch_cop_tasks<S: tikv_client::PdClient>(
     };
     let (tasks, warnings) = crate::cop_store::with_statement_kv_context(kv_context, build).await?;
     Ok((store_tasks(tasks, partition_ids, &mut ranges_for_each_physical_table), warnings))
+}
+
+/// Go `shouldDispatchToAutoScalerForDisaggregatedTiFlash`: whether a query's
+/// nodes come from the AutoScaler rather than from PD.
+fn should_dispatch_to_auto_scaler_for_disaggregated_tiflash(
+    config: &tidb_config::config_tree::config::Config,
+    requires_fts: bool,
+) -> bool {
+    config.use_auto_scaler && (!config.use_columnar || (requires_fts && !config.use_columnar_fts))
 }
 
 /// Go `bo.Backoff(tikv.BoTiFlashRPC(), err)`: `err` once the budget is spent
@@ -545,6 +555,7 @@ async fn build_batch_cop_tasks_core<S: tikv_client::PdClient>(
         }
 
         let mut regions_in_other_zones = Vec::new();
+        let mut needs_reload_on_send_fail = Vec::new();
         let mut all_region_infos = Vec::with_capacity(tasks.len());
         let mut store_task_map: BTreeMap<String, BatchCopTask> = BTreeMap::new();
         let mut store_ids_union = BTreeSet::new();
@@ -557,7 +568,23 @@ async fn build_batch_cop_tasks_core<S: tikv_client::PdClient>(
                 &mut regions_in_other_zones,
                 max_remote_read_count_allowed,
                 &tidb_zone,
-            )?;
+                &mut needs_reload_on_send_fail,
+            );
+            let region_info = match region_info {
+                Ok(region_info) => region_info,
+                Err(error) => {
+                    // We need to reload the region cache here to avoid the
+                    // failure throughout the region cache refresh TTL.
+                    crate::mpp_client::region_cache_on_send_fail_for_batch_regions(
+                        &*pd,
+                        rpc_stores[index].id,
+                        needs_reload_on_send_fail.into_iter(),
+                        &error,
+                    )
+                    .await;
+                    return Err(error);
+                }
+            };
             store_ids_union.extend(region_info.all_stores.iter().copied());
             let address = rpc_stores[index].address.clone();
             store_task_map
@@ -855,11 +882,13 @@ fn filter_accessible_stores_and_build_region_info(
     regions_in_other_zones: &mut Vec<u64>,
     max_remote_read_count_allowed: usize,
     tidb_zone: &str,
+    needs_reload_on_send_fail: &mut Vec<(tikv_client::RegionVerId, usize)>,
 ) -> Result<RegionInfo, String> {
     let (all_stores, needs_cross_zone_access) =
         filter_all_stores_according_to_tiflash_replica_read(all_stores, alive_stores, policy);
     if needs_cross_zone_access {
         regions_in_other_zones.push(task.region.region.id);
+        needs_reload_on_send_fail.push((task.region.ver_id(), task.region.region.peers.len()));
         if policy.is_closest_replicas()
             && regions_in_other_zones.len() > max_remote_read_count_allowed
         {
@@ -1416,5 +1445,23 @@ mod tests {
             ),
             (vec![3], false)
         );
+    }
+
+    /// Go `testUseColumnarFTSConfig`.
+    #[test]
+    fn a_full_text_query_keeps_to_the_autoscaler_unless_columnar_nodes_take_it() {
+        for bits in 0..16_u8 {
+            let bit = |index: u8| bits & (1 << index) != 0;
+            let (auto_scaler, columnar, columnar_fts, fts) = (bit(0), bit(1), bit(2), bit(3));
+            let mut config = tidb_config::config_tree::config::Config::default();
+            config.use_auto_scaler = auto_scaler;
+            config.use_columnar = columnar;
+            config.use_columnar_fts = columnar_fts;
+            assert_eq!(
+                should_dispatch_to_auto_scaler_for_disaggregated_tiflash(&config, fts),
+                auto_scaler && (!columnar || (fts && !columnar_fts)),
+                "{auto_scaler} {columnar} {columnar_fts} fts={fts}"
+            );
+        }
     }
 }

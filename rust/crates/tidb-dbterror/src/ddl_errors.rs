@@ -736,6 +736,20 @@ pub static ERR_UNSUPPORTED_TI_FLASH_OPERATION_FOR_UNSUPPORTED_CHARSET_TABLE: Laz
             "Unsupported `set TiFlash replica` settings for table contains %s charset",
         )
     });
+/// Source `dbterror.ErrTiFlashColumnarStorageCheckFailed`.
+pub static ERR_TI_FLASH_COLUMNAR_STORAGE_CHECK_FAILED: LazyLock<TerrorError> = LazyLock::new(|| {
+    CLASS_DDL.new_plain_err(
+        errcode::ErrUnsupportedDDLOperation,
+        "Unsupported `set TiFlash replica` because the Columnar Storage status of cluster %s cannot be verified, please retry later",
+    )
+});
+/// Source `dbterror.ErrTiFlashColumnarStorageNotEnabled`.
+pub static ERR_TI_FLASH_COLUMNAR_STORAGE_NOT_ENABLED: LazyLock<TerrorError> = LazyLock::new(|| {
+    CLASS_DDL.new_plain_err(
+        errcode::ErrUnsupportedDDLOperation,
+        "Unsupported `set TiFlash replica` because Columnar Storage is not enabled for cluster %s (tidb_columnar_storage_enabled=%q)",
+    )
+});
 /// Source `dbterror.ErrTiFlashBackfillIndex`.
 pub static ERR_TI_FLASH_BACKFILL_INDEX: LazyLock<TerrorError> = LazyLock::new(|| {
     CLASS_DDL.new_plain_err(
@@ -1355,6 +1369,14 @@ pub(crate) fn fixture_entries() -> Vec<(&'static str, &'static TerrorError)> {
         (
             "ErrUnsupportedTiFlashOperationForUnsupportedCharsetTable",
             &*ERR_UNSUPPORTED_TI_FLASH_OPERATION_FOR_UNSUPPORTED_CHARSET_TABLE,
+        ),
+        (
+            "ErrTiFlashColumnarStorageCheckFailed",
+            &*ERR_TI_FLASH_COLUMNAR_STORAGE_CHECK_FAILED,
+        ),
+        (
+            "ErrTiFlashColumnarStorageNotEnabled",
+            &*ERR_TI_FLASH_COLUMNAR_STORAGE_NOT_ENABLED,
         ),
         ("ErrTiFlashBackfillIndex", &*ERR_TI_FLASH_BACKFILL_INDEX),
         (

@@ -212,8 +212,7 @@ pub fn check_constraint_names(
         }
     }
 
-    // Go `setEmptyConstraintName`, which reads and writes the same map with
-    // the name as spelled.
+    // Go `setEmptyConstraintName`, over the same map.
     for constraint in &mut constraints {
         if constraint.kind == Kind::ForeignKey || !constraint.name.is_empty() {
             continue;
@@ -227,11 +226,11 @@ pub fn check_constraint_names(
             name = format!("{prefix}_2");
             suffix = 3;
         }
-        while names.contains(&name) {
+        while names.contains(&name.go_to_lower()) {
             name = format!("{prefix}_{suffix}");
             suffix += 1;
         }
-        names.insert(name.clone());
+        names.insert(name.go_to_lower());
         constraint.name = name;
     }
 
@@ -379,14 +378,13 @@ mod tests {
         assert_eq!(settled.inline[0], [Some("a".to_owned()), None]);
     }
 
-    /// Pass 1 stores names lowercased and pass 2 looks them up as spelled, so
-    /// Go names an anonymous key on `A` `A` beside an explicit `a` (oracle:
-    /// `KEY \`a\` (\`A\`), KEY \`A\` (\`A\`)`).
+    /// An anonymous key's name is looked up without its case (Go oracle:
+    /// `KEY \`a\` (\`A\`), KEY \`A_2\` (\`A\`)`).
     #[test]
-    fn anonymous_names_are_looked_up_as_spelled() {
+    fn anonymous_names_are_looked_up_without_case() {
         assert_eq!(
             table_names("create table t7 (A int, key a (A), key (A))"),
-            [Some("a".to_owned()), Some("A".to_owned())]
+            [Some("a".to_owned()), Some("A_2".to_owned())]
         );
     }
 

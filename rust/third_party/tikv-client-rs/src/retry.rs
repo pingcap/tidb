@@ -450,22 +450,20 @@ fn next_backoffer_id() -> u64 {
     })
 }
 
-/// client-go `retry.TxnStartKey` (`tikv.TxnStartKey()`): the trace-context
-/// key under which a read's transaction start ts travels, so every Backoffer
-/// created for it reports that ts.
-pub struct TxnStartKey;
-
-/// client-go `context.WithValue(ctx, retry.TxnStartKey, startTS)`.
+/// client-go `context.WithValue(ctx, retry.TxnStartKey, startTS)`: every
+/// Backoffer created for a read under the context reports that ts.
 pub fn context_with_txn_start_ts(
     context: &crate::trace::TraceContext,
     start_ts: u64,
 ) -> crate::trace::TraceContext {
-    context.with_value::<TxnStartKey, _>(start_ts)
+    let mut derived = context.clone();
+    derived.txn_start_ts = Some(start_ts);
+    derived
 }
 
 /// client-go `ctx.Value(retry.TxnStartKey)`.
 pub fn txn_start_ts_from_context(context: &crate::trace::TraceContext) -> Option<u64> {
-    context.value::<TxnStartKey, u64>().copied()
+    context.txn_start_ts
 }
 
 fn current_txn_start_ts() -> Option<u64> {

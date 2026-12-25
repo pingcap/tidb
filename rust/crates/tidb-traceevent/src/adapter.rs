@@ -20,7 +20,10 @@ use std::time::Duration;
 use tidb_log::{Field, Value};
 use tikv_client::trace::{self as client_trace, Category, TraceControlFlags, TraceField};
 
-use super::{get_flight_recorder, is_enabled, trace_event, Trace, TraceCategory};
+use super::{
+    check_flight_recorder_dump_trigger, flight_recorder_started, get_flight_recorder, is_enabled, trace_event,
+    DumpTriggerConfig, Trace, TraceCategory,
+};
 use tidb_tracing::{self as tracing, Sink, TraceContext};
 
 /// Go `RegisterWithClientGo`: install TiDB's three handlers in the real TiKV
@@ -30,7 +33,75 @@ pub fn register_with_client_go() {
     client_trace::set_category_enabled_handler(Some(Arc::new(
         handle_client_go_is_category_enabled,
     )));
-    client_trace::set_trace_control_extractor(Some(Arc::new(handle_trace_control_extractor)));
+    client_trace::set_trace_control_extractor(Some(Arc::new(trace_control_of_send)));
+}
+
+/// Go `tracing.WithFlightRecorder` on a client context: Go has one ctx, on
+/// which the statement and its requests find the same [`Trace`].
+#[must_use]
+pub fn with_flight_recorder(context: &client_trace::TraceContext, trace: Arc<Trace>) -> client_trace::TraceContext {
+    context.with_value::<Trace, _>(trace)
+}
+
+/// Go's `trace := traceevent.NewTrace()` with
+/// `tracing.WithFlightRecorder(ctx, trace)`, for work no session's statement
+/// started.
+#[must_use]
+pub fn recorded_context(context: &client_trace::TraceContext) -> client_trace::TraceContext {
+    with_flight_recorder(context, Arc::new(Trace::new()))
+}
+
+/// One round of `work` under `context`, then Go's `trace.DiscardOrFlush(ctx)`.
+pub fn run_recorded<R>(context: &client_trace::TraceContext, work: impl FnOnce() -> R) -> R {
+    // Go defers the flush, so it also follows a panic.
+    struct Flush<'a>(&'a client_trace::TraceContext);
+    impl Drop for Flush<'_> {
+        fn drop(&mut self) {
+            discard_or_flush_client(self.0);
+        }
+    }
+    let _flush = Flush(context);
+    client_trace::with_trace_context_blocking(context.clone(), work)
+}
+
+/// The [`Trace`] `context` carries.
+#[must_use]
+pub fn client_trace(context: &client_trace::TraceContext) -> Option<&Arc<Trace>> {
+    context.value::<Trace, Arc<Trace>>()
+}
+
+/// [`trace_event`] under a client context.
+pub fn trace_client_event(context: &client_trace::TraceContext, category: TraceCategory, name: &str, fields: Vec<Field>) {
+    if is_enabled(category) {
+        trace_event(&local_context(context), category, name, fields);
+    }
+}
+
+/// [`check_flight_recorder_dump_trigger`] under a client context.
+pub fn check_client_dump_trigger(
+    context: &client_trace::TraceContext,
+    trigger_name: &str,
+    check: impl Fn(Option<&DumpTriggerConfig>) -> bool,
+) {
+    if flight_recorder_started() {
+        check_flight_recorder_dump_trigger(&local_context(context), trigger_name, check);
+    }
+}
+
+/// [`super::generate_trace_id`] under a client context, in one allocation the
+/// statement's requests share.
+#[must_use]
+pub fn generate_client_trace_id(context: &client_trace::TraceContext, start_ts: u64, stmt_count: u64) -> bytes::Bytes {
+    let trace = client_trace(context).map(Arc::as_ref);
+    bytes::Bytes::from_owner(super::trace_id_of(trace, start_ts, stmt_count))
+}
+
+/// [`Trace::discard_or_flush`] of the trace `context` carries.
+pub fn discard_or_flush_client(context: &client_trace::TraceContext) {
+    if let Some(trace) = client_trace(context) {
+        let local = flight_recorder_started().then(|| local_context(context));
+        trace.discard_or_flush(local.as_ref());
+    }
 }
 
 fn local_context(context: &client_trace::TraceContext) -> TraceContext {
@@ -40,6 +111,13 @@ fn local_context(context: &client_trace::TraceContext) -> TraceContext {
     }
     if let Some(trace) = context.value::<Trace, Arc<Trace>>() {
         local = local.with_flight_recorder(Arc::clone(trace) as Arc<dyn Sink>);
+    }
+    if let Some(source) = context.source_stmt() {
+        local = local.context_with_trace_info(Some(Arc::new(tidb_tracing::TraceInfo {
+            session_alias: source.session_alias.clone(),
+            trace_id: Vec::new(),
+            connection_id: source.connection_id,
+        })));
     }
     local
 }
@@ -198,6 +276,19 @@ fn handle_client_go_trace_event(
     trace_event(&local_context(context), mapped, name, fields);
 }
 
+/// The extractor runs once for each request sent, where TiDB's
+/// `injectTraceClient.SendRequest` checks this trigger.
+fn trace_control_of_send(context: &client_trace::TraceContext) -> TraceControlFlags {
+    let flags = handle_trace_control_extractor(context);
+    check_client_dump_trigger(context, "dump_trigger.suspicious_event.dev_debug", |config| {
+        config
+            .and_then(|config| config.event.as_ref())
+            .and_then(|event| event.dev_debug.as_ref())
+            .is_some_and(|debug| debug.kind == super::DEV_DEBUG_TYPE_SEND_REQUEST_TRACE_ID_MISSING)
+    });
+    flags
+}
+
 fn handle_client_go_is_category_enabled(category: Category) -> bool {
     is_enabled(map_category(category))
 }
@@ -217,13 +308,10 @@ pub(crate) fn handle_trace_control_extractor(
         flags = flags.with(TraceControlFlags::TIKV_CATEGORY_READ_DETAILS);
     }
 
-    let Some(trace) = context.value::<Trace, Arc<Trace>>() else {
-        return flags;
-    };
     let Some(recorder) = get_flight_recorder() else {
         return flags;
     };
-    if recorder.should_keep(trace.bits()) {
+    if client_trace(context).is_some_and(|trace| recorder.should_keep(trace.bits())) {
         flags = flags.with(TraceControlFlags::IMMEDIATE_LOG);
     }
     flags

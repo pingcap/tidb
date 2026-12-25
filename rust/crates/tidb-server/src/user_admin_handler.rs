@@ -121,14 +121,9 @@ fn write_data(compact: &str) -> axum::response::Response {
         .into_response()
 }
 
-/// A JSON string literal, as Go's `json.Marshal` of a string field.
-fn json_string(value: &str) -> String {
-    serde_json::Value::String(value.to_owned()).to_string()
-}
-
 /// Go `statusResponse{Status, Message}`, marshalled in field order.
 fn status_response(message: &str) -> String {
-    format!(r#"{{"status":{},"message":{}}}"#, json_string("success"), json_string(message))
+    format!(r#"{{"status":{},"message":{}}}"#, tidb_goruntime::go_json_literal("success"), tidb_goruntime::go_json_literal(message))
 }
 
 /// Go `json.NewDecoder(req.Body).Decode(&payload)`, `io.EOF` accepted: the
@@ -404,9 +399,9 @@ fn create_user(
     // Go `createUserResponse{Status, Username, CreatedAt}`, in field order.
     let response = format!(
         r#"{{"status":{},"username":{},"created_at":{}}}"#,
-        json_string("success"),
-        json_string(username),
-        json_string(&created_at)
+        tidb_goruntime::go_json_literal("success"),
+        tidb_goruntime::go_json_literal(username),
+        tidb_goruntime::go_json_literal(&created_at)
     );
     (
         StatusCode::CREATED,
@@ -775,6 +770,12 @@ mod tests {
     }
 
     /// Go `normalizeRoleList` and `splitRole`.
+    /// Go `json.Marshal` escapes HTML in the answer.
+    #[test]
+    fn answers_are_marshalled_as_go_does() {
+        assert_eq!(status_response("a<b>&\u{8}"), r#"{"status":"success","message":"a\u003cb\u003e\u0026\b"}"#);
+    }
+
     #[test]
     fn roles_are_normalized_and_split() {
         let roles: Vec<String> = [" r1 ", "r1", "", "r2@h"].iter().map(|role| (*role).to_owned()).collect();

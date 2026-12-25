@@ -114,11 +114,22 @@ pub(super) fn field_names(tk: &mut Session, sql: &str) -> Vec<String> {
 }
 
 /// One statement's answer in the form of Go's recorded ones: the rows
-/// (columns joined by `|`, rows by `;`), or `ERR code message`.
+/// (columns joined by `|`, rows by `;`), or `ERR code message`. It runs as a
+/// connection's does, so SHOW WARNINGS then has the error's row.
 pub(super) fn answer(tk: &mut Session, sql: &str) -> String {
     let failed = |code: u16, message: String| format!("ERR {code} {message}");
-    let mut result = match tk.node_conn().execute(sql) {
-        Ok(result) => result,
+    crate::testkit::commits_land_before_analyze(tk, sql);
+    let stmt = match tk.parse_at_statement_boundary(sql) {
+        Ok(stmt) => stmt,
+        Err(error) => {
+            tk.record_parse_failure(&error);
+            let error = error.to_mysql_error();
+            return failed(error.code, error.message);
+        }
+    };
+    let mut result = match tk.node_conn().execute_stmt(sql, &stmt) {
+        Ok(Some(result)) => result,
+        Ok(None) => return String::new(),
         Err(error) => return failed(error.code, error.message),
     };
     let source = result.source();
@@ -145,15 +156,16 @@ fn mask_timestamps(text: &str) -> String {
     let mut parts = text.split("ts: ");
     let mut masked = parts.next().unwrap_or_default().to_owned();
     for part in parts {
-        masked.push_str("ts: N");
-        masked.push_str(part.trim_start_matches(|c: char| c.is_ascii_digit()));
+        let rest = part.trim_start_matches(|c: char| c.is_ascii_digit());
+        masked.push_str(if rest.len() < part.len() { "ts: N" } else { "ts: " });
+        masked.push_str(rest);
     }
     masked
 }
 
 /// Replays the section `## name` of `recorded`, statements each followed by
-/// Go's `=> RS rows` or `=> ERR code message`; one without an answer line
-/// succeeds. A `=> NEXTGEN ` line gives the answer of Go's NextGen build where
+/// Go's `=> RS rows` (in any order), `=> ROWS rows` (in this order) or
+/// `=> ERR code message`; one without an answer line succeeds. A `=> NEXTGEN ` line gives the answer of Go's NextGen build where
 /// it is another one. Timestamps in an error's text are not compared.
 pub(super) fn replay_go_answers(recorded: &str, name: &str) {
     let (stack, _users) = cop_backed_stack();
@@ -180,6 +192,7 @@ pub(super) fn replay_go_answers(recorded: &str, name: &str) {
                 };
                 rows(&expected["=> RS ".len()..]) == rows(&got)
             }
+            Some(expected) if expected.starts_with("=> ROWS ") => expected["=> ROWS ".len()..] == got,
             Some(expected) => expected[3..] == got,
             None => !got.starts_with("ERR "),
         };

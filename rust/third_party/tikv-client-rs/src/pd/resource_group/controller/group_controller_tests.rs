@@ -1345,7 +1345,7 @@ async fn source_go_resource_group_controller_group_controller_test_TestAcquireTo
         tokio::spawn(async move {
             let mut wait_duration = Duration::ZERO;
             let (_, result) = gc
-                .acquire_tokens(&Context::background(), &delta, &mut wait_duration, false)
+                .acquire_tokens(&Context::background(), &delta, &mut wait_duration)
                 .await;
             let _ = result_tx.send((result, wait_duration)).await;
         });
@@ -1408,7 +1408,7 @@ async fn source_go_resource_group_controller_group_controller_test_TestAcquireTo
     };
     let mut wait_duration = Duration::ZERO;
     let (_, result) = gc
-        .acquire_tokens(&Context::background(), &delta, &mut wait_duration, false)
+        .acquire_tokens(&Context::background(), &delta, &mut wait_duration)
         .await;
 
     // Without a reconfiguration signal every retry is exhausted.
@@ -1480,7 +1480,6 @@ async fn source_go_resource_group_controller_group_controller_test_TestAcquireTo
                         ..Consumption::default()
                     },
                     &mut wd,
-                    false,
                 )
                 .await;
             let _ = result_tx.send(result).await;
@@ -1494,19 +1493,7 @@ async fn source_go_resource_group_controller_group_controller_test_TestAcquireTo
     let t_mid = Instant::now();
 
     // B advances `last` to now_B through the debt-allowed remove path.
-    let mut wd = Duration::ZERO;
-    let (_, result) = gc
-        .acquire_tokens(
-            &Context::background(),
-            &Consumption {
-                r_r_u: 1.0,
-                ..Consumption::default()
-            },
-            &mut wd,
-            true,
-        )
-        .await;
-    assert!(result.is_ok());
+    counter.limiter.remove_tokens(Instant::now(), 1.0);
 
     cancel_a.cancel();
     release_tx.send(()).unwrap();

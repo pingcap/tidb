@@ -68,8 +68,6 @@ pub struct CreateTableAsQuery {
     pub on_duplicate: OnDuplicateKeyHandlingType,
     /// The CTAS result source.
     pub query: crate::NodeBox<QueryStmt>,
-    /// Whether the source result set was wrapped in outer `(...)`.
-    pub parenthesized: bool,
 }
 
 /// A `CREATE TABLE` statement: the table name and its column definitions.
@@ -217,13 +215,7 @@ impl CreateTableStmt {
                 OnDuplicateKeyHandlingType::Ignore => " IGNORE AS ",
                 OnDuplicateKeyHandlingType::Replace => " REPLACE AS ",
             });
-            if ctas.parenthesized {
-                out.push('(');
-            }
             ctas.query.restore_into(out);
-            if ctas.parenthesized {
-                out.push(')');
-            }
         }
         if self.temporary == CreateTableTemporary::Global {
             out.push_str(if self.on_commit_delete {
@@ -314,15 +306,9 @@ impl CreateTableStmt {
                 OnDuplicateKeyHandlingType::Ignore => b" IGNORE AS".as_slice(),
                 OnDuplicateKeyHandlingType::Replace => b" REPLACE AS".as_slice(),
             });
-            if ctas.parenthesized {
-                out.push(b'(');
-            }
             let mut text = String::new();
             ctas.query.restore_into(&mut text);
             out.extend_from_slice(text.as_bytes());
-            if ctas.parenthesized {
-                out.push(b')');
-            }
         }
         if self.temporary == CreateTableTemporary::Global {
             out.extend_from_slice(if self.on_commit_delete {
@@ -405,7 +391,6 @@ impl crate::Visitable for CreateTableAsQuery {
         let Self {
             on_duplicate,
             query,
-            parenthesized,
         } = self;
         if !crate::Visitable::accept(on_duplicate, visitor) {
             return false;
@@ -415,7 +400,6 @@ impl crate::Visitable for CreateTableAsQuery {
         }
         let _ = on_duplicate;
         let _ = query;
-        let _ = parenthesized;
         visitor.leave(self)
     }
 
@@ -426,7 +410,6 @@ impl crate::Visitable for CreateTableAsQuery {
         let Self {
             on_duplicate,
             query,
-            parenthesized,
         } = self;
         if !crate::Visitable::accept_ref(on_duplicate, visitor) {
             return false;
@@ -436,7 +419,6 @@ impl crate::Visitable for CreateTableAsQuery {
         }
         let _ = on_duplicate;
         let _ = query;
-        let _ = parenthesized;
         visitor.leave(self)
     }
 }

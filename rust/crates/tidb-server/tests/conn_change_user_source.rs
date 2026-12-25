@@ -28,14 +28,28 @@ use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
 const CLIENT_PROTOCOL_41: u32 = 1 << 9;
 const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
+const CLIENT_CONNECT_WITH_DB: u32 = 1 << 3;
 const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
+const CLIENT_CONNECT_ATTRS: u32 = 1 << 20;
 const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
 const COM_CHANGE_USER: u8 = 0x11;
 const NATIVE: &str = "mysql_native_password";
 const CACHING_SHA2: &str = "caching_sha2_password";
 const TIDB_SM3: &str = "tidb_sm3_password";
 
-struct Session;
+/// What a connection's sessions share with the test: the databases that a
+/// client can use, and each session's connection attributes and database.
+#[derive(Default)]
+struct Sessions {
+    dropped: Mutex<Vec<String>>,
+    log: Mutex<Vec<String>>,
+}
+
+struct Session {
+    id: usize,
+    db: String,
+    shared: Arc<Sessions>,
+}
 
 impl QuerySession for Session {
     fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
@@ -44,10 +58,40 @@ impl QuerySession for Session {
 
     fn execute_stmt<'a>(
         &'a mut self,
-        _sql: &str,
+        sql: &str,
         _stmt: &tidb_ast::Stmt,
     ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
-        unreachable!("no statement is issued by these tests")
+        self.db = sql.strip_prefix("use ").expect("only USE is issued by these tests").to_owned();
+        Ok(None)
+    }
+
+    fn current_database(&self) -> &str {
+        &self.db
+    }
+
+    fn select_database(&mut self, name: &str) -> Result<(), SqlQueryError> {
+        if self.shared.dropped.lock().unwrap().iter().any(|db| db == name) {
+            return Err(SqlQueryError::unknown(format!("Unknown database '{name}'")));
+        }
+        self.db = name.to_owned();
+        self.shared.log.lock().unwrap().push(format!("session {} on {name}", self.id));
+        Ok(())
+    }
+
+    fn set_connection_attributes(&mut self, attributes: std::collections::BTreeMap<String, String>) {
+        self.shared.log.lock().unwrap().push(format!("session {} has {attributes:?}", self.id));
+    }
+
+    fn affected_rows(&self) -> u64 {
+        3
+    }
+
+    fn last_insert_id(&self) -> u64 {
+        4
+    }
+
+    fn statement_info(&self) -> Vec<u8> {
+        self.db.as_bytes().to_vec()
     }
 }
 
@@ -55,14 +99,16 @@ impl QuerySession for Session {
 struct RecordingFactory {
     contexts: Mutex<Vec<SessionContext>>,
     keyspace: Option<Arc<tidb_keyspace::KeyspaceContext>>,
+    shared: Arc<Sessions>,
 }
 
 impl QuerySessionFactory for RecordingFactory {
     type Session = Session;
 
     fn open_session(&self, context: SessionContext) -> Result<Self::Session, SqlQueryError> {
-        self.contexts.lock().unwrap().push(context);
-        Ok(Session)
+        let mut contexts = self.contexts.lock().unwrap();
+        contexts.push(context);
+        Ok(Session { id: contexts.len(), db: String::new(), shared: Arc::clone(&self.shared) })
     }
 
     fn keyspace_context(&self) -> Option<Arc<tidb_keyspace::KeyspaceContext>> {
@@ -147,6 +193,18 @@ fn serve_low_priv_on(
     keyspace: Option<tidb_keyspace::KeyspaceContext>,
     registry: tidb_privilege::PrivilegeRegistry,
 ) -> (Wire, Arc<RecordingFactory>, std::thread::JoinHandle<Result<tidb_server::ConnectionReport, String>>) {
+    let plugin = [NATIVE.as_bytes(), &[0]].concat();
+    serve_login(keyspace, registry, CLIENT_PLUGIN_AUTH, &plugin)
+}
+
+/// Logs in as `low_priv` with these further capabilities and the fields of
+/// the handshake response that they add.
+fn serve_login(
+    keyspace: Option<tidb_keyspace::KeyspaceContext>,
+    registry: tidb_privilege::PrivilegeRegistry,
+    capabilities: u32,
+    fields: &[u8],
+) -> (Wire, Arc<RecordingFactory>, std::thread::JoinHandle<Result<tidb_server::ConnectionReport, String>>) {
     let users = ConfiguredUserStore::from_accounts(registry);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -170,7 +228,7 @@ fn serve_low_priv_on(
     reader.set_sequence(0);
     let greeting = reader.read_packet().unwrap();
     let salt = handshake_salt(&greeting);
-    let capabilities = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_DEPRECATE_EOF;
+    let capabilities = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_DEPRECATE_EOF | capabilities;
     let mut response = Vec::new();
     response.extend_from_slice(&capabilities.to_le_bytes());
     response.extend_from_slice(&(DEFAULT_MAX_ALLOWED_PACKET as u32).to_le_bytes());
@@ -178,8 +236,7 @@ fn serve_low_priv_on(
     response.extend_from_slice(&[0; 23]);
     response.extend_from_slice(b"low_priv\0");
     response.push(0);
-    response.extend_from_slice(NATIVE.as_bytes());
-    response.push(0);
+    response.extend_from_slice(fields);
     write_packet(&mut client, 1, &response);
     let mut wire = Wire { client, reader, salt };
     assert_eq!(wire.read(2)[0], 0, "low_priv logs in");
@@ -452,4 +509,79 @@ fn test_change_user_auth_switch() {
             quit(wire, worker);
         }
     }
+}
+
+/// Go `handleChangeUser` has no "Unknown auth plugin": a client without
+/// CLIENT_PLUGIN_AUTH names none and changes to a native account.
+#[test]
+fn a_client_without_plugins_changes_its_user() {
+    let accounts = vec![account("low_priv", NATIVE, ""), account("user1", NATIVE, "secret")];
+    let (mut wire, factory, worker) = serve_login(None, registry_from_user_rows(accounts), 0, &[]);
+    let auth = scramble(NATIVE, "secret", &wire.salt);
+    write_packet(&mut wire.client, 0, &change_user_packet("user1", &auth, None));
+    let answer = wire.read(1);
+    assert_eq!(answer[0], 0, "{}", String::from_utf8_lossy(&answer));
+    assert_eq!(factory.contexts.lock().unwrap()[1].identity.username(), "user1");
+    let wrong = scramble(NATIVE, "wrong", &wire.salt);
+    write_packet(&mut wire.client, 0, &change_user_packet("low_priv", &wrong, None));
+    assert!(String::from_utf8_lossy(&wire.read(1)).contains("Access denied"));
+    quit(wire, worker);
+}
+
+/// Go `handleResetConnection`: the new session has the connection's
+/// attributes and `cc.dbname`, which a `USE` statement does not set; it is the
+/// connection's session even when that database is gone.
+#[test]
+fn a_reset_restores_the_connection() {
+    // The database, the plugin and one attribute.
+    let fields = [b"first\0".as_slice(), NATIVE.as_bytes(), b"\0\x09\x04prog\x03abc"].concat();
+    let (mut wire, factory, worker) = serve_login(
+        None,
+        registry_from_user_rows(vec![account("low_priv", NATIVE, "")]),
+        CLIENT_CONNECT_WITH_DB | CLIENT_PLUGIN_AUTH | CLIENT_CONNECT_ATTRS,
+        &fields,
+    );
+    let mut run = |command: &[u8]| {
+        write_packet(&mut wire.client, 0, command);
+        let answer = wire.read(1);
+        String::from_utf8_lossy(&answer).into_owned()
+    };
+    let ok = |info: &str| format!("\0\x03\x04\x02\0\0\0{info}");
+    let log = || std::mem::take(&mut *factory.shared.log.lock().unwrap());
+    let attributes = r#"{"prog": "abc"}"#;
+    let begun = |id: usize, db: &str| vec![format!("session {id} has {attributes}"), format!("session {id} on {db}")];
+    assert_eq!(log(), begun(1, "first"));
+
+    run(b"\x03use second");
+    assert!(run(b"\x0e").ends_with("second"));
+    assert!(run(b"\x1f").ends_with("first"), "a USE statement does not name the database to restore");
+    assert_eq!(log(), begun(2, "first"));
+
+    run(b"\x02third"); // COM_INIT_DB
+    assert_eq!(log(), ["session 2 on third"]);
+    assert!(run(b"\x1f").ends_with("third"));
+    assert_eq!(log(), begun(3, "third"));
+
+    factory.shared.dropped.lock().unwrap().push("third".to_owned());
+    assert!(run(b"\x1f").ends_with("Unknown database 'third'"));
+    assert_eq!(run(b"\x0e"), ok(""), "the new session, on no database");
+    quit(wire, worker);
+}
+
+/// Go answers a statement packet that is too short with `ErrMalformPacket`.
+#[test]
+fn a_short_statement_packet_is_malformed() {
+    let (mut wire, _factory, worker) = serve_low_priv(vec![account("low_priv", NATIVE, "")]);
+    for (command, needed) in [(0x17, 9), (0x18, 6), (0x1a, 4)] {
+        for length in 0..=needed {
+            write_packet(&mut wire.client, 0, &[&[command][..], &vec![0; length]].concat());
+            let answer = String::from_utf8_lossy(&wire.read(1)[9..]).into_owned();
+            if length < needed {
+                assert_eq!(answer, "malform packet error", "command {command:#x} of {length} bytes");
+            } else {
+                assert!(answer.starts_with("Unknown prepared statement handler (0) given to "), "{answer}");
+            }
+        }
+    }
+    quit(wire, worker);
 }

@@ -413,6 +413,13 @@ impl ConfiguredUserStore {
         self.len() == 0
     }
 
+    /// Go `session.MatchIdentity`'s read of the global `skip_name_resolve`.
+    fn skip_name_resolve(&self) -> bool {
+        self.global_vars
+            .get("skip_name_resolve")
+            .is_ok_and(|value| value.eq_ignore_ascii_case("ON") || value == "1")
+    }
+
     /// Go `session.MatchIdentity` (`UserPrivileges.MatchIdentity`): the
     /// stored account a user logs in as from `remote_host`, `None` when no
     /// account matches; in skip-grant mode the requested user and host.
@@ -430,8 +437,8 @@ impl ConfiguredUserStore {
                 .into_iter()
                 .map(|(user, host)| MatchedIdentity::new(&user, &host)),
         );
-        let request = IdentityLookupRequest::new(username, remote_host, true);
-        let IdentityLookupResult::Matched(identity) = catalog.resolve(&request, &[]) else {
+        let request = IdentityLookupRequest::new(username, remote_host, self.skip_name_resolve());
+        let IdentityLookupResult::Matched(identity) = catalog.resolve(&request, lookup_addr) else {
             return None;
         };
         Some((identity.username().to_owned(), identity.host().to_owned()))
@@ -653,9 +660,9 @@ impl ConfiguredUserStore {
     ) -> Result<AuthenticatedIdentity, AuthenticationFailure> {
         let is_tls = admission.secure_for_account_policy;
         let session_token = auth_plugin == tidb_mysql::consts::AuthTiDBSessionToken;
-        let request = IdentityLookupRequest::new(username, remote_host, true);
+        let request = IdentityLookupRequest::new(username, remote_host, self.skip_name_resolve());
         if let IdentityLookupResult::Bypassed(identity) =
-            IdentityCatalog::default().resolve_with_policy(self.identity_policy, &request, &[])
+            IdentityCatalog::default().resolve_with_policy(self.identity_policy, &request, lookup_addr)
         {
             return Ok(AuthenticatedIdentity {
                 identity,
@@ -678,7 +685,7 @@ impl ConfiguredUserStore {
         );
         // Go `session.Auth`: an identity `MatchIdentity` cannot find is
         // access denied before anything else.
-        let identity = match catalog.resolve(&request, &[]) {
+        let identity = match catalog.resolve(&request, lookup_addr) {
             IdentityLookupResult::Matched(identity) => identity,
             IdentityLookupResult::Bypassed(_) => unreachable!("ordinary resolution cannot bypass"),
             IdentityLookupResult::NotFound => return Err(AuthenticationFailure::AccessDenied),
@@ -820,6 +827,24 @@ impl std::fmt::Display for ConfiguredUserStoreError {
 
 impl std::error::Error for ConfiguredUserStoreError {}
 
+/// Go `matchIdentity`'s `net.LookupAddr`: the names of a host, none after a
+/// lookup that fails.
+fn lookup_addr(host: &str) -> Vec<String> {
+    match tidb_goruntime::proc::block_on(tidb_goruntime::proc::lookup_addr(host)) {
+        Ok(names) => names,
+        Err(error) => {
+            tidb_log::warn(
+                "net.LookupAddr returned an error during auth check",
+                &[
+                    tidb_log::Field::new("host", tidb_log::Value::Str(host.to_owned())),
+                    tidb_log::Field::new("error", tidb_log::Value::Str(format!("lookup {host}: {error}"))),
+                ],
+            );
+            Vec::new()
+        }
+    }
+}
+
 #[cfg(test)]
 mod account_tls_batch_admission_controls {
     use tidb_privilege::PrivilegeRegistry;
@@ -865,5 +890,27 @@ mod account_tls_batch_admission_controls {
                 .unwrap_err(),
             AuthenticationFailure::AccessDenied
         );
+    }
+
+    /// Go `matchIdentity`: with `skip_name_resolve` off, an account matches
+    /// the name of the client's address too.
+    #[test]
+    fn an_account_matches_the_name_of_the_address() {
+        let registry = tidb_privilege::load::registry_from_user_rows(vec![tidb_privilege::loaded::LoadedUser::new(
+            "u",
+            "localh%",
+            "mysql_native_password",
+            "",
+        )]);
+        let users = ConfiguredUserStore::from_accounts(registry);
+        let login = |from: &str| users.authenticate("u", from, &[0; 20], &[], TransportKind::PlainTcp);
+        let account = Some(("u".to_owned(), "localh%".to_owned()));
+        assert_eq!(users.match_identity_account("u", "127.0.0.1"), account);
+        assert_eq!(login("127.0.0.1").unwrap().host(), "localh%");
+        assert_eq!(users.match_identity_account("nobody", "127.0.0.1"), None);
+        users.global_vars().set("skip_name_resolve", "ON".to_owned()).unwrap();
+        assert_eq!(users.match_identity_account("u", "127.0.0.1"), None);
+        assert_eq!(login("127.0.0.1").unwrap_err(), AuthenticationFailure::AccessDenied);
+        assert_eq!(users.match_identity_account("u", "localhost"), account);
     }
 }

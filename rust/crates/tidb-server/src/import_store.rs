@@ -41,15 +41,9 @@ impl TikvImportStore {
         if !self.other_keyspace {
             return self.domain.etcd_client().ok_or_else(|| "this instance has no etcd client".to_owned());
         }
-        let mut client = EtcdClient::connect_with_security(
-            self.config.pd_endpoints.clone(),
-            std::time::Duration::from_secs(5),
-            Arc::new(self.config.cluster_security.clone()),
-            self.store().io_runtime().clone(),
-        )
-        .map_err(|e| e.to_string())?;
-        client.set_etcd_cli_by_namespace(&tidb_keyspace::make_keyspace_etcd_namespace(self.store()));
-        Ok(Arc::new(client))
+        tidb_store::new_etcd_cli(self.store(), &self.config.cluster_security)?
+            .map(Arc::new)
+            .ok_or_else(|| "the store has no etcd endpoints".to_owned())
     }
 
     /// Go `autoIDRequirement`: the store's allocators, and the AutoID service
@@ -124,14 +118,10 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
     }
 
     fn import_client(&self) -> Result<Arc<dyn tidb_ingestor_ingestctrl::region_job::ImportClient>, String> {
-        let security = tidb_config::config_tree::config::get_global_config().security.clone();
-        let security = tidb_pd_client::ClusterSecurity::new(
-            security.cluster_ssl_ca,
-            security.cluster_ssl_cert,
-            security.cluster_ssl_key,
-            security.cluster_verify_cn,
-        );
-        Ok(Arc::new(tidb_ingestor_ingestctrl::region_job::RemoteImportClient::new(self.store().clone(), security)))
+        Ok(Arc::new(tidb_ingestor_ingestctrl::region_job::RemoteImportClient::new(
+            self.store().clone(),
+            tidb_store_driver_txn::cluster_http::global_cluster_security(),
+        )))
     }
 
     /// Go `codecV2.GetKeyspace`: `'x'` and the 3-byte keyspace ID; empty
@@ -203,34 +193,13 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
         Ok(true)
     }
 
-    /// Go `importer.GetRegionSplitSizeKeys` (`ingestctrl.GetRegionSplitSizeKeys`):
-    /// the `coprocessor` config of the first non-TiFlash, non-tombstone
-    /// store with a status address that answers `GET /config`.
+    /// Go `importer.GetRegionSplitSizeKeys`.
     fn region_split_size_keys(&self) -> Result<(i64, i64), String> {
-        let pd = self.store().store().pd_client();
-        let stores = self.store().block_on(async move { pd.get_all_stores().await }).map_err(|e| e.to_string())?;
-        let security = &tidb_config::config_tree::config::get_global_config().security;
-        let tls = !security.cluster_ssl_ca.is_empty();
-        for store in stores {
-            let tiflash = store.labels.iter().any(|l| l.key == "engine" && (l.value == "tiflash" || l.value == "tiflash_compute"));
-            if store.status_address.is_empty()
-                || tiflash
-                || store.state == tidb_proto::metapb::StoreState::Tombstone as i32
-            {
-                continue;
-            }
-            match get_split_conf_from_store(&store.status_address, tls) {
-                Ok(conf) => return Ok(conf),
-                Err(error) => tidb_logutil::bg_logger().warn(
-                    "get region split size and keys failed",
-                    &[
-                        tidb_log::Field::new("error", tidb_log::Value::Str(error)),
-                        tidb_log::Field::new("store", tidb_log::Value::Str(store.status_address.clone())),
-                    ],
-                ),
-            }
-        }
-        Err("get region split size and keys failed".to_owned())
+        tidb_ingestor_ingestctrl::local::get_region_split_size_keys(
+            &tidb_gocontext::Context::background(),
+            &*self.import_client()?,
+        )
+        .map_err(|error| error.to_string())
     }
 
     fn kv_storage(&self) -> Option<Arc<dyn tidb_kv::kv_storage::Storage>> {
@@ -252,22 +221,3 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
     }
 }
 
-/// Go `getSplitConfFromStore`: `coprocessor.region-split-size` (a go-units
-/// decimal size) and `region-split-keys` from the store's `/config`.
-fn get_split_conf_from_store(host: &str, tls: bool) -> Result<(i64, i64), String> {
-    let scheme = if tls { "https" } else { "http" };
-    let body: serde_json::Value = reqwest::blocking::Client::builder()
-        .no_proxy()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?
-        .get(format!("{scheme}://{host}/config"))
-        .send()
-        .and_then(reqwest::blocking::Response::error_for_status)
-        .map_err(|e| e.to_string())?
-        .json()
-        .map_err(|e| e.to_string())?;
-    let coprocessor = &body["coprocessor"];
-    let size = tidb_config_configtypes::from_human_size(coprocessor["region-split-size"].as_str().unwrap_or_default())?;
-    Ok((size, coprocessor["region-split-keys"].as_i64().unwrap_or_default()))
-}

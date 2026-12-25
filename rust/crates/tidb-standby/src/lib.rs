@@ -662,12 +662,10 @@ fn parse_exit_options(request: &Request<'_>) -> Result<ExitOptions, &'static str
 
 /// Go `parseExitBool` (`strconv.ParseBool`).
 fn parse_exit_bool(value: &str, name: &'static str) -> Result<bool, &'static str> {
-    match value {
-        "" => Ok(false),
-        "1" | "t" | "T" | "TRUE" | "true" | "True" => Ok(true),
-        "0" | "f" | "F" | "FALSE" | "false" | "False" => Ok(false),
-        _ => Err(name),
+    if value.is_empty() {
+        return Ok(false);
     }
+    tidb_go_strconv::parse_bool(value).map_err(|_| name)
 }
 
 /// Go `parseExitWait`: a Go duration, else whole seconds, within a day.

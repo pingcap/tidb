@@ -191,12 +191,12 @@ pub fn broadcast(
         }),
         ..Default::default()
     };
-    let (time_zone_name, time_zone_offset) = ctx.session_zone().dag_zone();
+    let (time_zone_name, time_zone_offset) = ctx.location().dag_zone();
     let dag_req = tipb::DagRequest {
         time_zone_name: Some(time_zone_name),
         time_zone_offset: Some(time_zone_offset),
         // Go: `if sc.RuntimeStatsColl != nil`.
-        collect_execution_summaries: ctx.cop_response_sink().is_some().then_some(true),
+        collect_execution_summaries: ctx.dist_sql_stats().is_some().then_some(true),
         flags: Some(ctx.push_down_flags()),
         executors: vec![broadcast_exec],
         ..Default::default()
@@ -214,7 +214,8 @@ pub fn broadcast(
         .set_start_ts(u64::MAX);
     let kv_req = builder
         .build_transport_request(ctx.statement_memory().coprocessor_request_cancellation())
-        .map_err(|error| DriverError::unsupported(format!("{error:?}")))?;
+        .map_err(|error| DriverError::unsupported(format!("{error:?}")))?
+        .with_variables(std::sync::Arc::clone(&ctx.kv_vars().0));
     let mut resp = viewer.tidb_store_reader(is, ctx).client.send(&kv_req);
     let result = loop {
         match resp.next() {

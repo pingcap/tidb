@@ -240,6 +240,24 @@ mod tests {
         );
     }
 
+    /// client-go takes `GetAlreadyExist` before `ExtractKeyErr` redacts: the
+    /// committer looks the key up (`extractKeyExistsErr`).
+    #[test]
+    #[serial]
+    fn an_existing_key_keeps_its_bytes_under_redaction() {
+        set_redact_log_enabled(true);
+        let error: crate::Error = ProtoKeyError {
+            already_exist: Some(kvrpcpb::AlreadyExist { key: b"existing".to_vec() }),
+            ..Default::default()
+        }
+        .into();
+        set_redact_log_enabled(false);
+        let crate::Error::KeyExists(error) = error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(error.already_exist.key, b"existing");
+    }
+
     #[test]
     #[serial]
     fn disabled_redaction_leaves_key_errors_unchanged() {

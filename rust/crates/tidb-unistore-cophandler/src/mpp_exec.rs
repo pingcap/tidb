@@ -52,7 +52,7 @@ use tidb_unistore_dbreader::{
 };
 
 use crate::eval_context::RequestEvalContext;
-use crate::{condition_holds, CopExecError, RegionAggregator, SimpleExpr, TopNSpec};
+use crate::{CopExecError, RegionAggregator, SimpleExpr, TopNSpec};
 
 /// Go `DefaultBatchSize`: the capacity of every chunk an executor allocates.
 pub(crate) const DEFAULT_BATCH_SIZE: usize = 32;
@@ -93,6 +93,17 @@ pub(crate) enum MppExecError {
     /// its text); one carrying `ErrExecutorNotSupportedMsg` answers as the
     /// response's `OtherError`.
     Other(String),
+}
+
+/// Go `err.Error()`.
+impl std::fmt::Display for MppExecError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MppExecError::Exec(error) => error.fmt(formatter),
+            MppExecError::Locked(lock) => formatter.write_str(&crate::locked_error_message(lock)),
+            MppExecError::Conflict(message) | MppExecError::Other(message) => formatter.write_str(message),
+        }
+    }
 }
 
 impl From<CopExecError> for MppExecError {
@@ -419,15 +430,14 @@ impl TableRowDecoder {
             } else if !column.default_val().is_empty() {
                 // Go's decoder default: a row written before the column
                 // existed answers the encoded origin default.
-                match tidb_codec::decode(column.default_val(), 1) {
-                    Ok(mut datums) if !datums.is_empty() => row.push(datums.remove(0)),
-                    _ => {
-                        return Err(other(format!(
-                            "invalid default value bytes for column {}",
-                            column.column_id()
-                        )))
-                    }
-                }
+                row.push(
+                    tidb_tablecodec::decode_column_value(
+                        column.default_val(),
+                        &self.column_types[&column.column_id()],
+                        Some(&self.time_zone),
+                    )
+                    .map_err(|err| other(format!("decode default value failed: {err:?}")))?,
+                );
             } else {
                 row.push(Datum::Null);
             }
@@ -919,10 +929,9 @@ impl<'a> IndexScanExec<'a> {
             }
         }
         let mut row = Vec::with_capacity(self.num_columns);
-        for (offset, value) in values.iter().enumerate() {
-            let Some(field_type) = self.base.field_types.get(offset) else {
-                return Err(other("decoded index entry exceeds its executor schema".to_owned()));
-            };
+        // Go decodes only `i < len(e.fieldTypes)`: an entry may hold more than
+        // the scan asks for, as a handle that the index also has as a column.
+        for (value, field_type) in values.iter().zip(&self.base.field_types) {
             row.push(
                 tidb_tablecodec::decode_column_value(value, field_type, Some(&self.time_zone))
                     .map_err(|error| other(format!("invalid index column: {error:?}")))?,
@@ -1540,7 +1549,7 @@ impl<'a> MppExec<'a> for TopNExec<'a> {
             };
             self.base.exec_summary.update_only_rows(chk.len());
             for row in chk {
-                let keys = self.spec.evaluate(&row).map_err(MppExecError::Other)?;
+                let keys = self.spec.evaluate(&row)?;
                 candidates.push((row, keys));
             }
         }
@@ -1589,7 +1598,7 @@ impl<'a> AggExec<'a> {
                 _ => break,
             };
             for row in &chk {
-                aggregator.update(row).map_err(MppExecError::Other)?;
+                aggregator.update(row)?;
             }
         }
         let mut chk = aggregator.finish();
@@ -1606,9 +1615,9 @@ impl<'a> AggExec<'a> {
                     );
                     let converted = row[i]
                         .convert_to_in_context(field_type, &context, &zone)
-                        .map_err(|err| MppExecError::Other(format!("{err:?}")))?;
+                        .map_err(|err| MppExecError::Other(err.to_string()))?;
                     if let Some(err) = converted.error {
-                        return Err(MppExecError::Other(format!("{err:?}")));
+                        return Err(CopExecError::from(err).into());
                     }
                     row[i] = converted.value;
                 }
@@ -1645,7 +1654,7 @@ impl<'a> MppExec<'a> for AggExec<'a> {
 /// Go `selExec`.
 pub(crate) struct SelExec<'a> {
     pub(crate) base: BaseMppExec<'a>,
-    pub(crate) conditions: Vec<SimpleExpr>,
+    pub(crate) conditions: Vec<tidb_expr::expression::Expression>,
 }
 
 impl<'a> MppExec<'a> for SelExec<'a> {
@@ -1670,18 +1679,21 @@ impl<'a> MppExec<'a> for SelExec<'a> {
                 Some(chk) if !chk.is_empty() => chk,
                 _ => break,
             };
-            // Go `expression.VectorizedFilter`: each condition over the
-            // chunk's rows the earlier ones kept, so a later condition never
-            // sees a rejected row and the first error is the earliest
-            // condition's.
-            let mut selected = vec![true; chk.len()];
-            for condition in &self.conditions {
-                for (row, keep) in chk.iter().zip(selected.iter_mut()) {
-                    if *keep {
-                        *keep = condition_holds(condition, row, &self.base.sctx)?;
-                    }
+            let types = self.base.children[0].get_field_types();
+            let mut input = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(types, chk.len());
+            for row in &chk {
+                for (index, value) in row.iter().enumerate() {
+                    input.append_datum(index, value);
                 }
             }
+            let selected = tidb_expr::evaluator::vectorized_filter_in_place(
+                self.base.sctx.as_ref(),
+                true,
+                &self.conditions,
+                &mut input,
+                Vec::new(),
+            )
+            .map_err(CopExecError::from)?;
             for (row, keep) in chk.into_iter().zip(selected) {
                 if keep {
                     ret.push(row);
@@ -1781,7 +1793,7 @@ impl ExchSenderExec<'_> {
         loop {
             let chk = match self.base.children[0].next() {
                 Err(err) => {
-                    self.send_err(format!("{err:?}"));
+                    self.send_err(err.to_string());
                     return;
                 }
                 Ok(chk) => match chk {
@@ -1798,7 +1810,7 @@ impl ExchSenderExec<'_> {
                     let hashed = match tidb_codec::hash_row(&row, &self.hash_key_types, &self.hash_key_offsets) {
                         Ok(hashed) => hashed,
                         Err(err) => {
-                            self.send_err(format!("{err:?}"));
+                            self.send_err(err.to_string());
                             return;
                         }
                     };
@@ -1934,7 +1946,7 @@ fn pb_chunk_to_chunk(pb_chk: &tipb::Chunk, field_types: &[FieldType]) -> Result<
         for field_type in field_types {
             let (rest, datum) =
                 tidb_codec::decode_one_typed_in_timezone(rows_data, field_type, Some(&SessionTimeZone::Local))
-                    .map_err(|err| format!("{err:?}"))?;
+                    .map_err(|err| err.to_string())?;
             rows_data = rest;
             row.push(datum);
         }
@@ -2002,11 +2014,11 @@ impl JoinExec<'_> {
         );
         let converted = key_col
             .convert_to_in_context(&self.com_key_tp, &context, &zone)
-            .map_err(|err| MppExecError::Other(format!("{err:?}")))?;
+            .map_err(|err| MppExecError::Other(err.to_string()))?;
         if let Some(err) = converted.error {
-            return Err(MppExecError::Other(format!("{err:?}")));
+            return Err(CopExecError::from(err).into());
         }
-        converted.value.sql_bytes().map_err(|err| MppExecError::Other(format!("{err:?}")))
+        converted.value.sql_bytes().map_err(|err| MppExecError::Other(err.to_string()))
     }
 
     /// Go `buildHashTable`.

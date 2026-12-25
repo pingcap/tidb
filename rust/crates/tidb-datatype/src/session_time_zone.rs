@@ -26,7 +26,7 @@
 //! takes the same parameter and needs no case analysis.
 //!
 //! Rust's `chrono` splits the two: a fixed offset is `FixedOffset` and an
-//! IANA zone is `chrono_tz::Tz`, and they are distinct types. Matching on
+//! IANA zone is `tidb_go_zoneinfo::Location`, and they are distinct types. Matching on
 //! the pair at each call site would put a two-arm `match` in front of every
 //! conversion in the engine -- and, worse, would let a call site silently
 //! handle only one arm. Implementing [`TimeZone`] for the union once
@@ -39,7 +39,7 @@
 //! as Go's `tablecodec` is below `sessionctx`.
 
 use chrono::{FixedOffset, Local, LocalResult, NaiveDate, NaiveDateTime, Offset, TimeZone};
-use chrono_tz::Tz;
+use tidb_go_zoneinfo::Location;
 
 /// The session `time_zone`: a fixed offset (Go `time.FixedZone`) or a named
 /// IANA zone (Go `time.LoadLocation`).
@@ -58,7 +58,7 @@ pub enum SessionTimeZone {
         offset_secs: i32,
     },
     /// A named IANA zone.
-    Named(Tz),
+    Named(Location),
 }
 
 impl SessionTimeZone {
@@ -127,7 +127,7 @@ impl SessionTimeZone {
         match self {
             Self::Local => false,
             Self::Fixed { name, offset_secs } => name == "UTC" && *offset_secs == 0,
-            Self::Named(zone) => *zone == Tz::UTC,
+            Self::Named(zone) => *zone == Location::UTC,
         }
     }
 }
@@ -275,7 +275,7 @@ mod tests {
     /// the same hour on both sides of a DST boundary.
     #[test]
     fn named_zone_follows_daylight_saving() {
-        let zone = SessionTimeZone::Named(chrono_tz::America::Los_Angeles);
+        let zone = SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap());
         let before = chrono::Utc
             .from_utc_datetime(&naive("2021-03-14 09:30:00"))
             .with_timezone(&zone)
@@ -292,7 +292,7 @@ mod tests {
     /// verdict has to survive the lift or the DST diagnostic is lost.
     #[test]
     fn nonexistent_local_time_stays_none() {
-        let zone = SessionTimeZone::Named(chrono_tz::America::Los_Angeles);
+        let zone = SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap());
         assert!(matches!(
             zone.offset_from_local_datetime(&naive("2021-03-14 02:30:00")),
             LocalResult::None
@@ -303,7 +303,7 @@ mod tests {
     /// earliest-wins resolution is what Go's `time.Date` picks too.
     #[test]
     fn repeated_local_time_stays_ambiguous() {
-        let zone = SessionTimeZone::Named(chrono_tz::America::Los_Angeles);
+        let zone = SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap());
         assert!(matches!(
             zone.offset_from_local_datetime(&naive("2021-11-07 01:30:00")),
             LocalResult::Ambiguous(_, _)
@@ -313,8 +313,8 @@ mod tests {
     #[test]
     fn utc_is_recognised_in_both_spellings() {
         assert!(SessionTimeZone::utc().is_utc());
-        assert!(SessionTimeZone::Named(chrono_tz::UTC).is_utc());
-        assert!(!SessionTimeZone::Named(chrono_tz::America::Los_Angeles).is_utc());
+        assert!(SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC).is_utc());
+        assert!(!SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap()).is_utc());
         assert!(!SessionTimeZone::Fixed {
             name: "+00:00".into(),
             offset_secs: 0,
@@ -331,7 +331,7 @@ mod tests {
     fn dates_project_through_both_arms() {
         let day = NaiveDate::from_ymd_opt(2021, 7, 1).expect("valid date");
         for zone in [
-            SessionTimeZone::Named(chrono_tz::America::Los_Angeles),
+            SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap()),
             SessionTimeZone::Fixed {
                 name: "-07:00".into(),
                 offset_secs: -7 * 3600,

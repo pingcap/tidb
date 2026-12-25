@@ -76,10 +76,10 @@ pub struct QueryInfo {
     #[serde(default, deserialize_with = "null_default")]
     pub for_update_ts: u64,
     /// The statement's read and write RU.
-    #[serde(default, deserialize_with = "null_default", serialize_with = "serialize_go_float")]
+    #[serde(default, deserialize_with = "null_default", serialize_with = "tidb_stringutil::serialize_go_float")]
     pub ru_consumption: f64,
     /// Go `RUV2Consumption`: the statement's RU v2 total.
-    #[serde(default, deserialize_with = "null_default", serialize_with = "serialize_go_float")]
+    #[serde(default, deserialize_with = "null_default", serialize_with = "tidb_stringutil::serialize_go_float")]
     pub ru_v2_consumption: f64,
     /// The statement's error, `err.Error()`.
     #[serde(
@@ -331,13 +331,6 @@ pub(crate) fn deserialize_go_bytes<'de, D: Deserializer<'de>>(deserializer: D) -
     base64::engine::general_purpose::STANDARD
         .decode(text)
         .map_err(serde::de::Error::custom)
-}
-
-/// Go `encoding/json`'s `float64`.
-fn serialize_go_float<S: Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
-    RawValue::from_string(tidb_stringutil::go_json_float(*value))
-        .map_err(serde::ser::Error::custom)?
-        .serialize(serializer)
 }
 
 fn is_zero_u32(value: &u32) -> bool {

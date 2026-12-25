@@ -16,7 +16,6 @@
 
 use tidb_ast::{ColumnType, ColumnTypeArg};
 use tidb_lexer::kw;
-use tidb_charset::known_charset_name;
 use tidb_lexer::TokenKind;
 
 use crate::{PResult, Parser};
@@ -25,12 +24,13 @@ impl<'sql> Parser<'sql> {
     /// Parses a column type: `INT`/`INTEGER`/`BIGINT`/`VARCHAR`/`CHAR`/
     /// `DECIMAL`/`NUMERIC`/`TEXT`/the direct BLOB/TEXT families/`JSON`/`BIT`/`VECTOR`, optionally followed by
     /// `(args...)`. Numeric options use the same ordered state transition as
-    /// Go's `parseIntegerOptions`: `UNSIGNED` sets the flag, `SIGNED` clears
-    /// it, and `ZEROFILL` sets both flags. `BIT` deliberately never accepts
+    /// Go's `FieldOpts`: `UNSIGNED` sets the flag, `SIGNED` says nothing, and
+    /// `ZEROFILL` sets both flags. `BIT` deliberately never accepts
     /// them (see below).
-    pub(crate) fn parse_column_type(&mut self) -> PResult<ColumnType> {
+    pub(super) fn parse_plain_column_type(&mut self) -> PResult<ColumnType> {
         let accepts_double_precision = self.is_kw(kw::DOUBLE) || self.is_kw(kw::FLOAT8);
-        let char_type = self.is_kw(kw::CHAR) || self.is_kw(kw::CHARACTER) || self.is_kw(kw::NCHAR);
+        let nchar_type = self.is_kw(kw::NCHAR);
+        let char_type = self.is_kw(kw::CHAR) || self.is_kw(kw::CHARACTER) || nchar_type;
         let national_type = self.is_kw(kw::NATIONAL);
         let long_type = self.is_kw(kw::LONG);
         // MariaDB's UUID pseudo-type is accepted only when the compatibility
@@ -118,15 +118,8 @@ impl<'sql> Parser<'sql> {
                 ("JSON", false, false, false)
             } else if self.is_kw(kw::VECTOR) {
                 ("VECTOR", false, false, false)
-            } else if self.is_kw(kw::SPATIAL)
-                || self.is_kw(kw::POINT)
-                || geometry_type_name(self.peek()).is_some()
-            {
-                // Go's `spatial, point` branch and its identifier-based
-                // geometry aliases all materialize the same TypeGeometry
-                // payload.  Keep the canonical restore spelling here rather
-                // than retaining the source alias (`POINT`, `POLYGON`, ...).
-                ("GEOMETRY", false, false, false)
+            } else if let Some(geometry) = geometry_type_name(self.peek().keyword) {
+                (geometry, false, false, false)
             } else if self.is_kw(kw::DATE) {
                 ("DATE", false, false, false)
             } else if self.is_kw(kw::DATETIME) {
@@ -146,20 +139,22 @@ impl<'sql> Parser<'sql> {
             } else if self.is_kw(kw::BOOL) || self.is_kw(kw::BOOLEAN) {
                 ("TINYINT", true, false, false)
             } else if uuid_type {
+                // UUID takes no length in either mode.
+                if self.is_op_at(1, "(") {
+                    return Err(self.err_at(1, "UUID type does not accept a length"));
+                }
                 if !self.enable_mariadb {
-                    return Err(self.err_here("UUID type requires MariaDB compatibility mode"));
+                    return Err(self.err_coded(
+                        &crate::parser_errors::ERR_SYNTAX,
+                        "You have an error in your SQL syntax; check the manual that corresponds \
+                         to your MySQL server version for the right syntax to use",
+                    ));
                 }
                 ("CHAR", false, false, false)
             } else {
                 return Err(self.err_here("expected column type"));
             };
         self.advance();
-        // UUID has no parenthesized length in Go's MariaDB compatibility
-        // branch; reject `UUID(...)` instead of accidentally treating it as
-        // a user-supplied CHAR length after the alias normalization.
-        if uuid_type && self.is_op("(") {
-            return Err(self.err_here("UUID type does not accept a length"));
-        }
         // Go's `resolveCharVarchar` promotes CHAR/CHARACTER when the next
         // token is one of its VARCHAR aliases. That grammar requires a field
         // length, unlike ordinary CHAR's optional length.
@@ -169,7 +164,7 @@ impl<'sql> Parser<'sql> {
             // required length. NATIONAL CHAR VARYING promotes to VARCHAR.
             if self.is_kw(kw::CHAR) || self.is_kw(kw::CHARACTER) {
                 self.advance();
-                if self.is_kw(kw::VARYING) || self.is_kw(kw::VARCHAR) || self.is_kw(kw::VARCHARACTER) {
+                if self.is_kw(kw::VARYING) {
                     self.advance();
                     name = "VARCHAR";
                     requires_type_arg = true;
@@ -186,7 +181,8 @@ impl<'sql> Parser<'sql> {
                 ));
             }
         } else if char_type
-            && (self.is_kw(kw::VARYING) || self.is_kw(kw::VARCHAR) || self.is_kw(kw::VARCHARACTER))
+            && (self.is_kw(kw::VARYING)
+                || (nchar_type && (self.is_kw(kw::VARCHAR) || self.is_kw(kw::VARCHARACTER))))
         {
             self.advance();
             name = "VARCHAR";
@@ -214,19 +210,7 @@ impl<'sql> Parser<'sql> {
             self.advance();
         }
         let mut args: Vec<ColumnTypeArg> = Vec::new();
-        // Go's VECTOR field-type production accepts an optional element-type
-        // spelling only before its optional dimension. FLOAT/FLOAT4 is the
-        // canonical Float32 vector and restores as bare VECTOR; DOUBLE/FLOAT8
-        // is deliberately a parse error rather than a second vector type.
-        if name == "VECTOR" && self.is_op("<") {
-            self.advance();
-            if self.is_kw(kw::FLOAT) || self.is_kw(kw::FLOAT4) {
-                self.advance();
-            } else {
-                return Err(self.err_here("only VECTOR<FLOAT> is supported"));
-            }
-            self.expect_op(">")?;
-        }
+        let vector_of_double = name == "VECTOR" && self.parse_vector_element_type()?;
         // `ENUM`/`SET` take a REQUIRED parenthesized list of string-literal
         // members (not the numeric precision/length every other type uses).
         // Go's `parseEnumSetOptions` decodes and right-trims ordinary string
@@ -240,7 +224,7 @@ impl<'sql> Parser<'sql> {
         // the generic numeric-literal parser a second enum/set path.
         if name == "ENUM" || name == "SET" {
             self.expect_op("(")?;
-            if !self.is_op(")") {
+            {
                 loop {
                     let token = self.peek().clone();
                     let value = match token.kind {
@@ -250,15 +234,7 @@ impl<'sql> Parser<'sql> {
                                 self.decode_string(&token.text).trim_end_matches(' '),
                             )
                         }
-                        TokenKind::HexLit | TokenKind::BitLit => {
-                            self.advance();
-                            ColumnTypeArg::Bytes(
-                                decode_enum_set_binary_literal(&token.text, token.kind)
-                                    .ok_or_else(|| {
-                                        self.err_here("invalid binary literal in ENUM/SET")
-                                    })?,
-                            )
-                        }
+                        TokenKind::HexLit | TokenKind::BitLit => ColumnTypeArg::Bytes(self.bumped_binary_literal()),
                         _ => return Err(self.err_here("expected a string literal in ENUM/SET")),
                     };
                     args.push(value);
@@ -293,13 +269,20 @@ impl<'sql> Parser<'sql> {
                     }
                 }
                 // Every remaining concrete Go branch is argument-free.
-                "DATE" | "JSON" | "GEOMETRY" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB"
-                | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" => {
+                name if matches!(
+                    name,
+                    "DATE" | "JSON" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" | "TINYTEXT"
+                        | "MEDIUMTEXT" | "LONGTEXT"
+                ) || tidb_ast::is_geometry_type_name(name) =>
+                {
                     if self.is_op("(") {
                         return Err(self.err_here("column type does not allow type arguments"));
                     }
                 }
                 _ => debug_assert!(uuid_type || requires_type_arg),
+            }
+            if vector_of_double {
+                return Err(self.err_action("Only VECTOR is supported for now"));
             }
             if name == "BIT" && args.is_empty() {
                 // A bare BIT defaults to BIT(1) in Go's parser AST.
@@ -367,8 +350,25 @@ impl<'sql> Parser<'sql> {
         Ok(ty)
     }
 
-    /// Direct Rust translation of Go's `parseIntegerOptions`: the final
-    /// state, rather than the first spelling seen, is the AST contract.
+    /// Go `OptVectorElementType`: whether the element type is DOUBLE, which
+    /// is refused once the whole type is read.
+    pub(crate) fn parse_vector_element_type(&mut self) -> PResult<bool> {
+        if !self.is_op("<") {
+            return Ok(false);
+        }
+        self.advance();
+        let double = self.is_kw(kw::DOUBLE);
+        if double {
+            self.advance();
+        } else {
+            self.expect_kw(kw::FLOAT)?;
+        }
+        self.expect_op(">")?;
+        Ok(double)
+    }
+
+    /// Go `FieldOpts`: UNSIGNED and ZEROFILL each set their flag, ZEROFILL
+    /// sets both, and SIGNED says nothing.
     fn parse_integer_options(&mut self) -> (bool, bool) {
         let mut unsigned = false;
         let mut zerofill = false;
@@ -378,7 +378,6 @@ impl<'sql> Parser<'sql> {
                 unsigned = true;
             } else if self.is_kw(kw::SIGNED) {
                 self.advance();
-                unsigned = false;
             } else if self.is_kw(kw::ZEROFILL) {
                 self.advance();
                 zerofill = true;
@@ -389,13 +388,11 @@ impl<'sql> Parser<'sql> {
         }
     }
 
-    /// Parses one type argument (a precision/scale/length): a plain integer.
-    fn parse_type_arg(&mut self) -> PResult<String> {
-        if self.peek().kind == TokenKind::IntLit {
-            Ok(self.bump().text.into_owned())
-        } else {
-            Err(self.err_here("expected integer type argument"))
-        }
+    /// Parses one type argument (a precision/scale/length): a `LengthNum`
+    /// that Go converts to `int`, whose -1 is "unspecified".
+    pub(crate) fn parse_type_length(&mut self) -> PResult<Option<i64>> {
+        let length = self.parse_length_num()? as i64;
+        Ok((length != -1).then_some(length))
     }
 
     /// Parses Go's `OptFieldLen`/FSP/vector-dimension shape: zero or one
@@ -405,7 +402,7 @@ impl<'sql> Parser<'sql> {
             return Ok(false);
         }
         self.advance();
-        args.push(ColumnTypeArg::text(self.parse_type_arg()?));
+        args.extend(self.parse_type_length()?.map(|length| ColumnTypeArg::text(length.to_string())));
         self.expect_op(")")?;
         Ok(true)
     }
@@ -416,117 +413,32 @@ impl<'sql> Parser<'sql> {
             return Ok(());
         }
         self.advance();
-        args.push(ColumnTypeArg::text(self.parse_type_arg()?));
+        let precision = self.parse_type_length()?;
+        let mut scale = None;
         if self.is_op(",") {
             self.advance();
-            args.push(ColumnTypeArg::text(self.parse_type_arg()?));
+            scale = self.parse_type_length()?;
+        }
+        if let Some(precision) = precision {
+            args.extend([Some(precision), scale].into_iter().flatten().map(|value| ColumnTypeArg::text(value.to_string())));
         }
         self.expect_op(")")
     }
 }
 
-/// Decodes the binary/hex member forms accepted by Go's
-/// `parseEnumSetOptions`. The lexer keeps both `0x61`/`x'61'` and
-/// `0b01100001`/`b'01100001'` as one token, so this helper only normalizes the
-/// token spelling and validates the resulting byte stream. The bytes are kept
-/// raw so invalid UTF-8 can be written by the lossless AST restore sink.
-fn decode_enum_set_binary_literal(text: &str, kind: TokenKind) -> Option<Vec<u8>> {
-    let digits = match kind {
-        TokenKind::HexLit => text
-            .strip_prefix("0x")
-            .or_else(|| text.strip_prefix("0X"))
-            .or_else(|| text.strip_prefix("x'").and_then(|s| s.strip_suffix('\'')))
-            .or_else(|| text.strip_prefix("X'").and_then(|s| s.strip_suffix('\'')))?,
-        TokenKind::BitLit => text
-            .strip_prefix("0b")
-            .or_else(|| text.strip_prefix("0B"))
-            .or_else(|| text.strip_prefix("b'").and_then(|s| s.strip_suffix('\'')))
-            .or_else(|| text.strip_prefix("B'").and_then(|s| s.strip_suffix('\'')))?,
+/// Go `GeometryTypeName`, spelled as `GeometryType.String` spells it.
+pub(crate) fn geometry_type_name(word: tidb_lexer::KeywordId) -> Option<&'static str> {
+    Some(match word {
+        kw::GEOMETRY => "GEOMETRY",
+        kw::POINT => "POINT",
+        kw::LINESTRING => "LINESTRING",
+        kw::POLYGON => "POLYGON",
+        kw::MULTIPOINT => "MULTIPOINT",
+        kw::MULTILINESTRING => "MULTILINESTRING",
+        kw::MULTIPOLYGON => "MULTIPOLYGON",
+        kw::GEOMETRYCOLLECTION | kw::GEOMCOLLECTION => "GEOMCOLLECTION",
         _ => return None,
-    };
-    let bytes = if kind == TokenKind::HexLit {
-        let digits = if digits.len() % 2 == 0 {
-            digits.to_owned()
-        } else {
-            format!("0{digits}")
-        };
-        let mut bytes = Vec::with_capacity(digits.len() / 2);
-        for pair in digits.as_bytes().as_chunks::<2>().0 {
-            let high = (pair[0] as char).to_digit(16)? as u8;
-            let low = (pair[1] as char).to_digit(16)? as u8;
-            bytes.push((high << 4) | low);
-        }
-        bytes
-    } else {
-        let pad = (8 - digits.len() % 8) % 8;
-        let mut padded = String::with_capacity(pad + digits.len());
-        padded.push_str(&"0".repeat(pad));
-        padded.push_str(digits);
-        let mut bytes = Vec::with_capacity(padded.len() / 8);
-        for chunk in padded.as_bytes().as_chunks::<8>().0 {
-            let mut byte = 0u8;
-            for bit in chunk {
-                byte = (byte << 1)
-                    | match bit {
-                        b'0' => 0,
-                        b'1' => 1,
-                        _ => return None,
-                    };
-            }
-            bytes.push(byte);
-        }
-        bytes
-    };
-    Some(bytes)
-}
-
-/// The BLOB family is binary by construction in Go's `FieldType` grammar;
-/// unlike TEXT, it cannot carry a character-set clause.  Keeping this helper
-/// beside `parse_column_type` makes the two halves of that direct translation
-/// use the same closed type set.
-pub(super) fn type_rejects_charset(name: &str) -> bool {
-    matches!(
-        name,
-        "JSON"
-            | "VECTOR"
-            | "GEOMETRY"
-            | "BINARY"
-            | "VARBINARY"
-            | "TINYBLOB"
-            | "BLOB"
-            | "MEDIUMBLOB"
-            | "LONGBLOB"
-    )
-}
-
-/// The supported half of Go `charset.GetCharsetInfo`: TiDB recognizes many
-/// MySQL charset names lexically, but field DDL accepts only these seven.
-pub(super) fn canonical_field_charset(name: &str) -> Option<&'static str> {
-    match known_charset_name(name)? {
-        charset @ ("utf8" | "utf8mb4" | "ascii" | "latin1" | "binary" | "gbk" | "gb18030") => {
-            Some(charset)
-        }
-        _ => None,
-    }
-}
-
-/// Go's geometry aliases are lexed as ordinary identifiers (except the
-/// reserved `POINT`/`SPATIAL` spellings handled directly in the parser).  The
-/// hand parser's `geometryTypeNames` map recognizes these six names and
-/// restores every one as the single `GEOMETRY` FieldType spelling.
-fn geometry_type_name(token: &tidb_lexer::BorrowedToken<'_>) -> Option<&'static str> {
-    if !matches!(token.kind, TokenKind::Ident | TokenKind::Keyword) {
-        return None;
-    }
-    match crate::ascii_upper(&token.text).as_bytes() {
-        b"LINESTRING" => Some("LINESTRING"),
-        b"POLYGON" => Some("POLYGON"),
-        b"MULTIPOINT" => Some("MULTIPOINT"),
-        b"MULTILINESTRING" => Some("MULTILINESTRING"),
-        b"MULTIPOLYGON" => Some("MULTIPOLYGON"),
-        b"GEOMETRYCOLLECTION" => Some("GEOMETRYCOLLECTION"),
-        _ => None,
-    }
+    })
 }
 
 /// The exact `parseStringOptions` family in Go. Do not infer this from

@@ -157,13 +157,11 @@ pub fn init_stats(
     source.table_stats = Some(
         StatsInfo::new(row_count, ndvs)
             .with_hist_coll(std::sync::Arc::new(hist_coll))
-            .with_stats_version(statistics.map_or(tidb_stats::PSEUDO_VERSION, |statistics| {
-                if statistics.hist_coll.pseudo || statistics.hist_coll.stats_version <= 0 {
-                    tidb_stats::PSEUDO_VERSION
-                } else {
-                    statistics.hist_coll.stats_version as u64
-                }
-            })),
+            .with_stats_version(
+                statistics
+                    .filter(|statistics| !statistics.hist_coll.pseudo)
+                    .map_or(tidb_stats::PSEUDO_VERSION, |statistics| statistics.version),
+            ),
     );
 }
 

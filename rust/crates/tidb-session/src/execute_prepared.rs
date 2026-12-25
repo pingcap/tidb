@@ -33,14 +33,13 @@ impl Session {
         // Go `planCachePreprocess` step 4: under a new schema version the
         // statement is preprocessed again, and if that fails "the real reason
         // for the error is schema changed" -- `ErrSchemaChanged` over the inner
-        // error's `Error()` text, class prefix included. The table-resolution
-        // failure is the preprocess failure this tier can see.
+        // error's `Error()` text, class prefix included.
         let current = self.with_catalog_mut(|catalog| Ok(catalog.schema_version()))?;
         let stale = self
             .prepared_statements
             .get(name)
             .is_some_and(|prepared| prepared.schema_version != current);
-        let result = self.execute_prepared_statement_inner(name, using);
+        let result = self.execute_prepared_statement_inner(name, using, !stale);
         if !stale {
             return result;
         }
@@ -51,20 +50,7 @@ impl Session {
                 }
                 Ok(pending)
             }
-            Err(error) => {
-                let inner = error.clone().to_mysql_error();
-                let table_gone = inner.identity
-                    == Some(tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.identity());
-                if table_gone {
-                    Err(DriverError::Mysql(tidb_terror::MysqlError::from_terror(
-                        &tidb_plannererrors::ERR_SCHEMA_CHANGED.gen_with_stack(
-                            format!("Schema change caused error: {}", inner.error_string()),
-                        ),
-                    )))
-                } else {
-                    Err(error)
-                }
-            }
+            Err(error) => Err(tidb_executor::compiler::prepared_ast::schema_changed_error(error)),
         }
     }
 
@@ -72,6 +58,7 @@ impl Session {
         &mut self,
         name: &str,
         using: &[Expr],
+        schema_unchanged: bool,
     ) -> Result<PendingExecution, DriverError> {
         let prepared = self
             .prepared_statements
@@ -80,7 +67,7 @@ impl Session {
             .ok_or(DriverError::from(
                 tidb_plannererrors::ERR_STMT_NOT_FOUND.gen_with_stack_by_args(&[]),
             ))?;
-        self.set_executing_snapshot_ts_evaluator(prepared.snapshot_ts_evaluator);
+        self.set_executing_prepared(prepared.snapshot_ts_evaluator, Some(prepared.charset_info.clone()), schema_unchanged);
         // Go `planCachePreprocess` step 1, before any value is evaluated.
         if using.len() != prepared.param_count {
             return Err(DriverError::from(
@@ -99,33 +86,16 @@ impl Session {
                 _ => unreachable!("the parser admits only @variables in USING"),
             })
             .collect::<Result<_, _>>()?;
-        // Go checks a `LIMIT` parameter's KIND, not just its value, so a
-        // string that happens to read as a number is refused as firmly as a
-        // negative integer is.
-        for &order in &prepared.limit_markers {
-            match values.get(order) {
-                Some(Datum::Int(value)) if *value >= 0 => {}
-                Some(Datum::UInt(_)) => {}
-                _ => {
-                    return Err(DriverError::from(
-                        tidb_plannererrors::ERR_WRONG_ARGUMENTS
-                            .gen_with_stack_by_args(&["LIMIT".into()]),
-                    ))
-                }
-            }
-        }
         // Go's process plan for a text EXECUTE is the `Execute` plan
         // (`runStmt`'s `currentPlan = stmt.Plan`), not the prepared one.
         self.in_execute = true;
         // Go summarizes an EXECUTE under the digest of the statement text as
         // PREPAREd, not under the marker-aliased text the port runs.
         self.retarget_prepared_statement_observation_with_digest(&prepared.original_sql, &prepared.normalized_sql, &prepared.sql_digest);
-        let (effective_statement, binding_sql) =
-            self.prepared_statement_with_binding(&prepared.statement);
+        let (effective_statement, binding) =
+            self.prepared_statement_with_binding(&prepared.statement, |_| values.clone());
+        let binding_sql = binding.as_ref().map(|binding| binding.bind_sql.as_str());
         let effective_statement = effective_statement.into_owned();
-        // EXECUTE and its bound body share one result lifecycle. Keep the
-        // binding match while the body applies its own hints and metadata.
-        let binding_matched = binding_sql.is_some();
         // go's plan cache re-checks the stored verdict on every EXECUTE and
         // records the refusal as a statement warning (oracle m21: EXECUTE
         // st3 carries the same skip row as its PREPARE). A cacheable plan
@@ -157,7 +127,7 @@ impl Session {
                     plan,
                     &values,
                     &effective_statement,
-                    binding_sql.as_deref(),
+                    binding_sql,
                 ),
                 None => Ok(None),
             };
@@ -173,8 +143,8 @@ impl Session {
                     &prepared.sql,
                     &prepared.privilege_requests,
                 );
-                if binding_matched {
-                    self.vars.found_in_binding = true;
+                if let Some(binding) = &binding {
+                    self.note_prepared_binding(binding);
                 }
                 return result;
             }
@@ -183,7 +153,7 @@ impl Session {
                     plan,
                     &values,
                     &effective_statement,
-                    binding_sql.as_deref(),
+                    binding_sql,
                 ),
                 None => Ok(None),
             };
@@ -199,8 +169,8 @@ impl Session {
                     &prepared.sql,
                     &prepared.privilege_requests,
                 );
-                if binding_matched {
-                    self.vars.found_in_binding = true;
+                if let Some(binding) = &binding {
+                    self.note_prepared_binding(binding);
                 }
                 return result.map(PendingExecution::Complete);
             }
@@ -212,9 +182,14 @@ impl Session {
         // commit, which is why `EXECUTE` of a prepared `CREATE TABLE` works
         // (captured).
         let result =
-            self.prepare_bound_execution(&prepared.sql, bound, &prepared.privilege_requests);
-        if binding_matched {
-            self.vars.found_in_binding = true;
+            self.prepare_bound_execution(
+                &prepared.sql,
+                bound,
+                &prepared.privilege_requests,
+                prepared.cacheable.as_ref().err().map(String::as_str),
+            );
+        if let Some(binding) = &binding {
+            self.note_prepared_binding(binding);
         }
         result
     }

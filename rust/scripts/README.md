@@ -42,6 +42,11 @@ against Go's stored answers (`rust/difftests/corpus/audit/`). `go-commit-sql.py`
 lists the Go commits nobody recorded as ported and writes their tests' SQL for
 it. The method is the `tidb-rust-go-audit` skill in `.agents/skills`.
 
+`pre-gate.sh GO_MASTER_TREE` runs, on the working tree, the gate's checks that
+fail most and cost least: the audits below, the parser's suites, the parser
+compared with Go master's (`difftests/compare-parsers.py`) and the branch's new
+tests under the NextGen kernel. Run it before the gate.
+
 `go-name-audit.py` lists Rust items whose names do not follow their Go
 counterparts.
 

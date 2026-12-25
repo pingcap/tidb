@@ -83,6 +83,7 @@ fn by_items_over(column_offsets: &[usize]) -> Vec<ByItems> {
             ByItems {
                 expr: Expression::Column(column),
                 desc: false,
+                nulls_high: false,
             }
         })
         .collect()

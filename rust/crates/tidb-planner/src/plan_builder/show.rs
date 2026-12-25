@@ -348,7 +348,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     };
                     return Err(PlanError::from(
                         tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                            .fast_gen_by_args(&[schema.into(), name.into()]),
+                            .fast_gen_by_args(&[tidb_hack::go_to_lower(schema).into(), name.into()]),
                     ));
                 };
                 let is_temporary = table

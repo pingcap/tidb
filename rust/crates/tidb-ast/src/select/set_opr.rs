@@ -26,13 +26,10 @@ pub struct SetOprStmt {
     /// Keeping that ownership here preserves both restore and the eventual
     /// query-planning scope boundary.
     pub with: Option<WithClause>,
-    /// Whether the whole set-operation statement was enclosed in source
-    /// parentheses. TiDB keeps this bit on `SetOprStmt` itself, so a
-    /// statement-level ORDER BY/LIMIT restores inside the same pair.
+    /// Whether the whole statement, its ORDER BY/LIMIT included, was enclosed
+    /// in source parentheses. A tail written after them makes a set operation
+    /// of one term, this statement.
     pub is_in_braces: bool,
-    /// Go `WithBeforeBraces`: the `WITH` clause was written before the
-    /// statement's parentheses rather than inside them.
-    pub with_before_braces: bool,
     /// The terms; the first has `op == None`, each later term carries the
     /// operator that joins it to the accumulated result.
     pub terms: Vec<SetOprTerm>,
@@ -40,20 +37,10 @@ pub struct SetOprStmt {
     pub order_by: Vec<OrderItem>,
     /// A statement-level `LIMIT`.
     pub limit: Option<Limit>,
-    /// An `ORDER BY` written outside this statement's own parentheses.
-    pub outer_order_by: Vec<OrderItem>,
-    /// A `LIMIT` written outside this statement's own parentheses.
-    pub outer_limit: Option<Limit>,
 }
 
 impl SetOprStmt {
     pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
-        // Go `SetOprStmt.Restore`: the WITH clause goes on the side of the
-        // parentheses it was written on.
-        let with_inside_braces = self.is_in_braces && !self.with_before_braces;
-        if with_inside_braces {
-            out.push('(');
-        }
         let scoped_context = self
             .with
             .as_ref()
@@ -62,7 +49,7 @@ impl SetOprStmt {
             out.push(' ');
         }
         let context = scoped_context.as_ref().unwrap_or(context);
-        if self.is_in_braces && !with_inside_braces {
+        if self.is_in_braces {
             out.push('(');
         }
         for term in &self.terms {
@@ -82,22 +69,10 @@ impl SetOprStmt {
         // A trailing locking clause belongs to the last SELECT (Go's
         // `SetOprStmt` has no lock), so it restores with that term, before
         // the statement's `ORDER BY`/`LIMIT`.
-        restore_order_by(out, &self.order_by);
-        restore_limit(out, &self.limit);
-        let has_inner_tail = !self.order_by.is_empty() || self.limit.is_some();
-        // With no inner tail, TiDB folds an outer tail into the preserved
-        // parentheses. When both tails exist, the closing parenthesis remains
-        // their ownership boundary and the outer tail stays outside.
-        if !has_inner_tail {
-            restore_order_by(out, &self.outer_order_by);
-            restore_limit(out, &self.outer_limit);
-        }
+        restore_order_by(out, &self.order_by, context);
+        restore_limit(out, &self.limit, context);
         if self.is_in_braces {
             out.push(')');
-        }
-        if has_inner_tail {
-            restore_order_by(out, &self.outer_order_by);
-            restore_limit(out, &self.outer_limit);
         }
     }
 
@@ -211,12 +186,9 @@ impl crate::Visitable for SetOprStmt {
         let Self {
             with,
             is_in_braces,
-            with_before_braces,
             terms,
             order_by,
             limit,
-            outer_order_by,
-            outer_limit,
         } = self;
         if let Some(value) = with.as_mut() {
             if !crate::Visitable::accept(value, visitor) {
@@ -238,24 +210,11 @@ impl crate::Visitable for SetOprStmt {
                 return false;
             }
         }
-        for value in outer_order_by.iter_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = outer_limit.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
         let _ = with;
         let _ = is_in_braces;
-        let _ = with_before_braces;
         let _ = terms;
         let _ = order_by;
         let _ = limit;
-        let _ = outer_order_by;
-        let _ = outer_limit;
         visitor.leave(self)
     }
 
@@ -266,12 +225,9 @@ impl crate::Visitable for SetOprStmt {
         let Self {
             with,
             is_in_braces,
-            with_before_braces,
             terms,
             order_by,
             limit,
-            outer_order_by,
-            outer_limit,
         } = self;
         if let Some(value) = with.as_ref() {
             if !crate::Visitable::accept_ref(value, visitor) {
@@ -293,24 +249,11 @@ impl crate::Visitable for SetOprStmt {
                 return false;
             }
         }
-        for value in outer_order_by.iter() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = outer_limit.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
         let _ = with;
         let _ = is_in_braces;
-        let _ = with_before_braces;
         let _ = terms;
         let _ = order_by;
         let _ = limit;
-        let _ = outer_order_by;
-        let _ = outer_limit;
         visitor.leave(self)
     }
 }

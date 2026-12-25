@@ -39,7 +39,7 @@ use crate::regexp::{
     compile_regexp, find_ascii_folded, is_plain_regexp, pattern_text, PositionalRegexp,
     RegexpMemorizedSig,
 };
-use crate::string_signature::go_utf8_text;
+use tidb_goruntime::go_utf8_text;
 use crate::{Datum, EvalError};
 
 const INVALID_INDEX: &str = "Index out of bounds in regular expression search";

@@ -51,9 +51,13 @@ impl tidb_executor::show::exec::ShowExec for Session {
         self.show_materialized_view_rows(contents, extractor)
     }
 
+    fn execution_context(&self) -> tidb_gocontext::Context {
+        self.session_memory.context()
+    }
+
     fn exec_restricted_sql_with_options(
         &mut self,
-        ctx: &tikv_client::trace::TraceContext,
+        ctx: &tidb_gocontext::Context,
         options: &[tidb_sqlexec::OptionFuncAlias],
         sql: &str,
         args: &[tidb_sqlescape::SqlArg],
@@ -295,15 +299,11 @@ impl tidb_executor::bind_exec::SqlBindExec for Session {
         Session::set_value_rows(self, sql, ctx)
     }
 
-    /// Go `prepareHints`: `ParseHintsSet` re-parses the stored `BindSQL`, and
-    /// a binding whose hints all vanish there while the hint parser warned
-    /// fails with that warning (`hintsStr == "" && len(warns) > 0`) -- so a
-    /// binding Go restores as `WRITE_SLOW_LOG(@`q` )`, which re-parses as no
-    /// hint, is refused with the 1064 at that text's EOF.
-    fn escalate_vanished_binding_hints(
-        &self,
-        bind_sql: &str,
-    ) -> Result<(), DriverError> {
+    /// Go `checkHintedSQL` and the same check in `prepareHints`: a text whose
+    /// hints all vanish while the hint parser warned fails with that warning
+    /// (`hintsStr == "" && len(warns) > 0`). `WRITE_SLOW_LOG(@`q` )`, which a
+    /// stored hint restores as, is one: it parses as no hint.
+    fn check_hinted_sql(&self, bind_sql: &str) -> Result<(), DriverError> {
         let reparsed = tidb_parser::parse_with_connection_and_warnings(
             bind_sql,
             &self.binding_charset(),
@@ -467,6 +467,7 @@ impl tidb_executor::admin::AdminExec for Session {
         self.set_session_sys_var(TIDB_OPT_USE_INVISIBLE_INDEXES, "1".to_owned())?;
         let options = [tidb_sqlexec::exec_option_with_snapshot(snapshot)];
         let rows = tidb_executor::memtable_reader::exec_restricted_sql_with_options(
+            &self.session_memory.context(),
             self.restricted_sql_executor().as_deref(),
             tidb_kv::INTERNAL_TXN_ADMIN,
             &options,
@@ -516,25 +517,21 @@ impl tidb_executor::admin::AdminExec for Session {
         &mut self,
         show: &tidb_ast::ShowStmt,
     ) -> Result<StmtOutput, DriverError> {
+        // Go's `Preprocess` looks up the table the SHOW names, before a plan.
+        if let Some(table) = &show.table {
+            tidb_planner::preprocess::PreprocessContext::table_by_name(self, table, "SHOW")
+                .map_err(tidb_executor::driver::planner_error_to_driver)?;
+        }
         let ctx = self.statement_context(false);
-        let current_db = self.vars.current_db.clone();
-        let (plan, visits) = self.with_catalog_mut(|catalog| {
-            tidb_executor::driver::plan_show_stmt(
-                show,
-                catalog,
-                &current_db,
-                &ctx,
-            )
-        })?;
-        // Go `CheckPrivilege` over `buildShow`'s visit infos.
-        self.check_visit_infos(&visits)?;
-        let mut physical = match plan {
+        let mut physical = match self.plan_show(show, &ctx)? {
             tidb_planner::common_plans::Plan::Physical(physical) => physical,
             tidb_planner::common_plans::Plan::ShowNextRowID(plan) => {
+                ctx.set_reading_rows();
                 return tidb_executor::builder::show_next_row_id_exec(self, &plan);
             }
             _ => return Err(DriverError::unsupported("a SHOW planned as no SHOW plan")),
         };
+        ctx.set_reading_rows();
         // A selection the optimizer folded to false leaves no `PhysicalShow`
         // to fetch for, as Go builds no `ShowExec` under a `TableDual`.
         if let Some(leaf) = tidb_executor::driver::physical_show_of(&physical).cloned() {
@@ -551,6 +548,8 @@ impl tidb_executor::admin::AdminExec for Session {
         &mut self,
         stmt: &tidb_ast::PlanReplayerStmt,
     ) -> Result<Option<StmtOutput>, DriverError> {
+        // Only a dump answers rows.
+        self.in_no_delay_executor = !matches!(stmt, tidb_ast::PlanReplayerStmt::Dump { .. });
         tidb_executor::plan_replayer::PlanReplayerExec::plan_replayer_stmt(self, stmt)
     }
 

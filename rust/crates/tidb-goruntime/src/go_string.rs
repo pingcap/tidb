@@ -20,6 +20,7 @@
 //! cannot represent that domain, so metadata and ENUM/SET values use this
 //! dependency-leaf representation instead.
 
+use std::borrow::Cow;
 use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::fmt;
@@ -234,6 +235,15 @@ where
 {
     GoChars {
         remaining: input.as_go_bytes(),
+    }
+}
+
+/// Go's `string([]rune(bytes))`, borrowing memory when UTF-8 is already valid.
+#[must_use]
+pub fn go_utf8_text(bytes: &[u8]) -> Cow<'_, str> {
+    match simdutf8::basic::from_utf8(bytes) {
+        Ok(text) => Cow::Borrowed(text),
+        Err(_) => Cow::Owned(decode_go_utf8_lossy(bytes)),
     }
 }
 
@@ -531,10 +541,17 @@ impl GoString {
     /// `encoding/json` with HTML escaping enabled.
     #[must_use]
     pub fn to_go_json_literal(&self) -> String {
-        let mut output = String::with_capacity(self.len() + 2);
-        append_go_json_string(&mut output, self.as_bytes());
-        output
+        go_json_literal(self.as_bytes())
     }
+}
+
+/// Go `json.Marshal` of a string.
+#[must_use]
+pub fn go_json_literal(text: impl AsRef<[u8]>) -> String {
+    let bytes = text.as_ref();
+    let mut output = String::with_capacity(bytes.len() + 2);
+    append_go_json_string(&mut output, bytes);
+    output
 }
 
 /// Appends one quoted string with Go's HTML escaping and per-byte UTF-8 replacement.

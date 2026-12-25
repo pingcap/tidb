@@ -439,6 +439,15 @@ impl RequestBuilder {
         self
     }
 
+    /// Sets a shared in-flight cop request limiter for this request.
+    pub fn set_copr_request_limiter(
+        &mut self,
+        limiter: Option<std::sync::Arc<tidb_kv::CoprRequestLimiter>>,
+    ) -> &mut Self {
+        self.request.copr_request_limiter = limiter;
+        self
+    }
+
     /// Sets request concurrency directly.
     pub fn set_concurrency(&mut self, concurrency: u64) -> &mut Self {
         self.request.concurrency = concurrency as isize;
@@ -480,6 +489,12 @@ impl RequestBuilder {
     /// Sets batch-coprocessor admission.
     pub fn set_allow_batch_cop(&mut self, batch_cop: bool) -> &mut Self {
         self.request.batch_cop = batch_cop;
+        self
+    }
+
+    /// Go `SetRequiresFTS`: chooses nodes able to run full-text index scans.
+    pub fn set_requires_fts(&mut self, requires_fts: bool) -> &mut Self {
+        self.request.requires_fts = requires_fts;
         self
     }
 

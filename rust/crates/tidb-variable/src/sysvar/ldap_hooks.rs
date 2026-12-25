@@ -27,9 +27,8 @@ fn tidb_opt_on(value: &str) -> bool {
 
 /// Go `strconv.ParseInt(s, 10, 64)` of a validated integer.
 fn parse_int(value: &str) -> Result<i64, VarError> {
-    value
-        .parse::<i64>()
-        .map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))
+    tidb_go_strconv::parse_int(value, 10, 64)
+        .map_err(|(_, error)| tidb_terror::MysqlError::unknown(error.error()))
 }
 
 macro_rules! ldap_set_global {

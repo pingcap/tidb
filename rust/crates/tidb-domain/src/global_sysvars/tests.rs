@@ -562,9 +562,14 @@ mod session_vars {
     #[test]
     fn max_keys_read_uses_go_select_gate_and_typed_state() {
         let definition = get_sys_var("tidb_max_keys_read").unwrap();
-        assert_eq!(definition.validate("-1").unwrap().value, "0");
-        assert_eq!(definition.validate("0").unwrap().value, "0");
-        assert_eq!(definition.validate("1000").unwrap().value, "1000");
+        assert_eq!(definition.validate("-1").unwrap(), "0");
+        assert_eq!(definition.validate("0").unwrap(), "0");
+        // Go `TestTiDBMaxKeysReadInNextGen`.
+        if tidb_config_kerneltype::is_next_gen() {
+            assert!(definition.validate("1000").is_err());
+            return;
+        }
+        assert_eq!(definition.validate("1000").unwrap(), "1000");
 
         let mut vars = session_vars();
         assert_eq!(vars.max_keys_read(false), 0);
@@ -596,8 +601,8 @@ mod session_vars {
     #[test]
     fn max_execution_time_uses_go_typed_state() {
         let definition = get_sys_var("max_execution_time").unwrap();
-        assert_eq!(definition.validate("-10").unwrap().value, "0");
-        assert_eq!(definition.validate("99999").unwrap().value, "99999");
+        assert_eq!(definition.validate("-10").unwrap(), "0");
+        assert_eq!(definition.validate("99999").unwrap(), "99999");
 
         let mut vars = session_vars();
         assert_eq!(vars.max_execution_time(), 0);
@@ -625,9 +630,9 @@ mod session_vars {
     #[test]
     fn multi_statement_mode_uses_go_typed_state() {
         let definition = get_sys_var("tidb_multi_statement_mode").unwrap();
-        assert_eq!(definition.validate("on").unwrap().value, "ON");
-        assert_eq!(definition.validate("0").unwrap().value, "OFF");
-        assert_eq!(definition.validate("Warn").unwrap().value, "WARN");
+        assert_eq!(definition.validate("on").unwrap(), "ON");
+        assert_eq!(definition.validate("0").unwrap(), "OFF");
+        assert_eq!(definition.validate("Warn").unwrap(), "WARN");
 
         let mut vars = session_vars();
         assert_eq!(vars.multi_statement_mode(), 0);
@@ -657,8 +662,8 @@ mod session_vars {
     #[test]
     fn sql_select_limit_uses_go_typed_state() {
         let definition = get_sys_var("sql_select_limit").unwrap();
-        assert_eq!(definition.validate("-10").unwrap().value, "0");
-        assert_eq!(definition.validate("9999").unwrap().value, "9999");
+        assert_eq!(definition.validate("-10").unwrap(), "0");
+        assert_eq!(definition.validate("9999").unwrap(), "9999");
 
         let mut vars = session_vars();
         assert_eq!(vars.select_limit(), u64::MAX);
@@ -686,7 +691,7 @@ mod session_vars {
     fn time_zone_uses_go_typed_state() {
         let definition = get_sys_var("time_zone").unwrap();
         for value in ["America/Edmonton", "+10:00", "UTC", "+00:00"] {
-            assert_eq!(definition.validate(value).unwrap().value, value);
+            assert_eq!(definition.validate(value).unwrap(), value);
         }
 
         let mut vars = session_vars();
@@ -703,7 +708,7 @@ mod session_vars {
         vars.set_system("time_zone", "UTC".to_owned()).unwrap();
         assert_eq!(
             vars.session_time_zone(),
-            tidb_datatype::SessionTimeZone::Named(chrono_tz::Tz::UTC)
+            tidb_datatype::SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC)
         );
         vars.restore_system(restore);
         assert_eq!(
@@ -720,7 +725,7 @@ mod session_vars {
         inherited.seed_from_globals(Arc::new(globals)).unwrap();
         assert_eq!(
             inherited.session_time_zone(),
-            tidb_datatype::SessionTimeZone::Named(chrono_tz::Tz::UTC)
+            tidb_datatype::SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC)
         );
     }
 
@@ -790,10 +795,12 @@ mod session_vars {
             )
         );
 
-        let truncated = vars
-            .set_global("tidb_gc_run_interval", "1ms".to_owned())
-            .unwrap();
-        assert!(truncated);
+        // Redaction is on by default, and hides the value.
+        vars.set_global_sys_var("tidb_redact_log", "OFF".to_owned()).unwrap();
+        vars.take_stmt_warnings();
+        vars.set_global_sys_var("tidb_gc_run_interval", "1ms".to_owned()).unwrap();
+        let warnings: Vec<String> = vars.take_stmt_warnings().iter().map(|warning| warning.message().to_owned()).collect();
+        assert_eq!(warnings, ["Truncated incorrect tidb_gc_run_interval value: '1ms'"]);
         assert_eq!(vars.get_global("tidb_gc_run_interval").unwrap(), "10m0s");
     }
 
@@ -1126,7 +1133,10 @@ mod session_vars {
 
         let arbitrator =
             tidb_memory::MemArbitrator::new(1 << 30, 4, 4, 64 << 10, Box::new(NoopRecorder));
-        let _registration = tidb_memory::install_process_arbitrator(&arbitrator);
+        let _registration = tidb_memory::install_process_arbitrator(
+            &arbitrator,
+            &std::env::temp_dir().join(format!("mem-arbitrator-sysvars-{}", std::process::id())),
+        );
         let globals = GlobalSysvars::new();
         // Every cache rebuild runs each GLOBAL variable's SetGlobal hook, as
         // Go's `rebuildSysVarCache` does, so the server limit the arbitrator

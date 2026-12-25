@@ -713,9 +713,13 @@ pub struct DdlReorgVars {
     pub enable_ddl_analyze: String,
     /// `tidb_analyze_version`, as the job's session variable.
     pub analyze_version: String,
+    /// `tidb_distsql_scan_concurrency`, with which the job's ANALYZE scans.
+    pub dist_sql_scan_concurrency: i64,
     /// `tidb_scatter_region` (Go `getScatterScopeFromSessionctx`), as the
     /// job's session variable.
     pub scatter_region: String,
+    /// Go `GetSplitRegionTimeout` (`tidb_wait_split_region_timeout`).
+    pub split_region_timeout: std::time::Duration,
     /// Go `ddlutil.GetTimeZone`: the session zone's name and offset.
     pub time_zone_name: String,
     /// See [`Self::time_zone_name`].
@@ -729,6 +733,11 @@ pub struct DdlReorgVars {
     pub sql_mode_var: String,
     /// See [`Self::sql_mode_var`].
     pub time_zone_var: String,
+    /// `character_set_server` and `collation_server`, which CREATE DATABASE
+    /// uses for what its options leave out.
+    pub server_charset: String,
+    /// See [`Self::server_charset`].
+    pub server_collation: String,
     /// Go master `CaptureMViewExecutionSessionVars`, which CREATE
     /// MATERIALIZED VIEW snapshots into its job.
     pub mview_execution: crate::mview_execution::MViewExecutionSessionVars,
@@ -750,12 +759,18 @@ impl Default for DdlReorgVars {
             resource_group_name: String::new(),
             enable_ddl_analyze: "OFF".to_owned(),
             analyze_version: "2".to_owned(),
+            dist_sql_scan_concurrency: tidb_vardef::defaults::DEF_DIST_SQL_SCAN_CONCURRENCY,
             scatter_region: tidb_vardef::defaults::DEF_TIDB_SCATTER_REGION.to_owned(),
+            split_region_timeout: std::time::Duration::from_secs(
+                tidb_vardef::defaults::DEF_WAIT_SPLIT_REGION_TIMEOUT.unsigned_abs(),
+            ),
             time_zone_name: "UTC".to_owned(),
             time_zone_offset: 0,
             div_precision_increment: tidb_vardef::defaults::DEF_DIV_PRECISION_INCREMENT,
             sql_mode_var: String::new(),
             time_zone_var: "SYSTEM".to_owned(),
+            server_charset: tidb_mysql::DefaultCharset.to_owned(),
+            server_collation: tidb_mysql::DefaultCollationName.to_owned(),
             mview_execution: crate::mview_execution::MViewExecutionSessionVars::default(),
             initing: false,
         }

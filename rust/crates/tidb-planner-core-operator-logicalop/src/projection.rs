@@ -130,7 +130,7 @@ impl LogicalProjection {
                 .position(|c| c.unique_id == item.col.unique_id)?;
             match self.exprs.get(idx)? {
                 Expression::Column(col) => {
-                    new_items.push(tidb_planner_property::SortItem::new(col.clone(), item.desc));
+                    new_items.push(tidb_planner_property::SortItem { col: col.clone(), ..item.clone() });
                 }
                 Expression::ScalarFunction(_) => return None,
                 Expression::Constant(_) | Expression::CorrelatedColumn(_) | Expression::ScalarSubQuery(_) => {}

@@ -275,6 +275,9 @@ pub struct UnistoreClusterStack {
     /// Go `ddl.EnableTiFlashPoll` (`true`) / `DisableTiFlashPoll` (`false`)
     /// on the domain's DDL.
     pub set_tiflash_poll: Arc<dyn Fn(bool) + Send + Sync>,
+    /// One round of Go `startCleanDeadTableLock` when only the given servers
+    /// are alive.
+    pub clean_dead_table_lock: Arc<dyn Fn(&std::collections::HashSet<String>) + Send + Sync>,
     /// Go `cluster.MockRegionManager`: the mock store's regions.
     pub mock_region_manager: Arc<tidb_unistore_tikv::region_manager::MockRegionManager>,
     // Guards, dropped in declaration order: reload threads first, then the
@@ -867,6 +870,10 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         let ddl = Arc::clone(&cluster_ddl);
         Arc::new(move |enable| if enable { ddl.enable_tiflash_poll() } else { ddl.disable_tiflash_poll() })
     };
+    let clean_dead_table_lock: Arc<dyn Fn(&std::collections::HashSet<String>) + Send + Sync> = {
+        let ddl = Arc::clone(&cluster_ddl);
+        Arc::new(move |alive_servers| ddl.clean_dead_table_lock_for_test(alive_servers))
+    };
     let tiflash_catalog = Arc::clone(&catalog);
     let factory = Domain::new(
         Arc::new(RealClusterTransactions::new(
@@ -994,15 +1001,9 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     // Go `UpdateTableStatsLoop`: the statistics owner, whose listener is the
     // DDL notifier that delivers DDL events to the stats handle, campaigns
     // when `tidb_enable_stats_owner` is on -- in every domain, testkit's too.
-    if tidb_config::config_tree::config::get_global_config()
-        .instance
-        .tidb_enable_stats_owner
-        .load()
-    {
-        factory
-            .campaign_stats_owner(config.stats_lease)
-            .map_err(|error| engine(SqlQueryError::unknown(format!("campaign stats owner failed: {error}"))))?;
-    }
+    factory
+        .start_stats_owner(config.stats_lease)
+        .map_err(|error| engine(SqlQueryError::unknown(format!("campaign stats owner failed: {error}"))))?;
     factory.attach_login_storage(&users);
     let stack_opener = opener.clone();
     factory.install_bdr_role_store(
@@ -1040,6 +1041,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         _stats_maintenance: stats_maintenance,
         mock_tiflash_stores,
         set_tiflash_poll,
+        clean_dead_table_lock,
         mock_region_manager: Arc::clone(&regions),
         _tiflash_replica_poll: tiflash_replica_poll,
         _reloader: reloader,

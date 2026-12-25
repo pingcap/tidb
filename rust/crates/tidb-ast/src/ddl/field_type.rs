@@ -14,7 +14,7 @@
 
 //! Go `pkg/parser/ddl_fieldtype_parser.go` AST payload and restore boundary.
 
-use crate::util::escape_string_literal;
+use crate::util::double_quotes;
 use tidb_parser_types::{
     enum_set_display_length_from_lengths, field_type_has_charset, FieldTypeCode, FieldTypeFlags,
 };
@@ -132,19 +132,27 @@ pub fn type_code_of_name(name: &str) -> Option<FieldTypeCode> {
         "ENUM" => FieldTypeCode::Enum,
         "SET" => FieldTypeCode::Set,
         "VECTOR" => FieldTypeCode::VectorFloat32,
+        name if is_geometry_type_name(name) => FieldTypeCode::Geometry,
         _ => return None,
     })
 }
 
+/// Whether the declared type NAME is GEOMETRY or one of its subtypes, spelled
+/// as Go's `GeometryType.String` spells it.
+#[must_use]
+pub fn is_geometry_type_name(name: &str) -> bool {
+    tidb_parser_types::GeometryType::from_name(name).is_some()
+}
+
 /// Whether the declared type NAME is intrinsically binary (`BINARY`,
-/// `VARBINARY`, and the BLOB family) rather than character: the names for
-/// which Go's parser sets `mysql.BinaryFlag` and the `binary` charset itself.
+/// `VARBINARY`, the BLOB family and the geometry types) rather than character:
+/// the names for which Go's parser sets `mysql.BinaryFlag` and the `binary` charset itself.
 #[must_use]
 pub fn is_intrinsically_binary(name: &str) -> bool {
     matches!(
         name,
         "BINARY" | "VARBINARY" | "TINYBLOB" | "BLOB" | "MEDIUMBLOB" | "LONGBLOB"
-    )
+    ) || is_geometry_type_name(name)
 }
 
 impl ColumnType {
@@ -195,7 +203,8 @@ impl ColumnType {
         if self.name != "FLOAT" || self.args.len() != 1 {
             return;
         }
-        let Ok(precision) = self.args[0].as_text_lossy().parse::<u32>() else {
+        // A length above Go's int is negative there.
+        let Ok(precision) = self.args[0].as_text_lossy().parse::<i64>() else {
             return;
         };
         if precision <= 24 {
@@ -217,7 +226,7 @@ impl ColumnType {
                         out.push(',');
                     }
                     out.push('\'');
-                    out.push_str(&escape_string_literal(&value.as_text_lossy()));
+                    out.push_str(&double_quotes(&value.as_text_lossy()));
                     out.push('\'');
                 }
             } else {
@@ -247,25 +256,61 @@ impl ColumnType {
         }
     }
 
-    /// Restores the `FieldType.CompactStr` form used by stored procedures.
+    /// Restores Go `FieldType.CompactStr`, the form stored procedures use: the
+    /// type's name and its length, no other attribute, all in upper case.
     pub(crate) fn restore_compact_into(&self, out: &mut String) {
-        if self.args.is_empty() {
-            let default_width = match self.name.as_str() {
-                "TINYINT" => Some("4"),
-                "SMALLINT" => Some("6"),
-                "MEDIUMINT" => Some("9"),
-                "INT" => Some("11"),
-                "BIGINT" => Some("20"),
-                _ => None,
-            };
-            if let Some(default_width) = default_width {
-                let mut compact = self.clone();
-                compact.args.push(ColumnTypeArg::text(default_width));
-                compact.restore_into(out);
-                return;
+        let arg = |index: usize| self.args.get(index).map(ColumnTypeArg::as_text_lossy);
+        let binary = self.charset.as_deref() == Some("binary");
+        out.push_str(match self.name.as_str() {
+            "CHAR" if binary => "BINARY",
+            "VARCHAR" if binary => "VARBINARY",
+            "TINYTEXT" if binary => "TINYBLOB",
+            "TEXT" if binary => "BLOB",
+            "MEDIUMTEXT" if binary => "MEDIUMBLOB",
+            "LONGTEXT" if binary => "LONGBLOB",
+            name => name,
+        });
+        let length = match self.name.as_str() {
+            "ENUM" | "SET" => {
+                let elems: Vec<String> = self
+                    .args
+                    .iter()
+                    .map(|elem| {
+                        // Go `format.OutputFormat`.
+                        double_quotes(&elem.as_text_lossy())
+                            .replace('\0', "\\0")
+                            .replace('\n', "\\n")
+                            .replace('\r', "\\r")
+                            .to_uppercase()
+                    })
+                    .collect();
+                Some(format!("'{}'", elems.join("','")))
             }
+            "DATETIME" | "TIMESTAMP" | "TIME" => arg(0).filter(|fsp| fsp != "0"),
+            "FLOAT" | "DOUBLE" => arg(1)
+                .filter(|decimal| decimal != "0")
+                .map(|decimal| format!("{},{decimal}", arg(0).unwrap_or_default())),
+            "DECIMAL" => Some(format!(
+                "{},{}",
+                arg(0).as_deref().unwrap_or("10"),
+                arg(1).as_deref().unwrap_or("0")
+            )),
+            "BIT" | "CHAR" | "BINARY" => Some(arg(0).unwrap_or_else(|| "1".into())),
+            "VARCHAR" | "VARBINARY" => Some(arg(0).unwrap_or_else(|| "5".into())),
+            "TINYINT" => Some(arg(0).unwrap_or_else(|| "4".into())),
+            "SMALLINT" => Some(arg(0).unwrap_or_else(|| "6".into())),
+            "MEDIUMINT" => Some(arg(0).unwrap_or_else(|| "9".into())),
+            "INT" => Some(arg(0).unwrap_or_else(|| "11".into())),
+            "BIGINT" => Some(arg(0).unwrap_or_else(|| "20".into())),
+            "YEAR" => Some(arg(0).unwrap_or_else(|| "-1".into())),
+            "VECTOR" => arg(0),
+            _ => None,
+        };
+        if let Some(length) = length {
+            out.push('(');
+            out.push_str(&length);
+            out.push(')');
         }
-        self.restore_into(out);
     }
 
     /// Appends this field type to a byte-preserving restore sink.

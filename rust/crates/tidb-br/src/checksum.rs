@@ -314,12 +314,16 @@ fn send_checksum_request(
 ) -> Result<tipb::ChecksumResponse> {
     let mut res = tidb_distsql::checksum(client, req).map_err(errors::errorf)?;
     let mut resp = tipb::ChecksumResponse::default();
-    while let Some(data) = res.next_raw().map_err(|e| errors::errorf(e.to_string()))? {
-        let checksum = tipb::ChecksumResponse::decode(data.as_slice())
-            .map_err(|e| errors::errorf(e.to_string()))?;
-        update_checksum_response(&mut resp, &checksum);
-    }
-    Ok(resp)
+    let read = (|| {
+        while let Some(data) = res.next_raw().map_err(|e| errors::errorf(e.to_string()))? {
+            let checksum = tipb::ChecksumResponse::decode(data.as_slice())
+                .map_err(|e| errors::errorf(e.to_string()))?;
+            update_checksum_response(&mut resp, &checksum);
+        }
+        Ok(())
+    })();
+    res.close().map_err(|e| errors::errorf(e.to_string()))?;
+    read.map(|()| resp)
 }
 
 /// Go `Executor`.

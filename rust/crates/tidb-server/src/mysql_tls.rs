@@ -33,59 +33,158 @@
 //! A deployment that wants generated certificates enables it explicitly.
 
 use std::fs;
-use std::io::{self, BufReader, IoSlice, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use openssl::pkey::{PKey, Private};
+use openssl::ssl::{Ssl, SslContext, SslMethod, SslOptions, SslVerifyMode, SslVersion};
+use openssl::x509::X509;
 
 use crate::client_socket::ClientSocket;
+use crate::tls_conn::TlsConn;
 
-/// Why the MySQL port could not obtain server TLS material.
+/// Why the MySQL port could not obtain server TLS material, as Go's
+/// `LoadTLSCertificates` words it.
 #[derive(Debug)]
-pub enum MysqlTlsError {
-    /// A configured certificate or key file could not be read or parsed.
-    Material(String),
-    /// Self-signed generation failed.
-    Generation(String),
-}
+pub struct MysqlTlsError(String);
 
 impl std::fmt::Display for MysqlTlsError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Material(detail) => write!(formatter, "TLS certificate material: {detail}"),
-            Self::Generation(detail) => {
-                write!(formatter, "self-signed certificate generation: {detail}")
-            }
-        }
+        formatter.write_str(&self.0)
     }
 }
 
 impl std::error::Error for MysqlTlsError {}
 
-/// Accepted server TLS material for the MySQL port.
+impl From<openssl::error::ErrorStack> for MysqlTlsError {
+    fn from(error: openssl::error::ErrorStack) -> Self {
+        Self(error.to_string())
+    }
+}
+
+/// Go `os.PathError`.
+fn path_error(op: &str, path: &Path, error: &io::Error) -> MysqlTlsError {
+    MysqlTlsError(format!("{op} {}: {}", path.display(), tidb_goruntime::go_syscall::errno_text(error)))
+}
+
+/// Go `tls.CipherSuites()` in the order its server prefers them; the TLS 1.3
+/// ones, then TLS 1.2's.
+const CIPHER_SUITES_TLS13: &str = "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256";
+const CIPHER_SUITES_TLS12: &str = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:\
+    ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:\
+    ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:\
+    ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:ECDHE-ECDSA-AES256-SHA:ECDHE-RSA-AES256-SHA";
+
+/// Go `tls.Certificate`: a certificate chain, its leaf first, and its key.
+struct KeyPair {
+    chain: Vec<X509>,
+    key: PKey<Private>,
+}
+
+impl KeyPair {
+    /// Go `tls.LoadX509KeyPair`.
+    fn load(cert: &Path, key: &Path) -> Result<Self, MysqlTlsError> {
+        let read = |path: &Path| fs::read(path).map_err(|error| path_error("open", path, &error));
+        Self::from_pem(&read(cert)?, &read(key)?)
+    }
+
+    /// Go `tls.X509KeyPair`.
+    fn from_pem(cert: &[u8], key: &[u8]) -> Result<Self, MysqlTlsError> {
+        let chain = pem_certificates(cert).collect::<Result<Vec<_>, _>>()?;
+        if chain.is_empty() {
+            return Err(MysqlTlsError(
+                "tls: failed to find any PEM data in certificate input".to_owned(),
+            ));
+        }
+        let key = rustls_pemfile::private_key(&mut &*key)
+            .ok()
+            .flatten()
+            .ok_or_else(|| MysqlTlsError("tls: failed to find any PEM data in key input".to_owned()))?;
+        Self::new(chain, PKey::private_key_from_der(key.secret_der())?)
+    }
+
+    fn new(chain: Vec<X509>, key: PKey<Private>) -> Result<Self, MysqlTlsError> {
+        let public = chain[0].public_key()?;
+        if public.id() != key.id() {
+            return Err(MysqlTlsError(
+                "tls: private key type does not match public key type".to_owned(),
+            ));
+        }
+        if !key.public_eq(&public) {
+            return Err(MysqlTlsError("tls: private key does not match public key".to_owned()));
+        }
+        Ok(Self { chain, key })
+    }
+
+    fn use_in(&self, ssl: &mut Ssl) -> Result<(), openssl::error::ErrorStack> {
+        ssl.set_certificate(&self.chain[0])?;
+        ssl.set_private_key(&self.key)?;
+        self.chain[1..].iter().try_for_each(|certificate| ssl.add_chain_cert(certificate.clone()))
+    }
+}
+
+/// The `CERTIFICATE` blocks of a PEM file, each parsed.
+fn pem_certificates(mut pem: &[u8]) -> impl Iterator<Item = Result<X509, MysqlTlsError>> + '_ {
+    std::iter::from_fn(move || rustls_pemfile::certs(&mut pem).next()).map(|der| {
+        let der = der.map_err(|error| MysqlTlsError(error.to_string()))?;
+        Ok(X509::from_der(&der)?)
+    })
+}
+
+/// Accepted server TLS material for the MySQL port: Go's `*tls.Config`.
 ///
 /// Holding one of these is what entitles the connection path to advertise
 /// `CLIENT_SSL`; there is deliberately no way to advertise the bit without it.
 #[derive(Clone)]
 pub struct MysqlServerTls {
-    config: Arc<ServerConfig>,
-    certificates: Vec<CertificateDer<'static>>,
-    key: Arc<PrivateKeyDer<'static>>,
-    /// How the material was obtained, for the startup line.
-    origin: &'static str,
+    context: SslContext,
+    certificate: Arc<ServerCertificate>,
+    /// The pair this configuration was loaded with.
+    loaded: Arc<KeyPair>,
     verifies_client_certificates: bool,
+}
+
+/// Go `tlsConfig.GetCertificate`: the files are read again for every
+/// handshake, and the last valid pair serves while they are missing, do not
+/// match or are half written.
+struct ServerCertificate {
+    paths: Option<(PathBuf, PathBuf)>,
+    current: Mutex<Arc<KeyPair>>,
+}
+
+impl ServerCertificate {
+    fn get(&self) -> Arc<KeyPair> {
+        let next = self.paths.as_ref().map(|(cert, key)| KeyPair::load(cert, key));
+        let mut current = self.current.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let failure = match next {
+            Some(Ok(pair)) => {
+                *current = Arc::new(pair);
+                None
+            }
+            Some(Err(error)) => Some(error),
+            None => None,
+        };
+        let pair = Arc::clone(&current);
+        drop(current);
+        if let Some(error) = failure {
+            tidb_logutil::bg_logger().warn(
+                "could not load server certificate, using the old one",
+                &[crate::zap_error(error)],
+            );
+        }
+        pair
+    }
 }
 
 impl std::fmt::Debug for MysqlServerTls {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("MysqlServerTls")
-            .field("origin", &self.origin)
-            .finish()
+            .field("verifies_client_certificates", &self.verifies_client_certificates)
+            .finish_non_exhaustive()
     }
 }
 
@@ -93,12 +192,9 @@ impl MysqlServerTls {
     /// The leaf certificate's `(NotBefore, NotAfter)` in Unix seconds, which
     /// Go's `Server.Stats` reads through `x509.ParseCertificate`.
     pub(crate) fn certificate_validity(&self) -> Result<(i64, i64), String> {
-        let leaf = self
-            .certificates
-            .first()
-            .ok_or_else(|| "no certificate".to_owned())?;
+        let leaf = self.loaded.chain[0].to_der().map_err(|error| error.to_string())?;
         let (_, certificate) =
-            x509_parser::parse_x509_certificate(leaf.as_ref()).map_err(|error| error.to_string())?;
+            x509_parser::parse_x509_certificate(&leaf).map_err(|error| error.to_string())?;
         let validity = certificate.validity();
         Ok((
             validity.not_before.timestamp(),
@@ -109,26 +205,13 @@ impl MysqlServerTls {
     /// Loads a PEM certificate chain and private key, as Go's
     /// `tls.LoadX509KeyPair(cert, key)` does.
     pub fn from_pem_files(cert: &Path, key: &Path) -> Result<Self, MysqlTlsError> {
-        let paths = (cert.to_owned(), key.to_owned());
-        let certs = read_certificates(cert)?;
-        let key = read_private_key(key)?;
-        let mut tls = Self::from_material(certs, key, "configured ssl-cert/ssl-key")?;
-        tls.watch_certificate_files(paths)?;
-        Ok(tls)
+        Self::new(KeyPair::load(cert, key)?, Some((cert.to_owned(), key.to_owned())), None, "")
     }
 
-    fn from_material(
-        certs: Vec<CertificateDer<'static>>,
-        key: PrivateKeyDer<'static>,
-        origin: &'static str,
-    ) -> Result<Self, MysqlTlsError> {
-        Self::from_material_with_policy(certs, key, origin, None, "")
-    }
-
-    fn from_material_with_policy(
-        certs: Vec<CertificateDer<'static>>,
-        key: PrivateKeyDer<'static>,
-        origin: &'static str,
+    /// The `tls.Config` part of Go `LoadTLSCertificates`.
+    fn new(
+        pair: KeyPair,
+        paths: Option<(PathBuf, PathBuf)>,
         ca: Option<&Path>,
         min_version: &str,
     ) -> Result<Self, MysqlTlsError> {
@@ -141,104 +224,83 @@ impl MysqlServerTls {
                 )],
             );
         }
-        let versions: &[&'static rustls::SupportedProtocolVersion] = if min_version == "TLSv1.3" {
-            &[&rustls::version::TLS13]
+        let mut context = SslContext::builder(SslMethod::tls_server())?;
+        // Every setting Go decides is set here, whatever the machine's OpenSSL
+        // configuration says. Level 1 is Go's floor too: RSA keys of 1024 bits,
+        // no SHA-1 signatures.
+        context.set_security_level(1);
+        context.set_min_proto_version(Some(if min_version == "TLSv1.3" {
+            SslVersion::TLS1_3
         } else {
-            &[&rustls::version::TLS13, &rustls::version::TLS12]
-        };
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
-            .with_protocol_versions(versions)
-            .map_err(|error| MysqlTlsError::Material(error.to_string()))?;
-        // Go `LoadTLSCertificates`: `NoClientCert`, or `VerifyClientCertIfGiven`
-        // once the CA file yields a certificate; `require_secure_transport` does
-        // not make a client certificate mandatory (Go master #69951).
+            SslVersion::TLS1_2
+        }))?;
+        context.set_max_proto_version(Some(SslVersion::TLS1_3))?;
+        context.set_ciphersuites(CIPHER_SUITES_TLS13)?;
+        context.set_cipher_list(CIPHER_SUITES_TLS12)?;
+        // Go's server picks by its own order, ChaCha20 first for a client that
+        // prefers it to AES-GCM, and refuses a client's renegotiation.
+        context.set_options(
+            SslOptions::CIPHER_SERVER_PREFERENCE
+                | SslOptions::PRIORITIZE_CHACHA
+                | SslOptions::NO_RENEGOTIATION
+                | SslOptions::NO_COMPRESSION,
+        );
+        // A ticket is only good for the configuration that issued it.
+        context.set_session_id_context(b"tidb")?;
+        // `NoClientCert`, or `VerifyClientCertIfGiven` once the CA file yields a
+        // certificate; `require_secure_transport` does not make a client
+        // certificate mandatory (Go master #69951).
+        context.set_verify(SslVerifyMode::NONE);
         let mut verifies_client_certificates = false;
-        let builder = if let Some(ca) = ca {
-            let file = fs::File::open(ca)
-                .map_err(|error| MysqlTlsError::Material(format!("{}: {error}", ca.display())))?;
-            let mut roots = rustls::RootCertStore::empty();
-            // Go AppendCertsFromPEM keeps valid certificates and ignores invalid
-            // blocks; an empty pool keeps `NoClientCert`.
-            for cert in rustls_pemfile::certs(&mut BufReader::new(file)).flatten() {
-                let _ = roots.add(cert);
-            }
-            if roots.is_empty() {
-                builder.with_no_client_auth()
-            } else {
+        if let Some(ca) = ca {
+            let pem = fs::read(ca).map_err(|error| {
+                let error = path_error("open", ca, &error);
+                tidb_logutil::bg_logger().warn("read file failed", &[crate::zap_error(&error)]);
+                error
+            })?;
+            let mut subjects = openssl::stack::Stack::new()?;
+            // Go `AppendCertsFromPEM` ignores the certificates it cannot parse.
+            for certificate in pem_certificates(&pem).flatten() {
+                subjects.push(certificate.subject_name().to_owned()?)?;
+                context.cert_store_mut().add_cert(certificate)?;
                 verifies_client_certificates = true;
-                let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-                    Arc::new(roots),
-                    provider,
-                );
-                builder.with_client_cert_verifier(
-                    verifier
-                        .allow_unauthenticated()
-                        .build()
-                        .map_err(|error| MysqlTlsError::Material(error.to_string()))?,
-                )
             }
-        } else {
-            builder.with_no_client_auth()
-        };
-        let config = builder
-            .with_single_cert(certs.clone(), key.clone_key())
-            .map_err(|error| MysqlTlsError::Material(error.to_string()))?;
+            if verifies_client_certificates {
+                context.set_client_ca_list(subjects);
+                context.set_verify(SslVerifyMode::PEER);
+                // Go trusts every certificate of the pool, self-signed or not.
+                context
+                    .verify_param_mut()
+                    .set_flags(openssl::x509::verify::X509VerifyFlags::PARTIAL_CHAIN)?;
+            }
+        }
+        let context = context.build();
+        pair.use_in(&mut Ssl::new(&context)?)?;
+        let loaded = Arc::new(pair);
         Ok(Self {
-            config: Arc::new(config),
-            certificates: certs,
-            key: Arc::new(key),
-            origin,
+            context,
+            certificate: Arc::new(ServerCertificate { paths, current: Mutex::new(Arc::clone(&loaded)) }),
+            loaded,
             verifies_client_certificates,
         })
     }
 
-    fn watch_certificate_files(&mut self, paths: (PathBuf, PathBuf)) -> Result<(), MysqlTlsError> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let key = rustls::sign::CertifiedKey::from_der(
-            self.certificates.clone(),
-            self.key.clone_key(),
-            &provider,
-        )
-        .map_err(|error| MysqlTlsError::Material(error.to_string()))?;
-        Arc::make_mut(&mut self.config).cert_resolver = Arc::new(PemResolver {
-            paths,
-            provider,
-            current: Mutex::new(Arc::new(key)),
-        });
-        Ok(())
-    }
-
-    /// Names how the material was obtained, for the node's startup line.
-    #[must_use]
-    pub const fn origin(&self) -> &'static str {
-        self.origin
-    }
-
-    fn accept(
-        &self,
-        stream: ClientSocket,
-    ) -> io::Result<StreamOwned<ServerConnection, ClientSocket>> {
-        let connection = ServerConnection::new(Arc::clone(&self.config))
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        let mut stream = StreamOwned::new(connection, stream);
-        // Drive the handshake to completion here so a TLS failure is reported
-        // as a connection error rather than surfacing later as a malformed
-        // MySQL packet.
-        while stream.conn.is_handshaking() {
-            stream.conn.complete_io(&mut stream.sock)?;
-        }
-        Ok(stream)
+    fn accept(&self, stream: ClientSocket) -> io::Result<TlsConn> {
+        let mut ssl = Ssl::new(&self.context)?;
+        self.certificate.get().use_in(&mut ssl)?;
+        TlsConn::accept(ssl, stream)
     }
 }
 
-/// Resolve all inbound TLS settings from the same canonical startup configuration.
+/// Go `util.LoadTLSCertificates`: all inbound TLS settings from the startup
+/// configuration.
 pub fn resolve_server_tls(
     config: &crate::NodeConfig,
 ) -> Result<Option<MysqlServerTls>, MysqlTlsError> {
+    let logger = tidb_logutil::bg_logger();
     let generated;
-    let (cert, key, origin) = match (config.ssl_cert.as_deref(), config.ssl_key.as_deref()) {
-        (Some(cert), Some(key)) => (cert, key, "configured ssl-cert/ssl-key"),
+    let (cert, key) = match (config.ssl_cert.as_deref(), config.ssl_key.as_deref()) {
+        (Some(cert), Some(key)) => (cert, key),
         _ if config.auto_tls => {
             generated = (
                 config.spill_storage.path.join("cert.pem"),
@@ -248,62 +310,91 @@ pub fn resolve_server_tls(
                 &generated.0,
                 &generated.1,
                 config.global_config.security.rsa_key_size,
-            )?;
-            (
-                generated.0.as_path(),
-                generated.1.as_path(),
-                "auto-generated self-signed",
             )
+            .inspect_err(|error| logger.warn("TLS Certificate creation failed", &[crate::zap_error(error)]))?;
+            (generated.0.as_path(), generated.1.as_path())
         }
-        _ => return Ok(None),
+        _ => {
+            logger.warn("Automatic TLS Certificate creation is disabled", &[]);
+            return Ok(None);
+        }
     };
-    let mut tls = MysqlServerTls::from_material_with_policy(
-        read_certificates(cert)?,
-        read_private_key(key)?,
-        origin,
+    let pair = KeyPair::load(cert, key)
+        .inspect_err(|error| logger.warn("load x509 failed", &[crate::zap_error(error)]))?;
+    let tls = MysqlServerTls::new(
+        pair,
+        Some((cert.to_owned(), key.to_owned())),
         config.ssl_ca.as_deref(),
         &config.min_tls_version,
     )?;
-    tls.watch_certificate_files((cert.to_owned(), key.to_owned()))?;
+    logger.info(
+        "Enabled ciphersuites",
+        &[tidb_log::Field::new(
+            "cipherNames",
+            tidb_log::Value::Array(
+                ENABLED_CIPHER_SUITES.iter().map(|name| tidb_log::Value::Str((*name).to_owned())).collect(),
+            ),
+        )],
+    );
     Ok(Some(tls))
 }
 
-/// Go util.CreateCertificates: RSA, serial 1, the OS hostname and a 90-day lifetime.
-/// The process spill owner creates the directory before opening the TLS listener.
+/// Go `tls.CipherSuites()`, in its order.
+const ENABLED_CIPHER_SUITES: [&str; 13] = [
+    "TLS_AES_128_GCM_SHA256",
+    "TLS_AES_256_GCM_SHA384",
+    "TLS_CHACHA20_POLY1305_SHA256",
+    "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA",
+    "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA",
+    "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
+    "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
+    "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+    "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+    "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+    "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+    "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+    "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+];
+
+/// Go `util.CreateCertificates`: RSA, serial 1, the OS hostname and a 90-day
+/// lifetime. The process spill owner creates the directory before opening the
+/// TLS listener.
 fn create_certificates(cert: &Path, key: &Path, rsa_bits: i64) -> Result<(), MysqlTlsError> {
-    let generation = |error: &dyn std::fmt::Display| MysqlTlsError::Generation(error.to_string());
-    // Go crypto/rsa rejects keys below 1024 bits. Rustls' supported signing
-    // algorithms additionally validate the generated key when it is loaded.
-    let rsa_bits = u32::try_from(rsa_bits)
-        .ok()
-        .filter(|bits| *bits >= 1024)
-        .ok_or_else(|| {
-            MysqlTlsError::Generation("RSA key size must be at least 1024 bits".into())
-        })?;
-    let rsa = openssl::rsa::Rsa::generate(rsa_bits).map_err(|e| generation(&e))?;
-    let private = openssl::pkey::PKey::from_rsa(rsa)
-        .map_err(|e| generation(&e))?
-        .private_key_to_pkcs8()
-        .map_err(|e| generation(&e))?;
-    let pair = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(
-        &rustls::pki_types::PrivatePkcs8KeyDer::from(private),
-        &rcgen::PKCS_RSA_SHA256,
-    )
-    .map_err(|e| generation(&e))?;
+    use openssl::{asn1::Asn1Time, bn::BigNum, hash::MessageDigest, x509::X509Builder};
+    const VALIDITY: Duration = Duration::from_secs(90 * 24 * 60 * 60);
     let hostname = tidb_sem::operating_system_hostname()
-        .ok_or_else(|| MysqlTlsError::Generation("could not read the OS hostname".into()))?;
-    let mut params = rcgen::CertificateParams::new(vec![hostname]).map_err(|e| generation(&e))?;
-    params.distinguished_name = rcgen::DistinguishedName::new();
-    params.distinguished_name.push(
-        rcgen::DnType::CommonName,
+        .ok_or_else(|| MysqlTlsError("could not read the OS hostname".to_owned()))?;
+    let bits = u32::try_from(rsa_bits).ok().filter(|bits| *bits >= 1024).ok_or_else(|| {
+        MysqlTlsError(format!("crypto/rsa: {rsa_bits}-bit keys are insecure (see https://go.dev/pkg/crypto/rsa#hdr-Minimum_key_size)"))
+    })?;
+    let private = PKey::from_rsa(openssl::rsa::Rsa::generate(bits)?)?;
+    let mut name = openssl::x509::X509Name::builder()?;
+    name.append_entry_by_nid(
+        openssl::nid::Nid::COMMONNAME,
         "TiDB_Server_Auto_Generated_Server_Certificate",
-    );
-    params.serial_number = Some(1_u64.into());
-    let now = std::time::SystemTime::now();
-    params.not_before = now.into();
-    params.not_after = (now + Duration::from_secs(90 * 24 * 60 * 60)).into();
-    let certificate = params.self_signed(&pair).map_err(|e| generation(&e))?;
-    fs::write(cert, certificate.pem()).map_err(|e| generation(&e))?;
+    )?;
+    let name = name.build();
+    let mut builder = X509Builder::new()?;
+    builder.set_version(2)?;
+    builder.set_serial_number(&*BigNum::from_u32(1)?.to_asn1_integer()?)?;
+    builder.set_subject_name(&name)?;
+    builder.set_issuer_name(&name)?;
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| MysqlTlsError(error.to_string()))?
+            .as_secs(),
+    )
+    .unwrap_or(i64::MAX);
+    builder.set_not_before(&*Asn1Time::from_unix(now)?)?;
+    builder.set_not_after(&*Asn1Time::from_unix(now + VALIDITY.as_secs() as i64)?)?;
+    builder.set_pubkey(&private)?;
+    let names = openssl::x509::extension::SubjectAlternativeName::new()
+        .dns(&hostname)
+        .build(&builder.x509v3_context(None, None))?;
+    builder.append_extension(names)?;
+    builder.sign(&private, MessageDigest::sha256())?;
+    fs::write(cert, builder.build().to_pem()?).map_err(|error| path_error("open", cert, &error))?;
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -311,48 +402,24 @@ fn create_certificates(cert: &Path, key: &Path, rsa_bits: i64) -> Result<(), Mys
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(key).map_err(|e| generation(&e))?;
-    file.write_all(pair.serialize_pem().as_bytes())
-        .map_err(|e| generation(&e))?;
+    options
+        .open(key)
+        .map_err(|error| path_error("open", key, &error))?
+        .write_all(&private.private_key_to_pem_pkcs8()?)
+        .map_err(|error| path_error("write", key, &error))?;
+    let path_field = |name: &'static str, path: &Path| {
+        tidb_log::Field::new(name, tidb_log::Value::Str(path.display().to_string()))
+    };
+    tidb_logutil::bg_logger().info(
+        "TLS Certificates created",
+        &[
+            path_field("cert", cert),
+            path_field("key", key),
+            tidb_log::Field::new("validity", tidb_log::Value::Duration(VALIDITY.as_nanos() as i64)),
+            tidb_log::Field::new("rsaKeySize", tidb_log::Value::I64(rsa_bits)),
+        ],
+    );
     Ok(())
-}
-
-/// Go GetCertificate reloads a key pair per handshake and retains the last
-/// valid pair when files disappear, mismatch or are temporarily malformed.
-#[derive(Debug)]
-struct PemResolver {
-    paths: (PathBuf, PathBuf),
-    provider: Arc<rustls::crypto::CryptoProvider>,
-    current: Mutex<Arc<rustls::sign::CertifiedKey>>,
-}
-
-impl rustls::server::ResolvesServerCert for PemResolver {
-    fn resolve(
-        &self,
-        _: rustls::server::ClientHello<'_>,
-    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        let load = || {
-            rustls::sign::CertifiedKey::from_der(
-                read_certificates(&self.paths.0)?,
-                read_private_key(&self.paths.1)?,
-                &self.provider,
-            )
-            .map_err(|error| MysqlTlsError::Material(error.to_string()))
-        };
-        let next = load();
-        let mut current = self
-            .current
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match next {
-            Ok(key) => *current = Arc::new(key),
-            Err(error) => tidb_logutil::bg_logger().warn(
-                "could not load server certificate, using the old one",
-                &[crate::zap_error(error)],
-            ),
-        }
-        Some(Arc::clone(&current))
-    }
 }
 
 /// One process configuration, shared by SQL reload and each new connection.
@@ -416,6 +483,7 @@ impl MysqlTlsManager {
     }
 
     fn rotate(&self) {
+        tidb_logutil::bg_logger().info("Rotating automatically created TLS Certificates", &[]);
         // Go's automatic rotation stores the loader result, including nil on
         // failure. SQL reload has its separate rollback policy below.
         let next = self.load().unwrap_or_else(|error| {
@@ -499,29 +567,6 @@ impl Drop for TlsRotation {
     }
 }
 
-fn read_certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>, MysqlTlsError> {
-    let file = fs::File::open(path)
-        .map_err(|error| MysqlTlsError::Material(format!("{}: {error}", path.display())))?;
-    let certs = rustls_pemfile::certs(&mut BufReader::new(file))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| MysqlTlsError::Material(format!("{}: {error}", path.display())))?;
-    if certs.is_empty() {
-        return Err(MysqlTlsError::Material(format!(
-            "{}: no PEM certificate found",
-            path.display()
-        )));
-    }
-    Ok(certs)
-}
-
-fn read_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, MysqlTlsError> {
-    let file = fs::File::open(path)
-        .map_err(|error| MysqlTlsError::Material(format!("{}: {error}", path.display())))?;
-    rustls_pemfile::private_key(&mut BufReader::new(file))
-        .map_err(|error| MysqlTlsError::Material(format!("{}: {error}", path.display())))?
-        .ok_or_else(|| MysqlTlsError::Material(format!("{}: no private key found", path.display())))
-}
-
 /// The client socket, before or after the in-place TLS upgrade.
 ///
 /// The MySQL handshake reads and writes the *same* connection on both sides of
@@ -537,7 +582,7 @@ pub struct ClientStream {
 
 enum ClientStreamInner {
     Plain(ClientSocket),
-    Tls(Box<StreamOwned<ServerConnection, ClientSocket>>, bool),
+    Tls(Box<TlsConn>, bool),
     /// Momentary state while the socket is moved out for the upgrade.
     Upgrading,
 }
@@ -587,13 +632,7 @@ impl ClientStream {
     /// Only a configured CA verifier establishes trusted chain evidence.
     pub fn has_verified_client_certificate(&self) -> bool {
         match &*self.inner.lock().expect("client stream lock") {
-            ClientStreamInner::Tls(stream, true) => {
-                !stream.conn.is_handshaking()
-                    && stream
-                        .conn
-                        .peer_certificates()
-                        .is_some_and(|chain| !chain.is_empty())
-            }
+            ClientStreamInner::Tls(stream, true) => stream.ssl().peer_certificate().is_some(),
             _ => false,
         }
     }
@@ -606,11 +645,8 @@ impl ClientStream {
         let ClientStreamInner::Tls(stream, true) = &*guard else {
             return None;
         };
-        if stream.conn.is_handshaking() {
-            return None;
-        }
-        let cert = stream.conn.peer_certificates()?.first()?;
-        let (_, cert) = x509_parser::parse_x509_certificate(cert.as_ref()).ok()?;
+        let cert = stream.ssl().peer_certificate()?.to_der().ok()?;
+        let (_, cert) = x509_parser::parse_x509_certificate(&cert).ok()?;
         // Go `util.X509NameOnline(cert.Issuer)` / `(cert.Subject)`.
         let name = |name: &x509_parser::x509::X509Name<'_>| {
             let attributes = name
@@ -645,10 +681,7 @@ impl ClientStream {
             }
         }
         Some(tidb_privilege::TlsPeerIdentity {
-            cipher: tidb_tls::cipher_suite_name(u16::from(
-                stream.conn.negotiated_cipher_suite()?.suite(),
-            ))
-            .into(),
+            cipher: tidb_tls::cipher_suite_name(stream.cipher_suite()?).into(),
             issuer: name(cert.issuer())?,
             subject: name(cert.subject())?,
             sans,
@@ -677,14 +710,7 @@ impl ClientStream {
     /// `Ssl_version` status variables (`server.go:1329`).
     pub fn negotiated_tls(&self) -> Option<(u16, u16)> {
         match &*self.inner.lock().expect("client stream lock") {
-            ClientStreamInner::Tls(stream, _) => {
-                let cipher = stream
-                    .conn
-                    .negotiated_cipher_suite()
-                    .map(|suite| u16::from(suite.suite()))?;
-                let version = stream.conn.protocol_version().map(u16::from)?;
-                Some((cipher, version))
-            }
+            ClientStreamInner::Tls(stream, _) => Some((stream.cipher_suite()?, stream.version()?)),
             _ => None,
         }
     }
@@ -696,27 +722,21 @@ impl ClientStream {
             return None;
         };
         Some(tidb_variable::vars::TlsConnectionState {
-            version: stream.conn.protocol_version().map(u16::from)?,
-            cipher_suite: u16::from(stream.conn.negotiated_cipher_suite()?.suite()),
-            peer_certificates: stream
-                .conn
-                .peer_certificates()
-                .unwrap_or_default()
-                .iter()
-                .map(|cert| cert.as_ref().to_vec())
-                .collect(),
+            version: stream.version()?,
+            cipher_suite: stream.cipher_suite()?,
+            peer_certificates: stream.peer_certificates(),
         })
     }
 
     /// Applies the session's command read timeout to the underlying socket.
     ///
     /// TLS changes the byte codec, not the socket authority. Updating the
-    /// socket inside `StreamOwned` keeps `SET wait_timeout` effective on
+    /// socket under the session keeps `SET wait_timeout` effective on
     /// the next command in both transport modes.
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         match &*self.inner.lock().expect("client stream lock") {
             ClientStreamInner::Plain(stream) => stream.set_read_timeout(timeout),
-            ClientStreamInner::Tls(stream, _) => stream.sock.set_read_timeout(timeout),
+            ClientStreamInner::Tls(stream, _) => stream.socket().set_read_timeout(timeout),
             ClientStreamInner::Upgrading => Err(io::Error::other("connection is mid-upgrade")),
         }
     }
@@ -727,7 +747,7 @@ impl ClientStream {
     pub(crate) fn socket_handle(&self) -> io::Result<ClientSocket> {
         match &*self.inner.lock().expect("client stream lock") {
             ClientStreamInner::Plain(socket) => socket.try_clone(),
-            ClientStreamInner::Tls(stream, _) => stream.sock.try_clone(),
+            ClientStreamInner::Tls(stream, _) => stream.socket().try_clone(),
             ClientStreamInner::Upgrading => Err(io::Error::other("connection is mid-upgrade")),
         }
     }
@@ -753,41 +773,9 @@ impl ClientStream {
     fn read_available(stream: &mut ClientStreamInner, buffer: &mut [u8]) -> io::Result<usize> {
         match stream {
             ClientStreamInner::Plain(socket) => socket.recv_nonblocking(buffer),
-            ClientStreamInner::Tls(stream, _) => {
-                let stream = stream.as_mut();
-                loop {
-                    match stream.conn.reader().read(buffer) {
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                        // Plaintext, `Ok(0)` after the client's close_notify,
-                        // or `UnexpectedEof` for a stream cut without one.
-                        result => return result,
-                    }
-                    let received = stream.conn.read_tls(&mut NonblockingSocket(&stream.sock))?;
-                    stream
-                        .conn
-                        .process_new_packets()
-                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-                    if received == 0 {
-                        // The socket ended: what the session decrypted is all
-                        // there is.
-                        return match stream.conn.reader().read(buffer) {
-                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(0),
-                            result => result,
-                        };
-                    }
-                }
-            }
+            ClientStreamInner::Tls(stream, _) => stream.read_nonblocking(buffer),
             ClientStreamInner::Upgrading => Err(io::Error::other("connection is mid-upgrade")),
         }
-    }
-}
-
-/// The TLS session's record source in [`ClientStream::read_nonblocking`].
-struct NonblockingSocket<'a>(&'a ClientSocket);
-
-impl Read for NonblockingSocket<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.0.recv_nonblocking(buffer)
     }
 }
 
@@ -813,13 +801,7 @@ impl Write for ClientStream {
     fn write_vectored(&mut self, buffers: &[IoSlice<'_>]) -> io::Result<usize> {
         match &mut *self.inner.lock().expect("client stream lock") {
             ClientStreamInner::Plain(stream) => stream.write_vectored(buffers),
-            ClientStreamInner::Tls(stream, _) => {
-                // StreamOwned does not forward vectored writes. Borrow its
-                // existing connection/socket so TLS accepts both frame parts
-                // before completing I/O, without introducing another owner.
-                let stream = stream.as_mut();
-                rustls::Stream::new(&mut stream.conn, &mut stream.sock).write_vectored(buffers)
-            }
+            ClientStreamInner::Tls(stream, _) => stream.write_vectored(buffers),
             ClientStreamInner::Upgrading => Err(io::Error::other("connection is mid-upgrade")),
         }
     }
@@ -836,7 +818,7 @@ impl Write for ClientStream {
 #[cfg(test)]
 mod tiflash_cluster_http_tests {
     use super::*;
-    use std::io::BufRead;
+    use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use tidb_goruntime::chan as mpsc;
     use tidb_ddl::tiflash_replica_manager::{TiFlashReplicaControl, TiFlashReplicaManager};
@@ -879,13 +861,12 @@ mod tiflash_cluster_http_tests {
             },
         )
         .unwrap();
-        let key = PrivateKeyDer::try_from(certificate.signing_key.serialize_der()).unwrap();
-        let tls = MysqlServerTls::from_material(
-            vec![certificate.cert.der().clone()],
-            key,
-            "test cluster server",
+        let pair = KeyPair::from_pem(
+            certificate.cert.pem().as_bytes(),
+            certificate.signing_key.serialize_pem().as_bytes(),
         )
         .unwrap();
+        let tls = MysqlServerTls::new(pair, None, None, "").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let (sent, received) = mpsc::unbounded();
@@ -991,6 +972,10 @@ mod tiflash_cluster_http_tests {
 mod account_tls_batch_tests {
     use super::*;
 
+    fn leaf(tls: &MysqlServerTls) -> Vec<u8> {
+        tls.loaded.chain[0].to_der().unwrap()
+    }
+
     fn generated_config() -> crate::NodeConfig {
         let mut config =
             crate::parse_node_config(["tidb-server", "--store", "unistore"])
@@ -1092,13 +1077,13 @@ mod account_tls_batch_tests {
             1,
             processes.register(1, "root".into(), "localhost".into(), String::new(), None),
         );
-        let original = manager.current().unwrap().certificates[0].clone();
+        let original = leaf(&manager.current().unwrap());
         session.run("ALTER INSTANCE RELOAD TLS").unwrap();
-        let reloaded = manager.current().unwrap().certificates[0].clone();
+        let reloaded = leaf(&manager.current().unwrap());
         assert_ne!(original, reloaded);
         fs::remove_file(&ca).unwrap();
         assert!(session.run("ALTER INSTANCE RELOAD TLS").is_err());
-        assert_eq!(manager.current().unwrap().certificates[0], reloaded);
+        assert_eq!(leaf(&manager.current().unwrap()), reloaded);
         session.attach_privileges(tidb_privilege::PrivilegeRegistry::default());
         session.set_user("limited@%".into(), "limited@localhost".into());
         let error = session
@@ -1114,16 +1099,17 @@ mod account_tls_batch_tests {
         let config = generated_config();
         let manager = MysqlTlsManager::new(&config).unwrap();
         let initial = manager.current().unwrap();
+        let der = leaf(&initial);
         let (_, cert) =
-            x509_parser::parse_x509_certificate(initial.certificates[0].as_ref()).unwrap();
+            x509_parser::parse_x509_certificate(&der).unwrap();
         assert_eq!(
             cert.validity().not_after.timestamp() - cert.validity().not_before.timestamp(),
             90 * 24 * 60 * 60
         );
-        let old = initial.certificates[0].clone();
+        let old = leaf(&initial);
         let runner = TlsRotation::with_interval(manager.clone(), Duration::from_millis(10));
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while manager.current().unwrap().certificates[0] == old {
+        while leaf(&manager.current().unwrap()) == old {
             assert!(
                 std::time::Instant::now() < deadline,
                 "automatic renewal did not publish"
@@ -1131,9 +1117,9 @@ mod account_tls_batch_tests {
             tidb_goruntime::proc::sleep(Duration::from_millis(2));
         }
         drop(runner);
-        let retired = manager.current().unwrap().certificates[0].clone();
+        let retired = leaf(&manager.current().unwrap());
         tidb_goruntime::proc::sleep(Duration::from_millis(25));
-        assert_eq!(manager.current().unwrap().certificates[0], retired);
+        assert_eq!(leaf(&manager.current().unwrap()), retired);
     }
 
     #[test]
@@ -1164,6 +1150,17 @@ mod account_tls_batch_tests {
 #[cfg(test)]
 mod account_tls_batch_handshake_tests {
     use super::*;
+    use std::io::BufReader;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use rustls::StreamOwned;
+
+    fn read_certificates(path: &Path) -> io::Result<Vec<CertificateDer<'static>>> {
+        rustls_pemfile::certs(&mut BufReader::new(fs::File::open(path)?)).collect()
+    }
+
+    fn read_private_key(path: &Path) -> io::Result<PrivateKeyDer<'static>> {
+        rustls_pemfile::private_key(&mut BufReader::new(fs::File::open(path)?)).map(Option::unwrap)
+    }
     use crate::configured_user_store::ConfiguredUserStore;
     use crate::secure_transport::TransportKind;
     use std::net::TcpListener;
@@ -1193,10 +1190,9 @@ mod account_tls_batch_handshake_tests {
         let policy = policy.map(str::to_owned);
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tidb-pd-client/testdata/tls");
         let ca = dir.join("ca.crt");
-        let tls = MysqlServerTls::from_material_with_policy(
-            read_certificates(&dir.join("server.crt")).unwrap(),
-            read_private_key(&dir.join("server.key")).unwrap(),
-            "test",
+        let tls = MysqlServerTls::new(
+            KeyPair::load(&dir.join("server.crt"), &dir.join("server.key")).unwrap(),
+            None,
             trust_clients.then_some(ca.as_path()),
             minimum,
         )
@@ -1222,7 +1218,7 @@ mod account_tls_batch_handshake_tests {
                     unreachable!()
                 };
                 assert!(
-                    peer.conn.peer_certificates().is_none_or(|certs| certs.is_empty()),
+                    peer.peer_certificates().is_empty(),
                     "NoClientCert must not request the peer certificate"
                 );
                 drop(guard);
@@ -1402,14 +1398,14 @@ mod account_tls_batch_handshake_tests {
         for policy in [
             r#"{"ssl_type":3,"x509_issuer":"/CN=wrong"}"#,
             r#"{"ssl_type":3,"x509_subject":"/CN=wrong"}"#,
-            r#"{"ssl_type":3,"ssl_cipher":"TLS_AES_128_GCM_SHA256"}"#,
+            r#"{"ssl_type":3,"ssl_cipher":"TLS_AES_256_GCM_SHA384"}"#,
         ] {
             assert_eq!(
                 handshake_policy(1, false, "TLSv1.3", Some(policy)),
                 (true, true, false)
             );
         }
-        let cipher = r#"{"ssl_type":3,"ssl_cipher":"TLS_AES_256_GCM_SHA384"}"#;
+        let cipher = r#"{"ssl_type":3,"ssl_cipher":"TLS_AES_128_GCM_SHA256"}"#;
         assert_eq!(
             handshake_policy(0, false, "TLSv1.3", Some(cipher)),
             (true, false, false)
@@ -1457,7 +1453,7 @@ mod account_tls_batch_handshake_tests {
                 1,
                 false,
                 "TLSv1.3",
-                Some(r#"{"ssl_type":3,"ssl_cipher":"TLS_AES_256_GCM_SHA384"}"#)
+                Some(r#"{"ssl_type":3,"ssl_cipher":"TLS_AES_128_GCM_SHA256"}"#)
             ),
             (true, true, true)
         );
@@ -1501,15 +1497,278 @@ mod certificate_validity_tests {
         params.not_after = rcgen::date_time_ymd(2027, 11, 12);
         let key = rcgen::KeyPair::generate().unwrap();
         let certificate = params.self_signed(&key).unwrap();
-        let tls = MysqlServerTls::from_material(
-            vec![certificate.der().clone()],
-            PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
-            "test",
-        )
-        .unwrap();
+        let pair =
+            KeyPair::from_pem(certificate.pem().as_bytes(), key.serialize_pem().as_bytes()).unwrap();
+        let tls = MysqlServerTls::new(pair, None, None, "").unwrap();
         assert_eq!(
             tls.certificate_validity(),
             Ok((1_767_312_000, 1_825_977_600))
+        );
+    }
+}
+
+/// Material and clients Go's `crypto/tls` serves: certificates written by
+/// `openssl x509 -req` without an extensions file (X.509 v1), RSA keys of
+/// 1024 bits and clients that only know the CBC suites.
+#[cfg(test)]
+mod go_accepted_material_tests {
+    use super::*;
+    use openssl::asn1::Asn1Time;
+    use openssl::hash::MessageDigest;
+    use openssl::ssl::SslStream;
+    use openssl::x509::{X509Builder, X509Name};
+    use std::net::{TcpListener, TcpStream};
+
+    /// A certificate for `name`, signed by `issuer` or by itself. `version` is
+    /// the X.509 version less one, as in the certificate.
+    fn certificate(name: &str, version: i32, bits: u32, issuer: Option<&KeyPair>) -> KeyPair {
+        let key = PKey::from_rsa(openssl::rsa::Rsa::generate(bits).unwrap()).unwrap();
+        let mut subject = X509Name::builder().unwrap();
+        subject.append_entry_by_text("CN", name).unwrap();
+        let subject = subject.build();
+        let mut builder = X509Builder::new().unwrap();
+        builder.set_version(version).unwrap();
+        let serial = openssl::bn::BigNum::from_u32(7).unwrap().to_asn1_integer().unwrap();
+        builder.set_serial_number(&serial).unwrap();
+        builder.set_subject_name(&subject).unwrap();
+        builder.set_issuer_name(issuer.map_or(&*subject, |issuer| issuer.chain[0].subject_name())).unwrap();
+        builder.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+        builder.set_not_after(&Asn1Time::days_from_now(7).unwrap()).unwrap();
+        builder.set_pubkey(&key).unwrap();
+        // Go and OpenSSL both take a v3 issuer only with this extension.
+        if version == 2 && issuer.is_none() {
+            let ca = openssl::x509::extension::BasicConstraints::new().critical().ca().build().unwrap();
+            builder.append_extension(ca).unwrap();
+        }
+        builder.sign(issuer.map_or(&key, |issuer| &issuer.key), MessageDigest::sha256()).unwrap();
+        KeyPair::new(vec![builder.build()], key).unwrap()
+    }
+
+    struct Files(PathBuf);
+
+    impl Files {
+        fn new(test: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("tidb-tls-{test}-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn write(&self, name: &str, pair: &KeyPair) -> (PathBuf, PathBuf) {
+            let paths = (self.0.join(format!("{name}.crt")), self.0.join(format!("{name}.key")));
+            fs::write(&paths.0, pair.chain[0].to_pem().unwrap()).unwrap();
+            fs::write(&paths.1, pair.key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+            paths
+        }
+    }
+
+    impl Drop for Files {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The node's own path from the configuration to the TLS material.
+    fn configured(files: &Files, server: &KeyPair, ca: Option<&KeyPair>) -> MysqlServerTls {
+        let mut config = crate::parse_node_config(["tidb-server", "--store", "unistore"]).unwrap();
+        let (cert, key) = files.write("server", server);
+        (config.ssl_cert, config.ssl_key) = (Some(cert), Some(key));
+        config.ssl_ca = ca.map(|ca| files.write("ca", ca).0);
+        resolve_server_tls(&config).unwrap().unwrap()
+    }
+
+    struct Client {
+        context: openssl::ssl::SslContextBuilder,
+    }
+
+    impl Client {
+        fn new() -> Self {
+            let mut context = SslContext::builder(SslMethod::tls_client()).unwrap();
+            context.set_security_level(1);
+            context.set_verify(SslVerifyMode::NONE);
+            Self { context }
+        }
+
+        fn certificate(mut self, pair: &KeyPair) -> Self {
+            self.context.set_certificate(&pair.chain[0]).unwrap();
+            self.context.set_private_key(&pair.key).unwrap();
+            self
+        }
+
+        /// The server's view of this client's connection, over which each side
+        /// sent the other `size` bytes.
+        fn connect(self, tls: &MysqlServerTls, size: usize) -> io::Result<ClientStream> {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let tls = tls.clone();
+            let server = std::thread::spawn(move || {
+                let socket = listener.accept().unwrap().0;
+                socket.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+                let mut stream = ClientStream::plain(socket);
+                stream.upgrade_to_tls(&tls)?;
+                let mut received = vec![0; size];
+                stream.read_exact(&mut received)?;
+                let (head, tail) = received.split_at(size / 3);
+                assert_eq!(stream.write_vectored(&[IoSlice::new(head), IoSlice::new(tail)])?, size);
+                stream.flush()?;
+                assert_eq!(stream.read(&mut [0; 8])?, 0, "the client's close_notify ends the stream");
+                io::Result::Ok(stream)
+            });
+            let ssl = Ssl::new(&self.context.build()).unwrap();
+            let socket = TcpStream::connect(address).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let mut client = SslStream::new(ssl, socket).unwrap();
+            let sent: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
+            // A TLS 1.3 client learns only from its first read that the server
+            // refused its certificate.
+            let mut received = vec![0; size];
+            let answered = client.connect().is_ok()
+                && client.write_all(&sent).is_ok()
+                && client.read_exact(&mut received).is_ok();
+            if answered {
+                assert!(sent == received, "the bytes changed on the way");
+                client.shutdown().unwrap();
+            }
+            let served = server.join().unwrap();
+            assert_eq!(answered, served.is_ok());
+            served
+        }
+    }
+
+    fn cipher(stream: &ClientStream) -> (&'static str, &'static str) {
+        let (cipher, version) = stream.negotiated_tls().unwrap();
+        (tidb_tls::cipher_suite_name(cipher), if version == 0x0303 { "1.2" } else { "1.3" })
+    }
+
+    #[test]
+    fn v1_certificates_and_short_rsa_keys_are_served() {
+        let files = Files::new("v1");
+        for (ca_version, version) in
+            [(0, SslVersion::TLS1_2), (2, SslVersion::TLS1_2), (0, SslVersion::TLS1_3), (2, SslVersion::TLS1_3)]
+        {
+            let ca = certificate("ca", ca_version, 2048, None);
+            let server = certificate("server", 0, 1024, Some(&ca));
+            let user = certificate("user", 0, 1024, Some(&ca));
+            let tls = configured(&files, &server, Some(&ca));
+            let mut client = Client::new().certificate(&user);
+            client.context.set_max_proto_version(Some(version)).unwrap();
+            let stream = client.connect(&tls, 100_000).unwrap();
+            assert!(stream.has_verified_client_certificate());
+            let peer = stream.verified_tls_peer().unwrap();
+            assert_eq!((peer.subject.as_str(), peer.issuer.as_str()), ("/CN=user", "/CN=ca"));
+            assert_eq!(
+                stream.tls_connection_state().unwrap().peer_certificates[0],
+                user.chain[0].to_der().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn a_v1_client_certificate_of_another_ca_is_refused() {
+        let files = Files::new("v1-refused");
+        let ca = certificate("ca", 2, 2048, None);
+        let other = certificate("ca", 2, 2048, None);
+        let tls = configured(&files, &certificate("server", 0, 2048, Some(&ca)), Some(&ca));
+        let user = certificate("user", 0, 2048, Some(&other));
+        assert!(Client::new().certificate(&user).connect(&tls, 10).is_err());
+    }
+
+    /// Go's server chooses by its own preference: AES-128-GCM first, ChaCha20
+    /// for a client that puts it before AES-GCM, CBC when nothing else is left.
+    #[test]
+    fn the_cipher_suite_is_the_one_gos_server_picks() {
+        let files = Files::new("ciphers");
+        let tls = configured(&files, &certificate("server", 2, 2048, None), None);
+        let pick = |tls13: Option<&str>, tls12: &str| {
+            let mut client = Client::new();
+            match tls13 {
+                Some(suites) => client.context.set_ciphersuites(suites).unwrap(),
+                None => client.context.set_max_proto_version(Some(SslVersion::TLS1_2)).unwrap(),
+            }
+            client.context.set_cipher_list(tls12).unwrap();
+            cipher(&client.connect(&tls, 40_000).unwrap())
+        };
+        let any = "ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-GCM-SHA256";
+        for (tls13, tls12, expected) in [
+            (Some("TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256"), any,
+                ("TLS_AES_128_GCM_SHA256", "1.3")),
+            (Some("TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256"), any,
+                ("TLS_CHACHA20_POLY1305_SHA256", "1.3")),
+            (None, any, ("ECDHE-RSA-AES128-GCM-SHA256", "1.2")),
+            (None, "ECDHE-RSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-GCM-SHA256",
+                ("ECDHE-RSA-CHACHA20-POLY1305", "1.2")),
+            (None, "ECDHE-RSA-AES256-SHA", ("ECDHE-RSA-AES256-SHA", "1.2")),
+        ] {
+            assert_eq!(pick(tls13, tls12), expected);
+        }
+    }
+
+    /// A resumed session keeps the certificate its first handshake verified
+    /// (Go's session ticket carries the verified chains).
+    #[test]
+    fn a_resumed_session_keeps_its_verified_certificate() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tidb-pd-client/testdata/tls");
+        let read = |name: &str| fs::read(dir.join(name)).unwrap();
+        let pair = KeyPair::load(&dir.join("server.crt"), &dir.join("server.key")).unwrap();
+        let tls = MysqlServerTls::new(pair, None, Some(&dir.join("ca.crt")), "").unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        for ca in rustls_pemfile::certs(&mut &*read("ca.crt")) {
+            roots.add(ca.unwrap()).unwrap();
+        }
+        let config = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(
+                rustls_pemfile::certs(&mut &*read("client.crt")).map(Result::unwrap).collect(),
+                rustls_pemfile::private_key(&mut &*read("client.key")).unwrap().unwrap(),
+            )
+            .unwrap(),
+        );
+        for kind in [rustls::HandshakeKind::Full, rustls::HandshakeKind::Resumed] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let tls = tls.clone();
+            let server = std::thread::spawn(move || {
+                let mut stream = ClientStream::plain(listener.accept().unwrap().0);
+                stream.upgrade_to_tls(&tls).unwrap();
+                stream.write_all(&[42]).unwrap();
+                stream.verified_tls_peer().unwrap().subject
+            });
+            let client =
+                rustls::ClientConnection::new(Arc::clone(&config), "localhost".try_into().unwrap()).unwrap();
+            let mut client = rustls::StreamOwned::new(client, TcpStream::connect(address).unwrap());
+            client.read_exact(&mut [0]).unwrap();
+            assert_eq!(client.conn.handshake_kind(), Some(kind));
+            assert_eq!(server.join().unwrap(), "/CN=tidb-test-client");
+        }
+    }
+
+    /// A 1024-bit `rsa-key-size` makes a certificate the server can use, and
+    /// each failure to load one is worded as Go's.
+    #[test]
+    fn generated_and_broken_material() {
+        let files = Files::new("material");
+        let mut config = crate::parse_node_config(["tidb-server", "--store", "unistore"]).unwrap();
+        config.auto_tls = true;
+        config.global_config.security.rsa_key_size = 1024;
+        config.spill_storage.path = files.0.clone();
+        let tls = resolve_server_tls(&config).unwrap().unwrap();
+        assert_eq!(cipher(&Client::new().connect(&tls, 10).unwrap()).1, "1.3");
+
+        let first = files.write("first", &certificate("first", 0, 1024, None));
+        let second = files.write("second", &certificate("second", 0, 1024, None));
+        let mut load = |cert: &Path, key: &Path| {
+            (config.ssl_cert, config.ssl_key) = (Some(cert.to_owned()), Some(key.to_owned()));
+            resolve_server_tls(&config).unwrap_err().to_string()
+        };
+        assert_eq!(load(&first.0, &second.1), "tls: private key does not match public key");
+        let missing = files.0.join("missing.pem");
+        assert_eq!(
+            load(&missing, &first.1),
+            format!("open {}: no such file or directory", missing.display())
         );
     }
 }

@@ -892,15 +892,15 @@ fn stats_options_uses_embedded_pointer_and_receiver_merge_rules() {
 #[test]
 fn go_time_format() {
     let base = DateTime::parse_from_rfc3339("1970-01-01T00:00:00Z").unwrap();
-    assert_eq!(format_go_time(&base), "1970-01-01T00:00:00Z");
+    assert_eq!(tidb_go_time_layout::format_rfc3339_nano(&base), "1970-01-01T00:00:00Z");
     let fractional = base + chrono::Duration::nanoseconds(500_000_000);
-    assert_eq!(format_go_time(&fractional), "1970-01-01T00:00:00.5Z");
+    assert_eq!(tidb_go_time_layout::format_rfc3339_nano(&fractional), "1970-01-01T00:00:00.5Z");
     let nanos = base + chrono::Duration::nanoseconds(123_456_789);
-    assert_eq!(format_go_time(&nanos), "1970-01-01T00:00:00.123456789Z");
-    assert_eq!(format_go_time(&go_zero_time()), "0001-01-01T00:00:00Z");
+    assert_eq!(tidb_go_time_layout::format_rfc3339_nano(&nanos), "1970-01-01T00:00:00.123456789Z");
+    assert_eq!(tidb_go_time_layout::format_rfc3339_nano(&go_zero_time()), "0001-01-01T00:00:00Z");
 
     let offset = DateTime::parse_from_rfc3339("2026-08-08T12:00:00+05:30").unwrap();
-    assert_eq!(format_go_time(&offset), "2026-08-08T12:00:00+05:30");
+    assert_eq!(tidb_go_time_layout::format_rfc3339_nano(&offset), "2026-08-08T12:00:00+05:30");
     let decoded: StatsWindowSettings = serde_json::from_str(
         r#"{"window_start":"2026-08-08T12:00:00+05:30","window_end":"0001-01-01T00:00:00Z","repeat_type":0,"repeat_interval":0}"#,
     )

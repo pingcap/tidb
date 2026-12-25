@@ -489,7 +489,8 @@ where
         };
         if max_execution_time.count > 1 {
             warnings.push(HintWarning::ordinary(format!(
-                "MAX_EXECUTION_TIME() is defined more than once, only the last definition takes effect: MAX_EXECUTION_TIME({value})"
+                "MAX_EXECUTION_TIME() is defined more than once, only the last definition takes effect: MAX_EXECUTION_TIME({})",
+                value as u64
             )));
         }
         result.has_max_execution_time = true;

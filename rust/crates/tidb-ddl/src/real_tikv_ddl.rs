@@ -867,10 +867,41 @@ fn refresh_delivered_job(
     }
 }
 
+/// The trace ID of the statement that submitted `job`; empty without one.
+pub(crate) fn job_trace_id(job: &tidb_model::Job) -> Vec<u8> {
+    job.trace_info.as_ref().map_or_else(Vec::new, |info| info.read().trace_id.snapshot().to_vec())
+}
+
 /// Go `jobScheduler.deliveryJob`: execute the delivered JobW and refresh
 /// it through systable.Manager between steps until final state or ErrNotFound.
 #[allow(clippy::too_many_arguments)]
 pub fn run_persisted_ddl_job<S: StoreClient>(
+    opener: Arc<TikvStorage<S>>,
+    job_w: tidb_model::JobW,
+    timeout: Duration,
+    job_done: Option<&JobDoneCh>,
+    notifier: Option<&dyn SchemaVersionNotifier>,
+    backfiller: &dyn IndexBackfiller,
+    schema_sync: &dyn DdlSchemaSync,
+    check_owner: &(dyn Fn() -> Result<(), String> + Sync),
+    wait_retry: &dyn Fn(Duration) -> Result<(), String>,
+) -> Result<PersistedDdlJobOutcome, ClusterDdlError> {
+    // Go `getJobRunCtx`: the job's own trace, under the ID of the statement
+    // that submitted it.
+    let mut ctx = tidb_traceevent::recorded_context(&tikv_client::trace::TraceContext::new());
+    let trace_id = job_w.job.as_ref().map_or_else(Vec::new, |job| job_trace_id(&job.read()));
+    if !trace_id.is_empty() {
+        ctx.set_trace_id(trace_id);
+    }
+    tidb_traceevent::run_recorded(&ctx, || {
+        run_delivered_job(
+            opener, job_w, timeout, job_done, notifier, backfiller, schema_sync, check_owner, wait_retry,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_delivered_job<S: StoreClient>(
     opener: Arc<TikvStorage<S>>,
     mut job_w: tidb_model::JobW,
     timeout: Duration,
@@ -912,6 +943,10 @@ pub fn run_persisted_ddl_job<S: StoreClient>(
         region_store: backfiller.region_store(),
         auto_ids: backfiller.auto_id_client(),
         start_mode: backfiller.start_mode(),
+        check_owner: {
+            let backfiller = backfiller.shared();
+            Arc::new(move || backfiller.check_owner())
+        },
         step_ctx: Default::default(),
         schema_ver: backfiller.schema_version_manager(),
         seq_allocator: backfiller.seq_allocator(),
@@ -933,7 +968,7 @@ pub fn run_persisted_ddl_job<S: StoreClient>(
             &opener, &mut job_w, &mut schema_state, timeout, job_done, notifier,
             backfiller, schema_sync, check_owner, wait_retry, &reorg_slot,
         );
-        match result {
+        let sync_failed = match result {
             Ok(()) if job_w.job.as_ref().unwrap().read().in_final_state() => {
                 // Go InFinalState also includes PAUSED: release this worker,
                 // retaining the active row for an explicit resume.
@@ -943,15 +978,24 @@ pub fn run_persisted_ddl_job<S: StoreClient>(
                     PersistedDdlJobOutcome::Finished
                 });
             }
-            Ok(()) => {}
+            Ok(()) => false,
             Err(error) => {
+                let sync_failed = matches!(error, ClusterDdlError::SchemaSync(_));
                 tidb_ddl_logutil::ddl_logger().info(
                     "transit one job step and wait sync failed", &[zap_error(error)],
                 );
+                sync_failed
             }
-        }
+        };
         if !refresh_delivered_job(backfiller, &mut job_w, check_owner, wait_retry)? {
             return Ok(PersistedDdlJobOutcome::Finished);
+        }
+        if sync_failed {
+            // Go's wait for the other servers blocks while one cannot load
+            // the new version; here it reports the failure, so the next try
+            // waits.
+            wait_retry(crate::worker::get_wait_time_when_error_occurred())
+                .map_err(ClusterDdlError::SchemaSync)?;
         }
         if job_w
             .job

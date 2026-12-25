@@ -453,23 +453,36 @@ pub struct QueryCancellation(Arc<QueryCancellationState>);
 struct QueryCancellationState {
     /// The command that owns the killer; held while its owner is checked and
     /// acted on.
-    generation: Mutex<u64>,
+    command: Mutex<Command>,
     /// Written under `generation`'s lock and read without it, by every
     /// statement: a request sets it before it signals the killer, so a
     /// statement that resets the killer first and reads it after misses none.
     requested: AtomicBool,
 }
 
+#[derive(Default)]
+struct Command {
+    generation: u64,
+    /// Whether a kill cancelled the connection's dispatch scope since the
+    /// scope was made.
+    dispatch_cancelled: bool,
+}
+
 impl QueryCancellation {
     /// Starts the cancellation lifetime of one wire command over the
-    /// session's `killer`.
+    /// session's `killer`. `renew_dispatch` runs when a kill cancelled the
+    /// connection's dispatch scope: Go's `dispatch` makes one per command,
+    /// here the commands share it until one is killed.
     #[must_use]
-    pub fn begin(&self, killer: Arc<SqlKiller>) -> StatementCancellation {
+    pub fn begin(&self, killer: Arc<SqlKiller>, renew_dispatch: impl FnOnce()) -> StatementCancellation {
         let generation = {
-            let mut generation = lock_unpoison(&self.0.generation);
-            *generation = generation.wrapping_add(1);
+            let mut command = lock_unpoison(&self.0.command);
+            command.generation = command.generation.wrapping_add(1);
             self.0.requested.store(false, SeqCst);
-            *generation
+            if std::mem::take(&mut command.dispatch_cancelled) {
+                renew_dispatch();
+            }
+            command.generation
         };
         StatementCancellation {
             killer,
@@ -500,9 +513,19 @@ impl StatementCancellation {
     /// Resets the current internal task at Track/UnTrack boundaries. A stale
     /// handle cannot clear the cancellation of a reused session's next task.
     pub fn reset(&self) {
-        let generation = lock_unpoison(&self.state.generation);
-        if *generation == self.generation {
+        self.reset_command(|| {});
+    }
+
+    /// [`Self::reset`] for a command whose kill cancels a dispatch scope:
+    /// `renew_dispatch` replaces a cancelled one, as in
+    /// [`QueryCancellation::begin`].
+    pub fn reset_command(&self, renew_dispatch: impl FnOnce()) {
+        let mut command = lock_unpoison(&self.state.command);
+        if command.generation == self.generation {
             self.state.requested.store(false, SeqCst);
+            if std::mem::take(&mut command.dispatch_cancelled) {
+                renew_dispatch();
+            }
             self.killer.reset();
         }
     }
@@ -516,20 +539,36 @@ impl StatementCancellation {
     /// `killQuery`: `MaxExecTimeExceeded` for `max_execution_time`,
     /// `RunawayQueryExceeded` for a runaway rule).
     pub fn cancel_with(&self, signal: KillSignal) {
-        let generation = lock_unpoison(&self.state.generation);
-        if *generation != self.generation {
+        let command = lock_unpoison(&self.state.command);
+        if command.generation != self.generation {
             return;
         }
         self.state.requested.store(true, SeqCst);
-        drop(generation);
+        drop(command);
         self.killer.send_kill_signal(signal);
+    }
+
+    /// Go server `killQuery`: [`Self::cancel_with`], then `cancel_dispatch`
+    /// (`conn.cancelDispatch`) ends the requests the command waits for. The
+    /// signal goes first, so whoever the cancel wakes finds its reason. The
+    /// owner stays checked throughout: a late kill never reaches the scope of
+    /// the next command.
+    pub fn kill_query(&self, signal: KillSignal, cancel_dispatch: impl FnOnce()) {
+        let mut command = lock_unpoison(&self.state.command);
+        if command.generation != self.generation {
+            return;
+        }
+        self.state.requested.store(true, SeqCst);
+        command.dispatch_cancelled = true;
+        self.killer.send_kill_signal(signal);
+        cancel_dispatch();
     }
 }
 
 impl Drop for StatementCancellation {
     fn drop(&mut self) {
-        let generation = lock_unpoison(&self.state.generation);
-        if *generation == self.generation {
+        let command = lock_unpoison(&self.state.command);
+        if command.generation == self.generation {
             self.state.requested.store(false, SeqCst);
         }
     }

@@ -15,7 +15,7 @@
 //! Typed payload and canonical restore for `CREATE`, `ALTER`, and `DROP
 //! PLACEMENT POLICY`, owned by Go's `ddl_placement_parser.go` source domain.
 
-use crate::util::{back_quote, escape_string_literal};
+use crate::util::{back_quote, double_quotes};
 
 /// Placement-specific restore behavior exposed by Go's restore flags.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -131,7 +131,7 @@ impl PlacementOption {
         };
         out.push_str(name);
         out.push_str(" = '");
-        out.push_str(&escape_string_literal(
+        out.push_str(&double_quotes(
             value.expect("string placement option"),
         ));
         out.push('\'');

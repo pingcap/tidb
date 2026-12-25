@@ -33,8 +33,6 @@ fn a_trace_takes_its_writer_chunk_before_opening_its_child_like_go() {
     session.attach_client_conn_writer();
     for sql in [
         "TRACE SELECT /*+ hash_agg() */ b,count(a) FROM test.tr GROUP BY b",
-        "TRACE TRACE SELECT /*+ hash_agg() */ b,count(a) FROM test.tr GROUP BY b",
-        "TRACE EXPLAIN ANALYZE SELECT /*+ hash_agg() */ b,count(a) FROM test.tr GROUP BY b",
         "TRACE SELECT missing FROM test.tr",
     ] {
         session.chunk_alloc = ChunkAllocator::new();

@@ -79,7 +79,8 @@ fn test_decode_password() {
     assert_eq!(decoded, sha1_hash(&sha1_hash(b"123")));
     assert!(matches!(decode_password(""), Err(AuthError::Hex(_))));
     assert!(matches!(decode_password("*0"), Err(AuthError::Hex(_))));
-    assert!(matches!(decode_password("*xx"), Err(AuthError::Hex(_))));
+    // Go `hex.InvalidByteError` prints the byte with `%#U`.
+    assert!(matches!(decode_password("*xx"), Err(AuthError::Hex(text)) if text == "encoding/hex: invalid byte: U+0078 'x'"));
 }
 
 #[test]

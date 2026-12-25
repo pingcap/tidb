@@ -260,6 +260,61 @@ struct SessionMemoryConfig {
     /// built from the same inputs: Go allocates one per statement, and an
     /// unfired one with no fallback behaves as a new one.
     cancel_action: Option<Arc<CancelOnExceed>>,
+    /// The scope the running command's requests derive from: Go `dispatch`'s
+    /// `ctx, cancelFunc = context.WithCancel(ctx)`, kept until a kill cancels
+    /// it.
+    dispatch: Arc<tidb_kv::CancelHandle>,
+    /// The `ctx` an internal statement's caller handed it, while it runs.
+    caller: Option<Arc<tidb_kv::CancelHandle>>,
+}
+
+/// An internal statement running under its caller's `ctx`
+/// ([`SessionMemory::enter_caller`]); dropping it restores the session's own.
+pub struct CallerContext {
+    config: Arc<Mutex<SessionMemoryConfig>>,
+    previous: Option<Arc<tidb_kv::CancelHandle>>,
+}
+
+impl Drop for CallerContext {
+    fn drop(&mut self) {
+        self.config.lock().unwrap().caller = self.previous.take();
+    }
+}
+
+/// One wire command's kill handle: Go server `killQuery`.
+pub struct CommandCancellation {
+    statement: tidb_sqlkiller::StatementCancellation,
+    config: Arc<Mutex<SessionMemoryConfig>>,
+}
+
+impl CommandCancellation {
+    /// Interrupts the command, whatever it runs or waits for.
+    pub fn cancel(&self) {
+        self.cancel_with(KillSignal::QueryInterrupted);
+    }
+
+    /// [`Self::cancel`] with the signal the statement answers.
+    pub fn cancel_with(&self, signal: KillSignal) {
+        self.statement.kill_query(signal, || {
+            let (dispatch, caller) = {
+                let config = self.config.lock().unwrap();
+                (Arc::clone(&config.dispatch), config.caller.clone())
+            };
+            dispatch.cancel();
+            if let Some(caller) = caller {
+                caller.cancel();
+            }
+        });
+    }
+
+    /// Ends the command on a session whose next statement may begin none.
+    pub fn reset(&self) {
+        self.statement.reset_command(|| renew_dispatch(&self.config));
+    }
+}
+
+fn renew_dispatch(config: &Mutex<SessionMemoryConfig>) {
+    config.lock().unwrap().dispatch = Arc::default();
 }
 
 pub struct StatementLifetime {
@@ -307,6 +362,8 @@ impl SessionMemory {
                 tmp_storage_on_oom: true,
                 oom_action,
                 cancel_action: None,
+                dispatch: Default::default(),
+                caller: None,
             })),
             query_cancellation: tidb_sqlkiller::QueryCancellation::default(),
         }
@@ -328,7 +385,31 @@ impl SessionMemory {
     /// Starts the cancellation lifetime for one wire command.
     #[must_use]
     pub fn begin_query_cancellation(&self) -> tidb_sqlkiller::StatementCancellation {
-        self.query_cancellation.begin(Arc::clone(&self.roots.session.killer))
+        self.query_cancellation
+            .begin(Arc::clone(&self.roots.session.killer), || renew_dispatch(&self.config))
+    }
+
+    /// Starts one wire command of a connection: its kill also ends the
+    /// requests the command waits for.
+    #[must_use]
+    pub fn begin_command(&self) -> CommandCancellation {
+        CommandCancellation { statement: self.begin_query_cancellation(), config: Arc::clone(&self.config) }
+    }
+
+    /// The running command's `ctx`, as the session hands it to a callee.
+    #[must_use]
+    pub fn context(&self) -> tidb_gocontext::Context {
+        let config = self.config.lock().unwrap();
+        config.caller.as_ref().unwrap_or(&config.dispatch).caller_context()
+    }
+
+    /// Go `ExecuteInternal(ctx, ...)`: the statements started until the guard
+    /// drops send their requests under `ctx`.
+    #[must_use]
+    pub fn enter_caller(&self, ctx: &tidb_gocontext::Context) -> CallerContext {
+        let caller = tidb_kv::CancelHandle::under(ctx);
+        let previous = self.config.lock().unwrap().caller.replace(caller);
+        CallerContext { config: Arc::clone(&self.config), previous }
     }
 
     /// Sets `@@tidb_enable_tmp_storage_on_oom` for subsequently created
@@ -467,10 +548,11 @@ impl SessionMemory {
         digest_key: &str,
     ) -> StatementMemory {
         let connection_id = self.roots.session.session_id.load(SeqCst);
-        let (tmp_storage_on_oom, spill_storage) = {
+        let (tmp_storage_on_oom, spill_storage, dispatch) = {
             let mut config = self.config.lock().unwrap();
             install_oom_action(&self.roots.session, config.oom_action, connection_id, &mut config);
-            (config.tmp_storage_on_oom, config.spill_storage.clone())
+            let dispatch = config.caller.as_ref().unwrap_or(&config.dispatch);
+            (config.tmp_storage_on_oom, config.spill_storage.clone(), Arc::clone(dispatch))
         };
         if self.query_cancellation.requested() {
             self.roots.session.killer.send_kill_signal(KillSignal::QueryInterrupted);
@@ -504,6 +586,7 @@ impl SessionMemory {
             roots: Arc::clone(&self.roots),
             spill_storage,
             tmp_storage_on_oom,
+            dispatch,
             coprocessor_scope: None,
         }))
     }
@@ -551,6 +634,8 @@ pub struct StatementMemoryParts {
     /// default ON): whether an operator that can spill is allowed to, instead
     /// of failing the statement with 8175.
     tmp_storage_on_oom: bool,
+    /// Go's `ctx` of the wire command: every request derives from it.
+    dispatch: Arc<tidb_kv::CancelHandle>,
     coprocessor_scope: Option<Arc<CoprocessorScope>>,
 }
 
@@ -560,13 +645,13 @@ pub struct StatementMemoryParts {
 struct CoprocessorScope {
     current: Mutex<Option<Arc<tidb_kv::CancelHandle>>>,
     parent: Option<Arc<CoprocessorScope>>,
+    /// The command's scope, which the outermost Apply derives from.
+    dispatch: Arc<tidb_kv::CancelHandle>,
 }
 impl CoprocessorScope {
     /// Go `context.WithCancel`'s parent-child registration.
-    fn new_generation(parent: Option<&Arc<Self>>) -> Arc<tidb_kv::CancelHandle> {
-        parent.map_or_else(|| Arc::new(tidb_kv::CancelHandle::default()), |parent| {
-            parent.request_child()
-        })
+    fn new_generation(&self) -> Arc<tidb_kv::CancelHandle> {
+        self.parent.as_ref().map_or_else(|| self.dispatch.request_child(), |parent| parent.request_child())
     }
 
     /// Go `executorBuilder.buildApply.constructSerialExec`: without a started parallel owner there is
@@ -575,7 +660,7 @@ impl CoprocessorScope {
         if let Some(current) = self.current.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
             return current.request_child();
         }
-        Self::new_generation(self.parent.as_ref())
+        self.new_generation()
     }
 }
 
@@ -634,6 +719,7 @@ impl StatementMemory {
         parts.coprocessor_scope = Some(Arc::new(CoprocessorScope {
             current: Mutex::new(None),
             parent,
+            dispatch: Arc::clone(&parts.dispatch),
         }));
         self
     }
@@ -641,10 +727,15 @@ impl StatementMemory {
     /// Closing a response cancels only this child;
     /// closing its Apply owner cancels every outstanding sibling request.
     pub fn coprocessor_request_cancellation(&self) -> Arc<tidb_kv::CancelHandle> {
-        self.coprocessor_scope.as_ref().map_or_else(
-            || Arc::new(tidb_kv::CancelHandle::default()),
-            |scope| scope.request_child(),
-        )
+        self.coprocessor_scope
+            .as_ref()
+            .map_or_else(|| self.dispatch.request_child(), |scope| scope.request_child())
+    }
+    /// The `ctx` the statement's executors hand on: the innermost Apply
+    /// worker's, else the wire command's.
+    #[must_use]
+    pub fn execution_context(&self) -> tidb_gocontext::Context {
+        self.coprocessor_request_cancellation().caller_context()
     }
     /// Go `ParallelNestedLoopApplyExec.Next`: a fresh execution context,
     /// rotated only after all workers from the previous Open have joined.
@@ -653,7 +744,7 @@ impl StatementMemory {
             *scope.current
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(CoprocessorScope::new_generation(scope.parent.as_ref()));
+                Some(scope.new_generation());
         }
     }
     /// Go `ParallelNestedLoopApplyExec.Close` calls `cancelWorkers`.

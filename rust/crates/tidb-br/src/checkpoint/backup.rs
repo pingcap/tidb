@@ -80,7 +80,7 @@ pub(crate) fn value_marshaler_for_backup(
     if !group.group_key.is_empty() {
         out.push_str(&format!(
             "\"group-key\":{},",
-            gojson::string(&group.group_key)
+            tidb_goruntime::go_json_literal(&group.group_key)
         ));
     }
     out.push_str(&format!("\"groups\":[{}]}}", groups.join(",")));
@@ -244,7 +244,7 @@ pub fn save_checkpoint_metadata(
 ) -> Result<()> {
     let mut data = format!(
         r#"{{"gc-service-id":{},"config-hash":{},"backup-ts":{}"#,
-        gojson::string(&meta.gc_service_id),
+        tidb_goruntime::go_json_literal(&meta.gc_service_id),
         if meta.config_hash.is_empty() {
             "null".to_owned()
         } else {

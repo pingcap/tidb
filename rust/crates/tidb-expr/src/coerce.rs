@@ -178,9 +178,8 @@ pub fn truthy_in(value: &Datum, ctx: &dyn crate::Columns) -> Result<Option<bool>
     if let Some(bytes) = bytes {
         // `StrToFloat(ctx, s, false)`: not a function cast, so even the
         // empty string is a truncated DOUBLE.
-        let text = String::from_utf8_lossy(bytes);
-        if tidb_datatype::str_to_float(&text, false).event.is_some() {
-            crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("DOUBLE", tidb_datatype::float_warning_input(&text)))?;
+        if tidb_datatype::str_to_float(bytes, false).event.is_some() {
+            crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("DOUBLE", tidb_datatype::float_warning_input(bytes)))?;
         }
     }
     truthy_of(value)

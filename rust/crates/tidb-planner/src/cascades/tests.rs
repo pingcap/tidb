@@ -69,6 +69,7 @@ fn sort(by_items: usize) -> LogicalPlan {
             ByItems {
                 expr: Expression::Constant(Constant::new_one()),
                 desc: true,
+                nulls_high: false,
             };
             by_items
         ],

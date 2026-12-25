@@ -26,19 +26,9 @@
 use prometheus::{Counter, HistogramOpts, HistogramVec};
 use std::sync::LazyLock;
 
-fn register<C: prometheus::core::Collector + Clone + 'static>(
-    collector: prometheus::Result<C>,
-) -> C {
-    let collector = collector.expect("valid metric definition");
-    prometheus::default_registry()
-        .register(Box::new(collector.clone()))
-        .expect("metric registered once");
-    collector
-}
-
 /// Go `AutoIDClientConnResetCounter` (`pkg/metrics`).
 pub static AUTOID_CLIENT_CONN_RESET: LazyLock<Counter> = LazyLock::new(|| {
-    register(Counter::new(
+    crate::register(Counter::new(
         "tidb_meta_autoid_client_conn_reset_total",
         "Counter of resetting autoid client connection.",
     ))
@@ -52,7 +42,7 @@ pub fn init_dashboard_series() {
 
 /// Go `MetaHistogram` (`pkg/metrics`).
 pub static META_OPERATION_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_meta_operation_duration_seconds",
             "Bucketed histogram of processing time (s) of tidb meta data operations.",
@@ -64,7 +54,7 @@ pub static META_OPERATION_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
 
 /// Go `AutoIDHistogram` (`pkg/metrics`).
 pub static AUTOID_OPERATION_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_autoid_operation_duration_seconds",
             "Bucketed histogram of processing time (s) of handled autoid.",

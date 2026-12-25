@@ -10,7 +10,6 @@ use crate::kv::ReplicaReadConfig;
 use crate::locate::ReplicaSelectorState;
 use crate::pd::PdClient;
 use crate::region::RegionWithLeader;
-use crate::request::plan::CleanupLocks;
 use crate::request::plan::CountLockResolverAction;
 use crate::request::Dispatch;
 use crate::request::KvRequest;
@@ -24,7 +23,8 @@ use crate::store::Request;
 use crate::Result;
 use std::fmt::Debug;
 
-macro_rules! impl_inner_shardable {
+/// Every [`Shardable`] method but the two that take a shard, answered by `inner`.
+macro_rules! impl_inner_shardable_state {
     () => {
         type Shard = P::Shard;
 
@@ -53,19 +53,6 @@ macro_rules! impl_inner_shardable {
             self.inner.take_shards_blocking(pd_client)
         }
 
-        fn apply_shard(&mut self, shard: Self::Shard) {
-            self.inner.apply_shard(shard);
-        }
-
-        /// Only the inner request differs per shard, and it builds its own
-        /// shard copy without cloning what the shard replaces.
-        fn clone_then_apply_shard(&self, shard: Self::Shard) -> Self
-        where
-            Self: Sized + Clone,
-        {
-            self.clone_with_inner(self.inner.clone_then_apply_shard(shard))
-        }
-
         fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
             self.inner.apply_store(store)
         }
@@ -84,6 +71,14 @@ macro_rules! impl_inner_shardable {
 
         fn region_request_runtime_stats(&self) -> Option<Arc<$crate::RegionRequestRuntimeStats>> {
             self.inner.region_request_runtime_stats()
+        }
+
+        fn request_attempt_limiter(&self) -> Option<Arc<dyn $crate::RequestAttemptLimiter>> {
+            self.inner.request_attempt_limiter()
+        }
+
+        fn endpoint_type(&self) -> $crate::store::EndpointType {
+            self.inner.endpoint_type()
         }
 
         fn set_region_request_runtime_stats(
@@ -123,6 +118,10 @@ macro_rules! impl_inner_shardable {
 
         fn region_error_codec(&self) -> Option<$crate::request::ApiV2Codec> {
             self.inner.region_error_codec()
+        }
+
+        fn start_round(&mut self, first: bool) {
+            self.inner.start_round(first);
         }
 
         fn reset_replica_selector_state(&mut self) {
@@ -175,6 +174,10 @@ macro_rules! impl_inner_shardable {
             self.inner.record_not_leader(target_peer_id, leader_peer_id);
         }
 
+        fn follow_hinted_leader(&mut self, leader_peer_id: u64) {
+            self.inner.follow_hinted_leader(leader_peer_id);
+        }
+
         fn mark_replica_no_leader(&mut self, peer_id: u64) {
             self.inner.mark_replica_no_leader(peer_id);
         }
@@ -185,6 +188,18 @@ macro_rules! impl_inner_shardable {
 
         fn force_leader_after_flashback(&mut self) {
             self.inner.force_leader_after_flashback();
+        }
+
+        fn pin_retry_to_leader(&mut self) {
+            self.inner.pin_retry_to_leader();
+        }
+
+        fn resource_group_name(&self) -> &str {
+            self.inner.resource_group_name()
+        }
+
+        fn is_served_by_read_path(&self) -> bool {
+            self.inner.is_served_by_read_path()
         }
 
         fn force_leader_after_region_not_found(&mut self, leader_peer_id: u64) -> bool {
@@ -225,6 +240,25 @@ macro_rules! impl_inner_shardable {
 
         fn client_span_context(&self) -> Option<$crate::trace::ClientSpanContext> {
             self.inner.client_span_context()
+        }
+    };
+}
+
+macro_rules! impl_inner_shardable {
+    () => {
+        impl_inner_shardable_state!();
+
+        fn apply_shard(&mut self, shard: Self::Shard) {
+            self.inner.apply_shard(shard);
+        }
+
+        /// Only the inner request differs per shard, and it builds its own
+        /// shard copy without cloning what the shard replaces.
+        fn clone_then_apply_shard(&self, shard: Self::Shard) -> Self
+        where
+            Self: Sized + Clone,
+        {
+            self.clone_with_inner(self.inner.clone_then_apply_shard(shard))
         }
     };
 }
@@ -277,6 +311,16 @@ pub trait Shardable {
         ""
     }
 
+    /// client-go `replicaSelector.busyThreshold`: the request's, until a
+    /// reply or an overloaded leader sets it aside.
+    fn busy_threshold_ms(&self) -> u32 {
+        if self.replica_selector_state().busy_threshold_disabled() {
+            0
+        } else {
+            self.replica_read_config().busy_threshold_ms
+        }
+    }
+
     /// Stable source replica-selection settings retained across shard clones
     /// and retry wrappers. Attempt/error state remains selector-local.
     fn replica_read_config(&self) -> &ReplicaReadConfig {
@@ -294,6 +338,11 @@ pub trait Shardable {
     }
 
     fn region_request_runtime_stats(&self) -> Option<Arc<crate::RegionRequestRuntimeStats>> {
+        None
+    }
+
+    /// client-go `tikvrpc.Request.RequestAttemptLimiter`.
+    fn request_attempt_limiter(&self) -> Option<Arc<dyn crate::RequestAttemptLimiter>> {
         None
     }
 
@@ -329,6 +378,10 @@ pub trait Shardable {
     fn region_error_codec(&self) -> Option<crate::request::ApiV2Codec> {
         None
     }
+    /// The caller's loop builds its next `SendReqCtx`, or, as the `first`
+    /// round again, new batches: a snapshot read's timeout
+    /// ([`crate::request::plan::RoundTimeouts`]) goes with it.
+    fn start_round(&mut self, _first: bool) {}
 
     /// Source `doActionOnMutations` builds a new `RegionRequestSender`, and
     /// with it a new replica selector, for every re-split batch. Plans that
@@ -389,11 +442,40 @@ pub trait Shardable {
 
     fn record_not_leader(&mut self, _target_peer_id: u64, _leader_peer_id: u64) {}
 
+    fn follow_hinted_leader(&mut self, _leader_peer_id: u64) {}
+
     fn mark_replica_no_leader(&mut self, _peer_id: u64) {}
 
     fn record_server_busy(&mut self, _peer_id: u64) {}
 
     fn force_leader_after_flashback(&mut self) {}
+
+    /// Source `pinRetryToLeader`.
+    fn pin_retry_to_leader(&mut self) {}
+
+    /// client-go `Request.GetResourceControlContext().GetResourceGroupName()`.
+    fn resource_group_name(&self) -> &str {
+        ""
+    }
+
+    /// client-go `isReadReqForBusy`.
+    fn is_served_by_read_path(&self) -> bool {
+        false
+    }
+
+    /// What a route depends on of this request.
+    fn route_request(&self) -> crate::locate::RouteRequest<'_> {
+        crate::locate::RouteRequest {
+            is_read: self.is_read_request(),
+            resource_group: self.resource_group_name(),
+            endpoint_type: self.endpoint_type(),
+        }
+    }
+
+    /// client-go `SendReqCtx`'s `et` of this request.
+    fn endpoint_type(&self) -> crate::store::EndpointType {
+        crate::store::EndpointType::TiKv
+    }
 
     fn force_leader_after_region_not_found(&mut self, _leader_peer_id: u64) -> bool {
         false
@@ -572,16 +654,6 @@ pub(crate) fn key_batches<T>(items: Vec<T>, limit: isize) -> Vec<Vec<T>> {
 }
 
 // Use to iterate in a region for scan requests that have batch size limit.
-// HasNextBatch use to get the next batch according to previous response.
-pub trait HasNextBatch {
-    fn has_next_batch(&self) -> Option<(Vec<u8>, Vec<u8>)>;
-}
-
-// NextBatch use to change start key of request by result of `has_next_batch`.
-pub trait NextBatch {
-    fn next_batch(&mut self, _range: (Vec<u8>, Vec<u8>));
-}
-
 impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
     type Shard = Req::Shard;
 
@@ -664,6 +736,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
             predicted_read_bytes: self.predicted_read_bytes,
             store_token_count: self.store_token_count.clone(),
             store_token_store_id: self.store_token_store_id,
+            proxy_store_id: self.proxy_store_id,
             logical_peer_id: self.logical_peer_id,
             logical_store_id: self.logical_store_id,
             request_stale_read: self.request_stale_read,
@@ -671,10 +744,15 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
             network_stale_read: self.network_stale_read,
             v1_response_codec: self.v1_response_codec,
             last_dispatched_target: None,
+            read_source: self.read_source,
             env: std::sync::Arc::clone(&self.env),
         };
         dispatch.refresh_snapshot_replica_read_adjustment();
         dispatch
+    }
+
+    fn endpoint_type(&self) -> crate::store::EndpointType {
+        self.env.endpoint_type
     }
 
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
@@ -683,12 +761,13 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
         self.target = store.target.clone();
         self.forwarded_host = store.forwarded_host.clone();
         self.store_health = store.health_status.clone();
-        self.record_client_side_slow_score = store.record_client_side_slow_score;
+        self.record_client_side_slow_score = store.measures_slow_score_with(&self.request);
         self.physical_endpoint_type = store.physical_endpoint_type;
         self.resource_control_replica_number = store.resource_control_replica_number;
         self.resource_control_access_location = store.resource_control_access_location;
         self.store_token_count = store.store_token_count.clone();
         self.store_token_store_id = store.target_peer.as_ref().map_or(0, |peer| peer.store_id);
+        self.proxy_store_id = store.proxy_store_id();
         self.logical_peer_id = store.target_peer.as_ref().map(|peer| peer.id);
         self.logical_store_id = store.target_peer.as_ref().map(|peer| peer.store_id);
         self.request_stale_read = store.stale_read;
@@ -702,10 +781,17 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
                     .restore_suspect_leader(leader.id);
             }
         }
-        self.request.apply_store(store).map(|()| {
-            self.request
-                .set_buckets_version(store.region_with_leader.buckets_version())
-        })
+        self.request.apply_store(store)?;
+        self.request
+            .set_buckets_version(store.region_with_leader.buckets_version());
+        // client-go `sendReqState.next`: `InputRequestSource != "" &&
+        // replicaSelector != nil`, which is a TiKV request's.
+        if self.read_source.input && store.physical_endpoint_type == crate::store::EndpointType::TiKv {
+            if let Some(context) = self.request.tikv_context_mut() {
+                self.read_source.patch(context.get_or_insert_with(Default::default), store);
+            }
+        }
+        Ok(())
     }
 
     fn transaction_batch_trace(
@@ -766,6 +852,10 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
 
     fn region_request_runtime_stats(&self) -> Option<Arc<crate::RegionRequestRuntimeStats>> {
         self.env.region_request_runtime_stats.clone()
+    }
+
+    fn request_attempt_limiter(&self) -> Option<Arc<dyn crate::RequestAttemptLimiter>> {
+        self.env.request_attempt_limiter.clone()
     }
 
     fn set_region_request_runtime_stats(
@@ -842,7 +932,25 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
 
     fn mark_retry_request(&mut self) {
         self.request.set_is_retry_request();
-        if let Some(timeout) = self.env.retry_request_timeout {
+    }
+
+    fn start_round(&mut self, first: bool) {
+        if !self.read_source.input {
+            self.request.set_is_retry_request();
+        } else if !self.request.as_any().is::<crate::proto::kvrpcpb::GetRequest>() {
+            // client-go's snapshot BatchGet and Scan loops build each round's
+            // request anew and carry `ReadType` over; `KVSnapshot.get` keeps
+            // its one request as the sender left it.
+            if first {
+                self.read_source.read_type = "";
+            }
+            let is_retry = !self.read_source.read_type.is_empty();
+            if let Some(Some(context)) = self.request.tikv_context_mut() {
+                context.is_retry_request = is_retry;
+            }
+        }
+        if let Some(timeouts) = self.env.round_timeouts {
+            let timeout = if first { timeouts.first } else { timeouts.later };
             self.env_mut().request_timeout = Some(timeout);
             self.request.set_max_execution_duration_ms(
                 u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
@@ -861,10 +969,11 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
         estimated_wait_ms: u32,
     ) {
         if estimated_wait_ms == 0
-            && matches!(
-                self.replica_read_config.read_type,
-                crate::kv::ReplicaReadType::Leader
-            )
+            && (self.replica_selector_state.reads_leader()
+                || matches!(
+                    self.replica_read_config.read_type,
+                    crate::kv::ReplicaReadType::Leader
+                ))
             && !self.replica_read_config.stale_read
             && !self.replica_read_config.leader_only
             && target_peer_id == leader_peer_id
@@ -879,6 +988,10 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
             .record_not_leader(target_peer_id, leader_peer_id);
     }
 
+    fn follow_hinted_leader(&mut self, leader_peer_id: u64) {
+        self.replica_selector_state.follow_hinted_leader(leader_peer_id);
+    }
+
     fn mark_replica_no_leader(&mut self, peer_id: u64) {
         self.replica_selector_state.mark_no_leader(peer_id);
     }
@@ -891,9 +1004,22 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
         self.replica_selector_state.force_leader_after_flashback();
     }
 
+    fn pin_retry_to_leader(&mut self) {
+        self.replica_selector_state.pin_retry_to_leader();
+    }
+
+    fn resource_group_name(&self) -> &str {
+        Request::resource_group_name(&self.request).unwrap_or_default()
+    }
+
+    fn is_served_by_read_path(&self) -> bool {
+        Request::command(&self.request)
+            .is_some_and(crate::store::CommandType::is_served_by_read_path)
+    }
+
     fn force_leader_after_region_not_found(&mut self, leader_peer_id: u64) -> bool {
         self.replica_selector_state
-            .force_leader_after_region_not_found(leader_peer_id)
+            .force_leader_after_region_not_found(leader_peer_id, self.request_stale_read)
     }
 
     fn is_read_request(&self) -> bool {
@@ -948,43 +1074,8 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
     }
 }
 
-impl<Req: KvRequest + NextBatch> NextBatch for Dispatch<Req> {
-    fn next_batch(&mut self, range: (Vec<u8>, Vec<u8>)) {
-        self.request.next_batch(range);
-    }
-}
-
 impl<P: Plan + Shardable> Shardable for PreserveShard<P> {
-    type Shard = P::Shard;
-
-    fn client_span_context(&self) -> Option<crate::trace::ClientSpanContext> {
-        self.inner.client_span_context()
-    }
-
-    fn request_source(&self) -> &str {
-        self.inner.request_source()
-    }
-
-    fn shards<'a>(
-        &self,
-        pd_client: &'a Arc<impl PdClient>,
-    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
-        self.inner.shards(pd_client)
-    }
-
-    fn take_shards<'a>(
-        &mut self,
-        pd_client: &'a Arc<impl PdClient>,
-    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
-        self.inner.take_shards(pd_client)
-    }
-
-    fn take_shards_blocking(
-        &mut self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> Vec<Result<(Self::Shard, RegionWithLeader)>> {
-        self.inner.take_shards_blocking(pd_client)
-    }
+    impl_inner_shardable_state!();
 
     fn apply_shard(&mut self, shard: Self::Shard) {
         self.shard = Some(shard.clone());
@@ -1001,120 +1092,6 @@ impl<P: Plan + Shardable> Shardable for PreserveShard<P> {
         }
     }
 
-    fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
-        self.inner.apply_store(store)
-    }
-
-    fn replica_read_config(&self) -> &ReplicaReadConfig {
-        self.inner.replica_read_config()
-    }
-
-    fn replica_selector_state(&self) -> &ReplicaSelectorState {
-        self.inner.replica_selector_state()
-    }
-
-    fn region_request_runtime_stats(&self) -> Option<Arc<crate::RegionRequestRuntimeStats>> {
-        self.inner.region_request_runtime_stats()
-    }
-
-    fn set_region_request_runtime_stats(
-        &mut self,
-        stats: Option<Arc<crate::RegionRequestRuntimeStats>>,
-    ) {
-        self.inner.set_region_request_runtime_stats(stats);
-    }
-
-    fn record_replica_attempt(&mut self, peer_id: u64) {
-        self.inner.record_replica_attempt(peer_id);
-    }
-
-    fn mark_retry_request(&mut self) {
-        self.inner.mark_retry_request();
-    }
-
-    fn region_error_codec(&self) -> Option<crate::request::ApiV2Codec> {
-        self.inner.region_error_codec()
-    }
-
-    fn reset_replica_selector_state(&mut self) {
-        self.inner.reset_replica_selector_state();
-    }
-
-    fn observe_grouping(&self, region_groups: usize, batches: usize, regroup: bool) {
-        self.inner.observe_grouping(region_groups, batches, regroup);
-    }
-
-    fn observe_batch_backoff(&self, sleep_ms: u64, types: &[&'static str]) {
-        self.inner.observe_batch_backoff(sleep_ms, types);
-    }
-
-    fn absorbs_forked_backoff(&self) -> bool {
-        self.inner.absorbs_forked_backoff()
-    }
-
-    fn failure_cancels_others(&self) -> bool {
-        self.inner.failure_cancels_others()
-    }
-
-    fn cancels_others(&self) {
-        self.inner.cancels_others();
-    }
-
-    fn primary_goes_first(&self, shard: &Self::Shard) -> bool {
-        self.inner.primary_goes_first(shard)
-    }
-
-    fn retries_undetermined_result(&self) -> bool {
-        self.inner.retries_undetermined_result()
-    }
-
-    fn mark_replica_data_not_ready(&mut self, peer_id: u64) {
-        self.inner.mark_replica_data_not_ready(peer_id);
-    }
-
-    fn record_busy_leader(
-        &mut self,
-        target_peer_id: u64,
-        leader_peer_id: u64,
-        estimated_wait_ms: u32,
-    ) {
-        self.inner
-            .record_busy_leader(target_peer_id, leader_peer_id, estimated_wait_ms);
-    }
-
-    fn record_not_leader(&mut self, target_peer_id: u64, leader_peer_id: u64) {
-        self.inner.record_not_leader(target_peer_id, leader_peer_id);
-    }
-
-    fn record_server_busy(&mut self, peer_id: u64) {
-        self.inner.record_server_busy(peer_id);
-    }
-
-    fn force_leader_after_flashback(&mut self) {
-        self.inner.force_leader_after_flashback();
-    }
-
-    fn force_leader_after_region_not_found(&mut self, leader_peer_id: u64) -> bool {
-        self.inner
-            .force_leader_after_region_not_found(leader_peer_id)
-    }
-
-    fn is_read_request(&self) -> bool {
-        self.inner.is_read_request()
-    }
-
-    fn is_interruptible(&self) -> bool {
-        self.inner.is_interruptible()
-    }
-
-    fn is_batched_coprocessor_read(&self) -> bool {
-        self.inner.is_batched_coprocessor_read()
-    }
-
-    fn disable_stale_read_after_lock(&mut self) -> bool {
-        self.inner.disable_stale_read_after_lock()
-    }
-
     fn set_snapshot_retry_owner(
         &mut self,
         owner: Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>>,
@@ -1125,12 +1102,6 @@ impl<P: Plan + Shardable> Shardable for PreserveShard<P> {
 
 impl<P: Plan + Shardable> Shardable for ValidateSnapshotVisibility<P> {
     impl_inner_shardable!();
-}
-
-impl<P: Plan + NextBatch> NextBatch for ValidateSnapshotVisibility<P> {
-    fn next_batch(&mut self, range: (Vec<u8>, Vec<u8>)) {
-        self.inner.next_batch(range);
-    }
 }
 
 impl<P: Plan + Shardable, PdC: PdClient> Shardable for ResolveLock<P, PdC> {
@@ -1150,95 +1121,6 @@ impl<P: Plan + Shardable, PdC: PdClient> Shardable for ResolveLock<P, PdC> {
 
     fn set_async_batch_get_metrics(&mut self, enabled: bool) {
         self.record_async_batch_get_metric = enabled;
-    }
-}
-
-impl<P: Plan + Shardable, PdC: PdClient> Shardable for CleanupLocks<P, PdC> {
-    type Shard = P::Shard;
-
-    fn is_interruptible(&self) -> bool {
-        self.inner.is_interruptible()
-    }
-
-    fn shards<'a>(
-        &self,
-        pd_client: &'a Arc<impl PdClient>,
-    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
-        self.inner.shards(pd_client)
-    }
-
-    fn take_shards<'a>(
-        &mut self,
-        pd_client: &'a Arc<impl PdClient>,
-    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
-        self.inner.take_shards(pd_client)
-    }
-
-    fn take_shards_blocking(
-        &mut self,
-        pd_client: &Arc<impl PdClient>,
-    ) -> Vec<Result<(Self::Shard, RegionWithLeader)>> {
-        self.inner.take_shards_blocking(pd_client)
-    }
-
-    fn apply_shard(&mut self, shard: Self::Shard) {
-        self.inner.apply_shard(shard)
-    }
-
-    fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
-        self.store = Some(store.clone());
-        self.inner.apply_store(store)
-    }
-
-    fn mark_retry_request(&mut self) {
-        self.inner.mark_retry_request();
-    }
-
-    fn region_error_codec(&self) -> Option<crate::request::ApiV2Codec> {
-        self.inner.region_error_codec()
-    }
-
-    fn reset_replica_selector_state(&mut self) {
-        self.inner.reset_replica_selector_state();
-    }
-
-    fn observe_grouping(&self, region_groups: usize, batches: usize, regroup: bool) {
-        self.inner.observe_grouping(region_groups, batches, regroup);
-    }
-
-    fn observe_batch_backoff(&self, sleep_ms: u64, types: &[&'static str]) {
-        self.inner.observe_batch_backoff(sleep_ms, types);
-    }
-
-    fn absorbs_forked_backoff(&self) -> bool {
-        self.inner.absorbs_forked_backoff()
-    }
-
-    fn failure_cancels_others(&self) -> bool {
-        self.inner.failure_cancels_others()
-    }
-
-    fn cancels_others(&self) {
-        self.inner.cancels_others();
-    }
-
-    fn primary_goes_first(&self, shard: &Self::Shard) -> bool {
-        self.inner.primary_goes_first(shard)
-    }
-
-    fn retries_undetermined_result(&self) -> bool {
-        self.inner.retries_undetermined_result()
-    }
-
-    fn region_request_runtime_stats(&self) -> Option<Arc<crate::RegionRequestRuntimeStats>> {
-        self.inner.region_request_runtime_stats()
-    }
-
-    fn set_region_request_runtime_stats(
-        &mut self,
-        stats: Option<Arc<crate::RegionRequestRuntimeStats>>,
-    ) {
-        self.inner.set_region_request_runtime_stats(stats);
     }
 }
 
@@ -1512,6 +1394,7 @@ mod test {
             predicted_read_bytes: 0,
             store_token_count: None,
             store_token_store_id: 0,
+            proxy_store_id: None,
             logical_peer_id: None,
             logical_store_id: None,
             request_stale_read: false,
@@ -1519,15 +1402,17 @@ mod test {
             network_stale_read: false,
             v1_response_codec: None,
             last_dispatched_target: None,
+            read_source: Default::default(),
             env: std::sync::Arc::new(crate::request::plan::DispatchEnv {
             request_shard_decorator: None,
             request_preparer: None,
             request_timeout: None,
-            retry_request_timeout: None,
+            round_timeouts: None,
             read_timestamp_validation: None,
             snapshot_replica_read_adjuster: None,
             ru_details: None,
             region_request_runtime_stats: None,
+            request_attempt_limiter: None,
             interceptor: None,
             execution_details_trace_handler: None,
             client_span_context: None,
@@ -1578,6 +1463,7 @@ mod test {
             predicted_read_bytes: 0,
             store_token_count: None,
             store_token_store_id: 0,
+            proxy_store_id: None,
             logical_peer_id: None,
             logical_store_id: None,
             request_stale_read: false,
@@ -1585,15 +1471,17 @@ mod test {
             network_stale_read: false,
             v1_response_codec: None,
             last_dispatched_target: None,
+            read_source: Default::default(),
             env: std::sync::Arc::new(crate::request::plan::DispatchEnv {
             request_shard_decorator: None,
             request_preparer: None,
             request_timeout: None,
-            retry_request_timeout: None,
+            round_timeouts: None,
             read_timestamp_validation: None,
             snapshot_replica_read_adjuster: None,
             ru_details: None,
             region_request_runtime_stats: None,
+            request_attempt_limiter: None,
             interceptor: None,
             execution_details_trace_handler: None,
             client_span_context: None,
@@ -1658,6 +1546,7 @@ mod test {
             predicted_read_bytes: 0,
             store_token_count: None,
             store_token_store_id: 0,
+            proxy_store_id: None,
             logical_peer_id: None,
             logical_store_id: None,
             request_stale_read: false,
@@ -1665,15 +1554,17 @@ mod test {
             network_stale_read: false,
             v1_response_codec: None,
             last_dispatched_target: None,
+            read_source: Default::default(),
             env: std::sync::Arc::new(crate::request::plan::DispatchEnv {
             request_shard_decorator: None,
             request_preparer: None,
             request_timeout: None,
-            retry_request_timeout: None,
+            round_timeouts: None,
             read_timestamp_validation: None,
             snapshot_replica_read_adjuster: None,
             ru_details: None,
             region_request_runtime_stats: None,
+            request_attempt_limiter: None,
             interceptor: None,
             execution_details_trace_handler: None,
             client_span_context: None,
@@ -1728,6 +1619,7 @@ mod test {
             predicted_read_bytes: 0,
             store_token_count: None,
             store_token_store_id: 0,
+            proxy_store_id: None,
             logical_peer_id: None,
             logical_store_id: None,
             request_stale_read: false,
@@ -1735,6 +1627,7 @@ mod test {
             network_stale_read: false,
             v1_response_codec: None,
             last_dispatched_target: None,
+            read_source: Default::default(),
             env: std::sync::Arc::new(crate::request::plan::DispatchEnv {
             request_shard_decorator: Some(Arc::new(move |request| {
                 let call = captured_calls.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1745,11 +1638,12 @@ mod test {
             })),
             request_preparer: None,
             request_timeout: None,
-            retry_request_timeout: None,
+            round_timeouts: None,
             read_timestamp_validation: None,
             snapshot_replica_read_adjuster: None,
             ru_details: None,
             region_request_runtime_stats: None,
+            request_attempt_limiter: None,
             interceptor: None,
             execution_details_trace_handler: None,
             client_span_context: None,

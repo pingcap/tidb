@@ -134,7 +134,6 @@ pub(crate) fn rpc_context_backoff_string(context: Option<&RpcContext>) -> String
     context.map_or_else(|| "<nil>".to_owned(), RpcContext::to_backoff_reason_string)
 }
 
-#[cfg(test)]
 pub(crate) fn backoff_error_with_rpc_context(
     reason: impl fmt::Display,
     context: Option<&RpcContext>,
@@ -160,10 +159,16 @@ pub(crate) fn request_error_message(error: Option<&Error>) -> String {
         return String::new();
     };
     let mut cause: &(dyn std::error::Error + 'static) = error;
-    while let Some(source) = cause.source() {
-        cause = source;
+    loop {
+        // grpc-go's status error has no cause of its own.
+        if let Some(status) = cause.downcast_ref::<tonic::Status>() {
+            return crate::pd::grpc_error_text(status);
+        }
+        match cause.source() {
+            Some(source) => cause = source,
+            None => return cause.to_string(),
+        }
     }
-    cause.to_string()
 }
 
 #[cfg(test)]
@@ -803,6 +808,11 @@ mod tests {
             version: 7,
         };
         assert_eq!(request_error_message(Some(&wrapped)), "root cause");
+        let status = Error::from(tonic::Status::unavailable("store went away"));
+        assert_eq!(
+            request_error_message(Some(&status)),
+            "rpc error: code = Unavailable desc = store went away"
+        );
     }
 
     fn source_rpc_context() -> RpcContext {
@@ -1129,6 +1139,7 @@ mod tests {
 /// returning them as [`Error::RegionError`] -- an epoch mismatch, a missing
 /// region, a key outside it -- so the caller rebuilds its work, as client-go's
 /// callers do with the response's region error.
+#[cfg(test)]
 pub async fn send_req<PdC, Req>(
     pd_client: std::sync::Arc<PdC>,
     keyspace: crate::request::Keyspace,
@@ -1141,82 +1152,173 @@ where
     Req: crate::request::KvRequest + crate::request::Shardable<Shard = ()>,
     Req::Response: crate::store::HasRegionError,
 {
-    send_req_ctx(pd_client, keyspace, request, backoffer, timeout)
-        .await
-        .map(|(response, _)| response)
+    let sent = send_req_ctx(pd_client, keyspace, request, backoffer, timeout, SendReqOptions::default()).await;
+    without_region_error(sent.result?)
 }
 
-/// client-go `RegionRequestSender.SendReqCtx`: [`send_req`], with the
-/// address of the store that answered (`rpcCtx.Addr`), which callers report
-/// in per-store runtime statistics and TopSQL's KV-exec counter. `None` when
-/// no request reached a store (a failpoint answered).
+/// client-go `tikvrpc.Request.RequestAttemptLimiter`: admits each physical
+/// RPC attempt of a request, retries included, to the store it goes to.
+pub trait RequestAttemptLimiter: Send + Sync {
+    /// Takes capacity for one attempt to `store_id`. The sender stops
+    /// waiting when the request's context ends.
+    fn acquire(&self, store_id: u64) -> AttemptAdmission<'_>;
+}
+
+/// What [`RequestAttemptLimiter::acquire`] answers: at once, or after a wait.
+pub enum AttemptAdmission<'a> {
+    /// The capacity taken, `None` where the store has no limit; an error
+    /// ends the request.
+    Now(crate::Result<Option<AttemptToken>>),
+    /// None is free yet.
+    Wait(futures::future::BoxFuture<'a, crate::Result<Option<AttemptToken>>>),
+}
+
+/// The capacity one attempt holds (client-go's `release` function): given
+/// back when dropped.
+pub struct AttemptToken(std::sync::Arc<dyn AttemptCapacity>);
+
+impl AttemptToken {
+    /// The token of one unit just taken from `capacity`.
+    #[must_use]
+    pub fn new(capacity: std::sync::Arc<dyn AttemptCapacity>) -> Self {
+        Self(capacity)
+    }
+}
+
+impl Drop for AttemptToken {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// Where an [`AttemptToken`] came from.
+pub trait AttemptCapacity: Send + Sync {
+    /// Gives one unit back.
+    fn release(&self);
+}
+
+/// client-go `sendReqState.acquireRequestAttemptToken`.
+pub(crate) async fn acquire_request_attempt_token(
+    limiter: std::sync::Arc<dyn RequestAttemptLimiter>,
+    store_id: u64,
+    ctx: &crate::context::Context,
+) -> crate::Result<Option<AttemptToken>> {
+    if let Some(error) = ctx.err() {
+        return Err(error);
+    }
+    match limiter.acquire(store_id) {
+        AttemptAdmission::Now(admitted) => admitted,
+        AttemptAdmission::Wait(admitted) => tokio::select! {
+            biased;
+            _ = ctx.done() => Err(ctx.err().unwrap_or(Error::ContextCanceled)),
+            admitted = admitted => admitted,
+        },
+    }
+}
+
+/// What [`send_req_ctx`]'s caller sets on client-go's `tikvrpc.Request` and
+/// `RegionRequestSender` beside `SendReqCtx`'s arguments.
+#[derive(Default)]
+pub struct SendReqOptions {
+    /// `RegionRequestSender.Stats`: records every physical RPC, retries
+    /// included.
+    pub stats: Option<std::sync::Arc<RegionRequestRuntimeStats>>,
+    /// `Request.PredictedReadBytes`: the read-size hint that resource control
+    /// pre-charges.
+    pub predicted_read_bytes: u64,
+    /// `Request.RequestAttemptLimiter`: admits every physical RPC.
+    pub limiter: Option<std::sync::Arc<dyn RequestAttemptLimiter>>,
+    /// `Request.ReplicaReadType`, `StaleRead` and `BusyThresholdMs` with the
+    /// store selector options.
+    pub replica_read: crate::kv::ReplicaReadConfig,
+    /// The request's source is `Request.InputRequestSource`: a read's, sent
+    /// with the replica that serves it put before it.
+    pub input_request_source: bool,
+    /// `Request.ReadType` with `IsRetryRequest`: this request goes on with a
+    /// read whose first request answered this [`SentRequest::read_type`].
+    pub first_read_type: &'static str,
+    /// `RegionRequestSender.readTSValidator`: checks a read's timestamp before
+    /// each send.
+    pub read_timestamp_validator: Option<std::sync::Arc<dyn crate::oracle::ReadTimestampValidator>>,
+    /// `SendReqCtx`'s `et`: the kind of store the request goes to.
+    pub endpoint_type: crate::store::EndpointType,
+    /// `Request.TxnScope`, whose timestamps the validator compares with.
+    pub txn_scope: std::borrow::Cow<'static, str>,
+}
+
+/// What client-go's `SendReqCtx` answers and leaves on its request.
+#[derive(Debug)]
+pub struct SentRequest<T> {
+    /// TiKV's answer whole, a region error the sender left to its caller
+    /// included. A region error the sender itself answers with, having no
+    /// store to send to, is [`Error::RegionError`].
+    pub result: crate::Result<T>,
+    /// The address of the store that answered (`rpcCtx.Addr`), which callers
+    /// report in per-store runtime statistics and TopSQL's KV-exec counter.
+    /// `None` when no request reached a store (a failpoint answered).
+    pub store_addr: Option<crate::store::StoreAddr>,
+    /// `Request.ReadType`: the replica the first attempt read, for
+    /// [`SendReqOptions::first_read_type`] of the requests that go on with
+    /// this read.
+    pub read_type: &'static str,
+}
+
+/// client-go `RegionRequestSender.SendReqCtx`: [`send_req`] with the caller's
+/// `options`, and what the send leaves behind.
 pub async fn send_req_ctx<PdC, Req>(
     pd_client: std::sync::Arc<PdC>,
     keyspace: crate::request::Keyspace,
     request: Req,
     backoffer: std::sync::Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>>,
     timeout: Duration,
-) -> crate::Result<(Req::Response, Option<crate::store::StoreAddr>)>
-where
-    PdC: crate::pd::PdClient,
-    Req: crate::request::KvRequest + crate::request::Shardable<Shard = ()>,
-    Req::Response: crate::store::HasRegionError,
-{
-    send_req_ctx_with_stats(pd_client, keyspace, request, backoffer, timeout, None, 0).await
-}
-
-/// [`send_req_ctx`] with client-go's `RegionRequestSender.Stats`: every
-/// physical RPC the send makes (retries included) is recorded in `stats`.
-pub async fn send_req_ctx_with_stats<PdC, Req>(
-    pd_client: std::sync::Arc<PdC>,
-    keyspace: crate::request::Keyspace,
-    request: Req,
-    backoffer: std::sync::Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>>,
-    timeout: Duration,
-    stats: Option<std::sync::Arc<RegionRequestRuntimeStats>>,
-    predicted_read_bytes: u64,
-) -> crate::Result<(Req::Response, Option<crate::store::StoreAddr>)>
+    options: SendReqOptions,
+) -> SentRequest<Req::Response>
 where
     PdC: crate::pd::PdClient,
     Req: crate::request::KvRequest + crate::request::Shardable<Shard = ()>,
     Req::Response: crate::store::HasRegionError,
 {
     #[cfg(any(test, feature = "failpoints"))]
-    if let Some(injected) = failpoint_send_req_result(crate::store::Request::label(&request)) {
-        return injected.map(|response| (response, None));
+    if let Some(result) = failpoint_send_req_result(crate::store::Request::label(&request)) {
+        return SentRequest { result, store_addr: None, read_type: "" };
     }
     let caller = SendReqCaller::of(&*backoffer.lock().await);
-    let plan = send_req_plan(pd_client, keyspace, request, backoffer, caller, timeout, stats, predicted_read_bytes);
+    let plan = send_req_plan(pd_client, keyspace, request, backoffer, caller, timeout, options);
     // This sender owns the plan and backoffer for the lifetime of the call.
-    let (responses, address) = Box::pin(plan.execute_once_with_target()).await?;
-    Ok((only_response(responses)?, address))
+    sent_request(Box::pin(plan.execute_once_with_target()).await)
 }
 
-/// [`send_req_ctx_with_stats`] on the caller's goroutine (Part F of the
+/// [`send_req_ctx`] on the caller's goroutine (Part F of the
 /// go-shaped hot path plan): client-go's `SendReqCtx` loop, its sends
 /// synchronous ([`crate::request::plan::RetryableMultiRegion::execute_once_with_target_blocking`]).
-pub fn send_req_ctx_with_stats_blocking<PdC, Req>(
+pub fn send_req_ctx_blocking<PdC, Req>(
     pd_client: std::sync::Arc<PdC>,
     keyspace: crate::request::Keyspace,
     request: Req,
     backoffer: std::sync::Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>>,
     timeout: Duration,
-    stats: Option<std::sync::Arc<RegionRequestRuntimeStats>>,
-    predicted_read_bytes: u64,
-) -> crate::Result<(Req::Response, Option<crate::store::StoreAddr>)>
+    options: SendReqOptions,
+) -> SentRequest<Req::Response>
 where
     PdC: crate::pd::PdClient,
     Req: crate::request::KvRequest + crate::request::Shardable<Shard = ()>,
     Req::Response: crate::store::HasRegionError,
 {
     #[cfg(any(test, feature = "failpoints"))]
-    if let Some(injected) = failpoint_send_req_result(crate::store::Request::label(&request)) {
-        return injected.map(|response| (response, None));
+    if let Some(result) = failpoint_send_req_result(crate::store::Request::label(&request)) {
+        return SentRequest { result, store_addr: None, read_type: "" };
     }
     let caller = SendReqCaller::of(&crate::go::block_on(backoffer.lock()));
-    let plan = send_req_plan(pd_client, keyspace, request, backoffer, caller, timeout, stats, predicted_read_bytes);
-    let (responses, address) = plan.execute_once_with_target_blocking()?;
-    Ok((only_response(responses)?, address))
+    let plan = send_req_plan(pd_client, keyspace, request, backoffer, caller, timeout, options);
+    sent_request(plan.execute_once_with_target_blocking())
+}
+
+fn sent_request<T>((responses, end): (crate::Result<Vec<crate::Result<T>>>, crate::request::plan::SendEnd)) -> SentRequest<T> {
+    SentRequest {
+        result: responses.and_then(only_response),
+        store_addr: end.target,
+        read_type: end.read_type,
+    }
 }
 
 /// What a request takes from its caller's `bo.GetCtx()`.
@@ -1235,7 +1337,7 @@ impl SendReqCaller {
 }
 
 /// The sender's plan for one region request.
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::type_complexity)]
 fn send_req_plan<PdC, Req>(
     pd_client: std::sync::Arc<PdC>,
     keyspace: crate::request::Keyspace,
@@ -1243,8 +1345,7 @@ fn send_req_plan<PdC, Req>(
     backoffer: std::sync::Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>>,
     caller: SendReqCaller,
     timeout: Duration,
-    stats: Option<std::sync::Arc<RegionRequestRuntimeStats>>,
-    predicted_read_bytes: u64,
+    options: SendReqOptions,
 ) -> crate::request::plan::RetryableMultiRegion<
     crate::request::plan::Dispatch<Req>,
     PdC,
@@ -1261,12 +1362,24 @@ where
             u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
         );
     }
-    // client-go `tikvrpc.Request.PredictedReadBytes`: the caller's read-size
-    // hint, which resource control pre-charges (`MakeRequestInfo`).
+    let read_timestamp = options
+        .read_timestamp_validator
+        .and_then(|validator| Some((validator, read_timestamp_of(&request)?)));
+    let stale_read = options.replica_read.stale_read;
     let mut builder = crate::request::PlanBuilder::new(pd_client, keyspace, request)
         .request_timeout(timeout)
-        .region_request_runtime_stats(stats)
-        .predicted_read_bytes(predicted_read_bytes);
+        .region_request_runtime_stats(options.stats)
+        .predicted_read_bytes(options.predicted_read_bytes)
+        .request_attempt_limiter(options.limiter)
+        .endpoint_type(options.endpoint_type)
+        .replica_read(options.replica_read)
+        .first_read_type(options.first_read_type);
+    if options.input_request_source {
+        builder = builder.source_is_input();
+    }
+    if let Some((validator, read_timestamp)) = read_timestamp {
+        builder = builder.validate_read_timestamp(Some(validator), read_timestamp, stale_read, options.txn_scope);
+    }
     // client-go runs the ctx's interceptors around every RPC the sender
     // issues (`interceptor.GetRPCInterceptorFromCtx`).
     if let Some(interceptors) = caller.interceptor {
@@ -1277,8 +1390,39 @@ where
         .plan()
 }
 
+/// client-go `RegionRequestSender.validateReadTS`'s `readTS`: `GetStartTS` of
+/// the requests that read at a timestamp, `None` for the others.
+fn read_timestamp_of<Req: crate::store::Request>(request: &Req) -> Option<u64> {
+    let request = request.as_any();
+    macro_rules! read_timestamp {
+        ($($request:ty => $field:ident),+ $(,)?) => {
+            $(if let Some(request) = request.downcast_ref::<$request>() {
+                return Some(request.$field);
+            })+
+        };
+    }
+    read_timestamp!(
+        crate::proto::coprocessor::Request => start_ts,
+        crate::proto::kvrpcpb::GetRequest => version,
+        crate::proto::kvrpcpb::BatchGetRequest => version,
+        crate::proto::kvrpcpb::BufferBatchGetRequest => version,
+        crate::proto::kvrpcpb::ScanRequest => version,
+        crate::proto::kvrpcpb::ScanLockRequest => max_version,
+    );
+    None
+}
+
+/// `response`, or its region error as [`Error::RegionError`]: the answer of
+/// the senders whose callers only locate their keys again after one.
+pub(crate) fn without_region_error<T: crate::store::HasRegionError>(mut response: T) -> crate::Result<T> {
+    match response.region_error() {
+        Some(error) => Err(Error::RegionError(Box::new(error))),
+        None => Ok(response),
+    }
+}
+
 /// A region request goes to one region, so it has one answer.
-fn only_response<T>(mut responses: Vec<crate::Result<T>>) -> crate::Result<T> {
+pub(crate) fn only_response<T>(mut responses: Vec<crate::Result<T>>) -> crate::Result<T> {
     match (responses.pop(), responses.is_empty()) {
         (Some(response), true) => response,
         _ => Err(Error::StringError("a region request answered other than once".to_owned())),
@@ -1356,6 +1500,164 @@ mod send_req_tests {
         coprocessor::Response {
             region_error: Some(Box::new(error)),
             ..Default::default()
+        }
+    }
+
+    /// client-go's `SendReqCtx` hands a coprocessor's `other_error` back with
+    /// its response: rebuilding the task is the caller's.
+    #[tokio::test]
+    async fn a_coprocessor_other_error_stays_in_its_response() {
+        let (pd, attempts) = client(|_| coprocessor::Response {
+            other_error: "Request range exceeds bound".to_owned(),
+            ..Default::default()
+        });
+        let backoffer = Arc::new(tokio::sync::Mutex::new(crate::retry::RetryBackoffer::new(
+            crate::async_util::Cancellation::background(),
+            1_000,
+        )));
+        let sent = super::send_req_ctx(
+            pd,
+            Keyspace::Disable,
+            request_to_region1(0),
+            backoffer,
+            Duration::from_secs(1),
+            Default::default(),
+        )
+        .await;
+        let response = sent.result.unwrap();
+        assert_eq!(response.other_error, "Request range exceeds bound");
+        assert_eq!(attempts.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    fn scope_of(ms: u64) -> Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>> {
+        Arc::new(tokio::sync::Mutex::new(crate::retry::RetryBackoffer::new(
+            crate::async_util::Cancellation::background(),
+            ms,
+        )))
+    }
+
+    /// client-go's `SendReqCtx` answers a region error it leaves to its caller
+    /// inside the response: a store batch's children come with it.
+    #[tokio::test]
+    async fn a_region_error_comes_with_the_rest_of_its_response() {
+        for error in [
+            errorpb::Error { epoch_not_match: Some(Default::default()), ..Default::default() },
+            errorpb::Error { bucket_version_not_match: Some(Default::default()), ..Default::default() },
+        ] {
+            let answer = coprocessor::Response {
+                region_error: Some(Box::new(error.clone())),
+                batch_responses: vec![coprocessor::StoreBatchTaskResponse { task_id: 7, ..Default::default() }],
+                ..Default::default()
+            };
+            let (pd, _) = client(move |_| answer.clone());
+            let sent = super::send_req_ctx(
+                pd.clone(),
+                Keyspace::Disable,
+                request_to_region1(0),
+                scope_of(1_000),
+                Duration::from_secs(1),
+                Default::default(),
+            )
+            .await;
+            let response = sent.result.unwrap();
+            assert_eq!(response.region_error.as_deref(), Some(&error));
+            assert_eq!(response.batch_responses[0].task_id, 7);
+            assert!(sent.store_addr.is_some());
+
+            // `send_req`'s callers have no use for the rest.
+            let answer = super::send_req(
+                pd,
+                Keyspace::Disable,
+                request_to_region1(0),
+                scope_of(1_000),
+                Duration::from_secs(1),
+            )
+            .await;
+            assert!(matches!(answer, Err(Error::RegionError(e)) if *e == error));
+        }
+    }
+
+    /// client-go `validateReadTS`: a coprocessor request's start ts is checked
+    /// before each send, a failed check sends nothing.
+    #[tokio::test]
+    async fn a_coprocessor_read_has_its_timestamp_checked() {
+        struct Recording(std::sync::Mutex<Vec<(u64, bool, String)>>, bool);
+        #[async_trait::async_trait]
+        impl crate::oracle::ReadTimestampValidator for Recording {
+            async fn validate_read_timestamp(
+                &self,
+                read_timestamp: u64,
+                stale_read: bool,
+                option: &crate::oracle::OracleOption,
+            ) -> crate::oracle::OracleResult<()> {
+                self.0.lock().unwrap().push((read_timestamp, stale_read, option.txn_scope.to_string()));
+                if self.1 { Err(Box::new(std::io::Error::other("future ts"))) } else { Ok(()) }
+            }
+        }
+        for refuses in [false, true] {
+            let (pd, attempts) = client(|_| coprocessor::Response::default());
+            let validator = Arc::new(Recording(Default::default(), refuses));
+            let mut request = request_to_region1(0);
+            request.start_ts = 42;
+            let sent = super::send_req_ctx(
+                pd,
+                Keyspace::Disable,
+                request,
+                scope_of(1_000),
+                Duration::from_secs(1),
+                super::SendReqOptions {
+                    read_timestamp_validator: Some(validator.clone()),
+                    txn_scope: "global".into(),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert_eq!(*validator.0.lock().unwrap(), [(42, false, "global".to_owned())]);
+            assert_eq!(sent.result.is_err(), refuses);
+            assert_eq!(attempts.load(AtomicOrdering::SeqCst), usize::from(!refuses));
+        }
+    }
+
+    /// client-go `patchRequestSource` in `SendReqCtx`: the source names the
+    /// replica that is read, and a request that goes on with a read the first.
+    #[tokio::test]
+    async fn the_request_source_names_the_replica_read() {
+        for (first_read_type, sources) in [
+            ("", ["leader_external_test", "retry_leader_leader_external_test"]),
+            (
+                "stale_follower",
+                [
+                    "retry_stale_follower_leader_external_test",
+                    "retry_stale_follower_leader_external_test",
+                ],
+            ),
+        ] {
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let record = seen.clone();
+            let pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(move |request: &dyn Any| {
+                let request = request.downcast_ref::<coprocessor::Request>().unwrap();
+                let mut seen = record.lock().unwrap();
+                seen.push(request.context.as_ref().unwrap().request_source.clone());
+                Ok(Box::new(if seen.len() == 1 {
+                    region_error(errorpb::Error { stale_command: Some(Default::default()), ..Default::default() })
+                } else {
+                    coprocessor::Response::default()
+                }) as Box<dyn Any>)
+            })));
+            let mut request = request_to_region1(0);
+            request.context.as_mut().unwrap().request_source = "external_test".to_owned();
+            let sent = super::send_req_ctx(
+                pd,
+                Keyspace::Disable,
+                request,
+                scope_of(1_000),
+                Duration::from_secs(1),
+                super::SendReqOptions { input_request_source: true, first_read_type, ..Default::default() },
+            )
+            .await;
+            sent.result.unwrap();
+            assert_eq!(*seen.lock().unwrap(), sources);
+            assert_eq!(sent.read_type, if first_read_type.is_empty() { "leader" } else { first_read_type });
         }
     }
 
@@ -1569,6 +1871,117 @@ mod send_req_tests {
         assert_eq!(seen.load(AtomicOrdering::SeqCst), 2);
     }
 
+    /// A limiter of one slot that counts what it admits and gets back.
+    #[derive(Default)]
+    struct OneSlot {
+        stores: std::sync::Mutex<Vec<u64>>,
+        released: AtomicUsize,
+        held: std::sync::atomic::AtomicBool,
+        /// Refuses every attempt with this error.
+        refuse: Option<&'static str>,
+        /// Never admits: the wait ends only with the request's context.
+        full: bool,
+    }
+
+    struct Slot(Arc<OneSlot>);
+
+    impl super::AttemptCapacity for Slot {
+        fn release(&self) {
+            assert!(self.0.held.swap(false, AtomicOrdering::SeqCst));
+            self.0.released.fetch_add(1, AtomicOrdering::SeqCst);
+        }
+    }
+
+    impl super::RequestAttemptLimiter for Slot {
+        fn acquire(&self, store_id: u64) -> super::AttemptAdmission<'_> {
+            self.0.stores.lock().unwrap().push(store_id);
+            if let Some(error) = self.0.refuse {
+                return super::AttemptAdmission::Now(Err(Error::StringError(error.to_owned())));
+            }
+            if self.0.full {
+                return super::AttemptAdmission::Wait(Box::pin(std::future::pending()));
+            }
+            assert!(!self.0.held.swap(true, AtomicOrdering::SeqCst), "the last attempt still holds the slot");
+            super::AttemptAdmission::Now(Ok(Some(super::AttemptToken::new(Arc::new(Slot(self.0.clone()))))))
+        }
+    }
+
+    fn limited_send(
+        blocking: bool,
+        pd: Arc<MockPdClient>,
+        cancellation: crate::async_util::Cancellation,
+        limiter: Arc<OneSlot>,
+    ) -> crate::Result<coprocessor::Response> {
+        let backoffer = Arc::new(tokio::sync::Mutex::new(crate::retry::RetryBackoffer::new(cancellation, 1_000)));
+        let timeout = Duration::from_secs(1);
+        let request = request_to_region1(0);
+        let limiter: Option<Arc<dyn super::RequestAttemptLimiter>> = Some(Arc::new(Slot(limiter)));
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let _entered = runtime.enter();
+        let options = super::SendReqOptions { limiter, ..Default::default() };
+        if blocking {
+            super::send_req_ctx_blocking(pd, Keyspace::Disable, request, backoffer, timeout, options)
+        } else {
+            runtime.block_on(super::send_req_ctx(pd, Keyspace::Disable, request, backoffer, timeout, options))
+        }
+        .result
+    }
+
+    /// client-go `TestRequestAttemptLimiter`: every physical attempt, a retry
+    /// included, takes the slot of the store it goes to and gives it back
+    /// before the next.
+    #[test]
+    fn every_attempt_is_admitted_and_gives_its_slot_back() {
+        for blocking in [false, true] {
+            let (pd, sent) = client(|attempt| {
+                if attempt == 0 {
+                    region_error(errorpb::Error {
+                        server_is_busy: Some(errorpb::ServerIsBusy::default()),
+                        ..Default::default()
+                    })
+                } else {
+                    coprocessor::Response::default()
+                }
+            });
+            let slot = Arc::new(OneSlot::default());
+            limited_send(blocking, pd, Default::default(), slot.clone()).unwrap();
+            assert_eq!(sent.load(AtomicOrdering::SeqCst), 2);
+            let stores = slot.stores.lock().unwrap().clone();
+            assert_eq!(stores.len(), 2, "blocking {blocking}");
+            assert!(stores.iter().all(|store| *store != 0));
+            assert_eq!(slot.released.load(AtomicOrdering::SeqCst), 2);
+        }
+    }
+
+    /// client-go `AsyncLimiterError` and `AsyncLimiterCanceled`: a request
+    /// the limiter refuses, or whose context ends while it waits, sends
+    /// nothing.
+    #[test]
+    fn a_refused_or_cancelled_attempt_sends_nothing() {
+        for blocking in [false, true] {
+            let (pd, sent) = client(|_| coprocessor::Response::default());
+            let slot = Arc::new(OneSlot { refuse: Some("limiter rejected"), ..Default::default() });
+            let error = limited_send(blocking, pd.clone(), Default::default(), slot).unwrap_err();
+            assert!(matches!(&error, Error::StringError(text) if text == "limiter rejected"), "{error:?}");
+
+            let cancellation = crate::async_util::Cancellation::default();
+            let cancel = cancellation.clone();
+            let slot = Arc::new(OneSlot { full: true, ..Default::default() });
+            let waiting = slot.clone();
+            let canceller = std::thread::spawn(move || {
+                while waiting.stores.lock().unwrap().is_empty() {
+                    std::thread::yield_now();
+                }
+                cancel.cancel();
+            });
+            let error = limited_send(blocking, pd, cancellation, slot.clone()).unwrap_err();
+            canceller.join().unwrap();
+            assert!(matches!(error, Error::ContextCanceled), "{error:?}");
+            assert_eq!(sent.load(AtomicOrdering::SeqCst), 0);
+            assert_eq!(slot.released.load(AtomicOrdering::SeqCst), 0);
+        }
+    }
+
     /// client-go `getRPCContext` finds no cached region at the request's
     /// epoch: the sender answers a pseudo `EpochNotMatch` without sending.
     #[tokio::test]
@@ -1764,16 +2177,17 @@ mod send_req_tests {
         let bo = std::sync::Arc::new(tokio::sync::Mutex::new(
             crate::retry::RetryBackoffer::new(crate::async_util::Cancellation::default(), 1_000),
         ));
-        let (_, target) = super::send_req_ctx(
+        let sent = super::send_req_ctx(
             pd,
             Keyspace::Disable,
             request_to_region1(0),
             bo,
             Duration::from_secs(1),
+            Default::default(),
         )
-        .await
-        .unwrap();
-        assert!(target.is_some(), "expected target without interceptor");
+        .await;
+        sent.result.unwrap();
+        assert!(sent.store_addr.is_some(), "expected target without interceptor");
 
         let invoked = Arc::new(AtomicUsize::new(0));
         let invoked_c = Arc::clone(&invoked);
@@ -1791,16 +2205,17 @@ mod send_req_tests {
         let backoffer =
             crate::retry::RetryBackoffer::new(crate::async_util::Cancellation::default(), 1_000)
                 .with_rpc_interceptor(chain);
-        let (_, target) = super::send_req_ctx(
+        let sent = super::send_req_ctx(
             pd,
             Keyspace::Disable,
             request_to_region1(0),
             Arc::new(tokio::sync::Mutex::new(backoffer)),
             Duration::from_secs(1),
+            Default::default(),
         )
-        .await
-        .unwrap();
-        assert!(target.is_some(), "expected target with passthrough interceptor");
+        .await;
+        sent.result.unwrap();
+        assert!(sent.store_addr.is_some(), "expected target with passthrough interceptor");
         assert_eq!(invoked.load(AtomicOrdering::SeqCst), 0);
 
         let (pd, _) = client(move |_| coprocessor::Response::default());
@@ -1816,19 +2231,20 @@ mod send_req_tests {
         let backoffer =
             crate::retry::RetryBackoffer::new(crate::async_util::Cancellation::default(), 1_000)
                 .with_rpc_interceptor(chain);
-        let (_, target) = super::send_req_ctx(
+        let sent = super::send_req_ctx(
             pd,
             Keyspace::Disable,
             request_to_region1(0),
             Arc::new(tokio::sync::Mutex::new(backoffer)),
             Duration::from_secs(1),
+            Default::default(),
         )
-        .await
-        .unwrap();
-        assert!(target.is_some(), "expected target with forwarding interceptor");
+        .await;
+        sent.result.unwrap();
+        assert!(sent.store_addr.is_some(), "expected target with forwarding interceptor");
         assert_eq!(invoked.load(AtomicOrdering::SeqCst), 1);
 
-        let (pd, sent) = client(move |_| coprocessor::Response::default());
+        let (pd, attempts) = client(move |_| coprocessor::Response::default());
         let mut chain = crate::interceptor::RpcInterceptorChain::new();
         chain.link(crate::interceptor::new_rpc_interceptor(
             "active-short-circuit",
@@ -1841,17 +2257,18 @@ mod send_req_tests {
         let backoffer =
             crate::retry::RetryBackoffer::new(crate::async_util::Cancellation::default(), 1_000)
                 .with_rpc_interceptor(chain);
-        let (_, target) = super::send_req_ctx(
+        let sent = super::send_req_ctx(
             pd,
             Keyspace::Disable,
             request_to_region1(0),
             Arc::new(tokio::sync::Mutex::new(backoffer)),
             Duration::from_secs(1),
+            Default::default(),
         )
-        .await
-        .unwrap();
-        assert_eq!(target, None, "short-circuiting interceptor did not reach transport");
-        assert_eq!(sent.load(AtomicOrdering::SeqCst), 0);
+        .await;
+        sent.result.unwrap();
+        assert_eq!(sent.store_addr, None, "short-circuiting interceptor did not reach transport");
+        assert_eq!(attempts.load(AtomicOrdering::SeqCst), 0);
     }
 
     #[tokio::test]

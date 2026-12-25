@@ -113,8 +113,8 @@ fn test_duration_add() {
         ("00:00:00.09", 2, "00:00:00.01", 2, "00:00:00.10"),
         ("00:00:00.099", 3, "00:00:00.001", 3, "00:00:00.100"),
     ] {
-        let left = parse_mysql_duration(left, left_fsp, &chrono_tz::UTC, true, false).unwrap();
-        let right = parse_mysql_duration(right, right_fsp, &chrono_tz::UTC, true, false).unwrap();
+        let left = parse_mysql_duration(left, left_fsp, &tidb_go_zoneinfo::Location::UTC, true, false).unwrap();
+        let right = parse_mysql_duration(right, right_fsp, &tidb_go_zoneinfo::Location::UTC, true, false).unwrap();
         let left = MySqlDuration::from_nanoseconds(left.nanoseconds(), left.fsp()).unwrap();
         let right = MySqlDuration::from_nanoseconds(right.nanoseconds(), right.fsp()).unwrap();
         assert_eq!(left.checked_add(right).unwrap().to_string(), output);
@@ -144,8 +144,8 @@ fn test_duration_sub() {
         ("00:00:00.1", 1, "00:00:00.1", 1, "00:00:00.0"),
         ("00:00:00", 0, "00:00:00.1", 1, "-00:00:00.1"),
     ] {
-        let left = parse_mysql_duration(left, left_fsp, &chrono_tz::UTC, true, false).unwrap();
-        let right = parse_mysql_duration(right, right_fsp, &chrono_tz::UTC, true, false).unwrap();
+        let left = parse_mysql_duration(left, left_fsp, &tidb_go_zoneinfo::Location::UTC, true, false).unwrap();
+        let right = parse_mysql_duration(right, right_fsp, &tidb_go_zoneinfo::Location::UTC, true, false).unwrap();
         let left = MySqlDuration::from_nanoseconds(left.nanoseconds(), left.fsp()).unwrap();
         let right = MySqlDuration::from_nanoseconds(right.nanoseconds(), right.fsp()).unwrap();
         assert_eq!(left.checked_sub(right).unwrap().to_string(), output);
@@ -255,7 +255,7 @@ fn complete_duration_parser_handles_source_datetime_fallback_rows() {
         ("20111111121212.123", "12:12:12.123000"),
         ("2011-11-11T12:12:12", "12:12:12.000000"),
     ] {
-        let parsed = parse_mysql_duration(input, 6, &chrono_tz::UTC, true, false).unwrap();
+        let parsed = parse_mysql_duration(input, 6, &tidb_go_zoneinfo::Location::UTC, true, false).unwrap();
         let duration = MySqlDuration::from_nanoseconds(parsed.nanoseconds(), parsed.fsp()).unwrap();
         assert_eq!(duration.to_string(), expected, "{input}");
     }
@@ -289,7 +289,7 @@ fn test_time() {
         ("20111111121212.123", "12:12:12"),
         ("2011-11-11T12:12:12", "12:12:12"),
     ] {
-        let parsed = parse_mysql_duration(input, 0, &chrono_tz::UTC, true, false).unwrap();
+        let parsed = parse_mysql_duration(input, 0, &tidb_go_zoneinfo::Location::UTC, true, false).unwrap();
         let duration = MySqlDuration::from_nanoseconds(parsed.nanoseconds(), parsed.fsp()).unwrap();
         assert_eq!(duration.to_string(), expected, "{input}");
         assert_eq!(parsed.event(), None, "{input}");
@@ -300,7 +300,7 @@ fn test_time() {
         ("1 10:11:12.123456", "34:11:12.123456"),
         ("10:11:12.123456", "10:11:12.123456"),
     ] {
-        let parsed = parse_mysql_duration(input, 6, &chrono_tz::UTC, true, false).unwrap();
+        let parsed = parse_mysql_duration(input, 6, &tidb_go_zoneinfo::Location::UTC, true, false).unwrap();
         let duration = MySqlDuration::from_nanoseconds(parsed.nanoseconds(), parsed.fsp()).unwrap();
         assert_eq!(duration.to_string(), expected, "{input}");
     }
@@ -310,7 +310,7 @@ fn test_time() {
         ("1x", "00:00:01.000000"),
         ("0000-00-00", "00:00:00.000000"),
     ] {
-        let parsed = parse_mysql_duration(input, 6, &chrono_tz::UTC, true, false).unwrap();
+        let parsed = parse_mysql_duration(input, 6, &tidb_go_zoneinfo::Location::UTC, true, false).unwrap();
         let duration = MySqlDuration::from_nanoseconds(parsed.nanoseconds(), parsed.fsp()).unwrap();
         assert_eq!(duration.to_string(), expected, "{input}");
         assert_eq!(
@@ -321,11 +321,11 @@ fn test_time() {
     }
 
     for input in ["2011-11-11", "232 10", "-232 10"] {
-        let parsed = parse_mysql_duration(input, 0, &chrono_tz::UTC, true, false).unwrap();
+        let parsed = parse_mysql_duration(input, 0, &tidb_go_zoneinfo::Location::UTC, true, false).unwrap();
         assert!(parsed.event().is_some(), "{input}");
     }
     let overflow =
-        parse_mysql_duration("4294967295 0:59:59", 0, &chrono_tz::UTC, true, false).unwrap();
+        parse_mysql_duration("4294967295 0:59:59", 0, &tidb_go_zoneinfo::Location::UTC, true, false).unwrap();
     assert_eq!(overflow.nanoseconds(), MAX_TIME_NANOS);
     assert_eq!(
         overflow.event(),
@@ -351,7 +351,7 @@ fn test_duration_clock() {
         ("1 11:11:11.000011", 35, 11, 11, 11),
         ("2010-10-10 11:11:11.000011", 11, 11, 11, 11),
     ] {
-        let parsed = parse_mysql_duration(input, 6, &chrono_tz::UTC, true, false).unwrap();
+        let parsed = parse_mysql_duration(input, 6, &tidb_go_zoneinfo::Location::UTC, true, false).unwrap();
         let duration = MySqlDuration::from_nanoseconds(parsed.nanoseconds(), parsed.fsp()).unwrap();
         assert_eq!(duration.hour(), hour, "{input}");
         assert_eq!(duration.minute(), minute, "{input}");
@@ -384,12 +384,12 @@ fn test_time_fsp() {
         ("08:29:59.537368", 0, "08:30:00"),
         ("08:59:59.537368", 0, "09:00:00"),
     ] {
-        let parsed = parse_mysql_duration(input, fsp, &chrono_tz::UTC, true, false).unwrap();
+        let parsed = parse_mysql_duration(input, fsp, &tidb_go_zoneinfo::Location::UTC, true, false).unwrap();
         let duration = MySqlDuration::from_nanoseconds(parsed.nanoseconds(), parsed.fsp()).unwrap();
         assert_eq!(duration.to_string(), expected, "{input} fsp={fsp}");
     }
 
-    assert!(parse_mysql_duration("00:00:00.1", -2, &chrono_tz::UTC, true, false).is_err());
+    assert!(parse_mysql_duration("00:00:00.1", -2, &tidb_go_zoneinfo::Location::UTC, true, false).is_err());
 }
 
 /// Complete translation of
@@ -703,7 +703,7 @@ fn malformed_duration_input_has_only_the_two_source_outcomes() {
             Some(DurationParseEvent::Overflow(DurationOverflow::Negative)),
         ),
     ] {
-        let parsed = parse_mysql_duration(input, 6, &chrono_tz::UTC, true, false).unwrap();
+        let parsed = parse_mysql_duration(input, 6, &tidb_go_zoneinfo::Location::UTC, true, false).unwrap();
         let duration = MySqlDuration::from_nanoseconds(parsed.nanoseconds(), parsed.fsp()).unwrap();
         assert_eq!(duration.to_string(), expected, "{input}");
         assert_eq!(parsed.event(), event, "{input}");
@@ -722,7 +722,7 @@ fn malformed_duration_input_has_only_the_two_source_outcomes() {
         "",
     ] {
         assert!(
-            parse_mysql_duration(input, 6, &chrono_tz::UTC, true, false).is_err(),
+            parse_mysql_duration(input, 6, &tidb_go_zoneinfo::Location::UTC, true, false).is_err(),
             "{input}"
         );
     }

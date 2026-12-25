@@ -22,28 +22,28 @@ use tidb_planner_core_access::AccessObject;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LineFieldsInfo {
     /// Byte sequence separating adjacent input fields.
-    pub fields_terminated_by: String,
+    pub fields_terminated_by: Vec<u8>,
     /// Optional byte sequence enclosing field contents.
-    pub fields_enclosed_by: String,
+    pub fields_enclosed_by: Vec<u8>,
     /// Byte sequence introducing escaped input characters.
-    pub fields_escaped_by: String,
+    pub fields_escaped_by: Vec<u8>,
     /// Whether field enclosure is optional.
     pub fields_opt_enclosed: bool,
     /// Prefix required at the start of an input line.
-    pub lines_starting_by: String,
+    pub lines_starting_by: Vec<u8>,
     /// Byte sequence terminating an input line.
-    pub lines_terminated_by: String,
+    pub lines_terminated_by: Vec<u8>,
 }
 
 impl Default for LineFieldsInfo {
     fn default() -> Self {
         Self {
-            fields_terminated_by: "\t".to_owned(),
-            fields_enclosed_by: String::new(),
-            fields_escaped_by: "\\".to_owned(),
+            fields_terminated_by: b"\t".to_vec(),
+            fields_enclosed_by: Vec::new(),
+            fields_escaped_by: b"\\".to_vec(),
             fields_opt_enclosed: false,
-            lines_starting_by: String::new(),
-            lines_terminated_by: "\n".to_owned(),
+            lines_starting_by: Vec::new(),
+            lines_terminated_by: b"\n".to_vec(),
         }
     }
 }
@@ -54,25 +54,27 @@ pub fn new_line_fields_info(
     fields: Option<&LoadDataFields>,
     lines: Option<&LoadDataLines>,
 ) -> LineFieldsInfo {
+    // The bytes the client wrote, which the syntax tree keeps as text.
+    let bytes = |value: &String| tidb_hack::raw_bytes::str_to_bytes(value).into_owned();
     let mut info = LineFieldsInfo::default();
     if let Some(fields) = fields {
         if let Some(value) = &fields.terminated {
-            info.fields_terminated_by.clone_from(value);
+            info.fields_terminated_by = bytes(value);
         }
         if let Some(value) = &fields.enclosed {
-            info.fields_enclosed_by.clone_from(value);
+            info.fields_enclosed_by = bytes(value);
         }
         if let Some(value) = &fields.escaped {
-            info.fields_escaped_by.clone_from(value);
+            info.fields_escaped_by = bytes(value);
         }
         info.fields_opt_enclosed = fields.optionally_enclosed;
     }
     if let Some(lines) = lines {
         if let Some(value) = &lines.starting {
-            info.lines_starting_by.clone_from(value);
+            info.lines_starting_by = bytes(value);
         }
         if let Some(value) = &lines.terminated {
-            info.lines_terminated_by.clone_from(value);
+            info.lines_terminated_by = bytes(value);
         }
     }
     info
@@ -310,6 +312,12 @@ impl ExplainOperator {
         self
     }
 
+    /// The operator's cost and, when it was traced, its formula.
+    pub(crate) fn set_cost(&mut self, cost: Option<tidb_planner_costusage::CostVer2>) {
+        self.estimated_cost = cost.as_ref().map(|cost| cost.value());
+        self.cost_formula = cost.as_ref().and_then(|cost| cost.trace()).map(|trace| trace.formula().to_owned());
+    }
+
     /// Replaces the operator's children in display order.
     #[must_use]
     pub fn with_children(mut self, children: impl IntoIterator<Item = Self>) -> Self {
@@ -481,6 +489,7 @@ impl Explain {
                 | ExplainFormat::PlanCache
                 | ExplainFormat::PlanTree
                 | ExplainFormat::CostTrace
+                | ExplainFormat::TrueCardCost
         ) {
             return Err(ExplainError::RendererUnavailable(self.format));
         }
@@ -518,13 +527,13 @@ fn render_operator(
             |estimated_rows| format!("{estimated_rows:.2}"),
         ));
     }
-    if matches!(format, ExplainFormat::Verbose | ExplainFormat::CostTrace) {
+    if matches!(format, ExplainFormat::Verbose | ExplainFormat::CostTrace | ExplainFormat::TrueCardCost) {
         row.push(operator.estimated_cost.map_or_else(
             || "N/A".to_owned(),
             |cost| format!("{cost:.2}"),
         ));
     }
-    if format == ExplainFormat::CostTrace {
+    if matches!(format, ExplainFormat::CostTrace | ExplainFormat::TrueCardCost) {
         // Go `getOperatorInfo`: `costFormula = "N/A"` unless the cost
         // carries a trace (a fast-path Point_Get's `ZeroCostVer2` has none).
         row.push(operator.cost_formula.clone().unwrap_or_else(|| "N/A".to_owned()));

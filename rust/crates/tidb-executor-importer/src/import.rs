@@ -161,7 +161,7 @@ impl Plan {
                 format.as_deref().unwrap_or("auto").to_ascii_lowercase(),
                 "file",
             ),
-            ImportSource::Select { .. } => (String::new(), "auto".to_owned(), "query"),
+            ImportSource::Select(_) => (String::new(), "auto".to_owned(), "query"),
         };
         let mut plan = Self {
             path,
@@ -482,7 +482,8 @@ impl LoadDataController {
         } else {
             for field in &mut self.ast_args.columns_and_user_vars {
                 let mapping = match field {
-                    tidb_ast::ColumnOrUserVar::Column(name) => {
+                    tidb_ast::ColumnOrUserVar::Column(path) => {
+                        let name = path.last().expect("a column name has a part").as_str();
                         let column = visible
                             .iter()
                             .find(|(_, col)| {
@@ -495,9 +496,9 @@ impl LoadDataController {
                             && (name != tidb_model::column::EXTRA_HANDLE_NAME
                                 || self.table.read_meta().pk_is_handle)
                         {
-                            return Err(missing_column_error(std::mem::take(name)));
+                            return Err(missing_column_error(name.to_owned()));
                         }
-                        names.push(name.clone());
+                        names.push(name.to_owned());
                         FieldMapping {
                             column,
                             user_var: None,
@@ -608,7 +609,7 @@ fn plan_location(plan: &Plan) -> Result<tidb_datatype::SessionTimeZone, String> 
         return Ok(tidb_datatype::SessionTimeZone::utc());
     }
     tidb_timeutil::parse_time_zone(&plan.location_id)
-        .map(tidb_dumpformat_parquetfile::session_zone)
+        .map(Into::into)
         .map_err(|error| format!("invalid location {}: {error}", plan.location_id))
 }
 
@@ -735,7 +736,7 @@ impl Plan {
             ImportSource::File { path, format } => {
                 (path.clone(), format.as_deref().unwrap_or("auto").to_ascii_lowercase(), "file")
             }
-            ImportSource::Select { .. } => (String::new(), "auto".to_owned(), "query"),
+            ImportSource::Select(_) => (String::new(), "auto".to_owned(), "query"),
         };
         let mut plan = Self {
             table_info: Some(table_info.clone()),
@@ -785,7 +786,9 @@ impl Plan {
                 .columns_and_user_vars
                 .iter()
                 .map(|item| match item {
-                    tidb_ast::ColumnOrUserVar::Column(name) => tidb_lightning_common::escape_identifier(name),
+                    tidb_ast::ColumnOrUserVar::Column(path) => {
+                        tidb_lightning_common::escape_identifier(path.last().expect("a column name has a part"))
+                    }
                     tidb_ast::ColumnOrUserVar::UserVar(name) => {
                         format!("@{}", tidb_lightning_common::escape_identifier(name))
                     }
@@ -1034,12 +1037,6 @@ pub(crate) fn plain(message: impl Into<String>) -> DriverError {
 const SUPPORTED_SUFFIX_FOR_SERVER_DISK: &[&str] =
     &[".csv", ".sql", ".parquet", ".gz", ".gzip", ".zstd", ".zst", ".snappy"];
 
-/// Go `filepath.Ext`.
-fn filepath_ext(path: &str) -> &str {
-    let base_start = path.rfind('/').map_or(0, |i| i + 1);
-    path[base_start..].rfind('.').map_or("", |i| &path[base_start + i..])
-}
-
 /// Go `filepath.Dir` and `filepath.Base` of a server-disk path.
 fn split_dir_base(path: &str) -> (String, String) {
     let p = std::path::Path::new(path);
@@ -1252,7 +1249,7 @@ impl LoadDataController {
                     "file location should be absolute path when import from server disk",
                 ));
             }
-            let ext = filepath_ext(&self.plan.path).to_lowercase();
+            let ext = tidb_goruntime::go_filepath::ext(&self.plan.path).to_lowercase();
             if !SUPPORTED_SUFFIX_FOR_SERVER_DISK.contains(&ext.as_str()) {
                 return Err(invalid_uri(
                     IMPORT_INTO_DATA_SOURCE,

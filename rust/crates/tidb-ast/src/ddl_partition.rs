@@ -150,7 +150,7 @@ pub(super) fn restore_alter_action(
             match attributes {
                 Some(attributes) => {
                     out.push('\'');
-                    out.push_str(&super::escape_string_literal(attributes));
+                    out.push_str(&super::double_quotes(attributes));
                     out.push('\'');
                 }
                 None => out.push_str("DEFAULT"),
@@ -172,8 +172,12 @@ pub(super) fn restore_alter_action(
             context.write_with_tidb_special_comment(out, "placement", |out| {
                 out.push_str("PARTITION ");
                 out.push_str(&back_quote(partition));
-                for option in options {
-                    out.push(' ');
+                // Go writes the space even when no option follows.
+                out.push(' ');
+                for (index, option) in options.iter().enumerate() {
+                    if index > 0 {
+                        out.push(' ');
+                    }
                     option.restore_into_with_context(out, &plain_context);
                 }
             });
@@ -667,6 +671,143 @@ impl PartitionDefinitionClause {
                 out.push_str(if *current { " CURRENT" } else { " HISTORY" })
             }
         }
+    }
+}
+
+/// A refusal of [`PartitionDefinitionClause::validate`] or
+/// [`TablePartitioning::validate`]: the Go error and its arguments.
+#[derive(Clone, Copy)]
+pub struct PartitionClauseError {
+    /// Go's error prototype.
+    pub prototype: &'static std::sync::LazyLock<tidb_terror::TerrorError>,
+    /// Its `GenWithStackByArgs` arguments.
+    pub args: &'static [&'static str],
+}
+
+impl PartitionClauseError {
+    const fn new(
+        prototype: &'static std::sync::LazyLock<tidb_terror::TerrorError>,
+        args: &'static [&'static str],
+    ) -> Self {
+        Self { prototype, args }
+    }
+
+    /// The generated error.
+    #[must_use]
+    pub fn to_terror(&self) -> tidb_terror::TerrorError {
+        let args = self.args.iter().map(|arg| (*arg).into()).collect::<Vec<_>>();
+        self.prototype.gen_with_stack_by_args(&args)
+    }
+}
+
+impl PartitionDefinitionClause {
+    /// Go `PartitionDefinitionClause.Validate`: the clause fits `kind`
+    /// partitioning over a list of `columns` columns (zero for an
+    /// expression).
+    ///
+    /// # Errors
+    ///
+    /// 1479, 1480, 1653, 1657, 1658, 4113 or 4128, as Go.
+    pub fn validate(&self, kind: PartitionType, columns: usize) -> Result<(), PartitionClauseError> {
+        use crate::ast_errors as errors;
+        const COLUMN_LIST: PartitionClauseError =
+            PartitionClauseError::new(&errors::ERR_PARTITION_COLUMN_LIST, &[]);
+        let refuse = |prototype, args| Err(PartitionClauseError::new(prototype, args));
+        match self {
+            Self::None => match kind {
+                PartitionType::RANGE => {
+                    refuse(&errors::ERR_PARTITION_REQUIRES_VALUES, &["RANGE", "LESS THAN"])
+                }
+                PartitionType::LIST => refuse(&errors::ERR_PARTITION_REQUIRES_VALUES, &["LIST", "IN"]),
+                PartitionType::SYSTEM_TIME => {
+                    refuse(&errors::ERR_SYSTEM_VERSIONING_WRONG_PARTITIONS, &[])
+                }
+                _ => Ok(()),
+            },
+            Self::LessThan(_) if kind != PartitionType::RANGE => {
+                refuse(&errors::ERR_PARTITION_WRONG_VALUES, &["RANGE", "LESS THAN"])
+            }
+            Self::LessThan(values) if columns == 0 && values.len() != 1 => {
+                refuse(&errors::ERR_TOO_MANY_VALUES, &["RANGE"])
+            }
+            Self::LessThan(values) if columns > 0 && values.len() != columns => Err(COLUMN_LIST),
+            Self::LessThan(_) => Ok(()),
+            Self::In(_) | Self::Default if kind != PartitionType::LIST => {
+                refuse(&errors::ERR_PARTITION_WRONG_VALUES, &["LIST", "IN"])
+            }
+            Self::Default => Ok(()),
+            // `DEFAULT` stands for a value of any width.
+            Self::In(values) => {
+                let mut widths = values.iter().filter_map(|value| match value {
+                    PartitionValue::Default => None,
+                    PartitionValue::Tuple(tuple) => Some(tuple.len()),
+                    PartitionValue::Expr(_) | PartitionValue::MaxValue => Some(1),
+                });
+                match widths.next() {
+                    None => Ok(()),
+                    Some(width) if widths.any(|other| other != width) => Err(COLUMN_LIST),
+                    Some(width) if columns == 0 && width != 1 => {
+                        refuse(&errors::ERR_ROW_SINGLE_PARTITION_FIELD, &[])
+                    }
+                    Some(width) if columns > 0 && width != columns => Err(COLUMN_LIST),
+                    Some(_) => Ok(()),
+                }
+            }
+            Self::History { .. } if kind != PartitionType::SYSTEM_TIME => {
+                refuse(&errors::ERR_WRONG_PARTITION_TYPE_EXPECTED_SYSTEM_TIME, &[])
+            }
+            Self::History { .. } => Ok(()),
+        }
+    }
+}
+
+impl TablePartitioning {
+    /// Go `PartitionOptions.Validate`, which also fills in the omitted
+    /// partition and subpartition counts.
+    ///
+    /// # Errors
+    ///
+    /// 1484, 1485, 1492, 1500, 4128, or a definition's own refusal.
+    pub fn validate(&mut self) -> Result<(), PartitionClauseError> {
+        use crate::ast_errors as errors;
+        let refuse = |prototype, args| Err(PartitionClauseError::new(prototype, args));
+        let method = &mut self.method;
+        if let Some(first) = self.definitions.first() {
+            let count = self.definitions.len() as u64;
+            if method.count != 0 && method.count != count {
+                return refuse(&errors::ERR_PARTITION_WRONG_NO_PART, &[]);
+            }
+            method.count = count;
+            let sub_count = first.sub_partitions.len();
+            if self.definitions.iter().any(|other| other.sub_partitions.len() != sub_count) {
+                return refuse(&errors::ERR_PARTITION_WRONG_NO_SUBPART, &[]);
+            }
+            match &mut self.subpartition {
+                _ if sub_count == 0 => {}
+                None => return refuse(&errors::ERR_SUBPARTITION, &[]),
+                Some(sub) if sub.count != 0 && sub.count != sub_count as u64 => {
+                    return refuse(&errors::ERR_PARTITION_WRONG_NO_SUBPART, &[]);
+                }
+                Some(sub) => sub.count = sub_count as u64,
+            }
+        }
+        let undefined = method.interval.is_none() && self.definitions.is_empty();
+        match method.kind {
+            PartitionType::HASH | PartitionType::KEY => method.count = method.count.max(1),
+            PartitionType::RANGE if undefined => {
+                return refuse(&errors::ERR_PARTITIONS_MUST_BE_DEFINED, &["RANGE"]);
+            }
+            PartitionType::LIST if undefined => {
+                return refuse(&errors::ERR_PARTITIONS_MUST_BE_DEFINED, &["LIST"]);
+            }
+            PartitionType::SYSTEM_TIME if self.definitions.len() < 2 => {
+                return refuse(&errors::ERR_SYSTEM_VERSIONING_WRONG_PARTITIONS, &[]);
+            }
+            _ => {}
+        }
+        self.definitions
+            .iter()
+            .try_for_each(|definition| definition.clause.validate(method.kind, method.columns.len()))
     }
 }
 

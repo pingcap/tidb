@@ -60,7 +60,7 @@ pub struct StatementObservation {
     pub kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle,
     /// Go `StmtCtx.ExecDetails`: what the statement's coprocessor responses
     /// reported, read back when the summary is recorded.
-    pub cop_stats: Arc<crate::statement_cop_stats::StatementCopStats>,
+    pub cop_stats: Arc<tidb_execdetails::exec_details::SyncExecDetails>,
     /// Go `ctx.Value(util.RUDetailsCtxKey)`: the statement's resource units,
     /// created with its ctx (`execdetails.ContextWithInitializedExecDetails`)
     /// and charged by every TiKV/TiFlash RPC it issues.
@@ -715,11 +715,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             // response's process time (`selectResult.updateCopRuntimeStats`)
             // and every point reader's (`PointGetExecutor.Close`).
             cpu_usages: tidb_variable::slow_log::CpuUsages {
-                tikv_cpu_time: exec_detail.cop_exec_details.time_detail.process_time
-                    + Duration::from_nanos(
-                        u64::try_from(self.sql_tikv_cpu_time())
-                            .unwrap_or(0),
-                    ),
+                tikv_cpu_time: Duration::from_nanos(u64::try_from(self.sql_tikv_cpu_time()).unwrap_or(0)),
                 tidb_cpu_time: Duration::from_nanos(u64::try_from(self.sql_tidb_cpu_time()).unwrap_or(0)),
             },
             storage_kv,
@@ -784,6 +780,14 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         // Go `SlowLogFormat` clears `CurrentDBChanged` once it printed `use`.
         self.session_vars_mut().current_db_changed = false;
         tidb_logutil::slow_query_logger().warn(&entry, &[]);
+        // Go `CheckFlightRecorderDumpTrigger(a.GoCtx, ..., slowQueryDumpTriggerCheck)`.
+        tidb_traceevent::check_client_dump_trigger(
+            &tikv_client::trace::current_trace_context(),
+            "dump_trigger.suspicious_event",
+            |config| {
+                config.and_then(|config| config.event.as_ref()).is_some_and(|event| event.kind == "slow_query")
+            },
+        );
 
         if !match_rules {
             return;
@@ -824,6 +828,9 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
                     .join(",")
             )
         };
+        let remote_read = tidb_execdetails::exec_details::get_ia_remote_read_segment_stats(
+            items.exec_detail.cop_exec_details.scan_detail.as_ref(),
+        );
         let keyspace = self.observed_keyspace_name();
         tidb_domain::topn_slow_query::log_slow_query(&keyspace, tidb_domain::topn_slow_query::SlowQueryInfo {
             sql: items.sql,
@@ -840,6 +847,9 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             index_names: items.index_names,
             digest: items.digest,
             internal: self.session_vars().restricted_sql,
+            ia_remote_read_segment_count: remote_read.count,
+            ia_remote_read_segment_size: remote_read.bytes,
+            ia_remote_read_segment_wait_time: remote_read.wait_time,
         });
     }
 
@@ -1033,6 +1043,20 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             let plan = self.process_plan_info_cell().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             plan.plan_facts.clone()
         };
+        // Go's `planDigest` of a plan that is no `Point_Get`.
+        if let Some(facts) = plan_facts.as_ref().filter(|_| tidb_traceevent::flight_recorder_started()) {
+            if !facts.plan_digest.is_empty() {
+                tidb_traceevent::check_client_dump_trigger(
+                    &tikv_client::trace::current_trace_context(),
+                    "dump_trigger.user_command.plan_digest",
+                    |config| {
+                        config
+                            .and_then(|config| config.user_command.as_ref())
+                            .is_some_and(|command| command.plan_digest == *facts.plan_digest)
+                    },
+                );
+            }
+        }
         let tikv_exec_details = tidb_variable::slow_log::load_tikv_exec_details(&observation.exec_details);
         let ru_details =
             &ru_details_for_statement_log(&observation.ru_details, &observation.label, statement_ru_total, self.observed_ru_version());
@@ -1065,8 +1089,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             tikv_exec_details: Some(&tikv_exec_details),
             write_sql_resp_duration: phases.write_sql_resp,
             ru_detail: Some(&**ru_details),
-            // Go `SQLCPUUsages.GetCPUUsages()`: the point readers' TiKV time;
-            // the coprocessor responses' joins it with the details below.
+            // Go `SQLCPUUsages.GetCPUUsages()`.
             cpu_usages: tidb_ppcpuusage::CpuUsages {
                 tikv_cpu_time: self.sql_tikv_cpu_time(),
                 tidb_cpu_time: self.sql_tidb_cpu_time(),
@@ -1218,23 +1241,15 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
     }
 }
 
-/// `fast` with the statement's execution details, whose coprocessor time
-/// joins the TiKV CPU time.
+/// `fast` with the statement's execution details.
 fn with_details<'a>(
     fast: &StmtExecFastUpdate<'a>,
     exec_detail: &'a ExecDetails,
     cop_tasks: Option<&'a CopTasksSummary>,
 ) -> StmtExecFastUpdate<'a> {
-    let cop_process_time = exec_detail.cop_exec_details.time_detail.process_time;
     StmtExecFastUpdate {
         exec_detail,
         cop_tasks,
-        cpu_usages: tidb_ppcpuusage::CpuUsages {
-            tikv_cpu_time: i64::try_from(cop_process_time.as_nanos())
-                .unwrap_or(i64::MAX)
-                .wrapping_add(fast.cpu_usages.tikv_cpu_time),
-            ..fast.cpu_usages
-        },
         ..*fast
     }
 }

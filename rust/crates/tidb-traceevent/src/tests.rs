@@ -910,7 +910,7 @@ fn register_installs_live_client_hooks() {
     assert!(tikv_client::trace::is_category_enabled(
         tikv_client::trace::Category::KvRequest
     ));
-    let context = tikv_client::trace::TraceContext::new().with_trace_id([1_u8, 2, 3]);
+    let context = tikv_client::trace::TraceContext::new().with_trace_id(vec![1_u8, 2, 3]);
     // The client's `TraceField` carries its value as a type-erased `Arc<dyn
     // Any>` now, recoverable only by downcasting against a type the handler
     // already knows (see `adapter::field_value`'s doc). `region_count` below

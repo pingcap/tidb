@@ -272,7 +272,7 @@ pub enum ResolvedTimeZone {
     /// Go's mutable process-local location.
     Local,
     /// A named IANA time zone loaded from the time-zone database.
-    Named(chrono_tz::Tz),
+    Named(tidb_go_zoneinfo::Location),
     /// A fixed offset retaining the source-provided zone name.
     Fixed {
         /// Caller-provided fixed-zone name.
@@ -666,7 +666,7 @@ impl TimeZoneLocation {
                     canonical
                 };
                 canonical
-                    .parse::<chrono_tz::Tz>()
+                    .parse::<tidb_go_zoneinfo::Location>()
                     .map(ResolvedTimeZone::Named)
                     .map_err(|_| format!("unknown time zone {canonical}"))
             }

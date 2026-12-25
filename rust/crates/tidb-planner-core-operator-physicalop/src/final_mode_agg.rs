@@ -114,14 +114,15 @@ pub struct MultiDistinctThreeStageAggSplit {
 ///
 /// The three-stage rewrite is deliberately narrow: one distinct COUNT, no
 /// grouping set, no aggregate-local ordering, complete input descriptors, and
-/// column arguments only. Unsupported shapes stay on Go's ordinary scalar
+/// column arguments of the distinct COUNT only. Unsupported shapes stay on Go's ordinary scalar
 /// two-stage path.
 #[must_use]
 pub fn can_use_3_stage_4_single_distinct_agg(
     agg_funcs: &[AggFuncDesc],
     group_by_items: &[Expression],
+    enable_3_stage_distinct_agg: bool,
 ) -> bool {
-    if !group_by_items.is_empty() {
+    if !enable_3_stage_distinct_agg || !group_by_items.is_empty() {
         return false;
     }
     let mut distinct_count = 0;
@@ -143,18 +144,6 @@ pub fn can_use_3_stage_4_single_distinct_agg(
             return false;
         }
         if !function.order_by_items.is_empty() || function.mode != AggFunctionMode::Complete {
-            return false;
-        }
-        // Go's middle-stage construction reads the one ordinary argument as
-        // a column. Refuse a non-column here instead of producing an invalid
-        // remap for a descriptor that the source implementation cannot use.
-        if !function.has_distinct
-            && function
-                .base
-                .args
-                .first()
-                .is_some_and(|argument| !matches!(argument, Expression::Column(_)))
-        {
             return false;
         }
     }
@@ -1594,7 +1583,7 @@ fn new_partial_aggregate_with_mode(
 }
 
 /// Go `containsMaxMinCountAgg` (`base_physical_agg.go:525`).
-fn contains_max_min_count_agg(agg_funcs: &[AggFuncDesc]) -> bool {
+pub(crate) fn contains_max_min_count_agg(agg_funcs: &[AggFuncDesc]) -> bool {
     agg_funcs
         .iter()
         .any(|agg_func| tidb_expression_aggregation::is_max_min_count(agg_func.name()))
@@ -1797,6 +1786,26 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// Go `CanUse3Stage4SingleDistinctAgg`: the session switch decides, and an
+    /// ordinary aggregate may take any argument.
+    #[test]
+    fn three_stages_follow_the_switch_and_take_any_ordinary_argument() {
+        let a = bigint_col(1);
+        let distinct = agg(names::COUNT, &a, true);
+        let computed = tidb_expr::new_function_base(
+            &tidb_exprctx::NoColumns,
+            "plus", FieldType::new(FieldTypeCode::LongLong),
+            vec![Expression::Column(a.clone()), Expression::Column(a.clone())],
+        ).unwrap();
+        let sum = AggFuncDesc::new(&ctx(), names::SUM, vec![computed.clone()], false).unwrap();
+        let funcs = [distinct.clone(), sum];
+        assert!(can_use_3_stage_4_single_distinct_agg(&funcs, &[], true));
+        assert!(!can_use_3_stage_4_single_distinct_agg(&funcs, &[], false));
+        // The distinct aggregate still needs a column.
+        let distinct = AggFuncDesc::new(&ctx(), names::COUNT, vec![computed], true).unwrap();
+        assert!(!can_use_3_stage_4_single_distinct_agg(&[distinct], &[], true));
     }
 
     /// `select count(b) from t group by a`, cop split: the partial half

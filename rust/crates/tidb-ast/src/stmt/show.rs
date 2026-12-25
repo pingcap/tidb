@@ -17,7 +17,7 @@
 //! (`ShowExec`) consume it.
 
 use crate::util::{back_quote, push_name_path};
-use crate::{Expr, Limit, UserSpec};
+use crate::{Expr, Limit, RestoreContext, UserSpec};
 
 
 /// Go `ast.ShowStmtType`, in Go's order. Each variant is Go's `ShowXxx`
@@ -129,7 +129,7 @@ pub struct ShowStmt {
     /// Go `User`, for SHOW GRANTS / SHOW CREATE USER.
     pub user: Option<UserSpec>,
     /// Go `Roles`, for SHOW GRANTS ... USING.
-    pub roles: Vec<UserSpec>,
+    pub roles: Vec<crate::RoleIdentity>,
     /// Go `IfNotExists`, for SHOW CREATE DATABASE IF NOT EXISTS.
     pub if_not_exists: bool,
     /// Go `Extended`, for SHOW EXTENDED COLUMNS.
@@ -391,7 +391,7 @@ impl ShowStmt {
                     out.push_str(&query_id.to_string());
                 }
                 if let Some(limit) = &self.show_profile_limit {
-                    limit.restore_into(out);
+                    limit.restore_into_with_context(out, &RestoreContext::default());
                 }
             }
             T::Privileges => out.push_str("PRIVILEGES"),
@@ -429,7 +429,7 @@ impl ShowStmt {
                 } else {
                     // Go `ctx.WriteString`: a quoted, escaped literal.
                     out.push_str("IMPORT GROUP '");
-                    out.push_str(&crate::util::escape_string_literal(&self.show_group_key));
+                    out.push_str(&crate::util::double_quotes(&self.show_group_key));
                     out.push('\'');
                 }
             }

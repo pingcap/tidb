@@ -452,8 +452,7 @@ fn alter_table_names_fold_like_go() {
 /// `ParsePlanHints` switch on its `.L`; an argument of the wrong kind is
 /// dropped silently (`skipToCloseParen`). Captured from a Go TiDB:
 /// `TIFLA\u{17F}H[t2]` and `T\u{131}KV[t2]` name no store (no warning, no
-/// effect), `FAL\u{17F}E` is FALSE, and `1 \u{1D0D}b` (no uppercase mapping)
-/// drops MEMORY_QUOTA without a warning.
+/// effect) and `FAL\u{17F}E` is FALSE.
 #[test]
 fn hint_keyword_arguments_fold_with_go_to_upper() {
     let mut session = folding_session();
@@ -478,7 +477,7 @@ fn hint_keyword_arguments_fold_with_go_to_upper() {
         "{warnings:?}"
     );
     session
-        .run("SELECT /*+ use_toja(FAL\u{17F}E) memory_quota(1 \u{1D0D}b) */ 1")
+        .run("SELECT /*+ use_toja(FAL\u{17F}E) */ 1")
         .unwrap();
     assert_eq!(warnings_of(&session), vec![]);
 }
@@ -525,63 +524,55 @@ fn point_get_fast_path_ignores_schema_qualifiers() {
     );
 }
 
-/// Go `parseBooleanHint` reads WRITE_SLOW_LOG's optional `@qb` before the
-/// value, `TableOptimizerHint.Restore` writes no value for it, and a hint list
-/// that yields no hint and no error is `parseError` at EOF (1064 with the
-/// column past `*/`). Captured from a Go TiDB.
+/// Go's hint grammar gives WRITE_SLOW_LOG no argument, and a hint it refuses
+/// is a warning at the refused token (or past `*/`, with none left). Captured
+/// from a Go TiDB.
 #[test]
-fn write_slow_log_reads_a_query_block_like_go() {
+fn a_refused_hint_warns_at_its_token_like_go() {
     let mut session = Session::new();
-    session
-        .run("SELECT /*+ WRITE_SLOW_LOG(@sel_1 TRUE) */ 1")
-        .unwrap();
+    session.run("SELECT /*+ WRITE_SLOW_LOG */ 1").unwrap();
     assert_eq!(warnings_of(&session), vec![]);
-    session
-        .run("SELECT /*+ WRITE_SLOW_LOG(@nosuch TRUE) */ 1")
-        .unwrap();
-    assert_eq!(
-        warnings_of(&session),
-        vec![(
-            1815,
-            "Hint write_slow_log(@`nosuch` ) is ignored due to unknown query block name".to_owned()
-        )]
-    );
-    for (sql, column) in [
-        ("SELECT /*+ WRITE_SLOW_LOG(@nosuch) */ 1", 37),
-        ("SELECT /*+ */ 1", 13),
-        ("SELECT /*+ use_toja(maybe) */ 1", 29),
-        ("SELECT /*+ memory_quota(1 kb) */ 1", 32),
-        ("SELECT /*+ query_type(x) */ 1", 27),
+    for (sql, column, near) in [
+        ("SELECT /*+ WRITE_SLOW_LOG(@sel_1 TRUE) */ 1", 26, "(@sel_1 TRUE) */"),
+        ("SELECT /*+ */ 1", 13, ""),
+        ("SELECT /*+ use_toja(maybe) */ 1", 25, "maybe) */"),
+        ("SELECT /*+ memory_quota(1 kb) */ 1", 28, "kb) */"),
+        ("SELECT /*+ memory_quota(1 \u{1D0D}b) */ 1", 30, "\u{1D0D}b) */"),
+        ("SELECT /*+ query_type(x) */ 1", 23, "x) */"),
     ] {
         session.run(sql).unwrap();
         assert_eq!(
             warnings_of(&session),
             vec![(
                 1064,
-                format!("Optimizer hint syntax error at line 1 column {column} near \"\" ")
+                format!("Optimizer hint syntax error at line 1 column {column} near \"{near}\" ")
             )],
             "{sql}"
         );
     }
 }
 
-/// Go restores WRITE_SLOW_LOG with no value (`WRITE_SLOW_LOG(@`sel_1` )`), and
-/// `prepareHints` re-parses that `BindSQL` as no hint, so CREATE BINDING
-/// escalates the hint parser's EOF error. Captured from a Go TiDB: 1064 at
-/// column 38 of the restored text.
+/// `prepareHints` re-parses the text a binding would store, and Go's restore
+/// writes WRITE_SLOW_LOG as `WRITE_SLOW_LOG()`, which the hint grammar
+/// refuses: CREATE BINDING fails with that error. Captured from a Go TiDB.
 #[test]
 fn a_binding_whose_write_slow_log_hint_vanishes_is_refused() {
     let mut session = Session::new();
     session.run("CREATE TABLE t (x INT)").unwrap();
-    assert_eq!(
-        error_of(
-            &mut session,
-            "CREATE GLOBAL BINDING FOR SELECT * FROM t WHERE x = 1 USING SELECT /*+ \
-             WRITE_SLOW_LOG(@sel_1 TRUE) */ * FROM t WHERE x = 1"
-        ),
-        (
-            1064,
-            "Optimizer hint syntax error at line 1 column 38 near \"\" ".to_owned()
-        )
-    );
+    for (hint, near) in [("write_slow_log", "()*/"), ("write_slow_log(true)", "(true) */")] {
+        assert_eq!(
+            error_of(
+                &mut session,
+                &format!(
+                    "CREATE GLOBAL BINDING FOR SELECT * FROM t WHERE x = 1 USING SELECT /*+ {hint} */ \
+                     * FROM t WHERE x = 1"
+                )
+            ),
+            (
+                1064,
+                format!("Optimizer hint syntax error at line 1 column 26 near \"{near}\" ")
+            ),
+            "{hint}"
+        );
+    }
 }

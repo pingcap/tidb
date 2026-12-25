@@ -20,7 +20,6 @@
 
 pub use tidb_planner::plan_cache::{PlanCacheExecution, PlanCacheStmt, build_prepared_dml_plan};
 pub(crate) use tidb_planner::dml_optimize::*;
-use crate::RowDecodeContextExt;
 use super::*;
 use tidb_table::tables::AutoRandomError;
 use tidb_table::tables::AutoRandom;
@@ -588,6 +587,11 @@ fn resolve_insert_target(
     current_db: &str,
     ctx: &crate::StmtContext,
 ) -> Result<InsertTargetLayout, DriverError> {
+    // Go `getAffectCols` (`buildInsert`): the columns the statement writes,
+    // `_tidb_rowid` among them for a heap table that names it. A view
+    // or a sequence is refused there.
+    let planned = super::planner_bridge::insert_target(insert, catalog, current_db, ctx)
+        .map_err(super::planner_error_to_driver)?;
     let (database, table_name) = split_table_path(&insert.table, current_db)?;
     let (database, table_name) = (database.to_owned(), table_name.to_owned());
     let table = catalog.get_in(&database, &table_name).ok_or_else(|| {
@@ -596,16 +600,6 @@ fn resolve_insert_target(
                 .gen_with_stack_by_args(&[(&database).into(), (&table_name).into()]),
         )
     })?;
-    if table.is_view() {
-        return Err(DriverError::from(tidb_terror::MysqlError::unknown(
-            format!("insert into view {} is not supported now", table_name),
-        )));
-    }
-    if table.is_sequence() {
-        return Err(DriverError::from(tidb_terror::MysqlError::unknown(
-            format!("insert into sequence {} is not supported now", table_name),
-        )));
-    }
     let TableEntry::Kv(kv) = table else {
         return Err(DriverError::Mysql(MysqlError::from_terror(
             &tidb_table::table_errors::ERR_UNSUPPORTED_OP.gen_with_stack_by_args(&[]),
@@ -613,10 +607,6 @@ fn resolve_insert_target(
     };
     #[cfg(any(test, feature = "test-util"))]
     INSERT_TARGET_LAYOUT_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    // Go `getAffectCols` (`buildInsert`): the columns the statement writes,
-    // `_tidb_rowid` among them for a heap table that names it.
-    let planned = super::planner_bridge::insert_target(insert, catalog, current_db, ctx)
-        .map_err(super::planner_error_to_driver)?;
     let tidb_planner::plan_builder::insert_values::InsertTarget {
         columns: column_list,
         generated: generated_targets,
@@ -737,7 +727,7 @@ pub(crate) struct PlannedInsert {
     /// Go `actualColLen`.
     actual_col_len: Option<usize>,
     /// Go `SessionVars.MapScalarSubQ`, in this build's registration order.
-    pub(crate) scalar_subqueries: Vec<std::sync::Arc<super::planner_bridge::ScalarSubqueryEvalCtx>>,
+    pub(crate) scalar_subqueries: Vec<std::sync::Arc<super::planner_bridge::ScalarSubqueryPlan>>,
     /// Go `PlanBuilder.GetVisitInfo`, in the order this builder collected it.
     pub(crate) visits: Vec<tidb_planner::plan_builder::visit_info::VisitInfo>,
     /// Go `PlanBuilder.GetTableModeCheckTables` (Go master 53dfbb9d6d): the
@@ -752,7 +742,7 @@ impl PlannedInsert {
         expressions: std::sync::Arc<tidb_planner_core_operator_physicalop::InsertExpressions>,
         physical: &tidb_planner_core_operator_physicalop::PhysicalPlan,
         visits: Vec<tidb_planner::plan_builder::visit_info::VisitInfo>,
-        scalar_subqueries: Vec<std::sync::Arc<super::planner_bridge::ScalarSubqueryEvalCtx>>,
+        scalar_subqueries: Vec<std::sync::Arc<super::planner_bridge::ScalarSubqueryPlan>>,
         table_mode_check_tables: Vec<(String, tidb_model::TableMode)>,
     ) -> Self {
         let actual_col_len = match physical {
@@ -969,11 +959,11 @@ fn run_insert_rows(
     };
 
     let auto_increment_offset = kv.auto_increment_offset();
-    let auto_random_offset = kv.auto_random().map(|spec| spec.offset);
     // Until generation makes it a stored row, a row holds the visible
     // columns, where an auto-id column sits at its visible position.
     let visible_position =
         |stored: usize| visible_offsets.iter().position(|offset| *offset == stored);
+    let auto_random_position = kv.auto_random().and_then(|spec| visible_position(spec.offset));
     let mut first_allocated: Option<u64> = None;
 
     // A source query supplies already-evaluated values; a VALUES list
@@ -1023,22 +1013,15 @@ fn run_insert_rows(
     // visible at plan time even when no candidate row conflicts.
     let on_duplicate_assignments = planned_on_duplicate
         .iter()
-        .map(|assignment| {
-            if extra_handle_offset == Some(assignment.offset) {
-                return Err(DriverError::unsupported(
-                    "UPDATE of _tidb_rowid moves the row, which is not supported yet",
-                ));
-            }
-            Ok(PreparedOnDuplicateAssignment {
-                offset: assignment.offset,
-                value: assignment.expr.clone(),
-                lazy_error: assignment
-                    .lazy_error
-                    .clone()
-                    .map(super::planner_error_to_driver),
-            })
+        .map(|assignment| PreparedOnDuplicateAssignment {
+            offset: assignment.offset,
+            value: assignment.expr.clone(),
+            lazy_error: assignment
+                .lazy_error
+                .clone()
+                .map(super::planner_error_to_driver),
         })
-        .collect::<Result<Vec<_>, DriverError>>()?;
+        .collect::<Vec<_>>();
     let table_types = column_list.iter().map(|(_, field_type)| field_type.clone());
     let prepared_on_duplicate = PreparedOnDuplicate {
         // The duplicate row is a stored row, where each visible column sits
@@ -1124,15 +1107,7 @@ fn run_insert_rows(
     let insert_stats = dml.and_then(|dml| dml.insert_stats());
     let _collect_snapshot_stats =
         insert_stats.map(|stats| CollectInsertSnapshotStats::install(ctx, &stats.lock().unwrap()));
-    // Go `InsertExec.Next`'s `context.WithValue(ctx,
-    // autoid.AllocatorRuntimeStatsCtxKey, e.stats.AllocatorRuntimeStats)`.
-    let auto_id_call = {
-        let call = tidb_autoid::AutoIdCall::statement(&ctx.statement_memory());
-        match insert_stats {
-            Some(stats) => call.with_allocator_stats(Arc::clone(&stats.lock().unwrap().allocator)),
-            None => call,
-        }
-    };
+    let auto_id_call = tidb_tblctx::MutateContext::auto_id_call(ctx);
     // Go `InsertExec.exec`'s `CheckInsertTime`: the time each batch took
     // (REPLACE times only its prefetch).
     let mut batch_started: Option<std::time::Instant> = None;
@@ -1226,11 +1201,8 @@ fn run_insert_rows(
         // distinguishes the two zero values that the later allocator
         // otherwise cannot tell apart.
         let mut auto_rows: Vec<(usize, bool)> = Vec::new();
-        let mut auto_random_rows: Vec<(usize, bool)> = Vec::new();
-        // Per column of the row being built: whether it has a value, and
-        // whether that value is already cast.
+        // Per column of the row being built: whether it has a value.
         let mut assigned = vec![false; column_list.len()];
-        let mut cast_done = vec![false; column_list.len()];
         let mut new_rows: Vec<Vec<Datum>> = Vec::with_capacity(row_count);
         // Go `buildValuesListOfInsert` checks arity in two steps: the FIRST row
         // against the target columns, and every later row against the one before
@@ -1271,7 +1243,6 @@ fn run_insert_rows(
             // Go `evalRow` and `getRow` cast each value as it is produced, in the
             // statement's column order; the cast value is what a later
             // expression of the row reads.
-            cast_done.fill(false);
             for (position, &offset) in target_offsets.iter().enumerate().take(width) {
                 let value = match source_rows.as_ref() {
                     Some(_) if load_row.is_some() => load_row.as_ref().unwrap()[position].clone(),
@@ -1311,16 +1282,16 @@ fn run_insert_rows(
                     // the duplicate-key error group
                     // (`HandleErrorWithAlias(kv.ErrKeyExists, ...)`), a warning
                     // under IGNORE and in a LOAD DATA that is not restrictive;
-                    // the value stays the failed conversion's zero datum.
+                    // the row keeps the value the failed conversion returned.
                     Err(error) if lenient => {
-                        let rendered = error.to_mysql_error();
+                        let (rendered, value) = error.into_error_and_value();
                         ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
                 tidb_context::WarningLevel::Warning,
                 rendered.code,
                 rendered.message.clone(),
                 rendered.identity,
             ));
-                        Datum::Null
+                        value
                     }
                     Err(error) => return Err(error.into()),
                 };
@@ -1329,7 +1300,6 @@ fn run_insert_rows(
                 }
                 row[offset] = value;
                 assigned[offset] = true;
-                cast_done[offset] = true;
             }
             // Go fills the auto-increment column before the default and NOT NULL
             // rules run, so an omitted auto column never looks like a missing
@@ -1340,20 +1310,10 @@ fn run_insert_rows(
                 // NOT NULL check, so a NULL here is never a bad-null error.
                 let supplied = assigned[offset] && row[offset] != Datum::Null;
                 if !supplied {
-                    row[offset] = Datum::Int(0);
+                    row[offset] = crate::bad_null::get_zero_value(&column_meta[offset].field_type);
                 }
                 assigned[offset] = true;
                 auto_rows.push((new_rows.len(), supplied));
-            }
-            // AUTO_RANDOM uses the same NULL/omitted/zero value boundary as Go's
-            // `adjustAutoRandomDatum`, but draws from its own allocator below.
-            if let Some(offset) = auto_random_offset.and_then(visible_position) {
-                let supplied = assigned[offset] && row[offset] != Datum::Null;
-                if !supplied {
-                    row[offset] = Datum::Int(0);
-                }
-                assigned[offset] = true;
-                auto_random_rows.push((new_rows.len(), supplied));
             }
             // A generated column has a value source of its own, so it is neither
             // defaulted nor NULL-checked here: it counts as supplied, and the
@@ -1373,7 +1333,14 @@ fn run_insert_rows(
             // then 1364-for-b. The statement's own values were cast in
             // `evalRow` before this, which is why their truncation warnings
             // (1406) precede every constraint warning (oracle-captured order).
+            // A default has its column's type already and is stored as it is:
+            // a zero date an older sql_mode let in raises nothing here.
             for offset in 0..row.len() {
+                if auto_random_position == Some(offset) {
+                    adjust_auto_random_datum(kv, &mut row[offset], assigned[offset], ctx, &mut first_allocated)?;
+                    assigned[offset] = true;
+                    continue;
+                }
                 if offset < column_list.len() && !assigned[offset] {
                     let cacheable = cache_defaults
                         && !matches!(
@@ -1383,42 +1350,29 @@ fn run_insert_rows(
                         );
                     row[offset] = match &default_cache[offset] {
                         Some(value) if cacheable => value.clone(),
-                        _ => {
-                            let value =
-                                column_default(&column_meta, offset, ctx, eval_chunk.get_row(0))?;
-                            if cacheable {
-                                default_cache[offset] = Some(value.clone());
+                        _ => match column_default(&column_meta, offset, ctx, eval_chunk.get_row(0)) {
+                            Ok(value) => {
+                                if cacheable {
+                                    default_cache[offset] = Some(value.clone());
+                                }
+                                value
                             }
-                            value
-                        }
+                            // Go `fillColValue`: `handleErr` keeps the NULL
+                            // beside the ignored error.
+                            Err(error) if lenient => {
+                                let rendered = error.to_mysql_error();
+                                ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
+                                    tidb_context::WarningLevel::Warning,
+                                    rendered.code,
+                                    rendered.message.clone(),
+                                    rendered.identity,
+                                ));
+                                assigned[offset] = true;
+                                Datum::Null
+                            }
+                            Err(error) => return Err(error),
+                        },
                     };
-                    // Go `getColDefaultValueFromNil`'s zero value for a NOT NULL
-                    // column without a default is final: `fillColValue` stores
-                    // it uncast (only a stored default goes through `CastValue`,
-                    // inside `GetColDefaultValue`), so a zero DATETIME raises no
-                    // 1292 beside its 1364.
-                    if column_meta[offset].default_value.is_none() && column_meta[offset].not_null {
-                        cast_done[offset] = true;
-                    }
-                }
-                // Cast what the row filled in (a default or the auto-increment
-                // marker); the statement's own values were cast already. The
-                // row is one wider than the table when the statement wrote
-                // `_tidb_rowid`: Go gives that slot a synthetic column built
-                // from `NewExtraHandleColInfo()`, cast as its `TypeLonglong`.
-                if !cast_done[offset] {
-                    let (field_type, name) = (
-                        &column_meta[offset].field_type,
-                        column_meta[offset].name.original(),
-                    );
-                    row[offset] = cast_value_for_column(
-                        std::mem::replace(&mut row[offset], Datum::Null),
-                        field_type,
-                        name,
-                        first_value_row + new_rows.len(),
-                        ctx,
-                        lenient,
-                    )?;
                 }
                 // Go `Column.HandleBadNull`: an explicit NULL in a NOT NULL
                 // column is ErrColumnCantNull, a different error from omitting a
@@ -1458,7 +1412,8 @@ fn run_insert_rows(
                     &mut row,
                     ctx,
                     GeneratedWrite::Insert {
-                        row_index: first_value_row + new_rows.len(),
+                        // Go `getRow` fills every selected row as row 0.
+                        row_index: if source_rows.is_some() { 0 } else { first_value_row + new_rows.len() },
                         null_level: bad_null_level,
                     },
                     planned_generated,
@@ -1504,56 +1459,6 @@ fn run_insert_rows(
         mem_tracker.consume_checked(mem_usage_of_rows).map_err(DriverError::from)?;
         {
             let kv: &tidb_table::tables::TableCommon = kv;
-            if let Some(auto_offset) = auto_random_offset {
-                for (index, supplied) in &auto_random_rows {
-                    if *supplied
-                        && ctx.auto_increment_zero_is_explicit()
-                        && matches!(
-                            new_rows[*index][auto_offset],
-                            Datum::Int(0) | Datum::UInt(0)
-                        )
-                    {
-                        continue;
-                    }
-                    let outcome = kv
-                        .apply_auto_random(
-                            &mut new_rows[*index],
-                            ctx.auto_increment_step(),
-                            ctx.allow_auto_random_explicit_insert(),
-                            || ctx.reuse_auto_random_id(),
-                            ctx.next_row_id_shard(1),
-                        )
-                        .map_err(|error| match error {
-                            AutoRandomError::ExplicitInsertDisabled => DriverError::from(tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[("Explicit insertion on auto_random column is disabled. Try to set @@allow_auto_random_explicit_insert = true."
-                                    .to_owned()).into()])),
-                            AutoRandomError::AutoId(AutoIdError::Exhausted) => {
-                                DriverError::from(tidb_autoid::autoid_errors::ERR_AUTO_RAND_READ_FAILED.gen_with_stack_by_args(&[]))
-                            }
-                            AutoRandomError::AutoId(AutoIdError::OutOfRange {
-                                value,
-                                type_name,
-                            }) => DriverError::from(tidb_datatype::types_errors::ERR_OVERFLOW.gen_with_stack(format!("constant {} overflows {}", value, type_name))),
-                            AutoRandomError::AutoId(AutoIdError::Store(detail)) => {
-                                DriverError::from(tidb_terror::MysqlError::unknown(detail.0))
-                            }
-                            AutoRandomError::NotApplicable
-                            | AutoRandomError::RebaseOverflow { .. }
-                            | AutoRandomError::InvalidDefinition(_) => {
-                                unreachable!("row allocation does not rebase a table option")
-                            }
-                        })?;
-                    if let Some(placed) = outcome.placed() {
-                        ctx.record_auto_random_id(placed);
-                    }
-                    match outcome {
-                        AutoRandom::Given(given) => ctx.record_given_insert_id(given),
-                        AutoRandom::Allocated(id) if first_allocated.is_none() => {
-                            first_allocated = Some(id);
-                        }
-                        AutoRandom::Absent | AutoRandom::Reused(_) | AutoRandom::Allocated(_) => {}
-                    }
-                }
-            }
             if let Some(auto_offset) = auto_increment_offset {
                 // The allocator lives on the table, so the ids are handed out here
                 // rather than while the rows were being built.
@@ -1563,6 +1468,17 @@ fn run_insert_rows(
                 let batch_values = insert.source.is_none() && load_restrictive.is_none();
                 let zero_is_explicit = ctx.auto_increment_zero_is_explicit();
                 let mut run: std::collections::VecDeque<u64> = std::collections::VecDeque::new();
+                // Go `handleErr`: IGNORE makes the allocator's failure a
+                // warning, and the ids it did not hand out are 0.
+                let warn_exhausted = || {
+                    let error = kv.auto_id_exhausted_error();
+                    ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
+                        tidb_context::WarningLevel::Warning,
+                        error.code,
+                        error.message,
+                        error.identity,
+                    ));
+                };
                 for (position, (index, supplied)) in auto_rows.iter().enumerate() {
                     if *supplied
                         && ctx.auto_increment_zero_is_explicit()
@@ -1611,21 +1527,34 @@ fn run_insert_rows(
                                 Ok((first, increment)) => {
                                     run.extend((0..count as u64).map(|k| first.wrapping_add(k.wrapping_mul(increment))));
                                 }
+                                Err(AutoIdError::Exhausted) if insert.ignore => {
+                                    warn_exhausted();
+                                    run.extend(std::iter::repeat_n(0, count));
+                                }
                                 Err(error) => run_error = Some(error),
                             }
                         }
                         preallocated = run.pop_front();
                     }
-                    let applied = match run_error {
-                        Some(error) => Err(error),
-                        None => kv.apply_auto_increment_in(
+                    let mut apply = |preallocated| {
+                        kv.apply_auto_increment_in(
                             &mut new_rows[*index],
                             ctx.auto_increment_step(),
                             || ctx.reuse_auto_increment_id(),
                             preallocated,
                             &auto_id_call,
                             Some(ctx as &dyn tidb_tblctx::MutateContext),
-                        ),
+                        )
+                    };
+                    let applied = match run_error {
+                        Some(error) => Err(error),
+                        None => match apply(preallocated) {
+                            Err(AutoIdError::Exhausted) if insert.ignore => {
+                                warn_exhausted();
+                                apply(Some(0))
+                            }
+                            applied => applied,
+                        },
                     };
                     let outcome = match applied {
                         Ok(outcome) => outcome,
@@ -1710,7 +1639,7 @@ fn run_insert_rows(
                         // returns before `lastInsertID` is ever assigned, so the
                         // value a client read after the losing attempt is the one
                         // that survives.
-                        AutoIncrement::Allocated(id) if first_allocated.is_none() => {
+                        AutoIncrement::Allocated(id) if first_allocated.is_none() && id != 0 => {
                             first_allocated = Some(id as u64);
                         }
                         AutoIncrement::Absent
@@ -1944,7 +1873,7 @@ fn run_insert_rows(
                                 .conflicting_row(
                                     crate::statement_store_ref(ctx),
                                     conflict,
-                                    &tidb_table::tables::RowDecodeContext::legacy_default(&ctx.session_zone()),
+                                    &tidb_table::tables::RowDecodeContext::for_write(ctx),
                                 )
                                 .map_err(|e| kv_read_error("row read failed", e))?;
                             if update_record::equal_datums_as_binary(&existing, row)? {
@@ -2046,15 +1975,6 @@ fn run_insert_rows(
                     continue;
                 }
             }
-            // Go publishes the statement's first allocated id the moment a row is
-            // ACCEPTED for insertion (`addRecord` -> `SetLastInsertID`), which is
-            // why a hard duplicate publishes -- its deferred unique-key check
-            // fails the statement only afterwards -- while an IGNORE-skipped row
-            // and a row redirected into ON DUPLICATE KEY UPDATE never reach here
-            // and so publish nothing.
-            if let Some(allocated) = first_allocated {
-                ctx.publish_last_insert_id(allocated);
-            }
             // Go `InsertExec.exec`'s normal arm: every
             // `tidb_shard_allocate_step` rows, `addRecordWithAutoIDHint`
             // reserves the next rows' ids as one batch (`AddRecord`'s
@@ -2100,8 +2020,16 @@ fn run_insert_rows(
             };
             match insert_result {
                 Ok(_) => {
-                    // Go `addRecord`.
+                    // Go `addRecordWithAutoIDHint`: the statement's first
+                    // allocated id is published once `AddRecord` took a row.
+                    // A duplicate its deferred check finds later has
+                    // published; a row outside every partition, one that
+                    // breaks a CHECK, one IGNORE skipped and one sent to ON
+                    // DUPLICATE KEY UPDATE have not.
                     ctx.add_affected_rows(1);
+                    if let Some(allocated) = first_allocated {
+                        ctx.publish_last_insert_id(allocated);
+                    }
                     copied += 1;
                     // Go `addRecordWithAutoIDHint`'s `insertRowNeedToCheck`,
                     // unless `batchCheckAndInsert` checked the row.
@@ -2116,17 +2044,16 @@ fn run_insert_rows(
                     // REPLACE (`replace=true`) alike -- counts the row copied
                     // before `addRecord` and, in LOAD DATA, skips a violated
                     // CHECK without a warning.
-                    if load_restrictive.is_some()
-                        && (insert.ignore || insert.replace)
+                    if (insert.ignore || (load_restrictive.is_some() && insert.replace))
                         && rendered.equal(&tidb_table::table_errors::ERR_CHECK_CONSTRAINT_VIOLATED)
                     {
                         copied += 1;
-                        continue;
+                        if load_restrictive.is_some() {
+                            continue;
+                        }
                     }
-                    // Under IGNORE a skipped row counts in NEITHER the stored
-                    // rows nor the affected count -- Go's per-row skip writes
-                    // nothing and rewinds nothing; earlier conforming rows of
-                    // the same statement survive.
+                    // Go's per-row skip writes nothing and rewinds nothing;
+                    // earlier conforming rows of the same statement survive.
                     handle_partition_write_error(rendered, insert.ignore, ctx)?;
                 }
             }
@@ -2182,7 +2109,9 @@ fn run_insert_rows(
         let duplicates = if insert.replace {
             ctx.affected_rows().saturating_sub(records)
         } else if insert.ignore {
-            records.saturating_sub(copied)
+            // Go `batchUpdateDupRows` counts no added row as copied, only what
+            // `updateRecord` changed.
+            records.saturating_sub(if has_on_duplicate { ctx.updated_rows() } else { copied })
         } else if ctx.client_found_rows() {
             duplicates_touched
         } else {
@@ -2195,6 +2124,62 @@ fn run_insert_rows(
         ));
     }
     Ok((ctx.affected_rows(), first_allocated))
+}
+
+/// Go `adjustAutoRandomDatum`: one row's AUTO_RANDOM value. An omitted, NULL
+/// or zero value takes an id; a written id must be allowed.
+fn adjust_auto_random_datum(
+    kv: &tidb_table::tables::TableCommon,
+    value: &mut Datum,
+    has_value: bool,
+    ctx: &crate::StmtContext,
+    first_allocated: &mut Option<u64>,
+) -> Result<(), DriverError> {
+    // The value has its column's type: a zero is one the statement wrote.
+    if has_value && ctx.auto_increment_zero_is_explicit() && matches!(value, Datum::Int(0) | Datum::UInt(0)) {
+        return Ok(());
+    }
+    let outcome = kv
+        .apply_auto_random(
+            value,
+            ctx.auto_increment_step(),
+            ctx.allow_auto_random_explicit_insert(),
+            || ctx.reuse_auto_random_id(),
+            ctx.next_row_id_shard(1),
+        )
+        .map_err(|error| match error {
+            AutoRandomError::ExplicitInsertDisabled => DriverError::from(
+                tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[
+                    "Explicit insertion on auto_random column is disabled. Try to set @@allow_auto_random_explicit_insert = true.".into(),
+                ]),
+            ),
+            AutoRandomError::AutoId(AutoIdError::Exhausted) => {
+                DriverError::from(tidb_autoid::autoid_errors::ERR_AUTO_RAND_READ_FAILED.gen_with_stack_by_args(&[]))
+            }
+            AutoRandomError::AutoId(AutoIdError::OutOfRange { value, type_name }) => DriverError::from(
+                tidb_datatype::types_errors::ERR_OVERFLOW
+                    .gen_with_stack(format!("constant {value} overflows {type_name}")),
+            ),
+            AutoRandomError::AutoId(AutoIdError::Store(detail)) => {
+                DriverError::from(tidb_terror::MysqlError::unknown(detail.0))
+            }
+            AutoRandomError::NotApplicable
+            | AutoRandomError::RebaseOverflow { .. }
+            | AutoRandomError::InvalidDefinition(_) => {
+                unreachable!("row allocation does not rebase a table option")
+            }
+        })?;
+    if let Some(placed) = outcome.placed() {
+        ctx.record_auto_random_id(placed);
+    }
+    match outcome {
+        AutoRandom::Given(given) => ctx.record_given_insert_id(given),
+        AutoRandom::Allocated(id) => {
+            first_allocated.get_or_insert(id);
+        }
+        AutoRandom::Absent | AutoRandom::Reused(_) => {}
+    }
+    Ok(())
 }
 
 /// Go `InsertValues.memTracker`: the `InsertExec` / `ReplaceExec`'s own
@@ -2276,7 +2261,9 @@ impl InsertRuntimeStat {
 /// Go `InsertExec.exec` / `ReplaceExec.exec`'s
 /// `snapshot.SetOption(kv.CollectRuntimeStats, e.stats.SnapshotRuntimeStats)`
 /// and its deferred reset: while it lives, the statement's snapshot collects
-/// its RPCs into the insert's stats.
+/// its RPCs into the insert's stats, and the auto-ID allocations of its rows
+/// report there too (Go `InsertExec.Next`'s `context.WithValue(ctx,
+/// autoid.AllocatorRuntimeStatsCtxKey, e.stats.AllocatorRuntimeStats)`).
 struct CollectInsertSnapshotStats<'a> {
     ctx: &'a crate::StmtContext,
 }
@@ -2287,12 +2274,14 @@ impl<'a> CollectInsertSnapshotStats<'a> {
             runtime_stats: Some(tidb_kv::SnapshotRuntimeStatsHandle(Arc::clone(&stats.snapshot))),
             ..ctx.snapshot_read_options(0.0)
         });
+        ctx.set_allocator_runtime_stats(Some(Arc::clone(&stats.allocator)));
         Self { ctx }
     }
 }
 
 impl Drop for CollectInsertSnapshotStats<'_> {
     fn drop(&mut self) {
+        self.ctx.set_allocator_runtime_stats(None);
         crate::statement_store_ref(self.ctx).clear_snapshot_runtime_stats();
     }
 }
@@ -2678,7 +2667,7 @@ fn apply_on_duplicate(
         .conflicting_row(
             &*store,
             conflict,
-            &tidb_table::tables::RowDecodeContext::legacy_default(&ctx.session_zone()),
+            &tidb_table::tables::RowDecodeContext::for_write(ctx),
         )
         .map_err(|e| kv_read_error("row read failed", e))?;
     let field_types: Vec<FieldType> = column_list.iter().map(|(_, ft)| ft.clone()).collect();
@@ -2701,6 +2690,7 @@ fn apply_on_duplicate(
     ctx.set_current_insert_values(new_row.to_vec());
     let mut updated = existing.clone();
     let assigned = (|| {
+        let mut completed_warnings = ctx.warning_count();
         for assignment in &prepared.assignments {
             if let Some(error) = &assignment.lazy_error {
                 return Err(error.clone());
@@ -2719,13 +2709,23 @@ fn apply_on_duplicate(
                 .value
                 .eval(ctx, chunk.get_row(0))
                 .map_err(|e| DriverError::Exec(ExecError::Eval(e)))?;
-            updated[prepared.visible_offsets[assignment.offset]] = cast_value_for_assignment(
+            let value = cast_value_for_assignment(
                 value,
                 &field_types[assignment.offset],
                 &column_list[assignment.offset].0,
                 row_index,
                 ctx,
             )?;
+            crate::driver::write_cast::complete_new_warnings(
+                ctx,
+                completed_warnings,
+                &value,
+                &field_types[assignment.offset],
+                &column_list[assignment.offset].0,
+                row_index,
+            );
+            completed_warnings = ctx.warning_count();
+            updated[prepared.visible_offsets[assignment.offset]] = value;
         }
         Ok::<(), DriverError>(())
     })();
@@ -2996,6 +2996,24 @@ pub fn prefetch_point_plan_keys(
 ) -> Result<(PointPlanVal, Option<(Vec<Vec<u8>>, Vec<Vec<u8>>)>), DriverError> {
     // The prefetch's `TryFastPlan` reports its conversion warnings into the
     // context the statement's `ResetContextOfStmt` then replaces.
+    let point = try_point_plan(stmt, catalog, current_db, ctx);
+    let keys = match (&point.plan, point.kind) {
+        (Some(plan), PointPlanKind::Dml) => {
+            Some(super::physical_builder::point_plan_prefetch_keys(plan, catalog, ctx)?)
+        }
+        _ => None,
+    };
+    Ok((point, keys))
+}
+
+/// Go `TryFastPlan` over any statement, ahead of the statement's own
+/// planning: its warnings are dropped, and an error is no plan.
+pub fn try_point_plan(
+    stmt: &tidb_ast::Stmt,
+    catalog: &SessionExtendedInfoSchema,
+    current_db: &str,
+    ctx: &crate::StmtContext,
+) -> PointPlanVal {
     let warning_bookmark = ctx.warning_count();
     let plan_ids = tidb_planner_core_base::PlanIdAllocator::new();
     let (kind, fast) = match stmt {
@@ -3049,14 +3067,7 @@ pub fn prefetch_point_plan_keys(
     };
     ctx.truncate_warnings(warning_bookmark);
     // Go `TryFastPlan` answers no plan rather than an error.
-    let plan = fast.ok().flatten();
-    let keys = match (&plan, kind) {
-        (Some(plan), PointPlanKind::Dml) => {
-            Some(super::physical_builder::point_plan_prefetch_keys(plan, catalog, ctx)?)
-        }
-        _ => None,
-    };
-    Ok((PointPlanVal { kind, plan, plan_ids: plan_ids.current() }, keys))
+    PointPlanVal { kind, plan: fast.ok().flatten(), plan_ids: plan_ids.current() }
 }
 
 
@@ -3577,6 +3588,41 @@ pub fn run_delete_stmt(
     run_delete_stmt_with_physical(delete, catalog, current_db, ctx, None, None)
 }
 
+/// Go `buildDelete`'s refusals of a single-table DELETE's target. The outer
+/// error is a name without a database, which Go's preprocessor raises.
+fn check_delete_target(
+    delete: &tidb_ast::DeleteStmt,
+    table_ref: &tidb_ast::TableRef,
+    catalog: &SessionExtendedInfoSchema,
+    current_db: &str,
+    ctx: &crate::StmtContext,
+) -> Result<Result<(), tidb_planner_core_base::PlanError>, DriverError> {
+    use tidb_planner_core_base::PlanError;
+    // `isCTE(tblW)` comes first: a CTE shadows any table of its name.
+    if super::planner_bridge::is_cte(delete.with.as_ref(), table_ref) {
+        return Ok(Err(PlanError::from(
+            tidb_plannererrors::ERR_NON_UPDATABLE_TABLE
+                .gen_with_stack_by_args(&[(table_ref.name.join(".")).into(), "DELETE".into()]),
+        )));
+    }
+    let (database, name) = single_table_name(table_ref, current_db)?;
+    Ok(match catalog.get_in(&database, &name) {
+        Some(TableEntry::View(_)) => {
+            Err(PlanError::internal(format!("delete view {name} is not supported now")))
+        }
+        Some(TableEntry::Sequence(_)) => {
+            Err(PlanError::internal(format!("delete sequence {name} is not supported now")))
+        }
+        Some(TableEntry::Kv(kv)) => tidb_planner::util::check_mview_updatable(
+            &tidb_planner::util::MViewSessionVars::of(ctx),
+            &kv.read_meta(),
+            &name,
+            "DELETE",
+        ),
+        _ => Ok(()),
+    })
+}
+
 /// The ordinary DELETE executor, optionally consuming the cached
 /// `Delete.SelectPlan` selected by the shared physical planner.
 /// Go `Compiler.Compile` for a DELETE: `buildDelete`'s refusals,
@@ -3592,43 +3638,19 @@ pub fn compile_delete_plan(
     current_db: &str,
     ctx: &crate::StmtContext,
 ) -> Result<std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>, DriverError> {
-    // Go's `PlanBuilder.buildDelete` resolves the target and refuses a view or
-    // sequence before it builds the read child.  A sequence is not a row
-    // source, so letting the physical planner inspect it first would turn the
-    // intended plain 1105 refusal into a misleading 1146 unknown-table error.
-    // Keep this preflight limited to known read-only objects; ordinary table
-    // and missing-table ordering remains owned by the existing planner path.
-    if let tidb_ast::DeleteKind::Single(table_ref) = &delete.kind {
-        // `isCTE(tblW)` comes first: a CTE shadows any table of its name.
-        if super::planner_bridge::is_cte(delete.with.as_ref(), table_ref) {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_NON_UPDATABLE_TABLE.gen_with_stack_by_args(&[
-                    (table_ref.name.join(".")).into(),
-                    "DELETE".into(),
-                ]),
-            ));
-        }
-        let (database, name) = single_table_name(table_ref, current_db)?;
-        match catalog.get_in(&database, &name) {
-            Some(TableEntry::View(_)) => {
-                return Err(DriverError::from(tidb_terror::MysqlError::unknown(
-                    format!("delete view {} is not supported now", name),
-                )));
-            }
-            Some(TableEntry::Sequence(_)) => {
-                return Err(DriverError::from(tidb_terror::MysqlError::unknown(
-                    format!("delete sequence {} is not supported now", name),
-                )));
-            }
-            // Go master `buildDelete`: after the view and sequence refusals.
-            Some(TableEntry::Kv(kv)) => {
-                tidb_planner::util::check_mview_updatable(&tidb_planner::util::MViewSessionVars::of(ctx), &kv.read_meta(), &name, "DELETE")
-                    .map_err(super::planner_error_to_driver)?;
-            }
-            _ => {}
+    let source = delete_source_query(delete);
+    if let (tidb_ast::DeleteKind::Single(table_ref), Some(source)) = (&delete.kind, &source) {
+        if let Err(refusal) = check_delete_target(delete, table_ref, catalog, current_db, ctx)? {
+            return Err(super::planner_error_to_driver(super::planner_bridge::refusal_after_source(
+                &super::planner_bridge::driver_hooks(catalog),
+                source,
+                refusal,
+                catalog,
+                current_db,
+                ctx,
+            )));
         }
     }
-    let source = delete_source_query(delete);
     // Go `planner.Optimize`.
     let optimize = super::start_optimize_region();
     let physical = match &delete.kind {

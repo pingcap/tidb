@@ -115,6 +115,9 @@ pub struct MockPdClient {
     scattered_region_ids: Arc<Mutex<Vec<Vec<u64>>>>,
     #[new(default)]
     operator_region_ids: Arc<Mutex<Vec<u64>>>,
+    #[new(default)]
+    /// `GetOperator`'s next answers; without one the operator is finished.
+    operators: Arc<Mutex<Vec<pdpb::GetOperatorResponse>>>,
 }
 
 #[async_trait]
@@ -172,6 +175,7 @@ impl MockPdClient {
             split_region_ids: Arc::default(),
             scattered_region_ids: Arc::default(),
             operator_region_ids: Arc::default(),
+            operators: Arc::default(),
         }
     }
 
@@ -190,6 +194,11 @@ impl MockPdClient {
         let client = Self::new(kv_client);
         *client.regions.write().unwrap() = Some(regions);
         client
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_operators(&self, operators: Vec<pdpb::GetOperatorResponse>) {
+        *self.operators.lock().unwrap() = operators;
     }
 
     #[cfg(test)]
@@ -324,7 +333,7 @@ impl PdClient for MockPdClient {
         region: RegionWithLeader,
         config: &crate::ReplicaReadConfig,
         _selector_state: &crate::locate::ReplicaSelectorState,
-        _is_read_request: bool,
+        _request: crate::locate::RouteRequest<'_>,
     ) -> impl std::future::Future<Output = Result<RegionStore>> + Send {
         async move {
             if config.stale_read
@@ -449,6 +458,10 @@ impl PdClient for MockPdClient {
 
     async fn get_operator(self: Arc<Self>, region_id: u64) -> Result<pdpb::GetOperatorResponse> {
         self.operator_region_ids.lock().unwrap().push(region_id);
+        let mut operators = self.operators.lock().unwrap();
+        if !operators.is_empty() {
+            return Ok(operators.remove(0));
+        }
         Ok(pdpb::GetOperatorResponse {
             status: pdpb::OperatorStatus::Success as i32,
             ..Default::default()
@@ -463,7 +476,7 @@ impl PdClient for MockPdClient {
         &self,
         _ver_id: crate::region::RegionVerId,
         _leader: metapb::Peer,
-    ) -> Result<()> {
+    ) -> Result<crate::pd::LeaderUpdate> {
         todo!()
     }
 

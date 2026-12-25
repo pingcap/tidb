@@ -98,6 +98,9 @@ pub enum TimeError {
     InvalidClock,
     /// TIMESTAMP falls outside TiDB's UTC storage range.
     TimestampOutOfRange,
+    /// A TIMESTAMP clock that daylight saving skips (Go
+    /// `ErrTimestampInDSTTransition`), with the clock of the transition.
+    TimestampInDSTTransition(CoreTime),
     /// A temporal operation received an unsupported interval unit.
     InvalidUnit(String),
 }
@@ -115,6 +118,9 @@ impl fmt::Display for TimeError {
             Self::Syntax(message) => formatter.write_str(message),
             Self::InvalidClock => formatter.write_str("invalid MySQL clock"),
             Self::TimestampOutOfRange => formatter.write_str("timestamp is out of range"),
+            Self::TimestampInDSTTransition(_) => {
+                formatter.write_str("timestamp is in a daylight saving transition")
+            }
             Self::InvalidUnit(unit) => write!(formatter, "invalid unit {unit}"),
         }
     }
@@ -292,7 +298,7 @@ impl Time {
     /// Parses and compares a temporal string with TiDB's maximum FSP.
     pub fn compare_string<TZ: TimeZone>(
         self,
-        input: &str,
+        input: impl AsRef<[u8]>,
         allow_zero_in_date: bool,
         allow_invalid_date: bool,
         timezone: &TZ,
@@ -400,17 +406,13 @@ impl Time {
         }
         match converted.validate(allow_zero_in_date, allow_invalid_date, timezone) {
             Ok(()) => Ok((converted, false)),
-            Err(TimeError::Conversion(TimeConversionError::NonexistentLocalTime))
-                if kind == TimeType::Timestamp =>
-            {
-                converted.core =
-                    core_time_from_datetime(converted.core.adjusted_datetime(timezone)?);
+            Err(TimeError::TimestampInDSTTransition(adjusted)) => {
+                converted.core = adjusted;
                 // Go returns `Time{FromGoTime(tAdj)}` (time.go:467): the
                 // composite literal zeroes the type and fsp fields, so the
                 // adjusted value reverts to DATETIME with fsp 0.
                 converted.set_kind(TimeType::DateTime);
                 converted.set_fsp(0)?;
-                converted.validate(allow_zero_in_date, allow_invalid_date, timezone)?;
                 Ok((converted, true))
             }
             Err(error) => Err(error),
@@ -547,8 +549,8 @@ impl Time {
     #[inline]
     pub fn sub<TZ: TimeZone>(self, other: Self, timezone: &TZ) -> Result<MySqlDuration, TimeError> {
         let nanoseconds = if self.kind == TimeType::Timestamp && other.kind == TimeType::Timestamp {
-            let left = self.core.to_datetime(timezone)?;
-            let right = other.core.to_datetime(timezone)?;
+            let left = self.core.go_datetime(timezone);
+            let right = other.core.go_datetime(timezone);
             let nonnegative = left >= right;
             left.signed_duration_since(right)
                 .num_nanoseconds()
@@ -691,12 +693,22 @@ impl Time {
             if self.is_zero() {
                 return Ok(());
             }
-            let utc = self.core.to_datetime(timezone)?.with_timezone(&Utc);
-            let seconds = utc.timestamp();
-            if !(1..=2_147_483_647).contains(&seconds) {
-                return Err(TimeError::TimestampOutOfRange);
-            }
-            return Ok(());
+            let in_range = |seconds| (1..=2_147_483_647).contains(&seconds);
+            return match self.core.to_datetime(timezone) {
+                Ok(instant) if in_range(instant.timestamp()) => Ok(()),
+                Ok(_) => Err(TimeError::TimestampOutOfRange),
+                // Go `adjustTimestampErrForDST`: only a gap within the range
+                // of the type has a value beside the error.
+                Err(error @ TimeConversionError::NonexistentLocalTime) => {
+                    Err(match self.core.adjusted_datetime(timezone) {
+                        Ok(instant) if in_range(instant.timestamp()) => {
+                            TimeError::TimestampInDSTTransition(core_time_from_datetime(instant))
+                        }
+                        _ => error.into(),
+                    })
+                }
+                Err(error) => Err(error.into()),
+            };
         }
 
         let year = self.core.year();
@@ -838,7 +850,8 @@ impl fmt::Display for Time {
 
 /// Returns Go `GetFsp`'s byte count after the selected fraction dot, capped at
 /// six. The source deliberately includes trailing text and timezone bytes.
-pub fn get_fsp(value: &str) -> u8 {
+pub fn get_fsp(value: impl AsRef<[u8]>) -> u8 {
+    let value = value.as_ref();
     let index = get_frac_index(value);
     if index < 0 {
         return 0;
@@ -847,9 +860,9 @@ pub fn get_fsp(value: &str) -> u8 {
 }
 
 /// Returns the byte index of the fraction dot, or `-1`.
-pub fn get_frac_index(value: &str) -> isize {
-    let bytes = value.as_bytes();
-    let end = get_timezone_parts(value).map_or(bytes.len(), |timezone| timezone.index);
+pub fn get_frac_index(value: impl AsRef<[u8]>) -> isize {
+    let bytes = value.as_ref();
+    let end = get_timezone_parts(bytes).map_or(bytes.len(), |timezone| timezone.index);
     for index in (0..end).rev() {
         let byte = bytes[index];
         if byte != b'+' && byte != b'-' && is_ascii_punctuation(byte) {
@@ -860,8 +873,8 @@ pub fn get_frac_index(value: &str) -> isize {
 }
 
 /// Parses TiDB's supported trailing `Z`, `+HH`, `+HHMM`, and `+HH:MM` forms.
-pub fn get_timezone(value: &str) -> Option<TimezoneSuffix> {
-    get_timezone_parts(value).map(|suffix| TimezoneSuffix {
+pub fn get_timezone(value: impl AsRef<[u8]>) -> Option<TimezoneSuffix> {
+    get_timezone_parts(value.as_ref()).map(|suffix| TimezoneSuffix {
         index: suffix.index,
         sign: suffix.sign,
         hour: suffix.hour.map(str::to_owned),
@@ -880,8 +893,7 @@ pub(crate) struct TimezoneParts<'a> {
 
 /// Go `GetTimezone`: the zone a literal ends with. A `Z` may be followed by
 /// an offset (`10:11:12Z+08:00`), which then is the zone.
-pub(crate) fn get_timezone_parts(value: &str) -> Option<TimezoneParts<'_>> {
-    let bytes = value.as_bytes();
+pub(crate) fn get_timezone_parts(bytes: &[u8]) -> Option<TimezoneParts<'_>> {
     let length = bytes.len();
     // Distances from the end, of the last `Z` and, after it, of the last
     // sign and the last colon.
@@ -908,9 +920,10 @@ pub(crate) fn get_timezone_parts(value: &str) -> Option<TimezoneParts<'_>> {
     };
     let digits = |from_end: usize| {
         let start = length - from_end;
-        value
+        bytes
             .get(start..start + 2)
-            .filter(|field| field.bytes().all(|byte| byte.is_ascii_digit()))
+            .filter(|field| field.iter().all(u8::is_ascii_digit))
+            .and_then(|field| std::str::from_utf8(field).ok())
     };
     let hour = hour.map(digits).map_or(Some(None), |field| field.map(Some))?;
     let minute = minute.map(digits).map_or(Some(None), |field| field.map(Some))?;
@@ -956,7 +969,7 @@ mod tests {
     #[test]
     fn test_codec() {
         let parse = |input, kind, fsp| {
-            crate::parse_time(input, kind, fsp, false, false, false, &chrono_tz::UTC)
+            crate::parse_time(input, kind, fsp, false, false, false, &tidb_go_zoneinfo::Location::UTC)
                 .map(|parsed| parsed.time)
         };
 
@@ -1065,12 +1078,12 @@ mod tests {
                 false,
                 true,
                 false,
-                &chrono_tz::UTC,
+                &tidb_go_zoneinfo::Location::UTC,
             )
             .unwrap()
             .time;
             assert_eq!(
-                left.compare_string(right, true, false, &chrono_tz::UTC)
+                left.compare_string(right, true, false, &tidb_go_zoneinfo::Location::UTC)
                     .unwrap(),
                 expected
             );
@@ -1082,7 +1095,7 @@ mod tests {
         )
         .unwrap();
         assert!(value
-            .compare_string("Test should error", true, false, &chrono_tz::UTC)
+            .compare_string("Test should error", true, false, &tidb_go_zoneinfo::Location::UTC)
             .is_err());
 
         for (left, right, expected) in [
@@ -1103,7 +1116,7 @@ mod tests {
 
     #[test]
     fn test_convert_kind_dst_gap_source_row() {
-        let los_angeles: chrono_tz::Tz = "America/Los_Angeles".parse().unwrap();
+        let los_angeles: tidb_go_zoneinfo::Location = "America/Los_Angeles".parse().unwrap();
         let datetime = Time::new(
             CoreTime::from_date(2018, 3, 11, 2, 0, 16, 0),
             TimeType::DateTime,
@@ -1123,7 +1136,7 @@ mod tests {
     /// fsp 0, regardless of the source fsp.
     #[test]
     fn dst_adjusted_convert_reverts_to_datetime_with_zero_fsp() {
-        let los: chrono_tz::Tz = "America/Los_Angeles".parse().unwrap();
+        let los: tidb_go_zoneinfo::Location = "America/Los_Angeles".parse().unwrap();
         let source = Time::new(
             CoreTime::from_date(2018, 3, 11, 2, 0, 16, 567_000),
             TimeType::DateTime,
@@ -1142,7 +1155,7 @@ mod tests {
     /// Complete translation of `pkg/types/time_test.go::TestConvert`.
     #[test]
     fn test_convert() {
-        let los_angeles = chrono_tz::America::Los_Angeles;
+        let los_angeles = tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap();
         for (input, fsp, expected) in [
             ("2012-12-31 11:30:45.123456", 4, "11:30:45.1235"),
             ("2012-12-31 11:30:45.123456", 6, "11:30:45.123456"),
@@ -1212,11 +1225,11 @@ mod tests {
             ("0001-01-01 23:59:59", false),
             ("0000-01-01 00:00:00", true),
         ] {
-            let value = crate::parse_datetime(input, &chrono_tz::UTC, true, false)
+            let value = crate::parse_datetime(input, &tidb_go_zoneinfo::Location::UTC, true, false)
                 .unwrap()
                 .time;
             assert_eq!(
-                value.is_overflow(&chrono_tz::UTC).unwrap(),
+                value.is_overflow(&tidb_go_zoneinfo::Location::UTC).unwrap(),
                 overflow,
                 "{input}"
             );
@@ -1345,7 +1358,7 @@ mod tests {
         assert_eq!(get_fsp("2020-01-01 12:00:00.5xyz"), 4);
 
         let parsed =
-            crate::parse_datetime("2020-01-01 12:00:00.1+05:00", &chrono_tz::UTC, true, false)
+            crate::parse_datetime("2020-01-01 12:00:00.1+05:00", &tidb_go_zoneinfo::Location::UTC, true, false)
                 .unwrap();
         assert_eq!(parsed.time.fsp(), 6);
     }
@@ -1503,8 +1516,8 @@ mod tests {
     /// Complete translation of `pkg/types/time_test.go::TestConvertTimeZone`.
     #[test]
     fn test_convert_time_zone() {
-        let utc = chrono_tz::UTC;
-        let shanghai: chrono_tz::Tz = "Asia/Shanghai".parse().unwrap();
+        let utc = tidb_go_zoneinfo::Location::UTC;
+        let shanghai: tidb_go_zoneinfo::Location = "Asia/Shanghai".parse().unwrap();
         for (input, from_shanghai, expected) in [
             (
                 CoreTime::from_date(2017, 1, 1, 0, 0, 0, 0),
@@ -1542,7 +1555,7 @@ mod tests {
     /// Complete translation of `pkg/types/time_test.go::TestToNumber`.
     #[test]
     fn test_to_number() {
-        let los_angeles = chrono_tz::America::Los_Angeles;
+        let los_angeles = tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap();
         for (input, fsp, expected) in [
             ("12-12-31 11:30:45", 0, "20121231113045"),
             ("12-12-31 11:30:45", 6, "20121231113045.000000"),
@@ -1612,7 +1625,7 @@ mod tests {
     /// Complete translation of `pkg/types/time_test.go::TestRoundFrac`.
     #[test]
     fn test_round_frac() {
-        let timezone = chrono_tz::UTC;
+        let timezone = tidb_go_zoneinfo::Location::UTC;
         for (core, fsp, expected) in [
             (
                 CoreTime::from_date(2012, 12, 31, 11, 30, 45, 123_456),
@@ -1667,7 +1680,7 @@ mod tests {
             );
         }
 
-        let los_angeles = chrono_tz::America::Los_Angeles;
+        let los_angeles = tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap();
         for (input, fsp, expected) in [
             ("2019-11-25 07:25:45.123456", 4, "2019-11-25 07:25:45.1235"),
             ("2019-11-25 07:25:45.123456", 5, "2019-11-25 07:25:45.12346"),
@@ -1764,7 +1777,7 @@ mod tests {
     /// Complete translation of `pkg/types/time_test.go::TestTimeSub`.
     #[test]
     fn test_time_sub() {
-        let timezone = chrono_tz::UTC;
+        let timezone = tidb_go_zoneinfo::Location::UTC;
         for (left, right, expected) in [
             (
                 CoreTime::from_date(2017, 1, 18, 1, 1, 1, 0),
@@ -1847,7 +1860,7 @@ mod tests {
         ] {
             let value = Time::new(core, TimeType::Date, 0).unwrap();
             assert_eq!(
-                value.validate(false, false, &chrono_tz::UTC).is_ok(),
+                value.validate(false, false, &tidb_go_zoneinfo::Location::UTC).is_ok(),
                 valid,
                 "{core}"
             );
@@ -1862,7 +1875,7 @@ mod tests {
             0,
         )
         .unwrap();
-        assert!(invalid_leap.validate(false, true, &chrono_tz::UTC).is_ok());
+        assert!(invalid_leap.validate(false, true, &tidb_go_zoneinfo::Location::UTC).is_ok());
         let zero_in_date = Time::new(
             CoreTime::from_date(2020, 0, 1, 0, 0, 0, 0),
             TimeType::Date,
@@ -1870,10 +1883,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            zero_in_date.validate(false, false, &chrono_tz::UTC),
+            zero_in_date.validate(false, false, &tidb_go_zoneinfo::Location::UTC),
             Err(TimeError::ZeroInDate)
         );
-        assert!(zero_in_date.validate(true, false, &chrono_tz::UTC).is_ok());
+        assert!(zero_in_date.validate(true, false, &tidb_go_zoneinfo::Location::UTC).is_ok());
     }
 
     /// Go `checkDateRange` rejects only a DATETIME beyond `MaxDatetime`.
@@ -1887,7 +1900,7 @@ mod tests {
             6,
         )
         .unwrap();
-        assert!(at_max.validate(false, false, &chrono_tz::UTC).is_ok());
+        assert!(at_max.validate(false, false, &tidb_go_zoneinfo::Location::UTC).is_ok());
 
         let beyond_max = Time::new(
             CoreTime::from_date(9999, 12, 31, 23, 59, 59, 1_000_000),
@@ -1896,7 +1909,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            beyond_max.validate(false, false, &chrono_tz::UTC),
+            beyond_max.validate(false, false, &tidb_go_zoneinfo::Location::UTC),
             Err(TimeError::InvalidDate)
         );
 
@@ -1906,7 +1919,7 @@ mod tests {
             6,
         )
         .unwrap();
-        assert!(earlier_date.validate(false, false, &chrono_tz::UTC).is_ok());
+        assert!(earlier_date.validate(false, false, &tidb_go_zoneinfo::Location::UTC).is_ok());
     }
 
     /// Go `Time.ToPackedUint` is a raw bit-pack and does not call `Check`.
@@ -1927,9 +1940,9 @@ mod tests {
     /// Complete translation of `pkg/types/time_test.go::TestCheckTimestamp`.
     #[test]
     fn test_check_timestamp() {
-        let shanghai: chrono_tz::Tz = "Asia/Shanghai".parse().unwrap();
-        let los_angeles: chrono_tz::Tz = "America/Los_Angeles".parse().unwrap();
-        let london: chrono_tz::Tz = "Europe/London".parse().unwrap();
+        let shanghai: tidb_go_zoneinfo::Location = "Asia/Shanghai".parse().unwrap();
+        let los_angeles: tidb_go_zoneinfo::Location = "America/Los_Angeles".parse().unwrap();
+        let london: tidb_go_zoneinfo::Location = "Europe/London".parse().unwrap();
         for (timezone, core, valid) in [
             (
                 shanghai,
@@ -1944,22 +1957,22 @@ mod tests {
             ),
             (shanghai, CoreTime::from_date(1970, 1, 1, 7, 1, 1, 0), false),
             (
-                chrono_tz::UTC,
+                tidb_go_zoneinfo::Location::UTC,
                 CoreTime::from_date(2038, 1, 19, 3, 14, 7, 0),
                 true,
             ),
             (
-                chrono_tz::UTC,
+                tidb_go_zoneinfo::Location::UTC,
                 CoreTime::from_date(1970, 1, 1, 0, 1, 1, 0),
                 true,
             ),
             (
-                chrono_tz::UTC,
+                tidb_go_zoneinfo::Location::UTC,
                 CoreTime::from_date(2038, 1, 19, 4, 14, 7, 0),
                 false,
             ),
             (
-                chrono_tz::UTC,
+                tidb_go_zoneinfo::Location::UTC,
                 CoreTime::from_date(1969, 1, 1, 0, 0, 0, 0),
                 false,
             ),
@@ -2006,7 +2019,7 @@ mod tests {
         }
         assert!(Time::new(CoreTime::default(), TimeType::Timestamp, 0)
             .unwrap()
-            .validate(false, false, &chrono_tz::UTC)
+            .validate(false, false, &tidb_go_zoneinfo::Location::UTC)
             .is_ok());
     }
 }

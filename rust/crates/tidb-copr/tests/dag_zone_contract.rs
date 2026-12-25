@@ -72,7 +72,7 @@ pub fn assert_go_dag_zone_contract(
         // builds it with `FixedZone("", 0)` like any other offset.
         (fixed("+00:00", 0), (String::new(), 0)),
         (
-            SessionTimeZone::Named(chrono_tz::Tz::Asia__Shanghai),
+            SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("Asia/Shanghai").unwrap()),
             ("Asia/Shanghai".to_owned(), 8 * 3600),
         ),
     ];

@@ -37,7 +37,7 @@ pub(crate) fn parse(parser: &mut Parser) -> PResult<Option<AlterTableAction>> {
     if parser.is_kw(kw::COLUMN) {
         parser.bump();
     }
-    let name = parser.parse_column_name_path()?;
+    let name = parser.parse_column_name()?;
     let default_value = if parser.is_kw(kw::SET) {
         parser.bump();
         parser.expect_kw(kw::DEFAULT)?;
@@ -47,7 +47,7 @@ pub(crate) fn parse(parser: &mut Parser) -> PResult<Option<AlterTableAction>> {
             parser.expect_op(")")?;
             preserve_parenthesized_expression(expression)
         } else {
-            parse_signed_literal(parser)?
+            preserve_parenthesized_expression(parse_signed_literal(parser)?)
         })
     } else if parser.is_kw(kw::DROP) {
         parser.bump();
@@ -64,8 +64,26 @@ pub(crate) fn parse(parser: &mut Parser) -> PResult<Option<AlterTableAction>> {
     )))
 }
 
+/// Whether Go's `SignedLiteral` starts `n` tokens ahead.
+pub(crate) fn starts_signed_literal(parser: &Parser, n: usize) -> bool {
+    matches!(
+        parser.peek_n(n).kind,
+        TokenKind::IntLit
+            | TokenKind::FloatLit
+            | TokenKind::DecLit
+            | TokenKind::Str
+            | TokenKind::CharsetIntroducer
+            | TokenKind::HexLit
+            | TokenKind::BitLit
+    ) || parser.is_op_at(n, "+")
+        || parser.is_op_at(n, "-")
+        || [kw::NULL, kw::TRUE, kw::FALSE]
+            .iter()
+            .any(|&word| parser.is_kw_at(n, word))
+}
+
 /// Go's `SignedLiteral`: one scalar literal, or a `+`/`-` numeric literal.
-fn parse_signed_literal(parser: &mut Parser) -> PResult<Expr> {
+pub(crate) fn parse_signed_literal(parser: &mut Parser) -> PResult<Expr> {
     if parser.is_op("+") || parser.is_op("-") {
         let operator = if parser.is_op("+") {
             UnaryOp::Plus
@@ -81,23 +99,13 @@ fn parse_signed_literal(parser: &mut Parser) -> PResult<Expr> {
         }
         return Ok(Expr::Unary(
             operator,
-            Box::new(parser.parse_expr(prec::UNARY)?),
+            Box::new(parser.parse_prefix(prec::NONE)?),
         ));
     }
-    if !matches!(
-        parser.peek().kind,
-        TokenKind::IntLit
-            | TokenKind::FloatLit
-            | TokenKind::DecLit
-            | TokenKind::Str
-            | TokenKind::CharsetIntroducer
-            | TokenKind::HexLit
-            | TokenKind::BitLit
-    ) && !(parser.is_kw(kw::NULL) || parser.is_kw(kw::TRUE) || parser.is_kw(kw::FALSE))
-    {
+    if !starts_signed_literal(parser, 0) {
         return Err(parser.err_here("expected default literal"));
     }
-    parser.parse_expr(prec::UNARY)
+    parser.parse_prefix(prec::NONE)
 }
 
 /// Go's parenthesized literal AST restore omits redundant parentheses, while

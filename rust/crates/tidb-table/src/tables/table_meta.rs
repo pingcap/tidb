@@ -41,6 +41,7 @@ pub struct RowDecodeContext {
     type_flags: ConversionFlags,
     zone: SessionTimeZone,
     expression: std::sync::Arc<dyn tidb_tblctx::MutateContext>,
+    qualifier: Option<std::sync::Arc<str>>,
 }
 
 impl RowDecodeContext {
@@ -51,8 +52,9 @@ impl RowDecodeContext {
     pub fn for_query(ctx: &dyn tidb_tblctx::MutateContext) -> Self {
         Self {
             type_flags: ctx.query_default_conversion_flags(),
-            zone: ctx.session_zone(),
+            zone: ctx.location(),
             expression: ctx.to_shared(),
+            qualifier: None,
         }
     }
 
@@ -71,6 +73,7 @@ impl RowDecodeContext {
                 ),
             zone: ctx.session_zone(),
             expression: ctx.to_shared(),
+            qualifier: None,
         }
     }
 
@@ -82,6 +85,7 @@ impl RowDecodeContext {
             type_flags: ctx.reorg_type_flags_with_sql_mode(),
             zone: ctx.session_zone(),
             expression: ctx,
+            qualifier: None,
         }
     }
 
@@ -98,6 +102,7 @@ impl RowDecodeContext {
             type_flags: ctx.show_default_conversion_flags(),
             zone: ctx.session_zone(),
             expression: ctx.to_shared(),
+            qualifier: None,
         }
     }
 
@@ -112,7 +117,21 @@ impl RowDecodeContext {
             type_flags,
             zone,
             expression,
+            qualifier: None,
         }
+    }
+
+    /// Names the columns of generated expressions `schema.table.column` in
+    /// their errors, as the names Go's reorganization decoder resolves.
+    #[must_use]
+    pub fn with_qualifier(mut self, schema: &str, table: &str) -> Self {
+        self.qualifier = Some(format!("{schema}.{table}").into());
+        self
+    }
+
+    /// The name [`Self::with_qualifier`] gave.
+    pub(super) fn qualifier(&self) -> Option<&str> {
+        self.qualifier.as_deref()
     }
 
     /// The temporal location used by row codecs, index codecs, and generated
@@ -332,6 +351,13 @@ impl crate::generated_column::GeneratedColumnSlot for crate::column::Column {
 
     fn column_name(&self) -> String {
         self.read().name.original().to_owned()
+    }
+
+    fn column_default(
+        &self,
+        zone: &tidb_datatype::SessionTimeZone,
+    ) -> Result<tidb_datatype::Datum, tidb_exprctx::EvalError> {
+        crate::column_default::default_of_column(self.default_value.as_ref(), &self.read(), zone)
     }
 }
 

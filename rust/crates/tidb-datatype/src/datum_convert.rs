@@ -18,8 +18,11 @@
 //! through the caller's warning sink. The legacy value/event interface shares
 //! the value engine, but cannot represent multiple diagnostics for one value.
 
+use std::borrow::Cow;
+
 use crate::RuntimeCollator;
 use chrono::Utc;
+use tidb_goruntime::go_unicode::trim_space;
 
 use crate::encoding_base::TransformResult;
 use crate::EncodingResult;
@@ -132,13 +135,9 @@ impl Datum {
                 }
             }
             Self::String(value) => {
-                crate::convert::str_to_float_reported(value.as_utf8()?, false, diagnostics)
+                crate::convert::str_to_float_reported(value.bytes(), false, diagnostics)
             }
-            Self::Bytes(value) => crate::convert::str_to_float_reported(
-                std::str::from_utf8(value)?,
-                false,
-                diagnostics,
-            ),
+            Self::Bytes(value) => crate::convert::str_to_float_reported(value, false, diagnostics),
             Self::Json(value) => crate::convert::json_to_float_reported(value, diagnostics),
             _ => {
                 let converted = self.to_f64()?;
@@ -351,24 +350,9 @@ impl Datum {
             Self::Real(value) | Self::Float32(value) => {
                 numeric_outcome(convert_float_to_int(*value, lower, upper, target))
             }
-            Self::String(value) => {
+            Self::String(_) | Self::Bytes(_) => {
                 let parsed = crate::convert::str_to_int_reported(
-                    value.as_utf8()?,
-                    false,
-                    flags.truncate_as_warning() || flags.ignore_truncate_err(),
-                    diagnostics,
-                );
-                let bounded =
-                    numeric_outcome(convert_int_to_int(parsed.value, lower, upper, target));
-                diagnostics.numeric_overflow(bounded.event.as_ref());
-                Converted {
-                    value: bounded.value,
-                    event: numeric_conversion_event(parsed.event, bounded.event, flags),
-                }
-            }
-            Self::Bytes(value) => {
-                let parsed = crate::convert::str_to_int_reported(
-                    std::str::from_utf8(value)?,
+                    self.go_bytes(),
                     false,
                     flags.truncate_as_warning() || flags.ignore_truncate_err(),
                     diagnostics,
@@ -498,13 +482,8 @@ impl Datum {
                 numeric_outcome(convert_float_to_uint(flags, *value, upper, target))
             }
             Self::String(_) | Self::Bytes(_) => {
-                let text = match self {
-                    Self::String(value) => value.as_utf8()?,
-                    Self::Bytes(value) => std::str::from_utf8(value)?,
-                    _ => unreachable!(),
-                };
                 let parsed = crate::convert::str_to_uint_reported(
-                    text,
+                    self.go_bytes(),
                     false,
                     flags.truncate_as_warning() || flags.ignore_truncate_err(),
                     diagnostics,
@@ -810,14 +789,33 @@ impl Datum {
             };
         }
         let text = match self {
-            Self::String(value) => value.as_utf8()?.to_owned(),
-            Self::Bytes(value) => std::str::from_utf8(value)?.to_owned(),
-            Self::Json(value) => value.unquote()?,
-            Self::Int(_) | Self::Decimal(_) => self.sql_string().map_err(conversion_error)?,
-            Self::UInt(_) if kind != TimeType::Timestamp => {
-                self.sql_string().map_err(conversion_error)?
+            Self::String(_) | Self::Bytes(_) => Cow::Borrowed(self.go_bytes()),
+            Self::Json(value) => Cow::Owned(value.unquote()?.into_bytes()),
+            Self::Int(_) | Self::Decimal(_) => {
+                Cow::Owned(self.sql_string().map_err(conversion_error)?.into_bytes())
             }
-            _ => return Err(DatumValueError::Unsupported(self.kind(), "time")),
+            Self::UInt(_) if kind != TimeType::Timestamp => {
+                Cow::Owned(self.sql_string().map_err(conversion_error)?.into_bytes())
+            }
+            _ => {
+                if !diagnostics.enabled() {
+                    return Err(DatumValueError::Unsupported(self.kind(), "time"));
+                }
+                diagnostics.invalid_conversion(self.kind(), target.code());
+                return Ok(Converted {
+                    value: Self::Null,
+                    event: Some(ScalarConversionEvent::Truncated),
+                });
+            }
+        };
+        let shown = || String::from_utf8_lossy(&text);
+        // `parseDatetime` appends this directly, including in strict mode and
+        // beside a later error.
+        let truncated = |diagnostics: &mut Diagnostics<'_, '_>| {
+            diagnostics.warn(|| {
+                ERR_TRUNCATED_WRONG_VALUE
+                    .generate(crate::types_errors::truncated_wrong_value_text("datetime", shown()))
+            });
         };
         let parsed = match self {
             Self::Int(value) => parse_time_from_num(
@@ -833,7 +831,7 @@ impl Datum {
                 if *value > i64::MAX as u64 {
                     let zero_date = Time::new(CoreTime::default(), TimeType::Date, 0)
                         .map_err(conversion_error)?;
-                    return failure(zero_date, &|| wrong_value_text("time", &text), diagnostics);
+                    return failure(zero_date, &|| wrong_value_text("time", shown()), diagnostics);
                 }
                 parse_time_from_num(
                     *value as i64,
@@ -856,6 +854,15 @@ impl Datum {
         };
         let parsed = match parsed {
             Ok(parsed) => parsed,
+            // Go `ParseTimeFromNum` has the zero time beside this error.
+            Err(crate::TimeError::TimestampInDSTTransition(_)) => {
+                diagnostics.error(|| match self {
+                    Self::Int(value) => dst(&crate::numeric_dst_clock_text(*value)),
+                    Self::UInt(value) => dst(&crate::numeric_dst_clock_text(*value as i64)),
+                    _ => dst(&shown()),
+                });
+                return finish(zero, Some(ScalarConversionEvent::TimestampInDSTTransition));
+            }
             Err(_) => {
                 let message = || match self {
                     Self::Int(value) => crate::parse_time_num_error_text(*value, kind, flags, zone),
@@ -871,18 +878,24 @@ impl Datum {
                         zone,
                     ),
                 };
+                if !matches!(self, Self::Int(_) | Self::UInt(_))
+                    && crate::time_parse::truncates_datetime(
+                        &text,
+                        matches!(self, Self::Decimal(_)),
+                        flags,
+                        zone,
+                    )
+                {
+                    truncated(diagnostics);
+                }
                 return failure(zero, &message, diagnostics);
             }
         };
         if parsed.truncated {
-            // parseDatetime appends this directly, including in strict mode.
-            diagnostics.warn(|| {
-                ERR_TRUNCATED_WRONG_VALUE
-                    .generate(crate::types_errors::truncated_wrong_value_text("datetime", &text))
-            });
+            truncated(diagnostics);
         }
         if parsed.dst_adjusted {
-            diagnostics.error(|| dst(&text));
+            diagnostics.error(|| dst(&shown()));
         }
         finish(
             parsed.time,
@@ -926,9 +939,8 @@ impl Datum {
             _ => {}
         }
         let text = match self {
-            Self::String(value) => value.as_utf8()?.to_owned(),
-            Self::Bytes(value) => std::str::from_utf8(value)?.to_owned(),
-            Self::Json(value) => value.unquote()?,
+            Self::String(_) | Self::Bytes(_) => Cow::Borrowed(self.go_bytes()),
+            Self::Json(value) => Cow::Owned(value.unquote()?.into_bytes()),
             Self::Int(_) | Self::UInt(_) | Self::Real(_) | Self::Float32(_) | Self::Decimal(_) => {
                 let text = self.sql_string().map_err(conversion_error)?;
                 // Datum.ConvertTo has a numeric admission step before
@@ -964,11 +976,14 @@ impl Datum {
                         event: Some(ScalarConversionEvent::Truncated),
                     });
                 }
-                text
+                Cow::Owned(text.into_bytes())
             }
             _ => return Err(DatumValueError::Unsupported(self.kind(), "duration")),
         };
-        let parsed = crate::parse_duration_with_flags(&text, fsp, flags, zone);
+        // Go `parseDatetime` appends this warning itself.
+        let parsed = crate::parse_duration_in_context(&text, fsp, flags, zone, |message| {
+            diagnostics.warn(|| ERR_TRUNCATED_WRONG_VALUE.generate(message.to_owned()));
+        });
         let converted = match parsed {
             Ok(converted) => converted,
             Err(error) => {
@@ -986,7 +1001,7 @@ impl Datum {
             // applies HandleTruncate and each write caller completes its text.
             diagnostics.error(|| {
                 ERR_TRUNCATED_WRONG_VALUE
-                    .generate(crate::types_errors::truncated_wrong_value_text("time", &text))
+                    .generate(crate::types_errors::truncated_wrong_value_text("time", String::from_utf8_lossy(&text)))
             });
         }
         Ok(map_converted(Self::new_duration)(converted))
@@ -1000,12 +1015,8 @@ impl Datum {
     ) -> Result<Converted<Self>, DatumValueError> {
         let (year, adjust_zero, event) = match self {
             Self::String(_) | Self::Bytes(_) => {
-                let text = match self {
-                    Self::String(value) => value.as_utf8()?,
-                    Self::Bytes(value) => std::str::from_utf8(value)?,
-                    _ => unreachable!(),
-                };
-                let trimmed = text.trim();
+                let text = self.go_bytes();
+                let trimmed = trim_space(text);
                 let converted = crate::convert::str_to_int_reported(
                     trimmed,
                     false,
@@ -1020,7 +1031,7 @@ impl Datum {
                 }
                 (
                     converted.value,
-                    text.len() != 4 && converted.value == 0 && trimmed.starts_with('0'),
+                    text.len() != 4 && converted.value == 0 && trimmed.starts_with(b"0"),
                     converted.event,
                 )
             }
@@ -1241,10 +1252,9 @@ impl Datum {
 
     fn convert_to_json_target(&self) -> Result<Converted<Self>, DatumValueError> {
         let json = match self {
-            Self::String(value) => BinaryJSON::parse(value.as_utf8()?)?,
-            Self::Bytes(value) => BinaryJSON::parse(std::str::from_utf8(value)?)?,
-            Self::Enum(value, _) => BinaryJSON::parse(value.name().as_utf8()?)?,
-            Self::Set(value, _) => BinaryJSON::parse(value.name().as_utf8()?)?,
+            Self::String(_) | Self::Bytes(_) | Self::Enum(..) | Self::Set(..) => {
+                BinaryJSON::parse(&tidb_goruntime::go_utf8_text(self.go_bytes()))?
+            }
             Self::BinaryLiteral(_) => return Err(DatumValueError::InvalidJsonCharset),
             Self::Json(value) => value.clone(),
             _ => self.to_mysql_json()?,
@@ -1970,7 +1980,7 @@ mod tests {
             }
         }
         let warnings = Warnings(Default::default());
-        let zone = SessionTimeZone::Named(chrono_tz::America::Los_Angeles);
+        let zone = SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap());
         let ctx = crate::ConversionContext::new(
             crate::STRICT_FLAGS,
             crate::ConversionLocation::from_time_zone(&zone),
@@ -2064,7 +2074,7 @@ mod tests {
         for (zone, daylight) in [
             (SessionTimeZone::utc(), false),
             (
-                SessionTimeZone::Named(chrono_tz::America::Los_Angeles),
+                SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap()),
                 true,
             ),
         ] {
@@ -2741,7 +2751,7 @@ mod tests {
             false,
             true,
             false,
-            &chrono_tz::UTC,
+            &tidb_go_zoneinfo::Location::UTC,
         )
         .unwrap()
         .time;

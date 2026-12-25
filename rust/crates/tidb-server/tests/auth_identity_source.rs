@@ -20,6 +20,11 @@ use tidb_server::{
     DEFAULT_AUTH_PLUGIN,
 };
 
+/// An address without a name.
+fn no_names(_: &str) -> Vec<String> {
+    Vec::new()
+}
+
 #[test]
 fn lookup_request_preserves_match_inputs_and_resolution_setting() {
     let request = IdentityLookupRequest::new("alice", "db.example", true);
@@ -59,7 +64,7 @@ fn catalog_uses_most_specific_host_match_first() {
     let exact = IdentityLookupRequest::new("alice", "192.168.1.1", true);
     assert_eq!(
         catalog
-            .resolve(&exact, &[])
+            .resolve(&exact, no_names)
             .identity()
             .map(MatchedIdentity::host),
         Some("192.168.1.1")
@@ -68,7 +73,7 @@ fn catalog_uses_most_specific_host_match_first() {
     let wildcard = IdentityLookupRequest::new("alice", "192.168.1.2", true);
     assert_eq!(
         catalog
-            .resolve(&wildcard, &[])
+            .resolve(&wildcard, no_names)
             .identity()
             .map(MatchedIdentity::host),
         Some("192.168.1.%")
@@ -77,7 +82,7 @@ fn catalog_uses_most_specific_host_match_first() {
     let loopback = IdentityLookupRequest::new("alice", "127.0.0.1", true);
     assert_eq!(
         catalog
-            .resolve(&loopback, &[])
+            .resolve(&loopback, no_names)
             .identity()
             .map(MatchedIdentity::host),
         Some("localhost")
@@ -94,7 +99,7 @@ fn catalog_supports_ipv4_network_and_injected_reverse_lookup() {
     let network = IdentityLookupRequest::new("alice", "10.0.0.7", true);
     assert_eq!(
         catalog
-            .resolve(&network, &[])
+            .resolve(&network, no_names)
             .identity()
             .map(MatchedIdentity::host),
         Some("10.0.0.0/255.255.255.0")
@@ -104,17 +109,17 @@ fn catalog_supports_ipv4_network_and_injected_reverse_lookup() {
     let reverse = IdentityLookupRequest::new("alice", "203.0.113.7", false);
     assert_eq!(
         reverse_catalog
-            .resolve(&reverse, &["db.example"])
+            .resolve(&reverse, |_| vec!["db.example".to_owned()])
             .identity()
             .map(MatchedIdentity::host),
         Some("db.example")
     );
-    assert!(!reverse_catalog.resolve(&reverse, &[]).is_matched());
+    assert!(!reverse_catalog.resolve(&reverse, no_names).is_matched());
     assert_eq!(
         reverse_catalog
             .resolve(
                 &IdentityLookupRequest::new("alice", "203.0.113.7", true),
-                &["db.example"]
+                |_| vec!["db.example".to_owned()]
             )
             .identity()
             .map(MatchedIdentity::host),
@@ -126,18 +131,18 @@ fn catalog_supports_ipv4_network_and_injected_reverse_lookup() {
 fn catalog_matches_binary_wildcards_and_escaped_markers() {
     let one_byte = IdentityCatalog::new([MatchedIdentity::new("alice", "db_")]);
     assert!(one_byte
-        .resolve(&IdentityLookupRequest::new("alice", "db1", true), &[])
+        .resolve(&IdentityLookupRequest::new("alice", "db1", true), no_names)
         .is_matched());
     assert!(!one_byte
-        .resolve(&IdentityLookupRequest::new("alice", "db12", true), &[])
+        .resolve(&IdentityLookupRequest::new("alice", "db12", true), no_names)
         .is_matched());
 
     let escaped = IdentityCatalog::new([MatchedIdentity::new("alice", r"db\_%")]);
     assert!(escaped
-        .resolve(&IdentityLookupRequest::new("alice", "db_name", true), &[])
+        .resolve(&IdentityLookupRequest::new("alice", "db_name", true), no_names)
         .is_matched());
     assert!(!escaped
-        .resolve(&IdentityLookupRequest::new("alice", "dbXname", true), &[])
+        .resolve(&IdentityLookupRequest::new("alice", "dbXname", true), no_names)
         .is_matched());
 }
 
@@ -146,7 +151,7 @@ fn skip_with_grant_bypasses_rows_but_stays_pre_auth() {
     let catalog = IdentityCatalog::new([MatchedIdentity::new("alice", "localhost")]);
     let request = IdentityLookupRequest::new("missing", "remote.example", true);
 
-    let bypassed = catalog.resolve_with_policy(IdentityLookupPolicy::new(true), &request, &[]);
+    let bypassed = catalog.resolve_with_policy(IdentityLookupPolicy::new(true), &request, no_names);
     assert_eq!(
         bypassed,
         IdentityLookupResult::Bypassed(MatchedIdentity::new("missing", "remote.example"))
@@ -158,7 +163,7 @@ fn skip_with_grant_bypasses_rows_but_stays_pre_auth() {
         Some("missing")
     );
 
-    let denied = catalog.resolve_with_policy(IdentityLookupPolicy::new(false), &request, &[]);
+    let denied = catalog.resolve_with_policy(IdentityLookupPolicy::new(false), &request, no_names);
     assert_eq!(denied, IdentityLookupResult::NotFound);
     assert!(!denied.is_admitted());
 }

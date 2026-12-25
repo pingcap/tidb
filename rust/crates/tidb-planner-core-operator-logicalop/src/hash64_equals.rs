@@ -179,6 +179,10 @@ impl LogicalPlan {
                 hash_exprs(h, &op.all_conds);
                 h.hash_int64(op.physical_table_id);
                 h.hash_int64(i64::from(op.prefer_store_type));
+                h.hash_int64(op.tiflash_lm_filter_column_ids.len() as i64);
+                for id in &op.tiflash_lm_filter_column_ids {
+                    h.hash_int64(*id);
+                }
                 h.hash_bool(op.is_for_update_read);
             }
             Self::MemTable(op) => {
@@ -340,6 +344,7 @@ impl LogicalPlan {
                     && expression_lists_equal(&left.all_conds, &right.all_conds)
                     && left.physical_table_id == right.physical_table_id
                     && left.prefer_store_type == right.prefer_store_type
+                    && left.tiflash_lm_filter_column_ids == right.tiflash_lm_filter_column_ids
                     && left.is_for_update_read == right.is_for_update_read
             }
             (Self::MemTable(left), Self::MemTable(right)) => {

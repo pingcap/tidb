@@ -26,7 +26,9 @@ use tidb_parser_format::RestoreFlags;
 use tidb_datatype::FieldTypeFlags;
 use tidb_hack::GoCaseCompare;
 use tidb_model::table::ConstraintInfo;
+use tidb_expr::EvalErrorSql;
 use tidb_model::{ColumnInfo, SchemaState};
+use tidb_terror::MysqlError;
 
 use tidb_hack::GoToLower;
 
@@ -50,22 +52,9 @@ pub struct CheckConstraintForeignKey {
     pub has_referential_action: bool,
 }
 
-/// A Go-coded CHECK DDL error shared by both catalog paths.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CheckConstraintError {
-    /// The Go definition the CHECK validation raises (class and code).
-    pub proto: &'static tidb_terror::TerrorError,
-    /// Client-visible message.
-    pub message: String,
-}
-
-impl CheckConstraintError {
-    fn new(proto: &'static tidb_terror::TerrorError, message: impl Into<String>) -> Self {
-        Self {
-            proto,
-            message: message.into(),
-        }
-    }
+/// `proto` with the rendered `message`.
+fn refused(proto: &tidb_terror::TerrorError, message: impl Into<String>) -> MysqlError {
+    MysqlError::from_terror(&proto.gen_with_stack(message))
 }
 
 /// Whether one persisted CHECK constraint depends on `column_name`.
@@ -78,8 +67,8 @@ pub fn uses_column(info: &ConstraintInfo, column_name: &str) -> bool {
 
 /// Go `ErrCantDropColWithCheckConstraint` (3959).
 #[must_use]
-pub fn err_cant_drop_col_with_check_constraint(constraint_name: &str, column_name: &str) -> CheckConstraintError {
-    CheckConstraintError::new(
+pub fn err_cant_drop_col_with_check_constraint(constraint_name: &str, column_name: &str) -> MysqlError {
+    refused(
         &tidb_dbterror::ERR_CANT_DROP_COL_WITH_CHECK_CONSTRAINT,
         format!(
             "Check constraint '{}' uses column '{}', hence column cannot be dropped or renamed.",
@@ -142,7 +131,7 @@ pub fn build_constraint_infos(
     state: SchemaState,
     mode: CheckConstraintBuildMode,
     context: &tidb_metabuild::Context,
-) -> Result<Vec<ConstraintInfo>, CheckConstraintError> {
+) -> Result<Vec<ConstraintInfo>, MysqlError> {
     if checks.is_empty() {
         return Ok(Vec::new());
     }
@@ -170,7 +159,7 @@ pub fn build_constraint_infos(
                 CheckConstraintBuildMode::Alter => name.go_to_lower(),
                 CheckConstraintBuildMode::Create => name.to_owned(),
             };
-            return Err(CheckConstraintError::new(
+            return Err(refused(
                 &tidb_dbterror::ERR_CHECK_CONSTRAINT_DUP_NAME,
                 format!("Duplicate check constraint name '{name}'."),
             ));
@@ -205,48 +194,31 @@ pub fn build_constraint_infos(
             },
         };
         if name.len() > MAX_CONSTRAINT_IDENTIFIER_LEN {
-            return Err(CheckConstraintError::new(
+            return Err(refused(
                 &tidb_dbterror::ERR_TOO_LONG_IDENT,
                 format!("Identifier name '{name}' is too long"),
             ));
         }
         validate_expression_ast(&name, &check.definition.expression)?;
 
-        let resolver = tidb_table::generated_column::TableColumnResolver::with_like_default_escape(
-            &column_names,
-            &column_types,
-            context.get_expr_ctx().get_eval_ctx().time_zone(),
-            context.get_expr_ctx().get_eval_ctx().like_default_escape(),
-        );
-        let built = match tidb_expr::column_resolver::rewrite_expr_resolved(
-            &check.definition.expression,
-            &resolver,
-        ) {
-            Ok(built) => built,
-            Err(error) => {
-                if let Some(missing) = resolver.missing_name() {
-                    column_constraint_references_other(&name, check)?;
-                    return Err(unknown_column(&name, &missing, mode));
+        let dependencies = depended_columns(&check.definition.expression);
+        match &check.in_column {
+            Some(in_column) => check_column_dependencies(&name, in_column, check, &dependencies)?,
+            None => {
+                if let Some(missing) = dependencies.iter().find(|dependency| {
+                    !column_names.iter().any(|column| column.go_lower_eq(dependency))
+                }) {
+                    return Err(unknown_column(&name, missing, mode));
                 }
-                return Err(CheckConstraintError::new(
-                    &tidb_plannererrors::ERR_UNKNOWN,
-                    format!("{error:?}"),
-                ));
             }
-        };
-        if let Some(missing) = resolver.missing_name() {
-            column_constraint_references_other(&name, check)?;
-            return Err(unknown_column(&name, &missing, mode));
         }
-        let dependencies = resolver.dependency_names();
-        column_constraint_references_other(&name, check)?;
         if dependencies.iter().any(|dependency| {
             columns.iter().any(|column| {
                 column.name.original().go_lower_eq(dependency)
                     && column.field_type.has_flag(FieldTypeFlags::AUTO_INCREMENT)
             })
         }) {
-            return Err(CheckConstraintError::new(
+            return Err(refused(
                 &tidb_dbterror::ERR_CHECK_CONSTRAINT_REFERS_AUTO_INCREMENT_COLUMN,
                 format!("Check constraint '{name}' cannot refer to an auto-increment column."),
             ));
@@ -259,7 +231,7 @@ pub fn build_constraint_infos(
                         .iter()
                         .any(|column| column.go_lower_eq(dependency))
                 }) {
-                    return Err(CheckConstraintError::new(
+                    return Err(refused(
                         &tidb_dbterror::ERR_CHECK_CONSTRAINT_USING_FK_REFER_ACTION_COLUMN,
                         format!(
                             "Column '{dependency}' cannot be used in a check constraint '{name}': needed in a foreign key constraint referential action."
@@ -268,11 +240,28 @@ pub fn build_constraint_infos(
                 }
             }
         }
+        let eval_ctx = context.get_expr_ctx().get_eval_ctx();
+        let mut resolver =
+            tidb_table::generated_column::TableColumnResolver::with_like_default_escape(
+                &column_names,
+                &column_types,
+                eval_ctx.time_zone(),
+                eval_ctx.like_default_escape(),
+            )
+            .without_cast_array();
+        if let Some(database) = eval_ctx.current_database() {
+            resolver = resolver.with_current_database(&database);
+        }
+        let built = tidb_expr::column_resolver::rewrite_expr_resolved(
+            &check.definition.expression,
+            &resolver,
+        )
+        .map_err(|error| error.to_mysql_error())?;
         if !built
             .static_type()
             .is_some_and(|field_type| field_type.has_flag(FieldTypeFlags::IS_BOOLEAN))
         {
-            return Err(CheckConstraintError::new(
+            return Err(refused(
                 &tidb_dbterror::ERR_NON_BOOLEAN_EXPR_FOR_CHECK_CONSTRAINT,
                 format!(
                     "An expression of non-boolean type specified to a check constraint '{name}'."
@@ -310,19 +299,18 @@ pub fn build_constraint_infos(
     Ok(infos)
 }
 
-/// Go `createTableInfo`'s column-type check dependency test, which reads the
-/// column names off the AST: a constraint written inside a column definition
-/// may name that column only, whether or not the other names resolve.
-fn column_constraint_references_other(
-    name: &str,
-    check: &CheckConstraintInput,
-) -> Result<(), CheckConstraintError> {
-    struct Names(std::collections::BTreeSet<String>);
+/// Go `findDependentColsInExpr`: the lowercase name of every column the
+/// expression mentions, whether or not it exists.
+fn depended_columns(expression: &Expr) -> Vec<String> {
+    struct Names(Vec<String>);
     impl tidb_ast::Visitor for Names {
         fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
             if let Some(Expr::Column(path)) = node.downcast_ref::<Expr>() {
                 if let Some(column) = path.last() {
-                    self.0.insert(column.go_to_lower());
+                    let column = column.go_to_lower();
+                    if !self.0.contains(&column) {
+                        self.0.push(column);
+                    }
                 }
             }
             false
@@ -332,49 +320,62 @@ fn column_constraint_references_other(
             true
         }
     }
-    let Some(in_column) = &check.in_column else {
-        return Ok(());
-    };
-    let mut expression = check.definition.expression.clone();
-    let mut names = Names(std::collections::BTreeSet::new());
+    let mut expression = expression.clone();
+    let mut names = Names(Vec::new());
     let _ = tidb_ast::Visitable::accept(&mut expression, &mut names);
-    // Go `dependedColsMap[constr.InColumnName]`: the map is keyed by each
-    // name's `.L` while `InColumnName` is the column's `.O`
-    // (`add_column.go:589`), so a column spelled with uppercase fails to
-    // find itself and its CHECK is refused as referring to another column.
-    if names.0.len() > 1 || (names.0.len() == 1 && !names.0.contains(in_column)) {
-        return Err(CheckConstraintError::new(
+    names.0
+}
+
+/// Go `BuildTableInfo`'s dependency test of a CHECK written inside a column
+/// definition: it may name that column only, and one on no column can only
+/// be TRUE or FALSE.
+fn check_column_dependencies(
+    name: &str,
+    in_column: &str,
+    check: &CheckConstraintInput,
+    dependencies: &[String],
+) -> Result<(), MysqlError> {
+    match dependencies {
+        [] if matches!(check.definition.expression, Expr::Bool(_)) => Ok(()),
+        [] => Err(MysqlError::from_terror(&tidb_terror::TerrorError::compatible(
+            tidb_terror::CODE_UNKNOWN,
+            "unsupported expression in check constraint",
+        ))),
+        // Go `dependedColsMap[constr.InColumnName]`: the map is keyed by each
+        // name's `.L` while `InColumnName` is the column's `.O`
+        // (`add_column.go:589`), so a column spelled with uppercase fails to
+        // find itself and its CHECK is refused as referring to another column.
+        [dependency] if dependency == in_column => Ok(()),
+        _ => Err(refused(
             &tidb_dbterror::ERR_COLUMN_CHECK_CONSTRAINT_REFER_OTHER,
             format!("Column check constraint '{name}' references other column."),
-        ));
+        )),
     }
-    Ok(())
 }
 
 fn unknown_column(
     name: &str,
     missing: &str,
     mode: CheckConstraintBuildMode,
-) -> CheckConstraintError {
+) -> MysqlError {
     if mode == CheckConstraintBuildMode::Alter {
-        return CheckConstraintError::new(
+        return refused(
             &tidb_dbterror::ERR_BAD_FIELD,
             format!(
-                "Unknown column '{}' in 'check constraint {name} expression'",
-                missing.go_to_lower()
+                "Unknown column '{missing}' in 'check constraint {name} expression'"
             ),
         );
     }
-    CheckConstraintError::new(
+    refused(
         &tidb_dbterror::ERR_TABLE_CHECK_CONSTRAINT_REFER_UNKNOWN,
         format!("Check constraint '{name}' refers to non-existing column '{missing}'."),
     )
 }
 
-fn validate_expression_ast(name: &str, expression: &Expr) -> Result<(), CheckConstraintError> {
+fn validate_expression_ast(name: &str, expression: &Expr) -> Result<(), MysqlError> {
     struct Checker<'a> {
         name: &'a str,
-        error: Option<CheckConstraintError>,
+        error: Option<MysqlError>,
     }
 
     impl tidb_ast::Visitor for Checker<'_> {
@@ -387,7 +388,7 @@ fn validate_expression_ast(name: &str, expression: &Expr) -> Result<(), CheckCon
             };
             let error = match expression {
                 Expr::UserVar(_) | Expr::SysVar { .. } | Expr::Assign { .. } => {
-                    Some(CheckConstraintError::new(
+                    Some(refused(
                         &tidb_dbterror::ERR_CHECK_CONSTRAINT_VARIABLES,
                         format!(
                             "An expression of a check constraint '{}' cannot refer to a user or system variable.",
@@ -398,7 +399,7 @@ fn validate_expression_ast(name: &str, expression: &Expr) -> Result<(), CheckCon
                 Expr::Subquery(_)
                 | Expr::Exists { .. }
                 | Expr::InSubquery { .. }
-                | Expr::CompareSubquery { .. } => Some(CheckConstraintError::new(
+                | Expr::CompareSubquery { .. } => Some(refused(
                     &tidb_dbterror::ERR_CHECK_CONSTRAINT_FUNC_IS_NOT_ALLOWED,
                     format!(
                         "An expression of a check constraint '{}' contains disallowed function.",
@@ -430,8 +431,8 @@ fn validate_expression_ast(name: &str, expression: &Expr) -> Result<(), CheckCon
     checker.error.map_or(Ok(()), Err)
 }
 
-fn disallowed_named_function(name: &str, function: &str) -> CheckConstraintError {
-    CheckConstraintError::new(
+fn disallowed_named_function(name: &str, function: &str) -> MysqlError {
+    refused(
         &tidb_dbterror::ERR_CHECK_CONSTRAINT_NAMED_FUNC_IS_NOT_ALLOWED,
         format!(
             "An expression of a check constraint '{name}' contains disallowed function: {function}."
@@ -504,7 +505,7 @@ fn duplicate_check_name_matches_create_and_alter_errors() {
             &tidb_metabuild::Context::new([]),
         )
         .unwrap_err();
-        assert_eq!(error.proto, &*tidb_dbterror::ERR_CHECK_CONSTRAINT_DUP_NAME);
+        assert!(error.equal(&tidb_dbterror::ERR_CHECK_CONSTRAINT_DUP_NAME));
         assert_eq!(error.message, format!("Duplicate check constraint name '{expected}'."));
     }
 }

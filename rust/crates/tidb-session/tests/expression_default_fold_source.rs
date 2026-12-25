@@ -13,7 +13,7 @@ use crate::support::byte_lines as strings;
 fn non_function_expression_default_folds() {
     let mut session = Session::new();
     session
-        .run("create table t (id int primary key, v int default (1 + 2))")
+        .run("create table t (id int primary key, v int default (+3))")
         .unwrap();
 
     // SHOW CREATE prints the settled literal, not the expression.

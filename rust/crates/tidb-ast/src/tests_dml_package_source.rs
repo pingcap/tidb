@@ -341,7 +341,6 @@ fn dml_visitor_cover() {
         set_columns: Vec::new(),
         rows: Vec::new(),
         source: None,
-        source_parenthesized: false,
         on_duplicate: Vec::new(),
         row_alias: None,
         column_aliases: Vec::new(),
@@ -363,12 +362,9 @@ fn dml_visitor_cover() {
     let set_opr = SetOprStmt {
         with: None,
         is_in_braces: false,
-        with_before_braces: false,
         terms: Vec::new(),
         order_by: Vec::new(),
         limit: None,
-        outer_order_by: Vec::new(),
-        outer_limit: None,
     };
     check_row(
         "set operation",

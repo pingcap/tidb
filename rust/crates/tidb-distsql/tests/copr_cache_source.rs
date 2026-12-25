@@ -243,9 +243,9 @@ fn test_disable() {
 #[test]
 fn test_cache_value_len() {
     // On the source's 64-bit target this is four 24-byte slice headers and
-    // three 8-byte integers, the Go unsafe.Sizeof value the accounting keeps
+    // four 8-byte integers, the Go unsafe.Sizeof value the accounting keeps
     // whatever the Rust value's own layout is.
-    assert_eq!(tidb_copr::copr_cache::GO_COPR_CACHE_VALUE_SIZE, 120);
+    assert_eq!(tidb_copr::copr_cache::GO_COPR_CACHE_VALUE_SIZE, 128);
 
     let value = CoprCacheValue {
         timestamp: 0x123,
@@ -253,7 +253,7 @@ fn test_cache_value_len() {
         region_data_version: 0x3,
         ..CoprCacheValue::default()
     };
-    assert_eq!(value.len(), 120);
+    assert_eq!(value.len(), 128);
 
     let value = CoprCacheValue {
         key: b"foobar".to_vec(),
@@ -263,7 +263,7 @@ fn test_cache_value_len() {
         region_data_version: 0x3,
         ..CoprCacheValue::default()
     };
-    assert_eq!(value.len(), 120 + value.key.len() + value.data.len());
+    assert_eq!(value.len(), 128 + value.key.len() + value.data.len());
 
     let value = CoprCacheValue {
         key: b"foobar".to_vec(),
@@ -276,7 +276,7 @@ fn test_cache_value_len() {
     };
     assert_eq!(
         value.len(),
-        120 + value.key.len() + value.data.len() + value.page_end.as_ref().unwrap().len()
+        128 + value.key.len() + value.data.len() + value.page_end.as_ref().unwrap().len()
     );
 }
 
@@ -712,4 +712,33 @@ fn cache_close_joins_shared_owner_and_retained_values_survive() {
     assert!(alias.get(b"retained").is_none());
     assert!(!alias.set(b"new".to_vec(), CoprCacheValue::default()));
     assert_eq!(value.data.as_ref(), b"payload");
+}
+
+/// Go stores `slices.Clone(resp.pbResp.Data)`. The response's bytes are a
+/// slice of the connection's receive buffer, which a cached slice of it would
+/// keep whole while the cache counts the slice alone.
+#[test]
+fn a_cached_response_does_not_keep_the_receive_buffer() {
+    let cache = cache();
+    let mut request = CoprocessorRequestEnvelope {
+        data: b"dag".to_vec().into(),
+        ranges: vec![KeyRange { start_key: b"a".to_vec().into(), end_key: b"z".to_vec().into() }].into(),
+        ..CoprocessorRequestEnvelope::default()
+    };
+    let lookup = cache.prepare_request(&mut request, request_context(7, 100)).unwrap();
+    let receive_buffer = prost::bytes::Bytes::from(vec![7; 64 << 10]);
+    let mut response = CoprocessorResponse {
+        data: receive_buffer.slice(100..400),
+        cache_last_version: 9,
+        can_be_cached: true,
+        ..CoprocessorResponse::default()
+    };
+    assert_eq!(
+        cache.handle_response(&mut response, Some(&lookup), response_context(7, 100, false)).unwrap(),
+        CoprCacheResponseOutcome::Stored
+    );
+    cache.wait();
+    drop(response);
+    assert_eq!(cache.get(lookup.key()).unwrap().data.as_ref(), &[7; 300]);
+    assert!(receive_buffer.is_unique());
 }

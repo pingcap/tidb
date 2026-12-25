@@ -29,7 +29,7 @@ pub mod prepared_ast;
 pub mod non_prepared_plan_cache;
 
 // traits
-pub use explain::ExplainCompile;
+pub use explain::{explain_format, ExplainCompile};
 pub use prepared::PrepareExec;
 pub use prepared_ast::{GenerateNewPlanError, PreparedAstCompile};
 pub mod plan_cacheable_checker;
@@ -57,6 +57,10 @@ pub trait CompilerSession: crate::admin::AdminExec + tidb_planner::optimize::Pla
         DriverError,
     >;
 
+
+    /// Go `ResetContextOfStmt`'s `clear(sc.RelatedTableIDs)`: a statement
+    /// starts with no related tables.
+    fn reset_statement_related_table_ids(&self) {}
 
     /// Go `StmtCtx.RelatedTableIDs` as the statement's planner has filled it
     /// so far: every table, view and sequence it resolved.
@@ -103,6 +107,15 @@ pub trait CompilerSession: crate::admin::AdminExec + tidb_planner::optimize::Pla
     /// User-variable AST nodes remain intact so the rewriter can observe inline
     /// assignments' declared types in source order.
     fn bind_variables(&mut self, stmt: &mut tidb_ast::Stmt) -> Result<(), DriverError>;
+    /// Go `GeneratePlanCacheStmtWithAST`'s `destBuilder.Build` for a
+    /// statement whose plan neither PREPARE's query build nor the build its
+    /// privileges are collected from covers: SET, SHOW, DO, EXPLAIN, TRACE
+    /// and CREATE BINDING. The plan is discarded.
+    ///
+    /// # Errors
+    ///
+    /// The build's refusal, or a privilege the statement needs.
+    fn build_prepared_statement(&mut self, stmt: &tidb_ast::Stmt, ctx: &crate::StmtContext) -> Result<(), DriverError>;
     /// Allocates in the namespace shared by SQL PREPARE and COM_STMT_PREPARE.
     fn allocate_prepared_statement_id(&mut self) -> u32;
 /// Go `SessionVars.PreparedStmts`, read.
@@ -189,8 +202,17 @@ pub trait CompilerSession: crate::admin::AdminExec + tidb_planner::optimize::Pla
         ctx: crate::StmtContext,
         stmt: &Stmt,
     ) -> Result<crate::StmtContext, DriverError>;
-    /// Session primitive.
-    fn bind_statement_hints(&mut self, stmt: &Stmt) -> Option<Stmt>;
+    /// Go `Optimize`'s binding step over an EXPLAIN's statement: `TryFastPlan`
+    /// plans no EXPLAIN, so a binding applies to a point read too.
+    fn bind_explained_statement(&mut self, stmt: &Stmt) -> Option<tidb_planner::optimize::SqlBinding>;
+    /// The privileges the statement being prepared needs, from the build
+    /// whose warnings PREPARE reports. A text `PREPARE` (`in_prepare_stmt`)
+    /// builds under its own statement context, the protocol's under `stmt`'s.
+    fn collect_prepared_privileges(
+        &mut self,
+        stmt: &Stmt,
+        in_prepare_stmt: bool,
+    ) -> Result<Vec<crate::table_privilege::TablePrivilegeRequest>, DriverError>;
     /// Go `core.TryAddExtraLimit` under the session's `sql_select_limit`.
     fn try_add_extra_limit(&self, stmt: &mut Stmt);
 

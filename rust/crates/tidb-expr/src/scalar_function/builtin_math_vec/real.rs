@@ -155,7 +155,7 @@ fn logarithm(
 }
 
 fn format_arg(value: f64) -> String {
-    tidb_goruntime::go_strconv::format_float(value, b'f', -1, 64)
+    tidb_go_strconv::format_float(value, b'f', -1, 64)
 }
 
 #[cold]

@@ -31,6 +31,7 @@ use tidb_jemalloc as _;
 pub mod config;
 mod global;
 mod log;
+mod lumberjack;
 pub mod text_encoder;
 mod zap_text_core;
 
@@ -39,8 +40,9 @@ pub use global::{
     debug, error, fatal, get_level, info, l, panic, replace_globals, s, set_level, sync, warn,
     with, GlobalRestore,
 };
+pub use lumberjack::{init_file_log, RotatingFile};
 pub use log::{
-    buffered_write_syncer, init_logger, init_logger_with_write_syncer, init_test_logger,
+    buffered_write_syncer, file_write_syncer, init_logger, init_logger_with_write_syncer, init_test_logger,
     lock_with_timeout, lock_with_timeout_action, Logger, LoggerOptions, MemorySink, SugaredLogger, ZapProperties,
     ZAP_ENCODING_NAME,
 };

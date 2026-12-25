@@ -441,7 +441,7 @@ pub fn build_added_generated_column_with_like_default_escape(
     )
     .map_err(GeneratedDdlError::IllegalFunction)?;
     let mut generated =
-        resolve_generated_expr(expression, stored, names, types, zone, like_default_escape)?;
+        resolve_generated_expr(expression, stored, names, types, zone, like_default_escape, None)?;
     generated.expr_text = expression
         .restore_with_flags_and_string_charset(generated_restore_flags(), connection_charset);
     Ok(generated)
@@ -488,8 +488,7 @@ pub fn normalize_generated_column_week_mode(default_week_format: i64, expr: &tid
 /// Go `checkGeneratedColumnExprs` (2cceb0728ea): builds new generated
 /// expressions against the table's public column types before the DDL
 /// persists them, over a flat schema so an older invalid virtual expression
-/// does not block replacing it. A form this port's builder does not build
-/// yet is left to the later build, as before.
+/// does not block replacing it.
 ///
 /// # Errors
 /// Go `BuildSimpleExpr`'s error, such as 3146 for a non-JSON argument.
@@ -502,20 +501,27 @@ pub fn check_generated_column_exprs(
     if exprs.is_empty() {
         return Ok(());
     }
-    let (names, types): (Vec<String>, Vec<FieldType>) = table
+    let columns: Vec<_> = table
         .columns
         .iter_deref()
         .filter(|column| column.read().state == tidb_model::SchemaState::PUBLIC)
+        .collect();
+    let (names, types): (Vec<String>, Vec<FieldType>) = columns
+        .iter()
         .map(|column| {
             let column = column.read();
             (column.name.original().to_owned(), column.field_type.clone())
         })
         .unzip();
+    let defaults = |offset: usize, zone: &tidb_datatype::SessionTimeZone| {
+        tidb_table::table_from_meta::default_value_from_meta(
+            table.name.original(),
+            &columns[offset].read(),
+            zone,
+        )
+    };
     for expr in exprs {
-        match resolve_generated_expr(expr, false, &names, &types, zone, like_default_escape) {
-            Ok(_) | Err(GeneratedDdlError::Unbuildable(_)) => {}
-            Err(error) => return Err(error),
-        }
+        resolve_generated_expr(expr, false, &names, &types, zone, like_default_escape, Some(&defaults))?;
     }
     Ok(())
 }

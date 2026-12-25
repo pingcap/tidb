@@ -65,27 +65,9 @@ pub mod labels {
     pub const UNDETERMINED: &str = "undetermined";
 }
 
-fn register<C: prometheus::core::Collector + Clone + 'static>(
-    collector: prometheus::Result<C>,
-) -> C {
-    let collector = collector.expect("valid server metric definition");
-    if let Err(error) = prometheus::default_registry().register(Box::new(collector.clone())) {
-        // A duplicate metric family must not take the node down: the first
-        // registration keeps serving the family, so the data Go would
-        // export is still exported. Warn once at startup instead.
-        let names: Vec<String> = collector
-            .desc()
-            .iter()
-            .map(|desc| desc.fq_name.to_owned())
-            .collect();
-        eprintln!("[[server metric skipped as already registered: {error:?} for {names:?}]]");
-    }
-    collector
-}
-
 /// Go `metrics.PacketIOCounter`.
 pub static PACKET_IO_BYTES: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    register(IntCounterVec::new(
+    crate::register(IntCounterVec::new(
         Opts::new(
             "tidb_server_packet_io_bytes",
             "Counters of packet IO bytes.",
@@ -99,7 +81,7 @@ pub static PACKET_IO_BYTES: LazyLock<IntCounterVec> = LazyLock::new(|| {
 /// Observed per statement (per command) from every worker: sharded per
 /// thread, exported as Go's histogram vector.
 pub static QUERY_DURATION_HISTOGRAM: LazyLock<tikv_client::metrics::ShardedHistogramVec> = LazyLock::new(|| {
-    register(tikv_client::metrics::ShardedHistogramVec::new(
+    crate::register(tikv_client::metrics::ShardedHistogramVec::new(
         HistogramOpts::new(
             "tidb_server_handle_query_duration_seconds",
             "Bucketed histogram of processing time (s) of individual SQL statements.",
@@ -114,7 +96,7 @@ pub static QUERY_DURATION_HISTOGRAM: LazyLock<tikv_client::metrics::ShardedHisto
 /// Observed per statement (per command) from every worker: sharded per
 /// thread, exported as Go's histogram vector.
 pub static COMMAND_DURATION_HISTOGRAM: LazyLock<tikv_client::metrics::ShardedHistogramVec> = LazyLock::new(|| {
-    register(tikv_client::metrics::ShardedHistogramVec::new(
+    crate::register(tikv_client::metrics::ShardedHistogramVec::new(
         HistogramOpts::new(
             "tidb_server_handle_command_duration_seconds",
             "Bucketed histogram of processing time (s) of handled commands and restricted SQL operations.",
@@ -126,7 +108,7 @@ pub static COMMAND_DURATION_HISTOGRAM: LazyLock<tikv_client::metrics::ShardedHis
 
 /// Go `metrics.QueryRPCHistogram`.
 pub static QUERY_STATEMENT_RPC_COUNT: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_server_query_statement_rpc_count",
             "Bucketed histogram of execution rpc count of handled query statements.",
@@ -138,7 +120,7 @@ pub static QUERY_STATEMENT_RPC_COUNT: LazyLock<HistogramVec> = LazyLock::new(|| 
 
 /// Go `metrics.QueryProcessedKeyHistogram`.
 pub static QUERY_STATEMENT_PROCESSED_KEYS: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_server_query_statement_processed_keys",
             "Bucketed histogram of processed key count during the scan of handled query statements.",
@@ -150,7 +132,7 @@ pub static QUERY_STATEMENT_PROCESSED_KEYS: LazyLock<HistogramVec> = LazyLock::ne
 
 /// Go `metrics.IARemoteReadSegmentCount`.
 pub static IA_REMOTE_READ_SEGMENT_COUNT: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    register(IntCounterVec::new(
+    crate::register(IntCounterVec::new(
         Opts::new(
             "tidb_server_ia_remote_read_segment_count",
             "Counter of IA remote read segments observed by TiDB.",
@@ -161,7 +143,7 @@ pub static IA_REMOTE_READ_SEGMENT_COUNT: LazyLock<IntCounterVec> = LazyLock::new
 
 /// Go `metrics.IARemoteReadSegmentSize`.
 pub static IA_REMOTE_READ_SEGMENT_SIZE_BYTES: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    register(IntCounterVec::new(
+    crate::register(IntCounterVec::new(
         Opts::new(
             "tidb_server_ia_remote_read_segment_size_bytes",
             "Counter of IA remote read segment bytes observed by TiDB.",
@@ -172,7 +154,7 @@ pub static IA_REMOTE_READ_SEGMENT_SIZE_BYTES: LazyLock<IntCounterVec> = LazyLock
 
 /// Go `metrics.IARemoteReadSegmentWaitDuration`.
 pub static IA_REMOTE_READ_SEGMENT_WAIT_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_server_ia_remote_read_segment_wait_duration_seconds",
             "Bucketed histogram of IA remote read segment wait time observed by TiDB.",
@@ -184,7 +166,7 @@ pub static IA_REMOTE_READ_SEGMENT_WAIT_DURATION: LazyLock<HistogramVec> = LazyLo
 
 /// Go `metrics.ConnGauge`.
 pub static CONN_GAUGE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
-    register(IntGaugeVec::new(
+    crate::register(IntGaugeVec::new(
         Opts::new("tidb_server_connections", "Number of connections."),
         &[labels::RESOURCE_GROUP],
     ))
@@ -194,7 +176,7 @@ pub static CONN_GAUGE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
 /// `pkg/server/metrics` `DisconnectNormal` / `DisconnectByClientWithError` /
 /// `DisconnectErrorUndetermined`.
 pub static DISCONNECTION_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    register(IntCounterVec::new(
+    crate::register(IntCounterVec::new(
         Opts::new(
             "tidb_server_disconnection_total",
             "Counter of connections disconnected.",
@@ -205,7 +187,7 @@ pub static DISCONNECTION_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
 
 /// Go `metrics.PreparedStmtGauge`.
 pub static PREPARED_STMTS: LazyLock<IntGauge> = LazyLock::new(|| {
-    register(IntGauge::new(
+    crate::register(IntGauge::new(
         "tidb_server_prepared_stmts",
         "number of prepared statements.",
     ))
@@ -213,7 +195,7 @@ pub static PREPARED_STMTS: LazyLock<IntGauge> = LazyLock::new(|| {
 
 /// Go `metrics.ExecuteErrorCounter`.
 pub static EXECUTE_ERROR_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    register(IntCounterVec::new(
+    crate::register(IntCounterVec::new(
         Opts::new(
             "tidb_server_execute_error_total",
             "Counter of execute errors.",
@@ -224,7 +206,7 @@ pub static EXECUTE_ERROR_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
 
 /// Go `metrics.CriticalErrorCounter`.
 pub static CRITICAL_ERROR_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
-    register(IntCounter::new(
+    crate::register(IntCounter::new(
         "tidb_server_critical_error_total",
         "Counter of critical errors.",
     ))
@@ -233,7 +215,7 @@ pub static CRITICAL_ERROR_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
 /// Go `metrics.ServerEventCounter`, with Go's event label values
 /// `ServerStart` / `ServerStop` / `EventKill`.
 pub static EVENT_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    register(IntCounterVec::new(
+    crate::register(IntCounterVec::new(
         Opts::new("tidb_server_event_total", "Counter of tidb-server event."),
         &[labels::TYPE],
     ))
@@ -241,7 +223,7 @@ pub static EVENT_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
 
 /// Go `metrics.TimeJumpBackCounter`.
 pub static TIME_JUMP_BACK_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
-    register(IntCounter::new(
+    crate::register(IntCounter::new(
         "tidb_monitor_time_jump_back_total",
         "Counter of system time jumps backward.",
     ))
@@ -249,7 +231,7 @@ pub static TIME_JUMP_BACK_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
 
 /// Go `metrics.ReadFromTableCacheCounter`.
 pub static READ_FROM_TABLECACHE_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
-    register(IntCounter::new(
+    crate::register(IntCounter::new(
         "tidb_server_read_from_tablecache_total",
         "Counter of query read from table cache.",
     ))
@@ -257,7 +239,7 @@ pub static READ_FROM_TABLECACHE_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
 
 /// Go `metrics.HandShakeErrorCounter`.
 pub static HANDSHAKE_ERROR_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
-    register(IntCounter::new(
+    crate::register(IntCounter::new(
         "tidb_server_handshake_error_total",
         "Counter of hand shake error.",
     ))
@@ -268,7 +250,7 @@ pub use tikv_client::metrics::ShardedHistogram;
 
 /// Go `metrics.GetTokenDurationHistogram`.
 pub static GET_TOKEN_DURATION_SECONDS: LazyLock<tikv_client::metrics::ShardedHistogram> = LazyLock::new(|| {
-    register(tikv_client::metrics::ShardedHistogram::with_opts(
+    crate::register(tikv_client::metrics::ShardedHistogram::with_opts(
         HistogramOpts::new(
             "tidb_server_get_token_duration_seconds",
             "Duration (us) for getting token, it should be small until concurrency limit is reached.",
@@ -279,7 +261,7 @@ pub static GET_TOKEN_DURATION_SECONDS: LazyLock<tikv_client::metrics::ShardedHis
 
 /// Go `metrics.NumOfMultiQueryHistogram`.
 pub static MULTI_QUERY_NUM: LazyLock<Histogram> = LazyLock::new(|| {
-    register(Histogram::with_opts(
+    crate::register(Histogram::with_opts(
         HistogramOpts::new(
             "tidb_server_multi_query_num",
             "The number of queries contained in a multi-query statement.",
@@ -290,7 +272,7 @@ pub static MULTI_QUERY_NUM: LazyLock<Histogram> = LazyLock::new(|| {
 
 /// Go `metrics.TotalQueryProcHistogram`.
 pub static SLOW_QUERY_PROCESS_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_server_slow_query_process_duration_seconds",
             "Bucketed histogram of processing time (s) of of slow queries.",
@@ -302,7 +284,7 @@ pub static SLOW_QUERY_PROCESS_DURATION: LazyLock<HistogramVec> = LazyLock::new(|
 
 /// Go `metrics.TotalCopProcHistogram`.
 pub static SLOW_QUERY_COP_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_server_slow_query_cop_duration_seconds",
             "Bucketed histogram of all cop processing time (s) of of slow queries.",
@@ -314,7 +296,7 @@ pub static SLOW_QUERY_COP_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
 
 /// Go `metrics.TotalCopWaitHistogram`.
 pub static SLOW_QUERY_WAIT_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_server_slow_query_wait_duration_seconds",
             "Bucketed histogram of all cop waiting time (s) of of slow queries.",
@@ -326,7 +308,7 @@ pub static SLOW_QUERY_WAIT_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
 
 /// Go `metrics.CopMVCCRatioHistogram`.
 pub static SLOW_QUERY_COP_MVCC_RATIO: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_server_slow_query_cop_mvcc_ratio",
             "Bucketed histogram of all cop total keys / processed keys in slow queries.",
@@ -338,7 +320,7 @@ pub static SLOW_QUERY_COP_MVCC_RATIO: LazyLock<HistogramVec> = LazyLock::new(|| 
 
 /// Go `metrics.SlowQueryCounter`.
 pub static SLOW_QUERY_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    register(IntCounterVec::new(
+    crate::register(IntCounterVec::new(
         Opts::new("tidb_server_slow_query_total", "Counter of slow queries."),
         &[labels::SQL_TYPE],
     ))
@@ -346,7 +328,7 @@ pub static SLOW_QUERY_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
 
 /// Go `metrics.MaxProcs`, which `cgmon` sets.
 pub static MAXPROCS: LazyLock<prometheus::Gauge> = LazyLock::new(|| {
-    register(prometheus::Gauge::new(
+    crate::register(prometheus::Gauge::new(
         "tidb_server_maxprocs",
         "The value of GOMAXPROCS.",
     ))
@@ -354,12 +336,12 @@ pub static MAXPROCS: LazyLock<prometheus::Gauge> = LazyLock::new(|| {
 
 /// Go `metrics.GOGC`.
 pub static GOGC: LazyLock<IntGauge> =
-    LazyLock::new(|| register(IntGauge::new("tidb_server_gogc", "The value of GOGC")));
+    LazyLock::new(|| crate::register(IntGauge::new("tidb_server_gogc", "The value of GOGC")));
 
 /// Go `metrics.ConnIdleDurationHistogram`: observed at every command from
 /// every worker, so sharded per thread and exported as Go's vector.
 pub static CONN_IDLE_DURATION: LazyLock<tikv_client::metrics::ShardedHistogramVec> = LazyLock::new(|| {
-    register(tikv_client::metrics::ShardedHistogramVec::new(
+    crate::register(tikv_client::metrics::ShardedHistogramVec::new(
         HistogramOpts::new(
             "tidb_server_conn_idle_duration_seconds",
             "Bucketed histogram of connection idle time (s).",
@@ -371,7 +353,7 @@ pub static CONN_IDLE_DURATION: LazyLock<tikv_client::metrics::ShardedHistogramVe
 
 /// Go `metrics.ServerInfo`.
 pub static SERVER_INFO: LazyLock<IntGaugeVec> = LazyLock::new(|| {
-    register(IntGaugeVec::new(
+    crate::register(IntGaugeVec::new(
         Opts::new(
             "tidb_server_info",
             "Indicate the tidb server info, and the value is the start timestamp (s).",
@@ -382,7 +364,7 @@ pub static SERVER_INFO: LazyLock<IntGaugeVec> = LazyLock::new(|| {
 
 /// Go `metrics.TokenGauge`.
 pub static TOKENS: LazyLock<IntGauge> = LazyLock::new(|| {
-    register(IntGauge::new(
+    crate::register(IntGauge::new(
         "tidb_server_tokens",
         "The number of concurrent executing session",
     ))
@@ -390,7 +372,7 @@ pub static TOKENS: LazyLock<IntGauge> = LazyLock::new(|| {
 
 /// Go `metrics.ConfigStatus`.
 pub static CONFIG_STATUS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
-    register(IntGaugeVec::new(
+    crate::register(IntGaugeVec::new(
         Opts::new(
             "tidb_config_status",
             "Status of the TiDB server configurations.",
@@ -401,7 +383,7 @@ pub static CONFIG_STATUS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
 
 /// Go `metrics.TiFlashQueryTotalCounter`.
 pub static TIFLASH_QUERY_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    register(IntCounterVec::new(
+    crate::register(IntCounterVec::new(
         Opts::new(
             "tidb_server_tiflash_query_total",
             "Counter of TiFlash queries.",
@@ -412,7 +394,7 @@ pub static TIFLASH_QUERY_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
 
 /// Go `metrics.TiFlashFailedMPPStoreState`.
 pub static TIFLASH_FAILED_STORE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
-    register(IntGaugeVec::new(
+    crate::register(IntGaugeVec::new(
         Opts::new(
             "tidb_server_tiflash_failed_store",
             "Statues of failed tiflash mpp store,-1 means detector heartbeat,0 means reachable,1 means abnormal.",
@@ -423,7 +405,7 @@ pub static TIFLASH_FAILED_STORE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
 
 /// Go `metrics.PDAPIExecutionHistogram`.
 pub static PD_API_EXECUTION_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_server_pd_api_execution_duration_seconds",
             "Bucketed histogram of all pd api execution time (s)",
@@ -435,7 +417,7 @@ pub static PD_API_EXECUTION_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| 
 
 /// Go `metrics.PDAPIRequestCounter`.
 pub static PD_API_REQUEST_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    register(IntCounterVec::new(
+    crate::register(IntCounterVec::new(
         Opts::new(
             "tidb_server_pd_api_request_total",
             "Counter of the pd http api requests",
@@ -446,7 +428,7 @@ pub static PD_API_REQUEST_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
 
 /// Go `metrics.CPUProfileCounter`.
 pub static CPU_PROFILE_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
-    register(IntCounter::new(
+    crate::register(IntCounter::new(
         "tidb_server_cpu_profile_total",
         "Counter of cpu profile requests.",
     ))
@@ -454,7 +436,7 @@ pub static CPU_PROFILE_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
 
 /// Go `metrics.LoadTableCacheDurationHistogram`.
 pub static LOAD_TABLE_CACHE_SECONDS: LazyLock<Histogram> = LazyLock::new(|| {
-    register(Histogram::with_opts(
+    crate::register(Histogram::with_opts(
         HistogramOpts::new(
             "tidb_server_load_table_cache_seconds",
             "Bucketed histogram of loading table cache time (s).",
@@ -465,7 +447,7 @@ pub static LOAD_TABLE_CACHE_SECONDS: LazyLock<Histogram> = LazyLock::new(|| {
 
 /// Go `metrics.RCCheckTSWriteConfilictCounter`.
 pub static RC_CHECK_TS_CONFLICT_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    register(IntCounterVec::new(
+    crate::register(IntCounterVec::new(
         Opts::new(
             "tidb_server_rc_check_ts_conflict_total",
             "Counter of write conflict error on RC check TS.",
@@ -476,7 +458,7 @@ pub static RC_CHECK_TS_CONFLICT_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|
 
 /// Go `metrics.MemoryLimit`, which `cgmon` sets.
 pub static MEMORY_QUOTA_BYTES: LazyLock<prometheus::Gauge> = LazyLock::new(|| {
-    register(prometheus::Gauge::new(
+    crate::register(prometheus::Gauge::new(
         "tidb_server_memory_quota_bytes",
         "The value of memory quota bytes.",
     ))
@@ -484,7 +466,7 @@ pub static MEMORY_QUOTA_BYTES: LazyLock<prometheus::Gauge> = LazyLock::new(|| {
 
 /// Go `metrics.InternalSessions`.
 pub static INTERNAL_SESSIONS: LazyLock<IntGauge> = LazyLock::new(|| {
-    register(IntGauge::new(
+    crate::register(IntGauge::new(
         "tidb_server_internal_sessions",
         "Number of internal sessions.",
     ))
@@ -492,7 +474,7 @@ pub static INTERNAL_SESSIONS: LazyLock<IntGauge> = LazyLock::new(|| {
 
 /// Go `metrics.ActiveUser`.
 pub static ACTIVE_USERS: LazyLock<IntGauge> = LazyLock::new(|| {
-    register(IntGauge::new(
+    crate::register(IntGauge::new(
         "tidb_server_active_users",
         "Number of active users.",
     ))
@@ -500,7 +482,7 @@ pub static ACTIVE_USERS: LazyLock<IntGauge> = LazyLock::new(|| {
 
 /// Go `metrics.TLSVersion`.
 pub static TLS_VERSION: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    register(IntCounterVec::new(
+    crate::register(IntCounterVec::new(
         Opts::new("tidb_server_tls_version", "TLS version of the connections."),
         &["version"],
     ))
@@ -508,7 +490,7 @@ pub static TLS_VERSION: LazyLock<IntCounterVec> = LazyLock::new(|| {
 
 /// Go `metrics.TLSCipher`.
 pub static TLS_CIPHER: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    register(IntCounterVec::new(
+    crate::register(IntCounterVec::new(
         Opts::new("tidb_server_tls_cipher", "TLS cipher of the connections."),
         &["cipher"],
     ))
@@ -519,7 +501,7 @@ pub use crate::panic::PANIC_TOTAL;
 
 /// Go `metrics.MemoryUsage` (`pkg/metrics/metrics.go:129`).
 pub static MEMORY_USAGE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
-    register(IntGaugeVec::new(
+    crate::register(IntGaugeVec::new(
         Opts::new("tidb_server_memory_usage", "Memory Usage"),
         &[labels::MODULE, labels::TYPE],
     ))
@@ -534,7 +516,7 @@ pub fn execute_error_to_label(identity: Option<tidb_terror::TerrorIdentity>) -> 
 
 /// Go `BindingCacheHitCounter` (`pkg/metrics`).
 pub static TIDB_SERVER_BINDING_CACHE_HIT_TOTAL: LazyLock<Counter> = LazyLock::new(|| {
-    register(Counter::new(
+    crate::register(Counter::new(
         "tidb_server_binding_cache_hit_total",
         "Counter of binding cache hit.",
     ))
@@ -548,7 +530,7 @@ pub use crate::bindinfo::BINDING_CACHE_MEM_USAGE as TIDB_SERVER_BINDING_CACHE_ME
 
 /// Go `BindingCacheMissCounter` (`pkg/metrics`).
 pub static TIDB_SERVER_BINDING_CACHE_MISS_TOTAL: LazyLock<Counter> = LazyLock::new(|| {
-    register(Counter::new(
+    crate::register(Counter::new(
         "tidb_server_binding_cache_miss_total",
         "Counter of binding cache miss.",
     ))
@@ -559,7 +541,7 @@ pub use crate::bindinfo::BINDING_CACHE_NUM_BINDINGS as TIDB_SERVER_BINDING_CACHE
 
 /// Go `RunawayCheckerCounter` (`pkg/metrics`).
 pub static TIDB_SERVER_QUERY_RUNAWAY_CHECK: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new("tidb_server_query_runaway_check", "Counter of query triggering runaway check."),
         &["resource_group", "type", "action"],
     ))
@@ -567,7 +549,7 @@ pub static TIDB_SERVER_QUERY_RUNAWAY_CHECK: LazyLock<CounterVec> = LazyLock::new
 
 /// Go `RunawayFlusherBatchSizeHistogram` (`pkg/metrics`).
 pub static TIDB_SERVER_RUNAWAY_FLUSHER_BATCH_SIZE: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new("tidb_server_runaway_flusher_batch_size", "Batch size of runaway flusher operations.")
             // 1, 2, 4, ..., 512
             .buckets(prometheus::exponential_buckets(1.0, 2.0, 10).expect("valid buckets")),
@@ -577,7 +559,7 @@ pub static TIDB_SERVER_RUNAWAY_FLUSHER_BATCH_SIZE: LazyLock<HistogramVec> = Lazy
 
 /// Go `RunawayFlusherDurationHistogram` (`pkg/metrics`).
 pub static TIDB_SERVER_RUNAWAY_FLUSHER_DURATION_SECONDS: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_server_runaway_flusher_duration_seconds",
             "Duration of runaway flusher operations in seconds.",
@@ -590,7 +572,7 @@ pub static TIDB_SERVER_RUNAWAY_FLUSHER_DURATION_SECONDS: LazyLock<HistogramVec> 
 
 /// Go `RunawayFlusherIntervalHistogram` (`pkg/metrics`).
 pub static TIDB_SERVER_RUNAWAY_FLUSHER_INTERVAL_SECONDS: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_server_runaway_flusher_interval_seconds",
             "Interval between runaway flusher operations in seconds.",
@@ -603,7 +585,7 @@ pub static TIDB_SERVER_RUNAWAY_FLUSHER_INTERVAL_SECONDS: LazyLock<HistogramVec> 
 
 /// Go `RunawaySyncerDurationHistogram` (`pkg/metrics`).
 pub static TIDB_SERVER_RUNAWAY_SYNCER_DURATION_SECONDS: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_server_runaway_syncer_duration_seconds",
             "Duration of runaway syncer read operations in seconds.",
@@ -616,7 +598,7 @@ pub static TIDB_SERVER_RUNAWAY_SYNCER_DURATION_SECONDS: LazyLock<HistogramVec> =
 
 /// Go `RunawaySyncerIntervalHistogram` (`pkg/metrics`).
 pub static TIDB_SERVER_RUNAWAY_SYNCER_INTERVAL_SECONDS: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_server_runaway_syncer_interval_seconds",
             "Interval between runaway syncer read operations in seconds.",
@@ -629,7 +611,7 @@ pub static TIDB_SERVER_RUNAWAY_SYNCER_INTERVAL_SECONDS: LazyLock<HistogramVec> =
 
 /// Go `RunawayFlusherAddCounter` (`pkg/metrics`).
 pub static TIDB_SERVER_RUNAWAY_FLUSHER_ADD_TOTAL: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new(
             "tidb_server_runaway_flusher_add_total",
             "Counter of records added to runaway flusher.",
@@ -640,7 +622,7 @@ pub static TIDB_SERVER_RUNAWAY_FLUSHER_ADD_TOTAL: LazyLock<CounterVec> = LazyLoc
 
 /// Go `RunawayFlusherCounter` (`pkg/metrics`).
 pub static TIDB_SERVER_RUNAWAY_FLUSHER_TOTAL: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new(
             "tidb_server_runaway_flusher_total",
             "Counter of runaway flusher operations.",
@@ -651,7 +633,7 @@ pub static TIDB_SERVER_RUNAWAY_FLUSHER_TOTAL: LazyLock<CounterVec> = LazyLock::n
 
 /// Go `RunawaySyncerCheckpoint` (`pkg/metrics`).
 pub static TIDB_SERVER_RUNAWAY_SYNCER_CHECKPOINT: LazyLock<GaugeVec> = LazyLock::new(|| {
-    register(GaugeVec::new(
+    crate::register(GaugeVec::new(
         Opts::new("tidb_server_runaway_syncer_checkpoint", "Current lower-bound checkpoint of runaway syncer: Unix milliseconds of the next scan window for start_time (watch) or done_time (watch_done)."),
         &["type"],
     ))
@@ -659,7 +641,7 @@ pub static TIDB_SERVER_RUNAWAY_SYNCER_CHECKPOINT: LazyLock<GaugeVec> = LazyLock:
 
 /// Go `RunawaySyncerCounter` (`pkg/metrics`).
 pub static TIDB_SERVER_RUNAWAY_SYNCER_TOTAL: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new(
             "tidb_server_runaway_syncer_total",
             "Counter of runaway syncer operations.",
@@ -670,7 +652,7 @@ pub static TIDB_SERVER_RUNAWAY_SYNCER_TOTAL: LazyLock<CounterVec> = LazyLock::ne
 
 /// Go `TTLEventCounter` (`pkg/metrics`).
 pub static TIDB_SERVER_TTL_EVENT_COUNT: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new("tidb_server_ttl_event_count", "Counter of ttl event."),
         &["type"],
     ))
@@ -678,7 +660,7 @@ pub static TIDB_SERVER_TTL_EVENT_COUNT: LazyLock<CounterVec> = LazyLock::new(|| 
 
 /// Go `TTLInsertRowsCounter` (`pkg/metrics`).
 pub static TIDB_SERVER_TTL_INSERT_ROWS: LazyLock<Counter> = LazyLock::new(|| {
-    register(Counter::new(
+    crate::register(Counter::new(
         "tidb_server_ttl_insert_rows",
         "The count of TTL rows inserted",
     ))
@@ -686,7 +668,7 @@ pub static TIDB_SERVER_TTL_INSERT_ROWS: LazyLock<Counter> = LazyLock::new(|| {
 
 /// Go `TTLJobStatus` (`pkg/metrics`).
 pub static TIDB_SERVER_TTL_JOB_STATUS: LazyLock<GaugeVec> = LazyLock::new(|| {
-    register(GaugeVec::new(
+    crate::register(GaugeVec::new(
         Opts::new(
             "tidb_server_ttl_job_status",
             "The jobs count in the specified status",
@@ -697,7 +679,7 @@ pub static TIDB_SERVER_TTL_JOB_STATUS: LazyLock<GaugeVec> = LazyLock::new(|| {
 
 /// Go `TTLPhaseTime` (`pkg/metrics`).
 pub static TIDB_SERVER_TTL_PHASE_TIME: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new("tidb_server_ttl_phase_time", "The time spent in each phase"),
         &["phase", "type"],
     ))
@@ -705,7 +687,7 @@ pub static TIDB_SERVER_TTL_PHASE_TIME: LazyLock<CounterVec> = LazyLock::new(|| {
 
 /// Go `TTLProcessedExpiredRowsCounter` (`pkg/metrics`).
 pub static TIDB_SERVER_TTL_PROCESSED_EXPIRED_ROWS: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new(
             "tidb_server_ttl_processed_expired_rows",
             "The count of expired rows processed in TTL jobs",
@@ -716,7 +698,7 @@ pub static TIDB_SERVER_TTL_PROCESSED_EXPIRED_ROWS: LazyLock<CounterVec> = LazyLo
 
 /// Go `TTLTaskStatus` (`pkg/metrics`).
 pub static TIDB_SERVER_TTL_TASK_STATUS: LazyLock<GaugeVec> = LazyLock::new(|| {
-    register(GaugeVec::new(
+    crate::register(GaugeVec::new(
         Opts::new(
             "tidb_server_ttl_task_status",
             "The tasks count in the specified status",
@@ -727,7 +709,7 @@ pub static TIDB_SERVER_TTL_TASK_STATUS: LazyLock<GaugeVec> = LazyLock::new(|| {
 
 /// Go `TTLWatermarkDelay` (`pkg/metrics`).
 pub static TIDB_SERVER_TTL_WATERMARK_DELAY: LazyLock<GaugeVec> = LazyLock::new(|| {
-    register(GaugeVec::new(
+    crate::register(GaugeVec::new(
         Opts::new(
             "tidb_server_ttl_watermark_delay",
             "Bucketed delay time in seconds for TTL tables.",
@@ -738,7 +720,7 @@ pub static TIDB_SERVER_TTL_WATERMARK_DELAY: LazyLock<GaugeVec> = LazyLock::new(|
 
 /// Go `TTLQueryDuration` (`pkg/metrics/ttl.go`).
 pub static TTL_QUERY_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_server_ttl_query_duration",
             "Bucketed histogram of processing time (s) of handled TTL queries.",

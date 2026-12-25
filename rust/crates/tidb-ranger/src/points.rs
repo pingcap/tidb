@@ -413,7 +413,7 @@ impl std::fmt::Display for PointBuilderError {
         match self {
             Self::Unsupported(message) => f.write_str(message),
             Self::Value(error) => error.fmt(f),
-            Self::Eval(error) => write!(f, "{error:?}"),
+            Self::Eval(error) => f.write_str(&tidb_expr::EvalErrorSql::to_mysql_error(error).error_string()),
             Self::Terror(error) => f.write_str(error.message()),
             Self::InvalidTimestampRange => f.write_str("invalid TIMESTAMP range endpoint"),
         }

@@ -30,7 +30,8 @@ impl<'sql> Parser<'sql> {
         self.is_kw_at(offset, kw::SELECT)
             || self.is_kw_at(offset, kw::WITH)
             || self.is_kw_at(offset, kw::TABLE)
-            || self.is_kw_at(offset, kw::VALUES)
+            // `VALUES(a)` is the function.
+            || (self.is_kw_at(offset, kw::VALUES) && self.is_kw_at(offset + 1, kw::ROW))
     }
 
     pub(crate) fn starts_parenthesized_query(&self) -> bool {
@@ -38,11 +39,46 @@ impl<'sql> Parser<'sql> {
         offset > 0 && self.is_query_start_at(offset)
     }
 
+    /// The syntax error of parentheses that hold no query, where only a query
+    /// can be.
+    pub(crate) fn err_no_query(&self) -> crate::ParseError {
+        let mut n = self.open_parens_len();
+        if self.is_kw_at(n, kw::VALUES) {
+            n += 1;
+        }
+        self.err_at(n, "expected a query")
+    }
+
+    /// Whether the parentheses that open here in an expression hold a query:
+    /// from the innermost pair out, each inner pair must be followed by the
+    /// tail or set operator of the query around it. `((SELECT 1) UNION
+    /// SELECT 2)` does, `((SELECT 1) + 1)` does not, and `((SELECT 1))` is a
+    /// parenthesized subquery.
+    pub(crate) fn starts_subquery(&self) -> bool {
+        let depth = self.open_parens_len();
+        if depth == 0 || !self.is_query_start_at(depth) {
+            return false;
+        }
+        (1..depth).rev().all(|level| {
+            self.matching_paren_offset(level).is_some_and(|close| {
+                [
+                    kw::ORDER,
+                    kw::LIMIT,
+                    kw::OFFSET,
+                    kw::FETCH,
+                    kw::UNION,
+                    kw::EXCEPT,
+                    kw::INTERSECT,
+                ]
+                .into_iter()
+                .any(|keyword| self.is_kw_at(close + 1, keyword))
+            })
+        })
+    }
+
     pub(crate) fn parse_statement(&mut self) -> PResult<Stmt> {
         self.skip_semicolons();
-        if self.is_kw(kw::SLOW) {
-            self.parse_slow_query_statement()
-        } else if self.is_kw(kw::PLAN) && self.is_kw_at(1, kw::REPLAYER) {
+        if self.is_kw(kw::PLAN) && self.is_kw_at(1, kw::REPLAYER) {
             self.parse_plan_replayer_dump_explain()
         } else if self.is_kw(kw::TRACE) {
             Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::Trace(
@@ -76,9 +112,9 @@ impl<'sql> Parser<'sql> {
             self.advance();
             self.advance();
             Ok(Stmt::Admin(tidb_ast::NodeBox::new(
-                AdminStmt::DropStatistics(self.bumped_table_name()),
+                AdminStmt::DropStatistics(self.parse_identifier()?),
             )))
-        } else if self.is_kw(kw::SET) && self.is_kw_at(1, kw::CONFIG) {
+        } else if self.is_kw(kw::SET) && self.is_kw_at(1, kw::CONFIG) && !self.names_variable_at(1) {
             Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::SetConfig(
                 Box::new(self.parse_set_config()?),
             ))))
@@ -89,11 +125,7 @@ impl<'sql> Parser<'sql> {
             self.advance();
             self.advance();
             self.advance();
-            let token = self.bump();
-            let job_id = token
-                .text
-                .parse::<i64>()
-                .map_err(|_| self.err_here("expected distribution job ID"))?;
+            let job_id = self.parse_int64_num()?;
             Ok(Stmt::Admin(tidb_ast::NodeBox::new(
                 AdminStmt::CancelDistributionJob(job_id),
             )))
@@ -149,7 +181,9 @@ impl<'sql> Parser<'sql> {
                 self.advance();
                 tables.push(self.parse_table_name()?);
             }
-            let global = if self.is_kw(kw::GLOBAL) {
+            // GLOBAL or PARTITION follows one table only.
+            let single = tables.len() == 1;
+            let global = if single && self.is_kw(kw::GLOBAL) {
                 self.advance();
                 // Go `ErrWarnDeprecatedSyntax` (1287).
                 self.warn_coded(&crate::parser_errors::ERR_WARN_DEPRECATED_SYNTAX, "'DROP STATS ... GLOBAL' is deprecated and will be removed in a future release. Please use DROP STATS ... instead");
@@ -158,13 +192,9 @@ impl<'sql> Parser<'sql> {
                 false
             };
             let mut partitions = Vec::new();
-            if self.is_kw(kw::PARTITION) {
+            if single && !global && self.is_kw(kw::PARTITION) {
                 self.advance();
-                partitions.push(self.parse_non_string_ident_like_name()?);
-                while self.is_op(",") {
-                    self.advance();
-                    partitions.push(self.parse_non_string_ident_like_name()?);
-                }
+                partitions = self.parse_identifier_list()?;
                 // Go `ErrWarnDeprecatedSyntaxNoReplacement` (1681).
                 self.warn_coded(&crate::parser_errors::ERR_WARN_DEPRECATED_SYNTAX_NO_REPLACEMENT, "'DROP STATS ... PARTITION ...' is deprecated and will be removed in a future release.");
             }
@@ -219,14 +249,7 @@ impl<'sql> Parser<'sql> {
             self.advance();
             self.advance();
             self.advance();
-            let token = self.bump();
-            if token.kind != TokenKind::IntLit {
-                return Err(self.err_here("expected import job ID"));
-            }
-            let job_id = token
-                .text
-                .parse::<i64>()
-                .map_err(|_| self.err_here("expected import job ID"))?;
+            let job_id = self.parse_int64_num()?;
             Ok(Stmt::Admin(tidb_ast::NodeBox::new(
                 AdminStmt::CancelImportJob(job_id),
             )))
@@ -263,29 +286,15 @@ impl<'sql> Parser<'sql> {
                 Box::new(self.parse_flush()?),
             ))))
         } else if self.is_kw(kw::GRANT) {
-            if self.is_kw_at(1, kw::PROXY) {
+            if self.is_kw_at(1, kw::PROXY) && !self.is_account_host_at(2) && !self.is_op_at(2, "@") {
                 Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::GrantProxy(
                     Box::new(self.parse_grant_proxy_stmt()?),
                 ))))
-            } else if self.starts_role_membership("TO") {
-                Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::GrantRole(
-                    Box::new(self.parse_grant_role_stmt()?),
-                ))))
             } else {
-                Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::Grant(
-                    Box::new(self.parse_grant_privilege_stmt()?),
-                ))))
+                Ok(Stmt::Admin(tidb_ast::NodeBox::new(self.parse_grant_stmt()?)))
             }
         } else if self.is_kw(kw::REVOKE) {
-            if self.starts_role_membership("FROM") {
-                Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::RevokeRole(
-                    Box::new(self.parse_revoke_role_stmt()?),
-                ))))
-            } else {
-                Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::Revoke(
-                    Box::new(self.parse_revoke_privilege_stmt()?),
-                ))))
-            }
+            Ok(Stmt::Admin(tidb_ast::NodeBox::new(self.parse_revoke_stmt()?)))
         } else if self.is_kw(kw::ANALYZE)
             && (self.is_kw_at(1, kw::INCREMENTAL)
                 || ((self.is_kw_at(1, kw::NO_WRITE_TO_BINLOG) || self.is_kw_at(1, kw::LOCAL))
@@ -380,7 +389,10 @@ impl<'sql> Parser<'sql> {
                 || self.is_kw_at(1, kw::ALGORITHM)
                 || self.is_kw_at(1, kw::DEFINER)
                 || self.is_kw_at(1, kw::SQL)
-                || (self.is_kw_at(1, kw::OR) && self.is_kw_at(2, kw::REPLACE))
+                || (self.is_kw_at(1, kw::OR)
+                    && self.is_kw_at(2, kw::REPLACE)
+                    && !self.is_kw_at(3, kw::MASKING)
+                    && !self.is_kw_at(3, kw::PLACEMENT))
                 || (self.is_kw_at(1, kw::ALGORITHM)
                     && self.is_op_at(2, "=")
                     && self.is_kw_at(4, kw::VIEW)))
@@ -431,7 +443,7 @@ impl<'sql> Parser<'sql> {
             Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::AlterRange(
                 Box::new(self.parse_alter_range()?),
             ))))
-        } else if self.is_kw(kw::ALTER) {
+        } else if self.is_kw(kw::ALTER) && (self.is_kw_at(1, kw::TABLE) || self.is_kw_at(1, kw::IGNORE)) {
             // go's yacc grammar: ALTER only continues with the productions
             // dispatched above; anything else fails AT the offending token,
             // which the alter-table parser's own `expect_kw(kw::TABLE)` should
@@ -491,20 +503,7 @@ impl<'sql> Parser<'sql> {
             let if_exists = self.parse_if_exists()?;
             Ok(Stmt::Ddl(tidb_ast::NodeBox::new(DdlStmt::DropDatabase {
                 if_exists,
-                // Go's parseDropDatabase consumes the next token directly
-                // rather than requiring a plain identifier.  Reserved
-                // keywords are therefore valid bare database names here;
-                // e.g. `DROP DATABASE IF EXISTS plan_cache` is accepted by
-                // TiDB and restored with a quoted name.  Keep this broad
-                // identifier-like slot local to DROP DATABASE rather than
-                // widening the stricter parse_name contract globally.
-                name: {
-                    let token = self.bump();
-                    if token.kind == TokenKind::Eof {
-                        return Err(self.err_here("expected database name"));
-                    }
-                    self.table_name_token_text(token)
-                },
+                name: self.parse_identifier()?,
             })))
         } else if self.is_kw(kw::TRUNCATE) {
             // `TRUNCATE [TABLE] name` — the `TABLE` keyword is optional
@@ -525,11 +524,11 @@ impl<'sql> Parser<'sql> {
                 // while reserved grammar words such as SELECT remain errors.
                 // Keep this broader slot local to USE rather than widening
                 // parse_name globally.
-                self.parse_ident_like_name()?,
+                self.parse_identifier()?,
             ))))
         } else if self.is_kw(kw::PREPARE) {
             self.advance();
-            let name = self.parse_name_or_keyword()?;
+            let name = self.parse_identifier()?;
             self.expect_kw(kw::FROM)?;
             let source = if self.at_user_variable() {
                 PrepareSource::Var(self.bumped_at_name())
@@ -546,7 +545,7 @@ impl<'sql> Parser<'sql> {
             // Go's `parseExecuteStmt` uses its ident-like `parseName`
             // production, so a non-reserved keyword is a valid prepared
             // statement name here (unlike generic strict identifier slots).
-            let name = self.parse_name_or_keyword()?;
+            let name = self.parse_identifier()?;
             let mut using = Vec::new();
             if self.is_kw(kw::USING) {
                 self.advance();
@@ -569,27 +568,27 @@ impl<'sql> Parser<'sql> {
             self.advance(); // DEALLOCATE / DROP
             self.advance(); // PREPARE
             Ok(Stmt::Session(tidb_ast::NodeBox::new(
-                SessionStmt::Deallocate(self.parse_name_or_keyword()?),
+                SessionStmt::Deallocate(self.parse_identifier()?),
             )))
         } else if self.is_kw(kw::SHOW) && self.is_kw_at(1, kw::CREATE) && self.is_kw_at(2, kw::USER) {
             let mut show = tidb_ast::ShowStmt::new(tidb_ast::ShowStmtType::CreateUser);
             show.user = Some(crate::user::parse_show_create_user(self)?);
             Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::Show(Box::new(show)))))
-        } else if self.is_kw(kw::SHOW) && self.ident_like_literal_is_at(1, "GRANTS") {
+        } else if self.is_kw(kw::SHOW) && self.is_kw_at(1, kw::GRANTS) {
             Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::Show(
                 Box::new(self.parse_show_grants()?),
             ))))
         } else if self.is_kw(kw::SHOW)
-            && (self.ident_like_literal_is_at(1, "BINDINGS")
+            && (self.is_kw_at(1, kw::BINDINGS)
                 || ((self.is_kw_at(1, kw::GLOBAL) || self.is_kw_at(1, kw::SESSION))
-                    && self.token_literal_is_at(2, "BINDINGS")))
+                    && self.is_kw_at(2, kw::BINDINGS)))
         {
             Ok(Stmt::Admin(tidb_ast::NodeBox::new(
                 AdminStmt::Show(Box::new(self.parse_show_bindings()?)),
             )))
         } else if self.is_kw(kw::SHOW)
-            && (self.ident_like_literal_is_at(1, "BR")
-                || self.ident_like_literal_is_at(1, "BACKUP"))
+            && (self.is_kw_at(1, kw::BR)
+                || self.is_kw_at(1, kw::BACKUP))
         {
             Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::Brie(
                 Box::new(self.parse_show_brie()?),
@@ -610,7 +609,7 @@ impl<'sql> Parser<'sql> {
             Ok(Stmt::Ddl(tidb_ast::NodeBox::new(DdlStmt::DropSequence(
                 Box::new(self.parse_drop_sequence()?),
             ))))
-        } else if self.is_kw(kw::SET) && self.is_kw_at(1, kw::BINDING) {
+        } else if self.is_kw(kw::SET) && self.is_kw_at(1, kw::BINDING) && !self.names_variable_at(1) {
             Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::SetBinding(
                 Box::new(self.parse_set_binding_stmt()?),
             ))))
@@ -642,18 +641,13 @@ impl<'sql> Parser<'sql> {
         } else if self.is_kw(kw::START) && self.is_kw_at(1, kw::TRANSACTION) {
             self.advance(); // START
             self.advance(); // TRANSACTION
-                         // Mirrors Go's `parseBeginStmt` directly. `READ WRITE` and
-                         // `WITH CONSISTENT SNAPSHOT` are intentionally represented by
-                         // the all-default payload because Go restores both as a bare
-                         // `START TRANSACTION`; read-only/AS OF and causal consistency
-                         // are AST-visible and cannot be collapsed.
             let mut begin = BeginStmt::default();
             if self.is_kw(kw::READ) {
                 self.advance();
                 if self.is_kw(kw::WRITE) {
                     self.advance();
-                } else if self.is_kw(kw::ONLY) {
-                    self.advance();
+                } else {
+                    self.expect_kw(kw::ONLY)?;
                     begin.read_only = true;
                     if self.is_kw(kw::AS_OF) {
                         self.advance();
@@ -666,8 +660,8 @@ impl<'sql> Parser<'sql> {
                 if self.is_kw(kw::CONSISTENT) {
                     self.advance();
                     self.expect_kw(kw::SNAPSHOT)?;
-                } else if self.is_kw(kw::CAUSAL) {
-                    self.advance();
+                } else {
+                    self.expect_kw(kw::CAUSAL)?;
                     self.expect_kw(kw::CONSISTENCY)?;
                     self.expect_kw(kw::ONLY)?;
                     begin.causal_consistency_only = true;
@@ -684,14 +678,16 @@ impl<'sql> Parser<'sql> {
             ))))
         } else if self.is_kw(kw::ROLLBACK) && self.is_kw_at(1, kw::TO) {
             self.advance(); // ROLLBACK
-            self.advance(); // TO
-            if self.is_kw(kw::SAVEPOINT) {
+            self.expect_kw(kw::TO)?;
+            // `ROLLBACK TO savepoint` alone names a savepoint `savepoint`.
+            if self.is_kw(kw::SAVEPOINT) && crate::is_identifier(self.peek_n(1)) {
                 self.advance();
             }
-            let name = self.parse_name_or_keyword()?;
+            let name = self.parse_identifier()?;
             Ok(Stmt::Session(tidb_ast::NodeBox::new(
                 SessionStmt::Rollback {
-                    savepoint: Some(name),
+                    // An empty name rolls everything back.
+                    savepoint: Some(name).filter(|name| !name.is_empty()),
                     completion: CompletionType::Default,
                 },
             )))
@@ -706,55 +702,43 @@ impl<'sql> Parser<'sql> {
             )))
         } else if self.is_kw(kw::SAVEPOINT) {
             self.advance();
-            let name = self.parse_name_or_keyword()?;
+            let name = self.parse_identifier()?;
             Ok(Stmt::Session(tidb_ast::NodeBox::new(
                 SessionStmt::Savepoint(Box::new(name)),
             )))
         } else if self.is_kw(kw::RELEASE) {
             self.advance();
             self.expect_kw(kw::SAVEPOINT)?;
-            let name = self.parse_name_or_keyword()?;
+            let name = self.parse_identifier()?;
             Ok(Stmt::Session(tidb_ast::NodeBox::new(
                 SessionStmt::ReleaseSavepoint(Box::new(name)),
             )))
         } else if self.is_kw(kw::WITH) {
             let with = self.parse_with_clause()?;
-            // Go `UpdateStmt.With` / `DeleteStmt.With`: the CTEs belong to
-            // the statement itself.
-            if self.is_kw(kw::UPDATE) {
-                let mut update = self.parse_update()?;
-                update.with = Some(with);
-                Ok(Stmt::Dml(tidb_ast::NodeBox::new(DmlStmt::Update(
-                    Box::new(update),
-                ))))
-            } else if self.is_kw(kw::DELETE) {
-                let mut delete = self.parse_delete()?;
-                delete.with = Some(with);
-                Ok(Stmt::Dml(tidb_ast::NodeBox::new(DmlStmt::Delete(
-                    Box::new(delete),
-                ))))
-            } else {
-                Ok(Stmt::Query(tidb_ast::NodeBox::new(
-                    self.attach_with_to_query(with)?,
-                )))
-            }
-        } else if self.is_kw(kw::CREATE) {
-            // Go `parseCreateStmt`: an unrecognized CREATE target is the
-            // syntax error, reported at that token rather than at CREATE.
-            let target = self.peek_n(1);
-            Err(crate::ParseError {
-                message: "unsupported statement in this phase".to_owned(),
-                offset: target.end_offset,
-                near_offset: target.offset,
-                terror: None,
-                message_follows_near: false,
-            })
+            self.parse_statement_after_with(with)
+        } else if self.is_op("(") {
+            Err(self.err_no_query())
         } else {
-            Err(self.err_here("unsupported statement in this phase"))
+            Err(self.err_in_phrases(STATEMENT_HEADS, "unsupported statement in this phase"))
         }
     }
 
-    /// Direct transcreation of Go `parseCompletionType` for COMMIT/ROLLBACK.
+    /// The UPDATE, DELETE or query a WITH clause leads. The CTEs of an UPDATE
+    /// or DELETE belong to the statement itself (Go `UpdateStmt.With`).
+    pub(crate) fn parse_statement_after_with(&mut self, with: tidb_ast::WithClause) -> PResult<Stmt> {
+        if self.is_kw(kw::UPDATE) {
+            let mut update = self.parse_update()?;
+            update.with = Some(with);
+            Ok(Stmt::Dml(tidb_ast::NodeBox::new(DmlStmt::Update(Box::new(update)))))
+        } else if self.is_kw(kw::DELETE) {
+            let mut delete = self.parse_delete()?;
+            delete.with = Some(with);
+            Ok(Stmt::Dml(tidb_ast::NodeBox::new(DmlStmt::Delete(Box::new(delete)))))
+        } else {
+            Ok(Stmt::Query(tidb_ast::NodeBox::new(self.attach_with_to_query(with)?)))
+        }
+    }
+
     /// Whether the next token is a USER variable (`@x`) rather than a SYSTEM
     /// one (`@@x`).
     ///
@@ -767,11 +751,12 @@ impl<'sql> Parser<'sql> {
     /// slot would silently read a system variable as the user variable
     /// `@sql_mode` -- an unset name, so NULL, which is a wrong answer rather
     /// than a refusal.
-    fn at_user_variable(&self) -> bool {
+    pub(crate) fn at_user_variable(&self) -> bool {
         let token = self.peek();
         token.kind == TokenKind::UserVar && !token.text.starts_with("@@")
     }
 
+    /// Go `CompletionTypeWithinTransaction`.
     fn parse_completion_type(&mut self) -> PResult<CompletionType> {
         if self.is_kw(kw::AND) {
             self.advance();
@@ -807,3 +792,97 @@ impl<'sql> Parser<'sql> {
         Ok(CompletionType::Default)
     }
 }
+
+/// The leading words of the statements whose first word alone does not choose
+/// a parser, to find where a statement of none of them goes wrong.
+const STATEMENT_HEADS: &[&[tidb_lexer::KeywordId]] = &[
+    &[kw::ALTER, kw::DATABASE],
+    &[kw::ALTER, kw::IGNORE, kw::TABLE],
+    &[kw::ALTER, kw::INSTANCE],
+    &[kw::ALTER, kw::MATERIALIZED, kw::VIEW],
+    &[kw::ALTER, kw::PLACEMENT, kw::POLICY],
+    &[kw::ALTER, kw::RANGE],
+    &[kw::ALTER, kw::RESOURCE, kw::GROUP],
+    &[kw::ALTER, kw::SCHEMA],
+    &[kw::ALTER, kw::SEQUENCE],
+    &[kw::ALTER, kw::TABLE],
+    &[kw::ALTER, kw::USER],
+    &[kw::CALIBRATE, kw::RESOURCE],
+    &[kw::CANCEL, kw::BR, kw::JOB],
+    &[kw::CANCEL, kw::DISTRIBUTION, kw::JOB],
+    &[kw::CANCEL, kw::IMPORT, kw::JOB],
+    &[kw::CANCEL, kw::MATERIALIZED, kw::VIEW],
+    &[kw::CANCEL, kw::TRAFFIC, kw::JOBS],
+    &[kw::COMPARE, kw::MATERIALIZED, kw::VIEW],
+    &[kw::CREATE, kw::BINDING],
+    &[kw::CREATE, kw::COLUMNAR, kw::INDEX],
+    &[kw::CREATE, kw::DATABASE],
+    &[kw::CREATE, kw::FULLTEXT, kw::INDEX],
+    &[kw::CREATE, kw::GLOBAL, kw::BINDING],
+    &[kw::CREATE, kw::GLOBAL, kw::TEMPORARY, kw::TABLE],
+    &[kw::CREATE, kw::INDEX],
+    &[kw::CREATE, kw::MASKING, kw::POLICY],
+    &[kw::CREATE, kw::MATERIALIZED, kw::VIEW],
+    &[kw::CREATE, kw::OR, kw::REPLACE, kw::MASKING, kw::POLICY],
+    &[kw::CREATE, kw::OR, kw::REPLACE, kw::PLACEMENT, kw::POLICY],
+    &[kw::CREATE, kw::PLACEMENT, kw::POLICY],
+    &[kw::CREATE, kw::PROCEDURE],
+    &[kw::CREATE, kw::RESOURCE, kw::GROUP],
+    &[kw::CREATE, kw::ROLE],
+    &[kw::CREATE, kw::SCHEMA],
+    &[kw::CREATE, kw::SEQUENCE],
+    &[kw::CREATE, kw::SESSION, kw::BINDING],
+    &[kw::CREATE, kw::SPATIAL, kw::INDEX],
+    &[kw::CREATE, kw::STATISTICS],
+    &[kw::CREATE, kw::TABLE],
+    &[kw::CREATE, kw::TEMPORARY, kw::TABLE],
+    &[kw::CREATE, kw::UNIQUE, kw::INDEX],
+    &[kw::CREATE, kw::USER],
+    &[kw::CREATE, kw::VECTOR, kw::INDEX],
+    &[kw::CREATE, kw::VIEW],
+    &[kw::DEALLOCATE, kw::PREPARE],
+    &[kw::DISTRIBUTE, kw::TABLE],
+    &[kw::DROP, kw::BINDING],
+    &[kw::DROP, kw::DATABASE],
+    &[kw::DROP, kw::GLOBAL, kw::BINDING],
+    &[kw::DROP, kw::GLOBAL, kw::TEMPORARY, kw::TABLE],
+    &[kw::DROP, kw::HYPO, kw::INDEX],
+    &[kw::DROP, kw::INDEX],
+    &[kw::DROP, kw::MATERIALIZED, kw::VIEW],
+    &[kw::DROP, kw::PLACEMENT, kw::POLICY],
+    &[kw::DROP, kw::PREPARE],
+    &[kw::DROP, kw::PROCEDURE],
+    &[kw::DROP, kw::RESOURCE, kw::GROUP],
+    &[kw::DROP, kw::ROLE],
+    &[kw::DROP, kw::SCHEMA],
+    &[kw::DROP, kw::SEQUENCE],
+    &[kw::DROP, kw::SESSION, kw::BINDING],
+    &[kw::DROP, kw::STATISTICS],
+    &[kw::DROP, kw::STATS],
+    &[kw::DROP, kw::TABLE],
+    &[kw::DROP, kw::TEMPORARY, kw::TABLE],
+    &[kw::DROP, kw::USER],
+    &[kw::DROP, kw::VIEW],
+    &[kw::IMPORT, kw::INTO],
+    &[kw::LOAD, kw::DATA],
+    &[kw::LOAD, kw::STATS],
+    &[kw::LOCK, kw::STATS],
+    &[kw::LOCK, kw::TABLE],
+    &[kw::PAUSE, kw::BACKUP, kw::LOGS],
+    &[kw::PLAN, kw::REPLAYER],
+    &[kw::PURGE, kw::BACKUP, kw::LOGS],
+    &[kw::PURGE, kw::MATERIALIZED, kw::VIEW],
+    &[kw::QUERY, kw::WATCH],
+    &[kw::RECOMMEND, kw::INDEX],
+    &[kw::RECOVER, kw::TABLE],
+    &[kw::REFRESH, kw::MATERIALIZED, kw::VIEW],
+    &[kw::REFRESH, kw::STATS],
+    &[kw::RENAME, kw::TABLE],
+    &[kw::RENAME, kw::USER],
+    &[kw::RESUME, kw::BACKUP, kw::LOGS],
+    &[kw::START, kw::TRANSACTION],
+    &[kw::STOP, kw::BACKUP, kw::LOGS],
+    &[kw::TRAFFIC],
+    &[kw::UNLOCK, kw::STATS],
+    &[kw::UNLOCK, kw::TABLE],
+];

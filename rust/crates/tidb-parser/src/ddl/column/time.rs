@@ -27,54 +27,57 @@ use tidb_lexer::TokenKind;
 use crate::{prec, PResult, Parser};
 
 impl<'sql> Parser<'sql> {
-    /// Parses and canonicalizes a column `DEFAULT` expression according to
-    /// Go's `parseColumnOptions` DDL-only contract.
-    ///
-    /// This is intentionally distinct from a general expression slot and
-    /// from `ALTER ... SET DEFAULT`: Go strips only the column-default
-    /// expression's redundant outer parentheses and normalizes its time
-    /// aliases before the common `ast.ColumnOption.Restore` formatting rule
-    /// chooses whether to add parentheses back. In particular, the bare
-    /// `LOCALTIME`/`LOCALTIMESTAMP` grammar forms are valid DDL defaults even
-    /// though they are reserved words outside this narrow context.
-    pub(super) fn parse_column_default_expression(&mut self) -> PResult<Expr> {
-        let expression = if (self.is_kw(kw::LOCALTIME) || self.is_kw(kw::LOCALTIMESTAMP))
-            && !self.is_op_at(1, "(")
-        {
-            Expr::Func {
-                name: tidb_ast::Name::new(&*self.bump().text),
-                args: Vec::new(),
-                origin_position: 0,
+    /// Go `DefaultValueExpr`: a current time or date, a literal, the next
+    /// value of a sequence, or a function call, each also in parentheses,
+    /// and a column name in parentheses, which DDL refuses. Only one pair of
+    /// parentheses may hold a literal or a name.
+    pub(super) fn parse_default_value_expr(&mut self) -> PResult<Expr> {
+        if self.is_op("(") {
+            let name = crate::is_identifier(self.peek_n(1)) && self.is_op_at(2, ")");
+            if name || super::alter::starts_signed_literal(self, 1) {
+                self.advance();
+                let expression = if name {
+                    self.parse_expr(prec::NONE)?
+                } else {
+                    super::alter::parse_signed_literal(self)?
+                };
+                self.expect_op(")")?;
+                return Ok(expression);
             }
-        } else {
-            // Go `parseColumnOptions` parses one PREFIX expression
-            // (`parsePrefixExpr(0)`), not a full infix expression, so the next
-            // `NOT NULL`/other column option stays for the option loop. A
-            // parenthesized default is itself a prefix expression whose
-            // inside is a FULL expression: `DEFAULT (1 + 2)` parses (and the
-            // DDL folds it), while a column operand in parentheses parses and
-            // is left to the default-expression resolver.
-            let start = self.pos;
-            let expression = self.parse_prefix(prec::NONE)?;
-            // Go's `DefaultValueExpr` has no parameter marker of its own,
-            // parenthesized or not; one may be a function's argument.
-            if matches!(unwrap_parens(&expression), Expr::ParamMarker { .. }) {
-                self.pos = start;
-                while self.is_op("(") {
-                    self.advance();
+            // The name of no function can only be a column's.
+            if crate::is_identifier(self.peek_n(1)) {
+                let call = self.is_op_at(2, "(")
+                    && (self.is_plain_name_at(1) || self.is_kw_at(1, kw::UUID) || self.is_kw_at(1, kw::NEXTVAL));
+                if !call && !(self.is_kw_at(1, kw::NEXT) && self.is_kw_at(2, kw::VALUE)) {
+                    return Err(self.err_at(2, "expected ')'"));
                 }
-                return Err(self.err_here("invalid default value"));
             }
-            // `parseColumnOptions` rejects a bare identifier directly
-            // following DEFAULT; the check runs before the parentheses are
-            // unwrapped, so `DEFAULT (a)` is not reclassified here.
-            if matches!(expression, Expr::Column(_)) {
-                return Err(self.err_here("invalid default value"));
-            }
-            expression
-        };
+        } else if super::alter::starts_signed_literal(self, 0) {
+            return super::alter::parse_signed_literal(self);
+        }
+        self.parse_default_call()
+    }
 
-        Ok(normalize_column_default_expression(expression))
+    /// The forms of a default value any number of parentheses may hold.
+    fn parse_default_call(&mut self) -> PResult<Expr> {
+        if self.is_op("(") {
+            self.advance();
+            let call = self.parse_default_call()?;
+            self.expect_op(")")?;
+            return Ok(call);
+        }
+        match self.peek().keyword {
+            kw::CURRENT_TIMESTAMP | kw::LOCALTIME | kw::LOCALTIMESTAMP | kw::CURRENT_DATE => {
+                self.parse_now_sym_option_fraction()
+            }
+            kw::NOW | kw::CURDATE if self.peek().kind == TokenKind::BuiltinFunc => {
+                self.parse_now_sym_option_fraction()
+            }
+            kw::NEXT if !self.is_kw_at(1, kw::VALUE) => Err(self.err_at(1, "expected VALUE FOR after NEXT")),
+            kw::NEXTVAL if !self.is_op_at(1, "(") => Err(self.err_at(1, "expected '('")),
+            kw::NEXT | kw::NEXTVAL => self.parse_prefix(prec::NONE),
+            _ => self.parse_builtin_function(),
+        }
     }
 
     /// Direct port of Go `parseNowSymOptionFraction`, the deliberately narrow
@@ -98,6 +101,9 @@ impl<'sql> Parser<'sql> {
                 self.err_here("expected a NOW-family or CURDATE-family ON UPDATE expression")
             );
         };
+        if requires_parens && self.peek().kind != TokenKind::BuiltinFunc {
+            return Err(self.err_here("expected '(' after ON UPDATE time function"));
+        }
         self.advance();
 
         let mut args = Vec::new();
@@ -107,8 +113,6 @@ impl<'sql> Parser<'sql> {
                 args.push(Expr::Int(tidb_ast::Name::new(&*self.bump().text)));
             }
             self.expect_op(")")?;
-        } else if requires_parens {
-            return Err(self.err_here("expected '(' after ON UPDATE time function"));
         }
         Ok(Expr::Func {
             name: name.into(),
@@ -116,32 +120,4 @@ impl<'sql> Parser<'sql> {
             origin_position: 0,
         })
     }
-}
-
-fn unwrap_parens(mut expression: &Expr) -> &Expr {
-    while let Expr::Paren(inner) = expression {
-        expression = inner;
-    }
-    expression
-}
-
-/// Canonicalizes the AST payload Go leaves in a `ColumnOptionDefaultValue`.
-///
-/// `parseColumnOptions` strips all redundant outer parenthesized-expression
-/// nodes and then normalizes the DDL-only time aliases. Keeping this as a
-/// small generic AST transformation means CREATE TABLE and all ALTER actions
-/// that reuse `parse_column_def` get identical behavior.
-fn normalize_column_default_expression(mut expression: Expr) -> Expr {
-    while let Expr::Paren(inner) = expression {
-        expression = *inner;
-    }
-    if let Expr::Func { name, .. } = &mut expression {
-        match crate::ascii_upper(&name).as_bytes() {
-            b"NOW" | b"LOCALTIME" | b"LOCALTIMESTAMP" => *name = "CURRENT_TIMESTAMP".into(),
-            b"CURDATE" => *name = "CURRENT_DATE".into(),
-            b"CURTIME" => *name = "CURRENT_TIME".into(),
-            _ => {}
-        }
-    }
-    expression
 }

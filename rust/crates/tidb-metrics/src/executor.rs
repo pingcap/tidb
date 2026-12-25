@@ -26,19 +26,9 @@
 use prometheus::{Counter, CounterVec, GaugeVec, HistogramOpts, HistogramVec, Opts};
 use std::sync::LazyLock;
 
-fn register<C: prometheus::core::Collector + Clone + 'static>(
-    collector: prometheus::Result<C>,
-) -> C {
-    let collector = collector.expect("valid metric definition");
-    prometheus::default_registry()
-        .register(Box::new(collector.clone()))
-        .expect("metric registered once");
-    collector
-}
-
 /// Go `AffectedRowsCounter` (`pkg/metrics`).
 pub static AFFECTED_ROWS: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new(
             "tidb_executor_affected_rows",
             "Counters of server affected rows.",
@@ -70,7 +60,7 @@ pub static AFFECTED_ROWS_COUNTER_REFRESH_MV: LazyLock<Counter> = LazyLock::new(|
 
 /// Go `ExecutorCounter` (`pkg/metrics`).
 pub static EXPENSIVE_TOTAL: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new(
             "tidb_executor_expensive_total",
             "Counter of Expensive Executors.",
@@ -81,7 +71,7 @@ pub static EXPENSIVE_TOTAL: LazyLock<CounterVec> = LazyLock::new(|| {
 
 /// Go `IndexLookUpCopTaskCount` (`pkg/metrics`).
 pub static INDEX_LOOKUP_COP_TASK_COUNT: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new(
             "tidb_executor_index_lookup_cop_task_count",
             "Counter for index lookup cop tasks",
@@ -92,7 +82,7 @@ pub static INDEX_LOOKUP_COP_TASK_COUNT: LazyLock<CounterVec> = LazyLock::new(|| 
 
 /// Go `IndexLookRowsCounter` (`pkg/metrics`).
 pub static INDEX_LOOKUP_ROWS: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new(
             "tidb_executor_index_lookup_rows",
             "Counter of index lookup push-down rows.",
@@ -103,7 +93,7 @@ pub static INDEX_LOOKUP_ROWS: LazyLock<CounterVec> = LazyLock::new(|| {
 
 /// Go `MppCoordinatorStats` (`pkg/metrics`).
 pub static MPP_COORDINATOR_STATS: LazyLock<GaugeVec> = LazyLock::new(|| {
-    register(GaugeVec::new(
+    crate::register(GaugeVec::new(
         Opts::new(
             "tidb_executor_mpp_coordinator_stats",
             "Mpp Coordinator related stats",
@@ -114,7 +104,7 @@ pub static MPP_COORDINATOR_STATS: LazyLock<GaugeVec> = LazyLock::new(|| {
 
 /// Go `NetworkTransmissionStats` (`pkg/metrics`).
 pub static NETWORK_TRANSMISSION: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+    crate::register(CounterVec::new(
         Opts::new(
             "tidb_executor_network_transmission",
             "Counter of network transmission bytes.",
@@ -125,7 +115,7 @@ pub static NETWORK_TRANSMISSION: LazyLock<CounterVec> = LazyLock::new(|| {
 
 /// Go `StmtNodeCounter` (`pkg/metrics`).
 pub static STATEMENT_TOTAL: LazyLock<tikv_client::metrics::ShardedCounterVec> = LazyLock::new(|| {
-    register(tikv_client::metrics::ShardedCounterVec::new(
+    crate::register(tikv_client::metrics::ShardedCounterVec::new(
         Opts::new("tidb_executor_statement_total", "Counter of StmtNode."),
         &["db", "resource_group", "type"],
     ))
@@ -133,7 +123,7 @@ pub static STATEMENT_TOTAL: LazyLock<tikv_client::metrics::ShardedCounterVec> = 
 
 /// Go `DbStmtNodeCounter`.
 pub static DB_STATEMENT_TOTAL: LazyLock<tikv_client::metrics::ShardedCounterVec> = LazyLock::new(|| {
-    register(tikv_client::metrics::ShardedCounterVec::new(
+    crate::register(tikv_client::metrics::ShardedCounterVec::new(
         Opts::new("tidb_executor_statement_db_total", "Counter of StmtNode by Database."),
         &["db", "type"],
     ))
@@ -153,7 +143,7 @@ pub fn init_dashboard_series() {
 
 /// Go `IndexLookUpExecutorDuration` (`pkg/metrics`).
 pub static INDEX_LOOKUP_EXECUTE_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_executor_index_lookup_execute_duration_seconds",
             "Bucketed histogram of processing time (s) in running index-lookup executor.",
@@ -165,7 +155,7 @@ pub static INDEX_LOOKUP_EXECUTE_DURATION: LazyLock<HistogramVec> = LazyLock::new
 
 /// Go `IndexLookUpExecutorRowNumber` (`pkg/metrics`).
 pub static INDEX_LOOKUP_ROW_NUMBER: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_executor_index_lookup_row_number",
             "Row number for each index lookup executor",
@@ -177,7 +167,7 @@ pub static INDEX_LOOKUP_ROW_NUMBER: LazyLock<HistogramVec> = LazyLock::new(|| {
 
 /// Go `MppCoordinatorLatency` (`pkg/metrics`).
 pub static MPP_COORDINATOR_LATENCY: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_executor_mpp_coordinator_latency",
             "Bucketed histogram of processing time (ms) of mpp coordinator operations.",
@@ -189,7 +179,7 @@ pub static MPP_COORDINATOR_LATENCY: LazyLock<HistogramVec> = LazyLock::new(|| {
 
 /// Go `OngoingTxnDurationHistogram` (`pkg/metrics`).
 pub static ONGOING_TXN_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new(
             "tidb_executor_ongoing_txn_duration_seconds",
             "Bucketed histogram of processing time (s) of ongoing transactions.",

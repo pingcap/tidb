@@ -51,12 +51,6 @@
 //! nested value IS that statement, so the arm is a direct
 //! [`PlanBuilder::build_set_opr`] call.
 //!
-//! One consequence is spelled out in [`PlanBuilder::build_set_opr`]: Go's
-//! `breakIteration` inspects the nested node's `Limit`/`OrderBy`, and this
-//! port ALSO inspects `outer_limit`/`outer_order_by`, because a tail written
-//! outside the term's own parentheses lands in those fields here while Go's
-//! parser folds it into the same `SetOprSelectList`.
-//!
 //! # 2. `UNION` is the only place a column's type is JOINED
 //!
 //! [`union_join_field_type`] is the rule, and section 2 of
@@ -703,26 +697,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         self.handle_helper.push_empty();
 
         // `:2166` ORDER BY, then `:2173` LIMIT.
-        //
-        // Go has ONE `OrderBy`/`Limit` pair, because its parser folds a
-        // parenthesized statement into a nested `ast.SetOprSelectList` and
-        // attaches the outer tail to the enclosing `ast.SetOprStmt`.
-        // [`tidb_ast::SetOprStmt`] keeps one node and splits the tail into
-        // `order_by`/`limit` (inside the braces) and
-        // `outer_order_by`/`outer_limit` (outside them), so the OUTER pair is
-        // applied as a second layer above the inner one. That is the same
-        // operator sequence Go's nesting produces, over an AST that spells the
-        // nesting differently.
-        for (items, limit) in [
-            (&set_opr.order_by, set_opr.limit.as_ref()),
-            (&set_opr.outer_order_by, set_opr.outer_limit.as_ref()),
-        ] {
-            if !items.is_empty() {
-                set_opr_plan = self.build_sort(set_opr_plan, items, &Default::default())?;
-            }
-            if let Some(limit) = limit {
-                set_opr_plan = self.build_limit(set_opr_plan, limit)?;
-            }
+        if !set_opr.order_by.is_empty() {
+            set_opr_plan = self.build_sort(set_opr_plan, &set_opr.order_by, &Default::default(), None)?;
+        }
+        if let Some(limit) = &set_opr.limit {
+            set_opr_plan = self.build_limit(set_opr_plan, limit)?;
         }
 
         // `:2183` "Fix issue #8189. If there are extra expressions generated
@@ -790,23 +769,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 ///   ast.SetOprStmt in parser, its data should be evaluated first, and ordered
 ///   by given items and conduct a limit on it, then it can only be integrated
 ///   with other brothers."
-///
-/// [`tidb_ast::SetOprStmt`] splits that tail across `limit`/`order_by` (written
-/// inside the term's own parentheses) and `outer_limit`/`outer_order_by`
-/// (written outside them). Both spellings are the same independent evaluation
-/// Go's comment describes, so both break the run.
 fn breaks_intersect_run(term: &SetOprTerm) -> bool {
     if !matches!(term.op, Some(SetOp::Intersect { .. })) {
         return true;
     }
     match &term.body {
         SetOprTermBody::Select(_) => false,
-        SetOprTermBody::Nested(nested) => {
-            nested.limit.is_some()
-                || !nested.order_by.is_empty()
-                || nested.outer_limit.is_some()
-                || !nested.outer_order_by.is_empty()
-        }
+        SetOprTermBody::Nested(nested) => nested.limit.is_some() || !nested.order_by.is_empty(),
     }
 }
 

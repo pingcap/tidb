@@ -146,7 +146,6 @@ fn insert_into_t1_111() -> ProcedureStatement {
             set_columns: Vec::new(),
             rows: vec![vec![int("111")]],
             source: None,
-            source_parenthesized: false,
             on_duplicate: Vec::new(),
             row_alias: None,
             column_aliases: Vec::new(),

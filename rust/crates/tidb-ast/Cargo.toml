@@ -16,6 +16,7 @@ path = "tests/all.rs"
 workspace = true
 
 [dependencies]
+tidb-go-strconv = { path = "../tidb-go-strconv" }
 smallvec = { workspace = true }
 smol_str = { version = "0.3.7", default-features = false }
 tidb-go-url = { path = "../tidb-go-url" }

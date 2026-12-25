@@ -430,6 +430,19 @@ pub struct BuilderParts<'a> {
 }
 
 impl BuilderParts<'_> {
+    /// Leaves the statement the scalar subqueries its plan was built with,
+    /// whose plans its plan texts show (Go keeps them in
+    /// `SessionVars.MapScalarSubQ`).
+    pub fn keep_scalar_subqueries(&self) {
+        self.ctx.set_scalar_subqueries(
+            self.registry
+                .borrow()
+                .iter()
+                .map(|subquery| tidb_stmtctx::StoredPlan::new(std::sync::Arc::clone(subquery)))
+                .collect(),
+        );
+    }
+
     /// Go `NewPlanBuilder().Init(sctx, is, ...)` for a query: a builder over
     /// this catalog with the session's planner variables, handed to `build`.
     /// `query` is the statement the build is for, when there is one, which
@@ -582,20 +595,19 @@ fn evaluate_subquery(
     let output_col_ids = (0..width).map(|_| column_ids.alloc()).collect::<Vec<_>>();
     let plan_id = plan_ids.alloc();
     let register = |physical: PhysicalPlan| {
-        let registered = std::sync::Arc::new(ScalarSubqueryEvalCtx {
+        let plan = std::sync::Arc::new(ScalarSubqueryPlan {
             output_col_ids: output_col_ids.clone(),
             physical,
             plan_id,
+        });
+        parts.registry.borrow_mut().push(std::sync::Arc::clone(&plan));
+        std::sync::Arc::new(ScalarSubqueryEvalCtx {
+            plan,
             catalog: catalog.clone(),
             ctx: ctx.clone(),
             run,
             evaluated: std::sync::OnceLock::new(),
-        });
-        parts
-            .registry
-            .borrow_mut()
-            .push(std::sync::Arc::clone(&registered));
-        registered
+        })
     };
     if !evaluate {
         // Go's non-eval branch registers the child and stops there.
@@ -640,6 +652,27 @@ pub type EvalSubqueryFirstRow =
         &StmtContext,
     ) -> Result<(Vec<tidb_datatype::Datum>, bool), tidb_driver_error::DriverError>;
 
+/// What the plan texts show of a [`ScalarSubqueryEvalCtx`]: the statement
+/// keeps it past planning without the context the subquery ran in.
+pub struct ScalarSubqueryPlan {
+    /// Go `ScalarSubqueryEvalCtx.outputColIDs`.
+    pub output_col_ids: Vec<i64>,
+    /// Go `ScalarSubqueryEvalCtx.scalarSubQuery`, the optimized child.
+    pub physical: PhysicalPlan,
+    /// Go `ScalarSubqueryEvalCtx.ID()`: `Init` allocates it from the plan id
+    /// counter once the child has been optimized, and EXPLAIN prints it.
+    pub plan_id: i32,
+}
+
+impl std::fmt::Debug for ScalarSubqueryPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScalarSubqueryPlan")
+            .field("output_col_ids", &self.output_col_ids)
+            .field("plan_id", &self.plan_id)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One uncorrelated subquery Go registers in the statement context while
 /// `handleScalarSubquery` / `handleExistSubquery` evaluates it.
 ///
@@ -652,13 +685,7 @@ pub type EvalSubqueryFirstRow =
 /// evaluate through it (Go `selfEval`), so it keeps the statement's catalog
 /// and context the way Go's keeps `is` and `ctx`.
 pub struct ScalarSubqueryEvalCtx {
-    /// Go `ScalarSubqueryEvalCtx.outputColIDs`.
-    pub output_col_ids: Vec<i64>,
-    /// Go `ScalarSubqueryEvalCtx.scalarSubQuery`, the optimized child.
-    pub physical: PhysicalPlan,
-    /// Go `ScalarSubqueryEvalCtx.ID()`: `Init` allocates it from the plan id
-    /// counter once the child has been optimized, and EXPLAIN prints it.
-    pub plan_id: i32,
+    plan: std::sync::Arc<ScalarSubqueryPlan>,
     /// Go `ScalarSubqueryEvalCtx.is`.
     catalog: tidb_infoschema::SessionExtendedInfoSchema,
     /// Go `ScalarSubqueryEvalCtx.SCtx()`.
@@ -672,8 +699,7 @@ pub struct ScalarSubqueryEvalCtx {
 impl std::fmt::Debug for ScalarSubqueryEvalCtx {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ScalarSubqueryEvalCtx")
-            .field("output_col_ids", &self.output_col_ids)
-            .field("plan_id", &self.plan_id)
+            .field("plan", &self.plan)
             .finish_non_exhaustive()
     }
 }
@@ -684,14 +710,15 @@ impl tidb_expr::expression::ScalarSubqueryEval for ScalarSubqueryEvalCtx {
         let row = self
             .evaluated
             .get_or_init(|| {
-                let mut physical = self.physical.clone();
+                let mut physical = self.plan.physical.clone();
                 (self.run)(&mut physical, &self.catalog, &self.ctx)
                     .map(|(row, _)| row)
                     .map_err(driver_error_to_eval)
             })
             .as_ref()
             .map_err(Clone::clone)?;
-        self.output_col_ids
+        self.plan
+            .output_col_ids
             .iter()
             .position(|id| *id == col_id)
             .and_then(|index| row.get(index).cloned())
@@ -700,16 +727,16 @@ impl tidb_expr::expression::ScalarSubqueryEval for ScalarSubqueryEvalCtx {
                     tidb_terror::TerrorCode::new(1105),
                     format!(
                         "Could not found the ScalarSubQueryExpr#{col_id} in the ScalarSubquery_{}",
-                        self.plan_id
+                        self.plan.plan_id
                     ),
                 ))
             })
     }
 }
 
-/// The per-statement list of [`ScalarSubqueryEvalCtx`]s, Go's
+/// The per-statement list of [`ScalarSubqueryPlan`]s, Go's
 /// `SessionVars.MapScalarSubQ` narrowed to one statement.
-pub type ScalarSubqueryRegistry = Rc<RefCell<Vec<std::sync::Arc<ScalarSubqueryEvalCtx>>>>;
+pub type ScalarSubqueryRegistry = Rc<RefCell<Vec<std::sync::Arc<ScalarSubqueryPlan>>>>;
 
 /// The subquery hook of a build whose plan is discarded (the privilege
 /// passes): nothing is run, and a placeholder reads NULL.
@@ -1009,12 +1036,15 @@ pub fn optimize_query(
         checked: false,
         round_start: (0, 0, 0),
     };
-    if build == QueryBuild::DmlRead {
-        return rounds
+    let planned = if build == QueryBuild::DmlRead {
+        rounds
             .build_and_optimize(parts.ctx, |flag| flag)
-            .map(|(logical, physical, _)| (logical, physical));
-    }
-    crate::optimize::optimize(parts.ctx, &mut rounds)
+            .map(|(logical, physical, _)| (logical, physical))
+    } else {
+        crate::optimize::optimize(parts.ctx, &mut rounds)
+    }?;
+    parts.keep_scalar_subqueries();
+    Ok(planned)
 }
 
 /// Go `planner.Optimize` for a query statement past binding and the plan
@@ -1174,14 +1204,43 @@ pub trait PlannerBindingContext: BindingMatchContext {
     fn set_found_in_binding(&mut self);
 }
 
-/// Go `Optimize`'s binding step: the statement with its matched binding's
-/// hints and the binding's `BindSQL`, `None` when no binding matched (the
-/// caller keeps the original, so a session with no bindings pays one
-/// map-emptiness test and nothing else).
+/// The binding a statement matched.
+pub struct SqlBinding {
+    /// The statement with the binding's hints; `None` when `Optimize` has a
+    /// point plan for the statement before it looks for a binding, which then
+    /// only keys the plan cache.
+    pub statement: Option<Stmt>,
+    /// Go `Binding.BindSQL`.
+    pub bind_sql: String,
+    /// Go `originStmtHints.QueryHasHints`: the statement wrote hints of its
+    /// own, which the binding's replace.
+    pub replaces_hints: bool,
+}
+
+impl SqlBinding {
+    /// What Go `Optimize` warns of once it planned the statement with this
+    /// binding.
+    #[must_use]
+    pub fn replaced_hints_warning(&self) -> Option<String> {
+        (self.statement.is_some() && self.replaces_hints).then(|| {
+            format!(
+                "The system ignores the hints in the current query and uses the hints \
+                 specified in the bindSQL: {}",
+                self.bind_sql
+            )
+        })
+    }
+}
+
+/// Go `Optimize`'s binding step, `None` when no binding matched (the caller
+/// keeps the original, so a session with no bindings pays one map-emptiness
+/// test and nothing else). `takes_point_plan` is the `TryFastPlan` before it,
+/// asked only about a statement a binding matches.
 pub fn bind_sql_binding<C: PlannerBindingContext + ?Sized>(
     ctx: &mut C,
     stmt: &Stmt,
-) -> Option<(Stmt, String)> {
+    takes_point_plan: impl FnOnce(&mut C) -> bool,
+) -> Option<SqlBinding> {
     if !binding::may_have_sql_binding(stmt) {
         return None;
     }
@@ -1193,24 +1252,17 @@ pub fn bind_sql_binding<C: PlannerBindingContext + ?Sized>(
     let matched = binding::match_sql_binding_core(ctx, stmt);
     ctx.set_binding_match_duration(begin_binding_match.elapsed());
     let (hints, bind_sql) = matched?;
+    if takes_point_plan(ctx) {
+        return Some(SqlBinding { statement: None, bind_sql, replaces_hints: false });
+    }
     let mut bound = stmt.clone();
     binding::bind_hints(&mut bound, &hints);
     for warning in filter_sem_restricted_hints(&mut bound) {
         ctx.append_binding_warning(warning);
     }
     ctx.set_found_in_binding();
-    // Go `optimize`: `originStmtHints.QueryHasHints` -- the statement wrote
-    // hints of its own, which the binding's replace.
-    if !tidb_hint::extract_table_hints_from_stmt_node(stmt)
-        .0
-        .is_empty()
-    {
-        ctx.append_binding_warning(format!(
-            "The system ignores the hints in the current query and uses the hints \
-             specified in the bindSQL: {bind_sql}"
-        ));
-    }
-    Some((bound, bind_sql))
+    let replaces_hints = !tidb_hint::extract_table_hints_from_stmt_node(stmt).0.is_empty();
+    Some(SqlBinding { statement: Some(bound), bind_sql, replaces_hints })
 }
 
 /// Go `hint.RegisterRestrictedHintChecker(semv2.IsRestrictedHint)`
@@ -1267,7 +1319,7 @@ pub fn filter_sem_restricted_hints(stmt: &mut Stmt) -> Vec<String> {
 
 use crate::plan_cache::PlanCacheStmt;
 use crate::plan_cacheable_checker::{
-    MAX_NUM_PARAM, ParameterizedSelect, Refusal, get_param_sql_from_ast, parameterize_dml,
+    ParameterizedSelect, Refusal, cacheable_context, get_param_sql_from_ast,
 };
 use tidb_charset::Collation;
 use tidb_driver_error::DriverError;
@@ -1354,6 +1406,9 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
     fn configure_session_plan_cache(&self);
     /// Go `tidb_session_plan_cache_size`.
     fn session_plan_cache_capacity(&self) -> usize;
+    /// Go `preprocessor.tableByName`'s refusal: a missing table is denied, not
+    /// reported missing, to an account without a privilege on it.
+    fn deny_missing_tables_without_privileges(&self, stmt: &tidb_ast::Stmt) -> Result<(), DriverError>;
     /// Go `PlanBuilder`'s visit infos of `stmt` (`GeneratePlanCacheStmtWithAST`).
     ///
     /// # Errors
@@ -1386,6 +1441,17 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
     /// The context a prepared EXECUTE's plan-cache miss plans `statement`
     /// under.
     fn prepared_miss_statement_context(&self, statement: &Stmt) -> StmtContext;
+    /// Go `optimizeNoCache`'s start for the prepared `statement` it plans:
+    /// the statement's hints apply, its `SET_VAR`s included. Answers their
+    /// warnings.
+    ///
+    /// # Errors
+    ///
+    /// When the catalog is unavailable.
+    fn apply_hints_of_new_plan(&mut self, statement: &Stmt) -> Result<Vec<tidb_context::SqlWarn>, DriverError>;
+    /// Go `TryAddExtraLimit`: `statement` with the `LIMIT` that
+    /// `sql_select_limit` adds.
+    fn with_extra_limit<'a>(&self, statement: &'a Stmt) -> std::borrow::Cow<'a, Stmt>;
     /// The executor's half of planning over `catalog`.
     fn planning_hooks<'a>(
         &self,
@@ -1453,7 +1519,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
     /// # Errors
     /// A miss whose plan the optimizer refused (Go `generateNewPlan`).
     fn get_plan_from_plan_cache(
-        &self,
+        &mut self,
         plan: &std::sync::Arc<PlanCacheStmt>,
         values: &[tidb_datatype::Datum],
         statement: &Stmt,
@@ -1503,6 +1569,12 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
                 return Ok(Some(cached));
             }
         }
+        // The key above holds the session's own variables; the new plan is
+        // built under the statement's `SET_VAR`s.
+        let mut hint_warnings = self
+            .apply_hints_of_new_plan(statement)
+            .map_err(|error| crate::plan_cache::GenerateNewPlanError { error, warnings: Vec::new() })?;
+        let limited = self.with_extra_limit(statement);
         // The statement context snapshots sequence/key-decode metadata from
         // this same catalog: build it after releasing the cache-probe guard,
         // as the PREPARE path does, then reacquire the catalog.
@@ -1523,18 +1595,18 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
             &planner_context,
             &crate::plan_cache_utils::plan_cache_dirty_tables(self),
             &environment,
-            statement,
+            &limited,
         )
-        .map_err(|error| crate::plan_cache::GenerateNewPlanError {
-            error,
-            warnings: planner_context.take_warnings(),
+        .map_err(|error| {
+            hint_warnings.extend(planner_context.take_warnings());
+            crate::plan_cache::GenerateNewPlanError { error, warnings: hint_warnings }
         })
     }
 
     /// [`Self::get_plan_from_plan_cache`] over the prepared statement itself,
     /// without a binding.
     fn bind_cached_prepared(
-        &self,
+        &mut self,
         plan: &std::sync::Arc<PlanCacheStmt>,
         values: &[tidb_datatype::Datum],
     ) -> Option<crate::plan_cache::PlanCacheExecution> {
@@ -1543,59 +1615,39 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
             .flatten()
     }
 
-    /// Parameterizes one admitted non-prepared SELECT. Refused statements use
-    /// the ordinary planner and publish no cache hit.
-    fn parameterize_non_prepared_select(&mut self, stmt: &Stmt) -> Option<ParameterizedSelect> {
+    /// Parameterizes one admitted non-prepared statement. Refused statements
+    /// use the ordinary planner and publish no cache hit.
+    fn parameterize_non_prepared(&mut self, stmt: &Stmt) -> Option<ParameterizedSelect> {
         if !self.non_prepared_plan_cache_enabled() {
             return None;
         }
-        self.parameterize_non_prepared_select_or_refusal(stmt).ok()
+        self.parameterize_non_prepared_or_refusal(stmt).ok()
     }
 
-    /// [`Self::parameterize_non_prepared_select`] with Go
+    /// [`Self::parameterize_non_prepared`] with Go
     /// `NonPreparedPlanCacheableWithCtx`'s refusal reason.
-    fn parameterize_non_prepared_select_or_refusal(
+    fn parameterize_non_prepared_or_refusal(
         &mut self,
         stmt: &Stmt,
     ) -> Result<ParameterizedSelect, Refusal> {
-        // Go's unsupported counter increments only for checker-walk refusals
-        // (cacheable=false after `Accept`); clause-level fast-check refusals
-        // return their reason without touching any counter. The
-        // classification rides on `Refusal::counted`.
-        let enable_param_limit = self
-            .get_session_vars()
-            .system_bool("tidb_enable_plan_cache_for_param_limit", true);
         let string_collation = self
             .get_session_vars()
             .system_value("collation_connection")
             .ok()
             .and_then(|name| Collation::from_name(&name))
             .unwrap_or(Collation::Utf8Mb4Bin);
-        let configured_max = self
-            .get_session_vars()
-            .optimizer_fix_control()
-            .get_int_with_default(tidb_fixcontrol::FIX_44823, MAX_NUM_PARAM as i64);
-        let max_num_param = match configured_max {
-            0 => usize::MAX,
-            value if value > 0 => usize::try_from(value).unwrap_or(usize::MAX),
-            _ => MAX_NUM_PARAM,
-        };
         let catalog = self
             .plan_cache_catalog()
             .map_err(|_| Refusal::fast("the catalog is unavailable"))?;
         get_param_sql_from_ast(
             stmt,
-            &catalog,
-            &self.get_session_vars().current_db,
-            enable_param_limit,
+            cacheable_context(self, &catalog),
             self.non_prepared_plan_cache_for_dml_enabled(),
             string_collation,
-            max_num_param,
         )
         .inspect_err(|refusal| {
-            // Go `NonPreparedPlanCacheableWithCtx`'s unsupported counter:
-            // only checker-walk refusals count; clause-level fast-check
-            // refusals return their reason without touching the counter.
+            // Go's unsupported counter: only the checker's walk counts; the
+            // refusals before it return without touching the counter.
             if refusal.counted {
                 get_non_prep_plan_cache_unsupported_counter().inc();
             }
@@ -1606,43 +1658,6 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
     fn non_prepared_plan_cache_for_dml_enabled(&self) -> bool {
         self.get_session_vars()
             .system_bool("tidb_enable_non_prepared_plan_cache_for_dml", true)
-    }
-
-    /// Parameterizes one non-prepared UPDATE/INSERT/DELETE statement.
-    fn parameterize_non_prepared_dml(&mut self, stmt: &Stmt) -> Option<ParameterizedSelect> {
-        if !self.non_prepared_plan_cache_enabled()
-            || !self.non_prepared_plan_cache_for_dml_enabled()
-        {
-            return None;
-        }
-        let enable_param_limit = self
-            .get_session_vars()
-            .system_bool("tidb_enable_plan_cache_for_param_limit", true);
-        let string_collation = self
-            .get_session_vars()
-            .system_value("collation_connection")
-            .ok()
-            .and_then(|name| Collation::from_name(&name))
-            .unwrap_or(Collation::Utf8Mb4Bin);
-        let configured_max = self
-            .get_session_vars()
-            .optimizer_fix_control()
-            .get_int_with_default(tidb_fixcontrol::FIX_44823, MAX_NUM_PARAM as i64);
-        let max_num_param = match configured_max {
-            0 => usize::MAX,
-            value if value > 0 => usize::try_from(value).unwrap_or(usize::MAX),
-            _ => MAX_NUM_PARAM,
-        };
-        let catalog = self.plan_cache_catalog().ok()?;
-        parameterize_dml(
-            stmt,
-            &catalog,
-            &self.get_session_vars().current_db,
-            enable_param_limit,
-            string_collation,
-            max_num_param,
-        )
-        .ok()
     }
 
     /// Go `GeneratePlanCacheStmtWithAST`'s `VisitInfos` for a new
@@ -1666,6 +1681,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         parameterized: &ParameterizedSelect,
         effective_statement: &Stmt,
         binding_sql: Option<&str>,
+        always_warn: bool,
     ) -> Result<Option<(crate::plan_cache::PlanCacheExecution, NonPreparedPrivileges)>, DriverError>
     {
         if !self.non_prepared_plan_cache_allowed(effective_statement) {
@@ -1724,6 +1740,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
                 effective_statement,
                 &environment,
                 lookup_start,
+                always_warn,
             )
             .map(|execution| (execution, requests)))
     }
@@ -1736,6 +1753,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         effective_statement: &Stmt,
         environment: &std::sync::Arc<crate::plan_cache_utils::PreparedPlanCacheEnvironment>,
         lookup_start: tidb_goruntime::time::Instant,
+        always_warn: bool,
     ) -> Option<crate::plan_cache::PlanCacheExecution> {
         self.configure_session_plan_cache();
         {
@@ -1763,9 +1781,12 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         }
         // Go's miss arm re-plans; its miss counter records the replan.
         tidb_planner_core_metrics::plan_cache_miss_counter(true).inc();
-        let ctx = self
+        let mut ctx = self
             .non_prepared_statement_context()
             .with_non_prepared_plan_cache();
+        if always_warn {
+            ctx = ctx.with_always_warn_skip_plan_cache();
+        }
         let catalog = self.plan_cache_catalog().ok()?;
         let hooks = self.planning_hooks(&catalog);
         plan.bind_for_statement(
@@ -2005,7 +2026,7 @@ pub fn gen_brief_plan(
     // Go `ExplainFlatPlanInRowFormat(FlattenPhysicalPlan(p, false), brief)`
     // with `IgnoreExplainIDSuffix`: the brief rows in plan order, not build
     // side first.
-    let roots = crate::flat_plan::physical_explain_roots(
+    let mut roots = crate::flat_plan::physical_explain_roots(
         None,
         ctx,
         ctx,
@@ -2016,6 +2037,7 @@ pub fn gen_brief_plan(
         true,
         &scalar_subqueries,
     );
+    crate::flat_plan::ctes_into_plan_order(&physical, &mut roots);
     let mut plan_text: Vec<Vec<String>> = Vec::new();
     for root in roots.into_iter().map(crate::flat_plan::into_plan_order) {
         let mut explain = crate::explain::Explain::new(
@@ -2073,5 +2095,6 @@ pub fn record_relevant_opt_vars_and_fixes(
     let scope = tidb_variable::relevant_opt::record_scope();
     crate::preprocess::validate_query_usage(query, ctx)?;
     crate::statement_plan::optimize_query_stmt(hooks, query, catalog, current_db, ctx)?;
-    Ok(scope.recorded())
+    let recorded = scope.recorded();
+    Ok((recorded.vars.into_iter().collect(), recorded.fixes.into_keys().collect()))
 }

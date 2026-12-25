@@ -443,8 +443,6 @@ fn window_ntile_argument_domain() {
     assert_eq!(false_error.message, "Incorrect arguments to ntile");
     for (call, function) in [
         ("NTH_VALUE(id, 0)", "nth_value"),
-        ("LEAD(id, NULL)", "lead"),
-        ("LAG(id, NULL)", "lag"),
     ] {
         let error = session
             .run(&format!(

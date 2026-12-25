@@ -91,7 +91,7 @@ pub(crate) fn start(options: &Options<'_>) -> Option<EndpointCheck> {
     if !options.report_status || options.advertise_address.is_empty() || options.local_id.is_empty() {
         return None;
     }
-    let scheme = if options.security.is_tls_enabled() { "https" } else { "http" };
+    let scheme = tidb_store_driver_txn::cluster_http::internal_http_schema(&options.security);
     let input = EndpointCheckInput {
         endpoint: format!(
             "{scheme}://{}/info",

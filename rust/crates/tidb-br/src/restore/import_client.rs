@@ -235,32 +235,7 @@ impl ImportClient {
         F: std::future::Future<Output = std::result::Result<tonic::Response<T>, tonic::Status>>,
     {
         let cli = self.cached_connection_from(ctx, store_id, ingest)?;
-        let done = ctx.done();
-        let res = self.runtime.go_block_on(async move {
-            let rpc = f(cli);
-            tokio::select! {
-                r = rpc => Some(r.map(tonic::Response::into_inner).map_err(errors::grpc)),
-                () = wait_done(done) => None,
-            }
-        });
-        res.unwrap_or_else(|| {
-            Err(Arc::new(
-                ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled),
-            ))
-        })
-    }
-}
-
-/// Waits until a context's done channel is closed.
-async fn wait_done(done: tidb_goruntime::chan::Receiver<()>) {
-    loop {
-        if matches!(
-            done.try_recv(),
-            Err(tidb_goruntime::chan::TryRecvError::Disconnected)
-        ) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        crate::utils::rpc::call(&self.runtime, ctx, f(cli))
     }
 }
 

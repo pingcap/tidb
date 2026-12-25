@@ -26,19 +26,9 @@
 use prometheus::{Counter, Gauge, GaugeVec, HistogramOpts, HistogramVec, Opts};
 use std::sync::LazyLock;
 
-fn register<C: prometheus::core::Collector + Clone + 'static>(
-    collector: prometheus::Result<C>,
-) -> C {
-    let collector = collector.expect("valid metric definition");
-    prometheus::default_registry()
-        .register(Box::new(collector.clone()))
-        .expect("metric registered once");
-    collector
-}
-
 /// Go `UsedSlotsGauge` (`pkg/metrics`).
 pub static USED_SLOTS: LazyLock<GaugeVec> = LazyLock::new(|| {
-    register(GaugeVec::new(
+    crate::register(GaugeVec::new(
         Opts::new(
             "tidb_disttask_used_slots",
             "Gauge of used slots on a executor node.",
@@ -50,7 +40,7 @@ pub static USED_SLOTS: LazyLock<GaugeVec> = LazyLock::new(|| {
 /// Go `GlobalSortOrphanDataSize` (`pkg/metrics`): the orphan data size in
 /// bytes when no DXF task exists.
 pub static GLOBAL_SORT_ORPHAN_DATA_SIZE: LazyLock<GaugeVec> = LazyLock::new(|| {
-    register(GaugeVec::new(
+    crate::register(GaugeVec::new(
         Opts::new(
             "tidb_global_sort_orphan_data_size_bytes",
             "Gauge of orphan data size in bytes when no DXF task exists.",
@@ -61,7 +51,7 @@ pub static GLOBAL_SORT_ORPHAN_DATA_SIZE: LazyLock<GaugeVec> = LazyLock::new(|| {
 
 /// Go `MergeSortReadBytes` (`pkg/metrics`).
 pub static MERGE_SORT_READ_BYTES: LazyLock<Counter> = LazyLock::new(|| {
-    register(Counter::new(
+    crate::register(Counter::new(
         "tidb_global_sort_merge_sort_read_bytes",
         "Counter of bytes read in merge sort.",
     ))
@@ -69,7 +59,7 @@ pub static MERGE_SORT_READ_BYTES: LazyLock<Counter> = LazyLock::new(|| {
 
 /// Go `MergeSortWriteBytes` (`pkg/metrics`).
 pub static MERGE_SORT_WRITE_BYTES: LazyLock<Counter> = LazyLock::new(|| {
-    register(Counter::new(
+    crate::register(Counter::new(
         "tidb_global_sort_merge_sort_write_bytes",
         "Counter of bytes written in merge sort.",
     ))
@@ -77,7 +67,7 @@ pub static MERGE_SORT_WRITE_BYTES: LazyLock<Counter> = LazyLock::new(|| {
 
 /// Go `GlobalSortWriteToCloudStorageDuration` (`pkg/metrics`).
 pub static WRITE_TO_CLOUD_STORAGE_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new("tidb_global_sort_write_to_cloud_storage_duration", "write to cloud storage duration")
             .buckets(prometheus::exponential_buckets(0.001, 2.0, 20).expect("valid buckets")),
         &["type"],
@@ -86,7 +76,7 @@ pub static WRITE_TO_CLOUD_STORAGE_DURATION: LazyLock<HistogramVec> = LazyLock::n
 
 /// Go `GlobalSortWriteToCloudStorageRate` (`pkg/metrics`).
 pub static WRITE_TO_CLOUD_STORAGE_RATE: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new("tidb_global_sort_write_to_cloud_storage_rate", "write to cloud storage rate")
             .buckets(prometheus::exponential_buckets(0.05, 2.0, 20).expect("valid buckets")),
         &["type"],
@@ -95,7 +85,7 @@ pub static WRITE_TO_CLOUD_STORAGE_RATE: LazyLock<HistogramVec> = LazyLock::new(|
 
 /// Go `GlobalSortReadFromCloudStorageDuration` (`pkg/metrics`).
 pub static READ_FROM_CLOUD_STORAGE_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new("tidb_global_sort_read_from_cloud_storage_duration", "read from cloud storage duration")
             .buckets(prometheus::exponential_buckets(0.001, 2.0, 20).expect("valid buckets")),
         &["type"],
@@ -104,7 +94,7 @@ pub static READ_FROM_CLOUD_STORAGE_DURATION: LazyLock<HistogramVec> = LazyLock::
 
 /// Go `GlobalSortReadFromCloudStorageRate` (`pkg/metrics`).
 pub static READ_FROM_CLOUD_STORAGE_RATE: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+    crate::register(HistogramVec::new(
         HistogramOpts::new("tidb_global_sort_read_from_cloud_storage_rate", "read from cloud storage rate")
             .buckets(prometheus::exponential_buckets(0.05, 2.0, 20).expect("valid buckets")),
         &["type"],
@@ -113,7 +103,7 @@ pub static READ_FROM_CLOUD_STORAGE_RATE: LazyLock<HistogramVec> = LazyLock::new(
 
 /// Go `GlobalSortUploadWorkerCount` (`pkg/metrics`).
 pub static UPLOAD_WORKER_COUNT: LazyLock<Gauge> = LazyLock::new(|| {
-    register(Gauge::with_opts(Opts::new(
+    crate::register(Gauge::with_opts(Opts::new(
         "tidb_global_sort_upload_worker_cnt",
         "Gauge of active parallel upload worker count.",
     )))

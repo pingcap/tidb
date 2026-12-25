@@ -366,7 +366,7 @@ pub use crate::pd::resource_manager_client as pd_resource_manager;
 pub use crate::pd::service_discovery as pd_service_discovery;
 pub use crate::pd::tso_batch as pd_tso_batch;
 #[doc(inline)]
-pub use crate::pd::PdClient;
+pub use crate::pd::{LeaderUpdate, PdClient};
 #[doc(inline)]
 pub use crate::pd::{get_store_liveness_timeout, set_store_liveness_timeout};
 #[doc(inline)]
@@ -387,8 +387,8 @@ pub use crate::raw::MAX_RAW_KV_SCAN_LIMIT;
 pub use crate::region::{RegionId, RegionVerId, RegionWithLeader, RegionWithLeaderData, StoreId};
 #[doc(inline)]
 pub use crate::region_request::{
-    load_shutting_down, store_shutting_down, RegionRequestRuntimeStats, ReplicaAccessInfo,
-    ReplicaAccessStats, RequestErrorStats, RequestReadType, RpcCanceller, RpcRuntimeStats,
+    load_shutting_down, store_shutting_down, SendReqOptions, SentRequest, AttemptAdmission, AttemptCapacity, AttemptToken,
+    RegionRequestRuntimeStats, ReplicaAccessInfo, ReplicaAccessStats, RequestAttemptLimiter, RequestErrorStats, RequestReadType, RpcCanceller, RpcRuntimeStats,
 };
 #[doc(inline)]
 pub use crate::request::RetryOptions;

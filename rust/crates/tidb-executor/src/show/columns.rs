@@ -16,7 +16,7 @@
 //! description rows SHOW COLUMNS / DESCRIBE answer and the cells
 //! `information_schema.COLUMNS` shares with them.
 
-use tidb_datatype::{Datum, STRICT_INTEGER_DISPLAY_WIDTH};
+use tidb_datatype::{Datum, strict_integer_display_width};
 
 use tidb_datatype::datum_text::sysvar_datum_text as datum_text;
 use crate::DriverError;
@@ -26,7 +26,7 @@ use crate::DriverError;
 fn type_desc_cell(field_type: &tidb_datatype::FieldType) -> Datum {
     Datum::Bytes(
         field_type
-            .type_desc(STRICT_INTEGER_DISPLAY_WIDTH)
+            .type_desc(strict_integer_display_width())
             .into_bytes(),
     )
 }

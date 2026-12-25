@@ -115,7 +115,8 @@ fn mig_id_of(s: &str) -> Result<i64> {
             format!("migration name {s} is too short, perhaps `migrations` dir corrupted"),
         ));
     }
-    s[..8].parse().map_err(|e: std::num::ParseIntError| {
+    // Go slices bytes: a cut inside a character is no number either.
+    s.get(..8).unwrap_or("?").parse().map_err(|e: std::num::ParseIntError| {
         errors::errorf(format!("migration name {s} is not a valid number, perhaps `migrations` dir corrupted: {e}"))
     })
 }
@@ -319,6 +320,17 @@ mod tests {
         assert_eq!(name_of(&m, 3), "00000003_0A9F88361531AFB2.mgrt");
         let m = Migration { ingested_sst_paths: vec!["x".into()], ..Default::default() };
         assert_eq!(name_of(&m, 1), "00000001_2310000000000000.mgrt");
+    }
+
+    /// A name whose eighth byte is inside a character is corrupted, not a
+    /// crash.
+    #[test]
+    fn a_migration_name_is_cut_at_bytes() {
+        assert_eq!(mig_id_of("00000012_x.mgrt").unwrap(), 12);
+        for name in ["0000000\u{4e2d}.mgrt", "abcdefgh.mgrt"] {
+            let err = mig_id_of(name).unwrap_err().to_string();
+            assert!(err.contains("is not a valid number, perhaps `migrations` dir corrupted"), "{err}");
+        }
     }
 
     fn test_ext() -> (MigrationExt, tempfile::TempDir) {

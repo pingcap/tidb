@@ -104,11 +104,11 @@ pub fn build_projection_field_name_from_expressions(
     // where the SOURCE wrote a literal. This tier's `expr` has been through
     // passes that substitute literals INTO the tree -- variable binding turns
     // `@@warning_count` into its value, subquery folding turns `(select 1)`
-    // into `1` -- so `is_value_literal(inner)` alone would name those columns
+    // into `1` -- so `inner.is_value_expr()` alone would name those columns
     // `0` and `select 1` instead of `@@warning_count` and `(select 1)`. Both
     // were measured as regressions before
     // `SelectFieldList::written_literal` recorded the parse-time answer.
-    if fields.written_literal(index) && is_value_literal(inner) {
+    if fields.written_literal(index) && inner.is_value_expr() {
         return literal_field_display_name(fields, index, inner, &text());
     }
     // Non-literal: named by its source text with MySQL special-result-field
@@ -203,26 +203,6 @@ fn inner_field_expr(expr: &tidb_ast::Expr) -> &tidb_ast::Expr {
         }
         other => other,
     }
-}
-
-/// Whether `expr` is one of Go's `driver.ValueExpr` literals, which
-/// `buildProjectionFieldNameFromExpressions` names by a rule of their own
-/// rather than by the field's source text.
-fn is_value_literal(expr: &tidb_ast::Expr) -> bool {
-    matches!(
-        expr,
-        tidb_ast::Expr::Null
-            | tidb_ast::Expr::Int(_)
-            | tidb_ast::Expr::Decimal(_)
-            | tidb_ast::Expr::Float(_)
-            | tidb_ast::Expr::Hex(_)
-            | tidb_ast::Expr::Bit(_)
-            | tidb_ast::Expr::String(_)
-            | tidb_ast::Expr::RawString(_)
-            | tidb_ast::Expr::Bool(_)
-            | tidb_ast::Expr::CharsetString { .. }
-            | tidb_ast::Expr::CharsetBinary { .. }
-    )
 }
 
 /// Go `SpecFieldPattern.ReplaceAllStringFunc(text, TrimComment)`: removes each

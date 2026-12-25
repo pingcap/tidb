@@ -9,18 +9,25 @@
 //! cannot name the store's PD client type, and callers that need the store
 //! hold it themselves.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use async_trait::async_trait;
 
 use super::lock::LockResolver;
+pub use super::lock::SharedBackoffer;
 use super::range_task::TaskStat;
 use super::Client;
 use crate::async_util::Cancellation;
-use crate::backoff::Backoff;
 use crate::pd::PdClient;
 use crate::proto::kvrpcpb;
 use crate::region::{RegionVerId, RegionWithLeader};
-use crate::request::{EncodeKeyspace, KeyMode, Plan, PlanBuilder};
+use crate::request::{EncodeKeyspace, KeyMode, PlanBuilder};
+use crate::retry::{RetryBackoffer, BO_REGION_MISS, BO_TXN_LOCK};
+use crate::tikv::READ_TIMEOUT_MEDIUM;
 use crate::{Error, Key, Result};
+
+/// client-go `gcResolveLockMaxBackoff`, in milliseconds.
+const GC_RESOLVE_LOCK_MAX_BACKOFF: u64 = 100_000;
 
 /// client-go `locate.KeyLocation`: a region and its bounds, as the client
 /// sees them.
@@ -56,7 +63,7 @@ pub trait RegionLockResolver: Send + Sync {
     /// must scan again.
     async fn resolve_locks_in_one_region(
         &self,
-        backoff: &mut Backoff,
+        bo: &SharedBackoffer,
         locks: Vec<kvrpcpb::LockInfo>,
         location: Option<KeyLocation>,
     ) -> Result<Option<KeyLocation>>;
@@ -66,7 +73,7 @@ pub trait RegionLockResolver: Send + Sync {
     /// touches, at most `scan_limit`, and that region's location.
     async fn scan_locks_in_one_region(
         &self,
-        backoff: &mut Backoff,
+        bo: &SharedBackoffer,
         key: &[u8],
         end_key: &[u8],
         max_version: u64,
@@ -123,17 +130,6 @@ impl<PdC: PdClient> BaseRegionLockResolver<PdC> {
     }
 }
 
-/// One backoff step, or the error once the budget is spent.
-async fn backoff_or(backoff: &mut Backoff, error: Error) -> Result<()> {
-    match backoff.next_delay_duration() {
-        Some(delay) => {
-            crate::go::transport::sleep(delay).await;
-            Ok(())
-        }
-        None => Err(error),
-    }
-}
-
 #[async_trait]
 impl<PdC: PdClient> RegionLockResolver for BaseRegionLockResolver<PdC> {
     fn identifier(&self) -> String {
@@ -143,49 +139,47 @@ impl<PdC: PdClient> RegionLockResolver for BaseRegionLockResolver<PdC> {
     /// client-go `batchResolveLocksInOneRegion`.
     async fn resolve_locks_in_one_region(
         &self,
-        backoff: &mut Backoff,
+        bo: &SharedBackoffer,
         locks: Vec<kvrpcpb::LockInfo>,
         location: Option<KeyLocation>,
     ) -> Result<Option<KeyLocation>> {
         let Some(mut resolved_location) = location else {
             return Ok(None);
         };
+        // `BatchResolveLocks` of no lock succeeds at once.
+        if locks.is_empty() {
+            return Ok(Some(resolved_location));
+        }
         let pd = self.store.pd_client();
         // client-go's codec client adds the keyspace prefix to each request;
         // the lock resolver takes the keys as the store has them.
         let store_locks = locks.clone().encode_keyspace(self.store.keyspace(), KeyMode::Txn);
         loop {
-            // client-go sends `BatchResolveLock` to the location's region at
-            // its epoch; a changed region answers a region error.
+            // client-go sends to the location's region at its epoch; a region
+            // that left the cache answers a region error.
             let region = pd.region_for_id(resolved_location.region.id).await?;
-            let ok = if region.ver_id() != resolved_location.region {
-                false
-            } else {
-                let store = pd.clone().map_region_to_store(region).await?;
-                let mut resolver = LockResolver::new(self.store.lock_resolver_context());
-                match resolver
-                    .cleanup_locks(
-                        store,
-                        store_locks.clone(),
+            let resolved = if region.ver_id() == resolved_location.region {
+                LockResolver::new(self.store.lock_resolver_context())
+                    .batch_resolve_locks(
+                        bo,
                         pd.clone(),
                         self.store.keyspace(),
                         self.store.keyspace_name(),
+                        store_locks.clone(),
+                        region,
                     )
-                    .await
-                {
-                    Ok(()) => true,
-                    Err(Error::RegionError(_)) => false,
-                    Err(error) => return Err(error),
-                }
+                    .await?
+            } else {
+                bo.lock().await.backoff(BO_REGION_MISS, "epoch_not_match:<> ".to_owned()).await?;
+                false
             };
-            if ok {
+            if resolved {
                 return Ok(Some(resolved_location));
             }
-            backoff_or(
-                backoff,
-                Error::StringError(format!("remain locks: {}", locks.len())),
-            )
-            .await?;
+            bo.lock()
+                .await
+                .backoff(BO_TXN_LOCK, format!("remain locks: {}", locks.len()))
+                .await?;
             let region = self.locate_key(&locks[0].key).await?;
             let location = self.location(&region)?;
             if location.contains(&locks[locks.len() - 1].key) {
@@ -199,7 +193,7 @@ impl<PdC: PdClient> RegionLockResolver for BaseRegionLockResolver<PdC> {
     /// client-go `scanLocksInOneRegionWithRange`.
     async fn scan_locks_in_one_region(
         &self,
-        backoff: &mut Backoff,
+        bo: &SharedBackoffer,
         key: &[u8],
         end_key: &[u8],
         max_version: u64,
@@ -231,34 +225,24 @@ impl<PdC: PdClient> RegionLockResolver for BaseRegionLockResolver<PdC> {
                 end_key,
                 ..kvrpcpb::ScanLockRequest::default()
             };
-            let store = self.store.pd_client().map_region_to_store(region).await?;
-            let response: kvrpcpb::ScanLockResponse =
-                PlanBuilder::new(self.store.pd_client(), keyspace, request)
-                    .keyspace_name_option(self.store.keyspace_name())
-                    .single_region_with_store(store.clone())
-                    .await?
-                    .plan()
-                    .execute()
-                    .await?;
-            if let Some(region_error) = response.region_error {
-                // client-go's `SendReq` applies the region error to the
-                // region cache (`onRegionError`) before returning it, so the
-                // next `LocateKey` sees the split or the new leader. Its
-                // retry decision is not this loop's: client-go backs off
-                // `BoRegionMiss` and locates again, as below.
-                let _ = crate::request::plan::handle_region_error_in(
-                    self.store.pd_client(),
-                    (*region_error).clone(),
-                    store,
-                    keyspace.response_codec(KeyMode::Txn),
-                )
+            let sent = PlanBuilder::new(self.store.pd_client(), keyspace, request)
+                .keyspace_name_option(self.store.keyspace_name())
+                .validate_read_timestamp(self.store.read_timestamp_validator(), max_version, false, "".into())
+                .send_req(region, bo, READ_TIMEOUT_MEDIUM)
                 .await;
-                backoff_or(backoff, Error::RegionError(region_error)).await?;
-                continue;
-            }
+            let response: kvrpcpb::ScanLockResponse = match sent {
+                Ok(response) => response,
+                Err(Error::RegionError(region_error)) => {
+                    let reason = crate::error::protobuf_text(&*region_error).to_string();
+                    bo.lock().await.backoff(BO_REGION_MISS, reason).await?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             if response.error.is_some() {
                 return Err(Error::StringError(format!(
-                    "unexpected scanlock error: {response:?}"
+                    "unexpected scanlock error: {}",
+                    crate::error::protobuf_text(&response)
                 )));
             }
             let mut locks = Vec::with_capacity(response.locks.len());
@@ -279,21 +263,21 @@ impl<PdC: PdClient> RegionLockResolver for BaseRegionLockResolver<PdC> {
 /// in `[start_key, end_key)` (empty end: no bound) is resolved through
 /// `resolver`, region by region; a region with `scan_limit` locks or more is
 /// scanned again from its last lock. Each scan and resolve gets a fresh
-/// backoff from `create_backoff`. The stat counts the regions completed.
+/// backoffer from `create_backoffer`. The stat counts the regions completed.
 pub async fn resolve_locks_for_range(
     cancellation: Cancellation,
     resolver: &dyn RegionLockResolver,
     max_version: u64,
     start_key: Vec<u8>,
     end_key: Vec<u8>,
-    create_backoff: &(dyn Fn() -> Backoff + Send + Sync),
+    create_backoffer: &(dyn Fn(Cancellation) -> SharedBackoffer + Send + Sync),
     scan_limit: u32,
 ) -> (TaskStat, Result<()>) {
     // A scan lock request must return every lock, even several of one
     // transaction, because GC must make sure all locks are cleaned.
     let mut stat = TaskStat::default();
     let mut key = start_key;
-    let mut backoff = create_backoff();
+    let mut bo = create_backoffer(cancellation.clone());
     loop {
         if cancellation.is_cancelled() {
             return (
@@ -302,7 +286,7 @@ pub async fn resolve_locks_for_range(
             );
         }
         let (locks, location) = match resolver
-            .scan_locks_in_one_region(&mut backoff, &key, &end_key, max_version, scan_limit)
+            .scan_locks_in_one_region(&bo, &key, &end_key, max_version, scan_limit)
             .await
         {
             Ok(scanned) => scanned,
@@ -311,7 +295,7 @@ pub async fn resolve_locks_for_range(
         let lock_count = locks.len();
         let last_lock_key = locks.last().map(|lock| lock.key.clone());
         let resolved_location = match resolver
-            .resolve_locks_in_one_region(&mut backoff, locks, location.clone())
+            .resolve_locks_in_one_region(&bo, locks, location.clone())
             .await
         {
             Ok(resolved) => resolved,
@@ -345,14 +329,68 @@ pub async fn resolve_locks_for_range(
         if key.is_empty() || (!end_key.is_empty() && key >= end_key) {
             break;
         }
-        backoff = create_backoff();
+        bo = create_backoffer(cancellation.clone());
     }
     (stat, Ok(()))
 }
 
 /// client-go `NewGcResolveLockMaxBackoffer`.
-pub fn new_gc_resolve_lock_max_backoff() -> Backoff {
-    Backoff::equal_jitter_backoff(100, 10_000, 50)
+pub fn new_gc_resolve_lock_max_backoffer(cancellation: Cancellation) -> SharedBackoffer {
+    SharedBackoffer::new(tokio::sync::Mutex::new(RetryBackoffer::new(
+        cancellation,
+        GC_RESOLVE_LOCK_MAX_BACKOFF,
+    )))
+}
+
+/// What [`Client::cleanup_locks`] did.
+#[derive(Clone, Debug, Default)]
+pub struct CleanupLocksResult {
+    pub resolved_locks: usize,
+}
+
+/// The store's own resolver for [`Client::cleanup_locks`]: it can leave
+/// every lock but the async-commit ones alone, and counts what it resolves.
+pub(super) struct CleanupLocksResolver<PdC: PdClient> {
+    pub(super) base: BaseRegionLockResolver<PdC>,
+    pub(super) async_commit_only: bool,
+    pub(super) resolved_locks: AtomicUsize,
+}
+
+#[async_trait]
+impl<PdC: PdClient> RegionLockResolver for CleanupLocksResolver<PdC> {
+    fn identifier(&self) -> String {
+        self.base.identifier()
+    }
+
+    async fn resolve_locks_in_one_region(
+        &self,
+        bo: &SharedBackoffer,
+        mut locks: Vec<kvrpcpb::LockInfo>,
+        location: Option<KeyLocation>,
+    ) -> Result<Option<KeyLocation>> {
+        if self.async_commit_only {
+            locks.retain(|lock| lock.use_async_commit);
+        }
+        let lock_count = locks.len();
+        let resolved = self.base.resolve_locks_in_one_region(bo, locks, location).await?;
+        if resolved.is_some() {
+            self.resolved_locks.fetch_add(lock_count, Ordering::Relaxed);
+        }
+        Ok(resolved)
+    }
+
+    async fn scan_locks_in_one_region(
+        &self,
+        bo: &SharedBackoffer,
+        key: &[u8],
+        end_key: &[u8],
+        max_version: u64,
+        scan_limit: u32,
+    ) -> Result<(Vec<kvrpcpb::LockInfo>, Option<KeyLocation>)> {
+        self.base
+            .scan_locks_in_one_region(bo, key, end_key, max_version, scan_limit)
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -404,33 +442,70 @@ mod tests {
             .unwrap();
         let start_ts = pd.clone().get_timestamp().await.unwrap().version();
         for key in locks {
+            prewrite(&rpc, &pd, key, primary.unwrap_or(key), start_ts).await;
+        }
+        (store, rpc, start_ts)
+    }
+
+    async fn prewrite(
+        rpc: &crate::mock::mocktikv::RpcClient,
+        pd: &crate::mock::mocktikv::MockPdClient,
+        key: &[u8],
+        primary: &[u8],
+        start_ts: u64,
+    ) {
             let prewrite = kvrpcpb::PrewriteRequest {
-                context: Some(region_context(&pd, key).await),
+                context: Some(region_context(pd, key).await),
                 mutations: vec![kvrpcpb::Mutation {
                     op: kvrpcpb::Op::Put as i32,
                     key: key.to_vec(),
                     value: b"v".to_vec(),
                     ..Default::default()
                 }],
-                primary_lock: primary.unwrap_or(key).to_vec(),
+                primary_lock: primary.to_vec(),
                 start_version: start_ts,
                 lock_ttl: 60_000,
                 ..Default::default()
             };
             rpc.dispatch(&prewrite).await.unwrap();
+    }
+
+    /// A transaction's lock written after its region was resolved once is
+    /// resolved by the next GC: client-go remembers no cleaned region.
+    #[tokio::test]
+    async fn a_lock_written_after_its_region_was_resolved_is_resolved_next_time() {
+        let (store, rpc, start_ts) = store_with_locks_of(&[], &[b"a"], None).await;
+        let pd = store.pd_client();
+        let resolver = BaseRegionLockResolver::new("test", store);
+        for late in [None, Some(b"b")] {
+            if let Some(key) = late {
+                prewrite(&rpc, &pd, key, b"a", start_ts).await;
+            }
+            assert_eq!(remaining_locks(&resolver).await, 1);
+            let (_, result) = resolve_locks_for_range(
+                Cancellation::default(),
+                &resolver,
+                start_ts,
+                Vec::new(),
+                Vec::new(),
+                &new_gc_resolve_lock_max_backoffer,
+                100,
+            )
+            .await;
+            result.unwrap();
+            assert_eq!(remaining_locks(&resolver).await, 0);
         }
-        (store, rpc, start_ts)
     }
 
     async fn remaining_locks(
         resolver: &BaseRegionLockResolver<crate::mock::mocktikv::MockPdClient>,
     ) -> usize {
-        let mut backoff = new_gc_resolve_lock_max_backoff();
+        let bo = new_gc_resolve_lock_max_backoffer(Cancellation::default());
         let mut count = 0;
         let mut key = Vec::new();
         loop {
             let (locks, location) = resolver
-                .scan_locks_in_one_region(&mut backoff, &key, &[], u64::MAX, 100)
+                .scan_locks_in_one_region(&bo, &key, &[], u64::MAX, 100)
                 .await
                 .unwrap();
             count += locks.len();
@@ -454,7 +529,7 @@ mod tests {
             start_ts,
             Vec::new(),
             Vec::new(),
-            &new_gc_resolve_lock_max_backoff,
+            &new_gc_resolve_lock_max_backoffer,
             100,
         )
         .await;
@@ -490,7 +565,7 @@ mod tests {
             start_ts,
             Vec::new(),
             Vec::new(),
-            &new_gc_resolve_lock_max_backoff,
+            &new_gc_resolve_lock_max_backoffer,
             100,
         )
         .await;
@@ -518,7 +593,7 @@ mod tests {
             start_ts,
             Vec::new(),
             Vec::new(),
-            &new_gc_resolve_lock_max_backoff,
+            &new_gc_resolve_lock_max_backoffer,
             2,
         )
         .await;
@@ -538,7 +613,7 @@ mod tests {
             start_ts - 1,
             Vec::new(),
             Vec::new(),
-            &new_gc_resolve_lock_max_backoff,
+            &new_gc_resolve_lock_max_backoffer,
             100,
         )
         .await;

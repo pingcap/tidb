@@ -408,7 +408,7 @@ fn window_use_errors_preserve_query_block_scope() {
 fn named_window_errors_preserve_codes_and_names() {
     let mut session = window_session();
     for (sql, code, message) in [
-        ("SELECT 1 WINDOW child AS (Missing)", 3579, "Window name 'Missing' is not defined."),
+        ("SELECT 1 FROM t WINDOW child AS (Missing)", 3579, "Window name 'Missing' is not defined."),
         ("SELECT ROW_NUMBER() OVER w FROM t WINDOW w AS (w2), w2 AS (w)", 3580, "There is a circularity in the window dependency graph."),
         ("SELECT ROW_NUMBER() OVER (w PARTITION BY g) FROM t WINDOW w AS (ORDER BY v)", 3581, "A window which depends on another cannot define partitioning."),
         ("SELECT ROW_NUMBER() OVER (w) FROM t WINDOW w AS (ORDER BY v ROWS CURRENT ROW)", 3582, "Window 'w' has a frame definition, so cannot be referenced by another window."),
@@ -429,7 +429,7 @@ fn unsupported_window_features_return_go_1235() {
             "group_concat as window function",
         ),
         (
-            "SELECT COUNT(DISTINCT v) OVER (PARTITION BY g) FROM t",
+            "SELECT SUM(DISTINCT v) OVER (PARTITION BY g) FROM t",
             "<window function>(DISTINCT ..)",
         ),
         (
@@ -572,18 +572,18 @@ fn window_errors_and_refusals() {
         "This version of TiDB doesn't yet support 'group_concat as window function'",
     );
     crate::tests_support::assert_err(
-        session.run("SELECT COUNT(DISTINCT v) OVER (PARTITION BY g) FROM t"),
+        session.run("SELECT SUM(DISTINCT v) OVER (PARTITION BY g) FROM t"),
         1235,
         "This version of TiDB doesn't yet support '<window function>(DISTINCT ..)'",
     );
 
-    // Current Go parses approximate aggregates with OVER; DISTINCT still
-    // reaches the common planner refusal rather than a syntax error.
-    crate::tests_support::assert_err(
-        session.run("SELECT APPROX_COUNT_DISTINCT(DISTINCT v) OVER (ORDER BY v) FROM t"),
-        1235,
-        "This version of TiDB doesn't yet support '<window function>(DISTINCT ..)'",
-    );
+    // Go's grammar takes DISTINCT with OVER only in SUM, AVG, MIN and MAX.
+    for call in ["COUNT(DISTINCT v)", "APPROX_COUNT_DISTINCT(DISTINCT v)"] {
+        assert_eq!(
+            crate::tests_support::err_code(session.run(&format!("SELECT {call} OVER (ORDER BY v) FROM t"))),
+            1064
+        );
+    }
 
     // Frame validation is the PLANNER's, so it fires for every function
     // -- including the ranking ones, whose frame is then ignored.
@@ -817,7 +817,9 @@ fn window_ignored_frame_notes() {
                 "SET tidb_enable_pipelined_window_function={pipelined}"
             ))
             .unwrap();
-        session.run("SELECT RANK() OVER MiXeD, DENSE_RANK() OVER MiXeD WINDOW MiXeD AS (ROWS BETWEEN CURRENT ROW AND CURRENT ROW)").unwrap();
+        session.run("CREATE TABLE one (a INT)").unwrap();
+        session.run("INSERT INTO one VALUES (1)").unwrap();
+        session.run("SELECT RANK() OVER MiXeD, DENSE_RANK() OVER MiXeD FROM one WINDOW MiXeD AS (ROWS BETWEEN CURRENT ROW AND CURRENT ROW)").unwrap();
         assert_eq!(
             row_text(session.run("SHOW WARNINGS")),
             [

@@ -867,6 +867,26 @@ mod tests {
         );
     }
 
+    /// Go `regionKeyCodec.EncodeRegionRange`: PD's key bounds of a table in a
+    /// keyspace carry its prefix, so a region of another keyspace's table with
+    /// the same ID is not this table's.
+    #[test]
+    fn table_ranges_are_in_the_stores_keyspace() {
+        let schemas = [schema("test", vec![table(100, "t", &[])])];
+        let of = |id| get_tables_info_with_key_range(&RegionCodec::of_keyspace(id).unwrap(), &schemas, true);
+        let tables = of(42);
+        let codec = tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, 42).unwrap();
+        let (start, end) = get_table_handle_key_range(100);
+        let (start, end) = codec.encode_region_range(&start, &end);
+        assert_eq!((&tables[0].start_key, &tables[0].end_key), (&bytes_key_to_hex(&start), &bytes_key_to_hex(&end)));
+
+        let other = &of(43)[0];
+        let regions = [region(1, &tables[0].start_key, &tables[0].end_key), region(2, &other.start_key, &other.end_key)];
+        let found = parse_regions_table_infos(&regions.iter().collect::<Vec<_>>(), &tables);
+        assert_eq!(found[&1].len(), 1);
+        assert_eq!(found[&2], []);
+    }
+
     /// Go `NewFrameItemFromRegionKey` and `FindTableIndexOfRegion`: a region
     /// from inside one table's index to another table's records belongs to
     /// the first table whose range it covers.

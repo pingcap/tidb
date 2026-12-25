@@ -254,10 +254,9 @@ pub(crate) fn bytes_to_f64(
     bytes: &[u8],
     ctx: &dyn tidb_exprctx::context::Columns,
 ) -> Result<f64, EvalError> {
-    let text = String::from_utf8_lossy(bytes);
-    let converted = tidb_datatype::str_to_float(&text, true);
+    let converted = tidb_datatype::str_to_float(bytes, true);
     if converted.event.is_some() {
-        raise_truncated_double(ctx, tidb_datatype::float_warning_input(&text))?;
+        raise_truncated_double(ctx, &tidb_datatype::float_warning_input(bytes))?;
     }
     Ok(converted.value)
 }

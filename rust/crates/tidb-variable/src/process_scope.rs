@@ -162,6 +162,7 @@ pub const HOOK_DESTINATIONS: &[HookDestination] = &[
     HookDestination { sysvar: "tidb_paging_size_bytes", scope: HookScope::Keyspace, writes: "the keyspace vardef snapshot" },
     HookDestination { sysvar: "tidb_partition_prune_mode", scope: HookScope::Keyspace, writes: "none: a statement warning" },
     HookDestination { sysvar: "tidb_persist_analyze_options", scope: HookScope::Keyspace, writes: "the keyspace vardef snapshot" },
+    HookDestination { sysvar: "tidb_plan_replayer_file_retention_time", scope: HookScope::Process, writes: "the process vardef static `PLAN_REPLAYER_FILE_RETENTION_TIME`" },
     HookDestination { sysvar: "tidb_pprof_sql_cpu", scope: HookScope::Process, writes: "the process vardef static `ENABLE_P_PROF_SQLCPU`" },
     HookDestination { sysvar: "tidb_prepared_plan_cache_memory_guard_ratio", scope: HookScope::Process, writes: "the process vardef static `PREPARED_PLAN_CACHE_MEMORY_GUARD_RATIO`" },
     HookDestination { sysvar: "tidb_query_log_max_len", scope: HookScope::Process, writes: "the process vardef static `QUERY_LOG_MAX_LEN`" },

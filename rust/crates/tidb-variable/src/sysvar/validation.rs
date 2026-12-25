@@ -32,8 +32,19 @@ pub(super) type Lookup<'a> = Option<&'a dyn VarsContext>;
 /// the caller collects warnings.
 pub(super) fn warn(lookup: Lookup<'_>, error: Option<&'static tidb_terror::TerrorError>, message: &str) {
     if let Some(cx) = lookup {
-        cx.append_warning(VarWarning { error, message: message.to_owned(), is_error: false });
+        cx.append_warning(VarWarning { error, message: message.to_owned() });
     }
+}
+
+/// Go `vars.StmtCtx.AppendWarning(ErrTruncatedWrongValue.FastGenByArgs(sv.Name, value))`:
+/// the value is brought into range rather than refused. The warning names the
+/// registry's spelling of the variable and the value as it was assigned.
+pub(super) fn warn_truncated(def: &SysVarDef, original: &str, lookup: Lookup<'_>) {
+    warn(
+        lookup,
+        Some(&crate::variable_errors::ERR_TRUNCATED_WRONG_VALUE),
+        &tidb_datatype::types_errors::truncated_wrong_value_text(&def.name, &original),
+    );
 }
 
 fn conflict(message: &str) -> ValidationError {
@@ -52,12 +63,12 @@ fn conflict(message: &str) -> ValidationError {
 /// stored as its shortest float text.
 pub(super) fn tidb_gogc_tuner_threshold(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    let float_value = parse_float(&validated.value).unwrap_or(0.6);
+) -> Result<String, ValidationError> {
+    let float_value = parse_float(&validated).unwrap_or(0.6);
     let trigger = lookup
         .and_then(|cx| cx.read("tidb_server_memory_limit_gc_trigger"))
         .and_then(|value| parse_float(&value))
@@ -68,20 +79,17 @@ pub(super) fn tidb_gogc_tuner_threshold(
                 .to_owned(),
         ));
     }
-    Ok(Validated {
-        value: format!("{float_value}"),
-        truncated: validated.truncated,
-    })
+    Ok(format!("{float_value}"))
 }
 
 pub(super) fn tiflash_compute_dispatch_policy(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    tidb_tiflashcompute::DispatchPolicy::parse(&validated.value)
+) -> Result<String, ValidationError> {
+    tidb_tiflashcompute::DispatchPolicy::parse(&validated)
         .map_err(ValidationError::Refused)?;
     Ok(validated)
 }
@@ -92,11 +100,11 @@ pub(super) fn tiflash_compute_dispatch_policy(
 /// the bound and accepted it, which is the opposite outcome.
 pub(super) fn timestamp(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     if parse_float(original)
         .is_some_and(|value| value > f64::from(i32::MAX))
     {
@@ -111,18 +119,15 @@ pub(super) fn timestamp(
 /// reads back `utc`, not `UTC`.
 pub(super) fn time_zone(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if validated.value.eq_ignore_ascii_case("SYSTEM") {
-        return Ok(Validated {
-            value: "SYSTEM".to_owned(),
-            truncated: validated.truncated,
-        });
+) -> Result<String, ValidationError> {
+    if validated.eq_ignore_ascii_case("SYSTEM") {
+        return Ok("SYSTEM".to_owned());
     }
-    tidb_timeutil::parse_time_zone(&validated.value)
+    tidb_timeutil::parse_time_zone(&validated)
         .map_err(|error| ValidationError::SqlError(error.to_sql_error()))?;
     Ok(validated)
 }
@@ -132,12 +137,12 @@ pub(super) fn time_zone(
 /// while ON remains the normalized stored value.
 pub(super) fn secure_auth(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if validated.value == "OFF" {
+) -> Result<String, ValidationError> {
+    if validated == "OFF" {
         return Err(ValidationError::WrongValue);
     }
     Ok(validated)
@@ -148,16 +153,13 @@ pub(super) fn secure_auth(
 /// while the value returned by Validation is what the table stores.
 pub(super) fn tidb_mpp_store_fail_ttl(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     warn(lookup, None, "tidb_mpp_store_fail_ttl is always 0s. This variable has been deprecated and will be removed in the future releases");
-    Ok(Validated {
-        value: "0s".to_owned(),
-        truncated: validated.truncated,
-    })
+    Ok("0s".to_owned())
 }
 
 /// Go's column-tracking switch is retained as a deprecated global
@@ -166,16 +168,13 @@ pub(super) fn tidb_mpp_store_fail_ttl(
 /// custom GetGlobal hook after either boolean spelling.
 pub(super) fn tidb_enable_column_tracking(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     warn(lookup, Some(&*crate::variable_errors::ERR_WARN_DEPRECATED_SYNTAX_NO_REPLACEMENT), "The 'tidb_enable_column_tracking' variable is deprecated and will be removed in future versions of TiDB. It is always set to 'ON' now.");
-    Ok(Validated {
-        value: "ON".to_owned(),
-        truncated: validated.truncated,
-    })
+    Ok("ON".to_owned())
 }
 
 /// Go's `tidb_partition_prune_mode` closure upgrades the out-of-date
@@ -184,20 +183,17 @@ pub(super) fn tidb_enable_column_tracking(
 /// session setter observe only the upgraded `static`/`dynamic` mode.
 fn tidb_partition_prune_mode_closure(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    let mode = crate::session_vars::PartitionPruneMode::from_str_value(&validated.value);
+) -> Result<String, ValidationError> {
+    let mode = crate::session_vars::PartitionPruneMode::from_str_value(&validated);
     let updated = mode.update();
     if !mode.valid() {
         return Err(ValidationError::WrongValue);
     }
-    Ok(Validated {
-        value: updated.as_str().to_owned(),
-        truncated: validated.truncated,
-    })
+    Ok(updated.as_str().to_owned())
 }
 
 /// Go has retired partition-statistics concurrency: every accepted
@@ -205,18 +201,15 @@ fn tidb_partition_prune_mode_closure(
 /// emits a 1287 deprecation warning in the SQL session hook.
 pub(super) fn tidb_merge_partition_stats_concurrency(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if validated.value != "1" {
+) -> Result<String, ValidationError> {
+    if validated != "1" {
         warn(lookup, Some(&*crate::variable_errors::ERR_WARN_DEPRECATED_SYNTAX), "tidb_merge_partition_stats_concurrency is deprecated: the merge no longer runs concurrently, so this setting has no effect. Kept for backward compatibility.");
     }
-    Ok(Validated {
-        value: "1".to_owned(),
-        truncated: validated.truncated,
-    })
+    Ok("1".to_owned())
 }
 
 /// Go's `tidb_opt_partial_ordered_index_for_topn` closure validates the
@@ -226,17 +219,14 @@ pub(super) fn tidb_merge_partition_stats_concurrency(
 /// upper-case mode returned by that closure.
 pub(super) fn tidb_opt_partial_ordered_index_for_topn(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     let mode = original.trim().to_ascii_uppercase();
     if matches!(mode.as_str(), "DISABLE" | "COST") {
-        return Ok(Validated {
-            value: mode,
-            truncated: validated.truncated,
-        });
+        return Ok(mode);
     }
     Err(ValidationError::WrongValue)
 }
@@ -246,13 +236,13 @@ pub(super) fn tidb_opt_partial_ordered_index_for_topn(
 /// gate `allow-enable-foreign-key-check-in-shared-lock`.
 pub(super) fn tidb_foreign_key_check_in_shared_lock(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     if tidb_config_kerneltype::is_next_gen()
-        && validated.value == "ON"
+        && validated == "ON"
         && !tidb_config::config_tree::config::get_global_config()
             .experimental
             .allow_enable_foreign_key_check_in_shared_lock
@@ -268,12 +258,12 @@ pub(super) fn tidb_foreign_key_check_in_shared_lock(
 /// fall back to each variable's declared default.
 pub(super) fn tidb_enable_noop_functions(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if validated.value == "OFF" {
+) -> Result<String, ValidationError> {
+    if validated == "OFF" {
         for incompatible in [
             "tx_read_only",
             "transaction_read_only",
@@ -307,12 +297,32 @@ pub(super) fn tidb_enable_noop_functions(
 /// OFF. Classic builds retain the ordinary boolean behavior.
 pub(super) fn tidb_pessimistic_txn_fair_locking(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if tidb_config_kerneltype::is_next_gen() && validated.value == "ON" {
+) -> Result<String, ValidationError> {
+    if tidb_config_kerneltype::is_next_gen() && validated == "ON" {
+        return Err(ValidationError::SqlError(SqlError::new_f(
+            tidb_mysql::errors::errcode::ErrNotSupportedYet,
+            "%s is not supported in the next generation of TiDB",
+            &[],
+            &[FormatArg::from(def.name)],
+        )));
+    }
+    Ok(validated)
+}
+
+/// Go `tidb_max_keys_read`: the NextGen storage engine does not enforce the
+/// pushed-down budget, so only 0 is accepted there.
+pub(super) fn tidb_max_keys_read(
+    def: &SysVarDef,
+    validated: String,
+    original: &str,
+    scope: u8,
+    lookup: Lookup<'_>,
+) -> Result<String, ValidationError> {
+    if tidb_config_kerneltype::is_next_gen() && validated != "0" {
         return Err(ValidationError::SqlError(SqlError::new_f(
             tidb_mysql::errors::errcode::ErrNotSupportedYet,
             "%s is not supported in the next generation of TiDB",
@@ -327,12 +337,12 @@ pub(super) fn tidb_pessimistic_txn_fair_locking(
 /// available but rejects BULK with the same 1235 compatibility error.
 pub(super) fn tidb_dml_type(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if tidb_config_kerneltype::is_next_gen() && validated.value.eq_ignore_ascii_case("bulk") {
+) -> Result<String, ValidationError> {
+    if tidb_config_kerneltype::is_next_gen() && validated.eq_ignore_ascii_case("bulk") {
         return Err(ValidationError::SqlError(SqlError::new_f(
             tidb_mysql::errors::errcode::ErrNotSupportedYet,
             "%s is not supported in the next generation of TiDB",
@@ -347,14 +357,14 @@ pub(super) fn tidb_dml_type(
 /// every other non-empty mode back to LEADER after returning 1235.
 pub(super) fn tidb_replica_read(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     if tidb_config_kerneltype::is_next_gen()
-        && !validated.value.eq_ignore_ascii_case("leader")
-        && !validated.value.is_empty()
+        && !validated.eq_ignore_ascii_case("leader")
+        && !validated.is_empty()
     {
         return Err(ValidationError::SqlError(SqlError::new_f(
             tidb_mysql::errors::errcode::ErrNotSupportedYet,
@@ -372,12 +382,12 @@ pub(super) fn tidb_replica_read(
 /// ValidateFromType; values above 0.85 are refused with a bare 1105.
 pub(super) fn tiflash_query_spill_ratio(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if parse_float(&validated.value)
+) -> Result<String, ValidationError> {
+    if parse_float(&validated)
         .is_some_and(|value| value > 0.85)
     {
         return Err(ValidationError::Refused(
@@ -394,23 +404,23 @@ pub(super) fn tiflash_query_spill_ratio(
 /// when the runtime can provide it; byte forms remain deterministic.
 pub(super) fn tidb_server_memory_limit(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     let total = tidb_memory::get_mem_total_ignore_err();
     let parsed =
-        crate::varsutil::parse_memory_limit(total, &validated.value, original).map_err(|_| {
+        crate::varsutil::parse_memory_limit(total, &validated, original).map_err(|_| {
             ValidationError::SqlError(SqlError::new(
                 tidb_mysql::errors::errcode::ErrTruncatedWrongValue,
                 &[FormatArg::from(def.name), FormatArg::from(original)],
             ))
         })?;
-    Ok(Validated {
-        value: parsed.normalized,
-        truncated: parsed.clamped || validated.truncated,
-    })
+    if parsed.clamped {
+        warn_truncated(def, original, lookup);
+    }
+    Ok(parsed.normalized)
 }
 
 /// Go's `tidb_server_memory_limit_sess_min_size` validation first
@@ -420,59 +430,45 @@ pub(super) fn tidb_server_memory_limit(
 /// decimal byte count, never the original suffix.
 pub(super) fn tidb_server_memory_limit_sess_min_size(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    let bytes = match validated.value.parse::<u64>() {
+) -> Result<String, ValidationError> {
+    let bytes = match crate::varsutil::parse_uint(&validated) {
         Ok(bytes) => bytes,
-        Err(_) => crate::varsutil::parse_byte_size(&validated.value)
+        Err(error) => crate::varsutil::parse_byte_size(&validated)
             .map(|(bytes, _)| bytes)
-            .ok_or(ValidationError::WrongType)?,
+            .ok_or(ValidationError::Refused(error))?,
     };
     if bytes > 0 && bytes < 128 {
-        return Ok(Validated {
-            value: "128".to_owned(),
-            truncated: true,
-        });
+        warn_truncated(def, original, lookup);
+        return Ok("128".to_owned());
     }
-    Ok(Validated {
-        value: bytes.to_string(),
-        truncated: validated.truncated,
-    })
+    Ok(bytes.to_string())
 }
 
 /// Go's `tidb_server_memory_limit_gc_trigger` accepts either a
-/// decimal fraction or an integer percentage below 100, stores a
+/// `ParseFloat` fraction or an integer percentage below 100, stores a
 /// canonical fraction, and admits only the [0.51, 1] range. It also
 /// refuses values below the current GOGC tuner threshold + 0.05. The
 /// sibling lookup supplies the pending GLOBAL value during a table
 /// write; direct registry validation uses Go's 0.6 default.
 pub(super) fn tidb_server_memory_limit_gc_trigger(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    let text = validated.value.trim();
-    let fraction = if let Some(percent) = text.strip_suffix('%') {
-        let percent = percent.parse::<u64>().map_err(|_| {
-            ValidationError::Refused(format!(
-                "strconv.ParseFloat: parsing {text:?}: invalid syntax"
-            ))
-        })?;
-        if percent == 0 || percent >= 100 {
-            return Err(ValidationError::Refused(format!(
-                "strconv.ParseFloat: parsing {text:?}: invalid syntax"
-            )));
-        }
-        percent as f64 / 100.0
-    } else {
-        crate::varsutil::parse_float(text).map_err(ValidationError::Refused)?
-    };
-    if !fraction.is_finite() || fraction < 0.51 || fraction > 1.0 {
+) -> Result<String, ValidationError> {
+    let text = &validated;
+    let fraction = crate::varsutil::parse_float(text).or_else(|error| {
+        crate::varsutil::parse_percentage(text)
+            .map(|(percentage, _)| percentage as f64 / 100.0)
+            .ok_or(ValidationError::Refused(error))
+    })?;
+    // As in Go, NaN is in range.
+    if fraction < 0.51 || fraction > 1.0 {
         return Err(ValidationError::WrongValue);
     }
     let threshold = lookup
@@ -485,10 +481,7 @@ pub(super) fn tidb_server_memory_limit_gc_trigger(
                 .to_owned(),
         ));
     }
-    Ok(Validated {
-        value: fraction.to_string(),
-        truncated: validated.truncated,
-    })
+    Ok(fraction.to_string())
 }
 
 /// Go's `tidb_disable_txn_auto_retry` is retained only as a
@@ -496,19 +489,16 @@ pub(super) fn tidb_server_memory_limit_gc_trigger(
 /// ON, because automatic retry can no longer be disabled.
 pub(super) fn tidb_disable_txn_auto_retry(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if validated.value == "OFF" {
+) -> Result<String, ValidationError> {
+    if validated == "OFF" {
         warn(lookup, Some(&*crate::variable_errors::ERR_WARN_DEPRECATED_SYNTAX), "'OFF' is deprecated and will be removed in a future release. Please use ON instead");
     }
-    if validated.value == "OFF" {
-        return Ok(Validated {
-            value: "ON".to_owned(),
-            truncated: validated.truncated,
-        });
+    if validated == "OFF" {
+        return Ok("ON".to_owned());
     }
     Ok(validated)
 }
@@ -522,17 +512,14 @@ pub(super) fn tidb_disable_txn_auto_retry(
 /// Shared by `collation_connection`, `collation_database`, `collation_server`.
 pub(super) fn collations(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     let collation =
-        supported_collation(&validated.value, original).map_err(ValidationError::SqlError)?;
-    Ok(Validated {
-        value: collation.name,
-        truncated: validated.truncated,
-    })
+        supported_collation(&validated, original).map_err(ValidationError::SqlError)?;
+    Ok(collation.name)
 }
 
 /// Go's `default_collation_for_utf8mb4` validation first resolves the
@@ -542,13 +529,13 @@ pub(super) fn collations(
 /// error, so preserve its catalogued message and code here.
 fn default_collation_for_utf8mb4_closure(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     let collation =
-        supported_collation(&validated.value, original).map_err(ValidationError::SqlError)?;
+        supported_collation(&validated, original).map_err(ValidationError::SqlError)?;
     if !matches!(
         collation.name.as_str(),
         "utf8mb4_bin" | "utf8mb4_general_ci" | "utf8mb4_0900_ai_ci"
@@ -560,10 +547,7 @@ fn default_collation_for_utf8mb4_closure(
             &[FormatArg::from(collation.name.as_str())],
         )));
     }
-    Ok(Validated {
-        value: collation.name,
-        truncated: validated.truncated,
-    })
+    Ok(collation.name)
 }
 
 /// Go keeps this compatibility variable in the integer range [1, 2],
@@ -571,12 +555,12 @@ fn default_collation_for_utf8mb4_closure(
 /// planner no longer has an Analyze v1 path.
 pub(super) fn tidb_analyze_version(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if validated.value == "1" {
+) -> Result<String, ValidationError> {
+    if validated == "1" {
         return Err(ValidationError::Refused(
             "tidb_analyze_version=1 is no longer supported, please set tidb_analyze_version to 2"
                 .to_owned(),
@@ -590,12 +574,12 @@ pub(super) fn tidb_analyze_version(
 /// the previous setting intact with a bare validation error.
 pub(super) fn tidb_auto_analyze_ratio(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    let ratio = parse_float(&validated.value).ok_or(ValidationError::WrongType)?;
+) -> Result<String, ValidationError> {
+    let ratio = parse_float(&validated).ok_or(ValidationError::WrongType)?;
     const MIN_RATIO: f64 = 0.00001;
     const TOLERANCE: f64 = 1e-9;
     if ratio < MIN_RATIO && (ratio - MIN_RATIO).abs() > TOLERANCE {
@@ -613,17 +597,14 @@ pub(super) fn tidb_auto_analyze_ratio(
 /// and refuse unknown options with the source's bare 1105 error.
 pub(super) fn tidb_analyze_column_options(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    let choice = validated.value.to_ascii_uppercase();
+) -> Result<String, ValidationError> {
+    let choice = validated.to_ascii_uppercase();
     if matches!(choice.as_str(), "ALL" | "PREDICATE") {
-        return Ok(Validated {
-            value: choice,
-            truncated: validated.truncated,
-        });
+        return Ok(choice);
     }
     Err(ValidationError::Refused(format!(
         "invalid value for tidb_analyze_column_options, it should be either 'ALL' or 'PREDICATE'"
@@ -636,11 +617,11 @@ pub(super) fn tidb_analyze_column_options(
 /// additionally validate their pending GLOBAL image in `GlobalSysvars`.
 pub(super) fn tidb_auto_analyze_concurrency(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     // The two switches of the table being written when there is one (a
     // keyspace's own values on a multi-keyspace node, design §6.3), else the
     // process's.
@@ -668,12 +649,12 @@ pub(super) fn tidb_auto_analyze_concurrency(
 /// runs first, then the variable-specific closure refuses OFF.
 pub(super) fn tidb_enable_auto_analyze_priority_queue(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if validated.value == "OFF" {
+) -> Result<String, ValidationError> {
+    if validated == "OFF" {
         return Err(ValidationError::Refused(
             "tidb_enable_auto_analyze_priority_queue has been deprecated and TiDB will always use priority queue to schedule auto analyze"
             .to_owned(),
@@ -684,17 +665,14 @@ pub(super) fn tidb_enable_auto_analyze_priority_queue(
 
 pub(super) fn tidb_workload_repository_dest(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    validate_workload_repository_dest(&validated.value)
-        .map(|value| Validated {
-            value,
-            truncated: validated.truncated,
-        })
-        .map_err(ValidationError::Refused)
+) -> Result<String, ValidationError> {
+    validate_workload_repository_dest(&validated)
+        .map(|value| value)
+        .map_err(ValidationError::SqlError)
 }
 
 /// Go's `tidb_isolation_read_engines` validation: comma-split engines
@@ -702,16 +680,13 @@ pub(super) fn tidb_workload_repository_dest(
 /// empty or unknown engine is `ErrWrongValueForVar`.
 pub(super) fn tidb_isolation_read_engines(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    normalize_isolation_read_engines_value(&validated.value)
-        .map(|value| Validated {
-            value,
-            truncated: validated.truncated,
-        })
+) -> Result<String, ValidationError> {
+    normalize_isolation_read_engines_value(&validated)
+        .map(|value| value)
         .map_err(|()| ValidationError::WrongValue)
 }
 
@@ -720,17 +695,17 @@ pub(super) fn tidb_isolation_read_engines(
 /// deduplicates it, and rejects every other engine.
 pub(super) fn tidb_allow_fallback_to_tikv(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if validated.value.is_empty() {
+) -> Result<String, ValidationError> {
+    if validated.is_empty() {
         return Ok(validated);
     }
     let mut normalized = String::new();
     let mut seen_tiflash = false;
-    for token in validated.value.split(',') {
+    for token in validated.split(',') {
         let token = token.trim();
         if token.is_empty() {
             return Err(ValidationError::WrongValue);
@@ -743,10 +718,7 @@ pub(super) fn tidb_allow_fallback_to_tikv(
             seen_tiflash = true;
         }
     }
-    Ok(Validated {
-        value: normalized,
-        truncated: validated.truncated,
-    })
+    Ok(normalized)
 }
 
 /// Go's `tidb_scatter_region` Validation lowercases the requested
@@ -756,17 +728,14 @@ pub(super) fn tidb_allow_fallback_to_tikv(
 /// possible-values list (which is descriptive only).
 pub(super) fn tidb_scatter_region(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    let lowered = validated.value.to_ascii_lowercase();
+) -> Result<String, ValidationError> {
+    let lowered = validated.to_ascii_lowercase();
     if matches!(lowered.as_str(), "" | "table" | "global") {
-        return Ok(Validated {
-            value: lowered,
-            truncated: validated.truncated,
-        });
+        return Ok(lowered);
     }
     Err(ValidationError::Refused(format!(
         "invalid value for '{}', it should be either '', 'table' or 'global'",
@@ -782,18 +751,15 @@ pub(super) fn tidb_scatter_region(
 /// through `gorun`, session and global scope alike).
 pub(super) fn tidb_enable_table_partition(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if validated.value == "OFF" {
+) -> Result<String, ValidationError> {
+    if validated == "OFF" {
         warn(lookup, None, "tidb_enable_table_partition is always turned on. This variable has been deprecated and will be removed in the future releases");
     }
-    Ok(Validated {
-        value: "ON".to_owned(),
-        truncated: validated.truncated,
-    })
+    Ok("ON".to_owned())
 }
 
 /// Go's deprecated planner/DDL compatibility switches are now always
@@ -804,15 +770,12 @@ pub(super) fn tidb_enable_table_partition(
 /// Shared by `tidb_enable_exchange_partition`, `tidb_enable_new_cost_interface`, `tidb_enable_tiflash_read_for_write_stmt`.
 pub(super) fn deprecated_always_on(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    Ok(Validated {
-        value: "ON".to_owned(),
-        truncated: validated.truncated,
-    })
+) -> Result<String, ValidationError> {
+    Ok("ON".to_owned())
 }
 
 /// Go's `tidb_enable_list_partition` validation: list partitioning is
@@ -823,14 +786,14 @@ pub(super) fn deprecated_always_on(
 /// off`, and the variable stays `ON`.
 pub(super) fn tidb_enable_list_partition(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     // Appended for every assignment, including one this closure refuses.
     warn(lookup, Some(&*crate::variable_errors::ERR_WARN_DEPRECATED_SYNTAX_NO_REPLACEMENT), "tidb_enable_list_partition is deprecated and will be removed in a future release.");
-    if validated.value != "ON" {
+    if validated != "ON" {
         return Err(ValidationError::Refused(
             "tidb_enable_list_partition is now always on, and cannot be turned off".into(),
         ));
@@ -845,19 +808,15 @@ pub(super) fn tidb_enable_list_partition(
 /// Shared by `tidb_hash_join_version`, `tiflash_hash_join_version`.
 pub(super) fn hash_join_versions(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     use tidb_executor_join_joinversion::{HASH_JOIN_VERSION_LEGACY, HASH_JOIN_VERSION_OPTIMIZED};
 
-    let is_valid = validated
-        .value
-        .eq_ignore_ascii_case(HASH_JOIN_VERSION_LEGACY)
-        || validated
-            .value
-            .eq_ignore_ascii_case(HASH_JOIN_VERSION_OPTIMIZED);
+    let is_valid = validated.eq_ignore_ascii_case(HASH_JOIN_VERSION_LEGACY)
+        || validated.eq_ignore_ascii_case(HASH_JOIN_VERSION_OPTIMIZED);
     if !is_valid {
         return Err(ValidationError::Refused(format!(
             "incorrect value: `{original}`. {} options: {HASH_JOIN_VERSION_LEGACY}, {HASH_JOIN_VERSION_OPTIMIZED}",
@@ -871,16 +830,13 @@ pub(super) fn hash_join_versions(
 /// `pkg/util/naming.Check`, then its SetGlobal hook stores lowercase.
 pub(super) fn tidb_service_scope(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     tidb_naming::check(original).map_err(|error| ValidationError::Refused(error.to_string()))?;
-    Ok(Validated {
-        value: validated.value.to_ascii_lowercase(),
-        truncated: validated.truncated,
-    })
+    Ok(validated.to_ascii_lowercase())
 }
 
 /// Go's `tidb_session_alias` validation: the alias is cut to 64 RUNES
@@ -892,26 +848,23 @@ pub(super) fn tidb_service_scope(
 /// both `SELECT @@` and `SHOW VARIABLES`.
 pub(super) fn tidb_session_alias(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    let cut: String = validated.value.chars().take(64).collect();
+) -> Result<String, ValidationError> {
+    let cut: String = validated.chars().take(64).collect();
     let trimmed = cut.trim_end_matches(' ');
-    if trimmed.len() != validated.value.len() {
-        return Ok(Validated {
-            value: trimmed.to_owned(),
-            truncated: true,
-        });
+    if trimmed.len() != validated.len() {
+        warn_truncated(def, original, lookup);
+        return Ok(trimmed.to_owned());
     }
     Ok(validated)
 }
 
 /// Go's `max_allowed_packet` validation (`sysvar.go:2193`): the
 /// accepted value is truncated DOWN to a multiple of 1024, and the
-/// rounding is reported as `ErrTruncatedWrongValue` (1292) -- which is
-/// what the `truncated` flag carries to the statement.
+/// rounding is reported as `ErrTruncatedWrongValue` (1292).
 ///
 /// `MinValue` is 1024, so the type check has already refused anything
 /// below one full multiple; the remainder can never take the value to
@@ -924,35 +877,26 @@ pub(super) fn tidb_session_alias(
 /// `SET GLOBAL` in starter deployments.
 pub(super) fn max_allowed_packet(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     // Go: `if vars.StmtCtx.StmtType == "Set" && scope == ScopeSession`, the
     // session copy is read-only to a SET. `ValidateFromType` has already
     // clamped the value and appended its 1292, so both are reported.
     if scope == SCOPE_SESSION && lookup.is_some_and(VarsContext::stmt_is_set) {
-        if validated.truncated {
-            warn(
-                lookup,
-                Some(&crate::variable_errors::ERR_TRUNCATED_WRONG_VALUE),
-                &tidb_datatype::types_errors::truncated_wrong_value_text(&def.name, &original),
-            );
-        }
         return Err(ValidationError::SqlError(
             crate::variable_errors::ERR_READ_ONLY
                 .gen_with_stack_by_args(&["SESSION".into(), def.name.to_owned().into(), "GLOBAL".into()])
                 .to_sql_error(),
         ));
     }
-    if let Ok(parsed) = validated.value.parse::<u64>() {
+    if let Ok(parsed) = validated.parse::<u64>() {
         let remainder = parsed % 1024;
         if remainder != 0 {
-            return Ok(Validated {
-                value: (parsed - remainder).to_string(),
-                truncated: true,
-            });
+            warn_truncated(def, original, lookup);
+            return Ok((parsed - remainder).to_string());
         }
     }
     Ok(validated)
@@ -969,26 +913,23 @@ pub(super) fn max_allowed_packet(
 /// Shared by `character_set_results`, `character_set_client`, `character_set_connection`, `character_set_database`, `character_set_filesystem`, `character_set_server`.
 pub(super) fn character_set_results(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if def.name == "character_set_results" && validated.value.is_empty() {
+) -> Result<String, ValidationError> {
+    if def.name == "character_set_results" && validated.is_empty() {
         return Ok(validated);
     }
-    if validated.value.is_empty() {
+    if validated.is_empty() {
         return Err(ValidationError::SqlError(SqlError::new(
             tidb_mysql::errors::errcode::ErrWrongValueForVar,
             &[FormatArg::from(def.name), FormatArg::from("NULL")],
         )));
     }
-    let charset = tidb_charset::get_charset_info(&validated.value)
-        .map_err(|_| ValidationError::Refused(format!("Unknown charset {}", validated.value)))?;
-    Ok(Validated {
-        value: charset.name,
-        truncated: validated.truncated,
-    })
+    let charset = tidb_charset::get_charset_info(&validated)
+        .map_err(|_| ValidationError::Refused(format!("Unknown charset {}", validated)))?;
+    Ok(charset.name)
 }
 
 /// Go's mpp_exchange_compression_mode Validation (`sysvar.go:3308`):
@@ -997,12 +938,12 @@ pub(super) fn character_set_results(
 /// errors.Errorf, so it reports as 1105).
 pub(super) fn mpp_exchange_compression_mode(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if tidb_vardef::modes::to_exchange_compression_mode(&validated.value).is_none() {
+) -> Result<String, ValidationError> {
+    if tidb_vardef::modes::to_exchange_compression_mode(&validated).is_none() {
         return Err(ValidationError::Refused(format!(
             "incorrect value: `{original}`. mpp_exchange_compression_mode options: NONE, FAST, HIGH_COMPRESSION, UNSPECIFIED",
             original = original
@@ -1017,13 +958,12 @@ pub(super) fn mpp_exchange_compression_mode(
 /// errors.New, so it reports as 1105).
 pub(super) fn tidb_runtime_filter_type(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     let ok = validated
-        .value
         .split(',')
         .all(|token| matches!(token.trim().to_ascii_uppercase().as_str(), "IN" | "MIN_MAX"));
     if !ok {
@@ -1039,12 +979,12 @@ pub(super) fn tidb_runtime_filter_type(
 /// case-sensitive); the refusal is the option-list message, 1105.
 pub(super) fn tidb_runtime_filter_mode(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if !matches!(validated.value.as_str(), "OFF" | "LOCAL") {
+) -> Result<String, ValidationError> {
+    if !matches!(validated.as_str(), "OFF" | "LOCAL") {
         return Err(ValidationError::Refused(format!(
             "incorrect value: {original}. tidb_runtime_filter_mode options: OFF "
         )));
@@ -1059,12 +999,12 @@ pub(super) fn tidb_runtime_filter_mode(
 /// zero statements and passes, as in Go.
 pub(super) fn init_connect(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if !validated.value.is_empty() && tidb_parser::parse(&validated.value).is_err() {
+) -> Result<String, ValidationError> {
+    if !validated.is_empty() && tidb_parser::parse(&validated).is_err() {
         return Err(ValidationError::WrongType);
     }
     Ok(validated)
@@ -1077,12 +1017,12 @@ pub(super) fn init_connect(
 /// reports as 1105).
 pub(super) fn mpp_version(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if tidb_vardef::modes::to_mpp_version(&validated.value).is_none() {
+) -> Result<String, ValidationError> {
+    if tidb_vardef::modes::to_mpp_version(&validated).is_none() {
         return Err(ValidationError::Refused(format!(
             "incorrect value: {original}. mpp_version options: -1 (unspecified), 0, 1, 2, 3",
         )));
@@ -1099,50 +1039,44 @@ pub(super) fn mpp_version(
 /// refusals are bare errors, 1105.
 pub(super) fn tidb_mem_arbitrator_mode(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    let lowered = validated.value.to_ascii_lowercase();
+) -> Result<String, ValidationError> {
+    let lowered = validated.to_ascii_lowercase();
     if matches!(lowered.as_str(), "disable" | "standard" | "priority") {
-        return Ok(Validated {
-            value: lowered,
-            truncated: validated.truncated,
-        });
+        return Ok(lowered);
     }
-    Err(ValidationError::Refused(format!(
-        "incorrect value: {original}. tidb_mem_arbitrator_mode options: disable, standard, priority"
-    )))
+    Err(ValidationError::Refused("tidb_mem_arbitrator_mode: disable; standard; priority;".to_owned()))
 }
 
 pub(super) fn tidb_mem_arbitrator_wait_averse(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if matches!(validated.value.as_str(), "0" | "1" | "nolimit") {
+) -> Result<String, ValidationError> {
+    if matches!(validated.as_str(), "0" | "1" | "nolimit") {
         return Ok(validated);
     }
     Err(ValidationError::Refused(
-        "invalid tidb_mem_arbitrator_wait_averse value; only 0, 1 and nolimit are accepted"
-            .to_owned(),
+        "tidb_mem_arbitrator_wait_averse: 0 (disable); 1 (enable); nolimit;".to_owned(),
     ))
 }
 
 pub(super) fn tidb_mem_arbitrator_query_reserved(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if validated.value == "0" {
+) -> Result<String, ValidationError> {
+    if validated == "0" {
         return Ok(validated);
     }
-    if let Ok(v) = validated.value.parse::<u64>() {
+    if let Ok(v) = validated.parse::<u64>() {
         // Go parses uint64 and then compares the int64 conversion;
         // values above MaxInt64 wrap negative and are refused.
         if v > 1 && v <= i64::MAX as u64 {
@@ -1150,49 +1084,38 @@ pub(super) fn tidb_mem_arbitrator_query_reserved(
         }
     }
     Err(ValidationError::Refused(
-        "invalid tidb_mem_arbitrator_query_reserved value".to_owned(),
+        "tidb_mem_arbitrator_query_reserved: 0 (default); (1, server-limit] integer bytes;".to_owned(),
     ))
 }
 
 pub(super) fn tidb_mem_arbitrator_soft_limit(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if !validated.value.is_empty() {
-        if validated.value == "0" {
-            return Ok(validated);
-        }
-        if validated.value.eq_ignore_ascii_case("auto") {
-            return Ok(Validated {
-                value: "auto".to_owned(),
-                truncated: validated.truncated,
-            });
-        }
-        if let Ok(integer) = validated.value.parse::<i64>() {
-            if integer > 1 {
-                return Ok(validated);
-            }
-            if integer <= 0 {
-                return Err(ValidationError::Refused(
-                    "tidb_mem_arbitrator_soft_limit: 0 (default); (0, 1.0] float-rate * server-limit; (1, server-limit] integer bytes; auto;"
-                        .to_owned(),
-                ));
-            }
-        }
-        if let Some(ratio) = parse_float(&validated.value) {
-            if ratio > 0.0 && ratio <= 1.0 {
-                return Ok(validated);
-            }
-        }
-        return Err(ValidationError::Refused(
-            "tidb_mem_arbitrator_soft_limit: 0 (default); (0, 1.0] float-rate * server-limit; (1, server-limit] integer bytes; auto;"
-                .to_owned(),
-        ));
+) -> Result<String, ValidationError> {
+    if validated == "0" {
+        return Ok(validated);
     }
-    Ok(validated)
+    if validated.eq_ignore_ascii_case("auto") {
+        return Ok("auto".to_owned());
+    }
+    // Every integer is a float too; 1 is a rate.
+    let in_range = match validated.parse::<i64>() {
+        Ok(integer) => integer >= 1,
+        Err(_) => {
+            let rate = crate::varsutil::parse_float(&validated).map_err(ValidationError::Refused)?;
+            rate > 0.0 && rate <= 1.0
+        }
+    };
+    if in_range {
+        return Ok(validated);
+    }
+    Err(ValidationError::Refused(
+        "tidb_mem_arbitrator_soft_limit: 0 (default); (0, 1.0] float-rate * server-limit; (1, server-limit] integer bytes; auto;"
+            .to_owned(),
+    ))
 }
 
 /// Go's tidb_opt_index_join_build_v2 (`sysvar.go:2874`): the
@@ -1201,13 +1124,13 @@ pub(super) fn tidb_mem_arbitrator_soft_limit(
 /// normalizes to ON.
 pub(super) fn tidb_opt_index_join_build_v2(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     let on = matches!(
-        validated.value.to_ascii_lowercase().as_str(),
+        validated.to_ascii_lowercase().as_str(),
         "on" | "1" | "true"
     );
     if !on {
@@ -1216,10 +1139,7 @@ pub(super) fn tidb_opt_index_join_build_v2(
                 .to_owned(),
         ));
     }
-    Ok(Validated {
-        value: "ON".to_owned(),
-        truncated: validated.truncated,
-    })
+    Ok("ON".to_owned())
 }
 
 /// Go's tidb_schema_cache_size Validation (`sysvar.go:3772` via
@@ -1231,30 +1151,23 @@ pub(super) fn tidb_opt_index_join_build_v2(
 /// boundary has no warning sink, so only the value is adjusted.
 pub(super) fn tidb_schema_cache_size(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     const LOWER_BOUND: u64 = 64 << 20;
-    if let Some((bytes, spelled)) = crate::varsutil::parse_byte_size(&validated.value) {
+    if let Some((bytes, spelled)) = crate::varsutil::parse_byte_size(&validated) {
         if bytes > 0 && bytes < LOWER_BOUND {
-            return Ok(Validated {
-                value: "64MB".to_owned(),
-                truncated: true,
-            });
+            warn_truncated(def, original, lookup);
+            return Ok("64MB".to_owned());
         }
         if bytes > i64::MAX as u64 {
-            return Ok(Validated {
-                value: (i64::MAX as u64).to_string(),
-                truncated: true,
-            });
+            warn_truncated(def, original, lookup);
+            return Ok((i64::MAX as u64).to_string());
         }
-        if spelled != validated.value {
-            return Ok(Validated {
-                value: spelled,
-                truncated: validated.truncated,
-            });
+        if spelled != validated {
+            return Ok(spelled);
         }
         return Ok(validated);
     }
@@ -1273,11 +1186,11 @@ pub(super) fn tidb_schema_cache_size(
 /// `ErrWrongValueForVar` (1231) carrying the original value.
 pub(super) fn tidb_analyze_skip_column_types(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     const ALLOWED: [&str; 7] = [
         "json",
         "text",
@@ -1287,24 +1200,18 @@ pub(super) fn tidb_analyze_skip_column_types(
         "mediumblob",
         "longblob",
     ];
-    if validated.value.is_empty() {
-        return Ok(Validated {
-            value: String::new(),
-            truncated: validated.truncated,
-        });
+    if validated.is_empty() {
+        return Ok(String::new());
     }
     let mut column_types: Vec<String> = Vec::new();
-    for item in validated.value.split(',') {
+    for item in validated.split(',') {
         let column_type = item.trim().to_ascii_lowercase();
         if !ALLOWED.contains(&column_type.as_str()) {
             return Err(ValidationError::WrongValue);
         }
         column_types.push(column_type);
     }
-    Ok(Validated {
-        value: column_types.join(","),
-        truncated: validated.truncated,
-    })
+    Ok(column_types.join(","))
 }
 
 /// Go's tidb_max_dist_task_nodes Validation (`sysvar.go`): zero is
@@ -1313,12 +1220,12 @@ pub(super) fn tidb_analyze_skip_column_types(
 /// errors.New, so it reports as 1105).
 pub(super) fn tidb_max_dist_task_nodes(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if let Ok(nodes) = validated.value.parse::<i64>() {
+) -> Result<String, ValidationError> {
+    if let Ok(nodes) = validated.parse::<i64>() {
         if nodes == 0 {
             return Err(ValidationError::Refused(
                 "max_dist_task_nodes should be -1 or [1, 128]".to_owned(),
@@ -1334,13 +1241,13 @@ pub(super) fn tidb_max_dist_task_nodes(
 /// error (a bare 1105).
 pub(super) fn tiflash_hashagg_preaggregation_mode(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     if matches!(
-        validated.value.as_str(),
+        validated.as_str(),
         "force_preagg" | "auto" | "force_streaming"
     ) {
         return Ok(validated);
@@ -1355,12 +1262,12 @@ pub(super) fn tiflash_hashagg_preaggregation_mode(
 /// which is false in every deployment (a bare errors.Errorf, 1105).
 pub(super) fn tidb_evolve_plan_baselines(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if validated.value == "ON" {
+) -> Result<String, ValidationError> {
+    if validated == "ON" {
         return Err(ValidationError::Refused(
             "Cannot enable baseline evolution feature, it is not generally available now"
                 .to_owned(),
@@ -1376,13 +1283,13 @@ pub(super) fn tidb_evolve_plan_baselines(
 /// proceeds with that warning (no sink on this boundary).
 pub(super) fn tx_isolation_one_shot(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     if matches!(
-        validated.value.as_str(),
+        validated.as_str(),
         "SERIALIZABLE" | "READ-UNCOMMITTED"
     ) {
         let skip_on = lookup
@@ -1392,7 +1299,7 @@ pub(super) fn tx_isolation_one_shot(
         if !skip_on {
             return Err(ValidationError::SqlError(SqlError::new(
                 8048,
-                &[FormatArg::from(validated.value.as_str())],
+                &[FormatArg::from(validated.as_str())],
             )));
         }
         return Ok(validated);
@@ -1405,48 +1312,27 @@ pub(super) fn tx_isolation_one_shot(
 /// else is `ErrWrongTypeForVar` (1232).
 pub(super) fn tidb_read_consistency(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    let lowered = validated.value.to_ascii_lowercase();
+) -> Result<String, ValidationError> {
+    let lowered = validated.to_ascii_lowercase();
     if lowered != "strict" && lowered != "weak" {
         return Err(ValidationError::WrongType);
     }
     Ok(validated)
 }
 
-/// go's ddl-owner sync refuses DISABLING the owner
-/// (ErrDDLSetting, 8246) for either scope.
-pub(super) fn tidb_enable_ddl(
-    def: &SysVarDef,
-    validated: Validated,
-    original: &str,
-    scope: u8,
-    lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if original.eq_ignore_ascii_case("OFF") || original == "0" {
-        return Err(ValidationError::SqlError(SqlError::new_f(
-            tidb_errno::errcode::ErrDDLSetting,
-            "Error happened when disabling DDL: can not disable ddl owner when it is the only one tidb instance",
-            &[],
-            &[],
-        )));
-    }
-    Ok(validated)
-}
-
-
 /// Go `tidb_snapshot`: `parseTSFromNumberOrTime` accepts an unsigned TSO
 /// before datetime parsing, and `tidb_read_staleness` must be clear.
 pub(super) fn tidb_snapshot(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     if !original.is_empty() && original.parse::<u64>().is_err() {
         let zone = tidb_datatype::SessionTimeZone::utc();
         if tidb_datatype::parse_datetime(original, &zone, false, false).is_err() {
@@ -1459,7 +1345,7 @@ pub(super) fn tidb_snapshot(
         }
     }
     if let Some(lookup) = lookup {
-        if !validated.value.is_empty()
+        if !validated.is_empty()
             && lookup.read("tidb_read_staleness").is_some_and(|v| v.parse::<i64>().is_ok_and(|v| v != 0))
         {
             return Err(conflict(
@@ -1473,13 +1359,13 @@ pub(super) fn tidb_snapshot(
 /// Go `tidb_read_staleness` Validation: `tidb_snapshot` must be clear.
 pub(super) fn tidb_read_staleness(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     if let Some(lookup) = lookup {
-        if validated.value.parse::<i64>().is_ok_and(|v| v != 0)
+        if validated.parse::<i64>().is_ok_and(|v| v != 0)
             && lookup.read("tidb_snapshot").is_some_and(|v| !v.is_empty() && v.parse::<u64>() != Ok(0))
         {
             return Err(conflict(
@@ -1492,11 +1378,11 @@ pub(super) fn tidb_read_staleness(
 
 pub(super) fn sql_mode(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     // Go: `normalizedValue = mysql.FormatSQLModeStr(normalizedValue)`
     // then `mysql.GetSQLMode(normalizedValue)`. The formatting uppercases,
     // expands the combination modes (TRADITIONAL, ANSI, ORACLE, ...) into
@@ -1504,12 +1390,9 @@ pub(super) fn sql_mode(
     // drops duplicates; parsing then rejects any token that names no mode
     // -- which is also what refuses a numeric bitmask, since MySQL's
     // numeric sql_mode form is not accepted here.
-    let formatted = tidb_mysql::format_sql_mode_str(&validated.value);
+    let formatted = tidb_mysql::format_sql_mode_str(&validated);
     match tidb_mysql::get_sql_mode(&formatted) {
-        Ok(_) => Ok(Validated {
-            value: formatted,
-            truncated: validated.truncated,
-        }),
+        Ok(_) => Ok(formatted),
         Err(invalid) => {
             // go's sql_mode Validation embeds the client-rendered 1231 in
             // an uncatalogued error, so the SET surfaces 1105 with the
@@ -1523,18 +1406,18 @@ pub(super) fn sql_mode(
 /// Go master `strconv.ParseFloat(normalizedValue, 64)` inside the
 /// materialized view variables' closures.
 fn parse_float(text: &str) -> Option<f64> {
-    tidb_goruntime::go_strconv::parse_float64(text).ok()
+    tidb_go_strconv::parse_float64(text).ok()
 }
 
 /// Go master's `tidb_mlog_purge_min_rate` Validation: a rate of 0 is refused.
 pub(super) fn tidb_mlog_purge_min_rate(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    let rate = validated.value.parse::<u64>().map_err(|_| ValidationError::WrongType)?;
+) -> Result<String, ValidationError> {
+    let rate = validated.parse::<u64>().map_err(|_| ValidationError::WrongType)?;
     if rate == 0 {
         return Err(ValidationError::WrongValue);
     }
@@ -1545,11 +1428,11 @@ pub(super) fn tidb_mlog_purge_min_rate(
 /// the ORIGINAL text: a value the type check clamped to 1 is still refused.
 pub(super) fn tidb_mlog_purge_rate_budget_ratio(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     match parse_float(original) {
         Some(ratio) if ratio > 0.0 && ratio <= 1.0 => Ok(validated),
         _ => Err(ValidationError::WrongValue),
@@ -1560,11 +1443,11 @@ pub(super) fn tidb_mlog_purge_rate_budget_ratio(
 /// original text must be a non-negative integer.
 pub(super) fn tidb_mlog_purge_delete_tiflash_threads(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     match original.parse::<i64>() {
         Ok(threads) if threads >= 0 => Ok(validated),
         _ => Err(ValidationError::WrongValue),
@@ -1574,12 +1457,12 @@ pub(super) fn tidb_mlog_purge_delete_tiflash_threads(
 /// Go master's `tidb_mview_task_refresh_ratio` Validation: in (0, 1).
 pub(super) fn tidb_mview_task_refresh_ratio(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    let ratio = parse_float(&validated.value).ok_or(ValidationError::WrongType)?;
+) -> Result<String, ValidationError> {
+    let ratio = parse_float(&validated).ok_or(ValidationError::WrongType)?;
     if ratio.is_nan() || ratio <= 0.0 || ratio >= 1.0 {
         return Err(ValidationError::WrongValue);
     }
@@ -1590,12 +1473,12 @@ pub(super) fn tidb_mview_task_refresh_ratio(
 /// `tidb_mview_task_threshold_memory`).
 pub(super) fn validate_float_not_nan(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if parse_float(&validated.value).ok_or(ValidationError::WrongType)?.is_nan() {
+) -> Result<String, ValidationError> {
+    if parse_float(&validated).ok_or(ValidationError::WrongType)?.is_nan() {
         return Err(ValidationError::WrongValue);
     }
     Ok(validated)
@@ -1604,14 +1487,14 @@ pub(super) fn validate_float_not_nan(
 /// Go master `validateAutoAnalyzeRatio` (`tidb_mlog_auto_analyze_ratio`).
 pub(super) fn validate_auto_analyze_ratio(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     const MIN_RATIO: f64 = 0.00001;
     const TOLERANCE: f64 = 1e-9;
-    let ratio = parse_float(&validated.value).ok_or(ValidationError::WrongType)?;
+    let ratio = parse_float(&validated).ok_or(ValidationError::WrongType)?;
     if ratio.is_nan() || (ratio < MIN_RATIO && (ratio - MIN_RATIO).abs() > TOLERANCE) {
         return Err(ValidationError::Refused(format!(
             "the value of {} should be greater than or equal to {MIN_RATIO:.6}",
@@ -1625,14 +1508,15 @@ pub(super) fn validate_auto_analyze_ratio(
 /// below 128 bytes is raised to 128 with `ErrTruncatedWrongValue`.
 pub(super) fn tidb_mview_maintain_mem_quota(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    let quota = validated.value.parse::<i64>().unwrap_or(tidb_vardef::defaults::DEF_TIDB_MVIEW_MAINTAIN_MEM_QUOTA);
+) -> Result<String, ValidationError> {
+    let quota = validated.parse::<i64>().unwrap_or(tidb_vardef::defaults::DEF_TIDB_MVIEW_MAINTAIN_MEM_QUOTA);
     if quota > 0 && quota < 128 {
-        return Ok(Validated { value: "128".to_owned(), truncated: true });
+        warn_truncated(def, original, lookup);
+        return Ok("128".to_owned());
     }
     Ok(validated)
 }
@@ -1640,27 +1524,24 @@ pub(super) fn tidb_mview_maintain_mem_quota(
 /// Go master's `tidb_mview_maintain_isolation_read_engines` Validation.
 pub(super) fn tidb_mview_maintain_isolation_read_engines(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    Ok(Validated {
-        value: normalize_isolation_read_engines_value(&validated.value).map_err(|()| ValidationError::WrongValue)?,
-        truncated: validated.truncated,
-    })
+) -> Result<String, ValidationError> {
+    Ok(normalize_isolation_read_engines_value(&validated).map_err(|()| ValidationError::WrongValue)?)
 }
 
 /// Go master's `tidb_mview_maintain_import_disk_quota` Validation: empty,
 /// or a positive byte size.
 pub(super) fn tidb_mview_maintain_import_disk_quota(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if !validated.value.is_empty() && !crate::varsutil::ram_in_bytes(&validated.value).is_some_and(|bytes| bytes > 0) {
+) -> Result<String, ValidationError> {
+    if !validated.is_empty() && !tidb_config_configtypes::ram_in_bytes(&validated).is_ok_and(|bytes| bytes > 0) {
         return Err(ValidationError::WrongValue);
     }
     Ok(validated)
@@ -1668,11 +1549,11 @@ pub(super) fn tidb_mview_maintain_import_disk_quota(
 
 pub(super) fn default_collation_for_utf8mb4(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     let validated = default_collation_for_utf8mb4_closure(def, validated, original, scope, lookup)?;
     // Go appends the deprecation only when the validation succeeds.
     warn(lookup, Some(&*crate::variable_errors::ERR_WARN_DEPRECATED_SYNTAX_NO_REPLACEMENT), "Updating 'default_collation_for_utf8mb4' is deprecated. It will be made read-only in a future release.");
@@ -1681,13 +1562,13 @@ pub(super) fn default_collation_for_utf8mb4(
 
 pub(super) fn tidb_partition_prune_mode(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     let validated = tidb_partition_prune_mode_closure(def, validated, original, scope, lookup)?;
-    if validated.value == "static" {
+    if validated == "static" {
         warn(lookup, Some(&*crate::variable_errors::ERR_WARN_DEPRECATED_SYNTAX_SIMPLE_MSG), "static prune mode is deprecated and will be removed in the future release.");
     }
     Ok(validated)
@@ -1696,12 +1577,12 @@ pub(super) fn tidb_partition_prune_mode(
 /// Go `tidb_enable_fast_analyze`'s `Validation`: the deprecation warning it appends.
 pub(super) fn tidb_enable_fast_analyze(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if validated.value == "ON" {
+) -> Result<String, ValidationError> {
+    if validated == "ON" {
         warn(lookup, None, "the fast analyze feature has already been removed in TiDB v7.5.0, so this will have no effect");
     }
     Ok(validated)
@@ -1710,11 +1591,11 @@ pub(super) fn tidb_enable_fast_analyze(
 /// Go `tidb_enable_tiflash_pipeline_model`'s `Validation`: the deprecation warning it appends.
 pub(super) fn tidb_enable_tiflash_pipeline_model(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     warn(lookup, Some(&*crate::variable_errors::ERR_WARN_DEPRECATED_SYNTAX_NO_REPLACEMENT), "tidb_enable_tiflash_pipeline_model is deprecated and will be removed in a future release.");
     Ok(validated)
 }
@@ -1722,12 +1603,12 @@ pub(super) fn tidb_enable_tiflash_pipeline_model(
 /// Go `tidb_enable_clustered_index`'s `Validation`: the deprecation warning it appends.
 pub(super) fn tidb_enable_clustered_index(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if validated.value == "INT_ONLY" {
+) -> Result<String, ValidationError> {
+    if validated == "INT_ONLY" {
         warn(lookup, Some(&*crate::variable_errors::ERR_WARN_DEPRECATED_SYNTAX), "'INT_ONLY' is deprecated and will be removed in a future release. Please use 'ON' or 'OFF' instead");
     }
     Ok(validated)
@@ -1736,12 +1617,12 @@ pub(super) fn tidb_enable_clustered_index(
 /// Go `tidb_enable_global_index`'s `Validation`: the deprecation warning it appends.
 pub(super) fn tidb_enable_global_index(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if validated.value == "OFF" {
+) -> Result<String, ValidationError> {
+    if validated == "OFF" {
         warn(lookup, None, "tidb_enable_global_index is always turned on. This variable has been deprecated and will be removed in the future releases");
     }
     Ok(validated)
@@ -1750,11 +1631,11 @@ pub(super) fn tidb_enable_global_index(
 /// Go `tidb_auto_analyze_partition_batch_size`'s `Validation`: the deprecation warning it appends.
 pub(super) fn tidb_auto_analyze_partition_batch_size(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     warn(lookup, Some(&*crate::variable_errors::ERR_WARN_DEPRECATED_SYNTAX_NO_REPLACEMENT), "Updating 'tidb_auto_analyze_partition_batch_size' is deprecated. It will be made read-only in a future release.");
     Ok(validated)
 }
@@ -1764,15 +1645,15 @@ pub(super) fn tidb_auto_analyze_partition_batch_size(
 /// and OFF warns.
 pub(super) fn tidb_enable_async_merge_global_stats(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if !tidb_vardef::option_values::tidb_opt_on(&validated.value) {
+) -> Result<String, ValidationError> {
+    if !tidb_vardef::option_values::tidb_opt_on(&validated) {
         warn(lookup, None, "global statistics are always merged asynchronously, so this will have no effect");
     }
-    Ok(Validated { value: "ON".to_owned(), ..validated })
+    Ok("ON".to_owned())
 }
 
 /// Go master `tidb_enable_async_merge_global_stats`'s `GetSession` /
@@ -1792,12 +1673,12 @@ pub(crate) fn always_on_session(_: &crate::vars::SessionVars) -> Result<String, 
 /// is removed, so ON warns.
 pub(super) fn historical_stats_switch_removed(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if tidb_vardef::option_values::tidb_opt_on(&validated.value) {
+) -> Result<String, ValidationError> {
+    if tidb_vardef::option_values::tidb_opt_on(&validated) {
         warn(lookup, None, HISTORICAL_STATS_REMOVED);
     }
     Ok(validated)
@@ -1807,37 +1688,45 @@ pub(super) fn historical_stats_switch_removed(
 /// has an effect, because TiDB no longer deletes the legacy rows.
 pub(super) fn tidb_historical_stats_duration(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     warn(lookup, None, HISTORICAL_STATS_REMOVED);
     Ok(validated)
 }
 
 const HISTORICAL_STATS_REMOVED: &str = "the historical statistics feature has been removed, so this will have no effect";
 
-/// Go `tidb_index_lookup_concurrency`'s `Validation`: the deprecation warning it appends.
-pub(super) fn tidb_index_lookup_concurrency(
+/// Go `newExecConcurrencySysVar`'s `Validation`, shared by every executor
+/// concurrency variable: `appendDeprecationWarning(vars, name, TiDBExecutorConcurrency)`.
+pub(super) fn exec_concurrency(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    warn(lookup, Some(&*crate::variable_errors::ERR_WARN_DEPRECATED_SYNTAX), "'tidb_index_lookup_concurrency' is deprecated and will be removed in a future release. Please use tidb_executor_concurrency instead");
+) -> Result<String, ValidationError> {
+    warn(
+        lookup,
+        Some(&*crate::variable_errors::ERR_WARN_DEPRECATED_SYNTAX),
+        &format!(
+            "'{}' is deprecated and will be removed in a future release. Please use tidb_executor_concurrency instead",
+            def.name
+        ),
+    );
     Ok(validated)
 }
 
 /// Go `tidb_index_serial_scan_concurrency`'s `Validation`: the deprecation warning it appends.
 pub(super) fn tidb_index_serial_scan_concurrency(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     warn(lookup, Some(&*crate::variable_errors::ERR_WARN_DEPRECATED_SYNTAX), "The 'tidb_index_serial_scan_concurrency' variable is deprecated. Sequential scans follow 'tidb_executor_concurrency', and index statistics collection uses 'tidb_analyze_distsql_scan_concurrency'.");
     Ok(validated)
 }
@@ -1845,11 +1734,11 @@ pub(super) fn tidb_index_serial_scan_concurrency(
 /// Go `tidb_prepared_plan_cache_size`'s `Validation`: the deprecation warning it appends.
 pub(super) fn tidb_prepared_plan_cache_size(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     warn(lookup, Some(&*crate::variable_errors::ERR_WARN_DEPRECATED_SYNTAX), "'tidb_prepared_plan_cache_size' is deprecated and will be removed in a future release. Please use tidb_session_plan_cache_size instead");
     Ok(validated)
 }
@@ -1857,11 +1746,11 @@ pub(super) fn tidb_prepared_plan_cache_size(
 /// Go `tidb_non_prepared_plan_cache_size`'s `Validation`: the deprecation warning it appends.
 pub(super) fn tidb_non_prepared_plan_cache_size(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     warn(lookup, Some(&*crate::variable_errors::ERR_WARN_DEPRECATED_SYNTAX), "'tidb_non_prepared_plan_cache_size' is deprecated and will be removed in a future release. Please use tidb_session_plan_cache_size instead");
     Ok(validated)
 }
@@ -1869,12 +1758,12 @@ pub(super) fn tidb_non_prepared_plan_cache_size(
 /// Go `tidb_enable_exchange_partition`'s `Validation`: the deprecation warning it appends.
 pub(super) fn tidb_enable_exchange_partition(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if validated.value == "OFF" {
+) -> Result<String, ValidationError> {
+    if validated == "OFF" {
         warn(lookup, None, "tidb_enable_exchange_partition is always turned on. This variable has been deprecated and will be removed in the future releases");
     }
     deprecated_always_on(def, validated, original, scope, lookup)
@@ -1883,12 +1772,12 @@ pub(super) fn tidb_enable_exchange_partition(
 /// Go `tidb_enable_new_cost_interface`'s `Validation`: the deprecation warning it appends.
 pub(super) fn tidb_enable_new_cost_interface(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if validated.value == "OFF" {
+) -> Result<String, ValidationError> {
+    if validated == "OFF" {
         warn(lookup, Some(&*crate::variable_errors::ERR_WARN_DEPRECATED_SYNTAX), "'OFF' is deprecated and will be removed in a future release. Please use ON instead");
     }
     deprecated_always_on(def, validated, original, scope, lookup)
@@ -1897,12 +1786,12 @@ pub(super) fn tidb_enable_new_cost_interface(
 /// Go `tidb_enable_tiflash_read_for_write_stmt`'s `Validation`: the deprecation warning it appends.
 pub(super) fn tidb_enable_tiflash_read_for_write_stmt(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if validated.value == "OFF" {
+) -> Result<String, ValidationError> {
+    if validated == "OFF" {
         warn(lookup, None, "tidb_enable_tiflash_read_for_write_stmt is always turned on. This variable has been deprecated and will be removed in the future releases");
     }
     deprecated_always_on(def, validated, original, scope, lookup)
@@ -1961,12 +1850,12 @@ pub(super) fn tidb_enable_parallel_hashagg_spill_set_session(cx: &mut crate::var
 /// `tidb_allow_mpp`.
 pub(super) fn tidb_enforce_mpp(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if validated.value == "ON" && lookup.and_then(|cx| cx.read("tidb_allow_mpp")).as_deref() != Some("ON") {
+) -> Result<String, ValidationError> {
+    if validated == "ON" && lookup.and_then(|cx| cx.read("tidb_allow_mpp")).as_deref() != Some("ON") {
         return Err(ValidationError::WrongValueWith(
             "1' but tidb_allow_mpp is 0, please activate tidb_allow_mpp at first.".to_owned(),
         ));
@@ -1977,16 +1866,16 @@ pub(super) fn tidb_enforce_mpp(
 /// Go `tidb_mem_quota_query`'s `Validation`: a positive quota under 128 bytes
 /// is raised to 128 with `ErrTruncatedWrongValue`.
 pub(super) fn tidb_mem_quota_query(
-    _def: &SysVarDef,
-    mut validated: Validated,
-    _original: &str,
+    def: &SysVarDef,
+    validated: String,
+    original: &str,
     _scope: u8,
-    _lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    let value = crate::varsutil::tidb_opt_int64(&validated.value, tidb_vardef::defaults::DEF_TIDB_MEM_QUOTA_QUERY);
+    lookup: Lookup<'_>,
+) -> Result<String, ValidationError> {
+    let value = crate::varsutil::tidb_opt_int64(&validated, tidb_vardef::defaults::DEF_TIDB_MEM_QUOTA_QUERY);
     if value > 0 && value < 128 {
-        validated.value = "128".to_owned();
-        validated.truncated = true;
+        warn_truncated(def, original, lookup);
+        return Ok("128".to_owned());
     }
     Ok(validated)
 }
@@ -1999,13 +1888,13 @@ pub(super) fn tidb_mem_quota_query(
 /// under `WARN`.
 pub(super) fn check_read_only(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     _original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     let clause = noop_gated_clause(def.name).unwrap_or("READ ONLY");
-    if validated.value != "ON" {
+    if validated != "ON" {
         return Ok(validated);
     }
     let Some(cx) = lookup else {
@@ -2029,12 +1918,6 @@ pub(super) fn check_read_only(
             Ok(validated)
         }
         _ => {
-            // The statement's error, which SHOW WARNINGS lists too.
-            cx.append_warning(VarWarning {
-                error: Some(&crate::variable_errors::ERR_FUNCTIONS_NOOP_IMPL),
-                message,
-                is_error: true,
-            });
             Err(ValidationError::SqlError(
                 crate::variable_errors::ERR_FUNCTIONS_NOOP_IMPL
                     .gen_with_stack_by_args(&[clause.into()])
@@ -2051,12 +1934,12 @@ pub(super) fn check_read_only(
 /// warning.
 pub(super) fn check_isolation_level(
     _def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     _original: &str,
     _scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    let normalized = validated.value.as_str();
+) -> Result<String, ValidationError> {
+    let normalized = validated.as_str();
     if normalized != "SERIALIZABLE" && normalized != "READ-UNCOMMITTED" {
         return Ok(validated);
     }
@@ -2085,15 +1968,15 @@ pub(super) fn check_isolation_level(
 /// without SEM and over a TLS connection.
 pub(super) fn require_secure_transport(
     _def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     _original: &str,
     _scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     let Some(cx) = lookup.filter(|cx| cx.stmt_is_set()) else {
         return Ok(validated);
     };
-    if validated.value == "ON" {
+    if validated == "ON" {
         if tidb_config::config_tree::config::get_global_config().security.enable_sem {
             return Err(ValidationError::Refused(
                 "require_secure_transport can not be set to ON with SEM(security enhanced mode) enabled"
@@ -2114,36 +1997,36 @@ pub(super) fn require_secure_transport(
 /// above the tuner's current minimum (`gctuner.MinGCPercent()`).
 pub(super) fn tidb_gogc_tuner_max_value(
     _def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     _scope: u8,
     _lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     let max_value = crate::varsutil::tidb_opt_int64(original, tidb_vardef::defaults::DEF_TIDB_GOGC_MAX_VALUE);
     if max_value <= i64::from(tidb_memory::gctuner::min_gc_percent()) {
         return Err(ValidationError::Refused(
             "tidb_gogc_tuner_max_value should be more than tidb_gogc_tuner_min_value".to_owned(),
         ));
     }
-    Ok(Validated { value: original.to_owned(), truncated: validated.truncated })
+    Ok(original.to_owned())
 }
 
 /// Go `tidb_gogc_tuner_min_value`'s Validation: the new minimum must stay
 /// below the tuner's current maximum (`gctuner.MaxGCPercent()`).
 pub(super) fn tidb_gogc_tuner_min_value(
     _def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     _scope: u8,
     _lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     let min_value = crate::varsutil::tidb_opt_int64(original, tidb_vardef::defaults::DEF_TIDB_GOGC_MIN_VALUE);
     if min_value >= i64::from(tidb_memory::gctuner::max_gc_percent()) {
         return Err(ValidationError::Refused(
             "tidb_gogc_tuner_min_value should be less than tidb_gogc_tuner_max_value".to_owned(),
         ));
     }
-    Ok(Validated { value: original.to_owned(), truncated: validated.truncated })
+    Ok(original.to_owned())
 }
 
 /// Go master's `tidb_storage_class_interval_recalc_period` Validation
@@ -2151,18 +2034,19 @@ pub(super) fn tidb_gogc_tuner_min_value(
 /// 10m. A negative value is rejected instead of silently disabling it.
 pub(super) fn tidb_storage_class_interval_recalc_period(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     if tidb_config_configtypes::parse_duration(original).is_ok_and(|original| original < 0) {
         return Err(ValidationError::WrongValueWith(original.to_owned()));
     }
     const MIN_PERIOD: i64 = 10 * 60 * 1_000_000_000;
-    let period = tidb_config_configtypes::parse_duration(&validated.value).map_err(|_| ValidationError::WrongType)?;
+    let period = tidb_config_configtypes::parse_duration(&validated).map_err(|_| ValidationError::WrongType)?;
     if period > 0 && period < MIN_PERIOD {
-        return Ok(Validated { value: tidb_model::go_duration::format_go_duration(MIN_PERIOD), truncated: true });
+        warn_truncated(def, original, lookup);
+        return Ok(tidb_model::go_duration::format_go_duration(MIN_PERIOD));
     }
     Ok(validated)
 }
@@ -2171,12 +2055,12 @@ pub(super) fn tidb_storage_class_interval_recalc_period(
 /// only the next-gen kernel can turn it on.
 pub(super) fn tidb_enable_shared_lock_upgrade(
     def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if tidb_vardef::option_values::tidb_opt_on(&validated.value) && !tidb_config_kerneltype::is_next_gen() {
+) -> Result<String, ValidationError> {
+    if tidb_vardef::option_values::tidb_opt_on(&validated) && !tidb_config_kerneltype::is_next_gen() {
         return Err(ValidationError::WrongValueWith(original.to_owned()));
     }
     Ok(validated)
@@ -2186,11 +2070,11 @@ pub(super) fn tidb_enable_shared_lock_upgrade(
 /// threshold below `MinTiDBTxnFileMinMutationSize` is refused.
 pub(super) fn tidb_txn_file_min_mutation_size(
     _def: &SysVarDef,
-    validated: Validated,
+    validated: String,
     original: &str,
     _scope: u8,
     _lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
+) -> Result<String, ValidationError> {
     let val = crate::varsutil::tidb_opt_uint64(original, tidb_vardef::defaults::DEF_TIDB_TXN_FILE_MIN_MUTATION_SIZE);
     if val > 0 && val < tidb_vardef::defaults::MIN_TIDB_TXN_FILE_MIN_MUTATION_SIZE {
         return Err(ValidationError::WrongValueWith(original.to_owned()));

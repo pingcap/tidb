@@ -128,6 +128,19 @@ impl GeneratedColumn {
         {
             return Ok(std::borrow::Cow::Borrowed(&self.expr));
         }
+        self.resolve_in(columns, zone, like_default_escape, None)
+            .map(std::borrow::Cow::Owned)
+    }
+
+    /// The expression rewritten for `zone`, its columns named
+    /// `qualifier.column` when there is a qualifier.
+    fn resolve_in<S: GeneratedColumnSlot>(
+        &self,
+        columns: &[S],
+        zone: &tidb_datatype::SessionTimeZone,
+        like_default_escape: u8,
+        qualifier: Option<String>,
+    ) -> Result<Expression, ()> {
         let names: Vec<String> = columns
             .iter()
             .map(|column| column.column_name())
@@ -142,11 +155,17 @@ impl GeneratedColumn {
             zone.clone(),
             like_default_escape,
         );
+        let defaults = |offset: usize, zone: &tidb_datatype::SessionTimeZone| {
+            columns[offset].column_default(zone)
+        };
+        let mut resolver = resolver.with_defaults(&defaults);
+        if let Some(qualifier) = qualifier {
+            resolver = resolver.with_qualifier(qualifier);
+        }
         // The dependency namespace is derived from the EXPRESSION's first-seen
         // order, so re-resolving the same AST reproduces the same one and the
         // rebuilt `Column` indexes stay the ones `dependencies` names.
         tidb_expr::column_resolver::rewrite_expr_resolved(&self.source, &resolver)
-            .map(std::borrow::Cow::Owned)
             .map_err(|_| ())
     }
 }
@@ -164,6 +183,11 @@ pub trait GeneratedColumnSlot {
     fn column_type(&self) -> FieldType;
     /// The column's name, which is what a dependency names it by.
     fn column_name(&self) -> String;
+    /// Go `table.GetColDefaultValue`, for `DEFAULT(col)`.
+    ///
+    /// # Errors
+    /// 1364 for a column without a default, or the default's own error.
+    fn column_default(&self, zone: &tidb_datatype::SessionTimeZone) -> Result<Datum, tidb_exprctx::EvalError>;
 }
 
 /// The offset of `name` in `columns`, matched as MySQL matches column names.
@@ -214,6 +238,35 @@ pub struct GenerationError {
     /// MySQL code the statement has to report -- 1365 for a zero divisor
     /// under `ERROR_FOR_DIVISION_BY_ZERO` -- which a rendered string does not.
     pub eval: Option<tidb_exprctx::EvalError>,
+}
+
+/// The error of computing `column` with its operands named
+/// `qualifier.column`, as Go's `TableInfo2SchemaAndNames` names them. A stored
+/// expression has unnamed columns, so it is built and evaluated again, only
+/// once it has failed over `row`.
+pub fn qualify_error<S: GeneratedColumnSlot>(
+    error: GenerationError,
+    columns: &[S],
+    row: &[Datum],
+    ctx: &dyn tidb_exprctx::Columns,
+    qualifier: String,
+) -> GenerationError {
+    let warnings = ctx.warning_count();
+    let named = columns
+        .iter()
+        .find(|column| column.column_name() == error.column)
+        .and_then(GeneratedColumnSlot::generation)
+        .and_then(|generated| {
+            let expr = generated
+                .resolve_in(columns, &ctx.time_zone(), ctx.like_default_escape(), Some(qualifier))
+                .ok()?;
+            eval_over_dependencies(&expr, &generated.dependencies, columns, row, ctx).err()
+        });
+    ctx.truncate_warnings(warnings);
+    match named {
+        Some(eval) => GenerationError { eval: Some(eval), ..error },
+        None => error,
+    }
 }
 
 /// Go FillVirtualColumnValue: cast with the caller's context, then apply
@@ -278,26 +331,27 @@ pub fn materialize_with<S: GeneratedColumnSlot, E: From<GenerationError>>(
     row: &mut [Datum],
     only_virtual: bool,
     ctx: &dyn tidb_exprctx::Columns,
-    convert: impl FnMut(&S, Datum) -> Result<Datum, E>,
+    mut convert: impl FnMut(&S, Datum) -> Result<Datum, E>,
 ) -> Result<(), E> {
     materialize_selected(
         columns,
         row,
         |_, generated| !(only_virtual && generated.stored),
         ctx,
-        convert,
+        |column, value| convert(column, value?),
     )
 }
 
 /// [`materialize_with`] over the generated columns `selected` (offset,
 /// generation) admits, in column order -- Go `updateRecord`'s step 4, which
 /// evaluates only the generated assignments `buildUpdateLists` appended.
+/// `convert` also decides what a failed evaluation means.
 pub fn materialize_selected<S: GeneratedColumnSlot, E: From<GenerationError>>(
     columns: &[S],
     row: &mut [Datum],
     selected: impl Fn(usize, &GeneratedColumn) -> bool,
     ctx: &dyn tidb_exprctx::Columns,
-    mut convert: impl FnMut(&S, Datum) -> Result<Datum, E>,
+    mut convert: impl FnMut(&S, Result<Datum, GenerationError>) -> Result<Datum, E>,
 ) -> Result<(), E> {
     if !columns.iter().any(|c| c.generation().is_some()) {
         return Ok(());
@@ -337,7 +391,7 @@ pub fn materialize_selected<S: GeneratedColumnSlot, E: From<GenerationError>>(
                 column: columns[offset].column_name(),
                 detail: format!("{error:?}"),
                 eval: Some(error),
-            })?;
+            });
         let value = convert(column, value)?;
         row[offset] = value;
     }
@@ -353,7 +407,7 @@ pub fn materialize_planned<S: GeneratedColumnSlot, E: From<GenerationError>>(
     planned: &[Option<Expression>],
     row: &mut [Datum],
     ctx: &dyn tidb_exprctx::Columns,
-    mut convert: impl FnMut(&S, Datum) -> Result<Datum, E>,
+    mut convert: impl FnMut(&S, Result<Datum, GenerationError>) -> Result<Datum, E>,
 ) -> Result<(), E> {
     if !columns.iter().any(|column| column.generation().is_some()) {
         return Ok(());
@@ -378,7 +432,7 @@ pub fn materialize_planned<S: GeneratedColumnSlot, E: From<GenerationError>>(
             column: column.column_name(),
             detail: format!("{error:?}"),
             eval: Some(error),
-        })?;
+        });
         let value = convert(column, value)?;
         row[offset] = value;
     }
@@ -495,6 +549,10 @@ pub fn rewrite_error(error: tidb_exprctx::EvalError, missing_name: Option<String
 }
 
 
+/// Go `GetColDefaultValue` by column offset, in a session time zone.
+pub type ColumnDefaults<'a> =
+    dyn Fn(usize, &tidb_datatype::SessionTimeZone) -> Result<Datum, tidb_exprctx::EvalError> + 'a;
+
 /// Go `buildGeneratedExpr` (`pkg/table/tables/tables.go`), which
 /// `TableFromMeta` runs over a stored column's `GeneratedExprString`. The
 /// expression was admitted when its DDL ran, so it is only resolved against
@@ -507,8 +565,9 @@ pub fn build_generated_expr(
     names: &[String],
     types: &[FieldType],
     zone: &tidb_datatype::SessionTimeZone,
+    defaults: &ColumnDefaults<'_>,
 ) -> Result<GeneratedColumn, GeneratedDdlError> {
-    resolve_generated_expr(expression, stored, names, types, zone, b'\\')
+    resolve_generated_expr(expression, stored, names, types, zone, b'\\', Some(defaults))
 }
 
 /// Resolves a generated column's `expression` over the table's `names` and
@@ -520,13 +579,17 @@ pub fn resolve_generated_expr(
     types: &[FieldType],
     zone: &tidb_datatype::SessionTimeZone,
     like_default_escape: u8,
+    defaults: Option<&ColumnDefaults<'_>>,
 ) -> Result<GeneratedColumn, GeneratedDdlError> {
-    let resolver = TableColumnResolver::with_like_default_escape(
+    let mut resolver = TableColumnResolver::with_like_default_escape(
         names,
         types,
         zone.clone(),
         like_default_escape,
     );
+    if let Some(defaults) = defaults {
+        resolver = resolver.with_defaults(defaults);
+    }
     let expr = tidb_expr::column_resolver::rewrite_expr_resolved(expression, &resolver)
         .map_err(|error| rewrite_error(error, resolver.missing_name()))?;
     if let Some(name) = resolver.missing_name() {
@@ -580,9 +643,17 @@ pub struct TableColumnResolver<'a> {
     like_default_escape: u8,
     /// Go `SessionVars.CurrentDB` of the session the expression builds in.
     current_database: Option<String>,
+    /// Go `expression.WithAllowCastArray`.
+    allow_cast_array: bool,
     /// Go `WithTableInfo`'s `sourceTable` name: the only table qualifier a
     /// column reference may carry.
     source_table: Option<String>,
+    /// Go `FieldName.String()`'s part before the column: the table, with its
+    /// database when the names have one. It is written in an error of the
+    /// expression.
+    qualifier: Option<String>,
+    /// Go `GetColDefaultValue` of the column at an offset, for `DEFAULT(col)`.
+    defaults: Option<&'a ColumnDefaults<'a>>,
     /// The columns successfully resolved, in first-seen order, as (offset,
     /// name). This order IS the namespace the built expression indexes: a
     /// `Column` node's `index` is a position in this list, never a position
@@ -611,7 +682,10 @@ impl<'a> TableColumnResolver<'a> {
             zone,
             like_default_escape: b'\\',
             current_database: None,
+            allow_cast_array: true,
             source_table: None,
+            qualifier: None,
+            defaults: None,
             seen: RefCell::new(Vec::new()),
             missing: RefCell::new(None),
             zone_read: Cell::new(false),
@@ -640,12 +714,38 @@ impl<'a> TableColumnResolver<'a> {
         self
     }
 
+    /// The resolver of an expression built without Go's
+    /// `expression.WithAllowCastArray(true)`: a CHECK constraint.
+    #[must_use]
+    pub const fn without_cast_array(mut self) -> Self {
+        self.allow_cast_array = false;
+        self
+    }
+
     /// The resolver of Go's `expression.WithTableInfo("", table)`: a column
     /// qualified by another table is unknown (`toColumn`'s
     /// `er.sourceTable.Name.L == v.Table.L`).
     #[must_use]
     pub fn with_source_table(mut self, table: &str) -> Self {
         self.source_table = Some(table.to_owned());
+        self
+    }
+
+    /// The resolver reading a column's default from `defaults`. Without one,
+    /// `DEFAULT(col)` is a NULL of the column's type: DDL looks at an
+    /// expression before the table exists, and the default's own errors come
+    /// from building the table.
+    #[must_use]
+    pub fn with_defaults(mut self, defaults: &'a ColumnDefaults<'a>) -> Self {
+        self.defaults = Some(defaults);
+        self
+    }
+
+    /// The built columns are named `qualifier.column`, as the ones of Go's
+    /// `ColumnInfos2ColumnsAndNames` are.
+    #[must_use]
+    pub fn with_qualifier(mut self, qualifier: String) -> Self {
+        self.qualifier = Some(qualifier);
         self
     }
 
@@ -694,13 +794,17 @@ impl<'a> TableColumnResolver<'a> {
 }
 
 impl ColumnResolver for TableColumnResolver<'_> {
+    fn has_plan_ctx(&self) -> bool {
+        false
+    }
+
     /// Go builds a functional index's hidden column and rebuilds every
     /// generated column for DML with `allowBuildCastArray`
     /// (`BuildHiddenColumnInfo`, `resolveGeneratedColumns`); an ordinary
     /// generated column's DDL refuses the cast first
     /// ([`crate::expression_index::check_illegal_fn_4_generated`]).
     fn allow_build_cast_array(&self) -> bool {
-        true
+        self.allow_cast_array
     }
 
     fn current_database(&self) -> Option<String> {
@@ -715,6 +819,37 @@ impl ColumnResolver for TableColumnResolver<'_> {
     fn like_default_escape(&self) -> u8 {
         self.like_default_escape_read.set(true);
         self.like_default_escape
+    }
+
+    /// Go `evalDefaultExprForTable`.
+    fn resolve_default_in_query(
+        &self,
+        path: &[tidb_ast::Name],
+    ) -> Option<Result<Expression, tidb_exprctx::EvalError>> {
+        let name = path.last()?;
+        let Some(offset) = self.names.iter().position(|candidate| candidate.go_lower_eq(name)) else {
+            return Some(Err(tidb_exprctx::EvalError::UnknownColumnInClause(
+                path.join("."),
+                "field list",
+            )));
+        };
+        let field_type = &self.types[offset];
+        Some(match self.defaults {
+            // A TIMESTAMP default is read in the session's zone.
+            Some(defaults) if field_type.code() == tidb_datatype::FieldTypeCode::Timestamp => {
+                defaults(offset, &self.time_zone())
+            }
+            Some(defaults) => defaults(offset, &self.zone),
+            None => Ok(Datum::Null),
+        }
+        .map(|value| Expression::Constant(tidb_expr::constant::Constant::new(value, field_type.clone()))))
+    }
+
+    fn orig_name(&self, path: &[tidb_ast::Name]) -> Option<tidb_ast::Name> {
+        let qualifier = self.qualifier.as_ref()?;
+        let name = path.last()?;
+        let name = self.names.iter().find(|candidate| candidate.go_lower_eq(name))?;
+        Some(format!("{qualifier}.{name}").into())
     }
 
     /// Go `toColumn`: a column missing from the source table is quoted by

@@ -39,7 +39,7 @@ fn main() {
         return;
     }
 
-    let timestamp = parse_datetime("2018-03-08 16:01:00.315313", &chrono_tz::UTC, true, false)
+    let timestamp = parse_datetime("2018-03-08 16:01:00.315313", &tidb_go_zoneinfo::Location::UTC, true, false)
         .unwrap()
         .time;
     let values = vec![

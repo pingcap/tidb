@@ -303,6 +303,10 @@ pub trait ImportIntoExec: ImportIntoSession {
         let ctx = tidb_dxf_storage::with_internal_source_type(&Context::background(), tidb_kv::INTERNAL_IMPORT_INTO);
         self.build_import_into_checks(plan)?;
         let from_select = plan.select_plan.is_some();
+        // Go `Next`; an import from a SELECT answers no rows.
+        if !from_select {
+            self.import_statement_context().set_reading_rows();
+        }
         let enable_dist_task = self.enable_dist_task();
         let mut import_plan = self.new_import_plan(&ctx, plan, stmt)?;
         // Go `NewImportPlan` reads `plan.Path`, which the planner may have
@@ -314,8 +318,7 @@ pub trait ImportIntoExec: ImportIntoSession {
         let table = tidb_table::table_from_meta::table_from_meta(
             &table_info,
             &tidb_table::table_from_meta::AutoIdSource::Unavailable,
-        )
-        .map_err(other)?
+        )?
         .with_new_collation_mode(new_collate);
         let mut controller = LoadDataController::new(import_plan, table, ASTArgs::from_import_plan(plan))?;
         if from_select {

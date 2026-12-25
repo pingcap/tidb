@@ -230,6 +230,11 @@ fn analyze_table_inner(
         // even after the caller has timed out and moved on; a thread that
         // reports nothing closes it.
         let (done_tx, done_rx) = mpsc::unbounded();
+        // Jobs from earlier versions do not record the scan concurrency.
+        let scan_concurrency = job
+            .get_system_var(tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY)
+            .and_then(|value| value.to_string().parse::<i64>().ok())
+            .unwrap_or(tidb_vardef::defaults::DEF_DIST_SQL_SCAN_CONCURRENCY);
         let db_table = tidb_sqlescape::must_escape_sql_text(
             "%n.%n",
             &[tidb_sqlescape::SqlArg::from(db_name), tidb_sqlescape::SqlArg::from(tbl_name.as_str())],
@@ -242,6 +247,9 @@ fn analyze_table_inner(
             // loads the statistics variables from the global ones itself.
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeAnalyzeTable", &mut ());
             let result = pool.get().and_then(|sess_ctx| {
+                // The DDL waits for this ANALYZE, so it scans with the
+                // concurrency of the DDL session.
+                sess_ctx.set_analyze_dist_sql_scan_concurrency(scan_concurrency)?;
                 sess_ctx
                     .get_restricted_sql_executor()
                     .exec_restricted_sql(

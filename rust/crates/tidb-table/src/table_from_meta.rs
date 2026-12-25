@@ -28,6 +28,8 @@ use tidb_datatype::FieldTypeFlags;
 use crate::sequence::SequenceDef;
 use crate::tables::{Index, TableCommon, TableAutoId};
 use tidb_model::{GoAnyView, GoShared, SchemaState, TableInfo};
+use tidb_expr::EvalErrorSql;
+use tidb_terror::MysqlError;
 
 /// Go `mysql.PriKeyFlag`: what marks the column `PKIsHandle` points at.
 const PRI_KEY_FLAG: u32 = 1 << 1;
@@ -292,7 +294,7 @@ fn unavailable_counter() -> tidb_autoid::AutoIdStoreError {
 pub fn new_temporary_table_from_table_info(
     mut table: TableInfo,
     table_id: i64,
-) -> Result<TableCommon, String> {
+) -> Result<TableCommon, MysqlError> {
     table.id = table_id;
     table.state = SchemaState::PUBLIC;
     let mut kv_table = cluster_table(&table, &AutoIdSource::Unavailable)?;
@@ -312,7 +314,7 @@ pub fn new_temporary_table_from_table_info(
 pub fn cluster_table(
     table: &TableInfo,
     auto: &AutoIdSource<'_>,
-) -> Result<TableCommon, String> {
+) -> Result<TableCommon, MysqlError> {
     cluster_table_impl(table, auto, None)
 }
 
@@ -321,7 +323,7 @@ pub fn cluster_table(
 pub fn cluster_table_from_shared_meta(
     table: &GoShared<TableInfo>,
     auto: &AutoIdSource<'_>,
-) -> Result<TableCommon, String> {
+) -> Result<TableCommon, MysqlError> {
     cluster_table_impl(&table.read(), auto, Some(table))
 }
 
@@ -329,9 +331,9 @@ fn cluster_table_impl(
     table: &TableInfo,
     auto: &AutoIdSource<'_>,
     source: Option<&GoShared<TableInfo>>,
-) -> Result<TableCommon, String> {
+) -> Result<TableCommon, MysqlError> {
     if table.state != SchemaState::PUBLIC {
-        return Err(format!("its schema state is {} rather than public", table.state.0));
+        return Err(MysqlError::unknown(format!("its schema state is {} rather than public", table.state.0)));
     }
     table_from_meta_impl(table, auto, source)
 }
@@ -419,7 +421,7 @@ fn install_auto_ids(
 pub fn table_from_meta(
     table: &TableInfo,
     auto: &AutoIdSource<'_>,
-) -> Result<TableCommon, String> {
+) -> Result<TableCommon, MysqlError> {
     table_from_meta_impl(table, auto, None)
 }
 
@@ -428,7 +430,7 @@ pub fn table_from_meta(
 pub fn table_from_owned_meta(
     table: TableInfo,
     auto: &AutoIdSource<'_>,
-) -> Result<TableCommon, String> {
+) -> Result<TableCommon, MysqlError> {
     let table = GoShared::new(table);
     let info = table.read();
     table_from_meta_impl(&info, auto, Some(&table))
@@ -438,16 +440,18 @@ fn table_from_meta_impl(
     table: &TableInfo,
     auto: &AutoIdSource<'_>,
     source: Option<&GoShared<TableInfo>>,
-) -> Result<TableCommon, String> {
+) -> Result<TableCommon, MysqlError> {
     if table.state == SchemaState::NONE {
-        return Err(crate::table_errors::ERR_TABLE_STATE_CANT_NONE
-            .gen_with_stack_by_args(&[table.name.original().into()]).to_string());
+        return Err(MysqlError::from_terror(
+            &crate::table_errors::ERR_TABLE_STATE_CANT_NONE
+                .gen_with_stack_by_args(&[table.name.original().into()]),
+        ));
     }
     if table.is_view() {
-        return Err("it is a view".to_owned());
+        return Err(MysqlError::unknown("it is a view"));
     }
     if table.is_sequence() {
-        return Err("it is a sequence".to_owned());
+        return Err(MysqlError::unknown("it is a sequence"));
     }
     // Go `TableFromMeta` keeps `TableInfo.Cols()` in their stored order,
     // hidden expression-index columns included.
@@ -501,7 +505,7 @@ fn table_from_meta_impl(
     // write to the wrong physical table.
     let partition_spec = match &table.partition {
         Some(partition) if partition.read().enable => {
-            Some(loaded_partition_spec(&columns, &partition.read())?)
+            Some(partition_spec_for(table.name.original(), &columns, &partition.read())?)
         }
         _ => None,
     };
@@ -550,114 +554,9 @@ fn table_from_meta_impl(
     // as Go's `table.Column` embeds it.
     let build_column = |shared: &tidb_model::GoShared<tidb_model::ColumnInfo>,
                         column: &tidb_model::ColumnInfo|
-     -> Result<crate::column::Column, String> {
+     -> Result<crate::column::Column, MysqlError> {
         let name = column.name.original();
-        // A nil Go interface is "no DEFAULT was written", which is not the
-        // same fact as a `DEFAULT NULL`, so it must become `None` here rather
-        // than `Some(Null)`: only the first makes an omitted NOT NULL column
-        // the 1364 it is in Go.
-        let default_value = if column.default_value.is_nil() {
-            None
-        } else if let Some(fsp) = stored_clock_marker(column) {
-            // Go stores the WORD (`CURRENT_TIMESTAMP`, with the column's fsp
-            // when it has one) and every INSERT evaluates it fresh. The
-            // executor models exactly that as a computed default, so the
-            // loader carries it instead of refusing the table -- refusal
-            // would make every table a Go TiDB created with a clock default
-            // unservable here.
-            Some(
-                crate::column_default::stored_clock_marker_default(
-                    name,
-                    &column.field_type,
-                    fsp.as_deref(),
-                )
-                .map_err(|error| format!("its column {name} has a default: {}", error.message))?,
-            )
-        } else if !column.default_is_expr
-            && matches!(
-                column.get_type(),
-                tidb_datatype::FieldTypeCode::Date
-                    | tidb_datatype::FieldTypeCode::Datetime
-                    | tidb_datatype::FieldTypeCode::Timestamp
-            )
-            && matches!(
-                column.default_value.view(),
-                Some(GoAnyView::String(bytes))
-                    if bytes.as_bytes().eq_ignore_ascii_case(b"CURRENT_DATE")
-            )
-        {
-            // Go stores `DEFAULT (CURRENT_DATE)` as the word with
-            // `DefaultIsExpr` false, like `CURRENT_TIMESTAMP`; every INSERT
-            // evaluates it. Only a time column's word is the clock: Go's
-            // `getColDefaultValue` reads it through `GetTimeValue` for
-            // DATE/DATETIME/TIMESTAMP alone, and a string column's
-            // `DEFAULT 'current_date'` is that text.
-            let marker = tidb_ast::Expr::Func {
-                name: "CURRENT_DATE".into(),
-                args: Vec::new(),
-                origin_position: 0,
-            };
-            Some(
-                crate::column_default::build(&marker, name, &column.field_type, |_| {
-                    Err(tidb_terror::MysqlError::unknown(
-                        "a clock marker never folds",
-                    ))
-                })
-                .map_err(|error| format!("its column {name} has a default: {}", error.message))?,
-            )
-        } else if column.default_is_expr {
-            // Go stores the expression spelling with `default_is_expr`;
-            // every INSERT re-runs it for omitted columns. Carry it as a
-            // computed default like the clock markers — the literal
-            // fallback refuses the whole table, which made every table with
-            // an expression default unservable here (oracle m3-catalog:
-            // c13(a json DEFAULT (json_array())) vanished right after its
-            // CREATE).
-            let Some(GoAnyView::String(bytes)) = column.default_value.view() else {
-                return Err(format!(
-                    "its column {name} has an expression default with no stored text"
-                ));
-            };
-            let text = String::from_utf8_lossy(bytes.as_bytes()).into_owned();
-            let parsed = tidb_parser::parse(&format!("SELECT {text}")).map_err(|error| {
-                format!("its column {name} has an unparseable default {error:?}")
-            })?;
-            let tidb_ast::Stmt::Query(query) = parsed else {
-                return Err(format!("its column {name} has a non-expression default"));
-            };
-            let tidb_ast::QueryStmt::Select(select) = query.into_inner() else {
-                return Err(format!("its column {name} has a non-expression default"));
-            };
-            let Some(tidb_ast::SelectField::Expr { expr, .. }) = select.fields.first() else {
-                return Err(format!("its column {name} has a non-expression default"));
-            };
-            // A default that names a column loads, and fails when a row needs
-            // it (Go answers 1054 at INSERT).
-            let rewritten = match tidb_expr::column_resolver::rewrite_expr(expr) {
-                Ok(expression) => Ok(expression),
-                Err(error @ tidb_exprctx::EvalError::UnknownColumnInClause(..)) => Err(error),
-                Err(error) => {
-                    return Err(format!(
-                        "its column {name} has an unresolvable default {error:?}"
-                    ))
-                }
-            };
-            Some(crate::column_default::ColumnDefault::Computed(
-                Box::new(crate::column_default::ComputedDefault {
-                    text,
-                    kind: crate::column_default::ComputedDefaultKind::Expression,
-                    expr: rewritten,
-                    added_origin_safety: crate::column_default::AddedOriginSafety::Safe,
-                }),
-            ))
-        } else {
-            // The loader refuses a computed default above, so what survives
-            // is always a settled value.
-            Some(crate::column_default::ColumnDefault::Value(
-                crate::origin_default::literal_default(column, table.name.original())
-                    .unwrap_or_else(|_| crate::origin_default::stored_default(&column.get_default_value())),
-            ))
-        };
+        let default_value = column_default_from_meta(table.name.original(), column)?;
         let origin_default_value = column.get_origin_default_value();
         let origin_default = if origin_default_value.is_nil() {
             None
@@ -679,18 +578,23 @@ fn table_from_meta_impl(
             let (names, types) = generated_schema
                 .as_ref()
                 .expect("generated schema collected");
-            Some(
-                crate::generated_column::build_generated_expr(
-                    &expression,
-                    column.generated_stored,
-                    names,
-                    types,
-                    tidb_datatype::SessionTimeZone::utc_ref(),
-                )
-                .map_err(|error| {
-                    format!("its generated column {name} cannot be built: {error:?}")
-                })?,
+            let mut generated = crate::generated_column::build_generated_expr(
+                &expression,
+                column.generated_stored,
+                names,
+                types,
+                tidb_datatype::SessionTimeZone::utc_ref(),
+                // Go resolves names alone here: a default that fails does so
+                // in the statement that reads the column.
+                &|offset, zone| {
+                    Ok(default_value_from_meta(table.name.original(), &columns[offset].read(), zone)
+                        .unwrap_or(tidb_datatype::Datum::Null))
+                },
             )
+            .map_err(|error| generated_column_error(table.name.original(), name, error))?;
+            // SHOW and information_schema print `GeneratedExprString` itself.
+            generated.expr_text.clone_from(&column.generated_expr_string);
+            Some(generated)
         } else {
             None
         };
@@ -712,9 +616,10 @@ fn table_from_meta_impl(
         for (i, shared) in table.columns.iter_deref().enumerate() {
             let column = shared.read();
             if column.state == SchemaState::NONE {
-                return Err(crate::table_errors::ERR_COLUMN_STATE_CANT_NONE
-                    .gen_with_stack_by_args(&[column.name.original().into()])
-                    .to_string());
+                return Err(MysqlError::from_terror(
+                    &crate::table_errors::ERR_COLUMN_STATE_CANT_NONE
+                        .gen_with_stack_by_args(&[column.name.original().into()]),
+                ));
             }
             if column.offset != i as i64 {
                 tracing::error!(
@@ -760,7 +665,7 @@ fn table_from_meta_impl(
     if !constraints.is_empty() || table.max_constraint_id < 0 {
         kv_table
             .set_check_constraint_infos(constraints, tidb_datatype::SessionTimeZone::utc_ref(), b'\\')
-            .map_err(|error| format!("its check constraints cannot be built: {error:?}"))?;
+            .map_err(crate::tables::KvTableError::into_mysql_error)?;
     }
     // The AUTO_INCREMENT column and the counter that feeds it. Both halves
     // have to be here: marking the column without giving the counter a
@@ -879,12 +784,7 @@ fn table_from_meta_impl(
                         tidb_datatype::SessionTimeZone::utc_ref(),
                         b'\\',
                     )
-                    .map_err(|error| {
-                        format!(
-                            "its partial index {} cannot be built: {error:?}",
-                            index.name
-                        )
-                    })?;
+                    .map_err(crate::tables::KvTableError::into_mysql_error)?;
             }
             continue;
         }
@@ -914,12 +814,7 @@ fn table_from_meta_impl(
                     tidb_datatype::SessionTimeZone::utc_ref(),
                     b'\\',
                 )
-                .map_err(|error| {
-                    format!(
-                        "its partial index {} cannot be built: {error:?}",
-                        index.name
-                    )
-                })?;
+                .map_err(crate::tables::KvTableError::into_mysql_error)?;
         }
         // Go `model.IndexInfo.MVIndex`: DDL set the flag when exactly one key
         // part is an ARRAY-typed hidden column, and that column's
@@ -952,7 +847,7 @@ fn table_from_meta_impl(
         kv_table.set_partition(spec);
     }
     if let Some(partition) = table.partition.as_ref().filter(|p| p.read().enable) {
-        kv_table.set_partition_reorg(partition_double_write_for(&columns, &partition.read())?);
+        kv_table.set_partition_reorg(partition_double_write_for(table.name.original(), &columns, &partition.read())?);
     }
     // Go `TableFromMeta`: a non-partitioned table whose cache status is not
     // DISABLE is a `cachedTable`.
@@ -970,9 +865,10 @@ fn table_from_meta_impl(
 /// over the other definition set), and each side's index set. `None` when
 /// no such DDL is running.
 fn partition_double_write_for(
+    table_name: &str,
     table_columns: &[GoShared<tidb_model::column::ColumnInfo>],
     partition: &tidb_model::partition::PartitionInfo,
-) -> Result<Option<crate::tables::PartitionDoubleWrite>, String> {
+) -> Result<Option<crate::tables::PartitionDoubleWrite>, MysqlError> {
     use tidb_model::{ActionType, SchemaState};
     if !matches!(
         partition.ddl_action,
@@ -998,7 +894,7 @@ fn partition_double_write_for(
             info.expr = partition.ddl_expr.clone();
             info.columns = partition.ddl_columns.clone();
         }
-        loaded_partition_spec(table_columns, &info)
+        partition_spec_for(table_name, table_columns, &info)
     };
     let (spec, reorganize, double_write) = if changes_are_public {
         (
@@ -1068,6 +964,7 @@ fn partition_double_write_for(
 /// from the table being loaded, so the expression binds to the same offsets
 /// the scan decodes.
 pub fn partition_spec_for(
+    table_name: &str,
     table_columns: &[GoShared<tidb_model::column::ColumnInfo>],
     partition: &tidb_model::partition::PartitionInfo,
 ) -> Result<crate::partition_routing::PartitionExpr, tidb_terror::MysqlError> {
@@ -1087,6 +984,7 @@ pub fn partition_spec_for(
         .map(|column| column.original().to_owned())
         .collect();
     crate::partition_metadata::partition_spec_from_metadata(
+        table_name,
         partition.partition_type,
         &partition.expr,
         &columns,
@@ -1094,15 +992,6 @@ pub fn partition_spec_for(
         &names,
         &types,
     )
-}
-
-/// [`partition_spec_for`] as the loader reports a failure.
-fn loaded_partition_spec(
-    table_columns: &[GoShared<tidb_model::column::ColumnInfo>],
-    partition: &tidb_model::partition::PartitionInfo,
-) -> Result<crate::partition_routing::PartitionExpr, String> {
-    partition_spec_for(table_columns, partition)
-        .map_err(|error| format!("its partitioning cannot be rebuilt: {error}"))
 }
 
 /// Go `NewIndex`: one stored `IndexInfo` as the executor's `Index`, over
@@ -1122,7 +1011,7 @@ fn loaded_partition_spec(
 pub fn kv_index(
     shared: &tidb_model::GoShared<tidb_model::index::IndexInfo>,
     columns: &[crate::column::Column],
-) -> Result<Index, String> {
+) -> Result<Index, MysqlError> {
     let index = shared.read();
     let mut offsets = Vec::with_capacity(index.columns.len());
     for column in index.columns.iter_deref() {
@@ -1155,7 +1044,7 @@ pub fn kv_index(
 fn clustered_handle_offsets(
     table: &TableInfo,
     columns: &[GoShared<tidb_model::column::ColumnInfo>],
-) -> Result<(Vec<usize>, Vec<i64>), String> {
+) -> Result<(Vec<usize>, Vec<i64>), MysqlError> {
     let primary = table
         .indices
         .iter_deref()
@@ -1252,6 +1141,146 @@ pub fn remove_invalid_check_constraints_info(table: &mut TableInfo) {
         .map(Some)
         .collect();
     table.constraints = tidb_model::GoSharedPointerSlice::from_handles(valid);
+}
+
+/// Why a stored generated column does not build.
+fn generated_column_error(table_name: &str, name: &str, error: crate::generated_column::GeneratedDdlError) -> MysqlError {
+    use crate::generated_column::GeneratedDdlError;
+    match error {
+        GeneratedDdlError::IllegalFunction(error) => error,
+        GeneratedDdlError::Eval(error) => error.to_mysql_error(),
+        // Go `generatedexpr.SimpleResolveName`.
+        GeneratedDdlError::UnknownDependency(missing) => MysqlError::unknown(format!(
+            "can't find column {missing} in {table_name}"
+        )),
+        error => MysqlError::unknown(format!("its generated column {name} cannot be built: {error:?}")),
+    }
+}
+
+/// The DEFAULT a stored column carries, as the runtime column holds it.
+fn column_default_from_meta(
+    table_name: &str,
+    column: &tidb_model::ColumnInfo,
+) -> Result<Option<crate::column_default::ColumnDefault>, MysqlError> {
+    let name = column.name.original();
+    // A nil Go interface is "no DEFAULT was written", which is not the
+    // same fact as a `DEFAULT NULL`, so it must become `None` here rather
+    // than `Some(Null)`: only the first makes an omitted NOT NULL column
+    // the 1364 it is in Go.
+    Ok(if column.default_value.is_nil() {
+        None
+    } else if let Some(fsp) = stored_clock_marker(column) {
+        // Go stores the WORD (`CURRENT_TIMESTAMP`, with the column's fsp
+        // when it has one) and every INSERT evaluates it fresh. The
+        // executor models exactly that as a computed default, so the
+        // loader carries it instead of refusing the table -- refusal
+        // would make every table a Go TiDB created with a clock default
+        // unservable here.
+        Some(
+            crate::column_default::stored_clock_marker_default(
+                name,
+                &column.field_type,
+                fsp.as_deref(),
+            )
+            .map_err(|error| format!("its column {name} has a default: {}", error.message))?,
+        )
+    } else if !column.default_is_expr
+        && matches!(
+            column.get_type(),
+            tidb_datatype::FieldTypeCode::Date
+                | tidb_datatype::FieldTypeCode::Datetime
+                | tidb_datatype::FieldTypeCode::Timestamp
+        )
+        && matches!(
+            column.default_value.view(),
+            Some(GoAnyView::String(bytes))
+                if bytes.as_bytes().eq_ignore_ascii_case(b"CURRENT_DATE")
+        )
+    {
+        // Go stores `DEFAULT (CURRENT_DATE)` as the word with
+        // `DefaultIsExpr` false, like `CURRENT_TIMESTAMP`; every INSERT
+        // evaluates it. Only a time column's word is the clock: Go's
+        // `getColDefaultValue` reads it through `GetTimeValue` for
+        // DATE/DATETIME/TIMESTAMP alone, and a string column's
+        // `DEFAULT 'current_date'` is that text.
+        let marker = tidb_ast::Expr::Func {
+            name: "CURRENT_DATE".into(),
+            args: Vec::new(),
+            origin_position: 0,
+        };
+        Some(
+            crate::column_default::build(&marker, name, &column.field_type, |_| {
+                Err(tidb_terror::MysqlError::unknown(
+                    "a clock marker never folds",
+                ))
+            })
+            .map_err(|error| format!("its column {name} has a default: {}", error.message))?,
+        )
+    } else if column.default_is_expr {
+        // Go stores the expression spelling with `default_is_expr`;
+        // every INSERT re-runs it for omitted columns. Carry it as a
+        // computed default like the clock markers — the literal
+        // fallback refuses the whole table, which made every table with
+        // an expression default unservable here (oracle m3-catalog:
+        // c13(a json DEFAULT (json_array())) vanished right after its
+        // CREATE).
+        let Some(GoAnyView::String(bytes)) = column.default_value.view() else {
+            return Err(MysqlError::unknown(format!(
+                "its column {name} has an expression default with no stored text"
+            )));
+        };
+        let text = String::from_utf8_lossy(bytes.as_bytes()).into_owned();
+        let parsed = tidb_parser::parse(&format!("SELECT {text}")).map_err(|error| {
+            format!("its column {name} has an unparseable default {error:?}")
+        })?;
+        let tidb_ast::Stmt::Query(query) = parsed else {
+            return Err(MysqlError::unknown(format!("its column {name} has a non-expression default")));
+        };
+        let tidb_ast::QueryStmt::Select(select) = query.into_inner() else {
+            return Err(MysqlError::unknown(format!("its column {name} has a non-expression default")));
+        };
+        let Some(tidb_ast::SelectField::Expr { expr, .. }) = select.fields.first() else {
+            return Err(MysqlError::unknown(format!("its column {name} has a non-expression default")));
+        };
+        // Go only parses the text here: a default that does not build (it
+        // names a column, or miscounts arguments) fails when a row needs it.
+        let rewritten = tidb_expr::column_resolver::rewrite_expr(expr);
+        Some(crate::column_default::ColumnDefault::Computed(
+            Box::new(crate::column_default::ComputedDefault {
+                text,
+                kind: crate::column_default::ComputedDefaultKind::Expression,
+                expr: rewritten,
+                added_origin_safety: crate::column_default::AddedOriginSafety::Safe,
+            }),
+        ))
+    } else {
+        // The loader refuses a computed default above, so what survives
+        // is always a settled value.
+        Some(crate::column_default::ColumnDefault::Value(
+            crate::origin_default::literal_default(column, table_name)
+                .unwrap_or_else(|_| crate::origin_default::stored_default(&column.get_default_value())),
+        ))
+    })
+}
+
+/// Go `GetColDefaultValue` of a stored column, for a `DEFAULT(col)` in one of
+/// its table's expressions.
+///
+/// # Errors
+/// 1364 for a column without a default, or the default's own error.
+pub fn default_value_from_meta(
+    table_name: &str,
+    column: &tidb_model::ColumnInfo,
+    zone: &tidb_datatype::SessionTimeZone,
+) -> Result<tidb_datatype::Datum, tidb_exprctx::EvalError> {
+    let default = column_default_from_meta(table_name, column).map_err(|error| {
+        tidb_exprctx::EvalError::Conversion(tidb_terror::TerrorError::registered(
+            tidb_terror::TerrorClass::Table,
+            tidb_terror::TerrorCode::new(1105),
+            error.message,
+        ))
+    })?;
+    crate::column_default::default_of_column(default.as_ref(), column, zone)
 }
 
 #[cfg(test)]

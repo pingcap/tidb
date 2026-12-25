@@ -99,38 +99,18 @@ fn parse_in_local(text: &str) -> Result<DateTime<Local>, String> {
         .unwrap_or_else(|| Local.from_utc_datetime(&naive)))
 }
 
-/// Go's `time.quote`.
-fn go_time_quote(text: &str) -> String {
-    let mut quoted = String::with_capacity(text.len() + 2);
-    quoted.push('"');
-    for (index, character) in text.char_indices() {
-        if !character.is_ascii() || character < ' ' {
-            for byte in &text.as_bytes()[index..index + character.len_utf8()] {
-                quoted.push_str(&format!("\\x{byte:02x}"));
-            }
-        } else {
-            if character == '"' || character == '\\' {
-                quoted.push('\\');
-            }
-            quoted.push(character);
-        }
-    }
-    quoted.push('"');
-    quoted
-}
-
 /// Go `newParseError(...).Error()`.
 fn parse_error(value: &str, layout_elem: &str, value_elem: &str, message: &str) -> String {
     if message.is_empty() {
         format!(
             "parsing time {} as {}: cannot parse {} as {}",
-            go_time_quote(value),
-            go_time_quote(METRIC_TABLE_TIME_FORMAT),
-            go_time_quote(value_elem),
-            go_time_quote(layout_elem)
+            tidb_go_time_layout::go_time_quote(value),
+            tidb_go_time_layout::go_time_quote(METRIC_TABLE_TIME_FORMAT),
+            tidb_go_time_layout::go_time_quote(value_elem),
+            tidb_go_time_layout::go_time_quote(layout_elem)
         )
     } else {
-        format!("parsing time {}{message}", go_time_quote(value))
+        format!("parsing time {}{message}", tidb_go_time_layout::go_time_quote(value))
     }
 }
 
@@ -292,7 +272,7 @@ fn parse_metric_table_time(original: &str) -> Result<NaiveDateTime, String> {
             original,
             "",
             value,
-            &format!(": extra text: {}", go_time_quote(value)),
+            &format!(": extra text: {}", tidb_go_time_layout::go_time_quote(value)),
         ));
     }
     let date = NaiveDate::from_ymd_opt(year, month, day).filter(|_| day >= 1);

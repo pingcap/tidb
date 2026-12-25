@@ -532,7 +532,7 @@ fn test_a_having_column_reference_becomes_a_column_marker() {
         .resolve_gby_exprs(&select.group_by, &fields, &names)
         .expect("GROUP BY resolves");
     let aggregates = builder
-        .resolve_having_and_order_by(&mut having, &mut fields, &names, &gby_exprs)
+        .resolve_having(&plan, &mut having, &mut fields, &gby_exprs)
         .expect("HAVING resolves");
     assert!(aggregates.is_empty());
     // `x` is the select list's field 0, so the marker is `#col#0`.
@@ -570,7 +570,7 @@ fn test_a_having_group_by_column_resolves_through_the_source_plan() {
         .resolve_gby_exprs(&select.group_by, &fields, &names)
         .expect("GROUP BY resolves");
     let aggregates = builder
-        .resolve_having_and_order_by(&mut having, &mut fields, &names, &gby_exprs)
+        .resolve_having(&plan, &mut having, &mut fields, &gby_exprs)
         .expect("HAVING resolves a grouped column");
     assert!(aggregates.is_empty(), "HAVING has no aggregate call");
     assert_eq!(
@@ -1136,13 +1136,7 @@ fn test_an_aggregate_order_by_term_is_appended_as_a_hidden_field() {
     let mut fields =
         PlanBuilder::<TestCatalog, ZonedNoColumns>::expand_fields(&select.fields, &schema, &names);
     assert_eq!(fields.len(), 2, "two select fields before ORDER BY");
-    PlanBuilder::<TestCatalog, ZonedNoColumns>::resolve_order_by(
-        &select.order_by,
-        &mut fields,
-        &names,
-        None,
-    )
-    .expect("ORDER BY resolves");
+    builder.resolve_order_by(&plan, &select.order_by, &mut fields).expect("ORDER BY resolves");
     assert_eq!(
         fields.len(),
         3,
@@ -1732,7 +1726,7 @@ fn single_table_update_assignments_resolve_to_table_columns() {
     ));
     assert!(resolve(&harness, "UPDATE t AS x SET x.b = 1").is_ok());
     let error = resolve(&harness, "UPDATE t AS x SET t.b = 1").err().unwrap();
-    assert_eq!(error.message(), "Unknown column 't.b' in 'field list'");
+    assert_eq!(error.message(), "Unknown column 'b' in 'field list'");
     let error = resolve(&harness, "UPDATE t SET nope = 1").err().unwrap();
     assert_eq!(error.message(), "Unknown column 'nope' in 'field list'");
 
@@ -1813,6 +1807,7 @@ fn insert_generated_columns_are_expressions_over_the_whole_row() {
             &names,
             &types,
             SessionTimeZone::utc_ref(),
+            &|_, _| Ok(tidb_datatype::Datum::Null),
         )
         .unwrap(),
     );

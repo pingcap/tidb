@@ -1100,7 +1100,8 @@ pub enum GetFormatSelector {
 /// Go `ExpressionDeepEqual` (`pkg/parser/ast/expressions.go:1723`): whether
 /// two expressions are the same tree once Go's `exprCleaner` has cleared every
 /// node's source position and made each function name compare by its lower
-/// case spelling (`FnName.O = FnName.L`).
+/// case spelling (`FnName.O = FnName.L`). A subquery's blocks compare with
+/// their `QueryBlockOffset`s, so one written twice differs from itself.
 #[must_use]
 pub fn expression_deep_equal(a: &Expr, b: &Expr) -> bool {
     struct ExprCleaner;
@@ -1118,6 +1119,28 @@ pub fn expression_deep_equal(a: &Expr, b: &Expr) -> bool {
         fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
             true
         }
+    }
+    #[derive(PartialEq)]
+    struct BlockOffsets(Vec<i32>);
+    impl crate::VisitorRef for BlockOffsets {
+        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
+            if let Some(select) = node.downcast_ref::<crate::SelectStmt>() {
+                self.0.push(select.query_block_offset.get());
+            }
+            false
+        }
+
+        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
+            true
+        }
+    }
+    let offsets = |expr: &Expr| {
+        let mut offsets = BlockOffsets(Vec::new());
+        crate::Visitable::accept_ref(expr, &mut offsets);
+        offsets
+    };
+    if offsets(a) != offsets(b) {
+        return false;
     }
     let (mut a, mut b) = (a.clone(), b.clone());
     crate::Visitable::accept(&mut a, &mut ExprCleaner);
@@ -1154,6 +1177,12 @@ impl Expr {
     /// Go's `*driver.ValueExpr` and `*driver.ParamMarkerExpr`: the node is a
     /// value, with nothing beneath it to rewrite.
     pub const fn is_literal_or_marker(&self) -> bool {
+        self.is_value_expr() || matches!(self, Self::ParamMarker { .. })
+    }
+
+    /// Go's `*driver.ValueExpr`: a literal, NULL and a string with a charset
+    /// introducer too. A signed number is a unary expression.
+    pub const fn is_value_expr(&self) -> bool {
         matches!(
             self,
             Self::Int(_)
@@ -1161,7 +1190,6 @@ impl Expr {
                 | Self::Bool(_)
                 | Self::Null
                 | Self::Value(_)
-                | Self::ParamMarker { .. }
                 | Self::String(_)
                 | Self::RawString(_)
                 | Self::Decimal(_)
@@ -1373,9 +1401,6 @@ fn format_cast(cast: &CastExpr, out: &mut String) {
     }
 }
 
-/// Restores a qualified name path (`a`, `t.a`, ...), back-quoting each
-/// part. Shared by [`Expr::Column`] and [`Expr::MatchAgainst`]'s own column
-/// list, which has the exact same shape.
 /// Restores a Go `ColumnName` path under `RestoreWithoutSchemaName` and
 /// `RestoreWithoutTableName`. The parser's paths have one (`col`), two
 /// (`table.col`), or three (`schema.table.col`) components; preserving that
@@ -1384,7 +1409,7 @@ fn format_cast(cast: &CastExpr, out: &mut String) {
 ///
 /// Go writes no schema for a column whose table is a CTE in scope
 /// (`!ctx.IsCTETableName(n.Table.L)`): a CTE belongs to no database.
-fn restore_path_with_context<S: AsRef<str>>(path: &[S], out: &mut String, context: &RestoreContext) {
+pub(crate) fn restore_path_with_context<S: AsRef<str>>(path: &[S], out: &mut String, context: &RestoreContext) {
     let flags = context.flags();
     let without_schema = flags.contains(RestoreFlags::WITHOUT_SCHEMA_NAME)
         || matches!(path, [_, table, _] if context.is_cte_table_name(table.as_ref()));

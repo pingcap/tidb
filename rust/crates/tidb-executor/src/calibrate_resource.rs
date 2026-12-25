@@ -406,10 +406,10 @@ fn fetch_server_cpu_quota(
                 continue;
             }
             let value = line.get(metric_name.len() + 1..).unwrap_or_default();
-            return tidb_goruntime::go_strconv::parse_float64(value).map_err(|error| {
+            return tidb_go_strconv::parse_float64(value).map_err(|error| {
                 let cause = match error {
-                    tidb_goruntime::go_strconv::ParseFloatError::Syntax => "invalid syntax",
-                    tidb_goruntime::go_strconv::ParseFloatError::Range => "value out of range",
+                    tidb_go_strconv::ParseFloatError::Syntax => "invalid syntax",
+                    tidb_go_strconv::ParseFloatError::Range => "value out of range",
                 };
                 format!("strconv.ParseFloat: parsing {value:?}: {cause}")
             });
@@ -448,7 +448,7 @@ fn fetch_store_metrics(
         }
         let url = format!(
             "{}://{}/metrics",
-            crate::memtable_retrievers::internal_http_schema(),
+            tidb_store_driver_txn::cluster_http::internal_http_schema(&tidb_store_driver_txn::cluster_http::global_cluster_security()),
             srv.status_address
         );
         match internal_http_get(&url) {
@@ -464,14 +464,7 @@ fn fetch_store_metrics(
 /// Go `util.InternalHTTPClient().Do(req)`: the client of the global
 /// config's cluster security.
 fn internal_http_get(url: &str) -> Result<MetricsResponse, String> {
-    let security = &tidb_config::config_tree::config::get_global_config().security;
-    let security = tidb_pd_client::ClusterSecurity::new(
-        security.cluster_ssl_ca.clone(),
-        security.cluster_ssl_cert.clone(),
-        security.cluster_ssl_key.clone(),
-        Vec::new(),
-    );
-    let response = tidb_store_driver_txn::cluster_http::internal_http_client(&security)?
+    let response = tidb_store_driver_txn::cluster_http::internal_http_client(&tidb_store_driver_txn::cluster_http::global_cluster_security())?
         .get(url)
         .send()
         .map_err(|error| error.to_string())?;

@@ -236,12 +236,15 @@ impl Manager {
             }
         });
         self.spawn("refresh-nodes", |sm| {
+            let trace_ctx = tidb_traceevent::recorded_context(&tikv_client::trace::TraceContext::new());
             let ticker = tidb_goruntime::chan::tick(crate::nodes::nodes_check_interval());
             let done = sm.ctx.done();
             loop {
                 tidb_goruntime::select! {
                     recv(done) -> _ => return,
-                    recv(ticker) -> _ => sm.node_mgr.refresh_nodes(&sm.ctx, sm.task_mgr.as_ref(), &sm.slot_mgr),
+                    recv(ticker) -> _ => tidb_traceevent::run_recorded(&trace_ctx, || {
+                        sm.node_mgr.refresh_nodes(&sm.ctx, sm.task_mgr.as_ref(), &sm.slot_mgr);
+                    }),
                 }
             }
         });
@@ -285,6 +288,7 @@ impl Manager {
         let ticker = tidb_goruntime::chan::tick(read(&CHECK_TASK_RUNNING_INTERVAL));
         let done = self.ctx.done();
         let task_changed = tidb_dxf_handle::TASK_CHANGED_CH.1.clone();
+        let trace_ctx = tidb_traceevent::recorded_context(&tikv_client::trace::TraceContext::new());
         loop {
             tidb_goruntime::select! {
                 recv(done) -> _ => {
@@ -296,7 +300,7 @@ impl Manager {
             }
 
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/beforeGetSchedulableTasks", &mut ());
-            let Ok(schedulable_tasks) = self.get_schedulable_tasks() else {
+            let Ok(schedulable_tasks) = tidb_traceevent::run_recorded(&trace_ctx, || self.get_schedulable_tasks()) else {
                 continue;
             };
             let _ = self.start_schedulers(schedulable_tasks);
@@ -652,13 +656,14 @@ impl Manager {
         let metric_collector = Arc::new(tidb_dxf_dxfmetric::Collector::new(const_labels));
         let registered = prometheus::default_registry().register(Box::new(SharedCollector(Arc::clone(&metric_collector))));
         let done = self.ctx.done();
+        let trace_ctx = tidb_traceevent::recorded_context(&tikv_client::trace::TraceContext::new());
         loop {
             tidb_goruntime::select! {
                 recv(done) -> _ => {
                     self.logger.info("collect loop exits", &[]);
                     break;
                 }
-                recv(ticker) -> _ => self.collect(&metric_collector),
+                recv(ticker) -> _ => tidb_traceevent::run_recorded(&trace_ctx, || self.collect(&metric_collector)),
             }
         }
         if registered.is_ok() {

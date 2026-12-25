@@ -21,10 +21,9 @@
 
 use tidb_ast::{AutoRandomOption, ColumnFormat, ColumnOption, ColumnStorage, InlineKeyOption};
 use tidb_lexer::kw;
-use tidb_charset::collation_name;
 use tidb_lexer::TokenKind;
 
-use crate::{is_ident_like_name, PResult, Parser};
+use crate::{PResult, Parser};
 
 impl<'sql> Parser<'sql> {
     /// Direct Go port of `HandParser.parseColumnOptions`, after the column
@@ -58,7 +57,7 @@ impl<'sql> Parser<'sql> {
                 ColumnOption::InlineKey(InlineKeyOption::unique(false))
             } else if self.is_kw(kw::DEFAULT) {
                 self.advance();
-                ColumnOption::Default(self.parse_column_default_expression()?)
+                ColumnOption::Default(self.parse_default_value_expr()?)
             } else if self.is_kw(kw::AS) || self.is_kw(kw::GENERATED) {
                 self.parse_generated_or_mariadb_row_option()?
             } else if self.is_kw(kw::ON) {
@@ -75,7 +74,7 @@ impl<'sql> Parser<'sql> {
                 ColumnOption::Comment(self.decode_string(&token.text))
             } else if self.is_kw(kw::SECONDARY_ENGINE_ATTRIBUTE) {
                 self.advance();
-                self.accept_optional_equals();
+                self.accept_eq();
                 let token = self.peek().clone();
                 if token.kind != TokenKind::Str {
                     return Err(
@@ -95,22 +94,14 @@ impl<'sql> Parser<'sql> {
                 let duplicate_first_option =
                     matches!(options.first(), Some(ColumnOption::Collate(_)));
                 self.advance();
-                // Go's ColumnOption `CollationName` accepts StringName, so a
-                // quoted collation (for example `COLLATE 'binary'`) follows
-                // the same restore path as its bare identifier spelling.
-                let name = if self.peek().kind == TokenKind::Str {
-                    self.bumped_string()
-                } else {
-                    self.parse_charset_name()?
-                };
-                let collation = collation_name(&name).ok_or_else(|| {
-                    self.err_coded(
-                        &tidb_charset::charset_errors::ERR_UNKNOWN_COLLATION,
-                        &format!("Unknown collation: '{name}'"),
-                    )
-                })?;
+                let collation = self.parse_collation_name()?;
                 if duplicate_first_option {
-                    return Err(self.err_here("Multiple COLLATE clauses"));
+                    // Go formats the class error with the scanner's own text.
+                    let near = self.err_here("").compatibility_message(self.source);
+                    return Err(self.err_coded(
+                        &crate::parser_errors::ERR_PARSE,
+                        &format!("Multiple COLLATE clauses {near}"),
+                    ));
                 }
                 ColumnOption::Collate(collation.to_owned())
             } else if self.is_kw(kw::CHECK) {
@@ -121,21 +112,11 @@ impl<'sql> Parser<'sql> {
                     options.push(ColumnOption::NotNull);
                 }
                 continue;
-            } else if self.is_kw(kw::CONSTRAINT)
-                && (self.is_kw_at(1, kw::CHECK)
-                    || (is_ident_like_name(self.peek_n(1)) && self.is_kw_at(2, kw::CHECK)))
-            {
-                // A non-CHECK `CONSTRAINT` belongs to the enclosing table
-                // grammar. Do not consume it merely because a column option
-                // loop happens to be active.
+            } else if self.is_kw(kw::CONSTRAINT) {
                 self.advance();
-                let name = if self.is_kw(kw::CHECK) {
-                    None
-                } else {
-                    Some(self.bump().text.into_owned())
-                };
+                let name = self.parse_identifier_opt()?;
                 self.expect_kw(kw::CHECK)?;
-                let (check, injected_not_null) = self.parse_check_constraint(name, true)?;
+                let (check, injected_not_null) = self.parse_check_constraint(name.filter(|name| !name.is_empty()), true)?;
                 options.push(ColumnOption::Check(check));
                 if injected_not_null {
                     options.push(ColumnOption::NotNull);
@@ -148,20 +129,40 @@ impl<'sql> Parser<'sql> {
                 ColumnOption::ColumnFormat(self.parse_column_format()?)
             } else if self.is_kw(kw::STORAGE) {
                 self.advance();
-                // Go records a warning after this parse. Rust deliberately
-                // has no parser warning channel, so retain the exact AST
-                // payload without inventing a separate runtime side effect.
-                ColumnOption::Storage(self.parse_column_storage()?)
+                let media = self.parse_column_storage()?;
+                self.warn_near_next(
+                    "The STORAGE clause is parsed but ignored by all storage engines.",
+                );
+                ColumnOption::Storage(media)
             } else if self.is_kw(kw::AUTO_RANDOM) {
                 self.advance();
                 ColumnOption::AutoRandom(self.parse_auto_random_option()?)
+            } else if self.is_kw(kw::SRID) {
+                self.advance();
+                ColumnOption::Srid(self.parse_srid()?)
             } else {
                 break;
             };
             options.push(option);
         }
-        self.validate_generated_column_options(&options)?;
         Ok(options)
+    }
+
+    /// The number of an `SRID` option.
+    fn parse_srid(&mut self) -> PResult<u32> {
+        let token = self.peek();
+        let srid = match token.kind {
+            TokenKind::IntLit => token.text.parse().ok(),
+            TokenKind::HexLit => u32_of_bytes(&tidb_lexer::decode_hex_literal(token.text.as_bytes())),
+            _ => return Err(self.err_here("expected a number after SRID")),
+        };
+        self.advance();
+        srid.ok_or_else(|| {
+            self.err_coded(
+                &crate::parser_errors::ERR_DATA_OUT_OF_RANGE,
+                "SRID value is out of range in 'SRID'",
+            )
+        })
     }
 
     fn parse_column_format(&mut self) -> PResult<ColumnFormat> {
@@ -203,24 +204,18 @@ impl<'sql> Parser<'sql> {
             return Ok(option);
         }
         self.advance();
-        option.shard_bits = Some(self.parse_auto_random_bits("shard bits")?);
+        // Go's int cast turns the largest number into "not given".
+        option.shard_bits = Some(self.parse_length_num()?).filter(|&bits| bits != u64::MAX);
         if self.is_op(",") {
             self.advance();
-            option.range_bits = Some(self.parse_auto_random_bits("range bits")?);
+            option.range_bits = Some(self.parse_length_num()?).filter(|&bits| bits != u64::MAX);
         }
         self.expect_op(")")?;
         Ok(option)
     }
+}
 
-    fn parse_auto_random_bits(&mut self, name: &str) -> PResult<u64> {
-        let token = self.peek().clone();
-        if token.kind != TokenKind::IntLit {
-            return Err(self.err_here(&format!("expected AUTO_RANDOM {name} integer")));
-        }
-        self.advance();
-        token
-            .text
-            .parse()
-            .map_err(|_| self.err_here("AUTO_RANDOM integer is out of range"))
-    }
+/// The number `bytes` spell, high byte first (Go `getUint64FromBinaryLiteral`).
+fn u32_of_bytes(bytes: &[u8]) -> Option<u32> {
+    bytes.iter().try_fold(0u32, |value, byte| Some(value.checked_mul(256)? + u32::from(*byte)))
 }

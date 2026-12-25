@@ -216,9 +216,6 @@ where
     })
 }
 
-/// The context key client-go's `interceptor.WithRPCInterceptor` binds under.
-struct RpcInterceptorCtxKey;
-
 /// client-go `interceptor.WithRPCInterceptor`: a derived context whose RPCs
 /// run inside `interceptor`, chained after the interceptor the context
 /// already carries (`ChainRPCInterceptors(existing, interceptor)`).
@@ -229,7 +226,9 @@ pub fn with_rpc_interceptor(
 ) -> crate::trace::TraceContext {
     let mut chain = get_rpc_interceptor_from_ctx(ctx).unwrap_or_default();
     chain.link(interceptor);
-    ctx.with_value::<RpcInterceptorCtxKey, RpcInterceptorChain>(chain)
+    let mut derived = ctx.clone();
+    derived.rpc_interceptor = Some(Arc::new(chain));
+    derived
 }
 
 /// client-go `interceptor.GetRPCInterceptorFromCtx`: the interceptor bound by
@@ -238,7 +237,7 @@ pub fn with_rpc_interceptor(
 pub fn get_rpc_interceptor_from_ctx(
     ctx: &crate::trace::TraceContext,
 ) -> Option<RpcInterceptorChain> {
-    ctx.value::<RpcInterceptorCtxKey, RpcInterceptorChain>().cloned()
+    ctx.rpc_interceptor.as_deref().cloned()
 }
 
 /// A named, ordered collection of RPC interceptors.

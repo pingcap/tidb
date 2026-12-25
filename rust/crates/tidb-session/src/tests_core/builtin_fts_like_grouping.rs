@@ -27,10 +27,10 @@ const MODIFIER: (u16, &str) = (
     "This version of TiDB doesn't yet support 'MATCH...AGAINST with this modifier on the native \
      FTS path (modifier is not carried through pushdown to TiFlash)'",
 );
-const STARTER_ONLY: (u16, &str) = (
-    1235,
-    "This version of TiDB doesn't yet support 'FTS_MATCH_WORD() is only supported in starter \
-     deployment mode'",
+const SELECT_WITHOUT_WHERE: (u16, &str) = (
+    1221,
+    "'FTS_MATCH_WORD()' in SELECT requires a matching 'FTS_MATCH_WORD()' in WHERE. A valid example: \
+     SELECT FTS_MATCH_WORD(...) FROM <TABLE> WHERE FTS_MATCH_WORD(...)",
 );
 
 fn ft_session() -> Session {
@@ -99,7 +99,7 @@ fn match_against_builds_and_fails_only_at_evaluation() {
         ("select match(a) against(NULL) from ft", rows(&[&["NULL"]])),
         ("select match(a, c) against(NULL) from ft", rows(&[&["NULL"]])),
         ("select 1 from ft where match(a) against(NULL)", rows(&[])),
-        ("select match(a) against(NULL) is null from ft", rows(&[&["1"]])),
+        ("select (match(a) against(NULL)) is null from ft", rows(&[&["1"]])),
         ("select match_against(NULL, a) from ft", rows(&[&["NULL"]])),
     ] {
         assert_eq!(row_text(session.run(sql)), expected, "{sql}");
@@ -108,7 +108,7 @@ fn match_against_builds_and_fails_only_at_evaluation() {
         ("select match(a) against('x') from ft", MATCH_OUTSIDE_INDEX),
         ("select match(a) against('x' in natural language mode) from ft", MATCH_OUTSIDE_INDEX),
         ("select 1 from ft where match(a) against('x')", MATCH_OUTSIDE_INDEX),
-        ("select match(a) against('x') is null from ft", MATCH_OUTSIDE_INDEX),
+        ("select (match(a) against('x')) is null from ft", MATCH_OUTSIDE_INDEX),
         ("select match_against('x', a) from ft", MATCH_OUTSIDE_INDEX),
         ("select match(b) against('x') from ft", NON_STRING_COLUMN),
         ("select match(b) against(NULL) from ft", NON_STRING_COLUMN),
@@ -122,8 +122,8 @@ fn match_against_builds_and_fails_only_at_evaluation() {
             "select match_against('x') from ft",
             (1582, "Incorrect parameter count in the call to native function 'match_against'"),
         ),
-        ("select fts_match_word('x', a) from ft", STARTER_ONLY),
-        ("select fts_match_word(a, a) from ft", STARTER_ONLY),
+        ("select fts_match_word('x', a) from ft", SELECT_WITHOUT_WHERE),
+        ("select fts_match_word(a, a) from ft", NON_CONSTANT_STRING),
         (
             "select fts_match_word('x') from ft",
             (1582, "Incorrect parameter count in the call to native function 'fts_match_word'"),

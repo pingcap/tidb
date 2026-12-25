@@ -210,15 +210,7 @@ fn build_alter_table_spec<S: MetaSnapshot>(
             )
         }
         tidb_ast::AlterTableAction::SetTableOptions { options } => {
-            // Go `alterTable`'s AlterTableOption: check before other options
-            // in this statement can submit a job.
-            if let Some(engine_attribute) =
-                tidb_ddl_build::storage_class::get_engine_attribute_from_storage_class_table_options(options)
-                    .map_err(DdlAdmissionError::from_mysql_error)?
-            {
-                tidb_ddl_build::storage_class::check_storage_class_admission(&engine_attribute, None)
-                    .map_err(DdlAdmissionError::from_mysql_error)?;
-            }
+            check_alter_table_options(options).map_err(DdlAdmissionError::from_mysql_error)?;
             // Go folds every ENGINE_ATTRIBUTE / STORAGE_CLASS written in one
             // specification into a single job, validating each (8270 / 8271).
             if options.len() > 1
@@ -316,10 +308,13 @@ fn build_alter_table_spec<S: MetaSnapshot>(
                     tiflash_stores,
                 );
             }
-            // Go `TableOptionEngine` / `TableOptionRowFormat`: accepted, no job.
+            // Go `TableOptionEngine` / `TableOptionRowFormat` /
+            // `TableOptionCompression` (NONE, checked above): accepted, no job.
             if matches!(
                 option,
-                tidb_ast::TableOption::Engine(_) | tidb_ast::TableOption::RowFormat(_)
+                tidb_ast::TableOption::Engine(_)
+                    | tidb_ast::TableOption::RowFormat(_)
+                    | tidb_ast::TableOption::Compression(_)
             ) {
                 let (schema, table) = split_name(&alter.name, default_schema, "table")?;
                 return alter_table_no_job(catalog, &schema, &table, None);
@@ -454,13 +449,17 @@ fn build_alter_table_spec<S: MetaSnapshot>(
             column,
             position,
         } => {
-            let [old] = old_name.as_slice() else {
-                return Err(DdlAdmissionError::plain(
-                    "CHANGE COLUMN takes an unqualified source column name here",
-                )
-                .into());
-            };
             let (schema, table) = split_name(&alter.name, default_schema, "table")?;
+            let Some((old, old_qualifier)) = old_name.split_last() else {
+                return Err(DdlAdmissionError::plain("CHANGE COLUMN names no column").into());
+            };
+            tidb_ddl_build::column_changes::check_change_column_qualifiers(
+                &column.qualifier,
+                old_qualifier,
+                &schema,
+                &table,
+            )
+            .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error)))?;
             return modify_column::modify_column_with_info(
                 snapshot,
                 catalog,
@@ -498,14 +497,22 @@ fn build_alter_table_spec<S: MetaSnapshot>(
                 &(schema),
                 &(table),
                 &(*if_exists),
-                &(name.clone()),
+                &name.last().map(ToString::to_string).unwrap_or_default(),
                 &(context.allow_remove_auto_inc()),
                 context.as_ref(),
             )
         }
         tidb_ast::AlterTableAction::ConvertCharacterSet { charset, collation } => {
             let (schema, table) = split_name(&alter.name, default_schema, "table")?;
-            if let Some(name) = charset {
+            // Go keeps the empty name of `CONVERT TO CHARACTER SET DEFAULT`,
+            // which no charset has.
+            let Some(name) = charset else {
+                return Err(DdlAdmissionError::from_mysql_error(tidb_terror::MysqlError::unknown(
+                    "Unknown charset ",
+                ))
+                .into());
+            };
+            {
                 // go's CONVERT TO accepts any identifier at the grammar and
                 // answers `ErrUnknownCharacterSet` (1115) when the name is
                 // not a charset — a collation name, say.
@@ -522,7 +529,7 @@ fn build_alter_table_spec<S: MetaSnapshot>(
                 catalog,
                 &(schema),
                 &(table),
-                &(charset.clone().unwrap_or_default()),
+                name,
                 &(collation.clone().unwrap_or_default()),
                 &(true),
                 context.as_ref(),
@@ -898,10 +905,17 @@ fn build_alter_table_spec<S: MetaSnapshot>(
             let (schema, table) = split_name(&alter.name, default_schema, "table")?;
             alter_table_no_job(catalog, &schema, &table, None)
         }
+        // Go `AddExtendedStatistics` / `DropExtendedStatistics`.
+        tidb_ast::AlterTableAction::AddStatistics { .. }
+        | tidb_ast::AlterTableAction::DropStatistics { .. } => Err(DdlAdmissionError::from_mysql_error(
+            tidb_terror::MysqlError::unknown("Extended statistics feature has been removed"),
+        )
+        .into()),
         // Go `AlterTable`'s default arm: the specifications it has no job for
         // (`AlterTableStatsOptions` has no case there either).
         tidb_ast::AlterTableAction::SetStatsOptions(_)
         | tidb_ast::AlterTableAction::Force
+        | tidb_ast::AlterTableAction::SecondaryLoad(_)
         | tidb_ast::AlterTableAction::TablespaceImport(_)
         | tidb_ast::AlterTableAction::Partition(
             tidb_ast::AlterPartitionAction::ImportTablespace { .. }
@@ -964,6 +978,7 @@ fn create_index_from_constraint<S: MetaSnapshot>(
         IndexConstraintKind::Fulltext => tidb_ast::IndexKind::Fulltext,
         IndexConstraintKind::Vector => tidb_ast::IndexKind::Vector,
         IndexConstraintKind::Columnar => tidb_ast::IndexKind::Columnar,
+        IndexConstraintKind::Spatial => tidb_ast::IndexKind::Spatial,
     };
     // go's `ADD PRIMARY KEY` has a FIXED reserved name (`PRIMARY`); any
     // other anonymous index stays unnamed here, and the plan names it with
@@ -1160,6 +1175,18 @@ pub(crate) fn alter_table_job<S: MetaSnapshot>(
             }
             continue;
         }
+        // Go `AlterTableWriteable`: without the experimental table lock the
+        // whole statement ends here, the jobs collected so far never run.
+        if let tidb_ast::AlterTableAction::ReadOnly(read_only) = action {
+            if !tidb_config::config_tree::config::table_lock_enabled() {
+                return alter_table_no_job(&catalog, &schema, &table, None);
+            }
+            let job = if *read_only { ActionType::ACTION_LOCK_TABLE } else { ActionType::ACTION_UNLOCK_TABLE };
+            return Err(go_unsupported_multi_schema_change(&job.to_string()).into());
+        }
+        if let tidb_ast::AlterTableAction::SetTableOptions { options } = action {
+            check_alter_table_options(options).map_err(DdlAdmissionError::from_mysql_error)?;
+        }
         let single = AlterTableStmt {
             name: alter.name.clone(),
             actions: vec![action.clone()],
@@ -1236,7 +1263,7 @@ pub(crate) fn add_materialized_view_log_columns<S: MetaSnapshot>(
     reorg_store: crate::reorg_util::ReorgStore<'_>,
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-    let position = after.map_or(tidb_ast::ColumnPosition::First, |after| tidb_ast::ColumnPosition::After(after.to_owned()));
+    let position = after.map_or(tidb_ast::ColumnPosition::First, |after| tidb_ast::ColumnPosition::After([after].into()));
     let (schema, mlog) = (schema.to_owned(), mlog.to_owned());
     let add = |snapshot: &mut S, base: &tidb_model::ColumnInfo| {
         let field_type = tidb_ddl_build::materialized_view::field_type_for_materialized_view_log_column(base);

@@ -247,9 +247,9 @@ fn register_mv_service_sysvar_hooks(globals: &tidb_domain::global_sysvars::Globa
     let weak = Arc::downgrade(service);
     let hook = |apply: fn(&MVService, &str) -> Result<(), String>| {
         let weak = weak.clone();
-        Arc::new(move |value: &str| -> Result<(), String> {
+        Arc::new(move |value: &str| -> Result<(), tidb_terror::MysqlError> {
             match weak.upgrade() {
-                Some(service) => apply(&service, value),
+                Some(service) => Ok(apply(&service, value)?),
                 None => Ok(()),
             }
         })

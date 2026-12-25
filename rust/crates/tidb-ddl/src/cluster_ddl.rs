@@ -76,10 +76,7 @@ use tidb_ddl_build::table_info_build::DdlAdmissionError;
 
 /// The catalog charset every object this node creates carries.
 ///
-/// Go derives these from the session's `character_set_server`/
-/// `collation_server`; this node negotiates no such variables, so it writes the
-/// TiDB defaults literally. A `SHOW CREATE TABLE` on the real Go server prints
-/// exactly this pair for a table created with no explicit charset.
+/// Go `charset.GetDefaultCharsetAndCollate`.
 const CATALOG_CHARSET: &str = "utf8mb4";
 /// The catalog collation paired with [`CATALOG_CHARSET`].
 const CATALOG_COLLATION: &str = "utf8mb4_bin";
@@ -225,7 +222,7 @@ fn rewrite_partition_query_string(
         .iter_deref()
         .partition(|column| !column.read().hidden);
     columns.extend(hidden);
-    let spec = tidb_table::table_from_meta::partition_spec_for(&columns, &partition.read())
+    let spec = tidb_table::table_from_meta::partition_spec_for(info.name.original(), &columns, &partition.read())
         .map_err(DdlAdmissionError::from_mysql_error)?;
     let definitions = tidb_ddl_build::table_partition::append_partition_defs(
         &partition.read().definitions.snapshot(),
@@ -277,18 +274,30 @@ pub struct RenameTablePair {
     pub to_table: String,
 }
 
-/// Go `executor.CreateSchema`: the last explicit charset/collation wins, and
-/// either explicit half replaces the corresponding server default before the
-/// pair is resolved and validated.
+/// Go `executor.CreateSchema`: the pair the options name, the last one of a
+/// kind winning, over `@@character_set_server` and `@@collation_server`. When
+/// the collation is not of the charset, the one the statement did not name
+/// gives way.
 pub fn database_charset_collation(
     options: &[DatabaseOption],
+    context: &dyn DdlSessionContext,
 ) -> Result<(String, String), DdlAdmissionError> {
-    let mut charset = None;
-    let mut collate = None;
+    let vars = context.ddl_reorg_vars();
+    let default_utf8mb4 = context.default_collation_for_utf8mb4();
+    let mut charset = vars.server_charset.as_str();
+    let mut collate = vars.server_collation.as_str();
+    let mut explicit_charset = false;
+    let mut explicit_collation = false;
     for option in options {
         match option {
-            DatabaseOption::CharacterSet(value) => charset = Some(value.as_str()),
-            DatabaseOption::Collate(value) => collate = Some(value.as_str()),
+            DatabaseOption::CharacterSet(value) => {
+                charset = value;
+                explicit_charset = true;
+            }
+            DatabaseOption::Collate(value) => {
+                collate = value;
+                explicit_collation = true;
+            }
             // Resolved when the statement is planned.
             DatabaseOption::PlacementPolicy(_) => {}
             // Go's loop has no case for them.
@@ -297,19 +306,33 @@ pub fn database_charset_collation(
             | DatabaseOption::ReadOnly(_) => {}
         }
     }
-
-    if charset.is_some() || collate.is_some() {
-        resolve_charset_collation(
-            &[
-                (charset.unwrap_or(""), collate.unwrap_or("")),
-                (CATALOG_CHARSET, CATALOG_COLLATION),
-            ],
-            "",
-        )
-        .map_err(DdlAdmissionError::from_mysql_error)
-    } else {
-        Ok((CATALOG_CHARSET.to_owned(), CATALOG_COLLATION.to_owned()))
+    // The parser keeps the charset as written; Go's gives its registered name.
+    let canonical = tidb_charset::charset::charset_names(charset).map(|(name, _)| name);
+    if let Ok(name) = &canonical {
+        charset = name;
     }
+    if !collate.is_empty() {
+        let owner = tidb_ddl_build::column_types::get_collation_by_name(collate)
+            .map_err(DdlAdmissionError::from_mysql_error)?
+            .charset_name;
+        if owner != charset {
+            if explicit_collation && !explicit_charset {
+                charset = "";
+            }
+            if !explicit_collation && explicit_charset {
+                collate = "";
+            }
+        }
+    }
+    if !explicit_collation && explicit_charset {
+        let default =
+            tidb_ddl_build::column_types::get_default_collation_for_utf8mb4(charset, default_utf8mb4);
+        if !default.is_empty() {
+            collate = default;
+        }
+    }
+    resolve_charset_collation(&[(charset, collate)], default_utf8mb4)
+        .map_err(DdlAdmissionError::from_mysql_error)
 }
 
 /// Admits the `ALTER TABLE` spelling of an index change.
@@ -837,9 +860,7 @@ fn prepare_rename_column(
             constraint.name.original(),
             from,
         );
-        return Err(DdlPlanError::Admission(DdlAdmissionError::from_terror(
-            &error.proto.gen_with_stack(error.message),
-        )));
+        return Err(DdlPlanError::from_mysql_error(error));
     }
     if wanted == to.go_to_lower() {
         return Ok(None);
@@ -998,7 +1019,7 @@ fn check_modify_generated_column(
                 tidb_ast::ColumnPosition::Default => offset,
                 tidb_ast::ColumnPosition::First => 0,
                 tidb_ast::ColumnPosition::After(anchor) => {
-                    let anchor = anchor.go_to_lower();
+                    let anchor = anchor.last().map(|name| name.go_to_lower()).unwrap_or_default();
                     let Some(relative) = columns
                         .iter()
                         .find(|candidate| candidate.name.lowercase() == anchor)
@@ -1167,7 +1188,7 @@ fn apply_rename_index(
         return Err(DdlPlanError::from(
             tidb_infoschema::infoschema_errors::ERR_KEY_NOT_EXISTS.gen_with_stack_by_args(&[
                 (from.to_owned()).into(),
-                (table.to_owned()).into(),
+                info.name.original().into(),
             ]),
         ));
     }
@@ -1275,7 +1296,7 @@ fn apply_index_visibility(
         return Err(DdlPlanError::from(
             tidb_infoschema::infoschema_errors::ERR_KEY_NOT_EXISTS.gen_with_stack_by_args(&[
                 (index.to_owned()).into(),
-                (table.to_owned()).into(),
+                info.name.original().into(),
             ]),
         ));
     };
@@ -1506,7 +1527,12 @@ fn apply_table_charset_and_collate(
             let column = column.read();
             let name = column.name.original().to_owned();
             if column.field_type.code() == tidb_datatype::FieldTypeCode::Varchar {
-                check_varchar_field_length(column.field_type.flen(), &name, &to_charset)?;
+                tidb_ddl_build::column_field_type::is_varchar_too_big_field_length(
+                    column.field_type.flen(),
+                    &name,
+                    &to_charset,
+                )
+                .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_terror(&error)))?;
             }
             let column_charset = column.field_type.charset_name().to_owned();
             if column_charset == "binary" || column_charset.is_empty() {
@@ -1633,6 +1659,8 @@ pub(super) fn build_add_column(
         .filter(|column| !column.hidden)
         .collect::<Vec<_>>();
     let added = tidb_ddl_build::table_info_build::build_added_column(
+        schema,
+        info.name.original(),
         column,
         built_type,
         &info.charset,
@@ -1676,7 +1704,7 @@ fn locate_offset_to_move(
         tidb_ast::ColumnPosition::Default => Ok(current_offset),
         tidb_ast::ColumnPosition::First => Ok(0),
         tidb_ast::ColumnPosition::After(name) => {
-            let wanted = name.go_to_lower();
+            let wanted = name.last().map(|name| name.go_to_lower()).unwrap_or_default();
             let mut anchor = None;
             for column in info.columns.iter_deref() {
                 let column = column.read();
@@ -1688,11 +1716,13 @@ fn locate_offset_to_move(
                 }
             }
             let anchor = anchor.ok_or_else(|| {
+                // Go `ast.ColumnName.String`: the lower-cased path.
+                let name = name.iter().map(|name| name.go_to_lower()).collect::<Vec<_>>().join(".");
                 // Go `infoschema.ErrColumnNotExists` (1054).
                 DdlPlanError::from(
                     tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS
                         .gen_with_stack_by_args(&[
-                            (name.clone()).into(),
+                            name.into(),
                             (info.name.original().to_owned()).into(),
                         ]),
                 )
@@ -1707,10 +1737,6 @@ fn locate_offset_to_move(
     }
 }
 
-/// A column / foreign-key / exchange-partition check's refusal, which crosses
-/// the reorg boundary as the wire triple (`LockSqlError`) and so has lost the
-/// Go identity it was raised with. The checks raise a closed set of Go errors;
-/// this names them, and any other number stays a plain refusal.
 /// A reorganization's failure as the job's error: its own Go identity when
 /// it carried one, else [`checked_refusal`]'s code table.
 pub(crate) fn reorg_failure(
@@ -1728,7 +1754,9 @@ pub(crate) fn reorg_failure(
     }
 }
 
-pub(crate) fn checked_refusal(code: u16, message: impl Into<String>) -> DdlPlanError {
+/// The Go error one of the reorganization's own checks raises under `code`; any
+/// other number stays a plain refusal.
+fn checked_refusal(code: u16, message: impl Into<String>) -> DdlPlanError {
     use tidb_table::table_errors as table;
     use tidb_kv::kv_errors as kv;
     use tidb_datatype::types_errors as types;
@@ -1930,7 +1958,7 @@ fn is_droppable_column(
             constraint.name.original(),
             column,
         );
-        return Err(coded_refusal(error.proto, error.message));
+        return Err(DdlPlanError::from_mysql_error(error));
     }
     check_column_referenced_by_partial_condition(info, column)
 }
@@ -2232,7 +2260,8 @@ pub(crate) fn create_index_job<S: MetaSnapshot>(
             key_block_size: options.key_block_size.unwrap_or(0),
             tp: tp.0,
             comment: options.comment.clone().unwrap_or_default(),
-            parser_name: CiString::new(options.parser_name.clone().unwrap_or_default()),
+            full_text_parser: options.full_text_parser.clone().map(Box::new),
+            parser_name: CiString::default(),
             visibility: match options.visibility {
                 None => 0,
                 Some(tidb_ast::IndexVisibility::Visible) => 1,
@@ -2500,7 +2529,7 @@ pub(crate) fn session_job(context: &dyn DdlSessionContext, action: ActionType) -
     job.cdc_write_source = context.ddl_cdc_write_source();
     job.trace_info = Some(GoShared::new(TraceInfo {
         session_alias: context.ddl_session_alias().into(),
-        trace_id: context.ddl_trace_id().to_vec().into(),
+        trace_id: context.ddl_trace_id().into(),
         connection_id: context.ddl_connection_id(),
     }));
     job
@@ -2624,77 +2653,6 @@ pub use recover_table::{
     SnapshotMetaAt,
 };
 
-/// Actions currently integrated into the persisted owner worker. Seed planners
-/// outside this set are not made live by the common lifecycle.
-pub fn supports_persisted_ddl_job(action: ActionType) -> bool {
-    matches!(
-        action,
-        ActionType::ACTION_ADD_CHECK_CONSTRAINT
-            | ActionType::ACTION_DROP_CHECK_CONSTRAINT
-            | ActionType::ACTION_ALTER_CHECK_CONSTRAINT
-            | ActionType::ACTION_CREATE_SCHEMA
-            | ActionType::ACTION_CREATE_TABLE
-            | ActionType::ACTION_CREATE_MATERIALIZED_VIEW_LOG
-            | ActionType::ACTION_ALTER_MATERIALIZED_VIEW_LOG_PURGE
-            | ActionType::ACTION_CREATE_MATERIALIZED_VIEW
-            | ActionType::ACTION_ALTER_MATERIALIZED_VIEW_REFRESH
-            | ActionType::ACTION_ALTER_MATERIALIZED_VIEW_ATTRIBUTES
-            | ActionType::ACTION_CREATE_TABLES
-            | ActionType::ACTION_RECOVER_TABLE
-            | ActionType::ACTION_FLASHBACK_CLUSTER
-            | ActionType::ACTION_RECOVER_SCHEMA
-            | ActionType::ACTION_RENAME_TABLE
-            | ActionType::ACTION_RENAME_TABLES
-            | ActionType::ACTION_DROP_SCHEMA
-            | ActionType::ACTION_DROP_TABLE
-            | ActionType::ACTION_DROP_VIEW
-            | ActionType::ACTION_DROP_SEQUENCE
-            | ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG
-            | ActionType::ACTION_DROP_MATERIALIZED_VIEW
-            | ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW
-            | ActionType::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW
-            | ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER
-            | ActionType::ACTION_ADD_INDEX
-            | ActionType::ACTION_ADD_PRIMARY_KEY
-            | ActionType::ACTION_ADD_COLUMNAR_INDEX
-            | ActionType::ACTION_DROP_INDEX
-            | ActionType::ACTION_DROP_PRIMARY_KEY
-            | ActionType::ACTION_TRUNCATE_TABLE
-            | ActionType::ACTION_ADD_COLUMN
-            | ActionType::ACTION_DROP_COLUMN
-            | ActionType::ACTION_MODIFY_COLUMN
-            | ActionType::ACTION_MULTI_SCHEMA_CHANGE
-            | ActionType::ACTION_ADD_FOREIGN_KEY
-            | ActionType::ACTION_CREATE_VIEW
-            | ActionType::ACTION_CREATE_SEQUENCE
-            | ActionType::ACTION_ALTER_SEQUENCE
-            | ActionType::ACTION_MODIFY_SCHEMA_CHARSET_AND_COLLATE
-            | ActionType::ACTION_MODIFY_SCHEMA_DEFAULT_PLACEMENT
-            | ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY
-            | ActionType::ACTION_CREATE_PLACEMENT_POLICY
-            | ActionType::ACTION_ALTER_PLACEMENT_POLICY
-            | ActionType::ACTION_DROP_PLACEMENT_POLICY
-            | ActionType::ACTION_CREATE_RESOURCE_GROUP
-            | ActionType::ACTION_ALTER_RESOURCE_GROUP
-            | ActionType::ACTION_DROP_RESOURCE_GROUP
-            | ActionType::ACTION_CREATE_MASKING_POLICY
-            | ActionType::ACTION_ALTER_MASKING_POLICY
-            | ActionType::ACTION_DROP_MASKING_POLICY
-            | ActionType::ACTION_LOCK_TABLE
-            | ActionType::ACTION_UNLOCK_TABLE
-            | ActionType::ACTION_ALTER_TABLE_MODE
-            | ActionType::ACTION_REFRESH_META
-            | ActionType::ACTION_REPAIR_TABLE
-            | ActionType::ACTION_ADD_TABLE_PARTITION
-            | ActionType::ACTION_DROP_TABLE_PARTITION
-            | ActionType::ACTION_TRUNCATE_TABLE_PARTITION
-            | ActionType::ACTION_EXCHANGE_TABLE_PARTITION
-            | ActionType::ACTION_REORGANIZE_PARTITION
-            | ActionType::ACTION_ALTER_TABLE_PARTITIONING
-            | ActionType::ACTION_REMOVE_PARTITIONING
-    ) || alter_table::ALTER_TABLE_ACTIONS.contains(&action)
-}
-
 /// Go `worker.transitOneJobStep`: recover the selected schema barrier,
 /// execute one action, then move a completed job to history after synchronization.
 /// A restarted owner supplies a fresh schema state and recovers the barrier.
@@ -2713,7 +2671,6 @@ pub fn plan_persisted_ddl_job_step<S: MetaSnapshot>(
         start_ts,
         schema_state,
         load_error_count_limit,
-        supports_persisted_ddl_job,
         |snapshot, catalog, active| {
             plan_persisted_action(
                 snapshot,
@@ -2805,6 +2762,14 @@ fn dispatch_persisted_action(
     // each sub-job its own.
     let reorg_outcome = reorg_outcomes.last();
     let action = active.job.type_;
+    if tidb_traceevent::is_enabled(tidb_tracing::TraceCategory::DDL_JOB) {
+        tidb_traceevent::trace_client_event(
+            &tikv_client::trace::current_trace_context(),
+            tidb_tracing::TraceCategory::DDL_JOB,
+            "runDDLJob callback",
+            vec![tidb_log::Field::new("ActionType", tidb_log::Value::Str(action.to_string()))],
+        );
+    }
     match action {
         ActionType::ACTION_ADD_CHECK_CONSTRAINT
         | ActionType::ACTION_DROP_CHECK_CONSTRAINT
@@ -3026,7 +2991,11 @@ fn dispatch_persisted_action(
         action if alter_table::ALTER_TABLE_ACTIONS.contains(&action) => {
             alter_table::plan_persisted_alter_table_job_step(txn, catalog, active, start_ts)
         }
-        _ => unreachable!("supported action checked above"),
+        // Invalid job, cancel it.
+        action => Err(cancel_ddl_job(
+            active,
+            tidb_dbterror::ERR_INVALID_DDL_JOB.generate(format!("invalid ddl job type: {action}")),
+        )),
     }
 }
 
@@ -3111,15 +3080,13 @@ fn recover_schema_before_step<S: MetaSnapshot>(
     Ok((mdl_info, None))
 }
 
-// All persisted actions share the queue, MDL recovery and history owner. The
-// explicit action predicate keeps seed entrypoints out of live dispatch.
+// All persisted actions share the queue, MDL recovery and history owner.
 fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
     snapshot: &mut S,
     ddl_job_id: i64,
     start_ts: u64,
     schema_state: DdlJobSchemaState,
     load_error_count_limit: &dyn Fn() -> i64,
-    supports_action: impl FnOnce(ActionType) -> bool,
     plan_action: impl FnOnce(
         &mut S,
         &SessionExtendedInfoSchema,
@@ -3140,12 +3107,6 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
         job_w.job.as_ref().expect("delivered job").read().clone(),
     );
     let result = (|| {
-    if !supports_action(active.job.type_) {
-        return Err(DdlPlanError::Encode(format!(
-            "unsupported persisted DDL action {}",
-            active.job.type_
-        )));
-    }
     let (mdl_info, schema_sync) = recover_schema_before_step(
         snapshot,
         &active,
@@ -5140,17 +5101,7 @@ fn plan_cancel_persisted_ddl_job(
             active.job.schema_state == SchemaState::NONE
         }
         ActionType::ACTION_DROP_SCHEMA => {
-            let database = job_schema(txn, active.job.schema_id)?
-                .ok_or_else(|| {
-                    cancel_ddl_job(
-                        active,
-                        DdlPlanError::from(
-                            tidb_dbterror::CLASS_SCHEMA
-                                .new_std(tidb_errno::errcode::ErrDBDropExists)
-                                .generate("Can't drop database ''; database doesn't exist"),
-                        ),
-                    )
-                })?;
+            let database = check_schema_exist_and_cancel_not_exist_job(txn, active)?;
             let state = database.read().state;
             state == SchemaState::PUBLIC
         }
@@ -5704,22 +5655,26 @@ impl LabelRuleSteps {
 use tidb_ddl_build::session_pool::ForeignKeyCheck;
 
 
-/// Go `alterTable`'s `ast.AlterTableOption` prelude, before its option loop
-/// runs any option: the specification's ENGINE_ATTRIBUTE / STORAGE_CLASS
-/// options must parse and pass `checkStorageClassAdmission`, so no option of
-/// the statement takes effect when storage class is disabled.
+/// Go `alterTable`'s checks over one specification's table options before any
+/// of them can submit a job: ENGINE_ATTRIBUTE / STORAGE_CLASS, and COMPRESSION,
+/// which is accepted only as NONE.
 ///
 /// # Errors
-/// The engine attribute's format error, or the admission refusal.
-pub fn check_table_option_alter_admission(alter: &tidb_ast::AlterTableStmt) -> Result<(), tidb_terror::MysqlError> {
-    for action in &alter.actions {
-        if let tidb_ast::AlterTableAction::SetTableOptions { options } = action {
-            if let Some(engine_attribute) =
-                tidb_ddl_build::storage_class::get_engine_attribute_from_storage_class_table_options(options)?
-            {
-                tidb_ddl_build::storage_class::check_storage_class_admission(&engine_attribute, None)?;
-            }
-        }
+///
+/// The engine attribute's format error or admission refusal, or
+/// `ErrUnsupportedAlterTableOption`.
+pub fn check_alter_table_options(options: &[tidb_ast::TableOption]) -> Result<(), tidb_terror::MysqlError> {
+    if let Some(engine_attribute) =
+        tidb_ddl_build::storage_class::get_engine_attribute_from_storage_class_table_options(options)?
+    {
+        tidb_ddl_build::storage_class::check_storage_class_admission(&engine_attribute, None)?;
+    }
+    if options.iter().any(|option| {
+        matches!(option, tidb_ast::TableOption::Compression(value) if !value.eq_ignore_ascii_case("none"))
+    }) {
+        return Err(tidb_terror::MysqlError::from_terror(
+            &tidb_dbterror::ERR_UNSUPPORTED_ALTER_TABLE_OPTION.gen_with_stack_by_args(&[]),
+        ));
     }
     Ok(())
 }
@@ -5782,7 +5737,7 @@ pub fn split_table_option_alter(
                     ));
                 }
             }
-            TableOption::Engine(_) | TableOption::RowFormat(_) => {}
+            TableOption::Engine(_) | TableOption::RowFormat(_) | TableOption::Compression(_) => {}
             TableOption::EngineAttribute(_) | TableOption::StorageClass(_) => {
                 storage_class.push(option.clone());
             }
@@ -5859,7 +5814,7 @@ fn stored_partition_spec(
         ))
     })?;
     let columns = stored.columns.iter_deref().collect::<Vec<_>>();
-    tidb_table::table_from_meta::partition_spec_for(&columns, &partition.read())
+    tidb_table::table_from_meta::partition_spec_for(stored.name.original(), &columns, &partition.read())
         .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error)))
 }
 
@@ -5922,8 +5877,8 @@ fn exchange_tiflash_compatible(left: &TableInfo, right: &TableInfo) -> bool {
     }
 }
 
-/// Pinned Go `checkExchangePartition` plus `checkTableDefCompatible`.
-fn check_exchange_tables(
+/// Go `checkExchangePartition`.
+fn check_exchange_partition(
     partitioned: &TableInfo,
     standalone: &TableInfo,
 ) -> Result<(), DdlPlanError> {
@@ -5967,7 +5922,11 @@ fn check_exchange_tables(
         .and_then(|()| {
             materialized_view::check_exchange_partition_materialized_view_constraints(standalone, "non-partitioned table")
         })
-        .map_err(DdlPlanError::from_mysql_error)?;
+        .map_err(DdlPlanError::from_mysql_error)
+}
+
+/// Go `checkTableDefCompatible`.
+fn check_table_def_compatible(partitioned: &TableInfo, standalone: &TableInfo) -> Result<(), DdlPlanError> {
     if standalone.temp_table_type != tidb_model::TempTableType::NONE {
         return Err(exchange_refusal(
             &tidb_dbterror::ERR_PARTITION_EXCHANGE_TEMP_TABLE,
@@ -6243,14 +6202,8 @@ fn build_create_table_info(
     // for a non-temporary table, the schema's default. A written `default`
     // is a reference there (cleared only by `handleTablePlacement`), so it
     // takes no default.
-    let written_policy = build
-        .create
-        .table_options
-        .iter()
-        .find_map(|option| match option {
-            tidb_ast::TableOption::PlacementPolicy(name) => Some(name.clone()),
-            _ => None,
-        });
+    let written_policy =
+        tidb_ddl_build::table_partition::written_placement_policy(&build.create.table_options);
     if let Some(name) = written_policy {
         info.placement_policy_ref = Some(tidb_model::GoShared::new(tidb_model::PolicyRefInfo {
             id: 0,
@@ -6386,34 +6339,6 @@ fn check_modify_charset_and_collation(
     })
 }
 
-fn unsupported_charset_change(proto: &'static TerrorError, reason: String) -> DdlPlanError {
-    DdlPlanError::Admission(
-        tidb_ddl_build::table_info_build::DdlAdmissionError::from_terror(
-            &proto.gen_with_stack(reason),
-        ),
-    )
-}
-
-/// Go `types.IsVarcharTooBigFieldLength`: the declared length is in
-/// CHARACTERS, so a wider charset lowers the ceiling.
-fn check_varchar_field_length(flen: i64, name: &str, to_charset: &str) -> Result<(), DdlPlanError> {
-    const MAX_FIELD_VARCHAR_LENGTH: i64 = 65535;
-    let Ok(info) = tidb_charset::get_charset_info(to_charset) else {
-        return Ok(());
-    };
-    let max = MAX_FIELD_VARCHAR_LENGTH / info.maxlen as i64;
-    if flen != tidb_datatype::UNSPECIFIED_LENGTH && flen > max {
-        return Err(unsupported_charset_change(
-            &tidb_datatype::types_errors::ERR_TOO_BIG_FIELD_LENGTH,
-            format!(
-                "Column length too big for column '{name}' (max = {max}); \
-                 use BLOB or TEXT instead"
-            ),
-        ));
-    }
-    Ok(())
-}
-
 /// Go `isColumnWithIndex`: whether any index names this column, which is what
 /// makes a collation change require rewriting the stored entries.
 fn is_column_with_index(name: &str, table: &TableInfo) -> bool {
@@ -6485,6 +6410,19 @@ fn job_schema(
         .map_err(|error| job_meta_error(&meta, error))
 }
 
+/// Go `checkSchemaExistAndCancelNotExistJob`.
+fn check_schema_exist_and_cancel_not_exist_job(
+    txn: &mut JobTxn<'_>,
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+) -> Result<GoShared<DBInfo>, DdlPlanError> {
+    job_schema(txn, active.job.schema_id)?.ok_or_else(|| {
+        cancel_ddl_job(
+            active,
+            tidb_infoschema::infoschema_errors::ERR_DATABASE_DROP_EXISTS.gen_with_stack_by_args(&["".into()]),
+        )
+    })
+}
+
 /// go's note for one missing table: `Note | 1051 | Unknown table 'd.t'`.
 fn missing_table_note(schema: &str, table: &str) -> tidb_context::SqlWarn {
     crate::real_tikv_ddl::ddl_note(
@@ -6507,7 +6445,7 @@ fn refuse_non_base_table(
     Ok(())
 }
 
-fn locate_table<'catalog>(
+pub(crate) fn locate_table<'catalog>(
     catalog: &'catalog SessionExtendedInfoSchema,
     schema: &str,
     table: &str,
@@ -6681,7 +6619,7 @@ fn build_index_info(
         .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error.into())))?;
     let mut added = template.clone_like_go();
     added.name = CiString::new(name.to_owned());
-    tidb_ddl_build::index::resolve_index_columns(info, &mut added)
+    tidb_ddl_build::index::resolve_index_columns(info, &mut added, None)
         .map_err(DdlPlanError::Admission)?;
     tidb_ddl_build::table_info_build::build_index_condition(
         info,

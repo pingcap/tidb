@@ -638,19 +638,6 @@ pub fn set_data_for_hot_region_by_metrics(
         .collect()
 }
 
-/// Go `util.InternalHTTPSchema`: `https` when the cluster TLS CA is set.
-pub(crate) fn internal_http_schema() -> &'static str {
-    if tidb_config::config_tree::config::get_global_config()
-        .security
-        .cluster_ssl_ca
-        .is_empty()
-    {
-        "http"
-    } else {
-        "https"
-    }
-}
-
 /// Go `hotRegionsHistoryRetriver.retrieve` after the PROCESS check and Go
 /// `infoschema.GetPDServerInfo` (`pd_servers`, their status addresses): the
 /// time range must be bounded on both sides; each PD server is asked for
@@ -699,7 +686,7 @@ pub fn tidb_hot_regions_history_rows(
         hot_region_types: Vec::new(),
     };
     let client = store.pd_http_client();
-    let scheme = internal_http_schema();
+    let scheme = tidb_store_driver_txn::cluster_http::internal_http_schema(&tidb_store_driver_txn::cluster_http::global_cluster_security());
     let mut results = Vec::new();
     for address in pd_servers {
         for typ in &extractor.hot_region_types {

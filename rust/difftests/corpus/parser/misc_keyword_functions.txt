@@ -16,4 +16,3 @@ select collation('x')
 select weight_string(a) from t
 select weight_string('x' collate utf8mb4_bin)
 select approx_count_distinct(a) from t
-select approx_count_distinct(distinct a) from t

@@ -92,17 +92,14 @@ fn signature(hint: &Hint) -> String {
             "qb|{qb_name}|{}",
             views.iter().map(table).collect::<Vec<_>>().join(".")
         ),
-        HintKind::ReadFromStorage { qb_name, groups } => format!(
-            "storage|{}|{}",
+        HintKind::ReadFromStorage {
+            qb_name,
+            store,
+            tables,
+        } => format!(
+            "storage|{}|{store}[{}]",
             qb_name.as_deref().unwrap_or(""),
-            groups
-                .iter()
-                .map(|(store, tables)| format!(
-                    "{store}[{}]",
-                    tables.iter().map(table).collect::<Vec<_>>().join(",")
-                ))
-                .collect::<Vec<_>>()
-                .join(",")
+            tables.iter().map(table).collect::<Vec<_>>().join(",")
         ),
     };
     format!("{}|{payload}", hint.name)
@@ -232,6 +229,22 @@ fn test_parse_hint() {
         ],
     );
     assert_hints(
+        "SKIP_SCAN(employee_salary, idx_dept_salary) NO_SKIP_SCAN(employee_salary, idx_dept_salary)",
+        false,
+        &[
+            "SKIP_SCAN|index||employee_salary|idx_dept_salary",
+            "NO_SKIP_SCAN|index||employee_salary|idx_dept_salary",
+        ],
+    );
+    assert_hints(
+        "TIFLASH_LM_FILTER(@qb1 tbl1 a, b) TIFLASH_LM_FILTER(tbl2@qb2 c)",
+        false,
+        &[
+            "TIFLASH_LM_FILTER|index|qb1|tbl1|a,b",
+            "TIFLASH_LM_FILTER|index||tbl2@qb2|c",
+        ],
+    );
+    assert_hints(
         "USE_INDEX(@qb1 tbl1 partition(p0) x) USE_INDEX_MERGE(@qb2 tbl2@qb2 partition(p0, p1) x, y, z)",
         false,
         &[
@@ -277,10 +290,9 @@ fn test_parse_hint() {
             "READ_FROM_STORAGE|storage||TIKV[e]",
         ],
     );
-    assert_hints(
+    assert_errors(
         "READ_FROM_STORAGE(TIKV[a], UNKNOWN[b])",
-        false,
-        &["READ_FROM_STORAGE|storage||TIKV[a]"],
+        &["Optimizer hint syntax error at line 1 "],
     );
     for input in ["NO_DECORRELATE", "SEMI_JOIN_REWRITE", "USE_PLAN_CACHE"] {
         assert_errors(input, &["Optimizer hint syntax error at line 1 "]);
@@ -345,8 +357,8 @@ fn test_parse_hint() {
 fn test_max_optimizer_hint_parentheses_depth() {
     let input = format!(
         "/*+LEADING({}t{})*/",
-        "(".repeat(10_001),
-        ")".repeat(10_001)
+        "(".repeat(10_000),
+        ")".repeat(10_000)
     );
     let result = parse_hint(&input, false, 1, 0);
     assert!(
@@ -356,6 +368,57 @@ fn test_max_optimizer_hint_parentheses_depth() {
         "unexpected diagnostics: {:?}",
         result.diagnostics
     );
+}
+
+/// The nesting is refused before the statement's own grammar runs, so the
+/// hint's errors do not become warnings.
+#[test]
+fn a_statement_fails_with_a_hint_nested_too_deep() {
+    let sql = format!(
+        "select /*+ LEADING({}t{}) */ 1",
+        "(".repeat(10_000),
+        ")".repeat(10_000)
+    );
+    let error = parse_with_warnings(&sql).expect_err("the hint is too deep");
+    assert!(error
+        .compatibility_message(&sql)
+        .contains("parentheses nesting depth exceeds maximum 10000"));
+}
+
+/// Answers of Go master's `ParseHint` (`rust/difftests/parserdiff`): one error
+/// drops every hint, and the token and its position are the scanner's.
+#[test]
+fn a_hint_error_drops_every_hint() {
+    let invalid = "[parser:8062]Cannot use";
+    let syntax = "[parser:1064]Optimizer hint syntax error at";
+    for (input, expected) in [
+        ("hash_join(t1) foo()", vec![format!("{syntax} line 1 column 22 near \")*/\" ")]),
+        ("hash_join(t1), ", vec![format!("{syntax} line 1 column 20 near \"\" ")]),
+        ("hash_join(\nt1 t2)", vec![format!("{syntax} line 2 column 6 near \"t2)*/\" ")]),
+        (
+            "nth_plan(x'10')",
+            vec![
+                format!("{invalid} hexadecimal literal 'x'10'' (tok = 58248) in an optimizer hint"),
+                format!("{syntax} line 1 column 17 near \"x'10')*/\" "),
+            ],
+        ),
+        (
+            "nth_plan(a ->> 1)",
+            vec![format!("{syntax} line 1 column 13 near \"a ->> 1)*/\" ")],
+        ),
+        (
+            "set_var(a = -9223372036854775809)",
+            vec![format!(
+                "{syntax} line 1 column 36 near \")*/\"the Signed Value should be at the range of \
+                 [-9223372036854775808, 9223372036854775807]. "
+            )],
+        ),
+    ] {
+        let result = parse_hint(&format!("/*+{input}*/"), false, 1, 0);
+        assert!(result.hints.is_empty(), "{input}: {:?}", result.hints);
+        let messages: Vec<_> = result.diagnostics.iter().map(|d| d.message.as_str()).collect();
+        assert_eq!(messages, expected, "{input}");
+    }
 }
 
 #[test]

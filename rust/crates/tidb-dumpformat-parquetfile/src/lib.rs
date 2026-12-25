@@ -571,16 +571,6 @@ pub struct Parser {
     row_buffer: Vec<Datum>,
 }
 
-/// Go's `*time.Location` as the zone the datum layer reads.
-#[must_use]
-pub fn session_zone(zone: tidb_timeutil::TimeZone) -> SessionTimeZone {
-    match zone {
-        tidb_timeutil::TimeZone::Local => SessionTimeZone::Local,
-        tidb_timeutil::TimeZone::Named(zone) => SessionTimeZone::Named(zone),
-        tidb_timeutil::TimeZone::Fixed { name, offset_secs } => SessionTimeZone::Fixed { name: name.into(), offset_secs },
-    }
-}
-
 impl Parser {
     /// Go `NewParser`: opens the file's footer and the first row group.
     pub fn new(ctx: &Context, store: Arc<dyn Storage>, path: &str, file_size: i64, meta: FileMeta) -> Result<Self, String> {
@@ -606,7 +596,7 @@ impl Parser {
         if schema.columns().iter().any(|c| c.max_rep_level() > 0) {
             return Err("nested or repeated Parquet fields are unsupported".to_owned());
         }
-        let loc = meta.loc.unwrap_or_else(|| session_zone(tidb_timeutil::system_location()));
+        let loc = meta.loc.unwrap_or_else(|| tidb_timeutil::system_location().into());
         // Go `fallback.String()`: the location's name.
         let fallback = match &loc {
             SessionTimeZone::Named(tz) => tz.name().to_owned(),

@@ -48,6 +48,16 @@ pub struct ShowCreateUserRow {
     max_user_connections: i64,
 }
 
+/// Refuses an authentication plugin the server does not have.
+pub(super) fn require_auth_plugin(plugin: &str) -> Result<(), DriverError> {
+    if tidb_privilege::is_create_user_plugin(plugin) {
+        return Ok(());
+    }
+    Err(DriverError::from(
+        tidb_exeerrors::ERR_PLUGIN_IS_NOT_LOADED.gen_with_stack_by_args(&[plugin.into()]),
+    ))
+}
+
 /// Go's executor arms, over the session [`super::account_tables::AccountSession`] gives them.
 pub trait AccountPasswordExec: super::account::AccountExec {
     /// The per-account admission gate of Go `executeAlterUser`: whether the
@@ -58,7 +68,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
     #[allow(clippy::too_many_arguments)]
     fn alter_user_admin_gate(
         &self,
-        registry: &tidb_privilege::PrivilegeRegistry,
+        current_plugin: &str,
         spec: &tidb_ast::CreateUserSpec,
         user: &str,
         host: &str,
@@ -71,7 +81,6 @@ pub trait AccountPasswordExec: super::account::AccountExec {
             None => (false, false),
         };
         let spec_dual_requested = spec_retain || spec_discard;
-        let current_plugin = registry.plugin(user, host).unwrap_or_default();
             let alter_current_user = spec.user.current_user || self.is_own_account(user, host);
             // Go's `alterPassword`: a bare self password change --
             // `IDENTIFIED BY` with no plugin change and no statement-level
@@ -84,7 +93,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
             let same_or_unspecified_plugin = match &spec.auth {
                 None | Some(tidb_ast::CreateUserAuth::By(_)) => true,
                 Some(tidb_ast::CreateUserAuth::With { plugin, .. }) => {
-                    effective(plugin) == effective(&current_plugin)
+                    effective(plugin) == effective(current_plugin)
                 }
             };
             // Go's `selfServiceDualPwd`: a dual-password change to the
@@ -143,11 +152,11 @@ pub trait AccountPasswordExec: super::account::AccountExec {
     ) -> Result<(), DriverError> {
         let options = PasswordOrLockOptions::load(&alter.password_options)?;
         let tls_policy = tls_policy_of(&alter.tls_options)?;
-        let Some(registry) = self.privilege_registry().cloned() else {
+        if self.privilege_registry().is_none() {
             return Err(DriverError::unsupported(
                 "ALTER USER requires a server front end with a privilege registry",
             ));
-        };
+        }
         // Go `executeAlterUser`'s USER() preamble: `CurrentAuth` /
         // `CurrentDualPasswordOption` collapse into ONE synthetic spec keyed
         // on the AUTHENTICATED account, so the per-spec loop below sees the
@@ -196,50 +205,21 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                 default_plugin.clone()
             }
         };
-        // Go runs the statement in one internal transaction: a missing
-        // account is collected and the loop continues, and a statement
-        // without IF EXISTS then fails with every collected account named
-        // (1396) and rolls back what the others changed -- so nothing is
-        // written when any account is missing.
-        if !alter.if_exists {
-            let mut missing = Vec::new();
-            for spec in specs {
-                let (mut user, host) = self.resolve_account(&spec.user)?;
-                if !self.user_exists_with_retry_variants(&mut user, &host)? {
-                    // Go checks the caller's privileges before it reports an
-                    // account as missing.
-                    self.alter_user_admin_gate(
-                        &registry,
-                        spec,
-                        &user,
-                        &host,
-                        has_other_stmt_options,
-                        &effective,
-                    )?;
-                    missing.push((user, host));
-                }
-            }
-            match missing.len() {
-                0 => {}
-                1 => {
-                    let (user, host) = missing.remove(0);
-                    return Err(DriverError::from(tidb_exeerrors::ERR_CANNOT_USER.gen_with_stack_by_args(&["ALTER USER".into(), format!("'{}'@'{}'", user, host).into()])));
-                }
-                _ => {
-                    return Err(DriverError::from(tidb_exeerrors::ERR_CANNOT_USER.gen_with_stack_by_args(&["ALTER USER".into(), (missing
-                            .iter()
-                            .map(|(user, host)| format!("'{user}'@'{host}'"))
-                            .collect::<Vec<_>>()
-                            .join(",")).into()])));
-                }
-            }
-        }
         // Go `executeAlterUser` evaluates both checks before the account loop.
         let privileges = (
             self.has_dynamic_privilege("SYSTEM_USER", false),
             self.has_dynamic_privilege("RESTRICTED_USER_ADMIN", false),
         );
-        let mut skipped = Vec::new();
+        // Go runs the statement in one internal transaction: a missing account
+        // or a failed write is collected and the loop goes on. The statement
+        // then fails with every one named (1396), which rolls back what the
+        // others changed; under IF EXISTS a missing account is a note.
+        let mut failed_users: Vec<String> = Vec::new();
+        let mut need_rollback = false;
+        // Go's `plOptions.passwordExpired`: `'Y'` for a bare `PASSWORD
+        // EXPIRE`; else `'N'` from the first account of the list that gets a
+        // new password on.
+        let mut password_expired = matches!(options.expire, Some(tidb_privilege::PasswordExpireSetting::Now)).then_some("Y");
         for spec in specs {
             // Go `dualPasswordOption`.
             let (spec_retain, spec_discard) = match spec.dual_password {
@@ -248,28 +228,16 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                 None => (false, false),
             };
             let (mut user, host) = self.resolve_account(&spec.user)?;
-            // Go `userExistsInternalWithRetryVariants` reads the target row
-            // before the privilege gate and rewrites the account to the
-            // username-policy variant it finds, which the gate then names.
-            let exists = self.user_exists_with_retry_variants(&mut user, &host)?;
-            let need_admin_check = self.alter_user_admin_gate(
-                &registry,
-                spec,
-                &user,
-                &host,
-                has_other_stmt_options,
-                &effective,
-            )?;
-            let current_plugin = registry.plugin(&user, &host).unwrap_or_default();
-            let current_auth_string = registry.auth_string(&user, &host).unwrap_or_default();
+            // Go reads the row before the privilege gate, and reports a
+            // missing account after it.
+            let row = self.user_exists_internal_with_retry_variants(&mut user, &host)?;
+            let exists = row.is_some();
+            let (current_plugin, current_auth_string) = row.unwrap_or_default();
+            let need_admin_check =
+                self.alter_user_admin_gate(&current_plugin, spec, &user, &host, has_other_stmt_options, &effective)?;
             if !exists {
-                if alter.if_exists {
-                    // Go collects the miss into `failedUsers` and, after the
-                    // loop, reports each as Note 3162 under IF EXISTS.
-                    skipped.push(format!("'{user}'@'{host}'"));
-                    continue;
-                }
-                return Err(DriverError::from(tidb_exeerrors::ERR_CANNOT_USER.gen_with_stack_by_args(&["ALTER USER".into(), format!("'{}'@'{}'", user, host).into()])));
+                failed_users.push(format!("'{user}'@'{host}'"));
+                continue;
             }
             if need_admin_check {
                 self.require_system_user_privilege_over(&user, &host, privileges)?;
@@ -340,13 +308,15 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                 // explicit `IDENTIFIED WITH` changes it.
                 let (auth_string, plugin, plaintext) = match auth {
                     tidb_ast::CreateUserAuth::By(password) => {
-                        let current_plugin = effective(&current_plugin);
+                        if !current_plugin.is_empty() {
+                            require_auth_plugin(&current_plugin)?;
+                        }
                         (
                             tidb_privilege::encode_password_for_plugin(
-                                &current_plugin,
+                                &effective(&current_plugin),
                                 &tidb_privilege::PluginCredential::By(password),
                             )?,
-                            current_plugin,
+                            current_plugin.clone(),
                             Some(password.as_str()),
                         )
                     }
@@ -377,11 +347,16 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                 }
                 // changing the auth method prunes history.
                 if plugin_changed {
-                    self.run_user_table_write(&format!(
+                    let pruned = self.run_user_table_write(&format!(
                         "DELETE FROM mysql.password_history WHERE Host = {} and User = {};",
                         super::account_tables::sql_str(&host),
                         super::account_tables::sql_str(&user)
-                    ))?;
+                    ));
+                    if pruned.is_err() {
+                        failed_users.push(format!("{user}@{host}"));
+                        need_rollback = true;
+                        break;
+                    }
                 }
                 // for Support Password Reuse Policy.
                 // The empty password does not count in the password history and is subject to reuse at any time.
@@ -400,7 +375,10 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                     "authentication_string={}",
                     super::account_tables::sql_str(&auth_string)
                 ));
-                mirror_fields.push(format!("plugin={}", super::account_tables::sql_str(&plugin)));
+                // A legacy row without a plugin keeps none.
+                if !plugin.is_empty() {
+                    mirror_fields.push(format!("plugin={}", super::account_tables::sql_str(&plugin)));
+                }
             }
             let lock_account = match options.locked {
                 Some(true) => "Y",
@@ -431,24 +409,18 @@ pub trait AccountPasswordExec: super::account::AccountExec {
             )?;
             let password_locking_str =
                 super::account_tables::alter_user_failed_login_json(&password_locking_info, lock_account);
-            // Go's `plOptions.passwordExpired`: `'Y'` for a bare `PASSWORD
-            // EXPIRE`, `'N'` backfilled when the spec stores a new password
-            // (BY or AS) and no expire clause was written; the lifetime
-            // column moves only for the DEFAULT/NEVER/INTERVAL forms.
+            // The lifetime column moves only for the DEFAULT/NEVER/INTERVAL
+            // forms.
             let stores_password = matches!(
                 spec.auth,
                 Some(tidb_ast::CreateUserAuth::By(_))
                     | Some(tidb_ast::CreateUserAuth::With { credential: Some(_), .. })
             );
-            match options.expire {
-                Some(tidb_privilege::PasswordExpireSetting::Now) => {
-                    mirror_fields.push("password_expired='Y'".to_owned());
-                }
-                _ => {
-                    if stores_password {
-                        mirror_fields.push("password_expired='N'".to_owned());
-                    }
-                }
+            if stores_password {
+                password_expired = password_expired.or(Some("N"));
+            }
+            if let Some(expired) = password_expired {
+                mirror_fields.push(format!("password_expired='{expired}'"));
             }
             match options.expire {
                 Some(tidb_privilege::PasswordExpireSetting::Default) => {
@@ -491,7 +463,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                 // hash, JSON-encoded (`json.Marshal`).
                 new_attributes.push(format!(
                     "\"additional_password\": {}",
-                    super::account_tables::json_string_literal(&current_auth_string)
+                    tidb_goruntime::go_json_literal(&current_auth_string)
                 ));
             }
             // Go: DISCARD removes the secondary, and a plugin change drops
@@ -528,7 +500,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                 Optional,
                 Require,
             }
-            let mut auth_token_option_handler = if effective(&current_plugin) == tidb_mysql::consts::AuthTiDBAuthToken {
+            let mut auth_token_option_handler = if current_plugin == tidb_mysql::consts::AuthTiDBAuthToken {
                 AuthTokenOptionHandler::Optional
             } else {
                 AuthTokenOptionHandler::NoNeed
@@ -585,17 +557,6 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                     }
                 }
             }
-            // Go writes `global_priv` only for a REQUIRE that maps to a value
-            // (`len(s.AuthTokenOrTLSOptions) > 0 && len(privData) > 0`), so an
-            // ALTER without one keeps the account's TLS requirement.
-            if !alter.tls_options.is_empty() && !tls_policy.is_empty() {
-                self.mirror_global_priv(
-                    &user,
-                    &host,
-                    &tls_policy,
-                    super::account_tables::GlobalPrivWrite::AlterUser,
-                )?;
-            }
             if !mirror_fields.is_empty() && self.user_table_present() {
                 let sql = format!(
                     "UPDATE mysql.user SET {} WHERE Host={} and User={}",
@@ -603,12 +564,40 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                     super::account_tables::sql_str(&host),
                     super::account_tables::sql_str(&user),
                 );
-                self.run_user_table_write(&sql)?;
+                if self.run_user_table_write(&sql).is_err() {
+                    failed_users.push(format!("{user}@{host}"));
+                    need_rollback = true;
+                    continue;
+                }
             }
             // Remove useless Password_locking from User_attributes.
-            self.delete_password_locking_attribute(&user, &host, &password_locking_info)?;
+            if self.delete_password_locking_attribute(&user, &host, &password_locking_info).is_err() {
+                failed_users.push(format!("{user}@{host}"));
+                need_rollback = true;
+                continue;
+            }
+            // Go writes `global_priv` only for a REQUIRE that maps to a value
+            // (`len(s.AuthTokenOrTLSOptions) > 0 && len(privData) > 0`), so an
+            // ALTER without one keeps the account's TLS requirement.
+            if !alter.tls_options.is_empty() && !tls_policy.is_empty() {
+                let written = self.mirror_global_priv(
+                    &user,
+                    &host,
+                    &tls_policy,
+                    super::account_tables::GlobalPrivWrite::AlterUser,
+                );
+                if written.is_err() {
+                    failed_users.push(format!("{user}@{host}"));
+                    need_rollback = true;
+                }
+            }
         }
-        for account in skipped {
+        if !failed_users.is_empty() && (!alter.if_exists || need_rollback) {
+            return Err(DriverError::from(
+                tidb_exeerrors::ERR_CANNOT_USER.gen_with_stack_by_args(&["ALTER USER".into(), failed_users.join(",").into()]),
+            ));
+        }
+        for account in failed_users {
             self.append_sql_warning(tidb_context::SqlWarn::raised(
                 tidb_context::WarningLevel::Note,
                 tidb_infoschema::infoschema_errors::ERR_USER_DROP_EXISTS
@@ -903,7 +892,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
             let attrs_clause = if set_password.retain_current_password {
                 let object = format!(
                     "{{\"additional_password\": {}}}",
-                    super::account_tables::json_string_literal(&current_auth_string)
+                    tidb_goruntime::go_json_literal(&current_auth_string)
                 );
                 format!(
                     ",user_attributes=json_merge_patch(coalesce(user_attributes, '{{}}'), {})",

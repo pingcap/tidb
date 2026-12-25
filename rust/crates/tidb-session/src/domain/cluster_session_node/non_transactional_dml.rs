@@ -53,7 +53,12 @@ impl<'s> ClusterServerSession<'s> {
             };
         };
         self.session.finish_non_transactional_dml(dml);
-        let (columns, rows) = match outcome.map_err(map_error)? {
+        // Go `TiDBContext.ExecuteStmt` files what `HandleNonTransactionalDML`
+        // answered with the statement run last.
+        let outcome = outcome.map_err(map_error).inspect_err(|error| {
+            self.session.record_ddl_failure(error.code, error.message.clone(), error.identity);
+        })?;
+        let (columns, rows) = match outcome {
             StmtOutput::Rows { columns, rows } => (columns, rows),
             StmtOutput::Affected(_) | StmtOutput::Done(_) => {
                 unreachable!("a BATCH statement answers with a result set")

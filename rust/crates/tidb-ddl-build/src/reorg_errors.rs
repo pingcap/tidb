@@ -18,6 +18,36 @@
 
 use tidb_datatype::Datum;
 
+/// Go `ddlutil.GenKeyExistsErr`: the duplicated index entry as `ErrKeyExists`,
+/// its values read back from the entry, or the raw key when it does not decode.
+#[must_use]
+pub fn gen_key_exists_err(
+    mut key: &[u8],
+    value: &[u8],
+    index: &tidb_model::IndexInfo,
+    table: &tidb_model::TableInfo,
+) -> tidb_terror::TerrorError {
+    // A leading 'x' is the keyspace prefix.
+    if key.len() > 4
+        && key[0] == b'x'
+        && !tidb_config::config_tree::config::get_global_keyspace_name().is_empty()
+    {
+        key = &key[4..];
+    }
+    let text = tidb_table::tables::index_entries::gen_index_value_from_index(
+        tidb_datatype::new_collation_enabled(),
+        key,
+        value,
+        table,
+        index,
+    )
+    .map_or_else(|_| key.to_vec(), |values| values.join(&b'-'));
+    tidb_kv::kv_errors::ERR_KEY_EXISTS.fast_gen_by_args(&[
+        tidb_goruntime::decode_go_utf8_lossy(&text).into(),
+        format!("{}.{}", table.name.original(), index.name.original()).into(),
+    ])
+}
+
 /// Go `updateColumnWorker.reformatErrors`: a truncation or too-long value
 /// names the OLD column and the old value, as does an out-of-range one; other
 /// errors keep their own text.
@@ -27,9 +57,12 @@ pub fn reformat_errors(
     old_value: &Datum,
 ) -> tidb_terror::MysqlError {
     let value = || {
+        // Go prints the datum's bytes; one that is not UTF-8 reaches the
+        // client as U+FFFD.
         old_value
-            .sql_string()
-            .unwrap_or_else(|_| format!("{old_value:?}"))
+            .sql_bytes()
+            .map(|bytes| tidb_goruntime::decode_go_utf8_lossy(bytes.as_slice()))
+            .unwrap_or_default()
     };
     match error.code {
         tidb_errno::errcode::WarnDataTruncated

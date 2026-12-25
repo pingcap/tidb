@@ -45,6 +45,7 @@ impl Session {
         &mut self,
         stmt: &tidb_ast::CalibrateResourceStmt,
     ) -> Result<StmtOutput, DriverError> {
+        self.stmt_ctx_shared.set_reading_rows();
         if !tidb_vardef::ENABLE_RESOURCE_CONTROL.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(DriverError::Mysql(tidb_terror::MysqlError::from_terror(
                 &tidb_infoschema::infoschema_errors::ERR_RESOURCE_GROUP_SUPPORT_DISABLED,
@@ -230,8 +231,7 @@ impl Session {
                     end_time = Some(self.parse_ts_expr(ts)?);
                 }
                 CalibrateResourceOption::DurationString(_)
-                | CalibrateResourceOption::DurationInterval { .. }
-                | CalibrateResourceOption::Duration(_) => {}
+                | CalibrateResourceOption::DurationInterval { .. } => {}
             }
         }
         for op in options {
@@ -249,7 +249,6 @@ impl Session {
                     continue;
                 }
                 CalibrateResourceOption::DurationInterval { value, unit } => (value, unit.as_str()),
-                CalibrateResourceOption::Duration(value) => (value, ""),
             };
             // interval duration
             let date_arith = |name: &str, date: tidb_ast::Expr| tidb_ast::Expr::Func {

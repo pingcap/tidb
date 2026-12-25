@@ -301,11 +301,11 @@ fn dump_new_task_state_adds_the_previous_owners_progress() {
 struct MockTikvStore(Option<usize>);
 
 impl tidb_kv::region_map::RegionStore for MockTikvStore {
-    fn split_regions(&self, _keys: Vec<Vec<u8>>, _scatter: bool, _table_id: Option<i64>) -> (Vec<u64>, Option<String>) {
+    fn split_regions(&self, _: &tidb_gocontext::Context, _keys: Vec<Vec<u8>>, _scatter: bool, _table_id: Option<i64>) -> (Vec<u64>, Option<String>) {
         (Vec::new(), None)
     }
 
-    fn wait_scatter_region_finish(&self, _region_id: u64, _backoff_ms: i64) -> Result<(), String> {
+    fn wait_scatter_region_finish(&self, _: &tidb_gocontext::Context, _region_id: u64, _backoff_ms: i64) -> Result<(), String> {
         Ok(())
     }
 

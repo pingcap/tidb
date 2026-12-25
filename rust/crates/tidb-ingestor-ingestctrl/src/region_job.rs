@@ -194,7 +194,7 @@ impl<S: tikv_client::PdClient> crate::localhelper::SplitClient for RemoteImportC
         let keys = keys.to_vec();
         let (ids, result) = self
             .store
-            .block_on(self.store.store().split_regions(keys, true, None));
+            .block_on(tidb_kv::rpc::with_client_ctx(ctx, self.store.store().split_regions(keys, true, None)));
         result.map_err(|error| Error::Other(error.to_string()))?;
         Ok(ids)
     }
@@ -207,7 +207,7 @@ impl<S: tikv_client::PdClient> crate::localhelper::SplitClient for RemoteImportC
             }
             if self
                 .store
-                .block_on(self.store.store().wait_scatter_region_finish(*id, 120_000))
+                .block_on(tidb_kv::rpc::with_client_ctx(ctx, self.store.store().wait_scatter_region_finish(*id, 120_000)))
                 .is_ok()
             {
                 remaining -= 1;
@@ -271,7 +271,7 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
             coprocessor: Coprocessor,
         }
         let host = host.trim_start_matches("http://").trim_start_matches("https://");
-        let scheme = if self.security.is_tls_enabled() { "https" } else { "http" };
+        let scheme = tidb_store_driver_txn::cluster_http::internal_http_schema(&self.security);
         let client = tidb_store_driver_txn::cluster_http::internal_http_client(&self.security)
             .map_err(Error::Other)?;
         let response = client

@@ -44,13 +44,13 @@ pub trait ActiveQueryCancellation: Send + Sync {
     }
 }
 
-impl ActiveQueryCancellation for tidb_sqlkiller::StatementCancellation {
+impl ActiveQueryCancellation for tidb_variable::mem_quota::CommandCancellation {
     fn cancel(&self) {
-        tidb_sqlkiller::StatementCancellation::cancel(self);
+        tidb_variable::mem_quota::CommandCancellation::cancel(self);
     }
 
     fn cancel_with(&self, signal: tidb_sqlkiller::KillSignal) {
-        tidb_sqlkiller::StatementCancellation::cancel_with(self, signal);
+        tidb_variable::mem_quota::CommandCancellation::cancel_with(self, signal);
     }
 }
 
@@ -306,6 +306,8 @@ pub struct CursorMaterializationAuthority {
 enum PreparedDefinition {
     Text,
     TransactionControl(Arc<Stmt>),
+    /// A statement EXECUTE routes by its text and compiles afresh.
+    Routed(crate::PreparedAst),
     Planned(crate::PreparedAst),
 }
 
@@ -363,6 +365,22 @@ impl PreparedGeneral {
             parameter_count: prepared_ast.parameter_count(),
             result_fields,
             definition: PreparedDefinition::Planned(prepared_ast),
+        }
+    }
+
+    /// Retains the definition of a statement that has no plan to keep.
+    pub(super) fn with_routed_ast(prepared_ast: crate::PreparedAst) -> Self {
+        Self {
+            definition: PreparedDefinition::Routed(prepared_ast.clone()),
+            ..Self::with_prepared_ast(prepared_ast, Vec::new())
+        }
+    }
+
+    /// The definition [`Self::with_routed_ast`] retained.
+    pub(super) fn routed_ast(&self) -> Option<&crate::PreparedAst> {
+        match &self.definition {
+            PreparedDefinition::Routed(prepared) => Some(prepared),
+            _ => None,
         }
     }
 

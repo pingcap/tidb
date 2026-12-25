@@ -30,11 +30,13 @@ fn hint_updatable_registry_preserves_source_membership() {
     // 128 from this branch's Go, plus Go master's
     // `tidb_enable_full_outer_join` (ported with FULL OUTER JOIN),
     // `tidb_opt_range_max_count` (#70768), `tidb_dml_max_execution_time`
-    // (b82bed1eca2), `tidb_opt_enable_skip_scan` (f840673761d) and
-    // `tidb_enable_tikv_short_circuit_expression` (bb80c86a127), less
+    // (b82bed1eca2), `tidb_opt_enable_skip_scan` (f840673761d),
+    // `tidb_enable_tikv_short_circuit_expression` (bb80c86a127) and
+    // `tidb_enable_on_duplicate_expression_reuse` (f1303ccc41) and
+    // `tidb_query_cop_store_limit`, less
     // `tidb_paging_size_bytes`, which Go master made GLOBAL-only
     // (72f98c5258b).
-    assert_eq!(HINT_UPDATABLE_VARIABLES.len(), 132);
+    assert_eq!(HINT_UPDATABLE_VARIABLES.len(), 134);
     for name in HINT_UPDATABLE_VARIABLES {
         assert!(is_hint_updatable_verified(name), "{name}");
     }
@@ -42,8 +44,8 @@ fn hint_updatable_registry_preserves_source_membership() {
     assert!(is_hint_updatable_verified("sql_mode"));
     assert!(is_hint_updatable_verified("group_concat_max_len"));
     // Every `IsHintUpdatableVerified: true` declared on a SysVar literal in
-    // pkg/sessionctx/variable/sysvar.go.
-    assert_eq!(SYSVAR_DECLARED_HINT_UPDATABLE_VARIABLES.len(), 15);
+    // pkg/sessionctx/variable/sysvar.go and noop.go.
+    assert_eq!(SYSVAR_DECLARED_HINT_UPDATABLE_VARIABLES.len(), 41);
     for name in [
         "tidb_index_lookup_pushdown_policy",
         "time_zone",

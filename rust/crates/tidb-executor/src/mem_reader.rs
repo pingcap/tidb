@@ -1177,7 +1177,9 @@ impl MemIndexReader {
             let reader = &*self;
             let mut collected: Vec<Vec<Datum>> = Vec::new();
             iter_txn_mem_buffer(source, &ranges, desc, |key, value| {
-                collected.push(reader.decode_index_key_value(key, value)?);
+                if reader.global_entry_is_wanted(value)? {
+                    collected.push(reader.decode_index_key_value(key, value)?);
+                }
                 Ok(())
             })?;
             for row in collected {

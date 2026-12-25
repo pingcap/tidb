@@ -15,22 +15,21 @@
 //! `DROP TABLE` statements. Called from `crate::Parser::parse_statement`.
 
 use tidb_ast::{
-    AdminStmt, AlterOrderItem, AlterPartitionAction, AlterTableAction, AlterTableAlgorithm,
+    AdminStmt, AlterOrderItem, AlterPartitionAction, AlterTableAction,
     AlterTableStmt, AnalyzeTableStmt, ColumnOption, ColumnPosition, CompactReplicaKind,
-    CreateTableTemporary, CreateViewStmt, DatabaseOption, DdlStmt, DropIndexAlgorithm,
-    DropIndexLock, DropIndexStmt, DropTableStmt, DropTemporary, Expr, FlashbackDatabaseStmt,
-    FlashbackTableStmt, FlashbackToTimestampStmt, IndexConstraintKind, OptimizeTableStmt,
-    RecoverTableStmt, RenameTableStmt, RepairTableStmt, SplitOption, SplitRegionStmt, SplitTarget,
-    Stmt, TableLock, TableLockType, UserSpec, ViewAlgorithm, ViewCheckOption, ViewSecurity,
+    CreateTableTemporary, CreateViewStmt, DatabaseOption, DdlStmt, 
+    DropIndexStmt, DropTableStmt, DropTemporary, Expr, FlashbackDatabaseStmt,
+    FlashbackTableStmt, FlashbackToTimestampStmt, OptimizeTableStmt,
+    RecoverTableStmt, RenameTableStmt, RepairTableStmt, SplitOption, SplitRegionStmt,
+    Stmt, TableConstraint, TableLock, TableLockType, UserSpec, ViewAlgorithm, ViewCheckOption, ViewSecurity,
 };
-use tidb_charset::{collation_name, known_charset_name};
 use tidb_lexer::kw;
 use tidb_lexer::TokenKind;
 
 use crate::{prec, PResult, Parser};
 
 #[path = "ddl/alter.rs"]
-mod alter;
+pub(crate) mod alter;
 #[path = "ddl/check.rs"]
 mod check;
 #[path = "ddl/column.rs"]
@@ -47,6 +46,7 @@ mod create;
 mod create_split;
 #[path = "ddl/field_type.rs"]
 mod field_type;
+pub(crate) use field_type::geometry_type_name;
 #[path = "ddl/index.rs"]
 mod index;
 #[path = "ddl/column/inline_key.rs"]
@@ -65,33 +65,32 @@ fn is_affinity_policy(action: &AlterTableAction) -> bool {
 }
 
 impl<'sql> Parser<'sql> {
+    /// Whether the word `MASKING` names the column of an ADD, MODIFY or DROP.
+    /// It may start `MASKING POLICY` as well, so no `.` follows it; without a
+    /// space, `masking.a` starts with a plain name instead.
+    fn starts_masking_column(&self) -> PResult<bool> {
+        let masking = self.is_kw(kw::MASKING);
+        if masking && self.is_op_at(1, ".") {
+            return Err(self.err_at(1, "expected a column type"));
+        }
+        Ok(masking)
+    }
+
     pub(crate) fn parse_recover_table(&mut self) -> PResult<RecoverTableStmt> {
         self.expect_kw(kw::RECOVER)?;
         self.expect_kw(kw::TABLE)?;
         if self.is_kw(kw::BY) {
             self.advance();
             self.expect_kw(kw::JOB)?;
-            let token = self.peek().clone();
-            if token.kind != TokenKind::IntLit {
-                return Err(self.err_here("expected RECOVER TABLE job ID"));
-            }
-            self.advance();
-            let job_id = token
-                .text
-                .parse::<i64>()
-                .map_err(|_| self.err_here("RECOVER TABLE job ID out of range"))?;
             return Ok(RecoverTableStmt {
-                job_id,
+                job_id: self.parse_int64_num()?,
                 table: None,
                 job_num: 0,
             });
         }
         let table = self.parse_table_name()?;
         let job_num = if self.peek().kind == TokenKind::IntLit {
-            self.bump()
-                .text
-                .parse::<i64>()
-                .map_err(|_| self.err_here("RECOVER TABLE job count out of range"))?
+            self.parse_int64_num()?
         } else {
             0
         };
@@ -102,103 +101,86 @@ impl<'sql> Parser<'sql> {
         })
     }
 
+    /// Go `FlashbackToTimestampStmt`, `FlashbackTableStmt` and
+    /// `FlashbackDatabaseStmt`.
     pub(crate) fn parse_flashback_statement(&mut self) -> PResult<DdlStmt> {
         self.expect_kw(kw::FLASHBACK)?;
         if self.is_kw(kw::CLUSTER) {
             self.advance();
-            return Ok(DdlStmt::FlashbackToTimestamp(Box::new(
-                self.parse_flashback_timestamp_tail(Vec::new(), String::new())?,
-            )));
+            return self.parse_flashback_to_point(Vec::new(), String::new());
         }
         if self.is_kw(kw::TABLE) {
             self.advance();
+            if self.starts_flashback_point() {
+                return Err(self.err_at(1, "expected a table name"));
+            }
             let mut tables = vec![self.parse_table_name()?];
             while self.is_op(",") {
                 self.advance();
                 tables.push(self.parse_table_name()?);
             }
-            if self.is_flashback_timestamp_tail() {
-                return Ok(DdlStmt::FlashbackToTimestamp(Box::new(
-                    self.parse_flashback_timestamp_tail(tables, String::new())?,
-                )));
+            if tables.len() > 1 || self.starts_flashback_point() {
+                return self.parse_flashback_to_point(tables, String::new());
             }
-            let new_name = if self.is_kw(kw::TO) {
-                self.advance();
-                self.parse_any_token_name()
-            } else {
-                String::new()
-            };
             return Ok(DdlStmt::FlashbackTable(Box::new(FlashbackTableStmt {
-                table: tables.into_iter().next(),
-                new_name,
+                table: tables.pop(),
+                new_name: self.parse_flashback_new_name()?.unwrap_or_default(),
             })));
         }
         if self.is_kw(kw::DATABASE) || self.is_kw(kw::SCHEMA) {
             self.advance();
-            let database_name = self.parse_ident_like_name()?;
-            if self.is_flashback_timestamp_tail() {
-                return Ok(DdlStmt::FlashbackToTimestamp(Box::new(
-                    self.parse_flashback_timestamp_tail(Vec::new(), database_name)?,
-                )));
+            if self.starts_flashback_point() {
+                return Err(self.err_at(1, "expected a database name"));
             }
-            let new_name = if self.is_kw(kw::TO) {
-                self.advance();
-                Some(self.parse_any_token_name())
-            } else {
-                None
-            };
-            return Ok(DdlStmt::FlashbackDatabase(Box::new(
-                FlashbackDatabaseStmt {
-                    name: database_name,
-                    new_name,
-                },
-            )));
+            let name = self.parse_identifier()?;
+            if self.starts_flashback_point() {
+                return self.parse_flashback_to_point(Vec::new(), name);
+            }
+            let new_name = self.parse_flashback_new_name()?;
+            return Ok(DdlStmt::FlashbackDatabase(Box::new(FlashbackDatabaseStmt { name, new_name })));
         }
         Err(self.err_here("expected CLUSTER, TABLE, DATABASE, or SCHEMA"))
     }
 
-    fn is_flashback_timestamp_tail(&self) -> bool {
-        (self.is_kw(kw::TO) && self.is_kw_at(1, kw::TIMESTAMP) && self.peek_n(2).kind == TokenKind::Str)
-            || (self.is_kw(kw::TO) && self.is_kw_at(1, kw::TSO))
+    /// Go `FlashbackToNewName`.
+    fn parse_flashback_new_name(&mut self) -> PResult<Option<String>> {
+        if !self.is_kw(kw::TO) {
+            return Ok(None);
+        }
+        self.advance();
+        Ok(Some(self.parse_identifier()?).filter(|name| !name.is_empty()))
     }
 
-    fn parse_flashback_timestamp_tail(
-        &mut self,
-        tables: Vec<tidb_ast::NamePath>,
-        database_name: String,
-    ) -> PResult<FlashbackToTimestampStmt> {
-        self.expect_kw(kw::TO)?;
-        if self.is_kw(kw::TIMESTAMP) {
-            self.advance();
-            if self.peek().kind != TokenKind::Str {
-                return Err(self.err_here("FLASHBACK TIMESTAMP requires a string literal"));
-            }
-            let timestamp = self.bumped_string();
-            return Ok(FlashbackToTimestampStmt {
-                flashback_ts: Some(Expr::RawString(timestamp)),
-                flashback_tso: 0,
-                tables,
-                database_name,
-            });
+    /// Whether Go's lexer joins the next words to `toTimestamp` or `toTSO`,
+    /// which it does only before a string and an integer.
+    pub(crate) fn starts_flashback_point(&self) -> bool {
+        self.is_kw(kw::TO)
+            && ((self.is_kw_at(1, kw::TIMESTAMP) && self.peek_n(2).kind == TokenKind::Str)
+                || (self.is_kw_at(1, kw::TSO) && self.peek_n(2).kind == TokenKind::IntLit))
+    }
+
+    /// `TO TIMESTAMP 'time'` or `TO TSO number`.
+    fn parse_flashback_to_point(&mut self, tables: Vec<tidb_ast::NamePath>, database_name: String) -> PResult<DdlStmt> {
+        if !self.starts_flashback_point() {
+            return Err(self.err_here("expected TO TIMESTAMP or TO TSO"));
         }
-        self.expect_kw(kw::TSO)?;
-        if self.peek().kind != TokenKind::IntLit {
-            return Err(self.err_here("FLASHBACK TSO requires a positive integer"));
+        self.advance();
+        let timestamp = self.is_kw(kw::TIMESTAMP);
+        self.advance();
+        let (flashback_ts, flashback_tso) = if timestamp {
+            (Some(Expr::RawString(self.bumped_string())), 0)
+        } else {
+            (None, self.parse_length_num()?)
+        };
+        if !timestamp && flashback_tso == 0 {
+            return Err(self.err_action("Invalid TSO value provided: 0"));
         }
-        let flashback_tso = self
-            .bump()
-            .text
-            .parse::<u64>()
-            .map_err(|_| self.err_here("FLASHBACK TSO out of range"))?;
-        if flashback_tso == 0 {
-            return Err(self.err_here("FLASHBACK TSO must be positive"));
-        }
-        Ok(FlashbackToTimestampStmt {
-            flashback_ts: None,
+        Ok(DdlStmt::FlashbackToTimestamp(Box::new(FlashbackToTimestampStmt {
+            flashback_ts,
             flashback_tso,
             tables,
             database_name,
-        })
+        })))
     }
 
     pub(crate) fn parse_optimize_table(&mut self) -> PResult<OptimizeTableStmt> {
@@ -246,15 +228,13 @@ impl<'sql> Parser<'sql> {
             return Err(self.err_here("expected DATABASE or SCHEMA"));
         }
         let if_not_exists = self.parse_if_not_exists()?;
-        let name = self.parse_ident_like_name()?;
+        let name = self.parse_identifier()?;
         let options = self.parse_database_options()?;
         Ok((if_not_exists, name, options))
     }
 
-    /// Parses Go's `ALTER {DATABASE|SCHEMA} [name] option [, option ...]`.
-    /// A missing name means the current default database; `CHARSET` itself is
-    /// deliberately NOT a name-omitting option starter because Go's grammar
-    /// resolves that ambiguous one-word spelling as a database name.
+    /// Go `AlterDatabaseStmt`. Without a name it alters the current
+    /// database. `CHARSET` and `ENCRYPTION` right after `DATABASE` are names.
     pub(crate) fn parse_alter_database(
         &mut self,
     ) -> PResult<(Option<String>, Vec<DatabaseOption>)> {
@@ -264,38 +244,14 @@ impl<'sql> Parser<'sql> {
         } else {
             return Err(self.err_here("expected DATABASE or SCHEMA"));
         }
-        let name = if self.starts_alter_database_option() {
-            None
-        } else {
-            Some(self.parse_ident_like_name()?)
-        };
-        // Go `AlterDatabaseOptionList`'s `"READ" "ONLY" EqOpt
-        // DatabaseReadOnlyOpt` arm (bf712cf67f6): the statement's only
-        // option, `DEFAULT` or the number 0 or 1.
-        if self.is_kw(kw::READ) && self.is_kw_at(1, kw::ONLY) {
-            self.bump();
-            self.bump();
-            if self.is_op("=") {
-                self.bump();
-            }
-            let value = if self.is_kw(kw::DEFAULT) {
-                self.bump();
-                "DEFAULT"
-            } else {
-                let token = self.peek().clone();
-                if token.kind != TokenKind::IntLit {
-                    return Err(self.err_here("expected DEFAULT, 0 or 1 after READ ONLY"));
-                }
-                match token.text.parse::<u64>() {
-                    Ok(0) => "0",
-                    Ok(1) => "1",
-                    _ => return Err(self.err_here("READ ONLY takes DEFAULT, 0 or 1")),
-                }
-            };
-            if value != "DEFAULT" {
-                self.bump();
-            }
-            return Ok((name, vec![DatabaseOption::ReadOnly(value.to_owned())]));
+        let named =
+            self.is_kw(kw::CHARSET) || self.is_kw(kw::ENCRYPTION) || !self.starts_alter_database_option();
+        let name = if named { Some(self.parse_identifier()?) } else { None };
+        if self.is_kw(kw::READ) {
+            self.advance();
+            self.expect_kw(kw::ONLY)?;
+            self.accept_eq();
+            return Ok((name, vec![DatabaseOption::ReadOnly(self.parse_database_read_only()?)]));
         }
         let options = self.parse_database_options()?;
         if options.is_empty() {
@@ -304,10 +260,21 @@ impl<'sql> Parser<'sql> {
         Ok((name, options))
     }
 
+    /// Go `DatabaseReadOnlyOpt`: `DEFAULT`, 0 or 1.
+    fn parse_database_read_only(&mut self) -> PResult<String> {
+        if self.is_kw(kw::DEFAULT) {
+            self.advance();
+            return Ok("DEFAULT".to_owned());
+        }
+        match self.parse_length_num()? {
+            value @ 0..=1 => Ok(value.to_string()),
+            _ => Err(self.err_coded(&crate::parser_errors::ERR_SYNTAX, SYNTAX_ERROR_TEXT)),
+        }
+    }
+
     fn starts_alter_database_option(&self) -> bool {
-        self.is_kw(kw::CHARACTER)
-            || self.is_kw(kw::CHAR)
-            || (self.is_kw(kw::READ) && self.is_kw_at(1, kw::ONLY))
+        self.starts_charset_kw()
+            || self.is_kw(kw::READ)
             || self.is_kw(kw::COLLATE)
             || self.is_kw(kw::DEFAULT)
             || self.is_kw(kw::ENCRYPTION)
@@ -328,121 +295,26 @@ impl<'sql> Parser<'sql> {
                 false
             };
 
-            let option = if self.is_kw(kw::CHARACTER) || self.is_kw(kw::CHAR) {
-                self.advance();
-                if self.is_kw(kw::SET) {
-                    self.advance();
-                }
-                if self.is_op("=") {
-                    self.advance();
-                }
-                let raw = self.parse_table_option_word()?;
-                let name = field_type::canonical_field_charset(&raw)
-                    .ok_or_else(|| {
-                        self.err_coded(
-                            &crate::parser_errors::ERR_UNKNOWN_CHARACTER_SET,
-                            &format!("Unknown character set: '{raw}'"),
-                        )
-                    })?
-                    .to_owned();
-                DatabaseOption::CharacterSet(name)
-            } else if self.is_kw(kw::CHARSET) {
-                self.advance();
-                if self.is_op("=") {
-                    self.advance();
-                }
-                let raw = self.parse_table_option_word()?;
-                let name = field_type::canonical_field_charset(&raw)
-                    .ok_or_else(|| {
-                        self.err_coded(
-                            &crate::parser_errors::ERR_UNKNOWN_CHARACTER_SET,
-                            &format!("Unknown character set: '{raw}'"),
-                        )
-                    })?
-                    .to_owned();
-                DatabaseOption::CharacterSet(name)
+            let option = if self.starts_charset_kw() {
+                self.parse_charset_kw()?;
+                self.accept_eq();
+                DatabaseOption::CharacterSet(self.parse_charset_name()?)
             } else if self.is_kw(kw::COLLATE) {
                 self.advance();
-                if self.is_op("=") {
-                    self.advance();
-                }
-                let raw = self.parse_table_option_word()?;
-                let collation = collation_name(&raw).ok_or_else(|| {
-                    self.err_coded(
-                        &tidb_charset::charset_errors::ERR_UNKNOWN_COLLATION,
-                        &format!("Unknown collation: '{raw}'"),
-                    )
-                })?;
-                DatabaseOption::Collate(collation.to_owned())
+                self.accept_eq();
+                DatabaseOption::Collate(self.parse_collation_name()?.to_owned())
             } else if self.is_kw(kw::ENCRYPTION) {
                 self.advance();
-                if self.is_op("=") {
-                    self.advance();
-                }
-                let token = self.peek().clone();
-                if token.kind != TokenKind::Str {
-                    return Err(self.err_here("expected a string literal after ENCRYPTION"));
-                }
-                self.advance();
-                let value = self.decode_string(&token.text);
-                if !matches!(value.as_str(), "Y" | "y" | "N" | "n") {
-                    return Err(self.err_coded(
-                        &crate::parser_errors::ERR_WRONG_VALUE,
-                        &format!("Incorrect argument (should be Y or N) value: '{value}'"),
-                    ));
-                }
-                DatabaseOption::Encryption(value)
+                self.accept_eq();
+                DatabaseOption::Encryption(self.parse_encryption_opt()?)
             } else if self.is_kw(kw::PLACEMENT) {
+                DatabaseOption::PlacementPolicy(self.parse_placement_policy_option()?)
+            } else if self.is_kw(kw::SET) && !had_default {
                 self.advance();
-                if self.is_kw(kw::POLICY) {
-                    self.advance();
-                }
-                let name = if self.is_kw(kw::SET) && self.is_kw_at(1, kw::DEFAULT) {
-                    self.advance();
-                    self.advance();
-                    "DEFAULT".to_owned()
-                } else {
-                    if self.is_op("=") {
-                        self.advance();
-                    }
-                    if self.is_kw(kw::DEFAULT) {
-                        self.advance();
-                        "DEFAULT".to_owned()
-                    } else {
-                        self.parse_any_token_name()
-                    }
-                };
-                DatabaseOption::PlacementPolicy(name)
-            } else if self.is_kw(kw::SET) && self.is_kw_at(1, kw::TIFLASH) {
-                self.advance();
-                self.advance();
+                self.expect_kw(kw::TIFLASH)?;
                 self.expect_kw(kw::REPLICA)?;
-                let token = self.peek().clone();
-                if token.kind != TokenKind::IntLit {
-                    return Err(self.err_here("expected an integer after SET TIFLASH REPLICA"));
-                }
-                self.advance();
-                let count = token
-                    .text
-                    .parse()
-                    .map_err(|_| self.err_here("TIFLASH replica count is out of range"))?;
-                let mut labels = Vec::new();
-                if self.is_kw(kw::LOCATION) {
-                    self.advance();
-                    self.expect_kw(kw::LABELS)?;
-                    loop {
-                        let token = self.peek().clone();
-                        if token.kind != TokenKind::Str {
-                            return Err(self.err_here("expected a TiFlash location label string"));
-                        }
-                        self.advance();
-                        labels.push(self.decode_string(&token.text));
-                        if !self.is_op(",") {
-                            break;
-                        }
-                        self.advance();
-                    }
-                }
+                let count = self.parse_length_num()?;
+                let labels = self.parse_location_labels()?;
                 DatabaseOption::SetTiFlashReplica { count, labels }
             } else if had_default {
                 return Err(self.err_here(
@@ -456,10 +328,22 @@ impl<'sql> Parser<'sql> {
         Ok(options)
     }
 
-    /// Parses Go's standalone `LOCK TABLE[S]` grammar from
-    /// `set_explain_parser.go`. The source parser deliberately accepts a
-    /// missing mode and leaves Go's zero-value `TableLockNone` in the AST,
-    /// which canonical restore then prints as `NONE`.
+    /// Go `LocationLabelList`.
+    fn parse_location_labels(&mut self) -> PResult<Vec<String>> {
+        let mut labels = Vec::new();
+        if self.is_kw(kw::LOCATION) {
+            self.advance();
+            self.expect_kw(kw::LABELS)?;
+            labels.push(self.parse_string_lit()?);
+            while self.is_op(",") {
+                self.advance();
+                labels.push(self.parse_string_lit()?);
+            }
+        }
+        Ok(labels)
+    }
+
+    /// Go `LockTablesStmt`.
     pub(crate) fn parse_lock_tables(&mut self) -> PResult<Vec<TableLock>> {
         self.expect_kw(kw::LOCK)?;
         if self.is_kw(kw::TABLES) {
@@ -476,61 +360,25 @@ impl<'sql> Parser<'sql> {
         Ok(locks)
     }
 
-    /// Parses one `table_name READ [LOCAL] | WRITE [LOCAL]` lock element.
-    ///
-    /// This intentionally has no `else` error arm after the table path. Go's
-    /// `parseTableLock` returns its zero-value lock type when no mode follows,
-    /// and `TableLockType::NONE` is observable in the restored SQL.
+    /// Go `TableLock`: a table name and `READ [LOCAL]` or `WRITE [LOCAL]`.
     fn parse_table_lock(&mut self) -> PResult<TableLock> {
-        let table = self.parse_lock_table_path()?;
-        let lock_type = if self.is_kw(kw::READ) {
+        let table = self.parse_table_name()?;
+        let read = self.is_kw(kw::READ);
+        if !read && !self.is_kw(kw::WRITE) {
+            return Err(self.err_here("expected READ or WRITE"));
+        }
+        self.advance();
+        let local = self.is_kw(kw::LOCAL);
+        if local {
             self.advance();
-            if self.is_kw(kw::LOCAL) {
-                self.advance();
-                TableLockType::READ_LOCAL
-            } else {
-                TableLockType::READ
-            }
-        } else if self.is_kw(kw::WRITE) {
-            self.advance();
-            if self.is_kw(kw::LOCAL) {
-                self.advance();
-                TableLockType::WRITE_LOCAL
-            } else {
-                TableLockType::WRITE
-            }
-        } else {
-            TableLockType::NONE
+        }
+        let lock_type = match (read, local) {
+            (true, false) => TableLockType::READ,
+            (true, true) => TableLockType::READ_LOCAL,
+            (false, false) => TableLockType::WRITE,
+            (false, true) => TableLockType::WRITE_LOCAL,
         };
         Ok(TableLock { table, lock_type })
-    }
-
-    /// Direct equivalent of Go's `parseTableName` for the narrow table-lock
-    /// grammar. Unlike ordinary Rust name paths, Go allows any keyword token
-    /// in this unambiguous table-name slot and accepts `*.table` too.
-    fn parse_lock_table_path(&mut self) -> PResult<tidb_ast::NamePath> {
-        if self.is_op("*") && self.is_op_at(1, ".") {
-            self.advance();
-            self.advance();
-            return Ok(tidb_ast::name_path([tidb_ast::Name::new_inline("*"), self.parse_lock_table_name()?]));
-        }
-
-        let mut table = tidb_ast::NamePath::new();
-        table.push(self.parse_lock_table_name()?);
-        if self.is_op(".") {
-            self.advance();
-            table.push(self.parse_lock_table_name()?);
-        }
-        Ok(table)
-    }
-
-    fn parse_lock_table_name(&mut self) -> PResult<tidb_ast::Name> {
-        match self.peek().kind {
-            TokenKind::Ident | TokenKind::Keyword | TokenKind::CharsetIntroducer => {
-                Ok(tidb_ast::Name::new(&*self.bump().text))
-            }
-            _ => Err(self.err_here("expected LOCK TABLES table name")),
-        }
     }
 
     /// Parses Go's `UNLOCK TABLE[S]` grammar from `admin_stmt_parser.go`.
@@ -544,10 +392,7 @@ impl<'sql> Parser<'sql> {
         }
     }
 
-    /// Parses Go's `DROP [HYPO] INDEX [IF EXISTS] name ON table` grammar,
-    /// including its shared two-slot `ALGORITHM` / `LOCK` suffix. `DEFAULT`
-    /// suffixes intentionally become absent because Go's AST restore omits
-    /// them; `HYPO` is retained structurally but likewise omitted on restore.
+    /// Go `DropIndexStmt`.
     pub(crate) fn parse_drop_index(&mut self) -> PResult<DropIndexStmt> {
         self.expect_kw(kw::DROP)?;
         let is_hypo = if self.is_kw(kw::HYPO) {
@@ -558,75 +403,21 @@ impl<'sql> Parser<'sql> {
         };
         self.expect_kw(kw::INDEX)?;
         let if_exists = self.parse_if_exists()?;
-        let name = self.bumped_table_name();
+        let name = self.parse_identifier()?;
         self.expect_kw(kw::ON)?;
         let table = self.parse_table_name()?;
-        let (algorithm, lock) = self.parse_drop_index_lock_and_algorithm()?;
+        let online = if is_hypo {
+            tidb_ast::IndexOnlineDdl::default()
+        } else {
+            self.parse_index_online_ddl()?
+        };
         Ok(DropIndexStmt {
             is_hypo,
             if_exists,
             name,
             table,
-            algorithm,
-            lock,
+            online,
         })
-    }
-
-    /// Direct source translation of Go's `parseIndexLockAndAlgorithm`: its
-    /// two passes intentionally allow either source order and overwrite a
-    /// repeated characteristic with the later one, while restore emits the
-    /// fixed algorithm-then-lock order.
-    fn parse_drop_index_lock_and_algorithm(
-        &mut self,
-    ) -> PResult<(Option<DropIndexAlgorithm>, Option<DropIndexLock>)> {
-        let mut algorithm = None;
-        let mut lock = None;
-        for _ in 0..2 {
-            if self.is_kw(kw::ALGORITHM) {
-                self.advance();
-                if self.is_op("=") {
-                    self.advance();
-                }
-                algorithm = if self.is_kw(kw::DEFAULT) {
-                    self.advance();
-                    None
-                } else if self.is_kw(kw::INPLACE) {
-                    self.advance();
-                    Some(DropIndexAlgorithm::Inplace)
-                } else if self.is_kw(kw::COPY) {
-                    self.advance();
-                    Some(DropIndexAlgorithm::Copy)
-                } else if self.is_kw(kw::INSTANT) {
-                    self.advance();
-                    Some(DropIndexAlgorithm::Instant)
-                } else {
-                    return Err(self.err_here("expected DROP INDEX algorithm"));
-                };
-            } else if self.is_kw(kw::LOCK) {
-                self.advance();
-                if self.is_op("=") {
-                    self.advance();
-                }
-                lock = if self.is_kw(kw::DEFAULT) {
-                    self.advance();
-                    None
-                } else if self.is_kw(kw::NONE) {
-                    self.advance();
-                    Some(DropIndexLock::None)
-                } else if self.is_kw(kw::SHARED) {
-                    self.advance();
-                    Some(DropIndexLock::Shared)
-                } else if self.is_kw(kw::EXCLUSIVE) {
-                    self.advance();
-                    Some(DropIndexLock::Exclusive)
-                } else {
-                    return Err(self.err_here("expected DROP INDEX lock"));
-                };
-            } else {
-                break;
-            }
-        }
-        Ok((algorithm, lock))
     }
 
     /// Parses Go's standalone region-management grammar:
@@ -648,7 +439,7 @@ impl<'sql> Parser<'sql> {
             false
         };
         self.expect_kw(kw::TABLE)?;
-        let table = self.parse_name_path()?;
+        let table = self.parse_table_name()?;
         let partitions = if self.is_kw(kw::PARTITION) {
             self.advance();
             self.parse_split_partition_names()?
@@ -657,7 +448,7 @@ impl<'sql> Parser<'sql> {
         };
         let index = if self.is_kw(kw::INDEX) {
             self.advance();
-            Some(self.parse_name_or_keyword()?)
+            Some(self.parse_identifier()?).filter(|name| !name.is_empty())
         } else {
             None
         };
@@ -672,123 +463,67 @@ impl<'sql> Parser<'sql> {
         })
     }
 
-    /// Parses the exact parenthesized partition-name list used by standalone
-    /// `SPLIT ... TABLE`.  Go's hand parser accepts identifier-like names in
-    /// this one grammar, unlike the stricter DML table-reference partition
-    /// helper.
     fn parse_split_partition_names(&mut self) -> PResult<Vec<String>> {
         self.expect_op("(")?;
-        let mut names = vec![self.parse_name_or_keyword()?];
-        while self.is_op(",") {
-            self.advance();
-            names.push(self.parse_name_or_keyword()?);
-        }
+        let names = self.parse_identifier_list()?;
         self.expect_op(")")?;
         Ok(names)
     }
 
-    /// Parses the common Go `SplitOption` grammar without converting a split
-    /// tuple into `Expr::Row`: the AST's own restore has a distinct ordinary
-    /// parenthesized tuple representation.
+    /// Go `SplitOption`.
     fn parse_split_option(&mut self) -> PResult<SplitOption> {
-        self.parse_split_option_shape(true, false)
-    }
-
-    fn parse_create_table_split_option(&mut self) -> PResult<SplitOption> {
-        self.parse_split_option_shape(false, true)
-    }
-
-    fn parse_split_option_shape(
-        &mut self,
-        allow_empty_bounds: bool,
-        require_parenthesized: bool,
-    ) -> PResult<SplitOption> {
-        if self.is_kw(kw::BY) {
-            self.advance();
-            let mut points = vec![self.parse_split_tuple(false, require_parenthesized)?];
-            while self.is_op(",") {
-                self.advance();
-                points.push(self.parse_split_tuple(false, require_parenthesized)?);
-            }
-            Ok(SplitOption::By(points))
-        } else if self.is_kw(kw::BETWEEN) {
-            self.advance();
-            let lower = self.parse_split_tuple(allow_empty_bounds, require_parenthesized)?;
-            self.expect_kw(kw::AND)?;
-            let upper = self.parse_split_tuple(allow_empty_bounds, require_parenthesized)?;
-            self.expect_kw(kw::REGIONS)?;
-            let regions = self.parse_split_region_count()?;
-            Ok(SplitOption::Between {
-                lower,
-                upper,
-                regions,
-            })
-        } else {
-            Ok(SplitOption::Between {
-                lower: Vec::new(),
-                upper: Vec::new(),
-                regions: 0,
-            })
-        }
-    }
-
-    fn parse_split_region_count(&mut self) -> PResult<i64> {
-        let negative = if self.is_op("-") {
-            self.advance();
-            true
-        } else {
-            if self.is_op("+") {
-                self.advance();
-            }
-            false
-        };
-        let token = self.peek().clone();
-        if token.kind != TokenKind::IntLit {
-            return Err(self.err_here("expected split region count"));
+        if !self.is_kw(kw::BY) {
+            return self.parse_split_between();
         }
         self.advance();
-        let magnitude = token
-            .text
-            .parse::<u64>()
-            .map_err(|_| self.err_here("split region count out of range"))?;
-        if negative {
-            if magnitude == (i64::MAX as u64) + 1 {
-                Ok(i64::MIN)
-            } else {
-                i64::try_from(magnitude)
-                    .map(|value| -value)
-                    .map_err(|_| self.err_here("split region count out of range"))
-            }
-        } else {
-            i64::try_from(magnitude).map_err(|_| self.err_here("split region count out of range"))
-        }
-    }
-
-    /// Parses one split-key tuple.  Empty tuples are valid only in `BETWEEN`
-    /// bounds; `BY ()` is a genuine parser error in Go.
-    fn parse_split_tuple(
-        &mut self,
-        allow_empty: bool,
-        require_parenthesized: bool,
-    ) -> PResult<Vec<tidb_ast::Expr>> {
-        if !self.is_op("(") {
-            if require_parenthesized {
-                return Err(self.err_here("expected parenthesized split key values"));
-            }
-            return Ok(vec![self.parse_expr(prec::NONE)?]);
-        }
-        self.expect_op("(")?;
-        if self.is_op(")") {
-            if !allow_empty {
-                return Err(self.err_here("expected split key value"));
-            }
-            self.advance();
-            return Ok(Vec::new());
-        }
-        let mut values = vec![self.parse_expr(prec::NONE)?];
+        let mut points = vec![self.parse_row_value()?];
         while self.is_op(",") {
             self.advance();
-            values.push(self.parse_expr(prec::NONE)?);
+            points.push(self.parse_row_value()?);
+        }
+        Ok(SplitOption::By(points))
+    }
+
+    /// Go `SplitOptionBetween`.
+    fn parse_split_between(&mut self) -> PResult<SplitOption> {
+        self.expect_kw(kw::BETWEEN)?;
+        let lower = self.parse_row_value()?;
+        self.expect_kw(kw::AND)?;
+        let upper = self.parse_row_value()?;
+        self.expect_kw(kw::REGIONS)?;
+        let regions = self.parse_int64_num()?;
+        Ok(SplitOption::Between {
+            lower,
+            upper,
+            regions,
+        })
+    }
+
+    /// Go `SplitIndexOption` after its `SPLIT`.
+    fn parse_split_index_option(&mut self) -> PResult<(tidb_ast::SplitTarget, SplitOption)> {
+        let target = if self.is_kw(kw::PRIMARY) {
+            self.advance();
+            self.expect_kw(kw::KEY)?;
+            tidb_ast::SplitTarget::PrimaryKey
+        } else if self.is_kw(kw::INDEX) {
+            self.advance();
+            tidb_ast::SplitTarget::Index(self.parse_identifier()?)
+        } else {
+            tidb_ast::SplitTarget::Table
+        };
+        Ok((target, self.parse_split_between()?))
+    }
+
+    /// Go `RowValue`: a parenthesized list of values, possibly empty.
+    fn parse_row_value(&mut self) -> PResult<Vec<tidb_ast::Expr>> {
+        self.expect_op("(")?;
+        let mut values = Vec::new();
+        if !self.is_op(")") {
+            values.push(self.parse_expr_or_default()?);
+            while self.is_op(",") {
+                self.advance();
+                values.push(self.parse_expr_or_default()?);
+            }
         }
         self.expect_op(")")?;
         Ok(values)
@@ -836,9 +571,6 @@ impl<'sql> Parser<'sql> {
         let algorithm = if self.is_kw(kw::ALGORITHM) {
             self.advance();
             self.expect_op("=")?;
-            // This intentionally mirrors Go's hand parser: any algorithm
-            // spelling other than MERGE/TEMPTABLE is stored as the
-            // UNDEFINED default and therefore restores as UNDEFINED.
             if self.is_kw(kw::MERGE) {
                 self.advance();
                 ViewAlgorithm::MERGE
@@ -846,7 +578,7 @@ impl<'sql> Parser<'sql> {
                 self.advance();
                 ViewAlgorithm::TEMPTABLE
             } else {
-                self.advance();
+                self.expect_kw(kw::UNDEFINED)?;
                 ViewAlgorithm::UNDEFINED
             }
         } else {
@@ -877,12 +609,12 @@ impl<'sql> Parser<'sql> {
             ViewSecurity::DEFINER
         };
         self.expect_kw(kw::VIEW)?;
-        let name = self.parse_name_path()?;
+        let name = self.parse_table_name()?;
         let mut columns = Vec::new();
         if self.is_op("(") {
             self.advance();
             loop {
-                columns.push(self.parse_name_or_keyword()?);
+                columns.push(self.parse_identifier()?);
                 if self.is_op(",") {
                     self.advance();
                 } else {
@@ -893,19 +625,18 @@ impl<'sql> Parser<'sql> {
         }
         self.expect_kw(kw::AS)?;
         let query = self.parse_create_view_select()?;
-        // Go `parseCreateViewStmt`: `WITH [LOCAL] [CASCADED] CHECK OPTION`;
-        // CASCADED is the default, and only LOCAL changes it.
+        // Go `ViewCheckOption`, `CASCADED` without a word.
         let check_option = if self.is_kw(kw::WITH) {
             self.advance();
             let option = if self.is_kw(kw::LOCAL) {
                 self.advance();
                 ViewCheckOption::LOCAL
             } else {
+                if self.is_kw(kw::CASCADED) {
+                    self.advance();
+                }
                 ViewCheckOption::CASCADED
             };
-            if self.is_kw(kw::CASCADED) {
-                self.advance();
-            }
             self.expect_kw(kw::CHECK)?;
             self.expect_kw(kw::OPTION)?;
             option
@@ -929,33 +660,31 @@ impl<'sql> Parser<'sql> {
             check_option,
         })
     }
-    /// Direct translation of Go's mandatory global-temporary `ON COMMIT`
-    /// tail. Go's AST carries only the DELETE/PRESERVE boolean, so preserving
-    /// it here is sufficient for byte-identical restore while executor support
-    /// remains intentionally absent.
+    /// Go `OnCommitOpt`, which a table has just when it is global temporary:
+    /// whether the rows go at commit.
     fn parse_global_temporary_on_commit(
         &mut self,
         temporary: CreateTableTemporary,
     ) -> PResult<bool> {
-        if temporary != CreateTableTemporary::Global {
-            if self.is_kw(kw::ON) {
-                return Err(self.err_here("ON COMMIT requires GLOBAL TEMPORARY TABLE"));
+        let on_commit = if self.is_kw(kw::ON) {
+            self.advance();
+            self.expect_kw(kw::COMMIT)?;
+            let delete = self.is_kw(kw::DELETE);
+            if !delete && !self.is_kw(kw::PRESERVE) {
+                return Err(self.err_here("expected DELETE or PRESERVE after ON COMMIT"));
             }
-            return Ok(false);
-        }
-        self.expect_kw(kw::ON)?;
-        self.expect_kw(kw::COMMIT)?;
-        if self.is_kw(kw::DELETE) {
             self.advance();
             self.expect_kw(kw::ROWS)?;
-            Ok(true)
-        } else if self.is_kw(kw::PRESERVE) {
-            self.advance();
-            self.expect_kw(kw::ROWS)?;
-            Ok(false)
+            Some(delete)
         } else {
-            Err(self.err_here("expected DELETE or PRESERVE after ON COMMIT"))
+            None
+        };
+        if on_commit.is_some() != (temporary == CreateTableTemporary::Global) && self.at_statement_end() {
+            return Err(self.err_action(
+                "GLOBAL TEMPORARY and ON COMMIT DELETE ROWS must appear together",
+            ));
         }
+        Ok(on_commit.unwrap_or(false))
     }
 
     /// Parses `ALTER TABLE name` followed by an ordered list of actions:
@@ -979,7 +708,6 @@ impl<'sql> Parser<'sql> {
             self.advance();
         }
         self.expect_kw(kw::TABLE)?;
-        let name_start = self.pos;
         let name = self.parse_table_name()?;
         if self.is_kw(kw::ANALYZE) {
             return self.parse_alter_analyze_partition(name);
@@ -987,32 +715,7 @@ impl<'sql> Parser<'sql> {
         if self.is_kw(kw::COMPACT) {
             return self.parse_compact_table_stmt(name);
         }
-        let spec_start = self.pos;
         let alter = self.parse_alter_table_after_name(name)?;
-        if alter.actions.last().is_some_and(is_affinity_policy) {
-            // Go master's TableName requires Identifier in each name slot
-            // (or * as the schema). The shared hand parser also accepts
-            // strings and variables, which lose their token kind in the AST.
-            for pos in (name_start..spec_start).step_by(2) {
-                let token = &self.toks[pos];
-                if pos == name_start && token.kind == TokenKind::Op && token.text == "*" {
-                    continue;
-                }
-                if !crate::is_name_or_keyword(token) {
-                    return Err(crate::ParseError {
-                        offset: token.end_offset,
-                        near_offset: token.offset,
-                        ..self.err_here("expected identifier")
-                    });
-                }
-            }
-            if alter.name.len() == 2 && alter.name[0].ends_with(' ') {
-                return Err(self.err_coded(
-                    &crate::parser_errors::ERR_WRONG_DB_NAME,
-                    &format!("Incorrect database name '{}'", alter.name[0]),
-                ));
-            }
-        }
         Ok(Stmt::Ddl(tidb_ast::NodeBox::new(
             tidb_ast::DdlStmt::AlterTable(Box::new(alter)),
         )))
@@ -1021,10 +724,10 @@ impl<'sql> Parser<'sql> {
     fn parse_alter_analyze_partition(&mut self, table: tidb_ast::NamePath) -> PResult<Stmt> {
         self.expect_kw(kw::ANALYZE)?;
         self.expect_kw(kw::PARTITION)?;
-        let partitions = self.parse_ident_like_name_list()?;
+        let partitions = self.parse_identifier_list()?;
         let target = if self.is_kw(kw::INDEX) {
             self.advance();
-            tidb_ast::AnalyzeTarget::Index(self.parse_ident_like_name_list()?)
+            tidb_ast::AnalyzeTarget::Index(self.parse_index_name_list()?)
         } else {
             tidb_ast::AnalyzeTarget::Default
         };
@@ -1040,38 +743,20 @@ impl<'sql> Parser<'sql> {
         )))
     }
 
-    /// Go `parseCompactTableStmt`: `ALTER TABLE name COMPACT [PARTITION p
-    /// [, p ...]] [TIFLASH | TIKV [REPLICA]]`, its own statement node.
+    /// `ALTER TABLE name COMPACT [PARTITION PartitionNameList] [TIFLASH
+    /// REPLICA]`, a statement of its own.
     fn parse_compact_table_stmt(&mut self, name: tidb_ast::NamePath) -> PResult<Stmt> {
-        // `COMPACT`.
-        self.advance();
-        let mut partitions = Vec::new();
-        if self.is_kw(kw::PARTITION) {
+        self.expect_kw(kw::COMPACT)?;
+        let partitions = if self.is_kw(kw::PARTITION) {
             self.advance();
-            partitions.push(self.parse_ident_like_name()?);
-            while self.is_op(",") {
-                self.advance();
-                partitions.push(self.parse_ident_like_name()?);
-            }
-        }
+            self.parse_identifier_list()?
+        } else {
+            Vec::new()
+        };
         let replica_kind = if self.is_kw(kw::TIFLASH) {
             self.advance();
-            if self.is_kw(kw::REPLICA) {
-                self.advance();
-            }
+            self.expect_kw(kw::REPLICA)?;
             CompactReplicaKind::TiFlash
-        // `TIKV` is an identifier-class token in this lexer (unlike
-        // Go's hand-parser `IsKeyword("TIKV")` abstraction), so match
-        // its token text at this grammar-owned boundary.
-        } else if self.peek().kind == TokenKind::Ident
-            && self.peek().end_offset - self.peek().offset == 4
-            && self.peek().text.eq_ignore_ascii_case("TIKV")
-        {
-            self.advance();
-            if self.is_kw(kw::REPLICA) {
-                self.advance();
-            }
-            CompactReplicaKind::TiKv
         } else {
             CompactReplicaKind::All
         };
@@ -1084,105 +769,63 @@ impl<'sql> Parser<'sql> {
         ))))
     }
 
+    /// Go `AffinityPolicyLiteral`: an identifier, which must be the bare word
+    /// `AFFINITY_POLICY`, and a string.
     pub(crate) fn parse_affinity_policy_literal(&mut self) -> PResult<String> {
-        if !self.is_word_at(0, "AFFINITY_POLICY") {
+        if self.peek().kind != TokenKind::Ident {
             return Err(self.err_here("expected AFFINITY_POLICY"));
         }
+        let token = self.peek();
+        let named = token.text.eq_ignore_ascii_case("AFFINITY_POLICY")
+            && !matches!(self.source.as_bytes().get(token.offset), Some(b'`' | b'"'));
         self.advance();
-        if self.is_op("=") {
-            self.advance();
+        self.accept_eq();
+        let policy = self.parse_table_option_string("AFFINITY_POLICY")?;
+        if !named {
+            return Err(self.err_action("expected AFFINITY_POLICY"));
         }
-        let token = self.peek().clone();
-        if token.kind != TokenKind::Str {
-            return Err(self.err_here("expected AFFINITY_POLICY string literal"));
-        }
-        self.advance();
-        Ok(self.decode_string(&token.text))
+        Ok(policy)
     }
 
+    /// Go `AlterTableSpecListOpt AlterTableSpecSingleOpt`: specifications
+    /// separated by commas, then, without a comma, one that a statement holds
+    /// at most once.
     fn parse_alter_table_after_name(&mut self, name: tidb_ast::NamePath) -> PResult<AlterTableStmt> {
         let mut actions = Vec::new();
-        let Some(action) = self.parse_alter_table_action()? else {
-            return Ok(AlterTableStmt { name, actions });
-        };
-        let terminal = matches!(
-            action,
-            AlterTableAction::Partition(
-                AlterPartitionAction::RemovePartitioning | AlterPartitionAction::Repartition(_)
-            )
-        ) || is_affinity_policy(&action);
-        actions.push(action);
-
-        if terminal {
-            return Ok(AlterTableStmt { name, actions });
-        }
-
-        loop {
-            if self.is_op(",") {
+        let mut expects_action = !self.at_statement_end() && !self.starts_alter_table_spec_single();
+        while expects_action {
+            if self.starts_alter_table_spec_single() {
+                return Err(self.err_here("expected ALTER TABLE action after comma"));
+            }
+            let action = self
+                .parse_alter_table_action()?
+                .ok_or_else(|| self.err_in_phrases(ALTER_TABLE_HEADS, "expected ALTER TABLE action"))?;
+            actions.push(action);
+            expects_action = self.is_op(",");
+            if expects_action {
                 self.advance();
-                // REMOVE PARTITIONING is Go's terminal AlterTablePartitionOpt
-                // and is rejected after a comma by the source grammar.
-                if self.is_kw(kw::REMOVE) {
-                    return Err(self.err_here("REMOVE PARTITIONING must not follow a comma"));
-                }
-                if self.is_kw(kw::PARTITION) && self.is_kw_at(1, kw::BY) {
-                    return Err(self.err_here("PARTITION BY must not follow a comma"));
-                }
-                if self.is_kw(kw::COMPACT) {
-                    return Err(self.err_here("COMPACT must be the only ALTER TABLE action"));
-                }
-                if self.is_word_at(0, "AFFINITY_POLICY") {
-                    return Err(self.err_here("AFFINITY_POLICY must not follow a comma"));
-                }
-                let Some(action) = self.parse_alter_table_action()? else {
-                    return Err(self.err_here("expected ALTER TABLE action after comma"));
-                };
-                if is_affinity_policy(&action) {
-                    return Err(self.err_here("AFFINITY_POLICY must not follow a comma"));
-                }
-                let terminal = matches!(
-                    action,
-                    AlterTableAction::Partition(
-                        AlterPartitionAction::RemovePartitioning
-                            | AlterPartitionAction::Repartition(_)
-                    )
-                );
-                actions.push(action);
-                if terminal {
-                    break;
-                }
-                continue;
             }
-
-            // Go permits this terminal partition option without the ordinary
-            // comma separator and restores it with one space.
-            if self.is_kw(kw::REMOVE) || (self.is_kw(kw::PARTITION) && self.is_kw_at(1, kw::BY)) {
-                let action = self
-                    .parse_alter_table_action()?
-                    .expect("REMOVE was recognized as an ALTER TABLE action");
-                actions.push(action);
-            } else if self.is_kw(kw::PARTITION) || self.is_word_at(0, "AFFINITY_POLICY") {
-                // Go's AlterTableSpecSingleOpt accepts partition options and
-                // AFFINITY_POLICY directly after AlterTableSpecList without a
-                // comma. AFFINITY_POLICY allows at most one leading ALGORITHM.
-                let action = self
-                    .parse_alter_table_action()?
-                    .expect("PARTITION or AFFINITY_POLICY was recognized as an ALTER TABLE action");
-                if is_affinity_policy(&action)
-                    && (actions.len() > 1
-                        || (actions.len() == 1
-                            && !matches!(actions[0], AlterTableAction::Algorithm(_))))
-                {
-                    return Err(
-                        self.err_action("AFFINITY_POLICY must be the only ALTER TABLE action"),
-                    );
-                }
-                actions.push(action);
-            }
-            break;
         }
-
+        if self.starts_alter_table_spec_single() {
+            let action = self
+                .parse_alter_table_action()?
+                .ok_or_else(|| self.err_in_phrases(ALTER_TABLE_HEADS, "expected ALTER TABLE action"))?;
+            if is_affinity_policy(&action)
+                && !matches!(actions.as_slice(), [] | [AlterTableAction::Algorithm(_)])
+            {
+                return Err(self.err_action("AFFINITY_POLICY must be the only ALTER TABLE action"));
+            }
+            actions.push(action);
+        }
         Ok(AlterTableStmt { name, actions })
+    }
+
+    /// Whether Go's `AlterTableSpecSingleOpt` starts here.
+    fn starts_alter_table_spec_single(&self) -> bool {
+        self.peek().kind == TokenKind::Ident
+            || [kw::PARTITION, kw::REMOVE, kw::REORGANIZE, kw::SPLIT, kw::MERGE]
+                .iter()
+                .any(|&word| self.is_kw(word))
     }
 
     /// Parses exactly one typed `ALTER TABLE` action. `None` is a strict
@@ -1220,47 +863,11 @@ impl<'sql> Parser<'sql> {
             action
         } else if let Some(action) = alter::ttl::parse(self)? {
             action
-        } else if let Some(action) = alter::auto_id_options::parse(self)? {
-            action
-        } else if self.is_kw(kw::FORCE) {
+        } else if self.is_kw(kw::FORCE) && !self.starts_table_option() {
             self.advance();
             AlterTableAction::Force
         } else if self.is_kw(kw::ALGORITHM) {
-            let keyword = self.bump();
-            self.accept_optional_equals();
-            let token = self.peek().clone();
-            if !matches!(token.kind, TokenKind::Ident | TokenKind::Keyword) {
-                return Err(self.err_here("expected ALTER TABLE algorithm"));
-            }
-            self.advance();
-            // Go master's AlgorithmClause takes an identifier (including
-            // a quoted keyword) to ErrUnknownAlterAlgorithm with $1.
-            if token.kind == TokenKind::Ident
-                && (self.is_word_at(0, "AFFINITY_POLICY")
-                    || (self.is_kw(kw::PARTITION) && self.is_word_at(2, "AFFINITY_POLICY")))
-            {
-                return Err(self.err_coded(
-                    &crate::parser_errors::ERR_UNKNOWN_ALTER_ALGORITHM,
-                    &format!("Unknown ALGORITHM '{}'", keyword.text),
-                ));
-            }
-            let algorithm = match crate::ascii_upper(&token.text).as_bytes() {
-                b"DEFAULT" => AlterTableAlgorithm::Default,
-                b"COPY" => AlterTableAlgorithm::Copy,
-                b"INPLACE" => AlterTableAlgorithm::Inplace,
-                b"INSTANT" => AlterTableAlgorithm::Instant,
-                _ => {
-                    // Go `AlgorithmClause`'s identifier arm
-                    // (parser.y:3188-3192): `ErrUnknownAlterAlgorithm` is
-                    // `terror.ClassParser.NewStd(mysql.ErrUnknownAlterAlgorithm)`
-                    // — `[parser:1800]`, the name as written.
-                    return Err(self.err_coded(
-                        &crate::parser_errors::ERR_UNKNOWN_ALTER_ALGORITHM,
-                        &format!("Unknown ALGORITHM '{}'", token.text),
-                    ));
-                }
-            };
-            AlterTableAction::Algorithm(algorithm)
+            AlterTableAction::Algorithm(self.parse_algorithm_clause()?)
         } else if self.is_kw(kw::READ) {
             self.advance();
             let read_only = if self.is_kw(kw::ONLY) {
@@ -1315,7 +922,7 @@ impl<'sql> Parser<'sql> {
                 Some(self.decode_string(&token.text))
             };
             AlterTableAction::SetAttributes(tidb_ast::AttributesSpec { attributes })
-        } else if self.is_word_at(0, "AFFINITY_POLICY") {
+        } else if self.peek().kind == TokenKind::Ident {
             let policy = self.parse_affinity_policy_literal()?;
             AlterTableAction::SetAffinityPolicy {
                 policy,
@@ -1355,7 +962,7 @@ impl<'sql> Parser<'sql> {
             self.advance();
             self.advance();
             let if_not_exists = self.parse_if_not_exists()?;
-            let name = self.parse_ident_like_name()?;
+            let name = self.parse_identifier()?;
             let stats_type = if self.is_kw(kw::CARDINALITY) {
                 self.advance();
                 tidb_ast::ExtendedStatsType::Cardinality
@@ -1371,10 +978,10 @@ impl<'sql> Parser<'sql> {
                 ));
             };
             self.expect_op("(")?;
-            let mut columns = vec![self.parse_ident_like_name()?];
+            let mut columns = vec![self.parse_column_name()?];
             while self.is_op(",") {
                 self.advance();
-                columns.push(self.parse_ident_like_name()?);
+                columns.push(self.parse_column_name()?);
             }
             self.expect_op(")")?;
             AlterTableAction::AddStatistics {
@@ -1388,163 +995,46 @@ impl<'sql> Parser<'sql> {
             self.advance();
             AlterTableAction::DropStatistics {
                 if_exists: self.parse_if_exists()?,
-                name: self.parse_ident_like_name()?,
+                name: self.parse_identifier()?,
             }
         } else if self.is_kw(kw::ADD) {
             self.advance();
-            if self.is_kw(kw::PARTITION) {
-                unreachable!("partition action was consumed by ddl_partition")
+            // Unlike in CREATE TABLE, VECTOR and COLUMNAR name no column here.
+            if self.is_table_constraint_start()
+                || self.is_kw(kw::VECTOR)
+                || self.is_kw(kw::COLUMNAR)
+            {
+                match self.parse_table_constraint()? {
+                    TableConstraint::Index(index) => AlterTableAction::AddIndexConstraint(index),
+                    TableConstraint::ForeignKey(key) => AlterTableAction::AddForeignKey(key),
+                    TableConstraint::Check(check) => AlterTableAction::AddCheck(check),
+                }
             } else {
-                let saw_constraint = self.is_kw(kw::CONSTRAINT);
-                let constraint_name = if saw_constraint {
+                let masking = self.starts_masking_column()?;
+                if self.is_kw(kw::COLUMN) {
                     self.advance();
-                    self.try_parse_name()?
+                }
+                let if_not_exists = self.parse_if_not_exists()?;
+                if self.is_op("(") {
+                    self.advance();
+                    let (columns, constraints) = self.parse_table_element_list()?;
+                    self.expect_op(")")?;
+                    AlterTableAction::AddColumns {
+                        if_not_exists,
+                        columns,
+                        constraints,
+                    }
                 } else {
-                    None
-                };
-                if self.is_kw(kw::PRIMARY) {
-                    self.advance();
-                    self.expect_kw(kw::KEY)?;
-                    let inline_name = self.try_parse_name()?;
-                    let name = constraint_name.or(inline_name);
-                    let is_empty_index = name.as_deref() == Some("");
-                    AlterTableAction::AddIndexConstraint(self.parse_index_constraint(
-                        IndexConstraintKind::PrimaryKey,
-                        false,
-                        name,
-                        is_empty_index,
-                        true,
-                    )?)
-                } else if self.is_kw(kw::UNIQUE) {
-                    self.advance();
-                    if self.is_kw(kw::KEY) || self.is_kw(kw::INDEX) {
-                        self.advance();
+                    let mut column = self.parse_column_def()?;
+                    if masking {
+                        // Go names the column of this form itself.
+                column.name = "masking".into();
                     }
-                    let kind = IndexConstraintKind::Unique;
-                    let inline_name = self.try_parse_name()?;
-                    let name = constraint_name.or(inline_name);
-                    let is_empty_index = name.as_deref() == Some("");
-                    AlterTableAction::AddIndexConstraint(self.parse_index_constraint(
-                        kind,
-                        false,
-                        name,
-                        is_empty_index,
-                        true,
-                    )?)
-                } else if self.is_kw(kw::FULLTEXT) {
-                    self.advance();
-                    if self.is_kw(kw::INDEX) || self.is_kw(kw::KEY) {
-                        self.advance();
-                    }
-                    let inline_name = self.try_parse_name()?;
-                    let name = constraint_name.or(inline_name);
-                    AlterTableAction::AddIndexConstraint(self.parse_index_constraint(
-                        IndexConstraintKind::Fulltext,
-                        false,
-                        name,
-                        false,
-                        false,
-                    )?)
-                } else if self.is_kw(kw::VECTOR) {
-                    self.advance();
-                    self.expect_kw(kw::INDEX)?;
-                    let if_not_exists = self.parse_if_not_exists()?;
-                    let inline_name = self.try_parse_name()?;
-                    let name = constraint_name.or(inline_name);
-                    let is_empty_index = name.as_deref() == Some("");
-                    AlterTableAction::AddIndexConstraint(self.parse_index_constraint(
-                        IndexConstraintKind::Vector,
+                    let position = self.parse_column_position()?;
+                    AlterTableAction::AddColumn {
                         if_not_exists,
-                        name,
-                        is_empty_index,
-                        true,
-                    )?)
-                } else if self.is_kw(kw::COLUMNAR) {
-                    self.advance();
-                    self.expect_kw(kw::INDEX)?;
-                    let if_not_exists = self.parse_if_not_exists()?;
-                    let inline_name = self.try_parse_name()?;
-                    let name = constraint_name.or(inline_name);
-                    let is_empty_index = name.as_deref() == Some("");
-                    AlterTableAction::AddIndexConstraint(self.parse_index_constraint(
-                        IndexConstraintKind::Columnar,
-                        if_not_exists,
-                        name,
-                        is_empty_index,
-                        true,
-                    )?)
-                } else if self.is_kw(kw::INDEX) || self.is_kw(kw::KEY) {
-                    // Same Go ConstraintIndex normalization as CREATE TABLE.
-                    let kind = IndexConstraintKind::Index;
-                    self.advance();
-                    let if_not_exists = self.parse_if_not_exists()?;
-                    let inline_name = self.try_parse_name()?;
-                    let name = constraint_name.or(inline_name);
-                    let is_empty_index = name.as_deref() == Some("");
-                    AlterTableAction::AddIndexConstraint(self.parse_index_constraint(
-                        kind,
-                        if_not_exists,
-                        name,
-                        is_empty_index,
-                        true,
-                    )?)
-                } else if self.is_kw(kw::FOREIGN) {
-                    self.advance();
-                    self.expect_kw(kw::KEY)?;
-                    let if_not_exists = self.parse_if_not_exists()?;
-                    let inline_name = self.try_parse_name()?;
-                    AlterTableAction::AddForeignKey(self.parse_foreign_key_constraint(
-                        constraint_name.or(inline_name),
-                        if_not_exists,
-                    )?)
-                } else if self.is_kw(kw::CHECK) {
-                    self.advance();
-                    let (check, injected_not_null) =
-                        self.parse_check_constraint(constraint_name, false)?;
-                    debug_assert!(!injected_not_null);
-                    AlterTableAction::AddCheck(check)
-                } else if saw_constraint {
-                    return Err(self.err_here("unsupported ALTER TABLE ADD CONSTRAINT kind"));
-                } else {
-                    if self.is_kw(kw::COLUMN) {
-                        self.advance();
-                    }
-                    let if_not_exists = self.parse_if_not_exists()?;
-                    // Go's `parseAlterAdd` accepts the table-element list
-                    // form after either `ADD` or `ADD COLUMN`. Keep grouped
-                    // columns and table constraints as their own action so
-                    // restore retains parentheses and Go's column-then-
-                    // constraint ordering.
-                    if self.is_op("(") {
-                        self.advance();
-                        let mut columns = Vec::new();
-                        let mut constraints = Vec::new();
-                        loop {
-                            if self.is_table_constraint_start() {
-                                constraints.push(self.parse_table_constraint()?);
-                            } else {
-                                columns.push(self.parse_column_def()?);
-                            }
-                            if self.is_op(",") {
-                                self.advance();
-                                continue;
-                            }
-                            break;
-                        }
-                        self.expect_op(")")?;
-                        AlterTableAction::AddColumns {
-                            if_not_exists,
-                            columns,
-                            constraints,
-                        }
-                    } else {
-                        let column = self.parse_column_def()?;
-                        let position = self.parse_column_position()?;
-                        AlterTableAction::AddColumn {
-                            if_not_exists,
-                            column,
-                            position,
-                        }
+                        column,
+                        position,
                     }
                 }
             }
@@ -1569,14 +1059,18 @@ impl<'sql> Parser<'sql> {
                 };
                 AlterTableAction::DropIndex {
                     if_exists,
-                    name: self.parse_ident_like_name()?,
+                    name: self.parse_identifier()?,
                 }
             } else {
+                let masking = self.starts_masking_column()?;
                 if self.is_kw(kw::COLUMN) {
                     self.advance();
                 }
                 let if_exists = self.parse_if_exists()?;
-                let name = self.parse_ident_like_name()?;
+                let mut name = self.parse_column_name()?;
+                if masking {
+                    name = tidb_ast::NamePath::from(["masking"]);
+                }
                 // MySQL's optional RESTRICT/CASCADE suffix is accepted by
                 // Go and intentionally omitted by AlterTableSpec.Restore.
                 if self.is_kw(kw::RESTRICT) || self.is_kw(kw::CASCADE) {
@@ -1592,11 +1086,16 @@ impl<'sql> Parser<'sql> {
             action
         } else if self.is_kw(kw::MODIFY) {
             self.advance();
+            let masking = self.starts_masking_column()?;
             if self.is_kw(kw::COLUMN) {
                 self.advance();
             }
             let if_exists = self.parse_if_exists()?;
-            let column = self.parse_column_def()?;
+            let mut column = self.parse_column_def()?;
+            if masking {
+                // Go names the column of this form itself.
+                column.name = "masking".into();
+            }
             let position = self.parse_column_position()?;
             AlterTableAction::ModifyColumn {
                 if_exists,
@@ -1609,7 +1108,7 @@ impl<'sql> Parser<'sql> {
                 self.advance();
             }
             let if_exists = self.parse_if_exists()?;
-            let old_name = self.parse_column_name_path()?;
+            let old_name = self.parse_column_name()?;
             let column = self.parse_column_def()?;
             let position = self.parse_column_position()?;
             AlterTableAction::ChangeColumn {
@@ -1624,7 +1123,7 @@ impl<'sql> Parser<'sql> {
             action
         } else if self.is_kw(kw::RENAME) {
             self.advance();
-            if self.is_kw(kw::TO) || self.is_kw(kw::AS) || self.is_op("=") {
+            if (self.is_kw(kw::TO) && !self.starts_flashback_point()) || self.is_kw(kw::AS) || self.is_op("=") {
                 self.advance();
             }
             AlterTableAction::RenameTable {
@@ -1635,7 +1134,7 @@ impl<'sql> Parser<'sql> {
             self.expect_kw(kw::BY)?;
             let mut items = Vec::new();
             loop {
-                let column = self.parse_column_name_path()?;
+                let column = self.parse_column_name()?;
                 let desc = if self.is_kw(kw::DESC) {
                     self.advance();
                     true
@@ -1668,114 +1167,43 @@ impl<'sql> Parser<'sql> {
             };
             self.expect_kw(kw::TIFLASH)?;
             self.expect_kw(kw::REPLICA)?;
-            let token = self.peek().clone();
-            if token.kind != TokenKind::IntLit {
-                return Err(self.err_here("expected TiFlash replica count"));
-            }
-            self.advance();
-            let count = token
-                .text
-                .parse::<u64>()
-                .map_err(|_| self.err_here("TiFlash replica count out of range"))?;
-            let mut labels = Vec::new();
-            if self.is_kw(kw::LOCATION) {
-                self.advance();
-                self.expect_kw(kw::LABELS)?;
-                loop {
-                    if self.peek().kind != TokenKind::Str {
-                        return Err(self.err_here("expected TiFlash location label"));
-                    }
-                    labels.push(self.bumped_string());
-                    if self.is_op(",") {
-                        self.advance();
-                    } else {
-                        break;
-                    }
-                }
-            }
+            let count = self.parse_length_num()?;
+            let labels = self.parse_location_labels()?;
             AlterTableAction::SetTiFlashReplica {
                 hypo,
                 count,
                 labels,
             }
         } else if self.is_kw(kw::SPLIT) {
-            // Direct translation of Go's `parseSplitRegionSpec`: ALTER TABLE
-            // owns the table name, while the shared split payload owns the
-            // record/index target and split-key form.
             self.advance();
-            let target = if self.is_kw(kw::TABLE) {
-                self.advance();
-                SplitTarget::Table
-            } else if self.is_kw(kw::PRIMARY) {
-                self.advance();
-                self.expect_kw(kw::KEY)?;
-                SplitTarget::PrimaryKey
-            } else if self.is_kw(kw::INDEX) {
-                self.advance();
-                if self.peek().kind == TokenKind::Str || !crate::is_ident_like_name(self.peek()) {
-                    return Err(self.err_here("expected split index name"));
-                }
-                SplitTarget::Index(self.parse_ident_like_name()?)
-            } else if self.is_kw(kw::REGION) {
-                // Go accepts `SPLIT REGION BETWEEN ...` as the implicit
-                // table-level spelling.
-                self.advance();
-                SplitTarget::Table
-            } else {
-                SplitTarget::Table
-            };
-            AlterTableAction::SplitRegion {
-                target,
-                option: self.parse_split_option()?,
-            }
+            let (target, option) = self.parse_split_index_option()?;
+            AlterTableAction::SplitRegion { target, option }
         } else {
             return Ok(None);
         };
         Ok(Some(action))
     }
 
-    /// Parses Go's `CONVERT TO { CHARACTER SET | CHARSET | CHAR SET }
-    /// charset` branch. The Go AST's `Default` bit is represented by `None`
-    /// so restore can produce `CHARACTER SET DEFAULT` without inventing a
-    /// charset name.
+    /// `CONVERT TO CharsetKw {CharsetName | DEFAULT}`; `None` is `DEFAULT`.
     fn parse_alter_convert_character_set(&mut self) -> PResult<Option<String>> {
         self.expect_kw(kw::CONVERT)?;
         self.expect_kw(kw::TO)?;
-        if self.is_kw(kw::CHARACTER) || self.is_kw(kw::CHAR) {
-            self.advance();
-            self.expect_kw(kw::SET)?;
-        } else {
-            self.expect_kw(kw::CHARSET)?;
-        }
+        self.parse_charset_kw()?;
         if self.is_kw(kw::DEFAULT) {
             self.advance();
             Ok(None)
         } else {
-            // A name that is not a charset (a collation name, say) still
-            // fails later with ErrUnknownCharacterSet (1115), not a 1064.
-            // A known one is stored as Go's `charset.GetCharsetInfo(...).Name`
-            // (`utf8mb3` folds to `utf8`); restore uppercases it.
-            let raw = self.parse_table_option_word()?;
-            Ok(Some(match known_charset_name(&raw) {
-                Some(canonical) => canonical.to_owned(),
-                None => raw,
-            }))
+            self.parse_charset_name().map(Some)
         }
     }
 
+    /// Go `OptCollate`.
     fn parse_optional_alter_collation(&mut self) -> PResult<Option<String>> {
         if !self.is_kw(kw::COLLATE) {
             return Ok(None);
         }
         self.advance();
-        let raw = self.parse_table_option_word()?;
-        let collation = collation_name(&raw).ok_or_else(|| {
-            self.err_coded(
-                &tidb_charset::charset_errors::ERR_UNKNOWN_COLLATION,
-                &format!("Unknown collation: '{raw}'"),
-            )
-        })?;
-        Ok(Some(collation.to_ascii_uppercase()))
+        Ok(Some(self.parse_collation_name()?.to_ascii_uppercase()))
     }
 
     /// Parses `RENAME TABLE old1 TO new1 [, old2 TO new2 ...]` — a
@@ -1855,15 +1283,9 @@ impl<'sql> Parser<'sql> {
             Ok(ColumnPosition::First)
         } else if self.is_kw(kw::AFTER) {
             self.advance();
-            Ok(ColumnPosition::After(self.parse_ident_like_name()?))
+            Ok(ColumnPosition::After(self.parse_column_name()?))
         } else {
             Ok(ColumnPosition::Default)
-        }
-    }
-
-    pub(super) fn accept_optional_equals(&mut self) {
-        if self.is_op("=") {
-            self.advance();
         }
     }
 
@@ -1894,3 +1316,19 @@ impl<'sql> Parser<'sql> {
         }
     }
 }
+
+/// The text of Go `parser.ErrSyntax`, raised by a grammar action.
+pub(crate) const SYNTAX_ERROR_TEXT: &str = "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use";
+
+/// The leading words of the `ALTER TABLE` specifications whose first word
+/// alone does not choose one.
+const ALTER_TABLE_HEADS: &[&[tidb_lexer::KeywordId]] = &[
+    &[kw::DATA, kw::DIRECTORY],
+    &[kw::FORCE, kw::AUTO_INCREMENT],
+    &[kw::INDEX, kw::DIRECTORY],
+    &[kw::MERGE, kw::FIRST, kw::PARTITION],
+    &[kw::MERGE, kw::PARTITIONS],
+    &[kw::REMOVE, kw::PARTITIONING],
+    &[kw::SET, kw::HYPO, kw::TIFLASH],
+    &[kw::SET, kw::TIFLASH],
+];

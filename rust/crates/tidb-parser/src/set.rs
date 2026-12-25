@@ -17,7 +17,7 @@
 //! SET enters [`Parser::parse_set_stmt`], Go's `parseSetStmt`.
 
 use tidb_ast::{
-    DefaultRoleSelection, Expr, RoleIdentity, SessionStmt, SetDefaultRoleStmt, SetPasswordStmt,
+    DefaultRoleSelection, Expr, SessionStmt, SetDefaultRoleStmt, SetPasswordStmt,
     SetResourceGroupStmt, SetRoleSelection, SetRoleStmt, SetSessionStatesStmt, SetStmt,
     VariableAssignment, SET_CHARSET, SET_NAMES,
 };
@@ -31,14 +31,26 @@ impl<'sql> Parser<'sql> {
     /// of `NAMES`, `CHARSET` and variable assignments, mixed in any order.
     pub(crate) fn parse_set_stmt(&mut self) -> PResult<SessionStmt> {
         self.expect_kw(kw::SET)?;
+        // `PASSWORD :=` assigns a variable of that name.
+        if self.is_kw(kw::PASSWORD) && (self.is_op_at(1, "=") || self.is_kw_at(1, kw::FOR)) {
+            return Ok(SessionStmt::SetPassword(Box::new(
+                self.parse_set_password()?,
+            )));
+        }
+        if self.names_variable_at(0) {
+            return Ok(set_stmt(self.parse_variable_assignment_list()?));
+        }
         if self.is_kw(kw::TRANSACTION) {
             return Ok(set_stmt(self.parse_set_transaction(false, false)?));
         }
-        if (self.is_kw(kw::GLOBAL) || self.is_kw(kw::SESSION)) && self.is_kw_at(1, kw::TRANSACTION) {
+        if (self.is_kw(kw::GLOBAL) || self.is_kw(kw::SESSION))
+            && self.is_kw_at(1, kw::TRANSACTION)
+            && !self.names_variable_at(1)
+        {
             let is_global = self.bump().text.eq_ignore_ascii_case("GLOBAL");
             return Ok(set_stmt(self.parse_set_transaction(is_global, true)?));
         }
-        if self.is_kw(kw::ROLE) || (self.is_kw(kw::DEFAULT) && self.is_kw_at(1, kw::ROLE)) {
+        if self.is_kw(kw::ROLE) || self.is_kw(kw::DEFAULT) {
             return self.parse_set_role_command();
         }
         if self.is_kw(kw::SESSION_STATES) {
@@ -51,21 +63,26 @@ impl<'sql> Parser<'sql> {
                 self.parse_set_resource_group()?,
             )));
         }
-        if self.is_kw(kw::PASSWORD) {
-            return Ok(SessionStmt::SetPassword(Box::new(
-                self.parse_set_password()?,
-            )));
-        }
+        Ok(set_stmt(self.parse_variable_assignment_list()?))
+    }
+
+    /// Whether the word at `n` is a variable's name: an identifier or an
+    /// unreserved keyword directly before `=`, `:=` or `.`.
+    pub(crate) fn names_variable_at(&self, n: usize) -> bool {
+        crate::is_identifier(self.peek_n(n)) && (self.is_assignment_at(n + 1) || self.is_op_at(n + 1, "."))
+    }
+
+    /// Go `VariableAssignmentList`.
+    fn parse_variable_assignment_list(&mut self) -> PResult<SetStmt> {
         let mut variables = Vec::new();
         loop {
-            if self.is_kw(kw::NAMES) {
+            if self.names_variable_at(0) {
+                variables.push(self.parse_variable_assignment()?);
+            } else if self.is_kw(kw::NAMES) {
                 self.advance();
                 variables.push(self.parse_set_names_assignment()?);
-            } else if self.is_kw(kw::CHARACTER) || self.is_kw(kw::CHAR) || self.is_kw(kw::CHARSET) {
-                // CHARACTER and CHAR require SET after them.
-                if !self.bump().text.eq_ignore_ascii_case("CHARSET") {
-                    self.expect_kw(kw::SET)?;
-                }
+            } else if self.starts_charset_kw() {
+                self.parse_charset_kw()?;
                 variables.push(self.parse_set_charset_assignment()?);
             } else {
                 variables.push(self.parse_variable_assignment()?);
@@ -75,7 +92,7 @@ impl<'sql> Parser<'sql> {
             }
             self.advance();
         }
-        Ok(set_stmt(SetStmt { variables }))
+        Ok(SetStmt { variables })
     }
 
     fn parse_set_password(&mut self) -> PResult<SetPasswordStmt> {
@@ -130,33 +147,33 @@ impl<'sql> Parser<'sql> {
             let selection = if self.is_kw(kw::DEFAULT) {
                 self.advance();
                 SetRoleSelection::Default
-            } else if self.is_kw(kw::NONE) {
+            } else if self.is_kw(kw::NONE) && !self.is_account_host_at(1) {
                 self.advance();
                 SetRoleSelection::None
             } else if self.is_kw(kw::ALL) {
                 self.advance();
                 if self.is_kw(kw::EXCEPT) {
                     self.advance();
-                    SetRoleSelection::AllExcept(self.parse_set_role_list()?)
+                    SetRoleSelection::AllExcept(self.parse_rolename_list()?)
                 } else {
                     SetRoleSelection::All
                 }
             } else {
-                SetRoleSelection::Roles(self.parse_set_role_list()?)
+                SetRoleSelection::Roles(self.parse_rolename_list()?)
             };
             return Ok(SessionStmt::SetRole(Box::new(SetRoleStmt { selection })));
         }
 
         self.expect_kw(kw::DEFAULT)?;
         self.expect_kw(kw::ROLE)?;
-        let selection = if self.is_kw(kw::NONE) {
+        let selection = if self.is_kw(kw::NONE) && !self.is_account_host_at(1) {
             self.advance();
             DefaultRoleSelection::None
         } else if self.is_kw(kw::ALL) {
             self.advance();
             DefaultRoleSelection::All
         } else {
-            DefaultRoleSelection::Roles(self.parse_set_role_list()?)
+            DefaultRoleSelection::Roles(self.parse_rolename_list()?)
         };
         self.expect_kw(kw::TO)?;
         let mut users = vec![self.parse_user_spec()?];
@@ -168,26 +185,6 @@ impl<'sql> Parser<'sql> {
             selection,
             users,
         })))
-    }
-
-    /// Direct translation of Go's `parseUserAsRole`: SET ROLE parses an
-    /// account identity and then projects username/host into RoleIdentity.
-    /// This is deliberately wider than CREATE ROLE's strict role-name helper.
-    fn parse_set_role_spec(&mut self) -> PResult<RoleIdentity> {
-        let user = self.parse_user_spec()?;
-        Ok(RoleIdentity {
-            role: user.user,
-            host: user.host,
-        })
-    }
-
-    fn parse_set_role_list(&mut self) -> PResult<Vec<RoleIdentity>> {
-        let mut roles = vec![self.parse_set_role_spec()?];
-        while self.is_op(",") {
-            self.advance();
-            roles.push(self.parse_set_role_spec()?);
-        }
-        Ok(roles)
     }
 
     fn parse_set_session_states(&mut self) -> PResult<SetSessionStatesStmt> {
@@ -205,17 +202,7 @@ impl<'sql> Parser<'sql> {
     fn parse_set_resource_group(&mut self) -> PResult<SetResourceGroupStmt> {
         self.expect_kw(kw::RESOURCE)?;
         self.expect_kw(kw::GROUP)?;
-        let token = self.peek().clone();
-        let name = match token.kind {
-            // The hand parser consumes this position directly; identifiers
-            // and DEFAULT all restore as identifier names.
-            TokenKind::Ident | TokenKind::Keyword => {
-                self.advance();
-                token.text.into_owned()
-            }
-            _ => return Err(self.err_here("expected resource group name")),
-        };
-        Ok(SetResourceGroupStmt { name })
+        Ok(SetResourceGroupStmt { name: self.parse_resource_group_name()? })
     }
 
     /// Go `parseSetNamesAssignment`, after `NAMES`.
@@ -232,19 +219,14 @@ impl<'sql> Parser<'sql> {
             self.advance();
             return Ok(assignment);
         }
-        assignment.value = self.parse_set_charset_name()?;
+        assignment.value = Expr::RawString(self.parse_charset_name()?);
         if self.is_kw(kw::COLLATE) {
             self.advance();
             if self.is_kw(kw::DEFAULT) {
                 self.advance();
             } else {
-                // Go: `COLLATE StringName`, a string literal or identifier,
-                // kept as `ast.NewValueExpr(lit, "", "")`.
-                let collation = match self.peek().kind {
-                    TokenKind::Str => self.bumped_string(),
-                    TokenKind::Ident | TokenKind::Keyword => self.bump().text.into_owned(),
-                    _ => return Err(self.err_here("expected a collation name")),
-                };
+                // Go: `COLLATE StringName`, kept as `ast.NewValueExpr(lit, "", "")`.
+                let collation = self.parse_string_name()?;
                 assignment.extend_value = Some(Expr::RawString(collation));
             }
         }
@@ -257,7 +239,7 @@ impl<'sql> Parser<'sql> {
             self.advance();
             Expr::Default(None)
         } else {
-            self.parse_set_charset_name()?
+            Expr::RawString(self.parse_charset_name()?)
         };
         Ok(VariableAssignment {
             name: SET_CHARSET.to_owned(),
@@ -267,27 +249,6 @@ impl<'sql> Parser<'sql> {
             is_system: false,
             extend_value: None,
         })
-    }
-
-    /// Go's charset operand of `SET NAMES` / `SET CHARSET`: whatever token
-    /// comes next, validated by `charset.GetCharsetInfo` -- a name it does
-    /// not support is `ErrUnknownCharacterSet` at parse time, so no earlier
-    /// assignment of the statement runs -- and replaced by its canonical name.
-    fn parse_set_charset_name(&mut self) -> PResult<Expr> {
-        let name = if self.peek().kind == TokenKind::Str {
-            self.bumped_string()
-        } else {
-            self.bump().text.into_owned()
-        };
-        let info = tidb_charset::get_charset_info(&name).map_err(|_| {
-            self.err_coded(
-                &crate::parser_errors::ERR_UNKNOWN_CHARACTER_SET,
-                &format!("Unknown character set: '{name}'"),
-            )
-        })?;
-        // Go `ast.NewValueExpr(cs.Name, "", "")`: no charset, so the restore
-        // carries no introducer.
-        Ok(Expr::RawString(info.name))
     }
 
     /// Go `parseVariableAssignment`.
@@ -315,9 +276,9 @@ impl<'sql> Parser<'sql> {
                 ..VariableAssignment::system(name, self.parse_set_expr()?)
             });
         }
-        // Go: a scope keyword directly followed by `=` is the variable's
-        // name (`SET GLOBAL = DEFAULT`), not a scope.
-        let (is_global, is_instance) = if self.is_assignment_at(1) {
+        // Go: a scope keyword directly followed by `=` or `.` is the
+        // variable's name (`SET GLOBAL = DEFAULT`), not a scope.
+        let (is_global, is_instance) = if self.names_variable_at(0) {
             (false, false)
         } else if self.is_kw(kw::GLOBAL) {
             self.advance();
@@ -373,8 +334,8 @@ impl<'sql> Parser<'sql> {
             }
             _ => (false, false, rest),
         };
-        if name.is_empty() || name.split('.').count() > 2 {
-            return Err(self.err_here("expected a one- or two-part system variable name"));
+        if name.is_empty() {
+            return Err(self.err_here("expected a system variable name"));
         }
         Ok((
             is_global,
@@ -385,29 +346,24 @@ impl<'sql> Parser<'sql> {
 
     /// Go `parseVariableName`.
     fn parse_system_variable_name(&mut self) -> PResult<String> {
-        let first = match self.peek().kind {
-            TokenKind::Ident | TokenKind::Keyword => self.bump().text,
-            _ => return Err(self.err_here("expected a system variable name")),
-        };
+        let first = self.parse_identifier()?;
         if !self.is_op(".") {
-            return Ok(first.into_owned());
+            return Ok(first);
         }
         self.advance();
-        let second = match self.peek().kind {
-            TokenKind::Ident | TokenKind::Keyword => self.bump().text,
-            _ => return Err(self.err_here("expected a system variable name after '.'")),
-        };
-        Ok(format!("{}.{}", first, second))
+        Ok(format!("{first}.{}", self.parse_identifier()?))
     }
 
     /// Go `parseSetExpr`: `DEFAULT` is Go's `DefaultExpr`; `BINARY` and `ON`
     /// are SET-specific strings, while `OFF` stays an identifier.
     pub(crate) fn parse_set_expr(&mut self) -> PResult<Expr> {
-        if self.is_kw(kw::DEFAULT) {
+        if self.is_kw(kw::DEFAULT) && !self.is_op_at(1, "(") {
             self.advance();
             return Ok(Expr::Default(None));
         }
-        if self.is_kw(kw::BINARY) {
+        // `BINARY` followed by an operand is the operator.
+        let ends_value = self.peek_n(1).kind == TokenKind::Eof || self.is_op_at(1, ",") || self.is_op_at(1, ";");
+        if self.is_kw(kw::BINARY) && ends_value {
             self.advance();
             return Ok(Expr::String("BINARY".to_string()));
         }

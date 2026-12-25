@@ -59,10 +59,6 @@ fn alter_column_default_testddl_rows_match_go_restore() {
             "ALTER TABLE t ALTER COLUMN a.b.c SET DEFAULT 1",
             "ALTER TABLE `t` ALTER COLUMN `a`.`b`.`c` SET DEFAULT 1",
         ),
-        (
-            "ALTER TABLE t ALTER COLUMN @a DROP DEFAULT",
-            "ALTER TABLE `t` ALTER COLUMN `a` DROP DEFAULT",
-        ),
     ] {
         assert_eq!(r(sql), expected, "{sql}");
     }

@@ -701,3 +701,20 @@ fn TestInterface() {
         Err(MockError)
     );
 }
+
+/// Go `TestMPPTaskCacheKeyRequiresFTS`.
+#[test]
+fn mpp_task_cache_key_requires_fts() {
+    let ranges = vec![KeyRange { start_key: Key::from(b"a".to_vec()), end_key: Key::from(b"b".to_vec()) }];
+    for mut request in [
+        MppBuildTasksRequest { key_ranges: Some(ranges.clone()), ..Default::default() },
+        MppBuildTasksRequest {
+            partition_id_and_ranges: vec![tidb_kv::PartitionIdAndRanges { id: 1, key_ranges: ranges.clone() }],
+            ..Default::default()
+        },
+    ] {
+        let ordinary = request.cache_key();
+        request.requires_fts = true;
+        assert_ne!(ordinary, request.cache_key());
+    }
+}

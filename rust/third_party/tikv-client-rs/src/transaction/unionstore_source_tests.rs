@@ -101,6 +101,14 @@ trait SourceBuffer {
     ) -> Result<Option<Vec<u8>>, StaticError>;
 }
 
+/// The singleton category of an error a local lookup returned.
+fn static_error(error: crate::Error) -> StaticError {
+    match error {
+        crate::Error::Static(error) => error,
+        error => panic!("not a static error: {error:?}"),
+    }
+}
+
 impl SourceBuffer for MemDb {
     type Snapshot = MemDbSnapshot;
 
@@ -122,7 +130,7 @@ impl SourceBuffer for MemDb {
         self.update_flags(key, flags);
     }
     fn get_value(&mut self, key: &[u8]) -> Result<Vec<u8>, StaticError> {
-        self.get(key)
+        self.get(key).map_err(static_error)
     }
     fn get_key_flags(&mut self, key: &[u8]) -> Result<KeyFlags, StaticError> {
         self.get_flags(key)
@@ -1377,7 +1385,7 @@ fn source_go_internal_unionstore_union_store_test_TestUnionStoreDelete() {
     snapshot.insert(b"1", b"1");
     let mut store = UnionStore::new(MemDb::new(), snapshot);
     store.mem_buffer().delete(b"1").unwrap();
-    assert_eq!(store.get(b"1"), Err(StaticError::NotExist));
+    assert_eq!(store.get(b"1").map_err(static_error), Err(StaticError::NotExist));
     store.mem_buffer().set(b"1", b"2").unwrap();
     assert_eq!(store.get(b"1").unwrap(), b"2");
 }
@@ -1632,7 +1640,7 @@ fn source_go_internal_unionstore_pipelined_memdb_test_TestPipelinedFlushGet() {
     assert_eq!(db.get(b"key").unwrap(), b"value");
     assert!(db.flush(false).unwrap());
     assert_eq!(started.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
-    assert_eq!(db.mem.get(b"key"), Err(StaticError::NotExist));
+    assert_eq!(db.mem.get(b"key").map_err(static_error), Err(StaticError::NotExist));
     assert_eq!(db.get(b"key").unwrap(), b"value");
 
     release.send(()).unwrap();
@@ -1855,7 +1863,6 @@ fn source_pipelined_batch_get_refreshes_remote_cache() {
     db.configure_managed_pipelined_flush(|_, _, _| ManagedPipelinedFlushOutcome {
         metadata: ManagedPipelinedFlushMetadata::default(),
         result: Ok(()),
-        flush_duration: Duration::ZERO,
     });
     db.configure_managed_remote_batch_get({
         let remote = remote.clone();
@@ -1889,6 +1896,20 @@ fn source_pipelined_batch_get_refreshes_remote_cache() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(db.get(b"key").unwrap(), b"two");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+/// client-go `PipelinedMemDB.get` returns its `BufferBatchGetter`'s own error.
+#[test]
+fn source_pipelined_get_returns_the_store_error() {
+    let db = MemDb::new();
+    db.configure_managed_pipelined_flush(|_, _, _| ManagedPipelinedFlushOutcome {
+        metadata: ManagedPipelinedFlushMetadata::default(),
+        result: Ok(()),
+    });
+    db.configure_managed_remote_batch_get(|_| Err(crate::Error::StringError("region unavailable".to_owned())));
+    let failed = |error: crate::Error| assert!(matches!(&error, crate::Error::StringError(text) if text == "region unavailable"), "{error:?}");
+    failed(db.get(b"key").unwrap_err());
+    failed(db.batch_get(&[b"key".to_vec()]).unwrap_err());
 }
 
 fn check_set_get_contract<B: SourceBuffer>(buffer: &mut B, entries: &[(Vec<u8>, Vec<u8>)]) {
@@ -2238,7 +2259,7 @@ fn source_go_txnkv_txnsnapshot_pipelined_memdb_test_TestPipelinedSkipFlushedLock
     db.set(b"key1", b"value1").unwrap();
     assert!(db.flush(true).unwrap());
     assert_eq!(started.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
-    assert_eq!(db.mem.get(b"key1"), Err(StaticError::NotExist));
+    assert_eq!(db.mem.get(b"key1").map_err(static_error), Err(StaticError::NotExist));
     assert_eq!(db.get_local(b"key1").unwrap(), b"value1");
     assert_eq!(db.get(b"key1").unwrap(), b"value1");
     release.send(()).unwrap();

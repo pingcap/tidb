@@ -42,9 +42,6 @@ use crate::txn_manager::TxnManager;
 use crate::Session;
 use tidb_executor::adapter::PessimisticDmlSession as _;
 
-/// Go `kv.ErrWriteConflict`'s MySQL code.
-const ERR_WRITE_CONFLICT: u16 = tidb_store_driver_error::pessimistic_lock_error::ERR_WRITE_CONFLICT;
-
 /// The catalog a connection follows, as a statement lifecycle needs it: the
 /// version its tables were built from, and the rebuild a retried statement
 /// does before its next attempt (Go's replay calls `RebuildPlan` per attempt).
@@ -195,6 +192,32 @@ impl StatementLifecycle<'_> {
         outcome
     }
 
+    /// Go `ExecStmt.handlePessimisticDML`'s deferred step: with
+    /// `tidb_constraint_check_in_place_pessimistic` off, any error of an
+    /// executor without result columns ends the pessimistic transaction,
+    /// because the earlier statement whose uniqueness check failed cannot be
+    /// told apart. A statement that failed in `Compile` or answers rows (a
+    /// locking read is `handlePessimisticSelectForUpdate`'s) keeps it.
+    pub fn abort_txn_of_lazy_uniqueness_check(&mut self, error: SqlQueryError) -> SqlQueryError {
+        if !std::mem::take(&mut self.session.in_no_delay_executor)
+            || self.session.pessimistic_constraint_check_in_place()
+            || !self.session.server_status_in_trans()
+            || !self.txn.explicit().is_some_and(|txn| txn.is_pessimistic())
+        {
+            return error;
+        }
+        // Go `SetInTxn(false)`, then `RollbackTxn`: the session half, then
+        // the store's.
+        self.session.leave_txn_ctx_for_rollback();
+        let _ = self.discard_explicit();
+        // `exeerrors.ErrLazyUniquenessCheckFailure.GenWithStackByArgs(err.Error())`:
+        // the inner error's text keeps its `[class:code]` prefix.
+        tidb_terror::MysqlError::from_terror(
+            &tidb_exeerrors::ERR_LAZY_UNIQUENESS_CHECK_FAILURE.gen_with_stack_by_args(&[error.error_string().into()]),
+        )
+        .into()
+    }
+
     fn run_bound_statement<T>(
         &mut self,
         shape: StatementReadShape,
@@ -203,6 +226,7 @@ impl StatementLifecycle<'_> {
         is_dml: bool,
         run: &mut impl FnMut(&mut Session) -> Result<T, SqlQueryError>,
     ) -> Result<T, SqlQueryError> {
+        self.session.in_no_delay_executor = false;
         let mut savepoint = self.txn.buffer().checkpoint();
         // An optimistic transaction's locking reads lock nothing during
         // execution; their keys reach the owner's lock step, which flags
@@ -292,31 +316,7 @@ impl StatementLifecycle<'_> {
             .clean();
         self.publish_buffer_metrics();
         self.session.finish_statement_lock_details(outcome.is_ok());
-        if outcome.is_err()
-            && is_dml
-            && self
-                .txn
-                .explicit()
-                .is_some_and(|txn| txn.is_pessimistic())
-            && self.session.in_transaction()
-            && !self.session.pessimistic_constraint_check_in_place()
-        {
-            // Go handlePessimisticDML, which a locking read does not enter
-            // (`handlePessimisticSelectForUpdate`): with deferred uniqueness we cannot
-            // identify which earlier statement caused the terminal failure.
-            // End the SQL and native owners after releasing the statement stage.
-            // Go `RollbackTxn`: the session half, then the store's.
-            self.session.leave_txn_ctx_for_rollback();
-            let _ = self.discard_explicit();
-            // `exeerrors.ErrLazyUniquenessCheckFailure.GenWithStackByArgs(err.Error())`:
-            // the inner error's text keeps its `[class:code]` prefix.
-            return outcome.map_err(|error| {
-                SqlQueryError::from(tidb_terror::MysqlError::from_terror(
-                    &tidb_exeerrors::ERR_LAZY_UNIQUENESS_CHECK_FAILURE
-                        .gen_with_stack_by_args(&[error.error_string().into()]),
-                ))
-            });
-        }
+        let outcome = outcome.map_err(|error| self.abort_txn_of_lazy_uniqueness_check(error));
         // Go `autoCommitAfterStmt`: inside a transaction,
         // `shouldRollbackTxnOnError` rolls it back for a lost shared lock or a
         // pessimistic transaction's deadlock (`RollbackTxn`: the session half,
@@ -416,8 +416,7 @@ impl StatementLifecycle<'_> {
 
     /// Go `doCommitWithRetry` (`session.go:806`) after an autocommit
     /// statement's commit failed: replay it when the error is retryable (Go
-    /// `kv.IsTxnRetryableError`, narrowed to the write conflict that reaches
-    /// this seam), `@@tidb_batch_insert` is off (its earlier batches are
+    /// `isTxnRetryableError`), `@@tidb_batch_insert` is off (its earlier batches are
     /// committed), and the failed transaction `could_retry` (Go
     /// `TxnCtx.CouldRetry`, decided once by its optimistic provider; a
     /// pessimistic one never sets it), within `s.retry`'s budget. The replay
@@ -428,7 +427,16 @@ impl StatementLifecycle<'_> {
     /// (whose `CouldRetry` only restricted SQL can set, since user SQL
     /// always has `tidb_disable_txn_auto_retry = ON`) is not replayed.
     pub fn may_retry_autocommit_statement(&self, error: &SqlQueryError, retried: u32, could_retry: bool) -> bool {
-        error.code == ERR_WRITE_CONFLICT
+        // Go `isTxnRetryableError`: `kv.IsTxnRetryableError`, or a schema
+        // that changed under the statement.
+        [
+            &tidb_kv::ERR_TXN_RETRYABLE,
+            &tidb_kv::ERR_WRITE_CONFLICT,
+            &tidb_kv::ERR_WRITE_CONFLICT_IN_TIDB,
+            &tidb_domain::domain_errors::ERR_INFO_SCHEMA_CHANGED,
+        ]
+        .iter()
+        .any(|retryable| retryable.code().value() == error.code as isize)
             && !self.session.vars().batch_insert()
             && could_retry
             && !self.txn.implicit_txn_pipelined()
@@ -593,7 +601,9 @@ impl StatementLifecycle<'_> {
         if let Some((provider, transactions)) = self.txn.provider_and_transactions() {
             let locking_read = shape == StatementReadShape::LockingRead;
             let mut cx = SessionTxnContext { session: self.session, transactions, in_txn, locking_read };
-            let snapshot = if is_dml || locking_read {
+            // The lock's builder refuses a stale read (`updateForUpdateTS`).
+            let for_update = (is_dml || locking_read) && !cx.session.txn_is_stale_read();
+            let snapshot = if for_update {
                 provider.get_snapshot_with_stmt_for_update_ts(&mut cx)
             } else {
                 provider.get_snapshot_with_stmt_read_ts(&mut cx)
@@ -602,7 +612,7 @@ impl StatementLifecycle<'_> {
             // readers outside its `SelectLock` subtrees read at the read
             // timestamp (`GetSnapshotWithStmtReadTS`); an insert / update /
             // delete reads everything at the for-update one.
-            if locking_read && !is_dml && provider.stmt_read_ts_precedes_for_update_ts() {
+            if for_update && !is_dml && provider.stmt_read_ts_precedes_for_update_ts() {
                 let mut read_cx = SessionTxnContext { session: cx.session, transactions, in_txn, locking_read: false };
                 let read_snapshot = provider.get_snapshot_with_stmt_read_ts(&mut read_cx)?;
                 self.slot
@@ -1166,12 +1176,16 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
         let rollback_txn = !committing && self.txn.explicit().is_none() && !self.session.in_transaction();
         let _rollback_txn = rollback_txn.then(|| tidb_tracing::start_thread_region_ex("session.RollbackTxn"));
         let start_ts = self.session.txn_ctx_start_ts();
+        if rollback_txn {
+            self.session.trace_txn_rollback();
+        }
         self.txn.rollback_implicit();
         if rollback_txn {
             // Go `RollbackTxn`'s `OnTxnEnd`.
             let vars = self.session.vars();
             let (threshold, conn) = (vars.slow_txn_threshold(), vars.connection_id.unwrap_or(0));
-            self.txn.events_mut().on_txn_end(threshold, conn, start_ts);
+            let (duration, slow) = self.txn.events_mut().on_txn_end(threshold, conn, start_ts);
+            self.session.trace_txn_end(duration, slow);
         }
         // Cancel the client's active fair scope. Ordinary locks remain
         // transaction-owned, following Go StmtRollback.
