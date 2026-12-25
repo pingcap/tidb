@@ -76,6 +76,11 @@ type bindingCacheUpdater struct {
 	// LoadFromStorageToCache call (captured before querying storage).
 	lastSyncStart time.Time
 
+	// lastFullLoadEnd records the monotonic completion time of the last
+	// successful full load, used as a cooldown to prevent a slow full load from
+	// immediately re-triggering another full load on the next incremental tick.
+	lastFullLoadEnd time.Time
+
 	nowFunc func() time.Time
 }
 
@@ -102,9 +107,16 @@ func (u *bindingCacheUpdater) LoadFromStorageToCache(fullLoad, fromRemote bool) 
 	if !fullLoad && Lease > 0 && !u.lastSyncStart.IsZero() {
 		threshold := fullLoadLagLease * Lease
 		if elapsed := syncStart.Sub(u.lastSyncStart); elapsed >= threshold {
-			fullLoad = true
-			bindingLogger().Info("binding sync lagged beyond GC safety window, promoting to full load",
-				zap.Duration("elapsed", elapsed), zap.Duration("threshold", threshold))
+			if u.lastFullLoadEnd.IsZero() || syncStart.Sub(u.lastFullLoadEnd) >= threshold {
+				fullLoad = true
+				bindingLogger().Info("binding sync lagged beyond GC safety window, promoting to full load",
+					zap.Duration("elapsed", elapsed), zap.Duration("threshold", threshold))
+			} else {
+				bindingLogger().Warn("binding sync lagged after recent full load, skipping full-load promotion during cooldown",
+					zap.Duration("elapsed", elapsed),
+					zap.Duration("sinceLastFullLoad", syncStart.Sub(u.lastFullLoadEnd)),
+					zap.Duration("threshold", threshold))
+			}
 		}
 	}
 
@@ -159,6 +171,9 @@ func (u *bindingCacheUpdater) LoadFromStorageToCache(fullLoad, fromRemote bool) 
 	// update last-update-time, last-sync-start, and metrics
 	u.lastUpdateTime.Store(lastUpdateTime)
 	u.lastSyncStart = syncStart
+	if isFullLoad {
+		u.lastFullLoadEnd = u.now()
+	}
 	metrics.BindingCacheMemUsage.Set(float64(u.GetMemUsage()))
 	metrics.BindingCacheMemLimit.Set(float64(u.GetMemCapacity()))
 	metrics.BindingCacheNumBindings.Set(float64(len(u.GetAllBindings())))

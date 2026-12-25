@@ -269,9 +269,8 @@ func TestBindingReloadAndSyncLagRecoveryAfterGC(t *testing.T) {
 	})
 
 	t.Run("incremental sync promotes to full load on sync lag", func(t *testing.T) {
-		origLease := bindinfo.Lease
-		bindinfo.Lease = time.Second
-		defer func() { bindinfo.Lease = origLease }()
+		lease := bindinfo.Lease
+		require.Greater(t, lease, time.Duration(0))
 
 		now := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
 		nodeBTK := testkit.NewTestKit(t, store)
@@ -286,28 +285,48 @@ func TestBindingReloadAndSyncLagRecoveryAfterGC(t *testing.T) {
 		dropAndGC()
 
 		// Within threshold (4 * Lease < 5 * Lease): stays incremental.
-		now = now.Add(4 * bindinfo.Lease)
+		now = now.Add(4 * lease)
 		require.NoError(t, nodeB.LoadFromStorageToCache(false, false))
 		require.NotNil(t, nodeB.GetBinding(sqlDigest))
 
 		// Failed sync past threshold does not advance lastSyncStart; recovery promotes to full load.
 		pool.fail = true
-		now = now.Add(5 * bindinfo.Lease)
+		now = now.Add(5 * lease)
 		require.Error(t, nodeB.LoadFromStorageToCache(false, false))
 		pool.fail = false
 		require.NoError(t, nodeB.LoadFromStorageToCache(false, false))
 		require.Nil(t, nodeB.GetBinding(sqlDigest))
 
-		// Slow sync measures lag from sync start rather than completion.
+		// Slow full load does not immediately self-trigger another full load on the next tick.
 		tk.MustExec(createSQL)
-		pool.onGet = func() { now = now.Add(4 * bindinfo.Lease) }
+		pool.onGet = func() { now = now.Add(5 * lease) }
 		require.NoError(t, nodeB.LoadFromStorageToCache(true, false))
 		pool.onGet = nil
 		require.NotNil(t, nodeB.GetBinding(sqlDigest))
 		dropAndGC()
 
-		// Only 1*Lease elapsed since completion, but 5*Lease since sync start -> promotes.
-		now = now.Add(bindinfo.Lease)
+		// 6*Lease since sync start, but only 1*Lease since full load completed -> stays incremental during cooldown.
+		now = now.Add(lease)
+		require.NoError(t, nodeB.LoadFromStorageToCache(false, false))
+		require.NotNil(t, nodeB.GetBinding(sqlDigest))
+
+		// Subsequent outage past threshold after cooldown promotes to full load.
+		now = now.Add(5 * lease)
+		require.NoError(t, nodeB.LoadFromStorageToCache(false, false))
+		require.Nil(t, nodeB.GetBinding(sqlDigest))
+
+		// Slow incremental sync measures lag from sync start rather than completion.
+		tk.MustExec(createSQL)
+		require.NoError(t, nodeB.LoadFromStorageToCache(true, false))
+		require.NotNil(t, nodeB.GetBinding(sqlDigest))
+		now = now.Add(lease)
+		pool.onGet = func() { now = now.Add(4 * lease) }
+		require.NoError(t, nodeB.LoadFromStorageToCache(false, false))
+		pool.onGet = nil
+		dropAndGC()
+
+		// Only 1*Lease elapsed since completion, but 5*Lease since sync start (and past full-load cooldown) -> promotes.
+		now = now.Add(lease)
 		require.NoError(t, nodeB.LoadFromStorageToCache(false, false))
 		require.Nil(t, nodeB.GetBinding(sqlDigest))
 	})
