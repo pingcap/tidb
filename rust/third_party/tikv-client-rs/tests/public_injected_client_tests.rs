@@ -74,8 +74,8 @@ impl PdClient for InProcessPdClient {
         Ok(Vec::new())
     }
 
-    async fn update_leader(&self, _ver_id: RegionVerId, _leader: metapb::Peer) -> Result<()> {
-        Ok(())
+    async fn update_leader(&self, _ver_id: RegionVerId, _leader: metapb::Peer) -> Result<tikv_client::LeaderUpdate> {
+        Ok(tikv_client::LeaderUpdate::Updated)
     }
 
     async fn invalidate_region_cache(&self, _ver_id: RegionVerId) {}

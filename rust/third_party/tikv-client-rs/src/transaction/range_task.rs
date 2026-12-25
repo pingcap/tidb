@@ -505,7 +505,7 @@ mod tests {
             &self,
             ver_id: crate::region::RegionVerId,
             leader: metapb::Peer,
-        ) -> Result<()> {
+        ) -> Result<crate::pd::LeaderUpdate> {
             self.inner.update_leader(ver_id, leader).await
         }
 

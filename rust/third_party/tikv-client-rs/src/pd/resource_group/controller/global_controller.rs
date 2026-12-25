@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -26,6 +26,7 @@ use super::limiter::NotifyMsg;
 use super::model::{
     equal_ru, RequestInfo, ResponseInfo,
 };
+use super::ru_timeline::{trim_ru_timelines, RU_TIMELINE_REQUEST_BUDGET};
 use super::util::{duration_nanos, go_duration_string};
 use crate::pd::errs::{self, ClientGetResourceGroupError};
 use crate::pd::metastorage::{self, WatchResponse};
@@ -192,9 +193,9 @@ pub(crate) struct ControllerRunState {
     /// Go's non-nil `responseDeadlineCh`: a deadline was armed by a token
     /// request and no response has arrived since.
     pub(crate) response_deadline_armed: bool,
-    /// The outstanding token bucket requests. Only one `AcquireTokenBuckets`
-    /// is outstanding at a time.
-    pub(crate) current_requests: Vec<TokenBucketRequest>,
+    /// Go's non-empty `currentRequests`: only one `AcquireTokenBuckets` is
+    /// outstanding at a time.
+    pub(crate) requests_outstanding: bool,
 }
 
 struct LoopReceivers {
@@ -240,7 +241,6 @@ pub struct ResourceGroupsController {
     pub(crate) ru_version: AtomicI32,
 
     wg: tokio::sync::Mutex<Option<crate::go::Task<()>>>,
-    self_ref: Weak<ResourceGroupsController>,
 }
 
 /// Go `NewResourceGroupController`.
@@ -360,7 +360,7 @@ impl ResourceGroupsController {
         let (token_response_chan, token_response) = mpsc::channel(1);
         let (token_bucket_update_chan, token_bucket_update) =
             mpsc::channel(MAX_NOTIFICATION_CHAN_LEN);
-        Arc::new_cyclic(|self_ref| ResourceGroupsController {
+        Arc::new(ResourceGroupsController {
             client_unique_id,
             provider,
             groups_controller: RwLock::new(HashMap::new()),
@@ -387,7 +387,6 @@ impl ResourceGroupsController {
             degraded_ru_settings: RwLock::new(options.degraded_ru_settings),
             ru_version: AtomicI32::new(0),
             wg: tokio::sync::Mutex::new(None),
-            self_ref: self_ref.clone(),
         })
     }
 
@@ -526,7 +525,7 @@ impl ResourceGroupsController {
                 LoopEvent::StateUpdate => {
                     self.execute_on_all_groups(|gc| gc.update_run_state());
                     self.execute_on_all_groups(|gc| gc.update_avg_request_resource_per_sec());
-                    let idle = lock(&self.run).current_requests.is_empty();
+                    let idle = !lock(&self.run).requests_outstanding;
                     if idle {
                         // Groups due for their periodic report.
                         self.collect_token_bucket_requests(
@@ -590,7 +589,7 @@ impl ResourceGroupsController {
                         self.execute_on_all_groups(|gc| gc.update_run_state());
                         self.handle_token_bucket_response(resp);
                     }
-                    lock(&self.run).current_requests.clear();
+                    lock(&self.run).requests_outstanding = false;
                 }
                 LoopEvent::LowTokenNotify(msg) => {
                     let Some(msg) = msg else {
@@ -1000,14 +999,16 @@ impl ResourceGroupsController {
             return Ok(gc);
         }
         let group_name = group.name.clone();
-        let gc = new_group_cost_controller(
+        let mut gc = new_group_cost_controller(
             Arc::new(group),
             self.ru_config.load_full(),
             self.low_token_notify_chan.clone(),
             self.token_bucket_update_chan.clone(),
         )?;
         if !is_use_degraded_resource_group {
-            let (_, loaded) = self.load_or_store_group_controller(name, gc.clone());
+            // Another caller may have stored its own since.
+            let (stored, loaded) = self.load_or_store_group_controller(name, gc);
+            gc = stored;
             if !loaded {
                 super::metrics::global_metrics()
                     .resource_group_status_gauge
@@ -1065,14 +1066,14 @@ impl ResourceGroupsController {
         log::info!(name:% = name; "[resource group controller] default resource group controller cost created for tombstone");
     }
 
-    /// Drops stale groups whose consumption stayed unchanged.
+    /// Drops stale groups, whose consumption stayed unchanged over whole
+    /// cleanup intervals: it is compared with the previous pass, not with
+    /// `run.consumption`, which only reflects the last state update.
     pub(crate) fn clean_up_resource_group(&self) {
         for (resource_group_name, gc) in self.snapshot_groups() {
             let latest_consumption = gc.mu.consumption();
-            let Ok(run) = gc.run.lock();
-            let unchanged = equal_ru(&latest_consumption, &run.consumption);
-            drop(run);
-            if unchanged {
+            let Ok(mut last_consumption) = gc.last_cleanup_consumption.lock();
+            if equal_ru(&latest_consumption, &last_consumption) {
                 if gc.inactive.load(Ordering::SeqCst) || gc.tombstone.load(Ordering::SeqCst) {
                     self.delete_group_controller(&resource_group_name);
                     let _ = super::metrics::global_metrics()
@@ -1084,6 +1085,7 @@ impl ResourceGroupsController {
                 gc.inactive.store(true, Ordering::SeqCst);
             } else {
                 gc.inactive.store(false, Ordering::SeqCst);
+                *last_consumption = latest_consumption;
             }
         }
     }
@@ -1121,35 +1123,54 @@ impl ResourceGroupsController {
         notify_msg: NotifyMsg,
     ) {
         let mut requests = Vec::new();
+        let mut reports = Vec::new();
         for (_, gc) in self.snapshot_groups() {
             if let Some(mut request) = gc.collect_request_and_consumption(typ) {
                 request.keyspace_id = Some(KeyspaceIdValue {
                     keyspace: Some(keyspace_id_value::Keyspace::Value(self.keyspace_id)),
                 });
+                let mut generation = 0;
+                if let Some(consumption) = &mut request.consumption_since_last_request {
+                    consumption.ru_by_second = gc.snapshot_ru_timeline().map(|(seconds, taken)| {
+                        generation = taken;
+                        seconds
+                    });
+                }
                 requests.push(request);
                 gc.metrics.token_request_counter.inc();
+                reports.push((gc, generation));
             }
         }
-        lock(&self.run).current_requests = requests.clone();
+        lock(&self.run).requests_outstanding = !requests.is_empty();
         if !requests.is_empty() {
-            self.send_token_bucket_requests(ctx, requests, source, notify_msg);
+            self.send_token_bucket_requests(ctx, requests, reports, source, notify_msg);
         }
     }
 
-    fn send_token_bucket_requests(
+    /// Sends `requests[i]`, whose RU timeline is of the generation and the
+    /// group in `reports[i]`.
+    pub(crate) fn send_token_bucket_requests(
         &self,
         ctx: &Context,
         requests: Vec<TokenBucketRequest>,
+        reports: Vec<(Arc<GroupCostController>, u64)>,
         source: &'static str,
         notify_msg: NotifyMsg,
     ) {
         let now = Instant::now();
         let sent_at = std::time::SystemTime::now();
-        let req = TokenBucketsRequest {
+        let mut req = TokenBucketsRequest {
             requests,
             target_request_period_ms: DEFAULT_TARGET_PERIOD.as_millis() as u64,
             client_unique_id: self.client_unique_id,
         };
+        trim_ru_timelines(&mut req, RU_TIMELINE_REQUEST_BUDGET);
+        let reported: Vec<_> = std::iter::zip(&req.requests, reports)
+            .filter_map(|(request, (gc, generation))| {
+                let seconds = request.consumption_since_last_request.as_ref()?.ru_by_second.as_ref()?;
+                Some((gc, seconds.end_unix_sec, generation))
+            })
+            .collect();
         let degraded_mode_wait_duration = self.ru_config.load().degraded_mode_wait_duration;
         {
             let mut run = lock(&self.run);
@@ -1179,6 +1200,12 @@ impl ResourceGroupsController {
                     metrics
                         .successful_token_request_duration
                         .observe(latency.as_secs_f64());
+                    // The resource manager has received these seconds through
+                    // the report's coverage watermark, including the implicit
+                    // zeros.
+                    for (gc, end, generation) in &reported {
+                        gc.ru_timeline.ack(*end, *generation);
+                    }
                     Some(resp)
                 }
                 Err(error) => {
@@ -1221,7 +1248,7 @@ impl ResourceGroupsController {
         let gc = self
             .try_get_resource_group_controller(resource_group_name, true)
             .await?;
-        gc.on_request_wait_impl(&Context::background(), info).await
+        gc.on_request_wait_impl(&Context::current(), info).await
     }
 
     /// Consumes tokens after receiving a response.
@@ -1251,7 +1278,7 @@ impl ResourceGroupsController {
             log::warn!(name:% = resource_group_name; "[resource group controller] resource group name does not exist");
             return Ok((Consumption::default(), Duration::ZERO));
         };
-        gc.on_response_wait_impl(&Context::background(), req, resp)
+        gc.on_response_wait_impl(&Context::current(), req, resp)
             .await
     }
 
@@ -1265,7 +1292,7 @@ impl ResourceGroupsController {
         // A cached group answers in place (`tryGetResourceGroupController`'s
         // first branch): no count on its controller or meta, which every
         // connection shares. Only a miss asks the resource manager.
-        if let Ok(cached) = self.background_request_from_cache(resource_group_name, request_resource) {
+        if let Some(cached) = self.background_request_from_cache(resource_group_name, request_resource) {
             return cached;
         }
         let Ok(gc) = self
@@ -1302,33 +1329,16 @@ impl ResourceGroupsController {
         background_job_types_contain(bg, request_resource)
     }
 
-    /// `is_background_request` over the local cache only, for the
-    /// synchronous interceptor hook. A cache miss starts the fetch Go would
-    /// perform and answers `false` until the group is cached.
-    pub(crate) fn is_background_request_cached(
+    /// `is_background_request` from the local cache alone: `None` when it
+    /// lacks the group (the request's, or the default one it falls back to).
+    /// The group's controller and metadata are borrowed, not
+    /// cloned: every request of every session asks, and an `Arc` clone
+    /// writes the line they all share.
+    fn background_request_from_cache(
         &self,
         resource_group_name: &str,
         request_resource: &str,
-    ) -> bool {
-        match self.background_request_from_cache(resource_group_name, request_resource) {
-            Ok(answer) => answer,
-            Err(missing) => {
-                self.prefetch_resource_group(missing);
-                false
-            }
-        }
-    }
-
-    /// `is_background_request` from the local cache alone: `Err` names the
-    /// group (the request's, or the default one it falls back to) that the
-    /// cache lacks. The group's controller and metadata are borrowed, not
-    /// cloned: every request of every session asks, and an `Arc` clone
-    /// writes the line they all share.
-    fn background_request_from_cache<'a>(
-        &self,
-        resource_group_name: &'a str,
-        request_resource: &str,
-    ) -> std::result::Result<bool, &'a str> {
+    ) -> Option<bool> {
         // `None`: not cached; `Some(None)`: tombstoned.
         let own = self.with_group_controller(resource_group_name, |gc| {
             (!gc.tombstone.load(Ordering::SeqCst)).then(|| {
@@ -1343,9 +1353,9 @@ impl ResourceGroupsController {
             })
         });
         match own {
-            None => return Err(resource_group_name),
-            Some(None) => return Ok(false),
-            Some(Some(Some(decided))) => return Ok(decided),
+            None => return None,
+            Some(None) => return Some(false),
+            Some(Some(Some(decided))) => return Some(decided),
             Some(Some(None)) => {}
         }
         let default = self.with_group_controller(DEFAULT_RESOURCE_GROUP_NAME, |gc| {
@@ -1356,25 +1366,7 @@ impl ResourceGroupsController {
                     })
             })
         });
-        match default {
-            None => Err(DEFAULT_RESOURCE_GROUP_NAME),
-            Some(answer) => Ok(answer.unwrap_or(false)),
-        }
-    }
-
-    fn prefetch_resource_group(&self, name: &str) {
-        // A goroutine runs in no tokio runtime: the fetch goes to the
-        // client's task runtime then.
-        let (Some(this), true) = (
-            self.self_ref.upgrade(),
-            tokio::runtime::Handle::try_current().is_ok() || crate::go::has_task_runtime(),
-        ) else {
-            return;
-        };
-        let name = name.to_owned();
-        drop(crate::go::spawn(async move {
-            let _ = this.try_get_resource_group_controller(&name, false).await;
-        }));
+        default.map(|answer| answer.unwrap_or(false))
     }
 
     /// The meta setting of the given resource group.
@@ -1662,43 +1654,46 @@ impl crate::resource_control::ResourceGroupController for ResourceGroupsControll
         })
     }
 
-    /// The synchronous settlement is Go's non-waiting `OnResponse`, which
-    /// client-go uses for txn-file commits.
-    fn on_response_wait(
+    fn on_response(
         &self,
         resource_group_name: &str,
         request: crate::resource_control::RequestInfo,
         response: crate::resource_control::ResponseInfo,
     ) -> crate::Result<crate::resource_control::ResponseWaitResult> {
-        let consumption =
-            ResourceGroupsController::on_response(self, resource_group_name, &request, &response)?;
-        Ok(crate::resource_control::ResponseWaitResult {
-            consumption,
-            wait_duration: Duration::ZERO,
-        })
+        ResourceGroupsController::on_response(self, resource_group_name, &request, &response).map(settled_at_once)
     }
 
-    /// Go's `OnResponseWait`, used for dispatched TiKV RPCs.
-    async fn on_response_wait_async(
+    fn try_on_response_wait_sync(
+        &self,
+        resource_group_name: &str,
+        request: crate::resource_control::RequestInfo,
+        response: crate::resource_control::ResponseInfo,
+    ) -> Option<crate::Result<crate::resource_control::ResponseWaitResult>> {
+        self.with_group_controller(resource_group_name, |gc| gc.try_on_response_wait_sync(&request, &response))
+            .flatten()
+            .map(|consumption| Ok(settled_at_once(consumption)))
+    }
+
+    async fn on_response_wait(
         &self,
         resource_group_name: &str,
         request: crate::resource_control::RequestInfo,
         response: crate::resource_control::ResponseInfo,
     ) -> crate::Result<crate::resource_control::ResponseWaitResult> {
-        let (consumption, wait_duration) = ResourceGroupsController::on_response_wait(
-            self,
-            resource_group_name,
-            &request,
-            &response,
-        )
-        .await?;
-        Ok(crate::resource_control::ResponseWaitResult {
-            consumption,
-            wait_duration,
-        })
+        let (consumption, wait_duration) =
+            ResourceGroupsController::on_response_wait(self, resource_group_name, &request, &response).await?;
+        Ok(crate::resource_control::ResponseWaitResult { consumption, wait_duration })
     }
 
-    fn is_background_request(&self, resource_group_name: &str, request_source: &str) -> bool {
-        self.is_background_request_cached(resource_group_name, request_source)
+    fn try_is_background_request_sync(&self, resource_group_name: &str, request_source: &str) -> Option<bool> {
+        self.background_request_from_cache(resource_group_name, request_source)
     }
+
+    async fn is_background_request(&self, resource_group_name: &str, request_source: &str) -> bool {
+        ResourceGroupsController::is_background_request(self, resource_group_name, request_source).await
+    }
+}
+
+fn settled_at_once(consumption: Consumption) -> crate::resource_control::ResponseWaitResult {
+    crate::resource_control::ResponseWaitResult { consumption, wait_duration: Duration::ZERO }
 }

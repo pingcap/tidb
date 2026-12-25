@@ -867,6 +867,31 @@ pub(crate) fn increment_forward_request(proxy_store_id: u64, store_id: u64, comm
         .inc();
 }
 
+static TIKV_NOISY_TENANT_SERVER_BUSY_COUNTER: ClientCounter =
+    ClientCounter("TiKVNoisyTenantServerBusyCounter");
+static TIKV_NOISY_TENANT_READ_TIMEOUT_COUNTER: ClientCounter =
+    ClientCounter("TiKVNoisyTenantReadTimeoutCounter");
+static TIKV_NOISY_TENANT_STALE_RETRY_BACKOFF_COUNTER: ClientCounter =
+    ClientCounter("TiKVNoisyTenantStaleRetryBackoffCounter");
+static TIKV_NOISY_TENANT_LEADER_PINNED_COUNTER: ClientCounter =
+    ClientCounter("TiKVNoisyTenantLeaderPinnedCounter");
+
+pub(crate) fn increment_noisy_tenant_server_busy() {
+    TIKV_NOISY_TENANT_SERVER_BUSY_COUNTER.inc();
+}
+
+pub(crate) fn increment_noisy_tenant_read_timeout() {
+    TIKV_NOISY_TENANT_READ_TIMEOUT_COUNTER.inc();
+}
+
+pub(crate) fn increment_noisy_tenant_stale_retry_backoff() {
+    TIKV_NOISY_TENANT_STALE_RETRY_BACKOFF_COUNTER.inc();
+}
+
+pub(crate) fn increment_noisy_tenant_leader_pinned() {
+    TIKV_NOISY_TENANT_LEADER_PINNED_COUNTER.inc();
+}
+
 pub(crate) fn increment_replica_selector_failure(reason: &'static str) {
     TIKV_REPLICA_SELECTOR_FAILURE_COUNTER.with_label_values(&[reason]).inc();
 }

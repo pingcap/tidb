@@ -1342,11 +1342,11 @@ fn set_single_region_store<PdC: PdClient, R: KvRequest>(
     if store.busy_threshold_disabled {
         plan.replica_selector_state.disable_busy_threshold();
     }
+    plan.record_client_side_slow_score = store.measures_slow_score_with(&plan.request);
     plan.kv_client = Some(store.client);
     plan.target = store.target;
     plan.forwarded_host = store.forwarded_host;
     plan.store_health = store.health_status;
-    plan.record_client_side_slow_score = store.record_client_side_slow_score;
     plan.physical_endpoint_type = store.physical_endpoint_type;
     Ok(PlanBuilder {
         plan,

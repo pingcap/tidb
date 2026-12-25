@@ -324,7 +324,7 @@ impl PdClient for MockPdClient {
         region: RegionWithLeader,
         config: &crate::ReplicaReadConfig,
         _selector_state: &crate::locate::ReplicaSelectorState,
-        _is_read_request: bool,
+        _request: crate::locate::RouteRequest<'_>,
     ) -> impl std::future::Future<Output = Result<RegionStore>> + Send {
         async move {
             if config.stale_read
@@ -463,7 +463,7 @@ impl PdClient for MockPdClient {
         &self,
         _ver_id: crate::region::RegionVerId,
         _leader: metapb::Peer,
-    ) -> Result<()> {
+    ) -> Result<crate::pd::LeaderUpdate> {
         todo!()
     }
 

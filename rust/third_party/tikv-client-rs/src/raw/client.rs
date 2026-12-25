@@ -1285,6 +1285,7 @@ impl<PdC: PdClient> Client<PdC> {
             return match resp {
                 Ok(mut r) => {
                     if let Some(err) = r.region_error() {
+                        plan::mark_busy_store_slow(&store, &err);
                         let action = match plan::handle_region_error(
                             self.rpc.clone(),
                             err.clone(),

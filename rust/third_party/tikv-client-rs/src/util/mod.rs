@@ -11,7 +11,7 @@ mod misc;
 pub mod monotonic;
 mod pd_interceptor;
 mod rate_limit;
-mod request_source;
+pub(crate) mod request_source;
 mod ru;
 pub(crate) mod sync;
 mod ts_set;

@@ -3,10 +3,8 @@
 //! The subset of Go's `context.Context` that the controller's exported
 //! limiter API observes: cancellation and an optional deadline.
 //!
-//! The controller's own request paths are cancelled by dropping their
-//! futures; this type exists for the exported `Limiter::reserve` and
-//! `wait_reservations` functions, whose Go signatures take a context and
-//! whose behavior depends on its deadline and cancellation.
+//! A request's wait for tokens ends with the scope the request runs in
+//! ([`Context::current`]).
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -66,6 +64,15 @@ impl Context {
     /// Go `context.Background()`.
     pub fn background() -> Self {
         Self::default()
+    }
+
+    /// The context Go passes down to `OnRequestWait` and `OnResponseWait`: the
+    /// scope the calling RPC runs in.
+    pub(crate) fn current() -> Self {
+        match crate::async_util::rpc_cancellation() {
+            Some(scope) => Self { deadline: scope.deadline(), cancellation: Some(scope) },
+            None => Self::background(),
+        }
     }
 
     /// Go `context.TODO()`.

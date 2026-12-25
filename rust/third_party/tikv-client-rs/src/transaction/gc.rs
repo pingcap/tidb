@@ -246,6 +246,7 @@ impl<PdC: PdClient> RegionLockResolver for BaseRegionLockResolver<PdC> {
                 // next `LocateKey` sees the split or the new leader. Its
                 // retry decision is not this loop's: client-go backs off
                 // `BoRegionMiss` and locates again, as below.
+                crate::request::plan::mark_busy_store_slow(&store, &region_error);
                 let _ = crate::request::plan::handle_region_error(
                     self.store.pd_client(),
                     (*region_error).clone(),

@@ -134,7 +134,6 @@ pub(crate) fn rpc_context_backoff_string(context: Option<&RpcContext>) -> String
     context.map_or_else(|| "<nil>".to_owned(), RpcContext::to_backoff_reason_string)
 }
 
-#[cfg(test)]
 pub(crate) fn backoff_error_with_rpc_context(
     reason: impl fmt::Display,
     context: Option<&RpcContext>,

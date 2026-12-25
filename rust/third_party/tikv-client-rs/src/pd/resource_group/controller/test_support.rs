@@ -52,6 +52,7 @@ pub(crate) struct MockResourceGroupProvider {
     get_response: Mutex<meta_storagepb::GetResponse>,
     get_resource_group: Mutex<Vec<GetResourceGroupExpectation>>,
     get_resource_group_calls: AtomicUsize,
+    get_resource_group_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     acquire_token_buckets: Mutex<Option<AcquireTokenBucketsHook>>,
     watch_config_channel: Mutex<Option<mpsc::Receiver<WatchResponse>>>,
     // Keeps the never-written watch channels open, like Go's unclosed chans.
@@ -64,6 +65,7 @@ pub(crate) fn new_mock_resource_group_provider() -> Arc<MockResourceGroupProvide
         get_response: Mutex::new(meta_storagepb::GetResponse::default()),
         get_resource_group: Mutex::new(Vec::new()),
         get_resource_group_calls: AtomicUsize::new(0),
+        get_resource_group_barrier: Mutex::new(None),
         acquire_token_buckets: Mutex::new(None),
         watch_config_channel: Mutex::new(None),
         watch_senders: Mutex::new(Vec::new()),
@@ -99,6 +101,11 @@ impl MockResourceGroupProvider {
         result: impl Fn() -> crate::Result<Option<ResourceGroup>> + Send + Sync + 'static,
     ) {
         self.expect(name, Arc::new(result), true);
+    }
+
+    /// Makes `callers` calls of `get_resource_group` wait for each other.
+    pub(crate) fn meet_in_get_resource_group(&self, callers: usize) {
+        *self.get_resource_group_barrier.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(callers)));
     }
 
     pub(crate) fn on_acquire_token_buckets(&self, hook: AcquireTokenBucketsHook) {
@@ -180,6 +187,10 @@ impl ResourceGroupProvider for MockResourceGroupProvider {
             expectation.used = true;
             expectation.result.clone()
         };
+        let barrier = self.get_resource_group_barrier.lock().unwrap().clone();
+        if let Some(barrier) = barrier {
+            barrier.wait().await;
+        }
         result()
     }
 

@@ -330,10 +330,12 @@ pub struct ResponseWaitResult {
 /// `ResourceGroupKVInterceptor`. Implementations may wait for tokens and
 /// return an error before dispatch; a successful TiKV response is always
 /// settled through [`ResourceGroupController::on_response_wait`].
+///
+/// A `try_..._sync` method answers for a request that waits for nothing,
+/// without `async_trait`'s `BoxFuture` allocation; `None` leaves it to the
+/// method it is named after.
 #[async_trait]
 pub trait ResourceGroupController: Send + Sync {
-    /// Optional synchronous fast path for non-blocking admission (e.g.
-    /// burstable groups) that avoids `async_trait`'s `BoxFuture` allocation.
     fn try_on_request_wait_sync(
         &self,
         _resource_group_name: &str,
@@ -348,29 +350,44 @@ pub trait ResourceGroupController: Send + Sync {
         request: RequestInfo,
     ) -> Result<RequestWaitResult>;
 
-    fn on_response_wait(
+    /// Settlement that never waits, client-go's `OnResponse`: a transaction
+    /// file's commit.
+    fn on_response(
         &self,
         resource_group_name: &str,
         request: RequestInfo,
         response: ResponseInfo,
     ) -> Result<ResponseWaitResult>;
 
-    /// Settlement that may wait for tokens, client-go's `OnResponseWait`
-    /// call for dispatched RPCs. Controllers that never wait keep the
-    /// default, which settles through [`ResourceGroupController::on_response_wait`].
-    async fn on_response_wait_async(
+    /// A controller that never waits keeps the defaults, which settle through
+    /// [`ResourceGroupController::on_response`].
+    fn try_on_response_wait_sync(
+        &self,
+        resource_group_name: &str,
+        request: RequestInfo,
+        response: ResponseInfo,
+    ) -> Option<Result<ResponseWaitResult>> {
+        Some(self.on_response(resource_group_name, request, response))
+    }
+
+    /// client-go's `OnResponseWait`, for a dispatched RPC.
+    async fn on_response_wait(
         &self,
         resource_group_name: &str,
         request: RequestInfo,
         response: ResponseInfo,
     ) -> Result<ResponseWaitResult> {
-        self.on_response_wait(resource_group_name, request, response)
+        self.on_response(resource_group_name, request, response)
+    }
+
+    fn try_is_background_request_sync(&self, _resource_group_name: &str, _request_source: &str) -> Option<bool> {
+        Some(false)
     }
 
     /// Background work is charged and reported by TiKV itself, so client-go
     /// bypasses controller-side admission and settlement for it.
-    fn is_background_request(&self, _resource_group_name: &str, _request_source: &str) -> bool {
-        false
+    async fn is_background_request(&self, resource_group_name: &str, request_source: &str) -> bool {
+        self.try_is_background_request_sync(resource_group_name, request_source).unwrap_or(false)
     }
 }
 
@@ -492,9 +509,52 @@ pub(crate) struct SelectedResourceControl<'a, 'n> {
     pub resource_group_name: std::borrow::Cow<'n, str>,
     pub controller: &'a dyn ResourceGroupController,
     pub request: RequestInfo,
+    /// The group is not cached, so whether this is a background request is
+    /// still to be asked ([`ResourceGroupController::is_background_request`]).
+    pub maybe_background: bool,
+}
+
+/// `response` as the wait for its tokens can hold it across threads: the kinds
+/// that report read bytes, the only ones that can owe that many.
+fn sendable_response(
+    response: Box<dyn std::any::Any>,
+) -> std::result::Result<Box<dyn std::any::Any + Send>, Box<dyn std::any::Any>> {
+    let response = match response.downcast::<coprocessor::Response>() {
+        Ok(response) => return Ok(response),
+        Err(response) => response,
+    };
+    let response = match response.downcast::<kvrpcpb::GetResponse>() {
+        Ok(response) => return Ok(response),
+        Err(response) => response,
+    };
+    let response = match response.downcast::<kvrpcpb::BatchGetResponse>() {
+        Ok(response) => return Ok(response),
+        Err(response) => response,
+    };
+    response.downcast::<kvrpcpb::ScanResponse>().map(|response| response as _)
 }
 
 impl<'a> SelectedResourceControl<'a, '_> {
+    /// client-go's `OnResponseWait` for a response that waits for no tokens.
+    /// `Err` is one that does: the caller awaits
+    /// [`ResourceGroupController::on_response_wait`] with it.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn settle_at_once(
+        &self,
+        response: Box<dyn Any>,
+        info: ResponseInfo,
+    ) -> std::result::Result<(Box<dyn Any>, Result<ResponseWaitResult>), Box<dyn Any + Send>> {
+        let group = &self.resource_group_name;
+        if let Some(settlement) = self.controller.try_on_response_wait_sync(group, self.request, info) {
+            return Ok((response, settlement));
+        }
+        let response = match sendable_response(response) {
+            Ok(response) => return Err(response),
+            Err(response) => response,
+        };
+        Ok((response, self.controller.on_response(group, self.request, info)))
+    }
+
     /// This selection holding its own copy of the group name, for a caller
     /// that changes the request while the selection is alive.
     pub(crate) fn into_owned_name(self) -> SelectedResourceControl<'a, 'static> {
@@ -502,6 +562,7 @@ impl<'a> SelectedResourceControl<'a, '_> {
             resource_group_name: std::borrow::Cow::Owned(self.resource_group_name.into_owned()),
             controller: self.controller,
             request: self.request,
+            maybe_background: self.maybe_background,
         }
     }
 }
@@ -517,7 +578,8 @@ pub(crate) fn select<'a, 'n>(
     let request_source = request
         .tikv_context()
         .map_or("", |context| context.request_source.as_str());
-    if controller.is_background_request(resource_group_name, request_source) {
+    let background = controller.try_is_background_request_sync(resource_group_name, request_source);
+    if background == Some(true) {
         return None;
     }
     let mut request_info = RequestInfo::from_store_request(request);
@@ -534,6 +596,7 @@ pub(crate) fn select<'a, 'n>(
         resource_group_name: std::borrow::Cow::Borrowed(resource_group_name),
         controller: controller.as_ref(),
         request: request_info,
+        maybe_background: background.is_none(),
     })
 }
 
@@ -589,7 +652,7 @@ mod test {
             Ok(RequestWaitResult::default())
         }
 
-        fn on_response_wait(
+        fn on_response(
             &self,
             _: &str,
             _: RequestInfo,
@@ -598,8 +661,8 @@ mod test {
             Ok(ResponseWaitResult::default())
         }
 
-        fn is_background_request(&self, _: &str, _: &str) -> bool {
-            self.background
+        fn try_is_background_request_sync(&self, _: &str, _: &str) -> Option<bool> {
+            Some(self.background)
         }
     }
 

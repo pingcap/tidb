@@ -37,11 +37,12 @@ use super::model::{
     reported_response_consumption, sub, update_delta_consumption,
     RequestInfo, ResourceCalculator, ResponseInfo,
 };
+use super::ru_timeline::{unix_now, OpenSecond, RuTimeline};
 use crate::async_util::Cancellation;
 use crate::pd::errs;
 use crate::proto::resource_manager::{
     self, token_bucket_request, Consumption, RequestUnitItem, RequestUnitType, ResourceGroup,
-    TokenBucket, TokenBucketRequest, TokenBucketResponse,
+    RuConsumptionBySecond, TokenBucket, TokenBucketRequest, TokenBucketResponse,
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -71,6 +72,10 @@ pub(crate) struct GroupCostController {
 
     pub(crate) metrics: GroupMetricsCollection,
     pub(crate) mu: GroupCost,
+    /// The consumption this group reports by natural second. A tombstone
+    /// records and reports none: its requests are for a deleted group and are
+    /// not part of any group's RU peak.
+    pub(crate) ru_timeline: RuTimeline,
 
     /// Fast path: one token limit with an unlimited burst.
     pub(crate) burstable: AtomicBool,
@@ -90,6 +95,8 @@ pub(crate) struct GroupCostController {
     pub(crate) tombstone: AtomicBool,
     /// Set when the resource group has not been updated for a long time.
     pub(crate) inactive: AtomicBool,
+    /// The consumption observed by the previous cleanup pass.
+    pub(crate) last_cleanup_consumption: Mutex<Consumption>,
 
     self_ref: std::sync::Weak<GroupCostController>,
 }
@@ -130,6 +137,7 @@ pub(crate) struct GroupCostMu {
     /// Every response is counted under its store: FxHash, not SipHash.
     pub(crate) store_counter: crate::util::fx_hash::FxHashMap<u64, Consumption>,
     pub(crate) global_counter: Consumption,
+    open_second: OpenSecond,
 }
 
 /// Go `groupCostController.run`.
@@ -344,6 +352,7 @@ pub(crate) fn new_group_cost_controller(
         meta: arc_swap::ArcSwap::new(group),
         metrics,
         mu: GroupCost::default(),
+        ru_timeline: RuTimeline::new(unix_now()),
         burstable: AtomicBool::new(burstable),
         is_throttled: AtomicBool::new(false),
         low_ru_notify_chan,
@@ -353,6 +362,7 @@ pub(crate) fn new_group_cost_controller(
         initial_request_completed: AtomicBool::new(false),
         tombstone: AtomicBool::new(false),
         inactive: AtomicBool::new(false),
+        last_cleanup_consumption: Mutex::new(Consumption::default()),
         self_ref: self_ref.clone(),
     }))
 }
@@ -749,13 +759,13 @@ impl GroupCostController {
     }
 
     /// Go `acquireTokens`: returns the reservation wait and the result, and
-    /// adds retry waits to `wait_duration`.
+    /// adds retry waits to `wait_duration`. Its `allowDebt` case waits for
+    /// nothing: [`Self::try_on_response_wait_sync`] has it.
     pub(crate) async fn acquire_tokens(
         &self,
         ctx: &Context,
         delta: &Consumption,
         wait_duration: &mut Duration,
-        allow_debt: bool,
     ) -> (Duration, crate::Result<()>) {
         struct Running<'a>(&'a Gauge);
         impl Drop for Running<'_> {
@@ -778,12 +788,6 @@ impl GroupCostController {
                 // Record the consumed tokens in controller trace mode.
                 if enable_controller_trace_log() {
                     self.metrics.consume_token_histogram.observe(v);
-                }
-                // Small requests, or requests of an unthrottled group, may go
-                // into debt: remove the tokens directly.
-                if allow_debt {
-                    counter.limiter.remove_tokens(now, v);
-                    break;
                 }
                 reservation = Some(counter.limiter.reserve(
                     ctx,
@@ -841,6 +845,7 @@ impl GroupCostController {
             let mut mu = self.mu.mine();
             let mu = &mut *mu;
             add(Some(&mut mu.consumption), Some(reported_delta.as_ref()));
+            self.record_ru(mu, reported_delta.as_ref());
             let mut penalty = Consumption::default();
             let store_id = info.store_id();
             if let Some(store_counter) = mu.store_counter.get_mut(&store_id) {
@@ -904,7 +909,7 @@ impl GroupCostController {
         let mut wait_duration = Duration::ZERO;
         if !self.burstable.load(Ordering::SeqCst) {
             let (d, result) = self
-                .acquire_tokens(ctx, &delta, &mut wait_duration, false)
+                .acquire_tokens(ctx, &delta, &mut wait_duration)
                 .await;
             if let Err(error) = result {
                 admission.pending = false;
@@ -936,6 +941,7 @@ impl GroupCostController {
         let penalty = {
             let mut mu = self.mu.mine();
             let mu = &mut *mu;
+            self.record_ru(mu, &reported_delta);
             // The penalty of the store.
             let mut penalty = Consumption::default();
             let store_id = info.store_id();
@@ -957,23 +963,31 @@ impl GroupCostController {
         Ok((delta, penalty, wait_duration, self.with_meta(|meta| meta.priority)))
     }
 
+    /// What a response consumed: the delta to charge, the part of it that is
+    /// reported, and the request's whole consumption (before and after).
+    fn response_cost(
+        &self,
+        req: &dyn RequestInfo,
+        resp: &dyn ResponseInfo,
+    ) -> (Consumption, Consumption) {
+        let mut delta = Consumption::default();
+        for calc in &self.calculators {
+            calc.after_kv_request(&mut delta, req, resp);
+        }
+        let mut count = delta.clone();
+        for calc in &self.calculators {
+            calc.before_kv_request(&mut count, req);
+        }
+        (delta, count)
+    }
+
     /// Go `onResponseImpl`.
     pub(crate) fn on_response_impl(
         &self,
         req: &dyn RequestInfo,
         resp: &dyn ResponseInfo,
     ) -> crate::Result<Consumption> {
-        let mut delta = Consumption::default();
-        for calc in &self.calculators {
-            calc.after_kv_request(&mut delta, req, resp);
-        }
-        let reported_delta =
-            reported_response_consumption(&self.calculators, req, &delta);
-        // `count` is the full per-request consumption (before + after).
-        let mut count = delta.clone();
-        for calc in &self.calculators {
-            calc.before_kv_request(&mut count, req);
-        }
+        let (delta, count) = self.response_cost(req, resp);
         let (bytes_for_est, is_paging_read) = paging_read_estimate(req);
         if is_paging_read {
             self.metrics
@@ -990,9 +1004,52 @@ impl GroupCostController {
             }
         }
 
-        self.account_response(req, reported_delta.as_ref(), &count);
-
+        self.settle_response(req, &delta, &count);
         Ok(delta)
+    }
+
+    /// Go `onResponseWaitImpl` for a response that waits for no tokens;
+    /// `None`, with nothing charged, for a large one of a throttled group.
+    pub(crate) fn try_on_response_wait_sync(
+        &self,
+        req: &dyn RequestInfo,
+        resp: &dyn ResponseInfo,
+    ) -> Option<Consumption> {
+        let (delta, count) = self.response_cost(req, resp);
+        let (bytes_for_est, is_paging_read) = paging_read_estimate(req);
+        if !self.burstable.load(Ordering::SeqCst) {
+            let limiter = &self.request_unit_tokens.limiter;
+            let v = get_ru_value_from_consumption(Some(&delta));
+            if v > 0.0 && is_paging_read && bytes_for_est > 0 {
+                // The pre-charged request already consumed TiKV resources:
+                // debit the positive settlement now so later requests see the
+                // debt, instead of queueing this completed request.
+                limiter.remove_tokens(Instant::now(), v);
+            } else if v > 0.0 {
+                // Small responses, or those of an unthrottled group, may go
+                // into debt.
+                let allow_debt = delta.read_bytes + delta.write_bytes < BIG_REQUEST_THRESHOLD as f64
+                    || !self.is_throttled.load(Ordering::SeqCst);
+                if !allow_debt {
+                    return None;
+                }
+                if enable_controller_trace_log() {
+                    self.metrics.consume_token_histogram.observe(v);
+                }
+                limiter.remove_tokens(Instant::now(), v);
+            } else if v < 0.0 && is_paging_read && bytes_for_est > 0 {
+                // Paging over-estimate: refund the excess pre-charge.
+                limiter.refund_tokens(Instant::now(), -v);
+            }
+            self.metrics.successful_request_duration.observe(0.0);
+        }
+        if is_paging_read {
+            self.metrics
+                .observe_paging_response(bytes_for_est, resp.read_bytes());
+        }
+
+        self.settle_response(req, &delta, &count);
+        Some(delta)
     }
 
     /// Go `onResponseWaitImpl`.
@@ -1002,82 +1059,81 @@ impl GroupCostController {
         req: &dyn RequestInfo,
         resp: &dyn ResponseInfo,
     ) -> crate::Result<(Consumption, Duration)> {
-        let mut delta = Consumption::default();
-        for calc in &self.calculators {
-            calc.after_kv_request(&mut delta, req, resp);
+        if let Some(delta) = self.try_on_response_wait_sync(req, resp) {
+            return Ok((delta, Duration::ZERO));
         }
-        let reported_delta =
-            reported_response_consumption(&self.calculators, req, &delta).into_owned();
-        // `count` is the full per-request consumption (before + after).
-        let mut count = delta.clone();
-        for calc in &self.calculators {
-            calc.before_kv_request(&mut count, req);
-        }
-        let (bytes_for_est, is_paging_read) = paging_read_estimate(req);
+        let (delta, count) = self.response_cost(req, resp);
+        let reported_delta = reported_response_consumption(&self.calculators, req, &delta);
+        // TiKV has already done the work, so the timeline records it even if
+        // the wait below fails.
+        self.record_ru(&mut self.mu.mine(), &reported_delta);
         let mut wait_duration = Duration::ZERO;
-        if !self.burstable.load(Ordering::SeqCst) {
-            let v = get_ru_value_from_consumption(Some(&delta));
-            if v > 0.0 && is_paging_read && bytes_for_est > 0 {
-                // The pre-charged request already consumed TiKV resources:
-                // debit the positive settlement now so later requests see the
-                // debt, instead of queueing this completed request.
-                self.request_unit_tokens
-                    .limiter
-                    .remove_tokens(Instant::now(), v);
-                self.metrics.successful_request_duration.observe(0.0);
-            } else if v > 0.0 {
-                let allow_debt = delta.read_bytes + delta.write_bytes
-                    < BIG_REQUEST_THRESHOLD as f64
-                    || !self.is_throttled.load(Ordering::SeqCst);
-                let (d, result) = self
-                    .acquire_tokens(ctx, &delta, &mut wait_duration, allow_debt)
-                    .await;
-                if let Err(error) = result {
-                    if is_throttled_error(&error) {
-                        self.metrics.failed_request_counter_with_throttled.inc();
-                        self.metrics
-                            .failed_limit_reserve_duration
-                            .observe(d.as_secs_f64());
-                    } else {
-                        self.metrics.failed_request_counter_with_others.inc();
-                    }
-                    return Err(error);
-                }
+        let (d, result) = self.acquire_tokens(ctx, &delta, &mut wait_duration).await;
+        if let Err(error) = result {
+            if is_throttled_error(&error) {
+                self.metrics.failed_request_counter_with_throttled.inc();
                 self.metrics
-                    .successful_request_duration
+                    .failed_limit_reserve_duration
                     .observe(d.as_secs_f64());
-                wait_duration += d;
-            } else if v < 0.0 && is_paging_read && bytes_for_est > 0 {
-                // Paging over-estimate: refund the excess pre-charge.
-                self.request_unit_tokens
-                    .limiter
-                    .refund_tokens(Instant::now(), -v);
-                self.metrics.successful_request_duration.observe(0.0);
             } else {
-                self.metrics.successful_request_duration.observe(0.0);
+                self.metrics.failed_request_counter_with_others.inc();
             }
+            return Err(error);
         }
+        self.metrics
+            .successful_request_duration
+            .observe(d.as_secs_f64());
+        let (bytes_for_est, is_paging_read) = paging_read_estimate(req);
         if is_paging_read {
             self.metrics
                 .observe_paging_response(bytes_for_est, resp.read_bytes());
         }
+        Self::account_response(&mut self.mu.mine(), req, &reported_delta, &count);
+        Ok((delta, wait_duration + d))
+    }
 
-        self.account_response(req, &reported_delta, &count);
+    /// Records and counts a response that waited for nothing.
+    fn settle_response(&self, req: &dyn RequestInfo, delta: &Consumption, count: &Consumption) {
+        let reported_delta = reported_response_consumption(&self.calculators, req, delta);
+        let mut mu = self.mu.mine();
+        self.record_ru(&mut mu, &reported_delta);
+        Self::account_response(&mut mu, req, &reported_delta, count);
+    }
 
-        Ok((delta, wait_duration))
+    /// Go `ruTimeline.record`; a tombstone has no timeline.
+    fn record_ru(&self, mu: &mut GroupCostMu, reported_delta: &Consumption) {
+        if !self.tombstone.load(Ordering::Relaxed) {
+            self.ru_timeline
+                .record(&mut mu.open_second, reported_delta.r_r_u, reported_delta.w_r_u);
+        }
+    }
+
+    /// Go `ruTimeline.snapshot`: the seconds to report, and the generation to
+    /// acknowledge them with. `None` for a tombstone.
+    pub(crate) fn snapshot_ru_timeline(&self) -> Option<(RuConsumptionBySecond, u64)> {
+        if self.tombstone.load(Ordering::Relaxed) {
+            return None;
+        }
+        let end = self.ru_timeline.advance();
+        self.close_open_seconds();
+        Some(self.ru_timeline.snapshot_until(end))
+    }
+
+    pub(crate) fn close_open_seconds(&self) {
+        for part in &self.mu.parts {
+            self.ru_timeline.close(&mut lock(&part.0).open_second);
+        }
     }
 
     /// The `mu` updates shared by both response paths. Go adds to the store
     /// counter only when the request path created it (a nil map entry is
     /// skipped by `add`).
     fn account_response(
-        &self,
+        mu: &mut GroupCostMu,
         req: &dyn RequestInfo,
         reported_delta: &Consumption,
         count: &Consumption,
     ) {
-        let mut mu = self.mu.mine();
-        let mu = &mut *mu;
         add(Some(&mut mu.consumption), Some(reported_delta));
         add(mu.store_counter.get_mut(&req.store_id()), Some(count));
         add(Some(&mut mu.global_counter), Some(count));

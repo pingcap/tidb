@@ -548,9 +548,9 @@ impl PdClient for MockPdClient {
         &self,
         ver_id: crate::region::RegionVerId,
         leader: metapb::Peer,
-    ) -> Result<()> {
+    ) -> Result<crate::pd::LeaderUpdate> {
         self.cluster.change_leader(ver_id.id, leader.id);
-        Ok(())
+        Ok(crate::pd::LeaderUpdate::Updated)
     }
 
     async fn invalidate_region_cache(&self, _ver_id: crate::region::RegionVerId) {}

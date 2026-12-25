@@ -7,7 +7,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 
 use crate::kv::ReplicaReadConfig;
-use crate::locate::ReplicaSelectorState;
+use crate::locate::{ReplicaSelectorState, RouteRequest};
 use crate::pd::PdClient;
 use crate::proto::{keyspacepb, metapb};
 use crate::region::{RegionId, RegionVerId, RegionWithLeader, StoreId};
@@ -68,10 +68,10 @@ where
         region: RegionWithLeader,
         config: &ReplicaReadConfig,
         selector_state: &ReplicaSelectorState,
-        is_read_request: bool,
+        request: RouteRequest<'_>,
     ) -> impl Future<Output = Result<RegionStore>> + Send {
         self.inner
-            .map_region_to_store_with_replica(region, config, selector_state, is_read_request)
+            .map_region_to_store_with_replica(region, config, selector_state, request)
     }
 
     async fn map_region_to_tiflash_store(
@@ -239,8 +239,12 @@ where
         self.inner.all_stores().await
     }
 
-    async fn update_leader(&self, id: RegionVerId, leader: metapb::Peer) -> Result<()> {
+    async fn update_leader(&self, id: RegionVerId, leader: metapb::Peer) -> Result<crate::pd::LeaderUpdate> {
         self.inner.update_leader(id, leader).await
+    }
+
+    async fn switch_leader(&self, id: RegionVerId, leader: metapb::Peer) {
+        self.inner.switch_leader(id, leader).await;
     }
 
     async fn update_region_cache(&self, regions: Vec<RegionWithLeader>) -> Result<()> {

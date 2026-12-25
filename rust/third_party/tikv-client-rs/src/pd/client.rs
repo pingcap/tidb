@@ -13,7 +13,7 @@ use tokio::sync::{watch, Mutex};
 use crate::compat::stream_fn;
 use crate::kv::{ReplicaReadConfig, ReplicaReadType};
 use crate::locate::ReplicaFlowsType;
-use crate::locate::{MixedReplicaSelection, ReplicaSelectorState};
+use crate::locate::{MixedReplicaSelection, ReplicaSelectorState, RouteRequest};
 use crate::pd::codec::{CodecPdClient, PdRegionCodec};
 use crate::pd::retry::RetryClientTrait;
 use crate::pd::Cluster;
@@ -46,6 +46,18 @@ use crate::Timestamp;
 /// How many times a located region that left the cache before it was
 /// routed is located again.
 const ROUTE_CACHE_MISS_RETRIES: usize = 8;
+
+/// What became of a NotLeader reply's leader (client-go
+/// `replicaSelector.updateLeader`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LeaderUpdate {
+    /// The cached region keeps its leader, or is no longer valid.
+    Ignored,
+    /// The leader's store failed since the region was cached: it is the
+    /// region's leader, but this request does not go to it.
+    OnFailedStore,
+    Updated,
+}
 
 /// The PdClient handles all the encoding stuff.
 ///
@@ -83,7 +95,7 @@ pub trait PdClient: Send + Sync + 'static {
         region: RegionWithLeader,
         _config: &ReplicaReadConfig,
         _selector_state: &ReplicaSelectorState,
-        _is_read_request: bool,
+        _request: RouteRequest<'_>,
     ) -> impl Future<Output = Result<RegionStore>> + Send {
         self.map_region_to_store(region)
     }
@@ -686,7 +698,16 @@ pub trait PdClient: Send + Sync + 'static {
         .boxed()
     }
 
-    async fn update_leader(&self, ver_id: RegionVerId, leader: metapb::Peer) -> Result<()>;
+    /// client-go `replicaSelector.updateLeader`: makes `leader` the cached
+    /// region's leader. A leader on a store that is not reachable is left for
+    /// a later reply; a peer the region does not have invalidates it.
+    async fn update_leader(&self, ver_id: RegionVerId, leader: metapb::Peer) -> Result<LeaderUpdate>;
+
+    /// client-go `replicaSelector.onSendSuccess`: a peer that was not the
+    /// cached leader served a leader read, so it is the leader.
+    async fn switch_leader(&self, ver_id: RegionVerId, leader: metapb::Peer) {
+        let _ = self.update_leader(ver_id, leader).await;
+    }
 
     /// Installs region metadata carried by TiKV's `EpochNotMatch` response.
     ///
@@ -878,6 +899,11 @@ pub trait ReplicaRouting: PdClient {
     async fn get_store_by_id(&self, id: StoreId) -> Result<()>;
     fn store_liveness(&self, id: StoreId) -> Option<StoreLiveness>;
     fn store_epoch_is_stale(&self, region: &RegionVerId, id: StoreId) -> bool;
+    /// Takes over the cached region's current leader, and answers whether
+    /// that region is still valid (client-go `Region.isValid`).
+    fn refresh_region(&self, region: &mut RegionWithLeader) -> bool;
+    /// client-go `storeBlamesRequestGroup`.
+    fn store_blames(&self, id: StoreId, resource_group: &str) -> bool;
     /// The leader store as the replica selector reads it: loaded if
     /// unresolved, then `(liveness, epoch_stale)`.
     async fn leader_store_state(
@@ -933,31 +959,37 @@ pub trait ReplicaRouting: PdClient {
     ) -> Result<RegionStore>;
     fn record_store_replica_flow(&self, id: StoreId, destination: ReplicaFlowsType);
 
-    async fn route_leader_resolved(
+    /// client-go `ReplicaSelectLeaderWithProxyStrategy`: while the leader's
+    /// store cannot be reached, its requests go through another replica's
+    /// store. `None` when the leader needs no proxy, or answered that it is
+    /// not the leader.
+    async fn route_leader_through_proxy(
         &self,
-        region: RegionWithLeader,
-        leader: metapb::Peer,
+        region: &RegionWithLeader,
+        leader: &metapb::Peer,
         leader_liveness: Option<StoreLiveness>,
         selector_state: &ReplicaSelectorState,
-    ) -> Result<RegionStore> {
-        let proxy = if self.forwarding_enabled() {
-            self.proxy_for_unavailable_leader(&region, selector_state)
-                .await?
-        } else {
-            None
-        };
-        if source_forwarding_exhausted(
-            self.forwarding_enabled(),
-            leader_liveness,
-            selector_state,
-            leader.id,
-            proxy.is_some(),
-        ) {
-            return Err(selector_exhausted_error());
+    ) -> Result<Option<RegionStore>> {
+        if !self.forwarding_enabled() {
+            return Ok(None);
         }
-        self.map_region_to_route(region, leader, proxy)
+        let Some(proxy) = self.proxy_for_unavailable_leader(region, selector_state).await? else {
+            return if source_forwarding_exhausted(leader_liveness, selector_state, leader.id) {
+                Err(selector_exhausted_error())
+            } else {
+                Ok(None)
+            };
+        };
+        // client-go `buildRPCContext`: a proxied leader's store may have
+        // failed since the region was cached.
+        if self.store_epoch_is_stale(&region.ver_id(), leader.store_id) {
+            crate::stats::increment_replica_selector_failure("stale_store");
+            self.invalidate_region_cache(region.ver_id()).await;
+            return Err(no_candidate_error());
+        }
+        self.map_region_to_route(region.clone(), leader.clone(), Some(proxy))
             .await
-            .map(RegionStore::with_source_leader_read)
+            .map(|route| Some(route.with_source_leader_read()))
     }
 
     async fn route_leader(
@@ -974,18 +1006,25 @@ pub trait ReplicaRouting: PdClient {
         let (leader_liveness, _) = self
             .leader_store_state(&region.ver_id(), leader.store_id)
             .await?;
-        self.route_leader_resolved(region, leader, leader_liveness, selector_state)
+        if let Some(route) = self
+            .route_leader_through_proxy(&region, &leader, leader_liveness, selector_state)
+            .await?
+        {
+            return Ok(route);
+        }
+        self.map_region_to_route(region, leader, None)
             .await
+            .map(RegionStore::with_source_leader_read)
     }
 
     /// client-go `newReplicaSelector` + `next`: reads the request's
     /// replica-read settings and selector state where they are.
     async fn route_replica(
         &self,
-        region: RegionWithLeader,
+        mut region: RegionWithLeader,
         config: &ReplicaReadConfig,
         selector_state: &ReplicaSelectorState,
-        is_read_request: bool,
+        request: RouteRequest<'_>,
     ) -> Result<RegionStore> {
         // The NextGen build disables replica routing on its own copy; the
         // classic build reads the request's settings unchanged.
@@ -999,116 +1038,128 @@ pub trait ReplicaRouting: PdClient {
         } else {
             config.busy_threshold_ms
         };
+        let first_attempt = selector_state.total_attempts() == 0;
+        if !self.refresh_region(&mut region) && !selector_state.region_invalidated_for_retry() {
+            // Another request, or this one's last reply, found the region out
+            // of date: TiKV would only answer `EpochNotMatch`.
+            if !first_attempt {
+                crate::stats::increment_replica_selector_failure("invalid");
+            }
+            return Err(no_candidate_error());
+        }
         let (leader_liveness, leader_epoch_stale) = match region.leader.as_ref() {
             Some(leader) => {
-                let (liveness, epoch_stale) = self
-                    .leader_store_state(&region.ver_id(), leader.store_id)
-                    .await?;
-                (liveness, epoch_stale)
+                self.leader_store_state(&region.ver_id(), leader.store_id)
+                    .await?
             }
             None => (None, false),
         };
-        if let Some(leader) = region.leader.clone() {
-            if !leader_epoch_stale
-                && selector_state.should_force_leader(leader.id)
-                && leader_liveness == Some(StoreLiveness::Reachable)
+        let leader_available =
+            !leader_epoch_stale && leader_liveness == Some(StoreLiveness::Reachable);
+        // client-go `replicaReadType`: a reply that sent the request to the
+        // leader replaces the request's own read type.
+        let reads_leader = selector_state.reads_leader()
+            || (matches!(config.read_type, ReplicaReadType::Leader) && !config.stale_read);
+        // client-go `tryOverloadedLeader`: a leader overloaded by this
+        // request's own resource group serves its reads itself. A follower
+        // read would come back to it as a ReadIndex anyway.
+        if request.is_read && !config.stale_read && first_attempt && leader_available {
+            if let Some(leader) = region
+                .leader
+                .clone()
+                .filter(|leader| self.store_blames(leader.store_id, request.resource_group))
             {
-                return self
-                    .route_leader_resolved(region, leader, leader_liveness, &selector_state)
-                    .await
-                    .map(|route| route.with_busy_threshold(busy_threshold_ms));
+                crate::stats::increment_noisy_tenant_leader_pinned();
+                return self.map_region_to_route(region, leader, None).await.map(|route| {
+                    let route = route.with_busy_threshold_disabled();
+                    if reads_leader {
+                        route.with_source_leader_read()
+                    } else {
+                        route
+                    }
+                });
             }
         }
-        if matches!(config.read_type, ReplicaReadType::Leader) && !config.stale_read {
+        if reads_leader {
+            // The request's own flags, which only the first attempt and a
+            // read timeout set (`nextForReplicaReadLeader`).
+            let stale_read = config.stale_read && selector_state.leader_retry_is_stale_read();
+            let prefers_leader = matches!(config.read_type, ReplicaReadType::PreferLeader)
+                && !selector_state.request_is_leader_read();
+            let with_request_flags = |route: RegionStore| {
+                route
+                    .with_busy_threshold(busy_threshold_ms)
+                    .with_stale_read(stale_read)
+                    .with_prefer_leader_slow_score(prefers_leader)
+            };
+            if let Some(leader) = region.leader.as_ref() {
+                if let Some(route) = self
+                    .route_leader_through_proxy(&region, leader, leader_liveness, selector_state)
+                    .await?
+                {
+                    return Ok(with_request_flags(route));
+                }
+            }
             if let Some(leader) = region.leader.clone().filter(|leader| {
                 source_leader_needs_mixed_fallback(
-                    self.forwarding_enabled(),
                     leader_epoch_stale,
                     leader_liveness,
                     &selector_state,
                     leader.id,
                 )
             }) {
-                if !config.leader_only {
-                    if let Some(follower) = self
-                        .select_mixed_replica(
-                            &region,
-                            &config.labels,
-                            &config.stores,
-                            &selector_state,
-                            MixedReplicaSelection {
-                                read_type: ReplicaReadType::Follower,
-                                leader_only: false,
-                                prefer_leader: false,
-                                labels_requested: !config.labels.is_empty(),
-                                busy_threshold: Duration::ZERO,
-                            },
-                        )
-                        .await?
-                        .filter(|peer| peer.id != leader.id)
-                    {
-                        // `nextForReplicaReadLeader` falls back to a follower
-                        // with leader-read wire context after the leader is
-                        // exhausted or returns a hintless NotLeader; it is a
-                        // probe, not a replica read.
-                        let route = self
-                            .map_region_to_route(region, follower, None)
-                            .await?
-                            .with_busy_threshold(busy_threshold_ms);
-                        return Ok(
-                            if source_leader_fallback_uses_replica_read(&selector_state, leader.id)
-                            {
-                                // A caller-configured read deadline switches the
-                                // source retry to a genuine follower read.
-                                route
-                            } else {
-                                // Ordinary exhaustion and hintless NotLeader use
-                                // the follower only as a leader-read probe.
-                                route.with_force_leader_read()
-                            },
-                        );
-                    }
-                    // `ReplicaSelectMixedStrategy.next` gives a leader that
-                    // was skipped only for the busy-leader probe another
-                    // chance after every follower is unavailable or has
-                    // replied without a leader hint. This is deliberately
-                    // before cache invalidation: reloading the unchanged
-                    // region from PD would only resume hammering the same
-                    // cached leader.
-                    self.get_store_by_id(leader.store_id).await?;
-                    if source_can_restore_suspect_leader(
-                        &selector_state,
-                        leader.id,
-                        leader_epoch_stale,
-                        leader_liveness,
-                    ) {
-                        return self
-                            .route_leader(region, &selector_state)
-                            .await
-                            .map(|route| {
-                                route
-                                    .with_busy_threshold(busy_threshold_ms)
-                                    .with_restored_suspect_leader()
-                            });
-                    }
-                    if !selector_state.has_deadline_exceeded() {
-                        self.invalidate_region_cache(region.ver_id()).await;
-                    }
-                    return Err(selector_exhausted_error());
+                // `ReplicaSelectMixedStrategy`: any replica this request has
+                // not tried, the leader too while its store is not known to
+                // be down, or the leader alone for a leader-only read.
+                if let Some(peer) = self
+                    .select_mixed_replica(
+                        &region,
+                        &[],
+                        &[],
+                        selector_state,
+                        MixedReplicaSelection {
+                            read_type: ReplicaReadType::Follower,
+                            leader_only: config.leader_only,
+                            prefer_leader: false,
+                            labels_requested: false,
+                            busy_threshold: Duration::ZERO,
+                        },
+                    )
+                    .await?
+                {
+                    let route = with_request_flags(self.map_region_to_route(region, peer, None).await?);
+                    return Ok(if source_leader_fallback_uses_replica_read(selector_state, leader.id) {
+                        // A caller-configured read deadline switches the
+                        // source retry to a genuine follower read.
+                        route.with_stale_read(false)
+                    } else {
+                        // Otherwise the replica is asked as the leader: it is
+                        // a probe, not a replica read.
+                        route.with_force_leader_read()
+                    });
                 }
-                // Source `leaderOnly` still applies after
-                // `ReplicaSelectLeaderStrategy` exhausts the leader. Mixed
-                // fallback has no eligible candidate in that mode, so return
-                // to the sender/cache refresh path rather than resending the
-                // known exhausted leader.
+                // A leader that was skipped only for the busy-leader probe
+                // gets another chance once no other replica is left.
+                // Reloading the unchanged region from PD would only resume
+                // hammering the same cached leader.
+                if source_can_restore_suspect_leader(
+                    selector_state,
+                    leader.id,
+                    leader_epoch_stale,
+                    leader_liveness,
+                ) {
+                    return self.map_region_to_route(region, leader, None).await.map(|route| {
+                        with_request_flags(route.with_source_leader_read()).with_restored_suspect_leader()
+                    });
+                }
                 if !selector_state.has_deadline_exceeded() {
                     self.invalidate_region_cache(region.ver_id()).await;
                 }
                 return Err(selector_exhausted_error());
             }
-            if is_read_request && busy_threshold_ms != 0 {
+            if request.is_read && busy_threshold_ms != 0 {
                 // The leader's store was resolved by `leader_store_state` above.
-                if let Some(leader) = region.leader.as_ref() {
+                if let Some(leader) = region.leader.clone() {
                     let busy_threshold = Duration::from_millis(u64::from(busy_threshold_ms));
                     if selector_state.is_server_busy(leader.id)
                         || self.estimated_store_wait(leader.store_id) > Some(busy_threshold)
@@ -1116,8 +1167,8 @@ pub trait ReplicaRouting: PdClient {
                         if let Some(follower) = self
                             .select_idle_replica(
                                 &region,
-                                &config.labels,
-                                &config.stores,
+                                &[],
+                                &[],
                                 &selector_state,
                                 busy_threshold,
                             )
@@ -1126,53 +1177,24 @@ pub trait ReplicaRouting: PdClient {
                             return self
                                 .map_region_to_route(region, follower, None)
                                 .await
-                                .map(|route| route.with_busy_threshold(busy_threshold_ms));
+                                .map(|route| with_request_flags(route).with_idle_replica_read());
                         }
                         return self
-                            .route_leader(region, &selector_state)
+                            .map_region_to_route(region, leader, None)
                             .await
                             .map(|route| {
-                                route.with_busy_threshold(0).with_busy_threshold_disabled()
+                                with_request_flags(route.with_source_leader_read())
+                                    .with_busy_threshold(0)
+                                    .with_busy_threshold_disabled()
                             });
-                    }
-                }
-            }
-            if !config.leader_only {
-                if let Some(leader) = region
-                    .leader
-                    .clone()
-                    .filter(|leader| selector_state.should_probe_busy_leader(leader.id))
-                {
-                    if let Some(follower) = self
-                        .select_mixed_replica(
-                            &region,
-                            &config.labels,
-                            &config.stores,
-                            &selector_state,
-                            MixedReplicaSelection {
-                                read_type: ReplicaReadType::Follower,
-                                leader_only: false,
-                                prefer_leader: false,
-                                labels_requested: !config.labels.is_empty(),
-                                busy_threshold: Duration::ZERO,
-                            },
-                        )
-                        .await?
-                        .filter(|peer| peer.id != leader.id)
-                    {
-                        return Ok(self
-                            .map_region_to_route(region, follower, None)
-                            .await?
-                            .with_force_leader_read()
-                            .with_busy_threshold(busy_threshold_ms));
                     }
                 }
             }
             return match region.leader.clone() {
                 Some(leader) => self
-                    .route_leader_resolved(region, leader, leader_liveness, &selector_state)
+                    .map_region_to_route(region, leader, None)
                     .await
-                    .map(|route| route.with_busy_threshold(busy_threshold_ms)),
+                    .map(|route| with_request_flags(route.with_source_leader_read())),
                 None => Err(crate::Error::LeaderNotFound {
                     region: region.ver_id(),
                 }),
@@ -1189,7 +1211,11 @@ pub trait ReplicaRouting: PdClient {
             if let Some(leader) = region
                 .leader
                 .clone()
-                .filter(|leader| selector_state.should_probe_stale_leader(leader.id))
+                .filter(|leader| {
+                    leader_available
+                        && selector_state.is_leader_candidate(leader.id)
+                        && selector_state.should_probe_stale_leader(leader.id)
+                })
             {
                 return self
                     .map_region_to_route(region, leader, None)
@@ -1267,6 +1293,12 @@ where
     }
     fn store_epoch_is_stale(&self, region: &RegionVerId, id: StoreId) -> bool {
         self.region_cache.store_epoch_is_stale(region, id)
+    }
+    fn refresh_region(&self, region: &mut RegionWithLeader) -> bool {
+        self.region_cache.refresh_region(region).0
+    }
+    fn store_blames(&self, id: StoreId, resource_group: &str) -> bool {
+        self.region_cache.store_blames(id, resource_group)
     }
     async fn leader_store_state(
         &self,
@@ -1576,8 +1608,8 @@ where
     /// and gives `region` back for every other input, which `route_replica`
     /// then routes. It accepts only inputs on which `route_replica` reaches
     /// its final leader branch (or its forced-leader branch) and
-    /// `route_leader_resolved` builds the route without a proxy:
-    /// - forwarding disabled (no proxy, `source_forwarding_exhausted` false);
+    /// builds the route without a proxy:
+    /// - forwarding disabled;
     /// - a leader read, not stale (after NextGen's `for_source_build`), so not
     ///   the stale/mixed/follower selection below the leader branch;
     /// - a leader peer whose store the cache has resolved (the
@@ -1593,10 +1625,10 @@ where
     ///   `shared_kv_client_with_listener`'s cache hits).
     pub(crate) fn cached_leader_route(
         &self,
-        region: RegionWithLeader,
+        mut region: RegionWithLeader,
         config: &ReplicaReadConfig,
         selector_state: &ReplicaSelectorState,
-        is_read_request: bool,
+        request: RouteRequest<'_>,
     ) -> std::result::Result<RegionStore, RegionWithLeader> {
         let (read_type, stale_read, configured_busy_threshold_ms) = if cfg!(feature = "nextgen") {
             (ReplicaReadType::Leader, false, 0)
@@ -1604,12 +1636,15 @@ where
             (config.read_type, config.stale_read, config.busy_threshold_ms)
         };
         if self.enable_forwarding
-            || !matches!(read_type, ReplicaReadType::Leader)
-            || stale_read
+            || !(selector_state.reads_leader()
+                || (matches!(read_type, ReplicaReadType::Leader) && !stale_read))
             || self.kv_client_closed.load(Ordering::Acquire)
         {
             return Err(region);
         }
+        let (true, leader_epoch) = self.region_cache.refresh_region(&mut region) else {
+            return Err(region);
+        };
         let Some(leader) = region.leader.as_ref() else {
             return Err(region);
         };
@@ -1619,26 +1654,21 @@ where
             configured_busy_threshold_ms
         };
         let Some(Ok((leader_liveness, leader_epoch_stale))) =
-            self.region_cache.cached_leader_store_state(&region.ver_id(), leader.store_id)
+            self.region_cache.cached_store_state(leader.store_id, leader_epoch)
         else {
             return Err(region);
         };
-        let forced = !leader_epoch_stale
-            && selector_state.should_force_leader(leader.id)
-            && leader_liveness == Some(StoreLiveness::Reachable);
-        if !forced
-            && (source_leader_needs_mixed_fallback(
-                false,
-                leader_epoch_stale,
-                leader_liveness,
-                selector_state,
-                leader.id,
-            ) || (is_read_request
-                && busy_threshold_ms != 0
-                && (selector_state.is_server_busy(leader.id)
-                    || self.region_cache.estimated_store_wait(leader.store_id)
-                        > Some(Duration::from_millis(u64::from(busy_threshold_ms)))))
-                || (!config.leader_only && selector_state.should_probe_busy_leader(leader.id)))
+        if source_leader_needs_mixed_fallback(
+            leader_epoch_stale,
+            leader_liveness,
+            selector_state,
+            leader.id,
+        ) || (request.is_read
+            && busy_threshold_ms != 0
+            && (selector_state.is_server_busy(leader.id)
+                || self.region_cache.estimated_store_wait(leader.store_id)
+                    > Some(Duration::from_millis(u64::from(busy_threshold_ms)))))
+            || (!config.leader_only && selector_state.should_probe_busy_leader(leader.id))
         {
             return Err(region);
         }
@@ -1650,6 +1680,15 @@ where
         let Some(kv_client) = self.cached_kv_client(&target.address) else {
             return Err(region);
         };
+        // A leader overloaded by this request's own group: `route_replica`
+        // steers the first attempt.
+        if request.is_read
+            && target.health_status.is_some_and(|health| health.blames(request.resource_group))
+            && !stale_read
+            && selector_state.total_attempts() == 0
+        {
+            return Err(region);
+        }
         let leader = leader.clone();
         let (store_id, endpoint_type, address) =
             (target.store_id, target.endpoint_type, target.address.clone());
@@ -1664,6 +1703,11 @@ where
             None,
         )
         .with_source_leader_read()
+        .with_stale_read(stale_read && selector_state.leader_retry_is_stale_read())
+        .with_prefer_leader_slow_score(
+            matches!(read_type, ReplicaReadType::PreferLeader)
+                && !selector_state.request_is_leader_read(),
+        )
         .with_busy_threshold(busy_threshold_ms))
     }
 
@@ -1944,20 +1988,20 @@ where
         region: RegionWithLeader,
         config: &ReplicaReadConfig,
         selector_state: &ReplicaSelectorState,
-        is_read_request: bool,
+        request: RouteRequest<'_>,
     ) -> impl Future<Output = Result<RegionStore>> + Send {
         // The leader route every write and most reads take is a plain
         // function (client-go `GetTiKVRPCContext`); any other route is
         // `route_replica`'s, boxed: its state (the replica selection, the
         // store and client lookups) held inline cost every statement 2.6 KB
         // of stack, where client-go's selector lives on the heap.
-        match self.cached_leader_route(region, config, selector_state, is_read_request) {
+        match self.cached_leader_route(region, config, selector_state, request) {
             Ok(route) => futures::future::Either::Left(std::future::ready(Ok(route))),
             Err(region) => futures::future::Either::Right(Box::pin(self.route_replica(
                 region,
                 config,
                 selector_state,
-                is_read_request,
+                request,
             ))),
         }
     }
@@ -2234,8 +2278,12 @@ where
         self.pd.clone().scatter_region(region_id).await
     }
 
-    async fn update_leader(&self, ver_id: RegionVerId, leader: metapb::Peer) -> Result<()> {
+    async fn update_leader(&self, ver_id: RegionVerId, leader: metapb::Peer) -> Result<LeaderUpdate> {
         self.region_cache.update_leader(ver_id, leader).await
+    }
+
+    async fn switch_leader(&self, ver_id: RegionVerId, leader: metapb::Peer) {
+        self.region_cache.switch_leader(&ver_id, leader);
     }
 
     async fn update_region_cache(&self, regions: Vec<RegionWithLeader>) -> Result<()> {
@@ -3119,14 +3167,13 @@ fn source_leader_falls_back_to_follower(
 }
 
 fn source_leader_needs_mixed_fallback(
-    forwarding_enabled: bool,
     leader_epoch_stale: bool,
     leader_liveness: Option<StoreLiveness>,
     selector_state: &ReplicaSelectorState,
     leader_peer_id: u64,
 ) -> bool {
     leader_epoch_stale
-        || (!forwarding_enabled && leader_liveness != Some(StoreLiveness::Reachable))
+        || leader_liveness != Some(StoreLiveness::Reachable)
         || source_leader_falls_back_to_follower(selector_state, leader_peer_id)
 }
 
@@ -3143,16 +3190,12 @@ fn source_can_restore_suspect_leader(
 }
 
 fn source_forwarding_exhausted(
-    forwarding_enabled: bool,
     leader_liveness: Option<StoreLiveness>,
     selector_state: &ReplicaSelectorState,
     leader_peer_id: u64,
-    has_proxy: bool,
 ) -> bool {
-    forwarding_enabled
-        && leader_liveness != Some(StoreLiveness::Reachable)
+    leader_liveness != Some(StoreLiveness::Reachable)
         && !selector_state.has_no_leader(leader_peer_id)
-        && !has_proxy
 }
 
 fn source_should_invalidate_store_after_send_failure(
@@ -3192,6 +3235,12 @@ fn source_leader_fallback_uses_replica_read(
 /// client-go `replicaSelector.next` with no replica left to try.
 fn selector_exhausted_error() -> crate::Error {
     crate::stats::increment_replica_selector_failure("exhausted");
+    no_candidate_error()
+}
+
+/// client-go `SendReqCtx` with no RPC context: the request is answered
+/// `EpochNotMatch` without being sent, and its caller splits it again.
+fn no_candidate_error() -> crate::Error {
     crate::Error::RegionError(Box::new(errorpb::Error {
         epoch_not_match: Some(errorpb::EpochNotMatch::default()),
         ..Default::default()
@@ -3204,6 +3253,9 @@ fn make_key_range(start_key: Vec<u8>, end_key: Vec<u8>) -> kvrpcpb::KeyRange {
     key_range.end_key = end_key;
     key_range
 }
+
+#[cfg(test)]
+mod access_path_tests;
 
 #[cfg(test)]
 pub mod test {
@@ -3280,10 +3332,9 @@ pub mod test {
     }
 
     #[test]
-    fn source_unavailable_leader_uses_mixed_selection_without_forwarding() {
+    fn source_unavailable_leader_uses_mixed_selection() {
         let state = ReplicaSelectorState::default();
         assert!(!source_leader_needs_mixed_fallback(
-            false,
             false,
             Some(StoreLiveness::Reachable),
             &state,
@@ -3295,14 +3346,10 @@ pub mod test {
             Some(StoreLiveness::Unreachable),
         ] {
             assert!(source_leader_needs_mixed_fallback(
-                false, false, liveness, &state, 11,
-            ));
-            assert!(!source_leader_needs_mixed_fallback(
-                true, false, liveness, &state, 11,
+                false, liveness, &state, 11,
             ));
         }
         assert!(source_leader_needs_mixed_fallback(
-            true,
             true,
             Some(StoreLiveness::Reachable),
             &state,
@@ -3361,37 +3408,13 @@ pub mod test {
             Some(StoreLiveness::Unknown),
             Some(StoreLiveness::Unreachable),
         ] {
-            assert!(source_forwarding_exhausted(
-                true, liveness, &clean, 11, false,
-            ));
-            assert!(!source_forwarding_exhausted(
-                true, liveness, &clean, 11, true,
-            ));
+            assert!(source_forwarding_exhausted(liveness, &clean, 11));
         }
-        assert!(!source_forwarding_exhausted(
-            true,
-            Some(StoreLiveness::Reachable),
-            &clean,
-            11,
-            false,
-        ));
-        assert!(!source_forwarding_exhausted(
-            false,
-            Some(StoreLiveness::Unreachable),
-            &clean,
-            11,
-            false,
-        ));
+        assert!(!source_forwarding_exhausted(Some(StoreLiveness::Reachable), &clean, 11));
 
         let mut hintless = ReplicaSelectorState::default();
         hintless.mark_no_leader(11);
-        assert!(!source_forwarding_exhausted(
-            true,
-            Some(StoreLiveness::Unreachable),
-            &hintless,
-            11,
-            false,
-        ));
+        assert!(!source_forwarding_exhausted(Some(StoreLiveness::Unreachable), &hintless, 11));
     }
 
     #[test]

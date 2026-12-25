@@ -484,8 +484,8 @@ mod test {
                 &self,
                 _ver_id: RegionVerId,
                 _leader: metapb::Peer,
-            ) -> Result<()> {
-                Ok(())
+            ) -> Result<crate::pd::LeaderUpdate> {
+                Ok(crate::pd::LeaderUpdate::Updated)
             }
 
             async fn invalidate_region_cache(&self, _ver_id: RegionVerId) {
@@ -707,8 +707,8 @@ mod test {
                 &self,
                 _ver_id: RegionVerId,
                 _leader: metapb::Peer,
-            ) -> Result<()> {
-                Ok(())
+            ) -> Result<crate::pd::LeaderUpdate> {
+                Ok(crate::pd::LeaderUpdate::Updated)
             }
 
             async fn on_send_failure(self: Arc<Self>, _route: Option<&RegionStore>) -> bool {

@@ -67,11 +67,6 @@ pub fn set_task_runtime(source: fn() -> tokio::runtime::Handle) {
     let _ = TASK_RUNTIME_SOURCE.set(source);
 }
 
-/// Whether [`set_task_runtime`] named one: [`spawn`] works from anywhere.
-pub(crate) fn has_task_runtime() -> bool {
-    TASK_RUNTIME_SOURCE.get().is_some()
-}
-
 fn task_runtime() -> &'static tokio::runtime::Handle {
     TASK_RUNTIME.get_or_init(|| {
         let source = TASK_RUNTIME_SOURCE.get().expect("a client task outside a runtime needs go::set_task_runtime");

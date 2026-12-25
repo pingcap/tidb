@@ -22,7 +22,7 @@ use crate::kv::Variables;
 use crate::kv::{AccessLocationType, ReplicaReadAdjuster, ReplicaReadConfig};
 use crate::locate::ReplicaSelectorState;
 use crate::oracle::{OracleOption, ReadTimestampValidator};
-use crate::pd::PdClient;
+use crate::pd::{LeaderUpdate, PdClient};
 use crate::proto::errorpb;
 use crate::proto::errorpb::EpochNotMatch;
 use crate::proto::kvrpcpb;
@@ -31,7 +31,7 @@ use crate::region::StoreId;
 use crate::region::{RegionVerId, RegionWithLeader};
 use crate::region_request::RpcCanceller;
 use crate::region_request::{
-    backoff_error_with_rpc_context_and_advice, region_error_access_message, region_error_label,
+    backoff_error_with_rpc_context, backoff_error_with_rpc_context_and_advice, region_error_access_message, region_error_label,
     request_error_message, RpcContext,
 };
 use crate::request::shard::HasNextBatch;
@@ -621,8 +621,22 @@ struct Admission {
     async_first_send: bool,
     trace_kv_request: bool,
     started_at: Instant,
+    /// How long the send waited for tokens, before and after the transport.
+    token_wait: Duration,
     stats: crate::stats::RequestStats,
 }
+
+/// A response whose tokens its throttled group waits for
+/// ([`Dispatch::wait_for_response_tokens`]).
+struct UnpaidResponse {
+    response: Box<dyn std::any::Any + Send>,
+    info: crate::resource_control::ResponseInfo,
+    size: u64,
+}
+
+/// The transport's result once resource control has settled it, and the
+/// response's size if that measured it.
+type SettledSend = (crate::interceptor::RpcDispatchResult, Option<u64>);
 
 /// Restores the logical context after each attempt, including cancellation.
 /// One send of a plan's own request under the attempt's dispatch context
@@ -862,7 +876,6 @@ impl<Req: KvRequest> Dispatch<Req> {
         dispatched_target: Option<&mut Option<crate::store::StoreAddr>>,
     ) -> Result<Req::Response> {
         let admission_result = std::mem::replace(&mut admission.result, Ok(()));
-        let selected_resource_control = self.selected_resource_control(admission, request);
         let client = self
             .kv_client
             .as_ref()
@@ -899,7 +912,11 @@ impl<Req: KvRequest> Dispatch<Req> {
                 result
             }
         };
-        self.settle_send(request, result, admission, selected_resource_control)
+        let settled = self.settle_resource_control(request, result, admission).unwrap_or_else(|unpaid| {
+            let wait = self.wait_for_response_tokens(request, unpaid, admission);
+            crate::go::block_on(ctx.scope(wait))
+        });
+        self.settle_send(request, settled, admission)
     }
 
     /// The dispatch's trace fields, written into the request's context where
@@ -1004,8 +1021,11 @@ impl<Req: KvRequest> Dispatch<Req> {
         let stats = crate::stats::tikv_stats_with_start(self.request.command(), self.request.label(), started_at);
         // The tokens the controller grants at once (a burstable group, or
         // one within its fill rate); a group that must wait is left to
-        // `admit_wait`.
+        // `admit_wait`, and so is one the controller has yet to fetch.
         let granted = selected_resource_control.as_ref().map(|selected| {
+            if selected.maybe_background {
+                return None;
+            }
             selected
                 .controller
                 .try_on_request_wait_sync(&selected.resource_group_name, selected.request)
@@ -1021,6 +1041,7 @@ impl<Req: KvRequest> Dispatch<Req> {
             async_first_send,
             trace_kv_request,
             started_at,
+            token_wait: Duration::ZERO,
             stats,
         };
         match granted {
@@ -1066,7 +1087,14 @@ impl<Req: KvRequest> Dispatch<Req> {
         else {
             return;
         };
+        let source = request.tikv_context().map_or("", |context| context.request_source.as_str());
+        if controller.is_background_request(name, source).await {
+            admission.charged = None;
+            return;
+        }
+        let started = Instant::now();
         let wait_result = controller.on_request_wait(name, charged).await;
+        admission.token_wait += started.elapsed();
         self.admitted(admission, wait_result);
     }
 
@@ -1086,6 +1114,7 @@ impl<Req: KvRequest> Dispatch<Req> {
             resource_group_name: Cow::Borrowed(request.resource_group_name()?),
             controller,
             request: admission.charged?,
+            maybe_background: false,
         })
     }
 
@@ -1117,7 +1146,6 @@ impl<Req: KvRequest> Dispatch<Req> {
     ) -> Result<Req::Response> {
         let admission_result = std::mem::replace(&mut admission.result, Ok(()));
         let async_first_send = admission.async_first_send;
-        let selected_resource_control = self.selected_resource_control(admission, request);
         let client = self
             .kv_client
             .as_ref()
@@ -1167,26 +1195,103 @@ impl<Req: KvRequest> Dispatch<Req> {
                 result
             }
         };
-        self.settle_send(request, result, admission, selected_resource_control)
+        let unpaid = match self.settle_resource_control(request, result, admission) {
+            Ok(settled) => return self.settle_send(request, settled, admission),
+            Err(unpaid) => unpaid,
+        };
+        // Boxed: a response that waits is not the common one.
+        let settled = Box::pin(self.wait_for_response_tokens(request, unpaid, admission)).await;
+        self.settle_send(request, settled, admission)
     }
 
-    /// What follows a send's transport call, on both the async and the
-    /// synchronous attempt: the prewrite-ambiguity hook, the region request's
-    /// runtime statistics, the statement's KV wait, the transaction's
-    /// details, traffic and resource-control settlement, the KV-request
-    /// trace, the store's slow score, the request's own counter, and the
-    /// typed, decoded response.
-    fn settle_send(
+    /// client-go's resource-control interceptor after the send, after the
+    /// prewrite-ambiguity hook: the response is charged to its group, or
+    /// returned if the group has to wait for its tokens.
+    fn settle_resource_control(
         &self,
         request: &Req,
         result: crate::interceptor::RpcDispatchResult,
         admission: &Admission,
-        selected_resource_control: Option<crate::resource_control::SelectedResourceControl<'_, '_>>,
-    ) -> Result<Req::Response> {
-        let Admission { started_at, trace_kv_request, applied, ref stats, .. } = *admission;
+    ) -> std::result::Result<SettledSend, UnpaidResponse> {
         if let Some(hook) = self.env.interceptor.as_ref().and_then(RpcInterceptorChain::prewrite_ambiguity) {
             hook.observe_response(request, &result);
         }
+        let Some(selected) = self.selected_resource_control(admission, request) else {
+            return Ok((result, None));
+        };
+        let response = match result {
+            Ok(response) => response,
+            Err(error) => return Ok((Err(error), None)),
+        };
+        let size = crate::store::network_response_size(response.as_ref());
+        let info =
+            crate::resource_control::ResponseInfo::from_dispatch_response_with_size(response.as_ref(), Some(size));
+        let (response, settlement) = selected
+            .settle_at_once(response, info)
+            .map_err(|response| UnpaidResponse { response, info, size })?;
+        Ok((self.settled(request, settlement).map(|()| response), Some(size)))
+    }
+
+    /// The wait of client-go's `OnResponseWait`.
+    async fn wait_for_response_tokens(
+        &self,
+        request: &Req,
+        unpaid: UnpaidResponse,
+        admission: &mut Admission,
+    ) -> SettledSend {
+        let UnpaidResponse { response, info, size } = unpaid;
+        let started = Instant::now();
+        let settlement = match self.selected_resource_control(admission, request) {
+            Some(selected) => {
+                let group = &selected.resource_group_name;
+                selected.controller.on_response_wait(group, selected.request, info).await
+            }
+            None => Ok(Default::default()),
+        };
+        admission.token_wait += started.elapsed();
+        (self.settled(request, settlement).map(|()| response as Box<dyn std::any::Any>), Some(size))
+    }
+
+    /// The controller's answer to `OnResponseWait`. Its error replaces the
+    /// response, but not that of a transaction file's commit.
+    fn settled(
+        &self,
+        request: &Req,
+        settlement: Result<crate::resource_control::ResponseWaitResult>,
+    ) -> Result<()> {
+        let error = match settlement {
+            Ok(settlement) => {
+                if let Some(ru_details) = self.ru_details() {
+                    ru_details.update(&settlement.consumption, settlement.wait_duration);
+                }
+                return Ok(());
+            }
+            Err(error) => error,
+        };
+        match request.as_any().downcast_ref::<kvrpcpb::CommitRequest>() {
+            Some(commit) if commit.is_txn_file => {
+                log::warn!(
+                    txnStartTS = commit.start_version,
+                    error:% = error;
+                    "txn file: resource control accounting failed after commit"
+                );
+                Ok(())
+            }
+            _ => Err(error),
+        }
+    }
+
+    /// What follows a send, on both the async and the synchronous attempt: the
+    /// region request's runtime statistics, the statement's KV wait, the
+    /// transaction's details, traffic, the KV-request trace, the store's slow
+    /// score, the request's own counter, and the typed, decoded response.
+    fn settle_send(
+        &self,
+        request: &Req,
+        (result, response_size): SettledSend,
+        admission: &Admission,
+    ) -> Result<Req::Response> {
+        let Admission { started_at, trace_kv_request, applied, ref stats, .. } = *admission;
         // client-go `sendReqToRegion`'s `rpcDuration := time.Since(start)`,
         // read once for every account of this send.
         let rpc_duration = started_at.elapsed();
@@ -1241,9 +1346,7 @@ impl<Req: KvRequest> Dispatch<Req> {
         // Measured only when something accounts for traffic; an unpatched
         // request's size is the one resource control already took
         // (`RequestInfo::request_size` is `network_request_size`).
-        let base_request_size = selected_resource_control
-            .as_ref()
-            .map(|selected| selected.request.request_size);
+        let base_request_size = admission.charged.map(|charged| charged.request_size);
         let request_size = if network_collector.observes_traffic() {
             if applied {
                 network_collector
@@ -1254,55 +1357,9 @@ impl<Req: KvRequest> Dispatch<Req> {
         } else {
             None
         };
-        let response_size = if let Ok(response) = &result {
-            network_collector.on_response(request, response.as_ref(), request_size)
-        } else {
-            None
-        };
-        let result = match result {
-            Ok(response) => match selected_resource_control {
-                Some(selected) => {
-                    let response_info =
-                        crate::resource_control::ResponseInfo::from_dispatch_response_with_size(
-                            response.as_ref(),
-                            response_size,
-                        );
-                    let settlement = selected.controller.on_response_wait(
-                        &selected.resource_group_name,
-                        selected.request,
-                        response_info,
-                    );
-                    match settlement {
-                        Ok(settlement) => {
-                            if let Some(ru_details) = self.ru_details() {
-                                ru_details
-                                    .update(&settlement.consumption, settlement.wait_duration);
-                            }
-                            Ok(response)
-                        }
-                        Err(error)
-                            if request
-                                .as_any()
-                                .downcast_ref::<kvrpcpb::CommitRequest>()
-                                .is_some_and(|request| request.is_txn_file) =>
-                        {
-                            log::warn!(
-                                txnStartTS = request
-                                    .as_any()
-                                    .downcast_ref::<kvrpcpb::CommitRequest>()
-                                    .map_or(0, |request| request.start_version),
-                                error:% = error;
-                                "txn file: resource control accounting failed after commit"
-                            );
-                            Ok(response)
-                        }
-                        Err(error) => Err(error),
-                    }
-                }
-                None => Ok(response),
-            },
-            Err(error) => Err(error),
-        };
+        if let Ok(response) = &result {
+            network_collector.on_response(request, response.as_ref(), request_size, response_size);
+        }
         if trace_kv_request {
             let mut fields = vec![
                 crate::trace::TraceField::new("cmd", request_command_name(request.label())),
@@ -1353,11 +1410,15 @@ impl<Req: KvRequest> Dispatch<Req> {
             }
         }
         if self.record_client_side_slow_score {
-            if let Some(health_status) = &self.store_health {
+            // A group the store blames waited for its own quota, now or when
+            // the request was sent: that says nothing about the store.
+            let group = crate::store::Request::resource_group_name(&self.request).unwrap_or_default();
+            if let Some(health_status) = self.store_health.as_ref().filter(|health| !health.blames(group)) {
                 health_status.record_client_side_latency(rpc_duration);
             }
         }
-        let result = stats.done_with_elapsed(result, rpc_duration);
+        // client-go's own client times the RPC inside the interceptor.
+        let result = stats.done_with_elapsed(result, rpc_duration.saturating_sub(admission.token_wait));
         result.and_then(|mut response| {
             let exec_details = crate::store::exec_details_v2_mut(response.as_mut());
             if let Some(details) = exec_details.filter(|_| {
@@ -2822,7 +2883,7 @@ where
                 region.clone(),
                 plan.replica_read_config(),
                 plan.replica_selector_state(),
-                plan.is_read_request(),
+                plan.route_request(),
             ))
         else {
             return ShardFirst::NotSent;
@@ -2871,7 +2932,7 @@ where
         }
         // client-go `replicaSelector.onSendSuccess`.
         if let Some(leader) = region_store.successful_forced_leader_peer() {
-            let _ = crate::go::block_on(pd_client.update_leader(region_store.region_with_leader.ver_id(), leader));
+            crate::go::block_on(pd_client.switch_leader(region_store.region_with_leader.ver_id(), leader));
         }
         ShardFirst::Done(Ok(vec![Ok(response)]))
     }
@@ -3070,7 +3131,7 @@ where
                     region,
                     plan.replica_read_config(),
                     plan.replica_selector_state(),
-                    is_read_request,
+                    plan.route_request(),
                 )
                 .await
                 .and_then(|region_store| {
@@ -3149,7 +3210,7 @@ where
                 // The route opens the store's connection, which client-go
                 // does as part of the send.
                 if is_grpc_error(&err) {
-                    count_rpc_error(plan, &err, backoff.request_cancellation(), store_id);
+                    count_rpc_error(plan, &err, backoff.request_cancellation(), store_id, false);
                 }
                 return Box::pin(Self::handle_other_error(
                     pd_client,
@@ -3163,6 +3224,26 @@ where
                 .await;
             }
         };
+        // client-go `backoffStaleRetryOnBlamingStore`: a stale read's retry,
+        // whatever caused it, waits before it joins the queue that its own
+        // resource group fills. A pinned retry has already waited.
+        if plan.replica_read_config().stale_read
+            && plan.replica_selector_state().total_attempts() > 0
+            && !plan.replica_selector_state().is_pinned_by_noisy_reply()
+            && region_store.blames(plan.resource_group_name())
+        {
+            crate::stats::increment_noisy_tenant_stale_retry_backoff();
+            let reason = format!(
+                "stale read retry on a store that blames the group (noisy tenant), store: {}",
+                region_store.target_peer.as_ref().map_or(0, |peer| peer.store_id)
+            );
+            if let Some(error) = backoff_or_error(backoff, BO_TIKV_SERVER_BUSY, reason).await {
+                return ControlFlow::Break(SendReqOutcome::Done(Err(error)));
+            }
+        }
+        // client-go `s.replicaSelector != nil`: only a TiKV request selects its
+        // replica and learns from the replies; a TiFlash one does not.
+        let has_selector = region_store.physical_endpoint_type == crate::store::EndpointType::TiKv;
         if let Some(peer) = region_store.target_peer.as_ref() {
             plan.record_replica_attempt(peer.id);
         }
@@ -3245,6 +3326,7 @@ where
                 error,
                 backoff.request_cancellation(),
                 region_store.target_peer.as_ref().map(|peer| peer.store_id),
+                has_selector && region_store.blames(plan.resource_group_name()),
             );
         }
 
@@ -3258,11 +3340,21 @@ where
         let mut resp = match res {
             Ok(resp) => resp,
             Err(e)
-                if crate::region_request::load_shutting_down() == 0
+                if has_selector
+                    && crate::region_request::load_shutting_down() == 0
                     && is_grpc_deadline_exceeded(&e)
                     && source_configurable_read_timeout(plan) =>
             {
-                if let Some(peer) = region_store.target_peer.as_ref() {
+                if region_store.blames(plan.resource_group_name()) {
+                    if back_off_noisy_tenant(plan, backoff, &region_store, NoisyReply::Timeout)
+                        .await
+                        .is_some()
+                    {
+                        // client-go answers a send whose handling failed with
+                        // the send's own error.
+                        return ControlFlow::Break(SendReqOutcome::Done(Err(e)));
+                    }
+                } else if let Some(peer) = region_store.target_peer.as_ref() {
                     plan.mark_replica_deadline_exceeded(peer.id);
                 }
                 plan.mark_retry_request();
@@ -3343,7 +3435,10 @@ where
                     Box::new(e),
                 ))));
             }
-            if source_configurable_server_busy_timeout(plan, &e) {
+            // Whether the store that answered blames this request's own
+            // resource group for its overload.
+            let blamed = has_selector && region_store.blames(plan.resource_group_name());
+            if has_selector && !blamed && source_configurable_server_busy_timeout(plan, &e) {
                 if let Some(peer) = region_store.target_peer.as_ref() {
                     plan.mark_replica_deadline_exceeded(peer.id);
                 }
@@ -3354,12 +3449,12 @@ where
             if let (Some(busy), Some(target_peer)) =
                 (e.server_is_busy.as_ref(), region_store.target_peer.as_ref())
             {
-                if source_batched_coprocessor_busy_is_terminal(
-                    &plan.replica_read_config(),
-                    is_read_request,
-                    plan.is_batched_coprocessor_read(),
-                    busy.estimated_wait_ms,
-                ) {
+                if has_selector
+                    && busy.estimated_wait_ms != 0
+                    && plan.busy_threshold_ms() != 0
+                    && is_read_request
+                    && plan.is_batched_coprocessor_read()
+                {
                     // `onServerIsBusy` updates the load estimate, then leaves
                     // a batched Cop response to its task owner. Retrying it as
                     // a single replica request would manufacture region misses.
@@ -3367,43 +3462,90 @@ where
                     return ControlFlow::Break(SendReqOutcome::Done(Ok(vec![Ok(resp)])));
                 }
             }
+            // client-go `onNoisyTenantServerIsBusy`: the store is not slow,
+            // one tenant is over its quota. Neither its load nor its health
+            // is touched, and the retry waits for the leader.
+            let configurable_region_error_timeout = has_selector
+                && source_configurable_region_error_timeout(plan, &e);
+            let noisy_reply = if !blamed {
+                None
+            } else if e.server_is_busy.is_some() {
+                Some(NoisyReply::ServerIsBusy)
+            } else if configurable_region_error_timeout {
+                Some(NoisyReply::Timeout)
+            } else {
+                None
+            };
+            if let Some(reply) = noisy_reply {
+                if let Some(error) = back_off_noisy_tenant(plan, backoff, &region_store, reply).await {
+                    return ControlFlow::Break(SendReqOutcome::Done(Err(error)));
+                }
+                plan.mark_retry_request();
+                drop(on_region_error_span);
+                return ControlFlow::Continue(region_store.region_with_leader);
+            }
             if e.data_is_not_ready.is_some() {
                 if let Some(peer) = region_store.target_peer.as_ref() {
                     plan.mark_replica_data_not_ready(peer.id);
                 }
             }
+            let selector_busy = e.server_is_busy.as_ref().filter(|_| has_selector);
             if let (Some(busy), Some(target_peer), Some(leader)) = (
-                e.server_is_busy.as_ref(),
+                selector_busy,
                 region_store.target_peer.as_ref(),
                 region_store.region_with_leader.leader.as_ref(),
             ) {
                 plan.record_busy_leader(target_peer.id, leader.id, busy.estimated_wait_ms);
             }
-            if let (Some(busy), Some(target_peer)) =
-                (e.server_is_busy.as_ref(), region_store.target_peer.as_ref())
-            {
-                if !plan.is_batched_coprocessor_read() {
-                    let config = plan.replica_read_config();
-                    if busy.estimated_wait_ms != 0
-                        && config.busy_threshold_ms != 0
-                        && is_read_request
-                    {
+            if let (Some(busy), Some(target_peer)) = (selector_busy, region_store.target_peer.as_ref()) {
+                if busy.estimated_wait_ms != 0 {
+                    if plan.busy_threshold_ms() != 0 && is_read_request {
                         plan.record_server_busy(target_peer.id);
                     }
-                    if busy.estimated_wait_ms != 0 {
+                    if plan.is_served_by_read_path() {
                         pd_client.record_server_load(target_peer.store_id, busy.estimated_wait_ms);
                     }
                 }
             }
-            if let (Some(not_leader), Some(target_peer)) =
-                (e.not_leader.as_ref(), region_store.target_peer.as_ref())
-            {
-                if let Some(leader) = not_leader.leader.as_ref() {
-                    plan.record_not_leader(target_peer.id, leader.id);
-                } else {
-                    plan.mark_replica_no_leader(target_peer.id);
-                }
+            if has_selector && plan.is_served_by_read_path() {
+                mark_busy_store_slow(&region_store, &e);
             }
+            // client-go `replicaSelector.onNotLeader`. Only TiKV requests have
+            // a selector; the others go on to the region cache's handling.
+            let mut hinted_leader = None;
+            let not_leader_retry = match (&e.not_leader, &region_store.target_peer) {
+                (Some(not_leader), Some(target_peer))
+                    if has_selector =>
+                {
+                    plan.mark_replica_no_leader(target_peer.id);
+                    match &not_leader.leader {
+                        // The region may be transferring its leader.
+                        None => Some(RegionErrorRetry::Backoff(BO_REGION_SCHEDULING)),
+                        Some(leader) => {
+                            let updated = pd_client
+                                .update_leader(region_store.region_with_leader.ver_id(), leader.clone())
+                                .await;
+                            match updated {
+                                // Only a leader this side can reach is followed.
+                                Ok(LeaderUpdate::Ignored) => {}
+                                Ok(updated) => {
+                                    plan.record_not_leader(target_peer.id, leader.id);
+                                    if updated == LeaderUpdate::Updated {
+                                        plan.follow_hinted_leader(leader.id);
+                                    }
+                                    hinted_leader = Some(leader.clone());
+                                }
+                                Err(error) => {
+                                    pd_client.invalidate_region_cache(region_ver_id.clone()).await;
+                                    return ControlFlow::Break(SendReqOutcome::Done(Err(error)));
+                                }
+                            }
+                            Some(RegionErrorRetry::Immediate)
+                        }
+                    }
+                }
+                _ => None,
+            };
             let retry_flashback_through_leader =
                 e.flashback_in_progress.is_some() && region_store.is_replica_read();
             if retry_flashback_through_leader {
@@ -3415,16 +3557,15 @@ where
                     .leader
                     .as_ref()
                     .is_some_and(|leader| plan.force_leader_after_region_not_found(leader.id));
-            let fast_server_busy_retry = e.server_is_busy.as_ref().is_some_and(|busy| {
-                source_fast_server_busy_retry(
-                    &plan.replica_read_config(),
-                    &plan.replica_selector_state(),
-                    &region_store,
-                    is_read_request,
-                    plan.is_batched_coprocessor_read(),
-                    busy.estimated_wait_ms,
-                )
-            });
+            let fast_server_busy_retry = selector_busy.is_some() && {
+                let leader = region_store.region_with_leader.leader.as_ref().map(|leader| leader.id);
+                let state = plan.replica_selector_state();
+                // A follower was probed though its leader is not suspected:
+                // the leader's store could not be reached.
+                let leader_unreachable = region_store.force_leader_read
+                    && !leader.is_some_and(|leader| state.should_probe_busy_leader(leader));
+                state.can_fast_retry(plan.replica_read_config().read_type, leader, leader_unreachable)
+            };
             if fast_server_busy_retry {
                 if let Some(target_peer) = region_store.target_peer.as_ref() {
                     plan.record_server_busy(target_peer.id);
@@ -3435,8 +3576,6 @@ where
                     );
                 }
             }
-            let configurable_region_error_timeout =
-                source_configurable_region_error_timeout(plan, &e);
             if configurable_region_error_timeout {
                 if let Some(peer) = region_store.target_peer.as_ref() {
                     plan.mark_replica_deadline_exceeded(peer.id);
@@ -3445,8 +3584,13 @@ where
             // Source `updateLeader` changes the Region object retained by the
             // selector. Rust routes own a snapshot, so carry the hint into the
             // immediate retry as well as updating the shared cache.
-            let retry_region = region_for_immediate_retry(&region_store.region_with_leader, &e);
-            let region_error_action = if retry_flashback_through_leader {
+            let mut retry_region = region_store.region_with_leader.clone();
+            if hinted_leader.is_some() {
+                retry_region.leader = hinted_leader;
+            }
+            let region_error_action = if let Some(retry) = not_leader_retry {
+                Ok(retry)
+            } else if retry_flashback_through_leader {
                 Ok(RegionErrorRetry::Immediate)
             } else if retry_region_not_found_at_leader {
                 // Source `onRegionNotFound` hard-invalidates the cache so
@@ -3580,8 +3724,8 @@ where
                 // failure is advisory and must not turn a successful user RPC
                 // into an error.
                 // client-go logs nothing here.
-                let _ = pd_client
-                    .update_leader(region_store.region_with_leader.ver_id(), leader)
+                pd_client
+                    .switch_leader(region_store.region_with_leader.ver_id(), leader)
                     .await;
             }
             ControlFlow::Break(SendReqOutcome::Done(Ok(vec![Ok(resp)])))
@@ -3664,61 +3808,59 @@ where
     }
 }
 
-fn region_for_immediate_retry(
-    region: &RegionWithLeader,
-    error: &errorpb::Error,
-) -> RegionWithLeader {
-    let mut retry_region = region.clone();
-    if let Some(leader) = error
-        .not_leader
-        .as_ref()
-        .and_then(|not_leader| not_leader.leader.clone())
-    {
-        retry_region.leader = Some(leader);
-    }
-    retry_region
+/// client-go `newBackoffErrWithRPCContext`'s two uses for a store that blames
+/// the request's own resource group.
+#[derive(Clone, Copy)]
+enum NoisyReply {
+    ServerIsBusy,
+    Timeout,
 }
 
-/// The source selector performs a zero-delay retry through another eligible
-/// replica when a busy response has already made the ordinary leader path
-/// unsuitable. A healthy leader with `ServerIsBusy(0)` deliberately still
-/// uses the server-busy backoff; its later suspect-leader probe is separate.
-fn source_fast_server_busy_retry(
-    config: &ReplicaReadConfig,
-    selector_state: &ReplicaSelectorState,
-    region_store: &RegionStore,
-    is_read_request: bool,
-    is_batched_coprocessor_read: bool,
-    estimated_wait_ms: u32,
-) -> bool {
-    if estimated_wait_ms != 0 && is_batched_coprocessor_read {
-        return false;
+/// `backoff`, and the error that ends the request when it gave up.
+async fn backoff_or_error<R: RegionRetryState>(
+    backoff: &mut R,
+    config: RetryConfig,
+    reason: String,
+) -> Option<Error> {
+    match backoff.backoff(config, reason.clone()).await {
+        Ok(true) => None,
+        Ok(false) => Some(Error::StringError(reason)),
+        Err(error) => Some(error),
     }
-    if !matches!(config.read_type, crate::kv::ReplicaReadType::Leader)
-        || region_store.force_leader_read
-    {
-        return true;
-    }
-    let threshold_redirect =
-        estimated_wait_ms != 0 && config.busy_threshold_ms != 0 && is_read_request;
-    let Some(leader) = region_store.region_with_leader.leader.as_ref() else {
-        return true;
+}
+
+/// client-go `onNoisyTenantServerIsBusy` and `onNoisyTenantTimeout`: the store
+/// is not slow, this request's resource group is over its quota there. The
+/// store's load and health are left alone and the retry waits for the leader,
+/// because a follower read would come back to it as a ReadIndex.
+async fn back_off_noisy_tenant<P: Shardable, R: RegionRetryState>(
+    plan: &mut P,
+    backoff: &mut R,
+    route: &RegionStore,
+    reply: NoisyReply,
+) -> Option<Error> {
+    let reason = match reply {
+        NoisyReply::ServerIsBusy => {
+            crate::stats::increment_noisy_tenant_server_busy();
+            "server is busy (noisy tenant)"
+        }
+        NoisyReply::Timeout => {
+            crate::stats::increment_noisy_tenant_read_timeout();
+            "read timeout (noisy tenant)"
+        }
     };
-    threshold_redirect
-        || !selector_state.is_leader_selectable(leader.id)
-        || selector_state.is_server_busy(leader.id)
+    plan.pin_retry_to_leader();
+    let reason = backoff_error_with_rpc_context(reason, Some(&RpcContext::from_region_store(route)));
+    backoff_or_error(backoff, BO_TIKV_SERVER_BUSY, reason).await
 }
 
-fn source_batched_coprocessor_busy_is_terminal(
-    config: &ReplicaReadConfig,
-    is_read_request: bool,
-    is_batched_coprocessor_read: bool,
-    estimated_wait_ms: u32,
-) -> bool {
-    estimated_wait_ms != 0
-        && config.busy_threshold_ms != 0
-        && is_read_request
-        && is_batched_coprocessor_read
+/// client-go `healthStatus.markAlreadySlow` on a busy reply without a wait.
+pub(crate) fn mark_busy_store_slow(route: &RegionStore, error: &errorpb::Error) {
+    if error.server_is_busy.as_ref().is_some_and(|busy| busy.estimated_wait_ms == 0) {
+        if let Some(health_status) = &route.health_status {
+            health_status.mark_already_slow();
+        }
+    }
 }
 
 /// client-go `TiKVRPCErrorCounter`'s `type` of a failed send, as `send` and
@@ -3729,6 +3871,7 @@ fn count_rpc_error<P: Shardable>(
     error: &Error,
     request_scope: Option<Cancellation>,
     store_id: Option<StoreId>,
+    blamed: bool,
 ) {
     let ended = request_scope.and_then(|scope| scope.err());
     let is_canceled_status = |error: &Error| match error {
@@ -3743,7 +3886,11 @@ fn count_rpc_error<P: Shardable>(
     } else if crate::region_request::load_shutting_down() > 0 {
         "shutting-down".into()
     } else if is_grpc_deadline_exceeded(error) && source_configurable_read_timeout(plan) {
-        format!("read-timeout-{}ms", plan.max_execution_duration_ms()).into()
+        if blamed {
+            "read-timeout-noisy-tenant".into()
+        } else {
+            format!("read-timeout-{}ms", plan.max_execution_duration_ms()).into()
+        }
     } else if ended.is_some() && is_canceled_status(error) {
         "grpc-canceled".into()
     } else {
@@ -3985,12 +4132,7 @@ pub(crate) async fn handle_region_error<PdC: PdClient>(
         // region error to its bucket-aware caller, which must reschedule the
         // original work using the new boundaries.
         Err(Error::RegionError(Box::new(e)))
-    } else if let Some(server_is_busy) = e.server_is_busy.as_ref() {
-        if server_is_busy.estimated_wait_ms == 0 {
-            if let Some(health_status) = region_store.health_status.as_ref() {
-                health_status.mark_already_slow();
-            }
-        }
+    } else if e.server_is_busy.is_some() {
         Ok(RegionErrorRetry::Backoff(
             source_server_busy_backoff_config(&region_store),
         ))
@@ -4022,7 +4164,7 @@ pub(crate) async fn handle_region_error<PdC: PdClient>(
         // `onRegionError` returns `errors.New(regionErr.String())`: preserve
         // the direct terminal boundary so outer RawKV region-error recovery
         // cannot resend an oversized write.
-        Err(Error::StringError(format!("{e:?}")))
+        Err(Error::StringError(crate::error::protobuf_text(&e).to_string()))
     } else if e.max_timestamp_not_synced.is_some() {
         Ok(RegionErrorRetry::Backoff(BO_MAX_TS_NOT_SYNCED))
     } else if e.region_not_initialized.is_some() {
@@ -4042,7 +4184,7 @@ pub(crate) async fn handle_region_error<PdC: PdClient>(
     } else if e.message.contains("invalid max_ts update") {
         // Source `isInvalidMaxTsUpdate` is a direct terminal sender error,
         // not an unknown-error replica retry.
-        Err(Error::StringError(format!("{e:?}")))
+        Err(Error::StringError(crate::error::protobuf_text(&e).to_string()))
     } else {
         // TiKV sends every source request through `replicaSelector`; its
         // fallback returns true here so `next` can select another replica
@@ -5383,7 +5525,7 @@ impl<P: Plan + Shardable, PdC: PdClient> ResolveLock<P, PdC> {
                     region,
                     self.inner.replica_read_config(),
                     &ReplicaSelectorState::default(),
-                    self.inner.is_read_request(),
+                    self.inner.route_request(),
                 )
                 .await
             {
@@ -5925,29 +6067,6 @@ mod test {
         .unwrap();
         assert_eq!(grouped.region_error, Some(epoch));
         assert!(grouped.key_error.is_none());
-    }
-
-    #[test]
-    fn source_not_leader_immediate_retry_uses_the_hinted_leader() {
-        let region = MockPdClient::region1();
-        let hinted = crate::proto::metapb::Peer {
-            id: 99,
-            store_id: 9,
-            ..Default::default()
-        };
-        let retry = region_for_immediate_retry(
-            &region,
-            &errorpb::Error {
-                not_leader: Some(errorpb::NotLeader {
-                    region_id: region.id(),
-                    leader: Some(hinted.clone()),
-                }),
-                ..Default::default()
-            },
-        );
-
-        assert_eq!(retry.leader, Some(hinted));
-        assert_eq!(region.leader, MockPdClient::region1().leader);
     }
 
     #[test]
@@ -6522,7 +6641,7 @@ mod test {
                 Err(Error::StringError("admission rejected".to_owned()))
             }
 
-            fn on_response_wait(
+            fn on_response(
                 &self,
                 _: &str,
                 _: crate::resource_control::RequestInfo,
@@ -6598,6 +6717,150 @@ mod test {
         );
     }
 
+    /// A response that owes its throttled group tokens waits for them before
+    /// the caller has it, and a wait that fails replaces it (client-go's
+    /// resource-control interceptor).
+    #[tokio::test]
+    async fn a_response_waits_for_its_tokens() {
+        struct ThrottledController {
+            fail: bool,
+            waited: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::resource_control::ResourceGroupController for ThrottledController {
+            async fn on_request_wait(
+                &self,
+                _: &str,
+                _: crate::resource_control::RequestInfo,
+            ) -> Result<crate::resource_control::RequestWaitResult> {
+                Ok(Default::default())
+            }
+
+            fn on_response(
+                &self,
+                _: &str,
+                _: crate::resource_control::RequestInfo,
+                _: crate::resource_control::ResponseInfo,
+            ) -> Result<crate::resource_control::ResponseWaitResult> {
+                panic!("a response that waits is not settled into debt")
+            }
+
+            fn try_on_response_wait_sync(
+                &self,
+                _: &str,
+                _: crate::resource_control::RequestInfo,
+                _: crate::resource_control::ResponseInfo,
+            ) -> Option<Result<crate::resource_control::ResponseWaitResult>> {
+                None
+            }
+
+            async fn on_response_wait(
+                &self,
+                _: &str,
+                _: crate::resource_control::RequestInfo,
+                _: crate::resource_control::ResponseInfo,
+            ) -> Result<crate::resource_control::ResponseWaitResult> {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                self.waited.store(true, std::sync::atomic::Ordering::SeqCst);
+                if self.fail {
+                    return Err(Error::StringError("no tokens".to_owned()));
+                }
+                Ok(Default::default())
+            }
+        }
+
+        for fail in [false, true] {
+            let controller = Arc::new(ThrottledController { fail, waited: Default::default() });
+            let client = MockKvClient::with_dispatch_hook(|_| {
+                Ok(Box::new(kvrpcpb::GetResponse { value: b"v".to_vec(), ..Default::default() })
+                    as Box<dyn std::any::Any>)
+            });
+            let result = PlanBuilder::new(
+                Arc::new(MockPdClient::default()),
+                Keyspace::Disable,
+                kvrpcpb::GetRequest::default(),
+            )
+            .resource_group("throttled")
+            .resource_control(controller.clone())
+            .single_region_with_store(RegionStore::new(MockPdClient::region1(), Arc::new(client)))
+            .await
+            .unwrap()
+            .plan()
+            .execute()
+            .await;
+            assert!(controller.waited.load(std::sync::atomic::Ordering::SeqCst));
+            match result {
+                Ok(response) => assert!(!fail && response.value == b"v"),
+                Err(error) => assert!(fail && error.to_string().contains("no tokens"), "{error}"),
+            }
+        }
+    }
+
+    /// A request of a group the controller has not cached is asked about once
+    /// it is, not charged as a foreground one.
+    #[tokio::test]
+    async fn an_uncached_group_decides_whether_its_request_is_a_background_one() {
+        struct FetchingController {
+            background: bool,
+            charged: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::resource_control::ResourceGroupController for FetchingController {
+            async fn on_request_wait(
+                &self,
+                _: &str,
+                _: crate::resource_control::RequestInfo,
+            ) -> Result<crate::resource_control::RequestWaitResult> {
+                self.charged.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Default::default())
+            }
+
+            fn on_response(
+                &self,
+                _: &str,
+                _: crate::resource_control::RequestInfo,
+                _: crate::resource_control::ResponseInfo,
+            ) -> Result<crate::resource_control::ResponseWaitResult> {
+                self.charged.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Default::default())
+            }
+
+            fn try_is_background_request_sync(&self, _: &str, _: &str) -> Option<bool> {
+                None
+            }
+
+            async fn is_background_request(&self, group: &str, _: &str) -> bool {
+                assert_eq!(group, "uncached");
+                self.background
+            }
+        }
+
+        for background in [false, true] {
+            let controller = Arc::new(FetchingController { background, charged: Default::default() });
+            let client = MockKvClient::with_dispatch_hook(|_| {
+                Ok(Box::new(kvrpcpb::GetResponse::default()) as Box<dyn std::any::Any>)
+            });
+            PlanBuilder::new(
+                Arc::new(MockPdClient::default()),
+                Keyspace::Disable,
+                kvrpcpb::GetRequest::default(),
+            )
+            .resource_group("uncached")
+            .resource_control(controller.clone())
+            .single_region_with_store(RegionStore::new(MockPdClient::region1(), Arc::new(client)))
+            .await
+            .unwrap()
+            .plan()
+            .execute()
+            .await
+            .unwrap();
+            let charged = controller.charged.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(charged, if background { 0 } else { 2 });
+        }
+    }
+
     /// An admission the controller can grant without waiting (a burstable
     /// group, which is every request of a default cluster) is taken from its
     /// synchronous answer: the waiting path, a boxed future per request, is
@@ -6632,7 +6895,7 @@ mod test {
                 panic!("an admission answered synchronously must not wait")
             }
 
-            fn on_response_wait(
+            fn on_response(
                 &self,
                 _: &str,
                 _: crate::resource_control::RequestInfo,
@@ -6688,7 +6951,7 @@ mod test {
                 Ok(crate::resource_control::RequestWaitResult::default())
             }
 
-            fn on_response_wait(
+            fn on_response(
                 &self,
                 _: &str,
                 _: crate::resource_control::RequestInfo,
@@ -7297,16 +7560,13 @@ mod test {
         );
         assert!(!health.is_slow());
 
-        handle_region_error(
-            pd_client.clone(),
-            errorpb::Error {
+        mark_busy_store_slow(
+            &region_store().with_health_status(health),
+            &errorpb::Error {
                 server_is_busy: Some(Default::default()),
                 ..Default::default()
             },
-            region_store().with_health_status(health),
-        )
-        .await
-        .unwrap();
+        );
         assert!(health.is_slow());
 
         let stale = handle_region_error(
@@ -7627,65 +7887,43 @@ mod test {
     #[test]
     #[allow(non_snake_case)]
     fn source_go_region_request_TestOnSendFailByResourceGroupThrottled() {
+        use crate::kv::ReplicaReadType::{Follower, Leader, Mixed, PreferLeader};
         let region = region_store();
-        let mut config = ReplicaReadConfig::default();
+        let leader = region.region_with_leader.leader.as_ref().map(|leader| leader.id);
         let state = ReplicaSelectorState::default();
-        assert!(!source_fast_server_busy_retry(
-            &config, &state, &region, true, false, 0
-        ));
+        assert!(!state.can_fast_retry(Leader, leader, false));
+        for read_type in [Follower, Mixed, PreferLeader] {
+            assert!(state.can_fast_retry(read_type, leader, false));
+        }
+        // The leader's store cannot be reached, so a follower was probed.
+        assert!(state.can_fast_retry(Leader, leader, true));
 
-        config.read_type = crate::kv::ReplicaReadType::Follower;
-        assert!(source_fast_server_busy_retry(
-            &config, &state, &region, true, false, 0
-        ));
-        config.read_type = crate::kv::ReplicaReadType::Mixed;
-        assert!(source_fast_server_busy_retry(
-            &config, &state, &region, true, false, 0
-        ));
-        config.read_type = crate::kv::ReplicaReadType::PreferLeader;
-        assert!(source_fast_server_busy_retry(
-            &config, &state, &region, true, false, 0
-        ));
+        let leader_id = leader.unwrap();
+        // The busy threshold flags the peer that answered; a redirected
+        // retry's busy follower does not make the leader unsuitable.
+        let mut busy_follower = ReplicaSelectorState::default();
+        busy_follower.record_server_busy(leader_id + 1);
+        assert!(!busy_follower.can_fast_retry(Leader, leader, false));
+        let mut busy_leader = ReplicaSelectorState::default();
+        busy_leader.record_server_busy(leader_id);
+        assert!(busy_leader.can_fast_retry(Leader, leader, false));
 
-        config.read_type = crate::kv::ReplicaReadType::Leader;
-        config.busy_threshold_ms = 10;
-        assert!(source_fast_server_busy_retry(
-            &config, &state, &region, true, false, 1
-        ));
-        assert!(!source_fast_server_busy_retry(
-            &config, &state, &region, true, true, 1
-        ));
-        assert!(source_batched_coprocessor_busy_is_terminal(
-            &config, true, true, 1
-        ));
-        assert!(!source_batched_coprocessor_busy_is_terminal(
-            &config, true, false, 1
-        ));
-        assert!(source_fast_server_busy_retry(
-            &config,
-            &state,
-            &region.clone().with_force_leader_read(),
-            true,
-            false,
-            0
-        ));
-
-        let leader_id = region.region_with_leader.leader.as_ref().unwrap().id;
         let mut exhausted = ReplicaSelectorState::default();
         for _ in 0..10 {
             exhausted.record_attempt(leader_id);
         }
-        config.busy_threshold_ms = 0;
-        assert!(source_fast_server_busy_retry(
-            &config, &exhausted, &region, true, false, 0
-        ));
+        assert!(exhausted.can_fast_retry(Leader, leader, false));
 
+        // A suspected leader is still a candidate: its probe waits too.
         let mut suspect = ReplicaSelectorState::default();
         suspect.record_busy_leader(leader_id);
         suspect.record_busy_leader(leader_id);
-        assert!(source_fast_server_busy_retry(
-            &config, &suspect, &region, true, false, 0
-        ));
+        assert!(!suspect.can_fast_retry(Leader, leader, false));
+
+        // A reply that sent the request to the leader replaced its read type.
+        let mut pinned = ReplicaSelectorState::default();
+        pinned.pin_retry_to_leader();
+        assert!(!pinned.can_fast_retry(Follower, leader, false));
 
         assert!(source_fast_selector_retry(
             &errorpb::Error {
@@ -9322,7 +9560,7 @@ mod test {
                 })
             }
 
-            fn on_response_wait(
+            fn on_response(
                 &self,
                 _: &str,
                 _: crate::ResourceControlRequestInfo,

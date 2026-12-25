@@ -1298,7 +1298,7 @@ fn send_pessimistic_lock_first_blocking<PdC: PdClient>(
         region,
         dispatch.replica_read_config(),
         dispatch.replica_selector_state(),
-        dispatch.is_read_request(),
+        dispatch.route_request(),
     )) else {
         return FirstLock::NotSent;
     };
@@ -1321,7 +1321,7 @@ fn send_pessimistic_lock_first_blocking<PdC: PdClient>(
                 }
             }
             if let Some(leader) = store.successful_forced_leader_peer() {
-                let _ = crate::go::block_on(rpc.update_leader(store.region_with_leader.ver_id(), leader));
+                crate::go::block_on(rpc.switch_leader(store.region_with_leader.ver_id(), leader));
             }
             FirstLock::Clean(response.into_pessimistic_lock(), shard)
         }
@@ -1548,7 +1548,7 @@ impl<PdC: PdClient + 'static> DirectGetAttempt<PdC> {
                 region,
                 dispatch.replica_read_config(),
                 dispatch.replica_selector_state(),
-                true,
+                dispatch.route_request(),
             )) else {
                 return retry(plan);
             };
@@ -1583,7 +1583,7 @@ impl<PdC: PdClient + 'static> DirectGetAttempt<PdC> {
                 }
             }
             if let Some(leader) = store.successful_forced_leader_peer() {
-                let _ = crate::go::block_on(rpc.update_leader(store.region_with_leader.ver_id(), leader));
+                crate::go::block_on(rpc.switch_leader(store.region_with_leader.ver_id(), leader));
             }
             if let Some(validator) = visibility_validator {
                 validator.check_visibility(snapshot_version)?;
@@ -10453,7 +10453,7 @@ impl<PdC: PdClient> Committer<PdC> {
         let Some((controller, resource_group_name, request)) = accounting else {
             return;
         };
-        match controller.on_response_wait(
+        match controller.on_response(
             &resource_group_name,
             request,
             ResourceControlResponseInfo::default(),
@@ -15891,7 +15891,7 @@ mod tests {
             })
         }
 
-        fn on_response_wait(
+        fn on_response(
             &self,
             resource_group_name: &str,
             _: ResourceControlRequestInfo,
@@ -25822,7 +25822,7 @@ mod tests {
                 Ok(RequestWaitResult::default())
             }
 
-            fn on_response_wait(
+            fn on_response(
                 &self,
                 _resource_group_name: &str,
                 request: ResourceControlRequestInfo,
@@ -25960,7 +25960,7 @@ mod tests {
                 })
             }
 
-            fn on_response_wait(
+            fn on_response(
                 &self,
                 resource_group_name: &str,
                 request: ResourceControlRequestInfo,

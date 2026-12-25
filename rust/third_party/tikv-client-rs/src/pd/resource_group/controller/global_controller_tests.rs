@@ -12,7 +12,7 @@ use serial_test::serial;
 use tokio::sync::mpsc;
 
 use super::config::{default_config, default_ru_config, BaseConfig, Config, RUVersionPolicy};
-use super::context::ContextError;
+use super::context::{Context, ContextError};
 use super::global_controller::{
     new_resource_group_controller, with_degraded_ru_settings, ResourceControlCreateOption,
     ResourceGroupRuntimeState, ResourceGroupsController, DEFAULT_RESOURCE_GROUP_NAME,
@@ -920,7 +920,6 @@ async fn source_go_resource_group_controller_global_controller_test_TestRUVersio
 #[serial]
 async fn interceptor_settles_through_go_on_response() {
     // The client-rust interceptor reaches the same group accounting.
-    use crate::resource_control::ResourceGroupController as _;
     let mock_provider = new_mock_resource_group_provider();
     let controller = new_controller(&mock_provider, NULL_KEYSPACE_ID, vec![]).await;
     mock_provider.on_get_resource_group("test-group", Some(ru_group("test-group", 1000000, 0)));
@@ -934,29 +933,19 @@ async fn interceptor_settles_through_go_on_response() {
     .unwrap();
     assert!(admitted.consumption.w_r_u > 0.0);
     assert!(admitted.penalty.is_some());
-    let settled = crate::resource_control::ResourceGroupController::on_response_wait(
-        controller.as_ref(),
-        "test-group",
-        request,
-        crate::resource_control::ResponseInfo::default(),
-    )
-    .unwrap();
+    let response = crate::resource_control::ResponseInfo::default();
+    let interceptor: &dyn crate::resource_control::ResourceGroupController = controller.as_ref();
+    let settled = interceptor.on_response("test-group", request, response).unwrap();
     assert_eq!(settled.wait_duration, Duration::ZERO);
-    let settled = controller
-        .on_response_wait_async(
-            "test-group",
-            request,
-            crate::resource_control::ResponseInfo::default(),
-        )
-        .await
-        .unwrap();
+    let settled = interceptor.try_on_response_wait_sync("test-group", request, response).unwrap().unwrap();
+    assert_eq!(settled.wait_duration, Duration::ZERO);
+    let settled = interceptor.on_response_wait("test-group", request, response).await.unwrap();
     assert_eq!(settled.wait_duration, Duration::ZERO);
 }
 
 /// Go `IsBackgroundRequest` over the cached groups (the synchronous hook):
 /// a group's own background settings decide when it has them, otherwise
-/// the default group's; a group not yet cached answers false and starts
-/// its fetch.
+/// the default group's; a group not yet cached has no answer.
 #[tokio::test]
 #[serial]
 async fn cached_background_requests_follow_the_group_then_the_default() {
@@ -981,31 +970,142 @@ async fn cached_background_requests_follow_the_group_then_the_default() {
     for name in [DEFAULT_RESOURCE_GROUP_NAME, "own-settings", "plain"] {
         controller.try_get_resource_group_controller(name, false).await.unwrap();
     }
+    let cached = |group, source| {
+        crate::resource_control::ResourceGroupController::try_is_background_request_sync(
+            controller.as_ref(),
+            group,
+            source,
+        )
+    };
     // Its own settings decide; the default's are not consulted.
-    assert!(controller.is_background_request_cached("own-settings", "internal_ddl"));
-    assert!(!controller.is_background_request_cached("own-settings", "internal_br"));
+    assert_eq!(cached("own-settings", "internal_ddl"), Some(true));
+    assert_eq!(cached("own-settings", "internal_br"), Some(false));
     // No settings of its own: the default group's.
-    assert!(controller.is_background_request_cached("plain", "internal_br"));
-    assert!(!controller.is_background_request_cached("plain", "internal_ddl"));
-    // Not cached: false (and the fetch starts).
-    assert!(!controller.is_background_request_cached("not-cached", "internal_br"));
+    assert_eq!(cached("plain", "internal_br"), Some(true));
+    assert_eq!(cached("plain", "internal_ddl"), Some(false));
+    // Not cached: no answer.
+    assert_eq!(cached("not-cached", "internal_br"), None);
     // Changed metadata is read again: a default without settings decides
     // false, and settings added to a group decide for it.
     controller
         .load_group_controller(DEFAULT_RESOURCE_GROUP_NAME)
         .unwrap()
         .modify_meta(Arc::new(ru_group(DEFAULT_RESOURCE_GROUP_NAME, 1000000, 0)));
-    assert!(!controller.is_background_request_cached("plain", "internal_br"));
+    assert_eq!(cached("plain", "internal_br"), Some(false));
     let mut plain_now = ru_group("plain", 1000000, 0);
     plain_now.background_settings = Some(BackgroundSettings {
         job_types: vec!["ddl".to_owned()],
         ..BackgroundSettings::default()
     });
     controller.load_group_controller("plain").unwrap().modify_meta(Arc::new(plain_now));
-    assert!(controller.is_background_request_cached("plain", "internal_ddl"));
+    assert_eq!(cached("plain", "internal_ddl"), Some(true));
     controller
         .load_group_controller("plain")
         .unwrap()
         .modify_meta(Arc::new(ru_group("plain", 1000000, 0)));
-    assert!(!controller.is_background_request_cached("plain", "internal_ddl"));
+    assert_eq!(cached("plain", "internal_ddl"), Some(false));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[serial]
+#[allow(non_snake_case)]
+async fn source_go_global_controller_TestTryGetControllerConcurrentCreation() {
+    const CALLERS: usize = 32;
+    let mock_provider = new_mock_resource_group_provider();
+    let controller = new_controller(&mock_provider, NULL_KEYSPACE_ID, vec![]).await;
+    mock_provider.on_get_resource_group("test-group", Some(ru_group("test-group", 1000000, 0)));
+    // Every caller misses the cache before any of them stores a controller.
+    mock_provider.meet_in_get_resource_group(CALLERS);
+    let calls = (0..CALLERS).map(|_| {
+        let controller = controller.clone();
+        tokio::spawn(async move { controller.try_get_resource_group_controller("test-group", false).await.unwrap() })
+    });
+    let gcs = futures::future::try_join_all(calls).await.unwrap();
+    // A caller that loses the race must use the registered controller, or what
+    // it records is never reported.
+    let registered = controller.load_group_controller("test-group").unwrap();
+    for gc in &gcs {
+        assert!(Arc::ptr_eq(&registered, gc));
+    }
+}
+
+#[tokio::test]
+#[serial]
+#[allow(non_snake_case)]
+async fn source_go_global_controller_TestCleanUpResourceGroupJudgesWholeInterval() {
+    let mock_provider = new_mock_resource_group_provider();
+    let controller = new_controller(&mock_provider, 0, vec![]).await;
+    for name in [DEFAULT_RESOURCE_GROUP_NAME, "bursty", "idle", "deleted"] {
+        mock_provider.on_get_resource_group(name, Some(ru_group(name, 1000000, 0)));
+        controller.try_get_resource_group_controller(name, false).await.unwrap();
+    }
+    controller.tombstone_group_cost_controller("deleted").await;
+
+    let request = new_test_request_info(true, 1, 1, AccessLocationType::AccessCrossZone);
+    let response = new_test_response_info(1, Duration::from_millis(1), true);
+    let consume = async |name| {
+        let gc = controller.load_group_controller(name).unwrap();
+        gc.on_request_wait_impl(&Context::background(), &request).await.unwrap();
+        gc.on_response_impl(&request, &response).unwrap();
+    };
+    // A cleanup pass that sees no consumption since the last state update.
+    let clean_up_after_idle_second = || {
+        controller.execute_on_all_groups(|gc| gc.update_run_state());
+        controller.clean_up_resource_group();
+    };
+    let exists = |name| controller.load_group_controller(name).is_some();
+
+    // The bursty group consumes during every cleanup interval, the tombstone
+    // only during the first one.
+    consume("bursty").await;
+    consume("deleted").await;
+    clean_up_after_idle_second();
+    assert!(exists("bursty") && exists("idle") && exists("deleted"));
+
+    consume("bursty").await;
+    clean_up_after_idle_second();
+    assert!(exists("bursty") && !exists("idle") && !exists("deleted"));
+
+    // The bursty group is deleted after two cleanup intervals without
+    // consumption.
+    clean_up_after_idle_second();
+    assert!(exists("bursty"));
+    clean_up_after_idle_second();
+    assert!(!exists("bursty"));
+}
+
+/// Go passes the RPC's context to `OnRequestWait` and `OnResponseWait`: a
+/// statement that is killed stops waiting for tokens.
+#[tokio::test]
+#[serial]
+async fn token_waits_end_with_the_scope_of_the_rpc() {
+    use crate::resource_control::{RequestInfo, ResourceGroupController, ResponseInfo};
+    let mock_provider = new_mock_resource_group_provider();
+    let controller = new_controller(&mock_provider, NULL_KEYSPACE_ID, vec![]).await;
+    mock_provider.on_get_resource_group("test-group", Some(ru_group("test-group", 1, 0)));
+    let gc = controller.try_get_resource_group_controller("test-group", false).await.unwrap();
+    gc.is_throttled.store(true, std::sync::atomic::Ordering::SeqCst);
+    let interceptor: &dyn ResourceGroupController = controller.as_ref();
+    let write = RequestInfo::new(Some(1 << 20), 1, 1, false);
+    let read = RequestInfo::new(None, 1, 1, false);
+    let large = ResponseInfo { read_bytes: 1 << 30, ..ResponseInfo::default() };
+    assert!(interceptor.try_on_response_wait_sync("test-group", read, large).is_none());
+
+    let scope = crate::async_util::Cancellation::default();
+    let waits = crate::async_util::with_rpc_cancellation(scope.clone(), async {
+        tokio::join!(
+            interceptor.on_request_wait("test-group", write),
+            interceptor.on_response_wait("test-group", read, large),
+        )
+    });
+    let cancel = async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        scope.cancel();
+    };
+    let ((admitted, settled), ()) =
+        tokio::time::timeout(Duration::from_millis(500), async { tokio::join!(waits, cancel) })
+            .await
+            .expect("the token waits outlived their scope");
+    assert!(admitted.is_err());
+    assert!(settled.is_err());
 }

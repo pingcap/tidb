@@ -3064,7 +3064,7 @@ mod tests {
             })
         }
 
-        fn on_response_wait(
+        fn on_response(
             &self,
             resource_group_name: &str,
             _: ResourceControlRequestInfo,

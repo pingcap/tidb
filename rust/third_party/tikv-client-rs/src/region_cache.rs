@@ -35,6 +35,7 @@ use crate::locate::{
 #[doc(hidden)]
 pub use crate::locate::{MixedReplicaSelection, ReplicaCandidate, ReplicaLiveness};
 use crate::pd::Cluster;
+use crate::pd::LeaderUpdate;
 use crate::pd::RegionScanOptions;
 use crate::pd::RetryClient;
 use crate::pd::RetryClientTrait;
@@ -3254,6 +3255,8 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
 
         if let Some(ver_id) = cache.id_to_ver_id.get(&region.id()) {
             if ver_id.ver > new_ver_id.ver || ver_id.conf_ver > new_ver_id.conf_ver {
+                let ver_id = ver_id.clone();
+                drop(cache);
                 crate::stats::increment_stale_region_from_pd();
                 log::debug!(
                     region = new_ver_id.id,
@@ -3378,10 +3381,10 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         &self,
         ver_id: crate::region::RegionVerId,
         leader: metapb::Peer,
-    ) -> Result<()> {
+    ) -> Result<LeaderUpdate> {
         let mut cache = self.write_regions();
-        let Some(region) = cache.ver_id_to_region.get(&ver_id) else {
-            return Ok(());
+        let Some(region) = cache.ver_id_to_region.get_mut(&ver_id) else {
+            return Ok(LeaderUpdate::Ignored);
         };
         // `replicaSelector.updateLeader` only accepts a NotLeader hint that
         // refers to a peer in the cached region. A different peer proves this
@@ -3394,22 +3397,47 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             .iter()
             .any(|peer| peer.id == leader.id && peer.store_id == leader.store_id);
         if is_known_peer {
-            let region = cache
-                .ver_id_to_region
-                .get_mut(&ver_id)
-                .expect("cached region disappeared while write-locked");
+            // With hibernated regions an unreachable old leader is replaced
+            // only once a follower is asked: no request goes to it meanwhile.
+            let store_id = leader.store_id;
+            if self
+                .store_liveness(store_id)
+                .is_some_and(|liveness| liveness != StoreLiveness::Reachable)
+            {
+                return Ok(LeaderUpdate::Ignored);
+            }
+            let expected_epoch = region.store_epochs.get(&store_id).copied();
             region.region.leader = Some(leader);
+            drop(cache);
+            let current_epoch = self
+                .store_cache
+                .read()
+                .unwrap()
+                .get(&store_id)
+                .map(|store| store.epoch.load(Ordering::Acquire));
+            log::debug!(
+                regionID = ver_id.id,
+                leaderStoreID = store_id;
+                "switch region leader to specific leader due to kv return NotLeader"
+            );
+            let store_failed = expected_epoch
+                .zip(current_epoch)
+                .is_some_and(|(expected, current)| expected != current);
+            Ok(if store_failed { LeaderUpdate::OnFailedStore } else { LeaderUpdate::Updated })
         } else {
             // Source: invalidate region cache due to cannot find peer when
             // updating leader.
-            cache
-                .ver_id_to_region
-                .get_mut(&ver_id)
-                .expect("cached region disappeared while write-locked")
-                .invalidate(InvalidReason::StoreNotFound, true);
+            region.invalidate(InvalidReason::StoreNotFound, true);
+            Ok(LeaderUpdate::Ignored)
         }
+    }
 
-        Ok(())
+    /// client-go `Region.switchWorkLeaderToPeer`, for a peer that has just
+    /// served a leader read.
+    pub(crate) fn switch_leader(&self, ver_id: &RegionVerId, leader: metapb::Peer) {
+        if let Some(region) = self.write_regions().ver_id_to_region.get_mut(ver_id) {
+            region.region.leader = Some(leader);
+        }
     }
 
     /// Applies TiKV's direct `BucketVersionNotMatch` refresh to the cached
@@ -3724,9 +3752,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             .get(&feedback.store_id)
             .map(|store| store.health_status);
         match health_status {
-            Some(health_status) => {
-                health_status.record_tikv_slow_score(i64::from(feedback.slow_score), now)
-            }
+            Some(health_status) => health_status.record_health_feedback(feedback, now),
             None => log::info!(
                 storeID = feedback.store_id;
                 "dropped health feedback info due to unknown store id"
@@ -3750,6 +3776,17 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             .unwrap()
             .get(&store_id)
             .map(|store| store.health_status.clone())
+    }
+
+    /// client-go `storeBlamesRequestGroup` for a store by id.
+    pub(crate) fn store_blames(&self, store_id: StoreId, resource_group: &str) -> bool {
+        !resource_group.is_empty()
+            && self
+                .store_cache
+                .read()
+                .unwrap()
+                .get(&store_id)
+                .is_some_and(|store| store.health_status.blames(resource_group))
     }
 
     pub(crate) fn store_liveness(&self, store_id: StoreId) -> Option<StoreLiveness> {
@@ -3838,9 +3875,32 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         ))
     }
 
+    /// client-go's selector routes by the cached region itself; a request
+    /// here holds a copy. Brings the copy's leader up to date and answers
+    /// whether the cached region is still valid (`Region.isValid`), with the
+    /// epoch it captured of the leader's store. The region's lookup already
+    /// judged its TTL by the clock; an invalidated one has none left.
+    pub(crate) fn refresh_region(&self, region: &mut RegionWithLeader) -> (bool, Option<u32>) {
+        let regions = self.read_regions();
+        let Some(cached) = regions.ver_id_to_region.get(&region.ver_id()) else {
+            return (false, None);
+        };
+        if region.leader != cached.region.leader {
+            region.leader.clone_from(&cached.region.leader);
+        }
+        let epoch = region
+            .leader
+            .as_ref()
+            .and_then(|leader| cached.store_epochs.get(&leader.store_id).copied());
+        (
+            cached.ttl() != EXPIRED_TTL && !cached.has_sync_flags(NEED_RELOAD_ON_ACCESS),
+            epoch,
+        )
+    }
+
     /// [`Self::leader_store_state`] from the store cache alone: `None` when
     /// the store is not resolved there (the caller loads it).
-    pub(crate) fn cached_leader_store_state(
+    fn cached_leader_store_state(
         &self,
         ver_id: &RegionVerId,
         store_id: StoreId,
@@ -3850,6 +3910,16 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             .ver_id_to_region
             .get(ver_id)
             .and_then(|region| region.store_epochs.get(&store_id).copied());
+        self.cached_store_state(store_id, expected)
+    }
+
+    /// Whether `store_id` is reachable, and whether its failure epoch moved
+    /// past `expected`; `None` when the store is not resolved in the cache.
+    pub(crate) fn cached_store_state(
+        &self,
+        store_id: StoreId,
+        expected: Option<u32>,
+    ) -> Option<Result<(Option<StoreLiveness>, bool)>> {
         self.store_cache.read().unwrap().get(&store_id).and_then(|store| {
             match store.resolve_state() {
                 StoreResolveState::Resolved | StoreResolveState::NeedCheck => Some(Ok((
@@ -4058,6 +4128,17 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_store_epoch(&self, store_id: StoreId) {
+        self.store_cache.read().unwrap()[&store_id].epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_leader_store(&self, ver_id: &RegionVerId) -> Option<StoreId> {
+        let regions = self.read_regions();
+        regions.ver_id_to_region.get(ver_id)?.region.get_store_id().ok()
+    }
+
     /// Records the source `ServerIsBusy.estimated_wait_ms` signal for the
     /// resolved store. Unknown stores intentionally remain untouched.
     pub(crate) fn record_server_load(&self, store_id: StoreId, estimated_wait_ms: u32) {
@@ -4074,7 +4155,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         self.estimated_store_wait_at(store_id, Instant::now())
     }
 
-    fn estimated_store_wait_at(&self, store_id: StoreId, now: Instant) -> Option<Duration> {
+    pub(crate) fn estimated_store_wait_at(&self, store_id: StoreId, now: Instant) -> Option<Duration> {
         self.store_cache
             .read()
             .unwrap()
@@ -4867,7 +4948,7 @@ fn is_grpc_unavailable(error: &Error) -> bool {
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
     use std::collections::BTreeMap;
     use std::collections::HashMap;
     use std::collections::HashSet;
@@ -4954,7 +5035,7 @@ mod test {
     }
 
     #[derive(Default)]
-    struct MockRetryClient {
+    pub(crate) struct MockRetryClient {
         pub regions: Mutex<HashMap<RegionId, RegionWithLeader>>,
         pub stores: Mutex<Vec<metapb::Store>>,
         pub get_region_count: AtomicU64,
@@ -5684,9 +5765,9 @@ mod test {
         let leader = crate::ReplicaReadConfig::default();
         // The first route resolves the store and dials it; the fast path
         // needs both cached.
-        let slow = client.route_replica(region.clone(), &leader, &state, false).await?;
+        let slow = client.route_replica(region.clone(), &leader, &state, crate::locate::RouteRequest { is_read: false, resource_group: "" }).await?;
         let fast = client
-            .cached_leader_route(region.clone(), &leader, &state, false)
+            .cached_leader_route(region.clone(), &leader, &state, crate::locate::RouteRequest { is_read: false, resource_group: "" })
             .unwrap_or_else(|_| panic!("a cached leader route is taken"));
         assert_eq!(fast.target, slow.target);
         assert_eq!(fast.target_peer, slow.target_peer);
@@ -5711,18 +5792,18 @@ mod test {
         // Inputs route_replica sends elsewhere: a stale read, a follower or
         // mixed read, a busy-threshold read.
         let stale = crate::ReplicaReadConfig { stale_read: true, ..Default::default() };
-        assert!(client.cached_leader_route(region.clone(), &stale, &state, true).is_err());
+        assert!(client.cached_leader_route(region.clone(), &stale, &state, crate::locate::RouteRequest { is_read: true, resource_group: "" }).is_err());
         let follower = crate::ReplicaReadConfig {
             read_type: crate::ReplicaReadType::Follower,
             ..Default::default()
         };
-        assert!(client.cached_leader_route(region.clone(), &follower, &state, true).is_err());
+        assert!(client.cached_leader_route(region.clone(), &follower, &state, crate::locate::RouteRequest { is_read: true, resource_group: "" }).is_err());
         // A busy-threshold read on a leader that is not busy falls through
         // route_replica's busy branch to the leader: the same route.
         let busy = crate::ReplicaReadConfig { busy_threshold_ms: 50, ..Default::default() };
-        let slow = client.route_replica(region.clone(), &busy, &state, true).await?;
+        let slow = client.route_replica(region.clone(), &busy, &state, crate::locate::RouteRequest { is_read: true, resource_group: "" }).await?;
         let fast = client
-            .cached_leader_route(region.clone(), &busy, &state, true)
+            .cached_leader_route(region.clone(), &busy, &state, crate::locate::RouteRequest { is_read: true, resource_group: "" })
             .unwrap_or_else(|_| panic!("a leader that is not busy is routed directly"));
         assert_eq!(fast.target_peer, slow.target_peer);
         assert_eq!(fast.busy_threshold_ms, slow.busy_threshold_ms);
@@ -5731,7 +5812,7 @@ mod test {
         let leader_store = region.leader.as_ref().unwrap().store_id;
         client.record_server_load(leader_store, 1_000);
         assert_eq!(
-            client.cached_leader_route(region.clone(), &busy, &state, true).is_err(),
+            client.cached_leader_route(region.clone(), &busy, &state, crate::locate::RouteRequest { is_read: true, resource_group: "" }).is_err(),
             !cfg!(feature = "nextgen"),
             "a busy leader takes the busy branch (NextGen disables it)"
         );

@@ -1609,6 +1609,14 @@ impl<PdC: PdClient> KvStore<PdC> {
             )
             .map(crate::resource_control::SelectedResourceControl::into_owned_name)
         });
+        let selected = match selected {
+            Some(selected) if selected.maybe_background => {
+                let source = request.tikv_context().map_or("", |context| context.request_source.as_str());
+                let group = &selected.resource_group_name;
+                (!selected.controller.is_background_request(group, source).await).then_some(selected)
+            }
+            selected => selected,
+        };
         if let Some(selected) = &selected {
             let admitted = match selected
                 .controller
@@ -1628,30 +1636,42 @@ impl<PdC: PdClient> KvStore<PdC> {
                 ru_details.update(&admitted.consumption, admitted.wait_duration);
             }
         }
-        // client-go `interceptedClient.SendRequest`: the ctx's interceptor
-        // (`interceptor.GetRPCInterceptorFromCtx`) runs around the send.
-        let response = match crate::interceptor::get_rpc_interceptor_from_ctx(&trace_context) {
-            None => client.dispatch_with_timeout(&*request, Some(timeout)).await?,
-            Some(interceptor) => {
-                let request: &dyn Request = &*request;
-                let client = &client;
-                let next: crate::interceptor::RpcNext<'_> = Arc::new(move || {
-                    Box::pin(client.dispatch_with_timeout(request, Some(timeout)))
-                        as futures::future::BoxFuture<'_, crate::interceptor::RpcDispatchResult>
-                });
-                interceptor.wrap(address, request, next).await?
-            }
-        };
-        if let Some(selected) = selected {
-            let settled = selected.controller.on_response_wait(
-                &selected.resource_group_name,
-                selected.request,
-                crate::resource_control::ResponseInfo::from_dispatch_response(response.as_ref()),
-            )?;
+        let charge = |settled: crate::resource_control::ResponseWaitResult| {
             if let Some(ru_details) = &ru_details {
                 ru_details.update(&settled.consumption, settled.wait_duration);
             }
-        }
+        };
+        // A block of its own: the wait below cannot hold the transport's
+        // response, which is not `Send`.
+        let (selected, info, response) = {
+            // client-go `interceptedClient.SendRequest`: the ctx's interceptor
+            // (`interceptor.GetRPCInterceptorFromCtx`) runs around the send.
+            let response = match crate::interceptor::get_rpc_interceptor_from_ctx(&trace_context) {
+                None => client.dispatch_with_timeout(&*request, Some(timeout)).await?,
+                Some(interceptor) => {
+                    let request: &dyn Request = &*request;
+                    let client = &client;
+                    let next: crate::interceptor::RpcNext<'_> = Arc::new(move || {
+                        Box::pin(client.dispatch_with_timeout(request, Some(timeout)))
+                            as futures::future::BoxFuture<'_, crate::interceptor::RpcDispatchResult>
+                    });
+                    interceptor.wrap(address, request, next).await?
+                }
+            };
+            let Some(selected) = selected else {
+                return Ok(response);
+            };
+            let info = crate::resource_control::ResponseInfo::from_dispatch_response(response.as_ref());
+            match selected.settle_at_once(response, info) {
+                Ok((response, settled)) => {
+                    charge(settled?);
+                    return Ok(response);
+                }
+                Err(response) => (selected, info, response),
+            }
+        };
+        let group = &selected.resource_group_name;
+        charge(selected.controller.on_response_wait(group, selected.request, info).await?);
         Ok(response)
     }
 
@@ -3567,7 +3587,7 @@ mod tests {
                 })
             }
 
-            fn on_response_wait(
+            fn on_response(
                 &self,
                 _resource_group_name: &str,
                 _request: crate::resource_control::RequestInfo,
@@ -3669,7 +3689,7 @@ mod tests {
                 Err(Error::StringError("recorded".to_owned()))
             }
 
-            fn on_response_wait(
+            fn on_response(
                 &self,
                 _resource_group_name: &str,
                 _request: crate::resource_control::RequestInfo,
