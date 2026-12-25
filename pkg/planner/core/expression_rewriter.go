@@ -265,18 +265,10 @@ func (b *PlanBuilder) rewriteWithPreprocess(
 }
 
 // rewriterSchemaAndNames returns the schema and names an expression rewriter
-// over p resolves column references against.
+// over p resolves column references against. Use the output columns for both
+// ON and WHERE so predicate simplification sees consistent column metadata.
+// findFieldNameFromNaturalUsingJoin handles redundant USING/NATURAL columns.
 func rewriterSchemaAndNames(p base.LogicalPlan) (*expression.Schema, types.NameSlice) {
-	switch x := p.(type) {
-	case *logicalop.LogicalJoin:
-		if x.FullSchema != nil {
-			return x.FullSchema, x.FullNames
-		}
-	case *logicalop.LogicalApply:
-		if x.FullSchema != nil {
-			return x.FullSchema, x.FullNames
-		}
-	}
 	return p.Schema(), p.OutputNames()
 }
 
@@ -1222,9 +1214,7 @@ func (er *expressionRewriter) handleExistSubquery(ctx context.Context, planCtx *
 					er.err = err
 					return v, true
 				}
-				// The attachment may insert hidden columns into the join's FullSchema
-				// (right-first order for RIGHT JOIN), so refresh the cached schema
-				// and names pair before resolving later column references.
+				// Attaching the hidden column replaces the join's output names.
 				er.schema, er.names = rewriterSchemaAndNames(planCtx.plan)
 				er.ctxStackAppend(boolCol, types.EmptyName)
 				return v, true
@@ -1605,8 +1595,6 @@ func (er *expressionRewriter) handleScalarSubquery(ctx context.Context, planCtx 
 		if planCtx.curClause == onClause && planCtx.builder.disableSubQueryPreprocessing && !hasCorrelatedCols && !hasCTE {
 			if joinPlan := onClauseJoinPlan(planCtx.plan); joinPlan != nil {
 				newCols := planCtx.builder.attachScalarSubqueryToJoinRight(joinPlan, np, noDecorrelate)
-				// See handleExistSubquery: refresh the cached schema and names pair
-				// after the attachment modifies the join's FullSchema.
 				er.schema, er.names = rewriterSchemaAndNames(planCtx.plan)
 				if len(newCols) > 1 {
 					exprs := make([]expression.Expression, 0, len(newCols))
