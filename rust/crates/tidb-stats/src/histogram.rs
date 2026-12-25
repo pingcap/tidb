@@ -1155,6 +1155,14 @@ impl Histogram {
                 .max(1.0);
         }
 
+        // A range whose upper bound is NULL or MinNotNull holds only NULLs,
+        // which are counted separately and never outside the histogram's
+        // range. The scalar conversion below would invert it: NULL is 0 there
+        // and MinNotNull the smallest float.
+        if matches!(r_datum, Datum::Null | Datum::MinNotNull) {
+            return default_row_est(0.0);
+        }
+
         let first_lower = &self.buckets[0].lower_bound;
         let last_upper = &self.buckets[self.len() - 1].upper_bound;
         let common_prefix = if matches!(first_lower, Datum::Bytes(_) | Datum::String(_)) {
