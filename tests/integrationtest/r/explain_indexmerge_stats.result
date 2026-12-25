@@ -151,10 +151,17 @@ KEY `aid_c2` (`aid`,`c2`)
 );
 desc select /*+ USE_INDEX_MERGE(t, aid_c1, aid_c2) */ * from t where (aid = 1 and c1='aaa') or (aid = 2 and c2='bbb');
 id	estRows	task	access object	operator info
+<<<<<<< HEAD
 IndexMerge_9	8.08	root		type: union
 ├─IndexRangeScan_6(Build)	0.10	cop[tikv]	table:t, index:aid_c1(aid, c1)	range:[1 "aaa",1 "aaa"], keep order:false, stats:pseudo
 ├─IndexRangeScan_7(Build)	0.10	cop[tikv]	table:t, index:aid_c2(aid, c2)	range:[2 "bbb",2 "bbb"], keep order:false, stats:pseudo
 └─TableRowIDScan_8(Probe)	8.08	cop[tikv]	table:t	keep order:false, stats:pseudo
+=======
+IndexMerge_8	0.20	root		type: union
+├─IndexRangeScan_5(Build)	0.10	cop[tikv]	table:t, index:aid_c1(aid, c1)	range:[1 "aaa",1 "aaa"], keep order:false, stats:pseudo
+├─IndexRangeScan_6(Build)	0.10	cop[tikv]	table:t, index:aid_c2(aid, c2)	range:[2 "bbb",2 "bbb"], keep order:false, stats:pseudo
+└─TableRowIDScan_7(Probe)	0.20	cop[tikv]	table:t	keep order:false, stats:pseudo
+>>>>>>> 07bf72745e4 (planner: cap the row estimate of union IndexMerge at the sum of its partial paths (#75156))
 use test;
 drop table if exists user_authorization_simple;
 CREATE TABLE `user_authorization_simple` (
