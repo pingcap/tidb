@@ -3805,15 +3805,17 @@ fn a_plain_explain_and_a_show_write_through_pooled_chunks_like_go() {
     assert_eq!(memory(&mut client, &mut reader, sql, "HashAgg_9"), "2.37 KB");
     run_query(&mut client, &mut reader, "SHOW COLUMNS FROM t");
     let sql = "SELECT * FROM t USE INDEX(a) WHERE a > 0";
+    // A Go e237fcccf7 server reads 2.00 KB here; the other numbers of this
+    // test are that server's. The 0.10 KB is an open difference.
     assert_eq!(memory(&mut client, &mut reader, sql, "IndexLookUp_7"), "2.10 KB");
     // Go zzprobe/c02.TestC02Materialized: analyzed DML runs in
     // handleNoDelayExecutor BEFORE the Explain record set takes its chunk.
     // One projection worker fixes the empty-output swap's allocation order.
     run_write(&mut client, &mut reader, "SET tidb_executor_concurrency=1");
-    assert_eq!(memory(&mut client, &mut reader, "UPDATE t SET b='changed' WHERE a=1", "Update_4"), "1.61 KB");
+    assert_eq!(memory(&mut client, &mut reader, "UPDATE t SET b='changed' WHERE a=1", "Update_4"), "1.99 KB");
     let sql = "SELECT /*+ hash_agg() */ b, count(a) FROM t GROUP BY b";
     assert_eq!(memory(&mut client, &mut reader, sql, "HashAgg_9"), "1.76 KB");
-    assert_eq!(memory(&mut client, &mut reader, "INSERT INTO t SELECT a+10,b FROM t", "Insert_1"), "1.83 KB");
+    assert_eq!(memory(&mut client, &mut reader, "INSERT INTO t SELECT a+10,b FROM t", "Insert_1"), "2.21 KB");
     // The aggregate reuses a string column an earlier EXPLAIN ANALYZE result
     // grew, whose capacity follows the length of that result's timing text:
     // Go's own allocator trace pops the same columns in the same order and

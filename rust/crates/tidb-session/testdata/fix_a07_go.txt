@@ -135,7 +135,7 @@ with recursive c(n,m) as (select 1,null union distinct select n+1,n from c where
 with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select cast(m as signed)+1, coalesce(m,'z'), if(m is null,1,2), m+0, case m when '1' then 'one' else 'o' end from c
 => ROWS NULL|z|1|NULL|o;1||2|0|o;1||2|0|o
 with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select exists(select 1 from c x where x.m=c.m) from c
-=> ROWS 0;1;1
+=> RS 0;1;1
 with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select n, 1 in (select m from c) from c
 => ROWS 1|NULL;2|NULL;3|NULL
 with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select max(m+0),sum(m+0) from c
