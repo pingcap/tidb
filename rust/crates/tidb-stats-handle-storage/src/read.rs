@@ -415,24 +415,6 @@ pub fn check_skip_column_partiion<C: StatsSessionContext + ?Sized>(
     Ok(!rows.is_empty())
 }
 
-/// Go `CMSketchFromStorage`.
-pub fn cm_sketch_from_storage<C: StatsSessionContext + ?Sized>(
-    sctx: &C,
-    tbl_id: i64,
-    is_index: bool,
-    hist_id: i64,
-) -> Result<Option<CmsSketch>, SqlExecError> {
-    let (rows, _) = exec_rows(
-        sctx,
-        "select cm_sketch from mysql.stats_histograms where table_id = %? and is_index = %? and hist_id = %?",
-        &[SqlArg::Signed(tbl_id), SqlArg::Bool(is_index), SqlArg::Signed(hist_id)],
-    )?;
-    let Some(row) = rows.first() else {
-        return Ok(None);
-    };
-    tidb_stats::cmsketch::decode_cmsketch(datum_bytes(row.first()).unwrap_or_default()).map_err(boxed)
-}
-
 /// Go `LoadHistogram`: one item's histogram with its buckets, `None` when it
 /// has no row.
 pub fn load_histogram<C: StatsSessionContext + ?Sized>(

@@ -15,7 +15,6 @@
 //! The domain's pooled internal session as Go's `pkg/timer/tablestore` and
 //! `pkg/ttl` reach it through `sessionctx.Context`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tidb_timeutil::TimeZone;
@@ -86,7 +85,6 @@ impl tidb_ttl_ttlworker::SysSessionContext for ClusterStatsSessionContext {
             killer,
             domain,
             sql_executor: ClusterStatsSqlExecutor::new(Arc::clone(&self.state)),
-            internal_sql_scan_user_table: AtomicBool::new(false),
         })
     }
 }
@@ -99,12 +97,6 @@ struct TtlClusterSessionContext {
     domain: Arc<Domain>,
     /// Go `sctx.GetSQLExecutor()`.
     sql_executor: ClusterStatsSqlExecutor,
-    /// Go `SessionVars.InternalSQLScanUserTable`.
-    ///
-    /// `// boundary:` Go's only consumers gate the predicate-column and
-    /// stats-load rules for restricted SQL; the Rust optimizer runs both
-    /// for every statement, so the flag is kept and read by nothing.
-    internal_sql_scan_user_table: AtomicBool,
 }
 
 /// Go `infoschema.InfoSchema` over one catalog image.
@@ -183,6 +175,12 @@ impl tidb_ttl::session::SessionContext for TtlClusterSessionContext {
         self
     }
 
+    fn swap_ttl_job_id(&self, job_id: String) -> String {
+        self.state
+            .with_session(|session| Ok(std::mem::replace(&mut session.session.vars.ttl_job_id, job_id)))
+            .unwrap_or_default()
+    }
+
     fn get_global_system_var(&self, name: &str) -> tidb_ttl::session::Result<String> {
         read_global(&self.state, name).map_err(tidb_ttl::session::SessionError)
     }
@@ -255,10 +253,15 @@ impl SessionVars for TtlClusterSessionContext {
     }
 
     fn internal_sql_scan_user_table(&self) -> bool {
-        self.internal_sql_scan_user_table.load(Ordering::SeqCst)
+        self.state
+            .with_session(|session| Ok(session.session.vars.internal_sql_scan_user_table))
+            .unwrap_or_default()
     }
 
     fn set_internal_sql_scan_user_table(&self, value: bool) {
-        self.internal_sql_scan_user_table.store(value, Ordering::SeqCst);
+        let _ = self.state.with_session(|session| {
+            session.session.vars.internal_sql_scan_user_table = value;
+            Ok(())
+        });
     }
 }

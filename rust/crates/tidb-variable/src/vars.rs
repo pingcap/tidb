@@ -510,6 +510,9 @@ pub struct SessionVars {
     /// Go `SessionVars.DMLMaxExecutionTime`: the timeout for transactional
     /// DML statements and COMMIT, in milliseconds; zero disables it.
     dml_max_execution_time: u64,
+    /// Go `SessionVars.ForeignKeyChecks`, which the variable's Validation
+    /// assigns for either scope.
+    foreign_key_checks: bool,
     /// Go `SessionVars.EnableSharedLockUpgrade`, maintained by
     /// `tidb_enable_shared_lock_upgrade`'s `SetSession`.
     enable_shared_lock_upgrade: bool,
@@ -775,6 +778,13 @@ pub struct SessionVars {
     /// materialized view's maintenance (build, refresh, log purge), whose
     /// restricted SQL may write the view, its log and its shadow table.
     pub in_mview_maintenance: bool,
+    /// Go `SessionVars.InternalSQLScanUserTable`: the session's restricted SQL
+    /// scans user tables (a TTL scan, a materialized view log scan), so it
+    /// collects predicate columns and waits for statistics as user SQL does.
+    pub internal_sql_scan_user_table: bool,
+    /// Go `SessionVars.TTLJobID`: the TTL job whose scan or delete transaction
+    /// runs, empty outside one.
+    pub ttl_job_id: String,
     /// Go `SessionVars.RequestSourceType`: the source the session's requests
     /// carry, the running statement's label (`session.setRequestSource`).
     pub request_source_type: std::borrow::Cow<'static, str>,
@@ -903,6 +913,8 @@ pub struct SessionVars {
     pub(crate) constraint_check_in_place: bool,
     /// Go `SessionVars.OptOrderingIdxSelRatio`, maintained by `tidb_opt_ordering_index_selectivity_ratio`'s `SetSession`.
     pub(crate) opt_ordering_idx_sel_ratio: f64,
+    /// Go `SessionVars.CartesianJoinOrderThreshold`, maintained by `tidb_opt_cartesian_join_order_threshold`'s `SetSession`.
+    pub(crate) cartesian_join_order_threshold: f64,
     /// Go `SessionVars.IndexJoinMaxScanRowsRatio`, maintained by `tidb_opt_index_join_max_scan_rows_ratio`'s `SetSession`.
     pub(crate) index_join_max_scan_rows_ratio: f64,
     /// Go `SessionVars.OptOrderingIdxSelThresh`, maintained by `tidb_opt_ordering_index_selectivity_threshold`'s `SetSession`.
@@ -1111,6 +1123,8 @@ impl Default for SessionVars {
             resource_group: "default".to_owned(),
             restricted_sql: false,
             in_mview_maintenance: false,
+            internal_sql_scan_user_table: false,
+            ttl_job_id: String::new(),
             request_source_type: std::borrow::Cow::Borrowed(""),
             tls_connection_state: None,
             compression_algorithm: tidb_mysql::consts::CompressionNone,
@@ -1202,6 +1216,7 @@ impl Default for SessionVars {
             enable_advanced_join_reorder: crate::vars_typed::registry_enable_advanced_join_reorder(),
             constraint_check_in_place: crate::vars_typed::registry_constraint_check_in_place(),
             opt_ordering_idx_sel_ratio: crate::vars_typed::registry_opt_ordering_idx_sel_ratio(),
+            cartesian_join_order_threshold: crate::vars_typed::registry_cartesian_join_order_threshold(),
             index_join_max_scan_rows_ratio: crate::vars_typed::registry_index_join_max_scan_rows_ratio(),
             opt_ordering_idx_sel_thresh: crate::vars_typed::registry_opt_ordering_idx_sel_thresh(),
             allow_projection_push_down: crate::vars_typed::registry_allow_projection_push_down(),
@@ -1253,6 +1268,7 @@ impl Default for SessionVars {
             max_keys_read: 0,
             max_execution_time: 0,
             dml_max_execution_time: 0,
+            foreign_key_checks: tidb_vardef::defaults::DEF_TIDB_FOREIGN_KEY_CHECKS,
             enable_shared_lock_upgrade: tidb_vardef::defaults::DEF_TIDB_ENABLE_SHARED_LOCK_UPGRADE,
             rc_write_check_ts: crate::vars_typed::registry_opt_on("tidb_rc_write_check_ts"),
             guarantee_linearizability: crate::vars_typed::registry_opt_on("tidb_guarantee_linearizability"),
@@ -1761,6 +1777,12 @@ impl SessionVars {
     #[must_use]
     pub const fn dml_max_execution_time(&self) -> u64 {
         self.dml_max_execution_time
+    }
+
+    /// Go `SessionVars.ForeignKeyChecks`.
+    #[must_use]
+    pub const fn foreign_key_checks(&self) -> bool {
+        self.foreign_key_checks
     }
 
     /// Go `SessionVars.EnableSharedLockUpgrade`: whether a statement's
@@ -3276,6 +3298,13 @@ impl SessionVars {
     /// Go `tidb_store_batch_size`'s `SetSession`.
     pub(crate) fn set_session_tidb_store_batch_size(&mut self, value: &str) -> Result<(), VarError> {
         self.store_batch_size = crate::vars_typed::parse_store_batch_size(value);
+        Ok(())
+    }
+
+    /// Go `foreign_key_checks`' Validation, run for SET SESSION and SET GLOBAL.
+    pub(crate) fn set_foreign_key_checks(&mut self, value: &str) -> Result<(), VarError> {
+        self.foreign_key_checks = tidb_vardef::option_values::tidb_opt_on(value);
+        self.generation += 1;
         Ok(())
     }
 

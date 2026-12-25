@@ -1615,9 +1615,10 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
     #[inline(never)] // seldom run: kept out of its hot caller
     fn finish_statement_ru(&self, observation: &StatementObservation, succeeded: bool) -> f64 {
         let facts = self.statement_ru_session_facts();
+        let ttl_job = is_statement_ru_ttl_job(self.session_vars());
         // Go `newStatementRUCalculationSetup`: restricted work (not a TTL
         // job) is outside the user-statement population, with no owner.
-        if facts.restricted_sql {
+        if facts.restricted_sql && !ttl_job {
             return 0.0;
         }
         let plan_info = self.process_plan_info_cell().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1648,7 +1649,31 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
             ineligible: facts.cursor_exists,
             read_only_or_select: facts.read_only_or_select,
             connection_id: facts.connection_id,
+            ttl_job,
         })
+    }
+}
+
+/// Go `isStatementRUTTLJob`: a TTL job's own scan, delete or commit.
+fn is_statement_ru_ttl_job(vars: &tidb_variable::SessionVars) -> bool {
+    vars.restricted_sql && vars.request_source_type == tidb_kv::INTERNAL_TXN_TTL && !vars.ttl_job_id.is_empty()
+}
+
+/// Go `TestStatementRUTTLJobEligibility`'s cases.
+#[cfg(test)]
+#[test]
+fn test_statement_ru_ttl_job_eligibility() {
+    for (restricted, source, job_id, ttl) in [
+        (true, tidb_kv::INTERNAL_TXN_TTL, "job-1", true),
+        (true, tidb_kv::INTERNAL_TXN_TTL, "", false),
+        (true, tidb_kv::INTERNAL_TXN_OTHERS, "job-1", false),
+        (false, tidb_kv::INTERNAL_TXN_TTL, "job-1", false),
+    ] {
+        let mut vars = tidb_variable::SessionVars::default();
+        vars.restricted_sql = restricted;
+        vars.request_source_type = std::borrow::Cow::Borrowed(source);
+        vars.ttl_job_id = job_id.to_owned();
+        assert_eq!(is_statement_ru_ttl_job(&vars), ttl, "{restricted} {source} {job_id}");
     }
 }
 

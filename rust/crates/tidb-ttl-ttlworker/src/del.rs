@@ -217,6 +217,7 @@ impl TtlDeleteTask {
         let mut retry_rows: Vec<Vec<Datum>> = Vec::new();
         let mut left_rows: &[Vec<Datum>] = &self.rows;
         let se = new_table_session(raw_se, &self.tbl, &self.expire);
+        let sql_ctx = tidb_ttl::session::with_job_context(ctx, &self.job_id);
         while !left_rows.is_empty() && ctx.err().is_none() {
             let max_batch = tidb_vardef::TTL_DELETE_BATCH_SIZE.load(Ordering::SeqCst);
             let del_batch;
@@ -253,7 +254,7 @@ impl TtlDeleteTask {
             tracer.enter_phase(PHASE_OTHER);
 
             let sql_start = Instant::now();
-            let (_, need_retry, err) = se.execute_sql_with_check(ctx, tracer, &sql);
+            let (_, need_retry, err) = se.execute_sql_with_check(&sql_ctx, tracer, &sql);
             let sql_interval = sql_start.elapsed();
             if let Some(mut err) = err {
                 DELETE_ERROR_DURATION.observe(sql_interval.as_secs_f64());

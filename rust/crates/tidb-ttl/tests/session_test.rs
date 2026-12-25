@@ -87,6 +87,9 @@ impl ResultRow for NoRow {
 /// The scripted stand-in for `sessionctx.Context`.
 struct MockContext {
     executed: Mutex<Vec<String>>,
+    /// Go `SessionVars.TTLJobID`, and its value at each statement.
+    ttl_job_id: Mutex<String>,
+    statement_job_ids: Mutex<Vec<String>>,
     /// SQL text that must fail, with the error it fails with.
     fail_on: Option<(String, String)>,
     session_time_zone: Option<TimeZone>,
@@ -103,6 +106,8 @@ impl MockContext {
     fn new() -> Self {
         Self {
             executed: Mutex::new(Vec::new()),
+            ttl_job_id: Mutex::default(),
+            statement_job_ids: Mutex::default(),
             fail_on: None,
             session_time_zone: Some(shanghai()),
             global_time_zone_var: "UTC".to_owned(),
@@ -136,6 +141,10 @@ impl SessionContext for MockContext {
     }
     fn get_session_vars(&self) -> &Self::SessionVars {
         &self.session_vars
+    }
+
+    fn swap_ttl_job_id(&self, job_id: String) -> String {
+        std::mem::replace(&mut self.ttl_job_id.lock().unwrap(), job_id)
     }
 
     fn get_global_system_var(&self, _name: &str) -> Result<String, SessionError> {
@@ -185,6 +194,8 @@ impl tidb_sqlexec::SqlExecutor for MockContext {
             .and_then(tikv_client::util::request_source_value)
             .expect("ExecuteSQL names its source");
         assert_eq!(source.source_type, "TTL");
+        let job_id = self.ttl_job_id.lock().unwrap().clone();
+        self.statement_job_ids.lock().unwrap().push(job_id);
         // Go `executeStmtImpl`'s `if err := ctx.Err(); err != nil { return nil, err }`.
         if let Some(err) = ctx.err() {
             return Err(err.to_string().into());
@@ -437,6 +448,32 @@ fn test_session_execute_sql_honors_the_callers_context() {
     let err = se.execute_sql(&ctx, "SET @@x=1", &[]).unwrap_err();
     assert_eq!(err.to_string(), "context canceled");
     assert!(se.context().executed().is_empty());
+}
+
+/// Go `TestTTLJobRUAttribution`: a statement runs under its context's job,
+/// also when it fails; a transaction's BEGIN, body, COMMIT and ROLLBACK do;
+/// and the session keeps no job afterwards.
+#[test]
+fn test_session_statements_run_under_their_contexts_job() {
+    let mut context = MockContext::new();
+    context.fail_on = Some(("bad".to_owned(), "injected".to_owned()));
+    let se = TtlSession::new(context, Box::new(|| {}));
+    let background = tidb_gocontext::Context::background();
+    let job = tidb_ttl::session::with_job_context(&background, "job-1");
+    se.execute_sql(&background, "meta", &[]).unwrap();
+    se.execute_sql(&job, "scan", &[]).unwrap();
+    se.execute_sql(&tidb_ttl::session::with_job_context(&job, ""), "meta", &[]).unwrap();
+    se.run_in_txn(&job, &mut || se.execute_sql(&job, "delete", &[]).map(|_| ()), TxnMode::OPTIMISTIC, None)
+        .unwrap();
+    se.run_in_txn(&job, &mut || se.execute_sql(&job, "bad", &[]).map(|_| ()), TxnMode::OPTIMISTIC, None)
+        .unwrap_err();
+    assert_eq!(*se.context().ttl_job_id.lock().unwrap(), "");
+    let executed = se.context().executed();
+    assert_eq!(executed.last().map(String::as_str), Some("ROLLBACK"));
+    let job_ids = se.context().statement_job_ids.lock().unwrap().clone();
+    assert_eq!(job_ids[..3], ["", "job-1", ""]);
+    // BEGIN, delete, COMMIT; BEGIN, bad, ROLLBACK.
+    assert_eq!(job_ids[3..], ["job-1"; 6]);
 }
 
 /// `Now` reports the session location.

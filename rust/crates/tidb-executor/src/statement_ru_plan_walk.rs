@@ -1404,6 +1404,8 @@ pub struct StatementRuFinish<'a> {
     pub read_only_or_select: bool,
     /// Go `SessionVars.ConnectionID`.
     pub connection_id: u64,
+    /// Go `owner.ttlJobAtInstall`: the RU also counts as a TTL job's.
+    pub ttl_job: bool,
 }
 
 /// Go `classifyStatementRUPlan` over the executed plan and the statement's
@@ -1515,6 +1517,7 @@ pub fn finish_statement_ru(finish: &StatementRuFinish<'_>) -> f64 {
         }
         return 0.0;
     }
+    finalized.ttl_job = finish.ttl_job;
     crate::statement_ru_result::publish_statement_ru_finalized_snapshot(None, finish.connection_id, &finalized);
     finalized.result.total_ru
 }

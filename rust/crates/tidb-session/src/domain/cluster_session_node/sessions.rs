@@ -762,7 +762,7 @@ fn materialize_on(
 > {
     let mut result = session.reborrow().execute(sql).map_err(super::boxed_sql_query_error)?;
     let source = result.source();
-    let fields = source.fields()?;
+    let fields = stats_result_fields(source.fields()?, source.field_types());
     let mut rows = Vec::new();
     loop {
         let batch = source.next_batch(1024)?;
@@ -773,18 +773,26 @@ fn materialize_on(
     }
     source.finish()?;
     source.close()?;
-    Ok((rows, stats_result_fields(fields)))
+    Ok((rows, fields))
 }
 
+/// Go `colNames2ResultFields`: each field has its column's `RetType`, which
+/// `native` holds; without it, the type the wire metadata describes.
 pub(crate) fn stats_result_fields(
     fields: Vec<tidb_executor::adapter::ResultFieldMetadata>,
+    native: &[tidb_datatype::FieldType],
 ) -> Vec<tidb_resolve::ResultFieldRef> {
+    let native = (native.len() == fields.len()).then_some(native);
     fields
         .into_iter()
-        .map(|field| {
+        .enumerate()
+        .map(|(index, field)| {
             let model_column = tidb_model::GoShared::new(tidb_model::ColumnInfo {
                 name: tidb_ast::CiString::new(field.org_name.clone()),
-                field_type: crate::domain::pipeline_session::field_type_of(&field.field_type),
+                field_type: native.map_or_else(
+                    || crate::domain::pipeline_session::field_type_of(&field.field_type),
+                    |native| native[index].clone(),
+                ),
                 ..tidb_model::ColumnInfo::default()
             });
             tidb_model::GoShared::new(tidb_resolve::ResultField {

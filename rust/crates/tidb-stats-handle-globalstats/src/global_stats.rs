@@ -29,7 +29,7 @@ use tidb_model::TableInfo;
 use tidb_sqlexec::SqlExecError;
 use tidb_sqlkiller::SqlKiller;
 use tidb_stats::histogram::Histogram;
-use tidb_stats::{CmsSketch, FmSketch, PartitionNdvMerger, StatsLoadedStatus, TopN};
+use tidb_stats::{FmSketch, PartitionNdvMerger, StatsLoadedStatus, TopN};
 use tidb_stats_handle_storage::cluster_stats_load::ClusterStatsItem;
 use tidb_stats_handle_storage::read;
 use tidb_stats_handle_storage::stats_read_writer::{self, StatsSessionPool};
@@ -56,8 +56,6 @@ pub struct GlobalStatsInfo {
 pub struct GlobalStats {
     /// Go `Hg`.
     pub hg: Vec<Option<Histogram>>,
-    /// Go `Cms`.
-    pub cms: Vec<Option<CmsSketch>>,
     /// Go `TopN`.
     pub topn: Vec<Option<TopN>>,
     /// Go `MissingPartitionStats`.
@@ -74,7 +72,6 @@ pub struct GlobalStats {
 fn new_global_stats(hist_count: usize) -> GlobalStats {
     GlobalStats {
         hg: vec![None; hist_count],
-        cms: vec![None; hist_count],
         topn: vec![None; hist_count],
         missing_partition_stats: Vec::new(),
         num: hist_count,
@@ -214,7 +211,7 @@ pub fn write_global_stats_to_storage(
             load_status: StatsLoadedStatus::full_load(),
             histogram: hg,
             topn: global_stats.topn[i].clone(),
-            cms: global_stats.cms[i].clone(),
+            cms: None,
             fm_sketch: None,
         };
         result = stats_read_writer::save_col_or_idx_stats_to_storage(
@@ -271,7 +268,8 @@ type MergeItem<T> = (usize, T);
 
 /// Go `statsWrapper`: one column or index in every partition.
 struct StatsWrapper {
-    all_hg: Vec<Histogram>,
+    /// `None` for a partition whose histogram row is gone.
+    all_hg: Vec<Option<Histogram>>,
     all_topn: Vec<Option<TopN>>,
     /// Go `missedNotNull`: the non-NULL rows of the partitions whose TopN and
     /// histogram are empty. Only their sketches count these rows.
@@ -279,7 +277,7 @@ struct StatsWrapper {
 }
 
 /// Go `globalStatsMerger`: an IO worker loads each partition's FM sketches,
-/// CM sketches, histograms and TopNs, and a CPU worker merges them.
+/// histograms and TopNs, and a CPU worker merges them.
 struct GlobalStatsMerger<'a> {
     global_table_info: &'a TableInfo,
     global_stats: GlobalStats,
@@ -420,13 +418,11 @@ impl<'a> GlobalStatsMerger<'a> {
         sctx: &dyn StatsSessionContext,
         is_index: bool,
         fmsketch: Sender<MergeItem<Option<FmSketch>>>,
-        cmsketch: Sender<MergeItem<Option<CmsSketch>>>,
         histogram_and_topn: Sender<MergeItem<StatsWrapper>>,
         io_worker_exit_when_err: &AtomicBool,
     ) -> Result<(), GlobalStatsError> {
         let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), GlobalStatsError> {
             self.load_fmsketch(sctx, is_index, fmsketch)?;
-            self.load_cmsketch(sctx, is_index, cmsketch)?;
             tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/globalstats/PanicSameTime", |value| {
                 if value.as_bool() == Some(true) {
                     tidb_goruntime::proc::sleep(std::time::Duration::from_secs(1));
@@ -478,30 +474,6 @@ impl<'a> GlobalStatsMerger<'a> {
         Ok(())
     }
 
-    /// Go `loadCMsketch`.
-    fn load_cmsketch(
-        &self,
-        sctx: &dyn StatsSessionContext,
-        is_index: bool,
-        cmsketch: Sender<MergeItem<Option<CmsSketch>>>,
-    ) -> Result<(), GlobalStatsError> {
-        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/globalstats/PanicInIOWorker");
-        for i in 0..self.global_stats.num {
-            for partition_id in &self.partition_ids {
-                if self.skipped(i, *partition_id) {
-                    continue;
-                }
-                let sketch = read::cm_sketch_from_storage(sctx, *partition_id, is_index, self.hist_ids[i])
-                    .map_err(GlobalStatsError::Exec)?;
-                if cmsketch.send((i, sketch)).is_err() {
-                    tidb_stats_handle_logutil::stats_logger().warn("ioWorker detects CPUWorker has exited", &[]);
-                    return Ok(());
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Go `loadHistogramAndTopN`.
     fn load_histogram_and_topn(
         &self,
@@ -509,6 +481,7 @@ impl<'a> GlobalStatsMerger<'a> {
         is_index: bool,
         histogram_and_topn: Sender<MergeItem<StatsWrapper>>,
     ) -> Result<(), GlobalStatsError> {
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/globalstats/PanicInIOWorker");
         let mut injected = None;
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/globalstats/ErrorSameTime", |value| {
             if value.as_bool() == Some(true) {
@@ -528,16 +501,10 @@ impl<'a> GlobalStatsMerger<'a> {
                     continue;
                 }
                 let hist = read::load_histogram(sctx, *partition_id, is_index, self.hist_ids[i], self.global_table_info)
-                    .map_err(GlobalStatsError::Exec)?
-                    .ok_or_else(|| {
-                        GlobalStatsError::Other(format!(
-                            "histogram {} disappeared from partition {partition_id}",
-                            self.hist_ids[i]
-                        ))
-                    })?;
+                    .map_err(GlobalStatsError::Exec)?;
                 let t = read::top_n_from_storage(sctx, *partition_id, is_index, self.hist_ids[i])
                     .map_err(GlobalStatsError::Exec)?;
-                if top_n_hist_not_null(Some(&hist), t.as_ref()) == 0 {
+                if top_n_hist_not_null(hist.as_ref(), t.as_ref()) == 0 {
                     missed_not_null += self.sketch_not_null.get(&(self.hist_ids[i], *partition_id)).copied().unwrap_or(0);
                 }
                 hists.push(hist);
@@ -566,7 +533,6 @@ impl<'a> GlobalStatsMerger<'a> {
         session: &MergeSession<'_, TZ>,
         is_index: bool,
         fmsketch: Receiver<MergeItem<Option<FmSketch>>>,
-        cmsketch: Receiver<MergeItem<Option<CmsSketch>>>,
         histogram_and_topn: Receiver<MergeItem<StatsWrapper>>,
         io_worker_exit_when_err: &AtomicBool,
     ) -> Result<(), GlobalStatsError> {
@@ -581,7 +547,6 @@ impl<'a> GlobalStatsMerger<'a> {
                 self.sampled_ndv.push(merger.sampled());
             }
             drop(ndv_mergers);
-            self.deal_cm_sketch(&cmsketch)?;
             tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/globalstats/PanicSameTime", |value| {
                 if value.as_bool() == Some(true) {
                     tidb_goruntime::proc::sleep(std::time::Duration::from_secs(1));
@@ -602,28 +567,6 @@ impl<'a> GlobalStatsMerger<'a> {
             ndv_mergers[idx].merge(item);
         }
         ndv_mergers
-    }
-
-    /// Go `dealCMSketch`.
-    /// A closed channel ends it, as Go's closed `cmsketch` or
-    /// `ioWorkerExitWhenErrChan` does: the IO worker drops its sender either
-    /// way.
-    fn deal_cm_sketch(&mut self, cmsketch: &Receiver<MergeItem<Option<CmsSketch>>>) -> Result<(), GlobalStatsError> {
-        let mut injected = false;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/globalstats/dealCMSketchErr", |value| injected = value.as_bool() == Some(true));
-        if injected {
-            return Err(GlobalStatsError::Other("dealCMSketch returned error".to_owned()));
-        }
-        while let Ok((idx, item)) = cmsketch.recv() {
-            let Some(item) = item else { continue };
-            match &mut self.global_stats.cms[idx] {
-                Some(destination) => destination
-                    .merge(&item)
-                    .map_err(|error| GlobalStatsError::Other(error.to_string()))?,
-                slot @ None => *slot = Some(item),
-            }
-        }
-        Ok(())
     }
 
     /// Go `dealHistogramAndTopN`.
@@ -655,7 +598,7 @@ impl<'a> GlobalStatsMerger<'a> {
             let hist_id = self.hist_ids[idx];
             let unique = tidb_stats::index::unique_by_local_index(self.global_table_info, is_index, hist_id);
             let ndv = if unique {
-                unique_global_ndv(&wrapper.all_hg, self.global_stats.count)
+                unique_global_ndv(wrapper.all_hg.iter().flatten(), self.global_stats.count)
             } else {
                 self.global_stats_ndv[idx]
             };
@@ -673,7 +616,7 @@ impl<'a> GlobalStatsMerger<'a> {
                     .ok_or_else(|| GlobalStatsError::Other(format!("unknown analyzed column ID {hist_id}")))?
             };
             // Combined TopN + histogram merge.
-            let all_hg: Vec<Option<&Histogram>> = wrapper.all_hg.iter().map(Some).collect();
+            let all_hg: Vec<Option<&Histogram>> = wrapper.all_hg.iter().map(Option::as_ref).collect();
             let all_topn: Vec<Option<&TopN>> = wrapper.all_topn.iter().map(Option::as_ref).collect();
             let (topn, mut hist) = tidb_stats::histogram::merge_part_top_n_and_hist_to_global(
                 session.timezone,
@@ -740,7 +683,6 @@ impl<'a> GlobalStatsMerger<'a> {
     ) -> Result<(), GlobalStatsError> {
         // These capacities are Go's channel sizes.
         let (fm_sender, fm_receiver) = bounded(5);
-        let (cms_sender, cms_receiver) = bounded(5);
         let (hist_sender, hist_receiver) = bounded(0);
         let io_worker_exit_when_err = AtomicBool::new(false);
         let mut cpu_merger = GlobalStatsMerger {
@@ -776,9 +718,9 @@ impl<'a> GlobalStatsMerger<'a> {
             let flag = &io_worker_exit_when_err;
             let merger = &mut cpu_merger;
             let cpu = scope.spawn(tidb_cpuprofile::labels::inherit(move || {
-                merger.cpu_worker(session, is_index, fm_receiver, cms_receiver, hist_receiver, flag)
+                merger.cpu_worker(session, is_index, fm_receiver, hist_receiver, flag)
             }));
-            let io_result = io_view.io_worker(sctx, is_index, fm_sender, cms_sender, hist_sender, flag);
+            let io_result = io_view.io_worker(sctx, is_index, fm_sender, hist_sender, flag);
             let cpu_result = cpu
                 .join()
                 .unwrap_or_else(|panic| Err(GlobalStatsError::Other(tidb_goruntime::recovered::sprint(&*panic))));

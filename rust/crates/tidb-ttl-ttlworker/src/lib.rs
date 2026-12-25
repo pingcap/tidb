@@ -249,6 +249,10 @@ impl tidb_ttl::session::SessionContext for SctxRef {
         self.0.get_session_vars()
     }
 
+    fn swap_ttl_job_id(&self, job_id: String) -> String {
+        self.0.swap_ttl_job_id(job_id)
+    }
+
     fn get_global_system_var(&self, name: &str) -> tidb_ttl::session::Result<String> {
         self.0.get_global_system_var(name)
     }

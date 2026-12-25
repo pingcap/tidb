@@ -414,6 +414,7 @@ impl TtlScanTask {
         }
         .map_err(|err| err.to_string())?;
 
+        let sql_ctx = tidb_ttl::session::with_job_context(scan_ctx, self.task.job_id());
         let mut retry_sql = String::new();
         let mut retry_times = 0;
         let mut last_result: Vec<Vec<Datum>> = Vec::new();
@@ -443,7 +444,7 @@ impl TtlScanTask {
             }
 
             let sql_start = std::time::Instant::now();
-            let (rows, retryable, sql_err) = sess.execute_sql_with_check(scan_ctx, tracer, &sql);
+            let (rows, retryable, sql_err) = sess.execute_sql_with_check(&sql_ctx, tracer, &sql);
             let select_interval = sql_start.elapsed();
             if let Some(sql_err) = sql_err {
                 SELECT_ERROR_DURATION.observe(select_interval.as_secs_f64());

@@ -390,11 +390,6 @@ pub static CIRCUIT_BREAKER_PD_METADATA_ERROR_RATE_THRESHOLD_RATIO: AtomicU64 =
 /// Go `vardef.RunAutoAnalyze`, the process-wide auto-analyze enable switch.
 pub static RUN_AUTO_ANALYZE: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_ENABLE_AUTO_ANALYZE);
 
-/// Go `vardef.EnableAutoAnalyzePriorityQueue`, the process-wide scheduler
-/// mode switch consulted by auto-analyze concurrency validation.
-pub static ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE: AtomicBool =
-    AtomicBool::new(defaults::DEF_TIDB_ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE);
-
 /// Go `vardef.GCMaxWaitTime`, in seconds, stored by `tidb_gc_max_wait_time`'s
 /// `SetGlobal`.
 pub static GC_MAX_WAIT_TIME: AtomicI64 = AtomicI64::new(defaults::DEF_TIDB_GC_MAX_WAIT_TIME);

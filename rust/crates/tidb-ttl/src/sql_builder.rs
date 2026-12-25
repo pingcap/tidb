@@ -19,6 +19,7 @@ use std::fmt::Write as _;
 
 use tidb_parser_format::{RestoreCtx, RestoreFlags, RestoreWriter};
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+use tidb_hack::raw_bytes;
 use tidb_timer::go_time::GoTime;
 use tidb_model::ColumnInfo;
 use tidb_sqlescape::escape_string;
@@ -65,13 +66,9 @@ fn write_hex<W: RestoreWriter>(ctx: &mut RestoreCtx<W>, datum: &Datum) {
 
 /// Go `writeDatum`.
 ///
-/// The escaped-string branch is where Go writes raw bytes into a
-/// `strings.Builder`. Rust's `RestoreCtx` writes through `std::fmt::Write`, so
-/// a value that is not valid UTF-8 after escaping — reachable only for a
-/// non-binary `latin1`-style column holding arbitrary bytes — is reported as an
-/// error here instead of being emitted verbatim. Every binary-flagged and
-/// blob-typed column already takes the hex branch above, so no TTL key column
-/// that the scan/delete paths build reaches this case.
+/// Go writes a string key's bytes raw, whatever they are; SQL text here
+/// carries each byte that is not UTF-8 as its [`raw_bytes`] escape, which the
+/// parser reads back as that byte.
 fn write_datum<W: RestoreWriter>(
     ctx: &mut RestoreCtx<W>,
     datum: &Datum,
@@ -99,16 +96,7 @@ fn write_datum<W: RestoreWriter>(
                 return Ok(());
             }
             let escaped = escape_string(datum.go_bytes());
-            // Go writes the escaped bytes raw (`d.GetString()` is an
-            // arbitrary byte string), so a non-binary string key column with
-            // non-UTF-8 data (e.g. latin1) yields non-UTF-8 SQL there. This
-            // crate's SQL surface is `&str` end to end, and a lossy
-            // conversion would build a DELETE that targets the wrong rows,
-            // so the build fails loudly instead.
-            let escaped = String::from_utf8(escaped).map_err(|_| {
-                error("the datum is not valid UTF-8 after escaping and cannot be written as text")
-            })?;
-            ctx.write_plain(&format!("'{escaped}'"));
+            ctx.write_plain(&format!("'{}'", raw_bytes::bytes_to_str(&escaped)));
             return Ok(());
         }
         _ => {}
@@ -149,12 +137,12 @@ fn write_value_expr<W: RestoreWriter>(
                 ctx.write_plain("_");
                 ctx.write_keyword(charset);
             }
-            let text = datum_utf8(datum)?;
+            let text = raw_bytes::bytes_to_str(datum.go_bytes());
             // Go replaces `\` with `\\` regardless of NO_BACKSLASH_ESCAPES.
             ctx.write_string(&text.replace('\\', "\\\\"));
         }
         Datum::Bytes(_) => {
-            let text = datum_utf8(datum)?;
+            let text = raw_bytes::bytes_to_str(datum.go_bytes());
             ctx.write_string(&text);
         }
         Datum::Decimal(value) => ctx.write_plain(&value.to_string()),
@@ -175,11 +163,6 @@ fn write_value_expr<W: RestoreWriter>(
         | Datum::MaxValue => return Err(error("Not implemented")),
     }
     Ok(())
-}
-
-fn datum_utf8(datum: &Datum) -> Result<String> {
-    String::from_utf8(datum.go_bytes().to_vec())
-        .map_err(|_| error("the datum is not valid UTF-8 and cannot be written as text"))
 }
 
 /// Go `FormatSQLDatum`.

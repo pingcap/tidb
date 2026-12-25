@@ -2956,6 +2956,7 @@ pub struct StmtContextData {
     /// the materialized view guards read them.
     in_mview_maintenance: bool,
     in_restricted_sql: bool,
+    internal_sql_scan_user_table: bool,
     /// Go master `PlanCtxExtended.mlogCommitTSEstimation`.
     mlog_commit_ts_estimation: Option<tidb_exprctx::MLogCommitTSEstimation>,
     /// The statement snapshot consumed by Go's
@@ -3636,6 +3637,20 @@ context_configuration! {
 
     /// Go ParallelApply's independently cancellable child request context.
     pub fn with_coprocessor_worker_scope(mut self) -> Self { self.memory = StatementMemorySlot(Some(self.memory.get().clone().with_coprocessor_worker_scope())); self }
+
+    /// Sets `@@tidb_opt_cartesian_join_order_threshold` for this statement.
+    #[must_use]
+    pub fn with_cartesian_join_order_threshold(mut self, threshold: f64) -> Self {
+        self.cartesian_join_order_threshold = threshold;
+        self
+    }
+
+    /// Sets the session's `InternalSQLScanUserTable` for this statement.
+    #[must_use]
+    pub fn with_internal_sql_scan_user_table(mut self, internal_sql_scan_user_table: bool) -> Self {
+        self.internal_sql_scan_user_table = internal_sql_scan_user_table;
+        self
+    }
 
     /// Sets the session's `InMViewMaintenance` and `InRestrictedSQL` for
     /// this statement.
@@ -5111,6 +5126,7 @@ statement_context_fields! {
                 tidb_vardef::defaults::DEF_OPT_CARTESIAN_JOIN_ORDER_THRESHOLD,
             in_mview_maintenance: false,
             in_restricted_sql: false,
+            internal_sql_scan_user_table: false,
             mlog_commit_ts_estimation: None,
             index_lookup_push_down_session:
                 IndexLookupPushDownSession::default(),
@@ -6930,6 +6946,12 @@ impl StmtContext {
         self.cartesian_join_order_threshold
     }
 
+    /// Go `SessionVars.InternalSQLScanUserTable`.
+    #[must_use]
+    pub fn internal_sql_scan_user_table(&self) -> bool {
+        self.internal_sql_scan_user_table
+    }
+
     /// The statement's snapshot of Go `SessionVars.EnableAdvancedJoinHint`.
     #[must_use]
     pub fn enable_advanced_join_hint(&self) -> bool {
@@ -7731,6 +7753,14 @@ impl StmtContext {
     #[must_use]
     pub fn with_tiflash_engine_removed_due_to_strict_sql_mode(mut self) -> Self {
         self.tiflash_engine_removed_due_to_strict_sql_mode = true;
+        self
+    }
+
+    /// Go `GeneratePlanCacheStmtWithAST` builds the plan without `Optimize`,
+    /// which is what sets `TiFlashEngineRemovedDueToStrictSQLMode`.
+    #[must_use]
+    pub fn without_optimize_engine_removal(mut self) -> Self {
+        self.tiflash_engine_removed_due_to_strict_sql_mode = false;
         self
     }
 

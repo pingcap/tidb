@@ -118,6 +118,37 @@ fn statement_ru_reaches_the_terminal_for_reads_writes_and_commit() {
     assert!(tidb_metrics::ru_v2::RUV2_BY_SQL_TYPE.with_label_values(&["commit"]).get() > commit_before);
 }
 
+/// Go `TestTTLJobRUAttribution`'s counters: a TTL job's restricted statement
+/// adds its RU to the total and to the TTL counter; without a job, or from
+/// another internal source, it adds to neither.
+#[test]
+fn a_ttl_jobs_statements_count_as_statement_ru() {
+    if !tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
+    let _formula = use_formula(&unit_formula());
+    let mut session = Session::new();
+    run(&mut session, "create table ttl_ru (id int primary key, v int)");
+    run(&mut session, "insert into ttl_ru values (1, 10), (2, 20)");
+    session.set_restricted_sql(true);
+    let counters = || (tidb_metrics::ru_v2::RUV2_TOTAL.get(), tidb_metrics::ru_v2::RUV2_TTL_TOTAL.get());
+    for (source, job_id, sql, counted) in [
+        (tidb_kv::INTERNAL_TXN_TTL, "", "select * from ttl_ru", false),
+        (tidb_kv::INTERNAL_TXN_OTHERS, "job-1", "select * from ttl_ru", false),
+        (tidb_kv::INTERNAL_TXN_TTL, "job-1", "select * from ttl_ru", true),
+        (tidb_kv::INTERNAL_TXN_TTL, "job-1", "delete from ttl_ru where id = 1", true),
+    ] {
+        session.set_internal_request_source(source);
+        session.vars.ttl_job_id = job_id.to_owned();
+        let before = counters();
+        run(&mut session, sql);
+        let after = counters();
+        let (total, ttl) = (after.0 - before.0, after.1 - before.1);
+        assert_eq!(total > 0.0, counted, "{source} {job_id:?} {sql}: {total}");
+        assert!((total - ttl).abs() < 1e-9, "{source} {job_id:?} {sql}: {total} {ttl}");
+    }
+}
+
 /// Go `tests/integrationtest/r/executor/ru_write_units.result`: the
 /// replay cannot compare EXPLAIN ANALYZE rows, so the RU rows are pinned
 /// here: the recorded ones, zero under the default formulas, and those of

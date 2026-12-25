@@ -138,6 +138,8 @@ pub trait OptimizeContext:
     fn tidb_opt_enable_advanced_join_reorder(&self) -> bool;
     /// Go `SessionVars.CartesianJoinOrderThreshold`.
     fn cartesian_join_order_threshold(&self) -> f64;
+    /// Go `SessionVars.InternalSQLScanUserTable`.
+    fn internal_sql_scan_user_table(&self) -> bool;
     /// Go `SessionVars.TiDBOptJoinReorderThroughProj`.
     fn tidb_opt_join_reorder_through_proj(&self) -> bool;
     /// Go `SessionVars.TiDBOptJoinReorderThroughSel`.
@@ -246,12 +248,19 @@ pub fn adjust_optimization_flags<C: OptimizeContext>(mut flags: u64, ctx: &C) ->
             | flags::FULL_TEXT_INDEX_RESOLVE_PROJECTION
             | flags::FULL_TEXT_INDEX_RESOLVE_REJECT;
     }
-    // Go enables both statistics rules for every ordinary (non-restricted)
-    // statement; the builder never owns these flags because they are
-    // session/execution policy, not AST shape.
-    flags |= flags::COLLECT_PREDICATE_COLUMNS_POINT | flags::SYNC_WAIT_STATS_LOAD_POINT;
+    // Restricted SQL takes part in the statistics rules only when it scans
+    // user tables, as a TTL scan and a materialized view log scan do. The
+    // builder never owns these flags because they are session/execution
+    // policy, not AST shape.
+    if !tidb_exprctx::Columns::in_restricted_sql(ctx) || ctx.internal_sql_scan_user_table() {
+        flags |= flags::COLLECT_PREDICATE_COLUMNS_POINT | flags::SYNC_WAIT_STATS_LOAD_POINT;
+    }
     // A second column-prune pass whenever a rule after column pruning runs.
-    crate::rule::add_second_column_prune(flags)
+    // The wait point is also where every source gets its base statistics, Go
+    // `initStats`, which Go runs for any statement. Without
+    // `COLLECT_PREDICATE_COLUMNS_POINT` nothing was requested and it waits
+    // for nothing.
+    crate::rule::add_second_column_prune(flags) | flags::SYNC_WAIT_STATS_LOAD_POINT
 }
 
 /// Go `DoOptimize`'s logical half over a built plan.
@@ -269,6 +278,8 @@ pub fn optimize_logical<C: OptimizeContext>(
     plan_ids: &PlanIdAllocator,
     column_ids: &ColumnIdAllocator,
 ) -> Result<LogicalPlan, PlanError> {
+    // Go `IsUseCache()`: false once building the plan has skipped the cache.
+    let use_plan_cache = use_plan_cache && tidb_exprctx::Columns::use_plan_cache(ctx);
     let flags = if ctx.static_partition_prune() {
         flags
     } else {
@@ -1142,7 +1153,7 @@ impl StatementUsedStats<'_> {
                     !status.stats_initialized() || status.is_load_needed()
                 })
         };
-        if load_needed && !tidb_exprctx::Columns::in_restricted_sql(self.context) {
+        if load_needed && !hist_coll.cannot_trigger_load && !tidb_exprctx::Columns::in_restricted_sql(self.context) {
             tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS.insert(
                 tidb_model::TableItemID {
                     table_id: hist_coll.physical_id,
@@ -1639,6 +1650,46 @@ mod predicate_column_tests {
                 .predicate_loaded_items(&source, Some(&statistics))
                 .is_none()
         );
+    }
+
+    /// Go `adjustOptimizationFlags`: restricted SQL takes part in the
+    /// statistics rules only when it scans user tables.
+    #[test]
+    fn restricted_sql_skips_the_statistics_rules_unless_it_scans_user_tables() {
+        let collect = flags::COLLECT_PREDICATE_COLUMNS_POINT;
+        for (restricted, scan_user_table, expected) in [(false, false, collect), (true, false, 0), (true, true, collect)] {
+            let context = tidb_sessionctx::StmtContext::default()
+                .with_mview_maintenance(false, restricted)
+                .with_internal_sql_scan_user_table(scan_user_table);
+            let adjusted = adjust_optimization_flags(0, &context);
+            assert_eq!(adjusted & collect, expected, "{restricted} {scan_user_table}");
+            // The point that attaches the base statistics stays.
+            assert_ne!(adjusted & flags::SYNC_WAIT_STATS_LOAD_POINT, 0);
+        }
+    }
+
+    /// Go `IndexStatsIsInvalid` / `ColumnStatsIsInvalid`: an item that is not
+    /// loaded is queued, unless `HistColl.CanNotTriggerLoad`.
+    #[test]
+    fn unloaded_items_are_queued_unless_the_collection_cannot_trigger_loading() {
+        let catalog = tidb_infoschema_perfschema::mock_catalog();
+        let context = tidb_sessionctx::StmtContext::default();
+        let recorder = StatementUsedStats { catalog: &catalog, context: &context };
+        let needed = &tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS;
+        for (table_id, cannot_trigger_load) in [(9_110_701, false), (9_110_702, true)] {
+            let mut statistics = tidb_stats::Table::from_analyzed_items(table_id, 10, 0, [], []);
+            statistics.hist_coll.cannot_trigger_load = cannot_trigger_load;
+            for is_index in [false, true] {
+                recorder.queue_unloaded_item(Some(&statistics), 1, is_index);
+                let queued: Vec<_> = needed
+                    .all_items()
+                    .into_iter()
+                    .filter(|item| item.table_item_id.table_id == table_id && item.table_item_id.is_index == is_index)
+                    .collect();
+                assert_eq!(queued.len(), usize::from(!cannot_trigger_load));
+                queued.iter().for_each(|item| needed.delete(item.table_item_id));
+            }
+        }
     }
 
     /// Go `recordUsedItemStatsStatus` reads the item from the collection the

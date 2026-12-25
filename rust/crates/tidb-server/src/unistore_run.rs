@@ -77,6 +77,7 @@ pub fn run_unistore_cluster_session(
         _tiflash_replica_poll,
     } = stack;
     factory.start_stats_usage_workers(config.stats_lease);
+    factory.start_auto_analyze_worker(config.stats_lease);
     factory.start_analyze_jobs_cleanup_worker(config.stats_lease);
     // Go `BootstrapSession`: the expression push-down and optimizer rule
     // blacklists load before telemetry starts.
@@ -90,6 +91,8 @@ pub fn run_unistore_cluster_session(
     // Go `BootstrapSession`: the plan replayer handle and the dump-file GC
     // loop.
     tidb_session::domain::cluster_session_node::start_plan_replayer_handle(&factory);
+    // Go `BootstrapSession`: `doBootstrapSQLFile`.
+    tidb_session::domain::cluster_session_node::bootstrap_sql_file(&factory);
     tidb_session::domain::cluster_session_node::setup_extract_handle(&factory);
     // Go `BootstrapSession`: after the statistics loops.
     factory.setup_workload_based_learning_worker();

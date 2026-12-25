@@ -357,6 +357,14 @@ fn parse_opt_ordering_idx_sel_ratio(value: &str) -> f64 {
     crate::varsutil::parse_float(value).unwrap_or(0.01)
 }
 
+pub(crate) fn registry_cartesian_join_order_threshold() -> f64 {
+    parse_cartesian_join_order_threshold(&registry_default("tidb_opt_cartesian_join_order_threshold"))
+}
+
+fn parse_cartesian_join_order_threshold(value: &str) -> f64 {
+    crate::varsutil::parse_float(value).unwrap_or(tidb_vardef::defaults::DEF_OPT_CARTESIAN_JOIN_ORDER_THRESHOLD)
+}
+
 pub(crate) fn registry_index_join_max_scan_rows_ratio() -> f64 {
     parse_index_join_max_scan_rows_ratio(&registry_default("tidb_opt_index_join_max_scan_rows_ratio"))
 }
@@ -1363,6 +1371,18 @@ impl SessionVars {
     #[must_use]
     pub const fn opt_ordering_idx_sel_ratio(&self) -> f64 {
         self.opt_ordering_idx_sel_ratio
+    }
+
+    /// Go `tidb_opt_cartesian_join_order_threshold`'s `SetSession`.
+    pub(crate) fn set_session_cartesian_join_order_threshold(&mut self, value: &str) -> Result<(), VarError> {
+        self.cartesian_join_order_threshold = parse_cartesian_join_order_threshold(value);
+        Ok(())
+    }
+
+    /// Go `SessionVars.CartesianJoinOrderThreshold` (`tidb_opt_cartesian_join_order_threshold`).
+    #[must_use]
+    pub const fn cartesian_join_order_threshold(&self) -> f64 {
+        self.cartesian_join_order_threshold
     }
 
     /// Go `tidb_opt_index_join_max_scan_rows_ratio`'s `SetSession`.

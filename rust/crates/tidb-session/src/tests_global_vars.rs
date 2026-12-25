@@ -1336,75 +1336,56 @@ fn statements_parse_under_the_sessions_parser_config() {
     session.run("SELECT rank FROM w").unwrap();
 }
 
-/// Go `TestTiDBAutoAnalyzeConcurrencyValidation`: concurrency writes require
-/// both process-wide auto-analyze switches, then publish the validated value
-/// to the scheduler-facing atomic when the prerequisites are enabled.
+/// Go `TestTiDBAutoAnalyzeConcurrencyValidation`: a concurrency write needs
+/// auto analyze enabled, then publishes the value to the scheduler.
 #[test]
-fn auto_analyze_concurrency_requires_enabled_scheduler() {
-    struct RestoreAutoAnalyze {
-        run: bool,
-        priority_queue: bool,
-        concurrency: i64,
-    }
-    impl Drop for RestoreAutoAnalyze {
+fn auto_analyze_concurrency_requires_auto_analyze() {
+    use std::sync::atomic::Ordering::SeqCst;
+    struct Restore(bool, i64);
+    impl Drop for Restore {
         fn drop(&mut self) {
-            tidb_vardef::RUN_AUTO_ANALYZE.store(self.run, std::sync::atomic::Ordering::SeqCst);
-            tidb_vardef::ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE
-                .store(self.priority_queue, std::sync::atomic::Ordering::SeqCst);
-            tidb_vardef::AUTO_ANALYZE_CONCURRENCY
-                .store(self.concurrency, std::sync::atomic::Ordering::SeqCst);
+            tidb_vardef::RUN_AUTO_ANALYZE.store(self.0, SeqCst);
+            tidb_vardef::AUTO_ANALYZE_CONCURRENCY.store(self.1, SeqCst);
         }
     }
 
-    let _restore = RestoreAutoAnalyze {
-        run: tidb_vardef::RUN_AUTO_ANALYZE.load(std::sync::atomic::Ordering::SeqCst),
-        priority_queue: tidb_vardef::ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE
-            .load(std::sync::atomic::Ordering::SeqCst),
-        concurrency: tidb_vardef::AUTO_ANALYZE_CONCURRENCY
-            .load(std::sync::atomic::Ordering::SeqCst),
-    };
+    let _serialised = process_switch_tests();
+    let _restore = Restore(tidb_vardef::RUN_AUTO_ANALYZE.load(SeqCst), tidb_vardef::AUTO_ANALYZE_CONCURRENCY.load(SeqCst));
     let (mut session, _peer, _globals) = two_sessions_sharing_globals();
 
-    session
-        .run("SET GLOBAL tidb_enable_auto_analyze = OFF")
-        .unwrap();
-    assert!(!tidb_vardef::RUN_AUTO_ANALYZE.load(std::sync::atomic::Ordering::SeqCst));
+    session.run("SET GLOBAL tidb_enable_auto_analyze = OFF").unwrap();
     let error = session
         .run("SET GLOBAL tidb_auto_analyze_concurrency = 10")
-        .expect_err("disabled auto-analyze must reject concurrency changes");
-    assert!(error.to_mysql_error().message.contains(
-        "requires both tidb_enable_auto_analyze and tidb_enable_auto_analyze_priority_queue"
-    ));
-
-    session
-        .run("SET GLOBAL tidb_enable_auto_analyze = ON")
-        .unwrap();
-    tidb_vardef::RUN_AUTO_ANALYZE.store(true, std::sync::atomic::Ordering::SeqCst);
-    tidb_vardef::ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE
-        .store(false, std::sync::atomic::Ordering::SeqCst);
-    let error = sysvar::get_sys_var(tidb_vardef::tidb_vars::TIDB_AUTO_ANALYZE_CONCURRENCY)
-        .expect("auto-analyze concurrency is registered")
-        .validate_in_scope("10", sysvar::SCOPE_GLOBAL)
-        .expect_err("disabled priority queue must reject concurrency changes");
-    assert!(
-        matches!(error, sysvar::ValidationError::Refused(message) if message.contains("tidb_enable_auto_analyze_priority_queue=false"))
+        .expect_err("disabled auto-analyze must reject concurrency changes")
+        .to_mysql_error();
+    assert_eq!(
+        (error.code, error.message.as_str()),
+        (1105, "cannot set tidb_auto_analyze_concurrency: requires tidb_enable_auto_analyze to be true")
     );
 
-    tidb_vardef::ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    session
-        .run("SET GLOBAL tidb_auto_analyze_concurrency = 10")
-        .unwrap();
+    session.run("SET GLOBAL tidb_enable_auto_analyze = ON").unwrap();
+    session.run("SET GLOBAL tidb_auto_analyze_concurrency = 10").unwrap();
+    assert_eq!(tidb_vardef::AUTO_ANALYZE_CONCURRENCY.load(SeqCst), 10);
+    assert_eq!(scalar_text(&mut session, "SELECT @@global.tidb_auto_analyze_concurrency"), Some("10".to_owned()));
+}
+
+/// Go `TestEnableAutoAnalyzePriorityQueue`: an older version could save OFF,
+/// which has no effect; the variable refuses OFF.
+#[test]
+fn the_auto_analyze_priority_queue_is_always_on() {
+    let (mut session, _peer, globals) = two_sessions_sharing_globals();
+    globals.set_sys_var("tidb_enable_auto_analyze_priority_queue", "OFF".to_owned());
     assert_eq!(
-        tidb_vardef::AUTO_ANALYZE_CONCURRENCY.load(std::sync::atomic::Ordering::SeqCst),
-        10
+        scalar_text(&mut session, "SELECT @@global.tidb_enable_auto_analyze_priority_queue"),
+        Some("1".to_owned())
     );
+    let error = session
+        .run("SET GLOBAL tidb_enable_auto_analyze_priority_queue = OFF")
+        .expect_err("OFF is refused")
+        .to_mysql_error();
     assert_eq!(
-        scalar_text(
-            &mut session,
-            "SELECT @@global.tidb_auto_analyze_concurrency"
-        ),
-        Some("10".to_owned())
+        error.message,
+        "tidb_enable_auto_analyze_priority_queue has been deprecated and TiDB will always use priority queue to schedule auto analyze"
     );
 }
 

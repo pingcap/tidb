@@ -274,6 +274,10 @@ impl crate::optimizer::OptimizeContext for StmtContext {
     fn tidb_opt_enable_advanced_join_reorder(&self) -> bool {
         StmtContext::tidb_opt_enable_advanced_join_reorder(self)
     }
+    fn internal_sql_scan_user_table(&self) -> bool {
+        StmtContext::internal_sql_scan_user_table(self)
+    }
+
     fn cartesian_join_order_threshold(&self) -> f64 {
         StmtContext::cartesian_join_order_threshold(self)
     }

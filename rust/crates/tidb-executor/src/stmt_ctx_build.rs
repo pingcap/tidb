@@ -114,6 +114,7 @@ pub struct StatementVarSnapshot {
     enable_skew_distinct_agg: bool,
     max_execution_time_ms: u64,
     constraint_check_in_place: bool,
+    cartesian_join_order_threshold: f64,
     index_join_max_scan_rows_ratio: f64,
     allow_projection_push_down: bool,
     allow_distinct_agg_push_down: bool,
@@ -1374,6 +1375,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             enable_skew_distinct_agg: self.session_vars().enable_skew_distinct_agg(),
             max_execution_time_ms: self.session_vars().max_execution_time(),
             constraint_check_in_place: self.session_vars().constraint_check_in_place(),
+            cartesian_join_order_threshold: self.session_vars().cartesian_join_order_threshold(),
             index_join_max_scan_rows_ratio: self.session_vars().index_join_max_scan_rows_ratio(),
             allow_projection_push_down: self.session_vars().allow_projection_push_down(),
             allow_distinct_agg_push_down: self.session_vars().allow_distinct_agg_push_down(),
@@ -1539,14 +1541,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                         |value| tidb_vardef::option_values::tidb_opt_on(&value),
                     )
             },
-            foreign_key_checks: {
-                static IDX: tidb_variable::sysvar::StaticSysVarIndex =
-                    tidb_variable::sysvar::StaticSysVarIndex::new("foreign_key_checks");
-                !matches!(
-                    self.session_vars().system_value_at(IDX.get()).as_deref(),
-                    Ok("OFF") | Ok("off") | Ok("0")
-                )
-            },
+            foreign_key_checks: self.session_vars().foreign_key_checks(),
             allow_remove_auto_inc: {
                 static IDX: tidb_variable::sysvar::StaticSysVarIndex =
                     tidb_variable::sysvar::StaticSysVarIndex::new("tidb_allow_remove_auto_inc");
@@ -2143,6 +2138,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_enable_redact_log(vars.enable_redact_log())
                     .with_string_type_flags(string_type_flags)
                     .with_mview_maintenance(vars.in_mview_maintenance, vars.restricted_sql)
+                    .with_internal_sql_scan_user_table(vars.internal_sql_scan_user_table)
+                    .with_cartesian_join_order_threshold(snapshot.cartesian_join_order_threshold)
                     .with_request_source(session_request_source(vars))
                     .with_kv_exec_counter(self.statement_kv_exec_counter())
                     .with_keys_read(crate::KeysReadBudget::new(
@@ -2251,10 +2248,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         context
     }
 
-    /// Go `SessionVars.ForeignKeyChecks`, read off `@@foreign_key_checks`.
-    /// The registry stores a boolean as `ON`/`OFF`, and an unreadable value
-    /// falls back to the ON default rather than silently disabling the
-    /// checks.
+    /// Go `SessionVars.ForeignKeyChecks`, the session's typed field.
     fn foreign_key_checks(&self) -> bool {
         self.read_statement_vars(|vars| vars.extra.foreign_key_checks)
     }

@@ -1242,28 +1242,21 @@ impl GlobalSysvars {
             .validate_in_scope_with_lookup(&value, scope, Some(&lookup))
             .map_err(|error| validation_var_error(name, &value, error))?;
         let key = name.to_ascii_lowercase();
-        // Go's `tidb_auto_analyze_concurrency` Validation observes the two
-        // current GLOBAL switches. Check the table being written (rather
-        // than process atomics) so a cluster scratch image validates a
-        // statement against its own pending rows and unrelated registries in
-        // parallel tests cannot change the answer mid-write.
-        if key == tidb_vardef::tidb_vars::TIDB_AUTO_ANALYZE_CONCURRENCY {
-            let run_auto_analyze = self.global_bool_value(
+        // Go's `tidb_auto_analyze_concurrency` Validation observes the current
+        // GLOBAL switch. Check the table being written (rather than the
+        // process atomic) so a cluster scratch image validates a statement
+        // against its own pending rows and unrelated registries in parallel
+        // tests cannot change the answer mid-write.
+        if key == tidb_vardef::tidb_vars::TIDB_AUTO_ANALYZE_CONCURRENCY
+            && !self.global_bool_value(
                 tidb_vardef::tidb_vars::TIDB_ENABLE_AUTO_ANALYZE,
                 tidb_vardef::defaults::DEF_TIDB_ENABLE_AUTO_ANALYZE,
-            );
-            let enable_auto_analyze_priority_queue = self.global_bool_value(
-                tidb_vardef::tidb_vars::TIDB_ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE,
-                tidb_vardef::defaults::DEF_TIDB_ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE,
-            );
-            if !run_auto_analyze || !enable_auto_analyze_priority_queue {
-                return Err(tidb_terror::MysqlError::unknown(format!(
-                    "cannot set {}: requires both tidb_enable_auto_analyze and tidb_enable_auto_analyze_priority_queue to be true. Current values: tidb_enable_auto_analyze={}, tidb_enable_auto_analyze_priority_queue={}",
-                    tidb_vardef::tidb_vars::TIDB_AUTO_ANALYZE_CONCURRENCY,
-                    run_auto_analyze,
-                    enable_auto_analyze_priority_queue
-                )));
-            }
+            )
+        {
+            return Err(tidb_terror::MysqlError::unknown(format!(
+                "cannot set {}: requires tidb_enable_auto_analyze to be true",
+                tidb_vardef::tidb_vars::TIDB_AUTO_ANALYZE_CONCURRENCY,
+            )));
         }
         if key == tidb_vardef::tidb_vars::TIDB_OPT_FIX_CONTROL {
             OptimizerFixControl::parse(&validated)

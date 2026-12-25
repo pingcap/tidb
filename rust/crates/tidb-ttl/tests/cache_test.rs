@@ -1766,6 +1766,10 @@ impl tidb_ttl::session::SessionContext for GlobalTimeZoneContext {
         Ok(self.global_time_zone.to_owned())
     }
 
+    fn swap_ttl_job_id(&self, _job_id: String) -> String {
+        String::new()
+    }
+
     fn get_session_or_global_system_var(
         &self,
         _name: &str,
