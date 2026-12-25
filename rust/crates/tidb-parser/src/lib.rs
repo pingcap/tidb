@@ -482,12 +482,7 @@ fn parse_one_with_parser_grammar(sql: &str, p: &mut Parser) -> PResult<Stmt> {
         let (encoding, text) = p.source_text(&sql[start..end]);
         stmt.set_text(encoding, text);
     }
-    let (checked_stmt, depth_exceeded) =
-        ast_depth_exceeded(stmt, p.toks.len() > LARGE_AST_VISIT_TOKEN_THRESHOLD);
-    if depth_exceeded {
-        return Err(ast_depth_error(p));
-    }
-    let stmt = checked_stmt.expect("a non-over-depth AST is retained by the depth checker");
+    let stmt = within_ast_depth(stmt, p.toks.len()).ok_or_else(|| ast_depth_error(p))?;
     p.skip_semicolons();
     if !p.at_eof() {
         // go's parser parses the WHOLE input as a statement list: the
@@ -795,15 +790,7 @@ fn parse_multi_with_parser_grammar(sql: &str, p: &mut Parser) -> PResult<Vec<Stm
         // as the single-statement entry point does. A large batch of shallow
         // statements does not need a new large-stack thread for each one.
         let statement_tokens = p.pos - token_start + 1;
-        let (checked_statement, depth_exceeded) = ast_depth_exceeded(
-            statement,
-            statement_tokens > LARGE_AST_VISIT_TOKEN_THRESHOLD,
-        );
-        if depth_exceeded {
-            return Err(ast_depth_error(p));
-        }
-        let statement =
-            checked_statement.expect("a non-over-depth AST is retained by the depth checker");
+        let statement = within_ast_depth(statement, statement_tokens).ok_or_else(|| ast_depth_error(p))?;
         statements.push(statement);
         if !had_delimiter && !p.at_eof() {
             return Err(p.err_here("expected ';' between statements"));
@@ -937,6 +924,9 @@ fn recycle_token_buffer(mut toks: Vec<BorrowedToken<'_>>) {
 const MAX_PARENTHESES_DEPTH: usize = 10_000;
 const MAX_AST_DEPTH: usize = MAX_PARENTHESES_DEPTH + 64;
 const LARGE_AST_VISIT_TOKEN_THRESHOLD: usize = 4_096;
+/// More AST levels than any one token opens: the deepest is a bare table
+/// name's, through the FROM clause, its join and its table source.
+const MAX_AST_LEVELS_PER_TOKEN: usize = 16;
 
 fn parentheses_depth_error(toks: &[BorrowedToken<'_>]) -> Option<ParseError> {
     // The depth never exceeds the number of tokens.
@@ -1022,22 +1012,22 @@ impl Visitor for AstDepthChecker {
     }
 }
 
-fn visit_ast_depth(mut stmt: Stmt) -> (Option<Stmt>, bool) {
+fn visit_ast_depth(mut stmt: Stmt) -> Option<Stmt> {
     let mut checker = AstDepthChecker {
         depth: 0,
         exceeded: false,
     };
     let _ = stmt.accept(&mut checker);
-    if checker.exceeded {
-        drop(stmt);
-        (None, true)
-    } else {
-        (Some(stmt), false)
-    }
+    (!checker.exceeded).then_some(stmt)
 }
 
-fn ast_depth_exceeded(stmt: Stmt, large_stack: bool) -> (Option<Stmt>, bool) {
-    if !large_stack {
+/// `stmt`, parsed from `tokens` tokens, unless it nests deeper than
+/// [`MAX_AST_DEPTH`]. Too few tokens to nest that deep need no walk.
+fn within_ast_depth(stmt: Stmt, tokens: usize) -> Option<Stmt> {
+    if tokens <= MAX_AST_DEPTH / MAX_AST_LEVELS_PER_TOKEN {
+        return Some(stmt);
+    }
+    if tokens <= LARGE_AST_VISIT_TOKEN_THRESHOLD {
         return visit_ast_depth(stmt);
     }
     tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
