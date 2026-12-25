@@ -3221,7 +3221,9 @@ fn source_go_integration_tests_2pc_test_TestFailCommitPrimaryRPCErrorThenKeyErro
             .await
             .unwrap();
         let error = Box::pin(transaction.commit()).await.unwrap_err();
-        assert!(!crate::error::is_error_undetermined(&error), "{error:?}");
+        // Go `actionCommit.handleSingleBatch` clears the unknown outcome only on
+        // a success or a rejected commit timestamp of the primary.
+        assert!(crate::error::is_error_undetermined(&error), "{error:?}");
         fail::remove("tikvclient/rpcCommitResult");
         scenario.teardown();
     });

@@ -883,6 +883,9 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
 
     fn observe_grouping(&self, region_groups: usize, batches: usize, regroup: bool) {
         self.request.observe_grouping(region_groups, batches, regroup);
+        if let Some(hook) = self.prewrite_ambiguity() {
+            hook.check_one_pc_fall_back(batches);
+        }
     }
 
     fn observe_batch_backoff(&self, sleep_ms: u64, types: &[&'static str]) {
@@ -898,12 +901,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
     }
 
     fn cancels_others(&self) {
-        if let Some(hook) = self
-            .env
-            .interceptor
-            .as_ref()
-            .and_then(crate::interceptor::RpcInterceptorChain::prewrite_ambiguity)
-        {
+        if let Some(hook) = self.prewrite_ambiguity() {
             hook.cancels_others(crate::store::Request::as_any(&self.request));
         }
     }

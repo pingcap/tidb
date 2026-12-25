@@ -179,11 +179,23 @@ impl super::tso::ServiceDiscovery for TsoDiscoveryView {
     }
 }
 
+/// pd-client `caller.GetCallerID`: the name of the running process.
+pub(crate) fn caller_id() -> &'static str {
+    static PROCESS_NAME: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let program = std::env::args_os().next().unwrap_or_default();
+        let name = std::path::Path::new(&program).file_name();
+        name.unwrap_or_default().to_string_lossy().into_owned()
+    });
+    &PROCESS_NAME
+}
+
 macro_rules! pd_request {
     ($cluster_id:expr, $type:ty) => {{
         let mut request = <$type>::default();
+        // pd-client `requestHeader`.
         let mut header = pdpb::RequestHeader::default();
         header.cluster_id = $cluster_id;
+        header.caller_id = $crate::pd::cluster::caller_id().to_owned();
         request.header = Some(header);
         request
     }};
@@ -2340,6 +2352,8 @@ impl Connection {
         pdpb::GetMembersResponse,
         String,
     )> {
+        // Go `updateMember` gives each member `UpdateMemberTimeout`.
+        let timeout = timeout.min(super::tso::UPDATE_MEMBER_TIMEOUT);
         let previous_leader = previous
             .leader
             .as_ref()
@@ -2804,5 +2818,20 @@ impl PdResponse for keyspacepb::GetAllKeyspacesResponse {
 impl PdResponse for keyspacepb::LoadKeyspaceResponse {
     fn header(&self) -> Option<&pdpb::ResponseHeader> {
         self.header.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::proto::pdpb;
+
+    /// pd-client `requestHeader` names the calling process.
+    #[test]
+    fn pd_requests_name_the_calling_process() {
+        let request = pd_request!(7, pdpb::GetRegionRequest);
+        let header = request.header.unwrap();
+        assert_eq!(header.cluster_id, 7);
+        assert!(!header.caller_id.is_empty());
+        assert!(!header.caller_id.contains('/'), "{}", header.caller_id);
     }
 }

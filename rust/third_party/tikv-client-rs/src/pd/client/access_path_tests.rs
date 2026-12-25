@@ -269,6 +269,28 @@ async fn prepare(case: &Value) -> (Client, Arc<StdMutex<Script>>, RegionWithLead
     (client, script, region)
 }
 
+/// client-go `RegionCache.GetAllStores` lists the cache's resolved stores and
+/// asks PD nothing.
+#[tokio::test]
+async fn cached_data_stores_are_listed_without_pd() {
+    let case = serde_json::json!({
+        "Stores": [
+            {"ID": 1, "Peer": 11, "Live": "reachable"},
+            {"ID": 2, "Peer": 12, "Live": "reachable", "TiFlash": true},
+        ],
+        "Leader": 1,
+    });
+    let (client, _, _) = prepare(&case).await;
+    let asked = client.region_cache.pd_client().inner().get_all_stores_count.load(std::sync::atomic::Ordering::SeqCst);
+    let mut stores: Vec<u64> = crate::pd::PdClient::cached_data_stores(client.as_ref()).await.unwrap().iter().map(|store| store.id).collect();
+    stores.sort_unstable();
+    assert_eq!(stores, [1, 2]);
+    assert_eq!(
+        client.region_cache.pd_client().inner().get_all_stores_count.load(std::sync::atomic::Ordering::SeqCst),
+        asked
+    );
+}
+
 async fn run(case: &Value) -> Outcome {
     let (client, script, region) = prepare(case).await;
     let now = Instant::now();

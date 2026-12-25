@@ -564,6 +564,13 @@ pub trait PdClient: Send + Sync + 'static {
 
     async fn all_stores(&self) -> Result<Vec<Store>>;
 
+    /// client-go `RegionCache.GetAllStores`: the resolved TiKV and TiFlash
+    /// stores of the region cache, without asking PD. A client without a
+    /// store cache answers [`Self::all_stores`].
+    async fn cached_data_stores(&self) -> Result<Vec<Store>> {
+        self.all_stores().await
+    }
+
     /// pd-client `GetAllStores`: every store PD knows, as PD reports it --
     /// tombstones and every engine included -- where [`Self::all_stores`]
     /// answers clients for the stores requests can reach.
@@ -1541,6 +1548,28 @@ where
     KvC: KvConnect + Send + Sync + 'static,
     P: RetryClientTrait + Send + Sync + 'static,
 {
+    /// The clients of `pb_stores`.
+    async fn store_clients(&self, pb_stores: Vec<metapb::Store>) -> Result<Vec<Store>> {
+        let mut stores = Vec::with_capacity(pb_stores.len());
+        for store in pb_stores {
+            let client = self.kv_client(&store.address).await?;
+            client.set_event_listener(self.region_cache.client_event_listener());
+            let mut target = Store::new(Arc::new(client))
+                .with_target(store.address.clone())
+                .with_metadata(&store);
+            if target.endpoint_type == crate::store::EndpointType::TiFlash
+                && !target.peer_address.is_empty()
+                && target.peer_address != target.target
+            {
+                let safe_ts_client = self.kv_client(&target.peer_address).await?;
+                safe_ts_client.set_event_listener(self.region_cache.client_event_listener());
+                target = target.with_safe_ts_client(Arc::new(safe_ts_client));
+            }
+            stores.push(target);
+        }
+        Ok(stores)
+    }
+
     /// Returns the live region cache shared by this client's request plans.
     /// Existing and future requests observe mutations through the returned
     /// `Arc`, matching client-go's `KVStore.GetRegionCache` ownership.
@@ -2066,24 +2095,11 @@ where
 
     async fn all_stores(&self) -> Result<Vec<Store>> {
         let pb_stores = self.region_cache.read_through_all_stores().await?;
-        let mut stores = Vec::with_capacity(pb_stores.len());
-        for store in pb_stores {
-            let client = self.kv_client(&store.address).await?;
-            client.set_event_listener(self.region_cache.client_event_listener());
-            let mut target = Store::new(Arc::new(client))
-                .with_target(store.address.clone())
-                .with_metadata(&store);
-            if target.endpoint_type == crate::store::EndpointType::TiFlash
-                && !target.peer_address.is_empty()
-                && target.peer_address != target.target
-            {
-                let safe_ts_client = self.kv_client(&target.peer_address).await?;
-                safe_ts_client.set_event_listener(self.region_cache.client_event_listener());
-                target = target.with_safe_ts_client(Arc::new(safe_ts_client));
-            }
-            stores.push(target);
-        }
-        Ok(stores)
+        self.store_clients(pb_stores).await
+    }
+
+    async fn cached_data_stores(&self) -> Result<Vec<Store>> {
+        self.store_clients(self.region_cache.cached_data_stores()).await
     }
 
     async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp> {
@@ -2271,7 +2287,7 @@ where
         end_key: Vec<u8>,
         limit: usize,
     ) -> Result<Vec<RegionWithLeader>> {
-        self.pd.clone().scan_regions(start_key, end_key, limit).await
+        self.pd.clone().scan_regions(start_key, end_key, limit, Default::default()).await
     }
 
     async fn pd_get_store(self: Arc<Self>, store_id: u64) -> Result<Option<metapb::Store>> {

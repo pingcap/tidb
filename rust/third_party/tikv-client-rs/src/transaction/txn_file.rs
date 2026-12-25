@@ -19,7 +19,7 @@ use crate::config::{get_global_config, MAX_TXN_CHUNK_SIZE_IN_PARALLEL};
 use crate::pd::PdClient;
 use crate::proto::kvrpcpb;
 use crate::region::RegionWithLeader;
-use crate::request::Keyspace;
+use crate::request::{Keyspace, KEYSPACE_PREFIX_LEN};
 use crate::retry::{RetryBackoffer, BO_TIKV_RPC, BO_TIKV_SERVER_BUSY};
 use crate::{Error, Key, Result};
 
@@ -390,7 +390,7 @@ impl ChunkWriterClient {
     async fn build_chunk_in_runtime(&self, mut payload: Vec<u8>, cancellation: Cancellation) -> Result<u64> {
         let checksum = crc32fast::hash(&payload);
         payload.extend_from_slice(&checksum.to_le_bytes());
-        let mut backoffer = RetryBackoffer::new(cancellation, build_txn_file_max_backoff_ms());
+        let mut backoffer = RetryBackoffer::with_variables(cancellation, build_txn_file_max_backoff_ms(), crate::kv::default_variables());
         loop {
             let response = match self
                 .client
@@ -435,6 +435,9 @@ struct UnbuiltChunk {
     range: TxnChunkRange,
 }
 
+/// client-go `buildTxnFiles`. The chunks hold logical keys, as the chunk
+/// writer's URL names the keyspace; the ranges keep the store's keys, by
+/// which the chunks' regions are found.
 pub(crate) async fn build_txn_chunks(
     mutations: &[kvrpcpb::Mutation],
     keyspace: Keyspace,
@@ -464,8 +467,13 @@ pub(crate) async fn build_txn_chunks(
     let mut payload = Vec::with_capacity(capacity);
     let mut smallest = sorted[0].key.clone();
     let mut entries = 0_u64;
+    let prefix_len = match keyspace {
+        Keyspace::Enable { .. } => KEYSPACE_PREFIX_LEN,
+        _ => 0,
+    };
     for (index, mutation) in sorted.iter().enumerate() {
-        let entry_size = mutation.key.len() + mutation.value.len() + 7;
+        let key = &mutation.key[prefix_len..];
+        let entry_size = key.len() + mutation.value.len() + 7;
         if !payload.is_empty()
             && payload.len().saturating_add(entry_size).saturating_add(4) > max_chunk_size
         {
@@ -477,12 +485,12 @@ pub(crate) async fn build_txn_chunks(
             smallest = mutation.key.clone();
             entries = 0;
         }
-        let key_len = u16::try_from(mutation.key.len())
+        let key_len = u16::try_from(key.len())
             .map_err(|_| Error::StringError("txn file mutation key exceeds uint16".to_owned()))?;
         let value_len = u32::try_from(mutation.value.len())
             .map_err(|_| Error::StringError("txn file mutation value exceeds uint32".to_owned()))?;
         payload.extend_from_slice(&key_len.to_le_bytes());
-        payload.extend_from_slice(&mutation.key);
+        payload.extend_from_slice(key);
         payload.push(mutation.op as u8);
         payload.extend_from_slice(&value_len.to_le_bytes());
         payload.extend_from_slice(&mutation.value);
@@ -763,6 +771,20 @@ mod tests {
     #[serial_test::serial]
     #[allow(non_snake_case)]
     async fn source_go_txnkv_transaction_TestBuildTxnFilesEntryCounting() {
+        check_build_txn_files(Keyspace::Disable).await;
+    }
+
+    /// In a keyspace the chunks hold logical keys too: the keyspace is named
+    /// by the writer's URL alone.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn txn_file_chunks_of_a_keyspace_hold_logical_keys() {
+        check_build_txn_files(Keyspace::Enable { keyspace_id: 7 }).await;
+    }
+
+    async fn check_build_txn_files(keyspace: Keyspace) {
+        use crate::request::EncodeKeyspace as _;
+
         close_txn_file_idle_connections();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -838,12 +860,14 @@ mod tests {
             .enumerate()
             .map(|(index, operation)| kvrpcpb::Mutation {
                 op: *operation as i32,
-                key: format!("k{index:02}").into_bytes(),
+                key: Key::from(format!("k{index:02}"))
+                    .encode_keyspace(keyspace, crate::request::KeyMode::Txn)
+                    .into(),
                 value: format!("v{index:02}").into_bytes(),
                 ..Default::default()
             })
             .collect::<Vec<_>>();
-        let chunks = build_txn_chunks(&mutations, Keyspace::Disable, Cancellation::default())
+        let chunks = build_txn_chunks(&mutations, keyspace, Cancellation::default())
             .await
             .unwrap();
         restore();
@@ -862,10 +886,11 @@ mod tests {
         let requests = server.await.unwrap();
         let mut operations_seen = std::collections::BTreeSet::new();
         let mut entry_count = 0;
+        let mut keys = Vec::new();
         for (headers, payload) in requests {
             assert!(headers.starts_with(&format!(
                 "POST /txn_chunk?keyspace_id={} HTTP/1.1\r\n",
-                crate::request::NULL_KEYSPACE_ID
+                keyspace_id(keyspace)
             )));
             assert!(headers
                 .to_ascii_lowercase()
@@ -879,7 +904,9 @@ mod tests {
             while cursor < serialized.len() {
                 let key_len =
                     u16::from_le_bytes(serialized[cursor..cursor + 2].try_into().unwrap()) as usize;
-                cursor += 2 + key_len;
+                cursor += 2;
+                keys.push(serialized[cursor..cursor + key_len].to_vec());
+                cursor += key_len;
                 operations_seen.insert(serialized[cursor]);
                 cursor += 1;
                 let value_len =
@@ -890,6 +917,12 @@ mod tests {
             assert_eq!(cursor, serialized.len());
         }
         assert_eq!(entry_count, operations.len());
+        keys.sort();
+        assert_eq!(
+            keys,
+            (0..operations.len()).map(|index| format!("k{index:02}").into_bytes()).collect::<Vec<_>>()
+        );
+        assert_eq!(chunks.chunk_ranges[0].smallest, mutations[0].key);
         assert_eq!(
             operations_seen,
             operations

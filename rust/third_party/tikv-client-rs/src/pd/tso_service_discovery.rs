@@ -17,6 +17,7 @@ use crate::go::transport::Channel;
 
 use super::cluster::{grpc_error_text, Connection, TsoDiscoveryHooks};
 use super::errs;
+use super::tso::{UPDATE_MEMBER_BACKOFF_BASE_TIME, UPDATE_MEMBER_TIMEOUT};
 use super::service_discovery::{
     callee_id, ChannelCache, LeaderSwitchedCallback, MEMBER_UPDATE_INTERVAL,
 };
@@ -31,8 +32,10 @@ fn tso_svc_discovery_key(cluster_id: u64, group_id: u32) -> String {
 
 /// Go `initRetryInterval`.
 const INIT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
-/// Go `servicediscovery.UpdateMemberTimeout`.
-const UPDATE_MEMBER_TIMEOUT: Duration = Duration::from_secs(1);
+/// Go `checkMemberMaxRetryInterval`.
+const CHECK_MEMBER_MAX_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+/// Go `checkMemberMaxRetryTimes`.
+const CHECK_MEMBER_MAX_RETRY_TIMES: isize = 10;
 /// Go `constants.DefaultKeyspaceGroupID`.
 const DEFAULT_KEYSPACE_GROUP_ID: u32 = 0;
 /// Go `constants.TSOKeyspaceGroupIDKey`.
@@ -207,13 +210,9 @@ impl TsoServiceDiscovery {
             // `MaxRetryTimes * initRetryInterval` is far less than
             // `MemberUpdateInterval`: a failover is found quickly without
             // updating too often.
-            if let Err(error) = super::backoff::retry(
-                self.context_done(),
-                self.max_retry_times(),
-                INIT_RETRY_INTERVAL.as_nanos() as i64,
-                || self.update_member(),
-            )
-            .await
+            if let Err(error) = self
+                .update_member_with_backoff(&self.get_serving_url(), INIT_RETRY_INTERVAL, self.max_retry_times())
+                .await
             {
                 log::error!(error:% = error; "[tso] failed to update member");
             }
@@ -281,19 +280,46 @@ impl TsoServiceDiscovery {
 
     /// Go `CheckMemberChanged`: PD's members, then this discovery's.
     pub(crate) async fn check_member_changed(&self) -> Result<()> {
+        // Read the primary before any query so that a switch made by others
+        // meanwhile is noticed.
+        let old_primary_url = self.get_serving_url();
         let hooks = self.pd_hooks.read().unwrap().clone();
         if let Some(hooks) = hooks {
             if let Err(error) = (hooks.pd_check_member_changed)().await {
                 log::warn!(error:% = error; "[tso] failed to check member changed");
             }
         }
-        if let Err(error) =
-            super::backoff::with_config(self.context_done(), || self.update_member()).await
+        if let Err(error) = self
+            .update_member_with_backoff(&old_primary_url, CHECK_MEMBER_MAX_RETRY_INTERVAL, CHECK_MEMBER_MAX_RETRY_TIMES)
+            .await
         {
             log::error!(error:% = error; "[tso] failed to update member");
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Go `updateMemberWithBackoff`: `updateMember` until it succeeds or the
+    /// primary is no longer `old_primary_url`, at most `max_retry_times`
+    /// times. The waits double from 20 ms up to `max_interval`: in a planned
+    /// primary transfer the new primary is ready tens of milliseconds after
+    /// the old one starts to refuse.
+    async fn update_member_with_backoff(
+        &self,
+        old_primary_url: &str,
+        max_interval: Duration,
+        max_retry_times: isize,
+    ) -> Result<()> {
+        exec_with_backoff(self.context_done(), max_interval, max_retry_times, || async {
+            let result = self.update_member().await;
+            // Another caller may find the new primary while the servers
+            // queried here still miss it.
+            if result.is_err() && !self.get_serving_url().eq_ignore_ascii_case(old_primary_url) {
+                return Ok(());
+            }
+            result
+        })
+        .await
     }
 
     /// Go `ExecAndAddLeaderSwitchedCallback`: one callback, run now with the
@@ -897,5 +923,58 @@ impl super::tso::ServiceDiscovery for TsoServiceDiscovery {
 
     async fn check_member_changed(&self) -> Result<()> {
         TsoServiceDiscovery::check_member_changed(self).await
+    }
+}
+
+/// Go `execWithBackoff`: calls `f` until it succeeds, at most
+/// `max_retry_times` times. It bounds the calls instead of the total backoff,
+/// which does not count the time each call takes.
+async fn exec_with_backoff<F, Fut>(
+    context_done: impl std::future::Future<Output = Error>,
+    max_interval: Duration,
+    max_retry_times: isize,
+    mut f: F,
+) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let mut bo = super::backoff::Backoffer::new(
+        UPDATE_MEMBER_BACKOFF_BASE_TIME.as_nanos() as i64,
+        max_interval.as_nanos() as i64,
+        0,
+    );
+    let attempts = Arc::new(std::sync::atomic::AtomicIsize::new(0));
+    let made = attempts.clone();
+    bo.set_retryable_checker(Some(Box::new(move |_| made.load(Ordering::Relaxed) < max_retry_times)), true);
+    bo.exec(context_done, || {
+        attempts.fetch_add(1, Ordering::Relaxed);
+        f()
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Go `TestExecWithBackoff`'s bounds: the calls are counted, and the first
+    /// waits are 20 ms and 40 ms, not a fixed interval of a second.
+    #[tokio::test]
+    async fn exec_with_backoff_starts_soon_and_bounds_the_calls() {
+        for (succeeds_at, want) in [(3, 3), (isize::MAX, 4)] {
+            let calls = std::cell::Cell::new(0);
+            let started = std::time::Instant::now();
+            let result = exec_with_backoff(std::future::pending(), Duration::from_secs(1), 4, || {
+                calls.set(calls.get() + 1);
+                let done = calls.get() >= succeeds_at;
+                async move { if done { Ok(()) } else { Err(Error::StringError("no primary".to_owned())) } }
+            })
+            .await;
+            assert_eq!(result.is_ok(), succeeds_at == 3);
+            assert_eq!(calls.get(), want);
+            assert!(started.elapsed() >= Duration::from_millis(60));
+            assert!(started.elapsed() < Duration::from_millis(900), "{:?}", started.elapsed());
+        }
     }
 }

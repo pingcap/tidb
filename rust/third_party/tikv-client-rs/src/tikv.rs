@@ -26,12 +26,12 @@ use crate::config::Config;
 use crate::oracle;
 use crate::pd::{PdClient, PdRpcClient};
 use crate::proto::{keyspacepb, kvrpcpb};
-use crate::request::NULL_KEYSPACE_ID;
+use crate::request::{keyspace_from_pd_meta, EncodeKeyspace as _, NULL_KEYSPACE_ID};
 use crate::{Error, Result, SecurityManager};
 use crate::{Key, Timestamp, TimestampExt};
 
 mod split_region;
-pub(crate) use split_region::RegionSplitter;
+pub(crate) use split_region::{wait_scatter_region_finish, RegionSplitter};
 
 pub use crate::async_util::Pool;
 // Shared client-go candidate policy for embedding transport/cache adapters.
@@ -155,7 +155,7 @@ pub fn new_backoffer_with_variables(
 }
 
 pub fn new_gc_resolve_lock_max_backoffer(cancellation: Cancellation) -> Backoffer {
-    Backoffer::new(cancellation, 100_000)
+    Backoffer::with_variables(cancellation, 100_000, crate::kv::default_variables())
 }
 
 pub fn new_noop_backoff(cancellation: Cancellation) -> Backoffer {
@@ -849,13 +849,17 @@ impl<PdC: PdClient> StoreRuntime<PdC> {
     }
 
     pub(crate) async fn refresh_safe_ts(&self) -> Result<()> {
-        let stores = self.pd.all_stores().await?;
+        let stores = self.pd.cached_data_stores().await?;
+        let keyspace = match &self.keyspace_meta {
+            Some(meta) => keyspace_from_pd_meta(meta)?,
+            None => Keyspace::Disable,
+        };
         let provider = self
             .provider
             .read()
             .expect("resolved-TS lock poisoned")
             .clone();
-        refresh_safe_ts_state(&self.safe_ts, &stores, provider).await
+        refresh_safe_ts_state(keyspace, &self.safe_ts, &stores, provider).await
     }
 
     pub(crate) async fn close(&self) {
@@ -941,15 +945,17 @@ fn is_unimplemented_gc_state(error: &Error) -> bool {
 }
 
 async fn refresh_safe_ts_state(
+    keyspace: Keyspace,
     safe_ts: &RwLock<SafeTsState>,
     stores: &[Store],
     provider: Option<Arc<dyn ResolvedTsProvider>>,
 ) -> Result<()> {
     let transaction_scope = crate::config::get_txn_scope_from_config();
-    refresh_safe_ts_state_for_scope(safe_ts, stores, provider, &transaction_scope).await
+    refresh_safe_ts_state_for_scope(keyspace, safe_ts, stores, provider, &transaction_scope).await
 }
 
 async fn refresh_safe_ts_state_for_scope(
+    keyspace: Keyspace,
     safe_ts: &RwLock<SafeTsState>,
     stores: &[Store],
     provider: Option<Arc<dyn ResolvedTsProvider>>,
@@ -992,7 +998,7 @@ async fn refresh_safe_ts_state_for_scope(
         let value = if valid_safe_ts(pd_value) {
             Ok(pd_value)
         } else {
-            request_store_safe_ts(store).await
+            request_store_safe_ts(keyspace, store).await
         };
         (store.id, value)
     }))
@@ -1037,9 +1043,10 @@ impl<PdC: PdClient> Drop for StoreRuntime<PdC> {
     }
 }
 
-async fn request_store_safe_ts(store: &Store) -> Result<u64> {
+async fn request_store_safe_ts(keyspace: Keyspace, store: &Store) -> Result<u64> {
+    let range = crate::BoundRange::from((Vec::<u8>::new(), Vec::<u8>::new()));
     let request = crate::transaction::lowering::new_store_safe_ts_request(Some(
-        crate::BoundRange::from((Vec::<u8>::new(), Vec::<u8>::new())),
+        range.encode_keyspace(keyspace, KeyMode::Txn),
     ));
     let response = store
         .safe_ts_client
@@ -1914,7 +1921,7 @@ mod tests {
             .collect();
         let state = RwLock::new(SafeTsState::default());
         refresh_safe_ts_state(
-            &state,
+            Keyspace::Disable, &state,
             &stores,
             provider.map(|provider| Arc::new(provider) as Arc<dyn ResolvedTsProvider>),
         )
@@ -2372,13 +2379,38 @@ mod tests {
         );
     }
 
+    /// client-go's codec encodes the range of `CmdStoreSafeTS`: a keyspace
+    /// asks for its own part of the store.
+    #[tokio::test]
+    async fn a_keyspace_asks_for_the_safe_ts_of_its_own_range() {
+        let ranges = Arc::new(StdMutex::new(Vec::new()));
+        let seen = ranges.clone();
+        let store = Store::new(Arc::new(crate::mock::MockKvClient::with_dispatch_hook(
+            move |request: &dyn Any| {
+                let request = request.downcast_ref::<kvrpcpb::StoreSafeTsRequest>().unwrap();
+                seen.lock().unwrap().push(request.key_range.clone().unwrap());
+                Ok(Box::new(kvrpcpb::StoreSafeTsResponse { safe_ts: 5 }) as Box<dyn Any>)
+            },
+        )));
+        for keyspace in [Keyspace::Disable, Keyspace::try_enable(7).unwrap()] {
+            assert_eq!(request_store_safe_ts(keyspace, &store).await.unwrap(), 5);
+        }
+        assert_eq!(
+            *ranges.lock().unwrap(),
+            [
+                kvrpcpb::KeyRange::default(),
+                kvrpcpb::KeyRange { start_key: b"x\0\0\x07".to_vec(), end_key: b"x\0\0\x08".to_vec() },
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn source_safe_ts_updater_still_skips_regression() {
         let fixtures = [safe_ts_store(1, "z1", crate::store::EndpointType::TiKv, 90)];
         let state = RwLock::new(SafeTsState::default());
         state.write().unwrap().set_store(1, 100);
 
-        refresh_safe_ts_state(&state, &[fixtures[0].store.clone()], None)
+        refresh_safe_ts_state(Keyspace::Disable, &state, &[fixtures[0].store.clone()], None)
             .await
             .unwrap();
 
@@ -2455,7 +2487,7 @@ mod tests {
             .collect::<Vec<_>>();
         let state = RwLock::new(SafeTsState::default());
         refresh_safe_ts_state_for_scope(
-            &state,
+            Keyspace::Disable, &state,
             &stores,
             Some(Arc::new(MockResolvedTsProvider {
                 global: 90,
@@ -2510,7 +2542,7 @@ mod tests {
         let state = RwLock::new(SafeTsState::default());
 
         refresh_safe_ts_state(
-            &state,
+            Keyspace::Disable, &state,
             &stores,
             Some(Arc::new(MockResolvedTsProvider {
                 global: 100,
@@ -2523,7 +2555,7 @@ mod tests {
         assert_eq!(fixtures[0].safe_ts_requests.load(AtomicOrdering::SeqCst), 0);
 
         refresh_safe_ts_state(
-            &state,
+            Keyspace::Disable, &state,
             &stores,
             Some(Arc::new(MockResolvedTsProvider {
                 global: 0,
@@ -2542,7 +2574,7 @@ mod tests {
         let state = RwLock::new(SafeTsState::default());
         let zero_fixture = safe_ts_store(1, "z1", crate::store::EndpointType::TiKv, 0);
         refresh_safe_ts_state(
-            &state,
+            Keyspace::Disable, &state,
             &[zero_fixture.store],
             Some(Arc::new(MockResolvedTsProvider {
                 global: 0,
@@ -2555,7 +2587,7 @@ mod tests {
 
         let pd_fixture = safe_ts_store(1, "z1", crate::store::EndpointType::TiKv, 150);
         refresh_safe_ts_state(
-            &state,
+            Keyspace::Disable, &state,
             &[pd_fixture.store],
             Some(Arc::new(MockResolvedTsProvider {
                 global: 100,
@@ -2569,7 +2601,7 @@ mod tests {
 
         let fallback_fixture = safe_ts_store(1, "z1", crate::store::EndpointType::TiKv, 150);
         refresh_safe_ts_state(
-            &state,
+            Keyspace::Disable, &state,
             &[fallback_fixture.store],
             Some(Arc::new(MockResolvedTsProvider {
                 global: 0,

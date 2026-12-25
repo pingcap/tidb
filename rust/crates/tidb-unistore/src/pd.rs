@@ -235,6 +235,7 @@ impl RetryClientTrait for PdClient {
         start_key: Vec<u8>,
         end_key: Vec<u8>,
         limit: usize,
+        _options: tikv_client::RegionScanOptions,
     ) -> Result<Vec<RegionWithLeader>> {
         Ok(self
             .mock_pd

@@ -467,9 +467,10 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
         end: &[u8],
     ) -> Result<Vec<RegionMeta>, String> {
         let pd = self.store.store().pd_client();
-        let mut backoffer = tikv_client::retry::RetryBackoffer::new(
+        let mut backoffer = tikv_client::retry::RetryBackoffer::with_variables(
             tikv_client::async_util::Cancellation::default(),
             LOAD_REGIONS_BACKOFF_MS,
+            tikv_client::kv::default_variables(),
         );
         let (start, end) = self.encode_range(start, end)?;
         let (start, end) = (start.into(), end.into());
@@ -509,9 +510,10 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
         let pd = self.store.store().pd_client();
         // Go `loadTableRanges`: `tikv.NewBackofferWithVars(ctx, 10000, nil)`.
-        let mut backoffer = tikv_client::retry::RetryBackoffer::new(
+        let mut backoffer = tikv_client::retry::RetryBackoffer::with_variables(
             tikv_client::async_util::Cancellation::default(),
             10_000,
+            tikv_client::kv::default_variables(),
         );
         let (start, end) = self.encode_range(start, end)?;
         let (start, end) = (start.into(), end.into());
@@ -587,9 +589,10 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
 
     fn pd_scan_regions(&self, start: &[u8], end: &[u8]) -> Result<Vec<crate::region_map::PdRegion>, String> {
         let pd = self.store.store().pd_client();
-        let mut backoffer = tikv_client::retry::RetryBackoffer::new(
+        let mut backoffer = tikv_client::retry::RetryBackoffer::with_variables(
             tikv_client::async_util::Cancellation::default(),
             LOAD_REGIONS_BACKOFF_MS,
+            tikv_client::kv::default_variables(),
         );
         let (start, end) = self.encode_range(start, end)?;
         let (start, end) = (start.into(), end.into());
@@ -609,9 +612,10 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
         start_key: &[u8],
         end_key: &[u8],
     ) -> Result<Option<(Vec<u8>, u64, tikv_client::proto::kvrpcpb::MvccGetByKeyResponse)>, String> {
-        let backoffer = Arc::new(tokio::sync::Mutex::new(tikv_client::retry::RetryBackoffer::new(
+        let backoffer = Arc::new(tokio::sync::Mutex::new(tikv_client::retry::RetryBackoffer::with_variables(
             tikv_client::async_util::Cancellation::default(),
             5000,
+            tikv_client::kv::default_variables(),
         )));
         let pd = self.store.store().pd_client();
         let (mut start_key, end_key) = self.encode_range(start_key, end_key)?;
@@ -711,9 +715,10 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
         // Go `splitRawKeyRanges`' `tikv.NewBackofferWithVars(ctx, maxSleep,
         // nil)`: 20000ms, reduced to 500ms in test.
         let max_sleep = if tidb_intest::in_test() { 500 } else { 20_000 };
-        let mut backoffer = tikv_client::retry::RetryBackoffer::new(
+        let mut backoffer = tikv_client::retry::RetryBackoffer::with_variables(
             tikv_client::async_util::Cancellation::default(),
             max_sleep,
+            tikv_client::kv::default_variables(),
         );
         let (start, end) = self.encode_range(start, end)?;
         let (start, end) = (start.into(), end.into());
@@ -776,9 +781,10 @@ impl<S: tikv_client::PdClient + 'static> TikvRegionStore<S> {
         encoded_key: &[u8],
         start_ts: u64,
     ) -> Result<tikv_client::proto::kvrpcpb::MvccGetByKeyResponse, String> {
-        let backoffer = Arc::new(tokio::sync::Mutex::new(tikv_client::retry::RetryBackoffer::new(
+        let backoffer = Arc::new(tokio::sync::Mutex::new(tikv_client::retry::RetryBackoffer::with_variables(
             tikv_client::async_util::Cancellation::default(),
             MAX_BACKOFF_TIMEOUT_FOR_MVCC_GET,
+            tikv_client::kv::default_variables(),
         )));
         let pd = self.store.store().pd_client();
         // Go `CodecPDClient` / `codecV2.EncodeRequest`: the physical key.

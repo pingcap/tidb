@@ -471,16 +471,23 @@ fn current_txn_start_ts() -> Option<u64> {
 }
 
 impl RetryBackoffer {
+    /// client-go `NewBackoffer`: `max_sleep_ms` is the budget as it is.
     pub fn new(cancellation: Cancellation, max_sleep_ms: u64) -> Self {
-        Self::with_variables(cancellation, max_sleep_ms, crate::kv::default_variables())
+        Self::with_budget(cancellation, max_sleep_ms, crate::kv::default_variables())
     }
 
+    /// client-go `NewBackofferWithVars`: the budget is `max_sleep_ms` times
+    /// `BackOffWeight`, for the default variables (Go's `nil`) too.
     pub fn with_variables(
         cancellation: Cancellation,
         max_sleep_ms: u64,
         variables: Arc<Variables>,
     ) -> Self {
         let max_sleep_ms = Self::weighted_max_sleep(max_sleep_ms, &variables);
+        Self::with_budget(cancellation, max_sleep_ms, variables)
+    }
+
+    fn with_budget(cancellation: Cancellation, max_sleep_ms: u64, variables: Arc<Variables>) -> Self {
         Self {
             id: next_backoffer_id(),
             ancestors: smallvec::SmallVec::new(),
@@ -884,21 +891,23 @@ impl RetryBackoffer {
         }
     }
 
-    /// The non-excluded class responsible for the terminal budget error.
+    /// client-go `Backoffer.longestSleepCfg`: the non-excluded class
+    /// responsible for the terminal budget error, if any of them slept.
     pub fn longest_sleep_config(&self) -> Option<RetryConfig> {
         let history = self.history();
+        let slept = |config: &RetryConfig| {
+            history
+                .sleep_by_type
+                .get(config.name)
+                .copied()
+                .unwrap_or_default()
+        };
         history
             .configs
             .iter()
             .copied()
-            .filter(|config| config.excluded_budget_limit_ms.is_none())
-            .max_by_key(|config| {
-                history
-                    .sleep_by_type
-                    .get(config.name)
-                    .copied()
-                    .unwrap_or_default()
-            })
+            .filter(|config| config.excluded_budget_limit_ms.is_none() && slept(config) > 0)
+            .max_by_key(slept)
     }
 
     /// client-go `BackoffWithCfgAndMaxSleep`'s budget-exceeded message.
@@ -1450,6 +1459,15 @@ mod tests {
     }
 
     #[test]
+    fn only_a_backoffer_with_variables_is_weighted() {
+        // Go `NewBackoffer(ctx, 10)` and `NewBackofferWithVars(ctx, 10, nil)`.
+        assert_eq!(RetryBackoffer::new(Cancellation::default(), 10).max_sleep_ms, 10);
+        let weighted =
+            RetryBackoffer::with_variables(Cancellation::default(), 10, crate::kv::default_variables());
+        assert_eq!(weighted.max_sleep_ms, 20);
+    }
+
+    #[test]
     fn source_backoff_weight_does_not_expand_large_budgets() {
         let variables = Arc::new(Variables::new(Arc::new(AtomicU32::new(0))));
         let large = i32::MAX as u64;
@@ -1482,7 +1500,7 @@ mod tests {
         assert!(
             crate::logutil::test_capture::any(|line| {
                 line
-                == "DEBUG retry later error=retry later marker 626262 totalSleep=2 excludedSleep=0 maxSleep=20 type=regionMiss txnStartTS=626262"
+                == "DEBUG retry later error=retry later marker 626262 totalSleep=2 excludedSleep=0 maxSleep=10 type=regionMiss txnStartTS=626262"
             }),
             "{:?}",
             crate::logutil::test_capture::lines()
@@ -1665,7 +1683,7 @@ mod tests {
 
     #[tokio::test]
     async fn source_test_backoff_deep_copy() {
-        let mut parent = RetryBackoffer::new(Cancellation::default(), 4);
+        let mut parent = RetryBackoffer::with_variables(Cancellation::default(), 4, crate::kv::default_variables());
         for _ in 0..3 {
             parent
                 .backoff(BO_MAX_REGION_NOT_INITIALIZED, "region not initialized")
@@ -1696,7 +1714,7 @@ mod tests {
 
     #[tokio::test]
     async fn source_test_backoff_update_using_fork() {
-        let mut parent = RetryBackoffer::new(Cancellation::default(), 4);
+        let mut parent = RetryBackoffer::with_variables(Cancellation::default(), 4, crate::kv::default_variables());
         for _ in 0..3 {
             parent
                 .backoff(BO_MAX_REGION_NOT_INITIALIZED, "region not initialized")
@@ -1710,7 +1728,7 @@ mod tests {
         assert_clone_or_fork_equal(&parent, &fork_snapshot);
         assert!(parent.ancestors.is_empty());
 
-        let mut unrelated = RetryBackoffer::new(Cancellation::default(), 4);
+        let mut unrelated = RetryBackoffer::with_variables(Cancellation::default(), 4, crate::kv::default_variables());
         unrelated.update_using_forked(&fork);
         assert_eq!(unrelated.total_sleep_ms(), 0);
     }
@@ -1925,6 +1943,25 @@ mod tests {
         ));
         assert_eq!(backoffer.total_sleep_ms(), 2);
         assert_eq!(backoffer.excluded_sleep_ms(), 2);
+    }
+
+    /// Go `longestSleepCfg` starts from a sleep of 0, so a class that never
+    /// slept is not the one to blame and the caller's own error comes back.
+    #[tokio::test]
+    async fn a_class_that_never_slept_is_not_the_longest_sleeper() {
+        let excluded = RetryConfig::new("testExcluded", 4, 4, Jitter::No, StaticError::TiKvServerBusy)
+            .excluding_budget(1);
+        let mut backoffer = RetryBackoffer::new(Cancellation::default(), 1);
+        backoffer
+            .backoff_with_config_and_max_sleep(BO_REGION_MISS, Some(0), "region miss")
+            .await
+            .unwrap();
+        assert_eq!(backoffer.sleep_by_type().get(BO_REGION_MISS.name), Some(&0));
+        assert_eq!(backoffer.longest_sleep_config(), None);
+        backoffer.backoff(excluded, "busy").await.unwrap();
+        let error = backoffer.backoff(excluded, "busy").await.unwrap_err();
+        assert!(matches!(error, RetryError::Exhausted { terminal: None, .. }), "{error:?}");
+        assert_eq!(error.to_string(), "busy");
     }
 
     #[tokio::test]

@@ -406,6 +406,45 @@ async fn router_client_answers_none_for_a_missing_region() {
     cli.close().await;
 }
 
+/// pd-client `leaderRetryCh`: a region a follower does not have, and a batch it
+/// refuses, are asked of the leader, whose answer is final.
+#[tokio::test]
+async fn a_query_a_follower_cannot_answer_goes_to_the_leader() {
+    let leader = Server::start(false).await;
+    let follower = Server::start(false).await;
+    // The follower's connection alone at first, so the batch goes there.
+    let discovery = FakeDiscovery::new(&leader.url, vec![(follower.url.clone(), follower.channel())]);
+    let options = options(TIMEOUT);
+    options.set_enable_follower_handle(true);
+    let cli = Cli::new(&Cancellation::default(), discovery.clone(), None, options);
+    let follower_read = || GetRegionOp { allow_follower_handle: true, ..Default::default() };
+    for refuse in [false, true] {
+        follower.state.omit_regions.store(true, Ordering::SeqCst);
+        if refuse {
+            *follower.state.header_error.lock().unwrap() = Some(pdpb::Error {
+                r#type: pdpb::ErrorType::RegionNotFound as i32,
+                ..Default::default()
+            });
+        }
+        let seen = follower.state.requests.lock().unwrap().len();
+        discovery.set_conns(vec![(follower.url.clone(), follower.channel())]);
+        wait_until("the leader's stream to go", || cli.connection_urls_for_test().0 == [follower.url.clone()]).await;
+        let query = cli.get_region(vec![1], follower_read(), TIMEOUT);
+        let connect_leader = async {
+            wait_until("the follower's answer", || follower.state.requests.lock().unwrap().len() > seen).await;
+            discovery.set_conns(vec![
+                (follower.url.clone(), follower.channel()),
+                (leader.url.clone(), leader.channel()),
+            ]);
+        };
+        let (region, ()) = tokio::join!(query, connect_leader);
+        assert_eq!(region.unwrap().unwrap().meta.id, 1, "refuse: {refuse}");
+        assert_eq!(follower.state.requests.lock().unwrap().len(), seen + 1);
+    }
+    assert_eq!(leader.state.requests.lock().unwrap().len(), 2);
+    cli.close().await;
+}
+
 /// A header error fails the batch with the error's text, releases the
 /// stream and schedules a member check; the next batch opens a new stream.
 #[tokio::test]

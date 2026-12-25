@@ -53,7 +53,7 @@ const DELETE_RANGE_ONE_REGION_MAX_BACKOFF_MS: u64 = 100_000;
 const DEFAULT_DELETE_RANGE_CONCURRENCY: usize = 1;
 
 fn delete_range_retry_backoffer(cancellation: Cancellation) -> RetryBackoffer {
-    RetryBackoffer::new(cancellation, DELETE_RANGE_ONE_REGION_MAX_BACKOFF_MS)
+    RetryBackoffer::with_variables(cancellation, DELETE_RANGE_ONE_REGION_MAX_BACKOFF_MS, crate::kv::default_variables())
 }
 
 fn delete_range_request(
@@ -548,9 +548,10 @@ impl<PdC: PdClient> Client<PdC> {
     pub async fn current_timestamp(&self) -> Result<Timestamp> {
         // client-go `KVStore.CurrentTimestamp` (and `Begin`): `getTimestampWithRetry`
         // on `retry.NewBackofferWithVars(context.Background(), TsoMaxBackoff, nil)`.
-        let mut bo = crate::retry::RetryBackoffer::new(
+        let mut bo = crate::retry::RetryBackoffer::with_variables(
             crate::async_util::Cancellation::background(),
             super::transaction::TSO_MAX_BACKOFF,
+            crate::kv::default_variables(),
         );
         self.lock_resolver_context
             .store_oracle()

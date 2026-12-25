@@ -87,6 +87,11 @@ impl<C> CodecPdClient<C> {
     pub const fn codec(&self) -> PdRegionCodec {
         self.codec
     }
+
+    #[cfg(test)]
+    pub(crate) fn inner(&self) -> &C {
+        &self.inner
+    }
 }
 
 #[async_trait]
@@ -162,11 +167,12 @@ where
         start_key: Vec<u8>,
         end_key: Vec<u8>,
         limit: usize,
+        options: super::retry::RegionScanOptions,
     ) -> Result<Vec<RegionWithLeader>> {
         let (start_key, end_key) = self.codec.encode_region_range(&start_key, &end_key);
         self.inner
             .clone()
-            .scan_regions(start_key, end_key, limit)
+            .scan_regions(start_key, end_key, limit, options)
             .await?
             .into_iter()
             .map(|region| self.codec.decode_region(region))
@@ -373,6 +379,7 @@ mod tests {
             start_key: Vec<u8>,
             end_key: Vec<u8>,
             limit: usize,
+            _options: RegionScanOptions,
         ) -> Result<Vec<RegionWithLeader>> {
             self.calls
                 .lock()
@@ -532,7 +539,7 @@ mod tests {
 
         let scanned = client
             .clone()
-            .scan_regions(b"scan".to_vec(), Vec::new(), 8)
+            .scan_regions(b"scan".to_vec(), Vec::new(), 8, RegionScanOptions::default())
             .await
             .unwrap();
         assert_decoded_region(&scanned[0]);

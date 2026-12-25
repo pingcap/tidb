@@ -231,9 +231,12 @@ fn schedule_update_connection_callback(
 /// (keys and previous keys through the response's ID maps, in order); without
 /// one, every request fails -- with the given error, or as a connection
 /// timeout when there is none. A request the maps leave out has no region.
+/// With `missing_requests`, a request without a region is collected there for
+/// the leader, and so is every request when there is no response.
 fn request_finisher(
     response: Option<pdpb::QueryRegionResponse>,
-) -> impl FnMut(usize, Request, Option<&Error>) + Send {
+    mut missing_requests: Option<&mut Vec<Request>>,
+) -> impl FnMut(usize, Request, Option<&Error>) + Send + '_ {
     let (mut key_idx, mut prev_key_idx) = (0, 0);
     move |_, mut request, error| {
         if let Some(error) = error {
@@ -241,6 +244,10 @@ fn request_finisher(
             return;
         }
         let Some(response) = &response else {
+            if let Some(missing_requests) = missing_requests.as_mut() {
+                missing_requests.push(request);
+                return;
+            }
             request.try_done(Err(errs::ERR_CLIENT_ROUTER_CONNECTION_TIMEOUT
                 .error()
                 .into()));
@@ -270,6 +277,10 @@ fn request_finisher(
                 }
                 region
             });
+        if let (None, Some(missing_requests)) = (&region, missing_requests.as_mut()) {
+            missing_requests.push(request);
+            return;
+        }
         request.try_done(Ok(region));
     }
 }
@@ -287,9 +298,10 @@ fn all_requests_allow(controller: &Controller<Request>, allowed: fn(&GetRegionOp
 fn finish_collected_requests(
     controller: &mut Controller<Request>,
     response: Option<pdpb::QueryRegionResponse>,
+    missing_requests: Option<&mut Vec<Request>>,
     error: Option<&Error>,
 ) {
-    let mut finisher = request_finisher(response);
+    let mut finisher = request_finisher(response, missing_requests);
     controller.finish_collected_requests(Some(&mut finisher as &mut Finisher<'_, Request>), error);
 }
 
@@ -573,22 +585,27 @@ impl Inner {
         let ctx = self.ctx.child();
         let mut controller = Controller::new(
             DEFAULT_MAX_ROUTER_REQUEST_BATCH_SIZE,
-            Some(Box::new(request_finisher(None)) as Box<Finisher<'static, Request>>),
+            Some(Box::new(request_finisher(None, None)) as Box<Finisher<'static, Request>>),
             Some(
                 crate::pd::metrics::global_metrics()
                     .query_region_best_batch_size
                     .clone(),
             ),
         );
+        // Requests a follower could not answer, for the leader.
+        let (leader_retry_tx, mut leader_retry_rx) = mpsc::channel(DEFAULT_MAX_ROUTER_REQUEST_BATCH_SIZE);
         log::info!("[router] dispatcher is started");
         'batch: loop {
             if ctx.is_cancelled() {
                 break;
             }
 
-            // Step 1: Fetch the pending router requests in batch.
+            // Step 1: Fetch the pending router requests in batch. Requests a
+            // follower missed come first, in a batch of their own.
+            let is_leader_retry_batch = !leader_retry_rx.is_empty();
+            let batch_rx = if is_leader_retry_batch { &mut leader_retry_rx } else { &mut request_rx };
             if let Err(error) = controller
-                .fetch_pending_requests(&ctx, &mut request_rx, None, Duration::ZERO)
+                .fetch_pending_requests(&ctx, batch_rx, None, Duration::ZERO)
                 .await
             {
                 if matches!(error, Error::ContextCanceled) {
@@ -606,7 +623,7 @@ impl Inner {
 
             // Step 2: Choose a stream connection to send the router request.
             let timeout = tokio::time::Instant::now() + self.option.timeout;
-            let (stream, stream_url) = loop {
+            let (stream, stream_url, is_follower) = loop {
                 if ctx.is_cancelled() {
                     break 'batch;
                 }
@@ -616,16 +633,18 @@ impl Inner {
                     );
                     self.svc_discovery.schedule_check_member_changed();
                     let error = errs::ERR_CLIENT_ROUTER_CONNECTION_TIMEOUT.error().into();
-                    finish_collected_requests(&mut controller, None, Some(&error));
+                    finish_collected_requests(&mut controller, None, None, Some(&error));
                     continue 'batch;
                 }
-                let router_service_allowed =
-                    all_requests_allow(&controller, |options| options.allow_router_service_handle);
-                if let Some(chosen) = self.send_to_ms(&ctx, router_service_allowed).await {
-                    break chosen;
+                if !is_leader_retry_batch {
+                    let router_service_allowed =
+                        all_requests_allow(&controller, |options| options.allow_router_service_handle);
+                    if let Some((stream, stream_url)) = self.send_to_ms(&ctx, router_service_allowed).await {
+                        break (stream, stream_url, false);
+                    }
                 }
-                let follower_allowed =
-                    all_requests_allow(&controller, |options| options.allow_follower_handle);
+                let follower_allowed = !is_leader_retry_batch
+                    && all_requests_allow(&controller, |options| options.allow_follower_handle);
                 match self.send_to_pd(&ctx, follower_allowed).await {
                     Some(chosen) => break chosen,
                     // Go retries at once; yield so the retry loop cannot hold
@@ -635,12 +654,23 @@ impl Inner {
             };
 
             // Step 3: Dispatch the router requests to the stream connection.
-            if let Err(error) = self.process_requests_inner(&mut controller, &stream).await {
-                if !self
-                    .handle_process_request_error(&ctx, &mut controller, &stream_url, error)
-                    .await
-                {
-                    break;
+            match self
+                .process_requests_inner(&mut controller, &stream, is_follower && !is_leader_retry_batch)
+                .await
+            {
+                Ok(retry_requests) => {
+                    for request in retry_requests {
+                        // The queue is empty here and holds a whole batch.
+                        let _ = leader_retry_tx.try_send(request);
+                    }
+                }
+                Err(error) => {
+                    if !self
+                        .handle_process_request_error(&ctx, &mut controller, &stream_url, error)
+                        .await
+                    {
+                        break;
+                    }
                 }
             }
         }
@@ -651,12 +681,13 @@ impl Inner {
 
     /// Go `sendToPD`: the stream to use, or `None` to choose again.
     /// `batch_allows_follower` is whether every request of the batch allows
-    /// a follower to handle it.
+    /// a follower to handle it; the last field of the answer is whether the
+    /// stream is a follower's.
     async fn send_to_pd(
         &self,
         ctx: &Cancellation,
         batch_allows_follower: bool,
-    ) -> Option<(Arc<QueryRegionStream>, String)> {
+    ) -> Option<(Arc<QueryRegionStream>, String, bool)> {
         let allow_follower_handle =
             self.option.get_enable_follower_handle() && batch_allows_follower;
         let connection_ctx = if allow_follower_handle {
@@ -680,6 +711,7 @@ impl Inner {
         Some((
             Arc::clone(&connection_ctx.stream),
             connection_ctx.stream_url.clone(),
+            connection_ctx.stream_url != self.get_leader_url(),
         ))
     }
 
@@ -715,12 +747,15 @@ impl Inner {
         ))
     }
 
-    /// Go `processRequestsInner`.
+    /// Go `processRequestsInner`. With `retry_on_leader`, a follower's answer
+    /// to a batch no leader has seen, it returns the requests the answer left
+    /// without a region, or all of them after a header error.
     async fn process_requests_inner(
         &self,
         controller: &mut Controller<Request>,
         stream: &QueryRegionStream,
-    ) -> Result<()> {
+        retry_on_leader: bool,
+    ) -> Result<Vec<Request>> {
         let metrics = crate::pd::metrics::global_metrics();
         let requests = controller.get_collected_requests();
         let mut query = pdpb::QueryRegionRequest {
@@ -778,6 +813,11 @@ impl Inner {
         // Header errors come from an unready PD leader or follower
         // (`NOT_BOOTSTRAPPED`, `REGION_NOT_FOUND`).
         if let Some(header_error) = response.header.as_ref().and_then(|h| h.error.as_ref()) {
+            if retry_on_leader {
+                let mut missing_requests = Vec::with_capacity(request_count);
+                finish_collected_requests(controller, None, Some(&mut missing_requests), None);
+                return Ok(missing_requests);
+            }
             return Err(Error::StringError(crate::error::protobuf_text(
                 header_error,
             )));
@@ -797,8 +837,14 @@ impl Inner {
                 .query_region_batch_size_by_i_ds
                 .observe(ids_len as f64);
         }
-        finish_collected_requests(controller, Some(response), None);
-        Ok(())
+        let mut missing_requests = Vec::new();
+        finish_collected_requests(
+            controller,
+            Some(response),
+            retry_on_leader.then_some(&mut missing_requests),
+            None,
+        );
+        Ok(missing_requests)
     }
 
     /// Go `handleProcessRequestError`: whether the dispatcher continues.
@@ -814,7 +860,7 @@ impl Inner {
             error:% = error;
             "[router] failed to process the router requests"
         );
-        finish_collected_requests(controller, None, Some(&error));
+        finish_collected_requests(controller, None, None, Some(&error));
         if ctx.is_cancelled() {
             return false;
         }

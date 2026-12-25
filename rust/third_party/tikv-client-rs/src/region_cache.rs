@@ -1516,7 +1516,8 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         }
         if available.is_empty() {
             return Err(Error::StringError(format!(
-                "no available peers, region: {{{original_meta:?}}}"
+                "no available peers, region: {{{}}}",
+                crate::error::protobuf_text(&crate::redact::region_meta(original_meta))
             )));
         }
         if region
@@ -1577,7 +1578,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                     return;
                 };
                 let max_sleep_ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
-                let mut backoffer = RetryBackoffer::new(cancellation.child(), max_sleep_ms);
+                let mut backoffer = RetryBackoffer::with_variables(cancellation.child(), max_sleep_ms, crate::kv::default_variables());
                 let result = tokio::select! {
                     _ = cancellation.cancelled() => return,
                     result = cache.refresh_region_index(&mut backoffer) => result,
@@ -2064,16 +2065,17 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         let backoffer = match backoffer {
             Some(backoffer) => backoffer,
             None => {
-                default_backoffer = RetryBackoffer::new(
+                default_backoffer = RetryBackoffer::with_variables(
                     self.background_cancellation.child(),
                     REGION_LOOKUP_BACKOFF_MS,
+                    crate::kv::default_variables(),
                 );
                 &mut default_backoffer
             }
         };
         if let Some((ver_id, old_region)) = miss.reload {
             let loaded = self
-                .query_region_with_backoff(key, false, false, backoffer)
+                .query_region_with_backoff(key, false, true, backoffer)
                 .await;
             let loaded = match loaded {
                 Ok(region) => self.prepare_region_from_pd(region).await,
@@ -2153,9 +2155,10 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 key,
                 false,
                 false,
-                &mut RetryBackoffer::new(
+                &mut RetryBackoffer::with_variables(
                     self.background_cancellation.child(),
                     REGION_LOOKUP_BACKOFF_MS,
+                    crate::kv::default_variables(),
                 ),
             )
             .await?;
@@ -2205,10 +2208,11 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 .query_region_with_backoff(
                     key,
                     true,
-                    false,
-                    &mut RetryBackoffer::new(
+                    true,
+                    &mut RetryBackoffer::with_variables(
                         self.background_cancellation.child(),
                         REGION_LOOKUP_BACKOFF_MS,
+                        crate::kv::default_variables(),
                     ),
                 )
                 .await;
@@ -2350,9 +2354,10 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     }
 
     async fn load_region_by_key_with_stale_retry(&self, key: Key) -> Result<RegionWithLeader> {
-        let mut backoffer = RetryBackoffer::new(
+        let mut backoffer = RetryBackoffer::with_variables(
             self.background_cancellation.child(),
             REGION_LOOKUP_BACKOFF_MS,
+            crate::kv::default_variables(),
         );
         self.load_region_with_backoff(key, false, "Missing", &mut backoffer)
             .await
@@ -2363,9 +2368,10 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         key: Key,
         reason: &'static str,
     ) -> Result<RegionWithLeader> {
-        let mut backoffer = RetryBackoffer::new(
+        let mut backoffer = RetryBackoffer::with_variables(
             self.background_cancellation.child(),
             REGION_LOOKUP_BACKOFF_MS,
+            crate::kv::default_variables(),
         );
         self.load_region_with_backoff(key, true, reason, &mut backoffer)
             .await
@@ -2418,17 +2424,22 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         .await
     }
 
+    /// client-go `RegionCache.loadRegion`. With `is_end_key` it is the region
+    /// ending at or containing `key`: PD's `GetPrevRegion` answers the region
+    /// before the one holding the key, so it is asked only for a key at which
+    /// its region starts.
     async fn load_region(
         &self,
         key: &Key,
-        previous: bool,
+        is_end_key: bool,
         mut leader_only: bool,
         backoffer: &mut RetryBackoffer,
     ) -> Result<RegionWithLeader> {
+        let mut search_prev = false;
         loop {
             let lookup = self.inner_client.clone().get_region_for_cache(
                 key.clone().into(),
-                previous,
+                search_prev,
                 leader_only,
             );
             let call = pd_region_meta_call("get_region_when_miss", lookup);
@@ -2442,6 +2453,15 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 result = call => result,
             };
             match result {
+                Ok(region)
+                    if is_end_key
+                        && !search_prev
+                        && !key.is_empty()
+                        && region.region.start_key.as_slice() == <&[u8]>::from(key) =>
+                {
+                    search_prev = true;
+                    leader_only = true;
+                }
                 Ok(region) => return Ok(region),
                 Err(error) if crate::request::is_decode_error(&error) => return Err(error),
                 Err(error @ Error::Unimplemented) => return Err(error),
@@ -2480,7 +2500,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         backoffer: &mut RetryBackoffer,
     ) -> Result<Vec<RegionWithLeader>> {
         let regions = self
-            .scan_regions(start_key.clone(), end_key.clone(), count, backoffer)
+            .scan_regions(start_key.clone(), end_key.clone(), count, true, backoffer)
             .await?;
         if regions.is_empty() {
             return Err(Error::StringError(format!(
@@ -2564,6 +2584,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         start_key: Key,
         end_key: Key,
         count: usize,
+        need_leader: bool,
         backoffer: &mut RetryBackoffer,
     ) -> Result<Vec<RegionWithLeader>> {
         if count == 0 {
@@ -2572,7 +2593,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         // client-go `RegionCache.scanRegions`, a span as `loadRegion`'s.
         crate::trace::detached_client_span(
             "scanRegions",
-            self.scan_regions_from_pd(start_key, end_key, count, backoffer),
+            self.scan_regions_from_pd(start_key, end_key, count, need_leader, backoffer),
         )
         .await
     }
@@ -2582,17 +2603,26 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         start_key: Key,
         end_key: Key,
         count: usize,
+        need_leader: bool,
         backoffer: &mut RetryBackoffer,
     ) -> Result<Vec<RegionWithLeader>> {
         let ranges = [pdpb::KeyRange {
             start_key: start_key.clone().into(),
             end_key: end_key.clone().into(),
         }];
+        // A follower or the router service may answer until one of them gives
+        // an unusable answer.
+        let mut options = RegionScanOptions {
+            allow_follower_handle: true,
+            allow_router_service_handle: true,
+            ..Default::default()
+        };
         loop {
             let scan = self.inner_client.clone().scan_regions(
                 start_key.clone().into(),
                 end_key.clone().into(),
                 count,
+                options,
             );
             let scanned = pd_region_meta_call("scan_regions", scan).await;
             let regions = match scanned {
@@ -2600,6 +2630,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                     regions
                 }
                 Ok(_) => {
+                    options = RegionScanOptions::default();
                     crate::stats::increment_stale_region_from_pd();
                     backoffer
                         .backoff(
@@ -2610,6 +2641,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                         .map_err(Error::from)?;
                     continue;
                 }
+                Err(error) if crate::request::is_decode_error(&error) => return Err(error),
                 Err(error) => {
                     backoffer
                         .backoff(BO_PD_RPC, format!("PD ScanRegions failed: {error}"))
@@ -2621,7 +2653,8 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             let valid_regions = regions
                 .into_iter()
                 .filter(|region| {
-                    let has_leader = region.leader.as_ref().is_some_and(|leader| leader.id != 0);
+                    let has_leader =
+                        !need_leader || region.leader.as_ref().is_some_and(|leader| leader.id != 0);
                     if !has_leader {
                         // client-go `handleRegionInfos`.
                         log::warn!(
@@ -2635,6 +2668,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 })
                 .collect::<Vec<_>>();
             if valid_regions.is_empty() {
+                options = RegionScanOptions::default();
                 crate::stats::increment_stale_region_from_pd();
                 backoffer
                     .backoff(
@@ -2663,7 +2697,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         let mut start_key = Key::default();
         loop {
             let regions = self
-                .scan_regions(start_key.clone(), Key::default(), 10_000, backoffer)
+                .scan_regions(start_key.clone(), Key::default(), 10_000, true, backoffer)
                 .await?;
             let last = regions.last().ok_or_else(|| {
                 Error::StringError("PD returned no region while refreshing region index".to_owned())
@@ -2768,7 +2802,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             let regions = match scanned {
                 Err(error) if is_unimplemented_batch_scan(&error) => {
                     return self
-                        .batch_scan_regions_fallback(ranges, count, backoffer)
+                        .batch_scan_regions_fallback(ranges, count, need_region_has_leader, backoffer)
                         .await;
                 }
                 Ok(regions) if !regions_have_gap_in_ranges(ranges, &regions, Some(count)) => {
@@ -2786,6 +2820,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                         .map_err(Error::from)?;
                     continue;
                 }
+                Err(error) if crate::request::is_decode_error(&error) => return Err(error),
                 Err(error) => {
                     backoffer
                         .backoff(BO_PD_RPC, format!("PD BatchScanRegions failed: {error}"))
@@ -2828,6 +2863,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         &self,
         ranges: &[pdpb::KeyRange],
         mut count: usize,
+        need_region_has_leader: bool,
         backoffer: &mut RetryBackoffer,
     ) -> Result<Vec<RegionWithLeader>> {
         log::warn!("range-num" = ranges.len(); "batch scan regions fallback to scan regions");
@@ -2852,6 +2888,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                     range.start_key.into(),
                     range.end_key.into(),
                     count,
+                    need_region_has_leader,
                     backoffer,
                 )
                 .await?;
@@ -5072,6 +5109,8 @@ pub(crate) mod test {
         pub get_store_count: AtomicU64,
         pub get_store_responses: Mutex<VecDeque<Result<Option<metapb::Store>>>>,
         pub get_all_stores_count: AtomicU64,
+        pub scan_options: StdMutex<Vec<RegionScanOptions>>,
+        pub scan_responses: Mutex<VecDeque<Result<Vec<RegionWithLeader>>>>,
         pub batch_scan_count: AtomicU64,
         pub batch_scan_unimplemented: AtomicBool,
         pub batch_scan_options: StdMutex<Vec<RegionScanOptions>>,
@@ -5150,10 +5189,10 @@ pub(crate) mod test {
                 .lock()
                 .await
                 .values()
-                .filter(|region| {
-                    region.start_key() < key
-                        && (region.end_key().is_empty() || key <= region.end_key())
-                })
+                // PD's `GetPrevRegion`: the region before the one holding the key.
+                .filter(|region| region.end_key() <= key && !region.end_key().is_empty())
+                .max_by_key(|region| region.end_key())
+                .into_iter()
                 .cloned()
                 .next()
                 .ok_or_else(|| Error::StringError("MockRetryClient: region not found".to_owned()))
@@ -5211,6 +5250,27 @@ pub(crate) mod test {
                 ..Default::default()
             });
             Ok(region)
+        }
+
+        async fn scan_regions(
+            self: Arc<Self>,
+            start_key: Vec<u8>,
+            end_key: Vec<u8>,
+            limit: usize,
+            options: RegionScanOptions,
+        ) -> Result<Vec<RegionWithLeader>> {
+            self.scan_options.lock().unwrap().push(options);
+            if let Some(response) = self.scan_responses.lock().await.pop_front() {
+                return response;
+            }
+            let mut regions = self.regions.lock().await.values().cloned().collect::<Vec<_>>();
+            regions.retain(|region| {
+                (region.region.end_key.is_empty() || region.region.end_key > start_key)
+                    && (end_key.is_empty() || region.region.start_key < end_key)
+            });
+            regions.sort_by(|left, right| left.region.start_key.cmp(&right.region.start_key));
+            regions.truncate(limit);
+            Ok(regions)
         }
 
         async fn batch_scan_regions(
@@ -5334,18 +5394,25 @@ pub(crate) mod test {
     async fn pd_lookup_backoff_recovers_previous_region_and_rpc_errors() {
         for previous in [false, true] {
             let client = Arc::new(MockRetryClient::default());
-            let responses = if previous {
-                &client.get_prev_region_responses
+            // The region holding the key; for an end key it starts there, so
+            // the one before it is asked for.
+            let holder = if previous {
+                region_with_leader(43, b"b", b"z")
             } else {
-                &client.get_region_responses
+                region_with_leader(42, b"a", b"z")
             };
-            responses.lock().await.extend([
+            client.get_region_responses.lock().await.extend([
                 Err(Error::GrpcAPI(tonic::Status::unavailable(
                     "transient PD error",
                 ))),
                 Err(Error::RegionForKeyNotFound { key: b"b".to_vec() }),
-                Ok(region_with_leader(42, b"a", b"z")),
+                Ok(holder),
             ]);
+            client
+                .get_prev_region_responses
+                .lock()
+                .await
+                .push_back(Ok(region_with_leader(42, b"a", b"b")));
             let cache = RegionCache::new(client.clone());
             let mut backoffer = RetryBackoffer::new(Cancellation::background(), 1000);
             let result = cache
@@ -5355,11 +5422,79 @@ pub(crate) mod test {
             assert_eq!(result.id(), 42);
             assert_eq!(backoffer.total_backoff_times(), 2);
             assert!(backoffer.total_sleep_ms() >= BO_PD_RPC.base_ms * 3 / 2);
-            assert_eq!(
-                *client.region_lookup_routes.lock().unwrap(),
-                [(previous, false), (previous, true), (previous, true)]
-            );
+            let mut routes = vec![(false, false), (false, true), (false, true)];
+            if previous {
+                routes.push((true, true));
+            }
+            assert_eq!(*client.region_lookup_routes.lock().unwrap(), routes);
         }
+    }
+
+    /// client-go `loadRegion` asks PD for the region holding an end key, and
+    /// for the one before it only when that region starts at the key.
+    #[tokio::test]
+    async fn an_end_key_inside_a_region_is_loaded_from_that_region() {
+        let client = Arc::new(MockRetryClient::default());
+        client.regions.lock().await.extend([
+            (1, region_with_leader(1, b"a", b"m")),
+            (2, region_with_leader(2, b"m", b"z")),
+        ]);
+        for (end_key, want, routes) in [
+            (b"p", 2, vec![(false, false)]),
+            (b"m", 1, vec![(false, false), (true, true)]),
+        ] {
+            client.region_lookup_routes.lock().unwrap().clear();
+            let cache = RegionCache::new(client.clone());
+            let region = cache.get_region_by_end_key(&end_key.to_vec().into()).await.unwrap();
+            assert_eq!(region.id(), want);
+            assert_eq!(*client.region_lookup_routes.lock().unwrap(), routes);
+        }
+    }
+
+    /// client-go `scanRegions` drops its options after an unusable answer, so
+    /// the PD leader answers next; a key that does not decode ends the scan.
+    #[tokio::test]
+    async fn a_bad_scan_answer_is_asked_of_the_pd_leader() {
+        let client = Arc::new(MockRetryClient::default());
+        let leaderless = |id, start: &[u8], end: &[u8]| {
+            let mut region = region_with_leader(id, start, end);
+            region.leader = None;
+            region
+        };
+        for bad in [
+            vec![],
+            vec![region_with_leader(1, b"a", b"c"), region_with_leader(2, b"d", b"z")],
+            vec![leaderless(1, b"a", b"z")],
+        ] {
+            client.scan_options.lock().unwrap().clear();
+            client.scan_responses.lock().await.extend([Ok(bad), Ok(vec![region_with_leader(3, b"a", b"z")])]);
+            let cache = RegionCache::new(client.clone());
+            let mut backoffer = RetryBackoffer::new(Cancellation::background(), 10_000);
+            let regions = cache
+                .scan_regions(b"a".to_vec().into(), b"z".to_vec().into(), 10, true, &mut backoffer)
+                .await
+                .unwrap();
+            assert_eq!(region_ids(&regions), [3]);
+            let options = client.scan_options.lock().unwrap();
+            assert_eq!(options.iter().map(|o| o.allow_follower_handle).collect::<Vec<_>>(), [true, false]);
+        }
+
+        client.scan_responses.lock().await.push_back(Ok(vec![leaderless(4, b"a", b"z")]));
+        let cache = RegionCache::new(client.clone());
+        let mut backoffer = RetryBackoffer::new(Cancellation::background(), 10_000);
+        let regions = cache
+            .scan_regions(b"a".to_vec().into(), b"z".to_vec().into(), 10, false, &mut backoffer)
+            .await
+            .unwrap();
+        assert_eq!(region_ids(&regions), [4], "a caller that needs no leader takes the region");
+
+        client.scan_responses.lock().await.push_back(Err(Error::ApiCodecDecode(Box::new(Error::StringError("bad region key".to_owned())))));
+        let error = cache
+            .scan_regions(b"a".to_vec().into(), b"z".to_vec().into(), 10, true, &mut backoffer)
+            .await
+            .unwrap_err();
+        assert!(crate::request::is_decode_error(&error), "{error:?}");
+        assert_eq!(backoffer.total_backoff_times(), 0);
     }
 
     #[tokio::test]
@@ -6021,11 +6156,10 @@ pub(crate) mod test {
         assert_eq!(key_client.get_region_with_buckets_count.load(SeqCst), 1);
 
         let end_client = Arc::new(MockRetryClient::default());
-        end_client
-            .regions
-            .lock()
-            .await
-            .insert(1, region_with_leader(1, b"", b"m"));
+        end_client.regions.lock().await.extend([
+            (1, region_with_leader(1, b"", b"m")),
+            (2, region_with_leader(2, b"m", b"")),
+        ]);
         let end_cache = RegionCache::new(end_client.clone());
         assert_eq!(
             end_cache
@@ -6034,7 +6168,7 @@ pub(crate) mod test {
                 .buckets_version(),
             9
         );
-        assert_eq!(end_client.get_region_with_buckets_count.load(SeqCst), 1);
+        assert_eq!(end_client.get_region_with_buckets_count.load(SeqCst), 2);
         Ok(())
     }
 
@@ -6556,6 +6690,11 @@ pub(crate) mod test {
         let cache = RegionCache::new(client.clone());
         assert!(cache.add_region(setup(20, b"b", b"d", 2)).await);
         client
+            .get_region_responses
+            .lock()
+            .await
+            .extend([Ok(setup(20, b"b", b"d", 2)), Ok(setup(20, b"b", b"d", 2))]);
+        client
             .get_prev_region_responses
             .lock()
             .await
@@ -6567,7 +6706,7 @@ pub(crate) mod test {
                 .id(),
             22
         );
-        assert_eq!(client.get_region_count.load(SeqCst), 2);
+        assert_eq!(client.get_region_count.load(SeqCst), 4);
         Ok(())
     }
 

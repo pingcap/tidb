@@ -193,10 +193,13 @@ pub enum PdOracleError {
     Validation(String),
 }
 
+/// What [`LastTimestampCell`] counts its arrivals from.
+static MONOTONIC_BASE: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+
 #[derive(Clone, Copy, Debug)]
 struct LastTimestamp {
     timestamp: u64,
-    arrival: SystemTime,
+    arrival: Instant,
 }
 
 /// client-go `lastTSO` behind `lastTSPointer`'s compare-and-swap: a scope's
@@ -206,13 +209,14 @@ struct LastTimestamp {
 #[derive(Debug, Default)]
 struct LastTimestampCell {
     timestamp: AtomicU64,
-    /// Nanoseconds since the Unix epoch.
+    /// Nanoseconds since [`MONOTONIC_BASE`]: Go's `lastTSO.arrival` is a
+    /// `time.Time`, whose differences are of the monotonic clock.
     arrival: AtomicU64,
 }
 
 impl LastTimestampCell {
-    fn advance(&self, timestamp: u64, arrival: SystemTime) {
-        let arrival = arrival.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    fn advance(&self, timestamp: u64, arrival: Instant) {
+        let arrival = arrival.saturating_duration_since(*MONOTONIC_BASE).as_nanos();
         self.arrival.fetch_max(u64::try_from(arrival).unwrap_or(u64::MAX), Ordering::AcqRel);
         self.timestamp.fetch_max(timestamp, Ordering::AcqRel);
     }
@@ -221,7 +225,7 @@ impl LastTimestampCell {
         let timestamp = self.timestamp.load(Ordering::Acquire);
         (timestamp != 0).then(|| LastTimestamp {
             timestamp,
-            arrival: std::time::UNIX_EPOCH + Duration::from_nanos(self.arrival.load(Ordering::Acquire)),
+            arrival: *MONOTONIC_BASE + Duration::from_nanos(self.arrival.load(Ordering::Acquire)),
         })
     }
 }
@@ -328,7 +332,7 @@ impl PdOracle {
         let advance = |last: &LastTimestampCell| {
             // Behind another request's: nothing to record.
             if last.timestamp.load(Ordering::Acquire) < timestamp {
-                last.advance(timestamp, SystemTime::now());
+                last.advance(timestamp, Instant::now());
             }
         };
         if scope == super::GLOBAL_TXN_SCOPE {
@@ -424,7 +428,7 @@ impl PdOracle {
                 previous_seconds,
             )));
         }
-        let elapsed_since_arrival = signed_duration_nanoseconds(SystemTime::now(), last.arrival);
+        let elapsed_since_arrival = i64::try_from(last.arrival.elapsed().as_nanos()).unwrap_or(i64::MAX);
         let stale_time = add_wrapping_nanoseconds(
             physical_time,
             elapsed_since_arrival
@@ -1391,7 +1395,7 @@ mod tests {
             super::super::GLOBAL_TXN_SCOPE => &oracle.state.global_last,
             scope => &*scoped.entry(scope.to_owned()).or_default(),
         };
-        last.advance(timestamp, get_time_from_ts(timestamp));
+        last.advance(timestamp, Instant::now());
     }
 
     async fn wait_for_low_resolution_change(oracle: &PdOracle, check_frequency: Duration) {
@@ -2948,7 +2952,7 @@ mod tests {
     fn a_scope_keeps_its_highest_timestamp_and_latest_arrival() {
         let last = LastTimestampCell::default();
         assert!(last.get().is_none());
-        let at = |ms| UNIX_EPOCH + Duration::from_millis(ms);
+        let at = |ms| *MONOTONIC_BASE + Duration::from_millis(ms);
         last.advance(20, at(2_000));
         // An earlier request's answer, recorded late.
         last.advance(10, at(1_000));

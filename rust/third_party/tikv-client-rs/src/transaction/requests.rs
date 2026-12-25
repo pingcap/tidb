@@ -2234,21 +2234,14 @@ impl Shardable for kvrpcpb::FlushRequest {
         &self,
         pd_client: &'a Arc<impl PdClient>,
     ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
-        let mut mutations = self.mutations.clone();
-        mutations.sort_by(|a, b| a.key.cmp(&b.key));
-        // Go `batched.appendBatchMutationsBySize`.
-        let batch_size = if crate::util::eval_failpoint("twoPCRequestBatchSizeLimit", crate::util::FailpointValue).ok().flatten().is_some() { 1 }
-            else { TXN_COMMIT_BATCH_SIZE.load(Ordering::Relaxed) };
-        region_stream_for_keys(mutations.into_iter(), pd_client.as_ref())
-            .flat_map(move |result| match result {
-                Ok((mutations, region)) => {
-                    stream::iter(kvrpcpb::FlushRequest::batches(mutations, batch_size))
-                        .map(move |batch| Ok((batch, region.clone())))
-                        .boxed()
-                }
-                Err(error) => stream::iter([Err(error)]).boxed(),
-            })
-            .boxed()
+        flush_shards(self.mutations.clone(), pd_client)
+    }
+
+    fn take_shards<'a>(
+        &mut self,
+        pd_client: &'a Arc<impl PdClient>,
+    ) -> BoxStream<'a, Result<(Self::Shard, RegionWithLeader)>> {
+        flush_shards(std::mem::take(&mut self.mutations), pd_client)
     }
 
     // client-go's 2PC batch executor keeps each batch's Backoffer apart.
@@ -2260,12 +2253,62 @@ impl Shardable for kvrpcpb::FlushRequest {
         self.mutations = shard;
     }
 
+    /// The shard's copy, without cloning the generation `apply_shard`
+    /// replaces: client-go `buildPipelinedFlushRequest` holds its own batch
+    /// only.
+    fn clone_then_apply_shard(&self, shard: Self::Shard) -> Self
+    where
+        Self: Sized + Clone,
+    {
+        let kvrpcpb::FlushRequest {
+            context,
+            mutations: _,
+            primary_key,
+            start_ts,
+            min_commit_ts,
+            generation,
+            lock_ttl,
+            assertion_level,
+        } = self;
+        kvrpcpb::FlushRequest {
+            context: context.clone(),
+            mutations: shard,
+            primary_key: primary_key.clone(),
+            start_ts: *start_ts,
+            min_commit_ts: *min_commit_ts,
+            generation: *generation,
+            lock_ttl: *lock_ttl,
+            assertion_level: *assertion_level,
+        }
+    }
+
     fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
         self.set_region_from_store(store)?;
         self.set_replica_read(store.is_replica_read());
         self.set_stale_read(store.stale_read);
         Ok(())
     }
+}
+
+/// A generation's mutations by region, in batches.
+fn flush_shards<'a>(
+    mut mutations: Vec<kvrpcpb::Mutation>,
+    pd_client: &'a Arc<impl PdClient>,
+) -> BoxStream<'a, Result<(Vec<kvrpcpb::Mutation>, RegionWithLeader)>> {
+    mutations.sort_by(|a, b| a.key.cmp(&b.key));
+    // Go `batched.appendBatchMutationsBySize`.
+    let batch_size = if crate::util::eval_failpoint("twoPCRequestBatchSizeLimit", crate::util::FailpointValue).ok().flatten().is_some() { 1 }
+        else { TXN_COMMIT_BATCH_SIZE.load(Ordering::Relaxed) };
+    region_stream_for_keys(mutations.into_iter(), pd_client.as_ref())
+        .flat_map(move |result| match result {
+            Ok((mutations, region)) => {
+                stream::iter(kvrpcpb::FlushRequest::batches(mutations, batch_size))
+                    .map(move |batch| Ok((batch, region.clone())))
+                    .boxed()
+            }
+            Err(error) => stream::iter([Err(error)]).boxed(),
+        })
+        .boxed()
 }
 
 impl Batchable for kvrpcpb::FlushRequest {
@@ -2803,6 +2846,31 @@ mod tests {
     use std::sync::Arc;
     use std::sync::Mutex;
 
+    /// client-go `buildPipelinedFlushRequest` makes each request from its
+    /// batch alone: the batches take the generation's mutations, which no
+    /// batch's request copies again.
+    #[tokio::test]
+    async fn a_flush_moves_its_mutations_into_its_batches() {
+        let mutation = |key: u8| kvrpcpb::Mutation { key: vec![key], value: vec![key; 64], ..Default::default() };
+        let mut request = kvrpcpb::FlushRequest {
+            mutations: vec![mutation(1), mutation(20)],
+            primary_key: vec![1],
+            generation: 3,
+            ..Default::default()
+        };
+        let values = request.mutations.iter().map(|mutation| mutation.value.as_ptr()).collect::<Vec<_>>();
+        let pd_client = Arc::new(crate::mock::MockPdClient::default());
+        let shards = request.take_shards(&pd_client).collect::<Vec<_>>().await;
+        assert!(request.mutations.is_empty());
+        assert_eq!(shards.len(), 2);
+        for (shard, value) in shards.into_iter().zip(values) {
+            let copy = request.clone_then_apply_shard(shard.unwrap().0);
+            assert_eq!(copy.mutations.len(), 1);
+            assert_eq!(copy.mutations[0].value.as_ptr(), value);
+            assert_eq!((copy.generation, copy.primary_key), (3, vec![1]));
+        }
+    }
+
     /// A request's shard copy is exactly a full clone with the shard applied,
     /// for every request that builds it without cloning the replaced vectors.
     #[test]
@@ -2825,6 +2893,17 @@ mod tests {
             region_id: 7,
             ..Default::default()
         });
+        let flush = kvrpcpb::FlushRequest {
+            context: context.clone(),
+            mutations: vec![mutation(b"a"), mutation(b"b")],
+            primary_key: b"a".to_vec(),
+            start_ts: 1,
+            min_commit_ts: 2,
+            generation: 3,
+            lock_ttl: 4,
+            assertion_level: 1,
+        };
+        same(&flush, vec![mutation(b"b")]);
         let prewrite = kvrpcpb::PrewriteRequest {
             context: context.clone(),
             mutations: vec![mutation(b"a"), mutation(b"b"), mutation(b"c")],

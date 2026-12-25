@@ -62,7 +62,7 @@ fn new_backoffer(key_count: usize) -> Arc<Mutex<Backoffer>> {
     let budget = (key_count as u64)
         .saturating_mul(SPLIT_REGION_BACKOFF)
         .min(MAX_SPLIT_REGIONS_BACKOFF);
-    Arc::new(Mutex::new(Backoffer::new(caller_cancellation(), budget)))
+    Arc::new(Mutex::new(Backoffer::with_variables(caller_cancellation(), budget, crate::kv::default_variables())))
 }
 
 /// The caller's `ctx`.
@@ -356,14 +356,14 @@ fn is_scattering(operator: &pdpb::GetOperatorResponse) -> bool {
 
 /// client-go `WaitScatterRegionFinish`; a `back_off` of zero or less takes
 /// the default budget.
-pub(super) async fn wait_scatter_region_finish(
+pub(crate) async fn wait_scatter_region_finish(
     pd_client: Arc<impl PdClient>,
     region_id: u64,
     back_off: i64,
 ) -> Result<()> {
     let back_off = u64::try_from(back_off).ok().filter(|ms| *ms > 0).unwrap_or(WAIT_SCATTER_REGION_FINISH_BACKOFF);
     log::info!(regionID = region_id, "backoff(ms)" = back_off; "wait scatter region");
-    let mut bo = Backoffer::new(caller_cancellation(), back_off);
+    let mut bo = Backoffer::with_variables(caller_cancellation(), back_off, crate::kv::default_variables());
     let mut log_freq = 0;
     loop {
         let reason = match pd_client.clone().get_operator(region_id).await {
@@ -396,7 +396,7 @@ pub(super) async fn wait_scatter_region_finish(
 
 /// client-go `CheckRegionInScattering`.
 pub(super) async fn check_region_in_scattering(pd_client: Arc<impl PdClient>, region_id: u64) -> Result<bool> {
-    let mut bo = Backoffer::new(Cancellation::background(), LOCATE_REGION_MAX_BACKOFF);
+    let mut bo = Backoffer::with_variables(Cancellation::background(), LOCATE_REGION_MAX_BACKOFF, crate::kv::default_variables());
     loop {
         match pd_client.clone().get_operator(region_id).await {
             Ok(operator) => return Ok(is_scattering(&operator)),

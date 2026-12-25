@@ -1109,6 +1109,11 @@ impl<Req: KvRequest> Dispatch<Req> {
         self.settle_send(request, settled, admission)
     }
 
+    /// The hook of the async-commit or 1PC prewrite this request belongs to.
+    pub(crate) fn prewrite_ambiguity(&self) -> Option<&crate::transaction::PrewriteAmbiguityHook> {
+        self.env.interceptor.as_ref().and_then(RpcInterceptorChain::prewrite_ambiguity)
+    }
+
     /// client-go's resource-control interceptor after the send, after the
     /// prewrite-ambiguity hook: the response is charged to its group, or
     /// returned if the group has to wait for its tokens.
@@ -1118,7 +1123,7 @@ impl<Req: KvRequest> Dispatch<Req> {
         result: crate::interceptor::RpcDispatchResult,
         admission: &Admission,
     ) -> std::result::Result<SettledSend, UnpaidResponse> {
-        if let Some(hook) = self.env.interceptor.as_ref().and_then(RpcInterceptorChain::prewrite_ambiguity) {
+        if let Some(hook) = self.prewrite_ambiguity() {
             hook.observe_response(request, &result);
         }
         let Some(selected) = self.selected_resource_control(admission, request) else {
@@ -2212,41 +2217,29 @@ where
         one_region: Option<bool>,
         snapshot_region_scope: Option<bool>,
         snapshot_async_batch_get: bool,
-        relocated_from: &Option<crate::region::RegionVerId>,
+        relocated: bool,
     ) -> Result<(Vec<Result<(P::Shard, RegionWithLeader)>>, usize, bool)> {
         // client-go `doActionOnGroupMutations` on the request's grouping. A
-        // region error's `batch.relocate` retries a batch whose first key
-        // stays in the same region in place, and otherwise runs the action on
-        // the batch's keys again, regrouping them.
+        // region error's `batch.relocate` retries a batch that one region
+        // still holds in place, and otherwise runs the action on the batch's
+        // keys again, regrouping them.
         if shards.len() == 1 {
-            if let Ok((_, region)) = &shards[0] {
-                if relocated_from
-                    .as_ref()
-                    .is_none_or(|previous| region.ver_id() != *previous)
-                {
-                    current_plan.observe_grouping(1, 1, relocated_from.is_some());
+            if shards[0].is_ok() {
+                if !relocated {
+                    current_plan.observe_grouping(1, 1, false);
                 }
                 if let Some(internal) = snapshot_region_scope {
                     crate::stats::observe_snapshot_regions(internal, 1);
                 }
             }
         } else {
-            if shards.iter().all(Result::is_ok)
-                && relocated_from.as_ref().is_none_or(|previous| {
-                    shards
-                        .first()
-                        .and_then(|shard| shard.as_ref().ok())
-                        .map(|(_, region)| region.ver_id())
-                        .as_ref()
-                        != Some(previous)
-                })
-            {
+            if shards.iter().all(Result::is_ok) {
                 let mut regions = shards
                     .iter()
                     .filter_map(|shard| shard.as_ref().ok().map(|(_, region)| region.id()))
                     .collect::<Vec<_>>();
                 regions.dedup();
-                current_plan.observe_grouping(regions.len(), shards.len(), relocated_from.is_some());
+                current_plan.observe_grouping(regions.len(), shards.len(), relocated);
             }
             if let Some(internal) = snapshot_region_scope {
                 if shards.iter().all(Result::is_ok) {
@@ -2435,7 +2428,7 @@ where
         one_region: Option<bool>,
         snapshot_region_scope: Option<bool>,
         snapshot_async_batch_get: bool,
-        relocated_from: Option<crate::region::RegionVerId>,
+        relocated: bool,
     ) -> Result<<Self as Plan>::Result> {
         let shards = current_plan.take_shards(pd_client).collect::<Vec<_>>().await;
         let (mut shards, shards_len, record_async_batch_get_metric) = Self::grouped_shards(
@@ -2444,12 +2437,12 @@ where
             one_region,
             snapshot_region_scope,
             snapshot_async_batch_get,
-            &relocated_from,
+            relocated,
         )?;
         if shards_len == 0 {
             return Ok(Vec::new());
         }
-        if relocated_from.is_some() {
+        if relocated {
             // client-go `batchKeys.relocate`: a batch still in one region
             // goes on in its loop, one that split starts over as new batches.
             current_plan.start_round(shards_len > 1);
@@ -2560,7 +2553,7 @@ where
             one_region,
             snapshot_region_scope,
             snapshot_async_batch_get,
-            &None,
+            false,
         )?;
         if shards_len == 0 {
             return Ok(Vec::new());
@@ -2882,7 +2875,6 @@ where
         // BatchGet path sends its first attempt with `SendReqAsync`, which
         // opens no span.
         let slot = Self::bo_span_slot(backoff, plan).await;
-        let batch_region = region.ver_id();
         let shard = Self::single_shard_handler(
             pd_client,
             plan,
@@ -2916,7 +2908,6 @@ where
                         in_flight,
                         preserve_region_results,
                         one_region,
-                        batch_region,
                     ),
                 )
                 .await
@@ -2950,7 +2941,6 @@ where
         in_flight: InFlight,
         preserve_region_results: bool,
         one_region: Option<bool>,
-        batch_region: crate::region::RegionVerId,
     ) -> futures::future::BoxFuture<'a, Result<<Self as Plan>::Result>> {
         Box::pin(async move {
             if let Some((config, reason, error)) = region_miss {
@@ -2978,7 +2968,7 @@ where
                 one_region,
                 None,
                 false,
-                Some(batch_region),
+                true,
             )
             .await
         })
@@ -3614,6 +3604,12 @@ where
                             plan.mark_retry_request();
                             drop(on_region_error_span);
                             return ControlFlow::Continue(region_store.region_with_leader);
+                        }
+                        // A caller that takes the whole response backs off
+                        // on its region error itself, which ends with the
+                        // spent budget's error.
+                        Err(error) if !backoff.answers_whole_response() => {
+                            return ControlFlow::Break(SendReqOutcome::Done(Err(error)));
                         }
                         Ok(false) | Err(_) => {
                             return ControlFlow::Break(Self::region_error_outcome(backoff, resp, e));
@@ -4384,7 +4380,7 @@ where
                             self.one_region,
                             self.snapshot_region_scope,
                             self.snapshot_async_batch_get,
-                            None,
+                            false,
                         ),
                     )
                     .await
@@ -5421,7 +5417,9 @@ impl<P: Plan, PdC: PdClient> ResolveLock<P, PdC> {
     // explicit Rust backoffs must retain their attempt limit on every path.
     async fn wait_for_lock_retry(&mut self, ttl_ms: Option<i64>, exhausted: Error) -> Result<()> {
         if let Some(wait) = &self.env.pessimistic_lock_wait {
-            if ttl_ms.is_none_or(|ttl| ttl > 0) {
+            // client-go sends again at once for a recently updated lock; the
+            // send itself checks the kill signal and the execution deadline.
+            if ttl_ms.is_some_and(|ttl| ttl > 0) {
                 wait()?;
             }
         } else if let Some(backoff) = self.snapshot_lock_backoff.as_mut() {
@@ -6987,6 +6985,31 @@ mod test {
             0
         );
         assert!(details.drain_ru_v2().is_none());
+    }
+
+    /// client-go's caller backs off once more on the region error of a store
+    /// that stays full, and the spent Backoffer answers `ErrTiKVDiskFull`.
+    #[tokio::test]
+    async fn a_store_that_stays_full_ends_in_tikv_disk_full() {
+        let client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(|_| {
+            Ok(Box::new(kvrpcpb::GetResponse {
+                region_error: Some(Box::new(errorpb::Error {
+                    disk_full: Some(Default::default()),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }) as Box<dyn std::any::Any>)
+        })));
+        let error = PlanBuilder::new(client, Keyspace::Disable, kvrpcpb::GetRequest::default())
+            .retry_multi_region_with_retry_backoffer(RetryBackoffer::new(
+                crate::async_util::Cancellation::background(),
+                1,
+            ))
+            .plan()
+            .execute()
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "tikv disk full");
     }
 
     #[tokio::test]
