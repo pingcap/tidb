@@ -194,6 +194,11 @@ func (v *inputVersions) prepareScan(e exec.Executor, t table.Table, req *tipb.DA
 		if partition >= 0 {
 			id = row.GetInt64(partition)
 		}
+		if handle.IsInt() {
+			var buf [tablecodec.RecordRowKeyLen]byte
+			key := tablecodec.AppendIntRowKey(buf[:0], id, row.GetInt64(handle.GetCol(0).Index))
+			return v.stage(key, row.GetUint64(ts))
+		}
 		h, err := handle.BuildHandle(v.sc, row)
 		if err != nil {
 			return err
