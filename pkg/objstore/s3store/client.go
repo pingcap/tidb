@@ -21,6 +21,7 @@ import (
 	"io"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -45,6 +46,11 @@ const (
 	noSuchKey    = "NoSuchKey"
 )
 
+type uploaderKey struct {
+	partSize    int64
+	concurrency int
+}
+
 type s3Client struct {
 	svc S3API
 	storeapi.BucketPrefix
@@ -55,6 +61,9 @@ type s3Client struct {
 	// doesn't send the Content-MD5 header while the doc says it must be sent,
 	// and might report "Missing required header for this request: Content-Md5"
 	s3Compatible bool
+
+	uploadersMu sync.Mutex
+	uploaders   map[uploaderKey]*manager.Uploader
 }
 
 var _ s3like.PrefixClient = (*s3Client)(nil)
@@ -409,7 +418,25 @@ func (c *s3Client) MultipartWriter(ctx context.Context, name string) (objectio.W
 	}, nil
 }
 
-func (c *s3Client) MultipartUploader(name string, partSize int64, concurrency int) s3like.Uploader {
+func (c *s3Client) getOrCreateUploader(partSize int64, concurrency int) *manager.Uploader {
+	if partSize == 0 {
+		partSize = manager.DefaultUploadPartSize
+	}
+	if concurrency == 0 {
+		concurrency = manager.DefaultUploadConcurrency
+	}
+	key := uploaderKey{
+		partSize:    partSize,
+		concurrency: concurrency,
+	}
+	c.uploadersMu.Lock()
+	defer c.uploadersMu.Unlock()
+	if c.uploaders == nil {
+		c.uploaders = make(map[uploaderKey]*manager.Uploader, 2)
+	}
+	if up, ok := c.uploaders[key]; ok {
+		return up
+	}
 	up := manager.NewUploader(c.svc, func(u *manager.Uploader) {
 		u.PartSize = partSize
 		u.Concurrency = concurrency
@@ -419,6 +446,12 @@ func (c *s3Client) MultipartUploader(name string, partSize int64, concurrency in
 			u.ClientOptions = append(u.ClientOptions, withContentMD5)
 		}
 	})
+	c.uploaders[key] = up
+	return up
+}
+
+func (c *s3Client) MultipartUploader(name string, partSize int64, concurrency int) s3like.Uploader {
+	up := c.getOrCreateUploader(partSize, concurrency)
 	return &multipartUploader{
 		uploader:                up,
 		BucketPrefix:            c.BucketPrefix,
