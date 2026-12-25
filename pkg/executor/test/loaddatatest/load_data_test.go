@@ -29,6 +29,9 @@ import (
 	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/lightning/mydump"
+	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/resourcemanager"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/sessionctx"
@@ -38,6 +41,8 @@ import (
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/gctuner"
+	semv1 "github.com/pingcap/tidb/pkg/util/sem"
+	semv2 "github.com/pingcap/tidb/pkg/util/sem/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/tikvrpc"
@@ -490,6 +495,81 @@ func TestLoadDataFromServerFile(t *testing.T) {
 	tk.MustExec("create table load_data_test (a int)")
 	err := tk.ExecToErr("load data infile 'remote.csv' into table load_data_test")
 	require.ErrorContains(t, err, "[executor:8154]Don't support load data from tidb-server's disk.")
+}
+
+func TestLoadDataEndpointDomains(t *testing.T) {
+	tk := testkit.NewTestKit(t, loadDataStore)
+	tk.MustExec("create table test.load_data_endpoints (a int)")
+	t.Cleanup(func() { tk.MustExec("drop table test.load_data_endpoints") })
+	const source = "s3://bucket/data.csv?secret-access-key=secret-value&endpoint="
+	const custom = "https://storage.example.com"
+	for _, mode := range []string{"disabled", "v1", "v2"} {
+		t.Run(mode, func(t *testing.T) {
+			switch mode {
+			case "v1":
+				semv1.Enable()
+				t.Cleanup(semv1.Disable)
+			case "v2":
+				require.NoError(t, semv2.EnableBy(&semv2.Config{TiDBVersion: "v0.0.0"}))
+				t.Cleanup(semv2.Disable)
+			}
+			// Compile only: accepted sources must not open a storage connection.
+			checkSource := func(t *testing.T, path string, local bool, expectedErr error) {
+				t.Helper()
+				localKeyword := ""
+				if local {
+					localKeyword = "LOCAL "
+				}
+				node, err := parser.New().ParseOneStmt("LOAD DATA "+localKeyword+"INFILE '"+path+"' INTO TABLE test.load_data_endpoints", "", "")
+				require.NoError(t, err)
+				compiler := executor.Compiler{Ctx: tk.Session()}
+				stmt, err := compiler.Compile(context.Background(), node)
+				if expectedErr != nil {
+					require.ErrorIs(t, err, expectedErr)
+					require.NotContains(t, err.Error(), "secret-value")
+					return
+				}
+				require.NoError(t, err)
+				plan, ok := stmt.Plan.(*plannercore.LoadData)
+				require.True(t, ok)
+				require.Equal(t, path, plan.Path)
+				require.Equal(t, local, plan.FileLocRef == ast.FileLocClient)
+			}
+			checkSource(t, "gs://bucket/data.csv", false, nil)
+			checkSource(t, source, false, nil)
+			for _, scheme := range []string{"azure", "azblob"} {
+				checkSource(t, scheme+"://bucket/data.csv?account-name=account123&sas-token=secret-value", false, nil)
+				checkSource(t, scheme+"://bucket/data.csv?account-name=invalid_name&sas-token=secret-value", false, exeerrors.ErrLoadDataInvalidURI)
+				checkSource(t, scheme+"://bucket/data.csv?account-name=invalid_name&sas-token=secret-value", true, nil)
+			}
+			checkSource(t, source+"https://storage.googleapis.com", false, nil)
+			checkSource(t, source+"https://oss-cn-hangzhou.aliyuncs.com", false, nil)
+			checkSource(t, source+"https://s3.us-east-1.amazonaws.com", false, exeerrors.ErrLoadDataInvalidURI)
+			checkSource(t, "gs://bucket/data.csv?endpoint=https://storage.googleapis.com", false, exeerrors.ErrLoadDataInvalidURI)
+			checkSource(t, "oss://bucket/data.csv?endpoint=https://oss-cn-hangzhou.aliyuncs.com", false, exeerrors.ErrLoadDataInvalidURI)
+			checkSource(t, source+custom, false, exeerrors.ErrLoadDataInvalidURI)
+			checkSource(t, source+custom, true, nil)
+			checkSource(t, "/tmp/data%zz.csv?endpoint="+custom, true, nil)
+			checkSource(t, "s3://bucket/%zz?secret-access-key=secret-value", false, exeerrors.ErrLoadDataInvalidURI)
+			require.ErrorIs(t, tk.ExecToErr("LOAD DATA INFILE 'data.csv' INTO TABLE test.load_data_endpoints"), exeerrors.ErrLoadDataFromServerDisk)
+			tk.MustExec("set global tidb_cloud_storage_allowed_endpoints = 'Storage.Example.COM'")
+			t.Cleanup(func() { tk.MustExec("set global tidb_cloud_storage_allowed_endpoints = default") })
+			checkSource(t, source+custom, false, nil)
+			for _, path := range []string{
+				source + "https://sub.storage.example.com",
+				source + "https://storage.example.org",
+				"gs://bucket/data.csv?EndPoint=https://storage.example.org",
+				"azblob://bucket/data.csv?%65ndpoint=https://storage.example.org",
+				source + "https://storage.googleapis.com&endpoint=https://storage.example.org",
+			} {
+				checkSource(t, path, false, exeerrors.ErrLoadDataInvalidURI)
+			}
+			checkSource(t, "s3://bucket/data.csv?region=%zz&secret-access-key=secret-value", false, exeerrors.ErrLoadDataInvalidURI)
+			tk.MustExec("set global tidb_cloud_storage_allowed_endpoints = 'storage.example.com, *'")
+			checkSource(t, source+"https://storage.example.org", false, nil)
+			checkSource(t, source+"https://storage.example.org&endpoint=file://storage.example.com", false, exeerrors.ErrLoadDataInvalidURI)
+		})
+	}
 }
 
 var loadDataStore kv.Storage
