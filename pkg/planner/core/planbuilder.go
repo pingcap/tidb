@@ -1906,14 +1906,17 @@ func (b *PlanBuilder) buildAdmin(ctx context.Context, as *ast.AdminStmt) (base.P
 	case ast.AdminPluginDisable:
 		return &AdminPlugins{Action: Disable, Plugins: as.Plugins}, nil
 	case ast.AdminFlushBindings:
+		b.requireReloadOrSuperPriv()
 		return &SQLBindPlan{SQLBindOp: OpFlushBindings}, nil
 	case ast.AdminCaptureBindings:
 		return nil, errors.Errorf("Auto Capture is not supported")
 	case ast.AdminEvolveBindings:
 		return nil, errors.Errorf("Cannot enable baseline evolution feature, it is not generally available now")
 	case ast.AdminReloadBindings:
+		b.requireReloadOrSuperPriv()
 		return &SQLBindPlan{SQLBindOp: OpReloadBindings}, nil
 	case ast.AdminReloadClusterBindings:
+		b.requireReloadOrSuperPriv()
 		return &SQLBindPlan{SQLBindOp: OpReloadClusterBindings}, nil
 	case ast.AdminReloadStatistics:
 		return &Simple{Statement: as, ResolveCtx: b.resolveCtx}, nil
@@ -1939,6 +1942,13 @@ func (b *PlanBuilder) buildAdmin(ctx context.Context, as *ast.AdminStmt) (base.P
 	// Admin command can only be executed by administrator.
 	b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SuperPriv, "", "", "", nil)
 	return ret, nil
+}
+
+// requireReloadOrSuperPriv is for statements that refresh in-memory state, like FLUSH.
+// SUPER is sufficient too, because the other ADMIN statements require it.
+func (b *PlanBuilder) requireReloadOrSuperPriv() {
+	err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or RELOAD")
+	b.visitInfo = appendVisitInfo(b.visitInfo, mysql.ReloadPriv|mysql.SuperPriv, "", "", "", err)
 }
 
 func (b *PlanBuilder) buildPhysicalIndexLookUpReader(_ context.Context, dbName ast.CIStr, tbl table.Table, idx *model.IndexInfo) (base.Plan, error) {
