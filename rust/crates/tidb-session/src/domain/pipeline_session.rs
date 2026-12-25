@@ -50,9 +50,10 @@ pub fn exec_binary_param<'c>(
     values: &[tidb_param::PreparedValue],
     context: &dyn Fn() -> &'c dyn tidb_exprctx::Columns,
 ) -> Result<Vec<tidb_datatype::Datum>, tidb_terror::TerrorError> {
-    values
-        .iter()
-        .map(|value| Ok(match value {
+    // A fallible collect loses the exact size and reserves four slots even for one parameter.
+    let mut params = Vec::with_capacity(values.len());
+    for value in values {
+        params.push(match value {
             tidb_param::PreparedValue::SignedLongLong(value) => {
                 tidb_datatype::Datum::Int(*value)
             }
@@ -84,8 +85,9 @@ pub fn exec_binary_param<'c>(
             tidb_param::PreparedValue::Duration { text, fsp } => {
                 parse_time_param(context(), text, FieldTypeCode::Duration, i64::from(*fsp))?
             }
-        }))
-        .collect()
+        });
+    }
+    Ok(params)
 }
 
 /// `ExecBinaryParam`'s `types.ParseDate`, `ParseDatetime` and `ParseDuration`
