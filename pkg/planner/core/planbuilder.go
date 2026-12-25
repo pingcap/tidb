@@ -368,6 +368,11 @@ type PlanBuilder struct {
 	// disableSubQueryPreprocessing indicates whether to pre-process uncorrelated sub-queries in rewriting stage.
 	disableSubQueryPreprocessing bool
 
+	// rootStmt is the outermost statement accepted by Build. It lets
+	// checkSubQueryPrivilege apply the same statement-specific visitInfo
+	// transformation as the statement-level CheckPrivilege.
+	rootStmt ast.Node
+
 	// noDecorrelate indicates whether decorrelation should be disabled for correlated aggregates in subqueries
 	noDecorrelate bool
 
@@ -481,6 +486,30 @@ func (hch *handleColHelper) tailMap() map[int64][]util.HandleCols {
 // GetVisitInfo gets the visitInfo of the PlanBuilder.
 func (b *PlanBuilder) GetVisitInfo() []visitInfo {
 	return b.visitInfo
+}
+
+// checkSubQueryPrivilege checks the privileges collected so far before a
+// non-correlated subquery is pre-evaluated during plan building. The
+// statement-level CheckPrivilege runs only after the whole plan is built, so
+// this check narrows the window where a statement that is finally denied could
+// still observe the subquery result through error messages, warnings or timing.
+//
+// It is not a complete replacement for the statement-level check: it only
+// covers visitInfo entries collected before this point. Privileges discovered
+// later (for example outer clauses built after a FROM-list view expansion) are
+// still unchecked when the subquery runs, so a residual timing/error oracle can
+// remain. Closing that gap requires moving pre-evaluation after the
+// statement-level check.
+// All accumulated entries are checked through VisitInfo4PrivCheck so outer
+// FROM/DML target privileges are verified too and local temporary table
+// exemptions stay identical to the statement-level check.
+func (b *PlanBuilder) checkSubQueryPrivilege(ctx context.Context) error {
+	pm := privilege.GetPrivilegeManager(b.ctx)
+	if pm == nil {
+		return nil
+	}
+	vs := VisitInfo4PrivCheck(ctx, b.is, b.rootStmt, b.visitInfo)
+	return CheckPrivilege(b.ctx.GetSessionVars().ActiveRoles, pm, vs)
 }
 
 // GetTableModeCheckTables returns tables resolved outside ResolveContext (such
@@ -606,6 +635,7 @@ func (b *PlanBuilder) Init(sctx base.PlanContext, is infoschema.InfoSchema, proc
 
 	b.ctx = sctx
 	b.is = is
+	b.rootStmt = nil
 	b.maskingPolicyTables = nil
 	b.tableModeCheckTables = nil
 	b.hintProcessor = processor
@@ -663,6 +693,9 @@ func (b *PlanBuilder) HandleUnusedViewHints() {
 
 // Build builds the ast node to a Plan.
 func (b *PlanBuilder) Build(ctx context.Context, node *resolve.NodeW) (p base.Plan, err error) {
+	if b.buildDepth == 0 {
+		b.rootStmt = node.Node
+	}
 	// Every masking projection of the statement is built when the outermost
 	// call returns: an outer query block substitutes into the expressions of
 	// its derived tables. Their sources must not stay in the plan after that.
@@ -933,6 +966,9 @@ func (b *PlanBuilder) buildSet(ctx context.Context, v *ast.SetStmt) (base.Plan, 
 			}
 			// It's possible that the subquery of the SET_VAR is a complex one so we need to get the result by evaluating the plan.
 			if _, ok := possiblePlan.(*logicalop.LogicalTableDual); !ok {
+				if err := b.checkSubQueryPrivilege(ctx); err != nil {
+					return nil, err
+				}
 				physicalPlan, _, err := DoOptimize(ctx, b.ctx, b.optFlag, possiblePlan)
 				if err != nil {
 					return nil, err
@@ -4177,6 +4213,8 @@ func (b *PlanBuilder) buildSimple(ctx context.Context, node ast.StmtNode) (base.
 	// TODO: replace this case when ADMIN REPAIR AFFINITY TABLE GROUP is implemented as a synchronous admin command.
 	case *ast.RepairAffinityTableGroupStmt:
 		return nil, plannererrors.ErrNotSupportedYet.GenWithStackByArgs("ADMIN REPAIR AFFINITY TABLE GROUP")
+	case *ast.DropStatsStmt:
+		b.requireInsertAndSelectPriv(raw.Tables)
 	}
 	return p, nil
 }
@@ -4929,7 +4967,31 @@ func (b *PlanBuilder) buildSelectPlanOfInsert(ctx context.Context, insert *ast.I
 	return nil
 }
 
+func (b *PlanBuilder) parseImportSource(path string) (*url.URL, error) {
+	u, err := objstore.ParseRawURL(path)
+	if err != nil {
+		return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(importdef.ImportIntoDataSource, "invalid storage URL")
+	}
+	if !objstore.IsLocal(u) {
+		allowed, err := objstore.IsAllowedEndpoint(u, b.ctx.GetSessionVars().GlobalVarsAccessor)
+		if err != nil {
+			return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(importdef.ImportIntoDataSource, "invalid storage URL query")
+		}
+		if !allowed {
+			return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(importdef.ImportIntoDataSource, "storage endpoint is not allowed by "+vardef.TiDBCloudStorageAllowedEndpoints)
+		}
+	}
+	return u, nil
+}
+
 func (b *PlanBuilder) buildLoadData(ctx context.Context, ld *ast.LoadDataStmt) (base.Plan, error) {
+	// LOCAL paths name client files and must not be interpreted as storage URLs.
+	if ld.FileLocRef == ast.FileLocServerOrRemote {
+		if _, err := b.parseImportSource(ld.Path); err != nil {
+			return nil, err
+		}
+	}
+
 	mockTablePlan := logicalop.LogicalTableDual{}.Init(b.ctx, b.getSelectOffset())
 	var (
 		err     error
@@ -5133,23 +5195,14 @@ func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStm
 	)
 
 	if ld.Select == nil {
-		u, err := objstore.ParseRawURL(ld.Path)
+		u, err := b.parseImportSource(ld.Path)
 		if err != nil {
-			return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(importdef.ImportIntoDataSource, "invalid storage URL")
+			return nil, err
 		}
 		importFromServer = objstore.IsLocal(u)
 		if semv1.IsEnabled() {
 			if importFromServer {
 				return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("IMPORT INTO from server disk")
-			}
-		}
-		if !importFromServer {
-			allowed, err := sem.IsAllowedCloudStorageEndpoint(u)
-			if err != nil {
-				return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(importdef.ImportIntoDataSource, "invalid storage URL query")
-			}
-			if !allowed {
-				return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("IMPORT INTO with a storage endpoint outside the allowed domains")
 			}
 		}
 		// A NextGen cluster might be shared by multiple tenants that use the
@@ -6076,6 +6129,9 @@ func (b *PlanBuilder) buildDDL(ctx context.Context, node ast.DDLNode) (base.Plan
 	case *ast.CreateResourceGroupStmt, *ast.DropResourceGroupStmt, *ast.AlterResourceGroupStmt:
 		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or RESOURCE_GROUP_ADMIN")
 		b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"RESOURCE_GROUP_ADMIN"}, false, err)
+	case *ast.CreateAffinityTableGroupStmt, *ast.DropAffinityTableGroupStmt:
+		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or AFFINITY_TABLE_GROUP_ADMIN")
+		b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"AFFINITY_TABLE_GROUP_ADMIN"}, false, err)
 	case *ast.CreateMaterializedViewStmt:
 		err := checkForUserVariables(v.Select)
 		if err != nil {
@@ -6185,11 +6241,6 @@ func (b *PlanBuilder) buildDDL(ctx context.Context, node ast.DDLNode) (base.Plan
 		}
 	case *ast.OptimizeTableStmt:
 		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("OPTIMIZE TABLE is not supported")
-	// TODO: replace these two cases when the affinity table group DDL is implemented.
-	case *ast.CreateAffinityTableGroupStmt:
-		return nil, plannererrors.ErrNotSupportedYet.GenWithStackByArgs("CREATE AFFINITY TABLE GROUP")
-	case *ast.DropAffinityTableGroupStmt:
-		return nil, plannererrors.ErrNotSupportedYet.GenWithStackByArgs("DROP AFFINITY TABLE GROUP")
 	}
 	p := &DDL{Statement: node}
 	return p, nil
@@ -6383,9 +6434,62 @@ func getHintedStmtThroughPlanDigest(ctx base.PlanContext, planDigest string) (st
 	return
 }
 
+// checkExplorePrivileges builds only the logical plan in the caller's session.
+// Leaving TargetPlan unset keeps EXPLAIN ANALYZE from executing an extra plan.
+func (e *Explain) checkExplorePrivileges(stmt ast.StmtNode, db string) error {
+	sctx, err := AsSctx(e.SCtx())
+	if err != nil {
+		return err
+	}
+	pm := privilege.GetPrivilegeManager(sctx)
+	if pm == nil {
+		return plannererrors.ErrPrivilegeCheckFail.GenWithStackByArgs("EXPLAIN EXPLORE")
+	}
+	vars := sctx.GetSessionVars()
+	savedDB := vars.CurrentDB
+	defer func() { vars.CurrentDB = savedDB }()
+	vars.CurrentDB = db
+	defer vars.PlannerSelectBlockAsName.Store(vars.PlannerSelectBlockAsName.Load())
+	defer e.SCtx().SetReadonlyUserVarMap(e.SCtx().GetReadonlyUserVarMap())
+
+	// The pool cannot see the caller's local temporary tables. Resolve the
+	// same persistent objects that the pool will use, even for shadowed names.
+	is := sctx.GetLatestISWithoutSessExt().(infoschema.InfoSchema)
+	ctx := sctx.GetTraceCtx()
+	node := resolve.NewNodeW(stmt)
+	// A stored binding may contain parameter markers.
+	if err := Preprocess(ctx, sctx, node, InPrepare, useProvidedInfoSchemaAsIs,
+		WithPreprocessorReturn(&PreprocessorReturn{InfoSchema: is})); err != nil {
+		return err
+	}
+	processor := hint.NewQBHintHandler(nil)
+	ast.Walk(stmt, processor)
+	// Do not evaluate uncorrelated subqueries while collecting privileges.
+	builder := NewPlanBuilder(PlanBuilderOptNoExecution{}, planBuilderOptUseProvidedInfoSchemaAsIs{})
+	builder.Init(e.SCtx(), is, processor)
+	if _, err := builder.Build(ctx, node); err != nil {
+		return err
+	}
+	return CheckPrivilege(vars.ActiveRoles, pm, VisitInfo4PrivCheck(ctx, is, stmt, builder.GetVisitInfo()))
+}
+
 func (b *PlanBuilder) buildExplain(ctx context.Context, explain *ast.ExplainStmt) (base.Plan, error) {
 	if show, ok := explain.Stmt.(*ast.ShowStmt); ok {
 		return b.buildShow(ctx, show)
+	}
+
+	if explain.ReplayerFile != "" {
+		if semv1.IsEnabled() {
+			return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("EXPLAIN EXPLORE REPLAYER")
+		}
+		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.FilePriv, "", "", "", plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE"))
+		// Restoring the archive disables global auto-analyze, so require the same privileges as SET GLOBAL.
+		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or SYSTEM_VARIABLES_ADMIN")
+		b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"SYSTEM_VARIABLES_ADMIN"}, false, err)
+		if semv2.IsInvisibleSysVar(vardef.TiDBEnableAutoAnalyze) || semv2.IsReadOnlyVariable(vardef.TiDBEnableAutoAnalyze) {
+			err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("RESTRICTED_VARIABLES_ADMIN")
+			b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"RESTRICTED_VARIABLES_ADMIN"}, false, err)
+		}
 	}
 
 	if explain.PlanDigest != "" { // explain [analyze] <SQLDigest>
@@ -6456,7 +6560,14 @@ func (b *PlanBuilder) buildSelectInto(ctx context.Context, sel *ast.SelectStmt) 
 		return nil, err
 	}
 	nodeW := resolve.NewNodeWWithCtx(sel, b.resolveCtx)
-	targetPlan, _, err := OptimizeAstNodeNoCache(ctx, sctx, nodeW, b.is)
+	var targetPlan base.Plan
+	if b.disableSubQueryPreprocessing {
+		// Keep the SELECT privileges on this builder. A nested optimization
+		// would use a fresh builder that can evaluate subqueries.
+		targetPlan, err = b.Build(ctx, nodeW)
+	} else {
+		targetPlan, _, err = OptimizeAstNodeNoCache(ctx, sctx, nodeW, b.is)
+	}
 	if err != nil {
 		return nil, err
 	}

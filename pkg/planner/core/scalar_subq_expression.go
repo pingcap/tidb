@@ -63,6 +63,9 @@ func (ssctx *ScalarSubqueryEvalCtx) selfEval() error {
 		return ssctx.evalErr
 	}
 	ssctx.evaled = true
+	// This deferred evaluation only runs during execution, after the
+	// statement-level CheckPrivilege has passed, so unlike the pre-evaluation
+	// in plan building it needs no extra privilege check here.
 	row, err := EvalSubqueryFirstRow(ssctx.ctx, ssctx.scalarSubQuery, ssctx.is, ssctx.SCtx())
 	if err != nil {
 		ssctx.evalErr = err

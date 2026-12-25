@@ -142,7 +142,7 @@ func GenerateBindingSQL(stmtNode ast.StmtNode, planHint string, defaultDB string
 	return ""
 }
 
-func readBindingsFromStorage(sPool util.DestroyableSessionPool, condition string, args ...any) (bindings []*Binding, err error) {
+func readBindingsFromStorage(sPool util.DestroyableSessionPool, check func(*Binding) error, condition string, args ...any) (bindings []*Binding, err error) {
 	selectStmt := fmt.Sprintf(`SELECT original_sql, bind_sql, default_db, status, create_time,
        update_time, charset, collation, source, sql_digest, plan_digest FROM mysql.bind_info
        %s`, condition)
@@ -159,6 +159,12 @@ func readBindingsFromStorage(sPool util.DestroyableSessionPool, condition string
 				continue
 			}
 			binding := newBindingFromStorage(row)
+			// prepareHints may run an internal EXPLAIN on the stored SQL.
+			if check != nil && binding.Status != StatusDeleted {
+				if err := check(binding); err != nil {
+					return err
+				}
+			}
 			if hErr := prepareHints(sctx, binding); hErr != nil {
 				bindingLogger().Warn("failed to generate bind record from data row", zap.Error(hErr))
 				continue

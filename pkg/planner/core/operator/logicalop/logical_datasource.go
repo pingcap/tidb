@@ -220,6 +220,40 @@ func (ds *DataSource) FTSResolveError() error {
 	return ds.ftsResolveErr
 }
 
+// exposeIntegerHandle restores any handle columns removed by column pruning
+// before semi-join decorrelation. Validate the entire key before changing the scan.
+func (ds *DataSource) exposeIntegerHandle() []*expression.Column {
+	// Partition-local handles also need a partition ID.
+	if ds.TableInfo.GetPartitionInfo() != nil || ds.UnMutableHandleCols == nil {
+		return nil
+	}
+	keys := make([]*expression.Column, 0, ds.UnMutableHandleCols.NumCols())
+	for col := range ds.UnMutableHandleCols.IterColumns() {
+		if !mysql.IsIntegerType(col.RetType.GetType()) {
+			return nil
+		}
+		keys = append(keys, col)
+	}
+	for _, col := range keys {
+		if !ds.Schema().Contains(col) {
+			var info *model.ColumnInfo
+			if col.ID == model.ExtraHandleID {
+				info = model.NewExtraHandleColInfo()
+			} else {
+				info = ds.TableInfo.FindColumnByID(col.ID)
+			}
+			ds.Columns = append(ds.Columns, info)
+			ds.Schema().Append(col)
+		}
+		if ds.ColsRequiringFullLen != nil && !expression.NewSchema(ds.ColsRequiringFullLen...).Contains(col) {
+			ds.ColsRequiringFullLen = append(ds.ColsRequiringFullLen, col)
+		}
+	}
+	ds.HandleCols = ds.UnMutableHandleCols
+	ds.refreshSingleScanOfIndexPaths()
+	return keys
+}
+
 // PruneColumns implements base.LogicalPlan.<2nd> interface.
 func (ds *DataSource) PruneColumns(parentUsedCols []*expression.Column) (base.LogicalPlan, error) {
 	used := expression.GetUsedList(ds.SCtx().GetExprCtx().GetEvalCtx(), parentUsedCols, ds.Schema())
@@ -1035,7 +1069,7 @@ func (ds *DataSource) NotNullIndexSchema(path *util.AccessPath) *expression.Sche
 		return nil
 	}
 	// Keep the existing unique point/batch-point access path for complete key lookups.
-	if path.Index.Unique && path.OnlyPointRange(ds.SCtx().GetSessionVars().StmtCtx.TypeCtx()) {
+	if path.Index.Unique && path.OnlyPointRange(ds.SCtx().GetSessionVars().StmtCtx.TypeCtx(), ds.TableInfo) {
 		return nil
 	}
 	col := notNullIndexColumn(predicate)

@@ -281,6 +281,10 @@ func (l *Loader) LoadWithTS(startTS uint64, isSnapshot bool) (infoschema.InfoSch
 	if err != nil {
 		return nil, false, currentSchemaVersion, nil, err
 	}
+	affinityTableGroups, err := m.ListAffinityTableGroups()
+	if err != nil {
+		return nil, false, currentSchemaVersion, nil, err
+	}
 	infoschema_metrics.LoadSchemaDurationLoadAll.Observe(time.Since(startTime).Seconds())
 
 	data := l.infoCache.Data
@@ -294,7 +298,8 @@ func (l *Loader) LoadWithTS(startTS uint64, isSnapshot bool) (infoschema.InfoSch
 		data = infoschema.NewData()
 	}
 	builder := infoschema.NewBuilder(l, schemaCacheSize, l.sysExecutorFactory, data, useV2).
-		WithCrossKS(l.crossKS)
+		WithCrossKS(l.crossKS).
+		WithAffinityTableGroups(affinityTableGroups)
 	err = builder.InitWithDBInfos(schemas, policies, resourceGroups, maskingPolicies, neededSchemaVersion)
 	if err != nil {
 		return nil, false, currentSchemaVersion, nil, err

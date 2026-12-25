@@ -274,6 +274,25 @@ func TestMaxKeysReadCacheHitCharged(t *testing.T) {
 	}
 }
 
+func TestRunawayScalarSubqueryCacheHit(t *testing.T) {
+	tk, _, _ := newMaxKeysReadTestKit(t)
+	createSeqTable(tk, "src", 120)
+	tk.MustExec("create table dst(v int)")
+	tk.MustExec("create resource group scalar_rg ru_per_sec=10000 query_limit=(processed_keys=100 action=kill)")
+	tk.MustExec("set resource group scalar_rg")
+	require.NoError(t, failpoint.Enable(mockCopCacheFP, `return(123)`))
+	t.Cleanup(func() { require.NoError(t, failpoint.Disable(mockCopCacheFP)) })
+
+	// The optimizer finishes the scan and populates the cache before the
+	// write checker rejects the first INSERT. The cache hit scans no new keys.
+	sql := "insert into dst values ((select sum(id) from src))"
+	require.True(t, exeerrors.ErrResourceGroupQueryRunawayInterrupted.Equal(tk.ExecToErr(sql)))
+	hits := promtestutils.ToFloat64(copr_metrics.CoprCacheCounterHit)
+	tk.MustExec(sql)
+	require.Greater(t, promtestutils.ToFloat64(copr_metrics.CoprCacheCounterHit), hits)
+	tk.MustQuery("select * from dst").Check(testkit.Rows("7260"))
+}
+
 // TestMaxKeysReadLimitWithConcurrency: responses fetched ahead but never
 // consumed must not be charged. The match is in the first region, whose
 // response is delayed until the other regions have been read.

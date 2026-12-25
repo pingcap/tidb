@@ -90,6 +90,7 @@ go_test(
         "//br/pkg/utils",
         "//pkg/ddl",
         "//pkg/ddl/label",
+        "//pkg/domain/serverinfo",
         "//pkg/kv",
         "//pkg/meta",
         "//pkg/meta/model",

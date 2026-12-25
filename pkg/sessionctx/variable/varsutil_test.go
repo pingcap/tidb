@@ -774,12 +774,18 @@ func TestSessionStatesSystemVar(t *testing.T) {
 	t.Run("snapshot readback", func(t *testing.T) {
 		vars := NewSessionVars(nil)
 		require.NoError(t, vars.SetSystemVar(vardef.TimeZone, "+08:00"))
+		restore := vars.SaveSnapshotState()
 		const snapshot = "2020-01-02 03:04:05.123456"
 		require.NoError(t, vars.SetSystemVar(vardef.TiDBSnapshot, snapshot))
 		value, keep, err := vars.GetSessionStatesSystemVar(vardef.TiDBSnapshot)
 		require.NoError(t, err)
 		require.True(t, keep)
 		require.Equal(t, snapshot, value)
+
+		restore()
+		_, ok := vars.GetSystemVar(vardef.TiDBSnapshot)
+		require.False(t, ok)
+		require.Zero(t, vars.SnapshotTS)
 	})
 	t.Run("ambiguous read timestamp", func(t *testing.T) {
 		vars := NewSessionVars(nil)

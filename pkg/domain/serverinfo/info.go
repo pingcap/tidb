@@ -90,6 +90,9 @@ type StaticInfo struct {
 	// IndexedCollationConversion advertises support for verifying the source
 	// table revision before rebuilding indexes in a table-wide conversion.
 	IndexedCollationConversion bool `json:"indexed_collation_conversion,omitempty"`
+	// AffinityTableGroup advertises that this node supports affinity table groups.
+	// They can only be used when every node advertises it.
+	AffinityTableGroup bool `json:"affinity_table_group,omitempty"`
 }
 
 // IsAssumed checks if the StaticInfo is assumed to be in a keyspace other than its own.
