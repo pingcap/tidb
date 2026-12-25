@@ -123,8 +123,8 @@ pub fn build_copr_cache_key(
 pub struct CoprCacheValue {
     /// Cache key retained to detect hash collisions.
     pub key: Vec<u8>,
-    /// Encoded coprocessor response data, shared with the response it came
-    /// from and with every hit that restores it.
+    /// Encoded coprocessor response data, shared with every hit that restores
+    /// it.
     pub data: prost::bytes::Bytes,
     /// Transaction timestamp used to validate the result.
     pub timestamp: u64,
@@ -504,7 +504,9 @@ impl CoprCache {
         }
 
         let value = CoprCacheValue {
-            data: response.data.clone(),
+            // A copy, as Go's: the response's own bytes are a slice of the
+            // connection's receive buffer and would keep all of it.
+            data: prost::bytes::Bytes::copy_from_slice(&response.data),
             timestamp: context.start_ts,
             region_id: context.region_id,
             region_data_version: response.cache_last_version,
