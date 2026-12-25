@@ -296,7 +296,7 @@ func (record *memoryUsageAlarm) tryRemoveRedundantRecords() {
 
 func getPlanString(info *sessmgr.ProcessInfo) string {
 	var buf strings.Builder
-	rows, _ := plancodec.DecodeBinaryPlan4Connection(info.BriefBinaryPlan, types.ExplainFormatROW, true)
+	rows, _ := plancodec.DecodeBinaryPlan4Connection(info.GetBriefBinaryPlan(), types.ExplainFormatROW, true)
 	fmt.Fprintf(&buf, "|%v|%v|%v|%v|%v|", "id", "estRows", "task", "access object", "operator info")
 	for _, row := range rows {
 		buf.WriteString("\n|")

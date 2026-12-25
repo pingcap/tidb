@@ -132,11 +132,13 @@ func (p *PhysicalIndexJoin) MemoryUsage() (sum int64) {
 }
 
 // explainJoinLeftSide is to explain the left side of join.
-func explainJoinLeftSide(buffer *strings.Builder, isInnerJoin bool, normalized bool, leftSide base.PhysicalPlan) {
+func explainJoinLeftSide(buffer *strings.Builder, isInnerJoin bool, normalized bool, leftSide base.PhysicalPlan, briefID ...bool) {
 	if !isInnerJoin {
 		buffer.WriteString(", left side:")
 		if normalized {
 			buffer.WriteString(leftSide.TP())
+		} else if len(briefID) > 0 && briefID[0] {
+			buffer.WriteString(BriefExplainID(leftSide))
 		} else {
 			buffer.WriteString(leftSide.ExplainID().String())
 		}
@@ -144,7 +146,7 @@ func explainJoinLeftSide(buffer *strings.Builder, isInnerJoin bool, normalized b
 }
 
 // ExplainInfoInternal is the internal function for explain.
-func (p *PhysicalIndexJoin) ExplainInfoInternal(normalized bool, isIndexMergeJoin bool) string {
+func (p *PhysicalIndexJoin) ExplainInfoInternal(normalized bool, isIndexMergeJoin bool, briefID ...bool) string {
 	sortedExplainExpressionList := expression.SortedExplainExpressionList
 	if normalized {
 		sortedExplainExpressionList = func(_ expression.EvalContext, exprs []expression.Expression) []byte {
@@ -152,6 +154,7 @@ func (p *PhysicalIndexJoin) ExplainInfoInternal(normalized bool, isIndexMergeJoi
 		}
 	}
 
+	useBriefID := len(briefID) > 0 && briefID[0]
 	exprCtx := p.SCtx().GetExprCtx()
 	evalCtx := exprCtx.GetEvalCtx()
 	buffer := new(strings.Builder)
@@ -159,10 +162,12 @@ func (p *PhysicalIndexJoin) ExplainInfoInternal(normalized bool, isIndexMergeJoi
 	buffer.WriteString(", inner:")
 	if normalized {
 		buffer.WriteString(p.Children()[p.InnerChildIdx].TP())
+	} else if useBriefID {
+		buffer.WriteString(BriefExplainID(p.Children()[p.InnerChildIdx]))
 	} else {
 		buffer.WriteString(p.Children()[p.InnerChildIdx].ExplainID().String())
 	}
-	explainJoinLeftSide(buffer, p.JoinType.IsInnerJoin(), normalized, p.Children()[0])
+	explainJoinLeftSide(buffer, p.JoinType.IsInnerJoin(), normalized, p.Children()[0], useBriefID)
 	if len(p.OuterJoinKeys) > 0 {
 		buffer.WriteString(", outer key:")
 		buffer.Write(expression.ExplainColumnList(evalCtx, p.OuterJoinKeys))
@@ -211,6 +216,12 @@ func (p *PhysicalIndexJoin) ExplainNormalizedInfo() string {
 // ExplainInfo implements Plan interface.
 func (p *PhysicalIndexJoin) ExplainInfo() string {
 	return p.ExplainInfoInternal(false, false)
+}
+
+// BriefExplainInfo returns ExplainInfo without child operator ID suffixes,
+// without mutating StmtCtx.IgnoreExplainIDSuffix.
+func (p *PhysicalIndexJoin) BriefExplainInfo() string {
+	return p.ExplainInfoInternal(false, false, true)
 }
 
 // GetCost computes the cost of index join operator and its children.

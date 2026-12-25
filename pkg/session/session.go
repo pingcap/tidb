@@ -523,7 +523,7 @@ func (s *session) TxnInfo() *txninfo.TxnInfo {
 		return nil
 	}
 
-	processInfo := s.ShowProcess()
+	processInfo := s.PeekProcessInfo()
 	if processInfo == nil {
 		// Internal sessions can write user tables without a process-list entry.
 		// Their access set is still needed by database read-only draining.
@@ -1240,6 +1240,9 @@ func (s *session) retry(ctx context.Context, maxCnt uint) (err error) {
 		}
 		s.sessionVars.RetryInfo.ResetOffset()
 		for i, sr := range nh.history {
+			if pi := s.PeekProcessInfo(); pi != nil {
+				pi.FinalizeBriefBinaryPlanOnStmtReset()
+			}
 			st := sr.st
 			s.sessionVars.StmtCtx = sr.stmtCtx
 			s.sessionVars.StmtCtx.CTEStorageMap = map[int]*executor.CTEStorages{}
@@ -1843,14 +1846,35 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 		sqlCPUUsages = nil
 	}
 
+	oldPi := s.PeekProcessInfo()
+	redactPlanValues := p != nil && s.sessionVars.StmtCtx.ReadsMaskedColumn
+	includeRuntimeStats := command == mysql.ComSleep
+	var briefPlanHolder *sessmgr.BriefBinaryPlanHolder
+	if p != nil && !redactPlanValues {
+		if oldPi != nil && oldPi.Plan == p && oldPi.BriefBinaryPlanHolder() != nil {
+			holder := oldPi.BriefBinaryPlanHolder()
+			if !includeRuntimeStats || holder.EnableRuntimeStats() {
+				briefPlanHolder = holder
+			}
+		}
+		if briefPlanHolder == nil && plannercore.HasBriefBinaryPlan(p) {
+			stmtCtx := s.sessionVars.StmtCtx
+			runtimeStatsColl := stmtCtx.RuntimeStatsColl
+			scalarSubQs := slices.Clone(s.sessionVars.MapScalarSubQ)
+			planSnap := p
+			briefPlanHolder = sessmgr.NewBriefBinaryPlanHolderWithRuntime(func(withRuntime bool) string {
+				return plannercore.BuildBriefBinaryPlanSnapshot(planSnap, stmtCtx, runtimeStatsColl, scalarSubQs, withRuntime)
+			}, includeRuntimeStats, scalarSubQs)
+		}
+	}
+
 	pi := sessmgr.ProcessInfo{
 		ID:                    s.sessionVars.ConnectionID,
 		Port:                  s.sessionVars.Port,
 		DB:                    s.sessionVars.CurrentDB,
 		Command:               command,
 		Plan:                  p,
-		BriefBinaryPlan:       plannercore.GetBriefBinaryPlan(p),
-		RedactPlanValues:      p != nil && s.sessionVars.StmtCtx.ReadsMaskedColumn,
+		RedactPlanValues:      redactPlanValues,
 		RuntimeStatsColl:      s.sessionVars.StmtCtx.RuntimeStatsColl,
 		Time:                  t,
 		State:                 s.Status(),
@@ -1873,17 +1897,17 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 		SessionAlias:          s.sessionVars.SessionAlias,
 		CursorTracker:         s.cursorTracker,
 	}
+	pi.SetBriefBinaryPlanHolder(briefPlanHolder)
 	if pi.RedactPlanValues {
 		pi.PlanExplainRows = plannercore.GetExplainRowsForPlan(p)
 	}
-	oldPi := s.ShowProcess()
 	if p == nil {
 		// Store the last valid plan when the current plan is nil.
 		// This is for `explain for connection` statement has the ability to query the last valid plan.
-		if oldPi != nil && oldPi.Plan != nil && (len(oldPi.BriefBinaryPlan) > 0 || len(oldPi.PlanExplainRows) > 0) {
+		if oldPi != nil && oldPi.Plan != nil && (oldPi.HasBriefBinaryPlan() || len(oldPi.PlanExplainRows) > 0) {
 			pi.Plan = oldPi.Plan
 			pi.RuntimeStatsColl = oldPi.RuntimeStatsColl
-			pi.BriefBinaryPlan = oldPi.BriefBinaryPlan
+			pi.SetBriefBinaryPlanHolder(oldPi.BriefBinaryPlanHolder())
 			pi.PlanExplainRows = oldPi.PlanExplainRows
 			pi.RedactPlanValues = oldPi.RedactPlanValues
 		}
@@ -1915,6 +1939,9 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 // a session that then shows as a process without a statement of its own. The warnings and the
 // SET_VAR restores of the last statement are lost.
 func (s *session) ForgetLastStatement() {
+	if pi := s.PeekProcessInfo(); pi != nil {
+		pi.FinalizeBriefBinaryPlanOnStmtReset()
+	}
 	// The old context has the runaway checker of the last statement. Its deadline is in the
 	// past, so the checker would get the process killed.
 	s.sessionVars.StmtCtx = s.sessionVars.InitStatementContext()
@@ -5614,8 +5641,14 @@ func (s *session) GetStore() kv.Storage {
 	return s.store
 }
 
-func (s *session) ShowProcess() *sessmgr.ProcessInfo {
+func (s *session) PeekProcessInfo() *sessmgr.ProcessInfo {
 	return s.processInfo.Load()
+}
+
+func (s *session) ShowProcess() *sessmgr.ProcessInfo {
+	pi := s.processInfo.Load()
+	pi.MarkBriefBinaryPlanObserved()
+	return pi
 }
 
 // GetStartTSFromSession returns the startTS in the session `se`

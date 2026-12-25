@@ -313,10 +313,16 @@ func (p *PhysicalMergeJoin) GetPlanCostVer2(taskType property.TaskType, option *
 
 // ExplainInfo implements Plan interface.
 func (p *PhysicalMergeJoin) ExplainInfo() string {
-	return p.explainInfo(false)
+	return p.explainInfo(false, false)
 }
 
-func (p *PhysicalMergeJoin) explainInfo(normalized bool) string {
+// BriefExplainInfo returns ExplainInfo without child operator ID suffixes,
+// without mutating StmtCtx.IgnoreExplainIDSuffix.
+func (p *PhysicalMergeJoin) BriefExplainInfo() string {
+	return p.explainInfo(false, true)
+}
+
+func (p *PhysicalMergeJoin) explainInfo(normalized bool, briefID bool) string {
 	sortedExplainExpressionList := expression.SortedExplainExpressionList
 	if normalized {
 		sortedExplainExpressionList = func(_ expression.EvalContext, exprs []expression.Expression) []byte {
@@ -327,7 +333,7 @@ func (p *PhysicalMergeJoin) explainInfo(normalized bool) string {
 	evalCtx := p.SCtx().GetExprCtx().GetEvalCtx()
 	buffer := new(strings.Builder)
 	buffer.WriteString(p.JoinType.String())
-	explainJoinLeftSide(buffer, p.JoinType.IsInnerJoin(), normalized, p.Children()[0])
+	explainJoinLeftSide(buffer, p.JoinType.IsInnerJoin(), normalized, p.Children()[0], briefID)
 	if len(p.LeftJoinKeys) > 0 {
 		fmt.Fprintf(buffer, ", left key:%s",
 			expression.ExplainColumnList(evalCtx, p.LeftJoinKeys))
@@ -353,7 +359,7 @@ func (p *PhysicalMergeJoin) explainInfo(normalized bool) string {
 
 // ExplainNormalizedInfo implements Plan interface.
 func (p *PhysicalMergeJoin) ExplainNormalizedInfo() string {
-	return p.explainInfo(true)
+	return p.explainInfo(true, false)
 }
 
 func (p *PhysicalMergeJoin) initCompareFuncs() {
