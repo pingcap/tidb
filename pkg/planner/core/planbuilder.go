@@ -5743,6 +5743,26 @@ func checkForUserVariables(in ast.Node) error {
 
 func (b *PlanBuilder) buildDDL(ctx context.Context, node ast.DDLNode) (base.Plan, error) {
 	var authErr error
+	appendForeignKeyVisitInfo := func(childDB string, cons *ast.Constraint) {
+		if cons == nil || cons.Tp != ast.ConstraintForeignKey || cons.Refer == nil || cons.Refer.Table == nil {
+			return
+		}
+		parentDB := cons.Refer.Table.Schema.L
+		if parentDB == "" {
+			if childDB != "" {
+				parentDB = childDB
+			} else {
+				parentDB = strings.ToLower(b.ctx.GetSessionVars().CurrentDB)
+			}
+		}
+		var refAuthErr error
+		if user := b.ctx.GetSessionVars().User; user != nil {
+			refAuthErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("REFERENCES", user.AuthUsername,
+				user.AuthHostname, cons.Refer.Table.Name.L)
+		}
+		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.ReferencesPriv, parentDB,
+			cons.Refer.Table.Name.L, "", refAuthErr)
+	}
 	switch v := node.(type) {
 	case *ast.AlterDatabaseStmt:
 		if v.AlterDefaultDatabase {
@@ -5855,12 +5875,10 @@ func (b *PlanBuilder) buildDDL(ctx context.Context, node ast.DDLNode) (base.Plan
 				b.visitInfo = appendVisitInfo(b.visitInfo, mysql.UpdatePriv, mysql.SystemDB,
 					"stats_extended", "", authErr)
 			} else if spec.Tp == ast.AlterTableAddConstraint {
-				if b.ctx.GetSessionVars().User != nil && spec.Constraint != nil &&
-					spec.Constraint.Tp == ast.ConstraintForeignKey && spec.Constraint.Refer != nil {
-					authErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("REFERENCES", b.ctx.GetSessionVars().User.AuthUsername,
-						b.ctx.GetSessionVars().User.AuthHostname, spec.Constraint.Refer.Table.Name.L)
-					b.visitInfo = appendVisitInfo(b.visitInfo, mysql.ReferencesPriv, spec.Constraint.Refer.Table.Schema.L,
-						spec.Constraint.Refer.Table.Name.L, "", authErr)
+				appendForeignKeyVisitInfo(dbName, spec.Constraint)
+			} else if spec.Tp == ast.AlterTableAddColumns {
+				for _, cons := range spec.NewConstraints {
+					appendForeignKeyVisitInfo(dbName, cons)
 				}
 			} else if spec.Tp == ast.AlterTableAddMaskingPolicy {
 				err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or CREATE MASKING POLICY")
@@ -5915,17 +5933,13 @@ func (b *PlanBuilder) buildDDL(ctx context.Context, node ast.DDLNode) (base.Plan
 				authErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("CREATE", b.ctx.GetSessionVars().User.AuthUsername,
 					b.ctx.GetSessionVars().User.AuthHostname, v.Table.Name.L)
 			}
-			for _, cons := range v.Constraints {
-				if cons.Tp == ast.ConstraintForeignKey && cons.Refer != nil {
-					authErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("REFERENCES", b.ctx.GetSessionVars().User.AuthUsername,
-						b.ctx.GetSessionVars().User.AuthHostname, cons.Refer.Table.Name.L)
-					b.visitInfo = appendVisitInfo(b.visitInfo, mysql.ReferencesPriv, cons.Refer.Table.Schema.L,
-						cons.Refer.Table.Name.L, "", authErr)
-				}
-			}
 		}
 		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.CreatePriv, v.Table.Schema.L,
 			v.Table.Name.L, "", authErr)
+		createDB := getLowerDB(v.Table.Schema, b.ctx.GetSessionVars())
+		for _, cons := range v.Constraints {
+			appendForeignKeyVisitInfo(createDB, cons)
+		}
 		if v.ReferTable != nil {
 			if b.ctx.GetSessionVars().User != nil {
 				authErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("CREATE", b.ctx.GetSessionVars().User.AuthUsername,
