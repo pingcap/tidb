@@ -1822,11 +1822,7 @@ const (
 	DefTiDBGCMaxWaitTime                              = 24 * 60 * 60
 	DefMaxAllowedPacket                        uint64 = config.DefMaxAllowedPacket
 	DefTiDBEnableBatchDML                             = false
-	// DefTiDBMemQuotaQuery is the legacy 1 GiB quota.
-	//
-	// Deprecated: Avoid using DefTiDBMemQuotaQuery in new code.
-	DefTiDBMemQuotaQuery                              = memory.DefMemQuotaQuery // 1GB
-	TiDBMemQuotaQueryAuto                              = -2 // Use half of the server memory limit.
+	TiDBMemQuotaQueryAuto                             = -2 // Use half of the server memory limit.
 	DefTiDBMViewTaskMax                               = 0
 	DefTiDBMViewTaskRefreshRatio                      = 0.6
 	DefTiDBMViewTaskThresholdCPU                      = 0.8
@@ -2028,6 +2024,8 @@ const (
 	DefTiDBTxnFileMinMutationSize = 0
 	// MinTiDBTxnFileMinMutationSize is the minimum valid nonzero value for `tidb_txn_file_min_mutation_size`.
 	MinTiDBTxnFileMinMutationSize = 1 << 20 // 1 MiB
+	// Deprecated: Avoid using DefTiDBMemQuotaQuery in new code.
+	DefTiDBMemQuotaQuery = memory.DefMemQuotaQuery // 1GB
 )
 
 const (
