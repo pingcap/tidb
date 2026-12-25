@@ -1317,6 +1317,9 @@ impl LogicalJoin {
     /// Go `LogicalJoin.ResolveRedundantColumn(col)`
     /// (`logical_join.go:818`): map a `USING`/`NATURAL JOIN` redundant column
     /// to the canonical visible output column and its name.
+    ///
+    /// Only an inner join has the mapping: the hidden side of an outer join
+    /// can be NULL where the visible column is not.
     #[must_use]
     pub fn resolve_redundant_column<'a>(
         &self,
@@ -1324,6 +1327,9 @@ impl LogicalJoin {
         self_schema: &'a Schema,
         output_names: &'a [FieldName],
     ) -> Option<(&'a Column, Option<&'a FieldName>)> {
+        if self.join_type != LogicalJoinType::Inner {
+            return None;
+        }
         let index = *self.redundant_cols_to_output_idx.get(&col.unique_id)?;
         let column = self_schema.columns.get(index)?;
         Some((column, output_names.get(index)))

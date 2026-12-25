@@ -1053,6 +1053,10 @@ fn join_redundant_column_mapping_round_trips() {
         .unwrap();
     assert_eq!(resolved.unique_id, 2);
 
+    // The hidden side of an outer join keeps its own values.
+    join.join_type = LogicalJoinType::LeftOuter;
+    assert!(join.resolve_redundant_column(&redundant, &output, &[]).is_none());
+
     // A type mismatch is refused, so no wrong value is ever read back.
     let differently_typed = Column::new(98, FieldType::new(FieldTypeCode::Varchar));
     assert!(!join.register_redundant_column_mapping(&differently_typed, &column(2), &output));

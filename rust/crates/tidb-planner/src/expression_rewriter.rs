@@ -2631,10 +2631,6 @@ fn resolve_in_join<'p>(
     join: &LogicalJoin,
     col: &Column,
 ) -> Option<(&'p Column, &'p FieldName)> {
-    // Go: remapping is only defined for inner `JOIN ... USING`/`NATURAL`.
-    if join.join_type != LogicalJoinType::Inner {
-        return None;
-    }
     let full_schema = join.full_schema.as_ref()?;
     if !full_schema.contains(col) {
         return None;
