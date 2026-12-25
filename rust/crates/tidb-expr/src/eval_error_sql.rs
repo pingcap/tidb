@@ -83,6 +83,9 @@ impl ToTerror for JsonError {
             ]),
             JsonError::EmptyText => types::ERR_INVALID_JSON_TEXT
                 .gen_with_stack_by_args(&["The document is empty".into()]),
+            JsonError::InvalidTextDetail(detail) => {
+                types::ERR_INVALID_JSON_TEXT.gen_with_stack_by_args(&[detail.as_str().into()])
+            }
             JsonError::InvalidCharset => {
                 types::ERR_INVALID_JSON_CHARSET.gen_with_stack_by_args(&["binary".into()])
             }

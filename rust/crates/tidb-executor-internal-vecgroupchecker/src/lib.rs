@@ -723,17 +723,34 @@ fn append_boundary_key(
                 Datum::String(StringDatum::new(value.go_bytes(), *collation))
             }
             // Go creates fresh boundary decimals through ToString/FromString,
-            // dropping Datum.Length/Frac from the source column.
+            // dropping Datum.Length/Frac from the source column. ToString
+            // writes every stored fraction digit, not only the shown ones.
             Datum::Decimal(value) => {
-                Datum::Decimal(tidb_datatype::Decimal::from_literal(&value.to_string()))
+                Datum::Decimal(tidb_datatype::Decimal::from_literal(&value.storage_string()))
             }
             _ => continue,
         };
     }
     output.clear();
-    match tidb_codec::Encoder::new(tidb_datatype::new_collation_enabled())
-        .append_key_in_timezone(&ctx.time_zone(), output, values)
-    {
+    let encoder = tidb_codec::Encoder::new(tidb_datatype::new_collation_enabled());
+    let zone = ctx.time_zone();
+    let mut truncated = false;
+    // One value at a time: a truncated decimal leaves the digits that fit in
+    // the key, and the values after it still belong to the key.
+    let encoded = values.iter().try_for_each(|value| {
+        match encoder.append_key_in_timezone(&zone, output, std::slice::from_ref(value)) {
+            Err(tidb_codec::CodecError::DecimalTruncated) => {
+                truncated = true;
+                Ok(())
+            }
+            result => result,
+        }
+    });
+    match encoded {
+        // Go `ec.HandleError(err)`, once for the key.
+        Ok(()) if truncated => ctx.handle_truncate_error(
+            tidb_datatype::types_errors::ERR_TRUNCATED.gen_with_stack_by_args(&[]),
+        ),
         Ok(()) => Ok(()),
         Err(tidb_codec::CodecError::InvalidMysqlTimestamp(value)) => {
             tidb_expr::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::wrong_value_text("time", value.core_time()))?;
@@ -2417,5 +2434,37 @@ use tidb_exprctx::ErrorLevel;
         checker.reset();
         assert!(checker.is_exhausted());
         assert_eq!(checker.group_count(), 0);
+    }
+    /// Go `getFirstAndLastRowDatum` / `SplitIntoGroups`: a quotient holds more
+    /// fraction digits than it shows, so encoding its key gives `ErrTruncated`,
+    /// which `HandleError` turns into one warning per key.
+    #[test]
+    fn quotient_boundary_keys_warn_and_keep_their_digits() {
+        struct Warnings(std::cell::RefCell<Vec<u16>>);
+        impl Columns for Warnings {
+            fn get(&self, _: &[tidb_exprctx::Name]) -> Option<Datum> {
+                None
+            }
+            fn truncate_level(&self) -> tidb_exprctx::ErrorLevel {
+                tidb_exprctx::ErrorLevel::Warn
+            }
+            fn append_warning(&self, code: u16, _: &str) {
+                self.0.borrow_mut().push(code);
+            }
+        }
+        let mut field = FieldType::new(FieldTypeCode::NewDecimal);
+        field.set_flen(24);
+        field.set_decimal(14);
+        let mut chunk = Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), 3);
+        for dividend in [1, 2, 2] {
+            let value = Decimal::parse_mysql(&format!("{dividend}.0000000000")).0;
+            let value = value.decimal_div(&Decimal::parse_mysql("3.0000000000").0, 4).unwrap();
+            chunk.append_datum(0, &Datum::Decimal(value));
+        }
+        let warnings = Warnings(Default::default());
+        let mut checker = VecGroupChecker::new(vec![column(0, field)]);
+        assert!(!checker.split_into_groups(&warnings, &chunk).unwrap());
+        assert_eq!(ranges(&mut checker), [(0, 1), (1, 3)]);
+        assert_eq!(*warnings.0.borrow(), [1265, 1265]);
     }
 }

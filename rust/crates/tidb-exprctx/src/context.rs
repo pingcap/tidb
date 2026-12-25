@@ -315,6 +315,9 @@ pub enum JsonError {
     /// column write path can produce it -- a SQL string literal reaching a
     /// JSON builtin is never empty by the time it is parsed.
     EmptyText,
+    /// `ErrInvalidJSONText` (3140) whose argument is the error Go met after the
+    /// document passed `json.Valid`, such as a number outside float64.
+    InvalidTextDetail(String),
     /// `ErrInvalidJSONTextInParam` (3141): an argument's JSON text is invalid,
     /// as `jsonSchemaValidFunctionClass.verifyArgs` reports an empty constant
     /// document while building the function.

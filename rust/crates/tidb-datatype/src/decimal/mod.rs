@@ -1385,17 +1385,19 @@ impl Decimal {
         other: &Decimal,
         frac_increment: u32,
     ) -> Option<(Decimal, Option<DecimalCodecWarning>)> {
-        self.div_mysql_unbounded(other, frac_increment)
-            .map(bound_decimal_codec_result)
+        let (quotient, words_int) = self.div_mysql_unbounded(other, frac_increment)?;
+        Some(bound_decimal_codec_result(quotient, words_int))
     }
 
-    fn div_mysql_unbounded(&self, other: &Decimal, frac_increment: u32) -> Option<Decimal> {
+    /// The quotient before the nine-word bound, with the integer words Go
+    /// `doDivMod` reserves for it.
+    fn div_mysql_unbounded(&self, other: &Decimal, frac_increment: u32) -> Option<(Decimal, usize)> {
         if other.is_zero() {
             return None;
         }
         let result_scale = (self.scale + frac_increment).min(CODEC_MAX_DECIMAL_SCALE as u32);
         if self.is_zero() {
-            return Some(Decimal::new(false, "0".to_owned(), result_scale));
+            return Some((Decimal::new(false, "0".to_owned(), result_scale), 0));
         }
         let frac1 = word_scale(self.storage_scale);
         let frac2 = word_scale(other.storage_scale);
@@ -1413,8 +1415,26 @@ impl Decimal {
             result_scale,
             storage_scale,
         );
-        let width = quotient.significant_integer_digits();
-        Some(quotient.with_integer_words_of(width))
+        // Go sizes the integer part from the operands' leading words, which can
+        // reserve one word more than the quotient fills.
+        let (point1, leading1) = self.leading_word();
+        let (point2, leading2) = other.leading_word();
+        let digits_int = point1 - point2 + i64::from(leading1 >= leading2);
+        let digits_int = digits_int.max(0) as usize;
+        Some((quotient.with_integer_words_of(digits_int), digits_to_words(digits_int)))
+    }
+
+    /// The distance of the first non-zero digit from the decimal point (positive
+    /// before the point) and the base-1e9 word that digit is stored in.
+    fn leading_word(&self) -> (i64, u32) {
+        let digits = self.digits.as_bytes();
+        let zeros = digits.iter().take_while(|&&digit| digit == b'0').count();
+        let point = (digits.len() - zeros) as i64 - i64::from(self.storage_scale);
+        let width = (point - 1).rem_euclid(DIGITS_PER_WORD as i64) as usize + 1;
+        let word = (0..width).fold(0, |word, index| {
+            word * 10 + digits.get(zeros + index).map_or(0, |&digit| u32::from(digit - b'0'))
+        });
+        (point, word)
     }
 
     /// MyDecimal `ToString`, which exposes stored fraction words without the
@@ -1766,6 +1786,27 @@ impl Decimal {
         self.round_or_truncate_to_scale(target_scale, false)
     }
 
+    /// Go `MyDecimal.Round` with its error: `round` selects `ModeHalfUp`,
+    /// otherwise `ModeTruncate`. `Truncated` means that the nine words cannot
+    /// hold the integer part and `target_scale` fraction digits together.
+    pub fn round_with_error(&self, target_scale: i32, round: bool) -> Result<Decimal, DecimalCodecWarning> {
+        let words_int = digits_to_words(self.stored_integer_digits());
+        let words_frac = digits_to_words(target_scale.max(0) as usize);
+        if words_int + words_frac > CODEC_WORD_BUF_LEN {
+            return Err(DecimalCodecWarning::Truncated);
+        }
+        let rounded = self.round_or_truncate_to_scale(target_scale, round);
+        // A carry past the leading word needs one more integer word.
+        let words_int = digits_to_words(rounded.significant_integer_digits()).max(words_int);
+        if words_int > CODEC_WORD_BUF_LEN {
+            return Err(DecimalCodecWarning::Overflow);
+        }
+        if words_int + words_frac > CODEC_WORD_BUF_LEN {
+            return Err(DecimalCodecWarning::Truncated);
+        }
+        Ok(rounded)
+    }
+
     /// Fits this value into a `DECIMAL(precision, scale)` column: rounds to
     /// `scale` fractional digits, then checks the rounded value has at most
     /// `precision - scale` significant integer digits. Returns the rounded
@@ -2024,16 +2065,10 @@ fn word_scale(scale: u32) -> u32 {
 /// Applies Go `DecimalDiv`'s nine-word result bound after the digit-string
 /// arithmetic has produced its exact value. The fraction words left in
 /// the source's fixed buffer also limit its rendered scale.
-fn bound_decimal_codec_result(value: Decimal) -> (Decimal, Option<DecimalCodecWarning>) {
+fn bound_decimal_codec_result(value: Decimal, words_int: usize) -> (Decimal, Option<DecimalCodecWarning>) {
     if value.is_zero() {
         return (value, None);
     }
-    let split = value
-        .digits
-        .len()
-        .saturating_sub(value.storage_scale as usize);
-    let integer_digits = value.digits[..split].trim_start_matches('0').len();
-    let words_int = digits_to_words(integer_digits);
     let words_frac = digits_to_words(value.storage_scale as usize);
     let (_, fixed_frac, warning) = fix_word_cnt_error(words_int, words_frac);
     match warning {
@@ -2058,7 +2093,8 @@ fn bound_decimal_codec_result(value: Decimal) -> (Decimal, Option<DecimalCodecWa
                     .into()
             };
             (
-                Decimal::new_with_storage(value.negative, digits, result_scale, target_storage),
+                Decimal::new_with_storage(value.negative, digits, result_scale, target_storage)
+                    .with_integer_digits(words_int * DIGITS_PER_WORD),
                 warning,
             )
         }

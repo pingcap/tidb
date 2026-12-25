@@ -2331,3 +2331,44 @@ fn decimal_round_to_i64_accepts_negative_limit() {
         assert_eq!(value.round_to_i64(), expected, "{text}");
     }
 }
+
+/// Go `doDivMod` reserves the integer words from the operands' leading words:
+/// 5000000000 / 5.5 is given ten digits, two words, though the quotient fills
+/// one, so one of its eight fraction words is dropped.
+#[test]
+fn division_reserves_go_integer_words() {
+    use crate::DecimalCodecWarning::Truncated;
+    let divide = |left: &str, right: &str| {
+        Decimal::parse_mysql(left)
+            .0
+            .div_mysql_with_warning(&Decimal::parse_mysql(right).0, 4)
+            .unwrap()
+    };
+    let wide = format!("5000000000.{}", "0".repeat(30));
+    let (value, warning) = divide(&wide, &format!("5.5{}", "0".repeat(29)));
+    assert_eq!(warning, Some(Truncated));
+    assert_eq!(value.to_string(), "909090909.090909090909090909090909090909");
+    // The dividend's leading word is the smaller one, so one word is enough.
+    let (_, warning) = divide(&wide, &format!("55.5{}", "0".repeat(29)));
+    assert_eq!(warning, None);
+    let (value, warning) = divide("1000000000", "5");
+    assert_eq!((value.to_string().as_str(), warning), ("200000000.0000", None));
+}
+
+/// Go `MyDecimal.Round` returns `ErrTruncated` when the integer words leave no
+/// room for the fraction, and when a carry takes a word from it.
+#[test]
+fn round_with_error_reports_the_word_limit() {
+    use crate::DecimalCodecWarning::Truncated;
+    let nines = |count| Decimal::parse_mysql(&"9".repeat(count)).0;
+    assert_eq!(nines(65).round_with_error(10, true).map(|value| value.to_string()), Err(Truncated));
+    assert_eq!(nines(65).round_with_error(30, false).map(|value| value.to_string()), Err(Truncated));
+    assert_eq!(
+        nines(65).round_with_error(9, true).unwrap().to_string(),
+        format!("{}.{}", "9".repeat(65), "0".repeat(9))
+    );
+    let carry = Decimal::parse_mysql(&format!("{}.{}", "9".repeat(63), "9".repeat(18))).0;
+    assert_eq!(carry.round_with_error(12, true).map(|value| value.to_string()), Err(Truncated));
+    assert_eq!(nines(65).round_with_error(-3, true).unwrap().to_string(), format!("1{}", "0".repeat(65)));
+    assert_eq!(Decimal::from_int(5).round_with_error(30, true).unwrap().to_string(), format!("5.{}", "0".repeat(30)));
+}

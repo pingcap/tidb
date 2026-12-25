@@ -1446,6 +1446,8 @@ pub enum BinaryJSONError {
     TrailingValues,
     /// Text is not valid JSON.
     InvalidText,
+    /// A number token is outside the float64 range; carries the token.
+    NumberOutOfRange(String),
     /// Binary bytes violate the source layout.
     InvalidBinary,
     /// Document nesting exceeds TiDB's limit.
@@ -1469,6 +1471,9 @@ impl fmt::Display for BinaryJSONError {
                 formatter.write_str("The document root must not be followed by other values.")
             }
             Self::InvalidText => formatter.write_str("invalid JSON text"),
+            Self::NumberOutOfRange(number) => {
+                write!(formatter, "strconv.ParseFloat: parsing \"{number}\": value out of range")
+            }
             Self::InvalidBinary => formatter.write_str("invalid binary JSON"),
             Self::TooDeep => formatter.write_str("JSON document is too deep"),
             Self::KeyTooLong => formatter.write_str(
@@ -1599,7 +1604,7 @@ impl BinaryJSON {
 
     /// Parses JSON text and builds TiDB's binary representation.
     pub fn parse(text: &str) -> Result<Self, BinaryJSONError> {
-        if text.trim().is_empty() {
+        if text.is_empty() {
             return Err(BinaryJSONError::EmptyDocument);
         }
         let text = &*integer_zeros(text);
@@ -1626,7 +1631,10 @@ impl BinaryJSON {
                 // verbatim, so a text without surrogate escapes fails again
                 // identically.
                 let sanitized = replace_lone_surrogate_escapes(text);
-                serde_json::from_str(&sanitized).map_err(|_| BinaryJSONError::InvalidText)?
+                serde_json::from_str(&sanitized).map_err(|_| match number_out_of_range(text) {
+                    Some(number) => BinaryJSONError::NumberOutOfRange(number.to_owned()),
+                    None => BinaryJSONError::InvalidText,
+                })?
             }
         };
         Self::from_value(&value)
@@ -4144,6 +4152,40 @@ fn integer_zeros(text: &str) -> Cow<'_, str> {
     Cow::Owned(output)
 }
 
+/// The first number of a valid document that `strconv.ParseFloat` finds out of
+/// range, which is where Go's decoded `json.Number` fails to convert.
+fn number_out_of_range(text: &str) -> Option<&str> {
+    if !crate::json_scanner::valid(text.as_bytes()) {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => {
+                index += 1;
+                while bytes[index] != b'"' {
+                    index += if bytes[index] == b'\\' { 2 } else { 1 };
+                }
+                index += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                let length = bytes[index..]
+                    .iter()
+                    .take_while(|byte| matches!(byte, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9'))
+                    .count();
+                let number = &text[index..index + length];
+                if number.parse::<f64>().is_ok_and(f64::is_infinite) {
+                    return Some(number);
+                }
+                index += length;
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
+
 /// Rewrites the `\uXXXX` surrogate escapes that Go `encoding/json` decodes
 /// to U+FFFD (lone surrogates and invalid pairs) into the literal U+FFFD
 /// character, so the strict serde parser accepts what Go's lenient scanner
@@ -6006,6 +6048,19 @@ mod tests {
             BinaryJSON::parse(r#""a"""#).unwrap_err().to_string(),
             "The document root must not be followed by other values."
         );
+        // Go tests the length, so blank text is malformed, not empty.
+        assert_eq!(BinaryJSON::parse(" \t"), Err(BinaryJSONError::InvalidText));
+        // `json.Number.Float64`'s error, for a valid document only.
+        for (text, number) in [
+            ("1e400", "1e400"),
+            (r#"{"9e999\"": [1, -1e400]}"#, "-1e400"),
+        ] {
+            assert_eq!(
+                BinaryJSON::parse(text).unwrap_err().to_string(),
+                format!("strconv.ParseFloat: parsing \"{number}\": value out of range")
+            );
+        }
+        assert_eq!(BinaryJSON::parse("[1e400"), Err(BinaryJSONError::InvalidText));
     }
 
     #[test]

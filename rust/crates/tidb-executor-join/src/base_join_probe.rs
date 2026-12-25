@@ -154,6 +154,14 @@ impl std::fmt::Display for ProbeError {
 
 impl std::error::Error for ProbeError {}
 
+/// The error of serializing a probe chunk's join keys.
+fn key_error(error: tidb_codec::CodecError) -> ProbeError {
+    match crate::row_table_builder::bad_number(&error) {
+        Some(error) => ProbeError::Expression(error),
+        None => ProbeError::Seam(error.to_string()),
+    }
+}
+
 impl From<tidb_driver_error::ExecError> for ProbeError {
     fn from(error: tidb_driver_error::ExecError) -> Self {
         match error {
@@ -678,7 +686,7 @@ impl BaseJoinProbe {
                     self.null_key_vector.get_or_insert_with(Vec::new),
                     &mut self.serialized_keys,
                 )
-                .map_err(|error| ProbeError::Seam(error.to_string()))?;
+                .map_err(key_error)?;
         } else {
             key_serializer
                 .serialize_without_nulls_with_hashes(
@@ -687,7 +695,7 @@ impl BaseJoinProbe {
                     self.filter_vector.as_deref(),
                     &mut self.serialized_keys,
                 )
-                .map_err(|error| ProbeError::Seam(error.to_string()))?;
+                .map_err(key_error)?;
         }
 
         self.current_chunk = Some(chunk);

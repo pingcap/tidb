@@ -32,6 +32,11 @@ pub enum CodecError {
     DecimalTruncated,
     /// Integer digits do not fit the requested schema precision and scale.
     DecimalOverflow,
+    /// Go `SerializeKeys`: a join key column of this type code has no
+    /// serialized form.
+    UnsupportedJoinKeyType(u8),
+    /// Go `EncodeHashChunkRowIdx`: a cell of this column type has no encoding.
+    UnsupportedEncodeType(u8),
     /// The value tag needs a typed codec that has not crossed this boundary.
     UnsupportedValueTag(u8),
 }
@@ -52,6 +57,12 @@ impl fmt::Display for CodecError {
                 formatter.write_str("decimal fractional digits were truncated")
             }
             Self::DecimalOverflow => formatter.write_str("decimal integer digits overflow"),
+            Self::UnsupportedJoinKeyType(code) => {
+                write!(formatter, "unsupport column type for pre-alloc {code}")
+            }
+            Self::UnsupportedEncodeType(code) => {
+                write!(formatter, "unsupport column type for encode {code}")
+            }
             Self::UnsupportedValueTag(flag) => {
                 write!(formatter, "unsupported encoded value tag {flag}")
             }

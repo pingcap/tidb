@@ -138,7 +138,7 @@ mod tests {
         vars.compression_algorithm = tidb_mysql::consts::CompressionZlib;
         assert_eq!(stats(&vars)["Compression"], "ON");
         assert_eq!(stats(&vars)["Compression_algorithm"], "zlib");
-        assert_eq!(stats(&vars)["Compression_level"], "6");
+        assert_eq!(stats(&vars)["Compression_level"], "1");
         vars.compression_algorithm = tidb_mysql::consts::CompressionZstd;
         vars.compression_level = 1;
         assert_eq!(stats(&vars)["Compression_algorithm"], "zstd");

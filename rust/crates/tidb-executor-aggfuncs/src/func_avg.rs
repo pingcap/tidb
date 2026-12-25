@@ -89,16 +89,13 @@ fn append_decimal_average(base: &BaseAggFunc, sctx: &AggFuncUpdateContext, sum: 
         .div_mysql_with_warning(&Decimal::from_int(count), sctx.div_precision_increment())
         .ok_or_else(|| ExecError::internal("AVG divided by a zero count"))?;
     if let Some(error) = error {
-        return Err(ExecError::Eval(tidb_exprctx::EvalError::Conversion(match error {
-            tidb_datatype::DecimalCodecWarning::Overflow => tidb_datatype::types_errors::ERR_OVERFLOW.clone(),
-            tidb_datatype::DecimalCodecWarning::Truncated => tidb_datatype::types_errors::ERR_TRUNCATED.clone(),
-        })));
+        return Err(crate::aggfuncs::decimal_error(error));
     }
     let mut frac = base.ret_tp.decimal();
     if frac == -1 {
         frac = MAX_DECIMAL_SCALE as i64;
     }
-    let final_result = final_result.round_to_scale(frac as i32);
+    let final_result = final_result.round_with_error(frac as i32, true).map_err(crate::aggfuncs::decimal_error)?;
     chk.append_datum(base.ordinal, &Datum::Decimal(final_result));
     Ok(())
 }
@@ -272,7 +269,7 @@ impl BaseAvgDistinct4Decimal {
             };
             let (hash, _) = input
                 .to_hash_key()
-                .map_err(|error| ExecError::internal(format!("{error:?}")))?;
+                .map_err(crate::aggfuncs::bad_number)?;
             let key_str = GoString::from(hash);
             if p.val_set.get(&key_str).is_some() {
                 continue;

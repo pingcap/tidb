@@ -196,6 +196,18 @@ pub fn encode_hash_datum(
     Ok((flag, bytes))
 }
 
+/// Appends one value's flag and bytes as Go `encodeHashChunkRow` does.
+pub fn append_hash_datum(
+    value: &Datum,
+    field_type: &FieldType,
+    output: &mut Vec<u8>,
+) -> Result<(), CodecError> {
+    let (flag, payload) = hash_datum_payload(value, field_type)?;
+    output.push(flag);
+    output.extend_from_slice(payload.as_bytes());
+    Ok(())
+}
+
 enum HashPayload<'a> {
     Word([u8; 8]),
     Bytes(Cow<'a, [u8]>),
@@ -305,7 +317,7 @@ fn hash_datum_payload<'a>(
             Bytes(Cow::Owned(
                 value
                     .to_hash_key()
-                    .map_err(|_| CodecError::InvalidEncoding("invalid decimal hash key"))?
+                    .map_err(|_| CodecError::DecimalOutOfRange)?
                     .0,
             )),
         ),
@@ -351,7 +363,9 @@ fn hash_datum_payload<'a>(
         (FieldTypeCode::VectorFloat32, Datum::VectorFloat32(value)) => {
             (VECTOR_FLOAT32_FLAG, Bytes(Cow::Owned(value.serialize())))
         }
-        (FieldTypeCode::Null, _) => (NIL_FLAG, Bytes(Cow::Borrowed(&[]))),
+        (FieldTypeCode::Null, _) => {
+            return Err(CodecError::UnsupportedEncodeType(FieldTypeCode::Null.mysql_type()))
+        }
         _ => {
             return Err(CodecError::InvalidEncoding(
                 "datum and field type do not match",
@@ -567,6 +581,8 @@ pub fn hash_column(
         let value = row
             .get(column_index)
             .ok_or(CodecError::InvalidEncoding("hash column index"))?;
+        // A column of type NULL is NULL in every row here, whatever it holds.
+        let value = if field_type.code() == FieldTypeCode::Null { &Datum::Null } else { value };
         if value.is_null() {
             is_null[row_index] = !ignore_null;
         }
@@ -606,14 +622,14 @@ pub fn serialize_keys(
             let value = row
                 .get(column_index)
                 .ok_or(CodecError::InvalidEncoding("serialize column index"))?;
-            // Go's `TypeNull` column is null for every row, even when the
-            // row-backed representation carries a non-NULL placeholder
-            // datum. Mark it before serializing so an empty NULL key cannot
-            // collide with an empty byte key in hash join v2.
-            if field_type.code() == FieldTypeCode::Null || value.is_null() {
+            if value.is_null() {
                 nulls[row_index] = true;
                 keys[row_index].clear();
                 break;
+            }
+            // Go serializes nothing for a cell of a `TypeNull` column.
+            if field_type.code() == FieldTypeCode::Null {
+                continue;
             }
             let (_, bytes) = encode_hash_datum(value, field_type)?;
             match (field_type.code(), mode) {

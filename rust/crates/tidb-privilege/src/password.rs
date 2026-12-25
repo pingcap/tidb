@@ -242,8 +242,8 @@ pub fn encode_password_for_plugin(
 /// SHA256-crypt-family hash (<https://www.akkadia.org/drepper/SHA-crypt.txt>)
 /// with a random 20-byte salt and 5000 iterations, stored
 /// `$A$005$<20-byte salt><43-char digest>` -- 70 bytes total,
-/// `SHAPWDHashLen`. The salt excludes NUL and `$` exactly as Go's generator
-/// does (see [`tidb_fastrand::buf`]).
+/// `SHAPWDHashLen`. The salt comes from the system's secure generator and
+/// excludes NUL and `$`.
 pub(super) fn hash_caching_sha2(password: &str) -> String {
     hash_password(password, AuthCachingSha2Password)
 }
@@ -258,11 +258,9 @@ pub(super) fn hash_tidb_sm3(password: &str) -> String {
 }
 
 fn hash_password(password: &str, plugin: &str) -> String {
-    let mut salt = [0; tidb_parser::auth::SALT_LENGTH];
-    tidb_fastrand::fill(&mut salt);
-    let encoded =
-        tidb_parser::auth::hash_password_with_salt_bytes(password.as_bytes(), &salt, plugin);
-    String::from_utf8(encoded).expect("generated authentication strings are ASCII")
+    // Go's `crypto/rand.Read` ends the process when the system has no entropy.
+    tidb_parser::auth::new_hash_password(password, plugin)
+        .expect("the system random generator works")
 }
 
 /// Go `pkg/parser/auth.CheckHashingPassword` (`caching_sha2.go` line 193):

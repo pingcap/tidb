@@ -778,6 +778,7 @@ fn field_categories(fields: &[FieldType]) -> Result<Vec<ColumnType>, ExecError> 
                 }
                 FieldTypeCode::Set => ColumnType::Set,
                 FieldTypeCode::Json => ColumnType::Json,
+                FieldTypeCode::VectorFloat32 => ColumnType::VectorFloat32,
                 FieldTypeCode::Bit => ColumnType::Bit,
                 FieldTypeCode::Null => ColumnType::Null,
                 other => {

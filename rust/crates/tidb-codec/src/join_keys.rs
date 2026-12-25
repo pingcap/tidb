@@ -415,15 +415,17 @@ impl JoinKeyColumns {
                             Ok(bytes.len() + prefix_size(field_type, mode))
                         },
                     ),
-                    FieldTypeCode::Null => {
-                        if let Some(nulls) = nulls.as_deref_mut() {
-                            for &row in used_rows {
-                                nulls[row] = true;
-                            }
-                        }
-                        Ok(())
-                    }
-                    _ => Err(CodecError::InvalidEncoding("unsupported join key type")),
+                    // Go only runs `canSkip`: a NULL cell marks its row, and
+                    // any other cell adds no bytes to the key.
+                    FieldTypeCode::Null => reserve_column_keys::<TRACK_NULLS>(
+                        column,
+                        used_rows,
+                        filter,
+                        nulls.as_mut().map(|nulls| nulls.as_mut_slice()),
+                        keys,
+                        |_| Ok(0),
+                    ),
+                    code => Err(CodecError::UnsupportedJoinKeyType(code.mysql_type())),
                 }
             })?;
         }

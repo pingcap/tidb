@@ -5654,8 +5654,20 @@ fn datum_row(chunk: &Chunk, index: usize, types: &[FieldType]) -> Vec<Datum> {
 /// comes from the key columns' own field types, so this is a type-metadata
 /// inconsistency rather than a data condition -- it is reported instead of
 /// guessed at, because a guess here silently drops rows.
-fn key_error(_: KeyError) -> ExecError {
-    ExecError::unsupported("join key value outside its column's comparison domain")
+///
+/// A decimal Go's `ToHashKey` refuses is that function's `ErrBadNumber`.
+fn key_error(error: KeyError) -> ExecError {
+    match error {
+        KeyError::OutsideDomain => {
+            ExecError::unsupported("join key value outside its column's comparison domain")
+        }
+        KeyError::UnsupportedEncodeType(code) => {
+            ExecError::internal(tidb_codec::CodecError::UnsupportedEncodeType(code).to_string())
+        }
+        KeyError::BadNumber => ExecError::Eval(tidb_exprctx::EvalError::Conversion(
+            tidb_datatype::types_errors::ERR_BAD_NUMBER.clone(),
+        )),
+    }
 }
 
 /// Indexing one build chunk failed: either the key error above, or the spill
@@ -5663,7 +5675,7 @@ fn key_error(_: KeyError) -> ExecError {
 /// build worker, which fails the statement).
 fn build_error(error: BuildError) -> ExecError {
     match error {
-        BuildError::Key => key_error(KeyError),
+        BuildError::Key(error) => key_error(error),
         BuildError::Disk(message) => ExecError::SpillFailed(message),
         BuildError::Killed(stop) => ExecError::from(stop),
     }

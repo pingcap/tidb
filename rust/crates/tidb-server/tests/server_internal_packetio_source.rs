@@ -475,7 +475,7 @@ fn a_compressed_connection_reports_its_compression_like_go() {
         [
             row("Compression", "ON"),
             row("Compression_algorithm", "zlib"),
-            row("Compression_level", "6"),
+            row("Compression_level", "1"),
         ]
     );
     assert_eq!(

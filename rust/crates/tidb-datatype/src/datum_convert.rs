@@ -23,6 +23,7 @@ use std::borrow::Cow;
 use crate::RuntimeCollator;
 use chrono::Utc;
 use tidb_goruntime::go_unicode::trim_space;
+use tidb_terror::TerrorError;
 
 use crate::encoding_base::TransformResult;
 use crate::EncodingResult;
@@ -190,6 +191,10 @@ impl Datum {
             | FieldTypeCode::Long
             | FieldTypeCode::LongLong => {
                 if target.is_unsigned() {
+                    if matches!(self, Self::VectorFloat32(_)) && diagnostics.enabled() {
+                        diagnostics.invalid_conversion(self.kind(), target.code());
+                        return Ok(exact(Self::Null));
+                    }
                     self.convert_to_unsigned_reported(target.code(), flags, diagnostics)
                         .map(map_converted(Self::UInt))
                 } else {
@@ -263,7 +268,7 @@ impl Datum {
             FieldTypeCode::Set => self.convert_to_set(target, flags, diagnostics),
             FieldTypeCode::Bit => self.convert_to_bit(target, flags, diagnostics),
             FieldTypeCode::Json => diagnostics.unreported(self.convert_to_json_target()),
-            FieldTypeCode::VectorFloat32 => diagnostics.unreported(self.convert_to_vector(target)),
+            FieldTypeCode::VectorFloat32 => self.convert_to_vector(target, diagnostics),
             other => Err(DatumValueError::Unsupported(
                 self.kind(),
                 field_target_name(other),
@@ -427,6 +432,16 @@ impl Datum {
             }
             Self::Json(value) => {
                 crate::convert::json_to_int_reported(value, false, target, flags, diagnostics)
+            }
+            // Go `Datum.toInt64`'s default arm, a plain error beside zero.
+            Self::VectorFloat32(value) if diagnostics.enabled() => {
+                diagnostics.error(|| {
+                    TerrorError::compatible(
+                        tidb_terror::CODE_UNKNOWN,
+                        format!("cannot convert {value}(type types.VectorFloat32) to int64"),
+                    )
+                });
+                return Ok(exact(0));
             }
             _ => return Err(DatumValueError::Unsupported(self.kind(), "signed integer")),
         };
@@ -863,7 +878,7 @@ impl Datum {
                 });
                 return finish(zero, Some(ScalarConversionEvent::TimestampInDSTTransition));
             }
-            Err(_) => {
+            Err(error) => {
                 let message = || match self {
                     Self::Int(value) => crate::parse_time_num_error_text(*value, kind, flags, zone),
                     Self::UInt(value) => {
@@ -887,6 +902,14 @@ impl Datum {
                     )
                 {
                     truncated(diagnostics);
+                }
+                // Go `scanTimeArgs` returns the strconv error as is, which
+                // `ErrWrongValue.Equal` does not match.
+                if let (crate::TimeError::Syntax(text), true) = (&error, diagnostics.enabled()) {
+                    diagnostics.error(|| {
+                        TerrorError::compatible(tidb_terror::CODE_UNKNOWN, text.clone())
+                    });
+                    return finish(zero, Some(ScalarConversionEvent::Truncated));
                 }
                 return failure(zero, &message, diagnostics);
             }
@@ -978,7 +1001,13 @@ impl Datum {
                 }
                 Cow::Owned(text.into_bytes())
             }
-            _ => return Err(DatumValueError::Unsupported(self.kind(), "duration")),
+            _ => {
+                if !diagnostics.enabled() {
+                    return Err(DatumValueError::Unsupported(self.kind(), "duration"));
+                }
+                diagnostics.invalid_conversion(self.kind(), target.code());
+                return Ok(exact(Self::Null));
+            }
         };
         // Go `parseDatetime` appends this warning itself.
         let parsed = crate::parse_duration_in_context(&text, fsp, flags, zone, |message| {
@@ -1262,14 +1291,25 @@ impl Datum {
         Ok(exact(Self::new_json(json)))
     }
 
-    fn convert_to_vector(&self, target: &FieldType) -> Result<Converted<Self>, DatumValueError> {
+    /// Go `Datum.convertToVectorFloat32`.
+    fn convert_to_vector(
+        &self,
+        target: &FieldType,
+        diagnostics: &mut Diagnostics<'_, '_>,
+    ) -> Result<Converted<Self>, DatumValueError> {
         let value = match self {
             Self::VectorFloat32(value) => value.clone(),
             Self::String(value) => VectorFloat32::parse(value.as_utf8()?)
                 .map_err(|error| DatumValueError::Comparison(error.to_string()))?,
             Self::Bytes(value) => VectorFloat32::parse(std::str::from_utf8(value)?)
                 .map_err(|error| DatumValueError::Comparison(error.to_string()))?,
-            _ => return Err(DatumValueError::Unsupported(self.kind(), "vector float32")),
+            _ => {
+                if !diagnostics.enabled() {
+                    return Err(DatumValueError::Unsupported(self.kind(), "vector float32"));
+                }
+                diagnostics.invalid_conversion(self.kind(), target.code());
+                return Ok(exact(Self::Null));
+            }
         };
         let expected = (target.flen() != UNSPECIFIED_LENGTH)
             .then(|| usize::try_from(target.flen()).unwrap_or(usize::MAX));
@@ -1518,7 +1558,7 @@ fn produce_string_reported(
     Ok(Converted { value, event })
 }
 
-fn float_target_overflow(value: f64, target: &FieldType) -> tidb_terror::TerrorError {
+fn float_target_overflow(value: f64, target: &FieldType) -> TerrorError {
     ERR_OVERFLOW.generate(format!(
         "constant {} overflows {}",
         crate::format_float_g_shortest(value),
@@ -1526,7 +1566,7 @@ fn float_target_overflow(value: f64, target: &FieldType) -> tidb_terror::TerrorE
     ))
 }
 
-fn decimal_target_overflow(target: &FieldType) -> tidb_terror::TerrorError {
+fn decimal_target_overflow(target: &FieldType) -> TerrorError {
     ERR_OVERFLOW.generate(crate::types_errors::overflow_text("DECIMAL", format_args!("({}, {})", target.flen(), target.decimal())))
 }
 

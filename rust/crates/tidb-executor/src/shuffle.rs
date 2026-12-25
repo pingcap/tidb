@@ -452,15 +452,25 @@ impl<C: Columns> PartitionSplitter<C> for PartitionHashSplitter {
                 tidb_datatype::FieldTypeCode::NewDecimal => field_type.set_flen(0),
                 _ => {}
             }
+            let mut truncated = false;
             for row_index in 0..num_rows {
                 let datum = item.eval(ctx, input.get_row(row_index))?;
-                tidb_codec::append_hash_group_key_in_timezone(
+                match tidb_codec::append_hash_group_key_in_timezone(
                     &timezone,
                     &datum,
                     &field_type,
                     &mut self.hash_keys[row_index],
-                )
-                .map_err(|error| ExecError::internal(error.to_string()))?;
+                ) {
+                    Ok(()) => {}
+                    Err(tidb_codec::CodecError::DecimalTruncated) => truncated = true,
+                    Err(error) => return Err(ExecError::internal(error.to_string())),
+                }
+            }
+            // Go `GetGroupKey`'s `errCtx.HandleError(err)`.
+            if truncated {
+                ctx.handle_truncate_error(
+                    tidb_datatype::types_errors::ERR_TRUNCATED.gen_with_stack_by_args(&[]),
+                )?;
             }
         }
 

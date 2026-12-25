@@ -46,6 +46,58 @@ mod tests {
         }
     }
 
+    /// The default arms of Go `Datum.toInt64`, `convertToUint`,
+    /// `convertToMysqlDuration` and `convertToVectorFloat32`, and the strconv
+    /// error `scanTimeArgs` returns: plain errors, 1105 for the client.
+    #[test]
+    fn unsupported_sources_keep_go_plain_errors() {
+        let vector = || Datum::new_vector_float32(crate::VectorFloat32::parse("[1,2]").unwrap());
+        let mut unsigned = FieldType::new(FieldTypeCode::LongLong);
+        unsigned.add_flags(FieldTypeFlags::UNSIGNED);
+        for (source, field, value, message) in [
+            (
+                vector(),
+                FieldType::new(FieldTypeCode::Tiny),
+                Datum::Int(0),
+                "cannot convert [1,2](type types.VectorFloat32) to int64",
+            ),
+            (vector(), unsigned, Datum::Null, "cannot convert datum from vector to type bigint"),
+            (
+                vector(),
+                FieldType::new(FieldTypeCode::Duration),
+                Datum::Null,
+                "cannot convert datum from vector to type time",
+            ),
+            (
+                Datum::Int(3),
+                FieldType::new(FieldTypeCode::VectorFloat32),
+                Datum::Null,
+                "cannot convert datum from bigint to type vector",
+            ),
+        ] {
+            let context = ConversionContext::strict();
+            let converted = source
+                .convert_to_in_context(&field, &context, SessionTimeZone::utc_ref())
+                .unwrap();
+            let error = converted.error.unwrap().to_sql_error();
+            assert_eq!((error.code, error.message.as_str()), (1105, message));
+            assert_eq!(converted.value, value, "{message}");
+        }
+        let converted = Datum::new_string_datum("2020-10-10a")
+            .convert_to_in_context(
+                &FieldType::new(FieldTypeCode::Date),
+                &ConversionContext::strict(),
+                SessionTimeZone::utc_ref(),
+            )
+            .unwrap();
+        let error = converted.error.unwrap().to_sql_error();
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (1105, "strconv.Atoi: parsing \"10a\": invalid syntax")
+        );
+        assert!(matches!(converted.value, Datum::Time(time) if time.is_zero()));
+    }
+
     #[test]
     fn numeric_production_batch_decimal_source_errors_survive_fitting() {
         for (input, code, message) in [
