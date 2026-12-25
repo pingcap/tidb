@@ -83,7 +83,7 @@ type maskingResultBuilder struct {
 }
 
 func (b *PlanBuilder) maskingEnabled(ctx context.Context, plans ...base.LogicalPlan) (bool, error) {
-	if b.is == nil || b.ctx.GetSessionVars().InRestrictedSQL {
+	if b.is == nil || b.ctx.GetSessionVars().SkipMaskingPolicy() {
 		return false, nil
 	}
 	// Only a plan reading a table with a policy can produce masked values. Other

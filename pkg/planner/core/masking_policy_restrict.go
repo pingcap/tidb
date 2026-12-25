@@ -75,7 +75,7 @@ func (b *PlanBuilder) checkMaskingPolicyRestrictOnAssignment(ctx context.Context
 // The values of the new row, constants and assigning a column to itself are
 // not restricted.
 func (b *PlanBuilder) checkMaskingPolicyRestrictOnDuplicate(ctx context.Context, insertPlan *physicalop.Insert, tblInfo *model.TableInfo) error {
-	if b.is == nil || len(insertPlan.OnDuplicate) == 0 || b.ctx.GetSessionVars().InRestrictedSQL ||
+	if b.is == nil || len(insertPlan.OnDuplicate) == 0 || b.ctx.GetSessionVars().SkipMaskingPolicy() ||
 		tblInfo.TempTableType != model.TempTableNone {
 		return nil
 	}
@@ -366,7 +366,7 @@ func (b *PlanBuilder) extractMaskingPolicySourceColumns(
 func (b *PlanBuilder) checkMaskingPolicyStateWrite(ctx context.Context, p base.LogicalPlan, insertPlan *physicalop.Insert, stored expression.Expression, shape string) error {
 	cols := expression.ExtractColumns(stored)
 	sv := b.ctx.GetSessionVars()
-	if b.is == nil || p == nil || sv.InRestrictedSQL || len(cols) == 0 && len(expression.ExtractCorColumns(stored)) == 0 {
+	if b.is == nil || p == nil || sv.SkipMaskingPolicy() || len(cols) == 0 && len(expression.ExtractCorColumns(stored)) == 0 {
 		return nil
 	}
 	var sources []maskingPolicySourceColumn
@@ -499,7 +499,7 @@ func recordMaskingPolicyRead(ctx context.Context, sctx base.PlanContext, is info
 // logical plan read. Column pruning has removed the columns that no operator
 // of the statement uses. A CTE is optimized, and so recorded, on its own.
 func recordMaskingPolicyReads(ctx context.Context, sctx base.PlanContext, p base.LogicalPlan) error {
-	if sctx.GetSessionVars().InRestrictedSQL {
+	if sctx.GetSessionVars().SkipMaskingPolicy() {
 		return nil
 	}
 	var sources []*logicalop.DataSource
@@ -549,7 +549,7 @@ func recordMaskingPolicyColumnReads(ctx context.Context, sctx base.PlanContext, 
 // recordMaskingPolicyRowRead records every column of a table whose rows the
 // statement reads as a whole.
 func recordMaskingPolicyRowRead(ctx context.Context, sctx base.PlanContext, is infoschema.InfoSchema, tblInfo *model.TableInfo) error {
-	if sctx.GetSessionVars().InRestrictedSQL || tblInfo.TempTableType != model.TempTableNone {
+	if sctx.GetSessionVars().SkipMaskingPolicy() || tblInfo.TempTableType != model.TempTableNone {
 		return nil
 	}
 	if hasPolicies, err := is.HasMaskingPolicies(ctx); err != nil || !hasPolicies {
@@ -562,7 +562,7 @@ func recordMaskingPolicyRowRead(ctx context.Context, sctx base.PlanContext, is i
 // TryFastPlan reads, as the optimizer does for the other plans. It returns
 // false if the plan cannot be used and normal planning is required.
 func RecordFastPlanMaskingPolicyReads(ctx context.Context, sctx base.PlanContext, p base.Plan) bool {
-	if sctx.GetSessionVars().InRestrictedSQL {
+	if sctx.GetSessionVars().SkipMaskingPolicy() {
 		return true
 	}
 	var assignments []*expression.Assignment
