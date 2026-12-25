@@ -491,6 +491,11 @@ func getGroupNDVs(ds *logicalop.DataSource, colGroups [][]*expression.Column) []
 	tbl := ds.TableStats.HistColl
 	ndvs := make([]property.GroupNDV, 0, len(colGroups))
 	tbl.ForEachIndexImmutable(func(idxID int64, idx *statistics.Index) bool {
+		if idx.Info.HasCondition() {
+			// The distinct values of a partial index are those of the rows its condition
+			// accepts, not those of the column group over the table.
+			return false
+		}
 		colsLen := len(tbl.Idx2ColUniqueIDs[idxID])
 		// tbl.Idx2ColUniqueIDs may only contain the prefix of index columns.
 		// But it may exceeds the total index since the index would contain the handle column if it's not a unique index.

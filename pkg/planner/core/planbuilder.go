@@ -2365,6 +2365,15 @@ func (b *PlanBuilder) getMustAnalyzedColumns(tbl *resolve.TableNameW, cols *calc
 						virtualExprs = append(virtualExprs, expr)
 					}
 				}
+				// The statistics of a partial index are built from the sampled rows that its
+				// condition accepts, so the columns of the condition have to be in the samples.
+				for _, condCol := range idx.AffectColumn {
+					colInfo := tblInfo.Columns[condCol.Offset]
+					cols.data[colInfo.ID] = struct{}{}
+					if expr := columns[condCol.Offset].VirtualExpr; expr != nil {
+						virtualExprs = append(virtualExprs, expr)
+					}
+				}
 			}
 			return virtualExprs
 		})
