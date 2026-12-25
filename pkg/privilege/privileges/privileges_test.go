@@ -938,6 +938,39 @@ func TestUseDB(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestPlanReplayerDumpPrivileges(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	root := testkit.NewTestKit(t, store)
+	root.MustExec("CREATE TABLE test.dump_target (id INT)")
+	root.MustExec("CREATE USER dump_user")
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "dump_user", Hostname: "%"}, nil, nil, nil))
+
+	const dump = "PLAN REPLAYER DUMP EXPLAIN SELECT * FROM test.dump_target"
+	for _, sql := range []string{
+		dump,
+		"PLAN REPLAYER DUMP EXPLAIN ANALYZE SELECT 1",
+		"PLAN REPLAYER DUMP EXPLAIN ('SELECT 1', 'SELECT 2')",
+		"PLAN REPLAYER DUMP EXPLAIN 'queries.sql'",
+		"PLAN REPLAYER DUMP EXPLAIN SLOW QUERY LIMIT 1",
+	} {
+		tk.MustGetErrCode(sql, mysql.ErrSpecificAccessDenied)
+	}
+	require.Empty(t, tk.Session().GetSessionVars().LastPlanReplayerToken)
+
+	root.MustExec("GRANT SELECT ON test.dump_target TO dump_user")
+	root.MustExec("GRANT CONFIG, PROCESS ON *.* TO dump_user")
+	tk.MustGetErrCode(dump, mysql.ErrSpecificAccessDenied)
+	root.MustExec("GRANT SELECT ON *.* TO dump_user")
+	for _, priv := range []string{"CONFIG", "PROCESS"} {
+		root.MustExec("REVOKE " + priv + " ON *.* FROM dump_user")
+		tk.MustGetErrCode(dump, mysql.ErrSpecificAccessDenied)
+		root.MustExec("GRANT " + priv + " ON *.* TO dump_user")
+	}
+	tk.MustQuery(dump)
+	require.NotEmpty(t, tk.Session().GetSessionVars().LastPlanReplayerToken)
+}
+
 func TestConfigPrivilege(t *testing.T) {
 	store := createStoreAndPrepareDB(t)
 

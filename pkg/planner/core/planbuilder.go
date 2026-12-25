@@ -6887,7 +6887,7 @@ func convert2OutputSchemasAndNames(names []string, ftypes []byte, flags []uint) 
 	return
 }
 
-func (*PlanBuilder) buildPlanReplayer(pc *ast.PlanReplayerStmt) (base.Plan, error) {
+func (b *PlanBuilder) buildPlanReplayer(pc *ast.PlanReplayerStmt) (base.Plan, error) {
 	if pc.HistoricalStatsInfo != nil {
 		return nil, errors.New("WITH STATS AS OF TIMESTAMP is no longer supported because the historical statistics feature has been removed; remove the clause to dump the current statistics")
 	}
@@ -6898,6 +6898,15 @@ func (*PlanBuilder) buildPlanReplayer(pc *ast.PlanReplayerStmt) (base.Plan, erro
 		}
 		if pc.PlanDigest != "*" && !validPlanReplayerDigest(pc.PlanDigest) {
 			return nil, errors.New("invalid plan digest: expected a non-empty hexadecimal string of at most 128 characters or '*'")
+		}
+	}
+	if !pc.Load && !pc.Capture && !pc.Remove {
+		// DUMP collects schema, statistics, global bindings and server config
+		// before EXPLAIN. SQL files arrive after planning, so we cannot
+		// enumerate all referenced tables here. Require global privileges.
+		for _, priv := range []mysql.PrivilegeType{mysql.SelectPriv, mysql.ProcessPriv, mysql.ConfigPriv} {
+			err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs(strings.ToUpper(mysql.Priv2Str[priv]))
+			b.visitInfo = appendVisitInfo(b.visitInfo, priv, "", "", "", err)
 		}
 	}
 	p := &PlanReplayer{ExecStmt: pc.Stmt, StmtList: pc.StmtList, Analyze: pc.Analyze, Load: pc.Load, File: pc.File,
