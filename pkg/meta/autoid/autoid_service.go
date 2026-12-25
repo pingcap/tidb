@@ -363,8 +363,8 @@ func (sp *singlePointAlloc) alloc(ctx context.Context, n uint64, increment, offs
 
 	logutil.BgLogger().Info("alloc autoid",
 		zap.Int64("dbID", sp.dbID))
-	if !validIncrementAndOffset(increment, offset) {
-		return 0, 0, errInvalidIncrementAndOffset.GenWithStackByArgs(increment, offset)
+	if !ValidIncrementAndOffset(increment, offset) {
+		return 0, 0, ErrInvalidIncrementAndOffset.GenWithStackByArgs(increment, offset)
 	}
 
 	var bo backoffer

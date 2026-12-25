@@ -753,8 +753,8 @@ func (alloc *allocator) Alloc(ctx context.Context, n uint64, increment, offset i
 		return 0, 0, nil
 	}
 	if alloc.allocType == AutoIncrementType || alloc.allocType == RowIDAllocType {
-		if !validIncrementAndOffset(increment, offset) {
-			return 0, 0, errInvalidIncrementAndOffset.GenWithStackByArgs(increment, offset)
+		if !ValidIncrementAndOffset(increment, offset) {
+			return 0, 0, ErrInvalidIncrementAndOffset.GenWithStackByArgs(increment, offset)
 		}
 	}
 	alloc.mu.Lock()
@@ -771,7 +771,9 @@ func (alloc *allocator) AllocSeqCache() (minv, maxv int64, round int64, err erro
 	return alloc.alloc4Sequence()
 }
 
-func validIncrementAndOffset(increment, offset int64) bool {
+// ValidIncrementAndOffset checks whether increment and offset are in the range allowed
+// for auto_increment_increment and auto_increment_offset.
+func ValidIncrementAndOffset(increment, offset int64) bool {
 	return (increment >= minIncrement && increment <= maxIncrement) && (offset >= minIncrement && offset <= maxIncrement)
 }
 

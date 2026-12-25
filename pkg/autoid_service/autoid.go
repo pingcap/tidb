@@ -559,6 +559,12 @@ func (s *Service) allocAutoID(ctx context.Context, req *autoid.AutoIDRequest) (*
 		}, nil
 	}
 
+	// Check the arguments in the same way as the allocators in pkg/meta/autoid.
+	if !autoid1.ValidIncrementAndOffset(req.Increment, req.Offset) {
+		err := autoid1.ErrInvalidIncrementAndOffset.GenWithStackByArgs(req.Increment, req.Offset)
+		return &autoid.AutoIDResponse{Errmsg: []byte(err.Error())}, nil
+	}
+
 	var minv, maxv int64
 	var err error
 	if req.IsUnsigned {
