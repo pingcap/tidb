@@ -35,7 +35,7 @@ use tidb_distsql::remote_scan::PushdownStatementContext;
 use tidb_kv::store_type::StoreType;
 use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_physicalop::fragment::{
-    generate_root_mpp_tasks, Fragment, MppTaskGeneratorContext,
+    collect_cte_counts, generate_root_mpp_tasks, CteCountsByAddress, CteLocalCount, Fragment, MppTaskGeneratorContext,
 };
 use tidb_planner_core_operator_physicalop::{MppTask, PhysicalPlan, PhysicalTableScan};
 use tidb_proto::mpp::{ReportTaskStatusRequest, TaskMeta};
@@ -243,16 +243,25 @@ impl<'a> TaskZoneInfoHelper<'a> {
         same_zone_flags
     }
 
-    /// Go `fillSameZoneFlagForExchange`.
-    fn fill_same_zone_flag_for_exchange(&mut self, exec: &mut tipb::Executor) {
+    /// Go `fillTaskInfo`: refreshes all task-specific exchange and CTE fields
+    /// in the fragment DAG, which is reused across tasks on different TiFlash
+    /// workers.
+    fn fill_task_info(
+        &mut self,
+        exec: &mut tipb::Executor,
+        cte_counts: Option<&HashMap<u32, CteLocalCount>>,
+    ) -> Result<(), String> {
+        let count_of = |cte_id: u32| {
+            cte_counts
+                .and_then(|counts| counts.get(&cte_id))
+                .copied()
+                .ok_or_else(|| format!("missing local counts for MPP shared CTE {cte_id}"))
+        };
         let tp = exec.tp.unwrap_or_default();
         let mut children: Vec<&mut tipb::Executor> = Vec::with_capacity(2);
         match ExecType::try_from(tp) {
             Ok(
-                ExecType::TypeTableScan
-                | ExecType::TypePartitionTableScan
-                | ExecType::TypeIndexScan
-                | ExecType::TypeCteSource,
+                ExecType::TypeTableScan | ExecType::TypePartitionTableScan | ExecType::TypeIndexScan,
             ) => {}
             Ok(ExecType::TypeSelection) => children.extend(exec.selection.as_mut().and_then(|e| e.child.as_deref_mut())),
             Ok(ExecType::TypeAggregation | ExecType::TypeStreamAgg) => {
@@ -279,7 +288,19 @@ impl<'a> TaskZoneInfoHelper<'a> {
                     receiver.same_zone_flag = same_zone_flag;
                 }
             }
-            Ok(ExecType::TypeCteSink) => children.extend(exec.cte_sink.as_mut().and_then(|e| e.child.as_deref_mut())),
+            Ok(ExecType::TypeCteSink) => {
+                if let Some(cte) = exec.cte_sink.as_mut() {
+                    let count = count_of(cte.cte_id)?;
+                    (cte.cte_sink_num, cte.cte_source_num) = (count.sink_num, count.source_num);
+                    children.extend(cte.child.as_deref_mut());
+                }
+            }
+            Ok(ExecType::TypeCteSource) => {
+                if let Some(cte) = exec.cte_source.as_mut() {
+                    let count = count_of(cte.cte_id)?;
+                    (cte.cte_sink_num, cte.cte_source_num) = (count.sink_num, count.source_num);
+                }
+            }
             Ok(ExecType::TypeJoin) => children.extend(exec.join.as_mut().into_iter().flat_map(|e| e.children.iter_mut())),
             Ok(ExecType::TypeProjection) => {
                 children.extend(exec.projection.as_mut().and_then(|e| e.child.as_deref_mut()));
@@ -291,8 +312,9 @@ impl<'a> TaskZoneInfoHelper<'a> {
             _ => tidb_logutil::bg_logger().warn(&format!("unknown new tipb protocol {tp}"), &[]),
         }
         for child in children {
-            self.fill_same_zone_flag_for_exchange(child);
+            self.fill_task_info(child, cte_counts)?;
         }
+        Ok(())
     }
 }
 
@@ -735,8 +757,9 @@ impl LocalMppCoordinator {
             }
         }
         let mut mpp_reqs = Vec::new();
+        let cte_counts = collect_cte_counts(&frags);
         for frag in &frags {
-            self.append_mpp_dispatch_req(ctx, &statement, frag, &all_tiflash_store_info, &mut mpp_reqs)
+            self.append_mpp_dispatch_req(ctx, &statement, frag, &all_tiflash_store_info, &cte_counts, &mut mpp_reqs)
                 .map_err(|err| ExecError::Internal(err.into()))?;
         }
         if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/mpp/checkTotalMPPTasks").map(|val| val.int() as usize) {
@@ -923,6 +946,7 @@ impl LocalMppCoordinator {
         statement: &PushdownStatementContext,
         pf: &Fragment,
         all_tiflash_store_info: &HashMap<String, TiFlashStoreInfo>,
+        cte_counts: &CteCountsByAddress,
         mpp_reqs: &mut Vec<MppDispatchRequest>,
     ) -> Result<(), String> {
         let sink = pf
@@ -954,7 +978,7 @@ impl LocalMppCoordinator {
             zone_helper.is_root = pf.is_root;
             zone_helper.current_task_zone = zone_helper.zone_of(mpp_task.location.address()).to_owned();
             if let Some(root_executor) = dag_req.root_executor.as_mut() {
-                zone_helper.fill_same_zone_flag_for_exchange(root_executor);
+                zone_helper.fill_task_info(root_executor, cte_counts.0.get(mpp_task.location.address()))?;
             }
             let pb_data = dag_req.encode_to_vec();
             // Go `MPPClient.DispatchMPPTask`'s task meta.
@@ -1659,14 +1683,14 @@ mod tests {
         assert!(same_zone_flags.is_empty());
     }
 
-    /// Go's `fillSameZoneFlagForExchange` over a sender above a join of a
+    /// Go's `fillTaskInfo` over a sender above a join of a
     /// scan and a receiver, by the bytes Go marshals each filled executor to
     /// (`testdata/task_zone_info_helper_go.txt`, from a test in Go's package):
     /// stores a, b and c in zones east, west and none, a sender to a, b, c, an
     /// unknown store and a task meta that does not decode, a receiver from b
     /// and a.
     #[test]
-    fn fill_same_zone_flag_for_exchange_fills_gos_bytes() {
+    fn fill_task_info_fills_gos_bytes() {
         let go: HashMap<&str, Vec<u8>> = include_str!("../testdata/task_zone_info_helper_go.txt")
             .lines()
             .map(|line| {
@@ -1717,13 +1741,13 @@ mod tests {
             if !has_id {
                 exec.executor_id = None;
             }
-            helper.fill_same_zone_flag_for_exchange(&mut exec);
+            helper.fill_task_info(&mut exec, None).unwrap();
             assert_eq!(exec.encode_to_vec(), go[name], "{name}");
         }
 
         // One helper over a fragment's tasks: an executor's zones are read once.
         let mut helper = mock_task_zone_info_helper(false, "west", "east", &stores);
-        helper.fill_same_zone_flag_for_exchange(&mut input());
+        helper.fill_task_info(&mut input(), None).unwrap();
         helper.current_task_zone = "east".to_owned();
         let meta = |address: &str| {
             TaskMeta {
@@ -1739,7 +1763,7 @@ mod tests {
             panic!("a join under the sender");
         };
         join.children[1].exchange_receiver.as_mut().unwrap().encoded_task_meta = vec![meta("a:3930")];
-        helper.fill_same_zone_flag_for_exchange(&mut second);
+        helper.fill_task_info(&mut second, None).unwrap();
         assert_eq!(second.encode_to_vec(), go["cached_second_task"]);
     }
 

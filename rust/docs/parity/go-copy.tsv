@@ -45,7 +45,6 @@ code	tidb-ddl::panic_message tidb-mvservice::safe_execute	40
 code	tidb-ddl::partition_of tidb-infoschema::physical_table_info_by_id	42
 code	tidb-ddl::plan_persisted_check_constraint_job_step tidb-planner::update_assignment_targets_table	41
 code	tidb-ddl::prepare_executor_job tidb-infoschema::table_info_by_id	42
-code	tidb-ddl::put_rule_bundles tidb-domain-infosync::put_rule_bundles	61
 code	tidb-ddl::recover_ddl_action tidb-executor::scan_result	42
 code	tidb-ddl::split_subtask_meta_for_one_kv_meta_group tidb-dxf-importinto::split_for_one_subtask	99
 code	tidb-ddl::stage tidb-session::apply	77
@@ -363,7 +362,6 @@ name	projection_expressions_to_pb_list	2
 name	propagate_constant	2
 name	propagate_constant_for_join	2
 name	push_down_reporter	2
-name	put_rule_bundles	2
 name	query_locked_tables	2
 name	query_unescape	2
 name	query_value	2
@@ -1031,7 +1029,7 @@ text	partition handle in a row key	2
 text	partition processor received an unpartitioned table	2
 text	partitioned logical table is absent from the catalog	2
 text	pd http client is not available	2
-text	pd http client unavailable	4
+text	pd http client unavailable	3
 text	pessimistic lock not found	2
 text	please set at least one field(exec_elapsed_time_ms, processed_keys, ru)	2
 text	query cancelled by caller	2

@@ -1109,6 +1109,15 @@ fn new_session_systems() -> HashMap<String, String> {
     ])
 }
 
+/// What [`SessionVars::save_snapshot_state`] keeps.
+#[derive(Debug)]
+pub struct SnapshotState {
+    text: Option<String>,
+    snapshot_ts: u64,
+    /// The pending timestamp and whether a transaction used it.
+    txn_read_ts: (u64, bool),
+}
+
 impl Default for SessionVars {
     fn default() -> Self {
         Self {
@@ -1420,6 +1429,31 @@ impl SessionVars {
     /// SetExecutor leaves the system-variable string as assigned.
     pub fn restore_snapshot_ts(&mut self, ts: u64) {
         self.snapshot_ts = ts;
+    }
+
+    /// Go `SaveSnapshotState`: `tidb_snapshot` and any pending `tx_read_ts`,
+    /// for [`Self::restore_snapshot_state`] after a temporary snapshot
+    /// override.
+    #[must_use]
+    pub fn save_snapshot_state(&self) -> SnapshotState {
+        SnapshotState {
+            text: self.systems.get(tidb_vardef::tidb_vars::TIDB_SNAPSHOT).cloned(),
+            snapshot_ts: self.snapshot_ts,
+            txn_read_ts: (self.txn_read_ts, self.txn_read_ts_used),
+        }
+    }
+
+    /// The function Go `SaveSnapshotState` returns.
+    pub fn restore_snapshot_state(&mut self, state: SnapshotState) {
+        let name = tidb_vardef::tidb_vars::TIDB_SNAPSHOT;
+        match state.text {
+            Some(text) => self.systems.insert(name.to_owned(), text),
+            None => self.systems.remove(name),
+        };
+        self.note_system_change(name);
+        self.snapshot_ts = state.snapshot_ts;
+        (self.txn_read_ts, self.txn_read_ts_used) = state.txn_read_ts;
+        self.generation += 1;
     }
 
     /// Go TxnReadTS: one selection, consumed when the selected transaction ends.

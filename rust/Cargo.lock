@@ -8751,6 +8751,7 @@ name = "tidb-executor-mviewdeltamergeagg"
 version = "0.0.0"
 dependencies = [
  "tidb-cgroup",
+ "tidb-charset",
  "tidb-chunk",
  "tidb-codec",
  "tidb-copr",
@@ -13840,6 +13841,7 @@ dependencies = [
  "chrono",
  "foldhash 0.2.0",
  "futures",
+ "getrandom 0.4.3",
  "nix",
  "openssl",
  "prometheus",
@@ -17408,6 +17410,7 @@ dependencies = [
  "tidb-dbterror",
  "tidb-dev-unify",
  "tidb-disk",
+ "tidb-dxf",
  "tidb-encrypt",
  "tidb-errno",
  "tidb-execdetails",

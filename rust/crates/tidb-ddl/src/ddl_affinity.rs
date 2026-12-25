@@ -548,14 +548,13 @@ pub fn resolve_retired_affinity_group_ids(
     if dropped_schema_ids.is_empty() {
         return Ok(group_ids);
     }
-    resolve_drop_schema_affinity_group_ids(codec, &dropped_schema_ids, true)
+    resolve_drop_schema_affinity_group_ids(codec, &dropped_schema_ids)
 }
 
 /// Go `resolveDropSchemaAffinityGroupIDs`.
 fn resolve_drop_schema_affinity_group_ids(
     codec: &dyn LabelCodec,
     all_dropped_table_ids: &[i64],
-    match_parent_table: bool,
 ) -> Result<Vec<String>, String> {
     let groups = tidb_domain_affinity::get_groups_by_prefix(&affinity_group_id_prefix(codec))
         .map_err(|error| error.to_string())?;
@@ -565,101 +564,10 @@ fn resolve_drop_schema_affinity_group_ids(
     let dropped: BTreeSet<i64> = all_dropped_table_ids.iter().copied().collect();
     let mut ids: Vec<String> = groups
         .into_keys()
-        .filter(|group_id| match_drop_schema_affinity_group_id(codec, group_id, &dropped, match_parent_table))
+        .filter(|group_id| match_drop_schema_affinity_group_id(codec, group_id, &dropped))
         .collect();
     ids.sort();
     Ok(ids)
-}
-
-/// Go `gcAffinityTopology`: what the TiDB server topology says about the
-/// GC-based cleanup of retired affinity groups.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum GcAffinityTopology {
-    /// The topology could not be read or holds no complete set of eligible
-    /// serving TiDB entries.
-    Unknown,
-    /// Every eligible serving TiDB advertises `gc_affinity_groups`.
-    AllSupported,
-    /// An eligible serving TiDB does not, and could hold GC leadership.
-    HasIncompatible,
-}
-
-/// Go `checkGCAffinityTopology`.
-fn check_gc_affinity_topology() -> (GcAffinityTopology, Option<String>) {
-    let servers = match tidb_domain_serverinfo::serverinfo_syncer::get_all_server_info_global() {
-        Ok(servers) => servers,
-        Err(error) => return (GcAffinityTopology::Unknown, Some(error)),
-    };
-    let mut has_eligible_server = false;
-    for server in servers.values() {
-        if server.static_info.is_assumed() || server.static_info.is_disable_rpc() {
-            continue;
-        }
-        has_eligible_server = true;
-        if !server.static_info.gc_affinity_groups {
-            return (GcAffinityTopology::HasIncompatible, None);
-        }
-    }
-    if !has_eligible_server {
-        return (GcAffinityTopology::Unknown, None);
-    }
-    (GcAffinityTopology::AllSupported, None)
-}
-
-/// Go `cleanupRetiredAffinityGroupsForMixedCluster`: deletes the groups a
-/// done job retired right after its commit when the topology shows a
-/// serving TiDB that does not GC affinity groups (an older GC leader would
-/// finish the delete ranges without removing them). An unknown topology
-/// keeps the groups for GC so RECOVER and FLASHBACK retain them and their
-/// balance policies within the GC window.
-pub(crate) fn cleanup_retired_affinity_groups_for_mixed_cluster(codec: &dyn LabelCodec, job: &tidb_model::Job) {
-    cleanup_retired_affinity_groups_with_check(codec, job, check_gc_affinity_topology);
-}
-
-/// Go `cleanupRetiredAffinityGroupsWithCheck`.
-pub(crate) fn cleanup_retired_affinity_groups_with_check(
-    codec: &dyn LabelCodec,
-    job: &tidb_model::Job,
-    check_topology: impl FnOnce() -> (GcAffinityTopology, Option<String>),
-) {
-    let warn = |message: &str, error: String| {
-        tidb_ddl_logutil::ddl_logger().warn(
-            message,
-            &[
-                tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)),
-                tidb_log::Field::new("error", tidb_log::Value::Str(error)),
-            ],
-        );
-    };
-    let (mut group_ids, dropped_schema_ids) = match inspect_retired_affinity_targets(codec, job) {
-        Ok(targets) => targets,
-        Err(error) => return warn("failed to inspect job args for post-commit affinity cleanup", error),
-    };
-    if group_ids.is_empty() && dropped_schema_ids.is_empty() {
-        return;
-    }
-    match check_topology() {
-        (GcAffinityTopology::AllSupported, _) => return,
-        (GcAffinityTopology::Unknown, error) => {
-            return warn(
-                "unknown TiDB topology, keep retired affinity groups for GC after the safe point",
-                error.unwrap_or_default(),
-            )
-        }
-        (GcAffinityTopology::HasIncompatible, _) => {}
-    }
-    if !dropped_schema_ids.is_empty() {
-        // Scope the post-commit DROP DATABASE cleanup strictly to the
-        // physical IDs this drop retired, so earlier truncated partitions
-        // still inside the GC window keep their groups for FLASHBACK/RECOVER.
-        group_ids = match resolve_drop_schema_affinity_group_ids(codec, &dropped_schema_ids, false) {
-            Ok(ids) => ids,
-            Err(error) => return warn("failed to resolve retired affinity groups during rolling upgrade", error),
-        };
-    }
-    if let Err(error) = tidb_domain_affinity::delete_groups_with_retry(&group_ids) {
-        warn("failed to delete retired affinity groups during rolling upgrade", error.to_string());
-    }
 }
 
 fn unknown(message: String) -> DdlPlanError {
@@ -748,20 +656,11 @@ fn match_drop_schema_affinity_group_id(
     codec: &dyn LabelCodec,
     group_id: &str,
     dropped_ids: &BTreeSet<i64>,
-    match_parent_table: bool,
 ) -> bool {
     let Some((table_id, partition_id, is_partition)) = parse_affinity_group_id(codec, group_id) else {
         return false;
     };
-    if is_partition {
-        if dropped_ids.contains(&partition_id) {
-            return true;
-        }
-        if !match_parent_table {
-            return false;
-        }
-    }
-    dropped_ids.contains(&table_id)
+    (is_partition && dropped_ids.contains(&partition_id)) || dropped_ids.contains(&table_id)
 }
 
 /// Go `collectDatabaseAffinityGroups`.
@@ -1055,7 +954,7 @@ fn reconcile_flashback_delete_range_affinity_groups(
             Ok(groups) => {
                 out.loaded_pd_prefix = true;
                 for group_id in groups.keys() {
-                    if match_drop_schema_affinity_group_id(&codec, group_id, &lost_drop_schema_ids, true) {
+                    if match_drop_schema_affinity_group_id(&codec, group_id, &lost_drop_schema_ids) {
                         lost.push(group_id.clone());
                     }
                 }
@@ -1126,7 +1025,7 @@ fn reconcile_flashback_delete_range_affinity_groups(
                 if covered.contains(gid) {
                     continue;
                 }
-                if !match_drop_schema_affinity_group_id(&codec, gid, &dropped_set, true) {
+                if !match_drop_schema_affinity_group_id(&codec, gid, &dropped_set) {
                     continue;
                 }
                 // A recovered DROP DATABASE still covers pre-flashbackTS
@@ -1438,26 +1337,6 @@ mod tests {
         assert_eq!(inspect_retired_affinity_targets(&codec, &running).unwrap(), (Vec::new(), Vec::new()));
     }
 
-    /// Go master `cleanupRetiredAffinityGroupsWithCheck`: only a topology
-    /// with an incompatible TiDB deletes the retired groups post-commit.
-    #[test]
-    fn test_cleanup_retired_affinity_groups_with_check() {
-        tidb_domain_affinity::init_manager(None);
-        let group = get_table_affinity_group_id(&CodecV1, 80);
-        let groups: AffinityGroups = [(group.clone(), Vec::new())].into_iter().collect();
-        let mut truncate = finished_job(tidb_model::ActionType::ACTION_TRUNCATE_TABLE, 80, Some("table"));
-        truncate.fill_finished_args(Some(tidb_model::GoShared::new(tidb_model::TruncateTableArgs::default())));
-        let job = round_trip(truncate);
-        let held = || tidb_domain_affinity::get_groups(&[group.clone()]).unwrap().contains_key(&group);
-        tidb_domain_affinity::create_groups_if_not_exists(&groups).unwrap();
-        for topology in [GcAffinityTopology::AllSupported, GcAffinityTopology::Unknown] {
-            cleanup_retired_affinity_groups_with_check(&CodecV1, &job, || (topology, None));
-            assert!(held(), "{topology:?} keeps the group for GC");
-        }
-        cleanup_retired_affinity_groups_with_check(&CodecV1, &job, || (GcAffinityTopology::HasIncompatible, None));
-        assert!(!held(), "an incompatible GC leader deletes it now");
-    }
-
     /// Go `stubFlashbackMetaReader`.
     #[derive(Default)]
     struct StubFlashbackMetaReader {
@@ -1702,14 +1581,10 @@ mod tests {
             "_tidb_ks2_t_10",
             "_tidb_ks2_pt_10_p9",
         ];
-        let matching = |match_parent_table| -> Vec<String> {
-            candidates
-                .iter()
-                .filter(|gid| match_drop_schema_affinity_group_id(&ks1_codec, gid, &dropped, match_parent_table))
-                .map(|gid| (*gid).to_owned())
-                .collect()
-        };
-        assert_eq!(matching(false), [want_table.clone()]);
-        assert_eq!(matching(true), [want_table, want_part]);
+        let matching: Vec<&str> = candidates
+            .into_iter()
+            .filter(|gid| match_drop_schema_affinity_group_id(&ks1_codec, gid, &dropped))
+            .collect();
+        assert_eq!(matching, [want_table, want_part]);
     }
 }

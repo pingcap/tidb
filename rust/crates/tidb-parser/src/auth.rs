@@ -403,10 +403,17 @@ pub fn new_hash_password_bytes(password: &[u8], plugin: &str) -> Result<Vec<u8>,
 /// a second implementation drifting from authentication verification. Unknown
 /// plugins return an empty value, matching [`new_hash_password_bytes`].
 pub fn hash_password_with_salt_bytes(password: &[u8], salt: &[u8], plugin: &str) -> Vec<u8> {
-    if plugin != AuthCachingSha2Password && plugin != AuthTiDBSM3Password {
+    let rounds = if plugin == AuthCachingSha2Password {
+        // 10,000 rounds matches the caching_sha2_password_digest_rounds
+        // default of MySQL 9.5 and later (WL#16974). The round count is stored
+        // in the hash, so hashes with other counts are still verified.
+        10
+    } else if plugin == AuthTiDBSM3Password {
+        5
+    } else {
         return Vec::new();
-    }
-    hash_crypt(password, salt, 5 * ITERATION_MULTIPLIER as i64, plugin)
+    };
+    hash_crypt(password, salt, rounds * ITERATION_MULTIPLIER as i64, plugin)
 }
 
 /// Incremental SM3 state transcreated from TiDB's Go implementation.

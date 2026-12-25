@@ -85,6 +85,13 @@ pub struct Manager {
     server_info: Arc<dyn ServerInfoSource>,
 }
 
+/// The task limit: `tidb_dxf_task_concurrency_limit` only raises Go
+/// `proto.GetMaxConcurrentTask`.
+fn task_concurrency_limit() -> usize {
+    let limit = tidb_vardef::DXF_TASK_CONCURRENCY_LIMIT.load(std::sync::atomic::Ordering::SeqCst);
+    get_max_concurrent_task().max(limit as isize) as usize
+}
+
 impl Manager {
     /// Go `NewManager`; `server_info` stands for Go's `infosync` global.
     #[must_use]
@@ -312,7 +319,7 @@ impl Manager {
     /// resources (reverting, cancelling, pausing, modifying).
     fn get_schedulable_tasks(&self) -> tidb_dxf_storage::Result<Vec<TaskBase>> {
         let task_cnt = self.get_scheduler_count();
-        let max_concurrent_task = get_max_concurrent_task() as usize;
+        let max_concurrent_task = task_concurrency_limit();
         let tasks = if task_cnt >= max_concurrent_task {
             // when we have reached the limit of concurrent tasks, we only handle
             // tasks in states that don't need resources, e.g. reverting/cancelling/
@@ -365,7 +372,7 @@ impl Manager {
             let mut reserved_exec_id = String::new();
             let mut allocate_slots = true;
             if task.state == TASK_STATE_PENDING || task.state == TASK_STATE_RUNNING || task.state == TASK_STATE_RESUMING {
-                if self.get_scheduler_count() >= get_max_concurrent_task() as usize {
+                if self.get_scheduler_count() >= task_concurrency_limit() {
                     continue;
                 }
                 let (exec_id, ok) = self.slot_mgr.can_reserve(&task);

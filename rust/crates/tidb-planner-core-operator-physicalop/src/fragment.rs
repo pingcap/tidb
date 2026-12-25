@@ -278,114 +278,58 @@ fn build_fragments(
     Ok(fragments)
 }
 
-/// Go `traverseFragForCTE`: calls `visit` with every CTE sink and source in
-/// a fragment's tree, never descending into a lower fragment (a receiver)
-/// or a storage leaf (a table scan), nor below a source.
-fn traverse_frag_for_cte(p: &mut PhysicalPlan, visit: &mut dyn FnMut(&mut PhysicalPlan)) {
-    match p {
-        PhysicalPlan::CTESink(_) => visit(p),
-        PhysicalPlan::CTESource(_) => {
-            visit(p);
-            return;
-        }
-        // Don't recurse into lower fragments (ExchangeReceiver) or physical storage leaves (TableScan).
-        PhysicalPlan::ExchangeReceiver(_) | PhysicalPlan::TableScan(_) => return,
-        _ => {}
-    }
-    for child in p.base_mut().children_mut() {
-        traverse_frag_for_cte(child, visit);
-    }
+/// Go `CTELocalCount`: the number of executors sharing one CTE on a TiFlash
+/// worker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CteLocalCount {
+    /// Go `SinkNum`.
+    pub sink_num: u32,
+    /// Go `SourceNum`.
+    pub source_num: u32,
 }
 
-/// Go `addCTELocalCount`.
-fn add_cte_local_count(tasks: &[MppTask], counts: &mut HashMap<String, u32>) {
-    for task in tasks {
-        *counts.entry(task.location.address().to_owned()).or_default() += 1;
+/// Go `CTECountsByAddress`: local counts by TiFlash address and TiPB CTE
+/// storage ID.
+#[derive(Clone, Debug, Default)]
+pub struct CteCountsByAddress(pub HashMap<String, HashMap<u32, CteLocalCount>>);
+
+/// Go `CollectCTECounts`: counts executor instances after UNION ALL has been
+/// split and tasks placed. A fragment may span workers with different local
+/// counts, so these counts must be applied to each task when its request is
+/// serialized.
+#[must_use]
+pub fn collect_cte_counts(frags: &[Fragment]) -> CteCountsByAddress {
+    let mut counts = CteCountsByAddress::default();
+    for sink in frags.iter().filter_map(|f| f.sink.as_ref()) {
+        counts.collect(sink, sink.mpp_sink_self_tasks());
     }
+    counts
 }
 
-/// Go `getUniformCTELocalCount`.
-fn get_uniform_cte_local_count(
-    cte_id: i32,
-    tasks: &[MppTask],
-    counts: &HashMap<String, u32>,
-    count_name: &str,
-) -> Result<u32, PlanError> {
-    let mut count = None;
-    for task in tasks {
-        let local_count = counts.get(task.location.address()).copied().unwrap_or(0);
-        match count {
-            None => count = Some(local_count),
-            // One plan node carries one CteSinkNum/CteSourceNum value. If its tasks would need different
-            // per-address values, the split fragment layout cannot be represented by the current TiPB fields.
-            Some(count) if count != local_count => {
-                return Err(PlanError::internal(format!(
-                    "MPP shared CTE {cte_id} has different local {count_name} counts in one fragment"
-                )));
-            }
-            Some(_) => {}
-        }
-    }
-    Ok(count.unwrap_or(0))
-}
-
-/// Go `fillLocalCTECounts`: every CTE sink's and source's `CteSinkNum` and
-/// `CteSourceNum`, counted per TiFlash address. A shared CTE can be
-/// referenced from several fragments, and untwisting a UNION ALL copies the
-/// plans above it, duplicating sinks and sources; TiFlash's CTEManager is
-/// local to one address, so the expected numbers are the executor instances
-/// on that address, not the global plan-node count.
-fn fill_local_cte_counts(frags: &mut [Fragment]) -> Result<(), PlanError> {
-    // Go `cteInMPPTasks`, reduced to the per-address counts: the global
-    // index of split CTE plan nodes.
-    let mut sink_counts: HashMap<i32, HashMap<String, u32>> = HashMap::new();
-    let mut source_counts: HashMap<i32, HashMap<String, u32>> = HashMap::new();
-    for f in frags.iter_mut() {
-        let sink = f.sink.as_mut().expect("a fragment owns its sink");
-        let tasks = sink.mpp_sink_self_tasks().to_vec();
-        traverse_frag_for_cte(sink, &mut |node| match node {
-            PhysicalPlan::CTESink(x) => add_cte_local_count(&tasks, sink_counts.entry(x.id_for_storage).or_default()),
+impl CteCountsByAddress {
+    /// Go `CTECountsByAddress.collect`.
+    fn collect(&mut self, p: &PhysicalPlan, tasks: &[MppTask]) {
+        match p {
+            PhysicalPlan::CTESink(x) => self.add(tasks, x.id_for_storage as u32, |count| count.sink_num += 1),
             PhysicalPlan::CTESource(x) => {
-                add_cte_local_count(&tasks, source_counts.entry(x.id_for_storage).or_default());
+                return self.add(tasks, x.id_for_storage as u32, |count| count.source_num += 1);
             }
-            _ => unreachable!("only CTE sinks and sources are visited"),
-        });
-    }
-    let empty = HashMap::new();
-    let mut result = Ok(());
-    for f in frags.iter_mut() {
-        let sink = f.sink.as_mut().expect("a fragment owns its sink");
-        let tasks = sink.mpp_sink_self_tasks().to_vec();
-        traverse_frag_for_cte(sink, &mut |node| {
-            if result.is_err() {
-                return;
-            }
-            let (cte_id, sink_num, source_num) = match node {
-                PhysicalPlan::CTESink(x) => {
-            let x = &mut **x;
-            (x.id_for_storage, &mut x.cte_sink_num, &mut x.cte_source_num)
+            // The children of an exchange receiver belong to separate fragments.
+            PhysicalPlan::ExchangeReceiver(_) | PhysicalPlan::TableScan(_) => return,
+            _ => {}
         }
-                PhysicalPlan::CTESource(x) => {
-            let x = &mut **x;
-            (x.id_for_storage, &mut x.cte_sink_num, &mut x.cte_source_num)
+        for child in p.children() {
+            self.collect(child, tasks);
         }
-                _ => unreachable!("only CTE sinks and sources are visited"),
-            };
-            let sinks = sink_counts.get(&cte_id).unwrap_or(&empty);
-            let sources = source_counts.get(&cte_id).unwrap_or(&empty);
-            match (
-                get_uniform_cte_local_count(cte_id, &tasks, sinks, "sink"),
-                get_uniform_cte_local_count(cte_id, &tasks, sources, "source"),
-            ) {
-                (Ok(sinks), Ok(sources)) => {
-                    *sink_num = sinks;
-                    *source_num = sources;
-                }
-                (Err(err), _) | (_, Err(err)) => result = Err(err),
-            }
-        });
     }
-    result
+
+    /// Go `CTECountsByAddress.add`.
+    fn add(&mut self, tasks: &[MppTask], cte_id: u32, count_one: impl Fn(&mut CteLocalCount)) {
+        for task in tasks {
+            let local = self.0.entry(task.location.address().to_owned()).or_default();
+            count_one(local.entry(cte_id).or_default());
+        }
+    }
 }
 
 /// Go `mppAddr`: the location of a task placed by address only.
@@ -547,10 +491,7 @@ impl MppTaskGenerator<'_> {
             }
             frag.is_root = true;
         }
-        // CteSinkNum/CteSourceNum tell TiFlash CTEManager how many local CTESink/CTESource executors
-        // for the same storage id should participate. After UNION ALL is untwisted and the plan is split
-        // into fragments, one CTE id can appear in multiple plan nodes, so global counts are unsafe.
-        fill_local_cte_counts(&mut self.frags)
+        Ok(())
     }
 
     /// Go `generateMPPTasksForSink` / `generateMPPTasksForExchangeSender`.
@@ -1070,44 +1011,59 @@ mod tests {
                 target_tasks: Vec::new(),
                 tasks,
                 compression_mode: tidb_vardef::modes::ExchangeCompressionMode::NONE,
-                cte_sink_num: 0,
-                cte_source_num: 0,
             }))
         };
-        let source_sink = |id: i32| {
+        let source_sink = |id: i32, tasks: Vec<crate::MppTask>| {
             let source = PhysicalPlan::CTESource(crate::PlanBox::new(crate::PhysicalCTESource {
                 base: BasePhysicalPlan::with_id(id + 1, "PhysicalCTESource", 0),
                 id_for_storage: 1,
-                cte_sink_num: 0,
-                cte_source_num: 0,
             }));
             let mut base = BasePhysicalPlan::with_id(id, "ExchangeSender", 0);
             base.set_children(vec![source]);
             PhysicalPlan::ExchangeSender(crate::PlanBox::new(PhysicalExchangeSender {
                 base,
-                tasks: vec![task("tiflash0"), task("tiflash1")],
+                tasks,
                 ..PhysicalExchangeSender::default()
             }))
         };
-        let mut frags: Vec<Fragment> = [
-            cte_sink(1, vec![task("tiflash0")]),
-            cte_sink(2, vec![task("tiflash1")]),
-            source_sink(3),
-            source_sink(5),
-        ]
-        .into_iter()
-        .map(|sink| Fragment { sink: Some(sink), ..Fragment::default() })
-        .collect();
-        super::fill_local_cte_counts(&mut frags).unwrap();
+        let counted = |sinks: [Vec<crate::MppTask>; 2], sources: &[&str]| {
+            let [sink0, sink1] = sinks;
+            let source_tasks = || sources.iter().map(|addr| task(addr)).collect::<Vec<_>>();
+            let frags: Vec<Fragment> = [
+                cte_sink(1, sink0),
+                cte_sink(2, sink1),
+                source_sink(3, source_tasks()),
+                source_sink(5, source_tasks()),
+            ]
+            .into_iter()
+            .map(|sink| Fragment { sink: Some(sink), ..Fragment::default() })
+            .collect();
+            let counts = super::collect_cte_counts(&frags);
+            sources
+                .iter()
+                .map(|addr| {
+                    let count = counts.0[*addr][&1];
+                    (count.sink_num, count.source_num)
+                })
+                .collect::<Vec<_>>()
+        };
+        let both = ["tiflash0", "tiflash1"];
+        assert_eq!(counted([vec![task("tiflash0")], vec![task("tiflash1")]], &both), [(1, 2), (1, 2)]);
 
-        for f in &frags[..2] {
-            let Some(PhysicalPlan::CTESink(sink)) = &f.sink else { unreachable!() };
-            assert_eq!((sink.cte_sink_num, sink.cte_source_num), (1, 2));
-        }
-        for f in &frags[2..] {
-            let PhysicalPlan::CTESource(source) = &f.sink.as_ref().unwrap().children()[0] else { unreachable!() };
-            assert_eq!((source.cte_sink_num, source.cte_source_num), (1, 2));
-        }
+        // One branch spans both workers, the other only the first.
+        assert_eq!(
+            counted([vec![task("tiflash0")], vec![task("tiflash0"), task("tiflash1")]], &both),
+            [(2, 2), (1, 2)]
+        );
+
+        // The branches overlap on the middle worker only (issue #69646).
+        assert_eq!(
+            counted(
+                [vec![task("tiflash0"), task("tiflash1")], vec![task("tiflash1"), task("tiflash2")]],
+                &["tiflash0", "tiflash1", "tiflash2"]
+            ),
+            [(1, 2), (2, 2), (1, 2)]
+        );
     }
 
     fn schema(n: i64) -> tidb_expr::schema::Schema {
@@ -1220,20 +1176,17 @@ mod tests {
     }
 
     /// A fragment as the Go probe prints it: the sink's tasks, then its
-    /// tree with each CTE sink's and source's counts and each sender's and
+    /// tree with each sink's and
     /// receiver's tasks.
     fn dump(f: &Fragment) -> String {
         fn walk(p: &PhysicalPlan, out: &mut String) {
             let tp = p.tp().to_owned();
             match p {
                 PhysicalPlan::CTESink(x) => out.push_str(&format!(
-                    "{tp}[{},{} self={:?} target={:?}]",
-                    x.cte_sink_num,
-                    x.cte_source_num,
+                    "{tp}[self={:?} target={:?}]",
                     task_ids(&x.tasks),
                     task_ids(&x.target_tasks)
                 )),
-                PhysicalPlan::CTESource(x) => out.push_str(&format!("{tp}[{},{}]", x.cte_sink_num, x.cte_source_num)),
                 PhysicalPlan::ExchangeSender(x) => out.push_str(&format!(
                     "{tp}[{:?} self={:?} target={:?}]",
                     x.exchange_type,
@@ -1299,11 +1252,13 @@ mod tests {
         assert_eq!(
             got,
             [
-                "root=false PhysicalCTESink[1,2 self=[1] target=[]](Selection(TableFullScan))",
-                "root=false ExchangeSender[Broadcast self=[2] target=[3]](Selection(PhysicalCTESource[1,2]))",
-                "root=true ExchangeSender[PassThrough self=[3] target=[-1]](HashJoin(ExchangeReceiver[[2]],Selection(PhysicalCTESource[1,2])))",
+                "root=false PhysicalCTESink[self=[1] target=[]](Selection(TableFullScan))",
+                "root=false ExchangeSender[Broadcast self=[2] target=[3]](Selection(PhysicalCTESource))",
+                "root=true ExchangeSender[PassThrough self=[3] target=[-1]](HashJoin(ExchangeReceiver[[2]],Selection(PhysicalCTESource)))",
             ]
         );
+        let counts = super::collect_cte_counts(&frags);
+        assert_eq!(counts.0["tiflash0"][&0], super::CteLocalCount { sink_num: 1, source_num: 2 });
     }
 
     /// Go `generateTasksForCTEReader`: a reader whose column is NOT NULL
@@ -1330,8 +1285,8 @@ mod tests {
         assert_eq!(
             got,
             [
-                "root=false PhysicalCTESink[1,1 self=[1] target=[]](Selection(TableFullScan))",
-                "root=true ExchangeSender[PassThrough self=[2] target=[-1]](Selection(Projection(PhysicalCTESource[1,1])))",
+                "root=false PhysicalCTESink[self=[1] target=[]](Selection(TableFullScan))",
+                "root=true ExchangeSender[PassThrough self=[2] target=[-1]](Selection(Projection(PhysicalCTESource)))",
             ]
         );
         let projection = &frags[1].sink.as_ref().unwrap().children()[0].children()[0];
@@ -1389,10 +1344,10 @@ mod tests {
         assert_eq!(
             got,
             [
-                "root=false PhysicalCTESink[2,2 self=[1] target=[]](Selection(TableFullScan))",
-                "root=false PhysicalCTESink[2,2 self=[2] target=[]](Projection(TableFullScan))",
-                "root=false ExchangeSender[Hash self=[3] target=[5]](Selection(PhysicalCTESource[2,2]))",
-                "root=false ExchangeSender[Hash self=[4] target=[5]](Selection(PhysicalCTESource[2,2]))",
+                "root=false PhysicalCTESink[self=[1] target=[]](Selection(TableFullScan))",
+                "root=false PhysicalCTESink[self=[2] target=[]](Projection(TableFullScan))",
+                "root=false ExchangeSender[Hash self=[3] target=[5]](Selection(PhysicalCTESource))",
+                "root=false ExchangeSender[Hash self=[4] target=[5]](Selection(PhysicalCTESource))",
                 "root=true ExchangeSender[PassThrough self=[5] target=[-1]](HashJoin(ExchangeReceiver[[3]],ExchangeReceiver[[4]]))",
             ]
         );

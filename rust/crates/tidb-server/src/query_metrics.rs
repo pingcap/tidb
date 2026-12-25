@@ -14,6 +14,7 @@
 
 //! Go clientConn.addQueryMetrics command counters.
 use prometheus::Opts;
+use tidb_ast::{DmlStmt, Stmt};
 use tikv_client::metrics::{ShardedCounter, ShardedCounterVec};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -45,10 +46,145 @@ static QUERIES: LazyLock<ShardedCounterVec> = LazyLock::new(|| {
     metric
 });
 
+/// Go `QueryBySQLTypeTotalCounter`.
+static QUERIES_BY_SQL_TYPE: LazyLock<ShardedCounterVec> = LazyLock::new(|| {
+    let metric = ShardedCounterVec::new(
+        Opts::new("tidb_server_query_by_sql_type_total", "Counter of queries by SQL type."),
+        &["type", "result", "resource_group", "sql_type"],
+    )
+    .expect("valid query counter");
+    prometheus::default_registry()
+        .register(Box::new(metric.clone()))
+        .expect("query counter registered once");
+    metric
+});
+
+/// Go `querySQLTypes`: the SQL types the query counter tells apart.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum QuerySqlType {
+    Select,
+    Insert,
+    Update,
+    Delete,
+    Replace,
+    #[default]
+    Other,
+}
+
+impl QuerySqlType {
+    const ALL: [Self; 6] = [Self::Select, Self::Insert, Self::Update, Self::Delete, Self::Replace, Self::Other];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Select => "Select",
+            Self::Insert => "Insert",
+            Self::Update => "Update",
+            Self::Delete => "Delete",
+            Self::Replace => "Replace",
+            Self::Other => "Other",
+        }
+    }
+
+    /// Go `queryMetricSQLType` through `QuerySQLType`: a set operation reads.
+    pub(crate) fn of(stmt: &Stmt) -> Self {
+        match stmt {
+            Stmt::Query(_) => Self::Select,
+            Stmt::Dml(dml) => match dml.as_ref() {
+                DmlStmt::Insert(insert) if insert.replace => Self::Replace,
+                DmlStmt::Insert(_) => Self::Insert,
+                DmlStmt::Update(_) => Self::Update,
+                DmlStmt::Delete(_) => Self::Delete,
+                _ => Self::Other,
+            },
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Go `CmdToString`.
+fn cmd_to_string(code: u8) -> std::borrow::Cow<'static, str> {
+    CACHED_COMMANDS
+        .iter()
+        .find(|(command, _)| *command == code)
+        .map_or_else(|| code.to_string().into(), |(_, name)| (*name).into())
+}
+
+/// The commands Go `InitMetricsVars` binds default-group counters for.
+const CACHED_COMMANDS: [(u8, &str); 13] = [
+    (0, "Sleep"),
+    (1, "Quit"),
+    (2, "InitDB"),
+    (3, "Query"),
+    (4, "FieldList"),
+    (14, "Ping"),
+    (22, "StmtPrepare"),
+    (23, "StmtExecute"),
+    (24, "StmtSendLongData"),
+    (25, "StmtClose"),
+    (26, "StmtReset"),
+    (27, "SetOption"),
+    (28, "StmtFetch"),
+];
+
+/// Go `InitMetricsVars`' query counters: the default group's series exist
+/// from the start, of every SQL type for the commands that run statements.
+pub(crate) fn init_metrics_vars() {
+    for (code, command) in CACHED_COMMANDS {
+        for result in ["OK", "Error"] {
+            let _ = QUERIES.with_label_values(&[command, result, "default"]);
+            for sql_type in QuerySqlType::ALL {
+                if sql_type == QuerySqlType::Other || matches!(code, 3 | 23) {
+                    let _ = QUERIES_BY_SQL_TYPE.with_label_values(&[command, result, "default", sql_type.label()]);
+                }
+            }
+        }
+    }
+}
+
+/// One command's counters in one resource group.
+struct CommandCounters {
+    total: (ShardedCounter, ShardedCounter),
+    by_sql_type: [Option<(ShardedCounter, ShardedCounter)>; 6],
+}
+
+impl CommandCounters {
+    /// Go `addQueryMetrics`' group label: a command with bound counters
+    /// counts a session of no group in the default one.
+    fn group_label(code: u8, group: &str) -> &str {
+        if group.is_empty() && CACHED_COMMANDS.iter().any(|(command, _)| *command == code) {
+            "default"
+        } else {
+            group
+        }
+    }
+
+    fn new(code: u8, group: &str) -> Self {
+        let (command, group) = (cmd_to_string(code), Self::group_label(code, group));
+        Self {
+            total: (
+                QUERIES.with_label_values(&[&command, "OK", group]),
+                QUERIES.with_label_values(&[&command, "Error", group]),
+            ),
+            by_sql_type: std::array::from_fn(|_| None),
+        }
+    }
+
+    fn count(&mut self, code: u8, group: &str, sql_type: QuerySqlType, failed: bool) {
+        let typed = self.by_sql_type[sql_type as usize].get_or_insert_with(|| {
+            let (command, group) = (cmd_to_string(code), Self::group_label(code, group));
+            let of = |result| QUERIES_BY_SQL_TYPE.with_label_values(&[&command, result, group, sql_type.label()]);
+            (of("OK"), of("Error"))
+        });
+        for (ok, error) in [&self.total, typed] {
+            if failed { error.inc() } else { ok.inc() }
+        }
+    }
+}
+
 struct GroupMetrics {
     name: String,
-    fast_counters: RefCell<[Option<(ShardedCounter, ShardedCounter)>; 32]>,
-    counters: RefCell<HashMap<u8, (ShardedCounter, ShardedCounter), foldhash::fast::FixedState>>,
+    fast_counters: RefCell<[Option<CommandCounters>; 32]>,
+    counters: RefCell<HashMap<u8, CommandCounters, foldhash::fast::FixedState>>,
     durations: RefCell<Vec<(&'static str, tikv_client::metrics::ShardedHistogram)>>,
 }
 
@@ -136,6 +272,9 @@ pub(crate) struct CommandMetrics {
     /// whole command, so it is labeled `MultiStmt` rather than by its last
     /// statement. Other commands never carry it.
     pub(crate) multi_statement: bool,
+    /// Go `clientConn.querySQLType`: the SQL type of the command's one
+    /// statement, `Other` until it is known.
+    pub(crate) query_sql_type: QuerySqlType,
     group: Rc<GroupMetrics>,
     duration_group: Rc<GroupMetrics>,
     code: u8,
@@ -147,41 +286,21 @@ impl CommandMetrics {
         let started = tidb_goruntime::time::Instant::now();
         COMMAND_FAILED.set(false);
         let group = group_metrics(resource_group);
-        let build_pair = || {
-            let label = match code {
-                0 => "Sleep".to_owned(),
-                1 => "Quit".to_owned(),
-                2 => "InitDB".to_owned(),
-                3 => "Query".to_owned(),
-                4 => "FieldList".to_owned(),
-                14 => "Ping".to_owned(),
-                22 => "StmtPrepare".to_owned(),
-                23 => "StmtExecute".to_owned(),
-                24 => "StmtSendLongData".to_owned(),
-                25 => "StmtClose".to_owned(),
-                26 => "StmtReset".to_owned(),
-                27 => "SetOption".to_owned(),
-                28 => "StmtFetch".to_owned(),
-                _ => code.to_string(),
-            };
-            (
-                QUERIES.with_label_values(&[&label, "OK", resource_group]),
-                QUERIES.with_label_values(&[&label, "Error", resource_group]),
-            )
-        };
+        let build = || CommandCounters::new(code, resource_group);
         // Resolved into the group's cache here and counted from it when the
         // command ends (Go `QueryTotalCounter.WithLabelValues(...).Inc()`):
         // the command holds no counter handles of its own, whose clone and
         // drop wrote reference counts every connection shares.
         if (code as usize) < 32 {
-            group.fast_counters.borrow_mut()[code as usize].get_or_insert_with(build_pair);
+            group.fast_counters.borrow_mut()[code as usize].get_or_insert_with(build);
         } else {
-            group.counters.borrow_mut().entry(code).or_insert_with(build_pair);
+            group.counters.borrow_mut().entry(code).or_insert_with(build);
         }
         Self {
             skip: false,
             sql_type: "general",
             multi_statement: false,
+            query_sql_type: QuerySqlType::Other,
             duration_group: Rc::clone(&group),
             group,
             code,
@@ -229,15 +348,12 @@ impl Drop for CommandMetrics {
                 durations.push((sql_type, hist));
             }
             let failed = COMMAND_FAILED.get();
-            let count = |(ok, error): &(ShardedCounter, ShardedCounter)| {
-                if failed { error.inc() } else { ok.inc() }
-            };
             if (self.code as usize) < 32 {
-                if let Some(pair) = &self.group.fast_counters.borrow()[self.code as usize] {
-                    count(pair);
+                if let Some(counters) = &mut self.group.fast_counters.borrow_mut()[self.code as usize] {
+                    counters.count(self.code, &self.group.name, self.query_sql_type, failed);
                 }
-            } else if let Some(pair) = self.group.counters.borrow().get(&self.code) {
-                count(pair);
+            } else if let Some(counters) = self.group.counters.borrow_mut().get_mut(&self.code) {
+                counters.count(self.code, &self.group.name, self.query_sql_type, failed);
             }
         }
     }
@@ -261,7 +377,7 @@ mod tests {
             ddl.skip = true;
         }
         let fast = group.fast_counters.borrow();
-        let (ok, error) = fast[3].as_ref().unwrap();
+        let (ok, error) = &fast[3].as_ref().unwrap().total;
         assert_eq!(ok.get(), 1.0);
         assert_eq!(error.get(), 1.0);
         assert_eq!(
@@ -323,6 +439,6 @@ mod tests {
         }
         GROUPS.with(|groups| assert!(groups.borrow().len() <= 64));
         // Cache eviction must not remove registered collectors or invalidate handles.
-        assert_eq!(first.fast_counters.borrow()[23].as_ref().unwrap().0.get(), 2.0);
+        assert_eq!(first.fast_counters.borrow()[23].as_ref().unwrap().total.0.get(), 2.0);
     }
 }

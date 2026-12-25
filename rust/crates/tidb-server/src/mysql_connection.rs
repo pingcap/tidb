@@ -61,7 +61,7 @@ use crate::handshake::{
     CLIENT_SSL, CLIENT_TRANSACTIONS, CLIENT_ZSTD_COMPRESSION_ALGORITHM, DEFAULT_COLLATION_ID,
 };
 use crate::mysql_tls::{ClientStream, MysqlServerTls};
-use crate::native_password::generate_handshake_salt;
+use crate::native_password::new_auth_salt;
 use crate::resultset_writer::ResultSetSink;
 use crate::secure_transport::TransportKind;
 use tidb_ast::{DmlStmt, Stmt};
@@ -245,6 +245,19 @@ fn unknown_command_error(code: u8) -> SqlQueryError {
     SqlQueryError::unknown(format!("command {code} not supported now"))
 }
 
+/// The SQL type Go `handleQuery` counts its one statement under: EXECUTE
+/// counts as the statement it runs.
+fn query_sql_type<S: QuerySession>(engine: &S, stmt: &Stmt) -> crate::query_metrics::QuerySqlType {
+    let stmt = match stmt {
+        Stmt::Session(session) => match session.as_ref() {
+            tidb_ast::SessionStmt::Execute { name, .. } => engine.prepared_stmt_by_name(name),
+            _ => None,
+        },
+        _ => Some(stmt),
+    };
+    stmt.map_or(crate::query_metrics::QuerySqlType::Other, crate::query_metrics::QuerySqlType::of)
+}
+
 struct ConnectionPreparedStatement {
     database: String,
     /// The parsed statement is immutable after PREPARE.  Keep it behind an
@@ -253,6 +266,8 @@ struct ConnectionPreparedStatement {
     statement: Arc<PreparedGeneral>,
     parameter_types: Option<Vec<PreparedParameterType>>,
     metrics_label: &'static str,
+    /// Go `preparedQuerySQLType`, computed once at PREPARE.
+    query_sql_type: crate::query_metrics::QuerySqlType,
     /// An open read-only cursor: the materialized result a cursor-mode
     /// execute stored for later `COM_STMT_FETCH` commands, with the columns
     /// it advertises and the next unread row. Go holds the same thing on the
@@ -446,9 +461,11 @@ impl PreparedStatementRegistry {
             .ok_or("prepared statement ID space exhausted")?;
         self.next_id = statement_id.checked_add(1);
         // Compute once at PREPARE; EXECUTE uses this immutable label.
-        let metrics_label = match statement.prepared_ast() {
-            Some(prepared) => prepared.statement().label(),
-            None => tidb_parser::parse(statement.sql()).map_or("general", |stmt| stmt.label()),
+        let labels = |stmt: &Stmt| (stmt.label(), crate::query_metrics::QuerySqlType::of(stmt));
+        let (metrics_label, query_sql_type) = match statement.prepared_ast() {
+            Some(prepared) => labels(prepared.statement()),
+            None => tidb_parser::parse(statement.sql())
+                .map_or(("general", crate::query_metrics::QuerySqlType::Other), |stmt| labels(&stmt)),
         };
         self.statements.insert(
             statement_id,
@@ -461,6 +478,7 @@ impl PreparedStatementRegistry {
                 statement: Arc::new(statement),
                 parameter_types: None,
                 metrics_label,
+                query_sql_type,
                 cursor: None,
             },
         );
@@ -1486,7 +1504,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     } else {
         SERVER_CAPABILITIES
     };
-    let salt = generate_handshake_salt();
+    let salt = new_auth_salt();
     // Go `writeInitialHandshake`: the server advertises
     // `@@global.default_authentication_plugin` (`cc.authPlugin`).
     let server_plugin = users.default_authentication_plugin();
@@ -1667,9 +1685,10 @@ fn serve_connection_inner<F: QuerySessionFactory>(
             )
         })
         .collect();
-    if let Some(version) = tls_state.as_ref().map(|state| state.version) {
-        events.info.connection_info.connection_type = "SSL/TLS".into();
-        events.info.connection_info.ssl_version = match version {
+    let (conn_type, conn_tls_state) = conn_type_and_tls_state(&peer_addr, tls_state.as_ref());
+    events.info.connection_info.connection_type = conn_type.to_owned();
+    if let Some(state) = conn_tls_state {
+        events.info.connection_info.ssl_version = match state.version {
             0x0303 => "TLSv1.2".into(),
             0x0304 => "TLSv1.3".into(),
             v => format!("Unknown TLS version: {v}"),
@@ -1793,7 +1812,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         Ok(session) => {
             // Go `server.go:1329`-adjacent TLS accounting: every TLS
             // handshake counts its negotiated version and cipher.
-            if let Some((cipher, version)) = tls_state.map(|state| (state.cipher_suite, state.version)) {
+            if let Some((cipher, version)) = tls_state.as_ref().map(|state| (state.cipher_suite, state.version)) {
                 tidb_metrics::server::TLS_CIPHER
                     .with_label_values(&[&tidb_tls::cipher_suite_name(cipher)])
                     .inc();
@@ -1918,7 +1937,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         events.info = info;
     }
     events.emit(tidb_extension::ConnEventTp::HandshakeAccepted);
-    log_connection_event(&engine, connection_id, &peer_addr.remote_addr(), "login_success");
+    log_connection_event(&engine, connection_id, &peer_addr, tls_state.as_ref(), "login_success");
     // Go `SessionVars.User`: the user name the connection logged in with and
     // the account it runs as, which COM_CHANGE_USER replaces and a reset
     // matches again.
@@ -2134,6 +2153,8 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         change_user: &change_user,
         conn_info: ConnInfo {
             addr: peer_addr.remote_addr(),
+            peer: peer_addr,
+            tls_state,
             collation: handshake_collation,
             user: response_user.clone(),
             db: response_db_name.clone(),
@@ -2160,18 +2181,49 @@ impl Drop for ConnectionAliveGuard {
     }
 }
 
+/// Go `clientConn.connTypeAndTLSState`: the connection type, and the TLS
+/// state when the connection itself uses TLS. A gateway's TLS state forwarded
+/// over a Unix socket is not the connection's.
+fn conn_type_and_tls_state<'a>(
+    peer: &PeerAddress,
+    tls_state: Option<&'a tidb_variable::vars::TlsConnectionState>,
+) -> (&'static str, Option<&'a tidb_variable::vars::TlsConnectionState>) {
+    use tidb_variable::connection_info::{CONN_TYPE_SOCKET, CONN_TYPE_TLS, CONN_TYPE_UNIX_SOCKET};
+    match tls_state {
+        _ if peer.is_unix_socket() => (CONN_TYPE_UNIX_SOCKET, None),
+        Some(state) => (CONN_TYPE_TLS, Some(state)),
+        None => (CONN_TYPE_SOCKET, None),
+    }
+}
+
 /// Go `clientConn.logConnectionEvent`: the connection's login and logout,
 /// under `tidb_enable_connection_event_log`.
-fn log_connection_event<S: QuerySession>(engine: &S, connection_id: u64, remote_addr: &str, event: &str) {
+fn log_connection_event<S: QuerySession>(
+    engine: &S,
+    connection_id: u64,
+    peer: &PeerAddress,
+    tls_state: Option<&tidb_variable::vars::TlsConnectionState>,
+    event: &str,
+) {
     if !tidb_vardef::ENABLE_CONNECTION_EVENT_LOG.load(std::sync::atomic::Ordering::SeqCst) {
         return;
     }
+    let (conn_type, _) = conn_type_and_tls_state(peer, tls_state);
+    // Read the TLS state even for a Unix socket connection: in Starter mode
+    // the gateway forwards its TLS state over the socket, and Ssl_version and
+    // Ssl_cipher report it as well.
+    let (tls_version, cipher_suite) = tls_state.map_or_else(Default::default, |state| {
+        (tidb_tls::version_name(state.version), tidb_tls::cipher_suite_name(state.cipher_suite).to_owned())
+    });
     tidb_logutil::with_conn_id(&tidb_logutil::bg_logger(), connection_id).info(
         "connection event",
         &[
             tidb_log::Field::new("event", tidb_log::Value::Str(event.to_owned())),
             tidb_log::Field::new("user", tidb_log::Value::Str(engine.session_user_for_log())),
-            tidb_log::Field::new("remoteAddr", tidb_log::Value::Str(remote_addr.to_owned())),
+            tidb_log::Field::new("remoteAddr", tidb_log::Value::Str(peer.remote_addr())),
+            tidb_log::Field::new("connectionType", tidb_log::Value::Str(conn_type.to_owned())),
+            tidb_log::Field::new("tlsVersion", tidb_log::Value::Str(tls_version)),
+            tidb_log::Field::new("cipherSuite", tidb_log::Value::Str(cipher_suite)),
         ],
     );
 }
@@ -2238,6 +2290,10 @@ struct CommandContext<'a, S: QuerySession> {
 struct ConnInfo {
     /// `bufReadConn.RemoteAddr()`.
     addr: String,
+    /// The same address and `cc.isUnixSocket`.
+    peer: PeerAddress,
+    /// `cc.getTLSState()`.
+    tls_state: Option<tidb_variable::vars::TlsConnectionState>,
     /// The handshake's collation id (`cc.collation`).
     collation: u8,
     /// The handshake's user (`cc.user`).
@@ -3114,6 +3170,9 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                 break;
                             }
                         };
+                        if statements.len() == 1 {
+                            command_metrics.query_sql_type = query_sql_type(engine, &stmt);
+                        }
                         if events.extensions.has_stmt_event_listeners() {
                             *pending_extension = Some((sql.to_owned(), Some(stmt.clone()), None));
                         }
@@ -3409,6 +3468,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                     // `Arc` keeps the registry borrow short without cloning the
                     // parser-owned AST on every execute.
                     command_metrics.sql_type = statement.metrics_label;
+                    command_metrics.query_sql_type = statement.query_sql_type;
                     let _statement_label = statement.metrics_label;
                     let prepared_statement = Arc::clone(&statement.statement);
                     // The marker count is per statement: a point read owns one, a
@@ -3814,7 +3874,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
         let pending_extension = &mut *self.pending_extension;
         match command {
                 Command::Quit => {
-                    log_connection_event(&*engine, connection_id, &conn_info.addr, "logout");
+                    log_connection_event(&*engine, connection_id, &conn_info.peer, conn_info.tls_state.as_ref(), "logout");
                     return Ok(Some(ConnectionReport {
                         connection_id,
                         queries: *queries,
@@ -4497,10 +4557,58 @@ mod dispatch_failure_log_tests {
     fn conn_info() -> ConnInfo {
         ConnInfo {
             addr: "127.0.0.1:50000".to_owned(),
+            peer: PeerAddress::Tcp("127.0.0.1:50000".parse().unwrap()),
+            tls_state: None,
             collation: 45,
             user: "root".to_owned(),
             db: String::new(),
         }
+    }
+
+    /// Go `TestConnectionEventLogFields`.
+    #[test]
+    fn test_connection_event_log_fields() {
+        let sink = Arc::new(tidb_log::MemorySink::default());
+        let config = tidb_log::Config {
+            level: "info".into(),
+            disable_timestamp: true,
+            ..tidb_log::Config::default()
+        };
+        let (logger, _) = tidb_log::init_test_logger(sink.clone(), &config).unwrap();
+        let restore = tidb_log::replace_globals(logger);
+        let previous = tidb_vardef::ENABLE_CONNECTION_EVENT_LOG.swap(true, std::sync::atomic::Ordering::SeqCst);
+        let tcp = PeerAddress::Tcp("127.0.0.1:50000".parse().unwrap());
+        let tls = |version, cipher_suite| {
+            Some(tidb_variable::vars::TlsConnectionState { version, cipher_suite, ..Default::default() })
+        };
+        for (name, peer, tls_state, conn_type, tls_version, cipher_suite) in [
+            ("tcp", tcp, None, "TCP", "", ""),
+            ("unix socket", PeerAddress::Unix, None, "UnixSocket", "", ""),
+            // In Starter mode the gateway forwards its TLS state over a Unix socket.
+            (
+                "unix socket with forwarded tls",
+                PeerAddress::Unix,
+                tls(0x0304, 0x1302),
+                "UnixSocket",
+                "TLSv1.3",
+                "TLS_AES_256_GCM_SHA384",
+            ),
+            ("tls 1.3", tcp, tls(0x0304, 0x1301), "SSL/TLS", "TLSv1.3", "TLS_AES_128_GCM_SHA256"),
+            ("tls 1.2", tcp, tls(0x0303, 0xc030), "SSL/TLS", "TLSv1.2", "ECDHE-RSA-AES256-GCM-SHA384"),
+        ] {
+            log_connection_event(&NoSession, 1, &peer, tls_state.as_ref(), "login_success");
+            let line = sink.last_line().expect("one event");
+            for (field, value) in [
+                ("event", "login_success"),
+                ("connectionType", conn_type),
+                ("tlsVersion", tls_version),
+                ("cipherSuite", cipher_suite),
+            ] {
+                assert!(line.contains(&format!("[{field}={value}]")), "{name}: {field}: {line}");
+            }
+        }
+        tidb_vardef::ENABLE_CONNECTION_EVENT_LOG.store(previous, std::sync::atomic::Ordering::SeqCst);
+        drop(restore);
     }
 
     /// Go `clientConn.Run` (`pkg/server/conn.go:1327`) warns `command

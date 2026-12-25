@@ -71,6 +71,20 @@ go_answers! { "plan_answers_go.txt":
     semi_join_rewrite_keeps_outer_rows,
     like_fallback_search_strings,
     union_merge_row_counts,
+    /// Go `TestCorrelateNotIn`.
+    correlate_not_in,
+    /// Go `TestCorrelateNotInOuterAggregation`.
+    correlate_not_in_outer_aggregation,
+    /// Go `TestCorrelateInVolatileSubquery`.
+    correlate_in_volatile_subquery,
+    /// Go `TestCorrelateNotInEligibility`.
+    correlate_not_in_eligibility,
+    /// Go `TestCorrelateInOuterAggregation`.
+    correlate_in_outer_aggregation,
+    /// Go `TestCorrelateInOrIn`.
+    correlate_in_or_in,
+    /// Go `r/planner/funcdep/only_full_group_by.result`, issue 74836.
+    parenthesised_group_by,
 }
 
 /// Go `GetStatsTable` counts each table a statement plans from without

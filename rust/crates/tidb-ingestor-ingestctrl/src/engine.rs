@@ -389,10 +389,13 @@ impl Engine {
     }
     /// Go `EngineFileSize`.
     pub fn file_size(&self, uuid: [u8; 16]) -> crate::disk_quota::EngineFileSize {
+        // Sample in transfer order: a concurrent flush can be counted twice
+        // but cannot be missed.
+        let mem_size = self.total_memory_size() as i64;
         crate::disk_quota::EngineFileSize {
             uuid,
             disk_size: directory_size(&self.path) as i64,
-            mem_size: self.total_memory_size() as i64,
+            mem_size,
             is_importing: self.importing.load(Ordering::SeqCst),
         }
     }

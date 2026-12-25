@@ -77,7 +77,7 @@ fn history_job(tk: &mut crate::testkit::TestKit, job_id: i64) -> Job {
 
 /// Go `meta.NewMutator(txn).GetTable`: the durable table, non-public
 /// columns and indexes included.
-fn durable_table(stack: &UnistoreClusterStack, tk: &mut crate::testkit::TestKit, name: &str) -> TableInfo {
+pub(super) fn durable_table(stack: &UnistoreClusterStack, tk: &mut crate::testkit::TestKit, name: &str) -> TableInfo {
     let catalog = stack.factory.catalog.get_latest();
     let schema_id = catalog.schema_by_name("test").unwrap().read().id;
     let table_id = catalog.table_info_by_name("test", name).expect(name).1.read().id;

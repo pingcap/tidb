@@ -132,6 +132,14 @@ pub static ENABLE_WORKLOAD_BASED_LEARNING: std::sync::atomic::AtomicBool =
 pub static WORKLOAD_BASED_LEARNING_INTERVAL: AtomicI64 =
     AtomicI64::new(defaults::DEF_TIDB_WORKLOAD_BASED_LEARNING_INTERVAL);
 
+/// Go `vardef.DDLReorgTaskConcurrencyLimit`.
+pub static DDL_REORG_TASK_CONCURRENCY_LIMIT: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(0);
+
+/// Go `vardef.DXFTaskConcurrencyLimit`.
+pub static DXF_TASK_CONCURRENCY_LIMIT: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(0);
+
 /// Go `vardef.EnableFastCreateTable`: the DDL submitter merges CREATE TABLE
 /// jobs.
 pub static ENABLE_FAST_CREATE_TABLE: std::sync::atomic::AtomicBool =

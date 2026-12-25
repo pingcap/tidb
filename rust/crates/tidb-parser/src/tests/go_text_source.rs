@@ -85,6 +85,33 @@ fn function_names_compare_without_case() {
     assert!(tidb_ast::expression_deep_equal(&upper, &lower));
 }
 
+/// Go `TestExpressionDeepEqualIgnoresSourceText`: how an expression is
+/// written does not matter, only what it is.
+#[test]
+fn test_expression_deep_equal_ignores_source_text() {
+    let Stmt::Query(query) =
+        parse("select a+1, a + 1, Abs(a), a+2 from t group by (a+1), (abs(a))").unwrap()
+    else {
+        panic!()
+    };
+    let tidb_ast::QueryStmt::Select(select) = &*query else {
+        panic!()
+    };
+    let field = |i: usize| match &select.fields[i] {
+        SelectField::Expr { expr, .. } => expr,
+        _ => panic!("field {i}"),
+    };
+    let group_by = |i: usize| match &select.group_by[i].expr {
+        tidb_ast::Expr::Paren(inner) => &**inner,
+        other => panic!("{other:?}"),
+    };
+    let equal = tidb_ast::expression_deep_equal;
+    assert!(equal(field(0), group_by(0)));
+    assert!(equal(field(1), group_by(0)));
+    assert!(equal(field(2), group_by(1)));
+    assert!(!equal(field(3), group_by(0)));
+}
+
 /// Go's scanner stays before a byte that starts no token (`Scanner.scan`), and
 /// `startWithXx` returns `invalid` for a quoted text that is not all hex
 /// digits, so `ParseHexStr` never sees it.

@@ -283,7 +283,7 @@ pub fn run_mview_complete_delta_apply(
     for offsets in [&diff.current_row_offsets, &diff.recomputed_row_offsets] {
         for (index, &offset) in offsets.iter().enumerate() {
             let input = &source_types[offset];
-            if !target_types[index].equal(input) {
+            if !tidb_executor_mviewdeltamergeagg::matches_output_type(&target_types[index], input) {
                 return Err(plain(format!(
                     "MViewCompleteDeltaApply writable input col id {offset} type mismatch, target col expects {} but input is {}",
                     target_types[index], input

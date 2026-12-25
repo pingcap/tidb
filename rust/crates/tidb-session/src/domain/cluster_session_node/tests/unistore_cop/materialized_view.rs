@@ -6087,3 +6087,38 @@ fn test_create_materialized_view_retry_uses_build_result() {
         );
     }
 }
+
+/// Go `TestMaterializedViewRefreshFastMinMax/text`: CREATE MATERIALIZED VIEW
+/// stores MIN/MAX of a multibyte TEXT column as MEDIUMTEXT, and both refresh
+/// modes write it.
+#[test]
+fn a_refresh_writes_the_min_max_of_a_text_column() {
+    for mode in ["fast", "complete delta apply"] {
+        let (_stack, _users, mut tk) = go_master_mview_stack();
+        for sql in [
+            "use test",
+            "set tidb_mview_enable = ON",
+            "create table t_text (k int not null, v text, index(k)) charset=utf8mb4 collate=utf8mb4_bin",
+            "create materialized view log on t_text (k, v)",
+            "create materialized view mv_text (k, lo, hi, cnt) as select k, min(v), max(v), count(1) from t_text group by k",
+            "create materialized view log on mv_text (k, lo, hi, cnt)",
+            "insert into t_text values (1, 'a'), (1, 'b'), (1, '\u{96ea}'), (2, null)",
+        ] {
+            rows(&mut tk, sql);
+        }
+        rows(&mut tk, &format!("refresh materialized view mv_text {mode}"));
+        assert_eq!(
+            displayed(rows(&mut tk, "select * from mv_text order by k")),
+            [["1", "a", "\u{96ea}", "3"], ["2", "NULL", "NULL", "1"]],
+            "{mode}"
+        );
+        assert_eq!(displayed(rows(&mut tk, "select lo, hi from `$mlog$mv_text` where k = 1")), [["a", "\u{96ea}"]], "{mode}");
+        rows(&mut tk, "delete from t_text where v in ('a', '\u{96ea}')");
+        rows(&mut tk, &format!("refresh materialized view mv_text {mode}"));
+        assert_eq!(
+            displayed(rows(&mut tk, "select * from mv_text order by k")),
+            [["1", "b", "b", "1"], ["2", "NULL", "NULL", "1"]],
+            "{mode}"
+        );
+    }
+}

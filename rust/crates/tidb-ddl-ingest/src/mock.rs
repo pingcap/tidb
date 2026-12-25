@@ -133,8 +133,8 @@ impl<S: StoreClient> BackendCtx for MockBackendCtx<S> {
     ) -> Result<()> {
         Ok(())
     }
-    fn get_disk_usage(&self) -> u64 {
-        0
+    fn get_disk_usage(&self) -> (u64, u64) {
+        (0, 0)
     }
     fn close(&self) {
         if let Some(cp) = &self.checkpoint {

@@ -62,7 +62,6 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 
 - 8288e4cd50 remainder (the model half -- `actionTraits`, `MayNeedReorg` / `IsRollbackable` over it with nil-safe multi-schema info, `ActionType.IsActive` and both completeness tests -- is ported in `tidb-model` `action_trait.rs`): `pkg/ddl/action_spec.go`'s `actionSpecs` registry (per action `runStep`, `cancelStep`, `needGC`) replacing `runOneJobStep`'s dispatch switch, `convertJob2RollbackJob`'s switch and `JobNeedGC`'s switch, with its completeness guard against `IsActive`. Rust's worker dispatch (`cluster_ddl`) keeps its switches; the behavior is unchanged by the Go refactor.
 - f1303ccc41 (`tidb_enable_on_duplicate_expression_reuse`, OFF by default): the variable is ported. The sharing it switches on is not: it changes only how much planning an INSERT with many ON DUPLICATE KEY UPDATE functions does, not its answers, and Rust's expressions are owned trees.
-- ab790f6bd3 (the random auto-analyze scheduler is removed): `tidb_enable_auto_analyze_priority_queue` still keeps a stored value, where Go master's setter only warns.
 - 8024cc8885b (ANALYZE no longer builds the CM sketch): `tidb-stats-handle-globalstats` still loads, merges and saves it.
 - e6234880eb (`br/pkg/restore`: invalidate the region cache after a restore's split): unported; it only saves retries.
 - 852e1f1029 (Starter metrics carry a `keyspace_id` label): unported.

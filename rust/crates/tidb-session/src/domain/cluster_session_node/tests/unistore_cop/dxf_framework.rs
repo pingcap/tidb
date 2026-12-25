@@ -582,6 +582,12 @@ fn test_get_top_unfinished_tasks() {
     );
     restore_max_concurrent_task();
 
+    let limit = &tidb_vardef::DXF_TASK_CONCURRENCY_LIMIT;
+    let previous = limit.swap(64, std::sync::atomic::Ordering::SeqCst);
+    let tasks = gm.get_top_unfinished_tasks(&tidb_gocontext::Context::background()).unwrap();
+    limit.store(previous, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(tasks.len(), 11);
+
     let restore_max_concurrent_task = set_max_concurrent_task_for_test(3);
     let tasks = gm.get_top_no_need_resource_tasks(&tidb_gocontext::Context::background()).unwrap();
     assert_eq!(get_task_keys(&tasks), ["key/5", "key/3", "key/4", "key/12"]);

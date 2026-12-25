@@ -31,7 +31,7 @@ pub use util::{
 
 mod storage;
 
-pub use storage::{get_storage_size, same_disk, StorageSize};
+pub use storage::{get_storage_size, min_free_disk_bytes, same_disk, StorageSize, DISK_CAPACITY_THRESHOLD};
 
 mod retry;
 pub use retry::{is_retryable_error, WriteTooSlow};

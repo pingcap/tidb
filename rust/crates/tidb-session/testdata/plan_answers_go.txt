@@ -1375,3 +1375,392 @@ insert into merge_handle_est with recursive c as (select 1 i union all select i+
 ANALYZE TABLE merge_handle_est ALL COLUMNS
 EXPLAIN SELECT /*+ USE_INDEX_MERGE(merge_handle_est,ia,ib) */ id FROM merge_handle_est USE INDEX(ia,ib) WHERE (a=5 AND id IN (15,25)) OR (b=6 AND id IN (16,26))
 => ROWS Projection_4|3.96|root||test.merge_handle_est.id;└─IndexMerge_9|2.83|root||type: union;  ├─IndexRangeScan_6(Build)|1.41|cop[tikv]|table:merge_handle_est, index:ia(a)|range:[5 15,5 15], [5 25,5 25], keep order:false;  ├─IndexRangeScan_7(Build)|1.41|cop[tikv]|table:merge_handle_est, index:ib(b)|range:[6 16,6 16], [6 26,6 26], keep order:false;  └─TableRowIDScan_8(Probe)|2.83|cop[tikv]|table:merge_handle_est|keep order:false
+## correlate_not_in
+create table files (id int primary key, state int not null, key(state))
+create table batches (id int primary key, file_id int not null, key(file_id))
+create table entries (batch_id int not null, txn_type int not null, key(batch_id, txn_type))
+insert into files values (1,1),(2,1),(3,1),(4,2)
+insert into batches values (10,1),(20,2),(40,4)
+insert into entries values (10,1),(10,1),(20,2),(40,1)
+set tidb_opt_enable_alternative_logical_plans = OFF
+explain format='brief' select f.id from files f where f.state = 1 and f.id not in (select f2.id from files f2 join batches b on b.file_id = f2.id join entries e on e.batch_id = b.id where e.txn_type = 1) limit 1000
+=> RS       └─TableRangeScan|12.50|cop[tikv]|table:f2|range: decided by [test.batches.file_id], keep order:false, stats:pseudo;    │   └─TableRangeScan|10.00|cop[tikv]|table:b|range: decided by [test.entries.batch_id], keep order:false, stats:pseudo;    │ │   └─IndexFullScan|10000.00|cop[tikv]|table:e, index:batch_id(batch_id, txn_type)|keep order:false, stats:pseudo;    │ │ └─Selection|10.00|cop[tikv]||eq(test.entries.txn_type, 1);    │ └─TableReader(Probe)|10.00|root||data:TableRangeScan;    │ ├─IndexReader(Build)|10.00|root||index:Selection;    └─TableReader(Probe)|12.50|root||data:TableRangeScan;    ├─IndexJoin(Build)|12.50|root||inner join, inner:TableReader, outer key:test.entries.batch_id, inner key:test.batches.id, equal cond:eq(test.entries.batch_id, test.batches.id);  │ └─IndexRangeScan|10.00|cop[tikv]|table:f, index:state(state)|range:[1,1], keep order:false, stats:pseudo;  └─IndexJoin(Probe)|15.62|root||inner join, inner:TableReader, outer key:test.batches.file_id, inner key:test.files.id, equal cond:eq(test.batches.file_id, test.files.id);  ├─IndexReader(Build)|10.00|root||index:IndexRangeScan;Limit|8.00|root||offset:0, count:1000;└─HashJoin|8.00|root||anti semi join, left side:IndexReader, equal:[eq(test.files.id, test.files.id)]
+select f.id from files f where f.state = 1 and f.id not in (select f2.id from files f2 join batches b on b.file_id = f2.id join entries e on e.batch_id = b.id where e.txn_type = 1) limit 1000
+=> RS 2;3
+set tidb_opt_enable_alternative_logical_plans = ON
+explain format='brief' select f.id from files f where f.state = 1 and f.id not in (select f2.id from files f2 join batches b on b.file_id = f2.id join entries e on e.batch_id = b.id where e.txn_type = 1) limit 1000
+=> RS           └─TableRangeScan|8.00|cop[tikv]|table:f2|range: decided by [test.batches.file_id], keep order:false, stats:pseudo;        └─Selection|0.01|cop[tikv]||eq(test.files.id, test.files.id);      │   └─IndexRangeScan|8.00|cop[tikv]|table:e, index:batch_id(batch_id, txn_type)|range: decided by [eq(test.entries.batch_id, test.batches.id) eq(test.entries.txn_type, 1)], keep order:false, stats:pseudo;      │ │ └─IndexRangeScan|6.40|cop[tikv]|table:b, index:file_id(file_id)|range: decided by [eq(test.batches.file_id, test.files.id)], keep order:false, stats:pseudo;      │ └─IndexReader(Probe)|8.00|root||index:IndexRangeScan;      │ ├─IndexReader(Build)|6.40|root||index:IndexRangeScan;      └─TableReader(Probe)|0.01|root||data:Selection;      ├─IndexHashJoin(Build)|8.00|root||inner join, inner:IndexReader, outer key:test.batches.id, inner key:test.entries.batch_id, equal cond:eq(test.batches.id, test.entries.batch_id);    └─IndexJoin|10.00|root||inner join, inner:TableReader, outer key:test.batches.file_id, inner key:test.files.id, equal cond:eq(test.batches.file_id, test.files.id);  │ └─IndexRangeScan|10.00|cop[tikv]|table:f, index:state(state)|range:[1,1], keep order:false, stats:pseudo;  └─Limit(Probe)|10.00|root||offset:0, count:1;  ├─IndexReader(Build)|10.00|root||index:IndexRangeScan;Limit|8.00|root||offset:0, count:1000;└─Apply|8.00|root||CARTESIAN anti semi join, left side:IndexReader
+select f.id from files f where f.state = 1 and f.id not in (select f2.id from files f2 join batches b on b.file_id = f2.id join entries e on e.batch_id = b.id where e.txn_type = 1) limit 1000
+=> RS 2;3
+delete from entries
+select f.id from files f where f.state = 1 and f.id not in (select f2.id from files f2 join batches b on b.file_id = f2.id join entries e on e.batch_id = b.id where e.txn_type = 1) limit 1000
+=> RS 1;2;3
+## correlate_not_in_outer_aggregation
+create table u (a bigint(21) not null, key(a))
+insert into u values (0)
+set tidb_enable_parallel_apply = off
+create table v (k bigint(21) primary key)
+set tidb_opt_enable_alternative_logical_plans = off
+explain format='brief' select c from (select count(*) as c from u where a = 42) d where c not in (select a from u)
+=> RS   └─IndexRangeScan|1.25|cop[tikv]|table:u, index:a(a)|range: decided by [eq(test.u.a, Column#4)], keep order:false, stats:pseudo;IndexHashJoin|0.80|root||anti semi join, inner:IndexReader, left side:StreamAgg, outer key:Column#4, inner key:test.u.a, equal cond:eq(Column#4, test.u.a);│     └─IndexRangeScan|10.00|cop[tikv]|table:u, index:a(a)|range:[42,42], keep order:false, stats:pseudo;│   └─StreamAgg|1.00|cop[tikv]||funcs:count(1)->Column#9;│ └─IndexReader|1.00|root||index:StreamAgg;└─IndexReader(Probe)|1.25|root||index:IndexRangeScan;├─StreamAgg(Build)|1.00|root||funcs:count(Column#9)->Column#4
+select c from (select count(*) as c from u where a = 42) d where c not in (select a from u)
+=> RS 
+explain format='brief' select c from (select count(*) as c from u where a = 42) d left join v on d.c = v.k where c not in (select a from u)
+=> RS   └─IndexRangeScan|1.56|cop[tikv]|table:u, index:a(a)|range: decided by [eq(test.u.a, Column#4)], keep order:false, stats:pseudo;IndexHashJoin|1.00|root||anti semi join, inner:IndexReader, left side:IndexJoin, outer key:Column#4, inner key:test.u.a, equal cond:eq(Column#4, test.u.a);│   └─TableRangeScan|1.00|cop[tikv]|table:v|range: decided by [Column#4], keep order:false, stats:pseudo;│ │     └─IndexRangeScan|10.00|cop[tikv]|table:u, index:a(a)|range:[42,42], keep order:false, stats:pseudo;│ │   └─StreamAgg|1.00|cop[tikv]||funcs:count(1)->Column#11;│ │ └─IndexReader|1.00|root||index:StreamAgg;│ └─TableReader(Probe)|1.00|root||data:TableRangeScan;│ ├─StreamAgg(Build)|1.00|root||funcs:count(Column#11)->Column#4;└─IndexReader(Probe)|1.56|root||index:IndexRangeScan;├─IndexJoin(Build)|1.25|root||left outer join, inner:TableReader, left side:StreamAgg, outer key:Column#4, inner key:test.v.k, equal cond:eq(Column#4, test.v.k)
+select c from (select count(*) as c from u where a = 42) d left join v on d.c = v.k where c not in (select a from u)
+=> RS 
+explain format='brief' select c from (select count(*) as c from u where a = 42) d where c not in (select a from u where a > 0)
+=> RS     └─IndexRangeScan|3.75|cop[tikv]|table:u, index:a(a)|range: decided by [eq(test.u.a, Column#4)], keep order:false, stats:pseudo;  └─Selection|1.25|cop[tikv]||gt(test.u.a, 0);IndexHashJoin|0.80|root||anti semi join, inner:IndexReader, left side:StreamAgg, outer key:Column#4, inner key:test.u.a, equal cond:eq(Column#4, test.u.a);│     └─IndexRangeScan|10.00|cop[tikv]|table:u, index:a(a)|range:[42,42], keep order:false, stats:pseudo;│   └─StreamAgg|1.00|cop[tikv]||funcs:count(1)->Column#9;│ └─IndexReader|1.00|root||index:StreamAgg;└─IndexReader(Probe)|1.25|root||index:Selection;├─StreamAgg(Build)|1.00|root||funcs:count(Column#9)->Column#4
+select c from (select count(*) as c from u where a = 42) d where c not in (select a from u where a > 0)
+=> RS 0
+explain format='brief' select c from (select count(*) as c from u) d where c not in (select a from u)
+=> RS   └─IndexRangeScan|1.25|cop[tikv]|table:u, index:a(a)|range: decided by [eq(test.u.a, Column#4)], keep order:false, stats:pseudo;IndexHashJoin|0.80|root||anti semi join, inner:IndexReader, left side:HashAgg, outer key:Column#4, inner key:test.u.a, equal cond:eq(Column#4, test.u.a);│     └─IndexFullScan|10000.00|cop[tikv]|table:u, index:a(a)|keep order:false, stats:pseudo;│   └─HashAgg|1.00|cop[tikv]||funcs:count(1)->Column#9;│ └─IndexReader|1.00|root||index:HashAgg;└─IndexReader(Probe)|1.25|root||index:IndexRangeScan;├─HashAgg(Build)|1.00|root||funcs:count(Column#9)->Column#4
+select c from (select count(*) as c from u) d where c not in (select a from u)
+=> RS 1
+explain format='brief' select c from (select count(*) as c from u group by a) d where c not in (select a from u)
+=> RS   └─IndexFullScan|10000.00|cop[tikv]|table:u, index:a(a)|keep order:false, stats:pseudo;HashJoin|6400.00|root||anti semi join, left side:StreamAgg, equal:[eq(Column#4, test.u.a)];│     └─IndexFullScan|10000.00|cop[tikv]|table:u, index:a(a)|keep order:true, stats:pseudo;│   └─StreamAgg|8000.00|cop[tikv]||group by:test.u.a, funcs:count(1)->Column#9;│ └─IndexReader|8000.00|root||index:StreamAgg;└─IndexReader(Probe)|10000.00|root||index:IndexFullScan;├─StreamAgg(Build)|8000.00|root||group by:test.u.a, funcs:count(Column#9)->Column#4
+select c from (select count(*) as c from u group by a) d where c not in (select a from u)
+=> RS 1
+set tidb_opt_enable_alternative_logical_plans = on
+explain format='brief' select c from (select count(*) as c from u where a = 42) d where c not in (select a from u)
+=> RS   └─IndexRangeScan|1.25|cop[tikv]|table:u, index:a(a)|range: decided by [eq(test.u.a, Column#4)], keep order:false, stats:pseudo;IndexHashJoin|0.80|root||anti semi join, inner:IndexReader, left side:StreamAgg, outer key:Column#4, inner key:test.u.a, equal cond:eq(Column#4, test.u.a);│     └─IndexRangeScan|10.00|cop[tikv]|table:u, index:a(a)|range:[42,42], keep order:false, stats:pseudo;│   └─StreamAgg|1.00|cop[tikv]||funcs:count(1)->Column#9;│ └─IndexReader|1.00|root||index:StreamAgg;└─IndexReader(Probe)|1.25|root||index:IndexRangeScan;├─StreamAgg(Build)|1.00|root||funcs:count(Column#9)->Column#4
+select c from (select count(*) as c from u where a = 42) d where c not in (select a from u)
+=> RS 
+explain format='brief' select c from (select count(*) as c from u where a = 42) d left join v on d.c = v.k where c not in (select a from u)
+=> RS   └─IndexRangeScan|1.56|cop[tikv]|table:u, index:a(a)|range: decided by [eq(test.u.a, Column#4)], keep order:false, stats:pseudo;IndexHashJoin|1.00|root||anti semi join, inner:IndexReader, left side:IndexJoin, outer key:Column#4, inner key:test.u.a, equal cond:eq(Column#4, test.u.a);│   └─TableRangeScan|1.00|cop[tikv]|table:v|range: decided by [Column#4], keep order:false, stats:pseudo;│ │     └─IndexRangeScan|10.00|cop[tikv]|table:u, index:a(a)|range:[42,42], keep order:false, stats:pseudo;│ │   └─StreamAgg|1.00|cop[tikv]||funcs:count(1)->Column#11;│ │ └─IndexReader|1.00|root||index:StreamAgg;│ └─TableReader(Probe)|1.00|root||data:TableRangeScan;│ ├─StreamAgg(Build)|1.00|root||funcs:count(Column#11)->Column#4;└─IndexReader(Probe)|1.56|root||index:IndexRangeScan;├─IndexJoin(Build)|1.25|root||left outer join, inner:TableReader, left side:StreamAgg, outer key:Column#4, inner key:test.v.k, equal cond:eq(Column#4, test.v.k)
+select c from (select count(*) as c from u where a = 42) d left join v on d.c = v.k where c not in (select a from u)
+=> RS 
+explain format='brief' select c from (select count(*) as c from u where a = 42) d where c not in (select a from u where a > 0)
+=> RS     └─IndexRangeScan|3.75|cop[tikv]|table:u, index:a(a)|range: decided by [eq(test.u.a, Column#4)], keep order:false, stats:pseudo;  └─Selection|1.25|cop[tikv]||gt(test.u.a, 0);IndexHashJoin|0.80|root||anti semi join, inner:IndexReader, left side:StreamAgg, outer key:Column#4, inner key:test.u.a, equal cond:eq(Column#4, test.u.a);│     └─IndexRangeScan|10.00|cop[tikv]|table:u, index:a(a)|range:[42,42], keep order:false, stats:pseudo;│   └─StreamAgg|1.00|cop[tikv]||funcs:count(1)->Column#9;│ └─IndexReader|1.00|root||index:StreamAgg;└─IndexReader(Probe)|1.25|root||index:Selection;├─StreamAgg(Build)|1.00|root||funcs:count(Column#9)->Column#4
+select c from (select count(*) as c from u where a = 42) d where c not in (select a from u where a > 0)
+=> RS 0
+explain format='brief' select c from (select count(*) as c from u) d where c not in (select a from u)
+=> RS   └─IndexRangeScan|1.25|cop[tikv]|table:u, index:a(a)|range: decided by [eq(test.u.a, Column#4)], keep order:false, stats:pseudo;IndexHashJoin|0.80|root||anti semi join, inner:IndexReader, left side:HashAgg, outer key:Column#4, inner key:test.u.a, equal cond:eq(Column#4, test.u.a);│     └─IndexFullScan|10000.00|cop[tikv]|table:u, index:a(a)|keep order:false, stats:pseudo;│   └─HashAgg|1.00|cop[tikv]||funcs:count(1)->Column#9;│ └─IndexReader|1.00|root||index:HashAgg;└─IndexReader(Probe)|1.25|root||index:IndexRangeScan;├─HashAgg(Build)|1.00|root||funcs:count(Column#9)->Column#4
+select c from (select count(*) as c from u) d where c not in (select a from u)
+=> RS 1
+explain format='brief' select c from (select count(*) as c from u group by a) d where c not in (select a from u)
+=> RS       └─IndexRangeScan|8000.00|cop[tikv]|table:u, index:a(a)|range: decided by [eq(test.u.a, Column#4)], keep order:false, stats:pseudo;    └─Limit|8000.00|cop[tikv]||offset:0, count:1;  └─IndexReader|8000.00|root||index:Limit;Apply|6400.00|root||CARTESIAN anti semi join, left side:StreamAgg;│   └─IndexFullScan|10000.00|cop[tikv]|table:u, index:a(a)|keep order:true, stats:pseudo;│ └─IndexReader|10000.00|root||index:IndexFullScan;└─Limit(Probe)|8000.00|root||offset:0, count:1;├─StreamAgg(Build)|8000.00|root||group by:test.u.a, funcs:count(1)->Column#4
+select c from (select count(*) as c from u group by a) d where c not in (select a from u)
+=> RS 1
+## correlate_in_volatile_subquery
+create table t (a int primary key)
+create table s (a int primary key)
+insert into t values (1),(2),(3)
+insert into s values (2)
+analyze table t, s
+set tidb_opt_insubq_to_join_and_agg = off
+set tidb_enable_parallel_apply = off
+set tidb_opt_enable_alternative_logical_plans = off
+create sequence seq start with 1
+select a from t where a in (select ifnull(nextval(seq), 0) from s limit 1) and a not in (select a from t where a > 2) and a <= 3
+=> RS 1
+select lastval(seq)
+=> RS 1
+drop sequence seq
+set tidb_opt_enable_alternative_logical_plans = on
+create sequence seq start with 1
+select a from t where a in (select ifnull(nextval(seq), 0) from s limit 1) and a not in (select a from t where a > 2) and a <= 3
+=> RS 1
+select lastval(seq)
+=> RS 1
+drop sequence seq
+set tidb_opt_enable_alternative_logical_plans = off
+create sequence seq start with 1
+select a from t where a in (select x from (select ifnull(nextval(seq), 0) as x from s limit 1) d) and a not in (select a from t where a > 2) and a <= 3
+=> RS 1
+select lastval(seq)
+=> RS 1
+drop sequence seq
+set tidb_opt_enable_alternative_logical_plans = on
+create sequence seq start with 1
+select a from t where a in (select x from (select ifnull(nextval(seq), 0) as x from s limit 1) d) and a not in (select a from t where a > 2) and a <= 3
+=> RS 1
+select lastval(seq)
+=> RS 1
+drop sequence seq
+set tidb_opt_enable_alternative_logical_plans = off
+create sequence seq start with 1
+select a from t where a in (select a from s where nextval(seq) > 0 limit 1) and a not in (select a from t where a > 2) and a <= 3
+=> RS 2
+select lastval(seq)
+=> RS 1
+drop sequence seq
+set tidb_opt_enable_alternative_logical_plans = on
+create sequence seq start with 1
+select a from t where a in (select a from s where nextval(seq) > 0 limit 1) and a not in (select a from t where a > 2) and a <= 3
+=> RS 2
+select lastval(seq)
+=> RS 1
+drop sequence seq
+## correlate_not_in_eligibility
+set tidb_opt_enable_alternative_logical_plans = ON
+create table t (a int primary key, b int)
+create table s (a int primary key, b int)
+insert into t values (1,1), (2,null), (3,3)
+insert into s values (1,1), (2,null)
+set tidb_opt_hash_join_cost_factor = 1
+set tidb_opt_merge_join_cost_factor = 1
+set tidb_opt_index_join_cost_factor = 1
+explain format='brief' select a from t where a not in (select b from s)
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;HashJoin|8000.00|root||Null-aware anti semi join, left side:TableReader, equal:[eq(test.t.a, test.s.b)];│ └─TableFullScan|10000.00|cop[tikv]|table:s|keep order:false, stats:pseudo;└─TableReader(Probe)|10000.00|root||data:TableFullScan;├─TableReader(Build)|10000.00|root||data:TableFullScan
+select a from t where a not in (select b from s)
+=> RS 
+explain format='brief' select a from t where b not in (select a from s)
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;HashJoin|8000.00|root||Null-aware anti semi join, left side:TableReader, equal:[eq(test.t.b, test.s.a)];│ └─TableFullScan|10000.00|cop[tikv]|table:s|keep order:false, stats:pseudo;└─TableReader(Probe)|10000.00|root||data:TableFullScan;├─TableReader(Build)|10000.00|root||data:TableFullScan
+select a from t where b not in (select a from s)
+=> RS 3
+explain format='brief' select a from t where a not in (select s.a from t left join s on t.a=s.a)
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;HashJoin|8000.00|root||Null-aware anti semi join, left side:TableReader, equal:[eq(test.t.a, test.s.a)];│   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:true, stats:pseudo;│ │ └─TableFullScan|10000.00|cop[tikv]|table:s|keep order:true, stats:pseudo;│ └─TableReader(Probe)|10000.00|root||data:TableFullScan;│ ├─TableReader(Build)|10000.00|root||data:TableFullScan;└─TableReader(Probe)|10000.00|root||data:TableFullScan;├─MergeJoin(Build)|12500.00|root||left outer join, left side:TableReader, left key:test.t.a, right key:test.s.a
+select a from t where a not in (select s.a from t left join s on t.a=s.a)
+=> RS 
+explain format='brief' select t.a from t left join s on t.a=s.a where s.a not in (select a from s)
+=> RS     └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:true, stats:pseudo;  │ └─TableFullScan|10000.00|cop[tikv]|table:s|keep order:true, stats:pseudo;  └─TableReader(Probe)|10000.00|root||data:TableFullScan;  ├─TableReader(Build)|10000.00|root||data:TableFullScan;HashJoin|10000.00|root||Null-aware anti semi join, left side:MergeJoin, equal:[eq(test.s.a, test.s.a)];│ └─TableFullScan|10000.00|cop[tikv]|table:s|keep order:false, stats:pseudo;└─MergeJoin(Probe)|12500.00|root||left outer join, left side:TableReader, left key:test.t.a, right key:test.s.a;├─TableReader(Build)|10000.00|root||data:TableFullScan
+select t.a from t left join s on t.a=s.a where s.a not in (select a from s)
+=> RS 
+explain format='brief' select a not in (select a from s) from t
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:true, stats:pseudo;MergeJoin|10000.00|root||anti left outer semi join, left side:TableReader, left key:test.t.a, right key:test.s.a;│ └─TableFullScan|10000.00|cop[tikv]|table:s|keep order:true, stats:pseudo;└─TableReader(Probe)|10000.00|root||data:TableFullScan;├─TableReader(Build)|10000.00|root||data:TableFullScan
+select a not in (select a from s) from t
+=> RS 0;0;1
+explain format='brief' select a from t where (a,a) not in (select a,a from s)
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:true, stats:pseudo;MergeJoin|8000.00|root||anti semi join, left side:TableReader, left key:test.t.a, right key:test.s.a;│ └─TableFullScan|10000.00|cop[tikv]|table:s|keep order:true, stats:pseudo;└─TableReader(Probe)|10000.00|root||data:TableFullScan;├─TableReader(Build)|10000.00|root||data:TableFullScan
+select a from t where (a,a) not in (select a,a from s)
+=> RS 3
+explain format='brief' select a from t where a not in (select a from s where s.a=t.a)
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:true, stats:pseudo;MergeJoin|8000.00|root||anti semi join, left side:TableReader, left key:test.t.a, right key:test.s.a;│ └─TableFullScan|10000.00|cop[tikv]|table:s|keep order:true, stats:pseudo;└─TableReader(Probe)|10000.00|root||data:TableFullScan;├─TableReader(Build)|10000.00|root||data:TableFullScan
+select a from t where a not in (select a from s where s.a=t.a)
+=> RS 3
+explain format='brief' select a from t where a not in (select a from s order by a limit 1 offset 1)
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:true, stats:pseudo;MergeJoin|8000.00|root||anti semi join, left side:TableReader, left key:test.t.a, right key:test.s.a;│     └─TableFullScan|101.98|cop[tikv]|table:s|keep order:true, stats:pseudo;│   └─Limit|2.00|cop[tikv]||offset:0, count:2;│ └─TableReader|2.00|root||data:Limit;└─TableReader(Probe)|10000.00|root||data:TableFullScan;├─Limit(Build)|1.00|root||offset:1, count:1
+select a from t where a not in (select a from s order by a limit 1 offset 1)
+=> RS 1;3
+explain format='brief' select a from t where a not in (select a from s where rand() < 0)
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:true, stats:pseudo;MergeJoin|8000.00|root||anti semi join, left side:TableReader, left key:test.t.a, right key:test.s.a;│   └─TableFullScan|10000.00|cop[tikv]|table:s|keep order:true, stats:pseudo;│ └─TableReader|10000.00|root||data:TableFullScan;└─TableReader(Probe)|10000.00|root||data:TableFullScan;├─Selection(Build)|8000.00|root||lt(rand(), 0)
+select a from t where a not in (select a from s where rand() < 0)
+=> RS 1;2;3
+explain format='brief' select a from t where a not in (select max(a) from s)
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;HashJoin|8000.00|root||Null-aware anti semi join, left side:TableReader, equal:[eq(test.t.a, Column#7)];│       └─TableFullScan|100.99|cop[tikv]|table:s|keep order:true, desc, stats:pseudo;│     └─Limit|1.00|cop[tikv]||offset:0, count:1;│   └─TableReader|1.00|root||data:Limit;│ └─Limit|1.00|root||offset:0, count:1;└─TableReader(Probe)|10000.00|root||data:TableFullScan;├─StreamAgg(Build)|1.00|root||funcs:max(test.s.a)->Column#7
+select a from t where a not in (select max(a) from s)
+=> RS 1;3
+explain format='brief' select a from t where a not in (select cast(a as char) from s)
+=> RS     └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  └─TableReader|10000.00|root||data:TableFullScan;HashJoin|8000.00|root||Null-aware anti semi join, left side:Projection, equal:[eq(Column#9, Column#10)];│   └─TableFullScan|10000.00|cop[tikv]|table:s|keep order:false, stats:pseudo;│ └─TableReader|10000.00|root||data:TableFullScan;└─Projection(Probe)|10000.00|root||test.t.a, cast(test.t.a, double BINARY)->Column#9;├─Projection(Build)|10000.00|root||cast(cast(test.s.a, var_string(11)), double BINARY)->Column#10
+select a from t where a not in (select cast(a as char) from s)
+=> RS 3
+explain format='brief' select a from t where a not in (select a from s) and a not in (select b from s)
+=> RS     └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:true, stats:pseudo;  │ └─TableFullScan|10000.00|cop[tikv]|table:s|keep order:true, stats:pseudo;  └─TableReader(Probe)|10000.00|root||data:TableFullScan;  ├─TableReader(Build)|10000.00|root||data:TableFullScan;HashJoin|6400.00|root||Null-aware anti semi join, left side:MergeJoin, equal:[eq(test.t.a, test.s.b)];│ └─TableFullScan|10000.00|cop[tikv]|table:s|keep order:false, stats:pseudo;└─MergeJoin(Probe)|8000.00|root||anti semi join, left side:TableReader, left key:test.t.a, right key:test.s.a;├─TableReader(Build)|10000.00|root||data:TableFullScan
+select a from t where a not in (select a from s) and a not in (select b from s)
+=> RS 
+set tidb_opt_hash_join_cost_factor = 1000
+set tidb_opt_merge_join_cost_factor = 1000
+set tidb_opt_index_join_cost_factor = 1000
+explain format='brief' select a from t where a not in (select b from s)
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;HashJoin|8000.00|root||Null-aware anti semi join, left side:TableReader, equal:[eq(test.t.a, test.s.b)];│ └─TableFullScan|10000.00|cop[tikv]|table:s|keep order:false, stats:pseudo;└─TableReader(Probe)|10000.00|root||data:TableFullScan;├─TableReader(Build)|10000.00|root||data:TableFullScan
+select a from t where a not in (select b from s)
+=> RS 
+explain format='brief' select a from t where b not in (select a from s)
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;HashJoin|8000.00|root||Null-aware anti semi join, left side:TableReader, equal:[eq(test.t.b, test.s.a)];│ └─TableFullScan|10000.00|cop[tikv]|table:s|keep order:false, stats:pseudo;└─TableReader(Probe)|10000.00|root||data:TableFullScan;├─TableReader(Build)|10000.00|root||data:TableFullScan
+select a from t where b not in (select a from s)
+=> RS 3
+explain format='brief' select a from t where a not in (select s.a from t left join s on t.a=s.a)
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;HashJoin|8000.00|root||Null-aware anti semi join, left side:TableReader, equal:[eq(test.t.a, test.s.a)];│   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:true, stats:pseudo;│ │ └─TableFullScan|10000.00|cop[tikv]|table:s|keep order:true, stats:pseudo;│ └─TableReader(Probe)|10000.00|root||data:TableFullScan;│ ├─TableReader(Build)|10000.00|root||data:TableFullScan;└─TableReader(Probe)|10000.00|root||data:TableFullScan;├─MergeJoin(Build)|12500.00|root||left outer join, left side:TableReader, left key:test.t.a, right key:test.s.a
+select a from t where a not in (select s.a from t left join s on t.a=s.a)
+=> RS 
+explain format='brief' select t.a from t left join s on t.a=s.a where s.a not in (select a from s)
+=> RS     └─TableFullScan|125000000.00|cop[tikv]|table:s|keep order:false, stats:pseudo;  │   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:true, stats:pseudo;  │ │ └─TableFullScan|10000.00|cop[tikv]|table:s|keep order:true, stats:pseudo;  │ └─TableReader(Probe)|10000.00|root||data:TableFullScan;  │ ├─TableReader(Build)|10000.00|root||data:TableFullScan;  └─TableReader(Probe)|125000000.00|root||data:TableFullScan;  ├─MergeJoin(Build)|12500.00|root||left outer join, left side:TableReader, left key:test.t.a, right key:test.s.a;Projection|10000.00|root||test.t.a;└─Apply|10000.00|root||Null-aware anti semi join, left side:MergeJoin, equal:[eq(test.s.a, test.s.a)]
+select t.a from t left join s on t.a=s.a where s.a not in (select a from s)
+=> RS 
+explain format='brief' select a not in (select a from s) from t
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:true, stats:pseudo;MergeJoin|10000.00|root||anti left outer semi join, left side:TableReader, left key:test.t.a, right key:test.s.a;│ └─TableFullScan|10000.00|cop[tikv]|table:s|keep order:true, stats:pseudo;└─TableReader(Probe)|10000.00|root||data:TableFullScan;├─TableReader(Build)|10000.00|root||data:TableFullScan
+select a not in (select a from s) from t
+=> RS 0;0;1
+explain format='brief' select a from t where (a,a) not in (select a,a from s)
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:true, stats:pseudo;MergeJoin|8000.00|root||anti semi join, left side:TableReader, left key:test.t.a, right key:test.s.a;│ └─TableFullScan|10000.00|cop[tikv]|table:s|keep order:true, stats:pseudo;└─TableReader(Probe)|10000.00|root||data:TableFullScan;├─TableReader(Build)|10000.00|root||data:TableFullScan
+select a from t where (a,a) not in (select a,a from s)
+=> RS 3
+explain format='brief' select a from t where a not in (select a from s where s.a=t.a)
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:true, stats:pseudo;MergeJoin|8000.00|root||anti semi join, left side:TableReader, left key:test.t.a, right key:test.s.a;│ └─TableFullScan|10000.00|cop[tikv]|table:s|keep order:true, stats:pseudo;└─TableReader(Probe)|10000.00|root||data:TableFullScan;├─TableReader(Build)|10000.00|root||data:TableFullScan
+select a from t where a not in (select a from s where s.a=t.a)
+=> RS 3
+explain format='brief' select a from t where a not in (select a from s order by a limit 1 offset 1)
+=> RS       └─TableFullScan|1019800.00|cop[tikv]|table:s|keep order:true, stats:pseudo;    └─Limit|20000.00|cop[tikv]||offset:0, count:2;  └─TableReader|20000.00|root||data:Limit;Apply|8000.00|root||anti semi join, left side:TableReader, equal:[eq(test.t.a, test.s.a)];│ └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;└─Limit(Probe)|10000.00|root||offset:1, count:1;├─TableReader(Build)|10000.00|root||data:TableFullScan
+select a from t where a not in (select a from s order by a limit 1 offset 1)
+=> RS 1;3
+explain format='brief' select a from t where a not in (select a from s where rand() < 0)
+=> RS   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:true, stats:pseudo;MergeJoin|8000.00|root||anti semi join, left side:TableReader, left key:test.t.a, right key:test.s.a;│   └─TableFullScan|10000.00|cop[tikv]|table:s|keep order:true, stats:pseudo;│ └─TableReader|10000.00|root||data:TableFullScan;└─TableReader(Probe)|10000.00|root||data:TableFullScan;├─Selection(Build)|8000.00|root||lt(rand(), 0)
+select a from t where a not in (select a from s where rand() < 0)
+=> RS 1;2;3
+explain format='brief' select a from t where a not in (select max(a) from s)
+=> RS         └─TableFullScan|1009900.00|cop[tikv]|table:s|keep order:true, desc, stats:pseudo;      └─Limit|10000.00|cop[tikv]||offset:0, count:1;    └─TableReader|10000.00|root||data:Limit;  └─Limit|10000.00|root||offset:0, count:1;Apply|8000.00|root||Null-aware anti semi join, left side:TableReader, equal:[eq(test.t.a, Column#7)];│ └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;└─StreamAgg(Probe)|10000.00|root||funcs:max(test.s.a)->Column#7;├─TableReader(Build)|10000.00|root||data:TableFullScan
+select a from t where a not in (select max(a) from s)
+=> RS 1;3
+explain format='brief' select a from t where a not in (select cast(a as char) from s)
+=> RS     └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  └─TableReader|10000.00|root||data:TableFullScan;HashJoin|8000.00|root||Null-aware anti semi join, left side:Projection, equal:[eq(Column#9, Column#10)];│   └─TableFullScan|10000.00|cop[tikv]|table:s|keep order:false, stats:pseudo;│ └─TableReader|10000.00|root||data:TableFullScan;└─Projection(Probe)|10000.00|root||test.t.a, cast(test.t.a, double BINARY)->Column#9;├─Projection(Build)|10000.00|root||cast(cast(test.s.a, var_string(11)), double BINARY)->Column#10
+select a from t where a not in (select cast(a as char) from s)
+=> RS 3
+explain format='brief' select a from t where a not in (select a from s) and a not in (select b from s)
+=> RS         └─TableRangeScan|1000.00|cop[tikv]|table:s|range: decided by [eq(test.s.a, test.t.a)], keep order:false, stats:pseudo;      └─Limit|1000.00|cop[tikv]||offset:0, count:1;    └─TableReader|1000.00|root||data:Limit;  │ └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  └─Limit(Probe)|10000.00|root||offset:0, count:1;  ├─TableReader(Build)|10000.00|root||data:TableFullScan;HashJoin|6400.00|root||Null-aware anti semi join, left side:Apply, equal:[eq(test.t.a, test.s.b)];│ └─TableFullScan|10000.00|cop[tikv]|table:s|keep order:false, stats:pseudo;└─Apply(Probe)|8000.00|root||CARTESIAN anti semi join, left side:TableReader;├─TableReader(Build)|10000.00|root||data:TableFullScan
+select a from t where a not in (select a from s) and a not in (select b from s)
+=> RS 
+set tidb_opt_hash_join_cost_factor = 1
+set tidb_opt_merge_join_cost_factor = 1
+set tidb_opt_index_join_cost_factor = 1
+delete from s where a = 1
+explain format='brief' select a from t where a not in (select a from s tablesample regions())
+=> RS     └─TableSample|10000.00|root||;  │ └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  └─Projection(Probe)|100000000.00|root||test.s.a;  ├─TableReader(Build)|10000.00|root||data:TableFullScan;Projection|8000.00|root||test.t.a;└─Apply|8000.00|root||anti semi join, left side:TableReader, equal:[eq(test.t.a, test.s.a)]
+select a from t where a not in (select a from s tablesample regions())
+=> RS 1;3
+explain format='brief' select a from t where a not in (select x.a from s tablesample regions() join t x on x.a = s.a)
+=> RS     └─TableRangeScan|1.00|cop[tikv]|table:x|range: decided by [test.s.a], keep order:false, stats:pseudo;  └─TableReader(Probe)|1.00|root||data:TableRangeScan;  ├─TableSample(Build)|1.00|root||;HashJoin|8000.00|root||anti semi join, left side:TableReader, equal:[eq(test.t.a, test.t.a)];│ └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;└─IndexJoin(Probe)|12500.00|root||inner join, inner:TableReader, outer key:test.s.a, inner key:test.t.a, equal cond:eq(test.s.a, test.t.a);├─TableReader(Build)|10000.00|root||data:TableFullScan
+select a from t where a not in (select x.a from s tablesample regions() join t x on x.a = s.a)
+=> RS 1;3
+set tidb_enable_parallel_apply = off
+set tidb_opt_insubq_to_join_and_agg = off
+set tidb_opt_enable_alternative_logical_plans = off
+explain format='brief' select a from t where a in (select a from s tablesample regions()) and a not in (select a from t where a > 2) and a <= 3
+=> RS     └─TableSample|1.00|root||;  │ └─TableRangeScan|3333.33|cop[tikv]|table:t|range:[-inf,3], keep order:false, stats:pseudo;  └─Selection(Probe)|8000.00|root||le(test.s.a, 3);  ├─TableReader(Build)|3333.33|root||data:TableRangeScan;HashJoin|1.92|root||anti semi join, left side:HashJoin, equal:[eq(test.t.a, test.t.a)];│ └─TableRangeScan|1.00|cop[tikv]|table:t|range:(2,3], keep order:false, stats:pseudo;└─HashJoin(Probe)|2.40|root||semi join, left side:TableReader, equal:[eq(test.t.a, test.s.a)];├─TableReader(Build)|1.00|root||data:TableRangeScan
+select a from t where a in (select a from s tablesample regions()) and a not in (select a from t where a > 2) and a <= 3
+=> RS 2
+set tidb_opt_enable_alternative_logical_plans = on
+explain format='brief' select a from t where a in (select a from s tablesample regions()) and a not in (select a from t where a > 2) and a <= 3
+=> RS         └─TableRangeScan|2.40|cop[tikv]|table:t|range:(2,3], keep order:false, stats:pseudo;      └─Selection|2.40|cop[tikv]||eq(test.t.a, test.t.a);    └─Limit|2.40|cop[tikv]||offset:0, count:1;  └─TableReader|2.40|root||data:Limit;Apply|1.92|root||CARTESIAN anti semi join, left side:HashJoin;│   └─TableSample|1.00|root||;│ │ └─TableRangeScan|3333.33|cop[tikv]|table:t|range:[-inf,3], keep order:false, stats:pseudo;│ └─Selection(Probe)|8000.00|root||le(test.s.a, 3);│ ├─TableReader(Build)|3333.33|root||data:TableRangeScan;└─Limit(Probe)|2.40|root||offset:0, count:1;├─HashJoin(Build)|2.40|root||semi join, left side:TableReader, equal:[eq(test.t.a, test.s.a)]
+select a from t where a in (select a from s tablesample regions()) and a not in (select a from t where a > 2) and a <= 3
+=> RS 2
+set tidb_opt_insubq_to_join_and_agg = default
+set tidb_opt_hash_join_cost_factor = 1000
+set tidb_opt_merge_join_cost_factor = 1000
+set tidb_opt_index_join_cost_factor = 1000
+explain format='brief' select a from t where a not in (select a from s tablesample regions()) and a not in (select a from t where a = 3)
+=> RS     └─Point_Get|8000.00|root|table:t|handle:3;  └─Selection|8000.00|root||eq(test.t.a, 3);Apply|6400.00|root||CARTESIAN anti semi join, left side:HashJoin;│   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;│ └─TableReader(Probe)|10000.00|root||data:TableFullScan;│ ├─TableSample(Build)|1.00|root||;└─Limit(Probe)|8000.00|root||offset:0, count:1;├─HashJoin(Build)|8000.00|root||anti semi join, left side:TableReader, equal:[eq(test.t.a, test.s.a)]
+select a from t where a not in (select a from s tablesample regions()) and a not in (select a from t where a = 3)
+=> RS 1
+## correlate_in_outer_aggregation
+create table u (a bigint not null, key(a))
+insert into u values (0)
+set tidb_enable_parallel_apply = off
+set tidb_opt_enable_alternative_logical_plans = off
+explain format='brief' select c, c in (select a from u) from (select count(*) as c from u where a = 42 and (a in (select a from u) or a in (select a from u where a < 1))) d
+=> RS   └─IndexRangeScan|1.25|cop[tikv]|table:u, index:a(a)|range: decided by [eq(test.u.a, Column#12)], keep order:false, stats:pseudo;IndexHashJoin|1.00|root||left outer semi join, inner:IndexReader, left side:StreamAgg, outer key:Column#12, inner key:test.u.a, equal cond:eq(Column#12, test.u.a);│         └─IndexRangeScan|10.00|cop[tikv]|table:u, index:a(a)|range:[42,42], keep order:true, stats:pseudo;│       │ └─IndexRangeScan|10.00|cop[tikv]|table:u, index:a(a)|range:[42,42], keep order:true, stats:pseudo;│       └─IndexReader(Probe)|10.00|root||index:IndexRangeScan;│       ├─IndexReader(Build)|10.00|root||index:IndexRangeScan;│     └─MergeJoin(Probe)|10.00|root||left outer semi join, left side:IndexReader, left key:test.u.a, right key:test.u.a;│     ├─TableDual(Build)|0.00|root||rows:0;│   └─HashJoin|10.00|root||left outer semi join, left side:MergeJoin, equal:[eq(test.u.a, test.u.a)];│ └─Selection|8.00|root||or(Column#7, Column#11);└─IndexReader(Probe)|1.25|root||index:IndexRangeScan;├─StreamAgg(Build)|1.00|root||funcs:count(1)->Column#12
+select c, c in (select a from u) from (select count(*) as c from u where a = 42 and (a in (select a from u) or a in (select a from u where a < 1))) d
+=> RS 0|1
+explain format='brief' select c from (select count(*) as c from u where a = 42 and (a in (select a from u) or a in (select a from u where a < 1))) d where c in (select a from u)
+=> RS     └─IndexRangeScan|1.00|cop[tikv]|table:u, index:a(a)|range: decided by [eq(test.u.a, Column#12)], keep order:true, stats:pseudo;  └─IndexReader|1.00|root||index:IndexRangeScan;IndexHashJoin|1.00|root||inner join, inner:StreamAgg, outer key:Column#12, inner key:test.u.a, equal cond:eq(Column#12, test.u.a);│         └─IndexRangeScan|10.00|cop[tikv]|table:u, index:a(a)|range:[42,42], keep order:true, stats:pseudo;│       │ └─IndexRangeScan|10.00|cop[tikv]|table:u, index:a(a)|range:[42,42], keep order:true, stats:pseudo;│       └─IndexReader(Probe)|10.00|root||index:IndexRangeScan;│       ├─IndexReader(Build)|10.00|root||index:IndexRangeScan;│     └─MergeJoin(Probe)|10.00|root||left outer semi join, left side:IndexReader, left key:test.u.a, right key:test.u.a;│     ├─TableDual(Build)|0.00|root||rows:0;│   └─HashJoin|10.00|root||left outer semi join, left side:MergeJoin, equal:[eq(test.u.a, test.u.a)];│ └─Selection|8.00|root||or(Column#7, Column#11);└─StreamAgg(Probe)|1.00|root||group by:test.u.a, funcs:firstrow(test.u.a)->test.u.a;├─StreamAgg(Build)|1.00|root||funcs:count(1)->Column#12
+select c from (select count(*) as c from u where a = 42 and (a in (select a from u) or a in (select a from u where a < 1))) d where c in (select a from u)
+=> RS 0
+set tidb_opt_enable_alternative_logical_plans = on
+explain format='brief' select c, c in (select a from u) from (select count(*) as c from u where a = 42 and (a in (select a from u) or a in (select a from u where a < 1))) d
+=> RS   └─IndexRangeScan|1.25|cop[tikv]|table:u, index:a(a)|range: decided by [eq(test.u.a, Column#12)], keep order:false, stats:pseudo;IndexHashJoin|1.00|root||left outer semi join, inner:IndexReader, left side:StreamAgg, outer key:Column#12, inner key:test.u.a, equal cond:eq(Column#12, test.u.a);│         └─IndexRangeScan|10.00|cop[tikv]|table:u, index:a(a)|range:[42,42], keep order:true, stats:pseudo;│       │ └─IndexRangeScan|10.00|cop[tikv]|table:u, index:a(a)|range:[42,42], keep order:true, stats:pseudo;│       └─IndexReader(Probe)|10.00|root||index:IndexRangeScan;│       ├─IndexReader(Build)|10.00|root||index:IndexRangeScan;│     └─MergeJoin(Probe)|10.00|root||left outer semi join, left side:IndexReader, left key:test.u.a, right key:test.u.a;│     ├─TableDual(Build)|0.00|root||rows:0;│   └─HashJoin|10.00|root||left outer semi join, left side:MergeJoin, equal:[eq(test.u.a, test.u.a)];│ └─Selection|8.00|root||or(Column#7, Column#11);└─IndexReader(Probe)|1.25|root||index:IndexRangeScan;├─StreamAgg(Build)|1.00|root||funcs:count(1)->Column#12
+select c, c in (select a from u) from (select count(*) as c from u where a = 42 and (a in (select a from u) or a in (select a from u where a < 1))) d
+=> RS 0|1
+explain format='brief' select c from (select count(*) as c from u where a = 42 and (a in (select a from u) or a in (select a from u where a < 1))) d where c in (select a from u)
+=> RS     └─IndexRangeScan|1.00|cop[tikv]|table:u, index:a(a)|range: decided by [eq(test.u.a, Column#12)], keep order:true, stats:pseudo;  └─IndexReader|1.00|root||index:IndexRangeScan;IndexHashJoin|1.00|root||inner join, inner:StreamAgg, outer key:Column#12, inner key:test.u.a, equal cond:eq(Column#12, test.u.a);│         └─IndexRangeScan|10.00|cop[tikv]|table:u, index:a(a)|range:[42,42], keep order:true, stats:pseudo;│       │ └─IndexRangeScan|10.00|cop[tikv]|table:u, index:a(a)|range:[42,42], keep order:true, stats:pseudo;│       └─IndexReader(Probe)|10.00|root||index:IndexRangeScan;│       ├─IndexReader(Build)|10.00|root||index:IndexRangeScan;│     └─MergeJoin(Probe)|10.00|root||left outer semi join, left side:IndexReader, left key:test.u.a, right key:test.u.a;│     ├─TableDual(Build)|0.00|root||rows:0;│   └─HashJoin|10.00|root||left outer semi join, left side:MergeJoin, equal:[eq(test.u.a, test.u.a)];│ └─Selection|8.00|root||or(Column#7, Column#11);└─StreamAgg(Probe)|1.00|root||group by:test.u.a, funcs:firstrow(test.u.a)->test.u.a;├─StreamAgg(Build)|1.00|root||funcs:count(1)->Column#12
+select c from (select count(*) as c from u where a = 42 and (a in (select a from u) or a in (select a from u where a < 1))) d where c in (select a from u)
+=> RS 0
+## correlate_in_or_in
+create table tasks(id int primary key, g int, key(g))
+create table parts(id int primary key, task_id int, key(task_id))
+create table a(part_id int, key(part_id))
+create table b like a
+insert into tasks values (1,7),(2,7),(3,7),(4,8)
+insert into parts values (1,1),(2,2),(3,null),(4,1)
+insert into a values (1),(3),(4)
+insert into b values (2)
+set tidb_opt_enable_alternative_logical_plans=OFF
+explain format='brief' select t.id from tasks t where t.g=7 and (t.id in (select p.task_id from a join parts p on p.id=a.part_id) or t.id in (select p.task_id from b join parts p on p.id=b.part_id)) order by t.id desc
+=> RS           └─IndexRangeScan|10.00|cop[tikv]|table:t, index:g(g)|range:[7,7], keep order:false, stats:pseudo;        │   └─IndexFullScan|9990.00|cop[tikv]|table:a, index:part_id(part_id)|keep order:true, stats:pseudo;        │ │ └─TableFullScan|10000.00|cop[tikv]|table:p|keep order:true, stats:pseudo;        │ └─IndexReader(Probe)|9990.00|root||index:IndexFullScan;        │ ├─TableReader(Build)|10000.00|root||data:TableFullScan;        └─IndexReader(Probe)|10.00|root||index:IndexRangeScan;        ├─MergeJoin(Build)|12487.50|root||inner join, left key:test.a.part_id, right key:test.parts.id;      │   └─IndexFullScan|9990.00|cop[tikv]|table:b, index:part_id(part_id)|keep order:true, stats:pseudo;      │ │ └─TableFullScan|10000.00|cop[tikv]|table:p|keep order:true, stats:pseudo;      │ └─IndexReader(Probe)|9990.00|root||index:IndexFullScan;      │ ├─TableReader(Build)|10000.00|root||data:TableFullScan;      └─HashJoin(Probe)|10.00|root||left outer semi join, left side:IndexReader, equal:[eq(test.tasks.id, test.parts.task_id)];      ├─MergeJoin(Build)|12487.50|root||inner join, left key:test.b.part_id, right key:test.parts.id;    └─HashJoin|10.00|root||left outer semi join, left side:HashJoin, equal:[eq(test.tasks.id, test.parts.task_id)];  └─Selection|8.00|root||or(Column#10, Column#17);Sort|8.00|root||test.tasks.id:desc;└─Projection|8.00|root||test.tasks.id
+select t.id from tasks t where t.g=7 and (t.id in (select p.task_id from a join parts p on p.id=a.part_id) or t.id in (select p.task_id from b join parts p on p.id=b.part_id)) order by t.id desc
+=> RS 1;2
+explain format='brief' select t.id from tasks t where t.g=7 and (t.id in (select p.task_id from a join parts p on p.id=a.part_id) or t.id in (select p.task_id from b join parts p on p.id=b.part_id)) order by t.id desc limit 1
+=> RS         └─IndexRangeScan|1.00|cop[tikv]|table:t, index:g(g)|range:[7,7], keep order:true, desc, stats:pseudo;      │     └─IndexRangeScan|1374.90|cop[tikv]|table:a, index:part_id(part_id)|range: decided by [eq(test.a.part_id, test.parts.id)], keep order:false, stats:pseudo;      │   └─Selection|1373.53|cop[tikv]||not(isnull(test.a.part_id));      │ │ └─IndexFullScan|1099.92|cop[tikv]|table:p, index:task_id(task_id)|keep order:true, desc, stats:pseudo;      │ └─IndexReader(Probe)|1373.53|root||index:Selection;      │ ├─IndexReader(Build)|1099.92|root||index:IndexFullScan;      └─IndexReader(Probe)|1.00|root||index:IndexRangeScan;      ├─IndexHashJoin(Build)|1373.53|root||inner join, inner:IndexReader, outer key:test.parts.id, inner key:test.a.part_id, equal cond:eq(test.parts.id, test.a.part_id);    │     └─IndexRangeScan|1374.90|cop[tikv]|table:b, index:part_id(part_id)|range: decided by [eq(test.b.part_id, test.parts.id)], keep order:false, stats:pseudo;    │   └─Selection|1373.53|cop[tikv]||not(isnull(test.b.part_id));    │ │ └─IndexFullScan|1099.92|cop[tikv]|table:p, index:task_id(task_id)|keep order:true, desc, stats:pseudo;    │ └─IndexReader(Probe)|1373.53|root||index:Selection;    │ ├─IndexReader(Build)|1099.92|root||index:IndexFullScan;    └─MergeJoin(Probe)|1.00|root||left outer semi join, left side:IndexReader, left key:test.tasks.id, right key:test.parts.task_id;    ├─IndexHashJoin(Build)|1373.53|root||inner join, inner:IndexReader, outer key:test.parts.id, inner key:test.b.part_id, equal cond:eq(test.parts.id, test.b.part_id);  └─MergeJoin|1.00|root||left outer semi join, left side:MergeJoin, left key:test.tasks.id, right key:test.parts.task_id;Limit|1.00|root||offset:0, count:1;└─Selection|1.00|root||or(Column#10, Column#17)
+select t.id from tasks t where t.g=7 and (t.id in (select p.task_id from a join parts p on p.id=a.part_id) or t.id in (select p.task_id from b join parts p on p.id=b.part_id)) order by t.id desc limit 1
+=> RS 2
+explain format='brief' select t.id from tasks t where t.g=7 and (t.id in (select p.task_id from a join parts p on p.id=a.part_id) or t.id in (select p.task_id from b join parts p on p.id=b.part_id)) and t.id not in (select id from parts where id=1)
+=> RS         └─IndexRangeScan|10.00|cop[tikv]|table:t, index:g(g)|range:[7,7], keep order:false, stats:pseudo;      │   └─IndexFullScan|9990.00|cop[tikv]|table:a, index:part_id(part_id)|keep order:true, stats:pseudo;      │ │ └─TableFullScan|10000.00|cop[tikv]|table:p|keep order:true, stats:pseudo;      │ └─IndexReader(Probe)|9990.00|root||index:IndexFullScan;      │ ├─TableReader(Build)|10000.00|root||data:TableFullScan;      └─IndexReader(Probe)|10.00|root||index:IndexRangeScan;      ├─MergeJoin(Build)|12487.50|root||inner join, left key:test.a.part_id, right key:test.parts.id;    │   └─IndexFullScan|9990.00|cop[tikv]|table:b, index:part_id(part_id)|keep order:true, stats:pseudo;    │ │ └─TableFullScan|10000.00|cop[tikv]|table:p|keep order:true, stats:pseudo;    │ └─IndexReader(Probe)|9990.00|root||index:IndexFullScan;    │ ├─TableReader(Build)|10000.00|root||data:TableFullScan;    └─HashJoin(Probe)|10.00|root||left outer semi join, left side:IndexReader, equal:[eq(test.tasks.id, test.parts.task_id)];    ├─MergeJoin(Build)|12487.50|root||inner join, left key:test.b.part_id, right key:test.parts.id;  └─HashJoin|10.00|root||left outer semi join, left side:HashJoin, equal:[eq(test.tasks.id, test.parts.task_id)];HashJoin|6.40|root||anti semi join, left side:Selection, equal:[eq(test.tasks.id, test.parts.id)];└─Selection(Probe)|8.00|root||or(Column#10, Column#17);├─Point_Get(Build)|1.00|root|table:parts|handle:1
+select t.id from tasks t where t.g=7 and (t.id in (select p.task_id from a join parts p on p.id=a.part_id) or t.id in (select p.task_id from b join parts p on p.id=b.part_id)) and t.id not in (select id from parts where id=1)
+=> RS 2
+explain format='brief' select t.id from tasks t where t.g=7 and (t.id in (select p.task_id from a join parts p on p.id=a.part_id) or t.id in (select p.task_id from b join parts p on p.id=b.part_id)) and t.id not in (select task_id from parts where id=3)
+=> RS         └─IndexRangeScan|10.00|cop[tikv]|table:t, index:g(g)|range:[7,7], keep order:false, stats:pseudo;      │   └─IndexFullScan|9990.00|cop[tikv]|table:a, index:part_id(part_id)|keep order:true, stats:pseudo;      │ │ └─TableFullScan|10000.00|cop[tikv]|table:p|keep order:true, stats:pseudo;      │ └─IndexReader(Probe)|9990.00|root||index:IndexFullScan;      │ ├─TableReader(Build)|10000.00|root||data:TableFullScan;      └─IndexReader(Probe)|10.00|root||index:IndexRangeScan;      ├─MergeJoin(Build)|12487.50|root||inner join, left key:test.a.part_id, right key:test.parts.id;    │   └─IndexFullScan|9990.00|cop[tikv]|table:b, index:part_id(part_id)|keep order:true, stats:pseudo;    │ │ └─TableFullScan|10000.00|cop[tikv]|table:p|keep order:true, stats:pseudo;    │ └─IndexReader(Probe)|9990.00|root||index:IndexFullScan;    │ ├─TableReader(Build)|10000.00|root||data:TableFullScan;    └─HashJoin(Probe)|10.00|root||left outer semi join, left side:IndexReader, equal:[eq(test.tasks.id, test.parts.task_id)];    ├─MergeJoin(Build)|12487.50|root||inner join, left key:test.b.part_id, right key:test.parts.id;  └─HashJoin|10.00|root||left outer semi join, left side:HashJoin, equal:[eq(test.tasks.id, test.parts.task_id)];HashJoin|6.40|root||Null-aware anti semi join, left side:Selection, equal:[eq(test.tasks.id, test.parts.task_id)];└─Selection(Probe)|8.00|root||or(Column#10, Column#17);├─Point_Get(Build)|1.00|root|table:parts|handle:3
+select t.id from tasks t where t.g=7 and (t.id in (select p.task_id from a join parts p on p.id=a.part_id) or t.id in (select p.task_id from b join parts p on p.id=b.part_id)) and t.id not in (select task_id from parts where id=3)
+=> RS 
+set tidb_opt_enable_alternative_logical_plans=ON
+explain format='brief' select t.id from tasks t where t.g=7 and (t.id in (select p.task_id from a join parts p on p.id=a.part_id) or t.id in (select p.task_id from b join parts p on p.id=b.part_id)) order by t.id desc
+=> RS             └─IndexRangeScan|10.01|cop[tikv]|table:b, index:part_id(part_id)|range: decided by [eq(test.b.part_id, test.parts.id)], keep order:false, stats:pseudo;          └─Selection|10.00|cop[tikv]||not(isnull(test.b.part_id));        │ └─IndexRangeScan|8.00|cop[tikv]|table:p, index:task_id(task_id)|range: decided by [eq(test.parts.task_id, test.tasks.id)], keep order:false, stats:pseudo;        └─IndexReader(Probe)|10.00|root||index:Selection;        ├─IndexReader(Build)|8.00|root||index:IndexRangeScan;      └─IndexHashJoin|10.00|root||inner join, inner:IndexReader, outer key:test.parts.id, inner key:test.b.part_id, equal cond:eq(test.parts.id, test.b.part_id);    │         └─IndexRangeScan|10.01|cop[tikv]|table:a, index:part_id(part_id)|range: decided by [eq(test.a.part_id, test.parts.id)], keep order:false, stats:pseudo;    │       └─Selection|10.00|cop[tikv]||not(isnull(test.a.part_id));    │     │ └─IndexRangeScan|8.00|cop[tikv]|table:p, index:task_id(task_id)|range: decided by [eq(test.parts.task_id, test.tasks.id)], keep order:false, stats:pseudo;    │     └─IndexReader(Probe)|10.00|root||index:Selection;    │     ├─IndexReader(Build)|8.00|root||index:IndexRangeScan;    │   └─IndexHashJoin|10.00|root||inner join, inner:IndexReader, outer key:test.parts.id, inner key:test.a.part_id, equal cond:eq(test.parts.id, test.a.part_id);    │ │ └─IndexRangeScan|10.00|cop[tikv]|table:t, index:g(g)|range:[7,7], keep order:true, desc, stats:pseudo;    │ └─Limit(Probe)|10.00|root||offset:0, count:1;    │ ├─IndexReader(Build)|10.00|root||index:IndexRangeScan;    └─Limit(Probe)|10.00|root||offset:0, count:1;    ├─Apply(Build)|10.00|root||CARTESIAN left outer semi join, left side:IndexReader;  └─Apply|10.00|root||CARTESIAN left outer semi join, left side:Apply;Projection|8.00|root||test.tasks.id;└─Selection|8.00|root||or(Column#10, Column#17)
+select t.id from tasks t where t.g=7 and (t.id in (select p.task_id from a join parts p on p.id=a.part_id) or t.id in (select p.task_id from b join parts p on p.id=b.part_id)) order by t.id desc
+=> RS 1;2
+explain format='brief' select t.id from tasks t where t.g=7 and (t.id in (select p.task_id from a join parts p on p.id=a.part_id) or t.id in (select p.task_id from b join parts p on p.id=b.part_id)) order by t.id desc limit 1
+=> RS             └─IndexRangeScan|1.00|cop[tikv]|table:b, index:part_id(part_id)|range: decided by [eq(test.b.part_id, test.parts.id)], keep order:false, stats:pseudo;          └─Selection|1.00|cop[tikv]||not(isnull(test.b.part_id));        │ └─IndexRangeScan|0.80|cop[tikv]|table:p, index:task_id(task_id)|range: decided by [eq(test.parts.task_id, test.tasks.id)], keep order:false, stats:pseudo;        └─IndexReader(Probe)|1.00|root||index:Selection;        ├─IndexReader(Build)|0.80|root||index:IndexRangeScan;      └─IndexHashJoin|1.00|root||inner join, inner:IndexReader, outer key:test.parts.id, inner key:test.b.part_id, equal cond:eq(test.parts.id, test.b.part_id);    │         └─IndexRangeScan|1.00|cop[tikv]|table:a, index:part_id(part_id)|range: decided by [eq(test.a.part_id, test.parts.id)], keep order:false, stats:pseudo;    │       └─Selection|1.00|cop[tikv]||not(isnull(test.a.part_id));    │     │ └─IndexRangeScan|0.80|cop[tikv]|table:p, index:task_id(task_id)|range: decided by [eq(test.parts.task_id, test.tasks.id)], keep order:false, stats:pseudo;    │     └─IndexReader(Probe)|1.00|root||index:Selection;    │     ├─IndexReader(Build)|0.80|root||index:IndexRangeScan;    │   └─IndexHashJoin|1.00|root||inner join, inner:IndexReader, outer key:test.parts.id, inner key:test.a.part_id, equal cond:eq(test.parts.id, test.a.part_id);    │ │ └─IndexRangeScan|1.00|cop[tikv]|table:t, index:g(g)|range:[7,7], keep order:true, desc, stats:pseudo;    │ └─Limit(Probe)|1.00|root||offset:0, count:1;    │ ├─IndexReader(Build)|1.00|root||index:IndexRangeScan;    └─Limit(Probe)|1.00|root||offset:0, count:1;    ├─Apply(Build)|1.00|root||CARTESIAN left outer semi join, left side:IndexReader;  └─Apply|1.00|root||CARTESIAN left outer semi join, left side:Apply;Limit|1.00|root||offset:0, count:1;└─Selection|1.00|root||or(Column#10, Column#17)
+select t.id from tasks t where t.g=7 and (t.id in (select p.task_id from a join parts p on p.id=a.part_id) or t.id in (select p.task_id from b join parts p on p.id=b.part_id)) order by t.id desc limit 1
+=> RS 2
+explain format='brief' select t.id from tasks t where t.g=7 and (t.id in (select p.task_id from a join parts p on p.id=a.part_id) or t.id in (select p.task_id from b join parts p on p.id=b.part_id)) and t.id not in (select id from parts where id=1)
+=> RS       └─Point_Get|8.00|root|table:parts|handle:1;    └─Selection|8.00|root||eq(test.tasks.id, 1);  │           └─IndexRangeScan|10.01|cop[tikv]|table:b, index:part_id(part_id)|range: decided by [eq(test.b.part_id, test.parts.id)], keep order:false, stats:pseudo;  │         └─Selection|10.00|cop[tikv]||not(isnull(test.b.part_id));  │       │ └─IndexRangeScan|8.00|cop[tikv]|table:p, index:task_id(task_id)|range: decided by [eq(test.parts.task_id, test.tasks.id)], keep order:false, stats:pseudo;  │       └─IndexReader(Probe)|10.00|root||index:Selection;  │       ├─IndexReader(Build)|8.00|root||index:IndexRangeScan;  │     └─IndexHashJoin|10.00|root||inner join, inner:IndexReader, outer key:test.parts.id, inner key:test.b.part_id, equal cond:eq(test.parts.id, test.b.part_id);  │   │         └─IndexRangeScan|10.01|cop[tikv]|table:a, index:part_id(part_id)|range: decided by [eq(test.a.part_id, test.parts.id)], keep order:false, stats:pseudo;  │   │       └─Selection|10.00|cop[tikv]||not(isnull(test.a.part_id));  │   │     │ └─IndexRangeScan|8.00|cop[tikv]|table:p, index:task_id(task_id)|range: decided by [eq(test.parts.task_id, test.tasks.id)], keep order:false, stats:pseudo;  │   │     └─IndexReader(Probe)|10.00|root||index:Selection;  │   │     ├─IndexReader(Build)|8.00|root||index:IndexRangeScan;  │   │   └─IndexHashJoin|10.00|root||inner join, inner:IndexReader, outer key:test.parts.id, inner key:test.a.part_id, equal cond:eq(test.parts.id, test.a.part_id);  │   │ │ └─IndexRangeScan|10.00|cop[tikv]|table:t, index:g(g)|range:[7,7], keep order:false, stats:pseudo;  │   │ └─Limit(Probe)|10.00|root||offset:0, count:1;  │   │ ├─IndexReader(Build)|10.00|root||index:IndexRangeScan;  │   └─Limit(Probe)|10.00|root||offset:0, count:1;  │   ├─Apply(Build)|10.00|root||CARTESIAN left outer semi join, left side:IndexReader;  │ └─Apply|10.00|root||CARTESIAN left outer semi join, left side:Apply;  └─Limit(Probe)|8.00|root||offset:0, count:1;  ├─Selection(Build)|8.00|root||or(Column#10, Column#17);Projection|6.40|root||test.tasks.id;└─Apply|6.40|root||CARTESIAN anti semi join, left side:Selection
+select t.id from tasks t where t.g=7 and (t.id in (select p.task_id from a join parts p on p.id=a.part_id) or t.id in (select p.task_id from b join parts p on p.id=b.part_id)) and t.id not in (select id from parts where id=1)
+=> RS 2
+explain format='brief' select t.id from tasks t where t.g=7 and (t.id in (select p.task_id from a join parts p on p.id=a.part_id) or t.id in (select p.task_id from b join parts p on p.id=b.part_id)) and t.id not in (select task_id from parts where id=3)
+=> RS             └─IndexRangeScan|10.01|cop[tikv]|table:b, index:part_id(part_id)|range: decided by [eq(test.b.part_id, test.parts.id)], keep order:false, stats:pseudo;          └─Selection|10.00|cop[tikv]||not(isnull(test.b.part_id));        │ └─IndexRangeScan|8.00|cop[tikv]|table:p, index:task_id(task_id)|range: decided by [eq(test.parts.task_id, test.tasks.id)], keep order:false, stats:pseudo;        └─IndexReader(Probe)|10.00|root||index:Selection;        ├─IndexReader(Build)|8.00|root||index:IndexRangeScan;      └─IndexHashJoin|10.00|root||inner join, inner:IndexReader, outer key:test.parts.id, inner key:test.b.part_id, equal cond:eq(test.parts.id, test.b.part_id);    │         └─IndexRangeScan|10.01|cop[tikv]|table:a, index:part_id(part_id)|range: decided by [eq(test.a.part_id, test.parts.id)], keep order:false, stats:pseudo;    │       └─Selection|10.00|cop[tikv]||not(isnull(test.a.part_id));    │     │ └─IndexRangeScan|8.00|cop[tikv]|table:p, index:task_id(task_id)|range: decided by [eq(test.parts.task_id, test.tasks.id)], keep order:false, stats:pseudo;    │     └─IndexReader(Probe)|10.00|root||index:Selection;    │     ├─IndexReader(Build)|8.00|root||index:IndexRangeScan;    │   └─IndexHashJoin|10.00|root||inner join, inner:IndexReader, outer key:test.parts.id, inner key:test.a.part_id, equal cond:eq(test.parts.id, test.a.part_id);    │ │ └─IndexRangeScan|10.00|cop[tikv]|table:t, index:g(g)|range:[7,7], keep order:false, stats:pseudo;    │ └─Limit(Probe)|10.00|root||offset:0, count:1;    │ ├─IndexReader(Build)|10.00|root||index:IndexRangeScan;    └─Limit(Probe)|10.00|root||offset:0, count:1;    ├─Apply(Build)|10.00|root||CARTESIAN left outer semi join, left side:IndexReader;  └─Apply|10.00|root||CARTESIAN left outer semi join, left side:Apply;HashJoin|6.40|root||Null-aware anti semi join, left side:Selection, equal:[eq(test.tasks.id, test.parts.task_id)];└─Selection(Probe)|8.00|root||or(Column#10, Column#17);├─Point_Get(Build)|1.00|root|table:parts|handle:3
+select t.id from tasks t where t.g=7 and (t.id in (select p.task_id from a join parts p on p.id=a.part_id) or t.id in (select p.task_id from b join parts p on p.id=b.part_id)) and t.id not in (select task_id from parts where id=3)
+=> RS 
+explain format='brief' select t.id, (t.id in (select p.task_id from a join parts p on p.id=a.part_id) or t.id in (select p.task_id from b join parts p on p.id=b.part_id)) from tasks t where t.id in (select id from parts) and t.g=7 order by t.id
+=> RS           └─TableRangeScan|10.00|cop[tikv]|table:parts|range: decided by [test.tasks.id], keep order:false, stats:pseudo;        │ └─IndexRangeScan|10.00|cop[tikv]|table:t, index:g(g)|range:[7,7], keep order:false, stats:pseudo;        └─TableReader(Probe)|10.00|root||data:TableRangeScan;        ├─IndexReader(Build)|10.00|root||index:IndexRangeScan;      │   └─IndexFullScan|9990.00|cop[tikv]|table:a, index:part_id(part_id)|keep order:true, stats:pseudo;      │ │ └─TableFullScan|10000.00|cop[tikv]|table:p|keep order:true, stats:pseudo;      │ └─IndexReader(Probe)|9990.00|root||index:IndexFullScan;      │ ├─TableReader(Build)|10000.00|root||data:TableFullScan;      └─IndexJoin(Probe)|12.50|root||inner join, inner:TableReader, outer key:test.tasks.id, inner key:test.parts.id, equal cond:eq(test.tasks.id, test.parts.id);      ├─MergeJoin(Build)|12487.50|root||inner join, left key:test.a.part_id, right key:test.parts.id;    │   └─IndexFullScan|9990.00|cop[tikv]|table:b, index:part_id(part_id)|keep order:true, stats:pseudo;    │ │ └─TableFullScan|10000.00|cop[tikv]|table:p|keep order:true, stats:pseudo;    │ └─IndexReader(Probe)|9990.00|root||index:IndexFullScan;    │ ├─TableReader(Build)|10000.00|root||data:TableFullScan;    └─HashJoin(Probe)|12.50|root||Null-aware left outer semi join, left side:IndexJoin, equal:[eq(test.tasks.id, test.parts.task_id)];    ├─MergeJoin(Build)|12487.50|root||inner join, left key:test.b.part_id, right key:test.parts.id;  └─HashJoin|12.50|root||Null-aware left outer semi join, left side:HashJoin, equal:[eq(test.tasks.id, test.parts.task_id)];Sort|12.50|root||test.tasks.id;└─Projection|12.50|root||test.tasks.id, or(Column#25, Column#32)->Column#33
+select t.id, (t.id in (select p.task_id from a join parts p on p.id=a.part_id) or t.id in (select p.task_id from b join parts p on p.id=b.part_id)) from tasks t where t.id in (select id from parts) and t.g=7 order by t.id
+=> RS 1|1;2|1;3|NULL
+explain format='brief' select t.id from tasks t where t.id in (select id from parts) and t.g=7 and (t.id in (select p.task_id from a join parts p on p.id=a.part_id) or t.id in (select p.task_id from b join parts p on p.id=b.part_id)) is null
+=> RS           └─TableRangeScan|10.00|cop[tikv]|table:parts|range: decided by [test.tasks.id], keep order:false, stats:pseudo;        │ └─IndexRangeScan|10.00|cop[tikv]|table:t, index:g(g)|range:[7,7], keep order:false, stats:pseudo;        └─TableReader(Probe)|10.00|root||data:TableRangeScan;        ├─IndexReader(Build)|10.00|root||index:IndexRangeScan;      │   └─IndexFullScan|9990.00|cop[tikv]|table:a, index:part_id(part_id)|keep order:true, stats:pseudo;      │ │ └─TableFullScan|10000.00|cop[tikv]|table:p|keep order:true, stats:pseudo;      │ └─IndexReader(Probe)|9990.00|root||index:IndexFullScan;      │ ├─TableReader(Build)|10000.00|root||data:TableFullScan;      └─IndexJoin(Probe)|12.50|root||inner join, inner:TableReader, outer key:test.tasks.id, inner key:test.parts.id, equal cond:eq(test.tasks.id, test.parts.id);      ├─MergeJoin(Build)|12487.50|root||inner join, left key:test.a.part_id, right key:test.parts.id;    │   └─IndexFullScan|9990.00|cop[tikv]|table:b, index:part_id(part_id)|keep order:true, stats:pseudo;    │ │ └─TableFullScan|10000.00|cop[tikv]|table:p|keep order:true, stats:pseudo;    │ └─IndexReader(Probe)|9990.00|root||index:IndexFullScan;    │ ├─TableReader(Build)|10000.00|root||data:TableFullScan;    └─HashJoin(Probe)|12.50|root||Null-aware left outer semi join, left side:IndexJoin, equal:[eq(test.tasks.id, test.parts.task_id)];    ├─MergeJoin(Build)|12487.50|root||inner join, left key:test.b.part_id, right key:test.parts.id;  └─HashJoin|12.50|root||Null-aware left outer semi join, left side:HashJoin, equal:[eq(test.tasks.id, test.parts.task_id)];Projection|10.00|root||test.tasks.id;└─Selection|10.00|root||isnull(or(Column#13, Column#20))
+select t.id from tasks t where t.id in (select id from parts) and t.g=7 and (t.id in (select p.task_id from a join parts p on p.id=a.part_id) or t.id in (select p.task_id from b join parts p on p.id=b.part_id)) is null
+=> RS 3
+explain format='brief' select t.id from tasks t where t.id in (select id from parts) and t.g=7 and not (t.id in (select p.task_id from a join parts p on p.id=a.part_id) or t.id in (select p.task_id from b join parts p on p.id=b.part_id))
+=> RS             └─TableRangeScan|10.00|cop[tikv]|table:parts|range: decided by [test.tasks.id], keep order:false, stats:pseudo;          │ └─IndexRangeScan|10.00|cop[tikv]|table:t, index:g(g)|range:[7,7], keep order:false, stats:pseudo;          └─TableReader(Probe)|10.00|root||data:TableRangeScan;          ├─IndexReader(Build)|10.00|root||index:IndexRangeScan;        │   └─IndexFullScan|9990.00|cop[tikv]|table:a, index:part_id(part_id)|keep order:true, stats:pseudo;        │ │ └─TableFullScan|10000.00|cop[tikv]|table:p|keep order:true, stats:pseudo;        │ └─IndexReader(Probe)|9990.00|root||index:IndexFullScan;        │ ├─TableReader(Build)|10000.00|root||data:TableFullScan;        └─IndexJoin(Probe)|12.50|root||inner join, inner:TableReader, outer key:test.tasks.id, inner key:test.parts.id, equal cond:eq(test.tasks.id, test.parts.id);        ├─MergeJoin(Build)|12487.50|root||inner join, left key:test.a.part_id, right key:test.parts.id;      └─HashJoin|12.50|root||Null-aware left outer semi join, left side:IndexJoin, equal:[eq(test.tasks.id, test.parts.task_id)];    │   └─IndexFullScan|9990.00|cop[tikv]|table:b, index:part_id(part_id)|keep order:true, stats:pseudo;    │ │ └─TableFullScan|10000.00|cop[tikv]|table:p|keep order:true, stats:pseudo;    │ └─IndexReader(Probe)|9990.00|root||index:IndexFullScan;    │ ├─TableReader(Build)|10000.00|root||data:TableFullScan;    └─Selection(Probe)|10.00|root||not(istrue_with_null(Column#13));    ├─MergeJoin(Build)|12487.50|root||inner join, left key:test.b.part_id, right key:test.parts.id;  └─HashJoin|10.00|root||Null-aware left outer semi join, left side:Selection, equal:[eq(test.tasks.id, test.parts.task_id)];Projection|8.00|root||test.tasks.id;└─Selection|8.00|root||not(istrue_with_null(Column#20))
+select t.id from tasks t where t.id in (select id from parts) and t.g=7 and not (t.id in (select p.task_id from a join parts p on p.id=a.part_id) or t.id in (select p.task_id from b join parts p on p.id=b.part_id))
+=> RS 
+explain format='brief' select t.id from tasks t where t.g=9 and (t.id in (select p.task_id from a join parts p on p.id=a.part_id) or t.id in (select p.task_id from b join parts p on p.id=b.part_id))
+=> RS             └─IndexRangeScan|10.01|cop[tikv]|table:b, index:part_id(part_id)|range: decided by [eq(test.b.part_id, test.parts.id)], keep order:false, stats:pseudo;          └─Selection|10.00|cop[tikv]||not(isnull(test.b.part_id));        │ └─IndexRangeScan|8.00|cop[tikv]|table:p, index:task_id(task_id)|range: decided by [eq(test.parts.task_id, test.tasks.id)], keep order:false, stats:pseudo;        └─IndexReader(Probe)|10.00|root||index:Selection;        ├─IndexReader(Build)|8.00|root||index:IndexRangeScan;      └─IndexHashJoin|10.00|root||inner join, inner:IndexReader, outer key:test.parts.id, inner key:test.b.part_id, equal cond:eq(test.parts.id, test.b.part_id);    │         └─IndexRangeScan|10.01|cop[tikv]|table:a, index:part_id(part_id)|range: decided by [eq(test.a.part_id, test.parts.id)], keep order:false, stats:pseudo;    │       └─Selection|10.00|cop[tikv]||not(isnull(test.a.part_id));    │     │ └─IndexRangeScan|8.00|cop[tikv]|table:p, index:task_id(task_id)|range: decided by [eq(test.parts.task_id, test.tasks.id)], keep order:false, stats:pseudo;    │     └─IndexReader(Probe)|10.00|root||index:Selection;    │     ├─IndexReader(Build)|8.00|root||index:IndexRangeScan;    │   └─IndexHashJoin|10.00|root||inner join, inner:IndexReader, outer key:test.parts.id, inner key:test.a.part_id, equal cond:eq(test.parts.id, test.a.part_id);    │ │ └─IndexRangeScan|10.00|cop[tikv]|table:t, index:g(g)|range:[9,9], keep order:false, stats:pseudo;    │ └─Limit(Probe)|10.00|root||offset:0, count:1;    │ ├─IndexReader(Build)|10.00|root||index:IndexRangeScan;    └─Limit(Probe)|10.00|root||offset:0, count:1;    ├─Apply(Build)|10.00|root||CARTESIAN left outer semi join, left side:IndexReader;  └─Apply|10.00|root||CARTESIAN left outer semi join, left side:Apply;Projection|8.00|root||test.tasks.id;└─Selection|8.00|root||or(Column#10, Column#17)
+select t.id from tasks t where t.g=9 and (t.id in (select p.task_id from a join parts p on p.id=a.part_id) or t.id in (select p.task_id from b join parts p on p.id=b.part_id))
+=> RS 
+explain format='brief' select id from parts where task_id in (select part_id from b) or id=3 order by id
+=> RS           └─IndexRangeScan|10000.00|cop[tikv]|table:b, index:part_id(part_id)|range: decided by [eq(test.b.part_id, test.parts.task_id)], keep order:false, stats:pseudo;        └─Limit|10000.00|cop[tikv]||offset:0, count:1;      └─IndexReader|10000.00|root||index:Limit;    │ └─TableFullScan|10000.00|cop[tikv]|table:parts|keep order:true, stats:pseudo;    └─Limit(Probe)|10000.00|root||offset:0, count:1;    ├─TableReader(Build)|10000.00|root||data:TableFullScan;  └─Apply|10000.00|root||CARTESIAN left outer semi join, left side:TableReader;Projection|8000.00|root||test.parts.id;└─Selection|8000.00|root||or(Column#7, eq(test.parts.id, 3))
+select id from parts where task_id in (select part_id from b) or id=3 order by id
+=> RS 2;3
+explain format='brief' select id from tasks where id in (select task_id from parts where rand() < 0.5) or g=8
+=> RS       └─TableFullScan|10000.00|cop[tikv]|table:tasks|keep order:true, stats:pseudo;    │   └─IndexFullScan|10000.00|cop[tikv]|table:parts, index:task_id(task_id)|keep order:true, stats:pseudo;    │ └─IndexReader|10000.00|root||index:IndexFullScan;    └─TableReader(Probe)|10000.00|root||data:TableFullScan;    ├─Selection(Build)|8000.00|root||lt(rand(), 0.5);  └─MergeJoin|10000.00|root||left outer semi join, left side:TableReader, left key:test.tasks.id, right key:test.parts.task_id;Projection|8000.00|root||test.tasks.id;└─Selection|8000.00|root||or(Column#7, eq(test.tasks.g, 8))
+explain format='brief' select id from tasks where id in (select task_id from parts order by id limit 1) or g=8
+=> RS       └─IndexFullScan|10000.00|cop[tikv]|table:tasks, index:g(g)|keep order:false, stats:pseudo;    │     └─TableFullScan|100.99|cop[tikv]|table:parts|keep order:true, stats:pseudo;    │   └─Limit|1.00|cop[tikv]||offset:0, count:1;    │ └─TableReader|1.00|root||data:Limit;    └─IndexReader(Probe)|10000.00|root||index:IndexFullScan;    ├─Limit(Build)|1.00|root||offset:0, count:1;  └─HashJoin|10000.00|root||left outer semi join, left side:IndexReader, equal:[eq(test.tasks.id, test.parts.task_id)];Projection|8000.00|root||test.tasks.id;└─Selection|8000.00|root||or(Column#8, eq(test.tasks.g, 8))
+explain format='brief' select id from tasks where id in (select task_id from parts tablesample regions()) or g=8
+=> RS       └─TableSample|10000.00|root||;    │ └─TableFullScan|10000.00|cop[tikv]|table:tasks|keep order:false, stats:pseudo;    └─Projection(Probe)|100000000.00|root||test.parts.task_id;    ├─TableReader(Build)|10000.00|root||data:TableFullScan;  └─Apply|10000.00|root||left outer semi join, left side:TableReader, equal:[eq(test.tasks.id, test.parts.task_id)];Projection|8000.00|root||test.tasks.id;└─Selection|8000.00|root||or(Column#7, eq(test.tasks.g, 8))
+## parenthesised_group_by
+create table t_paren(a int, b int)
+insert into t_paren values (1, 1), (1, 2), (2, 1)
+set tidb_enable_new_only_full_group_by_check = 'off'
+select a+1, count(*) from t_paren group by (a+1)
+=> RS 2|2;3|1
+select a+1, count(*) from t_paren group by (a+1) with rollup
+=> RS 2|2;3|1;NULL|3
+select a+1 as x, count(*) from t_paren group by ((a+1)) with rollup
+=> RS 2|2;3|1;NULL|3
+select a + 1, grouping((a+1)), count(*) from t_paren group by (a+1) with rollup
+=> RS 2|0|2;3|0|1;NULL|1|3
+select a+1, count(*) from t_paren group by +(a+1)
+=> RS 2|2;3|1
+select a+2, count(*) from t_paren group by (a+1)
+=> ERR 1055 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t_paren.a' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+select b, count(*) from t_paren group by (a+1)
+=> ERR 1055 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t_paren.b' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+select Abs(a), count(*) from t_paren group by (abs(a))
+=> RS 1|2;2|1
+select a+1, count(*) from t_paren group by (a + 1) having (a+1) > 1 order by (a+1)
+=> ERR 1054 Unknown column 'a' in 'having clause'
+set tidb_enable_new_only_full_group_by_check = 'on'
+select a+1, count(*) from t_paren group by (a+1)
+=> RS 2|2;3|1
+select a+1, count(*) from t_paren group by (a+1) with rollup
+=> RS 2|2;3|1;NULL|3
+select a+1 as x, count(*) from t_paren group by ((a+1)) with rollup
+=> RS 2|2;3|1;NULL|3
+select a + 1, grouping((a+1)), count(*) from t_paren group by (a+1) with rollup
+=> RS 2|0|2;3|0|1;NULL|1|3
+select a+1, count(*) from t_paren group by +(a+1)
+=> RS 2|2;3|1
+select a+2, count(*) from t_paren group by (a+1)
+=> ERR 1055 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t_paren.a' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+select b, count(*) from t_paren group by (a+1)
+=> ERR 1055 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t_paren.b' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+select Abs(a), count(*) from t_paren group by (abs(a))
+=> RS 1|2;2|1
+select a+1, count(*) from t_paren group by (a + 1) having (a+1) > 1 order by (a+1)
+=> ERR 1054 Unknown column 'a' in 'having clause'

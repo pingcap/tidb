@@ -45,6 +45,8 @@ mod access_path_answers;
 mod admin_alter_ddl_job;
 mod affinity_tests;
 mod aggregates;
+mod add_unique_index_duplicates;
+mod alter_table_answers;
 mod analyzetest;
 mod batch_dml;
 mod chunk_allocator;

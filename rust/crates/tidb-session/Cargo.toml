@@ -193,6 +193,7 @@ serde.workspace = true
 futures.workspace = true
 prost.workspace = true
 tokio.workspace = true
+getrandom.workspace = true
 rand = "0.10"
 base64.workspace = true
 uuid = { version = "1", features = ["v4"] }

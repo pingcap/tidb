@@ -3602,7 +3602,7 @@ impl tidb_sqlexec::SqlExecutor for SystemSqlExecutor {
 /// Go `useCurrentSession` / `getInternalSession`'s `ExecOption` on the
 /// session a restricted statement runs on -- the snapshot, statistics
 /// version, analyze snapshot, DDL analyze and partition prune mode -- and
-/// their `clean`, which restores them (and clears the snapshot) afterwards.
+/// their `clean`, which restores them afterwards.
 pub(crate) fn with_exec_option<T>(
     session: &mut Session,
     option: &tidb_sqlexec::ExecOption,
@@ -3629,8 +3629,8 @@ fn with_exec_option_of<H, T>(
             .map_err(|error| -> tidb_sqlexec::SqlExecError { Box::new(SqlQueryError::from(error.to_mysql_error())) })
     };
     let previous = |session: &Session, name: &str| session.vars.get_system(name).unwrap_or_default();
-    let original_snapshot_ts = session.vars.snapshot_ts();
-    let original_snapshot_schema = session.snapshot_schema.clone();
+    let original_snapshot = (option.use_cur_session && option.snapshot_ts != 0)
+        .then(|| (session.vars.save_snapshot_state(), session.snapshot_schema.clone()));
     let original_ruv2 = session.last_ruv2_metrics.clone();
     let original_observation = if option.use_cur_session { session.statement_observation.take() } else { None };
     // The enclosing statement's pending fold warnings stay its own: Go runs
@@ -3681,9 +3681,13 @@ fn with_exec_option_of<H, T>(
     for (name, value) in [
         (TIDB_ANALYZE_VERSION, prev_stats_ver),
         (TIDB_ENABLE_ANALYZE_SNAPSHOT, prev_analyze_snapshot),
-        (TIDB_SNAPSHOT, String::new()),
         (TIDB_PARTITION_PRUNE_MODE, prev_prune_mode),
-    ] {
+    ]
+    .into_iter()
+    // Go `getInternalSession`'s clean clears the snapshot of the borrowed
+    // session; the current session gets its own state back below.
+    .chain((!option.use_cur_session).then(|| (TIDB_SNAPSHOT, String::new())))
+    {
         if let Err(error) = set(session, name, value) {
             tidb_logutil::bg_logger().error(
                 "restore restricted SQL session variable error",
@@ -3692,8 +3696,10 @@ fn with_exec_option_of<H, T>(
         }
     }
     if option.use_cur_session {
-        session.vars.restore_snapshot_ts(original_snapshot_ts);
-        session.snapshot_schema = original_snapshot_schema;
+        if let Some((state, schema)) = original_snapshot {
+            session.vars.restore_snapshot_state(state);
+            session.snapshot_schema = schema;
+        }
         session.last_ruv2_metrics = original_ruv2;
         session.statement_observation = original_observation;
     }

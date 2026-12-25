@@ -1597,6 +1597,19 @@ pub enum TempIndexValueFlag {
     NonDistinctDeleted = 3,
 }
 
+/// Go `tablecodec.TempIndexKeyTypeNone`: not a temporary-index write.
+pub const TEMP_INDEX_KEY_TYPE_NONE: u8 = 0;
+/// Go `tablecodec.TempIndexKeyTypeDelete`: written before reorg (delete-only
+/// or write-only); it shadows earlier entries on the same handle and merge
+/// drops it (the backfill snapshot already covers it).
+pub const TEMP_INDEX_KEY_TYPE_DELETE: u8 = b'd';
+/// Go `tablecodec.TempIndexKeyTypeBackfill`: written in write-reorganization
+/// with `BackfillStateRunning`; merge replays it onto the origin index.
+pub const TEMP_INDEX_KEY_TYPE_BACKFILL: u8 = b'b';
+/// Go `tablecodec.TempIndexKeyTypeMerge`: double-written in
+/// `BackfillStateReadyToMerge` or `BackfillStateMerging`; merge drops it.
+pub const TEMP_INDEX_KEY_TYPE_MERGE: u8 = b'm';
+
 /// One temporary-index history element.
 #[derive(Clone, Debug)]
 pub struct TempIndexValueElem<B = Vec<u8>> {

@@ -23,7 +23,6 @@ use tidb_session::domain::cluster_session_node::DomainSessions as _;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
 
 use crate::seams::{GcError, GcResult, GcRuleClient, GcSession, GcSessionFactory};
 use tidb_ddl::ddl_delete_range::DelRangeTask;
@@ -34,10 +33,6 @@ use tidb_sqlescape::SqlArg;
 use tidb_session::domain::cluster_session_node::SystemSqlExecutor;
 use tidb_domain_core::domain::Domain;
 use tidb_session::domain::session_api::SessionContext;
-
-/// How long one internal request to PD or TiKV may take before the worker
-/// gives up on it.
-const GC_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A started GC worker. Dropping it stops the worker (Go `GCWorker.Close`).
 pub struct NodeGcWorker {
@@ -69,7 +64,6 @@ pub fn gc_worker_deps<S: tidb_store_driver_txn::transaction::StoreClient + 'stat
         store.store().clone(),
         store.store().keyspace_meta().cloned(),
     ));
-    let pd_http_client = store.pd_http_client();
     GcWorkerDeps {
         store: client.clone(),
         pd: client.clone(),
@@ -84,7 +78,7 @@ pub fn gc_worker_deps<S: tidb_store_driver_txn::transaction::StoreClient + 'stat
                 .map_err(|error| error.to_string())
             }),
         )),
-        rules: Arc::new(NodeGcRules { pd_http_client }),
+        rules: Arc::new(NodeGcRules),
         // Go `extworkload.GetManagerFromStore(w.store)`.
         gcv2: tidb_extworkload::get_manager_from_store()
             .map(|manager| Arc::new(ExtWorkloadGcV2(manager)) as Arc<dyn crate::seams::GcV2Manager>),
@@ -307,19 +301,8 @@ impl GcSession for NodeGcSession<'_> {
     }
 }
 
-/// `infosync`'s placement and label rule calls, over the store's PD HTTP
-/// client.
-struct NodeGcRules {
-    pd_http_client: Option<tikv_client::pd_http::Client>,
-}
-
-impl NodeGcRules {
-    fn pd_http_client(&self) -> GcResult<&tikv_client::pd_http::Client> {
-        self.pd_http_client
-            .as_ref()
-            .ok_or_else(|| GcError::new("pd http client unavailable"))
-    }
-}
+/// `infosync`'s placement and label rule calls, over the node's managers.
+struct NodeGcRules;
 
 impl GcRuleClient for NodeGcRules {
     /// Go `infosync.DeleteTiFlashPlacementRules`.
@@ -328,13 +311,10 @@ impl GcRuleClient for NodeGcRules {
             .map_err(GcError::new)
     }
 
+    /// Go `infosync.PutRuleBundlesWithDefaultRetry`.
     fn put_rule_bundles(&self, bundles: Vec<tidb_placement::Bundle>) -> GcResult<()> {
-        tidb_ddl::placement_delivery::put_rule_bundles(
-            self.pd_http_client()?,
-            &bundles,
-            GC_RPC_TIMEOUT,
-        )
-        .map_err(gc_error)
+        tidb_domain_infosync::placement_manager::put_rule_bundles_with_default_retry(&bundles)
+            .map_err(GcError::new)
     }
 
     fn get_label_rules(

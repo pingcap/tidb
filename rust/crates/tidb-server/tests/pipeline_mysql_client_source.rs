@@ -5289,3 +5289,141 @@ fn a_handshake_response_out_of_sequence_is_answered_like_go() {
     assert_eq!(answer[4..], *b"\xff\x74\x1finvalid sequence, received 5 while expecting 1");
     worker.join().unwrap();
 }
+
+/// Reads one command's whole answer.
+fn drain_answer(reader: &mut PacketReader<TcpStream>) {
+    const MORE_RESULTS: u16 = 8;
+    loop {
+        let first = reader.read_packet().unwrap();
+        let status = match first[0] {
+            0xff => return,
+            0 => u16::from_le_bytes([first[3], first[4]]),
+            _ => {
+                // CLIENT_DEPRECATE_EOF: only the rows have a terminator.
+                let end = loop {
+                    let packet = reader.read_packet().unwrap();
+                    if packet[0] == 0xff {
+                        return;
+                    }
+                    if packet[0] == 0xfe && packet.len() < 9 {
+                        break packet;
+                    }
+                };
+                u16::from_le_bytes([end[3], end[4]])
+            }
+        };
+        if status & MORE_RESULTS == 0 {
+            return;
+        }
+    }
+}
+
+/// The value of one series of a counter vector.
+fn counter_value(name: &str, labels: &[(&str, &str)]) -> f64 {
+    prometheus::gather()
+        .iter()
+        .filter(|family| family.name() == name)
+        .flat_map(|family| family.get_metric())
+        .find(|metric| {
+            let pairs = metric.get_label();
+            pairs.len() == labels.len()
+                && labels.iter().all(|(name, value)| pairs.iter().any(|pair| pair.name() == *name && pair.value() == *value))
+        })
+        .map_or(0.0, |metric| metric.get_counter().get_value())
+}
+
+/// Go `TestAddQueryMetrics`: every command counts once in the query total and
+/// once under its SQL type, in the session's resource group.
+#[test]
+fn test_add_query_metrics() {
+    let node = serve_node(std::time::Duration::from_secs(10));
+    let (mut client, mut reader) = client_with_capabilities(node.address, 1 << 16);
+    run_write(&mut client, &mut reader, "create table test.query_total_test (id int primary key)");
+
+    let check = |client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, payload: &[u8], label: &str, result: &str, group: &str, sql_type: &str| {
+        let total = || counter_value("tidb_server_query_total", &[("type", label), ("result", result), ("resource_group", group)]);
+        let typed = || {
+            ["Select", "Insert", "Update", "Delete", "Replace", "Other"].map(|sql_type| {
+                let labels = [("type", label), ("result", result), ("resource_group", group), ("sql_type", sql_type)];
+                counter_value("tidb_server_query_by_sql_type_total", &labels)
+            })
+        };
+        let (total_before, mut want) = (total(), typed());
+        write_packet(client, 0, payload);
+        reader.set_sequence(1);
+        let statement = if payload[0] == COM_STMT_PREPARE { Some(reader.read_packet().unwrap()) } else { None };
+        match &statement {
+            // The column and parameter definitions.
+            Some(answer) => {
+                assert_eq!(answer[0], 0, "{answer:?}");
+                for _ in 0..answer[5] + answer[7] {
+                    reader.read_packet().unwrap();
+                }
+            }
+            None => drain_answer(reader),
+        }
+        // The command is counted after its answer is sent.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while total() == total_before {
+            assert!(std::time::Instant::now() < deadline, "{label}/{result}/{group} not counted");
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
+        }
+        let slot = ["Select", "Insert", "Update", "Delete", "Replace", "Other"].iter().position(|name| *name == sql_type);
+        want[slot.unwrap()] += 1.0;
+        while typed() != want {
+            assert!(std::time::Instant::now() < deadline, "{payload:?} {sql_type}: {:?}, want {want:?}", typed());
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(total(), total_before + 1.0, "{label}/{result}/{group}");
+        statement.map(|answer| u32::from_le_bytes(answer[1..5].try_into().unwrap()))
+    };
+    let with_code = |code: u8, sql: &str| [&[code][..], sql.as_bytes()].concat();
+    let execute = |id: u32| [&[COM_STMT_EXECUTE][..], &id.to_le_bytes(), &[0, 1, 0, 0, 0]].concat();
+
+    for (sql, result, sql_type) in [
+        ("select id from test.query_total_test", "OK", "Select"),
+        ("select 1 union all select 2", "OK", "Select"),
+        ("select 1 intersect select 1", "OK", "Select"),
+        ("select 1 except select 2", "OK", "Select"),
+        ("select missing_col from test.query_total_test", "Error", "Select"),
+        ("select from", "Error", "Other"),
+        ("select 1; insert into test.query_total_test values (1)", "OK", "Other"),
+        ("insert into test.query_total_test values (3)", "OK", "Insert"),
+        ("update test.query_total_test set id = 4 where id = 3", "OK", "Update"),
+        ("replace into test.query_total_test values (4)", "OK", "Replace"),
+        ("delete from test.query_total_test where id = 4", "OK", "Delete"),
+        ("set @a = 1", "OK", "Other"),
+    ] {
+        check(&mut client, &mut reader, &with_code(COM_QUERY, sql), "Query", result, "default", sql_type);
+    }
+    // Commands with no bound counter.
+    check(&mut client, &mut reader, &[5], "5", "Error", "default", "Other");
+    check(&mut client, &mut reader, &[32], "32", "Error", "default", "Other");
+
+    // A prepared statement counts as itself, its PREPARE as Other.
+    let insert = with_code(COM_STMT_PREPARE, "insert into test.query_total_test values (2)");
+    let insert = check(&mut client, &mut reader, &insert, "StmtPrepare", "OK", "default", "Other").unwrap();
+    check(&mut client, &mut reader, &execute(insert), "StmtExecute", "OK", "default", "Insert");
+    check(&mut client, &mut reader, &execute(insert), "StmtExecute", "Error", "default", "Insert");
+    check(&mut client, &mut reader, &execute(0), "StmtExecute", "Error", "default", "Other");
+    let union = with_code(COM_STMT_PREPARE, "select 1 union all select 2");
+    let union = check(&mut client, &mut reader, &union, "StmtPrepare", "OK", "default", "Other").unwrap();
+    check(&mut client, &mut reader, &execute(union), "StmtExecute", "OK", "default", "Select");
+
+    // Another resource group; a text EXECUTE counts as what it runs.
+    run_write(&mut client, &mut reader, "create resource group query_total_test RU_PER_SEC = UNLIMITED");
+    run_write(&mut client, &mut reader, "set resource group query_total_test");
+    run_write(&mut client, &mut reader, "prepare query_total_read from 'select id from test.query_total_test'");
+    run_write(&mut client, &mut reader, "prepare query_total_set_operation from 'select 1 union all select 2'");
+    for (sql, result, sql_type) in [
+        ("execute query_total_read", "OK", "Select"),
+        ("execute query_total_set_operation", "OK", "Select"),
+        ("execute missing_statement", "Error", "Other"),
+    ] {
+        check(&mut client, &mut reader, &with_code(COM_QUERY, sql), "Query", result, "query_total_test", sql_type);
+    }
+    check(&mut client, &mut reader, &execute(insert), "StmtExecute", "Error", "query_total_test", "Insert");
+    drop((client, reader));
+    node.shutdown.shutdown();
+    node.server.join().unwrap();
+}

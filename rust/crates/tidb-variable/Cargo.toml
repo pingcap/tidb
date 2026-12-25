@@ -51,6 +51,7 @@ tidb-stmtctx = { path = "../tidb-stmtctx" }
 tidb-config = { path = "../tidb-config" }
 tidb-config-deploymode = { path = "../tidb-config-deploymode" }
 tidb-datatype = { path = "../tidb-datatype" }
+tidb-dxf = { path = "../tidb-dxf" }
 tidb-hack = { path = "../tidb-hack" }
 tidb-model = { path = "../tidb-model" }
 tidb-mysql = { path = "../tidb-mysql" }

@@ -140,6 +140,10 @@ set_global! {
         s.parse::<i32>().ok().filter(|cnt| *cnt > 0)
             .unwrap_or(tidb_vardef::defaults::DEF_TIDB_DDL_REORG_WORKER_COUNT as i32),
     );
+    set_tidb_ddl_reorg_task_concurrency_limit => |s| tidb_vardef::DDL_REORG_TASK_CONCURRENCY_LIMIT
+        .store(s.parse().unwrap_or(0), SeqCst);
+    set_tidb_dxf_task_concurrency_limit => |s| tidb_vardef::DXF_TASK_CONCURRENCY_LIMIT
+        .store(s.parse().unwrap_or(0), SeqCst);
     set_tidb_ddl_reorg_batch_size => |s| tidb_vardef::set_ddl_reorg_batch_size(
         s.parse::<i32>().ok().filter(|cnt| *cnt > 0)
             .unwrap_or(tidb_vardef::defaults::DEF_TIDB_DDL_REORG_BATCH_SIZE as i32),

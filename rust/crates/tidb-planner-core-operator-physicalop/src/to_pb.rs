@@ -647,12 +647,12 @@ impl crate::PhysicalCTESink {
         let field_types = schema_field_types(plan, store_type)?;
         Ok(tipb::Executor {
             tp: Some(tipb::ExecType::TypeCteSink as i32),
+            // The coordinator fills the two counts per task before dispatch.
             cte_sink: Some(Box::new(tipb::CteSink {
                 cte_id: self.id_for_storage as u32,
-                cte_source_num: self.cte_source_num,
-                cte_sink_num: self.cte_sink_num,
                 child: Some(child),
                 field_types,
+                ..tipb::CteSink::default()
             })),
             executor_id: Some(executor_id(plan)),
             ..go_executor()
@@ -667,11 +667,11 @@ impl crate::PhysicalCTESource {
         let field_types = schema_field_types(plan, store_type)?;
         Ok(tipb::Executor {
             tp: Some(tipb::ExecType::TypeCteSource as i32),
+            // The coordinator fills the two counts per task before dispatch.
             cte_source: Some(tipb::CteSource {
                 cte_id: self.id_for_storage as u32,
-                cte_source_num: self.cte_source_num,
-                cte_sink_num: self.cte_sink_num,
                 field_types,
+                ..tipb::CteSource::default()
             }),
             executor_id: Some(executor_id(plan)),
             ..go_executor()

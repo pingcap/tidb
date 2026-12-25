@@ -146,6 +146,10 @@ impl QuerySession for Session {
         Some(std::sync::Arc::clone(Session::sql_cpu_usages(self)))
     }
 
+    fn prepared_stmt_by_name(&self, name: &str) -> Option<&tidb_ast::Stmt> {
+        Session::prepared_stmt_by_name(self, name)
+    }
+
     fn metrics_resource_group(&self) -> &str {
         self.current_resource_group()
     }

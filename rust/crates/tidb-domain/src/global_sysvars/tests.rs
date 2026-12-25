@@ -451,12 +451,16 @@ mod session_vars {
             let names: Vec<&str> = states.keys().rev().copied().collect();
             for _ in 0..20 {
                 let mut dest = session_vars();
+                let saved = dest.save_snapshot_state();
                 dest.set_system("time_zone", "-07:00".to_owned()).unwrap();
                 for variable in tidb_variable::sysvar::order_by_dependency(&names) {
                     dest.set_system(&variable, states[variable.as_str()].clone()).unwrap();
                 }
                 assert_eq!(dest.snapshot_ts(), source.snapshot_ts(), "{name}");
                 assert_eq!(dest.txn_read_ts(), source.txn_read_ts(), "{name}");
+                dest.restore_snapshot_state(saved);
+                assert_eq!(dest.get_system("tidb_snapshot").unwrap(), "");
+                assert_eq!((dest.snapshot_ts(), dest.txn_read_ts()), (0, 0));
             }
         }
     }

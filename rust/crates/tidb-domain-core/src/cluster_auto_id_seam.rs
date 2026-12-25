@@ -191,7 +191,8 @@ where
     fn rebuild_allocators(&self, table_id: i64, action: tidb_model::ActionType) {
         let kinds: &[AutoIdKind] = match action {
             tidb_model::ActionType::ACTION_REBASE_AUTO_RANDOM_BASE => &[AutoIdKind::AutoRandom],
-            tidb_model::ActionType::ACTION_RECOVER_TABLE
+            tidb_model::ActionType::ACTION_MODIFY_TABLE_AUTO_IDCACHE
+            | tidb_model::ActionType::ACTION_RECOVER_TABLE
             | tidb_model::ActionType::ACTION_REPAIR_TABLE
             | tidb_model::ActionType::ACTION_EXCHANGE_TABLE_PARTITION
             | tidb_model::ActionType::ACTION_RECOVER_SCHEMA => {

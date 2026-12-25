@@ -831,8 +831,53 @@ struct DynamicSysVars {
     names: HashMap<&'static str, usize>,
 }
 
+impl DynamicSysVars {
+    fn register(&mut self, sys_var: SysVar) {
+        let def: &'static SysVarDef = Box::leak(Box::new(sys_var.def.clone()));
+        let index = SYS_VARS.len() + self.vars.len();
+        self.vars.push(Some(sys_var));
+        self.defs.push(Some(def));
+        self.names.insert(def.name, index);
+    }
+}
+
 static DYNAMIC_SYS_VARS: std::sync::LazyLock<RwLock<DynamicSysVars>> =
-    std::sync::LazyLock::new(RwLock::default);
+    std::sync::LazyLock::new(|| {
+        let mut registered = DynamicSysVars::default();
+        for def in classic_task_concurrency_vars() {
+            registered.register(SysVar { def, require_dynamic_privileges: None });
+        }
+        RwLock::new(registered)
+    });
+
+/// Go `classicTaskConcurrencyVars`: the kernel type decides whether they
+/// exist, so they join the registry when it is built.
+fn classic_task_concurrency_vars() -> Vec<SysVarDef> {
+    if tidb_config_kerneltype::is_next_gen() {
+        return Vec::new();
+    }
+    let limit = |name, max_value, set_global| SysVarDef {
+        name,
+        scope: SCOPE_GLOBAL,
+        value: "0",
+        var_type: TypeFlag::Unsigned,
+        max_value,
+        set_global: Some(set_global),
+        ..SysVarDef::PLACEHOLDER
+    };
+    vec![
+        limit(
+            tidb_vardef::tidb_vars::TIDB_DDL_REORG_TASK_CONCURRENCY_LIMIT,
+            tidb_vardef::defaults::MAX_DDL_REORG_TASK_CONCURRENCY,
+            process_hooks::set_tidb_ddl_reorg_task_concurrency_limit as _,
+        ),
+        limit(
+            tidb_vardef::tidb_vars::TIDB_DXF_TASK_CONCURRENCY_LIMIT,
+            tidb_dxf::MAX_CONCURRENT_TASK_UPPER_BOUND as u64,
+            process_hooks::set_tidb_dxf_task_concurrency_limit as _,
+        ),
+    ]
+}
 
 fn dynamic_sys_vars() -> tidb_goruntime::sync::RwLockReadGuard<'static, DynamicSysVars> {
     DYNAMIC_SYS_VARS.read().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -845,12 +890,7 @@ fn dynamic_sys_vars_mut() -> tidb_goruntime::sync::RwLockWriteGuard<'static, Dyn
 /// Go `RegisterSysVar`: adds a variable to the registry. Its entry lives as
 /// long as the process (an unregistered one only leaves the name map).
 pub fn register_sys_var(sys_var: SysVar) {
-    let mut registered = dynamic_sys_vars_mut();
-    let def: &'static SysVarDef = Box::leak(Box::new(sys_var.def.clone()));
-    let index = SYS_VARS.len() + registered.vars.len();
-    registered.vars.push(Some(sys_var));
-    registered.defs.push(Some(def));
-    registered.names.insert(def.name, index);
+    dynamic_sys_vars_mut().register(sys_var);
 }
 
 /// Go `UnregisterSysVar`.

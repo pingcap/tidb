@@ -1279,35 +1279,47 @@ fn is_null_to_not_null_change(old: &tidb_model::ColumnInfo, new: &tidb_model::Co
 /// Go `preserveOriginDefaultValue`: `old_col`'s origin default value is
 /// kept when MODIFY COLUMN reuses existing row storage without rewriting
 /// rows.
-fn preserve_origin_default_value(new_col: &mut tidb_model::ColumnInfo, old_col: &tidb_model::ColumnInfo) {
+fn preserve_origin_default_value(new_col: &mut tidb_model::ColumnInfo, old_col: &tidb_model::ColumnInfo) -> Result<(), DdlPlanError> {
     new_col.origin_default_value = old_col.origin_default_value.clone();
     new_col.origin_default_value_bit = old_col.origin_default_value_bit.clone();
     new_col.version = old_col.version;
     if new_col.get_origin_default_value().is_nil() || old_col.field_type == new_col.field_type {
-        return;
+        return Ok(());
     }
-    // If the old origin default does not fit the narrowed target type
-    // (possible only when no row depends on it, otherwise data validation
-    // would have failed), clear it so coprocessor scans do not emit
-    // truncation warnings when encoding defaults. Go evaluates it under
-    // `newReorgExprCtx` with truncation as an error.
-    if !origin_default_fits(new_col) {
-        new_col.origin_default_value = tidb_model::GoAny::nil();
-        new_col.origin_default_value_bit = Default::default();
+    let string_storage = tidb_ddl_build::modify_column_change::is_string_storage_type;
+    if string_storage(old_col.field_type.code()) && string_storage(new_col.field_type.code()) {
+        // Older versions could leave an oversized origin default after
+        // narrowing. Decode it as SELECT would, then enforce the target
+        // length strictly.
+        let value = tidb_table::origin_default::origin_default(old_col, "").map_err(DdlPlanError::from_mysql_error)?;
+        if let Some(converted) = convert_origin_default_strictly(&value, new_col) {
+            new_col.origin_default_value =
+                tidb_model::ColumnDefaultValue::string_bytes(converted.to_bytes().unwrap_or_default()).into();
+            return Ok(());
+        }
+    } else if tidb_table::origin_default::materialise(new_col, &new_col.get_origin_default_value(), "", None)
+        .is_ok_and(|value| convert_origin_default_strictly(&value, new_col).is_some())
+    {
+        return Ok(());
     }
+    // A narrowed type can exclude an unused origin default. Data validation
+    // already checked every row that still depends on it.
+    new_col.origin_default_value = tidb_model::GoAny::nil();
+    new_col.origin_default_value_bit = Default::default();
+    Ok(())
 }
 
-/// Go `table.GetColOriginDefaultValue` under `newReorgExprCtx`
-/// (`DefaultStmtFlags`, `ModeNone`) with truncation raised as an error:
-/// whether the column's origin default converts to its type.
-fn origin_default_fits(col: &tidb_model::ColumnInfo) -> bool {
-    let Ok(datum) = tidb_table::origin_default::materialise(col, &col.get_origin_default_value(), "", None) else {
-        return false;
-    };
+/// `value` cast to `col`'s type under Go `newReorgExprCtx`
+/// (`DefaultStmtFlags`, `ModeNone`) with truncation raised as an error;
+/// `None` when it does not fit.
+fn convert_origin_default_strictly(
+    value: &tidb_datatype::Datum,
+    col: &tidb_model::ColumnInfo,
+) -> Option<tidb_datatype::Datum> {
     let flags = tidb_datatype::ConversionFlags::from_bits(
         tidb_datatype::ConversionFlags::ALLOW_NEGATIVE_TO_UNSIGNED | tidb_datatype::ConversionFlags::IGNORE_ZERO_DATE_ERR,
     );
-    datum
+    value
         .convert_to_in_context(
             &col.field_type,
             &tidb_datatype::ConversionContext::new(
@@ -1317,7 +1329,9 @@ fn origin_default_fits(col: &tidb_model::ColumnInfo) -> bool {
             ),
             tidb_datatype::SessionTimeZone::utc_ref(),
         )
-        .is_ok_and(|converted| converted.error.is_none())
+        .ok()
+        .filter(|converted| converted.error.is_none())
+        .map(|converted| converted.value)
 }
 
 /// Go `checkColumnAlreadyExists`.
@@ -1455,6 +1469,7 @@ fn plan_modify_column_step(
     step
 }
 
+/// The body of Go `onModifyColumn`; its deferred failpoint is the caller's.
 fn plan_modify_column_step_with_args(
     txn: &mut JobTxn<'_>,
     catalog: &SessionExtendedInfoSchema,
@@ -1579,8 +1594,32 @@ fn plan_modify_column_step_with_args(
     )
     .map_err(|error| cancel_ddl_job(active, error))?;
     if !resolved_modify_type {
-        tidb_ddl_build::modify_column_change::analyze_modify_column(&target.info, &old, &new)
-            .map_err(|error| cancel_ddl_job(active, modify_column_analysis_error(error)))?;
+        let no_reorg = matches!(args.modify_column_type, modify_type::NO_REORG | modify_type::NO_REORG_WITH_CHECK);
+        let error = match tidb_ddl_build::modify_column_change::analyze_modify_column(&target.info, &old, &new) {
+            Err(error) => Some(modify_column_analysis_error(error)),
+            Ok(change)
+                if no_reorg
+                    && !tidb_ddl_build::modify_column_change::can_resume_without_reorg(
+                        &old,
+                        args.modify_column_type,
+                        change,
+                    ) =>
+            {
+                Some(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::from_terror(
+                    &tidb_dbterror::ERR_UNSUPPORTED_MODIFY_COLUMN.gen_with_stack_by_args(&[
+                        "the saved plan cannot safely reuse existing rows, please retry the DDL".into(),
+                    ]),
+                )))
+            }
+            Ok(_) => None,
+        };
+        if let Some(error) = error {
+            if no_reorg && has_modify_flag(&old) {
+                active.job.state = JobState::ROLLINGBACK;
+                return Err(error);
+            }
+            return Err(cancel_ddl_job(active, error));
+        }
     }
     check_column_referenced_by_partial_condition(&target.info, new.name.original())
         .map_err(|error| cancel_ddl_job(active, error))?;
@@ -1894,7 +1933,7 @@ fn adjust_table_info_after_modify_column(
     let mut new = new.clone_like_go();
     new.offset = old_offset;
     new.state = old_state;
-    preserve_origin_default_value(&mut new, &old.read());
+    preserve_origin_default_value(&mut new, &old.read())?;
     let table_name = info.name.original().to_owned();
     if let tidb_ast::ColumnPosition::After(anchor) = position {
         if anchor.last().is_some_and(|name| name.go_to_lower() == old_name.lowercase()) {
@@ -3020,7 +3059,7 @@ fn do_modify_column_index_reorg(
                 (old.field_type.clone(), old.name.clone(), old.id, old.offset)
             };
             let mut replaced = new.clone_like_go();
-            preserve_origin_default_value(&mut replaced, &target.old.read());
+            preserve_origin_default_value(&mut replaced, &target.old.read())?;
             replaced.changing_field_type = Some(GoShared::new(old_type));
             replaced.offset = old_offset;
             replaced.id = old_id;
@@ -3745,7 +3784,7 @@ fn build_check_sql_from_modify_column(
                 "{length_func}({check_col_name}) > {}",
                 changing_col.field_type.flen()
             ));
-            if old_tp == FieldTypeCode::Varchar && changing_tp == FieldTypeCode::String {
+            if tidb_ddl_build::modify_column_change::needs_trailing_space_check(old_col, changing_col) {
                 conditions.push(format!("{check_col_name} LIKE '% '"));
             }
         }

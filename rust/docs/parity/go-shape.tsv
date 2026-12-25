@@ -20,12 +20,11 @@ long	tidb-ddl-build::merge_temp_index_batch	171
 long	tidb-ddl-build::update_column_batch	179
 long	tidb-ddl::build_alter_table_spec	873
 long	tidb-ddl::check_modify_generated_column	176
-long	tidb-ddl::commit_cluster_ddl_phase	229
+long	tidb-ddl::commit_cluster_ddl_phase	210
 long	tidb-ddl::dispatch_persisted_action	245
 long	tidb-ddl::new_with_min_job_id_refresher	170
 long	tidb-ddl::on_rename_table	213
 long	tidb-ddl::on_reorganize_partition	524
-long	tidb-ddl::plan_modify_column_step_with_args	210
 long	tidb-ddl::plan_persisted_add_index_job_step	158
 long	tidb-ddl::plan_persisted_alter_table_job_step	808
 long	tidb-ddl::plan_persisted_check_constraint_job_step	374
@@ -35,7 +34,7 @@ long	tidb-ddl::recover_table_by_job_or_name	168
 long	tidb-ddl::reorg_add_index	191
 long	tidb-ddl::reorganize_partitions_job	219
 long	tidb-ddl::run_local_reorg	253
-long	tidb-ddl::transit_one_job_step_and_wait_sync	177
+long	tidb-ddl::transit_one_job_step_and_wait_sync	162
 long	tidb-domain-core::new	156
 long	tidb-execdetails::fmt	183
 long	tidb-executor-join::build_table	178
@@ -102,7 +101,7 @@ long	tidb-planner-core-operator-logicalop::predicate_push_down_local	233
 long	tidb-planner-core-operator-physicalop::adjust_three_stage_multi_distinct_with_group_ndv_skew_ratio	209
 long	tidb-planner-core-operator-physicalop::build_final_mode_aggregation_of	214
 long	tidb-planner-core-operator-physicalop::build_index_look_up_task	162
-long	tidb-planner-core-operator-physicalop::clone_shallow	466
+long	tidb-planner-core-operator-physicalop::clone_shallow	462
 long	tidb-planner-core-operator-physicalop::convert_expanded_to_root_task	250
 long	tidb-planner-core-operator-physicalop::get_stream_aggs	169
 long	tidb-planner-core-operator-physicalop::go_node_memory_usage	195

@@ -223,7 +223,9 @@ impl TaskManager {
             holders(states.len())
         );
         let mut args = state_args(states);
-        args.push(Arg::Int(get_max_concurrent_task() as i64 * 2));
+        let limit = (get_max_concurrent_task() as i64)
+            .max(i64::from(tidb_vardef::DXF_TASK_CONCURRENCY_LIMIT.load(std::sync::atomic::Ordering::SeqCst)));
+        args.push(Arg::Int(limit * 2));
         let rows = self.execute_sql_with_new_session(ctx, &sql, &sql_args(&args))?;
         Ok(rows.iter().map(|row| row2_task_basic(row)).collect())
     }

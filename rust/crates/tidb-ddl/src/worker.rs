@@ -29,7 +29,7 @@ pub use executor::ExecutorStore;
 
 use tidb_ddl_build::partition_reorg::KvTablePartitionReorg;
 use tidb_ddl_build::table_backfill::KvTableBackfill;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tidb_goruntime::chan::{unbounded, Receiver, Sender};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex};
@@ -913,33 +913,46 @@ const GENERAL_WORKER_CNT: usize = 10;
 /// Go `reorgWorkerCnt`.
 const REORG_WORKER_CNT: usize = 10;
 
-/// Go `workerPool`'s capacity: the workers of one job type not running a
-/// job.
+/// Go `workerPool`: how many workers of one job type may run a job. A worker
+/// is a thread of its own here, so the pool holds no idle ones and a lower
+/// limit leaves the running ones alone, as Go's pool that only grows.
 #[derive(Debug)]
 struct WorkerPool {
-    available: std::sync::atomic::AtomicUsize,
+    default_capacity: usize,
+    /// The admission limit, read and written only by the scheduler.
+    limit: AtomicUsize,
+    running: AtomicUsize,
 }
 
 impl WorkerPool {
     fn new(size: usize) -> Arc<Self> {
         Arc::new(Self {
-            available: std::sync::atomic::AtomicUsize::new(size),
+            default_capacity: size,
+            limit: AtomicUsize::new(size),
+            running: AtomicUsize::new(0),
         })
     }
 
     /// Go `available`.
     fn available(&self) -> usize {
-        self.available.load(Ordering::Acquire)
+        self.limit
+            .load(Ordering::Acquire)
+            .saturating_sub(self.running.load(Ordering::Acquire))
+    }
+
+    /// Go `resize`.
+    fn resize(&self, limit: usize) {
+        self.limit.store(self.default_capacity.max(limit), Ordering::Release);
     }
 
     /// Go `get`: only the scheduler takes workers, after `available`.
     fn get(&self) {
-        self.available.fetch_sub(1, Ordering::AcqRel);
+        self.running.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Go `put`.
     fn put(&self) {
-        self.available.fetch_add(1, Ordering::AcqRel);
+        self.running.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -1312,6 +1325,9 @@ where
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeLoadAndDeliverJobs", &mut ());
             // Go `loadAndDeliverJobs`: nothing is loaded while both pools
             // are exhausted.
+            reorg_worker_pool.resize(
+                usize::try_from(tidb_vardef::DDL_REORG_TASK_CONCURRENCY_LIMIT.load(Ordering::SeqCst)).unwrap_or(0),
+            );
             let exhausted = reorg_worker_pool.available() == 0
                 && general_ddl_worker_pool.available() == 0;
             if se.is_none() {
@@ -1474,6 +1490,7 @@ where
                                 condvar.notify_all();
                                 drop(generation);
                                 pool.put();
+                                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterDDLWorkerReturned", &mut { reorg_job });
                             }
                         });
                         match worker {
@@ -2319,6 +2336,31 @@ fn local_ddl_owner(owner_id: String, authority_id: u64) -> tidb_owner::MockManag
         Some(&store_id),
         DDL_OWNER_KEY,
     )
+}
+
+#[cfg(test)]
+mod worker_pool_tests {
+    use super::WorkerPool;
+
+    /// Go `TestDDLWorkerPool` (`pkg/ddl/ddl_workerpool_test.go`): a lower
+    /// limit admits no new worker until enough running ones have returned.
+    #[test]
+    fn test_ddl_worker_pool() {
+        let pool = WorkerPool::new(1);
+        pool.resize(2);
+        pool.get();
+        pool.get();
+        assert_eq!(pool.available(), 0);
+        pool.resize(0);
+        pool.put();
+        assert_eq!(pool.available(), 0);
+        pool.put();
+        assert_eq!(pool.available(), 1);
+        pool.resize(0);
+        assert_eq!(pool.available(), 1);
+        pool.resize(2);
+        assert_eq!(pool.available(), 2);
+    }
 }
 
 #[cfg(test)]

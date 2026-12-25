@@ -5489,6 +5489,10 @@ fn test_history_read_in_txn() {
     }
     let ts1 = session.current_tso().value() as u64;
     rows(&mut session, "ROLLBACK");
+    // Go `@a`: a time after the first version and before the second.
+    for sql in ["DO SLEEP(0.002)", "SET @a = NOW(6)", "DO SLEEP(0.002)"] {
+        rows(&mut session, sql);
+    }
     rows(&mut session, "CREATE TABLE his_t1 (id INT PRIMARY KEY, v INT)");
     rows(&mut session, "UPDATE his_t0 SET v=11");
     rows(&mut session, "BEGIN");
@@ -5500,6 +5504,19 @@ fn test_history_read_in_txn() {
         Arc::new(tidb_sqlexec::exec_option_use_cur_session) as tidb_sqlexec::OptionFuncAlias,
         tidb_sqlexec::exec_option_with_snapshot(ts2),
     ];
+    const QUERY: &str = "select v from his_t0 where id=1";
+    let restricted = |session: &mut Session, options: &[tidb_sqlexec::OptionFuncAlias]| {
+        displayed(session.execute_restricted_sql(&tidb_sqlexec::BackgroundContext, options, QUERY, &[]).unwrap().0)
+    };
+    // A separate snapshot must leave the caller's one-shot stale read pending.
+    rows(&mut session, "SET @@tx_read_ts = @a");
+    assert_eq!(restricted(&mut session, &options), [["11"]]);
+    assert_eq!(displayed(rows(&mut session, QUERY)), [["10"]]);
+    assert_eq!(displayed(rows(&mut session, QUERY)), [["12"]]);
+    // Without a snapshot override the restricted read itself consumes tx_read_ts.
+    rows(&mut session, "SET @@tx_read_ts = @a");
+    assert_eq!(restricted(&mut session, &options[..1]), [["10"]]);
+    assert_eq!(displayed(rows(&mut session, QUERY)), [["12"]]);
     for isolation in ["none", "optimistic", "REPEATABLE-READ", "READ-COMMITTED"] {
         for set_snapshot_before_txn in [false, true] {
             rows(&mut session, "ROLLBACK");
@@ -5550,9 +5567,9 @@ fn test_history_read_in_txn() {
                 )
                 .is_err());
             assert_eq!(session.vars.snapshot_ts(), ts1);
-            // Go useCurrentSession's clean clears the system-variable text
-            // before restoring SnapshotTS, even when ParseWithParams fails.
-            assert_eq!(session.vars.get_system(tidb_vardef::tidb_vars::TIDB_SNAPSHOT).unwrap(), "");
+            // The system-variable text comes back too, even when
+            // ParseWithParams fails.
+            assert_eq!(displayed(rows(&mut session, &format!("select @@tidb_snapshot = '{ts1}'"))), [["1"]]);
             assert!(session
                 .execute_restricted_sql(
                     &tidb_sqlexec::BackgroundContext,

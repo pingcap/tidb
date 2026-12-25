@@ -387,16 +387,17 @@ impl LitBackendCtx {
     }
 }
 impl ResourceTracker for LitBackendCtx {
-    fn get_disk_usage(&self) -> u64 {
-        check_disk_quota(self.backend.as_ref(), i64::MAX).2 as u64
+    fn get_disk_usage(&self) -> (u64, u64) {
+        let (_, _, disk_used, mem_used) = check_disk_quota(self.backend.as_ref(), i64::MAX);
+        (disk_used as u64, mem_used as u64)
     }
 }
 struct BackendTracker(std::sync::Weak<LitBackendCtx>);
 impl ResourceTracker for BackendTracker {
-    fn get_disk_usage(&self) -> u64 {
+    fn get_disk_usage(&self) -> (u64, u64) {
         self.0
             .upgrade()
-            .map_or(0, |bc| ResourceTracker::get_disk_usage(bc.as_ref()))
+            .map_or((0, 0), |bc| ResourceTracker::get_disk_usage(bc.as_ref()))
     }
 }
 impl Drop for LitBackendCtx {
@@ -444,7 +445,7 @@ pub trait BackendCtx: Send + Sync {
         table: &tidb_model::TableInfo,
     ) -> Result<()>;
     /// Go `BackendCtx.GetDiskUsage`.
-    fn get_disk_usage(&self) -> u64;
+    fn get_disk_usage(&self) -> (u64, u64);
     /// Go `BackendCtx.Close`.
     fn close(&self);
 }
@@ -501,7 +502,7 @@ impl BackendCtx for LitBackendCtx {
     ) -> Result<()> {
         LitBackendCtx::collect_remote_duplicate_rows(self, ctx, index_id, table)
     }
-    fn get_disk_usage(&self) -> u64 {
+    fn get_disk_usage(&self) -> (u64, u64) {
         ResourceTracker::get_disk_usage(self)
     }
     fn close(&self) {

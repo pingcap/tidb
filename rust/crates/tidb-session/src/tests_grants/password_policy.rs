@@ -73,7 +73,7 @@ fn validate_password_enforces_account_writes_and_scores_sql_values() {
     );
     assert!(registry
         .auth_string("sha2-policy", "%")
-        .is_some_and(|value| value.starts_with("$A$005$")));
+        .is_some_and(|value| value.starts_with("$A$00A$")));
 
     session
         .run("CREATE USER 'operator'@'%' IDENTIFIED BY '!Abc87654321'")

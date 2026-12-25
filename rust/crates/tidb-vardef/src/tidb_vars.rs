@@ -673,6 +673,12 @@ pub const TIDB_BACK_OFF_WEIGHT: &str = "tidb_backoff_weight";
 /// TiDBDDLReorgWorkerCount defines the count of ddl reorg workers.
 /// Go `TiDBDDLReorgWorkerCount`.
 pub const TIDB_DDL_REORG_WORKER_COUNT: &str = "tidb_ddl_reorg_worker_cnt";
+/// TiDBDDLReorgTaskConcurrencyLimit raises the number of concurrent DDL reorg jobs.
+/// Go `TiDBDDLReorgTaskConcurrencyLimit`.
+pub const TIDB_DDL_REORG_TASK_CONCURRENCY_LIMIT: &str = "tidb_ddl_reorg_task_concurrency_limit";
+/// TiDBDXFTaskConcurrencyLimit raises the number of concurrent DXF tasks of all types.
+/// Go `TiDBDXFTaskConcurrencyLimit`.
+pub const TIDB_DXF_TASK_CONCURRENCY_LIMIT: &str = "tidb_dxf_task_concurrency_limit";
 /// TiDBDDLFlashbackConcurrency defines the count of ddl flashback workers.
 /// Go `TiDBDDLFlashbackConcurrency`.
 pub const TIDB_DDL_FLASHBACK_CONCURRENCY: &str = "tidb_ddl_flashback_concurrency";

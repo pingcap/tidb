@@ -327,6 +327,15 @@ fn test_get_modify_column_type() {
         ("varchar(20) collate utf8_unicode_ci", "char(10) collate utf8mb4_bin", true, modify_type::REORG),
         // Go master `TestModifyColumnPreserveOriginDefault/indexReorgPreservesOriginDefault`.
         ("char(10) collate utf8mb4_bin", "varchar(20) collate utf8mb4_bin", true, modify_type::INDEX_REORG),
+        // Go master 1d17b261ec: floating point, padding and string storage.
+        ("float(5,2)", "float(6,4)", true, modify_type::REORG),
+        ("double(5,2)", "double(7,4)", false, modify_type::NO_REORG),
+        ("double", "double(25,2)", false, modify_type::REORG),
+        ("tinytext", "char(255)", false, modify_type::REORG),
+        ("tinyblob", "binary(255)", false, modify_type::REORG),
+        ("binary(4)", "binary(4)", false, modify_type::NO_REORG),
+        ("char(10) collate utf8mb4_bin", "tinytext collate utf8mb4_bin", false, modify_type::NO_REORG),
+        ("binary(8)", "varbinary(10)", true, modify_type::NO_REORG),
     ];
     let non_strict_cases = [
         ("bigint", "int", false, modify_type::REORG),

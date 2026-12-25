@@ -30,11 +30,10 @@ use tidb_store_driver_txn::txn_error::extract_key_exists_err_from_index;
 use tidb_table::tables::index_entries::convert_handle;
 use tidb_table::tables::row_decoder::RowDecoder;
 use tidb_table::tables::{Index, TableCommon, KvTableError, RowDecodeContext, TableHandle};
+use tidb_tablecodec::{TEMP_INDEX_KEY_TYPE_DELETE, TEMP_INDEX_KEY_TYPE_MERGE};
 
-/// Go `TempIndexKeyTypeMerge`: a double write made after the backfill.
-const TEMP_INDEX_KEY_TYPE_MERGE: u8 = b'm';
-/// Go `TempIndexKeyTypeDelete`: written in the delete-only state.
-const TEMP_INDEX_KEY_TYPE_DELETE: u8 = b'd';
+#[cfg(test)]
+mod merge_tests;
 
 pub use crate::backfilling::ReorgBatch;
 
@@ -686,6 +685,10 @@ impl KvTableBackfill for TableCommon {
             ..ReorgBatch::default()
         };
         for record in records {
+            // Retire processed temp history even when the normal index needs no
+            // update. A surviving delete marker could hide a later normal entry
+            // for the same handle.
+            store.delete(Key::from_bytes(record.temp_key))?;
             if record.skip {
                 continue;
             }
@@ -695,7 +698,6 @@ impl KvTableBackfill for TableCommon {
             } else {
                 store.set(origin, record.value)?;
             }
-            store.delete(Key::from_bytes(record.temp_key))?;
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/mockDMLExecutionMergingInTxn", &mut ());
             batch.added += 1;
         }

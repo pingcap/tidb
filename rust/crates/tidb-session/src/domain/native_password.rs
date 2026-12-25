@@ -103,11 +103,26 @@ impl std::fmt::Display for NativePasswordHashError {
 
 impl std::error::Error for NativePasswordHashError {}
 
-/// Generates the source server's 20-byte, NUL- and `$`-free handshake salt.
+/// Go `newAuthSalt`: the challenge nonce of the initial handshake packet.
+///
+/// The nonce must be unpredictable to prevent replay of a captured auth
+/// response, so it comes from the system's random source; as Go, the process
+/// ends if that fails. Like MySQL's `generate_user_salt`, each byte is masked
+/// to 7 bits and 0 and `$` are bumped by one so the result is a legal UTF-8
+/// string without NUL or `$`.
 #[must_use]
-pub fn generate_handshake_salt() -> [u8; HANDSHAKE_SALT_LEN] {
+pub fn new_auth_salt() -> [u8; HANDSHAKE_SALT_LEN] {
     let mut salt = [0; HANDSHAKE_SALT_LEN];
-    tidb_fastrand::fill(&mut salt);
+    if getrandom::fill(&mut salt).is_err() {
+        eprintln!("fatal error: the system random source failed");
+        std::process::abort();
+    }
+    for byte in &mut salt {
+        *byte &= 0x7f;
+        if matches!(*byte, 0 | b'$') {
+            *byte += 1;
+        }
+    }
     salt
 }
 

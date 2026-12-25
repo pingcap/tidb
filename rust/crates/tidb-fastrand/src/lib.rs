@@ -15,7 +15,7 @@
 //! Complete transcreation of `pkg/util/fastrand`.
 //!
 //! `random.go` and `runtime.go` retain separate recognizable modules. The
-//! original `TestRand` and all four benchmarks have executable Rust
+//! original `TestRand` and all three benchmarks have executable Rust
 //! translations. The Go-only `TestMain` installs TiDB's global Go test setup
 //! and ignores known third-party goroutines during goleak inspection; this
 //! Rust module starts no background workers and needs neither hook nor ignore
@@ -29,5 +29,5 @@ use tidb_jemalloc as _;
 mod random;
 mod runtime;
 
-pub use random::{buf, fill, uint32_n, uint64_n};
+pub use random::{uint32_n, uint64_n};
 pub use runtime::uint32;

@@ -115,8 +115,12 @@ pub struct LogicalJoin {
     /// Go `RedundantColsToOutputIdx`: a redundant column's `UniqueID` to the
     /// canonical visible output position. Built once and then immutable.
     pub redundant_cols_to_output_idx: BTreeMap<i64, usize>,
-    /// Go `PreferCorrelate`.
+    /// Go `PreferCorrelate`: marks an IN or NOT IN join for conversion to a
+    /// correlated Apply.
     pub prefer_correlate: bool,
+    /// Go `CanTreatUnknownAsFalse`: `CorrelateSolver` may treat an IN result
+    /// of UNKNOWN as FALSE, which preserves the rows that pass the filter.
+    pub can_treat_unknown_as_false: bool,
     /// Go `EqualCondOutCnt`: the estimated row count after `EqualConditions`.
     pub equal_cond_out_cnt: f64,
     /// Whether `OuterJoinToSemiJoin` built this anti-semi join, which keeps
@@ -152,6 +156,7 @@ impl Default for LogicalJoin {
             full_names: Vec::new(),
             redundant_cols_to_output_idx: BTreeMap::new(),
             prefer_correlate: false,
+            can_treat_unknown_as_false: false,
             equal_cond_out_cnt: 0.0,
             preserved_side_unscaled: false,
             from_decorrelated_apply: false,
@@ -1743,6 +1748,7 @@ impl LogicalJoin {
             full_names: self.full_names.clone(),
             redundant_cols_to_output_idx: self.redundant_cols_to_output_idx.clone(),
             prefer_correlate: self.prefer_correlate,
+            can_treat_unknown_as_false: self.can_treat_unknown_as_false,
             equal_cond_out_cnt: self.equal_cond_out_cnt,
             preserved_side_unscaled: self.preserved_side_unscaled,
             from_decorrelated_apply: self.from_decorrelated_apply,

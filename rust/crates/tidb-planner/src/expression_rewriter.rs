@@ -129,7 +129,7 @@ use tidb_expression_aggregation::AggFuncDesc;
 use tidb_expr::column::{Column, CorrelatedColumn};
 use tidb_expr::constant::Constant;
 use tidb_expr::expr_util::builder::{FunctionBuilder, RealFunctionBuilder};
-use tidb_expr::expr_util::extract::set_expr_column_in_operand;
+use tidb_expr::expr_util::extract::{is_col_op_col, set_expr_column_in_operand};
 #[cfg(test)]
 use tidb_expr::expr_util::normal_form::split_cnf_items;
 use tidb_expr::expr_util::predicates::{get_func_arg, get_row_len, is_immutable_func};
@@ -1744,6 +1744,30 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         let mut plan = if let Some(dedup) = dedup {
             self.build_in_subquery_inner_join(outer, outer_schema, np, on_conds, dedup)?
         } else {
+            // A different subquery may have requested the correlate round for
+            // the whole statement. Check eligibility separately for each
+            // semi apply.
+            let mut prefer_correlate = false;
+            // An IN under OR needs a marker, but a positive AND/OR filter only
+            // observes whether it is TRUE. Check each branch independently.
+            let filter_marker = as_scalar && !mark_in_operand;
+            if cor_cols.is_empty() && !not && !filter_marker {
+                crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_ALTERNATIVE_LOGICAL_PLANS);
+                prefer_correlate = self.env.flags.enable_correlate_subquery
+                    && !has_outer_scalar_aggregation(&outer)
+                    && can_correlate_in_inner(&np);
+            } else if cor_cols.is_empty()
+                && l_len == 1
+                && (filter_marker || (not && !as_scalar))
+                && compatible_operand_collations(&lexpr, &np_schema.columns[0])
+                && can_correlate_in_filter(&on_conds, &outer, &np)
+            {
+                crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_ALTERNATIVE_LOGICAL_PLANS);
+                if let Some(signals) = self.env.alternative_logical_plan_signals() {
+                    signals.prefer_correlate.store(true, std::sync::atomic::Ordering::Release);
+                }
+                prefer_correlate = self.env.flags.enable_correlate_subquery;
+            }
             let semi_rewrite = hint_flags & HINT_FLAG_SEMI_JOIN_REWRITE > 0;
             let mut plan = self.build_semi_apply(
                 outer,
@@ -1754,18 +1778,9 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
                 semi_rewrite,
                 no_decorrelate,
             )?;
-            // Go: mark an uncorrelated semi join so `CorrelateSolver` can turn
-            // it into a correlated apply in the alternative round.
-            if cor_cols.is_empty() && !not {
-                crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_ALTERNATIVE_LOGICAL_PLANS);
-                if self.env.flags.enable_correlate_subquery {
-                    if let LogicalPlan::Apply(apply) = &mut plan {
-                        // Another IN may have requested this round for the
-                        // whole statement.
-                        apply.join.prefer_correlate =
-                            inner_projection_is_immutable && inner_predicates_are_immutable;
-                    }
-                }
+            if let LogicalPlan::Apply(apply) = &mut plan {
+                apply.join.prefer_correlate = prefer_correlate;
+                apply.join.can_treat_unknown_as_false = filter_marker;
             }
             plan
         };
@@ -2304,6 +2319,104 @@ fn projection_is_immutable(plan: &LogicalPlan) -> bool {
         LogicalPlan::Projection(proj) => proj.exprs.iter().all(is_immutable_func),
         _ => true,
     }
+}
+
+/// Go `canCorrelateInInner`: checks the expressions an Apply would reevaluate
+/// for each outer key. A LIMIT can hide a volatile projection or predicate
+/// below it.
+fn can_correlate_in_inner(plan: &LogicalPlan) -> bool {
+    if !plan.children().iter().all(can_correlate_in_inner) {
+        return false;
+    }
+    match plan {
+        LogicalPlan::DataSource(_) | LogicalPlan::Limit(_) => true,
+        LogicalPlan::Projection(proj) => proj.exprs.iter().all(is_immutable_func),
+        LogicalPlan::Selection(selection) => selection.conditions.iter().all(is_immutable_func),
+        LogicalPlan::Join(_) | LogicalPlan::Apply(_) => in_subquery_predicates_are_immutable(plan),
+        LogicalPlan::Sort(sort) => sort.by_items.iter().all(|item| is_immutable_func(&item.expr)),
+        LogicalPlan::TopN(top_n) => top_n.by_items.iter().all(|item| is_immutable_func(&item.expr)),
+        LogicalPlan::Aggregation(agg) => {
+            agg.agg_funcs.iter().all(|func| {
+                func.base.args.iter().all(is_immutable_func)
+                    && func.order_by_items.iter().all(|item| is_immutable_func(&item.expr))
+            }) && agg.group_by_items.iter().all(is_immutable_func)
+        }
+        _ => false,
+    }
+}
+
+/// Go `hasOuterScalarAggregation`: a global aggregate returns one row even on
+/// empty input. The nested-loop Apply treats that row as unmatched without
+/// probing, which can change the IN result.
+fn has_outer_scalar_aggregation(plan: &LogicalPlan) -> bool {
+    // Keep looking below joins: an index join exposes only its outer child to
+    // the empty-input check, so it can still see the empty aggregate input.
+    matches!(plan, LogicalPlan::Aggregation(agg) if agg.group_by_items.is_empty())
+        || plan.children().iter().any(has_outer_scalar_aggregation)
+}
+
+/// Go `handleInSubquery`'s `collate.CompatibleCollate(lhs.GetCollate(),
+/// rhs.GetCollate())`.
+fn compatible_operand_collations(left: &Expression, right: &Column) -> bool {
+    let (Some(lhs), Some(rhs)) = (left.static_type(), right.ret_type.as_deref()) else {
+        return false;
+    };
+    tidb_datatype::compatible_collate(lhs.collation_name(), rhs.collation_name())
+}
+
+/// Go `canCorrelateInFilter`: whether a filtering NOT IN or one IN predicate
+/// under OR can probe the inner plan by outer key in a correlated Apply, as in
+/// `t.id IN (SELECT task_id FROM a) OR t.id IN (SELECT task_id FROM b)`.
+///
+/// Each IN produces a match flag because the other branch can still keep the
+/// row. The caller checks that the filter treats UNKNOWN like FALSE for a
+/// positive IN. For NOT IN, `build_in_subquery_conditions` marks nullable
+/// comparisons with `in_operand`, so they cannot use an ordinary equality
+/// probe.
+fn can_correlate_in_filter(conds: &[Expression], outer: &LogicalPlan, inner: &LogicalPlan) -> bool {
+    let [Expression::ScalarFunction(eq)] = conds else {
+        return false;
+    };
+    if eq.func_name.lowercase() != "eq" {
+        return false;
+    }
+    let Some((left, right)) = is_col_op_col(eq) else {
+        return false;
+    };
+    let same_type = match (left.ret_type.as_deref(), right.ret_type.as_deref()) {
+        (Some(left), Some(right)) => left.equal(right),
+        _ => false,
+    };
+    if left.in_operand || right.in_operand || !same_type {
+        return false;
+    }
+    !has_outer_scalar_aggregation(outer) && can_probe_in_filter_inner(inner)
+}
+
+/// Go `canProbeInFilterInner`: probing per outer key can change how often
+/// expressions run. Accept only simple joins and filters, without barriers
+/// such as LIMIT or aggregation.
+fn can_probe_in_filter_inner(plan: &LogicalPlan) -> bool {
+    let stable = |expr: &Expression| !expr.is_correlated() && is_immutable_func(expr);
+    let accepted = match plan {
+        // Reopening the inner executor for each outer key does not reset the
+        // sampler.
+        LogicalPlan::DataSource(source) => return source.sample_info.is_none(),
+        LogicalPlan::Projection(proj) => proj.exprs.iter().all(|expr| matches!(expr, Expression::Column(_))),
+        LogicalPlan::Selection(selection) => selection.conditions.iter().all(stable),
+        // The equal conditions are already column equalities.
+        LogicalPlan::Join(join) => {
+            join.join_type == LogicalJoinType::Inner
+                && join
+                    .left_conditions
+                    .iter()
+                    .chain(&join.right_conditions)
+                    .chain(&join.other_conditions)
+                    .all(stable)
+        }
+        _ => false,
+    };
+    accepted && plan.children().iter().all(can_probe_in_filter_inner)
 }
 
 /// Go `inSubqueryPredicatesAreImmutable`: the WHERE and ON predicates directly

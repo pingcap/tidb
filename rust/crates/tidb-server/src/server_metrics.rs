@@ -58,6 +58,7 @@ pub static TIDB_SERVER_TIMER_EVENT_COUNT: LazyLock<CounterVec> = LazyLock::new(|
 /// startup; mirror the same label combinations so the dashboards see the
 /// same family surface.
 pub(crate) fn init_dashboard_series() {
+    crate::query_metrics::init_metrics_vars();
     // The planner's plan-cache families construct lazily without touching the
     // registry; register them here so the dashboard series below are served.
     {

@@ -76,6 +76,12 @@ pub trait QuerySession {
         None
     }
 
+    /// Go `SessionVars.GetPreparedStmtByName`: the statement a text PREPARE
+    /// of this session parsed.
+    fn prepared_stmt_by_name(&self, _name: &str) -> Option<&tidb_ast::Stmt> {
+        None
+    }
+
     /// Go SessionVars.ResourceGroupName for command metrics.
     fn metrics_resource_group(&self) -> &str {
         "default"

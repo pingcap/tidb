@@ -367,51 +367,15 @@ fn apply_diff_range<S: MetaSnapshot>(
             Ok(ids) => ids,
             Err(reason) => return Ok(Err(reason)),
         };
-        // Go `applyCreateTable` recreates the table's allocators for a
-        // rebase, a multi-schema change's sub-action included, for a
-        // recovered table, whose diff names no old table to keep them from,
-        // and for a repaired or exchanged one (`dropTableForUpdate`).
         if let Some(row_ids) = row_ids {
-            for action in
-                std::iter::once(diff.action_type).chain(diff.sub_action_types.iter().copied())
-            {
-                if matches!(
-                    action,
-                    ActionType::ACTION_REBASE_AUTO_ID
-                        | ActionType::ACTION_REBASE_AUTO_RANDOM_BASE
-                        | ActionType::ACTION_RECOVER_TABLE
-                        | ActionType::ACTION_REPAIR_TABLE
-                        | ActionType::ACTION_EXCHANGE_TABLE_PARTITION
-                ) {
-                    row_ids.rebuild_allocators(diff.table_id, action);
-                }
-            }
-            // An exchange raises both tables' stored counters.
-            if diff.action_type == ActionType::ACTION_EXCHANGE_TABLE_PARTITION {
-                for affected in diff.affected_options.iter_handles().flatten() {
-                    row_ids.rebuild_allocators(affected.read().table_id, diff.action_type);
-                }
-            }
-            // Go `applyRecoverSchema` creates every recovered table without
-            // allocators to keep.
-            if diff.action_type == ActionType::ACTION_RECOVER_SCHEMA {
-                for id in &ids {
-                    row_ids.rebuild_allocators(*id, diff.action_type);
-                }
-            }
+            rebuild_changed_allocators(row_ids, &diff, &ids);
         }
         // Go `Builder.SetSchemaVersion(diff.Version)`; the stored diff's own
         // version field and its key agree, and the key is authoritative.
         catalog.set_schema_meta_version(version);
         catalog.record_v2_diff_image(version);
         applied += 1;
-        // Go `canSkipSchemaCheckerDDL` (`loader.go:624-630`): a TiFlash
-        // replica change never invalidates a transaction.
-        if !matches!(
-            diff.action_type,
-            ActionType::ACTION_UPDATE_TI_FLASH_REPLICA_STATUS
-                | ActionType::ACTION_SET_TI_FLASH_REPLICA
-        ) {
+        if !can_skip_schema_checker_ddl(diff.action_type) {
             let action = u64::from(diff.action_type.0);
             changes
                 .action_types
@@ -427,6 +391,49 @@ fn apply_diff_range<S: MetaSnapshot>(
         applied,
         changes,
     }))
+}
+
+/// Go `canSkipSchemaCheckerDDL`: a TiFlash replica change never invalidates
+/// a transaction.
+fn can_skip_schema_checker_ddl(action: ActionType) -> bool {
+    matches!(
+        action,
+        ActionType::ACTION_UPDATE_TI_FLASH_REPLICA_STATUS | ActionType::ACTION_SET_TI_FLASH_REPLICA
+    )
+}
+
+/// Go `getKeptAllocators`, seen from the allocators that are not kept: a
+/// rebase or an AUTO_ID_CACHE change drops them, a multi-schema change's
+/// sub-action included. `applyCreateTable` also recreates them for a
+/// recovered table, whose diff names no old table to keep them from, and for
+/// a repaired or exchanged one (`dropTableForUpdate`).
+fn rebuild_changed_allocators(row_ids: &dyn tidb_table::table_from_meta::TableAutoIds, diff: &tidb_model::SchemaDiff, ids: &[i64]) {
+    for action in std::iter::once(diff.action_type).chain(diff.sub_action_types.iter().copied()) {
+        if matches!(
+            action,
+            ActionType::ACTION_REBASE_AUTO_ID
+                | ActionType::ACTION_REBASE_AUTO_RANDOM_BASE
+                | ActionType::ACTION_MODIFY_TABLE_AUTO_IDCACHE
+                | ActionType::ACTION_RECOVER_TABLE
+                | ActionType::ACTION_REPAIR_TABLE
+                | ActionType::ACTION_EXCHANGE_TABLE_PARTITION
+        ) {
+            row_ids.rebuild_allocators(diff.table_id, action);
+        }
+    }
+    // An exchange raises both tables' stored counters.
+    if diff.action_type == ActionType::ACTION_EXCHANGE_TABLE_PARTITION {
+        for affected in diff.affected_options.iter_handles().flatten() {
+            row_ids.rebuild_allocators(affected.read().table_id, diff.action_type);
+        }
+    }
+    // Go `applyRecoverSchema` creates every recovered table without
+    // allocators to keep.
+    if diff.action_type == ActionType::ACTION_RECOVER_SCHEMA {
+        for id in ids {
+            row_ids.rebuild_allocators(*id, diff.action_type);
+        }
+    }
 }
 
 /// One applied diff: the physical table IDs it touched (Go `ApplyDiff`'s

@@ -23,19 +23,19 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::time::Duration;
 
-use tidb_ddl::placement_delivery::{put_rule_bundles, PlacementDeliveryError};
+use tidb_domain_infosync::placement_manager::{PdPlacementManager, PlacementManager as _};
 use tidb_placement::new_bundle;
 
-/// The PD HTTP client over a fake PD at `endpoint` (`http://host:port`).
-fn pd_http_client(endpoint: &str) -> tikv_client::pd_http::Client {
-    tidb_kv::driver::tikv_store::new_pd_http_client_with_mock_service_discovery(
+/// PD's placement manager over a fake PD at `endpoint` (`http://host:port`).
+fn placement_manager(endpoint: &str) -> PdPlacementManager {
+    let pd_http_client = tidb_kv::driver::tikv_store::new_pd_http_client_with_mock_service_discovery(
         "test",
         &[endpoint.to_owned()],
         Vec::new(),
     )
-    .expect("a PD HTTP client")
+    .expect("a PD HTTP client");
+    PdPlacementManager::new(&pd_http_client)
 }
 
 /// Accepts one request, answers `status`, and returns the raw request text.
@@ -65,11 +65,7 @@ fn a_bundle_delivery_is_gos_post_with_partial_true() {
     let mut bundle = new_bundle(7);
     bundle.index = 3;
     bundle.r#override = true;
-    put_rule_bundles(
-        &pd_http_client(&endpoint),
-        &[bundle],
-        Duration::from_secs(5),
-    )
+    placement_manager(&endpoint).put_rule_bundles(&[bundle])
     .expect("PD accepted");
 
     let request = server.join().expect("the server thread");
@@ -113,7 +109,7 @@ fn an_empty_bundle_list_is_not_sent_at_all() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
     let endpoint = format!("http://{}", listener.local_addr().expect("an address"));
     // No server thread: if a request were sent, this would hang or fail.
-    put_rule_bundles(&pd_http_client(&endpoint), &[], Duration::from_secs(5))
+    placement_manager(&endpoint).put_rule_bundles(&[])
         .expect("nothing to send");
     drop(listener);
 }
@@ -125,11 +121,7 @@ fn a_pd_rejection_is_reported_with_its_status() {
     let server = capture_one_request(listener, "400 Bad Request");
 
     let bundle = new_bundle(9);
-    let error = put_rule_bundles(
-        &pd_http_client(&endpoint),
-        &[bundle],
-        Duration::from_secs(5),
-    )
+    let error = placement_manager(&endpoint).put_rule_bundles(&[bundle])
     .expect_err("PD refused");
     let _ = server.join();
 
@@ -137,12 +129,7 @@ fn a_pd_rejection_is_reported_with_its_status() {
     // than committing a catalog that claims placement PD never accepted. The
     // info syncer's response handler answers `ErrHTTPServiceError` with PD's
     // body and without the status.
-    match error {
-        PlacementDeliveryError::Request(detail) => {
-            assert!(detail.starts_with("[domain:8243]"), "{detail}")
-        }
-        other => panic!("expected PD's rejection, got {other:?}"),
-    }
+    assert!(error.starts_with("[domain:8243]"), "{error}");
 }
 
 /// Go `updateExistPlacementPolicy` builds ONE bundle from the altered

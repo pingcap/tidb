@@ -3159,9 +3159,6 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
                 }
                 _ => {}
             }
-            // Go master 6cc48a0c639: retired groups wait for delete-range GC,
-            // unless a serving TiDB cannot GC them.
-            crate::ddl_affinity::cleanup_retired_affinity_groups_for_mixed_cluster(&session.keyspace, &active.job);
         }
         // Go `finishDDLJob`'s `finishRecoverTable` / `finishRecoverSchema` /
         // `finishFlashbackCluster`.

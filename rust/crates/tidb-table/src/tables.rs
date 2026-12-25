@@ -3300,11 +3300,11 @@ impl TableCommon {
                 if !distinct {
                     continue;
                 }
-                let key = match &nonpublic {
+                let (key, temp_key_ver) = match &nonpublic {
                     Some(nonpublic) => nonpublic.check_key(key)?,
-                    None => key,
+                    None => (key, tidb_tablecodec::TEMP_INDEX_KEY_TYPE_NONE),
                 };
-                let Some(duplicated) = self.fetch_duplicated_handle(store, &key)? else {
+                let Some(duplicated) = self.fetch_duplicated_handle(store, &key, temp_key_ver)? else {
                     continue;
                 };
                 let handle = index_entries::convert_handle(&duplicated);
@@ -3376,7 +3376,7 @@ impl TableCommon {
             {
                 if distinct {
                     unique_keys.push(Key::from_bytes(match &nonpublic {
-                        Some(nonpublic) => nonpublic.check_key(key)?,
+                        Some(nonpublic) => nonpublic.check_key(key)?.0,
                         None => key,
                     }));
                 }
@@ -3404,7 +3404,20 @@ impl TableCommon {
                 continue;
             };
             keys.extend(handle_key);
-            keys.extend(unique_keys);
+            for key in unique_keys {
+                // Duplicate resolution may need the current owner in the
+                // normal index.
+                let origin = tidb_tablecodec::table_key::is_temp_index_key(key.as_ref())
+                    .then(|| {
+                        let mut origin = key.as_ref().to_vec();
+                        tidb_tablecodec::temp_index_key_to_index_key(&mut origin)
+                            .map_err(|error| KvTableError::Encode(format!("{error:?}")))?;
+                        Ok::<_, KvTableError>(Key::from_bytes(origin))
+                    })
+                    .transpose()?;
+                keys.push(key);
+                keys.extend(origin);
+            }
         }
         // Go `tikvTxn.BatchGet`, the driver transaction's read.
         let _batch_get = tidb_tracing::start_thread_region_ex("tikvTxn.BatchGet");

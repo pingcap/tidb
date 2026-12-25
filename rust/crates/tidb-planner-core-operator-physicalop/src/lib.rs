@@ -2024,10 +2024,6 @@ pub struct PhysicalCTESink {
     pub tasks: Vec<MppTask>,
     /// Go `CompressionMode`.
     pub compression_mode: tidb_vardef::modes::ExchangeCompressionMode,
-    /// Go `CteSinkNum`, filled by `fillLocalCTECounts`.
-    pub cte_sink_num: u32,
-    /// Go `CteSourceNum`, filled by `fillLocalCTECounts`.
-    pub cte_source_num: u32,
 }
 
 impl PhysicalCTESink {
@@ -2051,8 +2047,6 @@ impl PhysicalCTESink {
             target_tasks: Vec::new(),
             tasks: Vec::new(),
             compression_mode: tidb_vardef::modes::ExchangeCompressionMode::NONE,
-            cte_sink_num: 0,
-            cte_source_num: 0,
         }
     }
 }
@@ -2066,10 +2060,6 @@ pub struct PhysicalCTESource {
     pub base: BasePhysicalPlan,
     /// Go `IDForStorage`: the CTE storage id.
     pub id_for_storage: i32,
-    /// Go `CteSinkNum`, filled by `fillLocalCTECounts`.
-    pub cte_sink_num: u32,
-    /// Go `CteSourceNum`, filled by `fillLocalCTECounts`.
-    pub cte_source_num: u32,
 }
 
 impl PhysicalCTESource {
@@ -2084,7 +2074,7 @@ impl PhysicalCTESource {
         let mut base = BasePhysicalPlan::new(allocator, tidb_plancodec::TYPE_PHYSICAL_CTE_SOURCE, 0);
         base.base.set_stats(stats);
         base.base.set_schema(Some(schema));
-        Self { base, id_for_storage, cte_sink_num: 0, cte_source_num: 0 }
+        Self { base, id_for_storage }
     }
 }
 
@@ -6500,14 +6490,10 @@ impl PhysicalPlan {
                 target_tasks: Vec::new(),
                 tasks: Vec::new(),
                 compression_mode: op.compression_mode,
-                cte_sink_num: op.cte_sink_num,
-                cte_source_num: op.cte_source_num,
             })),
             Self::CTESource(op) => Self::CTESource(own(|| PhysicalCTESource {
                 base: base_of(&op.base),
                 id_for_storage: op.id_for_storage,
-                cte_sink_num: op.cte_sink_num,
-                cte_source_num: op.cte_source_num,
             })),
             Self::CTETable(op) => Self::CTETable(own(|| PhysicalCTETable {
                 base: base_of(&op.base),

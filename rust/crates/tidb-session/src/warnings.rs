@@ -649,6 +649,13 @@ impl Session {
     }
 
 
+    /// Go `SessionVars.GetPreparedStmtByName`: the statement a text PREPARE
+    /// named `name` parsed.
+    #[must_use]
+    pub fn prepared_stmt_by_name(&self, name: &str) -> Option<&Stmt> {
+        self.prepared_statements.get(name).map(|prepared| &prepared.statement)
+    }
+
     /// Go `clientConn.initResultEncoder`'s read:
     /// `GetSessionOrGlobalSystemVar(CharacterSetResults)`, the charset every
     /// column definition's identifiers and every string cell of a result set

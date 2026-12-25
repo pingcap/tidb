@@ -59,7 +59,6 @@ fn info_syncer_marshal() {
             json_server_id: 1,
             schema_read_only: false,
             disable_rpc: false,
-            gc_affinity_groups: false,
             storage_class_interval: false,
         },
         dynamic_info: DynamicInfo {

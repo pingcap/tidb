@@ -31,29 +31,19 @@ use std::borrow::Cow;
 
 use tidb_datatype::{Datum, SessionTimeZone};
 use tidb_tablecodec::{
-    decode_current_temp_index_value, decode_handle_in_index_value, index_key_to_temp_index_key,
-    temp_index_key_to_index_key, TempIndexValueElem,
+    decode_handle_in_index_value, decode_temp_index_value_refs, index_key_to_temp_index_key,
+    temp_index_key_to_index_key, TempIndexValueElem, TEMP_INDEX_KEY_TYPE_BACKFILL,
+    TEMP_INDEX_KEY_TYPE_DELETE, TEMP_INDEX_KEY_TYPE_MERGE, TEMP_INDEX_KEY_TYPE_NONE,
 };
 use tidb_kv::storage::TableStorage;
 use tidb_kv::{AssertionOp, Handle, Key};
 
 use tidb_kv::storage::StorageError;
 
-use super::index_entries::convert_handle;
 use super::{TableCommon, KvTableError, NonPublicIndex, TableHandle};
 
-/// Go `tablecodec.TempIndexKeyTypeNone`: not a temporary-index write.
-const TEMP_INDEX_KEY_TYPE_NONE: u8 = 0;
-/// Go `tablecodec.TempIndexKeyTypeDelete`: written before reorg (delete-only
-/// or write-only); it shadows earlier entries on the same handle and merge
-/// drops it (the backfill snapshot already covers it).
-const TEMP_INDEX_KEY_TYPE_DELETE: u8 = b'd';
-/// Go `tablecodec.TempIndexKeyTypeBackfill`: written in write-reorganization
-/// with `BackfillStateRunning`; merge replays it onto the origin index.
-const TEMP_INDEX_KEY_TYPE_BACKFILL: u8 = b'b';
-/// Go `tablecodec.TempIndexKeyTypeMerge`: double-written in
-/// `BackfillStateReadyToMerge` or `BackfillStateMerging`; merge drops it.
-const TEMP_INDEX_KEY_TYPE_MERGE: u8 = b'm';
+#[cfg(test)]
+mod duplicate_tests;
 
 /// Go `GenTempIdxKeyByState`: the index key a DML write uses (`None` when
 /// it writes only the temporary index), the temporary-index key it writes
@@ -114,15 +104,15 @@ fn txn_handle(handle: &TableHandle) -> Result<tidb_kv::Handle, KvTableError> {
 impl NonPublicIndex {
     /// Go `getKeysNeedCheckOneRow`'s key for a distinct entry: an index a DDL
     /// is backfilling (not public, backfill state not inapplicable) checks
-    /// its temporary key.
-    pub(crate) fn check_key(&self, key: Vec<u8>) -> Result<Vec<u8>, KvTableError> {
+    /// its temporary key, with the reader's key version (`tempKeyVer`).
+    pub(crate) fn check_key(&self, key: Vec<u8>) -> Result<(Vec<u8>, u8), KvTableError> {
         if self.state == tidb_model::SchemaState::PUBLIC
             || self.backfill_state == tidb_model::BackfillState::INAPPLICABLE
         {
-            return Ok(key);
+            return Ok((key, TEMP_INDEX_KEY_TYPE_NONE));
         }
-        let (_, temp_key, _) = gen_temp_idx_key_by_state(self, key)?;
-        Ok(temp_key.expect("a backfilling index has a temporary key"))
+        let (_, temp_key, key_version) = gen_temp_idx_key_by_state(self, key)?;
+        Ok((temp_key.expect("a backfilling index has a temporary key"), key_version))
     }
 }
 
@@ -150,9 +140,10 @@ impl TableCommon {
         &self,
         store: &dyn TableStorage,
         key: &[u8],
+        reader_temp_key_ver: u8,
     ) -> Result<Option<Handle>, KvTableError> {
         if tidb_tablecodec::table_key::is_temp_index_key(key) {
-            return Ok(self.fetch_duplicated_handle_for_temp_index_key(store, key)?.0);
+            return Ok(self.fetch_duplicated_handle_for_temp_index_key(store, key, reader_temp_key_ver)?.0);
         }
         let Some(value) = self.get_key_in_txn(store, key)? else {
             return Ok(None);
@@ -174,57 +165,93 @@ impl TableCommon {
     }
 
     /// Go `FetchDuplicatedHandleForTempIndexKey`: the handle a unique write
-    /// would duplicate, judged from the temporary index's latest history
-    /// element and the original index, plus the temporary key's raw value.
+    /// would duplicate, judged from the temporary index's history and the
+    /// original index, plus the temporary key's raw value.
+    /// `reader_temp_key_ver` is the caller's own key version.
     fn fetch_duplicated_handle_for_temp_index_key(
         &self,
         store: &dyn TableStorage,
         temp_key: &[u8],
+        reader_temp_key_ver: u8,
     ) -> Result<(Option<Handle>, Option<Vec<u8>>), KvTableError> {
+        let decode_error = |error| KvTableError::Encode(format!("{error:?}"));
+        let Some(temp_raw) = self.get_key_in_txn(store, temp_key)? else {
+            return Ok((self.fetch_origin_duplicated_handle(store, temp_key)?, None));
+        };
+        let history = decode_temp_index_value_refs(&temp_raw).map_err(decode_error)?;
+        let Some((current, older)) = history.split_last() else {
+            return Ok((None, Some(temp_raw)));
+        };
+        // Merge-state writes also change the normal key, and a double-writing
+        // reader runs after the backfill covered the pre-reorg writes.
+        let covered_by_normal_key = |key_version: u8| {
+            key_version == TEMP_INDEX_KEY_TYPE_MERGE
+                || (key_version == TEMP_INDEX_KEY_TYPE_DELETE && reader_temp_key_ver == TEMP_INDEX_KEY_TYPE_MERGE)
+        };
+        let normal_key_is_current = covered_by_normal_key(current.key_version);
+        if !current.delete && !normal_key_is_current {
+            let handle = decode_handle_in_index_value(current.value).map_err(decode_error)?;
+            return Ok((handle, Some(temp_raw)));
+        }
+        let Some(origin_handle) = self.fetch_origin_duplicated_handle(store, temp_key)? else {
+            return Ok((None, Some(temp_raw)));
+        };
+        if !current.delete {
+            // Temporary INSERTs can survive merge, while Inapplicable writers
+            // change only the normal key.
+            return Ok((Some(origin_handle), Some(temp_raw)));
+        }
+        if current.handle.as_ref().is_some_and(|deleted| origin_handle.equal(deleted)) {
+            // Merge-state deletes remove the normal key, so one that is still
+            // there is a later owner. Running deletes, including rollback 'd'
+            // markers, can leave a stale normal key.
+            return Ok((normal_key_is_current.then_some(origin_handle), Some(temp_raw)));
+        }
+        // A newer delete for another handle does not supersede this owner's
+        // history. Its row may still exist after moving to a different
+        // indexed value.
+        for element in older.iter().rev() {
+            let handle = if element.delete {
+                element.handle.clone()
+            } else {
+                decode_handle_in_index_value(element.value).map_err(decode_error)?
+            };
+            if !handle.is_some_and(|handle| origin_handle.equal(&handle)) {
+                continue;
+            }
+            if element.delete && !covered_by_normal_key(element.key_version) {
+                return Ok((None, Some(temp_raw)));
+            }
+            break;
+        }
+        // A different-handle delete can also leave a stale normal key for a
+        // missing row. A global index's entry names its row's partition.
+        let row_key = tidb_tablecodec::table_key::encode_row_key(
+            origin_handle
+                .partition_id()
+                .unwrap_or_else(|| tidb_tablecodec::table_key::decode_table_id(temp_key)),
+            &origin_handle.clone().encoded(),
+        );
+        if self.get_key_in_txn(store, &row_key)?.is_none() {
+            return Ok((None, Some(temp_raw)));
+        }
+        Ok((Some(origin_handle), Some(temp_raw)))
+    }
+
+    /// Go `fetchOriginDuplicatedHandle`: the handle the normal key of
+    /// `temp_key` maps to.
+    fn fetch_origin_duplicated_handle(
+        &self,
+        store: &dyn TableStorage,
+        temp_key: &[u8],
+    ) -> Result<Option<Handle>, KvTableError> {
         let mut origin_key = temp_key.to_vec();
         temp_index_key_to_index_key(&mut origin_key)
             .map_err(|error| KvTableError::Encode(format!("{error:?}")))?;
-        let decode_error = |error| KvTableError::Encode(format!("{error:?}"));
-        let Some(temp_raw) = self.get_key_in_txn(store, temp_key)? else {
-            let Some(origin) = self.get_key_in_txn(store, &origin_key)? else {
-                return Ok((None, None));
-            };
-            let handle = decode_handle_in_index_value(&origin).map_err(decode_error)?;
-            return Ok((handle, None));
+        let Some(origin) = self.get_key_in_txn(store, &origin_key)? else {
+            return Ok(None);
         };
-        let Some(current) = decode_current_temp_index_value(&temp_raw).map_err(decode_error)? else {
-            return Ok((None, Some(temp_raw)));
-        };
-        if current.delete {
-            let Some(origin) = self.get_key_in_txn(store, &origin_key)? else {
-                return Ok((None, Some(temp_raw)));
-            };
-            let Some(origin_handle) =
-                decode_handle_in_index_value(&origin).map_err(decode_error)?
-            else {
-                return Ok((None, Some(temp_raw)));
-            };
-            // A global index's entries of two partitions may carry one row id.
-            let same_partition = current.handle.as_ref().and_then(Handle::partition_id) == origin_handle.partition_id();
-            let deleted = current.handle.as_ref().map(convert_handle);
-            if same_partition && deleted == Some(convert_handle(&origin_handle)) {
-                // The key was deleted: not a duplicate.
-                return Ok((None, Some(temp_raw)));
-            }
-            // Several modifications hit the key; the origin's row decides.
-            let row_key = tidb_tablecodec::table_key::encode_row_key(
-                origin_handle
-                    .partition_id()
-                    .unwrap_or_else(|| tidb_tablecodec::table_key::decode_table_id(temp_key)),
-                &origin_handle.clone().encoded(),
-            );
-            if self.get_key_in_txn(store, &row_key)?.is_none() {
-                return Ok((None, Some(temp_raw)));
-            }
-            return Ok((Some(origin_handle), Some(temp_raw)));
-        }
-        let handle = decode_handle_in_index_value(current.value).map_err(decode_error)?;
-        Ok((handle, Some(temp_raw)))
+        decode_handle_in_index_value(&origin).map_err(|error| KvTableError::Encode(format!("{error:?}")))
     }
 
     /// Go `metrics.DDLAddOneTempIndexWrite(sctx.ConnectionID(), c.tblInfo.ID, doubleWrite)`.
@@ -318,7 +345,7 @@ impl TableCommon {
                     temp_key.clone().expect("a merge stage writes a temp key")
                 };
                 let (duplicate, previous) =
-                    self.fetch_duplicated_handle_for_temp_index_key(store, &probe)?;
+                    self.fetch_duplicated_handle_for_temp_index_key(store, &probe, key_version)?;
                 if duplicate.is_some() {
                     return Err(KvTableError::Mysql(
                         tidb_terror::MysqlError::from_terror(

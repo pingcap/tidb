@@ -63,39 +63,30 @@ struct LabelDeliveryReceipt {
     rule_ids: Vec<String>,
 }
 
-struct PlacementDeliveryReceipt {
-    pd_http_client: tikv_client::pd_http::Client,
-    rollback: Vec<tidb_placement::Bundle>,
-}
-
+/// Go's job steps call `infosync.PutRuleBundlesWithDefaultRetry` and fail the
+/// job with this context when it fails. The bundles go to the node's placement
+/// manager here, before the catalog transaction commits; the answer is the
+/// empty bundles that withdraw them if that transaction loses its race.
 fn deliver_placement_bundles(
-    pd_http_client: &tikv_client::pd_http::Client,
     bundles: &[tidb_placement::Bundle],
-    timeout: Duration,
-) -> Result<Option<PlacementDeliveryReceipt>, ClusterDdlError> {
+) -> Result<Vec<tidb_placement::Bundle>, ClusterDdlError> {
     if bundles.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    crate::placement_delivery::put_rule_bundles(pd_http_client, bundles, timeout).map_err(
+    tidb_domain_infosync::placement_manager::put_rule_bundles_with_default_retry(bundles).map_err(
         |error| {
             ClusterDdlError::NotCommitted(format!(
                 "failed to notify PD the placement rules: {error}"
             ))
         },
     )?;
-    // IDs allocated by an optimistic attempt are withdrawn if the catalog
-    // transaction loses its race.
-    let rollback = bundles
+    Ok(bundles
         .iter()
         .map(|bundle| tidb_placement::Bundle {
             id: bundle.id.clone(),
             ..tidb_placement::Bundle::default()
         })
-        .collect();
-    Ok(Some(PlacementDeliveryReceipt {
-        pd_http_client: pd_http_client.clone(),
-        rollback,
-    }))
+        .collect())
 }
 
 /// Go's job step makes its label-rule calls before the version is
@@ -160,18 +151,10 @@ fn restore_label_rules(receipt: &LabelDeliveryReceipt) -> Result<(), String> {
     receipt.manager.update_label_rules(&patch)
 }
 
-fn restore_placement(
-    receipt: &PlacementDeliveryReceipt,
-    timeout: Duration,
-) -> Result<(), crate::placement_delivery::PlacementDeliveryError> {
-    crate::placement_delivery::put_rule_bundles(&receipt.pd_http_client, &receipt.rollback, timeout)
-}
-
 fn compensate_external_delivery(
     mut cause: ClusterDdlError,
-    placement_receipt: Option<&PlacementDeliveryReceipt>,
+    placement_rollback: &[tidb_placement::Bundle],
     label_receipt: Option<&LabelDeliveryReceipt>,
-    timeout: Duration,
 ) -> ClusterDdlError {
     if let Some(receipt) = label_receipt {
         if let Err(error) = restore_label_rules(receipt) {
@@ -180,8 +163,10 @@ fn compensate_external_delivery(
             ));
         }
     }
-    if let Some(receipt) = placement_receipt {
-        if let Err(error) = restore_placement(receipt, timeout) {
+    if !placement_rollback.is_empty() {
+        if let Err(error) =
+            tidb_domain_infosync::placement_manager::put_rule_bundles_with_default_retry(placement_rollback)
+        {
             cause = ClusterDdlError::NotCommitted(format!(
                 "{cause}; and restoring the attempt's placement bundles failed: {error}"
             ));
@@ -1255,7 +1240,6 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
                 check_owner,
                 schema_state: schema_state.clone(),
             },
-            timeout,
             notifier,
             backfiller,
             schema_sync.owner_id(),
@@ -1753,7 +1737,6 @@ pub fn load_history_persisted_ddl_job<S: StoreClient>(
 fn commit_cluster_ddl_phase<S: StoreClient>(
     opener: Arc<TikvStorage<S>>,
     phase: DdlPhase<'_>,
-    timeout: Duration,
     notifier: Option<&dyn SchemaVersionNotifier>,
     backfiller: &dyn IndexBackfiller,
     owner_id: &str,
@@ -1880,30 +1863,13 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
     let run_error = step.run_error.map(|error| (error, step.error_count));
     let job = step.job;
     let write = step.write;
-    let placement_receipt = if let Some(pd_http_client) = opener.store().pd_http_client() {
-        match deliver_placement_bundles(&pd_http_client, &write.placement_bundles, timeout) {
-            Ok(receipt) => receipt,
-            Err(error) => {
-                end_step_session(&step_sql);
-                let _ = transaction.rollback();
-                return Err(error);
-            }
+    let placement_rollback = match deliver_placement_bundles(&write.placement_bundles) {
+        Ok(rollback) => rollback,
+        Err(error) => {
+            end_step_session(&step_sql);
+            let _ = transaction.rollback();
+            return Err(error);
         }
-    } else {
-        // Go `infosync.PutRuleBundlesWithDefaultRetry` on a node without
-        // PD: the info syncer's `mockPlacementManager`.
-        if !write.placement_bundles.is_empty() {
-            if let Err(error) = tidb_domain_infosync::placement_manager::put_rule_bundles_with_default_retry(
-                &write.placement_bundles,
-            ) {
-                end_step_session(&step_sql);
-                let _ = transaction.rollback();
-                return Err(ClusterDdlError::NotCommitted(format!(
-                    "failed to notify PD the placement rules: {error}"
-                )));
-            }
-        }
-        None
     };
     let label_receipt = match deliver_label_rules(&write) {
         Ok(receipt) => receipt,
@@ -1912,9 +1878,8 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
             let _ = transaction.rollback();
             return Err(compensate_external_delivery(
                 error,
-                placement_receipt.as_ref(),
+                &placement_rollback,
                 None,
-                timeout,
             ));
         }
     };
@@ -1924,9 +1889,8 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
             let _ = transaction.rollback();
             return Err(compensate_external_delivery(
                 ClusterDdlError::NotCommitted(error),
-                placement_receipt.as_ref(),
+                &placement_rollback,
                 label_receipt.as_ref(),
-                timeout,
             ));
         }
     }
@@ -1951,9 +1915,8 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
         let _ = transaction.rollback();
         return Err(compensate_external_delivery(
             ClusterDdlError::SchemaSync(error),
-            placement_receipt.as_ref(),
+            &placement_rollback,
             label_receipt.as_ref(),
-            timeout,
         ));
     }
     let planned_version = write.schema_version;
@@ -1992,9 +1955,8 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
             } else {
                 Err(compensate_external_delivery(
                     cause,
-                    placement_receipt.as_ref(),
+                    &placement_rollback,
                     label_receipt.as_ref(),
-                    timeout,
                 ))
             }
         }
