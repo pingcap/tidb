@@ -30,8 +30,10 @@ import (
 	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
+	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/testkit"
@@ -1073,6 +1075,38 @@ func TestSetCollationAndCharset(t *testing.T) {
 func TestValidateSetVar(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
+
+	t.Run("instance scope privileges", func(t *testing.T) {
+		const name = "executor_test_instance_var"
+		var value string
+		variable.RegisterSysVar(&variable.SysVar{
+			Name: name, Scope: variable.ScopeInstance, Type: variable.TypeStr,
+			SetGlobal: func(_ context.Context, _ *variable.SessionVars, val string) error {
+				value = val
+				return nil
+			},
+		})
+		t.Cleanup(func() { variable.UnregisterSysVar(name) })
+
+		admin := testkit.NewTestKit(t, store)
+		admin.MustExec("create user 'set_var'@'localhost'")
+		t.Cleanup(func() { admin.MustExec("drop user 'set_var'@'localhost'") })
+		user := testkit.NewTestKit(t, store)
+		require.NoError(t, user.Session().Auth(&auth.UserIdentity{Username: "set_var", Hostname: "localhost"}, nil, nil, nil))
+		const assignment = "set " + name + " = 'updated'"
+		user.MustGetErrCode(assignment, errno.ErrSpecificAccessDenied)
+		user.MustGetErrCode("set session "+name+" = 'updated'", errno.ErrSpecificAccessDenied)
+		require.Empty(t, value)
+
+		admin.MustExec("grant SYSTEM_VARIABLES_ADMIN on *.* to 'set_var'@'localhost'")
+		user.MustExec(assignment)
+		require.Equal(t, "updated", value)
+
+		internal := testkit.NewTestKit(t, store)
+		privilege.BindPrivilegeManager(internal.Session(), nil)
+		internal.MustExec("set " + name + " = 'internal'")
+		require.Equal(t, "internal", value)
+	})
 
 	err := tk.ExecToErr("set global tidb_analyze_distsql_scan_concurrency='fff';")
 	require.True(t, terror.ErrorEqual(err, variable.ErrWrongTypeForVar), fmt.Sprintf("err %v", err))
