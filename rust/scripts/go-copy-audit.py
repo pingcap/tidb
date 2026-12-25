@@ -8,18 +8,33 @@
     go-copy-audit.py GO_MASTER_TREE --accept KIND KEY REASON
                                                 accept one copy, with a reason
     go-copy-audit.py GO_MASTER_TREE --list [N]  the N worst of each kind
+    go-copy-audit.py GO_MASTER_TREE --adopt     after the audit itself learned
+                                                to find more: write everything
+                                                it finds as the baseline
 
 go-shape-audit.py finds a Go function ported twice under its own name. A copy
 rarely keeps the name or cites Go, so this looks at the code itself:
 
-code    two functions share a run of code: 40 tokens or more in two crates, 100
-        or more in one. Variable names do not count; the names of functions,
-        fields and types, and the literals, do.
+code    two functions, or two constant tables, share a run of code: 40 tokens
+        or more in two crates, 100 or more in one. Variable names do not
+        count; the names of functions, fields and types, and the literals, do.
+same    two functions of 30 tokens or more are the same code once every name,
+        type and text is made equal: a copy whose helpers, types and messages
+        were renamed. Method names, macros, numbers and keywords still count.
+near    most of a small function (70% of 30 to 300 tokens) is found in another
+        in runs of 12 tokens or more: a copy that was edited, or two small
+        helpers in one crate.
+tiny    the whole body of a function of 15 to 39 tokens is written again in
+        another crate: helpers such as `null_default`.
+type    two structs have the same five or more field names: one record
+        declared twice. Go's own repeated type names are allowed.
 name    more crates define a free function of this name (two words or more)
         than Go packages do: helpers such as `datum_u64`.
-text    more crates contain this message (four words or more) than Go files do:
-        a check or an error written again. Texts of `expect` and of assertions
-        do not count.
+text    more crates contain this message (four words or more, or 40
+        characters) than Go files do: a check, an error or a statement written
+        again. Texts of `expect` and of assertions do not count.
+
+scripts/tests/test_go_copy_audit.py plants a copy for each kind.
 
 The fix is to call one of them: move it to the lowest crate both can use. Go's
 own copies are the reason to `--accept` one. The baseline is
@@ -39,10 +54,22 @@ SPEC.loader.exec_module(shape)
 ROOT = os.path.dirname(HERE)
 CRATES = os.path.join(ROOT, "crates")
 BASELINE = os.path.join(ROOT, "docs/parity/go-copy.tsv")
-KINDS = ("code", "name", "text")
+KINDS = ("code", "same", "near", "tiny", "type", "name", "text")
 RUN, RUN_IN_ONE_CRATE, RUN_NAMES = 40, 100, 8
+# `same`: the smallest body, and how many method names, macros and numbers it needs.
+SAME_FLOOR, SAME_MARKS = 30, 4
+# `near`: the run, its names, the body sizes, the share of the smaller body and
+# the names in all of it.
+NEAR_RUN, NEAR_NAMES, NEAR_FLOOR, NEAR_CEILING, NEAR_SHARE = 12, 2, 30, 300, 0.7
+NEAR_NAMES_IN_ALL = 9
+# `tiny`: the smallest body and the different names in it.
+TINY_FLOOR, TINY_NAMES = 15, 3
+TYPE_FIELDS = 5
+LONG_TEXT = 40
 # A run found in more functions than this is a language idiom.
 IDIOM = 12
+# A table's row is mostly punctuation: a run of rows holds fewer names.
+TABLE_NAMES = 4
 NAME_FLOOR = 12
 SLACK = 1.05
 
@@ -63,28 +90,38 @@ def message(literal):
     text = literal[literal.index('"') + 1:literal.rindex('"')]
     text = re.sub(r'\\\n\s*', '', text)
     piece = max(PLACE.split(text), key=len).strip(" :,.'\"\t").replace('\\n', ' ')
-    return piece if len(piece.split()) >= 4 and len(piece) >= 18 else None
+    return piece if len(piece.split()) >= 4 and len(piece) >= 18 or len(piece) >= LONG_TEXT else None
 
 
 def tokens(body):
-    """The body's tokens with variables made equal, and its messages."""
+    """The body's tokens with variables made equal, the same with every name,
+    type and text made equal, and its messages."""
     found = [m for m in TOKEN.finditer(body) if not m.group(0).startswith(("//", "/*")) and not m.group("life")]
-    out, messages = [], set()
+    out, plain, messages = [], [], set()
     for i, m in enumerate(found):
-        token = m.group(0)
+        token = bare = m.group(0)
         if m.group("text"):
+            bare = '""'
             if not UNSEEN & {found[j].group(0) for j in range(max(i - 2, 0), i)}:
                 messages.add(message(token))
         elif m.group("word"):
             path = re.split(r'\s*::\s*', token)
             following = found[i + 1].group(0) if i + 1 < len(found) else ''
+            method = i and found[i - 1].group(0) == '.'
             if len(path) > 1:
                 token = "::".join(path[-2:])
-            elif not (token in KEYWORDS or token[0].isupper() or token.endswith('!') or following == '('
-                      or i and found[i - 1].group(0) == '.'):
-                token = VARIABLE
+                bare = "f" if following == '(' else "T" if path[-1][0].isupper() else VARIABLE
+            elif token in KEYWORDS or token.endswith('!') or method:
+                pass
+            elif token[0].isupper():
+                bare = "T"
+            elif following == '(':
+                bare = "f"
+            else:
+                token = bare = VARIABLE
         out.append(token)
-    return out, messages - {None}
+        plain.append(bare)
+    return out, plain, messages - {None}
 
 
 def go_side(tree):
@@ -103,8 +140,10 @@ def go_side(tree):
     return packages, texts
 
 
-def shared_runs(functions):
-    """(function, function) -> tokens they share in runs of RUN or more."""
+def shared_runs(functions, run=RUN, names=RUN_NAMES, in_all=0):
+    """(function, function) -> tokens they share in runs of `run` or more,
+    each with `names` different names and all with `in_all`."""
+    RUN, RUN_NAMES = run, names
     ids = {}
     bodies = [[ids.setdefault(t, len(ids)) for t in body] for _, _, body in functions]
     naming = {i for t, i in ids.items() if t not in KEYWORDS and t != VARIABLE and (t[0].isalpha() or '"' in t)}
@@ -130,29 +169,163 @@ def shared_runs(functions):
             for right, _ in at[i + 1:]:
                 if left != right:
                     shared[left, right].update(range(offset, offset + RUN))
-    return {pair: len(covered) for pair, covered in shared.items()}
+    return {(left, right): len(covered) for (left, right), covered in shared.items()
+            if not in_all or len(naming.intersection(bodies[left][at] for at in covered)) >= in_all}
+
+
+TABLE = re.compile(r'^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:const|static)\s+(?:mut\s+)?(\w+)\s*:[^=;{]*=', re.M)
+STRUCT = re.compile(r'^[ \t]*(?:pub(?:\([^)]*\))?\s+)?struct\s+(\w+)[^;{(]*\{', re.M)
+FIELD = re.compile(r'^\s*(?:pub(?:\([^)]*\))?\s+)?(\w+)\s*:', re.M)
+GO_TYPE = re.compile(r'^type\s+(\w+)\s+struct\b', re.M)
+
+
+def product_sources():
+    """(path, text, code) of product files; `code` has comments, literals and
+    tests blanked."""
+    sources, tests = [], []
+    for path in shape.files(CRATES, ".rs", {"target", "tests", "benches", "generated", "examples"}):
+        base = os.path.basename(path)
+        if "test" in base or "generated" in base:
+            continue
+        text = shape.read(path)
+        tests += shape.test_modules(text, path)
+        sources.append((path, text))
+    for path, text in sources:
+        if not path.startswith(tuple(tests)):
+            yield os.path.relpath(path, CRATES), text, shape.without_tests(shape.blank(text, shape.RUST_TOKEN))
+
+
+def tables_and_structs(inside_functions):
+    """The constant tables outside functions as (name, place, tokens), and the
+    structs as (name, place, field names)."""
+    tables, structs = [], []
+    for path, text, code in product_sources():
+        crate = path.split(os.sep)[0]
+        place = lambda start: f"{path}:{text.count(chr(10), 0, start) + 1}"
+        for m in TABLE.finditer(code):
+            if any(start < m.start() < end for start, end in inside_functions[path]):
+                continue
+            end, depth = m.end(), 0
+            while end < len(code) and (depth or code[end] != ';'):
+                depth += code[end] in "([{"
+                depth -= code[end] in ")]}"
+                end += 1
+            body = tokens(text[m.end():end])[0]
+            if len(body) >= RUN:
+                tables.append((f"{crate}::{m.group(1)}", place(m.start()), body))
+        for m in STRUCT.finditer(code):
+            inside, depth, fields = code[m.end():shape.close(code, m.end() - 1) - 1], 0, []
+            # Only the struct's own fields: a field's type may hold braces.
+            for line in inside.split('\n'):
+                if not depth and (field := FIELD.match(line)):
+                    fields.append(field.group(1))
+                depth += sum(line.count(c) for c in "([{<") - sum(line.count(c) for c in ")]}>")
+            if len(fields) >= TYPE_FIELDS:
+                structs.append((f"{crate}::{m.group(1)}", place(m.start()), tuple(sorted(fields))))
+    return tables, structs
+
+
+def go_types(tree):
+    """Lowercase struct name -> the Go packages that declare it."""
+    packages = collections.defaultdict(set)
+    for part in ("pkg", "br", "cmd", "lightning", "dumpling"):
+        for path in shape.files(os.path.join(tree, part), ".go", {"testdata"}):
+            if not path.endswith("_test.go"):
+                for m in GO_TYPE.finditer(shape.blank(shape.read(path), shape.GO_TOKEN)):
+                    packages[m.group(1).lower()].add(os.path.dirname(path))
+    return packages
+
+
+def pair(one, two, here="", there=""):
+    """The key of two copies; same-named ones of a crate add their files."""
+    if one == two and here:
+        one, two = (f"{name}@{os.path.basename(place.split(':')[0])}" for name, place in ((one, here), (two, there)))
+    return " ".join(sorted((one, two)))
 
 
 def copies(tree):
     """(kind, key) -> (size, where)."""
-    functions, names, texts = [], collections.defaultdict(dict), collections.defaultdict(dict)
+    spans = collections.defaultdict(list)
+    functions, plains, names, texts = [], [], collections.defaultdict(dict), collections.defaultdict(dict)
     for path, text, code, start, name, brace, end in shape.product_functions(CRATES):
-        body, messages = tokens(text[brace:end])
+        body, plain, messages = tokens(text[brace:end])
+        spans[path].append((brace, end))
         crate = path.split(os.sep)[0]
         place = f"{path}:{text.count(chr(10), 0, start) + 1}"
         functions.append((f"{crate}::{name}", place, body))
+        plains.append(plain)
         if '_' in name and len(body) >= NAME_FLOOR and not code[code.rfind('\n', 0, start) + 1:start + 1][:1].isspace():
             names[name].setdefault(crate, place)
         for each in messages:
             texts[each].setdefault(crate, place)
+    tables, structs = tables_and_structs(spans)
     packages, go_texts = go_side(tree)
     found = {}
-    for (left, right), size in shared_runs(functions).items():
-        (one, here, _), (two, there, _) = functions[left], functions[right]
+    everything = functions + tables
+    runs = shared_runs(everything)
+    for (left, right), size in shared_runs(tables, RUN, TABLE_NAMES).items():
+        if tables[left][0].split("::")[0] != tables[right][0].split("::")[0]:
+            runs[len(functions) + left, len(functions) + right] = size
+    for (left, right), size in runs.items():
+        (one, here, _), (two, there, _) = everything[left], everything[right]
         if size < RUN_IN_ONE_CRATE and one.split("::")[0] == two.split("::")[0]:
             continue
-        key = "code", " ".join(sorted((one, two)))
+        key = "code", pair(one, two)
         found[key] = max(found.get(key, (0, "")), (size, f"{here} {there}"))
+
+    # The same code under other names.
+    alike = collections.defaultdict(list)
+    for which, plain in enumerate(plains):
+        marks = {t for t in plain if t not in KEYWORDS and t not in (VARIABLE, "T", "f", '""') and (t[0].isalnum() or t[0] == '_')}
+        if len(plain) >= SAME_FLOOR and len(marks) >= SAME_MARKS:
+            alike[hash(tuple(plain))].append(which)
+    for group in alike.values():
+        if not 2 <= len(group) <= IDIOM:
+            continue
+        for i, left in enumerate(group):
+            for right in group[i + 1:]:
+                (one, here, body), (two, there, _) = functions[left], functions[right]
+                if ("code", pair(one, two)) not in found:
+                    key = "same", pair(one, two, here, there)
+                    found[key] = max(found.get(key, (0, "")), (len(body), f"{here} {there}"))
+
+    # A small helper written again in another crate.
+    helpers = collections.defaultdict(list)
+    for name, place, body in functions:
+        if TINY_FLOOR <= len(body) < RUN:
+            if len({t for t in body if t not in KEYWORDS and t != VARIABLE and (t[0].isalpha() or '"' in t)}) >= TINY_NAMES:
+                helpers[tuple(body)].append((name, place))
+    for body, group in helpers.items():
+        if not 2 <= len(group) <= IDIOM:
+            continue
+        for i, (one, here) in enumerate(group):
+            for two, there in group[i + 1:]:
+                if one.split("::")[0] != two.split("::")[0] and ("same", pair(one, two)) not in found:
+                    found["tiny", pair(one, two)] = len(body), f"{here} {there}"
+
+    # Most of a small function, found in another.
+    small = [f for f in functions if NEAR_FLOOR <= len(f[2]) <= NEAR_CEILING]
+    for (left, right), size in shared_runs(small, NEAR_RUN, NEAR_NAMES, NEAR_NAMES_IN_ALL).items():
+        (one, here, body), (two, there, other) = small[left], small[right]
+        if one == two or size < NEAR_SHARE * min(len(body), len(other)):
+            continue
+        key = pair(one, two)
+        if not any((kind, key) in found for kind in ("code", "same", "tiny")):
+            found["near", key] = max(found.get(("near", key), (0, "")), (size, f"{here} {there}"))
+
+    # One record declared twice.
+    declared, records = go_types(tree), collections.defaultdict(list)
+    for name, place, fields in structs:
+        records[fields].append((name, place))
+    for fields, group in records.items():
+        if not 2 <= len(group) <= IDIOM:
+            continue
+        for i, (one, here) in enumerate(group):
+            for two, there in group[i + 1:]:
+                go_copies = min(len(declared.get(each.split("::")[1].lower(), ())) for each in (one, two))
+                if one != two and go_copies < 2:
+                    found["type", pair(one, two)] = len(fields), f"{here} {there}"
+
     for kind, seen, allowed in (
         ("name", names, lambda name: len(packages.get(name.replace('_', '').lower(), ()))),
         ("text", texts, lambda text: len(go_texts.get(text, ()))),
@@ -196,6 +369,9 @@ def main():
             sys.exit("go-copy-audit: --accept KIND KEY REASON, of a copy the audit reports")
         baseline[rest[1], rest[2]] = found[rest[1], rest[2]][0], rest[3].replace('\t', ' ')
         return store(baseline)
+    if option == "--adopt":
+        store({k: (size, baseline.get(k, (0, ""))[1]) for k, (size, _) in found.items()})
+        return print(f"go-copy-audit: baseline written, {len(found)} entries, {sum(1 for k in found if k not in baseline)} new")
     first = not os.path.exists(BASELINE)
     worse = [(k, v) for k, v in sorted(found.items()) if v[0] > baseline.get(k, (0,))[0] * SLACK]
     if worse and not first:

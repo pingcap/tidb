@@ -33,12 +33,11 @@ code	tidb-ddl::do_modify_column_index_reorg tidb-ddl::do_modify_column_type_with
 code	tidb-ddl::find_partition_id tidb-executor::find_common_or_partitioned_table	49
 code	tidb-ddl::get_modifiable_column_job tidb-planner::update_assignment_targets_table	42
 code	tidb-ddl::index_contains_other_reorg tidb-planner::rebuild_table_scan	43
-code	tidb-ddl::modify_column_with_info tidb-ddl::rename_column	223
+code	tidb-ddl::modify_column_with_info tidb-ddl::rename_column	210
 code	tidb-ddl::modify_schema_charset_and_collate tidb-ddl::modify_schema_default_placement	183
 code	tidb-ddl::on_alter_materialized_view tidb-ddl::on_alter_materialized_view_log_purge	148
 code	tidb-ddl::on_create_materialized_view tidb-ddl::on_create_materialized_view_log	130
 code	tidb-ddl::on_create_materialized_view tidb-ddl::on_create_materialized_view_shadow	103
-code	tidb-ddl::on_create_materialized_view tidb-executor::mv_refresh_related_table_ids	42
 code	tidb-ddl::on_create_materialized_view_log tidb-ddl::on_create_materialized_view_shadow	103
 code	tidb-ddl::on_recover_schema tidb-ddl::on_recover_table	281
 code	tidb-ddl::on_reorganize_partition tidb-ddl::rollback_like_drop_partition	101
@@ -78,7 +77,7 @@ code	tidb-executor-join::try_to_match_outers tidb-executor-join::try_to_match_ou
 code	tidb-executor::add_function tidb-planner-core-operator-physicalop::with_heavy_cost_function_for_tiflash_prefetch	51
 code	tidb-executor::admin_check_table_plan tidb-planner::delete_targets	40
 code	tidb-executor::analyze_stats_delta_target_ids tidb-stats-handle-storage::physical_table_ids	54
-code	tidb-executor::build_batch_point_get tidb-executor::build_point_get	131
+code	tidb-executor::build_batch_point_get tidb-executor::build_point_get	132
 code	tidb-executor::build_mem_index_lookup_reader tidb-executor::build_mem_index_merge_reader	119
 code	tidb-executor::build_mem_index_lookup_reader tidb-executor::build_mem_index_reader	152
 code	tidb-executor::explain_cell tidb-ranger::cond_datum	44
@@ -105,6 +104,7 @@ code	tidb-gcworker::delete_ranges tidb-gcworker::redo_delete_ranges	183
 code	tidb-gcworker::run_gc_job tidb-gcworker::run_keyspace_delete_range	100
 code	tidb-go-semver::fmt tidb-sem-v2::fmt	49
 code	tidb-goruntime::go tidb-goruntime::go_detached	100
+code	tidb-infoschema::STATEMENTS_SUMMARY_COLUMNS tidb-infoschema::WORKLOAD_TIDB_STATEMENTS_STATS_COLUMNS	160
 code	tidb-infoschema::charset tidb-table::charset	45
 code	tidb-infoschema::from_table_info tidb-planner::fast_dml_point_output	40
 code	tidb-infoschema::partition_definitions tidb-planner-core-operator-logicalop::partition_definitions	45
@@ -118,7 +118,6 @@ code	tidb-model::decode_add_primary_key_v1 tidb-model::decode_single_add_index_v
 code	tidb-model::decode_v1 tidb-model::decode_v1	109
 code	tidb-model::go_json_merge tidb-model::go_json_merge	179
 code	tidb-mvservice::handle_purge_task_result_inner tidb-mvservice::handle_refresh_task_result_inner	163
-code	tidb-objstore::fetch tidb-oss-sdk::fetch	176
 code	tidb-planner-cardinality::column_mask_and_ranges tidb-planner::estimate_int_table_path	41
 code	tidb-planner-core-joinorder::make_inner_join tidb-planner::correlate	41
 code	tidb-planner-core-operator-logicalop::deep_clone tidb-planner-core-operator-physicalop::deep_clone	43
@@ -132,13 +131,8 @@ code	tidb-planner-core-rule::discounted_handle_prefix tidb-planner::partial_hand
 code	tidb-planner::build_aggregation tidb-planner::build_distinct	168
 code	tidb-planner::build_compare_materialized_view tidb-planner::build_ddl	177
 code	tidb-planner::build_complete_diff_handle_cols tidb-planner::build_mv_table_pk_handle_cols	103
-code	tidb-planner::build_converged_union_index_merge_task tidb-planner::build_prepared_index_merge_task	164
-code	tidb-planner::build_converged_union_index_merge_task tidb-planner::find_best_task_4_logical_data_source_paths	359
-code	tidb-planner::build_converged_union_index_merge_task tidb-planner::push_index_partial	156
 code	tidb-planner::build_partial_path_for_mv_index tidb-planner::fill_index_path	102
-code	tidb-planner::build_prepared_index_merge_task tidb-planner::find_best_task_4_logical_data_source_paths	198
 code	tidb-planner::build_set_opr_trim_projection tidb-planner::build_trim_projection	139
-code	tidb-planner::find_best_task_4_logical_data_source_paths tidb-planner::push_index_partial	166
 code	tidb-planner::get tidb-planner::get_borrowed	103
 code	tidb-planner::get_full_analyze_columns_info tidb-stats-handle-autoanalyze-priorityqueue::current_index_names	50
 code	tidb-planner::index_join_normalized_info tidb-planner::physical_operator_own_info	210
@@ -196,6 +190,7 @@ name	apply_predicate_simplification	2
 name	apply_predicate_simplification_for_join	2
 name	as_string	2
 name	auto_id_schema	2
+name	bad_number	2	each crate wraps Go's ErrBadNumber in its own error type
 name	bind_metrics_vars	2
 name	bootstrap_session	2
 name	build_create_view	2
@@ -271,6 +266,7 @@ name	error_equal	2
 name	error_field	5
 name	error_text	2
 name	eval_expire_time	2
+name	eval_int	3	Go's EvalInt of three receivers: a function argument, an aggregate's argument, a key constant
 name	expr_from_schema	2
 name	expressions_to_pb_list	2
 name	extract_columns_from_condition	2
@@ -311,6 +307,7 @@ name	histogram_definitions	2
 name	indent_4_child	2
 name	index_ranges_to_kv_ranges	2
 name	ingest_error	2
+name	init_connect	2	the variable's validator in tidb-variable, and Go clientConn.initConnect in tidb-server
 name	init_dashboard_series	3
 name	initialize_temp_dir	2
 name	insertion_sort	2
@@ -380,7 +377,6 @@ name	query_locked_tables	2
 name	query_unescape	2
 name	query_value	2
 name	query_visit_info	2
-name	quote_bytes	2
 name	quote_identifier	2
 name	read_bytes	2
 name	read_last_lines	2
@@ -399,7 +395,6 @@ name	resolve_expression	2
 name	resolve_insert_target	2
 name	ret_type_of	2
 name	rewrite_expr_resolved	2
-name	rewrite_join	2
 name	row_i64	2
 name	row_int	2
 name	row_string	2
@@ -452,6 +447,7 @@ name	unix_seconds	2
 name	unix_timestamp	2
 name	unquote_char	2
 name	unquote_string	2
+name	url_path	2	Go's URL.Path read two ways: a request target with its escapes decoded, and a PD response's request URL
 name	validate_cloud_storage_uri	3
 name	validate_identifier	3
 name	validate_snapshot	2
@@ -468,7 +464,478 @@ name	wrong_value	2
 name	zap_error	5
 name	zero_time	3
 name	zone_name	3
+near	tidb-ast::format_double_quoted_string tidb-domain::toml_quoted	83
+near	tidb-ast::restore tidb-planner::set_op_name	65
+near	tidb-ast::restore_into tidb-ast::restore_into_with_context	148
+near	tidb-ast::sem_command tidb-ast::sql	72
+near	tidb-ast::target_qb_name tidb-hint::set_hint_qb_name	97
+near	tidb-autoid-service::alloc_auto_id tidb-autoid-service::rebase	68
+near	tidb-autoid-service::rebase tidb-autoid::rebase	72
+near	tidb-autoid::force_rebase_to_next tidb-autoid::reset	48
+near	tidb-br::append tidb-br::flush_checksum_item	77
+near	tidb-br::get_all_stores tidb-ingestor-ingestctrl::all_stores	62
+near	tidb-br::new_backoff_retry_all_error_strategy tidb-br::new_backoff_retry_all_except_strategy	39
+near	tidb-br::normalize_rule tidb-br::parse_rule	59
+near	tidb-br::parse_import_threads_from_config tidb-br::parse_log_backup_enable_from_config	71
+near	tidb-chunk::begin_close tidb-chunk::begin_reset	139
+near	tidb-chunk::memory_usage tidb-chunk::used_memory_usage	54
+near	tidb-codec::append tidb-codec::append_parts	111
+near	tidb-config::store_global_config tidb-config::update_global	63
+near	tidb-datatype::binary_collation_name tidb-expr::fix_string_type_for_max_length	33
+near	tidb-datatype::compare_with_context tidb-datatype::compare_with_error	70
+near	tidb-datatype::encode_sorted_object_views tidb-datatype::encode_view_array	107
+near	tidb-datatype::fmt tidb-datatype::to_number	109
+near	tidb-datatype::naive_datetime tidb-planner::datum_to_unix_nanos	66
+near	tidb-datatype::naive_datetime tidb-planner::decode_to_time	66
+near	tidb-datatype::naive_datetime tidb-timer-tablestore::result_datum	66
+near	tidb-datatype::naive_datetime tidb-ttl::sql_args	65
+near	tidb-datatype::to_chunk_my_decimal tidb-datatype::to_my_decimal	46
+near	tidb-ddl-build::build_partition_expression tidb-table::build_stored_expression	132
+near	tidb-ddl-build::list_columns_type_allowed tidb-ddl::is_col_type_allowed_as_partitioning_col	29
+near	tidb-ddl-build::partition_comment_text tidb-parser-format::output_format	71
+near	tidb-ddl::alter_placement_policy tidb-ddl::create_placement_policy	75
+near	tidb-ddl::best_effort_update_materialized_schedule_info_next_unix_seconds tidb-ddl::delete_materialized_view_refresh_alert	61
+near	tidb-ddl::check_index_operation_materialized_view_constraints tidb-ddl::check_table_materialized_view_constraints	51
+near	tidb-ddl::create_sequence tidb-ddl::create_table	128
+near	tidb-ddl::datum_text tidb-executor::datum_text	70
+near	tidb-ddl::delete_create_materialized_view_refresh_info tidb-ddl::delete_materialized_view_log_purge_info	80
+near	tidb-ddl::finish_alter_table_job tidb-ddl::new_check_constraint_job	61
+near	tidb-ddl::finish_alter_table_job tidb-ddl::partition_job	57
+near	tidb-ddl::finish_masking_policy_job tidb-ddl::group_step	89
+near	tidb-ddl::group_step tidb-ddl::policy_step	105
+near	tidb-ddl::init_create_materialized_view_build_session tidb-executor::inject_tiflash_session_vars_applied	49
+near	tidb-ddl::insert_masking_policy_into_sys_table tidb-ddl::update_masking_policy_in_sys_table	150
+near	tidb-ddl::insert_masking_policy_into_sys_table tidb-ddl::update_masking_policy_names_in_sys_table	64
+near	tidb-ddl::masking_policy_job tidb-ddl::resource_group_job	90
+near	tidb-ddl::new_check_constraint_job tidb-ddl::partition_job	57
+near	tidb-ddl::update_masking_policy_in_sys_table tidb-ddl::update_masking_policy_names_in_sys_table	83
+near	tidb-distsql::fill_chunk tidb-distsql::next_row	68
+near	tidb-domain-affinity::manager tidb-domain-affinity::set_pd_client_for_test	39
+near	tidb-domain-core::advanced_sys_session_pool tidb-domain-core::dxf_session_pool	91
+near	tidb-domain-core::cleanup_corrupted_analyze_jobs_on_current_instance tidb-domain-core::cleanup_corrupted_analyze_jobs_on_dead_instances	191
+near	tidb-domain-core::drop tidb-domain-core::shutdown	50
+near	tidb-domain-core::get tidb-domain-core::get_ddl_info	69
+near	tidb-domain-crossks::close_entry tidb-domain-crossks::get	47
+near	tidb-domain-infosync::add_resource_group tidb-domain-infosync::modify_resource_group	35
+near	tidb-domain::generate_extract_stmt_file tidb-replayer::generate_plan_replayer_file_name	72
+near	tidb-domain::get tidb-domain::get_by_registry_index	185
+near	tidb-dumpformat-parquetfile::byte_array_datum tidb-dumpformat-parquetfile::fixed_len_byte_array_datum	51
+near	tidb-dxf-importinto::generate_collect_conflicts_specs tidb-dxf-importinto::generate_conflict_resolution_specs	82
+near	tidb-dxf-importinto::switch_tikv_2_normal_mode tidb-dxf-importinto::switch_tikv_mode	58
+near	tidb-dxf-scheduler::answer tidb-dxf-scheduler::answer_with_task	89
+near	tidb-dxf-scheduler::answer tidb-dxf-scheduler::get_cleanup_tasks	78
+near	tidb-dxf-scheduler::answer tidb-dxf-scheduler::take	31
+near	tidb-dxf-scheduler::answer_with_task tidb-dxf-scheduler::take	31
+near	tidb-dxf-scheduler::get_subtask_errors_if_any_failed_or_canceled tidb-dxf-scheduler::on_resuming	63
+near	tidb-dxf-scheduler::on_cancelling tidb-dxf-scheduler::on_paused	57
+near	tidb-dxf-scheduler::on_cancelling tidb-dxf-scheduler::schedule_task	53
+near	tidb-dxf-scheduler::on_paused tidb-dxf-scheduler::schedule_task	53
+near	tidb-dxf-storage::get_bytes tidb-ttl-ttlworker::get_bytes	67
+near	tidb-dxf-storage::get_first_subtask_in_states tidb-dxf-storage::get_subtasks_by_exec_id_and_step_and_states	90
+near	tidb-dxf-testutil::get_rand_node_ids tidb-dxf-testutil::update_live_exec_ids	44
+near	tidb-dxf-testutil::insert_subtask tidb-dxf-testutil::insert_subtask_with_summary	106
+near	tidb-encrypt::aes_decrypt_with_cfb tidb-encrypt::aes_encrypt_with_cfb	83
+near	tidb-errno::increment_error tidb-errno::increment_warning	114
+near	tidb-execdetails::cop_tasks_summary tidb-execdetails::with_exec_details_and_cop_summary	112
+near	tidb-execdetails::merge tidb-execdetails::merge_borrowed	107
+near	tidb-execdetails::merge_cop_exec_details tidb-execdetails::merge_cop_exec_details_borrowed	137
+near	tidb-execdetails::merge_exec_details tidb-execdetails::merge_owned_commit_details	57
+near	tidb-execdetails::merge_lock_keys_exec_details tidb-execdetails::merge_shared_lock_keys_exec_details	61
+near	tidb-execdetails::record_cop_stats tidb-execdetails::record_one_cop_task	121
+near	tidb-executor-aggfuncs::mem_delta tidb-executor-aggfuncs::value_bytes	90
+near	tidb-executor-join::build_spill_bytes tidb-executor-join::probe_spill_bytes	55
+near	tidb-executor-mviewdeltamergeagg::build_insert_row tidb-executor-mviewdeltamergeagg::build_update_rows	92
+near	tidb-executor-sortexec::close tidb-executor-sortexec::open	80
+near	tidb-executor-sortexec::run_cop_segment tidb-executor-sortexec::run_one_segment	160
+near	tidb-executor-sortexec::spill_heap tidb-executor-sortexec::spill_remaining_heap	114
+near	tidb-executor-windows::close tidb-executor-windows::open	56
+near	tidb-executor::admin_dag tidb-executor::build_dag_pb	86
+near	tidb-executor::begin_point_get_region tidb-executor::begin_run_stmt_region	50
+near	tidb-executor::build_dag_pb tidb-executor::build_idx_dag_pb	109
+near	tidb-executor::build_handle tidb-util-regionsplit::build_handle_by_datums	63
+near	tidb-executor::check_rows tidb-executor::do_check	77
+near	tidb-executor::datetime_datum tidb-executor::update_time_datum	106
+near	tidb-executor::explain_ddl_plan tidb-executor::explain_field_types	53
+near	tidb-executor::get_data_from_session_variables tidb-executor::set_data_for_variables_info	83
+near	tidb-executor::lock_refresh_info_row tidb-executor::read_refresh_info_snapshot	54
+near	tidb-executor::new_analyze_handle_global_stats_job tidb-stats-handle-globalstats::find_column_name_by_id	51
+near	tidb-executor::next tidb-executor::next_inner	61
+near	tidb-executor::open tidb-executor::open_self	55
+near	tidb-executor::plan_columns tidb-executor::show_next_row_id_exec	54
+near	tidb-executor::remove_record tidb-executor::update_record	81
+near	tidb-expr::cast_arg_as_string_type tidb-expr::wrap_with_cast_as_string	88
+near	tidb-expr::cast_as_json_typed tidb-expr::cast_as_json_value_typed	78
+near	tidb-expr::cast_as_vector_float32 tidb-expr::extremum_vector	54
+near	tidb-expr::cast_as_vector_float32 tidb-expr::vector	54
+near	tidb-expr::err_regexp tidb-expr::err_regexp_wrapping_error	47
+near	tidb-expr::extremum_vector tidb-expr::vector	99
+near	tidb-expr::json_keys tidb-expr::json_length	96
+near	tidb-expr::log10 tidb-expr::log2	64
+near	tidb-expr::radix_string_bits_bytes tidb-expr::radix_truncated	60
+near	tidb-expr::to_days tidb-expr::to_seconds	113
+near	tidb-expression-aggregation::type_infer_4_avg tidb-expression-aggregation::type_infer_4_sum	138
+near	tidb-funcdep::closure_of_strict tidb-funcdep::in_closure	105
+near	tidb-go-semver::validate_identifier tidb-sem-v2::validate_identifier	63
+near	tidb-goruntime::block_on_until tidb-goruntime::park_on	61
+near	tidb-goruntime::drop tidb-goruntime::submit	63
+near	tidb-goruntime::leave_single_entered tidb-goruntime::reconcile_entered_slow	50
+near	tidb-goruntime::lock tidb-goruntime::lock_at	50
+near	tidb-goruntime::spawn_io tidb-goruntime::spawn_io_shared	133
+near	tidb-hint::restore_2_join_hint tidb-hint::restore_table_argument	56
+near	tidb-infoschema::add_table_info tidb-infoschema::add_table_item	74
+near	tidb-infoschema::inherit_loader_state tidb-infoschema::metadata_copy	112
+near	tidb-infoschema::schema_by_id tidb-infoschema::schema_by_name	64
+near	tidb-infoschema::try_find_table_in tidb-infoschema::try_find_view_in	137
+near	tidb-infoschema::try_get_in tidb-infoschema::try_table_handle_by_key	100
+near	tidb-ingestor-ingestctrl::ingest tidb-ingestor-ingestctrl::multi_ingest	57	ImportSST's Ingest and MultiIngest are two gRPC methods with their own messages
+near	tidb-ingestor-simplesst::create_dup_writer tidb-ingestor-simplesst::create_storage_writer	85
+near	tidb-kv::batch_get tidb-kv::commit	49
+near	tidb-kv::batch_get tidb-kv::get	50
+near	tidb-kv::bind tidb-kv::bind_with_request_source	124
+near	tidb-kv::commit tidb-kv::get	49
+near	tidb-kv::delete tidb-kv::set	177
+near	tidb-kv::get_low_resolution_timestamp_async tidb-kv::get_timestamp_async	48
+near	tidb-kv::get_tiflash_store_count tidb-kv::store_addresses	61
+near	tidb-lexer::scan_b tidb-lexer::scan_x	102
+near	tidb-lightning-metric::collectors tidb-lightning-metric::register_to	91
+near	tidb-lightning-worker::apply tidb-lightning-worker::recycle	71
+near	tidb-meta::advance_global_ids tidb-meta::gen_global_id	53
+near	tidb-meta::advance_global_ids tidb-meta::gen_global_ids	53
+near	tidb-meta::create_masking_policy tidb-meta::update_masking_policy	78
+near	tidb-model::decode_add_columnar_index_v1 tidb-model::decode_rename_index_v1	113
+near	tidb-model::decode_add_columnar_index_v1 tidb-model::decode_v1	98
+near	tidb-model::decode_finished_add_index_scalar_v1 tidb-model::decode_v1	126
+near	tidb-model::get_finished_drop_table_args tidb-model::get_finished_modify_column_args	130
+near	tidb-model::schedule_go_object tidb-model::schedule_go_object_after_enter	50
+near	tidb-mvservice::execute_purge_task tidb-mvservice::execute_refresh_task	169
+near	tidb-mvservice::fetch_all_tidb_mv_log_accumulation_tasks tidb-mvservice::fetch_all_tidb_mv_log_purge	81
+near	tidb-mvservice::fetch_all_tidb_mv_log_accumulation_tasks tidb-mvservice::fetch_all_tidb_mv_refresh	81
+near	tidb-mvservice::fetch_all_tidb_mv_log_accumulation_tasks tidb-mvservice::fetch_mlog_analyze_tasks	81
+near	tidb-mvservice::fetch_all_tidb_mv_log_purge tidb-mvservice::fetch_all_tidb_mv_refresh	94
+near	tidb-mvservice::fetch_all_tidb_mv_refresh tidb-mvservice::fetch_mlog_analyze_tasks	107
+near	tidb-mvservice::remove_mlog_purge_task tidb-mvservice::remove_mview_task	63
+near	tidb-mvservice::reschedule_mlog_purge tidb-mvservice::reschedule_mlog_purge_success	56
+near	tidb-mvservice::reschedule_mview tidb-mvservice::reschedule_mview_success	56
+near	tidb-mvservice::set_mlog_purge_hist_retention tidb-mvservice::set_mview_refresh_hist_retention	68
+near	tidb-objstore::try_lock_remote_read tidb-objstore::try_lock_remote_write	84
+near	tidb-parser-types::default_length_and_decimal tidb-parser-types::get_default_field_length_and_decimal	144
+near	tidb-parser::parse_admin_checksum tidb-parser::parse_admin_cleanup_table_lock	55
+near	tidb-parser::parse_auth_hash tidb-parser::parse_load_string_value	63
+near	tidb-parser::parse_cast tidb-parser::parse_json_sum_crc32	66	two productions of Go's grammar: ARRAY is optional in one and required, with its own error, in the other
+near	tidb-parser::parse_datetime_precision_func tidb-parser::parse_optional_braces_func	53
+near	tidb-parser::parse_group_by_list tidb-parser::parse_order_list	78
+near	tidb-parser::parse_identifier tidb-parser::parse_identifier_name	45
+near	tidb-parser::parse_import_signed_literal tidb-parser::parse_signed_literal	98
+near	tidb-parser::parse_row_value tidb-parser::parse_values_no_tail	72
+near	tidb-parser::parse_substring_func tidb-parser::parse_translate	94
+near	tidb-parser::parse_with_config_and_connection tidb-parser::parse_with_sql_mode_config_and_connection	62
+near	tidb-parser::reduce_in_list_with_single_literal tidb-parser::reduce_in_row_list_with_single_literal	80
+near	tidb-placement::parse_flow_mapping tidb-placement::parse_flow_sequence	105
+near	tidb-planner-core-joinorder::has_remaining_edges tidb-planner-core-joinorder::has_remaining_edges_in_subset	55
+near	tidb-planner-core-operator-logicalop::deep_clone tidb-planner-core-rule::collect_tree	95
+near	tidb-planner-core-operator-logicalop::join_type_name tidb-planner::join_type_text	39
+near	tidb-planner-core-operator-physicalop::build_physical_join_schema tidb-planner::apply_schema	218
+near	tidb-planner-core-operator-physicalop::deep_clone tidb-planner-core-rule::collect_tree	79
+near	tidb-planner-core-operator-physicalop::exhaust_physical_plans_4_logical_limit tidb-planner-core-operator-physicalop::get_phys_limits	164
+near	tidb-planner-core-operator-physicalop::extract_cor_columns_by_schema_4_physical_plan tidb-planner::matching_cor_columns_by_schema	109
+near	tidb-planner-core-operator-physicalop::find_best_task_4_logical_show tidb-planner-core-operator-physicalop::find_best_task_4_logical_show_ddl_jobs	98
+near	tidb-planner-core-operator-physicalop::find_best_task_4_logical_table_dual tidb-planner::empty_range_dual_task	78
+near	tidb-planner-core-operator-physicalop::physical_window tidb-planner-core-operator-physicalop::sort_base	70
+near	tidb-planner-core-operator-physicalop::to_pb tidb-planner-core-operator-physicalop::to_pb_v2	74
+near	tidb-planner-core-rule::range_columns_max_cmp tidb-planner-core-rule::range_columns_min_cmp	84
+near	tidb-planner-coretestsdk::mock_state_none_column_table tidb-planner-coretestsdk::mock_unsigned_table	104
+near	tidb-planner-costusage::div_cost_ver2 tidb-planner-costusage::mul_cost_ver2	69
+near	tidb-planner-util::build_handle_from_index_row tidb-planner-util::build_partition_handle_from_index_row	74
+near	tidb-planner::bind_non_prepared_dml_plan tidb-planner::bind_non_prepared_select_plan	207
+near	tidb-planner::check_view_for_found_rows tidb-planner::revalidate_sql_calc_found_rows	88
+near	tidb-planner::collect_prepared_table_names tidb-planner::prepared_dml_table_names	153
+near	tidb-planner::delete_targets tidb-planner::single_update_assignments	68
+near	tidb-planner::delete_targets tidb-planner::update_target_columns	62
+near	tidb-planner::enter tidb-planner::leave	90
+near	tidb-planner::remove_locks tidb-planner::remove_union_scans	77
+near	tidb-planner::single_update_assignments tidb-planner::update_target_columns	57
+near	tidb-privilege::clear_failed_login_count tidb-privilege::verify_account_auto_lock	71
+near	tidb-privilege::record_failed_login tidb-privilege::verify_account_auto_lock	71
+near	tidb-privilege::verify_dynamic tidb-privilege::verify_static	79
+near	tidb-protocol::write_logical_payload tidb-protocol::write_packet	80
+near	tidb-ranger::points_2_ranges tidb-ranger::points_2_table_ranges	121
+near	tidb-redact::azure_blob_storage_fields tidb-redact::gcs_fields	53
+near	tidb-redact::gcs_fields tidb-redact::s3_fields	59
+near	tidb-resourcegroup-ruv2::ru_formula_values tidb-resourcegroup-ruv2::valid	68
+near	tidb-resourcemanager-pool-workerpool::release tidb-resourcemanager-pool-workerpool::wait	41
+near	tidb-schemacmp::compare tidb-schemacmp::join	79
+near	tidb-server::append tidb-server::append_my_decimal	126
+near	tidb-server::append_eof_packet_from_options tidb-server::encode_ok_like_packet	112
+near	tidb-server::append_metadata_packets tidb-server::encode_text_result_set	93
+near	tidb-server::flush tidb-server::read	41
+near	tidb-server::flush tidb-server::read_nonblocking	41
+near	tidb-server::flush tidb-server::write	41
+near	tidb-server::flush tidb-server::write_vectored	41
+near	tidb-server::http_error tidb-server::serve_error	40
+near	tidb-server::read tidb-server::read_nonblocking	43
+near	tidb-server::read tidb-server::write	43
+near	tidb-server::read tidb-server::write_vectored	43
+near	tidb-server::read_nonblocking tidb-server::write	43
+near	tidb-server::read_nonblocking tidb-server::write_vectored	43
+near	tidb-server::row_packet tidb-server::row_packet_owned	93
+near	tidb-server::row_packet tidb-server::row_packet_owned_into	119
+near	tidb-server::set_read_timeout tidb-server::socket_handle	53
+near	tidb-server::write tidb-server::write_vectored	91
+near	tidb-session::admit_alter_resource_group tidb-session::admit_create_resource_group	91
+near	tidb-session::admit_alter_resource_group tidb-session::admit_drop_resource_group	88
+near	tidb-session::alter_ddl_job tidb-session::command_ddl_jobs	63
+near	tidb-session::broadcast_query_runner tidb-session::http_global_setter	194
+near	tidb-session::call_with_sctx tidb-session::execute	97
+near	tidb-session::close tidb-session::drop	101
+near	tidb-session::execute_internal tidb-session::parse	52
+near	tidb-session::for_bootstrap tidb-session::for_global_var_init	49
+near	tidb-session::get tidb-session::open_sql_session	53
+near	tidb-session::get_store tidb-session::store_keyspace	45
+near	tidb-session::implicit_statement_options tidb-session::statement_transaction_options	61
+near	tidb-session::info_schema tidb-session::refresh_latest_info_schema	39
+near	tidb-session::latest_read_only_schema tidb-session::read_only_schema	52
+near	tidb-session::refuse_if_present tidb-syssession::find_system_table	88
+near	tidb-session::register_internal_session tidb-session::unregister_internal_session	52
+near	tidb-session::setup_extract_handle tidb-session::start_plan_replayer_handle	62
+near	tidb-sli::small_txn_write_duration tidb-sli::txn_write_throughput	53
+near	tidb-stats-handle-globalstats::find_column_name_by_id tidb-stats-handle-globalstats::find_index_name_by_id	52
+near	tidb-stats-handle-storage::loaded_columns tidb-stats-handle-storage::loaded_indexes	84
+near	tidb-stats::set_col tidb-stats::set_idx	45
+near	tidb-stmtsummary::as_f64 tidb-stmtsummary::as_i64	60
+near	tidb-stmtsummary::as_f64 tidb-stmtsummary::as_u64	60
+near	tidb-stmtsummary::as_i64 tidb-stmtsummary::as_u64	61
+near	tidb-store-driver-error::cause_error_string tidb-terror::cause_error_string	61
+near	tidb-store-driver-txn::batch_get tidb-store-driver-txn::batch_get_committed	58
+near	tidb-store-driver-txn::first tidb-store-driver-txn::snapshot_first	58
+near	tidb-store-driver-txn::presume_not_exists_keys tidb-store-driver-txn::take_presume_not_exists	63
+near	tidb-store-driver-txn::set_resource_group_name tidb-store-driver-txn::set_statement_assertion_level	52
+near	tidb-stringutil::compile_pattern_binary_into tidb-stringutil::compile_pattern_into	60
+near	tidb-sysutil::sysctl_fixed tidb-sysutil::sysctl_raw	100
+near	tidb-table::add_column tidb-table::add_hidden_column	57
+near	tidb-tablecodec::encode_meta_key tidb-tablecodec::encode_meta_key_prefix	50
+near	tidb-ttl::write_delete tidb-ttl::write_select_columns	90
+near	tidb-ttl::write_force_index tidb-ttl::write_use_no_index	41
+near	tidb-unistore-tikv::commit tidb-unistore-tikv::commit_owned	132
+near	tidb-unistore-tikv::create_mpp_task_handler tidb-unistore-tikv::get_mpp_task_handler	41
+near	tidb-unistore-tikv::get_mpp_task_handler tidb-unistore-tikv::remove_mpp_task_handler	41
+near	tidb-unistore-tikv::physical_scan_lock tidb-unistore-tikv::scan_lock	67
+near	tidb-unistore-tikv::set_external_timestamp tidb-unistore::set_external_timestamp	70
+near	tidb-variable::check_float tidb-variable::check_uint64	118
+near	tidb-variable::check_int64 tidb-variable::check_uint64	146
+near	tidb-variable::configure tidb-variable::set_spill_storage	58
+near	tidb-variable::configure tidb-variable::set_tmp_storage_on_oom	63
+near	tidb-variable::set_spill_storage tidb-variable::set_tmp_storage_on_oom	60
+near	tidb-variable::tidb_auto_analyze_ratio tidb-variable::validate_auto_analyze_ratio	67
+near	tidb-versioninfo::command_output tidb-versioninfo::main	64
+same	tidb-ast::accept@mview.rs tidb-ast::accept@mview.rs	58
+same	tidb-ast::accept_ref@mview.rs tidb-ast::accept_ref@mview.rs	56
+same	tidb-ast::eq@lib.rs tidb-ast::eq@lib.rs	45
+same	tidb-ast::restore_cleanup_into tidb-ast::restore_into	36
+same	tidb-ast::restore_into@analyze.rs tidb-ast::restore_into@incremental.rs	55
+same	tidb-ast::restore_into@check.rs tidb-ast::restore_into@check.rs	49
+same	tidb-ast::restore_roles tidb-ast::restore_users	41
+same	tidb-autoid::alloc_auto_id tidb-autoid::rebase	53
+same	tidb-autoid::checked_force_rebase_base@lib.rs tidb-autoid::checked_force_rebase_base@lib.rs	55
+same	tidb-autoid::rebase_to_next@lib.rs tidb-autoid::rebase_to_next@lib.rs	67
+same	tidb-bindinfo::collect_subquery_offsets tidb-bindinfo::collect_term_offsets	66
+same	tidb-br::update_checksum_response tidb-executor::update_checksum_response	65
+same	tidb-cdcutil::info_key tidb-cdcutil::status_key	40
+same	tidb-charset::hex_bytes@ascii_encoding.rs tidb-charset::hex_bytes@utf8_encoding.rs	41
+same	tidb-charset::utf8_peek@ascii_encoding.rs tidb-charset::utf8_peek@utf8_encoding.rs	69
+same	tidb-chunk::alias tidb-chunk::alias_snapshot	64
+same	tidb-chunk::fallback tidb-memory::get_fallback	53
+same	tidb-chunk::with_float64s_mut tidb-chunk::with_int64s_mut	45
+same	tidb-chunk::with_float64s_mut tidb-chunk::with_uint64s_mut	45
+same	tidb-chunk::with_int64s_mut tidb-chunk::with_uint64s_mut	45
+same	tidb-datatype::as_i64 tidb-datatype::as_u64	36
+same	tidb-datatype::chinese_ci_compare tidb-datatype::general_ci_compare	195
+same	tidb-datatype::get_int64 tidb-rowcodec::datum_go_i64_bits	109
+same	tidb-datatype::get_int64 tidb-stats::datum_raw_i64	109
+same	tidb-datatype::truncate tidb-expr::go_truncate_float	64
+same	tidb-datatype::vec_compare_ii tidb-datatype::vec_compare_uu	73
+same	tidb-ddl-build::find_column_by_name tidb-model::find_column_by_name	30
+same	tidb-ddl-ingest::filter_processing_job_ids_sql tidb-unistore-cophandler::go_byte_slice	37
+same	tidb-ddl-ingest::flush_engines tidb-ingestor-ingestctrl::flush_all_engines	34
+same	tidb-ddl-ingest::serialize tidb-ddl::serialize	30
+same	tidb-ddl-ingest::serialize tidb-ingestor-simplesst::serialize	30
+same	tidb-ddl::close@backfilling_operators.rs tidb-ddl::close@backfilling_operators.rs	54
+same	tidb-ddl::get_batch_table_scan_task tidb-ddl::get_batch_temp_index_scan_task	96
+same	tidb-ddl::get_split_idx_physical_start_and_other_idx_keys tidb-util-regionsplit::get_split_idx_physical_start_and_other_idx_keys	65
+same	tidb-ddl::inject_mock_dml_execution tidb-ddl::inject_mock_dml_execution_merging	54
+same	tidb-ddl::lock_tables_args tidb-ddl::masking_policy_args	75
+same	tidb-ddl::policy_args tidb-ddl::table_partition_args	53
+same	tidb-ddl::read tidb-infoschema::read	34
+same	tidb-ddl::serialize tidb-ingestor-simplesst::serialize	30
+same	tidb-disjointset::equal_long_bytes tidb-goruntime::equal_blocks	131
+same	tidb-domain-core::drop@mod.rs tidb-domain-core::drop@mod.rs	55
+same	tidb-domain-core::drop@mod.rs tidb-domain-core::drop@ru_stats_writer.rs	55
+same	tidb-domain-core::drop@mod.rs tidb-domain-core::drop@telemetry.rs	55
+same	tidb-domain-core::drop@mod.rs tidb-domain-core::drop@workload_learning.rs	55
+same	tidb-domain-core::drop@ru_stats_writer.rs tidb-domain-core::drop@telemetry.rs	55
+same	tidb-domain-core::drop@ru_stats_writer.rs tidb-domain-core::drop@workload_learning.rs	55
+same	tidb-domain-core::drop@telemetry.rs tidb-domain-core::drop@workload_learning.rs	55
+same	tidb-domain-core::in_table_ids tidb-logutil-consistency::sprint_handles	36
+same	tidb-domain-core::in_table_ids tidb-ranger::ranges_to_go_string	36
+same	tidb-domain-core::nudge tidb-infoschema-issyncer::nudge	62
+same	tidb-domain-core::shutdown tidb-infoschema-issyncer::shutdown	101
+same	tidb-domain-core::shutdown tidb-stats-handle-syncload::shutdown	101
+same	tidb-domain-core::shutdown@cluster_privileges.rs tidb-domain-core::shutdown@cluster_sysvar_seam.rs	101
+same	tidb-domain-core::stats tidb-stats-handle-syncload::stats	44
+same	tidb-domain-core::stats@cluster_privileges.rs tidb-domain-core::stats@cluster_sysvar_seam.rs	44
+same	tidb-domain-core::with_context@telemetry.rs tidb-domain-core::with_context@workload_learning.rs	33
+same	tidb-domain::stores@cluster_discovery.rs tidb-domain::stores@cluster_discovery.rs	67
+same	tidb-dxf-importinto::cleanup@collect_conflicts.rs tidb-dxf-importinto::cleanup@conflict_resolution.rs	46
+same	tidb-dxf-importinto::cleanup@collect_conflicts.rs tidb-dxf-importinto::cleanup@task_executor.rs	46
+same	tidb-dxf-importinto::cleanup@conflict_resolution.rs tidb-dxf-importinto::cleanup@task_executor.rs	46
+same	tidb-dxf-importinto::cleanup@task_executor.rs tidb-dxf-importinto::cleanup@task_executor.rs	46
+same	tidb-dxf-importinto::init@collect_conflicts.rs tidb-dxf-importinto::init@conflict_resolution.rs	60
+same	tidb-dxf-importinto::init@collect_conflicts.rs tidb-dxf-importinto::init@task_executor.rs	60
+same	tidb-dxf-importinto::init@conflict_resolution.rs tidb-dxf-importinto::init@task_executor.rs	60
+same	tidb-dxf-scheduler::assert_satisfied@mock.rs tidb-dxf-scheduler::assert_satisfied@mock.rs	43
+same	tidb-dxf-storage::get_all_subtasks tidb-dxf-storage::get_all_tasks	46
+same	tidb-dxf-storage::get_task_bases_in_states tidb-dxf-storage::get_tasks_in_states	78
+same	tidb-executor-aggfuncs::append_final_result_2_chunk@func_value.rs tidb-executor-aggfuncs::append_final_result_2_chunk@func_value.rs	54
+same	tidb-executor-aggfuncs::deserialize@func_avg.rs tidb-executor-aggfuncs::deserialize@func_sum.rs	104
+same	tidb-executor-aggfuncs::merge tidb-executor-aggfuncs::merge_distinct	81
+same	tidb-executor-aggfuncs::merge@func_avg.rs tidb-executor-aggfuncs::merge@func_sum.rs	127
+same	tidb-executor-aggfuncs::reset_partial_result@func_cume_dist.rs tidb-executor-aggfuncs::reset_partial_result@func_percent_rank.rs	35
+same	tidb-executor-aggfuncs::reset_partial_result@func_cume_dist.rs tidb-executor-aggfuncs::reset_partial_result@func_rank.rs	35
+same	tidb-executor-aggfuncs::reset_partial_result@func_percent_rank.rs tidb-executor-aggfuncs::reset_partial_result@func_rank.rs	35
+same	tidb-executor-aggfuncs::serialize tidb-executor-aggfuncs::serialize_var_pop_distinct	52
+same	tidb-executor-aggfuncs::serialize@func_avg.rs tidb-executor-aggfuncs::serialize@func_sum.rs	71
+same	tidb-executor-aggfuncs::slide@func_max_min.rs tidb-executor-aggfuncs::slide@func_max_min_count.rs	75
+same	tidb-executor-aggfuncs::update tidb-executor-aggfuncs::update_distinct	81
+same	tidb-executor-aggfuncs::update@func_avg.rs tidb-executor-aggfuncs::update@func_sum.rs	140
+same	tidb-executor-aggfuncs::update_partial_result@func_max_min.rs tidb-executor-aggfuncs::update_partial_result@func_max_min_count.rs	60
+same	tidb-executor-importer::as_int tidb-executor-importer::as_string	45
+same	tidb-executor-importer::open_data_engine tidb-executor-importer::open_index_engine	60
+same	tidb-executor-join::clone_joiner@joiner.rs tidb-executor-join::clone_joiner@joiner.rs	34
+same	tidb-executor-join::on_match tidb-executor-join::on_miss_match	31
+same	tidb-executor-join::try_to_match_inners@joiner.rs tidb-executor-join::try_to_match_inners@joiner.rs	184
+same	tidb-executor::admits@mem_reader.rs tidb-executor::admits@mem_reader.rs	57
+same	tidb-executor::compare_float64 tidb-expr::compare_real	30
+same	tidb-executor::datums_text tidb-util-regionsplit::datum_slice_to_string	65
+same	tidb-executor::format_offsets tidb-planner::go_int_slice	34
+same	tidb-executor::from@show_stats.rs tidb-executor::from@show_stats.rs	37
+same	tidb-executor::get_mem_rows_iter@mem_reader.rs tidb-executor::get_mem_rows_iter@mem_reader.rs	73
+same	tidb-executor::new_chunk@record_set.rs tidb-executor::new_chunk@staticrecordset.rs	74
+same	tidb-executor::require_create_user_privilege tidb-executor::require_drop_user_privilege	87
+same	tidb-executor::role_identity@account.rs tidb-executor::role_identity@simple.rs	42
+same	tidb-expr::column_equals tidb-expr::equals	114
+same	tidb-expr::eval_expression_once tidb-expr::eval_once	33
+same	tidb-expr::get_function@builtin_cast.rs tidb-expr::get_function@builtin_cast.rs	73
+same	tidb-expr::get_function@builtin_ilike.rs tidb-expr::get_function@builtin_like.rs	51
+same	tidb-expr::get_function@builtin_math.rs tidb-expr::get_function@builtin_math.rs	67
+same	tidb-expr::memory_usage@grouping_sets.rs tidb-expr::memory_usage@grouping_sets.rs	33
+same	tidb-expr::period_add tidb-expr::period_diff	77
+same	tidb-expr::ret_type_mut tidb-expr::static_type_mut	80
+same	tidb-expr::ret_type_mut tidb-planner::expression_type_mut	80
+same	tidb-expr::ret_type_mut@collation_derive.rs tidb-expr::ret_type_mut@expression.rs	80
+same	tidb-expr::ret_type_mut@collation_derive.rs tidb-expr::ret_type_mut@wrap_cast.rs	80
+same	tidb-expr::ret_type_mut@expression.rs tidb-expr::ret_type_mut@wrap_cast.rs	80
+same	tidb-expr::set_decimal_and_flen_for_datetime tidb-expr::set_decimal_and_flen_for_time	45
+same	tidb-expr::static_type_mut tidb-planner::expression_type_mut	80
+same	tidb-expr::static_type_mut@fold.rs tidb-expr::static_type_mut@substitute.rs	80
+same	tidb-expr::string_with_ctx@grouping_sets.rs tidb-expr::string_with_ctx@grouping_sets.rs	44
+same	tidb-expression-aggregation::lowercase_name tidb-variable::lowered_if_needed	37
+same	tidb-failpoint::enable_call_for_test tidb-failpoint::enable_call_ref_for_test	40
+same	tidb-goruntime::from_shared_bytes_range tidb-goruntime::from_shared_vec	35
+same	tidb-goruntime::set tidb-goruntime::set_decode_slot	45
+same	tidb-infoschema-issyncer::shutdown tidb-stats-handle-syncload::shutdown	101
+same	tidb-infoschema::heap@size.rs tidb-infoschema::heap@size.rs	44
+same	tidb-infoschema::lower_cow@lib.rs tidb-infoschema::lower_cow@planner_view.rs	45
+same	tidb-infoschema::set_partition_definition_names tidb-planner-core-operator-logicalop::set_partition_definition_names	37
+same	tidb-kv::iter tidb-kv::iter_reverse	61
+same	tidb-logutil-consistency::sprint_handles tidb-ranger::ranges_to_go_string	36
+same	tidb-logutil::sample_err_verbose_logger_factory tidb-logutil::sample_logger_factory	67
+same	tidb-memory::wake tidb-mvservice::wake	31
+same	tidb-meta::code tidb-structure::code	30
+same	tidb-meta::database tidb-meta::get_history_ddl_job	48
+same	tidb-meta::databases tidb-meta::policies	48
+same	tidb-meta::gen_masking_policy_id tidb-meta::gen_placement_policy_id	41
+same	tidb-metrics::register_once@server.rs tidb-metrics::register_once@stats.rs	46
+same	tidb-model::decode@history.rs tidb-model::decode@job.rs	65
+same	tidb-model::decode@history.rs tidb-model::decode@reorg.rs	65
+same	tidb-model::decode@job.rs tidb-model::decode@reorg.rs	65
+same	tidb-model::decode@partition.rs tidb-model::decode@partition.rs	68
+same	tidb-model::decode@partition.rs tidb-model::decode@table_info.rs	68
+same	tidb-model::deserialize@resource_group.rs tidb-model::deserialize@resource_group.rs	143
+same	tidb-model::fill_args tidb-model::fill_finished_args	63
+same	tidb-parser::parse_show_status tidb-parser::parse_show_variables	49
+same	tidb-parser::parse_timestamp_add tidb-parser::parse_timestamp_diff	106	two productions of Go's grammar with their own nodes
+same	tidb-pd-client::create_with_lease tidb-pd-client::put_with_timeout	69
+same	tidb-pd-client::delete_count_with_timeout tidb-pd-client::delete_if_mod_revision	61
+same	tidb-pd-client::delete_count_with_timeout tidb-pd-client::get_with_timeout	61
+same	tidb-pd-client::delete_if_mod_revision tidb-pd-client::get_with_timeout	61
+same	tidb-pd-client::lease_keep_alive_once tidb-pd-client::lease_revoke	51
+same	tidb-pd-client::shutdown@etcd.rs tidb-pd-client::shutdown@etcd.rs	39
+same	tidb-planner-core-operator-logicalop::column_sort_items_equal tidb-planner-core-operator-logicalop::sort_items_equal	58
+same	tidb-planner-core-operator-logicalop::derive_stats@limit.rs tidb-planner-core-operator-logicalop::derive_stats@topn.rs	100
+same	tidb-planner-core-operator-logicalop::derive_stats@max_one_row.rs tidb-planner-core-operator-logicalop::derive_stats@show.rs	85
+same	tidb-planner-core-operator-logicalop::derive_stats@max_one_row.rs tidb-planner-core-operator-logicalop::derive_stats@show_ddl_jobs.rs	85
+same	tidb-planner-core-operator-logicalop::derive_stats@show.rs tidb-planner-core-operator-logicalop::derive_stats@show_ddl_jobs.rs	85
+same	tidb-planner-core-operator-logicalop::dismantle tidb-planner-core-operator-physicalop::dismantle	53
+same	tidb-planner-core-operator-logicalop::extract_correlated_cols@sort.rs tidb-planner-core-operator-logicalop::extract_correlated_cols@topn.rs	40
+same	tidb-planner-core-operator-logicalop::hash_column_sort_items tidb-planner-core-operator-logicalop::hash_sort_items	50
+same	tidb-planner-core-operator-logicalop::prepare_possible_properties@sequence.rs tidb-planner-core-operator-logicalop::prepare_possible_properties@union_all.rs	56
+same	tidb-planner-core-operator-logicalop::prepare_possible_properties@sort.rs tidb-planner-core-operator-logicalop::prepare_possible_properties@topn.rs	63
+same	tidb-planner-core-operator-logicalop::prune_columns tidb-planner-core-operator-logicalop::prune_schema	59
+same	tidb-planner-core-operator-logicalop::walk_preorder tidb-planner-core-operator-physicalop::walk_preorder	55
+same	tidb-planner-core-operator-physicalop::append_note tidb-planner-core-operator-physicalop::append_warning	40
+same	tidb-planner-core-rule::range_for_expr@pruners.rs tidb-planner-core-rule::range_for_expr@pruners.rs	168
+same	tidb-planner-property::from_raw@lib.rs tidb-planner-property::from_raw@task_type.rs	34
+same	tidb-planner-property::raw@lib.rs tidb-planner-property::raw@task_type.rs	34
+same	tidb-planner::correlated_decided_by_text tidb-planner::index_join_int_pk_range_info	42
+same	tidb-planner::delete_source_query tidb-planner::update_source_query	71
+same	tidb-planner::extract_agg_funcs_in_by_items tidb-planner::extract_agg_funcs_in_select_fields	73
+same	tidb-planner::extract_string_from_bool_slice tidb-planner::extract_string_from_uint64_slice	38
+same	tidb-planner::float_keeps tidb-planner::uint_keeps	65
+same	tidb-planner::has_cte_consumer_in_sub_plan tidb-planner::has_limit	56
+same	tidb-planner::is_cte@dml_targets.rs tidb-planner::is_cte@update_targets.rs	60
+same	tidb-planner::matches@memtable_predicate_extractor.rs tidb-planner::matches@memtable_predicate_extractor.rs	42
+same	tidb-planner::with_optimizer_cost_env@stmt_ctx.rs tidb-planner::with_optimizer_cost_env@stmt_ctx.rs	44
+same	tidb-privilege::clear_failed_login_count tidb-privilege::record_failed_login	76
+same	tidb-protocol::read_header_or_eof@compression.rs tidb-protocol::read_header_or_eof@packet.rs	89
+same	tidb-ranger::resolve@go_cases.rs tidb-ranger::resolve@go_cases.rs	95
+same	tidb-ranger::resolve_column@go_cases.rs tidb-ranger::resolve_column@go_cases.rs	67
+same	tidb-rowcodec::datum_go_i64_bits tidb-stats::datum_raw_i64	109
+same	tidb-server::build_alter_user_password_audit_sql tidb-server::build_create_user_audit_sql	57
+same	tidb-server::drop@sql_node.rs tidb-server::drop@sql_node.rs	40
+same	tidb-server::eof@prepared_statement.rs tidb-server::eof@resultset_stream.rs	65
+same	tidb-server::write_connection_binary_result_set_to_sink tidb-server::write_connection_result_set_to_sink	219
+same	tidb-session::distsql_scan_concurrency tidb-session::mem_quota_query	36
+same	tidb-session::distsql_scan_concurrency tidb-session::retry_limit	36
+same	tidb-session::enter_new_pessimistic_txn tidb-session::new_txn	37
+same	tidb-session::flush_stats_delta@statistics.rs tidb-session::flush_stats_delta@statistics.rs	53
+same	tidb-session::get_bootstrap_version tidb-session::get_starter_bootstrap_version	58
+same	tidb-session::global_txn_entry_size_limit tidb-session::txn_entry_size_limit	36
+same	tidb-session::input_charset tidb-session::result_charset	32
+same	tidb-session::mem_quota_query tidb-session::retry_limit	36
+same	tidb-session::new_on_mock_store_with_schema_lease tidb-session::new_with_mock_tiflash	49
+same	tidb-session::next_batch@pipeline_session.rs tidb-session::next_batch@record_set.rs	68
+same	tidb-session::run_create_view tidb-session::run_set_tiflash_replica	45
+same	tidb-stats-asyncload::len tidb-stats-handle-cache-internal-lfu::len	36
+same	tidb-stats-handle-lockstats::skipped_partitions_message tidb-stats-handle-lockstats::skipped_tables_message	65
+same	tidb-stats-handle-syncload::shutdown@stats_watch.rs tidb-stats-handle-syncload::shutdown@stats_watch.rs	101
+same	tidb-stats::copy@column.rs tidb-stats::copy@index.rs	56
+same	tidb-stats::drop_unnecessary_data@column.rs tidb-stats::drop_unnecessary_data@index.rs	47
+same	tidb-stats::total_row_count@column.rs tidb-stats::total_row_count@index.rs	44
+same	tidb-store-driver-error::annotate tidb-terror::annotate	41
+same	tidb-syssession::i64 tidb-syssession::u64	95
+same	tidb-table-router::add_rule tidb-table-router::update_rule	81
+same	tidb-topsql-reporter::register@datamodel.rs tidb-topsql-reporter::register@datamodel.rs	94
+same	tidb-topsql-reporter::ru_records_top_n tidb-topsql-reporter::user_ru_collectings_top_n	59
+same	tidb-topsql-reporter::take@datamodel.rs tidb-topsql-reporter::take@datamodel.rs	60
+same	tidb-topsql-reporter::try_send@pubsub.rs tidb-topsql-reporter::try_send@single_target.rs	90
+same	tidb-util-engine::is_tiflash tidb-util-engine::is_tiflash_http_resp	36
+same	tidb-variable::low_resolution_tso_update_interval tidb-variable::switch_ddl	38
+same	tidb-variable::low_resolution_tso_update_interval tidb-variable::switch_stats	38
+same	tidb-variable::reset_instance tidb-variable::set_instance	45
+same	tidb-variable::switch_ddl tidb-variable::switch_stats	38
+same	tidb-workloadlearning::extract_table_name_from_children_table_scan tidb-workloadlearning::extract_table_name_from_index_scan	109
+text	/sys/kernel/mm/transparent_hugepage/enabled	2
 text	@@timestamp's MinValue is 0	2
+text	ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/	3
 text	ALTER TABLE ... PARTITION BY	2
 text	AUTO_ID_CACHE needs an integer value	2
 text	Auto Capture is not supported	2
@@ -539,6 +1006,9 @@ text	failed to validate pre-release	2
 text	failed to write data to file	2
 text	fulltext index must specify column names	2
 text	get region split size and keys failed	2
+text	github.com/pingcap/tidb/pkg/dxf/framework/scheduler/mockTaskExecutorNodes	2
+text	github.com/pingcap/tidb/pkg/infoschema/issyncer/ErrorMockReloadFailed	2
+text	github.com/pingcap/tidb/pkg/util/breakpoint/	2
 text	has already been registered	2
 text	ignore_plan_cache hint used in SQL query	2
 text	illegal base64 data at input byte	3
@@ -547,6 +1017,7 @@ text	in-list is too long	2
 text	index value contains no handle	2
 text	infoSyncer is not initialized	2
 text	ingest parameter metadata is unavailable from this storage owner	2
+text	invalid encoded key flag	2	Go codec.DecodeOne's text inside the record-key error; tidb-structure's belongs to its own key format
 text	invalid index column offset	3
 text	invalid semicolon separator in query	2
 text	invalid validate_password numeric setting	2
@@ -580,7 +1051,6 @@ text	pd http client unavailable	4
 text	pessimistic lock not found	2
 text	please set at least one field(exec_elapsed_time_ms, processed_keys, ru)	2
 text	query cancelled by caller	2
-text	requires both tidb_enable_auto_analyze and tidb_enable_auto_analyze_priority_queue to be true. Current values: tidb_enable_auto_analyze=	2
 text	resource group name too long	2
 text	restricted SQL runs on the session's node	2
 text	runtime error: index out of range [0] with length 0	2
@@ -604,13 +1074,215 @@ text	the value of auto_random should be positive	2
 text	this node has no statistics to dump	3
 text	this partition expression is not supported yet	2
 text	this session has no store to read DDL jobs from	2
+text	tidb_constraint_check_in_place_pessimistic	2
+text	tidb_enable_prepared_plan_cache_memory_monitor	2
+text	tidb_prepared_plan_cache_memory_guard_ratio	2
 text	time: missing unit in duration	2
 text	timestamp out of range	2
 text	tls: failed to find any PEM data in certificate input	2
 text	tls: private key does not match public key	2
-text	unexpected end of JSON input	2
 text	unknown resource group mode	2
 text	unknown resource group runaway action	2
 text	unknown resource group runaway switch group name	2
+text	unpacked_bytes_received_tiflash_cross_zone	2
+text	unsupported [security]spilled-file-encryption-method	2
 text	validate_password globals require a session	2
 text	value out of range	8
+tiny	tidb-ast::from tidb-hack::from	23
+tiny	tidb-autoid-service::seek_to_first_auto_id_signed tidb-autoid::seek_to_first_auto_id_unsigned	30
+tiny	tidb-autoid-service::seek_to_first_auto_id_unsigned tidb-autoid::seek_to_first_auto_id_unsigned	30
+tiny	tidb-br::enclose_name tidb-executor::enclose_name	15
+tiny	tidb-br::enclose_name tidb-planner::escape	15
+tiny	tidb-br::enclose_name tidb-workloadrepo::quote_identifier	15
+tiny	tidb-br::from_session tidb-expensivequery::new	19
+tiny	tidb-br::log_str tidb-workloadrepo::str_field	15
+tiny	tidb-br::now_unix tidb-standby::now_unix	26
+tiny	tidb-br::quote_identifier tidb-executor::enclose_name	15
+tiny	tidb-br::quote_identifier tidb-planner::escape	15
+tiny	tidb-br::quote_identifier tidb-workloadrepo::quote_identifier	15
+tiny	tidb-br::serialize tidb-objstore::serialize	29
+tiny	tidb-cdcutil::null_as_default tidb-placement::null_as_default	19
+tiny	tidb-cdcutil::null_as_default tidb-sessionstates::null_default	19
+tiny	tidb-checksum::close tidb-encrypt::close	16
+tiny	tidb-chunk::read_shared tidb-stats::read	19
+tiny	tidb-chunk::vector_view tidb-expr::decoded	17
+tiny	tidb-copr::text tidb-domain-core::str_field	15
+tiny	tidb-copr::text tidb-dxf-importinto::str_field	15
+tiny	tidb-copr::text tidb-dxf-scheduler::str_field	15
+tiny	tidb-copr::text tidb-dxf-taskexecutor::str_field	15
+tiny	tidb-copr::text tidb-gcworker::str_field	15
+tiny	tidb-copr::text tidb-ttl-ttlworker::field	15
+tiny	tidb-datatype::to_vec tidb-executor-aggfuncs::keys	15
+tiny	tidb-datatype::to_vec tidb-set::to_list	15
+tiny	tidb-ddl-build::has_no_scope_def tidb-model::has_no_scope_def	27
+tiny	tidb-ddl-build::wrap_in_single_quotes tidb-domain-core::sql_string_literal	22
+tiny	tidb-ddl-notifier::zap_error tidb-ddl::zap_error	15
+tiny	tidb-ddl-notifier::zap_error tidb-dxf-importinto::error_field	15
+tiny	tidb-ddl-notifier::zap_error tidb-ingestor-globalsort-orphandata::error_field	15
+tiny	tidb-ddl-notifier::zap_error tidb-logutil::zap_error	15
+tiny	tidb-ddl-notifier::zap_error tidb-schemaver::zap_error	15
+tiny	tidb-ddl-notifier::zap_error tidb-stats-handle-autoanalyze::zap_error	15
+tiny	tidb-ddl::drop tidb-dxf-importinto::drop	28
+tiny	tidb-ddl::is_revertible_sub_job tidb-model::rollback_multi_schema_change	23
+tiny	tidb-ddl::zap_error tidb-dxf-importinto::error_field	15
+tiny	tidb-ddl::zap_error tidb-ingestor-globalsort-orphandata::error_field	15
+tiny	tidb-ddl::zap_error tidb-logutil::zap_error	15
+tiny	tidb-ddl::zap_error tidb-schemaver::zap_error	15
+tiny	tidb-ddl::zap_error tidb-stats-handle-autoanalyze::zap_error	15
+tiny	tidb-ddl::zap_error tidb-workloadlearning::error_field	15
+tiny	tidb-deadlockhistory::lock tidb-session::state	21
+tiny	tidb-distsql::int_bits tidb-expr::int_arg	37
+tiny	tidb-domain-core::str_field tidb-dxf-importinto::str_field	15
+tiny	tidb-domain-core::str_field tidb-dxf-scheduler::str_field	15
+tiny	tidb-domain-core::str_field tidb-dxf-taskexecutor::str_field	15
+tiny	tidb-domain-core::str_field tidb-gcworker::str_field	15
+tiny	tidb-domain-core::str_field tidb-ttl-ttlworker::field	15
+tiny	tidb-domain::create_file tidb-session::create_file	27
+tiny	tidb-domain::exec_restricted_stmt tidb-session::exec_restricted_stmt	25
+tiny	tidb-driver-error::fmt tidb-table::fmt	19
+tiny	tidb-dxf-example::fmt tidb-dxf-taskexecutor::fmt	16
+tiny	tidb-dxf-importinto-jobhistory::is_null tidb-dxf-storage::is_null	18
+tiny	tidb-dxf-importinto::cleanup_engine tidb-executor-importer::close_and_cleanup_engine	27
+tiny	tidb-dxf-importinto::error_field tidb-ingestor-globalsort-orphandata::error_field	15
+tiny	tidb-dxf-importinto::error_field tidb-logutil::zap_error	15
+tiny	tidb-dxf-importinto::error_field tidb-schemaver::zap_error	15
+tiny	tidb-dxf-importinto::error_field tidb-stats-handle-autoanalyze::zap_error	15
+tiny	tidb-dxf-importinto::str_field tidb-dxf-scheduler::str_field	15
+tiny	tidb-dxf-importinto::str_field tidb-dxf-taskexecutor::str_field	15
+tiny	tidb-dxf-importinto::str_field tidb-gcworker::str_field	15
+tiny	tidb-dxf-importinto::str_field tidb-ingestor-globalsort::str_field	15
+tiny	tidb-dxf-importinto::str_field tidb-ingestor-ingestctrl::str_field	15
+tiny	tidb-dxf-importinto::str_field tidb-ingestor-simplesst::str_field	15
+tiny	tidb-dxf-importinto::str_field tidb-stats-handle-autoanalyze::str_field	15
+tiny	tidb-dxf-importinto::str_field tidb-ttl-ttlworker::field	15
+tiny	tidb-dxf-scheduler::get_task tidb-dxf-taskexecutor::get_task	18
+tiny	tidb-dxf-scheduler::set_extension tidb-dxf-taskexecutor::set_extension	21
+tiny	tidb-dxf-scheduler::store_task tidb-dxf-taskexecutor::store_task	21
+tiny	tidb-dxf-scheduler::str_field tidb-dxf-taskexecutor::str_field	15
+tiny	tidb-dxf-scheduler::str_field tidb-gcworker::str_field	15
+tiny	tidb-dxf-scheduler::str_field tidb-ttl-ttlworker::field	15
+tiny	tidb-dxf-taskexecutor::str_field tidb-gcworker::str_field	15
+tiny	tidb-dxf-taskexecutor::str_field tidb-ttl-ttlworker::field	15
+tiny	tidb-errno::message_by_code tidb-mysql::message_by_code	17
+tiny	tidb-execdetails::duration_nanos_i64 tidb-executor-aggregate::nanos	15
+tiny	tidb-execdetails::duration_nanos_i64 tidb-executor-join::nanos	15
+tiny	tidb-execdetails::duration_nanos_i64 tidb-executor::nanos	15
+tiny	tidb-execdetails::duration_nanos_i64 tidb-stmtsummary::nanos	15
+tiny	tidb-executor-aggfuncs::keys tidb-set::to_list	15
+tiny	tidb-executor-aggfuncs::keys tidb-ttl-metrics::labels	15
+tiny	tidb-executor-aggregate::nanos tidb-executor-join::nanos	15
+tiny	tidb-executor-aggregate::nanos tidb-executor::nanos	15
+tiny	tidb-executor-aggregate::nanos tidb-stmtsummary::nanos	15
+tiny	tidb-executor-importer::datum_u64 tidb-resourcegroup-runaway::datum_u64	37
+tiny	tidb-executor-importer::datum_u64 tidb-stats-handle-storage::datum_u64	37
+tiny	tidb-executor-importer::null_default tidb-model::null_default	22
+tiny	tidb-executor-importer::null_default tidb-sem-v2::null_as_default	22
+tiny	tidb-executor-join::fmt tidb-executor::fmt	17
+tiny	tidb-executor-join::nanos tidb-executor::nanos	15
+tiny	tidb-executor-join::nanos tidb-stmtsummary::nanos	15
+tiny	tidb-executor-mviewdeltamergeagg::stmt_message tidb-executor::stmt_message	18
+tiny	tidb-executor::close tidb-kv::close	16
+tiny	tidb-executor::current_identity tidb-sessionctx::authenticated_identity	15
+tiny	tidb-executor::enclose_name tidb-planner::escape	15
+tiny	tidb-executor::enclose_name tidb-workloadrepo::quote_identifier	15
+tiny	tidb-executor::has_correlated_access tidb-planner-core-operator-physicalop::have_cor_col	23
+tiny	tidb-executor::index_writable tidb-table::is_column_writable	23
+tiny	tidb-executor::is_columnar_index tidb-model::is_columnar_index	27
+tiny	tidb-executor::map_error tidb-session::sql_query_error	24
+tiny	tidb-executor::nanos tidb-stmtsummary::nanos	15
+tiny	tidb-expensivequery::set_session_manager tidb-memoryusagealarm::set_session_manager	22
+tiny	tidb-expr::is_binary_literal tidb-planner::is_binary_literal	23
+tiny	tidb-expr::is_numeric_binary_literal tidb-planner::is_binary_literal	23
+tiny	tidb-exprstatic::tidb_opt_on_off_warn tidb-variable::tidb_opt_on_off_warn	31
+tiny	tidb-extsort::from tidb-lightning-duplicate::from	23
+tiny	tidb-extsort::from tidb-lightning-duplicate::from_source	23
+tiny	tidb-extsort::message tidb-lightning-duplicate::message	17
+tiny	tidb-extsort::message tidb-parser::plain	17
+tiny	tidb-extworkload::keyspace_id tidb-gcworker::keyspace_id_of	24
+tiny	tidb-extworkload::keyspace_id tidb-unistore::keyspace_id	24
+tiny	tidb-gcworker::keyspace_id_of tidb-unistore::keyspace_id	24
+tiny	tidb-gcworker::str_field tidb-ttl-ttlworker::field	15
+tiny	tidb-globalconn::build_value tidb-versioninfo::build_value	21
+tiny	tidb-gocontext::sleep tidb-timer::wait_done	20
+tiny	tidb-infoschema::common_handle_version tidb-planner-core-operator-logicalop::common_handle_version	25
+tiny	tidb-infoschema::has_affinity tidb-planner-core-operator-logicalop::has_affinity	27
+tiny	tidb-infoschema::is_cached tidb-planner-core-operator-logicalop::is_cached	28
+tiny	tidb-infoschema::is_common_handle tidb-planner-core-operator-logicalop::is_common_handle	23
+tiny	tidb-infoschema::is_local_temporary tidb-planner-core-operator-logicalop::is_local_temporary	26
+tiny	tidb-infoschema::is_temporary tidb-planner-core-operator-logicalop::is_temporary	26
+tiny	tidb-infoschema::partition_definition_names tidb-planner-core-operator-logicalop::partition_definition_names	21
+tiny	tidb-infoschema::pk_is_handle tidb-planner-core-operator-logicalop::pk_is_handle	23
+tiny	tidb-infoschema::request_verification tidb-sessionctx::request_verification	26
+tiny	tidb-infoschema::set_has_affinity tidb-planner-core-operator-logicalop::set_has_affinity	31
+tiny	tidb-infoschema::set_is_cached tidb-planner-core-operator-logicalop::set_is_cached	27
+tiny	tidb-infoschema::set_is_local_temporary tidb-planner-core-operator-logicalop::set_is_local_temporary	39
+tiny	tidb-infoschema::set_partition_definition_ids tidb-planner-core-operator-logicalop::set_partition_definition_ids	27
+tiny	tidb-infoschema::set_table_name tidb-planner-core-operator-logicalop::set_table_name	28
+tiny	tidb-infoschema::set_tiflash_replica tidb-planner-core-operator-logicalop::set_tiflash_replica	21
+tiny	tidb-infoschema::table_id tidb-planner-core-operator-logicalop::table_id	25
+tiny	tidb-ingestor-globalsort-orphandata::error_field tidb-logutil::zap_error	15
+tiny	tidb-ingestor-globalsort-orphandata::error_field tidb-schemaver::zap_error	15
+tiny	tidb-ingestor-globalsort-orphandata::error_field tidb-stats-handle-autoanalyze::zap_error	15
+tiny	tidb-ingestor-globalsort::go_heap_push tidb-ingestor-simplesst::heap_push	31
+tiny	tidb-ingestor-globalsort::str_field tidb-ingestor-ingestctrl::str_field	15
+tiny	tidb-ingestor-globalsort::str_field tidb-ingestor-simplesst::str_field	15
+tiny	tidb-ingestor-globalsort::str_field tidb-stats-handle-autoanalyze::str_field	15
+tiny	tidb-ingestor-ingestctrl::str_field tidb-ingestor-simplesst::str_field	15
+tiny	tidb-ingestor-ingestctrl::str_field tidb-stats-handle-autoanalyze::str_field	15
+tiny	tidb-ingestor-simplesst::str_field tidb-stats-handle-autoanalyze::str_field	15
+tiny	tidb-kv::base64_bytes tidb-server::bytes_json	22
+tiny	tidb-lightning-duplicate::message tidb-parser::plain	17
+tiny	tidb-lightning-membuf::lock tidb-schemaver::lock	21
+tiny	tidb-lightning-membuf::lock tidb-topsql-stmtstats::lock	21
+tiny	tidb-logutil::zap_error tidb-schemaver::zap_error	15
+tiny	tidb-logutil::zap_error tidb-stats-handle-autoanalyze::zap_error	15
+tiny	tidb-model::builtin_string tidb-timer-tablestore::as_str	22
+tiny	tidb-model::null_default tidb-sem-v2::null_as_default	22
+tiny	tidb-placement::null_as_default tidb-sessionstates::null_default	19
+tiny	tidb-placement::peek tidb-timer-tablestore::peek	16
+tiny	tidb-planner-core-base::with_id tidb-planner-core-operator-logicalop::new	22
+tiny	tidb-planner-core-joinorder::set_hint_warning tidb-planner::set_hint_warning	21
+tiny	tidb-planner-core-operator-logicalop::new tidb-planner-core-operator-physicalop::new	21
+tiny	tidb-planner-core-operator-logicalop::set_child tidb-planner-core-operator-physicalop::set_child	18
+tiny	tidb-planner-core-operator-logicalop::set_stats tidb-planner-core-operator-physicalop::set_stats	15
+tiny	tidb-planner-core-operator-logicalop::with_id tidb-planner-core-operator-physicalop::with_id	21
+tiny	tidb-planner::escape tidb-workloadrepo::quote_identifier	15
+tiny	tidb-resourcegroup-runaway::datum_i64 tidb-stats-handle-lockstats::get_int64	37
+tiny	tidb-resourcegroup-runaway::datum_i64 tidb-stats-handle-storage::datum_i64	37
+tiny	tidb-resourcegroup-runaway::datum_u64 tidb-stats-handle-storage::datum_u64	37
+tiny	tidb-resourcemanager-pool-workerpool::last_tuner_ts tidb-resourcemanager-pool::last_tuner_ts	15
+tiny	tidb-resourcemanager-util::new tidb-stats-asyncload::new	20
+tiny	tidb-schemaver::lock tidb-topsql-stmtstats::lock	21
+tiny	tidb-schemaver::zap_error tidb-stats-handle-autoanalyze::zap_error	15
+tiny	tidb-server::hex tidb-unistore-tikv::hex	22
+tiny	tidb-stats-handle-lockstats::get_int64 tidb-stats-handle-storage::datum_i64	37
+tiny	tidb-store-driver-error::error_string tidb-terror::error_string	35
+tiny	tidb-store-driver-txn::block_on_pd_http tidb-store-helper::block_on_pd	19
+tiny	tidb-sysutil::parse_float tidb-variable::parse_float	22
+tiny	tidb-sysutil::parse_uint tidb-variable::parse_uint	26
+tiny	tidb-table-rule-selector::read tidb-variable::read	21
+tiny	tidb-table-rule-selector::write tidb-variable::write	21
+tiny	tidb-table::global_partition_id tidb-tablecodec::handle_partition_id	26
+type	tidb-ast::AnalyzeIncrementalStmt tidb-ast::AnalyzeTableStmt	5
+type	tidb-config::FileLogConfig tidb-log::FileLogConfig	8
+type	tidb-datatype::PackedTimeParts tidb-expr::TimestampDiffDateTime	7
+type	tidb-datatype::TimezoneParts tidb-datatype::TimezoneSuffix	5
+type	tidb-ddl-build::StorageClassDef tidb-model::StorageClassDef	5
+type	tidb-ddl-serverstate::WatchResponse tidb-pd-client::WatchResponse	5
+type	tidb-dxf-execute::SubtaskSummary tidb-dxf-execute::SubtaskSummaryJson	6
+type	tidb-dxf-importinto::CollectConflictsStepExecutor tidb-dxf-importinto::ConflictResolutionStepExecutor	6
+type	tidb-dxf-importinto::CollectConflictsStepExecutor tidb-dxf-importinto::WriteAndIngestStepExecutor	6
+type	tidb-dxf-importinto::ConflictResolutionStepExecutor tidb-dxf-importinto::WriteAndIngestStepExecutor	6
+type	tidb-executor-mviewdeltamergeagg::MergeWriterStats tidb-executor::DeltaMergeWriterStats	6
+type	tidb-executor::IndexMergeRuntimeStat tidb-executor::IndexMergeRuntimeStatSnapshot	6
+type	tidb-go-semver::Version tidb-sem-v2::SemVersion	5
+type	tidb-infoschema-issyncer::CatalogReloadStats tidb-infoschema-issyncer::StatCounters	6
+type	tidb-ingestor-globalsort::EngineConfig tidb-lightning-backend::ExternalEngineConfig	13
+type	tidb-model::Wire tidb-parser::UserIdentity	6
+type	tidb-mvservice::ExecutorCounters tidb-mvservice::TaskExecutorReportCache	6
+type	tidb-planner-core-operator-physicalop::DeleteTablePos tidb-planner::PendingTable	6
+type	tidb-planner::PhysicalPlanCacheKey tidb-planner::PhysicalPlanCacheKeyRef	8
+type	tidb-privilege::ExportedScopedGrant tidb-privilege::LoadedColumnGrant	6
+type	tidb-ranger::EqAndIn tidb-ranger::EqAndInExtraction	6
+type	tidb-resourcegroup-runaway::QuarantineColumns tidb-resourcegroup-runaway::QuarantineRecord	10
+type	tidb-server::HotTableIndex tidb-store-helper::HotTableIndex	7

@@ -164,6 +164,14 @@ commits.
   two functions, a helper's name or a message in more crates than Go has it.
   Run on the commit before the errno text was merged, it reports that helper.
 
+- [x] F10 (user, 2026-12-26: "find many more duplicate implementations") The
+  copy check also reports: a copy whose helpers, types and texts were renamed
+  (`same`), an edited copy (`near`), a small helper written again in another
+  crate (`tiny`), a record declared twice (`type`), a constant table, and long
+  texts of few words. `scripts/tests/test_go_copy_audit.py` plants one copy for
+  each; the check before this missed six of its ten cases. The four new kinds
+  hold 667 of the 1,287 known copies: they are G6's list too.
+
 ### G. The other merged functions (user, 2026-12-25; after F)
 
 Measured on 2026-12-25 against Go master: 47 Rust functions over 400 lines, 17 in
