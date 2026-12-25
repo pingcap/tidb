@@ -763,6 +763,9 @@ func (w *worker) commitActiveJobStep(
 	panicked bool,
 ) (int64, error) {
 	job := jobW.Job
+	// Persist the version selected after savepoint recovery, including
+	// rollback conversions that bypass the normal action handler.
+	job.LastSchemaVersion = schemaVer
 	err := w.registerMDLInfo(job, schemaVer)
 	if err != nil {
 		w.sess.Rollback()
@@ -785,6 +788,7 @@ func (w *worker) commitActiveJobStep(
 	}
 	// reset the SQL digest to make topsql work right.
 	w.sess.GetSessionVars().StmtCtx.ResetSQLDigest(job.Query)
+	failpoint.InjectCall("beforeCommitSchemaStep", job, jobCtx.metaMut.StartTS)
 	err = w.sess.Commit(w.workCtx)
 	if err != nil {
 		return 0, err
@@ -794,7 +798,6 @@ func (w *worker) commitActiveJobStep(
 	if handledErr {
 		return 0, nil
 	}
-	jobCtx.addUnSynced(job.ID)
 
 	// If error is non-retryable, we can ignore the sleep unless the job panicked
 	// and must retry, or is rolling back / in a non-rollbackable state.
@@ -1110,7 +1113,6 @@ func (w *worker) runOneJobStep(
 		job.State = model.JobStateCancelled
 		err = dbterror.ErrInvalidDDLJob.GenWithStack("invalid ddl job type: %v", job.Type)
 	}
-	job.LastSchemaVersion = ver
 
 	// there are too many job types, instead let every job type output its own
 	// updateRawArgs, we try to use these rules as a generalization:
@@ -1165,14 +1167,7 @@ func updateGlobalVersionAndWaitSynced(
 	latestSchemaVersion int64,
 	job *model.Job,
 ) error {
-	if !job.IsRunning() && !job.IsRollingback() && !job.IsDone() && !job.IsRollbackDone() &&
-		!(job.IsPausingOrPausedBySystemForKVDiskFull() && latestSchemaVersion != 0) {
-		return nil
-	}
-
-	var err error
-
-	if latestSchemaVersion == 0 {
+	if latestSchemaVersion <= 0 {
 		// If the DDL step is still in progress (e.g., during reorg timeout),
 		// skip logging to avoid generating redundant entries.
 		if jobCtx.stepCtx != nil {
@@ -1182,7 +1177,7 @@ func updateGlobalVersionAndWaitSynced(
 		return nil
 	}
 
-	err = jobCtx.schemaVerSyncer.OwnerUpdateGlobalVersion(ctx, latestSchemaVersion)
+	err := jobCtx.schemaVerSyncer.OwnerUpdateGlobalVersion(ctx, latestSchemaVersion)
 	if err != nil {
 		logutil.DDLLogger().Info("update latest schema version failed", zap.Int64("ver", latestSchemaVersion), zap.Error(err))
 		if vardef.IsMDLEnabled() {
@@ -1195,6 +1190,7 @@ func updateGlobalVersionAndWaitSynced(
 		}
 	}
 
+	failpoint.InjectCall("afterPublishSchemaVersion", job, latestSchemaVersion)
 	return waitVersionSynced(ctx, jobCtx, job, latestSchemaVersion)
 }
 

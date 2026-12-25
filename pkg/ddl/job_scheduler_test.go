@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl/mock"
 	"github.com/pingcap/tidb/pkg/ddl/serverstate"
 	sess "github.com/pingcap/tidb/pkg/ddl/session"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/owner"
 	"github.com/pingcap/tidb/pkg/util"
 	utilmock "github.com/pingcap/tidb/pkg/util/mock"
@@ -270,4 +271,10 @@ func TestUnSyncedJobTracker(t *testing.T) {
 	require.True(t, jt.isUnSynced(1))
 	jt.removeUnSynced(1)
 	require.False(t, jt.isUnSynced(1))
+}
+
+// CleanMDLForTest runs owner cleanup against the supplied stores.
+func CleanMDLForTest(pool util.SessionPool, cli *clientv3.Client, job *model.Job, ver int64) error {
+	s := jobScheduler{schCtx: context.Background(), sessPool: sess.NewSessionPool(pool), ddlCtx: &ddlCtx{etcdCli: cli}}
+	return s.cleanMDLInfo(job, ver)
 }
