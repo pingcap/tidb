@@ -4576,13 +4576,21 @@ func (b *PlanBuilder) buildInsert(ctx context.Context, insert *ast.InsertStmt) (
 	mockTablePlan.SetSchema(insertPlan.Schema4OnDuplicate)
 	mockTablePlan.SetOutputNames(insertPlan.Names4OnDuplicate)
 
+	var rowAliasOffsets map[int64]int
+	if insert.RowAlias.L != "" {
+		rowAliasOffsets, err = b.addInsertRowAlias(insert, insertPlan, mockTablePlan)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	var onDupMemo *onDuplicateExprMemo
 	if b.ctx.GetSessionVars().EnableOnDuplicateExprReuse && hasEnoughOnDuplicateFunctionsForExpressionReuse(insert.OnDuplicate) {
 		onDupMemo = newOnDuplicateExprMemo()
 		insertPlan.OnDuplicateExpressionReuseEnabled = true
 	}
 	onDupColSet, err := insertPlan.ResolveOnDuplicate(insert.OnDuplicate, tableInfo, func(node ast.ExprNode) (expression.Expression, error) {
-		return b.rewriteInsertOnDuplicateUpdate(ctx, node, mockTablePlan, insertPlan, onDupMemo)
+		return b.rewriteInsertOnDuplicateUpdate(ctx, node, mockTablePlan, insertPlan, rowAliasOffsets, onDupMemo)
 	})
 	if err != nil {
 		return nil, err
@@ -4611,6 +4619,60 @@ func (b *PlanBuilder) buildInsert(ctx context.Context, insert *ast.InsertStmt) (
 	}
 	err = insertPlan.BuildOnInsertFKTriggers(b.ctx, b.is, tnW.DBInfo.Name.L)
 	return insertPlan, err
+}
+
+// addInsertRowAlias checks the row alias of `INSERT ... {VALUES | SET} ... AS alias[(col, ...)]`
+// and adds the columns it exposes to mockTablePlan, so that ON DUPLICATE KEY UPDATE can resolve
+// them next to the columns of the target table. Like in MySQL, only the inserted columns are
+// exposed, and the column aliases replace their original names.
+//
+// The added columns are only used to resolve names. The result maps their UniqueIDs to the
+// offsets of the inserted values, for rewriting them in the same way as VALUES(col).
+func (b *PlanBuilder) addInsertRowAlias(insert *ast.InsertStmt, insertPlan *physicalop.Insert, mockTablePlan *logicalop.LogicalTableDual) (map[int64]int, error) {
+	if insert.RowAlias.L == insertPlan.Table.Meta().Name.L {
+		return nil, plannererrors.ErrNonUniqTable.GenWithStackByArgs(insert.RowAlias.O)
+	}
+	insertedCols, err := b.getAffectCols(insert, insertPlan)
+	if err != nil {
+		return nil, err
+	}
+	if len(insert.ColumnAliases) > 0 {
+		if len(insert.ColumnAliases) != len(insertedCols) {
+			return nil, dbterror.ErrViewWrongList.GenWithStackByArgs()
+		}
+		seen := make(map[string]struct{}, len(insert.ColumnAliases))
+		for _, alias := range insert.ColumnAliases {
+			if _, ok := seen[alias.L]; ok {
+				return nil, plannererrors.ErrDupFieldName.GenWithStackByArgs(alias.O)
+			}
+			seen[alias.L] = struct{}{}
+		}
+	}
+
+	offsets := make(map[int64]int, len(insertedCols))
+	schema := expression.NewSchema(insertPlan.Schema4OnDuplicate.Columns...)
+	names := insertPlan.Names4OnDuplicate.Shallow()
+	for i, col := range insertedCols {
+		if col.ID == model.ExtraHandleID {
+			// _tidb_rowid isn't a column of the table. VALUES(_tidb_rowid) can't refer to it either.
+			continue
+		}
+		tableCol := insertPlan.TableSchema.Columns[col.Offset]
+		aliasCol := &expression.Column{
+			UniqueID: b.ctx.GetSessionVars().AllocPlanColumnID(),
+			RetType:  tableCol.RetType,
+		}
+		name := &types.FieldName{TblName: insert.RowAlias, ColName: col.Name}
+		if len(insert.ColumnAliases) > 0 {
+			name.ColName = insert.ColumnAliases[i]
+		}
+		schema.Append(aliasCol)
+		names = append(names, name)
+		offsets[aliasCol.UniqueID] = tableCol.Index
+	}
+	mockTablePlan.SetSchema(schema)
+	mockTablePlan.SetOutputNames(names)
+	return offsets, nil
 }
 
 const minOnDuplicateFunctionCountForExpressionReuse = 8

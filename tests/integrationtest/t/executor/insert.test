@@ -1829,3 +1829,141 @@ SELECT * FROM t_65832_1;
 DROP VIEW v_65832;
 DROP TABLE t_65832_0, t_65832_1;
 SET sql_mode = @old_sql_mode_65832;
+
+# TestInsertRowAlias, issue #51650
+drop table if exists t_alias, t_alias_gen, t_alias_ai, t_alias_src;
+create table t_alias (a int primary key, b int, c int default 7);
+insert into t_alias values (1, 1, 1);
+# The new row and its columns.
+insert into t_alias values (1, 5, 6) as new on duplicate key update b = new.b + 10, c = new.c;
+select * from t_alias;
+insert into t_alias values (1, 5, 6) as new(x, y, z) on duplicate key update b = new.y, c = y + z;
+select * from t_alias;
+insert into t_alias set a = 1, b = 8 as new on duplicate key update b = new.b;
+select * from t_alias;
+insert into t_alias set a = 1, b = 9 as new(m, n) on duplicate key update b = n;
+select * from t_alias;
+insert into t_alias (b, a) values (5, 1) as new(p, q) on duplicate key update b = p * 10 + q;
+select * from t_alias;
+insert into t_alias values (1, 2, 3), (2, 20, 30), (1, 4, 5) as new on duplicate key update b = t_alias.b + new.b, c = new.c;
+select * from t_alias;
+insert ignore into t_alias values (1, null, 6) as new on duplicate key update b = coalesce(new.b, t_alias.b), c = values(c) + new.c;
+select * from t_alias;
+insert into t_alias values (1, 5, default) as NEW on duplicate key update b = new.C;
+select * from t_alias;
+insert into executor__insert.t_alias values (1, 70, 6) as new on duplicate key update executor__insert.t_alias.b = new.b;
+select * from t_alias;
+insert into t_alias values (3, 30, 30) as new;
+insert into t_alias values (4, 40, 40) as new(x, y, z);
+select * from t_alias;
+# Columns of the target table are still visible. DEFAULT and the assigned column always refer to them.
+insert into t_alias values (1, 5, 6) as new(x, y, z) on duplicate key update b = b + 1, c = default;
+select * from t_alias;
+insert into t_alias values (1, 5, 6) as new on duplicate key update b = default(t_alias.c), c = default;
+select * from t_alias;
+insert into t_alias (a, b) values (1, 5) as new on duplicate key update b = c + 1;
+select * from t_alias;
+insert into t_alias values (1, 5, 6) as new(b, a, c) on duplicate key update b = new.a, c = new.b;
+select * from t_alias;
+# Name resolution errors.
+-- error 1052
+insert into t_alias values (1, 5, 6) as new on duplicate key update b = b + 1;
+-- error 1052
+insert into t_alias values (1, 5, 6) as new(b, a, c) on duplicate key update b = a;
+-- error 1054
+insert into t_alias values (1, 5, 6) as new(x, y, z) on duplicate key update b = new.b;
+-- error 1054
+insert into t_alias (a, b) values (1, 5) as new on duplicate key update b = new.c;
+-- error 1054
+insert into t_alias values (1, 5, 6) as new on duplicate key update b = executor__insert.new.b;
+-- error 1054
+insert into t_alias values (1, 5, 6) as new on duplicate key update new.b = 9;
+-- error 1054
+insert into t_alias values (1, 5, 6) as new(x, y, z) on duplicate key update y = 9;
+-- error 1054
+insert into t_alias values (1, 5, 6) as new on duplicate key update b = values(new.b);
+-- error 1054
+insert into t_alias values (1, new.b, 6) as new on duplicate key update b = 1;
+-- error 1364
+insert into t_alias values (1, 5, 6) as new on duplicate key update b = default(new.c);
+# Invalid aliases are rejected with and without ON DUPLICATE KEY UPDATE.
+-- error 1066
+insert into t_alias values (5, 5, 6) as t_alias;
+-- error 1066
+insert into t_alias values (1, 5, 6) as t_alias on duplicate key update b = 1;
+-- error 1060
+insert into t_alias values (5, 5, 6) as new(x, X, z);
+-- error 1353
+insert into t_alias values (5, 5, 6) as new(x, y);
+-- error 1353
+insert into t_alias (a, b) values (1, 5) as new(x, y, z) on duplicate key update b = 1;
+-- error 1136
+insert into t_alias values (5, 5) as new(x, y, z);
+select * from t_alias;
+# Names in a subquery that don't refer to the outer row.
+insert into t_alias values (1, 5, 6) as new on duplicate key update b = (select max(new.a) from t_alias as new);
+select * from t_alias;
+# Generated and auto-increment columns.
+create table t_alias_gen (a int primary key, b int, d int as (b + 1));
+insert into t_alias_gen (a, b) values (1, 1);
+insert into t_alias_gen values (1, 5, default) as new on duplicate key update b = new.d;
+select * from t_alias_gen;
+-- error 1054
+insert into t_alias_gen (a, b) values (1, 5) as new on duplicate key update b = new.d;
+create table t_alias_ai (id int primary key auto_increment, k int unique, v int);
+insert into t_alias_ai values (1, 1, 1);
+insert into t_alias_ai values (10, 1, 5) as new on duplicate key update v = new.id + new.v;
+select * from t_alias_ai;
+# Prepared statements, with a cached plan in the second execution.
+prepare s from 'insert into t_alias values (?, ?, ?) as new on duplicate key update b = new.b + ?, c = default';
+set @a = 1, @b = 40, @c = 1, @d = 2;
+execute s using @a, @b, @c, @d;
+select * from t_alias where a = 1;
+set @b = 50;
+execute s using @a, @b, @c, @d;
+select @@last_plan_from_cache;
+select * from t_alias where a = 1;
+deallocate prepare s;
+# Reused expressions still see the values of the current row.
+set @@tidb_enable_on_duplicate_expression_reuse = 1;
+insert into t_alias values (1, 2, 3), (2, 4, 5) as new on duplicate key update b = greatest(new.b + 1, new.c + 1) + abs(new.b + 1) + abs(new.c + 1), c = greatest(new.b + 1, new.c + 1) + abs(new.b + 1) + abs(new.c + 1) + t_alias.b;
+select * from t_alias where a < 3;
+set @@tidb_enable_on_duplicate_expression_reuse = default;
+# DEFAULT is not ambiguous when a select field has the same name as the assigned column.
+create table t_alias_src (a int, b int, c int);
+insert into t_alias_src values (1, 100, 200);
+insert into t_alias select a, b, c from t_alias_src on duplicate key update b = t_alias_src.b, c = default;
+select * from t_alias where a = 1;
+# COLLATE on the new value doesn't change the collation of the column.
+create table t_alias_coll (id int primary key, s varchar(10) collate utf8mb4_bin, x varchar(10), y int, z int);
+insert into t_alias_coll values (1, 'a', '', 9, 9);
+insert into t_alias_coll values (1, 'a', '', 0, 0) as new on duplicate key update x = new.s collate utf8mb4_general_ci, y = (t_alias_coll.s = 'A'), z = (new.s = 'A');
+select * from t_alias_coll;
+insert into t_alias_coll values (1, 'a', '', 0, 0) on duplicate key update x = values(s) collate utf8mb4_general_ci, y = (t_alias_coll.s = 'A') + 2, z = (values(s) = 'A') + 2;
+select * from t_alias_coll;
+# _tidb_rowid counts as an inserted column, but it can't be referenced, like in VALUES().
+create table t_alias_rowid (a int unique, b int);
+create table t_alias_hidden (a int unique, b int, index i((b + 1)));
+set @@tidb_opt_write_row_id = 1;
+insert into t_alias_rowid (_tidb_rowid, a, b) values (5, 1, 1) as new;
+insert into t_alias_rowid (_tidb_rowid, a, b) values (6, 1, 2) as new on duplicate key update b = new.b;
+select _tidb_rowid, a, b from t_alias_rowid;
+insert into t_alias_rowid (_tidb_rowid, a, b) values (7, 1, 3) as new(x, y, z) on duplicate key update b = y * 10 + z;
+select _tidb_rowid, a, b from t_alias_rowid;
+-- error 1054
+insert into t_alias_rowid (_tidb_rowid, a, b) values (8, 1, 4) on duplicate key update b = values(_tidb_rowid);
+-- error 1054
+insert into t_alias_rowid (_tidb_rowid, a, b) values (8, 1, 4) as new on duplicate key update b = new._tidb_rowid;
+-- error 1054
+insert into t_alias_rowid (_tidb_rowid, a, b) values (8, 1, 4) as new(x, y, z) on duplicate key update b = x;
+-- error 1353
+insert into t_alias_rowid (_tidb_rowid, a, b) values (8, 1, 4) as new(y, z) on duplicate key update b = z;
+insert into t_alias_hidden (a, b) values (1, 1);
+insert into t_alias_hidden (a, b, _tidb_rowid) values (1, 2, 9) as new on duplicate key update b = new.b;
+select a, b from t_alias_hidden;
+-- error 1054
+insert into t_alias_hidden (a, b, _tidb_rowid) values (1, 2, 9) as new on duplicate key update b = new._tidb_rowid;
+admin check table t_alias_rowid;
+admin check table t_alias_hidden;
+set @@tidb_opt_write_row_id = default;
+drop table t_alias, t_alias_gen, t_alias_ai, t_alias_src, t_alias_coll, t_alias_rowid, t_alias_hidden;
