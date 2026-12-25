@@ -353,8 +353,13 @@ func (mgr *Mgr) ProcessTiKVConfigs(ctx context.Context, cfg *kvconfig.KVConfig, 
 				return e
 			}
 			if mergeRegionKeyCount.Value == DefaultMergeRegionKeyCount || keys < mergeRegionKeyCount.Value {
-				mergeRegionSize.Value = size
-				mergeRegionKeyCount.Value = keys
+				// Only fill in the thresholds the user did not set explicitly.
+				if !mergeRegionSize.Modified {
+					mergeRegionSize.Value = size
+				}
+				if !mergeRegionKeyCount.Modified {
+					mergeRegionKeyCount.Value = keys
+				}
 			}
 		}
 		if !importGoroutines.Modified {
