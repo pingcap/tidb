@@ -2339,7 +2339,7 @@ func (b *PlanBuilder) buildSetOpr(ctx context.Context, setOpr *ast.SetOprStmt) (
 			intersects = append(intersects, selects[i+1])
 			i++
 		}
-		selectPlan, afterSetOpr, err := b.buildIntersect(ctx, intersects)
+		selectPlan, afterSetOpr, err := b.buildIntersect(ctx, intersects, setOpr.LockInfo)
 		if err != nil {
 			return nil, err
 		}
@@ -2433,18 +2433,8 @@ func (b *PlanBuilder) buildSemiJoinForSetOperator(
 
 // buildIntersect build the set operator for 'intersect'. It is called before buildExcept and buildUnion because of its
 // higher precedence.
-func (b *PlanBuilder) buildIntersect(ctx context.Context, selects []ast.Node) (base.LogicalPlan, *ast.SetOprType, error) {
-	var leftPlan base.LogicalPlan
-	var err error
-	var afterSetOperator *ast.SetOprType
-	switch x := selects[0].(type) {
-	case *ast.SelectStmt:
-		afterSetOperator = x.AfterSetOperator
-		leftPlan, err = b.buildSelect(ctx, x)
-	case *ast.SetOprSelectList:
-		afterSetOperator = x.AfterSetOperator
-		leftPlan, err = b.buildSetOpr(ctx, &ast.SetOprStmt{SelectList: x, With: x.With, Limit: x.Limit, OrderBy: x.OrderBy})
-	}
+func (b *PlanBuilder) buildIntersect(ctx context.Context, selects []ast.Node, lockInfo *ast.SelectLockInfo) (base.LogicalPlan, *ast.SetOprType, error) {
+	leftPlan, afterSetOperator, err := b.buildSetOprBranch(ctx, selects[0], lockInfo)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -2454,21 +2444,19 @@ func (b *PlanBuilder) buildIntersect(ctx context.Context, selects []ast.Node) (b
 
 	columnNums := leftPlan.Schema().Len()
 	for i := 1; i < len(selects); i++ {
-		var rightPlan base.LogicalPlan
 		switch x := selects[i].(type) {
 		case *ast.SelectStmt:
 			if *x.AfterSetOperator == ast.IntersectAll {
 				// TODO: support intersect all
 				return nil, nil, errors.Errorf("TiDB do not support intersect all")
 			}
-			rightPlan, err = b.buildSelect(ctx, x)
 		case *ast.SetOprSelectList:
 			if *x.AfterSetOperator == ast.IntersectAll {
 				// TODO: support intersect all
 				return nil, nil, errors.Errorf("TiDB do not support intersect all")
 			}
-			rightPlan, err = b.buildSetOpr(ctx, &ast.SetOprStmt{SelectList: x, With: x.With, Limit: x.Limit, OrderBy: x.OrderBy})
 		}
+		rightPlan, _, err := b.buildSetOprBranch(ctx, selects[i], lockInfo)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -2481,6 +2469,29 @@ func (b *PlanBuilder) buildIntersect(ctx context.Context, selects []ast.Node) (b
 		}
 	}
 	return leftPlan, afterSetOperator, nil
+}
+
+func (b *PlanBuilder) buildSetOprBranch(ctx context.Context, branch ast.Node, lockInfo *ast.SelectLockInfo) (base.LogicalPlan, *ast.SetOprType, error) {
+	hasLock := lockInfo != nil && lockInfo.LockType != ast.SelectLockNone
+	switch x := branch.(type) {
+	case *ast.SelectStmt:
+		if hasLock && x.LockInfo == nil {
+			sel := *x
+			sel.LockInfo = lockInfo
+			p, err := b.buildSelect(ctx, &sel)
+			return p, x.AfterSetOperator, err
+		}
+		p, err := b.buildSelect(ctx, x)
+		return p, x.AfterSetOperator, err
+	case *ast.SetOprSelectList:
+		childLock := x.LockInfo
+		if childLock == nil || childLock.LockType == ast.SelectLockNone {
+			childLock = lockInfo
+		}
+		p, err := b.buildSetOpr(ctx, &ast.SetOprStmt{SelectList: x, With: x.With, Limit: x.Limit, OrderBy: x.OrderBy, LockInfo: childLock})
+		return p, x.AfterSetOperator, err
+	}
+	return nil, nil, nil
 }
 
 // buildExcept build the set operators for 'except', and in this function, it calls buildUnion at the same time. Because
@@ -8339,15 +8350,7 @@ func (b *PlanBuilder) buildRecursiveCTE(ctx context.Context, cte ast.ResultSetNo
 			var err error
 			originalLen := b.handleHelper.stackTail
 
-			var afterOpr *ast.SetOprType
-			switch y := x.SelectList.Selects[i].(type) {
-			case *ast.SelectStmt:
-				p, err = b.buildSelect(ctx, y)
-				afterOpr = y.AfterSetOperator
-			case *ast.SetOprSelectList:
-				p, err = b.buildSetOpr(ctx, &ast.SetOprStmt{SelectList: y, With: y.With})
-				afterOpr = y.AfterSetOperator
-			}
+			p, afterOpr, err := b.buildSetOprBranch(ctx, x.SelectList.Selects[i], x.LockInfo)
 
 			// This is for maintain b.handleHelper instead of normal error handling. Since one error is expected if
 			// expectSeed && cInfo.useRecursive, error handling is in the "if expectSeed" block below.

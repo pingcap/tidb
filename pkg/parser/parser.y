@@ -12213,6 +12213,10 @@ SetOprStmtWoutLimitOrderBy:
 		setOpr.OrderBy = st.OrderBy
 		st.Limit = nil
 		st.OrderBy = nil
+		if st.LockInfo != nil && len(st.LockInfo.Tables) == 0 {
+			setOpr.LockInfo = st.LockInfo
+			st.LockInfo = nil
+		}
 		st.AfterSetOperator = $2.(*ast.SetOprType)
 		setOpr.SelectList.Selects = append(setOpr.SelectList.Selects, st)
 		$$ = setOpr
@@ -12228,6 +12232,7 @@ SetOprStmtWoutLimitOrderBy:
 		var with2 *ast.WithClause
 		var limit2 *ast.Limit
 		var orderBy2 *ast.OrderByClause
+		var lockInfo2 *ast.SelectLockInfo
 		switch x := $3.(*ast.SubqueryExpr).Query.(type) {
 		case *ast.SelectStmt:
 			setOprList2 = []ast.Node{x}
@@ -12239,8 +12244,9 @@ SetOprStmtWoutLimitOrderBy:
 			with2 = x.With
 			limit2 = x.Limit
 			orderBy2 = x.OrderBy
+			lockInfo2 = x.LockInfo
 		}
-		nextSetOprList := &ast.SetOprSelectList{Selects: setOprList2, With: with2, Limit: limit2, OrderBy: orderBy2}
+		nextSetOprList := &ast.SetOprSelectList{Selects: setOprList2, With: with2, Limit: limit2, OrderBy: orderBy2, LockInfo: lockInfo2}
 		nextSetOprList.AfterSetOperator = $2.(*ast.SetOprType)
 		setOprList := append(setOprList1, nextSetOprList)
 		setOpr := &ast.SetOprStmt{SelectList: &ast.SetOprSelectList{Selects: setOprList}}
@@ -12259,6 +12265,7 @@ SetOprStmtWithLimitOrderBy:
 		var with2 *ast.WithClause
 		var limit2 *ast.Limit
 		var orderBy2 *ast.OrderByClause
+		var lockInfo2 *ast.SelectLockInfo
 		switch x := $3.(*ast.SubqueryExpr).Query.(type) {
 		case *ast.SelectStmt:
 			setOprList2 = []ast.Node{x}
@@ -12268,8 +12275,9 @@ SetOprStmtWithLimitOrderBy:
 			with2 = x.With
 			limit2 = x.Limit
 			orderBy2 = x.OrderBy
+			lockInfo2 = x.LockInfo
 		}
-		nextSetOprList := &ast.SetOprSelectList{Selects: setOprList2, With: with2, Limit: limit2, OrderBy: orderBy2}
+		nextSetOprList := &ast.SetOprSelectList{Selects: setOprList2, With: with2, Limit: limit2, OrderBy: orderBy2, LockInfo: lockInfo2}
 		nextSetOprList.AfterSetOperator = $2.(*ast.SetOprType)
 		setOprList := append(setOprList1, nextSetOprList)
 		setOpr := &ast.SetOprStmt{SelectList: &ast.SetOprSelectList{Selects: setOprList}}
@@ -12287,6 +12295,7 @@ SetOprStmtWithLimitOrderBy:
 		var with2 *ast.WithClause
 		var limit2 *ast.Limit
 		var orderBy2 *ast.OrderByClause
+		var lockInfo2 *ast.SelectLockInfo
 		switch x := $3.(*ast.SubqueryExpr).Query.(type) {
 		case *ast.SelectStmt:
 			setOprList2 = []ast.Node{x}
@@ -12296,8 +12305,9 @@ SetOprStmtWithLimitOrderBy:
 			with2 = x.With
 			limit2 = x.Limit
 			orderBy2 = x.OrderBy
+			lockInfo2 = x.LockInfo
 		}
-		nextSetOprList := &ast.SetOprSelectList{Selects: setOprList2, With: with2, Limit: limit2, OrderBy: orderBy2}
+		nextSetOprList := &ast.SetOprSelectList{Selects: setOprList2, With: with2, Limit: limit2, OrderBy: orderBy2, LockInfo: lockInfo2}
 		nextSetOprList.AfterSetOperator = $2.(*ast.SetOprType)
 		setOprList := append(setOprList1, nextSetOprList)
 		setOpr := &ast.SetOprStmt{SelectList: &ast.SetOprSelectList{Selects: setOprList}}
@@ -12315,6 +12325,7 @@ SetOprStmtWithLimitOrderBy:
 		var with2 *ast.WithClause
 		var limit2 *ast.Limit
 		var orderBy2 *ast.OrderByClause
+		var lockInfo2 *ast.SelectLockInfo
 		switch x := $3.(*ast.SubqueryExpr).Query.(type) {
 		case *ast.SelectStmt:
 			setOprList2 = []ast.Node{x}
@@ -12324,8 +12335,9 @@ SetOprStmtWithLimitOrderBy:
 			with2 = x.With
 			limit2 = x.Limit
 			orderBy2 = x.OrderBy
+			lockInfo2 = x.LockInfo
 		}
-		nextSetOprList := &ast.SetOprSelectList{Selects: setOprList2, With: with2, Limit: limit2, OrderBy: orderBy2}
+		nextSetOprList := &ast.SetOprSelectList{Selects: setOprList2, With: with2, Limit: limit2, OrderBy: orderBy2, LockInfo: lockInfo2}
 		nextSetOprList.AfterSetOperator = $2.(*ast.SetOprType)
 		setOprList := append(setOprList1, nextSetOprList)
 		setOpr := &ast.SetOprStmt{SelectList: &ast.SetOprSelectList{Selects: setOprList}}
@@ -12340,7 +12352,7 @@ SetOprStmtWithLimitOrderBy:
 		case *ast.SelectStmt:
 			setOprList = []ast.Node{&ast.SetOprSelectList{Selects: []ast.Node{x}, With: x.With}}
 		case *ast.SetOprStmt:
-			setOprList = []ast.Node{&ast.SetOprSelectList{Selects: x.SelectList.Selects, With: x.With, Limit: x.Limit, OrderBy: x.OrderBy}}
+			setOprList = []ast.Node{&ast.SetOprSelectList{Selects: x.SelectList.Selects, With: x.With, Limit: x.Limit, OrderBy: x.OrderBy, LockInfo: x.LockInfo}}
 		}
 		setOpr := &ast.SetOprStmt{SelectList: &ast.SetOprSelectList{Selects: setOprList}}
 		setOpr.OrderBy = $2.(*ast.OrderByClause)
@@ -12353,7 +12365,7 @@ SetOprStmtWithLimitOrderBy:
 		case *ast.SelectStmt:
 			setOprList = []ast.Node{&ast.SetOprSelectList{Selects: []ast.Node{x}, With: x.With}}
 		case *ast.SetOprStmt:
-			setOprList = []ast.Node{&ast.SetOprSelectList{Selects: x.SelectList.Selects, With: x.With, Limit: x.Limit, OrderBy: x.OrderBy}}
+			setOprList = []ast.Node{&ast.SetOprSelectList{Selects: x.SelectList.Selects, With: x.With, Limit: x.Limit, OrderBy: x.OrderBy, LockInfo: x.LockInfo}}
 		}
 		setOpr := &ast.SetOprStmt{SelectList: &ast.SetOprSelectList{Selects: setOprList}}
 		setOpr.Limit = $2.(*ast.Limit)
@@ -12366,7 +12378,7 @@ SetOprStmtWithLimitOrderBy:
 		case *ast.SelectStmt:
 			setOprList = []ast.Node{&ast.SetOprSelectList{Selects: []ast.Node{x}, With: x.With}}
 		case *ast.SetOprStmt:
-			setOprList = []ast.Node{&ast.SetOprSelectList{Selects: x.SelectList.Selects, With: x.With, Limit: x.Limit, OrderBy: x.OrderBy}}
+			setOprList = []ast.Node{&ast.SetOprSelectList{Selects: x.SelectList.Selects, With: x.With, Limit: x.Limit, OrderBy: x.OrderBy, LockInfo: x.LockInfo}}
 		}
 		setOpr := &ast.SetOprStmt{SelectList: &ast.SetOprSelectList{Selects: setOprList}}
 		setOpr.OrderBy = $2.(*ast.OrderByClause)
@@ -12405,7 +12417,7 @@ SetOprClause:
 		case *ast.SelectStmt:
 			setOprList = []ast.Node{&ast.SetOprSelectList{Selects: []ast.Node{x}}}
 		case *ast.SetOprStmt:
-			setOprList = []ast.Node{&ast.SetOprSelectList{Selects: x.SelectList.Selects, With: x.With, Limit: x.Limit, OrderBy: x.OrderBy}}
+			setOprList = []ast.Node{&ast.SetOprSelectList{Selects: x.SelectList.Selects, With: x.With, Limit: x.Limit, OrderBy: x.OrderBy, LockInfo: x.LockInfo}}
 		}
 		$$ = setOprList
 	}
