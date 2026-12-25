@@ -229,13 +229,11 @@ fn an_empty_key_clause_resolves_the_key_go_resolves() {
     )
     .expect_err("k4 has no key that can serve");
     assert_eq!(error.code, 1105);
-    // A table with NO keys at all keeps the empty list: Go returns early
-    // from `checkPartitioningKeysConstraints` and hashes the empty
-    // stream, so this shape must stay legal.
-    assert_eq!(
-        key_clause_dependencies(&[long(), long()], &[], &[]).expect("a heap table is legal"),
-        Vec::<String>::new()
-    );
+    // A table with NO keys at all has nothing to route by: Go refuses it
+    // with 1105 "expression should not be an empty string" when
+    // `checkTableInfoValid` builds the partition expression.
+    let error = key_clause_dependencies(&[long(), long()], &[], &[]).expect_err("a table without keys has no key");
+    assert_eq!(error.code, 1105);
 }
 
 /// Builds `PARTITION BY KEY () PARTITIONS 2` over a two-column table and

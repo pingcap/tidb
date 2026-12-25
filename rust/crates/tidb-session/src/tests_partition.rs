@@ -1290,15 +1290,9 @@ fn key_partitioning_routes_crc32_column_tuples() {
     session.run("INSERT INTO ki VALUES (1, 1)").unwrap();
     assert_eq!(sole_holder(&mut session, "ki"), "p2", "KEY() uses PRIMARY");
 
-    session
-        .run("CREATE TABLE kh (a int) PARTITION BY KEY() PARTITIONS 3")
-        .unwrap();
-    session.run("INSERT INTO kh VALUES (1)").unwrap();
-    assert_eq!(
-        sole_holder(&mut session, "kh"),
-        "p0",
-        "KEY() without PRIMARY"
-    );
+    // Go: a table without a key has nothing for `KEY()` to route by.
+    let error = session.run("CREATE TABLE kh (a int) PARTITION BY KEY() PARTITIONS 3").expect_err("KEY() without a key");
+    assert!(format!("{error:?}").contains("expression should not be an empty string"), "{error:?}");
 }
 
 /// Go rejects duplicate KEY columns and the field types it cannot encode as a
