@@ -14,8 +14,8 @@
 
 //! Go's build tags as Cargo features.
 //!
-//! Go switches failpoints, `intest`, `enableassert`, `race` and the jemalloc
-//! build process-wide with a tag on `go build` / `go test`. Cargo features are
+//! Go switches failpoints, `intest`, `enableassert` and `race`
+//! process-wide with a tag on `go build` / `go test`. Cargo features are
 //! per crate, so this crate is the one switch: enabling `failpoints` here
 //! enables it in every package crate that reads it. It has no Go package and
 //! no code of its own.

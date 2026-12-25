@@ -301,7 +301,7 @@ thiserror = { version = "=2.0.19", features = ["std"] }
 thrift = { version = "=0.23.0", default-features = false }
 tikv-client = { path = "../../third_party/tikv-client-rs", features = ["failpoints", "prometheus"] }
 tikv-client-kvproto = { path = "../../third_party/tikv-client-rs/kvproto", default-features = false }
-tikv-jemalloc-sys = { version = "=0.7.1", features = ["background_threads_runtime_support", "profiling"] }
+tikv-jemalloc-sys = { version = "=0.7.1", features = ["background_threads_runtime_support", "profiling", "stats"] }
 tikv-jemallocator = { version = "=0.7.0", features = ["background_threads_runtime_support", "profiling"] }
 time = { version = "=0.3.54", features = ["alloc", "formatting", "macros", "parsing", "serde", "serde-well-known", "std"] }
 tinystr = { version = "=0.8.4", default-features = false, features = ["zerovec"] }

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! The server's Linux allocator tuning and heap profiler share one C symbol.
-#![cfg(all(target_os = "linux", feature = "jemalloc"))]
+#![cfg(target_os = "linux")]
 
 use tidb_jemalloc as _;
 

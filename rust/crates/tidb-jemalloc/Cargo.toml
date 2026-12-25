@@ -27,12 +27,10 @@ all = "warn"
 # growslice counts as allocations) for the allocation-budget tests. Never
 # enabled by a normal (production) dependency.
 count-allocations = []
-# Include the heap dump settings requested by tidb-allocator-stats.
-profiling = ["tikv-jemallocator/profiling"]
 
 [dependencies]
 libc = "0.2"
-tikv-jemallocator = "0.7"
+tikv-jemallocator = { version = "0.7", features = ["profiling"] }
 
 [dev-dependencies]
 libc = "0.2"

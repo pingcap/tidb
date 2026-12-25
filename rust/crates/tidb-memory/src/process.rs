@@ -378,21 +378,12 @@ pub fn parse_server_memory_limit(text: &str) -> Result<u64, String> {
 /// `(allocated, active, resident)` in bytes.
 ///
 /// Go feeds `HandleRuntimeStats` from `runtime.ReadMemStats`, whose
-/// `HeapAlloc` is the live application allocation; on the jemalloc build the
-/// equivalent counters come from the native allocator seam. Returns `None` on builds without
-/// the `jemalloc` feature, where callers keep their RSS-based fallback.
-#[cfg(feature = "jemalloc")]
+/// `HeapAlloc` is the live application allocation; the equivalent counters
+/// here are jemalloc's. `None` when they cannot be read, where callers use the
+/// process RSS.
 #[must_use]
 pub fn allocator_live_heap_sample() -> Option<(i64, i64, i64)> {
     tidb_allocator_stats::sample()
-}
-
-/// Non-jemalloc builds have no allocator-statistics seam: there is no finer
-/// source than process RSS, so callers keep their legacy behaviour.
-#[cfg(not(feature = "jemalloc"))]
-#[must_use]
-pub fn allocator_live_heap_sample() -> Option<(i64, i64, i64)> {
-    None
 }
 
 /// The process RSS behind [`read_mem_stats`], refreshed at most every
