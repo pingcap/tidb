@@ -71,9 +71,8 @@ id	task	access object	operator info
 IndexJoin	root		inner join, inner:IndexReader, outer key:planner__core__casetest__index__partialindex.tt.a, inner key:planner__core__casetest__index__partialindex.tt.b, equal cond:eq(planner__core__casetest__index__partialindex.tt.a, planner__core__casetest__index__partialindex.tt.b)
 ├─IndexReader(Build)	root		index:IndexFullScan
 │ └─IndexFullScan	cop[tikv]	table:t1, index:idx1(a)	keep order:false, stats:pseudo
-└─IndexReader(Probe)	root		index:Selection
-  └─Selection	cop[tikv]		not(isnull(planner__core__casetest__index__partialindex.tt.b))
-    └─IndexRangeScan	cop[tikv]	table:t2, index:idx2(b)	range: decided by [eq(planner__core__casetest__index__partialindex.tt.b, planner__core__casetest__index__partialindex.tt.a)], keep order:false, stats:pseudo
+└─IndexReader(Probe)	root		index:IndexRangeScan
+  └─IndexRangeScan	cop[tikv]	table:t2, index:idx2(b)	range: decided by [eq(planner__core__casetest__index__partialindex.tt.b, planner__core__casetest__index__partialindex.tt.a)], keep order:false, stats:pseudo
 insert into t values (1, 100, 10), (2, 200, 20), (null, 999, 30);
 explain format='plan_tree' select /* issue:69524 */ /*+ inl_join(t2) */ t1.a, t1.b, t2.a from t t1 join t t2 on t1.a = t2.a order by t1.c;
 id	task	access object	operator info
@@ -83,9 +82,8 @@ Projection	root		planner__core__casetest__index__partialindex.t.a, planner__core
     ├─TableReader(Build)	root		data:Selection
     │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__index__partialindex.t.a))
     │   └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
-    └─IndexReader(Probe)	root		index:Selection
-      └─Selection	cop[tikv]		not(isnull(planner__core__casetest__index__partialindex.t.a))
-        └─IndexRangeScan	cop[tikv]	table:t2, index:idx1(a)	range: decided by [eq(planner__core__casetest__index__partialindex.t.a, planner__core__casetest__index__partialindex.t.a)], keep order:false, stats:pseudo
+    └─IndexReader(Probe)	root		index:IndexRangeScan
+      └─IndexRangeScan	cop[tikv]	table:t2, index:idx1(a)	range: decided by [eq(planner__core__casetest__index__partialindex.t.a, planner__core__casetest__index__partialindex.t.a)], keep order:false, stats:pseudo
 select /* issue:69524 */ /*+ inl_join(t2) */ t1.a, t1.b, t2.a from t t1 join t t2 on t1.a = t2.a order by t1.c;
 a	b	a
 1	100	1
