@@ -33,9 +33,43 @@ import (
 	"go.uber.org/zap"
 )
 
-// BuildAndValidateMViewScheduleExpr restores an AST expression into canonical SQL and
-// validates that its expression type is DATE/DATETIME/TIMESTAMP.
+type mviewScheduleExprChecker struct {
+	clause string
+	err    error
+}
+
+func (c *mviewScheduleExprChecker) Enter(node ast.Node) bool {
+	switch n := node.(type) {
+	case *ast.VariableExpr:
+		c.err = dbterror.ErrGeneralUnsupportedDDL.GenWithStack(
+			fmt.Sprintf("%s expression cannot reference variables", c.clause))
+	case *ast.FuncCallExpr:
+		switch n.FnName.L {
+		case ast.Database, ast.Schema, ast.User, ast.SessionUser, ast.SystemUser,
+			ast.CurrentUser, ast.CurrentRole, ast.CurrentResourceGroup, ast.ConnectionID,
+			ast.LastInsertId, ast.RowCount, ast.FoundRows, ast.GetVar, ast.SetVar, ast.GetParam:
+			c.err = dbterror.ErrGeneralUnsupportedDDL.GenWithStack(
+				fmt.Sprintf("%s expression cannot use session-dependent function %s()", c.clause, strings.ToUpper(n.FnName.L)))
+		}
+	}
+	return c.err != nil
+}
+
+func (c *mviewScheduleExprChecker) Leave(ast.Node) bool {
+	return c.err == nil
+}
+
+// BuildAndValidateMViewScheduleExpr validates a temporal schedule expression
+// and returns its canonical SQL for later evaluation.
 func BuildAndValidateMViewScheduleExpr(sctx sessionctx.Context, expr ast.ExprNode, clause string) (string, error) {
+	// DDL workers and MV service evaluate the stored SQL in other sessions.
+	// Check the original AST before constant folding can hide session dependencies.
+	checker := &mviewScheduleExprChecker{clause: clause}
+	ast.Walk(expr, checker)
+	if checker.err != nil {
+		return "", checker.err
+	}
+
 	exprSQL, err := restoreNodeToCanonicalSQL(expr)
 	if err != nil {
 		return "", err
