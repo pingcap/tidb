@@ -6940,7 +6940,7 @@ impl StmtContext {
         self.vars.advanced_join_reorder
     }
 
-    /// Go `SessionVars.CartesianJoinOrderThreshold`.
+    /// The session's `@@tidb_opt_cartesian_join_order_threshold`.
     #[must_use]
     pub fn cartesian_join_order_threshold(&self) -> f64 {
         self.cartesian_join_order_threshold

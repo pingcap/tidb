@@ -1231,6 +1231,64 @@ fn match_identity_with_variants(
     Ok(())
 }
 
+/// Go's lazy PROXY protocol listener: the client the header names, which comes
+/// with the connection's first bytes. `info` then tells of that client.
+fn client_behind_proxy(
+    listener: &crate::proxy_protocol::ProxyProtocolListener,
+    socket: &ClientSocket,
+    peer: PeerAddress,
+    info: &mut tidb_variable::connection_info::ConnectionInfo,
+) -> Result<PeerAddress, MysqlConnectionError> {
+    let client = listener.read_client_addr_behind_proxy(socket, peer).map_err(MysqlConnectionError::Io)?;
+    info.host = client.host();
+    info.client_ip = client.host();
+    if let PeerAddress::Tcp(address) = client {
+        info.client_port = address.port().to_string();
+    }
+    Ok(client)
+}
+
+/// Go `readOptionalSSLRequestAndHandshakeResponse`'s use of the gateway: in
+/// starter mode a client without TLS of its own may name the TLS connection a
+/// gateway terminated for it.
+fn gateway_tls_of(
+    capability: u32,
+    attrs: &std::collections::HashMap<crate::handshake_response::WireString, crate::handshake_response::WireString>,
+) -> Option<tidb_variable::vars::TlsConnectionState> {
+    if capability & CLIENT_SSL != 0 || !tidb_config_deploymode::is_starter() {
+        return None;
+    }
+    let key = std::env::var("GATEWAY_SECURECONN_ATTR_KEY").ok().filter(|key| !key.is_empty())?;
+    let (_, value) = attrs.iter().find(|(name, _)| name.to_string_lossy() == key)?;
+    gateway_tls_state(&value.to_string_lossy())
+}
+
+/// Go `handleFieldList`: one definition packet, with its default, for each
+/// column of the table `data` names up to its first NUL; the column pattern
+/// after it is not read.
+fn handle_field_list<S: QuerySession, O: ConnectionPacketOutput + ?Sized>(
+    engine: &mut S,
+    output: &mut O,
+    data: &[u8],
+    framing: WireFraming,
+    encoder: ResultEncoder,
+    protocol_41: bool,
+) -> Result<(), MysqlConnectionError> {
+    let table = data.split(|byte| *byte == 0).next().unwrap_or_default();
+    let columns = match engine.field_list(&String::from_utf8_lossy(table)) {
+        Ok(columns) => columns,
+        Err(error) => return Ok(write_query_error(output, &error, protocol_41)?),
+    };
+    let (mut sequence, mut packet) = (1_u8, Vec::new());
+    for column in &columns {
+        packet.clear();
+        column.dump_with_default(&mut packet, &encoder);
+        sequence = output.write_packet(sequence, &packet)?;
+    }
+    write_eof_or_ok(output, sequence, framing.result_set(engine.wire_status(), engine.warning_count(), encoder))?;
+    Ok(())
+}
+
 /// Go's `json.Unmarshal` of the gateway's connection attribute into a
 /// `tls.ConnectionState`: the TLS connection the gateway terminated, `None`
 /// unless it names a version and a cipher suite.
@@ -1361,7 +1419,6 @@ pub(crate) fn serve_mysql_connection_with_runtime<F: QuerySessionFactory>(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Reads one handshake response. Go `readOptionalSSLRequestAndHandshakeResponse`
 /// answers a packet whose sequence is not `sequence` before the connection
 /// ends; only a client past its SSLRequest has negotiated the SQL state.
@@ -1391,6 +1448,7 @@ fn read_handshake_response<R: std::io::Read, O: ConnectionPacketOutput + ?Sized>
     Err(error.into())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_connection_inner<F: QuerySessionFactory>(
     stream: ClientSocket,
     identity: AcceptedConnectionIdentity,
@@ -1455,18 +1513,9 @@ fn serve_connection_inner<F: QuerySessionFactory>(
 
     let peer_addr = match runtime.proxy_protocol {
         None => peer_addr,
-        // Go's lazy PROXY protocol listener reads the header with the
-        // connection's first bytes.
-        Some(proxy_protocol) => {
-            let client = proxy_protocol
-                .read_client_addr_behind_proxy(&stream_for_watch, peer_addr)
-                .map_err(MysqlConnectionError::Io)?;
+        Some(listener) => {
+            let client = client_behind_proxy(listener, &stream_for_watch, peer_addr, &mut events.info.connection_info)?;
             output.host = client.host();
-            events.info.connection_info.host = client.host();
-            events.info.connection_info.client_ip = client.host();
-            if let PeerAddress::Tcp(address) = client {
-                events.info.connection_info.client_port = address.port().to_string();
-            }
             client
         }
     };
@@ -1545,12 +1594,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     // AuthSwitchRequest. Keep the returned token so the account verifier
     // consumes this exact live-global decision instead of reading it again
     // after an interactive auth exchange.
-    let gateway_tls = (response.capability & CLIENT_SSL == 0 && tidb_config_deploymode::is_starter())
-        .then(|| std::env::var("GATEWAY_SECURECONN_ATTR_KEY").ok())
-        .flatten()
-        .filter(|key| !key.is_empty())
-        .and_then(|key| response.attrs.iter().find(|(name, _)| name.to_string_lossy() == key))
-        .and_then(|(_, value)| gateway_tls_state(&value.to_string_lossy()));
+    let gateway_tls = gateway_tls_of(response.capability, &response.attrs);
     // Go `cc.tlsConnState`.
     let tls_state = gateway_tls.clone().or_else(|| socket.tls_connection_state());
     let transport = if peer_addr.is_unix_socket() {
@@ -4183,28 +4227,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                         conn_info.db = db;
                     }
                 }
-                Command::FieldList(data) => {
-                    // Go `handleFieldList`: the table's name ends at the
-                    // first NUL; the column pattern after it is not read.
-                    let table = data.split(|byte| *byte == 0).next().unwrap_or_default();
-                    match engine.field_list(&String::from_utf8_lossy(table)) {
-                        Ok(columns) => {
-                            let mut sequence = 1_u8;
-                            let mut packet = Vec::new();
-                            for column in &columns {
-                                packet.clear();
-                                column.dump_with_default(&mut packet, &result_encoder);
-                                sequence = ConnectionPacketOutput::write_packet(&mut *output, sequence, &packet)?;
-                            }
-                            write_eof_or_ok(
-                                output,
-                                sequence,
-                                framing.result_set(engine.wire_status(), engine.warning_count(), result_encoder),
-                            )?;
-                        }
-                        Err(error) => write_query_error(output, &error, protocol_41)?,
-                    }
-                }
+                Command::FieldList(data) => handle_field_list(engine, output, &data, framing, result_encoder, protocol_41)?,
                 Command::Shutdown => {
                     // Go redirects COM_SHUTDOWN to `handleQuery("SHUTDOWN")`,
                     // whose own OK precedes the command's.

@@ -124,7 +124,7 @@ impl crate::Session {
         let controller = if load.local {
             None
         } else {
-            Some(self.with_catalog_mut(|catalog| tidb_executor::load_data::init_data_files(&prepared, catalog))?)
+            Some(self.with_catalog_mut(|catalog| tidb_executor::load_data::load_remote(&prepared, catalog))?)
         };
         let env = self.load_data_env();
         let restrictive = env.strict_sql_mode && load.on_duplicate != LoadDataOnDuplicate::Ignore;

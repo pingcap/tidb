@@ -476,8 +476,8 @@ fn adjust_decimal(value: Datum, target: Option<&FieldType>) -> Result<Datum, Eva
     }
 }
 
-/// Go `MyDecimal.Round`: half up, or truncated without `round`. A scale that
-/// the nine words cannot hold beside the integer digits is `ErrTruncated`.
+/// [`tidb_datatype::Decimal::round_with_error`] with its error as the
+/// expression's.
 pub(crate) fn round_decimal(value: &tidb_datatype::Decimal, scale: i32, round: bool) -> Result<tidb_datatype::Decimal, EvalError> {
     use tidb_datatype::{DecimalCodecWarning, DecimalError};
     value.round_with_error(scale, round).map_err(|error| {

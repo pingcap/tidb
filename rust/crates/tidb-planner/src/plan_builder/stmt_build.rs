@@ -790,8 +790,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         })))
     }
 
-    /// Go `preprocessor.handleTableName`: a table, view or sequence that
-    /// must exist.
+    /// A table, view or sequence that must exist: the lookup of Go
+    /// `preprocessor.handleTableName`.
     fn require_table_exists(&self, path: &[tidb_ast::Name]) -> Result<(), PlanError> {
         let (schema, name) = match path {
             [name] => (tidb_hack::go_to_lower(self.source.current_database()), name),

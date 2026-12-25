@@ -1351,6 +1351,18 @@ fn route_response(
     route_response_with_context(path,request,tracker,version,git_hash,routes,&tidb_gocontext::Context::background(),&crate::user_admin_handler::StatusPeer::default())
 }
 
+/// Go `startHTTPServer`'s `/debug/pprof/...`, `/debug/zip` and `/covdata`.
+fn debug_response(route: &str, path: &str, request: &str) -> Option<axum::response::Response> {
+    match route {
+        "/debug/pprof/cmdline" => Some(debug_pprof_cmdline_response(request)),
+        "/debug/pprof/symbol" => Some(debug_pprof_symbol_response(path, request)),
+        "/covdata" => Some(covdata_response()),
+        _ => debug_pprof_profile_response(path, request)
+            .or_else(|| debug_zip_response(path, request))
+            .or_else(|| debug_pprof_index_response(route, raw_query(path), request)),
+    }
+}
+
 /// Go `Server.startStatusHTTP`: retain the request context through dispatch.
 fn route_response_with_context(
     path:&str,request:&str,tracker:&ConnectionTracker,version:&str,git_hash:&str,routes:&StatusRoutes,
@@ -1405,28 +1417,13 @@ fn route_response_with_context(
     {
         return response;
     }
-    if let Some(response) = debug_pprof_profile_response(path, request) {
-        return response;
-    }
-    if let Some(response) = debug_zip_response(path, request) {
-        return response;
-    }
-    if url_path(path) == "/debug/pprof/cmdline" {
-        return debug_pprof_cmdline_response(request);
-    }
-    if url_path(path) == "/debug/pprof/symbol" {
-        return debug_pprof_symbol_response(path, request);
-    }
     #[cfg(feature = "failpoints")]
     if let Some(response) = failpoint_response(path, request) {
         return response;
     }
     let route = &*url_path(path);
-    if let Some(response) = debug_pprof_index_response(route, raw_query(path), request) {
+    if let Some(response) = debug_response(route, path, request) {
         return response;
-    }
-    if route == "/covdata" {
-        return covdata_response();
     }
     let (code, content_type, body) = if route == "/status"
         && !crate::standby_node::SERVER_HEALTH.load(std::sync::atomic::Ordering::Acquire)

@@ -1608,7 +1608,7 @@ impl<'s> ClusterServerSession<'s> {
         for id in created {
             let found = loaded.table_info_by_id(*id);
             if let Some(table) = found {
-                tidb_ddl::pre_split::pre_split_and_scatter(
+                tidb_ddl::pre_split::pre_split_and_scatter_table(
                     regions.as_ref(),
                     &table.read(),
                     &scatter_scope,

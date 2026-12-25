@@ -909,6 +909,36 @@ fn task_key(key: &mut Vec<u8>, plan: &LogicalPlan, prop: &PhysicalProperty) {
     prop.write_hash_code(key);
 }
 
+/// Go `tryToEnumerateIndexJoin`'s warnings: "force hints like TIDB_INLJ > filter
+/// hints like NO_INDEX_JOIN".
+fn warn_conflicting_index_join_hints(
+    op: &tidb_planner_core_operator_logicalop::LogicalJoin,
+    sink: &dyn tidb_planner_core_operator_physicalop::enforce::MppWarningSink,
+) {
+    use tidb_hint::join_hint_flags as hint;
+    for (force, filter, message) in [
+        (
+            [hint::LEFT_AS_INLJ_INNER, hint::RIGHT_AS_INLJ_INNER],
+            hint::NO_INDEX_JOIN,
+            "Some INL_JOIN and NO_INDEX_JOIN hints conflict, NO_INDEX_JOIN may be ignored",
+        ),
+        (
+            [hint::LEFT_AS_INLHJ_INNER, hint::RIGHT_AS_INLHJ_INNER],
+            hint::NO_INDEX_HASH_JOIN,
+            "Some INL_HASH_JOIN and NO_INDEX_HASH_JOIN hints conflict, NO_INDEX_HASH_JOIN may be ignored",
+        ),
+        (
+            [hint::LEFT_AS_INLMJ_INNER, hint::RIGHT_AS_INLMJ_INNER],
+            hint::NO_INDEX_MERGE_JOIN,
+            "Some INL_MERGE_JOIN and NO_INDEX_MERGE_JOIN hints conflict, NO_INDEX_MERGE_JOIN may be ignored",
+        ),
+    ] {
+        if op.prefer_any(&force) && op.prefer_any(&[filter]) {
+            sink.set_hint_warning(message);
+        }
+    }
+}
+
 fn exhaust_physical_plans(
     plan: &LogicalPlan,
     prop: &PhysicalProperty,
@@ -1275,8 +1305,8 @@ fn exhaust_physical_plans(
                 index_join_scan_ratio_pruned,
                 &get_constant_cols,
             );
-            // Go `tryToEnumerateIndexJoin`'s conflicting hints. A forced hash
-            // join or a preferred merge join returns before it.
+            // A forced hash join or a preferred merge join returns before the
+            // index joins are enumerated.
             if op.prefer_join_type != 0
                 && prop.index_join_prop.is_none()
                 && !prop.is_flash_prop()
@@ -1288,29 +1318,8 @@ fn exhaust_physical_plans(
                     JoinStrategy::Index { .. } => false,
                 })
             {
-                use join_hint_flags as hint;
-                for (force, filter, message) in [
-                    (
-                        [hint::LEFT_AS_INLJ_INNER, hint::RIGHT_AS_INLJ_INNER],
-                        hint::NO_INDEX_JOIN,
-                        "Some INL_JOIN and NO_INDEX_JOIN hints conflict, NO_INDEX_JOIN may be ignored",
-                    ),
-                    (
-                        [hint::LEFT_AS_INLHJ_INNER, hint::RIGHT_AS_INLHJ_INNER],
-                        hint::NO_INDEX_HASH_JOIN,
-                        "Some INL_HASH_JOIN and NO_INDEX_HASH_JOIN hints conflict, NO_INDEX_HASH_JOIN may be ignored",
-                    ),
-                    (
-                        [hint::LEFT_AS_INLMJ_INNER, hint::RIGHT_AS_INLMJ_INNER],
-                        hint::NO_INDEX_MERGE_JOIN,
-                        "Some INL_MERGE_JOIN and NO_INDEX_MERGE_JOIN hints conflict, NO_INDEX_MERGE_JOIN may be ignored",
-                    ),
-                ] {
-                    if op.prefer_any(&force) && op.prefer_any(&[filter]) {
-                        if let Some(sink) = ctx.mpp_warning_sink {
-                            sink.set_hint_warning(message);
-                        }
-                    }
+                if let Some(sink) = ctx.mpp_warning_sink {
+                    warn_conflicting_index_join_hints(op, sink);
                 }
             }
             let (hash_candidates, other_candidates): (Vec<_>, Vec<_>) = all_join_candidates

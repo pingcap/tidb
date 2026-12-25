@@ -1384,6 +1384,20 @@ impl TableCommon {
             .common_handle_offsets
             .iter()
             .all(|offset| old_row.get(*offset) == new_row.get(*offset));
+        let create = |index, untouched| {
+            self.create_index_entries(
+                store,
+                index,
+                new_row,
+                handle,
+                physical_id,
+                zone,
+                untouched,
+                lazy_dup_check,
+                pessimistic,
+                check_in_prewrite,
+            )
+        };
         for index in indexes.iter() {
             // A clustered PRIMARY's key IS the record handle; updating the row
             // already rewrote it.
@@ -1395,17 +1409,7 @@ impl TableCommon {
             match (old_holds, new_holds) {
                 (false, false) => continue,
                 (false, true) => {
-                    self.create_index_entries(store, 
-                        index,
-                        new_row,
-                        handle,
-                        physical_id,
-                        zone,
-                        false,
-                        lazy_dup_check,
-                        pessimistic,
-                        check_in_prewrite,
-                    )?;
+                    create(index, false)?;
                     continue;
                 }
                 (true, false) => {
@@ -1429,17 +1433,7 @@ impl TableCommon {
                 // (`rebuildUpdateRecordIndices` without
                 // `SkipWriteUntouchedIndices`).
                 if write_untouched {
-                    self.create_index_entries(store, 
-                        index,
-                        new_row,
-                        handle,
-                        physical_id,
-                        zone,
-                        true,
-                        lazy_dup_check,
-                        pessimistic,
-                        check_in_prewrite,
-                    )?;
+                    create(index, true)?;
                 }
                 continue;
             }
@@ -1450,17 +1444,7 @@ impl TableCommon {
             // (`setAssertion`).
             if self.mv_index(index) {
                 self.remove_index_entries(store, index, old_row, handle, physical_id, zone)?;
-                self.create_index_entries(store, 
-                    index,
-                    new_row,
-                    handle,
-                    physical_id,
-                    zone,
-                    false,
-                    lazy_dup_check,
-                    pessimistic,
-                    check_in_prewrite,
-                )?;
+                create(index, false)?;
                 continue;
             }
             let old_values: Vec<_> = self.projected_index_values(index, old_row).collect();

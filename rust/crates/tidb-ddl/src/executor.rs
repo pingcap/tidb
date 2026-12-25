@@ -687,7 +687,7 @@ fn after_create_tables<S: StoreClient>(
         let table = table.read().clone();
         if executor.scheduler.start_mode != crate::StartMode::Br {
             if let Some(regions) = regions.as_ref() {
-                crate::pre_split::pre_split_and_scatter(
+                crate::pre_split::pre_split_and_scatter_table(
                     regions.as_ref(),
                     &table,
                     &scatter_scope,

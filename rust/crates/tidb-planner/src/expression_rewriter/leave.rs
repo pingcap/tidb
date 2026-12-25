@@ -1722,7 +1722,7 @@ fn rewrite_leaf_compound(
                 rewrite_expr_resolved(expr, resolver)?,
                 rewrite_expr_resolved(array, resolver)?,
             ];
-            // Go `funcCallToExpression`: every argument is one column.
+            // Each argument is one column, as in every other call.
             ensure_single_column(&args.iter().collect::<Vec<_>>())?;
             // Go's function name is `ast.JSONMemberOf` = "json_memberof",
             // which EXPLAIN prints and TiKV push-down recognises.

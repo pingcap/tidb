@@ -576,6 +576,35 @@ pub(crate) fn engine_error(e: tidb_ingestor_engineapi::Error) -> Error {
 /// Go `execute.Collector.Processed`: the bytes and pairs written.
 pub type Collector = std::sync::Arc<dyn Fn(i64, i64) + Send + Sync>;
 
+/// Go `blkStoreRegionJobWorker.preRunJob`: every store of the job's region has
+/// room.
+fn pre_run_job(client: &dyn ImportClient, check_tikv_space: bool, job: &RegionJob<'_>) -> Result<()> {
+    if tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/WriteToTiKVNotEnoughDiskSpace",
+    )
+    .is_some()
+    {
+        return Err(Error::Ingest(tidb_ingestor_errdef::ERR_KV_DISK_FULL.gen_with_stack("the remaining storage capacity of TiKV is less than 10%; please increase the storage capacity of TiKV and try again")));
+    }
+    if check_tikv_space {
+        let region = &job.region.as_ref().expect("a region job has its region").region;
+        match client.stores_info() {
+            Ok(stores) => {
+                for peer in &region.peers {
+                    if let Some(store) = stores.iter().find(|store| store.store.id as u64 == peer.store_id) {
+                        crate::local::check_disk_avail(store)?;
+                    }
+                }
+            }
+            Err(error) => tidb_log::warn(
+                "failed to get StoreInfo from pd http api",
+                &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+            ),
+        }
+    }
+    Ok(())
+}
+
 /// Go `Backend.doImport` after `prepareAndSendJob`'s split and scatter: the
 /// region jobs of every range `engine` loads (`generateAndSendJob`), run by
 /// the job workers through the store balancer, the dispatcher and the
@@ -670,33 +699,7 @@ pub fn do_import(
             }
         })
     };
-    // Go `blkStoreRegionJobWorker.preRunJob`.
-    let pre = |_: &Context, job: &mut RegionJob<'_>| {
-        if tidb_failpoint::eval(
-            "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/WriteToTiKVNotEnoughDiskSpace",
-        )
-        .is_some()
-        {
-            return Err(Error::Ingest(tidb_ingestor_errdef::ERR_KV_DISK_FULL.gen_with_stack("the remaining storage capacity of TiKV is less than 10%; please increase the storage capacity of TiKV and try again")));
-        }
-        if check_tikv_space {
-            let region = &job.region.as_ref().expect("a region job has its region").region;
-            match client.stores_info() {
-                Ok(stores) => {
-                    for peer in &region.peers {
-                        if let Some(store) = stores.iter().find(|store| store.store.id as u64 == peer.store_id) {
-                            crate::local::check_disk_avail(store)?;
-                        }
-                    }
-                }
-                Err(error) => tidb_log::warn(
-                    "failed to get StoreInfo from pd http api",
-                    &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
-                ),
-            }
-        }
-        Ok(())
-    };
+    let pre = |_: &Context, job: &mut RegionJob<'_>| pre_run_job(client, check_tikv_space, job);
     let after = |peers: &[metapb::Peer]| balancer.release_store_load(peers);
     let regenerate = |ctx: &Context, job: &RegionJob<'static>| {
         generate_region_jobs(

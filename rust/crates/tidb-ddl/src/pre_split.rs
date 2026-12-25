@@ -71,10 +71,10 @@ fn zap_error(error: &str) -> Field {
     Field::new("error", Value::Str(error.to_owned()))
 }
 
-/// Go `preSplitAndScatterTable`: [`pre_split_and_scatter_parts`] over every
+/// Go `preSplitAndScatterTable`: [`pre_split_and_scatter`] over every
 /// partition of the table. `scatter_scope` is the session's
 /// `tidb_scatter_region`.
-pub fn pre_split_and_scatter(
+pub fn pre_split_and_scatter_table(
     store: &dyn RegionStore,
     table: &TableInfo,
     scatter_scope: &str,
@@ -92,7 +92,7 @@ pub fn pre_split_and_scatter(
                 .collect()
         })
         .unwrap_or_default();
-    pre_split_and_scatter_parts(store, table, &partitions, scatter_scope, session_zone, timeout);
+    pre_split_and_scatter(store, table, &partitions, scatter_scope, session_zone, timeout);
 }
 
 /// Go `preSplitAndScatter`: the table's regions, or only the given
@@ -100,7 +100,7 @@ pub fn pre_split_and_scatter(
 /// `session_zone` is the session's zone (Go `ctx.GetSessionVars().Location()`),
 /// in which a split policy stored without its own zone is applied; `timeout`
 /// is its `GetSplitRegionTimeout()`.
-pub fn pre_split_and_scatter_parts(
+pub fn pre_split_and_scatter(
     store: &dyn RegionStore,
     table: &TableInfo,
     partitions: &[i64],

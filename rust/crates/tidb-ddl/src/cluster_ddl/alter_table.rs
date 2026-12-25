@@ -2432,7 +2432,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
                     .get_system_var(tidb_vardef::tidb_vars::TIDB_SCATTER_REGION)
                     .map(|scope| scope.to_utf8_lossy_go())
                     .unwrap_or_default();
-                crate::pre_split::pre_split_and_scatter(
+                crate::pre_split::pre_split_and_scatter_table(
                     store.as_ref(),
                     &info,
                     &scatter_scope,

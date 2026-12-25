@@ -433,17 +433,17 @@ type LoadDataReaderOpener<'a> = Box<dyn FnOnce() -> Result<Box<dyn tidb_lightnin
 pub enum LoadDataSource<'a> {
     /// Go `FileLocClient`: the file the client sends.
     Client(&'a dyn LoadDataReaderBuilder),
-    /// Go `FileLocServerOrRemote`: the files [`init_data_files`] found.
+    /// Go `FileLocServerOrRemote`: the files [`load_remote`] found.
     Remote(&'a tidb_executor_importer::LoadDataController),
 }
 
-/// Go `loadRemote`'s `controller.InitDataFiles`: opens the object store of the
+/// Go `LoadDataExec.loadRemote` up to its reader infos: opens the object store of the
 /// statement's URL and lists its files. A path on the server is refused.
 ///
 /// # Errors
 ///
 /// When the path is the server's, or the store or its files cannot be read.
-pub fn init_data_files(
+pub fn load_remote(
     prepared: &PreparedLoadData,
     catalog: &SessionExtendedInfoSchema,
 ) -> Result<tidb_executor_importer::LoadDataController, DriverError> {
@@ -499,6 +499,42 @@ fn get_load_data_reader_infos(controller: &tidb_executor_importer::LoadDataContr
         .collect()
 }
 
+/// Go `createColAssignExprs`: the SET expressions, built once against no
+/// schema, and what building them warns, which is kept for `setResult`.
+fn create_col_assign_exprs(
+    prepared: &PreparedLoadData,
+    ctx: &crate::StmtContext,
+) -> Result<(Vec<tidb_expr::expression::Expression>, Vec<tidb_context::SqlWarn>), DriverError> {
+    let warnings_before = ctx.warning_count();
+    let resolver = crate::driver::TableResolver {
+        database: None,
+        table_name: "",
+        columns: &[],
+        constant_context: ctx.clone(),
+        zone: ctx.session_zone(),
+        no_unsigned_subtraction: ctx.no_unsigned_subtraction(),
+        div_precision_increment: ctx.div_precision_increment(),
+        clause_message: "expression",
+        subquery_constants: &[],
+    };
+    let mut assignment_exprs = Vec::with_capacity(prepared.assignments.len());
+    for assignment in &prepared.assignments {
+        let expr = tidb_expr::column_resolver::rewrite_expr_resolved(&assignment.value, &resolver)
+            .map_err(|error| match error {
+                tidb_exprctx::EvalError::UnknownColumn(column) => DriverError::from(
+                    tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
+                        tidb_hack::go_to_lower(&column.go_to_lower()).into(),
+                        ("expression".to_owned()).into(),
+                    ]),
+                ),
+                other => DriverError::Exec(crate::ExecError::Eval(other)),
+            })?;
+        assignment_exprs.push(expr);
+    }
+    ctx.drain_fold_warnings();
+    Ok((assignment_exprs, ctx.split_off_warnings(warnings_before)))
+}
+
 /// Go `LoadDataExec.Open` and `Next`: decodes each file, encodes every
 /// row and writes it through the INSERT executor, then sets Go's
 /// `Records: ...  Deleted: ...  Skipped: ...  Warnings: ...` message.
@@ -550,36 +586,7 @@ pub fn run_load_data(
     };
     let columns = table.columns().to_vec();
 
-    // Go `createColAssignExprs`: built once against no schema. What building
-    // them warns is kept for `setResult`.
-    let warnings_before = ctx.warning_count();
-    let resolver = crate::driver::TableResolver {
-        database: None,
-        table_name: "",
-        columns: &[],
-        constant_context: ctx.clone(),
-        zone: ctx.session_zone(),
-        no_unsigned_subtraction: ctx.no_unsigned_subtraction(),
-        div_precision_increment: ctx.div_precision_increment(),
-        clause_message: "expression",
-        subquery_constants: &[],
-    };
-    let mut assignment_exprs = Vec::with_capacity(prepared.assignments.len());
-    for assignment in &prepared.assignments {
-        let expr = tidb_expr::column_resolver::rewrite_expr_resolved(&assignment.value, &resolver)
-            .map_err(|error| match error {
-                tidb_exprctx::EvalError::UnknownColumn(column) => DriverError::from(
-                    tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
-                        tidb_hack::go_to_lower(&column.go_to_lower()).into(),
-                        ("expression".to_owned()).into(),
-                    ]),
-                ),
-                other => DriverError::Exec(crate::ExecError::Eval(other)),
-            })?;
-        assignment_exprs.push(expr);
-    }
-    ctx.drain_fold_warnings();
-    let col_assign_expr_warnings = ctx.split_off_warnings(warnings_before);
+    let (assignment_exprs, col_assign_expr_warnings) = create_col_assign_exprs(prepared, ctx)?;
 
     let eval_chunk = {
         let mut chunk = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);

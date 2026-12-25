@@ -448,6 +448,11 @@ pub fn invalid_user_attribute_json() -> DriverError {
     ))
 }
 
+/// Go `containsNonDynamicPriv`.
+fn contains_non_dynamic_priv(privileges: &[tidb_ast::GrantPrivilege]) -> bool {
+    privileges.iter().any(|privilege| !privilege.dynamic)
+}
+
 /// Go's executor arms, over the session [`super::account_tables::AccountSession`] gives them.
 pub trait AccountExec: super::account_tables::UserTableExec {
 
@@ -1440,7 +1445,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         match &grant.level {
             tidb_ast::GrantLevel::Global => {
                 let (static_mask, dynamic) = self.split_global_privs(&grant.privileges, true)?;
-                // Go `containsNonDynamicPriv`: `WITH GRANT OPTION` sets the
+                // `WITH GRANT OPTION` sets the
                 // account's `mysql.user.Grant_priv` only when the statement
                 // named at least one NON-dynamic privilege. A grant of
                 // dynamic privileges alone records the grant option on each
@@ -1448,7 +1453,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                 // `GRANT OPTION` untouched -- "with DYNAMIC privileges the
                 // GRANT OPTION is individually grantable, and not a global
                 // property of the user".
-                let names_static = grant.privileges.iter().any(|privilege| !privilege.dynamic);
+                let names_static = contains_non_dynamic_priv(&grant.privileges);
                 let mask = static_mask | if names_static { with_grant } else { 0 };
                 self.grant_column_list_outside_table_scope(grant, None)?;
                 tls_policy = load_tls_policy()?;
