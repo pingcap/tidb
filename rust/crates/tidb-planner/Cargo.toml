@@ -34,6 +34,7 @@ tidb-objstore = { path = "../tidb-objstore" }
 tidb-objstore-s3like = { path = "../tidb-objstore-s3like" }
 tidb-sem = { path = "../tidb-sem" }
 tidb-execdetails = { path = "../tidb-execdetails" }
+tidb-stats-asyncload = { path = "../tidb-stats-asyncload" }
 tidb-planner-core-rule = { path = "../tidb-planner-core-rule" }
 tidb-planner-core-joinorder = { path = "../tidb-planner-core-joinorder" }
 tidb-planner-core-operator-physicalop = { path = "../tidb-planner-core-operator-physicalop" }

@@ -21,8 +21,8 @@ use tidb_planner_core_operator_logicalop::DataSource;
 use tidb_planner_util::path::AccessPath;
 
 use super::index_merge::{
-    compare_alternatives, estimate_index_ranges, estimate_partial_index_ranges,
-    estimate_union_access, is_in_index_merge_hints,
+    cmp_alternatives, estimate_count_after_access_for_index_merge_or, estimate_index_ranges,
+    estimate_partial_index_ranges, is_in_index_merge_hints, is_mv_index_path,
 };
 use super::mv_index::{
     build_mv_alternative, check_access_filter_4_idx_col, collect_filters_4_mv_index,
@@ -85,11 +85,6 @@ struct UnfinishedAccessPath<'a> {
 
 /// Go `unfinishedAccessPathList`: one element per candidate access path.
 type UnfinishedAccessPathList<'a> = Vec<Option<UnfinishedAccessPath<'a>>>;
-
-/// Go `isMVIndexPath`.
-fn is_mv_index_path(path: &AccessPath) -> bool {
-    path.index.as_ref().is_some_and(|index| index.read().mv_index)
-}
 
 /// Go `genUnfinishedPathFromORList`.
 fn gen_unfinished_path_from_or_list<'a>(
@@ -397,23 +392,21 @@ fn build_into_access_path(
     // paths are needed, chosen here by comparing the row count.
     let paths_for_estimate = all_alternative_paths
         .iter()
-        .map(|one_or_branch| {
-            one_or_branch
-                .iter()
-                .map(Vec::as_slice)
-                .min_by(|left, right| compare_alternatives(left, right, false))
-                .expect("nonempty branch")
-        })
-        .collect::<Vec<_>>();
-    let count_after_access = estimate_union_access(ds, &paths_for_estimate, ctx);
+        .filter_map(|one_or_branch| one_or_branch.iter().min_by(|left, right| cmp_alternatives(left, right)))
+        .flatten()
+        .cloned()
+        .collect::<Vec<tidb_planner_util::path::SharedAccessPath>>();
+    let count_after_access = estimate_count_after_access_for_index_merge_or(ds, &paths_for_estimate, ctx);
     Ok(Some(AccessPath {
         partial_alternative_index_paths: all_alternative_paths,
-        row_estimate: Some(tidb_stats::RowEstimate::new(
-            count_after_access,
-            count_after_access,
-            count_after_access,
-        )),
+        row_estimate: Some(tidb_stats::default_row_est(count_after_access)),
         index_merge_or_source_filter: Some(all_conds[or_list_idx_in_all_conds].clone()),
+        // Keep this filter as a part of table filters for safety if it has
+        // any parameter.
+        keep_index_merge_or_source_filter: tidb_expr::expr_util::maybe_over_optimized_4_plan_cache(
+            ctx.plan_cache_marker.is_some(),
+            std::slice::from_ref(&all_conds[or_list_idx_in_all_conds]),
+        ),
         table_filters: all_conds
             .iter()
             .enumerate()

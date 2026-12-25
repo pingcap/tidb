@@ -33,6 +33,7 @@ use tidb_planner_property::stats_info::StatsInfo;
 use tidb_planner_core_operator_logicalop::data_source::DataSource;
 use tidb_planner_core_operator_logicalop::rewrite::{DataSourceStatsDeriver, DeriveStatsEnv};
 
+#[cfg(test)]
 pub(crate) fn analyzed_filter_selectivity(
     table_stats: &StatsInfo,
     conditions: &[Expression],
@@ -44,6 +45,7 @@ pub(crate) fn analyzed_filter_selectivity(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn analyzed_filter_selectivity_with_options(
     table_stats: &StatsInfo,
     conditions: &[Expression],
@@ -55,6 +57,18 @@ pub(crate) fn analyzed_filter_selectivity_with_options(
         options,
         &tidb_ranger::points::evaluate_static,
     )
+}
+
+/// Go `derivePathStatsAndTryHeuristics`' `path.IsSingleScan`: a table path
+/// always reads once, an index path when it covers what `source` reads.
+fn is_single_scan(source: &DataSource, position: usize, opt_prefix_index_single_scan: bool) -> bool {
+    source.all_possible_access_paths[position].index_info().is_none_or(|index| {
+        tidb_planner_core_operator_logicalop::data_source::index_path_is_single_scan(
+            source,
+            index,
+            opt_prefix_index_single_scan,
+        )
+    })
 }
 
 pub(crate) fn analyzed_filter_selectivity_in(
@@ -164,17 +178,7 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
                         .iter()
                         .enumerate()
                         .filter(|(_, path)| path.is_single_scan.is_none())
-                        .filter_map(|(position, path)| {
-                            let index = path.index_info()?;
-                            Some((
-                                position,
-                                tidb_planner_core_operator_logicalop::data_source::index_path_is_single_scan(
-                                    op,
-                                    index,
-                                    env.opt_prefix_index_single_scan,
-                                ),
-                            ))
-                        })
+                        .map(|(position, _)| (position, is_single_scan(op, position, env.opt_prefix_index_single_scan)))
                         .collect::<Vec<_>>();
                     for (position, single_scan) in missing {
                         op.all_possible_access_paths[position].is_single_scan = Some(single_scan);
@@ -264,15 +268,8 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
                     // with the first stats profile. Join reorder can derive
                     // this before the final column-pruning pass.
                     for position in 0..op.all_possible_access_paths.len() {
-                        let path = &op.all_possible_access_paths[position];
-                        let is_single_scan = path.index_info().map(|index| {
-                            tidb_planner_core_operator_logicalop::data_source::index_path_is_single_scan(
-                                op,
-                                index,
-                                env.opt_prefix_index_single_scan,
-                            )
-                        });
-                        op.all_possible_access_paths[position].is_single_scan = is_single_scan;
+                        op.all_possible_access_paths[position].is_single_scan =
+                            Some(is_single_scan(op, position, env.opt_prefix_index_single_scan));
                     }
                     op.base.base.set_stats(Some(stats.clone()));
                     Ok((stats, op.all_conds.is_empty()))

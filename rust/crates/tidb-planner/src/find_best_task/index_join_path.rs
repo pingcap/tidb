@@ -32,7 +32,7 @@ use tidb_planner_util::path::AccessPath;
 use tidb_ranger::points::ExpressionEvaluator;
 use tidb_ranger::types::{Range, Ranges};
 
-use super::candidate::{compare_candidates, get_index_candidate, has_stats_for_estimation, CandidateMetrics};
+use super::candidate::{compare_candidates, index_metrics, has_stats_for_estimation, CandidateMetrics};
 use super::dispatch::DispatchContext;
 
 /// Go `indexJoinPathInfo`: what the join tells the inner path.
@@ -911,7 +911,7 @@ pub(super) fn get_best_index_join_path_result_by_prop<'a>(
             path,
             candidate: path
                 .index_info()
-                .and_then(|index| get_index_candidate_for_index_join(inner_ds, index, path, &idx_cols, &core)),
+                .map(|index| get_index_candidate_for_index_join(inner_ds, index, path, &idx_cols, &core)),
             eq_used_cols_ndv: eq_used_cols_ndv(inner_ds, &idx_cols, &core, ctx),
             core,
             range_info: String::new(),
@@ -971,8 +971,8 @@ fn get_index_candidate_for_index_join(
     path: &AccessPath,
     idx_cols: &[Column],
     core: &IndexJoinPathCore,
-) -> Option<CandidateMetrics> {
-    let mut candidate = get_index_candidate(ds, index, path, path.is_single_scan == Some(true), false)?;
+) -> CandidateMetrics {
+    let mut candidate = index_metrics(ds, path, false);
     for (column, length) in path.idx_cols.iter().take(core.index_join_cols) {
         candidate.access_columns.insert(column.unique_id, *length);
         candidate.index_columns.insert(column.unique_id, *length);
@@ -996,7 +996,7 @@ fn get_index_candidate_for_index_join(
     // index-condition map.
     candidate.full_index_match =
         path.eq_or_in_cond_count > 0 && candidate.index_columns.len() >= index.read().columns.len();
-    Some(candidate)
+    candidate
 }
 
 /// Go `indexJoinPathCompare`: reuse skyline pruning's `compareCandidates`

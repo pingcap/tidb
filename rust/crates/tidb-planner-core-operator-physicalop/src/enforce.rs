@@ -236,22 +236,11 @@ pub fn enforce_property_in(
     let mut base = BasePhysicalPlan::new(allocator, "Sort", child.query_block_offset());
     base.base.set_stats_shared(child.stats_shared().cloned());
     base.set_children_req_props(vec![Some(sort_req_prop)]);
-    // Go's `prop.SortItems` hold the complete `*expression.Column`, so the
-    // executor can compile a `keyCmpFunc` from `col.GetType()`. This port
-    // reduces a `SortItem` to a `UniqueID` while matching properties, so the
-    // typed column has to be recovered from the child schema here, where the
-    // Sort is materialized. Without it the executor sees a `Column` whose
-    // `ret_type` is `None` and cannot build the compare function.
     let by_items = prop
         .sort_items
         .iter()
         .flat_map(|item| {
-            let column = child
-                .schema()
-                .and_then(|schema| schema.retrieve_column(&item.col))
-                .cloned()
-                .unwrap_or_else(|| item.col.clone());
-            let column = tidb_expr::expression::Expression::Column(column);
+            let column = tidb_expr::expression::Expression::Column(item.col.clone());
             // A Sort knows only the default NULL order: a NULLs-high item is
             // written as `ISNULL(col), col`.
             let is_null = item.nulls_high.then(|| {

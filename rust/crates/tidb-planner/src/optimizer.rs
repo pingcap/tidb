@@ -534,17 +534,15 @@ fn attach_dynamic_partition_access(
 ) -> Result<(), PlanError> {
     if let LogicalPlan::DataSource(source) = plan {
         if !source.partition_definition_ids().is_empty() {
-            let indices =
+            let used =
                 tidb_planner_core_rule::rule_partition_processor::prune::partition_indices(
                     rule_context,
                     source,
                 )?;
-            let all_partitions = source.partition_names.is_empty()
-                && indices.len() == source.partition_definition_ids().len();
-            let partitions = if all_partitions {
+            let partitions = if used.full_range {
                 Vec::new()
             } else {
-                indices
+                used.indices
                     .into_iter()
                     .filter_map(|index| source.partition_definition_names().get(index).cloned())
                     .collect()
@@ -557,7 +555,7 @@ fn attach_dynamic_partition_access(
                         .clone()
                         .unwrap_or_else(|| source.table_name())
                         .to_string(),
-                    all_partitions,
+                    all_partitions: used.full_range,
                     partitions,
                     error: String::new(),
                 });
@@ -1125,6 +1123,39 @@ pub struct StatementUsedStats<'a> {
     pub context: &'a StmtContext,
 }
 
+impl StatementUsedStats<'_> {
+    /// Go `ColumnStatsIsInvalid` / `IndexStatsIsInvalid`: an estimate that
+    /// finds an item not (fully) loaded asks the background loader for it, so
+    /// that a later statement finds it. A pseudo table never does
+    /// (`HistColl.CanNotTriggerLoad`).
+    fn queue_unloaded_item(&self, statistics: Option<&tidb_stats::Table>, item_id: i64, is_index: bool) {
+        let Some(statistics) = statistics else {
+            return;
+        };
+        let hist_coll = &statistics.hist_coll;
+        let load_needed = if is_index {
+            hist_coll.get_index(item_id).is_none_or(|index| !index.stats_loaded_status.is_full_load())
+        } else {
+            item_id > 0
+                && hist_coll.get_column(item_id).is_none_or(|column| {
+                    let status = column.stats_loaded_status;
+                    !status.stats_initialized() || status.is_load_needed()
+                })
+        };
+        if load_needed && !tidb_exprctx::Columns::in_restricted_sql(self.context) {
+            tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS.insert(
+                tidb_model::TableItemID {
+                    table_id: hist_coll.physical_id,
+                    id: item_id,
+                    is_index,
+                    is_sync_load_failed: self.context.stats_load_wait_ms() > 0,
+                },
+                true,
+            );
+        }
+    }
+}
+
 impl tidb_planner_core_operator_logicalop::plan_context::UsedStatsRecorder
     for StatementUsedStats<'_>
 {
@@ -1137,6 +1168,7 @@ impl tidb_planner_core_operator_logicalop::plan_context::UsedStatsRecorder
         item_id: i64,
         is_index: bool,
     ) {
+        self.queue_unloaded_item(statistics, item_id, is_index);
         record_used_item_stats_status(
             self.context,
             table_name,

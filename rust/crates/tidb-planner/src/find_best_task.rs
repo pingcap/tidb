@@ -923,17 +923,18 @@ pub(crate) fn project_one_join(
 }
 
 pub mod candidate;
-mod candidate_preparation;
+mod convert_index_merge;
+mod convert_point_get;
+mod convert_scan;
 pub mod coster;
 pub mod dispatch;
 mod exhaust_physical_plans;
 pub mod index_join_path;
-pub mod index_merge_intersection;
-pub mod index_merge_union;
 pub mod match_property;
 mod mpp_join;
 mod scan;
 pub(crate) mod skip_scan;
+mod skyline_pruning;
 #[cfg(test)]
 pub(crate) mod test_fixtures;
 

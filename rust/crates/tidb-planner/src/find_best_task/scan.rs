@@ -28,6 +28,7 @@ use tidb_planner_core_operator_physicalop::pushdown::{
     split_pushable_filters, split_scan_filters, split_virtual_column_filters,
 };
 use tidb_planner_core_operator_physicalop::task::CopTask;
+use tidb_planner_core_operator_physicalop::tiflash_predicate_push_down;
 use tidb_planner_core_operator_physicalop::{
     BasePhysicalPlan, PhysicalIndexScan, PhysicalPlan, PhysicalSelection, PhysicalTableScan, PlanBox,
 };
@@ -35,7 +36,7 @@ use tidb_planner_property::stats_info::StatsInfo;
 use tidb_planner_util::path::AccessPath;
 
 use super::dispatch::{add_selection_condition_for_global_index, data_source_handle_cols, DispatchContext};
-use super::index_merge_union::{data_source_column_infos, index_scan_schema};
+use super::convert_index_merge::{data_source_column_infos, index_scan_schema};
 
 /// The descriptor a TiKV scan of `ds` lowers from.
 pub(super) fn table_descriptor(ds: &DataSource, scan_kind: ResolvedTableScanKind) -> ResolvedTableDescriptor {
@@ -182,7 +183,7 @@ pub(super) fn new_physical_index_scan(
 
 /// `PhysicalSelection{Conditions: conditions}.Init(ctx, stats, offset)` over
 /// `child`.
-fn new_selection(
+pub(super) fn new_selection(
     ds: &DataSource,
     ctx: &DispatchContext<'_>,
     conditions: SharedConditions,
@@ -196,10 +197,41 @@ fn new_selection(
     PhysicalPlan::Selection(PlanBox::new(PhysicalSelection { base, conditions, from_data_source: false }))
 }
 
-/// Go `addPushedDownSelection4PhysicalTableScan` for a TiKV scan: the
-/// filters TiKV cannot evaluate join the task's `RootTaskConds`, the others
-/// stay in `ts.FilterCondition` and in the Selection over the scan. `stats`
-/// is that Selection's, unless some filter stayed at the root.
+/// The conditions of Go `PhysicalTableScan.BuildPushedDownSelection`: of the
+/// filters `ts` was given, a TiFlash scan takes some for late
+/// materialization and leaves the Selection above it the rest.
+pub(super) fn pushed_down_selection_conditions(
+    ts: &mut PhysicalTableScan,
+    ds: &DataSource,
+    ctx: &DispatchContext<'_>,
+) -> SharedConditions {
+    if ts.store_type != StoreType::TiFlash || ts.filter_condition.is_empty() {
+        return ts.filter_condition.clone();
+    }
+    let table_stats = ds.table_stats.as_ref().or_else(|| ds.base.base.stats_info());
+    tiflash_predicate_push_down::handle_tiflash_predicate_push_down(
+        ts,
+        table_stats.and_then(StatsInfo::hist_coll).map_or(0, |hist_coll| hist_coll.realtime_count),
+        &ds.ast_index_hints,
+        ctx.enable_late_materialization,
+        &ds.tiflash_lm_filter_column_ids,
+        &|conditions| {
+            crate::stats::analyzed_filter_selectivity_with_evaluator(
+                table_stats?,
+                conditions,
+                &ctx.estimator_options,
+                ctx.expression_evaluator,
+            )
+        },
+        ctx.skew_ratio,
+    );
+    tiflash_predicate_push_down::conditions_after_late_materialization(ts).into()
+}
+
+/// Go `addPushedDownSelection4PhysicalTableScan`: the filters the storage
+/// cannot evaluate join the task's `RootTaskConds`, the others stay in
+/// `ts.FilterCondition` and in the Selection over the scan. `stats` is that
+/// Selection's, unless some filter stayed at the root.
 pub(super) fn add_pushed_down_selection_4_physical_table_scan(
     mut ts: PhysicalTableScan,
     cop: &mut CopTask,
@@ -215,7 +247,8 @@ pub(super) fn add_pushed_down_selection_4_physical_table_scan(
     );
     // Large IN lists an index join's probe side keeps were collected before.
     cop.root_task_conds.extend(root_task_conds);
-    ts.filter_condition = pushed.clone();
+    ts.filter_condition = pushed;
+    let pushed = pushed_down_selection_conditions(&mut ts, ds, ctx);
     let scan = PhysicalPlan::TableScan(PlanBox::new(ts));
     let plan = if pushed.is_empty() {
         scan

@@ -326,7 +326,8 @@ pub(crate) fn generate_index_merge_path(
                             .partial_alternative_index_paths
                             .iter()
                             .flatten()
-                            .any(|alternative| index_merge::is_mv_alternative(alternative));
+                            .flatten()
+                            .any(|path| index_merge::is_mv_index_path(path));
                         if !contain_mv_path {
                             merges.remove(i);
                         }

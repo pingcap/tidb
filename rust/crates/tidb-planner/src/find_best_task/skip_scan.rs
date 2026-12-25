@@ -112,40 +112,6 @@ pub(super) fn warn_skip_scan_before_path_matching(ds: &DataSource, reason: &str,
     }
 }
 
-/// The skip-scan half of Go `skylinePruning`'s path loop: keeps the paths
-/// that match the request, and only the one a `SKIP_SCAN` hint marked when it
-/// matches, which the answer reports.
-pub(super) fn retain_skip_scan_paths(
-    ds: &DataSource,
-    paths: &mut super::candidate_preparation::CostedPaths<'_>,
-    prop: &PhysicalProperty,
-    sink: Option<&dyn MppWarningSink>,
-) -> bool {
-    let mut kept = super::candidate_preparation::CostedPaths::new();
-    for &path in paths.iter() {
-        let (matched, matches_ignoring_order) = matches_skip_scan(ds, path, prop);
-        if !matched {
-            if path.force_skip_scan && !matches_ignoring_order {
-                if let Some(sink) = sink {
-                    sink.set_hint_warning(
-                        "skip_scan is inapplicable because the index cannot match the skip scan query pattern",
-                    );
-                }
-            }
-            continue;
-        }
-        if path.force_skip_scan {
-            kept.clear();
-            kept.push(path);
-            *paths = kept;
-            return true;
-        }
-        kept.push(path);
-    }
-    *paths = kept;
-    false
-}
-
 /// Go `matchesSkipScan`: whether a path can satisfy a property with
 /// `SkipScanInfo`. A match requires all of the following:
 ///

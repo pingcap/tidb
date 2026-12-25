@@ -11774,6 +11774,7 @@ dependencies = [
  "tidb-sqlescape",
  "tidb-sqlkiller",
  "tidb-stats",
+ "tidb-stats-asyncload",
  "tidb-stats-handle",
  "tidb-stats-handle-util",
  "tidb-stmtctx",

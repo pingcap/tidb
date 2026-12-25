@@ -49,8 +49,6 @@
 //! which owns candidate enumeration for them.
 
 use tidb_planner_property::stats_info::HistCollExt as _;
-use tidb_planner_core_operator_logicalop::data_source::{index_covers_condition, index_path_is_single_scan};
-use super::match_property::{match_property, OrderMatch};
 use hashbrown::{HashMap, HashSet};
 
 use tidb_planner_core_operator_physicalop::enforce::enforce_property_in;
@@ -267,7 +265,7 @@ pub struct DispatchContext<'a> {
     part_infos: Vec<(usize, std::sync::Arc<tidb_planner_core_operator_physicalop::PhysPlanPartInfo>)>,
     /// Go AccessPath.ForcePartialOrder survives the partial candidate search.
     /// DataSource object identity keeps separate table occurrences independent.
-    pub(super) forced_partial_order_paths: HashSet<(usize, i64)>,
+    forced_partial_order_paths: HashSet<(usize, i64)>,
     /// Aggregations and joins whose conflicting hints were already reset: Go
     /// clears `PreferAggType` / `PreferJoinType` on the first exhaust, so it
     /// warns once and nothing reads the hints afterwards.
@@ -293,6 +291,26 @@ impl<'a> DispatchContext<'a> {
         } else {
             join.prefer_join_type
         }
+    }
+
+    /// Marks `path` as one that only serves a partial order (Go
+    /// `path.ForcePartialOrder = true`), for the rest of the search.
+    pub(super) fn force_partial_order(
+        &mut self,
+        ds: &tidb_planner_core_operator_logicalop::DataSource,
+        path: &tidb_planner_util::path::AccessPath,
+    ) {
+        self.forced_partial_order_paths.extend(partial_order_path_key(ds, path));
+    }
+
+    /// Go `path.ForcePartialOrder`.
+    pub(super) fn is_partial_order_forced(
+        &self,
+        ds: &tidb_planner_core_operator_logicalop::DataSource,
+        path: &tidb_planner_util::path::AccessPath,
+    ) -> bool {
+        !self.forced_partial_order_paths.is_empty()
+            && partial_order_path_key(ds, path).is_some_and(|key| self.forced_partial_order_paths.contains(&key))
     }
 
     /// Go `buildPhysPlanPartInfo(ds)`, built once per search.
@@ -459,17 +477,6 @@ impl<'a> DispatchContext<'a> {
     ) -> Self {
         self.correlation_options = options;
         self
-    }
-
-    pub(crate) fn detach_index_range(
-        &self,
-        conditions: &[tidb_expr::expression::Expression],
-        columns: &[tidb_expr::column::Column],
-        lengths: &[i64],
-    ) -> Result<tidb_ranger::detacher::DetachRangeResult, tidb_ranger::points::PointBuilderError>
-    {
-        self.access_path_derivation_context()
-            .detach_index_range(conditions, columns, lengths)
     }
 
     pub(crate) fn access_path_derivation_context(
@@ -2351,7 +2358,7 @@ fn find_best_task_4_logical_mem_table(
 /// predicate — integer zero and NULL — and leaves other constant types
 /// unshort-circuited rather than mis-coercing them (the source still plans,
 /// just without the dual fast path).
-fn try_to_get_dual_task(
+pub(super) fn try_to_get_dual_task(
     ds: &tidb_planner_core_operator_logicalop::DataSource,
     ctx: &DispatchContext<'_>,
 ) -> Option<Task> {
@@ -2375,7 +2382,7 @@ fn try_to_get_dual_task(
 /// Go's empty-range branch returns an uncacheable `PhysicalTableDual` before
 /// converting the selected access path into a scan.  Keep the same shape for
 /// both constant-false predicates and ranger-proven empty ranges.
-fn empty_range_dual_task(ds: &tidb_planner_core_operator_logicalop::DataSource, ctx: &DispatchContext<'_>) -> Task {
+pub(super) fn empty_range_dual_task(ds: &tidb_planner_core_operator_logicalop::DataSource, ctx: &DispatchContext<'_>) -> Task {
     let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
         ctx.allocator,
         tidb_planner_core_operator_logicalop::LogicalTableDual::TYPE,
@@ -2390,7 +2397,7 @@ fn empty_range_dual_task(ds: &tidb_planner_core_operator_logicalop::DataSource, 
 }
 
 /// Go's `[]*util.ByItems` built from a property's sort items.
-fn sort_items_to_by_items(items: &[tidb_planner_property::SortItem]) -> Vec<tidb_expression_aggregation::ByItems> {
+pub(super) fn sort_items_to_by_items(items: &[tidb_planner_property::SortItem]) -> Vec<tidb_expression_aggregation::ByItems> {
     items
         .iter()
         .map(|item| tidb_expression_aggregation::ByItems {
@@ -2405,7 +2412,7 @@ fn sort_items_to_by_items(items: &[tidb_planner_property::SortItem]) -> Vec<tidb
 /// batch over one partition reads only the keys that route to it. The
 /// partition may hold rows of other keys (EXCHANGE PARTITION WITHOUT
 /// VALIDATION), which are not its to return. `offsets` names the key's columns.
-fn ranges_of_single_partition(
+pub(super) fn ranges_of_single_partition(
     ds: &tidb_planner_core_operator_logicalop::DataSource,
     physical_id: i64,
     mut ranges: tidb_ranger::types::Ranges,
@@ -2632,472 +2639,6 @@ pub(super) fn match_partial_order_property(
         prefix_col: Some(prefix_col),
         prefix_len: usize::try_from(prefix_len).ok()?,
     })
-}
-
-/// Go `indexJoinProbeAccessRowsFloor` (19a41f0d4a3): a lower bound on the
-/// rows-after-access of an index join probe-side scan, or 0 when no
-/// adjustment applies. The row count passed to the inner scan tasks is
-/// derived from the join output cardinality, which accounts for ALL
-/// equality join conditions. When the chosen path builds ranges from only a
-/// subset of the join keys, the remaining equality conditions are evaluated
-/// at the join rather than at the scan, so each probe still reads every row
-/// matching the used key prefix: approximately (total row count / NDV of
-/// the used EQ columns).
-fn index_join_probe_access_rows_floor(
-    ds: &tidb_planner_core_operator_logicalop::DataSource,
-    runtime: &tidb_planner_property::IndexJoinRuntimeProp,
-    result: Option<&IndexJoinPathResult>,
-    ctx: &DispatchContext<'_>,
-) -> f64 {
-    let Some(result) = result else {
-        return 0.0;
-    };
-    let Some(table_stats) = ds.table_stats.as_ref() else {
-        return 0.0;
-    };
-    if result.eq_used_cols_ndv <= 0.0 {
-        return 0.0;
-    }
-    // A range on the last used column narrows the scan beyond the EQ prefix,
-    // so the EQ-prefix NDV would overestimate the scanned rows.
-    if result.core.last_col_is_range || result.core.last_col_manager.is_some() {
-        return 0.0;
-    }
-    let mut used_keys = std::collections::BTreeSet::new();
-    for (idx_off, key_off) in result.core.idx_off2_key_off.iter().enumerate() {
-        if idx_off >= result.core.used_cols_len {
-            break;
-        }
-        if *key_off >= 0 {
-            used_keys.insert(*key_off);
-        }
-    }
-    if used_keys.len() >= runtime.inner_join_keys.len() {
-        return 0.0;
-    }
-    // This adjustment shares the Fix44855 switch with the NDV-based upper
-    // bound, but defaults to ON: setting 44855:OFF disables both.
-    tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_44855, "ON");
-    if !ctx.index_join_access_rows_floor {
-        return 0.0;
-    }
-    table_stats.row_count() / result.eq_used_cols_ndv
-}
-
-/// Go `indexJoinPathResult`: one inner path's index-join build together with
-/// what `indexJoinPathCompare` and the inner task read from the DataSource.
-pub(super) struct IndexJoinPathResult {
-    /// Position of the path in the enumerated path list.
-    position: usize,
-    core: super::index_join_path::IndexJoinPathCore,
-    /// Go `candidate`; the common handle path is its own only candidate.
-    candidate: Option<crate::find_best_task::candidate::CandidateMetrics>,
-    /// Go `eqUsedColsNDV`.
-    eq_used_cols_ndv: f64,
-    /// Go `chosenPath.IdxColLens`.
-    idx_col_lens: Vec<i64>,
-    /// Go `chosenPath.FullIdxCols` and `FullIdxColLens`, `None` for a
-    /// pruned column.
-    full_idx_cols: Vec<Option<(tidb_expr::column::Column, i64)>>,
-    /// Go `indexJoinPathGetRangeInfoAndMaxOneRow`'s `rangeInfo` and
-    /// `maxOneRow`.
-    range_info: String,
-    max_one_row: bool,
-    /// Go `mutableIndexJoinRange`, set when the accesses hold parameters.
-    rebuild: Option<tidb_planner_core_operator_physicalop::range_rebuild::IndexJoinPathRebuild>,
-}
-
-/// What building one inner path for an index join answers.
-enum IndexJoinPathAnswer {
-    NotApplicable,
-    EmptyRange,
-    Built(IndexJoinPathResult),
-}
-
-fn index_join_range_env<'a>(
-    ctx: &'a DispatchContext<'_>,
-) -> super::index_join_path::IndexJoinRangeEnv<'a> {
-    super::index_join_path::IndexJoinRangeEnv {
-        range_max_size: ctx.range_max_size,
-        fallback_handler: ctx.range_fallback_handler,
-        mem_tracker: ctx.stmt_mem_tracker.as_ref(),
-        opt_prefix_index_single_scan: ctx.opt_prefix_index_single_scan,
-        evaluate: ctx.expression_evaluator,
-        plan_cache_marker: ctx.plan_cache_marker.filter(|_| ctx.use_plan_cache),
-    }
-}
-
-/// Go `getBestIndexJoinPathResultByProp`'s per-path step: build the path's
-/// index-join probe and, for an index path, its skyline candidate
-/// (`getIndexCandidateForIndexJoin`) and equality-prefix NDV.
-fn build_index_join_path_result(
-    ds: &tidb_planner_core_operator_logicalop::DataSource,
-    path: &tidb_planner_util::path::AccessPath,
-    position: usize,
-    runtime: &tidb_planner_property::IndexJoinRuntimeProp,
-    ctx: &DispatchContext<'_>,
-) -> Result<IndexJoinPathAnswer, PlanError> {
-    let Some(inner_schema) = ds.base.base.schema() else {
-        return Ok(IndexJoinPathAnswer::NotApplicable);
-    };
-    let source_index = match path.index_info() {
-        Some(source_index) => {
-            // Go `IsIndexJoinUnapplicable`: an MV index is reachable only
-            // through IndexMerge. A partial index path that remains here has
-            // already passed its predicate check (b7806e885b0).
-            if source_index.read().mv_index {
-                return Ok(IndexJoinPathAnswer::NotApplicable);
-            }
-            Some(source_index)
-        }
-        None if path.is_tikv_table_path() && !ds.handle_is_int => None,
-        None => return Ok(IndexJoinPathAnswer::NotApplicable),
-    };
-    let (idx_cols, idx_col_lens): (Vec<_>, Vec<_>) = match source_index {
-        Some(index) => ds.index_range_columns(index).into_iter().unzip(),
-        None => (ds.common_handle_cols.clone(), ds.common_handle_lens.clone()),
-    };
-    let info = super::index_join_path::IndexJoinPathInfo {
-        other_conditions: &runtime.other_conditions,
-        outer_join_keys: &runtime.outer_join_keys,
-        inner_join_keys: &runtime.inner_join_keys,
-        inner_pushed_conditions: &ds.pushed_down_conds,
-        inner_schema,
-    };
-    let core = match super::index_join_path::index_join_path_build(
-        info,
-        &idx_cols,
-        &idx_col_lens,
-        index_join_range_env(ctx),
-    )? {
-        super::index_join_path::IndexJoinPathOutcome::NotApplicable => {
-            return Ok(IndexJoinPathAnswer::NotApplicable)
-        }
-        super::index_join_path::IndexJoinPathOutcome::EmptyRange => {
-            return Ok(IndexJoinPathAnswer::EmptyRange)
-        }
-        super::index_join_path::IndexJoinPathOutcome::Built(core) => core,
-    };
-    let full_idx_cols = match source_index {
-        // Go `fillIndexPath` appends the handle to `FullIdxCols` exactly when
-        // it appends it to `IdxCols`.
-        Some(index) => {
-            let mut full = ds.index_info_2_full_cols(index);
-            let suffix = ds.handle_cols_to_append(index, &full);
-            full.extend(suffix.into_iter().map(Some));
-            full
-        }
-        None => idx_cols
-            .iter()
-            .cloned()
-            .zip(idx_col_lens.iter().copied())
-            .map(Some)
-            .collect(),
-    };
-    // A clustered primary key is unique by definition.
-    let unique = source_index.is_none_or(|index| index.read().unique);
-    let range_info = super::index_join_path::index_join_path_range_info(
-        tidb_planner_core_operator_physicalop::enforce::get_expr_ctx(ctx.mpp_warning_sink),
-        &runtime.outer_join_keys,
-        &idx_cols,
-        &core,
-    );
-    let max_one_row =
-        super::index_join_path::index_join_path_max_one_row(&core, unique, full_idx_cols.len());
-    // Go `indexJoinPathConstructResult`: the NDV reads the table's own
-    // statistics, unless they are pseudo.
-    let eq_used_cols_ndv = ds
-        .table_stats
-        .as_ref()
-        .filter(|stats| stats.stats_version() != 0)
-        .map_or(0.0, |stats| {
-            let columns = idx_cols[..core.eq_used_cols_len.min(idx_cols.len())]
-                .iter()
-                .map(|column| column.unique_id)
-                .collect::<Vec<_>>();
-            tidb_planner_cardinality::derive_stats::estimate_cols_ndv_with_matched_len_and_skew_ratio(
-                &columns,
-                stats,
-                ctx.group_ndv_skew_ratio,
-            )
-            .0
-        });
-    let candidate = source_index.map(|source_index| {
-        index_join_candidate(ds, source_index, &idx_cols, &idx_col_lens, &full_idx_cols, &core, ctx)
-    });
-    let rebuild = tidb_expr::expr_util::predicates::maybe_over_optimized_4_plan_cache(
-        true,
-        &core.chosen_access,
-    )
-    .then(|| {
-        super::index_join_path::index_join_path_rebuild(
-            info,
-            &idx_cols,
-            &idx_col_lens,
-            ctx.opt_prefix_index_single_scan,
-        )
-    });
-    Ok(IndexJoinPathAnswer::Built(IndexJoinPathResult {
-        position,
-        core,
-        candidate,
-        eq_used_cols_ndv,
-        idx_col_lens,
-        full_idx_cols,
-        range_info,
-        max_one_row,
-        rebuild,
-    }))
-}
-
-/// Go `getIndexCandidateForIndexJoin` (`find_best_task.go:1712`): the
-/// DataSource cannot see the join keys, so every column the index join uses
-/// joins both coverage maps, and the equality count is that width.
-fn index_join_candidate(
-    ds: &tidb_planner_core_operator_logicalop::DataSource,
-    source_index: &tidb_model::GoShared<tidb_model::IndexInfo>,
-    idx_cols: &[tidb_expr::column::Column],
-    idx_col_lens: &[i64],
-    full_idx_cols: &[Option<(tidb_expr::column::Column, i64)>],
-    core: &super::index_join_path::IndexJoinPathCore,
-    ctx: &DispatchContext<'_>,
-) -> crate::find_best_task::candidate::CandidateMetrics {
-    let state = ds.path_by_index_id(source_index.read().id);
-    let mut candidate = state
-        .and_then(|state| {
-            let single_scan = state.is_single_scan.unwrap_or_else(|| {
-                index_path_is_single_scan(ds, source_index, ctx.opt_prefix_index_single_scan)
-            });
-            crate::find_best_task::candidate::get_index_candidate(
-                ds,
-                source_index,
-                state,
-                single_scan,
-                false,
-            )
-        })
-        .unwrap_or_default();
-    for (column, length) in idx_cols.iter().zip(idx_col_lens).take(core.index_join_cols) {
-        candidate.access_columns.insert(column.unique_id, *length);
-        candidate.index_columns.insert(column.unique_id, *length);
-    }
-    // Go evaluates `hasStatsForEstimation` in `compareCandidates`, over the
-    // widened access map.
-    candidate.pseudo = !crate::find_best_task::candidate::has_stats_for_estimation(
-        ds,
-        source_index.read().id,
-        idx_cols,
-        &candidate.access_columns,
-    );
-    candidate.eq_or_in_count = core.index_join_cols;
-    candidate.index_join_cols = core.index_join_cols;
-    (candidate.count_after_access_4_index_join, candidate.count_after_access_4_index_join_ok) =
-        super::index_join_path::index_join_path_count_after_access_4_compare(
-            candidate.count_after_access,
-            ds.table_stats.as_ref(),
-            full_idx_cols,
-            state.map_or(&[], |path| &path.const_cols),
-            &core.idx_off2_key_off,
-            core.index_join_cols,
-        );
-    candidate.range_count = core.ranges.len();
-    candidate.matches_property = false;
-    // Go `isFullIndexMatch` reads the static EqOrInCondCount with the widened
-    // index-condition map.
-    let static_eq_or_in = state.map_or(0, |state| state.eq_or_in_cond_count);
-    candidate.full_index_match =
-        static_eq_or_in > 0 && candidate.index_columns.len() >= source_index.read().columns.len();
-    candidate
-}
-
-/// Go `getBestIndexJoinPathResultByProp` (`index_join_path.go:795`) for the
-/// index prop: walk the possible index paths in order, build each one's
-/// index-join result and keep the winner of `indexJoinPathCompare`. An empty
-/// range on any path answers no index join at all.
-fn choose_index_join_index_path(
-    ds: &tidb_planner_core_operator_logicalop::DataSource,
-    paths: &[&tidb_planner_util::path::AccessPath],
-    runtime: &tidb_planner_property::IndexJoinRuntimeProp,
-    ctx: &DispatchContext<'_>,
-    table_pseudo: bool,
-) -> Option<IndexJoinPathResult> {
-    let mut best: Option<IndexJoinPathResult> = None;
-    for (position, path) in paths.iter().enumerate() {
-        if !!path.is_table_path() {
-            continue;
-        }
-        // Go logs a failed build and moves to the next path.
-        match build_index_join_path_result(ds, path, position, runtime, ctx) {
-            Ok(IndexJoinPathAnswer::EmptyRange) => return None,
-            Ok(IndexJoinPathAnswer::Built(result)) => {
-                if index_join_path_compare(best.as_ref(), &result, ctx, table_pseudo) {
-                    best = Some(result);
-                }
-            }
-            Ok(IndexJoinPathAnswer::NotApplicable) | Err(_) => {}
-        }
-    }
-    best
-}
-
-/// Go `buildDataSource2TableScanByIndexJoinProp`'s common handle step: the
-/// common handle path is the only candidate (`IsCommonHandlePath`).
-fn choose_index_join_common_handle_path(
-    ds: &tidb_planner_core_operator_logicalop::DataSource,
-    paths: &[&tidb_planner_util::path::AccessPath],
-    runtime: &tidb_planner_property::IndexJoinRuntimeProp,
-    ctx: &DispatchContext<'_>,
-) -> Option<IndexJoinPathResult> {
-    let (position, path) = paths.iter().enumerate().find(|(_, path)| {
-        path.is_tikv_table_path()
-    })?;
-    match build_index_join_path_result(ds, path, position, runtime, ctx) {
-        Ok(IndexJoinPathAnswer::Built(result)) => Some(result),
-        _ => None,
-    }
-}
-
-/// Go `indexJoinPathCompare` (`index_join_path.go:293`): reuse skyline
-/// pruning's `compareCandidates` under an unconstrained property, and fall
-/// back to `indexJoinPathCmp4UnComparableOnes` when it names no winner.
-fn index_join_path_compare(
-    best: Option<&IndexJoinPathResult>,
-    current: &IndexJoinPathResult,
-    ctx: &DispatchContext<'_>,
-    table_pseudo: bool,
-) -> bool {
-    if current.core.ranges.is_empty() {
-        return false;
-    }
-    let Some(best) = best else {
-        return true;
-    };
-    if let (Some(current_candidate), Some(best_candidate)) = (&current.candidate, &best.candidate) {
-        let comparison = crate::find_best_task::candidate::compare_candidates(
-            current_candidate,
-            best_candidate,
-            table_pseudo,
-            f64::MAX,
-            ctx.index_join_skyline_threshold,
-            ctx.range_max_count,
-        );
-        match comparison.ordering {
-            1 => return true,
-            -1 => return false,
-            _ => {}
-        }
-    }
-    // Go `indexJoinPathCmp4UnComparableOnes`.
-    if !is_ndv_close(current.eq_used_cols_ndv, best.eq_used_cols_ndv) {
-        return current.eq_used_cols_ndv > best.eq_used_cols_ndv;
-    }
-    if current.core.used_cols_len != best.core.used_cols_len {
-        return current.core.used_cols_len > best.core.used_cols_len;
-    }
-    let cover = |result: &IndexJoinPathResult| {
-        result.core.idx_off2_key_off.iter().filter(|off| **off != -1).count()
-    };
-    let cover_diff = cover(current) as i64 - cover(best) as i64;
-    if cover_diff != 0 {
-        return cover_diff > 0;
-    }
-    current.eq_used_cols_ndv > best.eq_used_cols_ndv
-}
-
-/// Go `isNDVClose` (`index_join_path.go:379`).
-fn is_ndv_close(lhs: f64, rhs: f64) -> bool {
-    if lhs == 0.0 || rhs == 0.0 {
-        return lhs == rhs;
-    }
-    const NDV_FLOOR: f64 = 20.0;
-    const NDV_DIFF_THRESHOLD: f64 = 200.0;
-    let min = lhs.min(rhs);
-    let max = lhs.max(rhs);
-    let diff = (lhs - rhs).abs();
-    if max <= NDV_FLOOR {
-        return true;
-    }
-    if diff < NDV_DIFF_THRESHOLD && min >= NDV_FLOOR {
-        return true;
-    }
-    diff / max < 0.2
-}
-
-/// Go `completeIndexJoinFeedBackInfo` for a path built by
-/// `indexJoinPathBuild`: the template ranges, the reversed key mapping and
-/// the comparison-range manager travel up to the index join.
-fn index_join_info_from_result(
-    ds: &tidb_planner_core_operator_logicalop::DataSource,
-    result: &IndexJoinPathResult,
-    runtime: &tidb_planner_property::IndexJoinRuntimeProp,
-    index_id: Option<i64>,
-) -> tidb_planner_core_operator_physicalop::task::IndexJoinInfo {
-    // "reverse idxOff2KeyOff as keyOff2IdxOff"
-    let mut key_off2_idx_off = vec![-1; runtime.inner_join_keys.len()];
-    for (idx_off, key_off) in result.core.idx_off2_key_off.iter().enumerate() {
-        if let Some(slot) = usize::try_from(*key_off).ok().and_then(|key| key_off2_idx_off.get_mut(key)) {
-            *slot = idx_off as i64;
-        }
-    }
-    tidb_planner_core_operator_physicalop::task::IndexJoinInfo {
-        range_info: result.range_info.clone(),
-        table_id: ds.physical_table_id,
-        index_id,
-        ranges: result.core.ranges.clone(),
-        idx_col_lens: result.idx_col_lens.clone(),
-        key_off2_idx_off,
-        range_rebuild: result
-            .rebuild
-            .clone()
-            .map(|rebuild| tidb_planner_core_operator_physicalop::range_rebuild::PointRangeRebuild::IndexJoin(Box::new(rebuild))),
-        compare_filters: result.core.last_col_manager.clone(),
-    }
-}
-
-/// Go `getIndexJoinIntPKPathInfo` (`index_join_path.go:743`): an integer
-/// handle probes by the inner key that IS the handle. Its ranges are the
-/// "global var(ranges) which will be handled as empty range".
-fn index_join_int_pk_info(
-    ds: &tidb_planner_core_operator_logicalop::DataSource,
-    runtime: &tidb_planner_property::IndexJoinRuntimeProp,
-    ectx: &dyn tidb_exprctx::Columns,
-) -> Option<tidb_planner_core_operator_physicalop::task::IndexJoinInfo> {
-    let pk_col = ds.handle_cols.first()?;
-    let key_off2_idx_off = runtime
-        .inner_join_keys
-        .iter()
-        .map(|key| if key.unique_id == pk_col.unique_id { 0 } else { -1 })
-        .collect::<Vec<i64>>();
-    // Go `getIndexJoinIntPKPathInfo`'s `newOuterJoinKeys`: the outer keys
-    // joined to the handle.
-    let new_outer_join_keys = key_off2_idx_off
-        .iter()
-        .zip(&runtime.outer_join_keys)
-        .filter(|(off, _)| **off == 0)
-        .map(|(_, key)| key.clone())
-        .collect::<Vec<_>>();
-    key_off2_idx_off.contains(&0).then(|| tidb_planner_core_operator_physicalop::task::IndexJoinInfo {
-        range_info: super::index_join_path::index_join_int_pk_range_info(ectx, &new_outer_join_keys),
-        table_id: ds.physical_table_id,
-        index_id: None,
-        ranges: Vec::new(),
-        idx_col_lens: Vec::new(),
-        key_off2_idx_off,
-        range_rebuild: None,
-        compare_filters: None,
-    })
-}
-
-/// Go `splitLargeInListFiltersForIndexJoinProbe` as the index join's probe
-/// scans call it: the filters the scan may push down, then those TiDB keeps.
-fn keep_large_in_lists(
-    prop: &PhysicalProperty,
-    filters: tidb_expr::expression::SharedConditions,
-) -> (tidb_expr::expression::SharedConditions, Vec<tidb_expr::expression::Expression>) {
-    if prop.index_join_prop.is_none() {
-        return (filters, Vec::new());
-    }
-    tidb_planner_core_operator_physicalop::pushdown::split_large_in_list_filters_for_index_join_probe(filters)
 }
 
 /// Go `isPointGetPath`.
@@ -3520,42 +3061,149 @@ mod cross_estimate_dispatch_tests {
     }
 }
 
+/// The key of `path` in `DispatchContext::forced_partial_order_paths`.
+fn partial_order_path_key(
+    ds: &tidb_planner_core_operator_logicalop::DataSource,
+    path: &tidb_planner_util::path::AccessPath,
+) -> Option<(usize, i64)> {
+    path.index.as_ref().map(|index| (std::ptr::from_ref(ds).addr(), index.read().id))
+}
+
+/// The access paths `ds` may read through. An explicit transaction's
+/// `FOR UPDATE` read takes them from the isolation-read engines again, and
+/// no TiFlash one when the row can be a point get (#39543).
+fn candidate_access_paths<'a>(
+    ds: &'a tidb_planner_core_operator_logicalop::DataSource,
+    prop: &PhysicalProperty,
+    ctx: &DispatchContext<'_>,
+) -> Result<Vec<&'a tidb_planner_util::path::AccessPath>, PlanError> {
+    let mut paths: Vec<_> = ds
+        .possible_paths()
+        .ok_or_else(|| PlanError::internal("find_best_task: DataSource.possible_access_paths is not derived"))?
+        .collect();
+    if prop.skip_scan_info.is_none() && ds.is_for_update_read && ctx.txn_is_explicit && ctx.isolation_read.tikv {
+        let has_point_get_path = paths.iter().any(|path| is_point_get_path(path));
+        crate::access_path::filter_path_by_isolation_read(
+            &mut paths,
+            &ds.table_name(),
+            &ds.db_name,
+            &ctx.isolation_read,
+            ctx.mpp_warning_sink,
+        )?;
+        if has_point_get_path {
+            paths.retain(|path| path.store_type != tidb_kv::store_type::StoreType::TiFlash);
+        }
+    }
+    Ok(paths)
+}
+
+/// Go `findBestTask4LogicalDataSource` below the enforcer: the cheapest task
+/// among the candidates of `ds` for `prop`.
 fn find_best_task_4_logical_data_source_without_enforcer(
     ds: &tidb_planner_core_operator_logicalop::DataSource,
     prop: &PhysicalProperty,
     ctx: &mut DispatchContext<'_>,
 ) -> Result<Task, PlanError> {
-    let mut pruning_info = None;
-    let task = find_best_task_4_logical_data_source_paths(ds, prop, ctx, &mut pruning_info)?;
-    // Go's deferred `getPruningInfo` note, raised only for a valid task.
-    if let (Some(info), false, Some(sink)) = (pruning_info, task.invalid(), ctx.mpp_warning_sink) {
-        sink.append_planner_note(info);
+    let paths = candidate_access_paths(ds, prop, ctx)?;
+    if let Some(dual) = try_to_get_dual_task(ds, ctx) {
+        return Ok(dual);
     }
-    Ok(task)
-}
-
-/// Go `adjustCountAfterAccess`: a path count after access below the data
-/// source's rows (by more than the tolerance) is raised to the rows over the
-/// selection factor, at most the table's.
-fn adjust_count_after_access(
-    ds: &tidb_planner_core_operator_logicalop::DataSource,
-    table_stats: Option<&tidb_planner_property::stats_info::StatsInfo>,
-    count_after_access: Option<&mut f64>,
-) {
-    if let (Some(count), Some(ds_stats), Some(base_stats)) =
-        (count_after_access, ds.base.base.stats_info(), table_stats)
-    {
-        if *count + tidb_planner_core_cost::TOLERANCE_FACTOR < ds_stats.row_count() {
-            *count = (ds_stats.row_count() / tidb_planner_core_cost::SELECTION_FACTOR)
-                .min(base_stats.row_count());
+    let mut candidates = super::skyline_pruning::skyline_pruning(ds, &paths, prop, ctx);
+    // Only a statement that collects notes reads it.
+    let pruning_info = ctx
+        .mpp_warning_sink
+        .and_then(|_| super::skyline_pruning::get_pruning_info(ds, paths.len(), &candidates, prop));
+    super::skyline_pruning::append_pruned_range_candidates(ds, prop, &mut candidates, ctx);
+    let mut best = Task::invalid_task();
+    for candidate in &candidates {
+        // If we already know the range of the scan is empty, just return a
+        // TableDual.
+        let path = &*candidate.path;
+        if path.partial_index_paths.is_empty() && path.ranges.is_empty() {
+            if tidb_expr::expr_util::maybe_over_optimized_4_plan_cache(ctx.use_plan_cache, &path.access_conds) {
+                if let Some(marker) = ctx.plan_cache_marker {
+                    marker.set_skip_plan_cache("get a TableDual plan");
+                }
+            }
+            best = empty_range_dual_task(ds, ctx);
+            break;
+        }
+        if super::convert_point_get::can_convert_point_get(ds, prop, path, ctx) {
+            let task = if path.ranges.len() == 1 {
+                super::convert_point_get::convert_to_point_get(ds, prop, candidate, ctx)
+            } else {
+                super::convert_point_get::convert_to_batch_point_get(ds, prop, candidate, ctx)
+            };
+            if !task.invalid() {
+                ctx.skip_over_optimized_point_get(&path.access_conds, path.ranges[0].low_val.len(), path.ranges.len());
+            }
+            if compare_task_cost(ctx.coster, &task, &best)? {
+                best = task;
+                continue;
+            }
+        }
+        let task = convert_to_scan(ds, prop, candidate, ctx)?;
+        if compare_task_cost(ctx.coster, &task, &best)? {
+            best = task;
         }
     }
+    if let (Some(info), Some(sink)) = (pruning_info.filter(|_| !best.invalid()), ctx.mpp_warning_sink) {
+        sink.append_planner_note(info);
+    }
+    Ok(best)
+}
+
+/// The scan task of one candidate, invalid when a storage hint or the
+/// kind of read rules the candidate out.
+fn convert_to_scan(
+    ds: &tidb_planner_core_operator_logicalop::DataSource,
+    prop: &PhysicalProperty,
+    candidate: &super::skyline_pruning::CandidatePath<'_>,
+    ctx: &mut DispatchContext<'_>,
+) -> Result<Task, PlanError> {
+    use tidb_kv::store_type::StoreType;
+    use tidb_planner_core_operator_logicalop::data_source::{PREFER_TIFLASH, PREFER_TIKV};
+    let path = &*candidate.path;
+    let prefers_tiflash = ds.prefer_store_type & PREFER_TIFLASH != 0;
+    let is_tiflash = path.store_type == StoreType::TiFlash;
+    let refused_by_hint = ds.prefer_store_type & PREFER_TIKV != 0 && is_tiflash;
+    if !path.partial_index_paths.is_empty() {
+        if refused_by_hint || (prefers_tiflash && (path.store_type == StoreType::TiKv || ctx.mpp_allowed)) {
+            return Ok(Task::invalid_task());
+        }
+        return super::convert_index_merge::convert_to_index_merge_scan(
+            ds,
+            prop,
+            candidate,
+            accesses_extra_commit_ts_column(ds),
+            ctx,
+        );
+    }
+    if path.is_table_path() {
+        if refused_by_hint
+            || (prefers_tiflash && path.store_type == StoreType::TiKv)
+            || (is_tiflash && !ds.has_tiflash())
+        {
+            return Ok(Task::invalid_task());
+        }
+        return match &ds.sample_info {
+            Some(sample_info) => {
+                Ok(super::convert_scan::convert_to_sample_table(ds, sample_info, prop, candidate, ctx))
+            }
+            None => super::convert_scan::convert_to_table_scan(ds, prop, candidate, ctx),
+        };
+    }
+    // Neither TiFlash nor TABLESAMPLE supports an index scan.
+    if prefers_tiflash || ds.sample_info.is_some() {
+        return Ok(Task::invalid_task());
+    }
+    super::convert_scan::convert_to_index_scan(ds, prop, candidate, accesses_extra_commit_ts_column(ds), ctx)
 }
 
 /// Go `PhysicalTableScan.AccessCondition`, which a cached plan rebuilds the
 /// scan's ranges from: an integer handle's, or a common handle's over the
 /// path's index columns.
-fn table_range_rebuild(
+pub(super) fn table_range_rebuild(
     ds: &tidb_planner_core_operator_logicalop::DataSource,
     path: &tidb_planner_util::path::AccessPath,
     access_conds: &[tidb_expr::expression::Expression],
@@ -3573,2371 +3221,84 @@ fn table_range_rebuild(
     Some(TableRangeRebuild::int_handle(access_conds.to_vec(), handle_type, unsigned))
 }
 
-/// Go `getOriginalPhysicalTableScan`'s stats (`find_best_task.go`): the
-/// table stats scaled to the path's `CountAfterAccess`, or, under an
-/// expected count below the data source's rows,
-/// `AdjustRowCountForTableScanByLimit`'s estimate. Go builds every table
-/// scan through it, the TiFlash one included.
-#[allow(clippy::too_many_arguments)]
-fn original_table_scan_stats(
+/// Go `AdjustRowCountForTableScanByLimit`: the rows the scan of `path`,
+/// `count_after_access` at most, reads until it has found `expected_cnt`.
+pub(super) fn adjust_row_count_for_table_scan_by_limit(
     ds: &tidb_planner_core_operator_logicalop::DataSource,
-    prop: &PhysicalProperty,
-    ctx: &DispatchContext<'_>,
-    table_stats: Option<&tidb_planner_property::stats_info::StatsInfo>,
-    count_after_access: Option<f64>,
-    keep_order: bool,
+    path: &tidb_planner_util::path::AccessPath,
+    count_after_access: f64,
+    expected_cnt: f64,
+    is_match_prop: bool,
     desc: bool,
-    table_filters: &[tidb_expr::expression::Expression],
-    table_access_conds: &[tidb_expr::expression::Expression],
-) -> Option<tidb_planner_property::stats_info::StatsInfo> {
-    let mut stats = table_stats.map(|stats| {
-        stats.scale_by_expect_cnt(
-            count_after_access.unwrap_or_else(|| stats.row_count()),
-            ctx.skew_ratio,
-        )
-    });
-    if prop.index_join_prop.is_none() {
-        if let (Some(path_stats), Some(ds_stats), Some(table_stats)) = (
-            stats.as_ref(),
-            ds.base.base.stats_info(),
-            ds.table_stats.as_ref(),
-        ) {
-            let count_after_access = path_stats.row_count();
-            let original_row_count = ds_stats.row_count();
-            if prop.expected_cnt + tidb_planner_core_cost::TOLERANCE_FACTOR
-                < original_row_count
-                || (keep_order
-                    && original_row_count.min(prop.expected_cnt) < count_after_access
-                    && !table_access_conds.is_empty())
-            {
-                let mut row_count = count_after_access;
-                if prop.expected_cnt < original_row_count {
-                    let selectivity = original_row_count / count_after_access;
-                    let uniform_est =
-                        count_after_access.min(prop.expected_cnt / selectivity);
-                    let correlation_options = ctx.correlation_options;
-                    let (column_count, correlation_column, correlation) =
-                        if correlation_options.enabled
-                            && !table_filters.is_empty()
-                            && !table_stats
-                                .hist_coll()
-                                .is_some_and(|hist| hist.pseudo)
-                        {
-                            filter_column_correlation(
-                                table_stats,
-                                table_filters,
-                                correlation_options.threshold,
-                            )
-                        } else {
-                            (0, None, 0.0)
-                        };
-                    let abs_correlation = correlation.abs();
-                    let cross_estimate = if column_count == 1
-                        && correlation_column.is_some()
-                        && table_access_conds.is_empty()
-                    {
-                        let source_hist_coll = ds
-                            .base
-                            .base
-                            .stats_info()
-                            .and_then(|stats| stats.hist_coll());
-                        let table_hist_coll = table_stats.hist_coll();
-                        match (source_hist_coll, table_hist_coll, correlation_column) {
-                            (Some(source), Some(table), Some(column)) => Some(
-                                tidb_planner_cardinality::cross_estimation::cross_estimate_row_count(
-                                    source,
-                                    table,
-                                    table_filters,
-                                    &column,
-                                    correlation,
-                                    prop.expected_cnt,
-                                    count_after_access,
-                                    desc,
-                                    ctx.range_max_size,
-                                    ctx.expression_evaluator,
-                                    ctx.estimator_options.clone(),
-                                ),
-                            ),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
-                    let (cross_count, cross_ok, fallback_correlation) =
-                        cross_estimate.unwrap_or((0.0, false, correlation));
-                    if cross_ok {
-                        row_count = uniform_est.max(cross_count);
-                    } else if fallback_correlation.abs() < 1.0 {
-                        let correlation_factor = (1.0 - abs_correlation)
-                            .powf(correlation_options.exponent as f64);
-                        row_count =
-                            count_after_access.min(uniform_est / correlation_factor);
-                    }
-                }
-                if keep_order && count_after_access > row_count {
-                    crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ORDERING_IDX_SEL_RATIO);
-                    let ratio = ctx.ordering_index_selectivity_ratio;
-                    if ratio > 0.0 {
-                        row_count += (count_after_access - row_count).max(0.0) * ratio;
-                    }
-                }
-                stats =
-                    Some(table_stats.scale_by_expect_cnt(row_count, ctx.skew_ratio));
-            }
+    ctx: &DispatchContext<'_>,
+) -> f64 {
+    let mut row_count = count_after_access;
+    let ds_rows = ds.base.base.stats_info().map_or(0.0, |stats| stats.row_count());
+    if expected_cnt < ds_rows {
+        let selectivity = ds_rows / count_after_access;
+        let uniform_est = count_after_access.min(expected_cnt / selectivity);
+        let (corr_est, ok, correlation) =
+            cross_estimate_table_row_count(ds, path, count_after_access, expected_cnt, desc, ctx);
+        if ok {
+            // To reduce the risk of the correlation adjustment, the larger
+            // estimate counts.
+            row_count = uniform_est.max(corr_est);
+        } else if correlation.abs() < 1.0 {
+            let correlation_factor = (1.0 - correlation.abs()).powf(ctx.correlation_options.exponent as f64);
+            row_count = count_after_access.min(uniform_est / correlation_factor);
         }
-    }    stats
+    }
+    if is_match_prop && count_after_access > row_count {
+        // The first row may only be found after scanning more of the range.
+        crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ORDERING_IDX_SEL_RATIO);
+        if ctx.ordering_index_selectivity_ratio > 0.0 {
+            row_count += (count_after_access - row_count) * ctx.ordering_index_selectivity_ratio;
+        }
+    }
+    row_count
 }
 
-fn find_best_task_4_logical_data_source_paths(
+/// Go `crossEstimateTableRowCount`: the rows read until `expected_cnt` rows
+/// are found, by the histogram of a filter column whose order correlates
+/// with the handle's; whether there is such an estimate; and the
+/// correlation.
+fn cross_estimate_table_row_count(
     ds: &tidb_planner_core_operator_logicalop::DataSource,
-    prop: &PhysicalProperty,
-    ctx: &mut DispatchContext<'_>,
-    pruning_info: &mut Option<String>,
-) -> Result<Task, PlanError> {
-    // Go's DataSource findBestTask serves both COP property kinds. The
-    // single-read property admits table and covering-index scans; the
-    // multi-read property admits only a non-covering index path whose COP
-    // task still owns both the index and table halves. Aggregation needs the
-    // latter so `attach2Task4PhysicalHashAgg` can put its partial stage on
-    // the lookup's table half before converting the task to root.
-    // An MPP property is answered by the TiFlash path's MPP task as built.
-    let cop_answer = match prop.task_tp {
-        TaskType::Root => false,
-        TaskType::CopSingleRead | TaskType::CopMultiRead | TaskType::Mpp => true,
-        _ => return Ok(Task::invalid_task()),
+    path: &tidb_planner_util::path::AccessPath,
+    count_after_access: f64,
+    expected_cnt: f64,
+    desc: bool,
+    ctx: &DispatchContext<'_>,
+) -> (f64, bool, f64) {
+    let options = ctx.correlation_options;
+    let Some(table_stats) = ds.table_stats.as_ref().filter(|stats| {
+        options.enabled && !path.table_filters.is_empty() && !stats.hist_coll().is_some_and(|hist| hist.pseudo)
+    }) else {
+        return (0.0, false, 0.0);
     };
-    let cop_multi_read = prop.task_tp == TaskType::CopMultiRead;
-    // Go `ds.PossibleAccessPaths`, which `DeriveStats` fills before any
-    // physical search.
-    if ds.possible_access_paths.is_none() {
-        return Err(PlanError::internal("find_best_task: DataSource.possible_access_paths is not derived"));
-    }
-    let table_pseudo = ds
-        .table_stats
-        .as_ref()
-        .or_else(|| ds.base.base.stats_info())
-        .and_then(tidb_planner_property::stats_info::StatsInfo::hist_coll)
-        .is_none_or(|hist| hist.pseudo);
-    if let Some(dual) = try_to_get_dual_task(ds, ctx) {
-        return Ok(dual);
-    }
-    if let Some(sample_info) = &ds.sample_info {
-        if prop.task_tp != TaskType::Root || !prop.is_sort_item_empty() {
-            return Ok(Task::invalid_task());
-        }
-        if !ds
-            .all_possible_access_paths
-            .iter()
-            .any(|path| path.is_tikv_table_path())
-        {
-            return Ok(Task::invalid_task());
-        }
-        let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
-            ctx.allocator,
-            "TableSample",
-            ds.base.base.query_block_offset(),
-        );
-        base.base.set_schema_shared(ds.base.base.schema_shared().cloned());
-        base.base
-            .set_stats(Some(tidb_planner_property::stats_info::StatsInfo::new(1.0, [])));
-        let mut root = tidb_planner_core_operator_physicalop::task::RootTask::default();
-        root.set_plan(PhysicalPlan::TableSample(
-            tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableSample {
-                base,
-                table_sample_info: sample_info.clone(),
-                table_info: ds.table_info.clone(),
-                physical_table_id: ds.physical_table_id,
-                desc: false,
-            }),
-        ));
-        return Ok(Task::Root(root));
-    }
-    // Go `skylinePruning` (5d9691285f3): a skip-scan request needs a plain
-    // TiKV read of an analyzed table, priced at the grouping prefix's NDV.
-    let skip_scan_ndv = if prop.skip_scan_info.is_some() {
-        if !super::skip_scan::skip_scan_skyline_checking(ds, prop, ctx.isolation_read.tikv) {
-            super::skip_scan::warn_skip_scan_before_path_matching(
-                ds,
-                "the query does not meet the Skip Scan requirements",
-                ctx.mpp_warning_sink,
-            );
-            return Ok(Task::invalid_task());
-        }
-        let ndv = super::skip_scan::estimate_skip_scan_ndv(ds, &prop.sort_items, ctx.group_ndv_skew_ratio);
-        if !(ndv > 0.0) {
-            super::skip_scan::warn_skip_scan_before_path_matching(
-                ds,
-                "statistics for the grouping columns are unavailable",
-                ctx.mpp_warning_sink,
-            );
-            return Ok(Task::invalid_task());
-        }
-        Some(ndv)
-    } else {
-        None
+    let (column_count, column, correlation) =
+        filter_column_correlation(table_stats, &path.table_filters, options.threshold);
+    // The histogram reflects the value distribution of the whole table.
+    let (Some(column), Some(source), Some(table)) = (
+        column.filter(|_| column_count == 1 && path.access_conds.is_empty()),
+        ds.base.base.stats_info().and_then(|stats| stats.hist_coll()),
+        table_stats.hist_coll(),
+    ) else {
+        return (0.0, false, correlation);
     };
-    // Per-path admission, the shape of Go's candidate loop: an empty
-    // property admits every path unordered; a required order admits the
-    // paths that MATCH it — the int-handle arm for the table path
-    // (`matchProperty:1082`), the basic prefix arm for an index
-    // (`matchProperty:1095`) — and the admitted scan carries
-    // `KeepOrder`/`Desc` (`convertToTableScan:2834`).
-    let for_update_filter = ds.is_for_update_read && ctx.txn_is_explicit && ctx.isolation_read.tikv;
-    let mut possible_paths = if for_update_filter { ds.possible_paths_or_all() } else { Vec::new() };
-    if for_update_filter {
-        let has_point_get_path = possible_paths.iter().any(|path| is_point_get_path(path));
-        crate::access_path::filter_path_by_isolation_read(
-            &mut possible_paths,
-            &ds.table_name(),
-            &ds.db_name,
-            &ctx.isolation_read,
-            ctx.mpp_warning_sink,
-        )?;
-        if has_point_get_path {
-            // "if the path is the point get range path with for update
-            // lock, we should forbid tiflash as it's store path (#39543)"
-            possible_paths.retain(|path| !path.is_tiflash_path());
-        }
-    }
-    let ordinary = |path: &&tidb_planner_util::path::AccessPath| {
-        path.partial_index_paths.is_empty() && path.partial_alternative_index_paths.is_empty()
-    };
-    // Declared first: `ordinary_paths` borrows from it.
-    let pruned_paths;
-    let mut ordinary_paths: super::candidate_preparation::CostedPaths<'_> = if for_update_filter {
-        possible_paths.into_iter().filter(ordinary).collect()
-    } else {
-        ds.possible_paths_or_all_iter().filter(ordinary).collect()
-    };
-    // Go `skylinePruning`: a skip-scan request keeps the matching paths.
-    let skip_scan_hinted = skip_scan_ndv.is_some()
-        && super::skip_scan::retain_skip_scan_paths(ds, &mut ordinary_paths, prop, ctx.mpp_warning_sink);
-    let preparation = super::candidate_preparation::prepare_access_paths(
-        ds, &ordinary_paths, prop, ctx, table_pseudo,
-    );
-    let merge_candidates = preparation.merges;
-    let merge_positions = preparation.merge_positions;
-    let preparation = preparation.ordinary;
-    if let Some(prepared_paths) = &preparation {
-        // Go `getPruningInfo` says nothing for a TableDual's empty range.
-        // Only a statement with a note sink reads it (Go appends it to the
-        // statement's notes).
-        if let Some(derived) = ds
-            .possible_paths()
-            .filter(|_| !prepared_paths.empty_range && ctx.mpp_warning_sink.is_some())
-        {
-            *pruning_info = pruning_info_message(
-                ds,
-                derived,
-                &prepared_paths.paths,
-                &merge_candidates,
-                &merge_positions,
-                prop,
-            );
-        }
-    }
-    let mut empty_range = false;
-    // Go `appendPrunedRangeCandidates` (1c0793ea576): the skyline survivors'
-    // shorter-prefix alternatives follow them.
-    if let Some(preparation) = preparation {
-        ordinary_paths = preparation.paths;
-        empty_range = preparation.empty_range;
-        // Range pruning applies to ordinary index scans.
-        if !empty_range && skip_scan_ndv.is_none() {
-            pruned_paths = super::candidate::append_pruned_range_candidates(ds, &ordinary_paths, ctx);
-            ordinary_paths.extend(pruned_paths.iter().map(|path| &**path));
-        }
-    }
-    let access_path_min_selectivity = ds.access_path_min_selectivity;
-    let ordered = !prop.is_sort_item_empty();
-    let partial_order = prop.partial_order_info.as_ref();
-    let desc = if ordered {
-        prop.sort_items[0].desc
-    } else {
-        partial_order.map_or(false, |info| info.all_same_order().1)
-    };
-    let mut best = Task::invalid_task();
-    let mut ordinary_candidates = smallvec::SmallVec::<[Task; 4]>::new();
-    // Go `getBestIndexJoinInnerTaskByProp`: an index-join probe prices only
-    // the path its rules choose -- the common handle path or the integer
-    // handle for a table-range probe, the `indexJoinPathCompare` winner of
-    // the index paths otherwise.
-    let index_join_result = prop.index_join_prop.as_ref().and_then(|runtime| {
-        if !runtime.table_range_scan {
-            choose_index_join_index_path(ds, &ordinary_paths, runtime, ctx, table_pseudo)
-        } else if ds.handle_is_int {
-            None
-        } else {
-            choose_index_join_common_handle_path(ds, &ordinary_paths, runtime, ctx)
-        }
-    });
-    // Go `buildPhysPlanPartInfo(ds)`: one value shared by the cop task, its
-    // table scan and the reader above (Go shares the pointer).
-    let phys_plan_part_info = ctx.phys_plan_part_info(ds);
-    'paths: for (path_position, path) in ordinary_paths.iter().enumerate() {
-        // Go `skylinePruning`: an MPP (flash) property takes TiFlash paths only.
-        if prop.is_flash_prop() && !path.is_tiflash_path() {
-            continue;
-        }
-        // Go skips a path the storage hint excludes only after the point
-        // conversion ("prefer tiflash, while current table path is tikv,
-        // skip it"): a hinted-away TiKV path still becomes a PointGet.
-        let skipped_by_store_hint = (ds.prefer_store_type
-            & tidb_planner_core_operator_logicalop::data_source::PREFER_TIFLASH
-            != 0
-            && !path.is_tiflash_path())
-            || (ds.prefer_store_type & tidb_planner_core_operator_logicalop::data_source::PREFER_TIKV != 0
-                && path.is_tiflash_path());
-        if let Some(runtime) = &prop.index_join_prop {
-            let admitted = if path.is_tikv_table_path() && runtime.table_range_scan && ds.handle_is_int {
-                index_join_int_pk_info(ds, runtime, tidb_planner_core_operator_physicalop::enforce::get_expr_ctx(ctx.mpp_warning_sink)).is_some()
-            } else {
-                index_join_result
-                    .as_ref()
-                    .is_some_and(|result| result.position == path_position)
-            };
-            if !admitted {
-                continue;
-            }
-        }
-        let cop = match path.index_info() {
-            None if !path.is_tiflash_path() => 'table_path: {
-                let primary_index = &path.index;
-                if partial_order.is_some() {
-                    // Go's skyline pruning deliberately omits table paths for
-                    // partial-order TopN; a full table scan cannot provide the
-                    // prefix order required by the executor.
-                    continue 'paths;
-                }
-                // Go `convertToTableScan` refuses a scan against an order
-                // hint; `convertToPointGet`, tried first, does not look at it.
-                // Nor does an index join's probe (`getBestIndexJoinInnerTaskByProp`).
-                let order_refused = prop.index_join_prop.is_none()
-                    && ((!ordered && path.force_keep_order) || (ordered && path.force_no_keep_order));
-                // Go `getBestIndexJoinInnerTaskByProp` builds the inner cop task
-                // whatever single/multi-read kind the parent asked for; only a
-                // root request converts it afterwards.
-                // Go `convertToTableScan` / `convertToIndexScan` refuse a path
-                // whose single or double read does not fit a COP property only
-                // after `skylinePruning` compared it: the refused path still
-                // takes part in the pruning and the preferRange filter.
-                let read_type_refused = cop_multi_read && prop.index_join_prop.is_none();
-                let keep_order = ordered;
-                let order_match = if keep_order {
-                    let order_match = match_property(ds, path, prop);
-                    // Go `buildDataSource2TableScanByIndexJoinProp` keeps the
-                    // probe's order only under `PropMatched`.
-                    if !order_match.matched() || (prop.index_join_prop.is_some() && !order_match.allows_point_get(0)) {
-                        continue 'paths;
-                    }
-                    order_match
-                } else {
-                    OrderMatch::NOT_MATCHED
-                };
-                // Go `constructDS2TableScanTask`: "If the inner task need to
-                // keep order, the partition table reader can't satisfy it."
-                if keep_order
-                    && prop.index_join_prop.is_some()
-                    && !ds.partition_definition_ids().is_empty()
-                {
-                    continue 'paths;
-                }
-                let fallback_table_path;
-                let table_path = if let Some(path) = ds
-                    .possible_access_paths
-                    .as_ref()
-                    .and_then(|_| ds.tikv_table_path())
-                    .filter(|_| prop.index_join_prop.is_none())
-                {
-                    path
-                } else {
-                    let mut filled = tidb_planner_util::path::AccessPath::clone(path);
-                    crate::access_path::ordinary::fill_table_path(
-                        ds,
-                        &mut filled,
-                        &ctx.access_path_derivation_context(),
-                    )?;
-                    fallback_table_path = filled;
-                    &fallback_table_path
-                };
-                let (handle_column, handle_type) = crate::access_path::ordinary::table_path_handle(ds);
-                let handle_type = &handle_type;
-                let common_handle = primary_index.as_ref();
-                // Go `buildDataSource2TableScanByIndexJoinProp`: a common
-                // handle probes through its `indexJoinPathBuild` result, an
-                // integer handle through the full integer range with every
-                // pushed condition as a filter (`getIndexJoinIntPKPathInfo`).
-                let (ranges, table_access_conds, mut table_filters) = match &prop.index_join_prop {
-                    None => {
-                        let ranges = table_path.ranges.clone();
-                        if ranges.is_empty() {
-                            return Ok(empty_range_dual_task(ds, ctx));
-                        }
-                        (
-                            ranges,
-                            table_path.access_conds.clone(),
-                            table_path.table_filters.clone(),
-                        )
-                    }
-                    Some(_) => match &index_join_result {
-                        Some(result) => (
-                            result.core.ranges.clone().into(),
-                            result.core.chosen_access.clone().into(),
-                            result.core.chosen_remained.clone().into(),
-                        ),
-                        None => (
-                            tidb_ranger::points::full_int_range(handle_type.is_unsigned()).into(),
-                            Default::default(),
-                            ds.pushed_down_conds.clone(),
-                        ),
-                    },
-                };
-                // Go `constructDS2TableScanTask` computes the residual
-                // selectivity from `chosenRemained` BEFORE the inner-only
-                // access conditions are re-attached to the Selection.
-                let residual_table_filters = table_filters.clone();
-                if prop.index_join_prop.is_some() {
-                    // "Keep explicit probe-side selections for access
-                    // predicates to preserve the previous plan shape", only
-                    // the ones fully evaluable on the inner schema.
-                    if let Some(schema) = ds.base.base.schema() {
-                        let inner_only = table_access_conds
-                            .iter()
-                            .filter(|condition| {
-                                tidb_expr::expr_util::normal_form::expr_from_schema(condition, schema)
-                            })
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        table_filters = tidb_ranger::detacher::append_conditions_if_not_exist(
-                            table_filters.into(),
-                            &inner_only,
-                        ).into();
-                    }
-                }
-                let table_stats = ds
-                    .table_stats
-                    .clone()
-                    .or_else(|| ds.base.base.stats_info().cloned());
-                let mut count_after_access = table_path.count_after_access();
-                // Go `deriveTablePathStats` returns before
-                // `adjustCountAfterAccess` for a correlated integer handle.
-                let correlated_int_handle =
-                    common_handle.is_none() && table_path.correlated_access_count > 0;
-                if !correlated_int_handle {
-                    adjust_count_after_access(ds, table_stats.as_ref(), count_after_access.as_mut());
-                }
-                if read_type_refused {
-                    continue 'paths;
-                }
-                // Go tries the point/batch point conversion BEFORE
-                // `convertToTableScan` (`find_best_task.go:2247`); a winning
-                // point get never builds the scan, so the scan's plan id is
-                // drawn only once the point block below has passed.
-                let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::with_id(
-                    0,
-                    "TableScan",
-                    ds.base.base.query_block_offset(),
-                );
-                base.base.set_schema_shared(ds.base.base.schema_shared().cloned());
-                let mut stats = original_table_scan_stats(
-                    ds,
-                    prop,
-                    ctx,
-                    table_stats.as_ref(),
-                    count_after_access,
-                    keep_order,
-                    desc,
-                    &table_filters,
-                    &table_access_conds,
-                );
-                let probe_selectivity =
-                    if prop.index_join_prop.is_none() || residual_table_filters.is_empty() {
-                        1.0
-                    } else {
-                        table_stats
-                        .as_ref()
-                        .and_then(|stats| {
-                            // Go passes ds.PossibleAccessPaths; once derived,
-                            // each path's IdxCols equal Idx2ColUniqueIDs.
-                            crate::stats::analyzed_filter_selectivity_in(
-                                stats.hist_coll().map(std::convert::AsRef::as_ref),
-                                &residual_table_filters,
-                                &ctx.access_path_derivation_context(),
-                                None,
-                                None,
-                            )
-                        })
-                        .filter(|value| *value > 0.0)
-                        .unwrap_or(tidb_planner_core_cost::SELECTION_FACTOR)
-                    };
-                if let Some(runtime) = &prop.index_join_prop {
-                    // Go `constructDS2TableScanTask`: the runtime row count is
-                    // the per-outer-row average, capped at one row for a
-                    // complete unique equality probe.
-                    let output_rows = if runtime.avg_inner_row_count > 0.0 {
-                        runtime.avg_inner_row_count
-                    } else {
-                        1.0
-                    };
-                    let mut runtime_rows = output_rows / probe_selectivity;
-                    // The ranges only encode the join keys this path can use;
-                    // equality conditions on the remaining join keys are
-                    // evaluated at the join, so the scan reads at least the
-                    // rows matching the used prefix. The int handle is a
-                    // single-column unique key, so no floor applies to it.
-                    runtime_rows = runtime_rows.max(index_join_probe_access_rows_floor(
-                        ds,
-                        runtime,
-                        index_join_result.as_ref(),
-                        ctx,
-                    ));
-                    // "For IntHandle (integer primary key), it's always a
-                    // unique match."
-                    if index_join_result.as_ref().is_none_or(|result| result.max_one_row) {
-                        runtime_rows = runtime_rows.min(1.0);
-                    }
-                    // Go `constructDS2TableScanTask` (`exhaust_physical_plans.go:865`)
-                    // sets a FRESH StatsInfo: RowCount + StatsVersion only --
-                    // "NDV would not be used in cost computation of IndexJoin, set
-                    // leave it as default nil". No HistColl survives, so the v2
-                    // row size prices the probe reader from type widths; keeping
-                    // the scaled table stats here made probe_row_size diverge
-                    // (q50: 78.92 vs go's 40) and flipped IndexJoin to
-                    // IndexHashJoin.
-                    stats = Some(
-                        tidb_planner_property::stats_info::StatsInfo::new(runtime_rows, []).with_stats_version(
-                            ds.base
-                                .base
-                                .stats_info()
-                                .map_or(0, |stats| stats.stats_version()),
-                        ),
-                    );
-                }
-                base.base.set_stats(stats.clone());
-                let explicit_physical_id = match ds.partition_names.as_slice() {
-                    [name] => ds
-                        .partition_definition_names()
-                        .iter()
-                        .position(|definition| tidb_mysql::lowercase_equal(definition, name))
-                        .and_then(|index| ds.partition_definition_ids().get(index).copied()),
-                    _ => None,
-                };
-                // Go `canConvertPointGet`: an integer handle, or a complete
-                // non-prefix UNIQUE common handle whose range covers every key
-                // column.
-                let point_handle_ok = common_handle.map_or(handle_column.is_some(), |index| {
-                    index.read().unique
-                        && !tidb_ranger::ranger::has_prefix(
-                            &index
-                                .read().columns
-                                .iter_deref()
-                                .map(|column| column.read().length)
-                                .collect::<Vec<_>>(),
-                        )
-                        && ranges
-                            .iter()
-                            .all(|range| range.low_val.len() == index.read().columns.len())
-                });
-                let convertable_schema = is_point_get_convertable_schema(ds, ranges.len() == 1);
-                if prop.index_join_prop.is_none()
-                    && order_match.allows_point_get(ranges.len())
-                    && ctx.enable_point_get_conversion
-                    && convertable_schema
-                    // Go: a point get cannot read the commit timestamp.
-                    && !accesses_extra_commit_ts_column(ds)
-                    && point_handle_ok
-                    // Go `convertToPointGet`: `metadef.IsMemDB(ds.DBName.L)`.
-                    && !tidb_metadef::is_mem_db(&tidb_hack::go_to_lower_cow(&ds.db_name))
-                    // Go disallows ordinary partitioned batches in dynamic
-                    // prune mode, including an explicit PARTITION(p), and
-                    // without a HASH/KEY column under static pruning.
-                    && ds.table_info.as_ref().is_none_or(|table| {
-                        crate::point_get_plan::partitioned_batch_point_get_allowed(
-                            &table.read(),
-                            ranges.len(),
-                            ds.dynamic_partition_access.is_some(),
-                        )
-                    })
-                    && !ranges.is_empty()
-                    && ranges.iter().all(|range| {
-                        !range.low_exclude
-                            && !range.high_exclude
-                            && range.low_val == range.high_val
-                            && range.low_val.iter().all(|value| !value.is_null())
-                    })
-                    // Go: a partitioned table cannot turn `_tidb_rowid` into a
-                    // point get unless one partition is named.
-                    && (ds.partition_definition_ids().is_empty()
-                        || ds.pk_is_handle()
-                        || common_handle.is_some()
-                        || ds.partition_names.len() == 1)
-                    && (ds.partition_definition_ids().is_empty()
-                        || ds.physical_table_id != ds.table_id()
-                        || explicit_physical_id.is_some()
-                        || (ranges.len() == 1 && (ds.pk_is_handle() || common_handle.is_some())))
-                {
-                    let mut point_base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
-                        ctx.allocator,
-                        if ranges.len() == 1 {
-                            "Point_Get"
-                        } else {
-                            "Batch_Point_Get"
-                        },
-                        ds.base.base.query_block_offset(),
-                    );
-                    // Go `PointGetPlan.Init` / `BatchPointGetPlan.Init`:
-                    // `ExpandVirtualColumn` adds a virtual column's dependencies.
-                    point_base.base.set_schema(ds.base.base.schema().cloned().map(|mut schema| {
-                        tidb_planner_core_operator_physicalop::task::expand_virtual_column_schema(&mut schema);
-                        schema
-                    }));
-                    // Go caps PointGet at one row and BatchPointGet at the
-                    // number of point ranges (convertToBatchPointGet).
-                    point_base.base.set_stats(
-                        table_stats
-                            .as_ref()
-                            .map(|table_stats| {
-                                table_stats.scale_by_expect_cnt(
-                                    count_after_access
-                                        .unwrap_or(ranges.len() as f64)
-                                        .min(ranges.len() as f64),
-                                    ctx.skew_ratio,
-                                )
-                            })
-                            .or(stats),
-                    );
-                    ctx.skip_over_optimized_point_get(
-                        &table_access_conds,
-                        ranges.first().map_or(0, |range| range.low_val.len()),
-                        ranges.len(),
-                    );
-                    // Go `PointGetPlan.PrunePartitions` picks the partition
-                    // at execution, including `_tidb_rowid` + one named
-                    // partition (which a running DDL may hide).
-                    let routed_partition = !ds.partition_definition_ids().is_empty()
-                        && ds.physical_table_id == ds.table_id()
-                        && (ds.pk_is_handle() || common_handle.is_some() || explicit_physical_id.is_some());
-                    let access_cols = if common_handle.is_some() {
-                        tidb_planner_core_operator_physicalop::PointAccessCols::Index(std::sync::Arc::new(
-                            table_path.idx_cols.iter().map(|(column, _)| column.clone()).collect(),
-                        ))
-                    } else {
-                        tidb_planner_core_operator_physicalop::PointAccessCols::Row(ds.table_columns.clone())
-                    };
-                    let mut point = if ranges.len() == 1 {
-                        PhysicalPlan::PointGet(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PointGetPlan {
-                            masking_exprs: None,
-                            base: point_base,
-                            tbl_info: ds.table_info.clone(),
-                            table_id: ds.physical_table_id,
-                            partition: routed_partition
-                            .then(|| tidb_planner_core_operator_physicalop::PointGetPartition {
-                                names: ds.partition_names.clone(),
-                                partition_idx: None,
-                            }),
-                            index_id: None,
-                            access_cols: Some(access_cols),
-                            ranges: ranges.into_inner(),
-                            range_rebuild: table_range_rebuild(ds, table_path, &table_access_conds)
-                                .map(tidb_planner_core_operator_physicalop::range_rebuild::PointRangeRebuild::Table),
-                            lock: false,
-                            select_lock: None,
-                            exec_memo: Default::default(),
-                        }))
-                    } else {
-                        PhysicalPlan::BatchPointGet(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::BatchPointGetPlan {
-                            masking_exprs: None,
-                            exec_memo: Default::default(),
-                            base: point_base,
-                            table_id: explicit_physical_id.unwrap_or(ds.physical_table_id),
-                            index_id: None,
-                            access_cols: Some(access_cols),
-                            ranges: ranges_of_single_partition(
-                                ds,
-                                explicit_physical_id.unwrap_or(ds.physical_table_id),
-                                ranges.into_inner(),
-                                tidb_planner_core_operator_physicalop::enforce::get_expr_ctx(ctx.mpp_warning_sink),
-                                |table| match table.pk_handle_offset() {
-                                    Some(offset) => vec![offset],
-                                    None => table.common_handle_offsets().to_vec(),
-                                },
-                            ),
-                            unsigned_handle: handle_type.is_unsigned(),
-                            partition_ids: None,
-                            partition_names: ds.partition_names.clone(),
-                            range_rebuild: table_range_rebuild(ds, table_path, &table_access_conds)
-                                .map(tidb_planner_core_operator_physicalop::range_rebuild::PointRangeRebuild::Table),
-                            keep_order,
-                            desc,
-                            select_lock: None,
-                            lock: false,
-                        }))
-                    };
-                    if !table_filters.is_empty() {
-                        let mut selection_base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
-                            ctx.allocator,
-                            "Selection",
-                            ds.base.base.query_block_offset(),
-                        );
-                        // Go's Selection reports its child's (expanded) schema.
-                        selection_base.base.set_schema_shared(point.schema_shared().cloned());
-                        // Go reuses the datasource's final filtered profile;
-                        // residual conditions have already contributed to it.
-                        selection_base.base.set_stats(
-                            ds.base.base.stats_info().map(|stats| {
-                                stats.scale_by_expect_cnt(prop.expected_cnt, ctx.skew_ratio)
-                            }),
-                        );
-                        selection_base.set_children(vec![point]);
-                        point = PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
-                            base: selection_base,
-                            conditions: table_filters,
-                            // Go sets `FromDataSource` only on `RootTaskConds`' selection.
-                            from_data_source: false,
-                        }));
-                    }
-                    let mut root = tidb_planner_core_operator_physicalop::task::RootTask::default();
-                    root.set_plan(point);
-                    // Go compares the point task with the best so far
-                    // (`compareTaskCost(pointGetTask, t)`).
-                    break 'table_path Task::Root(root);
-                }
-                if skipped_by_store_hint || order_refused {
-                    continue 'paths;
-                }
-                base.base.set_id(ctx.allocator.alloc());
-                let (table_filters, mut root_task_conds) = keep_large_in_lists(prop, table_filters);
-                let (table_filters, refused_filters) = tidb_planner_core_operator_physicalop::pushdown::split_scan_filters(
-                    table_filters, tidb_kv::store_type::StoreType::TiKv,
-                    &ctx.expr_pushdown_blacklist,
-                    &tidb_planner_core_operator_physicalop::enforce::push_down_reporter(ctx.mpp_warning_sink),
-                );
-                let has_refused_filters = !refused_filters.is_empty();
-                root_task_conds.extend(refused_filters);
-                // Go `PhysicalTableScan.IsFullScan`: `len(p.RangeInfo) > 0 ||
-                // p.haveCorCol()` short-circuits to "not full" before the
-                // ranges are even inspected. An index-join inner probe's
-                // access condition is built against the outer row's join key
-                // (a correlated column), so `haveCorCol()` is always true
-                // there regardless of what the plan-time placeholder range
-                // happens to look like -- an int-handle placeholder
-                // (`full_int_range`) and a common-handle one (`full_range`)
-                // are equally "whatever the outer row supplies", but only the
-                // former happened to fail `is_full_range`'s boundary check,
-                // so gate on the index-join probe directly rather than on
-                // that coincidence. Outside an index join, the name is
-                // decided by the RANGES, not by whether an access condition
-                // exists: a predicate on a handle component can leave every
-                // per-partition range full (this table's `part > 199999`
-                // after partition pruning), and Go still renders
-                // `TableFullScan`.
-                let unsigned_int_handle = ds.pk_is_handle() && handle_type.is_unsigned();
-                let scan_kind = if prop.index_join_prop.is_some()
-                    || !ranges
-                        .iter()
-                        .all(|range| range.is_full_range(unsigned_int_handle))
-                {
-                    tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableScanKind::Range
-                } else {
-                    tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableScanKind::Full
-                };
-                // Go `constructDS2TableScanTask`'s `rangeInfo` and the
-                // `IndexJoinInfo` the inner task hands up.
-                let index_join_info = match &prop.index_join_prop {
-                    Some(runtime) => Some(Box::new(match &index_join_result {
-                        Some(result) => index_join_info_from_result(ds, result, runtime, None),
-                        None => match index_join_int_pk_info(ds, runtime, tidb_planner_core_operator_physicalop::enforce::get_expr_ctx(ctx.mpp_warning_sink)) {
-                            Some(info) => info,
-                            None => continue 'paths,
-                        },
-                    })),
-                    None => None,
-                };
-                let scan = PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
-                    runtime_filter_list: Vec::new(),
-                    // Go `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
-                    used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
-                    handle_idx: Vec::new(),
-                    range_info: index_join_info.as_ref().map(|info| info.range_info.clone()).unwrap_or_default(),
-                    table: ds.table_info.clone(),
-                    columns: ds.columns.clone(),
-                    is_mpp_or_batch_cop: false,
-                    base,
-                    plan_part_info: Some(std::sync::Arc::clone(&phys_plan_part_info)),
-                    filter_condition: table_filters.clone().into(),
-                    late_materialization_filter_condition: Vec::new(),
-                    late_materialization_selectivity: 0.0,
-                    used_columnar_indexes: ds.fts_push_down
-                        .as_ref()
-                        .map(tidb_planner_core_operator_physicalop::build_full_text_index_extra)
-                        .into_iter()
-                        .collect(),
-                    physical_table_id: ds.physical_table_id,
-                    is_partition: ds.partition_def_idx.is_some(),
-                    tbl_col_hists: ds.tbl_col_hists.clone(),
-                    table_as_name: ds.table_as_name.clone(),
-                    dynamic_partition_access: ds.dynamic_partition_access.clone(),
-                    tbl_cols: ds.table_columns.clone(),
-                    // Go `getPossibleAccessPaths`: a cluster table's table
-                    // path is served by TiDB.
-                    store_type: if ds.is_cluster_table {
-                        tidb_kv::store_type::StoreType::TiDb
-                    } else {
-                        tidb_kv::store_type::StoreType::TiKv
-                    },
-                    keep_order,
-                    desc,
-                    ranges: ranges.clone(),
-                    group_by_col_idxs: order_match.group_by_col_idxs.clone(),
-                    grouped_ranges: order_match.grouped_ranges.clone(),
-                    // Go `convertToTableScan`: a matched keep-order scan of a
-                    // partitioned table, or one that merge-sorts its range
-                    // groups, carries the property's sort items.
-                    by_items: if keep_order
-                        && (!ds.partition_definition_ids().is_empty()
-                            || order_match.result
-                                == tidb_planner_property::PhysicalPropMatchResult::MatchedNeedMergeSort)
-                    {
-                        sort_items_to_by_items(&prop.sort_items)
-                    } else {
-                        Vec::new()
-                    },
-                    // Go's index-join inner table scan carries no
-                    // `AccessCondition`; the join owns its ranges.
-                    access_condition: if prop.index_join_prop.is_some() {
-                        Default::default()
-                    } else {
-                        table_access_conds.clone()
-                    },
-                    // Go's `buildPhysPlanPartInfo` sets `PruningConds` to
-                    // `ds.AllConds` for every table, partitioned or not, and
-                    // `getTableScanPenalty` reads a non-empty list as "a
-                    // partition-level scan": a filtered scan is charged
-                    // `max(MaxPenaltyRowCount, rows)` rather than the table's
-                    // modify count.
-                    table_scan_penalty: tidb_planner_core_operator_logicalop::data_source::TableScanPenaltyInput {
-                        has_partition_scan: !ds.all_conds.is_empty(),
-                        ..ds.table_scan_penalty_input()
-                    },
-                    tikv_pushdown: None,
-                    db_name: ds.db_name.clone(),
-                    table_name: ds.table_name(),
-                    handle_cols: data_source_handle_cols(ds),
-                    is_temporary: ds.is_temporary(),
-                    prop: Some(Box::new(prop.clone())),
-                    resolved_descriptor: Some(tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableDescriptor::new(
-                        ds.physical_table_id,
-                        common_handle.is_some(),
-                        scan_kind,
-                        tidb_planner_core_operator_logicalop::data_source_paths::TableScanExplainIdSuffix::IncludePlanId,
-                    )),
-                    skip_scan: false,
-                    skip_scan_prefix_column_count: 0,
-                    skip_scan_hinted: false,
-                }));
-                let table_plan = if table_filters.is_empty() {
-                    scan
-                } else {
-                    // Go `addPushedDownSelection`: access cardinality belongs
-                    // to the scan; the DataSource's post-filter cardinality
-                    // belongs to the Selection above it.
-                    let mut selection_base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
-                        ctx.allocator,
-                        "Selection",
-                        ds.base.base.query_block_offset(),
-                    );
-                    selection_base
-                        .base
-                        .set_schema_shared(ds.base.base.schema_shared().cloned());
-                    // Go `addPushedDownSelection4PhysicalTableScan`:
-                    // `selStats = ts.StatsInfo().Scale(selectivity)`. For an
-                    // IndexJoin inner scan the scan carries the per-probe
-                    // ACCESS rows, so the Selection applies the residual
-                    // filters' selectivity once more; an ordinary scan starts
-                    // from the DataSource's post-filter estimate.
-                    selection_base
-                        .base
-                        .set_stats(if has_refused_filters {
-                            ctx.pushed_filter_stats(ds, scan.stats_info(), &table_filters)
-                        } else if prop.index_join_prop.is_some() {
-                            stats
-                                .as_ref()
-                                .map(|stats| stats.scale(probe_selectivity, ctx.skew_ratio))
-                        } else {
-                            ds.base.base.stats_info().map(|stats| {
-                                stats.scale_by_expect_cnt(prop.expected_cnt, ctx.skew_ratio)
-                            })
-                        });
-                    selection_base.set_children(vec![scan]);
-                    PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
-                        base: selection_base,
-                        conditions: table_filters.into(),
-                        // Go sets `FromDataSource` only on `RootTaskConds`' selection.
-                        from_data_source: false,
-                    }))
-                };
-                Task::Cop(Box::new(tidb_planner_core_operator_physicalop::task::CopTask {
-                    phys_plan_part_info: Some(std::sync::Arc::clone(&phys_plan_part_info)),
-                    table_plan: Some(Box::new(table_plan)),
-                    index_plan_finished: true,
-                    keep_order,
-                    expect_cnt: prop.expected_cnt as u64,
-                    stats_context: ctx.task_stats_context(ds, &root_task_conds),
-                    root_task_conds,
-                    index_join_info,
-                    ..tidb_planner_core_operator_physicalop::task::CopTask::default()
-                }))
-            }
-            None => {
-                if partial_order.is_some() || prop.index_join_prop.is_some() {
-                    continue 'paths;
-                }
-                // Go `findBestTask4LogicalDataSource`: "if we already know
-                // the range of the scan is empty, just return a TableDual",
-                // whatever the path's store.
-                if path.ranges.is_empty() {
-                    return Ok(empty_range_dual_task(ds, ctx));
-                }
-                if skipped_by_store_hint {
-                    continue 'paths;
-                }
-                if cop_multi_read {
-                    continue 'paths;
-                }
-                let keep_order = ordered;
-                // Go `matchProperty`'s vector arm: a vector-index path matches
-                // a vector property on the same column and distance metric.
-                let vector_index = path
-                    .index
-                    .as_ref()
-                    .filter(|index| index.read().vector_info.is_some());
-                let matched = match_property(ds, path, prop).matched();
-                if keep_order && !matched {
-                    continue 'paths;
-                }
-                // Go `getOriginalPhysicalTableScan` builds the scan (drawing its
-                // plan id) before `convertToTableScan` refuses a TiFlash path
-                // below.
-                let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
-                    ctx.allocator,
-                    "TableScan",
-                    ds.base.base.query_block_offset(),
-                );
-                base.base.set_schema_shared(ds.base.base.schema_shared().cloned());
-                // Go's TiFlash arm reads the same `getOriginalPhysicalTableScan`
-                // scan: the path's ranges, access conditions and table filters,
-                // its stats scaled to the property's expected count
-                // (`AdjustRowCountForTableScanByLimit`).
-                let table_stats = ds
-                    .table_stats
-                    .clone()
-                    .or_else(|| ds.base.base.stats_info().cloned());
-                let mut count_after_access = path.count_after_access();
-                adjust_count_after_access(ds, table_stats.as_ref(), count_after_access.as_mut());
-                base.base.set_stats(original_table_scan_stats(
-                    ds,
-                    prop,
-                    ctx,
-                    table_stats.as_ref(),
-                    count_after_access,
-                    keep_order,
-                    desc,
-                    &path.table_filters,
-                    &path.access_conds,
-                ));
-                // Go `convertToTableScan`'s TiFlash checks. With TiFlash cop
-                // banned (`tidb_allow_tiflash_cop` off, the default) or a
-                // disaggregated TiFlash, a root read is an MPP task converted
-                // to root.
-                let has_tiflash_for_mpp = ds.has_tiflash() && ctx.mpp_allowed;
-                let disaggregated = ctx.disaggregated_tiflash;
-                let can_mpp_convert_to_root = has_tiflash_for_mpp
-                    && prop.task_tp == TaskType::Root
-                    && (disaggregated || ctx.tiflash_cop_banned);
-                if keep_order && (desc || ctx.tiflash_fast_scan) {
-                    // TiFlash fast mode cannot keep order.
-                    continue 'paths;
-                }
-                let use_mpp = prop.task_tp == TaskType::Mpp || can_mpp_convert_to_root;
-                if use_mpp {
-                    if keep_order || prop.mpp_partition_tp != tidb_planner_property::MppPartitionType::Any {
-                        continue 'paths;
-                    }
-                    // If it has vector property, we need to check the
-                    // candidate's match.
-                    if vector_index.is_some() && !matched {
-                        continue 'paths;
-                    }
-                    if let Some(column) = ds
-                        .base
-                        .base
-                        .schema()
-                        .and_then(|schema| schema.columns.iter().find(|column| column.virtual_expr.is_some()))
-                    {
-                        if let Some(sink) = ctx.mpp_warning_sink {
-                            sink.raise_mpp_warning(&format!(
-                                "MPP mode may be blocked because column `{}` is a virtual column which is not supported now.",
-                                column.orig_name
-                            ));
-                        }
-                        if !can_mpp_convert_to_root {
-                            continue 'paths;
-                        }
-                    }
-                } else if disaggregated || ctx.tiflash_cop_banned {
-                    // The property is cop-related, and TiFlash serves no cop.
-                    continue 'paths;
-                } else if matched && !ds.partition_definition_ids().is_empty() {
-                    // A TiFlash scan of a partitioned table cannot keep order.
-                    continue 'paths;
-                }
-                let unsigned_int_handle = ds.pk_is_handle()
-                    && crate::access_path::ordinary::table_path_handle(ds).1.is_unsigned();
-                let scan_kind = if path.ranges.iter().all(|range| range.is_full_range(unsigned_int_handle)) {
-                    tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableScanKind::Full
-                } else {
-                    tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableScanKind::Range
-                };
-                let mut scan = tidb_planner_core_operator_physicalop::PhysicalTableScan {
-                    runtime_filter_list: Vec::new(),
-                    // Go `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
-                    used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
-                    handle_idx: Vec::new(),
-                    range_info: String::new(),
-                    table: ds.table_info.clone(),
-                    columns: ds.columns.clone(),
-                    is_mpp_or_batch_cop: false,
-                    by_items: Vec::new(),
-                    group_by_col_idxs: Vec::new(),
-                    grouped_ranges: Vec::new(),
-                    base,
-                    physical_table_id: ds.physical_table_id,
-                    is_partition: ds.partition_def_idx.is_some(),
-                    tbl_col_hists: ds.tbl_col_hists.clone(),
-                    table_as_name: ds.table_as_name.clone(),
-                    dynamic_partition_access: ds.dynamic_partition_access.clone(),
-                    tbl_cols: ds.table_columns.clone(),
-                    store_type: tidb_kv::store_type::StoreType::TiFlash,
-                    keep_order,
-                    desc,
-                    ranges: path.ranges.clone(),
-                    access_condition: path.access_conds.clone(),
-                    table_scan_penalty: ds.table_scan_penalty_input(),
-                    tikv_pushdown: None,
-                    db_name: ds.db_name.clone(),
-                    table_name: ds.table_name(),
-                    handle_cols: data_source_handle_cols(ds),
-                    is_temporary: ds.is_temporary(),
-                    prop: None,
-                    plan_part_info: Some(std::sync::Arc::clone(&phys_plan_part_info)),
-                    filter_condition: path.table_filters.clone(),
-                    late_materialization_filter_condition: Vec::new(),
-                    late_materialization_selectivity: 0.0,
-                    used_columnar_indexes: ds.fts_push_down
-                        .as_ref()
-                        .map(tidb_planner_core_operator_physicalop::build_full_text_index_extra)
-                        .into_iter()
-                        .collect(),
-                    resolved_descriptor: Some(tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableDescriptor::new(
-                        ds.physical_table_id,
-                        ds.is_common_handle(),
-                        scan_kind,
-                        tidb_planner_core_operator_logicalop::data_source_paths::TableScanExplainIdSuffix::IncludePlanId,
-                    )),
-                    skip_scan: false,
-                    skip_scan_prefix_column_count: 0,
-                    skip_scan_hinted: false,
-                };
-                // Go `convertToTableScan`'s MPP arm: the vector index the
-                // property matched answers the TopN's ANN query, so the scan
-                // reads at most TopK rows.
-                if use_mpp {
-                    if let Some(index) = vector_index {
-                        let column_name = index.read().columns.get(0).and_then(|column| {
-                            let offset = usize::try_from(column.read().offset).ok()?;
-                            ds.table_info.as_ref()?.read().columns.get(offset).map(|column| column.read().name.lowercase().to_owned())
-                        });
-                        if let Some(extra) = column_name.and_then(|name| {
-                            tidb_planner_core_operator_physicalop::build_vector_index_extra(index, &prop.vector_prop, &name)
-                        }) {
-                            scan.used_columnar_indexes.push(extra);
-                            if let Some(stats) = scan.base.base.stats_info().cloned() {
-                                scan.base.base.set_stats(Some(tidb_planner_property::stats_info::derive_limit_stats(
-                                    &stats,
-                                    f64::from(prop.vector_prop.top_k),
-                                )));
-                            }
-                        }
-                    }
-                }
-                let (table_filters, root_task_conds) = tidb_planner_core_operator_physicalop::pushdown::split_scan_filters(
-                    path.table_filters.clone(), tidb_kv::store_type::StoreType::TiFlash,
-                    &ctx.expr_pushdown_blacklist,
-                    &tidb_planner_core_operator_physicalop::enforce::push_down_reporter(ctx.mpp_warning_sink),
-                );
-                scan.filter_condition = table_filters.into();
-                // Go `BuildPushedDownSelection`'s TiFlash arm: late
-                // materialization takes some filter conditions into the scan,
-                // the Selection the rest.
-                let table_filters = if scan.filter_condition.is_empty() {
-                    Vec::new()
-                } else {
-                    let tbl_col_hists = table_stats.as_ref().and_then(|stats| stats.hist_coll());
-                    tidb_planner_core_operator_physicalop::tiflash_predicate_push_down::handle_tiflash_predicate_push_down(
-                        &mut scan,
-                        tbl_col_hists.map_or(0, |hist_coll| hist_coll.realtime_count()),
-                        &ds.ast_index_hints,
-                        ctx.enable_late_materialization,
-                        &ds.tiflash_lm_filter_column_ids,
-                        &|conds| {
-                            table_stats.as_ref().and_then(|stats| {
-                                crate::stats::analyzed_filter_selectivity_with_evaluator(
-                                    stats,
-                                    conds,
-                                    &ctx.estimator_options,
-                                    ctx.expression_evaluator,
-                                )
-                            })
-                        },
-                        ctx.skew_ratio,
-                    );
-                    tidb_planner_core_operator_physicalop::tiflash_predicate_push_down::conditions_after_late_materialization(&scan)
-                };
-                let scan = PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(scan));
-                let table_plan = if table_filters.is_empty() {
-                    scan
-                } else {
-                    let mut selection_base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
-                        ctx.allocator,
-                        "Selection",
-                        ds.base.base.query_block_offset(),
-                    );
-                    selection_base
-                        .base
-                        .set_schema_shared(ds.base.base.schema_shared().cloned());
-                    // Go `PhysicalSelection.Init` (physical_selection.go:78):
-                    // the selection's stats scale by the required property's
-                    // ExpectedCnt -- a Limit above the scan caps the
-                    // selection's estimate.
-                    selection_base.base.set_stats(
-                        if !root_task_conds.is_empty() {
-                            ctx.pushed_filter_stats(ds, scan.stats_info(), &table_filters)
-                        } else { ds.base.base.stats_info().cloned().map(|stats| {
-                            stats.scale_by_expect_cnt(prop.expected_cnt, ctx.skew_ratio)
-                        }) },
-                    );
-                    selection_base.set_children(vec![scan]);
-                    PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
-                        base: selection_base,
-                        conditions: table_filters.into(),
-                        // Go sets `FromDataSource` only on `RootTaskConds`' selection.
-                        from_data_source: false,
-                    }))
-                };
-                if use_mpp {
-                    // Go `NewMppTask(ts, AnyType, ...)` and
-                    // `addPushedDownSelectionToMppTask4PhysicalTableScan`: an
-                    // MPP property cannot take filters TiFlash must leave to
-                    // TiDB; a root read converts the task below.
-                    if prop.task_tp == TaskType::Mpp && !root_task_conds.is_empty() {
-                        continue 'paths;
-                    }
-                    let mut mpp = tidb_planner_core_operator_physicalop::task::MppTask::new(
-                        table_plan,
-                        tidb_planner_property::MppPartitionType::Any,
-                        [],
-                    )
-                    .with_stats_context(ctx.task_stats_context(ds, &root_task_conds));
-                    mpp.root_task_conds = root_task_conds;
-                    Task::Mpp(Box::new(mpp))
-                } else {
-                    Task::Cop(Box::new(tidb_planner_core_operator_physicalop::task::CopTask {
-                        phys_plan_part_info: Some(std::sync::Arc::clone(&phys_plan_part_info)),
-                        table_plan: Some(Box::new(table_plan)),
-                        index_plan_finished: true,
-                        keep_order,
-                        expect_cnt: prop.expected_cnt as u64,
-                        stats_context: ctx.task_stats_context(ds, &root_task_conds),
-                        root_task_conds,
-                        ..tidb_planner_core_operator_physicalop::task::CopTask::default()
-                    }))
-                }
-            }
-            Some(source_index) => 'index_path: {
-                // Go `convertToIndexScan`: "MVIndex is special since different
-                // index rows may return the same _row_id" -- a multi-valued
-                // index is read only through IndexMerge, never as an
-                // IndexReader/IndexLookUp or a PointGet (which would return a
-                // row once per array element and miss every empty array).
-                if source_index.read().mv_index {
-                    continue 'paths;
-                }
-                let path_key = (std::ptr::from_ref(ds).addr(), source_index.read().id);
-                // Go reads `candidate.path`: the path this loop iterates, a
-                // logically filled one or a derived pruned-range alternative.
-                let own_path: Option<&tidb_planner_util::path::AccessPath> = Some(*path);
-                if partial_order.is_none() && ctx.forced_partial_order_paths.contains(&path_key) {
-                    // The earlier match already proved this immutable path's
-                    // ranges nonempty; do not rebuild them for a refused task.
-                    continue 'paths;
-                }
-                // Go `detachCondAndBuildRangeForPath`: the index columns
-                // (schema columns at the index's offsets) detach the pushed
-                // conditions into this path's ranges.
-                // Go retains the usable leading `IdxCols` after logical
-                // column pruning. A missing later index column does not
-                // invalidate ranges on an earlier prefix; only the first
-                // unresolved position ends that prefix.
-                // A path derivation filled carries its `CountAfterIndex`.
-                let filled_path = prop.index_join_prop.is_none().then(|| {
-                    own_path
-                        .filter(|path| path.count_after_index.is_some())
-                }).flatten();
-                let filled_owner = filled_path;
-                // Borrowed from the filled path (Go shares `path.IdxCols`).
-                let resolved_index_prefix: std::borrow::Cow<'_, [(tidb_expr::column::Column, i64)]> = filled_owner.map_or_else(
-                    || std::borrow::Cow::Owned(ds.index_range_columns(source_index)),
-                    |path| std::borrow::Cow::Borrowed(path.idx_cols.as_slice()),
-                );
-                let declared_index_prefix_complete =
-                    resolved_index_prefix.len() >= source_index.read().columns.len();
-                // Go `find_best_task.go:2204`: `canConvertPointGet =
-                // path.Index.Unique && !path.Index.HasPrefixIndex()`. A prefix
-                // entry holds `'abc'` where the row holds `'abcdef'`, and a
-                // point get has no residual predicate to notice, so a prefix
-                // index must stay an IndexReader/IndexLookUp candidate.
-                let declared_index_has_prefix = source_index
-                    .read()
-                    .columns
-                    .iter_deref()
-                    .any(|column| column.read().length != tidb_ranger::checker::UNSPECIFIED_LENGTH);
-                let index_cols = resolved_index_prefix
-                    .iter()
-                    .map(|(column, _)| column.clone())
-                    .collect::<Vec<_>>();
-                let index_lengths = resolved_index_prefix
-                    .iter()
-                    .map(|(_, length)| *length)
-                    .collect::<Vec<_>>();
-                // Go `constructDS2IndexScanTask` takes the index-join probe's
-                // template ranges and `chosenRemained` from
-                // `indexJoinPathBuild`, never the ordinary detach.
-                let index_join_probe = index_join_result
-                    .as_ref()
-                    .filter(|_| prop.index_join_prop.is_some());
-                let detach = if index_join_probe.is_some() {
-                    None
-                } else if let Some(path) = filled_path {
-                    // Go reads the path's own fields; the residual is
-                    // `IndexFilters` then `TableFilters`, as Go's point get
-                    // appends them.
-                    Some(Detached::Path(path))
-                } else if ds.pushed_down_conds.is_empty() || index_cols.is_empty() {
-                    None
-                } else {
-                    match ctx.detach_index_range(&ds.pushed_down_conds, &index_cols, &index_lengths)
-                    {
-                        Ok(result) => Some(Detached::Fresh(result)),
-                        Err(_) => None,
-                    }
-                };
-                let ranges: tidb_ranger::types::SharedRanges = match index_join_probe {
-                    Some(result) => result.core.ranges.clone().into(),
-                    None => detach
-                        .as_ref()
-                        .map_or_else(|| tidb_ranger::points::full_range().into(), Detached::shared_ranges),
-                };
-                if detach
-                    .as_ref()
-                    .is_some_and(|result| result.ranges().is_empty())
-                {
-                    return Ok(empty_range_dual_task(ds, ctx));
-                }
-                let partial_order_match = partial_order
-                    .and_then(|info| match_partial_order_property(ds, source_index, info));
-                if partial_order.is_some() && partial_order_match.is_none() {
-                    continue 'paths;
-                }
-                if ctx.partial_ordered_index_for_topn
-                    && partial_order_match.is_some()
-                    && path.forced
-                    && !path.force_no_keep_order
-                {
-                    // Go skylinePruning marks the path before conversion, even
-                    // if this candidate's single/double-read task is refused.
-                    ctx.forced_partial_order_paths.insert(path_key);
-                }
-                // Go `buildDataSource2IndexScanByIndexJoinProp`: an index-join
-                // probe keeps order only when `matchProperty` matches.
-                let probe_order_match = (prop.index_join_prop.is_some() && ordered).then(|| match_property(ds, path, prop));
-                // Go `getBestIndexJoinInnerTaskByProp`: this path bypasses
-                // normal property enforcement, so an ordered parent such as
-                // StreamAgg must not consume a probe task that cannot
-                // preserve the required order.
-                if probe_order_match
-                    .as_ref()
-                    .is_some_and(|order_match| order_match.result != tidb_planner_property::PhysicalPropMatchResult::Matched)
-                {
-                    continue 'paths;
-                }
-                let keep_order = match &probe_order_match {
-                    Some(order_match) => order_match.matched(),
-                    None => ordered || partial_order_match.is_some(),
-                };
-                // Go `constructDS2IndexScanTask`: a partitioned inner reader
-                // cannot keep order for an index join.
-                if keep_order
-                    && prop.index_join_prop.is_some()
-                    && !ds.partition_definition_ids().is_empty()
-                {
-                    continue 'paths;
-                }
-                // Go `convertToIndexScan` refuses a scan against an order
-                // hint; `convertToPointGet`, tried first, does not look at it.
-                // Nor does an index join's probe (`getBestIndexJoinInnerTaskByProp`).
-                let order_refused = prop.index_join_prop.is_none()
-                    && ((!keep_order && path.force_keep_order) || (keep_order && path.force_no_keep_order));
-                let order_match = if let Some(order_match) = probe_order_match {
-                    if order_match.matched() { order_match } else { OrderMatch::NOT_MATCHED }
-                } else if ordered {
-                    let order_match = match_property(ds, path, prop);
-                    if !order_match.matched() {
-                        continue 'paths;
-                    }
-                    order_match
-                } else {
-                    OrderMatch::NOT_MATCHED
-                };
-                // `convertToIndexScan`: a path that is NOT a single scan
-                // reads the table rows back through an IndexLookUp double
-                // read (`BuildIndexLookUpTask` at conversion) — the cop task
-                // carries BOTH halves, exactly Go's shape.
-                let single_scan = own_path
-                    .and_then(|path| path.is_single_scan)
-                    .unwrap_or_else(|| {
-                        index_path_is_single_scan(
-                            ds,
-                            source_index,
-                            ctx.opt_prefix_index_single_scan,
-                        )
-                    });
-                // Go `skylinePruning` / `getIndexCandidate` (15c040c615d):
-                // a partial index's `IS NOT NULL` predicate, whose column
-                // nothing else reads, is guaranteed by index membership, so
-                // the path is covered: a single scan over the reader schema
-                // without that column and without its table filter. IndexJoin
-                // and IndexMerge keep the shared path and its residual filter.
-                let not_null_reader_schema = filled_path.and_then(|path| ds.not_null_index_schema(path));
-                let single_scan = single_scan || not_null_reader_schema.is_some();
-                // Go `convertToIndexScan`: a single-scan index read cannot
-                // return the commit timestamp.
-                if single_scan && accesses_extra_commit_ts_column(ds) {
-                    continue 'paths;
-                }
-                // The two COP property kinds are disjoint: a covering index
-                // is single-read, while a lookup is multi-read.
-                // Refused after pruning, as for the table path above.
-                let read_type_refused = prop.index_join_prop.is_none()
-                    && ((prop.task_tp == TaskType::CopSingleRead && !single_scan)
-                        || (cop_multi_read && single_scan));
-                // Go `skylinePruning` keepIndex (`find_best_task.go:1812`):
-                // an index path with no access conditions, no order match, no
-                // force hint, and no single-scan coverage is pruned before
-                // candidates are built. `PartialOrderInfo` is separate from
-                // `SortItems`, so its successful prefix match must be tested
-                // explicitly here.
-                let access_conds_empty = detach
-                    .as_ref()
-                    .is_none_or(|detached| detached.access_conds().is_empty());
-                if access_conds_empty
-                    && prop.index_join_prop.is_none()
-                    && prop.is_sort_item_empty()
-                    && partial_order_match.is_none()
-                    && !path.forced
-                    && !single_scan
-                    && not_null_reader_schema.is_none()
-                {
-                    continue 'paths;
-                }
-                let remained_conds: tidb_expr::expression::SharedConditions = match index_join_probe {
-                    Some(result) => result.core.chosen_remained.clone().into(),
-                    None => detach.as_ref().map_or_else(
-                        || ds.pushed_down_conds.clone(),
-                        |result| result.remained_conds().into(),
-                    ),
-                };
-                // Go `GetOriginalPhysicalIndexScan`'s `AccessCondition:
-                // path.AccessConds` -- the conditions the ranges came from, not
-                // every pushed predicate -- which a plan-cache hit re-detaches
-                // over `IdxCols` (`buildRangeForIndexScan`) and a correlated
-                // read over each outer row (`rebuildIndexRanges`).
-                let access_condition = detach
-                    .as_ref()
-                    .map_or_else(Vec::new, |result| result.access_conds().to_vec());
-                // A point plan converted from this path rebuilds its point
-                // ranges from the same source.
-                // Only a point plan converted from this path keeps it.
-                let index_range_rebuild = || {
-                    (!access_condition.is_empty()).then(|| {
-                        tidb_planner_core_operator_physicalop::range_rebuild::IndexRangeRebuild::new(
-                            access_condition.clone(),
-                            index_cols.clone(),
-                            index_lengths.clone(),
-                        )
-                    })
-                };
-                let covered = |condition: &tidb_expr::expression::Expression| {
-                    index_covers_condition(
-                        ds,
-                        source_index,
-                        condition,
-                        ctx.opt_prefix_index_single_scan,
-                    )
-                };
-                if read_type_refused {
-                    continue 'paths;
-                }
-                // Go draws the scan's id in `GetOriginalPhysicalIndexScan`, after
-                // the point-get conversion below has declined.
-                let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::with_id(
-                    0,
-                    "IndexScan",
-                    ds.base.base.query_block_offset(),
-                );
-                // Go `GetOriginalPhysicalIndexScan`'s `InitSchema` over the
-                // path's columns; an index-join probe's path is filled as
-                // `fillIndexPath` fills it.
-                let unfilled_path;
-                let schema_path = match filled_owner {
-                    Some(path) => path,
-                    None => {
-                        let mut full_idx_cols = ds.index_info_2_full_cols(source_index);
-                        full_idx_cols.extend(resolved_index_prefix.iter().skip(source_index.read().columns.len()).cloned().map(Some));
-                        unfilled_path = tidb_planner_util::path::AccessPath {
-                            index: Some(source_index.clone()),
-                            idx_cols: resolved_index_prefix.to_vec(),
-                            full_idx_cols: Some(full_idx_cols),
-                            ..Default::default()
-                        };
-                        &unfilled_path
-                    }
-                };
-                let mut index_schema = super::index_merge_union::index_scan_schema(
-                    ds, source_index, schema_path, ctx, !single_scan, not_null_reader_schema.as_ref(),
-                )?;
-                // Go `convertToIndexScan` (`find_best_task.go:2692`): a
-                // keep-order lookup on a dynamically pruned partitioned table
-                // reads each index entry's partition id too
-                // (`AddExtraPhysTblIDColumn`), on both halves of the lookup,
-                // so the reader can route the handles and merge the
-                // partitions; a global index already carries it.
-                let keeps_phys_tbl_id = keep_order
-                    && !single_scan
-                    && !ds.partition_definition_ids().is_empty()
-                    && ds.dynamic_partition_access.is_some();
-                let mut index_columns = super::index_merge_union::data_source_column_infos(ds);
-                if keeps_phys_tbl_id && !source_index.read().global {
-                    add_extra_phys_tbl_id_column(ctx, &mut index_columns, &mut index_schema);
-                }
-                // Go `is.SetNoncacheableReason(path.NoncacheableReason)`.
-                let noncacheable_reason = own_path
-                    .and_then(|path| path.noncacheable_reason.clone());
-                if let Some(reason) = &noncacheable_reason {
-                    base.base.set_noncacheable_reason(reason.clone());
-                }
-                base.base.set_schema(Some(tidb_expr::schema::Schema::new(index_schema)));
-                // Go `tryConvertToPointGet`: a complete non-NULL point range
-                // on a unique index is a complete root point plan, not an
-                // IndexReader/IndexLookUp candidate. Residual conditions stay
-                // as the ordinary root Selection above it.
-                if prop.index_join_prop.is_none()
-                    && ctx.enable_point_get_conversion
-                    // Go `convertToPointGet`: `metadef.IsMemDB(ds.DBName.L)`.
-                    && !tidb_metadef::is_mem_db(&tidb_hack::go_to_lower_cow(&ds.db_name))
-                    && is_point_get_convertable_schema(ds, ranges.len() == 1)
-                    && order_match.allows_point_get(ranges.len())
-                    // Go `convertToPointGet`: a partitioned table converts
-                    // one range (the executor routes the key to its
-                    // partition, a global index carries it), and a batch
-                    // only under static pruning on a HASH/KEY column -- a
-                    // global index is no exception.
-                    && ds.table_info.as_ref().is_none_or(|table| {
-                        crate::point_get_plan::partitioned_batch_point_get_allowed(
-                            &table.read(),
-                            ranges.len(),
-                            ds.dynamic_partition_access.is_some(),
-                        )
-                    })
-                    && source_index.read().unique
-                    && !declared_index_has_prefix
-                    && declared_index_prefix_complete
-                    && !ranges.is_empty()
-                    && ranges.iter().all(|range| {
-                        range.is_point_non_nullable()
-                            && range.high_val.len() == source_index.read().columns.len()
-                    })
-                {
-                    let mut point_base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
-                        ctx.allocator,
-                        if ranges.len() == 1 {
-                            "Point_Get"
-                        } else {
-                            "Batch_Point_Get"
-                        },
-                        ds.base.base.query_block_offset(),
-                    );
-                    if let Some(reason) = &noncacheable_reason {
-                        point_base.base.set_noncacheable_reason(reason.clone());
-                    }
-                    // Go `PointGetPlan.Init` / `BatchPointGetPlan.Init`:
-                    // `ExpandVirtualColumn` adds a virtual column's dependencies.
-                    point_base.base.set_schema(ds.base.base.schema().cloned().map(|mut schema| {
-                        tidb_planner_core_operator_physicalop::task::expand_virtual_column_schema(&mut schema);
-                        schema
-                    }));
-                    let access_rows = own_path
-                        .and_then(|path| path.count_after_access())
-                        .unwrap_or(ranges.len() as f64)
-                        .min(ranges.len() as f64);
-                    point_base.base.set_stats(
-                        ds.table_stats
-                            .as_ref()
-                            .or_else(|| ds.base.base.stats_info())
-                            .map(|stats| stats.scale_by_expect_cnt(access_rows, ctx.skew_ratio)),
-                    );
-                    ctx.skip_over_optimized_point_get(
-                        detach
-                            .as_ref()
-                            .map_or(&[][..], |result| result.access_conds()),
-                        ranges.first().map_or(0, |range| range.low_val.len()),
-                        ranges.len(),
-                    );
-                    let index_range_rebuild = index_range_rebuild();
-                    let mut point = if ranges.len() == 1 {
-                        PhysicalPlan::PointGet(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PointGetPlan {
-                            masking_exprs: None,
-                            base: point_base,
-                            tbl_info: ds.table_info.clone(),
-                            table_id: ds.physical_table_id,
-                            // Go `PointGetPlan.PartitionNames`: a global index
-                            // applies them to the partition its entry records.
-                            partition: (!ds.partition_names.is_empty()
-                                || (!ds.partition_definition_ids().is_empty()
-                                    && ds.physical_table_id == ds.table_id()))
-                                .then(|| tidb_planner_core_operator_physicalop::PointGetPartition {
-                                    names: ds.partition_names.clone(),
-                                    partition_idx: None,
-                                }),
-                            index_id: Some(source_index.read().id),
-                            access_cols: Some(tidb_planner_core_operator_physicalop::PointAccessCols::Index(if single_scan {
-                                std::sync::Arc::new(index_cols)
-                            } else {
-                                ds.table_columns.clone()
-                            })),
-                            ranges: ranges.to_vec(),
-                            range_rebuild: index_range_rebuild
-                                .clone()
-                                .map(tidb_planner_core_operator_physicalop::range_rebuild::PointRangeRebuild::Index),
-                            lock: false,
-                            select_lock: None,
-                            exec_memo: Default::default(),
-                        }))
-                    } else {
-                        PhysicalPlan::BatchPointGet(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::BatchPointGetPlan {
-                            masking_exprs: None,
-                            exec_memo: Default::default(),
-                            base: point_base,
-                            table_id: ds.physical_table_id,
-                            index_id: Some(source_index.read().id),
-                            access_cols: Some(tidb_planner_core_operator_physicalop::PointAccessCols::Index(if single_scan {
-                                std::sync::Arc::new(index_cols)
-                            } else {
-                                ds.table_columns.clone()
-                            })),
-                            ranges: ranges_of_single_partition(
-                                ds,
-                                ds.physical_table_id,
-                                ranges.to_vec(),
-                                tidb_planner_core_operator_physicalop::enforce::get_expr_ctx(ctx.mpp_warning_sink),
-                                |_| source_index.read().columns.iter_deref().map(|column| column.read().offset as usize).collect(),
-                            ),
-                            unsigned_handle: false,
-                            partition_ids: None,
-                            partition_names: ds.partition_names.clone(),
-                            range_rebuild: index_range_rebuild
-                                .clone()
-                                .map(tidb_planner_core_operator_physicalop::range_rebuild::PointRangeRebuild::Index),
-                            keep_order,
-                            desc,
-                            select_lock: None,
-                            lock: false,
-                        }))
-                    };
-                    if !remained_conds.is_empty() {
-                        let mut selection_base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
-                            ctx.allocator,
-                            "Selection",
-                            ds.base.base.query_block_offset(),
-                        );
-                        // Go's Selection reports its child's (expanded) schema.
-                        selection_base.base.set_schema_shared(point.schema_shared().cloned());
-                        selection_base
-                            .base
-                            .set_stats(ds.base.base.stats_info().cloned().map(|stats| {
-                                stats.scale_by_expect_cnt(prop.expected_cnt, ctx.skew_ratio)
-                            }));
-                        selection_base.set_children(vec![point]);
-                        point = PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
-                            base: selection_base,
-                            conditions: remained_conds,
-                            // Go sets `FromDataSource` only on `RootTaskConds`' selection.
-                            from_data_source: false,
-                        }));
-                    }
-                    let mut root = tidb_planner_core_operator_physicalop::task::RootTask::default();
-                    root.set_plan(point);
-                    break 'index_path Task::Root(root);
-                }
-                if skipped_by_store_hint || order_refused {
-                    continue 'paths;
-                }
-                base.base.set_id(ctx.allocator.alloc());
-                let table_stats = ds
-                    .table_stats
-                    .clone()
-                    .or_else(|| ds.base.base.stats_info().cloned());
-                let mut count_after_access = table_stats.as_ref().map(|stats| stats.row_count());
-                let ranges_include_appended_handle =
-                    resolved_index_prefix.len() > source_index.read().columns.len()
-                        && ranges.iter().any(|range| {
-                            range.low_val.len() > source_index.read().columns.len()
-                                || range.high_val.len() > source_index.read().columns.len()
-                        });
-                if detach.is_some() {
-                    count_after_access = own_path
-                        .and_then(|path| path.count_after_access())
-                        .or_else(|| {
-                            let base_stats = table_stats.as_ref()?;
-                            // Go `deriveIndexPathStats` trims the signed handle
-                            // appended by `fillIndexPath` back to the declared
-                            // index columns before estimating CountAfterAccess.
-                            // The handle remains in `ranges` for execution.
-                            let estimate_ranges =
-                                if resolved_index_prefix.len() > source_index.read().columns.len() {
-                                    ranges
-                                        .iter()
-                                        .cloned()
-                                        .map(|mut range| {
-                                            range.low_val.truncate(source_index.read().columns.len());
-                                            range.high_val.truncate(source_index.read().columns.len());
-                                            range.collators.truncate(source_index.read().columns.len());
-                                            range
-                                        })
-                                        .collect()
-                                } else {
-                                    ranges.clone()
-                                };
-                            Some(tidb_planner_cardinality::ranger_stats_bridge::get_pseudo_row_count_by_index_ranges(
-                                &estimate_ranges,
-                                base_stats.row_count(),
-                            ))
-                        });
-                }
-                if let (Some(count), Some(ds_stats), Some(base_stats)) = (
-                    count_after_access.as_mut(),
-                    ds.base.base.stats_info(),
-                    table_stats.as_ref(),
-                ) {
-                    // Filled ordinary paths were adjusted during logical derivation.
-                    // Runtime probes and unfilled sources retain this fallback.
-                    let logically_adjusted = filled_path.is_some()
-                        && own_path
-                            .is_some_and(|path| path.row_estimate.is_some());
-                    if !logically_adjusted
-                        && *count + tidb_planner_core_cost::TOLERANCE_FACTOR < ds_stats.row_count()
-                    {
-                        if ranges_include_appended_handle {
-                            // Go's `adjustCountAfterAccess` aligns estimates that
-                            // already credit appended-handle predicates to the
-                            // datasource row count without applying the generic
-                            // SelectionFactor penalty a second time.
-                            *count = ds_stats.row_count();
-                        } else {
-                            *count = (ds_stats.row_count()
-                                / tidb_planner_core_cost::SELECTION_FACTOR)
-                                .min(base_stats.row_count());
-                        }
-                    }
-                }
-                // Go `GetOriginalPhysicalIndexScan` calls
-                // `AdjustRowCountForIndexScanByLimit` before pricing the
-                // scan. With pseudo statistics its cross-estimation arm
-                // reduces to the uniform estimate below; residual filters on
-                // an ordering index then add the session's risk ratio. The
-                // missing adjustment made an ordered LIMIT price the whole
-                // index, so Rust chose `TopN -> TableReader` where Go chooses
-                // the bounded IndexLookUp path.
-                if let (Some(count), Some(ds_stats)) =
-                    (count_after_access.as_mut(), ds.base.base.stats_info())
-                {
-                    let ignore_expected_count = ignore_index_scan_expected_count(
-                        ctx.ordering_index_selectivity_threshold,
-                        access_path_min_selectivity,
-                        !remained_conds.is_empty(),
-                    );
-                    if (keep_order || prop.is_sort_item_empty())
-                        && prop.expected_cnt < ds_stats.row_count()
-                        && *count > 0.0
-                        && !ignore_expected_count
-                    {
-                        *count = adjust_index_scan_count_by_expected(
-                            *count,
-                            prop.expected_cnt,
-                            ds_stats.row_count(),
-                            !remained_conds.is_empty(),
-                            ctx.ordering_index_selectivity_ratio,
-                        );
-                    }
-                }
-                let stats = table_stats.as_ref().map(|stats| {
-                    stats.scale_by_expect_cnt(
-                        count_after_access.unwrap_or_else(|| stats.row_count()),
-                        ctx.skew_ratio,
-                    )
-                });
-                // Go `constructDS2IndexScanTask` keeps TWO counts apart: the
-                // IndexScan carries `tmpPath.CountAfterAccess` (the static
-                // access estimate), while the pushed-down Selection and the
-                // lookup's table side carry `finalStats`/`CountAfterIndex`,
-                // the per-outer-row runtime count.
-                // Go splitIndexFilterConditions uses the same handle/full-column
-                // coverage as IsSingleScan, including appended primary-key columns.
-                let (index_filters, table_filters) = filled_path.map_or_else(
-                    || {
-                        let (index_filters, table_filters): (Vec<_>, Vec<_>) = remained_conds.into_iter().partition(covered);
-                        (index_filters.into(), table_filters.into())
-                    },
-                    |path| (path.index_filters.clone(), path.table_filters.clone()),
-                );
-                // Go `getIndexCandidate`: the covered path's `TableFilters`
-                // are nil -- index membership guarantees the only one.
-                let table_filters = if not_null_reader_schema.is_some() { Default::default() } else { table_filters };
-                // Go `constructDS2IndexScanTask` sets the scan to
-                // `tmpPath.CountAfterAccess`, which for a runtime probe is the
-                // per-outer-row count divided by the residual index-filter
-                // selectivity; the static access estimate is used otherwise.
-                let runtime_counts = prop.index_join_prop.as_ref().zip(index_join_probe).map(|(runtime, probe)| {
-                    // "the estimated row count of the IndexScan should be no
-                    // larger than (total row count / NDV of join key
-                    // columns)": only the join-key columns that are not a
-                    // prefix column count.
-                    tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_44855, "OFF");
-                    let upper_bound = if ctx.index_join_row_count_upper_bound {
-                        let used_columns = probe
-                            .core
-                            .idx_off2_key_off
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, key_off)| **key_off >= 0)
-                            .filter_map(|(idx_offset, _)| match probe.full_idx_cols.get(idx_offset) {
-                                Some(Some((column, length)))
-                                    if *length == tidb_datatype::UNSPECIFIED_LENGTH =>
-                                {
-                                    Some(column.unique_id)
-                                }
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>();
-                        table_stats.as_ref().and_then(|stats| {
-                            let ndv = stats.hist_coll()?.ndv_lower_bound(&used_columns)?;
-                            (ndv > 0).then(|| stats.row_count() / ndv as f64)
-                        }).filter(|bound| *bound > 0.0)
-                    } else {
-                        None
-                    };
-                    let max_one_row = probe.max_one_row;
-                    let cap = |count: f64| {
-                        let count = upper_bound.map_or(count, |bound| count.min(bound));
-                        if max_one_row { count.min(1.0) } else { count }
-                    };
-                    let record_used_item =
-                        |item_id, is_index| ds.record_used_item(ctx.used_stats_recorder, item_id, is_index);
-                    let selectivity = |filters: &[tidb_expr::expression::Expression]| {
-                        if filters.is_empty() {
-                            return 1.0;
-                        }
-                        table_stats.as_ref().and_then(|stats| {
-                            crate::stats::analyzed_filter_selectivity_in(
-                                stats.hist_coll().map(std::convert::AsRef::as_ref), filters, &ctx.access_path_derivation_context(), None, Some(&record_used_item),
-                            )
-                        }).filter(|ratio| *ratio > 0.0)
-                            .unwrap_or(tidb_planner_core_cost::SELECTION_FACTOR)
-                    };
-                    let final_rows = cap(runtime.avg_inner_row_count);
-                    let mut index_rows = cap(final_rows / selectivity(&table_filters));
-                    let mut access_rows = cap(index_rows / selectivity(&index_filters));
-                    // The ranges only encode the join keys this path can use;
-                    // equality conditions on the remaining join keys are
-                    // evaluated at the join, so the scan reads at least the
-                    // rows matching the used prefix.
-                    let access_rows_floor = index_join_probe_access_rows_floor(ds, runtime, Some(probe), ctx);
-                    if !max_one_row && access_rows_floor > access_rows {
-                        let scale = if access_rows > 0.0 { index_rows / access_rows } else { 1.0 };
-                        access_rows = access_rows_floor;
-                        index_rows = access_rows_floor * scale;
-                    }
-                    let scale = |rows| table_stats.as_ref()
-                        .map(|stats| stats.scale_by_expect_cnt(rows, ctx.skew_ratio))
-                        .unwrap_or_else(|| tidb_planner_property::stats_info::StatsInfo::new(rows, []));
-                    // Go `addPushedDownSelection4PhysicalIndexScan`: the index
-                    // Selection is the scan's (possibly table-capped) row count
-                    // times `CountAfterIndex / CountAfterAccess`, both RAW
-                    // counts, so a probe estimate above the table's row count
-                    // still loses the index filters' selectivity.
-                    let index_filter_ratio = if access_rows > 0.0 { index_rows / access_rows } else { 0.0 };
-                    (scale(final_rows), scale(index_rows), scale(access_rows), index_filter_ratio)
-                });
-                let runtime_final_stats = runtime_counts.as_ref().map(|counts| counts.0.clone());
-                let scan_stats = runtime_counts
-                    .as_ref()
-                    .map(|counts| counts.2.clone())
-                    .or(stats.clone());
-                let runtime_index_selection_stats = runtime_counts
-                    .as_ref()
-                    .zip(scan_stats.as_ref())
-                    .map(|(counts, scan_stats)| {
-                        let count = scan_stats.row_count() * counts.3;
-                        table_stats
-                            .as_ref()
-                            .map(|stats| stats.scale_by_expect_cnt(count, ctx.skew_ratio))
-                            .unwrap_or_else(|| tidb_planner_property::stats_info::StatsInfo::new(count, []))
-                    });
-                base.base.set_stats(scan_stats.clone());
-                // Go `getPlanCostVer24PhysicalIndexScan` prices the scan's own
-                // physical schema (`InitSchema`): every index column -- a
-                // pruned one as a fresh column without statistics -- then the
-                // common handle, the retained handle, or for a double read a
-                // fresh `_tidb_rowid`. A secondary index over a three-column
-                // common handle therefore prices seven slots, duplicates
-                // included.
-                let cost_columns = base
-                    .base
-                    .schema()
-                    .map(|schema| schema.columns.clone())
-                    .unwrap_or_default();
-                let scan = PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
-                    // Go `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
-                    used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
-                    base,
-                    // Go `constructDS2IndexScanTask`'s `rangeInfo`.
-                    range_info: index_join_probe.map(|probe| probe.range_info.clone()).unwrap_or_default(),
-                    table: ds.table_info.clone(),
-                    index: Some(source_index.clone()),
-                    columns: index_columns,
-                    // Go `InitSchema`'s `p.NeedCommonHandle = p.Table.IsCommonHandle`.
-                    need_common_handle: ds.is_common_handle(),
-                    physical_table_id: ds.physical_table_id,
-                    is_partition: ds.partition_def_idx.is_some(),
-                    tbl_col_hists: ds.tbl_col_hists.clone(),
-                    table_as_name: ds.table_as_name.clone(),
-                    dynamic_partition_access: ds.dynamic_partition_access.clone(),
-                    cost_columns,
-                    // Go `is.DataSourceSchema = candidate.notNullIndexReaderSchema`
-                    // (15c040c615d).
-                    data_source_schema: not_null_reader_schema
-                        .clone()
-                        .or_else(|| ds.base.base.schema().cloned())
-                        .map(Box::new),
-                    index_id: source_index.read().id,
-                    index_name: source_index.read().name.original().to_owned(),
-                    keep_order,
-                    desc,
-                    ranges: ranges.clone(),
-                    group_by_col_idxs: order_match.group_by_col_idxs.clone(),
-                    nulls_high_col_idxs: order_match.nulls_high_col_idxs.clone(),
-                    grouped_ranges: order_match.grouped_ranges.clone(),
-                    // Go `convertToIndexScan`: "keep order between partitions
-                    // (only required for a local index)" and "between range
-                    // groups" both add the sort items the reader merges by.
-                    by_items: if keep_order
-                        && ((!ds.partition_definition_ids().is_empty() && !source_index.read().global)
-                            || order_match.result
-                                == tidb_planner_property::PhysicalPropMatchResult::MatchedNeedMergeSort)
-                    {
-                        let sort_items = prop.get_sort_items_for_keep_order();
-                        let mut by_items = sort_items_to_by_items(&sort_items);
-                        if !single_scan && prop.partial_order_info.is_none() {
-                            // IndexLookUp merges index-side rows, so use the
-                            // actual full-length columns `matchProperty`
-                            // selected. IndexReader merges output rows;
-                            // partial-order plans use the original keys,
-                            // which may be prefixes.
-                            debug_assert_eq!(order_match.matched_cols.len(), by_items.len());
-                            for (by_item, column) in by_items.iter_mut().zip(&order_match.matched_cols) {
-                                by_item.expr = tidb_expr::expression::Expression::Column(column.clone());
-                            }
-                        }
-                        by_items
-                    } else {
-                        Vec::new()
-                    },
-                    // Go's index-join inner scan (`constructDS2IndexScanTask`)
-                    // carries no `AccessCondition`; the join owns its ranges.
-                    access_condition: if prop.index_join_prop.is_some() {
-                        Default::default()
-                    } else {
-                        access_condition.into()
-                    },
-                    idx_cols: index_cols.clone(),
-                    idx_col_lens: index_lengths.clone(),
-                    covering_ranges: Vec::new(),
-                    tikv_pushdown: None,
-                    db_name: ds.db_name.clone(),
-                    is_temporary: ds.is_temporary(),
-                    prop: Some(Box::new(prop.clone())),
-                    pk_is_handle_col: ds.pk_is_handle().then(|| ds.handle_cols.first().cloned()).flatten(),
-                    skip_scan: false,
-                    skip_scan_prefix_column_count: 0,
-                    skip_scan_hinted: false,
-                }));
-                let (index_filters, mut large_in_lists) = keep_large_in_lists(prop, index_filters);
-                let (table_filters, large_in_lists_of_table) = keep_large_in_lists(prop, table_filters);
-                large_in_lists.extend(large_in_lists_of_table);
-                let (table_filters, mut virtual_table_filters) =
-                    tidb_planner_core_operator_physicalop::pushdown::split_virtual_column_filters(table_filters);
-                // Go `addPushedDownSelection4PhysicalIndexScan` splits only the
-                // TABLE filters by virtual column; the index filters go
-                // through `PushDownExprs` alone.
-                // One `util.GetPushDownCtx` reports both splits' refusals.
-                let report = tidb_planner_core_operator_physicalop::enforce::push_down_reporter(ctx.mpp_warning_sink);
-                let (index_filters, mut rejected_index_filters) = tidb_planner_core_operator_physicalop::pushdown::split_pushable_filters(
-                    index_filters, tidb_kv::store_type::StoreType::TiKv,
-                    &ctx.expr_pushdown_blacklist, &report,
-                );
-                let (table_filters, rejected_table_filters) = if single_scan {
-                    (Default::default(), table_filters.into())
-                } else {
-                    tidb_planner_core_operator_physicalop::pushdown::split_scan_filters(table_filters,
-                        tidb_kv::store_type::StoreType::TiKv, &ctx.expr_pushdown_blacklist, &report)
-                };
-                let has_root_filters = !virtual_table_filters.is_empty()
-                    || !rejected_index_filters.is_empty() || !rejected_table_filters.is_empty();
-                // Go `convertToIndexScan` builds the lookup's table side
-                // before `addPushedDownSelection4PhysicalIndexScan` adds the
-                // global index's partition filter.
-                let table_base = (!single_scan).then(|| {
-                    tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
-                        ctx.allocator,
-                        "TableScan",
-                        ds.base.base.query_block_offset(),
-                    )
-                });
-                let global_partition_filter =
-                    add_selection_condition_for_global_index(ctx.allocator, ds, source_index, scan.schema());
-                // Go `(*CopTask).finishIndexPlan`: the lookup's table side
-                // takes the INDEX PLAN's stats -- the index Selection's when
-                // one exists, else the scan's.
-                let runtime_table_side_stats =
-                    if index_filters.is_empty() && global_partition_filter.is_none() {
-                        runtime_counts.as_ref().and(scan_stats.clone())
-                    } else {
-                        runtime_index_selection_stats.clone()
-                    };
-                let (mut table_side, mut root_task_conds) = match table_base {
-                    // A condition that is not covered by the index key (for
-                    // example an unsigned integer handle predicate) remains
-                    // above the covering IndexReader as Go's
-                    // `CopTask.RootTaskConds`; it must never disappear merely
-                    // because no table probe is required.
-                    None => (None, rejected_table_filters.clone()),
-                    // Go `convertToIndexScan` builds the lookup's table side
-                    // over the source's schema and stats.
-                    Some(mut table_base) => {
-                        table_base
-                            .base
-                            .set_stats(runtime_table_side_stats.clone().or_else(|| {
-                                scan.base().base.stats_info().cloned().map(|stats| {
-                                    // Go `convertToIndexScan`:
-                                    // `ts.SetStats(&property.StatsInfo{StatsVersion:
-                                    // ds.TableStats.StatsVersion})` — the table
-                                    // side carries the TABLE stats' VERSION (the
-                                    // row counts are filled from the index plan
-                                    // in `(*copTask).finishIndexPlan`). Inheriting
-                                    // the cop Limit's fresh stats verbatim left
-                                    // the pseudo version on an analyzed table.
-                                    let version = ds
-                                        .table_stats
-                                        .as_ref()
-                                        .map(|table_stats| table_stats.stats_version())
-                                        .or_else(|| {
-                                            ds.base
-                                                .base
-                                                .stats_info()
-                                                .map(|ds_stats| ds_stats.stats_version())
-                                        });
-                                    if let Some(version) = version {
-                                        stats.with_stats_version(version)
-                                    } else {
-                                        stats
-                                    }
-                                })
-                            }));
-                        table_base.base.set_schema_shared(ds.base.base.schema_shared().cloned());
-                        let table_scan = PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
-                            runtime_filter_list: Vec::new(),
-                            // Go `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
-                            used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
-                            handle_idx: Vec::new(),
-                            range_info: String::new(),
-                            table: ds.table_info.clone(),
-                            columns: ds.columns.clone(),
-                            is_mpp_or_batch_cop: false,
-                            by_items: Vec::new(),
-                            group_by_col_idxs: Vec::new(),
-                            grouped_ranges: Vec::new(),
-                            base: table_base,
-                            physical_table_id: ds.physical_table_id,
-                            is_partition: ds.partition_def_idx.is_some(),
-                            tbl_col_hists: ds.tbl_col_hists.clone(),
-                            table_as_name: ds.table_as_name.clone(),
-                            dynamic_partition_access: ds.dynamic_partition_access.clone(),
-                            tbl_cols: ds.table_columns.clone(),
-                            store_type: tidb_kv::store_type::StoreType::TiKv,
-                            keep_order: false,
-                            desc: false,
-                            // The lookup's table side reads BY HANDLE from
-                            // the index rows, not by its own ranges.
-                            ranges: tidb_ranger::types::Ranges::new().into(),
-                            access_condition: Default::default(),
-                            table_scan_penalty: ds.table_scan_penalty_input(),
-                            tikv_pushdown: None,
-                            db_name: ds.db_name.clone(),
-                            table_name: ds.table_name(),
-                            handle_cols: data_source_handle_cols(ds),
-                            is_temporary: ds.is_temporary(),
-                            prop: None,
-                            plan_part_info: None,
-                            filter_condition: Default::default(),
-                            late_materialization_filter_condition: Vec::new(),
-                            late_materialization_selectivity: 0.0,
-                            used_columnar_indexes: Vec::new(),
-                            resolved_descriptor: Some(
-                                tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableDescriptor::new(
-                                    ds.physical_table_id,
-                                    !ds.common_handle_cols.is_empty(),
-                                    tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableScanKind::RowId,
-                                    tidb_planner_core_operator_logicalop::data_source_paths::TableScanExplainIdSuffix::IncludePlanId,
-                                ),
-                            ),
-                            skip_scan: false,
-                            skip_scan_prefix_column_count: 0,
-                            skip_scan_hinted: false,
-                        }));
-                        (Some(Box::new(table_scan)), rejected_table_filters)
-                    }
-                };
-                // Go records virtual table predicates first, then rejected
-                // index predicates, then the remaining rejected table predicates.
-                virtual_table_filters.append(&mut rejected_index_filters);
-                virtual_table_filters.extend(root_task_conds);
-                large_in_lists.extend(virtual_table_filters);
-                root_task_conds = large_in_lists;
-                let index_plan = if index_filters.is_empty() && global_partition_filter.is_none() {
-                    scan
-                } else {
-                    let mut selection_base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
-                        ctx.allocator,
-                        "Selection",
-                        ds.base.base.query_block_offset(),
-                    );
-                    selection_base
-                        .base
-                        .set_schema_shared(scan.schema_shared().cloned());
-                    selection_base.base.set_stats(
-                        if let Some(runtime_stats) = &runtime_index_selection_stats {
-                            Some(runtime_stats.clone())
-                        } else if let Some(count_after_index) =
-                            filled_path.and_then(|path| path.count_after_index)
-                        {
-                            let access_rows = own_path
-                                .and_then(|path| path.count_after_access())
-                                .unwrap_or(0.0);
-                            let selectivity = if access_rows > 0.0 {
-                                count_after_index / access_rows
-                            } else {
-                                0.0
-                            };
-                            scan_stats
-                                .as_ref()
-                                .map(|stats| stats.scale(selectivity, ctx.skew_ratio))
-                        } else if table_filters.is_empty() {
-                            // Go `addPushedDownSelection4PhysicalIndexScan`
-                            // (`find_best_task.go:2762`): count =
-                            // is.StatsInfo().RowCount x (path.CountAfterIndex
-                            // / path.CountAfterAccess), then
-                            // `ds.TableStats.ScaleByExpectCnt(count)`. The
-                            // ratio IS the histogram selectivity of the index
-                            // filters, so derive it from the analyzed profile
-                            // instead of keeping the raw DataSource profile.
-                            let selectivity = ds
-                                .table_stats
-                                .as_ref()
-                                .and_then(|table_stats| {
-                                    crate::stats::analyzed_filter_selectivity(
-                                        table_stats,
-                                        &index_filters,
-                                    )
-                                })
-                                .filter(|value| *value > 0.0);
-                            let count = scan_stats
-                                .as_ref()
-                                .map(tidb_planner_property::stats_info::StatsInfo::row_count)
-                                .zip(selectivity)
-                                .map(|(rows, selectivity)| rows * selectivity);
-                            match count {
-                                Some(count) => ds
-                                    .table_stats
-                                    .as_ref()
-                                    .map(|table_stats| {
-                                        table_stats.scale_by_expect_cnt(count, ctx.skew_ratio)
-                                    })
-                                    .or_else(|| Some(tidb_planner_property::stats_info::StatsInfo::new(count, []))),
-                                None => stats.clone(),
-                            }
-                        } else {
-                            stats.clone()
-                        },
-                    );
-                    selection_base.set_children(vec![scan]);
-                    PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
-                        base: selection_base,
-                        conditions: index_filters
-                            .into_iter()
-                            .chain(global_partition_filter)
-                            .collect(),
-                        // Go sets `FromDataSource` only on `RootTaskConds`' selection.
-                        from_data_source: false,
-                    }))
-                };
-                // Go `convertToIndexScan` (`find_best_task.go:2652`): on a
-                // double read over a common-handle table, every handle
-                // column the DataSource schema lacks is appended to the table
-                // scan's schema and `cop.NeedExtraProj` is set, so the reader
-                // returns the handle too and a Projection above it restores
-                // `ds.Schema()`.
-                let mut common_handle_proj = false;
-                if !ds.common_handle_cols.is_empty() {
-                    if let Some(table_plan) = table_side.as_deref_mut() {
-                        if let Some(schema_shared) = table_plan.base_mut().base.schema_shared() {
-                            let mut schema = schema_shared.as_ref().clone();
-                            let ds_schema = ds.base.base.schema().cloned().unwrap_or_default();
-                            let mut infos = Vec::new();
-                            for column in &ds.common_handle_cols {
-                                if ds_schema.column_index(column) < 0 {
-                                    schema.columns.push(column.clone());
-                                    infos.push(tidb_model::GoShared::new(column.to_info()));
-                                    common_handle_proj = true;
-                                }
-                            }
-                            if common_handle_proj {
-                                table_plan.base_mut().base.set_schema(Some(schema));
-                                if let PhysicalPlan::TableScan(ts) = table_plan {
-                                    ts.columns.extend(infos);
-                                }
-                            }
-                        }
-                    }
-                }
-                // Go `convertToIndexScan` (`find_best_task.go:2665`): a
-                // keep-order read on a non-common-handle table takes its
-                // handle from the table side (`AppendExtraHandleCol`), and a
-                // newly appended `_tidb_rowid` is projected back away above
-                // the reader (`cop.NeedExtraProj`, `cop.OriginSchema =
-                // ds.Schema()`).
-                let mut extra_handle_col = None;
-                let mut extra_handle_proj = false;
-                if keep_order && ds.common_handle_cols.is_empty() {
-                    if let Some(PhysicalPlan::TableScan(ts)) = table_side.as_deref_mut() {
-                        let next_id = ts
-                            .base
-                            .base
-                            .schema()
-                            .map_or(0, |schema| schema.columns.iter().map(|column| column.unique_id).max().unwrap_or(0))
-                            + 1;
-                        let (column, is_new) = ts.append_extra_handle_col(&ds.handle_cols, || {
-                            let mut extra = tidb_expr::column::Column::new(
-                                ctx.column_ids.map(|ids| ids.alloc()).unwrap_or(next_id),
-                                tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong).with_flags(
-                                    tidb_datatype::FieldTypeFlags::NOT_NULL | tidb_datatype::FieldTypeFlags::PRI_KEY,
-                                ),
-                            );
-                            extra.id = tidb_planner_core_operator_logicalop::data_source::EXTRA_HANDLE_ID;
-                            extra.orig_name = "_tidb_rowid".into();
-                            extra
-                        });
-                        extra_handle_col = Some(column);
-                        extra_handle_proj = is_new;
-                    }
-                }
-                // Go `convertToIndexScan` (`find_best_task.go:2692`):
-                // `AddExtraPhysTblIDColumn` on the table side, after the
-                // handle.
-                let mut extra_phys_tbl_id_proj = false;
-                if keeps_phys_tbl_id {
-                    if let Some(PhysicalPlan::TableScan(ts)) = table_side.as_deref_mut() {
-                        let mut schema = ts.base.base.schema().cloned().unwrap_or_default();
-                        extra_phys_tbl_id_proj = add_extra_phys_tbl_id_column(ctx, &mut ts.columns, &mut schema.columns);
-                        ts.base.base.set_schema(Some(schema));
-                    }
-                }
-                let mut cop = tidb_planner_core_operator_physicalop::task::CopTask {
-                    phys_plan_part_info: Some(std::sync::Arc::clone(&phys_plan_part_info)),
-                    index_plan: Some(Box::new(index_plan)),
-                    table_plan: table_side,
-                    extra_handle_col,
-                    need_extra_proj: extra_handle_proj
-                        || extra_phys_tbl_id_proj
-                        || common_handle_proj,
-                    origin_schema: (extra_handle_proj
-                        || extra_phys_tbl_id_proj
-                        || common_handle_proj)
-                        .then(|| ds.base.base.schema().cloned())
-                        .flatten(),
-                    common_handle_cols: ds.common_handle_cols.clone(),
-                    index_lookup_push_down_by: if single_scan {
-                        tidb_planner_util::path::IndexLookUpPushDownByType::None
-                    } else {
-                        path.index_lookup_push_down_by
-                    },
-                    stats_context: ctx.task_stats_context(ds, &root_task_conds),
-                    root_task_conds,
-                    index_plan_finished: false,
-                    keep_order,
-                    expect_cnt: prop.expected_cnt as u64,
-                    index_join_info: match (&prop.index_join_prop, index_join_probe) {
-                        (Some(runtime), Some(probe)) => Some(Box::new(index_join_info_from_result(
-                            ds,
-                            probe,
-                            runtime,
-                            Some(source_index.read().id),
-                        ))),
-                        (Some(_), None) => continue 'paths,
-                        (None, _) => None,
-                    },
-                    partial_order_match_result: partial_order_match,
-                    ..tidb_planner_core_operator_physicalop::task::CopTask::default()
-                };
-                // Go finishes the index phase before building the table
-                // Selection: its input rows are the completed index plan's
-                // output, including any retained index-side filters.
-                if !single_scan && !table_filters.is_empty() {
-                    cop.finish_index_plan();
-                    let table_scan = cop.table_plan.take().expect("lookup has a table scan");
-                    let mut selection_base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
-                        ctx.allocator, "Selection", ds.base.base.query_block_offset(),
-                    );
-                    selection_base.base.set_schema_shared(table_scan.schema_shared().cloned());
-                    selection_base.base.set_stats(if has_root_filters {
-                        ctx.pushed_filter_stats(ds, table_scan.stats_info(), &table_filters)
-                    } else {
-                        runtime_final_stats.clone().or_else(|| {
-                            ds.base.base.stats_info().map(|stats| {
-                                stats.scale_by_expect_cnt(prop.expected_cnt, ctx.skew_ratio)
-                            })
-                        })
-                    });
-                    selection_base.set_children(vec![*table_scan]);
-                    cop.table_plan = Some(Box::new(PhysicalPlan::Selection(
-                        tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
-                            base: selection_base,
-                            conditions: table_filters.into(),
-                            // Go sets `FromDataSource` only on `RootTaskConds`' selection.
-                            from_data_source: false,
-                        }),
-                    )));
-                }
-                Task::Cop(Box::new(cop))
-            }
-        };
-        let mut cop = cop;
-        // Go `convertToIndexScan` / `convertToTableScan`:
-        // `applySkipScanToCopTask`, before the reader inherits the scan's
-        // statistics.
-        if let Some(ndv) = skip_scan_ndv {
-            let applied = match &mut cop {
-                Task::Cop(cop) => super::skip_scan::apply_skip_scan_to_cop_task(prop.sort_items.len(), ndv, skip_scan_hinted, cop),
-                _ => false,
-            };
-            if !applied {
-                continue 'paths;
-            }
-        }
-        let cur = if cop_answer {
-            cop
-        } else {
-            cop.convert_to_root_task_in(ctx.allocator, ctx.expression_evaluator)?
-        };
-        if prop.index_join_prop.is_none() {
-            ordinary_candidates.push(cur);
-            continue;
-        }
-        if compare_task_cost(ctx.coster, &cur, &best)? {
-            best = cur;
-        }
-    }
-    // The survivors of `skylinePruning` and its preferRange filter were
-    // fixed by `prepare_access_paths`.
-    for cur in ordinary_candidates {
-        if compare_task_cost(ctx.coster, &cur, &best)? {
-            best = cur;
-        }
-    }
-    if empty_range {
-        return Ok(best);
-    }
-    // All alternative choices were fixed before ordinary physical construction.
-    // Index merges read TiKV, which an MPP property does not take; Go's
-    // candidate loop: "prefer tiflash, while current table path is tikv, skip
-    // it."
-    let prefer_tiflash =
-        ds.prefer_store_type & tidb_planner_core_operator_logicalop::data_source::PREFER_TIFLASH != 0;
-    // Go `convertToIndexMergeScan`: an index merge cannot read the commit
-    // timestamp.
-    let accesses_commit_ts = accesses_extra_commit_ts_column(ds);
-    for candidate in merge_candidates
-        .iter()
-        .filter(|_| !prop.is_flash_prop() && !prefer_tiflash && !accesses_commit_ts)
-    {
-        let mut forced_keep_order = false;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/planner/core/forceIndexMergeKeepOrder", |_| {
-            let union = match candidate {
-                super::candidate_preparation::PreparedMerge::Union(_) => true,
-                super::candidate_preparation::PreparedMerge::IndexMerge(path) => {
-                    !path.partial_index_paths.is_empty() && !path.index_merge_is_intersection
-                }
-            };
-            forced_keep_order = union && prop.is_sort_item_empty();
-        });
-        if forced_keep_order {
-            continue;
-        }
-        let mut merge_task = match candidate {
-            super::candidate_preparation::PreparedMerge::Union(path) =>
-                super::index_merge_union::build_converged_union_index_merge_task(ds, path, ctx)?,
-            super::candidate_preparation::PreparedMerge::IndexMerge(path) =>
-                super::index_merge_intersection::build_prepared_index_merge_task(ds, path, ctx)?,
-        };
-        if prop.task_tp == TaskType::Root {
-            if let Task::Cop(cop) = &mut merge_task {
-                cop.index_plan_finished = true;
-            }
-            merge_task = merge_task.into_root_task_in(ctx.allocator, ctx.expression_evaluator)?;
-        }
-        if compare_task_cost(ctx.coster, &merge_task, &best)? {
-            best = merge_task;
-        }
-    }
-    Ok(best)
+    tidb_planner_cardinality::cross_estimation::cross_estimate_row_count(
+        source,
+        table,
+        &path.table_filters,
+        &column,
+        correlation,
+        expected_cnt,
+        count_after_access,
+        desc,
+        ctx.range_max_size,
+        ctx.expression_evaluator,
+        ctx.estimator_options.clone(),
+    )
 }
 
 /// Go `isPointGetConvertableSchema`: every column the source reads must be
@@ -5946,7 +3307,7 @@ fn find_best_task_4_logical_data_source_paths(
 /// its `SelectLock`. The extra partition-id column a lock or union scan adds
 /// carries no public state; a single point read supplies it from its key
 /// (e5c382810a7), a batch cannot.
-fn is_point_get_convertable_schema(
+pub(super) fn is_point_get_convertable_schema(
     ds: &tidb_planner_core_operator_logicalop::DataSource,
     single_point: bool,
 ) -> bool {
@@ -5960,122 +3321,11 @@ fn is_point_get_convertable_schema(
 }
 
 /// Go `accessesExtraCommitTSColumn`.
-fn accesses_extra_commit_ts_column(ds: &tidb_planner_core_operator_logicalop::DataSource) -> bool {
+pub(super) fn accesses_extra_commit_ts_column(ds: &tidb_planner_core_operator_logicalop::DataSource) -> bool {
     ds.base
         .base
         .schema()
         .is_some_and(|schema| schema.columns.iter().any(|column| column.id == crate::plan_builder::EXTRA_COMMIT_TS_ID))
-}
-
-/// Go `DataSource` table name in a note: the alias when there is one.
-fn note_table_name(ds: &tidb_planner_core_operator_logicalop::DataSource) -> tidb_ast::Name {
-    ds.table_as_name
-        .clone()
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| ds.table_name())
-}
-
-/// Go `getPruningInfo`: the paths that survive `skylinePruning`, in the
-/// order of `PossibleAccessPaths`, when pruning removed any.
-fn pruning_info_message<'d>(
-    ds: &tidb_planner_core_operator_logicalop::DataSource,
-    derived: impl ExactSizeIterator<Item = &'d tidb_planner_util::path::AccessPath>,
-    ordinary: &[&tidb_planner_util::path::AccessPath],
-    merges: &[super::candidate_preparation::PreparedMerge<'_>],
-    merge_positions: &[usize],
-    prop: &PhysicalProperty,
-) -> Option<String> {
-    use tidb_planner_util::path::AccessPath;
-    use super::candidate_preparation::PreparedMerge;
-    if ordinary.len() + merges.len() == derived.len() {
-        return None;
-    }
-    use std::fmt::Write as _;
-    let table = note_table_name(ds);
-    let write_path = |out: &mut String, path: &AccessPath| match path.index_info() {
-        Some(index) => out.push_str(index.read().name.original()),
-        None if path.is_tiflash_path() => {
-            let _ = write!(out, "{table}(tiflash)");
-        }
-        None => out.push_str(&table),
-    };
-    let mut message = String::with_capacity(128);
-    message.push('[');
-    let mut first = true;
-    for (position, path) in derived.enumerate() {
-        if path.partial_index_paths.is_empty() && path.partial_alternative_index_paths.is_empty() {
-            if ordinary.iter().any(|kept| std::ptr::eq(*kept, path)) {
-                if !std::mem::take(&mut first) {
-                    message.push(',');
-                }
-                write_path(&mut message, path);
-            }
-        } else {
-            let Some(merge) = merge_positions
-                .iter()
-                .position(|merge_position| *merge_position == position)
-                .and_then(|merge| merges.get(merge))
-            else {
-                continue;
-            };
-            if !std::mem::take(&mut first) {
-                message.push(',');
-            }
-            message.push_str("IndexMerge{");
-            match merge {
-                PreparedMerge::Union(path) => {
-                    for (index, partial) in path.partials().iter().enumerate() {
-                        if index > 0 {
-                            message.push(',');
-                        }
-                        match partial[0].index_info() {
-                            Some(info) => message.push_str(info.read().name.original()),
-                            None => message.push_str(&table),
-                        }
-                    }
-                }
-                PreparedMerge::IndexMerge(path) => {
-                    for (index, partial) in path.partial_index_paths.iter().enumerate() {
-                        if index > 0 {
-                            message.push(',');
-                        }
-                        let info = partial.index_info().expect("an index merge partial reads an index");
-                        message.push_str(info.read().name.original());
-                    }
-                }
-            }
-            message.push('}');
-        }
-    }
-    let _ = write!(message, "] remain after pruning paths for {table} given Prop{{SortItems: [");
-    // Go prints the DataSource's own column, which carries the original name.
-    for (index, item) in prop.sort_items.iter().enumerate() {
-        if index > 0 {
-            message.push(' ');
-        }
-        let named;
-        let item = if item.col.orig_name.is_empty() {
-            let mut patched = item.clone();
-            if let Some(column) = ds
-                .base
-                .base
-                .schema()
-                .into_iter()
-                .flat_map(|schema| &schema.columns)
-                .chain(ds.table_columns.iter())
-                .find(|column| column.unique_id == item.col.unique_id)
-            {
-                patched.col.orig_name.clone_from(&column.orig_name);
-            }
-            named = patched;
-            &named
-        } else {
-            item
-        };
-        let _ = write!(message, "{item}");
-    }
-    let _ = write!(message, "], TaskTp: {}}}", prop.task_tp.as_str());
-    Some(message)
 }
 
 #[derive(Default)]
@@ -6607,6 +3857,8 @@ fn logical_join_hint_applies(ctx: &DispatchContext<'_>, plan: &LogicalPlan, phys
 
 #[cfg(test)]
 mod tests {
+    use tidb_planner_core_operator_logicalop::data_source::{index_covers_condition, index_path_is_single_scan};
+    use super::super::match_property::match_property;
     // Go's coverage for this loop is planner-integration bound (casetest
     // plans); these pin the transcreated control flow over a fixture coster.
 
@@ -7457,7 +4709,8 @@ mod tests {
                 format!("({value},+inf]")
             );
             let detached = context
-                .detach_index_range(
+                .access_path_derivation_context()
+            .detach_index_range(
                     std::slice::from_ref(&parameter_predicate),
                     std::slice::from_ref(&pk),
                     &[-1],
@@ -8966,46 +6219,4 @@ fn calc_child_expected_cnt(
         return child_rows * (expected_cnt / estimated_rows) + rows_to_meet_first;
     }
     f64::MAX
-}
-
-/// The detached ranges a candidate index scan is built from: the access
-/// path's own fields when its derivation filled them (Go reads them in
-/// place), or a fresh detach of the pushed conditions.
-enum Detached<'p> {
-    Path(&'p tidb_planner_util::path::AccessPath),
-    Fresh(tidb_ranger::detacher::DetachRangeResult),
-}
-
-impl Detached<'_> {
-    /// The ranges as the scan stores them: the filled path's own shared
-    /// list (Go assigns `path.Ranges`), a fresh detach's copied once.
-    fn shared_ranges(&self) -> tidb_ranger::types::SharedRanges {
-        match self {
-            Self::Path(path) => path.ranges.clone(),
-            Self::Fresh(result) => result.ranges.clone().into(),
-        }
-    }
-
-    fn ranges(&self) -> &tidb_ranger::types::Ranges {
-        match self {
-            Self::Path(path) => &path.ranges,
-            Self::Fresh(result) => &result.ranges,
-        }
-    }
-
-    fn access_conds(&self) -> &[tidb_expr::expression::Expression] {
-        match self {
-            Self::Path(path) => &path.access_conds,
-            Self::Fresh(result) => &result.access_conds,
-        }
-    }
-
-    /// The residual: a filled path's `IndexFilters` then `TableFilters`, as
-    /// Go's point get appends them.
-    fn remained_conds(&self) -> Vec<tidb_expr::expression::Expression> {
-        match self {
-            Self::Path(path) => path.index_filters.iter().chain(&path.table_filters).cloned().collect(),
-            Self::Fresh(result) => result.remained_conds.clone(),
-        }
-    }
 }
