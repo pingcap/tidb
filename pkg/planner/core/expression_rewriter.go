@@ -269,6 +269,19 @@ func (b *PlanBuilder) rewriteWithPreprocess(
 	return expr, resultPlan, err
 }
 
+// subqueryOuterSchema returns the columns of outerPlan that a subquery built over it
+// can reference. Outer references are resolved against the FullSchema of a
+// USING/NATURAL join (see rewriterSchemaAndNames and buildSubquery), which also holds
+// the redundant join columns that the ordinary Schema() omits, so correlation checks
+// must use it too: otherwise a subquery that references only a redundant column is
+// treated as uncorrelated, and a rewrite without an Apply leaves that reference unbound.
+func subqueryOuterSchema(outerPlan base.LogicalPlan) *expression.Schema {
+	if fullSchema, _ := findJoinFullSchema(outerPlan); fullSchema != nil {
+		return fullSchema
+	}
+	return outerPlan.Schema()
+}
+
 // rewriterSchemaAndNames returns the schema and names an expression rewriter
 // over p resolves column references against.
 func rewriterSchemaAndNames(p base.LogicalPlan) (*expression.Schema, types.NameSlice) {
@@ -278,6 +291,8 @@ func rewriterSchemaAndNames(p base.LogicalPlan) (*expression.Schema, types.NameS
 			return x.FullSchema, x.FullNames
 		}
 	case *logicalop.LogicalApply:
+		// LogicalApply embeds LogicalJoin; a semi apply built for a subquery keeps
+		// the FullSchema of the USING/NATURAL join below it.
 		if x.FullSchema != nil {
 			return x.FullSchema, x.FullNames
 		}
@@ -1164,7 +1179,7 @@ func (er *expressionRewriter) handleCompareSubquery(ctx context.Context, planCtx
 		er.err = err
 		return true
 	}
-	corCols := coreusage.ExtractCorColumnsBySchema4LogicalPlan(np, planCtx.plan.Schema())
+	corCols := coreusage.ExtractCorColumnsBySchema4LogicalPlan(np, subqueryOuterSchema(planCtx.plan))
 	noDecorrelate := isNoDecorrelate(planCtx, corCols, hintFlags, handlingCompareSubquery)
 
 	// Only (a,b,c) = any (...) and (a,b,c) != all (...) can use row expression.
@@ -1471,7 +1486,7 @@ func (er *expressionRewriter) handleExistSubquery(ctx context.Context, planCtx *
 		return true
 	}
 	// Add LIMIT 1 when noDecorrelate is true for EXISTS subqueries to enable early exit
-	corCols := coreusage.ExtractCorColumnsBySchema4LogicalPlan(np, planCtx.plan.Schema())
+	corCols := coreusage.ExtractCorColumnsBySchema4LogicalPlan(np, subqueryOuterSchema(planCtx.plan))
 	noDecorrelate := isNoDecorrelate(planCtx, corCols, hintFlags, handlingExistsSubquery)
 	// When EnableCorrelateSubquery is ON (set by the correlate alternative round),
 	// prevent decorrelation of correlated subqueries so they stay as Apply with index lookups.
@@ -1900,7 +1915,7 @@ func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exp
 		return true
 	}
 
-	corCols := coreusage.ExtractCorColumnsBySchema4LogicalPlan(np, planCtx.plan.Schema())
+	corCols := coreusage.ExtractCorColumnsBySchema4LogicalPlan(np, subqueryOuterSchema(planCtx.plan))
 	noDecorrelate := isNoDecorrelate(planCtx, corCols, hintFlags, handlingInSubquery)
 	// When EnableCorrelateSubquery is ON (set by the correlate alternative round),
 	// prevent decorrelation of correlated IN subqueries so they stay as Apply with index lookups.
@@ -1986,9 +2001,11 @@ func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exp
 		copy(join.OutputNames()[outer.Schema().Len():], np.OutputNames())
 		join.AttachOnConds(onConds)
 		// Preserve qualified references to columns hidden by USING or NATURAL JOIN.
-		if left, ok := outer.(*logicalop.LogicalJoin); ok && left.FullSchema != nil {
-			join.FullSchema = left.FullSchema
-			join.FullNames = left.FullNames
+		// The outer plan can be a LogicalApply (for example from an earlier NOT IN
+		// subquery) or a selection above that join, so look through them.
+		if fullSchema, fullNames := findJoinFullSchema(outer); fullSchema != nil {
+			join.FullSchema = fullSchema
+			join.FullNames = fullNames
 		}
 		if planCtx.builder.TableHints() != nil {
 			join.SetPreferredJoinTypeAndOrder(planCtx.builder.TableHints())
@@ -2143,7 +2160,7 @@ func (er *expressionRewriter) handleScalarSubquery(ctx context.Context, planCtx 
 		}
 	}
 	np = planCtx.builder.buildMaxOneRow(np)
-	correlatedColumn := coreusage.ExtractCorColumnsBySchema4LogicalPlan(np, planCtx.plan.Schema())
+	correlatedColumn := coreusage.ExtractCorColumnsBySchema4LogicalPlan(np, subqueryOuterSchema(planCtx.plan))
 	noDecorrelate := isNoDecorrelate(planCtx, correlatedColumn, hintFlags, handlingScalarSubquery)
 
 	hasCorrelatedCols := len(coreusage.ExtractCorrelatedCols4LogicalPlan(np)) > 0
