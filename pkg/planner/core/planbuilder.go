@@ -927,19 +927,23 @@ func (b *PlanBuilder) buildDo(ctx context.Context, v *ast.DoStmt) (base.Plan, er
 	return proj, nil
 }
 
+func (b *PlanBuilder) appendSetVarPrivileges(varName string, globalOrInstance bool) {
+	if globalOrInstance {
+		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or SYSTEM_VARIABLES_ADMIN")
+		b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"SYSTEM_VARIABLES_ADMIN"}, false, err)
+	}
+	if sem.IsEnabled() && sem.IsInvisibleSysVar(varName) {
+		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("RESTRICTED_VARIABLES_ADMIN")
+		b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"RESTRICTED_VARIABLES_ADMIN"}, false, err)
+	}
+}
+
 func (b *PlanBuilder) buildSet(ctx context.Context, v *ast.SetStmt) (base.Plan, error) {
 	defer b.enterMaskedValueContext()()
 	p := &Set{}
 	for _, vars := range v.Variables {
-		if vars.IsGlobal || vars.IsInstance {
-			err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or SYSTEM_VARIABLES_ADMIN")
-			b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"SYSTEM_VARIABLES_ADMIN"}, false, err)
-		}
 		varName := strings.ToLower(vars.Name)
-		if sem.IsEnabled() && sem.IsInvisibleSysVar(varName) {
-			err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("RESTRICTED_VARIABLES_ADMIN")
-			b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"RESTRICTED_VARIABLES_ADMIN"}, false, err)
-		}
+		b.appendSetVarPrivileges(varName, vars.IsGlobal || vars.IsInstance)
 		if kerneltype.IsNextGen() && vardef.IsReadOnlyVarInNextGen(varName) {
 			return nil, variable.ErrNotSupportedInNextGen.GenWithStackByArgs(fmt.Sprintf("setting %s", varName))
 		}
@@ -6338,6 +6342,12 @@ func (b *PlanBuilder) buildExplainPlan(targetPlan base.Plan, format string, expl
 		return nil, errors.Errorf("'explain format=%v' cannot work without 'analyze', please use 'explain analyze format=%v'", format, format)
 	}
 
+	if explore && replayerFile != "" {
+		// Unlike client-side PLAN REPLAYER LOAD, this opens a file on the server.
+		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.FilePriv, "", "", "", plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE"))
+		b.appendSetVarPrivileges(vardef.TiDBEnableAutoAnalyze, true)
+	}
+
 	p := &Explain{
 		TargetPlan:       targetPlan,
 		Format:           format,
@@ -6887,11 +6897,15 @@ func convert2OutputSchemasAndNames(names []string, ftypes []byte, flags []uint) 
 	return
 }
 
-func (*PlanBuilder) buildPlanReplayer(pc *ast.PlanReplayerStmt) (base.Plan, error) {
+func (b *PlanBuilder) buildPlanReplayer(pc *ast.PlanReplayerStmt) (base.Plan, error) {
 	if pc.HistoricalStatsInfo != nil {
 		return nil, errors.New("WITH STATS AS OF TIMESTAMP is no longer supported because the historical statistics feature has been removed; remove the clause to dump the current statistics")
 	}
 
+	if pc.Load {
+		// Restoring statistics disables auto-analyze globally.
+		b.appendSetVarPrivileges(vardef.TiDBEnableAutoAnalyze, true)
+	}
 	if pc.Capture || pc.Remove {
 		if !validPlanReplayerDigest(pc.SQLDigest) {
 			return nil, errors.New("invalid SQL digest: expected a non-empty hexadecimal string of at most 128 characters")

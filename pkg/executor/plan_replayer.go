@@ -23,6 +23,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/pingcap/errors"
@@ -30,15 +31,20 @@ import (
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/extstore"
+	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/statistics/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/config"
+	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	parserutil "github.com/pingcap/tidb/pkg/util/parser"
 	"github.com/pingcap/tidb/pkg/util/replayer"
@@ -357,36 +363,103 @@ func (e *PlanReplayerLoadExec) Next(_ context.Context, req *chunk.Chunk) error {
 	return nil
 }
 
+// Bound both the server-side file and the total declared size of ZIP entries.
+const (
+	maxReplayerFileSize     = 256 << 20
+	maxReplayerExpandedSize = 512 << 20
+)
+
 func loadPlanReplayerForExplainExplore(ctx sessionctx.Context, path string) (string, error) {
-	if strings.TrimSpace(path) == "" {
-		return "", errors.New("plan replayer: file path is empty")
+	pm := privilege.GetPrivilegeManager(ctx)
+	if pm == nil || !pm.RequestVerification(ctx.GetSessionVars().ActiveRoles, "", "", "", mysql.FilePriv) {
+		return "", plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE")
 	}
-
-	// #nosec G304 -- EXPLAIN EXPLORE REPLAYER intentionally reads the user-specified replayer file.
-	data, err := os.ReadFile(path)
+	if err := checkPlanReplayerLoadPrivileges(ctx); err != nil {
+		return "", err
+	}
+	storage, err := extstore.GetGlobalExtStorage(context.Background())
 	if err != nil {
-		return "", errors.AddStack(err)
+		return "", errors.Trace(err)
 	}
-
-	targetSQL, err := extractPlanReplayerTargetSQL(data)
+	local, ok := storage.(*objstore.LocalStorage)
+	if !ok {
+		return "", errors.New("plan replayer: server archive requires local storage")
+	}
+	f, size, err := openServerReplayer(local.Base(), path)
 	if err != nil {
 		return "", err
 	}
-	err = (&PlanReplayerLoadInfo{
-		Path: path,
-		Ctx:  ctx,
-	}).Update(data)
+	defer f.Close()
+	// Bound reads to the checked size, even if the file grows after Stat.
+	z, err := zip.NewReader(io.NewSectionReader(f, 0, size), size)
 	if err != nil {
+		return "", errInvalidServerArchive
+	}
+	remaining := uint64(maxReplayerExpandedSize)
+	for _, entry := range z.File {
+		if entry.UncompressedSize64 > remaining {
+			return "", errInvalidServerArchive
+		}
+		remaining -= entry.UncompressedSize64
+	}
+	targetSQL, err := extractPlanReplayerTargetSQL(z)
+	if err != nil {
+		return "", err
+	}
+	info := &PlanReplayerLoadInfo{Path: path, Ctx: ctx}
+	if err := info.restore(z); err != nil {
 		return "", err
 	}
 	return targetSQL, nil
 }
 
-func extractPlanReplayerTargetSQL(data []byte) (string, error) {
-	z, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
-	if err != nil {
-		return "", errors.AddStack(err)
+// Do not distinguish missing, inaccessible and malformed files in SQL errors.
+var errInvalidServerArchive = errors.NewNoStackError("plan replayer: cannot load server archive")
+
+// Only files directly under the local dump directory are valid. Keep the
+// directory handles rooted while opening the file, even if a path is replaced.
+func openServerReplayer(base, path string) (*os.File, int64, error) {
+	dir := replayer.GetPlanReplayerDirName()
+	abs, err := filepath.Abs(path)
+	if err != nil || filepath.Dir(abs) != filepath.Join(base, dir) {
+		return nil, 0, errInvalidServerArchive
 	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		return nil, 0, errInvalidServerArchive
+	}
+	defer root.Close()
+	d, err := root.Lstat(dir)
+	if err != nil || !d.IsDir() {
+		return nil, 0, errInvalidServerArchive
+	}
+	dumps, err := root.OpenRoot(dir)
+	if err != nil {
+		return nil, 0, errInvalidServerArchive
+	}
+	defer dumps.Close()
+	openedDir, err := dumps.Stat(".")
+	if err != nil || !os.SameFile(d, openedDir) {
+		return nil, 0, errInvalidServerArchive
+	}
+	name := filepath.Base(abs)
+	before, err := dumps.Lstat(name)
+	if err != nil || !before.Mode().IsRegular() {
+		return nil, 0, errInvalidServerArchive
+	}
+	f, err := dumps.Open(name)
+	if err != nil {
+		return nil, 0, errInvalidServerArchive
+	}
+	stat, err := f.Stat()
+	if err != nil || !os.SameFile(before, stat) || stat.Size() > maxReplayerFileSize {
+		_ = f.Close()
+		return nil, 0, errInvalidServerArchive
+	}
+	return f, stat.Size(), nil
+}
+
+func extractPlanReplayerTargetSQL(z *zip.Reader) (string, error) {
 	for _, zipFile := range z.File {
 		if zipFile.Name != "sql/sql0.sql" || !zipFile.Mode().IsRegular() {
 			continue
@@ -649,16 +722,30 @@ func loadStats(ctx sessionctx.Context, f *zip.File) error {
 	return h.Storage().LoadStatsFromJSON(context.Background(), ctx.GetInfoSchema().(infoschema.InfoSchema), jsonTbl, 0)
 }
 
-// Update updates the data of the corresponding table.
+// Both entry points must authorize the global write before restoring any state.
+func checkPlanReplayerLoadPrivileges(ctx sessionctx.Context) error {
+	pm := privilege.GetPrivilegeManager(ctx)
+	if pm == nil || !pm.RequestDynamicVerification(ctx.GetSessionVars().ActiveRoles, "SYSTEM_VARIABLES_ADMIN", false) {
+		return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or SYSTEM_VARIABLES_ADMIN")
+	}
+	return config.CheckReplayVariablePrivileges(ctx, variable.GetSysVar(vardef.TiDBEnableAutoAnalyze), true)
+}
+
+// Update restores a client-supplied plan replayer archive.
 func (e *PlanReplayerLoadInfo) Update(data []byte) error {
-	b := bytes.NewReader(data)
-	z, err := zip.NewReader(b, int64(len(data)))
+	if err := checkPlanReplayerLoadPrivileges(e.Ctx); err != nil {
+		return err
+	}
+	z, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return errors.AddStack(err)
 	}
+	return e.restore(z)
+}
 
+func (e *PlanReplayerLoadInfo) restore(z *zip.Reader) error {
 	// load variable
-	err = loadVariables(e.Ctx, z)
+	err := loadVariables(e.Ctx, z)
 	if err != nil {
 		return err
 	}

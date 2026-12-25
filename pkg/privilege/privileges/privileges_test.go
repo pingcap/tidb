@@ -1472,6 +1472,31 @@ func TestDynamicPrivs(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "notsuper", Hostname: "%"}, nil, nil, nil))
 
+	// Both forms disable auto-analyze globally. Only EXPLAIN EXPLORE
+	// opens a server-side file, so it additionally requires FILE.
+	const load = "PLAN REPLAYER LOAD 'client.zip'"
+	const explore = "EXPLAIN EXPLORE REPLAYER 'missing.zip'"
+	for _, tc := range []struct {
+		user, grant, sql string
+	}{
+		{"replay_usage", "", load},
+		{"replay_file", "FILE", explore},
+		{"replay_admin", "SYSTEM_VARIABLES_ADMIN", explore},
+	} {
+		t.Run(tc.user, func(t *testing.T) {
+			rootTk.MustExec("CREATE USER " + tc.user)
+			if tc.grant != "" {
+				rootTk.MustExec("GRANT " + tc.grant + " ON *.* TO " + tc.user)
+			}
+			replay := testkit.NewTestKit(t, store)
+			require.NoError(t, replay.Session().Auth(&auth.UserIdentity{Username: tc.user, Hostname: "%"}, nil, nil, nil))
+			replay.MustGetErrCode(tc.sql, mysql.ErrSpecificAccessDenied)
+			if tc.grant == "SYSTEM_VARIABLES_ADMIN" {
+				replay.MustExec(load)
+			}
+		})
+	}
+
 	// test SYSTEM_VARIABLES_ADMIN
 	err := tk.ExecToErr("SET GLOBAL wait_timeout = 86400")
 	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the SUPER or SYSTEM_VARIABLES_ADMIN privilege(s) for this operation")
