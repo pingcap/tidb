@@ -119,8 +119,12 @@ pub fn sync_normal_running(
         }
     }
 
-    // Go `dist_store.GetTaskManager()`: this node runs no distributed task
-    // framework (O10), so there is no task overflow concurrency to adjust.
+    if let Ok(mgr) = tidb_dxf_storage::get_task_manager() {
+        let ctx = tidb_gocontext::Context::background();
+        if let Err(error) = mgr.with_new_session(&mut |se| mgr.adjust_task_overflow_concurrency(&ctx, se)) {
+            tidb_logutil::bg_logger().warn("cannot adjust task overflow concurrency", &[tidb_logutil::zap_error(&error)]);
+        }
+    }
 
     if let Err(error) = state_syncer.update_global_state(
         &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(3)).0,
