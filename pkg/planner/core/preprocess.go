@@ -642,6 +642,12 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 		return true
 	}
 	switch node := in.(type) {
+	case *ast.PlanReplayerStmt:
+		// Reject unauthorized DUMP before resolving the inner statement or
+		// acquiring metadata locks, including during PREPARE.
+		if pm := privilege.GetPrivilegeManager(p.sctx); pm != nil && p.err == nil {
+			p.err = CheckPrivilege(p.sctx.GetSessionVars().ActiveRoles, pm, appendPlanReplayerDumpPrivileges(nil, node))
+		}
 	case *ast.AdminStmt:
 		p.checkAdminCheckTableGrammar(node)
 	case *ast.DeleteStmt:

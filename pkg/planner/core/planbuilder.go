@@ -6887,6 +6887,20 @@ func convert2OutputSchemasAndNames(names []string, ftypes []byte, flags []uint) 
 	return
 }
 
+// appendPlanReplayerDumpPrivileges is shared by preprocessing and plan building.
+// DUMP collects schema, statistics, global bindings and server config before
+// EXPLAIN. SQL files arrive after planning, so we cannot enumerate all tables.
+func appendPlanReplayerDumpPrivileges(visits []visitInfo, stmt *ast.PlanReplayerStmt) []visitInfo {
+	if stmt.Load || stmt.Capture || stmt.Remove {
+		return visits
+	}
+	for _, priv := range []mysql.PrivilegeType{mysql.SelectPriv, mysql.ProcessPriv, mysql.ConfigPriv} {
+		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs(strings.ToUpper(mysql.Priv2Str[priv]))
+		visits = appendVisitInfo(visits, priv, "", "", "", err)
+	}
+	return visits
+}
+
 func (b *PlanBuilder) buildPlanReplayer(pc *ast.PlanReplayerStmt) (base.Plan, error) {
 	if pc.HistoricalStatsInfo != nil {
 		return nil, errors.New("WITH STATS AS OF TIMESTAMP is no longer supported because the historical statistics feature has been removed; remove the clause to dump the current statistics")
@@ -6900,15 +6914,7 @@ func (b *PlanBuilder) buildPlanReplayer(pc *ast.PlanReplayerStmt) (base.Plan, er
 			return nil, errors.New("invalid plan digest: expected a non-empty hexadecimal string of at most 128 characters or '*'")
 		}
 	}
-	if !pc.Load && !pc.Capture && !pc.Remove {
-		// DUMP collects schema, statistics, global bindings and server config
-		// before EXPLAIN. SQL files arrive after planning, so we cannot
-		// enumerate all referenced tables here. Require global privileges.
-		for _, priv := range []mysql.PrivilegeType{mysql.SelectPriv, mysql.ProcessPriv, mysql.ConfigPriv} {
-			err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs(strings.ToUpper(mysql.Priv2Str[priv]))
-			b.visitInfo = appendVisitInfo(b.visitInfo, priv, "", "", "", err)
-		}
-	}
+	b.visitInfo = appendPlanReplayerDumpPrivileges(b.visitInfo, pc)
 	p := &PlanReplayer{ExecStmt: pc.Stmt, StmtList: pc.StmtList, Analyze: pc.Analyze, Load: pc.Load, File: pc.File,
 		Capture: pc.Capture, Remove: pc.Remove, SQLDigest: pc.SQLDigest, PlanDigest: pc.PlanDigest}
 

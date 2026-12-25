@@ -947,8 +947,13 @@ func TestPlanReplayerDumpPrivileges(t *testing.T) {
 	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "dump_user", Hostname: "%"}, nil, nil, nil))
 
 	const dump = "PLAN REPLAYER DUMP EXPLAIN SELECT * FROM test.dump_target"
+	const missing = "PLAN REPLAYER DUMP EXPLAIN SELECT * FROM test.no_such_table"
+	// Direct execution and PREPARE must deny DUMP before resolving the target.
+	for _, sql := range []string{dump, missing, "PLAN REPLAYER DUMP EXPLAIN SELECT NEXTVAL(test.dump_target)"} {
+		tk.MustGetErrCode(sql, mysql.ErrSpecificAccessDenied)
+		tk.MustGetErrCode("PREPARE stmt FROM '"+sql+"'", mysql.ErrSpecificAccessDenied)
+	}
 	for _, sql := range []string{
-		dump,
 		"PLAN REPLAYER DUMP EXPLAIN ANALYZE SELECT 1",
 		"PLAN REPLAYER DUMP EXPLAIN ('SELECT 1', 'SELECT 2')",
 		"PLAN REPLAYER DUMP EXPLAIN 'queries.sql'",
@@ -965,10 +970,20 @@ func TestPlanReplayerDumpPrivileges(t *testing.T) {
 	for _, priv := range []string{"CONFIG", "PROCESS"} {
 		root.MustExec("REVOKE " + priv + " ON *.* FROM dump_user")
 		tk.MustGetErrCode(dump, mysql.ErrSpecificAccessDenied)
+		tk.MustGetErrCode(missing, mysql.ErrSpecificAccessDenied)
 		root.MustExec("GRANT " + priv + " ON *.* TO dump_user")
 	}
+	tk.MustGetErrCode(missing, mysql.ErrNoSuchTable)
+	tk.MustGetErrCode("PREPARE stmt FROM '"+missing+"'", mysql.ErrNoSuchTable)
 	tk.MustQuery(dump)
 	require.NotEmpty(t, tk.Session().GetSessionVars().LastPlanReplayerToken)
+
+	// Only dumps that include a view need SHOW VIEW on that object.
+	root.MustExec("CREATE VIEW test.dump_view AS SELECT id FROM test.dump_target")
+	const dumpView = "PLAN REPLAYER DUMP EXPLAIN SELECT * FROM test.dump_view"
+	require.ErrorContains(t, tk.QueryToErr(dumpView), "SHOW VIEW command denied")
+	root.MustExec("GRANT SHOW VIEW ON test.dump_view TO dump_user")
+	tk.MustQuery(dumpView)
 }
 
 func TestConfigPrivilege(t *testing.T) {
