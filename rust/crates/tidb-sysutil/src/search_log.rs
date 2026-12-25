@@ -135,18 +135,7 @@ const COMPRESS_SUFFIX: &str = ".gz";
 
 /// Go's `os.PathError` text: `op path: errno text`.
 fn path_error(op: &str, path: &str, error: &std::io::Error) -> String {
-    let text = match error.raw_os_error() {
-        Some(errno) => {
-            let desc = nix::errno::Errno::from_raw(errno).desc();
-            let mut chars = desc.chars();
-            match chars.next() {
-                Some(first) => first.to_lowercase().chain(chars).collect(),
-                None => String::new(),
-            }
-        }
-        None => error.to_string(),
-    };
-    format!("{op} {path}: {text}")
+    format!("{op} {path}: {}", tidb_goruntime::go_syscall::errno_text(error))
 }
 
 /// Go `filepath.Dir`, `filepath.Ext` over a slash-separated path.

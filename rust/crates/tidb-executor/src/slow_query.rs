@@ -151,12 +151,7 @@ fn open_reader(path: &str, compressed: bool) -> Result<Box<dyn BufRead>, String>
 
 /// Go's `*PathError` text for a failed open or read-dir.
 fn go_open_error(path: &str, error: &std::io::Error) -> String {
-    let text = match error.kind() {
-        std::io::ErrorKind::NotFound => "no such file or directory".to_owned(),
-        std::io::ErrorKind::PermissionDenied => "permission denied".to_owned(),
-        _ => error.to_string(),
-    };
-    format!("open {path}: {text}")
+    format!("open {path}: {}", tidb_goruntime::go_syscall::errno_text(error))
 }
 
 /// Go `getFileStartTime`: the first `# Time:` among the file's first 128

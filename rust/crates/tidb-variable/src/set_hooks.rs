@@ -79,10 +79,7 @@ impl SessionVars {
     /// The variable's scope, type or `Validation` refusal.
     pub fn set_system_var(&mut self, name: &str, value: String) -> Result<(), VarError> {
         self.run_set_closures(name, &value, crate::sysvar::SCOPE_SESSION)?;
-        let truncated = self.set_system(name, value.clone())?;
-        if truncated {
-            self.warn_truncated_var(name, &value);
-        }
+        self.set_system(name, value.clone())?;
         self.append_fix_control_parse_warnings(name, &value);
         Ok(())
     }
@@ -131,14 +128,11 @@ impl SessionVars {
             &value,
             if is_global { crate::sysvar::SCOPE_GLOBAL } else { crate::sysvar::SCOPE_INSTANCE },
         )?;
-        let truncated = if is_global {
+        if is_global {
             self.set_global(name, value.clone())
         } else {
             self.set_instance(name, value.clone())
         }?;
-        if truncated {
-            self.warn_truncated_var(name, &value);
-        }
         self.append_fix_control_parse_warnings(name, &value);
         Ok(())
     }
@@ -161,14 +155,6 @@ impl SessionVars {
             _ => NoopFuncsMode::Off,
         }
     }
-
-
-
-
-
-
-
-
 
     /// Go `SysVar.Validate` (the type check, then the variable's
     /// `Validation`), and for `SET GLOBAL` the variable's `SetGlobal`, as
@@ -197,10 +183,9 @@ impl SessionVars {
         };
         let validated = definition.validate_in_scope_with_lookup(value, scope, Some(&cx));
         for warning in cx.warnings.into_inner() {
-            let level = if warning.is_error { WarningLevel::Error } else { WarningLevel::Warning };
             match warning.error {
-                Some(proto) => self.append_stmt_warning(level, proto, warning.message),
-                None => self.append_stmt_plain_warning(level, warning.message),
+                Some(proto) => self.append_stmt_warning(WarningLevel::Warning, proto, warning.message),
+                None => self.append_stmt_plain_warning(WarningLevel::Warning, warning.message),
             }
         }
         // A closure's own refusal (Go `Validation` returning an error) is the
@@ -219,39 +204,15 @@ impl SessionVars {
         // registers on the GLOBAL accessor.
         if let (Ok(validated), crate::sysvar::SCOPE_GLOBAL | crate::sysvar::SCOPE_INSTANCE) = (validated, scope) {
             match definition.set_global {
-                Some(hook) => hook(self, &validated.value)?,
+                Some(hook) => hook(self, &validated)?,
                 None => {
                     if let Some(globals) = self.globals.clone() {
-                        globals.run_set_global_hook(definition.name, &validated.value)?;
+                        globals.run_set_global_hook(definition.name, &validated)?;
                     }
                 }
             }
         }
         Ok(())
-    }
-
-    /// Go `ErrTruncatedWrongValue` (1292) for a system variable whose
-    /// assignment was clamped rather than refused.
-    ///
-    /// Every clamping site in Go -- `checkUInt64SystemVar`,
-    /// `checkInt64SystemVar`, `checkFloatSystemVar`, `checkDurationSystemVar`
-    /// in `variable.go`, and the per-variable `Validation` closures such as
-    /// `tidb_session_alias`'s -- reports the SAME pair: the variable's
-    /// registry name, and the value as ORIGINALLY assigned, not the clamped
-    /// one that got stored. So `set @@group_concat_max_len=1` stores 4 and
-    /// names `1` in the warning.
-    ///
-    /// The name comes from the registry rather than from the statement, since
-    /// Go passes `sv.Name`: `SET @@GROUP_CONCAT_MAX_LEN=1` still warns about
-    /// `group_concat_max_len`.
-    fn warn_truncated_var(&mut self, name: &str, original: &str) {
-        let reported = crate::sysvar::get_sys_var(name)
-            .map_or_else(|| name.to_ascii_lowercase(), |def| def.name.to_owned());
-        self.append_stmt_warning(
-            WarningLevel::Warning,
-            &crate::variable_errors::ERR_TRUNCATED_WRONG_VALUE,
-            tidb_datatype::types_errors::truncated_wrong_value_text(&reported, &original),
-        );
     }
 
     /// Publishes duplicate-key diagnostics after the scope-aware writer has

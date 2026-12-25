@@ -685,8 +685,6 @@ pub struct VarWarning {
     pub error: Option<&'static tidb_terror::TerrorError>,
     /// The warning text.
     pub message: String,
-    /// Go's statement error, which `SHOW WARNINGS` lists at `Error` level.
-    pub is_error: bool,
 }
 
 /// Go `SysVar.SetSession` / `SysVar.SetGlobal`: `(vars, normalizedValue)`,
@@ -699,7 +697,7 @@ pub type SetHook = fn(&mut crate::vars::SessionVars, &str) -> Result<(), crate::
 /// `ValidateFromType`, whose result is the value stored. The last argument
 /// reads sibling variables (Go's `vars`).
 pub type Validation =
-    fn(&SysVarDef, Validated, &str, u8, validation::Lookup<'_>) -> Result<Validated, ValidationError>;
+    fn(&SysVarDef, String, &str, u8, validation::Lookup<'_>) -> Result<String, ValidationError>;
 
 impl SysVarDef {
     /// A fill value for the catalog merge's output array before every slot is
@@ -1216,7 +1214,7 @@ const NOOP_GATED_VARS: &[(&str, &str)] = &[
 /// 1235 diagnostic for `name`, or `None` when `name`'s `Validation` does not
 /// consult that gate.
 #[must_use]
-pub fn noop_gated_clause(name: &str) -> Option<&'static str> {
+pub(crate) fn noop_gated_clause(name: &str) -> Option<&'static str> {
     NOOP_GATED_VARS
         .iter()
         .find(|(candidate, _)| name.eq_ignore_ascii_case(candidate))
@@ -1248,17 +1246,6 @@ pub enum ValidationError {
     /// `errors.Errorf`, whose wording IS the error (Go gives it no code, so it
     /// reports as 1105).
     Refused(String),
-}
-
-/// The outcome of validating a value: Go returns the (possibly normalized)
-/// value together with a warning it appends to the statement context, so both
-/// travel here rather than the warning being dropped.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Validated {
-    /// The value to store, which may be clamped or canonicalized.
-    pub value: String,
-    /// Whether Go appended `ErrTruncatedWrongValue` for an out-of-range input.
-    pub truncated: bool,
 }
 
 /// Go `checkTimeSystemVar`, using the supplied session location for a short
@@ -1336,7 +1323,7 @@ impl SysVarDef {
     ///
     /// Validates as `SET SESSION` does; [`Self::validate_in_scope`] is the
     /// form that distinguishes the scopes.
-    pub fn validate(&self, value: &str) -> Result<Validated, ValidationError> {
+    pub fn validate(&self, value: &str) -> Result<String, ValidationError> {
         self.validate_in_scope(value, SCOPE_SESSION)
     }
 
@@ -1356,12 +1343,12 @@ impl SysVarDef {
     #[must_use]
     pub fn validate_with_relaxed_validation(&self, value: &str, scope: u8) -> String {
         self.validate_in_scope(value, scope)
-            .map_or_else(|_| value.to_owned(), |validated| validated.value)
+            .unwrap_or_else(|_| value.to_owned())
     }
 
     /// Go `SysVar.ValidateFromType` including its `scope` argument, which only
     /// the empty-value escape hatch reads.
-    pub fn validate_in_scope(&self, value: &str, scope: u8) -> Result<Validated, ValidationError> {
+    pub fn validate_in_scope(&self, value: &str, scope: u8) -> Result<String, ValidationError> {
         self.validate_in_scope_with_lookup(value, scope, None)
     }
 
@@ -1374,10 +1361,10 @@ impl SysVarDef {
         value: &str,
         scope: u8,
         lookup: Option<&dyn VarsContext>,
-    ) -> Result<Validated, ValidationError> {
+    ) -> Result<String, ValidationError> {
         // Go `SysVar.Validate`: `ValidateFromType`, then the variable's own
         // `Validation` (`run_validation_with_lookup`).
-        let validated = self.normalize_by_type(value, scope)?;
+        let validated = self.normalize_by_type(value, scope, lookup)?;
         self.run_validation_with_lookup(validated, value, scope, lookup)
     }
 
@@ -1386,28 +1373,24 @@ impl SysVarDef {
     /// closure, and the value the closure's own warnings are decided on -- for
     /// `tidb_enable_table_partition` the two differ by construction, since the
     /// closure stores `ON` for the very assignment (`OFF`) it warns about.
-    pub fn normalize_by_type(&self, value: &str, scope: u8) -> Result<Validated, ValidationError> {
+    pub fn normalize_by_type(
+        &self,
+        value: &str,
+        scope: u8,
+        lookup: Option<&dyn VarsContext>,
+    ) -> Result<String, ValidationError> {
         if value.is_empty() && self.allows_empty_value(scope) {
-            return Ok(Validated {
-                value: String::new(),
-                truncated: false,
-            });
+            return Ok(String::new());
         }
         match self.var_type {
-            TypeFlag::Unsigned => self.check_uint64(value),
-            TypeFlag::Int => self.check_int64(value),
+            TypeFlag::Unsigned => self.check_uint64(value, lookup),
+            TypeFlag::Int => self.check_int64(value, lookup),
             TypeFlag::Bool => self.check_bool(value),
-            TypeFlag::Float => self.check_float(value),
+            TypeFlag::Float => self.check_float(value, lookup),
             TypeFlag::Enum => self.check_enum(value),
-            TypeFlag::Time => Ok(Validated {
-                value: check_time_system_var(value, tidb_datatype::SessionTimeZone::utc_ref())?,
-                truncated: false,
-            }),
-            TypeFlag::Duration => self.check_duration(value),
-            TypeFlag::Str => Ok(Validated {
-                value: value.to_owned(),
-                truncated: false,
-            }),
+            TypeFlag::Time => Ok(check_time_system_var(value, tidb_datatype::SessionTimeZone::utc_ref())?),
+            TypeFlag::Duration => self.check_duration(value, lookup),
+            TypeFlag::Str => Ok(value.to_owned()),
         }
     }
 
@@ -1422,11 +1405,11 @@ impl SysVarDef {
     /// rejected.
     fn run_validation_with_lookup(
         &self,
-        validated: Validated,
+        validated: String,
         original: &str,
         scope: u8,
         lookup: Option<&dyn VarsContext>,
-    ) -> Result<Validated, ValidationError> {
+    ) -> Result<String, ValidationError> {
         if let Some(validate) = self.validation {
             return validate(self, validated, original, scope, lookup);
         }
@@ -1442,12 +1425,9 @@ impl SysVarDef {
     }
 
     /// Go `checkUInt64SystemVar`.
-    fn check_uint64(&self, value: &str) -> Result<Validated, ValidationError> {
+    fn check_uint64(&self, value: &str, lookup: validation::Lookup<'_>) -> Result<String, ValidationError> {
         if self.allow_auto_value && value == "-1" {
-            return Ok(Validated {
-                value: value.to_owned(),
-                truncated: false,
-            });
+            return Ok(value.to_owned());
         }
         if value.is_empty() {
             return Err(ValidationError::WrongType);
@@ -1458,10 +1438,8 @@ impl SysVarDef {
             value
                 .parse::<i64>()
                 .map_err(|_| ValidationError::WrongType)?;
-            return Ok(Validated {
-                value: self.min_value.to_string(),
-                truncated: true,
-            });
+            validation::warn_truncated(self, value, lookup);
+            return Ok(self.min_value.to_string());
         }
         // Go `strconv.ParseUint` takes no sign: `'+5'` is a type error.
         if value.starts_with('+') {
@@ -1469,92 +1447,57 @@ impl SysVarDef {
         }
         let parsed: u64 = value.parse().map_err(|_| ValidationError::WrongType)?;
         if parsed < self.min_value as u64 {
-            return Ok(Validated {
-                value: self.min_value.to_string(),
-                truncated: true,
-            });
+            validation::warn_truncated(self, value, lookup);
+            return Ok(self.min_value.to_string());
         }
         if parsed > self.max_value {
-            return Ok(Validated {
-                value: self.max_value.to_string(),
-                truncated: true,
-            });
+            validation::warn_truncated(self, value, lookup);
+            return Ok(self.max_value.to_string());
         }
-        Ok(Validated {
-            value: value.to_owned(),
-            truncated: false,
-        })
+        Ok(value.to_owned())
     }
 
     /// Go `checkInt64SystemVar`.
-    fn check_int64(&self, value: &str) -> Result<Validated, ValidationError> {
+    fn check_int64(&self, value: &str, lookup: validation::Lookup<'_>) -> Result<String, ValidationError> {
         if self.allow_auto_value && value == "-1" {
-            return Ok(Validated {
-                value: value.to_owned(),
-                truncated: false,
-            });
+            return Ok(value.to_owned());
         }
         let parsed: i64 = value.parse().map_err(|_| ValidationError::WrongType)?;
         if parsed < self.min_value {
-            return Ok(Validated {
-                value: self.min_value.to_string(),
-                truncated: true,
-            });
+            validation::warn_truncated(self, value, lookup);
+            return Ok(self.min_value.to_string());
         }
         if parsed > self.max_value as i64 {
-            return Ok(Validated {
-                value: self.max_value.to_string(),
-                truncated: true,
-            });
+            validation::warn_truncated(self, value, lookup);
+            return Ok(self.max_value.to_string());
         }
-        Ok(Validated {
-            value: value.to_owned(),
-            truncated: false,
-        })
+        Ok(value.to_owned())
     }
 
     /// Go `checkBoolSystemVar`.
-    fn check_bool(&self, value: &str) -> Result<Validated, ValidationError> {
+    fn check_bool(&self, value: &str) -> Result<String, ValidationError> {
         if value.eq_ignore_ascii_case("ON") {
-            return Ok(Validated {
-                value: "ON".to_owned(),
-                truncated: false,
-            });
+            return Ok("ON".to_owned());
         }
         if value.eq_ignore_ascii_case("OFF") {
-            return Ok(Validated {
-                value: "OFF".to_owned(),
-                truncated: false,
-            });
+            return Ok("OFF".to_owned());
         }
         if let Ok(parsed) = value.parse::<i64>() {
             // Two conversion rules: the default accepts only 0 and 1, while a
             // subset converts any negative integer to ON.
             if self.auto_convert_negative_bool {
                 if parsed == 1 || parsed < 0 {
-                    return Ok(Validated {
-                        value: "ON".to_owned(),
-                        truncated: false,
-                    });
+                    return Ok("ON".to_owned());
                 }
                 if parsed == 0 {
-                    return Ok(Validated {
-                        value: "OFF".to_owned(),
-                        truncated: false,
-                    });
+                    return Ok("OFF".to_owned());
                 }
             } else {
                 if parsed == 0 {
-                    return Ok(Validated {
-                        value: "OFF".to_owned(),
-                        truncated: false,
-                    });
+                    return Ok("OFF".to_owned());
                 }
                 if parsed == 1 {
-                    return Ok(Validated {
-                        value: "ON".to_owned(),
-                        truncated: false,
-                    });
+                    return Ok("ON".to_owned());
                 }
             }
         }
@@ -1563,20 +1506,17 @@ impl SysVarDef {
 
     /// Go `checkEnumSystemVar`: the value may be a name or its ordinal
     /// position, so `0` selects the first possible value.
-    fn check_enum(&self, value: &str) -> Result<Validated, ValidationError> {
+    fn check_enum(&self, value: &str) -> Result<String, ValidationError> {
         for (index, candidate) in self.possible_values.iter().enumerate() {
             if value.eq_ignore_ascii_case(candidate) || value == index.to_string() {
-                return Ok(Validated {
-                    value: (*candidate).to_owned(),
-                    truncated: false,
-                });
+                return Ok((*candidate).to_owned());
             }
         }
         Err(ValidationError::WrongValue)
     }
 
     /// Go `checkFloatSystemVar`.
-    fn check_float(&self, value: &str) -> Result<Validated, ValidationError> {
+    fn check_float(&self, value: &str, lookup: validation::Lookup<'_>) -> Result<String, ValidationError> {
         if value.is_empty() {
             return Err(ValidationError::WrongType);
         }
@@ -1585,44 +1525,30 @@ impl SysVarDef {
         let parsed = tidb_goruntime::go_strconv::parse_float64(value)
             .map_err(|_| ValidationError::WrongType)?;
         if parsed < self.min_value as f64 {
-            return Ok(Validated {
-                value: self.min_value.to_string(),
-                truncated: true,
-            });
+            validation::warn_truncated(self, value, lookup);
+            return Ok(self.min_value.to_string());
         }
         if parsed > self.max_value as f64 {
-            return Ok(Validated {
-                value: self.max_value.to_string(),
-                truncated: true,
-            });
+            validation::warn_truncated(self, value, lookup);
+            return Ok(self.max_value.to_string());
         }
-        Ok(Validated {
-            value: value.to_owned(),
-            truncated: false,
-        })
+        Ok(value.to_owned())
     }
 
     /// Go `checkDurationSystemVar`: parse `time.Duration`, clamp to the
     /// configured nanosecond range, and render through `Duration.String()`.
-    fn check_duration(&self, value: &str) -> Result<Validated, ValidationError> {
+    fn check_duration(&self, value: &str, lookup: validation::Lookup<'_>) -> Result<String, ValidationError> {
         let parsed = tidb_config_configtypes::parse_duration(value)
             .map_err(|_| ValidationError::WrongType)?;
         if parsed < self.min_value {
-            return Ok(Validated {
-                value: tidb_model::go_duration::format_go_duration(self.min_value),
-                truncated: true,
-            });
+            validation::warn_truncated(self, value, lookup);
+            return Ok(tidb_model::go_duration::format_go_duration(self.min_value));
         }
         if parsed >= 0 && (parsed as u64) > self.max_value {
-            return Ok(Validated {
-                value: tidb_model::go_duration::format_go_duration(self.max_value as i64),
-                truncated: true,
-            });
+            validation::warn_truncated(self, value, lookup);
+            return Ok(tidb_model::go_duration::format_go_duration(self.max_value as i64));
         }
-        Ok(Validated {
-            value: tidb_model::go_duration::format_go_duration(parsed),
-            truncated: false,
-        })
+        Ok(tidb_model::go_duration::format_go_duration(parsed))
     }
 }
 
@@ -1940,6 +1866,29 @@ mod variable_core_tests {
 
 #[cfg(test)]
 mod tests {
+    /// A context that keeps the warnings a validation appends.
+    #[derive(Default)]
+    struct Warnings(std::cell::RefCell<Vec<VarWarning>>);
+
+    impl VarsContext for Warnings {
+        fn read(&self, _name: &str) -> Option<String> {
+            None
+        }
+
+        fn append_warning(&self, warning: VarWarning) {
+            self.0.borrow_mut().push(warning);
+        }
+    }
+
+    /// The validated value, and whether validating it appended Go's
+    /// `ErrTruncatedWrongValue` for this variable and this text.
+    fn truncated(def: &SysVarDef, value: &str) -> (String, bool) {
+        let cx = Warnings::default();
+        let validated = def.validate_in_scope_with_lookup(value, SCOPE_GLOBAL, Some(&cx)).unwrap();
+        let text = tidb_datatype::types_errors::truncated_wrong_value_text(&def.name, &value);
+        (validated, cx.0.into_inner().iter().any(|warning| warning.message == text))
+    }
+
     /// The lookup cache is keyed by the name's address but answers only for
     /// the name the registry holds there: a buffer reused for another name
     /// at the same address resolves to that name.
@@ -2001,7 +1950,7 @@ mod tests {
                             definition.name
                         )
                     });
-                assert_eq!(validated.value, definition.value, "{}", definition.name);
+                assert_eq!(validated, definition.value, "{}", definition.name);
             }
             if definition.has_global_scope() && !definition.is_read_only() {
                 let validated = definition
@@ -2009,7 +1958,7 @@ mod tests {
                     .unwrap_or_else(|error| {
                         panic!("global default rejected for {}: {error:?}", definition.name)
                     });
-                assert_eq!(validated.value, definition.value, "{}", definition.name);
+                assert_eq!(validated, definition.value, "{}", definition.name);
             }
         }
     }
@@ -2040,16 +1989,16 @@ mod tests {
     #[test]
     fn sql_select_limit() {
         let sv = get_sys_var("sql_select_limit").unwrap();
-        assert_eq!(sv.validate("-10").unwrap().value, "0");
-        assert_eq!(sv.validate("9999").unwrap().value, "9999");
+        assert_eq!(sv.validate("-10").unwrap(), "0");
+        assert_eq!(sv.validate("9999").unwrap(), "9999");
     }
 
     /// Transcreated from Go `TestMaxExecutionTime`.
     #[test]
     fn max_execution_time() {
         let sv = get_sys_var("max_execution_time").unwrap();
-        assert_eq!(sv.validate("-10").unwrap().value, "0");
-        assert_eq!(sv.validate("99999").unwrap().value, "99999");
+        assert_eq!(sv.validate("-10").unwrap(), "0");
+        assert_eq!(sv.validate("99999").unwrap(), "99999");
     }
 
     /// Go master `TestVarsutil`'s bb80c86a127 case: a GLOBAL | SESSION
@@ -2081,8 +2030,8 @@ mod tests {
         assert_eq!(sv.scope, SCOPE_GLOBAL | SCOPE_SESSION);
         assert_eq!(sv.value, "0");
         assert!(crate::hint_updatable_vars::is_hint_updatable_verified("tidb_dml_max_execution_time"));
-        assert_eq!(sv.validate("-10").unwrap().value, "0");
-        assert_eq!(sv.validate("99999").unwrap().value, "99999");
+        assert_eq!(sv.validate("-10").unwrap(), "0");
+        assert_eq!(sv.validate("99999").unwrap(), "99999");
         let mut vars = crate::vars::SessionVars::default();
         vars.set_system("tidb_dml_max_execution_time", "99999".to_owned()).unwrap();
         assert_eq!(vars.dml_max_execution_time(), 99999);
@@ -2093,9 +2042,9 @@ mod tests {
     #[test]
     fn net_buffer_length_validation_matches_go() {
         let sv = get_sys_var("net_buffer_length").unwrap();
-        assert_eq!(sv.validate("1").unwrap().value, "1024");
-        assert_eq!(sv.validate("10485760").unwrap().value, "1048576");
-        assert_eq!(sv.validate("524288").unwrap().value, "524288");
+        assert_eq!(sv.validate("1").unwrap(), "1024");
+        assert_eq!(sv.validate("10485760").unwrap(), "1048576");
+        assert_eq!(sv.validate("524288").unwrap(), "524288");
     }
 
     /// Transcreated from Go `TestTiDBBatchPendingTiFlashCount`: unsigned
@@ -2104,7 +2053,7 @@ mod tests {
     fn compute_topology_batch_dispatch_policy_rejects_invalid_names() {
         let sv = get_sys_var("tiflash_compute_dispatch_policy").unwrap();
         for valid in ["consistent_hash", "round_robin"] {
-            assert_eq!(sv.validate(valid).unwrap().value, valid);
+            assert_eq!(sv.validate(valid).unwrap(), valid);
         }
         for invalid in ["ROUND_ROBIN", " consistent_hash", "random", ""] {
             assert_eq!(sv.validate(invalid), Err(ValidationError::Refused(format!(
@@ -2116,8 +2065,8 @@ mod tests {
     #[test]
     fn batch_pending_tiflash_count_validation_matches_go() {
         let sv = get_sys_var("tidb_batch_pending_tiflash_count").unwrap();
-        assert_eq!(sv.validate("-10").unwrap().value, "0");
-        assert_eq!(sv.validate("9999").unwrap().value, "9999");
+        assert_eq!(sv.validate("-10").unwrap(), "0");
+        assert_eq!(sv.validate("9999").unwrap(), "9999");
         assert_eq!(sv.validate("1.5"), Err(ValidationError::WrongType));
     }
 
@@ -2134,8 +2083,8 @@ mod tests {
             "tiflash_mem_quota_query_per_node",
         ] {
             let sv = get_sys_var(name).unwrap();
-            assert_eq!(sv.validate("-10").unwrap().value, "-1", "{name}");
-            assert_eq!(sv.validate("100").unwrap().value, "100", "{name}");
+            assert_eq!(sv.validate("-10").unwrap(), "-1", "{name}");
+            assert_eq!(sv.validate("100").unwrap(), "100", "{name}");
             assert!(sv.validate("9223372036854775808").is_err(), "{name}");
         }
     }
@@ -2145,7 +2094,7 @@ mod tests {
     #[test]
     fn tiflash_query_spill_ratio_validation_matches_go() {
         let sv = get_sys_var("tiflash_query_spill_ratio").unwrap();
-        assert_eq!(sv.validate("-10").unwrap().value, "0");
+        assert_eq!(sv.validate("-10").unwrap(), "0");
         assert_eq!(
             sv.validate("100"),
             Err(ValidationError::Refused(
@@ -2158,7 +2107,7 @@ mod tests {
                 "The valid value of tidb_tiflash_auto_spill_ratio is between 0 and 0.85".into()
             ))
         );
-        assert_eq!(sv.validate("0.85").unwrap().value, "0.85");
+        assert_eq!(sv.validate("0.85").unwrap(), "0.85");
     }
 
     /// Transcreated from Go `TestTiFlashHashJoinVersion`: only the legacy and
@@ -2185,10 +2134,10 @@ mod tests {
         let sv = get_sys_var("tidb_mem_quota_query").unwrap();
         for scope in [SCOPE_GLOBAL, SCOPE_SESSION] {
             assert_eq!(
-                sv.validate_in_scope("33554432", scope).unwrap().value,
+                sv.validate_in_scope("33554432", scope).unwrap(),
                 "33554432"
             );
-            assert_eq!(sv.validate_in_scope("-2", scope).unwrap().value, "-1");
+            assert_eq!(sv.validate_in_scope("-2", scope).unwrap(), "-1");
         }
     }
 
@@ -2199,17 +2148,15 @@ mod tests {
         let sv = get_sys_var("tidb_query_log_max_len").unwrap();
         assert_eq!(
             sv.validate_in_scope("33554432", SCOPE_GLOBAL)
-                .unwrap()
-                .value,
+                .unwrap(),
             "33554432"
         );
         assert_eq!(
             sv.validate_in_scope("1073741825", SCOPE_GLOBAL)
-                .unwrap()
-                .value,
+                .unwrap(),
             "1073741824"
         );
-        assert_eq!(sv.validate_in_scope("-2", SCOPE_GLOBAL).unwrap().value, "0");
+        assert_eq!(sv.validate_in_scope("-2", SCOPE_GLOBAL).unwrap(), "0");
     }
 
     /// Transcreated from Go `TestTiDBCommitterConcurrency`: the global
@@ -2218,14 +2165,14 @@ mod tests {
     fn committer_concurrency_validation_matches_go() {
         let sv = get_sys_var("tidb_committer_concurrency").unwrap();
         assert_eq!(
-            sv.validate_in_scope("1024", SCOPE_GLOBAL).unwrap().value,
+            sv.validate_in_scope("1024", SCOPE_GLOBAL).unwrap(),
             "1024"
         );
         assert_eq!(
-            sv.validate_in_scope("10001", SCOPE_GLOBAL).unwrap().value,
+            sv.validate_in_scope("10001", SCOPE_GLOBAL).unwrap(),
             "10000"
         );
-        assert_eq!(sv.validate_in_scope("0", SCOPE_GLOBAL).unwrap().value, "1");
+        assert_eq!(sv.validate_in_scope("0", SCOPE_GLOBAL).unwrap(), "1");
     }
 
     /// Transcreated from Go `TestTiDBDDLFlashbackConcurrency`: the global
@@ -2234,14 +2181,14 @@ mod tests {
     fn ddl_flashback_concurrency_validation_matches_go() {
         let sv = get_sys_var("tidb_ddl_flashback_concurrency").unwrap();
         assert_eq!(
-            sv.validate_in_scope("128", SCOPE_GLOBAL).unwrap().value,
+            sv.validate_in_scope("128", SCOPE_GLOBAL).unwrap(),
             "128"
         );
         assert_eq!(
-            sv.validate_in_scope("257", SCOPE_GLOBAL).unwrap().value,
+            sv.validate_in_scope("257", SCOPE_GLOBAL).unwrap(),
             "256"
         );
-        assert_eq!(sv.validate_in_scope("0", SCOPE_GLOBAL).unwrap().value, "1");
+        assert_eq!(sv.validate_in_scope("0", SCOPE_GLOBAL).unwrap(), "1");
     }
 
     /// Transcreated from Go `TestDDLWorkers`: both DDL reorg controls clamp
@@ -2253,39 +2200,35 @@ mod tests {
         assert_eq!(
             workers
                 .validate_in_scope("-100", SCOPE_GLOBAL)
-                .unwrap()
-                .value,
+                .unwrap(),
             "1"
         );
         assert_eq!(
             workers
                 .validate_in_scope("1234", SCOPE_GLOBAL)
-                .unwrap()
-                .value,
+                .unwrap(),
             "256"
         );
         assert_eq!(
             workers
                 .validate_in_scope("100", SCOPE_GLOBAL)
-                .unwrap()
-                .value,
+                .unwrap(),
             "100"
         );
 
         let batch = get_sys_var("tidb_ddl_reorg_batch_size").unwrap();
         assert_eq!(
-            batch.validate_in_scope("10", SCOPE_GLOBAL).unwrap().value,
+            batch.validate_in_scope("10", SCOPE_GLOBAL).unwrap(),
             "32"
         );
         assert_eq!(
             batch
                 .validate_in_scope("999999", SCOPE_GLOBAL)
-                .unwrap()
-                .value,
+                .unwrap(),
             "10240"
         );
         assert_eq!(
-            batch.validate_in_scope("100", SCOPE_GLOBAL).unwrap().value,
+            batch.validate_in_scope("100", SCOPE_GLOBAL).unwrap(),
             "100"
         );
     }
@@ -2300,14 +2243,13 @@ mod tests {
         ] {
             let sv = get_sys_var(name).unwrap();
             assert_eq!(
-                sv.validate_in_scope("16:11", SCOPE_GLOBAL).unwrap().value,
+                sv.validate_in_scope("16:11", SCOPE_GLOBAL).unwrap(),
                 "16:11 +0000",
                 "{name}"
             );
             assert_eq!(
                 sv.validate_in_scope("16:11 +0000", SCOPE_GLOBAL)
-                    .unwrap()
-                    .value,
+                    .unwrap(),
                 "16:11 +0000",
                 "{name}"
             );
@@ -2320,25 +2262,22 @@ mod tests {
 
     /// Transcreated from Go `TestTiDBServerMemoryLimitSessMinSize`: byte
     /// suffixes are converted to decimal bytes and positive values below 128
-    /// are clamped with the truncation flag.
+    /// are clamped with a truncation warning.
     #[test]
     fn server_memory_limit_session_min_size_validation_matches_go() {
         let sv = get_sys_var("tidb_server_memory_limit_sess_min_size").unwrap();
-        let small = sv.validate("100").unwrap();
-        assert_eq!(small.value, "128");
-        assert!(small.truncated);
-        assert_eq!(sv.validate("123456").unwrap().value, "123456");
-        assert_eq!(sv.validate("123MB").unwrap().value, "128974848");
+        assert_eq!(truncated(sv, "100"), ("128".to_owned(), true));
+        assert_eq!(sv.validate("123456").unwrap(), "123456");
+        assert_eq!(sv.validate("123MB").unwrap(), "128974848");
         assert_eq!(
-            sv.validate("18446744073709551615").unwrap().value,
+            sv.validate("18446744073709551615").unwrap(),
             "18446744073709551615"
         );
-        assert_eq!(sv.validate("700MBaa"), Err(ValidationError::WrongType));
-        for invalid in ["32b", "32kb", "32.5KiB", "1e2KiB"] {
+        // Go answers `strconv.ParseUint`'s own error.
+        for invalid in ["700MBaa", "32b", "32kb", "32.5KiB", "1e2KiB"] {
             assert_eq!(
                 sv.validate(invalid),
-                Err(ValidationError::WrongType),
-                "{invalid}"
+                Err(ValidationError::Refused(format!("strconv.ParseUint: parsing \"{invalid}\": invalid syntax"))),
             );
         }
     }
@@ -2349,15 +2288,13 @@ mod tests {
     #[test]
     fn server_memory_limit_validation_matches_go() {
         let sv = get_sys_var("tidb_server_memory_limit").unwrap();
-        let small = sv.validate("100MB").unwrap();
-        assert_eq!(small.value, "512MB");
-        assert!(small.truncated);
-        assert_eq!(sv.validate("0").unwrap().value, "0");
+        assert_eq!(truncated(sv, "100MB"), ("512MB".to_owned(), true));
+        assert_eq!(sv.validate("0").unwrap(), "0");
         assert_eq!(
-            sv.validate("18446744073709551615").unwrap().value,
+            sv.validate("18446744073709551615").unwrap(),
             "18446744073709551615"
         );
-        assert_eq!(sv.validate("1073741824").unwrap().value, "1073741824");
+        assert_eq!(sv.validate("1073741824").unwrap(), "1073741824");
         match sv.validate("123aaa123") {
             Err(ValidationError::SqlError(error)) => {
                 assert_eq!(
@@ -2387,9 +2324,9 @@ mod tests {
     #[test]
     fn server_memory_limit_gc_trigger_validation_matches_go() {
         let sv = get_sys_var("tidb_server_memory_limit_gc_trigger").unwrap();
-        assert_eq!(sv.validate("0.8").unwrap().value, "0.8");
-        assert_eq!(sv.validate("90%").unwrap().value, "0.9");
-        assert_eq!(sv.validate("99%").unwrap().value, "0.99");
+        assert_eq!(sv.validate("0.8").unwrap(), "0.8");
+        assert_eq!(sv.validate("90%").unwrap(), "0.9");
+        assert_eq!(sv.validate("99%").unwrap(), "0.99");
         assert!(matches!(
             sv.validate("0.51"),
             Err(ValidationError::Refused(message))
@@ -2399,8 +2336,7 @@ mod tests {
             |name: &str| (name == "tidb_gogc_tuner_threshold").then(|| "0.4".to_owned());
         assert_eq!(
             sv.validate_in_scope_with_lookup("51%", SCOPE_GLOBAL, Some(&threshold_low))
-                .unwrap()
-                .value,
+                .unwrap(),
             "0.51"
         );
         for value in ["100%", "101%"] {
@@ -2424,17 +2360,15 @@ mod tests {
     }
 
     /// Transcreated from Go `TestTimestamp`: values below the minimum clamp
-    /// with the truncation flag, values above the Int32 maximum are rejected,
+    /// with a truncation warning, values above the Int32 maximum are rejected,
     /// and the upper bound itself remains valid.
     #[test]
     fn timestamp_validation_matches_go() {
         let sv = get_sys_var("timestamp").unwrap();
-        let truncated = sv.validate("-5").unwrap();
-        assert_eq!(truncated.value, "0");
-        assert!(truncated.truncated);
+        assert_eq!(truncated(sv, "-5"), ("0".to_owned(), true));
         assert_eq!(sv.validate("3147483698"), Err(ValidationError::WrongValue));
         assert_eq!(sv.validate("2147483648"), Err(ValidationError::WrongValue));
-        assert_eq!(sv.validate("2147483647").unwrap().value, "2147483647");
+        assert_eq!(sv.validate("2147483647").unwrap(), "2147483647");
     }
 
     /// Transcreated from Go `TestTiFlashMaxBytes`: these carry
@@ -2448,8 +2382,8 @@ mod tests {
             "tidb_max_bytes_before_tiflash_external_sort",
         ] {
             let sv = get_sys_var(name).unwrap();
-            assert_eq!(sv.validate("-10").unwrap().value, "-1", "{name}");
-            assert_eq!(sv.validate("100").unwrap().value, "100", "{name}");
+            assert_eq!(sv.validate("-10").unwrap(), "-1", "{name}");
+            assert_eq!(sv.validate("100").unwrap(), "100", "{name}");
             // i64::MAX + 1 is out of the Int64 range, so it cannot convert.
             assert_eq!(
                 sv.validate("9223372036854775808"),
@@ -2465,9 +2399,9 @@ mod tests {
     #[test]
     fn tidb_multi_statement_mode() {
         let sv = get_sys_var("tidb_multi_statement_mode").unwrap();
-        assert_eq!(sv.validate("on").unwrap().value, "ON");
-        assert_eq!(sv.validate("0").unwrap().value, "OFF");
-        assert_eq!(sv.validate("Warn").unwrap().value, "WARN");
+        assert_eq!(sv.validate("on").unwrap(), "ON");
+        assert_eq!(sv.validate("0").unwrap(), "OFF");
+        assert_eq!(sv.validate("Warn").unwrap(), "WARN");
     }
 
     /// Go `TestSecureAuth`: the compatibility switch permanently rejects
@@ -2476,7 +2410,7 @@ mod tests {
     fn secure_auth_rejects_off_and_accepts_on() {
         let sv = get_sys_var("secure_auth").unwrap();
         assert_eq!(sv.validate("OFF"), Err(ValidationError::WrongValue));
-        assert_eq!(sv.validate("ON").unwrap().value, "ON");
+        assert_eq!(sv.validate("ON").unwrap(), "ON");
     }
 
     #[test]
@@ -2491,8 +2425,7 @@ mod tests {
             get_sys_var("tidb_capture_plan_baselines")
                 .unwrap()
                 .validate_in_scope("", SCOPE_GLOBAL)
-                .unwrap()
-                .value,
+                .unwrap(),
             ""
         );
     }
@@ -2503,8 +2436,8 @@ mod tests {
     #[test]
     fn read_consistency_whitelist_matches_go() {
         let sv = get_sys_var("tidb_read_consistency").unwrap();
-        assert_eq!(sv.validate("strict").unwrap().value, "strict");
-        assert_eq!(sv.validate("WEAK").unwrap().value, "WEAK");
+        assert_eq!(sv.validate("strict").unwrap(), "strict");
+        assert_eq!(sv.validate("WEAK").unwrap(), "WEAK");
         assert_eq!(sv.validate("bogus"), Err(ValidationError::WrongType));
         assert_eq!(sv.validate(""), Err(ValidationError::WrongType));
     }
@@ -2522,10 +2455,9 @@ mod tests {
             allow_auto_value: true,
             ..SysVarDef::PLACEHOLDER
         };
-        assert_eq!(int.validate("301").unwrap().value, "300");
-        assert!(int.validate("301").unwrap().truncated);
-        assert_eq!(int.validate("5").unwrap().value, "10");
-        assert_eq!(int.validate("-1").unwrap().value, "-1");
+        assert_eq!(truncated(&int, "301"), ("300".to_owned(), true));
+        assert_eq!(int.validate("5").unwrap(), "10");
+        assert_eq!(int.validate("-1").unwrap(), "-1");
         assert_eq!(int.validate("oN"), Err(ValidationError::WrongType));
 
         let unsigned = SysVarDef {
@@ -2535,10 +2467,10 @@ mod tests {
             allow_auto_value: true,
             ..int
         };
-        assert_eq!(unsigned.validate("301").unwrap().value, "300");
-        assert_eq!(unsigned.validate("-301").unwrap().value, "10");
+        assert_eq!(unsigned.validate("301").unwrap(), "300");
+        assert_eq!(unsigned.validate("-301").unwrap(), "10");
         assert_eq!(unsigned.validate("-ERR"), Err(ValidationError::WrongType));
-        assert_eq!(unsigned.validate("-1").unwrap().value, "-1");
+        assert_eq!(unsigned.validate("-1").unwrap(), "-1");
 
         let float = SysVarDef {
             var_type: TypeFlag::Float,
@@ -2546,8 +2478,8 @@ mod tests {
             max_value: 7,
             ..SysVarDef::PLACEHOLDER
         };
-        assert_eq!(float.validate("1.1").unwrap().value, "2");
-        assert_eq!(float.validate("22").unwrap().value, "7");
+        assert_eq!(float.validate("1.1").unwrap(), "2");
+        assert_eq!(float.validate("22").unwrap(), "7");
         assert_eq!(float.validate("stringval"), Err(ValidationError::WrongType));
 
         let boolean = SysVarDef {
@@ -2555,9 +2487,9 @@ mod tests {
             auto_convert_negative_bool: true,
             ..SysVarDef::PLACEHOLDER
         };
-        assert_eq!(boolean.validate("0").unwrap().value, "OFF");
-        assert_eq!(boolean.validate("1").unwrap().value, "ON");
-        assert_eq!(boolean.validate("-1").unwrap().value, "ON");
+        assert_eq!(boolean.validate("0").unwrap(), "OFF");
+        assert_eq!(boolean.validate("1").unwrap(), "ON");
+        assert_eq!(boolean.validate("-1").unwrap(), "ON");
         assert_eq!(boolean.validate("0.000"), Err(ValidationError::WrongValue));
 
         let enumeration = SysVarDef {
@@ -2565,8 +2497,8 @@ mod tests {
             possible_values: &["OFF", "ON", "AUTO"],
             ..SysVarDef::PLACEHOLDER
         };
-        assert_eq!(enumeration.validate("oFf").unwrap().value, "OFF");
-        assert_eq!(enumeration.validate("2").unwrap().value, "AUTO");
+        assert_eq!(enumeration.validate("oFf").unwrap(), "OFF");
+        assert_eq!(enumeration.validate("2").unwrap(), "AUTO");
         assert_eq!(
             enumeration.validate("randomstring"),
             Err(ValidationError::WrongValue)
@@ -2608,8 +2540,8 @@ mod tests {
             var_type: TypeFlag::Time,
             ..SysVarDef::PLACEHOLDER
         };
-        assert_eq!(time.validate("23:59 +0000").unwrap().value, "23:59 +0000");
-        assert_eq!(time.validate("3:00 +0000").unwrap().value, "03:00 +0000");
+        assert_eq!(time.validate("23:59 +0000").unwrap(), "23:59 +0000");
+        assert_eq!(time.validate("3:00 +0000").unwrap(), "03:00 +0000");
         // Go `checkTimeSystemVar` returns `time.ParseInLocation`'s own error.
         assert_eq!(
             time.validate("0.000"),
@@ -2625,8 +2557,8 @@ mod tests {
             ..SysVarDef::PLACEHOLDER
         };
         assert_eq!(duration.validate("1hr"), Err(ValidationError::WrongType));
-        assert_eq!(duration.validate("1ms").unwrap().value, "1s");
-        assert_eq!(duration.validate("2h10m").unwrap().value, "1h0m0s");
+        assert_eq!(duration.validate("1ms").unwrap(), "1s");
+        assert_eq!(duration.validate("2h10m").unwrap(), "1h0m0s");
     }
 
     /// Go `TestValidate`'s fallback-engine matrix: only TiFlash is accepted,
@@ -2636,14 +2568,11 @@ mod tests {
         let sv = get_sys_var(tidb_vardef::tidb_vars::TIDB_ALLOW_FALLBACK_TO_TIKV).unwrap();
         assert_eq!(
             sv.validate(""),
-            Ok(Validated {
-                value: String::new(),
-                truncated: false,
-            })
+            Ok(String::new())
         );
-        assert_eq!(sv.validate("tiflash").unwrap().value, "tiflash");
-        assert_eq!(sv.validate("  tiflash  ").unwrap().value, "tiflash");
-        assert_eq!(sv.validate("tiflash,tiflash").unwrap().value, "tiflash");
+        assert_eq!(sv.validate("tiflash").unwrap(), "tiflash");
+        assert_eq!(sv.validate("  tiflash  ").unwrap(), "tiflash");
+        assert_eq!(sv.validate("tiflash,tiflash").unwrap(), "tiflash");
         for value in ["tikv", "tidb", "tiflash,tikv,tidb"] {
             assert_eq!(
                 sv.validate(value),
@@ -2750,10 +2679,10 @@ mod tests {
     #[test]
     fn mpp_exchange_compression_mode_whitelist_matches_go() {
         let sv = get_sys_var("mpp_exchange_compression_mode").unwrap();
-        assert_eq!(sv.validate("UNSPECIFIED").unwrap().value, "UNSPECIFIED");
-        assert_eq!(sv.validate("fast").unwrap().value, "fast");
+        assert_eq!(sv.validate("UNSPECIFIED").unwrap(), "UNSPECIFIED");
+        assert_eq!(sv.validate("fast").unwrap(), "fast");
         assert_eq!(
-            sv.validate("HIGH_COMPRESSION").unwrap().value,
+            sv.validate("HIGH_COMPRESSION").unwrap(),
             "HIGH_COMPRESSION"
         );
         let refused = sv.validate("bogus");
@@ -2776,15 +2705,12 @@ mod tests {
     fn init_connect_value_must_parse_as_sql_like_go() {
         let sv = get_sys_var("init_connect").unwrap();
         assert_eq!(
-            sv.validate("SET autocommit = 1").unwrap().value,
+            sv.validate("SET autocommit = 1").unwrap(),
             "SET autocommit = 1"
         );
         assert_eq!(
             sv.validate(""),
-            Ok(Validated {
-                value: String::new(),
-                truncated: false
-            })
+            Ok(String::new())
         );
         assert_eq!(
             sv.validate("THIS IS NOT SQL ~~~"),
@@ -2798,10 +2724,10 @@ mod tests {
     #[test]
     fn mpp_version_whitelist_matches_go() {
         let sv = get_sys_var("mpp_version").unwrap();
-        assert_eq!(sv.validate("UNSPECIFIED").unwrap().value, "UNSPECIFIED");
-        assert_eq!(sv.validate("0").unwrap().value, "0");
-        assert_eq!(sv.validate("3").unwrap().value, "3");
-        assert_eq!(sv.validate("-1").unwrap().value, "-1");
+        assert_eq!(sv.validate("UNSPECIFIED").unwrap(), "UNSPECIFIED");
+        assert_eq!(sv.validate("0").unwrap(), "0");
+        assert_eq!(sv.validate("3").unwrap(), "3");
+        assert_eq!(sv.validate("-1").unwrap(), "-1");
         match sv.validate("4") {
             Err(ValidationError::Refused(message)) => {
                 assert!(
@@ -2826,8 +2752,8 @@ mod tests {
     #[test]
     fn mem_arbitrator_validations_match_go() {
         let mode = get_sys_var("tidb_mem_arbitrator_mode").unwrap();
-        assert_eq!(mode.validate("STANDARD").unwrap().value, "standard");
-        assert_eq!(mode.validate("disable").unwrap().value, "disable");
+        assert_eq!(mode.validate("STANDARD").unwrap(), "standard");
+        assert_eq!(mode.validate("disable").unwrap(), "disable");
         assert!(matches!(
             mode.validate("bogus"),
             Err(ValidationError::Refused(_))
@@ -2835,7 +2761,7 @@ mod tests {
 
         let wait_averse = get_sys_var("tidb_mem_arbitrator_wait_averse").unwrap();
         for ok in ["0", "1", "nolimit"] {
-            assert_eq!(wait_averse.validate(ok).unwrap().value, ok);
+            assert_eq!(wait_averse.validate(ok).unwrap(), ok);
         }
         assert!(matches!(
             wait_averse.validate("2"),
@@ -2843,8 +2769,8 @@ mod tests {
         ));
 
         let reserved = get_sys_var("tidb_mem_arbitrator_query_reserved").unwrap();
-        assert_eq!(reserved.validate("0").unwrap().value, "0");
-        assert_eq!(reserved.validate("2").unwrap().value, "2");
+        assert_eq!(reserved.validate("0").unwrap(), "0");
+        assert_eq!(reserved.validate("2").unwrap(), "2");
         assert!(matches!(
             reserved.validate("1"),
             Err(ValidationError::Refused(_))
@@ -2857,11 +2783,11 @@ mod tests {
         }
 
         let soft_limit = get_sys_var("tidb_mem_arbitrator_soft_limit").unwrap();
-        assert_eq!(soft_limit.validate("0").unwrap().value, "0");
-        assert_eq!(soft_limit.validate("AUTO").unwrap().value, "auto");
-        assert_eq!(soft_limit.validate("0.8").unwrap().value, "0.8");
-        assert_eq!(soft_limit.validate("1").unwrap().value, "1");
-        assert_eq!(soft_limit.validate("2").unwrap().value, "2");
+        assert_eq!(soft_limit.validate("0").unwrap(), "0");
+        assert_eq!(soft_limit.validate("AUTO").unwrap(), "auto");
+        assert_eq!(soft_limit.validate("0.8").unwrap(), "0.8");
+        assert_eq!(soft_limit.validate("1").unwrap(), "1");
+        assert_eq!(soft_limit.validate("2").unwrap(), "2");
         for invalid in ["-1", "0.0", "1.1", "bogus"] {
             assert!(matches!(
                 soft_limit.validate(invalid),
@@ -2879,13 +2805,12 @@ mod tests {
         // Go TestLimitBetweenVariable: compare production defaults.
         let trigger = get_sys_var("tidb_server_memory_limit_gc_trigger").unwrap();
         assert!(sv.value.parse::<f64>().unwrap() + 0.05 < trigger.value.parse::<f64>().unwrap());
-        assert_eq!(sv.validate("0.3").unwrap().value, "0.3");
+        assert_eq!(sv.validate("0.3").unwrap(), "0.3");
         assert_eq!(sv.validate("bogus"), Err(ValidationError::WrongType));
-        let clamped = sv.validate("-5").unwrap();
-        assert_eq!((clamped.value.as_str(), clamped.truncated), ("0", true));
+        assert_eq!(truncated(sv, "-5"), ("0".to_owned(), true));
         assert!(matches!(sv.validate("0.7"), Err(ValidationError::Refused(_))));
         let raised = |name: &str| (name == "tidb_server_memory_limit_gc_trigger").then(|| "0.99".to_owned());
-        assert_eq!(sv.validate_in_scope_with_lookup("0.9", SCOPE_GLOBAL, Some(&raised)).unwrap().value, "0.9");
+        assert_eq!(sv.validate_in_scope_with_lookup("0.9", SCOPE_GLOBAL, Some(&raised)).unwrap(), "0.9");
     }
 
     /// Go's allow-fallback engine whitelist (`sysvar.go:2657`) and the
@@ -2893,11 +2818,11 @@ mod tests {
     #[test]
     fn fallback_and_skip_column_type_whitelists_match_go() {
         let fallback = get_sys_var("tidb_allow_fallback_to_tikv").unwrap();
-        assert_eq!(fallback.validate("").unwrap().value, "");
+        assert_eq!(fallback.validate("").unwrap(), "");
         // Dedup is by store type: the second (any-case) occurrence is a
         // no-op, so the normalized form lists tiflash once.
         assert_eq!(
-            fallback.validate(" tiflash , TIFLASH ").unwrap().value,
+            fallback.validate(" tiflash , TIFLASH ").unwrap(),
             "tiflash"
         );
         assert!(matches!(
@@ -2910,8 +2835,8 @@ mod tests {
         ));
 
         let skip = get_sys_var("tidb_analyze_skip_column_types").unwrap();
-        assert_eq!(skip.validate("").unwrap().value, "");
-        assert_eq!(skip.validate(" JSON , Blob ").unwrap().value, "json,blob");
+        assert_eq!(skip.validate("").unwrap(), "");
+        assert_eq!(skip.validate(" JSON , Blob ").unwrap(), "json,blob");
         assert!(matches!(
             skip.validate("varchar"),
             Err(ValidationError::WrongValue)
@@ -2923,8 +2848,8 @@ mod tests {
     #[test]
     fn max_dist_task_nodes_and_evolve_baselines_match_go() {
         let nodes = get_sys_var("tidb_max_dist_task_nodes").unwrap();
-        assert_eq!(nodes.validate("-1").unwrap().value, "-1");
-        assert_eq!(nodes.validate("128").unwrap().value, "128");
+        assert_eq!(nodes.validate("-1").unwrap(), "-1");
+        assert_eq!(nodes.validate("128").unwrap(), "128");
         match nodes.validate("0") {
             Err(ValidationError::Refused(message)) => {
                 assert!(message.contains("-1 or [1, 128]"), "{message}");
@@ -2933,7 +2858,7 @@ mod tests {
         }
 
         let evolve = get_sys_var("tidb_evolve_plan_baselines").unwrap();
-        assert_eq!(evolve.validate("OFF").unwrap().value, "OFF");
+        assert_eq!(evolve.validate("OFF").unwrap(), "OFF");
         match evolve.validate("ON") {
             Err(ValidationError::Refused(message)) => {
                 assert!(
@@ -3002,7 +2927,7 @@ mod tests {
     #[test]
     fn auto_analyze_priority_queue_is_always_enabled() {
         let sv = get_sys_var("tidb_enable_auto_analyze_priority_queue").unwrap();
-        assert_eq!(sv.validate("ON").unwrap().value, "ON");
+        assert_eq!(sv.validate("ON").unwrap(), "ON");
         assert_eq!(
             sv.validate("OFF"),
             Err(ValidationError::Refused(
@@ -3030,16 +2955,16 @@ mod tests {
             "UTC",
             "+00:00",
         ] {
-            assert_eq!(sv.validate(value).unwrap().value, value);
+            assert_eq!(sv.validate(value).unwrap(), value);
         }
-        assert_eq!(sv.validate("system").unwrap().value, "SYSTEM");
+        assert_eq!(sv.validate("system").unwrap(), "SYSTEM");
         // Go's `time.LoadLocation` opens `/usr/share/zoneinfo/<name>`, so a
         // name's case matters exactly when the file system's does: the Go
         // test leaves this case commented out (issue #8087), and Go on a
         // case-insensitive macOS volume accepts it (gorun).
         let edmonton = sv.validate("America/EDMONTON");
         if std::path::Path::new("/usr/share/zoneinfo/America/EDMONTON").is_file() {
-            assert_eq!(edmonton.unwrap().value, "America/EDMONTON");
+            assert_eq!(edmonton.unwrap(), "America/EDMONTON");
         } else {
             assert!(matches!(
                 edmonton,
@@ -3094,7 +3019,7 @@ mod tests {
 #[test]
 fn database_charset_and_collation_set_validation_matches_go() {
     let cs = get_sys_var("character_set_database").unwrap();
-    assert_eq!(cs.validate("UTF8MB4").unwrap().value, "utf8mb4");
+    assert_eq!(cs.validate("UTF8MB4").unwrap(), "utf8mb4");
     assert_eq!(
         cs.validate("bogus_charset"),
         Err(ValidationError::Refused(
@@ -3108,7 +3033,7 @@ fn database_charset_and_collation_set_validation_matches_go() {
 
     let coll = get_sys_var("collation_database").unwrap();
     assert_eq!(
-        coll.validate("UTF8MB4_GENERAL_CI").unwrap().value,
+        coll.validate("UTF8MB4_GENERAL_CI").unwrap(),
         "utf8mb4_general_ci"
     );
     assert!(matches!(
@@ -3124,10 +3049,10 @@ fn database_charset_and_collation_set_validation_matches_go() {
 #[test]
 fn runtime_filter_validations_match_go() {
     let rf_type = get_sys_var("tidb_runtime_filter_type").unwrap();
-    assert_eq!(rf_type.validate("IN").unwrap().value, "IN");
-    assert_eq!(rf_type.validate("in,min_max").unwrap().value, "in,min_max");
+    assert_eq!(rf_type.validate("IN").unwrap(), "IN");
+    assert_eq!(rf_type.validate("in,min_max").unwrap(), "in,min_max");
     assert_eq!(
-        rf_type.validate("IN, MIN_MAX").unwrap().value,
+        rf_type.validate("IN, MIN_MAX").unwrap(),
         "IN, MIN_MAX"
     );
     match rf_type.validate("BOGUS") {
@@ -3139,8 +3064,8 @@ fn runtime_filter_validations_match_go() {
     }
 
     let rf_mode = get_sys_var("tidb_runtime_filter_mode").unwrap();
-    assert_eq!(rf_mode.validate("OFF").unwrap().value, "OFF");
-    assert_eq!(rf_mode.validate("LOCAL").unwrap().value, "LOCAL");
+    assert_eq!(rf_mode.validate("OFF").unwrap(), "OFF");
+    assert_eq!(rf_mode.validate("LOCAL").unwrap(), "LOCAL");
     assert!(matches!(
         rf_mode.validate("local"),
         Err(ValidationError::Refused(_))
@@ -3154,8 +3079,8 @@ fn runtime_filter_validations_match_go() {
 #[test]
 fn index_join_v2_and_schema_cache_size_match_go() {
     let v2 = get_sys_var("tidb_opt_index_join_build_v2").unwrap();
-    assert_eq!(v2.validate("ON").unwrap().value, "ON");
-    assert_eq!(v2.validate("1").unwrap().value, "ON");
+    assert_eq!(v2.validate("ON").unwrap(), "ON");
+    assert_eq!(v2.validate("1").unwrap(), "ON");
     match v2.validate("OFF") {
         Err(ValidationError::Refused(message)) => {
             assert!(
@@ -3167,9 +3092,9 @@ fn index_join_v2_and_schema_cache_size_match_go() {
     }
 
     let scs = get_sys_var("tidb_schema_cache_size").unwrap();
-    assert_eq!(scs.validate("64MB").unwrap().value, "64MB");
-    assert_eq!(scs.validate("1MB").unwrap().value, "64MB");
-    assert_eq!(scs.validate("134217728").unwrap().value, "134217728");
+    assert_eq!(scs.validate("64MB").unwrap(), "64MB");
+    assert_eq!(scs.validate("1MB").unwrap(), "64MB");
+    assert_eq!(scs.validate("134217728").unwrap(), "134217728");
     assert!(matches!(
         scs.validate("not-a-size"),
         Err(ValidationError::SqlError(_))
@@ -3189,8 +3114,7 @@ fn tx_isolation_one_shot_matches_go() {
         |name: &str| (name == "tidb_skip_isolation_level_check").then(|| "OFF".to_owned());
     assert_eq!(
         sv.validate_in_scope_with_lookup("READ-COMMITTED", 1, Some(&lookup_on))
-            .unwrap()
-            .value,
+            .unwrap(),
         "READ-COMMITTED"
     );
     match sv.validate_in_scope_with_lookup("SERIALIZABLE", 1, Some(&lookup_off)) {

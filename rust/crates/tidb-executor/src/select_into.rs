@@ -80,7 +80,7 @@ impl SelectIntoExec {
             .create_new(true)
             .open(&self.file_name);
         let file = file.map_err(|error| {
-            driver_unknown(format!("open {}: {}", self.file_name, go_errno_text(&error)))
+            driver_unknown(format!("open {}: {}", self.file_name, tidb_goruntime::go_syscall::errno_text(&error)))
         })?;
         self.writer = Some(std::io::BufWriter::new(file));
         self.line_buf = Vec::with_capacity(1024);
@@ -349,26 +349,6 @@ impl SelectIntoExec {
                 .ok();
         }
         Ok(self.affected_rows)
-    }
-}
-
-/// Go `os.OpenFile`'s error text without the Go path prefix: the errno's
-/// lowercase description (`file exists`, `no such file or directory`).
-pub fn go_errno_text(error: &std::io::Error) -> String {
-    match error.kind() {
-        std::io::ErrorKind::AlreadyExists => "file exists".to_owned(),
-        std::io::ErrorKind::NotFound => "no such file or directory".to_owned(),
-        std::io::ErrorKind::PermissionDenied => "permission denied".to_owned(),
-        _ => {
-            let text = error.to_string();
-            // Rust's `Display` appends ` (os error N)`; Go's does not.
-            let text = text.split(" (os error").next().unwrap_or(&text);
-            let mut chars = text.chars();
-            chars
-                .next()
-                .map(|first| first.to_lowercase().chain(chars).collect())
-                .unwrap_or_default()
-        }
     }
 }
 

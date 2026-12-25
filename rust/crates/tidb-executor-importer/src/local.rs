@@ -138,10 +138,5 @@ fn cant_read(reason: &str, hint: &str) -> DriverError {
 /// Go `os.PathError.Error`. The location is a server-disk path, which Go
 /// reports as is; `RedactURL` would cut it at a `?`.
 fn io_message(operation: &str, path: &Path, error: &std::io::Error) -> String {
-    let reason = match error.kind() {
-        std::io::ErrorKind::NotFound => "no such file or directory".to_owned(),
-        std::io::ErrorKind::PermissionDenied => "permission denied".to_owned(),
-        _ => error.to_string(),
-    };
-    format!("{operation} {}: {reason}", path.display())
+    format!("{operation} {}: {}", path.display(), tidb_goruntime::go_syscall::errno_text(error))
 }

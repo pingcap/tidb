@@ -105,7 +105,7 @@ pub fn load_config_for_plan_replayer_load(
         };
 
         let validated = match sys_var.validate_in_scope(&value, SCOPE_SESSION) {
-            Ok(validated) => validated.value,
+            Ok(validated) => validated,
             Err(error) => {
                 unloaded.push(name.clone());
                 warn(

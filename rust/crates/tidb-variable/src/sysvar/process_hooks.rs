@@ -602,6 +602,9 @@ set_global! {
         *tidb_vardef::ANALYZE_COLUMN_OPTIONS.write().unwrap_or_else(std::sync::PoisonError::into_inner) =
             s.to_ascii_uppercase();
     };
+    set_tidb_plan_replayer_file_retention_time => |s| if let Ok(d) = tidb_config_configtypes::parse_duration(s) {
+        tidb_vardef::set_plan_replayer_file_retention_time(d);
+    };
     set_tidb_advancer_check_point_lag_limit => |s| if let Ok(d) = tidb_config_configtypes::parse_duration(s) {
         tidb_vardef::ADVANCER_CHECK_POINT_LAG_LIMIT.store(d, SeqCst);
     };
@@ -626,6 +629,9 @@ get_global! {
         let value = tidb_vardef::ANALYZE_COLUMN_OPTIONS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if value.is_empty() { tidb_vardef::defaults::DEF_TIDB_ANALYZE_COLUMN_OPTIONS.to_owned() } else { value.clone() }
     };
+    get_tidb_plan_replayer_file_retention_time => tidb_config_configtypes::format_go_duration(
+        tidb_vardef::plan_replayer_file_retention_time(),
+    );
     get_tidb_advancer_check_point_lag_limit => tidb_config_configtypes::format_go_duration(
         tidb_vardef::ADVANCER_CHECK_POINT_LAG_LIMIT.load(SeqCst),
     );

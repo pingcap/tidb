@@ -2574,12 +2574,9 @@ impl SessionVars {
     /// GLOBAL-only variable is Go's `ErrGlobalVariable` (1229): `SET
     /// SESSION`/plain `SET` cannot touch it, only `SET GLOBAL` can.
     ///
-    /// Answers whether the value was clamped: Go's clamping checks
-    /// (`checkUInt64SystemVar` and friends, plus the per-variable `Validation`
-    /// closures modelled in [`sysvar`]) do not fail the statement, they append
-    /// `ErrTruncatedWrongValue` (1292) to it, so the caller with the statement
-    /// context in hand is the one that can report it.
-    pub fn set_system(&mut self, name: &str, value: String) -> Result<bool, VarError> {
+    /// The warnings of the check are dropped here; [`Self::set_system_var`]
+    /// is the form that reports them to the statement.
+    pub fn set_system(&mut self, name: &str, value: String) -> Result<(), VarError> {
         let def = get_sys_var(name).ok_or_else(|| {
             tidb_terror::MysqlError::from_terror(
                 &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
@@ -2622,8 +2619,7 @@ impl SessionVars {
             .validate_in_scope_with_lookup(&value, SCOPE_SESSION, Some(&lookup))
             .map_err(|error| validation_var_error(name, &value, error))?;
         let key = name.to_ascii_lowercase();
-        self.set_session_from_hook(key, validated.value)?;
-        Ok(validated.truncated)
+        self.set_session_from_hook(key, validated)
     }
 
     /// Go `SessionVars.SetSystemVarWithoutValidation`: stores `value` for a
@@ -2674,14 +2670,14 @@ impl SessionVars {
     /// `SET GLOBAL name = value`: writes only the shared table, never this
     /// session's own `@@name`. Go's `ErrLocalVariable` (1228) when the
     /// variable is SESSION-only, so there is no global copy to set.
-    pub fn set_global(&mut self, name: &str, value: String) -> Result<bool, VarError> {
+    pub fn set_global(&mut self, name: &str, value: String) -> Result<(), VarError> {
         self.globals()
             .set_with_time_zone(name, value, &self.time_zone)
     }
 
     /// `SET INSTANCE name = value`: writes the node-local tier, never this
     /// session's own copy (an instance-scoped variable has none).
-    pub fn set_instance(&mut self, name: &str, value: String) -> Result<bool, VarError> {
+    pub fn set_instance(&mut self, name: &str, value: String) -> Result<(), VarError> {
         self.globals().set_instance(name, value)
     }
 

@@ -77,26 +77,7 @@ pub fn base(path: &str) -> String {
     trimmed.rsplit('/').next().unwrap_or(trimmed).to_owned()
 }
 
-/// Go's `syscall.Errno.Error()` text for an OS error.
-#[must_use]
-pub fn errno_text(error: &io::Error) -> String {
-    match error.kind() {
-        io::ErrorKind::NotFound => "no such file or directory".to_owned(),
-        io::ErrorKind::PermissionDenied => "permission denied".to_owned(),
-        io::ErrorKind::AlreadyExists => "file exists".to_owned(),
-        io::ErrorKind::IsADirectory => "is a directory".to_owned(),
-        io::ErrorKind::NotADirectory => "not a directory".to_owned(),
-        _ => {
-            let text = error.to_string();
-            let text = text.split(" (os error").next().unwrap_or(&text);
-            let mut chars = text.chars();
-            match chars.next() {
-                Some(first) => first.to_lowercase().chain(chars).collect(),
-                None => String::new(),
-            }
-        }
-    }
-}
+pub use tidb_goruntime::go_syscall::errno_text;
 
 /// Go `*fs.PathError.Error()`: `op path: errno`.
 pub fn path_error(op: &str, path: &str, error: &io::Error) -> crate::Error {

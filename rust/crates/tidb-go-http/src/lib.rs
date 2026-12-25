@@ -38,6 +38,7 @@ use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use tidb_go_httpproxy::Selector;
+use tidb_goruntime::go_syscall::errno_text;
 use tidb_goruntime::proc::{self, TcpStream, WorkerSleep};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
@@ -443,7 +444,7 @@ impl Client {
         }
         let stream: Box<dyn Stream> = if https {
             let name = ServerName::try_from(host.trim_matches(['[', ']']).to_owned()).map_err(|error| error.to_string())?;
-            Box::new(self.0.tls.connect(name, socket).await.map_err(|error| go_io_error(&error))?)
+            Box::new(self.0.tls.connect(name, socket).await.map_err(|error| errno_text(&error))?)
         } else {
             Box::new(socket)
         };
@@ -483,26 +484,15 @@ async fn connect(host: &str, port: u16) -> Result<TcpStream, String> {
     let address = format!("{host}:{port}");
     let addrs = proc::lookup_host(host, port)
         .await
-        .map_err(|error| format!("dial tcp: lookup {host}: {}", go_io_error(&error)))?;
+        .map_err(|error| format!("dial tcp: lookup {host}: {}", errno_text(&error)))?;
     let mut last = format!("dial tcp {address}: no addresses");
     for addr in addrs {
         match TcpStream::connect(addr).await {
             Ok(socket) => return Ok(socket),
-            Err(error) => last = format!("dial tcp {addr}: connect: {}", go_io_error(&error)),
+            Err(error) => last = format!("dial tcp {addr}: connect: {}", errno_text(&error)),
         }
     }
     Err(last)
-}
-
-/// An I/O error as Go spells it: the OS message in lower case, no errno.
-fn go_io_error(error: &std::io::Error) -> String {
-    let text = error.to_string();
-    let text = text.split(" (os error").next().unwrap_or(&text);
-    let mut chars = text.chars();
-    match chars.next() {
-        Some(first) => first.to_lowercase().chain(chars).collect(),
-        None => String::new(),
-    }
 }
 
 /// Go `Transport.dialConn`'s `CONNECT` through an HTTP proxy.
@@ -515,11 +505,11 @@ async fn tunnel(socket: &mut TcpStream, host: &str, port: u16, proxy: &Url) -> R
         request.push_str("\r\n");
     }
     request.push_str("\r\n");
-    socket.write_all(request.as_bytes()).await.map_err(|error| go_io_error(&error))?;
+    socket.write_all(request.as_bytes()).await.map_err(|error| errno_text(&error))?;
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
-        if socket.read(&mut byte).await.map_err(|error| go_io_error(&error))? == 0 {
+        if socket.read(&mut byte).await.map_err(|error| errno_text(&error))? == 0 {
             return Err("proxy closed the CONNECT".to_owned());
         }
         head.push(byte[0]);

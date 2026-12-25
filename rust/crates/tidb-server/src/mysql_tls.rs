@@ -67,11 +67,7 @@ impl From<openssl::error::ErrorStack> for MysqlTlsError {
 
 /// Go `os.PathError`.
 fn path_error(op: &str, path: &Path, error: &io::Error) -> MysqlTlsError {
-    let reason = match error.raw_os_error() {
-        Some(errno) => nix::errno::Errno::from_raw(errno).desc().to_lowercase(),
-        None => error.to_string(),
-    };
-    MysqlTlsError(format!("{op} {}: {reason}", path.display()))
+    MysqlTlsError(format!("{op} {}: {}", path.display(), tidb_goruntime::go_syscall::errno_text(error)))
 }
 
 /// Go `tls.CipherSuites()` in the order its server prefers them; the TLS 1.3
