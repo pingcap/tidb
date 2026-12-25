@@ -1426,6 +1426,9 @@ pub const TIDB_DDL_ENABLE_FAST_REORG: &str = "tidb_ddl_enable_fast_reorg";
 /// TiDBDDLDiskQuota used to set disk quota for lightning add index.
 /// Go `TiDBDDLDiskQuota`.
 pub const TIDB_DDL_DISK_QUOTA: &str = "tidb_ddl_disk_quota";
+/// TiDBCloudStorageAllowedEndpoints extends the built-in endpoints for IMPORT INTO and LOAD DATA.
+/// Go `TiDBCloudStorageAllowedEndpoints`.
+pub const TIDB_CLOUD_STORAGE_ALLOWED_ENDPOINTS: &str = "tidb_cloud_storage_allowed_endpoints";
 /// TiDBCloudStorageURI used to set a cloud storage uri for ddl add index and import into.
 /// Go `TiDBCloudStorageURI`.
 pub const TIDB_CLOUD_STORAGE_URI: &str = "tidb_cloud_storage_uri";

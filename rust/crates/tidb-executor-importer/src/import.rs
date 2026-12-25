@@ -174,7 +174,7 @@ impl Plan {
             field_null_def: vec!["\\N".to_owned()],
             ..Self::default()
         };
-        plan.init_options(stmt, target_node_cpu_cnt, cloud_storage_uri)?;
+        plan.init_options(stmt, target_node_cpu_cnt, cloud_storage_uri, "")?;
         Ok(plan)
     }
 
@@ -184,11 +184,13 @@ impl Plan {
         stmt: &ImportIntoStmt,
         target_node_cpu_cnt: usize,
         cloud_storage_uri: &str,
+        allowed_endpoints: &str,
     ) -> Result<(), DriverError> {
         self.init_default_options(target_node_cpu_cnt, cloud_storage_uri);
         import_into_options::validate_import_into_options_with_cloud_storage(
             stmt,
             cloud_storage_uri,
+            allowed_endpoints,
         )?;
         self.specified_option_names.clear();
         for opt in &stmt.options {
@@ -700,6 +702,8 @@ pub struct ImportSessionInfo {
     pub new_collation: bool,
     /// Go `tidb_max_dist_task_nodes`, when the session has it.
     pub max_dist_task_nodes: Option<String>,
+    /// `@@global.tidb_cloud_storage_allowed_endpoints`.
+    pub cloud_storage_allowed_endpoints: String,
     /// Go `CalcMaxNodeCountByStoresNum`, for `tidb_max_dist_task_nodes = -1`.
     pub max_node_count_by_stores: usize,
 }
@@ -761,7 +765,7 @@ impl Plan {
             ..Self::default()
         };
         plan.set_use_new_collate(session.new_collation);
-        plan.init_options(stmt, target_node_cpu_cnt, cloud_storage_uri)?;
+        plan.init_options(stmt, target_node_cpu_cnt, cloud_storage_uri, &session.cloud_storage_allowed_endpoints)?;
         if !tidb_config_kerneltype::is_next_gen() {
             if let Some(value) = &session.max_dist_task_nodes {
                 let n = tidb_opt_int(value, 0);

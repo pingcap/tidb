@@ -574,6 +574,7 @@ fn sem_refuses_the_hidden_options() {
         crate::import_into_options::validate_import_into_options_with_cloud_storage(
             &import(&format!("import into t from 's3://b/a.csv' with {option}")),
             "s3://b/sort",
+            "",
         )
     };
     for option in options {
@@ -585,5 +586,31 @@ fn sem_refuses_the_hidden_options() {
         let error = check(option).unwrap_err().to_mysql_error();
         let name = option.split('=').next().unwrap();
         assert_eq!((error.code, error.message), (8166, format!("Unsupported option {name} for SEM enabled")));
+    }
+}
+
+/// Go `initOptions`: the endpoint `cloud_storage_uri` names is one that
+/// `tidb_cloud_storage_allowed_endpoints` admits; the refusal quotes no URL.
+#[test]
+fn cloud_storage_uri_names_an_allowed_endpoint() {
+    let check = |uri: &str, allowed: &str| {
+        crate::import_into_options::validate_import_into_options_with_cloud_storage(
+            &import(&format!("import into t from 's3://b/a.csv' with cloud_storage_uri='{uri}'")),
+            "",
+            allowed,
+        )
+        .map_err(|error| error.to_mysql_error())
+    };
+    const CUSTOM: &str = "s3://b/sort?access-key=ak&secret-access-key=secret-value&endpoint=https://storage.example.com";
+    let refused = check(CUSTOM, "").unwrap_err();
+    assert_eq!(refused.code, 8158, "{}", refused.message);
+    assert!(refused.message.contains("cloud_storage_uri is invalid. Reason: storage endpoint is not allowed"), "{}", refused.message);
+    assert!(!refused.message.contains("secret-value"), "{}", refused.message);
+    check(CUSTOM, "storage.example.com").unwrap();
+    check("s3://b/sort", "").unwrap();
+    check("", "").unwrap();
+    for invalid in ["s3://b/sort?region=%zz&secret-access-key=secret-value", "/tmp/sort"] {
+        let refused = check(invalid, "*").unwrap_err();
+        assert_eq!((refused.code, refused.message.as_str()), (8164, "Invalid option value for cloud_storage_uri"), "{invalid}");
     }
 }

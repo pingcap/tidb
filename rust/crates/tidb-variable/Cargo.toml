@@ -12,6 +12,7 @@ tidb-go-strconv = { path = "../tidb-go-strconv" }
 foldhash.workspace = true
 memchr = "2"
 simdutf8 = { version = "0.1.5", features = ["aarch64_neon"] }
+tidb-objstore-endpoint = { path = "../tidb-objstore-endpoint" }
 tidb-mathutil = { path = "../tidb-mathutil" }
 tidb-privilege-ldap = { path = "../tidb-privilege-ldap" }
 tidb-log = { path = "../tidb-log" }

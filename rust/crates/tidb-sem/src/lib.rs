@@ -105,6 +105,7 @@ const INVISIBLE_SYS_VARS: &[&str] = &[
     "tidb_top_sql_max_meta_count",         // TiDBTopSQLMaxMetaCount
     "tidb_service_scope",                  // TiDBServiceScope
     "tidb_cloud_storage_uri",              // TiDBCloudStorageURI
+    "tidb_cloud_storage_allowed_endpoints", // TiDBCloudStorageAllowedEndpoints
     "tidb_stmt_summary_max_stmt_count",    // TiDBStmtSummaryMaxStmtCount
     "tidb_server_memory_limit",            // TiDBServerMemoryLimit
     "tidb_server_memory_limit_gc_trigger", // TiDBServerMemoryLimitGCTrigger
@@ -407,6 +408,7 @@ mod tests {
             "tidb_top_sql_max_time_series_count",
             "tidb_service_scope",
             "tidb_cloud_storage_uri",
+            "tidb_cloud_storage_allowed_endpoints",
             "tidb_stmt_summary_max_stmt_count",
             "tidb_server_memory_limit",
             "tidb_server_memory_limit_gc_trigger",

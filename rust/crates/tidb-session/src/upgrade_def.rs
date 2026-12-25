@@ -52,7 +52,7 @@ pub(crate) const VERSION174: i64 = 174;
 
 /// Go `currentBootstrapVersion`: the largest version in
 /// [`UPGRADE_TO_VER_FUNCTIONS`].
-pub const CURRENT_BOOTSTRAP_VERSION: i64 = 322;
+pub const CURRENT_BOOTSTRAP_VERSION: i64 = 324;
 
 /// Go `versionedUpgradeFunction`: the upgrade function runs when the
 /// bootstrapped version is less than `version`.
@@ -260,6 +260,8 @@ pub(crate) const UPGRADE_TO_VER_FUNCTIONS: &[VersionedUpgradeFunction] = version
     320 => upgrade_to_ver320,
     321 => upgrade_to_ver321,
     322 => upgrade_to_ver322,
+    323 => upgrade_to_ver323,
+    324 => upgrade_to_ver324,
 ];
 
 /// Go `infoschema.ErrColumnExists`.
@@ -2148,6 +2150,27 @@ fn upgrade_to_ver322(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     }
     if s.get_store().is_legacy_next_gen()? {
         do_reentrant_ddl(s, metadef::CREATE_TI_DBSTORAGE_CLASS_TRANSITION_HISTORY_TABLE, &[])?;
+    }
+    Ok(())
+}
+
+/// Go `upgradeToVer323`: DXF auto-analyze stays off on an upgraded cluster,
+/// whose nodes of the old version cannot run the tasks. This node does not
+/// know the variable yet and keeps the row for one that does.
+fn upgrade_to_ver323(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
+    init_global_variable_if_not_exists(s, "tidb_enable_dist_task_auto_analyze", SqlArg::String(b"OFF"))
+}
+
+/// Go `upgradeToVer324`: "Existing IMPORT INTO and LOAD DATA jobs may use
+/// private storage endpoints", so a classic cluster without SEM keeps access
+/// to all of them.
+fn upgrade_to_ver324(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
+    if tidb_config_kerneltype::is_classic() && !tidb_sem_compat::is_enabled() {
+        return init_global_variable_if_not_exists(
+            s,
+            vardef::TIDB_CLOUD_STORAGE_ALLOWED_ENDPOINTS,
+            SqlArg::String(b"*"),
+        );
     }
     Ok(())
 }

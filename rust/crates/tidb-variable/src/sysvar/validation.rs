@@ -1823,6 +1823,23 @@ pub(super) fn tidb_enforce_mpp(
     Ok(validated)
 }
 
+/// Go `tidb_cloud_storage_allowed_endpoints`'s `Validation`: the normalized
+/// list. An invalid entry may be a URL holding credentials, so the error does
+/// not quote it.
+pub(super) fn tidb_cloud_storage_allowed_endpoints(
+    _: &SysVarDef,
+    validated: String,
+    _: &str,
+    _: u8,
+    _: Lookup<'_>,
+) -> Result<String, ValidationError> {
+    tidb_objstore_endpoint::normalize(&validated).ok_or_else(|| {
+        ValidationError::WrongValueWith(
+            "expected comma-separated hosts, wildcard domains like *.example.com, or *".to_owned(),
+        )
+    })
+}
+
 /// Go `tidb_mem_quota_query`'s `Validation`: a positive quota under 128 bytes
 /// is raised to 128 with `ErrTruncatedWrongValue`.
 pub(super) fn tidb_mem_quota_query(

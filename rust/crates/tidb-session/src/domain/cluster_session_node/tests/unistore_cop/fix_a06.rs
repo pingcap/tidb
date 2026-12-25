@@ -186,13 +186,107 @@ fn load_data_reads_an_object_stores_files() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 1);
     exec_all(&mut tk, &["create table t(a int, b int)"]);
-    exec_all(&mut tk, &[&format!("load data infile 's3://bkt/d/b.csv?{query}' into table t")]);
+    let load = format!("load data infile 's3://bkt/d/b.csv?{query}' into table t");
+    assert_eq!(error(&mut tk, &load).code, 8158);
+    exec_all(&mut tk, &["set global tidb_cloud_storage_allowed_endpoints = '127.0.0.1'", &load]);
     assert_eq!(tk.statement_message(), "Records: 1  Deleted: 0  Skipped: 0  Warnings: 0");
     exec_all(&mut tk, &[&format!("load data infile 's3://bkt/d/a*.csv?{query}' into table t ignore 1 lines")]);
     assert_eq!(tk.statement_message(), "Records: 3  Deleted: 0  Skipped: 0  Warnings: 0");
     assert_eq!(q(&mut tk, "select a, b from t order by a"), [["1", "2"], ["3", "4"], ["5", "6"], ["7", "8"]]);
     let refused = error(&mut tk, "load data infile '/tmp/a.csv' into table t");
     assert_eq!(refused.code, 8154, "{}", refused.message);
+}
+
+/// Go `TestLoadDataEndpointDomains`: which storage URLs LOAD DATA may read, with
+/// and without SEM. Compile only: an accepted source opens no connection.
+#[test]
+fn load_data_reads_only_from_allowed_endpoints() {
+    use tidb_executor::load_data::LoadDataExec as _;
+    struct SemOff;
+    impl Drop for SemOff {
+        fn drop(&mut self) {
+            tidb_sem::disable();
+        }
+    }
+    const SOURCE: &str = "s3://bucket/data.csv?secret-access-key=secret-value&endpoint=";
+    const CUSTOM: &str = "https://storage.example.com";
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 1);
+    exec_all(&mut tk, &["create table e(a int)"]);
+    let check = |tk: &mut Session, path: &str, local: bool, allowed: bool| {
+        let sql = format!("load data {}infile '{path}' into table e", if local { "local " } else { "" });
+        let tidb_ast::Stmt::Dml(statement) = tidb_parser::parse(&sql).unwrap() else { panic!("{sql}") };
+        let tidb_ast::DmlStmt::LoadData(load) = &*statement else { panic!("{sql}") };
+        match tk.prepare_load_data(load) {
+            Ok(_) => assert!(allowed, "{sql}"),
+            Err(refused) => {
+                let refused = refused.to_mysql_error();
+                assert!(!allowed && refused.code == 8158, "{sql}: {}", refused.message);
+                assert!(!refused.message.contains("secret-value"), "{}", refused.message);
+            }
+        }
+    };
+    // SEM refuses SET of this variable to a user without the restricted
+    // privilege, so it is off while the setting changes.
+    let allow = |tk: &mut Session, sem: bool, value: &str| {
+        tidb_sem::disable();
+        exec_all(tk, &[&format!("set global tidb_cloud_storage_allowed_endpoints = {value}")]);
+        if sem {
+            tidb_sem::enable();
+        }
+    };
+    for sem in [false, true] {
+        let _off = sem.then(|| {
+            tidb_sem::enable();
+            SemOff
+        });
+        check(&mut tk, "gs://bucket/data.csv", false, true);
+        check(&mut tk, SOURCE, false, true);
+        for scheme in ["azure", "azblob"] {
+            let account = |name: &str| format!("{scheme}://bucket/data.csv?account-name={name}&sas-token=secret-value");
+            check(&mut tk, &account("account123"), false, true);
+            check(&mut tk, &account("invalid_name"), false, false);
+            check(&mut tk, &account("invalid_name"), true, true);
+        }
+        for (endpoint, allowed) in [
+            ("https://storage.googleapis.com", true),
+            ("https://oss-cn-hangzhou.aliyuncs.com", true),
+            ("https://s3.us-east-1.amazonaws.com", false),
+            (CUSTOM, false),
+        ] {
+            check(&mut tk, &format!("{SOURCE}{endpoint}"), false, allowed);
+        }
+        check(&mut tk, "gs://bucket/data.csv?endpoint=https://storage.googleapis.com", false, false);
+        check(&mut tk, "oss://bucket/data.csv?endpoint=https://oss-cn-hangzhou.aliyuncs.com", false, false);
+        check(&mut tk, &format!("{SOURCE}{CUSTOM}"), true, true);
+        check(&mut tk, &format!("/tmp/data%zz.csv?endpoint={CUSTOM}"), true, true);
+        check(&mut tk, "s3://bucket/%zz?secret-access-key=secret-value", false, false);
+        allow(&mut tk, sem, "'Storage.Example.COM'");
+        check(&mut tk, &format!("{SOURCE}{CUSTOM}"), false, true);
+        for path in [
+            format!("{SOURCE}https://sub.storage.example.com"),
+            format!("{SOURCE}https://storage.example.org"),
+            "gs://bucket/data.csv?EndPoint=https://storage.example.org".to_owned(),
+            "azblob://bucket/data.csv?%65ndpoint=https://storage.example.org".to_owned(),
+            format!("{SOURCE}https://storage.googleapis.com&endpoint=https://storage.example.org"),
+            "s3://bucket/data.csv?region=%zz&secret-access-key=secret-value".to_owned(),
+        ] {
+            check(&mut tk, &path, false, false);
+        }
+        allow(&mut tk, sem, "'storage.example.com, *'");
+        check(&mut tk, &format!("{SOURCE}https://storage.example.org"), false, true);
+        check(&mut tk, &format!("{SOURCE}https://storage.example.org&endpoint=file://storage.example.com"), false, false);
+        allow(&mut tk, sem, "default");
+    }
+    // Go `buildImportInto` checks its source the same way.
+    let refused = error(&mut tk, &format!("import into e from '{SOURCE}{CUSTOM}'"));
+    assert_eq!(refused.code, 8158, "{}", refused.message);
+    assert!(refused.message.contains("tidb_cloud_storage_allowed_endpoints"), "{}", refused.message);
+    assert!(!refused.message.contains("secret-value"), "{}", refused.message);
+    let invalid = error(&mut tk, "set global tidb_cloud_storage_allowed_endpoints = 'https://user:secret-value@example.com'");
+    assert_eq!(invalid.code, 1231, "{}", invalid.message);
+    assert!(!invalid.message.contains("secret-value"), "{}", invalid.message);
+    assert_eq!(error(&mut tk, "set tidb_cloud_storage_allowed_endpoints = '*'").code, 1229);
 }
 
 /// Go `RunImportQuery`: an executor that only stops on the kill signal of its

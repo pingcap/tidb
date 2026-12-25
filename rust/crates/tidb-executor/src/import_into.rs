@@ -328,6 +328,10 @@ pub trait ImportIntoExec: ImportIntoSession {
             keyspace: tidb_config::config_tree::config::get_global_keyspace_name(),
             new_collation: tidb_datatype::new_collation_enabled(),
             max_dist_task_nodes: system(tidb_vardef::tidb_vars::TIDB_MAX_DIST_TASK_NODES),
+            cloud_storage_allowed_endpoints: self
+                .import_session_vars()
+                .get_global(tidb_vardef::tidb_vars::TIDB_CLOUD_STORAGE_ALLOWED_ENDPOINTS)
+                .unwrap_or_default(),
             max_node_count_by_stores: tidb_dxf_importinto::import_store().map_or(0, |s| s.max_node_count_by_stores()),
         }
     }

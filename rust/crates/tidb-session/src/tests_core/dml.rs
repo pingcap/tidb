@@ -1669,11 +1669,12 @@ fn test_import_into_build_plan() {
 fn import_into_source_url_is_checked_like_go() {
     let mut session = Session::new();
     session.run("create table t (a int)").unwrap();
+    session.run("set global tidb_cloud_storage_allowed_endpoints='*'").unwrap();
     let error = session.run("IMPORT INTO t FROM '1invalid:'").unwrap_err().to_mysql_error();
     assert_eq!(error.code, 8158);
     assert!(
         error.message.starts_with(
-            r#"The URI of data source is invalid. Reason: parse "1invalid:": first path segment in URL cannot contain colon. Please provide a valid URI"#
+            r#"The URI of data source is invalid. Reason: invalid storage URL. Please provide a valid URI"#
         ),
         "{}",
         error.message
@@ -1683,7 +1684,7 @@ fn import_into_source_url_is_checked_like_go() {
         .unwrap_err()
         .to_mysql_error();
     assert_eq!(error.code, 8158);
-    assert!(error.message.contains(r#"invalid character " " in host name"#), "{}", error.message);
+    assert!(error.message.contains("Reason: invalid storage URL. "), "{}", error.message);
     assert!(!error.message.contains("AKSECRET") && !error.message.contains("SKSECRET"));
 
     tidb_sem::enable();

@@ -358,7 +358,7 @@ name	parse_host	2
 name	parse_i64	2
 name	parse_int	3
 name	parse_log_level	2
-name	parse_query	2
+name	parse_query	3	Go has url.ParseQuery and objstore.ParseQuery
 name	parse_uint	3
 name	path_error	2
 name	physical_ids	3
@@ -1063,6 +1063,7 @@ text	server is running MySQL protocol	2
 text	should less than the upper value	3
 text	single line length exceeds limit	2
 text	some parameters may be overwritten	2
+text	storage endpoint is not allowed by tidb_cloud_storage_allowed_endpoints	2	Go writes it in planbuilder.go and in import.go
 text	table ID should be greater than 0	2
 text	table bytes failed to decode	2
 text	the DDL session pool has no sessions	2

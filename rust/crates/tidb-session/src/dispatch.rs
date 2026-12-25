@@ -3198,7 +3198,10 @@ impl Session {
                         self.check_table_mode(&stmt)?;
                         // Physical ingest and the import task owner are still
                         // absent; successful validation must not write rows.
-                        tidb_executor_importer::import_into_options::validate_import_into_options(import)
+                        tidb_executor_importer::import_into_options::validate_import_into_options(
+                            import,
+                            &self.cloud_storage_allowed_endpoints().unwrap_or_default(),
+                        )
                             .and_then(|()| {
                                 Err(DriverError::unsupported("IMPORT INTO is not supported yet"))
                             })

@@ -18,7 +18,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     pub fn build_import_into(&mut self, stmt: &ImportIntoStmt) -> Result<Plan, PlanError> {
         let (path, format, local) = match &stmt.source {
             ImportSource::File { path, format } => {
-                let (path, local) = check_import_source_path(path)?;
+                let (path, local) = check_import_source_path(path, &|| allowed_endpoints(self.ctx))?;
                 (path, format.clone(), local)
             }
             ImportSource::Select(_) => (String::new(), None, false),
@@ -197,19 +197,51 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     }
 }
 
+/// Go `GlobalVarsAccessor.GetGlobalSysVar(TiDBCloudStorageAllowedEndpoints)`:
+/// "the current global setting of the calling session's keyspace, including
+/// for sessions opened before SET GLOBAL".
+fn allowed_endpoints(ctx: &dyn Columns) -> Option<String> {
+    let vars = tidb_expropt::SessionVarsPropReader.get_session_vars(ctx).ok()?;
+    vars.get_global_sys_var(tidb_vardef::tidb_vars::TIDB_CLOUD_STORAGE_ALLOWED_ENDPOINTS).ok()
+}
+
+/// Go `PlanBuilder.parseImportSource`: the storage URL IMPORT INTO or LOAD
+/// DATA reads, whose endpoint `allowed_endpoints` (the global variable, when it
+/// can be read) admits. No error quotes the URL.
+///
+/// # Errors
+///
+/// 8158 for a malformed URL or an endpoint that is not allowed.
+pub fn parse_import_source(
+    path: &str,
+    allowed_endpoints: &dyn Fn() -> Option<String>,
+) -> Result<tidb_go_url::URL, PlanError> {
+    let refused = |reason: &str| {
+        PlanError::from(
+            tidb_exeerrors::ERR_LOAD_DATA_INVALID_URI.fast_gen_by_args(&["data source".into(), reason.into()]),
+        )
+    };
+    let u = tidb_objstore::parse_raw_url(path).map_err(|_| refused("invalid storage URL"))?;
+    if !tidb_objstore::is_local(&u) {
+        let allowed = allowed_endpoints()
+            .and_then(|endpoints| tidb_objstore::endpoint::is_allowed_endpoint(&u, &endpoints).ok())
+            .ok_or_else(|| refused("invalid storage URL query"))?;
+        if !allowed {
+            return Err(refused("storage endpoint is not allowed by tidb_cloud_storage_allowed_endpoints"));
+        }
+    }
+    Ok(u)
+}
+
 /// Go `buildImportInto`'s source checks for `IMPORT INTO ... FROM <path>`:
-/// the path must parse as a URL, SEM v1 forbids server disk, and a
+/// [`parse_import_source`], SEM v1 forbids server disk, and a
 /// next-generation kernel under SEM stamps its keyspace as the S3 external
 /// ID. Answers the (possibly rewritten) path and whether it is server disk.
-pub(crate) fn check_import_source_path(path: &str) -> Result<(String, bool), PlanError> {
-    let mut u = tidb_go_url::parse(path).map_err(|err| {
-        // Go reports `err.Error()`, which quotes the path; its credentials
-        // are redacted here.
-        PlanError::from(tidb_exeerrors::ERR_LOAD_DATA_INVALID_URI.fast_gen_by_args(&[
-            "data source".into(),
-            err.redact_url(tidb_ast::redact_url).to_string().into(),
-        ]))
-    })?;
+pub(crate) fn check_import_source_path(
+    path: &str,
+    allowed_endpoints: &dyn Fn() -> Option<String>,
+) -> Result<(String, bool), PlanError> {
+    let mut u = parse_import_source(path, allowed_endpoints)?;
     let import_from_server = tidb_objstore::is_local(&u);
     if tidb_sem::is_enabled() && import_from_server {
         return Err(PlanError::from(

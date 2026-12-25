@@ -202,6 +202,7 @@ pub mod set;
 mod show;
 pub mod stmt_build;
 mod import_into;
+pub use import_into::parse_import_source;
 #[cfg(test)]
 mod show_tests;
 mod summary_time_range;

@@ -104,9 +104,11 @@ fn set_sys_variable(
             }
         }
     }
-    // Check read-only system variables in SEM mode.
+    // Check read-only system variables and the cloud storage endpoint
+    // allowlist in SEM mode.
     if tidb_sem_v2::is_enabled()
-        && tidb_sem_v2::is_read_only_variable(name)
+        && (tidb_sem_v2::is_read_only_variable(name)
+            || sys_var.name == tidb_vardef::tidb_vars::TIDB_CLOUD_STORAGE_ALLOWED_ENDPOINTS)
         && !ctx
             .privilege_manager()
             .request_dynamic_verification("RESTRICTED_VARIABLES_ADMIN", false)

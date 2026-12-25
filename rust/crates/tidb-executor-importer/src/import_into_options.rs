@@ -150,12 +150,21 @@ pub(crate) fn as_int(option: &LoadDataOption) -> Result<i64, DriverError> {
 /// Go `units.RAMInBytes`.
 pub(crate) use tidb_config_configtypes::ram_in_bytes;
 
-/// Go `objstore.ParseBackendFromURL` + `isSupportedCloudStorageBackend`: only
-/// the S3, GCS and Azure families are cloud storage backends.
-fn is_supported_cloud_storage_uri(uri: &str) -> bool {
-    tidb_objstore::parse_raw_url(uri)
-        .and_then(|mut u| tidb_objstore::parse_backend_from_url(&mut u, None))
-        .is_ok_and(|backend| super::import::is_supported_cloud_storage_backend(&backend))
+/// Go `initOptions` for `cloud_storage_uri`: its endpoint is one
+/// `allowed_endpoints` admits, and its backend is of the S3, GCS or Azure
+/// family.
+fn check_cloud_storage_uri(name: &str, uri: &str, allowed_endpoints: &str) -> Result<(), DriverError> {
+    let mut url = tidb_objstore::parse_raw_url(uri).map_err(|_| invalid(name))?;
+    if !tidb_objstore::endpoint::is_allowed_endpoint(&url, allowed_endpoints).map_err(|_| invalid(name))? {
+        return Err(DriverError::from(tidb_exeerrors::ERR_LOAD_DATA_INVALID_URI.fast_gen_by_args(&[
+            name.into(),
+            "storage endpoint is not allowed by tidb_cloud_storage_allowed_endpoints".into(),
+        ])));
+    }
+    match tidb_objstore::parse_backend_from_url(&mut url, None) {
+        Ok(backend) if super::import::is_supported_cloud_storage_backend(&backend) => Ok(()),
+        _ => Err(invalid(name)),
+    }
 }
 
 /// Go `config.ParseCharset`.
@@ -177,13 +186,18 @@ fn is_valid_name(name: &str, max_len: usize) -> bool {
 /// Validates an `IMPORT INTO` statement the way Go's planner and executor do
 /// before reading its source: `initOptions` in its order, then the path and
 /// format checks of `checkFieldParams`.
-pub fn validate_import_into_options(stmt: &ImportIntoStmt) -> Result<(), DriverError> {
-    validate_import_into_options_with_cloud_storage(stmt, "")?;
+pub fn validate_import_into_options(stmt: &ImportIntoStmt, allowed_endpoints: &str) -> Result<(), DriverError> {
+    validate_import_into_options_with_cloud_storage(stmt, "", allowed_endpoints)?;
     check_field_params(stmt)
 }
 
 /// Go `Plan.initOptions`: validation before controller construction.
-pub(crate) fn validate_import_into_options_with_cloud_storage(stmt: &ImportIntoStmt, default_cloud_storage_uri: &str) -> Result<(), DriverError> {
+/// `allowed_endpoints` is `@@global.tidb_cloud_storage_allowed_endpoints`.
+pub(crate) fn validate_import_into_options_with_cloud_storage(
+    stmt: &ImportIntoStmt,
+    default_cloud_storage_uri: &str,
+    allowed_endpoints: &str,
+) -> Result<(), DriverError> {
     let (format, path) = match &stmt.source {
         ImportSource::File { path, format } => (
             format
@@ -344,8 +358,8 @@ pub(crate) fn validate_import_into_options_with_cloud_storage(stmt: &ImportIntoS
     let mut cloud_storage_uri = default_cloud_storage_uri.to_owned();
     if let Some(option) = find("cloud_storage_uri") {
         cloud_storage_uri = as_string(option)?;
-        if !cloud_storage_uri.is_empty() && !is_supported_cloud_storage_uri(&cloud_storage_uri) {
-            return Err(invalid(&option.name));
+        if !cloud_storage_uri.is_empty() {
+            check_cloud_storage_uri(&option.name, &cloud_storage_uri, allowed_endpoints)?;
         }
     }
     if let Some(option) = find("__max_engine_size") {

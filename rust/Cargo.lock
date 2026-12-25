@@ -11344,6 +11344,7 @@ dependencies = [
  "tidb-gocontext",
  "tidb-goruntime",
  "tidb-jemalloc",
+ "tidb-objstore-endpoint",
  "tidb-objstore-recording",
  "tidb-objstore-s3like",
  "tidb-oss-sdk",
@@ -11352,6 +11353,15 @@ dependencies = [
  "url",
  "uuid",
  "zstd",
+]
+
+[[package]]
+name = "tidb-objstore-endpoint"
+version = "0.0.0"
+dependencies = [
+ "tidb-dev-unify",
+ "tidb-go-url",
+ "tidb-jemalloc",
 ]
 
 [[package]]
@@ -11697,6 +11707,7 @@ dependencies = [
  "tidb-expr",
  "tidb-exprctx",
  "tidb-expression-aggregation",
+ "tidb-expropt",
  "tidb-failpoint",
  "tidb-filter",
  "tidb-fixcontrol",
@@ -17403,6 +17414,7 @@ dependencies = [
  "tidb-model",
  "tidb-mysql",
  "tidb-naming",
+ "tidb-objstore-endpoint",
  "tidb-parser",
  "tidb-plancodec",
  "tidb-privilege-ldap",

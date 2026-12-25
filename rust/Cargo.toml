@@ -87,6 +87,7 @@ members = [
     "crates/tidb-lightning-backend-encode",
     "crates/tidb-lightning-backend-kv",
     "crates/tidb-objstore",
+    "crates/tidb-objstore-endpoint",
     "crates/tidb-objstore-s3like",
     "crates/tidb-go-time-layout",
     "crates/tidb-go-zoneinfo",

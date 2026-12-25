@@ -650,6 +650,10 @@ pub fn new_s3_storage(ctx: &Context, backend: &mut S3, opts: &Options) -> Result
     // `url.Parse` only checks syntax; SDK endpoint errors and retry logs can
     // expose the full URL, so a malformed one is refused before any request.
     let ks3 = s3.provider == tidb_objstore_s3like::KS3_SDK_PROVIDER;
+    // The KS3 SDK cannot resolve KS3 endpoints from a region alone.
+    if ks3 && s3.endpoint.is_empty() {
+        return Err(berrors::annotate(berrors::ERR_STORAGE_INVALID_CONFIG, "KS3 endpoint is required"));
+    }
     if tidb_go_url::parse(&s3.endpoint).is_err() {
         let message = if ks3 { "invalid KS3 endpoint URL" } else { "invalid S3 endpoint URL" };
         return Err(berrors::annotate(berrors::ERR_STORAGE_INVALID_CONFIG, message));

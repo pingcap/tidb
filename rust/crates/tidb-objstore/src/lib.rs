@@ -15,6 +15,7 @@ mod options;
 mod cloud;
 pub mod compress;
 pub mod compressedio;
+pub mod endpoint;
 pub mod error;
 pub mod gopath;
 mod hdfs;
@@ -272,6 +273,17 @@ fn parse_backend_inner(
     }
 }
 
+/// Go `ParseQuery`: "decodes all storage options without exposing query values
+/// in errors". `URL.Query` silently drops options it cannot decode.
+pub(crate) fn parse_query(u: &URL) -> Result<tidb_go_url::Values, String> {
+    let (values, err) = tidb_go_url::parse_query(&u.raw_query);
+    if err.is_some() {
+        // The decoder error may quote part of the query.
+        return Err(invalid_config("parse storage URL query failed: invalid format"));
+    }
+    Ok(values)
+}
+
 /// Go `ExtractQueryParameters`: moves the URL's query parameters into
 /// `options`, matching each normalized key to a json tag, then clears the
 /// query. Go walks the query map in random order, so two keys that
@@ -283,14 +295,7 @@ pub fn extract_query_parameters(
     u: &mut URL,
     options: &mut dyn QueryParameters,
 ) -> Result<(), String> {
-    let (values, err) = tidb_go_url::parse_query(&u.raw_query);
-    if err.is_some() {
-        // The decoder error may quote part of the query.
-        return Err(invalid_config(
-            "parse storage URL query failed: invalid format",
-        ));
-    }
-    for (key, params) in values.0 {
+    for (key, params) in parse_query(u)?.0 {
         let Some(param) = params.first() else {
             continue;
         };

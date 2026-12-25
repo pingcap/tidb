@@ -41,6 +41,12 @@ impl LoadDataExec for crate::Session {
         let mut statement = Stmt::Dml(tidb_ast::NodeBox::new(tidb_ast::DmlStmt::LoadData(Box::new(load.clone()))));
         tidb_planner::preprocess::schema_read_only_checker(&mut statement, &*self)
             .map_err(tidb_executor::driver::planner_error_to_driver)?;
+        // LOCAL paths name client files and must not be interpreted as
+        // storage URLs.
+        if !load.local {
+            tidb_planner::plan_builder::parse_import_source(&load.path, &|| self.cloud_storage_allowed_endpoints())
+                .map_err(tidb_executor::driver::planner_error_to_driver)?;
+        }
         let current_db = self.vars.current_db.clone();
         let env = self.load_data_env();
         let privileges = match load.table.as_slice() {
@@ -62,6 +68,14 @@ impl LoadDataExec for crate::Session {
 }
 
 impl crate::Session {
+    /// `@@global.tidb_cloud_storage_allowed_endpoints`.
+    pub(crate) fn cloud_storage_allowed_endpoints(&self) -> Option<String> {
+        self.vars
+            .global_sysvars()
+            .get(tidb_vardef::tidb_vars::TIDB_CLOUD_STORAGE_ALLOWED_ENDPOINTS)
+            .ok()
+    }
+
     /// Go `clientConn.preprocessLoadDataLocal` accepted the statement (the
     /// client can send files) and the executor was built: on success the
     /// connection may request the file. A failure is the statement's error,
