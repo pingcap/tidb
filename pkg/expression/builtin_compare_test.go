@@ -29,6 +29,22 @@ import (
 func TestCompareFunctionWithRefine(t *testing.T) {
 	ctx := createContext(t)
 
+	// YEAR literal refinement must not change a constant used by another predicate.
+	for _, literalIdx := range []int{0, 1} {
+		one := NewOne()
+		one.HashCode()
+		var a, b Expression = one, &Column{RetType: types.NewFieldType(mysql.TypeYear)}
+		if literalIdx == 1 {
+			a, b = b, a
+		}
+		eq, err := NewFunction(ctx, ast.EQ, types.NewFieldType(mysql.TypeTiny), a, b)
+		require.NoError(t, err)
+		require.Equal(t, int64(1), one.Value.GetInt64())
+		c := eq.(*ScalarFunction).GetArgs()[literalIdx].(*Constant)
+		require.Equal(t, int64(2001), c.Value.GetInt64())
+		require.NotEqual(t, one.HashCode(), c.HashCode())
+	}
+
 	tblInfo := newTestTableBuilder("").add("a", mysql.TypeLong, mysql.NotNullFlag).build()
 	tests := []struct {
 		exprStr string
