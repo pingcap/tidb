@@ -903,15 +903,24 @@ func TestRefreshMetaBasic(t *testing.T) {
 			name  string
 			id    int64
 			table string
+			size  int
 		}{
 			{name: "Database", table: model.InvolvingAll},
-			{name: "Table", id: tbl.ID, table: tbl.Name.O},
+			{name: "Table", id: tbl.ID, table: tbl.Name.O, size: 2},
 		} {
+			batch := &model.RefreshMetaBatch{ID: "test-batch", Size: target.size}
 			err := dom.DDLExecutor().RefreshMeta(sctx, &model.RefreshMetaArgs{
 				SchemaID: db.ID, TableID: target.id,
 				InvolvedDB: db.Name.O, InvolvedTable: target.table,
+				Batch: batch,
 			})
 			require.NoError(t, err, target.name)
+			diff, err := meta.NewReader(store.GetSnapshot(kv.MaxVersion)).GetSchemaDiff(dom.InfoSchema().SchemaMetaVersion())
+			require.NoError(t, err)
+			require.NotNil(t, diff)
+			require.Equal(t, model.ActionRefreshMeta, diff.Type)
+			require.Equal(t, target.id, diff.TableID)
+			require.Equal(t, batch, diff.RefreshMetaBatch)
 		}
 		cached, ok = dom.InfoSchema().SchemaByName(db.Name)
 		require.True(t, ok)
@@ -948,6 +957,10 @@ func TestRefreshMetaBasic(t *testing.T) {
 	testutil.RefreshMeta(sctx, t, de, dbInfo.ID, clonedTableInfo.ID, dbInfo.Name.O, clonedTableInfo.Name.O)
 	newSchemaVer := getSchemaVer(t, sctx)
 	require.Equal(t, oldSchemaVer+1, newSchemaVer)
+	diff, err := meta.NewReader(store.GetSnapshot(kv.MaxVersion)).GetSchemaDiff(newSchemaVer)
+	require.NoError(t, err)
+	require.NotNil(t, diff)
+	require.Nil(t, diff.RefreshMetaBatch)
 	_, err = domain.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test1"), ast.NewCIStr("t2"))
 	require.NoError(t, err)
 

@@ -1564,12 +1564,75 @@ func (fse fakeSQLExecutor) ExecRestrictedSQL(_ context.Context, _ []sqlexec.Opti
 type recordingSession struct {
 	glue.Session
 	refreshArgs []*model.RefreshMetaArgs
+	failAt      int
 }
 
 func (s *recordingSession) RefreshMeta(_ context.Context, args *model.RefreshMetaArgs) error {
+	if len(s.refreshArgs)+1 == s.failAt {
+		return errors.New("injected refresh failure")
+	}
 	cloned := *args
 	s.refreshArgs = append(s.refreshArgs, &cloned)
 	return nil
+}
+
+func TestFullReloadRefreshMetaBatch(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	version, err := logclient.WriteFullReloadDiff(context.Background(), store)
+	require.NoError(t, err)
+	diff, err := meta.NewReader(store.GetSnapshot(kv.MaxVersion)).GetSchemaDiff(version)
+	require.NoError(t, err)
+	require.NotNil(t, diff)
+	require.Equal(t, model.ActionNone, diff.Type)
+	require.True(t, diff.RegenerateSchemaMap)
+	require.NotNil(t, diff.RefreshMetaBatch)
+	require.NotEmpty(t, diff.RefreshMetaBatch.ID)
+	require.Equal(t, 1, diff.RefreshMetaBatch.Size)
+}
+
+func TestRefreshMetaBatch(t *testing.T) {
+	ctx := context.Background()
+	session := &recordingSession{failAt: 2}
+	client := logclient.TEST_NewLogClient(123, 1, 2, 1, nil, session)
+	require.NoError(t, client.RefreshMetaForTables(ctx, &stream.SchemasReplace{}))
+	require.Empty(t, session.refreshArgs)
+	schemas := stream.NewSchemasReplace(map[stream.UpstreamID]*stream.DBReplace{
+		10: {
+			Name: "db", DbID: 110,
+			TableMap: map[stream.UpstreamID]*stream.TableReplace{
+				20: {Name: "old", TableID: 120},
+				21: {Name: "new", TableID: 121},
+				22: {Name: "skipped", TableID: 122, FilteredOut: true},
+			},
+		},
+	}, false, nil, 0, nil, true)
+	schemas.GetDeletedTables()[10] = map[stream.UpstreamID]struct{}{20: {}}
+
+	require.ErrorContains(t, client.RefreshMetaForTables(ctx, schemas), "injected refresh failure")
+	require.Len(t, session.refreshArgs, 1)
+	partial := session.refreshArgs[0].Batch
+	require.NotNil(t, partial)
+	require.NotEmpty(t, partial.ID)
+	require.Zero(t, partial.Size)
+
+	session.failAt = 0
+	session.refreshArgs = nil
+	require.NoError(t, client.RefreshMetaForTables(ctx, schemas))
+	require.Len(t, session.refreshArgs, 3)
+	last := session.refreshArgs[2].Batch
+	require.NotNil(t, last)
+	require.NotEmpty(t, last.ID)
+	require.NotEqual(t, partial.ID, last.ID)
+	require.Equal(t, 3, last.Size)
+	for i, tableID := range []int64{120, 0, 121} {
+		args := session.refreshArgs[i]
+		require.Equal(t, tableID, args.TableID)
+		require.NotNil(t, args.Batch)
+		require.Equal(t, last.ID, args.Batch.ID)
+		if i < 2 {
+			require.Zero(t, args.Batch.Size)
+		}
+	}
 }
 
 func TestInitSchemasReplaceForDDL(t *testing.T) {
@@ -1678,6 +1741,8 @@ func TestInitSchemasReplaceForDDL(t *testing.T) {
 		require.NoError(t, client.RefreshMetaForTables(ctx, schemasReplace))
 		require.Len(t, session.refreshArgs, 1)
 		require.Equal(t, int64(210), session.refreshArgs[0].SchemaID)
+		require.NotNil(t, session.refreshArgs[0].Batch)
+		require.Equal(t, 1, session.refreshArgs[0].Batch.Size)
 		require.Equal(t, int64(120), session.refreshArgs[0].TableID)
 		require.Equal(t, "target_db", session.refreshArgs[0].InvolvedDB)
 	})

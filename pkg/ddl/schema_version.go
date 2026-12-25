@@ -389,6 +389,13 @@ func updateSchemaVersion(jobCtx *jobContext, job *model.Job, multiInfos ...schem
 		err = SetSchemaDiffForRecoverSchema(diff, job)
 	case model.ActionFlashbackCluster:
 		SetSchemaDiffForFlashbackCluster(diff, job)
+	case model.ActionRefreshMeta:
+		args, err := model.GetRefreshMetaArgs(job)
+		if err != nil {
+			return 0, errors.Trace(err)
+		}
+		diff.TableID = job.TableID
+		diff.RefreshMetaBatch = args.Batch
 	default:
 		diff.TableID = job.TableID
 	}

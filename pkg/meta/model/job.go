@@ -1356,6 +1356,8 @@ type SchemaDiff struct {
 	ReadTableFromMeta bool `json:"read_table_from_meta,omitempty"`
 	// IsRefreshMeta is set to true only when this diff is initiated by refreshMeta DDL that's only used by BR
 	IsRefreshMeta bool `json:"-"`
+	// RefreshMetaBatch is set by BR for PiTR full reloads and scoped refreshes.
+	RefreshMetaBatch *RefreshMetaBatch `json:"refresh_meta_batch,omitempty"`
 
 	AffectedOpts []*AffectedOption `json:"affected_options"`
 }
