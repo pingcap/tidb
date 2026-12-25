@@ -17,10 +17,10 @@
 //! file pairs under `corpus/parser/` (`<topic>.txt` + `<topic>.golden.txt`);
 //! see `difftest::load_corpus_dir`.
 //!
-//! Regenerate one topic's golden after changing it:
+//! After changing a topic, regenerate the goldens from a Go master tree (this
+//! branch's own `pkg/parser` answers some statements differently):
 //! ```sh
-//! grep -v '^##' rust/difftests/corpus/parser/<topic>.txt \
-//!   | go run ./rust/difftests/godump restore > rust/difftests/corpus/parser/<topic>.golden.txt
+//! python3 rust/difftests/regen-parser-golden.py <go-master-tree>
 //! ```
 //!
 //! Add a brand-new topic by creating a new `<topic>.txt` + regenerating its

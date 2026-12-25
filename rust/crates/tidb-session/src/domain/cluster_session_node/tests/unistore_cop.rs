@@ -3279,6 +3279,10 @@ fn query_error(session: &mut Session, sql: &str) -> (u16, String) {
 /// one budget, and every processed key reaches `tidb_keys_examined`.
 #[test]
 fn pushed_scans_share_the_max_keys_read_budget_and_feed_keys_examined() {
+    // NextGen refuses `tidb_max_keys_read` (Go `TestTiDBMaxKeysReadInNextGen`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1017)).unwrap();
     session.node_conn().execute_write("USE test").unwrap();

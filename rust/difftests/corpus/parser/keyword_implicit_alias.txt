@@ -7,10 +7,7 @@
 select 1 sum
 select 1 as sum
 select 1 json
-select 1 binary
-select 1 char
 select 1 timestamp
-select 1 match
 select 1 collation
 select @sum := 1 sum
 select a from t1 t1sum

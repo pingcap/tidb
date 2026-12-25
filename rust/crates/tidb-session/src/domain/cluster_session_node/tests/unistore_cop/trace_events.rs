@@ -191,7 +191,9 @@ fn a_write_records_its_statement_and_transaction() {
     assert_eq!(field(planned, "plan_digest"), field(finished, "plan_digest"));
     named("txn.enter");
     let commit = named("txn.commit.start");
-    assert_eq!(field(commit, "pessimistic").as_deref(), Some("false"));
+    // NextGen runs autocommit writes pessimistically (Go `DefaultPessimisticTxn`).
+    let pessimistic = tidb_config_kerneltype::is_next_gen().to_string();
+    assert_eq!(field(commit, "pessimistic"), Some(pessimistic));
     let committed = named("txn.commit.finish");
     assert_eq!(field(committed, "start_ts"), field(commit, "start_ts"));
     assert!(field(committed, "commit_ts").is_some(), "{committed:?}");

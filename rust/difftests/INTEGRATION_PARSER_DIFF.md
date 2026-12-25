@@ -25,24 +25,20 @@ Go-only oracle to hide a Rust parser outcome change.
 
 ## Regeneration
 
-First refresh the source inventory, then capture Go evidence and validate it:
+The answers are Go master's. This branch's own `pkg/parser` is a hand-written
+parser that accepts and restores some statements differently, so the script
+builds the helper inside a Go master tree. First refresh the source inventory:
 
 ```sh
 cd rust
 cargo run -p difftest --bin integration_parser_inventory -- --write
-cargo run -p difftest --bin integration_parser_inventory -- --check
-cargo run -p difftest --bin integration_parser_golden -- --write
+python3 difftests/regen-parser-golden.py <go-master-tree>
 cargo run -p difftest --bin integration_parser_golden -- --check
 ```
 
-`--write` builds `godump` only when its executable is missing or older than
-`godump/main.go`, using `go build -p 12`. It sends all inputs through the
-`framed-restore` mode; the ordinary `godump` line protocol must not be used for
-this ring.
-
-The answers for `TRIM(NULL FROM x)` (five here, three in `corpus/parser/trim`)
-are Go master's, which restores the `NULL`; this tree's older `pkg/parser`
-drops it. A regeneration must keep them until that Go code is merged.
+The script also regenerates `corpus/parser`. It sends the integration inputs
+through the `framed-restore` mode; the ordinary `godump` line protocol must not
+be used for this ring.
 
 ## Wire format
 

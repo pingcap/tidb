@@ -46,6 +46,10 @@ fn keys_examined(session: &mut Session) -> String {
 
 #[test]
 fn a_select_past_the_limit_fails_and_dml_is_exempt() {
+    // NextGen refuses `tidb_max_keys_read` (Go `TestTiDBMaxKeysReadInNextGen`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let mut session = session_with_rows();
     session
         .run("set @@session.tidb_max_keys_read = 100")

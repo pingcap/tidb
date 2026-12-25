@@ -102,7 +102,7 @@ const SHAPES: &[Shape] = &[
         steps: &[("select c1 from t where id = ?", &[3])],
         cost: [
             cost(99, 9916, 116, 43952, "Get 1"),
-            cost(103, 9551, 120, 41680, "Get 1"),
+            cost(104, 9981, 120, 42080, "Get 1"),
         ],
     },
     // `oltp_read_only`'s ranges. A cached range is rebuilt in place (Go

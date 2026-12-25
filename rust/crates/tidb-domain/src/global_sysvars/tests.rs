@@ -564,6 +564,11 @@ mod session_vars {
         let definition = get_sys_var("tidb_max_keys_read").unwrap();
         assert_eq!(definition.validate("-1").unwrap().value, "0");
         assert_eq!(definition.validate("0").unwrap().value, "0");
+        // Go `TestTiDBMaxKeysReadInNextGen`.
+        if tidb_config_kerneltype::is_next_gen() {
+            assert!(definition.validate("1000").is_err());
+            return;
+        }
         assert_eq!(definition.validate("1000").unwrap().value, "1000");
 
         let mut vars = session_vars();

@@ -337,8 +337,11 @@ fn writes_to_a_temporary_index_are_counted_until_it_is_public() {
     }
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 1041);
+    // NextGen always adds an index the fast way and refuses the setting.
+    if !tidb_config_kerneltype::is_next_gen() {
+        exec_all(&mut tk, &["set global tidb_ddl_enable_fast_reorg = on"]);
+    }
     exec_all(&mut tk, &[
-        "set global tidb_ddl_enable_fast_reorg = on",
         "create table i(a int primary key, b int)",
         "insert into i values (1,1),(2,2)",
     ]);

@@ -323,6 +323,26 @@ pub(super) fn tidb_pessimistic_txn_fair_locking(
     Ok(validated)
 }
 
+/// Go `tidb_max_keys_read`: the NextGen storage engine does not enforce the
+/// pushed-down budget, so only 0 is accepted there.
+pub(super) fn tidb_max_keys_read(
+    def: &SysVarDef,
+    validated: Validated,
+    original: &str,
+    scope: u8,
+    lookup: Lookup<'_>,
+) -> Result<Validated, ValidationError> {
+    if tidb_config_kerneltype::is_next_gen() && validated.value != "0" {
+        return Err(ValidationError::SqlError(SqlError::new_f(
+            tidb_mysql::errors::errcode::ErrNotSupportedYet,
+            "%s is not supported in the next generation of TiDB",
+            &[],
+            &[FormatArg::from(def.name)],
+        )));
+    }
+    Ok(validated)
+}
+
 /// Go's nextgen-only `TestTiDBDMLTypeInNextGen` keeps STANDARD
 /// available but rejects BULK with the same 1235 compatibility error.
 pub(super) fn tidb_dml_type(

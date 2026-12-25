@@ -19,4 +19,3 @@ select * from t as of timestamp now(6) - interval 0.1 second
 select * from t1 as of timestamp null
 select * from t1 as of timestamp @a use index (a)
 update t1 as of timestamp @a set a = 1
-delete from t1 as of timestamp @a

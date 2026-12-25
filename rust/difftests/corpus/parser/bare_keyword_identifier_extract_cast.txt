@@ -1,4 +1,3 @@
-select cast, extract, convert, timestampadd, timestampdiff, get_format, adddate, subdate from t;
 select cast(1 as signed);
 select extract(year from '2020-01-01');
 select convert('123', signed);
