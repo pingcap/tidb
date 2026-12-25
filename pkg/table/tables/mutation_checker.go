@@ -480,11 +480,9 @@ func compareMVIndexVal(
 	if _, found := slices.BinarySearchFunc(sorted, idxJSON, types.CompareBinaryJSON); found {
 		return 0, nil
 	}
-	// A miss usually means the value is really absent, but re-check with the per-element scan before
-	// reporting an inconsistency: CompareBinaryJSON is not a strict weak ordering (its mixed float
-	// and integer comparisons use an absolute epsilon, so equality is not transitive), which puts
-	// the sortedness of the slice and the binary-search result on unspecified footing. The scan
-	// compares every element pairwise and is the authoritative verdict.
+	// CompareBinaryJSON is a strict weak ordering, so the miss is authoritative.
+	// Keep the per-element scan as a guard anyway: a false inconsistency here
+	// fails the write.
 	return CompareIndexAndVal(tc, *rowVal, *idxVal, collate.GetBinaryCollator(), true)
 }
 

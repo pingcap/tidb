@@ -722,7 +722,7 @@ func (iw *innerWorker) constructLookupContent(task *lookUpJoinTask) ([]*IndexJoi
 				continue
 			}
 			keyBuf = keyBuf[:0]
-			keyBuf, err = codec.EncodeKey(iw.ctx.GetSessionVars().StmtCtx.TimeZone(), keyBuf, dHashKey...)
+			keyBuf, err = codec.EncodeKeyForEquality(iw.ctx.GetSessionVars().StmtCtx.TimeZone(), keyBuf, dHashKey...)
 			err = iw.ctx.GetSessionVars().StmtCtx.HandleError(err)
 			if err != nil {
 				if terror.ErrorEqual(err, types.ErrWrongValue) {
@@ -926,7 +926,7 @@ func (iw *innerWorker) buildLookUpMap(task *lookUpJoinTask) error {
 			for _, keyCol := range iw.HashCols {
 				d := innerRow.GetDatum(keyCol, iw.RowTypes[keyCol])
 				var err error
-				keyBuf, err = codec.EncodeKey(iw.ctx.GetSessionVars().StmtCtx.TimeZone(), keyBuf, d)
+				keyBuf, err = codec.EncodeKeyForEquality(iw.ctx.GetSessionVars().StmtCtx.TimeZone(), keyBuf, d)
 				err = iw.ctx.GetSessionVars().StmtCtx.HandleError(err)
 				if err != nil {
 					return err

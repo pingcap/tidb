@@ -22,7 +22,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"math/bits"
 	"reflect"
 	"slices"
 	"strconv"
@@ -566,111 +565,97 @@ func (bj *BinaryJSON) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func getInt64FractionLength(i int64) int {
-	absInt := uint64(0)
-	if i < 0 {
-		absInt = uint64(-i)
-	} else {
-		absInt = uint64(i)
-	}
-	return getUint64FractionLength(absInt)
-}
-
-func getUint64FractionLength(i uint64) int {
-	lz := bits.LeadingZeros64(i)
-	tz := bits.TrailingZeros64(i)
-	// 64 bit removes the leading zero, removes the trailing zero and also removes the first "1".
-	fraction := 64 - lz - tz - 1
-	if lz == 64 && tz == 64 {
-		fraction = 0
-	}
-
-	return fraction
-}
-
-// CalculateHashValueSize calculate the size of hash value
+// CalculateHashValueSize returns the number of bytes appended by HashValue.
 func (bj BinaryJSON) CalculateHashValueSize() int64 {
 	switch bj.TypeCode {
-	case JSONTypeCodeInt64:
-		if getInt64FractionLength(bj.GetInt64()) <= 52 {
-			return int64(unsafe.Sizeof(JSONTypeCodeFloat64)) + 8
-		}
-		return int64(len(bj.Value)) + int64(unsafe.Sizeof(bj.TypeCode))
-	case JSONTypeCodeUint64:
-		if getUint64FractionLength(bj.GetUint64()) <= 52 {
-			return int64(unsafe.Sizeof(JSONTypeCodeFloat64)) + 8
-		}
-		return int64(len(bj.Value)) + int64(unsafe.Sizeof(bj.TypeCode))
 	case JSONTypeCodeArray:
-		size := int64(unsafe.Sizeof(bj.TypeCode)) + dataSizeOff
-		elemCount := int(jsonEndian.Uint32(bj.Value))
-		for i := range elemCount {
+		size := int64(1 + dataSizeOff)
+		for i := range bj.GetElemCount() {
 			size += bj.ArrayGetElem(i).CalculateHashValueSize()
 		}
+		return size
 	case JSONTypeCodeObject:
-		elemCount := int(jsonEndian.Uint32(bj.Value))
-		size := int64(unsafe.Sizeof(bj.TypeCode)) + dataSizeOff
-		for i := range elemCount {
-			size += CalculateBinaryJSONSize(string(bj.objectGetKey(i)))
+		size := int64(1 + dataSizeOff)
+		var buf [binary.MaxVarintLen64]byte
+		for i := range bj.GetElemCount() {
+			n := len(bj.objectGetKey(i))
+			size += int64(binary.PutUvarint(buf[:], uint64(n)) + n)
 			size += bj.objectGetVal(i).CalculateHashValueSize()
 		}
+		return size
+	default:
+		// All three numeric types use a one-byte tag and eight bytes of data.
+		return 1 + int64(len(bj.Value))
 	}
-	return int64(len(bj.Value)) + int64(unsafe.Sizeof(bj.TypeCode))
 }
 
-// HashValue converts certain JSON values for aggregate comparisons.
-// For example int64(3) == float64(3.0)
-// Other than the numeric condition, this function has to construct a bidirectional map between hash value
-// and the original representation
+// jsonFloat64ToUint64 returns the integer represented by the shortest
+// round-trip decimal of a nonnegative DOUBLE, if it fits in a uint64.
+// For example, 1.0000000000000001e18 represents 1000000000000000100
+// even though converting the binary value directly gives 1000000000000000128.
+func jsonFloat64ToUint64(f float64) (uint64, bool) {
+	if f <= 1<<53 {
+		return uint64(f), f == math.Trunc(f)
+	}
+	if f >= 1<<64 {
+		return 0, false
+	}
+	// All finite doubles in this range are integral and have at most 20 digits.
+	var buf [20]byte
+	digits := strconv.AppendFloat(buf[:0], f, 'f', -1, 64)
+	n, err := strconv.ParseUint(string(digits), 10, 64)
+	return n, err == nil
+}
+
+// HashValue appends a self-delimiting equality key. Numbers that compare equal
+// under CompareBinaryJSON share one key, so the key can replace the value in
+// the hash tables used for grouping, DISTINCT and joins. It does not preserve
+// comparison order.
+//
+// INT64, UINT64 and integral DOUBLE values are encoded the same way. The type
+// code only marks the sign (JSONTypeCodeInt64 for negative values,
+// JSONTypeCodeUint64 otherwise) and is followed by the eight-byte magnitude,
+// so -0.0, 0.0 and 0 get the same key. An integral DOUBLE is identified by its
+// shortest round-trip decimal, as in compareFloat64Uint64. Any other DOUBLE
+// keeps its type code and raw bits, which is unambiguous because it can only be
+// equal to another DOUBLE, one with the same bits.
 func (bj BinaryJSON) HashValue(buf []byte) []byte {
 	switch bj.TypeCode {
 	case JSONTypeCodeInt64:
-		// Convert to a FLOAT if no precision is lost.
-		// In the future, it will be better to convert to a DECIMAL value instead
-		// See: https://github.com/pingcap/tidb/issues/9988
-
-		// A double precision float can have 52-bit in fraction part.
-		if getInt64FractionLength(bj.GetInt64()) <= 52 {
-			buf = append(buf, JSONTypeCodeFloat64)
-			buf = appendBinaryFloat64(buf, float64(bj.GetInt64()))
-		} else {
-			buf = append(buf, bj.TypeCode)
-			buf = append(buf, bj.Value...)
+		i := bj.GetInt64()
+		if i < 0 {
+			return appendBinaryUint64(append(buf, JSONTypeCodeInt64), uint64(-i))
 		}
-	case JSONTypeCodeUint64:
-		// A double precision float can have 52-bit in fraction part.
-		if getUint64FractionLength(bj.GetUint64()) <= 52 {
-			buf = append(buf, JSONTypeCodeFloat64)
-			buf = appendBinaryFloat64(buf, float64(bj.GetUint64()))
-		} else {
-			buf = append(buf, bj.TypeCode)
-			buf = append(buf, bj.Value...)
+		return appendBinaryUint64(append(buf, JSONTypeCodeUint64), uint64(i))
+	case JSONTypeCodeFloat64:
+		f := bj.GetFloat64()
+		if magnitude, ok := jsonFloat64ToUint64(math.Abs(f)); ok {
+			tag := JSONTypeCodeUint64
+			if f < 0 {
+				tag = JSONTypeCodeInt64
+			}
+			return appendBinaryUint64(append(buf, tag), magnitude)
 		}
 	case JSONTypeCodeArray:
-		// this hash value is bidirectional, because you can get the element one-by-one
-		// and you know the end of it, as the elemCount is also appended here
 		buf = append(buf, bj.TypeCode)
-		elemCount := int(jsonEndian.Uint32(bj.Value))
-		buf = append(buf, bj.Value[0:dataSizeOff]...)
-		for i := range elemCount {
+		buf = append(buf, bj.Value[:dataSizeOff]...)
+		for i := range bj.GetElemCount() {
 			buf = bj.ArrayGetElem(i).HashValue(buf)
 		}
+		return buf
 	case JSONTypeCodeObject:
-		// this hash value is bidirectional, because you can get the key using the json
-		// string format, and get the value accordingly.
 		buf = append(buf, bj.TypeCode)
-		elemCount := int(jsonEndian.Uint32(bj.Value))
-		buf = append(buf, bj.Value[0:dataSizeOff]...)
-		for i := range elemCount {
-			keyJSON := CreateBinaryJSON(string(bj.objectGetKey(i)))
-			buf = append(buf, keyJSON.Value...)
+		buf = append(buf, bj.Value[:dataSizeOff]...)
+		for i := range bj.GetElemCount() {
+			key := bj.objectGetKey(i)
+			buf = binary.AppendUvarint(buf, uint64(len(key)))
+			buf = append(buf, key...)
 			buf = bj.objectGetVal(i).HashValue(buf)
 		}
-	default:
-		buf = append(buf, bj.TypeCode)
-		buf = append(buf, bj.Value...)
+		return buf
 	}
-	return buf
+	buf = append(buf, bj.TypeCode)
+	return append(buf, bj.Value...)
 }
 
 // GetValue return the primitive value of the JSON.
