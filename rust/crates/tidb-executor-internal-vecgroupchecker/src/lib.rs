@@ -647,7 +647,7 @@ fn eval_group_item(
                 Some(tidb_datatype::EvalType::Int),
                 Datum::Bit(value) | Datum::BinaryLiteral(value),
             ) => {
-                let warnings = GroupWarnings(ctx);
+                let warnings = tidb_expr::constant::ConversionWarnings(ctx);
                 let zone = ctx.time_zone();
                 let context = tidb_datatype::ConversionContext::new(
                     ctx.type_flags(),
@@ -667,20 +667,6 @@ fn eval_group_item(
             (_, value) => value,
         },
     )
-}
-
-struct GroupWarnings<'a, C>(&'a C);
-
-impl<C: Columns> tidb_context::ConversionWarningAppender for GroupWarnings<'_, C> {
-    fn append_conversion_warning(&self, warning: tidb_terror::TerrorError) {
-        let warning = warning.to_sql_error();
-        self.0.append_sql_warn(tidb_context::SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            warning.code,
-            warning.message.clone(),
-            warning.identity,
-        ));
-    }
 }
 
 /// Go compares evaluated columns in their own domains. Avoid scalar SQL

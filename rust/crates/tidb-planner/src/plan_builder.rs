@@ -2362,21 +2362,32 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
     /// enclosing build already owns the hints.
     /// Whether this build is the statement's root, which walks its hints.
     fn begin_hint_build(&mut self, query: &impl tidb_ast::Visitable) -> bool {
+        self.begin_hint_build_with(|| tidb_hint::QBHintHandler::read(query))
+    }
+
+    /// Installs the handler `read` gives, unless an enclosing build owns the
+    /// hints: whether this one does.
+    fn begin_hint_build_with(&mut self, read: impl FnOnce() -> tidb_hint::QBHintHandler) -> bool {
         if self.qb_hint_handler.is_some() {
             return false;
         }
-        let mut handler = tidb_hint::QBHintHandler::read(query);
-        for warning in handler.take_warnings() {
-            self.ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            warning.code,
-            warning.message.clone(),
-            warning.identity,
-        ));
-        }
+        let mut handler = read();
+        Self::append_hint_warnings(self.ctx, &mut handler);
         self.qb_hint_state = Some(handler.new_build_state());
         self.qb_hint_handler = Some(handler);
         true
+    }
+
+    /// Files the warnings `handler` collected with the statement.
+    fn append_hint_warnings(ctx: &C, handler: &mut tidb_hint::QBHintHandler) {
+        for warning in handler.take_warnings() {
+            ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
+                tidb_context::WarningLevel::Warning,
+                warning.code,
+                warning.message.clone(),
+                warning.identity,
+            ));
+        }
     }
 
     fn end_hint_build(&mut self) {
@@ -2392,14 +2403,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             for warning in handler.handle_unused_view_hints(state) {
                 self.ctx.append_warning(1815, &warning);
             }
-            for warning in handler.take_warnings() {
-                self.ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            warning.code,
-            warning.message.clone(),
-            warning.identity,
-        ));
-            }
+            Self::append_hint_warnings(self.ctx, handler);
         }
     }
 
@@ -5961,20 +5965,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         select: &SelectStmt,
         build: impl FnOnce(&mut Self) -> Result<T, PlanError>,
     ) -> Result<T, PlanError> {
-        let owns_hint_build = self.qb_hint_handler.is_none();
-        if owns_hint_build {
-            let mut handler = tidb_hint::QBHintHandler::read_dml_source(select);
-            for warning in handler.take_warnings() {
-                self.ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            warning.code,
-            warning.message.clone(),
-            warning.identity,
-        ));
-            }
-            self.qb_hint_state = Some(handler.new_build_state());
-            self.qb_hint_handler = Some(handler);
-        }
+        let owns_hint_build = self.begin_hint_build_with(|| tidb_hint::QBHintHandler::read_dml_source(select));
         self.qb_offset.push(0);
         let hint_frame = self.push_query_block_hints(select);
         let result = build(self);

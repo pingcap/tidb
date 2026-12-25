@@ -735,7 +735,7 @@ fn datum_to_unix_nanos(
     // Go `datums[0].ConvertTo(StmtCtx.TypeCtx(), timeType)`; an error keeps
     // the predicate.
     let zone = ctx.time_zone();
-    let warnings = crate::point_get_value::StatementWarnings(ctx);
+    let warnings = tidb_expr::constant::ConversionWarnings(ctx);
     let converted = datum
         .convert_to_in_context(
             &target,

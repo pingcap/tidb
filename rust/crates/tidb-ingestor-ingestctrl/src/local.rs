@@ -75,25 +75,27 @@ pub struct Backend {
 impl Backend {
     /// Go `NewBackend`.
     pub fn new(cfg: BackendConfig, importer: Arc<dyn ImportClient>) -> Result<Self> {
-        importer.check_multi_ingest_support(&Context::background())?;
-        let check_tikv_space = !tikv_side_check_free_space(importer.as_ref());
-        let engine_mgr = crate::engine_mgr::EngineManager::new(cfg.clone(), Some(tikv_codec(&importer)))?;
-        Ok(Self {
-            cfg,
-            engine_mgr,
-            importer,
-            write_limiter: crate::localhelper::StoreWriteLimiter::new(0),
-            collector: Mutex::new(None),
-            check_tikv_space,
-        })
+        Self::over(cfg, importer, crate::engine_mgr::EngineManager::new)
     }
 
     /// Go `NewIngestor`: a backend that ingests external engines only, so it
     /// needs no sort directory.
     pub fn new_ingestor(cfg: BackendConfig, importer: Arc<dyn ImportClient>) -> Result<Self> {
+        Self::over(cfg, importer, |cfg, codec| Ok(crate::engine_mgr::EngineManager::without_sort_dir(cfg, codec)))
+    }
+
+    /// A backend over `importer`, once its stores support multi-ingest.
+    fn over(
+        cfg: BackendConfig,
+        importer: Arc<dyn ImportClient>,
+        engine_mgr: impl FnOnce(
+            BackendConfig,
+            Option<tidb_ingestor_simplesst::KeyCodec>,
+        ) -> Result<crate::engine_mgr::EngineManager>,
+    ) -> Result<Self> {
         importer.check_multi_ingest_support(&Context::background())?;
         let check_tikv_space = !tikv_side_check_free_space(importer.as_ref());
-        let engine_mgr = crate::engine_mgr::EngineManager::without_sort_dir(cfg.clone(), Some(tikv_codec(&importer)));
+        let engine_mgr = engine_mgr(cfg.clone(), Some(tikv_codec(&importer)))?;
         Ok(Self {
             cfg,
             engine_mgr,

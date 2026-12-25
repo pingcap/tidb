@@ -414,7 +414,8 @@ fn fraction_of_base_points_inner(
         return -1.0;
     };
     let location = ctx.evaluate.location();
-    let warnings = DroppedWarnings;
+    // Go truncates the warnings the conversion adds.
+    let warnings = tidb_context::IgnoreConversionWarnings;
     let conversion = tidb_datatype::ConversionContext::new(
         ctx.evaluate.type_flags(),
         tidb_datatype::ConversionLocation::from_time_zone(&location),
@@ -541,13 +542,6 @@ fn base_row_count(
         ctx.options,
     )?;
     Ok(estimate.est)
-}
-
-/// A conversion's warnings dropped, as Go truncates them.
-struct DroppedWarnings;
-
-impl tidb_context::ConversionWarningAppender for DroppedWarnings {
-    fn append_conversion_warning(&self, _: tidb_terror::TerrorError) {}
 }
 
 /// Go `isSafeToEvaluate`: evaluating `expr` while planning can't change

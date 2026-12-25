@@ -169,7 +169,7 @@ pub fn name_value_pair_value(
             None => NameValuePairValue::Decline,
         };
     }
-    let warnings = StatementWarnings(ctx);
+    let warnings = tidb_expr::constant::ConversionWarnings(ctx);
     let zone = ctx.time_zone();
     let context = tidb_datatype::ConversionContext::new(
         ctx.type_flags(),
@@ -229,7 +229,7 @@ pub fn convert_constant_to_datum(
         return Err(ConvertConstantError::Changed);
     }
     let value = in_column_collation(column, value);
-    let warnings = StatementWarnings(ctx);
+    let warnings = tidb_expr::constant::ConversionWarnings(ctx);
     let zone = ctx.time_zone();
     let context = tidb_datatype::ConversionContext::new(
         ctx.type_flags(),
@@ -310,19 +310,4 @@ fn compares_equal(
         Some(_) => return false,
     }
     ordering == std::cmp::Ordering::Equal
-}
-
-/// The statement's warning list as the conversion's warning sink.
-pub(crate) struct StatementWarnings<'a>(pub(crate) &'a dyn Columns);
-
-impl tidb_context::ConversionWarningAppender for StatementWarnings<'_> {
-    fn append_conversion_warning(&self, warning: tidb_terror::TerrorError) {
-        let warning = warning.to_sql_error();
-        self.0.append_sql_warn(tidb_context::SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            warning.code,
-            warning.message.clone(),
-            warning.identity,
-        ));
-    }
 }

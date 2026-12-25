@@ -844,16 +844,6 @@ fn materialize_stored_literal_with_system_zone(
     Ok(converted)
 }
 
-/// The evaluation context's warnings as the conversion's sink.
-struct EvalWarnings<'a>(&'a dyn tidb_exprctx::Columns);
-
-impl tidb_context::ConversionWarningAppender for EvalWarnings<'_> {
-    fn append_conversion_warning(&self, warning: tidb_terror::TerrorError) {
-        let reported = warning.to_sql_error();
-        self.0.append_warning(reported.code, &reported.message);
-    }
-}
-
 /// Go `getColDefaultValue`, the non-expression branch of
 /// `table.GetColDefaultValue` (snake_case cannot tell the two Go names
 /// apart): the value an omitted column takes for ONE row. A settled default
@@ -874,7 +864,7 @@ pub fn evaluate(
             unreachable!("a default is settled or computed")
         };
         let zone = ctx.time_zone();
-        let warnings = EvalWarnings(ctx);
+        let warnings = tidb_expr::constant::ConversionWarnings(ctx);
         let converted = materialize_stored_literal(
             value,
             field_type,

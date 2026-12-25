@@ -639,7 +639,7 @@ impl ValueConverter<'_> {
             .with_ignore_zero_in_date_err(true)
             .with_ignore_invalid_date_err(self.ctx.date_modes().allow_invalid_dates)
             .with_allow_negative_to_unsigned(true);
-        let warnings = StatementWarnings(self.ctx);
+        let warnings = tidb_expr::constant::ConversionWarnings(self.ctx);
         let zone = self.ctx.session_zone();
         let context = tidb_datatype::ConversionContext::new(
             flags,
@@ -648,22 +648,6 @@ impl ValueConverter<'_> {
         );
         tidb_util_regionsplit::convert_value_to_column_type(&value, column, &context, &zone)
             .map_err(DriverError::Mysql)
-    }
-}
-
-/// The statement's warning buffer as the conversion's warning sink.
-pub(crate) struct StatementWarnings<'a>(pub(crate) &'a StmtContext);
-
-impl tidb_context::ConversionWarningAppender for StatementWarnings<'_> {
-    fn append_conversion_warning(&self, warning: tidb_terror::TerrorError) {
-        let reported = warning.to_sql_error();
-        self.0
-            .append_sql_warn(tidb_context::SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            reported.code,
-            reported.message.clone(),
-            reported.identity,
-        ));
     }
 }
 
