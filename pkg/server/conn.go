@@ -38,6 +38,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
@@ -771,6 +772,10 @@ func (cc *clientConn) handleAuthPlugin(ctx context.Context, resp *handshake.Resp
 }
 
 // authSha implements the caching_sha2_password specific part of the protocol.
+// If a digest is cached from an earlier full authentication, the scramble in the handshake
+// response is accepted as is (fast authentication). Otherwise the client is asked for the
+// full authentication, i.e. the plaintext password over a secure channel.
+// See https://dev.mysql.com/doc/dev/mysql-server/latest/page_caching_sha2_authentication_exchanges.html
 func (cc *clientConn) authSha(ctx context.Context, resp handshake.Response41) ([]byte, error) {
 	const (
 		shaCommand       = 1
@@ -786,9 +791,13 @@ func (cc *clientConn) authSha(ctx context.Context, resp handshake.Response41) ([
 		return []byte{}, nil
 	}
 
-	// Currently we always send a "FastAuthFail" as the cached part of the protocol isn't implemented yet.
-	// This triggers the client to send the full response.
-	err := cc.writePacket([]byte{0, 0, 0, 0, shaCommand, fastAuthFail})
+	// A "FastAuthFail" triggers the client to send the full response.
+	reply := byte(fastAuthFail)
+	fastAuth := cc.cachingSha2FastAuth(ctx, resp.Auth)
+	if fastAuth {
+		reply = fastAuthOk
+	}
+	err := cc.writePacket([]byte{0, 0, 0, 0, shaCommand, reply})
 	if err != nil {
 		logutil.Logger(ctx).Warn("authSha packet write failed", zap.Error(err))
 		return nil, err
@@ -798,13 +807,43 @@ func (cc *clientConn) authSha(ctx context.Context, resp handshake.Response41) ([
 		logutil.Logger(ctx).Warn("authSha packet flush failed", zap.Error(err))
 		return nil, err
 	}
+	if fastAuth {
+		return resp.Auth, nil
+	}
 
 	data, err := cc.readPacket()
 	if err != nil {
 		logutil.Logger(ctx).Warn("authSha packet read failed", zap.Error(err))
 		return nil, err
 	}
-	return bytes.Trim(data, "\x00"), nil
+	password := bytes.Trim(data, "\x00")
+	// A scramble is only expected as the handshake response, so one sent in place of the
+	// password is refused like a wrong password. This is best effort: if the digest is
+	// cached only after this check, ConnectionVerification accepts the scramble, which
+	// takes the same secret as a fast authentication.
+	if len(password) == sha256.Size && cc.cachingSha2FastAuth(ctx, password) {
+		return nil, servererr.ErrAccessDenied.FastGenByArgs(cc.user, cc.peerHost, "YES")
+	}
+	return password, nil
+}
+
+// cachingSha2FastAuth reports whether the scramble can be accepted without a full authentication.
+func (cc *clientConn) cachingSha2FastAuth(ctx context.Context, scramble []byte) bool {
+	tctx := cc.getCtx()
+	if tctx == nil {
+		return false
+	}
+	host, _, err := cc.PeerHost("YES", false)
+	if err != nil {
+		return false
+	}
+	// At the connection limit the login is refused before the password is checked, so
+	// answer like a cache miss, as VerifyCachingSha2FastAuth does for an unmet TLS requirement.
+	// The refusal is logged when openSessionAndDoAuth checks the limit, not here.
+	if cc.checkUserConnectionLimit(host, false) != nil {
+		return false
+	}
+	return tctx.VerifyCachingSha2FastAuth(ctx, &auth.UserIdentity{Username: cc.user, Hostname: host}, cc.salt, scramble)
 }
 
 // authSM3 implements the tidb_sm3_password specific part of the protocol.

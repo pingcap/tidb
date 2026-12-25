@@ -3949,6 +3949,16 @@ func (s *session) AuthPluginForUser(ctx context.Context, user *auth.UserIdentity
 	return authplugin, nil
 }
 
+// VerifyCachingSha2FastAuth implements the Session interface.
+func (s *session) VerifyCachingSha2FastAuth(ctx context.Context, user *auth.UserIdentity, salt, scramble []byte) bool {
+	authUser, err := s.MatchIdentity(ctx, user.Username, user.Hostname)
+	if err != nil {
+		return false
+	}
+	pm := privilege.GetPrivilegeManager(s)
+	return pm.VerifyCachingSha2FastAuth(ctx, authUser.Username, authUser.Hostname, salt, scramble, s.sessionVars)
+}
+
 // Auth validates a user using an authentication string and salt.
 // If the password fails, it will keep trying other users until exhausted.
 // This means it can not be refactored to use MatchIdentity yet.
