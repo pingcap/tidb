@@ -55,6 +55,8 @@ listener entirely. Normal-mode HTTP API availability is unchanged.
 
 3. Get the metadata of all regions
 
+    This endpoint is registered only when `store` is configured as `tikv`. If PD returns no region for a requested region ID, TiDB returns an error containing its decimal ID, such as `region not found for regionID 123`.
+
     ```shell
     curl http://{TiDBIP}:10080/regions/meta
     ```
@@ -740,11 +742,11 @@ timezone.*
     "success!"
     ```
 
-41. Set split & scatter regions concurrency before ingest, and ingest request concurrency. Value ranges:
-    - `max-batch-split-ranges`: `[1, 9223372036854775807]`, default `2048`
-    - `max-split-ranges-per-sec`: `[0, 9223372036854775807]`, default `0` (no limit)
-    - `max-ingest-per-sec`: `[0, 9223372036854775807]`, default `0` (no limit)
-    - `max-ingest-inflight`: `[0, 9223372036854775807]`, default `0` (no limit)
+41. Set split & scatter regions concurrency before ingest, and ingest request concurrency. Values are decoded as IEEE-754 `float64` and must be non-negative and strictly less than `float64(math.MaxInt)` (`9223372036854775808` on 64-bit, so the largest accepted `float64` value is `9223372036854774784`). Negative values return HTTP 400 with `"value must be >= 0"`; values that decode to `>= float64(math.MaxInt)` (including `9223372036854775807`, which rounds to `2^63` in `float64`, and `1e20`) return HTTP 400 with `"value must fit in int"`. Value ranges:
+    - `max-batch-split-ranges`: `[1, 9223372036854774784]`, default `2048`
+    - `max-split-ranges-per-sec`: `[0, 9223372036854774784]`, default `0` (no limit)
+    - `max-ingest-per-sec`: `[0, 9223372036854774784]`, default `0` (no limit)
+    - `max-ingest-inflight`: `[0, 9223372036854774784]`, default `0` (no limit)
 
     ```shell
     curl http://{TiDBIP}:10080/ingest/max-batch-split-ranges

@@ -431,6 +431,25 @@ func TestWalk(t *testing.T) {
 		require.Same(t, replacement, root.Expr)
 	})
 
+	t.Run("fts_field_preserves_analyzer_on_expression_replacement", func(t *testing.T) {
+		column := &parserast.ColumnNameExpr{Name: &parserast.ColumnName{}}
+		field := &parserast.FTSQueryFieldExpr{Expr: column, ParserName: "NGRAM"}
+		replacement := &parserast.BinaryOperationExpr{}
+		node, ok := field.Accept(&testVisitor{
+			enter: func(n parserast.Node) (parserast.Node, bool) { return n, false },
+			leave: func(n parserast.Node) (parserast.Node, bool) {
+				if n == column {
+					return replacement, true
+				}
+				return n, true
+			},
+		})
+		require.True(t, ok)
+		require.Same(t, field, node)
+		require.Same(t, replacement, field.Expr)
+		require.Equal(t, "NGRAM", field.ParserName)
+	})
+
 	t.Run("existing_visitor_replaces_table_hints", func(t *testing.T) {
 		original := &parserast.TableOptimizerHint{}
 		replacement := &parserast.TableOptimizerHint{}
@@ -699,11 +718,11 @@ func (n *fixtureNode) AcceptInPlace(v InPlaceVisitor) bool {
 		}, fastPaths)
 	})
 
-	require.Equal(t, 213, acceptCount)
-	require.Equal(t, 213, acceptInPlaceCount)
+	require.Equal(t, 215, acceptCount)
+	require.Equal(t, 215, acceptInPlaceCount)
 	require.Equal(t, 6, legacyHelperCount)
-	require.Equal(t, 219, acceptCount+legacyHelperCount)
-	require.Equal(t, 140, functionsWithWritebacks)
+	require.Equal(t, 221, acceptCount+legacyHelperCount)
+	require.Equal(t, 142, functionsWithWritebacks)
 	require.Empty(t, cacheIssues, "replacement-mode cache issues: %s", formatCacheIssues(cacheIssues))
 	require.Empty(t, forbiddenSymbols, "removed in-place replacement symbols remain: %s", strings.Join(forbiddenSymbols, ", "))
 	require.Empty(t, acceptInPlaceContractViolations,
@@ -713,7 +732,7 @@ func (n *fixtureNode) AcceptInPlace(v InPlaceVisitor) bool {
 	require.Empty(t, inPlaceStopContractViolations,
 		"in-place child traversal results must stop the current traversal when false: %s",
 		strings.Join(inPlaceStopContractViolations, ", "))
-	require.Len(t, candidates, 271, "writeback candidates: %s", formatWritebackCandidates(candidates))
+	require.Len(t, candidates, 275, "writeback candidates: %s", formatWritebackCandidates(candidates))
 
 	var guarded []writebackCandidate
 	for _, candidate := range candidates {
@@ -722,7 +741,7 @@ func (n *fixtureNode) AcceptInPlace(v InPlaceVisitor) bool {
 		}
 	}
 	require.Empty(t, guarded, "guarded writebacks: %s", formatWritebackCandidates(guarded))
-	require.Equal(t, 271, len(candidates)-len(guarded), "unguarded writebacks: %s", formatWritebackCandidates(candidates))
+	require.Equal(t, 275, len(candidates)-len(guarded), "unguarded writebacks: %s", formatWritebackCandidates(candidates))
 }
 
 func unpropagatedInPlaceTraversalCalls(function *goast.FuncDecl) (int, []*goast.CallExpr) {
