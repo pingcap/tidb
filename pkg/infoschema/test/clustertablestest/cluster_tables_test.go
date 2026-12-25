@@ -2076,3 +2076,78 @@ func TestPlanCacheView(t *testing.T) {
 		return true
 	}, time.Second*2, time.Millisecond*100)
 }
+
+func TestPlanCacheViewPrivilege(t *testing.T) {
+	s := new(clusterTablesSuite)
+	s.store, s.dom = testkit.CreateMockStoreAndDomain(t)
+	s.rpcserver, s.listenAddr = s.setUpRPCService(t, "127.0.0.1:0", nil)
+	s.httpServer, s.mockAddr = s.setUpMockPDHTTPServer()
+	s.startTime = time.Now()
+	defer s.httpServer.Close()
+	defer s.rpcserver.Stop()
+
+	root := s.newTestKitWithRoot(t)
+	root.MustExec(`set global tidb_enable_instance_plan_cache=1`)
+	defer root.MustExec(`set global tidb_enable_instance_plan_cache=0`)
+	root.MustExec(`create table t (a int)`)
+	executeAndWaitForPlan := func(tk *testkit.TestKit, executeSQL, sqlText string) {
+		require.Eventually(t, func() bool {
+			if err := tk.ExecToErr(executeSQL); err != nil {
+				return false
+			}
+			for _, row := range root.MustQuery(`select sql_text from information_schema.tidb_plan_cache`).Rows() {
+				if row[0] == sqlText {
+					return true
+				}
+			}
+			return false
+		}, time.Second*2, time.Millisecond*100)
+	}
+	root.MustExec(`prepare root_stmt from 'select a from t where a<?'`)
+	root.MustExec(`set @a=1`)
+	executeAndWaitForPlan(root, `execute root_stmt using @a`, `select a from t where a<?`)
+	root.MustExec(`create user 'plan_cache_user'@'localhost'`)
+	root.MustExec(`create user 'plan_cache_user'@'%'`)
+	root.MustExec(`grant select on test.t to 'plan_cache_user'@'localhost'`)
+	root.MustExec(`grant select on test.t to 'plan_cache_user'@'%'`)
+	defer root.MustExec(`drop user 'plan_cache_user'@'localhost'`)
+	defer root.MustExec(`drop user 'plan_cache_user'@'%'`)
+
+	user := s.newTestKitWithRoot(t)
+	require.NoError(t, user.Session().Auth(&auth.UserIdentity{
+		Username: "plan_cache_user",
+		Hostname: "localhost",
+	}, nil, nil, nil))
+	user.MustExec(`prepare user_stmt from 'select a from t where a>?'`)
+	user.MustExec(`set @a=1`)
+	executeAndWaitForPlan(user, `execute user_stmt using @a`, `select a from t where a>?`)
+
+	otherHostUser := s.newTestKitWithRoot(t)
+	require.NoError(t, otherHostUser.Session().Auth(&auth.UserIdentity{
+		Username: "plan_cache_user",
+		Hostname: "10.0.0.1",
+	}, nil, nil, nil))
+	otherHostUser.MustExec(`prepare user_stmt from 'select a from t where a=?'`)
+	otherHostUser.MustExec(`set @a=1`)
+	executeAndWaitForPlan(otherHostUser, `execute user_stmt using @a`, `select a from t where a=?`)
+
+	for _, tableName := range []string{"tidb_plan_cache", "cluster_tidb_plan_cache"} {
+		query := fmt.Sprintf(`select parse_user, sql_text from information_schema.%s where sql_text in ('select a from t where a<?', 'select a from t where a>?', 'select a from t where a=?') order by parse_user, sql_text`, tableName)
+		user.MustQuery(query).Check(testkit.Rows("plan_cache_user select a from t where a>?"))
+		otherHostUser.MustQuery(query).Check(testkit.Rows("plan_cache_user select a from t where a=?"))
+	}
+
+	root.MustExec(`grant process on *.* to 'plan_cache_user'@'localhost'`)
+	require.NoError(t, user.Session().Auth(&auth.UserIdentity{
+		Username: "plan_cache_user",
+		Hostname: "localhost",
+	}, nil, nil, nil))
+	for _, tableName := range []string{"tidb_plan_cache", "cluster_tidb_plan_cache"} {
+		query := fmt.Sprintf(`select parse_user, sql_text from information_schema.%s where sql_text in ('select a from t where a<?', 'select a from t where a>?', 'select a from t where a=?') order by parse_user, sql_text`, tableName)
+		user.MustQuery(query).Check(testkit.Rows(
+			"plan_cache_user select a from t where a=?",
+			"plan_cache_user select a from t where a>?",
+			"root select a from t where a<?",
+		))
+	}
+}
