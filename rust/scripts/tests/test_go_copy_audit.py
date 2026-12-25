@@ -113,6 +113,23 @@ class GoCopyAudit(unittest.TestCase):
         self.assertIn(("name", "read_row_count"), found)
         self.assertIn(("text", "the row has no count of its own"), found)
 
+    def test_a_port_only_tests_call(self):
+        go = {"x/x.go": "package x\n\nfunc PickName(a int) int {\n\treturn a\n}\n"}
+        called = {**go, "y/y.go": "package y\n\nfunc run() {\n\tx.PickName(1)\n}\n"}
+        port = "/// Go `PickName`: the first name.\npub fn {name}(a: u8) -> u8 {{\n    let b = a;\n    b\n}}\n"
+        test = "#[cfg(test)]\nmod tests {\n    fn t() { super::pick_name(1); }\n}\n"
+        rust = {"a/src/lib.rs": "pub use one::pick_name;\n" + port.format(name="pick_name") + test}
+        self.assertEqual(self.found(rust, called), {("idle", "a::pick_name")})
+        # Under another name, a comment that opens with Go's name tells it.
+        self.assertEqual(self.found({"a/src/lib.rs": port.format(name="choose")}, called), {("idle", "a::choose")})
+        # Go only tests it too.
+        self.assertEqual(self.found(rust, go), set())
+        # A caller in product code, or a trait whose caller is elsewhere.
+        rust["b/src/lib.rs"] = "fn run() { a::pick_name(1); }\n"
+        self.assertEqual(self.found(rust, called), set())
+        rust = {"a/src/lib.rs": "impl Pick for It {\n" + port.format(name="pick_name") + "}\n"}
+        self.assertEqual(self.found(rust, called), set())
+
     def test_different_code_is_no_copy(self):
         self.assertEqual(self.found({"a/src/lib.rs": ADD, "b/src/lib.rs": COMPARE.format(
             name="compare", trim="trim", decode="decode", weigh="weight", order="Ordering"),

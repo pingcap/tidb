@@ -142,22 +142,26 @@ def product_functions(crates):
             yield os.path.relpath(path, crates), text, code, m.start(), m.group(1), brace.start(), done
 
 
+def doc_start(text, start):
+    """Where the comments and attributes above the function at `start` begin."""
+    while True:
+        previous = text.rfind('\n', 0, max(start - 1, 0)) + 1
+        if previous == start or not re.match(r'[ \t]*(///|#\[|//)', text[previous:start]):
+            return start
+        start = previous
+
+
 def rust_functions():
     """(path, name, claim, code lines, doc cites, all cites) of product code."""
     out = []
     for path, text, code, start, name, _, end in product_functions(os.path.join(ROOT, "crates")):
-        doc_start = start
-        while True:
-            previous = text.rfind('\n', 0, max(doc_start - 1, 0)) + 1
-            if previous == doc_start or not re.match(r'[ \t]*(///|#\[|//)', text[previous:doc_start]):
-                break
-            doc_start = previous
-        claim = CLAIM.match(text, doc_start)
+        doc = doc_start(text, start)
+        claim = CLAIM.match(text, doc)
         out.append((
             path, name, claim.group(1).lower() if claim else None,
             code_lines(code, start, end),
-            [c.group(2).lower() for c in CITE.finditer(text, doc_start, start)],
-            {c.group(2).lower() for c in CITE.finditer(text, doc_start, end)},
+            [c.group(2).lower() for c in CITE.finditer(text, doc, start)],
+            {c.group(2).lower() for c in CITE.finditer(text, doc, end)},
         ))
     return out
 

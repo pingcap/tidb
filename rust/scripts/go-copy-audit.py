@@ -33,6 +33,11 @@ name    more crates define a free function of this name (two words or more)
 text    more crates contain this message (four words or more, or 40
         characters) than Go files do: a check, an error or a statement written
         again. Texts of `expect` and of assertions do not count.
+idle    the port of a Go function, by its name or by the first words of its
+        comment ("Go `X`:"), that no product code mentions. Either another
+        function does X's work on the live path, and the tests of the port say
+        nothing about it, or X's caller was never ported. `--list` names the
+        live functions that cite X. A function Go itself only tests is allowed.
 
 scripts/tests/test_go_copy_audit.py plants a copy for each kind.
 
@@ -54,7 +59,7 @@ SPEC.loader.exec_module(shape)
 ROOT = os.path.dirname(HERE)
 CRATES = os.path.join(ROOT, "crates")
 BASELINE = os.path.join(ROOT, "docs/parity/go-copy.tsv")
-KINDS = ("code", "same", "near", "tiny", "type", "name", "text")
+KINDS = ("code", "same", "near", "tiny", "type", "name", "text", "idle")
 RUN, RUN_IN_ONE_CRATE, RUN_NAMES = 40, 100, 8
 # `same`: the smallest body, and how many method names, macros and numbers it needs.
 SAME_FLOOR, SAME_MARKS = 30, 4
@@ -71,6 +76,8 @@ IDIOM = 12
 # A table's row is mostly punctuation: a run of rows holds fewer names.
 TABLE_NAMES = 4
 NAME_FLOOR = 12
+# `idle`: the smallest function; a shorter one is an accessor.
+IDLE_LINES = 4
 SLACK = 1.05
 
 TOKEN = re.compile(
@@ -236,6 +243,49 @@ def go_types(tree):
     return packages
 
 
+TRAIT_IMPL = re.compile(r'^[ \t]*(?:unsafe\s+)?impl\b[^{};]*\bfor\b[^{};]*\{', re.M)
+SERDE = re.compile(r'#\[(?:serde|cfg_attr)\([^\]]*\]')
+
+
+def called_in_go(tree):
+    """Lowercase names of the Go functions Go's product code mentions."""
+    defined, mentions = collections.Counter(), collections.Counter()
+    for part in ("pkg", "br", "cmd", "lightning", "dumpling"):
+        for path in shape.files(os.path.join(tree, part), ".go", {"testdata", "tests"}):
+            if not path.endswith("_test.go"):
+                code = shape.blank(shape.read(path), shape.GO_TOKEN)
+                defined.update(m.group(1) for m in shape.GO_FN.finditer(code))
+                mentions.update(re.findall(r'[A-Za-z_]\w*', code))
+    return {name.lower() for name, count in defined.items() if mentions[name] > count}
+
+
+def idle_ports(tree):
+    """(function, place, code lines, live functions that cite the same Go
+    function) of the ports no product code mentions."""
+    go, mentions, inside = called_in_go(tree), collections.Counter(), {}
+    for path, text, code in product_sources():
+        inside[path] = [(m.start(), shape.close(code, m.end() - 1)) for m in TRAIT_IMPL.finditer(code)]
+        body = re.sub(r'\buse\s+[^;]*;|\bfn\s+\w+', ' ', code)
+        mentions.update(re.findall(r'\b[a-z_]\w*', body))
+        for m in SERDE.finditer(text):
+            mentions.update(re.findall(r'\w+', m.group(0)))
+    ports, citing = [], collections.defaultdict(list)
+    for path, text, code, start, name, _, end in shape.product_functions(CRATES):
+        doc = shape.doc_start(text, start)
+        claim = shape.CLAIM.match(text, doc)
+        flat, claimed = name.replace('_', '').lower(), claim.group(1).lower() if claim else None
+        lines = shape.code_lines(code, start, end)
+        place = f"{path}:{text.count(chr(10), 0, start) + 1}"
+        if mentions[name]:
+            for cited in {flat, claimed} | {c.group(2).lower() for c in shape.CITE.finditer(text, doc, start)}:
+                citing[cited].append(f"{place}:{name}")
+        elif lines >= IDLE_LINES and name != "main" and "no_mangle" not in text[doc:start]:
+            source = claimed if claimed in go else flat if flat in go else None
+            if source and not any(first < start < last for first, last in inside[path]):
+                ports.append((f"{path.split(os.sep)[0]}::{name}", place, lines, source))
+    return [(name, place, lines, citing[source]) for name, place, lines, source in ports]
+
+
 def pair(one, two, here="", there=""):
     """The key of two copies; same-named ones of a crate add their files."""
     if one == two and here:
@@ -326,6 +376,10 @@ def copies(tree):
                 if one != two and go_copies < 2:
                     found["type", pair(one, two)] = len(fields), f"{here} {there}"
 
+    for name, place, lines, live in idle_ports(tree):
+        where = f"{place} live: {' '.join(live[:3]) or 'none'}"
+        found["idle", name] = max(found.get(("idle", name), (0, "")), (lines, where))
+
     for kind, seen, allowed in (
         ("name", names, lambda name: len(packages.get(name.replace('_', '').lower(), ()))),
         ("text", texts, lambda text: len(go_texts.get(text, ()))),
@@ -377,7 +431,7 @@ def main():
     if worse and not first:
         for (kind, key), (size, where) in worse:
             print(f"{kind}: {key}: {size}, baseline {baseline.get((kind, key), ('none',))[0]} ({where})")
-        sys.exit("go-copy-audit: call the implementation that exists instead of writing it again")
+        sys.exit("go-copy-audit: call the implementation that exists instead of writing it again; remove or call an idle port")
     if option == "--update":
         store({k: (min(size, baseline.get(k, (size,))[0]), baseline.get(k, (0, ""))[1]) for k, (size, _) in found.items()})
         print(f"go-copy-audit: baseline written, {len(found)} entries")

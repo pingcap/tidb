@@ -33,7 +33,7 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
 This section orders the lettered items below; their details stay there.
 Measured on 2026-12-26 (`docs/parity/go-shape.tsv`, `go-copy.tsv`):
 
-- Copies: 1,258 known, including 269 helper names and 154 messages that several
+- Copies: 1,641 known: 383 idle ports, and 1,258 others including 269 helper names and 154 messages that several
   crates repeat; about two fifths of the pairs of code lie between crates.
 - Shape: 166 oversized functions, 46 that merge several Go functions, 61 Go
   functions ported twice.
@@ -64,15 +64,16 @@ Rules for every step:
 
 Steps:
 
-- [ ] P0 The checks see more. `go-copy-audit.py` reports a port that only tests
-  call while another function is live (reading for that pattern found the
-  ambiguous-column and UNSIGNED bugs), and constants or idioms rewritten beside
-  their helper. The Go test ledger and the Go commit
+- [ ] P0 The checks see more. Done: `go-copy-audit.py` reports a port that Go calls
+  and Rust does not (`idle`, 383). Of these 68 have a live function that cites the
+  same Go function; the rest are dead, live under another name, or unported
+  behaviour, and each is read against Go's caller. Open: constants and idioms
+  rewritten beside their helper. The Go test ledger and the Go commit
   ledger join the source checks.
 - [ ] P1 Copies between crates (G6), bugs first. It starts by rechecking the 36
   groups found by reading (12 already lost at least one copy) and listing the
   open ones here:
-  a. ports only tests call, with a live twin; the 61 functions ported twice;
+  a. the 383 idle ports, those with a live twin first; the 61 functions ported twice;
   b. statement semantics written twice between planner, executor and DDL;
   c. standard-library behaviour: quoting, URLs, base64 and hex, times, varints;
   d. autoid, statistics, import and task-framework helpers, with B4 (the second
