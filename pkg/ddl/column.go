@@ -947,10 +947,16 @@ func (w *updateColumnWorker) BackfillData(_ context.Context, handleRange reorgBa
 	return
 }
 
-func validatePosition(tblInfo *model.TableInfo, oldCol *model.ColumnInfo, pos *ast.ColumnPosition) error {
+func checkColumnAfterItself(tblInfo *model.TableInfo, oldCol *model.ColumnInfo, pos *ast.ColumnPosition) error {
 	if pos != nil && pos.RelativeColumn != nil && oldCol.Name.L == pos.RelativeColumn.Name.L {
-		// For cases like `modify column b after b`, it should report this error.
-		return errors.Trace(infoschema.ErrColumnNotExists.GenWithStackByArgs(oldCol.Name, tblInfo.Name))
+		return infoschema.ErrColumnNotExists.GenWithStackByArgs(oldCol.Name, tblInfo.Name)
+	}
+	return nil
+}
+
+func validatePosition(tblInfo *model.TableInfo, oldCol *model.ColumnInfo, pos *ast.ColumnPosition) error {
+	if err := checkColumnAfterItself(tblInfo, oldCol, pos); err != nil {
+		return err
 	}
 	_, err := LocateOffsetToMove(oldCol.Offset, pos, tblInfo)
 	if err != nil {
@@ -1016,48 +1022,60 @@ func updateObjectState(col *model.ColumnInfo, idxs []*model.IndexInfo, state mod
 	}
 }
 
-func checkAndApplyAutoRandomBits(jobCtx *jobContext, dbInfo *model.DBInfo, tblInfo *model.TableInfo,
-	oldCol *model.ColumnInfo, newCol *model.ColumnInfo, newAutoRandBits uint64) error {
-	if newAutoRandBits == 0 {
-		return nil
+func autoRandomSourceID(ids meta.AutoIDAccessors, tblInfo *model.TableInfo, oldCol *model.ColumnInfo) meta.AutoIDAccessor {
+	switch {
+	case !mysql.HasAutoIncrementFlag(oldCol.GetFlag()):
+		return ids.RandomID()
+	case tblInfo.SepAutoInc():
+		return ids.IncrementID(model.TableInfoVersion5)
+	default:
+		return ids.RowID()
 	}
-	metaMut := jobCtx.metaMut
-	idAcc := metaMut.GetAutoIDAccessors(dbInfo.ID, tblInfo.ID)
-	err := checkNewAutoRandomBits(idAcc, oldCol, newCol, newAutoRandBits, tblInfo.AutoRandomRangeBits, tblInfo.SepAutoInc())
-	if err != nil {
-		return err
-	}
-	return applyNewAutoRandomBits(jobCtx, dbInfo, tblInfo, oldCol, newAutoRandBits)
 }
 
-// checkNewAutoRandomBits checks whether the new auto_random bits number can cause overflow.
-func checkNewAutoRandomBits(idAccessors meta.AutoIDAccessors, oldCol *model.ColumnInfo,
-	newCol *model.ColumnInfo, newShardBits, newRangeBits uint64, sepAutoInc bool) error {
-	shardFmt := autoid.NewShardIDFormat(&newCol.FieldType, newShardBits, newRangeBits)
+func checkNewAutoRandomBits(ids meta.AutoIDAccessors, tblInfo *model.TableInfo, oldCol *model.ColumnInfo, args *model.ModifyColumnArgs) error {
+	current, err := autoRandomSourceID(ids, tblInfo, oldCol).Get()
+	if err != nil {
+		return errors.Trace(err)
+	}
+	_, err = checkAutoRandomMigration(ids, tblInfo, oldCol, args, uint64(current)+1)
+	return err
+}
 
-	idAcc := idAccessors.RandomID()
-	convertedFromAutoInc := mysql.HasAutoIncrementFlag(oldCol.GetFlag())
-	if convertedFromAutoInc {
-		if sepAutoInc {
-			idAcc = idAccessors.IncrementID(model.TableInfoVersion5)
-		} else {
-			idAcc = idAccessors.RowID()
+func checkAutoRandomMigration(
+	ids meta.AutoIDAccessors, tblInfo *model.TableInfo, oldCol *model.ColumnInfo, args *model.ModifyColumnArgs, next uint64,
+) (rebase bool, err error) {
+	if err := checkAutoRandomOverflow(tblInfo, oldCol, args, next); err != nil {
+		return false, err
+	}
+	if !mysql.HasAutoIncrementFlag(oldCol.GetFlag()) {
+		return false, nil
+	}
+	currentRand, err := ids.RandomID().Get()
+	if err != nil {
+		return false, errors.Trace(err)
+	}
+	// During validation the table still has the old column and may have no AUTO_RANDOM bits.
+	if mysql.HasUnsignedFlag(args.Column.GetFlag()) {
+		if uint64(currentRand) < next {
+			return true, nil
 		}
+	} else if currentRand < int64(next) {
+		return true, nil
 	}
-	// Generate a new auto ID first to prevent concurrent update in DML.
-	_, err := idAcc.Inc(1)
-	if err != nil {
-		return err
+	return false, checkAutoRandomOverflow(tblInfo, oldCol, args, uint64(currentRand)+1)
+}
+
+func checkAutoRandomOverflow(tblInfo *model.TableInfo, oldCol *model.ColumnInfo, args *model.ModifyColumnArgs, next uint64) error {
+	newShardBits := args.NewShardBits
+	shardFmt := autoid.NewShardIDFormat(&args.Column.FieldType, newShardBits, tblInfo.AutoRandomRangeBits)
+	usedBits := uint64(bits.Len64(next))
+	if next == 0 {
+		// Reserving one ID after MaxUint64 wraps to zero but requires 65 bits.
+		usedBits = 65
 	}
-	currentIncBitsVal, err := idAcc.Get()
-	if err != nil {
-		return err
-	}
-	// Find the max number of available shard bits by
-	// counting leading zeros in current inc part of auto_random ID.
-	usedBits := uint64(64 - bits.LeadingZeros64(uint64(currentIncBitsVal)))
 	if usedBits > shardFmt.IncrementalBits {
-		overflowCnt := usedBits - shardFmt.IncrementalBits
+		overflowCnt := min(usedBits-shardFmt.IncrementalBits, newShardBits)
 		errMsg := fmt.Sprintf(autoid.AutoRandomOverflowErrMsg, newShardBits-overflowCnt, newShardBits, oldCol.Name.O)
 		return dbterror.ErrInvalidAutoRandom.GenWithStackByArgs(errMsg)
 	}
@@ -1086,35 +1104,27 @@ func (r *asAutoIDRequirement) AutoIDClient() *autoid.ClientDiscover {
 	return r.autoidCli
 }
 
-// applyNewAutoRandomBits set auto_random bits to TableInfo and
-// migrate auto_increment ID to auto_random ID if possible.
-func applyNewAutoRandomBits(jobCtx *jobContext, dbInfo *model.DBInfo,
-	tblInfo *model.TableInfo, oldCol *model.ColumnInfo, newAutoRandBits uint64) error {
-	tblInfo.AutoRandomBits = newAutoRandBits
-	needMigrateFromAutoIncToAutoRand := mysql.HasAutoIncrementFlag(oldCol.GetFlag())
-	if !needMigrateFromAutoIncToAutoRand {
-		return nil
-	}
-	autoRandAlloc := autoid.NewAllocatorsFromTblInfo(jobCtx.getAutoIDRequirement(), dbInfo.ID, tblInfo).Get(autoid.AutoRandomType)
-	if autoRandAlloc == nil {
-		errMsg := fmt.Sprintf(autoid.AutoRandomAllocatorNotFound, dbInfo.Name.O, tblInfo.Name.O)
-		return dbterror.ErrInvalidAutoRandom.GenWithStackByArgs(errMsg)
-	}
-	idAccessors := jobCtx.metaMut.GetAutoIDAccessors(dbInfo.ID, tblInfo.ID)
-	idAcc := idAccessors.RowID()
-	if tblInfo.SepAutoInc() {
-		idAcc = idAccessors.IncrementID(model.TableInfoVersion5)
-	}
-	nextAutoIncID, err := idAcc.Get()
+func applyNewAutoRandomBits(ids meta.AutoIDAccessors, tblInfo *model.TableInfo, oldCol *model.ColumnInfo, args *model.ModifyColumnArgs) error {
+	// Reserve in the publishing transaction so concurrent DML conflicts with
+	// this write and a discarded DDL step also discards the migration.
+	src := autoRandomSourceID(ids, tblInfo, oldCol)
+	next, err := src.Inc(1)
 	if err != nil {
 		return errors.Trace(err)
 	}
-	err = autoRandAlloc.Rebase(context.Background(), nextAutoIncID, false)
-	if err != nil {
-		return errors.Trace(err)
+	if mysql.HasAutoIncrementFlag(oldCol.GetFlag()) {
+		// Accessors share a mutable key selector. Finish using src before selecting RandomID.
+		if err := src.Del(); err != nil {
+			return errors.Trace(err)
+		}
 	}
-	if err := idAcc.Del(); err != nil {
-		return errors.Trace(err)
+	rebase, err := checkAutoRandomMigration(ids, tblInfo, oldCol, args, uint64(next))
+	if err != nil {
+		return err
+	}
+	tblInfo.AutoRandomBits = args.NewShardBits
+	if rebase {
+		return errors.Trace(ids.RandomID().Put(next))
 	}
 	return nil
 }

@@ -707,6 +707,53 @@ func NewAllocatorsFromTblInfo(r Requirement, dbID int64, tblInfo *model.TableInf
 	return NewAllocators(tblInfo.SepAutoInc(), allocs...)
 }
 
+// RebuildAllocatorsFromTblInfo preserves cached batches only for allocators
+// that still match the table definition after a schema change.
+func RebuildAllocatorsFromTblInfo(r Requirement, dbID int64, tblInfo *model.TableInfo, kept Allocators) Allocators {
+	desired := NewAllocatorsFromTblInfo(r, dbID, tblInfo)
+	if len(kept.Allocs) == 0 {
+		return desired
+	}
+	for i, want := range desired.Allocs {
+		tp := want.GetType()
+		if (tp == RowIDAllocType || tp == AutoIncrementType) && kept.SepAutoInc != desired.SepAutoInc {
+			continue
+		}
+		if old := kept.Get(tp); matchesAllocator(old, want) {
+			desired.Allocs[i] = old
+		}
+	}
+	return desired
+}
+
+func matchesAllocator(old, want Allocator) bool {
+	switch a := old.(type) {
+	case *allocator:
+		b, ok := want.(*allocator)
+		if !ok {
+			return false
+		}
+		// Alloc adjusts the default step under a.mu. Transfer updates dbID and tbID
+		// without this lock, so it must finish before we rebuild the allocators.
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.allocType == b.allocType && a.dbID == b.dbID && a.tbID == b.tbID &&
+			a.tbVersion == b.tbVersion && a.isUnsigned == b.isUnsigned &&
+			a.customStep == b.customStep && (!a.customStep || a.step == b.step) &&
+			(a.sequence == b.sequence || (a.sequence != nil && b.sequence != nil && *a.sequence == *b.sequence))
+	case *singlePointAlloc:
+		b, ok := want.(*singlePointAlloc)
+		if !ok {
+			return false
+		}
+		a.stateMu.RLock()
+		defer a.stateMu.RUnlock()
+		return a.dbID == b.dbID && a.tblID == b.tblID && a.isUnsigned == b.isUnsigned && a.keyspaceID == b.keyspaceID
+	default:
+		return false
+	}
+}
+
 // Alloc implements autoid.Allocator Alloc interface.
 // For autoIncrement allocator, the increment and offset should always be positive in [1, 65535].
 // Attention:

@@ -89,12 +89,40 @@ func TestGetKeptAllocators(t *testing.T) {
 				SubActionTypes: []model.ActionType{model.ActionAddColumn}},
 			expected: []autoid.AllocatorType{autoid.RowIDAllocType, autoid.AutoIncrementType, autoid.AutoRandomType},
 		},
+		{
+			diff: &model.SchemaDiff{
+				Type:           model.ActionMultiSchemaChange,
+				SubActionTypes: []model.ActionType{model.ActionRebaseAutoID, model.ActionRebaseAutoRandomBase},
+			},
+		},
 	}
 	for i, c := range cases {
 		t.Run(fmt.Sprintf("case %d", i), func(t *testing.T) {
 			res := getKeptAllocators(c.diff, allocators)
 			checkAllocators(res, c.expected)
 		})
+	}
+
+	// Exercise partial invalidation with both counter types in the same set.
+	info := &model.TableInfo{
+		ID:             1,
+		AutoRandomBits: 5,
+	}
+	old := autoid.NewAllocatorsFromTblInfo(nil, 1, info)
+	for _, action := range []model.ActionType{model.ActionRebaseAutoID, model.ActionModifyTableAutoIDCache, model.ActionRebaseAutoRandomBase} {
+		diff := &model.SchemaDiff{
+			Type:           model.ActionMultiSchemaChange,
+			SubActionTypes: []model.ActionType{model.ActionAddColumn, action},
+		}
+		kept := getKeptAllocators(diff, old)
+		result := autoid.RebuildAllocatorsFromTblInfo(nil, 1, info, kept)
+		dropped, retained := autoid.RowIDAllocType, autoid.AutoRandomType
+		if action == model.ActionRebaseAutoRandomBase {
+			dropped, retained = retained, dropped
+		}
+		require.NotNil(t, result.Get(dropped))
+		require.NotSame(t, old.Get(dropped), result.Get(dropped))
+		require.Same(t, old.Get(retained), result.Get(retained))
 	}
 }
 

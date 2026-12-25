@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/errors"
 	_ "github.com/pingcap/tidb/pkg/autoid_service"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl/schematracker"
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/domain"
@@ -3102,6 +3103,70 @@ func TestAutoRandomAllocatorMigration(t *testing.T) {
 		require.NoError(t, txn.Rollback())
 		return ids
 	}
+	scenarios := []string{"rollback", "cancel", "publish", "stale-random-id"}
+	if kerneltype.IsClassic() {
+		scenarios = append(scenarios, "publish-v1")
+	}
+	for _, scenario := range scenarios {
+		t.Run(scenario, func(t *testing.T) {
+			if scenario == "publish-v1" {
+				size := vardef.SchemaCacheSize.Swap(0)
+				t.Cleanup(func() { vardef.SchemaCacheSize.Store(size) })
+			}
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("set @@tidb_allow_remove_auto_inc = true")
+			tk.MustExec("create table t (id bigint primary key clustered auto_increment, v int) auto_id_cache=2")
+			t.Cleanup(func() { tk.MustExec("drop table t") })
+			tk.MustExec("insert into t(v) values (1),(1)")
+			if scenario == "stale-random-id" || scenario == "publish" {
+				randomID := int64(1 << 60)
+				if scenario == "publish" {
+					// A negative signed RandomID is replaced before the first allocation.
+					randomID = -2
+				}
+				tbl := external.GetTableByName(t, tk, "test", "t")
+				db, ok := domain.GetDomain(tk.Session()).InfoSchema().SchemaByName(ast.NewCIStr("test"))
+				require.True(t, ok)
+				require.NoError(t, kv.RunInNewTxn(context.Background(), store, false, func(_ context.Context, txn kv.Transaction) error {
+					ids := meta.NewMutator(txn).GetAutoIDAccessors(db.ID, tbl.Meta().ID)
+					return ids.RandomID().Put(randomID)
+				}))
+			}
+			before := readIDs(t, tk)
+			const alter = "alter table t modify column id bigint auto_random(5)"
+			switch scenario {
+			case "publish", "publish-v1":
+				v2, _ := infoschema.IsV2(domain.GetDomain(tk.Session()).InfoSchema())
+				require.Equal(t, scenario == "publish", v2)
+				tk.MustExec(alter + ", add column c int")
+				require.Equal(t, before.RowID+1, readIDs(t, tk).RandomID)
+				tk.MustExec("insert into t(v,c) values (2,3)")
+				tk.MustQuery("select c from t where v=2").Check(testkit.Rows("3"))
+				return
+			case "stale-random-id":
+				tk.MustGetErrCode(alter, errno.ErrInvalidAutoRandom)
+			case "rollback":
+				tk.MustGetErrCode(alter+", add unique index uv(v)", errno.ErrDupEntry)
+			case "cancel":
+				var fired atomic.Bool
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", func(job *model.Job) {
+					if job.Type == model.ActionModifyColumn && job.IsDone() {
+						fired.Store(true)
+						job.State = model.JobStateCancelled
+					}
+				})
+				tk.MustGetErrCode("alter table t change column id id bigint auto_random(5)", errno.ErrCancelledDDLJob)
+				require.True(t, fired.Load())
+			}
+			info := external.GetTableByName(t, tk, "test", "t").Meta()
+			require.Zero(t, info.AutoRandomBits)
+			require.True(t, mysql.HasAutoIncrementFlag(info.Columns[0].GetFlag()))
+			require.Equal(t, before, readIDs(t, tk))
+			tk.MustExec("insert into t(v) values (2),(3),(4)")
+			tk.MustQuery("select count(*), min(id)>2 from t where v>1").Check(testkit.Rows("3 1"))
+		})
+	}
 	const highID = 1 << 20
 	for _, cache := range []int{1, 10} {
 		for _, unsigned := range []bool{false, true} {
@@ -3204,6 +3269,19 @@ func TestAutoRandomAllocatorMigration(t *testing.T) {
 			})
 		}
 	}
+
+	t.Run("max-uint64", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set @@tidb_allow_remove_auto_inc = true")
+		tk.MustExec("create table t (id bigint unsigned primary key clustered auto_increment) auto_id_cache=1")
+		t.Cleanup(func() { tk.MustExec("drop table t") })
+		tk.MustExec("insert into t values (18446744073709551615)")
+		before := readIDs(t, tk)
+		require.Equal(t, int64(-1), before.IncrementID)
+		tk.MustGetErrCode("alter table t modify column id bigint unsigned auto_random(5)", errno.ErrInvalidAutoRandom)
+		require.Equal(t, before, readIDs(t, tk))
+	})
 
 	for _, colType := range []string{"bigint", "bigint unsigned"} {
 		t.Run("overflow/"+colType, func(t *testing.T) {

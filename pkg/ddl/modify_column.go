@@ -61,6 +61,14 @@ func hasModifyFlag(col *model.ColumnInfo) bool {
 	return col.ChangingFieldType != nil || mysql.HasPreventNullInsertFlag(col.GetFlag())
 }
 
+func cancelOrRollbackModifyColumn(job *model.Job, oldCol *model.ColumnInfo) {
+	if hasModifyFlag(oldCol) {
+		job.State = model.JobStateRollingback
+		return
+	}
+	job.State = model.JobStateCancelled
+}
+
 func isColumnCommentOnlyChange(oldCol, newCol *model.ColumnInfo) bool {
 	if oldCol == nil || newCol == nil {
 		return false
@@ -281,11 +289,7 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 	switch args.ModifyColumnType {
 	case model.ModifyTypePrecheck, model.ModifyTypeNoReorg, model.ModifyTypeNoReorgWithCheck:
 		if ok, _, hidden := hasDependentByGeneratedColumn(tblInfo, oldCol.Name); ok {
-			if hasModifyFlag(oldCol) {
-				job.State = model.JobStateRollingback
-			} else {
-				job.State = model.JobStateCancelled
-			}
+			cancelOrRollbackModifyColumn(job, oldCol)
 			err := generatedColumnDependencyError(oldCol.Name, hidden)
 			if oldCol.Name.L == args.Column.Name.L {
 				return ver, dbterror.ErrUnsupportedOnGeneratedColumn.GenWithStackByArgs(err.Error())
@@ -294,20 +298,12 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		}
 	}
 
-	// Reject invalid positions before migrating the allocator used by the
-	// unchanged AUTO_INCREMENT table.
 	if args.NewShardBits != 0 {
-		if err = validatePosition(tblInfo, oldCol, args.Position); err != nil {
-			job.State = model.JobStateCancelled
+		ids := jobCtx.metaMut.GetAutoIDAccessors(job.SchemaID, tblInfo.ID)
+		if err = checkNewAutoRandomBits(ids, tblInfo, oldCol, args); err != nil {
+			cancelOrRollbackModifyColumn(job, oldCol)
 			return ver, errors.Trace(err)
 		}
-	}
-
-	// Do some checks for all modify column types.
-	err = checkAndApplyAutoRandomBits(jobCtx, dbInfo, tblInfo, oldCol, args.Column, args.NewShardBits)
-	if err != nil {
-		job.State = model.JobStateCancelled
-		return ver, errors.Trace(err)
 	}
 
 	noReorg := args.ModifyColumnType == model.ModifyTypeNoReorg ||
@@ -319,23 +315,19 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 				"the saved plan cannot safely reuse existing rows, please retry the DDL")
 		}
 		if err != nil {
-			if noReorg && hasModifyFlag(oldCol) {
-				job.State = model.JobStateRollingback
-			} else {
-				job.State = model.JobStateCancelled
-			}
+			cancelOrRollbackModifyColumn(job, oldCol)
 			return ver, errors.Trace(err)
 		}
 	}
 
 	if err = checkColumnReferencedByPartialCondition(tblInfo, args.Column.Name); err != nil {
-		job.State = model.JobStateCancelled
+		cancelOrRollbackModifyColumn(job, oldCol)
 		return ver, errors.Trace(err)
 	}
 
 	if args.ChangingColumn == nil {
 		if err := checkColumnAlreadyExists(tblInfo, args); err != nil {
-			job.State = model.JobStateCancelled
+			cancelOrRollbackModifyColumn(job, oldCol)
 			return ver, errors.Trace(err)
 		}
 	}
@@ -347,7 +339,7 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		if _, err := buildMaterializedViewRelatedTableInfoForModifyColumn(
 			jobCtx.stepCtx, w.sess.Context, jobCtx.infoCache.GetLatest(), jobCtx.metaMut, "MODIFY COLUMN", tblInfo, oldCol, args.Column,
 		); err != nil {
-			job.State = model.JobStateRollingback
+			cancelOrRollbackModifyColumn(job, oldCol)
 			return ver, errors.Trace(err)
 		}
 	}
@@ -556,6 +548,18 @@ func (w *worker) finishModifyColumnWithoutReorg(
 	if err != nil {
 		job.State = model.JobStateRollingback
 		return ver, errors.Trace(err)
+	}
+	args, err := model.GetModifyColumnArgs(job)
+	if err != nil {
+		job.State = model.JobStateRollingback
+		return ver, errors.Trace(err)
+	}
+	if args.NewShardBits != 0 {
+		ids := jobCtx.metaMut.GetAutoIDAccessors(job.SchemaID, tblInfo.ID)
+		if err := applyNewAutoRandomBits(ids, tblInfo, oldCol, args); err != nil {
+			job.State = model.JobStateRollingback
+			return ver, errors.Trace(err)
+		}
 	}
 	multiInfos := append(childTableInfos, mvRelatedInfos...)
 	ver, err = updateVersionAndTableInfoWithCheck(jobCtx, job, tblInfo, true, multiInfos...)
@@ -1255,9 +1259,8 @@ func adjustTableInfoAfterModifyColumn(
 	if err := preserveOriginDefaultValue(newCol, oldCol); err != nil {
 		return err
 	}
-	if pos != nil && pos.RelativeColumn != nil && oldCol.Name.L == pos.RelativeColumn.Name.L {
-		// For cases like `modify column b after b`, it should report this error.
-		return errors.Trace(infoschema.ErrColumnNotExists.GenWithStackByArgs(oldCol.Name, tblInfo.Name))
+	if err := checkColumnAfterItself(tblInfo, oldCol, pos); err != nil {
+		return err
 	}
 	destOffset, err := LocateOffsetToMove(oldCol.Offset, pos, tblInfo)
 	if err != nil {
@@ -2558,6 +2561,11 @@ func GetModifiableColumnJob(
 	}
 
 	if err = checkColumnWithIndexConstraint(t.Meta(), col.ColumnInfo, newCol.ColumnInfo); err != nil {
+		return nil, err
+	}
+
+	// Reject AFTER self before a multi-schema job can run other sub-jobs.
+	if err := checkColumnAfterItself(t.Meta(), col.ColumnInfo, spec.Position); err != nil {
 		return nil, err
 	}
 
