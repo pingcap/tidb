@@ -54,6 +54,10 @@ func TestGlobalMemArbitrator(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 
+	tk.MustQuery("select @@global.tidb_mem_arbitrator_mode, @@tidb_mem_arbitrator_mode").Check(testkit.Rows("priority priority"))
+	require.True(t, memory.UsingGlobalMemArbitration())
+	require.Equal(t, memory.ArbitratorModePriority, memory.GlobalMemArbitrator().WorkMode())
+
 	tk.MustExecToErr("set @@tidb_mem_arbitrator_mode = standard") // only global
 	require.Equal(t, tk.ExecToErr("set global tidb_mem_arbitrator_mode = 1").Error(), "tidb_mem_arbitrator_mode: disable; standard; priority;")
 	require.Equal(t, memory.ArbitratorModePriority, memory.GlobalMemArbitrator().WorkMode())
