@@ -105,6 +105,12 @@ func TestBackfillRetryableErrors(t *testing.T) {
 		require.False(t, (&backfillDistExecutor{}).IsRetryableError(err))
 	})
 
+	t.Run("missing ingest engine is non-retryable", func(t *testing.T) {
+		err := errdef.ErrEngineNotFound.GenWithStackByArgs("00000000-0000-0000-0000-000000000000")
+		require.False(t, (&backfillDistExecutor{}).IsRetryableError(err))
+		require.False(t, (&backfillDistExecutor{}).IsRetryableError(errors.Annotate(err, "wrapped")))
+	})
+
 	t.Run("ingest transient errors are retryable for DDL", func(t *testing.T) {
 		retryableErrs := []error{
 			errdef.ErrNoLeader.GenWithStackByArgs(1),
