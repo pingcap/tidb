@@ -253,15 +253,19 @@ impl LogicalPlan {
         match self {
             Self::DataSource(source) => {
                 let mut fds = FdSet::new();
+                // The table's columns carry their own flags: `source.columns`
+                // is shorter once unused columns are pruned.
+                let has_flag = |column: &tidb_expr::column::Column, flag| {
+                    column.get_static_type().is_some_and(|field_type| field_type.has_flag(flag))
+                };
                 let all_columns =
                     FastIntSet::new(source.table_columns.iter().map(|column| column.unique_id));
                 if source.pk_is_handle() {
                     let primary = source
-                        .columns
+                        .table_columns
                         .iter()
-                        .zip(source.table_columns.iter())
-                        .filter(|(metadata, _)| metadata.read().field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY))
-                        .map(|(_, column)| column.unique_id)
+                        .filter(|column| has_flag(column, tidb_datatype::FieldTypeFlags::PRI_KEY))
+                        .map(|column| column.unique_id)
                         .collect::<Vec<_>>();
                     if !primary.is_empty() {
                         let primary = FastIntSet::new(primary);
@@ -288,8 +292,8 @@ impl LogicalPlan {
                 }
                 add_condition_facts(context, &mut fds, &source.all_conds);
                 let mut declared_not_null = FastIntSet::default();
-                for (metadata, column) in source.columns.iter().zip(source.table_columns.iter()) {
-                    if metadata.read().field_type.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL) {
+                for column in source.table_columns.iter() {
+                    if has_flag(column, tidb_datatype::FieldTypeFlags::NOT_NULL) {
                         declared_not_null.insert(column.unique_id);
                     }
                     if let Some(generated) = column.virtual_expr.as_deref() {
@@ -709,6 +713,12 @@ mod tests {
         Column::new(id, FieldType::new(FieldTypeCode::LongLong))
     }
 
+    fn flagged_column(id: i64, flags: u32) -> Column {
+        let mut field_type = FieldType::new(FieldTypeCode::LongLong);
+        field_type.add_flags(flags);
+        Column::new(id, field_type)
+    }
+
     fn schema(ids: &[i64]) -> Schema {
         Schema::new(ids.iter().copied().map(column).collect())
     }
@@ -738,24 +748,15 @@ mod tests {
 
     fn data_source(ids: &[i64], primary: usize) -> LogicalPlan {
         let mut source = DataSource::new(BaseLogicalPlan::default(), 1, "t");
-        source.table_columns = std::sync::Arc::new(ids.iter().copied().map(column).collect());
-        source.columns = ids
-            .iter()
-            .enumerate()
-            .map(|(index, _)| tidb_model::GoShared::new({
-                    let mut info = tidb_model::ColumnInfo {
-                        state: tidb_model::SchemaState::PUBLIC,
-                        ..tidb_model::ColumnInfo::default()
-                    };
-                    if index == primary {
-                        info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY));
-                    }
-                    if index == primary {
-                        info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
-                    }
-                    info
-                }))
-            .collect();
+        source.table_columns = std::sync::Arc::new(
+            ids.iter()
+                .enumerate()
+                .map(|(index, &id)| match index == primary {
+                    true => flagged_column(id, tidb_datatype::FieldTypeFlags::PRI_KEY | tidb_datatype::FieldTypeFlags::NOT_NULL),
+                    false => column(id),
+                })
+                .collect(),
+        );
         source.set_pk_is_handle(true);
         source.base.base.set_schema(Some(schema(ids)));
         LogicalPlan::DataSource(Box::new(source))
@@ -771,7 +772,8 @@ mod tests {
 
     fn nullable_unique_source(with_not_null_filter: bool) -> LogicalPlan {
         let mut source = DataSource::new(BaseLogicalPlan::default(), 1, "t");
-        source.table_columns = std::sync::Arc::new(vec![column(1), column(2), column(3)]);
+        let b = flagged_column(2, tidb_datatype::FieldTypeFlags::NOT_NULL);
+        source.table_columns = std::sync::Arc::new(vec![column(1), b, column(3)]);
         source.columns = vec![
             tidb_model::GoShared::new({
                     let info = tidb_model::ColumnInfo {
@@ -950,6 +952,30 @@ mod tests {
         assert!(!fd.in_closure(&FastIntSet::new([2]), &FastIntSet::new([5])));
     }
 
+    /// Column pruning shortens `columns` only; the flags stay with the
+    /// table's own columns.
+    #[test]
+    fn datasource_facts_survive_column_pruning() {
+        let mut plan = data_source(&[1, 2, 3], 0);
+        let LogicalPlan::DataSource(source) = &mut plan else {
+            unreachable!("helper returns a data source")
+        };
+        let pruned = tidb_model::GoShared::new(tidb_model::ColumnInfo::default());
+        pruned.write().add_flag(u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
+        source.columns = vec![pruned];
+        source.base.base.set_schema(Some(schema(&[3])));
+        let fds = plan.extract_fd(&tidb_exprctx::NoColumns);
+        assert!(fds.in_closure(&FastIntSet::new([1]), &FastIntSet::new([2, 3])));
+
+        let mut plan = data_source(&[1, 2, 3], 2);
+        let LogicalPlan::DataSource(source) = &mut plan else {
+            unreachable!("helper returns a data source")
+        };
+        source.columns.truncate(1);
+        let fds = plan.extract_fd(&tidb_exprctx::NoColumns);
+        assert!(fds.not_null_cols().has(3) && !fds.not_null_cols().has(1));
+    }
+
     #[test]
     fn datasource_filter_promotes_a_nullable_unique_key() {
         let lax = nullable_unique_source(false).extract_fd(&tidb_exprctx::NoColumns);
@@ -973,8 +999,8 @@ mod tests {
             unreachable!("helper returns a data source")
         };
         source.set_pk_is_handle(true);
-        source.columns[0].write().add_flag(u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY));
-        source.columns[0].write().add_flag(u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
+        std::sync::Arc::make_mut(&mut source.table_columns)[0] =
+            flagged_column(1, tidb_datatype::FieldTypeFlags::PRI_KEY | tidb_datatype::FieldTypeFlags::NOT_NULL);
         source.fd_latest_index_lookup_failed = true;
         let lookup_failed = lookup_failed.extract_fd(&tidb_exprctx::NoColumns);
         assert!(lookup_failed.in_closure(&FastIntSet::new([1]), &FastIntSet::new([2, 3])));
