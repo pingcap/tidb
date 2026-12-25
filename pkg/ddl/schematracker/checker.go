@@ -276,9 +276,21 @@ func (d *Checker) CreateTable(ctx sessionctx.Context, stmt *ast.CreateTableStmt)
 
 // CreateView implements the DDL interface.
 func (d *Checker) CreateView(ctx sessionctx.Context, stmt *ast.CreateViewStmt) error {
+	count := int(ctx.GetSessionVars().StmtCtx.WarningCount())
 	err := d.realExecutor.CreateView(ctx, stmt)
 	if err != nil {
 		return err
+	}
+	// The real DDL adds a note when it ignores CREATE VIEW IF NOT EXISTS. Nothing has
+	// changed then, so there is nothing to replay. Replaying or comparing anyway could
+	// fail, because a concurrent DDL on the same name may have reached only one of the
+	// real schema and the tracker.
+	if stmt.IfNotExists {
+		for _, warn := range ctx.GetSessionVars().StmtCtx.GetWarnings()[count:] {
+			if infoschema.ErrTableExists.Equal(warn.Err) {
+				return nil
+			}
+		}
 	}
 	err = d.tracker.CreateView(ctx, stmt)
 	if err != nil {

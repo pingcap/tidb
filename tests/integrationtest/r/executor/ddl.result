@@ -327,6 +327,24 @@ create or replace view v1 (c,d) as select a,b from t1 ;
 create table if not exists t1 (a int ,b int);
 create or replace view t1 as select * from t1;
 Error 1347 (HY000): 'executor__ddl.t1' is not VIEW
+drop view if exists v_ine;
+create view if not exists v_ine as select 1 as a;
+create view if not exists v_ine as select 2 as a;
+show warnings;
+Level	Code	Message
+Note	1050	Table 'executor__ddl.v_ine' already exists
+select * from v_ine;
+a
+1
+create view if not exists t1 as select 1;
+show warnings;
+Level	Code	Message
+Note	1050	Table 'executor__ddl.t1' already exists
+create view if not exists v_ine as select * from no_such_table;
+Error 1146 (42S02): Table 'executor__ddl.no_such_table' doesn't exist
+create or replace view if not exists v_ine as select 3;
+Error 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 54 near ""OR REPLACE and IF NOT EXISTS cannot be used together 
+drop view v_ine;
 prepare stmt from "create view v10 (x) as select 1";
 execute stmt;
 drop table if exists t1, t2;

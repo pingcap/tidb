@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,6 +32,7 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl/schematracker"
 	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
@@ -39,6 +41,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
@@ -1196,4 +1199,151 @@ func TestCreateMaterializedViewLogIfNotExistsConcurrentWithDDLChecker(t *testing
 	first.MustQuery("show warnings").Check(testkit.Rows())
 	second.MustQuery("show warnings").Check(testkit.Rows("Note 1050 Table 'test.$mlog$t' already exists"))
 	first.MustQuery("select column_name from information_schema.columns where table_schema = 'test' and table_name = '$mlog$t' order by ordinal_position").Check(testkit.Rows("a", model.MaterializedViewLogDMLTypeColumnName, model.MaterializedViewLogOldNewColumnName))
+}
+
+// pauseDDLExecutor pauses the first DDL that succeeds after it's armed. The pause is
+// after the real DDL and before the checker replays the statement on the tracker.
+type pauseDDLExecutor struct {
+	ddl.Executor
+	armed           atomic.Bool
+	paused, release chan struct{}
+}
+
+func (e *pauseDDLExecutor) pause(err error) error {
+	if err == nil && e.armed.CompareAndSwap(true, false) {
+		close(e.paused)
+		<-e.release
+	}
+	return err
+}
+
+func (e *pauseDDLExecutor) CreateView(ctx sessionctx.Context, stmt *ast.CreateViewStmt) error {
+	return e.pause(e.Executor.CreateView(ctx, stmt))
+}
+
+func (e *pauseDDLExecutor) CreateTable(ctx sessionctx.Context, stmt *ast.CreateTableStmt) error {
+	return e.pause(e.Executor.CreateTable(ctx, stmt))
+}
+
+func (e *pauseDDLExecutor) AlterTable(ctx context.Context, sctx sessionctx.Context, stmt *ast.AlterTableStmt) error {
+	return e.pause(e.Executor.AlterTable(ctx, sctx, stmt))
+}
+
+func (e *pauseDDLExecutor) CreateIndex(ctx sessionctx.Context, stmt *ast.CreateIndexStmt) error {
+	return e.pause(e.Executor.CreateIndex(ctx, stmt))
+}
+
+func (e *pauseDDLExecutor) DropIndex(ctx sessionctx.Context, stmt *ast.DropIndexStmt) error {
+	return e.pause(e.Executor.DropIndex(ctx, stmt))
+}
+
+const ignoredCreateView = "create view if not exists v (b) as select 2"
+
+// TestCreateViewIfNotExistsConcurrentWithDDLChecker ignores a CREATE VIEW while another
+// DDL on the same name is in the real schema but not in the tracker yet.
+func TestCreateViewIfNotExistsConcurrentWithDDLChecker(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup string
+		ddl   string
+	}{
+		{"create view", "", "create view if not exists v (a) as select 1"},
+		{"create table", "", "create table v (a int)"},
+		{"alter table", "create table v (a int)", "alter table v comment = 'c'"},
+		{"create index", "create table v (a int)", "create index i on v (a)"},
+		{"drop index", "create table v (a int, index i (a))", "drop index i on v"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			paused, concurrent := runConcurrentDDLWithChecker(t, tc.setup, tc.ddl, ignoredCreateView)
+			paused.MustQuery("show warnings").Check(testkit.Rows())
+			concurrent.MustQuery("show warnings").Check(testkit.Rows("Note 1050 Table 'd.v' already exists"))
+			paused.MustQuery("select column_name from information_schema.columns where table_schema = 'd' and table_name = 'v'").Check(testkit.Rows("a"))
+		})
+	}
+}
+
+// TestCreateViewIfNotExistsConcurrentWithNameRemovalAndDDLChecker removes the name after
+// the real DDL has ignored a CREATE VIEW and before the checker handles the statement.
+func TestCreateViewIfNotExistsConcurrentWithNameRemovalAndDDLChecker(t *testing.T) {
+	const (
+		createView  = "create view v (a) as select 1"
+		createTable = "create table v (a int)"
+	)
+	for _, tc := range []struct {
+		name   string
+		setup  string
+		remove string
+	}{
+		{"drop view", createView, "drop view v"},
+		{"rename view", createView, "rename table v to v2"},
+		{"drop database", createView, "drop database d"},
+		{"drop table", createTable, "drop table v"},
+		{"alter table rename", createTable, "alter table v rename to v2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			paused, _ := runConcurrentDDLWithChecker(t, tc.setup, ignoredCreateView, tc.remove)
+			paused.MustQuery("select table_name from information_schema.tables where table_schema = 'd' and table_name = 'v'").Check(testkit.Rows())
+		})
+	}
+}
+
+// runConcurrentDDLWithChecker runs concurrentDDL while pausedDDL waits between the real
+// DDL and the tracker. It returns the sessions that ran them, in database d.
+func runConcurrentDDLWithChecker(t *testing.T, setup, pausedDDL, concurrentDDL string) (paused, concurrent *testkit.TestKit) {
+	executor := &pauseDDLExecutor{paused: make(chan struct{}), release: make(chan struct{})}
+	// Install the checker before bootstrap, because background loops read the domain's DDL.
+	newInjector := mockstore.DDLCheckerInjector
+	mockstore.DDLCheckerInjector = func(store kv.Storage) kv.Storage {
+		injector := newInjector(store).(schematracker.StorageDDLInjector)
+		injector.Injector = func(realDDL ddl.DDL, realExecutor ddl.Executor, infoCache *infoschema.InfoCache) *schematracker.Checker {
+			executor.Executor = realExecutor
+			return schematracker.NewChecker(realDDL, executor, infoCache)
+		}
+		return injector
+	}
+	defer func() { mockstore.DDLCheckerInjector = newInjector }()
+	store := testkit.CreateMockStore(t, mockstore.WithDDLChecker())
+
+	paused, concurrent = testkit.NewTestKit(t, store), testkit.NewTestKit(t, store)
+	paused.MustExec("create database d")
+	paused.MustExec("use d")
+	concurrent.MustExec("use d")
+	if setup != "" {
+		paused.MustExec(setup)
+	}
+	executor.armed.Store(true)
+
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(executor.release) }) }
+	var wg sync.WaitGroup
+	defer func() { unblock(); wg.Wait() }()
+	var pausedErr, concurrentErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		pausedErr = paused.ExecToErr(pausedDDL)
+	}()
+	select {
+	case <-executor.paused:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timeout waiting for the real DDL to finish")
+	}
+
+	concurrentDone := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(concurrentDone)
+		concurrentErr = concurrent.ExecToErr(concurrentDDL)
+	}()
+	select {
+	case <-concurrentDone:
+	case <-time.After(10 * time.Second):
+		t.Error("the concurrent DDL is blocked by the paused one")
+	}
+	unblock()
+	wg.Wait()
+	require.NoError(t, pausedErr)
+	require.NoError(t, concurrentErr)
+	return paused, concurrent
 }

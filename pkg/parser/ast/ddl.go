@@ -1973,7 +1973,10 @@ func (n *TableToTable) Accept(v Visitor) (Node, bool) {
 type CreateViewStmt struct {
 	ddlNode
 
+	// OrReplace and IfNotExists are mutually exclusive: like MySQL, the parser
+	// rejects `CREATE OR REPLACE VIEW IF NOT EXISTS`.
 	OrReplace   bool
+	IfNotExists bool
 	ViewName    *TableName
 	Cols        []CIStr
 	Select      StmtNode
@@ -2010,6 +2013,9 @@ func (n *CreateViewStmt) Restore(ctx *format.RestoreCtx) error {
 	ctx.WriteKeyWord(" SQL SECURITY ")
 	ctx.WriteKeyWord(n.Security.String())
 	ctx.WriteKeyWord(" VIEW ")
+	if n.IfNotExists {
+		ctx.WriteKeyWord("IF NOT EXISTS ")
+	}
 
 	if err := n.ViewName.Restore(ctx); err != nil {
 		return errors.Annotate(err, "An error occurred while create CreateViewStmt.ViewName")
