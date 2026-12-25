@@ -126,6 +126,7 @@ func ColumnsFromTable(tbl *model.TableInfo) []*parquetfile.ColumnInfo {
 
 // ExportSSTToParquet converts an unencrypted write/default SST pair from a
 // transactional API V1 full snapshot. defaultSST may be empty for a write-only pair.
+// newCollationsEnabled must come from the source backup metadata.
 func ExportSSTToParquet(
 	ctx context.Context,
 	store storeapi.Storage,
@@ -133,6 +134,7 @@ func ExportSSTToParquet(
 	out io.Writer,
 	tbl *model.TableInfo,
 	loc *time.Location,
+	newCollationsEnabled bool,
 ) error {
 	if tbl == nil {
 		return errors.New("parquet export requires a table schema")
@@ -262,7 +264,7 @@ func ExportSSTToParquet(
 		if err != nil {
 			return errors.Annotatef(err, "decode row for table %d", tableID)
 		}
-		row, err = tablecodec.DecodeHandleToDatumMap(handle, handleColumns, fieldTypes, loc, row)
+		row, err = tablecodec.DecodeHandleToDatumMapWithCollate(handle, handleColumns, fieldTypes, loc, row, newCollationsEnabled)
 		if err != nil {
 			return errors.Annotatef(err, "decode row handle for table %d", tableID)
 		}

@@ -91,7 +91,7 @@ func TestExportSSTToParquet(t *testing.T) {
 	open := func(t *testing.T, tbl *model.TableInfo, write, defaults string) *file.Reader {
 		t.Helper()
 		var out bytes.Buffer
-		require.NoError(t, ExportSSTToParquet(ctx, store, write, defaults, &out, tbl, time.UTC))
+		require.NoError(t, ExportSSTToParquet(ctx, store, write, defaults, &out, tbl, time.UTC, true))
 		reader, err := file.NewParquetReader(bytes.NewReader(out.Bytes()))
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, reader.Close()) })
@@ -150,7 +150,7 @@ func TestExportSSTToParquet(t *testing.T) {
 	})
 	t.Run("missing default SST", func(t *testing.T) {
 		out := &parquetExportOutput{}
-		err := ExportSSTToParquet(ctx, store, "ints-write.sst", "", out, ints, time.UTC)
+		err := ExportSSTToParquet(ctx, store, "ints-write.sst", "", out, ints, time.UTC, true)
 		require.ErrorContains(t, err, "default SST is missing")
 		require.True(t, out.closed)
 	})
