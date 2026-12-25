@@ -53,6 +53,18 @@ func convertAddIdxJob2RollbackJob(
 			failpoint.Return(0, errors.New("mock convert add index job to rollback job error"))
 		}
 	})
+<<<<<<< HEAD
+=======
+	if job.Type == model.ActionModifyColumn {
+		job.State = model.JobStateRollingback
+		return 0, err
+	}
+	// The ingest error path can request conversion twice in one step. Preserve
+	// the first rollback transition and its schema version.
+	if job.IsRollingback() && jobCtx.stepOutcome != nil {
+		return jobCtx.stepOutcome.schemaVer, errors.Trace(err)
+	}
+>>>>>>> b0a5f4353fb (ddl, table, executor: fix duplicate checks during ADD UNIQUE INDEX (#74429))
 
 	dropArgs := &model.ModifyIndexArgs{
 		PartitionIDs: getPartitionIDs(tblInfo),
@@ -71,10 +83,6 @@ func convertAddIdxJob2RollbackJob(
 				col.DelFlag(mysql.PreventNullInsertFlag)
 			}
 		}
-		// If add index job rollbacks in write reorganization state, its need to delete all keys which has been added.
-		// Its work is the same as drop index job do.
-		// The write reorganization state in add index job that likes write only state in drop index job.
-		// So the next state is delete only state.
 		indexInfo.State = model.StateDeleteOnly
 		dropArgs.IndexArgs = append(dropArgs.IndexArgs, &model.IndexArg{
 			IndexName: indexInfo.Name,

@@ -262,6 +262,12 @@ go_test(
         "foreign_key_test.go",
         "index_change_test.go",
         "index_cop_test.go",
+<<<<<<< HEAD
+=======
+        "index_full_text_ddl_test.go",
+        "index_full_text_test.go",
+        "index_merge_tmp_test.go",
+>>>>>>> b0a5f4353fb (ddl, table, executor: fix duplicate checks during ADD UNIQUE INDEX (#74429))
         "index_modify_test.go",
         "index_nokit_test.go",
         "integration_test.go",
