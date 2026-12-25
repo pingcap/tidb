@@ -118,6 +118,9 @@ const (
 	BackgroundGoroutineLifecycleHooks
 	// PrewriteEncounterLockPolicy is the policy to handle lock conflict during prewrite
 	PrewriteEncounterLockPolicy
+	// ScanContext sets the context.Context the iterators of a snapshot send their requests with, so that
+	// cancelling it interrupts them. Set it only on a snapshot that a single statement uses.
+	ScanContext
 )
 
 // TxnSizeLimits is the argument type for `SizeLimits` option

@@ -19,6 +19,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/stretchr/testify/require"
 )
@@ -266,4 +267,65 @@ func TestPKRangeProbePartialIndex(t *testing.T) {
 	tk.MustQuery("execute stmt using @b, @c, @z").Sort().Check(withC)
 	tk.MustExec("set @z = 0")
 	tk.MustQuery("execute stmt using @b, @c, @z").Sort().Check(all)
+}
+
+// The variable is part of the plan cache key: a plan cached under one setting isn't used under the other.
+func TestPKRangeProbePlanCacheVariable(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(a int primary key, b int, key idx_b(b))")
+	fillPKRangeProbeTable(tk, "t", 5000)
+	tk.MustExec("analyze table t")
+	tk.MustExec("prepare stmt from 'select /*+ use_index(t, primary) */ count(*) from t where b = ?'")
+	tk.MustExec("set @b = 123")
+	connID := tk.Session().ShowProcess().ID
+	cachedPlan := func() string {
+		var sb strings.Builder
+		for _, row := range tk.MustQuery(fmt.Sprintf("explain for connection %d", connID)).Rows() {
+			sb.WriteString(fmt.Sprint(row...))
+		}
+		return sb.String()
+	}
+	for _, c := range []struct {
+		value  string
+		probed bool
+	}{{"OFF", false}, {"ON", true}, {"OFF", false}} {
+		tk.MustExec("set tidb_opt_generate_pk_filter = " + c.value)
+		tk.MustQuery("execute stmt using @b").Check(testkit.Rows("10"))
+		tk.MustQuery("execute stmt using @b").Check(testkit.Rows("10"))
+		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+		tk.MustQuery("execute stmt using @b").Check(testkit.Rows("10"))
+		tkProcess := tk.Session().ShowProcess()
+		tk.Session().SetSessionManager(&testkit.MockSessionManager{PS: []*sessmgr.ProcessInfo{tkProcess}})
+		require.Equal(t, c.probed, strings.Contains(cachedPlan(), "pk_range_probe"), c.value)
+	}
+}
+
+// The readers that a parallel Apply clones for its workers keep the probes.
+func TestPKRangeProbeParallelApply(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(a int primary key, b int, key idx_b(b))")
+	fillPKRangeProbeTable(tk, "t", 100)
+	tk.MustExec("create table o(a int primary key)")
+	tk.MustExec("insert into o values (1), (2), (3), (4), (5), (6), (7), (8)")
+	query := "select o.a, (select /*+ pk_filter(t, idx_b), use_index(t, primary), no_decorrelate() */ count(*) from t where b = 4 and t.a > o.a) from o"
+	want := tk.MustQuery(query).Sort().Rows()
+	for _, parallel := range []string{"OFF", "ON"} {
+		tk.MustExec("set tidb_enable_parallel_apply = " + parallel)
+		tk.MustQuery(query).Sort().Check(want)
+		var probed bool
+		for _, row := range tk.MustQuery("explain analyze " + query).Rows() {
+			if strings.Contains(row[0].(string), "TableFullScan") || strings.Contains(row[0].(string), "TableRangeScan") {
+				if strings.Contains(row[4].(string), "table:t") {
+					// 8 outer rows, each reading the 10 rows with b = 4.
+					require.Equal(t, "80", row[2], parallel)
+				}
+			}
+			probed = probed || strings.Contains(row[5].(string), "pk_range_probe:{result:narrowed")
+		}
+		require.True(t, probed, parallel)
+	}
 }

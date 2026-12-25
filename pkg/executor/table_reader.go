@@ -296,7 +296,7 @@ func (e *TableReaderExecutor) Open(ctx context.Context) error {
 	}
 
 	if e.pkRangeProber != nil && !e.dummy {
-		if err := e.evaluatePKRangeProbes(); err != nil {
+		if err := e.evaluatePKRangeProbes(ctx); err != nil {
 			return err
 		}
 		if e.pkRangeProber.empty {
@@ -375,9 +375,9 @@ func (e *TableReaderExecutor) Open(ctx context.Context) error {
 	return nil
 }
 
-func (e *TableReaderExecutor) evaluatePKRangeProbes() error {
+func (e *TableReaderExecutor) evaluatePKRangeProbes(ctx context.Context) error {
 	alreadyEvaluated := e.pkRangeProber.evaluated
-	if err := e.pkRangeProber.evaluate(e.rctx, e.dctx); err != nil {
+	if err := e.pkRangeProber.evaluate(ctx, e.rctx, e.dctx); err != nil {
 		return err
 	}
 	if !alreadyEvaluated && e.dctx.RuntimeStatsColl != nil {

@@ -242,6 +242,7 @@ func (p *PhysicalTableReader) Clone(newCtx base.PlanContext) (base.PhysicalPlan,
 	}
 	// TablePlans are actually the flattened plans in TablePlan, so can't copy them, just need to extract from TablePlan
 	cloned.TablePlans = FlattenListPushDownPlan(cloned.TablePlan)
+	cloned.PKRangeProbes = clonePKRangeProbesForPlanCache(p.PKRangeProbes)
 	return cloned, nil
 }
 

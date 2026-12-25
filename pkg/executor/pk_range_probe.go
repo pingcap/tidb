@@ -16,6 +16,7 @@ package executor
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"time"
 
@@ -31,8 +32,9 @@ import (
 
 // pkRangeProber bounds the key ranges of a table scan with the handles that
 // secondary indexes hold for the scan's equality conditions. See
-// physicalop.PKRangeProbe. It reads the indexes at the snapshot the scan
-// reads, so the bounds cover every row the scan can return.
+// physicalop.PKRangeProbe. It reads the indexes at the timestamp the scan
+// reads, so the bounds cover every row the scan can return. The snapshot is
+// the prober's own, see newPKRangeProbeSnapshot.
 type pkRangeProber struct {
 	probes   []*physicalop.PKRangeProbe
 	snapshot kv.Snapshot
@@ -49,11 +51,13 @@ type pkRangeProber struct {
 
 // evaluate probes the indexes once; later calls, such as re-opens under an
 // Apply, reuse the result.
-func (p *pkRangeProber) evaluate(rctx *rangerctx.RangerContext, dctx *distsqlctx.DistSQLContext) error {
+func (p *pkRangeProber) evaluate(ctx context.Context, rctx *rangerctx.RangerContext, dctx *distsqlctx.DistSQLContext) error {
 	if p.evaluated {
 		return nil
 	}
 	p.evaluated = true
+	// Cancelling the statement interrupts the index reads.
+	p.snapshot.SetOption(kv.ScanContext, ctx)
 	start := time.Now()
 	defer func() { p.stats.probeTime = time.Since(start) }()
 	prefix := tablecodec.GenTableRecordPrefix(p.tableID)

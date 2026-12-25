@@ -23,7 +23,7 @@ go_test(
     ],
     data = glob(["testdata/**"]),
     flaky = True,
-    shard_count = 42,
+    shard_count = 44,
     deps = [
         "//pkg/config",
         "//pkg/domain",
