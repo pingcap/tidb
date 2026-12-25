@@ -17,6 +17,7 @@ package types
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"testing"
@@ -182,6 +183,70 @@ func TestToFloat(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, std, f)
 	}
+	t.Run("ResultFracRoundingConsistency", func(t *testing.T) {
+		for _, sign := range []string{"", "-"} {
+			var dividend, divisor, half, paddedHalf, quotient, prodFast, prodSlow MyDecimal
+			require.NoError(t, dividend.FromString([]byte(sign+"0.0063")))
+			require.NoError(t, divisor.FromString([]byte("100000")))
+			require.NoError(t, half.FromString([]byte("0.5")))
+			require.NoError(t, paddedHalf.FromString([]byte("000000000.5")))
+			require.NoError(t, DecimalDiv(&dividend, &divisor, &quotient, 4))
+			require.NoError(t, DecimalMul(&quotient, &half, &prodFast))
+			require.NoError(t, DecimalMul(&quotient, &paddedHalf, &prodSlow))
+			// Also compare against an equivalent MyDecimal retaining a leading zero integer word
+			// so digitsInt+digitsFrac > 12 exercises the ParseFloat slow path directly.
+			withLeadingZeroWord := MyDecimal{
+				digitsInt:  digitsPerWord,
+				digitsFrac: prodFast.digitsFrac,
+				resultFrac: prodFast.resultFrac,
+				negative:   prodFast.negative,
+			}
+			copy(withLeadingZeroWord.wordBuf[1:], prodFast.wordBuf[:8])
+
+			expected, err := strconv.ParseFloat(sign+"0.000000032", 64)
+			require.NoError(t, err)
+			for _, dec := range []MyDecimal{prodFast, prodSlow, withLeadingZeroWord} {
+				got, err := dec.ToFloat64()
+				require.NoError(t, err)
+				require.Equal(t, expected, got)
+				require.Equal(t, math.Float64bits(expected), math.Float64bits(got))
+			}
+		}
+
+		cases := []struct {
+			raw        string
+			resultFrac int8
+			expected   string
+		}{
+			{"0.0000000315", 9, "0.000000032"},
+			{"-0.0000000315", 9, "-0.000000032"},
+			{"0.9999999995", 9, "1"},
+			{"-0.9999999995", 9, "-1"},
+			{"-0.0000000001", 5, "0"},
+			{"123.45", 25, "123.45"},
+		}
+		for _, tc := range cases {
+			var fastDec, slowDec MyDecimal
+			require.NoError(t, fastDec.FromString([]byte(tc.raw)))
+			fastDec.resultFrac = tc.resultFrac
+
+			padded := strings.Repeat("0", 15) + strings.TrimPrefix(tc.raw, "-")
+			if strings.HasPrefix(tc.raw, "-") {
+				padded = "-" + padded
+			}
+			require.NoError(t, slowDec.FromString([]byte(padded)))
+			slowDec.resultFrac = tc.resultFrac
+
+			want, err := strconv.ParseFloat(tc.expected, 64)
+			require.NoError(t, err)
+			gotFast, err := fastDec.ToFloat64()
+			require.NoError(t, err)
+			gotSlow, err := slowDec.ToFloat64()
+			require.NoError(t, err)
+			require.Equal(t, math.Float64bits(want), math.Float64bits(gotFast), tc.raw)
+			require.Equal(t, math.Float64bits(want), math.Float64bits(gotSlow), tc.raw)
+		}
+	})
 }
 
 func TestToHashKey(t *testing.T) {
@@ -688,6 +753,8 @@ func TestMulMyDecimal(t *testing.T) {
 		{"0.5999991229316", "0.918755041726043", "0.5512522192246113614062276588", nil},
 		{"0.5999991229317", "0.918755041726042", "0.5512522192247026369112773314", nil},
 		{"0.000", "-1", "0.000", nil},
+		{"99999999999999999999999999999999.000000", "00000000000000000000000000000001.999999", "199999899999999999999999999999998.000001000000", nil},
+		{"00000000000000000000000000000001.999999", "99999999999999999999999999999999.000000", "199999899999999999999999999999998.000001000000", nil},
 	}
 	for _, tt := range tests {
 		var a, b, product MyDecimal
@@ -700,6 +767,98 @@ func TestMulMyDecimal(t *testing.T) {
 		result := product.String()
 		require.Equal(t, tt.result, result)
 	}
+	t.Run("LeadingZeros", func(t *testing.T) {
+		var large MyDecimal
+		require.NoError(t, large.FromString([]byte("99999999999999999999999999999999.567891")))
+		for _, value := range []string{"1.123456", "-1.123456", "0.123456", "-0.123456", "0.000000", "1", "0"} {
+			var plain, expected MyDecimal
+			require.NoError(t, plain.FromString([]byte(value)))
+			require.NoError(t, DecimalMul(&large, &plain, &expected))
+			for _, width := range []int{1, 9, 10, 31, 32, 36, 63, 72} {
+				var padded MyDecimal
+				text := strings.Repeat("0", width-1) + strings.TrimPrefix(value, "-")
+				if strings.HasPrefix(value, "-") {
+					text = "-" + text
+				}
+				require.NoError(t, padded.FromString([]byte(text)))
+				for _, operands := range [][2]MyDecimal{{large, padded}, {padded, large}} {
+					a, b := operands[0], operands[1]
+					var product MyDecimal
+					require.NoError(t, DecimalMul(&a, &b, &product))
+					require.Equal(t, expected.String(), product.String())
+					require.Equal(t, operands[0], a)
+					require.Equal(t, operands[1], b)
+					// In-place destinations must use the same significant word range.
+					require.NoError(t, DecimalMul(&a, &b, &a))
+					require.Equal(t, expected.String(), a.String())
+					a = operands[0]
+					require.NoError(t, DecimalMul(&a, &b, &b))
+					require.Equal(t, expected.String(), b.String())
+				}
+			}
+		}
+	})
+	t.Run("UnderflowActiveWordsAndIsZero", func(t *testing.T) {
+		f1Abs := "0." + strings.Repeat("0", 38) + "1"
+		f2Abs := "0." + strings.Repeat("0", 32) + "1"
+		expectedStr := "0." + strings.Repeat("0", 30)
+		for _, s1 := range []string{"", "-"} {
+			for _, s2 := range []string{"", "-"} {
+				var a, b, product MyDecimal
+				require.NoError(t, a.FromString([]byte(s1+f1Abs)))
+				require.NoError(t, b.FromString([]byte(s2+f2Abs)))
+				require.NoError(t, DecimalMul(&a, &b, &product))
+				require.True(t, product.IsZero())
+				require.False(t, product.IsNegative())
+				require.Equal(t, 0, product.Compare(&zeroMyDecimal))
+				neg := DecimalNeg(&product)
+				require.True(t, neg.IsZero())
+				require.False(t, neg.IsNegative())
+				require.Equal(t, 0, neg.Compare(&zeroMyDecimal))
+				require.Equal(t, expectedStr, product.String())
+				require.Equal(t, zeroMyDecimal.wordBuf, product.wordBuf)
+			}
+		}
+
+		// A product at 10^-33 still falls inside the 4th active fractional word when digitsFrac=31,
+		// so IsZero and Compare must both treat it as non-zero.
+		var c, d, nonZeroProd MyDecimal
+		require.NoError(t, c.FromString([]byte("-0."+strings.Repeat("0", 17)+"1")))
+		require.NoError(t, d.FromString([]byte("0."+strings.Repeat("0", 14)+"1")))
+		require.NoError(t, DecimalMul(&c, &d, &nonZeroProd))
+		require.False(t, nonZeroProd.IsZero())
+		require.True(t, nonZeroProd.IsNegative())
+		require.Equal(t, -1, nonZeroProd.Compare(&zeroMyDecimal))
+
+		// Reusing a MyDecimal whose unreferenced tail words contain stale non-zero values
+		// must still report zero and clear negative sign on -0.
+		var reused MyDecimal
+		require.NoError(t, reused.FromString([]byte("0."+strings.Repeat("0", 38)+"1")))
+		require.NoError(t, reused.FromString([]byte("-0.00")))
+		require.True(t, reused.IsZero())
+		require.False(t, reused.IsNegative())
+		require.Equal(t, 0, reused.Compare(&zeroMyDecimal))
+
+		// Operands whose fractional digit counts sum to >= 128 must cap resultFrac/digitsFrac
+		// without int8 wraparound or negative slice bounds.
+		var tiny64a, tiny64b, tiny64Prod MyDecimal
+		require.NoError(t, tiny64a.FromString([]byte("-0."+strings.Repeat("0", 63)+"1")))
+		require.NoError(t, tiny64b.FromString([]byte("0."+strings.Repeat("0", 63)+"1")))
+		require.Equal(t, ErrTruncated, DecimalMul(&tiny64a, &tiny64b, &tiny64Prod))
+		require.True(t, tiny64Prod.IsZero())
+		require.False(t, tiny64Prod.IsNegative())
+		require.Equal(t, expectedStr, tiny64Prod.String())
+
+		var half64a, half64b, half64Prod MyDecimal
+		require.NoError(t, half64a.FromString([]byte("-0.5"+strings.Repeat("0", 63))))
+		require.NoError(t, half64b.FromString([]byte("0.5"+strings.Repeat("0", 63))))
+		require.Equal(t, ErrTruncated, DecimalMul(&half64a, &half64b, &half64Prod))
+		require.Equal(t, "-0.25"+strings.Repeat("0", 28), half64Prod.String())
+
+		var divQuot MyDecimal
+		require.Equal(t, ErrTruncated, DecimalDiv(&half64b, NewDecFromInt(2), &divQuot, 64))
+		require.Equal(t, "0.25"+strings.Repeat("0", 28), divQuot.String())
+	})
 }
 
 func TestDivModMyDecimal(t *testing.T) {
