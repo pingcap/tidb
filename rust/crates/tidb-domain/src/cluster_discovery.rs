@@ -45,27 +45,9 @@ impl PdClusterDiscovery {
         })
     }
 
-    /// Go `GetAllMembers`: every member's client URLs.
-    fn members(&self) -> Vec<String> {
-        let pd = self.store.store().pd_client();
-        let Ok(response) = self
-            .store
-            .block_on(async move { pd.get_all_members().await })
-        else {
-            return Vec::new();
-        };
-        let mut urls = Vec::new();
-        for url in response
-            .members
-            .iter()
-            .flat_map(|member| member.client_urls.iter())
-        {
-            let url = strip_scheme(url).to_owned();
-            if !urls.contains(&url) {
-                urls.push(url);
-            }
-        }
-        urls
+    /// Go `getEtcdMembers`: the PD members' addresses.
+    fn members(&self) -> Result<Vec<String>, String> {
+        self.store.get_pd_addrs()
     }
 
     fn get(&self, address: &str, path: &str) -> Result<tidb_go_http::Response, String> {
@@ -82,7 +64,7 @@ impl ClusterDiscovery for PdClusterDiscovery {
     fn pd_servers(&self, warnings: &mut Vec<String>) -> Result<Vec<ClusterServer>, String> {
         let mut servers = Vec::new();
         let first_warning = warnings.len();
-        let members = self.members();
+        let members = self.members()?;
         for address in &members {
             let status = self.get(address, "/pd/api/v1/status").and_then(|response| {
                 response
@@ -125,7 +107,7 @@ impl ClusterDiscovery for PdClusterDiscovery {
         service: &str,
         warnings: &mut Vec<String>,
     ) -> Result<Vec<ClusterServer>, String> {
-        for member in self.members() {
+        for member in self.members()? {
             let response = match self.get(&member, &format!("/pd/api/v2/ms/members/{service}")) {
                 Ok(response) => response,
                 Err(error) => {
@@ -215,16 +197,15 @@ fn project_store(mut store: metapb::Store) -> Option<ClusterStore> {
             .any(|label| label.key == key && label.value == value)
     };
     let server_type = if has_label("engine", "tiflash") {
-        if has_label("engine_role", "write") {
-            "tiflash_write"
-        } else {
-            "tiflash"
-        }
+        "tiflash"
     } else if has_label("engine", "tiflash_compute") {
         "tiflash_compute"
     } else {
         "tikv"
     };
+    // Go `isTiFlashWriteNode`: a disaggregated write node keeps the TiFlash
+    // type.
+    let engine_role = if has_label("engine_role", "write") { "write" } else { "" };
     Some(ClusterStore {
         server: ClusterServer {
             server_type: server_type.into(),
@@ -233,6 +214,7 @@ fn project_store(mut store: metapb::Store) -> Option<ClusterStore> {
             version: strip_version(&store.version),
             git_hash: store.git_hash,
             start_timestamp: store.start_timestamp,
+            engine_role: engine_role.into(),
             ..ClusterServer::default()
         },
         removing: store.node_state == metapb::NodeState::Removing as i32
@@ -279,7 +261,7 @@ mod tests {
         for (engine, role, expected) in [
             ("tikv", "", "tikv"),
             ("tiflash", "", "tiflash"),
-            ("tiflash", "write", "tiflash_write"),
+            ("tiflash", "write", "tiflash"),
             ("tiflash_compute", "write", "tiflash_compute"),
         ] {
             let mut store = metapb::Store {
@@ -302,6 +284,7 @@ mod tests {
             };
             let projected = project_store(store.clone()).unwrap();
             assert_eq!(projected.server.server_type, expected);
+            assert_eq!(projected.server.engine_role, role);
             assert_eq!(projected.server.version, "9.0.0-alpha");
             assert_eq!(projected.server.git_hash, "revision");
             assert_eq!(projected.server.start_timestamp, 1234);

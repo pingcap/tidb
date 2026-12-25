@@ -274,21 +274,51 @@ pub fn load_catalog_from_cluster_at(
 /// metadata consumers without a table factory require the complete image.
 fn load_catalog_at_for_mode(opener: &dyn Storage, timeout: Duration, use_v2: bool)
     -> Result<(SessionExtendedInfoSchema, u64), ClusterCatalogError> {
-    let mut transaction = opener
-        .begin_read_only()
-        .map_err(coordinator_catalog_error)?;
-    let lease_grant_ts = transaction.start_ts();
-    let mut catalog = {
-        let mut snapshot = TransactionMetaSnapshot::new(transaction.as_mut(), timeout);
-        crate::catalog_reload::load_info_schema_for_mode(&mut snapshot, use_v2)?
+    load_with_ts(opener, &|mut transaction| {
+        let lease_grant_ts = transaction.start_ts();
+        let mut catalog = {
+            let mut snapshot = TransactionMetaSnapshot::new(transaction.as_mut(), timeout);
+            crate::catalog_reload::load_info_schema_for_mode(&mut snapshot, use_v2)?
+        };
+        if catalog.schema_meta_version() > 0 {
+            catalog.set_schema_commit_ts(tidb_meta::transaction::get_schema_diff_commit_ts(opener, catalog.schema_meta_version(), lease_grant_ts).unwrap_or(0));
+        }
+        transaction
+            .rollback()
+            .map_err(coordinator_catalog_error)?;
+        Ok((catalog, lease_grant_ts))
+    })
+}
+
+/// Go `Syncer.Reload`'s two `LoadWithTS` calls: `load` at a fresh timestamp,
+/// and while FLASHBACK CLUSTER holds the regions, again at the latest
+/// timestamp before the flashback.
+fn load_with_ts<T>(
+    opener: &dyn Storage,
+    load: &dyn Fn(Box<dyn Transaction>) -> Result<T, ClusterCatalogError>,
+) -> Result<T, ClusterCatalogError> {
+    let loaded = load(opener.begin_read_only().map_err(coordinator_catalog_error)?);
+    let Err(error) = &loaded else {
+        return loaded;
     };
-    if catalog.schema_meta_version() > 0 {
-        catalog.set_schema_commit_ts(tidb_meta::transaction::get_schema_diff_commit_ts(opener, catalog.schema_meta_version(), lease_grant_ts).unwrap_or(0));
+    match get_flashback_start_ts_from_error_msg(error) {
+        0 => loaded,
+        version => load(
+            opener
+                .begin_read_only_at(version - 1)
+                .map_err(coordinator_catalog_error)?,
+        ),
     }
-    transaction
-        .rollback()
-        .map_err(coordinator_catalog_error)?;
-    Ok((catalog, lease_grant_ts))
+}
+
+/// Go `getFlashbackStartTSFromErrorMsg`: 0 when the error is another one.
+fn get_flashback_start_ts_from_error_msg(error: &ClusterCatalogError) -> u64 {
+    let message = error.to_string();
+    let mut slices = message.split("is in flashback progress, FlashbackStartTS is ");
+    match (slices.next(), slices.next(), slices.next()) {
+        (Some(_), Some(version), None) => version.parse().unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// Brings one loaded catalog up to date through one fresh transaction.
@@ -303,26 +333,25 @@ pub fn reload(
     current: &SessionExtendedInfoSchema,
     cache: &crate::catalog_watch::InfoCache,
 ) -> Result<ReloadedCatalogAt, ClusterCatalogError> {
-    let mut transaction = opener
-        .begin_read_only()
-        .map_err(coordinator_catalog_error)?;
-    let lease_grant_ts = transaction.start_ts();
-    let reloaded = {
-        // The node's allocator registry, so an applied rebase diff drops the
-        // ranges reserved before it (see `catalog_reload`).
-        let mut snapshot = TransactionMetaSnapshot::new(transaction.as_mut(), timeout);
-        // Go `getTimestampForSchemaVersionWithNonEmptyDiff`: the commit TS of
-        // the version's schema diff, set before the image is built.
-        cache.reload_with_ts_at(&mut snapshot, current, &|version| {
-            tidb_meta::transaction::get_schema_diff_commit_ts(opener, version, lease_grant_ts).unwrap_or(0)
-        })?
-    };
-    transaction
-        .rollback()
-        .map_err(coordinator_catalog_error)?;
-    Ok(ReloadedCatalogAt {
-        lease_grant_ts,
-        reloaded,
+    load_with_ts(opener, &|mut transaction| {
+        let lease_grant_ts = transaction.start_ts();
+        let reloaded = {
+            // The node's allocator registry, so an applied rebase diff drops the
+            // ranges reserved before it (see `catalog_reload`).
+            let mut snapshot = TransactionMetaSnapshot::new(transaction.as_mut(), timeout);
+            // Go `getTimestampForSchemaVersionWithNonEmptyDiff`: the commit TS of
+            // the version's schema diff, set before the image is built.
+            cache.reload_with_ts_at(&mut snapshot, current, &|version| {
+                tidb_meta::transaction::get_schema_diff_commit_ts(opener, version, lease_grant_ts).unwrap_or(0)
+            })?
+        };
+        transaction
+            .rollback()
+            .map_err(coordinator_catalog_error)?;
+        Ok(ReloadedCatalogAt {
+            lease_grant_ts,
+            reloaded,
+        })
     })
 }
 
@@ -408,6 +437,103 @@ pub fn note_reload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const FLASHBACK_START_TS: u64 = 100;
+
+    /// A store under FLASHBACK CLUSTER: reads at `FLASHBACK_START_TS` and
+    /// later meet client-go's region error, earlier ones find no schema.
+    struct FlashbackStore;
+
+    impl Storage for FlashbackStore {
+        fn begin(&self) -> Result<Box<dyn Transaction>, tidb_kv::Error> {
+            unreachable!()
+        }
+        fn begin_read_only(&self) -> Result<Box<dyn Transaction>, tidb_kv::Error> {
+            self.begin_read_only_at(FLASHBACK_START_TS + 20)
+        }
+        fn begin_read_only_at(&self, start_ts: u64) -> Result<Box<dyn Transaction>, tidb_kv::Error> {
+            Ok(Box::new(FlashbackTxn(start_ts)))
+        }
+    }
+
+    struct FlashbackTxn(u64);
+
+    impl FlashbackTxn {
+        fn read<T: Default>(&self) -> Result<T, tidb_kv::Error> {
+            if self.0 >= FLASHBACK_START_TS {
+                return Err(format!(
+                    "region 4 is in flashback progress, FlashbackStartTS is {FLASHBACK_START_TS}"
+                )
+                .into());
+            }
+            Ok(T::default())
+        }
+    }
+
+    impl Transaction for FlashbackTxn {
+        fn start_ts(&self) -> u64 {
+            self.0
+        }
+        fn set_request_source(&mut self, _: &tidb_kv::RequestSource) {}
+        fn set_snapshot_runtime_stats(&mut self, _: tidb_kv::SnapshotRuntimeStatsHandle) {}
+        fn set_commit_details(&mut self, _: tikv_client::util::SharedCommitDetails) {}
+        fn get(&mut self, _: &[u8], _: &tidb_gocontext::Context) -> Result<Option<Vec<u8>>, tidb_kv::Error> {
+            self.read()
+        }
+        fn scan(
+            &mut self,
+            _: &[u8],
+            _: &[u8],
+            _: Option<usize>,
+            _: &tidb_gocontext::Context,
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, tidb_kv::Error> {
+            self.read()
+        }
+        fn scan_regions(
+            &mut self,
+            _: &[u8],
+            _: &[u8],
+            _: &tidb_gocontext::Context,
+        ) -> Result<Vec<SnapshotScanRegion>, tidb_kv::Error> {
+            self.read()
+        }
+        fn stage(
+            &mut self,
+            _: tidb_kv::transaction::BufferMutation,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            unreachable!()
+        }
+        fn commit(
+            self: Box<Self>,
+            _: &tidb_gocontext::Context,
+        ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+            unreachable!()
+        }
+        fn rollback(self: Box<Self>) -> Result<(), tidb_kv::Error> {
+            Ok(())
+        }
+    }
+
+    /// Go `Syncer.Reload`: a load refused because the cluster is in flashback
+    /// loads again at the timestamp before the flashback.
+    #[test]
+    fn a_load_during_flashback_reads_before_it() {
+        let timeout = Duration::from_secs(1);
+        let (catalog, at) = load_catalog_from_cluster_at(&FlashbackStore, timeout).unwrap();
+        assert_eq!(at, FLASHBACK_START_TS - 1);
+        let cache = crate::catalog_watch::InfoCache::new(catalog.clone());
+        let reloaded = reload(&FlashbackStore, timeout, &catalog, &cache).unwrap();
+        assert_eq!(reloaded.lease_grant_ts, FLASHBACK_START_TS - 1);
+
+        for (message, version) in [
+            ("region 4 is in flashback progress, FlashbackStartTS is 100", 100),
+            ("region 4 is in flashback progress, FlashbackStartTS is 100 now", 0),
+            ("region 4 is not prepared for the flashback", 0),
+        ] {
+            let error = ClusterCatalogError::Snapshot(message.to_owned());
+            assert_eq!(get_flashback_start_ts_from_error_msg(&error), version, "{message}");
+        }
+    }
 
     /// Go `Syncer.Reload`: the loader inserts the new schema into the info
     /// cache before `schemaValidator.Update` learns of it, so no session can

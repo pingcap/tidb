@@ -675,7 +675,9 @@ impl Syncer {
     /// Go `cleanupStaleServerAndOwnerInfo`: an entry from a PREVIOUS
     /// instance at this same IP+Port -- one that died without cleanup -- is
     /// deleted so it stops appearing as a live peer, and so is the DDL owner
-    /// election key that instance held. Best-effort throughout: any failure
+    /// election key that instance held. A member that only assumes a keyspace
+    /// is no process of it, so a matching address says nothing about it.
+    /// Best-effort throughout: any failure
     /// leaves startup running, since the stale entries' leases expire on
     /// their own.
     fn cleanup_stale_server_info(&self) {
@@ -683,6 +685,9 @@ impl Syncer {
             return;
         };
         let info = self.get_local_server_info();
+        if info.static_info.is_assumed() {
+            return;
+        }
         let Ok(entries) = etcd.get_prefix(SERVER_INFORMATION_PATH) else {
             return;
         };
@@ -690,7 +695,7 @@ impl Syncer {
             return;
         };
         for (id, stale) in all {
-            if id == info.static_info.id {
+            if id == info.static_info.id || stale.static_info.is_assumed() {
                 continue;
             }
             if stale.static_info.ip != info.static_info.ip
@@ -1163,6 +1168,28 @@ mod tests {
         assert!(etcd.value("/tidb/server/info/peer").is_some());
         assert!(etcd.value("/tidb/server/info/other-port").is_some());
         assert!(etcd.value("/tidb/server/info/uuid-1").is_some());
+    }
+
+    /// Go `cleanupStaleServerAndOwnerInfo`'s two `IsAssumed` checks: an
+    /// assumed member at this address stays, and an assumed member deletes
+    /// nothing.
+    #[test]
+    fn startup_cleans_no_assumed_member_and_an_assumed_member_cleans_nothing() {
+        let assumed = |id: &str| {
+            let mut info = info_at(id, "10.0.0.1", 4000);
+            info.static_info.assumed_keyspace = "ks1".to_owned();
+            info
+        };
+        let etcd = Arc::new(FakeEtcd::default());
+        etcd.seed("/tidb/server/info/assumed", &mut assumed("assumed"));
+        etcd.seed("/tidb/server/info/old-uuid", &mut info_at("old-uuid", "10.0.0.1", 4000));
+        let syncer = Syncer::new(assumed("uuid-2"), Some(etcd.clone()));
+        syncer.new_session_and_store_server_info().unwrap();
+        assert!(etcd.value("/tidb/server/info/old-uuid").is_some());
+        let syncer = Syncer::new(info_at("uuid-1", "10.0.0.1", 4000), Some(etcd.clone()));
+        syncer.new_session_and_store_server_info().unwrap();
+        assert!(etcd.value("/tidb/server/info/assumed").is_some());
+        assert!(etcd.value("/tidb/server/info/old-uuid").is_none());
     }
 
     /// `GetAllServerInfo` keys by the DECODED id, and `GetServerInfoByID`

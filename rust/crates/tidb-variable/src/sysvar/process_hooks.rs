@@ -110,8 +110,11 @@ set_global! {
     set_tidb_max_auto_analyze_time => |s| if let Ok(v) = s.parse::<i64>() {
         tidb_vardef::MAX_AUTO_ANALYZE_TIME.store(v, SeqCst);
     };
-    set_tidb_stats_cache_mem_quota => |s| if let Ok(v) = s.parse::<i64>() {
-        tidb_vardef::STATS_CACHE_MEM_QUOTA.store(v, SeqCst);
+    set_tidb_stats_cache_mem_quota => |s| {
+        let v = crate::varsutil::tidb_opt_int64(s, tidb_vardef::defaults::DEF_TIDB_STATS_CACHE_MEM_QUOTA);
+        if tidb_vardef::STATS_CACHE_MEM_QUOTA.swap(v, SeqCst) != v {
+            crate::domain_slots::stats_cache_capacity(v);
+        }
     };
     set_tidb_memory_usage_alarm_keep_record_num => |s| if let Ok(v) = s.parse::<i64>() {
         tidb_vardef::MEMORY_USAGE_ALARM_KEEP_RECORD_NUM.store(v, SeqCst);
@@ -305,6 +308,10 @@ pub(super) fn set_tidb_circuit_breaker_pd_metadata_error_rate_threshold_ratio(
         )));
     }
     tidb_vardef::set_circuit_breaker_pd_metadata_error_rate_threshold_ratio(v);
+    // Go `changePDMetadataCircuitBreakerErrorRateThresholdRatio`.
+    tikv_client::change_pd_region_meta_circuit_breaker_settings(|config| {
+        config.error_rate_threshold_pct = (v * 100.0) as u32;
+    });
     Ok(())
 }
 
@@ -387,9 +394,6 @@ set_global! {
         crate::varsutil::tidb_opt_int64(s, tidb_vardef::defaults::DEF_TIDB_ANALYZE_SAMPLED_NDV_THRESHOLD),
         SeqCst,
     );
-    set_tidb_enable_auto_analyze_priority_queue => |s| {
-        tidb_vardef::ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE.store(on(s), SeqCst);
-    };
     // Go: `oracles.EnableTSValidation.Store(TiDBOptOn(val))`.
     set_tidb_enable_ts_validation => |s| {
         tikv_client::oracle::oracles::ENABLE_TS_VALIDATION.store(on(s), SeqCst);
@@ -407,7 +411,7 @@ get_global! {
     get_tidb_analyze_default_num_buckets => tidb_vardef::ANALYZE_DEFAULT_NUM_BUCKETS.load(SeqCst).to_string();
     get_tidb_analyze_default_num_top_n => tidb_vardef::ANALYZE_DEFAULT_NUM_TOP_N.load(SeqCst).to_string();
     get_tidb_analyze_sampled_ndv_threshold => tidb_vardef::ANALYZE_SAMPLED_NDV_THRESHOLD.load(SeqCst).to_string();
-    get_tidb_enable_auto_analyze_priority_queue => on_off(tidb_vardef::ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE.load(SeqCst));
+    get_tidb_enable_auto_analyze_priority_queue => on_off(true);
     get_tidb_committer_concurrency => tidb_tikvutil::COMMITTER_CONCURRENCY.load(SeqCst).to_string();
     get_tidb_enable_metadata_lock => on_off(tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()));
     get_tidb_schema_cache_size => tidb_vardef::SCHEMA_CACHE_SIZE_ORIGIN_TEXT

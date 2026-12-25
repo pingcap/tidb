@@ -56,20 +56,20 @@ pub trait TiFlashReplicaManager: Send + Sync {
     /// table's record range.
     fn get_region_count_from_pd(&self, table_id: i64) -> Result<i64, String>;
     /// Go `CalculateTiFlashProgress`: `(full replica progress, one replica
-    /// progress)`. This node serves the null keyspace.
+    /// progress)`.
     fn calculate_tiflash_progress(
         &self,
         table_id: i64,
         replica_count: u64,
         tiflash_stores: &[pd_http::StoreInfo],
     ) -> Result<(f64, f64), String> {
-        let security = self.security();
+        let (security, keyspace_id) = (self.security(), self.keyspace_id());
         calculate_tiflash_progress(
             self.get_region_count_from_pd(table_id),
             table_id,
             replica_count,
             tiflash_stores,
-            |addr| collect_tiflash_status(&security, addr, table_id),
+            |addr| collect_tiflash_status(&security, addr, keyspace_id, table_id),
         )
     }
     /// Go `SetMockTiFlash`'s type assertion: only the mock manager takes a
@@ -78,6 +78,10 @@ pub trait TiFlashReplicaManager: Send + Sync {
     /// The cluster security Go's `util.InternalHTTPClient` is built from.
     fn security(&self) -> tidb_pd_client::ClusterSecurity {
         tidb_pd_client::ClusterSecurity::default()
+    }
+    /// Go `codec.GetKeyspaceID()`: the null keyspace under API V1.
+    fn keyspace_id(&self) -> u32 {
+        tikv_client::tikv::NULLSPACE_ID
     }
 }
 
@@ -113,6 +117,8 @@ pub struct TiFlashReplicaManagerCtx {
     pd_http_client: pd_http::Client,
     security: tidb_pd_client::ClusterSecurity,
     tiflash_progress_cache: TiFlashProgressCache,
+    /// Go `codec`: the store's.
+    codec: tikv_client::request::Keyspace,
 }
 
 impl TiFlashReplicaManagerCtx {
@@ -123,17 +129,25 @@ impl TiFlashReplicaManagerCtx {
             pd_http_client: crate::pd_http::info_syncer_pd_http_client(pd_http_client),
             security: security.clone(),
             tiflash_progress_cache: TiFlashProgressCache::default(),
+            codec: tikv_client::request::Keyspace::Disable,
         }
     }
 
+    /// Go `initTiFlashReplicaManager(codec)`: the rules and requests of a
+    /// store's keyspace.
+    #[must_use]
+    pub fn with_codec(mut self, codec: tikv_client::request::Keyspace) -> Self {
+        self.codec = codec;
+        self
+    }
+
     /// Go `helper.SyncTableSchemaToTiFlash`: only a failed request is an
-    /// error; the response is dropped. This node serves the null keyspace
-    /// (Go `m.codec.GetKeyspaceID()`).
+    /// error; the response is dropped.
     fn sync_table_schema_to_tiflash(&self, status_address: &str, table_id: i64) -> Result<(), String> {
         let schema = tidb_store_driver_txn::cluster_http::internal_http_schema(&self.security);
         let stat_url = format!(
             "{schema}://{status_address}/tiflash/sync-schema/keyspace/{}/table/{table_id}",
-            tikv_client::tikv::NULLSPACE_ID,
+            self.keyspace_id(),
         );
         let client = tidb_store_driver_txn::cluster_http::internal_http_client(&self.security)?;
         client.get(stat_url).send().map(drop).map_err(|error| error.to_string())
@@ -163,6 +177,7 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
     /// Go `SetPlacementRule` -> `doSetPlacementRule`: the group config, then
     /// the rule; a zero-count rule is deleted.
     fn set_placement_rule(&self, rule: &pd_http::Rule) -> Result<(), String> {
+        let rule = &encode_rule(self.codec, rule);
         self.set_tiflash_group_config()?;
         if rule.count == 0 {
             return block_on(self.pd_http_client.delete_placement_rule(&rule.group_id, &rule.id));
@@ -177,7 +192,7 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
         let rule_ops: Vec<_> = rules
             .iter()
             .map(|rule| pd_http::RuleOp {
-                rule: rule.clone(),
+                rule: encode_rule(self.codec, rule),
                 action: if rule.count == 0 {
                     pd_http::RULE_OP_DEL
                 } else {
@@ -192,7 +207,7 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
     fn get_placement_rule(&self, table_id: i64) -> Result<pd_http::Rule, String> {
         block_on(
             self.pd_http_client
-                .get_placement_rule(tidb_placement::TIFLASH_RULE_GROUP_ID, &make_rule_id(table_id)),
+                .get_placement_rule(tidb_placement::TIFLASH_RULE_GROUP_ID, &encode_rule_id(self.codec, make_rule_id(table_id))),
         )
     }
 
@@ -203,7 +218,7 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
         let key_ranges: Vec<_> = table_ids
             .iter()
             .map(|&table_id| {
-                let (start, end) = table_region_range(table_id);
+                let (start, end) = table_region_range(self.codec, table_id);
                 pd_http::new_key_range(start, end)
             })
             .collect();
@@ -238,7 +253,7 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
     }
 
     fn get_region_count_from_pd(&self, table_id: i64) -> Result<i64, String> {
-        let (start, end) = table_region_range(table_id);
+        let (start, end) = table_region_range(self.codec, table_id);
         block_on(
             self.pd_http_client
                 .get_region_status_by_key_range(&pd_http::new_key_range(start, end), true),
@@ -248,6 +263,13 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
 
     fn security(&self) -> tidb_pd_client::ClusterSecurity {
         self.security.clone()
+    }
+
+    fn keyspace_id(&self) -> u32 {
+        match self.codec {
+            tikv_client::request::Keyspace::Enable { keyspace_id } => keyspace_id,
+            _ => tikv_client::tikv::NULLSPACE_ID,
+        }
     }
 }
 
@@ -871,18 +893,17 @@ pub struct ColumnarStatusResp {
 }
 
 /// Go `helper.CollectColumnarStatus`: collects the columnar status from the
-/// TiKV status API. This node serves the null keyspace (Go
-/// `is.tikvCodec.GetKeyspaceID()`).
+/// TiKV status API.
 pub fn collect_columnar_status(
     security: &tidb_pd_client::ClusterSecurity,
     status_address: &str,
+    keyspace_id: u32,
     table_id: i64,
     index_id: Option<i64>,
 ) -> Result<ColumnarStatusResp, String> {
     let schema = tidb_store_driver_txn::cluster_http::internal_http_schema(security);
     let mut stat_url = format!(
-        "{schema}://{status_address}/kvengine/columnar_status?keyspace_id={}&table_id={table_id}",
-        tikv_client::tikv::NULLSPACE_ID,
+        "{schema}://{status_address}/kvengine/columnar_status?keyspace_id={keyspace_id}&table_id={table_id}",
     );
     if let Some(index_id) = index_id {
         stat_url.push_str(&format!("&index_id={index_id}"));
@@ -931,12 +952,13 @@ fn columnar_progress(
     tikv_stores: &[pd_http::StoreInfo],
     ready_of: &dyn Fn(&ColumnarStatusResp, &pd_http::StoreInfo) -> Result<u64, String>,
 ) -> Result<f64, String> {
-    let security = tiflash_replica_manager().security();
+    let manager = tiflash_replica_manager();
+    let (security, keyspace_id) = (manager.security(), manager.keyspace_id());
     let mut ready = 0;
     let mut total = 0;
     for store_stat in tikv_stores {
         let addr = &store_stat.store.status_address;
-        let Ok(columnar_status) = collect_columnar_status(&security, addr, table_id, index_id) else {
+        let Ok(columnar_status) = collect_columnar_status(&security, addr, keyspace_id, table_id, index_id) else {
             tidb_logutil::bg_logger().error(
                 "Fail to get columnar status from TiKV.",
                 &[
@@ -1028,7 +1050,7 @@ pub fn compute_tiflash_status(body: &str) -> Result<Vec<i64>, String> {
 }
 
 /// Go `helper.CollectTiFlashStatusWithCtx`: the regions of the table one
-/// TiFlash store holds, from its `sync-status` API in the null keyspace.
+/// TiFlash store holds, from its `sync-status` API.
 /// The body is parsed whatever the HTTP status.
 ///
 /// # Errors
@@ -1036,12 +1058,12 @@ pub fn compute_tiflash_status(body: &str) -> Result<Vec<i64>, String> {
 pub fn collect_tiflash_status(
     security: &tidb_pd_client::ClusterSecurity,
     status_address: &str,
+    keyspace_id: u32,
     table_id: i64,
 ) -> Result<Vec<i64>, String> {
     let schema = tidb_store_driver_txn::cluster_http::internal_http_schema(security);
     let stat_url = format!(
-        "{schema}://{status_address}/tiflash/sync-status/keyspace/{}/table/{table_id}",
-        tikv_client::tikv::NULLSPACE_ID,
+        "{schema}://{status_address}/tiflash/sync-status/keyspace/{keyspace_id}/table/{table_id}",
     );
     let client = tidb_store_driver_txn::cluster_http::internal_http_client(security)?;
     let body = client
@@ -1176,6 +1198,41 @@ pub fn must_get_tiflash_progress(
     Ok(progress)
 }
 
+/// Go `infosync.MustGetTiFlashProgressWithCircuitBreaker`:
+/// [`must_get_tiflash_progress`] bounded by `cse.columnar-collect-timeout`,
+/// with whether that timeout passed (the progress is 1 then). The stores are
+/// read on a thread of their own, so a store that does not answer cannot hold
+/// the caller.
+///
+/// # Errors
+/// The calculation's error.
+pub fn must_get_tiflash_progress_with_circuit_breaker(
+    table_id: i64,
+    replica_count: u64,
+    tiflash_stores: &Arc<Vec<pd_http::StoreInfo>>,
+    tikv_stores: &Arc<Vec<pd_http::StoreInfo>>,
+) -> Result<(f64, bool), String> {
+    let nanos = tidb_config::config_tree::config::get_global_config().cse.columnar_collect_timeout;
+    if nanos <= 0 {
+        return Ok((1.0, true));
+    }
+    if let Some(progress) = get_tiflash_progress_from_cache(table_id) {
+        return Ok((progress, false));
+    }
+    let (tiflash_stores, tikv_stores) = (Arc::clone(tiflash_stores), Arc::clone(tikv_stores));
+    let (done_tx, done_rx) = tidb_goruntime::chan::bounded(1);
+    tidb_goruntime::go::spawn_os_thread(move || {
+        let _ = done_tx.send(must_get_tiflash_progress(table_id, replica_count, &tiflash_stores, &tikv_stores));
+    });
+    match done_rx.recv_timeout(std::time::Duration::from_nanos(nanos.unsigned_abs())) {
+        Ok(progress) => Ok((progress?, false)),
+        Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => Ok((1.0, true)),
+        Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected) => {
+            Err("the TiFlash progress calculation panicked".to_owned())
+        }
+    }
+}
+
 /// Go `infosync.UpdateTiFlashProgressCache`.
 pub fn update_tiflash_progress_cache(table_id: i64, progress: f64) {
     tiflash_replica_manager().update_tiflash_progress_cache(table_id, progress);
@@ -1279,9 +1336,9 @@ pub fn make_rule_id(id: i64) -> String {
 }
 
 /// Go `MakeNewRule` (over `makeBaseRule`): the TiFlash learner rule of one
-/// physical table. The raw keys are the record range; the classic (API V1)
-/// codec's `EncodeRange` leaves them as they are, and the rule's JSON carries
-/// them memcomparable-encoded in hex.
+/// physical table. The raw keys are the record range, which the manager's
+/// [`encode_rule`] puts in its keyspace; the rule's JSON carries them
+/// memcomparable-encoded in hex.
 pub fn make_new_rule(id: i64, count: u64, location_labels: &[String]) -> pd_http::Rule {
     pd_http::Rule {
         group_id: tidb_placement::TIFLASH_RULE_GROUP_ID.to_owned(),
@@ -1302,14 +1359,35 @@ pub fn make_new_rule(id: i64, count: u64, location_labels: &[String]) -> pd_http
     }
 }
 
+/// Go `encodeRule`: the rule with its range and ID in `codec`'s keyspace.
+fn encode_rule(codec: tikv_client::request::Keyspace, rule: &pd_http::Rule) -> pd_http::Rule {
+    let mut rule = rule.clone();
+    if let tikv_client::request::Keyspace::Enable { keyspace_id } = codec {
+        (rule.start_key, rule.end_key) =
+            tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)
+                .expect("an enabled keyspace is validated when its store opens")
+                .encode_range(&rule.start_key, &rule.end_key);
+    }
+    rule.id = encode_rule_id(codec, rule.id);
+    rule
+}
+
+/// Go `encodeRuleID`: `table-<tableID>-r` under API V1 and
+/// `keyspace-<keyspaceID>-table-<tableID>-r` under API V2.
+fn encode_rule_id(codec: tikv_client::request::Keyspace, rule_id: String) -> String {
+    match codec {
+        tikv_client::request::Keyspace::Enable { keyspace_id } => format!("keyspace-{keyspace_id}-{rule_id}"),
+        _ => rule_id,
+    }
+}
+
 /// The record range of `table_id` as PD's region APIs take it:
 /// `EncodeRegionRange` over `GenTableRecordPrefix` .. `EncodeTablePrefix(id+1)`.
-pub fn table_region_range(table_id: i64) -> (Vec<u8>, Vec<u8>) {
-    let mut start = Vec::new();
-    let mut end = Vec::new();
-    tidb_codec::encode_bytes(&mut start, &tidb_tablecodec::table_key::gen_table_record_prefix(table_id));
-    tidb_codec::encode_bytes(&mut end, &tidb_tablecodec::table_key::encode_table_prefix(table_id + 1));
-    (start, end)
+fn table_region_range(codec: tikv_client::request::Keyspace, table_id: i64) -> (Vec<u8>, Vec<u8>) {
+    codec.encode_region_range(
+        &tidb_tablecodec::table_key::gen_table_record_prefix(table_id),
+        &tidb_tablecodec::table_key::encode_table_prefix(table_id + 1),
+    )
 }
 
 #[cfg(test)]
@@ -1324,21 +1402,62 @@ mod tests {
         let addr = tiflash.status_addr();
         assert!(!addr.is_empty());
         let security = tidb_pd_client::ClusterSecurity::default();
-        assert_eq!(super::collect_tiflash_status(&security, &addr, 61).unwrap(), Vec::<i64>::new());
+        assert_eq!(super::collect_tiflash_status(&security, &addr, tikv_client::tikv::NULLSPACE_ID, 61).unwrap(), Vec::<i64>::new());
         tiflash.handle_set_placement_rule(&super::make_new_rule(61, 1, &[])).unwrap();
-        assert_eq!(super::collect_tiflash_status(&security, &addr, 61).unwrap(), vec![1]);
+        assert_eq!(super::collect_tiflash_status(&security, &addr, tikv_client::tikv::NULLSPACE_ID, 61).unwrap(), vec![1]);
         assert_eq!(tiflash.placement_rules_len(), 1);
         assert!(tiflash.check_placement_rule(&super::make_new_rule(61, 1, &[])));
         assert!(!tiflash.check_placement_rule(&super::make_new_rule(61, 2, &[])));
         tiflash.set_not_available(true);
-        assert_eq!(super::collect_tiflash_status(&security, &addr, 61).unwrap(), Vec::<i64>::new());
+        assert_eq!(super::collect_tiflash_status(&security, &addr, tikv_client::tikv::NULLSPACE_ID, 61).unwrap(), Vec::<i64>::new());
         tiflash.set_not_available(false);
         tiflash.set_network_error(true);
-        assert!(super::collect_tiflash_status(&security, &addr, 61).is_err());
+        assert!(super::collect_tiflash_status(&security, &addr, tikv_client::tikv::NULLSPACE_ID, 61).is_err());
         tiflash.close_status_server();
     }
 
     use super::*;
+
+    /// Go `info_test.go`'s `circuitBreakerReturnsOnTimeout`: a store that
+    /// never answers holds the caller for the collect timeout only.
+    #[test]
+    fn the_progress_circuit_breaker_returns_on_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut silent = pd_http::StoreInfo::default();
+        silent.store.id = 1;
+        silent.store.status_address = listener.local_addr().unwrap().to_string();
+        silent.store.state_name = "Up".to_owned();
+        let restore = tidb_config::config_tree::config::restore_func();
+        tidb_config::config_tree::config::update_global(|config| {
+            config.cse.columnar_collect_timeout = 50_000_000;
+        });
+        let answer =
+            must_get_tiflash_progress_with_circuit_breaker(1024, 1, &Arc::default(), &Arc::new(vec![silent]));
+        restore();
+        assert_eq!(answer, Ok((1.0, true)));
+    }
+
+    /// Go `encodeRule`, `encodeRuleID` and `GetRegionCountFromPD`'s range:
+    /// bare under API V1, in the store's keyspace under API V2.
+    #[test]
+    fn a_keyspaces_rules_and_ranges_carry_the_keyspace() {
+        use tikv_client::request::Keyspace;
+        let rule = make_new_rule(100, 1, &[]);
+        let v1 = super::encode_rule(Keyspace::Disable, &rule);
+        assert_eq!((v1.id.as_str(), &v1.start_key, &v1.end_key), ("table-100-r", &rule.start_key, &rule.end_key));
+
+        let codec = Keyspace::try_enable(42).unwrap();
+        let v2 = super::encode_rule(codec, &rule);
+        assert_eq!(v2.id, "keyspace-42-table-100-r");
+        assert_eq!(v2.start_key, [&[b'x', 0, 0, 42][..], &rule.start_key].concat());
+        assert_eq!(v2.end_key, [&[b'x', 0, 0, 42][..], &rule.end_key].concat());
+
+        let mut start = Vec::new();
+        tidb_codec::encode_bytes(&mut start, &v2.start_key);
+        let mut end = Vec::new();
+        tidb_codec::encode_bytes(&mut end, &v2.end_key);
+        assert_eq!(super::table_region_range(codec, 100), (start, end));
+    }
 
     #[test]
     fn a_tiflash_rule_delete_is_go_make_new_rule_with_a_zero_count() {

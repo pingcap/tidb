@@ -1802,6 +1802,12 @@ impl TableStorage for ClusterTableStorage {
         }
     }
 
+    fn get_flags(&self, key: &Key) -> Option<tidb_kv::KeyFlags> {
+        self.shared.buffer
+            .get_flags(key.as_bytes())
+            .map(crate::driver::tikv_mem_buffer::to_driver_flags)
+    }
+
     fn remove_from_buffer(&self, key: &Key) {
         self.shared.buffer.remove_from_buffer(key);
     }

@@ -67,6 +67,9 @@ impl Storage for SharedStore {
     fn begin_read_only(&self) -> TxnResult<Box<dyn Transaction>> {
         Ok(Box::new(self.txn()))
     }
+    fn begin_read_only_at(&self, start_ts: u64) -> TxnResult<Box<dyn Transaction>> {
+        Ok(Box::new(MemTxn { start_ts, ..self.txn() }))
+    }
 }
 
 fn unsupported() -> tidb_kv::Error {

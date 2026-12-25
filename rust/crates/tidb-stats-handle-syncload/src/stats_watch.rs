@@ -600,6 +600,13 @@ impl SharedStats {
         self.republish_from_cache();
     }
 
+    /// Go `Cache().SetStatsCacheCapacity`: the cache evicts down to the new
+    /// quota (0 means 20% of the total memory).
+    pub fn set_stats_cache_capacity(&self, capacity: i64) {
+        self.cache.set_stats_cache_capacity(capacity);
+        self.republish_from_cache();
+    }
+
     /// Re-reads every published table from the cache. Go's statements `Get`
     /// their tables from the cache, so an LFU eviction -- which replaces an
     /// entry with a copy whose column and index statistics were dropped --

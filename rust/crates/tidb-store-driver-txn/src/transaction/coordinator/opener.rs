@@ -378,6 +378,13 @@ where
     ) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
         Ok(TikvStorage::begin_read_only(self)?)
     }
+
+    fn begin_read_only_at(
+        &self,
+        start_ts: u64,
+    ) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+        Ok(TikvStorage::begin_read_only_at(self, start_ts)?)
+    }
 }
 
 /// Go `tikvTxn` as `kv.Transaction`.

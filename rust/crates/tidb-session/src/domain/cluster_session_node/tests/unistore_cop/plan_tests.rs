@@ -231,6 +231,9 @@ fn plan_replayer_dump_writes_gos_archive_and_status() {
     let text = |name: &str| String::from_utf8(files[name].clone()).unwrap();
     assert_eq!(text("sql/sql0.sql"), "SELECT * FROM replayed WHERE a = 1");
     assert!(!text("sql_meta.toml").contains("enableHistoricalStats"), "{}", text("sql_meta.toml"));
+    // Go `GetTxnManager(sctx).GetStmtReadTS()`.
+    assert!(!text("sql_meta.toml").contains("startTS = \"0\""), "{}", text("sql_meta.toml"));
+    assert!(text("sql_meta.toml").contains("startTS = \""), "{}", text("sql_meta.toml"));
     assert!(text("schema/test.replayed.schema.txt").starts_with("create database if not exists `test`; use `test`;CREATE TABLE `replayed`"));
     assert!(text("explain.txt").contains("IndexLookUp") || text("explain.txt").contains("Reader"), "{}", text("explain.txt"));
     let stats: serde_json::Value = serde_json::from_slice(&files["stats/test.replayed.json"]).unwrap();

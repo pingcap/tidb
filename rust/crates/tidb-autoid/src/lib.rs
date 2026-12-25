@@ -305,6 +305,10 @@ impl AutoIdStore for LocalAutoIdStore {
         let mut base = self.last.load(Ordering::SeqCst);
         loop {
             let needed = calc_needed_batch_size(base, n, increment, offset, unsigned);
+            // Go returns `ErrAutoincReadFailed` without calling `Inc`.
+            if headroom(base, unsigned) < u128::from(needed) {
+                return Ok((base, base));
+            }
             let end = advance(base, minimum_step.max(needed), unsigned);
             match self
                 .last
@@ -1257,13 +1261,9 @@ impl CachedAutoIdAllocator {
     /// and is what keeps a refused allocation from burning the last id: Go
     /// returns from inside the reservation without ever calling `Inc`.
     ///
-    /// DIVERGENCE (documented): the capture shows one exception -- an `ALTER
-    /// TABLE ... AUTO_INCREMENT = 9223372036854775807` followed by an insert
-    /// DOES hand out `9223372036854775807` in Go, from the same counter value
-    /// that refuses a plain insert. That is Go's batch cache reaching past its
-    /// own guard on the ALTER path, not a rule; refusing one id earlier is the
-    /// safe side of it, since the id at the very end of the domain is one this
-    /// allocator then never issues twice.
+    /// The second guard lets a fresh range end at the type's maximum, so after
+    /// `ALTER TABLE ... AUTO_INCREMENT = 9223372036854775807` an insert gets
+    /// `9223372036854775807`.
     /// `increment` and `offset` are `@@auto_increment_increment` and
     /// `@@auto_increment_offset` as the caller already resolved them (see
     /// [`get_increment_and_offset`]); the default `1, 1` reduces the seek to
@@ -1325,7 +1325,9 @@ impl CachedAutoIdAllocator {
             // calculates the total batch size needed on global base"), because
             // the store may have moved the counter further than this node knew.
             let mut next_reservation = cache.step;
-            if self.dynamic_step && cache.end != 0 {
+            // Go `alloc4Signed` keeps the first reservation at the initial step
+            // (`alloc.end > 0`); `alloc4Unsigned` has no such condition.
+            if self.dynamic_step && (self.unsigned || cache.end as i64 > 0) {
                 next_reservation = next_step(cache.step, cache.last_reserve_at.elapsed());
             }
             if let Some(stats) = stats {
@@ -1339,7 +1341,7 @@ impl CachedAutoIdAllocator {
             // observed it. Go recomputes the batch from that new base rather
             // than carrying the old distance across.
             needed = calc_needed_batch_size(base, n, increment, offset, self.unsigned);
-            if headroom(base, self.unsigned) <= u128::from(needed) {
+            if headroom(base, self.unsigned) < u128::from(needed) {
                 return Err(AutoIdError::Exhausted);
             }
             maximum = base.wrapping_add(needed);
@@ -1662,6 +1664,8 @@ mod tests {
     /// `pkg/meta/autoid/autoid_test.go::TestSignedAutoid`.
     #[test]
     fn test_signed_autoid() {
+        let _change =
+            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/meta/autoid/mockAutoIDChange", "return(true)");
         let (store, mut alloc) = allocator(false);
         assert_eq!(global_next(&store), 1);
         assert_eq!(alloc.alloc(1, 1), Ok(1));
@@ -1727,6 +1731,8 @@ mod tests {
     /// `pkg/meta/autoid/autoid_test.go::TestUnsignedAutoid`.
     #[test]
     fn test_unsigned_autoid() {
+        let _change =
+            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/meta/autoid/mockAutoIDChange", "return(true)");
         let (store, mut alloc) = allocator(true);
         assert_eq!(global_next(&store), 1);
         assert_eq!(alloc.alloc(1, 1), Ok(1));
@@ -2124,5 +2130,34 @@ mod tests {
         initial_base.rebase_to_next(100).unwrap();
         assert_eq!(initial_base.next(), 100);
         assert_eq!(alloc_many(&initial_base, 1, 1, 1), Ok(100));
+    }
+    /// Go `alloc4Signed` and `alloc4Unsigned` compare the room left with the
+    /// batch before `Inc`: the type's maximum is handed out, and a batch that
+    /// does not fit leaves the counter where it is.
+    #[test]
+    fn the_last_id_is_handed_out_and_a_refused_batch_burns_nothing() {
+        for (unsigned, maximum) in [(false, i64::MAX as u64), (true, u64::MAX)] {
+            let store = Arc::new(LocalAutoIdStore::new());
+            store.last.store(maximum - 3, Ordering::SeqCst);
+
+            let refused = allocator_over(&store, unsigned);
+            assert_eq!(refused.alloc_batch(None, 4, 1, 1).map(|(_, last)| last), Err(AutoIdError::Exhausted));
+            assert_eq!(store.last.load(Ordering::SeqCst), maximum - 3);
+
+            let last = allocator_over(&store, unsigned);
+            assert_eq!(last.alloc_batch(None, 3, 1, 1).map(|(_, last)| last), Ok(maximum));
+        }
+    }
+
+    /// Go `alloc4Unsigned` grows the step at its first reservation,
+    /// `alloc4Signed` only once it holds a range (`alloc.end > 0`).
+    #[test]
+    fn the_first_unsigned_reservation_uses_the_grown_step() {
+        let (store, signed) = allocator(false);
+        signed.alloc(1, 1).unwrap();
+        assert_eq!(store.last.load(Ordering::SeqCst), DEFAULT_AUTO_ID_STEP);
+        let (store, unsigned) = allocator(true);
+        unsigned.alloc(1, 1).unwrap();
+        assert_eq!(store.last.load(Ordering::SeqCst), 2_000_000);
     }
 }

@@ -152,7 +152,7 @@ pub fn new_col_desc(
             .as_ref()
             .is_some_and(tidb_table::column_default::ColumnDefault::is_default_generated),
     );
-    let key_flag = column_key_flag(table, offset);
+    let key_flag = column_key_flag(&column.read().field_type);
     // Go `NewColDesc`: a column carrying `NoDefaultValueFlag` reports no
     // default, whatever value its metadata still stores (a NOT NULL TEXT/BLOB
     // given `DEFAULT ''` under a non-strict sql_mode).
@@ -191,7 +191,7 @@ pub fn new_col_desc(
             Datum::Bytes(column.read().name.original().to_owned().into_bytes()),
             type_desc_cell(&column.read().field_type),
             Datum::Bytes(null_flag.as_bytes().to_vec()),
-            Datum::Bytes(key_flag.into_bytes()),
+            Datum::Bytes(key_flag.as_bytes().to_vec()),
             default,
             Datum::Bytes(extra.clone().into_bytes()),
         ]);
@@ -202,7 +202,7 @@ pub fn new_col_desc(
         type_desc_cell(&column.read().field_type),
         collation,
         Datum::Bytes(null_flag.as_bytes().to_vec()),
-        Datum::Bytes(key_flag.into_bytes()),
+        Datum::Bytes(key_flag.as_bytes().to_vec()),
         default,
         Datum::Bytes(extra.into_bytes()),
         Datum::Bytes(FULL_COL_DESC_PRIVILEGES.as_bytes().to_vec()),
@@ -280,15 +280,7 @@ pub fn view_column_description(
     };
     // Go `NewColDesc`: the key column reads the type's own flags, which a
     // view column inherits from the base column it projects.
-    let key_flag = if field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY) {
-        "PRI"
-    } else if field_type.has_flag(tidb_datatype::FieldTypeFlags::UNIQUE_KEY) {
-        "UNI"
-    } else if field_type.has_flag(tidb_datatype::FieldTypeFlags::MULTIPLE_KEY) {
-        "MUL"
-    } else {
-        ""
-    };
+    let key_flag = column_key_flag(field_type);
     if !full {
         return vec![
             Datum::Bytes(name.as_bytes().to_vec()),
@@ -332,28 +324,18 @@ fn show_columns_view_type(field_type: &tidb_datatype::FieldType) -> tidb_datatyp
 pub(crate) const NOT_NULL_FLAG: u32 = 1;
 
 /// Go `NewColDesc`'s key flag, shared by `SHOW COLUMNS` and
-/// `information_schema.COLUMNS`: PRI for a primary key, UNI for a column that
-/// is the whole of a unique index, MUL for one that leads a non-unique index.
-pub fn column_key_flag(table: &crate::TableCommon, offset: usize) -> String {
-    if table.columns()[offset]
-        .read().field_type
-        .has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY)
-    {
-        "PRI".to_owned()
-    } else if table
-        .indexes()
-        .iter()
-        .any(|index| index.read().unique && index.column_offsets == [offset])
-    {
-        "UNI".to_owned()
-    } else if table
-        .indexes()
-        .iter()
-        .any(|index| index.column_offsets.first() == Some(&offset))
-    {
-        "MUL".to_owned()
+/// `information_schema.COLUMNS`: what the flags of the column's type say, so
+/// an index that set no flag (a foreign key's own index in CREATE TABLE) does
+/// not show.
+pub fn column_key_flag(field_type: &tidb_datatype::FieldType) -> &'static str {
+    if field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY) {
+        "PRI"
+    } else if field_type.has_flag(tidb_datatype::FieldTypeFlags::UNIQUE_KEY) {
+        "UNI"
+    } else if field_type.has_flag(tidb_datatype::FieldTypeFlags::MULTIPLE_KEY) {
+        "MUL"
     } else {
-        String::new()
+        ""
     }
 }
 

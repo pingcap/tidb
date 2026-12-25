@@ -300,6 +300,12 @@ mod session_vars {
             stats_cache_mem_quota: tidb_vardef::STATS_CACHE_MEM_QUOTA
                 .load(std::sync::atomic::Ordering::SeqCst),
         };
+        // Go `SetStatsCacheCapacity`: called when the quota changes.
+        let capacities = Arc::new(std::sync::Mutex::new(Vec::new()));
+        tidb_variable::domain_slots::set_stats_cache_capacity_func(Arc::new({
+            let capacities = Arc::clone(&capacities);
+            move |capacity| capacities.lock().unwrap().push(capacity)
+        }));
         let globals = GlobalSysvars::new();
 
         globals
@@ -354,6 +360,32 @@ mod session_vars {
             tidb_vardef::STATS_CACHE_MEM_QUOTA.load(std::sync::atomic::Ordering::SeqCst),
             tidb_vardef::defaults::DEF_TIDB_STATS_CACHE_MEM_QUOTA
         );
+        assert_eq!(
+            *capacities.lock().unwrap(),
+            [6, tidb_vardef::defaults::DEF_TIDB_STATS_CACHE_MEM_QUOTA]
+        );
+    }
+
+    /// Go `changePDMetadataCircuitBreakerErrorRateThresholdRatio`: the
+    /// variable's ratio is the region-metadata circuit breaker's percentage.
+    #[test]
+    fn the_circuit_breaker_ratio_reaches_the_client() {
+        let _serialised = process_switch_tests();
+        let ratio = tidb_vardef::circuit_breaker_pd_metadata_error_rate_threshold_ratio();
+        let threshold = || {
+            let mut threshold = 0;
+            tikv_client::change_pd_region_meta_circuit_breaker_settings(|config| {
+                threshold = config.error_rate_threshold_pct;
+            });
+            threshold
+        };
+        let globals = GlobalSysvars::new();
+        let name = tidb_vardef::tidb_vars::TIDB_CIRCUIT_BREAKER_PD_METADATA_ERROR_RATE_THRESHOLD_RATIO;
+        globals.set(name, "0.25".to_owned()).unwrap();
+        let set = threshold();
+        globals.set(name, ratio.to_string()).unwrap();
+        assert_eq!(set, 25);
+        assert_eq!(threshold(), (ratio * 100.0) as u32);
     }
 
     #[test]

@@ -134,6 +134,9 @@ struct SysState {
     delete_ranges: Vec<(DelRangeTask, u64)>,
     done_ranges: Vec<(DelRangeTask, u64)>,
     raft_kv2: bool,
+    /// `mysql.tidb_ddl_history`, for the tests that do not mock it through
+    /// Go's `mockHistoryJobForGC` and `mockHistoryJob` failpoints.
+    history_jobs: Vec<tidb_model::Job>,
 }
 
 #[derive(Default)]
@@ -220,10 +223,9 @@ impl GcSession for FakeSession<'_> {
         Ok(self.sessions.state.lock().unwrap().raft_kv2)
     }
 
-    /// No DDL history: the tests mock it through Go's `mockHistoryJobForGC`
-    /// and `mockHistoryJob` failpoints.
-    fn history_job(&mut self, _job_id: i64) -> GcResult<Option<tidb_model::Job>> {
-        Ok(None)
+    fn history_job(&mut self, job_id: i64) -> GcResult<Option<tidb_model::Job>> {
+        let state = self.sessions.state.lock().unwrap();
+        Ok(state.history_jobs.iter().find(|job| job.id == job_id).cloned())
     }
 }
 
@@ -2341,6 +2343,54 @@ fn test_gc_label_rules() {
         end_key: Vec::new(),
     };
     s.job().do_gc_label_rules(&range).unwrap();
+}
+
+/// Go `doGCLabelRules` deletes the label rules of a dropped table and of a
+/// dropped materialized view, its log and its shadow table.
+#[test]
+fn the_label_rules_of_a_dropped_materialized_view_are_deleted() {
+    use tidb_model::ActionType;
+    for (action, deletes) in [
+        (ActionType::ACTION_DROP_TABLE, true),
+        (ActionType::ACTION_DROP_MATERIALIZED_VIEW, true),
+        (ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG, true),
+        (ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW, true),
+        (ActionType::ACTION_TRUNCATE_TABLE, false),
+    ] {
+        let s = create_gc_worker_suite();
+        let mut rule = tidb_ddl_label::Rule::new();
+        rule.labels = vec![tidb_ddl_label::RegionLabel {
+            key: "merge_option".to_owned(),
+            value: "allow".to_owned(),
+            ..Default::default()
+        }]
+        .into();
+        rule.reset(&tidb_ddl_label::CodecV1, "db", "mv", "", &[30]);
+        let rule_id = rule.id.clone();
+        s.rules.label_rules.lock().unwrap().insert(rule_id.clone(), rule);
+        let mut job = tidb_model::Job::default();
+        job.version = tidb_model::job_enums::get_job_ver_in_use();
+        job.id = 7;
+        job.type_ = action;
+        job.table_id = 30;
+        job.fill_finished_args(Some(tidb_model::GoShared::new(tidb_model::DropTableArgs {
+            old_rule_ids: vec![rule_id.clone()],
+            ..Default::default()
+        })));
+        let bytes = job.encode(true).unwrap();
+        let mut history = tidb_model::Job::default();
+        history.decode(&bytes).unwrap();
+        s.sessions.state.lock().unwrap().history_jobs.push(history);
+        let range = DelRangeTask {
+            job_id: 7,
+            element_id: 1,
+            start_key: Vec::new(),
+            end_key: Vec::new(),
+        };
+        s.job().do_gc_label_rules(&range).unwrap();
+        let expected = if deletes { vec![vec![rule_id]] } else { Vec::new() };
+        assert_eq!(*s.rules.deleted_label_rules.lock().unwrap(), expected, "{action:?}");
+    }
 }
 
 #[test]

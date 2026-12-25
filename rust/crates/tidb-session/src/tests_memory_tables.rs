@@ -167,6 +167,7 @@ fn the_tables_a_scan_retrieves_itself_are_the_ones_table_rows_answers() {
     for table in tidb_executor::infoschema_reader::SERVED_TABLES {
         assert!(
             tidb_executor::infoschema_reader::table_rows(table, &catalog, &visibility, &ctx)
+                .unwrap()
                 .is_some(),
             "{table}"
         );
@@ -186,6 +187,7 @@ fn the_tables_a_scan_retrieves_itself_are_the_ones_table_rows_answers() {
         );
         assert!(
             tidb_executor::infoschema_reader::table_rows(table, &catalog, &visibility, &ctx)
+                .unwrap()
                 .is_none(),
             "{table}"
         );
@@ -381,7 +383,7 @@ fn multi_table_writes_join_memory_tables() {
 
 /// Go `setDataFromIndexUsage` lists every table of every schema the user may
 /// see, the memory schemas' included, with each table's `TableInfo` indexes
-/// (gorun as root).
+/// (Go master as root).
 #[test]
 fn index_usage_lists_the_memory_schemas_indexes_like_go() {
     let mut session = Session::new();
@@ -391,9 +393,9 @@ fn index_usage_lists_the_memory_schemas_indexes_like_go() {
              where table_schema in ('INFORMATION_SCHEMA','PERFORMANCE_SCHEMA','METRICS_SCHEMA')"
         )),
         vec![
-            vec!["INFORMATION_SCHEMA", "CLUSTER_SLOW_QUERY", "primary"],
+            vec!["INFORMATION_SCHEMA", "CLUSTER_SLOW_QUERY", "PRIMARY"],
             vec!["PERFORMANCE_SCHEMA", "events_statements_summary_by_digest", "schema_name"],
-            vec!["PERFORMANCE_SCHEMA", "status_by_connection", "primary"],
+            vec!["PERFORMANCE_SCHEMA", "status_by_connection", "PRIMARY"],
         ]
     );
 }

@@ -2257,6 +2257,9 @@ impl tidb_kv::kv_storage::Storage for PlainStore {
     fn begin_read_only(&self) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
         unreachable!()
     }
+    fn begin_read_only_at(&self, _: u64) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+        unreachable!()
+    }
 }
 
 /// A store that is a `helper.Storage` through `RecordedMvcc`.
@@ -2270,6 +2273,9 @@ impl tidb_kv::kv_storage::Storage for HelperStore {
         unreachable!()
     }
     fn begin_read_only(&self) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+        unreachable!()
+    }
+    fn begin_read_only_at(&self, _: u64) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
         unreachable!()
     }
 }

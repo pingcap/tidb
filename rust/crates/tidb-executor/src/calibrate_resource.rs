@@ -138,6 +138,7 @@ pub fn get_cluster_server_info(
                     git_hash: parts[4].to_owned(),
                     start_timestamp: 0,
                     server_id: parts[5].parse().unwrap_or_default(),
+                    engine_role: String::new(),
                 }
             })
             .collect());

@@ -72,8 +72,9 @@ fn the_create_table_auto_increment_option_seeds_the_first_id() {
 
 /// `ALTER TABLE ... AUTO_INCREMENT=n` below `NextGlobalAutoID` is raised to
 /// it (Go `onRebaseAutoID`), and the schema reload drops the allocator, so
-/// each insert after an ALTER starts the next 30000-id reservation. Go's own
-/// output at its production step.
+/// each insert after an ALTER starts the next reservation. The step of an
+/// unsigned column has grown to 2000000 at the first one (Go `alloc4Unsigned`).
+/// Go master's own output.
 #[test]
 fn alter_table_auto_increment_only_raises_the_counter() {
     let mut session = table(None);
@@ -84,7 +85,7 @@ fn alter_table_auto_increment_only_raises_the_counter() {
     session.run("INSERT INTO ai (v) VALUES (3)").unwrap();
     assert_eq!(
         rows(&mut session, "SELECT id, v FROM ai ORDER BY id"),
-        [["1", "1"], ["30001", "2"], ["60001", "3"]]
+        [["1", "1"], ["2000001", "2"], ["4000001", "3"]]
     );
 }
 

@@ -146,6 +146,10 @@ pub trait Storage: Send + Sync {
     /// Go `GetSnapshot(CurrentVersion)`: a transaction at a fresh timestamp
     /// that may only read.
     fn begin_read_only(&self) -> Result<Box<dyn Transaction>, crate::Error>;
+
+    /// Go `GetSnapshot(kv.NewVersion(startTS))`: a transaction at `start_ts`
+    /// that may only read.
+    fn begin_read_only_at(&self, start_ts: u64) -> Result<Box<dyn Transaction>, crate::Error>;
 }
 
 /// A shared storage handle is the storage, as Go's `kv.Storage` interface
@@ -165,5 +169,9 @@ impl<T: Storage + ?Sized> Storage for std::sync::Arc<T> {
 
     fn begin_read_only(&self) -> Result<Box<dyn Transaction>, crate::Error> {
         (**self).begin_read_only()
+    }
+
+    fn begin_read_only_at(&self, start_ts: u64) -> Result<Box<dyn Transaction>, crate::Error> {
+        (**self).begin_read_only_at(start_ts)
     }
 }

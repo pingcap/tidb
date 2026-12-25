@@ -789,11 +789,7 @@ impl TableCommon {
             },
             pk_is_handle: self.pk_handle_offset().is_some(),
             is_common_handle: common_handle,
-            // Go's DDL stamps every clustered common-handle table it creates
-            // with version 1 (`pkg/ddl/create_table.go`), and version 0 exists
-            // only for tables created before v5.0. Every table this tier holds
-            // it created itself, so version 1 is the only reachable value.
-            common_handle_version: u8::from(common_handle),
+            common_handle_version: self.common_handle_version() as u8,
         }
     }
 
@@ -899,16 +895,17 @@ impl TableCommon {
     /// in EVERY secondary index entry so an index-only read can rebuild the
     /// handle columns as well as the indexed ones.
     ///
-    /// Go's `TryTruncateRestoredData` is absent because it cannot bite here: a
-    /// clustered primary key may not declare a prefix, so the truncation
-    /// target is always the whole column.
-    fn handle_restored_data(&self, row: &[Datum]) -> Vec<Datum> {
+    /// Each value is cut to the primary key's prefix, or to `index`'s longer
+    /// prefix of the same column (Go `TryTruncateRestoredData`). The caller
+    /// answers for Go's `CommonHandleVersion == 0`, which restores nothing.
+    fn handle_restored_data(&self, index: &Index, row: &[Datum]) -> Vec<Datum> {
         if !self.use_new_collation {
             return Vec::new();
         }
         self.common_handle_offsets()
             .iter()
-            .filter_map(|offset| {
+            .enumerate()
+            .filter_map(|(position, offset)| {
                 let column = self.public_columns.get(*offset)?.read();
                 if !column
                     .field_type
@@ -916,15 +913,39 @@ impl TableCommon {
                 {
                     return None;
                 }
-                let value = row.get(*offset).unwrap_or(&Datum::Null);
+                let mut length = self
+                    .common_handle_prefix_lengths()
+                    .get(position)
+                    .copied()
+                    .unwrap_or(UNSPECIFIED_LENGTH);
+                if length != UNSPECIFIED_LENGTH {
+                    // Go `maxIndexLen`.
+                    if let Some(in_index) = index.column_offsets.iter().position(|it| it == offset) {
+                        let index_length = index
+                            .read()
+                            .columns
+                            .get(in_index)
+                            .map_or(UNSPECIFIED_LENGTH, |column| column.read().length);
+                        length = if index_length == UNSPECIFIED_LENGTH {
+                            UNSPECIFIED_LENGTH
+                        } else {
+                            length.max(index_length)
+                        };
+                    }
+                }
+                let value = tidb_tablecodec::datum_with_prefix_len(
+                    row.get(*offset).unwrap_or(&Datum::Null),
+                    length,
+                    &column.field_type,
+                );
                 // Go `ConvertDatumToTailSpaceCount`: a bin collation's sort
                 // key differs from the data only by the trailing spaces it
                 // trimmed, so the COUNT restores it and the string would be a
                 // second copy of the key.
                 if is_bin_collation(column.field_type.collation_name()) {
-                    return Some(Datum::Int(trailing_spaces(value) as i64));
+                    return Some(Datum::Int(trailing_spaces(&value) as i64));
                 }
-                Some(value.clone())
+                Some(value.into_owned())
             })
             .collect()
     }
@@ -985,7 +1006,16 @@ impl TableCommon {
             }
         };
         let need_restored_data = self.index_needs_restored_data(index);
-        let handle_restored_data = self.handle_restored_data(row);
+        let common_handle_version = if self.common_handle_offsets().is_empty() {
+            0
+        } else {
+            self.common_handle_version()
+        };
+        let handle_restored_data = if common_handle_version == 0 {
+            Vec::new()
+        } else {
+            self.handle_restored_data(index, row)
+        };
         let index_columns = if need_restored_data || !handle_restored_data.is_empty() {
             self.codec_index_info(index).columns
         } else {
@@ -995,7 +1025,7 @@ impl TableCommon {
         generate_index_value_with_columns(
             self.use_new_collation,
             Some(zone),
-            !self.common_handle_offsets().is_empty(),
+            common_handle_version == 1,
             global,
             &index_columns,
             need_restored_data,
@@ -1057,6 +1087,7 @@ impl TableCommon {
                 handle,
                 physical_id,
                 zone,
+                false,
                 lazy_dup_check,
                 pessimistic,
                 check_in_prewrite,
@@ -1088,6 +1119,11 @@ impl TableCommon {
 
     /// Go `index.create` for one index over `row`: every entry key it files,
     /// a unique one checked for a duplicate first.
+    ///
+    /// `untouched` marks an index the UPDATE did not touch: each entry is
+    /// staged with the untouched flag, without a duplicate check or assertion,
+    /// unless the transaction's buffer already holds a live value for the key
+    /// ("should not overwrite the key with un-commit flag").
     #[allow(clippy::too_many_arguments)]
     pub fn create_index_entries(
         &self,
@@ -1097,6 +1133,7 @@ impl TableCommon {
         handle: &TableHandle,
         physical_id: i64,
         zone: &SessionTimeZone,
+        mut untouched: bool,
         lazy_dup_check: bool,
         pessimistic: bool,
         check_in_prewrite: bool,
@@ -1110,7 +1147,7 @@ impl TableCommon {
         // delete-reorganization state a global index key may still point at
         // a truncated partition; such an entry is overwritten, not a
         // duplicate.
-        let overwritable_partitions: Option<Vec<i64>> = {
+        let overwritable_partitions = || -> Option<Vec<i64>> {
             let meta = self.meta.read();
             match meta.get_partition_info() {
                 Some(partition) if index.read().global => {
@@ -1129,18 +1166,38 @@ impl TableCommon {
             )
         };
         for entry in self.index_entries_for_write(index, row, handle, physical_id, zone)? {
+            let key = Key::from_bytes(entry.key);
+            if untouched {
+                match store.get_local(&key) {
+                    Ok(staged) if !staged.is_empty() => continue,
+                    // The key is deleted in the buffer, and an optimistic
+                    // transaction checks a presumed-absent key only by
+                    // committing it: such an entry, and the ones after it,
+                    // are written as touched.
+                    Ok(_) => {
+                        untouched = pessimistic
+                            || !store.get_flags(&key).is_some_and(tidb_kv::KeyFlags::has_presume_key_not_exists);
+                    }
+                    Err(StorageError::NotFound) => {}
+                    Err(error) => return Err(KvTableError::from(error)),
+                }
+            }
             let value = self.index_entry_value_marked(
                 index,
                 &entry.values,
                 row,
                 handle,
                 entry.distinct,
-                false,
+                untouched,
                 physical_id,
                 zone,
             )?;
-            let key = Key::from_bytes(entry.key);
-            if let (true, Some(ignored)) = (entry.distinct, overwritable_partitions.as_ref()) {
+            if untouched {
+                store.set(key, value).map_err(KvTableError::from)?;
+                continue;
+            }
+            let overwritable_partitions = if entry.distinct { overwritable_partitions() } else { None };
+            if let Some(ignored) = overwritable_partitions.as_ref() {
                 // Go: the mem buffer first (a tombstone counts as found),
                 // then a non-lazy snapshot read.
                 let existing = match store.get_local(&key) {
@@ -1193,43 +1250,6 @@ impl TableCommon {
                     assertion,
                 )
                 .map_err(KvTableError::from)?;
-        }
-        Ok(())
-    }
-
-    /// Go `index.create(.., untouched = true, ..)` for an index the UPDATE did
-    /// not touch: each entry is staged with the untouched flag, without a
-    /// duplicate check or assertion, unless the transaction's buffer already
-    /// holds a live value for the key ("should not overwrite the key with
-    /// un-commit flag").
-    fn write_untouched_index_entries(
-        &self,
-        store: &dyn TableStorage,
-        index: &Index,
-        row: &[Datum],
-        handle: &TableHandle,
-        physical_id: i64,
-        zone: &SessionTimeZone,
-    ) -> Result<(), KvTableError> {
-        let _create = tidb_tracing::start_thread_region("index.Create");
-        for entry in self.index_entries_for_write(index, row, handle, physical_id, zone)? {
-            let key = Key::from_bytes(entry.key);
-            match store.get_local(&key) {
-                Ok(staged) if !staged.is_empty() => continue,
-                Ok(_) | Err(StorageError::NotFound) => {}
-                Err(error) => return Err(KvTableError::from(error)),
-            }
-            let value = self.index_entry_value_marked(
-                index,
-                &entry.values,
-                row,
-                handle,
-                entry.distinct,
-                true,
-                physical_id,
-                zone,
-            )?;
-            store.set(key, value).map_err(KvTableError::from)?;
         }
         Ok(())
     }
@@ -1381,6 +1401,7 @@ impl TableCommon {
                         handle,
                         physical_id,
                         zone,
+                        false,
                         lazy_dup_check,
                         pessimistic,
                         check_in_prewrite,
@@ -1408,7 +1429,17 @@ impl TableCommon {
                 // (`rebuildUpdateRecordIndices` without
                 // `SkipWriteUntouchedIndices`).
                 if write_untouched {
-                    self.write_untouched_index_entries(store, index, new_row, handle, physical_id, zone)?;
+                    self.create_index_entries(store, 
+                        index,
+                        new_row,
+                        handle,
+                        physical_id,
+                        zone,
+                        true,
+                        lazy_dup_check,
+                        pessimistic,
+                        check_in_prewrite,
+                    )?;
                 }
                 continue;
             }
@@ -1425,6 +1456,7 @@ impl TableCommon {
                     handle,
                     physical_id,
                     zone,
+                    false,
                     lazy_dup_check,
                     pessimistic,
                     check_in_prewrite,
@@ -2097,5 +2129,63 @@ mod tests {
         );
         assert_eq!((entry.key, entry.distinct), (expected.clone(), true));
         assert_eq!(table.index_keys_for_row(&index, &row, &handle, 1, &zone).unwrap(), vec![(expected, true)]);
+    }
+    /// Go `TryGetHandleRestoredDataWrapper` and `TryTruncateRestoredData`:
+    /// version 1 stores the handle's restored value in a secondary index
+    /// entry, cut to the primary key's prefix; version 0 stores none.
+    #[test]
+    fn restored_handle_values_follow_the_version_and_the_primary_prefix() {
+        let columns = [
+            FieldType::new(FieldTypeCode::Varchar).with_collation(Collation::Utf8Mb4GeneralCi),
+            FieldType::new(FieldTypeCode::LongLong),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(offset, field_type)| {
+            Column::new(GoShared::new(ColumnInfo { id: offset as i64 + 1, field_type, ..Default::default() }))
+        })
+        .collect();
+        let mut table = TableCommon::with_collation(1, columns, true);
+        table.set_common_handle_offsets(vec![0]);
+        table.update_meta(|meta| {
+            let primary = meta.indices.get(0).unwrap();
+            primary.read().columns.get(0).unwrap().write().length = 3;
+        });
+        assert_eq!(table.common_handle_prefix_lengths(), [3]);
+        let index = Index::new(
+            IndexInfo {
+                id: 2,
+                columns: vec![IndexColumn { offset: 1, length: UNSPECIFIED_LENGTH, ..Default::default() }].into(),
+                ..Default::default()
+            },
+            vec![1],
+        );
+        let row = [
+            Datum::new_collation_string_datum(b"abcdef".to_vec(), Collation::Utf8Mb4GeneralCi),
+            Datum::Int(5),
+        ];
+        let handle = TableHandle::Common(tidb_codec::encode_key(&[Datum::Bytes(b"ABC".to_vec())]).unwrap());
+        let value = |table: &TableCommon| {
+            table
+                .index_entry_value_marked(
+                    &index,
+                    &row[1..],
+                    &row,
+                    &handle,
+                    false,
+                    false,
+                    1,
+                    &SessionTimeZone::utc(),
+                )
+                .unwrap()
+        };
+        let holds = |value: &[u8], text: &[u8]| value.windows(text.len()).any(|part| part == text);
+
+        table.set_common_handle_version(1);
+        let version_1 = value(&table);
+        assert!(holds(&version_1, b"abc"), "{version_1:?}");
+        assert!(!holds(&version_1, b"abcd"), "{version_1:?}");
+        table.set_common_handle_version(0);
+        assert_eq!(value(&table), b"0");
     }
 }

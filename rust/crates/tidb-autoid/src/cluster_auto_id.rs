@@ -842,7 +842,9 @@ fn batch_reservation(
 ) -> (Option<u64>, (u64, u64)) {
     let needed = calc_needed_batch_size(current, n, increment, offset, unsigned);
     let end = advance(current, minimum_step.max(needed), unsigned);
-    if end == current {
+    // Too little room for the batch: Go returns `ErrAutoincReadFailed`
+    // without calling `Inc`.
+    if crate::headroom(current, unsigned) < u128::from(needed) || end == current {
         (None, (current, current))
     } else {
         (Some(end), (current, end))

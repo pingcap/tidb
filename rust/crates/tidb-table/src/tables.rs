@@ -984,6 +984,20 @@ fn compose_row_id_shard(shard_bits: u64, shard: i64, id: i64) -> i64 {
 /// Go `autoid.RowIDBitLength`.
 const ROW_ID_BIT_LENGTH: u64 = 64;
 
+/// Go `tables.OverflowShardBits`: whether `record_id` reaches the shard bits
+/// of a `type_bits_length`-bit id, `reserved_sign_bit` leaving the sign alone.
+#[must_use]
+pub fn overflow_shard_bits(
+    record_id: i64,
+    shard_row_id_bits: u64,
+    type_bits_length: u64,
+    reserved_sign_bit: bool,
+) -> bool {
+    let mask = ((1u64 << shard_row_id_bits) - 1)
+        << (type_bits_length - shard_row_id_bits - u64::from(reserved_sign_bit));
+    record_id & (mask as i64) > 0
+}
+
 /// Go `col.State != StateDeleteOnly && != StateDeleteReorganization`: a
 /// column DML writes its value into.
 #[must_use]
@@ -2009,6 +2023,12 @@ impl TableCommon {
         self.meta.read().shard_row_id_bits
     }
 
+    /// Go `TableInfo.MaxShardRowIDBits`.
+    #[must_use]
+    pub fn max_shard_row_id_bits(&self) -> u64 {
+        self.meta.read().max_shard_row_id_bits
+    }
+
     /// Go `TableInfo.PreSplitRegions`.
     #[must_use]
     pub fn pre_split_regions(&self) -> u64 {
@@ -2497,6 +2517,13 @@ impl TableCommon {
         let shard_bits = self.shard_row_id_bits();
         if shard_bits == 0 {
             return Ok((base, max));
+        }
+        // Past the largest shard the table ever had, a row id would meet the
+        // shard bits and collide with an id handed out earlier.
+        if overflow_shard_bits(max, self.max_shard_row_id_bits(), ROW_ID_BIT_LENGTH, true) {
+            return Err(KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
+                &tidb_autoid::autoid_errors::ERR_AUTOINC_READ_FAILED.gen_with_stack_by_args(&[]),
+            )));
         }
         let shard = ctx.map_or(0, |ctx| ctx.next_row_id_shard(n) as i64);
         Ok((

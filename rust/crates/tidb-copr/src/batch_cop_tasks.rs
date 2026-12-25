@@ -231,7 +231,7 @@ fn split_ranges_for_each_physical_table<S: tikv_client::PdClient>(
     ranges_for_each_physical_table: &[Ranges],
     ctx: &tidb_gocontext::Context,
     kv_context: &tidb_kv::StatementKvContext,
-) -> Result<Vec<LocatedRegion>, String> {
+) -> Result<Vec<LocatedRegion>, TopologyError> {
     let mut tasks = Vec::new();
     for (i, ranges) in ranges_for_each_physical_table.iter().enumerate() {
         let locations =
@@ -455,7 +455,7 @@ async fn build_batch_cop_tasks_core<S: tikv_client::PdClient>(
     balance_continuous_region_count: usize,
     mut tiflash_replica_read_policy: ReplicaRead,
     kv_context: &tidb_kv::StatementKvContext,
-) -> Result<(Vec<BatchCopTask>, Vec<String>), String> {
+) -> Result<(Vec<BatchCopTask>, Vec<String>), TopologyError> {
     let mut warnings = Vec::new();
     let pd = store.store().pd_client();
     let config = tidb_config::config_tree::config::get_global_config();
@@ -582,7 +582,7 @@ async fn build_batch_cop_tasks_core<S: tikv_client::PdClient>(
                         &error,
                     )
                     .await;
-                    return Err(error);
+                    return Err(error.into());
                 }
             };
             store_ids_union.extend(region_info.all_stores.iter().copied());

@@ -1,0 +1,225 @@
+## untouched_unique_entries
+create table u (id int primary key, c0 int, c1 varchar(20), c2 varchar(20), unique key uk(c0))
+insert into u values (1, 1, null, 'green')
+begin optimistic
+insert into u values (2, 1, 'red', 'white')
+delete from u where c1 is null
+update u set c2 = 'green' where c2 between 'purple' and 'white'
+commit
+=> ERR 1062 Duplicate entry '1' for key 'u.uk'
+select * from u
+=> ROWS 1|1|NULL|green
+begin optimistic
+insert into u values (2, 1, 'red', 'white')
+update u set c2 = 'green' where c2 between 'purple' and 'white'
+commit
+=> ERR 1062 Duplicate entry '1' for key 'u.uk'
+begin optimistic
+insert into u values (2, 1, 'red', 'white')
+delete from u where id=2
+insert into u values (3, 1, 'red', 'white')
+update u set c2='x' where id=3
+commit
+=> ERR 1062 Duplicate entry '1' for key 'u.uk'
+select * from u
+=> ROWS 1|1|NULL|green
+create table um (id int primary key, j json, c int, unique key uk((cast(j as signed array))))
+insert into um values (1, '[1,2]', 1)
+begin optimistic
+insert into um values (2, '[2,3]', 1)
+delete from um where id=1
+update um set c=5 where id=2
+=> ERR 1062 Duplicate entry '[2, 3]' for key 'um.uk'
+commit
+=> ERR 1062 Duplicate entry '2' for key 'um.uk'
+select * from um
+=> ROWS 1|[1, 2]|1
+## shard_row_id_bits_overflow
+create table s (a int) shard_row_id_bits=4
+insert into s values (1),(2)
+alter table s auto_increment=576460752303423487
+insert into s values (4)
+insert into s values (5),(6)
+=> ERR 1467 Failed to read auto-increment value from storage engine
+select a from s order by a
+=> ROWS 1;2;4
+create table s2 (a int) shard_row_id_bits=4
+alter table s2 shard_row_id_bits=2
+alter table s2 auto_increment=576460752303423487
+insert into s2 values (4)
+insert into s2 values (5)
+=> ERR 1467 Failed to read auto-increment value from storage engine
+select a from s2 order by a
+=> ROWS 4
+create table s3 (a int) shard_row_id_bits=2
+alter table s3 auto_increment=2305843009213693950
+insert into s3 values (4)
+insert into s3 values (5)
+select a from s3 order by a
+=> ROWS 4;5
+## null_in_a_not_null_vector
+create table v1 (id int, v vector(2) not null, w int not null)
+insert into v1 values (1,'[1,2]',1),(2,'[3,4]',1)
+insert into v1 values (3,null,1)
+=> ERR 1105 VECTOR column 'v' cannot be null
+insert into v1 values (3,null,1),(4,null,1)
+=> ERR 1105 VECTOR column 'v' cannot be null
+insert ignore into v1 values (3,null,1)
+=> ERR 1105 VECTOR column 'v' cannot be null
+insert ignore into v1 values (3,null,null),(4,null,null)
+=> ERR 1105 VECTOR column 'v' cannot be null
+insert into v1 select 3,null,1
+=> ERR 1105 VECTOR column 'v' cannot be null
+update v1 set v=null
+=> ERR 1105 VECTOR column 'v' cannot be null
+update ignore v1 set v=null
+=> ERR 1105 VECTOR column 'v' cannot be null
+insert into v1 (id,w) values (3,1)
+=> ERR 1364 Field 'v' doesn't have a default value
+insert ignore into v1 (id,w) values (3,1)
+insert into v1 values (1,'[1,2]',1) on duplicate key update v=null
+replace into v1 values (3,null,1)
+=> ERR 1105 VECTOR column 'v' cannot be null
+select id,cast(v as char),w from v1 order by id,w
+=> ROWS 1|[1,2]|1;1|[1,2]|1;2|[3,4]|1;3|[]|1
+set sql_mode=''
+insert into v1 values (3,null,1)
+=> ERR 1105 VECTOR column 'v' cannot be null
+insert into v1 values (3,null,1),(4,null,1)
+=> ERR 1105 VECTOR column 'v' cannot be null
+insert ignore into v1 values (3,null,1)
+=> ERR 1105 VECTOR column 'v' cannot be null
+insert into v1 select 3,null,1
+=> ERR 1105 VECTOR column 'v' cannot be null
+update v1 set v=null
+=> ERR 1105 VECTOR column 'v' cannot be null
+update v1 set v=null where id=1
+=> ERR 1105 VECTOR column 'v' cannot be null
+update ignore v1 set v=null
+=> ERR 1105 VECTOR column 'v' cannot be null
+insert into v1 (id,w) values (3,1)
+insert ignore into v1 (id,w) values (3,1)
+replace into v1 values (3,null,1),(4,null,2)
+=> ERR 1105 VECTOR column 'v' cannot be null
+select id,cast(v as char),w from v1 order by id,w
+=> ROWS 1|[1,2]|1;1|[1,2]|1;2|[3,4]|1;3|[]|1;3|[]|1;3|[]|1
+create table v2 (id int primary key, v vector(2) not null)
+insert into v2 values (1,'[1,2]')
+insert into v2 values (1,'[1,2]') on duplicate key update v=null
+=> ERR 1105 VECTOR column 'v' cannot be null
+update v2 set v=null where id=1
+=> ERR 1105 VECTOR column 'v' cannot be null
+select id,cast(v as char) from v2
+=> ROWS 1|[1,2]
+set sql_mode=default
+## auto_id_first_reservations
+create table n1 (a bigint unsigned auto_increment primary key, b int)
+insert into n1(b) values (1)
+show table n1 next_row_id
+=> ROWS test|n1|a|2000001|_TIDB_ROWID
+create table n2 (a bigint unsigned auto_random primary key, b int)
+insert into n2(b) values (1)
+show table n2 next_row_id
+=> ROWS test|n2|a|2000001|AUTO_RANDOM
+create table n3 (a bigint auto_increment primary key, b int)
+insert into n3(b) values (1)
+show table n3 next_row_id
+=> ROWS test|n3|a|30001|_TIDB_ROWID
+create table n4 (a bigint unsigned auto_increment primary key, b int) auto_id_cache 100
+insert into n4(b) values (1)
+show table n4 next_row_id
+=> ROWS test|n4|a|101|_TIDB_ROWID
+create table n5 (a bigint auto_increment primary key, b int)
+insert into n5 values (50000,1)
+insert into n5(b) values (1)
+show table n5 next_row_id
+=> ROWS test|n5|a|80001|_TIDB_ROWID
+create table n6 (a bigint unsigned auto_increment primary key, b int)
+insert into n6 values (50000,1)
+insert into n6(b) values (1)
+show table n6 next_row_id
+=> ROWS test|n6|a|80001|_TIDB_ROWID
+## auto_increment_reaches_the_maximum
+create table m1 (a bigint auto_increment primary key, b int)
+alter table m1 auto_increment=9223372036854775807
+insert into m1(b) values (1)
+insert into m1(b) values (1)
+=> ERR 1467 Failed to read auto-increment value from storage engine
+select * from m1
+=> ROWS 9223372036854775807|1
+create table m2 (a bigint unsigned auto_increment primary key, b int)
+alter table m2 auto_increment=18446744073709551615
+insert into m2(b) values (1)
+insert into m2(b) values (1)
+=> ERR 1467 Failed to read auto-increment value from storage engine
+select * from m2
+=> ROWS 18446744073709551615|1
+create table m3 (a bigint auto_increment primary key, b int)
+alter table m3 auto_increment=9223372036854775805
+insert into m3(b) values (1),(2),(3),(4)
+=> ERR 1467 Failed to read auto-increment value from storage engine
+insert into m3(b) values (1),(2)
+insert into m3(b) values (1)
+=> ERR 1467 Failed to read auto-increment value from storage engine
+insert into m3(b) values (1)
+=> ERR 1467 Failed to read auto-increment value from storage engine
+select * from m3
+=> ROWS 9223372036854775805|1;9223372036854775806|2
+## statements_summary_ia_exec_count
+select column_name, ordinal_position from information_schema.columns where table_name='STATEMENTS_SUMMARY' and table_schema='INFORMATION_SCHEMA' and ordinal_position between 44 and 49
+=> ROWS AVG_ROCKSDB_BLOCK_READ_BYTE|44;MAX_ROCKSDB_BLOCK_READ_BYTE|45;IA_EXEC_COUNT|46;AVG_IA_REMOTE_READ_SEGMENT_COUNT|47;MAX_IA_REMOTE_READ_SEGMENT_COUNT|48;AVG_IA_REMOTE_READ_SEGMENT_SIZE|49
+select table_name, count(*) from information_schema.columns where table_name like '%STATEMENTS_SUMMARY%' group by table_name order by table_name
+=> ROWS CLUSTER_STATEMENTS_SUMMARY|128;CLUSTER_STATEMENTS_SUMMARY_EVICTED|4;CLUSTER_STATEMENTS_SUMMARY_HISTORY|128;STATEMENTS_SUMMARY|127;STATEMENTS_SUMMARY_EVICTED|3;STATEMENTS_SUMMARY_HISTORY|127
+select ia_exec_count from information_schema.statements_summary limit 0
+=> ROWS 
+## show_columns_key
+create table pk1 (id varchar(10) primary key)
+create table fk2 (x varchar(10), y varchar(10), foreign key (y) references pk1(id))
+show columns from fk2
+=> ROWS x|varchar(10)|YES||NULL|;y|varchar(10)|YES||NULL|
+select column_name,column_key from information_schema.columns where table_name='fk2' and table_schema=database()
+=> ROWS x|;y|
+desc fk2
+=> ROWS x|varchar(10)|YES||NULL|;y|varchar(10)|YES||NULL|
+create table fk3 (x varchar(10), y varchar(10))
+alter table fk3 add foreign key (y) references pk1(id)
+show columns from fk3
+=> ROWS x|varchar(10)|YES||NULL|;y|varchar(10)|YES|MUL|NULL|
+create table k1 (a varchar(10), b varchar(10), c varchar(10), d varchar(10), e varchar(10), f varchar(10), unique(a), unique(b,c), key(d), key(e,f), unique(c), key(c,d))
+show columns from k1
+=> ROWS a|varchar(10)|YES|UNI|NULL|;b|varchar(10)|YES|MUL|NULL|;c|varchar(10)|YES|UNI|NULL|;d|varchar(10)|YES|MUL|NULL|;e|varchar(10)|YES|MUL|NULL|;f|varchar(10)|YES||NULL|
+alter table k1 drop index a
+show columns from k1
+=> ROWS a|varchar(10)|YES||NULL|;b|varchar(10)|YES|MUL|NULL|;c|varchar(10)|YES|UNI|NULL|;d|varchar(10)|YES|MUL|NULL|;e|varchar(10)|YES|MUL|NULL|;f|varchar(10)|YES||NULL|
+alter table k1 drop index c
+show columns from k1
+=> ROWS a|varchar(10)|YES||NULL|;b|varchar(10)|YES|MUL|NULL|;c|varchar(10)|YES|MUL|NULL|;d|varchar(10)|YES|MUL|NULL|;e|varchar(10)|YES|MUL|NULL|;f|varchar(10)|YES||NULL|
+create table k2 (a varchar(10) not null, b varchar(10), primary key(a) nonclustered, key(a), unique(b), key(b))
+show columns from k2
+=> ROWS a|varchar(10)|NO|PRI|NULL|;b|varchar(10)|YES|UNI|NULL|
+alter table k2 drop index b
+show columns from k2
+=> ROWS a|varchar(10)|NO|PRI|NULL|;b|varchar(10)|YES|MUL|NULL|
+alter table k2 drop index b_2
+show columns from k2
+=> ROWS a|varchar(10)|NO|PRI|NULL|;b|varchar(10)|YES||NULL|
+create table k3 like fk2
+show columns from k3
+=> ROWS x|varchar(10)|YES||NULL|;y|varchar(10)|YES||NULL|
+## row_id_sharding_info_of_system_tables
+select tidb_row_id_sharding_info from information_schema.tables where table_schema='mysql' and table_name='user'
+=> ROWS NULL
+select table_name, tidb_row_id_sharding_info from information_schema.tables where table_schema in ('INFORMATION_SCHEMA','sys','performance_schema','metrics_schema') and (table_name like 'S%' or table_schema='sys') order by table_name limit 30
+=> ROWS SCHEMATA|NULL;SCHEMATA_EXTENSIONS|NULL;SCHEMA_PRIVILEGES|NULL;SEQUENCES|NULL;SLOW_QUERY|NULL;STATEMENTS_SUMMARY|NULL;STATEMENTS_SUMMARY_EVICTED|NULL;STATEMENTS_SUMMARY_HISTORY|NULL;STATISTICS|NULL;schema_unused_indexes|NULL
+## table_constraints_and_partitions
+set global tidb_enable_check_constraint=1
+create table c1 (a int primary key, b int, c int, unique key ub(b), constraint positive check (c>0), check (b<100))
+set global tidb_enable_check_constraint=0
+select constraint_name, constraint_type from information_schema.table_constraints where table_schema=database() order by constraint_name
+=> ROWS PRIMARY|PRIMARY KEY;c1_chk_1|CHECK;positive|CHECK;ub|UNIQUE
+create table p1 (a int) partition by range(a) (partition p0 values less than (10), partition p1 values less than (20))
+select partition_name, create_time=(select create_time from information_schema.tables where table_schema=database() and table_name='p1') from information_schema.partitions where table_schema=database() and table_name='p1'
+=> ROWS p0|1;p1|1
+set time_zone='+11:00'
+select partition_name, create_time=(select create_time from information_schema.tables where table_schema=database() and table_name='p1') from information_schema.partitions where table_schema=database() and table_name='p1'
+=> ROWS p0|0;p1|0

@@ -563,6 +563,7 @@ mod tests {
             git_hash: String::new(),
             start_timestamp: 0,
             server_id: 0,
+            engine_role: String::new(),
         };
         let dead = ClusterServer {
             server_type: "tikv".to_owned(),

@@ -1524,7 +1524,7 @@ mod tests {
         };
         let http = HttpFixture::new(columnar_response);
         let security = tidb_pd_client::ClusterSecurity::default();
-        let collect = |table_id, index_id| collect_columnar_status(&security, &http.address, table_id, index_id);
+        let collect = |table_id, index_id| collect_columnar_status(&security, &http.address, tikv_client::tikv::NULLSPACE_ID, table_id, index_id);
         let status = |ready, vector_index_ready, total| ColumnarStatusResp {
             ready,
             vector_index_ready,

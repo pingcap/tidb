@@ -96,6 +96,17 @@ impl NullLevel {
     }
 }
 
+/// Go `CheckNotNull`'s answer for a VECTOR column, which has no zero value to
+/// fall back on: a plain error, so no error level turns it into a warning.
+fn check_vector_not_null(field_type: &FieldType, column: &str) -> Result<(), ColumnError> {
+    if field_type.code() == FieldTypeCode::VectorFloat32 {
+        return Err(ColumnError::Mysql(tidb_terror::MysqlError::unknown(format!(
+            "VECTOR column '{column}' cannot be null"
+        ))));
+    }
+    Ok(())
+}
+
 /// Go `Column.HandleBadNull`: a NULL in a NOT NULL column either fails the
 /// statement or becomes that column's zero value plus a warning.
 ///
@@ -111,6 +122,7 @@ pub fn handle_bad_null(
     if !value.is_null() || !refuses_null(field_type) {
         return Ok(false);
     }
+    check_vector_not_null(field_type, column)?;
     if level == NullLevel::Error {
         return Err(ColumnError::ColumnCannotBeNull(column.to_owned()));
     }
@@ -137,6 +149,7 @@ pub fn handle_bad_null_in_load_data(
     if !value.is_null() || !refuses_null(field_type) {
         return Ok(false);
     }
+    check_vector_not_null(field_type, column)?;
     let message = format!(
         "Column set to default value; NULL supplied to NOT NULL column '{column}' at row {row}"
     );
@@ -235,3 +248,26 @@ fn zero_time(kind: TimeType, fsp: i64) -> Datum {
         .map_or(Datum::Null, Datum::new_time)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Go `Column.CheckNotNull`: a VECTOR column has no zero value, so NULL is
+    /// an error whatever the level, in LOAD DATA too.
+    #[test]
+    fn a_null_vector_is_an_error_at_every_level() {
+        let mut field_type = FieldType::new(FieldTypeCode::VectorFloat32);
+        field_type.add_flags(NOT_NULL_FLAG);
+        let ctx = tidb_tblctx::StaticMutateContext::new();
+        let refused = |error: Result<bool, ColumnError>| {
+            let Err(ColumnError::Mysql(error)) = error else {
+                panic!("a NULL vector was accepted: {error:?}");
+            };
+            assert_eq!((error.code, error.message.as_str()), (1105, "VECTOR column 'v' cannot be null"));
+        };
+        for level in [NullLevel::Error, NullLevel::Warn] {
+            refused(handle_bad_null(&mut Datum::Null, &field_type, "v", level, &ctx));
+            refused(handle_bad_null_in_load_data(&mut Datum::Null, &field_type, "v", level, 1, &ctx));
+        }
+    }
+}

@@ -285,6 +285,13 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
         self.get(key)
     }
 
+    /// Go `MemBuffer.GetFlags`: the flags staged with `key`, if any. A backend
+    /// that keeps no flags has none.
+    fn get_flags(&self, key: &Key) -> Option<crate::KeyFlags> {
+        let _ = key;
+        None
+    }
+
     /// Go `kv.Transaction.CacheTableInfo`: the table whose keys this write
     /// presumes absent, so a duplicate found later (at prewrite or a lock)
     /// is named from the key and the schema. A backend without a deferred

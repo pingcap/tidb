@@ -421,6 +421,15 @@ const STATEMENTS_SUMMARY_COLUMNS: &[InfoColumn] = &[
         comment: Some("Max number of rocksdb block read byte"),
     },
     InfoColumn {
+        name: "IA_EXEC_COUNT",
+        tp: FieldTypeCode::LongLong,
+        size: 20,
+        decimal: 0,
+        flag: NOT_NULL_FLAG | UNSIGNED_FLAG,
+        deflt: None,
+        comment: Some("Count of executions that read IA remote segments"),
+    },
+    InfoColumn {
         name: "AVG_IA_REMOTE_READ_SEGMENT_COUNT",
         tp: FieldTypeCode::Double,
         size: 22,

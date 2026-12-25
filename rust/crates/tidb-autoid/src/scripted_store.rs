@@ -67,6 +67,9 @@ impl Storage for Handle {
     fn begin_read_only(&self) -> Result<Box<dyn Transaction>, tidb_kv::Error> {
         self.begin()
     }
+    fn begin_read_only_at(&self, start_ts: u64) -> Result<Box<dyn Transaction>, tidb_kv::Error> {
+        Ok(Box::new(Txn { store: Arc::clone(&self.0), start_ts }))
+    }
 }
 
 struct Txn {

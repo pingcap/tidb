@@ -1935,7 +1935,13 @@ impl GcJobContext {
                     .ok_or_else(|| ddl_job_not_found(range.job_id))?
             }
         };
-        if history_job.type_ != tidb_model::ActionType::ACTION_DROP_TABLE {
+        if !matches!(
+            history_job.type_,
+            tidb_model::ActionType::ACTION_DROP_TABLE
+                | tidb_model::ActionType::ACTION_DROP_MATERIALIZED_VIEW
+                | tidb_model::ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG
+                | tidb_model::ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW
+        ) {
             return Ok(());
         }
         let args = tidb_model::get_finished_drop_table_args(&mut history_job)

@@ -146,10 +146,10 @@ impl Handle {
 /// Go `vardef.ExpensiveQueryTimeThreshold` and `ExpensiveTxnTimeThreshold`,
 /// in seconds.
 fn thresholds() -> (u64, u64) {
-    let config = tidb_config::config_tree::config::get_global_config();
+    use std::sync::atomic::Ordering::SeqCst;
     (
-        config.instance.expensive_query_time_threshold,
-        config.instance.expensive_txn_time_threshold,
+        tidb_vardef::EXPENSIVE_QUERY_TIME_THRESHOLD.load(SeqCst),
+        tidb_vardef::EXPENSIVE_TXN_TIME_THRESHOLD.load(SeqCst),
     )
 }
 
@@ -330,6 +330,20 @@ fn process_info_text(info: &ProcessInfo) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go `Handle.Run` reads `vardef.ExpensiveQueryTimeThreshold` and
+    /// `ExpensiveTxnTimeThreshold`, which `SET GLOBAL` stores.
+    #[test]
+    fn the_thresholds_follow_the_variables() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let query = tidb_vardef::EXPENSIVE_QUERY_TIME_THRESHOLD.swap(11, SeqCst);
+        let txn = tidb_vardef::EXPENSIVE_TXN_TIME_THRESHOLD.swap(77, SeqCst);
+        let seen = thresholds();
+        tidb_vardef::EXPENSIVE_QUERY_TIME_THRESHOLD.store(query, SeqCst);
+        tidb_vardef::EXPENSIVE_TXN_TIME_THRESHOLD.store(txn, SeqCst);
+        assert_eq!(seen, (11, 77));
+        assert_eq!((query, txn), (60, 600));
+    }
 
     /// Go keeps `ProcessInfo.ExpensiveLogTime` with the statement: one that
     /// runs over the threshold is logged once a minute, not at every tick.

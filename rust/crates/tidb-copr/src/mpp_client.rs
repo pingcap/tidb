@@ -863,7 +863,7 @@ pub(crate) fn split_key_ranges_by_locations<S: tikv_client::PdClient>(
     ranges: &crate::batch_cop_tasks::Ranges,
     ctx: &tidb_gocontext::Context,
     kv_context: &tidb_kv::StatementKvContext,
-) -> Result<Vec<crate::batch_cop_tasks::LocatedRegion>, String> {
+) -> Result<Vec<crate::batch_cop_tasks::LocatedRegion>, tidb_tiflashcompute::TopologyError> {
     use crate::batch_cop_tasks::Ranges;
     use crate::cop_store::NativeCopStore;
     if ranges.is_empty() {
@@ -882,8 +882,23 @@ pub(crate) fn split_key_ranges_by_locations<S: tikv_client::PdClient>(
             store.locate(&mut keys, kv_context)
         }
         Ranges::Ordered { .. } => unreachable!("materialization follows region lookup"),
-    }.map_err(|error| error.to_string())?;
+    }.map_err(|error| region_lookup_error(&error))?;
     Ok(plan_mpp_regions(ranges, regions))
+}
+
+/// Go `derr.ToTiDBErr(err)` of a failed region lookup: a registered error
+/// keeps its code.
+fn region_lookup_error(error: &tikv_client::Error) -> tidb_tiflashcompute::TopologyError {
+    match tidb_store_driver_error::driver_error::to_tidb_err(error) {
+        tidb_store_driver_error::driver_error::ConvertedDriverError::Terror(converted) => {
+            tidb_tiflashcompute::TopologyError {
+                code: u16::try_from(converted.code().value())
+                    .expect("registered storage error fits the MySQL protocol"),
+                message: converted.message().to_owned(),
+            }
+        }
+        _ => error.to_string().into(),
+    }
 }
 
 /// Go `filterAliveStoresHelper`: the stores the failed-store prober has not
@@ -2856,6 +2871,16 @@ mod mpp_read_batch_tests {
             .collect::<Vec<_>>(),
             infos
         );
+    }
+
+    /// Go `RegionCache.SplitKeyRangesByLocations` returns
+    /// `derr.ToTiDBErr(err)`: a PD timeout is `ErrPDServerTimeout`.
+    #[test]
+    fn a_failed_region_lookup_keeps_its_code() {
+        let timeout = tikv_client::Error::PdServerTimeout(tikv_client::error::new_pd_server_timeout("no PD"));
+        assert_eq!(region_lookup_error(&timeout).code, 9001);
+        let other = tikv_client::Error::StringError("other".to_owned());
+        assert_eq!(region_lookup_error(&other).code, 1105);
     }
 
     #[test]

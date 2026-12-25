@@ -261,6 +261,7 @@ fn index_range() -> coprocessor::KeyRange {
 struct Answer {
     produced: Vec<u64>,
     processed_versions: u64,
+    scan_detail: tidb_proto::kvrpcpb::ScanDetailV2,
     first_column: Vec<Datum>,
 }
 
@@ -306,6 +307,7 @@ fn run(
             rest = remaining;
         }
     }
+    let scan_detail = resp.exec_details_v2.and_then(|details| details.scan_detail_v2).unwrap_or_default();
     let first_column = datums.chunks(width).map(|row| row[0].clone()).collect();
     Answer {
         produced: select
@@ -313,10 +315,8 @@ fn run(
             .iter()
             .map(|summary| summary.num_produced_rows())
             .collect(),
-        processed_versions: resp
-            .exec_details_v2
-            .and_then(|details| details.scan_detail_v2)
-            .map_or(0, |scan| scan.processed_versions),
+        processed_versions: scan_detail.processed_versions,
+        scan_detail,
         first_column,
     }
 }
@@ -335,6 +335,12 @@ fn an_index_scan_under_a_limit_reads_its_whole_chunk() {
     let answer = run(&mut store, vec![index_scan(), limit(3)], vec![index_range()]);
     assert_eq!(answer.produced, [6, 3]);
     assert_eq!(answer.processed_versions, 6);
+    // Go `recordScannedKV`: an index prefix of 19 bytes, two 9-byte datums
+    // and the one-byte value "0".
+    let size = 6 * (19 + 9 + 9 + 1);
+    let detail = &answer.scan_detail;
+    assert_eq!(detail.total_versions, 6);
+    assert_eq!((detail.processed_versions_size, detail.total_versions_size), (size, size));
     assert_eq!(answer.first_column, ints(&[1, 2, 3]));
 }
 
@@ -346,6 +352,13 @@ fn a_table_scan_under_a_limit_hands_up_its_whole_chunk() {
     let answer = run(&mut store, vec![table_scan(false), limit(3)], vec![table_range()]);
     assert_eq!(answer.produced, [6, 3]);
     assert_eq!(answer.processed_versions, 6);
+    // Go `recordScannedKV`: a record key is 19 bytes; the old row format's
+    // two (flag, varint) column IDs and `b` are 6 bytes, the one-byte
+    // compact string `c` 3.
+    let size = 6 * (19 + 6 + 3);
+    let detail = &answer.scan_detail;
+    assert_eq!(detail.total_versions, 6);
+    assert_eq!((detail.processed_versions_size, detail.total_versions_size), (size, size));
     assert_eq!(answer.first_column, ints(&[1, 2, 3]));
 }
 
