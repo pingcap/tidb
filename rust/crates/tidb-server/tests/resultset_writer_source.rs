@@ -575,6 +575,7 @@ fn unsupported_column_type_fails_before_a_row_packet_is_written() {
         write_result_set(&mut source, &mut sink, ResultSetOptions::default(), 8).unwrap_err();
 
     assert_eq!(error.cause.message, "invalid type 255");
+    assert_eq!(error.cause.code, tidb_errno::errcode::ErrInvalidType);
     assert!(!error.retryable);
     assert!(error.bytes_escaped, "metadata was already written");
     assert_eq!(sink.payloads.len(), 3, "no row packet or terminal EOF");

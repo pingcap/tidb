@@ -71,6 +71,8 @@ pub(crate) fn get_real_json_value(value: &Datum, ft: &FieldType) -> Result<RealJ
     let opaque = |buf: Vec<u8>| InterfaceValue::Opaque(Opaque { type_code: ft.code().mysql_type(), bytes: buf });
     let real = match value {
         Datum::Null => None,
+        // Go's `Column.Eval` of a NULL-typed column is NULL whatever its cell.
+        _ if ft.code() == FieldTypeCode::Null => None,
         Datum::BinaryLiteral(b) | Datum::Bit(b) => Some(opaque(b.as_bytes().to_vec())),
         Datum::Bytes(b) => Some(opaque(b.clone())),
         Datum::String(text) if ft.charset_name() == "binary" => {

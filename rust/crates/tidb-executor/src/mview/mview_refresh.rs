@@ -44,7 +44,7 @@ const REFRESH_HIST_STATUS_FAILED: &str = "failed";
 /// Go master `mvRefreshShadowTablePrefix`.
 const MV_REFRESH_SHADOW_TABLE_PREFIX: &str = tidb_mviewutil::SHADOW_TABLE_PREFIX;
 /// Go master `mvRefreshImportIntoStoreName`.
-const MV_REFRESH_IMPORT_INTO_STORE_NAME: &str = "TiKV";
+pub(super) const MV_REFRESH_IMPORT_INTO_STORE_NAME: &str = "TiKV";
 
 /// An unknown-code error carrying `message`.
 pub fn plain(message: impl Into<String>) -> DriverError {
@@ -872,7 +872,7 @@ pub fn session_current_tso<S: MvSession>(session: &mut S) -> Result<u64, DriverE
 /// Go master `buildMVRefreshOutOfPlaceBuildSQL`: IMPORT INTO the shadow on a
 /// TiKV store (`shouldUseImportIntoForMVRefreshOutOfPlace`), INSERT INTO
 /// otherwise.
-fn build_mv_refresh_out_of_place_build_sql(
+pub(super) fn build_mv_refresh_out_of_place_build_sql(
     schema_name: &str,
     shadow_table_name: &str,
     select_sql: &str,
@@ -913,24 +913,34 @@ mod out_of_place_build_sql_tests {
 
 /// Go master `checkMVRefreshOutOfPlaceMLogSchema`: the view's own log must
 /// have no column mid-change.
-fn check_mv_refresh_out_of_place_mlog_schema(
-    is: &tidb_infoschema::SessionExtendedInfoSchema,
+fn check_mv_refresh_out_of_place_mlog_schema<S: MvSession>(
+    session: &S,
     schema: &str,
     mview: &tidb_model::TableInfo,
 ) -> Result<(), DriverError> {
-    let mlog_id = mview.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
+    // "MLog DDL and refresh share the advisory lock. Read committed metadata
+    // under that lock so a lagging InfoSchema cannot hide intermediate columns
+    // before refresh submits DDL behind the existing MLog job."
+    let ver = session.fresh_timestamp().map_err(plain)?;
+    let mut m = session.snapshot_meta(ver).map_err(plain)?;
+    let mut get_table = |id: i64| {
+        tidb_infoschema::cluster_catalog::with_meta_reader(&mut m, |reader| reader.table(mview.db_id, id))
+            .map_err(|error| plain(error.to_string()))
+    };
+    let not_exists = |table: &str| {
+        DriverError::Mysql(MysqlError::from_terror(
+            &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                .gen_with_stack_by_args(&[schema.to_owned().into(), table.to_owned().into()]),
+        ))
+    };
+    let current = get_table(mview.id)?.ok_or_else(|| not_exists(mview.name.original()))?;
+    let mlog_id = current.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
     if mlog_id == 0 {
         return Ok(());
     }
-    let Some(mlog) = is.table_info_by_id(mlog_id) else {
-        return Err(DriverError::Mysql(MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[
-                schema.to_owned().into(),
-                tidb_model::table::materialized_view_log_table_name(&mview.name).original().to_owned().into(),
-            ]),
-        )));
-    };
-    if mlog.read().columns.iter_deref().any(|column| column.read().state != tidb_model::SchemaState::PUBLIC) {
+    let mlog = get_table(mlog_id)?
+        .ok_or_else(|| not_exists(tidb_model::table::materialized_view_log_table_name(&mview.name).original()))?;
+    if mlog.columns.iter_deref().any(|column| column.read().state != tidb_model::SchemaState::PUBLIC) {
         return Err(DriverError::Mysql(MysqlError::from_terror(
             &tidb_exeerrors::ERR_MV_ADVISORY_LOCK_CONFLICT.fast_gen_by_args(&[format!(
                 "cannot refresh materialized view {schema}.{} complete OUT OF PLACE: materialized view log schema change is in progress, please retry later",
@@ -940,6 +950,47 @@ fn check_mv_refresh_out_of_place_mlog_schema(
         )));
     }
     Ok(())
+}
+
+/// Go master `checkMVRefreshCompleteInPlaceTarget`: IN PLACE is refused for
+/// a view that has a log, in the refresh transaction's schema.
+fn check_mv_refresh_complete_in_place_target<S: MvSession>(
+    refresh: &mut S,
+    schema: &str,
+    mview: &tidb_model::TableInfo,
+) -> Result<(), DriverError> {
+    let name = mview.name.original();
+    // "BEGIN alone does not pin the target table. This zero-row read acquires
+    // MDL so the check and subsequent writes use the same table metadata
+    // version."
+    sys_sql(refresh, "SELECT 1 FROM %n.%n LIMIT 0", &[SqlArg::String(schema.as_bytes()), SqlArg::String(name.as_bytes())])?;
+    refresh.with_planning_catalog(|is| {
+        let current = match is.table_in(schema, name) {
+            Some(tidb_infoschema::TableEntry::Kv(table)) if table.table_id() == mview.id => Some(table.meta()),
+            _ => None,
+        };
+        let Some(current) = current else {
+            return Err(DriverError::Mysql(MysqlError::from_terror(
+                &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                    .gen_with_stack_by_args(&[schema.to_owned().into(), name.to_owned().into()]),
+            )));
+        };
+        if current.read().materialized_view_base.as_ref().is_some_and(|base| base.read().mlog_id != 0) {
+            return Err(plain(format!(
+                "refresh materialized view complete IN PLACE is not supported for materialized view {schema}.{name} with a materialized view log"
+            )));
+        }
+        Ok(())
+    })
+}
+
+/// Go master's refusal of a refresh without the metadata lock, on
+/// `vardef.IsMDLEnabled()` and on the transaction's `TxnCtx.EnableMDL`.
+fn check_mv_refresh_mdl(enabled: bool) -> Result<(), DriverError> {
+    if enabled {
+        return Ok(());
+    }
+    Err(plain("REFRESH MATERIALIZED VIEW requires tidb_enable_metadata_lock to be ON"))
 }
 
 /// Go master `checkMVRefreshLogBaseline`. "Keep diagnostic name lookups on
@@ -1059,177 +1110,6 @@ fn collect_mlog_scan_plan_ids(plan: &tidb_planner_core_operator_physicalop::Phys
     }
 }
 
-/// Go `mvRefreshSchemaReloadMu`.
-static MV_REFRESH_SCHEMA_RELOAD_MU: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
-
-/// Go `ensureMVRefreshSchemaVersion`: under the advisory lock, a refresh
-/// reloads this node's schema when the store holds a committed DDL that
-/// touches the view, its base tables or their logs (a log a previous DDL
-/// owner committed before this node synchronized it).
-fn ensure_mv_refresh_schema_version<S: MvSession>(
-    session: &S,
-    latest_info_schema: &dyn Fn() -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema>,
-    mview_id: i64,
-) -> Result<(), DriverError> {
-    let required_version = mv_refresh_required_schema_version(session, &latest_info_schema(), mview_id)?;
-    if latest_info_schema().schema_meta_version() >= required_version {
-        return Ok(());
-    }
-    tidb_failpoint::inject_call(
-        "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewBeforeSchemaReloadLock",
-        &mut required_version.clone(),
-    );
-    let _guard = MV_REFRESH_SCHEMA_RELOAD_MU
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // "Another refresh or the background schema loader may have caught up
-    // while this refresh was waiting."
-    if latest_info_schema().schema_meta_version() >= required_version {
-        return Ok(());
-    }
-    tidb_failpoint::inject_call(
-        "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewBeforeSchemaReload",
-        &mut required_version.clone(),
-    );
-    session
-        .reload_schema()
-        .map_err(|error| plain(format!("refresh materialized view: failed to reload schema: {error}")))?;
-    let current_version = latest_info_schema().schema_meta_version();
-    if current_version < required_version {
-        return Err(plain(format!(
-            "refresh materialized view: schema version {current_version} is behind required version {required_version}"
-        )));
-    }
-    Ok(())
-}
-
-/// Go `mvRefreshRequiredSchemaVersion`: the newest committed schema version
-/// this refresh must see, or 0 when the node's schema already suffices.
-fn mv_refresh_required_schema_version<S: MvSession>(
-    session: &S,
-    current_is: &tidb_infoschema::SessionExtendedInfoSchema,
-    mview_id: i64,
-) -> Result<i64, DriverError> {
-    let ver = session
-        .fresh_timestamp()
-        .map_err(|error| plain(format!("refresh materialized view: failed to get schema-check timestamp: {error}")))?;
-    let mut m = session
-        .snapshot_meta(ver)
-        .map_err(|error| plain(format!("refresh materialized view: failed to get schema version: {error}")))?;
-    let latest_version = tidb_infoschema::cluster_catalog::with_meta_reader(&mut m, |reader| reader.schema_version())
-        .map_err(|error| plain(format!("refresh materialized view: failed to get schema version: {error}")))?;
-    let current_version = current_is.schema_meta_version();
-    if current_version >= latest_version {
-        return Ok(0);
-    }
-    // "Use the same InfoSchema for the dependency IDs and the lower version
-    // bound."
-    tidb_failpoint::inject_call(
-        "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewBeforeCollectRelatedTables",
-        &mut (),
-    );
-    let table_ids = mv_refresh_related_table_ids(current_is, mview_id)?;
-    let mut latest_committed_version = 0;
-    for version in (current_version + 1..=latest_version).rev() {
-        let diff = tidb_infoschema::cluster_catalog::with_meta_reader(&mut m, |reader| reader.schema_diff(version))
-            .map_err(|error| {
-                plain(format!(
-                    "refresh materialized view: failed to get schema diff for version {version}: {error}"
-                ))
-            })?;
-        // "DDL can reserve versions without committing schema diffs."
-        let Some(diff) = diff else {
-            continue;
-        };
-        latest_committed_version = latest_committed_version.max(version);
-        // "Related DDL can introduce new dependencies absent from tableIDs,
-        // so require the newest committed version, including subsequent
-        // changes."
-        if latest_version - current_version
-            >= tidb_infoschema_issyncer::catalog_reload::LOAD_SCHEMA_DIFF_VERSION_GAP_THRESHOLD
-            || mv_refresh_schema_diff_affects_tables(&diff, &table_ids)
-        {
-            return Ok(latest_committed_version);
-        }
-    }
-    Ok(0)
-}
-
-/// Go `mvRefreshRelatedTableIDs`: the view, its log, its base tables and
-/// their logs.
-fn mv_refresh_related_table_ids(
-    is: &tidb_infoschema::SessionExtendedInfoSchema,
-    mview_id: i64,
-) -> Result<std::collections::HashSet<i64>, DriverError> {
-    let get_table_info = |id: i64| -> Result<tidb_model::GoShared<tidb_model::TableInfo>, DriverError> {
-        let not_found = || plain(format!("refresh materialized view: related table ID {id} not found in infoschema"));
-        let Some(v2) = is.v2() else {
-            return is.table_info_by_id(id).ok_or_else(not_found);
-        };
-        let item = v2.table_item_by_id(id).ok_or_else(not_found)?;
-        // "TableByName loads and caches missing table metadata in V2, while
-        // preserving storage errors that TableByID hides behind a false
-        // result."
-        match is.try_get_in(item.db_name.original(), item.table_name.original()) {
-            Ok(Some(tidb_infoschema::TableEntry::Kv(table))) => Ok(table.meta().clone()),
-            Ok(_) => Err(not_found()),
-            Err(error) => Err(plain(format!("refresh materialized view: failed to load related table: {error}"))),
-        }
-    };
-    let mview = get_table_info(mview_id)?;
-    let mview = mview.read();
-    let base_table_ids: Vec<i64> = match &mview.materialized_view {
-        Some(info) if !info.read().base_table_ids.is_empty() => info.read().base_table_ids.iter().copied().collect(),
-        _ => {
-            return Err(plain(format!(
-                "refresh materialized view: invalid metadata for materialized view ID {mview_id}"
-            )))
-        }
-    };
-    let mut table_ids = std::collections::HashSet::from([mview_id]);
-    if let Some(base) = &mview.materialized_view_base {
-        let mlog_id = base.read().mlog_id;
-        if mlog_id != 0 {
-            table_ids.insert(mlog_id);
-        }
-    }
-    for base_id in base_table_ids {
-        table_ids.insert(base_id);
-        let base = get_table_info(base_id)?;
-        let mlog_id = base.read().materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
-        if mlog_id == 0 {
-            return Err(plain(format!(
-                "refresh materialized view: source table ID {base_id} has no materialized view log"
-            )));
-        }
-        table_ids.insert(mlog_id);
-    }
-    Ok(table_ids)
-}
-
-/// Go `mvRefreshSchemaDiffAffectsTables`.
-fn mv_refresh_schema_diff_affects_tables(
-    diff: &tidb_model::SchemaDiff,
-    table_ids: &std::collections::HashSet<i64>,
-) -> bool {
-    // "Schema/global changes and indirect metadata changes cannot be excluded
-    // by table ID. Batch CREATE TABLE is fully described by its affected
-    // options."
-    if diff.regenerate_schema_map
-        || diff.read_table_from_meta
-        || (diff.table_id <= 0 && diff.action_type != tidb_model::ActionType::ACTION_CREATE_TABLES)
-    {
-        return true;
-    }
-    if table_ids.contains(&diff.table_id) || table_ids.contains(&diff.old_table_id) {
-        return true;
-    }
-    diff.affected_options.iter_handles().flatten().any(|opt| {
-        let opt = opt.read();
-        table_ids.contains(&opt.table_id) || table_ids.contains(&opt.old_table_id)
-    })
-}
-
 /// Go master `pkg/executor`'s methods of this file over a session.
 pub trait MviewRefreshExec: MvSession {
     /// Go master `RefreshMaterializedViewExec.Next` for COMPLETE IN PLACE and
@@ -1257,14 +1137,6 @@ pub trait MviewRefreshExec: MvSession {
         let (schema, info) = self.resolve_refresh_materialized_view_target(s)?;
         let mview = info.materialized_view.as_ref().expect("resolved as a view").read().clone();
         self.check_refresh_materialized_view_base_table_select(&self.refresh_latest_info_schema(), &mview)?;
-        if s.mode == RefreshMaterializedViewMode::CompleteInPlace
-            && info.materialized_view_base.as_ref().is_some_and(|base| base.read().mlog_id != 0)
-        {
-            return Err(plain(format!(
-                "refresh materialized view complete IN PLACE is not supported for materialized view {schema}.{} with a materialized view log",
-                info.name.original()
-            )));
-        }
         let name = info.name.original().to_owned();
         let mut refresh_job_id = 0u64;
         let mut hist_inserted = false;
@@ -1443,6 +1315,7 @@ pub trait MviewRefreshExec: MvSession {
     ) -> Result<StmtOutput, DriverError> {
         let name = info.name.original().to_owned();
         let mview_id = info.id;
+        check_mv_refresh_mdl(tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()))?;
         let mut refresh = self.open_refresh_system_session()?;
         if self.mv_refresh_observer().is_some() {
             // Go master `setMVRefreshObserveRedaction`: plans follow the
@@ -1472,7 +1345,14 @@ pub trait MviewRefreshExec: MvSession {
                     .into()]),
                 )));
             }
-            let locked = self.recheck_refresh_target_under_lock(schema, &name, mview_id, mode).and_then(|()| {
+            let locked = (|| {
+                if mode == RefreshMaterializedViewMode::CompleteOutOfPlace {
+                    // "A resumed MLog DDL can hold the DDL scheduling claim
+                    // while waiting for this lock. Reject its intermediate
+                    // schema before submitting any shadow/cutover DDL, which
+                    // would otherwise form a circular wait."
+                    check_mv_refresh_out_of_place_mlog_schema(self, schema, info)?;
+                }
                 // Go: CREATE publishes the input logs; a missing
                 // registration is metadata corruption.
                 if read_refresh_source_ids(&mut refresh, mview_id)?.is_empty() {
@@ -1512,7 +1392,7 @@ pub trait MviewRefreshExec: MvSession {
                     refresh_job_id,
                     hist_inserted,
                 )
-            });
+            })();
             // Go releases the lock through the session, outside the task's
             // canceled context.
             refresh_watch.reset();
@@ -1534,47 +1414,6 @@ pub trait MviewRefreshExec: MvSession {
         outcome
     }
 
-    /// Go master's checks under the advisory lock: this node's schema brought
-    /// up to every committed DDL the refresh depends on
-    /// (`ensureMVRefreshSchemaVersion`), the view read again from the latest
-    /// schema (`TableByID`) and IN PLACE refused for a view that gained a log.
-    fn recheck_refresh_target_under_lock(
-        &self,
-        schema: &str,
-        name: &str,
-        mview_id: i64,
-        mode: RefreshMaterializedViewMode,
-    ) -> Result<(), DriverError> {
-        // "Check schema freshness under the shared lock so refresh sees MLogs
-        // committed by a previous DDL owner, even before normal schema
-        // synchronization."
-        if self.has_domain() {
-            ensure_mv_refresh_schema_version(self, &|| self.refresh_latest_info_schema(), mview_id)?;
-        }
-        let catalog = self.refresh_latest_info_schema();
-        let Some(current) = catalog.table_info_by_id(mview_id) else {
-            return Err(DriverError::Mysql(MysqlError::from_terror(
-                &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[schema.to_owned().into(), name.to_owned().into()]),
-            )));
-        };
-        if mode == RefreshMaterializedViewMode::CompleteOutOfPlace {
-            // "A resumed MLog DDL can hold the DDL scheduling claim while
-            // waiting for this lock. Reject its intermediate schema before
-            // submitting any shadow/cutover DDL, which would otherwise form a
-            // circular wait."
-            check_mv_refresh_out_of_place_mlog_schema(&catalog, schema, &current.read())?;
-        }
-        if mode == RefreshMaterializedViewMode::CompleteInPlace
-            && current.read().materialized_view_base.as_ref().is_some_and(|base| base.read().mlog_id != 0)
-        {
-            return Err(plain(format!(
-                "refresh materialized view complete IN PLACE is not supported for materialized view {schema}.{name} with a materialized view log"
-            )));
-        }
-        Ok(())
-    }
-
     /// Go master `refreshCompleteInPlace` once the refresh holds the view's lock.
     #[allow(clippy::too_many_arguments)]
     fn refresh_complete_in_place_locked(
@@ -1593,12 +1432,15 @@ pub trait MviewRefreshExec: MvSession {
         hist_inserted: &mut bool,
     ) -> Result<StmtOutput, DriverError> {
         self.observe_mv_refresh_step("TXN_BEGIN", || sys_sql(refresh, "BEGIN PESSIMISTIC", &[]))?;
+        // Go `sessVars.TxnCtx.EnableMDL`, which BEGIN captures.
+        let txn_enable_mdl = tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen());
         let mut txn_finished = false;
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterBegin", &mut ());
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/pauseRefreshMaterializedViewAfterBegin", |_| {});
         let (name, mview_id) = (info.name.original(), info.id);
         let fast = mode == RefreshMaterializedViewMode::Fast;
         let result = (|| {
+            check_mv_refresh_mdl(txn_enable_mdl)?;
             let locked = self.observe_mv_refresh_step("LOCK_REFRESH_INFO", || lock_refresh_info_row(refresh, mview_id))?;
             let schedule_duration = build_refresh_schedule_duration(self.vars().restricted_sql, refresh_start, &locked);
             if fast && locked.last_success_read_tso_null {
@@ -1700,14 +1542,8 @@ pub trait MviewRefreshExec: MvSession {
             };
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterInsertRefreshHistRunning", &mut ());
             tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/pauseRefreshMaterializedViewAfterInsertRefreshHistRunning", |_| {});
-            // Go master `checkMVRefreshCompleteInPlaceTarget`: "This zero-row
-            // read acquires MDL so the check and subsequent writes use the
-            // same table metadata version."
             if mode == RefreshMaterializedViewMode::CompleteInPlace {
-                let args = [SqlArg::String(schema.as_bytes()), SqlArg::String(name.as_bytes())];
-                let checked = sys_sql(refresh, "SELECT 1 FROM %n.%n LIMIT 0", &args)
-                    .and_then(|_| self.recheck_refresh_target_under_lock(schema, name, mview_id, mode));
-                if let Err(error) = checked {
+                if let Err(error) = check_mv_refresh_complete_in_place_target(refresh, schema, info) {
                     return Err(finalize_failure(&mut hist, refresh, &mut txn_finished, error));
                 }
             }
@@ -1726,6 +1562,10 @@ pub trait MviewRefreshExec: MvSession {
                 return Err(finalize_failure(&mut hist, refresh, &mut txn_finished, error));
             }
             let implemented = matches!(mode, RefreshMaterializedViewMode::Fast | RefreshMaterializedViewMode::CompleteDeltaApply);
+            // Go master `executeRefreshMaterializedViewFast`.
+            let vars = refresh.vars_mut();
+            let original_scan_user_table = vars.internal_sql_scan_user_table;
+            vars.internal_sql_scan_user_table |= fast;
             let delta_apply = implemented.then(|| {
                 let (step, window) = if fast {
                     ("DATA_CHANGE_FAST_MERGE", (locked.last_success_read_tso, target_tso, mlog_retained_lower_tso, registered_logs.clone()))
@@ -1781,6 +1621,7 @@ pub trait MviewRefreshExec: MvSession {
                 };
                 Ok::<_, DriverError>((affected_rows, message, warnings, read_tso, refresh_rows, sources))
             });
+            refresh.vars_mut().internal_sql_scan_user_table = original_scan_user_table;
             // Go master `executeRefreshMaterializedViewCompleteInPlace`.
             let mut in_place = || {
                 let view_args = [SqlArg::String(schema.as_bytes()), SqlArg::String(name.as_bytes())];

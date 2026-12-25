@@ -359,6 +359,22 @@ pub const ALL_TABLE_PRIVS: &[PrivilegeType] = &[
     OperateViewPriv,
     TriggerPriv,
 ];
+/// Go `mysql.AllTablePrivMask`: the union of [`ALL_TABLE_PRIVS`].
+pub const AllTablePrivMask: PrivilegeType = PrivilegeType(
+    SelectPriv.0
+        | InsertPriv.0
+        | UpdatePriv.0
+        | DeletePriv.0
+        | CreatePriv.0
+        | DropPriv.0
+        | IndexPriv.0
+        | ReferencesPriv.0
+        | AlterPriv.0
+        | CreateViewPriv.0
+        | ShowViewPriv.0
+        | OperateViewPriv.0
+        | TriggerPriv.0,
+);
 /// Go `mysql.AllColumnPrivs` (`pkg/parser/mysql/privs.go:331`): every
 /// privilege in column scope, in Go's order.
 pub const ALL_COLUMN_PRIVS: &[PrivilegeType] =

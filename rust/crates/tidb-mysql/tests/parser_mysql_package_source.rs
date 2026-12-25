@@ -284,6 +284,9 @@ fn test_priv_string() {
     assert!(ALL_GLOBAL_PRIVS.contains(&OperateViewPriv));
     assert!(ALL_DB_PRIVS.contains(&OperateViewPriv));
     assert!(ALL_TABLE_PRIVS.contains(&OperateViewPriv));
+    // "AllTablePrivMask is the union of AllTablePrivs."
+    let table_priv_mask = ALL_TABLE_PRIVS.iter().fold(PrivilegeType(0), |mask, &privilege| mask | privilege);
+    assert_eq!(table_priv_mask, AllTablePrivMask);
 }
 
 #[test]

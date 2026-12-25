@@ -38,6 +38,8 @@ use super::mview_refresh::{
 use super::mview_task::{read_hist_cancel_request, start_mv_task_monitor, MvTaskCancelController, MvTaskMonitor};
 use super::MvSession;
 
+/// Go `mlogPurgeAdaptiveCountTimeout`.
+const MLOG_PURGE_ADAPTIVE_COUNT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Go master `mlogPurgeAdaptiveBatchWindow`.
 const MLOG_PURGE_ADAPTIVE_BATCH_WINDOW: Duration = Duration::from_millis(200);
 /// Go master `mlogPurgeAdaptiveMinBatchSize`.
@@ -535,8 +537,10 @@ fn purge_materialized_view_log_data<S: MvSession>(
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/purgeMaterializedViewLogDeleteSQL", &mut delete_sql.clone());
     // Go master: the delete runs in materialized view maintenance.
     let original_maintenance = std::mem::replace(&mut session.vars_mut().in_mview_maintenance, true);
+    let original_scan_user_table = std::mem::replace(&mut session.vars_mut().internal_sql_scan_user_table, true);
     let deleted = sys_sql_ctx(session, kctx, &delete_sql, &[]);
     session.vars_mut().in_mview_maintenance = original_maintenance;
+    session.vars_mut().internal_sql_scan_user_table = original_scan_user_table;
     deleted?;
     Ok(i64::try_from(session.affected_rows()).unwrap_or(i64::MAX))
 }
@@ -584,15 +588,19 @@ fn read_mlog_purge_pending_row_stats_on_tiflash<S: MvSession>(
         arguments.push(SqlArg::Unsigned(safe_purge_tso));
         // Go master: the count runs in materialized view maintenance.
         let original_maintenance = std::mem::replace(&mut session.vars_mut().in_mview_maintenance, true);
+        let original_scan_user_table = std::mem::replace(&mut session.vars_mut().internal_sql_scan_user_table, true);
+        let (count_ctx, cancel) = tidb_gocontext::Context::with_timeout(kctx, MLOG_PURGE_ADAPTIVE_COUNT_TIMEOUT);
         let counted = sys_sql_ctx(
             session,
-            kctx,
+            &count_ctx,
             &format!(
                 "SELECT /*+ read_from_storage(tiflash[%n.%n]) */ COUNT(*), MIN(_tidb_rowid), MAX(_tidb_rowid) FROM %n.%n WHERE {filter}"
             ),
             &arguments,
         );
+        cancel.cancel();
         session.vars_mut().in_mview_maintenance = original_maintenance;
+        session.vars_mut().internal_sql_scan_user_table = original_scan_user_table;
         counted
     })();
     restore_vars(session, &restore);
@@ -746,8 +754,8 @@ fn try_build_mlog_purge_throttle_plan(
 
 impl MLogPurgeThrottlePlan {
     /// Go master `mlogPurgeThrottlePlan.maybeSleep`: sleep until the deleted
-    /// rows are on the target rate.
-    fn maybe_sleep(&mut self, start: Instant, total_deleted_rows: i64) -> Result<(), DriverError> {
+    /// rows are on the target rate, or fail with the ended context's error.
+    fn maybe_sleep(&mut self, kctx: &tidb_gocontext::Context, start: Instant, total_deleted_rows: i64) -> Result<(), DriverError> {
         if failpoint_on("github.com/pingcap/tidb/pkg/executor/mockMLogPurgeAdaptiveSleepErr") {
             return Err(plain("mock adaptive purge sleep error"));
         }
@@ -759,7 +767,11 @@ impl MLogPurgeThrottlePlan {
         match expected.checked_sub(start.elapsed()) {
             Some(sleep_for) if !sleep_for.is_zero() => {
                 self.no_wait_streak = 0;
-                tidb_goruntime::proc::sleep(sleep_for);
+                if kctx.sleep(sleep_for) {
+                    if let Some(error) = kctx.err() {
+                        return Err(plain(error.to_string()));
+                    }
+                }
             }
             _ => {
                 self.no_wait_streak += 1;
@@ -1170,7 +1182,7 @@ fn purge_locked<S: MvSession>(
                             let batch_completed = rows >= effective_batch_size;
                             if let Some(throttle) = throttle_plan.as_mut() {
                                 if should_throttle_mlog_purge_delete_batch(batch_completed, has_more_ranges) {
-                                    match throttle.maybe_sleep(delete_loop_start, progress.total_purge_rows) {
+                                    match throttle.maybe_sleep(kctx, delete_loop_start, progress.total_purge_rows) {
                                         Ok(()) => effective_batch_size = throttle.effective_delete_batch_size(batch_size),
                                         Err(error) if controller.is_manual_cancel_requested() => {
                                             try_purge!(Err(error));
@@ -1361,6 +1373,21 @@ mod tests {
         assert!(try_build_mlog_purge_throttle_plan(stats, chrono::Utc::now(), config).is_none());
         assert!(try_build_mlog_purge_throttle_plan(stats, deadline, MLogPurgeThrottleConfig { budget_ratio: 0.0, ..config }).is_none());
     }
+
+    /// Go `mlogPurgeThrottlePlan.maybeSleep`: `case <-kctx.Done(): return
+    /// kctx.Err()`.
+    #[test]
+    fn throttle_sleep_ends_with_the_task_context_as_go() {
+        let stats = MLogPurgePendingRowStats { pending_rows: 1_000_000, ..MLogPurgePendingRowStats::default() };
+        let config = MLogPurgeThrottleConfig { min_rate: 1.0, budget_ratio: 0.5 };
+        let mut plan = try_build_mlog_purge_throttle_plan(stats, chrono::Utc::now() + Duration::from_secs(100_000), config).unwrap();
+        let (kctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+        cancel.cancel();
+        let start = Instant::now();
+        let error = plan.maybe_sleep(&kctx, start, 200).unwrap_err();
+        assert_eq!(driver_message(&error), "context canceled");
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
 }
 
 /// Go master `pkg/executor`'s methods of this file over a session.
@@ -1524,6 +1551,9 @@ pub trait MlogPurgeExec: MvSession {
         };
         let throttle_config = throttle_config();
 
+        if !tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()) {
+            return Err(plain("PURGE MATERIALIZED VIEW LOG requires tidb_enable_metadata_lock to be ON"));
+        }
         // The purge-info row lock and checkpoint are kept in this
         // transaction.
         let mut purge = self.open_refresh_system_session()?;

@@ -2417,29 +2417,43 @@ fn materialized_view_service_mlog_analyze() {
     tidb_stats::AUTO_ANALYZE_MIN_CNT.store(original_min_cnt, SeqCst);
 }
 
-/// Go master `TestMaterializedViewRefreshSchemaVersion`
+const DISABLE_ON_TICK_RELOAD: &str = "github.com/pingcap/tidb/pkg/infoschema/issyncer/disableOnTickReload";
+const RELOAD_FAILURE: &str = "github.com/pingcap/tidb/pkg/infoschema/issyncer/ErrorMockReloadFailed";
+
+/// Go `require.ErrorContains(t, dom.Reload(), "mock reload failed")`: drains
+/// a reload in flight; the failpoint fails the ones after it.
+fn drain_schema_reload(session: &Session) {
+    let error = session.domain_services().unwrap().domain.upgrade().unwrap().ddl.reload_schema().unwrap_err();
+    assert!(error.contains("mock reload failed"), "{error}");
+}
+
+/// Go master `TestMaterializedViewRefreshStaleSchema`
 /// (`pkg/executor/test/mviewoutputlog/refresh_schema_test.go`).
 #[test]
-fn test_materialized_view_refresh_schema_version() {
+fn test_materialized_view_refresh_stale_schema() {
+    for mode in ["fast", "complete delta apply", "complete in place"] {
+        let (stack, _users, mut tk) = go_master_mview_stack();
+        stale_schema_setup(&mut tk);
+        let _no_tick_reload = tidb_failpoint::enable_for_test(DISABLE_ON_TICK_RELOAD, "return(true)");
+        let old_is = stack.factory.catalog.get_latest();
+        must_exec_all(&mut tk, &["alter table t_schema add column c int"]);
+        let _reload_failure = tidb_failpoint::enable_for_test(RELOAD_FAILURE, "return(true)");
+        drain_schema_reload(&tk);
+        stack.factory.catalog.upsert_replacing(old_is, 0);
+
+        must_exec_all(&mut tk, &[&format!("refresh materialized view mv_schema {mode}")]);
+        assert_eq!(answer(&mut tk, "select * from mv_schema order by a"), r#"RS:[["1","10","1"],["2","20","1"]]"#, "{mode}");
+    }
     for scenario in [
-        "current", "empty_versions", "unrelated", "unrelated_fast", "unrelated_empty_versions",
-        "mlog", "mlog_then_unrelated", "reload_failure", "input_mlog_columns", "output_mlog_columns", "source_oop", "schema_change",
-        "schema_cache_miss", "schema_load_failure", "mlog_then_add_column", "related_empty_versions",
+        "current", "unrelated", "source_column", "input_mlog_columns", "output_mlog_columns",
+        "new_output_mlog", "source_oop", "index",
     ] {
-        refresh_schema_version_scenario(scenario);
+        refresh_stale_schema_out_of_place(scenario);
     }
 }
 
-fn refresh_schema_version_scenario(scenario: &'static str) {
-    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-    let (stack, _users, mut tk) = go_master_mview_stack();
-    let must_exec = |tk: &mut Session, sql: &str| assert_eq!(answer(tk, sql), "OK", "{scenario}: {sql}");
-    let exec_to_err = |tk: &mut Session, sql: &str| {
-        let answer = answer(tk, sql);
-        assert!(answer.starts_with("ERR"), "{scenario}: {sql}: {answer}");
-        answer
-    };
-    for sql in [
+fn stale_schema_setup(tk: &mut Session) {
+    must_exec_all(tk, &[
         "set tidb_mview_enable = on",
         "use test",
         "create table t_schema (a int not null, b int not null)",
@@ -2447,147 +2461,241 @@ fn refresh_schema_version_scenario(scenario: &'static str) {
         "create materialized view log on t_schema (a, b)",
         "create materialized view mv_schema (a, s, cnt) as select a, sum(b), count(1) from t_schema group by a",
         "insert into t_schema values (2, 20)",
-    ] {
-        must_exec(&mut tk, sql);
-    }
-    let mut refresh_sql = "refresh materialized view mv_schema complete in place";
-    if scenario == "input_mlog_columns" {
-        must_exec(&mut tk, "alter table t_schema add column c int");
-    }
-    if scenario == "output_mlog_columns" {
-        must_exec(&mut tk, "create materialized view log on mv_schema (a)");
-    }
-    if scenario == "source_oop" {
-        must_exec(&mut tk, "create materialized view log on mv_schema (a, s, cnt)");
-        must_exec(&mut tk, "create materialized view mv_child (a, s, cnt) as select a, s, count(1) from mv_schema group by a, s");
-        refresh_sql = "refresh materialized view mv_child complete in place";
-    }
-    if matches!(scenario, "unrelated_fast" | "input_mlog_columns" | "output_mlog_columns" | "mlog_then_add_column") {
-        refresh_sql = "refresh materialized view mv_schema fast";
-    }
-    let _no_tick_reload =
-        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/infoschema/issyncer/disableOnTickReload", "return(true)");
-    let catalog = Arc::clone(&stack.factory.catalog);
-    let old_is = catalog.get_latest();
-    let mut intermediate_is = Arc::clone(&old_is);
+    ]);
+}
+
+fn refresh_stale_schema_out_of_place(scenario: &'static str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (stack, _users, mut tk) = go_master_mview_stack();
+    stale_schema_setup(&mut tk);
+    let mut refresh_sql = "refresh materialized view mv_schema complete out of place";
     match scenario {
-        "unrelated" | "unrelated_fast" | "unrelated_empty_versions" | "schema_cache_miss" | "schema_load_failure" => {
-            must_exec(&mut tk, "create table schema_bump (a int)");
-            must_exec(&mut tk, "alter table schema_bump add column b int");
-            must_exec(&mut tk, "drop table schema_bump");
+        "input_mlog_columns" => must_exec_all(&mut tk, &["alter table t_schema add column c int"]),
+        "output_mlog_columns" => must_exec_all(&mut tk, &["create materialized view log on mv_schema (a)"]),
+        "source_oop" => {
+            must_exec_all(&mut tk, &[
+                "create materialized view log on mv_schema (a, s, cnt)",
+                "create materialized view mv_child (a, s, cnt) as select a, s, count(1) from mv_schema group by a, s",
+            ]);
+            refresh_sql = "refresh materialized view mv_child complete out of place";
         }
-        "mlog" | "mlog_then_unrelated" => {
-            must_exec(&mut tk, "create materialized view log on mv_schema (a, s, cnt)");
-            if scenario == "mlog_then_unrelated" {
-                // "The newest diff alone cannot establish that refresh is unaffected."
-                must_exec(&mut tk, "create table schema_bump (a int)");
-            }
-        }
-        "mlog_then_add_column" => {
-            must_exec(&mut tk, "create materialized view log on mv_schema (a)");
-            intermediate_is = catalog.get_latest();
-            must_exec(&mut tk, "alter materialized view log on mv_schema add (s)");
-        }
-        "reload_failure" | "related_empty_versions" => must_exec(&mut tk, "alter table t_schema add column c int"),
-        "input_mlog_columns" => must_exec(&mut tk, "alter materialized view log on t_schema add (c)"),
-        "output_mlog_columns" => must_exec(&mut tk, "alter materialized view log on mv_schema add (s)"),
-        "source_oop" => must_exec(&mut tk, "refresh materialized view mv_schema complete out of place"),
-        "schema_change" => must_exec(&mut tk, "create database schema_bump"),
         _ => {}
     }
-    if matches!(scenario, "empty_versions" | "unrelated_empty_versions" | "related_empty_versions") {
-        // "Failed DDL steps can leave multiple reserved versions without diffs."
-        stack
-            .factory
-            .meta_store
-            .get()
-            .unwrap()
-            .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, false, &mut |txn| {
-                tidb_meta::transaction::Mutator::new(txn).gen_schema_versions(2)?;
-                Ok(())
-            })
-            .unwrap();
+    tidb_failpoint::enable(DISABLE_ON_TICK_RELOAD, "return(true)").unwrap();
+    let catalog = Arc::clone(&stack.factory.catalog);
+    let old_is = catalog.get_latest();
+    match scenario {
+        "unrelated" => must_exec_all(&mut tk, &["create table schema_bump (a int)"]),
+        "source_column" => must_exec_all(&mut tk, &["alter table t_schema add column c int"]),
+        "input_mlog_columns" => must_exec_all(&mut tk, &["alter materialized view log on t_schema add (c)"]),
+        "output_mlog_columns" => must_exec_all(&mut tk, &["alter materialized view log on mv_schema add (s)"]),
+        "new_output_mlog" => must_exec_all(&mut tk, &["create materialized view log on mv_schema (a, s, cnt)"]),
+        "source_oop" => must_exec_all(&mut tk, &["refresh materialized view mv_schema complete out of place"]),
+        "index" => must_exec_all(&mut tk, &["create index idx_new on mv_schema (s)"]),
+        _ => {}
     }
-    if scenario != "current" && scenario != "empty_versions" {
+    // "Drain any in-flight reload before rewinding the cache. The failure also
+    // blocks subsequent ticker and global-version reloads until entry."
+    tidb_failpoint::enable(RELOAD_FAILURE, "return(true)").unwrap();
+    drain_schema_reload(&tk);
+    if scenario != "current" {
         assert!(catalog.get_latest().schema_meta_version() > old_is.schema_meta_version(), "{scenario}");
-        // "Simulate a node whose cache has not caught up with committed DDL."
-        catalog.upsert_replacing(Arc::clone(&old_is), 0);
+        catalog.upsert_replacing(old_is, 0);
     }
-    const LOAD_FAILURE: &str = "github.com/pingcap/tidb/pkg/infoschema/mockLoadTableInfoError";
-    let _collect_call = matches!(scenario, "schema_cache_miss" | "schema_load_failure").then(|| {
-        assert!(old_is.v2().is_some(), "requires InfoSchema V2");
-        let injected = AtomicBool::new(false);
-        let old_is = Arc::clone(&old_is);
-        tidb_failpoint::enable_call_for_test(
-            "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewBeforeCollectRelatedTables",
-            move |_| {
-                if injected.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                    old_is.v2().unwrap().evict_table("test", "t_schema");
-                    if scenario == "schema_load_failure" {
-                        tidb_failpoint::enable(LOAD_FAILURE, "1*return(true)").unwrap();
-                    }
-                }
-            },
-        )
-    });
-    const RELOAD_FAILURE: &str = "github.com/pingcap/tidb/pkg/infoschema/issyncer/ErrorMockReloadFailed";
-    let reload_lock_attempts = Arc::new(AtomicI32::new(0));
-    let _lock_call = tidb_failpoint::enable_call_for_test(
-        "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewBeforeSchemaReloadLock",
+    let entry_reached = Arc::new(AtomicBool::new(false));
+    let entry = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterInsertRefreshHistRunning",
         {
-            let attempts = Arc::clone(&reload_lock_attempts);
-            let catalog = Arc::clone(&catalog);
-            let intermediate_is = Arc::clone(&intermediate_is);
+            let entry_reached = Arc::clone(&entry_reached);
             move |_| {
-                attempts.fetch_add(1, Ordering::AcqRel);
-                if scenario == "mlog_then_add_column" {
-                    // "Simulate a loader that caught up only to MLog creation.
-                    // The original dependency set does not contain the new MLog ID."
-                    catalog.upsert_replacing(Arc::clone(&intermediate_is), 0);
+                if !entry_reached.swap(true, Ordering::AcqRel) {
+                    // "Entry must not force a reload. The shadow/cutover DDLs
+                    // still require ordinary schema synchronization
+                    // afterwards."
+                    tidb_failpoint::disable(RELOAD_FAILURE);
+                    tidb_failpoint::disable(DISABLE_ON_TICK_RELOAD);
                 }
             }
         },
     );
-    let reload_failure = (scenario != "mlog" && scenario != "mlog_then_unrelated")
-        .then(|| tidb_failpoint::enable_for_test(RELOAD_FAILURE, "return(true)"));
-    match scenario {
-        "current" | "empty_versions" | "unrelated" | "unrelated_fast" | "unrelated_empty_versions" | "schema_cache_miss" => {
-            // "Unrelated DDL and empty versions do not force a synchronous reload."
-            must_exec(&mut tk, refresh_sql);
-            assert_eq!(reload_lock_attempts.load(Ordering::Acquire), 0, "{scenario}: unaffected refresh must skip the reload mutex");
-            drop(reload_failure);
-        }
-        "mlog" | "mlog_then_unrelated" => {
-            let err = exec_to_err(&mut tk, refresh_sql);
-            assert!(err.contains("with a materialized view log"), "{scenario}: {err}");
-            assert!(catalog.get_latest().schema_meta_version() > old_is.schema_meta_version(), "{scenario}");
-            assert_eq!(answer(&mut tk, "select * from mv_schema"), r#"RS:[["1","10","1"]]"#, "{scenario}");
-            return;
-        }
-        "schema_load_failure" => {
-            let err = exec_to_err(&mut tk, refresh_sql);
-            assert!(err.contains("mockLoadTableInfoError"), "{scenario}: {err}");
-            assert_eq!(reload_lock_attempts.load(Ordering::Acquire), 0, "{scenario}: a table load failure must not trigger a schema reload");
-            tidb_failpoint::disable(LOAD_FAILURE);
-            must_exec(&mut tk, refresh_sql);
-            drop(reload_failure);
-        }
-        _ => {
-            let err = exec_to_err(&mut tk, refresh_sql);
-            assert!(err.contains("mock reload failed"), "{scenario}: {err}");
-            drop(reload_failure);
-            // "Both the reload mutex and the MV advisory lock must be released."
-            must_exec(&mut tk, refresh_sql);
-            assert!(catalog.get_latest().schema_meta_version() > old_is.schema_meta_version(), "{scenario}");
-        }
+    let first = answer(&mut tk, refresh_sql);
+    assert!(entry_reached.load(Ordering::Acquire), "{scenario}: stale schema must not force an entry reload: {first}");
+    if matches!(scenario, "new_output_mlog" | "source_oop" | "index") {
+        // "The captured MV definition is stale. Cutover must reject the shadow
+        // rather than overwrite the intervening metadata change."
+        assert!(first.starts_with("ERR") && first.contains("stale old materialized view revision"), "{scenario}: {first}");
+        must_exec_all(&mut tk, &[refresh_sql]);
+    } else {
+        assert_eq!(first, "OK", "{scenario}");
     }
+    drop(entry);
     assert_eq!(answer(&mut tk, "select * from mv_schema order by a"), r#"RS:[["1","10","1"],["2","20","1"]]"#, "{scenario}");
     if scenario == "source_oop" {
-        assert_eq!(answer(&mut tk, "select * from mv_child order by a"), r#"RS:[["1","10","1"],["2","20","1"]]"#, "{scenario}");
+        assert_eq!(answer(&mut tk, "select * from mv_child order by a"), r#"RS:[["1","10","1"],["2","20","1"]]"#);
     }
-    if scenario == "mlog_then_add_column" {
-        assert_eq!(answer(&mut tk, "select a, s from `$mlog$mv_schema`"), r#"RS:[["2","20"]]"#, "{scenario}");
+    if scenario == "index" {
+        assert_eq!(
+            answer(&mut tk, "select index_name from information_schema.statistics where table_schema='test' and table_name='mv_schema' and index_name='idx_new'"),
+            r#"RS:[["idx_new"]]"#
+        );
     }
+    if scenario == "output_mlog_columns" {
+        must_exec_all(&mut tk, &["insert into t_schema values (3, 30)", "refresh materialized view mv_schema fast"]);
+        assert_eq!(answer(&mut tk, "select a, s from `$mlog$mv_schema`"), r#"RS:[["3","30"]]"#);
+    }
+    assert_eq!(answer(&mut tk, r"show tables like '\_\_mv\_shadow\_%'"), "RS:[]", "{scenario}");
+}
+
+/// Restores the process-wide metadata lock switch (Go's `t.Cleanup`).
+struct RestoreMdl(bool);
+
+impl Drop for RestoreMdl {
+    fn drop(&mut self) {
+        tidb_vardef::set_enable_mdl(self.0);
+    }
+}
+
+/// Runs `sql` as the materialized view service does (Go `execInternal`).
+fn answer_internal(session: &mut Session, sql: &str) -> String {
+    let original = std::mem::replace(&mut session.vars.restricted_sql, true);
+    let result = answer(session, sql);
+    session.vars.restricted_sql = original;
+    result
+}
+
+/// Go master `TestMaterializedViewRefreshRequiresMDL`
+/// (`pkg/ddl/tests/metadatalock/mdl_test.go`).
+#[test]
+fn test_materialized_view_refresh_requires_mdl() {
+    // "MDL is always enabled and read only in nextgen"
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
+    let _restore = RestoreMdl(tidb_vardef::is_mdl_enabled(false));
+    let (_stack, mut tk) = mview_output_log_session();
+    must_exec_all(&mut tk, &[
+        "create table t_mdl (a int not null, b int not null)",
+        "insert into t_mdl values (1, 10)",
+        "create materialized view log on t_mdl (a, b)",
+        "create materialized view mv_mdl (a, s, cnt) refresh fast attributes='mview_alert_refresh_failed=yes' as select a, sum(b), count(*) from t_mdl group by a",
+        "insert into t_mdl values (2, 20)",
+    ]);
+    const REFUSED: &str = "REFRESH MATERIALIZED VIEW requires tidb_enable_metadata_lock to be ON";
+    const WATERMARK: &str = "select last_success_read_tso from mysql.tidb_mview_refresh_info";
+    let watermark = answer(&mut tk, WATERMARK);
+    // "Simulate an upgraded installation that already has MV/MLog with MDL
+    // OFF."
+    tidb_vardef::set_enable_mdl(false);
+    for mode in ["fast", "complete in place", "complete delta apply", "complete out of place"] {
+        let sql = format!("refresh materialized view test.mv_mdl {mode}");
+        for (method, run) in [("manual", answer as fn(&mut Session, &str) -> String), ("auto", answer_internal)] {
+            assert_eq!(run(&mut tk, &sql), format!("ERR 1105 {REFUSED}"), "{mode} {method}");
+            assert_eq!(
+                answer(&mut tk, &format!("select REFRESH_STATUS, REFRESH_END_TIME is not null, REFRESH_FAILED_REASON like '%{REFUSED}%' from mysql.tidb_mview_refresh_hist where REFRESH_METHOD = '{mode} {method}'")),
+                r#"RS:[["failed","1","1"]]"#,
+                "{mode} {method}"
+            );
+            assert_eq!(answer(&mut tk, "select REFRESH_FAILED from mysql.tidb_mview_refresh_alert"), r#"RS:[["YES"]]"#, "{mode} {method}");
+            if method == "manual" {
+                must_exec_all(&mut tk, &["delete from mysql.tidb_mview_refresh_alert"]);
+            }
+        }
+    }
+    assert_eq!(answer(&mut tk, "select * from mv_mdl order by a"), r#"RS:[["1","10","1"]]"#);
+    assert_eq!(answer(&mut tk, WATERMARK), watermark);
+    assert_eq!(answer(&mut tk, "select count(*) from information_schema.tables where table_schema='test' and table_name like '__mv_shadow_%'"), r#"RS:[["0"]]"#);
+
+    tidb_vardef::set_enable_mdl(true);
+    assert_eq!(answer_internal(&mut tk, "refresh materialized view test.mv_mdl fast"), "OK");
+    assert_eq!(answer(&mut tk, "select * from mv_mdl order by a"), r#"RS:[["1","10","1"],["2","20","1"]]"#);
+    assert_eq!(answer(&mut tk, "select count(*) from mysql.tidb_mview_refresh_alert"), r#"RS:[["0"]]"#);
+
+    // Go's `transaction_started_without_mdl`.
+    must_exec_all(&mut tk, &["insert into t_mdl values (3, 30)"]);
+    let watermark = answer(&mut tk, WATERMARK);
+    let _locked = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterAcquireAdvisoryLock",
+        |_| tidb_vardef::set_enable_mdl(false),
+    );
+    let _begun = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterBegin",
+        |_| tidb_vardef::set_enable_mdl(true),
+    );
+    assert_eq!(answer(&mut tk, "refresh materialized view test.mv_mdl complete in place"), format!("ERR 1105 {REFUSED}"));
+    assert_eq!(answer(&mut tk, "select * from mv_mdl order by a"), r#"RS:[["1","10","1"],["2","20","1"]]"#);
+    assert_eq!(answer(&mut tk, WATERMARK), watermark);
+}
+
+/// Go master `TestMaterializedViewLogPurgeRequiresMDL`
+/// (`pkg/ddl/tests/metadatalock/mdl_test.go`).
+#[test]
+fn test_materialized_view_log_purge_requires_mdl() {
+    // "MDL is always enabled and read only in nextgen"
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
+    let _restore = RestoreMdl(tidb_vardef::is_mdl_enabled(false));
+    let (_stack, mut tk) = mview_output_log_session();
+    must_exec_all(&mut tk, &[
+        "create table t_purge_mdl (a int not null, b int not null)",
+        "create materialized view log on t_purge_mdl (a, b)",
+        "insert into t_purge_mdl values (1, 10), (2, 20)",
+    ]);
+    const PURGE: &str = "purge materialized view log on test.t_purge_mdl";
+    const REFUSED: &str = "PURGE MATERIALIZED VIEW LOG requires tidb_enable_metadata_lock to be ON";
+    const CHECKPOINT: &str = "select LAST_PURGED_TSO, NEXT_PURGE_UNIX_SECONDS from mysql.tidb_mlog_purge_info";
+    let checkpoint = answer(&mut tk, CHECKPOINT);
+    tidb_vardef::set_enable_mdl(false);
+    for (method, run) in [("manual", answer as fn(&mut Session, &str) -> String), ("auto", answer_internal)] {
+        assert_eq!(run(&mut tk, PURGE), format!("ERR 1105 {REFUSED}"), "{method}");
+        assert_eq!(
+            answer(&mut tk, &format!("select PURGE_STATUS, PURGE_ROWS, PURGE_END_TIME is not null, PURGE_FAILED_REASON like '%{REFUSED}%' from mysql.tidb_mlog_purge_hist where PURGE_METHOD = '{method}'")),
+            r#"RS:[["failed","0","1","1"]]"#,
+            "{method}"
+        );
+        assert_eq!(answer(&mut tk, "select count(*) from `$mlog$t_purge_mdl`"), r#"RS:[["2"]]"#, "{method}");
+        assert_eq!(answer(&mut tk, CHECKPOINT), checkpoint, "{method}");
+        assert_eq!(answer(&mut tk, "select count(*) from mysql.tidb_mview_refresh_alert"), r#"RS:[["0"]]"#, "{method}");
+    }
+    tidb_vardef::set_enable_mdl(true);
+    assert_eq!(answer_internal(&mut tk, PURGE), "OK");
+    assert_eq!(answer(&mut tk, "select count(*) from `$mlog$t_purge_mdl`"), r#"RS:[["0"]]"#);
+    assert_eq!(answer(&mut tk, "select LAST_PURGED_TSO > 0 from mysql.tidb_mlog_purge_info"), r#"RS:[["1"]]"#);
+}
+
+/// Go `createMaterializedViewExecute` gives the view's columns the types of
+/// the query's own columns, so a string column keeps its charset and an ENUM
+/// or SET its elements. The definitions are Go's SHOW CREATE TABLE.
+#[test]
+fn create_materialized_view_keeps_string_column_types_as_go() {
+    let (_stack, mut tk) = mview_output_log_session();
+    must_exec_all(&mut tk, &[
+        "create table t_types (id int primary key, k enum('b','a'), s set('x','y'), t text, l varchar(5) charset latin1, x varbinary(5), b binary(3), c varchar(5) charset ascii, g8 varchar(5) charset gbk, u varchar(5) charset utf8, g int not null, index ik(k), index iss(s), index il(l), index ix(x), index ib(b), index ic(c), index i8(g8), index iu(u), index ig(g))",
+        "insert into t_types values (1,'a','x','tt','l','x','b','a','g','u',1)",
+        "create materialized view log on t_types (id,k,s,t,l,x,b,c,g8,u,g)",
+    ]);
+    for (column, definition) in [
+        ("k", "enum('b','a')"),
+        ("s", "set('x','y')"),
+        ("l", "varchar(5) CHARACTER SET latin1 COLLATE latin1_bin"),
+        ("x", "varbinary(5)"),
+        ("b", "binary(3)"),
+        ("c", "varchar(5) CHARACTER SET ascii COLLATE ascii_bin"),
+        ("g8", "varchar(5) CHARACTER SET gbk COLLATE gbk_chinese_ci"),
+        ("u", "varchar(5) CHARACTER SET utf8 COLLATE utf8_bin"),
+    ] {
+        let name = format!("mv_{column}");
+        mv_setup(&mut tk, &[&format!(
+            "create materialized view {name} (k, n) refresh fast as select {column}, count(*) from t_types group by {column}"
+        )]);
+        let created = answer(&mut tk, &format!("show create table {name}"));
+        assert!(created.contains(&format!("`k` {definition} DEFAULT NULL")), "{column}: {created}");
+    }
+    mv_setup(&mut tk, &[
+        "create materialized view mv_max (g, n, m) refresh fast as select g, count(*), max(t) from t_types group by g",
+    ]);
+    let created = answer(&mut tk, "show create table mv_max");
+    assert!(created.contains("`m` mediumtext DEFAULT NULL"), "{created}");
 }
 
 /// The latest schema's table `test.name`, as Go's `dom.InfoSchema().TableByName`.
@@ -4944,6 +5052,8 @@ fn test_alter_materialized_view_log_add_column_paused_rejects_out_of_place_refre
                 "github.com/pingcap/tidb/pkg/executor/mockRefreshMaterializedViewErrorBeforeInsertHist",
                 r#"return("OOP passed the intermediate MLog schema")"#,
             );
+            let _reload_failure = tidb_failpoint::enable_for_test(RELOAD_FAILURE, "return(true)");
+            assert!(tk_ctl.domain_services().unwrap().domain.upgrade().unwrap().ddl.reload_schema().is_err(), "{name}");
             if stale {
                 catalog.upsert_replacing(Arc::clone(&old_is), 0);
             }
@@ -4951,9 +5061,10 @@ fn test_alter_materialized_view_log_add_column_paused_rejects_out_of_place_refre
             assert!(refused.starts_with("ERR 8182 "), "{name}: {refused}");
             assert!(refused.contains("materialized view log schema change is in progress"), "{name}: {refused}");
             assert!(!shadow_created.load(Ordering::Acquire), "{name}");
-        }
-        if stale {
-            assert!(catalog.get_latest().schema_meta_version() > old_is.schema_meta_version(), "{name}");
+            if stale {
+                // "precheck must not reload the Domain schema"
+                assert_eq!(catalog.get_latest().schema_meta_version(), old_is.schema_meta_version(), "{name}");
+            }
         }
         // "rejected refresh must release its lock"
         assert_eq!(answer(&mut tk_ctl, &format!("select get_lock('{lock_name}', 1)")), r#"RS:[["1"]]"#, "{name}");
@@ -5643,97 +5754,47 @@ fn test_materialized_view_refresh_min_max_writes_m_log() {
 /// (`pkg/executor/test/mviewoutputlog/refresh_schema_test.go`).
 #[test]
 fn test_materialized_view_refresh_complete_in_place_rejects_m_log() {
-    let (_stack, mut tk) = mview_output_log_session();
-    must_exec_all(&mut tk, &[
-        "create table t (a int not null, b int not null)",
-        "insert into t values (1, 10), (2, 20)",
-        "create materialized view log on t (a, b) purge next date_add(now(), interval 1 hour)",
-        "create materialized view mv (a, s, cnt) refresh fast as select a, sum(b), count(1) from t group by a",
-        "create materialized view log on mv (a, s, cnt)",
-        "insert into t values (3, 30)",
-    ]);
-    let refused = answer(&mut tk, "refresh materialized view mv complete in place");
-    assert!(refused.contains("complete IN PLACE is not supported") && refused.contains("with a materialized view log"), "{refused}");
-    assert_eq!(answer(&mut tk, "select a, s, cnt from mv order by a"), r#"RS:[["1","10","1"],["2","20","1"]]"#);
-}
-
-/// Go master `TestMaterializedViewRefreshSchemaReloadConcurrent`: refreshes
-/// that see a stale schema share one reload.
-#[test]
-fn test_materialized_view_refresh_schema_reload_concurrent() {
-    use std::sync::atomic::{AtomicI32, Ordering};
-    const REFRESH_COUNT: usize = 10;
-    let (stack, _users, mut tk) = go_master_mview_stack();
-    must_exec_all(&mut tk, &[
-        "set tidb_mview_enable = on",
-        "use test",
-        "create table t_schema (a int not null, b int not null)",
-        "insert into t_schema values (1, 10)",
-        "create materialized view log on t_schema (a, b)",
-    ]);
-    let mut refreshers = Vec::new();
-    for i in 0..REFRESH_COUNT {
-        must_exec_all(&mut tk, &[&format!(
-            "create materialized view mv_schema_{i} (a, s, cnt) as select a, sum(b), count(1) from t_schema group by a"
-        )]);
-        let mut refresher = stack.factory.open_session(session_context(2180 + i as u64)).unwrap();
-        must_exec_all(&mut refresher, &["set tidb_mview_enable = on", "use test"]);
-        refreshers.push(refresher);
-    }
-    must_exec_all(&mut tk, &["insert into t_schema values (2, 20)"]);
-    let _no_reload =
-        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/infoschema/issyncer/disableOnTickReload", "return(true)");
-    let catalog = Arc::clone(&stack.factory.catalog);
-    let old_is = catalog.get_latest();
-    // "Every refresh uses this source, so the diff requires a shared reload."
-    must_exec_all(&mut tk, &["alter table t_schema add column c int"]);
-    let required_version = catalog.get_latest().schema_meta_version();
-    assert!(required_version > old_is.schema_meta_version());
-    catalog.upsert_replacing(Arc::clone(&old_is), 0);
-
-    let (waiting_tx, waiting_rx) = tidb_goruntime::chan::unbounded::<i64>();
-    let resume = Latch::default();
-    let _before_lock = tidb_failpoint::enable_call_for_test(
-        "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewBeforeSchemaReloadLock",
-        {
-            let waiting_tx = tidb_goruntime::sync::Mutex::new(waiting_tx);
-            let resume = resume.clone();
-            move |version| {
-                let version = *version.downcast_mut::<i64>().unwrap();
-                waiting_tx.lock().unwrap().send(version).unwrap();
-                resume.wait();
-            }
-        },
-    );
-    let reloads = Arc::new(AtomicI32::new(0));
-    let _before_reload = tidb_failpoint::enable_call_for_test(
-        "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewBeforeSchemaReload",
-        {
-            let reloads = Arc::clone(&reloads);
-            move |_| {
-                reloads.fetch_add(1, Ordering::AcqRel);
-            }
-        },
-    );
-    let handles: Vec<_> = refreshers
-        .into_iter()
-        .enumerate()
-        .map(|(i, mut refresher)| std::thread::spawn(move || answer(&mut refresher, &format!("refresh materialized view mv_schema_{i} fast"))))
-        .collect();
-    for _ in 0..REFRESH_COUNT {
-        let version = waiting_rx
-            .recv_timeout(std::time::Duration::from_secs(15))
-            .expect("timeout waiting for every refresh to observe the stale schema");
-        assert_eq!(version, required_version);
-    }
-    resume.open();
-    for handle in handles {
-        assert_eq!(handle.join().unwrap(), "OK");
-    }
-    assert_eq!(reloads.load(Ordering::Acquire), 1, "concurrent refreshes must share the first successful schema reload");
-    assert!(catalog.get_latest().schema_meta_version() >= required_version);
-    for i in 0..REFRESH_COUNT {
-        assert_eq!(answer(&mut tk, &format!("select * from mv_schema_{i} order by a")), r#"RS:[["1","10","1"],["2","20","1"]]"#);
+    for schema_update in ["current", "before_begin", "after_begin"] {
+        let (stack, mut tk) = mview_output_log_session();
+        must_exec_all(&mut tk, &[
+            "create table t (a int not null, b int not null)",
+            "insert into t values (1, 10), (2, 20)",
+            "create materialized view log on t (a, b) purge next date_add(now(), interval 1 hour)",
+            "create materialized view mv (a, s, cnt) refresh fast as select a, sum(b), count(1) from t group by a",
+        ]);
+        let catalog = Arc::clone(&stack.factory.catalog);
+        let old_is = catalog.get_latest();
+        let _no_tick_reload = tidb_failpoint::enable_for_test(DISABLE_ON_TICK_RELOAD, "return(true)");
+        must_exec_all(&mut tk, &["create materialized view log on mv (a, s, cnt)", "insert into t values (3, 30)"]);
+        let _reload_failure = tidb_failpoint::enable_for_test(RELOAD_FAILURE, "return(true)");
+        drain_schema_reload(&tk);
+        let _update_schema = (schema_update != "current").then(|| {
+            let current_is = catalog.get_latest();
+            catalog.upsert_replacing(old_is, 0);
+            // "BEGIN captures the old schema. The first target access must
+            // acquire MDL and check the newer table metadata instead."
+            let site = if schema_update == "before_begin" {
+                "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterAcquireAdvisoryLock"
+            } else {
+                "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterBegin"
+            };
+            let catalog = Arc::clone(&catalog);
+            tidb_failpoint::enable_call_for_test(site, move |_| {
+                catalog.upsert_replacing(Arc::clone(&current_is), 0);
+            })
+        });
+        let refused = answer(&mut tk, "refresh materialized view mv complete in place");
+        assert!(
+            refused.contains("complete IN PLACE is not supported") && refused.contains("with a materialized view log"),
+            "{schema_update}: {refused}"
+        );
+        // The refusal follows the running history row, which it fails.
+        assert_eq!(
+            answer(&mut tk, "select REFRESH_STATUS, REFRESH_FAILED_REASON like '%complete IN PLACE is not supported%' from mysql.tidb_mview_refresh_hist where REFRESH_METHOD = 'complete in place manual'"),
+            r#"RS:[["failed","1"]]"#,
+            "{schema_update}"
+        );
+        assert_eq!(answer(&mut tk, "select a, s, cnt from mv order by a"), r#"RS:[["1","10","1"],["2","20","1"]]"#, "{schema_update}");
     }
 }
 

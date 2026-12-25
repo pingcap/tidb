@@ -303,7 +303,9 @@ impl Column {
     }
 
     /// Go `Column.Eval`: read this column's cell (`row.GetDatum(Index, RetType)`).
-    /// The `EvalContext` is unused, as in Go.
+    /// The `EvalContext` is unused, as in Go. A NULL-typed column evaluates as
+    /// a string (`FieldType.EvalType`), so its non-NULL cell reads as Go
+    /// `Column.EvalString` does.
     pub fn eval(&self, row: Row<'_>) -> Result<Datum, EvalError> {
         let ret_type = self
             .ret_type
@@ -316,7 +318,11 @@ impl Column {
                 "column index is outside the input row",
             ));
         }
-        Ok(row.get_datum(index, ret_type))
+        let datum = row.get_datum(index, ret_type);
+        if datum.is_null() && ret_type.code() == tidb_datatype::FieldTypeCode::Null && !row.is_null(index) {
+            return Ok(Datum::new_collation_string_datum(row.get_bytes(index).to_vec(), ret_type.collation()));
+        }
+        Ok(datum)
     }
 }
 

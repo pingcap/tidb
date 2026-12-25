@@ -195,10 +195,6 @@ impl tidb_executor::mview::MvSession for Session {
         self.node_conn().run_ordinary_write(sql, stmt)
     }
 
-    fn has_domain(&self) -> bool {
-        self.domain_handle().is_some()
-    }
-
     fn refresh_latest_info_schema(&self) -> Arc<SessionExtendedInfoSchema> {
         if let Some(domain) = self.domain_handle() {
             return domain.catalog.get_latest();
@@ -231,11 +227,6 @@ impl tidb_executor::mview::MvSession for Session {
     fn snapshot_meta(&self, ts: u64) -> Result<tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot, String> {
         let domain = self.domain_handle().ok_or("the session has no domain")?;
         domain.get_snapshot_meta(ts)
-    }
-
-    fn reload_schema(&self) -> Result<(), String> {
-        let domain = self.domain_handle().ok_or("the session has no domain")?;
-        domain.ddl.reload_schema()
     }
 
     fn ddl_service(&self) -> Option<Arc<dyn tidb_executor::ddl_exec::DdlService + Send + Sync>> {

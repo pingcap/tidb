@@ -208,7 +208,7 @@ pub(crate) fn write_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
         .write_metadata_into(&mut metadata_buf, |frame| {
             write_payload(sink, frame).map_err(|error| tracked(error, false))
         })
-        .map_err(|error| tracked_after_pull(error.to_string(), sink, false))??;
+        .map_err(|error| tracked_after_pull(error, sink, false))??;
 
     // A zero-row answer never enters the row loop below. Its terminal EOF is
     // still owed to the client: skipping the loop left the buffered metadata
@@ -223,7 +223,7 @@ pub(crate) fn write_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
         }
         let terminal = stream
             .finish_packet()
-            .map_err(|error| tracked_after_pull(error.to_string(), sink, true))?;
+            .map_err(|error| tracked_after_pull(error, sink, true))?;
         write_payload(sink, &terminal).map_err(|error| tracked(error, true))?;
         flush_sink(sink).map_err(|error| tracked(error, true))?;
         return Ok(ResultSetWriteOutcome {
@@ -251,7 +251,7 @@ pub(crate) fn write_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
         for row in rows {
             let payload = stream
                 .row_packet_datums_owned(row)
-                .map_err(|error| tracked_after_pull(error.to_string(), sink, false))?;
+                .map_err(|error| tracked_after_pull(error, sink, false))?;
             payloads.push(payload);
         }
         // Prefetch the NEXT batch before writing this one: when it comes
@@ -284,7 +284,7 @@ pub(crate) fn write_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
             }
             let terminal = stream
                 .finish_packet()
-                .map_err(|error| tracked_after_pull(error.to_string(), sink, true))?;
+                .map_err(|error| tracked_after_pull(error, sink, true))?;
             payloads.push(terminal);
         }
         sink.write_payloads_owned(payloads)
@@ -329,20 +329,20 @@ fn write_chunk_result_set<S: ResultSetSource, W: ResultSetSink>(
         .write_metadata_into(&mut payload, |frame| {
             write_payload(sink, frame).map_err(|error| tracked(error, false))
         })
-        .map_err(|error| tracked_after_pull(error.to_string(), sink, false))??;
+        .map_err(|error| tracked_after_pull(error, sink, false))??;
     while chunk.num_rows() != 0 {
         for index in 0..chunk.num_rows() {
             let row = chunk.get_row(index);
             let mut writer = stream
                 .text_row_with_buffer(std::mem::take(&mut payload))
-                .map_err(|error| tracked_after_pull(error.to_string(), sink, false))?;
+                .map_err(|error| tracked_after_pull(error, sink, false))?;
             for (column, field) in source.field_types().iter().enumerate() {
                 append_chunk_cell(&mut writer, row, column, field)
-                    .map_err(|error| tracked_after_pull(error.to_string(), sink, false))?;
+                    .map_err(|error| tracked_after_pull(error, sink, false))?;
             }
             payload = writer
                 .finish()
-                .map_err(|error| tracked_after_pull(error.to_string(), sink, false))?;
+                .map_err(|error| tracked_after_pull(error, sink, false))?;
             write_payload(sink, &payload).map_err(|error| tracked(error, false))?;
         }
         source
@@ -357,7 +357,7 @@ fn write_chunk_result_set<S: ResultSetSource, W: ResultSetSink>(
     }
     stream
         .finish_packet_into(&mut payload)
-        .map_err(|error| tracked_after_pull(error.to_string(), sink, true))?;
+        .map_err(|error| tracked_after_pull(error, sink, true))?;
     write_payload(sink, &payload).map_err(|error| tracked(error, true))?;
     flush_sink(sink).map_err(|error| tracked(error, true))?;
     Ok(ResultSetWriteOutcome {

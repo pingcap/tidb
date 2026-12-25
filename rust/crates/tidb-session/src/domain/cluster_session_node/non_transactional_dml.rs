@@ -86,6 +86,6 @@ impl<'s> ClusterServerSession<'s> {
     /// the session is auto-committing.
     fn non_transactional_job(&mut self, sql: &str, job: &tidb_ast::Stmt) -> Result<(), DriverError> {
         self.session.reset_context_of_parsed_stmt(sql, job)?;
-        self.execute_internal_stmt(sql, job).map(|_| ()).map_err(driver_error)
+        self.execute_internal_stmt(sql, job, |_, _| ()).map(|_| ()).map_err(driver_error)
     }
 }

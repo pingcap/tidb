@@ -326,7 +326,7 @@ mod ttl_sessions;
 mod mv_service_sessions;
 mod upgrade_session;
 pub use upgrade_session::{
-    check_bootstrapped, do_dml_works, init_privilege_loop_session, load_global_vars_from_system_db, provision_accounts,
+    bootstrap_sql_file, do_bootstrap_sql_file, check_bootstrapped, do_dml_works, init_privilege_loop_session, load_global_vars_from_system_db, provision_accounts,
     run_upgrade, with_starter_session,
 };
 pub use login_policy::DomainLoginPolicy;
@@ -1322,11 +1322,14 @@ impl<'s> ClusterServerSession<'s> {
 
     /// Go `TraceExec` (`tidb_executor::trace::trace_exec_next`) on this
     /// connection: the wrapped statement runs through its normal route
-    /// (write or result set), then the spans of that run answer.
+    /// (write or result set), then the spans of that run answer. TRACE is
+    /// the statement observed; its child's observation nests in it.
     fn execute_trace(
         mut self,
-        trace: &tidb_ast::TraceStmt,
+        sql: &str,
+        stmt: &Stmt,
     ) -> Result<QueryResult<'s>, SqlQueryError> {
+        let trace = trace_of(stmt);
         // Go `Compile`'s errors, which `TiDBContext.ExecuteStmt` files.
         if let Err(error) = tidb_executor::trace::check(trace, &*self.session) {
             let error = map_error(error);
@@ -1348,9 +1351,11 @@ impl<'s> ClusterServerSession<'s> {
         // TRACE is being written by a connection.
         let writes = std::mem::replace(&mut self.session.connection_writes_results, false);
         let alloc_failed = self.session.chunk_alloc_failed;
+        self.session.begin_routed_statement_observation(sql, stmt);
         let traced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             tidb_executor::trace::trace_exec_next(&mut self.reborrow(), trace)
         }));
+        self.session.finish_routed_statement_observation_with_error(matches!(&traced, Ok(Ok(_))), 0, None);
         self.session.nested_chunk_alloc = nested;
         self.session.connection_writes_results = writes;
         // A child error becomes a trace event, not a failed client command.
@@ -1970,7 +1975,7 @@ impl<'s> ClusterServerSession<'s> {
         match self.run_statement(sql, stmt, true)? {
             Executed::Done(_) => Ok(None),
             Executed::Query(_execute_stmt) => self.open_query(sql, stmt).map(Some),
-            Executed::Trace => self.execute_trace(trace_of(stmt)).map(Some),
+            Executed::Trace => self.execute_trace(sql, stmt).map(Some),
         }
     }
 
@@ -2915,6 +2920,7 @@ impl<'s> ClusterServerSession<'s> {
         if observed {
             compile_simple_statement(sql);
             self.session.begin_routed_statement_observation(sql, stmt);
+            self.session.clear_statement_message();
         }
         let result = self
             .control_transaction_parsed_inner(sql, stmt)
@@ -2967,43 +2973,36 @@ impl<'s> ClusterServerSession<'s> {
         ),
         SqlQueryError,
     > {
-        self.execute_internal_fields_under(None, sql)
+        self.execute_internal_fields_under(None, sql, |fields, _| fields)
     }
 
-    /// Go `ExecuteInternal(ctx, sql)`; `context` holds `ctx`'s trace values.
-    fn execute_internal_fields_under(
+    /// Go `ExecuteInternal(ctx, sql)`; `context` holds `ctx`'s trace values
+    /// and `fields_of` is [`Self::execute_internal_stmt`]'s.
+    fn execute_internal_fields_under<F: Default>(
         &mut self,
         context: Option<&tikv_client::trace::TraceContext>,
         sql: &str,
-    ) -> Result<
-        (
-            Vec<Vec<tidb_datatype::Datum>>,
-            Vec<tidb_executor::adapter::ResultFieldMetadata>,
-        ),
-        SqlQueryError,
-    > {
+        fields_of: impl FnOnce(Vec<tidb_executor::adapter::ResultFieldMetadata>, &[tidb_datatype::FieldType]) -> F,
+    ) -> Result<(Vec<Vec<tidb_datatype::Datum>>, F), SqlQueryError> {
         crate::session_traceevent::with_internal_trace(context, sql, || {
             let stmt = self
                 .session
                 .parse_at_statement_boundary(sql)
                 .map_err(map_error)?;
-            self.execute_internal_stmt(sql, &stmt)
+            self.execute_internal_stmt(sql, &stmt, fields_of)
         })
     }
 
     /// [`Self::execute_internal_fields`] of a statement whose boundary is
-    /// already open (Go `ExecuteInternalStmt`).
-    pub(super) fn execute_internal_stmt(
+    /// already open (Go `ExecuteInternalStmt`). `fields_of` builds the
+    /// answered fields from the wire metadata and the columns' own types;
+    /// a statement without a result set has none.
+    pub(super) fn execute_internal_stmt<F: Default>(
         &mut self,
         sql: &str,
         stmt: &Stmt,
-    ) -> Result<
-        (
-            Vec<Vec<tidb_datatype::Datum>>,
-            Vec<tidb_executor::adapter::ResultFieldMetadata>,
-        ),
-        SqlQueryError,
-    > {
+        fields_of: impl FnOnce(Vec<tidb_executor::adapter::ResultFieldMetadata>, &[tidb_datatype::FieldType]) -> F,
+    ) -> Result<(Vec<Vec<tidb_datatype::Datum>>, F), SqlQueryError> {
         // Go `ExecuteInternalStmt` defers SetGoroutineLabels(ctx), including
         // errors and panics. Internal system-table SQL must not replace the
         // enclosing DDL job's profiling identity after it returns.
@@ -3015,11 +3014,11 @@ impl<'s> ClusterServerSession<'s> {
         }
         let _labels = RestoreLabels(tidb_cpuprofile::labels::goroutine_labels());
         let Some(mut result) = self.reborrow().execute_stmt(sql, stmt)? else {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), F::default()));
         };
         let to_sql_error = |error: tidb_terror::MysqlError| SqlQueryError::from(error);
         let source = result.source();
-        let fields = source.fields().map_err(to_sql_error)?;
+        let fields = fields_of(source.fields().map_err(to_sql_error)?, source.field_types());
         let mut rows = Vec::new();
         loop {
             let batch = source.next_batch(1024).map_err(to_sql_error)?;
@@ -3205,7 +3204,7 @@ impl<'s> ClusterServerSession<'s> {
                 crate::domain::pipeline_session::affected_rows_source(outcome.affected_rows),
             ))),
             Executed::Query(_execute_stmt) => self.open_query(sql, stmt),
-            Executed::Trace => self.execute_trace(trace_of(stmt)),
+            Executed::Trace => self.execute_trace(sql, stmt),
         }
     }
 
@@ -3702,10 +3701,9 @@ pub(crate) fn execute_internal_under(
     }
     let _caller = sessions::enter_caller(session, context)?;
     let restricted = std::mem::replace(&mut session.vars.restricted_sql, true);
-    let result = session.node_conn().execute_internal_fields_under(sessions::context_trace(context), sql);
+    let result = session.node_conn().execute_internal_fields_under(sessions::context_trace(context), sql, sessions::stats_result_fields);
     session.vars.restricted_sql = restricted;
-    let (rows, fields) = result.map_err(boxed_sql_query_error)?;
-    Ok((rows, sessions::stats_result_fields(fields)))
+    result.map_err(boxed_sql_query_error)
 }
 
 /// [`tidb_sqlexec::sql_with_params`] as a SQL executor's result.
@@ -4037,7 +4035,7 @@ impl tidb_executor::trace::TraceExecSession for ClusterServerSession<'_> {
                 Ok(tidb_executor::trace::TraceChild::Rows(Box::new(TraceChildQuery(opened.map_err(child_error)?))))
             }
             Executed::Trace => Ok(tidb_executor::trace::TraceChild::Rows(Box::new(TraceChildQuery(
-                self.reborrow().execute_trace(trace_of(stmt)).map_err(child_error)?,
+                self.reborrow().execute_trace(sql, stmt).map_err(child_error)?,
             )))),
         }
     }

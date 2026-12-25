@@ -107,6 +107,27 @@ impl std::fmt::Display for ResultSetStreamError {
 
 impl std::error::Error for ResultSetStreamError {}
 
+/// Go `server/err.ErrInvalidType`.
+static ERR_INVALID_TYPE: std::sync::LazyLock<tidb_terror::TerrorError> = std::sync::LazyLock::new(|| {
+    tidb_dbterror::catalog_support::std_err(
+        tidb_dbterror::catalog_support::Class::Server,
+        tidb_errno::errcode::ErrInvalidType,
+    )
+});
+
+impl From<ResultSetStreamError> for tidb_terror::MysqlError {
+    /// Go `DumpTextRow`'s `err.ErrInvalidType.GenWithStack("invalid type %v",
+    /// columns[i].Type)`; the other failures are this stream's own.
+    fn from(error: ResultSetStreamError) -> Self {
+        match &error {
+            ResultSetStreamError::TextFormat { error: TextFormatError::UnsupportedType(_), .. } => {
+                Self::from_terror(&ERR_INVALID_TYPE.gen_with_stack(error.to_string()))
+            }
+            _ => error.to_string().into(),
+        }
+    }
+}
+
 /// Incremental producer of unframed MySQL result-set packet payloads.
 #[derive(Debug)]
 pub struct ResultSetStream {
