@@ -3485,15 +3485,9 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             let (inner, hint_flags) =
                 self.build_expression_subquery(&outer, subquery, SubQueryCtx::In)?;
             let inner = self.mask_subquery_result(inner, &outer)?;
-            let plan = {
-                let mut rewriter = self.expression_rewriter();
-                rewriter.ctx_stack_append(left.clone(), FieldName::default());
-                rewriter.handle_in_subquery(outer, &left, inner, not, false, hint_flags, true)?
-            };
-            if matches!(plan, LogicalPlan::Join(_)) {
-                // The join reads a DISTINCT.
-                self.mark_cte_recursive_forbidden_operator();
-            }
+            let mut rewriter = self.expression_rewriter();
+            rewriter.ctx_stack_append(left.clone(), FieldName::default());
+            let plan = rewriter.handle_in_subquery(outer, &left, inner, not, false, hint_flags, true)?;
             return Ok((plan, true));
         }
         match expression {
@@ -6627,7 +6621,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 
         // `:4572` DISTINCT, then `:4579` ORDER BY, then `:4600` LIMIT.
         if select.distinct {
-            plan = self.build_distinct(plan, old_len)?;
+            plan = self.build_distinct(plan, old_len);
         }
         if !order_by.is_empty() {
             // Go `buildSelect`: "flag it if cte contain order by".

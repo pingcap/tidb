@@ -141,7 +141,7 @@ use tidb_expr::simple_expr::{column_refs, compose_cnf_condition, compose_dnf_con
 use tidb_exprctx::Columns;
 
 use tidb_planner_core_base::LogicalJoinType;
-use tidb_planner_core_operator_logicalop::aggregation::LogicalAggregation;
+use tidb_planner_core_operator_logicalop::aggregation::{build_distinct_for_schema, LogicalAggregation};
 use tidb_planner_core_operator_logicalop::apply::LogicalApply;
 use tidb_planner_core_operator_logicalop::join::{can_deduplicate_join_key, expose_outer_handle, LogicalJoin};
 use tidb_planner_core_operator_logicalop::limit::LogicalLimit;
@@ -780,24 +780,14 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
 
     /// Go `PlanBuilder.buildDistinctForSchema`: `output` over `child`, one row
     /// for each distinct value of `keys`.
-    fn build_distinct_for_schema(
-        &self,
-        child: LogicalPlan,
-        output: Schema,
-        names: Vec<FieldName>,
-        keys: Vec<Column>,
-    ) -> LogicalPlan {
+    fn build_distinct_for_schema(&self, child: LogicalPlan, output: Schema, names: Option<std::sync::Arc<Vec<FieldName>>>, keys: Vec<Column>) -> LogicalPlan {
         use tidb_planner_core_rule::flags;
-        self.env
-            .opt_flags
-            .set(self.env.opt_flags.get() | flags::BUILD_KEY_INFO | flags::PUSH_DOWN_AGG);
-        let mut agg = tidb_planner_core_operator_logicalop::aggregation::build_distinct_for_schema(
-            self.env.plan_ids,
-            child,
-            output,
-            names,
-            keys,
-        );
+        self.env.opt_flags.set(self.env.opt_flags.get() | flags::BUILD_KEY_INFO | flags::PUSH_DOWN_AGG);
+        // Go: "flag it if cte contain distinct".
+        if let Some(cte) = self.env.building_cte {
+            cte.contain_recursive_forbidden_operator.set(true);
+        }
+        let mut agg = build_distinct_for_schema(self.env.plan_ids, child, output, names, keys);
         agg.prefer_agg_type = self.env.hints.prefer_agg_type;
         agg.prefer_agg_to_cop = self.env.hints.prefer_agg_to_cop;
         LogicalPlan::Aggregation(Box::new(agg))
@@ -1799,7 +1789,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
                 self.env.opt_flags.set(self.env.opt_flags.get() | flags::ELIMINATE_AGG);
                 let child = self.project_in_subquery_keys(np, &keys, &mut on_conds)?;
                 let schema = child.schema().ok_or(RewriteError::MissingSchema)?.clone();
-                let names = child.output_names().to_vec();
+                let names = child.output_names_shared().cloned();
                 let columns = schema.columns.clone();
                 (self.build_distinct_for_schema(child, schema, names, columns), None)
             }
@@ -1857,7 +1847,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         match outer_handle {
             Some(handle) => {
                 output_names.truncate(output_schema.len());
-                Ok(self.build_distinct_for_schema(plan, output_schema, output_names, handle))
+                Ok(self.build_distinct_for_schema(plan, output_schema, Some(output_names.into()), handle))
             }
             None => Ok(plan),
         }

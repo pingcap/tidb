@@ -402,7 +402,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut union_distinct_plan = self.build_union_all(distinct_select_plans)?;
         if let Some(plan) = union_distinct_plan.take() {
             let length = schema_len(&plan);
-            let distinct = self.build_distinct(plan, length)?;
+            let distinct = self.build_distinct(plan, length);
             if all_select_plans.is_empty() {
                 union_distinct_plan = Some(distinct);
             } else {
@@ -447,7 +447,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         join_type: LogicalJoinType,
     ) -> Result<LogicalPlan, PlanError> {
         let length = schema_len(&left_origin_plan);
-        let left_plan = self.build_distinct(left_origin_plan, length)?;
+        let left_plan = self.build_distinct(left_origin_plan, length);
 
         let (left_schema, left_names) = snapshot_schema_and_names(&left_plan);
         let (right_schema, _) = snapshot_schema_and_names(&right_plan);

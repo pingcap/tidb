@@ -1508,7 +1508,7 @@ impl LogicalJoin {
         if can_group_inner {
             let inner_keys = join.extract_join_keys(1);
             let keys = inner_keys.columns.clone();
-            let mut sub_agg = build_distinct_for_schema(context.allocator, right, inner_keys, Vec::new(), keys);
+            let mut sub_agg = build_distinct_for_schema(context.allocator, right, inner_keys, None, keys);
             let mut schema = sub_agg.base.base.schema().expect("the aggregation was just given one").clone();
             sub_agg.build_self_key_info(&mut schema);
             sub_agg.base.base.set_schema(Some(schema));
@@ -1536,7 +1536,7 @@ impl LogicalJoin {
         let inner_join = LogicalPlan::Join(Box::new(inner_join));
         if let Some(outer_handle) = outer_handle {
             let output = join.base.base.schema().cloned().unwrap_or(left_schema);
-            let names = join.base.base.output_names().to_vec();
+            let names = join.base.base.output_names_shared().cloned();
             return LogicalPlan::Aggregation(Box::new(build_distinct_for_schema(context.allocator, inner_join, output, names, outer_handle)));
         }
         let mut projection = crate::LogicalProjection::new(

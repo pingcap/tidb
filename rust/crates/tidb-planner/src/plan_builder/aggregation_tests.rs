@@ -1050,7 +1050,7 @@ fn test_build_distinct_reports_every_child_column() {
         .schema()
         .map(|schema: &Schema| schema.columns.len())
         .unwrap_or_default();
-    let plan = builder.build_distinct(child, 1).expect("DISTINCT builds");
+    let plan = builder.build_distinct(child, 1);
     let LogicalPlan::Aggregation(agg) = &plan else {
         panic!("expected an Aggregation, got {}", plan.tp());
     };

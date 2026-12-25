@@ -59,7 +59,7 @@ pub fn build_distinct_for_schema(
     allocator: &tidb_planner_core_base::PlanIdAllocator,
     child: crate::LogicalPlan,
     mut output: Schema,
-    names: Vec<tidb_datatype::FieldName>,
+    names: Option<std::sync::Arc<Vec<tidb_datatype::FieldName>>>,
     keys: Vec<Column>,
 ) -> LogicalAggregation {
     let first_row = |col: &Column| {
@@ -75,7 +75,7 @@ pub fn build_distinct_for_schema(
     }
     agg.base.set_children(vec![child]);
     agg.base.base.set_schema(Some(output));
-    agg.base.base.set_output_names(names);
+    agg.base.base.set_output_names_shared(names);
     agg
 }
 

@@ -127,7 +127,6 @@ code	tidb-planner-core-operator-physicalop::partition_table_scan_to_pb_for_flash
 code	tidb-planner-core-operator-physicalop::project_origin_schema tidb-planner::identity_projection	45
 code	tidb-planner-core-operator-physicalop::project_origin_schema tidb-planner::inject_proj_below_union	45
 code	tidb-planner-core-rule::discounted_handle_prefix tidb-planner::partial_handle_columns	51
-code	tidb-planner::build_aggregation tidb-planner::build_distinct	168
 code	tidb-planner::build_compare_materialized_view tidb-planner::build_ddl	177
 code	tidb-planner::build_complete_diff_handle_cols tidb-planner::build_mv_table_pk_handle_cols	103
 code	tidb-planner::build_partial_path_for_mv_index tidb-planner::fill_index_path	102

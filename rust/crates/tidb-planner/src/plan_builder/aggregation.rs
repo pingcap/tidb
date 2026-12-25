@@ -118,7 +118,7 @@ use super::{
     find_field_name, hide_rewrite_columns, snapshot_schema_and_names, PlanBuilder, ProjectionField,
 };
 use crate::expression_rewriter::ClauseCode;
-use tidb_planner_core_operator_logicalop::aggregation::LogicalAggregation;
+use tidb_planner_core_operator_logicalop::aggregation::{build_distinct_for_schema, LogicalAggregation};
 use tidb_planner_core_rule::flags;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
 use tidb_planner_core_base::PlanError;
@@ -1285,62 +1285,17 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// `length` is `oldLen` — the select list WITHOUT the auxiliary ORDER BY /
     /// HAVING columns — so `select distinct a from t order by b` de-duplicates
     /// on `a` alone while `b` still reaches the sort.
-    ///
-    /// A survey of the crate confirmed nothing prior to this batch built one:
-    /// 6a's `build_select` refuses `DISTINCT` with this exact Go symbol, and
-    /// `tidb-executor`'s driver de-duplicates ROWS at execution rather than
-    /// building an operator. So this is written here rather than reused.
-    ///
-    /// # Errors
-    ///
-    /// The `firstrow()` type-inference error.
-    pub fn build_distinct(
-        &mut self,
-        child: LogicalPlan,
-        length: usize,
-    ) -> Result<LogicalPlan, PlanError> {
+    pub fn build_distinct(&mut self, child: LogicalPlan, length: usize) -> LogicalPlan {
         self.opt_flag |= flags::BUILD_KEY_INFO | flags::PUSH_DOWN_AGG;
         // Go: "flag it if cte contain distinct".
         self.mark_cte_recursive_forbidden_operator();
-        let (schema, names) = snapshot_schema_and_names(&child);
-
-        let group_by_items = schema
-            .columns
-            .iter()
-            .take(length)
-            .cloned()
-            .map(Expression::Column)
-            .collect();
-        let mut descriptors = Vec::with_capacity(schema.columns.len());
-        let mut columns = Vec::with_capacity(schema.columns.len());
-        for column in &schema.columns {
-            let descriptor = AggFuncDesc::new(
-                self.ctx,
-                agg_names::FIRST_ROW,
-                [Expression::Column(column.clone())],
-                false,
-            )
-            .map_err(|error| PlanError::internal(format!("{error}")))?;
-            // "Distinct will be rewritten as first_row, we reset the type here
-            // since the return type of first_row is not always the same as the
-            // column arg of first_row." (`:1994`)
-            let mut output = column.clone();
-            output.ret_type = Some(tidb_datatype::SharedFieldType::new(descriptor.ret_type().clone()));
-            columns.push(output);
-            descriptors.push(descriptor);
-        }
-
-        let mut aggregation = LogicalAggregation::new(
-            self.base(LogicalAggregation::TYPE),
-            descriptors,
-            group_by_items,
-        );
+        let output = child.schema_or_empty().clone();
+        let names = child.output_names_shared().cloned();
+        let keys = output.columns[..length.min(output.len())].to_vec();
+        let mut aggregation = build_distinct_for_schema(self.plan_ids, child, output, names, keys);
         aggregation.prefer_agg_type = self.hints.prefer_agg_type;
         aggregation.prefer_agg_to_cop = self.hints.prefer_agg_to_cop;
-        aggregation.base.set_children(vec![child]);
-        aggregation.base.base.set_schema(Some(Schema::new(columns)));
-        aggregation.base.base.set_output_names_shared(Some(names));
-        Ok(LogicalPlan::Aggregation(Box::new(aggregation)))
+        LogicalPlan::Aggregation(Box::new(aggregation))
     }
 }
 
