@@ -196,9 +196,10 @@ request that was proposed when the leader changed:
 
 Before sending again, client-go rolls back the keys of the request and waits for the
 rollback. Today `RegionRequestSender` sends a request again by itself after a send
-error, so the lock action cannot step in. The request therefore carries a flag
-(`tikvrpc.Request.NoResendAfterSendFail`) that makes the sender return the error
-instead; the lock action then rolls back and sends again. The keys of the request
+error and after a `StaleCommand` region error, so the lock action cannot step in.
+The request therefore carries a flag (`tikvrpc.Request.NoResendAfterSendFail`) that
+makes the sender return to the lock action in both cases instead of sending again;
+the lock action then rolls back and sends again. The keys of the request
 are never keys the transaction held before the call (see Transaction Client), so the
 rollback does not release an earlier lock. A request without a limit and with a
 primary can be sent again as it is:
