@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/expression"
@@ -264,4 +265,75 @@ func TestIndexJoinHelperShouldFallback(t *testing.T) {
 		}
 		require.Equal(t, c.fallback, e.shouldFallback(helperWithRows(c.inner), c.returned), c.name)
 	}
+}
+
+func TestIndexJoinHelperPace(t *testing.T) {
+	ctx := context.Background()
+	newJoin := func(children ...exec.Executor) *IndexLookUpJoin {
+		return &IndexLookUpJoin{
+			BaseExecutor:  exec.NewBaseExecutor(mock.NewContext(), nil, 1, children...),
+			outerRowsRead: new(atomic.Int64),
+		}
+	}
+	// Without a pace the helper is not bounded.
+	var none *indexJoinHelperPace
+	none.wake()
+	require.True(t, none.waitForBudget(ctx, 1<<40))
+
+	// A small inner side is read without waiting for the outer scan.
+	join := newJoin()
+	p := newIndexJoinHelperPace(join)
+	require.Len(t, p.outerRows, 1)
+	require.EqualValues(t, indexJoinHelperFreeRows, p.budget())
+	require.True(t, p.waitForBudget(ctx, indexJoinHelperFreeRows-1))
+
+	// Beyond that the helper may read as much as the join has cost: every outer row counts
+	// as itself plus its inner lookup.
+	join.outerRowsRead.Add(1000)
+	budget := int64(indexJoinHelperFreeRows + 1000*(1+fallbackLookupCost))
+	require.Equal(t, budget, p.budget())
+	require.True(t, p.waitForBudget(ctx, budget-1))
+
+	// At its budget the helper waits until the outer worker has read more.
+	waiting := make(chan bool)
+	go func() { waiting <- p.waitForBudget(ctx, budget) }()
+	select {
+	case <-waiting:
+		require.Fail(t, "the helper did not wait for its budget")
+	case <-time.After(50 * time.Millisecond):
+	}
+	join.outerRowsRead.Add(1)
+	p.wake()
+	require.True(t, <-waiting)
+
+	// The outer side is a chain of index joins: their work counts, and a waiting helper
+	// notices it although only its own join wakes it.
+	bottom := newJoin()
+	middle := newJoin(bottom)
+	top := newJoin(middle)
+	p = newIndexJoinHelperPace(top)
+	require.Len(t, p.outerRows, 3)
+	go func() { waiting <- p.waitForBudget(ctx, indexJoinHelperFreeRows) }()
+	select {
+	case <-waiting:
+		require.Fail(t, "the helper did not wait for its budget")
+	case <-time.After(50 * time.Millisecond):
+	}
+	bottom.outerRowsRead.Add(1)
+	require.True(t, <-waiting)
+	require.EqualValues(t, indexJoinHelperFreeRows+1+fallbackLookupCost, p.budget())
+
+	// A helper is given up when the outer worker has ended, whether it is waiting or not.
+	p = newIndexJoinHelperPace(newJoin())
+	go func() { waiting <- p.waitForBudget(ctx, indexJoinHelperFreeRows) }()
+	close(p.outerDone)
+	require.False(t, <-waiting)
+	require.False(t, p.waitForBudget(ctx, 0))
+
+	// The end of the statement ends a waiting helper.
+	p = newIndexJoinHelperPace(newJoin())
+	cancelCtx, cancel := context.WithCancel(ctx)
+	go func() { waiting <- p.waitForBudget(cancelCtx, indexJoinHelperFreeRows) }()
+	cancel()
+	require.False(t, <-waiting)
 }
