@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/expression"
@@ -213,4 +214,126 @@ func TestIndexJoinInnerResultCleanup(t *testing.T) {
 			require.Nil(t, task.innerExec)
 		})
 	}
+}
+
+func TestIndexJoinHelperShouldFallback(t *testing.T) {
+	helperWithRows := func(n int) *indexJoinHelperResult {
+		rows := chunk.NewList([]*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}, 32, 1024)
+		for i := range n {
+			chk := chunk.NewChunkWithCapacity([]*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}, 1)
+			chk.AppendInt64(0, int64(i))
+			rows.AppendRow(chk.GetRow(0))
+		}
+		return &indexJoinHelperResult{rows: rows}
+	}
+	cases := []struct {
+		name               string
+		expectedCnt, outer float64
+		consumed, returned int
+		inner              int
+		fallback           bool
+	}{
+		// Fewer inner rows than the rows needed: the ordered scan would read everything left.
+		{"fewer matches than needed", 500, 1000000, 0, 0, 100, true},
+		// Enough matches, but still far fewer lookups than outer entries to read.
+		{"few matches", 500, 1000000, 0, 0, 2000, true},
+		// 500 of 40,000 matches needs about 12,500 outer entries; 40,000 lookups cost more.
+		{"many matches", 500, 1000000, 0, 0, 40000, false},
+		// The expected count is reached, so the estimate above this join was too low: as many
+		// rows again are assumed, and only 100 matches are left for 900,000 outer entries.
+		{"limit already reached", 500, 1000000, 100000, 500, 600, true},
+		// The ordered scan is nearly done, so finishing it is cheaper than the lookups.
+		{"outer almost consumed", 500, 1000000, 999000, 10, 100, false},
+		// A small page out of a moderate number of matches: keep walking.
+		{"small page", 50, 1000000, 0, 0, 5000, false},
+		// The outer side is a join: 2,045 helper rows, but the scan has read more than its
+		// estimate and returned 9 rows, so the remaining 41 need far more than the lookups.
+		{"observed rate is low", 50, 27502, 30000, 9, 2045, true},
+		// Same, but the scan is about to finish at the observed rate.
+		{"observed rate is enough", 50, 27502, 30000, 45, 2045, false},
+		// Too few outer rows consumed to trust the observed rate.
+		{"too little observed", 50, 1000000, 500, 0, 5000, false},
+		// No inner rows at all: the ordered scan could never stop early.
+		{"empty inner side", 500, 1000000, 0, 0, 0, true},
+	}
+	for _, c := range cases {
+		e := &IndexLookUpJoin{
+			BaseExecutor:        exec.NewBaseExecutor(mock.NewContext(), nil, 1),
+			FallbackExpectedCnt: c.expectedCnt,
+			FallbackOuterRows:   c.outer,
+			consumedOuterRows:   c.consumed,
+		}
+		require.Equal(t, c.fallback, e.shouldFallback(helperWithRows(c.inner), c.returned), c.name)
+	}
+}
+
+func TestIndexJoinHelperPace(t *testing.T) {
+	ctx := context.Background()
+	newJoin := func(children ...exec.Executor) *IndexLookUpJoin {
+		return &IndexLookUpJoin{
+			BaseExecutor:  exec.NewBaseExecutor(mock.NewContext(), nil, 1, children...),
+			outerRowsRead: new(atomic.Int64),
+		}
+	}
+	// Without a pace the helper is not bounded.
+	var none *indexJoinHelperPace
+	none.wake()
+	require.True(t, none.waitForBudget(ctx, 1<<40))
+
+	// A small inner side is read without waiting for the outer scan.
+	join := newJoin()
+	p := newIndexJoinHelperPace(join)
+	require.Len(t, p.outerRows, 1)
+	require.EqualValues(t, indexJoinHelperFreeRows, p.budget())
+	require.True(t, p.waitForBudget(ctx, indexJoinHelperFreeRows-1))
+
+	// Beyond that the helper may read as much as the join has cost: every outer row counts
+	// as itself plus its inner lookup.
+	join.outerRowsRead.Add(1000)
+	budget := int64(indexJoinHelperFreeRows + 1000*(1+fallbackLookupCost))
+	require.Equal(t, budget, p.budget())
+	require.True(t, p.waitForBudget(ctx, budget-1))
+
+	// At its budget the helper waits until the outer worker has read more.
+	waiting := make(chan bool)
+	go func() { waiting <- p.waitForBudget(ctx, budget) }()
+	select {
+	case <-waiting:
+		require.Fail(t, "the helper did not wait for its budget")
+	case <-time.After(50 * time.Millisecond):
+	}
+	join.outerRowsRead.Add(1)
+	p.wake()
+	require.True(t, <-waiting)
+
+	// The outer side is a chain of index joins: their work counts, and a waiting helper
+	// notices it although only its own join wakes it.
+	bottom := newJoin()
+	middle := newJoin(bottom)
+	top := newJoin(middle)
+	p = newIndexJoinHelperPace(top)
+	require.Len(t, p.outerRows, 3)
+	go func() { waiting <- p.waitForBudget(ctx, indexJoinHelperFreeRows) }()
+	select {
+	case <-waiting:
+		require.Fail(t, "the helper did not wait for its budget")
+	case <-time.After(50 * time.Millisecond):
+	}
+	bottom.outerRowsRead.Add(1)
+	require.True(t, <-waiting)
+	require.EqualValues(t, indexJoinHelperFreeRows+1+fallbackLookupCost, p.budget())
+
+	// A helper is given up when the outer worker has ended, whether it is waiting or not.
+	p = newIndexJoinHelperPace(newJoin())
+	go func() { waiting <- p.waitForBudget(ctx, indexJoinHelperFreeRows) }()
+	close(p.outerDone)
+	require.False(t, <-waiting)
+	require.False(t, p.waitForBudget(ctx, 0))
+
+	// The end of the statement ends a waiting helper.
+	p = newIndexJoinHelperPace(newJoin())
+	cancelCtx, cancel := context.WithCancel(ctx)
+	go func() { waiting <- p.waitForBudget(cancelCtx, indexJoinHelperFreeRows) }()
+	cancel()
+	require.False(t, <-waiting)
 }

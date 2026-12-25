@@ -311,8 +311,18 @@ func constructIndexJoinStatic(
 		innerJoinKeys, outerJoinKeys, isNullEQ, _ = p.GetJoinKeys()
 	}
 	chReqProps := make([]*property.PhysicalProperty, 2)
+	outerExpectedCnt := physicalop.CalcChildExpectedCnt(p.SCtx(), prop.ExpectedCnt, !prop.IsSortItemEmpty(), outerStats.RowCount, p.StatsInfo().RowCount)
+	if outerExpectedCnt == math.MaxFloat64 && indexJoinHelperOrdered(prop) && p.SCtx().GetSessionVars().EnableAdaptivePlan {
+		// The join is estimated to return fewer rows than the parent wants, so the outer side
+		// is expected to be read to its end and its requirement loses the early stop. That
+		// estimate is the one the helper exists to guard against: an ordered join below would
+		// not be recognised as running under an early-stopping parent. Keep a finite count
+		// that is no smaller than the outer estimate (so costs do not change) and no smaller
+		// than what the parent needs (a lower bound on what the outer side must return).
+		outerExpectedCnt = max(prop.ExpectedCnt, outerStats.RowCount)
+	}
 	chReqProps[outerIdx] = &property.PhysicalProperty{TaskTp: property.RootTaskType,
-		ExpectedCnt:       physicalop.CalcChildExpectedCnt(p.SCtx(), prop.ExpectedCnt, !prop.IsSortItemEmpty(), outerStats.RowCount, p.StatsInfo().RowCount),
+		ExpectedCnt:       outerExpectedCnt,
 		SortItems:         prop.SortItems,
 		CTEProducerStatus: prop.CTEProducerStatus,
 		NoCopPushDown:     prop.NoCopPushDown,
@@ -352,7 +362,105 @@ func constructIndexJoinStatic(
 		FromDecorrelatedApply: p.FromDecorrelatedApply && outerIdx == 0,
 	}.Init(p.SCtx(), p.StatsInfo().ScaleByExpectCnt(p.SCtx().GetSessionVars(), prop.ExpectedCnt), p.QueryBlockOffset(), chReqProps...)
 	join.SetSchema(p.Schema())
+	join.HelperPlan = buildIndexJoinHelperPlan(p, prop, outerIdx)
+	// The eager helper and the fallback rest on the helper rows being an upper bound on the
+	// rows the join returns. That holds for an inner join only: a semi or anti join returns
+	// outer rows whatever the size of its inner side, and so does an outer join.
+	if join.HelperPlan != nil && (!indexJoinHelperOrdered(prop) || joinType != base.InnerJoin) {
+		join.HelperLazy = true
+		join.HelperInnerRows = join.HelperPlan.StatsInfo().RowCount
+	} else if join.HelperPlan != nil {
+		join.FallbackPlan = buildIndexJoinFallbackPlan(p, prop, outerIdx)
+		for _, item := range prop.SortItems {
+			join.HelperSortCols = append(join.HelperSortCols, item.Col)
+			join.HelperSortDesc = append(join.HelperSortDesc, item.Desc)
+		}
+		join.HelperExpectedCnt = prop.ExpectedCnt
+		join.HelperOuterRows = outerStats.RowCount
+	}
 	return []base.PhysicalPlan{join}
+}
+
+// indexJoinHelperOrdered reports whether the join's outer side is read in a required order
+// under an early-stopping parent. How many outer rows such a join reads depends on how many
+// of them find a match, which is exactly what a wrong inner estimate gets wrong.
+func indexJoinHelperOrdered(prop *property.PhysicalProperty) bool {
+	return !prop.IsSortItemEmpty() && prop.ExpectedCnt < math.MaxFloat64/2
+}
+
+// buildIndexJoinHelperPlan (PROTOTYPE) returns a standalone plan of the inner side of an
+// index join, which gives the executor a second way to answer the lookups. It is attached
+// when tidb_enable_adaptive_plan is on. For an ordered join under an early-stopping parent
+// the executor starts it with the join; for any other join it starts it only when the outer
+// side proves large (see PhysicalIndexJoin.HelperLazy).
+func buildIndexJoinHelperPlan(p *logicalop.LogicalJoin, prop *property.PhysicalProperty, outerIdx int) base.PhysicalPlan {
+	// The join's own row estimate is deliberately not consulted: an underestimated inner
+	// side (the case the helper exists for) makes the join look smaller than the limit.
+	p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBEnableAdaptivePlan)
+	if !p.SCtx().GetSessionVars().EnableAdaptivePlan {
+		return nil
+	}
+	helperProp := &property.PhysicalProperty{TaskTp: property.RootTaskType, ExpectedCnt: math.MaxFloat64,
+		CTEProducerStatus: prop.CTEProducerStatus, NoCopPushDown: prop.NoCopPushDown}
+	t, err := physicalop.FindBestTask(p.Children()[1-outerIdx], helperProp)
+	if err != nil || t == nil || t.Invalid() {
+		return nil
+	}
+	// The plan carries state the plan cache does not clone.
+	p.SCtx().GetSessionVars().StmtCtx.SetSkipPlanCache("index join helper scan prototype")
+	return t.ConvertToRootTask(p.SCtx()).Plan()
+}
+
+// buildIndexJoinFallbackPlan (PROTOTYPE) returns an unordered plan of the whole join that is
+// an index join in the opposite direction: the helper's side drives and the ordered side is
+// looked up. The join hint is overridden while it is built, and the property uses an
+// ExpectedCnt that no other request uses so that the forced plan is not reused elsewhere.
+func buildIndexJoinFallbackPlan(p *logicalop.LogicalJoin, prop *property.PhysicalProperty, outerIdx int) base.PhysicalPlan {
+	saved := p.PreferJoinType
+	if outerIdx == 0 {
+		p.PreferJoinType = h.PreferLeftAsINLJInner
+	} else {
+		p.PreferJoinType = h.PreferRightAsINLJInner
+	}
+	defer func() { p.PreferJoinType = saved }()
+	fallbackProp := &property.PhysicalProperty{TaskTp: property.RootTaskType, ExpectedCnt: math.MaxFloat64 / 2,
+		CTEProducerStatus: prop.CTEProducerStatus, NoCopPushDown: prop.NoCopPushDown}
+	t, err := physicalop.FindBestTask(p, fallbackProp)
+	if err != nil || t == nil || t.Invalid() {
+		// The opposite direction cannot be an index join (e.g. no usable index, or a
+		// conflicting hint).
+		return nil
+	}
+	fallback := t.ConvertToRootTask(p.SCtx()).Plan()
+	if !indexJoinFallbackLooksUpByAllKeys(fallback, len(p.EqualConditions)) {
+		return nil
+	}
+	return fallback
+}
+
+// indexJoinFallbackLooksUpByAllKeys reports whether plan is an index join whose lookups use
+// every equal condition of the join. The executor switches to the fallback on the premise
+// that it costs one selective lookup per helper row. An index hint on the ordered side can
+// leave it an index that serves only some of the join keys; each lookup then reads a large
+// part of that index, and the fallback is far more expensive than the scan it replaces.
+func indexJoinFallbackLooksUpByAllKeys(plan base.PhysicalPlan, equalConds int) bool {
+	for {
+		proj, ok := plan.(*physicalop.PhysicalProjection)
+		if !ok {
+			break
+		}
+		plan = proj.Children()[0]
+	}
+	var join *physicalop.PhysicalIndexJoin
+	switch x := plan.(type) {
+	case *physicalop.PhysicalIndexJoin:
+		join = x
+	case *physicalop.PhysicalIndexHashJoin:
+		join = &x.PhysicalIndexJoin
+	case *physicalop.PhysicalIndexMergeJoin:
+		join = &x.PhysicalIndexJoin
+	}
+	return join != nil && len(join.InnerJoinKeys) == equalConds
 }
 
 // completePhysicalIndexJoin

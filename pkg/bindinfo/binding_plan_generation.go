@@ -541,6 +541,7 @@ var exploreVars = map[string]exploreVar{
 	vardef.TiDBOptEnableNoDecorrelateInSelect:   switchVar(vardef.DefOptEnableNoDecorrelateInSelect, func(v *variable.SessionVars) *bool { return &v.EnableNoDecorrelateInSelect }),
 	vardef.TiDBOptEnableSemiJoinRewrite:         switchVar(vardef.DefOptEnableSemiJoinRewrite, func(v *variable.SessionVars) *bool { return &v.EnableSemiJoinRewrite }),
 	vardef.TiDBOptEnableAlternativeLogicalPlans: switchVar(vardef.DefOptEnableAlternativeLogicalPlans, func(v *variable.SessionVars) *bool { return &v.EnableAlternativeLogicalPlans }),
+	vardef.TiDBEnableAdaptivePlan:               switchVar(vardef.DefTiDBEnableAdaptivePlan, func(v *variable.SessionVars) *bool { return &v.EnableAdaptivePlan }),
 
 	// tidb_opt_always_keep_join_key is recorded as relevant but deliberately not explored: it
 	// changes which join conditions the plan keeps, and the hints of a generated binding cannot

@@ -311,6 +311,23 @@ func (op *PhysicalIndexJoin) CloneForPlanCache(newCtx base.PlanContext) (base.Pl
 	cloned.CompareFilters = op.CompareFilters.cloneForPlanCache()
 	cloned.OuterHashKeys = utilfuncp.CloneColumnsForPlanCache(op.OuterHashKeys, nil)
 	cloned.InnerHashKeys = utilfuncp.CloneColumnsForPlanCache(op.InnerHashKeys, nil)
+	if op.HelperPlan != nil {
+		HelperPlan, ok := op.HelperPlan.CloneForPlanCache(newCtx)
+		if !ok {
+			return nil, false
+		}
+		cloned.HelperPlan = HelperPlan.(base.PhysicalPlan)
+	}
+	if op.FallbackPlan != nil {
+		FallbackPlan, ok := op.FallbackPlan.CloneForPlanCache(newCtx)
+		if !ok {
+			return nil, false
+		}
+		cloned.FallbackPlan = FallbackPlan.(base.PhysicalPlan)
+	}
+	cloned.HelperSortCols = utilfuncp.CloneColumnsForPlanCache(op.HelperSortCols, nil)
+	cloned.HelperSortDesc = make([]bool, len(op.HelperSortDesc))
+	copy(cloned.HelperSortDesc, op.HelperSortDesc)
 	return cloned, true
 }
 
@@ -453,6 +470,13 @@ func (op *PhysicalIndexLookUpReader) CloneForPlanCache(newCtx base.PlanContext) 
 	cloned.PushedLimit = op.PushedLimit.Clone()
 	cloned.CommonHandleCols = utilfuncp.CloneColumnsForPlanCache(op.CommonHandleCols, nil)
 	cloned.PlanPartInfo = op.PlanPartInfo.CloneForPlanCache()
+	if op.Helper != nil {
+		Helper, ok := op.Helper.cloneForPlanCache(newCtx)
+		if !ok {
+			return nil, false
+		}
+		cloned.Helper = Helper
+	}
 	return cloned, true
 }
 
