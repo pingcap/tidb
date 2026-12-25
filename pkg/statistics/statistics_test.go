@@ -755,4 +755,23 @@ func TestScaledRealtimeCountOfPartialIndex(t *testing.T) {
 	realtimeCnt, modifyCnt = shrunk.GetScaledRealtimeAndModifyCnt(mvIdx)
 	require.Equal(t, int64(1000), realtimeCnt)
 	require.Equal(t, int64(400), modifyCnt)
+
+	// A partial index of one row in a table that had 2000 rows and has lost one: the index
+	// still has a row.
+	small := NewHistColl(1, true, 1999, 1, 1, 1)
+	oneRowIdx := &Index{
+		Histogram:         *newHist(3, 1),
+		Info:              &model.IndexInfo{ID: 3, ConditionExprString: "`b` is not null"},
+		StatsVer:          Version2,
+		StatsLoadedStatus: NewStatsFullLoadStatus(),
+	}
+	small.SetIdx(3, oneRowIdx)
+	small.SetCol(1, &Column{
+		Histogram:         *newHist(1, 2000),
+		Info:              &model.ColumnInfo{ID: 1},
+		StatsVer:          Version2,
+		StatsLoadedStatus: NewStatsFullLoadStatus(),
+	})
+	realtimeCnt, _ = small.GetScaledRealtimeAndModifyCnt(oneRowIdx)
+	require.Equal(t, int64(1), realtimeCnt)
 }

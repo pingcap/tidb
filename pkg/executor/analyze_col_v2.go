@@ -139,6 +139,9 @@ func (e *AnalyzeColumnsExecV2) analyzeColumnsPushDownV2(ctx context.Context, gp 
 // column that is not analyzed): such an index keeps statistics built from every row.
 func (e *AnalyzeColumnsExecV2) markPartialIndexSamples(samples statistics.WeightedRowSampleHeap) [][]bool {
 	marks := make([][]bool, len(e.indexes))
+	failpoint.Inject("mockPartialIndexConditionNotEvaluated", func() {
+		failpoint.Return(marks)
+	})
 	if e.schemaForVirtualColEval == nil || e.schemaForVirtualColEval.Len() < len(e.colsInfo) {
 		return marks
 	}
@@ -467,11 +470,13 @@ func (e *AnalyzeColumnsExecV2) buildSamplingStats(
 		channel.Clear(buildResultChan)
 		return 0, nil, nil, nil, nil, indexPushedDownResult.err
 	}
+	e.indexScanHists = make([]*statistics.Histogram, len(e.indexes))
 	for _, offset := range indexesWithVirtualColOffsets {
 		if e.keepsSampledIndexNDV(offset) {
 			continue
 		}
 		ret := indexPushedDownResult.results[e.indexes[offset].ID]
+		e.indexScanHists[offset] = ret.Ars[0].Hist[0]
 		rootRowCollector.Base().NullCount[colLen+offset] = ret.Count
 		rootRowCollector.Base().FMSketches[colLen+offset] = ret.Ars[0].Fms[0]
 	}
@@ -856,6 +861,8 @@ workLoop:
 				totalBuffered = 0
 			}
 			var collector *statistics.SampleCollector
+			// scanHist is set for a partial index whose samples are the ones its condition accepts.
+			var scanHist *statistics.Histogram
 			if task.isColumn {
 				if e.colsInfo[task.slicePos].IsGenerated() && !e.colsInfo[task.slicePos].GeneratedStored {
 					hists[task.slicePos] = nil
@@ -922,17 +929,12 @@ workLoop:
 				// must not take part in its statistics: they would fill the histogram
 				// with keys the index does not have.
 				inIndex := e.partialIndexSamples[task.slicePos-colLen]
-				sampleInIndexCnt, sampleNullKeyCnt := 0, 0
 			indexSampleCollectLoop:
 				for i, row := range task.rootRowCollector.Base().Samples {
-					if inIndex != nil {
-						if !inIndex[i] {
-							continue
-						}
-						sampleInIndexCnt++
+					if inIndex != nil && !inIndex[i] {
+						continue
 					}
 					if len(idx.Columns) == 1 && row.Columns[idx.Columns[0].Offset].IsNull() {
-						sampleNullKeyCnt++
 						continue
 					}
 					b := make([]byte, 0, 8)
@@ -975,32 +977,18 @@ workLoop:
 					TotalSize: task.rootRowCollector.Base().TotalSizes[task.slicePos],
 					MemSize:   collectorMemSize,
 				}
-				if inIndex != nil && sampleNum > 0 {
-					// The rows of the index are the share of the table that the samples
-					// show the condition accepts. NullCount comes from a scan of the index,
-					// so it already counts the rows of the index only and is not scaled.
-					tableRows := float64(task.rootRowCollector.Base().Count)
-					if len(idx.Columns) == 1 {
-						// The samples with a NULL key are set apart above, so the others give
-						// the rows with a key directly. Subtracting the exact NULL count from
-						// an estimate of all the rows of the index could leave fewer rows than
-						// the samples that have a key, or none.
-						collector.Count = int64(tableRows * float64(sampleInIndexCnt-sampleNullKeyCnt) / float64(sampleNum))
-					} else {
-						collector.Count = int64(tableRows*float64(sampleInIndexCnt)/float64(sampleNum)) - collector.NullCount
+				if inIndex != nil {
+					// The scan of the index that gave its distinct value count and its NULL
+					// count also counted its entries, so the rows of the histogram are not
+					// derived from the share of the samples that the condition accepts:
+					// that share moves from one ANALYZE to the next, and a small index
+					// can miss every sample. A sample taken after the scan can be a row the
+					// scan did not see.
+					scanHist = e.indexScanHists[task.slicePos-colLen]
+					intest.Assert(scanHist != nil, "a partial index whose condition is evaluated takes the counts of its scan")
+					if scanHist != nil {
+						collector.Count = max(int64(scanHist.TotalRowCount()), int64(len(sampleItems)))
 					}
-					// The rows with a key are at most the rows of the table without the
-					// rows of the index that have a NULL key, which are counted exactly:
-					// when the samples hold a larger share of the keys than the table
-					// does, the estimate above would add up to more rows than there are.
-					collector.Count = min(collector.Count, max(task.rootRowCollector.Base().Count-collector.NullCount, 0))
-					// Each sample with a key is a row of the index, and so is each distinct
-					// key that the scan of the index found: the histogram is not built with
-					// fewer rows than these. When no sample has a key there is nothing to
-					// build a histogram from, and the index is saved with its distinct
-					// value count only; estimates on it are then made as for an index
-					// that has no statistics.
-					collector.Count = max(collector.Count, int64(len(sampleItems)), collector.FMSketch.NDV())
 				}
 			}
 			if task.isColumn && collectors != nil {
@@ -1020,6 +1008,13 @@ workLoop:
 				resultCh <- err
 				releaseCollectorMemory()
 				continue
+			}
+			if scanHist != nil && scanHist.Len() > 0 && hist.Len() == 0 && topn.Num() == 0 {
+				// No sample is in the index although it has entries, so there is no key to
+				// build buckets from. Keep what the scan found: one bucket that spans the
+				// keys of the index and holds its entries.
+				last := scanHist.Len() - 1
+				hist.AppendBucket(scanHist.GetLower(0), scanHist.GetUpper(last), scanHist.Buckets[last].Count, scanHist.Buckets[last].Repeat)
 			}
 			finalMemSize := hist.MemoryUsage() + topn.MemoryUsage()
 			e.memTracker.Consume(finalMemSize)

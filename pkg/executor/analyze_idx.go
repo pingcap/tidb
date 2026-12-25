@@ -250,9 +250,12 @@ func (e *AnalyzeIndexExec) buildStatsFromResult(killerCtx context.Context, resul
 	return hist, cms, fms, topn, nil
 }
 
-func (e *AnalyzeIndexExec) buildSimpleStats(killerCtx context.Context, ranges []*ranger.Range, considerNull bool) (fms *statistics.FMSketch, nullHist *statistics.Histogram, err error) {
+// buildSimpleStats reads the index for its distinct value count. hist is the histogram of the
+// entries in ranges: with the single bucket that is asked for, it holds their number and their
+// lowest and highest keys. nullHist counts the entries with a NULL key when considerNull is set.
+func (e *AnalyzeIndexExec) buildSimpleStats(killerCtx context.Context, ranges []*ranger.Range, considerNull bool) (hist *statistics.Histogram, fms *statistics.FMSketch, nullHist *statistics.Histogram, err error) {
 	if err = e.open(killerCtx, ranges, considerNull); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	defer func() {
 		err1 := closeAll(e.result, e.countNullRes)
@@ -260,17 +263,20 @@ func (e *AnalyzeIndexExec) buildSimpleStats(killerCtx context.Context, ranges []
 			err = err1
 		}
 	}()
-	_, _, fms, _, err = e.buildStatsFromResult(killerCtx, e.result, false)
+	hist, _, fms, _, err = e.buildStatsFromResult(killerCtx, e.result, false)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	if e.countNullRes != nil {
 		nullHist, _, _, _, err := e.buildStatsFromResult(killerCtx, e.countNullRes, false)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if l := nullHist.Len(); l > 0 {
-			return fms, nullHist, nil
+			return hist, fms, nullHist, nil
 		}
 	}
-	return fms, nil, nil
+	return hist, fms, nil, nil
 }
 
 // killerCtx should come from AnalyzeExec.buildAnalyzeKillCtx for the same
@@ -285,14 +291,20 @@ func analyzeIndexNDVPushDown(killerCtx context.Context, idxExec *AnalyzeIndexExe
 	if len(idxExec.idxInfo.Columns) == 1 {
 		ranges = ranger.FullNotNullRange()
 	}
-	fms, nullHist, err := idxExec.buildSimpleStats(killerCtx, ranges, len(idxExec.idxInfo.Columns) == 1)
+	scanHist, fms, nullHist, err := idxExec.buildSimpleStats(killerCtx, ranges, len(idxExec.idxInfo.Columns) == 1)
 	if err != nil {
 		return &statistics.AnalyzeResults{Err: err, Job: idxExec.job}
 	}
+	// The histogram gives the ID of the index. When the index has entries in ranges, it is the
+	// one of the scan: a bucket with their number and their lowest and highest keys.
+	hist := statistics.NewHistogram(idxExec.idxInfo.ID, 0, 0, statistics.Version1, types.NewFieldType(mysql.TypeBlob), 0, 0)
+	if scanHist != nil && scanHist.Len() > 0 {
+		scanHist.ID = idxExec.idxInfo.ID
+		hist = scanHist
+	}
 	result := &statistics.AnalyzeResult{
-		Fms: []*statistics.FMSketch{fms},
-		// We use histogram to get the Index's ID.
-		Hist:    []*statistics.Histogram{statistics.NewHistogram(idxExec.idxInfo.ID, 0, 0, statistics.Version1, types.NewFieldType(mysql.TypeBlob), 0, 0)},
+		Fms:     []*statistics.FMSketch{fms},
+		Hist:    []*statistics.Histogram{hist},
 		IsIndex: 1,
 	}
 	r := &statistics.AnalyzeResults{
