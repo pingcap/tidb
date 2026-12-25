@@ -1365,14 +1365,13 @@ func TestIssue41014(t *testing.T) {
 	tk.MustQuery("explain format='brief' select count(distinct tai1.aid) as cb from tai1 inner join tai2 on tai1.rid = tai2.rid where lower(prilan)  LIKE LOWER('%python%');").Check(
 		testkit.Rows("HashAgg 1.00 root  funcs:count(distinct test.tai1.aid)->Column#10",
 			"└─HashJoin 9990.00 root  inner join, equal:[eq(test.tai2.rid, test.tai1.rid)]",
-			"  ├─Selection(Build) 8000.00 root  like(lower(test.tai2.prilan), \"%python%\", 92)",
-			"  │ └─Projection 10000.00 root  test.tai2.rid, lower(test.tai2.prilan)",
-			"  │   └─TableReader 9990.00 root  data:Selection",
-			"  │     └─Selection 9990.00 cop[tikv]  not(isnull(test.tai2.rid))",
-			"  │       └─TableFullScan 10000.00 cop[tikv] table:tai2 keep order:false, stats:pseudo",
-			"  └─TableReader(Probe) 9990.00 root  data:Selection",
-			"    └─Selection 9990.00 cop[tikv]  not(isnull(test.tai1.rid))",
-			"      └─TableFullScan 10000.00 cop[tikv] table:tai1 keep order:false, stats:pseudo"))
+			"  ├─TableReader(Build) 9990.00 root  data:Selection",
+			"  │ └─Selection 9990.00 cop[tikv]  not(isnull(test.tai1.rid))",
+			"  │   └─TableFullScan 10000.00 cop[tikv] table:tai1 keep order:false, stats:pseudo",
+			"  └─Projection(Probe) 10000.00 root  test.tai2.rid, lower(test.tai2.prilan)",
+			"    └─TableReader 7992.00 root  data:Selection",
+			"      └─Selection 7992.00 cop[tikv]  like(lower(test.tai2.prilan), \"%python%\", 92), not(isnull(test.tai2.rid))",
+			"        └─TableFullScan 10000.00 cop[tikv] table:tai2 keep order:false, stats:pseudo"))
 	tk.MustQuery("select count(distinct tai1.aid) as cb from tai1 inner join tai2 on tai1.rid = tai2.rid where lower(prilan)  LIKE LOWER('%python%');").Check(
 		testkit.Rows("0"))
 }
@@ -1679,20 +1678,21 @@ func TestDisaggregatedTiFlashGeneratedColumn(t *testing.T) {
 				if strings.Contains(sql, "count") {
 					require.True(t, aggPushdownTiFlash)
 				}
-			} else {
-				// Can generate tiflash plan, but Agg/Selection cannot push down to tiflash.
-				//require.True(t, genTiFlashPlan)
-				require.False(t, selectionPushdownTiFlash)
+			} else if genTiFlashPlan {
+				// lower(c2) is rewritten to the expression index's hidden column for
+				// the TiKV index path; a TiFlash plan computes that column from c2, so
+				// Agg/Selection still push down to TiFlash.
+				require.True(t, selectionPushdownTiFlash)
 				if strings.Contains(sql, "count") {
-					require.False(t, aggPushdownTiFlash)
+					require.True(t, aggPushdownTiFlash)
 				}
 			}
 		}
 	}
 
 	test2 := func() {
-		// Can generate tiflash plan when select generated column.
-		// But Agg cannot push down to tiflash.
+		// Can generate tiflash plan when select generated column, and TiFlash
+		// computes c2 = lower(c1), so Agg can push down to tiflash too.
 		sqls := []string{
 			"explain select * from t1;",
 			"explain select c2 from t1;",
@@ -1713,7 +1713,7 @@ func TestDisaggregatedTiFlashGeneratedColumn(t *testing.T) {
 			}
 			require.True(t, genTiFlashPlan)
 			if strings.Contains(sql, "count") {
-				require.False(t, aggPushdownTiFlash)
+				require.True(t, aggPushdownTiFlash)
 			}
 		}
 	}
@@ -1734,6 +1734,27 @@ func TestDisaggregatedTiFlashGeneratedColumn(t *testing.T) {
 	test1(true)
 	test1(false)
 	test2()
+
+	// A condition TiFlash can't evaluate but TiKV can (field) stays at root as a
+	// condition of the scan and references c2,
+	// so the Projection that computes c2 above the scan is kept. The MPP task must
+	// still convert to a root task with that Projection under the reader.
+	tk.MustExec("set tidb_isolation_read_engines = 'tiflash'")
+	tk.MustExec("set tidb_allow_tiflash_cop = OFF")
+	defer tk.MustExec("set tidb_allow_tiflash_cop = default")
+	rows := tk.MustQuery("explain format = 'brief' select c1 from t1 where field(c2, 'abc') = 1").Rows()
+	var rootSel, tiflashProj bool
+	for _, row := range rows {
+		line := fmt.Sprintf("%v", row)
+		if strings.Contains(line, "Selection") && strings.Contains(line, "root") && strings.Contains(line, "field(test.t1.c2") {
+			rootSel = true
+		}
+		if strings.Contains(line, "Projection") && strings.Contains(line, "tiflash") && strings.Contains(line, "lower(test.t1.c1)->test.t1.c2") {
+			tiflashProj = true
+		}
+	}
+	require.True(t, rootSel, "%v", rows)
+	require.True(t, tiflashProj, "%v", rows)
 }
 
 func TestMppStoreCntWithErrors(t *testing.T) {
@@ -1811,11 +1832,20 @@ func TestMPP47766(t *testing.T) {
 	err := domain.GetDomain(tk.Session()).DDLExecutor().UpdateTableReplicaInfo(tk.Session(), tb.Meta().ID, true)
 	require.NoError(t, err)
 	tk.MustQuery("explain select date(test_time), count(1) as test_date from `traces` group by 1").Check(testkit.Rows(
-		"Projection_4 8000.00 root  test.traces.test_time_gen->Column#6, Column#5",
-		"└─HashAgg_8 8000.00 root  group by:test.traces.test_time_gen, funcs:count(1)->Column#5, funcs:firstrow(test.traces.test_time_gen)->test.traces.test_time_gen",
-		"  └─TableReader_20 10000.00 root  MppVersion: 3, data:ExchangeSender_19",
-		"    └─ExchangeSender_19 10000.00 mpp[tiflash]  ExchangeType: PassThrough",
-		"      └─TableFullScan_18 10000.00 mpp[tiflash] table:traces keep order:false, stats:pseudo"))
+		"TableReader_57 8000.00 root  MppVersion: 3, data:ExchangeSender_56",
+		"└─ExchangeSender_56 8000.00 mpp[tiflash]  ExchangeType: PassThrough",
+		"  └─Projection_5 8000.00 mpp[tiflash]  test.traces.test_time_gen->Column#6, Column#5",
+		"    └─Projection_52 8000.00 mpp[tiflash]  Column#5, test.traces.test_time_gen",
+		"      └─HashAgg_53 8000.00 mpp[tiflash]  group by:test.traces.test_time_gen, funcs:sum(Column#11)->Column#5, funcs:firstrow(test.traces.test_time_gen)->test.traces.test_time_gen",
+		"        └─ExchangeReceiver_55 8000.00 mpp[tiflash]  ",
+		"          └─ExchangeSender_54 8000.00 mpp[tiflash]  ExchangeType: HashPartition, Compression: FAST, Hash Cols: [name: test.traces.test_time_gen, collate: binary]",
+		"            └─HashAgg_50 8000.00 mpp[tiflash]  group by:test.traces.test_time_gen, funcs:count(1)->Column#11",
+		"              └─Projection_35 10000.00 mpp[tiflash]  date(test.traces.test_time)->test.traces.test_time_gen",
+		"                └─TableFullScan_34 10000.00 mpp[tiflash] table:traces keep order:false, stats:pseudo"))
+	// The virtual column is computed in TiFlash, so the whole aggregation is MPP.
+	tk.MustExec("insert into traces (test_time) values ('2026-01-01 10:00:00'), ('2026-01-01 11:00:00'), ('2026-01-02 09:00:00')")
+	tk.MustQuery("select date(test_time), count(1) as test_date from `traces` group by 1 order by 1").Check(testkit.Rows(
+		"2026-01-01 2", "2026-01-02 1"))
 	tk.MustQuery("explain select /*+ read_from_storage(tiflash[traces]) */ date(test_time) as test_date, count(1) from `traces` group by 1").
 		Check(testkit.Rows(
 			"TableReader_31 8000.00 root  MppVersion: 3, data:ExchangeSender_30",
