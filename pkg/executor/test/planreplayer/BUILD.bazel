@@ -17,6 +17,7 @@ go_test(
         "//pkg/objstore/storeapi",
         "//pkg/parser/auth",
         "//pkg/planner/extstore",
+        "//pkg/sessionctx/vardef",
         "//pkg/testkit",
         "//pkg/testkit/testsetup",
         "//pkg/util/replayer",
