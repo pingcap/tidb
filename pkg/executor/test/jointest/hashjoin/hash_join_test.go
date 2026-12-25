@@ -1411,8 +1411,15 @@ func TestOrderPreservingHashJoinRejected(t *testing.T) {
 			sql:  "select /*+ hash_join(probe, build) */ probe.b from probe join build on probe.a = build.a order by probe.b limit 10",
 		},
 		{
+			// The 40 build rows themselves fit in this quota; their hash table, which
+			// keeps about 48 more bytes for each row, does not.
+			name: "hash table of the build side over the memory quota",
+			prep: "set @@tidb_mem_quota_query = 1500",
+			sql:  "select /*+ hash_join(probe, build) */ probe.b from probe join build on probe.a = build.a order by probe.b limit 10",
+		},
+		{
 			// Without a limit the probe side is read to the end anyway, so there is
-			// nothing to gain from giving up probe parallelism.
+			// nothing to gain from keeping its order.
 			name: "no limit",
 			sql:  "select /*+ hash_join(probe, build) */ probe.b from probe join build on probe.a = build.a order by probe.b",
 		},
@@ -1436,8 +1443,9 @@ func TestOrderPreservingHashJoinRejected(t *testing.T) {
 }
 
 // TestOrderPreservingHashJoinOuterBuild makes sure a build side that is also the outer
-// side keeps emitting all of its unmatched rows: that scan is split across Concurrency
-// workers, while an order-preserving join only runs one of them.
+// side is never planned as an order-preserving join and keeps emitting all of its
+// unmatched rows: those rows come from a scan of the row table after probing is over,
+// which does not follow the probe order.
 func TestOrderPreservingHashJoinOuterBuild(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)

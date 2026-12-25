@@ -111,9 +111,10 @@ func getHashJoins(super base.LogicalPlan, prop *property.PhysicalProperty) (join
 	ge, p := base.GetGEAndLogicalOp[*logicalop.LogicalJoin](super)
 
 	// A hash join normally promises no order, but it can deliver the order of its probe
-	// side: with a single probe worker the joined rows leave the operator in probe-row
-	// order. canKeepProbeOrder decides whether that is admissible here; when it is not,
-	// this join cannot satisfy prop at all and we bail out just like an ordinary hash join.
+	// side: the executor probes on all of its workers and returns the results in the
+	// order the probe chunks were fetched. canKeepProbeOrder decides whether that is
+	// admissible here; when it is not, this join cannot satisfy prop at all and we bail
+	// out just like an ordinary hash join.
 	keepProbeOrder, probeIsLeft := false, false
 	if !prop.IsSortItemEmpty() {
 		keepProbeOrder, probeIsLeft = canKeepProbeOrder(ge, super, p, prop)
@@ -227,12 +228,22 @@ func getHashJoins(super base.LogicalPlan, prop *property.PhysicalProperty) (join
 	return
 }
 
+// hashJoinV2BuildRowOverhead is the memory hash join v2 keeps for a build row on top of
+// the row's data: the next-row pointer in the row, its hash value, its start offset and
+// its valid-key position in the row table segment (8 bytes each), and its slot in the
+// hash table, whose length is rounded up to a power of two (8 to 16 bytes).
+const hashJoinV2BuildRowOverhead = 48
+
 // canKeepProbeOrder reports whether an order-preserving hash join may be generated for
 // prop, and if so whether the probe side has to be the left child.
 //
-// A hash join delivers its joined rows in probe-row order as long as (a) exactly one probe
-// worker runs, (b) every output row is produced while probing, and (c) the probe walks its
-// rows once, emitting each row's output before moving on.
+// A hash join delivers its joined rows in probe-row order as long as (a) the results of
+// the probe chunks are returned in the order the chunks were fetched, whichever probe
+// worker handled them, (b) every output row is produced while probing, and (c) the probe
+// walks the rows of a chunk once, emitting each row's output before moving on.
+//
+// Requirement (a) is met by the executor: the probe workers run in parallel and
+// HashJoinCtxV2.orderedResultQueue hands their results to the parent in fetch order.
 //
 // Requirement (b) rules out any build side that is also the outer side: those joins emit
 // their unmatched build rows from the row table once probing is over, appending them after
@@ -260,10 +271,10 @@ func getHashJoins(super base.LogicalPlan, prop *property.PhysicalProperty) (join
 func canKeepProbeOrder(ge base.GroupExpression, super base.LogicalPlan, p *logicalop.LogicalJoin, prop *property.PhysicalProperty) (keep bool, probeIsLeft bool) {
 	if prop.ExpectedCnt >= p.StatsInfo().RowCount {
 		// The parent wants every row, so the probe side has to be read to the end either
-		// way and serializing it buys nothing - a parallel probe under a Sort is at least
-		// as good, and the enforcer path enumerates exactly that. Only a parent that stops
-		// early, which is the same condition that shrinks the probe side's ExpectedCnt in
-		// adjustStatsAndGetJoin, makes the trade worthwhile.
+		// way and keeping its order buys nothing, while the join gives up spilling for it.
+		// The enforcer path enumerates an ordinary hash join under a Sort for this case.
+		// Only a parent that stops early, which is the same condition that shrinks the
+		// probe side's ExpectedCnt in adjustStatsAndGetJoin, makes the trade worthwhile.
 		return false, false
 	}
 	sessVars := p.SCtx().GetSessionVars()
@@ -303,14 +314,14 @@ func canKeepProbeOrder(ge base.GroupExpression, super base.LogicalPlan, p *logic
 	}
 	// An order-preserving join cannot spill, because spilled partitions are probed after
 	// the rest. Where an ordinary hash join would spill and finish, this one exceeds the
-	// memory quota. So it is not offered when the build side alone is estimated not to
-	// fit in the quota.
+	// memory quota. So it is not offered when the hash table of the build side alone is
+	// estimated not to fit in the quota.
 	buildStats, buildSchema := rightStats, rightSchema
 	if !fromLeft {
 		buildStats, buildSchema = leftStats, leftSchema
 	}
 	if quota := sessVars.MemQuotaQuery; quota > 0 && buildStats != nil &&
-		buildStats.RowCount*getAvgRowSize(buildStats, buildSchema.Columns) > float64(quota) {
+		buildStats.RowCount*(getAvgRowSize(buildStats, buildSchema.Columns)+hashJoinV2BuildRowOverhead) > float64(quota) {
 		return false, false
 	}
 	return true, fromLeft
@@ -366,8 +377,8 @@ func getHashJoin(ge base.GroupExpression, p *logicalop.LogicalJoin, prop *proper
 		}
 		hashJoin := physicalop.NewPhysicalHashJoin(p, innerIdx, useOuterToBuild, p.StatsInfo().ScaleByExpectCnt(p.SCtx().GetSessionVars(), prop.ExpectedCnt), chReqProps[0], chReqProps[1])
 		hashJoin.SetSchema(p.Schema())
-		// Build still runs at full concurrency; only probing is serialized, and the
-		// executor does that itself when it sees KeepProbeOrder.
+		// Build and probe both run at full concurrency; the executor restores the
+		// probe-row order itself when it sees KeepProbeOrder.
 		hashJoin.KeepProbeOrder = keepProbeOrder
 		return hashJoin
 	}
