@@ -235,3 +235,35 @@ func TestPKRangeProbeHintWarnings(t *testing.T) {
 	tk.MustQuery("explain select /*+ pk_filter(no_such_table, idx_b) */ * from t where b = 1")
 	tk.MustQuery("show warnings").CheckContain("no_such_table")
 }
+
+// A partial index bounds only the statements that imply its condition.
+func TestPKRangeProbePartialIndex(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(a int primary key, b int, c int, key idx_b(b) where c is not null)")
+	// The rows with a c are 40 to 44 for b = 4; 45 to 49 have none.
+	tk.MustExec(`insert into t with recursive s(a) as (select 1 union all select a+1 from s where a < 100)
+		select a, a div 10, if(a % 10 < 5, a, null) from s`)
+	all := testkit.Rows("40", "41", "42", "43", "44", "45", "46", "47", "48", "49")
+	withC := testkit.Rows("40", "41", "42", "43", "44")
+
+	for _, hint := range []string{"pk_filter(t)", "pk_filter(t, idx_b)", "set_var(tidb_opt_generate_pk_filter=on)"} {
+		query := "select /*+ " + hint + ", use_index(t, primary) */ a from t where b = 4"
+		require.NotContains(t, explainString(tk, query), "pk_range_probe", hint)
+		tk.MustQuery(query).Sort().Check(all)
+	}
+
+	query := "select /*+ pk_filter(t), use_index(t, primary) */ a from t where b = 4 and c is not null"
+	require.Contains(t, explainString(tk, query), "pk_range_probe(idx_b)")
+	tk.MustQuery(query).Sort().Check(withC)
+	scanRows, _ := analyzeScan(t, tk, query)
+	require.Equal(t, "5", scanRows)
+
+	// A condition on c that depends on a parameter doesn't make the index usable for a cached plan.
+	tk.MustExec("prepare stmt from 'select /*+ pk_filter(t), use_index(t, primary) */ a from t where b = ? and (c > ? or ? = 0)'")
+	tk.MustExec("set @b = 4, @c = 0, @z = 1")
+	tk.MustQuery("execute stmt using @b, @c, @z").Sort().Check(withC)
+	tk.MustExec("set @z = 0")
+	tk.MustQuery("execute stmt using @b, @c, @z").Sort().Check(all)
+}
