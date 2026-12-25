@@ -20,6 +20,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -30,6 +32,7 @@ import (
 	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
+	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/planner/extstore"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/util/replayer"
@@ -346,6 +349,26 @@ func TestPlanReplayerDumpSingle(t *testing.T) {
 	for _, file := range reader.File {
 		require.True(t, checkFileName(file.Name), file.Name)
 	}
+
+	// The dump skips the data that the user has no privilege to read.
+	tk.MustExec("create user dump_user")
+	tk.MustExec("grant insert on test.t_dump_single to dump_user")
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "dump_user", Hostname: "%"}, nil, nil, nil))
+	res = tk.MustQuery("plan replayer dump explain insert into t_dump_single values (1)")
+	tk.MustQuery("show warnings").Check(testkit.Rows(
+		"Warning 1105 plan replayer: skipped the statistics of `test`.`t_dump_single`, which require the SELECT privilege"))
+	content, err = os.ReadFile(filepath.Join(tempDir, replayer.GetPlanReplayerDirName(), requirePlanReplayerFileToken(t, res.Rows())))
+	require.NoError(t, err)
+	reader, err = zip.NewReader(bytes.NewReader(content), int64(len(content)))
+	require.NoError(t, err)
+	_, err = reader.Open("stats/test.t_dump_single.json")
+	require.ErrorIs(t, err, fs.ErrNotExist)
+
+	// The archive has no statistics to protect, so the load does not disable auto analyze.
+	loadTK := testkit.NewTestKit(t, store)
+	loadTK.MustExec("set @@global.tidb_enable_auto_analyze = ON")
+	require.NoError(t, (&executor.PlanReplayerLoadInfo{Ctx: loadTK.Session()}).Update(content))
+	loadTK.MustQuery("select @@global.tidb_enable_auto_analyze").Check(testkit.Rows("1"))
 }
 
 func TestExplainExploreReplayer(t *testing.T) {

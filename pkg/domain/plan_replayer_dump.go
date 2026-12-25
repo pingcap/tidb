@@ -32,7 +32,9 @@ import (
 	domain_metrics "github.com/pingcap/tidb/pkg/domain/metrics"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/extstore"
+	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
@@ -235,7 +237,7 @@ func DumpPlanReplayerInfo(ctx context.Context, sctx sessionctx.Context,
 	execStmts := task.ExecStmts
 	zw := zip.NewWriter(zf)
 	var records []PlanReplayerStatusRecord
-	var errMsgs []string
+	var errMsgs, skipped []string
 	sqls := make([]string, 0)
 	for _, execStmt := range task.ExecStmts {
 		sqls = append(sqls, execStmt.Text())
@@ -321,6 +323,12 @@ func DumpPlanReplayerInfo(ctx context.Context, sctx sessionctx.Context,
 	}
 
 	// Dump stats
+	for pair := range pairs {
+		if !pair.IsView && !hasPrivilege(sctx, pair.DBName, pair.TableName, mysql.SelectPriv) {
+			delete(pairs, pair)
+			skipped = append(skipped, fmt.Sprintf("skipped the statistics of `%s`.`%s`, which require the SELECT privilege", pair.DBName, pair.TableName))
+		}
+	}
 	if err = dumpStats(zw, pairs, do); err != nil {
 		return err
 	}
@@ -371,12 +379,24 @@ func DumpPlanReplayerInfo(ctx context.Context, sctx sessionctx.Context,
 		return err
 	}
 
+	// Each SQL above resets the warnings of the session, so add them at the end.
+	for _, msg := range skipped {
+		sctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("plan replayer: %s", msg))
+	}
+	errMsgs = append(errMsgs, skipped...)
 	if len(errMsgs) > 0 {
 		if err = dumpErrorMsgs(zw, errMsgs); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// hasPrivilege checks the user of the session. A capture task runs in an internal session, which has no user
+// and thus passes the check.
+func hasPrivilege(sctx sessionctx.Context, dbName, tableName string, priv mysql.PrivilegeType) bool {
+	pm := privilege.GetPrivilegeManager(sctx)
+	return pm == nil || pm.RequestVerification(sctx.GetSessionVars().ActiveRoles, dbName, tableName, "", priv)
 }
 
 func generateRecords(ctx context.Context, task *PlanReplayerDumpTask) []PlanReplayerStatusRecord {

@@ -685,17 +685,20 @@ func (e *PlanReplayerLoadInfo) Update(data []byte) error {
 			strings.Join(deniedVars, ", "),
 		))
 	}
-	// Explicitly disable auto-analyze after restore so imported stats stay stable.
-	// Users can re-enable it manually when they no longer need a frozen replay env.
-	err = disableAutoAnalyzeForPlanReplayerLoad(e.Ctx)
-	if err != nil {
-		return err
+	// The dump has no statistics if the user had no privilege to read them.
+	if len(statsFiles) > 0 {
+		// Explicitly disable auto-analyze after restore so imported stats stay stable.
+		// Users can re-enable it manually when they no longer need a frozen replay env.
+		err = disableAutoAnalyzeForPlanReplayerLoad(e.Ctx)
+		if err != nil {
+			return err
+		}
+		// Notify users that PLAN REPLAYER LOAD disables auto-analyze to keep restored stats stable, also after an error.
+		warnings = append(warnings, errors.NewNoStackErrorf(
+			"`PLAN REPLAYER LOAD` sets @@global.%s=OFF to keep restored statistics stable; re-enable it manually if needed",
+			vardef.TiDBEnableAutoAnalyze,
+		))
 	}
-	// Notify users that PLAN REPLAYER LOAD disables auto-analyze to keep restored stats stable, also after an error.
-	warnings = append(warnings, errors.NewNoStackErrorf(
-		"`PLAN REPLAYER LOAD` sets @@global.%s=OFF to keep restored statistics stable; re-enable it manually if needed",
-		vardef.TiDBEnableAutoAnalyze,
-	))
 	// build schema and table first
 	var databaseSets map[string]struct{}
 	databaseSets, err = e.createTable(z)
