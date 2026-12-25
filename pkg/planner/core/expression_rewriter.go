@@ -184,7 +184,7 @@ func buildSimpleExpr(ctx expression.BuildContext, node ast.ExprNode, opts ...exp
 	return expr, err
 }
 
-func (b *PlanBuilder) rewriteInsertOnDuplicateUpdate(ctx context.Context, exprNode ast.ExprNode, mockPlan base.LogicalPlan, insertPlan *physicalop.Insert, onDupMemo *onDuplicateExprMemo) (expression.Expression, error) {
+func (b *PlanBuilder) rewriteInsertOnDuplicateUpdate(ctx context.Context, exprNode ast.ExprNode, mockPlan base.LogicalPlan, insertPlan *physicalop.Insert, rowAliasOffsets map[int64]int, onDupMemo *onDuplicateExprMemo) (expression.Expression, error) {
 	defer b.enterMaskedValueContext()()
 	b.rewriterCounter++
 	defer func() { b.rewriterCounter-- }()
@@ -200,6 +200,7 @@ func (b *PlanBuilder) rewriteInsertOnDuplicateUpdate(ctx context.Context, exprNo
 	}
 
 	rewriter.planCtx.insertPlan = insertPlan
+	rewriter.planCtx.rowAliasOffsets = rowAliasOffsets
 	rewriter.asScalar = true
 	rewriter.allowBuildCastArray = b.allowBuildCastArray
 	if onDupMemo != nil {
@@ -339,6 +340,7 @@ func (b *PlanBuilder) getExpressionRewriter(ctx context.Context, p base.LogicalP
 	rewriter.planCtx.curClause = b.curClause
 	rewriter.planCtx.aggrMap = nil
 	rewriter.planCtx.insertPlan = nil
+	rewriter.planCtx.rowAliasOffsets = nil
 	rewriter.planCtx.rollExpand = b.currentBlockExpand
 	return
 }
@@ -409,6 +411,9 @@ type exprRewriterPlanCtx struct {
 	// insertPlan is only used to rewrite the expressions inside the assignment
 	// of the "INSERT" statement.
 	insertPlan *physicalop.Insert
+	// rowAliasOffsets maps the UniqueIDs of the columns exposed by the row alias of
+	// an "INSERT" statement to the offsets of the inserted values.
+	rowAliasOffsets map[int64]int
 
 	rollExpand *logicalop.LogicalExpand
 }
@@ -4062,6 +4067,12 @@ func (er *expressionRewriter) toColumn(v *ast.ColumnName) {
 		if column.IsHidden {
 			er.err = plannererrors.ErrUnknownColumn.GenWithStackByArgs(v.Name, clauseMsg[er.clause()])
 			return
+		}
+		if planCtx != nil {
+			if offset, ok := planCtx.rowAliasOffsets[column.UniqueID]; ok {
+				er.ctxStackAppend(expression.NewValuesFunc(er.sctx, offset, column.RetType), types.EmptyName)
+				return
+			}
 		}
 		if shouldRemapRedundantBaseColumn(planCtx, er.clause(), name) {
 			// JOIN ... USING/NATURAL keeps redundant side in FullSchema for name-resolution,

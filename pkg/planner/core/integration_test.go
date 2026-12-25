@@ -180,6 +180,24 @@ func TestInsertSelectOnDuplicateUpdateExpressionReuseKeepsSchemaName(t *testing.
 }
 
 func TestInsertOnDuplicateUpdateExpressionReuse(t *testing.T) {
+	t.Run("RowAlias", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		tk.MustExec("create table t_alias(id int primary key, a int, b int, c int, d int)")
+		for _, reuse := range []string{"off", "on"} {
+			tk.MustExec("set tidb_enable_on_duplicate_expression_reuse = " + reuse)
+			tk.MustExec("replace into t_alias values (1, 1, 0, 0, 0), (2, 2, 0, 0, 0)")
+			// The old and the new value of a column are different expressions, and so are the
+			// new values of different rows.
+			tk.MustExec(`insert into t_alias values (1, 10, 0, 0, 0), (2, 20, 0, 0, 0) as new on duplicate key update
+				b = abs(abs(abs(t_alias.a + 1))), c = abs(abs(abs(new.a + 1))), d = abs(abs(abs(new.a + 1))) + values(a)`)
+			tk.MustQuery("select * from t_alias").Check(testkit.Rows("1 1 2 11 21", "2 2 3 21 41"))
+			// A column alias can be the name of another column.
+			tk.MustExec(`insert into t_alias values (1, 10, 20, 0, 0) as new(id, b, a, x, y) on duplicate key update
+				b = abs(abs(abs(new.a + 1))), c = abs(abs(abs(new.b + 1))), d = abs(abs(abs(t_alias.a + 1)))`)
+			tk.MustQuery("select * from t_alias where id = 1").Check(testkit.Rows("1 1 21 11 2"))
+		}
+	})
 	t.Run("ExplicitEscape", func(t *testing.T) {
 		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
 		tk.MustExec("use test")

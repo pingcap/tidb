@@ -24,9 +24,11 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
 	"github.com/stretchr/testify/require"
@@ -846,4 +848,34 @@ func TestInsertNullIntoNotNullGenerated(t *testing.T) {
 	// We need to delete it by c2 = ""
 	tk.MustExec(`delete from t3 where c2 = ""`)
 	tk.MustQuery(`select * from t3`).Check(testkit.Rows())
+}
+
+// TestInsertRowAliasWhileAddingColumn checks that a row alias reads the right columns of the new
+// row when the old row also has a column that isn't public yet.
+func TestInsertRowAliasWhileAddingColumn(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int primary key, b int, c int)")
+	tk.MustExec("insert into t values (1, 10, 20)")
+
+	tk1 := testkit.NewTestKit(t, store)
+	tk1.MustExec("use test")
+	states := make(map[model.SchemaState]struct{})
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+		if job.Type != model.ActionAddColumn {
+			return
+		}
+		if _, ok := states[job.SchemaState]; ok {
+			return
+		}
+		states[job.SchemaState] = struct{}{}
+		tk1.MustExec("update t set b = 10, c = 20")
+		tk1.MustExec("insert into t (a, b, c) values (1, 50, 60) as new on duplicate key update b = new.b, c = new.c + t.c")
+		tk1.MustQuery("select a, b, c from t").Check(testkit.Rows("1 50 80"))
+	})
+	tk.MustExec("alter table t add column d int default 9")
+	require.Contains(t, states, model.StateWriteOnly)
+	require.Contains(t, states, model.StateWriteReorganization)
+	tk.MustQuery("select * from t").Check(testkit.Rows("1 50 80 9"))
 }
