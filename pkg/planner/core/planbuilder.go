@@ -6343,6 +6343,9 @@ func (b *PlanBuilder) buildExplainPlan(targetPlan base.Plan, format string, expl
 	}
 
 	if explore && replayerFile != "" {
+		if semv1.IsEnabled() {
+			return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("EXPLAIN EXPLORE REPLAYER")
+		}
 		// Unlike client-side PLAN REPLAYER LOAD, this opens a file on the server.
 		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.FilePriv, "", "", "", plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE"))
 		b.appendSetVarPrivileges(vardef.TiDBEnableAutoAnalyze, true)
@@ -6440,6 +6443,24 @@ func getHintedStmtThroughPlanDigest(ctx base.PlanContext, planDigest string) (st
 		})
 	})
 	return
+}
+
+// checkReplayerTarget runs after schema restore and before importing statistics.
+// Keep the normal exploration check as well, since bindings may change during restore.
+func (e *Explain) checkReplayerTarget(sql string) error {
+	vars := e.SCtx().GetSessionVars()
+	charset, collation := vars.GetCharsetInfo()
+	stmt, err := parser.New().ParseOneStmt(sql, charset, collation)
+	if err != nil {
+		return err
+	}
+	if explain, ok := stmt.(*ast.ExplainStmt); ok {
+		stmt = explain.Stmt
+	}
+	if stmt == nil {
+		return errors.NewNoStackError("unsupported EXPLAIN EXPLORE target")
+	}
+	return e.checkExplorePrivileges(stmt, vars.CurrentDB)
 }
 
 // checkExplorePrivileges builds only the logical plan in the caller's session.

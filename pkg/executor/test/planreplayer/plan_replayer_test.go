@@ -28,6 +28,7 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
@@ -38,6 +39,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/util/replayer"
+	semv1 "github.com/pingcap/tidb/pkg/util/sem"
 	semv2 "github.com/pingcap/tidb/pkg/util/sem/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -609,16 +611,19 @@ func TestPlanReplayerSecurity(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	root := testkit.NewTestKit(t, store)
 	root.MustExec("create user replay")
+	root.MustExec("create table test.replay_stats(a int)")
 	tk := testkit.NewTestKit(t, store)
 	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "replay", Hostname: "%"}, nil, nil, nil))
 	info := &executor.PlanReplayerLoadInfo{Ctx: tk.Session()}
-	archive := func(t *testing.T, name, content string) []byte {
+	archive := func(t *testing.T, entries ...string) []byte {
 		var buf bytes.Buffer
 		zw := zip.NewWriter(&buf)
-		w, err := zw.Create(name)
-		require.NoError(t, err)
-		_, err = io.WriteString(w, content)
-		require.NoError(t, err)
+		for i := 0; i < len(entries); i += 2 {
+			w, err := zw.Create(entries[i])
+			require.NoError(t, err)
+			_, err = io.WriteString(w, entries[i+1])
+			require.NoError(t, err)
+		}
 		require.NoError(t, zw.Close())
 		return buf.Bytes()
 	}
@@ -640,10 +645,40 @@ func TestPlanReplayerSecurity(t *testing.T) {
 		}))
 		t.Cleanup(semv2.Disable)
 		require.ErrorContains(t, info.Update(archive(t, "variables.toml", "")), "RESTRICTED_VARIABLES_ADMIN")
+		require.ErrorContains(t, tk.ExecToErr("plan replayer load 'empty.zip'"), "RESTRICTED_VARIABLES_ADMIN")
+		require.Nil(t, tk.Session().Value(executor.PlanReplayerLoadVarKey))
 	})
 	t.Run("server file requires FILE", func(t *testing.T) {
-		_, err := plannercore.LoadPlanReplayerForExplainExplore(tk.Session(), "missing.zip")
+		// Empty inputs have no archive to open and fail before reaching the loader.
+		require.ErrorContains(t, tk.QueryToErr("explain explore replayer ''"), "target SQL is empty")
+		_, err := plannercore.LoadPlanReplayerForExplainExplore(tk.Session(), "missing.zip", nil)
 		require.ErrorContains(t, err, "FILE")
+	})
+	t.Run("schema and stats authorization precede global changes", func(t *testing.T) {
+		for _, data := range [][]byte{
+			archive(t, "schema/x.t.schema.txt", "create database replay_denied;"),
+			archive(t, "stats/x.json", `{"database_name":"test","table_name":"replay_stats","version":1}`),
+		} {
+			root.MustExec("set global tidb_enable_auto_analyze=on")
+			require.Error(t, info.Update(data))
+			root.MustQuery("select @@global.tidb_enable_auto_analyze").Check(testkit.Rows("1"))
+		}
+	})
+	t.Run("no statistics keeps auto analyze enabled", func(t *testing.T) {
+		root.MustExec("set global tidb_enable_auto_analyze=on")
+		require.NoError(t, info.Update(archive(t, "variables.toml", "")))
+		require.NoError(t, info.Update(archive(t, "stats/t.json", "null")))
+		root.MustQuery("select @@global.tidb_enable_auto_analyze").Check(testkit.Rows("1"))
+	})
+	t.Run("SEM blocks server archives", func(t *testing.T) {
+		semv1.Enable()
+		t.Cleanup(semv1.Disable)
+		require.ErrorContains(t, root.ExecToErr("explain explore replayer 'test.zip'"), "EXPLAIN EXPLORE REPLAYER")
+	})
+	t.Run("SEM local import rule", func(t *testing.T) {
+		require.NoError(t, semv2.EnableBy(&semv2.Config{Version: "1.0", TiDBVersion: "v0.0.0", RestrictedSQL: semv2.SQLRestriction{Rule: []string{"import_from_local"}}}))
+		t.Cleanup(semv2.Disable)
+		require.ErrorContains(t, tk.ExecToErr("explain explore replayer 'test.zip'"), "security enhanced mode")
 	})
 	t.Run("archive variable permissions", func(t *testing.T) {
 		tk := testkit.NewTestKitWithSession(t, store, tk.Session())
@@ -661,12 +696,23 @@ func TestPlanReplayerSecurity(t *testing.T) {
 		t.Cleanup(semv2.Disable)
 		require.NoError(t, info.Update(archive(t, "variables.toml", `replay_restricted = "2"
 TIDB_ENABLE_ASYNC_COMMIT = "OFF"
-sql_select_limit = "45"`)))
+TIDB_MAX_DIST_TASK_NODES = "2"
+sql_select_limit = "45"`, "schema/test.t.schema.txt", "set @replay_nested=1")))
+		warnings := tk.Session().GetSessionVars().StmtCtx.GetWarnings()
+		require.NotEmpty(t, warnings)
+		msg := warnings[len(warnings)-1].Err.Error()
+		require.Contains(t, msg, name)
+		require.Contains(t, msg, vardef.TiDBEnableAsyncCommit)
+		if kerneltype.IsNextGen() {
+			require.Contains(t, msg, vardef.TiDBMaxDistTaskNodes)
+		}
 		tk.MustQuery("select @@replay_restricted, @@tidb_enable_async_commit, @@sql_select_limit").Check(testkit.Rows("1 1 45"))
 	})
 	t.Run("server file containment", func(t *testing.T) {
 		base := t.TempDir()
-		storage, err := extstore.NewExtStorage(context.Background(), "file://"+base, "")
+		alias := filepath.Join(t.TempDir(), "alias")
+		require.NoError(t, os.Symlink(base, alias))
+		storage, err := extstore.NewExtStorage(context.Background(), "file://"+alias, "")
 		require.NoError(t, err)
 		extstore.SetGlobalExtStorageForTest(storage)
 		t.Cleanup(func() {
@@ -700,8 +746,38 @@ sql_select_limit = "45"`)))
 		}
 		require.NoError(t, zw.Close())
 		require.NoError(t, os.WriteFile(expanded, buf.Bytes(), 0600))
-		for _, path := range []string{outside, link, bad, large, expanded, dir, filepath.Join(dir, "missing.zip"), dir + "/../outside.zip"} {
-			_, err := plannercore.LoadPlanReplayerForExplainExplore(root.Session(), path)
+		require.ErrorContains(t, info.Update(buf.Bytes()), "expanded")
+		corrupt := filepath.Join(dir, "corrupt.zip")
+		data := archive(t, "sql/sql0.sql", "select 1")
+		data[0] = 0
+		require.NoError(t, os.WriteFile(corrupt, data, 0600))
+		for file, expected := range map[string]string{"empty.zip": "target SQL is empty", "missing-sql.zip": "target SQL file sql/sql0.sql not found"} {
+			entry := "sql/sql0.sql"
+			if file == "missing-sql.zip" {
+				entry = "other"
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(dir, file), archive(t, entry, ""), 0600))
+			_, err := plannercore.LoadPlanReplayerForExplainExplore(root.Session(), file, nil)
+			require.ErrorContains(t, err, expected)
+		}
+		valid := filepath.Join(dir, "valid.zip")
+		require.NoError(t, os.WriteFile(valid, archive(t, "sql/sql0.sql", "select 1"), 0600))
+		canonical, err := filepath.EvalSymlinks(valid)
+		require.NoError(t, err)
+		for _, path := range []string{"valid.zip", canonical} {
+			sql, err := plannercore.LoadPlanReplayerForExplainExplore(root.Session(), path, func(string) error { return nil })
+			require.NoError(t, err)
+			require.Equal(t, "select 1", sql)
+		}
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "denied.zip"), archive(t, "sql/sql0.sql", "select * from test.replay_stats", "stats/t.json", "null"), 0600))
+		root.MustExec("grant FILE on *.* to replay")
+		root.MustExec("set global tidb_enable_auto_analyze=on")
+		require.ErrorContains(t, tk.QueryToErr("explain explore replayer 'denied.zip'"), "SELECT")
+		root.MustQuery("select @@global.tidb_enable_auto_analyze").Check(testkit.Rows("1"))
+		root.MustExec("grant select on test.replay_stats to replay")
+		require.ErrorContains(t, info.Update(archive(t, "stats/other.json", `{"database_name":"test","table_name":"replay_stats","version":1}`)), "INSERT")
+		for _, path := range []string{outside, "link.zip", "bad.zip", "corrupt.zip", "large.zip", "expanded.zip", dir, "missing.zip", dir + "/../outside.zip", "../valid.zip"} {
+			_, err := plannercore.LoadPlanReplayerForExplainExplore(root.Session(), path, nil)
 			require.EqualError(t, err, "plan replayer: cannot load server archive", path)
 		}
 	})

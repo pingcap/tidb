@@ -21,6 +21,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
@@ -78,9 +79,15 @@ func CheckSetVariablePrivileges(ctx sessionctx.Context, sysVar *variable.SysVar,
 
 // CheckReplayVariablePrivileges also covers the hidden-variable check normally done by the planner.
 func CheckReplayVariablePrivileges(ctx sessionctx.Context, sysVar *variable.SysVar, global bool) error {
+	pm := privilege.GetPrivilegeManager(ctx)
+	if pm == nil {
+		return plannererrors.ErrPrivilegeCheckFail.GenWithStackByArgs("PLAN REPLAYER LOAD")
+	}
+	if kerneltype.IsNextGen() && vardef.IsReadOnlyVarInNextGen(sysVar.Name) {
+		return variable.ErrNotSupportedInNextGen.GenWithStackByArgs("setting " + sysVar.Name)
+	}
 	if sem.IsEnabled() && sem.IsInvisibleSysVar(sysVar.Name) {
-		pm := privilege.GetPrivilegeManager(ctx)
-		if pm == nil || !pm.RequestDynamicVerification(ctx.GetSessionVars().ActiveRoles, "RESTRICTED_VARIABLES_ADMIN", false) {
+		if !pm.RequestDynamicVerification(ctx.GetSessionVars().ActiveRoles, "RESTRICTED_VARIABLES_ADMIN", false) {
 			return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("RESTRICTED_VARIABLES_ADMIN")
 		}
 	}

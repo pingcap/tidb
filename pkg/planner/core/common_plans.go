@@ -56,7 +56,7 @@ import (
 )
 
 // LoadPlanReplayerForExplainExplore loads a plan replayer file and returns the target SQL for EXPLAIN EXPLORE.
-var LoadPlanReplayerForExplainExplore func(sessionctx.Context, string) (string, error)
+var LoadPlanReplayerForExplainExplore func(sessionctx.Context, string, func(string) error) (string, error)
 
 // ShowDDL is for showing DDL information.
 type ShowDDL struct {
@@ -1056,7 +1056,7 @@ func (e *Explain) renderResultForExplore() error {
 		if err != nil {
 			return err
 		}
-		sqlOrDigest, err = LoadPlanReplayerForExplainExplore(sctx, e.ReplayerFile)
+		sqlOrDigest, err = LoadPlanReplayerForExplainExplore(sctx, e.ReplayerFile, e.checkReplayerTarget)
 		if err != nil {
 			return err
 		}

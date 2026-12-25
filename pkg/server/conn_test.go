@@ -3045,6 +3045,28 @@ func TestAuthSessionTokenPlugin(t *testing.T) {
 	require.ErrorContains(t, err, "Access denied")
 }
 
+func TestReplayerUploadLimit(t *testing.T) {
+	for _, limit := range []int{0, 3, 4} {
+		var in bytes.Buffer
+		for seq, part := range []string{"ab", "cd", "", "next"} {
+			in.Write([]byte{byte(len(part)), 0, 0, byte(seq)})
+			in.WriteString(part)
+		}
+		cc := &clientConn{pkt: packetio.New(serverutil.NewBufferedReadConn(&testutil.BytesConn{Buffer: in}))}
+		data, err := cc.readFilePackets(limit)
+		if limit == 3 {
+			require.ErrorContains(t, err, "size limit")
+			require.Nil(t, data)
+		} else {
+			require.NoError(t, err)
+			require.Equal(t, "abcd", string(data))
+		}
+		next, err := cc.readPacket()
+		require.NoError(t, err)
+		require.Equal(t, "next", string(next))
+	}
+}
+
 func TestMaxAllowedPacket(t *testing.T) {
 	// Test cases from issue 31422: https://github.com/pingcap/tidb/issues/31422
 	// The string "SELECT length('') as len;" has 25 chars,

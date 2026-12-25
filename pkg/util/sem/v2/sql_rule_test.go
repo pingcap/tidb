@@ -30,6 +30,8 @@ func TestSQLRules(t *testing.T) {
 	}
 
 	testCases := []testCase{
+		{rule: ImportFromLocalRule, stmt: "EXPLAIN EXPLORE REPLAYER 'dump.zip'", expected: true},
+		{rule: ImportFromLocalRule, stmt: "PLAN REPLAYER LOAD 'dump.zip'", expected: false},
 		{
 			rule:     TimeToLiveSQLRule,
 			stmt:     "CREATE TABLE t (a DATETIME) TTL = a + INTERVAL 1 DAY",

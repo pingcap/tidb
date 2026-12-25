@@ -1859,18 +1859,39 @@ func (cc *clientConn) getDataFromPath(ctx context.Context, path string) ([]byte,
 	if err != nil {
 		return nil, err
 	}
-	var prevData, curData []byte
+	return cc.readFilePackets(0)
+}
+
+func (cc *clientConn) getReplayerDataFromPath(ctx context.Context, path string) ([]byte, error) {
+	if err := cc.writeReq(ctx, path); err != nil {
+		return nil, err
+	}
+	return cc.readFilePackets(executor.MaxReplayerFileSize)
+}
+
+// Drain oversized LOCAL INFILE transfers through the terminating packet so
+// the next command on this connection starts at a packet boundary.
+func (cc *clientConn) readFilePackets(limit int) ([]byte, error) {
+	var data []byte
+	var sizeErr error
 	for {
-		curData, err = cc.readPacket()
+		packet, err := cc.readPacket()
 		if err != nil && terror.ErrorNotEqual(err, io.EOF) {
 			return nil, err
 		}
-		if len(curData) == 0 {
-			break
+		if len(packet) == 0 {
+			return data, sizeErr
 		}
-		prevData = append(prevData, curData...)
+		if sizeErr != nil {
+			continue
+		}
+		if limit > 0 && len(packet) > limit-len(data) {
+			data = nil
+			sizeErr = errors.New("plan replayer: archive exceeds size limit")
+			continue
+		}
+		data = append(data, packet...)
 	}
-	return prevData, nil
 }
 
 func (cc *clientConn) handlePlanReplayerDump(ctx context.Context, e *executor.PlanReplayerDumpInfo) error {
@@ -2484,7 +2505,11 @@ func (cc *clientConn) handleFileTransInConn(ctx context.Context, status uint16) 
 			cc.ctx.SetValue(key, nil)
 			return handled, servererr.ErrNotAllowedCommand
 		}
-		err := handler(ctx, value, cc.getDataFromPath)
+		readFile := cc.getDataFromPath
+		if key == executor.PlanReplayerLoadVarKey {
+			readFile = cc.getReplayerDataFromPath
+		}
+		err := handler(ctx, value, readFile)
 		cc.ctx.SetValue(key, nil)
 		if err != nil {
 			return handled, err

@@ -96,9 +96,11 @@ var SelectIntoFileRule SQLRule = func(stmt ast.StmtNode) bool {
 	return false
 }
 
-// ImportFromLocalRule SQLRule returns true if the SQL statement used `IMPORT INTO` or `LOAD DATA ... INFILE ...` with a local file.
+// ImportFromLocalRule SQLRule returns true if the SQL statement imports data or a plan replay archive from server storage.
 var ImportFromLocalRule SQLRule = func(stmt ast.StmtNode) bool {
 	switch stmt := stmt.(type) {
+	case *ast.ExplainStmt:
+		return stmt.Explore && stmt.ReplayerFile != ""
 	case *ast.ImportIntoStmt:
 		// Allow `IMPORT INTO ... FROM SELECT ...`, whose path is empty.
 		if stmt.Select != nil {

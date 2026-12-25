@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/domain"
@@ -338,6 +339,9 @@ func handlePlanReplayerLoad(ctx context.Context, value any, readFile func(contex
 	if !ok || planReplayerLoadInfo == nil {
 		return errors.New("plan replayer load: info is empty")
 	}
+	if err := checkPlanReplayerLoadPrivileges(planReplayerLoadInfo.Ctx); err != nil {
+		return err
+	}
 	data, err := readFile(ctx, planReplayerLoadInfo.Path)
 	if err != nil {
 		return err
@@ -359,17 +363,20 @@ func (e *PlanReplayerLoadExec) Next(_ context.Context, req *chunk.Chunk) error {
 		e.Ctx().SetValue(PlanReplayerLoadVarKey, nil)
 		return errors.New("plan replayer: previous plan replayer load option isn't closed normally, please try again")
 	}
+	if err := checkPlanReplayerLoadPrivileges(e.Ctx()); err != nil {
+		return err
+	}
 	e.Ctx().SetValue(PlanReplayerLoadVarKey, e.info)
 	return nil
 }
 
-// Bound both the server-side file and the total declared size of ZIP entries.
 const (
-	maxReplayerFileSize     = 256 << 20
+	// MaxReplayerFileSize limits both server archives and client uploads.
+	MaxReplayerFileSize     = 256 << 20
 	maxReplayerExpandedSize = 512 << 20
 )
 
-func loadPlanReplayerForExplainExplore(ctx sessionctx.Context, path string) (string, error) {
+func loadPlanReplayerForExplainExplore(ctx sessionctx.Context, path string, checkTarget func(string) error) (string, error) {
 	pm := privilege.GetPrivilegeManager(ctx)
 	if pm == nil || !pm.RequestVerification(ctx.GetSessionVars().ActiveRoles, "", "", "", mysql.FilePriv) {
 		return "", plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE")
@@ -395,22 +402,34 @@ func loadPlanReplayerForExplainExplore(ctx sessionctx.Context, path string) (str
 	if err != nil {
 		return "", errInvalidServerArchive
 	}
-	remaining := uint64(maxReplayerExpandedSize)
-	for _, entry := range z.File {
-		if entry.UncompressedSize64 > remaining {
-			return "", errInvalidServerArchive
-		}
-		remaining -= entry.UncompressedSize64
+	if !validReplayerSize(z) {
+		return "", errInvalidServerArchive
 	}
 	targetSQL, err := extractPlanReplayerTargetSQL(z)
 	if err != nil {
 		return "", err
 	}
+	if checkTarget == nil {
+		return "", errors.New("missing replayer privilege check")
+	}
 	info := &PlanReplayerLoadInfo{Path: path, Ctx: ctx}
-	if err := info.restore(z); err != nil {
+	if err := info.restore(z, func() error {
+		return checkTarget(targetSQL)
+	}); err != nil {
 		return "", err
 	}
 	return targetSQL, nil
+}
+
+func validReplayerSize(z *zip.Reader) bool {
+	remaining := uint64(maxReplayerExpandedSize)
+	for _, entry := range z.File {
+		if entry.UncompressedSize64 > remaining {
+			return false
+		}
+		remaining -= entry.UncompressedSize64
+	}
+	return true
 }
 
 // Do not distinguish missing, inaccessible and malformed files in SQL errors.
@@ -420,9 +439,26 @@ var errInvalidServerArchive = errors.NewNoStackError("plan replayer: cannot load
 // directory handles rooted while opening the file, even if a path is replaced.
 func openServerReplayer(base, path string) (*os.File, int64, error) {
 	dir := replayer.GetPlanReplayerDirName()
-	abs, err := filepath.Abs(path)
-	if err != nil || filepath.Dir(abs) != filepath.Join(base, dir) {
+	base, err := filepath.Abs(base)
+	if err != nil {
 		return nil, 0, errInvalidServerArchive
+	}
+	// Bare dump tokens are relative to the dump directory, never the process cwd.
+	name := filepath.Base(path)
+	if name == "." || name == ".." || name == string(filepath.Separator) {
+		return nil, 0, errInvalidServerArchive
+	}
+	if path != name {
+		if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+			return nil, 0, errInvalidServerArchive
+		}
+		if filepath.Dir(path) != filepath.Join(base, dir) {
+			// Only resolve symlinks in the configured storage base, never in user input.
+			realBase, err := filepath.EvalSymlinks(base)
+			if err != nil || filepath.Dir(path) != filepath.Join(realBase, dir) {
+				return nil, 0, errInvalidServerArchive
+			}
+		}
 	}
 	root, err := os.OpenRoot(base)
 	if err != nil {
@@ -442,17 +478,18 @@ func openServerReplayer(base, path string) (*os.File, int64, error) {
 	if err != nil || !os.SameFile(d, openedDir) {
 		return nil, 0, errInvalidServerArchive
 	}
-	name := filepath.Base(abs)
+
 	before, err := dumps.Lstat(name)
 	if err != nil || !before.Mode().IsRegular() {
 		return nil, 0, errInvalidServerArchive
 	}
-	f, err := dumps.Open(name)
+	// A FIFO swapped in after Lstat must not block before the identity check.
+	f, err := dumps.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, 0, errInvalidServerArchive
 	}
 	stat, err := f.Stat()
-	if err != nil || !os.SameFile(before, stat) || stat.Size() > maxReplayerFileSize {
+	if err != nil || !os.SameFile(before, stat) || stat.Size() > MaxReplayerFileSize {
 		_ = f.Close()
 		return nil, 0, errInvalidServerArchive
 	}
@@ -466,16 +503,16 @@ func extractPlanReplayerTargetSQL(z *zip.Reader) (string, error) {
 		}
 		r, err := zipFile.Open()
 		if err != nil {
-			return "", errors.AddStack(err)
+			return "", errInvalidServerArchive
 		}
 		buf := new(bytes.Buffer)
 		_, readErr := buf.ReadFrom(r)
 		closeErr := r.Close()
 		if readErr != nil {
-			return "", errors.AddStack(readErr)
+			return "", errInvalidServerArchive
 		}
 		if closeErr != nil {
-			return "", errors.AddStack(closeErr)
+			return "", errInvalidServerArchive
 		}
 		targetSQL := strings.TrimSpace(buf.String())
 		if targetSQL == "" {
@@ -600,26 +637,24 @@ func loadBindings(ctx sessionctx.Context, f *zip.File, databaseSets map[string]s
 	return nil
 }
 
-func loadVariables(ctx sessionctx.Context, z *zip.Reader) error {
+func loadVariables(ctx sessionctx.Context, z *zip.Reader) ([]string, error) {
 	var unLoadVars []string
 	for _, zipFile := range z.File {
 		if strings.Compare(zipFile.Name, domain.PlanReplayerVariablesFile) == 0 {
 			v, err := zipFile.Open()
 			if err != nil {
-				return errors.AddStack(err)
+				return nil, errors.AddStack(err)
 			}
 			//nolint: errcheck,all_revive,revive
 			defer v.Close()
-			unLoadVars, err = config.LoadConfigForPlanReplayerLoad(ctx, v)
+			skipped, err := config.LoadConfigForPlanReplayerLoad(ctx, v)
+			unLoadVars = append(unLoadVars, skipped...)
 			if err != nil {
-				return errors.AddStack(err)
+				return nil, errors.AddStack(err)
 			}
 		}
 	}
-	if len(unLoadVars) > 0 {
-		ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("variables set failed:%s", strings.Join(unLoadVars, ",")))
-	}
-	return nil
+	return unLoadVars, nil
 }
 
 // Plan replayer loads recorded statistics for troubleshooting/reproduction.
@@ -687,11 +722,12 @@ func createSchemaAndItems(ctx sessionctx.Context, f *zip.File) error {
 	return nil
 }
 
-func loadStats(ctx sessionctx.Context, f *zip.File) error {
+// loadStats reports whether statistics were imported. Null and skipped entries do not count.
+func loadStats(ctx sessionctx.Context, f *zip.File) (bool, error) {
 	jsonTbl := &util.JSONTable{}
 	r, err := f.Open()
 	if err != nil {
-		return errors.AddStack(err)
+		return false, errors.AddStack(err)
 	}
 	//nolint: errcheck
 	defer r.Close()
@@ -703,23 +739,35 @@ func loadStats(ctx sessionctx.Context, f *zip.File) error {
 		} else {
 			ctx.GetSessionVars().StmtCtx.AppendWarning(errors.Join(fmt.Errorf("fail to read stats file %s", f.Name), err))
 		}
-		return nil
+		return false, nil
 	}
 	if err := json.Unmarshal(buf.Bytes(), jsonTbl); err != nil {
 		ctx.GetSessionVars().StmtCtx.AppendWarning(errors.Join(fmt.Errorf("fail to unmarshal stats JSON for file %s", f.Name), err))
-		return nil
+		return false, nil
 	}
 	// Keep plan replayer consistent with LOAD STATS: a dumped stats file can be
 	// null when the source table has no stats, and loading it should be a no-op.
 	if jsonTbl.TableName == "" && jsonTbl.Version == 0 {
-		return nil
+		return false, nil
+	}
+	// The storage layer uses internal sessions. Authorize the table named in the JSON.
+	pm := privilege.GetPrivilegeManager(ctx)
+	vars := ctx.GetSessionVars()
+	for _, priv := range []mysql.PrivilegeType{mysql.SelectPriv, mysql.InsertPriv} {
+		if pm == nil || !pm.RequestVerification(vars.ActiveRoles, jsonTbl.DatabaseName, jsonTbl.TableName, "", priv) {
+			if vars.User == nil {
+				return false, plannererrors.ErrPrivilegeCheckFail.GenWithStackByArgs("PLAN REPLAYER LOAD")
+			}
+			return false, plannererrors.ErrTableaccessDenied.GenWithStackByArgs(strings.ToUpper(mysql.Priv2Str[priv]), vars.User.AuthUsername, vars.User.AuthHostname, jsonTbl.TableName)
+		}
 	}
 	do := domain.GetDomain(ctx)
 	h := do.StatsHandle()
 	if h == nil {
-		return errors.New("plan replayer: handle is nil")
+		return false, errors.New("plan replayer: handle is nil")
 	}
-	return h.Storage().LoadStatsFromJSON(context.Background(), ctx.GetInfoSchema().(infoschema.InfoSchema), jsonTbl, 0)
+	err = h.Storage().LoadStatsFromJSON(context.Background(), ctx.GetInfoSchema().(infoschema.InfoSchema), jsonTbl, 0)
+	return err == nil, err
 }
 
 // Both entry points must authorize the global write before restoring any state.
@@ -736,28 +784,26 @@ func (e *PlanReplayerLoadInfo) Update(data []byte) error {
 	if err := checkPlanReplayerLoadPrivileges(e.Ctx); err != nil {
 		return err
 	}
+	if len(data) > MaxReplayerFileSize {
+		return errors.New("plan replayer: archive exceeds size limit")
+	}
 	z, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return errors.AddStack(err)
 	}
-	return e.restore(z)
+	if !validReplayerSize(z) {
+		return errors.New("plan replayer: expanded archive exceeds size limit")
+	}
+	return e.restore(z, nil)
 }
 
-func (e *PlanReplayerLoadInfo) restore(z *zip.Reader) error {
-	// load variable
-	err := loadVariables(e.Ctx, z)
-	if err != nil {
-		return err
-	}
-	// Explicitly disable auto-analyze after restore so imported stats stay stable.
-	// Users can re-enable it manually when they no longer need a frozen replay env.
-	err = disableAutoAnalyzeForPlanReplayerLoad(e.Ctx)
+func (e *PlanReplayerLoadInfo) restore(z *zip.Reader, checkTarget func() error) error {
+	unLoadVars, err := loadVariables(e.Ctx, z)
 	if err != nil {
 		return err
 	}
 	// build schema and table first
-	var databaseSets map[string]struct{}
-	databaseSets, err = e.createTable(z)
+	databaseSets, err := e.createTable(z)
 	if err != nil {
 		return err
 	}
@@ -779,23 +825,41 @@ func (e *PlanReplayerLoadInfo) restore(z *zip.Reader) error {
 		}
 	}
 
-	// load stats
+	// Resolve the target against the restored schema before changing statistics.
+	if checkTarget != nil {
+		if err := checkTarget(); err != nil {
+			return err
+		}
+	}
+	hasStats := false
 	for _, zipFile := range z.File {
 		path := strings.Split(zipFile.Name, "/")
 		if len(path) == 2 && strings.Compare(path[0], "stats") == 0 && zipFile.Mode().IsRegular() {
-			err = loadStats(e.Ctx, zipFile)
+			loaded, err := loadStats(e.Ctx, zipFile)
+			hasStats = hasStats || loaded
 			if err != nil {
 				return err
 			}
 		}
 	}
 
+	if hasStats {
+		if err := disableAutoAnalyzeForPlanReplayerLoad(e.Ctx); err != nil {
+			return err
+		}
+	}
 	err = loadAllBindings(e.Ctx, z, databaseSets)
 	if err != nil {
 		e.Ctx.GetSessionVars().StmtCtx.AppendWarning(fmt.Errorf("load bindings failed, err:%v", err))
 	}
 
-	// Notify users that PLAN REPLAYER LOAD disables auto-analyze to keep restored stats stable.
+	// Nested SQL resets StmtCtx. Report skipped variables after the last Execute.
+	if len(unLoadVars) > 0 {
+		e.Ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("variables set failed:%s", strings.Join(unLoadVars, ",")))
+	}
+	if !hasStats {
+		return nil
+	}
 	e.Ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf(
 		"`PLAN REPLAYER LOAD` sets @@global.%s=OFF to keep restored statistics stable; re-enable it manually if needed",
 		vardef.TiDBEnableAutoAnalyze,
