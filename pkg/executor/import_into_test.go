@@ -87,9 +87,25 @@ func TestSecurityEnhancedMode(t *testing.T) {
 				fns[1](t, tk)
 			})
 
-			// When SEM is enabled these features are restricted to all users
-			// regardless of what privileges they have available.
+			// SEM v1 and the SEM v2 import_from_local rule restrict server-side files.
 			tk.MustMatchErrMsg("IMPORT INTO test.t FROM '/file.csv'", `(?i).*Feature 'IMPORT INTO .*from.*' is not supported when security enhanced mode is enabled`)
+			require.ErrorIs(t, tk.ExecToErr("EXPLAIN EXPLORE REPLAYER 'replayer.zip'"), plannererrors.ErrNotSupportedWithSem)
+		})
+	}
+
+	for name, restriction := range map[string]semv2.VariableRestriction{
+		"hidden":    {Name: vardef.TiDBEnableAutoAnalyze, Hidden: true},
+		"read-only": {Name: vardef.TiDBEnableAutoAnalyze, Readonly: true},
+	} {
+		t.Run("replayer with "+name+" auto-analyze", func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+			require.NoError(t, semv2.EnableBy(&semv2.Config{
+				TiDBVersion:         "v0.0.0",
+				RestrictedVariables: []semv2.VariableRestriction{restriction},
+			}))
+			t.Cleanup(semv2.Disable)
+			tk.MustContainErrMsg("EXPLAIN EXPLORE REPLAYER 'replayer.zip'", "RESTRICTED_VARIABLES_ADMIN")
 		})
 	}
 }
