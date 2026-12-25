@@ -20,6 +20,8 @@
 //	from-vars write a profile from SHOW GLOBAL VARIABLES output
 //	init-sql  write an -initialize-sql-file that applies the profile
 //	verify    check that a running server has the profile's values
+//	restore   put back the profile's values that a test changed
+//	list      name the tests of a directory, one per line
 //	diff      compare results recorded under the profile with the default results
 package main
 
@@ -27,6 +29,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"sort"
 )
 
 func main() {
@@ -45,6 +48,10 @@ func main() {
 		err = runDiff(os.Args[2:])
 	case "pin":
 		err = runPin(os.Args[2:])
+	case "restore":
+		err = runRestore(os.Args[2:])
+	case "list":
+		err = runList(os.Args[2:])
 	default:
 		usage()
 	}
@@ -55,7 +62,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: profiletest <from-vars|init-sql|verify|diff|pin> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: profiletest <from-vars|init-sql|verify|restore|list|diff|pin> [flags]")
 	os.Exit(2)
 }
 
@@ -115,6 +122,35 @@ func runVerify(args []string) error {
 		return err
 	}
 	return p.verify(*port)
+}
+
+func runRestore(args []string) error {
+	fs := flag.NewFlagSet("restore", flag.ExitOnError)
+	profilePath := fs.String("profile", "", "profile TOML file")
+	port := fs.String("port", "4000", "TiDB MySQL protocol port")
+	after := fs.String("after", "", "the test that ran last, named when a value had to be restored")
+	_ = fs.Parse(args)
+	p, err := loadProfile(*profilePath)
+	if err != nil {
+		return err
+	}
+	return p.restore(*port, *after)
+}
+
+func runList(args []string) error {
+	fs := flag.NewFlagSet("list", flag.ExitOnError)
+	testDir := fs.String("t", "t", "directory of .test files")
+	collationOnly := fs.Bool("collation-only", false, "list only the collation* tests")
+	_ = fs.Parse(args)
+	tests, err := listTests(*testDir, *collationOnly)
+	if err != nil {
+		return err
+	}
+	sort.Strings(tests)
+	for _, test := range tests {
+		fmt.Println(test)
+	}
+	return nil
 }
 
 func runDiff(args []string) error {

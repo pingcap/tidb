@@ -350,7 +350,10 @@ if [[ -n "$profile" ]]; then
     mkdir -p "$profile_out"
     find -H "$test_root/r" -name "*.$profile_ext" -delete
     init_sql_file="$profile_out/init.sql"
-    go run ./profiletest init-sql -profile "$profile" -base init.sql -out "$init_sql_file"
+    # Built once: the tool runs before every test file.
+    profiletest_bin="$PWD/$profile_out/profiletest"
+    go build -o "$profiletest_bin" ./profiletest
+    "$profiletest_bin" init-sql -profile "$profile" -base init.sql -out "$init_sql_file"
 fi
 
 if [ "$runs_on_port" -eq 0 ]
@@ -520,10 +523,25 @@ function run_profile_tester()
         coll_disabled="true"
     fi
     wait_for_tidb_server
-    go run ./profiletest verify -profile "$profile" -port "$port"
+    "$profiletest_bin" verify -profile "$profile" -port "$port"
     echo "record results under profile $profile"
-    mysql_tester_in_test_root -port "$port" --check-error=true --collation-disable="$coll_disabled" \
-        --record --extension "$profile_ext" $tests 2>&1 | tee -a "$profile_out/mysql_tester.log" || true
+    # One mysql-tester run per test file, with the profile put back in between:
+    # a test that sets a global variable resets it to the default at its end,
+    # and the tests after it would run without that setting.
+    local test_list="$tests" list_scope="" last_test=""
+    if [[ -z "$test_list" ]]; then
+        # With the new collation disabled and no test named, mysql-tester runs only the collation tests.
+        if [[ $enabled_new_collation = 0 ]]; then
+            list_scope="-collation-only"
+        fi
+        test_list=$("$profiletest_bin" list -t "$test_root/t" $list_scope)
+    fi
+    for test_name in $test_list; do
+        "$profiletest_bin" restore -profile "$profile" -port "$port" -after "$last_test"
+        mysql_tester_in_test_root -port "$port" --check-error=true --collation-disable="$coll_disabled" \
+            --record --extension "$profile_ext" "$test_name" 2>&1 | tee -a "$profile_out/mysql_tester.log" || true
+        last_test="$test_name"
+    done
     while IFS= read -r recorded; do
         target="$profile_out/${recorded%.$profile_ext}.result"
         mkdir -p "$(dirname "$target")"
@@ -638,7 +656,7 @@ if [[ -n "$profile" ]]; then
         echo "tidb-server DATA RACE under profile $profile! See $profile_out/data_race.log" >&2
     fi
     if [[ $profile_record = 1 ]]; then
-        go run ./profiletest pin -profile "$profile" -t "$test_root/t" -baseline "$test_root/r" -actual "$profile_out/r" \
+        "$profiletest_bin" pin -profile "$profile" -t "$test_root/t" -baseline "$test_root/r" -actual "$profile_out/r" \
             -tester-log "$profile_out/mysql_tester.log"
         exit "$profile_race"
     fi
@@ -648,7 +666,7 @@ if [[ -n "$profile" ]]; then
     if [[ $collation_opt = 0 && -z "$tests" ]]; then
         diff_scope="-collation-only"
     fi
-    go run ./profiletest diff -profile "$profile" -t "$test_root/t" -baseline "$test_root/r" -actual "$profile_out/r" \
+    "$profiletest_bin" diff -profile "$profile" -t "$test_root/t" -baseline "$test_root/r" -actual "$profile_out/r" \
         -tester-log "$profile_out/mysql_tester.log" -report "$profile_out/report.md" $diff_scope $tests || diff_status=$?
     if [[ $profile_race = 1 ]]; then
         exit 1

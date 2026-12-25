@@ -20,6 +20,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -110,6 +111,29 @@ func TestClassify(t *testing.T) {
 		{"error appears", "select a from t;", "a\n1\n", "Error 1105 (HY000): boom\n", catError},
 		{"error changes", "select a from t;", "Error 1105 (HY000): boom\n", "Error 1146 (42S02): gone\n", catError},
 		{"warnings only", "select a from t;", "a\n1\n" + warn, "a\n1\n", catWarnings},
+		{"warnings of a statement without rows", "insert into t values (1);", warn, "", catWarnings},
+		{"show warnings", "show warnings;", warn, warn + "Warning\t1105\tother\n", catWarnings},
+		// The query names its columns like SHOW WARNINGS does; these are its rows.
+		{"rows under a warnings header", "select 'Warning' as Level, 1 as Code, a as Message from t;",
+			warningsHeader + "Warning\t1\tA\n", warningsHeader + "Warning\t1\tB\n", catRows},
+		// Two statements on one line: the rows of the second are not plan output.
+		{"explain and a query on one line", "explain select 1; select a from t;", "id\nx\na\n1\n", "id\nx\na\n2\n", catRows},
+		{"semicolon in a literal", "explain select ';' from t;", "id\nTableReader\n", "id\nIndexReader\n", catPlan},
+		{"text that does not parse", "explain select from;", "a\n1\n", "a\n2\n", catRows},
+		// LIMIT counts only where it makes the returned rows undefined.
+		{"limit in a literal", "select 'limit', a from t;", "limit\ta\nlimit\t1\n", "limit\ta\nlimit\t2\n", catRows},
+		{"limit in a comment", "select a /* limit */ from t;", "a\n1\n", "a\n2\n", catRows},
+		{"limit under exists", "select exists (select a from t limit 2) as e;", "e\n1\n", "e\n0\n", catRows},
+		{"limit in a derived table", "select * from (select a from t limit 1) x order by a;", "a\n1\n", "a\n2\n", catLimit},
+		{"limit in a union", "(select a from t) union all (select a from t) limit 1;", "a\n1\n", "a\n2\n", catLimit},
+		// A row that names a profiled variable may change its value, nothing else.
+		{"show variables row is gone", "show variables like 'tidb_exec%';", "Variable_name\tValue\ntidb_executor_concurrency\t5\n", "Variable_name\tValue\n", catRows},
+		{"show variables row is added", "show variables like 'tidb_exec%';", "Variable_name\tValue\n", "Variable_name\tValue\ntidb_executor_concurrency\t2\n", catRows},
+		{"variable table", "select variable_name, current_value from information_schema.variables_info where variable_name = 'tidb_executor_concurrency';",
+			"variable_name\tcurrent_value\ntidb_executor_concurrency\t5\n", "variable_name\tcurrent_value\ntidb_executor_concurrency\t2\n", catReadsVar},
+		{"variable name next to data", "select 'variables', 'tidb_executor_concurrency', a from t;",
+			"variables\ttidb_executor_concurrency\ta\nvariables\ttidb_executor_concurrency\t1\n",
+			"variables\ttidb_executor_concurrency\ta\nvariables\ttidb_executor_concurrency\t2\n", catRows},
 	}
 	for _, c := range cases {
 		got := classify(p, stmt{echo: c.query + "\n"}, c.baseline, c.actual, false)
@@ -150,6 +174,33 @@ tidb_max_chunk_size = 32
 	require.Contains(t, warnings, "sql_mode")
 	require.Contains(t, warnings, "tidb_max_chunk_size")
 	require.NotContains(t, warnings, "tidb_executor_concurrency")
+
+	// mysql-tester sets these on every session too.
+	for _, n := range []string{"tidb_enable_pseudo_for_outdated_stats", "tidb_enable_analyze_snapshot", "tidb_enable_clustered_index"} {
+		require.True(t, isTesterOverride(n), n)
+	}
+
+	// A value that holds credentials stays out of everything that is printed.
+	const secret = "s3://bucket/prefix?access-key=AKIDEXAMPLE&secret-access-key=SECRETEXAMPLE"
+	withSecret, err := loadProfile(writeFile(t, "secret.toml", "[sysvars]\ntidb_cloud_storage_uri = \""+secret+"\"\ntidb_executor_concurrency = 2\n"))
+	require.NoError(t, err)
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	show := func(name, value string) {
+		mock.ExpectQuery("SHOW GLOBAL VARIABLES").WithArgs(name).
+			WillReturnRows(sqlmock.NewRows([]string{"Variable_name", "Value"}).AddRow(name, value))
+	}
+	// The server shows the URI with its secrets removed, so it never matches.
+	show("tidb_cloud_storage_uri", "s3://bucket/prefix?access-key=xxxxxx")
+	show("tidb_executor_concurrency", "5")
+	names, descriptions := withSecret.drifted(db)
+	require.Equal(t, []string{"tidb_cloud_storage_uri", "tidb_executor_concurrency"}, names)
+	shown := strings.Join(descriptions, "\n") + (&report{profile: withSecret}).markdown() + withSecret.display("tidb_cloud_storage_uri")
+	require.NotContains(t, shown, "SECRETEXAMPLE")
+	require.NotContains(t, shown, "AKIDEXAMPLE")
+	require.Contains(t, shown, "tidb_executor_concurrency: the server has 5")
+	require.NoError(t, mock.ExpectationsWereMet())
 
 	require.True(t, sameValue("ON", "1"))
 	require.True(t, sameValue("off", "0"))
@@ -197,6 +248,14 @@ func TestFromVars(t *testing.T) {
 	require.Contains(t, text, "\n# sql_mode = \"ANSI\"")
 	require.Contains(t, text, "\n# tidb_max_chunk_size = 32 ")
 	require.Contains(t, text, "\n# no_such_variable_xyz = 1 ")
+
+	// A new cluster starts with row format 2, although 1 is the registered
+	// value: 2 is the default and 1 is a setting worth keeping.
+	rowFormat, _ := profileFromVariables(map[string]string{"tidb_row_format_version": "2"})
+	require.NotContains(t, rowFormat, "tidb_row_format_version")
+	rowFormat, kept = profileFromVariables(map[string]string{"tidb_row_format_version": "1"})
+	require.Equal(t, 1, kept)
+	require.Contains(t, rowFormat, "\ntidb_row_format_version = 1 # default 2\n")
 
 	require.Equal(t, `"02"`, quoteTOML("02"))
 	require.Equal(t, "2", quoteTOML("2"))

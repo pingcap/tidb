@@ -64,6 +64,9 @@ var testerOverrides = []string{
 	"tidb_max_chunk_size",
 	"tidb_multi_statement_mode",
 	"tidb_hash_join_concurrency",
+	"tidb_enable_pseudo_for_outdated_stats",
+	"tidb_enable_analyze_snapshot",
+	"tidb_enable_clustered_index",
 }
 
 func loadProfile(path string) (*profile, error) {
@@ -135,13 +138,81 @@ func (p *profile) warnings() []string {
 	return ws
 }
 
+// setStatement is the statement that gives one variable its profile value.
+func (p *profile) setStatement(name string) string {
+	return "SET GLOBAL `" + name + "` = " + p.vars[name]
+}
+
 func (p *profile) initSQL() string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "-- System variable profile: %s\n", p.name)
 	for _, n := range p.names() {
-		fmt.Fprintf(&sb, "SET GLOBAL `%s` = %s;\n", n, p.vars[n])
+		sb.WriteString(p.setStatement(n) + ";\n")
 	}
 	return sb.String()
+}
+
+// secretVars hold credentials. The server hides them when it shows the
+// value, and so does everything this tool prints or writes to a report.
+var secretVars = map[string]bool{
+	"tidb_cloud_storage_uri": true, "tidb_auth_signing_key": true,
+}
+
+// display is the value of a variable as it may be shown to a person.
+func (p *profile) display(name string) string {
+	if secretVars[name] {
+		return "(hidden)"
+	}
+	return p.raw[name]
+}
+
+// drifted lists the profile's variables whose global value on the server is
+// no longer the profile's, with a description of each for a person.
+func (p *profile) drifted(db *sql.DB) (names, descriptions []string) {
+	for _, n := range p.names() {
+		var name string
+		var got sql.NullString
+		if err := db.QueryRow("SHOW GLOBAL VARIABLES WHERE Variable_name = ?", n).Scan(&name, &got); err != nil {
+			names = append(names, n)
+			descriptions = append(descriptions, fmt.Sprintf("%s: %v", n, err))
+			continue
+		}
+		if !sameValue(got.String, p.raw[n]) {
+			// The profile's value is left out: the server hides the secret in
+			// some values, such as a storage URI, and this text goes to logs.
+			names = append(names, n)
+			descriptions = append(descriptions, fmt.Sprintf("%s: the server has %s, which is not the profile's value", n, got.String))
+		}
+	}
+	return names, descriptions
+}
+
+// restore puts back the profile's global values that the test that just ran
+// changed. A test that sets a global variable resets it to the default when
+// it is done, which is not the profile's value, so without this every later
+// test would run without that setting.
+func (p *profile) restore(port, after string) error {
+	db, err := sql.Open("mysql", "root@tcp(127.0.0.1:"+port+")/")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	names, descriptions := p.drifted(db)
+	if len(names) == 0 {
+		return nil
+	}
+	for i, n := range names {
+		if _, err := db.Exec(p.setStatement(n)); err != nil {
+			return fmt.Errorf("restore %s of profile %s: %w", n, p.name, err)
+		}
+		if after != "" {
+			fmt.Printf("profile: restored after %s: %s\n", after, descriptions[i])
+		}
+	}
+	if _, descriptions = p.drifted(db); len(descriptions) > 0 {
+		return fmt.Errorf("profile %s could not be restored:\n  %s", p.name, strings.Join(descriptions, "\n  "))
+	}
+	return nil
 }
 
 // verify checks that the server took every setting. A statement that fails in
@@ -153,22 +224,11 @@ func (p *profile) verify(port string) error {
 		return err
 	}
 	defer db.Close()
-	var bad []string
-	for _, n := range p.names() {
-		var name string
-		var got sql.NullString
-		if err := db.QueryRow("SHOW GLOBAL VARIABLES WHERE Variable_name = ?", n).Scan(&name, &got); err != nil {
-			bad = append(bad, fmt.Sprintf("%s: %v", n, err))
-			continue
-		}
-		if !sameValue(got.String, p.raw[n]) {
-			bad = append(bad, fmt.Sprintf("%s: profile wants %s, server has %s", n, p.raw[n], got.String))
-			continue
-		}
-		fmt.Printf("profile: %s = %s\n", n, got.String)
-	}
-	if len(bad) > 0 {
+	if _, bad := p.drifted(db); len(bad) > 0 {
 		return fmt.Errorf("profile %s was not applied:\n  %s", p.name, strings.Join(bad, "\n  "))
+	}
+	for _, n := range p.names() {
+		fmt.Printf("profile: %s = %s\n", n, p.display(n))
 	}
 	return nil
 }

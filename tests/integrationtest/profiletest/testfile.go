@@ -25,6 +25,8 @@ import (
 type stmt struct {
 	// echo is the exact text written to the result file before the output.
 	echo string
+	// query is the text without the delimiter that ends it.
+	query string
 	// line is the line of the .test file where the statement ends.
 	line int
 	// isEcho marks an --echo command, which has no output of its own.
@@ -90,7 +92,7 @@ func loadStmts(path string) ([]stmt, error) {
 		case len(text) < 3:
 		case !testerCommands[cmd]:
 			if queryLog && !concurrent {
-				stmts = append(stmts, stmt{echo: text + "\n", line: line, sorted: sorted})
+				stmts = append(stmts, stmt{echo: text + "\n", query: strings.TrimSuffix(text, delimiter), line: line, sorted: sorted})
 			} else if len(stmts) > 0 {
 				stmts[len(stmts)-1].hasUnechoed = true
 			}

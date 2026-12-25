@@ -204,9 +204,7 @@ var (
 	// leadingCommentRe matches comments and white space before a statement.
 	leadingCommentRe = regexp.MustCompile(`(?s)^(\s+|/\*.*?\*/|--[^\n]*\n|#[^\n]*\n)+`)
 	orderByRe        = regexp.MustCompile(`(?i)\border\s+by\b`)
-	limitRe          = regexp.MustCompile(`(?i)\blimit\b`)
 	errorRe          = regexp.MustCompile(`(?m)^Error \d+ \(\w+\): `)
-	showVarsRe       = regexp.MustCompile(`(?i)\bshow\s+(global\s+|session\s+)?variables\b`)
 )
 
 const warningsHeader = "Level\tCode\tMessage\n"
@@ -222,21 +220,34 @@ func classify(p *profile, s stmt, baseline, actual string, strict bool) category
 		// An --echo has no output; text here belongs to an unechoed statement.
 		return catRows
 	}
-	query := leadingCommentRe.ReplaceAllString(s.echo, "")
+	sql := s.query
+	if sql == "" {
+		sql = s.echo
+	}
+	sh := parseShape(sql)
+	query := leadingCommentRe.ReplaceAllString(sql, "")
 	// Errors come first: an accepted error code with a changed message must
 	// not hide behind the plan and variable exemptions below.
 	if errorRe.MatchString(baseline) != errorRe.MatchString(actual) ||
 		(errorRe.MatchString(baseline) && errorLine(baseline) != errorLine(actual)) {
 		return catError
 	}
+	if !sh.single {
+		// Several statements on one line, or text that does not parse: which
+		// part of the output belongs to what is unknown, so nothing is exempted.
+		return catRows
+	}
 	if planStmtRe.MatchString(query) {
 		return catPlan
 	}
-	if onlyProfiledValuesDiffer(p, query, baseline, actual) {
+	if onlyProfiledValuesDiffer(p, sh, query, baseline, actual) {
 		return catReadsVar
 	}
-	baseRows, baseWarn := splitWarnings(baseline)
-	actRows, actWarn := splitWarnings(actual)
+	if sh.showWarnings {
+		return catWarnings
+	}
+	baseRows, baseWarn := splitWarnings(sh, baseline)
+	actRows, actWarn := splitWarnings(sh, actual)
 	if baseRows == actRows {
 		return catWarnings
 	}
@@ -249,7 +260,7 @@ func classify(p *profile, s stmt, baseline, actual string, strict bool) category
 		}
 		return catUnordered
 	}
-	if limitRe.MatchString(query) && !orderByRe.MatchString(query) {
+	if sh.limitNoOrder {
 		return catLimit
 	}
 	return catRows
@@ -287,7 +298,7 @@ func expectedToChange(p *profile, name string) bool {
 // onlyProfiledValuesDiffer reports whether the two outputs of a statement
 // that reads system variables differ only in values the profile is expected
 // to change. Everything else the statement returns must still match.
-func onlyProfiledValuesDiffer(p *profile, query, baseline, actual string) bool {
+func onlyProfiledValuesDiffer(p *profile, sh shape, query, baseline, actual string) bool {
 	if m := varSelectRe.FindStringSubmatch(query); m != nil {
 		refs := varRefRe.FindAllString(m[1], -1)
 		baseLines := strings.Split(baseline, "\n")
@@ -313,33 +324,39 @@ func onlyProfiledValuesDiffer(p *profile, query, baseline, actual string) bool {
 		}
 		return true
 	}
-	lower := strings.ToLower(query)
-	if !showVarsRe.MatchString(query) && !strings.Contains(lower, "variables") {
+	if !sh.listsVariables {
 		return false
 	}
-	// SHOW VARIABLES, or a query on a table of variables: rows that name a
-	// profiled variable may differ, the other rows may not.
-	return dropProfiledRows(p, baseline) == dropProfiledRows(p, actual)
-}
-
-// dropProfiledRows removes the rows in which some column is the name of a
-// variable that is expected to change.
-func dropProfiledRows(p *profile, output string) string {
-	lines := strings.Split(output, "\n")
-	kept := lines[:0:0]
-	for _, line := range lines {
-		named := false
-		for _, cell := range strings.Split(line, "\t") {
-			if expectedToChange(p, strings.ToLower(cell)) {
-				named = true
-				break
-			}
-		}
-		if !named {
-			kept = append(kept, line)
+	// SHOW VARIABLES, or a query on a table of variables: a row that names a
+	// profiled variable may differ in its other columns. Every row must still
+	// be there, in the same place and under the same name.
+	baseLines := strings.Split(baseline, "\n")
+	actLines := strings.Split(actual, "\n")
+	if len(baseLines) != len(actLines) {
+		return false
+	}
+	for i := range baseLines {
+		if baseLines[i] != actLines[i] && !sameProfiledVariableRow(p, baseLines[i], actLines[i]) {
+			return false
 		}
 	}
-	return strings.Join(kept, "\n")
+	return true
+}
+
+// sameProfiledVariableRow reports whether two rows have the same number of
+// columns and name, in the same column, one variable that is expected to change.
+func sameProfiledVariableRow(p *profile, baseLine, actLine string) bool {
+	baseCells := strings.Split(baseLine, "\t")
+	actCells := strings.Split(actLine, "\t")
+	if len(baseCells) != len(actCells) {
+		return false
+	}
+	for c := range baseCells {
+		if baseCells[c] == actCells[c] && expectedToChange(p, strings.ToLower(baseCells[c])) {
+			return true
+		}
+	}
+	return false
 }
 
 func errorLine(output string) string {
@@ -353,9 +370,15 @@ func errorLine(output string) string {
 
 // splitWarnings separates a statement's rows from the SHOW WARNINGS output
 // that mysql-tester appends to it.
-func splitWarnings(output string) (rows, warnings string) {
+func splitWarnings(sh shape, output string) (rows, warnings string) {
 	at := strings.LastIndex(output, warningsHeader)
 	if at < 0 || (at > 0 && output[at-1] != '\n') {
+		return output, ""
+	}
+	if at == 0 && sh.ownColumns {
+		// The statement returns rows, so its own header comes first. A query
+		// can name its columns like SHOW WARNINGS does, and then these are
+		// its rows, not warnings.
 		return output, ""
 	}
 	return output[:at], output[at:]
@@ -464,7 +487,7 @@ func (r *report) markdown() string {
 	fmt.Fprintf(&sb, "# Integration tests under profile `%s`\n\n", r.profile.name)
 	sb.WriteString("Settings:\n\n")
 	for _, n := range r.profile.names() {
-		fmt.Fprintf(&sb, "- `%s = %s`\n", n, r.profile.raw[n])
+		fmt.Fprintf(&sb, "- `%s = %s`\n", n, r.profile.display(n))
 	}
 	for _, w := range r.profile.warnings() {
 		fmt.Fprintf(&sb, "\nWarning: %s\n", w)

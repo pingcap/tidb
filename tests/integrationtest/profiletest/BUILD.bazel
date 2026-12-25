@@ -7,12 +7,16 @@ go_library(
         "fromvars.go",
         "main.go",
         "profile.go",
+        "shape.go",
         "testfile.go",
     ],
     importpath = "github.com/pingcap/tidb/tests/integrationtest/profiletest",
     visibility = ["//visibility:private"],
     deps = [
+        "//pkg/parser",
+        "//pkg/parser/ast",
         "//pkg/sessionctx/variable",
+        "//pkg/types/parser_driver",
         "@com_github_burntsushi_toml//:toml",
         "@com_github_go_sql_driver_mysql//:mysql",
     ],
@@ -31,5 +35,8 @@ go_test(
     embed = [":profiletest_lib"],
     flaky = True,
     shard_count = 9,
-    deps = ["@com_github_stretchr_testify//require"],
+    deps = [
+        "@com_github_data_dog_go_sqlmock//:go-sqlmock",
+        "@com_github_stretchr_testify//require",
+    ],
 )

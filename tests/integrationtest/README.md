@@ -78,8 +78,8 @@ tidb_executor_concurrency = 2
 ```
 
 To build a profile from a running cluster, save its `SHOW GLOBAL VARIABLES`
-output and convert it. Only values that differ from this build's defaults are
-kept; deployment settings and result-changing variables are written as comments:
+output and convert it. Only values that differ from the defaults of a new
+cluster of this build are kept; deployment settings and result-changing variables are written as comments:
 
 ```sh
 mysql -h <host> -P <port> -u root -B -e "SHOW GLOBAL VARIABLES" > <vars-file>
@@ -89,7 +89,9 @@ go run ./profiletest from-vars -in <vars-file> -out profiles/<profile-name>.toml
 The runner applies the profile with `SET GLOBAL` through
 `-initialize-sql-file`, checks that the server took every value, and records
 the results into `profile-out/<profile-name>/r/`. It does not change `r/`.
-It then compares each statement's output with the default result in `r/`:
+It runs one test file at a time and, before each, puts back any profile value
+that the previous file changed: a test that sets a global variable resets it to
+the default at its end, not to the profile's value. It then compares each statement's output with the default result in `r/`:
 
 | Difference | Outcome |
 |---|---|
@@ -100,6 +102,7 @@ It then compares each statement's output with the default result in `r/`:
 | Same rows in a different order, with `ORDER BY` | Listed for review |
 | Different rows from `LIMIT` without `ORDER BY` | Listed for review |
 | Same rows, different warnings | Listed for review |
+| Any difference in a line that holds several statements, or text that does not parse as SQL | Failure |
 | Different rows or errors | Failure |
 | Test file stopped on an unexpected error | Failure |
 
@@ -122,8 +125,10 @@ Limits:
 
 - A test that sets a variable itself overrides the profile for that session.
 - mysql-tester sets `tidb_init_chunk_size`, `tidb_max_chunk_size`,
-  `tidb_multi_statement_mode` and `tidb_hash_join_concurrency` on every
-  session, so a profile cannot change them.
+  `tidb_multi_statement_mode`, `tidb_hash_join_concurrency`,
+  `tidb_enable_pseudo_for_outdated_stats`, `tidb_enable_analyze_snapshot` and
+  `tidb_enable_clustered_index` on every session, so a profile cannot change
+  them.
 - A statement that fails unexpectedly stops its test file; the rest of that
   file is not compared.
 - `-p` cannot be combined with `-P`, and by default runs only with the new

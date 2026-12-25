@@ -111,12 +111,19 @@ func profileFromVariables(vars map[string]string) (toml string, kept int) {
 	for _, name := range names {
 		value := vars[name]
 		sv := variable.GetSysVar(name)
+		// A new cluster does not start with the registered value of every
+		// variable: bootstrap picks some of them, and the test server is a
+		// new cluster.
+		def := ""
+		if sv != nil {
+			def = variable.GlobalSystemVariableInitialValue(sv.Name, sv.Value)
+		}
 		switch {
 		case sv == nil:
 			skip = append(skip, entry{name, value, "unknown to this TiDB build"})
 		case !sv.HasGlobalScope() || sv.ReadOnly:
 			// Not settable with SET GLOBAL; nothing to copy.
-		case sameValue(sv.Value, value):
+		case sameValue(def, value):
 		case isEnvironmentVar(name):
 			skip = append(skip, entry{name, value, "describes the deployment, not SQL behavior"})
 		case resultChanging[name] != "":
@@ -124,7 +131,7 @@ func profileFromVariables(vars map[string]string) (toml string, kept int) {
 		case isTesterOverride(name):
 			skip = append(skip, entry{name, value, "set on every session by mysql-tester"})
 		default:
-			use = append(use, entry{name, value, "default " + quoteTOML(sv.Value)})
+			use = append(use, entry{name, value, "default " + quoteTOML(def)})
 		}
 	}
 	var sb strings.Builder
