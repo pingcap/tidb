@@ -682,6 +682,48 @@ fn check_commit_ts_write(columns: &[&str], assignments: &[tidb_ast::Assignment])
 
 impl tidb_ast::VisitorRef for Preprocessor<'_> {
     fn enter(&mut self, node: &dyn Any) -> bool {
+        // Most nodes are expressions; no other arm takes one.
+        if let Some(expr) = node.downcast_ref::<tidb_ast::Expr>() {
+            match expr {
+                tidb_ast::Expr::ParamMarker { .. } => self.result.has_param_marker = true,
+                // Go `*ast.TableNameExpr`: NEXTVAL's sequence is a table name
+                // as any other.
+                tidb_ast::Expr::TableName(path) => self.collect_table_name(path),
+                // Go `*ast.VariableExpr`.
+                tidb_ast::Expr::Assign { name, .. } => {
+                    let name = go_to_lower(&name);
+                    self.result.readonly_user_vars.remove(&name);
+                    self.vars_mutable.insert(name);
+                }
+                tidb_ast::Expr::UserVar(name)
+                    if matches!(
+                        self.stmt_tp,
+                        StmtType::Select | StmtType::Update | StmtType::Insert | StmtType::Delete
+                    ) =>
+                {
+                    let name = go_to_lower(&name);
+                    if !self.vars_mutable.contains(&name) {
+                        self.result.readonly_user_vars.insert(name);
+                    }
+                }
+                // Go `*ast.FuncCastExpr` (`JSON_SUM_CRC32` is an
+                // `*ast.JSONSumCrc32Expr` there).
+                tidb_ast::Expr::Cast(cast) if cast.style != tidb_ast::CastStyle::JsonSumCrc32 => {
+                    self.err = check_spatial_cast(cast)
+                        .or_else(|| check_func_cast_expr(cast).err().map(PlanError::eval));
+                }
+                tidb_ast::Expr::Cast(cast) => self.err = check_spatial_cast(cast),
+                // Go `*ast.FuncCallExpr`: stored procedures are not supported.
+                tidb_ast::Expr::GenericFuncCall { schema, name, .. } => {
+                    // A backquoted name the parser gives no schema is looked
+                    // up in the current database.
+                    let schema = if schema.is_empty() { self.ctx.current_db() } else { schema };
+                    self.err = Some(function_not_exists(schema, name));
+                }
+                _ => {}
+            }
+            return self.err.is_some();
+        }
         if matches!(
             node.downcast_ref::<tidb_ast::AdminStmt>(),
             Some(tidb_ast::AdminStmt::CreateBinding(_) | tidb_ast::AdminStmt::DropBinding(_))
@@ -741,63 +783,27 @@ impl tidb_ast::VisitorRef for Preprocessor<'_> {
                 self.result.has_as_of = true;
             }
             self.collect_table_name(&table_ref.name);
-        } else if let Some(expr) = node.downcast_ref::<tidb_ast::Expr>() {
-            match expr {
-                tidb_ast::Expr::ParamMarker { .. } => self.result.has_param_marker = true,
-                // Go `*ast.TableNameExpr`: NEXTVAL's sequence is a table name
-                // as any other.
-                tidb_ast::Expr::TableName(path) => self.collect_table_name(path),
-                // Go `*ast.VariableExpr`.
-                tidb_ast::Expr::Assign { name, .. } => {
-                    let name = go_to_lower(&name);
-                    self.result.readonly_user_vars.remove(&name);
-                    self.vars_mutable.insert(name);
-                }
-                tidb_ast::Expr::UserVar(name)
-                    if matches!(
-                        self.stmt_tp,
-                        StmtType::Select | StmtType::Update | StmtType::Insert | StmtType::Delete
-                    ) =>
-                {
-                    let name = go_to_lower(&name);
-                    if !self.vars_mutable.contains(&name) {
-                        self.result.readonly_user_vars.insert(name);
-                    }
-                }
-                // Go `*ast.FuncCastExpr` (`JSON_SUM_CRC32` is an
-                // `*ast.JSONSumCrc32Expr` there).
-                tidb_ast::Expr::Cast(cast) if cast.style != tidb_ast::CastStyle::JsonSumCrc32 => {
-                    self.err = check_spatial_cast(cast)
-                        .or_else(|| check_func_cast_expr(cast).err().map(PlanError::eval));
-                }
-                tidb_ast::Expr::Cast(cast) => self.err = check_spatial_cast(cast),
-                // Go `*ast.FuncCallExpr`: stored procedures are not supported.
-                tidb_ast::Expr::GenericFuncCall { schema, name, .. } => {
-                    // A backquoted name the parser gives no schema is looked
-                    // up in the current database.
-                    let schema = if schema.is_empty() { self.ctx.current_db() } else { schema };
-                    self.err = Some(function_not_exists(schema, name));
-                }
-                _ => {}
-            }
         }
         self.err.is_some()
     }
 
     fn leave(&mut self, node: &dyn Any) -> bool {
+        if let Some(expr) = node.downcast_ref::<tidb_ast::Expr>() {
+            // Go `Leave`'s `*ast.FuncCallExpr` arm: NAME_CONST's arguments are
+            // constants.
+            if let tidb_ast::Expr::Func { name, args, .. } = expr {
+                if tidb_mysql::lowercase_equal(name, "name_const") {
+                    if let Err(error) = check_name_const_args(args) {
+                        self.err = Some(PlanError::eval(error));
+                    }
+                }
+            }
+            // An expression writes no database.
+            return self.err.is_none();
+        }
         if let Some(insert) = node.downcast_ref::<tidb_ast::InsertStmt>() {
             // The INSERT target, which Go's `Enter` resolves before the rest.
             self.collect_table_name(&insert.table);
-        } else if let Some(tidb_ast::Expr::Func { name, args, .. }) =
-            node.downcast_ref::<tidb_ast::Expr>()
-        {
-            // Go `Leave`'s `*ast.FuncCallExpr` arm: NAME_CONST's arguments are
-            // constants.
-            if go_to_lower(&name) == "name_const" {
-                if let Err(error) = check_name_const_args(args) {
-                    self.err = Some(PlanError::eval(error));
-                }
-            }
         }
         // Go `Leave`'s `p.checkSchemaReadOnlyInStmt(in)` (bf712cf67f6).
         self.check_schema_read_only_in_stmt(node);
