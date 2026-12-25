@@ -54,36 +54,27 @@ func TestGlobalMemArbitrator(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 
+	tk.MustQuery("select @@tidb_mem_quota_query").Check(testkit.Rows("-2"))
+	require.Equal(t, int64(memory.ServerMemoryLimit.Load()/2), tk.Session().GetSessionVars().MemQuotaQuery)
 	tk.MustQuery("select @@global.tidb_mem_arbitrator_mode, @@tidb_mem_arbitrator_mode").Check(testkit.Rows("priority priority"))
 	require.True(t, memory.UsingGlobalMemArbitration())
 	require.Equal(t, memory.ArbitratorModePriority, memory.GlobalMemArbitrator().WorkMode())
-	tk.MustExec("set global tidb_mem_arbitrator_mode = disable")
-	require.False(t, memory.UsingGlobalMemArbitration())
 
 	tk.MustExecToErr("set @@tidb_mem_arbitrator_mode = standard") // only global
 	require.Equal(t, tk.ExecToErr("set global tidb_mem_arbitrator_mode = 1").Error(), "tidb_mem_arbitrator_mode: disable; standard; priority;")
-	require.Equal(t, memory.ArbitratorModeDisable, memory.GlobalMemArbitrator().WorkMode())
-	require.Nil(t, memory.GlobalMemArbitrator())
-
-	tk.MustExec("set global tidb_mem_arbitrator_mode = default")
-	tk.MustQuery("select @@tidb_mem_arbitrator_mode").Check(testkit.Rows("priority"))
 	require.Equal(t, memory.ArbitratorModePriority, memory.GlobalMemArbitrator().WorkMode())
-
-	tk.MustExec("set global tidb_mem_arbitrator_mode = disable")
-	require.Equal(t, memory.ArbitratorModeDisable, memory.GlobalMemArbitrator().WorkMode())
 
 	tk.MustExec("set global tidb_mem_arbitrator_mode = standard")
 	tk.MustQuery("select @@tidb_mem_arbitrator_mode").Check(testkit.Rows("standard"))
 	require.Equal(t, memory.ArbitratorModeStandard, memory.GlobalMemArbitrator().WorkMode())
 
-	tk.MustExec("set global tidb_mem_arbitrator_mode = priority")
+	tk.MustExec("set global tidb_mem_arbitrator_mode = default")
 	tk.MustQuery("select @@tidb_mem_arbitrator_mode").Check(testkit.Rows("priority"))
 	require.Equal(t, memory.ArbitratorModePriority, memory.GlobalMemArbitrator().WorkMode())
 
-	tk.MustExec("set global tidb_mem_arbitrator_mode = default")
-	tk.MustQuery("select @@tidb_mem_arbitrator_mode").Check(testkit.Rows("priority"))
 	tk.MustExec("set global tidb_mem_arbitrator_mode = disable")
 	require.False(t, memory.UsingGlobalMemArbitration())
+	require.Nil(t, memory.GlobalMemArbitrator())
 	const maxServerLimit uint64 = 1e15
 	maxServerLimitStr := fmt.Sprintf("%d", maxServerLimit)
 	tk.MustExec(fmt.Sprintf("set global tidb_server_memory_limit=%d", maxServerLimit))
