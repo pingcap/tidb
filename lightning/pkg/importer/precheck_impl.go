@@ -18,6 +18,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	stderrors "errors"
 	"fmt"
 	"net/url"
 	"path/filepath"
@@ -820,13 +821,42 @@ func dialEtcdWithCfg(
 		DialOptions: []grpc.DialOption{
 			config.DefaultGrpcKeepaliveParams,
 			grpc.WithBlock(),
-			grpc.WithReturnConnectionError(),
 		},
 	}
-	return metaservice.DialEtcdClient(
-		ctx, keyspaceName, addrs, tlsCfg.ToPDSecurityOption(),
-		newPDClientWithAPIContext, componentName, nil, etcdCfg,
-	)
+	return dialEtcdWithRetry(ctx, etcdCfg, func(cfg clientv3.Config) (*clientv3.Client, error) {
+		return metaservice.DialEtcdClient(
+			ctx, keyspaceName, addrs, tlsCfg.ToPDSecurityOption(),
+			newPDClientWithAPIContext, componentName, nil, cfg,
+		)
+	})
+}
+
+func dialEtcdWithRetry(
+	ctx context.Context,
+	etcdCfg clientv3.Config,
+	dial func(clientv3.Config) (*clientv3.Client, error),
+) (*clientv3.Client, error) {
+	const maxAttempts = 3
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		// WithReturnConnectionError can turn a deadline into an unwrapped
+		// string. Only request connection details on the final attempt.
+		if attempt == maxAttempts {
+			etcdCfg.DialOptions = append(etcdCfg.DialOptions, grpc.WithReturnConnectionError())
+		}
+		cli, err := dial(etcdCfg)
+		if err == nil || attempt >= maxAttempts || ctx.Err() != nil || !stderrors.Is(err, context.DeadlineExceeded) {
+			return cli, err
+		}
+		logutil.Logger(ctx).Warn("retrying etcd connection after dial timeout", zap.Int("attempt", attempt), zap.Error(err))
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Duration(attempt) * time.Second):
+		}
+	}
 }
 
 // Check implements Checker interface.

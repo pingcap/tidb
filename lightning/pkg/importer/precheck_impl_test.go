@@ -18,6 +18,8 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/docker/go-units"
@@ -30,6 +32,7 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/objstore"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/tests/v3/integration"
@@ -591,6 +594,56 @@ func (s *precheckImplSuite) TestTableEmptyCheckBasic() {
 	s.Require().Equal(precheck.Critical, result.Severity)
 	s.T().Logf("check result message: %s", result.Message)
 	s.Require().False(result.Passed)
+}
+
+func TestDialEtcdWithRetry(t *testing.T) {
+	timeout := fmt.Errorf("dial: %w", context.DeadlineExceeded)
+	for _, tc := range []struct {
+		name     string
+		results  []error
+		wantErr  error
+		wantWait time.Duration
+	}{
+		{"success", []error{nil}, nil, 0},
+		{"recover", []error{timeout, nil}, nil, time.Second},
+		{"exhausted", []error{timeout, timeout, context.DeadlineExceeded}, context.DeadlineExceeded, 3 * time.Second},
+		{"invalid endpoints", []error{clientv3.ErrNoAvailableEndpoints}, clientv3.ErrNoAvailableEndpoints, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				want := &clientv3.Client{}
+				calls := 0
+				cli, err := dialEtcdWithRetry(t.Context(), clientv3.Config{}, func(cfg clientv3.Config) (*clientv3.Client, error) {
+					calls++
+					require.LessOrEqual(t, calls, len(tc.results))
+					require.Equal(t, calls == 3, len(cfg.DialOptions) > 0)
+					if err := tc.results[calls-1]; err != nil {
+						return nil, err
+					}
+					return want, nil
+				})
+				require.ErrorIs(t, err, tc.wantErr)
+				require.Equal(t, len(tc.results), calls)
+				require.Equal(t, tc.wantWait, time.Since(start))
+				if tc.wantErr == nil {
+					require.Same(t, want, cli)
+				}
+			})
+		})
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		start := time.Now()
+		time.AfterFunc(100*time.Millisecond, cancel)
+		_, err := dialEtcdWithRetry(ctx, clientv3.Config{}, func(clientv3.Config) (*clientv3.Client, error) {
+			return nil, context.DeadlineExceeded
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, 100*time.Millisecond, time.Since(start))
+	})
 }
 
 func (s *precheckImplSuite) TestCDCPITRCheckItem() {
