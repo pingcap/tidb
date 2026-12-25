@@ -136,14 +136,15 @@ pub struct BaseGroupConcat4String {
 }
 
 impl BaseGroupConcat4String {
-    /// Go `EvalString` of an argument: a string's bytes, or an ENUM, SET
-    /// or BIT column's `ToString` (Go `Column.EvalString`'s hybrid case).
+    /// Go `EvalString` of an argument: a string's or a hexadecimal or bit
+    /// literal's bytes, or an ENUM, SET or BIT column's `ToString` (Go `Column.EvalString`'s hybrid case).
     /// The planner casts every other argument to a string first.
     fn eval_string(arg: &Expression, sctx: &AggFuncUpdateContext, row: Row<'_>) -> Result<Option<Vec<u8>>, ExecError> {
         Ok(match arg.eval(sctx, row).map_err(ExecError::Eval)? {
             Datum::Null => None,
             Datum::String(text) => Some(text.into_bytes()),
             Datum::Bytes(bytes) => Some(bytes),
+            Datum::BinaryLiteral(literal) => Some(literal.as_bytes().to_vec()),
             hybrid @ (Datum::Enum(..) | Datum::Set(..) | Datum::Bit(_)) => {
                 Some(hybrid.sql_bytes().map_err(|error| ExecError::internal(error.to_string()))?)
             }

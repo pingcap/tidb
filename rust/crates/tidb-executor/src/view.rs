@@ -240,16 +240,17 @@ pub fn build_view_table_info(name: &str, view: &crate::ViewDef) -> tidb_model::T
     use tidb_ast::{ViewAlgorithm, ViewCheckOption, ViewSecurity};
     use tidb_model::table::ViewInfo;
     use tidb_parser::auth::UserIdentity;
+    // Go `executor.CreateView` stores a column's name and no type: each reader
+    // builds the body for it ([`view_column_list`]).
     let columns = view
         .columns
         .iter()
         .enumerate()
         .map(
-            |(offset, (column_name, field_type))| tidb_model::ColumnInfo {
+            |(offset, (column_name, _))| tidb_model::ColumnInfo {
                 id: i64::try_from(offset).expect("a column offset fits in i64") + 1,
                 name: CiString::new(column_name.clone()),
                 offset: i64::try_from(offset).expect("a column offset fits in i64"),
-                field_type: field_type.clone(),
                 state: SchemaState::PUBLIC,
                 ..tidb_model::ColumnInfo::default()
             },

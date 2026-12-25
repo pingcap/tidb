@@ -227,7 +227,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 &group_exprs,
                 &pinned,
                 names,
-                false,
+                true,
                 &mut offenders,
             );
         }
@@ -244,7 +244,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 &group_exprs,
                 &pinned,
                 names,
-                false,
+                true,
                 &mut offenders,
             );
         }
@@ -334,7 +334,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 &[],
                 &no_pins,
                 names,
-                true,
+                false,
                 &mut offenders,
             );
         }
@@ -352,7 +352,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     &[],
                     &no_pins,
                     names,
-                    true,
+                    false,
                     &mut offenders,
                 );
             }
@@ -368,7 +368,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     &[],
                     &no_pins,
                     names,
-                    true,
+                    false,
                     &mut offenders,
                 );
             }
@@ -847,11 +847,11 @@ fn collect_offenders(
     group_exprs: &[&Expr],
     pinned: &HashSet<usize>,
     names: &[FieldName],
-    report_unresolved: bool,
+    with_group_clause: bool,
     out: &mut Vec<Offender>,
 ) {
     let expr = inner_from_parentheses_and_unary_plus(expr);
-    if is_exempt(expr) {
+    if is_exempt(expr, with_group_clause) {
         return;
     }
     if !matches!(expr, Expr::Column(_))
@@ -861,12 +861,12 @@ fn collect_offenders(
     {
         return;
     }
-    for path in bare_columns(expr) {
+    for path in bare_columns(expr, with_group_clause) {
         let offset = find_field_name(names, &path);
         match offset {
             // Go's GROUP BY check (`allColFromExprNode`) skips a name the
             // plan does not resolve; the ordinary column resolver reports it.
-            None if !report_unresolved => continue,
+            None if with_group_clause => continue,
             Some(offset) if pinned.contains(&offset) => continue,
             _ => {}
         }
@@ -916,15 +916,17 @@ pub fn inner_from_parentheses_and_unary_plus(expr: &Expr) -> &Expr {
     }
 }
 
-/// Whether the expression carries no obligation of its own: an aggregate
-/// collapses its whole group, `ANY_VALUE()` says the caller accepts an
-/// arbitrary row, and `GROUPING()` is checked by its own rule.
+/// Whether the whole expression carries no obligation of its own: an
+/// aggregate collapses its whole group, `ANY_VALUE()` says the caller accepts
+/// an arbitrary row, and beside a `GROUP BY` `GROUPING()` is checked by its
+/// own rule (Go `checkExprInGroupByOrIsSingleValue`).
 #[must_use]
-pub fn is_exempt(expr: &Expr) -> bool {
+pub fn is_exempt(expr: &Expr, with_group_clause: bool) -> bool {
     match expr {
         Expr::Aggregate { .. } | Expr::GroupConcat { .. } => true,
         Expr::Func { name, .. } => {
-            name.eq_ignore_ascii_case("any_value") || name.eq_ignore_ascii_case("grouping")
+            name.eq_ignore_ascii_case("any_value")
+                || (with_group_clause && name.eq_ignore_ascii_case("grouping"))
         }
         _ => false,
     }
@@ -968,16 +970,17 @@ pub fn aggregates_anywhere(expr: &Expr) -> bool {
     found
 }
 
-/// Every column `expr` reads OUTSIDE an aggregate or an `ANY_VALUE()`, which
-/// are the subtrees that answer for their own columns.
+/// Every column `expr` reads outside an aggregate and, without a `GROUP BY`,
+/// outside an `ANY_VALUE()`: Go's `colNameResolver` beside a `GROUP BY`,
+/// `colResolverForOnlyFullGroupBy` otherwise.
 #[must_use]
-pub fn bare_columns(expr: &Expr) -> Vec<tidb_ast::NamePath> {
+pub fn bare_columns(expr: &Expr, with_group_clause: bool) -> Vec<tidb_ast::NamePath> {
     let mut found = Vec::new();
-    collect_bare_columns(expr, &mut found);
+    collect_bare_columns(expr, with_group_clause, &mut found);
     found
 }
 
-fn collect_bare_columns(expr: &Expr, out: &mut Vec<tidb_ast::NamePath>) {
+fn collect_bare_columns(expr: &Expr, with_group_clause: bool, out: &mut Vec<tidb_ast::NamePath>) {
     super::aggregation::walk_exprs(expr, &mut |node| match node {
         // An outer block's aggregate, which reads no column of this one.
         Expr::Column(_) if is_aggregate_function(node) => true,
@@ -985,18 +988,19 @@ fn collect_bare_columns(expr: &Expr, out: &mut Vec<tidb_ast::NamePath>) {
             out.push(path.clone());
             true
         }
-        // Go's resolver exempts only aggregates, `ANY_VALUE()` and subqueries:
-        // a window call's arguments, `PARTITION BY` and `ORDER BY` columns are
+        // Go's resolvers exempt nothing else but subqueries: a window call's
+        // arguments, `PARTITION BY` and `ORDER BY` columns are
         // visited like any other, so an aggregated query must justify them.
         // A subquery has its OWN scope. The outer names it correlates to go
         // unchecked here, which is the permissive side and Go's too on this
         // path.
         Expr::Subquery(_) | Expr::Exists { .. } => true,
         Expr::InSubquery { expr, .. } | Expr::CompareSubquery { left: expr, .. } => {
-            collect_bare_columns(expr, out);
+            collect_bare_columns(expr, with_group_clause, out);
             true
         }
-        other => is_exempt(other),
+        Expr::Func { name, .. } => !with_group_clause && name.eq_ignore_ascii_case("any_value"),
+        other => is_aggregate_function(other),
     });
 }
 

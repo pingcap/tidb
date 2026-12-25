@@ -24,6 +24,32 @@ pub struct PbConverter<'a> {
     zone: &'a tidb_datatype::SessionTimeZone,
 }
 
+/// Whether `value` is a float constant `PbConverter.encodeDatum` refuses.
+fn is_negative_zero(value: f64) -> bool {
+    value == 0.0 && value.is_sign_negative()
+}
+
+/// Whether Go `PbConverter.conOrCorColToPBExpr` converts a constant holding
+/// `value`: [`PbConverter::encode_datum`]'s refusals, without encoding it.
+pub(crate) fn datum_has_pb_expr(value: &Datum) -> bool {
+    match value {
+        Datum::Float32(value) | Datum::Real(value) => !is_negative_zero(*value),
+        Datum::Null
+        | Datum::Int(_)
+        | Datum::UInt(_)
+        | Datum::String(_)
+        | Datum::BinaryLiteral(_)
+        | Datum::Bit(_)
+        | Datum::Bytes(_)
+        | Datum::Duration(_)
+        | Datum::Decimal(_)
+        | Datum::Time(_)
+        | Datum::Enum(..)
+        | Datum::VectorFloat32(_) => true,
+        _ => false,
+    }
+}
+
 impl<'a> PbConverter<'a> {
     /// Go `NewPBConverter`.
     pub fn new(
@@ -113,7 +139,7 @@ impl<'a> PbConverter<'a> {
             // PB float constants reuse mem-comparable encoding, which
             // normalizes -0 to +0; a negative zero stays at root.
             Datum::Float32(value) | Datum::Real(value) => {
-                if *value == 0.0 && value.is_sign_negative() {
+                if is_negative_zero(*value) {
                     return None;
                 }
                 tidb_codec::encode_float(&mut val, *value);

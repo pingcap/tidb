@@ -1,0 +1,322 @@
+## group_concat_binary_literal
+create table t10(a int)
+insert into t10 values (1),(2)
+select group_concat(x'41') from t10
+=> ROWS A,A
+select group_concat(b'1000001' order by a) from t10
+=> ROWS A,A
+select group_concat(distinct x'41',a order by a) from t10
+=> ROWS A1,A2
+select hex(group_concat(x'ff')) from t10
+=> ROWS FF2CFF
+## constant_pushdown
+create table t13(id int primary key, f double, r float, s varchar(9), j json, e set('a','b'))
+insert into t13 values (1,0,0,'a','1','a'),(2,1,1,'b','2','b')
+select id from t13 where f>-0e0
+=> ROWS 2
+select id from t13 where s=round(-0.2e0)
+=> ROWS 1;2
+select id from t13 where f<=0*-1e0
+=> ROWS 1
+select id from t13 where f in (-0e0,id)
+=> ROWS 1
+select sum(f*-0e0) from t13
+=> ROWS 0
+select max(if(f>1,1,-0e0)) from t13
+=> ROWS -0
+select count(*) from t13 group by f+-0e0
+=> ROWS 1;1
+prepare p13 from 'select id from t13 where r>?'
+set @m0=-0e0
+execute p13 using @m0
+=> ROWS 2
+explain format='brief' select id from t13 where f>-0e0
+=> ROWS Projection|8000.00|root||test.t13.id;└─Selection|8000.00|root||gt(test.t13.f, -0);  └─TableReader|10000.00|root||data:TableFullScan;    └─TableFullScan|10000.00|cop[tikv]|table:t13|keep order:false, stats:pseudo
+explain format='brief' select id from t13 where f>-0e0 and f<5
+=> ROWS Projection|2658.67|root||test.t13.id;└─Selection|2658.67|root||gt(test.t13.f, -0);  └─TableReader|3323.33|root||data:Selection;    └─Selection|3323.33|cop[tikv]||lt(test.t13.f, 5);      └─TableFullScan|10000.00|cop[tikv]|table:t13|keep order:false, stats:pseudo
+explain format='brief' select id from t13 where f>0e0
+=> ROWS TableReader|3333.33|root||data:Projection;└─Projection|3333.33|cop[tikv]||test.t13.id;  └─Selection|3333.33|cop[tikv]||gt(test.t13.f, 0);    └─TableFullScan|10000.00|cop[tikv]|table:t13|keep order:false, stats:pseudo
+explain format='brief' select sum(f*-0e0) from t13
+=> ROWS HashAgg|1.00|root||funcs:sum(Column#9)->Column#8;└─Projection|10000.00|root||mul(test.t13.f, -0)->Column#9;  └─TableReader|10000.00|root||data:TableFullScan;    └─TableFullScan|10000.00|cop[tikv]|table:t13|keep order:false, stats:pseudo
+explain format='brief' select id from t13 where j=(select j from t13 where id=1)
+=> ROWS Projection|8000.00|root||test.t13.id;└─Selection|8000.00|root||eq(test.t13.j, ScalarQueryCol#15("1"));  └─TableReader|10000.00|root||data:TableFullScan;    └─TableFullScan|10000.00|cop[tikv]|table:t13|keep order:false, stats:pseudo;ScalarSubQuery|N/A|root||Output: ScalarQueryCol#15;└─MaxOneRow|1.00|root||;  └─Projection|1.00|root||test.t13.j;    └─Point_Get|1.00|root|table:t13|handle:1
+explain format='brief' select id from t13 where e=(select e from t13 where id=1)
+=> ROWS Projection|8000.00|root||test.t13.id;└─Selection|8000.00|root||eq(test.t13.e, ScalarQueryCol#15("a"));  └─TableReader|10000.00|root||data:TableFullScan;    └─TableFullScan|10000.00|cop[tikv]|table:t13|keep order:false, stats:pseudo;ScalarSubQuery|N/A|root||Output: ScalarQueryCol#15;└─MaxOneRow|1.00|root||;  └─Projection|1.00|root||test.t13.e;    └─Point_Get|1.00|root|table:t13|handle:1
+update t13 set s='z' where r=-0e0
+select id,s from t13
+=> ROWS 1|z;2|b
+## ilike_null
+create table t25(id int primary key, b varchar(10))
+insert into t25 values(1,'a'),(2,null)
+select id from t25 where not (b ilike null)
+=> ROWS 
+select id from t25 where b not ilike null
+=> ROWS 
+prepare p25 from 'select id from t25 where not (b ilike ?)'
+set @n=null
+execute p25 using @n
+=> ROWS 
+select id from t25 where not (null ilike b)
+=> ROWS 
+delete from t25 where not (b ilike null)
+select max(b ilike null) from t25
+=> ROWS NULL
+select sum(b ilike null) from t25
+=> ROWS NULL
+select (b ilike null)+1 from t25
+=> ROWS NULL;NULL
+## view_column_types
+create table t23(i int)
+insert into t23 values(1)
+create view v23 as select cume_dist() over (order by i) c, percent_rank() over (order by i) p from t23
+select * from v23
+=> ROWS 1|0
+desc v23
+=> ROWS c|double(23,31)|YES||NULL|;p|double(22,31)|YES|PRI|NULL|
+## only_full_group_by
+create table r(a int, b int, c int, unique key(c))
+insert into r values(1,5,1),(1,6,2)
+select a,any_value(b)>0 from r group by a
+=> ERR 1055 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.r.b' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+select a,(any_value(b)) is null from r group by a
+=> ERR 1055 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.r.b' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+select a,+any_value(b)>0 from r group by a
+=> ERR 1055 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.r.b' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+select a,-any_value(b) from r group by a
+=> ERR 1055 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.r.b' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+select a,abs(any_value(a)) from r group by a
+=> ROWS 1|1
+select a from r group by a order by any_value(b)+1
+=> ERR 1055 Expression #1 of ORDER BY is not in GROUP BY clause and contains nonaggregated column '' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+select a,any_value(b)+1 from r group by a with rollup
+=> ERR 3602 Argument 2 of GROUPING function is not in GROUP BY
+select a,grouping(a)+1 from r group by a with rollup order by 2
+=> ROWS 1|1;NULL|2
+select count(*),any_value(b)+1>0 from r
+=> ROWS 2|1
+select any_value(b)>0,a from r
+=> ERR 8123 In aggregated query without GROUP BY, expression #2 of SELECT list contains nonaggregated column 'a'; this is incompatible with sql_mode=only_full_group_by
+select grouping(a),count(*) from r
+=> ERR 8123 In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column 'a'; this is incompatible with sql_mode=only_full_group_by
+select count(*),abs(any_value(b))>0 from r
+=> ROWS 2|1
+select c,any_value(b)+1 from r group by c order by c
+=> ERR 1055 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.r.b' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+select any_value(b)+1 x from r group by any_value(b)+1 order by x
+=> ROWS 6;7
+## index_scan_two_ranges
+create table bi(id int primary key, c bigint, u bigint unsigned, key ic(c), key iu(u))
+explain format='brief' select id from bi where c <> 9223372036854775807
+=> ROWS IndexReader|6656.67|root||index:Projection;└─Projection|6656.67|cop[tikv]||test.bi.id;  └─IndexRangeScan|6656.67|cop[tikv]|table:bi, index:ic(c)|range:[-inf,+inf), (9223372036854775807,+inf], keep order:false, stats:pseudo
+explain format='brief' select id from bi where c <> -9223372036854775808
+=> ROWS IndexReader|6656.67|root||index:Projection;└─Projection|6656.67|cop[tikv]||test.bi.id;  └─IndexRangeScan|6656.67|cop[tikv]|table:bi, index:ic(c)|range:[-inf,-9223372036854775808), (-inf,+inf], keep order:false, stats:pseudo
+explain format='brief' select id from bi where u <> 18446744073709551615
+=> ROWS IndexReader|6656.67|root||index:Projection;└─Projection|6656.67|cop[tikv]||test.bi.id;  └─IndexRangeScan|6656.67|cop[tikv]|table:bi, index:iu(u)|range:[-inf,+inf), (18446744073709551615,+inf], keep order:false, stats:pseudo
+explain format='brief' select id from bi use index(ic) where c is not null
+=> ROWS IndexReader|9990.00|root||index:Projection;└─Projection|9990.00|cop[tikv]||test.bi.id;  └─IndexFullScan|9990.00|cop[tikv]|table:bi, index:ic(c)|keep order:false, stats:pseudo
+explain format='brief' select id from bi use index(ic)
+=> ROWS IndexReader|10000.00|root||index:IndexFullScan;└─IndexFullScan|10000.00|cop[tikv]|table:bi, index:ic(c)|keep order:false, stats:pseudo
+## like_binary_pattern
+create table b1(id int primary key, v varbinary(20), key iv(v))
+insert into b1 values(1,x'FF25'),(2,x'FF41')
+explain format='brief' select id from b1 use index(iv) where v like x'FF41'
+=> ROWS IndexReader|10.00|root||index:Projection;└─Projection|10.00|cop[tikv]||test.b1.id;  └─IndexRangeScan|10.00|cop[tikv]|table:b1, index:iv(v)|range:["\xffA","\xffA"], keep order:false, stats:pseudo
+explain format='brief' select id from b1 use index(iv) where v like x'41FF25'
+=> ROWS IndexReader|250.00|root||index:Projection;└─Projection|250.00|cop[tikv]||test.b1.id;  └─IndexRangeScan|250.00|cop[tikv]|table:b1, index:iv(v)|range:["A\xff","B\x00"), keep order:false, stats:pseudo
+select id from b1 use index(iv) where v like x'FF25'
+=> ROWS 1;2
+select id from b1 use index(iv) where v like x'FF41'
+=> ROWS 2
+## mask_coercibility
+create table t11(g varchar(20) collate utf8mb4_general_ci)
+insert into t11 values('a')
+select coercibility(mask_null(g)),coercibility(mask_full(g)),coercibility(mask_partial(g,1,1,'x')) from t11
+=> ROWS 2|2|2
+select collation(mask_null(g)),collation(mask_full(g)),collation(mask_partial(g,1,1,'x')) from t11
+=> ROWS utf8mb4_general_ci|utf8mb4_general_ci|utf8mb4_general_ci
+select coercibility(mask_partial(user(),1,1,g)) from t11
+=> ROWS 2
+## fold_last_insert_id
+create table t14(id int primary key auto_increment, a int, key(a))
+insert into t14(a) values (1),(2),(3)
+explain format='brief' select * from t14 where id=last_insert_id()
+=> ROWS Point_Get|1.00|root|table:t14|handle:1
+select * from t14 where id=last_insert_id()
+=> ROWS 1|1
+explain format='brief' select id from t14 where a=last_insert_id()
+=> ROWS IndexReader|10.00|root||index:Projection;└─Projection|10.00|cop[tikv]||test.t14.id;  └─IndexRangeScan|10.00|cop[tikv]|table:t14, index:a(a)|range:[1,1], keep order:false, stats:pseudo
+explain format='brief' update t14 set a=9 where id=last_insert_id()
+=> ROWS Update|N/A|root||N/A;└─Point_Get|1.00|root|table:t14|handle:1
+=> NEXTGEN ROWS Update|N/A|root||N/A;└─Point_Get|1.00|root|table:t14|handle:1, lock
+explain format='brief' delete from t14 where id=last_insert_id()
+=> ROWS Delete|N/A|root||N/A;└─Point_Get|1.00|root|table:t14|handle:1
+=> NEXTGEN ROWS Delete|N/A|root||N/A;└─Point_Get|1.00|root|table:t14|handle:1, lock
+create table t14p(id int primary key, a int) partition by range(id)(partition p0 values less than (1), partition p1 values less than (100))
+explain format='brief' select * from t14p where id<=last_insert_id() and id>0
+=> ROWS TableReader|1.00|root|partition:p1|data:TableRangeScan;└─TableRangeScan|1.00|cop[tikv]|table:t14p|range:(0,1], keep order:false, stats:pseudo
+explain format='brief' select * from t14 where id=tidb_current_tso()
+=> ROWS Point_Get|1.00|root|table:t14|handle:0
+select tidb_current_tso() from t14 limit 1
+=> ROWS 0
+prepare p14 from 'select * from t14 where id=last_insert_id()'
+execute p14
+=> ROWS 1|1
+execute p14
+=> ROWS 1|1
+select @@last_plan_from_cache
+=> ROWS 0
+insert into t14(a) values(77)
+execute p14
+=> ROWS 4|77
+insert into t14(id,a) values(20,last_insert_id())
+select a from t14 where id=20
+=> ROWS 4
+update t14 set a=last_insert_id(id+1) where id=20
+select last_insert_id()
+=> ROWS 21
+begin
+select tidb_current_tso()=@@tidb_current_ts
+=> ROWS 1
+commit
+create view v14 as select last_insert_id() x
+select last_insert_id(12)
+=> ROWS 12
+select * from v14
+=> ROWS 12
+select last_insert_id(13)
+=> ROWS 13
+select * from v14
+=> ROWS 13
+## plan_cache_time_functions
+create table t15(id int primary key,a datetime, t time)
+prepare s15 from 'select id from t15 where date(a) is not null and id>?'
+set @a=0
+execute s15 using @a
+=> ROWS 
+execute s15 using @a
+=> ROWS 
+select @@last_plan_from_cache
+=> ROWS 1
+prepare s15b from "select id from t15 where a>date'2020-01-01' and id>?"
+show warnings
+=> ROWS Warning|1105|skip prepared plan-cache: query has ''tidb`.(dateliteral' is un-cacheable
+execute s15b using @a
+=> ROWS 
+execute s15b using @a
+=> ROWS 
+select @@last_plan_from_cache
+=> ROWS 0
+prepare s15c from "select id from t15 where time(a)>'1:0:0' and id>?"
+execute s15c using @a
+=> ROWS 
+execute s15c using @a
+=> ROWS 
+select @@last_plan_from_cache
+=> ROWS 1
+prepare s15d from "select id from t15 where timestamp(a) is not null and id>?"
+execute s15d using @a
+=> ROWS 
+execute s15d using @a
+=> ROWS 
+select @@last_plan_from_cache
+=> ROWS 1
+prepare s15e from "select id from t15 where t>time'1:0:0' and id>?"
+execute s15e using @a
+=> ROWS 
+execute s15e using @a
+=> ROWS 
+select @@last_plan_from_cache
+=> ROWS 0
+prepare s15f from "select id from t15 where a>timestamp'2020-01-01 1:1:1' and id>?"
+execute s15f using @a
+=> ROWS 
+execute s15f using @a
+=> ROWS 
+select @@last_plan_from_cache
+=> ROWS 0
+prepare s15g from 'select sum(id) over (order by a range between interval ? day preceding and current row) from t15'
+show warnings
+=> ROWS Warning|1105|skip prepared plan-cache: query has ? in window function frames is un-cacheable
+## sequence_names
+create table t17(i int)
+create view v17 as select 1 x
+create sequence sq19
+create sequence `a.b`
+create sequence SqUp
+explain format='brief' select nextval(nosuch)
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+explain format='brief' select nextval(sq19)
+=> ROWS Projection|1.00|root||nextval(test.sq19)->Column#1;└─TableDual|1.00|root||rows:1
+explain format='brief' select lastval(nosuch)
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+explain format='brief' select setval(nosuch,1)
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+explain format='brief' select nextval(t17)
+=> ERR 1347 'test.t17' is not SEQUENCE
+explain format='brief' select nextval(v17)
+=> ERR 1347 'test.v17' is not SEQUENCE
+explain format='brief' select nextval(SqUp), lastval(sqUP)
+=> ROWS Projection|1.00|root||nextval(test.squp)->Column#1, lastval(test.squp)->Column#2;└─TableDual|1.00|root||rows:1
+select nextval(SqUp)
+=> ROWS 1
+select nextval(`a.b`)
+=> ERR 1146 Table 'test.a' doesn't exist
+explain format='brief' update t17 set i=nextval(nosuch)
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+explain format='brief' delete from t17 where i=nextval(nosuch)
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+update t17 set i=nextval(nosuch)
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+update t17 set i=nextval(t17)
+=> ERR 1347 'test.t17' is not SEQUENCE
+delete from t17 where i=nextval(nosuch)
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+insert into t17 select nextval(nosuch) from t17
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+insert into t17 values(nextval(v17))
+=> ERR 1347 'test.v17' is not SEQUENCE
+insert into t17 values(nextval(sq19))
+update t17 set i=nextval(sq19)
+select i from t17
+=> ROWS 2
+create table td(a int default nextval(sq19), b int)
+insert into td(b) values(1)
+select a from td
+=> ROWS 3
+## member_of_row
+select 1 member of ((1,2))
+=> ERR 1241 Operand should contain 1 column(s)
+select (1,2) member of ('[1]')
+=> ERR 1241 Operand should contain 1 column(s)
+select (1,2) member of ((1,2))
+=> ERR 1241 Operand should contain 1 column(s)
+select 1 member of ('[1,2]')
+=> ROWS 1
+## create_table_check_order
+create table x1(a int auto_increment key, b int auto_increment key)
+=> ERR 1075 Incorrect table definition; there can be only one auto column and it must be defined as a key
+create table x4(a int auto_increment key, b int key)
+=> ERR 1068 Multiple primary key defined
+create table x8(a int auto_increment, zz.b int key, c int key)
+=> ERR 1103 Incorrect table name 'zz'
+create table x9(x9.a int auto_increment, zz.b int auto_increment)
+=> ERR 1103 Incorrect table name 'zz'
+## quoted_values_function
+create table z(a int, b int, key(a))
+insert into z values(1,2)
+select `values`(a) from z
+=> ERR 1305 FUNCTION test.values does not exist
+insert into z values(1,2) on duplicate key update b=`values`(a)
+=> ERR 1305 FUNCTION test.values does not exist
+select values(a) from z
+=> ROWS NULL
+## old_row_generated_error
+create table t24(i int primary key, a bigint, k int, key(k))
+insert into t24 values(1,9223372036854775807,1)
+alter table t24 add column w bigint as (a+1) virtual
+replace into t24(i,a) values(1,5)
+=> ERR 1690 BIGINT value is out of range in '(test.t24.a + 1)'
+insert into t24(i,a) values(1,9223372036854775807) on duplicate key update k=3
+=> ERR 1690 BIGINT value is out of range in '(test.t24.a + 1)'
+update t24 set k=5 where i=1
+=> ERR 1690 BIGINT value is out of range in '(test.t24.a + 1)'

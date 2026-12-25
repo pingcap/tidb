@@ -824,6 +824,10 @@ fn can_expr_push_down_reported(
             }
         }
     }
+    // Go `canExprPushDown`: `pc.conOrCorColToPBExpr(expr) != nil`.
+    if let Expression::Constant(constant) = expr {
+        return crate::expr_to_pb::datum_has_pb_expr(&constant.value);
+    }
     // Go `canExprPushDown`'s type switch has no `ScalarSubQueryExpr` arm.
     if matches!(expr, Expression::ScalarSubQuery(_)) {
         return false;

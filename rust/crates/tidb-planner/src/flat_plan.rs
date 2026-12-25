@@ -914,20 +914,11 @@ fn physical_operator_name(plan: &PhysicalPlan) -> &str {
             }
         }
         PhysicalPlan::IndexScan(scan) => {
-            let static_range =
-                !scan.ranges.is_empty() && !tidb_ranger::types::has_full_range(&scan.ranges, false);
-            // Go names an index scan `IndexRangeScan` when it carries either
-            // static ranges or a runtime `RangeInfo`: the IndexJoin's inner
-            // probe owns only the latter (the ranges are decided by the join
-            // keys at run time), so the probe must not fall back to
-            // `IndexFullScan` just because its static range list is empty.
-            if static_range
-                || !scan.range_info.is_empty()
-                || correlated_access_conditions(plan).is_some()
-            {
-                "IndexRangeScan"
-            } else {
+            // Go `PhysicalIndexScan.TP`.
+            if scan.is_full_scan() {
                 "IndexFullScan"
+            } else {
+                "IndexRangeScan"
             }
         }
         PhysicalPlan::PointGet(_) => "Point_Get",
@@ -1654,9 +1645,7 @@ fn physical_operator_own_info(
                 parts.push(format!("range: decided by {}", scan.range_info));
             } else if let Some(conditions) = correlated_access_conditions(plan) {
                 parts.push(correlated_decided_by_text(eval_ctx, conditions));
-            } else if !scan.ranges.is_empty()
-                && !tidb_ranger::types::has_full_range(&scan.ranges, false)
-            {
+            } else if !scan.ranges.is_empty() && !scan.is_full_scan() {
                 parts.push(format!("range:{}", scan_ranges_text(&scan.ranges, &eval_ctx.tidb_redact_log())));
             }
             parts.push(scan_keep_order_text(scan.keep_order, scan.desc, scan.skip_scan, scan.skip_scan_prefix_column_count));
@@ -4084,7 +4073,7 @@ mod expression_list_tests {
     use super::*;
 
     #[test]
-    fn explain_expression_lists_preserve_output_columns_and_empty_cells() {
+    fn explain_expression_lists_preserve_output_columns_and_undecodable_text() {
         use tidb_datatype::{Datum, FieldType, FieldTypeCode};
         use tidb_expr::{column::Column, constant::Constant, expression::Expression, schema::Schema};
         use tidb_exprctx::NoColumns;
@@ -4104,7 +4093,7 @@ mod expression_list_tests {
             Expression::Column(column("a")),
         ];
         let schema = Schema::new(vec![column("a"), column("b"), column("c")]);
-        assert_eq!(projection_text(&NoColumns, &expressions, Some(&schema)), "a, ->b, a->c");
-        assert_eq!(expressions_text(&NoColumns, &expressions), "a, , a");
+        assert_eq!(projection_text(&NoColumns, &expressions, Some(&schema)), "a, \u{fffd}->b, a->c");
+        assert_eq!(expressions_text(&NoColumns, &expressions), "a, \"\u{fffd}\", a");
     }
 }

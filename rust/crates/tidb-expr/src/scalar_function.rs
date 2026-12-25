@@ -221,6 +221,7 @@ pub fn is_unfoldable_function(name: &str) -> bool {
                 | "connection_id"
                 | "row_count"
                 | "version"
+                | "version_with_update"
                 | "tidb_version"
                 | "tidb_decode_sql_digests"
                 | "nextval"
@@ -327,6 +328,10 @@ pub(super) struct ScalarFunctionExtra {
         crate::builtin_ext::BuiltinFuncCache<crate::like::CompiledIlikePattern>,
     /// Go `ScalarFunction.source`, set by `SubstituteSources.Set`.
     pub(super) substitute_source: Option<crate::substitute_source::SubstituteSourceRef>,
+    /// What `constant_fold::fold_value` made of this function over other
+    /// functions: its constant value, or `Some(None)` when it has none. A
+    /// function built over this one reads it instead of folding it again.
+    pub(super) folded_value: Option<Option<Datum>>,
 }
 
 impl ScalarFunctionExtra {
@@ -345,6 +350,7 @@ impl ScalarFunctionExtra {
     }
 
     fn invalidate_cached_arguments(&mut self) {
+        self.folded_value = None;
         self.in_cache = None;
         self.in_string_hash_set = None;
         self.in_string_non_const_args.clear();
@@ -1134,6 +1140,9 @@ impl ScalarFunction {
     /// keys.
     pub fn clean_hash_code(&mut self) {
         self.hashcode = std::sync::OnceLock::new();
+        if let Some(extra) = self.extra.get_mut() {
+            extra.folded_value = None;
+        }
     }
 
     /// Go `ConstLevel`.

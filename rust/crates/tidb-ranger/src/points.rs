@@ -1175,7 +1175,7 @@ impl<'a> Builder<'a> {
                 return get_full_range();
             }
         };
-        let Ok(pattern) = pattern_value.sql_string() else {
+        let Ok(pattern) = pattern_value.sql_bytes() else {
             self.err = Some(PointBuilderError::Unsupported(
                 "pattern is not printable".to_owned(),
             ));
@@ -1224,7 +1224,7 @@ impl<'a> Builder<'a> {
             return get_full_range();
         };
         let escape = escape as u8;
-        let pattern_bytes = pattern.as_bytes();
+        let pattern_bytes = pattern.as_slice();
         let mut low_value: Vec<u8> = Vec::with_capacity(pattern_bytes.len());
         let mut exclude = false;
         let mut is_exact_match = true;

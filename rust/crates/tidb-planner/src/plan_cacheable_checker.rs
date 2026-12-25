@@ -52,6 +52,7 @@ const UNCACHEABLE_FUNCTIONS: &[&str] = &[
     "last_insert_id",
     "row_count",
     "version",
+    "version_with_update",
     "like",
     // Go: "SETVAR called by name is a user variable assignment, which is not
     // cached either. Its masking policy check depends on the session
@@ -63,12 +64,21 @@ const UNCACHEABLE_FUNCTIONS: &[&str] = &[
     "json_array",
     "coalesce",
     "convert",
-    "time",
-    "date",
-    "timestamp",
     "aes_encrypt",
     "aes_decrypt",
 ];
+
+/// Go's `ast.DateLiteral`, `ast.TimeLiteral` and `ast.TimestampLiteral`, the
+/// functions of `DATE '..'`, `TIME '..'` and `TIMESTAMP '..'` that
+/// `UnCacheableFunctions` lists; `None` for any other cast.
+fn time_literal_function(style: tidb_ast::CastStyle) -> Option<&'static str> {
+    match style {
+        tidb_ast::CastStyle::DateLiteral => Some("'tidb`.(dateliteral"),
+        tidb_ast::CastStyle::TimeLiteral => Some("'tidb`.(timeliteral"),
+        tidb_ast::CastStyle::TimestampLiteral => Some("'tidb`.(timestampliteral"),
+        _ => None,
+    }
+}
 
 /// Go `IsASTCacheable`: whether Go's prepared plan cache would admit this
 /// statement, with Go's reason when it would not.
@@ -313,6 +323,11 @@ impl Visitor for CacheableChecker<'_> {
                 tidb_ast::Expr::ConvertUsing { .. } => {
                     return self.refuse("query has 'convert' is un-cacheable");
                 }
+                tidb_ast::Expr::Cast(cast) => {
+                    if let Some(name) = time_literal_function(cast.style) {
+                        return self.refuse(format!("query has '{name}' is un-cacheable"));
+                    }
+                }
                 _ => {}
             }
         }
@@ -348,7 +363,11 @@ impl Visitor for CacheableChecker<'_> {
                 | tidb_ast::FrameBound::Following(expression) => Some(expression.as_ref()),
                 _ => None,
             };
-            if expression.is_some_and(|expr| matches!(expr, tidb_ast::Expr::ParamMarker { .. })) {
+            // Go keeps an INTERVAL's unit beside the bound: `node.Expr` is its
+            // magnitude.
+            if expression.is_some_and(|expr| {
+                matches!(crate::plan_builder::window::interval_value(expr), tidb_ast::Expr::ParamMarker { .. })
+            }) {
                 return self.refuse("query has ? in window function frames is un-cacheable");
             }
         }
@@ -940,7 +959,7 @@ impl Walk<'_> {
             // cache admission remains FuncCallExpr admission. A TRIM
             // direction is the exception: Go exposes its TrimDirectionExpr
             // child, which is not in the admitted-node switch.
-            Expr::Position { substr, str } => {
+            Expr::Position { substr, str, .. } => {
                 self.check_expr(substr)?;
                 self.check_expr(str)
             }
@@ -948,6 +967,7 @@ impl Walk<'_> {
                 expr,
                 remstr,
                 direction: None,
+                ..
             } => {
                 self.check_expr(expr)?;
                 if let Some(remstr) = remstr {
@@ -1038,7 +1058,7 @@ impl Walk<'_> {
                 }
                 Ok(())
             }
-            Expr::Position { substr, str } => {
+            Expr::Position { substr, str, .. } => {
                 self.replace_expr(substr)?;
                 self.replace_expr(str)
             }
@@ -1046,6 +1066,7 @@ impl Walk<'_> {
                 expr,
                 remstr,
                 direction: None,
+                ..
             } => {
                 self.replace_expr(expr)?;
                 if let Some(remstr) = remstr {

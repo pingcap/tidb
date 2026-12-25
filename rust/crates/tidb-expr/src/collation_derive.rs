@@ -576,6 +576,7 @@ pub(crate) fn derive_collation_with_arg_tps(
         // `TRIM(LEADING|TRAILING r FROM s)`, Go's `ast.Trim` with a direction.
         "left" | "right" | "repeat" | "trim" | "ltrim" | "rtrim" | "ltrim_with" | "rtrim_with"
         | "substr" | "substring" | "mid" | "substring_index" | "replace" | "translate"
+        | "mask_full" | "mask_null"
             if !args.is_empty() =>
         {
             check_and_derive_collation_from_exprs_with_connection(
@@ -585,8 +586,9 @@ pub(crate) fn derive_collation_with_arg_tps(
                 connection,
             )
         }
-        // `INSERT(str, pos, len, newstr)`: arguments 0 and 3.
-        "insert_func" if args.len() == 4 => check_and_derive_collation_from_exprs_with_connection(
+        // `INSERT(str, pos, len, newstr)` and `MASK_PARTIAL`: arguments 0
+        // and 3.
+        "insert_func" | "mask_partial" if args.len() == 4 => check_and_derive_collation_from_exprs_with_connection(
             func_name,
             ret_type,
             &[args[0].clone(), args[3].clone()],
@@ -740,6 +742,7 @@ pub(crate) fn derive_collation_with_arg_tps(
         | "user"
         | "current_user"
         | "version"
+        | "version_with_update"
         | "current_role"
         | "tidb_version"
         | "current_resource_group" => Ok(ExprCollation {

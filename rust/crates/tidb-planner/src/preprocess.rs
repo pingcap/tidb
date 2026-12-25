@@ -773,6 +773,9 @@ impl tidb_ast::VisitorRef for Preprocessor<'_> {
                 tidb_ast::Expr::Cast(cast) => self.err = check_spatial_cast(cast),
                 // Go `*ast.FuncCallExpr`: stored procedures are not supported.
                 tidb_ast::Expr::GenericFuncCall { schema, name, .. } => {
+                    // A backquoted name the parser gives no schema is looked
+                    // up in the current database.
+                    let schema = if schema.is_empty() { self.ctx.current_db() } else { schema };
                     self.err = Some(function_not_exists(schema, name));
                 }
                 _ => {}
@@ -2004,8 +2007,17 @@ fn check_definer_length(value: &str, kind: &str, maximum: usize) -> Result<(), M
 }
 
 /// Go `checkCreateTableGrammar`, then the CREATE TABLE's constraint nodes,
-/// then `checkAutoIncrement` and `checkContainDotColumn` on leaving it.
+/// then `checkAutoIncrement` and `checkContainDotColumn` on leaving it: each
+/// sets `p.err` over an earlier refusal, so the last one is reported.
 fn check_create_table(create: &CreateTableStmt, strict: bool) -> Result<(), MysqlError> {
+    let grammar = check_create_table_grammar(create, strict);
+    check_contain_dot_column(create)?;
+    check_auto_increment(create)?;
+    grammar
+}
+
+/// Go `checkCreateTableGrammar`, and the CREATE TABLE's constraint nodes.
+fn check_create_table_grammar(create: &CreateTableStmt, strict: bool) -> Result<(), MysqlError> {
     let temporary = create.temporary != CreateTableTemporary::None;
     if temporary {
         for option in &create.table_options {
@@ -2117,8 +2129,7 @@ fn check_create_table(create: &CreateTableStmt, strict: bool) -> Result<(), Mysq
             check_constraint(index)?;
         }
     }
-    check_auto_increment(create)?;
-    check_contain_dot_column(create)
+    Ok(())
 }
 
 /// Go `checkConstraintGrammar`'s refusal of a SPATIAL key.

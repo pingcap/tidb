@@ -3240,9 +3240,7 @@ impl PhysicalIndexScan {
     /// resolved range shape instead of the generic construction-time type.
     #[must_use]
     pub fn resolved_explain_id(&self, ignore_suffix: bool) -> String {
-        let plan_type = if self.ranges.is_empty()
-            || tidb_ranger::types::has_full_range(&self.ranges, false)
-        {
+        let plan_type = if self.is_full_scan() {
             "IndexFullScan"
         } else {
             "IndexRangeScan"
@@ -3681,11 +3679,10 @@ impl PhysicalIndexScan {
         have_cor_col(&self.access_condition)
     }
 
-    /// Go `IsFullScan`; see [`PhysicalTableScan::is_full_scan`] for
-    /// `RangeInfo`.
+    /// Go `IsFullScan`: every range is full, and none is decided at run time.
     #[must_use]
     pub fn is_full_scan(&self) -> bool {
-        if self.have_cor_col() {
+        if !self.range_info.is_empty() || self.have_cor_col() {
             return false;
         }
         self.ranges.iter().all(|ran| ran.is_full_range(false))

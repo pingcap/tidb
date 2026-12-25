@@ -1722,6 +1722,8 @@ fn rewrite_leaf_compound(
                 rewrite_expr_resolved(expr, resolver)?,
                 rewrite_expr_resolved(array, resolver)?,
             ];
+            // Go `funcCallToExpression`: every argument is one column.
+            ensure_single_column(&args.iter().collect::<Vec<_>>())?;
             // Go's function name is `ast.JSONMemberOf` = "json_memberof",
             // which EXPLAIN prints and TiKV push-down recognises.
             class_function(
@@ -1911,7 +1913,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
         // the unit into a VARCHAR constant (`expression_rewriter.go:1838`).
         // EXTRACT's evaluator selects the value's datetime/duration signature
         // from this unit and the second argument's static type.
-        Expr::Extract { unit, value } => {
+        Expr::Extract { unit, value, .. } => {
             let unit = keyword_constant(unit);
             let value = rewrite_expr_resolved(value, resolver)?;
             let class = tidb_expr::builtin::funcs("extract").expect("builtin_time.go registers EXTRACT");
@@ -1922,7 +1924,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
         // The first GET_FORMAT argument is grammar, not an expression. Go's
         // parser turns it into the signature's first ETString constant and
         // collapses TIMESTAMP into DATETIME before evaluation.
-        Expr::GetFormat { selector, expr } => {
+        Expr::GetFormat { selector, expr, .. } => {
             let selector = match selector {
                 GetFormatSelector::Date => "DATE",
                 GetFormatSelector::Time => "TIME",
@@ -1943,7 +1945,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
         // `funcs` builds with `locateFunctionClass` -- through the same
         // argument handling as any call, so a gbk argument meeting a binary
         // literal is transcoded (`HandleBinaryLiteral`).
-        Expr::Position { substr, str } => rewrite_expr_resolved(
+        Expr::Position { substr, str, .. } => rewrite_expr_resolved(
             &Expr::Func {
                 name: "position".into(),
                 args: vec![(**substr).clone(), (**str).clone()],
@@ -1965,6 +1967,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
             unit,
             interval,
             expr,
+            ..
         } => {
             let args = vec![
                 keyword_constant(unit),
@@ -1977,7 +1980,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
             ensure_single_column(&args.iter().collect::<Vec<_>>())?;
             class_function(class, "timestampadd", args, resolver)
         }
-        Expr::TimestampDiff { unit, expr1, expr2 } => {
+        Expr::TimestampDiff { unit, expr1, expr2, .. } => {
             let args = vec![
                 keyword_constant(unit),
                 rewrite_expr_resolved(expr1, resolver)?,
@@ -2078,18 +2081,31 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
             }
             let child_resolver = FoldModeResolver::for_function(resolver, &lowered);
             // The keyword `NEXTVAL(s)` / `LASTVAL(s)` / `SETVAL(s, n)` name a
-            // SEQUENCE (Go `TableNameExpr`, which the rewriter turns into the
-            // name as a string, `case *ast.TableNameExpr`). Any other
-            // argument, as in a quoted `` `lastval`(c) ``, is evaluated to the
-            // name. The path travels as a string constant so the evaluated
-            // node needs no resolver of its own.
+            // SEQUENCE (Go `TableNameExpr`, which `toTable` turns into the
+            // lowercase name as a string, after the preprocessor filled in
+            // the current database). Any other argument, as in a quoted
+            // `` `lastval`(c) ``, is evaluated to the name.
             if matches!(lowered.as_str(), "nextval" | "lastval" | "setval") {
                 if let Some(Expr::TableName(path)) = args.first() {
-                    let mut rewritten = vec![Expression::Constant(tidb_expr::constant::Constant::new(
-                        Datum::Bytes(
-                            path.join(&tidb_expr::func::SEQUENCE_PATH_SEPARATOR.to_string())
-                                .into_bytes(),
+                    let (schema, sequence) = match path.as_slice() {
+                        [schema, sequence] => (tidb_hack::go_to_lower(schema.as_str()), sequence.as_str()),
+                        [sequence] => (
+                            tidb_hack::go_to_lower(&resolver.current_database().unwrap_or_default()),
+                            sequence.as_str(),
                         ),
+                        _ => return Err(EvalError::Unsupported("a sequence name has one or two parts")),
+                    };
+                    let sequence = tidb_hack::go_to_lower(sequence);
+                    // A DDL's expression has no plan context: Go looks its
+                    // names up only where the DDL does.
+                    if resolver.has_plan_ctx() {
+                        if let Some(ctx) = resolver.comparison_context() {
+                            tidb_expr::func::check_sequence_name(ctx, &schema, &sequence)?;
+                        }
+                    }
+                    let full_name = if schema.is_empty() { sequence } else { format!("{schema}.{sequence}") };
+                    let mut rewritten = vec![Expression::Constant(tidb_expr::constant::Constant::new(
+                        Datum::Bytes(full_name.into_bytes()),
                         tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::VarString),
                     ))];
                     for arg in &args[1..] {
@@ -2307,7 +2323,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
         // target charset is a build-time keyword, so it becomes a constant
         // argument of the one-argument `convert_using` signature and the
         // RESULT type carries the charset the value is retagged with.
-        Expr::ConvertUsing { expr, charset } => {
+        Expr::ConvertUsing { expr, charset, .. } => {
             let args = vec![
                 rewrite_expr_resolved(expr, resolver)?,
                 constant_string(charset),
@@ -2323,7 +2339,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
         // clause is not syntax sugar over a cast -- it becomes the second and
         // third ARGUMENTS of the builtin, which `verifyArgs` requires to be
         // constants, and only then does `getFunction` pick the padding.
-        Expr::WeightString { expr, as_type } => {
+        Expr::WeightString { expr, as_type, .. } => {
             let mut args = vec![rewrite_expr_resolved(expr, resolver)?];
             if let Some((kind, length)) = as_type {
                 args.push(constant_string(match kind {
@@ -2351,6 +2367,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
             expr,
             remstr,
             direction,
+            ..
         } => {
             let mut args = vec![rewrite_expr_resolved(expr, resolver)?];
             match (remstr, direction) {
@@ -2405,10 +2422,15 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
         }
         // Go's preprocessor (`preprocess.go`, `*ast.FuncCallExpr` with a
         // schema) answers every qualified call with `ErrFunctionNotExists`,
-        // naming the lowercased `schema.function`.
+        // naming the lowercased `schema.function`; a name the parser gives no
+        // schema is looked up in the current database.
         Expr::GenericFuncCall { schema, name, .. } => Err(EvalError::FunctionNotExists(format!(
             "{}.{}",
-            tidb_mysql::to_lowercase(schema),
+            if schema.is_empty() {
+                tidb_mysql::to_lowercase(&resolver.current_database().unwrap_or_default())
+            } else {
+                tidb_mysql::to_lowercase(schema)
+            },
             tidb_mysql::to_lowercase(name)
         ))),
         // Go `expressionRewriter.requirePlanCtx`: a node that needs the

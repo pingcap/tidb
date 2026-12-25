@@ -262,8 +262,16 @@ fn append_constant_value(
         Cow::Borrowed("NULL")
     } else {
         match datum.truncated_stringify_ref().ok()? {
-            Cow::Borrowed(bytes) => Cow::Borrowed(simdutf8::basic::from_utf8(bytes).ok()?),
-            Cow::Owned(bytes) => Cow::Owned(String::from_utf8(bytes).ok()?),
+            Cow::Borrowed(bytes) => match simdutf8::basic::from_utf8(bytes) {
+                Ok(text) => Cow::Borrowed(text),
+                Err(_) => String::from_utf8_lossy(bytes),
+            },
+            // Go `TruncatedStringify` cuts at a byte: a character it cuts in
+            // two is replaced, as this text is UTF-8.
+            Cow::Owned(bytes) => Cow::Owned(match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+            }),
         }
     };
     let quoted = explain
@@ -319,7 +327,7 @@ mod tests {
     use tidb_exprctx::NoColumns;
 
     #[test]
-    fn nested_explain_rejects_a_constant_cut_mid_codepoint() {
+    fn nested_explain_prints_a_constant_cut_mid_codepoint() {
         let context = NoColumns;
         let field = FieldType::new(FieldTypeCode::VarString);
         let expression = |text: String| {
@@ -332,16 +340,20 @@ mod tests {
             vec![expression("first".to_owned()), expression(format!("{}é", "x".repeat(63)))],
         )
         .unwrap();
+        // Go `Datum.TruncatedStringify` keeps 64 bytes, the first one of the
+        // two-byte character included.
+        let cut = format!("concat(\"first\", \"{}\u{fffd}...(len:65)\")", "x".repeat(63));
         assert_eq!(
-            physical_expression_text_with_columns(&context, &concat, &[], ExpressionTextStyle::Explain),
-            None,
+            physical_expression_text_with_columns(&context, &concat, &[], ExpressionTextStyle::Explain)
+                .as_deref(),
+            Some(cut.as_str()),
         );
         let mut output = "existing: ".to_owned();
         assert_eq!(
             append_physical_expression_text(&context, &concat, ExpressionTextStyle::Explain, &mut output),
-            None,
+            Some(()),
         );
-        assert_eq!(output, "existing: ");
+        assert_eq!(output, format!("existing: {cut}"));
         let masked = ExpressionTextStyle::StringWithCtx(RedactionMode::Enabled);
         assert_eq!(
             physical_expression_text_with_columns(&context, &concat, &[], masked).as_deref(),

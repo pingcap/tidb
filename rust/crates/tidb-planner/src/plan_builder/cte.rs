@@ -911,8 +911,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         &tidb_expr::wrap_cast::ColumnsBuildContext(self.ctx),
                         tidb_expr::expression::Expression::Column(column.clone()),
                         target.into_inner(),
-                    )
-                    .map_err(|error| PlanError::internal(format!("{error:?}")))?,
+                    )?,
                 );
             }
         }

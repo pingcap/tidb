@@ -153,9 +153,7 @@ fn ilike_argument<'a>(
         .map_err(crate::regexp::err_regexp_wrapping)
 }
 
+/// NULL for every row, in the integer column the function returns.
 fn fill_nulls(result: &mut Column, rows: usize) {
-    result.reserve_string(rows);
-    for _ in 0..rows {
-        result.append_null();
-    }
+    result.write_int64_rows((0..rows).map(|_| None));
 }
