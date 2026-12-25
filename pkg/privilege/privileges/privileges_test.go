@@ -1128,6 +1128,8 @@ func TestAnalyzeTable(t *testing.T) {
 	err := tk.ExecToErr("analyze table t1")
 	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied))
 	require.EqualError(t, err, "[planner:1142]INSERT command denied to user 'anobody'@'%' for table 't1'")
+	err = tk.ExecToErr("drop stats t1")
+	require.EqualError(t, err, "[planner:1142]INSERT command denied to user 'anobody'@'%' for table 't1'")
 
 	err = tk.ExecToErr("select * from t1")
 	require.EqualError(t, err, "[planner:1142]SELECT command denied to user 'anobody'@'%' for table 't1'")
@@ -1139,11 +1141,17 @@ func TestAnalyzeTable(t *testing.T) {
 	err = tk.ExecToErr("analyze table t1")
 	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied))
 	require.EqualError(t, err, "[planner:1142]INSERT command denied to user 'anobody'@'%' for table 't1'")
+	err = tk.ExecToErr("drop stats t1")
+	require.EqualError(t, err, "[planner:1142]INSERT command denied to user 'anobody'@'%' for table 't1'")
 	// Add INSERT privilege and it should work.
 	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "asuper", Hostname: "localhost", AuthUsername: "asuper", AuthHostname: "%"}, nil, nil, nil))
 	tk.MustExec("GRANT INSERT ON atest.* TO 'anobody'")
 	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "anobody", Hostname: "localhost", AuthUsername: "anobody", AuthHostname: "%"}, nil, nil, nil))
 	tk.MustExec("analyze table t1")
+	tk.MustExec("drop stats t1")
+	// The user has no privileges on the second table.
+	err = tk.ExecToErr("drop stats t1, mysql.user")
+	require.EqualError(t, err, "[planner:1142]INSERT command denied to user 'anobody'@'%' for table 'user'")
 }
 
 func TestSystemSchema(t *testing.T) {
