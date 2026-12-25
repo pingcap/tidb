@@ -164,6 +164,22 @@ impl AccessPath {
         self.row_estimate.map(|estimate| estimate.est)
     }
 
+    /// Go `OnlyPointRange`: whether every range is a point on the complete
+    /// key. A common-handle path's ranges are over the primary key, also when
+    /// its `index` is a columnar one; `table_info` is read for such a path
+    /// only.
+    #[must_use]
+    pub fn only_point_range(&self, table_info: &tidb_model::GoShared<tidb_model::TableInfo>) -> bool {
+        if self.is_int_handle_path {
+            return self.ranges.iter().all(tidb_ranger::Range::is_point_nullable);
+        }
+        let primary = self.is_common_handle_path.then(|| table_info.read().get_primary_key()).flatten();
+        let columns = primary.as_ref().or(self.index.as_ref()).map_or(0, |index| index.read().columns.len());
+        self.ranges
+            .iter()
+            .all(|range| range.is_point_non_nullable() && range.high_val.len() == columns)
+    }
+
     /// Go `IsTablePath`: a handle path, or a TiFlash path over an index.
     #[must_use]
     pub fn is_table_path(&self) -> bool {
@@ -242,4 +258,70 @@ pub enum IndexLookUpPushDownByType {
     Hint,
     /// Go `IndexLookUpPushDownBySysVar`.
     SysVar,
+}
+
+#[cfg(test)]
+mod tests {
+    use tidb_datatype::Datum;
+    use tidb_model::{GoShared, IndexColumn, IndexInfo, TableInfo};
+    use tidb_ranger::Range;
+
+    use super::AccessPath;
+
+    fn range(low: &[Datum], high: &[Datum]) -> Range {
+        Range {
+            collators: tidb_ranger::types::Collators::from_elem(tidb_charset::Collation::Binary, low.len()),
+            low_val: low.to_vec().into(),
+            high_val: high.to_vec().into(),
+            low_exclude: false,
+            high_exclude: false,
+        }
+    }
+
+    fn index(columns: usize, primary: bool) -> IndexInfo {
+        IndexInfo {
+            primary,
+            unique: primary,
+            columns: (0..columns).map(|_| IndexColumn::default()).collect::<Vec<_>>().into(),
+            ..IndexInfo::default()
+        }
+    }
+
+    /// Go `TestOnlyPointRange` (`pkg/planner/util/path_test.go`).
+    #[test]
+    fn only_point_range() {
+        let null_point = range(&[Datum::Null], &[Datum::Null]);
+        let one_point = range(&[Datum::Int(1)], &[Datum::Int(1)]);
+        let one_to_two = range(&[Datum::Int(1)], &[Datum::Int(2)]);
+        let check = |path: &AccessPath, ranges: &[&Range], table: &GoShared<TableInfo>| {
+            let mut path = path.clone();
+            path.ranges = ranges.iter().map(|range| (*range).clone()).collect::<Vec<_>>().into();
+            path.only_point_range(table)
+        };
+        let table = GoShared::new(TableInfo::default());
+
+        let int_handle = AccessPath { is_int_handle_path: true, ..AccessPath::default() };
+        assert!(check(&int_handle, &[&null_point, &one_point], &table));
+        assert!(!check(&int_handle, &[&one_point, &one_to_two], &table));
+
+        let one_column = AccessPath::index_path(GoShared::new(index(1, false)));
+        assert!(check(&one_column, &[&one_point], &table));
+        assert!(!check(&one_column, &[&null_point, &one_point], &table));
+        assert!(!check(&one_column, &[&one_point, &one_to_two], &table));
+        assert!(!check(&AccessPath::index_path(GoShared::new(index(2, false))), &[&one_point], &table));
+
+        // The attached columnar index has one column, but the table range is
+        // encoded by a two-column clustered primary key.
+        let table = GoShared::new(TableInfo {
+            is_common_handle: true,
+            indices: vec![index(2, true)].into(),
+            ..TableInfo::default()
+        });
+        let common_handle =
+            AccessPath { is_common_handle_path: true, index: Some(GoShared::new(index(1, false))), ..AccessPath::default() };
+        let point = range(&[Datum::Int(1), Datum::Int(10)], &[Datum::Int(1), Datum::Int(10)]);
+        assert!(!check(&common_handle, &[&one_point], &table));
+        assert!(check(&common_handle, &[&point], &table));
+        assert!(!check(&common_handle, &[&point, &one_point], &table));
+    }
 }

@@ -61,6 +61,13 @@ go_answers! { "plan_answers_go.txt":
     sixty_three_conditions_on_an_analyzed_table,
     truncate_of_a_null_supplied_scale,
     user_variables_in_point_plans,
+    mv_index_single_point_range,
+    union_index_merge_rows_are_capped,
+    locking_reads_on_a_key_prefix,
+    ordered_index_merge_with_root_filters,
+    reversed_expressions_over_a_nullable_column,
+    recommend_index_refuses_parameter_markers,
+    alternative_plans_evaluate_once,
 }
 
 /// Go `GetStatsTable` counts each table a statement plans from without

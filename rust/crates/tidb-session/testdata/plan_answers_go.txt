@@ -1111,3 +1111,157 @@ insert into g2(a,b) values (2,5) on duplicate key update b=7;
 insert into g2(a,b) values (2,5) on duplicate key update b=7;
 select * from g2;
 => ROWS 1|2|3;2|7|9
+## mv_index_single_point_range
+create table mv1(id bigint primary key, c int, dt date, j json, index idx_j_c((cast(j as signed array)), c), index idx_j_dt((cast(j as signed array)), dt))
+insert into mv1 values (1, 1, '2026-03-01', '[1, 2]'), (2, 2, '2026-03-02', '[1]'), (3, 3, '2026-03-01', '[2]'), (4, 1, '2026-03-02', '[1, 2]')
+analyze table mv1
+explain format='brief' select /*+ use_index_merge(mv1, idx_j_dt) */ * from mv1 where (1 member of (j)) and dt >= '2026-03-01' and dt <= '2026-03-01'
+=> ROWS IndexMerge|1.00|root||type: union;├─IndexRangeScan(Build)|1.00|cop[tikv]|table:mv1, index:idx_j_dt(cast(`j` as signed array), dt)|range:[1 2026-03-01,1 2026-03-01], keep order:false;└─TableRowIDScan(Probe)|1.00|cop[tikv]|table:mv1|keep order:false
+select /*+ use_index_merge(mv1, idx_j_dt) */ * from mv1 where (1 member of (j)) and dt >= '2026-03-01' and dt <= '2026-03-01'
+=> ROWS 1|1|2026-03-01|[1, 2]
+explain format='brief' select /*+ use_index_merge(mv1, idx_j_c) */ * from mv1 where (1 member of (j)) and c >= 2 and c < 3
+=> ROWS IndexMerge|1.00|root||type: union;├─IndexRangeScan(Build)|1.00|cop[tikv]|table:mv1, index:idx_j_c(cast(`j` as signed array), c)|range:[1 2,1 2], keep order:false;└─TableRowIDScan(Probe)|1.00|cop[tikv]|table:mv1|keep order:false
+select /*+ use_index_merge(mv1, idx_j_c) */ * from mv1 where (1 member of (j)) and c >= 2 and c < 3
+=> ROWS 2|2|2026-03-02|[1]
+explain format='brief' select /*+ use_index_merge(mv1, idx_j_dt) */ * from mv1 where (1 member of (j)) and dt >= '2026-03-02' and dt <= '2026-03-01'
+=> ROWS IndexMerge|0.67|root||type: union;├─IndexFullScan(Build)|1.00|cop[tikv]|table:mv1, index:idx_j_dt(cast(`j` as signed array), dt)|keep order:false;└─TableRowIDScan(Probe)|0.67|cop[tikv]|table:mv1|keep order:false
+select /*+ use_index_merge(mv1, idx_j_dt) */ * from mv1 where (1 member of (j)) and dt >= '2026-03-02' and dt <= '2026-03-01'
+=> ROWS 
+prepare ps from 'select /*+ use_index_merge(mv1, idx_j_dt) */ * from mv1 where (1 member of (j)) and dt >= ? and dt <= ?'
+set @d1 = '2026-03-01', @d2 = '2026-03-01'
+execute ps using @d1, @d2
+=> ROWS 1|1|2026-03-01|[1, 2]
+set @d2 = '2026-03-02'
+execute ps using @d1, @d2
+=> ROWS 1|1|2026-03-01|[1, 2];2|2|2026-03-02|[1];4|1|2026-03-02|[1, 2]
+## union_index_merge_rows_are_capped
+create table capt (id int primary key, a int, b int, c int, pad varchar(255), key ab(a, b), key ac(a, c))
+insert into capt with recursive s as (select 0 i union all select i+1 from s where i<999) select i, i%10=0, i, i, repeat('x',200) from s
+analyze table capt
+explain format='brief' select /*+ use_index_merge(capt, ab, ac) */ * from capt where a = 0 and (b = 1 or c = 2)
+=> ROWS IndexMerge|2.00|root||type: union;├─IndexRangeScan(Build)|1.00|cop[tikv]|table:capt, index:ab(a, b)|range:[0 1,0 1], keep order:false;├─IndexRangeScan(Build)|1.00|cop[tikv]|table:capt, index:ac(a, c)|range:[0 2,0 2], keep order:false;└─TableRowIDScan(Probe)|2.00|cop[tikv]|table:capt|keep order:false
+explain format='brief' select * from capt where a = 0 and (b = 1 or c = 2)
+=> ROWS IndexMerge|2.00|root||type: union;├─IndexRangeScan(Build)|1.00|cop[tikv]|table:capt, index:ab(a, b)|range:[0 1,0 1], keep order:false;├─IndexRangeScan(Build)|1.00|cop[tikv]|table:capt, index:ac(a, c)|range:[0 2,0 2], keep order:false;└─TableRowIDScan(Probe)|2.00|cop[tikv]|table:capt|keep order:false
+select id from capt where a = 0 and (b = 1 or c = 2)
+=> ROWS 1;2
+=> NEXTGEN ROWS 2;1
+explain format='brief' select /*+ use_index_merge(capt, ab, ac) */ * from capt where a = 0 and (b < 100 or c < 50)
+=> ROWS IndexMerge|132.16|root||type: intersection;├─IndexRangeScan(Build)|900.00|cop[tikv]|table:capt, index:ab(a, b)|range:[0,0], keep order:false;├─IndexRangeScan(Build)|900.00|cop[tikv]|table:capt, index:ac(a, c)|range:[0,0], keep order:false;└─Selection(Probe)|132.16|cop[tikv]||or(lt(test.capt.b, 100), lt(test.capt.c, 50));  └─TableRowIDScan|900.00|cop[tikv]|table:capt|keep order:false
+## locking_reads_on_a_key_prefix
+create table docs (tenant int, id int, body text, primary key (tenant, id) clustered)
+insert into docs values (1, 10, 'hello'), (1, 20, 'world'), (2, 30, 'hello')
+begin
+select id from docs where tenant = 1 for update
+=> ROWS 10;20
+select id from docs where tenant = 1 and id = 10 for update
+=> ROWS 10
+explain format='brief' select id from docs where tenant = 1 for update
+=> ROWS Projection|10.00|root||test.docs.id;└─SelectLock|10.00|root||for update 0;  └─TableReader|10.00|root||data:TableRangeScan;    └─TableRangeScan|10.00|cop[tikv]|table:docs|range:[1,1], keep order:false, stats:pseudo
+explain format='brief' select id from docs where tenant = 1 and id = 10 order by id for update
+=> ROWS Projection|1.00|root||test.docs.id;└─Point_Get|1.00|root|table:docs, clustered index:PRIMARY(tenant, id)|lock
+rollback
+## ordered_index_merge_with_root_filters
+create table oim (a int, b int, c int, e varchar(20), key ia(a, c), key ib(b, c))
+insert into oim values (1,5,3,'1'),(7,2,1,'2'),(1,2,2,'0'),(4,4,4,'3')
+explain format='plan_tree' select /*+ use_index_merge(oim, ia, ib) */ * from oim where (a = 1 or b = 2) and lower(left(e, 9)) order by c
+=> ROWS Selection|root||lower(left(test.oim.e, 9));└─Projection|root||test.oim.a, test.oim.b, test.oim.c, test.oim.e;  └─IndexMerge|root||type: union;    ├─IndexRangeScan(Build)|cop[tikv]|table:oim, index:ia(a, c)|range:[1,1], keep order:true, stats:pseudo;    ├─IndexRangeScan(Build)|cop[tikv]|table:oim, index:ib(b, c)|range:[2,2], keep order:true, stats:pseudo;    └─TableRowIDScan(Probe)|cop[tikv]|table:oim|keep order:false, stats:pseudo
+select /*+ use_index_merge(oim, ia, ib) */ * from oim where (a = 1 or b = 2) and lower(left(e, 9)) order by c
+=> ROWS 7|2|1|2;1|5|3|1
+create table oimc (id varchar(10) primary key clustered, a int, b int, c int, e varchar(20), key ia(a, c), key ib(b, c))
+insert into oimc values ('p',1,5,3,'1'),('q',7,2,1,'2'),('r',1,2,2,'0'),('s',4,4,4,'3')
+explain format='plan_tree' select /*+ use_index_merge(oimc, ia, ib) */ a, b, c, e from oimc where (a = 1 or b = 2) and lower(left(e, 9)) order by c
+=> ROWS Selection|root||lower(left(test.oimc.e, 9));└─Projection|root||test.oimc.a, test.oimc.b, test.oimc.c, test.oimc.e;  └─IndexMerge|root||type: union;    ├─IndexRangeScan(Build)|cop[tikv]|table:oimc, index:ia(a, c)|range:[1,1], keep order:true, stats:pseudo;    ├─IndexRangeScan(Build)|cop[tikv]|table:oimc, index:ib(b, c)|range:[2,2], keep order:true, stats:pseudo;    └─TableRowIDScan(Probe)|cop[tikv]|table:oimc|keep order:false, stats:pseudo
+select /*+ use_index_merge(oimc, ia, ib) */ a, b, c, e from oimc where (a = 1 or b = 2) and lower(left(e, 9)) order by c
+=> ROWS 7|2|1|2;1|5|3|1
+## reversed_expressions_over_a_nullable_column
+create table nt (id int primary key, a int, b int, c int, key ia(a), key icab(c, a, b))
+insert into nt values (1, 2, null, 1), (2, null, 1, 1), (3, 1, 2, 2), (4, null, 3, 2), (5, 3, 1, 1)
+explain format='brief' select a from nt use index(ia) order by -a desc
+=> ROWS Projection|10000.00|root||test.nt.a;└─Projection|10000.00|root||test.nt.a, unaryminus(test.nt.a)->Column#6;  └─IndexReader|10000.00|root||index:IndexFullScan;    └─IndexFullScan|10000.00|cop[tikv]|table:nt, index:ia(a)|keep order:true, stats:pseudo
+select a from nt use index(ia) order by -a desc
+=> ROWS 1;2;3;NULL;NULL
+explain format='brief' select a from nt use index(ia) order by -a
+=> ROWS Projection|10000.00|root||test.nt.a;└─Projection|10000.00|root||test.nt.a, unaryminus(test.nt.a)->Column#6;  └─IndexReader|10000.00|root||index:IndexFullScan;    └─IndexFullScan|10000.00|cop[tikv]|table:nt, index:ia(a)|keep order:true, desc, stats:pseudo
+select a from nt use index(ia) order by -a
+=> ROWS NULL;NULL;3;2;1
+select a from nt use index(ia) order by 0-a desc
+=> ROWS 1;2;3;NULL;NULL
+explain format='brief' select id from nt use index(ia) order by -a desc, id
+=> ROWS Projection|10000.00|root||test.nt.id;└─Projection|10000.00|root||test.nt.id, test.nt.a;  └─Projection|10000.00|root||test.nt.id, test.nt.a, unaryminus(test.nt.a)->Column#7;    └─IndexReader|10000.00|root||index:IndexFullScan;      └─IndexFullScan|10000.00|cop[tikv]|table:nt, index:ia(a)|keep order:true, stats:pseudo
+select id from nt use index(ia) order by -a desc, id
+=> ROWS 3;1;5;2;4
+explain format='brief' select id from nt use index(ia) order by -(a+1), id desc
+=> ROWS Projection|10000.00|root||test.nt.id;└─Projection|10000.00|root||test.nt.id, test.nt.a;  └─Projection|10000.00|root||test.nt.id, test.nt.a, unaryminus(plus(test.nt.a, 1))->Column#7;    └─IndexReader|10000.00|root||index:IndexFullScan;      └─IndexFullScan|10000.00|cop[tikv]|table:nt, index:ia(a)|keep order:true, desc, stats:pseudo
+select id from nt use index(ia) order by -(a+1), id desc
+=> ROWS 4;2;5;1;3
+explain format='brief' select a, b from nt use index(icab) where c = 1 order by -a desc, b
+=> ROWS Projection|10.00|root||test.nt.a, test.nt.b;└─Projection|10.00|root||test.nt.a, test.nt.b, unaryminus(test.nt.a)->Column#6;  └─IndexReader|10.00|root||index:Projection;    └─Projection|10.00|cop[tikv]||test.nt.a, test.nt.b;      └─IndexRangeScan|10.00|cop[tikv]|table:nt, index:icab(c, a, b)|range:[1,1], keep order:true, stats:pseudo
+select a, b from nt use index(icab) where c = 1 order by -a desc, b
+=> ROWS 2|NULL;3|1;NULL|1
+explain format='brief' select a from nt use index(ia) order by -a desc limit 2
+=> ROWS Projection|2.00|root||test.nt.a;└─TopN|2.00|root||Column#6:desc, offset:0, count:2;  └─Projection|2.00|root||test.nt.a, unaryminus(test.nt.a)->Column#6;    └─IndexReader|2.00|root||index:TopN;      └─TopN|2.00|cop[tikv]||unaryminus(test.nt.a):desc, offset:0, count:2;        └─IndexFullScan|10000.00|cop[tikv]|table:nt, index:ia(a)|keep order:false, stats:pseudo
+select a from nt use index(ia) order by -a desc limit 2
+=> ROWS 1;2
+create table tf (id int primary key, a double, b double not null, key ia(a), key ib(b))
+insert into tf values (1, 2, 2), (2, 1, 1), (3, null, 3)
+explain format='brief' select id from tf use index(ia) order by -(a+1e20) desc, id
+=> ROWS Projection|10000.00|root||test.tf.id;└─Projection|10000.00|root||test.tf.id, test.tf.a;  └─Sort|10000.00|root||Column#6:desc, test.tf.id;    └─Projection|10000.00|root||test.tf.id, test.tf.a, unaryminus(plus(test.tf.a, 1e+20))->Column#6;      └─IndexReader|10000.00|root||index:IndexFullScan;        └─IndexFullScan|10000.00|cop[tikv]|table:tf, index:ia(a)|keep order:false, stats:pseudo
+select id from tf use index(ia) order by -(a+1e20) desc, id
+=> ROWS 1;2;3
+explain format='brief' select id from tf use index(ia) order by a+1e20, id
+=> ROWS Projection|10000.00|root||test.tf.id;└─Projection|10000.00|root||test.tf.id, test.tf.a;  └─Sort|10000.00|root||Column#6, test.tf.id;    └─Projection|10000.00|root||test.tf.id, test.tf.a, plus(test.tf.a, 1e+20)->Column#6;      └─IndexReader|10000.00|root||index:IndexFullScan;        └─IndexFullScan|10000.00|cop[tikv]|table:tf, index:ia(a)|keep order:false, stats:pseudo
+select id from tf use index(ia) order by a+1e20, id
+=> ROWS 3;1;2
+explain format='brief' select id from tf use index(ib) where id < 3 order by b+1e20, id
+=> ROWS Projection|3.00|root||test.tf.id;└─Projection|3.00|root||test.tf.id, test.tf.b;  └─Sort|3.00|root||Column#6, test.tf.id;    └─Projection|3.00|root||test.tf.id, test.tf.b, plus(test.tf.b, 1e+20)->Column#6;      └─IndexReader|3.00|root||index:Selection;        └─Selection|3.00|cop[tikv]||lt(test.tf.id, 3);          └─IndexFullScan|10000.00|cop[tikv]|table:tf, index:ib(b)|keep order:false, stats:pseudo
+select id from tf use index(ib) where id < 3 order by b+1e20, id
+=> ROWS 1;2
+explain format='brief' select id from tf use index(ia) order by -a desc, id
+=> ROWS Projection|10000.00|root||test.tf.id;└─Projection|10000.00|root||test.tf.id, test.tf.a;  └─Projection|10000.00|root||test.tf.id, test.tf.a, unaryminus(test.tf.a)->Column#6;    └─IndexReader|10000.00|root||index:IndexFullScan;      └─IndexFullScan|10000.00|cop[tikv]|table:tf, index:ia(a)|keep order:true, stats:pseudo
+select id from tf use index(ia) order by -a desc, id
+=> ROWS 2;1;3
+explain format='brief' select a from tf use index(ia) order by -(a+1e20) desc
+=> ROWS Projection|10000.00|root||test.tf.a;└─Projection|10000.00|root||test.tf.a, unaryminus(plus(test.tf.a, 1e+20))->Column#5;  └─IndexReader|10000.00|root||index:IndexFullScan;    └─IndexFullScan|10000.00|cop[tikv]|table:tf, index:ia(a)|keep order:true, stats:pseudo
+## recommend_index_refuses_parameter_markers
+create table ri1(a int, b int)
+create table ri2(a int, b int)
+recommend index run for 'select * from ri1 where a = ?'
+=> ERR 1105 RECOMMEND INDEX does not support parameter markers (?), use literal values instead
+recommend index run for 'select * from ri1 where a = 1; select * from ri2 where b = ?'
+=> ERR 1105 RECOMMEND INDEX does not support parameter markers (?), use literal values instead
+recommend index return result for 'select * from ri1 where a = ?'
+=> ERR 1105 RECOMMEND INDEX does not support parameter markers (?), use literal values instead
+## alternative_plans_evaluate_once
+create table at1(a int primary key, b int, key(b))
+create table as1(a int primary key, b int, key(b))
+insert into at1 values (1,1),(2,2)
+insert into as1 values (1,1),(2,2)
+set tidb_opt_insubq_to_join_and_agg = on
+set tidb_opt_enable_alternative_logical_plans = on
+create sequence seq start with 1 nocache
+select 42 where 1 in (select 1) and (select nextval(seq)) = 1
+=> ROWS 42
+select lastval(seq)
+=> ROWS 1
+set @n = 0
+select 42 where 1 in (select 1) and (select @n := @n + 1) = 1
+=> ROWS 42
+select @n
+=> ROWS 1
+create sequence s_def start with 1 nocache
+create table t_def (a bigint default next value for s_def)
+insert into t_def values (99)
+select 42 where 1 in (select 1) and (select default(a) from t_def) = 1
+=> ROWS 42
+select lastval(s_def)
+=> ROWS 1
+select nextval(s_def)
+=> ROWS 2
+select get_lock('alt_plan', 1)
+=> ROWS 1
+select get_lock('alt_plan', 1)
+=> ROWS 1
+select (select release_lock('alt_plan')) from at1 t join as1 s using (a) order by a limit 1
+=> ROWS 1
+select release_lock('alt_plan')
+=> ROWS 1

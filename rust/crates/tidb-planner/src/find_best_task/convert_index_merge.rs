@@ -301,8 +301,7 @@ fn build_index_merge_table_scan(
         &push_down_reporter(ctx.mpp_warning_sink),
     );
     // An ordered merge reads the columns it sorts and routes by.
-    let more_column =
-        match_prop && remaining_filters.is_empty() && append_index_merge_scan_columns(ds, ctx, &mut ts);
+    let more_column = match_prop && append_index_merge_scan_columns(ds, ctx, &mut ts);
     let stats = selection_stats(ds, ts.base.base.stats_info(), &pushed_filters, total_row_count, ctx);
     let scan = PhysicalPlan::TableScan(PlanBox::new(ts));
     let plan = if pushed_filters.is_empty() {

@@ -313,7 +313,7 @@ fn optimize_rounds(
     // round's build sets signals too.
     let enabled_rounds: Vec<&AlternativeRound> = ALTERNATIVE_ROUNDS
         .iter()
-        .filter(|round| (round.enabled)(ctx))
+        .filter(|round| !signals.skip_rounds.load(Ordering::Acquire) && (round.enabled)(ctx))
         .collect();
     let mut last_alt_round_err = None;
     for alternative in enabled_rounds {

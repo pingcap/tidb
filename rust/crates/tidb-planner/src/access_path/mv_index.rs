@@ -37,6 +37,7 @@ use tidb_planner_util::path::AccessPath;
 use super::AccessPathDerivationContext;
 use tidb_planner_core_operator_logicalop::DataSource;
 use tidb_planner_core_base::PlanError;
+use tidb_planner_property::stats_info::HistCollExt;
 use tidb_ranger::points::ExpressionEvaluator;
 use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode};
 use tidb_expr::column::Column;
@@ -463,7 +464,7 @@ fn build_partial_path_for_mv_index(
             ),
         })?;
     // Not all filters are used in this case.
-    if detached.access_conds.len() != access_filters.len() || !detached.remained_conds.is_empty() {
+    if !detached.remained_conds.is_empty() {
         return Ok(None);
     }
     let full_idx_cols = columns.iter().cloned().map(Some).collect();
@@ -604,17 +605,36 @@ pub(crate) fn mv_index_column_lengths(idx_cols: &[Column], declared_lengths: &[i
         .collect()
 }
 
-/// Go `cardinality.CalcTotalSelectivityForMVIdxPath`. Every partial these
-/// generators build reads the virtual column (or is an ordinary index), so
-/// each selectivity is over the table's realtime count -- Go's "case 1".
-fn calc_total_selectivity_for_mv_idx_path(
+/// Go `cardinality.CalcTotalSelectivityForMVIdxPath`. A path that tests one
+/// value of the multi-valued column reads a row at most once, so its share is
+/// of the table's rows. One without a condition on that column may read a row
+/// many times, so its share is of the index's entries.
+pub(crate) fn calc_total_selectivity_for_mv_idx_path(
     ds: &DataSource,
     partials: &[tidb_planner_util::path::SharedAccessPath],
     is_intersection: bool,
 ) -> f64 {
-    let realtime_count = ds.table_stats.as_ref().map_or(0.0, |stats| stats.row_count());
+    let stats = ds.table_stats.as_ref();
+    let table_rows = stats.map_or(0.0, |stats| stats.row_count());
+    let hist_coll = stats.and_then(|stats| stats.hist_coll());
+    let index_entries = |path: &AccessPath| {
+        let (index, hist_coll) = (path.index_info()?.read(), hist_coll.as_ref()?);
+        let reads_virtual_column = || {
+            let virtual_col = hist_coll.mv_index_columns(index.id).iter().find(|col| col.virtual_expr.is_some());
+            virtual_col.is_some_and(|virtual_col| {
+                let is_virtual_col = |col: &Column| col.unique_id == virtual_col.unique_id;
+                !tidb_expr::simple_expr::extract_columns_from_expressions(&path.access_conds, Some(&is_virtual_col))
+                    .is_empty()
+            })
+        };
+        if !index.mv_index || reads_virtual_column() {
+            return None;
+        }
+        hist_coll.index_row_counts(index.id).map(|counts| counts.index_realtime as f64)
+    };
     let selectivities = partials.iter().map(|partial| {
         let rows = partial.count_after_access().unwrap_or(0.0);
+        let realtime_count = index_entries(partial).unwrap_or(table_rows);
         if realtime_count > 0.0 {
             (rows / realtime_count).clamp(0.0, 1.0)
         } else {
@@ -1038,20 +1058,6 @@ pub(crate) fn build_mv_alternative(
         partials,
         !remaining.is_empty(),
     )))
-}
-
-/// Go `CalcTotalSelectivityForMVIdxPath(..., isIntersection = false)` over
-/// the decided partial paths of an OR IndexMerge, as row counts.
-pub(crate) fn union_selectivity(ds: &DataSource, rows: impl Iterator<Item = f64>) -> f64 {
-    let realtime_count = ds.table_stats.as_ref().map_or(0.0, |stats| stats.row_count());
-    rows.map(|rows| {
-        if realtime_count > 0.0 {
-            (rows / realtime_count).clamp(0.0, 1.0)
-        } else {
-            0.0
-        }
-    })
-    .fold(0.0, |total, sel| (sel + total) - total * sel)
 }
 
 /// This package's MV-index matching as the estimator reaches it (Go

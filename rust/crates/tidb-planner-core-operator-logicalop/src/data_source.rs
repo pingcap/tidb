@@ -1338,11 +1338,7 @@ impl DataSource {
         }
         // Keep the existing unique point/batch-point access path for
         // complete key lookups (Go `OnlyPointRange`).
-        if index.read().unique
-            && path.ranges.iter().all(|range| {
-                range.is_point_non_nullable() && range.high_val.len() == index.read().columns.len()
-            })
-        {
+        if index.read().unique && path.only_point_range(self.table_info.as_ref()?) {
             return None;
         }
         let column = not_null_index_column(predicate)?;

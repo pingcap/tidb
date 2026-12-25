@@ -76,7 +76,7 @@ pub(crate) fn estimate_count_after_access_for_index_merge_or(
         return rows().sum();
     };
     if decided_partial_paths.iter().any(|path| is_mv_index_path(path)) {
-        return stats.row_count() * super::mv_index::union_selectivity(ds, rows());
+        return stats.row_count() * super::mv_index::calc_total_selectivity_for_mv_idx_path(ds, decided_partial_paths, false);
     }
     let access_conds = decided_partial_paths
         .iter()
@@ -87,9 +87,23 @@ pub(crate) fn estimate_count_after_access_for_index_merge_or(
         })
         .collect();
     match tidb_expr::simple_expr::compose_dnf_condition(access_conds) {
-        Some(access_dnf) => stats.row_count() * super::ordinary::filter_selectivity(ds, &[access_dnf], ctx),
+        // The union never reads more than its partial paths do together, but
+        // the selectivity of the disjunction may say so.
+        Some(access_dnf) => (stats.row_count() * super::ordinary::filter_selectivity(ds, &[access_dnf], ctx))
+            .min(sum_row_count_4_index_merge_or(decided_partial_paths)),
         None => rows().sum(),
     }
+}
+
+/// Go `sumRowCount4IndexMergeOR`.
+fn sum_row_count_4_index_merge_or(partial_paths: &[SharedAccessPath]) -> f64 {
+    partial_paths.iter().map(|path| rows_after_index_filters(path)).sum()
+}
+
+/// The rows a partial path hands to the table lookup: those left after its
+/// index filters, when it has any.
+fn rows_after_index_filters(path: &AccessPath) -> f64 {
+    if path.index_filters.is_empty() { path.count_after_access() } else { path.count_after_index }.unwrap_or_default()
 }
 
 /// Go `isMVIndexPath`.
@@ -99,18 +113,22 @@ pub(crate) fn is_mv_index_path(path: &AccessPath) -> bool {
 
 /// Go `cmpAlternatives`: an alternative that reads only points or nothing
 /// comes first, then the one whose largest path reads fewer rows.
-pub(crate) fn cmp_alternatives(left: &[SharedAccessPath], right: &[SharedAccessPath]) -> std::cmp::Ordering {
+pub(crate) fn cmp_alternatives(
+    ds: &DataSource,
+    left: &[SharedAccessPath],
+    right: &[SharedAccessPath],
+) -> std::cmp::Ordering {
+    let table_info = ds.table_info.as_ref().expect("a data source reads a table");
     let all_point_or_empty_range = |paths: &[SharedAccessPath]| {
         paths.iter().all(|path| {
             path.ranges.is_empty()
-                || (path.index_info().is_none_or(|index| index.read().unique) && crate::stats::only_point_range(path))
+                || (path.index_info().is_none_or(|index| index.read().unique) && path.only_point_range(table_info))
         })
     };
     let max_row_count = |paths: &[SharedAccessPath]| {
         paths
             .iter()
-            .map(|path| if path.index_filters.is_empty() { path.count_after_access() } else { path.count_after_index })
-            .map(Option::unwrap_or_default)
+            .map(|path| rows_after_index_filters(path))
             .fold(0.0, f64::max)
     };
     all_point_or_empty_range(right)

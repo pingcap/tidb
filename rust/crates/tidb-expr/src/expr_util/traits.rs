@@ -29,6 +29,20 @@
 /// following `util.go` finds it under the name `util.go`'s predicates use.
 pub use crate::scalar_function::is_unfoldable_function;
 
+/// Go `IsFunctionSafeToReuse`: whether the lower-case function `name` can be
+/// evaluated once and its result reused within a statement. It judges the
+/// function alone, not its arguments.
+#[must_use]
+pub fn is_function_safe_to_reuse(name: &str) -> bool {
+    crate::builtin_registry::is_builtin_name(name)
+        && !is_mutable_effects_function(name)
+        && !is_unfoldable_function(name)
+        && !matches!(
+            name,
+            "last_insert_id" | "get_lock" | "release_lock" | "release_all_locks" | "is_free_lock" | "is_used_lock"
+        )
+}
+
 /// Go `mutableEffectsFunctions` (`function_traits.go:224`): functions that are
 /// mutable or have side effects.
 ///

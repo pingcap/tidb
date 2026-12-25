@@ -28,6 +28,9 @@ use tidb_datatype::Datum;
 /// `predicateMatch` / `nonViableFTSMatch` marks.
 #[derive(Debug, Default)]
 pub struct AlternativeLogicalPlanSignals {
+    /// Go `StmtCtx.SkipAlternativeLogicalPlans`: a rebuild would evaluate
+    /// again what may be evaluated only once.
+    pub skip_rounds: AtomicBool,
     /// Go `StmtCtx.AlternativeLogicalPlanDecorrelatedApply`.
     pub decorrelated_apply: AtomicBool,
     /// Go `StmtCtx.AlternativeLogicalPlanSameOrderIndexJoin`.

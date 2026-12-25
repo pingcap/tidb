@@ -388,17 +388,6 @@ fn get_general_attributes_from_paths<'p>(
     (min_selectivity, index_force)
 }
 
-/// Go `AccessPath.OnlyPointRange`.
-pub(crate) fn only_point_range(path: &tidb_planner_util::path::AccessPath) -> bool {
-    if path.is_int_handle_path {
-        return path.ranges.iter().all(tidb_ranger::Range::is_point_nullable);
-    }
-    let columns = path.index.as_ref().map_or(0, |index| index.read().columns.len());
-    path.ranges
-        .iter()
-        .all(|range| range.is_point_non_nullable() && range.high_val.len() == columns)
-}
-
 /// Go `derivePathStatsAndTryHeuristics` (`stats.go`): derives each path's
 /// statistics in `AllPossibleAccessPaths` order and stops at the first path
 /// a heuristic selects outright -- one with empty ranges, or a unique point
@@ -453,14 +442,18 @@ fn derive_path_stats_and_try_heuristics(
                 )
             })
         };
-        // step3: the heuristic rules, the TiFlash path's point range
-        // included.
+        // step3: the heuristic rules. An explicit locking read filters the
+        // engines only at physical planning, so a TiFlash path must not prune
+        // the TiKV point lookup before then.
         let path = &ds.all_possible_access_paths[position];
+        if path.is_tiflash_path() && ds.is_for_update_read && env.eval_context.txn_is_explicit() {
+            continue;
+        }
         if path.ranges.is_empty() {
             selected = Some((position, single_scan));
             break;
         }
-        if only_point_range(path) {
+        if path.only_point_range(ds.table_info.as_ref().expect("a data source reads a table")) {
             if path.is_table_path() || path.index.as_ref().is_some_and(|index| index.read().unique) {
                 if single_scan {
                     selected = Some((position, single_scan));

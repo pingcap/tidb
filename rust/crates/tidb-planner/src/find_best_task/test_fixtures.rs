@@ -47,6 +47,7 @@ pub(crate) fn derive_paths_in(mut source: DataSource, eval_context: &dyn tidb_ex
 }
 
 /// [`derive_paths`] as a plan node.
-pub(crate) fn derived_source(source: DataSource) -> LogicalPlan {
+pub(crate) fn derived_source(mut source: DataSource) -> LogicalPlan {
+    source.table_info.get_or_insert_with(tidb_model::GoShared::default);
     LogicalPlan::DataSource(Box::new(derive_paths(source)))
 }

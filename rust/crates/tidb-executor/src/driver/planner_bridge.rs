@@ -220,6 +220,14 @@ fn default_evaluator_using<'a>(
                 // Go `ErrUnknownColumn.GenWithStackByArgs(colName, "field_list")`.
                 tidb_exprctx::EvalError::UnknownColumnInClause(column.go_to_lower(), "field_list")
             })?;
+        // The default can call NEXTVAL(), which a plan rebuild would repeat.
+        if matches!(
+            &meta.default_value,
+            Some(tidb_table::column_default::ColumnDefault::Computed(default))
+                if default.kind == tidb_table::column_default::ComputedDefaultKind::Expression
+        ) {
+            ctx.alternative_logical_plan_signals().skip_rounds.store(true, std::sync::atomic::Ordering::Release);
+        }
         let mut chunk = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
         chunk.set_num_virtual_rows(1);
         let value =

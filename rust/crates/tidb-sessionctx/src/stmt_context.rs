@@ -6404,6 +6404,7 @@ impl StmtContext {
     pub fn reset_alternative_logical_plan_signals(&self) {
         let signals = &self.cells.alternative_logical_plan_signals;
         for signal in [
+            &signals.skip_rounds,
             &signals.decorrelated_apply,
             &signals.same_order_index_join,
             &signals.order_aware_join_reorder,

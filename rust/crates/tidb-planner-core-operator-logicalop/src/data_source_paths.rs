@@ -13,10 +13,7 @@
 // limitations under the License.
 
 //! Go `util.AccessPath`'s helpers that need the operator's scan metadata:
-//! `SplitCorColAccessCondFromFilters`, `OnlyPointRange`, and the resolved
-//! TiKV table-scan descriptor a table reader is explained by.
-
-use tidb_ranger::Range;
+//! `SplitCorColAccessCondFromFilters` and the resolved TiKV table-scan descriptor a table reader is explained by.
 
 /// Go AccessPath.SplitCorColAccessCondFromFilters. Extends an equality
 /// prefix through correlated equalities, optionally ending in a range.
@@ -129,34 +126,6 @@ pub fn split_correlated_access_conditions(
     (access, remained, const_cols)
 }
 
-/// The access-path identity needed by Go `AccessPath.OnlyPointRange`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PointRangePath {
-    /// A signed integer table-handle path, whose point may be SQL `NULL`.
-    IntHandle,
-    /// An ordinary index path, which must fully match every index column.
-    Index {
-        /// Number of columns in the source index definition.
-        column_count: usize,
-    },
-}
-
-/// Reports whether every source range is a point accepted by this path.
-///
-/// This is Go `AccessPath.OnlyPointRange`: integer handles use
-/// `Range.IsPointNullable`, while ordinary indexes use
-/// `Range.IsPointNonNullable` and additionally require every range to cover
-/// all index columns.
-#[must_use]
-pub fn only_point_ranges(path: PointRangePath, ranges: &[Range]) -> bool {
-    ranges.iter().all(|range| match path {
-        PointRangePath::IntHandle => range.is_point(true),
-        PointRangePath::Index { column_count } => {
-            range.is_point(false) && range.high_val.len() == column_count
-        }
-    })
-}
-
 /// Source-resolved table-scan kind returned by Go's
 /// `PhysicalTableScan.IsFullScan` decision.
 ///
@@ -248,61 +217,6 @@ impl ResolvedTableDescriptor {
     #[must_use]
     pub const fn explain_id_suffix(self) -> TableScanExplainIdSuffix {
         self.explain_id_suffix
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use tidb_datatype::Datum;
-
-    use super::{only_point_ranges, PointRangePath};
-    use tidb_ranger::Range;
-
-    fn range(low: Datum, high: Datum) -> Range {
-        Range {
-            collators: tidb_ranger::types::Collators::from_elem(tidb_charset::Collation::Binary, 1),
-            low_val: tidb_ranger::types::RangeBound::one(low),
-            high_val: tidb_ranger::types::RangeBound::one(high),
-            low_exclude: false,
-            high_exclude: false,
-        }
-    }
-
-    #[test]
-    fn test_only_point_range() {
-        // pkg/planner/util/path_test.go::TestOnlyPointRange is the source of
-        // truth for this table, including its asymmetric NULL treatment.
-        let null_point_range = range(Datum::Null, Datum::Null);
-        let one_point_range = range(Datum::new_int(1), Datum::new_int(1));
-        let one_to_two_range = range(Datum::new_int(1), Datum::new_int(2));
-
-        assert!(only_point_ranges(
-            PointRangePath::IntHandle,
-            &[null_point_range.clone(), one_point_range.clone()],
-        ));
-        assert!(!only_point_ranges(
-            PointRangePath::IntHandle,
-            &[one_point_range.clone(), one_to_two_range.clone()],
-        ));
-
-        let one_column_index = PointRangePath::Index { column_count: 1 };
-        assert!(only_point_ranges(
-            one_column_index,
-            std::slice::from_ref(&one_point_range),
-        ));
-        assert!(!only_point_ranges(
-            one_column_index,
-            &[null_point_range, one_point_range.clone()],
-        ));
-        assert!(!only_point_ranges(
-            one_column_index,
-            &[one_point_range.clone(), one_to_two_range],
-        ));
-
-        assert!(!only_point_ranges(
-            PointRangePath::Index { column_count: 2 },
-            &[one_point_range],
-        ));
     }
 }
 

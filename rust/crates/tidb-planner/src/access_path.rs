@@ -1146,17 +1146,11 @@ mod index_range_collation_tests {
             high_exclude: false,
         };
         assert_eq!(ordinal_of_range_cond(&range), 1);
-        assert!(tidb_planner_core_operator_logicalop::data_source_paths::only_point_ranges(
-            tidb_planner_core_operator_logicalop::data_source_paths::PointRangePath::Index { column_count: 1 },
-            std::slice::from_ref(&range),
-        ));
+        assert!(range.is_point_non_nullable());
         let mut binary_range = range.clone();
         binary_range.collators[0] = Collation::Binary;
         assert_eq!(ordinal_of_range_cond(&binary_range), 0);
-        assert!(!tidb_planner_core_operator_logicalop::data_source_paths::only_point_ranges(
-            tidb_planner_core_operator_logicalop::data_source_paths::PointRangePath::Index { column_count: 1 },
-            &[binary_range],
-        ));
+        assert!(!binary_range.is_point_non_nullable());
     }
 
     #[test]
@@ -1169,10 +1163,7 @@ mod index_range_collation_tests {
             high_exclude: false,
         };
         assert_eq!(ordinal_of_range_cond(&range), 1);
-        assert!(tidb_planner_core_operator_logicalop::data_source_paths::only_point_ranges(
-            tidb_planner_core_operator_logicalop::data_source_paths::PointRangePath::Index { column_count: 2 },
-            &[range],
-        ));
+        assert!(range.is_point_non_nullable());
     }
 
     #[test]

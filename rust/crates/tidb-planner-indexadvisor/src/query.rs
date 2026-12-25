@@ -320,6 +320,16 @@ fn flatten_dnf_into<'a>(expression: &'a Expr, out: &mut Vec<&'a Expr>) {
     }
 }
 
+/// Go `hasParamMarker`.
+fn has_param_marker(statement: &mut Stmt) -> bool {
+    let mut found = false;
+    visit_node(statement, |_| false, |node| {
+        found |= matches!(node.downcast_ref::<Expr>(), Some(Expr::ParamMarker { .. }));
+        !found
+    });
+    found
+}
+
 /// Go `RestoreSchemaName`.
 pub(crate) fn restore_schema_name(
     default_schema: &str,
@@ -331,7 +341,7 @@ pub(crate) fn restore_schema_name(
         if query.schema_name.is_empty() {
             query.schema_name = default_schema.to_owned();
         }
-        let statement = match tidb_parser::parse(&query.text) {
+        let mut statement = match tidb_parser::parse(&query.text) {
             Ok(statement) => statement,
             Err(error) => {
                 if ignore_error {
@@ -344,6 +354,12 @@ pub(crate) fn restore_schema_name(
                 )));
             }
         };
+        // Explicit workloads need concrete values for cost estimation.
+        if !ignore_error && has_param_marker(&mut statement) {
+            return Err(advisor_error(
+                "RECOMMEND INDEX does not support parameter markers (?), use literal values instead".to_owned(),
+            ));
+        }
         query.text = tidb_parser::util_parser::restore_with_default_db(
             &statement,
             &query.schema_name,

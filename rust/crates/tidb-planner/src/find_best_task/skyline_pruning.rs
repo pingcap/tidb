@@ -234,10 +234,10 @@ fn match_prop_for_index_merge_alternatives(
             one_or_branch
                 .iter()
                 .filter_map(|alternative| Some((alternative, all_match_property(ds, alternative, prop)?)))
-                .min_by(|left, right| cmp_matched_alternatives(left.0, right.0))
+                .min_by(|left, right| cmp_matched_alternatives(ds, left.0, right.0))
         };
         let unordered = || {
-            let alternative = one_or_branch.iter().min_by(|left, right| cmp_matched_alternatives(left, right))?;
+            let alternative = one_or_branch.iter().min_by(|left, right| cmp_matched_alternatives(ds, left, right))?;
             Some((alternative, vec![OrderMatch::NOT_MATCHED; alternative.len()]))
         };
         let (alternative, orders) = if no_sort_item {
@@ -297,11 +297,15 @@ fn match_prop_for_index_merge_alternatives(
 
 /// The order of matching alternatives: Go `cmpAlternatives`, then a global
 /// index before a local one.
-fn cmp_matched_alternatives(left: &[SharedAccessPath], right: &[SharedAccessPath]) -> std::cmp::Ordering {
+fn cmp_matched_alternatives(
+    ds: &DataSource,
+    left: &[SharedAccessPath],
+    right: &[SharedAccessPath],
+) -> std::cmp::Ordering {
     let is_global = |alternative: &[SharedAccessPath]| {
         alternative[0].index_info().is_some_and(|index| index.read().global)
     };
-    cmp_alternatives(left, right).then_with(|| is_global(right).cmp(&is_global(left)))
+    cmp_alternatives(ds, left, right).then_with(|| is_global(right).cmp(&is_global(left)))
 }
 
 /// Go `indexMergeTopLevelFilterCovered`.

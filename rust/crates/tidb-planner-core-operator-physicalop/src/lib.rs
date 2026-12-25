@@ -1240,8 +1240,8 @@ fn get_nominal_sort_simple(
 /// Go `GetPropByOrderByItemsContainScalarFunc`: the sort property a column
 /// or a `+`/`-` chain over one column asks of the child (`None` when an item
 /// is neither), and whether every item was a bare column. Reversing the
-/// value order does not reverse the NULL order (`-NULL` is NULL), so a
-/// reversed nullable column cannot be served by an opposite scan.
+/// value order does not reverse the NULL order (`-NULL` is NULL), so
+/// `-c DESC` over a nullable column is `c ASC` with NULLs high.
 #[must_use]
 pub fn get_prop_by_order_by_items_contain_scalar_func(
     items: &[tidb_expression_aggregation::ByItems],
@@ -1262,20 +1262,38 @@ pub fn get_prop_by_order_by_items_contain_scalar_func(
             }
             tidb_expr::expression::Expression::ScalarFunction(function) => {
                 let (column, desc) = function.get_single_column(item.desc)?;
+                // The column's order decides the expression's ties only when
+                // distinct values keep distinct results; otherwise the later
+                // items must break them.
+                if !tail.is_empty() && may_tie_distinct_values(function) {
+                    return None;
+                }
                 let not_null = column
                     .ret_type
                     .as_deref()
                     .is_some_and(|ft| ft.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL));
-                if desc != item.desc && !not_null {
-                    return None;
-                }
-                prop_items.push(tidb_planner_property::SortItem::new(column, desc));
+                let mut sort_item = tidb_planner_property::SortItem::new(column, desc);
+                sort_item.nulls_high = desc != item.desc && !not_null;
+                prop_items.push(sort_item);
                 only_column = false;
             }
             _ => return None,
         }
     }
     Some((prop_items, only_column))
+}
+
+/// Go `mayTieDistinctValues`: whether a function over a single column can map
+/// distinct values of it to one result. Adding a constant to a floating-point
+/// value can (`1+1e20 = 2+1e20`); negation and integer or decimal arithmetic,
+/// exact or an overflow error, cannot.
+fn may_tie_distinct_values(function: &tidb_expr::scalar_function::ScalarFunction) -> bool {
+    let rounds = matches!(function.func_name.lowercase(), "plus" | "minus")
+        && function.ret_type.as_deref().is_some_and(|tp| tp.eval_type() == tidb_datatype::EvalType::Real);
+    rounds
+        || function.get_args().iter().any(|arg| {
+            matches!(arg, tidb_expr::expression::Expression::ScalarFunction(function) if may_tie_distinct_values(function))
+        })
 }
 
 /// Go `physicalop.PhysicalLimit` (`physical_limit.go`, whole file).

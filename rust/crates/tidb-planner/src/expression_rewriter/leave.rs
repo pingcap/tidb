@@ -1007,6 +1007,17 @@ pub fn rewrite_expr_resolved(
     })
 }
 
+/// Go `StmtCtx.SkipAlternativeLogicalPlans = true` under `er.planCtx`: the
+/// expression may be evaluated only once, so the plan is built only once.
+fn skip_alternative_logical_plans(resolver: &impl ColumnResolver) {
+    if !resolver.has_plan_ctx() {
+        return;
+    }
+    if let Some(signals) = resolver.comparison_context().and_then(|ctx| ctx.alternative_logical_plan_signals()) {
+        signals.skip_rounds.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 fn rewrite_expr_resolved_inner(
     expr: &Expr,
     resolver: &impl ColumnResolver,
@@ -1432,6 +1443,8 @@ fn rewrite_leaf_literal(
             Ok(rewritten)
         }
         Expr::UserVar(name) => {
+            // A rebuild would read the value an assignment left behind.
+            skip_alternative_logical_plans(resolver);
             use tidb_variable::user_vars::UserVarsReader;
             let name = tidb_hack::go_to_lower(name);
             let declared = resolver
@@ -1456,6 +1469,7 @@ fn rewrite_leaf_literal(
         // Go rewriteUserVariable publishes the RHS type while building the
         // plan, even if no rows execute or the RHS later evaluates to NULL.
         Expr::Assign { name, value } => {
+            skip_alternative_logical_plans(resolver);
             let name = tidb_hack::go_to_lower(name);
             let value = rewrite_expr_resolved(value, resolver)?;
             resolver.record_masking_state_write(&value, "user variable assignment");
@@ -1983,6 +1997,13 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
         // An ordinary builtin call: its function class builds the node.
         Expr::Func { name, args, .. } => {
             let lowered = name.to_ascii_lowercase();
+            // A scalar subquery can call NEXTVAL() while it is planned; a
+            // rebuild would advance the sequence again.
+            if resolver.comparison_context().is_some_and(|ctx| ctx.enable_alternative_logical_plans())
+                && !tidb_expr::expr_util::traits::is_function_safe_to_reuse(&lowered)
+            {
+                skip_alternative_logical_plans(resolver);
+            }
             if lowered == "setval" {
                 // Go `funcCallToExpression`: "View bodies are expanded after
                 // the AST cache check. SETVAL must be replanned to recheck

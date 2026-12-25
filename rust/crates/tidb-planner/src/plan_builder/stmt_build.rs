@@ -366,6 +366,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         specific("RELOAD"),
                     )),
                 },
+                AdminStmt::DropStats(drop) => self.require_insert_and_select_priv(drop.tables.iter()),
                 AdminStmt::Grant(grant) => {
                     self.collect_visit_info_from_grant(
                         &grant.privileges,

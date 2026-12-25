@@ -392,7 +392,7 @@ fn build_into_access_path(
     // paths are needed, chosen here by comparing the row count.
     let paths_for_estimate = all_alternative_paths
         .iter()
-        .filter_map(|one_or_branch| one_or_branch.iter().min_by(|left, right| cmp_alternatives(left, right)))
+        .filter_map(|one_or_branch| one_or_branch.iter().min_by(|left, right| cmp_alternatives(ds, left, right)))
         .flatten()
         .cloned()
         .collect::<Vec<tidb_planner_util::path::SharedAccessPath>>();
