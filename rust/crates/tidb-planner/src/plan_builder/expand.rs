@@ -61,7 +61,9 @@ use tidb_exprctx::Columns;
 
 use tidb_infoschema::table_source::TableSource;
 use super::{snapshot_schema_and_names, BlockExpand, PlanBuilder};
-use tidb_expr::grouping_sets::{deduplicate_gby_expression, restore_gby_expression, rollup_grouping_sets};
+use tidb_expr::grouping_sets::{
+    adjust_nullability_from_grouping_sets, deduplicate_gby_expression, restore_gby_expression, rollup_grouping_sets,
+};
 use tidb_planner_core_operator_logicalop::expand::{GroupingMode, LogicalExpand};
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
 use tidb_planner_core_rule::flags;
@@ -161,7 +163,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     .and_then(|index| names.get(index)),
                 _ => None,
             };
-            let name = build_expand_field_name(&expression_text(expr), origin, "");
+            let name = build_expand_field_name(
+                &tidb_expr::scalar_function::string_with_ctx(expr, self.ctx).unwrap_or_default(),
+                origin,
+                "",
+            );
             // `:174` "since we will change the nullability of source col, proj
             // it with a new col id."
             let ret_type = expr
@@ -195,21 +201,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // grouping sets, and every later reader (the aggregation's group-by
         // items, the select fields, a view's column types) hold: they all
         // see the NULLABLE type, not just the Expand's own schema.
-        let grouping_ids = grouping_sets.all_sets_col_ids();
-        let grouping_ids_slice: Vec<_> = grouping_sets.iter().map(|one| one.all_col_ids()).collect();
-        let make_nullable = |column: &mut Column| {
-            if !grouping_ids.has(column.unique_id) {
-                return;
-            }
-            if grouping_ids_slice.iter().any(|one_set_ids| !one_set_ids.has(column.unique_id)) {
-                if let Some(ret_type) = column.ret_type.as_deref_mut() {
-                    ret_type.set_flag(ret_type.flags() & !FieldTypeFlags::NOT_NULL);
-                }
-            }
-        };
         let mut expand_columns = proj_columns;
-        expand_columns.iter_mut().for_each(make_nullable);
-        distinct_gby_cols.iter_mut().for_each(make_nullable);
+        adjust_nullability_from_grouping_sets(&grouping_sets, expand_columns.iter_mut().chain(&mut distinct_gby_cols));
         // Rebuild what cloned the columns before they were narrowed.
         let new_gby_items = restore_gby_expression(&distinct_gby_cols, &ref_positions);
         let grouping_sets = rollup_grouping_sets(&new_gby_items);
@@ -407,15 +400,6 @@ fn substitute_grouping_col(hash: &[u8], block: &BlockExpand) -> Option<Expressio
         .get(position)
         .cloned()
         .map(Expression::Column)
-}
-
-/// Go `expr.StringWithCtx(ctx, errors.RedactLogDisable)`, which
-/// `buildExpandFieldName` uses to NAME an expression column.
-fn expression_text(expr: &Expression) -> String {
-    match expr {
-        Expression::Column(column) if !column.orig_name.is_empty() => column.orig_name.to_string(),
-        other => format!("{other:?}"),
-    }
 }
 
 impl BlockExpand {

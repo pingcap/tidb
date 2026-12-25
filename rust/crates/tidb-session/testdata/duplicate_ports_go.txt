@@ -83,3 +83,12 @@ set tidb_max_chunk_size = @@tidb_max_chunk_size * 2;
 select @@tidb_max_chunk_size;
 => ROWS 2048
 set tidb_max_chunk_size = default;
+## rollup_names_the_expand_columns_with_go_expression_text
+create table rl (a int, b varchar(10), c int);
+insert into rl values (1,'x',2),(1,'y',3),(2,'x',4);
+select `ex_plus(test.rl.a, 1)` from rl group by a+1 with rollup;
+=> RS 2;3;NULL
+select `ex_concat(test.rl.b, q)` from rl group by concat(b,'q') with rollup;
+=> RS NULL;xq;yq
+select a+1 from rl group by a+1 with rollup having `ex_plus(test.rl.a, 1)` > 1;
+=> ERR 1054 Unknown column 'ex_plus(test.rl.a, 1)' in 'having clause'

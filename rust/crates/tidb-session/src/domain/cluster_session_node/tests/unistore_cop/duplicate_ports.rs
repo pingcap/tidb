@@ -20,4 +20,5 @@ use super::sql_kit::*;
 go_answers! { "duplicate_ports_go.txt":
     an_ambiguous_name_ends_the_search,
     an_unsigned_system_variable_is_an_unsigned_constant,
+    rollup_names_the_expand_columns_with_go_expression_text,
 }
