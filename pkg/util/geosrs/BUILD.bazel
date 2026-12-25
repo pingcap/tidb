@@ -13,5 +13,7 @@ go_test(
     srcs = ["geosrs_test.go"],
     embed = [":geosrs"],
     flaky = True,
-    deps = ["@com_github_stretchr_testify//require"],
+    deps = [
+        "@com_github_stretchr_testify//require",
+    ],
 )
