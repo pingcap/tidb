@@ -242,6 +242,28 @@ pub trait PrepareExec: super::CompilerSession {
         }
     }
 
+    /// Go `Preprocess`'s `handleTableName` over the schema PREPARE resolves
+    /// in: a statement over a missing table is refused before anything else
+    /// is said about it.
+    fn check_prepared_tables(
+        &self,
+        statement: &Stmt,
+        catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+    ) -> Result<(), DriverError> {
+        let current_db = self.session_vars().current_db.as_str();
+        for (path, _) in tidb_planner::preprocess::table_names_by_verb(statement) {
+            let (database, table) = tidb_infoschema::split_table_path_pub(&path, current_db)
+                .map_err(|_| DriverError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])))?;
+            if catalog.table_in(database, table).is_none() {
+                return Err(DriverError::from(
+                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                        .gen_with_stack_by_args(&[database.into(), table.into()]),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Go `GeneratePlanCacheStmtWithAST`'s `StmtCacheable` and
     /// `UncacheableReason`. A refused statement warns; one prepared while the
     /// plan cache is off does not, and every EXECUTE of it reports that.
@@ -485,6 +507,7 @@ pub trait PrepareExec: super::CompilerSession {
             Some(catalog) => catalog,
             None => self.with_catalog_scope(true, |catalog| Ok(catalog.clone()))?,
         };
+        self.check_prepared_tables(&statement, &catalog)?;
         let (cacheable, select_plan, dml_plan, related_names) = {
             let cacheable = self.plan_cache_stmt_cacheable(&mut statement, &catalog);
             self.check_prepare_plan(&statement, validated_query.as_ref(), param_count, &catalog, &planner_context)?;

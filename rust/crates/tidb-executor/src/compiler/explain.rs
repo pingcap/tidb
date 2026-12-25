@@ -220,6 +220,8 @@ pub trait ExplainCompile: super::CompilerSession {
                 let _ = tidb_hint::QBHintHandler::build(&mut handled);
                 tidb_hint::extract_table_hints_from_stmt_node(&handled).0
             });
+        // Go's preprocessor walks the target as it walks the statement alone.
+        crate::driver::validate_sequence_names(target, &ctx)?;
         // Go `ResetContextOfStmt` unwraps the EXPLAIN (`s = explainStmt.Stmt`)
         // before the kind switch, so the statement inside decides
         // `InInsertStmt`/`InUpdateStmt`/`InDeleteStmt` -- which

@@ -261,6 +261,21 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         .source
                         .find_table(&target.database, &target.table)
                         .ok_or_else(|| PlanError::internal("an updated table vanished"))?;
+                    // Go: a memory table has no handle and so no position
+                    // info. A read without any handle is refused here, any
+                    // other by the privilege check, which admits no write
+                    // to such a table.
+                    if table.is_memory_table {
+                        let any_handle = from_tables.iter().any(|reference| {
+                            builder.update_table_path(reference).ok().is_none_or(|(database, name)| {
+                                builder.source.find_table(&database, &name).is_none_or(|table| !table.is_memory_table)
+                            })
+                        });
+                        let privilege = if any_handle { "Update" } else { "UPDATE" };
+                        return Err(tidb_plannererrors::ERR_PRIVILEGE_CHECK_FAIL
+                            .gen_with_stack_by_args(&[privilege.into()])
+                            .into());
+                    }
                     let run: Vec<usize> = (0..frozen_names.len())
                         .filter(|position| alias_of(*position) == *alias)
                         .collect();

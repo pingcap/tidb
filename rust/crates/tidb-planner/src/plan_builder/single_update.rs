@@ -202,6 +202,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 value: Some(value),
             });
         }
+        // Go `buildUpdate`: a memory table's read has no handle to update by.
+        if table.is_memory_table {
+            return Err(tidb_plannererrors::ERR_PRIVILEGE_CHECK_FAIL.gen_with_stack_by_args(&["UPDATE".into()]).into());
+        }
         Ok(resolved)
     }
 }

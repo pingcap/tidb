@@ -519,25 +519,10 @@ impl tidb_executor::admin::AdminExec for Session {
                 .map_err(tidb_executor::driver::planner_error_to_driver)?;
         }
         let ctx = self.statement_context(false);
-        let mut physical = match self.plan_show(show, &ctx)? {
-            tidb_planner::common_plans::Plan::Physical(physical) => physical,
-            tidb_planner::common_plans::Plan::ShowNextRowID(plan) => {
-                ctx.set_reading_rows();
-                return tidb_executor::builder::show_next_row_id_exec(self, &plan);
-            }
-            _ => return Err(DriverError::unsupported("a SHOW planned as no SHOW plan")),
-        };
-        ctx.set_reading_rows();
-        // A selection the optimizer folded to false leaves no `PhysicalShow`
-        // to fetch for, as Go builds no `ShowExec` under a `TableDual`.
-        if let Some(leaf) = tidb_executor::driver::physical_show_of(&physical).cloned() {
-            let rows = self.fetch_show(&leaf)?;
-            ctx.show_retrieval().supply(leaf.base.base.id(), rows);
-        }
-        let (columns, rows) = self.with_catalog_retrieving(&ctx, |catalog| {
-            tidb_executor::driver::open_show_plan(&mut physical, catalog, &ctx)?.collect()
-        })?;
-        Ok(StmtOutput::Rows { columns, rows })
+        let output = self.run_show_plan(show, &ctx);
+        // The warnings of folding and evaluating its LIKE / WHERE.
+        self.drain_eval_warnings(&ctx);
+        output
     }
 
     fn plan_replayer_stmt(
@@ -616,4 +601,32 @@ impl tidb_executor::simple::exec::SimpleExec for Session {
 }
 
 impl Session {
+    /// The planned half of [`Self::run_planned_show`], over `ctx`.
+    fn run_show_plan(
+        &mut self,
+        show: &tidb_ast::ShowStmt,
+        ctx: &tidb_sessionctx::StmtContext,
+    ) -> Result<StmtOutput, DriverError> {
+        let mut physical = match self.plan_show(show, ctx)? {
+            tidb_planner::common_plans::Plan::Physical(physical) => physical,
+            tidb_planner::common_plans::Plan::ShowNextRowID(plan) => {
+                ctx.set_reading_rows();
+                return tidb_executor::builder::show_next_row_id_exec(self, &plan);
+            }
+            _ => return Err(DriverError::unsupported("a SHOW planned as no SHOW plan")),
+        };
+        ctx.set_reading_rows();
+        // SHOW WARNINGS lists the warnings of its own plan.
+        self.drain_eval_warnings(ctx);
+        // A selection the optimizer folded to false leaves no `PhysicalShow`
+        // to fetch for, as Go builds no `ShowExec` under a `TableDual`.
+        if let Some(leaf) = tidb_executor::driver::physical_show_of(&physical).cloned() {
+            let rows = self.fetch_show(&leaf)?;
+            ctx.show_retrieval().supply(leaf.base.base.id(), rows);
+        }
+        let (columns, rows) = self.with_catalog_retrieving(ctx, |catalog| {
+            tidb_executor::driver::open_show_plan(&mut physical, catalog, ctx)?.collect()
+        })?;
+        Ok(StmtOutput::Rows { columns, rows })
+    }
 }

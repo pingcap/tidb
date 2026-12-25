@@ -378,6 +378,7 @@ pub trait PreparedAstCompile: super::CompilerSession {
                 Some(catalog) => catalog.clone(),
                 None => self.with_catalog_scope(true, |catalog| Ok(catalog.clone()))?,
             };
+            self.check_prepared_tables(&statement, &catalog)?;
             cacheable = self.plan_cache_stmt_cacheable(&mut statement.clone(), &catalog);
             self.check_prepare_plan(&statement, validated_query.as_ref(), parameter_count, &catalog, &planner_context)?;
             self.statement_related_table_ids()

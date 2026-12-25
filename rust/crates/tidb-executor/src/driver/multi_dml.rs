@@ -338,7 +338,7 @@ pub(crate) fn run_multi_update(
                     return Ok(None);
                 };
                 let value = expression
-                    .eval(ctx, source_row)
+                    .eval_datum(ctx, source_row)
                     .map_err(|error| DriverError::Exec(ExecError::Eval(error)))?;
                 if extra {
                     return Ok(None);

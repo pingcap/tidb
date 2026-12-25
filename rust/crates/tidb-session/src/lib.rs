@@ -607,6 +607,9 @@ pub struct Session {
     /// `ROW_COUNT()` promotion that a routed statement does not reach
     /// through the executor's own boundary.
     routed_statement_kind: Option<crate::classify::StatementKind>,
+    /// The `PlanCacheStmt.UncacheableReason` of the prepared statement a
+    /// routed EXECUTE runs, while it runs.
+    routed_uncacheable_reason: Option<String>,
     previous_summary_statement: Option<Arc<tidb_executor::exec_stmt_observation::StatementLogText>>,
     statement_stats: Arc<tidb_topsql_stmtstats::StatementStats>,
     /// Go's statement ctx values (`RUDetails`, resource-group taggers) of the
@@ -683,15 +686,8 @@ pub struct Session {
     /// The warnings the last statement produced, which Go keeps in
     /// `StmtCtx.warnings` and `SHOW WARNINGS` reads.
     warnings: Vec<SqlWarn>,
-    /// Go `handleQuery`'s `parserWarns`: the 8130 warning of a
-    /// multi-statement text joins the parser warnings of its last statement.
-    deferred_multi_statement_warning: bool,
-    /// How many statements of the multi-statement text are still to start.
-    multi_statements_left: usize,
-    /// The parser warnings of the multi-statement text's statements that
-    /// have started; the last statement's context gets them (Go `handleStmt`
-    /// appends `parserWarns` for `lastStmt` only).
-    multi_statement_parse_warnings: Vec<SqlWarn>,
+    /// Go `handleQuery`'s `parserWarns` of the running multi-statement text.
+    multi_statements: warnings::MultiStatements,
     /// Why Go's prepared plan cache refused the running EXECUTE (`hint_only`
     /// without `use_plan_cache()`, or an `ignore_plan_cache()` hint),
     /// reported after the uncached statement's boundary.
@@ -1258,6 +1254,7 @@ impl Session {
             ctx_exec_details: None,
             routed_statement_observation_depth: 0,
             routed_statement_kind: None,
+            routed_uncacheable_reason: None,
             previous_summary_statement: None,
             statement_stats: tidb_topsql_stmtstats::create_statement_stats(),
             statement_kv_context: tidb_kv::StatementKvContextCell::default(),
@@ -1282,9 +1279,7 @@ impl Session {
             active_resource_group: "default".to_owned(),
             statement_retargets_txn_resource_group: false,
             warnings: Vec::new(),
-            deferred_multi_statement_warning: false,
-            multi_statements_left: 0,
-            multi_statement_parse_warnings: Vec::new(),
+            multi_statements: warnings::MultiStatements::default(),
             pending_plan_cache_refusal: None,
             hints_from_cached_plan: false,
             in_show_warning: false,
@@ -2913,10 +2908,10 @@ impl Session {
                     return Err(DriverError::from((&tidb_server_err::servererr_errors::ERR_MULTI_STATEMENT_DISABLED).gen_with_stack(DISABLED.to_owned())))
                 }
                 1 => {}
-                _ => self.deferred_multi_statement_warning = true,
+                _ => self.multi_statements.mode_warning = true,
             }
         }
-        self.multi_statements_left = statements.len();
+        self.multi_statements.left = statements.len();
         // Each statement's exact source bytes (Go `OriginalText`), carried as
         // the whole text was for the parse each one gets again.
         Ok(statements
@@ -2931,9 +2926,7 @@ impl Session {
     /// `parserWarns` lives as long as `handleQuery`, so what an aborted text
     /// did not hand to its last statement is dropped.
     pub fn finish_multi_statements(&mut self) {
-        self.deferred_multi_statement_warning = false;
-        self.multi_statements_left = 0;
-        self.multi_statement_parse_warnings.clear();
+        self.multi_statements = warnings::MultiStatements::default();
     }
 
     /// Go `ExecStmt.OutputNames` of the last statement's materialized query

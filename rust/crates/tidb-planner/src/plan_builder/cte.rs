@@ -430,7 +430,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             QueryStmt::SetOpr(set_opr) => self.build_set_opr(set_opr),
         };
         if owns_hint_build {
-            self.end_hint_build();
+            self.end_hint_build(&result);
         }
         result
     }

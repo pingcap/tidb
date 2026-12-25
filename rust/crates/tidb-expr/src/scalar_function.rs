@@ -1688,39 +1688,10 @@ impl ScalarFunction {
         } else {
             std::cmp::Ordering::Less
         };
-        // Go casts every argument to DECIMAL at that argument's
-        // OWN decimal (integers at 0), returns the winner raw,
-        // and folds a fully-constant call to the return type's
-        // max-argument scale. The per-argument decimals and the
-        // constness are what the chunk evaluator knows that the
-        // values alone cannot say.
-        let arg_decimals: Vec<i64> = self
-            .args
-            .iter()
-            .map(|a| {
-                a.static_type()
-                    .map_or(tidb_datatype::UNSPECIFIED_LENGTH, |ft| {
-                        // Go `WrapWithCastAsDecimal` pins integer
-                        // arguments to scale 0 regardless of the
-                        // field type's own (often unspecified) value.
-                        if ft.eval_type() == tidb_datatype::EvalType::Int {
-                            0
-                        } else {
-                            ft.decimal()
-                        }
-                    })
-            })
-            .collect();
-        let all_constant = self
-            .args
-            .iter()
-            .all(|a| a.const_level() == crate::expression::ConstLevel::STRICT);
         crate::builtin_ext::extremum_with_signature(
             vals,
             want,
             self.extremum_signature(),
-            &arg_decimals,
-            all_constant,
             collation,
             ctx,
         )

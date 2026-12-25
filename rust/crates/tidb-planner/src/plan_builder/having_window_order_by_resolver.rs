@@ -215,17 +215,6 @@ impl<'a> HavingWindowAndOrderbyExprResolver<'a> {
             // "We should ignore the err when resolving from schema. Because we
             // could resolve successfully when considering select fields."
             match self.source_name(&path) {
-                Ok(Some(name)) if self.in_agg => {
-                    // Go `resolveFromPlan` takes the select field that names
-                    // the column before a hidden one: `a` of the select list
-                    // stands for the `t2.a` a USING join merged away.
-                    *node = self
-                        .fields
-                        .iter()
-                        .find(|field| field_is_column(field, name))
-                        .map_or_else(|| source_column(name), |field| field.expr.clone());
-                    return Ok(());
-                }
                 Ok(Some(name)) => Some(self.source_field(name)),
                 _ if matches!(self.clause, ClauseCode::FieldList | ClauseCode::WindowOrderBy | ClauseCode::PartitionBy) => {
                     None
@@ -328,6 +317,7 @@ impl<'a> HavingWindowAndOrderbyExprResolver<'a> {
     fn append(&mut self, expr: Expr, alias: Option<String>) {
         self.fields.push(ProjectionField {
             default_name: None,
+            auxiliary_col_in_agg: self.in_agg && alias.is_none(),
             window_spec_column: self.in_named_spec && alias.is_none(),
             column_reference: matches!(expr, Expr::Column(_)),
             expr,

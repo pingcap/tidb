@@ -149,23 +149,12 @@ fn fold_constant_in_mode_inner(
     // Build a replacement without changing the original function, so rejecting
     // a warning-producing fold needs neither a tree copy nor a rollback.
     let warning_bookmark = (mode == ConstantFoldMode::Try).then(|| ctx.warning_count());
-    // A fold attempt whose evaluation ERRORED must leave no warnings: go
-    // keeps the original expression and the execution re-evaluates it,
-    // re-emitting the diagnostics. The swallowed error returns `None` like
-    // every non-foldable case; the count delta identifies it. The bookmark
-    // is PER-INVOCATION -- the stash is shared across the statement's fold
-    // attempts, so a rollback must not reach into an earlier node's kept
-    // diagnostics.
-    let error_bookmark = ctx.warning_count();
     let replacement = fold_current_value_in(expr, ctx, preserve_warning_casts);
     if let Some(bookmark) = warning_bookmark {
         if ctx.warning_count() > bookmark {
             ctx.truncate_warnings(bookmark);
             return;
         }
-    }
-    if replacement.is_none() && ctx.warning_count() > error_bookmark {
-        ctx.truncate_warnings(error_bookmark);
     }
     let replacement = match replacement {
         // Go `ifNullFoldHandler` (issue 51765): an IFNULL whose first

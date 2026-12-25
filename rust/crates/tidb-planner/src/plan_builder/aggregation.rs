@@ -396,6 +396,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             let position = fields.len();
             fields.push(ProjectionField {
                 default_name: None,
+                auxiliary_col_in_agg: false,
                 window_spec_column: false,
                 expr: agg.clone(),
                 column_reference: false,

@@ -1138,30 +1138,41 @@ impl<'s> ClusterServerSession<'s> {
         error
     }
 
+    /// The prepared BEGIN, COMMIT or ROLLBACK an EXECUTE runs: Go runs its
+    /// `SimpleExec` (`isEndTxnStmt` resolves it the same way).
+    fn executed_transaction_control(&mut self, stmt: &Stmt) -> Result<Option<Stmt>, SqlQueryError> {
+        let Stmt::Session(statement) = stmt else {
+            return Ok(None);
+        };
+        let tidb_ast::SessionStmt::Execute { name, .. } = statement.as_ref() else {
+            return Ok(None);
+        };
+        let Some(prepared) = self
+            .session
+            .prepared_statements
+            .get(name)
+            .filter(|prepared| classify_transaction_control_stmt(&prepared.statement).is_some())
+            .map(|prepared| prepared.statement.clone())
+        else {
+            return Ok(None);
+        };
+        // Read-only mode asks about the EXECUTE, not what it runs.
+        self.session
+            .validate_statement_read_only_mode(stmt)
+            .map_err(map_error)?;
+        if let Some(reason) = self.session.executed_uncacheable_reason(stmt) {
+            self.session.warn_skip_prepared_plan_cache(&reason);
+        }
+        Ok(Some(prepared))
+    }
+
     fn control_transaction_parsed_inner(
         &mut self,
         sql: &str,
         stmt: &Stmt,
     ) -> Result<Option<bool>, SqlQueryError> {
-        // Go `EXECUTE` of a prepared BEGIN / COMMIT / ROLLBACK runs the
-        // prepared statement's `SimpleExec` (`isEndTxnStmt` resolves it the
-        // same way).
-        if let Stmt::Session(statement) = stmt {
-            if let tidb_ast::SessionStmt::Execute { name, .. } = statement.as_ref() {
-                let prepared = self
-                    .session
-                    .prepared_statements
-                    .get(name)
-                    .map(|prepared| prepared.statement.clone())
-                    .filter(|prepared| classify_transaction_control_stmt(prepared).is_some());
-                if let Some(prepared) = prepared {
-                    // Read-only mode asks about the EXECUTE, not what it runs.
-                    self.session
-                        .validate_statement_read_only_mode(stmt)
-                        .map_err(map_error)?;
-                    return self.control_transaction_parsed_inner(sql, &prepared);
-                }
-            }
+        if let Some(prepared) = self.executed_transaction_control(stmt)? {
+            return self.control_transaction_parsed_inner(sql, &prepared);
         }
         let control = match stmt {
             Stmt::Session(statement) => match statement.as_ref() {
@@ -2026,7 +2037,9 @@ impl<'s> ClusterServerSession<'s> {
         // (Go `ExecuteExec` builds the prepared plan as its body).
         if let Some((body_sql, body)) = self.session.prepared_node_body(stmt) {
             let previous = std::mem::replace(&mut self.session.in_prepare, true);
+            self.session.routed_uncacheable_reason = self.session.executed_uncacheable_reason(stmt);
             let result = self.run_statement(&body_sql, &body, record_failure);
+            self.session.routed_uncacheable_reason = None;
             self.session.in_prepare = previous;
             return result;
         }
@@ -2326,7 +2339,12 @@ impl<'s> ClusterServerSession<'s> {
             }
             if let Some(parsed) = parsed {
                 self.session.set_binary_prepared_execution(true);
+                self.session.routed_uncacheable_reason = statement
+                    .routed_ast()
+                    .and_then(crate::PreparedAst::uncacheable_reason)
+                    .map(str::to_owned);
                 let result = self.execute_write_parsed(statement.sql(), parsed);
+                self.session.routed_uncacheable_reason = None;
                 self.session.set_binary_prepared_execution(false);
                 if let Some(outcome) = result? {
                     self.node.ok_packet = outcome;

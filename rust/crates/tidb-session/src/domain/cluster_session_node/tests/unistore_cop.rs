@@ -86,6 +86,7 @@ mod fix_a13;
 mod fix_a14;
 mod fix_a15;
 mod duplicate_ports;
+mod warning_answers;
 mod fix_a16;
 mod forbidden_ddl_next_gen;
 mod fts_resolve_index;

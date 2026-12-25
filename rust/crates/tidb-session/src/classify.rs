@@ -230,6 +230,14 @@ impl Session {
         stmt
     }
 
+    /// The `PlanCacheStmt.UncacheableReason` of the statement an `EXECUTE`
+    /// runs.
+    pub(crate) fn executed_uncacheable_reason(&self, stmt: &Stmt) -> Option<String> {
+        let Stmt::Session(session) = stmt else { return None };
+        let tidb_ast::SessionStmt::Execute { name, .. } = &**session else { return None };
+        self.prepared_statements.get(name)?.cacheable.as_ref().err().map(ToString::to_string)
+    }
+
     /// Classifies an already-bound prepared statement without replacing its
     /// markers again. This is the fast path used by the cluster-session wire
     /// executor, which binds once and shares the resulting tree with planning.

@@ -262,7 +262,16 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             Some(from) => build_join_func_depend(from, names)?,
             None => HashMap::new(),
         };
+        // Go keeps one place per column, the last it is read at
+        // (`notInGbyOrSingleValueColNames[col] = ErrExprLoc{...}`).
+        let mut last_places: Vec<Offender> = Vec::with_capacity(offenders.len());
         for offender in offenders {
+            match last_places.iter_mut().find(|kept| kept.offset == offender.offset) {
+                Some(kept) => *kept = offender,
+                None => last_places.push(offender),
+            }
+        }
+        for offender in last_places {
             let Some(offset) = offender.offset else {
                 continue;
             };

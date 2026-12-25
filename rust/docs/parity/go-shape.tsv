@@ -129,7 +129,7 @@ long	tidb-planner::resolve_indices_itself	308
 long	tidb-planner::rewrite_leaf_call	395
 long	tidb-planner::rewrite_leaf_literal	258
 long	tidb-planner::static_global_index_point_lookup	158
-long	tidb-planner::try_batch_point_get_stmt	253
+long	tidb-planner::try_batch_point_get_stmt	237
 long	tidb-planner::try_point_get	184
 long	tidb-privilege::load_tables	215
 long	tidb-ranger::index_ranges_match_go	334

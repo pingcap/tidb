@@ -959,6 +959,7 @@ fn test_resolve_from_select_fields_precedence() {
     let fields = vec![
         ProjectionField {
             default_name: None,
+            auxiliary_col_in_agg: false,
             window_spec_column: false,
             expr: Expr::Column(tidb_ast::name_path(["b"])),
             column_reference: true,
@@ -968,6 +969,7 @@ fn test_resolve_from_select_fields_precedence() {
         },
         ProjectionField {
             default_name: None,
+            auxiliary_col_in_agg: false,
             window_spec_column: false,
             expr: Expr::Column(tidb_ast::name_path(["c"])),
             column_reference: true,
@@ -977,6 +979,7 @@ fn test_resolve_from_select_fields_precedence() {
         },
         ProjectionField {
             default_name: None,
+            auxiliary_col_in_agg: false,
             window_spec_column: false,
             expr: Expr::Column(tidb_ast::name_path(["hidden"])),
             column_reference: true,
@@ -1097,10 +1100,12 @@ fn test_an_aggregate_order_by_term_is_appended_as_a_hidden_field() {
     builder.resolve_order_by(&plan, &select.order_by, &mut fields).expect("ORDER BY resolves");
     assert_eq!(
         fields.len(),
-        3,
-        "the aggregate order-by term is appended as a hidden field"
+        4,
+        "the aggregate's column and the aggregate order-by term are appended as hidden fields"
     );
-    let appended = &fields[2];
+    // Go visits the aggregate's argument first (`AuxiliaryColInAgg`).
+    assert!(fields[2].hidden && fields[2].auxiliary_col_in_agg, "{:?}", fields[2].expr);
+    let appended = &fields[3];
     assert!(appended.hidden, "the appended aggregate field is hidden");
     assert!(
         matches!(&appended.expr, Expr::Aggregate { .. }),

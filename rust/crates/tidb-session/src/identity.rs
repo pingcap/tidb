@@ -520,7 +520,8 @@ impl Session {
         stmt: &tidb_ast::Stmt,
         in_prepare_stmt: bool,
     ) -> Result<Vec<tidb_executor::table_privilege::TablePrivilegeRequest>, DriverError> {
-        let mut ctx = Self::with_unbound_params(self.statement_context_for_stmt(stmt, false), stmt);
+        let mut ctx = Self::with_unbound_params(self.statement_context_for_stmt(stmt, false), stmt)
+            .without_optimize_engine_removal();
         if in_prepare_stmt {
             ctx = ctx.with_truncate_level(tidb_exprctx::ErrorLevel::Ignore);
         }

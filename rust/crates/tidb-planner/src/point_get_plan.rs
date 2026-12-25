@@ -29,7 +29,8 @@ use crate::plan_builder::field_name::default_field_display_name;
 use crate::from_scope::{single_table_scope, FromScope, ScopeResolver};
 use crate::point_get_key::point_get_value;
 use tidb_driver_error::DriverError;
-use tidb_table::tables::{TableCommon, TableHandle};
+use tidb_planner_core_operator_physicalop::range_rebuild::PointKeyKind;
+use tidb_table::tables::TableCommon;
 use tidb_hack::GoCaseCompare;
 
 /// The output of a fast point-get plan: which table columns it returns and
@@ -720,7 +721,7 @@ fn build_fast_point_physical_plan(
             )
             .collect()],
         field_types: point.key_types.clone(),
-        handle_batch: false,
+        kind: PointKeyKind::Single,
     };
     let range_rebuild = constants
         .has_parameters()
@@ -1054,14 +1055,7 @@ fn batch_point_constant(
 }
 
 impl BatchPointLookup {
-    fn handle(handles: Vec<TableHandle>, plan_rows: usize) -> Self {
-        let key_values = handles
-            .iter()
-            .filter_map(|handle| match handle {
-                TableHandle::Int(value) => Some(vec![Datum::Int(*value)]),
-                TableHandle::Common(_) => None,
-            })
-            .collect();
+    fn handle(key_values: Vec<Vec<Datum>>, plan_rows: usize) -> Self {
         Self {
             index: None,
             common_handle: false,
@@ -1081,18 +1075,24 @@ impl BatchPointLookup {
         }
     }
 
-    /// Keeps the candidate keys a cached plan rebuilds, when any of them
-    /// reads an EXECUTE parameter.
+    /// Leaves the keys the batch reads, and keeps the candidate ones a cached
+    /// plan rebuilds when any of them reads an EXECUTE parameter.
     fn with_constants(
         mut self,
         rows: Vec<Vec<tidb_planner_core_operator_physicalop::range_rebuild::PointKeyConstant>>,
         field_types: Vec<FieldType>,
-        handle_batch: bool,
+        kind: PointKeyKind,
     ) -> Self {
+        self.key_values = self.key_values.into_iter().fold(Vec::new(), |mut kept, key| {
+            if kind.keeps(&kept, &key) {
+                kept.push(key);
+            }
+            kept
+        });
         let rebuild = tidb_planner_core_operator_physicalop::range_rebuild::PointConstantsRebuild {
             rows,
             field_types,
-            handle_batch,
+            kind,
         };
         self.constants = rebuild.has_parameters().then_some(rebuild);
         self
@@ -1183,6 +1183,16 @@ fn own_column<'a>(
     names_the_table(table_ref, qualifiers.last().map(|part| part.as_str())).then_some(name)
 }
 
+/// Go's `p.TblInfo.IsCommonHandle && p.IndexInfo.Primary`: whether `index`
+/// is the clustered primary key.
+fn unique_key_kind(table: &TableCommon, index: &tidb_table::tables::Index) -> PointKeyKind {
+    if index.read().primary && !table.common_handle_offsets().is_empty() {
+        PointKeyKind::CommonHandle
+    } else {
+        PointKeyKind::UniqueIndex
+    }
+}
+
 /// Go `HasPrefixIndex()` of the clustered primary key: its handle holds only
 /// the leading part of the value, so a value does not name a handle.
 fn has_prefix_common_handle(table: &TableCommon) -> bool {
@@ -1255,7 +1265,6 @@ fn try_batch_point_get_stmt(
                 positions.push(position);
             }
             if positions.len() == common_offsets.len() {
-                let mut handles = Vec::with_capacity(list.len());
                 let mut all_key_values = Vec::with_capacity(list.len());
                 let mut constant_rows = Vec::with_capacity(list.len());
                 for candidate in list {
@@ -1283,22 +1292,7 @@ fn try_batch_point_get_stmt(
                         key_values.push(value);
                     }
                     constant_rows.push(constant_row);
-                    let encoded =
-                        tidb_codec::encode_key_in_timezone(zone, &key_values).map_err(|e| {
-                            DriverError::from(tidb_util::misc::syntax_error(format!(
-                                "common handle encode failed: {e:?}"
-                            )))
-                        })?;
-                    let handle = tidb_kv::CommonHandle::new(encoded).map_err(|e| {
-                        DriverError::from(tidb_util::misc::syntax_error(format!(
-                            "common handle build failed: {e:?}"
-                        )))
-                    })?;
-                    let handle = TableHandle::Common(handle.encoded().to_vec());
-                    if !handles.contains(&handle) {
-                        handles.push(handle);
-                        all_key_values.push(key_values);
-                    }
+                    all_key_values.push(key_values);
                 }
                 let key_types = common_offsets
                     .iter()
@@ -1308,7 +1302,7 @@ fn try_batch_point_get_stmt(
                     BatchPointLookup::common_handle(all_key_values, list.len()).with_constants(
                         constant_rows,
                         key_types,
-                        true,
+                        PointKeyKind::CommonHandle,
                     ),
                 ));
             }
@@ -1369,7 +1363,7 @@ fn try_batch_point_get_stmt(
                 .collect();
             return Ok(Some(
                 BatchPointLookup::index(list.len(), table, columns, &index, index_values)
-                    .with_constants(constant_rows, key_types, false),
+                    .with_constants(constant_rows, key_types, unique_key_kind(table, &index)),
             ));
         }
         return Ok(None);
@@ -1412,16 +1406,13 @@ fn try_batch_point_get_stmt(
                     marker: *marker,
                     value: Datum::Int(handle),
                 }]);
-                let handle = TableHandle::Int(handle);
-                if !handles.contains(&handle) {
-                    handles.push(handle);
-                }
+                handles.push(vec![Datum::Int(handle)]);
             }
             return Ok(Some(
                 BatchPointLookup::handle(handles, list.len()).with_constants(
                     constant_rows,
                     vec![columns[offset].1.clone()],
-                    true,
+                    PointKeyKind::IntHandle,
                 ),
             ));
         }
@@ -1474,7 +1465,7 @@ fn try_batch_point_get_stmt(
         let field_type = field_type.clone();
         return Ok(Some(
             BatchPointLookup::index(list.len(), table, columns, &index, index_values)
-                .with_constants(constant_rows, vec![field_type], false),
+                .with_constants(constant_rows, vec![field_type], unique_key_kind(table, &index)),
         ));
     }
     Ok(None)

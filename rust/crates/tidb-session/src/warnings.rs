@@ -37,6 +37,19 @@ use tidb_context::SqlWarn;
 /// through `StmtCtx.AppendWarning` / `AppendError` / `AppendNote`.
 use tidb_context::WarningLevel;
 
+/// Go `handleQuery`'s `parserWarns`: the parser's warnings of a
+/// multi-statement text, which its last statement's context gets
+/// (`handleStmt` appends them for `lastStmt` only).
+#[derive(Debug, Default)]
+pub(crate) struct MultiStatements {
+    /// The 8130 warning of `tidb_multi_statement_mode` is owed.
+    pub(crate) mode_warning: bool,
+    /// How many statements of the text are still to start.
+    pub(crate) left: usize,
+    /// The parser warnings of the statements that have started.
+    pub(crate) parse_warnings: Vec<SqlWarn>,
+}
+
 /// Whether the statement reports the warning buffer, and so must be handed the
 /// previous statement's entries instead of an empty buffer.
 ///
@@ -305,7 +318,7 @@ impl Session {
                 message,
             ));
         }
-        if self.multi_statements_left > 0 {
+        if self.multi_statements.left > 0 {
             self.defer_multi_statement_parse_warnings(parse_warnings_start);
         }
         // Go's connection appends the parser's warnings after the statement
@@ -323,14 +336,14 @@ impl Session {
     /// last statement only. The parser warnings of the statement that starts
     /// here begin at `start`.
     fn defer_multi_statement_parse_warnings(&mut self, start: usize) {
-        self.multi_statements_left -= 1;
+        self.multi_statements.left -= 1;
         let parsed = self.warnings.split_off(start.min(self.warnings.len()));
-        self.multi_statement_parse_warnings.extend(parsed);
-        if self.multi_statements_left > 0 {
+        self.multi_statements.parse_warnings.extend(parsed);
+        if self.multi_statements.left > 0 {
             return;
         }
-        self.warnings.append(&mut self.multi_statement_parse_warnings);
-        if std::mem::take(&mut self.deferred_multi_statement_warning) {
+        self.warnings.append(&mut self.multi_statements.parse_warnings);
+        if std::mem::take(&mut self.multi_statements.mode_warning) {
             self.append_warning(
                 WarningLevel::Warning,
                 8130,
@@ -486,13 +499,16 @@ impl Session {
         // the front end parsed already reset here
         // (`parse_at_statement_boundary`), and the buffer now holds the
         // parser's own warnings for it, which the statement must keep.
-        if std::mem::take(&mut self.statement_boundary_open) {
-            return;
+        if !std::mem::take(&mut self.statement_boundary_open) {
+            self.reset_plan_cache_tracker();
+            self.snapshot_previous_warning_counts();
+            self.warnings.clear();
+            self.in_show_warning = false;
         }
-        self.reset_plan_cache_tracker();
-        self.snapshot_previous_warning_counts();
-        self.warnings.clear();
-        self.in_show_warning = false;
+        // Go `GetPlanFromPlanCache` warns of the reason PREPARE recorded.
+        if let Some(reason) = self.routed_uncacheable_reason.clone() {
+            self.warn_skip_prepared_plan_cache(&reason);
+        }
     }
 
     /// The end of a routed statement: Go's `clientConn.handleStmt` appends

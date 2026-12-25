@@ -1727,6 +1727,9 @@ fn new_plan_for_cache(
     let Some((plan, cacheable)) = generate_new_plan(bound, &ctx)? else {
         return Ok(None);
     };
+    // The folds of this plan warn on the statement, as Go's one `StmtCtx`
+    // does: before the rebuild below, whose own warnings are dropped.
+    ctx.drain_fold_warnings();
     let mut plan = plan.with_masking_policy_checks(ctx.masking_policy_checks());
     // A rejected cache candidate still executes its plan once; a view
     // expanded while planning can fall back to the noop.

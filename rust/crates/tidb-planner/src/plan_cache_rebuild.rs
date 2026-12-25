@@ -30,7 +30,7 @@
 
 use std::fmt;
 use tidb_planner_core_operator_physicalop::range_rebuild::{
-    PointConstantsRebuild, PointKeyConstant, PointRangeRebuild,
+    PointConstantsRebuild, PointKeyConstant, PointKeyKind, PointRangeRebuild,
 };
 use tidb_sessionctx::StmtContext;
 
@@ -367,9 +367,11 @@ pub enum PlanCacheRebuildError {
         /// The failure `rebuildRange` returned.
         error: Box<PlanCacheRebuildError>,
     },
-    /// Go's Batch_Point_Get check: the previous execution read fewer distinct
-    /// handles than the statement has parameters for.
+    /// Go's Batch_Point_Get check: the previous execution read fewer
+    /// handles than the statement names.
     HandlesLengthDiff,
+    /// The same check over a common handle or a unique index.
+    IndexValueLengthDiff,
     /// A point or batch-point rebuild changed the number of point keys.
     RangeCountChanged {
         /// The point plan whose key count changed.
@@ -399,6 +401,9 @@ impl fmt::Display for PlanCacheRebuildError {
             // Go `buildRangeForTableScan` / `buildRangeForIndexScan`.
             Self::UnsafeRange { .. } => formatter.write_str("rebuild to get an unsafe range"),
             Self::HandlesLengthDiff => formatter.write_str("rebuild to get an unsafe range, Handles length diff"),
+            Self::IndexValueLengthDiff => {
+                formatter.write_str("rebuild to get an unsafe range, IndexValue length diff")
+            }
             Self::InvalidMetadata { plan_id, detail } => {
                 write!(
                     formatter,
@@ -1130,15 +1135,18 @@ pub fn rebuild_ranges_for_cached_plan(
             let Some(rebuild) = batch.range_rebuild.as_mut() else {
                 return Ok(());
             };
-            // Go `PrunePartitionsAndValues` leaves only the distinct handles
-            // that have a partition in the plan (`p.Handles = handles`), so a
-            // plan last run with fewer is not reused. An execution whose
-            // handles had no partition at all returns before that and leaves
-            // the plan as it was.
+            // Go `PrunePartitionsAndValues` leaves in the plan only the keys
+            // it reads (`p.Handles = handles`, `p.IndexValues =
+            // filteredValues`), so a plan last run with fewer is not reused.
+            // An execution whose handles had no partition at all returns
+            // before that and leaves the plan as it was.
             if let PointRangeRebuild::Constants(constants) = &*rebuild {
                 let none_had_a_partition = batch.partition_ids.as_ref().is_some_and(Vec::is_empty);
-                if constants.handle_batch && !none_had_a_partition && batch.ranges.len() != constants.rows.len() {
-                    return Err(PlanCacheRebuildError::HandlesLengthDiff);
+                if !none_had_a_partition && batch.ranges.len() != constants.rows.len() {
+                    return Err(match constants.kind {
+                        PointKeyKind::IntHandle => PlanCacheRebuildError::HandlesLengthDiff,
+                        _ => PlanCacheRebuildError::IndexValueLengthDiff,
+                    });
                 }
             }
             rebuild_point_ranges(
@@ -1238,15 +1246,15 @@ impl RebuildPlanForCache for PhysicalPlan {
 /// parameters name, written over the plan's own ranges (Go sets `x.Handle`
 /// / `x.IndexValues` in place). The ranges are only ever this rebuild's
 /// output, so a plan whose ranges already have the constants' shape is
-/// rewritten without building any; a batch that may drop repeated keys is
-/// built afresh.
+/// rewritten without building any; a batch over a handle, which may drop
+/// repeated keys, is built afresh.
 fn rebuild_point_constants_into(
     constants: &PointConstantsRebuild,
     plan_id: i32,
     context: &CachedPlanRebuildContext<'_>,
     ranges: &mut Ranges,
 ) -> Result<(), PlanCacheRebuildError> {
-    let in_place = !(constants.handle_batch && constants.rows.len() > 1)
+    let in_place = matches!(constants.kind, PointKeyKind::Single | PointKeyKind::UniqueIndex)
         && ranges.len() == constants.rows.len()
         && ranges.iter().zip(&constants.rows).all(|(range, row)| {
             range.low_val.len() == row.len() && range.high_val.len() == row.len() && range.collators.len() == row.len()
@@ -1258,7 +1266,7 @@ fn rebuild_point_constants_into(
     for (range, row) in ranges.iter_mut().zip(&constants.rows) {
         check_point_row(row, constants, plan_id)?;
         for (column, (part, field_type)) in row.iter().zip(&constants.field_types).enumerate() {
-            let value = point_key_part(part, field_type, constants, row.len(), context)?;
+            let value = point_key_part(part, field_type, constants, context)?;
             range.high_val[column] = value.clone();
             range.low_val[column] = value;
         }
@@ -1266,6 +1274,7 @@ fn rebuild_point_constants_into(
         range.low_exclude = false;
         range.high_exclude = false;
     }
+    ranges.retain(|range| constants.kind.keeps(&[], &range.low_val));
     Ok(())
 }
 
@@ -1290,7 +1299,6 @@ fn point_key_part(
     part: &PointKeyConstant,
     field_type: &tidb_parser_types::field_type::FieldType,
     constants: &PointConstantsRebuild,
-    row_len: usize,
     context: &CachedPlanRebuildContext<'_>,
 ) -> Result<Datum, PlanCacheRebuildError> {
     let Some(order) = part.marker else {
@@ -1301,8 +1309,12 @@ fn point_key_part(
         .get(order)
         .ok_or(PlanCacheRebuildError::MissingParameter(order as i64))?;
     let value = context.convert_constant_to_datum(field_type, parameter)?;
-    Ok(match (constants.handle_batch, value) {
-        (true, Datum::UInt(handle)) if row_len == 1 => Datum::Int(handle as i64),
+    // Only a batch over an index names a NULL; an integer handle is none.
+    if value.is_null() && matches!(constants.kind, PointKeyKind::Single | PointKeyKind::IntHandle) {
+        return Err(PlanCacheRebuildError::ConstantChanged);
+    }
+    Ok(match (constants.kind, value) {
+        (PointKeyKind::IntHandle, Datum::UInt(handle)) => Datum::Int(handle as i64),
         (_, value) => value,
     })
 }
@@ -1318,12 +1330,11 @@ fn rebuild_point_constants(
         check_point_row(row, constants, plan_id)?;
         let mut key = Vec::with_capacity(row.len());
         for (part, field_type) in row.iter().zip(&constants.field_types) {
-            key.push(point_key_part(part, field_type, constants, row.len(), context)?);
+            key.push(point_key_part(part, field_type, constants, context)?);
         }
-        if constants.handle_batch && keys.contains(&key) {
-            continue;
+        if constants.kind.keeps(&keys, &key) {
+            keys.push(key);
         }
-        keys.push(key);
     }
     Ok(keys
         .into_iter()

@@ -1598,6 +1598,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
             &limited,
         )
         .map_err(|error| {
+            planner_context.drain_fold_warnings();
             hint_warnings.extend(planner_context.take_warnings());
             crate::plan_cache::GenerateNewPlanError { error, warnings: hint_warnings }
         })

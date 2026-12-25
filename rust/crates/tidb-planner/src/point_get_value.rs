@@ -225,7 +225,11 @@ pub fn convert_constant_to_datum(
     column: &FieldType,
     value: &Datum,
 ) -> Result<Datum, ConvertConstantError> {
-    if value.is_null() || !check_can_convert_in_point_get(column, value) {
+    // Go's `ConvertTo` keeps a NULL, and two NULLs compare equal.
+    if value.is_null() {
+        return Ok(Datum::Null);
+    }
+    if !check_can_convert_in_point_get(column, value) {
         return Err(ConvertConstantError::Changed);
     }
     let value = in_column_collation(column, value);
@@ -257,7 +261,10 @@ pub fn convert_constant_without_statement(
     column: &FieldType,
     value: &Datum,
 ) -> Option<Result<Datum, ConvertConstantError>> {
-    if value.is_null() || !check_can_convert_in_point_get(column, value) {
+    if value.is_null() {
+        return Some(Ok(Datum::Null));
+    }
+    if !check_can_convert_in_point_get(column, value) {
         return Some(Err(ConvertConstantError::Changed));
     }
     if column.code() == FieldTypeCode::Timestamp {

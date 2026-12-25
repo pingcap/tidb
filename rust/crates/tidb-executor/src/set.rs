@@ -224,7 +224,7 @@ fn eval(v: &VarAssignment, stmt_ctx: &StmtContext) -> Result<tidb_datatype::Datu
         .expr
         .as_ref()
         .ok_or_else(|| DriverError::unsupported("a SET value without an expression"))?;
-    expr.eval(stmt_ctx, tidb_chunk::row::Row::empty())
+    expr.eval_datum(stmt_ctx, tidb_chunk::row::Row::empty())
         .map_err(|error| DriverError::Exec(ExecError::Eval(error)))
 }
 

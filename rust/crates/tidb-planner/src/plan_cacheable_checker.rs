@@ -979,6 +979,10 @@ impl Walk<'_> {
                 self.check_expr(expr)?;
                 self.check_expr(array)
             }
+            // `DATE 'x'` and its kin are calls of `dateliteral` in Go.
+            Expr::Cast(cast) if time_literal_function(cast.style).is_some() => {
+                Err(Refusal::walk("query has un-cacheable functions"))
+            }
             // Everything else -- unary operations, CASE, casts, windows,
             // LIKE, REGEXP, variables, sub-queries, and specialized nodes absent
             // from Go's admitted-node switch -- lands on Go's final

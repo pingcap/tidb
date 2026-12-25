@@ -414,6 +414,9 @@ pub struct ProjectionField {
     /// select list does not project. Trimmed by `buildSelect`'s `:4640`
     /// trailing projection.
     pub hidden: bool,
+    /// Go `SelectField.AuxiliaryColInAgg`: a hidden column an aggregate of
+    /// HAVING or ORDER BY reads, which the new ONLY_FULL_GROUP_BY check skips.
+    pub auxiliary_col_in_agg: bool,
     /// A column a window SPEC (partition/order) references was already
     /// projected by the select list, so this hidden duplicate exists only to
     /// bind the spec's reference during resolution. Go resolves spec columns
@@ -483,6 +486,14 @@ struct NoIndexLookupPushDownHint {
     db_name: Option<String>,
     table_name: String,
     matched: bool,
+}
+
+/// Whether a finished build reports its hints' warnings: Go does even for a
+/// failed one, but a table that does not exist fails in `Preprocess`, before
+/// the build.
+fn reports_hints<T>(built: &Result<T, PlanError>) -> bool {
+    !matches!(built, Err(error) if error.equal(&tidb_plannererrors::ERR_NO_SUCH_TABLE)
+        || error.equal(&tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS))
 }
 
 struct QueryBlockHintFrame {
@@ -799,6 +810,9 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// whose values are stored or returned without a final SELECT projection
     /// (SET, DO, UPDATE assignments, INSERT values).
     pub(crate) mask_scalar_subquery_value: usize,
+    /// The clause the query block's select list is rewritten in: a DO's
+    /// expressions (Go `buildDo`) are in none.
+    select_list_clause: ClauseCode,
     /// Go `scalarSubqueryClause`: "set while an expression is rewritten
     /// outside the clause that uses its value, such as the arguments of
     /// aggregate and window functions"; scalar subqueries are classified by
@@ -2003,6 +2017,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             masking_sources: None,
             preserve_masking_dependencies: std::cell::Cell::new(false),
             mask_scalar_subquery_value: 0,
+            select_list_clause: ClauseCode::FieldList,
             scalar_subquery_clause: None,
             masking_source_plans: hashbrown::HashSet::new(),
             pending_state_writes: std::cell::RefCell::new(Vec::new()),
@@ -2294,8 +2309,10 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         }
     }
 
-    fn end_hint_build(&mut self) {
-        self.flush_hint_build_warnings();
+    fn end_hint_build<T>(&mut self, built: &Result<T, PlanError>) {
+        if reports_hints(built) {
+            self.flush_hint_build_warnings();
+        }
         self.qb_hint_handler = None;
         self.qb_hint_state = None;
     }
@@ -2395,8 +2412,8 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         frame
     }
 
-    fn pop_query_block_hints(&mut self, frame: QueryBlockHintFrame) {
-        if let Some(plan) = &self.plan_hints {
+    fn pop_query_block_hints(&mut self, frame: QueryBlockHintFrame, report: bool) {
+        if let Some(plan) = self.plan_hints.as_ref().filter(|_| report) {
             let mut plan = plan.write().unwrap();
             for (canonical, applied) in plan.index_hint_list.iter_mut().zip(&self.index_hints) {
                 canonical.matched = applied.matched;
@@ -5052,6 +5069,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             path.push(name.names.column.original.as_str());
             fields.push(ProjectionField {
                 default_name: None,
+                auxiliary_col_in_agg: false,
                 window_spec_column: false,
                 expr: Expr::Column(path),
                 column_reference: true,
@@ -5127,6 +5145,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     default_name: Some(field_name::default_field_display_name(
                         fields, index, expr,
                     )),
+                    auxiliary_col_in_agg: false,
                     window_spec_column: false,
                     expr: expr.clone(),
                     column_reference: matches!(
@@ -5190,6 +5209,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     default_name: Some(field_name::default_field_display_name(
                         fields, index, expr,
                     )),
+                    auxiliary_col_in_agg: false,
                     window_spec_column: false,
                     expr: expr.clone(),
                     column_reference: matches!(
@@ -5281,7 +5301,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         for (field_index, field) in fields.iter().enumerate() {
             self.cur_clause = match order_by_range {
                 Some((from, to)) if (from..to).contains(&field_index) => ClauseCode::OrderBy,
-                _ => ClauseCode::FieldList,
+                _ => self.select_list_clause,
             };
             let mut scratch = Self::clause_scratch(&field.expr);
             // `:1786` "when we build the projection for select fields, we need
@@ -5854,10 +5874,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         self.qb_offset.push(0);
         let hint_frame = self.push_query_block_hints(select);
         let result = build(self);
-        self.pop_query_block_hints(hint_frame);
+        self.pop_query_block_hints(hint_frame, reports_hints(&result));
         self.qb_offset.pop();
         if owns_hint_build {
-            self.end_hint_build();
+            self.end_hint_build(&result);
         }
         result
     }
@@ -6090,10 +6110,18 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             self.next_qb_offset
         };
         self.qb_offset.push(offset);
+        // Go `buildDo`'s `enterMaskedValueContext`: a scalar subquery masks
+        // its own result, as DO has no final projection.
+        let is_do = select.kind == tidb_ast::SelectStatementKind::Do;
+        self.mask_scalar_subquery_value += usize::from(is_do);
+        let clause = if is_do { ClauseCode::Unknow } else { ClauseCode::FieldList };
+        let outer_clause = std::mem::replace(&mut self.select_list_clause, clause);
         let result = self.build_select_in_query_block(select);
+        self.select_list_clause = outer_clause;
+        self.mask_scalar_subquery_value -= usize::from(is_do);
         self.qb_offset.pop();
         if owns_hint_build {
-            self.end_hint_build();
+            self.end_hint_build(&result);
         }
         result
     }
@@ -6104,7 +6132,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     ) -> Result<(LogicalPlan, u64), PlanError> {
         let hint_frame = self.push_query_block_hints(select);
         let result = self.build_select_after_hints(select);
-        self.pop_query_block_hints(hint_frame);
+        self.pop_query_block_hints(hint_frame, reports_hints(&result));
         result
     }
 
@@ -6451,6 +6479,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 let position = fields.len();
                 fields.push(ProjectionField {
                     default_name: None,
+                    auxiliary_col_in_agg: false,
                     window_spec_column: false,
                     expr: PlanMarker::new(MarkerKind::Agg, having_offset + index).as_expr(),
                     column_reference: false,
@@ -6660,6 +6689,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             && !self.is_cte
             && !self.building_cte
             && !self.building_result_set_node
+            && select.kind != tidb_ast::SelectStatementKind::Do
         {
             plan = self.build_final_projection_with_masking(plan, old_len, None)?;
         }

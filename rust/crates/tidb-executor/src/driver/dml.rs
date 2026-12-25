@@ -1254,7 +1254,7 @@ fn run_insert_rows(
                                 None => eval_chunk.get_row(0),
                             };
                             expression
-                                .eval(ctx, input)
+                                .eval_datum(ctx, input)
                                 .map_err(|e| DriverError::Exec(ExecError::Eval(e)))?
                         }
                     },
@@ -2758,7 +2758,7 @@ fn apply_on_duplicate(
             let chunk = row_chunk(&row4_update, &prepared.row_types)?;
             let value = assignment
                 .value
-                .eval(ctx, chunk.get_row(0))
+                .eval_datum(ctx, chunk.get_row(0))
                 .map_err(|e| DriverError::Exec(ExecError::Eval(e)))?;
             let value = cast_value_for_assignment(
                 value,
@@ -3544,7 +3544,7 @@ impl UpdateRowEvaluator<'_> {
         let mut new_row = row.to_vec();
         for (offset, expr) in self.set_exprs {
             let value = expr
-                .eval(self.ctx, physical_row)
+                .eval_datum(self.ctx, physical_row)
                 .map_err(|error| DriverError::Exec(ExecError::Eval(error)))?;
             // ExtraHandleID has no column metadata in Go composeNewRow:
             // evaluate it, but neither cast it nor put it in the writable row.

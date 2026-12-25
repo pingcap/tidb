@@ -47,6 +47,9 @@ pub enum SelectStatementKind {
     Table,
     /// The standalone `VALUES ROW(...), ...` form.
     Values,
+    /// `DO expr, ...`: Go `buildDo` plans the expressions as a projection of
+    /// one row whose values nobody receives.
+    Do,
 }
 
 /// Go `SelectStmt.QueryBlockOffset`. The hint handler numbers the blocks of
@@ -269,7 +272,8 @@ impl SelectStmt {
             out.push('(');
         }
         match self.kind {
-            SelectStatementKind::Select => self.restore_select_body(out, context),
+            // The parser yields no DO here: only the plan builder reads one.
+            SelectStatementKind::Select | SelectStatementKind::Do => self.restore_select_body(out, context),
             SelectStatementKind::Table => {
                 out.push_str("TABLE ");
                 self.from
@@ -958,6 +962,7 @@ impl crate::Visitable for SelectStatementKind {
             Self::Select => {}
             Self::Table => {}
             Self::Values => {}
+            Self::Do => {}
         }
         visitor.leave(self)
     }
@@ -970,6 +975,7 @@ impl crate::Visitable for SelectStatementKind {
             Self::Select => {}
             Self::Table => {}
             Self::Values => {}
+            Self::Do => {}
         }
         visitor.leave(self)
     }

@@ -2009,6 +2009,7 @@ pub(super) fn append_auxiliary_fields(fields: &mut Vec<ProjectionField>, columns
         }
         fields.push(ProjectionField {
             default_name: None,
+            auxiliary_col_in_agg: false,
             window_spec_column: false,
             expr: super::having_window_order_by_resolver::source_column(column),
             column_reference: true,

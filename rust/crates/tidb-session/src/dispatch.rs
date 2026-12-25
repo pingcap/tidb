@@ -61,7 +61,7 @@ pub(crate) fn do_projection_query(exprs: &[tidb_ast::Expr]) -> Result<Stmt, Driv
     }
     Ok(Stmt::Query(tidb_ast::NodeBox::new(tidb_ast::QueryStmt::Select(
         Box::new(tidb_ast::SelectStmt {
-            kind: Default::default(),
+            kind: tidb_ast::SelectStatementKind::Do,
             is_in_braces: false,
             with_before_braces: false,
             with: None,
@@ -1051,7 +1051,7 @@ impl Session {
     /// Go `PlanCacheTracker.warnSkipPlanCache` for a prepared execution:
     /// the statement's unqualified reason (the first one recorded) and the
     /// `skip prepared plan-cache: <reason>` warning.
-    fn warn_skip_prepared_plan_cache(&mut self, reason: &str) {
+    pub(crate) fn warn_skip_prepared_plan_cache(&mut self, reason: &str) {
         {
             let mut unqualified = self
                 .statement_plan_cache_unqualified

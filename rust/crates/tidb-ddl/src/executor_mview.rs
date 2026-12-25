@@ -1026,15 +1026,14 @@ pub(crate) fn validate_create_materialized_view_query(
                 use_col(&mut used_cols, &name);
                 select_col_idx.push((name, offset));
             }
-            tidb_ast::Expr::Aggregate { name, written, distinct, args } => {
+            tidb_ast::Expr::Aggregate { name, distinct, args, .. } => {
                 if *distinct {
                     return Err(general_unsupported("CREATE MATERIALIZED VIEW does not support DISTINCT aggregate function"));
                 }
                 let agg = name.to_ascii_lowercase();
                 if !matches!(agg.as_str(), "count" | "sum" | "min" | "max") {
-                    let written = written.as_deref().unwrap_or(name);
                     return Err(general_unsupported(format!(
-                        "unsupported aggregate function in CREATE MATERIALIZED VIEW: agg {written}"
+                        "unsupported aggregate function in CREATE MATERIALIZED VIEW: agg {agg}"
                     )));
                 }
                 if agg == "count" {

@@ -1031,19 +1031,7 @@ fn rewrite_expr_resolved_inner(
             .resolve_expression(path)?
             .ok_or_else(|| resolver.unknown_column_error(path));
     }
-    let mut built = rewrite_leaf(expr, resolver)?;
-    // Go FuncCastExpr calls BuildCastFunctionWithCheck directly, outside
-    // newFunctionWithInit's try/disabled-fold counters. JSON casts alone
-    // stay unfolded because their evaluation flags can still change.
-    let fold_mode = match expr {
-        Expr::Cast(cast) if matches!(cast.cast_type, tidb_ast::CastType::Json) => {
-            ConstantFoldMode::Disabled
-        }
-        Expr::Cast(_) => ConstantFoldMode::Normal,
-        _ => resolver.fold_mode(),
-    };
-    resolver.fold_constant(&mut built, fold_mode);
-    Ok(built)
+    rewrite_leaf(expr, resolver)
 }
 
 /// The cast's target type with its character set settled: `BINARY`, a named
