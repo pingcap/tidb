@@ -221,6 +221,31 @@ func TestMemoizeStr(t *testing.T) {
 	require.Equal(t, 1, cnt)
 }
 
+func TestEqualFoldASCII(t *testing.T) {
+	cases := []struct {
+		a, b  string
+		equal bool
+	}{
+		{"", "", true},
+		{"localhost", "localhost", true},
+		{"LocalHost", "localhost", true},
+		{"EXAMPLE.COM", "example.com", true},
+		{"127.0.0.1", "127.0.0.2", false},
+		{"localhost", "localhos", false},
+		// Non-ASCII characters that fold to ASCII under Unicode SimpleFold must stay distinct.
+		{"localho\u017ft", "localhost", false},
+		{"host\u212a", "hostk", false},
+		{"host\u212a", "hostK", false},
+		// Identical non-ASCII bytes with ASCII case differences still fold on ASCII bytes.
+		{"localho\u017ft", "LOCALHO\u017fT", true},
+		{"localho\u017ft", "localho\u017et", false},
+	}
+	for _, tc := range cases {
+		require.Equalf(t, tc.equal, EqualFoldASCII(tc.a, tc.b), "EqualFoldASCII(%q, %q)", tc.a, tc.b)
+		require.Equalf(t, tc.equal, EqualFoldASCII(tc.b, tc.a), "EqualFoldASCII(%q, %q)", tc.b, tc.a)
+	}
+}
+
 func BenchmarkDoMatch(b *testing.B) {
 	escape := byte('\\')
 	tbl := []struct {

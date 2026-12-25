@@ -1390,7 +1390,7 @@ func TestUpgradeMaterializedViewBootstrap(t *testing.T) {
 		t.Skip("Skip this case because there is no upgrade in the first release of next-gen kernel")
 	}
 
-	for _, previousVersion := range []int{315, 320, 323} {
+	for _, previousVersion := range []int{315, 320, 323, 324} {
 		t.Run(fmt.Sprintf("from_%d", previousVersion), func(t *testing.T) {
 			store, dom := session.CreateStoreAndBootstrap(t)
 			defer func() { require.NoError(t, store.Close()) }()
