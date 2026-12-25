@@ -16807,6 +16807,7 @@ dependencies = [
  "tidb-go-zoneinfo",
  "tidb-gocontext",
  "tidb-goruntime",
+ "tidb-hack",
  "tidb-infoschema-issyncer",
  "tidb-intest",
  "tidb-jemalloc",

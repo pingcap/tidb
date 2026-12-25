@@ -953,6 +953,7 @@ fn conditions_by_side(session: &mut Session, sql: &str) -> (Vec<String>, Vec<Str
     let mut left = Vec::new();
     let mut right = Vec::new();
     let mut pending: Vec<String> = Vec::new();
+    let mut scan_seen = false;
     for row in &plan[join_at + 1..] {
         let access_object = cell_text(&row[3]);
         let info = cell_text(&row[4]);
@@ -981,11 +982,16 @@ fn conditions_by_side(session: &mut Session, sql: &str) -> (Vec<String>, Vec<Str
             pending.extend(conditions);
             continue;
         };
-        // `t1` is Go's Left and `t2` its Right; any other alias is a table
-        // this corpus does not name, and its conditions go with it.
+        // `t1` is Go's Left and `t2` its Right. A point get prints the base
+        // table `t` for either alias: the join's first scan is its left child.
+        // Any other alias is a table this corpus does not name, and its
+        // conditions go with it.
+        let first_scan = !std::mem::replace(&mut scan_seen, true);
         let side = match alias {
             "t1" => &mut left,
             "t2" => &mut right,
+            "t" if first_scan => &mut left,
+            "t" => &mut right,
             _ => {
                 pending.clear();
                 continue;

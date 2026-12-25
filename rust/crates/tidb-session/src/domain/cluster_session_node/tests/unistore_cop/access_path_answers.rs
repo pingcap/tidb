@@ -37,4 +37,12 @@ go_answers! { "access_path_answers_go.txt":
     collated_order_by_limit,
     filters_on_a_virtual_column_run_in_tidb,
     cost_model_version_1_of_merges_and_batch_point_reads,
+    is_null_on_an_index_prefix,
+    an_outer_join_becomes_an_anti_join_by_dependencies,
+    access_paths_with_leftover_filters,
+    access_paths_of_a_partitioned_table,
+    an_outer_using_join_keeps_both_columns,
+    handle_ranges_from_ors_of_points_and_ranges,
+    handle_ranges_from_ors_with_statistics,
+    partition_lists_of_pruning_by_points,
 }

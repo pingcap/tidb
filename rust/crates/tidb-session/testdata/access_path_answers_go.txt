@@ -892,3 +892,223 @@ explain format='verbose' select * from g2 where b in (1,2) and c>0
 => ROWS Selection_6|2.00|16.00|root||gt(test.g2.c, 0);└─Batch_Point_Get_5|2.00|10.00|root|table:g2, index:ub(b)|keep order:false, desc:false
 explain format='verbose' select b from g2 where b in (1,2) and b+1>0
 => ROWS Selection_6|1.60|12.40|root||gt(plus(test.g2.b, 1), 0);└─Batch_Point_Get_5|2.00|6.40|root|table:g2, index:ub(b)|keep order:false, desc:false
+## is_null_on_an_index_prefix
+create table h3 (a int not null, c int, d varchar(20), key i0 (c, d))
+insert into h3 values (1,1,'a'),(2,2,'b'),(3,3,'c'),(4,4,'d'),(5,5,'e'),(6,6,'f'),(7,7,'g'),(8,8,'h'),(9,9,'i'),(10,10,'j'),(11,11,'k'),(12,12,'l'),(13,13,'m'),(14,14,'n'),(15,15,'o'),(16,16,'p'),(17,17,'q'),(18,18,'r'),(19,19,'s'),(20,20,'t')
+analyze table h3
+explain format='brief' select a from h3 where c is null
+=> ROWS TableReader|1.00|root||data:Projection;└─Projection|1.00|cop[tikv]||test.h3.a;  └─Selection|1.00|cop[tikv]||isnull(test.h3.c);    └─TableFullScan|20.00|cop[tikv]|table:h3|keep order:false
+## an_outer_join_becomes_an_anti_join_by_dependencies
+create table x (id int primary key, d int not null, e int)
+create table y (id int primary key, c varchar(10) not null, n int not null)
+create table z (id int primary key, n int not null)
+insert into x values (1,1,1),(2,2,2),(3,3,3)
+insert into y values (1,'1',1),(2,'2',9)
+insert into z values (1,1),(5,5)
+explain format='brief' select y.* from x right join y on x.d = y.c where x.d is null
+=> ROWS HashJoin|12500.00|root||anti semi join, left side:Projection, equal:[eq(Column#10, Column#9)];├─Projection(Build)|10000.00|root||cast(test.x.d, double BINARY)->Column#9;│ └─TableReader|10000.00|root||data:TableFullScan;│   └─TableFullScan|10000.00|cop[tikv]|table:x|keep order:false, stats:pseudo;└─Projection(Probe)|10000.00|root||test.y.id, test.y.c, test.y.n, cast(test.y.c, double BINARY)->Column#10;  └─TableReader|10000.00|root||data:TableFullScan;    └─TableFullScan|10000.00|cop[tikv]|table:y|keep order:false, stats:pseudo
+select y.* from x right join y on x.d = y.c where x.d is null
+=> ROWS 
+explain format='brief' select x.* from x left join y on x.d = y.n where y.n is null
+=> ROWS HashJoin|12500.00|root||anti semi join, left side:TableReader, equal:[eq(test.x.d, test.y.n)];├─TableReader(Build)|10000.00|root||data:TableFullScan;│ └─TableFullScan|10000.00|cop[tikv]|table:y|keep order:false, stats:pseudo;└─TableReader(Probe)|10000.00|root||data:TableFullScan;  └─TableFullScan|10000.00|cop[tikv]|table:x|keep order:false, stats:pseudo
+select x.* from x left join y on x.d = y.n where y.n is null
+=> ROWS 2|2|2;3|3|3
+explain format='brief' select x.* from x left join (y left join z on y.id = z.id) on x.id = y.id where z.n is null
+=> ROWS HashJoin|15625.00|root||anti semi join, left side:MergeJoin, equal:[eq(test.y.id, test.z.id)];├─TableReader(Build)|10000.00|root||data:TableFullScan;│ └─TableFullScan|10000.00|cop[tikv]|table:z|keep order:false, stats:pseudo;└─MergeJoin(Probe)|12500.00|root||left outer join, left side:TableReader, left key:test.x.id, right key:test.y.id;  ├─TableReader(Build)|10000.00|root||data:TableFullScan;  │ └─TableFullScan|10000.00|cop[tikv]|table:y|keep order:true, stats:pseudo;  └─TableReader(Probe)|10000.00|root||data:TableFullScan;    └─TableFullScan|10000.00|cop[tikv]|table:x|keep order:true, stats:pseudo
+select x.* from x left join (y left join z on y.id = z.id) on x.id = y.id where z.n is null
+=> ROWS 2|2|2;3|3|3
+explain format='brief' select x.* from x left join y on x.id = y.id and y.n > x.e where y.n is null
+=> ROWS MergeJoin|12500.00|root||anti semi join, left side:TableReader, left key:test.x.id, right key:test.y.id, other cond:gt(test.y.n, test.x.e);├─TableReader(Build)|10000.00|root||data:TableFullScan;│ └─TableFullScan|10000.00|cop[tikv]|table:y|keep order:true, stats:pseudo;└─TableReader(Probe)|10000.00|root||data:TableFullScan;  └─TableFullScan|10000.00|cop[tikv]|table:x|keep order:true, stats:pseudo
+explain format='brief' select x.* from x left join (select id, n+1 m from y where n > 0) q on x.id = q.id where q.m is null
+=> ROWS MergeJoin|10000.00|root||anti semi join, left side:TableReader, left key:test.x.id, right key:test.y.id;├─TableReader(Build)|3333.33|root||data:Projection;│ └─Projection|3333.33|cop[tikv]||test.y.id;│   └─Selection|3333.33|cop[tikv]||gt(test.y.n, 0);│     └─TableFullScan|10000.00|cop[tikv]|table:y|keep order:true, stats:pseudo;└─TableReader(Probe)|10000.00|root||data:TableFullScan;  └─TableFullScan|10000.00|cop[tikv]|table:x|keep order:true, stats:pseudo
+explain format='brief' select /*+ merge_join(x, y) */ * from x join y on x.d + 1 = y.n
+=> ROWS Projection|12500.00|root||test.x.id, test.x.d, test.x.e, test.y.id, test.y.c, test.y.n;└─MergeJoin|12500.00|root||inner join, left key:test.y.n, right key:Column#9;  ├─Sort(Build)|10000.00|root||Column#9;  │ └─Projection|10000.00|root||test.x.id, test.x.d, test.x.e, plus(test.x.d, 1)->Column#9;  │   └─TableReader|10000.00|root||data:TableFullScan;  │     └─TableFullScan|10000.00|cop[tikv]|table:x|keep order:false, stats:pseudo;  └─Sort(Probe)|10000.00|root||test.y.n;    └─TableReader|10000.00|root||data:TableFullScan;      └─TableFullScan|10000.00|cop[tikv]|table:y|keep order:false, stats:pseudo
+explain format='brief' select /*+ merge_join(x, y) */ * from x join y on x.d = y.c
+=> ROWS Projection|10000.00|root||test.x.id, test.x.d, test.x.e, test.y.id, test.y.c, test.y.n;└─MergeJoin|10000.00|root||inner join, left key:Column#2, right key:Column#13;  ├─Sort(Build)|8000.00|root||Column#13;  │ └─Projection|8000.00|root||test.y.id, test.y.c, test.y.n, cast(test.y.c, bigint(10) BINARY)->Column#13;  │   └─Selection|8000.00|root||eq(cast(cast(test.y.c, bigint(10) BINARY), double BINARY), cast(test.y.c, double BINARY));  │     └─TableReader|10000.00|root||data:TableFullScan;  │       └─TableFullScan|10000.00|cop[tikv]|table:y|keep order:false, stats:pseudo;  └─Sort(Probe)|10000.00|root||Column#2;    └─Projection|10000.00|root||test.x.id, test.x.d, test.x.e, test.x.d->Column#2;      └─TableReader|10000.00|root||data:TableFullScan;        └─TableFullScan|10000.00|cop[tikv]|table:x|keep order:false, stats:pseudo
+explain format='brief' select /*+ merge_join(x, y) */ * from x join y on x.e = y.n
+=> ROWS MergeJoin|12487.50|root||inner join, left key:test.x.e, right key:test.y.n;├─Sort(Build)|10000.00|root||test.y.n;│ └─TableReader|10000.00|root||data:TableFullScan;│   └─TableFullScan|10000.00|cop[tikv]|table:y|keep order:false, stats:pseudo;└─Sort(Probe)|9990.00|root||test.x.e;  └─TableReader|9990.00|root||data:Selection;    └─Selection|9990.00|cop[tikv]||not(isnull(test.x.e));      └─TableFullScan|10000.00|cop[tikv]|table:x|keep order:false, stats:pseudo
+## access_paths_with_leftover_filters
+create table s1 (id int primary key, a int, b int, c int, key ia(a), key ib(b), key iab(a,b), unique key uc(c))
+insert into s1 values (1,1,1,1),(2,1,2,2),(3,2,1,3),(4,2,2,4),(5,3,3,5)
+analyze table s1
+explain format='brief' select * from s1 where a = 1 and b = 2
+=> ROWS TableReader|1.00|root||data:Selection;└─Selection|1.00|cop[tikv]||eq(test.s1.a, 1), eq(test.s1.b, 2);  └─TableFullScan|5.00|cop[tikv]|table:s1|keep order:false
+explain format='brief' select * from s1 where c = 1 and a > 0
+=> ROWS Selection|1.00|root||gt(test.s1.a, 0);└─Point_Get|1.00|root|table:s1, index:uc(c)|
+explain format='brief' select * from s1 where c in (1,2,3) and a > 0
+=> ROWS Selection|3.00|root||gt(test.s1.a, 0);└─Batch_Point_Get|3.00|root|table:s1, index:uc(c)|keep order:false, desc:false
+explain format='brief' select * from s1 where id = 1 and b > 0
+=> ROWS Selection|1.00|root||gt(test.s1.b, 0);└─Point_Get|1.00|root|table:s1|handle:1
+explain format='brief' select * from s1 where id in (1,2) and b > 0
+=> ROWS Selection|2.00|root||gt(test.s1.b, 0);└─Batch_Point_Get|2.00|root|table:s1|handle:[1 2], keep order:false, desc:false
+explain format='brief' select /*+ use_index_merge(s1, ia, ib) */ * from s1 where a = 1 or b = 2
+=> ROWS IndexMerge|3.20|root||type: union;├─IndexRangeScan(Build)|2.00|cop[tikv]|table:s1, index:ia(a)|range:[1,1], keep order:false;├─IndexRangeScan(Build)|2.00|cop[tikv]|table:s1, index:ib(b)|range:[2,2], keep order:false;└─TableRowIDScan(Probe)|3.20|cop[tikv]|table:s1|keep order:false
+explain format='brief' select /*+ use_index_merge(s1, ia, ib) */ * from s1 where a = 1 and b = 2
+=> ROWS IndexMerge|1.00|root||type: intersection;├─IndexRangeScan(Build)|2.00|cop[tikv]|table:s1, index:ia(a)|range:[1,1], keep order:false;├─IndexRangeScan(Build)|2.00|cop[tikv]|table:s1, index:ib(b)|range:[2,2], keep order:false;└─TableRowIDScan(Probe)|1.00|cop[tikv]|table:s1|keep order:false
+explain format='brief' select /*+ use_index_merge(s1, ia, ib) */ * from s1 where (a = 1 or b = 2) and c > 1 order by a limit 2
+=> ROWS TopN|2.00|root||test.s1.a, offset:0, count:2;└─IndexMerge|2.00|root||type: union;  ├─IndexRangeScan(Build)|2.00|cop[tikv]|table:s1, index:ia(a)|range:[1,1], keep order:false;  ├─IndexRangeScan(Build)|2.00|cop[tikv]|table:s1, index:ib(b)|range:[2,2], keep order:false;  └─TopN(Probe)|2.00|cop[tikv]||test.s1.a, offset:0, count:2;    └─Selection|3.20|cop[tikv]||gt(test.s1.c, 1);      └─TableRowIDScan|3.20|cop[tikv]|table:s1|keep order:false
+explain format='brief' select /*+ use_index_merge(s1, ia, ib) */ * from s1 where (a = 1 or b = 2) and abs(c) + id > 1
+=> ROWS IndexMerge|2.56|root||type: union;├─IndexRangeScan(Build)|2.00|cop[tikv]|table:s1, index:ia(a)|range:[1,1], keep order:false;├─IndexRangeScan(Build)|2.00|cop[tikv]|table:s1, index:ib(b)|range:[2,2], keep order:false;└─Selection(Probe)|2.56|cop[tikv]||gt(plus(abs(test.s1.c), test.s1.id), 1);  └─TableRowIDScan|3.20|cop[tikv]|table:s1|keep order:false
+explain format='brief' select * from s1 where a = 1 and a = 2
+=> ROWS TableDual|0.00|root||rows:0
+explain format='brief' select id from s1 where a = 1 and a = 2 order by b
+=> ROWS Projection|0.00|root||test.s1.id;└─TableDual|0.00|root||rows:0
+explain format='brief' select id, a from s1 where a > 1 order by a, b limit 1
+=> ROWS Limit|1.00|root||offset:0, count:1;└─IndexReader|1.00|root||index:Limit;  └─Limit|1.00|cop[tikv]||offset:0, count:1;    └─IndexRangeScan|1.00|cop[tikv]|table:s1, index:iab(a, b)|range:(1,+inf], keep order:true
+explain format='brief' select id, a from s1 use index(ia) where a > 1 order by a, b limit 1
+=> ROWS TopN|1.00|root||test.s1.a, test.s1.b, offset:0, count:1;└─IndexLookUp|1.00|root||;  ├─IndexRangeScan(Build)|3.00|cop[tikv]|table:s1, index:ia(a)|range:(1,+inf], keep order:false;  └─TopN(Probe)|1.00|cop[tikv]||test.s1.a, test.s1.b, offset:0, count:1;    └─TableRowIDScan|3.00|cop[tikv]|table:s1|keep order:false
+explain format='brief' select /*+ no_index_merge() */ count(*) from s1 where a = 1 or b = 2
+=> ROWS StreamAgg|1.00|root||funcs:count(Column#8)->Column#6;└─IndexReader|1.00|root||index:StreamAgg;  └─StreamAgg|1.00|cop[tikv]||funcs:count(1)->Column#8;    └─Selection|3.20|cop[tikv]||or(eq(test.s1.a, 1), eq(test.s1.b, 2));      └─IndexFullScan|5.00|cop[tikv]|table:s1, index:iab(a, b)|keep order:false
+## access_paths_of_a_partitioned_table
+create table p1 (id int, a int, b varchar(10), primary key (a, b) clustered, key ib(b)) partition by hash(a) partitions 3
+insert into p1 values (1,1,'ca'),(2,2,'cab'),(3,3,'d'),(4,4,'a')
+analyze table p1
+explain format='brief' select id from p1 where b like 'a%' and b like 'ca%' order by id
+=> ROWS Projection|1.00|root||test.p1.id;└─TableDual|1.00|root||rows:0
+explain format='brief' select id from p1 where a = 1 and b = 'ca' and id > 0
+=> ROWS Projection|1.00|root||test.p1.id;└─Selection|1.00|root||gt(test.p1.id, 0);  └─Point_Get|1.00|root|table:p1, partition:p1, clustered index:PRIMARY(a, b)|
+explain format='brief' select id from p1 where a in (1,2) and b = 'ca' and id > 0
+=> ROWS TableReader|2.00|root|partition:p1,p2|data:Projection;└─Projection|2.00|cop[tikv]||test.p1.id;  └─Selection|2.00|cop[tikv]||gt(test.p1.id, 0);    └─TableRangeScan|2.00|cop[tikv]|table:p1|range:[1 "ca",1 "ca"], [2 "ca",2 "ca"], keep order:false
+## an_outer_using_join_keeps_both_columns
+create table t1 (a int, b int)
+create table t2 (a int, c int)
+insert into t1 values (1,1),(2,2),(3,3)
+insert into t2 values (1,1),(2,2)
+select sum(t2.a) over (order by t1.b) from t1 left join t2 using(a)
+=> ROWS 1;3;3
+select count(t2.a) over () from t1 left join t2 using(a)
+=> ROWS 2;2;2
+select sum(t2.a) over (order by a) from t1 left join t2 using(a)
+=> ROWS 1;3;3
+select t1.b from t1 left join t2 using(a) group by t1.b,a having max(t2.a) is null
+=> ROWS 3
+select t1.b from t1 left join t2 using(a) order by t2.a, t1.b
+=> ROWS 3;1;2
+select t1.b from t1 left join t2 using(a) order by ifnull(t2.a,0), t1.b
+=> ROWS 3;1;2
+select t2.c from t2 right join t1 using(a) order by t2.a, t1.a
+=> ROWS NULL;1;2
+select max(t2.a) over () from t1 natural left join t2
+=> ROWS 2;2;2
+create view v as select max(t2.a) from t1 left join t2 using(a)
+select * from v
+=> ROWS 2
+select sum(t2.a) over (order by a) from t1 join t2 using(a)
+=> ROWS 1;3
+select t1.b from t1 join t2 using(a) order by t2.a desc
+=> ROWS 2;1
+select a, sum(t2.a) over (order by a) from t1 left join t2 using(a)
+=> ROWS 1|1;2|3;3|6
+## handle_ranges_from_ors_of_points_and_ranges
+create table e (a int not null, b int, c int, d varchar(20), primary key (a) clustered, key i0 (b, d, c))
+explain format='brief' select b from e y use index(primary) where (y.a = 29 or (y.a = 167 and y.b > 3))
+=> ROWS Projection|2.00|root||test.e.b;└─Selection|2.00|root||or(eq(test.e.a, 29), and(eq(test.e.a, 167), gt(test.e.b, 3)));  └─Batch_Point_Get|2.00|root|table:e|handle:[29 167], keep order:false, desc:false
+insert into e select n, n%7, n, n from (with recursive r as (select 1 n union all select n+1 from r where n<300) select n from r) q
+explain format='brief' select b from e y use index(primary) where (y.a = 29 or (y.a = 167 and y.b > 3))
+=> ROWS Projection|2.00|root||test.e.b;└─Selection|2.00|root||or(eq(test.e.a, 29), and(eq(test.e.a, 167), gt(test.e.b, 3)));  └─Batch_Point_Get|2.00|root|table:e|handle:[29 167], keep order:false, desc:false
+analyze table e all columns
+explain format='brief' select b from e y use index(primary) where (y.a = 29 or (y.a = 167 and y.b > 3))
+=> ROWS Projection|2.00|root||test.e.b;└─Selection|2.00|root||or(eq(test.e.a, 29), and(eq(test.e.a, 167), gt(test.e.b, 3)));  └─Batch_Point_Get|2.00|root|table:e|handle:[29 167], keep order:false, desc:false
+explain format='brief' select b from e y use index(primary) where (y.a = 29 or (y.a > 167 and y.b > 3))
+=> ROWS TableReader|58.87|root||data:Projection;└─Projection|58.87|cop[tikv]||test.e.b;  └─Selection|58.87|cop[tikv]||or(eq(test.e.a, 29), and(gt(test.e.a, 167), gt(test.e.b, 3)));    └─TableRangeScan|136.00|cop[tikv]|table:y|range:[29,29], (167,+inf], keep order:false
+explain format='brief' select b from e y use index(i0) where (y.b = 29 or (y.b > 167 and y.a > 3))
+=> ROWS IndexReader|2.40|root||index:Projection;└─Projection|2.40|cop[tikv]||test.e.b;  └─Selection|2.40|cop[tikv]||or(eq(test.e.b, 29), and(gt(test.e.b, 167), gt(test.e.a, 3)));    └─IndexRangeScan|3.00|cop[tikv]|table:y, index:i0(b, d, c)|range:[29,29], (167,+inf], keep order:false
+## handle_ranges_from_ors_with_statistics
+create table e (a int not null, b int, c int, d varchar(20), primary key (a) clustered, key i0 (b, d, c))
+create table p (a int not null, b int, c int, d varchar(20), primary key (a) clustered, key i0 (b, d, c)) partition by range (a) (partition p0 values less than (50), partition p1 values less than (150), partition p2 values less than maxvalue)
+analyze table e all columns
+analyze table p all columns
+explain format='brief' select b from e y where (y.a = 29 or (y.a = 167 and y.b > 3))
+=> ROWS Projection|2.00|root||test.e.b;└─Selection|2.00|root||or(eq(test.e.a, 29), and(eq(test.e.a, 167), gt(test.e.b, 3)));  └─Batch_Point_Get|2.00|root|table:e|handle:[29 167], keep order:false, desc:false
+explain format='brief' select b from e y where (y.a = 29 or y.a = 167)
+=> ROWS Projection|2.00|root||test.e.b;└─Batch_Point_Get|2.00|root|table:e|handle:[29 167], keep order:false, desc:false
+explain format='brief' select b from e y where y.a = 29 or (y.a > 167 and y.b > 3)
+=> ROWS TableReader|1112.00|root||data:Projection;└─Projection|1112.00|cop[tikv]||test.e.b;  └─Selection|1112.00|cop[tikv]||or(eq(test.e.a, 29), and(gt(test.e.a, 167), gt(test.e.b, 3)));    └─TableRangeScan|3334.33|cop[tikv]|table:y|range:[29,29], (167,+inf], keep order:false, stats:pseudo
+explain format='brief' select b from e y where y.a > 29 and y.b > 3
+=> ROWS TableReader|1111.11|root||data:Projection;└─Projection|1111.11|cop[tikv]||test.e.b;  └─Selection|1111.11|cop[tikv]||gt(test.e.b, 3);    └─TableRangeScan|3333.33|cop[tikv]|table:y|range:(29,+inf], keep order:false, stats:pseudo
+explain format='brief' select b from e y where y.a = 29 and y.b > 3
+=> ROWS Projection|1.00|root||test.e.b;└─Selection|1.00|root||gt(test.e.b, 3);  └─Point_Get|1.00|root|table:e|handle:29
+explain format='brief' select b from e y where y.a > 29
+=> ROWS TableReader|3333.33|root||data:Projection;└─Projection|3333.33|cop[tikv]||test.e.b;  └─TableRangeScan|3333.33|cop[tikv]|table:y|range:(29,+inf], keep order:false, stats:pseudo
+explain format='brief' select b from p y where (y.a = 29 or (y.a = 167 and y.b > 3))
+=> ROWS TableReader|2.00|root|partition:p0,p2|data:Projection;└─Projection|2.00|cop[tikv]||test.p.b;  └─Selection|2.00|cop[tikv]||or(eq(test.p.a, 29), and(eq(test.p.a, 167), gt(test.p.b, 3)));    └─TableRangeScan|2.00|cop[tikv]|table:y|range:[29,29], [167,167], keep order:false, stats:pseudo
+explain format='brief' select b from p y where (y.a = 29 or y.a = 167)
+=> ROWS TableReader|2.00|root|partition:p0,p2|data:Projection;└─Projection|2.00|cop[tikv]||test.p.b;  └─TableRangeScan|2.00|cop[tikv]|table:y|range:[29,29], [167,167], keep order:false, stats:pseudo
+explain format='brief' select b from p y use index(primary) where (y.a = 29 or (y.a = 167 and y.b > 3))
+=> ROWS TableReader|2.00|root|partition:p0,p2|data:Projection;└─Projection|2.00|cop[tikv]||test.p.b;  └─Selection|2.00|cop[tikv]||or(eq(test.p.a, 29), and(eq(test.p.a, 167), gt(test.p.b, 3)));    └─TableRangeScan|2.00|cop[tikv]|table:y|range:[29,29], [167,167], keep order:false, stats:pseudo
+explain format='brief' select b from p y where y.a = 29 or (y.a > 167 and y.b > 3)
+=> ROWS TableReader|1112.00|root|partition:p0,p2|data:Projection;└─Projection|1112.00|cop[tikv]||test.p.b;  └─Selection|1112.00|cop[tikv]||or(eq(test.p.a, 29), and(gt(test.p.a, 167), gt(test.p.b, 3)));    └─TableRangeScan|3334.33|cop[tikv]|table:y|range:[29,29], (167,+inf], keep order:false, stats:pseudo
+explain format='brief' select b from p y where y.a > 29 and y.b > 3
+=> ROWS TableReader|1111.11|root|partition:all|data:Projection;└─Projection|1111.11|cop[tikv]||test.p.b;  └─Selection|1111.11|cop[tikv]||gt(test.p.b, 3);    └─TableRangeScan|3333.33|cop[tikv]|table:y|range:(29,+inf], keep order:false, stats:pseudo
+explain format='brief' select b from p y where y.a = 29 and y.b > 3
+=> ROWS Projection|1.00|root||test.p.b;└─Selection|1.00|root||gt(test.p.b, 3);  └─Point_Get|1.00|root|table:p, partition:p0|handle:29
+explain format='brief' select b from p y where y.a > 29
+=> ROWS TableReader|3333.33|root|partition:all|data:Projection;└─Projection|3333.33|cop[tikv]||test.p.b;  └─TableRangeScan|3333.33|cop[tikv]|table:y|range:(29,+inf], keep order:false, stats:pseudo
+## partition_lists_of_pruning_by_points
+create table h (a int, b int) partition by hash(a) partitions 4
+create table h1 (a int, b int) partition by hash(a) partitions 1
+create table k (a int, b int) partition by key(a) partitions 2
+create table r1 (a int, b int) partition by range(a) (partition p0 values less than maxvalue)
+create table r2 (a int, b int) partition by range(a) (partition p0 values less than (5), partition p1 values less than maxvalue)
+create table rc (a int, b int) partition by range columns(a) (partition p0 values less than (5), partition p1 values less than maxvalue)
+create table rc2 (a int, b int) partition by range columns(a,b) (partition p0 values less than (5,5), partition p1 values less than (maxvalue,maxvalue))
+create table l (a int, b int) partition by list(a) (partition p0 values in (1,2), partition p1 values in (3,4))
+create table l1 (a int, b int) partition by list(a) (partition p0 values in (1,2))
+create table lc (a int, b int) partition by list columns(a) (partition p0 values in (1,2), partition p1 values in (3,4))
+create table bt (a bit(1), b int) partition by hash(a) partitions 2
+explain format='brief' select * from h where a in (0,1,2,3)
+=> ROWS TableReader|40.00|root|partition:p0,p1,p2,p3|data:Selection;└─Selection|40.00|cop[tikv]||in(test.h.a, 0, 1, 2, 3);  └─TableFullScan|10000.00|cop[tikv]|table:h|keep order:false, stats:pseudo
+explain format='brief' select * from h where a between 0 and 3
+=> ROWS TableReader|250.00|root|partition:p0,p1,p2,p3|data:Selection;└─Selection|250.00|cop[tikv]||ge(test.h.a, 0), le(test.h.a, 3);  └─TableFullScan|10000.00|cop[tikv]|table:h|keep order:false, stats:pseudo
+explain format='brief' select * from h where a between 0 and 2 or a = 7
+=> ROWS TableReader|260.00|root|partition:p0,p1,p2,p3|data:Selection;└─Selection|260.00|cop[tikv]||or(and(ge(test.h.a, 0), le(test.h.a, 2)), eq(test.h.a, 7));  └─TableFullScan|10000.00|cop[tikv]|table:h|keep order:false, stats:pseudo
+explain format='brief' select * from h where a > 0
+=> ROWS TableReader|3333.33|root|partition:all|data:Selection;└─Selection|3333.33|cop[tikv]||gt(test.h.a, 0);  └─TableFullScan|10000.00|cop[tikv]|table:h|keep order:false, stats:pseudo
+explain format='brief' select * from h
+=> ROWS TableReader|10000.00|root|partition:all|data:TableFullScan;└─TableFullScan|10000.00|cop[tikv]|table:h|keep order:false, stats:pseudo
+explain format='brief' select * from h where a in (0,1,2,3) or a is null
+=> ROWS TableReader|50.00|root|partition:p0,p1,p2,p3|data:Selection;└─Selection|50.00|cop[tikv]||or(in(test.h.a, 0, 1, 2, 3), isnull(test.h.a));  └─TableFullScan|10000.00|cop[tikv]|table:h|keep order:false, stats:pseudo
+explain format='brief' select * from h partition(p0,p1,p2,p3) where a > 0
+=> ROWS TableReader|3333.33|root|partition:p0,p1,p2,p3|data:Selection;└─Selection|3333.33|cop[tikv]||gt(test.h.a, 0);  └─TableFullScan|10000.00|cop[tikv]|table:h|keep order:false, stats:pseudo
+explain format='brief' select * from h1 where a = 1
+=> ROWS TableReader|10.00|root|partition:p0|data:Selection;└─Selection|10.00|cop[tikv]||eq(test.h1.a, 1);  └─TableFullScan|10000.00|cop[tikv]|table:h1|keep order:false, stats:pseudo
+explain format='brief' select * from h1
+=> ROWS TableReader|10000.00|root|partition:all|data:TableFullScan;└─TableFullScan|10000.00|cop[tikv]|table:h1|keep order:false, stats:pseudo
+explain format='brief' select * from h1 where b = 1
+=> ROWS TableReader|10.00|root|partition:all|data:Selection;└─Selection|10.00|cop[tikv]||eq(test.h1.b, 1);  └─TableFullScan|10000.00|cop[tikv]|table:h1|keep order:false, stats:pseudo
+explain format='brief' select * from k where a in (0,1,2,3,4,5,6)
+=> ROWS TableReader|70.00|root|partition:p0,p1|data:Selection;└─Selection|70.00|cop[tikv]||in(test.k.a, 0, 1, 2, 3, 4, 5, 6);  └─TableFullScan|10000.00|cop[tikv]|table:k|keep order:false, stats:pseudo
+explain format='brief' select * from k where b = 1
+=> ROWS TableReader|10.00|root|partition:all|data:Selection;└─Selection|10.00|cop[tikv]||eq(test.k.b, 1);  └─TableFullScan|10000.00|cop[tikv]|table:k|keep order:false, stats:pseudo
+explain format='brief' select * from r1
+=> ROWS TableReader|10000.00|root|partition:all|data:TableFullScan;└─TableFullScan|10000.00|cop[tikv]|table:r1|keep order:false, stats:pseudo
+explain format='brief' select * from r1 where a > 5
+=> ROWS TableReader|3333.33|root|partition:all|data:Selection;└─Selection|3333.33|cop[tikv]||gt(test.r1.a, 5);  └─TableFullScan|10000.00|cop[tikv]|table:r1|keep order:false, stats:pseudo
+explain format='brief' select * from r1 where b > 5
+=> ROWS TableReader|3333.33|root|partition:all|data:Selection;└─Selection|3333.33|cop[tikv]||gt(test.r1.b, 5);  └─TableFullScan|10000.00|cop[tikv]|table:r1|keep order:false, stats:pseudo
+explain format='brief' select * from r2 where a in (1, 7)
+=> ROWS TableReader|20.00|root|partition:all|data:Selection;└─Selection|20.00|cop[tikv]||in(test.r2.a, 1, 7);  └─TableFullScan|10000.00|cop[tikv]|table:r2|keep order:false, stats:pseudo
+explain format='brief' select * from r2 where a > 1
+=> ROWS TableReader|3333.33|root|partition:all|data:Selection;└─Selection|3333.33|cop[tikv]||gt(test.r2.a, 1);  └─TableFullScan|10000.00|cop[tikv]|table:r2|keep order:false, stats:pseudo
+explain format='brief' select * from r2 where a > 1 or b = 1
+=> ROWS TableReader|3340.00|root|partition:all|data:Selection;└─Selection|3340.00|cop[tikv]||or(gt(test.r2.a, 1), eq(test.r2.b, 1));  └─TableFullScan|10000.00|cop[tikv]|table:r2|keep order:false, stats:pseudo
+explain format='brief' select * from rc where a in (1, 7)
+=> ROWS TableReader|20.00|root|partition:all|data:Selection;└─Selection|20.00|cop[tikv]||in(test.rc.a, 1, 7);  └─TableFullScan|10000.00|cop[tikv]|table:rc|keep order:false, stats:pseudo
+explain format='brief' select * from rc2 where a in (1, 7)
+=> ROWS TableReader|20.00|root|partition:all|data:Selection;└─Selection|20.00|cop[tikv]||in(test.rc2.a, 1, 7);  └─TableFullScan|10000.00|cop[tikv]|table:rc2|keep order:false, stats:pseudo
+explain format='brief' select * from l where a in (1, 3)
+=> ROWS TableReader|20.00|root|partition:all|data:Selection;└─Selection|20.00|cop[tikv]||in(test.l.a, 1, 3);  └─TableFullScan|10000.00|cop[tikv]|table:l|keep order:false, stats:pseudo
+explain format='brief' select * from l
+=> ROWS TableReader|10000.00|root|partition:all|data:TableFullScan;└─TableFullScan|10000.00|cop[tikv]|table:l|keep order:false, stats:pseudo
+explain format='brief' select * from l1
+=> ROWS TableReader|10000.00|root|partition:all|data:TableFullScan;└─TableFullScan|10000.00|cop[tikv]|table:l1|keep order:false, stats:pseudo
+explain format='brief' select * from l1 where a = 1
+=> ROWS TableReader|10.00|root|partition:all|data:Selection;└─Selection|10.00|cop[tikv]||eq(test.l1.a, 1);  └─TableFullScan|10000.00|cop[tikv]|table:l1|keep order:false, stats:pseudo
+explain format='brief' select * from l1 where b = 1
+=> ROWS TableReader|10.00|root|partition:all|data:Selection;└─Selection|10.00|cop[tikv]||eq(test.l1.b, 1);  └─TableFullScan|10000.00|cop[tikv]|table:l1|keep order:false, stats:pseudo
+explain format='brief' select * from lc where a in (1, 3)
+=> ROWS TableReader|20.00|root|partition:all|data:Selection;└─Selection|20.00|cop[tikv]||in(test.lc.a, 1, 3);  └─TableFullScan|10000.00|cop[tikv]|table:lc|keep order:false, stats:pseudo
+explain format='brief' select * from bt
+=> ROWS TableReader|10000.00|root|partition:all|data:TableFullScan;└─TableFullScan|10000.00|cop[tikv]|table:bt|keep order:false, stats:pseudo
+explain format='brief' select * from bt where b = 1
+=> ROWS TableReader|10.00|root|partition:all|data:Selection;└─Selection|10.00|cop[tikv]||eq(test.bt.b, 1);  └─TableFullScan|10000.00|cop[tikv]|table:bt|keep order:false, stats:pseudo

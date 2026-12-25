@@ -128,11 +128,11 @@ commits.
 
 - [x] F1 One `match_property(ds, path, prop)`; `ConstCols` by position on the
   path (`const_col_ids` goes); Go 36e8a30ec4 (NULLs-high order) lands on it.
-- [ ] F2 `CandidatePath` (Go `candidatePath`: path, match result, matched sort
+- [x] F2 `CandidatePath` (Go `candidatePath`: path, match result, matched sort
   columns, column maps) built once by `get_table_candidate` /
   `get_index_candidate` in `skyline_pruning`, and passed to every conversion.
-- [ ] F3 `convert_to_point_get` / `convert_to_batch_point_get` out of the loop.
-- [ ] F4 `convert_to_table_scan` (TiKV and TiFlash) and `convert_to_index_scan`,
+- [x] F3 `convert_to_point_get` / `convert_to_batch_point_get` out of the loop.
+- [x] F4 `convert_to_table_scan` (TiKV and TiFlash) and `convert_to_index_scan`,
   with `add_pushed_down_selection_4_physical_*`.
 - [x] F5 `construct_ds_2_table_scan_task` / `construct_ds_2_index_scan_task`:
   the index-join probe leaves the ordinary conversions.
@@ -141,6 +141,8 @@ commits.
   (`scripts/go-name-audit.py`).
 - [ ] F7 Random tables and queries against Go: plans, rows, warnings (the
   planner's counterpart of `difftests/compare-parsers.py`), in the pre-gate.
+  `difftests/compare-plans.py` exists (two running servers, seeds 13-16: at
+  most 3 of 800 plans differ, no rows); wiring it into the pre-gate is open.
 
 - [x] F8 (user's todo, 2026-12-25; moved before F2 on the user's "we must make
   sure the code shapes are aligned with Go") The harness finds shape
@@ -184,6 +186,39 @@ function per Go function, moves and behaviour changes in separate commits:
   First: Go's `strconv.Quote` and JSON quoting (5), durations (5), `datum_u64`
   and its kin (7), `net.SplitHostPort` (4), `path.Clean` (3), base64 and hex (3
   each), account host matching (2), auto_random and resource-group checks (2).
+
+### H. Fix round for the rechecked findings (user, 2026-12-25)
+
+The 463 medium and minor findings of the first audit were rechecked against
+today's Rust and Go master: about 190 are fixed, about 245 are open in full or
+in part, and about 45 new differences were noticed (`recheck` reports, one per
+area). They are fixed in one round by one agent per area, in parallel.
+
+How the round is run:
+- One shared working tree and one build tree (a second build tree per agent
+  does not fit the disk). Each agent owns the files it claims first; builds and
+  test runs go through the build lock, type checks do not.
+- The storage client is fixed in its own clone and copied into
+  `third_party/tikv-client-rs` and its upstream together.
+- Every fix has a test that fails before it: a recorded Go answer
+  (`tidb-session/testdata/fix_<area>_go.txt`, sections registered in
+  `unistore_cop/fix_<area>.rs`) or a unit test beside the code with Go's values.
+- Skipped on purpose: Go's own defects, and differences that exist only
+  because of a Go commit newer than the pinned one (H3 ports those).
+
+- [x] H0 Table access planning committed; whole-workspace run on that base.
+- [ ] H1 Areas in work: plan builder; physical planning and rules; built-in
+  functions; expression core; types and codecs; DML and point reads; joins,
+  aggregates and sorts; admin and SHOW; DDL; task framework, ingest and import;
+  statistics and TTL; domain, schemas and tables; parser, hints and bindings;
+  storage client. Sessions and the protocol start when their recheck is in.
+- [ ] H2 Integration, by the coordinator: review every diff against Go, one
+  commit per area, the changes agents could not make (another area's file,
+  Cargo, baselines), whole-workspace tests, pre-gate, corpus replay, random
+  plan comparison, each area's statements on a rebuilt server against Go,
+  gate, push (both remotes and the client's upstream).
+- [ ] H3 Port Go master's commits after the pinned one, then move the pin.
+- [ ] H4 Read again what the fixes changed; repeat until a pass finds nothing.
 
 ### D. Continuous
 

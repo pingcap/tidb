@@ -16,6 +16,7 @@ workspace = true
 
 [dependencies]
 tidb-gocontext = { path = "../tidb-gocontext" }
+tidb-hack = { path = "../tidb-hack" }
 tidb-ttl-metrics = { path = "../tidb-ttl-metrics" }
 tidb-exprstatic = { path = "../tidb-exprstatic" }
 tidb-exprctx = { path = "../tidb-exprctx" }
