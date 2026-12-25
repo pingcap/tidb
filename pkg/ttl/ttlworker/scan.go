@@ -204,11 +204,11 @@ func (t *ttlScanTask) doScanWithSession(ctx context.Context, delCh chan<- *ttlDe
 	expireTime := t.ExpireTime.In(globalTimeZone)
 
 	now := rawSess.Now()
-	safeExpire, err := t.tbl.EvalExpireTime(taskCtx, rawSess, now)
+	currentExpire, err := t.tbl.EvalExpireTime(taskCtx, rawSess, now)
 	if err != nil {
 		return err
 	}
-	safeExpire = safeExpire.Add(time.Minute)
+	safeExpire := currentExpire.Add(time.Minute)
 
 	// Check the expired time to avoid to delete some unexpected rows.
 	// It can happen that the table metas used by job and task is different. For example:
@@ -226,6 +226,11 @@ func (t *ttlScanTask) doScanWithSession(ctx context.Context, delCh chan<- *ttlDe
 			t.tbl.TTLInfo.IntervalExprStr, ast.TimeUnitType(t.tbl.TTLInfo.IntervalTimeUnit).String(),
 			now.Unix(), now.Location().String(),
 		)
+	}
+	// Tighten the cutoff when retention was extended while the task waited (or under small clock skew)
+	// so unexpired rows within the 1-minute tolerance window are never scanned or deleted.
+	if expireTime.After(currentExpire) {
+		expireTime = currentExpire.In(globalTimeZone)
 	}
 
 	sess, restoreSession, err := NewScanSession(scanCtx, rawSess, t.tbl, expireTime)
