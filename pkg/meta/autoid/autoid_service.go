@@ -577,6 +577,7 @@ retry:
 		Base:       newBase,
 		Force:      force,
 		IsUnsigned: sp.isUnsigned,
+		Keyspace:   &autoid.RebaseRequest_KeyspaceID{KeyspaceID: sp.keyspaceID},
 	})
 	if err != nil {
 		if strings.Contains(err.Error(), "rpc error") {

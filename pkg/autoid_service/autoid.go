@@ -474,13 +474,21 @@ func calcNeededBatchSize(base, n, increment, offset int64, isUnsigned bool) int6
 
 const batch = 4000
 
-// AllocAutoID implements gRPC AutoIDAlloc interface.
-func (s *Service) AllocAutoID(ctx context.Context, req *autoid.AutoIDRequest) (*autoid.AutoIDResponse, error) {
+// checkKeyspace returns a "not leader" error if the request belongs to a keyspace
+// other than the one this service is serving.
+func (s *Service) checkKeyspace(requestKeyspaceID uint32) error {
 	serviceKeyspaceID := uint32(s.store.GetCodec().GetKeyspaceID())
-	requestKeyspaceID := req.GetKeyspaceID()
 	if requestKeyspaceID != serviceKeyspaceID {
 		logutil.BgLogger().Info("Current service is not request keyspace leader.", zap.Uint32("req-keyspace-id", requestKeyspaceID), zap.Uint32("service-keyspace-id", serviceKeyspaceID))
-		return nil, errors.Trace(errors.New("not leader"))
+		return errors.Trace(errors.New("not leader"))
+	}
+	return nil
+}
+
+// AllocAutoID implements gRPC AutoIDAlloc interface.
+func (s *Service) AllocAutoID(ctx context.Context, req *autoid.AutoIDRequest) (*autoid.AutoIDResponse, error) {
+	if err := s.checkKeyspace(req.GetKeyspaceID()); err != nil {
+		return nil, err
 	}
 	var res *autoid.AutoIDResponse
 	for {
@@ -616,6 +624,13 @@ func (s *Service) Rebase(ctx context.Context, req *autoid.RebaseRequest) (*autoi
 	if s.leaderShip != nil && !s.leaderShip.IsOwner() {
 		logutil.BgLogger().Info("Rebase() fail, not leader", zap.String("category", "autoid service"))
 		return nil, errors.New("not leader")
+	}
+	// Clients of older versions do not set the keyspace in RebaseRequest. Accept such
+	// requests so that rebase still works during a rolling upgrade.
+	if req.GetKeyspace() != nil {
+		if err := s.checkKeyspace(req.GetKeyspaceID()); err != nil {
+			return nil, err
+		}
 	}
 
 	val := s.getAlloc(req.DbID, req.TblID, req.IsUnsigned)

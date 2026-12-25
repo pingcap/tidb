@@ -215,6 +215,26 @@ func testAPIWithKeyspace(t *testing.T, keyspaceMeta *keyspacepb.KeyspaceMeta) {
 	rebaseRequest(t, cli, to, false, 44, force).check("")
 	checkCurrValue(t, cli, to, 44, 44, reqKeyspaceID)
 
+	// Requests above do not set the keyspace, like the clients of older versions.
+	// If the keyspace is set, it must match the one served by the service.
+	rebaseReq := &autoid.RebaseRequest{
+		DbID:     to.dbID,
+		TblID:    to.tblID,
+		Base:     55,
+		Keyspace: &autoid.RebaseRequest_KeyspaceID{KeyspaceID: reqKeyspaceID},
+	}
+	rebaseWithKeyspaceResp, err := cli.Rebase(context.Background(), rebaseReq)
+	rebaseResp{rebaseWithKeyspaceResp, err, t}.check("")
+	checkCurrValue(t, cli, to, 55, 55, reqKeyspaceID)
+	for _, forceRebase := range []bool{false, true} {
+		rebaseReq.Base = 77
+		rebaseReq.Force = forceRebase
+		rebaseReq.Keyspace = &autoid.RebaseRequest_KeyspaceID{KeyspaceID: reqKeyspaceID - 1}
+		_, err = cli.Rebase(context.Background(), rebaseReq)
+		require.ErrorContains(t, err, "not leader")
+		checkCurrValue(t, cli, to, 55, 55, reqKeyspaceID)
+	}
+
 	// max increase 1
 	rebaseRequest(t, cli, to, false, math.MaxInt64, force).check("")
 	checkCurrValue(t, cli, to, math.MaxInt64, math.MaxInt64, reqKeyspaceID)
