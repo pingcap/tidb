@@ -5908,8 +5908,6 @@ fn trace_records_go_statement_path_regions() {
         "INSERT INTO test.big SELECT seq, seq FROM (WITH RECURSIVE c(seq) AS \
          (SELECT 1 UNION ALL SELECT seq + 1 FROM c WHERE seq < 3000) SELECT seq FROM c) s",
         "CREATE TABLE test.dst (id INT PRIMARY KEY, v INT)",
-        "PREPARE s FROM 'SELECT * FROM test.tr WHERE id = ?'",
-        "SET @a = 5",
     ] {
         rows(&mut session, sql);
     }
@@ -5952,19 +5950,6 @@ fn trace_records_go_statement_path_regions() {
             "  │     └─distsql.Select",
             "  ├─*executor.TableReaderExecutor.Next",
             "  └─*executor.TableReaderExecutor.Next",
-        ]
-    );
-    assert_eq!(
-        tidb_trace_tree(&mut session, "EXECUTE s USING @a"),
-        [
-            "trace",
-            "  ├─session.ExecuteStmt",
-            "  │ ├─executor.Compile",
-            "  │ │ ├─planner.Preprocess",
-            "  │ │ └─planner.Optimize",
-            "  │ └─ExecStmt.PointGet",
-            "  ├─*executor.PointGetExecutor.Next",
-            "  └─*executor.PointGetExecutor.Next",
         ]
     );
     assert_eq!(

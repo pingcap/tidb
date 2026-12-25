@@ -28,8 +28,8 @@ fn sequence_function_family() {
     assert_eq!(rows(&mut session, "select setval(seq, 50)"), "50");
     assert_eq!(rows(&mut session, "select nextval(seq)"), "51");
 
-    // Zero-arg LASTVAL fails Go's arity (1,1) with 1582.
-    assert!(error(&mut session, "select lastval()").contains("Incorrect parameter count"),);
+    // Go's grammar gives LASTVAL a sequence name.
+    assert!(error(&mut session, "select lastval()").contains("You have an error in your SQL syntax"));
 
     // DROP SEQUENCE removes it.
     session.run("drop sequence seq").unwrap();

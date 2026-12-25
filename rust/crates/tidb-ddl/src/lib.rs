@@ -74,6 +74,7 @@ pub mod schema_sync;
 pub mod worker;
 pub mod pre_split;
 pub mod testutil;
+mod index_auto_presplit;
 mod index_presplit;
 
 pub use worker::{ClusterDdl, RealClusterDdl};

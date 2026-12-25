@@ -25,7 +25,7 @@ impl<'sql> Parser<'sql> {
             self.advance();
             // `IN ((SELECT ...))` is a list of one subquery, as in Go, whose
             // rewriter reads it as `IN (SELECT ...)`.
-            if self.starts_subquery() && !self.starts_nested_parens() {
+            if self.starts_subquery() {
                 return Ok(Expr::InSubquery {
                     expr: Box::new(left),
                     subquery: self.parse_query_subquery()?,

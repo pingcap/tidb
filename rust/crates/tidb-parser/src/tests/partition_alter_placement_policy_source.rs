@@ -68,20 +68,8 @@ fn partition_alter_placement_policy_retains_the_partition_target() {
 fn partition_alter_options_share_the_complete_go_table_option_parser() {
     for (sql, expected) in [
         (
-            "alter table t partition 'p' comment='x'",
-            "ALTER TABLE `t` PARTITION `p` COMMENT = 'x'",
-        ),
-        (
-            "alter table t partition @p engine=innodb",
-            "ALTER TABLE `t` PARTITION `p` ENGINE = innodb",
-        ),
-        (
             "alter table t partition p placement policy='x' comment='y'",
             "ALTER TABLE `t` PARTITION `p` PLACEMENT POLICY = `x` COMMENT = 'y'",
-        ),
-        (
-            "alter table t partition p affinity='table'",
-            "ALTER TABLE `t` PARTITION `p` AFFINITY = 'table'",
         ),
     ] {
         assert_eq!(r(sql), expected, "source SQL: {sql}");

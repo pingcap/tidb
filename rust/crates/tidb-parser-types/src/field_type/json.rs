@@ -50,10 +50,14 @@ impl FieldType {
             out.push_str(if *flag { "true" } else { "false" });
         });
         json.push_str(if self.array {
-            r#","Array":true}"#
+            r#","Array":true"#
         } else {
-            r#","Array":false}"#
+            r#","Array":false"#
         });
+        if self.subtype != 0 {
+            write!(json, r#","Subtype":{}"#, self.subtype).unwrap();
+        }
+        json.push('}');
         Ok(json.into_bytes())
     }
 
@@ -114,6 +118,12 @@ struct JsonFieldType {
     ElemsIsBinaryLit: GoSharedSlice<bool>,
     #[serde(default)]
     Array: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    Subtype: u8,
+}
+
+fn is_zero(value: &u8) -> bool {
+    *value == 0
 }
 
 #[derive(Deserialize)]
@@ -215,6 +225,10 @@ impl<'de> Deserialize<'de> for JsonFieldType {
                         if let Some(next) = map.next_value::<Option<bool>>()? {
                             value.Array = next;
                         }
+                    } else if matches("Subtype") {
+                        if let Some(next) = map.next_value::<Option<u8>>()? {
+                            value.Subtype = next;
+                        }
                     } else {
                         map.next_value::<IgnoredAny>()?;
                     }
@@ -256,6 +270,7 @@ impl From<&FieldType> for JsonFieldType {
             Elems: field.elems.clone(),
             ElemsIsBinaryLit: field.elems_is_binary_literal.clone(),
             Array: field.array,
+            Subtype: field.subtype,
         }
     }
 }
@@ -272,6 +287,7 @@ impl From<JsonFieldType> for FieldType {
         result.elems = field.Elems;
         result.elems_is_binary_literal = field.ElemsIsBinaryLit;
         result.array = field.Array;
+        result.subtype = field.Subtype;
         result
     }
 }

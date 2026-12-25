@@ -215,6 +215,10 @@ pub fn build_field_type(
             let (base, _) = code.default_length_and_decimal();
             flen = if fsp == 0 { base } else { base + 1 + fsp };
         }
+        FieldTypeCode::Geometry => {
+            let geometry = tidb_datatype::GeometryType::from_name(&declared.name);
+            field_type.set_geometry_type(geometry.expect("the name gave the code"));
+        }
         FieldTypeCode::VectorFloat32 => {
             decimal = 0;
             match declared.args.as_slice() {
@@ -530,6 +534,46 @@ mod tests {
     use super::{build_field_type, check_column_attributes, process_column_flags};
     use tidb_ast::{ColumnType, ColumnTypeArg};
     use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
+
+    /// Go `TestGeometryFieldType` (`pkg/parser/types/field_type_test.go`).
+    #[test]
+    fn test_geometry_field_type() {
+        use tidb_datatype::GeometryType as G;
+        let sql = "create table t (a geometry, b point, c linestring, d polygon, e multipoint, f multilinestring, g multipolygon, h geometrycollection, i geomcollection)";
+        let tidb_ast::Stmt::Ddl(ddl) = tidb_parser::parse(sql).unwrap() else { panic!("not a DDL") };
+        let tidb_ast::DdlStmt::CreateTable(create) = &*ddl else { panic!("not CREATE TABLE") };
+        let types: Vec<FieldType> =
+            create.columns.iter().map(|column| build_field_type(&column.name, &column.ty, "utf8mb4", "utf8mb4_bin").unwrap()).collect();
+        let expected = [
+            (G::Geometry, "geometry"),
+            (G::Point, "point"),
+            (G::LineString, "linestring"),
+            (G::Polygon, "polygon"),
+            (G::MultiPoint, "multipoint"),
+            (G::MultiLineString, "multilinestring"),
+            (G::MultiPolygon, "multipolygon"),
+            (G::GeometryCollection, "geomcollection"),
+            (G::GeometryCollection, "geomcollection"),
+        ];
+        assert_eq!(types.len(), expected.len());
+        for (field, (geometry, name)) in types.iter().zip(expected) {
+            assert_eq!((field.code(), field.geometry_type()), (FieldTypeCode::Geometry, geometry));
+            assert_eq!((field.charset_name(), field.collation_name()), ("binary", "binary"));
+            assert_ne!(field.flags() & FieldTypeFlags::BINARY, 0);
+            assert_eq!((field.compact_str(false).as_str(), field.info_schema_str(false).as_str()), (name, name));
+            // The subtype is persisted, omitted for GEOMETRY.
+            let json = serde_json::to_value(field).unwrap();
+            assert_eq!(serde_json::from_value::<FieldType>(json.clone()).unwrap(), *field);
+            let subtype = json.get("Subtype").and_then(serde_json::Value::as_u64);
+            assert_eq!(subtype, (geometry != G::Geometry).then_some(geometry as u64), "{json}");
+        }
+        assert_ne!(types[0], types[1]);
+        // Changing the type drops the subtype.
+        let mut field = types[1].clone();
+        field.set_code(FieldTypeCode::Blob);
+        field.set_code(FieldTypeCode::Geometry);
+        assert_eq!(field.geometry_type(), G::Geometry);
+    }
 
     #[test]
     fn enum_constraint_reports_first_member_error_and_checks_charset() {

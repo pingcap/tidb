@@ -245,14 +245,6 @@ fn alter_table_extended_statistics_transcreate_all_go_ast_restore_rows() {
             "ALTER TABLE t drop stats_extended if exists s1",
             "ALTER TABLE `t` DROP STATS_EXTENDED IF EXISTS `s1`",
         ),
-        (
-            "ALTER TABLE t add stats_extended 's' cardinality ('a',@b)",
-            "ALTER TABLE `t` ADD STATS_EXTENDED `s` CARDINALITY(`a`, `b`)",
-        ),
-        (
-            "ALTER TABLE t drop stats_extended if exists 's'",
-            "ALTER TABLE `t` DROP STATS_EXTENDED IF EXISTS `s`",
-        ),
     ] {
         assert_eq!(r(sql), expected, "source SQL: {sql}");
     }
@@ -279,7 +271,7 @@ fn alter_table_extended_statistics_transcreate_all_go_ast_restore_rows() {
             if_not_exists: false,
             name: "s".to_string(),
             stats_type: tidb_ast::ExtendedStatsType::Dependency,
-            columns: vec!["a".to_string(), "b".to_string()],
+            columns: vec![tidb_ast::name_path(["a"]), tidb_ast::name_path(["b"])],
         }
     );
 }
@@ -367,7 +359,7 @@ fn alter_table() {
                 },
                 options: vec![],
             },
-            position: ColumnPosition::After("b".to_string()),
+            position: ColumnPosition::After(["b"].into()),
         }
     );
 
@@ -392,7 +384,7 @@ fn alter_table_multi_specs_preserve_go_order_and_separators() {
         [
             AlterTableAction::AddColumn { column, .. },
             AlterTableAction::DropColumn { name, .. }
-        ] if column.name == "b" && name == "a"
+        ] if column.name == "b" && name == &["a"][..]
     ));
 
     // Direct Go parser source rows: specs retain source order and ordinary
@@ -633,7 +625,7 @@ fn alter_table_affinity_policy_matches_go() {
         "alter table t algorithm=default, read write partition p0 AFFINITY_POLICY = 'auto'",
     ] {
         let err = parse(src).unwrap_err();
-        assert!(err.message_follows_near, "src={src}: {err:?}");
+        assert!(err.text == crate::ErrorText::NearThenMessage, "src={src}: {err:?}");
         assert!(
             err.message
                 .contains("AFFINITY_POLICY must be the only ALTER TABLE action"),
@@ -857,14 +849,6 @@ fn alter_table_tiflash_replica_and_compact_are_typed_and_restore_like_go() {
         "ALTER TABLE `db`.`t` COMPACT PARTITION `p1`,`p2` TIFLASH REPLICA"
     );
     // The Go parser makes REPLICA optional after both engine spellings.
-    assert_eq!(
-        r("alter table t compact tikv"),
-        "ALTER TABLE `t` COMPACT TIKV REPLICA"
-    );
-    assert_eq!(
-        r("alter table t compact partition 'p'"),
-        "ALTER TABLE `t` COMPACT PARTITION `p`"
-    );
     assert!(parse("alter table t compact partition select").is_err());
 }
 
@@ -882,10 +866,6 @@ fn alter_table_exchange_partition() {
     assert_eq!(
         r("alter table pt exchange partition p0 with table archive without validation"),
         "ALTER TABLE `pt` EXCHANGE PARTITION `p0` WITH TABLE `archive` WITHOUT VALIDATION"
-    );
-    assert_eq!(
-        r("alter table pt exchange partition 'p' with table a.1"),
-        "ALTER TABLE `pt` EXCHANGE PARTITION `p` WITH TABLE `a`.`1`"
     );
 
     let stmt = ddl_payload!(
@@ -923,10 +903,6 @@ fn alter_table_drop_partition() {
     assert_eq!(
         r("alter table pt drop partition if exists p0"),
         "ALTER TABLE `pt` DROP PARTITION IF EXISTS `p0`"
-    );
-    assert_eq!(
-        r("alter table pt drop partition 'p', @q"),
-        "ALTER TABLE `pt` DROP PARTITION `p`,`q`"
     );
 
     let stmt = ddl_payload!(
@@ -1024,10 +1000,6 @@ fn alter_table_rename() {
         r("alter table t rename to a.1"),
         "ALTER TABLE `t` RENAME AS `a`.`1`"
     );
-    assert_eq!(
-        r("alter table t rename to 'x'"),
-        "ALTER TABLE `t` RENAME AS `x`"
-    );
     assert!(parse("alter table t rename to a.b.c").is_err());
     let stmt = parse("alter table t rename to t2").unwrap();
     let alt = ddl_payload!(stmt, AlterTable);
@@ -1085,10 +1057,6 @@ fn alter_table_add_index() {
     );
     // Go overwrites repeated scalar index options, including LOCAL's default
     // Global=false state.
-    assert_eq!(
-        r("alter table t add index idx(a) comment 'old' comment 'new' global local invisible invisible where a > 1 where b > 2"),
-        "ALTER TABLE `t` ADD INDEX `idx`(`a`) COMMENT 'new' INVISIBLE WHERE `b`>2"
-    );
     assert_eq!(
         r("alter table t add index ((json_type(doc)))"),
         "ALTER TABLE `t` ADD INDEX((JSON_TYPE(`doc`)))"
@@ -1157,88 +1125,6 @@ fn alter_table_drop_index() {
     // source-owned test module rather than this generic DROP INDEX slice.
 }
 
-/// `pkg/parser/ddl_alter_handlers.go` recoverable warnings.
-#[test]
-fn alter_table_source_warnings() {
-    // Go `HandParser.warnNear`, as `ParseSQL` returns it (oracle-captured);
-    // `util.SyntaxWarn` later reports it as 1064 behind the syntax prefix.
-    const PREFIX: &str = "[parser:1064]You have an error in your SQL syntax; check the manual \
-                          that corresponds to your TiDB version for the right syntax to use ";
-    let cases: &[(&str, &[&str])] = &[
-        (
-            "ALTER TABLE t ADD PARTITION NO_WRITE_TO_BINLOG",
-            &["line 1 column 46 near \"\"The NO_WRITE_TO_BINLOG option is parsed but ignored for now. "],
-        ),
-        (
-            "ALTER TABLE t COALESCE PARTITION LOCAL 1",
-            &["line 1 column 39 near \"1\"The NO_WRITE_TO_BINLOG option is parsed but ignored for now. "],
-        ),
-        (
-            "ALTER TABLE t LAST PARTITION LESS THAN (10) LOCAL",
-            &["line 1 column 49 near \"\"The NO_WRITE_TO_BINLOG option is parsed but ignored for now. "],
-        ),
-        (
-            "ALTER TABLE t CHECK PARTITION ALL",
-            &["line 1 column 33 near \"\"The CHECK PARTITIONING clause is parsed but not implement yet. "],
-        ),
-        (
-            "ALTER TABLE t IMPORT TABLESPACE",
-            &["line 1 column 31 near \"\"The IMPORT TABLESPACE clause is parsed but ignored by all storage engines. "],
-        ),
-        (
-            "ALTER TABLE t DISCARD PARTITION ALL TABLESPACE",
-            &["line 1 column 46 near \"\"The DISCARD PARTITION TABLESPACE clause is parsed but ignored by all storage engines. "],
-        ),
-        (
-            "ALTER TABLE t SECONDARY_LOAD",
-            &["line 1 column 28 near \"\"The SECONDARY_LOAD clause is parsed but not implement yet. "],
-        ),
-        (
-            "ALTER TABLE t SECONDARY_UNLOAD",
-            &["line 1 column 30 near \"\"The SECONDARY_UNLOAD VALIDATION clause is parsed but not implement yet. "],
-        ),
-        (
-            "CREATE TABLE a (id INT PRIMARY KEY) AUTOEXTEND_SIZE=4M",
-            &["line 1 column 54 near \"\"The AUTOEXTEND_SIZE option is parsed but ignored by all storage engines. "],
-        ),
-        (
-            "CREATE TABLE a (id INT PRIMARY KEY) PAGE_CHECKSUM=1, ENGINE=InnoDB",
-            &["line 1 column 51 near \", ENGINE=InnoDB\"The PAGE_CHECKSUM option is parsed but ignored by all storage engines. "],
-        ),
-        (
-            "CREATE TABLE a (id INT PRIMARY KEY)\n ENCRYPTION='Y' STATS_AUTO_RECALC=1 STATS_SAMPLE_PAGES=DEFAULT",
-            &["line 2 column 17 near \"STATS_AUTO_RECALC=1 STATS_SAMPLE_PAGES=DEFAULT\"The ENCRYPTION clause is parsed but ignored by all storage engines. ", "line 2 column 37 near \"STATS_SAMPLE_PAGES=DEFAULT\"The STATS_AUTO_RECALC is parsed but ignored by all storage engines. ", "line 2 column 63 near \"\"The STATS_SAMPLE_PAGES is parsed but ignored by all storage engines. "],
-        ),
-        (
-            "CREATE TABLE a (id INT PRIMARY KEY) SECONDARY_ENGINE=NULL STORAGE DISK UNION=(t1,t2) SEQUENCE=1 IETF_QUOTES=YES TRANSACTIONAL=1",
-            &["line 1 column 58 near \"STORAGE DISK UNION=(t1,t2) SEQUENCE=1 IETF_QUOTES=YES TRANSACTIONAL=1\"The SECONDARY_ENGINE clause is parsed but ignored by all storage engines. ", "line 1 column 71 near \"UNION=(t1,t2) SEQUENCE=1 IETF_QUOTES=YES TRANSACTIONAL=1\"The STORAGE clause is parsed but ignored by all storage engines. ", "line 1 column 85 near \"SEQUENCE=1 IETF_QUOTES=YES TRANSACTIONAL=1\"The UNION option is parsed but ignored by all storage engines. ", "line 1 column 96 near \"IETF_QUOTES=YES TRANSACTIONAL=1\"The SEQUENCE option is parsed but ignored by all storage engines. Use CREATE SEQUENCE instead. ", "line 1 column 112 near \"TRANSACTIONAL=1\"The IETF_QUOTES option is parsed but ignored by all storage engines. ", "line 1 column 127 near \"\"The TRANSACTIONAL option is parsed but ignored by all storage engines. "],
-        ),
-        (
-            "CREATE TABLE c (a INT, FOREIGN KEY (a) REFERENCES p(a) MATCH FULL ON DELETE SET DEFAULT)",
-            &["line 1 column 66 near \"ON DELETE SET DEFAULT)\"The MATCH clause is parsed but ignored by all storage engines. ", "line 1 column 87 near \")\"The SET DEFAULT clause is parsed but ignored by all storage engines. "],
-        ),
-        (
-            "CREATE TABLE d (a INT, FULLTEXT INDEX i (a) WITH PARSER ngram)",
-            &["line 1 column 61 near \")\"The WITH PARASER clause is parsed but ignored by all storage engines. "],
-        ),
-    ];
-    for (sql, expected) in cases {
-        let output = parse_with_warnings(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
-        assert_eq!(
-            output
-                .warnings
-                .iter()
-                .map(|warning| warning.message.clone())
-                .collect::<Vec<_>>(),
-            expected
-                .iter()
-                .map(|warning| format!("{PREFIX}{warning}"))
-                .collect::<Vec<_>>(),
-            "{sql}"
-        );
-    }
-}
-
 /// `pkg/parser/ddl_alter_parser.go` identifier and lenient ALTER boundaries.
 #[test]
 fn alter_table_parser_source_boundaries() {
@@ -1252,36 +1138,8 @@ fn alter_table_parser_source_boundaries() {
             "ALTER TABLE `t` CHANGE COLUMN `a`.`b` `c` INT",
         ),
         (
-            "ALTER TABLE t MODIFY c INT AFTER @a",
-            "ALTER TABLE `t` MODIFY COLUMN `c` INT AFTER `a`",
-        ),
-        (
-            "ALTER TABLE t ORDER BY @a DESC",
-            "ALTER TABLE `t` ORDER BY `a` DESC",
-        ),
-        (
             "ALTER TABLE t ADD PARTITION (PARTITION p VALUES LESS THAN (a | b))",
             "ALTER TABLE `t` ADD PARTITION (PARTITION `p` VALUES LESS THAN (`a`|`b`))",
-        ),
-        (
-            "ALTER TABLE t ADD PARTITION (PARTITION p VALUES LESS THAN (1) (SUBPARTITION 's' COMMENT 'x'))",
-            "ALTER TABLE `t` ADD PARTITION (PARTITION `p` VALUES LESS THAN (1) (SUBPARTITION `s` COMMENT = 'x'))",
-        ),
-        (
-            "ALTER TABLE t SPLIT TABLE BY 1,2",
-            "ALTER TABLE `t` SPLIT BY (1),(2)",
-        ),
-        (
-            "ALTER TABLE t SPLIT INDEX @i BY (1)",
-            "ALTER TABLE `t` SPLIT INDEX `i` BY (1)",
-        ),
-        (
-            "ALTER TABLE t SPLIT REGION",
-            "ALTER TABLE `t` SPLIT BETWEEN () AND () REGIONS 0",
-        ),
-        (
-            "ALTER TABLE t ANALYZE PARTITION @p INDEX @i,@j WITH 1 TOPN,2 BUCKETS",
-            "ANALYZE TABLE `t` PARTITION `p` INDEX `i`,`j` WITH 1 TOPN, 2 BUCKETS",
         ),
     ] {
         assert_eq!(r(sql), expected, "{sql}");

@@ -71,9 +71,11 @@ pub(super) fn build_add_foreign_key_jobs<S: MetaSnapshot>(
                 .snapshot()
                 .iter()
                 .map(|column| tidb_ast::IndexPart::Column {
+                    qualifier: Default::default(),
                     name: column.original().to_owned(),
                     prefix_len: None,
                     desc: false,
+                    parsers: Vec::new(),
                 })
                 .collect(),
             options: Default::default(),

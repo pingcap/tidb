@@ -2980,7 +2980,7 @@ fn index_join_probe_access_rows_floor(
     }
     // This adjustment shares the Fix44855 switch with the NDV-based upper
     // bound, but defaults to ON: setting 44855:OFF disables both.
-    tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_44855);
+    tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_44855, "ON");
     if !ctx.index_join_access_rows_floor {
         return 0.0;
     }
@@ -5631,7 +5631,7 @@ fn find_best_task_4_logical_data_source_paths(
                     // larger than (total row count / NDV of join key
                     // columns)": only the join-key columns that are not a
                     // prefix column count.
-                    tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_44855);
+                    tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_44855, "OFF");
                     let upper_bound = if ctx.index_join_row_count_upper_bound {
                         let used_columns = probe
                             .core

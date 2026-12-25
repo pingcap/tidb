@@ -84,7 +84,7 @@ pub struct ShowContents {
     /// resolved by the preprocessor).
     pub user: Option<tidb_ast::UserSpec>,
     /// Go `Roles`, for SHOW GRANTS ... USING.
-    pub roles: Vec<tidb_ast::UserSpec>,
+    pub roles: Vec<tidb_ast::RoleIdentity>,
     /// Go `CountWarningsOrErrors`.
     pub count_warnings_or_errors: bool,
     /// Go `Full`.

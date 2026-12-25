@@ -16,16 +16,20 @@
 //! splits the new index's (or, under ingest and txn-merge, its temporary
 //! index's) key range before any entry is written.
 
+use std::collections::HashMap;
+use std::time::Duration;
+
 use tidb_datatype::Datum;
+use tidb_ddl_build::session_pool::AutoPreSplitStatsProvider;
 use tidb_ddl_build::plan_error::DdlPlanError;
 use tidb_gocontext::Context;
 use tidb_kv::region_map::RegionStore;
-use tidb_log::{Field, Value};
+use tidb_log::{Field, Level, Value};
 use tidb_model::{GoShared, IndexArg, IndexArgSplitOpt, IndexInfo, ModifyIndexArgs, TableInfo};
 use tidb_expr::EvalErrorSql as _;
 use tidb_terror::MysqlError;
 
-use crate::pre_split::SPLIT_REGION_TIMEOUT;
+use crate::index_auto_presplit::{get_auto_pre_split_config, AutoPreSplitPlan, AutoPreSplitPlanner};
 
 /// Go `splitArgs`.
 struct SplitArgs {
@@ -37,6 +41,7 @@ struct SplitArgs {
 
 /// Go `preSplitIndexRegions` under the step's context: a paused or cancelled
 /// job stops between two indexes with its cause.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn pre_split_index_regions(
     ctx: &Context,
     region_store: Option<&dyn RegionStore>,
@@ -45,58 +50,107 @@ pub(crate) fn pre_split_index_regions(
     reorg_tp: tidb_model::ReorgType,
     args: &ModifyIndexArgs,
     vars: &tidb_ddl_build::session_pool::ReorgSessionVars,
+    split_region_timeout: Duration,
+    stats_provider: Option<&dyn AutoPreSplitStatsProvider>,
 ) -> Result<(), DdlPlanError> {
+    // Go `context.Cause(ctx)`.
+    let ended = || match ctx.cause() {
+        Some(cause) => Err(DdlPlanError::from_mysql_error(
+            cause.downcast_ref::<MysqlError>().cloned().unwrap_or_else(|| MysqlError::unknown(cause.to_string())),
+        )),
+        None => Ok(()),
+    };
+    let Some(store) = region_store else {
+        return ended();
+    };
     // Go `newReorgExprCtxWithReorgMeta`.
     let expr_ctx = tidb_ddl_build::table_info_build::default_ddl_statement_context()
         .with_ddl_sql_mode(vars.sql_mode)
         .with_lazy_clock(None, vars.time_zone.clone())
         .for_reorg();
+    let auto_cfg = get_auto_pre_split_config();
+    // One shared AUTO budget from before the first index: manual
+    // pre-splitting keeps its own context, but its time still counts.
+    let (auto_ctx, _cancel) = Context::with_timeout(ctx, auto_cfg.stats_load_timeout + split_region_timeout);
+    // A transactional reorg splits the index's own keys; ingest and txn-merge
+    // split those of the temporary index concurrent DML writes to.
     let split_on_temp_idx = reorg_tp == tidb_model::ReorgType::INGEST || reorg_tp == tidb_model::ReorgType::TXN_MERGE;
+    let mut boundary_cache = HashMap::new();
     let index_args: Vec<IndexArg> = args.index_args.iter_deref().map(|arg| arg.read().clone()).collect();
-    for (i, idx_info) in all_index_infos.iter().enumerate() {
+    for (idx_info, idx_arg) in all_index_infos.iter().zip(&index_args) {
         let idx_info = idx_info.read();
-        let Some(split_args) = eval_split_datum_from_args(&expr_ctx, tbl_info, &idx_info, &index_args[i])? else {
-            continue;
-        };
-        let mut split_keys = get_split_idx_keys(tbl_info, &idx_info, &split_args, &vars.time_zone)?;
-        if split_on_temp_idx {
-            for key in &mut split_keys {
-                tidb_tablecodec::index_key_to_temp_index_key(key)
-                    .map_err(|error| DdlPlanError::Encode(format!("{error:?}")))?;
-            }
-        }
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforePresplitIndex", &mut split_keys.clone());
-        let split = split_index_region_and_wait(ctx, region_store, tbl_info, &idx_info, split_keys);
-        if let Some(cause) = crate::real_tikv_ddl::add_index_reorg::step_ctx_cause(ctx) {
-            return Err(DdlPlanError::from_mysql_error(cause));
-        }
-        let names = || {
-            [
+        let log = |level: Level, message: &str, more: &[Field]| {
+            let mut fields = vec![
                 Field::new("table", Value::Str(tbl_info.name.lowercase().to_owned())),
                 Field::new("index", Value::Str(idx_info.name.lowercase().to_owned())),
-            ]
-        };
-        match split {
-            Ok(None) => {}
-            Ok(Some((split_regions, scatter_regions))) => {
-                let [table, index] = names();
-                tidb_ddl_logutil::ddl_logger().info(
-                    "split table index region finished",
-                    &[
-                        table,
-                        index,
-                        Field::new("splitRegions", Value::I64(split_regions as i64)),
-                        Field::new("scatterRegions", Value::I64(scatter_regions as i64)),
-                    ],
-                );
+            ];
+            fields.extend_from_slice(more);
+            let logger = tidb_ddl_logutil::ddl_logger();
+            match level {
+                Level::Warn => logger.warn(message, &fields),
+                Level::Error => logger.error(message, &fields),
+                _ => logger.info(message, &fields),
             }
+        };
+        let split = |ctx: &Context, mut split_keys: Vec<Vec<u8>>| {
+            if split_on_temp_idx {
+                for key in &mut split_keys {
+                    tidb_tablecodec::index_key_to_temp_index_key(key)
+                        .map_err(|error| DdlPlanError::Encode(format!("{error:?}")))?;
+                }
+            }
+            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforePresplitIndex", &mut split_keys.clone());
+            split_index_region_and_wait(ctx, store, tbl_info, &idx_info, split_keys, split_region_timeout)
+                .map_err(DdlPlanError::from_mysql_error)
+        };
+        let result = if idx_arg.auto_pre_split {
+            // Go `autoPreSplitIndexRegion`.
+            let planner = AutoPreSplitPlanner {
+                stats_provider,
+                tbl_info,
+                expr_ctx: &expr_ctx,
+                zone: &vars.time_zone,
+                cfg: &auto_cfg,
+            };
+            match planner.plan(&auto_ctx, &idx_info, &mut boundary_cache) {
+                Ok(AutoPreSplitPlan::Skipped(reason)) => {
+                    ended()?;
+                    log(Level::Info, "skip auto presplit index region", &[Field::new("reason", Value::Str(reason))]);
+                    continue;
+                }
+                Ok(AutoPreSplitPlan::Planned(split_keys)) => split(&auto_ctx, split_keys),
+                Err(error) => Err(error),
+            }
+        } else {
+            let Some(split_args) = eval_split_datum_from_args(&expr_ctx, tbl_info, &idx_info, idx_arg)? else {
+                continue;
+            };
+            split(ctx, get_split_idx_keys(tbl_info, &idx_info, &split_args, &vars.time_zone)?)
+        };
+        // A paused or cancelled job comes before either kind's failure.
+        ended()?;
+        match result {
+            Ok((split_regions, scatter_regions)) => log(
+                Level::Info,
+                "split table index region finished",
+                &[
+                    Field::new("splitRegions", Value::I64(split_regions as i64)),
+                    Field::new("scatterRegions", Value::I64(scatter_regions as i64)),
+                ],
+            ),
+            // AUTO only speeds the backfill up: the index is added without it.
+            Err(error) if idx_arg.auto_pre_split => log(
+                Level::Warn,
+                "auto presplit index region failed, continue add-index",
+                &[Field::new("error", Value::Str(error.to_string()))],
+            ),
             Err(error) => {
-                let [table, index] = names();
-                tidb_ddl_logutil::ddl_logger().error(
+                log(
+                    Level::Error,
                     "split table index region failed",
-                    &[table, index, Field::new("error", Value::Str(error.message.clone()))],
+                    &[Field::new("error", Value::Str(error.to_string()))],
                 );
-                return Err(DdlPlanError::from_mysql_error(error));
+                return Err(error);
             }
         }
     }
@@ -129,7 +183,7 @@ fn split_physical_ids(tbl_info: &TableInfo, idx_info: &IndexInfo, value_list: bo
 }
 
 /// Go `getSplitIdxKeysFromValueList`.
-fn get_split_idx_keys_from_value_list(
+pub(crate) fn get_split_idx_keys_from_value_list(
     tbl_info: &TableInfo,
     idx_info: &IndexInfo,
     by_rows: &[Vec<Datum>],
@@ -227,19 +281,17 @@ fn datum_slice_to_string(ds: &[Datum]) -> String {
 }
 
 /// Go `splitIndexRegionAndWait`: how many regions the split made and how many
-/// of them finished scattering; none for a store that cannot split.
+/// of them finished scattering.
 fn split_index_region_and_wait(
     ctx: &Context,
-    region_store: Option<&dyn RegionStore>,
+    store: &dyn RegionStore,
     tbl_info: &TableInfo,
     idx_info: &IndexInfo,
     split_idx_keys: Vec<Vec<u8>>,
-) -> Result<Option<(usize, usize)>, MysqlError> {
-    let Some(store) = region_store else {
-        return Ok(None);
-    };
+    timeout: Duration,
+) -> Result<(usize, usize), MysqlError> {
     let start = std::time::Instant::now();
-    let (ctx, _cancel) = Context::with_timeout(ctx, SPLIT_REGION_TIMEOUT);
+    let (ctx, _cancel) = Context::with_timeout(ctx, timeout);
     let (region_ids, error) = store.split_regions(&ctx, split_idx_keys, true, Some(tbl_info.id));
     if let Some(error) = error {
         return Err(MysqlError::unknown(error));
@@ -247,8 +299,8 @@ fn split_index_region_and_wait(
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockSplitIndexRegionAndWaitErr").is_some() {
         return Err(MysqlError::unknown(tidb_gocontext::CtxError::DeadlineExceeded.to_string()));
     }
-    let finish_scatter_regions = wait_scatter_region_finish(&ctx, start, store, &region_ids, tbl_info, idx_info);
-    Ok(Some((region_ids.len(), finish_scatter_regions)))
+    let finish_scatter_regions = wait_scatter_region_finish(&ctx, start, store, &region_ids, tbl_info, idx_info, timeout);
+    Ok((region_ids.len(), finish_scatter_regions))
 }
 
 /// Go `waitScatterRegionFinish`.
@@ -259,10 +311,11 @@ fn wait_scatter_region_finish(
     region_ids: &[u64],
     tbl_info: &TableInfo,
     idx_info: &IndexInfo,
+    timeout: Duration,
 ) -> usize {
     let mut finish_scatter_num = 0;
     for &region_id in region_ids {
-        let remain = SPLIT_REGION_TIMEOUT.saturating_sub(start_time.elapsed());
+        let remain = timeout.saturating_sub(start_time.elapsed());
         // Do not break on a timeout: check the remaining regions with a
         // very short backoff.
         let remain_millisecond = if remain.is_zero() { 50 } else { remain.as_millis() as i64 };

@@ -1019,7 +1019,7 @@ fn check_modify_generated_column(
                 tidb_ast::ColumnPosition::Default => offset,
                 tidb_ast::ColumnPosition::First => 0,
                 tidb_ast::ColumnPosition::After(anchor) => {
-                    let anchor = anchor.go_to_lower();
+                    let anchor = anchor.last().map(|name| name.go_to_lower()).unwrap_or_default();
                     let Some(relative) = columns
                         .iter()
                         .find(|candidate| candidate.name.lowercase() == anchor)
@@ -1704,7 +1704,7 @@ fn locate_offset_to_move(
         tidb_ast::ColumnPosition::Default => Ok(current_offset),
         tidb_ast::ColumnPosition::First => Ok(0),
         tidb_ast::ColumnPosition::After(name) => {
-            let wanted = name.go_to_lower();
+            let wanted = name.last().map(|name| name.go_to_lower()).unwrap_or_default();
             let mut anchor = None;
             for column in info.columns.iter_deref() {
                 let column = column.read();
@@ -1716,11 +1716,13 @@ fn locate_offset_to_move(
                 }
             }
             let anchor = anchor.ok_or_else(|| {
+                // Go `ast.ColumnName.String`: the lower-cased path.
+                let name = name.iter().map(|name| name.go_to_lower()).collect::<Vec<_>>().join(".");
                 // Go `infoschema.ErrColumnNotExists` (1054).
                 DdlPlanError::from(
                     tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS
                         .gen_with_stack_by_args(&[
-                            (name.clone()).into(),
+                            name.into(),
                             (info.name.original().to_owned()).into(),
                         ]),
                 )
@@ -2258,7 +2260,8 @@ pub(crate) fn create_index_job<S: MetaSnapshot>(
             key_block_size: options.key_block_size.unwrap_or(0),
             tp: tp.0,
             comment: options.comment.clone().unwrap_or_default(),
-            parser_name: CiString::new(options.parser_name.clone().unwrap_or_default()),
+            full_text_parser: options.full_text_parser.clone().map(Box::new),
+            parser_name: CiString::default(),
             visibility: match options.visibility {
                 None => 0,
                 Some(tidb_ast::IndexVisibility::Visible) => 1,

@@ -362,7 +362,6 @@ fn dml_visitor_cover() {
     let set_opr = SetOprStmt {
         with: None,
         is_in_braces: false,
-        with_before_braces: false,
         terms: Vec::new(),
         order_by: Vec::new(),
         limit: None,

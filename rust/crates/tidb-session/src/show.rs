@@ -299,15 +299,11 @@ impl tidb_executor::bind_exec::SqlBindExec for Session {
         Session::set_value_rows(self, sql, ctx)
     }
 
-    /// Go `prepareHints`: `ParseHintsSet` re-parses the stored `BindSQL`, and
-    /// a binding whose hints all vanish there while the hint parser warned
-    /// fails with that warning (`hintsStr == "" && len(warns) > 0`) -- so a
-    /// binding Go restores as `WRITE_SLOW_LOG(@`q` )`, which re-parses as no
-    /// hint, is refused with the 1064 at that text's EOF.
-    fn escalate_vanished_binding_hints(
-        &self,
-        bind_sql: &str,
-    ) -> Result<(), DriverError> {
+    /// Go `checkHintedSQL` and the same check in `prepareHints`: a text whose
+    /// hints all vanish while the hint parser warned fails with that warning
+    /// (`hintsStr == "" && len(warns) > 0`). `WRITE_SLOW_LOG(@`q` )`, which a
+    /// stored hint restores as, is one: it parses as no hint.
+    fn check_hinted_sql(&self, bind_sql: &str) -> Result<(), DriverError> {
         let reparsed = tidb_parser::parse_with_connection_and_warnings(
             bind_sql,
             &self.binding_charset(),

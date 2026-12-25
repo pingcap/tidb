@@ -68,12 +68,12 @@ fn test_keyword_consistent() {
         );
     }
 
-    // This branch's misc.go maps 815 unique keyword spellings: tokenMap
+    // Go's misc.go maps 849 unique keyword spellings: tokenMap
     // plus the window-function map, less the four aliases that share token
     // IDs.
     assert_eq!(
         GENERAL_KEYWORDS.len() + WINDOW_FUNC_KEYWORDS.len() - aliases.len(),
-        815
+        849
     );
 
     // `KEYWORDS` is generated from the grammar's ReservedKeyword,

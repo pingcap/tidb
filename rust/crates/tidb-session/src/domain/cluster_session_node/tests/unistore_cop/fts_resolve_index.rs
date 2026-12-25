@@ -63,13 +63,6 @@ fn create_table_checks_its_full_text_keys_like_go() {
     rows(&mut session, "USE test");
     for line in include_str!("../../../../../testdata/fts_create_table_go.txt").lines() {
         let (sql, want) = line.split_once(" | ").unwrap();
-        // Go master (dcce6845eaa) parses FULLTEXT key parts as
-        // `FullTextIndexPartSpecification`s, so a prefix length, DESC or an
-        // expression is a syntax error there; the hparser branch's grammar
-        // has no such rule (registered), so Rust refuses them semantically.
-        if want.starts_with("ERR [parser:1064]") {
-            continue;
-        }
         let want = want.replace("int(11)", "int");
         let got = if let Some(error) = want.strip_prefix("ERR ") {
             let (code, message) = query_error(&mut session, sql);
@@ -88,6 +81,105 @@ fn create_table_checks_its_full_text_keys_like_go() {
             format!("ROWS {}", shown.join(" ;; "))
         };
         assert_eq!(got, want, "{sql}");
+    }
+}
+
+/// The parser type and the fields of the FULLTEXT index `name` of
+/// `test.<table>`.
+fn full_text_info(stack: &UnistoreClusterStack, table: &str, name: &str) -> tidb_model::FullTextIndexInfo {
+    let catalog = stack.factory.catalog_snapshot();
+    let (_, table) = catalog.table_info_by_name("test", table).unwrap();
+    let table = table.read();
+    let index = table.indices.iter_deref().find(|index| index.read().name.original() == name).expect(name);
+    let index = index.read();
+    assert_eq!(index.tp, tidb_ast::IndexType::FULLTEXT, "{name}");
+    let info = index.full_text_info.as_ref().expect(name).read().clone();
+    info
+}
+
+/// The analyzers of an index's fields.
+fn analyzers(info: &tidb_model::FullTextIndexInfo) -> Vec<&str> {
+    let fields = info.index_fields.as_deref().unwrap_or_default();
+    fields.iter().map(|field| field.index_field_option.analyzer_type.as_str()).collect()
+}
+
+/// Go `TestFullTextIndexCreateTableEndToEnd`
+/// (`pkg/ddl/index_full_text_ddl_test.go`), which holds in every deployment.
+#[test]
+fn full_text_index_create_table_end_to_end() {
+    use tidb_ast::index_full_text::full_text_parser_type::{NGRAM_V1, PATH_HIERARCHY_V1, STANDARD_V1};
+    let stack = super::tiflash_partition::tiflash_stack(2);
+    let mut session = stack.factory.open_session(session_context(4305)).unwrap();
+    rows(&mut session, "CREATE DATABASE IF NOT EXISTS test");
+    rows(&mut session, "USE test");
+    let mut create = "create table docs (id int primary key, title varchar(200), body text, \
+        fulltext key ft_title (title), \
+        fulltext index ft_body (body with (NGRAM(MIN_GRAM = 2, MAX_GRAM = 4), PATH_HIERARCHY(DELIMITER = '.'))), \
+        fulltext (body))"
+        .to_owned();
+    // The second round runs what SHOW CREATE TABLE printed in the first.
+    for _ in 0..2 {
+        rows(&mut session, &create);
+        let title = full_text_info(&stack, "docs", "ft_title");
+        assert_eq!((title.parser_type.as_str(), analyzers(&title)), (STANDARD_V1, vec![STANDARD_V1]));
+        let body = full_text_info(&stack, "docs", "ft_body");
+        assert_eq!((body.parser_type.as_str(), analyzers(&body)), ("", vec![NGRAM_V1, PATH_HIERARCHY_V1]));
+        let fields = body.index_fields.unwrap();
+        let ngram = fields[0].index_field_option.ngram.as_ref().unwrap();
+        assert_eq!((ngram.min_gram, ngram.max_gram), (2, 4));
+        assert_eq!(fields[1].index_field_option.path_hierarchy.as_ref().unwrap().delimiter, ".");
+        // The anonymous constraint takes its first column's name.
+        assert_eq!(full_text_info(&stack, "docs", "body").parser_type, STANDARD_V1);
+
+        create = displayed(rows(&mut session, "show create table docs")).remove(0).remove(1);
+        for part in [
+            "FULLTEXT INDEX `ft_title`(`title`) WITH PARSER STANDARD",
+            "WITH (NGRAM(MIN_GRAM = 2, MAX_GRAM = 4, GRANULARITY = 'word'), PATH_HIERARCHY(DELIMITER = '.'))",
+        ] {
+            assert!(create.contains(part), "{create}");
+        }
+        rows(&mut session, "drop table docs");
+    }
+}
+
+/// Go `TestFullTextIndexAddAndCreateEndToEnd`.
+#[test]
+fn full_text_index_add_and_create_end_to_end() {
+    use tidb_ast::index_full_text::full_text_parser_type::{MULTILINGUAL_V1, STANDARD_V1};
+    let _mock =
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/MockCheckColumnarIndexProcess", "return(1)");
+    let stack = super::tiflash_partition::tiflash_stack(2);
+    tidb_domain_infosync::tiflash_manager::set_mock_tiflash(std::sync::Arc::new(
+        tidb_domain_infosync::tiflash_manager::MockTiFlash::new(),
+    ));
+    let mut session = stack.factory.open_session(session_context(4306)).unwrap();
+    rows(&mut session, "CREATE DATABASE IF NOT EXISTS test");
+    rows(&mut session, "USE test");
+    rows(&mut session, "create table t (id int primary key, title varchar(200), body text)");
+    let add = "alter table t add fulltext index ft_body (body)";
+    must_contain_err_msg(&mut session, add, "columnar replica must exist");
+    rows(&mut session, "alter table t set tiflash replica 1");
+    rows(&mut session, add);
+    rows(&mut session, "create fulltext index ft_title on t (title with (MULTILINGUAL))");
+    rows(&mut session, "create fulltext index ft_multi on t (title, body)");
+    for (name, parser_type, fields) in [
+        ("ft_body", STANDARD_V1, vec![STANDARD_V1]),
+        ("ft_title", "", vec![MULTILINGUAL_V1]),
+        ("ft_multi", STANDARD_V1, vec![STANDARD_V1; 2]),
+    ] {
+        let info = full_text_info(&stack, "t", name);
+        assert_eq!((info.parser_type.as_str(), analyzers(&info)), (parser_type, fields), "{name}");
+    }
+
+    let bad = "create fulltext index ft_bad on t (body) with parser NGRAM(MAX_GRAM = 9)";
+    let (code, message) = query_error(&mut session, bad);
+    assert_eq!(code, 8200);
+    assert!(message.contains("MAX_GRAM must be less than or equal to 5"), "{message}");
+    for sql in [
+        "create fulltext index ft_bad on t (body) with parser foo",
+        "create fulltext index ft_bad on t (body with (foo))",
+    ] {
+        must_contain_err_msg(&mut session, sql, "Unsupported parser 'foo'");
     }
 }
 

@@ -917,11 +917,7 @@ fn unary_schema(plan: &PhysicalPlan, child: &dyn Executor) -> Arc<Schema> {
 fn inline_projection_offsets(output: &Schema, child: &Schema) -> Option<Vec<usize>> {
     let mut offsets = Vec::with_capacity(output.len());
     for column in &output.columns {
-        let offset = child.column_index(column);
-        if offset < 0 {
-            return None;
-        }
-        offsets.push(offset as usize);
+        offsets.push(position_in_child(column, child)?);
     }
     (offsets.len() != child.len()
         || offsets
@@ -966,28 +962,38 @@ fn resolve_expression(
     Ok(expression)
 }
 
-/// Go evaluates a column at the `Index` that `ResolveIndices` bound before
-/// postOptimize (`physical.resolve_indices()` here). This tier rebinds each
-/// column by unique ID against the built child, whose schema may be shaped
-/// differently from its plan's. A column whose identity is no longer in the
-/// child keeps Go's position: `eliminatePhysicalProjection` drops a strict
-/// identity projection whose own columns are new identities over the same
-/// positions, as `buildProjection4Union`'s are when aggregation is pushed
-/// across UNION ALL, and its parent goes on reading those positions.
+/// The position of `column` in its child's rows.
+///
+/// Go reads a column at the `Index` that `ResolveIndices` bound before
+/// postOptimize (`physical.resolve_indices()` here). A built child may be
+/// shaped differently from its plan, so a column whose identity is elsewhere
+/// in the child is read there. One whose identity is no longer in the child
+/// keeps Go's position: `eliminatePhysicalProjection` drops a strict identity
+/// projection whose own columns are new identities over the same positions (a
+/// `MAX(b)` grouped by the primary key, `buildProjection4Union`'s), and its
+/// parent goes on reading those positions.
+fn position_in_child(column: &Column, schema: &Schema) -> Option<usize> {
+    let bound = usize::try_from(column.index).ok().filter(|at| *at < schema.len());
+    if bound.is_some_and(|at| schema.columns[at].unique_id == column.unique_id) {
+        return bound;
+    }
+    schema
+        .columns
+        .iter()
+        .position(|candidate| candidate.unique_id == column.unique_id)
+        .or(bound)
+}
+
 fn resolve_by_identity_or_bound_position(
     expression: &mut Expression,
     schema: &Schema,
 ) -> Result<(), DriverError> {
     match expression {
         Expression::Column(column) => {
-            let at = schema.column_index(column);
-            if at >= 0 {
-                column.index = at as i64;
-            } else if usize::try_from(column.index).map_or(true, |at| at >= schema.len()) {
-                return Err(DriverError::unsupported(
-                    "a physical expression does not resolve in its child",
-                ));
-            }
+            let at = position_in_child(column, schema).ok_or_else(|| {
+                DriverError::unsupported("a physical expression does not resolve in its child")
+            })?;
+            column.index = at as i64;
             Ok(())
         }
         Expression::ScalarFunction(function) => {
@@ -2179,22 +2185,16 @@ fn join_output_offsets(
     left_schema: &Schema,
     right_schema: &Schema,
 ) -> Result<Vec<usize>, DriverError> {
-    let merged_columns = left_schema
-        .columns
-        .iter()
-        .chain(&right_schema.columns)
-        .collect::<Vec<_>>();
+    // `ResolveIndicesItself` bound each output to one position of the merged
+    // children; Go `markChildrenUsedCols` reads that position alone.
+    let merged_len = left_schema.len() + right_schema.len();
     output_schema
         .columns
         .iter()
         .map(|output| {
             usize::try_from(output.index)
                 .ok()
-                .filter(|index| {
-                    merged_columns
-                        .get(*index)
-                        .is_some_and(|column| column.unique_id == output.unique_id)
-                })
+                .filter(|index| *index < merged_len)
                 .ok_or_else(|| {
                     DriverError::unsupported(
                         "a physical join output is absent from both child schemas",
@@ -2207,8 +2207,7 @@ fn join_output_offsets(
 /// The output offsets of a physical join. A `LeftOuterSemi` join appends its
 /// 0/1 marker column AFTER the outer child's columns (`JoinExec`'s semi paths
 /// call `append_datum(outer_row.len(), ...)`), so the marker is in neither
-/// child schema and `join_output_offsets` cannot place it. Resolve retained
-/// outer columns by identity; pruning may remove a prefix of the outer schema.
+/// child schema and `join_output_offsets` cannot place it.
 fn physical_join_output_offsets(
     plan: &PhysicalPlan,
     join_type: LogicalJoinType,
@@ -2221,15 +2220,9 @@ fn physical_join_output_offsets(
             let mut offsets = schema.columns[..schema.len().saturating_sub(1)]
                 .iter()
                 .map(|output| {
-                    left_schema
-                        .columns
-                        .iter()
-                        .position(|column| column.unique_id == output.unique_id)
-                        .ok_or_else(|| {
-                            DriverError::unsupported(
-                                "semi join output is absent from its outer schema",
-                            )
-                        })
+                    position_in_child(output, left_schema).ok_or_else(|| {
+                        DriverError::unsupported("semi join output is absent from its outer schema")
+                    })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             offsets.push(left_schema.len());
@@ -4238,20 +4231,12 @@ fn join_key_offsets(
         .iter()
         .zip(right_keys)
         .map(|(left_key, right_key)| {
-            let left = left_schema
-                .columns
-                .iter()
-                .position(|column| column.unique_id == left_key.unique_id)
-                .ok_or_else(|| {
-                    DriverError::unsupported("a physical merge key is absent on the left")
-                })?;
-            let right = right_schema
-                .columns
-                .iter()
-                .position(|column| column.unique_id == right_key.unique_id)
-                .ok_or_else(|| {
-                    DriverError::unsupported("a physical merge key is absent on the right")
-                })?;
+            let left = position_in_child(left_key, left_schema).ok_or_else(|| {
+                DriverError::unsupported("a physical merge key is absent on the left")
+            })?;
+            let right = position_in_child(right_key, right_schema).ok_or_else(|| {
+                DriverError::unsupported("a physical merge key is absent on the right")
+            })?;
             // Go `GetCmpFunction(lhs, rhs)` compares strings under the
             // collation `CheckAndDeriveCollationFromExprs` derives from both.
             let fallback = left_key
@@ -6911,10 +6896,8 @@ fn build_with_state(
                         .columns
                         .iter()
                         .map(|column| {
-                            let offset = child.schema().column_index(column);
-                            (offset >= 0).then(|| {
-                                Expression::Column(child.schema().columns[offset as usize].clone())
-                            })
+                            position_in_child(column, child.schema())
+                                .map(|at| Expression::Column(child.schema().columns[at].clone()))
                         })
                         .collect::<Option<Vec<_>>>()
                         .ok_or_else(|| {
@@ -8173,9 +8156,8 @@ pub(super) fn build(
             .columns
             .iter()
             .map(|column| {
-                let offset = child.schema().column_index(column);
-                (offset >= 0)
-                    .then(|| Expression::Column(child.schema().columns[offset as usize].clone()))
+                position_in_child(column, child.schema())
+                    .map(|at| Expression::Column(child.schema().columns[at].clone()))
             })
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| {

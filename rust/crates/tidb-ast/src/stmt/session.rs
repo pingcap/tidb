@@ -1,5 +1,5 @@
 use crate::{
-    util::{back_quote, escape_string_literal},
+    util::{back_quote, double_quotes},
     BeginStmt, CompletionType, Expr, PrepareSource, SetResourceGroupStmt, SetSessionStatesStmt,
     SetStmt, UserSpec,
 };
@@ -87,7 +87,7 @@ impl SessionStmt {
                             crate::format::note_restore_error("An error occurred while restore PrepareStmt");
                         }
                         out.push('\'');
-                        out.push_str(&escape_string_literal(sql));
+                        out.push_str(&double_quotes(sql));
                         out.push('\'');
                     }
                     PrepareSource::Var(name) => {
@@ -281,7 +281,7 @@ impl SetPasswordStmt {
             user.restore_into(out);
         }
         out.push_str("='");
-        out.push_str(&escape_string_literal(&self.password));
+        out.push_str(&double_quotes(&self.password));
         out.push('\'');
         if self.retain_current_password {
             out.push_str(" RETAIN CURRENT PASSWORD");

@@ -19,7 +19,6 @@
 //! unknown-charset error table — re-derived from `builtinConvertSig` and its
 //! function class (`pkg/expression/builtin_string.go`).
 
-use super::*;
 use tidb_ast::{QueryStmt, SelectField, Stmt};
 use tidb_datatype::FieldTypeFlags;
 
@@ -100,25 +99,13 @@ fn convert_using_result_type_carries_target_charset_metadata() {
 /// GO PORT of `pkg/expression/builtin_string_test.go:893 TestConvert`'s error
 /// table plus its evaluation-time mutation row.
 ///
-/// Both targets must be rejected BEFORE any signature evaluates. Where that
-/// rejection lands differs by layer in this stack: `cp866` is a recognized
-/// lexer charset but an UNSUPPORTED conversion encoding, so it fails at
-/// rewrite/eval time exactly like Go's getFunction (`[expression:1115]Unknown
-/// character set`); `wrongcharset` is rejected at PARSE time by the Rust
-/// parser's own canonical-charset gate — one layer earlier than Go's build
-/// step, same observable refusal before any evaluation.
+/// The parser refuses both targets (Go's `CharsetName` rule), so neither
+/// reaches a signature.
 #[test]
 fn convert_using_unknown_charset_fails_before_evaluation() {
-    let rewritten = chunk_e("convert('haha' using cp866)");
-    assert!(
-        rewritten.contains("Unknown character set: 'cp866'"),
-        "rewritten tier: {rewritten}"
-    );
-
-    // wrongcharset: refused by the parser itself, mirroring MySQL's
-    // parse-time unknown-charset syntax check.
-    assert!(
-        tidb_parser::parse("select convert('haha' using wrongcharset)").is_err(),
-        "wrongcharset must fail parsing"
-    );
+    for charset in ["cp866", "wrongcharset"] {
+        let sql = format!("select convert('haha' using {charset})");
+        let error = tidb_parser::parse(&sql).unwrap_err();
+        assert_eq!(error.compatibility_message(&sql), format!("[parser:1115]Unknown character set: '{charset}'"));
+    }
 }

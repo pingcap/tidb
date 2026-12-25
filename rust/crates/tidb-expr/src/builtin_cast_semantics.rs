@@ -489,7 +489,7 @@ fn cast_char_binary_charset_truncates_bytes_not_chars() {
     use tidb_ast::CastType;
     
 
-    fn eval_char(len: Option<u32>, charset: Option<&str>, value: &str) -> crate::Datum {
+    fn eval_char(len: Option<i64>, charset: Option<&str>, value: &str) -> crate::Datum {
         crate::cast::eval_cast(
             &CastType::Char {
                 len,

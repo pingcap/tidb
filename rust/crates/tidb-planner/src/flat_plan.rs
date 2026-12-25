@@ -55,6 +55,8 @@ pub fn planner_explain_format(format: ExplainFormat) -> PlannerExplainFormat {
         // The schema only: RU rows render from the flat plan
         // (`explain_ru_format_rows`).
         ExplainFormat::Ru => PlannerExplainFormat::Ru,
+        // The session answers with what planning consulted.
+        ExplainFormat::Vars => PlannerExplainFormat::Row,
     }
 }
 

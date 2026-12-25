@@ -2,7 +2,7 @@
 //! [`crate::Stmt::Admin`]. The `AdminStmt` dispatch enum and its restore live
 //! here; each payload family lives in a sibling module below.
 
-use crate::util::{back_quote, escape_string_literal, push_name_path};
+use crate::util::{back_quote, double_quotes, push_name_path};
 use crate::{
     AlterInstanceStmt, AlterRangeStmt, CompactTableStmt, CreateUserCommentOrAttribute, CreateUserPasswordOption,
     CreateProcedureStmt, CreateUserSpec, DropProcedureStmt, RenameUserPair, RoleIdentity,
@@ -471,7 +471,10 @@ impl AdminStmt {
                     if index > 0 {
                         out.push_str(", ");
                     }
-                    role.restore_into(out);
+                    // Go keeps these as users, whose empty host it writes.
+                    push_name_path(out, &[&role.role]);
+                    out.push('@');
+                    push_name_path(out, &[&role.host]);
                 }
             }
             Self::AlterUser(statement) => statement.restore_into(out),

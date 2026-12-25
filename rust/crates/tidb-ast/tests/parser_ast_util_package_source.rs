@@ -190,7 +190,6 @@ fn union(terms: Vec<SetOprTerm>) -> Stmt {
     Stmt::Query(NodeBox::new(QueryStmt::SetOpr(Box::new(SetOprStmt {
         with: None,
         is_in_braces: false,
-        with_before_braces: false,
         terms,
         order_by: Vec::new(),
         limit: None,

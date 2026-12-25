@@ -78,18 +78,6 @@ pub enum LiteralValue {
     Bytes(Vec<u8>),
 }
 
-/// Returns whether `word` is one of TiDB's builtin-function keyword names.
-///
-/// The Rust token class intentionally collapses Go's distinct builtin-token
-/// and ordinary-keyword IDs, so parser callers combine this textual predicate
-/// with source adjacency to reproduce Go's `isIdentLike` boundary (for
-/// example, reject `CREATE TABLE COUNT(a)` but accept `CREATE TABLE COUNT (a)`).
-/// Keeping the generated keyword table behind this helper prevents parser
-/// crates from maintaining a second list.
-pub fn is_builtin_function_keyword(word: &str) -> bool {
-    keyword_classes(word) & KEYWORD_BUILTIN != 0
-}
-
 use reader::Reader;
 use std::borrow::Cow;
 use tidb_charset::Encoding;
@@ -130,10 +118,6 @@ pub struct SqlMode {
 pub struct Lexer<'a> {
     r: Reader<'a>,
     sql_mode: SqlMode,
-    /// True for the nested optimizer-hint lexer. Hint query-block names
-    /// use `.` as a grammar separator, unlike ordinary SQL user-variable
-    /// references where it is part of the variable token.
-    hint_mode: bool,
     /// Preserve every optimizer-hint comment while normalizing SQL, matching
     /// `Scanner.setKeepHint` in the Go parser.
     keep_hint: bool,
@@ -212,7 +196,6 @@ impl<'a> Lexer<'a> {
         Lexer {
             r: Reader::new(sql),
             sql_mode: SqlMode::default(),
-            hint_mode: false,
             keep_hint: false,
             support_window_func: true,
             identifier_dot: false,
@@ -240,11 +223,11 @@ impl<'a> Lexer<'a> {
         self
     }
 
-    /// Uses the optimizer-hint token boundary rules for a nested hint
-    /// parser. In this mode, `.` terminates an `@query_block` token so a
-    /// `QB_NAME` ViewNameList can use it as its separator.
+    /// Reads the text of an optimizer hint after its `/*+`, as Go's
+    /// `hintScanner` does: raw tokens, and a `*/` that ends the comment.
     pub fn with_hint_mode(mut self) -> Self {
-        self.hint_mode = true;
+        self.scan_only = true;
+        self.in_bang_comment = true;
         self
     }
 
@@ -339,11 +322,16 @@ impl<'a> Lexer<'a> {
 
     /// Scans the next token without allocating for unchanged source text.
     pub fn next_token_borrowed(&mut self) -> BorrowedToken<'a> {
-        let (kind, mut start, mut end, mut text, mut keyword) = self.scan_token();
+        let (mut kind, mut start, mut end, mut text, mut keyword) = self.scan_token();
+        // Go `toHex`, which `Scanner.Lex` runs and `Scanner.scan` does not.
+        if kind == TokenKind::HexLit && !self.scan_only && malformed_hex(&text).is_some() {
+            kind = TokenKind::Invalid;
+        }
 
         // `AS`/`MEMBER` followed by `OF` merges into a single keyword token
         // whose offset is the `OF` position (matching Scanner.Lex).
-        if kind == TokenKind::Keyword && (keyword == kw::AS || keyword == kw::MEMBER) {
+        let merges = !self.scan_only && (keyword == kw::AS || keyword == kw::MEMBER);
+        if kind == TokenKind::Keyword && merges {
             let saved = (self.r.offset(), self.identifier_dot, self.in_bang_comment);
             let (k2, s2, e2, t2, keyword2) = self.scan_token();
             if k2 == TokenKind::Keyword && keyword2 == kw::OF {
@@ -460,8 +448,7 @@ impl<'a> Lexer<'a> {
             // Otherwise a bare identifier may still be a keyword.
             if introducer.is_none() {
                 if let Some(found) = self.try_keyword(raw, start) {
-                    kind = TokenKind::Keyword;
-                    keyword = found;
+                    (kind, keyword) = found;
                 }
             }
         }
@@ -471,7 +458,7 @@ impl<'a> Lexer<'a> {
             kind = TokenKind::Ident;
         }
 
-        if kind == TokenKind::Ident || kind == TokenKind::Keyword {
+        if matches!(kind, TokenKind::Ident | TokenKind::Keyword | TokenKind::BuiltinFunc) {
             self.identifier_dot = !self.scan_only && self.r.peek() == b'.';
         }
 
@@ -505,7 +492,7 @@ impl<'a> Lexer<'a> {
 
     /// Decides whether the bare identifier `text` (starting at `start`) is a
     /// keyword, mirroring `Scanner.isTokenIdentifier`.
-    fn try_keyword(&mut self, text: &str, start: usize) -> Option<KeywordId> {
+    fn try_keyword(&mut self, text: &str, start: usize) -> Option<(TokenKind, KeywordId)> {
         // Followed immediately by '.': part of a qualified name.
         if self.r.peek() == b'.' {
             return None;
@@ -543,12 +530,12 @@ impl<'a> Lexer<'a> {
         } else {
             self.r.peek() == b'('
         };
-        // Go answers keyword recognition with one `tokenMap` probe; the
-        // three generated tables share one probe here too.
-        let keyword = (check_bt_func && classes & KEYWORD_BUILTIN != 0)
-            || classes & KEYWORD_GENERAL != 0
+        if check_bt_func && classes & KEYWORD_BUILTIN != 0 {
+            return Some((TokenKind::BuiltinFunc, found));
+        }
+        let keyword = classes & KEYWORD_GENERAL != 0
             || (self.support_window_func && classes & KEYWORD_WINDOW != 0);
-        keyword.then_some(found)
+        keyword.then_some((TokenKind::Keyword, found))
     }
 
     /// Scans one raw token, returning its kind and `[start, end)` byte span.
@@ -746,12 +733,7 @@ impl<'a> Lexer<'a> {
                 (kind == TokenKind::Ident).then_some(true)
             }
             c if is_user_var_char(c) => {
-                let is_var_char = if self.hint_mode {
-                    is_hint_user_var_char
-                } else {
-                    is_user_var_char
-                };
-                self.r.inc_as_long_as(is_var_char);
+                self.r.inc_as_long_as(is_user_var_char);
                 Some(true)
             }
             _ => Some(false),
@@ -1160,11 +1142,6 @@ fn is_ident_char(ch: u8) -> bool {
 fn is_user_var_char(ch: u8) -> bool {
     is_letter(ch) || is_digit(ch) || ch == b'_' || ch == b'$' || ch == b'.' || is_ident_extend(ch)
 }
-
-/// Optimizer-hint query-block names use dots as `ViewNameList` separators.
-fn is_hint_user_var_char(ch: u8) -> bool {
-    is_letter(ch) || is_digit(ch) || ch == b'_' || ch == b'$' || is_ident_extend(ch)
-}
 fn is_hex_digit(ch: u8) -> bool {
     ch.is_ascii_hexdigit()
 }
@@ -1266,6 +1243,13 @@ impl KeywordId {
     #[must_use]
     pub fn is_reserved(self) -> bool {
         self.entry().classes & KEYWORD_RESERVED != 0
+    }
+
+    /// Go `isInTokenMap`: whether the word is a keyword everywhere, not only
+    /// as a function name or a window function.
+    #[must_use]
+    pub fn is_general(self) -> bool {
+        self.entry().classes & KEYWORD_GENERAL != 0
     }
 
     fn entry(self) -> &'static KeywordEntry {
@@ -1416,7 +1400,18 @@ fn find_string_special(input: &[u8], quote: u8, no_backslash_escapes: bool) -> O
     }
 }
 
-fn decode_hex_literal(raw: &[u8]) -> Vec<u8> {
+/// The error of Go's `ParseHexStr` for the hexadecimal literal `text`: digits
+/// after `0X`, or an odd number of them in quotes.
+pub fn malformed_hex(text: &str) -> Option<String> {
+    if text.starts_with("0X") {
+        return Some(format!("hex literal: invalid hexadecimal format {text}"));
+    }
+    let digits = text.strip_prefix(['x', 'X'])?.trim_matches('\'').len();
+    (digits % 2 != 0).then(|| format!("hex literal: invalid hexadecimal format, must even numbers, but {digits}"))
+}
+
+/// The bytes of a hexadecimal literal (Go `ParseHexStr`).
+pub fn decode_hex_literal(raw: &[u8]) -> Vec<u8> {
     let digits = if raw.len() >= 3 && (raw[0] == b'x' || raw[0] == b'X') && raw[1] == b'\'' {
         &raw[2..raw.len() - 1]
     } else if raw.len() >= 2 && raw[0] == b'0' && (raw[1] == b'x' || raw[1] == b'X') {
@@ -1440,7 +1435,8 @@ fn decode_hex_literal(raw: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-fn decode_bit_literal(raw: &[u8]) -> Vec<u8> {
+/// The bytes of a bit literal (Go `ParseBitStr`).
+pub fn decode_bit_literal(raw: &[u8]) -> Vec<u8> {
     let digits = if raw.len() >= 3 && (raw[0] == b'b' || raw[0] == b'B') && raw[1] == b'\'' {
         &raw[2..raw.len() - 1]
     } else if raw.len() >= 2 && raw[0] == b'0' && (raw[1] == b'b' || raw[1] == b'B') {

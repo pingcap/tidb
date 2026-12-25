@@ -532,7 +532,7 @@ fn test_a_having_column_reference_becomes_a_column_marker() {
         .resolve_gby_exprs(&select.group_by, &fields, &names)
         .expect("GROUP BY resolves");
     let aggregates = builder
-        .resolve_having_and_order_by(&mut having, &mut fields, &names, &gby_exprs)
+        .resolve_having(&plan, &mut having, &mut fields, &gby_exprs)
         .expect("HAVING resolves");
     assert!(aggregates.is_empty());
     // `x` is the select list's field 0, so the marker is `#col#0`.
@@ -570,7 +570,7 @@ fn test_a_having_group_by_column_resolves_through_the_source_plan() {
         .resolve_gby_exprs(&select.group_by, &fields, &names)
         .expect("GROUP BY resolves");
     let aggregates = builder
-        .resolve_having_and_order_by(&mut having, &mut fields, &names, &gby_exprs)
+        .resolve_having(&plan, &mut having, &mut fields, &gby_exprs)
         .expect("HAVING resolves a grouped column");
     assert!(aggregates.is_empty(), "HAVING has no aggregate call");
     assert_eq!(
@@ -1136,14 +1136,7 @@ fn test_an_aggregate_order_by_term_is_appended_as_a_hidden_field() {
     let mut fields =
         PlanBuilder::<TestCatalog, ZonedNoColumns>::expand_fields(&select.fields, &schema, &names);
     assert_eq!(fields.len(), 2, "two select fields before ORDER BY");
-    PlanBuilder::<TestCatalog, ZonedNoColumns>::resolve_order_by(
-        &select.order_by,
-        &mut fields,
-        &names,
-        None,
-        &[],
-    )
-    .expect("ORDER BY resolves");
+    builder.resolve_order_by(&plan, &select.order_by, &mut fields).expect("ORDER BY resolves");
     assert_eq!(
         fields.len(),
         3,

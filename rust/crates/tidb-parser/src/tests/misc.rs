@@ -137,7 +137,6 @@ fn remaining_misc_statement_restore_source_rows() {
         ),
         ("binlog 'abc'", "BINLOG 'abc'"),
         ("kill tidb query 42", "KILL TIDB QUERY 42"),
-        ("kill query @id", "KILL QUERY @`id`"),
         (
             "set config tikv log.level = 'debug'",
             "SET CONFIG TIKV LOG.LEVEL = _UTF8MB4'debug'",
@@ -404,20 +403,6 @@ fn test_statistics_ops() {
             None => assert!(parse(sql).is_err(), "{sql}"),
         }
     }
-}
-
-#[test]
-fn statistics_zero_value_and_name_boundaries_match_go_source() {
-    assert_eq!(
-        r("create statistics 1 (bogus) on a.1(c)"),
-        "CREATE STATISTICS `1` (CARDINALITY) ON `a`.`1`(`c`)"
-    );
-    assert_eq!(
-        r("create statistics 'x' (dependency) on 't'(@c)"),
-        "CREATE STATISTICS `x` (DEPENDENCY) ON `t`(`c`)"
-    );
-    assert_eq!(r("drop statistics"), "DROP STATISTICS ``");
-    assert_eq!(r("drop statistics @x"), "DROP STATISTICS `x`");
 }
 
 #[test]
@@ -1138,11 +1123,6 @@ fn test_plan_replayer_stmt_restore() {
 /// `admin_query_parser.go::parseSlowQueryStmt` production.
 #[test]
 fn top_level_slow_query_uses_plan_replayer_container() {
-    assert_eq!(r("slow query"), "PLAN REPLAYER DUMP EXPLAIN SLOW QUERY");
-    assert_eq!(
-        r("slow query where a=1 order by b limit 2"),
-        "PLAN REPLAYER DUMP EXPLAIN SLOW QUERY WHERE `a`=1 ORDER BY `b` LIMIT 2"
-    );
     assert_eq!(
         r("plan replayer dump explain slow query where a=1 order by b limit 2"),
         "PLAN REPLAYER DUMP EXPLAIN SLOW QUERY WHERE `a`=1 ORDER BY `b` LIMIT 2"

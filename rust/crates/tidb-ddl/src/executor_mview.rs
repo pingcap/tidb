@@ -1143,10 +1143,10 @@ fn normalize_mv_definition_hint_db_names(query: &mut tidb_ast::QueryStmt, defaul
                 };
                 match &mut hint.kind {
                     tidb_ast::HintKind::Tables { tables, .. } => tables.iter_mut().for_each(fill),
-                    tidb_ast::HintKind::Index { table, .. } => fill(table),
-                    tidb_ast::HintKind::ReadFromStorage { groups, .. } => {
-                        groups.iter_mut().flat_map(|(_, tables)| tables).for_each(fill);
+                    tidb_ast::HintKind::ReadFromStorage { tables, .. } => {
+                        tables.iter_mut().for_each(fill);
                     }
+                    tidb_ast::HintKind::Index { table, .. } => fill(table),
                     _ => {}
                 }
             }
@@ -1323,7 +1323,7 @@ pub(crate) fn create_materialized_view_job(
         .analysis
         .group_by_infos
         .iter()
-        .map(|info| tidb_ast::IndexPart::Column { name: stmt.cols[info.select_idx].clone(), prefix_len: None, desc: false })
+        .map(|info| tidb_ast::IndexPart::Column { qualifier: Default::default(), name: stmt.cols[info.select_idx].clone(), prefix_len: None, desc: false, parsers: Vec::new() })
         .collect();
     let key = tidb_ast::IndexConstraintDefinition {
         kind: if all_not_null { tidb_ast::IndexConstraintKind::PrimaryKey } else { tidb_ast::IndexConstraintKind::Unique },

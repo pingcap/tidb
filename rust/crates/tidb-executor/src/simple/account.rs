@@ -1193,13 +1193,17 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                 default_plugin.to_owned(),
             )),
             Some(tidb_ast::CreateUserAuth::With { plugin, credential }) => {
+                let hash_text;
                 let credential = match credential {
                     None => tidb_privilege::PluginCredential::None,
                     Some(tidb_ast::CreateUserCredential::By(password)) => {
                         tidb_privilege::PluginCredential::By(password)
                     }
                     Some(tidb_ast::CreateUserCredential::As(hash)) => {
-                        tidb_privilege::PluginCredential::As(hash)
+                        // Go writes a hash's bytes into a text column, which
+                        // stores `?` for each one that is not UTF-8.
+                        hash_text = hash.replace(tidb_hack::raw_bytes::is_escape, "?");
+                        tidb_privilege::PluginCredential::As(&hash_text)
                     }
                 };
                 let auth_string = tidb_privilege::encode_password_for_plugin(plugin, &credential)?;
@@ -1881,14 +1885,15 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                     priv_.bit()
                 }
             };
-            for column in &privilege.columns {
+            for path in &privilege.columns {
+                let column = path.last().expect("a column name has a part").as_str();
                 match result
                     .columns
                     .iter_mut()
                     .find(|(named, _)| named.go_equal_fold(column))
                 {
                     Some((_, existing)) => *existing |= mask,
-                    None => result.columns.push((column.clone(), mask)),
+                    None => result.columns.push((column.to_owned(), mask)),
                 }
             }
         }
@@ -2089,7 +2094,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
     fn show_grants_rows(
         &mut self,
         show_user: Option<&tidb_ast::UserSpec>,
-        show_roles: &[tidb_ast::UserSpec],
+        show_roles: &[tidb_ast::RoleIdentity],
     ) -> Result<Vec<Vec<Datum>>, DriverError> {
         let is_own = match show_user {
             None => true,
@@ -2133,7 +2138,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                 return Err(DriverError::from(
                     tidb_exeerrors::ERR_ROLE_NOT_GRANTED
                         .gen_with_stack_by_args(&[
-                            format!("`{}`@`{}`", spec.user.clone(), role_host).into(),
+                            format!("`{}`@`{}`", spec.role, role_host).into(),
                             format!("{}@{}", user, host).into(),
                         ]),
                 ));
@@ -2192,7 +2197,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                     } else {
                         spec.host.clone()
                     };
-                    (spec.user.clone(), host)
+                    (spec.role.clone(), host)
                 })
                 .collect()
         };

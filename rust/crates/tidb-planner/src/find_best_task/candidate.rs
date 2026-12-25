@@ -418,7 +418,7 @@ pub fn compare_candidates(
     let uses_ratio = ratio_counts.is_some();
     if uses_ratio {
         // Go reads the fix control's threshold here.
-        tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_45132);
+        tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_45132, "1000");
     }
     if let Some((left_count, right_count)) = ratio_counts.filter(|_| row_count_ratio_threshold > 0.0) {
         if left_count / right_count > row_count_ratio_threshold && risk <= 0 {

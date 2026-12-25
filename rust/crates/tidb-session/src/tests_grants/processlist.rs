@@ -105,7 +105,7 @@ fn process_admin_batch_connection_id_expression_bypasses_numeric_parser() {
             Some(target.clone()),
         ),
     );
-    session.run("KILL QUERY CONNECTION_ID()").unwrap();
+    session.run("KILL CONNECTION_ID()").unwrap();
     assert_eq!(target.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(session.warnings().is_empty());
 }
@@ -544,11 +544,13 @@ fn kill_answers_ok_and_reaches_only_live_connections() {
     assert_eq!(target.connections.load(Ordering::Acquire), 1);
     // Go accepts CONNECTION_ID() and rejects any other expression.
     assert_eq!(
-        session.run("kill query connection_id()").unwrap(),
+        session.run("kill connection_id()").unwrap(),
         StmtResult::Affected(0)
     );
-    assert_eq!(target.queries.load(Ordering::Acquire), 2);
-    assert!(session.run("kill query 1 + 1").is_err());
+    assert_eq!(target.connections.load(Ordering::Acquire), 2);
+    for sql in ["kill query connection_id()", "kill query 1 + 1", "kill connection_id() + 1"] {
+        assert_eq!(session.run(sql).unwrap_err().to_mysql_error().code, 1064, "{sql}");
+    }
 }
 
 /// Go `planbuilder.go`'s `*ast.KillStmt` case: a session may always KILL

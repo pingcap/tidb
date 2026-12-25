@@ -328,7 +328,7 @@ pub(super) fn prepare_access_paths<'a>(
             && prepared.paths.len() + merges.len() > 1
             && prepared.paths.iter().any(|path| path.ranges.len() > 1)
         {
-            tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_52869);
+            tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_52869, "OFF");
         }
         if prefer_range
             && prepared.paths.len() + merges.len() > 1

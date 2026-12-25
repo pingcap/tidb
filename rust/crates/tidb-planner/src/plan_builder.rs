@@ -189,6 +189,7 @@ pub mod field_name;
 pub mod from;
 pub mod admin_check;
 pub mod handle_col_helper;
+mod having_window_order_by_resolver;
 pub mod marker;
 pub mod only_full_group_by;
 mod projection_group_check;
@@ -2173,13 +2174,6 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
     #[must_use]
     pub const fn with_subquery_evaluator(mut self, evaluator: SubqueryEvaluator<'a>) -> Self {
         self.subquery_evaluator = Some(evaluator);
-        self
-    }
-
-    /// See [`Self::resolve_names_only`].
-    #[must_use]
-    pub const fn for_name_resolution(mut self) -> Self {
-        self.resolve_names_only = true;
         self
     }
 
@@ -4811,6 +4805,19 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             ),
         };
         self.check_masking_policy_restrict_on_write_source(&plan, is_table_name)?;
+        // "Duplicate column name in one table is not allowed." A base
+        // table's are unique already.
+        if !matches!(plan, LogicalPlan::DataSource(_)) {
+            let mut seen = BTreeSet::new();
+            for name in plan.output_names() {
+                let column = name.names.column.original.as_str();
+                if !seen.insert(column) {
+                    return Err(PlanError::from(
+                        tidb_plannererrors::ERR_DUP_FIELD_NAME.gen_with_stack_by_args(&[column.into()]),
+                    ));
+                }
+            }
+        }
         Ok(plan)
     }
 
@@ -5140,6 +5147,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         for (index, field) in fields.fields().iter().enumerate() {
             match field {
                 SelectField::Wildcard(path) => {
+                    if path.is_empty() && index > 0 {
+                        return Err(PlanError::from(
+                            tidb_plannererrors::ERR_INVALID_WILD_CARD.gen_with_stack_by_args(&[]),
+                        ));
+                    }
                     let (wildcard_schema, wildcard_names) = if !path.is_empty() {
                         full.map_or((&*schema, names.as_slice()), |(schema, names)| {
                             (schema, names)
@@ -5177,199 +5189,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             }
         }
         Ok(expanded)
-    }
-
-    /// Go `resolveHavingAndOrderBy`'s ORDER BY half
-    /// (`logical_plan_builder.go:2913`, over
-    /// `havingWindowAndOrderbyExprResolver` at `:2723`), narrowed to the
-    /// clauses this batch builds: no aggregate, no window, no HAVING.
-    ///
-    /// Harvested from `tidb-executor`'s `driver/clause_resolve.rs`, whose
-    /// `resolveFromSelectFields` port already gets the PRECEDENCE right:
-    ///
-    /// 1. an unqualified name matching a select-list ALIAS wins;
-    /// 2. then a select-list field that IS that column;
-    /// 3. then the source scope — and a source column ORDER BY names but the
-    ///    select list does not project becomes a HIDDEN extra projection
-    ///    column, which `buildSelect`'s `:4640` trailing projection trims off.
-    ///
-    /// Each resolved item is rewritten to a [`marker`] in place of the
-    /// resolved node: [`MarkerKind::Column`] for cases 1 and 2 (Go's
-    /// `colMapper`), [`MarkerKind::OrderBy`] for case 3 (Go's `orderMap`).
-    /// Both index the PROJECTION's schema, so [`Self::build_sort`] binds them
-    /// with one map.
-    #[must_use]
-    pub fn resolve_order_by(
-        items: &[tidb_ast::OrderItem],
-        fields: &mut Vec<ProjectionField>,
-        source_names: &[FieldName],
-        source_full_names: Option<&[FieldName]>,
-        outer_names: &[std::sync::Arc<Vec<FieldName>>],
-    ) -> Result<Vec<Expr>, PlanError> {
-        let old_len = fields.len();
-        let mut unknown = None;
-        let mut resolved = Vec::with_capacity(items.len());
-        for item in items {
-            let mut expr = item.expr.clone();
-            // A position is handled by `build_sort` against
-            // the projection's own schema; leave it alone here.
-            if item_position(&expr).is_some() {
-                resolved.push(expr);
-                continue;
-            }
-            // GO never resolves an aggregate order-by term against the select
-            // list (resolveFromSelectFields only takes a ColumnNameExpr), so
-            // the term must not reuse a select field here either: the
-            // Aggregate case of resolveHavingAndOrderBy (:2789) appends its
-            // own hidden auxiliary field, and that widening is what fires the
-            // :4620 trim (q42's `Column#77->Column#81`).
-            // Go's `resolveFieldsFirst` for a top-level ORDER BY name:
-            // `resolveFromSelectFields`, where a non-column alias wins at
-            // once and two different columns sharing the name are ambiguous.
-            if let Expr::Column(path) = &expr {
-                if let Some(index) =
-                    aggregation::resolve_from_select_fields(path, &fields[..old_len], false)?
-                {
-                    marker::substitute(&mut expr, PlanMarker::new(MarkerKind::Column, index));
-                    resolved.push(expr);
-                    continue;
-                }
-            }
-            // Go's resolver prefers the source inside an expression, then
-            // falls back to SELECT fields. Bind those fields to projection
-            // columns so an alias's expression is not evaluated a second time.
-            aggregation::visit_exprs(&mut expr, &mut |node| {
-                if let Expr::Column(path) = node {
-                    // GO resolves an order-by expression's columns from the
-                    // SOURCE plan first (`resolveFieldsFirst` is false inside
-                    // an order-by expression); a source column that is also a
-                    // select field passes through the projection identically,
-                    // so binding the field's marker is equivalent. A source
-                    // column the select list does not project becomes an
-                    // auxiliary field (GO :2841 resolveFromPlan) -- that is
-                    // what widens the schema for q99's order-by substr.
-                    // Go `resolveFromPlan` (`:2689`): a name the source's
-                    // own output lacks may be the redundant side of a
-                    // USING/NATURAL join, which only `FullNames` carries.
-                    let Some(source) = find_field_name(source_names, path)
-                        .map(|index| &source_names[index])
-                        .or_else(|| {
-                            let full = source_full_names?;
-                            find_field_name(full, path).map(|index| &full[index])
-                        })
-                    else {
-                        // Neither the source's, nor a select field's, nor an
-                        // enclosing block's: Go names the column as written.
-                        let known = matches!(path.as_slice(), [name] if PlanMarker::decode(name).is_some())
-                            || !matches!(
-                                aggregation::resolve_from_select_fields(path, &fields[..old_len], false),
-                                Ok(None)
-                            )
-                            || field_name_ambiguity(source_names, path).is_some()
-                            || outer_names.iter().any(|names| {
-                                find_field_name(names, path).is_some()
-                                    || field_name_ambiguity(names, path).is_some()
-                            });
-                        if !known {
-                            unknown.get_or_insert_with(|| path.join("."));
-                        }
-                        return true;
-                    };
-                    // Go `resolveFromPlan`: reuse a select field only when its
-                    // column `colMatch`es the RESOLVED source name -- never an
-                    // alias spelled like it (`select b as a ... order by a+0`
-                    // sorts by the source `a`), and never a same-named column
-                    // of another table (`order by r.id` over `select l.id,
-                    // r.id` is `r.id`).
-                    if let Some(index) = Self::find_column_field(source, &fields[..old_len]) {
-                        marker::substitute(node, PlanMarker::new(MarkerKind::Column, index));
-                        return true;
-                    }
-                    let index = fields.len();
-                    fields.push(ProjectionField {
-                        default_name: None,
-                        window_spec_column: false,
-                        expr: node.clone(),
-                        column_reference: true,
-                        alias: None,
-                        text: None,
-                        hidden: true,
-                    });
-                    marker::substitute(node, PlanMarker::new(MarkerKind::OrderBy, index));
-                    return true;
-                }
-                // A subquery stays in the item: `buildSort` builds it over the
-                // projection, whose hidden fields carry what it reads.
-                if !aggregation::is_aggregate_call(node)
-                    && !matches!(
-                        node,
-                        Expr::Window { .. }
-                    )
-                {
-                    // GO's buildSort keeps a plain-function order-by term as an
-                    // EXPRESSION over the projection's columns (q89's
-                    // `sum_sales - avg_monthly_sales` sorts bare): it never
-                    // widens the field list with the expression itself.
-                    return false;
-                }
-                // Go `resolveHavingAndOrderBy`'s AggregateFuncExpr case
-                // (`logical_plan_builder.go:2789`) appends EVERY aggregate
-                // order-by term as a hidden auxiliary field without consulting
-                // the select list; the aggregate itself is deduplicated later
-                // (Go's aggIndexMap), so the extra field re-exports the same
-                // agg output column. Reusing the select field here would keep
-                // the schema 4-wide and the :4620 trim would never fire --
-                // that trim is what renders q42's `Column#77->Column#81`.
-                let index = if aggregation::is_aggregate_call(node) {
-                    fields.push(ProjectionField {
-                        default_name: None,
-                        window_spec_column: false,
-                        expr: node.clone(),
-                        column_reference: matches!(node, Expr::Column(_)),
-                        alias: None,
-                        text: None,
-                        hidden: true,
-                    });
-                    fields.len() - 1
-                } else {
-                    match fields.iter().position(|field| field.expr == *node) {
-                        Some(index) => index,
-                        None => {
-                            fields.push(ProjectionField {
-                                default_name: None,
-                                window_spec_column: false,
-                                expr: node.clone(),
-                                column_reference: matches!(node, Expr::Column(_)),
-                                alias: None,
-                                text: None,
-                                hidden: true,
-                            });
-                            fields.len() - 1
-                        }
-                    }
-                };
-                marker::substitute(node, PlanMarker::new(MarkerKind::OrderBy, index));
-                true
-            });
-            if let Some(name) = unknown {
-                return Err(PlanError::from(
-                    tidb_plannererrors::ERR_UNKNOWN_COLUMN
-                        .gen_with_stack_by_args(&[name.into(), "order clause".into()]),
-                ));
-            }
-            resolved.push(expr);
-        }
-        Ok(resolved)
-    }
-
-    /// Go `resolveFromPlan`'s select-field reuse: a field whose expression is
-    /// a column that `colMatch`es the resolved source name -- each qualifier
-    /// the field spells must equal the source's, and the names must agree. A
-    /// pass-through field keeps its alias (`select i_brand_id brand_id ...
-    /// order by i_brand_id`, q19/q71) and is still reused rather than
-    /// duplicated by an auxiliary column.
-    fn find_column_field(source: &FieldName, fields: &[ProjectionField]) -> Option<usize> {
-        fields.iter().position(|field| field_is_column(field, source))
     }
 
     /// Go `buildProjection(ctx, p, fields, mapper, windowMapper, ...)`
@@ -6480,7 +6299,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut having = select.having.clone();
         let having_aggs = match having.as_mut() {
             Some(having) => {
-                self.resolve_having_and_order_by(having, &mut fields, &source_names, &gby_exprs)?
+                self.resolve_having(&plan, having, &mut fields, &gby_exprs)?
             }
             None => Vec::new(),
         };
@@ -6512,27 +6331,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // select list. Go resolves them with `orderByResolver`, so record the
         // slice they occupy and build it with the OrderBy clause.
         let order_by_from = fields.len();
-        let source_full_names = from::find_join_full_schema(&plan).map(|(_, names)| names.to_vec());
-        let order_by = Self::resolve_order_by(
-            &order_items,
-            &mut fields,
-            &source_names,
-            source_full_names.as_deref(),
-            &self.outer_names,
-        )?;
+        let order_by = self.resolve_order_by(&plan, &order_items, &mut fields)?;
         let order_by_to = fields.len();
         window::append_auxiliary_fields(&mut fields, &order_by_columns);
-        // `:4397` `resolveWindowFunction`'s column half, which appends one
-        // auxiliary field per column a window specification names; see
-        // [`window::PlanBuilder::resolve_window_function`] for why it runs
-        // here and not at Go's exact position.
         let mut windows = select.windows.clone();
         if has_window_func_field || !windows.is_empty() {
-            let names = window::SourceNames {
-                output: &source_names,
-                full: source_full_names.as_deref(),
-            };
-            self.resolve_window_function(&mut windows, &mut fields, names)?;
+            self.resolve_window_function(&plan, &mut windows, &mut fields)?;
             window::append_auxiliary_fields(&mut fields, &subquery_columns);
         }
         // Go's `oldLen`, the third result of `buildProjection` (`:1767`): the
@@ -6544,8 +6348,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // `:4434` WHERE.
         // Go `namesForDefault`: a USING/NATURAL join's own output hides the
         // names of its merged columns, so `DEFAULT(t2.a)` needs its full ones.
-        self.all_names.push(match source_full_names {
-            Some(full) => std::sync::Arc::new(full),
+        self.all_names.push(match from::find_join_full_schema(&plan) {
+            Some((_, full)) => std::sync::Arc::new(full.to_vec()),
             None => source_names.clone(),
         });
         if let Some(where_clause) = &select.where_clause {
@@ -6956,5 +6760,14 @@ impl<S: TableSource> PlanBuilder<'_, S, tidb_sessionctx::StmtContext> {
         self.flags.enable_no_decorrelate_in_select = self.ctx.enable_no_decorrelate_in_select();
         self.enable_skew_distinct_agg = self.ctx.enable_skew_distinct_agg();
         self.index_lookup_push_down_session = self.ctx.index_lookup_push_down_session();
+    }
+
+    /// See [`Self::resolve_names_only`]. The names resolve under the
+    /// session's settings, as in the build this stands beside.
+    #[must_use]
+    pub fn for_name_resolution(mut self) -> Self {
+        self.init_session_vars();
+        self.resolve_names_only = true;
+        self
     }
 }

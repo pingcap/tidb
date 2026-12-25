@@ -568,7 +568,7 @@ mod connection_alive_tests {
             "COMMIT",
             "ROLLBACK",
             "EXPLAIN ANALYZE ALTER TABLE t ADD COLUMN b INT",
-            "TRACE CREATE TABLE t (a INT)",
+            "TRACE COMMIT",
             // An EXECUTE whose prepared statement is unknown is not probed.
             "EXECUTE s",
         ] {

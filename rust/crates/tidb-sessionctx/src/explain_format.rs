@@ -58,6 +58,9 @@ pub enum ExplainFormat {
     /// Go `ExplainFormatRU`: `EXPLAIN ANALYZE` with each operator's RU
     /// (`explainRUResultInRUFormat`); it cannot work without `ANALYZE`.
     Ru,
+    /// Go `ExplainFormatVars`: the optimizer variables and fix controls
+    /// planning the statement consulted, not its plan.
+    Vars,
 }
 
 impl ExplainFormat {
@@ -93,6 +96,8 @@ impl ExplainFormat {
             Some(Self::Binary)
         } else if format.eq_ignore_ascii_case("ru") {
             Some(Self::Ru)
+        } else if format.eq_ignore_ascii_case("vars") {
+            Some(Self::Vars)
         } else {
             None
         }

@@ -14,7 +14,7 @@
 //! `INSERT`/`UPDATE`/`DELETE` statements and their restore.
 
 use crate::select::restore_partition_clause;
-use crate::util::{back_quote, escape_string_literal, push_name_path, redact_url};
+use crate::util::{back_quote, double_quotes, push_name_path, redact_url};
 use crate::{
     ColumnOrUserVar, Expr, Hint, Join, Limit, LoadDataOption, OrderItem, QueryStmt, RestoreContext,
     SelectField, TableRef, WithClause,
@@ -42,12 +42,12 @@ pub struct DistributeTableStmt {
     pub table: crate::NamePath,
     /// Optional partition list.
     pub partitions: Vec<String>,
-    /// Optional distribution rule.
-    pub rule: Option<String>,
-    /// Optional target engine.
-    pub engine: Option<String>,
-    /// Optional operation timeout.
-    pub timeout: Option<String>,
+    /// Distribution rule.
+    pub rule: String,
+    /// Target engine.
+    pub engine: String,
+    /// Operation timeout, empty when absent.
+    pub timeout: String,
 }
 
 impl DistributeTableStmt {
@@ -60,11 +60,11 @@ impl DistributeTableStmt {
             ("ENGINE", &self.engine),
             ("TIMEOUT", &self.timeout),
         ] {
-            if let Some(value) = value {
+            if !value.is_empty() {
                 out.push(' ');
                 out.push_str(name);
                 out.push_str(" = '");
-                out.push_str(&escape_string_literal(value));
+                out.push_str(&double_quotes(value));
                 out.push('\'');
             }
         }
@@ -244,15 +244,8 @@ pub enum ImportSource {
         /// Optional decoded `FORMAT` value.
         format: Option<String>,
     },
-    /// A query source. `parenthesized` corresponds to Go's `IsInBraces`
-    /// restore-visible query flag when the source was written `FROM (SELECT
-    /// ...)`.
-    Select {
-        /// Source query.
-        query: crate::NodeBox<QueryStmt>,
-        /// Whether the source query was enclosed in parentheses.
-        parenthesized: bool,
-    },
+    /// A query source.
+    Select(crate::NodeBox<QueryStmt>),
 }
 
 /// TiDB's `IMPORT INTO` parser/restore envelope.
@@ -306,27 +299,16 @@ impl ImportIntoStmt {
                 // `WriteString` path, unlike a normal expression string
                 // literal (which gains `_UTF8MB4`).
                 out.push('\'');
-                out.push_str(&escape_string_literal(path));
+                out.push_str(&double_quotes(path));
                 out.push('\'');
                 if let Some(format) = format {
                     out.push_str(" FORMAT ");
                     out.push('\'');
-                    out.push_str(&escape_string_literal(format));
+                    out.push_str(&double_quotes(format));
                     out.push('\'');
                 }
             }
-            ImportSource::Select {
-                query,
-                parenthesized,
-            } => {
-                if *parenthesized {
-                    out.push('(');
-                }
-                query.restore_into(out);
-                if *parenthesized {
-                    out.push(')');
-                }
-            }
+            ImportSource::Select(query) => query.restore_into(out),
         }
         if !self.options.is_empty() {
             out.push_str(" WITH ");
@@ -689,7 +671,7 @@ impl Assignment {
 
     /// Go `Assignment.Restore(ctx)`: the value follows the context's flags.
     pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
-        push_name_path(out, &self.col);
+        crate::expr::restore_path_with_context(&self.col, out, context);
         out.push('=');
         self.value.restore_into_with_context(out, context);
     }
@@ -919,15 +901,11 @@ impl crate::Visitable for ImportSource {
                 let _ = path;
                 let _ = format;
             }
-            Self::Select {
-                query,
-                parenthesized,
-            } => {
+            Self::Select(query) => {
                 if !crate::Visitable::accept(query.as_mut(), visitor) {
                     return false;
                 }
                 let _ = query;
-                let _ = parenthesized;
             }
         }
         visitor.leave(self)
@@ -942,15 +920,11 @@ impl crate::Visitable for ImportSource {
                 let _ = path;
                 let _ = format;
             }
-            Self::Select {
-                query,
-                parenthesized,
-            } => {
+            Self::Select(query) => {
                 if !crate::Visitable::accept_ref(query.as_ref(), visitor) {
                     return false;
                 }
                 let _ = query;
-                let _ = parenthesized;
             }
         }
         visitor.leave(self)

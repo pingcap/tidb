@@ -34,7 +34,7 @@ use tidb_sqlkiller::SqlKiller;
 
 use crate::cluster_analyze::{analyze_independent_index_with_progress, AnalyzeError, AnalyzeStatement};
 use tidb_planner::plan_builder::analyze::{
-    Analyze, AnalyzeColumnsTask, AnalyzeIndexTask, AnalyzeOptionType, AnalyzeOpts, AnalyzeTableID,
+    Analyze, AnalyzeColumnsTask, AnalyzeIndexTask, AnalyzeOptionType, AnalyzeOpts, AnalyzeResets, AnalyzeTableID,
 };
 use tidb_stats_handle_storage::save::{AnalyzeResults as AnalyzeResults_, STATS_VERSION_2};
 use tidb_stats_handle_storage::stats_read_writer::{self, StatsSessionPool};
@@ -599,6 +599,50 @@ pub fn save_analyze_options(
     }
     stats_pool.call_with_sctx(
         &mut |sctx| tidb_stats_handle_util::exec_rows(sctx, &sql, &args).map(|_| ()),
+        &[],
+    )?;
+    if !dynamic_prune {
+        return Ok(());
+    }
+    let resets = options_map.values().flat_map(|opts| &opts.reset_opts).copied().collect();
+    let partition_ids = options_map
+        .iter()
+        .filter(|(_, opts)| opts.is_partition)
+        .map(|(id, _)| *id)
+        .collect::<Vec<_>>();
+    reset_analyze_options_for_partitions(stats_pool, &resets, &partition_ids)
+}
+
+/// Go `resetAnalyzeOptionsForPartitions`: clears the options an ANALYZE of the
+/// whole table reset from the partitions' own rows. Dynamic pruning saves only
+/// the table's row, but the partitions' would apply again under static pruning.
+fn reset_analyze_options_for_partitions(
+    stats_pool: &dyn StatsSessionPool,
+    resets: &AnalyzeResets,
+    partition_ids: &[i64],
+) -> Result<(), SqlQueryError> {
+    let columns = [
+        (AnalyzeOptionType::NumSamples, "sample_num=DEFAULT"),
+        (AnalyzeOptionType::SampleRate, "sample_rate=DEFAULT"),
+        (AnalyzeOptionType::NumBuckets, "buckets=DEFAULT"),
+        (AnalyzeOptionType::NumTopN, "topn=DEFAULT"),
+        (AnalyzeOptionType::NdvRate, "ndv_rate=DEFAULT"),
+    ]
+    .into_iter()
+    .filter(|(opt_type, _)| resets.contains(opt_type))
+    .map(|(_, column)| column)
+    .collect::<Vec<_>>();
+    if columns.is_empty() || partition_ids.is_empty() {
+        return Ok(());
+    }
+    let ids = partition_ids.iter().map(i64::to_string).collect::<Vec<_>>();
+    let sql = format!(
+        "UPDATE mysql.analyze_options SET {} WHERE table_id IN ({})",
+        columns.join(","),
+        ids.join(",")
+    );
+    stats_pool.call_with_sctx(
+        &mut |sctx| tidb_stats_handle_util::exec_rows(sctx, &sql, &[]).map(|_| ()),
         &[],
     )
 }

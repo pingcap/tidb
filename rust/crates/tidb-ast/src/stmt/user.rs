@@ -14,7 +14,7 @@
 
 //! User/security DDL payloads with source-fixed option ordering.
 
-use crate::util::{back_quote, escape_string_literal};
+use crate::util::{back_quote, double_quotes};
 
 /// A user/role account identity or the `CURRENT_USER` pseudo-user.
 #[derive(Debug, Clone, PartialEq)]
@@ -58,13 +58,16 @@ impl CreateUserAuth {
         match self {
             Self::By(password) => {
                 out.push_str("IDENTIFIED BY '");
-                out.push_str(&escape_string_literal(password));
+                out.push_str(&double_quotes(password));
                 out.push('\'');
             }
             Self::With { plugin, credential } => {
-                out.push_str("IDENTIFIED WITH '");
-                out.push_str(&escape_string_literal(plugin));
-                out.push('\'');
+                out.push_str("IDENTIFIED");
+                if !plugin.is_empty() {
+                    out.push_str(" WITH '");
+                    out.push_str(&double_quotes(plugin));
+                    out.push('\'');
+                }
                 if let Some(credential) = credential {
                     credential.restore_into(out);
                 }
@@ -91,7 +94,7 @@ impl CreateUserCredential {
         let value = match self {
             Self::By(value) | Self::As(value) => value,
         };
-        out.push_str(&escape_string_literal(value));
+        out.push_str(&double_quotes(value));
         out.push('\'');
     }
 }
@@ -273,7 +276,7 @@ impl CreateUserCommentOrAttribute {
             Self::Comment(value) | Self::Attribute(value) => value,
         };
         out.push('\'');
-        out.push_str(&escape_string_literal(value));
+        out.push_str(&double_quotes(value));
         out.push('\'');
     }
 }
@@ -319,7 +322,7 @@ impl AlterUserTlsOption {
                     Self::None | Self::Ssl | Self::X509 => unreachable!(),
                 });
                 out.push_str(" '");
-                out.push_str(&escape_string_literal(value));
+                out.push_str(&double_quotes(value));
                 out.push('\'');
             }
         }
@@ -416,7 +419,7 @@ impl AlterUserStmt {
         }
         if let Some(password) = &self.user_function_auth {
             out.push_str("USER() IDENTIFIED BY '");
-            out.push_str(&crate::util::escape_string_literal(password));
+            out.push_str(&crate::util::double_quotes(password));
             out.push('\'');
             if let Some(option) = self.user_function_dual_password {
                 out.push(' ');

@@ -156,7 +156,7 @@ impl DatabaseOption {
             }
             Self::Encryption(value) => {
                 out.push_str("ENCRYPTION = '");
-                out.push_str(&crate::util::escape_string_literal(value));
+                out.push_str(&crate::util::double_quotes(value));
                 out.push('\'');
             }
             Self::PlacementPolicy(name) => {
@@ -177,7 +177,7 @@ impl DatabaseOption {
                             out.push_str(", ");
                         }
                         out.push('\'');
-                        out.push_str(&crate::util::escape_string_literal(label));
+                        out.push_str(&crate::util::double_quotes(label));
                         out.push('\'');
                     }
                 }

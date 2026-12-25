@@ -2560,7 +2560,7 @@ fn rejected_statements_answer_with_go_codes_and_messages() {
         // `EvalSimpleAst`, against no columns: a column it names is unknown
         // whether or not the table has it.
         (
-            "CREATE TABLE q1 (x INT, y INT DEFAULT (x + 1))",
+            "CREATE TABLE q1 (x INT, y INT DEFAULT (`x`))",
             1054,
             "Unknown column 'x' in 'expression'",
         ),
@@ -2570,20 +2570,20 @@ fn rejected_statements_answer_with_go_codes_and_messages() {
             "Unknown column 'x' in 'expression'",
         ),
         (
-            "ALTER TABLE pt ADD COLUMN z INT DEFAULT (a + 1)",
+            "ALTER TABLE pt ADD COLUMN z INT DEFAULT (a)",
             1054,
             "Unknown column 'a' in 'expression'",
         ),
-        // Go `expressionRewriter.requirePlanCtx` with no plan.
+        // The grammar's `BuiltinFunction` rule takes no variable or subquery.
         (
             "CREATE TABLE q4 (a INT DEFAULT (@@max_connections))",
-            1105,
-            "planCtx is required when rewriting node: '*ast.VariableExpr', accessing system variable requires plan context",
+            1064,
+            "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 49 near \"@@max_connections))\" ",
         ),
         (
             "CREATE TABLE q6 (a INT DEFAULT ((SELECT 1)))",
-            1105,
-            "planCtx is required when rewriting node: '*ast.SubqueryExpr'",
+            1064,
+            "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 39 near \"SELECT 1)))\" ",
         ),
         (
             "ALTER TABLE ge ADD COLUMN cc INT, AUTO_ID_CACHE = 10",

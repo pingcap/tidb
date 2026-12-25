@@ -20,28 +20,14 @@
 //! This leaf preserves that creation-side contract without leaking ALTER's
 //! target vocabulary into it.
 
-use crate::util::back_quote;
-
-use super::SplitOption;
-
-/// The keyspace selected by a creation-side split option.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CreateTableSplitTarget {
-    /// The new table's record keyspace. Go's canonical restore emits no
-    /// additional target words for this implicit/default form.
-    Table,
-    /// The new table's primary-index keyspace.
-    PrimaryKey,
-    /// A named secondary-index keyspace.
-    Index(String),
-}
+use super::{SplitOption, SplitTarget};
 
 /// One `SPLIT [REGION] [TABLE|PRIMARY KEY|INDEX name] <split-option>` on a
 /// `CREATE TABLE` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateTableSplit {
     /// The table, primary-key, or secondary-index keyspace to split.
-    pub target: CreateTableSplitTarget,
+    pub target: SplitTarget,
     /// The shared point/range boundary payload. Only this value grammar is
     /// common with standalone and ALTER split statements.
     pub option: SplitOption,
@@ -50,50 +36,12 @@ pub struct CreateTableSplit {
 impl CreateTableSplit {
     pub(crate) fn restore_into(&self, out: &mut String) {
         out.push_str("SPLIT ");
-        match &self.target {
-            CreateTableSplitTarget::Table => {}
-            CreateTableSplitTarget::PrimaryKey => out.push_str("PRIMARY KEY "),
-            CreateTableSplitTarget::Index(name) => {
-                out.push_str("INDEX ");
-                out.push_str(&back_quote(name));
-                out.push(' ');
-            }
-        }
+        self.target.restore_into(out);
         self.option.restore_into(out);
     }
 }
 
 // BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
-
-impl crate::Visitable for CreateTableSplitTarget {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Table => {}
-            Self::PrimaryKey => {}
-            Self::Index(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Table => {}
-            Self::PrimaryKey => {}
-            Self::Index(field_0) => {
-                let _ = field_0;
-            }
-        }
-        visitor.leave(self)
-    }
-}
 
 impl crate::Visitable for CreateTableSplit {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
@@ -133,7 +81,7 @@ impl crate::Visitable for CreateTableSplit {
 #[cfg(test)]
 mod tests {
     use crate::{
-        CreateTableSplit, CreateTableSplitTarget, CreateTableStmt, CreateTableTemporary, Expr,
+        CreateTableSplit, CreateTableStmt, CreateTableTemporary, Expr,
         SplitOption,
     };
 
@@ -152,11 +100,11 @@ mod tests {
             partitioning: None,
             splits: vec![
                 CreateTableSplit {
-                    target: CreateTableSplitTarget::Table,
+                    target: crate::SplitTarget::Table,
                     option: SplitOption::By(vec![vec![Expr::Int("1".into())]]),
                 },
                 CreateTableSplit {
-                    target: CreateTableSplitTarget::Index("idx".to_owned()),
+                    target: crate::SplitTarget::Index("idx".to_owned()),
                     option: SplitOption::Between {
                         lower: vec![Expr::Int("2".into())],
                         upper: vec![Expr::Int("3".into())],

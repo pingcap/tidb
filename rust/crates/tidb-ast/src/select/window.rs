@@ -16,7 +16,7 @@
 
 use super::*;
 
-/// A window function's `(PARTITION BY expr, ... ORDER BY expr [ASC|DESC],
+/// A window function's `(PARTITION BY expr [ASC|DESC], ... ORDER BY expr [ASC|DESC],
 /// ... [ROWS ...])` specification. `partition_by`/`order_by` are both
 /// optional (empty `OVER ()` computes over the whole relation in scan
 /// order); `frame` is likewise optional (`None` means the default
@@ -31,8 +31,8 @@ use super::*;
 /// function names at the AST level.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct WindowSpec {
-    /// The `PARTITION BY` expressions, empty if unwritten.
-    pub partition_by: Vec<Expr>,
+    /// The `PARTITION BY` items, empty if unwritten.
+    pub partition_by: Vec<OrderItem>,
     /// The `ORDER BY` items, empty if unwritten.
     pub order_by: Vec<OrderItem>,
     /// The explicit frame clause, if written.
@@ -133,11 +133,11 @@ pub(crate) fn restore_window_def(def: &WindowDef, out: &mut String, context: &Re
     if !def.spec.partition_by.is_empty() {
         out.push_str(sep);
         out.push_str("PARTITION BY ");
-        for (i, e) in def.spec.partition_by.iter().enumerate() {
+        for (i, item) in def.spec.partition_by.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }
-            e.restore_into_with_context(out, context);
+            item.restore_into_with_context(out, context);
         }
         sep = " ";
     }

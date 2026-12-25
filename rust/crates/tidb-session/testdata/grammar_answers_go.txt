@@ -1,0 +1,121 @@
+## geometry_columns
+create table t (a int, g geometry)
+=> ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
+create table t (a int, g point)
+=> ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
+create table t (a int, g linestring)
+=> ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
+create table t (a int, g polygon)
+=> ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
+create table t (a int, g multipoint)
+=> ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
+create table t (a int, g multilinestring)
+=> ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
+create table t (a int, g multipolygon)
+=> ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
+create table t (a int, g geometrycollection)
+=> ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
+create table t (a int, g geomcollection)
+=> ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
+create table t (g point not null srid 4326)
+=> ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
+create table t (g geometry as (null) stored srid 0)
+=> ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
+create table t (g point default 1)
+=> ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
+create table t (g point default 'abc')
+=> ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
+create table t (g point default x'00')
+=> ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
+create table t (g point default (1))
+=> ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
+create table t (a int srid 4326)
+=> ERR 1221 Incorrect usage of SRID and non-geometry column
+create table t (a varchar(10) not null srid 0)
+=> ERR 1221 Incorrect usage of SRID and non-geometry column
+create table t (g point not null srid 4326, spatial key sk (g))
+=> ERR 8200 SPATIAL index is not supported
+create table t (g geometry not null, spatial index (g))
+=> ERR 8200 SPATIAL index is not supported
+create table t (g geometry not null, spatial (g))
+=> ERR 8200 SPATIAL index is not supported
+create table t (a int, b int)
+alter table t add column g point
+=> ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
+alter table t add column g geometry srid 4326
+=> ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
+alter table t add column c int srid 0
+=> ERR 1221 Incorrect usage of SRID and non-geometry column
+alter table t modify column a point
+=> ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
+alter table t modify column a multipolygon
+=> ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
+alter table t change column a g geomcollection srid 0
+=> ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
+alter table t modify column a int srid 4326
+=> ERR 1221 Incorrect usage of SRID and non-geometry column
+alter table t change column a c bigint srid 0
+=> ERR 1221 Incorrect usage of SRID and non-geometry column
+alter table t add column c int, modify column b int srid 0
+=> ERR 1221 Incorrect usage of SRID and non-geometry column
+alter table t add spatial index sk (a)
+=> ERR 8200 SPATIAL index is not supported
+create spatial index sk on t (a)
+=> ERR 8200 SPATIAL index is not supported
+select column_name, data_type from information_schema.columns where table_schema = 'test' and table_name = 't' order by ordinal_position
+=> RS a|int;b|int
+select cast(0x00000000010100000000000000000000000000000000000000 as point)
+=> ERR 1235 This version of TiDB doesn't yet support 'spatial type casts'
+select convert(0x00, multipolygon)
+=> ERR 1235 This version of TiDB doesn't yet support 'spatial type casts'
+select cast('[]' as point array)
+=> ERR 1235 This version of TiDB doesn't yet support 'spatial type casts'
+select json_sum_crc32('[]' as point array)
+=> ERR 1235 This version of TiDB doesn't yet support 'spatial type casts'
+select point(1, 2)
+=> ERR 1305 FUNCTION test.point does not exist
+create table t2 (p point srid 4294967296)
+=> ERR 1690 SRID value is out of range in 'SRID'
+create table t2 (p point srid 0x100000000)
+=> ERR 1690 SRID value is out of range in 'SRID'
+create table geometry (geometry int, point int, srid int)
+insert into geometry values (1, 2, 3)
+select geometry, point, srid from geometry
+=> RS 1|2|3
+## statistics_extended_columns
+create table t (a int, b int)
+alter table t add stats_extended s correlation(t.a, b)
+=> ERR 1105 Extended statistics feature has been removed
+show affinity
+=> RS 
+show binding_cache status like 'a'
+=> RS 
+drop stats t, t global
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 22 near "global" 
+## words_added_to_the_grammar
+create table t (auto int, async int, fast int, result int, output int, `return` int)
+insert into t values (1, 2, 3, 4, 5, 6)
+select auto, async, fast, result, output, `return` from t
+=> RS 1|2|3|4|5|6
+select return from t
+=> RS 6
+create table alert (compare int, complete int, delta int, immediate int, materialized int, operate int, place int, transitions int, views int)
+select compare, views from alert
+=> RS 
+select count(*) from information_schema.keywords
+=> RS 719
+select * from information_schema.keywords where word in ('AUTO', 'RETURN', 'SRID', 'POINT', 'SPATIAL') order by word
+=> RS AUTO|0;POINT|0;RETURN|0;SPATIAL|1;SRID|0
+## binary_password_hashes
+create user gha identified with 'caching_sha2_password' as 0xff24410030
+=> ERR 1827 The password hash doesn't have the expected format. Check if the correct password algorithm is being used with the PASSWORD() function.
+create user gha identified with 'caching_sha2_password' as 0x24412430303524FF62636465666768696A6B6C6D6E6F707172737430313233343536373839303132333435363738393031323334353637383930313233343536373839303132
+create user ghb identified with 'mysql_native_password' as 0x2A323437304330433036444545343246443136313842423939303035414443413245433944314531FF
+select user, hex(authentication_string) from mysql.user where user like 'gh_' order by user
+=> RS gha|244124303035243F62636465666768696A6B6C6D6E6F707172737430313233343536373839303132333435363738393031323334353637383930313233343536373839303132;ghb|2A3234373043304330364445453432464431363138424239393030354144434132454339443145313F
+## empty_foreign_key_names
+create table p (a int primary key)
+create table t (a int, foreign key ``(a) references p(a))
+=> ERR 1280 Incorrect index name ''
+create table t (a int, constraint `` foreign key (a) references p(a))
+=> ERR 1280 Incorrect index name ''

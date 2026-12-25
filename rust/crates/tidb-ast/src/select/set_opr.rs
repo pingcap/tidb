@@ -30,9 +30,6 @@ pub struct SetOprStmt {
     /// in source parentheses. A tail written after them makes a set operation
     /// of one term, this statement.
     pub is_in_braces: bool,
-    /// Go `WithBeforeBraces`: the `WITH` clause was written before the
-    /// statement's parentheses rather than inside them.
-    pub with_before_braces: bool,
     /// The terms; the first has `op == None`, each later term carries the
     /// operator that joins it to the accumulated result.
     pub terms: Vec<SetOprTerm>,
@@ -44,12 +41,6 @@ pub struct SetOprStmt {
 
 impl SetOprStmt {
     pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
-        // Go `SetOprStmt.Restore`: the WITH clause goes on the side of the
-        // parentheses it was written on.
-        let with_inside_braces = self.is_in_braces && !self.with_before_braces;
-        if with_inside_braces {
-            out.push('(');
-        }
         let scoped_context = self
             .with
             .as_ref()
@@ -58,7 +49,7 @@ impl SetOprStmt {
             out.push(' ');
         }
         let context = scoped_context.as_ref().unwrap_or(context);
-        if self.is_in_braces && !with_inside_braces {
+        if self.is_in_braces {
             out.push('(');
         }
         for term in &self.terms {
@@ -195,7 +186,6 @@ impl crate::Visitable for SetOprStmt {
         let Self {
             with,
             is_in_braces,
-            with_before_braces,
             terms,
             order_by,
             limit,
@@ -222,7 +212,6 @@ impl crate::Visitable for SetOprStmt {
         }
         let _ = with;
         let _ = is_in_braces;
-        let _ = with_before_braces;
         let _ = terms;
         let _ = order_by;
         let _ = limit;
@@ -236,7 +225,6 @@ impl crate::Visitable for SetOprStmt {
         let Self {
             with,
             is_in_braces,
-            with_before_braces,
             terms,
             order_by,
             limit,
@@ -263,7 +251,6 @@ impl crate::Visitable for SetOprStmt {
         }
         let _ = with;
         let _ = is_in_braces;
-        let _ = with_before_braces;
         let _ = terms;
         let _ = order_by;
         let _ = limit;

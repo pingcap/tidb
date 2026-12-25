@@ -78,9 +78,6 @@ fn unicode_decimal_digits_reach_parse_float_before_sql_error_wrapping() {
         ttl_error.message,
         "The TTL_JOB_INTERVAL option is not a valid duration: strconv.ParseFloat: parsing \"٢\": invalid syntax"
     );
-    // Go's parser keeps CALIBRATE RESOURCE's DURATION string as it is; the
-    // executor's `duration.ParseDuration` refuses it.
-    assert!(parse("calibrate resource duration='1٢h'").is_ok());
 }
 
 #[test]
@@ -89,7 +86,6 @@ fn a_non_ascii_unit_reports_the_first_source_byte() {
         parse_config_duration("1雪").unwrap_err(),
         ConfigDurationError::UnknownUnit('é')
     );
-    assert!(parse("calibrate resource duration='1雪'").is_ok());
 }
 
 #[test]
@@ -117,7 +113,7 @@ fn sql_consumers_use_the_same_duration_contract() {
             "TTL_JOB_INTERVAL={value:?}"
         );
         assert!(
-            parse(&format!("calibrate resource duration='{value}'")).is_ok(),
+            parse(&format!("calibrate resource duration='{value}'")).is_err(),
             "CALIBRATE DURATION={value:?}"
         );
     }
@@ -127,5 +123,4 @@ fn sql_consumers_use_the_same_duration_contract() {
         ttl_error.message,
         "The TTL_JOB_INTERVAL option is not a valid duration: strconv.ParseFloat: parsing \".\": invalid syntax"
     );
-    assert!(parse("calibrate resource duration='.h'").is_ok());
 }

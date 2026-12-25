@@ -17,7 +17,7 @@
 use tidb_ast::{FlushLogType, FlushStmt, FlushStmtType};
 use tidb_lexer::kw;
 
-use crate::{is_ident_like_name, PResult, Parser};
+use crate::{is_identifier, PResult, Parser};
 
 impl<'sql> Parser<'sql> {
     pub(crate) fn parse_flush(&mut self) -> PResult<FlushStmt> {
@@ -48,11 +48,11 @@ impl<'sql> Parser<'sql> {
         } else if self.is_kw(kw::TABLE) || self.is_kw(kw::TABLES) {
             self.advance();
             let mut tables = Vec::new();
-            if !self.is_kw(kw::WITH) && is_ident_like_name(self.peek()) {
-                tables.push(self.parse_ident_like_name_path()?);
+            if is_identifier(self.peek()) || self.is_op("*") {
+                tables.push(self.parse_table_name_path()?);
                 while self.is_op(",") {
                     self.advance();
-                    tables.push(self.parse_ident_like_name_path()?);
+                    tables.push(self.parse_table_name_path()?);
                 }
             }
             let read_lock = if self.is_kw(kw::WITH) {
@@ -67,15 +67,7 @@ impl<'sql> Parser<'sql> {
         } else if self.is_kw(kw::TIDB) {
             self.advance();
             self.expect_kw(kw::PLUGINS)?;
-            let mut plugins = Vec::new();
-            if is_ident_like_name(self.peek()) {
-                plugins.push(self.parse_ident_like_name()?);
-                while self.is_op(",") {
-                    self.advance();
-                    plugins.push(self.parse_ident_like_name()?);
-                }
-            }
-            FlushStmtType::TiDbPlugins(plugins)
+            FlushStmtType::TiDbPlugins(self.parse_identifier_list()?)
         } else if self.is_kw(kw::HOSTS) {
             self.advance();
             FlushStmtType::Hosts

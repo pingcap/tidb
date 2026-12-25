@@ -404,7 +404,7 @@ impl Join {
                 if i > 0 {
                     out.push(',');
                 }
-                crate::util::push_name_path(out, name);
+                crate::expr::restore_path_with_context(name, out, context);
             }
             out.push(')');
         }

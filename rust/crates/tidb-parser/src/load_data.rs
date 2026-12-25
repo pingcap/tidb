@@ -18,7 +18,7 @@ use tidb_ast::{
     ColumnOrUserVar, LoadDataFields, LoadDataLines, LoadDataOnDuplicate, LoadDataOption,
     LoadDataStmt,
 };
-use tidb_charset::known_charset_name;
+use tidb_hack::raw_bytes;
 use tidb_lexer::kw;
 use tidb_lexer::TokenKind;
 
@@ -67,99 +67,54 @@ impl<'sql> Parser<'sql> {
         }
         self.expect_kw(kw::INTO)?;
         self.expect_kw(kw::TABLE)?;
-        let table = self.parse_name_path()?;
+        let table = self.parse_table_name()?;
 
+        // Go `CharsetOpt`.
         let charset = if self.is_kw(kw::CHARACTER) {
             self.advance();
             self.expect_kw(kw::SET)?;
-            let name = self.parse_charset_name()?;
-            Some(
-                known_charset_name(&name)
-                    .map(str::to_owned)
-                    .ok_or_else(|| self.err_here("unknown LOAD DATA character set"))?,
-            )
+            Some(self.parse_charset_name()?)
         } else {
             None
         };
 
-        let mut fields = LoadDataFields::default();
-        let mut lines = LoadDataLines::default();
-        loop {
-            if self.is_kw(kw::FIELDS) || self.is_kw(kw::COLUMNS) {
-                self.advance();
-                fields = self.parse_fields_clause(true)?;
-            } else if self.is_kw(kw::LINES) {
-                self.advance();
-                lines = self.parse_lines_clause()?;
-            } else {
-                break;
-            }
-        }
-
-        let ignore_lines = if self.is_kw(kw::IGNORE) && self.peek_n(1).kind == TokenKind::IntLit {
+        let fields = if self.is_kw(kw::FIELDS) || self.is_kw(kw::COLUMNS) {
             self.advance();
-            let number = self
-                .bump()
-                .text
-                .parse::<u64>()
-                .map_err(|_| self.err_here("LOAD DATA IGNORE line count is out of range"))?;
+            self.parse_fields_clause()?
+        } else {
+            LoadDataFields::default()
+        };
+        let lines = if self.is_kw(kw::LINES) {
+            self.advance();
+            self.parse_lines_clause()?
+        } else {
+            LoadDataLines::default()
+        };
+
+        let ignore_lines = if self.is_kw(kw::IGNORE) {
+            self.advance();
+            let number = self.parse_length_num()?;
             self.expect_kw(kw::LINES)?;
             Some(number)
         } else {
             None
         };
 
-        let columns_and_user_vars = if self.is_op("(") {
-            self.advance();
-            let mut columns = Vec::new();
-            while !self.is_op(")") {
-                if self.peek().kind == TokenKind::UserVar {
-                    let token = self.bump();
-                    let Some(name) = token.text.strip_prefix('@') else {
-                        return Err(self.err_here("expected LOAD DATA user variable"));
-                    };
-                    if name.starts_with('@') {
-                        return Err(self.err_here("expected a single-@ LOAD DATA user variable"));
-                    }
-                    columns.push(ColumnOrUserVar::UserVar(self.decode_at_name(&token.text)));
-                } else {
-                    columns.push(ColumnOrUserVar::Column(self.parse_name_or_keyword()?));
-                }
-                if self.is_op(",") {
-                    self.advance();
-                } else {
-                    break;
-                }
-            }
-            self.expect_op(")")?;
-            columns
-        } else {
-            Vec::new()
-        };
+        let columns_and_user_vars = self.parse_columns_and_user_vars()?;
 
         let column_assignments = if self.is_kw(kw::SET) {
             self.advance();
-            let mut assignments = vec![self.parse_assignment(true)?];
+            let mut assignments = vec![self.parse_load_data_set_item()?];
             while self.is_op(",") {
                 self.advance();
-                assignments.push(self.parse_assignment(true)?);
+                assignments.push(self.parse_load_data_set_item()?);
             }
             assignments
         } else {
             Vec::new()
         };
 
-        let options = if self.is_kw(kw::WITH) {
-            self.advance();
-            let mut options = vec![self.parse_load_data_option()?];
-            while self.is_op(",") {
-                self.advance();
-                options.push(self.parse_load_data_option()?);
-            }
-            options
-        } else {
-            Vec::new()
-        };
+        let options = self.parse_load_data_options()?;
 
         Ok(LoadDataStmt {
             low_priority,
@@ -178,17 +133,19 @@ impl<'sql> Parser<'sql> {
         })
     }
 
-    pub(crate) fn parse_fields_clause(&mut self, load_data_mode: bool) -> PResult<LoadDataFields> {
+    pub(crate) fn parse_fields_clause(&mut self) -> PResult<LoadDataFields> {
         let mut fields = LoadDataFields::default();
+        let start = self.pos;
         loop {
             if self.is_kw(kw::TERMINATED) {
                 self.advance();
                 self.expect_kw(kw::BY)?;
                 fields.terminated = Some(self.parse_load_string_value()?);
-            } else if self.is_kw(kw::OPTIONALLY) {
+            } else if self.is_kw(kw::OPTIONALLY) && self.is_kw_at(1, kw::ENCLOSED) && self.is_kw_at(2, kw::BY) {
+                // One token to Go's scanner.
                 self.advance();
-                self.expect_kw(kw::ENCLOSED)?;
-                self.expect_kw(kw::BY)?;
+                self.advance();
+                self.advance();
                 let value = self.parse_load_string_value()?;
                 self.validate_load_field_separator(&value)?;
                 fields.enclosed = Some(value);
@@ -199,24 +156,27 @@ impl<'sql> Parser<'sql> {
                 let value = self.parse_load_string_value()?;
                 self.validate_load_field_separator(&value)?;
                 fields.enclosed = Some(value);
+                fields.optionally_enclosed = false;
             } else if self.is_kw(kw::ESCAPED) {
                 self.advance();
                 self.expect_kw(kw::BY)?;
                 let value = self.parse_load_string_value()?;
                 self.validate_load_field_separator(&value)?;
                 fields.escaped = Some(value);
-            } else if load_data_mode && self.is_kw(kw::DEFINED) {
+            } else if self.is_kw(kw::DEFINED) {
                 self.advance();
                 self.expect_kw(kw::NULL)?;
                 self.expect_kw(kw::BY)?;
                 fields.defined_null_by = Some(self.parse_load_string_value()?);
-                if self.is_kw(kw::OPTIONALLY) {
+                // Not the start of `OPTIONALLY ENCLOSED BY`.
+                fields.null_optionally_enclosed =
+                    self.is_kw(kw::OPTIONALLY) && !self.is_kw_at(2, kw::BY);
+                if fields.null_optionally_enclosed {
                     self.advance();
-                    if self.is_kw(kw::ENCLOSED) {
-                        self.advance();
-                    }
-                    fields.null_optionally_enclosed = true;
+                    self.expect_kw(kw::ENCLOSED)?;
                 }
+            } else if self.pos == start {
+                return Err(self.err_here("expected a FIELDS item"));
             } else {
                 break;
             }
@@ -226,38 +186,71 @@ impl<'sql> Parser<'sql> {
 
     pub(crate) fn parse_lines_clause(&mut self) -> PResult<LoadDataLines> {
         let mut lines = LoadDataLines::default();
-        loop {
-            if self.is_kw(kw::STARTING) {
-                self.advance();
-                self.expect_kw(kw::BY)?;
-                lines.starting = Some(self.parse_load_string_value()?);
-            } else if self.is_kw(kw::TERMINATED) {
-                self.advance();
-                self.expect_kw(kw::BY)?;
-                lines.terminated = Some(self.parse_load_string_value()?);
-            } else {
-                break;
-            }
+        if self.is_kw(kw::STARTING) {
+            self.advance();
+            self.expect_kw(kw::BY)?;
+            lines.starting = Some(self.parse_load_string_value()?);
+        }
+        if self.is_kw(kw::TERMINATED) {
+            self.advance();
+            self.expect_kw(kw::BY)?;
+            lines.terminated = Some(self.parse_load_string_value()?);
         }
         Ok(lines)
     }
 
-    fn parse_load_data_option(&mut self) -> PResult<LoadDataOption> {
-        let token = self.peek().clone();
-        if !matches!(token.kind, TokenKind::Ident | TokenKind::Keyword) {
-            return Err(self.err_here("expected LOAD DATA option name"));
+    /// Go `ColumnNameOrUserVarListOptWithBrackets`.
+    pub(crate) fn parse_columns_and_user_vars(&mut self) -> PResult<Vec<ColumnOrUserVar>> {
+        let mut columns = Vec::new();
+        if !self.is_op("(") {
+            return Ok(columns);
         }
         self.advance();
-        let value = if self.is_op("=") || self.is_op(":=") {
+        if !self.is_op(")") {
+            loop {
+                columns.push(if self.at_user_variable() {
+                    ColumnOrUserVar::UserVar(self.bumped_at_name())
+                } else {
+                    ColumnOrUserVar::Column(self.parse_column_name()?)
+                });
+                if !self.is_op(",") {
+                    break;
+                }
+                self.advance();
+            }
+        }
+        self.expect_op(")")?;
+        Ok(columns)
+    }
+
+    /// Go `LoadDataOptionListOpt`.
+    pub(crate) fn parse_load_data_options(&mut self) -> PResult<Vec<LoadDataOption>> {
+        let mut options = Vec::new();
+        if !self.is_kw(kw::WITH) {
+            return Ok(options);
+        }
+        loop {
+            self.advance();
+            options.push(self.parse_load_data_option()?);
+            if !self.is_op(",") {
+                return Ok(options);
+            }
+        }
+    }
+
+    /// Go `LoadDataOption`: the name is a word that is no keyword.
+    fn parse_load_data_option(&mut self) -> PResult<LoadDataOption> {
+        if self.peek().kind != TokenKind::Ident {
+            return Err(self.err_here("expected an option name"));
+        }
+        let name = self.parse_identifier()?.to_ascii_lowercase();
+        let value = if self.is_op("=") {
             self.advance();
             Some(self.parse_import_signed_literal()?)
         } else {
             None
         };
-        Ok(LoadDataOption {
-            name: token.text.to_ascii_lowercase(),
-            value,
-        })
+        Ok(LoadDataOption { name, value })
     }
 
     fn parse_load_string_literal(&mut self) -> PResult<String> {
@@ -276,22 +269,13 @@ impl<'sql> Parser<'sql> {
                 self.advance();
                 Ok(self.decode_string(&token.text))
             }
-            TokenKind::HexLit => {
-                self.advance();
-                decode_load_hex_literal(&token.text)
-                    .ok_or_else(|| self.err_here("invalid LOAD DATA hex delimiter"))
-            }
-            TokenKind::BitLit => {
-                self.advance();
-                decode_load_bit_literal(&token.text)
-                    .ok_or_else(|| self.err_here("invalid LOAD DATA bit delimiter"))
-            }
+            TokenKind::HexLit | TokenKind::BitLit => Ok(self.bumped_binary_string()),
             _ => Err(self.err_here("expected LOAD DATA string value")),
         }
     }
 
     fn validate_load_field_separator(&self, value: &str) -> PResult<()> {
-        if value != "\\" && value.len() > 1 {
+        if raw_bytes::str_to_bytes(value).len() > 1 {
             return Err(self.err_coded(
                 &crate::parser_errors::ERR_WRONG_FIELD_TERMINATORS,
                 "Field separator argument is not what is expected; check the manual",
@@ -299,49 +283,4 @@ impl<'sql> Parser<'sql> {
         }
         Ok(())
     }
-}
-
-/// Decodes Go's `ast.BinaryLiteral.ToString()` result for `X'..'` / `0x..`.
-fn decode_load_hex_literal(text: &str) -> Option<String> {
-    let digits = text
-        .strip_prefix("0x")
-        .or_else(|| text.strip_prefix("0X"))
-        .map(str::to_owned)
-        .unwrap_or_else(|| text[1..].trim_matches('\'').to_owned());
-    let digits = if digits.len().is_multiple_of(2) {
-        digits
-    } else {
-        format!("0{digits}")
-    };
-    let bytes: Option<Vec<u8>> = (0..digits.len())
-        .step_by(2)
-        .map(|offset| u8::from_str_radix(&digits[offset..offset + 2], 16).ok())
-        .collect();
-    String::from_utf8(bytes?).ok()
-}
-
-/// Decodes Go's `ast.BinaryLiteral.ToString()` result for `B'..'` / `0b..`.
-fn decode_load_bit_literal(text: &str) -> Option<String> {
-    let bits = text
-        .strip_prefix("0b")
-        .or_else(|| text.strip_prefix("0B"))
-        .map(str::to_owned)
-        .unwrap_or_else(|| text[1..].trim_matches('\'').to_owned());
-    if bits.is_empty() || bits.bytes().any(|byte| byte != b'0' && byte != b'1') {
-        return None;
-    }
-    let padding = (8 - bits.len() % 8) % 8;
-    let padded = format!("{}{}", "0".repeat(padding), bits);
-    let bytes: Option<Vec<u8>> = padded
-        .as_bytes()
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|chunk| {
-            std::str::from_utf8(chunk)
-                .ok()
-                .and_then(|digits| u8::from_str_radix(digits, 2).ok())
-        })
-        .collect();
-    String::from_utf8(bytes?).ok()
 }

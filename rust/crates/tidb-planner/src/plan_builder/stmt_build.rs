@@ -825,8 +825,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .table_info
             .clone()
             .ok_or_else(|| PlanError::internal("DISTRIBUTE TABLE target has no table info"))?;
-        let rule = node.rule.clone().unwrap_or_default();
-        let engine = node.engine.clone().unwrap_or_default();
+        let rule = node.rule.clone();
+        let engine = node.engine.clone();
         if !RULE_LIST.contains(&rule.as_str()) {
             return Err(wrong("rule must be leader-scatter, peer-scatter or learner-scatter"));
         }
@@ -842,7 +842,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             partition_names: node.partitions.iter().map(|name| tidb_ast::CiString::new(name.as_str())).collect(),
             engine,
             rule,
-            timeout: node.timeout.clone().unwrap_or_default(),
+            timeout: node.timeout.clone(),
         })))
     }
 

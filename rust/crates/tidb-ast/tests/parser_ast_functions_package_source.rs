@@ -149,7 +149,7 @@ fn rank_over_partition_a_with_arg(arg: Expr) -> Expr {
         WindowOver::def(WindowDef {
             base: None,
             spec: WindowSpec {
-                partition_by: vec![column(&["a"])],
+                partition_by: vec![OrderItem { expr: column(&["a"]), desc: false }],
                 order_by: Vec::new(),
                 frame: None,
             },
@@ -661,7 +661,7 @@ fn aggregate_func_expr_restore() {
 #[test]
 fn window_func_expr_restore() {
     let partition_a_spec = || WindowSpec {
-        partition_by: vec![column(&["a"])],
+        partition_by: vec![OrderItem { expr: column(&["a"]), desc: false }],
         order_by: Vec::new(),
         frame: None,
     };

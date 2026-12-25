@@ -154,7 +154,7 @@ pub struct GrantPrivilege {
     /// Go-restored uppercase privilege spelling, including dynamic privileges.
     pub name: String,
     /// Optional column list attached to this privilege.
-    pub columns: Vec<String>,
+    pub columns: Vec<crate::NamePath>,
     /// Whether Go parsed this privilege through its identifier-only
     /// `ExtendedPriv` branch. Keeping the distinction typed lets REVOKE
     /// accept dynamic privileges without widening role or special no-`ON`
@@ -171,7 +171,7 @@ impl GrantPrivilege {
                 if index != 0 {
                     out.push(',');
                 }
-                out.push_str(&crate::util::back_quote(column));
+                crate::util::push_name_path(out, column);
             }
             out.push(')');
         }

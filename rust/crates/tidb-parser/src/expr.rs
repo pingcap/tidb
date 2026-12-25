@@ -36,17 +36,16 @@ use tidb_ast::{
     GetFormatSelector, IsTarget, MatchModifier, SysVarScope, TrimDirection, UnaryOp,
     WeightStringType, WindowDef, WindowFrame, WindowOver, WindowSpec,
 };
-use tidb_charset::{collation_name, known_charset_name};
 use tidb_lexer::kw;
 use tidb_lexer::{canonical_legacy_charset, TokenKind};
 
 use crate::{prec, PResult, Parser};
 
 mod func;
-use func::{is_datetime_precision_func, is_scalar_kw_func};
+use func::Interval;
+mod keyword;
 mod predicate;
 mod window;
-use window::{agg_canonical, window_func_canonical};
 
 impl<'sql> Parser<'sql> {
     pub(crate) fn parse_expr(&mut self, min_prec: u8) -> PResult<Expr> {
@@ -63,8 +62,28 @@ impl<'sql> Parser<'sql> {
         // may take it as its left operand: `1 in (1) + 1` is no sum, a
         // predicate being no BitExpr. Under HIGH_NOT_PRECEDENCE, NOT is `!`, a
         // SimpleExpr.
-        let mut level = if self.is_kw(kw::NOT) && !self.high_not_precedence { prec::NOT } else { u8::MAX };
-        let mut left = self.parse_prefix(min_prec)?;
+        let (left, level) = match self.peek().keyword {
+            kw::NOT if !self.high_not_precedence => (self.parse_prefix(min_prec)?, prec::NOT),
+            kw::MATCH => (self.parse_prefix(min_prec)?, prec::NOT),
+            kw::INTERVAL => match self.parse_interval(min_prec >= prec::UNARY)? {
+                Interval::Call(call) => (call, u8::MAX),
+                Interval::Value(interval) => (self.parse_interval_plus(interval)?, prec::ADD_SUB),
+            },
+            _ => {
+                let variable = self.peek().kind == TokenKind::UserVar;
+                let operand = self.parse_prefix(min_prec)?;
+                if variable && matches!(operand, Expr::Assign { .. }) {
+                    // An Expression, which holds every operator that follows.
+                    return Ok(operand);
+                }
+                (operand, u8::MAX)
+            }
+        };
+        self.parse_operators(left, level, min_prec)
+    }
+
+    /// The operators that follow `left`; `level` as in [`Self::parse_expr_inner`].
+    fn parse_operators(&mut self, mut left: Expr, mut level: u8, min_prec: u8) -> PResult<Expr> {
         loop {
             // Keyword predicates: IN / LIKE / BETWEEN / IS, and NOT-prefixed
             // predicates, all at the predicate/comparison precedence levels.
@@ -84,7 +103,7 @@ impl<'sql> Parser<'sql> {
                 level = prec::PREDICATE;
                 continue;
             }
-            if self.is_kw(kw::NOT) && min_prec <= prec::PREDICATE {
+            if self.is_kw(kw::NOT) && min_prec <= prec::PREDICATE && level > prec::PREDICATE {
                 // Go shifts NOT before discovering that the following token
                 // cannot complete a NOT IN/LIKE/BETWEEN/REGEXP predicate.
                 // Consume it so the reported yacc boundary belongs to the
@@ -117,32 +136,13 @@ impl<'sql> Parser<'sql> {
                 level = if chainable { prec::COMPARISON } else { prec::NOT };
                 continue;
             }
-            // `expr COLLATE name` — chains left-to-right with itself (a
-            // repeat visit through this same loop iteration handles the
-            // chain, matching real TiDB's own hand-written parser,
-            // `pkg/parser/expr_parser.go`'s `case collate:` arm — see
-            // `tidb_ast::Expr::Collate`'s own doc for the precedence
-            // rationale). The collation name accepts a QUOTED STRING
-            // too, not just a bare identifier (`parseCollateExpr`'s own
-            // `p.next()` takes literally any next token — see
-            // `Parser::parse_using_charset_name`'s own doc, reused
-            // here), confirmed via `godump restore`: `expr COLLATE
-            // 'binary'` restores identically to the bare-identifier
-            // form.
+            // `expr COLLATE CollationName`, which chains.
             if self.is_kw(kw::COLLATE) {
                 if level < prec::COLLATE || min_prec > prec::COLLATE {
                     break;
                 }
                 self.advance(); // COLLATE
-                let raw = self.parse_using_charset_name()?;
-                let collation = collation_name(&raw)
-                    .ok_or_else(|| {
-                        self.err_coded(
-                            &tidb_charset::charset_errors::ERR_UNKNOWN_COLLATION,
-                            &format!("Unknown collation: '{raw}'"),
-                        )
-                    })?
-                    .to_owned();
+                let collation = self.parse_collation_name()?.to_owned();
                 left = Expr::Collate {
                     expr: Box::new(left),
                     collation,
@@ -261,7 +261,8 @@ impl<'sql> Parser<'sql> {
 
             // `expr <cmp> ANY|SOME|ALL (subquery)` at comparison precedence.
             if p == prec::COMPARISON
-                && (self.is_kw(kw::ANY) || self.is_kw(kw::SOME) || self.is_kw(kw::ALL))
+                && (self.is_kw(kw::ALL)
+                    || ((self.is_kw(kw::ANY) || self.is_kw(kw::SOME)) && self.is_op_at(1, "(")))
             {
                 let all = self.is_kw(kw::ALL);
                 self.advance(); // ANY / SOME / ALL
@@ -275,60 +276,42 @@ impl<'sql> Parser<'sql> {
                 continue;
             }
 
-            let right = self.parse_expr(p + 1)?; // left-associative
-            left = self.fold_interval_arith(op, left, right)?;
+            // `BitExpr '+' "INTERVAL" Expression TimeUnit`, and `-`: Go's
+            // DATE_ADD and DATE_SUB.
+            if matches!(op, BinaryOp::Plus | BinaryOp::Minus) && self.is_kw(kw::INTERVAL) {
+                match self.parse_interval(false)? {
+                    Interval::Value(interval) => {
+                        left = date_arith(op, left, interval);
+                        // The time unit ends the BitExpr: any operator of one
+                        // may follow, `a + INTERVAL 1 DAY * 2` too.
+                        level = prec::BIT_XOR;
+                    }
+                    Interval::Call(call) => {
+                        let right = self.parse_operators(call, u8::MAX, p + 1)?;
+                        left = Expr::Binary(op, Box::new(left), Box::new(right));
+                    }
+                }
+                continue;
+            }
+
+            // `BoolPri CompareOp singleAtIdentifier assignmentEq PredicateExpr`.
+            let right = if p == prec::COMPARISON && self.peek().kind == TokenKind::UserVar {
+                let var = self.parse_user_var(Some(prec::PREDICATE))?;
+                let assigned = matches!(var, Expr::Assign { .. });
+                self.parse_operators(var, if assigned { prec::PREDICATE } else { u8::MAX }, prec::PREDICATE)?
+            } else {
+                self.parse_expr(p + 1)? // left-associative
+            };
+            left = Expr::Binary(op, Box::new(left), Box::new(right));
         }
         Ok(left)
     }
 
-    /// `date_expr + INTERVAL amount unit` / `date_expr - INTERVAL amount
-    /// unit` desugar to `DATE_ADD(date_expr, INTERVAL amount unit)` /
-    /// `DATE_SUB(...)` — confirmed via `godump restore`, not a
-    /// `tidb-exec`-side rewrite, since `DATE_ADD`/`DATE_SUB` are ALREADY
-    /// fully implemented and this is PURELY a parse-time desugaring
-    /// (real TiDB's own grammar, not a semantic pass). `+` is
-    /// commutative here (`INTERVAL ... + date_expr` ALSO desugars, the
-    /// non-`Interval` operand always becomes `DATE_ADD`'s FIRST
-    /// argument regardless of which side it was written on), but `-` is
-    /// NOT (`INTERVAL ... - date_expr` is a genuine `ParseError`, and so
-    /// is `INTERVAL ... + INTERVAL ...`) — both confirmed via `godump
-    /// restore`. A bare parenthesized `INTERVAL` is rejected while parsing
-    /// the parentheses, matching Go's rule that `INTERVAL` is not a
-    /// standalone expression.
-    /// Runs INSIDE the main precedence-climbing loop (not as a one-shot
-    /// post-pass), so a chain like `a + INTERVAL 5 DAY + INTERVAL 3
-    /// DAY` builds on the ALREADY-desugared result at each step
-    /// (`DATE_ADD(DATE_ADD(a, INTERVAL 5 DAY), INTERVAL 3 DAY)`),
-    /// matching real TiDB's own left-associative nesting exactly.
-    fn fold_interval_arith(&self, op: BinaryOp, left: Expr, right: Expr) -> PResult<Expr> {
-        let (left_is_interval, right_is_interval) = (
-            matches!(left, Expr::Interval { .. }),
-            matches!(right, Expr::Interval { .. }),
-        );
-        match op {
-            BinaryOp::Plus if left_is_interval && right_is_interval => {
-                Err(self.err_here("INTERVAL cannot be added to INTERVAL"))
-            }
-            BinaryOp::Plus if left_is_interval => Ok(Expr::Func {
-                name: "DATE_ADD".into(),
-                args: vec![right, left],
-                origin_position: 0,
-            }),
-            BinaryOp::Plus if right_is_interval => Ok(Expr::Func {
-                name: "DATE_ADD".into(),
-                args: vec![left, right],
-                origin_position: 0,
-            }),
-            BinaryOp::Minus if left_is_interval => {
-                Err(self.err_here("INTERVAL cannot be the left operand of -"))
-            }
-            BinaryOp::Minus if right_is_interval => Ok(Expr::Func {
-                name: "DATE_SUB".into(),
-                args: vec![left, right],
-                origin_position: 0,
-            }),
-            _ => Ok(Expr::Binary(op, Box::new(left), Box::new(right))),
-        }
+    /// The rest of `"INTERVAL" Expression TimeUnit '+' BitExpr`.
+    fn parse_interval_plus(&mut self, interval: Expr) -> PResult<Expr> {
+        self.expect_op("+")?;
+        let date = self.parse_expr(prec::ADD_SUB + 1)?;
+        Ok(date_arith(BinaryOp::Plus, date, interval))
     }
 
     /// Returns the binary operator and its precedence for the current token,
@@ -358,12 +341,12 @@ impl<'sql> Parser<'sql> {
                 "||" => Some((BinaryOp::LogicOr, prec::OR)), // default mode: pipes-as-or
                 _ => None,
             },
-            TokenKind::Keyword => match crate::ascii_upper(&t.text).as_bytes() {
-                b"OR" => Some((BinaryOp::LogicOr, prec::OR)),
-                b"XOR" => Some((BinaryOp::LogicXor, prec::XOR)),
-                b"AND" => Some((BinaryOp::LogicAnd, prec::AND)),
-                b"DIV" => Some((BinaryOp::IntDiv, prec::MUL_DIV)),
-                b"MOD" => Some((BinaryOp::Mod, prec::MUL_DIV)),
+            TokenKind::Keyword => match t.keyword {
+                kw::OR => Some((BinaryOp::LogicOr, prec::OR)),
+                kw::XOR => Some((BinaryOp::LogicXor, prec::XOR)),
+                kw::AND => Some((BinaryOp::LogicAnd, prec::AND)),
+                kw::DIV => Some((BinaryOp::IntDiv, prec::MUL_DIV)),
+                kw::MOD => Some((BinaryOp::Mod, prec::MUL_DIV)),
                 _ => None,
             },
             _ => None,
@@ -410,13 +393,7 @@ impl<'sql> Parser<'sql> {
                 Ok(Expr::Float(f))
             }
             TokenKind::HexLit => {
-                // The lexer deliberately gives all three spellings one token
-                // kind, but Go's `ast.NewHexLiteral` constructor retains their
-                // semantic differences: quoted x'..'/X'..' requires an even
-                // digit count, lowercase 0x.. pads an odd count, and uppercase
-                // 0X.. is rejected. Keep that contract in the shared helper so
-                // this arm and the charset-introduced arm cannot drift.
-                let digits = normalize_hex(&t.text).map_err(|reason| self.err_here(reason))?;
+                let digits = hex_literal_digits(&t.text);
                 self.advance();
                 Ok(Expr::Hex(digits))
             }
@@ -485,7 +462,7 @@ impl<'sql> Parser<'sql> {
                     // terror `ErrUnknownCharacterSet` (1115), not as a 1064
                     // syntax error wrapping the coded text.
                     self.err_coded(
-                        &crate::parser_errors::ERR_UNKNOWN_CHARACTER_SET,
+                        &tidb_ast::ast_errors::ERR_UNKNOWN_CHARACTER_SET,
                         &format!("Unsupported character introducer: '{text}'"),
                     )
                 })?;
@@ -511,8 +488,7 @@ impl<'sql> Parser<'sql> {
                         })
                     }
                     TokenKind::HexLit => {
-                        let digits = normalize_hex(&self.peek().text)
-                            .map_err(|reason| self.err_here(reason))?;
+                        let digits = hex_literal_digits(&self.peek().text);
                         self.advance();
                         Ok(introduced(charset, restored_charset, Expr::Hex(digits)))
                     }
@@ -524,446 +500,8 @@ impl<'sql> Parser<'sql> {
                     _ => Err(self.err_here("expected a string, hex, or bit literal")),
                 }
             }
-            // Go master's `MAX_COUNT` / `MIN_COUNT` (`btFuncTokenMap`'s
-            // `builtinMaxCount` / `builtinMinCount`): this branch's keyword
-            // registry does not carry them, so the bare word is recognized
-            // here under Go's builtin-token rule -- the `(` adjacent, or after
-            // spaces under IGNORE_SPACE.
-            TokenKind::Ident
-                if matches!(crate::ascii_upper(&t.text).as_bytes(), b"MAX_COUNT" | b"MIN_COUNT")
-                    && self.peek_n(1).kind == TokenKind::Op
-                    && self.peek_n(1).text == "("
-                    && (self.ignore_space || self.peek_n(1).offset == t.end_offset) =>
-            {
-                self.parse_aggregate()
-            }
-            // An aggregate-function keyword directly before `(` is an aggregate
-            // call (`COUNT(...)`, `SUM(...)`).
-            TokenKind::Keyword
-                if self.peek_n(1).kind == TokenKind::Op
-                    && self.peek_n(1).text == "("
-                    && agg_canonical(&t.text).is_some() =>
-            {
-                self.parse_aggregate()
-            }
-            // `GROUP_CONCAT` has its own shape (multiple args, an optional
-            // `SEPARATOR`), distinct from the single-arg aggregates above.
-            TokenKind::Keyword
-                if self.peek_n(1).kind == TokenKind::Op
-                    && self.peek_n(1).text == "("
-                    && t.text.eq_ignore_ascii_case("GROUP_CONCAT") =>
-            {
-                self.parse_group_concat()
-            }
-            // A ranking window-function keyword directly before `()` is a
-            // window function call (`ROW_NUMBER() OVER (...)`).
-            TokenKind::Keyword
-                if self.peek_n(1).kind == TokenKind::Op
-                    && self.peek_n(1).text == "("
-                    && window_func_canonical(&t.text).is_some() =>
-            {
-                self.parse_window_func()
-            }
-            // A plain scalar-function keyword before `(` (e.g. `IF`, `COALESCE`)
-            // is an ordinary function call.
-            TokenKind::Keyword
-                if self.peek_n(1).kind == TokenKind::Op
-                    && self.peek_n(1).text == "("
-                    && is_datetime_precision_func(&t.text) =>
-            {
-                self.parse_datetime_precision_func()
-            }
-            // CURDATE is the one current-date keyword whose Go production
-            // accepts only the empty parenthesized form. Keep it ahead of the
-            // generic keyword-function arm so `CURDATE(1)` cannot become a
-            // generic expression call.
-            TokenKind::Keyword
-                if t.text.eq_ignore_ascii_case("CURDATE")
-                    && self.peek_n(1).kind == TokenKind::Op
-                    && self.peek_n(1).text == "(" =>
-            {
-                let name = tidb_ast::Name::new(&*self.bump().text);
-                self.expect_op("(")?;
-                self.expect_op(")")?;
-                Ok(Expr::Func {
-                    name,
-                    args: vec![],
-                    origin_position: offset,
-                })
-            }
-            // A plain scalar-function keyword before `(` (e.g. `IF`, `COALESCE`)
-            // is an ordinary function call.
-            TokenKind::Keyword
-                if self.peek_n(1).kind == TokenKind::Op
-                    && self.peek_n(1).text == "("
-                    && is_scalar_kw_func(&t.text) =>
-            {
-                self.parse_named_func()
-            }
-            TokenKind::Keyword => match crate::ascii_upper(&t.text).as_bytes() {
-                b"NULL" => {
-                    self.advance();
-                    Ok(Expr::Null)
-                }
-                b"TRUE" => {
-                    self.advance();
-                    Ok(Expr::Bool(true))
-                }
-                b"FALSE" => {
-                    self.advance();
-                    Ok(Expr::Bool(false))
-                }
-                // These ten (unlike `NOW`/`CURDATE`/`CURTIME`) have a
-                // special MySQL grammar rule allowing them bare, with no
-                // `()` at all — confirmed via `godump restore`
-                // (`select current_timestamp` parses and restores as
-                // `CURRENT_TIMESTAMP()`, and likewise for the other six,
-                // `CURRENT_ROLE` included; `LOCALTIME` and
-                // `LOCALTIMESTAMP` restore with their own names too). The
-                // parenthesized form
-                // (`CURRENT_TIMESTAMP(...)`, ...) never reaches this
-                // arm — it's caught earlier by `is_scalar_kw_func`.
-                b"CURRENT_TIMESTAMP" | b"CURRENT_DATE" | b"CURRENT_TIME" | b"UTC_DATE" | b"UTC_TIME"
-                | b"UTC_TIMESTAMP" | b"CURRENT_ROLE" | b"CURRENT_USER" | b"LOCALTIME"
-                | b"LOCALTIMESTAMP" | b"TIDB_CURRENT_TSO"
-                    if !(self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(") =>
-                {
-                    let name = tidb_ast::StrExt::to_ascii_uppercase_smolstr(&*t.text);
-                    self.advance();
-                    Ok(Expr::Func {
-                        name,
-                        args: vec![],
-                        origin_position: offset,
-                    })
-                }
-                b"NOT" => {
-                    let precedence = if self.high_not_precedence {
-                        prec::UNARY
-                    } else {
-                        prec::NOT
-                    };
-                    if min_prec > precedence {
-                        return Err(self.err_here("NOT not allowed at this precedence"));
-                    }
-                    self.advance();
-                    let e = self.parse_expr(precedence)?;
-                    if let Expr::Exists { subquery, not } = e {
-                        Ok(Expr::Exists {
-                            subquery,
-                            not: !not,
-                        })
-                    } else {
-                        Ok(Expr::Unary(
-                            if self.high_not_precedence {
-                                UnaryOp::Not
-                            } else {
-                                UnaryOp::NotKeyword
-                            },
-                            Box::new(e),
-                        ))
-                    }
-                }
-                // `[NOT] EXISTS (subquery)`; `NOT` is handled by the unary path,
-                // so restore of `NOT EXISTS (...)` matches.
-                b"EXISTS" => {
-                    self.advance();
-                    let subquery = self.parse_query_subquery()?;
-                    Ok(Expr::Exists {
-                        subquery,
-                        not: false,
-                    })
-                }
-                // `INTERVAL value unit` — a general prefix expression (matching
-                // real MySQL grammar), most commonly `DATE_ADD`/`DATE_SUB`'s
-                // second argument, but parsed here rather than special-cased
-                // by caller function name. The unit is any keyword token,
-                // captured as text; only some units are evaluated (see
-                // `tidb_expr::date_fn`).
-                // `INTERVAL(N, N1, N2, ...)` is a totally unrelated generic
-                // scalar function (an index lookup among a sorted numeric
-                // list), while Go master also accepts a parenthesized
-                // temporal value (`INTERVAL (expr) UNIT`). The dedicated
-                // lookahead below resolves that grammar ambiguity before
-                // either parser consumes the opening parenthesis.
-                b"INTERVAL" if self.interval_paren_is_temporal() => self.parse_interval(),
-                b"INTERVAL"
-                    if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" =>
-                {
-                    self.parse_named_func()
-                }
-                b"INTERVAL" => self.parse_interval(),
-                // `CASE`/`BINARY`/`MATCH` are genuinely reserved, expression-
-                // introducing keywords with NO bare-identifier fallback in
-                // real TiDB either (confirmed via `godump restore`: `SELECT
-                // case FROM t`/`SELECT binary FROM t`/`SELECT match FROM t`
-                // are ALL genuine `ParseError`s there too) — unlike the
-                // builtin-function-NAME keywords immediately below, these
-                // three correctly dispatch unconditionally, no guard needed.
-                b"CASE" => self.parse_case(),
-                // `EXTRACT`/`CAST`/`TIMESTAMPADD`/`TIMESTAMPDIFF`/
-                // `GET_FORMAT`/`ADDDATE`/`SUBDATE` are builtin-function-name
-                // keywords with a bare, no-parens identifier meaning TOO
-                // (the SAME class of bug `TRIM`/`CHAR`/`JSON_SUM_CRC32`/
-                // `POSITION`/`SUBSTR`/`SUBSTRING` were already fixed for) —
-                // confirmed via `godump restore` that bare `SELECT extract
-                // FROM t`/`cast`/`timestampadd`/`timestampdiff`/
-                // `get_format`/`adddate`/`subdate` are all valid real SQL,
-                // genuinely rejected here before this fix. All seven are
-                // non-reserved (confirmed in both `tidb_lexer::reserved`
-                // and `pkg/parser/reserved_words.go`), so — like `TRIM`/
-                // `JSON_SUM_CRC32` — they fall through cleanly to the
-                // shared `_ if !is_clause_keyword(...) => parse_ident_or_func()`
-                // arm below once guarded, no bespoke fallback needed.
-                b"EXTRACT" if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" => {
-                    self.parse_extract()
-                }
-                b"CAST" if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" => {
-                    self.parse_cast()
-                }
-                // `CONVERT`, unlike the seven above, IS a reserved keyword
-                // (confirmed in both `tidb_lexer::reserved` and real
-                // TiDB's own `pkg/parser/reserved_words.go`) — so, exactly
-                // like `CHAR`, it needs its own bespoke fallback rather
-                // than the shared non-reserved arm (`parse_ident_or_func`
-                // delegates to `parse_name_or_keyword`, which explicitly
-                // rejects a reserved keyword as a column name; real TiDB's
-                // own `tryBuiltinFunc` wrapper has no such reserved-word
-                // check at all, confirmed via `godump restore` that bare
-                // `SELECT convert FROM t` parses there).
-                b"CONVERT" => {
-                    if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" {
-                        self.parse_convert()
-                    } else {
-                        Ok(Expr::Column(tidb_ast::name_path([self.bump().text])))
-                    }
-                }
-                b"BINARY" => self.parse_binary_operator(),
-                b"MATCH" => self.parse_match_against(),
-                b"TIMESTAMPADD"
-                    if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" =>
-                {
-                    self.parse_timestamp_add()
-                }
-                b"TIMESTAMPDIFF"
-                    if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" =>
-                {
-                    self.parse_timestamp_diff()
-                }
-                b"GET_FORMAT"
-                    if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" =>
-                {
-                    self.parse_get_format()
-                }
-                b"ADDDATE" if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" => {
-                    self.parse_adddate_or_subdate("ADDDATE")
-                }
-                b"SUBDATE" if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" => {
-                    self.parse_adddate_or_subdate("SUBDATE")
-                }
-                // `NEXT VALUE FOR seq_name` — SQL-standard sequence syntax,
-                // sugar for `NEXTVAL(seq_name)` (real TiDB desugars it at
-                // PARSE time too, read directly from
-                // `pkg/parser/expr_prefix_parser.go`'s own
-                // `parsePrefixExpr`: `if tok.Tp == next && peekN(1) ==
-                // value && peekN(2) == forKwd { ... FnName = "nextval" }`
-                // — confirmed via `godump restore`: `NEXT VALUE FOR seq1`
-                // restores as `NEXTVAL(\`seq1\`)`, byte-identical to
-                // writing `NEXTVAL(seq1)` directly). `NEXTVAL`/`LASTVAL`/
-                // `SETVAL` themselves need no dedicated AST shape at all —
-                // they already parse as an ordinary `Expr::Func` via the
-                // ambient function-call path, with the sequence-name
-                // argument Go's `TableNameExpr` (`Expr::TableName`). `NEXT`/
-                // `VALUE` are both non-reserved (ordinary `GENERAL_KEYWORDS`
-                // entries), so this guard must check the SAME 3-token
-                // sequence real TiDB's own parser does before consuming
-                // anything — a bare `SELECT next, value FROM t` (unrelated
-                // uses of these names) is unaffected.
-                b"NEXT" if self.is_kw_at(1, kw::VALUE) && self.is_kw_at(2, kw::FOR) => {
-                    self.advance(); // NEXT
-                    self.advance(); // VALUE
-                    self.advance(); // FOR
-                    let path = self.parse_name_path()?;
-                    Ok(Expr::Func {
-                        name: "NEXTVAL".into(),
-                        args: vec![Expr::TableName(tidb_ast::name_path(path))],
-                        origin_position: offset,
-                    })
-                }
-                b"ROW" => self.parse_row_constructor(),
-                b"DEFAULT" => self.parse_default_expr(),
-                // `CHAR`/`JSON_SUM_CRC32`/`TRIM`/`POSITION`/`SUBSTR`/
-                // `SUBSTRING` are all builtin-function-name keywords with a
-                // bare, no-parens identifier meaning TOO — real TiDB's own
-                // hand-written parser gates EVERY one of them on an
-                // immediately-following `(`, falling back to an ordinary
-                // identifier/function-call otherwise (`pkg/parser/
-                // parser.go`'s `tryBuiltinFunc`: `if p.peekN(1).Tp == '('
-                // { return parseFn() } return p.parseIdentOrFuncCall()`,
-                // used for `TRIM`/`POSITION`/`SUBSTRING`/`JSON_SUM_CRC32`;
-                // `CHAR`/`CHARACTER` get the SAME check inlined directly
-                // in `parsePrefixKeywordExpr`'s own switch, since they're
-                // reserved words with an explicit carve-out) — confirmed
-                // via `godump restore`/direct probes that bare `SELECT
-                // trim FROM t`/`SELECT char FROM t`/`SELECT json_sum_crc32
-                // FROM t` (no parens) are all valid real SQL, genuinely
-                // rejected here before this fix. `CHAR` alone needs its
-                // own bespoke fallback (not `parse_ident_or_func`, and not
-                // the shared `_ if !is_clause_keyword(...)` arm below) because,
-                // unlike the other five, `CHAR` IS a reserved keyword
-                // (confirmed in both `tidb_lexer::reserved` and real
-                // TiDB's own `pkg/parser/reserved_words.go`) —
-                // `parse_ident_or_func` delegates to
-                // `parse_name_path`/`parse_name_or_keyword`, which
-                // explicitly REJECT a reserved keyword as a column name
-                // (the general rule this ONE keyword is a deliberate,
-                // narrow exception to, mirroring real TiDB's own
-                // `case charType, character:` calling
-                // `p.parseIdentOrFuncCall()` directly, bypassing the
-                // normal reserved-word dispatch entirely) — so this builds
-                // a single-component `Expr::Column` straight from the
-                // token text, the SAME shape `parse_name_or_keyword` would
-                // have produced were `CHAR` non-reserved.
-                b"CHAR" => {
-                    if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" {
-                        self.parse_char_func()
-                    } else {
-                        Ok(Expr::Column(tidb_ast::name_path([self.bump().text])))
-                    }
-                }
-                b"JSON_SUM_CRC32"
-                    if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" =>
-                {
-                    self.parse_json_sum_crc32()
-                }
-                b"TRIM" if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" => {
-                    self.parse_trim()
-                }
-                b"POSITION"
-                    if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" =>
-                {
-                    self.parse_position_func()
-                }
-                b"SUBSTR" | b"SUBSTRING"
-                    if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" =>
-                {
-                    self.parse_substring_func(&t.text.to_ascii_uppercase())
-                }
-                b"WEIGHT_STRING"
-                    if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" =>
-                {
-                    self.parse_weight_string()
-                }
-                // `MOD(a, b)` desugars to the `%` binary operator, NOT an
-                // `Expr::Func` call — real TiDB's own hand-written parser
-                // (`pkg/parser/expr_func_parser.go`'s own
-                // `parseScalarFuncCall`, checked BEFORE ever allocating a
-                // `FuncCallExpr`: "MOD returns a BinaryOperationExpr, not
-                // a FuncCallExpr") builds a plain `BinaryOperationExpr`
-                // with `opcode.Mod` instead, confirmed via `godump
-                // restore`: `MOD(a, 5)` restores as `` `a`%5 ``, byte-
-                // identical to `a % 5` written directly. Exactly two
-                // arguments — real TiDB's own `parseModFuncCall` parses
-                // left, expects a comma, parses right, expects `)`, with
-                // no comma-list loop at all, so `MOD(a, b, c)`/`MOD(a)`
-                // are both genuine `ParseError`s here too. Caught before
-                // this project's own general reserved-keyword-function-
-                // call fallback (below) could otherwise wrongly desugar
-                // it to a plain `Expr::Func` call, which restores subtly
-                // differently.
-                b"MOD" => {
-                    self.advance();
-                    self.expect_op("(")?;
-                    let left = self.parse_expr(prec::NONE)?;
-                    self.expect_op(",")?;
-                    let right = self.parse_expr(prec::NONE)?;
-                    self.expect_op(")")?;
-                    Ok(Expr::Binary(BinaryOp::Mod, Box::new(left), Box::new(right)))
-                }
-                // `INSERT(str, pos, len, newstr)` — the string-replacement
-                // scalar function, sharing its own keyword with the
-                // `INSERT` statement. Real TiDB's own hand-written parser
-                // (`pkg/parser/expr_func_parser.go`'s
-                // `parseKeywordFuncCall`) renames it to `insert_func` at
-                // parse time (confirmed via `godump restore`), the SAME
-                // "desugars to a renamed `Expr::Func` call" pattern
-                // `CHAR`/`CHAR_FUNC` already established. `IF`/`COALESCE`
-                // get the SAME special routing in real TiDB but keep
-                // their own name unchanged — already covered by
-                // `is_scalar_kw_func` above, needing no rename here.
-                b"INSERT" => {
-                    self.advance();
-                    self.expect_op("(")?;
-                    let mut args = Vec::new();
-                    if !self.is_op(")") {
-                        args.push(self.parse_expr(prec::NONE)?);
-                        while self.is_op(",") {
-                            self.advance();
-                            args.push(self.parse_expr(prec::NONE)?);
-                        }
-                    }
-                    self.expect_op(")")?;
-                    Ok(Expr::Func {
-                        name: "INSERT_FUNC".into(),
-                        args,
-                        origin_position: offset,
-                    })
-                }
-                // `DATE`/`TIME`/`TIMESTAMP 'literal'` — an ODBC-style typed
-                // literal, ONLY recognized when the token immediately
-                // following the keyword is a string literal (confirmed via
-                // `godump restore`: read directly from
-                // `pkg/parser/expr_prefix_parser.go`'s
-                // `parsePrefixTimeLiteral`, `if p.peekN(1).Tp ==
-                // stringLit { ... } return p.parseIdentOrFuncCall()`) —
-                // otherwise these are non-reserved keywords like any
-                // other, falling through to the SAME generic
-                // `parse_ident_or_func` the `_ if !is_clause_keyword(...)` arm
-                // below already uses for a bare column reference (`SELECT
-                // date FROM t`) or a scalar function call (`DATE(expr)`).
-                // See `tidb_ast::CastStyle::DateLiteral`'s own doc for why
-                // evaluation is deliberately `Unsupported` here rather
-                // than reusing `CAST(... AS DATE)`'s existing logic.
-                b"DATE" if self.peek_n(1).kind == TokenKind::Str => {
-                    self.parse_typed_literal(CastStyle::DateLiteral, CastType::Date)
-                }
-                b"TIME" if self.peek_n(1).kind == TokenKind::Str => {
-                    self.parse_typed_literal(CastStyle::TimeLiteral, CastType::Time { fsp: None })
-                }
-                b"TIMESTAMP" if self.peek_n(1).kind == TokenKind::Str => self.parse_typed_literal(
-                    CastStyle::TimestampLiteral,
-                    CastType::DateTime { fsp: None },
-                ),
-                // ANY keyword — reserved or not — that does not introduce a
-                // clause is a real MySQL/TiDB identifier here: a bare column
-                // reference, or a (possibly user-defined) function call if
-                // immediately followed by `(`. Mirrors real TiDB's own
-                // hand-written parser EXACTLY: `pkg/parser/
-                // expr_prefix_parser.go`'s `parsePrefixKeywordExpr`, its own
-                // final fallback — `if tok.Tp >= identifier &&
-                // !isReservedClauseKeyword(tok.Tp) { if p.peekN(1).Tp == '('
-                // { ...function call... } else { ...column ref... } }` — is a
-                // SINGLE check gated only on `isReservedClauseKeyword` (13
-                // keywords: FROM/WHERE/GROUP/ORDER/LIMIT/HAVING/UNION/INTO/
-                // FOR/LOCK/SELECT/SET/ON), never on the much larger
-                // `IsReserved` (233 keywords) used elsewhere for alias/CTE
-                // admission. Confirmed via `godump restore`: `SELECT rows
-                // FROM t` and `SELECT database.table.column` both parse in
-                // real TiDB even though `ROWS`/`DATABASE` are reserved —
-                // gating this arm on `is_reserved` (as a prior revision did)
-                // wrongly rejects ~220 reserved-but-not-clause keywords used
-                // bare, which is why it was reverted.
-                // This single arm subsumes the old two-arm split (a
-                // `!is_reserved` bare-column arm plus a separate
-                // `peek == "(" && !is_clause_keyword` function-call arm):
-                // `parse_ident_or_func` already dispatches to
-                // `parse_named_func` when `(` follows, so the two arms
-                // always agreed on RESERVED-but-not-clause keywords like
-                // `REPEAT(...)`/`REPLACE(...)` (real MySQL string functions
-                // that share a name with a reserved keyword) and only
-                // disagreed on the bare (no-paren) case Go actually allows.
-                _ if !is_clause_keyword(&t.text) => self.parse_ident_or_func(),
-                _ => Err(self.err_here("unsupported keyword in expression")),
-            },
+            TokenKind::BuiltinFunc => self.parse_builtin_func(),
+            TokenKind::Keyword => self.parse_keyword_expr(min_prec),
             TokenKind::Op => match t.text.as_ref() {
                 "(" => {
                     // `(SELECT ...)` / `(WITH ... SELECT ...)` is a scalar
@@ -977,7 +515,7 @@ impl<'sql> Parser<'sql> {
                     // `EXISTS`/`ANY`/`SOME`/`ALL`'s own subquery position,
                     // which needs no lookahead (they dispatch to
                     // `parse_query_subquery` unconditionally).
-                    if self.starts_subquery() && !self.starts_nested_parens() {
+                    if self.starts_subquery() {
                         // Scalar subqueries use the complete query envelope,
                         // just like `IN`/`EXISTS`: a top-level UNION body is
                         // valid here in TiDB's source grammar and must not be
@@ -986,28 +524,13 @@ impl<'sql> Parser<'sql> {
                         Ok(Expr::Subquery(sub))
                     } else {
                         self.advance();
-                        let e = self.parse_expr(prec::NONE)?;
-                        if matches!(e, Expr::Interval { .. }) {
-                            return Err(self.err_here("INTERVAL is not a standalone expression"));
-                        }
-                        if self.is_op(",") {
-                            let mut values = vec![e];
-                            while self.is_op(",") {
-                                self.advance();
-                                let value = self.parse_expr(prec::NONE)?;
-                                if matches!(value, Expr::Interval { .. }) {
-                                    return Err(
-                                        self.err_here("INTERVAL is not a standalone expression")
-                                    );
-                                }
-                                values.push(value);
-                            }
-                            self.expect_op(")")?;
-                            Ok(Expr::Row(values))
+                        let mut values = self.parse_expr_list()?;
+                        self.expect_op(")")?;
+                        Ok(if values.len() == 1 {
+                            Expr::Paren(Box::new(values.remove(0)))
                         } else {
-                            self.expect_op(")")?;
-                            Ok(Expr::Paren(Box::new(e)))
-                        }
+                            Expr::Row(values)
+                        })
                     }
                 }
                 "{" => self.parse_odbc_escape(),
@@ -1018,34 +541,27 @@ impl<'sql> Parser<'sql> {
                 _ => Err(self.err_here("unexpected operator in expression")),
             },
             TokenKind::Ident => self.parse_ident_or_func(),
-            TokenKind::UserVar => {
-                let var = self.parse_variable(&t.text);
-                self.advance();
-                let var = var.ok_or_else(|| self.err_here("malformed variable"))?;
-                // `:=` following ANY variable atom is an inline
-                // assignment expression, ALWAYS targeting a plain user
-                // variable by its own bare name regardless of whether
-                // the atom itself was written `@name` or `@@[scope.]name`
-                // — see `tidb_ast::Expr::Assign`'s own doc for the exact
-                // quirk this replicates. `value` is parsed at the LOWEST
-                // precedence (`prec::NONE`), matching real TiDB's own
-                // `p.parseExpression(precNone)`, so a further nested
-                // `:=` naturally chains right-associatively.
-                if self.is_op(":=") {
-                    self.advance();
-                    let name = match var {
-                        Expr::UserVar(name) | Expr::SysVar { name, .. } => name,
-                        _ => unreachable!("parse_variable only ever returns UserVar or SysVar"),
-                    };
-                    let value = self.parse_expr(prec::NONE)?;
-                    return Ok(Expr::Assign {
-                        name,
-                        value: Box::new(value),
-                    });
-                }
-                Ok(var)
-            }
+            // `singleAtIdentifier assignmentEq Expression` is an Expression.
+            TokenKind::UserVar => self.parse_user_var((min_prec <= prec::NOT).then_some(prec::NONE)),
             _ => Err(self.err_here("unexpected token in expression")),
+        }
+    }
+
+    /// A variable, or its assignment where one may stand, of a value of at
+    /// least the precedence `assigned`.
+    fn parse_user_var(&mut self, assigned: Option<u8>) -> PResult<Expr> {
+        let var = self.parse_variable(&self.peek().text);
+        self.advance();
+        let var = var.ok_or_else(|| self.err_here("malformed variable"))?;
+        match (var, assigned) {
+            (Expr::UserVar(name), Some(min_prec)) if self.is_op(":=") => {
+                self.advance();
+                Ok(Expr::Assign {
+                    name,
+                    value: Box::new(self.parse_expr(min_prec)?),
+                })
+            }
+            (var, _) => Ok(var),
         }
     }
 
@@ -1057,60 +573,27 @@ impl<'sql> Parser<'sql> {
     }
 }
 
-/// Whether `name` is one of the small set of clause-introducing reserved
-/// keywords that must NEVER be consumed as an identifier or function name in
-/// expression context, even directly followed by `(` — see `parse_prefix`'s
-/// own final reserved-keyword-function-call fallback for why this list
-/// exists at all. Mirrors real TiDB's own `pkg/parser/
-/// expr_prefix_parser.go`'s `isReservedClauseKeyword` exactly (confirmed via
-/// `godump restore`: `SELECT LOCK()`/`SELECT FROM()`/etc. are all genuine
-/// `ParseError`s in real TiDB too, not merely unrecognized-as-a-function).
-fn is_clause_keyword(name: &str) -> bool {
-    matches!(
-        crate::ascii_upper(&name).as_bytes(),
-        b"FROM"
-            | b"WHERE"
-            | b"GROUP"
-            | b"ORDER"
-            | b"LIMIT"
-            | b"HAVING"
-            | b"UNION"
-            | b"INTO"
-            | b"FOR"
-            | b"LOCK"
-            | b"SELECT"
-            | b"SET"
-            | b"ON"
-    )
+/// `date + INTERVAL ...` and `date - INTERVAL ...`.
+fn date_arith(op: BinaryOp, date: Expr, interval: Expr) -> Expr {
+    Expr::Func {
+        name: if op == BinaryOp::Plus { "DATE_ADD".into() } else { "DATE_SUB".into() },
+        args: vec![date, interval],
+        origin_position: 0,
+    }
 }
 
-/// Applies Go `ParseHexStr`'s constructor contract and returns the canonical
-/// lowercase digits used by the Rust AST.
-///
-/// The lexer has already validated the digit alphabet and token shape. This
-/// layer preserves the remaining syntax-dependent rules: quoted x'..'/X'..'
-/// requires pairs of digits, numeric lowercase 0x.. permits an odd count and
-/// pads it, and numeric uppercase 0X.. is invalid.
-fn normalize_hex(text: &str) -> Result<tidb_ast::Name, &'static str> {
-    let (digits, may_pad) = if let Some(rest) = text.strip_prefix("0x") {
-        (rest, true)
-    } else if text.starts_with("0X") {
-        return Err("invalid hexadecimal format");
-    } else {
-        let quoted = text[1..].trim_matches('\'');
-        if !quoted.len().is_multiple_of(2) {
-            return Err("invalid hexadecimal format");
-        }
-        (quoted, false)
-    };
+/// The canonical digits of a hexadecimal literal, which the lexer has
+/// validated: lowercase, and an even number of them.
+fn hex_literal_digits(text: &str) -> tidb_ast::Name {
+    let digits = text.strip_prefix("0x").unwrap_or_else(|| text[1..].trim_matches('\''));
     let mut lower = tidb_ast::NameBuilder::with_capacity(digits.len() + 1);
-    if may_pad && !digits.len().is_multiple_of(2) {
+    if !digits.len().is_multiple_of(2) {
         lower.push('0');
     }
     for digit in digits.chars() {
         lower.push(digit.to_ascii_lowercase());
     }
-    Ok(lower.finish())
+    lower.finish()
 }
 
 /// The hex or bit literal `value` after an introducer. `_binary` gives it the

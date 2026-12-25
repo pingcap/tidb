@@ -43,6 +43,16 @@ impl<'sql> Parser<'sql> {
             self.expect_op("=")?;
             format = self.parse_misc_string("TRACE format")?;
         }
+        if !self.starts_traceable() {
+            // LOAD, SET and a variable's name are shifted before the error.
+            let at = match self.peek().keyword {
+                kw::LOAD => 1,
+                kw::SET if self.is_kw_at(1, kw::DEFAULT) => 1,
+                kw::SET => 2,
+                _ => 0,
+            };
+            return Err(self.err_at(at, "unsupported TRACE inner statement"));
+        }
         let statement_start = self.peek().offset;
         let mut statement = self.parse_statement()?;
         let statement_end = if self.at_eof() {
@@ -65,6 +75,56 @@ impl<'sql> Parser<'sql> {
         })
     }
 
+    /// Whether the current tokens start a Go `TraceableStmt`.
+    fn starts_traceable(&self) -> bool {
+        self.is_op("(")
+            || [
+                kw::DELETE,
+                kw::UPDATE,
+                kw::INSERT,
+                kw::REPLACE,
+                kw::SELECT,
+                kw::TABLE,
+                kw::VALUES,
+                kw::WITH,
+                kw::BEGIN,
+                kw::START,
+                kw::COMMIT,
+                kw::SAVEPOINT,
+                kw::RELEASE,
+                kw::ROLLBACK,
+                kw::ANALYZE,
+            ]
+            .iter()
+            .any(|&word| self.is_kw(word))
+            || (self.is_kw(kw::LOAD) && self.is_kw_at(1, kw::DATA))
+            || (self.is_kw(kw::SET)
+                && (self.names_variable_at(1)
+                    || !(self.is_kw_at(1, kw::ROLE)
+                        || self.is_kw_at(1, kw::DEFAULT)
+                        || self.is_kw_at(1, kw::BINDING))))
+    }
+
+    /// Go `BuiltinFunction`.
+    pub(crate) fn parse_builtin_function(&mut self) -> PResult<tidb_ast::Expr> {
+        if self.is_op("(") {
+            self.advance();
+            let call = self.parse_builtin_function()?;
+            self.expect_op(")")?;
+            return Ok(call);
+        }
+        let named = self.is_plain_name() || self.is_kw(kw::UUID) || self.is_kw(kw::REPLACE);
+        if !named || !self.is_op_at(1, "(") {
+            return Err(self.err_at(usize::from(named), "expected a function call"));
+        }
+        // Of the two keywords, UUID takes no argument and REPLACE needs some.
+        let empty = self.is_op_at(2, ")");
+        if self.is_kw(kw::UUID) && !empty || self.is_kw(kw::REPLACE) && empty {
+            return Err(self.err_at(2, "wrong arguments of a function call"));
+        }
+        self.parse_named_func()
+    }
+
     pub(crate) fn parse_binlog(&mut self) -> PResult<BinlogStmt> {
         self.expect_kw(kw::BINLOG)?;
         Ok(BinlogStmt {
@@ -80,19 +140,15 @@ impl<'sql> Parser<'sql> {
         } else {
             false
         };
-        let query = if self.is_kw(kw::QUERY) {
+        let query = self.is_kw(kw::QUERY);
+        let numbered = query || self.is_kw(kw::CONNECTION);
+        if numbered {
             self.advance();
-            true
+        }
+        let target = if numbered || self.peek().kind == TokenKind::IntLit {
+            KillTarget::ConnectionId(self.parse_length_num()?)
         } else {
-            if self.is_kw(kw::CONNECTION) {
-                self.advance();
-            }
-            false
-        };
-        let target = if self.peek().kind == TokenKind::IntLit {
-            KillTarget::ConnectionId(self.parse_misc_u64("connection ID")?)
-        } else {
-            KillTarget::Expr(self.parse_expr(prec::NONE)?)
+            KillTarget::Expr(self.parse_builtin_function()?)
         };
         Ok(KillStmt {
             query,
@@ -107,14 +163,13 @@ impl<'sql> Parser<'sql> {
         let target = if self.peek().kind == TokenKind::Str {
             SetConfigTarget::Instance(self.bumped_string())
         } else {
-            SetConfigTarget::Component(self.parse_name_or_keyword()?.to_ascii_lowercase())
+            SetConfigTarget::Component(self.parse_identifier()?.to_ascii_lowercase())
         };
-        let mut name = String::new();
-        while !self.is_op("=") && !self.is_op(":=") && !self.at_eof() {
+        // Go `ConfigItemName`: identifiers joined by `.` and `-`.
+        let mut name = self.parse_identifier()?;
+        while self.is_op(".") || self.is_op("-") {
             name.push_str(&self.bump().text);
-        }
-        if name.is_empty() {
-            return Err(self.err_here("expected configuration name"));
+            name.push_str(&self.parse_identifier()?);
         }
         // Go `p.expectAny(eq, assignmentEq)`.
         if self.is_op(":=") {
@@ -131,105 +186,66 @@ impl<'sql> Parser<'sql> {
         })
     }
 
-    /// Go `parseRecommendStmt` (`misc_stmt_parser.go`): `INDEX` is optional,
-    /// an `APPLY`/`IGNORE` id too, and a sub-command the parser does not know
-    /// is recorded (lower-cased) for the planner to refuse.
+    /// Go `RecommendIndexStmt`.
     pub(crate) fn parse_recommend_stmt(&mut self) -> PResult<RecommendIndexStmt> {
         self.expect_kw(kw::RECOMMEND)?;
-        if self.is_kw(kw::INDEX) {
-            self.advance();
+        self.expect_kw(kw::INDEX)?;
+        let keyword = self.peek().keyword;
+        if !matches!(
+            keyword,
+            kw::RETURN | kw::RUN | kw::SHOW | kw::APPLY | kw::IGNORE | kw::SET
+        ) {
+            return Err(self.err_here("expected a RECOMMEND INDEX action"));
         }
-        if self.is_kw(kw::RUN) {
-            self.advance();
-            let sql = if self.is_kw(kw::FOR) {
-                self.advance();
-                if self.peek().kind == TokenKind::Str {
-                    Some(self.parse_misc_string("recommendation SQL")?)
+        self.advance();
+        Ok(match keyword {
+            kw::RETURN => {
+                self.expect_kw(kw::RESULT)?;
+                self.expect_kw(kw::FOR)?;
+                let sql = self.parse_string_lit()?;
+                RecommendIndexStmt::ReturnResult { sql, options: self.parse_recommend_options_opt()? }
+            }
+            kw::RUN => {
+                let sql = if self.is_kw(kw::FOR) {
+                    self.advance();
+                    Some(self.parse_string_lit()?).filter(|sql| !sql.is_empty())
                 } else {
                     None
-                }
-            } else {
-                None
-            };
-            let options = if self.is_kw(kw::WITH) {
-                self.advance();
-                self.parse_recommend_options()?
-            } else {
-                Vec::new()
-            };
-            Ok(RecommendIndexStmt::Run { sql, options })
-        } else if self.is_word_at(0, "RETURN") {
-            // Go master's `"RECOMMEND" "INDEX" "RETURN" "RESULT" "FOR"
-            // stringLit RecommendIndexOptionListOpt`; RETURN and RESULT are
-            // Go master tokens.
-            self.bump();
-            self.expect_word("RESULT")?;
-            self.expect_kw(kw::FOR)?;
-            let sql = self.parse_misc_string("recommendation SQL")?;
-            let options = if self.is_kw(kw::WITH) {
-                self.bump();
-                self.parse_recommend_options()?
-            } else {
-                Vec::new()
-            };
-            Ok(RecommendIndexStmt::ReturnResult { sql, options })
-        } else if self.is_kw(kw::SHOW) {
-            self.advance();
-            if self.is_kw(kw::OPTION) {
-                self.advance();
+                };
+                RecommendIndexStmt::Run { sql, options: self.parse_recommend_options_opt()? }
             }
-            Ok(RecommendIndexStmt::ShowOption)
-        } else if self.is_kw(kw::APPLY) || self.is_kw(kw::IGNORE) {
-            let apply = self.is_kw(kw::APPLY);
-            self.advance();
-            let id = if self.peek().kind == TokenKind::IntLit {
-                self.parse_misc_i64("recommendation ID")?
-            } else {
-                0
-            };
-            Ok(if apply {
-                RecommendIndexStmt::Apply(id)
-            } else {
-                RecommendIndexStmt::Ignore(id)
-            })
-        } else if self.is_kw(kw::SET) {
-            self.advance();
-            Ok(RecommendIndexStmt::Set(self.parse_recommend_options()?))
-        } else if self.is_kw(kw::STATUS) {
-            self.advance();
-            Ok(RecommendIndexStmt::Status)
-        } else if self.is_kw(kw::CANCEL) {
-            self.advance();
-            Ok(RecommendIndexStmt::Cancel)
-        } else {
-            let action = self.bump().text.to_lowercase();
-            Ok(RecommendIndexStmt::Unknown(action))
-        }
+            kw::SHOW => {
+                self.expect_kw(kw::OPTION)?;
+                RecommendIndexStmt::ShowOption
+            }
+            // Go's `$4.(int64)` panics beyond the range.
+            kw::APPLY => RecommendIndexStmt::Apply(self.parse_int64_num()?),
+            kw::IGNORE => RecommendIndexStmt::Ignore(self.parse_int64_num()?),
+            _ => RecommendIndexStmt::Set(self.parse_recommend_options()?),
+        })
     }
 
     pub(crate) fn parse_create_statistics(&mut self) -> PResult<CreateStatisticsStmt> {
         self.expect_kw(kw::CREATE)?;
         self.expect_kw(kw::STATISTICS)?;
         let if_not_exists = self.parse_if_not_exists()?;
-        let name = self.bumped_table_name();
+        let name = self.parse_identifier()?;
         self.expect_op("(")?;
-        let stats_type_token = self.bump();
-        let stats_type = if stats_type_token.text.eq_ignore_ascii_case("DEPENDENCY") {
-            ExtendedStatsType::Dependency
-        } else if stats_type_token.text.eq_ignore_ascii_case("CORRELATION") {
-            ExtendedStatsType::Correlation
-        } else {
-            // Go leaves the zero-value enum (CARDINALITY) for every other token.
-            ExtendedStatsType::Cardinality
+        let stats_type = match self.peek().keyword {
+            kw::CARDINALITY => ExtendedStatsType::Cardinality,
+            kw::DEPENDENCY => ExtendedStatsType::Dependency,
+            kw::CORRELATION => ExtendedStatsType::Correlation,
+            _ => return Err(self.err_here("expected CARDINALITY, DEPENDENCY or CORRELATION")),
         };
+        self.advance();
         self.expect_op(")")?;
         self.expect_kw(kw::ON)?;
         let table = self.parse_table_name()?;
         self.expect_op("(")?;
-        let mut columns = vec![self.parse_column_name_path()?];
+        let mut columns = vec![self.parse_column_name()?];
         while self.is_op(",") {
             self.advance();
-            columns.push(self.parse_column_name_path()?);
+            columns.push(self.parse_column_name()?);
         }
         self.expect_op(")")?;
         Ok(CreateStatisticsStmt {
@@ -261,122 +277,94 @@ impl<'sql> Parser<'sql> {
         self.expect_kw(kw::RESOURCE)?;
         if self.is_kw(kw::WORKLOAD) {
             self.advance();
-            let value = self.bump().text.to_ascii_uppercase();
-            let workload = match value.as_str() {
-                "TPCC" => CalibrateWorkload::Tpcc,
-                "OLTP_READ_WRITE" => CalibrateWorkload::OltpReadWrite,
-                "OLTP_READ_ONLY" => CalibrateWorkload::OltpReadOnly,
-                "OLTP_WRITE_ONLY" => CalibrateWorkload::OltpWriteOnly,
-                "TPCH_10" => CalibrateWorkload::Tpch10,
+            let workload = match self.peek().keyword {
+                kw::TPCC => CalibrateWorkload::Tpcc,
+                kw::OLTP_READ_WRITE => CalibrateWorkload::OltpReadWrite,
+                kw::OLTP_READ_ONLY => CalibrateWorkload::OltpReadOnly,
+                kw::OLTP_WRITE_ONLY => CalibrateWorkload::OltpWriteOnly,
+                kw::TPCH_10 => CalibrateWorkload::Tpch10,
                 _ => return Err(self.err_here("unknown CALIBRATE workload")),
             };
+            self.advance();
             return Ok(CalibrateResourceStmt {
                 workload: Some(workload),
                 options: Vec::new(),
             });
         }
-
-        let mut options = Vec::new();
-        while !self.at_eof() && !self.is_op(";") {
-            if self.is_op(",") {
-                self.advance();
-            }
-            let kind = self.peek().text.to_ascii_uppercase();
-            if !matches!(kind.as_str(), "START_TIME" | "END_TIME" | "DURATION") {
-                break;
-            }
-            self.advance();
-            if self.is_op("=") {
-                self.advance();
-            }
-            let option = match kind.as_str() {
-                "START_TIME" => CalibrateResourceOption::StartTime(self.parse_expr(prec::NONE)?),
-                "END_TIME" => CalibrateResourceOption::EndTime(self.parse_expr(prec::NONE)?),
-                _ if self.peek().kind == TokenKind::Str => {
-                    CalibrateResourceOption::DurationString(self.bumped_string())
-                }
-                _ if self.is_kw(kw::INTERVAL) => {
-                    self.advance();
-                    let value = self.parse_expr(prec::NONE)?;
-                    let unit = self.parse_name_or_keyword()?;
-                    CalibrateResourceOption::DurationInterval { value, unit }
-                }
-                _ => CalibrateResourceOption::Duration(self.parse_expr(prec::NONE)?),
-            };
-            if options
-                .iter()
-                .any(|existing| same_calibrate_kind(existing, &option))
-            {
-                return Err(self.err_here("duplicated CALIBRATE option"));
-            }
-            options.push(option);
-        }
+        let options = if self.at_statement_end() {
+            Vec::new()
+        } else {
+            self.parse_unique_options(
+                Self::parse_calibrate_option,
+                same_calibrate_kind,
+                "Dupliated options specified",
+            )?
+        };
         Ok(CalibrateResourceStmt {
             workload: None,
             options,
         })
     }
 
+    /// Go `DynamicCalibrateResourceOption`.
+    fn parse_calibrate_option(&mut self) -> PResult<CalibrateResourceOption> {
+        let keyword = self.peek().keyword;
+        if !matches!(keyword, kw::START_TIME | kw::END_TIME | kw::DURATION) {
+            return Err(self.err_here("expected a CALIBRATE RESOURCE option"));
+        }
+        self.advance();
+        self.accept_eq();
+        Ok(match keyword {
+            kw::START_TIME => CalibrateResourceOption::StartTime(self.parse_expr(prec::NONE)?),
+            kw::END_TIME => CalibrateResourceOption::EndTime(self.parse_expr(prec::NONE)?),
+            _ if self.is_kw(kw::INTERVAL) => {
+                self.advance();
+                let value = self.parse_expr(prec::NONE)?;
+                let unit = self.parse_time_unit()?;
+                CalibrateResourceOption::DurationInterval { value, unit }
+            }
+            _ => {
+                let value = self.parse_string_lit()?;
+                crate::duration::parse_config_duration(&value).map_err(|error| {
+                    self.err_action(&format!("The DURATION option is not a valid duration: {error}"))
+                })?;
+                CalibrateResourceOption::DurationString(value)
+            }
+        })
+    }
+
+    /// Go `RecommendIndexOptionListOpt`.
+    fn parse_recommend_options_opt(&mut self) -> PResult<Vec<RecommendIndexOption>> {
+        if !self.is_kw(kw::WITH) {
+            return Ok(Vec::new());
+        }
+        self.advance();
+        self.parse_recommend_options()
+    }
+
     fn parse_recommend_options(&mut self) -> PResult<Vec<RecommendIndexOption>> {
         let mut options = Vec::new();
         loop {
-            let name = self.parse_name_or_keyword()?;
+            let name = self.parse_identifier()?;
             self.expect_op("=")?;
-            let value = self.parse_expr(prec::NONE)?;
-            // Go's `parseRecommendOptions` gives up the whole list, without
-            // consuming anything further, when a value is not a literal
-            // (`ast.ValueExpr`): `max_num_index=-1` leaves no options.
-            if !matches!(
-                value,
-                tidb_ast::Expr::Int(_)
-                    | tidb_ast::Expr::Decimal(_)
-                    | tidb_ast::Expr::Float(_)
-                    | tidb_ast::Expr::Hex(_)
-                    | tidb_ast::Expr::Bit(_)
-                    | tidb_ast::Expr::String(_)
-                    | tidb_ast::Expr::RawString(_)
-                    | tidb_ast::Expr::CharsetString { .. }
-                    | tidb_ast::Expr::CharsetBinary { .. }
-                    | tidb_ast::Expr::Null
-                    | tidb_ast::Expr::Bool(_)
-                    | tidb_ast::Expr::ParamMarker { .. }
-            ) {
-                return Ok(Vec::new());
-            }
-            options.push(RecommendIndexOption { name, value });
+            options.push(RecommendIndexOption { name, value: self.parse_literal()? });
             if !self.is_op(",") {
-                break;
+                return Ok(options);
             }
             self.advance();
         }
-        Ok(options)
     }
 
     fn parse_misc_string(&mut self, expected: &str) -> PResult<String> {
-        let token = self.bump();
-        if token.kind != TokenKind::Str {
+        if self.peek().kind != TokenKind::Str {
             return Err(self.err_here(&format!("expected {expected}")));
         }
-        Ok(self.decode_string(&token.text))
+        Ok(self.bumped_string())
     }
 
-    fn parse_misc_u64(&mut self, expected: &str) -> PResult<u64> {
-        let token = self.bump();
-        token
-            .text
-            .parse::<u64>()
-            .map_err(|_| self.err_here(&format!("expected {expected}")))
-    }
-
-    fn parse_misc_i64(&mut self, expected: &str) -> PResult<i64> {
-        let token = self.bump();
-        token
-            .text
-            .parse::<i64>()
-            .map_err(|_| self.err_here(&format!("expected {expected}")))
-    }
 }
 
+/// Go keeps one option of each `Tp`.
 fn same_calibrate_kind(left: &CalibrateResourceOption, right: &CalibrateResourceOption) -> bool {
     matches!(
         (left, right),
@@ -388,11 +376,9 @@ fn same_calibrate_kind(left: &CalibrateResourceOption, right: &CalibrateResource
             CalibrateResourceOption::EndTime(_)
         ) | (
             CalibrateResourceOption::DurationString(_)
-                | CalibrateResourceOption::DurationInterval { .. }
-                | CalibrateResourceOption::Duration(_),
+                | CalibrateResourceOption::DurationInterval { .. },
             CalibrateResourceOption::DurationString(_)
                 | CalibrateResourceOption::DurationInterval { .. }
-                | CalibrateResourceOption::Duration(_)
         )
     )
 }

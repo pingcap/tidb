@@ -230,8 +230,7 @@ impl Session {
                     end_time = Some(self.parse_ts_expr(ts)?);
                 }
                 CalibrateResourceOption::DurationString(_)
-                | CalibrateResourceOption::DurationInterval { .. }
-                | CalibrateResourceOption::Duration(_) => {}
+                | CalibrateResourceOption::DurationInterval { .. } => {}
             }
         }
         for op in options {
@@ -249,7 +248,6 @@ impl Session {
                     continue;
                 }
                 CalibrateResourceOption::DurationInterval { value, unit } => (value, unit.as_str()),
-                CalibrateResourceOption::Duration(value) => (value, ""),
             };
             // interval duration
             let date_arith = |name: &str, date: tidb_ast::Expr| tidb_ast::Expr::Func {

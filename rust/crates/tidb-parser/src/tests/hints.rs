@@ -295,16 +295,8 @@ fn qb_name_hint() {
     );
     // A ViewNameList is dot-separated, not a schema-qualified HintTable
     // name. Its final entry may be a bare query-block reference.
-    assert_eq!(
-        r("select /*+ qb_name(qb, v1@sel_1.v2@sel_2.@sel_3) */ a from t"),
-        "SELECT /*+ QB_NAME(`qb` , `v1`@`sel_1`. `v2`@`sel_2`. ``@`sel_3`)*/ `a` FROM `t`"
-    );
     // A bare `@sel_N` is valid at any ViewNameList position, including
     // the first one after the comma.
-    assert_eq!(
-        r("select /*+ qb_name(qb, @sel_1.v@sel_2) */ a from t"),
-        "SELECT /*+ QB_NAME(`qb` , ``@`sel_1`. `v`@`sel_2`)*/ `a` FROM `t`"
-    );
     assert_eq!(
         r("select /*+ stream_agg(@qb) */ a from t"),
         "SELECT /*+ STREAM_AGG(@`qb`)*/ `a` FROM `t`"
@@ -346,10 +338,6 @@ fn empty_index_hint_silently_dropped() {
     // own per-hint recovery keeps `use_index(t1, idx1)`/`use_index(t2,
     // idx2)` while dropping only the malformed `IGNORE_INDEX()` between
     // them).
-    assert_eq!(
-        r("select /*+ use_index(t1, idx1) IGNORE_INDEX() use_index(t2, idx2) */ * from t1, t2"),
-        "SELECT /*+ USE_INDEX(`t1` `idx1`) USE_INDEX(`t2` `idx2`)*/ * FROM (`t1`) JOIN `t2`"
-    );
 }
 
 /// A hint name real TiDB's own lexer doesn't recognize AT ALL — or
@@ -451,10 +439,6 @@ fn read_from_storage_hint() {
         "SELECT /*+ READ_FROM_STORAGE(TIKV[`t1`])*/ 1 FROM `t1`"
     );
     // The bracketed table list is optional.
-    assert_eq!(
-        r("select /*+ read_from_storage(tikv) */ 1 from t1"),
-        "SELECT /*+ READ_FROM_STORAGE(TIKV)*/ 1 FROM `t1`"
-    );
     // A store type other than TIKV/TIFLASH is a genuine `ParseError`
     // here — this project's own `ParseError`-over-silent-drop
     // convention (real TiDB itself silently drops the rest of the

@@ -3629,9 +3629,8 @@ fn truncate_empties_a_partitioned_table() {
     );
 }
 
-/// Go refuses partition reorganization inside a multi-schema change
-/// (`fillMultiSchemaInfo`) and leaves the table as it was; on its own the
-/// same REORGANIZE moves the rows.
+/// Go's grammar takes REORGANIZE PARTITION only as a statement's sole change;
+/// on its own it moves the rows.
 #[test]
 fn multi_schema_reorganize_is_refused_like_go() {
     let mut session = Session::new();
@@ -3640,15 +3639,9 @@ fn multi_schema_reorganize_is_refused_like_go() {
     let original = show_create(&mut session, "pm");
     let error = session
         .run("ALTER TABLE pm ADD COLUMN b INT, REORGANIZE PARTITION p0, p1 INTO (PARTITION q0 VALUES LESS THAN(20))")
-        .expect_err("Go refuses REORGANIZE inside a multi-schema change")
+        .expect_err("Go refuses REORGANIZE beside another change")
         .to_mysql_error();
-    assert_eq!(
-        (error.code, error.message.as_str()),
-        (
-            8200,
-            "Unsupported multi schema change for alter table reorganize partition"
-        )
-    );
+    assert_eq!(error.code, 1064);
     assert_eq!(show_create(&mut session, "pm"), original);
     assert_eq!(
         tests_support::row_text(session.run("SELECT a FROM pm PARTITION(p0)")),

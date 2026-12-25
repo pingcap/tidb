@@ -96,15 +96,17 @@ fn stats_select_prefix(priority: Priority) -> &'static str {
 
 /// Go `execRowsAtSnapshot`.
 fn exec_rows_at_snapshot<C: StatsSessionContext + ?Sized>(
+    ctx: &dyn tidb_sqlexec::ExecutionContext,
     sctx: &C,
     snapshot: u64,
     sql: &str,
     args: &[SqlArg<'_>],
 ) -> Result<Vec<Vec<Datum>>, SqlExecError> {
     if snapshot == 0 {
-        return exec_rows(sctx, sql, args).map(|(rows, _)| rows);
+        return tidb_stats_handle_util::exec_rows_with_ctx(ctx, sctx, sql, args).map(|(rows, _)| rows);
     }
-    tidb_stats_handle_util::exec_with_opts(
+    tidb_stats_handle_util::exec_with_opts_with_ctx(
+        ctx,
         sctx,
         &[
             tidb_sqlexec::exec_option_with_snapshot(snapshot),
@@ -124,6 +126,7 @@ pub fn stats_meta_by_table_id_from_storage<C: StatsSessionContext + ?Sized>(
     snapshot: u64,
 ) -> Result<(u64, i64, i64), SqlExecError> {
     let rows = exec_rows_at_snapshot(
+        &*tidb_stats_handle_util::STATS_CONTEXT,
         sctx,
         snapshot,
         "SELECT version, modify_count, count from mysql.stats_meta where table_id = %? order by version",
@@ -151,6 +154,7 @@ pub fn histogram_from_storage_with_priority<C: StatsSessionContext + ?Sized>(
     priority: Priority,
 ) -> Result<Histogram, SqlExecError> {
     histogram_from_storage_with_params(
+        &*tidb_stats_handle_util::STATS_CONTEXT,
         sctx,
         &HistogramLoadParams {
             tp,
@@ -185,6 +189,7 @@ struct HistogramLoadParams<'a> {
 
 /// Go `histogramFromStorageWithParams`.
 fn histogram_from_storage_with_params<C: StatsSessionContext + ?Sized>(
+    ctx: &dyn tidb_sqlexec::ExecutionContext,
     sctx: &C,
     params: &HistogramLoadParams<'_>,
 ) -> Result<Histogram, SqlExecError> {
@@ -197,6 +202,7 @@ fn histogram_from_storage_with_params<C: StatsSessionContext + ?Sized>(
         stats_select_prefix(params.priority)
     );
     let rows = exec_rows_at_snapshot(
+        ctx,
         sctx,
         params.snapshot,
         &sql,
@@ -256,11 +262,12 @@ pub fn hist_meta_from_storage_with_high_priority<C: StatsSessionContext + ?Sized
     hist_id: i64,
     column_type: Option<&FieldType>,
 ) -> Result<Option<(Histogram, i64)>, SqlExecError> {
-    hist_meta_from_storage(sctx, table_id, is_index, hist_id, column_type, 0, Priority::High)
+    hist_meta_from_storage(&*tidb_stats_handle_util::STATS_CONTEXT, sctx, table_id, is_index, hist_id, column_type, 0, Priority::High)
 }
 
 /// Go `histMetaFromStorage`.
 fn hist_meta_from_storage<C: StatsSessionContext + ?Sized>(
+    ctx: &dyn tidb_sqlexec::ExecutionContext,
     sctx: &C,
     table_id: i64,
     is_index: bool,
@@ -276,6 +283,7 @@ fn hist_meta_from_storage<C: StatsSessionContext + ?Sized>(
         stats_select_prefix(priority)
     );
     let rows = exec_rows_at_snapshot(
+        ctx,
         sctx,
         snapshot,
         &sql,
@@ -302,19 +310,22 @@ fn hist_meta_from_storage<C: StatsSessionContext + ?Sized>(
 }
 
 /// Go `ReadColumnDistributionStats`: one column's metadata, TopN and
-/// histogram from one MVCC snapshot with normal priority, without touching
+/// histogram from one MVCC snapshot with normal priority under `ctx`, without touching
 /// the statistics cache. Any read or decoding failure fails the whole read.
 pub fn read_column_distribution_stats<C: StatsSessionContext + ?Sized>(
+    ctx: &tidb_gocontext::Context,
     sctx: &C,
     physical_table_id: i64,
     col_info: &tidb_stats::column::ColumnInfo,
 ) -> Result<Option<tidb_stats::Column>, SqlExecError> {
+    let ctx = &tidb_kv::with_internal_source_type(ctx, tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY);
     let snapshot = sctx.current_ts()?;
     let (col_id, tp, name) = {
         let info = col_info.read();
         (info.id, info.field_type.clone(), info.name.original().to_owned())
     };
     let Some((hist_meta, stats_ver)) = hist_meta_from_storage(
+        ctx,
         sctx,
         physical_table_id,
         false,
@@ -345,6 +356,7 @@ pub fn read_column_distribution_stats<C: StatsSessionContext + ?Sized>(
         return Ok(Some(column));
     }
     column.top_n = topn_from_storage_with_params(
+        ctx,
         sctx,
         physical_table_id,
         false,
@@ -353,6 +365,7 @@ pub fn read_column_distribution_stats<C: StatsSessionContext + ?Sized>(
         snapshot,
     )?;
     column.histogram = histogram_from_storage_with_params(
+        ctx,
         sctx,
         &HistogramLoadParams {
             tp: &tp,
@@ -527,11 +540,12 @@ pub fn top_n_from_storage<C: StatsSessionContext + ?Sized>(
     is_index: bool,
     hist_id: i64,
 ) -> Result<Option<TopN>, SqlExecError> {
-    topn_from_storage_with_params(sctx, tbl_id, is_index, hist_id, Priority::High, 0)
+    topn_from_storage_with_params(&*tidb_stats_handle_util::STATS_CONTEXT, sctx, tbl_id, is_index, hist_id, Priority::High, 0)
 }
 
 /// Go `topNFromStorageWithParams`.
 fn topn_from_storage_with_params<C: StatsSessionContext + ?Sized>(
+    ctx: &dyn tidb_sqlexec::ExecutionContext,
     sctx: &C,
     tbl_id: i64,
     is_index: bool,
@@ -544,6 +558,7 @@ fn topn_from_storage_with_params<C: StatsSessionContext + ?Sized>(
         &mut (tbl_id, is_index, hist_id, priority),
     );
     let rows = exec_rows_at_snapshot(
+        ctx,
         sctx,
         snapshot,
         &format!(

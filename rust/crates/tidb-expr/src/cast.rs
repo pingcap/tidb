@@ -640,12 +640,12 @@ pub(crate) fn eval_cast(
         target.set_flen(if *flen == 0 {
             tidb_datatype::UNSPECIFIED_LENGTH
         } else {
-            i64::from(*flen)
+            *flen
         });
-        target.set_decimal(if *scale == UNSPECIFIED_CAST_SCALE {
+        target.set_decimal(if *scale == i64::from(UNSPECIFIED_CAST_SCALE) {
             tidb_datatype::UNSPECIFIED_LENGTH
         } else {
-            i64::from(*scale)
+            *scale
         });
     }
     // Go casts a binary literal through `CastRealAsReal`, which returns the
@@ -726,8 +726,7 @@ fn eval_cast_value(
             };
             let target = FieldType::new(FieldTypeCode::VarString)
                 .with_flen(
-                    len.map(i64::from)
-                        .unwrap_or(tidb_datatype::UNSPECIFIED_LENGTH),
+                    len.unwrap_or(tidb_datatype::UNSPECIFIED_LENGTH),
                 )
                 .with_charset_name(&target_charset)
                 .with_collation_name(&target_collation);
@@ -739,8 +738,7 @@ fn eval_cast_value(
         CastType::Binary { len } => {
             let target = FieldType::new(FieldTypeCode::String)
                 .with_flen(
-                    len.map(i64::from)
-                        .unwrap_or(tidb_datatype::UNSPECIFIED_LENGTH),
+                    len.unwrap_or(tidb_datatype::UNSPECIFIED_LENGTH),
                 )
                 .with_charset_name("binary")
                 .with_collation_name("binary");
@@ -755,13 +753,13 @@ fn eval_cast_value(
             source,
             ctx,
             tidb_datatype::TimeType::DateTime,
-            i64::from(fsp.unwrap_or(0)),
+            fsp.unwrap_or(0),
         ),
         CastType::Year => cast_to_year(&v, ctx),
         CastType::Vector { dimensions } => {
             let mut target = FieldType::new(FieldTypeCode::VectorFloat32);
             if let Some(dimensions) = dimensions {
-                target.set_flen(i64::from(*dimensions));
+                target.set_flen(*dimensions);
             }
             let source_name = source
                 .map(|field_type| tidb_datatype::type_str(field_type.code()))
@@ -778,8 +776,10 @@ fn eval_cast_value(
                     Some(error) => Err(EvalError::Vector(error.message().to_owned())),
                 })
         }
-        CastType::Time { fsp } => cast_to_duration(&v, source, ctx, i64::from(fsp.unwrap_or(0))),
+        CastType::Time { fsp } => cast_to_duration(&v, source, ctx, fsp.unwrap_or(0)),
         CastType::Json => crate::builtin_ext::cast_as_json(&v),
+        // Go's preprocessor refuses the statement.
+        CastType::Geometry(_) => Err(EvalError::Unsupported("spatial type casts")),
     }
 }
 

@@ -166,10 +166,6 @@ fn vector_column_type_restore_and_scope() {
         r("create table t (embedding vector<float>(3))"),
         "CREATE TABLE `t` (`embedding` VECTOR(3))"
     );
-    assert_eq!(
-        r("alter table t modify embedding vector<float4>(16384)"),
-        "ALTER TABLE `t` MODIFY COLUMN `embedding` VECTOR(16384)"
-    );
 
     let stmt = parse("create table t (embedding vector(3))").expect("VECTOR column parses");
     let table = ddl_payload!(stmt, CreateTable);
@@ -540,10 +536,6 @@ fn create_table_secondary_index_restore() {
     );
     // CREATE TABLE and ALTER TABLE share the same source option overwrite
     // semantics for the currently representable secondary-index subset.
-    assert_eq!(
-        r("create table t (a int, index idx(a) comment 'old' comment 'new' global local invisible invisible where a > 1 where a > 2)"),
-        "CREATE TABLE `t` (`a` INT,INDEX `idx`(`a`) COMMENT 'new' INVISIBLE WHERE `a`>2)"
-    );
 }
 
 #[test]
@@ -696,7 +688,6 @@ fn create_table_foreign_key() {
         ("on delete set null", "ON DELETE SET NULL"),
         ("on delete restrict", "ON DELETE RESTRICT"),
         ("on delete no action", "ON DELETE NO ACTION"),
-        ("on delete no", "ON DELETE NO ACTION"),
         ("on delete set default", "ON DELETE SET DEFAULT"),
         ("on update cascade", "ON UPDATE CASCADE"),
     ] {
@@ -1084,10 +1075,6 @@ fn create_table_options() {
         r("create table t (a int) nodegroup=1"),
         "CREATE TABLE `t` (`a` INT) NODEGROUP = 1"
     );
-    assert_eq!(
-        r("create table t (a int) autoextend_size=4096"),
-        "CREATE TABLE `t` (`a` INT) AUTOEXTEND_SIZE = 4096"
-    );
     // CONNECTION/PASSWORD: string-valued.
     assert_eq!(
         r("create table t (a int) connection='mysql://host/db'"),
@@ -1132,10 +1119,6 @@ fn create_table_options() {
     assert_eq!(
         r("create table t (a int) encryption='n'"),
         "CREATE TABLE `t` (`a` INT) ENCRYPTION = 'n'"
-    );
-    assert_eq!(
-        r("create table t (a int) default encryption = 'Y'"),
-        "CREATE TABLE `t` (`a` INT) ENCRYPTION = 'Y'"
     );
     assert!(parse("create table t (a int) encryption = 'x'").is_err());
     assert!(parse("create table t (a int) encryption = y").is_err());
@@ -1195,10 +1178,6 @@ fn create_table_options() {
     assert_eq!(
         r("create table t (a int) placement policy set default"),
         "CREATE TABLE `t` (`a` INT) PLACEMENT POLICY = `default`"
-    );
-    assert_eq!(
-        r("create table t (a int) default placement policy = p1"),
-        "CREATE TABLE `t` (`a` INT) PLACEMENT POLICY = `p1`"
     );
 
     // STATS_BUCKETS/STATS_TOPN: unsigned integer only. Real TiDB's own

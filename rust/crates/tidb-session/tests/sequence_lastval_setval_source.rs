@@ -44,14 +44,9 @@ fn lastval_setval_and_arity() {
     assert_eq!(one(&mut session, "select setval(seq, 5)"), "NULL");
     assert_eq!(one(&mut session, "select nextval(seq)"), "102");
 
-    // Zero-arg LASTVAL: Go's arity is exactly 1 -> 1582.
-    let error = session
-        .run("select lastval()")
-        .expect_err("LASTVAL requires the sequence argument");
-    assert!(
-        error
-            .to_string()
-            .contains("Incorrect parameter count in the call to native function 'lastval'"),
-        "{error}"
-    );
+    // Go's grammar fixes both calls' arguments.
+    for sql in ["select lastval()", "select setval(seq)"] {
+        let error = session.run(sql).expect_err(sql).to_mysql_error();
+        assert_eq!(error.code, 1064, "{sql}");
+    }
 }

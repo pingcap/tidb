@@ -40,6 +40,24 @@ pub fn top_n_meta_to_datum<TZ: TimeZone>(
     tidb_tablecodec::unflatten_datum_in_time_zone(datum, field_type, timezone).map_err(TopNDecodeError::Unflatten)
 }
 
+/// Go `DecodeColumnTopNValue`: a column's TopN value for a reader that needs
+/// a string's comparison bytes, which stay as they are stored.
+///
+/// # Errors
+///
+/// As [`top_n_meta_to_datum`].
+pub fn decode_column_top_n_value<TZ: TimeZone>(
+    encoded: &[u8],
+    field_type: &FieldType,
+    timezone: Option<&TZ>,
+) -> Result<Datum, TopNDecodeError> {
+    let datum = decode_one(encoded).map_err(TopNDecodeError::Codec)?.1;
+    if field_type.code().is_string() {
+        return Ok(datum);
+    }
+    tidb_tablecodec::unflatten_datum_in_time_zone(datum, field_type, timezone).map_err(TopNDecodeError::Unflatten)
+}
+
 /// Why [`top_n_meta_to_datum`] failed.
 #[derive(Debug)]
 pub enum TopNDecodeError {

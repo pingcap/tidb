@@ -99,7 +99,7 @@ fn match_against_builds_and_fails_only_at_evaluation() {
         ("select match(a) against(NULL) from ft", rows(&[&["NULL"]])),
         ("select match(a, c) against(NULL) from ft", rows(&[&["NULL"]])),
         ("select 1 from ft where match(a) against(NULL)", rows(&[])),
-        ("select match(a) against(NULL) is null from ft", rows(&[&["1"]])),
+        ("select (match(a) against(NULL)) is null from ft", rows(&[&["1"]])),
         ("select match_against(NULL, a) from ft", rows(&[&["NULL"]])),
     ] {
         assert_eq!(row_text(session.run(sql)), expected, "{sql}");
@@ -108,7 +108,7 @@ fn match_against_builds_and_fails_only_at_evaluation() {
         ("select match(a) against('x') from ft", MATCH_OUTSIDE_INDEX),
         ("select match(a) against('x' in natural language mode) from ft", MATCH_OUTSIDE_INDEX),
         ("select 1 from ft where match(a) against('x')", MATCH_OUTSIDE_INDEX),
-        ("select match(a) against('x') is null from ft", MATCH_OUTSIDE_INDEX),
+        ("select (match(a) against('x')) is null from ft", MATCH_OUTSIDE_INDEX),
         ("select match_against('x', a) from ft", MATCH_OUTSIDE_INDEX),
         ("select match(b) against('x') from ft", NON_STRING_COLUMN),
         ("select match(b) against(NULL) from ft", NON_STRING_COLUMN),

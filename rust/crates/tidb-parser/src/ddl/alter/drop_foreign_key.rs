@@ -33,6 +33,6 @@ pub(crate) fn parse(parser: &mut Parser) -> PResult<Option<AlterTableAction>> {
     parser.bump();
     parser.expect_kw(kw::KEY)?;
     Ok(Some(AlterTableAction::DropForeignKey(DropForeignKey {
-        name: parser.parse_ident_like_name()?,
+        name: parser.parse_identifier()?,
     })))
 }

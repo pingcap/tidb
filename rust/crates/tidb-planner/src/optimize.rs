@@ -2095,5 +2095,6 @@ pub fn record_relevant_opt_vars_and_fixes(
     let scope = tidb_variable::relevant_opt::record_scope();
     crate::preprocess::validate_query_usage(query, ctx)?;
     crate::statement_plan::optimize_query_stmt(hooks, query, catalog, current_db, ctx)?;
-    Ok(scope.recorded())
+    let recorded = scope.recorded();
+    Ok((recorded.vars.into_iter().collect(), recorded.fixes.into_keys().collect()))
 }

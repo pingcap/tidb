@@ -31,14 +31,17 @@ impl<'sql> Parser<'sql> {
         let if_not_exists = self.parse_if_not_exists()?;
         let name = self.parse_table_name()?;
         let mut options = Vec::new();
+        while let Some(option) = self.parse_sequence_option()? {
+            options.push(option);
+        }
         let mut table_options = Vec::new();
-        loop {
-            if let Some(option) = self.parse_sequence_option()? {
-                options.push(option);
-            } else if let Some(option) = self.parse_table_option()? {
-                table_options.push(option);
-            } else {
-                break;
+        while let Some(option) = self.parse_table_option()? {
+            table_options.push(option);
+            if self.is_op(",") {
+                self.advance();
+                if !self.starts_table_option() {
+                    return Err(self.err_here("expected a table option after the comma"));
+                }
             }
         }
         Ok(CreateSequenceStmt {
@@ -91,8 +94,8 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_alter_instance(&mut self) -> PResult<AlterInstanceStmt> {
         self.expect_kw(kw::ALTER)?;
         self.expect_kw(kw::INSTANCE)?;
-        self.expect_token_literal("RELOAD")?;
-        self.expect_token_literal("TLS")?;
+        self.expect_kw(kw::RELOAD)?;
+        self.expect_kw(kw::TLS)?;
         let no_rollback_on_error = if self.is_kw(kw::NO) {
             self.advance();
             self.expect_kw(kw::ROLLBACK)?;
@@ -111,24 +114,9 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_alter_range(&mut self) -> PResult<AlterRangeStmt> {
         self.expect_kw(kw::ALTER)?;
         self.expect_kw(kw::RANGE)?;
-        let range_name = self.parse_non_string_ident_like_name()?;
+        let range_name = self.parse_identifier()?;
 
-        let placement = if self.is_kw(kw::PLACEMENT) {
-            self.advance();
-            self.expect_kw(kw::POLICY)?;
-            if self.is_op("=") {
-                self.advance();
-            }
-            let policy = if self.is_kw(kw::DEFAULT) {
-                self.advance();
-                "default".to_owned()
-            } else {
-                self.parse_non_string_ident_like_name()?
-            };
-            Some(PlacementOption::Policy(policy))
-        } else {
-            self.parse_placement_option()?
-        };
+        let placement = Some(PlacementOption::Policy(self.parse_placement_policy_option()?));
 
         Ok(AlterRangeStmt {
             range_name,
@@ -144,19 +132,19 @@ impl<'sql> Parser<'sql> {
             if self.is_kw(kw::BY) || self.is_op("=") {
                 self.advance();
             }
-            SequenceOption::IncrementBy(self.parse_sequence_integer()?)
+            SequenceOption::IncrementBy(self.parse_signed_num()?)
         } else if self.is_kw(kw::START) {
             self.advance();
             if self.is_kw(kw::WITH) || self.is_op("=") {
                 self.advance();
             }
-            SequenceOption::StartWith(self.parse_sequence_integer()?)
+            SequenceOption::StartWith(self.parse_signed_num()?)
         } else if self.is_kw(kw::MINVALUE) {
             self.advance();
             if self.is_op("=") {
                 self.advance();
             }
-            SequenceOption::MinValue(self.parse_sequence_integer()?)
+            SequenceOption::MinValue(self.parse_signed_num()?)
         } else if self.is_kw(kw::NOMINVALUE) {
             self.advance();
             SequenceOption::NoMinValue
@@ -182,7 +170,7 @@ impl<'sql> Parser<'sql> {
             if self.is_op("=") {
                 self.advance();
             }
-            SequenceOption::MaxValue(self.parse_sequence_integer()?)
+            SequenceOption::MaxValue(self.parse_signed_num()?)
         } else if self.is_kw(kw::NOMAXVALUE) {
             self.advance();
             SequenceOption::NoMaxValue
@@ -191,7 +179,7 @@ impl<'sql> Parser<'sql> {
             if self.is_op("=") {
                 self.advance();
             }
-            SequenceOption::Cache(self.parse_sequence_integer()?)
+            SequenceOption::Cache(self.parse_signed_num()?)
         } else if self.is_kw(kw::NOCACHE) {
             self.advance();
             SequenceOption::NoCache
@@ -207,8 +195,8 @@ impl<'sql> Parser<'sql> {
         Ok(Some(option))
     }
 
-    /// Extends [`Parser::parse_sequence_option`] with ALTER-only
-    /// `RESTART [WITH | =] value`.
+    /// Go `AlterSequenceOption`: a sequence option, or `RESTART` with a value
+    /// or none.
     fn parse_alter_sequence_option(&mut self) -> PResult<Option<SequenceOption>> {
         if let Some(option) = self.parse_sequence_option()? {
             return Ok(Some(option));
@@ -217,46 +205,16 @@ impl<'sql> Parser<'sql> {
             return Ok(None);
         }
         self.advance();
-        if self.is_kw(kw::WITH) || self.is_op("=") {
+        let marked = self.is_kw(kw::WITH) || self.is_op("=");
+        if marked {
             self.advance();
+        }
+        if marked || self.is_op("+") || self.is_op("-") || self.peek().kind == TokenKind::IntLit {
             Ok(Some(SequenceOption::RestartWith(
-                self.parse_sequence_integer()?,
+                self.parse_signed_num()?,
             )))
         } else {
             Ok(Some(SequenceOption::Restart))
-        }
-    }
-
-    /// Parses Go's signed sequence integer without introducing a wider or
-    /// narrower range at the translation boundary.
-    fn parse_sequence_integer(&mut self) -> PResult<i64> {
-        let negative = if self.is_op("-") {
-            self.advance();
-            true
-        } else {
-            if self.is_op("+") {
-                self.advance();
-            }
-            false
-        };
-        let token = self.peek().clone();
-        if token.kind != TokenKind::IntLit {
-            return Err(self.err_here("expected an integer sequence-option value"));
-        }
-        self.advance();
-        let value: u64 = token
-            .text
-            .parse()
-            .map_err(|_| self.err_here("sequence-option value out of signed 64-bit range"))?;
-        if negative {
-            if value > 1_u64 << 63 {
-                return Err(self.err_here("sequence-option value out of signed 64-bit range"));
-            }
-            Ok((value as i64).wrapping_neg())
-        } else if value > i64::MAX as u64 {
-            Err(self.err_here("sequence-option value out of signed 64-bit range"))
-        } else {
-            Ok(value as i64)
         }
     }
 }

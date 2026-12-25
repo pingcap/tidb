@@ -214,11 +214,16 @@ pub fn redact_url(value: &str) -> String {
     u.string()
 }
 
-/// Escapes a string literal's body (backslash and quote doubling) without
-/// the `_utf8mb4` charset-introducer prefix the value-expression restore adds —
-/// used where the Go AST restores a plain quoted string, such as `COMMENT`.
+/// The body of a string value in an expression, as Go's `ValueExpr` restores it
+/// whatever the SQL mode.
 pub(crate) fn escape_string_literal(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('\'', "''")
+    double_quotes(&value.replace('\\', "\\\\"))
+}
+
+/// The body of any other string, as Go's `RestoreCtx.WriteString` writes it: a
+/// backslash stays as it is.
+pub(crate) fn double_quotes(value: &str) -> String {
+    value.replace('\'', "''")
 }
 
 /// Drops leading zeros from an integer literal's digits, matching how the Go
@@ -234,7 +239,7 @@ pub(crate) fn normalize_int(digits: &str) -> String {
 
 /// Normalizes a decimal literal's text: a leading `.` gains a `0` prefix
 /// (`.5` -> `0.5`), and leading integer-part zeros are removed
-/// (`00.0001000` -> `0.0001000`), matching the Go AST. Trailing zeros are
+/// (`00.0001000` -> `0.0001000`), as is a bare trailing `.`, matching the Go AST. Trailing zeros are
 /// preserved. Then clamped to real MySQL/TiDB's own internal storage limit (see
 /// [`clamp_decimal_magnitude`]).
 pub(crate) fn normalize_decimal(text: &str) -> String {
@@ -243,10 +248,11 @@ pub(crate) fn normalize_decimal(text: &str) -> String {
     } else {
         text.to_string()
     };
-    let text = if let Some((integer, fraction)) = text.split_once('.') {
+    let split = text.split_once('.').filter(|(_, fraction)| !fraction.is_empty());
+    let text = if let Some((integer, fraction)) = split {
         format!("{}.{}", normalize_int(integer), fraction)
     } else {
-        normalize_int(&text)
+        normalize_int(text.trim_end_matches('.'))
     };
     clamp_decimal_magnitude(&text)
 }

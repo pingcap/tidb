@@ -50,6 +50,9 @@ pub static ERR_SYNTAX: LazyLock<TerrorError> =
 /// Source `parser.ErrParse` (`pkg/parser/parser_api.go:31`).
 pub static ERR_PARSE: LazyLock<TerrorError> =
     LazyLock::new(|| std_err(Class::Parser, errcode::ErrParse));
+/// Source `parser.ErrDataOutOfRange` (`pkg/parser/yy_parser.go`).
+pub static ERR_DATA_OUT_OF_RANGE: LazyLock<TerrorError> =
+    LazyLock::new(|| std_err(Class::Parser, errcode::ErrDataOutOfRange));
 /// Source `parser.ErrUnknownCharacterSet` (`pkg/parser/parser_api.go:33`).
 pub static ERR_UNKNOWN_CHARACTER_SET: LazyLock<TerrorError> =
     LazyLock::new(|| std_err(Class::Parser, errcode::ErrUnknownCharacterSet));

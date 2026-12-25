@@ -11,782 +11,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Optimizer-hint parsing: the `/*+ ... */` comment scanner and the
-//! per-hint-name productions it dispatches to.
-//!
-//! This mirrors Go's SEPARATE hint grammar in `pkg/parser/hintparser.y`,
-//! which the main grammar invokes over a hint comment's inner text; here the
-//! same split is a nested sub-`Parser` over that text rather than a second
-//! generated parser.
+//! Go's optimizer-hint parser (`pkg/parser/hintparser.y`,
+//! `hintparserimpl.go`): the grammar of a `/*+ ... */` comment's text, over
+//! the statement scanner's raw tokens.
 
-use super::*;
-use tidb_lexer::kw;
+use tidb_ast::{Hint, HintKind, HintTable, LeadingElement};
+use tidb_lexer::{BorrowedToken, Lexer, SqlMode, TokenKind};
 
-impl<'sql> Parser<'sql> {
-    /// Parses one hint inside a `/*+ ... */` comment, dispatching on the
-    /// hint's own name — see [`tidb_ast::Hint`]'s own doc for exactly
-    /// which names/shapes are modelled. Called on the NESTED sub-`Parser`
-    /// [`parse_hint_comment`] constructs over the comment's own inner
-    /// text, reusing this same token-cursor infrastructure rather than a
-    /// bespoke hint-only lexer/parser.
-    fn parse_one_hint(&mut self) -> PResult<Hint> {
-        if !matches!(self.peek().kind, TokenKind::Ident | TokenKind::Keyword) {
-            return Err(self.err_here("expected an optimizer hint name"));
-        }
-        let written = self.bump().text.clone();
-        // Go `hintTokenMap[strings.ToUpper(lit)]`: Unicode simple uppercase,
-        // so `\u{17F}` and `\u{131}` reach the `S` and `I` hint keywords.
-        let mut hint = self.parse_named_hint(tidb_mysql::to_uppercase(&written))?;
-        if written != hint.name {
-            hint.written_name = Some(written.into_owned());
-        }
-        Ok(hint)
-    }
-
-    /// Go `hp.next()` of an unexpected argument token, then
-    /// `hp.skipToCloseParen(); return nil`: the hint is dropped with no
-    /// warning. Consumes the token and everything through the `)` that closes
-    /// the hint (a `)` taken as the unexpected token itself does not count),
-    /// and answers the [`DROPPED_HINT`] marker.
-    fn drop_hint_to_close_paren(&mut self) -> crate::ParseError {
-        if !self.at_eof() {
-            self.advance();
-        }
-        let mut depth = 1;
-        while depth > 0 && !self.at_eof() {
-            if self.is_op("(") {
-                depth += 1;
-            } else if self.is_op(")") {
-                depth -= 1;
-            }
-            self.advance();
-        }
-        crate::ParseError {
-            message: DROPPED_HINT.to_owned(),
-            offset: self.peek().end_offset,
-            near_offset: self.peek().offset,
-            terror: None,
-            message_follows_near: false,
-        }
-    }
-
-    /// Go's hint lexer: an identifier is the hint keyword `kw` when
-    /// `strings.ToUpper` of its text is (`hintTokenMap[strings.ToUpper(lit)]`).
-    fn is_hint_kw(&self, kw: &str) -> bool {
-        matches!(self.peek().kind, TokenKind::Ident | TokenKind::Keyword)
-            && tidb_mysql::to_uppercase(&self.peek().text) == kw
-    }
-
-    /// The production for the hint named `name` (uppercase), whose name
-    /// token is already consumed.
-    fn parse_named_hint(&mut self, name: String) -> PResult<Hint> {
-        match name.as_str() {
-            "JOIN_FIXED_ORDER" if !self.is_op("(") => Ok(Hint {
-                name,
-                written_name: None,
-                kind: HintKind::Nullary { qb_name: None },
-            }),
-            "INL_JOIN"
-            | "INL_HASH_JOIN"
-            | "INL_MERGE_JOIN"
-            | "HASH_JOIN"
-            | "HASH_JOIN_BUILD"
-            | "HASH_JOIN_PROBE"
-            | "BROADCAST_JOIN"
-            | "SHUFFLE_JOIN"
-            | "SWAP_JOIN_INPUTS"
-            | "NO_SWAP_JOIN_INPUTS"
-            | "NO_HASH_JOIN"
-            | "MERGE_JOIN"
-            | "NO_MERGE_JOIN"
-            | "TIDB_SMJ"
-            | "TIDB_INLJ"
-            | "TIDB_HJ"
-            | "INDEX_JOIN"
-            | "INDEX_HASH_JOIN"
-            | "INDEX_MERGE_JOIN"
-            | "NO_INDEX_JOIN"
-            | "NO_INDEX_HASH_JOIN"
-            | "NO_INDEX_MERGE_JOIN" => {
-                self.expect_op("(")?;
-                // An OPTIONAL leading `@qb_name`, read directly from
-                // `pkg/parser/hintparser.go`'s `parseTableLevelHint`
-                // (calls the SAME shared `parseQBName()` the
-                // `MAX_EXECUTION_TIME`/`NTH_PLAN`/`QB_NAME` arms already
-                // use) — see `tidb_ast::HintKind::Tables`'s own doc.
-                let qb_name = if self.peek().kind == TokenKind::UserVar {
-                    Some(self.bumped_at_name())
-                } else {
-                    None
-                };
-                let mut tables = Vec::new();
-                if !self.is_op(")") {
-                    tables.push(self.parse_hint_table()?);
-                    while self.is_op(",") {
-                        self.advance();
-                        tables.push(self.parse_hint_table()?);
-                    }
-                }
-                self.expect_op(")")?;
-                Ok(Hint {
-                    name,
-                    written_name: None,
-                    kind: HintKind::Tables {
-                        qb_name,
-                        tables: tables.into(),
-                    },
-                })
-            }
-            "HYPO_INDEX" => {
-                self.expect_op("(")?;
-                let qb_name = if self.peek().kind == TokenKind::UserVar {
-                    Some(self.bumped_at_name())
-                } else {
-                    None
-                };
-                if self.is_op(")") {
-                    return Err(self.err_here("expected a table name"));
-                }
-                let mut tables = vec![self.parse_hint_table()?];
-                while self.is_op(",") {
-                    self.advance();
-                    tables.push(HintTable {
-                        db_name: None,
-                        name: self.parse_charset_name()?,
-                        qb_name: None,
-                        partitions: Vec::new(),
-                    });
-                }
-                self.expect_op(")")?;
-                Ok(Hint {
-                    name,
-                    written_name: None,
-                    kind: HintKind::Tables {
-                        qb_name,
-                        tables: tables.into(),
-                    },
-                })
-            }
-            // `MERGE` is a genuine PARSE/RESTORE asymmetry in real TiDB,
-            // confirmed via `godump restore` after this project's own
-            // coverage measurement caught it: it PARSES a table list
-            // exactly like `MERGE_JOIN`/etc. above (`MERGE(t1, t2)` is
-            // valid grammar), but ALWAYS restores as bare `MERGE()`. The AST
-            // retains the parsed tables because `hint.ParsePlanHints` uses
-            // their presence to diagnose incorrect MERGE usage; only restore
-            // discards them. Real TiDB's own
-            // restore code puts `"merge"` in its argument-less bucket
-            // even though `parseOneHint` dispatches it through the
-            // SAME table-list parser as `MERGE_JOIN`. `NO_MERGE`
-            // (distinct from `NO_MERGE_JOIN`, which IS a normal
-            // table-list hint) is a genuinely different, real MySQL
-            // compatibility hint that real TiDB doesn't support AT ALL
-            // — parsed only far enough to skip its own args, producing no
-            // hint node.
-            "MERGE" => {
-                self.expect_op("(")?;
-                let qb_name = if self.peek().kind == TokenKind::UserVar {
-                    Some(self.bumped_at_name())
-                } else {
-                    None
-                };
-                let mut tables = Vec::new();
-                if !self.is_op(")") {
-                    tables.push(self.parse_hint_table()?);
-                    while self.is_op(",") {
-                        self.advance();
-                        tables.push(self.parse_hint_table()?);
-                    }
-                }
-                self.expect_op(")")?;
-                Ok(Hint {
-                    name,
-                    written_name: None,
-                    kind: HintKind::Tables {
-                        qb_name,
-                        tables: tables.into(),
-                    },
-                })
-            }
-            "USE_INDEX"
-            | "FORCE_INDEX"
-            | "USE_INDEX_MERGE"
-            | "IGNORE_INDEX"
-            | "INDEX_LOOKUP_PUSHDOWN"
-            | "NO_INDEX_LOOKUP_PUSHDOWN"
-            | "ORDER_INDEX"
-            | "NO_ORDER_INDEX" => {
-                self.expect_op("(")?;
-                // Direct translation of Go's `parseIndexLevelHint`: every
-                // index-level spelling has the SAME optional query-block
-                // prefix, one required hint table, optional comma, and
-                // optional index-name list.
-                let qb_name = if self.peek().kind == TokenKind::UserVar {
-                    Some(self.bumped_at_name())
-                } else {
-                    None
-                };
-                let table = self.parse_hint_table()?;
-                // Optional comma between the table and the index list
-                // (confirmed via `godump restore`: both `USE_INDEX(t idx)`
-                // and `USE_INDEX(t, idx)` parse and restore identically).
-                if self.is_op(",") {
-                    self.advance();
-                }
-                let mut indexes = Vec::new();
-                if !self.is_op(")") {
-                    indexes.push(self.parse_charset_name()?);
-                    while self.is_op(",") {
-                        self.advance();
-                        indexes.push(self.parse_charset_name()?);
-                    }
-                }
-                self.expect_op(")")?;
-                Ok(Hint {
-                    name,
-                    written_name: None,
-                    kind: HintKind::Index {
-                        qb_name,
-                        table,
-                        indexes,
-                    },
-                })
-            }
-            // `LEADING` gets its own recursive arm: real TiDB's own
-            // `parseLeadingTableList` calls `parseLeadingElement()`
-            // unconditionally once before ever checking for a comma, so
-            // `LEADING()` (empty) is a parse failure there. The surrounding
-            // hint parser converts that failure to the source warning and
-            // omits the malformed occurrence.
-            // The recursive tree and optional hint-level `@qb` prefix are
-            // preserved in `HintKind::Leading` so restore matches Go.
-            "LEADING" => {
-                self.expect_op("(")?;
-                let qb_name = if self.peek().kind == TokenKind::UserVar {
-                    Some(self.bumped_at_name())
-                } else {
-                    None
-                };
-                let mut elements = vec![self.parse_leading_element()?];
-                while self.is_op(",") {
-                    self.advance();
-                    elements.push(self.parse_leading_element()?);
-                }
-                self.expect_op(")")?;
-                Ok(Hint {
-                    name,
-                    written_name: None,
-                    // Go's `parseLeadingHint` accepts an optional hint-level
-                    // QB prefix before the recursive table list. Preserve it
-                    // in the same tree instead of flattening nested groups.
-                    kind: HintKind::Leading { qb_name, elements },
-                })
-            }
-            "SET_VAR" => {
-                self.expect_op("(")?;
-                let var_name = self.parse_charset_name()?;
-                self.expect_op("=")?;
-                let value = self.parse_hint_value()?;
-                self.expect_op(")")?;
-                Ok(Hint {
-                    name,
-                    written_name: None,
-                    kind: HintKind::SetVar { var_name, value },
-                })
-            }
-            "USE_TOJA" | "USE_CASCADES" => {
-                self.expect_op("(")?;
-                let qb_name = if self.peek().kind == TokenKind::UserVar {
-                    Some(self.bumped_at_name())
-                } else {
-                    None
-                };
-                let value = if self.is_hint_kw("TRUE") {
-                    self.advance();
-                    true
-                } else if self.is_hint_kw("FALSE") {
-                    self.advance();
-                    false
-                } else {
-                    return Err(self.drop_hint_to_close_paren());
-                };
-                self.expect_op(")")?;
-                Ok(Hint {
-                    name,
-                    written_name: None,
-                    kind: HintKind::Bool { qb_name, value },
-                })
-            }
-            "WRITE_SLOW_LOG" => {
-                if !self.is_op("(") {
-                    return Ok(Hint {
-                        name,
-                        written_name: None,
-                        kind: HintKind::Nullary { qb_name: None },
-                    });
-                }
-                self.advance();
-                // Go `parseBooleanHint`: an optional `@qb` before the value.
-                let qb_name = if self.peek().kind == TokenKind::UserVar {
-                    Some(self.bumped_at_name())
-                } else {
-                    None
-                };
-                let value = if self.is_hint_kw("TRUE") {
-                    self.advance();
-                    true
-                } else if self.is_hint_kw("FALSE") {
-                    self.advance();
-                    false
-                } else {
-                    return Err(self.drop_hint_to_close_paren());
-                };
-                self.expect_op(")")?;
-                Ok(Hint {
-                    name,
-                    written_name: None,
-                    kind: HintKind::Bool { qb_name, value },
-                })
-            }
-            // `RESOURCE_GROUP(name)` — a single BARE identifier argument
-            // (confirmed via `godump restore`: `RESOURCE_GROUP(default)`
-            // parses, so `parse_charset_name` — which accepts any
-            // identifier-OR-keyword token, the SAME lenient acceptance
-            // `SET_VAR`'s own `var_name` above already relies on — is the
-            // right fit, not `parse_name`). No `@qb_name` suffix is accepted
-            // here: Go calls `parseIdentifier`, never `parseHintTable`.
-            "RESOURCE_GROUP" => {
-                self.expect_op("(")?;
-                let qb_name = if self.peek().kind == TokenKind::UserVar {
-                    Some(self.bumped_at_name())
-                } else {
-                    None
-                };
-                let group_name = self.parse_charset_name()?;
-                self.expect_op(")")?;
-                Ok(Hint {
-                    name,
-                    written_name: None,
-                    kind: HintKind::Name {
-                        qb_name,
-                        name: group_name,
-                    },
-                })
-            }
-            "QUERY_TYPE" => {
-                self.expect_op("(")?;
-                let qb_name = if self.peek().kind == TokenKind::UserVar {
-                    Some(self.bumped_at_name())
-                } else {
-                    None
-                };
-                if !self.is_hint_kw("OLAP") && !self.is_hint_kw("OLTP") {
-                    return Err(self.drop_hint_to_close_paren());
-                }
-                // Go keeps the type as written (`ast.NewCIStr(tok.ident)`).
-                let value = self.bump().text;
-                self.expect_op(")")?;
-                Ok(Hint {
-                    name,
-                    written_name: None,
-                    kind: HintKind::Keyword {
-                        qb_name,
-                        value: value.into_owned(),
-                    },
-                })
-            }
-            "MEMORY_QUOTA" => {
-                self.expect_op("(")?;
-                let qb_name = if self.peek().kind == TokenKind::UserVar {
-                    Some(self.bumped_at_name())
-                } else {
-                    None
-                };
-                if self.peek().kind != TokenKind::IntLit {
-                    return Err(self.drop_hint_to_close_paren());
-                }
-                let value = self
-                    .bump()
-                    .text
-                    .parse::<u64>()
-                    .map_err(|_| self.err_here("invalid memory quota"))?;
-                let multiplier = if self.is_hint_kw("MB") {
-                    self.advance();
-                    1_048_576_u64
-                } else if self.is_hint_kw("GB") {
-                    self.advance();
-                    1_073_741_824_u64
-                } else {
-                    return Err(self.drop_hint_to_close_paren());
-                };
-                let bytes = value
-                    .checked_mul(multiplier)
-                    .and_then(|bytes| i64::try_from(bytes).ok())
-                    .ok_or_else(|| self.err_here("memory quota overflow"))?;
-                self.expect_op(")")?;
-                Ok(Hint {
-                    name,
-                    written_name: None,
-                    kind: HintKind::MemoryQuota { qb_name, bytes },
-                })
-            }
-            "TIME_RANGE" => {
-                self.expect_op("(")?;
-                if self.peek().kind != TokenKind::Str {
-                    return Err(self.err_here("expected TIME_RANGE start string"));
-                }
-                let from = self.bumped_string();
-                self.expect_op(",")?;
-                if self.peek().kind != TokenKind::Str {
-                    return Err(self.err_here("expected TIME_RANGE end string"));
-                }
-                let to = self.bumped_string();
-                self.expect_op(")")?;
-                Ok(Hint {
-                    name,
-                    written_name: None,
-                    kind: HintKind::TimeRange { from, to },
-                })
-            }
-            // `NAME([@qb_name] N)` — an OPTIONAL leading query-block name
-            // before a mandatory integer, read directly from real TiDB's
-            // own `pkg/parser/hintparser.go`: `parseMaxExecTimeHint`/
-            // `parseNthPlanHint` both call the SAME shared `parseQBName()`
-            // immediately after `(`, matching `parse_hint_table`'s own
-            // `@qb_name` detection (`TokenKind::UserVar`), just in the
-            // PREFIX position instead of the suffix — see
-            // `tidb_ast::HintKind::Number`'s own doc.
-            "MAX_EXECUTION_TIME" | "NTH_PLAN" => {
-                self.expect_op("(")?;
-                let qb_name = if self.peek().kind == TokenKind::UserVar {
-                    Some(self.bumped_at_name())
-                } else {
-                    None
-                };
-                if self.peek().kind != TokenKind::IntLit {
-                    return Err(self.err_here("expected an integer hint argument"));
-                }
-                let value: i64 = self
-                    .bump()
-                    .text
-                    .parse()
-                    .map_err(|_| self.err_here("invalid integer hint argument"))?;
-                self.expect_op(")")?;
-                Ok(Hint {
-                    name,
-                    written_name: None,
-                    kind: HintKind::Number { qb_name, value },
-                })
-            }
-            // `QB_NAME(name [, ViewNameList])` — the optional path is
-            // dot-separated `name[@sel_N]` or bare `@sel_N` entries.
-            // This must not reuse `parse_hint_table`: its `db.table`
-            // handling would consume the ViewNameList separator. See
-            // `pkg/parser/hintparser.go`'s `parseQBNameHint` and
-            // `tidb_ast::HintKind::QbName` for the typed/restoration
-            // contract.
-            "QB_NAME" => {
-                self.expect_op("(")?;
-                let qb_name = match self.peek().kind {
-                    TokenKind::Ident | TokenKind::Keyword => self.bump().text.into_owned(),
-                    TokenKind::CharsetIntroducer => {
-                        let token = self.bump();
-                        self.source[token.offset..token.end_offset].to_owned()
-                    }
-                    TokenKind::BitLit
-                        if self.peek().text.to_ascii_lowercase().starts_with("0b") =>
-                    {
-                        self.bump().text.into_owned()
-                    }
-                    TokenKind::BitLit => {
-                        return Err(self.err_here("Cannot use bit-value literal"));
-                    }
-                    TokenKind::HexLit
-                        if self.peek().text.to_ascii_lowercase().starts_with("0x") =>
-                    {
-                        self.bump().text.into_owned()
-                    }
-                    TokenKind::HexLit => {
-                        return Err(self.err_here("Cannot use hexadecimal literal"));
-                    }
-                    TokenKind::DecLit | TokenKind::FloatLit => {
-                        return Err(self.err_here("Cannot use decimal number"));
-                    }
-                    _ => return Err(self.err_here("expected a query-block name")),
-                };
-                let mut views = Vec::new();
-                if self.is_op(",") {
-                    self.advance();
-                    loop {
-                        views.push(self.parse_qb_name_view()?);
-                        if !self.is_op(".") {
-                            break;
-                        }
-                        self.advance();
-                    }
-                }
-                self.expect_op(")")?;
-                Ok(Hint {
-                    name,
-                    written_name: None,
-                    kind: HintKind::QbName { qb_name, views },
-                })
-            }
-            // `READ_FROM_STORAGE([@qb] STORE[t, ...], STORE2[t2, ...],
-            // ...)`. Go retains groups parsed before an unknown store and
-            // discards the rest of that occurrence.
-            "READ_FROM_STORAGE" => {
-                self.expect_op("(")?;
-                let qb_name = if self.peek().kind == TokenKind::UserVar {
-                    Some(self.bumped_at_name())
-                } else {
-                    None
-                };
-                let mut groups = Vec::new();
-                loop {
-                    if !matches!(self.peek().kind, TokenKind::Ident | TokenKind::Keyword) {
-                        return Err(self.err_here("expected TIKV or TIFLASH"));
-                    }
-                    // Go finds the store's token by `strings.ToUpper` and
-                    // keeps the name as written (`ast.NewCIStr(storeTok.ident)`);
-                    // `ParsePlanHints` then switches on its `.L`.
-                    let store = self.bump().text;
-                    let token = tidb_mysql::to_uppercase(&store);
-                    if token != "TIKV" && token != "TIFLASH" {
-                        while !self.at_eof() && !self.is_op(")") {
-                            self.advance();
-                        }
-                        if self.is_op(")") {
-                            self.advance();
-                        }
-                        return Ok(Hint {
-                            name,
-                            written_name: None,
-                            kind: HintKind::ReadFromStorage { qb_name, groups },
-                        });
-                    }
-                    // The bracketed table list is OPTIONAL — real TiDB's
-                    // own `parseStorageHint` only enters it via `if
-                    // hp.match('[')`, so a bare `TIKV` with no list at
-                    // all is also valid grammar (not exercised by the
-                    // corpus, but cheap to mirror exactly since it falls
-                    // straight out of the same `if`).
-                    let mut tables = Vec::new();
-                    if self.is_op("[") {
-                        self.advance();
-                        tables.push(self.parse_hint_table()?);
-                        while self.is_op(",") {
-                            self.advance();
-                            tables.push(self.parse_hint_table()?);
-                        }
-                        self.expect_op("]")?;
-                    }
-                    groups.push((store.into_owned(), tables));
-                    if !self.is_op(",") {
-                        break;
-                    }
-                    self.advance();
-                }
-                self.expect_op(")")?;
-                Ok(Hint {
-                    name,
-                    written_name: None,
-                    kind: HintKind::ReadFromStorage { qb_name, groups },
-                })
-            }
-            "STREAM_AGG"
-            | "HASH_AGG"
-            | "MPP_1PHASE_AGG"
-            | "MPP_2PHASE_AGG"
-            | "AGG_TO_COP"
-            | "NO_INDEX_MERGE"
-            | "IGNORE_PLAN_CACHE"
-            | "LIMIT_TO_COP"
-            | "STRAIGHT_JOIN"
-            | "READ_CONSISTENT_REPLICA"
-            | "SEMI_JOIN_REWRITE"
-            | "NO_DECORRELATE"
-            | "USE_PLAN_CACHE" => {
-                self.expect_op("(")?;
-                let qb_name = if self.peek().kind == TokenKind::UserVar {
-                    Some(self.bumped_at_name())
-                } else {
-                    None
-                };
-                self.expect_op(")")?;
-                Ok(Hint {
-                    name,
-                    written_name: None,
-                    kind: HintKind::Nullary { qb_name },
-                })
-            }
-            _ => Err(self.err_here("unsupported optimizer hint")),
-        }
-    }
-
-    /// Parses one hint's table argument: `name [@qb_name]` (see
-    /// [`tidb_ast::HintTable`]'s own doc — no partition list, no alias,
-    /// unlike a `FROM`-clause [`TableRef`]). The query-block suffix lexes
-    /// as a `UserVar` token (`@name`, indistinguishable at the token-kind
-    /// level from `@@name`). Decode its payload with the shared `@`-name
-    /// helper so bare, quoted, and escaped query-block names all reach the
-    /// AST as logical names before restore, matching Go's hint lexer.
-    fn parse_hint_table(&mut self) -> PResult<HintTable> {
-        let mut name = self.parse_charset_name()?;
-        // An optional `db.table` schema qualifier — read directly from
-        // `pkg/parser/hintparser.go`'s own `parseHintTable`, which
-        // checks for a `.` immediately after the first identifier
-        // before ever considering the `@qb_name` suffix below. Every
-        // OTHER hint table list in the real-TiDB integration-test
-        // corpus this project measures coverage against only ever uses
-        // unqualified names, so `db_name` stays `None` there — this is
-        // exercised only via `HintKind::ReadFromStorage`'s own corpus
-        // target (`` READ_FROM_STORAGE(TIKV[`s`.`t`]) ``).
-        let db_name = if self.is_op(".") {
-            self.advance();
-            let table = self.parse_charset_name()?;
-            Some(std::mem::replace(&mut name, table))
-        } else {
-            None
-        };
-        let qb_name = if self.peek().kind == TokenKind::UserVar {
-            Some(self.bumped_at_name())
-        } else {
-            None
-        };
-        let mut partitions = Vec::new();
-        if self.is_kw(kw::PARTITION) {
-            self.advance();
-            self.expect_op("(")?;
-            partitions.push(self.parse_charset_name()?);
-            while self.is_op(",") {
-                self.advance();
-                partitions.push(self.parse_charset_name()?);
-            }
-            self.expect_op(")")?;
-        }
-        Ok(HintTable {
-            db_name,
-            name,
-            qb_name,
-            partitions,
-        })
-    }
-
-    /// Parses one recursive Go `LeadingList` element: either a plain hint
-    /// table or a parenthesized nested list. The nested shape is required for
-    /// `LEADING((t1, t2), sub)` and restores with its parentheses intact.
-    fn parse_leading_element(&mut self) -> PResult<LeadingElement> {
-        if self.is_op("(") {
-            self.advance();
-            let mut elements = vec![self.parse_leading_element()?];
-            while self.is_op(",") {
-                self.advance();
-                elements.push(self.parse_leading_element()?);
-            }
-            self.expect_op(")")?;
-            Ok(LeadingElement::Group(elements))
-        } else {
-            Ok(LeadingElement::Table(self.parse_hint_table()?))
-        }
-    }
-
-    /// Parses one `QB_NAME` ViewNameList entry: `name [@sel_N]` or bare
-    /// `@sel_N`. Unlike a general hint-table argument, a dot after this
-    /// entry belongs to the ViewNameList itself rather than a schema
-    /// qualifier.
-    fn parse_qb_name_view(&mut self) -> PResult<HintTable> {
-        if self.peek().kind == TokenKind::UserVar {
-            return Ok(HintTable {
-                db_name: None,
-                name: String::new(),
-                qb_name: Some(self.bumped_at_name()),
-                partitions: Vec::new(),
-            });
-        }
-        let name = self.parse_charset_name()?;
-        let qb_name = if self.peek().kind == TokenKind::UserVar {
-            Some(self.bumped_at_name())
-        } else {
-            None
-        };
-        Ok(HintTable {
-            db_name: None,
-            name,
-            qb_name,
-            partitions: Vec::new(),
-        })
-    }
-
-    /// Skips an optional `(...)` argument group — used by
-    /// `parse_hint_comment` when dropping a hint occurrence whose name
-    /// real TiDB either doesn't recognize at all, or recognizes but
-    /// always treats as unsupported (see that function's own doc).
-    /// Depth-tracks nested parens so a paren-heavy argument list (were
-    /// one ever present) is skipped past its own true matching close,
-    /// not just the first `)` seen.
-    fn skip_hint_args(&mut self) {
-        if !self.is_op("(") {
-            return;
-        }
-        self.advance(); // (
-        let mut depth = 1i32;
-        while depth > 0 && !self.at_eof() {
-            if self.is_op("(") {
-                depth += 1;
-            } else if self.is_op(")") {
-                depth -= 1;
-            }
-            self.advance();
-        }
-    }
-
-    /// Parses a `SET_VAR` hint's own value: a string literal (decoded),
-    /// an integer/decimal literal (raw text), an optionally-signed
-    /// integer/decimal, or a bare identifier/keyword (`SET_VAR(x=on)`,
-    /// `SET_VAR(x=legacy)`) — covering every shape found in real TiDB's
-    /// own integration-test corpus. Restore always re-quotes the result
-    /// as a string regardless of which of these it came from (see
-    /// [`tidb_ast::HintKind::SetVar`]'s own doc), so the exact original
-    /// shape doesn't need to be preserved past this point.
-    fn parse_hint_value(&mut self) -> PResult<String> {
-        match self.peek().kind {
-            TokenKind::Str => Ok(self.bumped_string()),
-            TokenKind::IntLit => {
-                let value = self.bump().text;
-                value
-                    .parse::<u64>()
-                    .map(|_| value.into_owned())
-                    .map_err(|_| self.err_here("integer value is out of range"))
-            }
-            TokenKind::DecLit => {
-                let value = self.bump().text;
-                if !value.contains(['.', 'e', 'E']) && value.parse::<u64>().is_err() {
-                    Err(self.err_here("integer value is out of range"))
-                } else {
-                    Ok(value.into_owned())
-                }
-            }
-            TokenKind::FloatLit => Ok(self.bump().text.into_owned()),
-            TokenKind::Ident | TokenKind::Keyword => Ok(self.bump().text.into_owned()),
-            TokenKind::Op if self.is_op("-") || self.is_op("+") => {
-                let sign = self.bump().text;
-                match self.peek().kind {
-                    TokenKind::IntLit | TokenKind::DecLit | TokenKind::FloatLit => {
-                        let digits = self.bump().text;
-                        Ok(if sign == "-" {
-                            format!("-{digits}")
-                        } else {
-                            digits.into_owned()
-                        })
-                    }
-                    _ => Err(self.err_here("expected a number after +/- in hint value")),
-                }
-            }
-            _ => Err(self.err_here("expected a SET_VAR hint value")),
-        }
-    }
-}
+use crate::{
+    advance_line_column, go_line_column, near_excerpt, parentheses_depth_error, parser_errors,
+    ParseError, Parser,
+};
 
 /// One warning or syntax error produced while parsing an optimizer-hint list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -843,356 +78,744 @@ pub struct HintParseResult {
     pub diagnostics: Vec<HintDiagnostic>,
 }
 
-/// Parses one complete `/*+ ... */` optimizer-hint comment.
-///
-/// This is the Rust-native equivalent of `pkg/parser.ParseHint`: malformed or
-/// unsupported hint occurrences produce diagnostics and are skipped while
-/// later occurrences remain parseable. `ansi_quotes` mirrors the only SQL-mode
-/// bit consulted by the source hint scanner, and `initial_line` is retained in
-/// syntax diagnostics for callers embedding a comment in a larger statement.
+/// Go `ParseHint`: parses one complete `/*+ ... */` comment that starts at
+/// `initial_line` and `initial_column`. A syntax error drops every hint of the
+/// comment.
 pub fn parse_hint(
     input: &str,
     ansi_quotes: bool,
     initial_line: usize,
-    column_base: usize,
+    initial_column: usize,
 ) -> HintParseResult {
-    let Some(inner) = input
-        .strip_prefix("/*+")
-        .and_then(|value| value.strip_suffix("*/"))
-    else {
-        return HintParseResult {
-            hints: Vec::new(),
-            diagnostics: vec![hint_syntax_diagnostic(initial_line)],
-        };
+    let sql_mode = SqlMode {
+        ansi_quotes,
+        ..SqlMode::default()
     };
-
-    let mut parser = Parser::new_hint_with_ansi_quotes(inner, ansi_quotes);
-    if let Some(error) = &parser.paren_depth_error {
-        return HintParseResult {
-            hints: Vec::new(),
-            diagnostics: vec![HintDiagnostic::plain(error.message.clone())],
-        };
-    }
-    let mut hints = Vec::new();
-    let mut diagnostics = Vec::new();
-    while !parser.at_eof() {
-        let name = matches!(parser.peek().kind, TokenKind::Ident | TokenKind::Keyword)
-            .then(|| tidb_mysql::to_uppercase(&parser.peek().text));
-
-        if let Some(name) = name.as_deref() {
-            let source_name = parser.peek().text.clone();
-            let unsupported = is_always_unsupported_hint_name(name)
-                || (name == "JOIN_FIXED_ORDER" && parser.peek_n(1).text == "(");
-            if unsupported {
-                parser.bump();
-                parser.skip_hint_args();
-                diagnostics.push(HintDiagnostic::classed(
-                    &crate::parser_errors::ERR_WARN_OPTIMIZER_HINT_UNSUPPORTED_HINT,
-                    format!("Optimizer hint {source_name} is not supported by TiDB and is ignored"),
-                ));
-            } else if !is_recognized_hint_token_name(name) {
-                parser.bump();
-                if parser.is_op("(") && parser.peek_n(1).text == ")" {
-                    parser.bump();
-                    // go's hint yacc has no production for an unknown name
-                    // over EMPTY parens: the failure anchors at the closing
-                    // paren (oracle g-hint: MERGE_JOIN_INTRA_CITY() errors
-                    // 1064 `column 34 near ") */"`; AG_TO_COP() `column 22`).
-                    let rparen = parser.bump();
-                    let column = rparen.end_offset + column_base + 3;
-                    let near = format!("{}*/", &inner[rparen.offset..]);
-                    diagnostics.push(hint_1064_diagnostic(initial_line, column, &near));
-                } else {
-                    parser.skip_hint_args();
-                    diagnostics.push(HintDiagnostic::classed(
-                        &crate::parser_errors::ERR_WARN_OPTIMIZER_HINT_UNSUPPORTED_HINT,
-                        format!(
-                            "Optimizer hint {source_name} is not supported by TiDB and is ignored"
-                        ),
-                    ));
-                }
-            } else {
-                parse_standalone_hint_occurrence(
-                    &mut parser,
-                    &mut hints,
-                    &mut diagnostics,
-                    initial_line,
-                    inner,
-                    column_base,
-                );
-            }
-        } else {
-            parse_standalone_hint_occurrence(
-                &mut parser,
-                &mut hints,
-                &mut diagnostics,
-                initial_line,
-                inner,
-                column_base,
-            );
-        }
-
-        if parser.is_op(",") {
-            parser.bump();
-        }
-    }
-
-    // Go `parseHintList`: no hint and no error is `hp.parseError()` at the
-    // scanner's position -- EOF, past the closing comment, the same anchor
-    // as any other hint error at EOF.
-    if hints.is_empty() && diagnostics.is_empty() {
-        let column = parser.peek().end_offset + column_base + 5;
-        diagnostics.push(hint_1064_diagnostic(initial_line, column, ""));
+    let start = (initial_line, initial_column);
+    let mut parser = HintParser::new(input, sql_mode, start);
+    let (hints, mut diagnostics) = parser.parse();
+    if let Some(error) = parser.depth_error {
+        diagnostics.insert(0, HintDiagnostic::plain(error.message));
     }
     HintParseResult { hints, diagnostics }
 }
 
-fn parse_standalone_hint_occurrence(
-    parser: &mut Parser,
-    hints: &mut Vec<Hint>,
-    diagnostics: &mut Vec<HintDiagnostic>,
-    initial_line: usize,
-    inner: &str,
-    column_base: usize,
-) {
-    let start = parser.pos;
-    match parser.parse_one_hint() {
-        Ok(Hint {
-            name,
-            written_name,
-            kind: HintKind::ReadFromStorage { qb_name, groups },
-        }) => {
-            hints.extend(groups.into_iter().map(|group| Hint {
-                name: name.clone(),
-                written_name: written_name.clone(),
-                kind: HintKind::ReadFromStorage {
-                    qb_name: qb_name.clone(),
-                    groups: vec![group],
-                },
-            }));
+impl Parser<'_> {
+    /// Go `TableOptimizerHintsOpt`: the hints of the comment that may come
+    /// next. Its errors are the statement's warnings, but for a nesting too
+    /// deep, which refuses the statement.
+    pub(crate) fn parse_optimizer_hints(&mut self) -> Result<Vec<Hint>, ParseError> {
+        if self.peek().kind != TokenKind::HintComment {
+            return Ok(Vec::new());
         }
-        Ok(hint) => hints.push(hint),
-        // Go dropped the hint silently and is already past its `)`.
-        Err(error) if error.message == DROPPED_HINT => {}
-        Err(error) => {
-            if matches!(
-                error.message.as_str(),
-                "Cannot use decimal number"
-                    | "Cannot use bit-value literal"
-                    | "Cannot use hexadecimal literal"
-                    | "integer value is out of range"
-            ) {
-                diagnostics.push(HintDiagnostic::plain(error.message));
-            }
-            // go's yacc anchors the hint syntax error at the token it cannot
-            // reduce -- for a parenthesized hint, the first argument token or
-            // the closing paren (oracle g-hint: MAX_EXECUTION_TIME(abc)
-            // errors `column 33 near "abc) */"`, MERGE_JOIN_INTRA_CITY()
-            // errors `column 34 near ") */"`). The near restores the `*/`
-            // delimiter the inner text strips.
-            parser.pos = start;
-            parser.bump();
-            if parser.is_op("(") {
-                parser.bump();
-                let anchor = parser.peek();
-                let column = anchor.end_offset + column_base + 3;
-                let near = format!("{}*/", &inner[anchor.offset..]);
-                diagnostics.push(hint_1064_diagnostic(initial_line, column, &near));
-            } else {
-                let anchor = parser.peek();
-                let (column, near) = if parser.at_eof() {
-                    // Go's hint scanner consumes the closing comment before
-                    // reporting EOF, so its column includes both delimiters.
-                    (anchor.end_offset + column_base + 5, String::new())
-                } else {
-                    (
-                        anchor.end_offset + column_base + 3,
-                        format!("{}*/", &inner[anchor.offset..]),
-                    )
-                };
-                diagnostics.push(hint_1064_diagnostic(initial_line, column, &near));
-            }
-            while !parser.at_eof() && !parser.is_op(")") {
-                parser.bump();
-            }
-            if parser.is_op(")") {
-                parser.bump();
-            }
+        let token = self.bump();
+        let sql_mode = SqlMode {
+            ansi_quotes: self.ansi_quotes,
+            no_backslash_escapes: self.no_backslash_escapes,
+            ..SqlMode::default()
+        };
+        let start = go_line_column(self.source, token.offset);
+        let mut parser = HintParser::new(&token.text, sql_mode, start);
+        let (hints, diagnostics) = parser.parse();
+        if let Some(error) = parser.depth_error {
+            return Err(error);
         }
+        self.warnings.extend(diagnostics);
+        Ok(hints)
     }
 }
 
-/// The marker [`Parser::drop_hint_to_close_paren`] answers: not an error, a
-/// hint Go's parser drops without a warning.
-const DROPPED_HINT: &str = "\u{0}dropped optimizer hint";
-
-fn hint_syntax_diagnostic(initial_line: usize) -> HintDiagnostic {
-    HintDiagnostic::plain(format!(
-        "Optimizer hint syntax error at line {initial_line} "
-    ))
+/// How Go's hint grammar reads what follows a hint's name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HintShape {
+    /// `(@qb)`, unsupported.
+    UnsupportedNullary,
+    /// `(@qb t1, t2)` with a table at least, unsupported.
+    UnsupportedJoinOrder,
+    /// `(@qb t1, t2)`, unsupported.
+    UnsupportedTables,
+    /// `(@qb t1, t2)`.
+    Tables,
+    /// `(@qb t1, (t2, t3))`.
+    Leading,
+    /// `(@qb t idx1, idx2)`, unsupported.
+    UnsupportedIndex,
+    /// `(@qb t idx1, idx2)`.
+    Index,
+    /// [`Self::Index`] or `()`.
+    NoSkipScan,
+    /// `(@qb strategy, ...)`, unsupported.
+    UnsupportedSubquery,
+    /// `(@qb 1)`.
+    Number,
+    /// `(name = value)`.
+    SetVar,
+    /// `(name)`.
+    ResourceGroup,
+    /// `(name, view@qb . view@qb)`.
+    QbName,
+    /// `(@qb 1 GB)`.
+    MemoryQuota,
+    /// `('from', 'to')`.
+    TimeRange,
+    /// `(@qb TRUE)`.
+    Boolean,
+    /// `(@qb)`.
+    Nullary,
+    /// Nothing.
+    Bare,
+    /// `(@qb OLAP)`.
+    QueryType,
+    /// `(@qb TIKV[t1], TIFLASH[t2])`.
+    Storage,
+    /// The name of no hint: a number, names or an assignment, unsupported.
+    Unknown,
+    /// A word that no hint has as its name.
+    Reserved,
 }
 
-/// go's 1064 rendering for a hint the yacc cannot reduce: anchored at the
-/// failing token with the remaining hint input (the [parser:1064] prefix is
-/// what the session's warning decoder splits the class code off).
-fn hint_1064_diagnostic(initial_line: usize, column: usize, near: &str) -> HintDiagnostic {
-    // go's own rendering carries a trailing space after the quoted near
-    // (oracle g-hint: `... near ") */" ` with the space before the row end).
-    HintDiagnostic::classed(
-        &crate::parser_errors::ERR_PARSE,
-        format!(
-            "Optimizer hint syntax error at line {initial_line} column {column} near \"{near}\" "
-        ),
-    )
+/// Go `hintTokenMap`, by what the grammar does with the word.
+fn hint_shape(upper: &str) -> HintShape {
+    match upper {
+        "JOIN_FIXED_ORDER" => HintShape::UnsupportedNullary,
+        "JOIN_ORDER" | "JOIN_PREFIX" | "JOIN_SUFFIX" => HintShape::UnsupportedJoinOrder,
+        "BKA" | "NO_BKA" | "BNL" | "NO_BNL" | "NO_MERGE" => HintShape::UnsupportedTables,
+        "MERGE_JOIN" | "TIDB_SMJ" | "NO_MERGE_JOIN" | "BROADCAST_JOIN" | "SHUFFLE_JOIN"
+        | "INL_JOIN" | "TIDB_INLJ" | "INDEX_JOIN" | "NO_INDEX_JOIN" | "MERGE"
+        | "INL_HASH_JOIN" | "INDEX_HASH_JOIN" | "NO_INDEX_HASH_JOIN" | "SWAP_JOIN_INPUTS"
+        | "NO_SWAP_JOIN_INPUTS" | "INL_MERGE_JOIN" | "INDEX_MERGE_JOIN"
+        | "NO_INDEX_MERGE_JOIN" | "HASH_JOIN" | "TIDB_HJ" | "NO_HASH_JOIN"
+        | "HASH_JOIN_BUILD" | "HASH_JOIN_PROBE" | "HYPO_INDEX" => HintShape::Tables,
+        "LEADING" => HintShape::Leading,
+        "INDEX_MERGE" | "MRR" | "NO_MRR" | "NO_ICP" | "NO_RANGE_OPTIMIZATION" => {
+            HintShape::UnsupportedIndex
+        }
+        "USE_INDEX" | "IGNORE_INDEX" | "USE_INDEX_MERGE" | "FORCE_INDEX" | "ORDER_INDEX"
+        | "NO_ORDER_INDEX" | "INDEX_LOOKUP_PUSHDOWN" | "NO_INDEX_LOOKUP_PUSHDOWN"
+        | "TIFLASH_LM_FILTER" | "SKIP_SCAN" => HintShape::Index,
+        "NO_SKIP_SCAN" => HintShape::NoSkipScan,
+        "SEMIJOIN" | "NO_SEMIJOIN" => HintShape::UnsupportedSubquery,
+        "MAX_EXECUTION_TIME" | "NTH_PLAN" => HintShape::Number,
+        "SET_VAR" => HintShape::SetVar,
+        "RESOURCE_GROUP" => HintShape::ResourceGroup,
+        "QB_NAME" => HintShape::QbName,
+        "MEMORY_QUOTA" => HintShape::MemoryQuota,
+        "TIME_RANGE" => HintShape::TimeRange,
+        "USE_TOJA" | "USE_CASCADES" => HintShape::Boolean,
+        "USE_PLAN_CACHE" | "HASH_AGG" | "MPP_1PHASE_AGG" | "MPP_2PHASE_AGG" | "STREAM_AGG"
+        | "AGG_TO_COP" | "LIMIT_TO_COP" | "NO_INDEX_MERGE" | "READ_CONSISTENT_REPLICA"
+        | "IGNORE_PLAN_CACHE" | "STRAIGHT_JOIN" | "SEMI_JOIN_REWRITE" | "NO_DECORRELATE" => {
+            HintShape::Nullary
+        }
+        "WRITE_SLOW_LOG" => HintShape::Bare,
+        "QUERY_TYPE" => HintShape::QueryType,
+        "READ_FROM_STORAGE" => HintShape::Storage,
+        "OLAP" | "OLTP" | "TIKV" | "TIFLASH" | "PARTITION" | "FALSE" | "TRUE" | "MB" | "GB"
+        | "DUPSWEEDOUT" | "FIRSTMATCH" | "LOOSESCAN" | "MATERIALIZATION" => HintShape::Reserved,
+        _ => HintShape::Unknown,
+    }
 }
 
-/// Parses a `/*+ ... */` hint comment token's own raw text (INCLUDING the
-/// `/*+`/`*/` delimiters, exactly as `tidb_lexer` emits it for a
-/// `TokenKind::HintComment` token) into its own hints. Re-lexes the inner
-/// text with a fresh, fully self-contained nested [`Parser`] (see its own
-/// `new`) rather than a bespoke hint-only lexer, reusing the SAME
-/// token-cursor primitives (`peek`/`bump`/`is_kw`/`expect_op`/...) every
-/// other parsing function in this crate already uses. The dispatch mirrors
-/// the semantic and unsupported-hint cases in `pkg/parser/hintparser.go`.
-pub(crate) fn parse_hint_comment(
-    text: &str,
-    initial_line: usize,
-    column_base: usize,
-) -> HintParseResult {
-    parse_hint(text, false, initial_line, column_base)
+/// A syntax error at the token `pos`, with a grammar action's own message.
+struct HintSyntaxError {
+    pos: usize,
+    message: &'static str,
 }
 
-/// Whether `name` (already uppercased) is one of the ~85 hint names real
-/// TiDB's own lexer recognizes as a SPECIAL hint token (`hintTokenMap`,
-/// `pkg/parser/misc.go`) — read directly from that map, not guessed.
-/// Anything NOT in this list tokenizes as a generic `hintIdentifier`
-/// there, which `parseOneHint`'s own `default:` case ALWAYS treats as
-/// "warn and drop" — see `Parser::parse_hint_comment`'s own doc for how
-/// this is used. Names recognized by the lexer are dispatched by
-/// `parse_one_hint` or the source-compatible unsupported-hint bucket.
-fn is_recognized_hint_token_name(name: &str) -> bool {
-    matches!(
-        name,
-        "JOIN_FIXED_ORDER"
-            | "JOIN_ORDER"
-            | "JOIN_PREFIX"
-            | "JOIN_SUFFIX"
-            | "BKA"
-            | "NO_BKA"
-            | "BNL"
-            | "NO_BNL"
-            | "HASH_JOIN"
-            | "HASH_JOIN_BUILD"
-            | "HASH_JOIN_PROBE"
-            | "NO_HASH_JOIN"
-            | "MERGE"
-            | "NO_MERGE"
-            | "INDEX_MERGE"
-            | "NO_INDEX_MERGE"
-            | "MRR"
-            | "NO_MRR"
-            | "NO_ICP"
-            | "NO_RANGE_OPTIMIZATION"
-            | "SKIP_SCAN"
-            | "NO_SKIP_SCAN"
-            | "SEMIJOIN"
-            | "NO_SEMIJOIN"
-            | "MAX_EXECUTION_TIME"
-            | "SET_VAR"
-            | "RESOURCE_GROUP"
-            | "QB_NAME"
-            | "HYPO_INDEX"
-            | "AGG_TO_COP"
-            | "LIMIT_TO_COP"
-            | "IGNORE_PLAN_CACHE"
-            | "WRITE_SLOW_LOG"
-            | "HASH_AGG"
-            | "MPP_1PHASE_AGG"
-            | "MPP_2PHASE_AGG"
-            | "IGNORE_INDEX"
-            | "INL_HASH_JOIN"
-            | "INDEX_HASH_JOIN"
-            | "NO_INDEX_HASH_JOIN"
-            | "INL_JOIN"
-            | "INDEX_JOIN"
-            | "NO_INDEX_JOIN"
-            | "INL_MERGE_JOIN"
-            | "INDEX_MERGE_JOIN"
-            | "NO_INDEX_MERGE_JOIN"
-            | "MEMORY_QUOTA"
-            | "NO_SWAP_JOIN_INPUTS"
-            | "QUERY_TYPE"
-            | "READ_CONSISTENT_REPLICA"
-            | "READ_FROM_STORAGE"
-            | "BROADCAST_JOIN"
-            | "SHUFFLE_JOIN"
-            | "MERGE_JOIN"
-            | "NO_MERGE_JOIN"
-            | "STREAM_AGG"
-            | "SWAP_JOIN_INPUTS"
-            | "USE_INDEX_MERGE"
-            | "USE_INDEX"
-            | "ORDER_INDEX"
-            | "NO_ORDER_INDEX"
-            | "INDEX_LOOKUP_PUSHDOWN"
-            | "NO_INDEX_LOOKUP_PUSHDOWN"
-            | "USE_PLAN_CACHE"
-            | "USE_TOJA"
-            | "TIME_RANGE"
-            | "USE_CASCADES"
-            | "NTH_PLAN"
-            | "FORCE_INDEX"
-            | "STRAIGHT_JOIN"
-            | "LEADING"
-            | "SEMI_JOIN_REWRITE"
-            | "NO_DECORRELATE"
-            | "TIDB_HJ"
-            | "TIDB_INLJ"
-            | "TIDB_SMJ"
-            | "OLAP"
-            | "OLTP"
-            | "TIKV"
-            | "TIFLASH"
-            | "PARTITION"
-            | "FALSE"
-            | "TRUE"
-            | "MB"
-            | "GB"
-            | "DUPSWEEDOUT"
-            | "FIRSTMATCH"
-            | "LOOSESCAN"
-            | "MATERIALIZATION"
-    )
+type HintResult<T> = Result<T, HintSyntaxError>;
+
+struct HintParser<'sql> {
+    /// The token cursor.
+    cursor: Parser<'sql>,
+    /// Where the text after `/*+` starts.
+    start: (usize, usize),
+    warnings: Vec<HintDiagnostic>,
+    depth_error: Option<ParseError>,
 }
 
-/// Whether `name` (already uppercased) is one of the "unsupported MySQL
-/// hint" names real TiDB's own `parseOneHint` recognizes by name but
-/// ALWAYS routes to `parseUnsupportedHint` (`pkg/parser/hintparser.go`,
-/// the `case hintBKA, hintNoBKA, ...:` bucket) — genuinely recognized
-/// syntax, but real TiDB itself never attaches any semantic content to
-/// it regardless of args, always warn-and-drop. `NO_MERGE` (distinct
-/// from the real, content-bearing `NO_MERGE_JOIN`) is the one confirmed
-/// via the real corpus (`godump restore`: `merge(q) no_merge(q1)` keeps
-/// `MERGE()` but drops `no_merge(q1)` entirely) — the rest of this
-/// bucket is included too since it's the SAME verified Go-source case,
-/// even though none of those individually appear in the real-TiDB
-/// integration-test corpus this project measures coverage against.
-fn is_always_unsupported_hint_name(name: &str) -> bool {
-    matches!(
-        name,
-        "BKA"
-            | "NO_BKA"
-            | "BNL"
-            | "NO_BNL"
-            | "NO_MERGE"
-            | "INDEX_MERGE"
-            | "MRR"
-            | "NO_MRR"
-            | "NO_ICP"
-            | "NO_RANGE_OPTIMIZATION"
-            | "SKIP_SCAN"
-            | "NO_SKIP_SCAN"
-            | "SEMIJOIN"
-            | "NO_SEMIJOIN"
-    )
+impl<'sql> HintParser<'sql> {
+    fn new(comment: &'sql str, sql_mode: SqlMode, (line, column): (usize, usize)) -> Self {
+        // The closing `*/` stays: the scanner reads it before the end.
+        let text = comment.get(3..).unwrap_or_default();
+        let tokens = Lexer::new(text).with_sql_mode(sql_mode).with_hint_mode().tokenize_borrowed();
+        Self {
+            depth_error: parentheses_depth_error(&tokens),
+            cursor: Parser::over_hint_tokens(text, tokens, sql_mode),
+            start: (line, column + 3),
+            warnings: Vec::new(),
+        }
+    }
+
+    /// Go `hintParser.parse`: the hints and the warnings, or the errors alone.
+    fn parse(&mut self) -> (Vec<Hint>, Vec<HintDiagnostic>) {
+        if self.depth_error.is_some() {
+            return (Vec::new(), Vec::new());
+        }
+        match self.parse_hint_list() {
+            Ok(hints) => (hints, std::mem::take(&mut self.warnings)),
+            Err(error) => {
+                let mut errors = Vec::new();
+                errors.extend(self.token_error(&self.cursor.toks[error.pos]));
+                errors.push(self.syntax_error(&error));
+                (Vec::new(), errors)
+            }
+        }
+    }
+
+    /// Go `hintScanner.Errorf`.
+    fn syntax_error(&self, error: &HintSyntaxError) -> HintDiagnostic {
+        let text = self.cursor.source;
+        let token = &self.cursor.toks[error.pos];
+        let (line, column) = advance_line_column(self.start, text, token.end_offset);
+        let (near, total) = near_excerpt(text, token.offset);
+        HintDiagnostic::classed(
+            &parser_errors::ERR_PARSE,
+            format!(
+                "Optimizer hint syntax error at line {line} column {column} near \"{near}\"{} {total}",
+                error.message
+            ),
+        )
+    }
+
+    /// The error Go's `hintScanner.Lex` raises for a token no hint takes.
+    fn token_error(&self, token: &BorrowedToken<'_>) -> Option<HintDiagnostic> {
+        // The numbers are goyacc's for `parser.y`; Go writes them.
+        let raw = self.raw(token);
+        let (kind, literal, number) = match token.kind {
+            TokenKind::IntLit | TokenKind::DecLit if raw.bytes().all(|byte| byte.is_ascii_digit()) => {
+                return raw.parse::<u64>().is_err().then(|| {
+                    HintDiagnostic::classed(
+                        &parser_errors::ERR_WARN_OPTIMIZER_HINT_INVALID_INTEGER,
+                        format!("integer value is out of range in '{raw}'"),
+                    )
+                });
+            }
+            TokenKind::DecLit => ("decimal number", raw, 58246),
+            TokenKind::FloatLit => ("floating point number", raw, 58245),
+            TokenKind::BitLit if !raw.starts_with("0b") => ("bit-value literal", raw, 58249),
+            TokenKind::HexLit if !raw.starts_with("0x") => ("hexadecimal literal", raw, 58248),
+            TokenKind::Invalid if raw.starts_with('.') => ("unknown token", raw, 57357),
+            TokenKind::Invalid => ("unknown token", "", 57357),
+            TokenKind::CharsetIntroducer if self.word(token).is_none() => {
+                ("unknown token", "utf8", 57353)
+            }
+            TokenKind::UserVar if raw.starts_with("@@") => ("unknown token", raw, 57356),
+            TokenKind::Keyword if raw == "\\N" => ("unknown token", raw, 57504),
+            TokenKind::Op => {
+                let number = match raw {
+                    "&&" => 57359,
+                    "||" => 57360,
+                    "&^" => 58250,
+                    ":=" => 58251,
+                    ">=" => 58253,
+                    "<=" => 58254,
+                    "->" => 58255,
+                    "->>" => 58256,
+                    "<<" => 58257,
+                    "!=" => 58258,
+                    "<>" => 58259,
+                    "<=>" => 58260,
+                    "?" => 58261,
+                    ">>" => 58262,
+                    _ => return None,
+                };
+                ("unknown token", if raw.starts_with("->") { "" } else { raw }, number)
+            }
+            _ => return None,
+        };
+        Some(HintDiagnostic::classed(
+            &parser_errors::ERR_WARN_OPTIMIZER_HINT_INVALID_TOKEN,
+            format!("Cannot use {kind} '{literal}' (tok = {number}) in an optimizer hint"),
+        ))
+    }
+
+    fn raw(&self, token: &BorrowedToken<'_>) -> &'sql str {
+        &self.cursor.source[token.offset..token.end_offset]
+    }
+
+    /// The name `token` is, and whether it may be a keyword.
+    fn word(&self, token: &BorrowedToken<'_>) -> Option<(String, bool)> {
+        let raw = self.raw(token);
+        match token.kind {
+            TokenKind::Ident if raw.starts_with(['`', '"']) => {
+                Some((token.text.as_ref().to_owned(), false))
+            }
+            TokenKind::Keyword if raw == "\\N" => None,
+            TokenKind::Ident | TokenKind::Keyword | TokenKind::BuiltinFunc => {
+                Some((raw.to_owned(), true))
+            }
+            // `N'...'` reads as an introducer, `_utf8` as a word.
+            TokenKind::CharsetIntroducer if raw.starts_with('_') => Some((raw.to_owned(), true)),
+            TokenKind::BitLit if raw.starts_with("0b") => Some((raw.to_owned(), false)),
+            TokenKind::HexLit if raw.starts_with("0x") => Some((raw.to_owned(), false)),
+            _ => None,
+        }
+    }
+
+    fn unexpected<T>(&self) -> HintResult<T> {
+        Err(HintSyntaxError {
+            pos: self.cursor.pos,
+            message: "",
+        })
+    }
+
+    fn accept(&mut self, op: &str) -> bool {
+        let found = self.cursor.is_op(op);
+        if found {
+            self.cursor.advance();
+        }
+        found
+    }
+
+    fn expect(&mut self, op: &str) -> HintResult<()> {
+        if self.accept(op) {
+            return Ok(());
+        }
+        self.unexpected()
+    }
+
+    /// The next word when it is a keyword, in uppercase
+    /// (`hintTokenMap[strings.ToUpper(lit)]`).
+    fn keyword(&self) -> Option<String> {
+        let (word, bare) = self.word(self.cursor.peek())?;
+        bare.then(|| tidb_mysql::to_uppercase(&word))
+    }
+
+    /// Go `Identifier`: any word but PARTITION.
+    fn identifier_opt(&mut self) -> Option<String> {
+        let (word, bare) = self.word(self.cursor.peek())?;
+        if bare && tidb_mysql::to_uppercase(&word) == "PARTITION" {
+            return None;
+        }
+        self.cursor.advance();
+        Some(word)
+    }
+
+    fn identifier(&mut self) -> HintResult<String> {
+        self.identifier_opt().map_or_else(|| self.unexpected(), Ok)
+    }
+
+    /// Whether Go's `QueryBlockOpt` is not empty.
+    fn at_query_block(&self) -> bool {
+        let token = self.cursor.peek();
+        token.kind == TokenKind::UserVar && !token.text.starts_with("@@")
+    }
+
+    /// Go `QueryBlockOpt`. A bare `@` names no query block.
+    fn query_block_opt(&mut self) -> Option<String> {
+        if !self.at_query_block() {
+            return None;
+        }
+        Some(self.cursor.bumped_at_name()).filter(|name| !name.is_empty())
+    }
+
+    fn integer_opt(&mut self) -> Option<u64> {
+        let token = self.cursor.peek();
+        if !matches!(token.kind, TokenKind::IntLit | TokenKind::DecLit) {
+            return None;
+        }
+        // A sign or a point is no part of Go's `intLit`.
+        if !token.text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let value = token.text.parse().ok()?;
+        self.cursor.advance();
+        Some(value)
+    }
+
+    fn integer(&mut self) -> HintResult<u64> {
+        self.integer_opt().map_or_else(|| self.unexpected(), Ok)
+    }
+
+    fn string(&mut self) -> HintResult<String> {
+        if self.cursor.peek().kind != TokenKind::Str {
+            return self.unexpected();
+        }
+        Ok(self.cursor.bumped_string())
+    }
+
+    /// Go `OptimizerHintList`: hints with commas between them or none.
+    fn parse_hint_list(&mut self) -> HintResult<Vec<Hint>> {
+        let mut hints = Vec::new();
+        loop {
+            self.parse_one_hint(&mut hints)?;
+            if self.cursor.at_eof() {
+                return Ok(hints);
+            }
+            self.accept(",");
+        }
+    }
+
+    fn parse_one_hint(&mut self, hints: &mut Vec<Hint>) -> HintResult<()> {
+        let Some((written, bare)) = self.word(self.cursor.peek()) else {
+            return self.unexpected();
+        };
+        let name = tidb_mysql::to_uppercase(&written);
+        let shape = if bare { hint_shape(&name) } else { HintShape::Unknown };
+        if shape == HintShape::Reserved {
+            return self.unexpected();
+        }
+        self.cursor.advance();
+        let written_name = (written != name).then(|| written.clone());
+        let kind = if shape == HintShape::Bare {
+            Some(HintKind::Nullary { qb_name: None })
+        } else {
+            self.expect("(")?;
+            if shape == HintShape::Storage {
+                let qb_name = self.query_block_opt();
+                // Every store's tables are a hint of their own.
+                loop {
+                    let (store, tables) = self.parse_storage_tables()?;
+                    hints.push(Hint {
+                        name: name.clone(),
+                        written_name: written_name.clone(),
+                        kind: HintKind::ReadFromStorage {
+                            qb_name: qb_name.clone(),
+                            store,
+                            tables,
+                        },
+                    });
+                    if !self.accept(",") {
+                        break;
+                    }
+                }
+                return self.expect(")");
+            }
+            let kind = self.parse_arguments(shape, &written)?;
+            self.expect(")")?;
+            kind
+        };
+        hints.extend(kind.map(|kind| Hint {
+            name,
+            written_name,
+            kind,
+        }));
+        Ok(())
+    }
+
+    /// The arguments of the hint `written`; `None` when TiDB ignores the hint.
+    fn parse_arguments(&mut self, shape: HintShape, written: &str) -> HintResult<Option<HintKind>> {
+        let kind = match shape {
+            HintShape::Tables => {
+                let (qb_name, tables) = self.parse_table_list_opt()?;
+                HintKind::Tables {
+                    qb_name,
+                    tables: tables.into(),
+                }
+            }
+            HintShape::Leading => HintKind::Leading {
+                qb_name: self.query_block_opt(),
+                elements: self.parse_leading_list()?,
+            },
+            HintShape::NoSkipScan if self.cursor.is_op(")") => HintKind::Nullary { qb_name: None },
+            HintShape::Index | HintShape::NoSkipScan => self.parse_index_list()?,
+            HintShape::Number => HintKind::Number {
+                qb_name: self.query_block_opt(),
+                value: self.integer()? as i64,
+            },
+            HintShape::SetVar => {
+                let var_name = self.identifier()?;
+                self.expect("=")?;
+                HintKind::SetVar {
+                    var_name,
+                    value: self.parse_value(true)?,
+                }
+            }
+            HintShape::ResourceGroup => HintKind::Name {
+                qb_name: None,
+                name: self.identifier()?,
+            },
+            HintShape::QbName => {
+                let qb_name = self.identifier()?;
+                let mut views = Vec::new();
+                if self.accept(",") {
+                    loop {
+                        views.push(HintTable {
+                            db_name: None,
+                            name: self.identifier_opt().unwrap_or_default(),
+                            qb_name: self.query_block_opt(),
+                            partitions: Vec::new(),
+                        });
+                        if !self.accept(".") {
+                            break;
+                        }
+                    }
+                }
+                HintKind::QbName { qb_name, views }
+            }
+            HintShape::MemoryQuota => return self.parse_memory_quota(),
+            HintShape::TimeRange => {
+                let from = self.string()?;
+                self.accept(",");
+                HintKind::TimeRange {
+                    from,
+                    to: self.string()?,
+                }
+            }
+            HintShape::Boolean => HintKind::Bool {
+                qb_name: self.query_block_opt(),
+                value: match self.keyword().as_deref() {
+                    Some("TRUE") => true,
+                    Some("FALSE") => false,
+                    _ => return self.unexpected(),
+                },
+            },
+            HintShape::Nullary => HintKind::Nullary {
+                qb_name: self.query_block_opt(),
+            },
+            HintShape::QueryType => {
+                let qb_name = self.query_block_opt();
+                if !matches!(self.keyword().as_deref(), Some("OLAP" | "OLTP")) {
+                    return self.unexpected();
+                }
+                HintKind::Keyword {
+                    qb_name,
+                    value: self.raw(self.cursor.peek()).to_owned(),
+                }
+            }
+            HintShape::UnsupportedNullary => {
+                self.query_block_opt();
+                return Ok(self.unsupported(written));
+            }
+            HintShape::UnsupportedJoinOrder => {
+                self.query_block_opt();
+                self.parse_table_list()?;
+                return Ok(self.unsupported(written));
+            }
+            HintShape::UnsupportedTables => {
+                self.parse_table_list_opt()?;
+                return Ok(self.unsupported(written));
+            }
+            HintShape::UnsupportedIndex => {
+                self.parse_index_list()?;
+                return Ok(self.unsupported(written));
+            }
+            HintShape::UnsupportedSubquery => {
+                self.query_block_opt();
+                self.skip_subquery_strategies()?;
+                return Ok(self.unsupported(written));
+            }
+            HintShape::Unknown => {
+                self.skip_unknown_arguments()?;
+                return Ok(self.unsupported(written));
+            }
+            HintShape::Bare | HintShape::Storage | HintShape::Reserved => {
+                unreachable!("handled by the caller")
+            }
+        };
+        if matches!(shape, HintShape::Boolean | HintShape::QueryType) {
+            self.cursor.advance();
+        }
+        Ok(Some(kind))
+    }
+
+    /// Go `warnUnsupportedHint`.
+    fn unsupported(&mut self, written: &str) -> Option<HintKind> {
+        self.warnings.push(HintDiagnostic::classed(
+            &parser_errors::ERR_WARN_OPTIMIZER_HINT_UNSUPPORTED_HINT,
+            format!("Optimizer hint {written} is not supported by TiDB and is ignored"),
+        ));
+        None
+    }
+
+    fn skip_subquery_strategies(&mut self) -> HintResult<()> {
+        if self.cursor.is_op(")") {
+            return Ok(());
+        }
+        loop {
+            match self.keyword().as_deref() {
+                Some("DUPSWEEDOUT" | "FIRSTMATCH" | "LOOSESCAN" | "MATERIALIZATION") => {
+                    self.cursor.advance();
+                }
+                _ => return self.unexpected(),
+            }
+            if !self.accept(",") {
+                return Ok(());
+            }
+        }
+    }
+
+    /// A number, an assignment, or names and a number after them.
+    fn skip_unknown_arguments(&mut self) -> HintResult<()> {
+        if self.at_query_block() {
+            self.cursor.advance();
+            return self.integer().map(|_| ());
+        }
+        if self.integer_opt().is_some() {
+            return Ok(());
+        }
+        self.identifier()?;
+        if self.accept("=") {
+            return self.parse_value(false).map(|_| ());
+        }
+        loop {
+            let comma = self.accept(",");
+            if self.identifier_opt().is_some() {
+                continue;
+            }
+            if self.integer_opt().is_some() || !comma {
+                return Ok(());
+            }
+            return self.unexpected();
+        }
+    }
+
+    fn parse_memory_quota(&mut self) -> HintResult<Option<HintKind>> {
+        let qb_name = self.query_block_opt();
+        let value = self.integer()?;
+        let unit = match self.keyword().as_deref() {
+            Some("MB") => 1 << 20,
+            Some("GB") => 1 << 30,
+            _ => return self.unexpected(),
+        };
+        self.cursor.advance();
+        let bytes = value.checked_mul(unit).and_then(|bytes| i64::try_from(bytes).ok());
+        if bytes.is_none() {
+            self.warnings.push(HintDiagnostic::classed(
+                &parser_errors::ERR_WARN_MEMORY_QUOTA_OVERFLOW,
+                format!("Max value of MEMORY_QUOTA is {} bytes, ignore this invalid limit", i64::MAX),
+            ));
+        }
+        Ok(bytes.map(|bytes| HintKind::MemoryQuota { qb_name, bytes }))
+    }
+
+    fn parse_storage_tables(&mut self) -> HintResult<(String, Vec<HintTable>)> {
+        if !matches!(self.keyword().as_deref(), Some("TIKV" | "TIFLASH")) {
+            return self.unexpected();
+        }
+        let store = self.raw(self.cursor.peek()).to_owned();
+        self.cursor.advance();
+        self.expect("[")?;
+        // The hint's own query block replaces one written here.
+        self.query_block_opt();
+        let tables = self.parse_table_list()?;
+        self.expect("]")?;
+        Ok((store, tables))
+    }
+
+    /// Go `HintTableListOpt`.
+    fn parse_table_list_opt(&mut self) -> HintResult<(Option<String>, Vec<HintTable>)> {
+        let qb_name = self.query_block_opt();
+        let tables = if self.cursor.is_op(")") {
+            Vec::new()
+        } else {
+            self.parse_table_list()?
+        };
+        Ok((qb_name, tables))
+    }
+
+    fn parse_table_list(&mut self) -> HintResult<Vec<HintTable>> {
+        let mut tables = vec![self.parse_table()?];
+        while self.accept(",") {
+            tables.push(self.parse_table()?);
+        }
+        Ok(tables)
+    }
+
+    /// Go `HintTable`.
+    fn parse_table(&mut self) -> HintResult<HintTable> {
+        let mut name = self.identifier()?;
+        let mut db_name = None;
+        if self.accept(".") {
+            db_name = Some(std::mem::replace(&mut name, self.identifier()?));
+        }
+        let qb_name = self.query_block_opt();
+        let mut partitions = Vec::new();
+        if self.keyword().as_deref() == Some("PARTITION") {
+            self.cursor.advance();
+            self.expect("(")?;
+            partitions.push(self.identifier()?);
+            loop {
+                let comma = self.accept(",");
+                match self.identifier_opt() {
+                    Some(partition) => partitions.push(partition),
+                    None if comma => return self.unexpected(),
+                    None => break,
+                }
+            }
+            self.expect(")")?;
+        }
+        Ok(HintTable {
+            db_name,
+            name,
+            qb_name,
+            partitions,
+        })
+    }
+
+    /// Go `LeadingTableList`, whose nesting only the parentheses limit bounds.
+    fn parse_leading_list(&mut self) -> HintResult<Vec<LeadingElement>> {
+        let mut outer = Vec::new();
+        let mut elements = Vec::new();
+        loop {
+            if self.accept("(") {
+                outer.push(std::mem::take(&mut elements));
+                continue;
+            }
+            elements.push(LeadingElement::Table(self.parse_table()?));
+            while !self.accept(",") {
+                let Some(parent) = outer.pop() else {
+                    return Ok(elements);
+                };
+                self.expect(")")?;
+                let group = std::mem::replace(&mut elements, parent);
+                elements.push(LeadingElement::Group(group));
+            }
+        }
+    }
+
+    /// Go `HintIndexList`.
+    fn parse_index_list(&mut self) -> HintResult<HintKind> {
+        let qb_name = self.query_block_opt();
+        let table = self.parse_table()?;
+        self.accept(",");
+        let mut indexes = Vec::new();
+        if let Some(index) = self.identifier_opt() {
+            indexes.push(index);
+            while self.accept(",") {
+                indexes.push(self.identifier()?);
+            }
+        }
+        Ok(HintKind::Index {
+            qb_name,
+            table,
+            indexes,
+        })
+    }
+
+    /// Go `Value`. The scanner takes a fraction for SET_VAR alone.
+    fn parse_value(&mut self, set_var: bool) -> HintResult<String> {
+        if self.cursor.peek().kind == TokenKind::Str {
+            return self.string();
+        }
+        if let Some(word) = self.identifier_opt() {
+            return Ok(word);
+        }
+        let negative = self.cursor.is_op("-");
+        if negative || self.cursor.is_op("+") {
+            self.cursor.advance();
+        }
+        let sign = if negative { "-" } else { "" };
+        if let Some(value) = self.integer_opt() {
+            if negative && value > 1 << 63 && self.cursor.is_op(")") {
+                // Go gets here once it has read the `)`.
+                return Err(HintSyntaxError {
+                    pos: self.cursor.pos,
+                    message: "the Signed Value should be at the range of [-9223372036854775808, 9223372036854775807].",
+                });
+            }
+            // Go prints `-int64(0)` as 0.
+            return Ok(if value == 0 { "0".to_owned() } else { format!("{sign}{value}") });
+        }
+        let token = self.cursor.peek();
+        // A run of digits here is an integer out of range.
+        let fraction = matches!(token.kind, TokenKind::DecLit | TokenKind::FloatLit)
+            && !token.text.bytes().all(|byte| byte.is_ascii_digit());
+        if !set_var || !fraction {
+            return self.unexpected();
+        }
+        let value = format!("{sign}{}", token.text);
+        self.cursor.advance();
+        Ok(value)
+    }
 }

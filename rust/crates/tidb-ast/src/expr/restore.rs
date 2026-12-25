@@ -133,7 +133,7 @@ impl Expr {
                         out,
                     );
                     out.push_str(", ");
-                    out.push_str(&len.to_string());
+                    out.push_str(&(*len as i64).to_string());
                 }
                 out.push(')');
             }
@@ -570,9 +570,16 @@ impl Expr {
             Expr::GenericFuncCall {
                 schema, name, args, ..
             } => {
-                out.push_str(&back_quote(schema));
-                out.push('.');
-                out.push_str(&back_quote(name));
+                if !schema.is_empty() {
+                    out.push_str(&back_quote(schema));
+                    out.push('.');
+                }
+                // Go `isInTokenMap`: a keyword in upper case is no name.
+                if !name.contains(|c: char| c.is_ascii_lowercase()) && tidb_lexer::keyword_lookup(name).is_general() {
+                    restore_keyword(out, name, context);
+                } else {
+                    out.push_str(&back_quote(name));
+                }
                 out.push('(');
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
@@ -712,7 +719,8 @@ impl Expr {
                         WeightStringType::Binary => "BINARY",
                     }, context);
                     out.push('(');
-                    out.push_str(&len.to_string());
+                    // Go keeps the length as an `int`.
+                    out.push_str(&(*len as i64).to_string());
                     out.push(')');
                 }
                 out.push(')');

@@ -1342,9 +1342,11 @@ pub fn build_index_info(
                 None => {
                     let column = column.read();
                     tidb_ast::IndexPart::Column {
+                        qualifier: Default::default(),
                         name: column.name.original().to_owned(),
                         prefix_len: (column.length != -1).then_some(column.length),
                         desc: false,
+                        parsers: Vec::new(),
                     }
                 }
             })
@@ -1711,26 +1713,24 @@ pub fn check_full_text_parser_column_type(
 /// Go `maxFullTextNgramGram`.
 const MAX_FULL_TEXT_NGRAM_GRAM: u64 = 5;
 
-/// Go `buildFullTextIndexFieldOption` for a parser named without
-/// parameters: Go's `FullTextParserSpec` parameters come only from the
-/// column-level grammar, which the hparser branch lacks.
+/// Go `buildFullTextIndexFieldOption`.
 pub(crate) fn build_full_text_index_field_option(
-    parser: &str,
+    parser: &tidb_ast::FullTextParserSpec,
 ) -> Result<tidb_model::index::FullTextIndexFieldOption, MysqlError> {
     use tidb_model::index::full_text_parser_type;
     let mut field_option = tidb_model::index::FullTextIndexFieldOption {
-        analyzer_type: parser.to_owned(),
+        analyzer_type: parser.parser_type.clone(),
         enable_bm25: true,
         ..Default::default()
     };
-    match parser {
+    parser.validate_params().map_err(unsupported_add_columnar_index)?;
+    match parser.parser_type.as_str() {
         full_text_parser_type::NGRAM_V1 => {
-            field_option.ngram = Some(Box::new(build_full_text_ngram_option()?));
+            field_option.ngram = Some(Box::new(build_full_text_ngram_option(parser.ngram.as_ref())?));
         }
         full_text_parser_type::PATH_HIERARCHY_V1 => {
-            field_option.path_hierarchy = Some(Box::new(tidb_model::index::FullTextPathHierarchyOption {
-                delimiter: tidb_model::index::DEFAULT_FULL_TEXT_PATH_HIERARCHY_DELIMITER.to_owned(),
-            }));
+            field_option.path_hierarchy =
+                Some(Box::new(build_full_text_path_hierarchy_option(parser.path_hierarchy.as_ref())?));
         }
         // These parsers accept no parameters.
         full_text_parser_type::STANDARD_V1
@@ -1745,16 +1745,44 @@ pub(crate) fn build_full_text_index_field_option(
     Ok(field_option)
 }
 
-/// Go `buildFullTextNgramOption(nil)`: the defaults, validated.
-fn build_full_text_ngram_option() -> Result<tidb_model::index::FullTextNgramOption, MysqlError> {
-    let option = tidb_model::index::FullTextNgramOption {
+/// Go `buildFullTextNgramOption`.
+fn build_full_text_ngram_option(
+    params: Option<&tidb_ast::FullTextNgramParserParams>,
+) -> Result<tidb_model::index::FullTextNgramOption, MysqlError> {
+    let mut option = tidb_model::index::FullTextNgramOption {
         min_gram: tidb_model::index::DEFAULT_FULL_TEXT_NGRAM_MIN_GRAM,
         max_gram: tidb_model::index::DEFAULT_FULL_TEXT_NGRAM_MAX_GRAM,
         granularity: tidb_model::index::DEFAULT_FULL_TEXT_NGRAM_GRANULARITY.to_owned(),
         lower_case: tidb_model::index::DEFAULT_FULL_TEXT_NGRAM_LOWER_CASE,
     };
+    let Some(params) = params else {
+        return Ok(option);
+    };
+    option.min_gram = params.min_gram.unwrap_or(option.min_gram);
+    option.max_gram = params.max_gram.unwrap_or(option.max_gram);
+    if let Some(name) = &params.granularity {
+        option.granularity = tidb_model::index::get_full_text_ngram_granularity_by_sql_name(name)
+            .ok_or_else(|| unsupported_add_columnar_index("GRANULARITY must be 'word' or 'char'".to_owned()))?
+            .to_owned();
+    }
+    option.lower_case = params.lower_case.unwrap_or(option.lower_case);
     validate_full_text_ngram_option(&option)?;
     Ok(option)
+}
+
+/// Go `buildFullTextPathHierarchyOption`.
+fn build_full_text_path_hierarchy_option(
+    params: Option<&tidb_ast::FullTextPathHierarchyParserParams>,
+) -> Result<tidb_model::index::FullTextPathHierarchyOption, MysqlError> {
+    let delimiter = params
+        .and_then(|params| params.delimiter.as_deref())
+        .unwrap_or(tidb_model::index::DEFAULT_FULL_TEXT_PATH_HIERARCHY_DELIMITER);
+    if delimiter.is_empty() {
+        return Err(unsupported_add_columnar_index("DELIMITER must not be empty".to_owned()));
+    }
+    Ok(tidb_model::index::FullTextPathHierarchyOption {
+        delimiter: delimiter.to_owned(),
+    })
 }
 
 /// Go `validateFullTextNgramOption`.

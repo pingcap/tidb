@@ -155,33 +155,24 @@ pub fn build_load_data(
         .or_else(|| Some(env.charset_database.clone()));
     let restrictive = env.strict_sql_mode && load.on_duplicate != LoadDataOnDuplicate::Ignore;
     // Go `NewLineFieldsInfo`.
-    let fields_terminated_by = load
-        .fields
-        .terminated
-        .clone()
-        .unwrap_or_else(|| "\t".to_owned());
-    let fields_enclosed_by = load.fields.enclosed.clone().unwrap_or_default();
-    let fields_escaped_by = load
-        .fields
-        .escaped
-        .clone()
-        .unwrap_or_else(|| "\\".to_owned());
-    let lines_starting_by = load.lines.starting.clone().unwrap_or_default();
-    let lines_terminated_by = load
-        .lines
-        .terminated
-        .clone()
-        .unwrap_or_else(|| "\n".to_owned());
+    let tidb_planner::explain::LineFieldsInfo {
+        fields_terminated_by,
+        fields_enclosed_by,
+        fields_escaped_by,
+        lines_starting_by,
+        lines_terminated_by,
+        ..
+    } = tidb_planner::explain::new_line_fields_info(Some(&load.fields), Some(&load.lines));
     let mut null_defs: Vec<Vec<u8>> = Vec::new();
     let mut null_value_opt_enclosed = false;
     if let Some(defined) = &load.fields.defined_null_by {
-        null_defs.push(defined.as_bytes().to_vec());
+        null_defs.push(tidb_hack::raw_bytes::str_to_bytes(defined).into_owned());
         null_value_opt_enclosed = load.fields.null_optionally_enclosed;
     } else if !fields_enclosed_by.is_empty() {
         null_defs.push(b"NULL".to_vec());
     }
     if !fields_escaped_by.is_empty() {
-        null_defs.push(vec![fields_escaped_by.as_bytes()[0], b'N']);
+        null_defs.push(vec![fields_escaped_by[0], b'N']);
     }
 
     // Go `LoadDataController.checkFieldParams`.
@@ -232,13 +223,14 @@ pub fn build_load_data(
     } else {
         for item in &load.columns_and_user_vars {
             match item {
-                ColumnOrUserVar::Column(name) => {
+                ColumnOrUserVar::Column(path) => {
+                    let name = path.last().expect("a column name has a part").as_str();
                     if let Some((offset, _)) = find_visible(name) {
                         field_mappings.push(FieldMapping::Column { offset: *offset });
                     } else {
                         field_mappings.push(FieldMapping::UserVar(String::new()));
                     }
-                    column_names.push(name.clone());
+                    column_names.push(name.to_owned());
                 }
                 ColumnOrUserVar::UserVar(name) => {
                     field_mappings.push(FieldMapping::UserVar(name.clone()));
@@ -284,14 +276,14 @@ pub fn build_load_data(
 
     // Go `generateCSVConfig` for LOAD DATA.
     let csv = CsvConfig {
-        fields_terminated_by: fields_terminated_by.into_bytes(),
-        fields_enclosed_by: fields_enclosed_by.into_bytes(),
-        lines_terminated_by: lines_terminated_by.into_bytes(),
+        fields_terminated_by,
+        fields_enclosed_by,
+        lines_terminated_by,
         not_null: false,
         field_null_defined_by: null_defs,
         trim_last_empty_field: false,
-        fields_escaped_by: fields_escaped_by.into_bytes(),
-        lines_starting_by: lines_starting_by.into_bytes(),
+        fields_escaped_by,
+        lines_starting_by,
         allow_empty_line: true,
         quoted_null_is_text: !null_value_opt_enclosed,
         unescaped_quote: true,

@@ -161,7 +161,7 @@ impl Plan {
                 format.as_deref().unwrap_or("auto").to_ascii_lowercase(),
                 "file",
             ),
-            ImportSource::Select { .. } => (String::new(), "auto".to_owned(), "query"),
+            ImportSource::Select(_) => (String::new(), "auto".to_owned(), "query"),
         };
         let mut plan = Self {
             path,
@@ -482,7 +482,8 @@ impl LoadDataController {
         } else {
             for field in &mut self.ast_args.columns_and_user_vars {
                 let mapping = match field {
-                    tidb_ast::ColumnOrUserVar::Column(name) => {
+                    tidb_ast::ColumnOrUserVar::Column(path) => {
+                        let name = path.last().expect("a column name has a part").as_str();
                         let column = visible
                             .iter()
                             .find(|(_, col)| {
@@ -495,9 +496,9 @@ impl LoadDataController {
                             && (name != tidb_model::column::EXTRA_HANDLE_NAME
                                 || self.table.read_meta().pk_is_handle)
                         {
-                            return Err(missing_column_error(std::mem::take(name)));
+                            return Err(missing_column_error(name.to_owned()));
                         }
-                        names.push(name.clone());
+                        names.push(name.to_owned());
                         FieldMapping {
                             column,
                             user_var: None,
@@ -735,7 +736,7 @@ impl Plan {
             ImportSource::File { path, format } => {
                 (path.clone(), format.as_deref().unwrap_or("auto").to_ascii_lowercase(), "file")
             }
-            ImportSource::Select { .. } => (String::new(), "auto".to_owned(), "query"),
+            ImportSource::Select(_) => (String::new(), "auto".to_owned(), "query"),
         };
         let mut plan = Self {
             table_info: Some(table_info.clone()),
@@ -785,7 +786,9 @@ impl Plan {
                 .columns_and_user_vars
                 .iter()
                 .map(|item| match item {
-                    tidb_ast::ColumnOrUserVar::Column(name) => tidb_lightning_common::escape_identifier(name),
+                    tidb_ast::ColumnOrUserVar::Column(path) => {
+                        tidb_lightning_common::escape_identifier(path.last().expect("a column name has a part"))
+                    }
                     tidb_ast::ColumnOrUserVar::UserVar(name) => {
                         format!("@{}", tidb_lightning_common::escape_identifier(name))
                     }

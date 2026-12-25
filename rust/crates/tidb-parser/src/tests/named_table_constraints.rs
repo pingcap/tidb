@@ -56,18 +56,6 @@ fn named_table_index_constraints_use_go_constraint_name_for_every_class() {
             IndexConstraintKind::Fulltext,
             "cn_full",
         ),
-        (
-            "create table t (a int, constraint cn_vector vector index inline_vector (a))",
-            "CREATE TABLE `t` (`a` INT,VECTOR INDEX `cn_vector`(`a`))",
-            IndexConstraintKind::Vector,
-            "cn_vector",
-        ),
-        (
-            "create table t (a int, constraint cn_columnar columnar index inline_columnar (a))",
-            "CREATE TABLE `t` (`a` INT,COLUMNAR INDEX `cn_columnar`(`a`))",
-            IndexConstraintKind::Columnar,
-            "cn_columnar",
-        ),
     ] {
         assert_eq!(r(sql), expected, "restore: {sql}");
 

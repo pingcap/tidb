@@ -415,3 +415,33 @@ fn admin_repair_table_keeps_partition_ids_like_go() {
     assert_eq!(partitions.len(), 30);
     assert_eq!((repaired.0, repaired.2), (table_id, partitions));
 }
+
+/// Go `TestRepairTableFullTextFieldIDs`: the FULLTEXT fields follow the
+/// columns' remapped IDs. Its table is diverted into `RepairInfo` as it is
+/// created, not by a schema reload.
+#[test]
+fn a_repaired_table_keeps_its_full_text_field_ids() {
+    let stack = super::tiflash_partition::tiflash_stack(2);
+    let mut session = stack.factory.open_session(session_context(2122)).unwrap();
+    rows(&mut session, "CREATE DATABASE IF NOT EXISTS test");
+    rows(&mut session, "USE test");
+    let _repair_mode = RepairMode::enter();
+    create_broken(&mut session, "test.t", "create table t (id int, body text, fulltext ft (body with (NGRAM)))");
+    let body_id = |table: &tidb_model::TableInfo| table.find_public_column_by_name("body").unwrap().read().id;
+    let origin = REPAIR_INFO.get_repaired_table_info_by_table_name("test", "t").0.unwrap();
+    let id = body_id(&origin.read());
+    rows(
+        &mut session,
+        "admin repair table t create table t (body text, id int, fulltext ft (body with (NGRAM)))",
+    );
+    let catalog = stack.factory.catalog_snapshot();
+    let (_, repaired) = catalog.table_info_by_name("test", "t").unwrap();
+    let repaired = repaired.read();
+    assert_eq!(body_id(&repaired), id);
+    let index = repaired.indices.iter_deref().next().unwrap();
+    let info = index.read().full_text_info.clone().unwrap();
+    let fields: Vec<i64> = info.read().index_fields.iter().flatten().map(|field| field.column_id).collect();
+    assert_eq!(fields, [id]);
+    let shown = displayed(rows(&mut session, "show create table t")).remove(0).remove(1);
+    assert!(shown.contains("`body` WITH (NGRAM("), "{shown}");
+}

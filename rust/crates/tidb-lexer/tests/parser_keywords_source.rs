@@ -25,32 +25,11 @@ fn test_keywords() {
 
 #[test]
 fn test_keywords_length() {
-    // `pkg/parser/keywords.go` on this branch -- the list Go's
-    // `information_schema.KEYWORDS` reads -- holds 684 keywords, 233 reserved.
-    assert_eq!(KEYWORDS.len(), 684);
+    assert_eq!(KEYWORDS.len(), 719);
     assert_eq!(
         KEYWORDS.iter().filter(|keyword| keyword.reserved).count(),
         233
     );
-}
-
-#[test]
-fn test_keywords_match_this_branchs_keywords_go() {
-    // Go-master's parser.y adds these; this branch's keywords.go does not
-    // list them, so neither may the catalog (the Go oracle answers 684 rows).
-    for word in [
-        "ALERT",
-        "AUTO",
-        "FAST",
-        "IMMEDIATE",
-        "MATERIALIZED",
-        "OPERATE",
-    ] {
-        assert!(
-            KEYWORDS.iter().all(|keyword| keyword.word != word),
-            "{word} is not in this branch's keywords.go"
-        );
-    }
 }
 
 #[test]

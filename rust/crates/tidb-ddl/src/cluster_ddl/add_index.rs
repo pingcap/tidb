@@ -304,6 +304,13 @@ fn check_index_name_and_columns(
     Ok((index_name, warnings))
 }
 
+/// Go `ast.ColumnName` of a key part.
+fn job_column_name(qualifier: &tidb_ast::NamePath, name: &str) -> Box<tidb_ast::ColumnName> {
+    let mut path = qualifier.clone();
+    path.push(name);
+    Box::new(tidb_ast::ColumnName::from_path(&path))
+}
+
 /// The key parts a columnar index job carries: Go's
 /// `IndexPartSpecification`s with a vector index's `Expr` cleared, since
 /// `FuncExpr` carries it as text.
@@ -311,11 +318,14 @@ fn columnar_job_parts(parts: &[tidb_ast::IndexPart]) -> Vec<tidb_ast::IndexPartS
     parts
         .iter()
         .map(|part| match part {
-            tidb_ast::IndexPart::Column { name, prefix_len, desc } => tidb_ast::IndexPartSpecification {
-                column: Some(Box::new(tidb_ast::ColumnName {
-                    name: CiString::new(name.clone()),
-                    ..tidb_ast::ColumnName::default()
-                })),
+            tidb_ast::IndexPart::Column {
+                qualifier,
+                name,
+                prefix_len,
+                desc,
+                parsers: _,
+            } => tidb_ast::IndexPartSpecification {
+                column: Some(job_column_name(qualifier, name)),
                 length: prefix_len.unwrap_or(-1),
                 desc: *desc,
                 expr: None,
@@ -330,19 +340,61 @@ fn columnar_job_parts(parts: &[tidb_ast::IndexPart]) -> Vec<tidb_ast::IndexPartS
         .collect()
 }
 
+/// Go `stmt.FullTextIndexPartSpecifications` of a FULLTEXT index job.
+fn full_text_job_parts(parts: &[tidb_ast::IndexPart]) -> Vec<tidb_ast::FullTextIndexPartSpecification> {
+    parts
+        .iter()
+        .filter_map(|part| match part {
+            tidb_ast::IndexPart::Column {
+                qualifier,
+                name,
+                parsers,
+                ..
+            } => Some(tidb_ast::FullTextIndexPartSpecification {
+                column: Some(job_column_name(qualifier, name)),
+                parser_specs: parsers.clone(),
+            }),
+            tidb_ast::IndexPart::Expr { .. } => None,
+        })
+        .collect()
+}
+
 /// The key parts `BuildIndexInfo` reads back from a columnar index job: a
-/// vector index's part is `FuncExpr` parsed again (Go `onCreateColumnarIndex`).
+/// FULLTEXT index's columns with their parsers, and a vector index's part as
+/// `FuncExpr` parsed again (Go `onCreateColumnarIndex`).
 fn columnar_parts_of_job(arg: &tidb_model::IndexArg) -> Result<Vec<tidb_ast::IndexPart>, DdlPlanError> {
+    let column_part = |column: &tidb_ast::ColumnName, length: i64, desc, parsers| {
+        let mut qualifier = column.to_path();
+        qualifier.pop();
+        tidb_ast::IndexPart::Column {
+            qualifier,
+            name: column.name.original().to_owned(),
+            prefix_len: (length != -1).then_some(length),
+            desc,
+            parsers,
+        }
+    };
+    if !arg.full_text_index_part_specifications.is_empty() {
+        return arg
+            .full_text_index_part_specifications
+            .iter_deref()
+            .map(|part| {
+                let part = part.read();
+                let column = part.column.as_deref().ok_or_else(|| {
+                    DdlPlanError::from(tidb_dbterror::ERR_UNSUPPORTED_ADD_COLUMNAR_INDEX.fast_gen_by_args(&[
+                        "fulltext index must specify column names".into(),
+                    ]))
+                })?;
+                Ok(column_part(column, -1, false, part.parser_specs.clone()))
+            })
+            .collect();
+    }
     arg.index_part_specifications
         .iter_deref()
         .map(|part| {
             let part = part.read();
             Ok(match &part.column {
-                Some(column) => tidb_ast::IndexPart::Column {
-                    name: column.name.original().to_owned(),
-                    prefix_len: (part.length != -1).then_some(part.length),
-                    desc: part.desc,
-                },
+                Some(column) => column_part(column, part.length, part.desc, Vec::new()),
                 None => tidb_ast::IndexPart::Expr {
                     expr: tidb_model::generated_expr::parse_expression(&arg.func_expr)
                         .map_err(|error| DdlPlanError::Encode(error.message))?,
@@ -405,6 +457,13 @@ fn create_columnar_index(
     )
     .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error)))?;
 
+    let full_text_parts = if columnar_index_type == tidb_model::ColumnarIndexType::FULLTEXT {
+        option.fill_legacy_full_text_parser_name();
+        full_text_job_parts(&spec.parts)
+    } else {
+        Vec::new()
+    };
+
     // Go `buildAddIndexJobWithoutTypeAndArgs`.
     let mut job = Job::default();
     job.version = get_job_ver_in_use();
@@ -431,6 +490,7 @@ fn create_columnar_index(
     let arg = tidb_model::IndexArg {
         index_name,
         index_part_specifications: columnar_job_parts(&spec.parts).into(),
+        full_text_index_part_specifications: full_text_parts.into(),
         index_option: Some(GoShared::new(option)),
         func_expr: columnar.func_expr,
         is_columnar: true,
@@ -462,7 +522,7 @@ fn build_index_presplit_opt(
     };
     // Go `ast.SplitOption`: `PRE_SPLIT_REGIONS = n` is `{Num: n}`.
     let (lower, upper, num, value_lists) = match opt {
-        None => return Ok(None),
+        None | Some(tidb_ast::IndexPreSplitRegions::Auto) => return Ok(None),
         Some(tidb_ast::IndexPreSplitRegions::Count(num)) => (Vec::new(), Vec::new(), *num, Vec::new()),
         Some(tidb_ast::IndexPreSplitRegions::Boundaries(tidb_ast::SplitOption::By(lists))) => {
             (Vec::new(), Vec::new(), 0, lists.iter().map(|list| restore(list)).collect::<Vec<_>>())
@@ -679,6 +739,7 @@ pub(crate) fn create_index_with_info<S: MetaSnapshot>(
         unique: index.unique,
         index_name: CiString::new(name.clone()),
         split_opt: split_opt.map(GoShared::new),
+        auto_pre_split: matches!(pre_split_regions, Some(tidb_ast::IndexPreSplitRegions::Auto)),
         index_part_specifications: parts.into(),
         index_option: Some(GoShared::new(option)),
         hidden_cols: hidden_cols.into(),
@@ -1458,7 +1519,7 @@ pub(super) fn plan_persisted_add_index_job_step(
                 }
             }
             // Only a split waits, so only one needs the step's context.
-            let pre_split = if index_args.iter().any(|arg| arg.split_opt.is_some()) {
+            let pre_split = if index_args.iter().any(|arg| arg.split_opt.is_some() || arg.auto_pre_split) {
                 crate::real_tikv_ddl::add_index_reorg::with_step_ctx(
                     sessions.sess_pool.as_ref(),
                     active.job.id,
@@ -1472,6 +1533,13 @@ pub(super) fn plan_persisted_add_index_job_step(
                             reorg_type,
                             &args.read(),
                             &tidb_ddl_build::session_pool::ReorgSessionVars::of_job(&active.job),
+                            crate::pre_split::SPLIT_REGION_TIMEOUT,
+                            index_args
+                                .iter()
+                                .any(|arg| arg.auto_pre_split)
+                                .then(|| sessions.sess_pool.auto_pre_split_stats_provider())
+                                .flatten()
+                                .as_deref(),
                         )
                     },
                 )

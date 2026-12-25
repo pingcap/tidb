@@ -63,10 +63,9 @@ pub mod util_parser;
 use std::any::Any;
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
-use std::collections::BTreeMap;
 
 use tidb_ast::{
-    AdminStmt, DdlStmt, ExplainForStmt, ExplainStmt, ExplainTarget, Expr,
+    AdminStmt, ExplainForStmt, ExplainStmt, ExplainTarget, Expr,
     PlanReplayerStmt, PlanReplayerTarget, StatsLockStmt, StatsLockTable, Stmt, Visitable, Visitor,
 };
 
@@ -101,7 +100,7 @@ use tidb_charset::{Encoding, TransformOp};
 use tidb_hack::raw_bytes;
 use tidb_lexer::SqlMode;
 use tidb_lexer::{
-    is_builtin_function_keyword, is_reserved, BorrowedToken, Lexer, TokenKind,
+    is_reserved, BorrowedToken, Lexer, TokenKind,
 };
 
 /// A parse failure with a human-readable reason and the byte offset at which it
@@ -120,9 +119,19 @@ pub struct ParseError {
     /// grammar action. This is that Go definition (class and code); `None` is
     /// the ordinary 1064 syntax error.
     pub terror: Option<&'static tidb_terror::TerrorError>,
-    /// Go `HandParser.error`: a grammar action's own diagnostic, which Go
-    /// writes right after the `near "..."` excerpt.
-    pub message_follows_near: bool,
+    /// What Go writes for this refusal.
+    pub text: ErrorText,
+}
+
+/// What Go writes for a refusal that carries no terror.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorText {
+    /// The position and the `near "..."` excerpt.
+    Near,
+    /// `yylex.Errorf(msg)`: the message right after the excerpt.
+    NearThenMessage,
+    /// `yylex.AppendError(err)` of a plain error: the message alone.
+    Message,
 }
 
 impl ParseError {
@@ -146,9 +155,14 @@ impl ParseError {
         if let Some(terror) = self.terror {
             return format!("[{}]{}", terror.rfc_code(), self.message);
         }
+        if self.text == ErrorText::Message {
+            return self.message.clone();
+        }
         let near_offset = self.near_offset.min(sql.len());
         let offset = self.offset.min(sql.len());
-        if sql[near_offset..].starts_with("/*") {
+        // Go's scanner quotes a comment that never ends this way.
+        let rest = &sql[near_offset..];
+        if rest.starts_with("/*") && !rest.contains("*/") {
             let comment_line = sql.as_bytes()[..near_offset]
                 .iter()
                 .filter(|byte| **byte == b'\n')
@@ -157,20 +171,12 @@ impl ParseError {
             return format!("near '{}' at line {comment_line}", &sql[near_offset..]);
         }
         let (line, column) = go_line_column(sql, offset);
-        // go's Scanner.Errorf excerpts the remainder up to 2048 bytes
-        // (oracle-pinned: a 16,892-byte remainder truncates its near text
-        // at exactly 2048) -- the 80-byte cap answered a different message
-        // than the wire carries.
-        let mut near_end = (near_offset + 2048).min(sql.len());
-        while !sql.is_char_boundary(near_end) {
-            near_end -= 1;
-        }
+        let (near, total) = near_excerpt(sql, near_offset);
         // Go's `Scanner.Errorf(format)` writes a grammar action's message
         // right after the excerpt: `near "..."msg `.
-        let message = if self.message_follows_near { self.message.as_str() } else { "" };
+        let message = if self.text == ErrorText::NearThenMessage { self.message.as_str() } else { "" };
         format!(
-            "line {line} column {column} near \"{}\"{message} ",
-            &sql[near_offset..near_end]
+            "line {line} column {column} near \"{near}\"{message} {total}"
         )
     }
 }
@@ -178,8 +184,12 @@ impl ParseError {
 /// Go `HandParser.calcLineCol`: the yacc reader's position after `limit`
 /// bytes, counting a newline as the first column of its new line.
 fn go_line_column(source: &str, limit: usize) -> (usize, usize) {
-    let mut line = 1;
-    let mut column = 0;
+    advance_line_column((1, 0), source, limit)
+}
+
+/// The position after `limit` bytes of a text that starts at `start`.
+fn advance_line_column(start: (usize, usize), source: &str, limit: usize) -> (usize, usize) {
+    let (mut line, mut column) = start;
     // The client's bytes, of which a `raw_bytes` escape character is one.
     let source = raw_bytes::str_to_bytes(source.get(..limit).unwrap_or(source));
     for byte in source.iter() {
@@ -190,6 +200,20 @@ fn go_line_column(source: &str, limit: usize) -> (usize, usize) {
         column += 1;
     }
     (line, column)
+}
+
+/// What Go's `Scanner.Errorf` quotes from `offset` on: at most 2048 bytes, and
+/// for a longer rest its length.
+fn near_excerpt(source: &str, offset: usize) -> (&str, String) {
+    let rest = &source[offset.min(source.len())..];
+    if rest.len() <= 2048 {
+        return (rest, String::new());
+    }
+    let mut end = 2048;
+    while !rest.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&rest[..end], format!("(total length {})", rest.len()))
 }
 
 type PResult<T> = Result<T, ParseError>;
@@ -505,7 +529,7 @@ fn parse_one_with_parser_grammar(sql: &str, p: &mut Parser) -> PResult<Stmt> {
             offset: p.peek().end_offset,
             near_offset: p.peek().offset,
             terror: Some(&crate::parser_errors::ERR_SYNTAX),
-            message_follows_near: false,
+            text: ErrorText::Near,
         });
     }
     Ok(stmt)
@@ -840,9 +864,6 @@ struct Parser<'sql> {
     pos: usize,
     open_paren_run: Cell<(usize, usize)>,
     matching_parens: OnceCell<Vec<usize>>,
-    /// Decoded string aliases seen ahead of a parenthesized derived join.
-    /// Nested joins can have more than one outstanding token position.
-    lookahead_aliases: BTreeMap<usize, String>,
     enable_mariadb: bool,
     param_marker_position: usize,
     /// Decoded byte length of the first token in the most recently parsed
@@ -853,6 +874,8 @@ struct Parser<'sql> {
     real_as_float: bool,
     /// `NO_BACKSLASH_ESCAPES`: a backslash in a string literal is an
     /// ordinary character, so `Parser::decode_string` leaves it alone.
+    /// `sql_mode` ANSI_QUOTES, which the hint scanner heeds too.
+    ansi_quotes: bool,
     no_backslash_escapes: bool,
     high_not_precedence: bool,
     ignore_space: bool,
@@ -1043,7 +1066,7 @@ fn depth_limit_error(message: String, token: &BorrowedToken<'_>) -> ParseError {
         offset: token.end_offset,
         near_offset: token.offset,
         terror: Some(&crate::parser_errors::ERR_PARSE),
-        message_follows_near: false,
+        text: ErrorText::Near,
     }
 }
 
@@ -1119,13 +1142,13 @@ impl<'sql> Parser<'sql> {
             pos: 0,
             open_paren_run: Cell::new((0, 0)),
             matching_parens: OnceCell::new(),
-            lookahead_aliases: BTreeMap::new(),
             enable_mariadb,
             param_marker_position: 0,
             string_projection_offset: None,
             connection_charset: charset,
             connection_collation: collation,
             real_as_float: sql_mode.real_as_float,
+            ansi_quotes: sql_mode.ansi_quotes,
             no_backslash_escapes: sql_mode.no_backslash_escapes,
             high_not_precedence: sql_mode.high_not_precedence,
             ignore_space: sql_mode.ignore_space,
@@ -1263,7 +1286,7 @@ impl<'sql> Parser<'sql> {
                             offset,
                             near_offset: offset,
                             terror: Some(&tidb_charset::charset_errors::ERR_INVALID_CHARACTER_STRING),
-                            message_follows_near: false,
+                            text: ErrorText::Near,
                         };
                         self.scanner_error = Some((offset, error));
                     }
@@ -1308,45 +1331,27 @@ impl<'sql> Parser<'sql> {
         self.decode_string(&token.text)
     }
 
+    /// Consumes a hexadecimal or bit literal token: its bytes, spelled as
+    /// [`raw_bytes`] spells the client's.
+    fn bumped_binary_string(&mut self) -> String {
+        let bytes = self.bumped_binary_literal();
+        raw_bytes::bytes_to_str(&bytes).into_owned()
+    }
+
+    /// Consumes a hexadecimal or bit literal token.
+    fn bumped_binary_literal(&mut self) -> Vec<u8> {
+        let token = self.bump();
+        if token.kind == TokenKind::HexLit {
+            tidb_lexer::decode_hex_literal(token.text.as_bytes())
+        } else {
+            tidb_lexer::decode_bit_literal(token.text.as_bytes())
+        }
+    }
+
     /// Consumes the next token and decodes it as a `@name` payload.
     fn bumped_at_name(&mut self) -> String {
         let token = self.bump();
         self.decode_at_name(&token.text)
-    }
-
-    /// Consumes the next token and decodes it as a name slot.
-    fn bumped_table_name(&mut self) -> String {
-        let token = self.bump();
-        self.table_name_token_text(token)
-    }
-
-    /// A name slot's text. A name WRITTEN as a string literal is decoded like
-    /// one, so it obeys the same `NO_BACKSLASH_ESCAPES` rule the literal does.
-    fn table_name_token_name(&self, token: BorrowedToken<'_>) -> tidb_ast::Name {
-        match token.kind {
-            TokenKind::Str | TokenKind::UserVar => self.table_name_token_text(token).into(),
-            _ => normalize_name(&token.text),
-        }
-    }
-
-    /// [`Parser::table_name_token_name`] as an owned `String`.
-    fn table_name_token_text(&self, token: BorrowedToken<'_>) -> String {
-        match token.kind {
-            TokenKind::Str => self.decode_string(&token.text),
-            TokenKind::UserVar if token.text.starts_with("@@") => token.text.into_owned(),
-            TokenKind::UserVar => self.decode_at_name(&token.text),
-            _ => normalize_identifier(token.text),
-        }
-    }
-
-    /// [`Parser::table_name_token_text`] over a borrowed token.
-    fn token_literal_text(&self, token: &BorrowedToken<'_>) -> String {
-        match token.kind {
-            TokenKind::Str => self.decode_string(&token.text),
-            TokenKind::UserVar if token.text.starts_with("@@") => token.text.as_ref().to_owned(),
-            TokenKind::UserVar => self.decode_at_name(&token.text),
-            _ => normalize_identifier(Cow::Borrowed(token.text.as_ref())),
-        }
     }
 
     /// Decodes the payload of a raw `UserVar` token (the lexer scans `@name`,
@@ -1376,19 +1381,15 @@ impl<'sql> Parser<'sql> {
     /// `util.SyntaxWarn` reports it as `ErrParse` (1064) behind the syntax
     /// prefix.
     fn warn_near_next(&mut self, message: &str) {
-        let offset = self.peek().offset.min(self.source.len());
-        let (line, column) = go_line_column(&self.source, offset);
-        let mut near_end = (offset + 2048).min(self.source.len());
-        while !self.source.is_char_boundary(near_end) {
-            near_end -= 1;
-        }
-        let near = &self.source[offset..near_end];
+        let token = &self.toks[self.pos];
+        let (line, column) = go_line_column(self.source, token.end_offset);
+        let (near, total) = near_excerpt(self.source, token.offset);
         self.warnings.push(HintDiagnostic::classed(
             &crate::parser_errors::ERR_PARSE,
             format!(
                 "You have an error in your SQL syntax; check the manual that \
                  corresponds to your TiDB version for the right syntax to use line {line} \
-                 column {column} near \"{near}\"{message} "
+                 column {column} near \"{near}\"{message} {total}"
             ),
         ));
     }
@@ -1409,32 +1410,22 @@ impl<'sql> Parser<'sql> {
         position
     }
 
-    /// Constructs the nested parser for an optimizer-hint comment. Real
-    /// TiDB uses a dedicated hint lexer, including a narrower query-block
-    /// token boundary around dots.
-    fn new_hint_with_ansi_quotes(sql: &'sql str, ansi_quotes: bool) -> Self {
-        let toks = Lexer::new(sql)
-            .with_sql_mode(SqlMode {
-                ansi_quotes,
-                ..SqlMode::default()
-            })
-            .with_hint_mode()
-            .tokenize_borrowed();
-        let paren_depth_error = parentheses_depth_error(&toks);
+    /// The token cursor of the optimizer-hint parser.
+    fn over_hint_tokens(sql: &'sql str, toks: Vec<BorrowedToken<'sql>>, sql_mode: SqlMode) -> Self {
         Parser {
             source: sql,
             toks,
             pos: 0,
             open_paren_run: Cell::new((0, 0)),
             matching_parens: OnceCell::new(),
-            lookahead_aliases: BTreeMap::new(),
             enable_mariadb: false,
             param_marker_position: 0,
             string_projection_offset: None,
             connection_charset: tidb_mysql::DefaultCharset,
             connection_collation: tidb_mysql::DefaultCollationName,
             real_as_float: false,
-            no_backslash_escapes: false,
+            ansi_quotes: sql_mode.ansi_quotes,
+            no_backslash_escapes: sql_mode.no_backslash_escapes,
             high_not_precedence: false,
             ignore_space: false,
             pipes_as_concat: false,
@@ -1443,18 +1434,10 @@ impl<'sql> Parser<'sql> {
             charset_connection: tidb_charset::find_encoding(tidb_mysql::DefaultCharset),
             strict_mode: false,
             warnings: Vec::new(),
-            paren_depth_error,
+            paren_depth_error: None,
             recursive_ast_depth_error: None,
             scanner_error: None,
         }
-    }
-
-    fn source_line(&self, offset: usize) -> usize {
-        self.source.as_bytes()[..offset.min(self.source.len())]
-            .iter()
-            .filter(|byte| **byte == b'\n')
-            .count()
-            + 1
     }
 
     // ---- token cursor ----
@@ -1528,35 +1511,87 @@ impl<'sql> Parser<'sql> {
         self.peek().kind == TokenKind::Eof
     }
 
+    /// Where Go's scanner stands after `token`. Under `IGNORE_SPACE`
+    /// `isTokenIdentifier` has also read the space behind a bare word, looking
+    /// for a `(`.
+    fn scanned_offset(&self, token: &BorrowedToken) -> usize {
+        let end = token.end_offset;
+        let word = &self.source.as_bytes()[token.offset..end];
+        if !self.ignore_space || !word.first().is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'_' | b'$')) {
+            return end;
+        }
+        let rest = &self.source[end..];
+        if rest.starts_with('.') {
+            return end;
+        }
+        end + rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_whitespace()).len()
+    }
+
     fn err_here(&self, msg: &str) -> ParseError {
+        self.err_at(0, msg)
+    }
+
+    /// The syntax error at the token `n` ahead.
+    fn err_at(&self, n: usize, msg: &str) -> ParseError {
+        // Go's scanner makes one token of these words and places it at the last.
+        let joined = if self.is_kw_at(n, kw::TO) {
+            let next = self.peek_n(n + 2).kind;
+            let to_timestamp = self.is_kw_at(n + 1, kw::TIMESTAMP) && next == TokenKind::Str;
+            let to_tso = self.is_kw_at(n + 1, kw::TSO) && next == TokenKind::IntLit;
+            usize::from(to_timestamp || to_tso)
+        } else if self.is_kw_at(n, kw::OPTIONALLY)
+            && self.is_kw_at(n + 1, kw::ENCLOSED)
+            && self.is_kw_at(n + 2, kw::BY)
+        {
+            2
+        } else {
+            0
+        };
+        let token = self.peek_n(n + joined);
+        let malformed = (token.kind == TokenKind::Invalid).then(|| tidb_lexer::malformed_hex(&token.text)).flatten();
         ParseError {
-            message: msg.to_string(),
-            offset: self.peek().end_offset,
-            near_offset: self.peek().offset,
+            offset: self.scanned_offset(token),
+            near_offset: token.offset,
             terror: None,
-            message_follows_near: false,
+            text: if malformed.is_some() { ErrorText::NearThenMessage } else { ErrorText::Near },
+            message: malformed.unwrap_or_else(|| msg.to_string()),
         }
     }
 
-    /// go's yacc failures AT EOF: the whole input was consumed and the
-    /// production still wanted more. The column is the last token's end and
-    /// `near` is EMPTY (nothing remains to quote) — oracle: ADMIN SHOW
-    /// NEXT_ROW_ID answers `column 22 near ""`.
-    fn err_at_eof(&self, msg: &str) -> ParseError {
-        ParseError {
-            message: msg.to_owned(),
-            offset: self.peek().end_offset,
-            near_offset: self.source.len(),
-            terror: None,
-            message_follows_near: false,
-        }
+    /// The syntax error at the first token that continues none of `phrases`,
+    /// where an LALR parser stops.
+    fn err_in_phrases(&self, phrases: &[&[tidb_lexer::KeywordId]], msg: &str) -> ParseError {
+        let matched = phrases
+            .iter()
+            .map(|phrase| {
+                (0..phrase.len())
+                    .take_while(|&n| self.is_kw_at(n, phrase[n]) && !self.is_full_outer_join_at(n))
+                    .count()
+            })
+            .max()
+            .unwrap_or(0);
+        self.err_at(matched, msg)
+    }
+
+    /// Whether the statement ends here.
+    fn at_statement_end(&self) -> bool {
+        self.at_eof() || self.is_op(";")
     }
 
     /// Go yacc's `yylex.AppendError(yylex.Errorf(msg))` in a grammar action:
     /// the syntax error at the current token, with `msg` after its excerpt.
     fn err_action(&self, msg: &str) -> ParseError {
         ParseError {
-            message_follows_near: true,
+            text: ErrorText::NearThenMessage,
+            ..self.err_here(msg)
+        }
+    }
+
+    /// Go yacc's `yylex.AppendError(err)` of a plain error in a grammar
+    /// action.
+    fn err_plain(&self, msg: &str) -> ParseError {
+        ParseError {
+            text: ErrorText::Message,
             ..self.err_here(msg)
         }
     }
@@ -1566,7 +1601,7 @@ impl<'sql> Parser<'sql> {
     fn err_coded(&self, terror: &'static tidb_terror::TerrorError, msg: &str) -> ParseError {
         ParseError {
             terror: Some(terror),
-            message_follows_near: false,
+            text: ErrorText::Near,
             ..self.err_here(msg)
         }
     }
@@ -1654,36 +1689,23 @@ impl<'sql> Parser<'sql> {
             self.advance();
             Ok(())
         } else {
-            let unexpected = self.bump();
-            Err(ParseError {
-                message: format!("expected '{op}'"),
-                offset: unexpected.end_offset,
-                near_offset: unexpected.offset,
-                terror: None,
-                message_follows_near: false,
-            })
+            Err(self.err_here(&format!("expected '{op}'")))
         }
     }
 
     fn expect_kw(&mut self, kw: impl KwArg) -> PResult<()> {
-        if self.is_kw(kw) {
+        // The TO of a flashback point is another word to Go.
+        if self.is_kw(kw) && !self.starts_flashback_point() {
             self.advance();
             Ok(())
         } else {
-            let unexpected = self.bump();
-            Err(ParseError {
-                message: format!("expected keyword {}", kw.spelling()),
-                offset: unexpected.end_offset,
-                near_offset: unexpected.offset,
-                terror: None,
-                message_follows_near: false,
-            })
+            Err(self.err_here(&format!("expected keyword {}", kw.spelling())))
         }
     }
 
     /// Parses the common target grammar for Go's distinct `LOCK STATS` and
-    /// `UNLOCK STATS` statements. The optional partition list is attached to
-    /// the final table and Go accepts both `PARTITION p0, p1` and
+    /// `UNLOCK STATS` statements. Only a single table takes a partition list,
+    /// and Go accepts both `PARTITION p0, p1` and
     /// `PARTITION (p0, p1)` spellings.
     fn parse_stats_lock(&mut self, locked: bool) -> PResult<StatsLockStmt> {
         self.expect_kw(if locked { "LOCK" } else { "UNLOCK" })?;
@@ -1692,6 +1714,7 @@ impl<'sql> Parser<'sql> {
             name: self.parse_table_name()?,
             partitions: Vec::new(),
         }];
+        let one_table = !self.is_op(",");
         while self.is_op(",") {
             self.advance();
             tables.push(StatsLockTable {
@@ -1699,7 +1722,7 @@ impl<'sql> Parser<'sql> {
                 partitions: Vec::new(),
             });
         }
-        if self.is_kw(kw::PARTITION) {
+        if one_table && self.is_kw(kw::PARTITION) {
             self.advance();
             let parenthesized = if self.is_op("(") {
                 self.advance();
@@ -1710,10 +1733,10 @@ impl<'sql> Parser<'sql> {
             let target = tables
                 .last_mut()
                 .expect("LOCK STATS requires its first table before partitions");
-            target.partitions.push(self.bumped_table_name());
+            target.partitions.push(self.parse_identifier()?);
             while self.is_op(",") {
                 self.advance();
-                target.partitions.push(self.bumped_table_name());
+                target.partitions.push(self.parse_identifier()?);
             }
             if parenthesized {
                 self.expect_op(")")?;
@@ -1737,148 +1760,154 @@ impl<'sql> Parser<'sql> {
     /// important: `DESC SELECT ...` is not a describe-table statement in
     /// TiDB, and Go restores it as an ordinary `EXPLAIN` wrapper.
     fn parse_explain_tail(&mut self) -> PResult<Stmt> {
-        let explore = if self.is_kw(kw::EXPLORE) {
+        if self.is_kw(kw::EXPLORE) && !self.names_described_table() {
             self.advance();
-            if self.peek().kind == TokenKind::Str {
-                let digest = self.bumped_string();
-                return Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::Explain(
-                    Box::new(ExplainStmt {
-                        analyze: false,
-                        format: String::new(),
-                        target: ExplainTarget::ExploreDigest(digest),
-                    }),
-                ))));
-            }
-            if self.is_kw(kw::REPLAYER) {
-                self.advance();
-                let token = self.bump();
-                if token.kind != TokenKind::Str {
-                    return Err(self.err_here("expected EXPLAIN EXPLORE replayer file"));
-                }
-                return Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::Explain(
-                    Box::new(ExplainStmt {
-                        analyze: false,
-                        format: String::new(),
-                        target: ExplainTarget::ExploreReplayer(self.decode_string(&token.text)),
-                    }),
-                ))));
-            }
-            true
-        } else {
-            false
-        };
-        let analyze = if self.is_kw(kw::ANALYZE) {
-            self.advance();
-            true
-        } else {
-            false
-        };
-        // go removed the legacy `EXPLAIN PARTITIONS ...` spellings: the yacc
-        // consumes EXPLAIN PARTITIONS and fails AT the next token (oracle:
-        // `EXPLAIN PARTITIONS SELECT * FROM p1 WHERE a < 20` →
-        // `column 25 near "SELECT * FROM p1 WHERE a < 20"`, i.e. at the
-        // SELECT token itself, which the rust parser wrongly accepted as an
-        // explainable statement).
-        if self.is_kw(kw::PARTITIONS) {
-            self.advance();
-            return Err(self.err_here("legacy EXPLAIN PARTITIONS is not supported"));
+            return self.parse_explain_explore();
         }
-        // Go: "Format is empty for EXPLORE".
-        let mut format = if explore { String::new() } else { "row".to_string() };
-        if self.is_kw(kw::FORMAT) {
+        if self.is_kw(kw::FOR) {
+            return self.parse_explain_for("row".to_string());
+        }
+        let analyze = self.is_kw(kw::ANALYZE);
+        if analyze {
+            self.advance();
+        }
+        let mut format = "row".to_string();
+        if self.is_kw(kw::FORMAT) && (analyze || self.is_op_at(1, "=")) {
             self.advance();
             self.expect_op("=")?;
-            let token = self.peek().clone();
-            format = match token.kind {
-                TokenKind::Str => {
-                    self.advance();
-                    self.decode_string(&token.text)
-                }
-                TokenKind::Ident | TokenKind::Keyword => {
-                    self.advance();
-                    token.text.into_owned()
-                }
-                _ => return Err(self.err_here("expected EXPLAIN format identifier or string")),
-            };
+            format = self.parse_explain_format_type()?;
+            if !analyze && self.is_kw(kw::FOR) {
+                return self.parse_explain_for(format);
+            }
+        } else if !analyze
+            && (is_identifier(self.peek()) || self.is_op("*"))
+            && (!self.starts_explainable() || (self.is_kw(kw::IMPORT) && !self.is_kw_at(1, kw::INTO)))
+        {
+            return self.parse_describe_table();
         }
+        let target = if self.peek().kind == TokenKind::Str {
+            ExplainTarget::PlanDigest(self.bumped_string())
+        } else {
+            ExplainTarget::Statement(Box::new(self.parse_explainable_stmt()?))
+        };
+        Ok(explain_stmt(analyze, format, target))
+    }
 
-        if !explore && !analyze && self.is_kw(kw::FOR) {
+    /// Whether `EXPLORE` names the table of `EXPLAIN table [column]`.
+    fn names_described_table(&self) -> bool {
+        let next = self.peek_n(1);
+        next.kind == TokenKind::Eof
+            || self.is_op_at(1, ".")
+            || self.is_op_at(1, ";")
+            || (is_identifier(next) && !self.is_kw_at(1, kw::REPLAYER))
+    }
+
+    /// Go `ExplainSym "EXPLORE" ...`; the format is empty for EXPLORE.
+    fn parse_explain_explore(&mut self) -> PResult<Stmt> {
+        let analyze = self.is_kw(kw::ANALYZE);
+        if analyze {
             self.advance();
-            self.expect_kw(kw::CONNECTION)?;
-            let token = self.bump();
-            let connection_id = token
-                .text
-                .parse::<u64>()
-                .map_err(|_| self.err_here("expected connection ID"))?;
-            return Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::ExplainFor(
-                Box::new(ExplainForStmt {
-                    format,
-                    connection_id,
-                }),
-            ))));
+        } else if self.is_kw(kw::REPLAYER) {
+            self.advance();
+            if self.peek().kind != TokenKind::Str {
+                return Err(self.err_here("expected EXPLAIN EXPLORE replayer file"));
+            }
+            let file = self.bumped_string();
+            return Ok(explain_stmt(false, String::new(), ExplainTarget::ExploreReplayer(file)));
         }
-
         if self.peek().kind == TokenKind::Str {
             let digest = self.bumped_string();
-            return Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::Explain(
-                Box::new(ExplainStmt {
-                    analyze,
-                    format,
-                    target: ExplainTarget::PlanDigest(digest),
-                }),
-            ))));
+            return Ok(explain_stmt(analyze, String::new(), ExplainTarget::ExploreDigest(digest)));
         }
+        if !(self.is_kw(kw::SELECT) || self.is_kw(kw::TABLE) || self.is_kw(kw::VALUES)) {
+            return Err(self.err_here("expected a SELECT statement after EXPLAIN EXPLORE"));
+        }
+        let start = self.peek().offset;
+        let mut statement = Stmt::Query(tidb_ast::NodeBox::new(self.parse_query_term()?.1));
+        let end = if self.at_eof() { self.source.len() } else { self.peek().offset };
+        let (encoding, text) = self.source_text(self.source[start..end].trim());
+        statement.set_text(encoding, text);
+        Ok(explain_stmt(
+            analyze,
+            String::new(),
+            ExplainTarget::ExploreStatement(Box::new(statement)),
+        ))
+    }
 
-        // Go's default arm maps `EXPLAIN <table> [column]` to `SHOW COLUMNS`
-        // and its `ExplainStmt.Restore` then emits `DESC ...`. It is not the
-        // `TABLE <query>` result-set branch (whose leading TABLE keyword is
-        // reserved and deliberately does not enter this path).
-        // Go `parseExplainStmt` parses a statement only after one of the
-        // explainable tokens; any other name is the DESCRIBE form, and any
-        // other token (a reserved word included) is a syntax error there.
-        let explainable = self.is_op("(")
-            || [kw::SELECT, kw::INSERT, kw::REPLACE, kw::UPDATE, kw::DELETE, kw::ALTER, kw::WITH, kw::TABLE, kw::VALUES, kw::IMPORT]
-                .iter()
-                .any(|&keyword| self.is_kw(keyword));
-        if !explainable {
-            if !explore && is_name_or_keyword(self.peek()) {
-                return self.parse_describe_table();
-            }
-            return Err(self.err_here("unsupported EXPLAIN inner statement"));
-        }
-        let statement_start = self.peek().offset;
-        let mut statement = self.parse_statement()?;
-        if explore {
-            let statement_end = if self.at_eof() {
-                self.source.len()
-            } else {
-                self.peek().offset
-            };
-            if statement_end > statement_start {
-                let (encoding, text) =
-                    self.source_text(self.source[statement_start..statement_end].trim());
-                statement.set_text(encoding, text);
-            }
-        }
-        if !(matches!(&statement, Stmt::Query(_) | Stmt::Dml(_))
-            || matches!(
-                &statement,
-                Stmt::Ddl(ddl) if matches!(ddl.as_ref(), DdlStmt::AlterTable(_))
-            ))
-        {
-            return Err(self.err_here("unsupported EXPLAIN inner statement"));
-        }
-        Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::Explain(
-            Box::new(ExplainStmt {
-                analyze,
+    /// `"FOR" "CONNECTION" NUM`.
+    fn parse_explain_for(&mut self, format: String) -> PResult<Stmt> {
+        self.expect_kw(kw::FOR)?;
+        self.expect_kw(kw::CONNECTION)?;
+        let connection_id = self.parse_length_num()?;
+        Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::ExplainFor(
+            Box::new(ExplainForStmt {
                 format,
-                target: if explore {
-                    ExplainTarget::ExploreStatement(Box::new(statement))
-                } else {
-                    ExplainTarget::Statement(Box::new(statement))
-                },
+                connection_id,
             }),
         ))))
+    }
+
+    /// Go `ExplainFormatType`, or the string in its place.
+    fn parse_explain_format_type(&mut self) -> PResult<String> {
+        match self.peek().kind {
+            TokenKind::Str => Ok(self.bumped_string()),
+            TokenKind::Ident => self.parse_identifier(),
+            TokenKind::Keyword
+                if [
+                    kw::TRADITIONAL,
+                    kw::JSON,
+                    kw::ROW,
+                    kw::DOT,
+                    kw::BRIEF,
+                    kw::VERBOSE,
+                    kw::TRUE_CARD_COST,
+                    kw::TIDB_JSON,
+                    kw::RU,
+                ]
+                .iter()
+                .any(|&word| self.is_kw(word)) =>
+            {
+                Ok(self.bump().text.into_owned())
+            }
+            _ => Err(self.err_here("expected EXPLAIN format identifier or string")),
+        }
+    }
+
+    /// Whether the current token starts a Go `ExplainableStmt`.
+    fn starts_explainable(&self) -> bool {
+        self.is_op("(")
+            || [
+                kw::SELECT,
+                kw::INSERT,
+                kw::REPLACE,
+                kw::UPDATE,
+                kw::DELETE,
+                kw::ALTER,
+                kw::WITH,
+                kw::TABLE,
+                kw::VALUES,
+                kw::IMPORT,
+            ]
+            .iter()
+            .any(|&word| self.is_kw(word))
+    }
+
+    /// Go `ExplainableStmt`.
+    fn parse_explainable_stmt(&mut self) -> PResult<Stmt> {
+        if !self.starts_explainable() {
+            return Err(self.err_here("unsupported EXPLAIN inner statement"));
+        }
+        // Every form of ALTER TABLE can be explained, and no other ALTER.
+        let alter = self.is_kw(kw::ALTER);
+        if alter && !self.is_kw_at(1, kw::TABLE) && !self.is_kw_at(1, kw::IGNORE) {
+            return Err(self.err_at(1, "expected TABLE after EXPLAIN ALTER"));
+        }
+        let statement = self.parse_statement()?;
+        if alter || matches!(&statement, Stmt::Query(_) | Stmt::Dml(_)) {
+            Ok(statement)
+        } else {
+            Err(self.err_here("unsupported EXPLAIN inner statement"))
+        }
     }
 
     /// Parses the complete Plan Replayer operation family.
@@ -1887,40 +1916,25 @@ impl<'sql> Parser<'sql> {
         self.expect_kw(kw::REPLAYER)?;
         if self.is_kw(kw::LOAD) {
             self.advance();
-            let token = self.bump();
-            if token.kind != TokenKind::Str {
-                return Err(self.err_here("expected PLAN REPLAYER file"));
-            }
-            return Ok(Stmt::Admin(tidb_ast::NodeBox::new(
-                AdminStmt::PlanReplayer(Box::new(PlanReplayerStmt::Load(
-                    self.decode_string(&token.text),
-                ))),
-            )));
+            let file = self.parse_string_lit()?;
+            return Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::PlanReplayer(Box::new(
+                PlanReplayerStmt::Load(file),
+            )))));
         }
         if self.is_kw(kw::CAPTURE) {
             self.advance();
-            let remove = if self.is_kw(kw::REMOVE) {
+            let remove = self.is_kw(kw::REMOVE);
+            if remove {
                 self.advance();
-                true
-            } else {
-                false
-            };
-            let sql_digest = self.bump();
-            let plan_digest = self.bump();
-            if sql_digest.kind != TokenKind::Str || plan_digest.kind != TokenKind::Str {
-                return Err(self.err_here("expected SQL and plan digest strings"));
             }
-            return Ok(Stmt::Admin(tidb_ast::NodeBox::new(
-                AdminStmt::PlanReplayer(Box::new(PlanReplayerStmt::Capture {
-                    remove,
-                    sql_digest: self.decode_string(&sql_digest.text),
-                    plan_digest: self.decode_string(&plan_digest.text),
-                })),
-            )));
+            let capture = PlanReplayerStmt::Capture {
+                remove,
+                sql_digest: self.parse_string_lit()?,
+                plan_digest: self.parse_string_lit()?,
+            };
+            return Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::PlanReplayer(Box::new(capture)))));
         }
-        if self.is_kw(kw::DUMP) {
-            self.advance();
-        }
+        self.expect_kw(kw::DUMP)?;
         let historical_stats = if self.is_kw(kw::WITH) {
             self.advance();
             self.expect_kw(kw::STATS)?;
@@ -1938,16 +1952,22 @@ impl<'sql> Parser<'sql> {
             false
         };
         let target = if self.peek().kind == TokenKind::Str {
-            PlanReplayerTarget::File(self.bumped_string())
+            let file = self.bumped_string();
+            if file.is_empty() {
+                // Go tells a file from SLOW QUERY by its name alone.
+                PlanReplayerTarget::SlowQuery {
+                    where_clause: None,
+                    order_by: Vec::new(),
+                    limit: None,
+                }
+            } else {
+                PlanReplayerTarget::File(file)
+            }
         } else if self.is_op("(") && self.peek_n(1).kind == TokenKind::Str {
             self.advance();
             let mut statements = Vec::new();
             loop {
-                let token = self.bump();
-                if token.kind != TokenKind::Str {
-                    return Err(self.err_here("expected SQL string"));
-                }
-                statements.push(self.decode_string(&token.text));
+                statements.push(self.parse_string_lit()?);
                 if !self.is_op(",") {
                     break;
                 }
@@ -1957,22 +1977,9 @@ impl<'sql> Parser<'sql> {
             PlanReplayerTarget::Statements(statements)
         } else if self.is_kw(kw::SLOW) {
             self.parse_slow_query_target()?
-        } else if self.is_kw(kw::WITH) {
-            let start = self.peek().offset;
-            let mut statement = Stmt::Query(tidb_ast::NodeBox::new(self.parse_with_select()?));
-            let end = if self.at_eof() {
-                self.source.len()
-            } else {
-                self.peek().offset
-            };
-            if end > start {
-                let (encoding, text) = self.source_text(&self.source[start..end]);
-                statement.set_text(encoding, text);
-            }
-            PlanReplayerTarget::Statement(Box::new(statement))
         } else {
             let start = self.peek().offset;
-            let mut statement = self.parse_statement()?;
+            let mut statement = self.parse_explainable_stmt()?;
             let end = if self.at_eof() {
                 self.source.len()
             } else {
@@ -1993,21 +2000,7 @@ impl<'sql> Parser<'sql> {
         )))
     }
 
-    /// Direct translation of `admin_query_parser.go::parseSlowQueryStmt`.
-    /// The same target is accepted both after PLAN REPLAYER DUMP EXPLAIN and
-    /// as a top-level SLOW QUERY statement, whose Go AST is the zero-value
-    /// PlanReplayer container and therefore restores with the full prefix.
-    pub(crate) fn parse_slow_query_statement(&mut self) -> PResult<Stmt> {
-        let target = self.parse_slow_query_target()?;
-        Ok(Stmt::Admin(tidb_ast::NodeBox::new(
-            AdminStmt::PlanReplayer(Box::new(PlanReplayerStmt::Dump {
-                historical_stats: None,
-                analyze: false,
-                target: Box::new(target),
-            })),
-        )))
-    }
-
+    /// Go `ExplainSlowQueryStmt`'s `SLOW QUERY` target.
     fn parse_slow_query_target(&mut self) -> PResult<PlanReplayerTarget> {
         self.expect_kw(kw::SLOW)?;
         self.expect_kw(kw::QUERY)?;
@@ -2024,12 +2017,7 @@ impl<'sql> Parser<'sql> {
         } else {
             Vec::new()
         };
-        let limit = if self.is_kw(kw::LIMIT) {
-            self.advance();
-            Some(Box::new(self.parse_limit()?))
-        } else {
-            None
-        };
+        let limit = self.parse_select_limit()?.map(Box::new);
         Ok(PlanReplayerTarget::SlowQuery {
             where_clause,
             order_by,
@@ -2042,12 +2030,9 @@ impl<'sql> Parser<'sql> {
     /// consumed here: Go routes that reserved keyword through the distinct
     /// `EXPLAIN TABLE <query>` production, which this seed does not model.
     fn parse_describe_table(&mut self) -> PResult<Stmt> {
-        if !is_name_or_keyword(self.peek()) {
-            return Err(self.err_here("expected table name after DESC"));
-        }
-        let table = self.parse_name_path()?;
-        let column = if is_name_or_keyword(self.peek()) {
-            Some(self.parse_name_path()?)
+        let table = self.parse_table_name()?;
+        let column = if is_identifier(self.peek()) {
+            Some(self.parse_column_name()?)
         } else {
             None
         };
@@ -2067,320 +2052,310 @@ impl<'sql> Parser<'sql> {
         )))))
     }
 
-    /// Parses a dotted name path from Go's wider `isIdentLike` slots. This
-    /// neutral primitive is shared by standalone FLUSH tables and ADMIN SHOW
-    /// NEXT_ROW_ID; neither domain owns the other's grammar.
-    fn parse_ident_like_name_path(&mut self) -> PResult<tidb_ast::NamePath> {
-        let mut path = tidb_ast::NamePath::new();
-        path.push(self.parse_ident_like_name_part()?);
-        while self.is_op(".") {
-            self.advance();
-            path.push(self.parse_ident_like_name_part()?);
-        }
-        Ok(path)
-    }
+    // ---- names ----
 
-    /// [`Parser::parse_ident_like_name`] as a name-path part.
-    fn parse_ident_like_name_part(&mut self) -> PResult<tidb_ast::Name> {
-        if is_ident_like_name(self.peek()) {
-            let token = self.bump();
-            Ok(self.table_name_token_name(token))
+    /// Go `Identifier`: an identifier or a keyword that is not reserved.
+    fn parse_identifier(&mut self) -> PResult<String> {
+        if is_identifier(self.peek()) && !self.is_full_outer_join_at(0) {
+            Ok(normalize_identifier(self.bump().text))
         } else {
-            Err(self.err_here("expected an identifier-like name"))
+            Err(self.err_here("expected identifier"))
         }
     }
 
-    fn parse_ident_like_name(&mut self) -> PResult<String> {
-        if is_ident_like_name(self.peek()) {
-            Ok(self.bumped_table_name())
+    /// [`Parser::parse_identifier`] as a [`tidb_ast::Name`], without a heap
+    /// copy for a short name.
+    fn parse_identifier_name(&mut self) -> PResult<tidb_ast::Name> {
+        if is_identifier(self.peek()) && !self.is_full_outer_join_at(0) {
+            Ok(normalize_name(&self.bump().text))
         } else {
-            Err(self.err_here("expected an identifier-like name"))
+            Err(self.err_here("expected identifier"))
         }
     }
 
-    fn is_ident_like_name(&self) -> bool {
-        is_ident_like_name(self.peek())
-    }
-
-    /// Consumes the next token's Go `yySymType.ident` payload without an
-    /// identifier-class check. A few legacy rename tails deliberately accept
-    /// literals and even EOF, whose empty payload means no restored rename.
-    fn parse_any_token_name(&mut self) -> String {
-        self.bumped_table_name()
-    }
-
-    /// Go's `Token.IsKeyword` compares the decoded token literal regardless
-    /// of lexical token kind. Legacy grammar slots therefore accept quoted
-    /// strings, back-quoted identifiers, and single-@ names when their payload
-    /// spells the requested word.
-    fn token_literal_is_at(&self, offset: usize, expected: &str) -> bool {
-        self.token_literal_text(self.peek_n(offset))
-            .eq_ignore_ascii_case(expected)
-    }
-
-    fn expect_token_literal(&mut self, expected: &str) -> PResult<()> {
-        if !self.token_literal_is_at(0, expected) {
-            return Err(self.err_here(&format!("expected {expected}")));
+    /// Go `StringName`: a string literal or an `Identifier`.
+    fn parse_string_name(&mut self) -> PResult<String> {
+        if self.peek().kind == TokenKind::Str {
+            Ok(self.bumped_string())
+        } else {
+            self.parse_identifier()
         }
-        self.advance();
-        Ok(())
     }
 
-    /// Go `peekKeyword` accepts the dedicated keyword token or an ordinary
-    /// identifier with the same decoded literal, but not strings/user vars.
-    fn keyword_or_ident_is_at(&self, offset: usize, expected: &str) -> bool {
-        let token = self.peek_n(offset);
-        matches!(token.kind, TokenKind::Keyword | TokenKind::Ident)
-            && self
-                .token_literal_text(token)
-                .eq_ignore_ascii_case(expected)
+    /// Go's bare `identifier` token, or one of the ten words Go's
+    /// `RoleNameString`, `ExtendedPrivName`, `ProcedureIdentifier` and
+    /// `BuiltinFunctionNameKeyword` add to it.
+    fn is_plain_name(&self) -> bool {
+        self.is_plain_name_at(0)
     }
 
-    fn expect_keyword_or_ident(&mut self, expected: &str) -> PResult<()> {
-        if !self.keyword_or_ident_is_at(0, expected) {
-            return Err(self.err_here(&format!("expected {expected}")));
+    fn is_plain_name_at(&self, n: usize) -> bool {
+        self.peek_n(n).kind == TokenKind::Ident
+            || [
+                kw::STANDARD,
+                kw::MULTILINGUAL,
+                kw::NGRAM,
+                kw::EXACT,
+                kw::PATH_HIERARCHY,
+                kw::MIN_GRAM,
+                kw::MAX_GRAM,
+                kw::LOWER_CASE,
+                kw::GRANULARITY,
+                kw::DELIMITER,
+            ]
+            .iter()
+            .any(|&word| self.is_kw_at(n, word))
+    }
+
+    /// Go `IndexNameList`: `Identifier` or `PRIMARY` items, the first of
+    /// which may be absent.
+    fn parse_index_name_list(&mut self) -> PResult<Vec<String>> {
+        let mut names = Vec::new();
+        if self.is_kw(kw::PRIMARY) || is_identifier(self.peek()) {
+            names.push(self.parse_index_list_name()?);
         }
-        self.advance();
-        Ok(())
-    }
-
-    /// The default identifier-driven grammar arms first require Go's
-    /// `isIdentLike`, then dispatch on the decoded literal.
-    fn ident_like_literal_is_at(&self, offset: usize, expected: &str) -> bool {
-        let token = self.peek_n(offset);
-        is_ident_like_name(token)
-            && self
-                .token_literal_text(token)
-                .eq_ignore_ascii_case(expected)
-    }
-
-    fn parse_ident_like_name_list(&mut self) -> PResult<Vec<String>> {
-        let mut names = vec![self.parse_ident_like_name()?];
         while self.is_op(",") {
             self.advance();
-            names.push(self.parse_ident_like_name()?);
+            names.push(self.parse_index_list_name()?);
         }
         Ok(names)
     }
 
-    /// Go `isIdentLike` slot with the explicit `stringLit` exclusion used by
-    /// partition-definition and DROP STATS partition names. User variables
-    /// keep their decoded identifier payload; ordinary/non-reserved keyword
-    /// names reuse the scanner-context-aware name parser.
-    fn parse_non_string_ident_like_name(&mut self) -> PResult<String> {
-        if self.peek().kind == TokenKind::UserVar {
-            self.parse_ident_like_name()
+    fn parse_index_list_name(&mut self) -> PResult<String> {
+        if self.is_kw(kw::PRIMARY) {
+            Ok(self.bump().text.into_owned())
         } else {
-            self.parse_name_or_keyword()
+            self.parse_identifier()
         }
     }
 
-    // ---- names ----
-
-    /// Parses a single identifier name (its decoded text).
-    fn parse_name(&mut self) -> PResult<String> {
-        if self.peek().kind == TokenKind::Ident {
-            Ok(normalize_identifier(self.bump().text))
-        } else {
-            Err(self.err_here("expected identifier"))
-        }
-    }
-
-    /// [`Parser::parse_name`] as a [`tidb_ast::Name`].
-    fn parse_ident_name(&mut self) -> PResult<tidb_ast::Name> {
-        if self.peek().kind == TokenKind::Ident {
-            Ok(normalize_name(&self.bump().text))
-        } else {
-            Err(self.err_here("expected identifier"))
-        }
-    }
-
-    /// Parses a single identifier name, ALSO accepting a non-reserved
-    /// keyword (real MySQL/TiDB grammar: a non-reserved keyword — e.g.
-    /// `UUID`, `STATUS` — is usable as a bare table/column name anywhere
-    /// the grammar isn't otherwise ambiguous there, confirmed via `godump
-    /// restore`: `SELECT uuid FROM t` parses). Used for table/column name
-    /// PATHS ([`Parser::parse_name_path`]) specifically — NOT a universal
-    /// replacement for [`Parser::parse_name`]: at least one confirmed
-    /// exception exists (`PARTITION (name, ...)`'s own names are PLAIN
-    /// identifiers ONLY, see [`Parser::parse_partition_opt`]'s own doc),
-    /// so other identifier positions keep using the stricter
-    /// `parse_name` until individually confirmed to share this same
-    /// broader acceptance.
-    /// [`Self::parse_name_or_keyword`] as a [`tidb_ast::Name`], without a heap
-    /// copy for a short name.
-    fn parse_name_or_keyword_name(&mut self) -> PResult<tidb_ast::Name> {
-        let t = self.peek();
-        if t.kind == TokenKind::Ident || (t.kind == TokenKind::Keyword && !keyword_token_reserved(&t)) {
-            Ok(normalize_name(&self.bump().text))
-        } else {
-            Err(self.err_here("expected identifier"))
-        }
-    }
-
-    fn parse_name_or_keyword(&mut self) -> PResult<String> {
-        let t = self.peek();
-        if t.kind == TokenKind::Ident || (t.kind == TokenKind::Keyword && !keyword_token_reserved(&t)) {
-            Ok(normalize_identifier(self.bump().text))
-        } else {
-            Err(self.err_here("expected identifier"))
-        }
-    }
-
-    /// Consumes and returns an identifier if one is next, else consumes
-    /// nothing and returns `None` — for an optional name ahead of a
-    /// non-identifier token (`(`, a keyword, ...).
-    fn try_parse_name(&mut self) -> PResult<Option<String>> {
-        if self.peek().kind == TokenKind::Ident {
-            Ok(Some(self.parse_name()?))
+    /// An optional Go `Identifier`.
+    fn parse_identifier_opt(&mut self) -> PResult<Option<String>> {
+        if is_identifier(self.peek()) {
+            Ok(Some(self.parse_identifier()?))
         } else {
             Ok(None)
         }
     }
 
-    /// Parses a charset or collation name, which — unlike most names — may
-    /// lex as a keyword rather than a plain identifier (`BINARY`, `ASCII`
-    /// are both charset names and lexer keywords).
+    /// A comma-separated list of Go `Identifier`s.
+    fn parse_identifier_list(&mut self) -> PResult<Vec<String>> {
+        let mut names = vec![self.parse_identifier()?];
+        while self.is_op(",") {
+            self.advance();
+            names.push(self.parse_identifier()?);
+        }
+        Ok(names)
+    }
+
+    /// Whether Go's `CharsetKw` starts here.
+    fn starts_charset_kw(&self) -> bool {
+        self.is_kw(kw::CHARSET) || self.is_kw(kw::CHARACTER) || self.is_kw(kw::CHAR)
+    }
+
+    /// Go `CharsetKw`: `CHARACTER SET`, `CHARSET` or `CHAR SET`.
+    fn parse_charset_kw(&mut self) -> PResult<()> {
+        if self.is_kw(kw::CHARSET) {
+            self.advance();
+            return Ok(());
+        }
+        if self.is_kw(kw::CHAR) {
+            self.advance();
+        } else {
+            self.expect_kw(kw::CHARACTER)?;
+        }
+        self.expect_kw(kw::SET)
+    }
+
+    /// Go `CharsetName`: a `StringName` or `BINARY`, replaced by the name
+    /// `charset.GetCharsetInfo` returns.
     fn parse_charset_name(&mut self) -> PResult<String> {
-        match self.peek().kind {
-            TokenKind::Ident | TokenKind::Keyword => Ok(self.bump().text.into_owned()),
-            _ => Err(self.err_here("expected a charset/collation name")),
+        let name = if self.is_kw(kw::BINARY) {
+            self.bump().text.into_owned()
+        } else {
+            self.parse_string_name()?
+        };
+        match tidb_charset::charset::charset_names(&name) {
+            Ok((charset, _)) => Ok(charset.into_owned()),
+            // The word was CHARSET again, not a name.
+            Err(_) if self.is_op("=") => Err(self.err_here("expected a character set name")),
+            Err(_) => Err(self.err_coded(
+                &crate::parser_errors::ERR_UNKNOWN_CHARACTER_SET,
+                &format!("Unknown character set: '{name}'"),
+            )),
         }
     }
 
-    /// Parses the charset name after `USING` in `CONVERT(expr USING
-    /// charset)` / `CHAR(... USING charset)`, and (as of the `COLLATE`
-    /// fix below) a `COLLATE` clause's own collation name too — a
-    /// genuinely MORE permissive grammar than
-    /// [`Parser::parse_charset_name`]'s own broader-but-still-restricted
-    /// Ident-or-Keyword acceptance: real TiDB's own
-    /// `parseConvertFunc`/`parseCharFuncCall`/`parseCollateExpr` ALL do
-    /// `tok := p.next()` — literally ANY next token, using its raw text
-    /// — so a QUOTED STRING LITERAL is ALSO valid in every one of these
-    /// three positions, confirmed via `godump restore`
-    /// (`CONVERT(expr USING "binary")` restores identically to the bare-
-    /// identifier form; `expr COLLATE 'binary'` restores as `COLLATE
-    /// binary`, identically to the bare-identifier form too — same
-    /// lowercased, unquoted restore regardless of which form was
-    /// written). Every OTHER call site of `parse_charset_name` (hint
-    /// names, DDL charset clauses) is NOT confirmed to accept a string
-    /// literal and routes through dedicated, narrower grammar in real
-    /// TiDB, so this widening stays scoped to these three call sites,
-    /// not applied to `parse_charset_name` itself.
-    fn parse_using_charset_name(&mut self) -> PResult<String> {
-        if self.peek().kind == TokenKind::Str {
-            return Ok(self.bumped_string());
-        }
-        self.parse_charset_name()
+    /// Go `CollationName`: a `StringName` or `BINARY`, replaced by the name
+    /// `charset.GetCollationByName` returns.
+    fn parse_collation_name(&mut self) -> PResult<&'static str> {
+        let name = if self.is_kw(kw::BINARY) {
+            self.bump().text.into_owned()
+        } else {
+            self.parse_string_name()?
+        };
+        tidb_charset::collation_name(&name).ok_or_else(|| {
+            self.err_coded(
+                &tidb_charset::charset_errors::ERR_UNKNOWN_COLLATION,
+                &format!("Unknown collation: '{name}'"),
+            )
+        })
     }
 
-    /// Parses an optional `PARTITION (name, ...)` clause (an EMPTY name
-    /// list is a genuine `ParseError`, at least one is required), or
-    /// returns an empty `Vec` if the `PARTITION` keyword isn't next —
-    /// shared by `crate::select`'s own `parse_table_ref` (a `SELECT`/
-    /// `UPDATE`/`DELETE` table reference) and `crate::dml`'s own
-    /// `INSERT` target-table parsing (confirmed via `godump restore`
-    /// that both accept it). Names are PLAIN identifiers only, unlike
-    /// [`Parser::parse_charset_name`]'s own broader Ident-or-Keyword
-    /// acceptance (see [`tidb_ast::TableRef::partitions`]'s own doc for
-    /// the confirming probe).
+    /// Go `LengthNum`.
+    fn parse_length_num(&mut self) -> PResult<u64> {
+        if self.peek().kind != TokenKind::IntLit {
+            return Err(self.err_here("expected an integer"));
+        }
+        let number = self
+            .peek()
+            .text
+            .parse()
+            .map_err(|_| self.err_here("the integer is out of range"))?;
+        self.advance();
+        Ok(number)
+    }
+
+    /// Go `Int64Num`.
+    fn parse_int64_num(&mut self) -> PResult<i64> {
+        if self.peek().kind != TokenKind::IntLit {
+            return Err(self.err_here("expected an integer"));
+        }
+        let number = self.bump().text;
+        number.parse().map_err(|_| {
+            self.err_action(&format!(
+                "{number} is out of range [\u{2013}9223372036854775808,9223372036854775807]"
+            ))
+        })
+    }
+
+    /// Go `SignedNum`.
+    fn parse_signed_num(&mut self) -> PResult<i64> {
+        if !self.is_op("-") {
+            if self.is_op("+") {
+                self.advance();
+            }
+            return self.parse_int64_num();
+        }
+        self.advance();
+        let number = self.parse_length_num()?;
+        0_i64.checked_sub_unsigned(number).ok_or_else(|| {
+            self.err_action(
+                "the Signed Value should be at the range of [-9223372036854775808, 9223372036854775807].",
+            )
+        })
+    }
+
+    /// Go `Boolean`.
+    fn parse_boolean(&mut self) -> PResult<bool> {
+        if self.is_kw(kw::TRUE) || self.is_kw(kw::FALSE) {
+            return Ok(self.bump().keyword == kw::TRUE);
+        }
+        Ok(self.parse_int64_num()? != 0)
+    }
+
+    /// Go `NumLiteral`.
+    fn parse_num_literal(&mut self) -> PResult<Expr> {
+        if !matches!(
+            self.peek().kind,
+            TokenKind::IntLit | TokenKind::FloatLit | TokenKind::DecLit
+        ) {
+            return Err(self.err_here("expected a number"));
+        }
+        self.parse_prefix(prec::UNARY)
+    }
+
+    /// [`Parser::parse_num_literal`] as Go's `%v` prints its value.
+    fn parse_num_text(&mut self) -> PResult<String> {
+        let number = self.parse_num_literal()?;
+        let tidb_ast::Expr::Float(value) = number else {
+            return Ok(number.restore());
+        };
+        Ok(tidb_goruntime::go_strconv::format_float(value, b'g', -1, 64))
+    }
+
+    /// Go's lists of options with commas between them or none, up to the
+    /// statement's end or a `)`. An option that is `same` as an earlier one
+    /// is refused with `duplicated`.
+    fn parse_unique_options<T>(
+        &mut self,
+        parse: fn(&mut Self) -> PResult<T>,
+        same: fn(&T, &T) -> bool,
+        duplicated: &str,
+    ) -> PResult<Vec<T>> {
+        let mut options: Vec<T> = Vec::new();
+        while options.is_empty() || !(self.at_statement_end() || self.is_op(")")) {
+            if !options.is_empty() && self.is_op(",") {
+                self.advance();
+            }
+            let option = parse(self)?;
+            if options.iter().any(|existing| same(existing, &option)) {
+                return Err(self.err_action(duplicated));
+            }
+            options.push(option);
+        }
+        Ok(options)
+    }
+
+    /// Go `EqOpt`.
+    fn accept_eq(&mut self) {
+        if self.is_op("=") {
+            self.advance();
+        }
+    }
+
+    /// Go `PartitionNameListOpt`.
     fn parse_partition_opt(&mut self) -> PResult<Vec<String>> {
         if !self.is_kw(kw::PARTITION) {
             return Ok(Vec::new());
         }
         self.advance();
         self.expect_op("(")?;
-        let mut names = vec![self.parse_name()?];
-        while self.is_op(",") {
-            self.advance();
-            names.push(self.parse_name()?);
-        }
+        let names = self.parse_identifier_list()?;
         self.expect_op(")")?;
         Ok(names)
     }
 
-    /// Parses a dotted name path `a`, `a.b`, `a.b.c`. Each segment may be a
-    /// non-reserved keyword (see [`Parser::parse_name_or_keyword`]'s own
-    /// doc) — e.g. `t.uuid` is real, valid MySQL grammar.
-    fn parse_name_path(&mut self) -> PResult<tidb_ast::NamePath> {
+    /// A dotted name of at most `parts` identifiers.
+    pub(crate) fn parse_dotted_name(&mut self, parts: usize) -> PResult<tidb_ast::NamePath> {
         let mut path = tidb_ast::NamePath::new();
-        path.push(self.parse_name_or_keyword_name()?);
-        while self.is_op(".") && is_name_or_keyword(self.peek_n(1)) {
-            // A ColumnName has at most schema.table.column components in
-            // TiDB's Go AST. Rejecting a fourth component here keeps the
-            // parser's unsupported boundary explicit instead of silently
-            // constructing an AST shape that Go cannot restore.
-            if path.len() == 3 {
-                return Err(self.err_here("name path has too many components"));
+        path.push(self.parse_identifier_name()?);
+        for _ in 1..parts {
+            if !self.is_op(".") {
+                break;
             }
-            self.advance(); // '.'
-            path.push(self.parse_name_or_keyword_name()?);
+            self.advance();
+            path.qualify(self.parse_identifier_name()?);
         }
         Ok(path)
     }
 
-    /// Direct translation of `join_parser.go::parseTableName`, the shared
-    /// `[schema.]table` production used by statement-level table lists. It is
-    /// intentionally different from a generic column-name path: it has at
-    /// most two components, accepts quoted/user-variable/charset tokens in
-    /// the first slot, and uses the Go parser's broader second-slot boundary.
+    /// Go `ColumnName`: `[[schema.]table.]column`.
+    pub(crate) fn parse_column_name(&mut self) -> PResult<tidb_ast::NamePath> {
+        self.parse_dotted_name(3)
+    }
+
+    /// Go `TableName`: `[schema.]table` or `*.table`.
     pub(crate) fn parse_table_name(&mut self) -> PResult<tidb_ast::NamePath> {
-        if self.is_op("*") && self.is_op_at(1, ".") {
+        if self.is_op("*") {
             self.advance();
-            self.advance();
-            let token = self.bump();
-            return Ok(tidb_ast::name_path([tidb_ast::Name::new_inline("*"), self.table_name_token_name(token)]));
+            self.expect_op(".")?;
+            return Ok(tidb_ast::name_path([tidb_ast::Name::new_inline("*"), self.parse_identifier_name()?]));
         }
-
-        let token = self.bump();
-        if !is_table_name_first_token(&token) {
-            return Err(self.err_here("expected table name"));
+        let first = self.parse_identifier_name()?;
+        if !self.is_op(".") {
+            return Ok(tidb_ast::name_path([first]));
         }
-        let first = self.table_name_token_name(token);
-        if self.is_op(".") && !self.is_op_at(1, "*") {
-            self.advance();
-            let second = self.bump();
-            if matches!(
-                second.kind,
-                TokenKind::Eof | TokenKind::Invalid | TokenKind::Op | TokenKind::HintComment
-            ) {
-                return Err(self.err_here("expected table name after schema"));
-            }
-            if first.trim().is_empty() {
-                return Err(self.err_here("incorrect database name"));
-            }
-            Ok(tidb_ast::name_path([first, self.table_name_token_name(second)]))
-        } else {
-            Ok(tidb_ast::name_path([first]))
+        self.advance();
+        let table = self.parse_identifier_name()?;
+        // Go `isInCorrectIdentifierName`.
+        if first.is_empty() || first.ends_with(' ') {
+            return Err(self.err_coded(
+                &crate::parser_errors::ERR_WRONG_DB_NAME,
+                &format!("Incorrect database name '{first}'"),
+            ));
         }
-    }
-
-    /// Direct translation of `parser_helpers.go::parseColumnName` for AST
-    /// slots that require a column name rather than a generic dotted path.
-    pub(crate) fn parse_column_name_path(&mut self) -> PResult<tidb_ast::NamePath> {
-        let first = self.bump();
-        if first.kind == TokenKind::Str || !is_ident_like_name(&first) {
-            return Err(self.err_here("expected column name"));
-        }
-        let mut path = tidb_ast::NamePath::new();
-        path.push(self.table_name_token_name(first));
-        while self.is_op(".") {
-            if path.len() == 3 {
-                return Err(self.err_here("column name has too many components"));
-            }
-            self.advance();
-            if self.is_op("*") {
-                self.advance();
-                path.push(tidb_ast::Name::new_inline("*"));
-                return Ok(path);
-            }
-            let component = self.bump();
-            if !is_ident_like_name(&component) {
-                return Err(self.err_here("expected column name component"));
-            }
-            path.push(self.table_name_token_name(component));
-        }
-        Ok(path)
+        Ok(tidb_ast::name_path([first, table]))
     }
 }
 
@@ -2435,10 +2410,14 @@ pub(crate) fn keyword_token_reserved(t: &BorrowedToken<'_>) -> bool {
     }
 }
 
-/// Whether `t` is acceptable to [`Parser::parse_name_or_keyword`]: a plain
-/// identifier, or a non-reserved keyword.
-fn is_name_or_keyword(t: &BorrowedToken<'_>) -> bool {
-    t.kind == TokenKind::Ident || (t.kind == TokenKind::Keyword && !keyword_token_reserved(&t))
+/// Go `Identifier`: an identifier, a keyword that is not reserved, or the
+/// function name `FTS_MATCH_WORD`.
+fn is_identifier(t: &BorrowedToken<'_>) -> bool {
+    t.kind == TokenKind::Ident
+        || (t.kind == TokenKind::BuiltinFunc && t.keyword == kw::FTS_MATCH_WORD)
+        || (t.kind == TokenKind::Keyword
+            && !keyword_token_reserved(t)
+            && ![kw::AS_OF, kw::MEMBER_OF].contains(&t.keyword))
 }
 
 /// [`normalize_identifier`] into a [`tidb_ast::Name`]: a short name is stored
@@ -2456,25 +2435,6 @@ fn normalize_identifier(name: Cow<'_, str>) -> String {
         name.replace('\u{fffd}', "?")
     } else {
         name.into_owned()
-    }
-}
-
-fn is_table_name_first_token(token: &BorrowedToken<'_>) -> bool {
-    match token.kind {
-        TokenKind::Ident | TokenKind::Str | TokenKind::UserVar | TokenKind::CharsetIntroducer => {
-            true
-        }
-        TokenKind::Keyword => !keyword_token_reserved(&token),
-        _ => false,
-    }
-}
-
-/// A Go `isIdentLike` slot accepts both identifier and keyword tokens.
-fn is_ident_like_name(t: &BorrowedToken<'_>) -> bool {
-    match t.kind {
-        TokenKind::Ident | TokenKind::Str | TokenKind::UserVar => true,
-        TokenKind::Keyword => !keyword_token_reserved(&t) && !is_builtin_function_keyword(&t.text),
-        _ => false,
     }
 }
 
@@ -2540,4 +2500,14 @@ pub(crate) fn ascii_upper(text: &str) -> AsciiFolded {
 /// [`str::to_ascii_lowercase`] without a heap copy for keyword-sized words.
 pub(crate) fn ascii_lower(text: &str) -> AsciiFolded {
     AsciiFolded::new(text, false)
+}
+
+fn explain_stmt(analyze: bool, format: String, target: ExplainTarget) -> Stmt {
+    Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::Explain(Box::new(
+        ExplainStmt {
+            analyze,
+            format,
+            target,
+        },
+    ))))
 }

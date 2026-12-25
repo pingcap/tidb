@@ -1509,6 +1509,12 @@ impl SessionVars {
         Ok(())
     }
 
+    /// Go's direct assignment of `SessionVars.UsePlanBaselines`, which leaves
+    /// the variable itself alone.
+    pub const fn set_use_plan_baselines(&mut self, enabled: bool) {
+        self.use_plan_baselines = enabled;
+    }
+
     /// Go `SessionVars.UsePlanBaselines` (`tidb_use_plan_baselines`).
     #[must_use]
     pub const fn use_plan_baselines(&self) -> bool {

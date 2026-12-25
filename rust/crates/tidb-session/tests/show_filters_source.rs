@@ -1,5 +1,5 @@
 //! SHOW statement filters: `LIKE 'pattern'` matches the name column,
-//! `WHERE database = '...'` filters by value, and `SHOW COLLATION WHERE
+//! ``WHERE `database` = '...'`` filters by value, and `SHOW COLLATION WHERE
 //! charset = ...` restricts to the charset's collations.
 
 use tidb_session::Session;
@@ -22,7 +22,7 @@ fn show_filters() {
     assert_eq!(matched, vec!["zzz_alpha", "zzz_beta"]);
 
     // WHERE filters by value.
-    let filtered = strings(&mut session, "show databases where database = 'zzz_alpha'");
+    let filtered = strings(&mut session, "show databases where `database` = 'zzz_alpha'");
     assert_eq!(filtered, vec!["zzz_alpha"]);
 
     // SHOW COLLATION WHERE restricts to the charset's collations.

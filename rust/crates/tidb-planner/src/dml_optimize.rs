@@ -1440,8 +1440,9 @@ pub fn point_update_ordered_list(
     let defaults = |database: &str, table: &str, column: &str| {
         hooks.field_default(ctx, database, table, column)
     };
-    let builder = PlanBuilder::new(&source, ctx, plan_ids, column_ids, ctx.session_zone())
+    let mut builder = PlanBuilder::new(&source, ctx, plan_ids, column_ids, ctx.session_zone())
         .with_default_evaluator(&defaults);
+    builder.init_session_vars();
     let mut list = builder.build_point_ordered_list(table_ref, schema, assignments)?;
     for expression in list.iter_mut().flatten() {
         tidb_expr::simple_expr::resolve_indices_in_place(expression, schema).map_err(|_| {

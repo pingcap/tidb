@@ -571,14 +571,14 @@ fn an_omitted_expression_default_is_evaluated() {
     );
 }
 
-/// `DEFAULT (1+1)` is NOT a function call, so Go folds it at DDL time and
+/// `DEFAULT (+2)` is NOT a function call, so Go folds it at DDL time and
 /// stores `2` -- printed QUOTED, like every other literal default, and read
 /// back as the integer 2.
 #[test]
 fn a_folded_default_stays_a_settled_literal() {
     let mut session = Session::new();
     session
-        .run("CREATE TABLE t9 (a INT, b INT DEFAULT (1+1))")
+        .run("CREATE TABLE t9 (a INT, b INT DEFAULT (+2))")
         .unwrap();
     assert!(
         show_create(&mut session, "t9").contains("DEFAULT '2'"),
@@ -1487,7 +1487,7 @@ fn computed_default_whitelist_evaluates_the_allowed_function_shapes() {
     assert_eq!(
         code(
             &mut session,
-            "CREATE TABLE bad_uuid (value VARCHAR(64) DEFAULT (uuid(1)))"
+            "CREATE TABLE bad_count (value VARCHAR(64) DEFAULT (upper(1,2)))"
         ),
         Some(1582)
     );

@@ -25,7 +25,7 @@ pub use set_opr::*;
 pub use table_ref::*;
 pub use window::*;
 
-use crate::util::{back_quote, escape_string_literal};
+use crate::util::{back_quote, double_quotes};
 use crate::{
     Expr, LoadDataFields, LoadDataLines, NodeText, QueryStmt, RestoreContext, StatementPriority,
 };
@@ -230,7 +230,7 @@ pub struct SelectIntoOption {
 impl SelectIntoOption {
     fn restore_into(&self, out: &mut String) {
         out.push_str("INTO OUTFILE '");
-        out.push_str(&escape_string_literal(&self.file_name));
+        out.push_str(&double_quotes(&self.file_name));
         out.push('\'');
         self.fields.restore_into(out);
         self.lines.restore_into(out);
@@ -254,66 +254,60 @@ impl SelectStmt {
     }
 
     pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
-        if self.kind == SelectStatementKind::Table {
-            // Go's `parseTableStmt` constructs the same select-shaped AST
-            // (wildcard field plus one table source), but its Kind restores
-            // `TABLE` rather than an equivalent `SELECT * FROM` spelling.
-            if let Some(with) = &self.with {
-                let scoped = with.restore_into_with_context(out, context);
-                out.push(' ');
-                self.restore_table_body(out, &scoped);
-                return;
-            }
-            self.restore_table_body(out, context);
-            return;
-        }
-        if self.kind == SelectStatementKind::Values {
-            if self.is_in_braces {
-                out.push('(');
-            }
-            out.push_str("VALUES ");
-            for (row_index, row) in self.values.iter().enumerate() {
-                if row_index > 0 {
-                    out.push_str(", ");
-                }
-                out.push_str("ROW(");
-                for (value_index, value) in row.iter().enumerate() {
-                    if value_index > 0 {
-                        out.push(',');
-                    }
-                    value.restore_into_with_context(out, context);
-                }
-                out.push(')');
-            }
-            restore_order_by(out, &self.order_by, context);
-            restore_limit(out, &self.limit, context);
-            restore_lock(out, &self.lock, context);
-            if let Some(into) = &self.into_outfile {
-                out.push(' ');
-                into.restore_into(out);
-            }
-            if self.is_in_braces {
-                out.push(')');
-            }
-            return;
-        }
         // Go `SelectStmt.Restore`: the WITH clause goes on the side of the
         // parentheses it was written on.
-        let with_inside_braces = self.is_in_braces && !self.with_before_braces;
-        if with_inside_braces {
+        if self.is_in_braces && !self.with_before_braces {
             out.push('(');
         }
-        let scoped_context = self
-            .with
-            .as_ref()
-            .map(|with| with.restore_into_with_context(out, context));
-        if self.with.is_some() {
+        let scoped_context = self.with.as_ref().map(|with| {
+            let scoped = with.restore_into_with_context(out, context);
             out.push(' ');
-        }
+            scoped
+        });
         let context = scoped_context.as_ref().unwrap_or(context);
-        if self.is_in_braces && !with_inside_braces {
+        if self.is_in_braces && self.with_before_braces {
             out.push('(');
         }
+        match self.kind {
+            SelectStatementKind::Select => self.restore_select_body(out, context),
+            SelectStatementKind::Table => {
+                out.push_str("TABLE ");
+                self.from
+                    .as_ref()
+                    .expect("TABLE statements always own one table source")
+                    .restore_into_with_context(out, context);
+            }
+            SelectStatementKind::Values => {
+                out.push_str("VALUES ");
+                for (row_index, row) in self.values.iter().enumerate() {
+                    if row_index > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str("ROW(");
+                    for (value_index, value) in row.iter().enumerate() {
+                        if value_index > 0 {
+                            out.push(',');
+                        }
+                        value.restore_into_with_context(out, context);
+                    }
+                    out.push(')');
+                }
+            }
+        }
+        restore_order_by(out, &self.order_by, context);
+        restore_limit(out, &self.limit, context);
+        restore_lock(out, &self.lock, context);
+        if let Some(into) = &self.into_outfile {
+            out.push(' ');
+            into.restore_into(out);
+        }
+        if self.is_in_braces {
+            out.push(')');
+        }
+    }
+
+    /// A SELECT from its first word to its WINDOW clause.
+    fn restore_select_body(&self, out: &mut String, context: &RestoreContext) {
         out.push_str("SELECT ");
         self.priority.restore_into(out);
         if self.sql_small_result {
@@ -398,45 +392,14 @@ impl SelectStmt {
                 if i > 0 {
                     out.push(',');
                 }
-                out.push_str(&back_quote(name));
-                out.push_str(" AS (");
+                if !name.is_empty() {
+                    out.push_str(&back_quote(name));
+                    out.push_str(" AS ");
+                }
+                out.push('(');
                 restore_window_def(def, out, context);
                 out.push(')');
             }
-        }
-        restore_order_by(out, &self.order_by, context);
-        restore_limit(out, &self.limit, context);
-        // A plain `SELECT`'s own lock prints AFTER `ORDER BY`/`LIMIT`
-        // (real SQL clause order — see `SelectStmt::lock`'s own doc for
-        // the opposite `SetOprStmt`-level order).
-        restore_lock(out, &self.lock, context);
-        if let Some(into) = &self.into_outfile {
-            out.push(' ');
-            into.restore_into(out);
-        }
-        if self.is_in_braces {
-            out.push(')');
-        }
-    }
-
-    fn restore_table_body(&self, out: &mut String, context: &RestoreContext) {
-        if self.is_in_braces {
-            out.push('(');
-        }
-        out.push_str("TABLE ");
-        self.from
-            .as_ref()
-            .expect("TABLE statements always own one table source")
-            .restore_into_with_context(out, context);
-        restore_order_by(out, &self.order_by, context);
-        restore_limit(out, &self.limit, context);
-        restore_lock(out, &self.lock, context);
-        if let Some(into) = &self.into_outfile {
-            out.push(' ');
-            into.restore_into(out);
-        }
-        if self.is_in_braces {
-            out.push(')');
         }
     }
 }

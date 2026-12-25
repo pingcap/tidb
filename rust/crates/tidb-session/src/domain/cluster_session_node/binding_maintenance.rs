@@ -287,11 +287,7 @@ impl tidb_bindinfo::binding_auto::PlanExploreSession for BindingRunner {
     fn check_binding_validation(&mut self, bind_sql: &str) -> Result<(), tidb_driver_error::DriverError> {
         let hinted = tidb_parser::parse(bind_sql)
             .map_err(|error| tidb_driver_error::DriverError::Mysql(tidb_terror::MysqlError::unknown(error.message)))?;
-        let original = self.use_plan_baselines();
-        self.set_use_plan_baselines(false);
-        let result = self.0.with_session(|session| session.validate_binding_statement(&hinted));
-        self.set_use_plan_baselines(original);
-        result
+        self.0.with_session(|session| session.validate_binding_statement(&hinted))
     }
 
     fn table_info_by_name(

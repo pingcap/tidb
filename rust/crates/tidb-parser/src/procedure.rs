@@ -12,15 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Stored-procedure grammar transcreated from `pkg/parser/procedure_parser.go`.
+//! Stored-procedure grammar of `pkg/parser/parser.y`.
 
 use tidb_ast::{
     CreateProcedureStmt, DropProcedureStmt, ProcedureDeclaration, ProcedureHandlerAction,
     ProcedureHandlerCondition, ProcedureParameter, ProcedureParameterMode, ProcedureStatement,
     ProcedureWhen,
 };
-use tidb_lexer::TokenKind;
-use tidb_lexer::kw;
+use tidb_lexer::{kw, KeywordId, TokenKind};
 
 use crate::{prec, PResult, Parser};
 
@@ -36,7 +35,7 @@ impl<'sql> Parser<'sql> {
         } else {
             false
         };
-        let name = self.parse_name_path()?;
+        let name = self.parse_table_name()?;
         self.expect_op("(")?;
         let mut parameters = Vec::new();
         if !self.is_op(")") {
@@ -53,7 +52,7 @@ impl<'sql> Parser<'sql> {
                     }
                     ProcedureParameterMode::In
                 };
-                let name = self.parse_name_or_keyword()?;
+                let name = self.parse_identifier()?;
                 let ty = self.parse_column_type()?;
                 parameters.push(ProcedureParameter { mode, name, ty });
                 if !self.is_op(",") {
@@ -118,23 +117,30 @@ impl<'sql> Parser<'sql> {
         if self.is_kw(kw::OPEN) {
             self.advance();
             return Ok(ProcedureStatement::OpenCursor(
-                self.parse_name_or_keyword()?,
+                self.parse_procedure_identifier()?,
             ));
         }
         if self.is_kw(kw::CLOSE) {
             self.advance();
             return Ok(ProcedureStatement::CloseCursor(
-                self.parse_name_or_keyword()?,
+                self.parse_procedure_identifier()?,
             ));
         }
         if self.is_kw(kw::FETCH) {
             self.advance();
-            let cursor = self.parse_name_or_keyword()?;
+            // `ProcedureOptFetchNo`.
+            if self.is_kw(kw::NEXT) {
+                self.advance();
+                self.expect_kw(kw::FROM)?;
+            } else if self.is_kw(kw::FROM) {
+                self.advance();
+            }
+            let cursor = self.parse_procedure_identifier()?;
             self.expect_kw(kw::INTO)?;
-            let mut variables = vec![self.parse_name_or_keyword()?];
+            let mut variables = vec![self.parse_procedure_identifier()?];
             while self.is_op(",") {
                 self.advance();
-                variables.push(self.parse_name_or_keyword()?);
+                variables.push(self.parse_procedure_identifier()?);
             }
             return Ok(ProcedureStatement::FetchInto { cursor, variables });
         }
@@ -143,22 +149,94 @@ impl<'sql> Parser<'sql> {
             self.advance();
             return Ok(ProcedureStatement::Jump {
                 leave,
-                name: self.parse_name_or_keyword()?,
+                name: self.parse_procedure_identifier()?,
             });
         }
-        if self.peek_n(1).text == ":" {
-            let name = self.parse_name_or_keyword()?;
+        if self.at_procedure_identifier() {
+            let name = self.parse_procedure_identifier()?;
             self.expect_op(":")?;
-            let statement = Box::new(self.parse_procedure_statement()?);
-            if self.peek().kind == TokenKind::Ident || self.peek().kind == TokenKind::Keyword {
-                let closing = self.parse_name_or_keyword()?;
-                if !closing.eq_ignore_ascii_case(&name) {
-                    return Err(self.err_here("procedure label names do not match"));
-                }
+            let statement = if self.is_kw(kw::BEGIN) {
+                self.parse_procedure_block()?
+            } else if self.is_kw(kw::REPEAT) {
+                self.parse_procedure_repeat()?
+            } else {
+                self.parse_procedure_while()?
+            };
+            // `ProcedurceLabelOpt`. Go refuses another name than the first one
+            // only when it restores the statement.
+            if self.at_procedure_identifier() {
+                self.advance();
             }
-            return Ok(ProcedureStatement::Label { name, statement });
+            return Ok(ProcedureStatement::Label {
+                name,
+                statement: Box::new(statement),
+            });
+        }
+        // `ProcedureStatementStmt`.
+        let set_other = self.is_kw(kw::SET)
+            && !self.names_variable_at(1)
+            && [kw::ROLE, kw::DEFAULT, kw::BINDING]
+                .into_iter()
+                .any(|word| self.is_kw_at(1, word));
+        if set_other {
+            let n = if self.is_kw_at(1, kw::DEFAULT) { 1 } else { 2 };
+            return Err(self.err_at(n, "expected a variable"));
+        }
+        let allowed = self.is_op("(")
+            || [
+                kw::SELECT,
+                kw::TABLE,
+                kw::VALUES,
+                kw::WITH,
+                kw::SET,
+                kw::UPDATE,
+                kw::USE,
+                kw::INSERT,
+                kw::REPLACE,
+                kw::COMMIT,
+                kw::ROLLBACK,
+                kw::EXPLAIN,
+                kw::DESCRIBE,
+                kw::DESC,
+                kw::DELETE,
+                kw::ANALYZE,
+                kw::TRUNCATE,
+            ]
+            .into_iter()
+            .any(|word| self.is_kw(word));
+        if !allowed {
+            return Err(self.err_here("expected a statement of a procedure"));
         }
         Ok(ProcedureStatement::Sql(Box::new(self.parse_statement()?)))
+    }
+
+    /// Whether a Go `ProcedureIdentifier` is next: an identifier that is no
+    /// keyword, or one of the full-text words.
+    fn at_procedure_identifier(&self) -> bool {
+        self.peek().kind == TokenKind::Ident
+            || [
+                kw::FTS_MATCH_WORD,
+                kw::STANDARD,
+                kw::MULTILINGUAL,
+                kw::NGRAM,
+                kw::EXACT,
+                kw::PATH_HIERARCHY,
+                kw::MIN_GRAM,
+                kw::MAX_GRAM,
+                kw::LOWER_CASE,
+                kw::GRANULARITY,
+                kw::DELIMITER,
+            ]
+            .into_iter()
+            .any(|word| self.is_kw(word))
+    }
+
+    fn parse_procedure_identifier(&mut self) -> PResult<String> {
+        if self.at_procedure_identifier() {
+            Ok(crate::normalize_identifier(self.bump().text))
+        } else {
+            Err(self.err_here("expected a procedure identifier"))
+        }
     }
 
     fn parse_procedure_block(&mut self) -> PResult<ProcedureStatement> {
@@ -168,7 +246,11 @@ impl<'sql> Parser<'sql> {
             declarations.push(self.parse_procedure_declaration()?);
             self.expect_op(";")?;
         }
-        let statements = self.parse_procedure_list_until(&["END"])?;
+        let statements = if self.is_kw(kw::END) {
+            Vec::new()
+        } else {
+            self.parse_procedure_list_until(&[kw::END])?
+        };
         self.expect_kw(kw::END)?;
         Ok(ProcedureStatement::Block {
             declarations,
@@ -200,19 +282,21 @@ impl<'sql> Parser<'sql> {
             });
         }
 
-        let first_name = self.parse_name_or_keyword()?;
-        if self.is_kw(kw::CURSOR) {
-            self.advance();
+        if self.at_procedure_identifier() && self.is_kw_at(1, kw::CURSOR) {
+            let name = self.parse_procedure_identifier()?;
+            self.expect_kw(kw::CURSOR)?;
             self.expect_kw(kw::FOR)?;
             return Ok(ProcedureDeclaration::Cursor {
-                name: first_name,
-                query: Box::new(self.parse_statement()?),
+                name,
+                query: Box::new(tidb_ast::Stmt::Query(tidb_ast::NodeBox::new(
+                    self.parse_query()?,
+                ))),
             });
         }
-        let mut names = vec![first_name];
+        let mut names = vec![self.parse_identifier()?.to_lowercase()];
         while self.is_op(",") {
             self.advance();
-            names.push(self.parse_name_or_keyword()?);
+            names.push(self.parse_identifier()?.to_lowercase());
         }
         let ty = self.parse_column_type()?;
         let default = if self.is_kw(kw::DEFAULT) {
@@ -226,22 +310,14 @@ impl<'sql> Parser<'sql> {
 
     fn parse_procedure_handler_condition(&mut self) -> PResult<ProcedureHandlerCondition> {
         if self.peek().kind == TokenKind::IntLit {
-            let token = self.bump();
-            let code = token
-                .text
-                .parse::<i64>()
-                .map_err(|_| self.err_here("expected handler error code"))?;
-            return Ok(ProcedureHandlerCondition::ErrorCode(code));
+            return Ok(ProcedureHandlerCondition::ErrorCode(self.parse_length_num()?));
         }
         if self.is_kw(kw::SQLSTATE) {
             self.advance();
-            let token = self.bump();
-            if token.kind != TokenKind::Str {
-                return Err(self.err_here("expected SQLSTATE string"));
+            if self.is_kw(kw::VALUE) {
+                self.advance();
             }
-            return Ok(ProcedureHandlerCondition::SqlState(
-                self.decode_string(&token.text),
-            ));
+            return Ok(ProcedureHandlerCondition::SqlState(self.parse_string_lit()?));
         }
         if self.is_kw(kw::SQLWARNING) {
             self.advance();
@@ -265,7 +341,7 @@ impl<'sql> Parser<'sql> {
         loop {
             let condition = self.parse_expr(prec::NONE)?;
             self.expect_kw(kw::THEN)?;
-            let statements = self.parse_procedure_list_until(&["ELSEIF", "ELSE", "END"])?;
+            let statements = self.parse_procedure_list_until(&[kw::ELSEIF, kw::ELSE, kw::END])?;
             branches.push((condition, statements));
             if !self.is_kw(kw::ELSEIF) {
                 break;
@@ -274,7 +350,7 @@ impl<'sql> Parser<'sql> {
         }
         let else_statements = if self.is_kw(kw::ELSE) {
             self.advance();
-            self.parse_procedure_list_until(&["END"])?
+            self.parse_procedure_list_until(&[kw::END])?
         } else {
             Vec::new()
         };
@@ -294,19 +370,22 @@ impl<'sql> Parser<'sql> {
             Some(self.parse_expr(prec::NONE)?)
         };
         let mut when = Vec::new();
-        while self.is_kw(kw::WHEN) {
-            self.advance();
+        loop {
+            self.expect_kw(kw::WHEN)?;
             let expression = self.parse_expr(prec::NONE)?;
             self.expect_kw(kw::THEN)?;
-            let statements = self.parse_procedure_list_until(&["WHEN", "ELSE", "END"])?;
+            let statements = self.parse_procedure_list_until(&[kw::WHEN, kw::ELSE, kw::END])?;
             when.push(ProcedureWhen {
                 expression,
                 statements,
             });
+            if !self.is_kw(kw::WHEN) {
+                break;
+            }
         }
         let else_statements = if self.is_kw(kw::ELSE) {
             self.advance();
-            self.parse_procedure_list_until(&["END"])?
+            self.parse_procedure_list_until(&[kw::END])?
         } else {
             Vec::new()
         };
@@ -330,7 +409,7 @@ impl<'sql> Parser<'sql> {
         self.expect_kw(kw::WHILE)?;
         let condition = self.parse_expr(prec::NONE)?;
         self.expect_kw(kw::DO)?;
-        let body = self.parse_procedure_list_until(&["END"])?;
+        let body = self.parse_procedure_list_until(&[kw::END])?;
         self.expect_kw(kw::END)?;
         self.expect_kw(kw::WHILE)?;
         Ok(ProcedureStatement::While { condition, body })
@@ -338,7 +417,7 @@ impl<'sql> Parser<'sql> {
 
     fn parse_procedure_repeat(&mut self) -> PResult<ProcedureStatement> {
         self.expect_kw(kw::REPEAT)?;
-        let body = self.parse_procedure_list_until(&["UNTIL"])?;
+        let body = self.parse_procedure_list_until(&[kw::UNTIL])?;
         self.expect_kw(kw::UNTIL)?;
         let condition = self.parse_expr(prec::NONE)?;
         self.expect_kw(kw::END)?;
@@ -346,15 +425,18 @@ impl<'sql> Parser<'sql> {
         Ok(ProcedureStatement::Repeat { body, condition })
     }
 
+    /// Go `ProcedureProcStmt1s`: at least one statement.
     fn parse_procedure_list_until(
         &mut self,
-        terminators: &[&str],
+        terminators: &[KeywordId],
     ) -> PResult<Vec<ProcedureStatement>> {
         let mut statements = Vec::new();
-        while !terminators.iter().any(|keyword| self.is_kw(*keyword)) {
+        loop {
             statements.push(self.parse_procedure_statement()?);
             self.expect_op(";")?;
+            if terminators.iter().any(|keyword| self.is_kw(*keyword)) {
+                return Ok(statements);
+            }
         }
-        Ok(statements)
     }
 }

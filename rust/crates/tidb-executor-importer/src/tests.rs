@@ -234,7 +234,7 @@ fn field_mapping_uses_go_equal_fold_on_the_original_name() {
     let stmt = import("IMPORT INTO t FROM '/data.csv'");
     let plan = Plan::new_import_plan(&stmt, 6, "").unwrap();
     let args = ASTArgs {
-        columns_and_user_vars: vec![tidb_ast::ColumnOrUserVar::Column("s".into())],
+        columns_and_user_vars: vec![tidb_ast::ColumnOrUserVar::Column(["s"].into())],
         ..Default::default()
     };
     let ctrl = LoadDataController::new(plan, table, args).unwrap();
@@ -251,7 +251,7 @@ fn missing_empty_column_returns_column_count_error() {
     let stmt = import("IMPORT INTO t FROM '/data.csv'");
     let plan = Plan::new_import_plan(&stmt, 6, "").unwrap();
     let args = ASTArgs {
-        columns_and_user_vars: vec![tidb_ast::ColumnOrUserVar::Column(String::new())],
+        columns_and_user_vars: vec![tidb_ast::ColumnOrUserVar::Column([""].into())],
         ..Default::default()
     };
     let err = LoadDataController::new(plan, mapping_table(), args)

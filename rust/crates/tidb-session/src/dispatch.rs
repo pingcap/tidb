@@ -120,7 +120,7 @@ fn sem_stmt_kind(stmt: &Stmt) -> tidb_sem_v2::StmtKind {
                     from_select: false,
                     path: path.clone(),
                 },
-                tidb_ast::ImportSource::Select { .. } => StmtKind::ImportInto {
+                tidb_ast::ImportSource::Select(_) => StmtKind::ImportInto {
                     from_select: true,
                     path: String::new(),
                 },

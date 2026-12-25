@@ -141,7 +141,7 @@ impl BuildContext {
                 CastType::Vector { dimensions } => {
                     let mut field_type = FieldType::new(FieldTypeCode::VectorFloat32);
                     if let Some(dimensions) = dimensions {
-                        field_type.set_flen(i64::from(*dimensions));
+                        field_type.set_flen(*dimensions);
                     }
                     field_type
                 }
@@ -149,6 +149,7 @@ impl BuildContext {
                 | CastType::DateTime { .. }
                 | CastType::Time { .. }
                 | CastType::Json => self.character_string_type(),
+                CastType::Geometry(_) => FieldType::new(FieldTypeCode::Geometry),
             }),
             Expr::ConvertUsing { charset, .. } if charset.eq_ignore_ascii_case("binary") => {
                 Ok(binary_string_type())

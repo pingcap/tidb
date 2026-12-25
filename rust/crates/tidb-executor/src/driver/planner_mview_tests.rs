@@ -386,15 +386,14 @@ fn test_build_m_log_delta_select_ti_flash_hint() {
         assert_eq!(delta_sel.hints.len(), 1, "{name}");
         let table_hint = &delta_sel.hints[0];
         assert_eq!(tidb_hack::go_to_lower(&table_hint.name), "read_from_storage" /* Go hint.HintReadFromStorage */, "{name}");
-        let tidb_ast::HintKind::ReadFromStorage { groups, .. } = &table_hint.kind else {
+        let tidb_ast::HintKind::ReadFromStorage { store, tables, .. } = &table_hint.kind else {
             panic!("{name}: not a READ_FROM_STORAGE hint: {table_hint:?}");
         };
-        assert_eq!(groups.len(), 1, "{name}");
-        assert_eq!(tidb_hack::go_to_lower(&groups[0].0), "tiflash" /* Go hint.HintTiFlash */, "{name}");
-        assert_eq!(groups[0].1.len(), 1, "{name}");
-        assert_eq!(tidb_hack::go_to_lower(&groups[0].1[0].name), mlog_clone.name.lowercase(), "{name}");
+        assert_eq!(tidb_hack::go_to_lower(store), "tiflash" /* Go hint.HintTiFlash */, "{name}");
+        assert_eq!(tables.len(), 1, "{name}");
+        assert_eq!(tidb_hack::go_to_lower(&tables[0].name), mlog_clone.name.lowercase(), "{name}");
         let db = is.schema_name_by_table_id(mlog_clone.id).unwrap();
-        assert_eq!(groups[0].1[0].db_name.as_deref().map(tidb_hack::go_to_lower), Some(tidb_hack::go_to_lower(&db)), "{name}");
+        assert_eq!(tables[0].db_name.as_deref().map(tidb_hack::go_to_lower), Some(tidb_hack::go_to_lower(&db)), "{name}");
     }
 }
 
@@ -945,14 +944,13 @@ fn test_build_complete_diff_source_layout() {
     assert_eq!(hints.len(), 2);
     let storage_hint = &hints[0];
     assert_eq!(tidb_hack::go_to_lower(&storage_hint.name), "read_from_storage" /* Go hint.HintReadFromStorage */);
-    let tidb_ast::HintKind::ReadFromStorage { groups, .. } = &storage_hint.kind else {
+    let tidb_ast::HintKind::ReadFromStorage { store, tables, .. } = &storage_hint.kind else {
         panic!("not a READ_FROM_STORAGE hint: {storage_hint:?}");
     };
-    assert_eq!(groups.len(), 1);
-    assert_eq!(tidb_hack::go_to_lower(&groups[0].0), "tiflash" /* Go hint.HintTiFlash */);
-    assert_eq!(groups[0].1.len(), 1);
-    assert_eq!(tidb_hack::go_to_lower(&groups[0].1[0].name), mview::DIFF_CURRENT_ALIAS);
-    assert_eq!(groups[0].1[0].db_name.as_deref().map(tidb_hack::go_to_lower), Some(db.clone()));
+    assert_eq!(tidb_hack::go_to_lower(store), "tiflash" /* Go hint.HintTiFlash */);
+    assert_eq!(tables.len(), 1);
+    assert_eq!(tidb_hack::go_to_lower(&tables[0].name), mview::DIFF_CURRENT_ALIAS);
+    assert_eq!(tables[0].db_name.as_deref().map(tidb_hack::go_to_lower), Some(db.clone()));
     let probe_hint = &hints[1];
     assert_eq!(tidb_hack::go_to_lower(&probe_hint.name), "hash_join_probe" /* Go hint.HintHashJoinProbe */);
     let tidb_ast::HintKind::Tables { tables, .. } = &probe_hint.kind else {

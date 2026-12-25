@@ -737,10 +737,10 @@ impl tidb_ast::VisitorRef for Preprocessor<'_> {
                 // Go `*ast.FuncCastExpr` (`JSON_SUM_CRC32` is an
                 // `*ast.JSONSumCrc32Expr` there).
                 tidb_ast::Expr::Cast(cast) if cast.style != tidb_ast::CastStyle::JsonSumCrc32 => {
-                    if let Err(error) = check_func_cast_expr(cast) {
-                        self.err = Some(PlanError::eval(error));
-                    }
+                    self.err = check_spatial_cast(cast)
+                        .or_else(|| check_func_cast_expr(cast).err().map(PlanError::eval));
                 }
+                tidb_ast::Expr::Cast(cast) => self.err = check_spatial_cast(cast),
                 // Go `*ast.FuncCallExpr`: stored procedures are not supported.
                 tidb_ast::Expr::GenericFuncCall { schema, name, .. } => {
                     self.err = Some(PlanError::from(
@@ -1273,6 +1273,17 @@ fn create_or_drop_table_names(ddl: &DdlStmt) -> Vec<&[tidb_ast::Name]> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// The refusal of a geometry target in Go's `FuncCastExpr` and
+/// `JSONSumCrc32Expr` arms.
+fn check_spatial_cast(cast: &tidb_ast::CastExpr) -> Option<PlanError> {
+    matches!(cast.cast_type, tidb_ast::CastType::Geometry(_)).then(|| {
+        PlanError::from(
+            tidb_plannererrors::ERR_NOT_SUPPORTED_YET
+                .gen_with_stack_by_args(&["spatial type casts".into()]),
+        )
+    })
 }
 
 /// Go `preprocessor.checkFuncCastExpr`: a DECIMAL target's M and D and a
@@ -2063,6 +2074,12 @@ fn check_create_table(create: &CreateTableStmt, strict: bool) -> Result<(), Mysq
             TableConstraint::ForeignKey(foreign_key) => {
                 let name = foreign_key.name.as_deref().unwrap_or("");
                 check_index_info(name, &foreign_key.parts)?;
+                if foreign_key.name.as_deref() == Some("") {
+                    return Err(MysqlError::from_terror(
+                        &tidb_dbterror::ERR_WRONG_NAME_FOR_INDEX
+                            .gen_with_stack_by_args(&[name.into()]),
+                    ));
+                }
             }
             _ => {}
         }
@@ -2089,8 +2106,24 @@ fn check_create_table(create: &CreateTableStmt, strict: bool) -> Result<(), Mysq
             ));
         }
     }
+    for constraint in &create.table_constraints {
+        if let TableConstraint::Index(index) = constraint {
+            check_constraint(index)?;
+        }
+    }
     check_auto_increment(create)?;
     check_contain_dot_column(create)
+}
+
+/// Go `checkConstraintGrammar`'s refusal of a SPATIAL key.
+fn check_constraint(constraint: &tidb_ast::IndexConstraintDefinition) -> Result<(), MysqlError> {
+    if constraint.kind == IndexConstraintKind::Spatial {
+        return Err(MysqlError::from_terror(
+            &tidb_dbterror::ERR_UNSUPPORTED_INDEX_TYPE
+                .gen_with_stack("SPATIAL index is not supported"),
+        ));
+    }
+    Ok(())
 }
 
 /// Go `checkUnsupportedTableOptions`: reject the two unsupported compatibility
@@ -2198,6 +2231,11 @@ fn check_alter_table(alter: &tidb_ast::AlterTableStmt) -> Result<(), MysqlError>
                 ));
             }
             _ => {}
+        }
+    }
+    for action in &alter.actions {
+        if let AlterTableAction::AddIndexConstraint(index) = action {
+            check_constraint(index)?;
         }
     }
     Ok(())

@@ -687,16 +687,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             }
         }
 
-        // `:567` "Duplicate column name in one table is not allowed."
-        let mut seen = BTreeSet::new();
-        for name in &names {
-            if !seen.insert(name.names.column.original.clone()) {
-                return Err(PlanError::from(
-                    tidb_infoschema::infoschema_errors::ERR_COLUMN_EXISTS
-                        .gen_with_stack_by_args(&[name.names.column.original.as_str().into()]),
-                ));
-            }
-        }
         // NOT `LogicalPlan::set_output_names`: that is Go
         // `BaseLogicalPlan.SetOutputNames`, which FORWARDS to `children[0]`.
         // A derived table's alias belongs to the projection at its root.

@@ -951,7 +951,9 @@ fn check_alter_table_only_non_renaming_modify_or_change_columns(
 /// reach it (MODIFY and CHANGE COLUMN are skipped before).
 fn collect_alter_table_spec_affected_columns(action: &AlterTableAction) -> Vec<String> {
     match action {
-        AlterTableAction::DropColumn { name, .. } => vec![name.go_to_lower()],
+        AlterTableAction::DropColumn { name, .. } => {
+            name.last().map(|name| vec![name.go_to_lower()]).unwrap_or_default()
+        }
         AlterTableAction::RenameColumn(rename) => vec![rename.from.go_to_lower(), rename.to.go_to_lower()],
         AlterTableAction::AlterColumnDefault(alter) => {
             alter.name.last().map(|name| vec![name.go_to_lower()]).unwrap_or_default()

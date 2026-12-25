@@ -14,7 +14,7 @@
 
 //! Backup/restore AST transcreated from `pkg/parser/ast/misc.go`'s BRIE nodes.
 
-use crate::util::{back_quote, escape_string_literal, push_name_path, redact_url};
+use crate::util::{back_quote, double_quotes, push_name_path, redact_url};
 
 /// Backup/restore operation kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,9 +105,6 @@ pub enum BrieOptionLevel {
     Required,
     /// Optional.
     Optional,
-    /// Numeric level outside the three named values. Go accepts it and
-    /// restores an empty level name after the equals sign.
-    Other(u64),
 }
 
 impl BrieOption {
@@ -117,7 +114,7 @@ impl BrieOption {
         match &self.value {
             BrieOptionValue::String(value) => {
                 out.push('\'');
-                out.push_str(&escape_string_literal(value));
+                out.push_str(&double_quotes(value));
                 out.push('\'');
             }
             BrieOptionValue::Unsigned(value) => out.push_str(&value.to_string()),
@@ -125,7 +122,6 @@ impl BrieOption {
                 BrieOptionLevel::Off => "OFF",
                 BrieOptionLevel::Required => "REQUIRED",
                 BrieOptionLevel::Optional => "OPTIONAL",
-                BrieOptionLevel::Other(_) => "",
             }),
             BrieOptionValue::RateLimitBytes(value) => {
                 out.push_str(&(value / 1_048_576).to_string());
@@ -186,7 +182,7 @@ impl BrieStmt {
                 } else {
                     " FROM '"
                 });
-                out.push_str(&escape_string_literal(&self.storage));
+                out.push_str(&double_quotes(&self.storage));
                 out.push('\'');
             }
             BrieKind::CancelJob | BrieKind::ShowJob | BrieKind::ShowQuery => {
@@ -222,7 +218,7 @@ impl BrieStmt {
 fn push_storage(out: &mut String, separator: &str, storage: &str) {
     out.push_str(separator);
     out.push('\'');
-    out.push_str(&escape_string_literal(storage));
+    out.push_str(&double_quotes(storage));
     out.push('\'');
 }
 
@@ -371,9 +367,6 @@ impl crate::Visitable for BrieOptionLevel {
             Self::Off => {}
             Self::Required => {}
             Self::Optional => {}
-            Self::Other(field_0) => {
-                let _ = field_0;
-            }
         }
         visitor.leave(self)
     }
@@ -386,9 +379,6 @@ impl crate::Visitable for BrieOptionLevel {
             Self::Off => {}
             Self::Required => {}
             Self::Optional => {}
-            Self::Other(field_0) => {
-                let _ = field_0;
-            }
         }
         visitor.leave(self)
     }

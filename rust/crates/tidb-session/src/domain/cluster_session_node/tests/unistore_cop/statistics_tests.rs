@@ -2793,6 +2793,7 @@ fn column_distribution_stats_read_on_a_statistics_session_as_go() {
             .call_with_sctx(
                 &mut |sctx| {
                     column = tidb_stats_handle_storage::read::read_column_distribution_stats(
+                        &tidb_gocontext::Context::background(),
                         sctx, table_id, info,
                     )?;
                     Ok(())

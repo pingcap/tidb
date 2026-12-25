@@ -27,7 +27,6 @@
 //! | [`PlanBuilder::extract_agg_funcs_in_by_items`] | `extractAggFuncsInByItems` (:3011) |
 //! | [`PlanBuilder::extract_correlated_agg_funcs`] | `extractCorrelatedAggFuncs` (:3021) |
 //! | [`PlanBuilder::resolve_correlated_aggregates`] | `resolveCorrelatedAggregates` (:3306) + `correlatedAggregateResolver` (:3137-3305) |
-//! | [`PlanBuilder::resolve_having_and_order_by`] | `resolveHavingAndOrderBy` (:2905) + `havingWindowAndOrderbyExprResolver` (:2661/:2686/:2784) |
 //! | [`resolve_from_select_fields`] | `resolveFromSelectFields` (:2607) |
 //! | [`DistinctFields::check_order_by`] | `checkOrderByInDistinct` |
 //!
@@ -969,7 +968,7 @@ pub fn resolve_from_select_fields(
 
 /// Go `ast.ColumnName.Match`: two written names denote the same column when
 /// every qualifier both of them carry agrees.
-fn column_paths_match(left: &[tidb_ast::Name], right: &[tidb_ast::Name]) -> bool {
+pub(super) fn column_paths_match(left: &[tidb_ast::Name], right: &[tidb_ast::Name]) -> bool {
     let mut pairs = left.iter().rev().zip(right.iter().rev());
     pairs.all(|(l, r)| super::lower_name_matches(l, r))
 }
@@ -986,228 +985,6 @@ pub fn aggregate_anywhere(expr: &Expr) -> bool {
         false
     });
     found
-}
-
-// ***** HAVING and ORDER BY resolution *****
-
-impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
-    /// Go `resolveHavingAndOrderBy(ctx, sel, p)`
-    /// (`logical_plan_builder.go:2905`)'s HAVING half, over
-    /// `havingWindowAndOrderbyExprResolver.Leave` (`:2784`). 6a already landed
-    /// the ORDER BY half as [`PlanBuilder::resolve_order_by`].
-    ///
-    /// Two things happen to the HAVING clause, and both are marker
-    /// substitutions:
-    ///
-    /// * every AGGREGATE call becomes an auxiliary select field named
-    ///   `sel_agg_<n>` and is replaced by a [`MarkerKind::Having`] marker —
-    ///   Go's `aggMapper[v] = len(a.selectFields)`. It must become a field
-    ///   because `having sum(b) < 0` over `select a+1 as b` has to build
-    ///   `sum(a+1)`, which is only possible before the projection exists;
-    /// * every COLUMN reference resolves SELECT-LIST FIRST (`resolveFieldsFirst`
-    ///   is `true` for HAVING outside an aggregate) and becomes a
-    ///   [`MarkerKind::Column`] marker on that field's index.
-    ///
-    /// A column inside a HAVING aggregate is the opposite: Go replaces the
-    /// node with `a.selectFields[index].Expr` outright (`:2896`), because the
-    /// aggregate is going to be built over SOURCE columns. That arm is here
-    /// too.
-    ///
-    /// Returns the aggregates lifted out of HAVING, in the order their markers
-    /// index.
-    ///
-    /// # Errors
-    ///
-    /// `ErrWindowInvalidWindowFuncUse` for a window call written in HAVING,
-    /// `ErrWindowInvalidWindowFuncAliasUse` for the alias of a select field
-    /// that contains one, and `ErrUnknownColumn` for a name no scope resolves.
-    pub fn resolve_having_and_order_by(
-        &mut self,
-        having: &mut Expr,
-        fields: &mut Vec<ProjectionField>,
-        names: &[FieldName],
-        gby_exprs: &[Expr],
-    ) -> Result<Vec<Expr>, PlanError> {
-        self.cur_clause = ClauseCode::Having;
-        let mut aggregates = Vec::new();
-        let mut error = None;
-
-        // Pass 1: the aggregates. Done first so that pass 2's select-list
-        // resolution sees the auxiliary fields Go's single traversal appends
-        // as it goes.
-        visit_exprs(having, &mut |node| {
-            if let Expr::Window { name, .. } = node {
-                error = Some(PlanError::from(
-                    tidb_plannererrors::ERR_WINDOW_INVALID_WINDOW_FUNC_USE
-                        .gen_with_stack_by_args(&[(name).to_ascii_lowercase().into()]),
-                ));
-                return true;
-            }
-            if !is_aggregate_call(node) {
-                return false;
-            }
-            let mut agg =
-                marker::substitute(node, PlanMarker::new(MarkerKind::Having, aggregates.len()));
-            // `:2896` inside an aggregate, a select-list name stands for that
-            // field's EXPRESSION, not for its output column.
-            visit_exprs(&mut agg, &mut |inner| {
-                let Expr::Column(path) = inner else {
-                    return false;
-                };
-                if find_field_name(names, path).is_some() {
-                    return true;
-                }
-                match resolve_from_select_fields(path, fields, false) {
-                    Ok(Some(index)) => *inner = fields[index].expr.clone(),
-                    Ok(None) => {}
-                    Err(ambiguous) => error = Some(ambiguous),
-                }
-                true
-            });
-            aggregates.push(agg);
-            true
-        });
-        if let Some(error) = error {
-            return Err(error);
-        }
-
-        // Pass 2: the bare columns.
-        let old_len = fields.len();
-        visit_exprs(having, &mut |node| {
-            if !matches!(node, Expr::Column(_)) {
-                return false;
-            }
-            if PlanMarker::from_expr(node).is_some() {
-                return true;
-            }
-            let Expr::Column(path) = &*node else {
-                return true;
-            };
-            let path = path.clone();
-            // Go `havingWindowAndOrderbyExprResolver.Leave`'s GROUP BY check
-            // (`logical_plan_builder.go:2882`): when the name matches a GROUP
-            // BY item, `resolveFieldsFirst` becomes false, so the name is
-            // resolved through the SOURCE plan and `resolveFromPlan` appends
-            // an auxiliary select field for it. That is what keeps
-            // `select count(*) from t group by a having a > 1` working even
-            // though `a` is not selected: the aggregation carries it as a
-            // hidden `firstrow()` column.
-            let matches_group_by = gby_exprs.iter().any(
-                |item| matches!(item, Expr::Column(grouped) if column_paths_match(grouped, &path)),
-            );
-            if matches_group_by {
-                if let Some(source) = find_field_name(names, &path) {
-                    let name = &names[source];
-                    let mut canonical_path = tidb_ast::NamePath::new();
-                    if !name.names.database.original.is_empty() {
-                        canonical_path.push(name.names.database.original.as_str());
-                    }
-                    if !name.names.table.original.is_empty() {
-                        canonical_path.push(name.names.table.original.as_str());
-                    }
-                    canonical_path.push(name.names.column.original.as_str());
-                    let canonical = Expr::Column(canonical_path.clone());
-                    // Go `resolveFromPlan`'s final loop: ANY select field (the
-                    // list's own or an auxiliary one appended earlier) that is
-                    // this column is reused; only a column nothing selects
-                    // gets a new auxiliary field.
-                    let index = match fields.iter().position(|field| {
-                        matches!(&field.expr, Expr::Column(candidate)
-                            if column_paths_match(candidate, &canonical_path))
-                    }) {
-                        Some(position) => position,
-                        None => {
-                            fields.push(ProjectionField {
-                                default_name: None,
-                                window_spec_column: false,
-                                expr: canonical,
-                                column_reference: true,
-                                alias: None,
-                                text: None,
-                                hidden: true,
-                            });
-                            fields.len() - 1
-                        }
-                    };
-                    marker::substitute(node, PlanMarker::new(MarkerKind::Column, index));
-                    return true;
-                }
-            }
-            // `resolveFieldsFirst`: HAVING resolves the select list first.
-            match resolve_from_select_fields(&path, &fields[..old_len], false) {
-                Ok(Some(index)) => {
-                    if has_window_flag(&fields[index].expr) {
-                        error = Some(PlanError::from(
-                            tidb_plannererrors::ERR_WINDOW_INVALID_WINDOW_FUNC_ALIAS_USE
-                                .gen_with_stack_by_args(&[path.last().map_or("", |name| name.as_ref()).into()]),
-                        ));
-                        return true;
-                    }
-                    marker::substitute(node, PlanMarker::new(MarkerKind::Column, index));
-                    return true;
-                }
-                Ok(None) => {}
-                Err(ambiguous) => {
-                    error = Some(ambiguous);
-                    return true;
-                }
-            }
-            // `:2841` "For SQLs like: select a from t b having b.a" — a
-            // QUALIFIED name the select list does not name may still resolve
-            // through the source plan, but Go then requires a SELECT FIELD
-            // holding that source column (`resolveFromPlan`'s final loop over
-            // `selectFields`). An UNQUALIFIED name never falls back, and a
-            // qualified source column the select list does not project is
-            // 1054.
-            if path.len() > 1 && find_field_name(names, &path).is_some() {
-                if let Some(index) = fields[..old_len].iter().position(|field| {
-                    !field.hidden
-                        && matches!(&field.expr, Expr::Column(candidate)
-                            if column_paths_match(candidate, &path))
-                }) {
-                    marker::substitute(node, PlanMarker::new(MarkerKind::Column, index));
-                    return true;
-                }
-            }
-            // `:2861` an UNQUALIFIED name the select list does not name by
-            // alias matches a field's own column, the alias ignored
-            // (`resolveFromSelectFields(v, a.selectFields, true)`): `select c1
-            // as a from t having c1 = 1` compares the selected `c1`.
-            if path.len() == 1 {
-                match resolve_from_select_fields(&path, &fields[..old_len], true) {
-                    Ok(Some(index)) => {
-                        marker::substitute(node, PlanMarker::new(MarkerKind::Column, index));
-                        return true;
-                    }
-                    Ok(None) => {}
-                    Err(ambiguous) => {
-                        error = Some(ambiguous);
-                        return true;
-                    }
-                }
-            }
-            // `:2887` a name no scope knows may still be a CORRELATED column,
-            // which the rewriter resolves against `outer_names`; only a name
-            // NO scope knows is an error.
-            if !self
-                .outer_names
-                .iter()
-                .any(|scope| find_field_name(scope, &path).is_some())
-            {
-                error = Some(PlanError::from(
-                    tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
-                        path.join(".").into(),
-                        "having clause".into(),
-                    ]),
-                ));
-            }
-            true
-        });
-        match error {
-            Some(error) => Err(error),
-            None => Ok(aggregates),
-        }
-    }
 }
 
 // ***** buildAggregation *****
@@ -1249,7 +1026,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let plan_len = plan.schema().map_or(0, Schema::len);
         let (mut plan, lowered) = self.lower_scalar_subqueries(plan, &mut scratch, markers)?;
         if !lowered {
-            let built = self.rewrite_scalar(operand, schema, names, markers)?;
+            // Go rewrites over the plan: a USING/NATURAL join keeps the
+            // columns it merged away in its full names only.
+            let built = self.rewrite_scalar_with_plan(operand, &plan, markers)?;
             return Ok((plan, built));
         }
         hide_rewrite_columns(&mut plan, plan_len);

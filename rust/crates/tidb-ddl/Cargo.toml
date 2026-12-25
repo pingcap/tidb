@@ -12,6 +12,8 @@ description = "Go pkg/ddl's worker side: the owner-stepped DDL job scheduler, th
 workspace = true
 
 [dependencies]
+tidb-codec = { path = "../tidb-codec" }
+tidb-stats = { path = "../tidb-stats" }
 tidb-traceevent = { path = "../tidb-traceevent" }
 tidb-tracing = { path = "../tidb-tracing" }
 foldhash.workspace = true

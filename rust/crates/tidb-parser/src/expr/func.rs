@@ -24,68 +24,57 @@ use super::*;
 use tidb_lexer::kw;
 
 impl<'sql> Parser<'sql> {
-    /// Distinguishes `INTERVAL (expr) UNIT` from the unrelated scalar
-    /// `INTERVAL(expr, ...)` function.  Go's grammar resolves this ambiguity
-    /// with dedicated productions; the hand-written parser must look through
-    /// the balanced parentheses and inspect the following unit token.
-    pub(crate) fn interval_paren_is_temporal(&self) -> bool {
-        if self.peek_n(1).kind != TokenKind::Op || self.peek_n(1).text != "(" {
-            return false;
-        }
-        let mut depth = 0usize;
-        let mut has_top_level_comma = false;
-        let mut index = self.pos + 1;
-        while let Some(token) = self.toks.get(index) {
-            if token.kind == TokenKind::Op {
-                match token.text.as_ref() {
-                    "(" => depth += 1,
-                    ")" => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            let Some(unit) = self.toks.get(index + 1) else {
-                                return false;
-                            };
-                            return !has_top_level_comma
-                                && unit.kind == TokenKind::Keyword
-                                && is_interval_unit(unit.text.as_ref());
-                        }
-                    }
-                    "," if depth == 1 => has_top_level_comma = true,
-                    _ => {}
-                }
+    /// `"INTERVAL" Expression TimeUnit`, or the function
+    /// `INTERVAL(n, n1, ...)`. The two share `INTERVAL ( Expression`, and as in
+    /// goyacc the comma decides. Where the grammar wants a `SimpleExpr`
+    /// (`simple`), only the function fits.
+    pub(super) fn parse_interval(&mut self, simple: bool) -> PResult<Interval> {
+        let origin_position = self.peek().offset;
+        let name = tidb_ast::Name::new(&*self.bump().text);
+        let value = if self.is_op("(") && (simple || !self.starts_subquery()) {
+            self.advance();
+            let first = self.parse_expr(prec::NONE)?;
+            if self.is_op(",") {
+                self.advance();
+                let mut args = vec![first];
+                args.append(&mut self.parse_expr_list()?);
+                self.expect_op(")")?;
+                return Ok(Interval::Call(Expr::Func {
+                    name,
+                    args,
+                    origin_position,
+                }));
             }
-            index += 1;
-        }
-        false
+            if simple {
+                return Err(self.err_here("INTERVAL is not a simple expression"));
+            }
+            self.expect_op(")")?;
+            self.parse_operators(Expr::Paren(Box::new(first)), u8::MAX, prec::NONE)?
+        } else if simple {
+            return Err(self.err_here("INTERVAL is not a simple expression"));
+        } else {
+            self.parse_expr(prec::NONE)?
+        };
+        Ok(Interval::Value(Expr::Interval {
+            value: Box::new(value),
+            unit: self.parse_time_unit()?,
+        }))
     }
 
-    /// Parses `INTERVAL value unit`. The unit keyword naturally stops the
-    /// value's own expression parse (it isn't a recognized infix operator),
-    /// so no special precedence handling is needed to separate the two.
-    pub(crate) fn parse_interval(&mut self) -> PResult<Expr> {
-        self.advance(); // INTERVAL
-        let value = self.parse_expr(prec::NONE)?;
-        if self.peek().kind != TokenKind::Keyword {
-            return Err(self.err_here("expected an INTERVAL unit"));
-        }
-        let unit = self.bump().text.to_ascii_uppercase();
-        let unit = unit.strip_prefix("SQL_TSI_").unwrap_or(&unit).to_string();
+    /// `"INTERVAL" Expression TimeUnit` where nothing else may stand.
+    pub(super) fn parse_interval_value(&mut self) -> PResult<Expr> {
+        self.expect_kw(kw::INTERVAL)?;
         Ok(Expr::Interval {
-            value: Box::new(value),
-            unit,
+            value: Box::new(self.parse_expr(prec::NONE)?),
+            unit: self.parse_time_unit()?,
         })
     }
 
-    /// Parses `EXTRACT(unit FROM expr)` — the unit keyword comes FIRST
-    /// (unlike `INTERVAL value unit`'s own order), so it's read directly
-    /// off the token stream rather than via `parse_expr`.
-    pub(crate) fn parse_extract(&mut self) -> PResult<Expr> {
+    /// `EXTRACT '(' TimeUnit "FROM" Expression ')'`.
+    pub(super) fn parse_extract(&mut self) -> PResult<Expr> {
         self.advance(); // EXTRACT
         self.expect_op("(")?;
-        if self.peek().kind != TokenKind::Keyword {
-            return Err(self.err_here("expected an EXTRACT unit"));
-        }
-        let unit = self.bump().text.to_ascii_uppercase();
+        let unit = self.parse_time_unit()?;
         self.expect_kw(kw::FROM)?;
         let value = self.parse_expr(prec::NONE)?;
         self.expect_op(")")?;
@@ -95,30 +84,41 @@ impl<'sql> Parser<'sql> {
         })
     }
 
-    /// Parses Go's closed `TimeUnit` production.
-    pub(crate) fn parse_bare_time_unit(&mut self) -> PResult<String> {
-        if !matches!(self.peek().kind, TokenKind::Ident | TokenKind::Keyword) {
-            return Err(self.err_here("expected a time unit"));
+    /// Go `TimeUnit`: a [`Self::parse_timestamp_unit`] or a composite unit.
+    pub(crate) fn parse_time_unit(&mut self) -> PResult<String> {
+        let token = self.peek();
+        match token.keyword {
+            kw::SECOND_MICROSECOND
+            | kw::MINUTE_MICROSECOND
+            | kw::MINUTE_SECOND
+            | kw::HOUR_MICROSECOND
+            | kw::HOUR_SECOND
+            | kw::HOUR_MINUTE
+            | kw::DAY_MICROSECOND
+            | kw::DAY_SECOND
+            | kw::DAY_MINUTE
+            | kw::DAY_HOUR
+            | kw::YEAR_MONTH => Ok(self.bump().text.to_ascii_uppercase()),
+            _ => self.parse_timestamp_unit(),
         }
-        let written = self.peek().text.to_ascii_uppercase();
-        let unit = match written.as_str() {
-            "SQL_TSI_SECOND" => "SECOND",
-            "SQL_TSI_MINUTE" => "MINUTE",
-            "SQL_TSI_HOUR" => "HOUR",
-            "SQL_TSI_DAY" => "DAY",
-            "SQL_TSI_WEEK" => "WEEK",
-            "SQL_TSI_MONTH" => "MONTH",
-            "SQL_TSI_QUARTER" => "QUARTER",
-            "SQL_TSI_YEAR" => "YEAR",
-            "MICROSECOND" | "SECOND" | "MINUTE" | "HOUR" | "DAY" | "WEEK" | "MONTH" | "QUARTER"
-            | "YEAR" | "SECOND_MICROSECOND" | "MINUTE_MICROSECOND" | "MINUTE_SECOND"
-            | "HOUR_MICROSECOND" | "HOUR_SECOND" | "HOUR_MINUTE" | "DAY_MICROSECOND"
-            | "DAY_SECOND" | "DAY_MINUTE" | "DAY_HOUR" | "YEAR_MONTH" => written.as_str(),
+    }
+
+    /// Go `TimestampUnit`: a single unit, also under its `SQL_TSI_` name.
+    pub(crate) fn parse_timestamp_unit(&mut self) -> PResult<String> {
+        let unit = match self.peek().keyword {
+            kw::MICROSECOND => "MICROSECOND",
+            kw::SECOND | kw::SQL_TSI_SECOND => "SECOND",
+            kw::MINUTE | kw::SQL_TSI_MINUTE => "MINUTE",
+            kw::HOUR | kw::SQL_TSI_HOUR => "HOUR",
+            kw::DAY | kw::SQL_TSI_DAY => "DAY",
+            kw::WEEK | kw::SQL_TSI_WEEK => "WEEK",
+            kw::MONTH | kw::SQL_TSI_MONTH => "MONTH",
+            kw::QUARTER | kw::SQL_TSI_QUARTER => "QUARTER",
+            kw::YEAR | kw::SQL_TSI_YEAR => "YEAR",
             _ => return Err(self.err_here("expected a time unit")),
-        }
-        .to_owned();
+        };
         self.advance();
-        Ok(unit)
+        Ok(unit.to_owned())
     }
 
     /// `TIMESTAMPADD(unit, interval, datetime_expr)` — see
@@ -127,7 +127,7 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_timestamp_add(&mut self) -> PResult<Expr> {
         self.advance(); // TIMESTAMPADD
         self.expect_op("(")?;
-        let unit = self.parse_bare_time_unit()?;
+        let unit = self.parse_timestamp_unit()?;
         self.expect_op(",")?;
         let interval = self.parse_expr(prec::NONE)?;
         self.expect_op(",")?;
@@ -145,21 +145,7 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_timestamp_diff(&mut self) -> PResult<Expr> {
         self.advance(); // TIMESTAMPDIFF
         self.expect_op("(")?;
-        let unit = self.parse_bare_time_unit()?;
-        if !matches!(
-            unit.as_str(),
-            "MICROSECOND"
-                | "SECOND"
-                | "MINUTE"
-                | "HOUR"
-                | "DAY"
-                | "WEEK"
-                | "MONTH"
-                | "QUARTER"
-                | "YEAR"
-        ) {
-            return Err(self.err_here("TIMESTAMPDIFF requires a single time unit"));
-        }
+        let unit = self.parse_timestamp_unit()?;
         self.expect_op(",")?;
         let expr1 = self.parse_expr(prec::NONE)?;
         self.expect_op(",")?;
@@ -172,37 +158,44 @@ impl<'sql> Parser<'sql> {
         })
     }
 
-    /// `ADDDATE`/`SUBDATE(date, interval_or_days)` — a genuinely dual-form
-    /// MySQL grammar: the second argument is EITHER an explicit `INTERVAL
-    /// n unit` (identical to `DATE_ADD`/`DATE_SUB`'s own only form) OR a
-    /// bare number, silently meaning `INTERVAL n DAY` — confirmed via
-    /// `godump restore`: `ADDDATE(d, -1)` restores as `ADDDATE(d, INTERVAL
-    /// -1 DAY)`, and the function NAME as written is preserved (never
-    /// rewritten to `DATE_ADD`, unlike this crate's own `date_expr ±
-    /// INTERVAL amount unit` desugaring). `DATE_ADD`/`DATE_SUB` do NOT
-    /// have this bare-number shorthand (a bare number there is a genuine
-    /// `ParseError`, confirmed via `godump restore`). Both forms restore
-    /// as an ordinary 2-arg `Expr::Func` call with the second argument
-    /// NORMALIZED to always be `Expr::Interval` — `tidb_expr::func`'s own
-    /// `DATE_ADD`/`DATE_SUB` evaluation dispatch already expects exactly
-    /// this shape (evaluation itself stays scoped to those two names,
-    /// unaffected here).
-    pub(crate) fn parse_adddate_or_subdate(&mut self, name: &str) -> PResult<Expr> {
-        self.advance(); // ADDDATE / SUBDATE
+    /// `DATE_ADD`/`DATE_SUB '(' Expression ',' "INTERVAL" Expression TimeUnit ')'`.
+    pub(super) fn parse_date_arith(&mut self) -> PResult<Expr> {
+        let origin_position = self.peek().offset;
+        let name = tidb_ast::Name::new(&*self.bump().text);
         self.expect_op("(")?;
         let date = self.parse_expr(prec::NONE)?;
         self.expect_op(",")?;
-        let amount = self.parse_expr(prec::NONE)?;
+        let interval = self.parse_interval_value()?;
         self.expect_op(")")?;
-        let interval = match amount {
-            Expr::Interval { .. } => amount,
-            other => Expr::Interval {
-                value: Box::new(other),
-                unit: "DAY".to_string(),
-            },
-        };
         Ok(Expr::Func {
-            name: tidb_ast::ToSmolStr::to_smolstr(&name),
+            name,
+            args: vec![date, interval],
+            origin_position,
+        })
+    }
+
+    /// `ADDDATE`/`SUBDATE`, whose second argument is an `INTERVAL` or a number
+    /// of days, which Go reads as `INTERVAL n DAY`.
+    pub(super) fn parse_adddate_or_subdate(&mut self) -> PResult<Expr> {
+        let name = tidb_ast::StrExt::to_ascii_uppercase_smolstr(&*self.bump().text);
+        self.expect_op("(")?;
+        let date = self.parse_expr(prec::NONE)?;
+        self.expect_op(",")?;
+        let interval = if self.is_kw(kw::INTERVAL) {
+            match self.parse_interval(false)? {
+                Interval::Value(interval) if self.is_op(")") => interval,
+                Interval::Value(interval) => {
+                    let sum = self.parse_interval_plus(interval)?;
+                    days(self.parse_operators(sum, prec::ADD_SUB, prec::NONE)?)
+                }
+                Interval::Call(call) => days(self.parse_operators(call, u8::MAX, prec::NONE)?),
+            }
+        } else {
+            days(self.parse_expr(prec::NONE)?)
+        };
+        self.expect_op(")")?;
+        Ok(Expr::Func {
+            name,
             args: vec![date, interval],
             origin_position: 0,
         })
@@ -288,32 +281,20 @@ impl<'sql> Parser<'sql> {
             self.advance();
             values.push(self.parse_expr(prec::NONE)?);
         }
-        self.expect_op(")")?;
         if values.len() < 2 {
             return Err(self.err_here("ROW constructor requires at least 2 elements"));
         }
+        self.expect_op(")")?;
         Ok(Expr::Row(values))
     }
 
-    /// `DEFAULT(col)` — the column's own `DEFAULT` value. `col` is a
-    /// DOTTED COLUMN-NAME PATH specifically,
-    /// NOT an arbitrary expression (confirmed via `godump restore`:
-    /// `DEFAULT(1+1)`/`DEFAULT()`/`DEFAULT(a,b)` are all genuine
-    /// `ParseError`s) — reuses [`Parser::parse_name_path`] rather than
-    /// [`Parser::parse_expr`]. A bare `DEFAULT` (no parens) is ALSO a
-    /// genuine `ParseError` in this general-expression context (real
-    /// TiDB's own grammar only allows it in `VALUES`/`SET`-assignment
-    /// positions, a separate, unmodelled scope), so this function is
-    /// dispatched to UNCONDITIONALLY for the `DEFAULT` keyword, not
-    /// gated on a lookahead.
+    /// `DEFAULT '(' SimpleIdent ')'`: the column's own default value.
     pub(crate) fn parse_default_expr(&mut self) -> PResult<Expr> {
         self.advance(); // DEFAULT
         self.expect_op("(")?;
-        let path = self.parse_name_path()?;
+        let column = self.parse_simple_ident()?;
         self.expect_op(")")?;
-        // Go's hand-written parser returns `DEFAULT(col)` as an ordinary
-        // prefix leaf (`parseDefaultExpr`), so operators may follow it.
-        Ok(Expr::Default(Some(path.into())))
+        Ok(Expr::Default(Some(column)))
     }
 
     /// `CHAR(expr, ...)` / `CHAR(expr, ... USING charset)` — desugars to a
@@ -343,14 +324,8 @@ impl<'sql> Parser<'sql> {
         }
         if self.is_kw(kw::USING) {
             self.advance();
-            let raw = self.parse_using_charset_name()?;
-            let charset = known_charset_name(&raw).ok_or_else(|| {
-                self.err_coded(
-                    &crate::parser_errors::ERR_UNKNOWN_CHARACTER_SET,
-                    &format!("Unknown character set: '{raw}'"),
-                )
-            })?;
-            args.push(Expr::RawString(charset.to_string()));
+            let charset = self.parse_charset_name()?;
+            args.push(Expr::RawString(charset));
         } else {
             args.push(Expr::Null);
         }
@@ -426,56 +401,29 @@ impl<'sql> Parser<'sql> {
         })
     }
 
-    /// `SUBSTR`/`SUBSTRING(str, pos[, len])` / `SUBSTR`/`SUBSTRING(str
-    /// FROM pos [FOR len])` — read directly from real TiDB's own
-    /// hand-written parser (`pkg/parser/expr_cast_parser.go`'s
-    /// `parseSubstringFunc`): the `FROM`-based form DESUGARS at parse
-    /// time into the SAME comma-separated-args `Expr::Func` shape the
-    /// ordinary call already produces (confirmed via `godump restore`:
-    /// `SUBSTR('foobarbar' FROM 4)` restores as `SUBSTR('foobarbar', 4)`,
-    /// byte-identical to the comma form) — no dedicated AST node needed,
-    /// following this session's own established "desugars to an
-    /// existing AST shape" pattern. The plain comma form was ALREADY
-    /// reachable via the generic non-reserved-keyword function-call
-    /// path before this function existed; this REPLACES that generic
-    /// dispatch for `SUBSTR`/`SUBSTRING` specifically so the `FROM`/`FOR`
-    /// alternative is recognized too, in the SAME function (matching
-    /// real TiDB's own `parseSubstringFunc`, which owns both forms).
-    /// Whichever length-separator was used for `pos` (`FROM` vs `,`)
-    /// MUST be reused for the optional `len` (`FOR` after `FROM`, `,`
-    /// after `,`) — real TiDB's own grammar never mixes the two within
-    /// one call (confirmed by reading `parseSubstringFunc` directly: the
-    /// length separator is chosen from `usesFor`, not re-detected).
-    /// `name` is the ORIGINAL keyword spelling, canonically uppercased —
-    /// `SUBSTR` stays `SUBSTR`, `SUBSTRING` stays `SUBSTRING` in restore
-    /// (confirmed via `godump restore`, NOT normalized to one name).
-    pub(crate) fn parse_substring_func(&mut self, name: &str) -> PResult<Expr> {
-        self.advance(); // SUBSTR / SUBSTRING
+    /// `SUBSTRING`, `SUBSTR` or `MID`: `(str, pos[, len])` or
+    /// `(str FROM pos [FOR len])`, which are one call in Go.
+    pub(super) fn parse_substring_func(&mut self) -> PResult<Expr> {
+        let origin_position = self.peek().offset;
+        let name = tidb_ast::Name::new(&*self.bump().text);
         self.expect_op("(")?;
-        let str = self.parse_expr(prec::NONE)?;
-        let uses_for = if self.is_kw(kw::FROM) {
+        let mut args = vec![self.parse_expr(prec::NONE)?];
+        let from = self.is_kw(kw::FROM);
+        if from {
             self.advance();
-            true
         } else {
             self.expect_op(",")?;
-            false
-        };
-        let pos = self.parse_expr(prec::NONE)?;
-        let mut args = vec![str, pos];
-        let has_len = if uses_for {
-            self.is_kw(kw::FOR)
-        } else {
-            self.is_op(",")
-        };
-        if has_len {
+        }
+        args.push(self.parse_expr(prec::NONE)?);
+        if if from { self.is_kw(kw::FOR) } else { self.is_op(",") } {
             self.advance();
             args.push(self.parse_expr(prec::NONE)?);
         }
         self.expect_op(")")?;
         Ok(Expr::Func {
-            name: tidb_ast::ToSmolStr::to_smolstr(&name),
+            name,
             args,
-            origin_position: 0,
+            origin_position,
         })
     }
 
@@ -560,7 +508,7 @@ impl<'sql> Parser<'sql> {
             | (CastStyle::TimestampLiteral, CastType::DateTime { fsp: None }, Some(dot))
                 if text[dot + 1..].bytes().all(|byte| byte.is_ascii_digit()) =>
             {
-                let fsp = (text.len() - dot - 1).min(6) as u32;
+                let fsp = (text.len() - dot - 1).min(6) as i64;
                 match cast_type {
                     CastType::Time { .. } => CastType::Time { fsp: Some(fsp) },
                     CastType::DateTime { .. } => CastType::DateTime { fsp: Some(fsp) },
@@ -581,7 +529,7 @@ impl<'sql> Parser<'sql> {
     /// escape-sequence literal, read directly from
     /// `pkg/parser/expr_parser.go`'s `parsePrefixExpr` (`case '{':` arm):
     /// the type identifier's TEXT (not its token kind) decides the shape
-    /// — only the exact, case-insensitive strings `"d"`/`"t"`/`"ts"`
+    /// — only the exact strings `"d"`/`"t"`/`"ts"`, in lower case,
     /// produce a typed literal, reusing the SAME
     /// `tidb_ast::CastStyle::DateLiteral`/`TimeLiteral`/`TimestampLiteral`
     /// shape `DATE`/`TIME`/`TIMESTAMP 'literal'` already builds
@@ -593,10 +541,7 @@ impl<'sql> Parser<'sql> {
     /// real TiDB's own `default:` arm.
     pub(crate) fn parse_odbc_escape(&mut self) -> PResult<Expr> {
         self.advance(); // '{'
-        if !matches!(self.peek().kind, TokenKind::Ident | TokenKind::Keyword) {
-            return Err(self.err_here("expected an ODBC escape type identifier"));
-        }
-        let typ = self.bump().text.to_ascii_lowercase();
+        let typ = self.parse_identifier()?;
         let typed = match typ.as_str() {
             "d" => Some((CastStyle::DateLiteral, CastType::Date)),
             "t" => Some((CastStyle::TimeLiteral, CastType::Time { fsp: None })),
@@ -632,10 +577,10 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_match_against(&mut self) -> PResult<Expr> {
         self.advance(); // MATCH
         self.expect_op("(")?;
-        let mut columns: Vec<tidb_ast::NamePath> = vec![self.parse_name_path()?.into()];
+        let mut columns: Vec<tidb_ast::NamePath> = vec![self.parse_column_name()?.into()];
         while self.is_op(",") {
             self.advance();
-            columns.push(self.parse_name_path()?.into());
+            columns.push(self.parse_column_name()?.into());
         }
         self.expect_op(")")?;
         self.expect_kw(kw::AGAINST)?;
@@ -688,364 +633,45 @@ impl<'sql> Parser<'sql> {
         })
     }
 
-    /// A bare identifier is a column reference, or a function call when directly
-    /// followed by `(`.
-    pub(crate) fn parse_ident_or_func(&mut self) -> PResult<Expr> {
-        // A schema-qualified GENERIC function call (`schema.func(...)`)
-        // — checked FIRST, before falling through to a plain qualified
-        // column reference, since `ident '.' ident` alone is otherwise
-        // ambiguous with `table.column` until the 4th token (`(`) is
-        // seen — read directly from real TiDB's own
-        // `parseIdentOrFuncCall` (`pkg/parser/expr_parser.go`); see
-        // `tidb_ast::Expr::GenericFuncCall`'s own doc for the restore
-        // asymmetry.
-        if self.peek_n(1).kind == TokenKind::Op
-            && self.peek_n(1).text == "."
-            && matches!(self.peek_n(2).kind, TokenKind::Ident | TokenKind::Keyword)
-            && self.peek_n(3).kind == TokenKind::Op
-            && self.peek_n(3).text == "("
-        {
+    /// `SimpleIdent` or `FunctionCallGeneric`: `Identifier '.' Identifier '('`,
+    /// or `identifier '('`, whose name is no keyword.
+    pub(super) fn parse_ident_or_func(&mut self) -> PResult<Expr> {
+        if self.peek().kind == TokenKind::Ident && self.is_op_at(1, "(") {
+            return self.parse_named_func();
+        }
+        if self.is_op_at(1, ".") && self.is_op_at(3, "(") {
             let origin_position = self.peek().offset;
-            let schema = self.bump().text;
+            let schema = self.parse_identifier()?;
             self.advance(); // .
-            let name = self.bump().text;
-            self.expect_op("(")?;
-            let mut args = Vec::new();
-            if !self.is_op(")") {
-                args.push(self.parse_expr(prec::NONE)?);
-                while self.is_op(",") {
-                    self.advance();
-                    args.push(self.parse_expr(prec::NONE)?);
-                }
-            }
-            self.expect_op(")")?;
+            let name = self.parse_identifier()?;
             return Ok(Expr::GenericFuncCall {
-                schema: tidb_ast::Name::new(&*schema),
-                name: tidb_ast::Name::new(&*name),
-                args,
+                schema: tidb_ast::Name::new(schema),
+                name: tidb_ast::Name::new(name),
+                args: self.parse_call_args()?,
                 origin_position,
             });
         }
-        if self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(" {
-            return self.parse_named_func();
-        }
-        // go's yacc: the lexer returns `SQL` as a KEYWORD token (the
-        // unreserved class), and the simpleExpr identifier arm takes the
-        // lexer's identifier token only -- the SQL keyword never starts a
-        // column reference (oracle: `CHAR(233, USING utf8mb4)` errors 1064
-        // at the USING token, not at the charset).
-        if self.peek().text.eq_ignore_ascii_case("using") {
-            return Err(self.err_here(""));
-        }
-        // Go `parsePrefixKeywordExpr`'s fallback: any keyword that is not a
-        // clause keyword and has no syntax of its own starts a column
-        // reference, reserved or not (`SHOW DATABASES WHERE database = 'x'`;
-        // `SELECT XOR 1` fails at the `1`, not at XOR -- captured from Go).
-        Ok(Expr::Column(self.parse_column_ref_path()?))
+        Ok(Expr::Column(self.parse_simple_ident()?))
     }
 
-    /// Builds a (possibly qualified) column-name path directly from raw
-    /// token text, with NO `is_reserved` check on ANY segment — mirrors
-    /// Go's own `parseColumnRef` (`pkg/parser/expr_parser.go`) exactly:
-    /// `col.Name = ast.NewCIStr(first.Lit)`, then on each `.`-continuation
-    /// `nextTok := p.next()` unconditionally, no reserved-word gate at all.
-    /// This is deliberately NOT `parse_name_path`/`parse_name_or_keyword`
-    /// (which DOES check `is_reserved`, correctly, for the many other
-    /// identifier positions — table names, aliases, DDL names — that use
-    /// Go's own `isIdentLike`/`IsReserved`): those two gates are for
-    /// DIFFERENT Go call sites (see `tidb_lexer::reserved`'s own doc), and
-    /// `parse_ident_or_func`'s only callers already cleared the ONE gate
-    /// that actually applies here (`is_clause_keyword`, or no gate at all
-    /// for a `TokenKind::Ident` token) before reaching this point. Reusing
-    /// `parse_name_path` here was the exact bug behind `SHOW DATABASES
-    /// WHERE Database LIKE '...'` — a real, TiDB-documented query — being
-    /// rejected: `Database` passed the clause-keyword gate correctly, then
-    /// got rejected AGAIN by `parse_name_or_keyword`'s unrelated
-    /// `is_reserved` check, which Go never applies at this point at all.
-    fn parse_column_ref_path(&mut self) -> PResult<tidb_ast::NamePath> {
-        let mut path = tidb_ast::NamePath::new();
-        path.push(crate::normalize_name(&self.bump().text));
-        while self.is_op(".")
-            && matches!(self.peek_n(1).kind, TokenKind::Ident | TokenKind::Keyword)
-        {
-            // Same 3-component cap as `parse_name_path` — real TiDB's own
-            // `ColumnName` AST has at most schema.table.column.
-            if path.len() == 3 {
-                return Err(self.err_here("name path has too many components"));
-            }
-            self.advance(); // '.'
-            path.push(crate::normalize_name(&self.bump().text));
-        }
-        Ok(path)
-    }
-
-    /// Parses `name ( arg, ... )` where the current token is the function name.
-    pub(crate) fn parse_named_func(&mut self) -> PResult<Expr> {
-        // `IN`/`AND`/`OR`/`XOR` are reserved keywords in go's grammar — they
-        // NEVER start a function call, so `in(1)`/`and(-1)` are yacc's 1064
-        // at the keyword token itself (captured: line 1 column 9 near
-        // "in(1)"), not the binder's 1582.
-        let upper = crate::ascii_upper(&self.peek().text);
-        if self.peek().kind == TokenKind::Keyword
-            && matches!(upper.as_bytes(), b"IN" | b"AND" | b"OR" | b"XOR")
-        {
-            return Err(self.err_here("reserved keyword cannot be used as a function name"));
-        }
-        // Go `parseScalarFuncCall` routes SYSDATE and CURTIME to
-        // `parseDatetimePrecFuncCall`: an integer literal or nothing, so
-        // `sysdate(-1)` is 1064 near "-1)".
-        if matches!(upper.as_bytes(), b"SYSDATE" | b"CURTIME") {
-            return self.parse_datetime_precision_func();
-        }
-        let origin_position = self.peek().offset;
-        // Go master's grammar gives the keyword `NEXTVAL`/`LASTVAL`/`SETVAL`
-        // a `TableName` argument (`TableNameExpr`); a quoted
-        // `` `lastval` `` is an identifier and an ordinary call, as is an
-        // empty `lastval()` (Go's generic call, refused by its arity, 1582).
-        let sequence_call = self.peek().kind == TokenKind::Keyword
-            && matches!(upper.as_bytes(), b"LASTVAL" | b"NEXTVAL" | b"SETVAL");
-        let name = self.bump().text;
-        self.expect_op("(")?;
-        let mut args = Vec::new();
-        if sequence_call && !self.is_op(")") {
-            args.push(Expr::TableName(self.parse_table_name()?));
-        } else if !self.is_op(")") {
-            args.push(self.parse_expr(prec::NONE)?);
-        }
-        if !args.is_empty() {
-            // A sequence call rejects a second argument at the comma.
-            if sequence_call && matches!(upper.as_bytes(), b"LASTVAL" | b"NEXTVAL") && self.is_op(",") {
-                return Err(self.err_here("sequence function takes one sequence name"));
-            }
-            let requires_interval = matches!(upper.as_bytes(), b"DATE_ADD" | b"DATE_SUB");
-            while self.is_op(",") {
-                self.advance();
-                // go's DATE_ADD/DATE_SUB production requires the second
-                // operand to START with INTERVAL: yacc fails AT the
-                // offending token (`date_add(1.25, -3.75)` anchors near
-                // "-3.75)"), never after parsing it -- so the lookahead
-                // check fires here, before the operand is consumed.
-                if requires_interval
-                    && !(self.peek().kind == TokenKind::Keyword
-                        && self.peek().text.eq_ignore_ascii_case("INTERVAL"))
-                {
-                    return Err(self.err_here("expected INTERVAL"));
-                }
-                args.push(self.parse_expr(prec::NONE)?);
-            }
-        }
-        // Functions with a DEDICATED grammar production fail at PARSE time
-        // with 1064 when their arity misses, not the binder's 1582: `MID`
-        // shares `SUBSTRING`'s 2-3 argument production (captured: `mid()`
-        // col 12 near ")", `mid(1)` col 13 near ")"). The error rides the
-        // not-yet-consumed `)` token so the rendered position matches Go's
-        // boundary byte for byte. Go's `parseScalarFuncCall` accepts an EMPTY
-        // argument list for every other name, so `lastval()`, `nextval()` and
-        // `interval()` reach the binder's 1582.
-        match upper.as_bytes() {
-            b"MID" if args.len() != 2 && args.len() != 3 => {
-                return Err(self.err_here("MID requires two or three arguments"));
-            }
-            // The datetime-arithmetic functions have a dedicated grammar
-            // production whose second operand MUST be INTERVAL: go's yacc
-            // rejects the empty-argument spelling at the `)` boundary.
-            b"DATE_ADD" | b"DATE_SUB"
-                if args.len() != 2 || !matches!(args[1], Expr::Interval { .. }) =>
-            {
-                return Err(self.err_here("DATE_ADD/DATE_SUB requires an INTERVAL argument"));
-            }
-            _ => {}
-        }
-        self.expect_op(")")?;
-        Ok(Expr::Func {
-            name: tidb_ast::Name::new(&*name),
-            args,
-            origin_position,
-        })
-    }
-
-    /// Parses the datetime functions whose optional argument is an integer
-    /// literal precision. Go's `parseCurrentFunc`/`parseCurDateFunc` and the
-    /// `FuncDatetimePrecListOpt` grammar reject expressions such as `-1` or
-    /// `1+1` here; routing these names through the generic expression parser
-    /// would incorrectly accept them as unary/binary expressions.
-    pub(crate) fn parse_datetime_precision_func(&mut self) -> PResult<Expr> {
-        let origin_position = self.peek().offset;
-        let name = self.bump().text;
-        self.expect_op("(")?;
-        // go's grammar splits this family: CURRENT_TIMESTAMP/LOCALTIME/
-        // LOCALTIMESTAMP/CURRENT_TIME/UTC_TIME/UTC_TIMESTAMP/CURTIME accept
-        // ONE optional fsp (`now(1)`; a second argument fails AT the comma),
-        // but CURRENT_DATE/UTC_DATE/CURRENT_ROLE/CURRENT_USER only have the
-        // bare `()` production -- ANY argument fails AT the first argument
-        // token (`current_user(1)` anchors col near "1)", not after it).
-        if is_datetime_no_arg_func(&name) && !self.is_op(")") {
-            return Err(self.err_here("expected )"));
-        }
-        let mut args = Vec::new();
-        if !self.is_op(")") {
-            if self.peek().kind != TokenKind::IntLit {
-                return Err(self.err_here("expected integer datetime precision"));
-            }
-            args.push(Expr::Int(tidb_ast::Name::new(&*self.bump().text)));
-        }
-        self.expect_op(")")?;
-        Ok(Expr::Func {
-            name: tidb_ast::Name::new(&*name),
-            args,
-            origin_position,
-        })
+    /// Go `SimpleIdent`: `[[schema.]table.]column`.
+    pub(super) fn parse_simple_ident(&mut self) -> PResult<tidb_ast::NamePath> {
+        self.parse_dotted_name(3)
     }
 }
 
-/// Whether `name` is a scalar function that the lexer classifies as a keyword
-/// (so `name(...)` should parse as an ordinary function call). Special-syntax
-/// keyword functions (`CAST`, `EXTRACT`, ...) are deliberately excluded.
-pub(super) fn is_scalar_kw_func(name: &str) -> bool {
-    // `LEFT`/`RIGHT` also start joins, but only in `FROM` context; in an
-    // expression they are only functions when directly followed by `(`.
-    // `VALUES` is also the `INSERT ... VALUES` clause keyword, but that's
-    // parsed at the statement level, never through expression parsing, so
-    // there's no ambiguity with `VALUES(col)` inside an `ON DUPLICATE KEY
-    // UPDATE` assignment.
-    matches!(
-        crate::ascii_upper(&name).as_bytes(),
-        b"IF" | b"COALESCE"
-            | b"LEFT"
-            | b"RIGHT"
-            | b"MID"
-            | b"VALUES"
-            | b"YEAR"
-            | b"MONTH"
-            | b"DAY"
-            | b"QUARTER"
-            | b"HOUR"
-            | b"MINUTE"
-            | b"SECOND"
-            | b"DATE_ADD"
-            | b"DATE_SUB"
-            | b"LOG"
-            | b"NOW"
-            // `CURRENT_TIMESTAMP` also has a special no-parens grammar form
-            // (see the `TokenKind::Keyword` literal match below), but is
-            // just as often written `CURRENT_TIMESTAMP(...)` — both need to
-            // reach the SAME `Expr::Func` shape, confirmed via
-            // `godump restore`: `current_timestamp` (no parens) restores as
-            // `CURRENT_TIMESTAMP()`, identical to the parenthesized form.
-            | b"CURRENT_TIMESTAMP"
-            // `TRUNCATE` is also the `TRUNCATE TABLE` statement keyword, but
-            // that's parsed at the statement level, never through expression
-            // parsing — confirmed real MySQL/TiDB also allows it as an
-            // ordinary function here (`pkg/parser/digester_test.go`:
-            // `select truncate(1, 2)`), unlike `ROUND`/`CEIL`/`FLOOR`, which
-            // aren't lexer keywords at all and need no entry here.
-            | b"TRUNCATE"
-            // `CURDATE`/`CURTIME` are lexer keywords but, UNLIKE
-            // `CURRENT_DATE`/`CURRENT_TIME`/`UTC_DATE`/`UTC_TIME`/
-            // `UTC_TIMESTAMP` below, have NO bare no-parens grammar form —
-            // confirmed via `godump restore`: bare `curdate` parses as an
-            // ordinary (unqualified) COLUMN reference, not a function call
-            // (the same pre-existing b"reserved keyword as identifier" gap
-            // bare `now` hits, left alone — not this crate's concern here).
-            | b"CURTIME"
-            // `CURRENT_DATE`/`CURRENT_TIME`/`UTC_DATE`/`UTC_TIME`/
-            // `UTC_TIMESTAMP`/`CURRENT_ROLE` all have a bare no-parens
-            // form too (each gets its own arm in the `TokenKind::Keyword`
-            // literal match below, alongside `CURRENT_TIMESTAMP`) but are
-            // just as often written with `()` — both forms need to reach
-            // here.
-            | b"CURRENT_DATE"
-            | b"CURRENT_TIME"
-            | b"UTC_DATE"
-            | b"UTC_TIME"
-            | b"UTC_TIMESTAMP"
-            | b"CURRENT_ROLE"
-            | b"LOCALTIME"
-            | b"LOCALTIMESTAMP"
-            | b"CURRENT_USER"
-            | b"TIDB_CURRENT_TSO"
-            // `COLLATION` is a lexer keyword (matching real TiDB) that
-            // otherwise falls through `parse_prefix`'s keyword-in-
-            // expression catch-all with no function-call treatment at
-            // all. Restore/evaluation are both `Unsupported` beyond this
-            // parse-time recognition (`tidb_expr::func` has no dispatch
-            // entry for it), matching the established "parse and restore
-            // only" pattern many other functions here already follow —
-            // but PARSING at least, which this generic `parse_named_func`
-            // call already gets for free, is real restore-fidelity
-            // coverage on its own. (`WEIGHT_STRING` used to be listed
-            // here too, but has its OWN dedicated dispatch now — see
-            // `Parser::parse_weight_string`'s own doc — since its `AS
-            // {CHAR|BINARY}(N)` clause needs a genuinely different parse
-            // shape this generic comma-arg path can't produce.)
-            | b"COLLATION"
-    )
+/// An `INTERVAL` in an expression, as [`Parser::parse_interval`] reads it.
+pub(super) enum Interval {
+    /// The function `INTERVAL(n, n1, ...)`.
+    Call(Expr),
+    /// The [`Expr::Interval`] of a date arithmetic.
+    Value(Expr),
 }
 
-fn is_interval_unit(unit: &str) -> bool {
-    matches!(
-        crate::ascii_upper(&unit).as_bytes(),
-        b"MICROSECOND"
-            | b"SECOND"
-            | b"MINUTE"
-            | b"HOUR"
-            | b"DAY"
-            | b"WEEK"
-            | b"MONTH"
-            | b"QUARTER"
-            | b"YEAR"
-            | b"SECOND_MICROSECOND"
-            | b"MINUTE_MICROSECOND"
-            | b"MINUTE_SECOND"
-            | b"HOUR_MICROSECOND"
-            | b"HOUR_SECOND"
-            | b"HOUR_MINUTE"
-            | b"DAY_MICROSECOND"
-            | b"DAY_SECOND"
-            | b"DAY_MINUTE"
-            | b"DAY_HOUR"
-            | b"YEAR_MONTH"
-            | b"SQL_TSI_SECOND"
-            | b"SQL_TSI_MINUTE"
-            | b"SQL_TSI_HOUR"
-            | b"SQL_TSI_DAY"
-            | b"SQL_TSI_WEEK"
-            | b"SQL_TSI_MONTH"
-            | b"SQL_TSI_QUARTER"
-            | b"SQL_TSI_YEAR"
-    )
-}
-
-/// Whether `name`'s go grammar has ONLY the bare `()` call form (no fsp
-/// production at all): any argument fails AT the first argument token.
-/// Oracle-pinned: `utc_date(1)` anchors near "1)", `current_user(1)` near
-/// "1)", while `current_time(1)` evaluates and `current_time(1, 2)` fails
-/// AT the comma.
-pub(super) fn is_datetime_no_arg_func(name: &str) -> bool {
-    matches!(
-        crate::ascii_upper(&name).as_bytes(),
-        b"CURRENT_DATE" | b"UTC_DATE" | b"CURRENT_ROLE" | b"CURRENT_USER" | b"TIDB_CURRENT_TSO"
-    )
-}
-
-/// Whether `name(...)` uses Go's optional integer precision grammar instead
-/// of the generic expression-list grammar. Keep this separate from
-/// [`is_scalar_kw_func`] so ordinary scalar functions still accept arbitrary
-/// expression arguments.
-pub(super) fn is_datetime_precision_func(name: &str) -> bool {
-    matches!(
-        crate::ascii_upper(&name).as_bytes(),
-        b"CURRENT_TIMESTAMP"
-            | b"CURRENT_DATE"
-            | b"CURRENT_TIME"
-            | b"UTC_DATE"
-            | b"UTC_TIME"
-            | b"UTC_TIMESTAMP"
-            | b"CURRENT_ROLE"
-            | b"CURRENT_USER"
-            | b"TIDB_CURRENT_TSO"
-            | b"LOCALTIME"
-            | b"LOCALTIMESTAMP"
-            | b"CURTIME"
-    )
+/// `n` days, as an [`Expr::Interval`].
+fn days(n: Expr) -> Expr {
+    Expr::Interval {
+        value: Box::new(n),
+        unit: "DAY".to_owned(),
+    }
 }

@@ -1290,7 +1290,7 @@ prepare st from 'select a from t use index(a) where a<?';
 explain format='plan_tree' select * from t where a in ('AAA' collate utf8mb4_general_ci, 'aa');
 CREATE  VIEW v0(c0) AS SELECT NULL AS col_0 FROM t1 WHERE ((t1.c0));
 insert into t1 values(1, 2);
-select id, a, "1900-01-01 00:00:00" + INTERVAL a DAY as result from t order by id ASC;
+select id, a, "1900-01-01 00:00:00" + INTERVAL a DAY as res from t order by id ASC;
 create table t (a blob(10000), b smallint, index idx(a(3071), b));
 select DAYOFMONTH(v1), DAYOFMONTH(v2) from t;
 drop table if exists t4;

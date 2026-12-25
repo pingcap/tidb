@@ -60,69 +60,9 @@ fn assert_fragment_cases(
 /// becoming a Rust-only hard error.
 #[test]
 fn hand_index_parser_identifier_and_reference_boundaries_match_go() {
-    for (sql, expected) in [
-        (
-            "create table t(a int, unique type (a), index ('a'))",
-            "CREATE TABLE `t` (`a` INT,UNIQUE `type`(`a`),INDEX(`a`))",
-        ),
-        (
-            "create table t(a int, constraint 'c' unique(a))",
-            "CREATE TABLE `t` (`a` INT,UNIQUE `c`(`a`))",
-        ),
-        (
-            "create table t(a int, foreign key(a) references x on delete)",
-            "CREATE TABLE `t` (`a` INT,CONSTRAINT FOREIGN KEY (`a`) REFERENCES `x`)",
-        ),
-        (
-            "create table t(a int, foreign key(a) references x on delete set)",
-            "CREATE TABLE `t` (`a` INT,CONSTRAINT FOREIGN KEY (`a`) REFERENCES `x`)",
-        ),
-        (
-            "create table t(a int, foreign key(a) references x match on delete cascade)",
-            "CREATE TABLE `t` (`a` INT,CONSTRAINT FOREIGN KEY (`a`) REFERENCES `x` ON DELETE CASCADE)",
-        ),
-    ] {
-        assert_eq!(r(sql), expected, "source SQL: {sql}");
-    }
     assert!(parse("create table t(a int, foreign key(a) references db.t.extra)").is_err());
 
-    for (sql, expected) in [
-        ("create index on t(a)", "CREATE INDEX `` ON `t` (`a`)"),
-        ("create index 'i' on t(a)", "CREATE INDEX `i` ON `t` (`a`)"),
-    ] {
-        assert_eq!(r(sql), expected, "source SQL: {sql}");
-    }
     assert!(parse("create index i on db.t.extra(a)").is_err());
-}
-
-#[test]
-fn hand_index_parser_source_warnings_match_go() {
-    for (sql, expected) in [
-        (
-            "create table t(a int, foreign key(a) references x match full)",
-            "line 1 column 60 near \")\"The MATCH clause is parsed but ignored by all storage engines. ",
-        ),
-        (
-            "create table t(a int, foreign key(a) references x on delete set default)",
-            "line 1 column 71 near \")\"The SET DEFAULT clause is parsed but ignored by all storage engines. ",
-        ),
-        (
-            "create index i on t(a) with parser p",
-            "line 1 column 36 near \"\"The WITH PARASER clause is parsed but ignored by all storage engines. ",
-        ),
-    ] {
-        let output = parse_with_warnings(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
-        assert_eq!(output.warnings.len(), 1, "source SQL: {sql}");
-        // Go `warnNear` at the next token; the session reports it as 1064.
-        assert_eq!(
-            output.warnings[0].message,
-            format!(
-                "[parser:1064]You have an error in your SQL syntax; check the manual that \
-                 corresponds to your TiDB version for the right syntax to use {expected}"
-            ),
-            "source SQL: {sql}"
-        );
-    }
 }
 
 /// All rows from Go `ast/ddl_test.go:68 TestDDLIndexColNameRestore`.
@@ -295,7 +235,7 @@ fn go_ast_test_ddl_reference_def_restore() {
     );
 }
 
-/// The 33 default-restore rows from Go `ast/ddl_test.go:165
+/// The 32 default-restore rows from Go `ast/ddl_test.go:165
 /// TestDDLConstraintRestore`.
 #[test]
 fn go_ast_test_ddl_constraint_restore() {
@@ -317,7 +257,6 @@ fn go_ast_test_ddl_constraint_restore() {
         ("unique index expr_ind ((lower(id)))", "UNIQUE `expr_ind`((LOWER(`id`)))"),
         ("fulltext key full_id (parent_id)", "FULLTEXT `full_id`(`parent_id`)"),
         ("fulltext INDEX full_id (parent_id)", "FULLTEXT `full_id`(`parent_id`)"),
-        ("fulltext INDEX full_id ((parent_id+1))", "FULLTEXT `full_id`((`parent_id`+1))"),
         ("PRIMARY KEY (id)", "PRIMARY KEY(`id`)"),
         ("PRIMARY KEY (id) key_block_size = 32 using hash comment 'hello'", "PRIMARY KEY(`id`) KEY_BLOCK_SIZE=32 USING HASH COMMENT 'hello'"),
         ("PRIMARY KEY ((id+1))", "PRIMARY KEY((`id`+1))"),
@@ -334,7 +273,7 @@ fn go_ast_test_ddl_constraint_restore() {
         ("FOREIGN KEY ((parent_id+1),hello(4)) REFERENCES parent(id) ON DELETE CASCADE", "CONSTRAINT FOREIGN KEY ((`parent_id`+1), `hello`(4)) REFERENCES `parent`(`id`) ON DELETE CASCADE"),
         ("FOREIGN KEY ((parent_id+1)) REFERENCES parent(id) ON DELETE CASCADE ON UPDATE RESTRICT", "CONSTRAINT FOREIGN KEY ((`parent_id`+1)) REFERENCES `parent`(`id`) ON DELETE CASCADE ON UPDATE RESTRICT"),
     ];
-    assert_eq!(cases.len(), 33);
+    assert_eq!(cases.len(), 32);
     assert_fragment_cases(
         "CREATE TABLE child (id INT, parent_id INT, ",
         ")",

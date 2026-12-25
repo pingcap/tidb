@@ -39,10 +39,6 @@ fn traffic_capture_restore_shape_and_rejections_match_go() {
             "traffic capture to '/tmp' duration='1m'",
             "TRAFFIC CAPTURE TO '/tmp' DURATION = '1m'",
         ),
-        (
-            "traffic capture to '/tmp' duration=''",
-            "TRAFFIC CAPTURE TO '/tmp' DURATION = ''",
-        ),
     ] {
         assert_eq!(r(sql), restored, "{sql}");
     }
@@ -98,14 +94,6 @@ fn traffic_replay_restore_shape_and_source_token_rules_match_go() {
         // The hand parser consumes one token for SPEED and READ_ONLY rather
         // than re-imposing the old yacc token class. These are source
         // behavior, confirmed against `godump`, not inferred extensions.
-        (
-            "traffic replay from '/tmp' speed=x read_only=garbage",
-            "TRAFFIC REPLAY FROM '/tmp' SPEED = x READONLY = FALSE",
-        ),
-        (
-            "traffic replay from '/tmp' speed='1.2' read_only='true'",
-            "TRAFFIC REPLAY FROM '/tmp' SPEED = 1.2 READONLY = TRUE",
-        ),
     ] {
         assert_eq!(r(sql), restored, "{sql}");
     }

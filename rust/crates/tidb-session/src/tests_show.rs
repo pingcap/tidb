@@ -2722,7 +2722,7 @@ fn check_constraint_and_keyword_tables_answer_as_go() {
         crate::tests_support::row_text(
             session.run("select count(*), sum(reserved) from information_schema.keywords")
         ),
-        [["684", "233"]]
+        [["719", "233"]]
     );
 }
 

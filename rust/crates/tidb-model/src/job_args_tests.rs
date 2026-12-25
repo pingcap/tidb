@@ -1741,6 +1741,104 @@ pub(crate) fn go_test_auto_pre_split_index_arg_json_is_separate_from_manual_spli
     assert_eq!(manual.split_opt.unwrap().read().num, 4);
 }
 
+/// Go `TestAddFullTextIndexArgsV2`.
+#[test]
+fn go_test_add_full_text_index_args_v2() {
+    use tidb_ast::index_full_text::{full_text_parser_type, FullTextNgramParserParams, FullTextPathHierarchyParserParams};
+    use tidb_ast::{FullTextIndexPartSpecification, FullTextParserSpec};
+    let of = FullTextParserSpec::of_type;
+    let part = |name: &str, parser_specs| FullTextIndexPartSpecification {
+        column: Some(Box::new(tidb_ast::ColumnName {
+            name: tidb_ast::CiString::new(name),
+            ..Default::default()
+        })),
+        parser_specs,
+    };
+    let parts = vec![
+        part(
+            "title",
+            vec![
+                of(full_text_parser_type::MULTILINGUAL_V1),
+                FullTextParserSpec {
+                    ngram: Some(FullTextNgramParserParams { min_gram: Some(3), ..Default::default() }),
+                    ..of(full_text_parser_type::NGRAM_V1)
+                },
+            ],
+        ),
+        part(
+            "path",
+            vec![
+                of(full_text_parser_type::EXACT_VALUE_V1),
+                FullTextParserSpec {
+                    path_hierarchy: Some(FullTextPathHierarchyParserParams { delimiter: Some("/".to_owned()) }),
+                    ..of(full_text_parser_type::PATH_HIERARCHY_V1)
+                },
+            ],
+        ),
+    ];
+    let args = GoShared::new(ModifyIndexArgs {
+        index_args: vec![IndexArg {
+            index_name: tidb_ast::CiString::new("idx_fts"),
+            full_text_index_part_specifications: parts.clone().into(),
+            is_columnar: true,
+            columnar_index_type: ColumnarIndexType::FULLTEXT,
+            ..Default::default()
+        }]
+        .into(),
+        op_type: IndexOp::ADD_INDEX,
+        ..Default::default()
+    });
+    let mut job = encoded_job(JobVersion::V2, ActionType::ACTION_ADD_COLUMNAR_INDEX, args);
+    let decoded = get_modify_index_args(&mut job).unwrap().unwrap();
+    let index = decoded.read().index_args.get(0).unwrap();
+    let decoded: Vec<_> = index
+        .read()
+        .full_text_index_part_specifications
+        .iter_deref()
+        .map(|part| part.read().clone())
+        .collect();
+    assert_eq!(decoded, parts);
+}
+
+/// Go `TestAddLegacyFullTextIndexArgsV2RollingUpgrade`.
+#[test]
+fn go_test_add_legacy_full_text_index_args_v2_rolling_upgrade() {
+    use tidb_ast::index_full_text::full_text_parser_type::MULTILINGUAL_V1;
+    let args = |index_option| {
+        GoShared::new(ModifyIndexArgs {
+            index_args: vec![IndexArg {
+                index_name: tidb_ast::CiString::new("idx_fts"),
+                index_option: Some(GoShared::new(index_option)),
+                is_columnar: true,
+                columnar_index_type: ColumnarIndexType::FULLTEXT,
+                ..Default::default()
+            }]
+            .into(),
+            ..Default::default()
+        })
+    };
+    let parser = tidb_ast::FullTextParserSpec::of_type(MULTILINGUAL_V1);
+    let mut option = tidb_ast::IndexOption {
+        full_text_parser: Some(Box::new(parser.clone())),
+        ..Default::default()
+    };
+    option.fill_legacy_full_text_parser_name();
+    let job = encoded_job(JobVersion::V2, ActionType::ACTION_ADD_COLUMNAR_INDEX, args(option));
+    let raw: serde_json::Value = serde_json::from_slice(&job.raw_args.as_ref().unwrap().bytes()).unwrap();
+    assert_eq!(raw["index_args"][0]["index_option"]["ParserName"]["O"], "MULTILINGUAL");
+
+    let legacy = tidb_ast::IndexOption {
+        parser_name: tidb_ast::CiString::new("MULTILINGUAL"),
+        ..Default::default()
+    };
+    let mut job = encoded_job(JobVersion::V2, ActionType::ACTION_ADD_COLUMNAR_INDEX, args(legacy));
+    let decoded = get_modify_index_args(&mut job).unwrap().unwrap();
+    let index = decoded.read().index_args.get(0).unwrap();
+    let option = index.read().index_option.clone().unwrap();
+    assert!(option.read().full_text_parser.is_none());
+    assert_eq!(option.read().normalized_full_text_parser().as_deref(), Some(&parser));
+}
+
 #[test]
 pub(crate) fn go_test_drop_index_arguments() {
     let args = GoShared::new(ModifyIndexArgs {

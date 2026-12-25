@@ -21,13 +21,14 @@
 use crate::{IndexType, PrimaryKeyStorage, ReferOptionType};
 
 use super::{
-    back_quote, escape_string_literal, push_index_parts, push_name_path, Expr, IndexPart,
+    back_quote, double_quotes, push_index_parts, push_name_path, Expr, IndexPart,
     RestoreContext, SplitOption,
 };
 
 const FEATURE_CLUSTERED_INDEX: &str = "clustered_index";
 const FEATURE_GLOBAL_INDEX: &str = "global_index";
 const FEATURE_PRE_SPLIT: &str = "pre_split";
+const FEATURE_AUTO_PRE_SPLIT: &str = "auto_presplit";
 const FEATURE_TIDB: &str = "";
 
 /// The source index class carried by Go's `ast.IndexKeyType` and
@@ -167,25 +168,33 @@ impl IndexOnlineDdl {
     }
 }
 
-/// The two source forms of `PRE_SPLIT_REGIONS` in Go's `IndexOption`.
+/// The source forms of `PRE_SPLIT_REGIONS` in Go's `IndexOption`.
 ///
 /// A bare count is not a `SplitOption` boundary payload, while the
 /// parenthesized form is. Keeping the distinction prevents a parser from
 /// inventing a boundary tuple for `PRE_SPLIT_REGIONS = 3`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum IndexPreSplitRegions {
-    /// `PRE_SPLIT_REGIONS = count`. Go canonicalizes a zero count to the
-    /// empty parenthesized form because its `SplitOption.Num` is zero.
+    /// `PRE_SPLIT_REGIONS = count`. A zero count restores as Go's split
+    /// option without bounds.
     Count(i64),
     /// `PRE_SPLIT_REGIONS = (<split option>)`.
     Boundaries(SplitOption),
+    /// `PRE_SPLIT_REGIONS = AUTO`: boundaries from the statistics of the
+    /// index's first column.
+    Auto,
 }
 
 impl IndexPreSplitRegions {
     fn restore_into(&self, out: &mut String) {
         match self {
             Self::Count(count) if *count != 0 => out.push_str(&count.to_string()),
-            Self::Count(_) => out.push_str("()"),
+            Self::Count(_) => out.push_str("(BETWEEN () AND () REGIONS 0)"),
+            Self::Auto => out.push_str("AUTO"),
+            // Go tells the two forms apart by the bounds and the count.
+            Self::Boundaries(SplitOption::Between { lower, regions, .. }) if lower.is_empty() && *regions != 0 => {
+                out.push_str(&regions.to_string());
+            }
             Self::Boundaries(option) => {
                 out.push('(');
                 option.restore_into(out);
@@ -204,8 +213,8 @@ pub struct IndexOptions {
     pub key_block_size: Option<u64>,
     /// `USING <method>`.
     pub index_type: Option<IndexType>,
-    /// `WITH PARSER name`.
-    pub parser_name: Option<String>,
+    /// `WITH PARSER name [(parameters)]`.
+    pub full_text_parser: Option<crate::FullTextParserSpec>,
     /// `COMMENT 'text'`.
     pub comment: Option<String>,
     /// Explicit `VISIBLE` or `INVISIBLE`; Go's default is absent.
@@ -237,7 +246,7 @@ impl IndexOptions {
         self.primary_key_storage.is_none()
             && self.key_block_size.unwrap_or_default() == 0
             && self.index_type.is_none()
-            && self.parser_name.as_deref().is_none_or(str::is_empty)
+            && self.full_text_parser.is_none()
             && self.comment.as_deref().is_none_or(str::is_empty)
             && !self.global
             && self.visibility.is_none()
@@ -309,11 +318,10 @@ impl IndexOptions {
             out.push_str("USING ");
             out.push_str(index_type.sql());
         }
-        if let Some(parser_name) = self.parser_name.as_deref().filter(|name| !name.is_empty()) {
+        if let Some(parser) = &self.full_text_parser {
             push_separator(out);
-            out.push_str("WITH PARSER `");
-            out.push_str(&parser_name.replace('`', "``"));
-            out.push('`');
+            out.push_str("WITH PARSER ");
+            parser.restore_into(out);
         }
         if let Some(comment) = self
             .comment
@@ -322,7 +330,7 @@ impl IndexOptions {
         {
             push_separator(out);
             out.push_str("COMMENT '");
-            out.push_str(&escape_string_literal(comment));
+            out.push_str(&double_quotes(comment));
             out.push('\'');
         }
         if self.global {
@@ -337,7 +345,11 @@ impl IndexOptions {
         }
         if let Some(pre_split_regions) = &self.pre_split_regions {
             push_separator(out);
-            context.write_with_tidb_special_comment(out, FEATURE_PRE_SPLIT, |out| {
+            let feature = match pre_split_regions {
+                IndexPreSplitRegions::Auto => FEATURE_AUTO_PRE_SPLIT,
+                _ => FEATURE_PRE_SPLIT,
+            };
+            context.write_with_tidb_special_comment(out, feature, |out| {
                 out.push_str("PRE_SPLIT_REGIONS = ");
                 pre_split_regions.restore_into(out);
             });
@@ -349,7 +361,7 @@ impl IndexOptions {
         {
             push_separator(out);
             out.push_str("SECONDARY_ENGINE_ATTRIBUTE = '");
-            out.push_str(&escape_string_literal(attribute));
+            out.push_str(&double_quotes(attribute));
             out.push('\'');
         }
         if let Some(condition) = &self.condition {
@@ -382,6 +394,8 @@ pub enum IndexConstraintKind {
     UniqueIndex,
     /// `FULLTEXT`.
     Fulltext,
+    /// `SPATIAL`, which the preprocessor refuses.
+    Spatial,
     /// `VECTOR INDEX`.
     Vector,
     /// `COLUMNAR INDEX`.
@@ -398,6 +412,7 @@ impl IndexConstraintKind {
             Self::UniqueKey => "UNIQUE KEY",
             Self::UniqueIndex => "UNIQUE INDEX",
             Self::Fulltext => "FULLTEXT",
+            Self::Spatial => "SPATIAL",
             Self::Vector => "VECTOR INDEX",
             Self::Columnar => "COLUMNAR INDEX",
         }
@@ -588,7 +603,7 @@ impl ForeignKeyConstraintDefinition {
 
     pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
         out.push_str("CONSTRAINT ");
-        if let Some(name) = &self.name {
+        if let Some(name) = self.name.as_ref().filter(|name| !name.is_empty()) {
             out.push_str(&back_quote(name));
             out.push(' ');
         }
@@ -762,6 +777,7 @@ impl crate::Visitable for IndexPreSplitRegions {
             return visitor.leave(self);
         }
         match self {
+            Self::Auto => {}
             Self::Count(field_0) => {
                 let _ = field_0;
             }
@@ -780,6 +796,7 @@ impl crate::Visitable for IndexPreSplitRegions {
             return visitor.leave(self);
         }
         match self {
+            Self::Auto => {}
             Self::Count(field_0) => {
                 let _ = field_0;
             }
@@ -802,7 +819,7 @@ impl crate::Visitable for IndexOptions {
         let Self {
             key_block_size,
             index_type,
-            parser_name,
+            full_text_parser,
             comment,
             visibility,
             primary_key_storage,
@@ -839,7 +856,7 @@ impl crate::Visitable for IndexOptions {
         }
         let _ = key_block_size;
         let _ = index_type;
-        let _ = parser_name;
+        let _ = full_text_parser;
         let _ = comment;
         let _ = visibility;
         let _ = primary_key_storage;
@@ -858,7 +875,7 @@ impl crate::Visitable for IndexOptions {
         let Self {
             key_block_size,
             index_type,
-            parser_name,
+            full_text_parser,
             comment,
             visibility,
             primary_key_storage,
@@ -895,7 +912,7 @@ impl crate::Visitable for IndexOptions {
         }
         let _ = key_block_size;
         let _ = index_type;
-        let _ = parser_name;
+        let _ = full_text_parser;
         let _ = comment;
         let _ = visibility;
         let _ = primary_key_storage;
@@ -921,6 +938,7 @@ impl crate::Visitable for IndexConstraintKind {
             Self::UniqueKey => {}
             Self::UniqueIndex => {}
             Self::Fulltext => {}
+            Self::Spatial => {}
             Self::Vector => {}
             Self::Columnar => {}
         }
@@ -939,6 +957,7 @@ impl crate::Visitable for IndexConstraintKind {
             Self::UniqueKey => {}
             Self::UniqueIndex => {}
             Self::Fulltext => {}
+            Self::Spatial => {}
             Self::Vector => {}
             Self::Columnar => {}
         }
@@ -1183,9 +1202,11 @@ mod tests {
 
     fn column(name: &str) -> IndexPart {
         IndexPart::Column {
+            qualifier: Default::default(),
             name: name.to_string(),
             prefix_len: None,
             desc: false,
+            parsers: Vec::new(),
         }
     }
 
@@ -1219,7 +1240,7 @@ mod tests {
         let options = IndexOptions {
             key_block_size: Some(16),
             index_type: Some(IndexType::HNSW),
-            parser_name: Some("ngram`parser".to_string()),
+            full_text_parser: Some(crate::FullTextParserSpec::by_sql_name("ngram`parser")),
             comment: Some("a'b\\c".to_string()),
             visibility: Some(IndexVisibility::Invisible),
             primary_key_storage: Some(PrimaryKeyStorage::Clustered),
@@ -1236,7 +1257,7 @@ mod tests {
         assert_eq!(
             out,
             "ADD_COLUMNAR_REPLICA_ON_DEMAND CLUSTERED KEY_BLOCK_SIZE=16 USING HNSW \
-             WITH PARSER `ngram``parser` COMMENT 'a''b\\\\c' GLOBAL INVISIBLE \
+             WITH PARSER `ngram``parser` COMMENT 'a''b\\c' GLOBAL INVISIBLE \
              PRE_SPLIT_REGIONS = (BY (1)) SECONDARY_ENGINE_ATTRIBUTE = '{\"engine\":\"x\"}' \
              WHERE `a`"
         );
@@ -1265,7 +1286,10 @@ mod tests {
             pre_split_regions: Some(IndexPreSplitRegions::Count(0)),
             ..IndexOptions::default()
         };
-        assert_eq!(zero.restore(), "PRE_SPLIT_REGIONS = ()");
+        assert_eq!(
+            zero.restore(),
+            "PRE_SPLIT_REGIONS = (BETWEEN () AND () REGIONS 0)"
+        );
     }
 
     #[test]
@@ -1426,9 +1450,11 @@ mod tests {
             if_not_exists: false,
             parts: vec![
                 IndexPart::Column {
+                    qualifier: Default::default(),
                     name: "parent_id".to_string(),
                     prefix_len: Some(2),
                     desc: false,
+                    parsers: Vec::new(),
                 },
                 column("hello"),
             ],
@@ -1474,9 +1500,11 @@ mod tests {
                 name: None,
                 if_not_exists: false,
                 parts: vec![IndexPart::Column {
+                    qualifier: Default::default(),
                     name: "parent_id".to_string(),
                     prefix_len: Some(2),
                     desc: false,
+                    parsers: Vec::new(),
                 }],
                 reference: ReferenceDef {
                     table: Some(crate::name_path(["parent"])),

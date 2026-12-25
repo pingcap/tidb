@@ -1163,3 +1163,154 @@ fn test_analyze_saved_ndv_rate() {
     rows(&mut tk, "analyze table t with 1 NDVRATE");
     assert_eq!(saved(&mut tk), ["0 0.5 0 -1 DEFAULT  1"]);
 }
+
+/// The buckets and the TopN values saved for one column of a table or
+/// partition.
+fn column_stats_sizes(tk: &mut Session, table_id: i64, column_id: i64) -> [usize; 2] {
+    ["stats_buckets", "stats_top_n"].map(|table| {
+        let sql =
+            format!("select count(*) from mysql.{table} where table_id={table_id} and is_index=0 and hist_id={column_id}");
+        displayed(rows(tk, &sql))[0][0].parse().expect("a count")
+    })
+}
+
+/// Go `TestAnalyzeWithDefaultResetsSavedOptions` (e73d535e34): `WITH DEFAULT
+/// option` clears the saved option, so later runs follow the default again.
+#[test]
+fn test_analyze_with_default_resets_saved_options() {
+    let (_stack, _users, mut tk) = stack_and_session(7304);
+    rows(&mut tk, "set global tidb_persist_analyze_options = true");
+    rows(&mut tk, "create table t(a int, b int, c int, primary key(a), key idx(b))");
+    rows(
+        &mut tk,
+        "insert into t values (1,1,1),(2,1,2),(3,1,3),(4,2,4),(5,2,5),(6,2,6),(7,3,7),(8,3,8),(9,3,9),\
+         (10,10,10),(11,11,11),(12,12,12)",
+    );
+    let id = table_id_of(&mut tk, "t");
+    // Runs the statement and returns the saved options, and whether the run
+    // noted an adaptive sample rate.
+    let analyze = |tk: &mut Session, sql: &str| {
+        rows(tk, sql);
+        let adaptive = joined(displayed(rows(tk, "show warnings")))
+            .iter()
+            .any(|warning| warning.contains("auto adjusted sample rate"));
+        let saved = joined(displayed(rows(
+            tk,
+            &format!("select sample_num,sample_rate,buckets,topn,column_choice from mysql.analyze_options where table_id={id}"),
+        )));
+        (saved.join("\n"), adaptive)
+    };
+    let expect = |tk: &mut Session, sql: &str, saved: &str, adaptive: bool| {
+        assert_eq!(analyze(tk, sql), (saved.to_owned(), adaptive), "{sql}");
+    };
+
+    // 100000 samples cover every row, so the sample is deterministic.
+    expect(&mut tk, "analyze table t all columns with 2 buckets, 1 topn, 100000 samples", "100000 -1 2 1 ALL", false);
+    assert_eq!(column_stats_sizes(&mut tk, id, 1)[0], 2);
+    assert_eq!(column_stats_sizes(&mut tk, id, 2)[1], 1);
+
+    // Only the bucket option is reset.
+    expect(&mut tk, "analyze table t with default buckets", "100000 -1 0 1 ALL", false);
+    assert!(column_stats_sizes(&mut tk, id, 1)[0] > 2);
+    rows(&mut tk, "set global tidb_analyze_default_num_buckets = 3");
+    expect(&mut tk, "analyze table t", "100000 -1 0 1 ALL", false);
+    assert_eq!(column_stats_sizes(&mut tk, id, 1)[0], 3);
+
+    // TOPN 0 is a value that turns TopN off, not a reset.
+    expect(&mut tk, "analyze table t with 0 topn", "100000 -1 0 0 ALL", false);
+    assert_eq!(column_stats_sizes(&mut tk, id, 2)[1], 0);
+    expect(&mut tk, "analyze table t", "100000 -1 0 0 ALL", false);
+    assert_eq!(column_stats_sizes(&mut tk, id, 2)[1], 0);
+    expect(&mut tk, "analyze table t with default topn", "100000 -1 0 -1 ALL", false);
+    assert!(column_stats_sizes(&mut tk, id, 2)[1] > 1);
+
+    // From a sample number to a sample rate, then to an adaptive one.
+    expect(&mut tk, "analyze table t with default samples, 1 samplerate", "0 1 0 -1 ALL", false);
+    expect(&mut tk, "analyze table t with default samplerate", "0 -1 0 -1 ALL", true);
+    expect(&mut tk, "analyze table t", "0 -1 0 -1 ALL", true);
+
+    // NDVRATE resets like SAMPLERATE.
+    rows(&mut tk, "set global tidb_analyze_sampled_ndv_threshold = 1");
+    let ndv_rate = format!("select ndv_rate from mysql.analyze_options where table_id = {id}");
+    rows(&mut tk, "analyze table t with 0.5 NDVRATE, 0.5 SAMPLERATE");
+    assert_eq!(displayed(rows(&mut tk, &ndv_rate)), [["0.5"]]);
+    rows(&mut tk, "analyze table t with default NDVRATE, default SAMPLERATE");
+    assert_eq!(displayed(rows(&mut tk, &ndv_rate)), [["-1"]]);
+
+    // Without saved options DEFAULT is this run's default, and the row an
+    // earlier run saved stays.
+    expect(&mut tk, "analyze table t all columns with 2 buckets", "0 -1 2 -1 ALL", true);
+    rows(&mut tk, "set global tidb_persist_analyze_options = false");
+    expect(&mut tk, "analyze table t all columns with default buckets", "0 -1 2 -1 ALL", true);
+    assert_eq!(column_stats_sizes(&mut tk, id, 1)[0], 3);
+}
+
+/// Go `TestAnalyzeWithDefaultResetsPartitionOptions` (e73d535e34): a
+/// partition's reset drops that partition's saved value, and a whole table's
+/// reset clears the table's and every partition's.
+#[test]
+fn test_analyze_with_default_resets_partition_options() {
+    let (_stack, _users, mut tk) = stack_and_session(7305);
+    rows(&mut tk, "set global tidb_persist_analyze_options = true");
+    rows(&mut tk, "set @@session.tidb_partition_prune_mode = 'static'");
+    rows(
+        &mut tk,
+        "create table t (a int, b int, primary key(a), key idx(b)) partition by range (a) (\
+         partition p0 values less than (10), partition p1 values less than (20))",
+    );
+    rows(
+        &mut tk,
+        "insert into t values (1,1),(2,1),(3,1),(4,2),(5,2),(6,2),(7,7),(8,8),(9,9),(10,10),(11,11),(12,12),(13,13),(14,14)",
+    );
+    let id = table_id_of(&mut tk, "t");
+    let partitions = partition_ids(&mut tk, "t");
+    let (p0, p1) = (partitions[0], partitions[1]);
+    let saved = |tk: &mut Session, id: i64| {
+        joined(displayed(rows(tk, &format!("select buckets,topn from mysql.analyze_options where table_id = {id}"))))
+            .join("\n")
+    };
+    let p0_buckets = |tk: &mut Session| column_stats_sizes(tk, p0, 1)[0];
+
+    rows(&mut tk, "analyze table t with 2 buckets, 1 topn");
+    assert_eq!([id, p0, p1].map(|id| saved(&mut tk, id)), ["2 1"; 3]);
+    assert_eq!(p0_buckets(&mut tk), 2);
+    rows(&mut tk, "analyze table t partition p0 with 3 buckets");
+    assert_eq!([id, p0, p1].map(|id| saved(&mut tk, id)), ["2 1", "3 1", "2 1"]);
+    assert_eq!(p0_buckets(&mut tk), 3);
+
+    // The partition follows the table's saved value again.
+    rows(&mut tk, "analyze table t partition p0 with default buckets");
+    assert_eq!([id, p0, p1].map(|id| saved(&mut tk, id)), ["2 1"; 3]);
+    assert_eq!(p0_buckets(&mut tk), 2);
+
+    rows(&mut tk, "analyze table t with default buckets");
+    assert_eq!([id, p0, p1].map(|id| saved(&mut tk, id)), ["0 1"; 3]);
+    assert!(p0_buckets(&mut tk) > 3);
+
+    // Without a table's value the partition falls back to the default.
+    rows(&mut tk, "analyze table t partition p0 with 3 buckets");
+    assert_eq!(saved(&mut tk, p0), "3 1");
+    assert_eq!(p0_buckets(&mut tk), 3);
+    rows(&mut tk, "analyze table t partition p0 with default buckets");
+    assert_eq!([id, p0].map(|id| saved(&mut tk, id)), ["0 1"; 2]);
+    assert!(p0_buckets(&mut tk) > 3);
+
+    // Dynamic pruning ignores a partition's DEFAULT like its other options.
+    rows(&mut tk, "set @@session.tidb_partition_prune_mode = 'dynamic'");
+    rows(&mut tk, "analyze table t partition p0 with default topn");
+    let warnings = joined(displayed(rows(&mut tk, "show warnings"))).join("\n");
+    assert!(warnings.contains("Ignore columns and options when analyze partition in dynamic mode"), "{warnings}");
+    assert_eq!(saved(&mut tk, id), "0 1");
+
+    // A whole table's DEFAULT clears the partitions' rows there too, or they
+    // would apply again under static pruning.
+    rows(&mut tk, "set @@session.tidb_partition_prune_mode = 'static'");
+    rows(&mut tk, "analyze table t partition p0 with 3 buckets");
+    assert_eq!(saved(&mut tk, p0), "3 1");
+    rows(&mut tk, "set @@session.tidb_partition_prune_mode = 'dynamic'");
+    rows(&mut tk, "analyze table t with default buckets");
+    assert_eq!([id, p0].map(|id| saved(&mut tk, id)), ["0 1"; 2]);
+    rows(&mut tk, "set @@session.tidb_partition_prune_mode = 'static'");
+    rows(&mut tk, "analyze table t partition p0");
+    assert!(p0_buckets(&mut tk) > 3);
+}

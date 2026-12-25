@@ -39,17 +39,20 @@ impl<'sql> Parser<'sql> {
             self.advance();
         }
 
-        if self.enable_mariadb && self.is_kw(kw::ROW) {
+        if self.is_kw(kw::ROW) {
             self.advance();
-            if self.is_kw(kw::START) {
-                self.advance();
-                return Ok(ColumnOption::MariaDbRowStart);
+            let option = if self.is_kw(kw::START) {
+                ColumnOption::MariaDbRowStart
+            } else if self.is_kw(kw::END) {
+                ColumnOption::MariaDbRowEnd
+            } else {
+                return Err(self.err_here("expected START or END after AS ROW"));
+            };
+            self.advance();
+            if !self.enable_mariadb {
+                return Err(self.err_coded(&crate::parser_errors::ERR_SYNTAX, crate::ddl::SYNTAX_ERROR_TEXT));
             }
-            if self.is_kw(kw::END) {
-                self.advance();
-                return Ok(ColumnOption::MariaDbRowEnd);
-            }
-            return Err(self.err_here("expected START or END after AS ROW"));
+            return Ok(option);
         }
 
         self.expect_op("(")?;

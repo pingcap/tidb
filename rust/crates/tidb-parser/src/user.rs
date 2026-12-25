@@ -74,7 +74,7 @@ impl<'sql> Parser<'sql> {
             self.advance();
             return Ok(AdminStmt::CreateRole {
                 if_not_exists: self.parse_if_not_exists()?,
-                roles: self.parse_create_role_list()?,
+                roles: self.parse_rolename_list()?,
             });
         }
 
@@ -91,7 +91,7 @@ impl<'sql> Parser<'sql> {
         // shared parsers so ALTER USER retains exactly its current grammar.
         let tls_options = if self.is_kw(kw::REQUIRE) {
             self.advance();
-            parse_tls_options(self)?
+            self.parse_require_list()?
         } else {
             Vec::new()
         };
@@ -110,7 +110,7 @@ impl<'sql> Parser<'sql> {
         let resource_group = if self.is_kw(kw::RESOURCE) {
             self.advance();
             self.expect_kw(kw::GROUP)?;
-            Some(parse_resource_group_name(self)?)
+            Some(self.parse_resource_group_name()?)
         } else {
             None
         };
@@ -152,10 +152,21 @@ impl<'sql> Parser<'sql> {
             false
         };
         let if_exists = self.parse_if_exists()?;
-        let mut users = vec![self.parse_user_spec()?];
+        let parse = |parser: &mut Self| {
+            if !is_role {
+                return parser.parse_user_spec();
+            }
+            let role = parser.parse_rolename()?;
+            Ok(UserSpec {
+                current_user: false,
+                user: role.role,
+                host: role.host,
+            })
+        };
+        let mut users = vec![parse(self)?];
         while self.is_op(",") {
             self.advance();
-            users.push(self.parse_user_spec()?);
+            users.push(parse(self)?);
         }
         Ok(AdminStmt::DropUser {
             is_role,
@@ -167,7 +178,7 @@ impl<'sql> Parser<'sql> {
     /// Parses `parseUserIdentity` and its `parseHostname` helper. Account
     /// hosts are decoded and lower-cased, and a missing host defaults to `%`.
     pub(crate) fn parse_user_spec(&mut self) -> PResult<UserSpec> {
-        if self.is_kw(kw::CURRENT_USER) || (self.is_kw(kw::USER) && self.is_op_at(1, "(")) {
+        if self.is_kw(kw::CURRENT_USER) {
             self.advance();
             if self.is_op("(") {
                 self.advance();
@@ -179,26 +190,57 @@ impl<'sql> Parser<'sql> {
                 host: String::new(),
             });
         }
-        let token = self.peek().clone();
-        let user = match token.kind {
-            TokenKind::Str => {
-                self.advance();
-                self.decode_string(&token.text)
-            }
-            TokenKind::Ident => self.bump().text.into_owned(),
-            TokenKind::Keyword if !crate::keyword_token_reserved(&token) => self.bump().text.into_owned(),
-            _ => return Err(self.err_here("expected a username")),
-        };
-        let host = if self.peek().kind == TokenKind::UserVar {
+        Ok(UserSpec {
+            current_user: false,
+            user: self.parse_string_name()?,
+            host: self.parse_account_host(),
+        })
+    }
+
+    /// Whether the token at `n` is Go's `singleAtIdentifier`.
+    pub(crate) fn is_account_host_at(&self, n: usize) -> bool {
+        let token = self.peek_n(n);
+        token.kind == TokenKind::UserVar && !token.text.starts_with("@@")
+    }
+
+    /// The `@host` of an account or role, `%` when absent.
+    fn parse_account_host(&mut self) -> String {
+        if self.is_account_host_at(0) {
             tidb_mysql::to_lowercase(&self.bumped_at_name())
         } else {
             "%".to_string()
-        };
-        Ok(UserSpec {
-            current_user: false,
-            user,
-            host,
+        }
+    }
+
+    /// Go `Rolename`: a string, a word that is no keyword, or a `StringName`
+    /// with a host.
+    pub(crate) fn parse_rolename(&mut self) -> PResult<RoleIdentity> {
+        self.expect_rolename()?;
+        Ok(RoleIdentity {
+            role: self.parse_string_name()?,
+            host: self.parse_account_host(),
         })
+    }
+
+    /// Refuses what cannot start a `Rolename`.
+    pub(crate) fn expect_rolename(&self) -> PResult<()> {
+        let named_host = crate::is_identifier(self.peek()) && self.is_account_host_at(1);
+        if !(self.is_plain_name() || self.peek().kind == TokenKind::Str || named_host) {
+            // A keyword is a role name only before its host.
+            let named = crate::is_identifier(self.peek()) && !self.is_full_outer_join_at(0);
+            return Err(self.err_at(usize::from(named), "expected a role name"));
+        }
+        Ok(())
+    }
+
+    /// Go `RolenameList`, which `RoleSpecList` repeats.
+    pub(crate) fn parse_rolename_list(&mut self) -> PResult<Vec<RoleIdentity>> {
+        let mut roles = vec![self.parse_rolename()?];
+        while self.is_op(",") {
+            self.advance();
+            roles.push(self.parse_rolename()?);
+        }
+        Ok(roles)
     }
 
     /// Parses one CREATE/ALTER/GRANT user specification from Go's
@@ -210,7 +252,7 @@ impl<'sql> Parser<'sql> {
             self.advance();
             if self.is_kw(kw::WITH) {
                 self.advance();
-                let plugin = self.parse_auth_plugin()?;
+                let plugin = self.parse_string_name()?;
                 let credential = if self.is_kw(kw::BY) {
                     self.advance();
                     Some(CreateUserCredential::By(self.parse_string_literal(
@@ -230,7 +272,7 @@ impl<'sql> Parser<'sql> {
                     Some(CreateUserAuth::With {
                         plugin: "mysql_native_password".to_string(),
                         credential: Some(CreateUserCredential::As(
-                            self.parse_string_literal("expected a hash string after BY PASSWORD")?,
+                            self.parse_auth_hash()?,
                         )),
                     })
                 } else {
@@ -266,9 +308,7 @@ impl<'sql> Parser<'sql> {
                         tidb_ast::AlterUserPasswordExpire::Never
                     } else if self.is_kw(kw::INTERVAL) {
                         self.advance();
-                        let days = self.parse_user_policy_count(
-                            "expected an integer after PASSWORD EXPIRE INTERVAL",
-                        )?;
+                        let days = self.parse_int64_num()?;
                         self.expect_kw(kw::DAY)?;
                         tidb_ast::AlterUserPasswordExpire::Interval(days)
                     } else {
@@ -281,9 +321,7 @@ impl<'sql> Parser<'sql> {
                         self.advance();
                         tidb_ast::CreateUserPasswordOption::HistoryDefault
                     } else {
-                        tidb_ast::CreateUserPasswordOption::History(self.parse_user_policy_count(
-                            "expected an integer after PASSWORD HISTORY",
-                        )?)
+                        tidb_ast::CreateUserPasswordOption::History(self.parse_user_policy_count()?)
                     }
                 } else if self.is_kw(kw::REUSE) {
                     self.advance();
@@ -292,9 +330,7 @@ impl<'sql> Parser<'sql> {
                         self.advance();
                         tidb_ast::CreateUserPasswordOption::ReuseDefault
                     } else {
-                        let days = self.parse_user_policy_count(
-                            "expected an integer after PASSWORD REUSE INTERVAL",
-                        )?;
+                        let days = self.parse_user_policy_count()?;
                         self.expect_kw(kw::DAY)?;
                         tidb_ast::CreateUserPasswordOption::ReuseInterval(days)
                     }
@@ -320,9 +356,7 @@ impl<'sql> Parser<'sql> {
             } else if self.is_kw(kw::FAILED_LOGIN_ATTEMPTS) {
                 self.advance();
                 tidb_ast::CreateUserPasswordOption::FailedLoginAttempts(
-                    self.parse_user_policy_count(
-                        "expected an integer after FAILED_LOGIN_ATTEMPTS",
-                    )?,
+                    self.parse_int64_num()?,
                 )
             } else if self.is_kw(kw::PASSWORD_LOCK_TIME) {
                 self.advance();
@@ -331,9 +365,7 @@ impl<'sql> Parser<'sql> {
                     tidb_ast::CreateUserPasswordOption::PasswordLockTimeUnbounded
                 } else {
                     tidb_ast::CreateUserPasswordOption::PasswordLockTime(
-                        self.parse_user_policy_count(
-                            "expected an integer after PASSWORD_LOCK_TIME",
-                        )?,
+                        self.parse_int64_num()?,
                     )
                 }
             } else {
@@ -344,13 +376,9 @@ impl<'sql> Parser<'sql> {
         Ok(options)
     }
 
-    fn parse_user_policy_count(&mut self, message: &str) -> PResult<i64> {
-        let token = self.peek().clone();
-        if token.kind != TokenKind::IntLit {
-            return Err(self.err_here(message));
-        }
-        self.advance();
-        Ok(token.text.parse().unwrap_or(i64::MAX))
+    /// A `NUM` that Go converts to `int64` itself, which panics above it.
+    fn parse_user_policy_count(&mut self) -> PResult<i64> {
+        Ok(i64::try_from(self.parse_length_num()?).unwrap_or(i64::MAX))
     }
 
     pub(crate) fn parse_create_user_comment_or_attribute(
@@ -376,19 +404,6 @@ impl<'sql> Parser<'sql> {
         }
     }
 
-    fn parse_auth_plugin(&mut self) -> PResult<String> {
-        let token = self.peek().clone();
-        match token.kind {
-            TokenKind::Str => {
-                self.advance();
-                Ok(self.decode_string(&token.text))
-            }
-            TokenKind::Ident => Ok(self.bump().text.into_owned()),
-            TokenKind::Keyword if !crate::keyword_token_reserved(&token) => Ok(self.bump().text.into_owned()),
-            _ => Err(self.err_here("expected an authentication plugin")),
-        }
-    }
-
     fn parse_auth_hash(&mut self) -> PResult<String> {
         let token = self.peek().clone();
         match token.kind {
@@ -396,45 +411,9 @@ impl<'sql> Parser<'sql> {
                 self.advance();
                 Ok(self.decode_string(&token.text))
             }
-            TokenKind::HexLit => {
-                self.advance();
-                decode_auth_hex(&token.text).ok_or_else(|| self.err_here("invalid UTF-8 auth hash"))
-            }
+            TokenKind::HexLit => Ok(self.bumped_binary_string()),
             _ => Err(self.err_here("expected a string or hexadecimal auth hash after AS")),
         }
-    }
-
-    /// CREATE ROLE uses Go's strict `parseRoleIdentity`, unlike SET ROLE's
-    /// account-based `parseUserAsRole` path in `set.rs`.
-    fn parse_create_role_spec(&mut self) -> PResult<RoleIdentity> {
-        let token = self.peek().clone();
-        let composed = self.peek_n(1).kind == TokenKind::UserVar;
-        let role = match token.kind {
-            TokenKind::Ident => self.bump().text.into_owned(),
-            TokenKind::Str => {
-                self.advance();
-                self.decode_string(&token.text)
-            }
-            TokenKind::Keyword if !crate::keyword_token_reserved(&token) && composed => {
-                self.bump().text.into_owned()
-            }
-            _ => return Err(self.err_here("expected a role name")),
-        };
-        let host = if self.peek().kind == TokenKind::UserVar {
-            tidb_mysql::to_lowercase(&self.bumped_at_name())
-        } else {
-            "%".to_string()
-        };
-        Ok(RoleIdentity { role, host })
-    }
-
-    fn parse_create_role_list(&mut self) -> PResult<Vec<RoleIdentity>> {
-        let mut roles = vec![self.parse_create_role_spec()?];
-        while self.is_op(",") {
-            self.advance();
-            roles.push(self.parse_create_role_spec()?);
-        }
-        Ok(roles)
     }
 }
 
@@ -452,22 +431,29 @@ pub(crate) fn parse_alter_user(parser: &mut Parser) -> PResult<AlterUserStmt> {
     parser.expect_kw(kw::ALTER)?;
     parser.expect_kw(kw::USER)?;
     let if_exists = parser.parse_if_exists()?;
-    let (users, user_function_auth, user_function_dual_password) =
-        if parser.is_kw(kw::USER) && parser.is_op_at(1, "(") {
-            let (auth, dual_password) = parse_user_function(parser)?;
-            (Vec::new(), auth, dual_password)
-        } else {
-            let mut users = vec![parse_user_spec(parser)?];
-            while parser.is_op(",") {
-                parser.bump();
-                users.push(parse_user_spec(parser)?);
-            }
-            (users, None, None)
-        };
-
+    if parser.is_kw(kw::USER) && parser.is_op_at(1, "(") {
+        // The current user's form ends here.
+        let (user_function_auth, user_function_dual_password) = parse_user_function(parser)?;
+        return Ok(AlterUserStmt {
+            if_exists,
+            users: Vec::new(),
+            user_function_auth,
+            user_function_dual_password,
+            tls_options: Vec::new(),
+            resource_options: Vec::new(),
+            password_options: Vec::new(),
+            comment_or_attribute: None,
+            resource_group: None,
+        });
+    }
+    let mut users = vec![parse_user_spec(parser)?];
+    while parser.is_op(",") {
+        parser.bump();
+        users.push(parse_user_spec(parser)?);
+    }
     let tls_options = if parser.is_kw(kw::REQUIRE) {
         parser.bump();
-        parse_tls_options(parser)?
+        parser.parse_require_list()?
     } else {
         Vec::new()
     };
@@ -482,15 +468,15 @@ pub(crate) fn parse_alter_user(parser: &mut Parser) -> PResult<AlterUserStmt> {
     let resource_group = if parser.is_kw(kw::RESOURCE) {
         parser.bump();
         parser.expect_kw(kw::GROUP)?;
-        Some(parse_resource_group_name(parser)?)
+        Some(parser.parse_resource_group_name()?)
     } else {
         None
     };
     Ok(AlterUserStmt {
         if_exists,
         users,
-        user_function_auth,
-        user_function_dual_password,
+        user_function_auth: None,
+        user_function_dual_password: None,
         tls_options,
         resource_options,
         password_options,
@@ -559,74 +545,51 @@ fn parse_user_function(
     Ok((Some(password), dual_password))
 }
 
-fn parse_resource_group_name(parser: &mut Parser) -> PResult<String> {
-    let token = parser.peek().clone();
-    match token.kind {
-        TokenKind::Str => {
-            parser.bump();
-            Ok(parser.decode_string(&token.text))
+impl Parser<'_> {
+    /// Go `RequireClause` after REQUIRE: NONE, SSL or X509 alone, or a list of
+    /// certificate attributes.
+    pub(crate) fn parse_require_list(&mut self) -> PResult<Vec<AlterUserTlsOption>> {
+        for (word, option) in [
+            (kw::NONE, AlterUserTlsOption::None),
+            (kw::SSL, AlterUserTlsOption::Ssl),
+            (kw::X509, AlterUserTlsOption::X509),
+        ] {
+            if self.is_kw(word) {
+                self.advance();
+                return Ok(vec![option]);
+            }
         }
-        // Go `ResourceGroupName`: an identifier or DEFAULT.
-        TokenKind::Keyword if parser.is_kw(kw::DEFAULT) || !crate::keyword_token_reserved(&token) => {
-            Ok(parser.bump().text.into_owned())
-        }
-        TokenKind::Ident => Ok(parser.bump().text.into_owned()),
-        _ => Err(parser.err_here("expected ALTER USER resource group name")),
-    }
-}
-
-fn parse_tls_options(parser: &mut Parser) -> PResult<Vec<AlterUserTlsOption>> {
-    let mut options = Vec::new();
-    loop {
-        let option = if parser.is_kw(kw::NONE) {
-            parser.bump();
-            AlterUserTlsOption::None
-        } else if parser.is_kw(kw::SSL) {
-            parser.bump();
-            AlterUserTlsOption::Ssl
-        } else if parser.is_kw(kw::X509) {
-            parser.bump();
-            AlterUserTlsOption::X509
-        } else if parser.is_kw(kw::CIPHER) {
-            parser.bump();
-            AlterUserTlsOption::Cipher(parse_tls_value(parser)?)
-        } else if parser.is_kw(kw::ISSUER) {
-            parser.bump();
-            AlterUserTlsOption::Issuer(parse_tls_value(parser)?)
-        } else if parser.is_kw(kw::SUBJECT) {
-            parser.bump();
-            AlterUserTlsOption::Subject(parse_tls_value(parser)?)
-        } else if parser.is_kw(kw::SAN) {
-            parser.bump();
-            AlterUserTlsOption::San(parse_tls_value(parser)?)
-        } else if parser.is_kw(kw::TOKEN_ISSUER) {
-            parser.bump();
-            AlterUserTlsOption::TokenIssuer(parse_tls_value(parser)?)
-        } else {
-            break;
-        };
-        let duplicate_parse_error = matches!(
-            option,
-            AlterUserTlsOption::None | AlterUserTlsOption::Ssl | AlterUserTlsOption::X509
-        ) && options.contains(&option);
-        if duplicate_parse_error {
-            return Err(parser.err_here("duplicate ALTER USER TLS option"));
-        }
-        options.push(option);
-        if parser.is_kw(kw::AND) {
-            parser.bump();
+        let mut options = Vec::new();
+        loop {
+            let attribute: fn(String) -> AlterUserTlsOption = match self.peek().keyword {
+                kw::CIPHER => AlterUserTlsOption::Cipher,
+                kw::ISSUER => AlterUserTlsOption::Issuer,
+                kw::SUBJECT => AlterUserTlsOption::Subject,
+                kw::SAN => AlterUserTlsOption::San,
+                kw::TOKEN_ISSUER => AlterUserTlsOption::TokenIssuer,
+                _ => return Err(self.err_here("expected a REQUIRE option")),
+            };
+            self.advance();
+            if self.peek().kind != TokenKind::Str {
+                return Err(self.err_here("expected a string"));
+            }
+            options.push(attribute(self.bumped_string()));
+            let another = [
+                kw::CIPHER,
+                kw::ISSUER,
+                kw::SUBJECT,
+                kw::SAN,
+                kw::TOKEN_ISSUER,
+            ]
+            .iter()
+            .any(|&word| self.is_kw(word));
+            if self.is_kw(kw::AND) {
+                self.advance();
+            } else if !another {
+                return Ok(options);
+            }
         }
     }
-    Ok(options)
-}
-
-fn parse_tls_value(parser: &mut Parser) -> PResult<String> {
-    let token = parser.peek().clone();
-    if token.kind != TokenKind::Str {
-        return Err(parser.err_here("expected TLS option string"));
-    }
-    parser.bump();
-    Ok(parser.decode_string(&token.text))
 }
 
 fn parse_resource_options(parser: &mut Parser) -> PResult<Vec<AlterUserResourceOption>> {
@@ -643,41 +606,19 @@ fn parse_resource_options(parser: &mut Parser) -> PResult<Vec<AlterUserResourceO
         None
     } {
         parser.bump();
-        let token = parser.peek().clone();
-        if token.kind != TokenKind::IntLit {
-            return Err(parser.err_here("expected resource option count"));
-        }
-        parser.bump();
-        options.push(AlterUserResourceOption {
-            kind,
-            count: token
-                .text
-                .parse::<i64>()
-                .map_err(|_| parser.err_here("resource option count out of range"))?,
-        });
+        let count = parser.parse_int64_num()?;
+        options.push(AlterUserResourceOption { kind, count });
+    }
+    if options.is_empty() {
+        return Err(parser.err_here("expected a resource option after WITH"));
+    }
+    let ignored = |option: &AlterUserResourceOption| {
+        !matches!(option.kind, AlterUserResourceKind::MaxUserConnections)
+    };
+    if options.iter().any(ignored) {
+        parser.warn_near_next(
+            "TiDB does not support WITH ConnectionOptions but MAX_USER_CONNECTIONS now, they would be parsed but ignored.",
+        );
     }
     Ok(options)
-}
-
-fn decode_auth_hex(raw: &str) -> Option<String> {
-    let digits = raw
-        .strip_prefix("0x")
-        .or_else(|| raw.strip_prefix("0X"))
-        .or_else(|| {
-            raw.strip_prefix("x'")
-                .and_then(|value| value.strip_suffix('\''))
-        })
-        .or_else(|| {
-            raw.strip_prefix("X'")
-                .and_then(|value| value.strip_suffix('\''))
-        })?;
-    if digits.len() % 2 != 0 {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(digits.len() / 2);
-    for pair in digits.as_bytes().as_chunks::<2>().0 {
-        let pair = std::str::from_utf8(pair).ok()?;
-        bytes.push(u8::from_str_radix(pair, 16).ok()?);
-    }
-    String::from_utf8(bytes).ok()
 }

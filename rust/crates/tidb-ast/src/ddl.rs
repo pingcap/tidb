@@ -14,7 +14,7 @@
 //! `CREATE`/`ALTER`/`RENAME`/`DROP TABLE` statements and their restore.
 
 use crate::expr::restore_keyword;
-use crate::util::{back_quote, escape_string_literal, push_name_path};
+use crate::util::{back_quote, double_quotes, push_name_path};
 use crate::{CiString, Expr, RestoreContext};
 use serde::{Deserialize, Serialize};
 
@@ -87,7 +87,9 @@ pub struct IndexOption {
     pub tp: i64,
     /// Index comment.
     pub comment: String,
-    /// Parser name.
+    /// `WITH PARSER`.
+    pub full_text_parser: Option<Box<crate::FullTextParserSpec>>,
+    /// The parser's name, as jobs of older servers have it.
     pub parser_name: CiString,
     /// Go `IndexVisibility` numeric value.
     pub visibility: i64,
@@ -99,6 +101,36 @@ pub struct IndexOption {
     pub secondary_engine_attr: String,
     /// On-demand columnar-replica marker.
     pub add_columnar_replica_on_demand: i64,
+}
+
+impl IndexOption {
+    /// Go `IndexOption.FillLegacyFullTextParserName`: names the parser for an
+    /// older owner of the job, which knows STANDARD and MULTILINGUAL only.
+    pub fn fill_legacy_full_text_parser_name(&mut self) {
+        use crate::index_full_text::{full_text_parser_sql_name, full_text_parser_type};
+        let Some(parser) = &self.full_text_parser else {
+            return;
+        };
+        self.parser_name = match parser.parser_type.as_str() {
+            known @ (full_text_parser_type::STANDARD_V1 | full_text_parser_type::MULTILINGUAL_V1) => {
+                CiString::from(full_text_parser_sql_name(known))
+            }
+            _ => CiString::default(),
+        };
+    }
+
+    /// The index's parser, as Go's
+    /// `IndexOption.NormalizeLegacyFullTextParserName` leaves it: a job an
+    /// older server submitted names it only.
+    #[must_use]
+    pub fn normalized_full_text_parser(&self) -> Option<std::borrow::Cow<'_, crate::FullTextParserSpec>> {
+        use std::borrow::Cow;
+        match &self.full_text_parser {
+            Some(parser) => Some(Cow::Borrowed(parser)),
+            None if self.parser_name.original().is_empty() => None,
+            None => Some(Cow::Owned(crate::FullTextParserSpec::by_sql_name(self.parser_name.original()))),
+        }
+    }
 }
 
 /// Go `ast.ColumnPosition`, as persisted in column job arguments
@@ -113,6 +145,34 @@ pub struct JobColumnPosition {
     pub tp: i64,
     /// The `AFTER` column.
     pub relative_column: Option<Box<ColumnName>>,
+}
+
+impl ColumnName {
+    /// The column a written path names.
+    #[must_use]
+    pub fn from_path(path: &[crate::Name]) -> Self {
+        let part = |from_end: usize| {
+            path.len()
+                .checked_sub(from_end)
+                .map_or_else(CiString::default, |index| CiString::from(path[index].as_str()))
+        };
+        Self {
+            schema: part(3),
+            table: part(2),
+            name: part(1),
+        }
+    }
+
+    /// The path this column is written by.
+    #[must_use]
+    pub fn to_path(&self) -> crate::NamePath {
+        [&self.schema, &self.table]
+            .into_iter()
+            .filter(|qualifier| !qualifier.original().is_empty())
+            .chain([&self.name])
+            .map(|part| part.original().to_owned())
+            .collect()
+    }
 }
 
 impl JobColumnPosition {
@@ -134,10 +194,7 @@ impl JobColumnPosition {
             },
             ColumnPosition::After(name) => Self {
                 tp: Self::AFTER,
-                relative_column: Some(Box::new(ColumnName {
-                    name: CiString::from(name.as_str()),
-                    ..ColumnName::default()
-                })),
+                relative_column: Some(Box::new(ColumnName::from_path(name))),
             },
         }
     }
@@ -147,7 +204,7 @@ impl JobColumnPosition {
     pub fn to_statement(&self) -> ColumnPosition {
         match (self.tp, &self.relative_column) {
             (Self::FIRST, _) => ColumnPosition::First,
-            (Self::AFTER, Some(column)) => ColumnPosition::After(column.name.original().to_owned()),
+            (Self::AFTER, Some(column)) => ColumnPosition::After(column.to_path()),
             _ => ColumnPosition::Default,
         }
     }
@@ -176,7 +233,7 @@ pub use table_option::{
 // future work on one form cannot accidentally reuse the other's target type.
 #[path = "ddl/create_split.rs"]
 mod create_split;
-pub use create_split::{CreateTableSplit, CreateTableSplitTarget};
+pub use create_split::CreateTableSplit;
 
 // The CREATE TABLE envelope owns the statement-level ordering contract while
 // its elements remain in their own shared leaves.
@@ -215,55 +272,6 @@ pub use index::{
 mod create_view;
 pub use create_view::{AlterViewStmt, CreateViewStmt};
 
-/// The non-default `ALGORITHM` characteristic of a standalone `DROP INDEX`.
-///
-/// Go stores `DEFAULT` too, but its restore omits it. Keeping only visible
-/// alternatives makes that canonicalization structural rather than a
-/// conditional at every restore site.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DropIndexAlgorithm {
-    /// `ALGORITHM = INPLACE`.
-    Inplace,
-    /// `ALGORITHM = COPY`.
-    Copy,
-    /// `ALGORITHM = INSTANT`.
-    Instant,
-}
-
-impl DropIndexAlgorithm {
-    fn restore(self) -> &'static str {
-        match self {
-            Self::Inplace => "INPLACE",
-            Self::Copy => "COPY",
-            Self::Instant => "INSTANT",
-        }
-    }
-}
-
-/// The non-default `LOCK` characteristic of a standalone `DROP INDEX`.
-///
-/// As with [`DropIndexAlgorithm`], Go's `DEFAULT` value is deliberately
-/// represented by absence because `ast.DropIndexStmt.Restore` omits it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DropIndexLock {
-    /// `LOCK = NONE`.
-    None,
-    /// `LOCK = SHARED`.
-    Shared,
-    /// `LOCK = EXCLUSIVE`.
-    Exclusive,
-}
-
-impl DropIndexLock {
-    fn restore(self) -> &'static str {
-        match self {
-            Self::None => "NONE",
-            Self::Shared => "SHARED",
-            Self::Exclusive => "EXCLUSIVE",
-        }
-    }
-}
-
 /// A standalone `DROP INDEX [IF EXISTS] name ON table` statement.
 ///
 /// This mirrors Go's `ast.DropIndexStmt` / `IndexLockAndAlgorithm` boundary:
@@ -283,10 +291,8 @@ pub struct DropIndexStmt {
     pub name: String,
     /// The table that owns the index.
     pub table: crate::NamePath,
-    /// The optional non-default online DDL algorithm.
-    pub algorithm: Option<DropIndexAlgorithm>,
-    /// The optional non-default online DDL lock mode.
-    pub lock: Option<DropIndexLock>,
+    /// The online DDL algorithm and lock mode.
+    pub online: IndexOnlineDdl,
 }
 
 impl DropIndexStmt {
@@ -298,13 +304,9 @@ impl DropIndexStmt {
         out.push_str(&back_quote(&self.name));
         out.push_str(" ON ");
         push_name_path(out, &self.table);
-        if let Some(algorithm) = self.algorithm {
-            out.push_str(" ALGORITHM = ");
-            out.push_str(algorithm.restore());
-        }
-        if let Some(lock) = self.lock {
-            out.push_str(" LOCK = ");
-            out.push_str(lock.restore());
+        if self.online != IndexOnlineDdl::default() {
+            out.push(' ');
+            self.online.restore_into(out);
         }
     }
 
@@ -318,13 +320,9 @@ impl DropIndexStmt {
         out.push_str(&back_quote(&self.name));
         out.push_str(" ON ");
         push_name_path(out, &self.table);
-        if let Some(algorithm) = self.algorithm {
-            out.push_str(" ALGORITHM = ");
-            out.push_str(algorithm.restore());
-        }
-        if let Some(lock) = self.lock {
-            out.push_str(" LOCK = ");
-            out.push_str(lock.restore());
+        if self.online != IndexOnlineDdl::default() {
+            out.push(' ');
+            self.online.restore_into(out);
         }
     }
 }
@@ -412,12 +410,17 @@ impl DropTableStmt {
 pub enum IndexPart {
     /// A named column with an optional prefix length and descending order.
     Column {
+        /// The table, and database, written before the column. Go keeps and
+        /// restores them but DDL reads the column's name alone.
+        qualifier: crate::NamePath,
         /// Column identifier.
         name: String,
         /// Parsed prefix length. Go restores zero as absent.
         prefix_len: Option<i64>,
         /// Descending sort direction.
         desc: bool,
+        /// The parsers a FULLTEXT index's column names itself.
+        parsers: Vec<crate::FullTextParserSpec>,
     },
     /// A parenthesized functional or multi-valued expression.
     Expr {
@@ -440,10 +443,16 @@ impl IndexPart {
     pub(crate) fn restore_into(&self, out: &mut String) {
         match self {
             Self::Column {
+                qualifier,
                 name,
                 prefix_len,
                 desc,
+                parsers,
             } => {
+                for part in qualifier {
+                    out.push_str(&back_quote(part));
+                    out.push('.');
+                }
                 out.push_str(&back_quote(name));
                 if let Some(prefix_len) = prefix_len.filter(|prefix_len| *prefix_len > 0) {
                     out.push('(');
@@ -452,6 +461,16 @@ impl IndexPart {
                 }
                 if *desc {
                     out.push_str(" DESC");
+                }
+                if !parsers.is_empty() {
+                    out.push_str(" WITH (");
+                    for (index, parser) in parsers.iter().enumerate() {
+                        if index > 0 {
+                            out.push_str(", ");
+                        }
+                        parser.restore_into(out);
+                    }
+                    out.push(')');
                 }
             }
             Self::Expr { expr, desc } => {
@@ -826,7 +845,7 @@ impl AttributesSpec {
         match &self.attributes {
             Some(attributes) => {
                 out.push('\'');
-                out.push_str(&escape_string_literal(attributes));
+                out.push_str(&double_quotes(attributes));
                 out.push('\'');
             }
             None => out.push_str("DEFAULT"),
@@ -873,7 +892,7 @@ impl StatsOptionsSpec {
         match &self.options {
             Some(options) => {
                 out.push('\'');
-                out.push_str(&escape_string_literal(options));
+                out.push_str(&double_quotes(options));
                 out.push('\'');
             }
             None => out.push_str("DEFAULT"),
@@ -903,12 +922,12 @@ impl AlterTableAction {
                 ))
     }
 
-    /// Go joins terminal partition replacement/removal and affinity-policy specs
-    /// with whitespace rather than the ordinary comma separator.
+    /// The specifications Go writes after a space rather than a comma.
     fn uses_space_separator(&self) -> bool {
         matches!(
             self,
             Self::SetAffinityPolicy { .. }
+                | Self::TablespaceImport(_)
                 | Self::Partition(
                     AlterPartitionAction::RemovePartitioning
                         | AlterPartitionAction::Repartition(_)
@@ -1023,7 +1042,7 @@ impl AlterTableAction {
                         out.push_str("IF EXISTS ");
                     });
                 }
-                out.push_str(&back_quote(name));
+                push_name_path(out, name);
             }
             AlterTableAction::DropPrimaryKey(action) => action.restore_into(out),
             AlterTableAction::DropIndex { name, if_exists } => {
@@ -1068,7 +1087,11 @@ impl AlterTableAction {
                 match &action.default_value {
                     Some(default_value) => {
                         out.push_str(" SET DEFAULT ");
+                        // Go writes everything but a literal in parentheses.
+                        let signed = matches!(default_value, Expr::Unary(..));
+                        out.push_str(if signed { "(" } else { "" });
                         default_value.restore_into(out);
+                        out.push_str(if signed { ")" } else { "" });
                     }
                     None => out.push_str(" DROP DEFAULT"),
                 }
@@ -1247,7 +1270,7 @@ impl AlterTableAction {
                     if index > 0 {
                         out.push_str(", ");
                     }
-                    out.push_str(&back_quote(column));
+                    crate::util::push_name_path(out, column);
                 }
                 out.push(')');
             }
@@ -1286,7 +1309,7 @@ impl AlterTableAction {
                             out.push_str(", ");
                         }
                         out.push('\'');
-                        out.push_str(&escape_string_literal(label));
+                        out.push_str(&double_quotes(label));
                         out.push('\'');
                     }
                 }
@@ -1362,8 +1385,8 @@ pub enum AlterTableAction {
         name: String,
         /// Cardinality, dependency, or correlation.
         stats_type: crate::ExtendedStatsType,
-        /// Unqualified column names in source order.
-        columns: Vec<String>,
+        /// Column names in source order.
+        columns: Vec<crate::NamePath>,
     },
     /// `DROP STATS_EXTENDED [IF EXISTS] name`.
     DropStatistics {
@@ -1416,7 +1439,7 @@ pub enum AlterTableAction {
         /// Whether Go parsed `IF EXISTS` for this individual column spec.
         if_exists: bool,
         /// The column to remove.
-        name: String,
+        name: crate::NamePath,
     },
     /// `DROP PRIMARY KEY`. This remains a separate payload-free Go action,
     /// not a synthetic secondary-index removal.
@@ -1641,7 +1664,7 @@ pub enum ColumnPosition {
     /// `FIRST`: inserted as the new first column.
     First,
     /// `AFTER col`: inserted immediately after the named column.
-    After(String),
+    After(crate::NamePath),
 }
 
 impl ColumnPosition {
@@ -1665,7 +1688,7 @@ pub(crate) fn push_column_position(out: &mut String, position: &ColumnPosition) 
         ColumnPosition::First => out.push_str(" FIRST"),
         ColumnPosition::After(col) => {
             out.push_str(" AFTER ");
-            out.push_str(&back_quote(col));
+            push_name_path(out, col);
         }
     }
 }
@@ -1724,58 +1747,6 @@ impl TableConstraint {
 
 // BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
 
-impl crate::Visitable for DropIndexAlgorithm {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Inplace => {}
-            Self::Copy => {}
-            Self::Instant => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::Inplace => {}
-            Self::Copy => {}
-            Self::Instant => {}
-        }
-        visitor.leave(self)
-    }
-}
-
-impl crate::Visitable for DropIndexLock {
-    fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::None => {}
-            Self::Shared => {}
-            Self::Exclusive => {}
-        }
-        visitor.leave(self)
-    }
-
-    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
-        if visitor.enter(self) {
-            return visitor.leave(self);
-        }
-        match self {
-            Self::None => {}
-            Self::Shared => {}
-            Self::Exclusive => {}
-        }
-        visitor.leave(self)
-    }
-}
-
 impl crate::Visitable for DropIndexStmt {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
@@ -1786,25 +1757,16 @@ impl crate::Visitable for DropIndexStmt {
             if_exists,
             name,
             table,
-            algorithm,
-            lock,
+            online,
         } = self;
-        if let Some(value) = algorithm.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = lock.as_mut() {
-            if !crate::Visitable::accept(value, visitor) {
-                return false;
-            }
+        if !crate::Visitable::accept(online, visitor) {
+            return false;
         }
         let _ = is_hypo;
         let _ = if_exists;
         let _ = name;
         let _ = table;
-        let _ = algorithm;
-        let _ = lock;
+        let _ = online;
         visitor.leave(self)
     }
 
@@ -1817,25 +1779,16 @@ impl crate::Visitable for DropIndexStmt {
             if_exists,
             name,
             table,
-            algorithm,
-            lock,
+            online,
         } = self;
-        if let Some(value) = algorithm.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
-        }
-        if let Some(value) = lock.as_ref() {
-            if !crate::Visitable::accept_ref(value, visitor) {
-                return false;
-            }
+        if !crate::Visitable::accept_ref(online, visitor) {
+            return false;
         }
         let _ = is_hypo;
         let _ = if_exists;
         let _ = name;
         let _ = table;
-        let _ = algorithm;
-        let _ = lock;
+        let _ = online;
         visitor.leave(self)
     }
 }
@@ -1931,10 +1884,14 @@ impl crate::Visitable for IndexPart {
         }
         match self {
             Self::Column {
+                qualifier,
                 name,
                 prefix_len,
                 desc,
+                parsers,
             } => {
+                let _ = parsers;
+                let _ = qualifier;
                 let _ = name;
                 let _ = prefix_len;
                 let _ = desc;
@@ -1956,10 +1913,14 @@ impl crate::Visitable for IndexPart {
         }
         match self {
             Self::Column {
+                qualifier,
                 name,
                 prefix_len,
                 desc,
+                parsers,
             } => {
+                let _ = parsers;
+                let _ = qualifier;
                 let _ = name;
                 let _ = prefix_len;
                 let _ = desc;
@@ -2987,7 +2948,8 @@ impl crate::Visitable for TableConstraint {
 
 #[cfg(test)]
 mod tests {
-    use super::{DropIndexAlgorithm, DropIndexLock, DropIndexStmt};
+    use super::DropIndexStmt;
+    use crate::{IndexAlgorithm, IndexLock, IndexOnlineDdl};
 
     fn restore(statement: DropIndexStmt) -> String {
         let mut sql = String::new();
@@ -3003,8 +2965,10 @@ mod tests {
                 if_exists: true,
                 name: "idx`name".to_owned(),
                 table: crate::name_path(["app", "orders"]),
-                algorithm: Some(DropIndexAlgorithm::Inplace),
-                lock: Some(DropIndexLock::Exclusive),
+                online: IndexOnlineDdl {
+                    algorithm: Some(IndexAlgorithm::Inplace),
+                    lock: Some(IndexLock::Exclusive),
+                },
             }),
             "DROP INDEX IF EXISTS `idx``name` ON `app`.`orders` ALGORITHM = INPLACE LOCK = EXCLUSIVE"
         );
@@ -3014,8 +2978,10 @@ mod tests {
                 if_exists: false,
                 name: "idx".to_owned(),
                 table: crate::name_path(["t"]),
-                algorithm: None,
-                lock: Some(DropIndexLock::Shared),
+                online: IndexOnlineDdl {
+                    algorithm: None,
+                    lock: Some(IndexLock::Shared),
+                },
             }),
             "DROP INDEX `idx` ON `t` LOCK = SHARED"
         );

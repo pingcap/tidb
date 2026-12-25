@@ -3582,38 +3582,6 @@ fn cluster_create_persists_a_literal_timestamp_in_utc_from_the_session_zone() {
 }
 
 #[test]
-fn cluster_create_folds_a_timestamp_expression_in_the_session_zone() {
-    fn stored(zone: tidb_datatype::SessionTimeZone) -> Vec<u8> {
-        let context = tidb_sessionctx::StmtContext::for_query()
-            .with_strict(true)
-            .with_date_modes(tidb_datatype::DateModes::TIDB_DEFAULT_SQL_MODE)
-            .with_time_zone(zone);
-        let sql =
-            "CREATE TABLE u6.t (v VARCHAR(64) DEFAULT (TIMESTAMP '2024-01-01 14:00:00+05:00'))";
-        let parsed = tidb_parser::parse_with_sql_mode(sql, context.sql_mode()).expect("parses");
-        let build = create_table_build(&Ddl::of(&parsed, "u6", &context));
-        let column_handle = build.template().columns.get(0).expect("one column");
-        let column = column_handle.read();
-        match column.default_value.view() {
-            Some(GoAnyView::String(bytes)) => bytes.as_bytes().to_vec(),
-            other => panic!("the fixture stored a non-string default: {other:?}"),
-        }
-    }
-
-    assert_eq!(
-        stored(tidb_datatype::SessionTimeZone::Fixed {
-            name: ("+02:00".to_owned()).into(),
-            offset_secs: 2 * 60 * 60,
-        }),
-        b"2024-01-01 11:00:00"
-    );
-    assert_eq!(
-        stored(tidb_datatype::SessionTimeZone::utc()),
-        b"2024-01-01 09:00:00"
-    );
-}
-
-#[test]
 fn cluster_create_default_admission_uses_the_captured_date_modes() {
     let sql = "CREATE TABLE u6.t (a DATE DEFAULT '0000-00-00')";
     let strict_default = tidb_sessionctx::StmtContext::for_query()

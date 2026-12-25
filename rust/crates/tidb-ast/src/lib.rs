@@ -63,6 +63,15 @@ impl NamePath {
         self.0.push(part.into());
     }
 
+    /// Appends the part after a `.`. An empty qualifier qualifies nothing, as
+    /// Go's empty `Schema` and `Table`.
+    pub fn qualify(&mut self, part: impl Into<Name>) {
+        if self.0.last().is_some_and(|qualifier| qualifier.is_empty()) {
+            self.0.pop();
+        }
+        self.0.push(part.into());
+    }
+
     /// Removes and returns the last part.
     pub fn pop(&mut self) -> Option<Name> {
         self.0.pop()
@@ -224,6 +233,8 @@ mod expr;
 #[path = "stmt/flush.rs"]
 mod flush;
 mod format;
+/// Go `index_full_text.go`.
+pub mod index_full_text;
 mod label;
 pub use label::RECOMMEND_INDEX_STMT_LABEL;
 #[path = "stmt/load_data.rs"]
@@ -280,6 +291,10 @@ pub use binding::{
     };
 pub use brie::{BrieKind, BrieOption, BrieOptionLevel, BrieOptionValue, BrieStmt};
 pub use ddl::*;
+pub use index_full_text::{
+    FullTextIndexPartSpecification, FullTextNgramParserParams, FullTextParserSpec,
+    FullTextPathHierarchyParserParams,
+};
 pub use ddl_stmt::{
     DatabaseOption, DdlStmt, FlashbackDatabaseStmt, FlashbackTableStmt, FlashbackToTimestampStmt,
     OptimizeTableStmt, RecoverTableStmt, RenameUserPair, RepairTableStmt, TableLock,

@@ -497,7 +497,7 @@ fn build_alter_table_spec<S: MetaSnapshot>(
                 &(schema),
                 &(table),
                 &(*if_exists),
-                &(name.clone()),
+                &name.last().map(ToString::to_string).unwrap_or_default(),
                 &(context.allow_remove_auto_inc()),
                 context.as_ref(),
             )
@@ -978,6 +978,7 @@ fn create_index_from_constraint<S: MetaSnapshot>(
         IndexConstraintKind::Fulltext => tidb_ast::IndexKind::Fulltext,
         IndexConstraintKind::Vector => tidb_ast::IndexKind::Vector,
         IndexConstraintKind::Columnar => tidb_ast::IndexKind::Columnar,
+        IndexConstraintKind::Spatial => tidb_ast::IndexKind::Spatial,
     };
     // go's `ADD PRIMARY KEY` has a FIXED reserved name (`PRIMARY`); any
     // other anonymous index stays unnamed here, and the plan names it with
@@ -1262,7 +1263,7 @@ pub(crate) fn add_materialized_view_log_columns<S: MetaSnapshot>(
     reorg_store: crate::reorg_util::ReorgStore<'_>,
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-    let position = after.map_or(tidb_ast::ColumnPosition::First, |after| tidb_ast::ColumnPosition::After(after.to_owned()));
+    let position = after.map_or(tidb_ast::ColumnPosition::First, |after| tidb_ast::ColumnPosition::After([after].into()));
     let (schema, mlog) = (schema.to_owned(), mlog.to_owned());
     let add = |snapshot: &mut S, base: &tidb_model::ColumnInfo| {
         let field_type = tidb_ddl_build::materialized_view::field_type_for_materialized_view_log_column(base);

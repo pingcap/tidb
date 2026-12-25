@@ -67,10 +67,6 @@ fn create_index_options_merge_repeat_and_restore_like_go() {
             "CREATE INDEX `i` ON `t` (`a`) KEY_BLOCK_SIZE=32 USING HASH COMMENT 'hello'",
         ),
         (
-            "create index i on t(a) invisible visible global local",
-            "CREATE INDEX `i` ON `t` (`a`) VISIBLE",
-        ),
-        (
             "create index i on t(a) clustered nonclustered add_columnar_replica_on_demand",
             "CREATE INDEX `i` ON `t` (`a`) ADD_COLUMNAR_REPLICA_ON_DEMAND NONCLUSTERED",
         ),

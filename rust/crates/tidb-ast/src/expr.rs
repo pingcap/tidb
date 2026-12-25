@@ -1396,9 +1396,6 @@ fn format_cast(cast: &CastExpr, out: &mut String) {
     }
 }
 
-/// Restores a qualified name path (`a`, `t.a`, ...), back-quoting each
-/// part. Shared by [`Expr::Column`] and [`Expr::MatchAgainst`]'s own column
-/// list, which has the exact same shape.
 /// Restores a Go `ColumnName` path under `RestoreWithoutSchemaName` and
 /// `RestoreWithoutTableName`. The parser's paths have one (`col`), two
 /// (`table.col`), or three (`schema.table.col`) components; preserving that
@@ -1407,7 +1404,7 @@ fn format_cast(cast: &CastExpr, out: &mut String) {
 ///
 /// Go writes no schema for a column whose table is a CTE in scope
 /// (`!ctx.IsCTETableName(n.Table.L)`): a CTE belongs to no database.
-fn restore_path_with_context<S: AsRef<str>>(path: &[S], out: &mut String, context: &RestoreContext) {
+pub(crate) fn restore_path_with_context<S: AsRef<str>>(path: &[S], out: &mut String, context: &RestoreContext) {
     let flags = context.flags();
     let without_schema = flags.contains(RestoreFlags::WITHOUT_SCHEMA_NAME)
         || matches!(path, [_, table, _] if context.is_cte_table_name(table.as_ref()));

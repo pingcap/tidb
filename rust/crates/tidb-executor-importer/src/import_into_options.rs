@@ -191,7 +191,7 @@ pub(crate) fn validate_import_into_options_with_cloud_storage(stmt: &ImportIntoS
                 .map_or_else(|| "auto".to_owned(), str::to_ascii_lowercase),
             Some(path.as_str()),
         ),
-        ImportSource::Select { .. } => ("auto".to_owned(), None),
+        ImportSource::Select(_) => ("auto".to_owned(), None),
     };
 
     let mut specified: Vec<&LoadDataOption> = Vec::with_capacity(stmt.options.len());
@@ -355,7 +355,7 @@ pub(crate) fn check_field_params(stmt: &ImportIntoStmt) -> Result<(), DriverErro
             format.as_deref().map_or_else(|| "auto".to_owned(), str::to_ascii_lowercase),
             Some(path.as_str()),
         ),
-        ImportSource::Select { .. } => ("auto".to_owned(), None),
+        ImportSource::Select(_) => ("auto".to_owned(), None),
     };
     if let Some("") = path {
         return Err(code(

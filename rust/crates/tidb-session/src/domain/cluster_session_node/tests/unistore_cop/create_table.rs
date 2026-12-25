@@ -128,28 +128,12 @@ fn binary_column_zero_pads_to_its_length() {
     assert_eq!(q(&mut tk, "SELECT HEX(b), HEX(vb) FROM tb"), [["616200", "6162"]]);
 }
 
-/// The column half of Go `TestGeometryColumnNotSupported`
-/// (`pkg/ddl/db_integration_test.go`).
-#[test]
-fn a_geometry_column_is_not_supported() {
-    let (stack, _users) = cop_backed_stack();
-    let mut tk = session(&stack, 1);
-    exec_all(&mut tk, &["use test", "create table t1 (a int, b int)"]);
-    for tp in [
-        "geometry", "point", "linestring", "polygon", "multipoint", "multilinestring",
-        "multipolygon", "geometrycollection", "geomcollection",
-    ] {
-        for sql in [
-            format!("create table t (a int, g {tp})"),
-            format!("alter table t1 add column g {tp}"),
-            format!("alter table t1 modify column a {tp}"),
-        ] {
-            let refused = error(&mut tk, &sql);
-            assert_eq!(
-                (refused.code, refused.message.as_str()),
-                (1235, "This version of TiDB doesn't yet support 'geometry columns'"),
-                "{sql}"
-            );
-        }
-    }
+go_answers! { "grammar_answers_go.txt":
+    /// Go `TestGeometryColumnNotSupported` (`pkg/ddl/db_integration_test.go`)
+    /// and the spatial rows of `TestValidator` (`preprocess_test.go`).
+    geometry_columns,
+    statistics_extended_columns,
+    words_added_to_the_grammar,
+    binary_password_hashes,
+    empty_foreign_key_names,
 }

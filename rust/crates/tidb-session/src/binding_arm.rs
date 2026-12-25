@@ -145,29 +145,19 @@ impl Session {
         }
     }
 
-    /// Go `checkBindingValidation`'s effect: the hinted statement must plan
-    /// against the current catalog. Go reaches it through `EXPLAIN
-    /// FORMAT='hint'`; this runs the same planner entry `EXPLAIN` runs.
+    /// Go `checkBindingValidation`: `EXPLAIN FORMAT='hint'` of the hinted
+    /// statement, planned without bindings.
     pub(crate) fn validate_binding_statement(&mut self, hinted: &Stmt) -> Result<(), DriverError> {
-        let Stmt::Query(query) = hinted else {
-            return Ok(());
+        let explain = tidb_ast::ExplainStmt {
+            analyze: false,
+            format: "hint".to_owned(),
+            target: tidb_ast::ExplainTarget::Statement(Box::new(hinted.clone())),
         };
-        let tidb_ast::QueryStmt::Select(select) = query.as_ref() else {
-            return Ok(());
-        };
-        let current_db = self.vars.current_db.clone();
-        let ctx = self.statement_context(false);
-        let select = select.clone();
-        self.with_catalog_retrieving(&ctx, |catalog| {
-            tidb_executor::explain_select_stmt(
-                &select,
-                catalog,
-                &current_db,
-                &ctx,
-                tidb_sessionctx::explain_format::ExplainFormat::Brief,
-            )
-            .map(|_| ())
-        })
+        let use_plan_baselines = self.vars.use_plan_baselines();
+        self.vars.set_use_plan_baselines(false);
+        let explained = tidb_executor::compiler::ExplainCompile::explain_stmt(self, &explain);
+        self.vars.set_use_plan_baselines(use_plan_baselines);
+        explained.map(|_| ())
     }
 
     /// Plans `query` the way the planner hooks of `EXPLAIN EXPLORE` do

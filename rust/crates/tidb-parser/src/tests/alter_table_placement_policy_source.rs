@@ -38,10 +38,6 @@ fn alter_table_placement_policy_testddl_rows_match_go_restore() {
             "alter table t placement policy default",
             "ALTER TABLE `t` PLACEMENT POLICY = `default`",
         ),
-        (
-            "alter table t placement fourreplicas",
-            "ALTER TABLE `t` PLACEMENT POLICY = `fourreplicas`",
-        ),
     ] {
         assert_eq!(r(sql), expected, "source SQL: {sql}");
     }

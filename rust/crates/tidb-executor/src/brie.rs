@@ -474,7 +474,6 @@ pub fn build_brie(
             V::Level(tidb_ast::BrieOptionLevel::Off) => 0,
             V::Level(tidb_ast::BrieOptionLevel::Required) => 1,
             V::Level(tidb_ast::BrieOptionLevel::Optional) => 2,
-            V::Level(tidb_ast::BrieOptionLevel::Other(n)) => *n,
             _ => 0,
         };
         let text = match &option.value {

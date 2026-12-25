@@ -18,17 +18,9 @@ use tidb_ast::{
     AlterPlacementPolicyStmt, CreatePlacementPolicyStmt, DdlStmt, DropPlacementPolicyStmt,
     PlacementOption,
 };
-use tidb_lexer::TokenKind;
 use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
-
-type StringOptionConstructor = fn(String) -> PlacementOption;
-
-struct CountOptionSpec {
-    constructor: fn(u64) -> PlacementOption,
-    must_be_positive: bool,
-}
 
 impl<'sql> Parser<'sql> {
     pub(crate) fn is_placement_policy_source_statement(&self) -> bool {
@@ -105,90 +97,78 @@ impl<'sql> Parser<'sql> {
     }
 
     pub(crate) fn parse_placement_policy_name(&mut self) -> PResult<String> {
-        self.parse_ident_like_name()
+        self.parse_identifier()
+    }
+
+    /// Go `PlacementPolicyOption`: the policy, a name, a string or `DEFAULT`
+    /// as written.
+    pub(crate) fn parse_placement_policy_option(&mut self) -> PResult<String> {
+        self.expect_kw(kw::PLACEMENT)?;
+        self.expect_kw(kw::POLICY)?;
+        if self.is_kw(kw::SET) {
+            self.advance();
+            if !self.is_kw(kw::DEFAULT) {
+                return Err(self.err_here("expected DEFAULT after PLACEMENT POLICY SET"));
+            }
+        } else {
+            self.accept_eq();
+        }
+        if self.is_kw(kw::DEFAULT) {
+            Ok(self.bump().text.into_owned())
+        } else {
+            self.parse_string_name()
+        }
     }
 
     fn parse_placement_options(&mut self) -> PResult<Vec<PlacementOption>> {
         let mut options = Vec::new();
+        // Go `PlacementOptionList` holds at least one option: an ALTER with
+        // none would erase every setting of the policy.
+        let mut required = true;
         while let Some(option) = self.parse_placement_option()? {
             options.push(option);
-            if self.is_op(",") {
+            required = self.is_op(",");
+            if required {
                 self.advance();
             }
         }
-        // Go `parser.y`'s `PlacementOptionList` holds at least one option: an
-        // ALTER with none would erase every setting of the policy.
-        if options.is_empty() {
+        if required {
             return Err(self.err_here("expected a placement option"));
         }
         Ok(options)
     }
 
+    /// Go `DirectPlacementOption`.
     pub(crate) fn parse_placement_option(&mut self) -> PResult<Option<PlacementOption>> {
-        if self.peek().kind != TokenKind::Keyword {
-            return Ok(None);
-        }
-        let name = self.peek().text.to_ascii_uppercase();
-        let string_constructor: Option<StringOptionConstructor> = match name.as_str() {
-            "PRIMARY_REGION" => Some(PlacementOption::PrimaryRegion),
-            "REGIONS" => Some(PlacementOption::Regions),
-            "SCHEDULE" => Some(PlacementOption::Schedule),
-            "CONSTRAINTS" => Some(PlacementOption::Constraints),
-            "LEADER_CONSTRAINTS" => Some(PlacementOption::LeaderConstraints),
-            "FOLLOWER_CONSTRAINTS" => Some(PlacementOption::FollowerConstraints),
-            "VOTER_CONSTRAINTS" => Some(PlacementOption::VoterConstraints),
-            "LEARNER_CONSTRAINTS" => Some(PlacementOption::LearnerConstraints),
-            "SURVIVAL_PREFERENCES" => Some(PlacementOption::SurvivalPreferences),
+        let string: Option<fn(String) -> PlacementOption> = match self.peek().keyword {
+            kw::PRIMARY_REGION => Some(PlacementOption::PrimaryRegion),
+            kw::REGIONS => Some(PlacementOption::Regions),
+            kw::SCHEDULE => Some(PlacementOption::Schedule),
+            kw::CONSTRAINTS => Some(PlacementOption::Constraints),
+            kw::LEADER_CONSTRAINTS => Some(PlacementOption::LeaderConstraints),
+            kw::FOLLOWER_CONSTRAINTS => Some(PlacementOption::FollowerConstraints),
+            kw::VOTER_CONSTRAINTS => Some(PlacementOption::VoterConstraints),
+            kw::LEARNER_CONSTRAINTS => Some(PlacementOption::LearnerConstraints),
+            kw::SURVIVAL_PREFERENCES => Some(PlacementOption::SurvivalPreferences),
             _ => None,
         };
-        if let Some(constructor) = string_constructor {
+        if let Some(option) = string {
             self.advance();
-            if self.is_op("=") {
-                self.advance();
-            }
-            let token = self.peek().clone();
-            if token.kind != TokenKind::Str {
-                return Err(self.err_here("expected a string placement option value"));
-            }
-            self.advance();
-            let value = self.decode_string(&token.text);
-            return Ok(Some(constructor(value)));
+            self.accept_eq();
+            return self.parse_string_lit().map(|value| Some(option(value)));
         }
-
-        let count_constructor: Option<CountOptionSpec> = match name.as_str() {
-            "FOLLOWERS" => Some(CountOptionSpec {
-                constructor: PlacementOption::Followers,
-                must_be_positive: true,
-            }),
-            "VOTERS" => Some(CountOptionSpec {
-                constructor: PlacementOption::Voters,
-                must_be_positive: false,
-            }),
-            "LEARNERS" => Some(CountOptionSpec {
-                constructor: PlacementOption::Learners,
-                must_be_positive: false,
-            }),
-            _ => None,
-        };
-        let Some(spec) = count_constructor else {
-            return Ok(None);
+        let option: fn(u64) -> PlacementOption = match self.peek().keyword {
+            kw::FOLLOWERS => PlacementOption::Followers,
+            kw::VOTERS => PlacementOption::Voters,
+            kw::LEARNERS => PlacementOption::Learners,
+            _ => return Ok(None),
         };
         self.advance();
-        if self.is_op("=") {
-            self.advance();
+        self.accept_eq();
+        let option = option(self.parse_length_num()?);
+        if option == PlacementOption::Followers(0) {
+            return Err(self.err_action("FOLLOWERS must be positive"));
         }
-        let token = self.peek().clone();
-        if token.kind != TokenKind::IntLit {
-            return Err(self.err_here("expected an unsigned placement replica count"));
-        }
-        self.advance();
-        let value = token
-            .text
-            .parse()
-            .map_err(|_| self.err_here("placement replica count is out of range"))?;
-        if spec.must_be_positive && value == 0 {
-            return Err(self.err_here("FOLLOWERS must be positive"));
-        }
-        Ok(Some((spec.constructor)(value)))
+        Ok(Some(option))
     }
 }

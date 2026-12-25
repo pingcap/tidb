@@ -131,3 +131,68 @@ pub fn str_to_type(label: &str) -> FieldTypeCode {
         _ => FieldTypeCode::Unspecified,
     }
 }
+
+/// Go `GeometryType`: the subtype of a `TypeGeometry` field, the kind of
+/// geometry a column accepts. The values are the OGC WKB geometry type codes.
+/// They are persisted in the table schema, so they must not change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum GeometryType {
+    /// GEOMETRY, which accepts any subtype.
+    Geometry = 0,
+    /// POINT.
+    Point = 1,
+    /// LINESTRING.
+    LineString = 2,
+    /// POLYGON.
+    Polygon = 3,
+    /// MULTIPOINT.
+    MultiPoint = 4,
+    /// MULTILINESTRING.
+    MultiLineString = 5,
+    /// MULTIPOLYGON.
+    MultiPolygon = 6,
+    /// GEOMETRYCOLLECTION, also spelled GEOMCOLLECTION.
+    GeometryCollection = 7,
+}
+
+impl GeometryType {
+    /// Every subtype, at the index of its code.
+    const ALL: [Self; 8] = [
+        Self::Geometry,
+        Self::Point,
+        Self::LineString,
+        Self::Polygon,
+        Self::MultiPoint,
+        Self::MultiLineString,
+        Self::MultiPolygon,
+        Self::GeometryCollection,
+    ];
+
+    pub(super) fn from_wkb_code(code: u8) -> Self {
+        Self::ALL.get(usize::from(code)).copied().unwrap_or(Self::Geometry)
+    }
+
+    /// The type name as MySQL prints it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Geometry => "geometry",
+            Self::Point => "point",
+            Self::LineString => "linestring",
+            Self::Polygon => "polygon",
+            Self::MultiPoint => "multipoint",
+            Self::MultiLineString => "multilinestring",
+            Self::MultiPolygon => "multipolygon",
+            Self::GeometryCollection => "geomcollection",
+        }
+    }
+
+    /// The subtype that [`Self::name`] prints as `name`, in any case.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|geometry| geometry.name().eq_ignore_ascii_case(name))
+    }
+}

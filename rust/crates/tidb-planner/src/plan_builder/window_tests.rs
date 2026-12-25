@@ -430,7 +430,7 @@ fn test_an_extension_may_not_add_its_own_partitioning() {
         WindowDef {
             base: None,
             spec: WindowSpec {
-                partition_by: vec![Expr::Column(tidb_ast::name_path(["a"]))],
+                partition_by: vec![OrderItem { expr: Expr::Column(tidb_ast::name_path(["a"])), desc: false }],
                 ..WindowSpec::default()
             },
         },
@@ -438,7 +438,7 @@ fn test_an_extension_may_not_add_its_own_partitioning() {
     let mut extension = WindowDef {
         base: Some("w".to_owned()),
         spec: WindowSpec {
-            partition_by: vec![Expr::Column(tidb_ast::name_path(["b"]))],
+            partition_by: vec![OrderItem { expr: Expr::Column(tidb_ast::name_path(["b"])), desc: false }],
             ..WindowSpec::default()
         },
     };
@@ -453,7 +453,7 @@ fn test_merge_inherits_partitioning_and_clears_the_reference() {
         WindowDef {
             base: None,
             spec: WindowSpec {
-                partition_by: vec![Expr::Column(tidb_ast::name_path(["a"]))],
+                partition_by: vec![OrderItem { expr: Expr::Column(tidb_ast::name_path(["a"])), desc: false }],
                 order_by: vec![OrderItem {
                     expr: Expr::Column(tidb_ast::name_path(["b"])),
                     desc: true,
@@ -936,7 +936,7 @@ fn test_spec_equal_matches_gos_nil_arms() {
     let other = WindowDef {
         base: None,
         spec: WindowSpec {
-            partition_by: vec![Expr::Column(tidb_ast::name_path(["a"]))],
+            partition_by: vec![OrderItem { expr: Expr::Column(tidb_ast::name_path(["a"])), desc: false }],
             ..WindowSpec::default()
         },
     };
@@ -950,7 +950,7 @@ fn test_spec_equal_matches_gos_nil_arms() {
 #[test]
 fn test_all_by_items_is_partition_then_order() {
     let spec = WindowSpec {
-        partition_by: vec![Expr::Column(tidb_ast::name_path(["a"]))],
+        partition_by: vec![OrderItem { expr: Expr::Column(tidb_ast::name_path(["a"])), desc: false }],
         order_by: vec![OrderItem {
             expr: Expr::Column(tidb_ast::name_path(["b"])),
             desc: true,

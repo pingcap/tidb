@@ -20,7 +20,6 @@ use tidb_ast::{
     ResourceGroupRunawayOption, ResourceGroupRunawayRule, ResourceGroupRunawayWatch,
     RunawayWatchType,
 };
-use tidb_lexer::TokenKind;
 use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
@@ -53,7 +52,7 @@ impl<'sql> Parser<'sql> {
         self.expect_kw(kw::RESOURCE)?;
         self.expect_kw(kw::GROUP)?;
         let if_not_exists = self.parse_if_not_exists()?;
-        let name = self.parse_resource_group_token_name();
+        let name = self.parse_resource_group_name()?;
         let options = self.parse_resource_group_options()?;
         Ok(CreateResourceGroupStmt {
             if_not_exists,
@@ -67,7 +66,7 @@ impl<'sql> Parser<'sql> {
         self.expect_kw(kw::RESOURCE)?;
         self.expect_kw(kw::GROUP)?;
         let if_exists = self.parse_if_exists()?;
-        let name = self.parse_resource_group_token_name();
+        let name = self.parse_resource_group_name()?;
         let options = self.parse_resource_group_options()?;
         Ok(AlterResourceGroupStmt {
             if_exists,
@@ -83,364 +82,212 @@ impl<'sql> Parser<'sql> {
         let if_exists = self.parse_if_exists()?;
         Ok(DropResourceGroupStmt {
             if_exists,
-            name: self.parse_resource_group_token_name(),
+            name: self.parse_resource_group_name()?,
         })
     }
 
-    /// Go deliberately uses `next()` rather than an identifier production in
-    /// all three statement forms. Preserve that token-shaped name slot,
-    /// including reserved words, quoted strings, and the empty EOF token.
-    fn parse_resource_group_token_name(&mut self) -> String {
-        self.parse_any_token_name()
+    /// Go `ResourceGroupName`.
+    pub(crate) fn parse_resource_group_name(&mut self) -> PResult<String> {
+        if self.is_kw(kw::DEFAULT) {
+            return Ok(self.bump().text.into_owned());
+        }
+        self.parse_identifier()
     }
 
     fn parse_resource_group_options(&mut self) -> PResult<Vec<ResourceGroupOption>> {
-        let mut options = Vec::new();
-        loop {
-            // Exactly one comma is optional before each option. This preserves
-            // the Go loop's acceptance of a leading/trailing comma without
-            // accidentally accepting an arbitrary comma run.
-            if self.is_op(",") {
-                self.advance();
-            }
-            let Some(option) = self.parse_resource_group_option()? else {
-                break;
-            };
-            if options
-                .iter()
-                .any(|existing| same_resource_group_option_kind(existing, &option))
-            {
-                return Err(self.err_here("duplicated resource group option"));
-            }
-            options.push(option);
-        }
-        // Go `parser.y`'s `ResourceGroupOptionList` holds at least one option.
-        if options.is_empty() {
-            return Err(self.err_here("expected a resource group option"));
-        }
-        Ok(options)
+        self.parse_unique_options(
+            Self::parse_resource_group_option,
+            |left, right| std::mem::discriminant(left) == std::mem::discriminant(right),
+            "Dupliated options specified",
+        )
     }
 
-    fn parse_resource_group_option(&mut self) -> PResult<Option<ResourceGroupOption>> {
-        if self.is_kw(kw::RU_PER_SEC) {
+    fn parse_resource_group_option(&mut self) -> PResult<ResourceGroupOption> {
+        Ok(if self.is_kw(kw::RU_PER_SEC) {
             self.advance();
             self.accept_eq();
-            let rate = if self.is_kw(kw::UNLIMITED) {
+            ResourceGroupOption::RuPerSec(if self.is_kw(kw::UNLIMITED) {
                 self.advance();
                 ResourceGroupRate::Unlimited
-            } else if self.peek().kind == TokenKind::IntLit {
-                let token = self.bump();
-                ResourceGroupRate::Limited(
-                    token
-                        .text
-                        .parse()
-                        .map_err(|_| self.err_here("RU_PER_SEC is out of range"))?,
-                )
             } else {
-                // Go's zero-value AST is observable when the value is omitted.
-                ResourceGroupRate::Limited(0)
-            };
-            Ok(Some(ResourceGroupOption::RuPerSec(rate)))
+                ResourceGroupRate::Limited(self.parse_length_num()?)
+            })
         } else if self.is_kw(kw::PRIORITY) {
             self.advance();
             self.accept_eq();
-            let priority = if self.is_kw(kw::LOW) {
-                self.advance();
-                ResourceGroupPriority::Low
-            } else if self.is_kw(kw::MEDIUM) {
-                self.advance();
-                ResourceGroupPriority::Medium
-            } else if self.is_kw(kw::HIGH) {
-                self.advance();
-                ResourceGroupPriority::High
-            } else {
-                return Err(self.err_here("expected LOW, MEDIUM, or HIGH resource group priority"));
+            let priority = match self.peek().keyword {
+                kw::LOW => ResourceGroupPriority::Low,
+                kw::MEDIUM => ResourceGroupPriority::Medium,
+                kw::HIGH => ResourceGroupPriority::High,
+                _ => return Err(self.err_here("expected LOW, MEDIUM, or HIGH resource group priority")),
             };
-            Ok(Some(ResourceGroupOption::Priority(priority)))
+            self.advance();
+            ResourceGroupOption::Priority(priority)
         } else if self.is_kw(kw::BURSTABLE) {
             self.advance();
-            let policy = if self.is_op("=") {
-                self.advance();
-                if self.is_kw(kw::UNLIMITED) {
-                    self.advance();
-                    ResourceGroupBurstable::Unlimited
-                } else if self.is_kw(kw::MODERATED) {
-                    self.advance();
-                    ResourceGroupBurstable::Moderated
-                } else if self.is_kw(kw::OFF) {
-                    self.advance();
-                    ResourceGroupBurstable::Off
-                } else {
-                    // Go leaves its zero-value enum here. An unexpected token
-                    // still becomes a trailing-token error at the top level.
-                    ResourceGroupBurstable::Off
-                }
-            } else {
-                ResourceGroupBurstable::Moderated
+            let written = self.is_op("=");
+            self.accept_eq();
+            let policy = match self.peek().keyword {
+                kw::MODERATED => Some(ResourceGroupBurstable::Moderated),
+                kw::UNLIMITED => Some(ResourceGroupBurstable::Unlimited),
+                kw::OFF => Some(ResourceGroupBurstable::Off),
+                _ if written => return Err(self.err_here("expected MODERATED, UNLIMITED or OFF")),
+                _ => None,
             };
-            Ok(Some(ResourceGroupOption::Burstable(policy)))
+            if policy.is_some() {
+                self.advance();
+            }
+            ResourceGroupOption::Burstable(policy.unwrap_or(ResourceGroupBurstable::Moderated))
         } else if self.is_kw(kw::QUERY_LIMIT) {
             self.advance();
-            self.accept_eq();
-            if self.is_kw(kw::NULL) {
-                self.advance();
-                return Ok(Some(ResourceGroupOption::QueryLimit(Vec::new())));
-            }
-            self.expect_op("(")?;
-            let mut options = Vec::new();
-            loop {
-                if self.is_op(")") {
-                    self.advance();
-                    break;
-                }
-                if self.is_op(",") {
-                    self.advance();
-                }
-                if let Some(option) = self.parse_runaway_option()? {
-                    if duplicate_runaway_option(&options, &option) {
-                        return Err(self.err_here("duplicated runaway option"));
-                    }
-                    options.push(option);
-                } else if self.at_eof() {
-                    return Err(self.err_here("unclosed '(' in QUERY_LIMIT"));
-                } else if self.is_op(")") {
-                    self.advance();
-                    break;
-                } else {
-                    // The Go source skips an unexpected token and keeps
-                    // looking for a known sub-option or the closing paren.
-                    self.advance();
-                }
-            }
-            Ok(Some(ResourceGroupOption::QueryLimit(options)))
+            ResourceGroupOption::QueryLimit(self.parse_resource_group_list(
+                Self::parse_runaway_option,
+                duplicate_runaway_option,
+                "Dupliated runaway options specified",
+            )?)
         } else if self.is_kw(kw::BACKGROUND) {
             self.advance();
-            self.accept_eq();
-            if self.is_kw(kw::NULL) {
-                self.advance();
-                return Ok(Some(ResourceGroupOption::Background(Vec::new())));
-            }
-            self.expect_op("(")?;
-            let mut options = Vec::new();
-            loop {
-                if self.is_op(")") {
-                    self.advance();
-                    break;
-                }
-                if self.is_op(",") {
-                    self.advance();
-                }
-                if self.is_kw(kw::TASK_TYPES) {
-                    self.advance();
-                    self.accept_eq();
-                    let tasks = if self.peek().kind == TokenKind::Str {
-                        let token = self.bump();
-                        self.decode_string(&token.text)
-                    } else {
-                        String::new()
-                    };
-                    let option = ResourceGroupBackgroundOption::TaskTypes(tasks);
-                    if duplicate_background_option(&options, &option) {
-                        return Err(self.err_here("duplicated background option"));
-                    }
-                    options.push(option);
-                } else if self.is_kw(kw::UTILIZATION_LIMIT) {
-                    self.advance();
-                    self.accept_eq();
-                    if self.peek().kind != TokenKind::IntLit {
-                        return Err(self.err_here("UTILIZATION_LIMIT requires an integer value"));
-                    }
-                    let token = self.bump();
-                    let option = ResourceGroupBackgroundOption::UtilizationLimit(
-                        token
-                            .text
-                            .parse()
-                            .map_err(|_| self.err_here("UTILIZATION_LIMIT is out of range"))?,
-                    );
-                    if duplicate_background_option(&options, &option) {
-                        return Err(self.err_here("duplicated background option"));
-                    }
-                    options.push(option);
-                } else if self.is_op(")") || self.at_eof() {
-                    // Unlike QUERY_LIMIT, the Go source accepts EOF here and
-                    // restores the options accumulated so far.
-                    if self.is_op(")") {
-                        self.advance();
-                    }
-                    break;
-                } else {
-                    self.advance();
-                }
-            }
-            Ok(Some(ResourceGroupOption::Background(options)))
+            ResourceGroupOption::Background(self.parse_resource_group_list(
+                Self::parse_background_option,
+                |left, right| std::mem::discriminant(left) == std::mem::discriminant(right),
+                "Dupliated background options specified",
+            )?)
         } else {
-            Ok(None)
-        }
+            return Err(self.err_here("expected a resource group option"));
+        })
     }
 
-    fn parse_runaway_option(&mut self) -> PResult<Option<ResourceGroupRunawayOption>> {
-        if self.is_kw(kw::EXEC_ELAPSED) {
+    /// The options of `QUERY_LIMIT` and `BACKGROUND`: a parenthesized list,
+    /// which may be empty, or `NULL`.
+    fn parse_resource_group_list<T>(
+        &mut self,
+        parse: fn(&mut Self) -> PResult<T>,
+        same: fn(&T, &T) -> bool,
+        duplicated: &str,
+    ) -> PResult<Vec<T>> {
+        self.accept_eq();
+        if self.is_kw(kw::NULL) {
+            self.advance();
+            return Ok(Vec::new());
+        }
+        self.expect_op("(")?;
+        let options = if self.is_op(")") {
+            Vec::new()
+        } else {
+            self.parse_unique_options(parse, same, duplicated)?
+        };
+        self.expect_op(")")?;
+        Ok(options)
+    }
+
+    fn parse_background_option(&mut self) -> PResult<ResourceGroupBackgroundOption> {
+        Ok(if self.is_kw(kw::TASK_TYPES) {
             self.advance();
             self.accept_eq();
-            let value = if self.peek().kind == TokenKind::Str {
-                let token = self.bump();
-                self.decode_string(&token.text)
-            } else {
-                String::new()
-            };
-            Ok(Some(ResourceGroupRunawayOption::Rule(
-                ResourceGroupRunawayRule::ExecElapsed(value),
-            )))
-        } else if self.is_kw(kw::PROCESSED_KEYS) {
+            ResourceGroupBackgroundOption::TaskTypes(self.parse_string_lit()?)
+        } else if self.is_kw(kw::UTILIZATION_LIMIT) {
             self.advance();
             self.accept_eq();
-            Ok(Some(ResourceGroupRunawayOption::Rule(
-                ResourceGroupRunawayRule::ProcessedKeys(self.parse_optional_int64_literal()),
-            )))
-        } else if self.is_kw(kw::RU) {
-            self.advance();
-            self.accept_eq();
-            Ok(Some(ResourceGroupRunawayOption::Rule(
-                ResourceGroupRunawayRule::RequestUnit(self.parse_optional_int64_literal()),
-            )))
-        } else if self.is_kw(kw::ACTION) {
-            self.advance();
-            self.accept_eq();
-            let action = if self.is_kw(kw::COOLDOWN) {
-                self.advance();
-                ResourceGroupRunawayAction::Cooldown
-            } else if self.is_kw(kw::KILL) {
-                self.advance();
-                ResourceGroupRunawayAction::Kill
-            } else if self.is_kw(kw::DRYRUN) {
-                self.advance();
-                ResourceGroupRunawayAction::DryRun
-            } else if self.is_kw(kw::SWITCH_GROUP) {
+            ResourceGroupBackgroundOption::UtilizationLimit(self.parse_length_num()?)
+        } else {
+            return Err(self.err_here("expected a BACKGROUND option"));
+        })
+    }
+
+    pub(crate) fn parse_string_lit(&mut self) -> PResult<String> {
+        self.parse_string_literal("expected a string")
+    }
+
+    fn parse_runaway_option(&mut self) -> PResult<ResourceGroupRunawayOption> {
+        let keyword = self.peek().keyword;
+        if !matches!(
+            keyword,
+            kw::EXEC_ELAPSED | kw::PROCESSED_KEYS | kw::RU | kw::ACTION | kw::WATCH
+        ) {
+            return Err(self.err_here("expected a QUERY_LIMIT option"));
+        }
+        self.advance();
+        self.accept_eq();
+        Ok(match keyword {
+            kw::EXEC_ELAPSED => {
+                let value = self.parse_string_lit()?;
+                self.check_go_duration("EXEC_ELAPSED", &value)?;
+                ResourceGroupRunawayOption::Rule(ResourceGroupRunawayRule::ExecElapsed(value))
+            }
+            kw::PROCESSED_KEYS => {
+                ResourceGroupRunawayOption::Rule(ResourceGroupRunawayRule::ProcessedKeys(self.parse_int64_num()?))
+            }
+            kw::RU => ResourceGroupRunawayOption::Rule(ResourceGroupRunawayRule::RequestUnit(self.parse_int64_num()?)),
+            kw::ACTION => ResourceGroupRunawayOption::Action(self.parse_runaway_action()?),
+            _ => {
+                let watch_type = self.parse_runaway_watch_type()?;
+                let mut duration = None;
+                if self.is_kw(kw::DURATION) {
+                    self.advance();
+                    self.accept_eq();
+                    if self.is_kw(kw::UNLIMITED) {
+                        self.advance();
+                    } else {
+                        let value = tidb_mysql::to_lowercase(&self.parse_string_lit()?);
+                        if value != "unlimited" && !value.is_empty() {
+                            self.check_go_duration("WATCH DURATION", &value)?;
+                            duration = Some(value);
+                        }
+                    }
+                }
+                ResourceGroupRunawayOption::Watch(ResourceGroupRunawayWatch { watch_type, duration })
+            }
+        })
+    }
+
+    /// Go `ResourceGroupRunawayActionOption`.
+    pub(crate) fn parse_runaway_action(&mut self) -> PResult<ResourceGroupRunawayAction> {
+        let action = match self.peek().keyword {
+            kw::DRYRUN => ResourceGroupRunawayAction::DryRun,
+            kw::COOLDOWN => ResourceGroupRunawayAction::Cooldown,
+            kw::KILL => ResourceGroupRunawayAction::Kill,
+            kw::SWITCH_GROUP => {
                 self.advance();
                 self.expect_op("(")?;
-                let name = self.parse_resource_group_token_name();
+                let name = self.parse_resource_group_name()?;
                 self.expect_op(")")?;
-                ResourceGroupRunawayAction::SwitchGroup(name)
-            } else {
-                return Err(self.err_here("expected resource group runaway action"));
-            };
-            Ok(Some(ResourceGroupRunawayOption::Action(action)))
-        } else if self.is_kw(kw::WATCH) {
-            self.advance();
-            self.accept_eq();
-            let watch_type = if self.is_kw(kw::SIMILAR) {
-                self.advance();
-                RunawayWatchType::Similar
-            } else if self.is_kw(kw::EXACT) {
-                self.advance();
-                RunawayWatchType::Exact
-            } else if self.token_literal_is_at(0, "PLAN") {
-                self.advance();
-                RunawayWatchType::Plan
-            } else {
-                return Err(self.err_here("expected SIMILAR, EXACT, or PLAN after WATCH"));
-            };
-            let duration = if self.is_kw(kw::DURATION) {
-                self.advance();
-                self.accept_eq();
-                if self.is_kw(kw::UNLIMITED) {
-                    self.advance();
-                    None
-                } else if self.peek().kind == TokenKind::Str {
-                    let token = self.bump();
-                    let duration = self.decode_string(&token.text);
-                    (!duration.eq_ignore_ascii_case("UNLIMITED")).then_some(duration)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            Ok(Some(ResourceGroupRunawayOption::Watch(
-                ResourceGroupRunawayWatch {
-                    watch_type,
-                    duration,
-                },
-            )))
-        } else {
-            Ok(None)
-        }
+                return Ok(ResourceGroupRunawayAction::SwitchGroup(name));
+            }
+            _ => return Err(self.err_here("expected a runaway action")),
+        };
+        self.advance();
+        Ok(action)
     }
 
-    fn parse_optional_int64_literal(&mut self) -> i64 {
-        if self.peek().kind != TokenKind::IntLit {
-            return 0;
-        }
-        let token = self.bump();
-        token
-            .text
-            .parse::<u64>()
-            .ok()
-            .and_then(|value| i64::try_from(value).ok())
-            .unwrap_or(0)
+    /// Go `ResourceGroupRunawayWatchOption`.
+    pub(crate) fn parse_runaway_watch_type(&mut self) -> PResult<RunawayWatchType> {
+        let watch_type = match self.peek().keyword {
+            kw::EXACT => RunawayWatchType::Exact,
+            kw::SIMILAR => RunawayWatchType::Similar,
+            kw::PLAN => RunawayWatchType::Plan,
+            _ => return Err(self.err_here("expected SIMILAR, EXACT, or PLAN")),
+        };
+        self.advance();
+        Ok(watch_type)
     }
 
-    fn accept_eq(&mut self) {
-        if self.is_op("=") {
-            self.advance();
-        }
+    /// Go's `time.ParseDuration` check of the string just read as the value of
+    /// `option`.
+    pub(crate) fn check_go_duration(&self, option: &str, value: &str) -> PResult<()> {
+        tidb_config_configtypes::parse_duration(value).map(drop).map_err(|error| {
+            self.err_action(&format!("The {option} option is not a valid duration: {error}"))
+        })
     }
 }
 
-fn same_resource_group_option_kind(
-    existing: &ResourceGroupOption,
-    candidate: &ResourceGroupOption,
+/// Go `CheckRunawayAppend`: every rule may stand, one action and one watch.
+fn duplicate_runaway_option(
+    existing: &ResourceGroupRunawayOption,
+    candidate: &ResourceGroupRunawayOption,
 ) -> bool {
     matches!(
         (existing, candidate),
-        (
-            ResourceGroupOption::RuPerSec(_),
-            ResourceGroupOption::RuPerSec(_)
-        ) | (
-            ResourceGroupOption::Priority(_),
-            ResourceGroupOption::Priority(_)
-        ) | (
-            ResourceGroupOption::Burstable(_),
-            ResourceGroupOption::Burstable(_)
-        ) | (
-            ResourceGroupOption::QueryLimit(_),
-            ResourceGroupOption::QueryLimit(_)
-        ) | (
-            ResourceGroupOption::Background(_),
-            ResourceGroupOption::Background(_)
-        )
+        (ResourceGroupRunawayOption::Action(_), ResourceGroupRunawayOption::Action(_))
+            | (ResourceGroupRunawayOption::Watch(_), ResourceGroupRunawayOption::Watch(_))
     )
-}
-
-fn duplicate_runaway_option(
-    existing: &[ResourceGroupRunawayOption],
-    candidate: &ResourceGroupRunawayOption,
-) -> bool {
-    match candidate {
-        ResourceGroupRunawayOption::Rule(_) => false,
-        ResourceGroupRunawayOption::Action(_) => existing
-            .iter()
-            .any(|option| matches!(option, ResourceGroupRunawayOption::Action(_))),
-        ResourceGroupRunawayOption::Watch(_) => existing
-            .iter()
-            .any(|option| matches!(option, ResourceGroupRunawayOption::Watch(_))),
-    }
-}
-
-fn duplicate_background_option(
-    existing: &[ResourceGroupBackgroundOption],
-    candidate: &ResourceGroupBackgroundOption,
-) -> bool {
-    existing.iter().any(|option| {
-        matches!(
-            (option, candidate),
-            (
-                ResourceGroupBackgroundOption::TaskTypes(_),
-                ResourceGroupBackgroundOption::TaskTypes(_)
-            ) | (
-                ResourceGroupBackgroundOption::UtilizationLimit(_),
-                ResourceGroupBackgroundOption::UtilizationLimit(_)
-            )
-        )
-    })
 }

@@ -76,7 +76,7 @@ fn defaults_and_on_update_follow_go() {
     exec_all(&mut tk, &[
         "create table t1 (a datetime default current_timestamp)",
         "create table t2 (a datetime default current_timestamp on update current_timestamp)",
-        "create table t3 (a int default (1+2))",
+        "create table t3 (a int default (-3))",
     ]);
 }
 

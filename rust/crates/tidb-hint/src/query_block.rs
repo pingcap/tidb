@@ -603,11 +603,7 @@ pub(crate) fn hint_tables(hint: &Hint) -> Vec<&HintTable> {
         HintKind::Leading { elements, .. } => collect_leading_tables(elements, &mut tables),
         HintKind::Index { table, .. } => tables.push(table),
         HintKind::QbName { views, .. } => tables.extend(views),
-        HintKind::ReadFromStorage { groups, .. } => {
-            for (_, group) in groups {
-                tables.extend(group);
-            }
-        }
+        HintKind::ReadFromStorage { tables: source, .. } => tables.extend(source),
         _ => {}
     }
     tables

@@ -1117,8 +1117,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
 
     /// Go `optimizeNoCache`: a statement that is not read-only plans without
     /// TiFlash under a strict `sql_mode`.
-    fn tiflash_engine_removed_due_to_strict_sql_mode(&self, stmt: &tidb_ast::Stmt) -> bool {
-        self.session_vars().sql_mode().has_strict_mode() && !stmt.is_read_only(true)
+    fn tiflash_engine_removed_due_to_strict_sql_mode(&self, read_only: bool) -> bool {
+        !read_only && self.session_vars().sql_mode().has_strict_mode() && !self.session_vars().in_mview_maintenance
     }
 
     /// Go `ResetContextOfStmt`'s statement-scoped modifiers: the session
@@ -1137,15 +1137,10 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         // statement's runtime stats, so it does not reuse their collection.
         let reuse_runtime_stats =
             !matches!(stmt, tidb_ast::Stmt::Admin(admin) if matches!(**admin, tidb_ast::AdminStmt::ExplainFor(_)));
-        let mut ctx = self
-            .statement_context_of(is_dml, false, stmt.is_read_only(true), reuse_runtime_stats)
+        self.statement_context_of(is_dml, false, stmt.is_read_only(true), reuse_runtime_stats)
             .with_statement_priority(statement_priority(stmt))
             .with_not_fill_cache(crate::sessionctx::statement_not_fill_cache(stmt))
-            .with_client_warning_counts(self.sys_error_count(), self.sys_warning_count());
-        if self.tiflash_engine_removed_due_to_strict_sql_mode(stmt) {
-            ctx = ctx.with_tiflash_engine_removed_due_to_strict_sql_mode();
-        }
-        ctx
+            .with_client_warning_counts(self.sys_error_count(), self.sys_warning_count())
     }
 
     /// Lends [`Self::latest_index_schema_snapshot`]: the node's one image is
@@ -1841,6 +1836,9 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             }
         }
         ctx = ctx.with_result_write_chunk_slot(self.result_write_chunk_slot());
+        if self.tiflash_engine_removed_due_to_strict_sql_mode(read_only) {
+            ctx = ctx.with_tiflash_engine_removed_due_to_strict_sql_mode();
+        }
         ctx = ctx.with_dml_max_execution_time(self.session_vars().dml_max_execution_time(), self.dml_timeout_exempt());
         if let Some(txn) = self.txn_redact_diagnostics() {
             ctx.attach_txn_redact_diagnostics(txn);

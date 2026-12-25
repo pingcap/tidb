@@ -71,8 +71,9 @@ pub enum HistogramOperation {
 /// A source-backed `ANALYZE TABLE ... WITH` option.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnalyzeOption {
-    /// The exact accepted numeric literal spelling.
-    pub value: String,
+    /// The number as written; `None` is `DEFAULT`, which resets the saved
+    /// value.
+    pub value: Option<String>,
     /// The requested statistics option.
     pub kind: AnalyzeOptionKind,
 }
@@ -98,7 +99,7 @@ pub enum AnalyzeOptionKind {
 
 impl AnalyzeOption {
     pub(crate) fn restore_into(&self, out: &mut String) {
-        out.push_str(&self.value);
+        out.push_str(self.value.as_deref().unwrap_or("DEFAULT"));
         out.push(' ');
         out.push_str(match self.kind {
             AnalyzeOptionKind::TopN => "TOPN",

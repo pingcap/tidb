@@ -238,9 +238,8 @@ fn extract_dml_hints(statement: &DmlStmt, warnings: &mut Vec<HintWarning>) -> Ve
 
 fn hint_scalar_value(hint: &Hint) -> String {
     match &hint.kind {
-        HintKind::MemoryQuota { bytes, .. } | HintKind::Number { value: bytes, .. } => {
-            bytes.to_string()
-        }
+        HintKind::MemoryQuota { bytes, .. } => bytes.to_string(),
+        HintKind::Number { .. } => hint.number_text(),
         HintKind::Name { name, .. } => name.clone(),
         HintKind::Bool { value, .. } => value.to_string(),
         _ => String::new(),
@@ -490,11 +489,7 @@ fn fill_default_database(hint: &mut Hint, database: &dyn Fn(&HintTable) -> Strin
         HintKind::Leading { elements, .. } => fill_leading_database(elements, database),
         HintKind::Index { table, .. } => fill_table_database(table, database),
         HintKind::QbName { views, .. } => fill_tables_database(views, database),
-        HintKind::ReadFromStorage { groups, .. } => {
-            for (_, tables) in groups {
-                fill_tables_database(tables, database);
-            }
-        }
+        HintKind::ReadFromStorage { tables, .. } => fill_tables_database(tables, database),
         _ => {}
     }
 }
@@ -591,47 +586,15 @@ pub fn restore_table_optimizer_hint(hint: &Hint) -> String {
     tidb_mysql::to_lowercase(&hint.restore())
 }
 
-/// The dedup keys Go's text-keyed hint paths would compare for `hint`.
-///
-/// Go's parser emits one `TableOptimizerHint` per READ_FROM_STORAGE engine
-/// group (`hintparser.go` `parseStorageHint`), so `RemoveDuplicatedHints`
-/// and `RestoreOptimizerHints` key each group separately. The Rust AST keeps
-/// one written occurrence as a single multi-group hint, so expand it into the
-/// per-group restored texts; rendering reuses the single-group restore, which
-/// is byte-identical to the corresponding block of the combined restore.
-pub(crate) fn restore_keys_per_group(hint: &Hint) -> Vec<String> {
-    if let HintKind::ReadFromStorage { qb_name, groups } = &hint.kind {
-        if groups.len() > 1 {
-            return groups
-                .iter()
-                .map(|(store, tables)| {
-                    let single = Hint {
-                        name: hint.name.clone(),
-                        written_name: hint.written_name.clone(),
-                        kind: HintKind::ReadFromStorage {
-                            qb_name: qb_name.clone(),
-                            groups: vec![(store.clone(), tables.clone())],
-                        },
-                    };
-                    restore_table_optimizer_hint(&single)
-                })
-                .collect();
-        }
-    }
-    vec![restore_table_optimizer_hint(hint)]
-}
-
 /// Go `RestoreOptimizerHints`, including its first-occurrence-preserving
 /// duplicate removal.
 pub fn restore_optimizer_hints(hints: &[Hint]) -> String {
     let mut seen = HashSet::with_capacity(hints.len());
     let mut parts = Vec::with_capacity(hints.len());
     for hint in hints {
-        for key in restore_keys_per_group(hint) {
-            if !seen.contains(&key) {
-                seen.insert(key.clone());
-                parts.push(key);
-            }
+        let key = restore_table_optimizer_hint(hint);
+        if seen.insert(key.clone()) {
+            parts.push(key);
         }
     }
     parts.join(", ")
@@ -693,42 +656,33 @@ mod tests {
         }
     }
 
-    fn read_from_storage(groups: &[(&str, &[&str])]) -> Hint {
+    fn read_from_storage(store: &str, tables: &[&str]) -> Hint {
         Hint {
             name: "READ_FROM_STORAGE".to_owned(),
             written_name: None,
             kind: HintKind::ReadFromStorage {
                 qb_name: None,
-                groups: groups
+                store: store.to_owned(),
+                tables: tables
                     .iter()
-                    .map(|(store, tables)| {
-                        (
-                            (*store).to_owned(),
-                            tables
-                                .iter()
-                                .map(|t| HintTable {
-                                    db_name: None,
-                                    name: (*t).to_owned(),
-                                    qb_name: None,
-                                    partitions: Vec::new(),
-                                })
-                                .collect(),
-                        )
+                    .map(|table| HintTable {
+                        db_name: None,
+                        name: (*table).to_owned(),
+                        qb_name: None,
+                        partitions: Vec::new(),
                     })
                     .collect(),
             },
         }
     }
 
+    /// Go `RestoreOptimizerHints` drops a repeated hint.
     #[test]
-    fn restore_optimizer_hints_dedups_per_storage_group() {
-        // Go's parser emits one TableOptimizerHint per engine group
-        // (hintparser.go parseStorageHint), so RestoreOptimizerHints keys
-        // each group separately: the repeated TIKV[`t2`] group is dropped
-        // while the first occurrence's groups survive.
+    fn restore_optimizer_hints_drops_repeated_storage_hints() {
         let hints = [
-            read_from_storage(&[("TIFLASH", &["t1"]), ("TIKV", &["t2"])]),
-            read_from_storage(&[("TIKV", &["t2"])]),
+            read_from_storage("TIFLASH", &["t1"]),
+            read_from_storage("TIKV", &["t2"]),
+            read_from_storage("TIKV", &["t2"]),
         ];
         assert_eq!(
             restore_optimizer_hints(&hints),

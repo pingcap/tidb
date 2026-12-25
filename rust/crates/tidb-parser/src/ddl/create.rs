@@ -18,10 +18,9 @@
 //! partitioning, and creation-side SPLIT remain shared parser leaves.
 
 use tidb_ast::{
-    CreateTableAsQuery, OnDuplicateKeyHandlingType, CreateTableStmt, CreateTableTemporary, QueryStmt,
+    CreateTableAsQuery, OnDuplicateKeyHandlingType, CreateTableStmt, CreateTableTemporary,
 };
 
-use tidb_lexer::{is_builtin_function_keyword, TokenKind};
 use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
@@ -54,15 +53,21 @@ impl<'sql> Parser<'sql> {
         } else {
             false
         };
-        let name = self.parse_create_table_name_path()?;
-        if self.is_kw(kw::LIKE) {
+        let name = self.parse_table_name()?;
+        // Go `LikeTableWithOrWithoutParen`, which only `OnCommitOpt` follows.
+        let parenthesized_like = self.is_op("(") && self.is_kw_at(1, kw::LIKE);
+        if parenthesized_like || self.is_kw(kw::LIKE) {
+            if parenthesized_like {
+                self.advance();
+            }
             self.advance();
-            let like_table = self.parse_name_path()?;
-            let on_commit_delete = self.parse_global_temporary_on_commit(temporary)?;
-            let splits = self.parse_create_table_splits()?;
+            let like_table = self.parse_table_name()?;
+            if parenthesized_like {
+                self.expect_op(")")?;
+            }
             return Ok(CreateTableStmt {
                 temporary,
-                on_commit_delete,
+                on_commit_delete: self.parse_global_temporary_on_commit(temporary)?,
                 if_not_exists,
                 name: name.into(),
                 like_table: Some(like_table),
@@ -70,32 +75,27 @@ impl<'sql> Parser<'sql> {
                 table_constraints: Vec::new(),
                 table_options: Vec::new(),
                 partitioning: None,
-                splits,
+                splits: Vec::new(),
                 ctas: None,
             });
         }
-        let mut parenthesized_like = None;
         let (columns, table_constraints) = if self.is_op("(") {
             self.advance();
-            if self.is_kw(kw::LIKE) {
-                self.advance();
-                parenthesized_like = Some(self.parse_name_path()?);
-            }
-            let elements = if parenthesized_like.is_some() {
-                (Vec::new(), Vec::new())
-            } else {
-                self.parse_table_element_list()?
-            };
+            let elements = self.parse_table_element_list()?;
             self.expect_op(")")?;
             elements
         } else {
             (Vec::new(), Vec::new())
         };
         let mut table_options = Vec::new();
-        while let Some(option) = self.parse_table_option()? {
+        while let Some(option) = self.parse_create_table_option()? {
             table_options.push(option);
             if self.is_op(",") {
                 self.advance();
+                if !self.starts_table_option() && !self.is_kw(kw::START) {
+                    let begun = usize::from(self.is_kw(kw::DATA) || self.is_kw(kw::INDEX));
+                    return Err(self.err_at(begun, "expected a table option after the comma"));
+                }
             }
         }
         let partitioning = if self.is_kw(kw::PARTITION) {
@@ -103,6 +103,7 @@ impl<'sql> Parser<'sql> {
         } else {
             None
         };
+        let splits = self.parse_create_table_splits()?;
         let on_duplicate = if self.is_kw(kw::IGNORE) {
             self.advance();
             OnDuplicateKeyHandlingType::Ignore
@@ -115,15 +116,24 @@ impl<'sql> Parser<'sql> {
         if self.is_kw(kw::AS) {
             self.advance();
         }
-        let ctas = self.parse_create_table_result_source(on_duplicate)?;
+        // Go `CreateTableSelectOpt`.
+        let ctas = if self.is_insert_source() {
+            Some(CreateTableAsQuery {
+                on_duplicate,
+                query: tidb_ast::NodeBox::new(self.parse_query()?),
+            })
+        } else if self.is_op("(") || self.is_kw(kw::VALUES) {
+            return Err(self.err_no_query());
+        } else {
+            None
+        };
         let on_commit_delete = self.parse_global_temporary_on_commit(temporary)?;
-        let splits = self.parse_create_table_splits()?;
         Ok(CreateTableStmt {
             temporary,
             on_commit_delete,
             if_not_exists,
             name: name.into(),
-            like_table: parenthesized_like,
+            like_table: None,
             columns,
             table_constraints,
             table_options,
@@ -131,89 +141,5 @@ impl<'sql> Parser<'sql> {
             splits,
             ctas,
         })
-    }
-
-    /// Parses the CREATE TABLE name with Go's builtin-function token boundary.
-    ///
-    /// TiDB's scanner emits `COUNT`/`BIT_AND`/`NOW` as builtin-function
-    /// keywords only when the opening `(` is directly adjacent. Go's
-    /// `isIdentLike` rejects that token in a table-name slot, while the same
-    /// spelling remains valid with intervening whitespace, backticks, or a
-    /// qualification. The generic name path deliberately stays broader for
-    /// expression and non-CREATE grammar contexts.
-    fn parse_create_table_name_path(&mut self) -> PResult<tidb_ast::NamePath> {
-        let mut path = tidb_ast::NamePath::new();
-        path.push(self.parse_create_table_name_segment()?);
-        while self.is_op(".") && self.is_name_path_segment(self.peek_n(1)) {
-            self.advance();
-            path.push(self.parse_create_table_name_segment()?);
-        }
-        if path.len() > 1 && path[0].trim().is_empty() {
-            return Err(self.err_coded(
-                &crate::parser_errors::ERR_WRONG_DB_NAME,
-                &format!("Incorrect database name '{}'", path[0]),
-            ));
-        }
-        Ok(path)
-    }
-
-    fn parse_create_table_name_segment(&mut self) -> PResult<tidb_ast::Name> {
-        let token = self.peek();
-        if token.kind == TokenKind::Keyword
-            && is_builtin_function_keyword(&token.text)
-            && (token.end_offset == self.peek_n(1).offset || self.ignore_space)
-            && self.is_op_at(1, "(")
-        {
-            let mut error = self.err_here("builtin function cannot be a bare table name");
-            if self.ignore_space {
-                // Go's isTokenIdentifier consumes whitespace before checking for
-                // '('. The excerpt still starts at the name, even across spaces.
-                let rest = &self.source[token.end_offset..];
-                error.offset += rest.len() - rest.trim_start_matches(char::is_whitespace).len();
-            }
-            return Err(error);
-        }
-        self.parse_name_or_keyword_name()
-    }
-
-    fn is_name_path_segment(&self, token: &tidb_lexer::BorrowedToken<'_>) -> bool {
-        token.kind == TokenKind::Ident
-            || (token.kind == TokenKind::Keyword && !crate::keyword_token_reserved(&token))
-    }
-
-    /// Parses the `ResultSetNode` stored directly on Go's
-    /// `CreateTableStmt`, preserving the CTAS source and outer parentheses.
-    fn parse_create_table_result_source(
-        &mut self,
-        on_duplicate: OnDuplicateKeyHandlingType,
-    ) -> PResult<Option<CreateTableAsQuery>> {
-        let parenthesized = if self.is_op("(") {
-            self.advance();
-            true
-        } else {
-            false
-        };
-        let query = if self.is_kw(kw::WITH) {
-            Some(self.parse_with_select()?)
-        } else if self.is_kw(kw::SELECT) {
-            Some(self.parse_select_or_setopr()?)
-        } else if self.is_kw(kw::TABLE) {
-            Some(QueryStmt::Select(Box::new(self.parse_table_statement()?)))
-        } else if self.is_kw(kw::VALUES) {
-            Some(QueryStmt::Select(Box::new(self.parse_values_statement()?)))
-        } else {
-            None
-        };
-        if parenthesized {
-            if query.is_none() {
-                return Err(self.err_here("expected CTAS result source"));
-            }
-            self.expect_op(")")?;
-        }
-        Ok(query.map(|query| CreateTableAsQuery {
-            on_duplicate,
-            query: tidb_ast::NodeBox::new(query),
-            parenthesized,
-        }))
     }
 }

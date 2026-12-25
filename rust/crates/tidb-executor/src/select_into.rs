@@ -132,13 +132,13 @@ impl SelectIntoExec {
         double_enclosure: bool,
     ) -> Vec<u8> {
         let info = &self.line_fields_info;
-        let escaped_by = info.fields_escaped_by.as_bytes();
+        let escaped_by = info.fields_escaped_by.as_slice();
         let has_escape = !escaped_by.is_empty();
         if !has_escape && !double_enclosure {
             return f.to_vec();
         }
-        let terminated_by = info.fields_terminated_by.as_bytes();
-        let lines_terminated_by = info.lines_terminated_by.as_bytes();
+        let terminated_by = info.fields_terminated_by.as_slice();
+        let lines_terminated_by = info.lines_terminated_by.as_slice();
         self.escape_buf.clear();
         for &byte in f {
             let mut b = byte;
@@ -175,13 +175,13 @@ impl SelectIntoExec {
     /// escaping and enclosure.
     fn dump_to_outfile(&mut self, chk: &Chunk, cols: &[FieldType]) -> Result<(), DriverError> {
         let info = self.line_fields_info.clone();
-        let (enclose_flag, enclose_byte, enclose_opt) = match info.fields_enclosed_by.as_bytes().first() {
+        let (enclose_flag, enclose_byte, enclose_opt) = match info.fields_enclosed_by.first() {
             Some(&byte) => (true, byte, info.fields_opt_enclosed),
             None => (false, 0, false),
         };
-        let escaped_by = info.fields_escaped_by.as_bytes();
-        let enclosed_by = info.fields_enclosed_by.as_bytes();
-        let lines_terminated_by = info.lines_terminated_by.as_bytes();
+        let escaped_by = info.fields_escaped_by.as_slice();
+        let enclosed_by = info.fields_enclosed_by.as_slice();
+        let lines_terminated_by = info.lines_terminated_by.as_slice();
         // "A matching line prefix can swallow the opening enclosure or look
         // like a doubled closing enclosure to LOAD DATA."
         let optional_enclosure_starts_line_terminator =
@@ -202,18 +202,18 @@ impl SelectIntoExec {
         // quoted fields. Preserve legacy BIT bytes when both use the same
         // character."
         let keep_bit_literal = enclose_flag && info.fields_escaped_by == info.fields_enclosed_by;
-        let null_term: Vec<u8> = match info.fields_escaped_by.as_bytes().first() {
+        let null_term: Vec<u8> = match info.fields_escaped_by.first() {
             Some(&escape) => vec![escape, b'N'],
             None => b"NULL".to_vec(),
         };
-        let starting_by = info.lines_starting_by.as_bytes();
+        let starting_by = info.lines_starting_by.as_slice();
         for i in 0..chk.num_rows() {
             let row = chk.get_row(i);
             self.line_buf.clear();
             self.line_buf.extend_from_slice(starting_by);
             for (j, col) in cols.iter().enumerate() {
                 if j != 0 {
-                    self.line_buf.extend_from_slice(info.fields_terminated_by.as_bytes());
+                    self.line_buf.extend_from_slice(info.fields_terminated_by.as_slice());
                 }
                 if row.is_null(j) {
                     self.line_buf.extend_from_slice(&null_term);
@@ -328,7 +328,7 @@ impl SelectIntoExec {
                     self.line_buf.push(enclose_byte);
                 }
             }
-            self.line_buf.extend_from_slice(info.lines_terminated_by.as_bytes());
+            self.line_buf.extend_from_slice(info.lines_terminated_by.as_slice());
             self.writer
                 .as_mut()
                 .expect("SelectIntoExec writes after Open")

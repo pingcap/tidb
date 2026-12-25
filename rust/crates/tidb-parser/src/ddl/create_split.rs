@@ -14,45 +14,19 @@
 
 //! Creation-side `CREATE TABLE ... SPLIT` parser leaf.
 
-use tidb_ast::{CreateTableSplit, CreateTableSplitTarget};
+use tidb_ast::CreateTableSplit;
 use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
 
 impl<'sql> Parser<'sql> {
-    /// Direct port of the final `[SPLIT ...]` loop in Go's
-    /// `HandParser.parseCreateTableStmt`. It runs after the GLOBAL TEMPORARY
-    /// `ON COMMIT` tail, while AST restore intentionally places the payload
-    /// before CTAS and ON COMMIT, matching `ast.CreateTableStmt.Restore`.
+    /// Go `SplitIndexListOpt`.
     pub(super) fn parse_create_table_splits(&mut self) -> PResult<Vec<CreateTableSplit>> {
         let mut splits = Vec::new();
         while self.is_kw(kw::SPLIT) {
             self.advance();
-            // Go accepts but canonicalizes away the optional REGION word.
-            if self.is_kw(kw::REGION) {
-                self.advance();
-            }
-            let target = if self.is_kw(kw::PRIMARY) {
-                self.advance();
-                self.expect_kw(kw::KEY)?;
-                CreateTableSplitTarget::PrimaryKey
-            } else if self.is_kw(kw::INDEX) {
-                self.advance();
-                CreateTableSplitTarget::Index(self.parse_non_string_ident_like_name()?)
-            } else if self.is_kw(kw::TABLE) {
-                self.advance();
-                CreateTableSplitTarget::Table
-            } else if self.is_kw(kw::BY) || self.is_kw(kw::BETWEEN) {
-                // Go's `parseSplitIndexOption` treats the value grammar as
-                // the implicit table-level target.
-                CreateTableSplitTarget::Table
-            } else {
-                return Err(self.err_here("expected SPLIT TABLE, PRIMARY KEY, or INDEX"));
-            };
-            splits.push(CreateTableSplit {
-                target,
-                option: self.parse_create_table_split_option()?,
-            });
+            let (target, option) = self.parse_split_index_option()?;
+            splits.push(CreateTableSplit { target, option });
         }
         Ok(splits)
     }

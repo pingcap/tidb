@@ -26,9 +26,9 @@ pub(crate) fn parse(parser: &mut Parser) -> PResult<Option<AlterTableAction>> {
     }
     parser.bump();
     parser.bump();
-    let from = parser.parse_ident_like_name()?;
+    let from = parser.parse_identifier()?;
     parser.expect_kw(kw::TO)?;
-    let to = parser.parse_ident_like_name()?;
+    let to = parser.parse_identifier()?;
     Ok(Some(AlterTableAction::RenameColumn(RenameColumn {
         from,
         to,

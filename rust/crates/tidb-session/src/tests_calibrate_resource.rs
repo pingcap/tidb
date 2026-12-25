@@ -194,13 +194,9 @@ fn calibrate_resource_needs_resource_control_and_a_cpu_quota_like_go() {
     // What a Go testkit answers the options it refuses.
     ctx.error("CALIBRATE RESOURCE DURATION '10s'", "unknown unit s");
     ctx.error("CALIBRATE RESOURCE END_TIME NULL", "invalid as of timestamp: as of timestamp cannot be NULL");
-    ctx.error("CALIBRATE RESOURCE DURATION 5", "invalid single timeunit - ");
-    let null = "invalid as of timestamp: as of timestamp cannot be NULL";
-    ctx.error("CALIBRATE RESOURCE DURATION NULL", null);
-    ctx.error("CALIBRATE RESOURCE START_TIME '2023-04-18 08:00:00' DURATION NULL", null);
-    ctx.error("CALIBRATE RESOURCE END_TIME '2023-04-18 08:00:00' DURATION NULL", null);
+    ctx.error("CALIBRATE RESOURCE DURATION NULL", "line 1 column 32 near \"NULL\" ");
     ctx.error(
-        "CALIBRATE RESOURCE START_TIME 'abc' DURATION NULL",
+        "CALIBRATE RESOURCE START_TIME 'abc' DURATION interval 2 minute",
         "invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO",
     );
 

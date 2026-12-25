@@ -14,7 +14,7 @@
 
 //! `CREATE`/`ALTER TABLE` table-option AST payload and restore boundary.
 
-use crate::util::{back_quote, escape_string_literal, push_name_path};
+use crate::util::{back_quote, double_quotes, push_name_path};
 use crate::{Expr, RestoreContext};
 
 const FEATURE_AFFINITY: &str = "affinity";
@@ -284,7 +284,7 @@ impl TableOption {
                 }
                 out.push(')');
             }
-            Self::InsertMethod(v) => push_table_option_bare(out, "INSERT_METHOD", v),
+            Self::InsertMethod(v) => push_table_option_bare(out, "INSERT_METHOD", &tidb_hack::go_to_upper(v)),
             Self::Encryption(v) => push_table_option_string(out, "ENCRYPTION", v),
             Self::SecondaryEngine(v) => push_table_option_string(out, "SECONDARY_ENGINE", v),
             Self::SecondaryEngineNull => out.push_str("SECONDARY_ENGINE = NULL"),
@@ -346,7 +346,7 @@ impl TableOption {
 fn push_table_option_string(out: &mut String, keyword: &str, value: &str) {
     out.push_str(keyword);
     out.push_str(" = '");
-    out.push_str(&escape_string_literal(value));
+    out.push_str(&double_quotes(value));
     out.push('\'');
 }
 

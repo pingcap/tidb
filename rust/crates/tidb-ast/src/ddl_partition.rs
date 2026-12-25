@@ -150,7 +150,7 @@ pub(super) fn restore_alter_action(
             match attributes {
                 Some(attributes) => {
                     out.push('\'');
-                    out.push_str(&super::escape_string_literal(attributes));
+                    out.push_str(&super::double_quotes(attributes));
                     out.push('\'');
                 }
                 None => out.push_str("DEFAULT"),
@@ -172,8 +172,12 @@ pub(super) fn restore_alter_action(
             context.write_with_tidb_special_comment(out, "placement", |out| {
                 out.push_str("PARTITION ");
                 out.push_str(&back_quote(partition));
-                for option in options {
-                    out.push(' ');
+                // Go writes the space even when no option follows.
+                out.push(' ');
+                for (index, option) in options.iter().enumerate() {
+                    if index > 0 {
+                        out.push(' ');
+                    }
                     option.restore_into_with_context(out, &plain_context);
                 }
             });

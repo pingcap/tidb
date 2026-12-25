@@ -60,6 +60,11 @@ pub fn explain_format(explain: &tidb_ast::ExplainStmt) -> Result<crate::ExplainF
             "'explain format=ru' cannot work without 'analyze', please use 'explain analyze format=ru'".to_owned(),
         ));
     }
+    if explain.analyze && explain.format.eq_ignore_ascii_case("vars") {
+        return Err(DriverError::unsupported(
+            "'explain format=vars' only works on a statement, without 'analyze' or 'explore'",
+        ));
+    }
     let Some(format) = crate::ExplainFormat::parse(&explain.format) else {
         // go `plannererrors.ErrUnknownExplainFormat` (1791) names the
         // format it could not match (oracle: `EXPLAIN FORMAT='tree'`
@@ -220,7 +225,7 @@ pub trait ExplainCompile: super::CompilerSession {
         let mut ctx = self.with_plan_privilege_check(ctx, target)?;
         // Go `buildExplain` optimizes the target through `optimizeNoCache`,
         // which plans a target that is not read-only without TiFlash.
-        if self.tiflash_engine_removed_due_to_strict_sql_mode(target) {
+        if self.tiflash_engine_removed_due_to_strict_sql_mode(target.is_read_only(true)) {
             ctx = ctx.with_tiflash_engine_removed_due_to_strict_sql_mode();
         }
         let ctx = match target {
@@ -366,6 +371,9 @@ pub trait ExplainCompile: super::CompilerSession {
             self.drain_eval_warnings(&ctx);
             return Ok(Some(StmtOutput::Rows { columns, rows }));
         }
+        // Go `buildExplain`: "Ask the optimizer to record every optimizer
+        // variable and fix control it consults."
+        let relevant = (format == crate::ExplainFormat::Vars).then(tidb_variable::relevant_opt::record_scope);
         let explain_query =
             |query: &tidb_ast::QueryStmt, catalog: &crate::SessionExtendedInfoSchema| match query {
                 tidb_ast::QueryStmt::Select(select) => {
@@ -408,6 +416,10 @@ pub trait ExplainCompile: super::CompilerSession {
                 )));
             }
         };
+        let (columns, rows) = match relevant.map(|scope| scope.recorded()) {
+            Some(relevant) => self.render_result_for_vars(&relevant)?,
+            None => (columns, rows),
+        };
         // Planning an `EXPLAIN` raises the same plan-time warnings planning
         // the statement itself does -- an inapplicable optimizer hint is 1815
         // under `EXPLAIN` too, captured -- so the buffer is drained here for
@@ -417,6 +429,31 @@ pub trait ExplainCompile: super::CompilerSession {
         note_binding(&ctx);
         self.drain_eval_warnings(&ctx);
         Ok(Some(StmtOutput::Rows { columns, rows }))
+    }
+
+    /// Go `Explain.renderResultForVars`: "lists the optimizer variables and
+    /// fix controls that are relevant to the statement, with their current
+    /// and default values". A fix control that is not set runs at its default.
+    fn render_result_for_vars(
+        &self,
+        relevant: &tidb_variable::relevant_opt::RelevantOpts,
+    ) -> Result<(Vec<(String, tidb_datatype::FieldType)>, Vec<Vec<tidb_datatype::Datum>>), DriverError> {
+        let vars = self.session_vars();
+        let mut rows = Vec::with_capacity(relevant.vars.len() + relevant.fixes.len());
+        for name in &relevant.vars {
+            let default = tidb_variable::sysvar::get_sys_var(name).map_or("", |var| var.value);
+            rows.push(["variable".to_owned(), name.clone(), vars.system_value(name)?.into_owned(), default.to_owned()]);
+        }
+        for (fix, defaults) in &relevant.fixes {
+            let default = defaults.iter().copied().collect::<Vec<_>>().join(",");
+            let value = vars.optimizer_fix_control().get_str(*fix).unwrap_or(&default).to_owned();
+            rows.push(["fix_control".to_owned(), fix.to_string(), value, default]);
+        }
+        let field_type = tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::VarString);
+        Ok((
+            ["type", "name", "value", "default"].map(|name| (name.to_owned(), field_type.clone())).into(),
+            rows.into_iter().map(|row| row.map(tidb_datatype::Datum::new_string_datum).into()).collect(),
+        ))
     }
 
     /// Go `getPlanFromNonPreparedPlanCache` for an EXPLAIN: the parameterized

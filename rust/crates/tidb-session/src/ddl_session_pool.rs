@@ -320,6 +320,48 @@ impl tidb_ddl_session::ResourcePool<dyn tidb_ddl_session::SessionContext> for No
     }
 }
 
+/// The node's statistics handle, as the DDL worker holds it
+/// (`ddl.RegisterStatsHandle`).
+struct NodeStatsProvider {
+    domain: Arc<Domain>,
+}
+
+impl tidb_ddl_build::session_pool::AutoPreSplitStatsProvider for NodeStatsProvider {
+    fn get_physical_table_stats(
+        &self,
+        physical_table_id: i64,
+        tbl_info: &tidb_model::TableInfo,
+    ) -> Option<Arc<tidb_stats::Table>> {
+        self.domain.stats.get_physical_table_stats(
+            physical_table_id,
+            tbl_info.get_partition_info().is_some(),
+            tbl_info.temp_table_type == tidb_model::TempTableType::NONE,
+            || tidb_stats::pseudo_table(tbl_info, false, true),
+        )
+    }
+
+    fn read_column_distribution_stats(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        physical_table_id: i64,
+        col_info: &tidb_model::GoShared<tidb_model::ColumnInfo>,
+    ) -> Result<Option<tidb_stats::Column>, MysqlError> {
+        let mut column = None;
+        tidb_stats_handle_util::call_with_sctx(
+            self.domain.advanced_sys_session_pool().as_ref(),
+            |sctx| {
+                column = tidb_stats_handle_storage::read::read_column_distribution_stats(
+                    ctx, sctx, physical_table_id, col_info,
+                )?;
+                Ok(())
+            },
+            &[],
+        )
+        .map_err(|error| sql_to_mysql(tidb_domain_core::sys_session::stats_session_sql_error(error)))?;
+        Ok(column)
+    }
+}
+
 impl DdlSessionPool for NodeDdlSessionPool {
     fn sess_pool(&self) -> Option<Arc<tidb_ddl_session::DynPool>> {
         self.sess_pool.get().cloned()
@@ -332,6 +374,15 @@ impl DdlSessionPool for NodeDdlSessionPool {
             .get()
             .and_then(Weak::upgrade)
             .map(|domain| domain.ddl_event_sender())
+    }
+
+    fn auto_pre_split_stats_provider(
+        &self,
+    ) -> Option<Arc<dyn tidb_ddl_build::session_pool::AutoPreSplitStatsProvider>> {
+        self.domain
+            .get()
+            .and_then(Weak::upgrade)
+            .map(|domain| Arc::new(NodeStatsProvider { domain }) as _)
     }
 
     /// Go `session.GetAdvisoryLock`: each lock is an internal session of

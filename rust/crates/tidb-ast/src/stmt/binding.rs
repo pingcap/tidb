@@ -15,7 +15,7 @@
 //! SQL-binding AST payloads and restore translated from
 //! `pkg/parser/ast/misc.go`.
 
-use crate::util::{back_quote, escape_string_literal};
+use crate::util::{back_quote, double_quotes};
 use crate::Stmt;
 
 /// Binding scope. Go's parser treats an omitted scope as `SESSION`, and its
@@ -53,9 +53,12 @@ impl BindingValue {
             // Go's `ast.StringOrUserVar` uses its plain-string restore path
             // here (unlike a general expression literal), so binding digests
             // do not gain a `_UTF8MB4` introducer.
+            // Go tells a variable from a string by which of the two is set, so
+            // an empty string restores as nothing.
+            Self::String(value) if value.is_empty() => {}
             Self::String(value) => {
                 out.push('\'');
-                out.push_str(&escape_string_literal(value));
+                out.push_str(&double_quotes(value));
                 out.push('\'');
             }
             Self::UserVar(name) => {
@@ -214,7 +217,7 @@ impl SetBindingStmt {
             SetBindingTarget::SqlDigest(digest) => {
                 out.push_str("SQL DIGEST ");
                 out.push('\'');
-                out.push_str(&escape_string_literal(digest));
+                out.push_str(&double_quotes(digest));
                 out.push('\'');
             }
         }

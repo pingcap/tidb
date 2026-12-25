@@ -14,7 +14,7 @@
 
 //! Stored-procedure AST transcreated from `pkg/parser/ast/procedure.go`.
 
-use crate::util::{back_quote, escape_string_literal, push_name_path};
+use crate::util::{back_quote, double_quotes, push_name_path};
 use crate::{ColumnType, Expr, Stmt};
 
 /// A stored-procedure parameter direction.
@@ -65,7 +65,7 @@ pub enum ProcedureHandlerAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcedureHandlerCondition {
     /// Numeric MySQL error code.
-    ErrorCode(i64),
+    ErrorCode(u64),
     /// Five-character SQLSTATE value.
     SqlState(String),
     /// `SQLWARNING`.
@@ -82,7 +82,7 @@ impl ProcedureHandlerCondition {
             Self::ErrorCode(code) => out.push_str(&code.to_string()),
             Self::SqlState(state) => {
                 out.push_str("SQLSTATE '");
-                out.push_str(&escape_string_literal(state));
+                out.push_str(&double_quotes(state));
                 out.push('\'');
             }
             Self::SqlWarning => out.push_str("SQLWARNING"),
@@ -342,7 +342,7 @@ impl ProcedureStatement {
                 out.push_str(" INTO ");
                 for (index, variable) in variables.iter().enumerate() {
                     if index > 0 {
-                        out.push(',');
+                        out.push_str(", ");
                     }
                     out.push_str(&variable.to_ascii_uppercase());
                 }
@@ -357,7 +357,7 @@ impl ProcedureStatement {
             Self::Jump { leave, name } => {
                 out.push_str(if *leave { "LEAVE " } else { "ITERATE " });
                 out.push('\'');
-                out.push_str(&escape_string_literal(name));
+                out.push_str(&double_quotes(name));
                 out.push('\'');
             }
             Self::Sql(statement) => statement.restore_into(out),

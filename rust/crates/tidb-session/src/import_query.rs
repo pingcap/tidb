@@ -52,7 +52,7 @@ impl Session {
         let tidb_ast::DmlStmt::ImportInto(stmt) = dml.into_inner() else {
             return Err(unknown("import query requires a SELECT"));
         };
-        let tidb_ast::ImportSource::Select { query, .. } = &stmt.source else {
+        let tidb_ast::ImportSource::Select(query) = &stmt.source else {
             return Err(unknown("import query requires a SELECT"));
         };
         let query = (**query).clone();

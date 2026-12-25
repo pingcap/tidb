@@ -1906,7 +1906,7 @@ fn adjust_table_info_after_modify_column(
     preserve_origin_default_value(&mut new, &old.read());
     let table_name = info.name.original().to_owned();
     if let tidb_ast::ColumnPosition::After(anchor) = position {
-        if anchor.go_to_lower() == old_name.lowercase() {
+        if anchor.last().is_some_and(|name| name.go_to_lower() == old_name.lowercase()) {
             return Err(column_not_exists(old_name.original(), &table_name));
         }
     }
@@ -3147,7 +3147,7 @@ fn do_modify_column_type_with_data(
             let old = target.old.read().clone_like_go();
             let position_error = match &position {
                 tidb_ast::ColumnPosition::After(anchor)
-                    if anchor.go_to_lower() == old.name.lowercase() =>
+                    if anchor.last().is_some_and(|name| name.go_to_lower() == old.name.lowercase()) =>
                 {
                     Some(column_not_exists(
                         old.name.original(),

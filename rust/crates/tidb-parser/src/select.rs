@@ -74,20 +74,36 @@ use std::borrow::Cow;
 use tidb_lexer::kw;
 
 use tidb_ast::{
-    Cte, Expr, Hint, HintKind, HintTable, Join, JoinNode, JoinType, LeadingElement, Limit,
+    Cte, Expr, Join, JoinNode, JoinType, Limit,
     OrderItem, QueryStmt, SampleMethod, SampleUnit, SelectField, SelectStatementKind, SelectStmt,
     SetOp, SetOprStmt, SetOprTerm, SetOprTermBody, TableRef, TableSample, UnaryOp, WindowDef,
     WithClause,
 };
 use tidb_lexer::TokenKind;
 
-use crate::{is_name_or_keyword, prec, PResult, Parser};
+use crate::{is_identifier, prec, PResult, Parser};
 
 mod hint;
 mod join;
 
-pub(crate) use hint::parse_hint_comment;
 pub use hint::*;
+
+/// A term as `SetOprSelectList` keeps it: a set operation in parentheses, with
+/// no more parentheses of its own.
+fn set_opr_term(op: Option<SetOp>, in_braces: bool, query: QueryStmt) -> SetOprTerm {
+    let body = match query {
+        QueryStmt::Select(select) => SetOprTermBody::Select(select),
+        QueryStmt::SetOpr(mut setopr) => {
+            setopr.is_in_braces = false;
+            SetOprTermBody::Nested(setopr)
+        }
+    };
+    SetOprTerm {
+        op,
+        in_braces,
+        body,
+    }
+}
 
 impl<'sql> Parser<'sql> {
     /// Parses `WITH [RECURSIVE] name [(col, ...)] AS (query) [, ...]
@@ -121,33 +137,19 @@ impl<'sql> Parser<'sql> {
             // is the same rule used by ordinary table/column name paths;
             // keeping the CTE prefix on that shared primitive avoids a
             // narrower grammar at this one source boundary.
-            let name = self.parse_name_or_keyword()?;
+            let name = self.parse_identifier()?;
             let mut columns = Vec::new();
             if self.is_op("(") {
                 self.advance();
-                columns.push(self.parse_name_or_keyword()?);
+                columns.push(self.parse_identifier()?);
                 while self.is_op(",") {
                     self.advance();
-                    columns.push(self.parse_name_or_keyword()?);
+                    columns.push(self.parse_identifier()?);
                 }
                 self.expect_op(")")?;
             }
             self.expect_kw(kw::AS)?;
-            self.expect_op("(")?;
-            let query_start = self.peek().offset;
-            // Go's CTE production delegates the body to the general
-            // subquery parser, so another WITH may start this body. The
-            // existing QueryStmt/WithClause representation already owns
-            // that nested query losslessly; only this parser seam was
-            // narrower than the source grammar.
-            let query = self.parse_query()?;
-            let query_end = self.peek().offset;
-            let mut query = tidb_ast::NodeBox::new(query);
-            if query_end > query_start {
-                let (encoding, text) = self.source_text(&self.source[query_start..query_end]);
-                query.set_text(encoding, text);
-            }
-            self.expect_op(")")?;
+            let query = self.parse_query_subquery()?;
             ctes.push(Cte {
                 name,
                 columns,
@@ -174,13 +176,12 @@ impl<'sql> Parser<'sql> {
             }
             QueryStmt::SetOpr(mut setopr) => {
                 setopr.with = Some(with);
-                setopr.with_before_braces = setopr.is_in_braces;
                 QueryStmt::SetOpr(setopr)
             }
         })
     }
 
-    /// Go `parseSubquery`: a query wherever one is expected, `WITH` included.
+    /// A query wherever one is expected, `WITH` included.
     pub(crate) fn parse_query(&mut self) -> PResult<QueryStmt> {
         if self.is_kw(kw::WITH) {
             self.parse_with_select()
@@ -189,145 +190,97 @@ impl<'sql> Parser<'sql> {
         }
     }
 
-    /// Parses a `SELECT` and any trailing set operations (`UNION`/`EXCEPT`/
-    /// `INTERSECT`), returning either a `Select` or a `SetOpr` statement.
+    /// Go `SelectStmt`, `SetOprStmt` or a `SubSelect` standing as a statement,
+    /// which keeps its parentheses (`IsInBraces`).
     pub(crate) fn parse_select_or_setopr(&mut self) -> PResult<QueryStmt> {
+        let (in_braces, mut query) = self.parse_query_expression()?;
+        if in_braces {
+            match &mut query {
+                QueryStmt::Select(select) => select.is_in_braces = true,
+                QueryStmt::SetOpr(setopr) => setopr.is_in_braces = true,
+            }
+        }
+        Ok(query)
+    }
+
+    /// Go `SubSelect`: a query in parentheses, any number of them.
+    pub(crate) fn parse_query_subquery(&mut self) -> PResult<tidb_ast::NodeBox<QueryStmt>> {
+        self.expect_op("(")?;
+        let start = self.peek().offset;
+        let mut query = tidb_ast::NodeBox::new(self.parse_sub_select_body()?);
+        let end = self.peek().offset;
+        if end > start {
+            let (encoding, text) = self.source_text(&self.source[start..end]);
+            query.set_text(encoding, text);
+        }
+        self.expect_op(")")?;
+        Ok(query)
+    }
+
+    /// What `SubSelect` holds between its parentheses. Further parentheses
+    /// around all of it are dropped.
+    fn parse_sub_select_body(&mut self) -> PResult<QueryStmt> {
+        if self.is_kw(kw::WITH) {
+            self.parse_with_select()
+        } else {
+            Ok(self.parse_query_expression()?.1)
+        }
+    }
+
+    /// A `SELECT`, `TABLE`, `VALUES` or `SubSelect` and any set operations
+    /// after it. Also tells whether the query is one `SubSelect`.
+    fn parse_query_expression(&mut self) -> PResult<(bool, QueryStmt)> {
         // Parenthesized queries recurse here without passing through parse_expr.
         tidb_goruntime::proc::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
-            self.parse_select_or_setopr_inner()
+            self.parse_query_expression_inner()
         })
     }
 
-    fn parse_select_or_setopr_inner(&mut self) -> PResult<QueryStmt> {
-        let (first_braces, mut first) = self.parse_one_term()?;
-        if !first_braces {
-            // A bare (non-parenthesized) first term is always `Select` —
-            // `parse_one_term` only ever produces `Nested` from its own
-            // parenthesized branch.
-            let SetOprTermBody::Select(sel) = &mut first else {
-                unreachable!("a bare first term is always Select")
-            };
-            // A BARE term's own tail must be parsed EAGERLY, before
-            // checking for a following set operator below, so that
-            // operator becomes visible afterward (confirmed via `godump
-            // restore`: `t1 ORDER BY a FOR UPDATE UNION t2` restores
-            // with `ORDER BY a FOR UPDATE` immediately after `t1`, so
-            // that tail must be consumed as `t1`'s own before `UNION`
-            // can be seen). A PARENTHESIZED term does NOT need this same
-            // eager parse — its own closing `)` already unambiguously
-            // ends the term.
-            let (order_by, limit, lock) = self.parse_order_limit_lock()?;
-            sel.order_by = order_by;
-            sel.limit = limit;
-            sel.lock = lock;
-        }
+    fn parse_query_expression_inner(&mut self) -> PResult<(bool, QueryStmt)> {
+        let (in_braces, first) = self.parse_query_term()?;
         if self.peek_set_op().is_some() {
-            return Ok(QueryStmt::SetOpr(Box::new(
-                self.parse_setopr_rest(first_braces, first)?,
-            )));
+            let setopr = self.parse_setopr_rest(in_braces, first)?;
+            return Ok((false, QueryStmt::SetOpr(Box::new(setopr))));
         }
-        if first_braces {
+        if in_braces {
             // `SubSelect OrderBy SelectStmtLimit`: a tail after the
             // parentheses belongs to a set operation of that one term.
             let (order_by, limit) = self.parse_order_limit()?;
             if !order_by.is_empty() || limit.is_some() {
-                return Ok(QueryStmt::SetOpr(Box::new(SetOprStmt {
+                let setopr = SetOprStmt {
                     with: None,
                     is_in_braces: false,
-                    with_before_braces: false,
-                    terms: vec![SetOprTerm {
-                        op: None,
-                        in_braces: true,
-                        body: first,
-                    }],
+                    terms: vec![set_opr_term(None, true, first)],
                     order_by,
                     limit,
-                })));
+                };
+                return Ok((false, QueryStmt::SetOpr(Box::new(setopr))));
             }
         }
-        Ok(match first {
-            SetOprTermBody::Select(mut sel) => {
-                if first_braces {
-                    sel.is_in_braces = true;
-                } else {
-                    sel.into_outfile = self.parse_opt_into_outfile()?;
-                }
-                QueryStmt::Select(sel)
-            }
-            SetOprTermBody::Nested(mut setopr) => {
-                setopr.is_in_braces = true;
-                QueryStmt::SetOpr(setopr)
-            }
-        })
+        Ok((in_braces, first))
     }
 
-    /// Parses one term of a (possible) set operation: a parenthesized
-    /// `(SELECT ... [UNION/EXCEPT/INTERSECT ...])` (fully self-contained,
-    /// including its own tail — a NESTED set operation is possible here,
-    /// see [`tidb_ast::SetOprTermBody::Nested`]'s own doc) or a bare
-    /// `SELECT` core with its own tail left unparsed (the caller's job —
-    /// see [`Parser::parse_select_or_setopr`]'s own doc for why bare and
-    /// parenthesized terms need different tail-parsing timing).
-    fn parse_one_term(&mut self) -> PResult<(bool, SetOprTermBody)> {
+    /// One term of a (possible) set operation, and whether it is a
+    /// `SubSelect`. A `SELECT`, `TABLE` or `VALUES` comes with its own tail.
+    pub(crate) fn parse_query_term(&mut self) -> PResult<(bool, QueryStmt)> {
         if self.starts_parenthesized_query() {
             self.advance();
-            // A leading WITH may itself own a parenthesized outer query:
-            // `(WITH cte AS (...) (SELECT ...)) UNION ...`. In that shape
-            // the parentheses after WITH belong to the SelectStmt, while the
-            // parentheses consumed here belong to the set-operation term.
-            // Keep both owners. Ordinary nested parentheses are collapsed by
-            // Go, so the inner query's own bit is cleared.
-            let inner_starts_with = self.is_kw(kw::WITH);
-            let inner = self.parse_query()?;
+            let query = self.parse_sub_select_body()?;
             self.expect_op(")")?;
-            let body = match inner {
-                QueryStmt::Select(mut sel) => {
-                    sel.is_in_braces &= inner_starts_with;
-                    SetOprTermBody::Select(sel)
-                }
-                QueryStmt::SetOpr(mut so) => {
-                    so.is_in_braces &= inner_starts_with;
-                    SetOprTermBody::Nested(so)
-                }
-            };
-            Ok((true, body))
-        } else if self.is_kw(kw::SELECT) {
-            Ok((
-                false,
-                SetOprTermBody::Select(Box::new(self.parse_select_no_tail()?)),
-            ))
-        } else if self.is_kw(kw::TABLE) {
-            // Go's `parseSubquery` admits the TABLE shorthand anywhere a
-            // result-set query is accepted, including both CTE bodies and an
-            // INSERT ... WITH ... TABLE source. Keep it as the existing
-            // typed SelectStmt/Table variant instead of desugaring to SELECT.
-            Ok((
-                false,
-                SetOprTermBody::Select(Box::new(self.parse_table_no_tail()?)),
-            ))
-        } else if self.is_kw(kw::VALUES) {
-            Ok((
-                false,
-                SetOprTermBody::Select(Box::new(self.parse_values_no_tail()?)),
-            ))
-        } else {
-            Err(self.err_here("expected SELECT, TABLE, or VALUES query term"))
+            return Ok((true, query));
         }
-    }
-
-    /// Parses the standalone `TABLE table_name` result-set statement.  Its
-    /// table shorthand owns the same statement tail as a standalone SELECT,
-    /// but nested query terms (`WITH`, set operations, and DML sources) have
-    /// distinct source productions and are deliberately kept out of this
-    /// focused grammar slice.
-    pub(crate) fn parse_table_statement(&mut self) -> PResult<SelectStmt> {
-        let mut sel = self.parse_table_no_tail()?;
-        let (order_by, limit, lock) = self.parse_order_limit_lock()?;
-        sel.order_by = order_by;
-        sel.limit = limit;
-        sel.lock = lock;
-        sel.into_outfile = self.parse_opt_into_outfile()?;
-        Ok(sel)
+        let mut select = if self.is_kw(kw::SELECT) {
+            self.parse_select_no_tail()?
+        } else if self.is_kw(kw::TABLE) {
+            self.parse_table_no_tail()?
+        } else if self.is_kw(kw::VALUES) {
+            self.parse_values_no_tail()?
+        } else {
+            return Err(self.err_no_query());
+        };
+        (select.order_by, select.limit, select.lock) = self.parse_order_limit_lock()?;
+        select.into_outfile = self.parse_opt_into_outfile()?;
+        Ok((false, QueryStmt::Select(Box::new(select))))
     }
 
     /// Parses a `SELECT` up to and including `HAVING`, leaving `ORDER BY`/
@@ -341,15 +294,7 @@ impl<'sql> Parser<'sql> {
         // a hint comment written after `DISTINCT` instead is silently
         // dropped as an ordinary comment, not an error, since the lexer
         // itself never recognizes it as a hint in that position.
-        let hints = if self.peek().kind == TokenKind::HintComment {
-            let token = self.bump();
-            let result =
-                parse_hint_comment(&token.text, self.source_line(token.offset), token.offset);
-            self.warnings.extend(result.diagnostics);
-            result.hints
-        } else {
-            Vec::new()
-        };
+        let hints = self.parse_optimizer_hints()?;
         // Go accepts all SELECT modifiers in one freely ordered loop and
         // restores them in the fixed field order owned by `SelectStmt`.
         let mut distinct = false;
@@ -365,13 +310,19 @@ impl<'sql> Parser<'sql> {
             if self.is_kw(kw::DISTINCT) || self.is_kw(kw::DISTINCTROW) {
                 self.advance();
                 if all {
-                    return Err(self.err_here("wrong usage of ALL and DISTINCT"));
+                    return Err(self.err_coded(
+                        &crate::parser_errors::ERR_WRONG_USAGE,
+                        "Incorrect usage of ALL and DISTINCT",
+                    ));
                 }
                 distinct = true;
             } else if self.is_kw(kw::ALL) {
                 self.advance();
                 if distinct {
-                    return Err(self.err_here("wrong usage of ALL and DISTINCT"));
+                    return Err(self.err_coded(
+                        &crate::parser_errors::ERR_WRONG_USAGE,
+                        "Incorrect usage of ALL and DISTINCT",
+                    ));
                 }
                 all = true;
             } else if self.is_kw(kw::HIGH_PRIORITY) {
@@ -391,7 +342,6 @@ impl<'sql> Parser<'sql> {
                 calc_found_rows = true;
             } else if self.is_kw(kw::SQL_CACHE) {
                 self.advance();
-                sql_no_cache = false;
             } else if self.is_kw(kw::SQL_NO_CACHE) {
                 self.advance();
                 sql_no_cache = true;
@@ -409,6 +359,10 @@ impl<'sql> Parser<'sql> {
             }
         }
         let fields = self.parse_select_list()?;
+        // Go `SelectStmtBasic` ends with `HavingClause`; only a query over
+        // tables has another one after its GROUP BY, which wins.
+        let mut having = self.parse_having()?;
+        let mut has_tables = false;
         let from = if self.is_kw(kw::FROM) {
             self.advance();
             // `FROM DUAL` alone is a no-op placeholder table and is dropped,
@@ -417,6 +371,7 @@ impl<'sql> Parser<'sql> {
                 self.advance();
                 None
             } else {
+                has_tables = true;
                 Some(self.parse_from()?)
             }
         } else {
@@ -435,24 +390,15 @@ impl<'sql> Parser<'sql> {
         } else {
             Vec::new()
         };
-        // `WITH ROLLUP` — only recognized directly after a non-empty
-        // `GROUP BY` list (mirroring real TiDB's own hand-written parser,
-        // `pkg/parser/select_clauses_parser.go`'s `parseGroupByClause`,
-        // which only checks for it there; a bare `GROUP BY WITH ROLLUP`
-        // with no items is itself already a `ParseError` from
-        // `parse_group_by_list` above).
-        let rollup = !group_by.is_empty() && self.is_kw(kw::WITH) && self.is_kw_at(1, kw::ROLLUP);
+        let rollup = !group_by.is_empty() && self.is_kw(kw::WITH);
         if rollup {
-            self.advance(); // WITH
-            self.advance(); // ROLLUP
-        }
-        let having = if self.is_kw(kw::HAVING) {
             self.advance();
-            Some(self.parse_expr(prec::NONE)?)
-        } else {
-            None
-        };
-        let windows = if self.is_kw(kw::WINDOW) {
+            self.expect_kw(kw::ROLLUP)?;
+        }
+        if has_tables {
+            having = self.parse_having()?.or(having);
+        }
+        let windows = if has_tables && self.is_kw(kw::WINDOW) {
             self.parse_window_clause()?
         } else {
             Vec::new()
@@ -545,20 +491,6 @@ impl<'sql> Parser<'sql> {
         })
     }
 
-    /// Parses Go's standalone `VALUES ROW(...), ...` statement. This is not
-    /// an `INSERT` value-list and does not desugar into a synthetic `SELECT`:
-    /// the required `ROW` leader, zero-length rows, and its own restore shape
-    /// are all observable in Go's `SelectStmtKindValues` AST.
-    pub(crate) fn parse_values_statement(&mut self) -> PResult<SelectStmt> {
-        let mut statement = self.parse_values_no_tail()?;
-        let (order_by, limit, lock) = self.parse_order_limit_lock()?;
-        statement.order_by = order_by;
-        statement.limit = limit;
-        statement.lock = lock;
-        statement.into_outfile = self.parse_opt_into_outfile()?;
-        Ok(statement)
-    }
-
     fn parse_values_no_tail(&mut self) -> PResult<SelectStmt> {
         self.expect_kw(kw::VALUES)?;
         let mut values = Vec::new();
@@ -620,7 +552,7 @@ impl<'sql> Parser<'sql> {
         self.expect_kw(kw::WINDOW)?;
         let mut windows = Vec::new();
         loop {
-            let name = self.parse_name()?;
+            let name = self.parse_identifier()?;
             self.expect_kw(kw::AS)?;
             let def = self.parse_window_def_body()?;
             windows.push((name, def));
@@ -666,49 +598,52 @@ impl<'sql> Parser<'sql> {
         &mut self,
         accept_lock: bool,
     ) -> PResult<(Vec<OrderItem>, Option<Limit>, Option<tidb_ast::SelectLock>)> {
-        let mut order_by = Vec::new();
-        let mut limit = None;
-        let mut lock = None;
-        loop {
-            if self.is_kw(kw::ORDER) {
-                self.advance();
-                self.expect_kw(kw::BY)?;
-                order_by = self.parse_order_list()?;
-            } else if self.is_kw(kw::LIMIT) {
-                self.advance();
-                limit = Some(self.parse_limit()?);
-            } else if self.is_kw(kw::FETCH) {
-                self.advance();
-                if self.is_kw(kw::FIRST) || self.is_kw(kw::NEXT) {
-                    self.advance();
-                } else {
-                    return Err(self.err_here("expected FIRST or NEXT after FETCH"));
-                }
-                let count = if self.is_kw(kw::ROW) || self.is_kw(kw::ROWS) {
-                    Expr::Int("1".into())
-                } else {
-                    self.parse_limit_option()?
-                };
-                if self.is_kw(kw::ROW) || self.is_kw(kw::ROWS) {
-                    self.advance();
-                } else {
-                    return Err(self.err_here("expected ROW or ROWS in FETCH clause"));
-                }
-                self.expect_kw(kw::ONLY)?;
-                limit = Some(Limit {
-                    offset: None,
-                    count,
-                });
-            } else if accept_lock && (self.is_kw(kw::FOR) || self.is_kw(kw::LOCK)) {
-                if lock.is_some() {
-                    return Err(self.err_here("duplicate locking clause"));
-                }
-                lock = Some(self.parse_select_lock()?);
-            } else {
-                break;
-            }
-        }
+        let order_by = if self.is_kw(kw::ORDER) {
+            self.advance();
+            self.expect_kw(kw::BY)?;
+            self.parse_order_list()?
+        } else {
+            Vec::new()
+        };
+        let limit = self.parse_select_limit()?;
+        let lock = if accept_lock && (self.is_kw(kw::FOR) || self.is_kw(kw::LOCK)) {
+            Some(self.parse_select_lock()?)
+        } else {
+            None
+        };
         Ok((order_by, limit, lock))
+    }
+
+    /// Go `SelectStmtLimitOpt`.
+    pub(crate) fn parse_select_limit(&mut self) -> PResult<Option<Limit>> {
+        if self.is_kw(kw::LIMIT) {
+            self.advance();
+            return self.parse_limit().map(Some);
+        }
+        if !self.is_kw(kw::FETCH) {
+            return Ok(None);
+        }
+        self.advance();
+        if self.is_kw(kw::FIRST) || self.is_kw(kw::NEXT) {
+            self.advance();
+        } else {
+            return Err(self.err_here("expected FIRST or NEXT after FETCH"));
+        }
+        let count = if self.is_kw(kw::ROW) || self.is_kw(kw::ROWS) {
+            Expr::Int("1".into())
+        } else {
+            self.parse_limit_option()?
+        };
+        if self.is_kw(kw::ROW) || self.is_kw(kw::ROWS) {
+            self.advance();
+        } else {
+            return Err(self.err_here("expected ROW or ROWS in FETCH clause"));
+        }
+        self.expect_kw(kw::ONLY)?;
+        Ok(Some(Limit {
+            offset: None,
+            count,
+        }))
     }
 
     /// Parses the complete trailing `INTO OUTFILE` payload. Always called AFTER
@@ -727,7 +662,7 @@ impl<'sql> Parser<'sql> {
         let file_name = self.bumped_string();
         let fields = if self.is_kw(kw::FIELDS) || self.is_kw(kw::COLUMNS) {
             self.advance();
-            self.parse_fields_clause(false)?
+            self.parse_fields_clause()?
         } else {
             tidb_ast::LoadDataFields::default()
         };
@@ -750,6 +685,15 @@ impl<'sql> Parser<'sql> {
     /// confirmed via `godump restore`, both are genuine `ParseError`s on
     /// that spelling; see [`tidb_ast::SelectLock`]'s own doc). Starts
     /// from the `FOR`/`LOCK` keyword itself (the caller only peeks it).
+    /// Go `HavingClause`.
+    fn parse_having(&mut self) -> PResult<Option<Expr>> {
+        if !self.is_kw(kw::HAVING) {
+            return Ok(None);
+        }
+        self.advance();
+        self.parse_expr(prec::NONE).map(Some)
+    }
+
     fn parse_select_lock(&mut self) -> PResult<tidb_ast::SelectLock> {
         if self.is_kw(kw::LOCK) {
             self.advance();
@@ -775,10 +719,10 @@ impl<'sql> Parser<'sql> {
         let mut of = Vec::new();
         if self.is_kw(kw::OF) {
             self.advance();
-            of.push(self.parse_name_path()?);
+            of.push(self.parse_table_name()?);
             while self.is_op(",") {
                 self.advance();
-                of.push(self.parse_name_path()?);
+                of.push(self.parse_table_name()?);
             }
         }
         let wait = if self.is_kw(kw::NOWAIT) {
@@ -790,15 +734,7 @@ impl<'sql> Parser<'sql> {
             tidb_ast::LockWait::SkipLocked
         } else if kind == tidb_ast::LockKind::Update && self.is_kw(kw::WAIT) {
             self.advance();
-            if !matches!(self.peek().kind, TokenKind::IntLit | TokenKind::DecLit) {
-                return Err(self.err_here("expected an unsigned integer after WAIT"));
-            }
-            let seconds = self
-                .bump()
-                .text
-                .parse::<u64>()
-                .map_err(|_| self.err_here("expected an unsigned integer after WAIT"))?;
-            tidb_ast::LockWait::Wait(seconds)
+            tidb_ast::LockWait::Wait(self.parse_length_num()?)
         } else {
             tidb_ast::LockWait::Default
         };
@@ -840,73 +776,34 @@ impl<'sql> Parser<'sql> {
 
     /// Parses the remaining terms and statement-level tail of a set operation,
     /// given an already-parsed first term.
-    pub(crate) fn parse_setopr_rest(
-        &mut self,
-        first_braces: bool,
-        first: SetOprTermBody,
-    ) -> PResult<SetOprStmt> {
-        let mut terms = vec![SetOprTerm {
-            op: None,
-            in_braces: first_braces,
-            body: first,
-        }];
+    /// Go `SetOprStmt` from its first set operator on.
+    fn parse_setopr_rest(&mut self, in_braces: bool, first: QueryStmt) -> PResult<SetOprStmt> {
+        let mut terms = vec![set_opr_term(None, in_braces, first)];
         // The statement's own, written after its last term.
         let mut order_by = Vec::new();
         let mut limit = None;
         while self.peek_set_op().is_some() {
             let op = self.parse_set_op()?;
-            let (in_braces, mut body) = self.parse_one_term()?;
-            // Unlike the very FIRST term (see `parse_select_or_setopr`'s
-            // own doc), a term HERE always attempts its own trailing
-            // tail regardless of whether it was parenthesized — a
-            // multi-term set operation has no "sole parenthesized
-            // statement" special case to worry about (confirmed via
-            // `godump restore`: `(SELECT a FROM t1) UNION ALL (SELECT a
-            // FROM t2) ORDER BY 1 LIMIT 10`, both terms parenthesized,
-            // still has a real trailing statement-level tail after the
-            // last one, not folded into it).
-            // Only a bare SELECT reads a locking clause (Go's
-            // `parseSelectStmt`); after a parenthesized term `FOR UPDATE`
-            // is left for the caller's syntax error.
-            let (term_order_by, term_limit, term_lock) =
-                self.parse_order_limit_maybe_lock(!in_braces)?;
-            if in_braces
-                && (!term_order_by.is_empty() || term_limit.is_some())
-                && self.peek_set_op().is_some()
-            {
-                return Err(self.err_here("set operation cannot follow ORDER BY or LIMIT"));
-            }
-            // Only the last term's ORDER BY/LIMIT are the statement's (Go
-            // `SetOprStmtWoutLimitOrderBy`). A bare term before it keeps its
-            // own, which the preprocessor refuses with 1221. The locking
-            // clause stays on the bare SELECT it follows.
-            let is_last = self.peek_set_op().is_none();
-            match &mut body {
-                SetOprTermBody::Select(sel) if !in_braces => {
-                    sel.lock = term_lock;
-                    if is_last {
-                        order_by = term_order_by;
-                        limit = term_limit;
-                    } else {
-                        sel.order_by = term_order_by;
-                        sel.limit = term_limit;
-                    }
+            let (in_braces, mut query) = self.parse_query_term()?;
+            if in_braces {
+                (order_by, limit) = self.parse_order_limit()?;
+                if (!order_by.is_empty() || limit.is_some()) && self.peek_set_op().is_some() {
+                    return Err(self.err_here("set operation cannot follow ORDER BY or LIMIT"));
                 }
-                _ => {
-                    order_by = term_order_by;
-                    limit = term_limit;
+            } else if self.peek_set_op().is_none() {
+                // Only the last term's ORDER BY/LIMIT are the statement's (Go
+                // `SetOprStmtWoutLimitOrderBy`). A bare term before it keeps
+                // its own, which the preprocessor refuses with 1221.
+                if let QueryStmt::Select(select) = &mut query {
+                    order_by = std::mem::take(&mut select.order_by);
+                    limit = select.limit.take();
                 }
             }
-            terms.push(SetOprTerm {
-                op: Some(op),
-                in_braces,
-                body,
-            });
+            terms.push(set_opr_term(Some(op), in_braces, query));
         }
         Ok(SetOprStmt {
             with: None,
             is_in_braces: false,
-            with_before_braces: false,
             terms,
             order_by,
             limit,
@@ -1057,7 +954,7 @@ impl<'sql> Parser<'sql> {
         Ok((field, text, projection_offset))
     }
 
-    /// If the upcoming tokens form a qualified wildcard — `IDENT ('.' IDENT)*
+    /// If the upcoming tokens form a qualified wildcard — `IDENT ['.' IDENT]
     /// '.' '*'` — consumes them and returns the qualifier path. Otherwise
     /// consumes nothing and returns `None` (a pure lookahead scan confirms
     /// the whole shape before any token is consumed, so a plain column
@@ -1066,7 +963,7 @@ impl<'sql> Parser<'sql> {
     fn try_take_wildcard(&mut self) -> Option<Vec<String>> {
         let mut n = 0;
         loop {
-            if self.peek_n(n).kind != TokenKind::Ident {
+            if !crate::is_identifier(self.peek_n(n)) {
                 return None;
             }
             n += 1;
@@ -1077,11 +974,19 @@ impl<'sql> Parser<'sql> {
             if self.peek_n(n).kind == TokenKind::Op && self.peek_n(n).text == "*" {
                 break;
             }
+            if n == 4 {
+                // `schema.table.*` is the longest form.
+                return None;
+            }
             // A name follows the dot instead: keep scanning the path.
         }
         let mut path = Vec::new();
         loop {
-            path.push(self.bump().text.into_owned());
+            // An empty qualifier qualifies nothing.
+            let name = self.bump().text;
+            if !name.is_empty() {
+                path.push(name.into_owned());
+            }
             self.advance(); // '.'
             if self.is_op("*") {
                 self.advance();
@@ -1091,144 +996,47 @@ impl<'sql> Parser<'sql> {
         Some(path)
     }
 
-    /// Parses an optional `AS name` or bare `name` alias. Go uses TWO
-    /// DIFFERENT acceptance rules here, not one (`pkg/parser/
-    /// select_parser.go:452-464`, `parseSelectField`'s own alias
-    /// handling): the explicit `AS name` form checks `IsReserved` (`!=
-    /// identifier && != stringLit && (< identifier || IsReserved(...))`
-    /// is a syntax error) — the SAME 236-keyword gate `tidb_lexer::
-    /// is_reserved` mirrors, used at every other identifier position;
-    /// the BARE (no-`AS`) form checks the separate, much narrower
-    /// `CanBeImplicitAlias` (curated per-keyword exclusion list,
-    /// `select_clauses_parser.go:269`) instead, since an unmarked
-    /// trailing word is ambiguous with the start of the next clause in a
-    /// way `AS` disambiguates. Conflating the two into one shared
-    /// acceptance check (as this function previously did, following its
-    /// own now-corrected but WRONG claim that Go uses "the same rule
-    /// either way") wrongly accepted `SELECT 1 AS database`/`AS dec` —
-    /// both genuine Go syntax errors, confirmed via a direct `pkg/parser`
-    /// probe on this branch — because `is_alias_excluded_keyword` below
-    /// (Go's `CanBeImplicitAlias` mirror) has never listed every reserved
-    /// keyword, only the ones ambiguous as a BARE trailing word.
+    /// Go `FieldAsNameOpt`: an identifier or a string, after an optional
+    /// `AS`. RETURNING without `AS` starts a DML's RETURNING clause.
     fn parse_opt_alias(&mut self) -> PResult<Option<tidb_ast::Name>> {
-        // The lexer combines adjacent `AS OF` into one token for stale-read
-        // grammar. In a select-field alias position there is no stale-read
-        // production: this is still `AS` followed by the reserved word `OF`,
-        // and Go rejects it through FieldAsName's Identifier gate.
+        if self.peek().kind == TokenKind::Str {
+            return Ok(Some(self.bumped_string().into()));
+        }
+        if self.is_kw(kw::AS) && self.peek_n(1).kind == TokenKind::Str {
+            self.advance();
+            return Ok(Some(self.bumped_string().into()));
+        }
+        self.parse_opt_table_alias_with(true)
+    }
+
+    /// Go `TableAsNameOpt`.
+    fn parse_opt_table_alias(&mut self) -> PResult<Option<tidb_ast::Name>> {
+        self.parse_opt_table_alias_with(false)
+    }
+
+    /// Go `TableAsNameOpt`, or `TableAsNameOptDelete` for which RETURNING
+    /// without `AS` starts the RETURNING clause.
+    fn parse_opt_table_alias_with(
+        &mut self,
+        disallow_returning_alias: bool,
+    ) -> PResult<Option<tidb_ast::Name>> {
+        // The scanner makes one token of `AS OF`, which starts no alias.
         if self.is_kw(kw::AS_OF) {
             return Err(self.err_here("expected identifier after AS"));
         }
         if self.is_kw(kw::AS) {
             self.advance();
-            return Ok(Some(self.parse_explicit_alias_name()?));
+            return self.parse_identifier_name().map(Some);
         }
-        // Go `parseSelectField`: RETURNING is never an implicit field alias,
-        // so that it can start a DML RETURNING clause (yacc:
-        // FieldAsNameOpt %prec higherThanReturning).
-        if self.is_kw(kw::RETURNING) {
+        if disallow_returning_alias && self.is_kw(kw::RETURNING) || !self.is_implicit_alias_at(0) {
             return Ok(None);
         }
-        Ok(self.take_implicit_alias())
+        self.parse_identifier_name().map(Some)
     }
 
-    fn parse_opt_table_alias(&mut self) -> PResult<Option<tidb_ast::Name>> {
-        self.parse_opt_table_alias_with(false)
-    }
-
-    /// Go `parseTableSource`'s alias step. `disallow_returning_alias` is
-    /// Go's one-shot `disallowReturningAlias`: in a single-table DELETE,
-    /// RETURNING after the table name starts a RETURNING clause and is never
-    /// an implicit alias (yacc: TableAsNameOptDelete). A bare string literal
-    /// is a valid implicit table alias there; only the `AS` form rejects it.
-    fn parse_opt_table_alias_with(
-        &mut self,
-        disallow_returning_alias: bool,
-    ) -> PResult<Option<tidb_ast::Name>> {
-        if self.is_kw(kw::AS) {
-            self.advance();
-            if self.peek().kind == TokenKind::Str {
-                return Err(self.err_here("table alias must be an identifier"));
-            }
-            return Ok(Some(self.parse_explicit_alias_name()?));
-        }
-        if disallow_returning_alias && self.is_kw(kw::RETURNING) {
-            return Ok(None);
-        }
-        Ok(self.take_implicit_alias())
-    }
-
-    /// Return the eligible alias text without advancing. A string literal is
-    /// checked *after* decoding under the active charset and SQL mode; its
-    /// owned value can then go straight into the AST. Other names keep their
-    /// token text until the parser commits to consuming the alias.
-    fn implicit_alias_at(&self, n: usize) -> Option<Cow<'_, str>> {
-        if self.is_full_outer_join_at(n) {
-            return None;
-        }
-        let token = self.peek_n(n);
-        let text = match token.kind {
-            TokenKind::Ident => Cow::Borrowed(token.text.as_ref()),
-            TokenKind::Str => Cow::Owned(self.decode_string(&token.text)),
-            TokenKind::Keyword if !is_alias_excluded_keyword(&token.text) => {
-                return Some(Cow::Borrowed(&token.text));
-            }
-            _ => return None,
-        };
-        if text.eq_ignore_ascii_case("FETCH")
-            || (text.eq_ignore_ascii_case("WINDOW")
-                && self.peek_n(n + 1).kind == TokenKind::Ident
-                && self.is_kw_at(n + 2, kw::AS))
-        {
-            return None;
-        }
-        Some(text)
-    }
-
-    fn take_implicit_alias(&mut self) -> Option<tidb_ast::Name> {
-        let name = if let Some(decoded) = self.lookahead_aliases.remove(&self.pos) {
-            decoded.into()
-        } else {
-            match self.implicit_alias_at(0)? {
-                Cow::Owned(decoded) => decoded.into(),
-                Cow::Borrowed(name) => crate::normalize_name(name),
-            }
-        };
-        self.advance();
-        Some(name)
-    }
-
-    /// Reports whether the CURRENT token is eligible as an EXPLICIT `AS
-    /// name` alias — mirrors Go's `IsReserved` check at
-    /// `select_parser.go:455`/`join_parser.go:558` exactly (see
-    /// [`Parser::parse_opt_alias`]'s own doc).
-    fn can_be_explicit_alias_name(&self) -> bool {
-        matches!(self.peek().kind, TokenKind::Ident | TokenKind::Str)
-            || (self.peek().kind == TokenKind::Keyword && !crate::keyword_token_reserved(self.peek()))
-    }
-
-    /// Parses an EXPLICIT `AS name` alias name that MUST be present —
-    /// unlike the bare form, `AS` alone with nothing eligible following
-    /// it is a genuine `ParseError`, not a silently-absent alias. See
-    /// [`Parser::parse_opt_alias`]'s own doc for why this uses a
-    /// different (broader) acceptance gate than [`Parser::take_implicit_alias`].
-    fn parse_explicit_alias_name(&mut self) -> PResult<tidb_ast::Name> {
-        if self.can_be_explicit_alias_name() {
-            Ok(self.bump_alias_token())
-        } else {
-            Err(self.err_here("expected identifier"))
-        }
-    }
-
-    /// Consumes the current (already-validated-eligible) token as an
-    /// alias name, decoding a string literal or normalizing an
-    /// identifier/keyword as appropriate.
-    fn bump_alias_token(&mut self) -> tidb_ast::Name {
-        let name = self.bump();
-        if name.kind == TokenKind::Str {
-            self.decode_string(&name.text).into()
-        } else {
-            crate::normalize_name(&name.text)
-        }
+    /// Whether the word at `n` is an alias without `AS`.
+    fn is_implicit_alias_at(&self, n: usize) -> bool {
+        crate::is_identifier(self.peek_n(n)) && !self.is_full_outer_join_at(n)
     }
 }
 
@@ -1238,110 +1046,4 @@ fn is_string_value_literal(expr: &Expr) -> bool {
         inner = next;
     }
     matches!(inner, Expr::String(_))
-}
-
-/// Whether `name` is one of the keywords real MySQL/TiDB never accepts
-/// as a bare (no-`AS`) implicit alias — mirrors real TiDB's own
-/// `pkg/parser/select_clauses_parser.go`'s `CanBeImplicitAlias` exactly
-/// (read directly, then spot-checked against `godump restore` for
-/// several less-obvious entries, e.g. confirming `WINDOW` is excluded
-/// EVEN with an explicit `AS` — `SELECT 1 AS window` is also a genuine
-/// `ParseError` there, so no extra context-dependent lookahead is
-/// needed for it here beyond this flat exclusion list). Every OTHER
-/// keyword — including many that look "reserved" at a glance, like
-/// `SUM`/`JSON`/`BINARY`/`CHAR`/`TIMESTAMP`/`MATCH`/`COLLATION` — is a
-/// perfectly valid bare alias (confirmed via `godump restore`:
-/// `SELECT 1 sum`/`SELECT 1 json`/`SELECT 1 binary` all parse fine).
-fn is_alias_excluded_keyword(name: &str) -> bool {
-    tidb_lexer::is_reserved(name) || matches!(
-        crate::ascii_upper(&name).as_bytes(),
-        b"SELECT"
-            | b"FROM"
-            | b"WHERE"
-            | b"GROUP"
-            | b"ORDER"
-            | b"LIMIT"
-            | b"HAVING"
-            | b"SET"
-            | b"UPDATE"
-            | b"DELETE"
-            | b"INSERT"
-            | b"INTO"
-            | b"VALUES"
-            | b"ON"
-            | b"USING"
-            | b"AS"
-            | b"IF"
-            | b"EXISTS"
-            | b"JOIN"
-            | b"INNER"
-            | b"CROSS"
-            | b"LEFT"
-            | b"RIGHT"
-            | b"NATURAL"
-            | b"STRAIGHT_JOIN"
-            | b"UNION"
-            | b"EXCEPT"
-            | b"INTERSECT"
-            | b"USE"
-            | b"IGNORE"
-            | b"FORCE"
-            | b"FETCH"
-            | b"OFFSET"
-            | b"FOR"
-            | b"LOCK"
-            | b"IN"
-            | b"NOT"
-            | b"AND"
-            | b"OR"
-            | b"IS"
-            | b"NULL"
-            | b"TRUE"
-            | b"FALSE"
-            | b"LIKE"
-            | b"BETWEEN"
-            | b"CASE"
-            | b"WHEN"
-            | b"THEN"
-            | b"ELSE"
-            | b"END"
-            | b"CREATE"
-            | b"ALTER"
-            | b"DROP"
-            | b"TABLE"
-            | b"INDEX"
-            | b"COLUMN"
-            | b"PRIMARY"
-            | b"KEY"
-            | b"UNIQUE"
-            | b"FOREIGN"
-            | b"CHECK"
-            | b"CONSTRAINT"
-            | b"DEFAULT"
-            | b"ALL"
-            | b"DISTINCT"
-            // Go's lexer maps DISTINCTROW to the same `distinct` token.
-            | b"DISTINCTROW"
-            | b"PARTITION"
-            | b"WITH"
-            | b"WINDOW"
-            | b"OVER"
-            | b"GROUPS"
-            | b"ROW"
-            | b"FUNCTION"
-            | b"OF"
-            | b"TABLESAMPLE"
-            // Window function names are reserved and cannot be aliases.
-            | b"CUME_DIST"
-            | b"DENSE_RANK"
-            | b"FIRST_VALUE"
-            | b"LAG"
-            | b"LAST_VALUE"
-            | b"LEAD"
-            | b"NTH_VALUE"
-            | b"NTILE"
-            | b"PERCENT_RANK"
-            | b"RANK"
-            | b"ROW_NUMBER"
-    )
 }

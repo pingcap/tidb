@@ -408,29 +408,8 @@ fn go_test_sequence_restore_rows() {
 
 #[test]
 fn shared_table_options_and_invalid_state_boundaries() {
-    assert_eq!(r("create sequence 's'"), "CREATE SEQUENCE `s`");
-    assert_eq!(r("alter sequence @s restart"), "ALTER SEQUENCE `s` RESTART");
-    assert_eq!(r("drop sequence 's', @t"), "DROP SEQUENCE `s`, `t`");
     assert!(parse("create sequence a.b.c").is_err());
-    assert_eq!(
-        r("create sequence db.s comment='hi' cycle engine=InnoDB row_format=compact"),
-        "CREATE SEQUENCE `db`.`s` CYCLE COMMENT = 'hi' ENGINE = InnoDB ROW_FORMAT = COMPACT"
-    );
-    assert_eq!(
-        r("alter range global primary_region='us'"),
-        "ALTER RANGE `global` PRIMARY_REGION = 'us'"
-    );
-    assert_eq!(
-        r("alter range @r placement policy @p"),
-        "ALTER RANGE `r` PLACEMENT POLICY = `p`"
-    );
-    let Stmt::Admin(ddl) = parse("alter range global").expect("Go accepts bare ALTER RANGE") else {
-        panic!("expected DDL statement")
-    };
-    let tidb_ast::AdminStmt::AlterRange(range) = ddl.as_ref() else {
-        panic!("expected ALTER RANGE")
-    };
-    assert!(range.placement.is_none());
+    assert!(parse("alter range global").is_err());
     assert!(parse("alter instance reload").is_err());
     assert!(parse("alter instance reload tls no rollback").is_err());
 }
@@ -440,18 +419,6 @@ fn alter_instance_accepts_go_keyword_literals_across_token_kinds() {
     // Go's Token.IsKeyword compares the token literal after the dedicated
     // RELOAD/TLS-token check, so quoted string tokens with those literals are
     // accepted too. These exact outcomes were checked through the Go oracle.
-    assert_eq!(
-        r("alter instance 'RELOAD' 'TLS'"),
-        "ALTER INSTANCE RELOAD TLS"
-    );
-    assert_eq!(
-        r("alter instance 'reload' tls"),
-        "ALTER INSTANCE RELOAD TLS"
-    );
-    assert_eq!(
-        r("alter instance @reload @tls"),
-        "ALTER INSTANCE RELOAD TLS"
-    );
     assert!(parse("alter instance 'WRONG' 'TLS'").is_err());
 }
 

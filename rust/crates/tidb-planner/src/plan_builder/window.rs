@@ -123,7 +123,7 @@ use tidb_exprctx::Columns;
 
 use super::{SubQueryCtx, SubqueryKind};
 use crate::expression_rewriter::ScalarSubqueryOutcome;
-use super::aggregation::{first_window_func, has_window_flag, is_aggregate_call, visit_exprs, walk_exprs};
+use super::aggregation::{first_window_func, has_window_flag, visit_exprs, walk_exprs};
 use tidb_infoschema::table_source::TableSource;
 use super::marker::{self, MarkerKind, PlanMarker};
 use super::{snapshot_schema_and_names, ClauseCode, PlanBuilder, PlanError, ProjectionField};
@@ -435,18 +435,7 @@ pub fn extract_window_funcs(fields: &mut [ProjectionField]) -> Vec<WindowFuncCal
 /// items followed by its `ORDER BY` items.
 #[must_use]
 pub fn all_by_items(spec: &WindowSpec) -> Vec<OrderItem> {
-    let mut items: Vec<OrderItem> = spec
-        .partition_by
-        .iter()
-        .map(|expr| OrderItem {
-            expr: expr.clone(),
-            // Go's `PartitionBy.Items` are `*ast.ByItem` whose `Desc` the
-            // parser leaves false; `compareItems` compares that field.
-            desc: false,
-        })
-        .collect();
-    items.extend(spec.order_by.iter().cloned());
-    items
+    spec.partition_by.iter().chain(&spec.order_by).cloned().collect()
 }
 
 /// Go `restoreByItemText(item)` (`:7017`).
@@ -592,9 +581,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         for (name, def) in specs {
             let lower = tidb_mysql::to_lowercase(name);
             if resolved.contains_key(&lower) {
-                return Err(PlanError::internal(format!(
-                    "Window '{name}' is defined twice"
-                )));
+                return Err(PlanError::from(
+                    tidb_plannererrors::ERR_WINDOW_DUPLICATE_NAME.gen_with_stack_by_args(&[name.as_str().into()]),
+                ));
             }
             resolved.insert(lower, NamedWindowSpec::new(name.clone(), def.clone()));
         }
@@ -850,7 +839,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             def.spec
                 .partition_by
                 .iter()
-                .chain(def.spec.order_by.iter().map(|item| &item.expr))
+                .chain(&def.spec.order_by)
+                .map(|item| &item.expr)
         });
         let holders = fields
             .iter()
@@ -931,212 +921,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         Ok(())
     }
 
-    /// Go `resolveWindowFunction(ctx, sel, p)` (`:3048`), the COLUMN half:
-    /// "resolve the columns that don't exist in select fields".
-    ///
-    /// A window function is built ABOVE the select list's projection, so every
-    /// column its arguments, `PARTITION BY` or `ORDER BY` names must be
-    /// projected — `SELECT SUM(a) OVER (ORDER BY b)` has no `b` in its select
-    /// list, and without this pass `b` is simply not there any more.
-    ///
-    /// The resolution is `havingWindowAndOrderbyExprResolver`'s
-    /// `resolveFieldsFirst == false` arm (`:2857`), which for `fieldList`,
-    /// `windowOrderByClause` and `partitionByClause` resolves against the
-    /// PLAN ONLY and never falls back to the select fields. `resolveFromPlan`
-    /// (`:2800`) then appends an `Auxiliary` select field per reference —
-    /// UNCONDITIONALLY, so two references to one column append two fields —
-    /// and records `colMapper[node] = index`, which is
-    /// [`MarkerKind::Column`] here.
-    ///
-    /// `// narrowing:` Go runs this at `:4397`, BEFORE
-    /// `resolveHavingAndOrderBy`; here it runs after, so that a window
-    /// function hoisted out of `ORDER BY` into a hidden field (Go's own
-    /// `:3075` `OrderBy` loop) is already present and gets resolved by the
-    /// same pass. Only the ORDER of the appended hidden fields differs, and
-    /// `buildSelect`'s `:4620` trailing projection trims all of them.
-    ///
-    /// The SUBQUERY half of the same Go function is
-    /// [`Self::subquery_outer_columns`] with [`append_auxiliary_fields`].
-    ///
-    /// # Errors
-    ///
-    /// `ErrUnknownColumn` for a reference that names neither this block nor an
-    /// outer one.
-    pub fn resolve_window_function(
-        &self,
-        windows: &mut [(String, WindowDef)],
-        fields: &mut Vec<ProjectionField>,
-        names: SourceNames<'_>,
-    ) -> Result<(), PlanError> {
-        // Go ranges over the select list as it was: the auxiliary fields this
-        // appends are not walked. A window function inside an aggregate is
-        // one of those, and stays to be refused.
-        for position in 0..fields.len() {
-            if !has_window_flag(&fields[position].expr) {
-                continue;
-            }
-            let mut expr = fields[position].expr.clone();
-            self.resolve_window_expr_columns(&mut expr, fields, names, None, false)?;
-            fields[position].expr = expr;
-        }
-        // `:3069` `for _, spec := range sel.WindowSpecs`: a named spec is
-        // resolved whether or not any function uses it.
-        for (_, def) in windows.iter_mut() {
-            // Go master resolves spec partition/order columns in place (the
-            // `havingWindowAndOrderbyExprResolver` column arm maps them without
-            // appending a select field); a spec column that is already
-            // projected stays bound through this hidden duplicate, and the
-            // window-stage projection skips emitting it.
-            for expr in &mut def.spec.partition_by {
-                self.resolve_window_expr_columns(
-                    expr,
-                    fields,
-                    names,
-                    Some("window partition by"),
-                    true,
-                )?;
-            }
-            for item in &mut def.spec.order_by {
-                self.resolve_window_expr_columns(
-                    &mut item.expr,
-                    fields,
-                    names,
-                    Some("window order by"),
-                    true,
-                )?;
-            }
-        }
-        Ok(())
-    }
-
-    /// One expression's worth of [`Self::resolve_window_function`].
-    fn resolve_window_expr_columns(
-        &self,
-        expr: &mut Expr,
-        fields: &mut Vec<ProjectionField>,
-        names: SourceNames<'_>,
-        // The clause an unknown column is reported in (`window partition by` /
-        // `window order by`), `None` for a window function's own arguments.
-        spec_clause: Option<&'static str>,
-        // Whether this walks a `WINDOW name AS (...)` definition's columns.
-        spec_walk: bool,
-    ) -> Result<(), PlanError> {
-        let mut error = None;
-        visit_exprs(expr, &mut |node| {
-            if error.is_some() {
-                return true;
-            }
-            // A marker some earlier pass substituted is already bound.
-            if PlanMarker::from_expr(node).is_some() {
-                return true;
-            }
-            // An inline `OVER (...)` names its own clauses: Go's resolver
-            // walks the arguments, then the partition and order items, and an
-            // unknown column reports the clause it sits in. The parts handled
-            // here are markers afterwards, so the walk below skips them.
-            if let Expr::Window {
-                args,
-                over: WindowOver::Def(def),
-                ..
-            } = node
-            {
-                let parts = args
-                    .iter_mut()
-                    .map(|arg| (arg, None))
-                    .chain(
-                        def.spec
-                            .partition_by
-                            .iter_mut()
-                            .map(|expr| (expr, Some("window partition by"))),
-                    )
-                    .chain(
-                        def.spec
-                            .order_by
-                            .iter_mut()
-                            .map(|item| (&mut item.expr, Some("window order by"))),
-                    );
-                for (part, clause) in parts {
-                    if let Err(failure) =
-                        self.resolve_window_expr_columns(part, fields, names, clause, false)
-                    {
-                        error = Some(failure);
-                        return true;
-                    }
-                }
-                return false;
-            }
-            if is_aggregate_call(node) {
-                // Go's windowAggMap points to an auxiliary select field.
-                // Its arguments must stay in the pre-aggregation scope.
-                let index = fields.len();
-                fields.push(ProjectionField {
-                    default_name: None,
-                    window_spec_column: false,
-                    expr: node.clone(),
-                    column_reference: false,
-                    alias: Some(format!("sel_agg_{index}")),
-                    text: None,
-                    hidden: true,
-                });
-                marker::substitute(node, PlanMarker::new(MarkerKind::Column, index));
-                return true;
-            }
-            let Expr::Column(path) = node else {
-                return false;
-            };
-            if let Some(resolved) = names.find(path) {
-                // Go master maps an already-projected column in place without
-                // appending a select field. Rebind to the existing field when
-                // one carries this column: appending a duplicate leaked an
-                // extra projected column above the window (TPC-DS q12's
-                // `partition by i_class`). Only a column that no field
-                // carries yet (wildcard expansion edges) is appended.
-                for (existing_index, field) in fields.iter().enumerate() {
-                    if let Expr::Column(existing) = &field.expr {
-                        // The two may qualify the column differently, so
-                        // compare what the names resolve to.
-                        if names.find(existing) == Some(resolved) {
-                            marker::substitute(
-                                node,
-                                PlanMarker::new(MarkerKind::Column, existing_index),
-                            );
-                            return true;
-                        }
-                    }
-                }
-                let index = fields.len();
-                fields.push(ProjectionField {
-                    default_name: None,
-                    window_spec_column: spec_walk,
-                    expr: node.clone(),
-                    column_reference: true,
-                    alias: None,
-                    text: None,
-                    hidden: true,
-                });
-                marker::substitute(node, PlanMarker::new(MarkerKind::Column, index));
-                return true;
-            }
-            // `:2871` "If we can't find it any where, it may be a correlated
-            // column" — left alone for the rewriter's outer-scope pass.
-            if self
-                .outer_names
-                .iter()
-                .any(|scope| super::find_field_name(scope, path).is_some())
-            {
-                return true;
-            }
-            error = Some(PlanError::from(
-                tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
-                    path.join(".").into(),
-                    (spec_clause.unwrap_or("field list")).into(),
-                ]),
-            ));
-            true
-        });
-        error.map_or(Ok(()), Err)
-    }
-
     /// Go `checkOriginWindowFrameBound(bound, spec, orderByItems)` (`:7196`).
     ///
     /// # Errors
@@ -1160,10 +944,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let unit = interval_unit(offset);
         if frame.kind == FrameKind::Rows {
             if unit.is_some() {
-                return Err(PlanError::internal(format!(
-                    "Window '{}' with ROWS frame requires an integer frame value",
-                    window_name(&spec.name)
-                )));
+                return Err(PlanError::from(
+                    tidb_plannererrors::ERR_WINDOW_ROWS_INTERVAL_USE
+                        .gen_with_stack_by_args(&[(window_name(&spec.name)).into()]),
+                ));
             }
             match self.frame_offset_uint(offset) {
                 Some((_, false)) => return Ok(()),
@@ -1324,23 +1108,33 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         Ok(())
     }
 
-    /// The offset expression of a frame bound as a `u64`, standing for Go
-    /// `getUintFromNode(ctx, expr, false)` (`util.go`), whose third result
-    /// "is the expected type" is `None` here.
-    ///
-    /// Go's own function reads `*ast.ValueExpr` and `*ast.ParamMarkerExpr`
-    /// directly. Rewriting against an EMPTY scope is the same restriction by
-    /// another road: a bound offset that names a column does not build, and so
-    /// reports `None` exactly as Go's `default: return 0, false, false` does.
+    /// Go `getUintFromNode(ctx, n, false)` for a frame bound: its value, and
+    /// whether it is NULL. A parameter is read through its string form, so
+    /// `'2'` and `1.5` are the integers they convert to.
     fn frame_offset_uint(&self, offset: &Expr) -> Option<(u64, bool)> {
-        // `getUintFromNode`'s `if !v.InExecute { return 0, false, true }`.
-        if matches!(offset, Expr::ParamMarker { state, .. } if !state.in_execute()) {
-            return Some((0, false));
+        match offset {
+            Expr::Int(digits) => digits.parse().ok().map(|value| (value, false)),
+            Expr::ParamMarker { state, .. } => state.read(|state| {
+                if !state.in_execute {
+                    return Some((0, false));
+                }
+                let value = state.value.as_ref()?.downcast_ref::<tidb_datatype::Datum>()?;
+                if value.is_null() {
+                    return Some((0, true));
+                }
+                let text = value.sql_string().ok()?;
+                let converted = tidb_datatype::str_to_uint(&text, false);
+                match converted.event {
+                    None => {}
+                    Some(tidb_datatype::ScalarConversionEvent::Truncated) => {
+                        self.ctx.append_warning(1292, &format!("Truncated incorrect DOUBLE value: '{text}'"));
+                    }
+                    Some(_) => return None,
+                }
+                Some((converted.value, false))
+            }),
+            _ => None,
         }
-        let expr = self
-            .rewrite_scalar(offset, &Schema::default(), &[], &BTreeMap::new())
-            .ok()?;
-        get_uint64_from_constant(&expr, self.ctx)
     }
 
     /// Go `buildWindowFunctionFrameBound(ctx, spec, orderByItems, boundClause)`
@@ -1773,7 +1567,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         self.cur_clause = ClauseCode::PartitionBy;
         let plan = self.build_by_items_for_window(
             plan,
-            &partition_by_items(&spec.def.spec),
+            &spec.def.spec.partition_by,
             build_clause,
             markers,
             &mut proj_exprs,
@@ -2079,20 +1873,6 @@ fn take_only_child(plan: LogicalPlan) -> LogicalPlan {
     }
 }
 
-/// Go `spec.PartitionBy.Items` as [`OrderItem`]s, which is the shape
-/// `buildByItemsForWindow` takes for BOTH lists. Go's `ByItem.Desc` is false
-/// for every `PARTITION BY` entry.
-#[must_use]
-pub fn partition_by_items(spec: &WindowSpec) -> Vec<OrderItem> {
-    spec.partition_by
-        .iter()
-        .map(|expr| OrderItem {
-            expr: expr.clone(),
-            desc: false,
-        })
-        .collect()
-}
-
 /// Go `expression.ParamMarkerInPrepareChecker` over a window function's
 /// arguments: whether the marker visited last is not in an `EXECUTE`, which
 /// is `NewWindowFuncDesc`'s `skipCheckArgs`.
@@ -2131,27 +1911,6 @@ pub(super) fn has_subquery(expr: &Expr) -> bool {
     let mut finder = Finder(false);
     tidb_ast::Visitable::accept_ref(expr, &mut finder);
     finder.0
-}
-
-/// The names a select block's plan resolves, as Go `resolveFromPlan` reads
-/// them: its output, then the `FullNames` a USING/NATURAL join keeps for the
-/// columns it merged away.
-#[derive(Clone, Copy)]
-pub struct SourceNames<'a> {
-    /// The plan's output names.
-    pub output: &'a [FieldName],
-    /// The join's full names.
-    pub full: Option<&'a [FieldName]>,
-}
-
-impl SourceNames<'_> {
-    /// The place of the name `path` reads: whether it is a full name's, and
-    /// its index there.
-    fn find(&self, path: &[tidb_ast::Name]) -> Option<(bool, usize)> {
-        super::find_field_name(self.output, path).map(|index| (false, index)).or_else(|| {
-            super::find_field_name(self.full?, path).map(|index| (true, index))
-        })
-    }
 }
 
 /// A subquery an expression holds, and the form that holds it.
@@ -2243,15 +2002,10 @@ pub(super) fn append_auxiliary_fields(fields: &mut Vec<ProjectionField>, columns
         if carried {
             continue;
         }
-        let names = &column.names;
-        let path = [&names.database, &names.table, &names.column]
-            .into_iter()
-            .map(|name| name.original.as_str())
-            .filter(|part| !part.is_empty());
         fields.push(ProjectionField {
             default_name: None,
             window_spec_column: false,
-            expr: Expr::Column(tidb_ast::name_path(path)),
+            expr: super::having_window_order_by_resolver::source_column(column),
             column_reference: true,
             alias: None,
             text: None,

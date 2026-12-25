@@ -206,8 +206,8 @@ fn json_and_approximate_aggregates() {
         "JSON documents may not contain NULL member names.",
     );
     // Neither JSON aggregate accepts DISTINCT -- Go's parser rejects it.
-    crate::tests_support::assert_err(session.run("SELECT JSON_ARRAYAGG(DISTINCT i) FROM t"), 1064, "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 31 near \"i) FROM t\" ");
-    crate::tests_support::assert_err(session.run("SELECT JSON_OBJECTAGG(DISTINCT s, i) FROM t"), 1064, "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 32 near \"s, i) FROM t\" ");
+    crate::tests_support::assert_err(session.run("SELECT JSON_ARRAYAGG(DISTINCT i) FROM t"), 1064, "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 29 near \"DISTINCT i) FROM t\" ");
+    crate::tests_support::assert_err(session.run("SELECT JSON_OBJECTAGG(DISTINCT s, i) FROM t"), 1064, "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 30 near \"DISTINCT s, i) FROM t\" ");
 
     // APPROX_COUNT_DISTINCT is EXACT at this cardinality: Go's BJKST
     // sketch discards nothing below 65536 distinct values.
@@ -234,10 +234,6 @@ fn json_and_approximate_aggregates() {
     assert_eq!(
         row_text(session.run("SELECT APPROX_COUNT_DISTINCT(i) FROM t WHERE id < 0")),
         [["0"]]
-    );
-    assert_eq!(
-        row_text(session.run("SELECT APPROX_COUNT_DISTINCT(DISTINCT i) FROM t")),
-        [["4"]]
     );
 
     // APPROX_PERCENTILE ranks the group's values at ordinal rank
@@ -287,10 +283,6 @@ fn json_and_approximate_aggregates() {
     assert_eq!(
         row_text(session.run("SELECT APPROX_PERCENTILE(i, 50) FROM p WHERE g = 99")),
         [["NULL"]]
-    );
-    assert_eq!(
-        row_text(session.run("SELECT APPROX_PERCENTILE(DISTINCT i, 50) FROM p WHERE g = 1")),
-        [["2"]]
     );
     // The percentage is validated at PLAN time, against [1, 100].
     crate::tests_support::assert_err(
@@ -390,83 +382,15 @@ fn json_and_approximate_aggregates() {
             ["6", "{\"a\": 30, \"c\": 40}"],
         ]
     );
-    for pipeline in [0, 1] {
-        session
-            .run(&format!(
-                "SET tidb_enable_pipelined_window_function={pipeline}"
-            ))
-            .unwrap();
-        assert_eq!(
-            row_text(
-                session.run(
-                    "SELECT id, APPROX_COUNT_DISTINCT(i) OVER (ORDER BY id) FROM t ORDER BY id"
-                )
-            ),
-            [
-                ["1", "1"],
-                ["2", "2"],
-                ["3", "2"],
-                ["4", "3"],
-                ["5", "3"],
-                ["6", "4"]
-            ]
-        );
-        assert_eq!(
-            row_text(session.run("SELECT id, APPROX_COUNT_DISTINCT(i) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY id")),
-            [["1", "1"], ["2", "2"], ["3", "1"], ["4", "1"], ["5", "1"], ["6", "2"]]
-        );
-        assert_eq!(
-            row_text(session.run("SELECT i, APPROX_PERCENTILE(i, 50) OVER (PARTITION BY g ORDER BY i) FROM p WHERE g = 1 ORDER BY i")),
-            [["1", "1"], ["2", "1"], ["3", "2"], ["4", "2"]]
-        );
-        assert_eq!(
-            row_text(session.run("SELECT i, APPROX_PERCENTILE(i, 50) OVER (PARTITION BY g ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM p WHERE g = 1 ORDER BY i")),
-            [["1", "1"], ["2", "1"], ["3", "2"], ["4", "3"]]
-        );
-        assert_eq!(
-            row_text(session.run("SELECT i, APPROX_PERCENTILE(i, 50) OVER (ORDER BY i ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) FROM p WHERE g = 1 ORDER BY i")),
-            [["1", "2"], ["2", "3"], ["3", "4"], ["4", "NULL"]]
-        );
-        assert_eq!(
-            row_text(session.run("SELECT i, APPROX_PERCENTILE(s, 50) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM p WHERE g = 1 ORDER BY i")),
-            [["1", "NULL"], ["2", "NULL"], ["3", "NULL"], ["4", "NULL"]]
-        );
+    // Go's grammar gives neither approximate aggregate a DISTINCT or a window.
+    for call in [
+        "APPROX_COUNT_DISTINCT(DISTINCT i)",
+        "APPROX_PERCENTILE(DISTINCT i, 50)",
+        "APPROX_COUNT_DISTINCT(i) OVER ()",
+        "APPROX_PERCENTILE(i, 50) OVER ()",
+    ] {
+        assert_eq!(crate::tests_support::err_code(session.run(&format!("SELECT {call} FROM p"))), 1064, "{call}");
     }
-    crate::tests_support::assert_err(
-        session.run("SELECT APPROX_COUNT_DISTINCT(DISTINCT i) OVER () FROM t"),
-        1235,
-        "This version of TiDB doesn't yet support '<window function>(DISTINCT ..)'",
-    );
-}
-
-#[test]
-fn approximate_aggregate_distinct_modifier_matches_go_builder() {
-    let mut session = Session::new();
-    session.run("CREATE TABLE duplicates(v INT)").unwrap();
-    session
-        .run("INSERT INTO duplicates VALUES (1),(1),(1),(9)")
-        .unwrap();
-    session
-        .run("CREATE TABLE letters(v VARCHAR(8) COLLATE utf8mb4_general_ci)")
-        .unwrap();
-    session
-        .run("INSERT INTO letters VALUES ('a'),('A')")
-        .unwrap();
-    assert_eq!(
-        row_text(
-            session.run(
-                "SELECT APPROX_COUNT_DISTINCT(v),APPROX_COUNT_DISTINCT(DISTINCT v) FROM letters"
-            )
-        ),
-        [["1", "1"]]
-    );
-    // Go's percentile builder ignores HasDistinct and counts every input row.
-    assert_eq!(
-        row_text(session.run(
-            "SELECT APPROX_PERCENTILE(v,75),APPROX_PERCENTILE(DISTINCT v,75) FROM duplicates"
-        )),
-        [["1", "1"]]
-    );
 }
 
 /// `JSON_ARRAYAGG`/`JSON_OBJECTAGG` over a BINARY-charset value: Go wraps it

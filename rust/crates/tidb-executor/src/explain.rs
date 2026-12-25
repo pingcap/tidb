@@ -557,6 +557,9 @@ fn render_physical_plan(
     runtime: bool,
     scalar_subqueries: &[std::sync::Arc<crate::driver::planner_bridge::ScalarSubqueryPlan>],
 ) -> Result<SelectMeta, DriverError> {
+    if matches!(format, ExplainFormat::Vars) {
+        return Ok((Vec::new(), Vec::new()));
+    }
     if matches!(format, ExplainFormat::Dot) {
         return Ok(explain_dot_rows(physical));
     }
@@ -685,10 +688,6 @@ fn render_physical_plan(
 
 /// go `Explain.prepareDotInfo` (`pkg/planner/core/common_plans.go:1341`): the
 /// plan rendered as one GraphViz `digraph` document in a single TEXT cell.
-/// Each task opens a `cluster<N>` subgraph labelled with its task type, then
-/// walks its operators breadth-first writing one `"parent" -> "child"` edge
-/// per child; reader/cop splits (go's `copTasks`/`pipelines` queues) do not
-/// arise at this tier, where a reader is an ordinary node of the same tree.
 ///
 /// Go's `Update`, `Delete` and `Insert` are no `base.PhysicalPlan`, so their
 /// graph has no row.
@@ -699,7 +698,7 @@ fn explain_dot_rows(physical: &PhysicalPlan) -> SelectMeta {
     }
     let mut buffer = String::new();
     buffer.push_str(&format!("\ndigraph {} {{\n", physical.explain_id(false)));
-    prepare_task_dot(physical, "root", &mut buffer);
+    prepare_task_dot(physical, false, "root", &mut buffer);
     buffer.push_str("}\n");
     (
         vec![("dot contents".to_owned(), field_type)],
@@ -707,29 +706,60 @@ fn explain_dot_rows(physical: &PhysicalPlan) -> SelectMeta {
     )
 }
 
-/// go `Explain.prepareTaskDot`: one cluster per task, breadth-first edges
-/// inside it.
-fn prepare_task_dot(plan: &PhysicalPlan, task_tp: &str, buffer: &mut String) {
-    buffer.push_str(&format!("subgraph cluster{}{{\n", plan.id()));
-    buffer.push_str("node [style=filled, color=lightgrey]\n");
-    buffer.push_str("color=black\n");
-    buffer.push_str(&format!("label = \"{}\"\n", task_tp));
+/// Go `Explain.prepareTaskDot`: a `cluster<N>` subgraph for the task, with one
+/// edge for each child of its operators, breadth first; then the tasks its
+/// readers push down, and the edges to them. `is_child_of_inl` marks the table
+/// side of an index lookup.
+fn prepare_task_dot(plan: &PhysicalPlan, is_child_of_inl: bool, task_tp: &str, buffer: &mut String) {
+    use std::fmt::Write as _;
+    let _ = write!(
+        buffer,
+        "subgraph cluster{}{{\nnode [style=filled, color=lightgrey]\ncolor=black\nlabel = \"{task_tp}\"\n",
+        plan.id()
+    );
     if plan.children().is_empty() {
-        buffer.push_str(&format!("\"{}\"\n", plan.explain_id(false)));
+        let _ = writeln!(buffer, "\"{}\"", plan.explain_id(is_child_of_inl));
     }
-    let mut queue = std::collections::VecDeque::new();
-    queue.push_back(plan);
+    let mut cop_tasks: Vec<(&PhysicalPlan, bool)> = Vec::new();
+    let mut pipelines = String::new();
+    let mut queue = std::collections::VecDeque::from([plan]);
     while let Some(current) = queue.pop_front() {
+        let first = cop_tasks.len();
+        match current {
+            PhysicalPlan::TableReader(reader) => {
+                cop_tasks.extend(reader.table_plan.as_deref().map(|plan| (plan, false)));
+            }
+            PhysicalPlan::IndexReader(reader) => {
+                cop_tasks.extend(reader.index_plan.as_deref().map(|plan| (plan, false)));
+            }
+            PhysicalPlan::IndexLookUpReader(reader) => {
+                cop_tasks.extend(reader.table_plan.as_deref().map(|plan| (plan, true)));
+                cop_tasks.extend(reader.index_plan.as_deref().map(|plan| (plan, false)));
+            }
+            PhysicalPlan::IndexMergeReader(reader) => {
+                cop_tasks.extend(reader.partial_plans_raw.iter().map(|plan| (plan, false)));
+                cop_tasks.extend(reader.table_plan.as_deref().map(|plan| (plan, true)));
+            }
+            _ => {}
+        }
+        for (task, _) in &cop_tasks[first..] {
+            let _ = writeln!(pipelines, "\"{}\" -> \"{}\"", current.explain_id(false), task.explain_id(false));
+        }
         for child in current.children() {
-            buffer.push_str(&format!(
-                "\"{}\" -> \"{}\"\n",
-                current.explain_id(false),
-                child.explain_id(false)
-            ));
+            let _ = writeln!(
+                buffer,
+                "\"{}\" -> \"{}\"",
+                current.explain_id(is_child_of_inl),
+                child.explain_id(is_child_of_inl)
+            );
             queue.push_back(child);
         }
     }
     buffer.push_str("}\n");
+    for (task, is_child_of_inl) in cop_tasks {
+        prepare_task_dot(task, is_child_of_inl, "cop", buffer);
+    }
+    buffer.push_str(&pipelines);
 }
 
 /// Go `buildExplain` for a plain EXPLAIN: the target plan is built, not run

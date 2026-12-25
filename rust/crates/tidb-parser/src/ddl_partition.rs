@@ -69,7 +69,7 @@ pub(super) fn parse_partition_options(parser: &mut Parser) -> PResult<TableParti
         parser.expect_kw(kw::INDEXES)?;
         parser.expect_op("(")?;
         loop {
-            let name = parser.parse_ident_like_name()?;
+            let name = parser.parse_identifier()?;
             let global = if parser.is_kw(kw::GLOBAL) {
                 parser.bump();
                 true
@@ -92,6 +92,16 @@ pub(super) fn parse_partition_options(parser: &mut Parser) -> PResult<TableParti
         definitions,
         update_indexes,
     };
+    // Go checks the partitions once the statement goes on as it may.
+    if !parser.at_statement_end()
+        && !parser.is_insert_source()
+        && ![kw::AS, kw::IGNORE, kw::ON, kw::REPLACE, kw::SPLIT, kw::VALUES]
+            .iter()
+            .any(|&word| parser.is_kw(word))
+        && !parser.is_op("(")
+    {
+        return Err(parser.err_here("unexpected token after the partitions"));
+    }
     // Go's grammar action appends `opt.Validate()`'s error as it is.
     partitioning
         .validate()
@@ -106,6 +116,9 @@ fn parse_partition_method(parser: &mut Parser, subpartition: bool) -> PResult<Pa
     } else {
         false
     };
+    if linear && !parser.is_kw(kw::HASH) && !parser.is_kw(kw::KEY) {
+        return Err(parser.err_here("expected HASH or KEY after LINEAR"));
+    }
     let kind = if parser.is_kw(kw::HASH) {
         parser.bump();
         PartitionType::HASH
@@ -142,15 +155,14 @@ fn parse_partition_method(parser: &mut Parser, subpartition: bool) -> PResult<Pa
         PartitionType::KEY => {
             if parser.is_kw(kw::ALGORITHM) {
                 parser.bump();
-                if parser.is_op("=") || parser.is_op(":=") {
-                    parser.bump();
-                } else {
-                    return Err(parser.err_here("expected '=' or ':=' after KEY ALGORITHM"));
+                parser.expect_op("=")?;
+                let algorithm = parser.parse_length_num()?;
+                if !parser.is_op("(") {
+                    return Err(parser.err_here("expected the columns of KEY"));
                 }
-                let algorithm = parse_partition_count(parser, "KEY ALGORITHM")?;
                 if !(1..=2).contains(&algorithm) {
                     // Go `p.syntaxError(0)`: ErrSyntax (1149).
-                    return Err(parser.err_coded(&crate::parser_errors::ERR_SYNTAX, "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use"));
+                    return Err(parser.err_coded(&crate::parser_errors::ERR_SYNTAX, super::SYNTAX_ERROR_TEXT));
                 }
                 method.key_algorithm = Some(algorithm);
             }
@@ -169,26 +181,20 @@ fn parse_partition_method(parser: &mut Parser, subpartition: bool) -> PResult<Pa
                 parser.expect_op("(")?;
                 let expr = parser.parse_expr(prec::BIT_OR)?;
                 let unit = if !parser.is_op(")") {
-                    Some(parser.parse_bare_time_unit()?)
+                    Some(parser.parse_time_unit()?)
                 } else {
                     None
                 };
                 parser.expect_op(")")?;
-                let first_range_end = if parser.is_kw(kw::FIRST) {
-                    Some(parse_partition_less_than_bound(parser, "FIRST")?)
+                // The first and the last partition come together.
+                let (first_range_end, last_range_end) = if parser.is_kw(kw::FIRST) {
+                    (
+                        Some(parse_partition_less_than_bound(parser, "FIRST")?),
+                        Some(parse_partition_less_than_bound(parser, "LAST")?),
+                    )
                 } else {
-                    None
+                    (None, None)
                 };
-                let last_range_end = if parser.is_kw(kw::LAST) {
-                    Some(parse_partition_less_than_bound(parser, "LAST")?)
-                } else {
-                    None
-                };
-                if first_range_end.is_some() && last_range_end.is_none() {
-                    return Err(
-                        parser.err_here("FIRST PARTITION must be followed by LAST PARTITION")
-                    );
-                }
                 let null_partition = if parser.is_kw(kw::NULL) {
                     parser.bump();
                     parser.expect_kw(kw::PARTITION)?;
@@ -225,19 +231,13 @@ fn parse_partition_method(parser: &mut Parser, subpartition: bool) -> PResult<Pa
             if parser.is_kw(kw::INTERVAL) {
                 parser.bump();
                 method.expr = Some(parser.parse_expr(prec::NONE)?);
-                method.unit = Some(parser.parse_bare_time_unit()?);
-            }
-            if parser.is_kw(kw::LIMIT) {
+                method.unit = Some(parser.parse_time_unit()?);
+            } else if parser.is_kw(kw::LIMIT) {
                 parser.bump();
                 // Go uses `parseUint64` here rather than the `PARTITIONS`
                 // non-zero validator, so zero remains a representable source
                 // value even though it restores as absence.
-                method.limit = parse_partition_uint(parser, "SYSTEM_TIME LIMIT")?;
-            }
-            if method.expr.is_some() && method.limit > 0 {
-                return Err(
-                    parser.err_here("SYSTEM_TIME partition cannot have both INTERVAL and LIMIT")
-                );
+                method.limit = parser.parse_length_num()?;
             }
         }
         // `kind` was just produced from the keyword vocabulary above, so no
@@ -261,22 +261,19 @@ fn parse_partition_expr(parser: &mut Parser) -> PResult<Expr> {
 fn parse_partition_columns(parser: &mut Parser, non_empty: bool) -> PResult<Vec<tidb_ast::NamePath>> {
     parser.expect_op("(")?;
     let mut columns = Vec::new();
-    if !parser.is_op(")") {
-        columns.push(parser.parse_column_name_path()?);
+    if non_empty || !parser.is_op(")") {
+        columns.push(parser.parse_column_name()?);
         while parser.is_op(",") {
             parser.bump();
-            columns.push(parser.parse_column_name_path()?);
+            columns.push(parser.parse_column_name()?);
         }
     }
     parser.expect_op(")")?;
-    if non_empty && columns.is_empty() {
-        return Err(parser.err_here("COLUMNS partition requires at least one column"));
-    }
     Ok(columns)
 }
 
 fn parse_partition_count(parser: &mut Parser, what: &str) -> PResult<u64> {
-    let count = parse_partition_uint(parser, what)?;
+    let count = parser.parse_length_num()?;
     // Go's parser rejects a written zero itself with `ast.ErrNoParts`
     // (`ddl_partition_parser.go`), for PARTITIONS and SUBPARTITIONS alike;
     // the DDL layer's own `checkNoHashPartitions` remains only as a
@@ -289,18 +286,6 @@ fn parse_partition_count(parser: &mut Parser, what: &str) -> PResult<u64> {
         ));
     }
     Ok(count)
-}
-
-fn parse_partition_uint(parser: &mut Parser, what: &str) -> PResult<u64> {
-    let token = parser.peek().clone();
-    if token.kind != TokenKind::IntLit {
-        return Err(parser.err_here(&format!("expected {what} count")));
-    }
-    parser.bump();
-    token
-        .text
-        .parse::<u64>()
-        .map_err(|_| parser.err_here(&format!("{what} count out of range")))
 }
 
 fn parse_partition_less_than_bound(parser: &mut Parser, position: &str) -> PResult<Expr> {
@@ -345,29 +330,6 @@ pub(super) fn parse_alter_partition_action(
     if let Some(action) = super::alter::repartition::parse(parser)? {
         return Ok(Some(action));
     }
-    if parser.is_kw(kw::DROP) && parser.is_kw_at(1, kw::FIRST) {
-        parser.bump();
-        let start = parser.peek().offset;
-        let expr = parse_partition_less_than_bound_with_source(parser, "FIRST", start)?;
-        let if_exists = if parser.is_kw(kw::IF) {
-            parser.bump();
-            parser.expect_kw(kw::EXISTS)?;
-            true
-        } else {
-            false
-        };
-        if parser.is_kw(kw::FIRST) {
-            let start = parser.peek().offset;
-            let expr = parse_partition_less_than_bound_with_source(parser, "FIRST", start)?;
-            return Ok(Some(AlterPartitionAction::MergeFirstPartitionLessThan {
-                expr,
-            }));
-        }
-        return Ok(Some(AlterPartitionAction::FirstPartitionLessThan {
-            expr,
-            if_exists,
-        }));
-    }
     if parser.is_kw(kw::FIRST) {
         let start = parser.peek().offset;
         let expr = parse_partition_less_than_bound_with_source(parser, "FIRST", start)?;
@@ -401,23 +363,16 @@ pub(super) fn parse_alter_partition_action(
             expr,
         }));
     }
-    // Direct Go `parseAlterPartition` transition. ATTRIBUTES and placement
-    // policy have distinct Go spec kinds but both carry a partition target;
-    // generic root table options must not claim this branch.
     if parser.is_kw(kw::PARTITION) {
         parser.bump();
-        // Go master: PARTITION Identifier AffinityPolicyLiteral. In this
-        // production @p0 and 'p0' must never resolve to partition p0.
-        if parser.is_word_at(1, "AFFINITY_POLICY") {
-            let partition = parser.parse_name_or_keyword()?;
-            let policy = parser.parse_affinity_policy_literal()?;
+        let partition = parser.parse_identifier()?;
+        if parser.peek().kind == TokenKind::Ident {
             return Ok(Some(AlterPartitionAction::SetAffinityPolicy {
                 partition,
-                policy,
+                policy: parser.parse_affinity_policy_literal()?,
                 no_backslash_escapes: parser.no_backslash_escapes,
             }));
         }
-        let partition = parser.parse_ident_like_name()?;
         if parser.is_kw(kw::ATTRIBUTES) {
             parser.bump();
             if parser.is_op("=") {
@@ -441,11 +396,8 @@ pub(super) fn parse_alter_partition_action(
                 attributes,
             }));
         }
-        let Some(first_option) = parser.parse_table_option()? else {
-            return Err(parser.err_here("expected partition ATTRIBUTES or table option"));
-        };
-        let mut options = vec![first_option];
-        while let Some(option) = parser.parse_table_option()? {
+        let mut options = Vec::new();
+        while let Some(option) = parser.parse_part_def_option()? {
             options.push(option);
         }
         return Ok(Some(AlterPartitionAction::SetOptions {
@@ -465,20 +417,9 @@ pub(super) fn parse_alter_partition_action(
             false
         };
         let no_write_to_binlog = parse_no_write_to_binlog(parser);
-        warn_no_write_to_binlog(parser, no_write_to_binlog);
         let spec = if parser.is_kw(kw::PARTITIONS) {
             parser.bump();
-            let token = parser.peek().clone();
-            if token.kind != TokenKind::IntLit {
-                return Err(parser.err_here("expected partition count"));
-            }
-            parser.bump();
-            AddPartitionSpec::Count(
-                token
-                    .text
-                    .parse::<u64>()
-                    .map_err(|_| parser.err_here("partition count out of range"))?,
-            )
+            AddPartitionSpec::Count(parser.parse_length_num()?)
         } else if parser.is_op("(") {
             parser.bump();
             let mut definitions = vec![parse_partition_definition(parser)?];
@@ -494,6 +435,7 @@ pub(super) fn parse_alter_partition_action(
             // restore consequently emits the bare `ADD PARTITION` action.
             AddPartitionSpec::Count(0)
         };
+        warn_no_write_to_binlog(parser, no_write_to_binlog);
         return Ok(Some(AlterPartitionAction::Add {
             if_not_exists,
             no_write_to_binlog,
@@ -518,7 +460,7 @@ pub(super) fn parse_alter_partition_action(
     if parser.is_kw(kw::EXCHANGE) {
         parser.bump();
         parser.expect_kw(kw::PARTITION)?;
-        let partition = parser.parse_ident_like_name()?;
+        let partition = parser.parse_identifier()?;
         parser.expect_kw(kw::WITH)?;
         parser.expect_kw(kw::TABLE)?;
         let table = parser.parse_table_name()?;
@@ -569,18 +511,11 @@ pub(super) fn parse_alter_partition_action(
         parser.bump();
         parser.expect_kw(kw::PARTITION)?;
         let no_write_to_binlog = parse_no_write_to_binlog(parser);
+        let count = parser.parse_length_num()?;
         warn_no_write_to_binlog(parser, no_write_to_binlog);
-        let token = parser.peek().clone();
-        if token.kind != TokenKind::IntLit {
-            return Err(parser.err_here("expected partition count"));
-        }
-        parser.bump();
         return Ok(Some(AlterPartitionAction::Coalesce {
             no_write_to_binlog,
-            count: token
-                .text
-                .parse::<u64>()
-                .map_err(|_| parser.err_here("partition count out of range"))?,
+            count,
         }));
     }
     if parser.is_kw(kw::TRUNCATE) {
@@ -694,7 +629,7 @@ pub(super) fn parse_alter_partition_action(
 
 fn parse_partition_definition(parser: &mut Parser) -> PResult<PartitionDefinition> {
     parser.expect_kw(kw::PARTITION)?;
-    let name = parser.parse_non_string_ident_like_name()?;
+    let name = parser.parse_identifier()?;
     let clause = if parser.is_kw(kw::VALUES) {
         parser.bump();
         if parser.is_kw(kw::LESS) {
@@ -743,17 +678,17 @@ fn parse_partition_definition(parser: &mut Parser) -> PResult<PartitionDefinitio
     };
 
     let mut options = Vec::new();
-    while let Some(option) = parser.parse_table_option()? {
+    while let Some(option) = parser.parse_part_def_option()? {
         options.push(option);
     }
     let mut sub_partitions = Vec::new();
-    if parser.is_op("(") && parser.is_kw_at(1, kw::SUBPARTITION) {
+    if parser.is_op("(") {
         parser.bump();
         loop {
             parser.expect_kw(kw::SUBPARTITION)?;
-            let name = parser.parse_ident_like_name()?;
+            let name = parser.parse_identifier()?;
             let mut options = Vec::new();
-            while let Some(option) = parser.parse_table_option()? {
+            while let Some(option) = parser.parse_part_def_option()? {
                 options.push(option);
             }
             sub_partitions.push(SubPartitionDefinition { name, options });
@@ -799,7 +734,7 @@ fn parse_partition_value(parser: &mut Parser) -> PResult<PartitionValue> {
 }
 
 pub(super) fn parse_partition_name_list(parser: &mut Parser) -> PResult<Vec<String>> {
-    parser.parse_ident_like_name_list()
+    parser.parse_identifier_list()
 }
 
 pub(super) fn parse_no_write_to_binlog(parser: &mut Parser) -> bool {
