@@ -793,7 +793,8 @@ impl<Req: KvRequest> Dispatch<Req> {
                 .env.interceptor
                 .as_ref()
                 .is_none_or(|chain| chain.is_passthrough() || chain.supports_blocking())
-            && crate::interceptor::get_rpc_interceptor_from_ctx(&self.env.trace_context)
+            && self
+                .env.trace_context.rpc_interceptor
                 .as_ref()
                 .is_none_or(|chain| chain.is_passthrough() || chain.supports_blocking())
     }

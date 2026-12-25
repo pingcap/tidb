@@ -22,7 +22,7 @@ use tidb_traceevent::{
     check_client_dump_trigger, flight_recorder_started, is_enabled, trace_client_event, SuspiciousEventConfig, UserCommandConfig,
 };
 use tidb_tracing::TraceCategory;
-use tikv_client::trace::{current_trace_context, with_trace_context_blocking, TraceContext};
+use tikv_client::trace::{current_trace_context, with_active_trace_context, with_trace_context_blocking, TraceContext};
 
 use crate::Session;
 
@@ -51,11 +51,11 @@ impl Session {
     /// `statements` is Go `TxnCtx.StatementCount`: the open transaction's
     /// statements before this one.
     pub(crate) fn reset_stmt_trace_id(&mut self, statements: u64) {
-        let ctx = current_trace_context();
         // Outside a transaction `PrepareTxnCtx` gave the statement a new
         // `TxnCtx`.
         let (start_ts, statements) = if self.in_transaction() { (self.txn_ctx_start_ts(), statements) } else { (0, 0) };
-        let next = tidb_traceevent::generate_client_trace_id(&ctx, start_ts, statements);
+        let generate = |ctx: &TraceContext| tidb_traceevent::generate_client_trace_id(ctx, start_ts, statements);
+        let next = with_active_trace_context(generate).unwrap_or_else(|| generate(&TraceContext::new()));
         let ids = &mut self.stmt_trace_ids;
         ids.previous = std::mem::replace(&mut ids.current, next);
     }

@@ -308,13 +308,10 @@ pub(crate) fn handle_trace_control_extractor(
         flags = flags.with(TraceControlFlags::TIKV_CATEGORY_READ_DETAILS);
     }
 
-    let Some(trace) = context.value::<Trace, Arc<Trace>>() else {
-        return flags;
-    };
     let Some(recorder) = get_flight_recorder() else {
         return flags;
     };
-    if recorder.should_keep(trace.bits()) {
+    if client_trace(context).is_some_and(|trace| recorder.should_keep(trace.bits())) {
         flags = flags.with(TraceControlFlags::IMMEDIATE_LOG);
     }
     flags

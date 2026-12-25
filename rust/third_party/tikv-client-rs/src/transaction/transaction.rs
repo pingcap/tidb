@@ -1110,7 +1110,7 @@ pub(super) fn snapshot_read_trace_context_of(
     caller_context: Option<&crate::trace::TraceContext>,
     version: u64,
 ) -> Option<crate::trace::TraceContext> {
-    let base = match statement_trace_context_of(exec_details, caller_context) {
+    let mut context = match statement_trace_context_of(exec_details, caller_context) {
         Some(statement) => statement,
         None => {
             if crate::trace::with_active_trace_context(crate::retry::txn_start_ts_from_context)
@@ -1122,7 +1122,8 @@ pub(super) fn snapshot_read_trace_context_of(
             crate::trace::current_trace_context()
         }
     };
-    Some(crate::retry::context_with_txn_start_ts(&base, version))
+    context.txn_start_ts = Some(version);
+    Some(context)
 }
 
 /// The statement ctx for one operation: the active trace context with the
@@ -1167,7 +1168,7 @@ fn statement_trace_context_of(
         context = crate::interceptor::with_rpc_interceptor(&context, Arc::new(chain));
     }
     if let Some(details) = details {
-        context = crate::util::context_with_exec_details(&context, Arc::clone(details));
+        context.exec_details = Some(Arc::clone(details));
     }
     Some(context)
 }

@@ -1147,6 +1147,14 @@ pub struct TraceContext {
     /// Go `ContextWithTraceID`: shared with every request sent under the
     /// context.
     trace_id: Option<Bytes>,
+    // The values every request reads have a field, which a derived context
+    // sets without an allocation and a reader finds without a walk.
+    /// client-go `retry.TxnStartKey`.
+    pub(crate) txn_start_ts: Option<u64>,
+    /// client-go `util.ExecDetailsKey`.
+    pub(crate) exec_details: Option<Arc<crate::util::ExecDetails>>,
+    /// client-go's `interceptorCtxKey`.
+    pub(crate) rpc_interceptor: Option<Arc<crate::interceptor::RpcInterceptorChain>>,
 }
 
 /// The statement a context's requests name in `kvrpcpb.Context.source_stmt`
@@ -1161,7 +1169,11 @@ impl TraceContext {
     /// True when neither values nor a trace ID are attached.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.values.is_none() && self.trace_id.is_none()
+        self.values.is_none()
+            && self.trace_id.is_none()
+            && self.txn_start_ts.is_none()
+            && self.exec_details.is_none()
+            && self.rpc_interceptor.is_none()
     }
 
     /// Return a derived context with a value keyed by the marker type `K`.
@@ -1170,14 +1182,13 @@ impl TraceContext {
         K: 'static,
         V: Any + Send + Sync,
     {
-        Self {
-            values: Some(Arc::new(ContextValue {
-                key: TypeId::of::<K>(),
-                parent: self.values.clone(),
-                value,
-            })),
-            trace_id: self.trace_id.clone(),
-        }
+        let mut derived = self.clone();
+        derived.values = Some(Arc::new(ContextValue {
+            key: TypeId::of::<K>(),
+            parent: derived.values.take(),
+            value,
+        }));
+        derived
     }
 
     pub fn value<K, V>(&self) -> Option<&V>
@@ -1409,7 +1420,7 @@ match (trace_ctx, bg_cancel, client_span) {
 
 
 /// Look at the active trace context without cloning it.
-pub(crate) fn with_active_trace_context<R>(read: impl FnOnce(&TraceContext) -> R) -> Option<R> {
+pub fn with_active_trace_context<R>(read: impl FnOnce(&TraceContext) -> R) -> Option<R> {
     ACTIVE_TRACE_CONTEXT.try_with(read).ok()
 }
 
