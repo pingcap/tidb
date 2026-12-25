@@ -254,7 +254,7 @@ func TestRegionJobRetryer(t *testing.T) {
 	require.False(t, ok)
 
 	// test when putBackCh is blocked, retryer.push is not blocked and
-	// the return value of retryer.close is correct
+	// cancellation releases jobs that could not be sent
 
 	ctx, cancel = context.WithCancel(context.Background())
 	putBackCh = make(chan *regionJob)
@@ -289,7 +289,7 @@ func TestRegionJobRetryer(t *testing.T) {
 	jobWg.Wait()
 	<-done
 
-	// test when close successfully, regionJobRetryer should close the putBackCh
+	// Stopping the retryer leaves its borrowed output channel owned by the caller.
 	ctx = context.Background()
 	putBackCh = make(chan *regionJob)
 	retryer = newRegionJobRetryer(ctx, putBackCh, &jobWg)
@@ -308,8 +308,14 @@ func TestRegionJobRetryer(t *testing.T) {
 	ok = retryer.push(job)
 	require.True(t, ok)
 	<-putBackCh
-	retryer.close()
-	<-putBackCh
+	retryer.stopAfterDrain()
+	<-done
+	select {
+	case <-putBackCh:
+		t.Fatal("retryer must not close the borrowed output channel")
+	default:
+	}
+	close(putBackCh)
 }
 
 func TestNewRegionJobs(t *testing.T) {
@@ -713,10 +719,8 @@ func TestWorkerPoolWithErrors(t *testing.T) {
 		}
 		t.Cleanup(local.Close)
 
-		pool := getRegionJobWorkerPool(
-			workerCtx, jobWg,
-			local, nil,
-			jobToWorkerCh, jobFromWorkerCh, 1,
+		pool := local.newRegionJobWorkerFactory(1).newPool(
+			workerCtx, jobWg, nil, jobToWorkerCh, jobFromWorkerCh, local.GetWorkerConcurrency(),
 		)
 
 		wctx := workerpool.NewContext(workerCtx)

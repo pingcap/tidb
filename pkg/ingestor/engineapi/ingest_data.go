@@ -36,9 +36,9 @@ type IngestData interface {
 	NewIter(ctx context.Context, lowerBound, upperBound []byte, bufPool *membuf.Pool) ForwardIter
 	// GetTS will be used as the start/commit TS of the data.
 	GetTS() uint64
-	// IncRef should be called every time when IngestData is referred by regionJob.
-	// Multiple regionJob can share one IngestData. Same amount of DecRef should be
-	// called to release the IngestData.
+	// IncRef retains the data while a producer scans and publishes it or a region
+	// job uses it. Each holder must call DecRef after transferring or releasing
+	// ownership. Multiple holders may share the same IngestData.
 	IncRef()
 	// DecRef is used to cooperate with IncRef to release IngestData.
 	DecRef()
