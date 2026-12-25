@@ -24,6 +24,7 @@ This is a pragmatic map from common DDL areas to `pkg/ddl/` files. It’s intent
 | Multi-schema change (`ALTER TABLE ...` multi spec) | `pkg/ddl/multi_schema_change.go` |
 | Placement policies | `pkg/ddl/placement_policy.go`, `pkg/ddl/placement/*` |
 | Resource group DDL | `pkg/ddl/resource_group.go`, `pkg/ddl/resourcegroup/*` |
+| Affinity table group DDL | `pkg/ddl/affinity_table_group.go`, ID reservation in `pkg/ddl/jobsubmit/submit.go` |
 | Sequence | `pkg/ddl/sequence.go` |
 | Table locks | `pkg/ddl/table_lock.go` |
 | Table mode (e.g. cache) | `pkg/ddl/table_mode.go` |

@@ -52,8 +52,13 @@ func (l *Loader) LoadHistoricalWithTS(ts uint64) (infoschema.InfoSchema, error) 
 	if err != nil {
 		return nil, err
 	}
+	affinityTableGroups, err := m.ListAffinityTableGroups()
+	if err != nil {
+		return nil, err
+	}
 	builder := infoschema.NewBuilder(l, schemaCacheSize, l.sysExecutorFactory, infoschema.NewData(), schemaCacheSize > 0).
-		WithCrossKS(l.crossKS)
+		WithCrossKS(l.crossKS).
+		WithAffinityTableGroups(affinityTableGroups)
 	if err := builder.InitWithDBInfos(schemas, policies, groups, nil, version); err != nil {
 		return nil, err
 	}

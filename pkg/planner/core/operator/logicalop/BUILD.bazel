@@ -84,6 +84,7 @@ go_library(
         "//pkg/util/ranger",
         "//pkg/util/set",
         "//pkg/util/size",
+        "//pkg/util/slice",
         "//pkg/util/stringutil",
         "@com_github_gogo_protobuf//proto",
         "@com_github_pingcap_errors//:errors",

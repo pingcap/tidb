@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	plannerutil "github.com/pingcap/tidb/pkg/planner/util"
@@ -96,12 +97,23 @@ func setWatchOption(ctx context.Context,
 				_, digest := parser.NormalizeDigest(sql)
 				record.WatchText = digest.String()
 			case ast.WatchPlan:
+				vars := newSctx.GetSessionVars()
+				previousDB := vars.CurrentDB
+				vars.CurrentDB = sctx.GetSessionVars().CurrentDB
+				defer func() { vars.CurrentDB = previousDB }()
 				sqlExecutor := newSctx.GetSQLExecutor()
-				if _, err := sqlExecutor.ExecuteInternal(ctx, fmt.Sprintf("explain %s", stmts[0].Text())); err != nil {
+				ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnOthers)
+				rs, err := sqlExecutor.ExecuteInternal(ctx, fmt.Sprintf("explain %s", sql))
+				if err != nil {
 					return err
 				}
-				_, digest := newSctx.GetSessionVars().StmtCtx.GetPlanDigest()
-				if digest == nil {
+				if rs != nil {
+					if err := rs.Close(); err != nil {
+						return err
+					}
+				}
+				_, digest := vars.StmtCtx.GetPlanDigest()
+				if digest == nil || digest.String() == "" {
 					return errors.Errorf("no plan digest")
 				}
 				record.WatchText = digest.String()
@@ -179,6 +191,7 @@ func (e *AddExecutor) Next(ctx context.Context, req *chunk.Chunk) error {
 	if err != nil {
 		return err
 	}
+	defer e.ReleaseSysSession(kv.WithInternalSourceType(ctx, kv.InternalTxnOthers), newSctx)
 	record, err := fromQueryWatchOptionList(ctx, e.Ctx(), newSctx, e.QueryWatchOptionList)
 	if err != nil {
 		return err

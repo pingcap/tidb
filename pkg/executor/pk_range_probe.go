@@ -57,7 +57,7 @@ func (p *pkRangeProber) evaluate(ctx context.Context, rctx *rangerctx.RangerCont
 	}
 	p.evaluated = true
 	// Cancelling the statement interrupts the index reads.
-	p.snapshot.SetOption(kv.ScanContext, ctx)
+	p.snapshot.SetOption(kv.WriteResourceContext, kv.WriteResourceOptions{ScanContext: ctx})
 	start := time.Now()
 	defer func() { p.stats.probeTime = time.Since(start) }()
 	prefix := tablecodec.GenTableRecordPrefix(p.tableID)

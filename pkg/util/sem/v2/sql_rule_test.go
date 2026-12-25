@@ -85,6 +85,16 @@ func TestSQLRules(t *testing.T) {
 			stmt:     "LOAD DATA LOCAL INFILE 'file:///bucket/path/to/file.csv' INTO TABLE t1",
 			expected: false,
 		},
+		{
+			rule:     ImportFromLocalRule,
+			stmt:     "EXPLAIN EXPLORE REPLAYER 'replayer.zip'",
+			expected: true,
+		},
+		{
+			rule:     ImportFromLocalRule,
+			stmt:     "EXPLAIN EXPLORE 'SELECT 1'",
+			expected: false,
+		},
 	}
 
 	charset, collate := charset.GetDefaultCharsetAndCollate()

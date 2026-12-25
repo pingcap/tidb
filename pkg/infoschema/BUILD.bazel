@@ -109,6 +109,7 @@ go_test(
     flaky = True,
     shard_count = 50,
     deps = [
+        "//pkg/autoid_service",
         "//pkg/config",
         "//pkg/config/kerneltype",
         "//pkg/ddl/placement",

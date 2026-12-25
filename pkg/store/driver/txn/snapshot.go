@@ -138,13 +138,15 @@ func (s *tikvSnapshot) SetOption(opt int, val any) {
 		s.KVSnapshot.SetExplicitRequestSourceType(val.(string))
 	case kv.ReplicaReadAdjuster:
 		s.KVSnapshot.SetReplicaReadAdjuster(val.(txnkv.ReplicaReadAdjuster))
-	case kv.ScanContext:
-		s.KVSnapshot.SetScanContext(val.(context.Context))
 	case kv.ScanBatchSize:
 		size := val.(int)
 		if size > 0 {
 			s.KVSnapshot.SetScanBatchSize(size)
 		}
+	case kv.WriteResourceContext:
+		options := val.(kv.WriteResourceOptions)
+		s.KVSnapshot.SetResourceControlContextProvider(options.Provider)
+		s.KVSnapshot.SetScanContext(options.ScanContext)
 	case kv.ResourceGroupName:
 		s.KVSnapshot.SetResourceGroupName(val.(string))
 	case kv.LoadBasedReplicaReadThreshold:

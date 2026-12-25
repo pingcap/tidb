@@ -28,7 +28,6 @@ import (
 	"fmt"
 	"iter"
 	"maps"
-	"math"
 	"math/rand"
 	"regexp"
 	"runtime/pprof"
@@ -548,7 +547,11 @@ func (s *session) TxnInfo() *txninfo.TxnInfo {
 }
 
 func (s *session) doCommit(ctx context.Context) error {
+	w, _ := s.sessionVars.StmtCtx.RunawayChecker.(kv.WriteRunawayPolicy)
 	if !s.txn.Valid() {
+		if w != nil {
+			return w.BeforeCommit(transaction.CommitCost{})
+		}
 		return nil
 	}
 
@@ -559,7 +562,24 @@ func (s *session) doCommit(ctx context.Context) error {
 	}()
 	// check if the transaction is read-only
 	if s.txn.IsReadOnly() {
+		if w != nil {
+			return w.BeforeCommit(transaction.CommitCost{})
+		}
 		return nil
+	}
+	if w != nil {
+		var stop func()
+		ctx, stop = w.CommitContext(ctx)
+		defer stop()
+		defer func() {
+			// A canceled preparation can still own pessimistic locks.
+			if ctx.Err() != nil && s.txn.Valid() {
+				s.RollbackTxn(context.WithoutCancel(ctx))
+			}
+		}()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	// check if the cluster is read-only
 	if !s.sessionVars.InRestrictedSQL && (vardef.RestrictedReadOnly.Load() || vardef.VarTiDBSuperReadOnly.Load()) {
@@ -833,6 +853,9 @@ func (s *session) doCommitWithRetry(ctx context.Context) error {
 	}()
 	if !s.txn.Valid() {
 		// If the transaction is invalid, maybe it has already been rolled back by the client.
+		if w, ok := s.sessionVars.StmtCtx.RunawayChecker.(kv.WriteRunawayPolicy); ok {
+			return w.BeforeCommit(transaction.CommitCost{})
+		}
 		return nil
 	}
 	isInternalTxn := false
@@ -1485,6 +1508,11 @@ func (s *session) SetGlobalSysVar(ctx context.Context, name string, value string
 	// the external notification on the explicit global update path.
 	if sv.Name == vardef.TiDBTTLJobEnable && variable.UpdateExternalWorkloadTTLJobEnable != nil {
 		if err = variable.UpdateExternalWorkloadTTLJobEnable(ctx, variable.TiDBOptOn(value)); err != nil {
+			return err
+		}
+	}
+	if sv.Name == vardef.TiDBEnableAffinityTableGroup && variable.TiDBOptOn(value) {
+		if err = infosync.CheckAffinityTableGroupSupported(ctx); err != nil {
 			return err
 		}
 	}
@@ -2305,14 +2333,15 @@ func ExecRestrictedStmt4Test(ctx context.Context, s sessionapi.Session,
 
 // only set and clean session with execOption
 func (s *session) useCurrentSession(execOption sqlexec.ExecOption) (*session, func(), error) {
-	var err error
-	orgSnapshotInfoSchema, orgSnapshotTS := s.sessionVars.SnapshotInfoschema, s.sessionVars.SnapshotTS
+	restoreSnapshot := func() {}
 	if execOption.SnapshotTS != 0 {
-		if err = s.sessionVars.SetSystemVar(vardef.TiDBSnapshot, strconv.FormatUint(execOption.SnapshotTS, 10)); err != nil {
-			return nil, nil, err
+		restoreSnapshot = s.sessionVars.SaveSnapshotState()
+		err := s.sessionVars.SetSystemVar(vardef.TiDBSnapshot, strconv.FormatUint(execOption.SnapshotTS, 10))
+		if err == nil {
+			s.sessionVars.SnapshotInfoschema, err = getSnapshotInfoSchema(s, execOption.SnapshotTS)
 		}
-		s.sessionVars.SnapshotInfoschema, err = getSnapshotInfoSchema(s, execOption.SnapshotTS)
 		if err != nil {
+			restoreSnapshot()
 			return nil, nil, err
 		}
 	}
@@ -2339,11 +2368,7 @@ func (s *session) useCurrentSession(execOption sqlexec.ExecOption) (*session, fu
 	return s, func() {
 		s.sessionVars.AnalyzeVersion = prevStatsVer
 		s.sessionVars.EnableAnalyzeSnapshot = prevAnalyzeSnapshot
-		if err := s.sessionVars.SetSystemVar(vardef.TiDBSnapshot, ""); err != nil {
-			logutil.BgLogger().Error("set tidbSnapshot error", zap.Error(err))
-		}
-		s.sessionVars.SnapshotInfoschema = orgSnapshotInfoSchema
-		s.sessionVars.SnapshotTS = orgSnapshotTS
+		restoreSnapshot()
 		s.sessionVars.PartitionPruneMode.Store(prePruneMode)
 		s.sessionVars.StmtCtx.OriginalSQL = prevSQL
 		s.sessionVars.StmtCtx.StmtType = prevStmtType
@@ -3114,6 +3139,7 @@ func resetStmtTraceID(ctx context.Context, se *session) (context.Context, []byte
 
 // runStmt executes the sqlexec.Statement and commit or rollback the current transaction.
 func runStmt(ctx context.Context, se *session, s sqlexec.Statement) (rs sqlexec.RecordSet, err error) {
+	defer s.(*executor.ExecStmt).FinishWriteRunaway()
 	failpoint.Inject("assertTxnManagerInRunStmt", func() {
 		sessiontxn.RecordAssert(se, "assertTxnManagerInRunStmt", true)
 		if stmt, ok := s.(*executor.ExecStmt); ok {
@@ -3632,6 +3658,15 @@ type inCloseSession struct{}
 // Close function does some clean work when session end.
 // Close should release the table locks which hold by the session.
 func (s *session) Close() {
+	s.close(true)
+}
+
+// CloseForReset leaves the memory pool available to the session using the same connection ID.
+func (s *session) CloseForReset() {
+	s.close(false)
+}
+
+func (s *session) close(removeMemPool bool) {
 	// TODO: do clean table locks when session exited without execute Close.
 	// TODO: do clean table locks when tidb-server was `kill -9`.
 	if s.HasLockedTables() && config.TableLockEnabled() {
@@ -3667,7 +3702,7 @@ func (s *session) Close() {
 	if s.sessionPlanCache != nil {
 		s.sessionPlanCache.Close()
 	}
-	if s.sessionVars.ConnectionID != 0 {
+	if removeMemPool && s.sessionVars.ConnectionID != 0 {
 		memory.RemovePoolFromGlobalMemArbitrator(s.sessionVars.ConnectionID)
 	}
 	// Detach session trackers during session cleanup.
@@ -4063,51 +4098,25 @@ func authSuccessClearCount(s *session, user string, host string) error {
 }
 
 func verifyAccountAutoLock(s *session, user, host string) (bool, error) {
-	pm := privilege.GetPrivilegeManager(s)
-	// Use the cache to determine whether to unlock the account.
-	// If the account needs to be unlocked, read the database information to determine whether
-	// the account needs to be unlocked. Otherwise, an error message is displayed.
-	lockStatusInMemory, err := pm.VerifyAccountAutoLockInMemory(user, host)
-	if err != nil {
+	// Only an expired lock in the cache needs to be rechecked for unlocking.
+	// authSuccessClearCount handles locks missing from the cache.
+	locked, err := privilege.GetPrivilegeManager(s).VerifyAccountAutoLockInMemory(user, host)
+	if err != nil || !locked {
 		return false, err
 	}
-	// If the lock status in the cache is Unlock, the automatic unlock is skipped.
-	// If memory synchronization is slow and there is a lock in the database, it will be processed upon successful login.
-	if !lockStatusInMemory {
-		return false, nil
-	}
-	lockStatusChanged := false
-	var plJSON string
-	// After checking the cache, obtain the latest data from the database and determine
-	// whether to automatically unlock the database to prevent repeated unlock errors.
+	// Recheck under the mysql.user row lock. Another login may have already
+	// unlocked the account or triggered a new lock since the last cache update.
 	pl, err := getFailedLoginUserAttributes(s, user, host)
 	if err != nil {
 		return false, err
 	}
-	if pl.AutoAccountLocked {
-		// If it is locked, need to check whether it can be automatically unlocked.
-		lockTimeDay := pl.PasswordLockTimeDays
-		if lockTimeDay == -1 {
-			return false, privileges.GenerateAccountAutoLockErr(pl.FailedLoginAttempts, user, host, "unlimited", "unlimited")
-		}
-		lastChanged := pl.AutoLockedLastChanged
-		d := time.Now().Unix() - lastChanged
-		if d <= lockTimeDay*24*60*60 {
-			lds := strconv.FormatInt(lockTimeDay, 10)
-			rds := strconv.FormatInt(int64(math.Ceil(float64(lockTimeDay)-float64(d)/(24*60*60))), 10)
-			return false, privileges.GenerateAccountAutoLockErr(pl.FailedLoginAttempts, user, host, lds, rds)
-		}
-		// Generate unlock json string.
-		plJSON = privileges.BuildPasswordLockingJSON(pl.FailedLoginAttempts,
-			pl.PasswordLockTimeDays, "N", 0, time.Now().Format(time.UnixDate))
+	locked, err = pl.CheckAutoLock(user, host)
+	if err != nil || !locked {
+		return false, err
 	}
-	if plJSON != "" {
-		lockStatusChanged = true
-		if err = s.passwordLocking(user, host, plJSON); err != nil {
-			return false, err
-		}
-	}
-	return lockStatusChanged, nil
+	attrs := privileges.BuildSuccessPasswordLockingJSON(pl.FailedLoginAttempts, pl.PasswordLockTimeDays)
+	err = s.passwordLocking(user, host, attrs)
+	return err == nil, err
 }
 
 func authFailedTracking(s *session, user string, host string) (bool, *privileges.PasswordLocking, error) {
@@ -4261,21 +4270,46 @@ func (s *session) MatchIdentity(ctx context.Context, username, remoteHost string
 	return nil, errors.Wrapf(sessionapi.ErrIdentityNotFound, "could not find matching user in MatchIdentity: %s, %s", username, remoteHost)
 }
 
-// AuthWithoutVerification is required by the ResetConnection RPC
-func (s *session) AuthWithoutVerification(ctx context.Context, user *auth.UserIdentity) bool {
-	pm := privilege.GetPrivilegeManager(s)
-	authUser, err := s.MatchIdentity(ctx, user.Username, user.Hostname)
+// ResetConnection restores the authenticated account and saved database on a fresh session.
+// Matching the client host again could select a different account without a password check.
+func (s *session) ResetConnection(ctx context.Context, old sessionctx.Context, dbName string) error {
+	user := *old.GetSessionVars().User
+	pm := privilege.GetPrivilegeManager(old)
+	info, err := pm.VerifyResetConnectionAccount(ctx, s, &user)
 	if err != nil {
-		return false
+		// A timestamp parse error includes the raw value from mysql.user.
+		var parseErr *time.ParseError
+		if stderrs.As(err, &parseErr) {
+			err = errors.New("invalid password lock timestamp in mysql.user")
+		}
+		logutil.Logger(ctx).Warn("account verification failed during connection reset",
+			zap.String("user", user.AuthUsername), zap.String("host", user.AuthHostname), zap.Error(err))
+		return errors.New("Could not reset connection")
 	}
-	if pm.GetAuthWithoutVerification(authUser.Username, authUser.Hostname) {
-		user.AuthUsername = authUser.Username
-		user.AuthHostname = authUser.Hostname
-		s.sessionVars.User = user
-		s.sessionVars.ActiveRoles = pm.GetDefaultRoles(ctx, user.AuthUsername, user.AuthHostname)
-		return true
+	// Reuse the authenticated manager so the login plugin checks even the
+	// internal USE. Active roles still reset to the account's current defaults.
+	privilege.BindPrivilegeManager(s, pm)
+	s.sessionVars.User = &user
+	s.sessionVars.ActiveRoles = pm.GetDefaultRoles(ctx, user.AuthUsername, user.AuthHostname)
+
+	// Restore the saved database before entering password sandbox mode. The
+	// executor still checks access, and the sandbox blocks subsequent client USE.
+	if dbName != "" {
+		if _, err := s.ExecuteStmt(ctx, &ast.UseStmt{DBName: dbName}); err != nil {
+			return err
+		}
 	}
-	return false
+	if info.InSandBoxMode {
+		s.EnableSandBoxMode()
+	}
+	// USE can rebind a dropped group and move its gauge. Bind only after USE,
+	// leaving the server to move the gauge when it installs this session.
+	if group := info.ResourceGroupName; group != "" && vardef.EnableResourceControl.Load() {
+		if _, ok := s.infoCache.GetLatest().ResourceGroupByName(ast.NewCIStr(group)); ok {
+			s.sessionVars.ResourceGroupName = group
+		}
+	}
+	return nil
 }
 
 // SetSessionStatesHandler implements the Session.SetSessionStatesHandler interface.
@@ -6200,8 +6234,22 @@ func (s *session) NewStmtIndexUsageCollector() *indexusage.StmtIndexUsageCollect
 	return indexusage.NewStmtIndexUsageCollector(s.idxUsageCollector)
 }
 
-// usePipelinedDmlOrWarn returns the current statement can be executed as a pipelined DML.
+// IsPipelinedDML reports the effective DML mode without activating the transaction.
+func (s *session) IsPipelinedDML(ctx context.Context) bool {
+	if s.txn.Valid() {
+		return s.txn.IsPipelined()
+	}
+	if s.txn.pending() {
+		return s.txn.txnFuture.pipelined
+	}
+	return s.usePipelinedDML(ctx, nil)
+}
+
 func (s *session) usePipelinedDmlOrWarn(ctx context.Context) bool {
+	return s.usePipelinedDML(ctx, s.sessionVars.StmtCtx)
+}
+
+func (s *session) usePipelinedDML(ctx context.Context, warnings *stmtctx.StatementContext) bool {
 	if !s.sessionVars.BulkDMLEnabled {
 		return false
 	}
@@ -6212,16 +6260,21 @@ func (s *session) usePipelinedDmlOrWarn(ctx context.Context) bool {
 	if stmtCtx.IsReadOnly {
 		return false
 	}
+	warn := func(err error) {
+		if warnings != nil {
+			warnings.AppendWarning(err)
+		}
+	}
 	// The Starter deploy mode schedules background workloads on separate worker
 	// instances that do not support the pipelined protocol, so fall back to the
 	// standard path there.
 	if deploymode.IsStarter() {
-		stmtCtx.AppendWarning(errors.New("Pipelined DML is not supported in this deployment. Fallback to standard mode"))
+		warn(errors.New("Pipelined DML is not supported in this deployment. Fallback to standard mode"))
 		return false
 	}
 	vars := s.GetSessionVars()
 	if !vars.TxnCtx.EnableMDL {
-		stmtCtx.AppendWarning(
+		warn(
 			errors.New(
 				"Pipelined DML can not be used without Metadata Lock. Fallback to standard mode",
 			),
@@ -6229,30 +6282,30 @@ func (s *session) usePipelinedDmlOrWarn(ctx context.Context) bool {
 		return false
 	}
 	if (vars.BatchCommit || vars.BatchInsert || vars.BatchDelete) && vars.DMLBatchSize > 0 && vardef.EnableBatchDML.Load() {
-		stmtCtx.AppendWarning(errors.New("Pipelined DML can not be used with the deprecated Batch DML. Fallback to standard mode"))
+		warn(errors.New("Pipelined DML can not be used with the deprecated Batch DML. Fallback to standard mode"))
 		return false
 	}
 	if !(stmtCtx.InInsertStmt || stmtCtx.InDeleteStmt || stmtCtx.InUpdateStmt) {
 		if !stmtCtx.IsReadOnly {
-			stmtCtx.AppendWarning(errors.New("Pipelined DML can only be used for auto-commit INSERT, REPLACE, UPDATE or DELETE. Fallback to standard mode"))
+			warn(errors.New("Pipelined DML can only be used for auto-commit INSERT, REPLACE, UPDATE or DELETE. Fallback to standard mode"))
 		}
 		return false
 	}
 	if s.isInternal() {
-		stmtCtx.AppendWarning(errors.New("Pipelined DML can not be used for internal SQL. Fallback to standard mode"))
+		warn(errors.New("Pipelined DML can not be used for internal SQL. Fallback to standard mode"))
 		return false
 	}
 	if vars.InTxn() {
-		stmtCtx.AppendWarning(errors.New("Pipelined DML can not be used in transaction. Fallback to standard mode"))
+		warn(errors.New("Pipelined DML can not be used in transaction. Fallback to standard mode"))
 		return false
 	}
 	if !vars.IsAutocommit() {
-		stmtCtx.AppendWarning(errors.New("Pipelined DML can only be used in autocommit mode. Fallback to standard mode"))
+		warn(errors.New("Pipelined DML can only be used in autocommit mode. Fallback to standard mode"))
 		return false
 	}
 	if s.GetSessionVars().ConstraintCheckInPlace {
 		// we enforce that pipelined DML must lazily check key.
-		stmtCtx.AppendWarning(
+		warn(
 			errors.New(
 				"Pipelined DML can not be used when tidb_constraint_check_in_place=ON. " +
 					"Fallback to standard mode",
@@ -6262,26 +6315,26 @@ func (s *session) usePipelinedDmlOrWarn(ctx context.Context) bool {
 	}
 	is, ok := s.GetLatestInfoSchema().(infoschema.InfoSchema)
 	if !ok {
-		stmtCtx.AppendWarning(errors.New("Pipelined DML failed to get latest InfoSchema. Fallback to standard mode"))
+		warn(errors.New("Pipelined DML failed to get latest InfoSchema. Fallback to standard mode"))
 		return false
 	}
 	for _, t := range stmtCtx.Tables {
 		// get table schema from current infoschema
 		tbl, err := is.TableByName(ctx, ast.NewCIStr(t.DB), ast.NewCIStr(t.Table))
 		if err != nil {
-			stmtCtx.AppendWarning(errors.New("Pipelined DML failed to get table schema. Fallback to standard mode"))
+			warn(errors.New("Pipelined DML failed to get table schema. Fallback to standard mode"))
 			return false
 		}
 		if tbl.Meta().IsView() {
-			stmtCtx.AppendWarning(errors.New("Pipelined DML can not be used on view. Fallback to standard mode"))
+			warn(errors.New("Pipelined DML can not be used on view. Fallback to standard mode"))
 			return false
 		}
 		if tbl.Meta().IsSequence() {
-			stmtCtx.AppendWarning(errors.New("Pipelined DML can not be used on sequence. Fallback to standard mode"))
+			warn(errors.New("Pipelined DML can not be used on sequence. Fallback to standard mode"))
 			return false
 		}
 		if vars.ForeignKeyChecks && (len(tbl.Meta().ForeignKeys) > 0 || len(is.GetTableReferredForeignKeys(t.DB, t.Table)) > 0) {
-			stmtCtx.AppendWarning(
+			warn(
 				errors.New(
 					"Pipelined DML can not be used on table with foreign keys when foreign_key_checks = ON. Fallback to standard mode",
 				),
@@ -6289,7 +6342,7 @@ func (s *session) usePipelinedDmlOrWarn(ctx context.Context) bool {
 			return false
 		}
 		if tbl.Meta().TempTableType != model.TempTableNone {
-			stmtCtx.AppendWarning(
+			warn(
 				errors.New(
 					"Pipelined DML can not be used on temporary tables. " +
 						"Fallback to standard mode",
@@ -6298,7 +6351,7 @@ func (s *session) usePipelinedDmlOrWarn(ctx context.Context) bool {
 			return false
 		}
 		if tbl.Meta().TableCacheStatusType != model.TableCacheStatusDisable {
-			stmtCtx.AppendWarning(
+			warn(
 				errors.New(
 					"Pipelined DML can not be used on cached tables. " +
 						"Fallback to standard mode",
@@ -6311,7 +6364,7 @@ func (s *session) usePipelinedDmlOrWarn(ctx context.Context) bool {
 	// tidb_dml_type=bulk will invalidate the config pessimistic-auto-commit.
 	// The behavior is as if the config is set to false. But we generate a warning for it.
 	if config.GetGlobalConfig().PessimisticTxn.PessimisticAutoCommit.Load() {
-		stmtCtx.AppendWarning(
+		warn(
 			errors.New(
 				"pessimistic-auto-commit config is ignored in favor of Pipelined DML",
 			),

@@ -1,0 +1,33 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_test")
+
+go_test(
+    name = "affinitytablegroup_test",
+    timeout = "short",
+    srcs = [
+        "affinity_table_group_test.go",
+        "main_test.go",
+    ],
+    flaky = True,
+    shard_count = 8,
+    deps = [
+        "//pkg/config",
+        "//pkg/ddl",
+        "//pkg/domain",
+        "//pkg/domain/affinity",
+        "//pkg/domain/serverinfo",
+        "//pkg/errno",
+        "//pkg/kv",
+        "//pkg/meta",
+        "//pkg/meta/model",
+        "//pkg/parser/ast",
+        "//pkg/sessionctx/vardef",
+        "//pkg/tablecodec",
+        "//pkg/testkit",
+        "//pkg/testkit/testfailpoint",
+        "//pkg/testkit/testsetup",
+        "@com_github_stretchr_testify//assert",
+        "@com_github_stretchr_testify//require",
+        "@com_github_tikv_pd_client//http",
+        "@org_uber_go_goleak//:goleak",
+    ],
+)

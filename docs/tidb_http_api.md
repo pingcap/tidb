@@ -56,6 +56,17 @@ API handlers. Each endpoint determines which methods and parameters it accepts.
 
     In Starter deployment mode, every exported metric includes a `keyspace_id` label, including Go runtime and process metrics. Starter obtains the ID from the initialized storage codec; metric registration does not query PD for the ID. Its value is an empty string until storage initialization provides an ID, or when no keyspace is configured. Existing per-metric keyspace IDs are preserved. Starter metrics sent to Pushgateway include the same label, although pushes before storage initialization use an empty value. Classic, Premium, and Premium Reserved retain their existing metric labels. Standalone BR is outside this Starter-specific change: it retains its existing constant labels, and its Go/process and other collectors are not automatically given `keyspace_id`.
 
+    The `tidb_server_query_total` counter tracks command outcomes by command type, result, and resource group.
+    The `tidb_server_query_by_sql_type_total` counter tracks the same outcomes and adds the `sql_type` label. Its values are `Select`, `Insert`, `Update`, `Delete`, `Replace`, and `Other`.
+    `UNION`, `INTERSECT`, and `EXCEPT` queries use `Select`.
+    SQL `EXECUTE` and binary `COM_STMT_EXECUTE` use the underlying statement type when known. Prepare commands, multi-statement commands, and commands without a supported SQL type use `Other`.
+
+    For example, this sample shows one successful binary execution of a prepared `INSERT` in the `default` resource group.
+
+    ```text
+    tidb_server_query_by_sql_type_total{resource_group="default",result="OK",sql_type="Insert",type="StmtExecute"} 1
+    ```
+
 3. Get the metadata of all regions
 
     If PD cannot find a requested region, TiDB returns an error containing its decimal ID, such as `region not found for regionID 123`.
@@ -916,6 +927,8 @@ curl -X POST "http://{TiDBIP}:10080/tidb-pool/activate" \
 
 `keyspace_name` is required. Starter obtains the metric `keyspace_id` from the initialized storage codec, so the activation request does not need to supply it. Activation fields such as `metadata`, `export_id`, `max_idle_seconds`, `run_auto_analyze`, and `tidb_enable_ddl` are also supported.
 
+If cluster TLS and `security.cluster-verify-cn` are configured, the status port requires a client certificate whose Common Name is listed in `cluster-verify-cn`, both before and after activation.
+
 ## Test-only APIs (enableTestAPI failpoint)
 
 These APIs are only registered when the `enableTestAPI` failpoint is enabled.
@@ -944,6 +957,22 @@ Index key:
 curl -X POST "http://{TiDBIP}:10080/test/delete/indexkey/{db}/{table}/{index}?handle={intHandle}&{idxCol}={idxVal}[&{idxCol2}={idxVal2}...]"
 # For clustered common handle tables:
 curl -X POST "http://{TiDBIP}:10080/test/delete/indexkey/{db}/{table}/{index}?{idxCol}={idxVal}[&{idxCol2}={idxVal2}...]"
+```
+
+### Change the DDL hook
+
+Use `ctc_hook` to slow down the state changes of column type change jobs, and `default_hook` to restore the default behavior.
+
+```shell
+curl -X POST -d "ddl_hook={hook}" http://{TiDBIP}:10080/test/ddl/hook
+```
+
+### Trigger a TTL job
+
+Trigger a TTL job for a table immediately instead of waiting for its schedule.
+
+```shell
+curl -X POST http://{TiDBIP}:10080/test/ttl/trigger/{db}/{table}
 ```
 
 ## APIs unique to TiDB X
