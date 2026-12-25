@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -240,6 +241,36 @@ func TestGetDeleteTask(t *testing.T) {
 	require.NoError(t, resp.Body.Close())
 	require.NoError(t, err)
 	require.Equal(t, "file://demo-path-1", resCfg.Mydumper.SourceDir)
+
+	// Check `GET /tasks/1` returns the redacted config, and the config used by the task is not changed.
+
+	const sourceDir = "s3://bucket/path?access-key=TESTAK&secret-access-key=TESTSK"
+	resp, err = http.Post(url, "application/toml", strings.NewReader(fmt.Sprintf(`
+		[mydumper]
+		data-source-dir = '%s'
+	`, sourceDir)))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var postResult struct{ ID int64 }
+	err = json.NewDecoder(resp.Body).Decode(&postResult)
+	require.NoError(t, resp.Body.Close())
+	require.NoError(t, err)
+
+	resp, err = http.Get(fmt.Sprintf("%s/%d", url, postResult.ID))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, resp.Body.Close())
+	require.NoError(t, err)
+	require.NotContains(t, string(body), "TESTAK")
+	require.NotContains(t, string(body), "TESTSK")
+	require.NoError(t, json.Unmarshal(body, &resCfg))
+	require.Equal(t, "s3://bucket/path?access-key=xxxxxx&secret-access-key=xxxxxx", resCfg.Mydumper.SourceDir)
+
+	queued, ok := s.lightning.taskCfgs.Get(postResult.ID)
+	require.True(t, ok)
+	require.Equal(t, sourceDir, queued.Mydumper.SourceDir)
+	require.True(t, s.lightning.taskCfgs.Remove(postResult.ID))
 
 	// Check `DELETE /tasks` returns error.
 
