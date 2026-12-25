@@ -2621,7 +2621,7 @@ impl Domain {
         let Some(domain) = self.binding_session_factory.upgrade() else {
             return;
         };
-        let (done, finished) = std::sync::mpsc::channel();
+        let (done, finished) = tidb_goruntime::chan::bounded(1);
         let logger = tidb_logutil::bg_logger();
         let flush = tidb_worker_stack::sql_worker_thread("stats-delta-flush".to_owned()).spawn(move || {
             tidb_logutil::bg_logger().info("deltaUpdateTicker is going to exit, start to flush stats", &[]);

@@ -134,7 +134,7 @@ pub fn cluster_session_stack(
     // client-rust store, which loads the txn safe point before serving.
     // An empty keyspace name selects API V1; a nonempty name resolves PD
     // metadata and selects the API V2 codec.
-    let tikv_store = tidb_util::store::init_storage(
+    let tikv_store = tidb_store::init_storage(
         &config.pd_endpoints,
         &config.cluster_security,
         &config.global_config.keyspace_name,

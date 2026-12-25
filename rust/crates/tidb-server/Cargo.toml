@@ -56,6 +56,7 @@ tidb-redact = { path = "../tidb-redact" }
 tidb-domain-affinity = { path = "../tidb-domain-affinity" }
 tidb-domain-infosync = { path = "../tidb-domain-infosync" }
 tidb-owner = { path = "../tidb-owner" }
+tidb-store = { path = "../tidb-store" }
 tidb-util = { path = "../tidb-util" }
 tidb-stats-handle-util = { path = "../tidb-stats-handle-util" }
 tidb-stats-handle-storage = { path = "../tidb-stats-handle-storage" }

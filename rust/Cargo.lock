@@ -13763,6 +13763,7 @@ dependencies = [
  "tidb-stats-handle-util",
  "tidb-stats-util",
  "tidb-stmtsummary",
+ "tidb-store",
  "tidb-store-driver",
  "tidb-store-driver-error",
  "tidb-store-driver-txn",
@@ -14083,6 +14084,7 @@ dependencies = [
  "tidb-stats-util",
  "tidb-stmtctx",
  "tidb-stmtsummary",
+ "tidb-store",
  "tidb-store-driver-error",
  "tidb-store-driver-txn",
  "tidb-stringutil",
@@ -15787,6 +15789,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "tidb-store"
+version = "0.0.0"
+dependencies = [
+ "tidb-allocator-stats",
+ "tidb-cgroup",
+ "tidb-dev-unify",
+ "tidb-disk",
+ "tidb-encrypt",
+ "tidb-failpoint",
+ "tidb-gocontext",
+ "tidb-goruntime",
+ "tidb-intest",
+ "tidb-jemalloc",
+ "tidb-kv",
+ "tidb-log",
+ "tidb-logutil",
+ "tidb-memory",
+ "tidb-pd-client",
+ "tidb-spill-storage",
+ "tidb-sqlkiller",
+ "tidb-tracing",
+ "tidb-util",
+]
+
+[[package]]
 name = "tidb-store-driver"
 version = "0.0.0"
 dependencies = [
@@ -17304,7 +17331,6 @@ dependencies = [
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
- "tidb-log",
  "tidb-logutil",
  "tidb-mathutil",
  "tidb-memory",
@@ -17312,7 +17338,6 @@ dependencies = [
  "tidb-model",
  "tidb-mysql",
  "tidb-parser",
- "tidb-pd-client",
  "tidb-plancodec",
  "tidb-printer",
  "tidb-proto",

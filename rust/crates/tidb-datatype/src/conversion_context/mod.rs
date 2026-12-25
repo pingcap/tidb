@@ -33,7 +33,7 @@ pub use flags::{ConversionFlags, DateModes, DEFAULT_STATEMENT_FLAGS, STRICT_FLAG
 pub struct ConversionLocation(Cow<'static, str>);
 
 impl ConversionLocation {
-    /// Source `time.UTC`.
+    /// The identity of UTC.
     pub const UTC: Self = Self(Cow::Borrowed("UTC"));
 
     /// Creates an opaque named location identity.

@@ -15,12 +15,16 @@
 //! Go `pkg/store/store.go`: opening the node's store. Its driver registry has
 //! no counterpart: the TiKV and the embedded store are types of their own.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 use std::time::Duration;
 
 use tidb_kv::driver::tikv_store::{cluster_security, TikvStore};
 use tidb_log::{Field, Value};
 
-use crate::misc::{run_with_retry_context, RETRY_INTERVAL};
+use tidb_util::misc::{run_with_retry_context, RETRY_INTERVAL};
 
 /// Go `DefaultMaxRetries`: the max retry count.
 const DEFAULT_MAX_RETRIES: usize = 30;

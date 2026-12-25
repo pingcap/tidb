@@ -445,7 +445,7 @@ impl StoreFactory {
         target: &str,
     ) -> Result<tidb_kv::driver::tikv_store::TikvStore, String> {
         let open = || {
-            tidb_util::store::init_storage_with_context(
+            tidb_store::init_storage_with_context(
                 ctx,
                 &self.config.pd_endpoints,
                 &self.config.cluster_security,
