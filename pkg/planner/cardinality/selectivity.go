@@ -189,6 +189,12 @@ func Selectivity(
 			continue
 		}
 		path := id2Paths[idxStats.ID]
+		if idxInfo.HasCondition() && path == nil {
+			// A partial index has only the rows its condition accepts. Unless the conditions
+			// imply that condition, which is the case exactly when the index kept its path,
+			// its statistics say nothing about the rows the conditions select.
+			continue
+		}
 		colIDs := coll.Idx2ColUniqueIDs[id]
 		rebuildCommonHandle := path != nil && path.IsCommonHandlePath && len(path.IdxCols) == 0
 		if rebuildCommonHandle {
@@ -245,7 +251,17 @@ func Selectivity(
 			if err != nil {
 				return 0, errors.Trace(err)
 			}
-			countResult.DivideAll(float64(coll.RealtimeCount))
+			if idxInfo.HasCondition() && !coverPartialIndexCond(ctx, path, remainedExprs, &maskCovered) {
+				// The count is that of rows of the index, and the conditions that imply the
+				// condition of the index are not covered by this node: they bring in the
+				// share of the rows that condition accepts themselves. So this node gives
+				// the selectivity among those rows, which is the count over the rows of
+				// the index.
+				realtimeCnt, _ := coll.GetScaledRealtimeAndModifyCnt(idxStats)
+				countResult.DivideAll(float64(max(realtimeCnt, 1)))
+			} else {
+				countResult.DivideAll(float64(coll.RealtimeCount))
+			}
 			selectivity, minSelectivity, maxSelectivity := countResult.Est, countResult.MinEst, countResult.MaxEst
 			nodes = append(nodes, &StatsNode{
 				Tp:                       IndexType,
@@ -860,6 +876,25 @@ func findPrefixOfIndexByCol(ctx planctx.PlanContext, cols []*expression.Column, 
 		return retCols
 	}
 	return findPrefixOfIndex(cols, idxColIDs)
+}
+
+// coverPartialIndexCond adds to mask the condition among exprs that is the condition of the
+// partial index of path, and reports whether there is one. The rows the index counts all
+// satisfy it, so a count of rows of the index over the rows of the table is the selectivity
+// of that condition together with the ranges, and no separate estimate of it is needed.
+// Only a single IS NOT NULL condition is recognized, see AccessPath.NotNullPredicate.
+func coverPartialIndexCond(ctx planctx.PlanContext, path *planutil.AccessPath, exprs []expression.Expression, mask *int64) bool {
+	if path == nil || path.NotNullPredicate == nil {
+		return false
+	}
+	evalCtx := ctx.GetExprCtx().GetEvalCtx()
+	for i, expr := range exprs {
+		if expr == path.NotNullPredicate || expr.Equal(evalCtx, path.NotNullPredicate) {
+			*mask |= 1 << uint64(i)
+			return true
+		}
+	}
+	return false
 }
 
 func getMaskAndRanges(ctx planctx.PlanContext, exprs []expression.Expression, rangeType ranger.RangeType,

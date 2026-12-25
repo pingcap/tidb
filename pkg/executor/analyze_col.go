@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/planner/core"
 	plannerutil "github.com/pingcap/tidb/pkg/planner/util"
+	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/ranger"
@@ -51,8 +52,13 @@ type AnalyzeColumnsExec struct {
 	schemaForVirtualColEval *expression.Schema
 	// partialIndexSamples has an entry for each of indexes, see markPartialIndexSamples.
 	partialIndexSamples [][]bool
-	baseCount           int64
-	baseModifyCnt       int64
+	// indexScanHists has an entry for each of indexes: for an index that was read for its distinct
+	// value count and takes the counts of that scan, the histogram of the scan, which holds the
+	// number of its entries (without those with a NULL key for a single column index) and their
+	// lowest and highest keys. It is nil for any other index.
+	indexScanHists []*statistics.Histogram
+	baseCount      int64
+	baseModifyCnt  int64
 
 	// Resolved on the main goroutine; SessionVars.systems is not safe for
 	// concurrent lookup across partition workers.

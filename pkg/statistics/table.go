@@ -18,6 +18,7 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 
@@ -233,6 +234,8 @@ type HistColl struct {
 	// Idx2ColUniqueIDs maps the index id to its column UniqueIDs. It's used to calculate the selectivity in planner.
 	Idx2ColUniqueIDs map[int64][]int64
 	// ColUniqueID2IdxIDs maps the column UniqueID to a list index ids whose first column is it.
+	// Partial indexes are left out: the statistics of these indexes are used to estimate the
+	// column over the whole table, and a partial index does not have every row.
 	// It's used to calculate the selectivity in planner.
 	ColUniqueID2IdxIDs map[int64][]int64
 	// UniqueID2colInfoID maps the column UniqueID to its ID in the metadata.
@@ -786,7 +789,16 @@ func (coll *HistColl) GetScaledRealtimeAndModifyCnt(idxStats *Index) (realtimeCn
 		// shrunk since it was analyzed and no statistics that count its rows are loaded.
 		scale = min(scale, 1)
 	}
-	return int64(float64(coll.RealtimeCount) * scale), int64(float64(coll.ModifyCount) * scale)
+	if idxStats.Info.MVIndex {
+		return int64(float64(coll.RealtimeCount) * scale), int64(float64(coll.ModifyCount) * scale)
+	}
+	// The scale of a partial index can be far below 1. Truncating would leave an index of a few
+	// rows with no row at all once the table has lost some, and every estimate on it would be 0.
+	realtimeCnt = int64(math.Round(float64(coll.RealtimeCount) * scale))
+	if coll.RealtimeCount > 0 {
+		realtimeCnt = max(realtimeCnt, 1)
+	}
+	return realtimeCnt, int64(math.Round(float64(coll.ModifyCount) * scale))
 }
 
 // GetStatsHealthy calculates stats healthy if the table stats is not pseudo.
@@ -958,7 +970,11 @@ func (coll *HistColl) GenerateHistCollFromColumnInfo(tblInfo *model.TableInfo, c
 		if len(ids) == 0 {
 			continue
 		}
-		colID2IdxIDs[ids[0]] = append(colID2IdxIDs[ids[0]], idxHist.ID)
+		if !idxInfo.HasCondition() {
+			// A partial index has only the rows its condition accepts, so its statistics
+			// can't stand in for those of its first column.
+			colID2IdxIDs[ids[0]] = append(colID2IdxIDs[ids[0]], idxHist.ID)
+		}
 		newIdxHistMap[idxHist.ID] = idxHist
 		idx2Columns[idxHist.ID] = ids
 		if idxInfo.MVIndex {
