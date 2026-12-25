@@ -255,12 +255,21 @@ func VisitInfo4PrivCheck(ctx context.Context, is infoschema.InfoSchema, node ast
 	default:
 		privVisitInfo = make([]visitInfo, 0, len(vs))
 		for _, v := range vs {
-			if needCheckTmpTablePriv(ctx, is, v) {
+			if isShowStatsTable(node, v) || needCheckTmpTablePriv(ctx, is, v) {
 				privVisitInfo = append(privVisitInfo, v)
 			}
 		}
 	}
 	return
+}
+
+// isShowStatsTable returns true if v is the statistics table that SHOW STATS_* checks but does not read by name.
+// Thus a local temporary table with the same name must not skip the check.
+func isShowStatsTable(node ast.Node, v visitInfo) bool {
+	stmt, ok := node.(*ast.ShowStmt)
+	return ok && (stmt.Tp == ast.ShowStatsMeta || stmt.Tp == ast.ShowStatsHistograms ||
+		stmt.Tp == ast.ShowStatsBuckets || stmt.Tp == ast.ShowStatsLocked) &&
+		v.db == stmt.Table.Schema.L && v.table == stmt.Table.Name.L
 }
 
 func needCheckTmpTablePriv(ctx context.Context, is infoschema.InfoSchema, v visitInfo) bool {
