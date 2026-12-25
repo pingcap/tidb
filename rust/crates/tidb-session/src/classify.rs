@@ -55,7 +55,7 @@ pub enum StmtKind {
 }
 
 pub(crate) use tidb_executor::sessionctx::{
-    statement_kind_of, statement_priority_of, StatementKind,
+    statement_kind_of, StatementKind,
 };
 
 /// Whether the plan Go builds for this statement has a non-empty schema, so

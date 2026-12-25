@@ -13608,6 +13608,7 @@ dependencies = [
  "tidb-sqlexec",
  "tidb-sqlkiller",
  "tidb-standby",
+ "tidb-stats",
  "tidb-stats-handle-autoanalyze-priorityqueue",
  "tidb-stats-handle-cache",
  "tidb-stats-handle-initstats",

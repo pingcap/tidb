@@ -1327,7 +1327,6 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         connection_id,
         peer_addr,
     } = identity;
-    stream.set_nodelay(true).map_err(MysqlConnectionError::Io)?;
     // The KILL path shuts the raw socket down from another thread, so it keeps
     // its own descriptor: a TLS session cannot be cloned, and shutting the
     // descriptor down is what wakes a blocked read either way.

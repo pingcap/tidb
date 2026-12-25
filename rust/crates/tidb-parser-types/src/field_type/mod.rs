@@ -76,13 +76,20 @@ pub const MAX_DECIMAL_WIDTH: i64 = 65;
 /// Variable-width storage sentinel from the source package.
 pub const VAR_STORAGE_LEN: i64 = -1;
 
-/// Default for Go's process-wide `parsertypes.TiDBStrictIntegerDisplayWidth`.
-///
-/// A running TiDB node replaces the Go variable from
-/// `deprecate-integer-display-length` during process initialization. The Rust
-/// startup hook remains an integration seam, so source-shaped formatters keep
-/// accepting an explicit policy until that mutable process cell is wired.
-pub const STRICT_INTEGER_DISPLAY_WIDTH: bool = true;
+/// Go `parsertypes.TiDBStrictIntegerDisplayWidth`, which `setGlobalVars` sets
+/// from `deprecate-integer-display-length` (on by default).
+static STRICT_INTEGER_DISPLAY_WIDTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether types print without the deprecated integer display width.
+#[must_use]
+pub fn strict_integer_display_width() -> bool {
+    STRICT_INTEGER_DISPLAY_WIDTH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Sets Go `parsertypes.TiDBStrictIntegerDisplayWidth`.
+pub fn set_strict_integer_display_width(strict: bool) {
+    STRICT_INTEGER_DISPLAY_WIDTH.store(strict, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// MySQL/TiDB field flag bit positions from `pkg/parser/mysql/type.go`.
 ///
@@ -1313,7 +1320,7 @@ impl FieldType {
 
     /// Mirrors `FieldType.String` with TiDB's runtime display-width policy.
     pub fn source_string(&self) -> String {
-        let mut output = self.compact_str(STRICT_INTEGER_DISPLAY_WIDTH);
+        let mut output = self.compact_str(strict_integer_display_width());
         if self.is_unsigned() {
             output.push_str(" UNSIGNED");
         }

@@ -18,7 +18,6 @@
 //! adapter arguments do not define another TOML schema.
 
 use std::fmt;
-use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -99,8 +98,9 @@ pub struct NodeConfig {
     /// Go `cfg.IsolationRead.Engines` (default `tikv,tiflash,tidb`), the
     /// startup value of `@@tidb_isolation_read_engines`.
     pub isolation_read_engines: Vec<String>,
-    /// Address on which MySQL protocol connections are accepted.
-    pub host: IpAddr,
+    /// Go `cfg.Host`: the address or host name on which MySQL protocol
+    /// connections are accepted.
+    pub host: String,
     /// Go `--advertise-address`: the address a PEER should dial, which is
     /// what this node publishes in `/tidb/server/info`. Go resolves an
     /// unset one from the bind host unless that host is the wildcard, and
@@ -142,6 +142,10 @@ pub struct NodeConfig {
     /// Go `parseDuration(cfg.Performance.PlanReplayerGCLease)`, which
     /// `main` stores with `vardef.SetPlanReplayerGCLease`.
     pub plan_replayer_gc_lease: Duration,
+    /// Go `performance.bind-info-lease`; zero stops the binding refresh.
+    pub bind_info_lease: Duration,
+    /// Go `tikv-client.commit-timeout`.
+    pub commit_timeout: Duration,
     /// Server certificate for inbound TLS on the MySQL port (TiDB's
     /// `[security] ssl-cert`). `None` with [`Self::auto_tls`] set generates a
     /// self-signed pair instead.
@@ -349,7 +353,7 @@ impl NodeConfig {
             store => return Err(NodeConfigError::UnsupportedStore(store.to_owned())),
         };
         let skip_grant_table = global_config.security.skip_grant_table;
-        let host = parse_ip("--host", &global_config.host)?;
+        let host = nonempty(global_config.host.clone()).ok_or_else(|| invalid("--host", "must not be empty"))?;
         let port = u16::try_from(global_config.port)
             .map_err(|_| invalid("-P", "expected a port number"))?;
         let pd_endpoints = match store_kind {
@@ -361,6 +365,9 @@ impl NodeConfig {
         };
         let schema_lease = parse_file_schema_lease(&global_config.lease)?;
         let stats_lease = parse_stats_lease(&global_config.performance.stats_lease)?;
+        let bind_info_lease =
+            parse_lease_duration("performance.bind-info-lease", &global_config.performance.bind_info_lease)?;
+        let commit_timeout = parse_lease_duration("tikv-client.commit-timeout", &global_config.tikv_client.commit_timeout)?;
         let plan_replayer_gc_lease = parse_lease_duration(
             "performance.plan-replayer-gc-lease",
             &global_config.performance.plan_replayer_gc_lease,
@@ -433,6 +440,8 @@ impl NodeConfig {
             run_ddl: global_config.instance.tidb_enable_ddl.load(),
             stats_lease,
             plan_replayer_gc_lease,
+            bind_info_lease,
+            commit_timeout,
             ssl_cert: nonempty(global_config.security.ssl_cert.clone()).map(PathBuf::from),
             ssl_key: nonempty(global_config.security.ssl_key.clone()).map(PathBuf::from),
             ssl_ca: nonempty(global_config.security.ssl_ca.clone()).map(PathBuf::from),
@@ -461,12 +470,6 @@ impl NodeConfig {
             global_config,
         })
     }
-}
-
-fn parse_ip(option: &str, value: &str) -> Result<IpAddr, NodeConfigError> {
-    value
-        .parse()
-        .map_err(|_| invalid(option, "expected an IP address"))
 }
 
 fn parse_pd_endpoints(value: String) -> Result<Vec<String>, NodeConfigError> {

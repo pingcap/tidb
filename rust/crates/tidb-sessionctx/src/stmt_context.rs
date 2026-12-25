@@ -2898,6 +2898,9 @@ pub struct StmtContextData {
     txn_plan_advisor: Option<Arc<dyn TxnPlanAdvisor>>,
     /// The session inputs of Go's `handleFineGrainedShuffle`.
     tiflash_fine_grained_shuffle: TiFlashFineGrainedShuffleSession,
+    /// Go `SessionVars.runtimeFilterTypes`, empty while
+    /// `runtimeFilterMode` is `OFF`.
+    runtime_filter_types: Vec<tidb_variable::session_vars::RuntimeFilterType>,
     /// The TiFlash servers Go's `handleFineGrainedShuffle` sizes streams
     /// from; `None` where the statement has no cluster to ask.
     tiflash_cluster_info: Option<Arc<dyn TiFlashClusterInfo>>,
@@ -3929,6 +3932,16 @@ context_configuration! {
     #[must_use]
     pub fn with_txn_plan_advisor(mut self, advisor: Option<Arc<dyn TxnPlanAdvisor>>) -> Self {
         self.txn_plan_advisor = advisor;
+        self
+    }
+
+    /// Sets the runtime filter types, empty for the `OFF` mode.
+    #[must_use]
+    pub fn with_runtime_filter_types(
+        mut self,
+        runtime_filter_types: Vec<tidb_variable::session_vars::RuntimeFilterType>,
+    ) -> Self {
+        self.runtime_filter_types = runtime_filter_types;
         self
     }
 
@@ -5078,6 +5091,7 @@ statement_context_fields! {
             rc_check_ts: false,
             txn_plan_advisor: None,
             tiflash_fine_grained_shuffle: TiFlashFineGrainedShuffleSession::default(),
+            runtime_filter_types: Vec::new(),
             weak_consistency: false,
             row_encoding_config: tidb_tblctx::RowEncodingConfig::default(),
             pessimistic_lazy_dup_check: false,
@@ -7571,6 +7585,13 @@ impl StmtContext {
         self.vars.mpp_exchange_compression_mode
     }
 
+    /// Go `SessionVars.GetRuntimeFilterTypes`, empty while
+    /// `IsRuntimeFilterEnabled()` is false.
+    #[must_use]
+    pub fn runtime_filter_types(&self) -> &[tidb_variable::session_vars::RuntimeFilterType] {
+        &self.runtime_filter_types
+    }
+
     /// The session inputs of Go's `handleFineGrainedShuffle`.
     #[must_use]
     pub fn tiflash_fine_grained_shuffle(&self) -> TiFlashFineGrainedShuffleSession {
@@ -7888,6 +7909,15 @@ impl StmtContext {
             Ordering::Relaxed,
             Ordering::Relaxed,
         );
+    }
+
+    /// Go `buildExecutor`'s `if stmtCtx.Priority == mysql.NoPriority &&
+    /// a.LowerPriority { stmtCtx.Priority = kv.PriorityLow }`.
+    pub fn set_priority_low_if_no_priority(&self, lower_priority: impl FnOnce() -> bool) {
+        if self.statement_priority() == tidb_ast::StatementPriority::None && lower_priority() {
+            self.statement_priority
+                .store(priority_code(tidb_ast::StatementPriority::Low), Ordering::Relaxed);
+        }
     }
 
     /// Go `StmtCtx.NotFillCache` for this statement.

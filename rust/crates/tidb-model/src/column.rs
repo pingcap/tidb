@@ -46,7 +46,7 @@ use tidb_datatype::FieldTypeCode;
 use tidb_datatype::FieldTypeFlags;
 use tidb_goruntime::GoString;
 use tidb_parser_types::parser_types_errors::ERR_INVALID_DEFAULT;
-use tidb_datatype::STRICT_INTEGER_DISPLAY_WIDTH;
+use tidb_datatype::strict_integer_display_width;
 use tidb_mysql::errors::{errname, FormatArg};
 use tidb_terror::TerrorError;
 
@@ -815,7 +815,7 @@ impl ColumnInfo {
     /// under a different node policy.
     #[must_use]
     pub fn get_type_desc(&self) -> String {
-        self.field_type.type_desc(STRICT_INTEGER_DISPLAY_WIDTH)
+        self.field_type.type_desc(strict_integer_display_width())
     }
 
     /// Go `table.Column.IsPKHandleColumn`.  Rust stores no second wrapper

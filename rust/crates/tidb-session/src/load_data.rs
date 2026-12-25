@@ -133,7 +133,7 @@ impl crate::Session {
         let restrictive = env.strict_sql_mode && load.on_duplicate != LoadDataOnDuplicate::Ignore;
         let ctx = self
             .statement_context_ignoring(true, !restrictive)
-            .with_statement_priority(crate::classify::statement_priority_of(stmt))
+            .with_statement_priority(tidb_executor::stmt_ctx_build::statement_priority(stmt))
             .with_statement_class(tidb_sessionctx::StatementClass::LoadData);
         let current_db = self.vars.current_db.clone();
         let result = self.with_staged_catalog(|catalog| {

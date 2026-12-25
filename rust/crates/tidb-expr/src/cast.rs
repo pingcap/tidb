@@ -2512,7 +2512,7 @@ pub(crate) fn eval_json_sum_crc32(
                     tidb_terror::TerrorCode::new(1105),
                     format!(
                         "Invalid JSON value for CAST to type {}",
-                        element.compact_str(tidb_datatype::STRICT_INTEGER_DISPLAY_WIDTH)
+                        element.compact_str(tidb_datatype::strict_integer_display_width())
                     ),
                 ))
             } else {

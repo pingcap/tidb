@@ -132,12 +132,13 @@ impl ClientSocket {
         }
     }
 
-    /// Sets `TCP_NODELAY`; a Unix-domain socket has no Nagle delay.
-    pub fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
+    /// Go `Server.newConn`'s `conn.(*net.TCPConn)`: the TCP stream, or `None`
+    /// for a Unix-domain connection.
+    pub(crate) fn tcp(&self) -> Option<&TcpStream> {
         match &self.shared.kind {
-            SocketKind::Tcp(stream) => stream.set_nodelay(nodelay),
+            SocketKind::Tcp(stream) => Some(stream),
             #[cfg(unix)]
-            SocketKind::Unix(_) => Ok(()),
+            SocketKind::Unix(_) => None,
         }
     }
 

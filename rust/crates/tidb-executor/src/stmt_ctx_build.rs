@@ -214,6 +214,7 @@ struct StatementExtraVars {
     mpp_version: tidb_kv::MppVersion,
     mpp_exchange_compression_mode: tidb_vardef::modes::ExchangeCompressionMode,
     tiflash_fine_grained_shuffle_session: tidb_sessionctx::TiFlashFineGrainedShuffleSession,
+    runtime_filter_types: Vec<tidb_variable::session_vars::RuntimeFilterType>,
     enable_strict_not_null_check: bool,
     enable_reusechunk: bool,
     dml_batch_size: i64,
@@ -329,6 +330,25 @@ fn tiflash_fine_grained_shuffle_session_live(
     }
 }
 
+/// Go `SessionVars.runtimeFilterTypes`, empty while `runtimeFilterMode` is
+/// `OFF`.
+fn runtime_filter_types_live(
+    vars: &tidb_variable::SessionVars,
+) -> Vec<tidb_variable::session_vars::RuntimeFilterType> {
+    use tidb_variable::session_vars::{to_runtime_filter_type, RuntimeFilterMode, RuntimeFilterType};
+    static MODE: tidb_variable::sysvar::StaticSysVarIndex =
+        tidb_variable::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_RUNTIME_FILTER_MODE_NAME);
+    static TYPES: tidb_variable::sysvar::StaticSysVarIndex =
+        tidb_variable::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_RUNTIME_FILTER_TYPE_NAME);
+    let mode = vars.system_value_at(MODE.get()).ok().and_then(|mode| RuntimeFilterMode::from_name(&mode));
+    if !matches!(mode, Some(RuntimeFilterMode::Local | RuntimeFilterMode::Global)) {
+        return Vec::new();
+    }
+    vars.system_value_at(TYPES.get())
+        .ok()
+        .map_or_else(|| vec![RuntimeFilterType::In], |types| to_runtime_filter_type(&types).unwrap_or_default())
+}
+
 fn static_sys_var_on(
     vars: &tidb_variable::SessionVars,
     idx: &tidb_variable::sysvar::StaticSysVarIndex,
@@ -341,7 +361,7 @@ fn static_sys_var_on(
 
 /// Go `ResetContextOfStmt`'s `sc.Priority`: the statement's own priority,
 /// unless the instance forces one (`vardef.ForcePriority`).
-fn statement_priority(stmt: &tidb_ast::Stmt) -> tidb_ast::StatementPriority {
+pub fn statement_priority(stmt: &tidb_ast::Stmt) -> tidb_ast::StatementPriority {
     match tidb_mysql::Priority::from_enum(
         tidb_vardef::FORCE_PRIORITY.load(std::sync::atomic::Ordering::SeqCst),
     ) {
@@ -1595,6 +1615,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             mpp_version: choose_mpp_version_live(self.session_vars()),
             mpp_exchange_compression_mode: mpp_exchange_compression_mode_live(self.session_vars()),
             tiflash_fine_grained_shuffle_session: tiflash_fine_grained_shuffle_session_live(self.session_vars()),
+            runtime_filter_types: runtime_filter_types_live(self.session_vars()),
             enable_strict_not_null_check: {
                 static IDX: tidb_variable::sysvar::StaticSysVarIndex =
                     tidb_variable::sysvar::StaticSysVarIndex::new(
@@ -1767,8 +1788,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     ) -> crate::StmtContext {
         let enable_strict_not_null_check = self.read_statement_vars(|vars| vars.extra.enable_strict_not_null_check);
         self.statement_context_ignoring(true, insert.ignore)
-            // `sc.Priority = stmt.Priority`.
-            .with_statement_priority(crate::sessionctx::statement_priority_of(stmt))
+            .with_statement_priority(statement_priority(stmt))
             .with_statement_class(tidb_sessionctx::StatementClass::Insert)
             .with_single_insert_bad_null_policy(insert.rows.len() == 1, enable_strict_not_null_check)
     }
@@ -1781,7 +1801,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         stmt: &tidb_ast::Stmt,
     ) -> crate::StmtContext {
         self.statement_context_for_update_read(update.ignore)
-            .with_statement_priority(crate::sessionctx::statement_priority_of(stmt))
+            .with_statement_priority(statement_priority(stmt))
             .with_statement_class(tidb_sessionctx::StatementClass::Update)
     }
 
@@ -1793,7 +1813,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         stmt: &tidb_ast::Stmt,
     ) -> crate::StmtContext {
         self.statement_context_for_update_read(delete.ignore)
-            .with_statement_priority(crate::sessionctx::statement_priority_of(stmt))
+            .with_statement_priority(statement_priority(stmt))
             .with_statement_class(tidb_sessionctx::StatementClass::Delete)
     }
 
@@ -2172,6 +2192,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                         snapshot.extra.tiflash_fine_grained_shuffle_session,
                         self.tiflash_cluster_info(),
                     )
+                    .with_runtime_filter_types(snapshot.extra.runtime_filter_types.clone())
                     .with_stats_load_policy(
                         snapshot.stats_load_sync_wait_ms,
                         snapshot.stats_load_pseudo_timeout,

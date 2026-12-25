@@ -28,8 +28,23 @@ use crate::binding::{
     Binding, BIND_INFO_COLUMNS, STATUS_DELETED, STATUS_DISABLED, STATUS_ENABLED, STATUS_USING,
 };
 
+/// Go `pkg/bindinfo.Lease`, in nanoseconds: "influences the duration of
+/// loading bind info and handling invalid bind".
+static LEASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(3_000_000_000);
+
 /// Go `pkg/bindinfo.Lease`.
-pub const LEASE: std::time::Duration = std::time::Duration::from_secs(3);
+#[must_use]
+pub fn lease() -> std::time::Duration {
+    std::time::Duration::from_nanos(LEASE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Go `main`'s `bindinfo.Lease = parseDuration(cfg.Performance.BindInfoLease)`.
+pub fn set_lease(lease: std::time::Duration) {
+    LEASE.store(
+        u64::try_from(lease.as_nanos()).unwrap_or(u64::MAX),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
 
 /// The operator's pooled session (Go `binding_operator.go`'s `sctx`): its
 /// SQL executors and affected rows ([`InternalSqlRunner`]), which Go's
@@ -188,7 +203,7 @@ pub fn set_binding_status<S: BindingOperatorSession + ?Sized>(
 ///
 /// The statement's error.
 pub fn gc_binding<S: BindingOperatorSession + ?Sized>(session: &S) -> Result<(), DriverError> {
-    let ten_leases = i64::try_from((10 * LEASE).as_micros()).unwrap_or(i64::MAX);
+    let ten_leases = i64::try_from((10 * lease()).as_micros()).unwrap_or(i64::MAX);
     let update_time = session.now_timestamp(-ten_leases);
     exec(
         session,

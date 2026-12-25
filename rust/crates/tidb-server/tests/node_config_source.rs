@@ -5,7 +5,6 @@
 
 #![allow(missing_docs)]
 
-use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
@@ -70,7 +69,7 @@ deadlock-history-collect-retryable = true
     ]);
     let config =
         config.unwrap_or_else(|error| panic!("configured startup must be admitted: {error}"));
-    assert_eq!(config.host, IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert_eq!(config.host, "127.0.0.1");
     assert_eq!(config.pd_endpoints, ["127.0.0.1:2379"]);
     assert_eq!(config.spill_storage.quota_bytes, 1_048_576);
     assert_eq!(config.deadlock_history_capacity, 123);
@@ -350,7 +349,7 @@ fn source_tikv_startup_uses_the_shared_catalog() {
     // pkg/config/store_test.go:23 TestStoreType
     let config = tidb_server::parse_node_config(required()).unwrap();
     // Go `DefHost`, the wildcard.
-    assert_eq!(config.host, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    assert_eq!(config.host, "0.0.0.0");
     assert_eq!(config.port, 4000);
     assert_eq!(config.pd_endpoints, ["127.0.0.1:2379", "127.0.0.1:2380"]);
     // Go's `config.Instance.MaxConnections` default is 0: unlimited.
@@ -439,7 +438,7 @@ fn a_node_binds_a_non_loopback_listener() {
         "4000",
     ])
     .expect("a private-network listener");
-    assert_eq!(config.host, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    assert_eq!(config.host, "0.0.0.0");
 }
 
 /// Go has no connection-count flag: `[instance] max_connections` is the
@@ -490,7 +489,7 @@ fn the_advertise_address_follows_gos_resolution() {
     // Go `defaultConf.Host` is `DefHost`, the wildcard.
     let wildcard = tidb_server::parse_node_config(["tidb-server", "--path", "127.0.0.1:2379"])
         .expect("a cluster node needs no --host");
-    assert_eq!(wildcard.host, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    assert_eq!(wildcard.host, "0.0.0.0");
     let local_ip = tidb_util::misc::get_local_ip();
     assert_eq!(
         wildcard.advertise_address,

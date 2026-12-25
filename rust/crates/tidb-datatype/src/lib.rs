@@ -191,7 +191,7 @@ pub use field_type::{
     enum_set_display_length_from_lengths, field_type_has_charset, infer_param_type_from_datum,
     merge_field_type, parser_default_field_type_for_value, set_type_flag, str_to_type, type_str,
     type_to_str, GeometryType, RuntimeCollator, FieldType, SharedFieldType, FieldTypeBuilder, FieldTypeCode, FieldTypeFlags, FieldTypeValue,
-    MAX_DECIMAL_SCALE, MAX_DECIMAL_WIDTH, STRICT_INTEGER_DISPLAY_WIDTH, UNSPECIFIED_LENGTH,
+    MAX_DECIMAL_SCALE, MAX_DECIMAL_WIDTH, set_strict_integer_display_width, strict_integer_display_width, UNSPECIFIED_LENGTH,
     VAR_STORAGE_LEN,
 };
 

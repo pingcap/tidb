@@ -18,7 +18,6 @@ use tidb_goruntime::proc::GoBlockOn as _;
 use crate::sql_node::ConnectionTracker;
 #[cfg(test)]
 use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::sync::Arc;
 
 /// Owns the status socket, connections and runtime until node shutdown.
@@ -259,7 +258,7 @@ pub fn start_status_listener_with_routes(
 ) -> std::io::Result<StatusServer> {
     crate::server_metrics::init();
     let tls = crate::status_transport::tls_acceptor(&routes.security)?;
-    let listener = TcpListener::bind((host, port))?;
+    let listener = crate::net_listen::listen_tcp(host, port, false)?;
     listener.set_nonblocking(true)?;
     let local_addr = listener.local_addr()?;
     let (stop, stopped) = tokio::sync::watch::channel(false);
@@ -1420,7 +1419,7 @@ mod tests {
         let address = server.local_addr();
         drop(server);
         assert!(
-            TcpListener::bind(address).is_ok(),
+            std::net::TcpListener::bind(address).is_ok(),
             "status owner leaked its listening socket"
         );
     }

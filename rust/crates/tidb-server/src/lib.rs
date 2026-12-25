@@ -71,6 +71,7 @@ pub mod http_status;
 /// Go `IngestConcurrencyHandler`.
 pub mod ingest_handler;
 mod mvcc_routes;
+mod net_listen;
 mod region_routes;
 pub mod upgrade_handler;
 pub mod tikv_handler;

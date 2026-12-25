@@ -579,7 +579,7 @@ impl tidb_stats_handle_syncload::sync_load::StatisticsItemLoader for ClusterStat
             .unwrap_or_default();
         for requested in items {
             let item = requested.table_item_id;
-            let Some(table) = catalog.table_info_by_id(item.table_id)
+            let Some(table) = catalog.physical_table_info_by_id(item.table_id)
             else {
                 continue;
             };

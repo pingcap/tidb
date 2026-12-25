@@ -269,7 +269,7 @@ impl crate::RepositorySession for WorkloadRepositorySession {
                     name: column.read().name.original().to_owned(),
                     type_desc: column
                         .read().field_type
-                        .type_desc(tidb_datatype::STRICT_INTEGER_DISPLAY_WIDTH),
+                        .type_desc(tidb_datatype::strict_integer_display_width()),
                     comment: column.read().comment.clone(),
                 })
                 .collect(),
@@ -278,7 +278,7 @@ impl crate::RepositorySession for WorkloadRepositorySession {
                 .into_iter()
                 .map(|(name, field_type)| crate::Column {
                     name,
-                    type_desc: field_type.type_desc(tidb_datatype::STRICT_INTEGER_DISPLAY_WIDTH),
+                    type_desc: field_type.type_desc(tidb_datatype::strict_integer_display_width()),
                     comment: String::new(),
                 })
                 .collect(),
