@@ -15,6 +15,7 @@ go_test(
         "//pkg/kv",
         "//pkg/meta/autoid",
         "//pkg/objstore/storeapi",
+        "//pkg/parser/auth",
         "//pkg/planner/extstore",
         "//pkg/testkit",
         "//pkg/testkit/testsetup",
