@@ -237,7 +237,7 @@ func TestCorrectScopeError(t *testing.T) {
 
 		tk.MustExec("set @@session.tidb_mview_maintain_mem_quota = 536870912")
 		tk.MustQuery("select @@tidb_mview_maintain_mem_quota").Check(testkit.Rows("536870912"))
-		tk.MustQuery("select @@tidb_mem_quota_query").Check(testkit.Rows("1073741824"))
+		tk.MustQuery("select @@tidb_mem_quota_query").Check(testkit.Rows("-2"))
 
 		originalGlobalQuota := tk.MustQuery("select @@global.tidb_mview_maintain_mem_quota").Rows()[0][0]
 		t.Cleanup(func() {

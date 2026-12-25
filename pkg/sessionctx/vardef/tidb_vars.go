@@ -1822,7 +1822,11 @@ const (
 	DefTiDBGCMaxWaitTime                              = 24 * 60 * 60
 	DefMaxAllowedPacket                        uint64 = config.DefMaxAllowedPacket
 	DefTiDBEnableBatchDML                             = false
+	// DefTiDBMemQuotaQuery is the legacy 1 GiB quota.
+	//
+	// Deprecated: Avoid using DefTiDBMemQuotaQuery in new code.
 	DefTiDBMemQuotaQuery                              = memory.DefMemQuotaQuery // 1GB
+	TiDBMemQuotaQueryAuto                              = -2 // Use half of the server memory limit.
 	DefTiDBMViewTaskMax                               = 0
 	DefTiDBMViewTaskRefreshRatio                      = 0.6
 	DefTiDBMViewTaskThresholdCPU                      = 0.8
