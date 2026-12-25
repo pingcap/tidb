@@ -66,6 +66,13 @@ type DataSource struct {
 	TableAsName *ast.CIStr `hash64-equals:"true"`
 	// IndexMergeHints are the hint for indexmerge.
 	IndexMergeHints []h.HintedIndex
+	// PkFilterHints are the pk_filter hints matching this table. They make the
+	// executor bound a table scan's handle range with secondary index probes.
+	PkFilterHints []h.HintedIndex
+	// PKProbePartialIndexes are the IDs of the partial indexes whose condition
+	// every row this data source returns meets, whatever the parameters of
+	// the statement. Only these partial indexes can serve a PK range probe.
+	PKProbePartialIndexes []int64
 	// Skip Scan hints constrain only ordered Skip Scan requests.
 	SkipScanHint      string      // Lowercase index name, or empty if no SKIP_SCAN hint is bound.
 	NoSkipScan        bool        // NO_SKIP_SCAN(t) disables Skip Scan for all access paths of this data source.
@@ -1112,6 +1119,27 @@ func (ds *DataSource) NotNullIndexSchema(path *util.AccessPath) *expression.Sche
 // It's a special handler now, and it's not easy to extend to other constraints.
 func (ds *DataSource) CheckPartialIndexes() {
 	var columnNames types.NameSlice
+	// For the PK range probes, which may read an index no access path is left for.
+	ds.PKProbePartialIndexes = nil
+	pkProbesEnabled := len(ds.PkFilterHints) > 0 || ds.SCtx().GetSessionVars().AllowGeneratePKFilter
+	for _, idx := range ds.TableInfo.Indices {
+		if !pkProbesEnabled {
+			break
+		}
+		if idx.State != model.StatePublic || !idx.HasCondition() {
+			continue
+		}
+		if columnNames == nil {
+			columnNames = ds.partialIndexColumnNames()
+		}
+		cnfExprs := ds.partialIndexConds(idx, columnNames)
+		if len(cnfExprs) == 0 || !partidx.CheckConstraints(ds.SCtx(), cnfExprs, ds.PushedDownConds) {
+			continue
+		}
+		if matchedNotNullPredicate(cnfExprs, ds.PushedDownConds) != nil || partidx.AlwaysMeetConstraints(ds.SCtx(), cnfExprs, ds.PushedDownConds) {
+			ds.PKProbePartialIndexes = append(ds.PKProbePartialIndexes, idx.ID)
+		}
+	}
 	var removedPaths map[int64]struct{}
 	partialIndexUsedHint, hasPartialIndex := false, false
 	for _, path := range ds.PossibleAccessPaths {

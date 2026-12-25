@@ -2770,6 +2770,23 @@ func (b *executorBuilder) getSnapshot() (kv.Snapshot, error) {
 	return snapshot, nil
 }
 
+// newPKRangeProbeSnapshot returns a snapshot of its own for a pkRangeProber, at
+// the timestamp the statement reads. The prober changes options that the
+// other readers of a shared snapshot must not see: it reads two entries per
+// index, so it fetches them in batches of two, and it binds the statement's
+// context to the iterators.
+func (b *executorBuilder) newPKRangeProbeSnapshot() (kv.Snapshot, error) {
+	ts, err := b.getSnapshotTS()
+	if err != nil {
+		return nil, err
+	}
+	snapshot := b.sctx.GetStore().GetSnapshot(kv.Version{Ver: ts})
+	snapshot.SetOption(kv.ReplicaRead, b.sctx.GetSessionVars().GetReplicaRead())
+	InitSnapshotWithSessCtx(snapshot, b.sctx, &b.readReplicaScope)
+	snapshot.SetOption(kv.ScanBatchSize, 2)
+	return snapshot, nil
+}
+
 // InitSnapshotWithSessCtx initialize snapshot using session context
 func InitSnapshotWithSessCtx(snapshot kv.Snapshot, ctx sessionctx.Context, txnReplicaReadTypePtr *string) {
 	sessVars := ctx.GetSessionVars()
@@ -4537,6 +4554,21 @@ func (b *executorBuilder) buildTableReader(v *physicalop.PhysicalTableReader) ex
 	ret.groupedRanges = ts.GroupedRanges
 	ret.groupByColIdxs = ts.GroupByColIdxs
 	sctx.TableIDs = append(sctx.TableIDs, ts.Table.ID)
+
+	// The prober reads the snapshot the reader reads, without the
+	// transaction's own writes, so it's skipped for a dirty table.
+	if len(v.PKRangeProbes) > 0 && ts.Table.GetPartitionInfo() == nil && !b.sctx.GetPlanCtx().HasDirtyContent(ts.Table.ID) {
+		snapshot, err := b.newPKRangeProbeSnapshot()
+		if err != nil {
+			b.err = err
+			return nil
+		}
+		ret.pkRangeProber = &pkRangeProber{
+			probes:   v.PKRangeProbes,
+			snapshot: snapshot,
+			tableID:  getPhysicalTableID(ret.table),
+		}
+	}
 
 	if !b.sctx.GetSessionVars().StmtCtx.UseDynamicPartitionPrune() {
 		return ret
