@@ -746,8 +746,9 @@ func GetInputRow(ctx context.Context, txn kv.Transaction, t table.Table, key kv.
 	return entry, err
 }
 
-// ProbeInputRow records a snapshot hit if the caller uses the existing row.
-// Only a snapshot miss returns a tracker, for use if the proposed key is written.
+// ProbeInputRow records a snapshot hit when observeHit is set. With tracking
+// enabled, a snapshot miss returns both ErrNotExist and a tracker so the caller
+// can record absence if it writes the key. A local deletion returns no tracker.
 func ProbeInputRow(ctx context.Context, txn kv.Transaction, t table.Table, key kv.Key, observeHit bool) (kv.ValueEntry, kv.RowVersions, error) {
 	var versions any
 	if kv.EnableExpectedRowVersion && t.Meta().TempTableType == model.TempTableNone {

@@ -1745,6 +1745,8 @@ func (w *indexWorker) extractLookupTaskData(
 	}
 	if w.idxLookup.indexLookUpPushDown {
 		data.completedRows, data.handles, data.exhausted, err = w.extractLookUpPushDownRowsOrHandles(ctx, rowIter, handleOffsets)
+		// Only completed rows bypass the table reader. For the remaining
+		// handles, the table reader collects versions as it fetches the rows.
 		if v := w.idxLookup.rowVersions; err == nil && v != nil {
 			for _, row := range data.completedRows {
 				if err = v.stage(row); err != nil {

@@ -182,6 +182,7 @@ type TableReaderExecutor struct {
 	memTracker       *memory.Tracker
 	selectResultHook // for testing
 
+	// If the parent consumes each batch immediately, the next batch can drop unused versions.
 	immediate bool
 	keepOrder bool
 	desc      bool

@@ -40,7 +40,8 @@ import (
 	tikvstore "github.com/tikv/client-go/v2/kv"
 )
 
-// buildInput collects handles for readers below DML and locking plans.
+// buildInput tells readers which handle columns identify rows the statement
+// may write or lock. A join can also read tables that need no version checks.
 func (b *executorBuilder) buildInput(p base.PhysicalPlan, targets map[int64][]util.HandleCols, dml physicalop.TblColPosInfoSlice, stream bool) exec.Executor {
 	if !kv.EnableExpectedRowVersion {
 		return b.build(p)
@@ -165,6 +166,7 @@ func (v *inputVersions) prepareScan(e exec.Executor, t table.Table, req *tipb.DA
 			off = len(scan.Columns)
 			scan.Columns = append(slices.Clip(scan.Columns), pkgutil.ColumnToProto(meta, false, false))
 		}
+		// Each pushed projection must pass the extra column through at its own output offset.
 		for i := pos + 1; i < len(dag.Executors); i++ {
 			op := dag.Executors[i]
 			if op.Projection == nil {
@@ -237,6 +239,7 @@ func (r *versionedSelectResult) Next(ctx context.Context, req *chunk.Chunk) erro
 		}
 	}
 	if input != req {
+		// Swap only the columns in the executor schema. The extra columns stay in input.
 		req.Reset()
 		for i := range req.NumCols() {
 			req.SetCol(i, input.SetCol(i, req.Column(i)))
@@ -251,7 +254,9 @@ type inputVersions struct {
 	targets map[int64][]util.HandleCols
 }
 
-// A statement attempt shares pending row versions across cascades and batches.
+// pendingVersions holds versions by row key across batches and cascades.
+// A filter or join may discard a row after the reader stages it. Take moves
+// its version into the current transaction only when SQL writes or locks it.
 type pendingVersions struct {
 	observe  func([]byte, uint64) error
 	sc       *stmtctx.StatementContext

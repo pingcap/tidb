@@ -1454,8 +1454,7 @@ func (e *InsertValues) handleDuplicateKey(ctx context.Context, txn kv.Transactio
 	return e.removeRow(ctx, txn, handle, r, true)
 }
 
-// batchCheckAndInsert checks rows with duplicate errors.
-// All duplicate rows will be ignored and appended as duplicate warnings.
+// batchCheckAndInsert handles duplicates for INSERT IGNORE and LOAD DATA with IGNORE or REPLACE.
 func (e *InsertValues) batchCheckAndInsert(
 	ctx context.Context, rows [][]types.Datum,
 	addRecord func(ctx context.Context, row []types.Datum, dupKeyCheck table.DupKeyCheckMode) error,
@@ -1501,8 +1500,12 @@ func (e *InsertValues) batchCheckAndInsert(
 		if r.ignored {
 			continue
 		}
+		// A unique index or check constraint can still cause this row to be skipped.
+		// Record a missing handle only after addRecord succeeds.
 		var onInsert kv.RowVersions
 		if r.handleKey != nil {
+			// IGNORE needs the existing row's version only when it locks the duplicate.
+			// REPLACE records it when removeRow calls getOldRow.
 			_, onInsert, err = tables.ProbeInputRow(ctx, txn, r.t, r.handleKey.newKey, !replace && lockDuplicates)
 			if err == nil {
 				if !replace {
@@ -1585,7 +1588,6 @@ func (e *InsertValues) batchCheckAndInsert(
 			}
 			return err
 		}
-		// A unique key or constraint can skip a row even when its handle was absent.
 		if onInsert != nil {
 			if err := onInsert.Observe(r.handleKey.newKey, 0); err != nil {
 				return err

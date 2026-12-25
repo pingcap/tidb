@@ -461,7 +461,8 @@ func (e *BatchPointGetExec) initialize(ctx context.Context) error {
 			return err
 		}
 	}
-	// Fetch all values.
+	// RC reads before locking, so the expected version comes from this BatchGet.
+	// In RR, doLockKeys records the version before caching the value.
 	var options []kv.BatchGetOption
 	if e.recordVersion != nil {
 		options = append(options, kv.WithReturnCommitTS())

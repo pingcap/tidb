@@ -518,6 +518,7 @@ func (tc *TransactionContext) RestoreBySavepoint(savepoint TxnCtxNeedToRestore) 
 		tc.RowVersions.Restore(savepoint.rowVersionPos)
 	}
 	tc.TableDeltaMap = savepoint.TableDeltaMap
+	// ROLLBACK TO keeps the savepoint. Later locks must not change its cached values.
 	tc.pessimisticLockCache = maps.Clone(savepoint.pessimisticLockCache)
 	tc.CachedTables = savepoint.CachedTables
 	tc.InsertTTLRowsCount = savepoint.InsertTTLRowsCount

@@ -104,6 +104,7 @@ import (
 // executorBuilder builds an Executor from a Plan.
 // The InfoSchema must not change during execution.
 type executorBuilder struct {
+	// Readers built under the same write or locking read share these input versions.
 	inputs *inputVersions
 	// ctx is the statement-scoped context.Context for executor build steps that
 	// can block before Executor.Open/Next receives the execution context.
@@ -837,9 +838,8 @@ func (b *executorBuilder) buildSelectLock(v *physicalop.PhysicalLock) exec.Execu
 	}
 
 	if !b.sctx.GetSessionVars().PessimisticLockEligible() {
-		// Locking of rows for update using SELECT FOR UPDATE only applies when autocommit
-		// is disabled (either by beginning transaction with START TRANSACTION or by setting
-		// autocommit to 0. If autocommit is enabled, the rows matching the specification are not locked.
+		// A standalone autocommit SELECT FOR UPDATE takes no row locks.
+		// Build its readers without requesting versions for the ignored lock.
 		// See https://dev.mysql.com/doc/refman/5.7/en/innodb-locking-reads.html
 		return b.build(v.Children()[0])
 	}

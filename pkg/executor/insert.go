@@ -287,7 +287,8 @@ func (e *InsertExec) batchUpdateDupRows(ctx context.Context, newRows [][]types.D
 			}
 
 			if kv.EnableExpectedRowVersion {
-				// Keep a snapshot miss only if the proposed handle is actually written.
+				// A unique index can redirect the update to another row. updateDupRow
+				// records that row's version. Keep a miss here only if we write this handle.
 				_, onInsert, err = tables.ProbeInputRow(ctx, txn, r.t, r.handleKey.newKey, false)
 			}
 			if err == nil {
