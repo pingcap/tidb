@@ -102,6 +102,7 @@ func TestClassify(t *testing.T) {
 		{"reads variable", "select @@tidb_executor_concurrency;", "@@x\n5\n", "@@x\n2\n", catReadsVar},
 		{"reads session variable", "select @@session.tidb_executor_concurrency as c, @@sql_mode;", "c\t@@sql_mode\n5\tA\n", "c\t@@sql_mode\n2\tA\n", catReadsVar},
 		{"implicit alias", "select @@tidb_executor_concurrency c;", "c\n5\n", "c\n2\n", catReadsVar},
+		{"quoted alias with a space", "select @@tidb_executor_concurrency `my alias`, @@sql_mode as 'the mode';", "my alias\tthe mode\n5\tA\n", "my alias\tthe mode\n2\tA\n", catReadsVar},
 		{"other variable changes", "select @@tidb_executor_concurrency, @@sql_mode;", "x\ty\n5\tA\n", "x\ty\n2\tB\n", catRows},
 		{"variable mixed with data", "select @@tidb_executor_concurrency, a from t;", "x\ta\n5\t1\n", "x\ta\n2\t3\n", catRows},
 		{"plan cache status", "select @@last_plan_from_cache;", "@@last_plan_from_cache\n1\n", "@@last_plan_from_cache\n0\n", catRows},
@@ -180,9 +181,16 @@ tidb_max_chunk_size = 32
 		require.True(t, isTesterOverride(n), n)
 	}
 
-	// A value that holds credentials stays out of everything that is printed.
+	// A variable that holds credentials is refused, and its value stays out
+	// of the message. The server hides such a value, so it could not be checked.
 	const secret = "s3://bucket/prefix?access-key=AKIDEXAMPLE&secret-access-key=SECRETEXAMPLE"
-	withSecret, err := loadProfile(writeFile(t, "secret.toml", "[sysvars]\ntidb_cloud_storage_uri = \""+secret+"\"\ntidb_executor_concurrency = 2\n"))
+	_, err = loadProfile(writeFile(t, "secret.toml", "[sysvars]\ntidb_cloud_storage_uri = \""+secret+"\"\n"))
+	require.ErrorContains(t, err, "tidb_cloud_storage_uri holds credentials")
+	require.NotContains(t, err.Error(), "SECRETEXAMPLE")
+	require.NotContains(t, err.Error(), "AKIDEXAMPLE")
+
+	// A value the server does not have is reported without the profile's value.
+	p, err = loadProfile(writeFile(t, "drift.toml", "[sysvars]\ntidb_opt_fix_control = \"44855:ON\"\ntidb_executor_concurrency = 2\n"))
 	require.NoError(t, err)
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
@@ -191,15 +199,11 @@ tidb_max_chunk_size = 32
 		mock.ExpectQuery("SHOW GLOBAL VARIABLES").WithArgs(name).
 			WillReturnRows(sqlmock.NewRows([]string{"Variable_name", "Value"}).AddRow(name, value))
 	}
-	// The server shows the URI with its secrets removed, so it never matches.
-	show("tidb_cloud_storage_uri", "s3://bucket/prefix?access-key=xxxxxx")
 	show("tidb_executor_concurrency", "5")
-	names, descriptions := withSecret.drifted(db)
-	require.Equal(t, []string{"tidb_cloud_storage_uri", "tidb_executor_concurrency"}, names)
-	shown := strings.Join(descriptions, "\n") + (&report{profile: withSecret}).markdown() + withSecret.display("tidb_cloud_storage_uri")
-	require.NotContains(t, shown, "SECRETEXAMPLE")
-	require.NotContains(t, shown, "AKIDEXAMPLE")
-	require.Contains(t, shown, "tidb_executor_concurrency: the server has 5")
+	show("tidb_opt_fix_control", "44855:ON")
+	names, descriptions := p.drifted(db)
+	require.Equal(t, []string{"tidb_executor_concurrency"}, names)
+	require.Equal(t, []string{"tidb_executor_concurrency: the server has 5, which is not the profile's value"}, descriptions)
 	require.NoError(t, mock.ExpectationsWereMet())
 
 	require.True(t, sameValue("ON", "1"))
@@ -294,6 +298,19 @@ func TestDiffFileUncertainOutput(t *testing.T) {
 	require.Equal(t, 1, fr.counts[catRows])
 	require.Equal(t, 0, fr.counts[catPlan])
 
+	// The same when the statement is repeated: the row is taken for the first
+	// echo, and the changed row then lies in the output of that statement.
+	test += "explain select 2;\n"
+	twice := func(row string) string { return result(row) + "explain select 2;\nid\nProjection\n" }
+	fr = diffTexts(t, test, twice("A"), twice("B"))
+	require.Equal(t, 1, fr.counts[catRows])
+	require.Equal(t, 0, fr.counts[catPlan])
+	// A repeated statement alone is not uncertain and keeps its exemption.
+	test = "explain select 2;\nexplain select 2;\n"
+	fr = diffTexts(t, test, "explain select 2;\nid\nA\nexplain select 2;\nid\nA\n", "explain select 2;\nid\nB\nexplain select 2;\nid\nB\n")
+	require.Equal(t, 2, fr.counts[catPlan])
+	require.Equal(t, 0, fr.counts[catRows])
+
 	// Output before the first echoed statement is compared too.
 	test = "--disable_query_log\nselect 1;\n--enable_query_log\nselect 2;\n"
 	fr = diffTexts(t, test, "1\n1\nselect 2;\n2\n2\n", "1\n9\nselect 2;\n2\n2\n")
@@ -367,7 +384,7 @@ func TestProfileResultFiles(t *testing.T) {
 
 	// Only a test whose rows, errors or warnings differ gets a file; a plan
 	// difference alone does not, and its stale file is removed.
-	written, notNeeded, err := pinResults(p, tDir, rDir, outDir, "")
+	written, notNeeded, err := pinResults(p, tDir, rDir, outDir, "", nil)
 	require.NoError(t, err)
 	require.Equal(t, []string{"a/rows"}, written)
 	require.Equal(t, []string{"a/plan", "a/same"}, notNeeded)
@@ -401,8 +418,45 @@ func TestProfileResultFiles(t *testing.T) {
 
 	// Nothing is written when a test did not finish.
 	write("tester.log", "time=x level=error msg=\"run test [a/plan] err: sql:select 1;: boom\"\n")
-	_, _, err = pinResults(p, tDir, rDir, outDir, filepath.Join(dir, "tester.log"))
+	_, _, err = pinResults(p, tDir, rDir, outDir, filepath.Join(dir, "tester.log"), nil)
 	require.ErrorContains(t, err, "a/plan")
+
+	// Nor when a test recorded no result at all, for example because
+	// mysql-tester could not connect: the files of the other tests stay.
+	write("t/a/late.test", "select 1;\n")
+	write("r/a/late.result", "select 1;\n1\n1\n")
+	write("r/a/plan.p7.result", "kept\n")
+	_, _, err = pinResults(p, tDir, rDir, outDir, "", nil)
+	require.ErrorContains(t, err, "a/late")
+	require.Equal(t, "kept\n", read("r/a/plan.p7.result"))
+	// Only the tests that were asked for need a result.
+	written, _, err = pinResults(p, tDir, rDir, outDir, "", []string{"a/rows"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"a/rows"}, written)
+
+	// A result that ends in _enabled belongs to the test of that name, not to
+	// a collation run of another test.
+	write("t/a/x.test", "explain select 1;\n")
+	write("t/a/x_enabled.test", "explain select 1;\n--query select 1;\n")
+	write("r/a/x_enabled.result", "explain select 1;\nid\nP\n1\n1\n")
+	write("out/a/x_enabled.result", "explain select 1;\nid\nP\n1\n9\n")
+	written, _, err = pinResults(p, tDir, rDir, outDir, "", []string{"a/x_enabled"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"a/x_enabled"}, written)
+	rep, err = diffSuite(p, tDir, rDir, outDir, "", []string{"a/x"})
+	require.NoError(t, err)
+	require.Contains(t, rep.files[0].problem, "no result was recorded")
+
+	// A profile whose result files would have the name of another test's
+	// default result is refused, and that result is left alone.
+	write("t/a/rows.p9.test", "select 1;\n")
+	write("r/a/rows.p9.result", "default of rows.p9\n")
+	p9 := &profile{name: "p9", vars: map[string]string{}}
+	_, _, err = pinResults(p9, tDir, rDir, outDir, "", []string{"a/rows"})
+	require.ErrorContains(t, err, "rename the profile")
+	_, err = diffSuite(p9, tDir, rDir, outDir, "", []string{"a/rows"})
+	require.ErrorContains(t, err, "rename the profile")
+	require.Equal(t, "default of rows.p9\n", read("r/a/rows.p9.result"))
 }
 
 func TestListTestsCollationOnly(t *testing.T) {

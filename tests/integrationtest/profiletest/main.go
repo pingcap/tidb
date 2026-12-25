@@ -202,12 +202,19 @@ func runPin(args []string) error {
 	baseDir := fs.String("baseline", "r", "directory of default .result files; profile result files are written here")
 	actualDir := fs.String("actual", "", "directory of .result files recorded under the profile")
 	testerLog := fs.String("tester-log", "", "mysql-tester output of the profile run")
+	collationOnly := fs.Bool("collation-only", false, "with no test named, expect a result only of the collation* tests")
 	_ = fs.Parse(args)
 	p, err := loadProfile(*profilePath)
 	if err != nil {
 		return err
 	}
-	written, same, err := pinResults(p, *testDir, *baseDir, *actualDir, *testerLog)
+	tests := fs.Args()
+	if len(tests) == 0 && *collationOnly {
+		if tests, err = listTests(*testDir, true); err != nil {
+			return err
+		}
+	}
+	written, same, err := pinResults(p, *testDir, *baseDir, *actualDir, *testerLog, tests)
 	if err != nil {
 		return err
 	}

@@ -72,7 +72,9 @@ type finding struct {
 }
 
 type fileResult struct {
-	test string
+	// test names the result file, and source the .test file it was recorded from.
+	test   string
+	source string
 	// problem is set when the file could not be compared statement by statement.
 	problem string
 	// pinned is set when the test has a result file recorded for this profile.
@@ -105,7 +107,39 @@ func listTests(testDir string, collationOnly bool) ([]string, error) {
 	return tests, err
 }
 
+// resultNames lists the result files of a test, without the extension.
+// mysql-tester records a test whose file name starts with "collation" once
+// per new-collation setting, under a name that ends in that setting.
+func resultNames(test string) []string {
+	if strings.HasPrefix(filepath.Base(test), "collation") {
+		return []string{test + "_enabled", test + "_disabled"}
+	}
+	return []string{test}
+}
+
+// checkProfileName rejects a profile whose result files could be taken for
+// the default result of another test: the profile result of "a" under profile
+// "p" is r/a.p.result, which is also the default result of a test named "a.p".
+func checkProfileName(p *profile, testDir string) error {
+	tests, err := listTests(testDir, false)
+	if err != nil {
+		return err
+	}
+	for _, test := range tests {
+		for _, name := range resultNames(test) {
+			if strings.HasSuffix(name, "."+p.name) {
+				return fmt.Errorf("profile name %q cannot be used with test %s: the result file of that test would be taken for a profile result file; rename the profile file",
+					p.name, test)
+			}
+		}
+	}
+	return nil
+}
+
 func diffSuite(p *profile, testDir, baseDir, actualDir, testerLog string, tests []string) (*report, error) {
+	if err := checkProfileName(p, testDir); err != nil {
+		return nil, err
+	}
 	if len(tests) == 0 {
 		var err error
 		if tests, err = listTests(testDir, false); err != nil {
@@ -121,20 +155,19 @@ func diffSuite(p *profile, testDir, baseDir, actualDir, testerLog string, tests 
 			return nil, err
 		}
 		found := false
-		// Tests named collation* have one result file per new-collation setting.
-		for _, suffix := range []string{"", "_enabled", "_disabled"} {
-			actual, err := os.ReadFile(filepath.Join(actualDir, test+suffix+".result"))
+		for _, name := range resultNames(test) {
+			actual, err := os.ReadFile(filepath.Join(actualDir, name+".result"))
 			if err != nil {
 				continue
 			}
 			found = true
-			fr := fileResult{test: test + suffix}
+			fr := fileResult{test: name, source: test}
 			// A result file recorded for this profile replaces the default one.
-			baseline, err := os.ReadFile(profileResultPath(baseDir, test+suffix, p.name))
+			baseline, err := os.ReadFile(profileResultPath(baseDir, name, p.name))
 			if err == nil {
 				fr.pinned = true
 			} else {
-				baseline, err = os.ReadFile(filepath.Join(baseDir, test+suffix+".result"))
+				baseline, err = os.ReadFile(filepath.Join(baseDir, name+".result"))
 			}
 			if err != nil {
 				fr.problem = "no default result file: " + err.Error()
@@ -267,8 +300,8 @@ func classify(p *profile, s stmt, baseline, actual string, strict bool) category
 }
 
 // varItem matches one system variable in a select list, with an optional
-// alias: "@@a", "@@session.b as x", "@@c y".
-const varItem = "@@[\\w.`]+(\\s+(as\\s+)?[\\w`\"']+)?"
+// alias, which may be quoted: "@@a", "@@session.b as x", "@@c y", "@@d `my d`".
+const varItem = "@@[\\w.`]+(\\s+(as\\s+)?(\\w+|`[^`]+`|\"[^\"]*\"|'[^']*'))?"
 
 // varSelectRe matches a SELECT of system variables only, such as
 // "select @@a, @@session.b as x;", and varRefRe one variable in its list.
@@ -487,7 +520,7 @@ func (r *report) markdown() string {
 	fmt.Fprintf(&sb, "# Integration tests under profile `%s`\n\n", r.profile.name)
 	sb.WriteString("Settings:\n\n")
 	for _, n := range r.profile.names() {
-		fmt.Fprintf(&sb, "- `%s = %s`\n", n, r.profile.display(n))
+		fmt.Fprintf(&sb, "- `%s = %s`\n", n, r.profile.raw[n])
 	}
 	for _, w := range r.profile.warnings() {
 		fmt.Fprintf(&sb, "\nWarning: %s\n", w)
@@ -520,7 +553,7 @@ func (r *report) markdown() string {
 				break
 			}
 			fmt.Fprintf(&sb, "\n**%s** at line %d of `t/%s.test`\n\n", categoryNames[fd.cat],
-				fd.stmt.line, strings.TrimSuffix(strings.TrimSuffix(f.test, "_enabled"), "_disabled"))
+				fd.stmt.line, f.source)
 			expected, got := "Default", "Profile"
 			if f.pinned {
 				expected, got = "Profile result file", "This run"
@@ -556,8 +589,12 @@ func clip(s string) string {
 // r/<test>.<profile>.result. Differences that are expected under any profile,
 // such as plan output, need no such file, and a stale one is removed. Later
 // runs under the profile compare these tests with their own file instead of
-// the default one.
-func pinResults(p *profile, testDir, baseDir, actualDir, testerLog string) (written, notNeeded []string, err error) {
+// the default one. tests names the tests that were to run; with none it is
+// every test in testDir. Nothing is changed unless each of them has a result.
+func pinResults(p *profile, testDir, baseDir, actualDir, testerLog string, tests []string) (written, notNeeded []string, err error) {
+	if err := checkProfileName(p, testDir); err != nil {
+		return nil, nil, err
+	}
 	aborted := abortReasons(testerLog)
 	if len(aborted) > 0 {
 		names := make([]string, 0, len(aborted))
@@ -568,47 +605,66 @@ func pinResults(p *profile, testDir, baseDir, actualDir, testerLog string) (writ
 		return nil, nil, fmt.Errorf("no result file was written, because these tests did not finish under the profile: %s (%s)",
 			strings.Join(names, ", "), aborted[names[0]])
 	}
-	err = filepath.WalkDir(actualDir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".result") {
-			return err
+	if len(tests) == 0 {
+		if tests, err = listTests(testDir, false); err != nil {
+			return nil, nil, err
 		}
-		rel, _ := filepath.Rel(actualDir, path)
-		test := strings.TrimSuffix(rel, ".result")
-		actual, err := os.ReadFile(path)
+	}
+	sort.Strings(tests)
+	// Decide everything first: a test without a result must leave every
+	// profile result file as it was.
+	type decision struct {
+		name   string
+		actual []byte
+		needed bool
+	}
+	var decisions []decision
+	var missing []string
+	for _, test := range tests {
+		stmts, err := loadStmts(filepath.Join(testDir, test+".test"))
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		target := profileResultPath(baseDir, test, p.name)
-		needed := true
-		if baseline, err := os.ReadFile(filepath.Join(baseDir, rel)); err == nil {
-			// Tests named collation* record one result per new-collation setting.
-			name := strings.TrimSuffix(strings.TrimSuffix(test, "_enabled"), "_disabled")
-			stmts, err := loadStmts(filepath.Join(testDir, name+".test"))
+		found := false
+		for _, name := range resultNames(test) {
+			actual, err := os.ReadFile(filepath.Join(actualDir, name+".result"))
 			if err != nil {
-				stmts, err = loadStmts(filepath.Join(testDir, test+".test"))
+				continue
 			}
-			if err != nil {
-				return err
+			found = true
+			d := decision{name: name, actual: actual, needed: true}
+			if baseline, err := os.ReadFile(filepath.Join(baseDir, name+".result")); err == nil {
+				var fr fileResult
+				diffFile(p, &fr, stmts, string(baseline), string(actual))
+				// findings holds only failures and differences that need review.
+				d.needed = fr.problem != "" || len(fr.findings) > 0
 			}
-			var fr fileResult
-			diffFile(p, &fr, stmts, string(baseline), string(actual))
-			// findings holds only failures and differences that need review.
-			needed = fr.problem != "" || len(fr.findings) > 0
+			decisions = append(decisions, d)
 		}
-		if !needed {
-			notNeeded = append(notNeeded, test)
+		if !found {
+			missing = append(missing, test)
+		}
+	}
+	if len(missing) > 0 {
+		return nil, nil, fmt.Errorf("no result file was written, because these tests recorded no result under the profile: %s",
+			strings.Join(missing, ", "))
+	}
+	for _, d := range decisions {
+		target := profileResultPath(baseDir, d.name, p.name)
+		if !d.needed {
+			notNeeded = append(notNeeded, d.name)
 			if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
-				return err
+				return written, notNeeded, err
 			}
-			return nil
+			continue
 		}
-		written = append(written, test)
+		written = append(written, d.name)
 		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
-			return err
+			return written, notNeeded, err
 		}
-		return os.WriteFile(target, actual, 0o644)
-	})
-	sort.Strings(written)
-	sort.Strings(notNeeded)
-	return written, notNeeded, err
+		if err := os.WriteFile(target, d.actual, 0o644); err != nil {
+			return written, notNeeded, err
+		}
+	}
+	return written, notNeeded, nil
 }

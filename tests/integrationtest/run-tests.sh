@@ -655,17 +655,19 @@ if [[ -n "$profile" ]]; then
     if [[ $profile_race = 1 ]]; then
         echo "tidb-server DATA RACE under profile $profile! See $profile_out/data_race.log" >&2
     fi
-    if [[ $profile_record = 1 ]]; then
-        "$profiletest_bin" pin -profile "$profile" -t "$test_root/t" -baseline "$test_root/r" -actual "$profile_out/r" \
-            -tester-log "$profile_out/mysql_tester.log"
-        exit "$profile_race"
-    fi
-    diff_status=0
     # With the new collation disabled and no test named, mysql-tester runs only the collation tests.
     diff_scope=""
     if [[ $collation_opt = 0 && -z "$tests" ]]; then
         diff_scope="-collation-only"
     fi
+    if [[ $profile_record = 1 ]]; then
+        # The tests that were to run are named, so that one without a result
+        # stops the recording: mysql-tester can fail before it starts a test.
+        "$profiletest_bin" pin -profile "$profile" -t "$test_root/t" -baseline "$test_root/r" -actual "$profile_out/r" \
+            -tester-log "$profile_out/mysql_tester.log" $diff_scope $tests
+        exit "$profile_race"
+    fi
+    diff_status=0
     "$profiletest_bin" diff -profile "$profile" -t "$test_root/t" -baseline "$test_root/r" -actual "$profile_out/r" \
         -tester-log "$profile_out/mysql_tester.log" -report "$profile_out/report.md" $diff_scope $tests || diff_status=$?
     if [[ $profile_race = 1 ]]; then

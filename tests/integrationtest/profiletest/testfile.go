@@ -210,6 +210,18 @@ func segment(result string, stmts []stmt) (seg segments, ok bool) {
 		return seg, true
 	}
 	seg.prefix = result[:starts[0]]
+	// When a statement's text is at the start of more lines than there are
+	// statements with that text, some of those lines are output, and any of
+	// them may have been taken for an echo. The search in a statement's own
+	// output below does not see that when the same statement follows again.
+	extra := map[string]bool{}
+	wanted := map[string]int{}
+	for _, s := range stmts {
+		wanted[s.echo]++
+	}
+	for echo, n := range wanted {
+		extra[echo] = countAtLineStart(result, echo) > n
+	}
 	for i, s := range stmts {
 		end := len(result)
 		if i+1 < len(stmts) {
@@ -219,9 +231,17 @@ func segment(result string, stmts []stmt) (seg segments, ok bool) {
 		seg.outputs[i] = result[begin:end]
 		// Search from the end of the echo's last line so that a match right
 		// after the echo counts as being at a line start.
-		seg.ambiguous[i] = findAtLineStart(result[:end], s.echo, begin) >= 0
+		seg.ambiguous[i] = extra[s.echo] || findAtLineStart(result[:end], s.echo, begin) >= 0
 	}
 	return seg, true
+}
+
+func countAtLineStart(text, needle string) int {
+	n := 0
+	for at := findAtLineStart(text, needle, 0); at >= 0; at = findAtLineStart(text, needle, at+len(needle)) {
+		n++
+	}
+	return n
 }
 
 func findAtLineStart(text, needle string, from int) int {

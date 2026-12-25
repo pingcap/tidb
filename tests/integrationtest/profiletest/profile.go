@@ -57,6 +57,14 @@ var resultChanging = map[string]string{
 	"autocommit":                      "changes transaction behavior of every test",
 }
 
+// secretVars hold credentials. The server hides them when it shows the
+// value, so a profile value can neither be checked against the server nor
+// shown in a report. They describe a deployment, not how SQL behaves, and a
+// profile must not set them.
+var secretVars = map[string]bool{
+	"tidb_cloud_storage_uri": true,
+}
+
 // testerOverrides lists variables that mysql-tester sets on every session, so
 // a global value from the profile never takes effect.
 var testerOverrides = []string{
@@ -93,6 +101,10 @@ func loadProfile(path string) (*profile, error) {
 			if !(c == '_' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9') {
 				return nil, fmt.Errorf("profile %s: invalid variable name %q", path, name)
 			}
+		}
+		if secretVars[name] {
+			// The value stays out of the message.
+			return nil, fmt.Errorf("profile %s: %s holds credentials and cannot be set by a profile", path, name)
 		}
 		switch x := v.(type) {
 		case string:
@@ -150,20 +162,6 @@ func (p *profile) initSQL() string {
 		sb.WriteString(p.setStatement(n) + ";\n")
 	}
 	return sb.String()
-}
-
-// secretVars hold credentials. The server hides them when it shows the
-// value, and so does everything this tool prints or writes to a report.
-var secretVars = map[string]bool{
-	"tidb_cloud_storage_uri": true, "tidb_auth_signing_key": true,
-}
-
-// display is the value of a variable as it may be shown to a person.
-func (p *profile) display(name string) string {
-	if secretVars[name] {
-		return "(hidden)"
-	}
-	return p.raw[name]
 }
 
 // drifted lists the profile's variables whose global value on the server is
@@ -228,7 +226,7 @@ func (p *profile) verify(port string) error {
 		return fmt.Errorf("profile %s was not applied:\n  %s", p.name, strings.Join(bad, "\n  "))
 	}
 	for _, n := range p.names() {
-		fmt.Printf("profile: %s = %s\n", n, p.display(n))
+		fmt.Printf("profile: %s = %s\n", n, p.raw[n])
 	}
 	return nil
 }

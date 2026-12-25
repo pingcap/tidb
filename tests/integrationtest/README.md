@@ -129,6 +129,11 @@ Limits:
   `tidb_enable_pseudo_for_outdated_stats`, `tidb_enable_analyze_snapshot` and
   `tidb_enable_clustered_index` on every session, so a profile cannot change
   them.
+- A profile cannot set `tidb_cloud_storage_uri`: the server hides its value,
+  so the runner could not check it.
+- The profile's file name must not be the last part of a test name: with a
+  test named `a.dev`, a profile `dev.toml` is refused, because `r/a.dev.result`
+  would be both a default result and a profile result.
 - A statement that fails unexpectedly stops its test file; the rest of that
   file is not compared.
 - `-p` cannot be combined with `-P`, and by default runs only with the new
@@ -155,7 +160,8 @@ instead of the default result, by the same rules: plan output may still differ,
 rows and errors may not. The same `.test` file therefore serves the default
 settings and every profile.
 
-Nothing is written when a test does not finish under the profile.
+Nothing is written when a test does not finish under the profile, or records
+no result at all.
 
 ### Tests Outside This Directory
 
