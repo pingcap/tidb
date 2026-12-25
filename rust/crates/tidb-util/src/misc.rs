@@ -108,13 +108,13 @@ impl dyn SequenceSchema + '_ {
         }
     }
 
-    /// The lowercase `(database, name)` the lookup and its errors name for
-    /// `path`.
+    /// The `(database, name)` the lookup and its errors name for `path`: the
+    /// database in lower case and the name as written.
     pub fn key<S: AsRef<str>>(&self, path: &[S]) -> (String, String) {
         use tidb_hack::GoToLower;
         match path {
-            [name] => (self.current_db().go_to_lower(), name.go_to_lower()),
-            [database, name] => (database.go_to_lower(), name.go_to_lower()),
+            [name] => (self.current_db().go_to_lower(), name.as_ref().to_owned()),
+            [database, name] => (database.go_to_lower(), name.as_ref().to_owned()),
             [] => (String::new(), String::new()),
             [leading @ .., name] => (
                 leading
@@ -122,7 +122,7 @@ impl dyn SequenceSchema + '_ {
                     .map(|part| part.go_to_lower())
                     .collect::<Vec<_>>()
                     .join("."),
-                name.go_to_lower(),
+                name.as_ref().to_owned(),
             ),
         }
     }

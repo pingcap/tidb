@@ -776,10 +776,6 @@ mod deferred_function_tests {
         }
     }
 
-    /// Go `TryFoldFunctions` includes `ast.Interval` (function_traits.go:81):
-    /// INTERVAL's arguments are try-folded, and a warning during that fold
-    /// keeps the function UNFOLDED with no warning raised at build time. The
-    /// walk therefore must not descend into INTERVAL's arguments.
     /// Go's `NewFunction` folds each function once, over arguments that are
     /// folded already, so the work for a chain grows with its length only.
     #[test]
@@ -815,6 +811,10 @@ mod deferred_function_tests {
         assert!(matches!(folded, Expression::Constant(_)));
     }
 
+    /// Go `TryFoldFunctions` includes `ast.Interval` (function_traits.go:81):
+    /// INTERVAL's arguments are try-folded, and a warning during that fold
+    /// keeps the function UNFOLDED with no warning raised at build time. The
+    /// walk therefore must not descend into INTERVAL's arguments.
     #[test]
     fn interval_scope_does_not_raise_child_warnings_during_fold() {
         // INTERVAL(1, 0, <cast that warns 1292>): the cast child must not be

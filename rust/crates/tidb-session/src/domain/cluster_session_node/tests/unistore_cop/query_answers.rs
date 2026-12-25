@@ -44,6 +44,8 @@ go_answers! { "query_answers_go.txt":
     integers_too_large_for_a_position,
     lateral_on_clause_subqueries,
     names_in_errors,
+    names_in_sequence_and_prepare_errors,
+    tablesample_point_reads,
     order_by_a_correlated_subquery,
     outer_aggregates_in_inner_order_by_and_having,
     parenthesised_in_lists,

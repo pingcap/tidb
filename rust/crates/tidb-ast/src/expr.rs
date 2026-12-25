@@ -614,8 +614,8 @@ pub enum Expr {
     /// an extension may add, both happen in `tidb_exec`, not here.
     Window {
         /// The function name as written (Go `WindowFuncExpr.Name`), with
-        /// only the `STD`/`STDDEV`/`VARIANCE` synonyms normalized to
-        /// `STDDEV_POP`/`VAR_POP`; compare it case-insensitively.
+        /// only the spellings of `stddev_pop` and `var_pop` normalized to
+        /// those; compare it case-insensitively.
         name: crate::Name,
         /// The call arguments — empty for a ranking function; see this
         /// variant's own doc for each function's exact arity.

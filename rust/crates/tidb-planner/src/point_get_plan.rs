@@ -491,7 +491,8 @@ fn build_fast_point_physical_plan(
     let Some(table_ref) = sole_table_ref(&select.from) else {
         return Ok(None);
     };
-    if table_ref.as_of.is_some() || table_ref.sample.is_some() {
+    // Go looks at no TABLESAMPLE clause here: a point read answers it whole.
+    if table_ref.as_of.is_some() {
         return Ok(None);
     }
     // Go `handleTableName` leaves an unqualified name that is a usable CTE

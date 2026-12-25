@@ -2083,14 +2083,14 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
                         ),
                         _ => return Err(EvalError::Unsupported("a sequence name has one or two parts")),
                     };
-                    let sequence = tidb_hack::go_to_lower(sequence);
                     // A DDL's expression has no plan context: Go looks its
                     // names up only where the DDL does.
                     if resolver.has_plan_ctx() {
                         if let Some(ctx) = resolver.comparison_context() {
-                            tidb_expr::func::check_sequence_name(ctx, &schema, &sequence)?;
+                            tidb_expr::func::check_sequence_name(ctx, &schema, sequence)?;
                         }
                     }
+                    let sequence = tidb_hack::go_to_lower(sequence);
                     let full_name = if schema.is_empty() { sequence } else { format!("{schema}.{sequence}") };
                     let mut rewritten = vec![Expression::Constant(tidb_expr::constant::Constant::new(
                         Datum::Bytes(full_name.into_bytes()),

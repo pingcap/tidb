@@ -702,6 +702,12 @@ fn general_unsupported(message: impl Into<String>) -> MysqlError {
     MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(message.into()))
 }
 
+/// The refusal of an aggregate a materialized view cannot hold, by Go
+/// `AggregateFuncExpr.F`.
+fn unsupported_aggregate(name: &str) -> MysqlError {
+    general_unsupported(format!("unsupported aggregate function in CREATE MATERIALIZED VIEW: agg {name}"))
+}
+
 /// Go master `extractSingleTableNameAndAliasFromSelect`: the table path and
 /// its alias.
 fn extract_single_table_name_and_alias_from_select(
@@ -1026,15 +1032,16 @@ pub(crate) fn validate_create_materialized_view_query(
                 use_col(&mut used_cols, &name);
                 select_col_idx.push((name, offset));
             }
-            tidb_ast::Expr::Aggregate { name, distinct, args, .. } => {
-                if *distinct {
-                    return Err(general_unsupported("CREATE MATERIALIZED VIEW does not support DISTINCT aggregate function"));
-                }
+            tidb_ast::Expr::Aggregate { distinct, .. } | tidb_ast::Expr::GroupConcat { distinct, .. } if *distinct => {
+                return Err(general_unsupported("CREATE MATERIALIZED VIEW does not support DISTINCT aggregate function"));
+            }
+            tidb_ast::Expr::GroupConcat { written, .. } => {
+                return Err(unsupported_aggregate(written.as_deref().unwrap_or("group_concat")));
+            }
+            tidb_ast::Expr::Aggregate { name, written, args, .. } => {
                 let agg = name.to_ascii_lowercase();
                 if !matches!(agg.as_str(), "count" | "sum" | "min" | "max") {
-                    return Err(general_unsupported(format!(
-                        "unsupported aggregate function in CREATE MATERIALIZED VIEW: agg {agg}"
-                    )));
+                    return Err(unsupported_aggregate(written.as_deref().unwrap_or(name)));
                 }
                 if agg == "count" {
                     let [arg] = args.as_slice() else {

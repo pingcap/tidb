@@ -4755,3 +4755,63 @@ delete from ti where k in (-129,-130)
 delete from ti where k=128
 select * from ti
 => ROWS 1|-128;2|127
+## names_in_sequence_and_prepare_errors
+create table SeqT(a int);
+create view SeqV as select 1;
+select nextval(NoSuch);
+=> ERR 1146 Table 'test.NoSuch' doesn't exist
+select lastval(TEST.NoSuch);
+=> ERR 1146 Table 'test.NoSuch' doesn't exist
+select setval(NoDb.NoSuch, 5);
+=> ERR 1146 Table 'nodb.NoSuch' doesn't exist
+explain select nextval(NoSuch);
+=> ERR 1146 Table 'test.NoSuch' doesn't exist
+do nextval(NoSuch);
+=> ERR 1146 Table 'test.NoSuch' doesn't exist
+insert into SeqT values (nextval(NoSuch));
+=> ERR 1146 Table 'test.NoSuch' doesn't exist
+prepare p from 'select nextval(TEST.NoSuch)';
+=> ERR 1146 Table 'test.NoSuch' doesn't exist
+prepare p from 'select * from NoDb.NoSuch';
+=> ERR 1146 Table 'nodb.NoSuch' doesn't exist
+prepare p from 'insert into NoDb.NoSuch values (1)';
+=> ERR 1146 Table 'nodb.NoSuch' doesn't exist
+create database MixDb;
+use MixDb;
+select nextval(NoSuch);
+=> ERR 1146 Table 'mixdb.NoSuch' doesn't exist
+prepare p from 'select * from NoSuch';
+=> ERR 1146 Table 'mixdb.NoSuch' doesn't exist
+create table T1(a int);
+select nextval(t1);
+=> ERR 1347 'MixDb.T1' is not SEQUENCE
+select nextval(TEST.seqv);
+=> ERR 1347 'test.SeqV' is not SEQUENCE
+create sequence SeQ1 maxvalue 2 nocache;
+select nextval(SEQ1);
+=> ROWS 1
+select nextval(MIXDB.SEQ1);
+=> ROWS 2
+select nextval(MIXDB.SEQ1);
+=> ERR 4135 Sequence 'mixdb.seq1' has run out
+## tablesample_point_reads
+create table ts1(id int primary key, a int, unique key(a))
+insert into ts1 values (1,1),(2,2),(3,3)
+select * from ts1 tablesample regions() where id=1
+=> ROWS 1|1
+select * from ts1 tablesample regions() where id in (1,2)
+=> ROWS 1|1;2|2
+select * from ts1 tablesample regions() where a in (2,3)
+=> ROWS 2|2;3|3
+select * from ts1 tablesample regions() where a=9
+=> ROWS 
+select id from ts1 tablesample regions() where id=2 for update
+=> ROWS 2
+explain format='brief' select * from ts1 tablesample regions() where id=1
+=> ROWS Point_Get|1.00|root|table:ts1|handle:1
+explain format='brief' select * from ts1 tablesample regions() where id in (1,2)
+=> ROWS Batch_Point_Get|2.00|root|table:ts1|handle:[1 2], keep order:false, desc:false
+explain format='brief' select * from ts1 tablesample regions() where id>1
+=> ROWS Projection|8000.00|root||test.ts1.id, test.ts1.a;└─Selection|8000.00|root||gt(test.ts1.id, 1);  └─TableSample|1.00|root||
+select * from ts1 tablesample regions() where id=1 and a>5
+=> ROWS 
