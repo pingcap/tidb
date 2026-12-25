@@ -87,19 +87,24 @@ func (e *LoadStatsInfo) Update(data []byte) error {
 	if err := json.Unmarshal(data, jsonTbl); err != nil {
 		return errors.Trace(err)
 	}
+	return loadStatsFromJSONTable(e.Ctx, jsonTbl)
+}
+
+// loadStatsFromJSONTable checks the privileges on the table and loads its statistics.
+func loadStatsFromJSONTable(sctx sessionctx.Context, jsonTbl *util.JSONTable) error {
 	// Check the `jsonTbl` in cases where the stats file with `null`.
 	if jsonTbl.TableName == "" && jsonTbl.Version == 0 {
 		return nil
 	}
-	if err := checkLoadStatsPrivilege(e.Ctx, jsonTbl.DatabaseName, jsonTbl.TableName); err != nil {
+	if err := checkLoadStatsPrivilege(sctx, jsonTbl.DatabaseName, jsonTbl.TableName); err != nil {
 		return err
 	}
-	do := domain.GetDomain(e.Ctx)
+	do := domain.GetDomain(sctx)
 	h := do.StatsHandle()
 	if h == nil {
 		return errors.New("Load Stats: handle is nil")
 	}
-	return h.Storage().LoadStatsFromJSON(context.Background(), e.Ctx.GetInfoSchema().(infoschema.InfoSchema), jsonTbl, 0)
+	return h.Storage().LoadStatsFromJSON(context.Background(), sctx.GetInfoSchema().(infoschema.InfoSchema), jsonTbl, 0)
 }
 
 // checkLoadStatsPrivilege requires the INSERT and SELECT privileges on the table, the same as ANALYZE TABLE.
