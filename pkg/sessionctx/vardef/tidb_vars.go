@@ -1822,7 +1822,7 @@ const (
 	DefTiDBGCMaxWaitTime                              = 24 * 60 * 60
 	DefMaxAllowedPacket                        uint64 = config.DefMaxAllowedPacket
 	DefTiDBEnableBatchDML                             = false
-	DefTiDBMemQuotaQuery                              = 0
+	DefTiDBMemQuotaQuery                              = memory.DefMemQuotaQuery // 1GB
 	DefTiDBMViewTaskMax                               = 0
 	DefTiDBMViewTaskRefreshRatio                      = 0.6
 	DefTiDBMViewTaskThresholdCPU                      = 0.8
