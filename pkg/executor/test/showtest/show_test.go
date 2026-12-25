@@ -1093,6 +1093,16 @@ func TestShowCreatePlacementPolicy(t *testing.T) {
 	tk.MustExec("ALTER PLACEMENT POLICY xyz FOLLOWERS=4 SURVIVAL_PREFERENCES=\"[zone, dc, host]\"")
 	tk.MustQuery("SHOW CREATE PLACEMENT POLICY xyz").Check(testkit.Rows("xyz CREATE PLACEMENT POLICY `xyz` FOLLOWERS=4 SURVIVAL_PREFERENCES=\"[zone, dc, host]\""))
 	tk.MustExec("DROP PLACEMENT POLICY xyz")
+
+	// A backslash in a setting value must be escaped, or replaying the output silently changes the value.
+	tk.MustExec(`CREATE PLACEMENT POLICY bs CONSTRAINTS='[+disk=ss\\d]'`)
+	tk.MustQuery("SELECT CONSTRAINTS FROM information_schema.placement_policies WHERE POLICY_NAME='bs'").Check(testkit.Rows(`[+disk=ss\d]`))
+	showCreate := tk.MustQuery("SHOW CREATE PLACEMENT POLICY bs").Rows()[0][1].(string)
+	require.Equal(t, "CREATE PLACEMENT POLICY `bs` CONSTRAINTS=\"[+disk=ss\\\\d]\"", showCreate)
+	tk.MustExec("DROP PLACEMENT POLICY bs")
+	tk.MustExec(showCreate)
+	tk.MustQuery("SELECT CONSTRAINTS FROM information_schema.placement_policies WHERE POLICY_NAME='bs'").Check(testkit.Rows(`[+disk=ss\d]`))
+	tk.MustExec("DROP PLACEMENT POLICY bs")
 }
 
 func TestShowLimitReturnRow(t *testing.T) {
