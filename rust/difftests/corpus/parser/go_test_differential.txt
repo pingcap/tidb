@@ -1,6 +1,5 @@
-## Exact Go-accepted inputs from pkg/parser/differential_test.go::TestDifferential.
-## The Go source owns 671 rows; its reference parser rejects and skips one row:
-## CREATE TABLE t (a GEOMETRY)
+## The inputs of pkg/parser/differential_test.go::TestDifferential that Go master accepts.
+CREATE TABLE t (a GEOMETRY)
 SELECT 1
 SELECT 1, 2, 3
 SELECT a FROM t

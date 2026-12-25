@@ -55,13 +55,9 @@ fn golden_rows() -> Vec<String> {
 /// `pkg/parser/differential_test.go::TestDifferential`.
 #[test]
 fn test_differential() {
-    assert!(
-        SOURCE.contains("## CREATE TABLE t (a GEOMETRY)"),
-        "the one Go-reference-rejected row must remain explicit"
-    );
     let sources = source_rows();
     let expected = golden_rows();
-    assert_eq!(sources.len(), 670, "Go accepts 670 of its 671 source rows");
+    assert_eq!(sources.len(), 669, "the source rows Go master accepts");
     assert_eq!(expected.len(), sources.len(), "source/golden row count");
 
     let mut failures = Vec::new();

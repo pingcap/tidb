@@ -603,29 +603,10 @@ impl<'sql> Parser<'sql> {
             | "IGNORE_PLAN_CACHE"
             | "LIMIT_TO_COP"
             | "STRAIGHT_JOIN"
-            | "READ_CONSISTENT_REPLICA" => {
-                // The parens are optional; when present they may contain
-                // one query-block name. Restore always shows the parens;
-                // see `tidb_ast::HintKind::Nullary`.
-                let qb_name = if self.is_op("(") {
-                    self.advance();
-                    let qb_name = if self.peek().kind == TokenKind::UserVar {
-                        Some(self.bumped_at_name())
-                    } else {
-                        None
-                    };
-                    self.expect_op(")")?;
-                    qb_name
-                } else {
-                    None
-                };
-                Ok(Hint {
-                    name,
-                    written_name: None,
-                    kind: HintKind::Nullary { qb_name },
-                })
-            }
-            "SEMI_JOIN_REWRITE" | "NO_DECORRELATE" | "USE_PLAN_CACHE" => {
+            | "READ_CONSISTENT_REPLICA"
+            | "SEMI_JOIN_REWRITE"
+            | "NO_DECORRELATE"
+            | "USE_PLAN_CACHE" => {
                 self.expect_op("(")?;
                 let qb_name = if self.peek().kind == TokenKind::UserVar {
                     Some(self.bumped_at_name())

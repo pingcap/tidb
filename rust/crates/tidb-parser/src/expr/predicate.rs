@@ -25,11 +25,7 @@ impl<'sql> Parser<'sql> {
             self.advance();
             // `IN ((SELECT ...))` is a list of one subquery, as in Go, whose
             // rewriter reads it as `IN (SELECT ...)`.
-            let one_wrapped = self.open_parens_len() > 1
-                && self
-                    .matching_paren_offset(1)
-                    .is_some_and(|close| self.is_op_at(close + 1, ")"));
-            if self.starts_subquery() && !one_wrapped {
+            if self.starts_subquery() && !self.starts_nested_parens() {
                 return Ok(Expr::InSubquery {
                     expr: Box::new(left),
                     subquery: self.parse_query_subquery()?,

@@ -404,7 +404,7 @@ fn create_database_options_restore_and_scope() {
     );
     assert_eq!(
         r("create database app placement policy set default"),
-        "CREATE DATABASE `app` PLACEMENT POLICY = `DEFAULT`"
+        "CREATE DATABASE `app` PLACEMENT POLICY = `default`"
     );
     assert_eq!(
         r("create database app encryption = 'y'"),
@@ -439,7 +439,7 @@ fn test_alter_database_restore() {
     );
     assert_eq!(
         r("alter database db1 placement policy set default"),
-        "ALTER DATABASE `db1` PLACEMENT POLICY = `DEFAULT`"
+        "ALTER DATABASE `db1` PLACEMENT POLICY = `default`"
     );
     assert!(parse("alter database db1").is_err());
 }

@@ -846,6 +846,8 @@ pub enum ColumnAttributeError {
     InvalidEnumSetCharset(tidb_charset::CharsetError),
     /// Go `types.CheckVectorDimValid`'s plain HY000 error.
     InvalidVectorDimension(String),
+    /// Go `dbterror.ErrNotSupportedYet` (1235) for a geometry column.
+    Geometry,
 }
 
 impl ColumnAttributeError {
@@ -880,6 +882,8 @@ impl ColumnAttributeError {
             Self::InvalidVectorDimension(message) => {
                 return tidb_terror::MysqlError::unknown(message.as_str())
             }
+            Self::Geometry => tidb_dbterror::ERR_NOT_SUPPORTED_YET
+                .gen_with_stack_by_args(&["geometry columns".into()]),
         };
         tidb_terror::MysqlError::from_terror(&error)
     }
@@ -940,6 +944,7 @@ pub fn check_column_attributes(field_type: &FieldType) -> Result<(), ColumnAttri
             tidb_datatype::check_vector_dim_valid(dimensions)
                 .map_err(|error| ColumnAttributeError::InvalidVectorDimension(error.to_string()))?;
         }
+        FieldTypeCode::Geometry => return Err(ColumnAttributeError::Geometry),
         _ => {}
     }
     Ok(())

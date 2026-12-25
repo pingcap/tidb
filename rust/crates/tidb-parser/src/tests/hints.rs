@@ -53,15 +53,15 @@ fn optimizer_hints() {
         r("select /*+ no_index_lookup_pushdown(t) */ a from t"),
         "SELECT /*+ NO_INDEX_LOOKUP_PUSHDOWN(`t` )*/ `a` FROM `t`"
     );
-    // Argument-less hints ALWAYS restore with parens, regardless of
-    // whether the source wrote them.
+    // Go `NullaryHintName '(' QueryBlockOpt ')'`: without the parentheses the
+    // hint is a syntax error, which drops it.
     assert_eq!(
         r("select /*+ straight_join() */ a from t"),
         "SELECT /*+ STRAIGHT_JOIN()*/ `a` FROM `t`"
     );
     assert_eq!(
         r("select /*+ straight_join */ a from t"),
-        "SELECT /*+ STRAIGHT_JOIN()*/ `a` FROM `t`"
+        "SELECT `a` FROM `t`"
     );
     // `SET_VAR`'s value ALWAYS restores as a quoted string, regardless of
     // whether the source wrote it quoted, bare, negative, or decimal.

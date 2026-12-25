@@ -65,6 +65,15 @@ impl<'sql> Parser<'sql> {
         })
     }
 
+    /// Whether the parentheses here hold nothing but another pair. Go reads
+    /// `((SELECT 1))` in an expression as a parenthesized subquery.
+    pub(crate) fn starts_nested_parens(&self) -> bool {
+        self.open_parens_len() > 1
+            && self
+                .matching_paren_offset(1)
+                .is_some_and(|close| self.is_op_at(close + 1, ")"))
+    }
+
     pub(crate) fn parse_statement(&mut self) -> PResult<Stmt> {
         self.skip_semicolons();
         if self.is_kw(kw::SLOW) {

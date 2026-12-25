@@ -132,8 +132,20 @@ pub fn type_code_of_name(name: &str) -> Option<FieldTypeCode> {
         "ENUM" => FieldTypeCode::Enum,
         "SET" => FieldTypeCode::Set,
         "VECTOR" => FieldTypeCode::VectorFloat32,
+        name if is_geometry_type_name(name) => FieldTypeCode::Geometry,
         _ => return None,
     })
+}
+
+/// Whether the declared type NAME is GEOMETRY or one of its subtypes, spelled
+/// as Go's `GeometryType.String` spells it.
+#[must_use]
+pub fn is_geometry_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "GEOMETRY" | "POINT" | "LINESTRING" | "POLYGON" | "MULTIPOINT" | "MULTILINESTRING"
+            | "MULTIPOLYGON" | "GEOMCOLLECTION"
+    )
 }
 
 /// Whether the declared type NAME is intrinsically binary (`BINARY`,

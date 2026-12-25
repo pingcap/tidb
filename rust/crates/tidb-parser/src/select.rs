@@ -612,30 +612,6 @@ impl<'sql> Parser<'sql> {
         })
     }
 
-    /// Parses the exact parenthesized `VALUES` target used by
-    /// `EXPLAIN FORMAT = TRADITIONAL ((VALUES ROW ()) ORDER BY 1)` in
-    /// `planner/core/plan.test:172`.
-    ///
-    /// Go's `parseSubquery` marks the inner `ast.SelectStmt.IsInBraces` and
-    /// then folds the outer statement-level `ORDER BY` onto that same node;
-    /// the two source parentheses consequently restore as one pair. Keep
-    /// this as a narrow EXPLAIN seam instead of widening ordinary top-level
-    /// statement dispatch until the broader parenthesized `VALUES` family
-    /// has its own source/test ownership.
-    pub(crate) fn parse_explain_parenthesized_values(&mut self) -> PResult<QueryStmt> {
-        self.expect_op("(")?;
-        self.expect_op("(")?;
-        let mut values = self.parse_values_statement()?;
-        self.expect_op(")")?;
-        let (order_by, limit, lock) = self.parse_order_limit_lock()?;
-        self.expect_op(")")?;
-        values.order_by = order_by;
-        values.limit = limit;
-        values.lock = lock;
-        values.is_in_braces = true;
-        Ok(QueryStmt::Select(Box::new(values)))
-    }
-
     /// Parses `WINDOW name AS (def), name2 AS (def2), ...` (the `WINDOW`
     /// keyword itself is consumed here) — each entry's own definition
     /// body is [`Parser::parse_window_def_body`], shared with a

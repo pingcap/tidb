@@ -1847,14 +1847,7 @@ impl<'sql> Parser<'sql> {
             return Err(self.err_here("unsupported EXPLAIN inner statement"));
         }
         let statement_start = self.peek().offset;
-        let mut statement =
-            if self.is_op("(") && self.is_op_at(1, "(") && self.is_kw_at(2, kw::VALUES) {
-                Stmt::Query(tidb_ast::NodeBox::new(
-                    self.parse_explain_parenthesized_values()?,
-                ))
-            } else {
-                self.parse_statement()?
-            };
+        let mut statement = self.parse_statement()?;
         if explore {
             let statement_end = if self.at_eof() {
                 self.source.len()

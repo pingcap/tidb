@@ -123,7 +123,7 @@ fn dml_header_ignore_plan_cache_hint() {
             "INSERT /*+ IGNORE_PLAN_CACHE()*/ INTO `t` VALUES (1)",
         ),
         (
-            "update /*+ ignore_plan_cache */ t set a=1",
+            "update /*+ ignore_plan_cache() */ t set a=1",
             "UPDATE /*+ IGNORE_PLAN_CACHE()*/ `t` SET `a`=1",
         ),
         (

@@ -33,7 +33,7 @@ pub use alter::ttl::AlterTableRemoveTtl;
 
 #[path = "ddl/field_type.rs"]
 mod field_type;
-pub use field_type::{is_intrinsically_binary, type_code_of_name, ColumnType, ColumnTypeArg};
+pub use field_type::{is_geometry_type_name, is_intrinsically_binary, type_code_of_name, ColumnType, ColumnTypeArg};
 
 // A column definition is shared by CREATE TABLE and every column-bearing
 // ALTER TABLE action. Its AST/restore behavior therefore owns a leaf of its

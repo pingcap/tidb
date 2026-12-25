@@ -1190,11 +1190,11 @@ fn create_table_options() {
     );
     assert_eq!(
         r("create table t (a int) placement policy = default"),
-        "CREATE TABLE `t` (`a` INT) PLACEMENT POLICY = `DEFAULT`"
+        "CREATE TABLE `t` (`a` INT) PLACEMENT POLICY = `default`"
     );
     assert_eq!(
         r("create table t (a int) placement policy set default"),
-        "CREATE TABLE `t` (`a` INT) PLACEMENT POLICY = `DEFAULT`"
+        "CREATE TABLE `t` (`a` INT) PLACEMENT POLICY = `default`"
     );
     assert_eq!(
         r("create table t (a int) default placement policy = p1"),

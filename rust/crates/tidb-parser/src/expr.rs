@@ -977,7 +977,7 @@ impl<'sql> Parser<'sql> {
                     // `EXISTS`/`ANY`/`SOME`/`ALL`'s own subquery position,
                     // which needs no lookahead (they dispatch to
                     // `parse_query_subquery` unconditionally).
-                    if self.starts_subquery() {
+                    if self.starts_subquery() && !self.starts_nested_parens() {
                         // Scalar subqueries use the complete query envelope,
                         // just like `IN`/`EXISTS`: a top-level UNION body is
                         // valid here in TiDB's source grammar and must not be

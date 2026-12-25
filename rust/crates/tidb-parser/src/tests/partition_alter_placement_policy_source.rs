@@ -58,7 +58,7 @@ fn partition_alter_placement_policy_retains_the_partition_target() {
         vec![tidb_ast::AlterTableAction::Partition(
             tidb_ast::AlterPartitionAction::SetOptions {
                 partition: "p1".to_owned(),
-                options: vec![tidb_ast::TableOption::PlacementPolicy("DEFAULT".to_owned())],
+                options: vec![tidb_ast::TableOption::PlacementPolicy("default".to_owned())],
             }
         )]
     );

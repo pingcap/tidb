@@ -168,18 +168,15 @@ fn field_type_compatibility_aliases_restore_like_go() {
     assert!(parse("create table t (a real precision)").is_err());
 }
 
-/// `parseFieldType` has one geometry storage type but accepts the reserved
-/// POINT/SPATIAL spellings and the identifier aliases from
-/// `geometryTypeNames`. Every accepted alias restores as `GEOMETRY`; the
-/// literal `GEOMETRY` token itself is intentionally not in that Go map and is
-/// rejected at the same parser boundary.
+/// Go `GeometryTypeName`: a geometry column keeps its subtype, and SPATIAL is
+/// not a type.
 #[test]
 fn field_type_geometry_aliases_restore_like_go() {
     assert_eq!(
-        r("create table t (a point,b spatial,c linestring,d polygon,e multipoint,f multilinestring,g multipolygon,h geometrycollection)"),
-        "CREATE TABLE `t` (`a` GEOMETRY,`b` GEOMETRY,`c` GEOMETRY,`d` GEOMETRY,`e` GEOMETRY,`f` GEOMETRY,`g` GEOMETRY,`h` GEOMETRY)"
+        r("create table t (a point,b geometry,c linestring,d polygon,e multipoint,f multilinestring,g multipolygon,h geometrycollection,i geomcollection)"),
+        "CREATE TABLE `t` (`a` POINT,`b` GEOMETRY,`c` LINESTRING,`d` POLYGON,`e` MULTIPOINT,`f` MULTILINESTRING,`g` MULTIPOLYGON,`h` GEOMCOLLECTION,`i` GEOMCOLLECTION)"
     );
-    assert!(parse("create table t (a geometry)").is_err());
+    assert!(parse("create table t (a spatial)").is_err());
 }
 
 /// Exact rows from `pkg/parser/parser_test.go:TestCompatTypes`. Keep this

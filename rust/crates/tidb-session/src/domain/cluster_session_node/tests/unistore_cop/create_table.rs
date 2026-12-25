@@ -127,3 +127,29 @@ fn binary_column_zero_pads_to_its_length() {
     exec_all(&mut tk, &["CREATE TABLE tb (b BINARY(3), vb VARBINARY(3))", "INSERT INTO tb VALUES ('ab','ab')"]);
     assert_eq!(q(&mut tk, "SELECT HEX(b), HEX(vb) FROM tb"), [["616200", "6162"]]);
 }
+
+/// The column half of Go `TestGeometryColumnNotSupported`
+/// (`pkg/ddl/db_integration_test.go`).
+#[test]
+fn a_geometry_column_is_not_supported() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 1);
+    exec_all(&mut tk, &["use test", "create table t1 (a int, b int)"]);
+    for tp in [
+        "geometry", "point", "linestring", "polygon", "multipoint", "multilinestring",
+        "multipolygon", "geometrycollection", "geomcollection",
+    ] {
+        for sql in [
+            format!("create table t (a int, g {tp})"),
+            format!("alter table t1 add column g {tp}"),
+            format!("alter table t1 modify column a {tp}"),
+        ] {
+            let refused = error(&mut tk, &sql);
+            assert_eq!(
+                (refused.code, refused.message.as_str()),
+                (1235, "This version of TiDB doesn't yet support 'geometry columns'"),
+                "{sql}"
+            );
+        }
+    }
+}

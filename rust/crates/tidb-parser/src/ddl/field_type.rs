@@ -118,15 +118,8 @@ impl<'sql> Parser<'sql> {
                 ("JSON", false, false, false)
             } else if self.is_kw(kw::VECTOR) {
                 ("VECTOR", false, false, false)
-            } else if self.is_kw(kw::SPATIAL)
-                || self.is_kw(kw::POINT)
-                || geometry_type_name(self.peek()).is_some()
-            {
-                // Go's `spatial, point` branch and its identifier-based
-                // geometry aliases all materialize the same TypeGeometry
-                // payload.  Keep the canonical restore spelling here rather
-                // than retaining the source alias (`POINT`, `POLYGON`, ...).
-                ("GEOMETRY", false, false, false)
+            } else if let Some(geometry) = geometry_type_name(self.peek()) {
+                (geometry, false, false, false)
             } else if self.is_kw(kw::DATE) {
                 ("DATE", false, false, false)
             } else if self.is_kw(kw::DATETIME) {
@@ -293,8 +286,12 @@ impl<'sql> Parser<'sql> {
                     }
                 }
                 // Every remaining concrete Go branch is argument-free.
-                "DATE" | "JSON" | "GEOMETRY" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB"
-                | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" => {
+                name if matches!(
+                    name,
+                    "DATE" | "JSON" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" | "TINYTEXT"
+                        | "MEDIUMTEXT" | "LONGTEXT"
+                ) || tidb_ast::is_geometry_type_name(name) =>
+                {
                     if self.is_op("(") {
                         return Err(self.err_here("column type does not allow type arguments"));
                     }
@@ -485,11 +482,11 @@ fn decode_enum_set_binary_literal(text: &str, kind: TokenKind) -> Option<Vec<u8>
 /// beside `parse_column_type` makes the two halves of that direct translation
 /// use the same closed type set.
 pub(super) fn type_rejects_charset(name: &str) -> bool {
-    matches!(
+    tidb_ast::is_geometry_type_name(name)
+        || matches!(
         name,
         "JSON"
             | "VECTOR"
-            | "GEOMETRY"
             | "BINARY"
             | "VARBINARY"
             | "TINYBLOB"
@@ -510,23 +507,22 @@ pub(super) fn canonical_field_charset(name: &str) -> Option<&'static str> {
     }
 }
 
-/// Go's geometry aliases are lexed as ordinary identifiers (except the
-/// reserved `POINT`/`SPATIAL` spellings handled directly in the parser).  The
-/// hand parser's `geometryTypeNames` map recognizes these six names and
-/// restores every one as the single `GEOMETRY` FieldType spelling.
+/// Go `GeometryTypeName`, spelled as `GeometryType.String` spells it.
 fn geometry_type_name(token: &tidb_lexer::BorrowedToken<'_>) -> Option<&'static str> {
     if !matches!(token.kind, TokenKind::Ident | TokenKind::Keyword) {
         return None;
     }
-    match crate::ascii_upper(&token.text).as_bytes() {
-        b"LINESTRING" => Some("LINESTRING"),
-        b"POLYGON" => Some("POLYGON"),
-        b"MULTIPOINT" => Some("MULTIPOINT"),
-        b"MULTILINESTRING" => Some("MULTILINESTRING"),
-        b"MULTIPOLYGON" => Some("MULTIPOLYGON"),
-        b"GEOMETRYCOLLECTION" => Some("GEOMETRYCOLLECTION"),
-        _ => None,
-    }
+    Some(match crate::ascii_upper(&token.text).as_bytes() {
+        b"GEOMETRY" => "GEOMETRY",
+        b"POINT" => "POINT",
+        b"LINESTRING" => "LINESTRING",
+        b"POLYGON" => "POLYGON",
+        b"MULTIPOINT" => "MULTIPOINT",
+        b"MULTILINESTRING" => "MULTILINESTRING",
+        b"MULTIPOLYGON" => "MULTIPOLYGON",
+        b"GEOMETRYCOLLECTION" | b"GEOMCOLLECTION" => "GEOMCOLLECTION",
+        _ => return None,
+    })
 }
 
 /// The exact `parseStringOptions` family in Go. Do not infer this from

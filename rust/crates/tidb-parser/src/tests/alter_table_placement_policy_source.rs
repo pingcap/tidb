@@ -32,11 +32,11 @@ fn alter_table_placement_policy_testddl_rows_match_go_restore() {
         ),
         (
             "alter table t placement policy set default",
-            "ALTER TABLE `t` PLACEMENT POLICY = `DEFAULT`",
+            "ALTER TABLE `t` PLACEMENT POLICY = `default`",
         ),
         (
             "alter table t placement policy default",
-            "ALTER TABLE `t` PLACEMENT POLICY = `DEFAULT`",
+            "ALTER TABLE `t` PLACEMENT POLICY = `default`",
         ),
         (
             "alter table t placement fourreplicas",

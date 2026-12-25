@@ -123,15 +123,13 @@ impl<'sql> Parser<'sql> {
                 }
                 let value = if self.is_kw(kw::SET) && self.is_kw_at(1, kw::DEFAULT) {
                     self.advance();
-                    self.advance();
-                    "DEFAULT".to_string()
+                    self.bump().text.into_owned()
                 } else if self.is_kw(kw::SET) {
                     return Err(self.err_here("expected DEFAULT after PLACEMENT POLICY SET"));
                 } else {
                     self.accept_optional_equals();
                     if self.is_kw(kw::DEFAULT) {
-                        self.advance();
-                        "DEFAULT".to_string()
+                        self.bump().text.into_owned()
                     } else {
                         self.parse_placement_policy_name()?
                     }
