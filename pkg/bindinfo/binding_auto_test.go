@@ -140,6 +140,8 @@ func TestExplainExplorePrivileges(t *testing.T) {
 	denied(query)
 	denied("'" + query + "'")
 	denied("'" + digest + "'")
+	// An invalid view hint must be ignored even when the privilege check collects no warnings.
+	denied("'select /*+ QB_NAME(vqb, v), LEADING(t@vqb, t2@other) */ * from test.t, test.t2'")
 
 	root.MustExec("create role reader")
 	root.MustExec("grant select on test.t to reader")
