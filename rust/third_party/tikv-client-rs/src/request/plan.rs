@@ -6843,7 +6843,7 @@ mod test {
                 Ok(crate::resource_control::RequestWaitResult::default())
             }
 
-            fn on_response_wait(
+            fn on_response(
                 &self,
                 _: &str,
                 _: crate::resource_control::RequestInfo,

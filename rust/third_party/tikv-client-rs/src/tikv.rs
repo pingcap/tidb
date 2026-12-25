@@ -3184,7 +3184,7 @@ mod tests {
                 Err(Error::StringError("recorded".to_owned()))
             }
 
-            fn on_response_wait(
+            fn on_response(
                 &self,
                 _resource_group_name: &str,
                 _request: crate::resource_control::RequestInfo,
@@ -3249,8 +3249,9 @@ mod tests {
                 Ok(())
             } else {
                 store
-                    .send_req_ctx_with_stats(backoffer, cop, &region.ver_id(), Duration::from_secs(5), None, 0)
+                    .send_req_ctx(backoffer, cop, &region.ver_id(), Duration::from_secs(5), Default::default())
                     .await
+                    .result
                     .map(|_| ())
             };
             let mut get = kvrpcpb::GetRequest {
