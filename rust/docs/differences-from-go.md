@@ -22,6 +22,7 @@ Rules for performance work:
 | Run queues have priority classes. | `tidb-goruntime/src/proc.rs` | Internal SQL yields to user statements; a session runs at its resource group's `PRIORITY`. | read_write as text at 256 threads, builds not alternated: without them p99.9 180-344 ms and p99.99 253-390 (3 rounds); with them 123-204 and 140-240 (8 rounds, two builds). TPS within 2%. Weak evidence: the ranges of p99.9 overlap. | `9fa3d32535`, `04dfbb1226` |
 | Active start timestamps are registered in 32 shards; Go reads every session's start time. | `ACTIVE_START_TS` | One lock for every connection cost 15 us per read-only transaction. | Those 15 us. | `692f06cb7c` |
 | A session's statement contexts are a free list; Go alternates between two. | `CachedStmtCtxPool` | A context the process list still reads made every later statement build its own. | Prepared point read: 119 to 106 allocations. | `c4ce25a9f4` |
+| The server defines C's `bcmp`, which every `==` of strings calls, and answers length 0 itself. Go's runtime compares strings in its own assembly. | `tidb-jemalloc/src/lib.rs` | glibc's AVX-512 `memcmp` reads its arguments even at length 0; an empty Rust string points at address 1, and the suppressed fault is slow. | An empty comparison on a Xeon 8573C: 109 to 1.4 ns. |  |
 
 ## Not ported yet
 

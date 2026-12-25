@@ -14,9 +14,9 @@ test = false
 [lints.rust]
 missing_docs = "warn"
 unconditional_recursion = "deny"
-# `close_inherited_pipes` reads and closes raw descriptors before `main`
-# (`#[allow(unsafe_code)]` on that module and its test only); the rest
-# stays safe, as the workspace's `forbid` asks.
+# `close_inherited_pipes` reads and closes raw descriptors before `main`, and
+# `empty_compare` defines C's `bcmp` (`#[allow(unsafe_code)]` on those modules
+# and their tests only); the rest stays safe, as the workspace's `forbid` asks.
 unsafe_code = "deny"
 
 [lints.clippy]
