@@ -345,3 +345,51 @@ id	col
 select @@last_sql_use_alloc;
 @@last_sql_use_alloc
 1
+set session tidb_enable_reuse_chunk = ON;
+drop table if exists t_subq_1, t_subq_2;
+create table t_subq_1 (id int primary key, v varchar(64));
+insert into t_subq_1 values
+(1, 'aaaaaaaaaaaaaaaaaaaa'),
+(2, 'bbbbbbbbbbbbbbbbbbbb'),
+(3, 'cccccccccccccccccccc');
+create table t_subq_2 (
+id int primary key,
+s1 varchar(64), s2 varchar(64), s3 varchar(64), s4 varchar(64), s5 varchar(64)
+);
+insert into t_subq_2 values
+(1, 'XXXXXXXXXX1111111111', 'YYYYYYYYYY2222222222', 'ZZZZZZZZZZ3333333333', 'WWWWWWWWWW4444444444', 'VVVVVVVVVV5555555555'),
+(2, 'AAAAAAAAAA1111111111', 'BBBBBBBBBB2222222222', 'CCCCCCCCCC3333333333', 'DDDDDDDDDD4444444444', 'EEEEEEEEEE5555555555');
+set @v_str = (select group_concat(v order by id separator ',') from t_subq_1);
+select s1, s2, s3, s4, s5 from t_subq_2;
+s1	s2	s3	s4	s5
+AAAAAAAAAA1111111111	BBBBBBBBBB2222222222	CCCCCCCCCC3333333333	DDDDDDDDDD4444444444	EEEEEEEEEE5555555555
+XXXXXXXXXX1111111111	YYYYYYYYYY2222222222	ZZZZZZZZZZ3333333333	WWWWWWWWWW4444444444	VVVVVVVVVV5555555555
+select @v_str;
+@v_str
+aaaaaaaaaaaaaaaaaaaa,bbbbbbbbbbbbbbbbbbbb,cccccccccccccccccccc
+set @v_lim_str = (select group_concat(v order by id separator ',') from t_subq_1 group by id % 1 limit 1);
+select s1, s2, s3, s4, s5 from t_subq_2;
+s1	s2	s3	s4	s5
+AAAAAAAAAA1111111111	BBBBBBBBBB2222222222	CCCCCCCCCC3333333333	DDDDDDDDDD4444444444	EEEEEEEEEE5555555555
+XXXXXXXXXX1111111111	YYYYYYYYYY2222222222	ZZZZZZZZZZ3333333333	WWWWWWWWWW4444444444	VVVVVVVVVV5555555555
+select @v_lim_str;
+@v_lim_str
+aaaaaaaaaaaaaaaaaaaa,bbbbbbbbbbbbbbbbbbbb,cccccccccccccccccccc
+set @v_json = (select json_object('k', group_concat(v order by id separator ',')) from t_subq_1);
+select s1, s2, s3, s4, s5 from t_subq_2;
+s1	s2	s3	s4	s5
+AAAAAAAAAA1111111111	BBBBBBBBBB2222222222	CCCCCCCCCC3333333333	DDDDDDDDDD4444444444	EEEEEEEEEE5555555555
+XXXXXXXXXX1111111111	YYYYYYYYYY2222222222	ZZZZZZZZZZ3333333333	WWWWWWWWWW4444444444	VVVVVVVVVV5555555555
+select @v_json;
+@v_json
+{"k": "aaaaaaaaaaaaaaaaaaaa,bbbbbbbbbbbbbbbbbbbb,cccccccccccccccccccc"}
+set @v_lim_json = (select json_object('k', group_concat(v order by id separator ',')) from t_subq_1 group by id % 1 limit 1);
+select s1, s2, s3, s4, s5 from t_subq_2;
+s1	s2	s3	s4	s5
+AAAAAAAAAA1111111111	BBBBBBBBBB2222222222	CCCCCCCCCC3333333333	DDDDDDDDDD4444444444	EEEEEEEEEE5555555555
+XXXXXXXXXX1111111111	YYYYYYYYYY2222222222	ZZZZZZZZZZ3333333333	WWWWWWWWWW4444444444	VVVVVVVVVV5555555555
+select @v_lim_json;
+@v_lim_json
+{"k": "aaaaaaaaaaaaaaaaaaaa,bbbbbbbbbbbbbbbbbbbb,cccccccccccccccccccc"}
+drop table t_subq_1, t_subq_2;
+set session tidb_enable_reuse_chunk = default;
