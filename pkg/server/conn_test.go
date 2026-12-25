@@ -137,7 +137,7 @@ func TestIssue33699(t *testing.T) {
 			out: []byte{0x7, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x2, 0x0, 0x0, 0x0},
 		}
 		inBytes := append([]byte{changeUserReq.com}, changeUserReq.in...)
-		err = cc.dispatch(context.Background(), inBytes)
+		err = cc.dispatch(context.Background(), packetio.Command{Type: inBytes[0], Data: inBytes[1:]})
 		require.Equal(t, changeUserReq.err, err)
 		if err == nil {
 			err = cc.flush(context.TODO())
@@ -247,7 +247,7 @@ func TestChangeUserAndResetSessionResourceGroupCounter(t *testing.T) {
 		data := append([]byte(user), 0x0, 0x0)
 		data = append(data, []byte(db)...)
 		data = append(data, 0x0)
-		return cc.dispatch(context.Background(), append([]byte{mysql.ComChangeUser}, data...))
+		return cc.dispatch(context.Background(), packetio.Command{Type: mysql.ComChangeUser, Data: data})
 	}
 
 	require.NoError(t, changeUser("root", "test"))
@@ -256,7 +256,7 @@ func TestChangeUserAndResetSessionResourceGroupCounter(t *testing.T) {
 	_, err = cc.ctx.Session.Execute(context.Background(), "set resource group rg_test")
 	require.NoError(t, err)
 	requireCounter(1, 0)
-	err = cc.dispatch(context.Background(), []byte{mysql.ComResetConnection})
+	err = cc.dispatch(context.Background(), packetio.Command{Type: mysql.ComResetConnection, Data: []byte{}})
 	require.NoError(t, err)
 	requireCounter(0, 1)
 
@@ -800,7 +800,7 @@ func testDispatch(t *testing.T, inputs []dispatchInput, capability uint32) {
 	cc.SetCtx(tc)
 	for _, cs := range inputs {
 		inBytes := append([]byte{cs.com}, cs.in...)
-		err := cc.dispatch(context.Background(), inBytes)
+		err := cc.dispatch(context.Background(), packetio.Command{Type: inBytes[0], Data: inBytes[1:]})
 		require.Equal(t, cs.err, err)
 		if err == nil {
 			err = cc.flush(context.TODO())
@@ -930,6 +930,212 @@ func TestConnExecutionTimeout(t *testing.T) {
 	require.NoError(t, err)
 }
 
+<<<<<<< HEAD
+=======
+func TestKillConnectionReadCannotBeReset(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	srv := CreateMockServer(t, store)
+	defer srv.Close()
+
+	conn, ok := CreateMockConn(t, srv).(*mockConn)
+	require.True(t, ok)
+	client, server := net.Pipe()
+	defer client.Close()
+	bufReadConn := serverutil.NewBufferedReadConn(server)
+	pkt := packetio.New(bufReadConn)
+	pkt.StartReadLoop()
+	conn.bufReadConn = bufReadConn
+	conn.pkt = pkt
+	defer conn.Close()
+
+	// KILL can arrive after Run has entered the reading state but before
+	// PacketIO sets its next per-packet deadline.
+	srv.Kill(conn.ID(), false, false, false)
+	conn.pkt.SetReadTimeout(time.Hour)
+	readErr := make(chan error, 1)
+	go func() {
+		_, err := conn.pkt.ReadPacket()
+		readErr <- err
+	}()
+	select {
+	case err := <-readErr:
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	case <-time.After(3 * time.Second):
+		t.Fatal("killed connection blocked after PacketIO reset the read deadline")
+	}
+}
+
+func TestConnCopRPCExecutionTimeout(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("create table test.cop_rpc_timeout (v int)")
+	tk.MustExec("insert into test.cop_rpc_timeout values (1)")
+	srv := CreateMockServer(t, store)
+	defer srv.Close()
+
+	// The inline Cop worker delivers the error returned by SendRequest.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/distsql/TryCopLiteWorker", "return(0)")
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCClientSendHook", "return(true)")
+	query := append([]byte{mysql.ComQuery}, "select /*+ MAX_EXECUTION_TIME(100000) */ v from test.cop_rpc_timeout"...)
+
+	for _, timedOut := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sql timeout=%t", timedOut), func(t *testing.T) {
+			conn := CreateMockConn(t, srv)
+			defer conn.Close()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var sent atomic.Bool
+			hook := func(req *tikvrpc.Request) {
+				if req.Type != tikvrpc.CmdCop || req.Cop().GetConnectionId() != conn.ID() || !sent.CompareAndSwap(false, true) {
+					return
+				}
+				if timedOut {
+					srv.Kill(conn.ID(), true, true, false)
+				} else {
+					cancel()
+				}
+			}
+			previousHook := unistore.UnistoreRPCClientSendHook.Swap(&hook)
+			t.Cleanup(func() { unistore.UnistoreRPCClientSendHook.Store(previousHook) })
+
+			err := conn.Dispatch(ctx, query)
+			require.True(t, sent.Load(), "Cop RPC did not reach SendRequest")
+			if timedOut {
+				require.ErrorIs(t, err, exeerrors.ErrMaxExecTimeExceeded)
+			} else {
+				require.ErrorIs(t, err, context.Canceled)
+			}
+			require.NoError(t, conn.Dispatch(context.Background(), query))
+		})
+	}
+}
+
+func TestConnDMLExecutionTimeout(t *testing.T) {
+	const dmlTimeout = 500
+
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	setup := testkit.NewTestKit(t, store)
+	setup.MustExec("use test")
+	setup.MustExec("create table dml_timeout (id int primary key)")
+
+	srv := CreateMockServer(t, store)
+	defer srv.Close()
+	go dom.ExpensiveQueryHandle().SetSessionManager(srv).Run()
+
+	runBlockedRPC := func(
+		t *testing.T,
+		conn MockConn,
+		sql string,
+		target tikvrpc.CmdType,
+		rpcResultAfterTimeout func(*tikvrpc.Response, error) (*tikvrpc.Response, error),
+	) error {
+		t.Helper()
+		require.NoError(t, failpoint.Enable("tikvclient/onRPCFinishedHook", "return"))
+		defer func() {
+			require.NoError(t, failpoint.Disable("tikvclient/onRPCFinishedHook"))
+		}()
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var enteredOnce, releaseOnce sync.Once
+		releaseHook := func() {
+			releaseOnce.Do(func() { close(release) })
+		}
+		defer releaseHook()
+
+		hook := func(req *tikvrpc.Request, resp *tikvrpc.Response, rpcErr error) (*tikvrpc.Response, error) {
+			if req.Type != target {
+				return resp, rpcErr
+			}
+			// Block the primary commit response to exercise classic 2PC outcome handling.
+			if target == tikvrpc.CmdCommit && req.Commit().GetCommitRole() != kvrpcpb.CommitRole_Primary {
+				return resp, rpcErr
+			}
+			enteredOnce.Do(func() { close(entered) })
+			<-release
+			return rpcResultAfterTimeout(resp, rpcErr)
+		}
+		ctx, cancel := context.WithCancel(context.WithValue(context.Background(), "onRPCFinishedHook", hook))
+		defer cancel()
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- conn.Dispatch(ctx, append([]byte{mysql.ComQuery}, sql...))
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s RPC was not reached", target)
+		}
+		require.Eventually(t, func() bool {
+			pi := conn.Context().ShowProcess()
+			return pi != nil && pi.MaxExecutionTime == dmlTimeout &&
+				conn.Context().GetSessionVars().SQLKiller.GetKillSignal() == sqlkiller.MaxExecTimeExceeded
+		}, 5*time.Second, 10*time.Millisecond)
+
+		// killQuery sets the SQLKiller signal before canceling the dispatch context.
+		// Cancel the parent explicitly so the hook result is observed with a canceled
+		// request context even if the test sees the signal in that narrow interval.
+		cancel()
+		releaseHook()
+		select {
+		case err := <-errCh:
+			return err
+		case <-time.After(5 * time.Second):
+			t.Fatal("statement did not return after releasing the RPC hook")
+		}
+		return nil
+	}
+	returnCanceled := func(*tikvrpc.Response, error) (*tikvrpc.Response, error) {
+		return nil, context.Canceled
+	}
+	returnOriginal := func(resp *tikvrpc.Response, rpcErr error) (*tikvrpc.Response, error) {
+		return resp, rpcErr
+	}
+
+	configureConn := func(t *testing.T) (MockConn, *testkit.TestKit) {
+		t.Helper()
+		conn := CreateMockConn(t, srv)
+		tk := testkit.NewTestKitWithSession(t, store, conn.Context().Session)
+		tk.MustExec("use test")
+		tk.MustExec("set tidb_enable_1pc = OFF")
+		tk.MustExec("set tidb_enable_async_commit = OFF")
+		tk.MustExec("set tidb_dml_max_execution_time = 500")
+		return conn, tk
+	}
+
+	t.Run("explicit commit", func(t *testing.T) {
+		conn, tk := configureConn(t)
+		defer conn.Close()
+		tk.MustExec("begin optimistic")
+		tk.MustExec("insert into dml_timeout values (2)")
+		err := runBlockedRPC(t, conn, "commit", tikvrpc.CmdPrewrite, returnCanceled)
+		require.True(t, exeerrors.ErrMaxExecTimeExceeded.Equal(err), "%v", err)
+		require.NoError(t, conn.Dispatch(context.Background(), append([]byte{mysql.ComQuery}, "select 1"...)))
+	})
+
+	t.Run("autocommit commit succeeds after timeout", func(t *testing.T) {
+		conn, _ := configureConn(t)
+		defer conn.Close()
+		err := runBlockedRPC(t, conn, "insert into dml_timeout values (4)", tikvrpc.CmdCommit, returnOriginal)
+		require.NoError(t, err)
+		setup.MustQuery("select id from dml_timeout where id = 4").Check(testkit.Rows("4"))
+		require.NoError(t, conn.Dispatch(context.Background(), append([]byte{mysql.ComQuery}, "select 1"...)))
+	})
+
+	t.Run("explicit commit result undetermined after timeout", func(t *testing.T) {
+		conn, tk := configureConn(t)
+		defer conn.Close()
+		tk.MustExec("begin optimistic")
+		tk.MustExec("insert into dml_timeout values (5)")
+		err := runBlockedRPC(t, conn, "commit", tikvrpc.CmdCommit, returnCanceled)
+		require.True(t, terror.ErrResultUndetermined.Equal(err), "%v", err)
+		setup.MustQuery("select id from dml_timeout where id = 5").Check(testkit.Rows("5"))
+	})
+}
+
+>>>>>>> f611a281c40 (server: detect TLS client disconnects with a single packet reader (#73927))
 func TestShutDown(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 
@@ -1875,6 +2081,11 @@ func TestChangeUserAuthSwitch(t *testing.T) {
 				brc := serverutil.NewBufferedReadConn(&testutil.BytesConn{Buffer: input})
 				pkt := internal.NewPacketIO(brc)
 				pkt.SetBufWriter(bufio.NewWriter(&output))
+				// Cover both synchronous authentication and the post-handshake reader.
+				if emptyPlugin {
+					pkt.StartReadLoop()
+					t.Cleanup(func() { require.NoError(t, brc.Close()) })
+				}
 				cc := &clientConn{
 					connectionID: 1,
 					alloc:        arena.NewAllocator(1024),
@@ -1959,10 +2170,20 @@ func TestChangeUserAuthSwitch(t *testing.T) {
 					response := append([]byte(testCase.password), 0)
 					continuation.Write(append([]byte{byte(len(response)), 0, 0, 1}, response...))
 				}
+				if emptyPlugin {
+					// Stop the old reader before replacing its transport for the next exchange.
+					require.NoError(t, brc.Close())
+					cc.pkt = nil
+				}
 				cc.setConn(&testutil.BytesConn{Buffer: continuation})
 				cc.pkt.SetBufWriter(bufio.NewWriter(&output))
 				cc.pkt.SetSequence(0)
 				output.Reset()
+				if emptyPlugin {
+					cc.pkt.StartReadLoop()
+					nextConn := cc.bufReadConn
+					t.Cleanup(func() { require.NoError(t, nextConn.Close()) })
+				}
 				initialAuth = scramble(testCase.plugin, testCase.password)
 				data = append([]byte(nextUser), 0, byte(len(initialAuth)))
 				data = append(data, initialAuth...)
@@ -2429,7 +2650,7 @@ func TestExtensionChangeUser(t *testing.T) {
 	// change user.
 	doDispatch := func(req dispatchInput) {
 		inBytes := append([]byte{req.com}, req.in...)
-		err = cc.dispatch(context.Background(), inBytes)
+		err = cc.dispatch(context.Background(), packetio.Command{Type: inBytes[0], Data: inBytes[1:]})
 		require.Equal(t, req.err, err)
 		if err == nil {
 			err = cc.flush(context.TODO())
