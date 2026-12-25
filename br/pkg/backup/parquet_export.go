@@ -192,6 +192,7 @@ func ExportSSTToParquet(
 	if err != nil {
 		return errors.Trace(err)
 	}
+	defer writer.Close()
 	var lastRecord []byte
 	for key, value := rows.First(); key != nil; key, value = rows.Next() {
 		if err := ctx.Err(); err != nil {

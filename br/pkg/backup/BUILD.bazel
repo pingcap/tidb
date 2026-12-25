@@ -94,7 +94,7 @@ go_test(
     ],
     flaky = True,
     race = "on",
-    shard_count = 21,
+    shard_count = 24,
     deps = [
         "//br/pkg/checkpoint",
         "//br/pkg/conn",

@@ -149,7 +149,19 @@ func TestExportSSTToParquet(t *testing.T) {
 		require.Zero(t, reader.NumRows())
 	})
 	t.Run("missing default SST", func(t *testing.T) {
-		err := ExportSSTToParquet(ctx, store, "ints-write.sst", "", &bytes.Buffer{}, ints, time.UTC)
+		out := &parquetExportOutput{}
+		err := ExportSSTToParquet(ctx, store, "ints-write.sst", "", out, ints, time.UTC)
 		require.ErrorContains(t, err, "default SST is missing")
+		require.True(t, out.closed)
 	})
+}
+
+type parquetExportOutput struct {
+	bytes.Buffer
+	closed bool
+}
+
+func (out *parquetExportOutput) Close() error {
+	out.closed = true
+	return nil
 }
