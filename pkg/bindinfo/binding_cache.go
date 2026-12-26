@@ -379,11 +379,14 @@ func newBindingCache(ctx context.Context, maxCost int64) BindingCache {
 }
 
 func (c *bindingCache) MatchingBinding(sctx sessionctx.Context, noDBDigest string, tableNames []*ast.TableName) (matchedBinding *Binding, isMatched bool) {
-	if c.Size() == 0 {
+	// Check the digest index directly. Size aggregates sharded cache
+	// statistics and cannot tell us whether this digest has any matches.
+	digests := c.digestBiMap.NoDBDigest2SQLDigest(noDBDigest)
+	if len(digests) == 0 || c.Size() == 0 {
 		return
 	}
 	possibleBindings := make([]*Binding, 0, 2)
-	for _, sqlDigest := range c.digestBiMap.NoDBDigest2SQLDigest(noDBDigest) {
+	for _, sqlDigest := range digests {
 		binding := c.GetBinding(sqlDigest)
 		if binding != nil {
 			possibleBindings = append(possibleBindings, binding)

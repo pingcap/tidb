@@ -67,6 +67,7 @@ type PacketIO struct {
 	compressedWriter *compressedWriter
 	compressedReader *compressedReader
 	readTimeout      time.Duration
+	readHeader       [4]byte
 	// maxAllowedPacket is the maximum size of one packet in ReadPacket.
 	maxAllowedPacket uint64
 	// accumulatedLength count the length of totally received 'payload' in ReadPacket.
@@ -146,21 +147,24 @@ func (p *PacketIO) SetReadTimeout(timeout time.Duration) {
 }
 
 func (p *PacketIO) readOnePacket() ([]byte, error) {
-	var header [4]byte
-	r := io.NopCloser(p.bufReadConn)
+	header := p.readHeader[:]
+	var r io.Reader = p.bufReadConn
+	if p.compressionAlgorithm != mysql.CompressionNone {
+		r = p.compressedReader
+	}
 	if p.readTimeout > 0 {
-		if err := p.bufReadConn.SetReadDeadline(time.Now().Add(p.readTimeout)); err != nil {
+		var err error
+		if p.readLoop != nil {
+			err = p.bufReadConn.SetPacketReadTimeout(p.readTimeout)
+		} else {
+			err = p.bufReadConn.SetReadDeadline(time.Now().Add(p.readTimeout))
+		}
+		if err != nil {
 			return nil, err
 		}
 	}
-	if p.compressionAlgorithm == mysql.CompressionNone {
-		if _, err := io.ReadFull(r, header[:]); err != nil {
-			return nil, errors.Trace(err)
-		}
-	} else {
-		if _, err := io.ReadFull(p.compressedReader, header[:]); err != nil {
-			return nil, errors.Trace(err)
-		}
+	if _, err := io.ReadFull(r, header); err != nil {
+		return nil, errors.Trace(err)
 	}
 
 	length := int(uint32(header[0]) | uint32(header[1])<<8 | uint32(header[2])<<16)
@@ -185,22 +189,17 @@ func (p *PacketIO) readOnePacket() ([]byte, error) {
 	}
 
 	data := make([]byte, length)
-	if p.readTimeout > 0 {
+	// A buffered body cannot block on the network.
+	buffered := p.bufReadConn.Buffered()
+	if p.compressionAlgorithm != mysql.CompressionNone {
+		buffered = len(p.compressedReader.data) - p.compressedReader.pos
+	}
+	if p.readTimeout > 0 && length > buffered {
 		if err := p.bufReadConn.SetReadDeadline(time.Now().Add(p.readTimeout)); err != nil {
 			return nil, err
 		}
 	}
-	if p.compressionAlgorithm == mysql.CompressionNone {
-		if _, err := io.ReadFull(r, data); err != nil {
-			return nil, errors.Trace(err)
-		}
-	} else {
-		if _, err := io.ReadFull(p.compressedReader, data); err != nil {
-			return nil, errors.Trace(err)
-		}
-	}
-	err := r.Close()
-	if err != nil {
+	if _, err := io.ReadFull(r, data); err != nil {
 		return nil, errors.Trace(err)
 	}
 	return data, nil
@@ -211,12 +210,11 @@ func (p *PacketIO) SetMaxAllowedPacket(maxAllowedPacket uint64) {
 	p.maxAllowedPacket = maxAllowedPacket
 }
 
-// ReadPacket reads a handshake or continuation payload. After StartReadLoop,
-// the protocol reader decodes it without treating its first byte as a command.
+// ReadPacket reads a handshake or continuation payload without treating its
+// first byte as a command.
 func (p *PacketIO) ReadPacket() ([]byte, error) {
 	if p.readLoop != nil {
-		result := p.requestRead(readPacketPayload)
-		return result.data, result.err
+		return p.readWithPrefetch(p.readLoop)
 	}
 	return p.readPacket()
 }

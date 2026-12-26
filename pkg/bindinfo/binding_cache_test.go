@@ -488,7 +488,12 @@ func TestBindingCacheEvictLog(t *testing.T) {
 	require.Equal(t, callbackCnt, 1) // large binding, reject directly
 	bindingCache.SetBinding("0", largeBinding)
 	require.Equal(t, callbackCnt, 2) // large binding, reject directly
-	callbackCnt = 0                  // reset callback count
+	// A rejected entry can leave a digest in the index despite an empty cache.
+	rejected := bindingNoDBDigest(t, largeBinding)
+	require.NotEmpty(t, bindingCache.digestBiMap.NoDBDigest2SQLDigest(rejected))
+	_, matched := bindingCache.MatchingBinding(nil, rejected, nil)
+	require.False(t, matched)
+	callbackCnt = 0 // reset callback count
 
 	bindingCache.SetBinding("1", binding) // insert the first binding four times
 	bindingCache.SetBinding("1", binding)

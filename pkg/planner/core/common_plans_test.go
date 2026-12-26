@@ -32,6 +32,20 @@ import (
 
 var explainRUForestRowsSink [][]string
 
+func TestCaptureBriefPlan(t *testing.T) {
+	ctx := mock.NewContext()
+	sc := ctx.GetSessionVars().StmtCtx
+	plan := physicalop.PhysicalTableDual{RowCount: 1}.Init(ctx, &property.StatsInfo{RowCount: 1}, 0)
+	want := BinaryPlanStrFromFlatPlan(ctx, FlattenPhysicalPlan(plan, true), true)
+	require.NotEmpty(t, want)
+	snapshot := CaptureBriefPlan(plan)
+	require.Equal(t, want, GetBriefBinaryPlan(plan))
+	sc.ReadsMaskedColumn = true
+	require.Empty(t, CaptureBriefPlan(plan))
+	require.Empty(t, GetBriefBinaryPlan(plan))
+	require.Equal(t, want, snapshot.Encode())
+}
+
 func TestGetExplainRowsForPlanPreservesStatementContext(t *testing.T) {
 	for _, tc := range []struct {
 		inExplain bool
