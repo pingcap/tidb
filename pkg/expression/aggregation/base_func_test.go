@@ -284,3 +284,44 @@ func TestBaseFunc_InferMaxMinCountRetType(t *testing.T) {
 		}
 	}
 }
+
+func TestGeometryArgs(t *testing.T) {
+	ctx := mock.NewContext()
+	g := &expression.Column{RetType: types.NewFieldType(mysql.TypeGeometry), Index: 0, UniqueID: 1}
+	dec := types.NewFieldType(mysql.TypeNewDecimal)
+	dec.SetFlen(10)
+	dec.SetDecimal(2)
+	d := &expression.Column{RetType: dec, Index: 1, UniqueID: 2}
+	sep := expression.DatumToConstant(types.NewStringDatum(","), mysql.TypeVarString, 0)
+	x := expression.DatumToConstant(types.NewStringDatum("x"), mysql.TypeVarString, 0)
+	isBare := func(e expression.Expression) bool {
+		sf, ok := e.(*expression.ScalarFunction)
+		return ok && sf.FuncName.L == expression.InternalFuncGeometryToBare
+	}
+
+	// The geometry is wrapped before the arguments are adapted, so the DECIMAL is cast once.
+	desc, err := NewAggFuncDesc(ctx, ast.AggFuncGroupConcat, []expression.Expression{d, g, sep}, false)
+	require.NoError(t, err)
+	cast, ok := desc.Args[0].(*expression.ScalarFunction)
+	require.True(t, ok)
+	require.Equal(t, ast.Cast, cast.FuncName.L)
+	require.Same(t, d, cast.GetArgs()[0])
+	require.True(t, isBare(desc.Args[1]))
+
+	// A function that can return its argument takes it stored, unless its result has another type.
+	for _, c := range []struct {
+		name string
+		args []expression.Expression
+		bare bool
+	}{
+		{ast.AggFuncFirstRow, []expression.Expression{g}, false},
+		{ast.AggFuncCount, []expression.Expression{g}, false},
+		{ast.AggFuncJsonArrayagg, []expression.Expression{g}, true},
+		{ast.WindowFuncLag, []expression.Expression{g, expression.NewOne(), g}, false},
+		{ast.WindowFuncLag, []expression.Expression{g, expression.NewOne(), x}, true},
+	} {
+		desc, err := newBaseFuncDesc(ctx, c.name, c.args)
+		require.NoError(t, err, c.name)
+		require.Equal(t, c.bare, isBare(desc.Args[0]), "%s %v", c.name, desc.Args)
+	}
+}

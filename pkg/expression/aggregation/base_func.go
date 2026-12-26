@@ -44,19 +44,30 @@ type baseFuncDesc struct {
 
 func newBaseFuncDesc(ctx expression.BuildContext, name string, args []expression.Expression) (baseFuncDesc, error) {
 	b := baseFuncDesc{Name: strings.ToLower(name), Args: args}
-	if err := b.TypeInfer(ctx); err != nil {
+	// A geometry argument is read as its bare value, except by COUNT, which reads no byte, and
+	// by the functions that can return it, which take it stored.
+	var storedArgs []expression.Expression
+	if slices.ContainsFunc(args, func(a expression.Expression) bool { return expression.IsGeometry(ctx.GetEvalCtx(), a) }) {
+		switch b.Name {
+		case ast.AggFuncCount, ast.AggFuncApproxCountDistinct:
+		case ast.AggFuncMax, ast.AggFuncMin, ast.AggFuncFirstRow, ast.WindowFuncFirstValue, ast.WindowFuncLastValue,
+			ast.WindowFuncNthValue, ast.WindowFuncLead, ast.WindowFuncLag:
+			storedArgs = slices.Clone(args)
+		default:
+			b.Args = slices.Clone(args)
+			if _, err := expression.WrapGeometryArgs(ctx, b.Name, b.Args); err != nil {
+				return b, err
+			}
+		}
+	}
+	if err := b.TypeInfer(ctx); err != nil || storedArgs == nil || b.RetTp.GetType() == mysql.TypeGeometry {
 		return b, err
 	}
-	// A geometry result takes stored arguments; COUNT reads no byte.
-	if b.RetTp.GetType() == mysql.TypeGeometry || b.Name == ast.AggFuncCount || b.Name == ast.AggFuncApproxCountDistinct ||
-		!slices.ContainsFunc(args, func(a expression.Expression) bool { return expression.IsGeometry(ctx.GetEvalCtx(), a) }) {
-		return b, nil
-	}
-	wrapped := slices.Clone(args)
-	if _, err := expression.WrapGeometryArgs(ctx, b.Name, wrapped); err != nil {
+	// Mixed with another type, as in LAG(g, 1, 'x'), the result takes the bare value.
+	b = baseFuncDesc{Name: b.Name, Args: storedArgs}
+	if _, err := expression.WrapGeometryArgs(ctx, b.Name, b.Args); err != nil {
 		return b, err
 	}
-	b = baseFuncDesc{Name: b.Name, Args: wrapped}
 	err := b.TypeInfer(ctx)
 	return b, err
 }

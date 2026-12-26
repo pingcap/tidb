@@ -1176,6 +1176,10 @@ func TestGeometryBytes(t *testing.T) {
 	// String functions and casts.
 	tk.MustQuery("select hex(cast(g as binary)), hex(concat(g, x'')), hex(substring(g, 1, 4)) from g where id = 1").
 		Check(testkit.Rows(p + " " + p + " 00000000"))
+	// Mixed with another type, a function that can return its argument reads the bare value.
+	tk.MustQuery("select hex(if(id > 0, g, 'x')), hex(coalesce(g, 0x00)) from g where id = 1").Check(testkit.Rows(p + " " + p))
+	tk.MustQuery("select hex(group_concat(g)) from g where id = 1").Check(testkit.Rows(p))
+	tk.MustQuery("select hex(lag(g, 0, 'x') over ()) from g where id = 1").Check(testkit.Rows(p))
 
 	// Union scan: rows written in the open transaction.
 	tk.MustExec("begin")
