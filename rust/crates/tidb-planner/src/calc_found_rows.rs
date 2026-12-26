@@ -116,7 +116,7 @@ impl FoundRowsPlacement {
     /// shape's error under `tidb_enable_noop_functions = OFF`.
     pub(crate) fn check_select(
         &self,
-        mode: NoopFuncsMode,
+        mode: impl FnOnce() -> NoopFuncsMode,
         stmt: &SelectStmt,
     ) -> Result<Option<UnsupportedCalcFoundRows>, PlanError> {
         // TABLE and VALUES also use SelectStmt, but never carry the modifier.
@@ -127,9 +127,9 @@ impl FoundRowsPlacement {
             return Err(cant_use_option_here());
         }
         if let Some(reason) = self.unsupported_reason {
-            return handle_unsupported_calc_found_rows(mode, not_supported_yet(reason)).map(Some);
+            return handle_unsupported_calc_found_rows(mode(), not_supported_yet(reason)).map(Some);
         }
-        check_found_rows_select(mode, stmt)
+        check_found_rows_select(mode(), stmt)
     }
 }
 
@@ -346,7 +346,7 @@ pub fn revalidate_sql_calc_found_rows(
         return Ok(());
     }
     if let Some(UnsupportedCalcFoundRows::Ignore(warning)) =
-        placement.check_select(ctx.noop_funcs_mode(), select)?
+        placement.check_select(|| ctx.noop_funcs_mode(), select)?
     {
         ctx.set_ignore_calc_found_rows();
         if let Some(warning) = warning {

@@ -66,7 +66,7 @@ pub struct JoinHints {
     pub select_offset: i32,
     /// Go `SessionVars.CurrentDB`, which `ExtractTableAlias` gives an alias
     /// whose names carry no database (a derived table's).
-    pub current_db: String,
+    pub current_db: tidb_ast::Name,
     /// Go `SessionVars.EnableAdvancedJoinHint`.
     pub advanced_join_hint: bool,
     /// Go `SessionVars.PlannerSelectBlockAsName`: each derived table's
@@ -123,7 +123,7 @@ impl JoinHints {
         drop(plan);
         hints.canonical = Some(canonical);
         hints.select_offset = select_offset;
-        hints.current_db = tidb_mysql::to_lowercase(current_db);
+        hints.current_db = tidb_ast::lower_name(current_db);
         hints.advanced_join_hint = advanced_join_hint;
         hints.block_as_names = block_as_names;
         hints
@@ -149,11 +149,11 @@ impl JoinHints {
 
     /// Go `ExtractTableAlias`'s database fallback: an alias whose names carry
     /// no database takes the session's current one.
-    pub fn alias_database(&self, alias: &HintedTable) -> String {
+    pub fn alias_database<'a>(&'a self, alias: &'a HintedTable) -> &'a str {
         if alias.db_name.is_empty() {
-            self.current_db.clone()
+            &self.current_db
         } else {
-            alias.db_name.clone()
+            &alias.db_name
         }
     }
 
@@ -166,7 +166,7 @@ impl JoinHints {
             // Go `ExtractTableAlias`: "if dbName.L == "" { dbName =
             // CurrentDB }", the database the hint's own table defaulted to.
             let table = tidb_hint::HintedTable {
-                database_name: self.alias_database(alias),
+                database_name: self.alias_database(alias).to_owned(),
                 table_name: alias.table_name.clone(),
                 select_offset: alias.select_offset,
                 ..tidb_hint::HintedTable::default()

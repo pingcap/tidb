@@ -192,7 +192,7 @@ pub fn plan_mview_complete_delta_apply(
         base: tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(&plan_ids, "MViewCompleteDeltaApply", 0),
         go_operator: "MViewCompleteDeltaApply".to_owned(),
         explain_info: Some(explain_info(&plan.diff)),
-        select_plan: Some(Box::new(source)),
+        select_plan: Some(source),
         ..Default::default()
     })))
 }
@@ -238,7 +238,7 @@ pub fn run_mview_complete_delta_apply(
     let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root_plan) = &mut root else {
         unreachable!("an MViewCompleteDeltaApply plan is a DML root")
     };
-    let physical = root_plan.select_plan.as_deref_mut().expect("the diff source");
+    let physical = root_plan.select_plan.as_mut().expect("the diff source");
 
     // Go `buildMViewCompleteDeltaApply`'s checks over the target.
     let (public_len, writable_len, target_types, caster) = match catalog.get_in(&plan.database, &plan.name) {

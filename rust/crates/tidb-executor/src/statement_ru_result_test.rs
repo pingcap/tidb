@@ -33,11 +33,11 @@ fn node(id: i32, tp: &str) -> BasePhysicalPlan {
 pub(crate) fn table_reader(reader_id: i32, scan_id: i32) -> PhysicalPlan {
     PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableReader {
         base: node(reader_id, "TableReader"),
-        table_plan: Some(Box::new(PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableScan {
+        table_plan: Some(PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableScan {
             base: node(scan_id, "TableFullScan"),
             store_type: StoreType::TiKv,
             ..Default::default()
-        })))),
+        }))),
         store_type: StoreType::TiKv,
         read_req_type: ReadReqType::Cop,
         ..Default::default()

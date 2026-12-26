@@ -4627,7 +4627,7 @@ pub(crate) struct StatementHandles {
     /// on a statement's first use and dropped when the session replaces an
     /// input: Go's statement reaches the same cells through the session, so
     /// one callback serves every statement.
-    pub(crate) builtin_function_usage_inc: std::sync::OnceLock<std::sync::Arc<dyn Fn(&str) + Send + Sync>>,
+    pub(crate) builtin_function_usage_inc: std::sync::OnceLock<std::sync::Arc<dyn Fn(&'static str) + Send + Sync>>,
     pub(crate) column_stats_usage: std::sync::OnceLock<Option<tidb_sessionctx::ColStatsUsageUpdater>>,
     pub(crate) tiflash_cluster: std::sync::OnceLock<Option<std::sync::Arc<dyn tidb_sessionctx::TiFlashClusterInfo>>>,
     /// The current database's name as the statement contexts share it.

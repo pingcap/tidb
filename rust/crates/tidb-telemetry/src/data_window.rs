@@ -104,18 +104,18 @@ pub struct TiFlashUsageData {
 /// Go `BuiltinFunctionsUsage`: scalar function signature name to usage
 /// count.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BuiltinFunctionsUsage(pub HashMap<String, u32>);
+pub struct BuiltinFunctionsUsage(pub HashMap<&'static str, u32>);
 
 impl BuiltinFunctionsUsage {
     /// Go `Inc`.
-    pub fn inc(&mut self, scalar_func_sig_name: &str) {
-        *self.0.entry(scalar_func_sig_name.to_owned()).or_insert(0) += 1;
+    pub fn inc(&mut self, scalar_func_sig_name: &'static str) {
+        *self.0.entry(scalar_func_sig_name).or_insert(0) += 1;
     }
 
     /// Go `Merge`.
     pub fn merge(&mut self, usage_data: &Self) {
         for (name, count) in &usage_data.0 {
-            *self.0.entry(name.clone()).or_insert(0) += count;
+            *self.0.entry(name).or_insert(0) += count;
         }
     }
 }

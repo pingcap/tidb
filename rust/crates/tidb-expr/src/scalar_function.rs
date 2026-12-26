@@ -770,7 +770,8 @@ impl ScalarFunction {
         // Go `newBaseBuiltinFuncWithFieldType`: the signature's charset and
         // collation are the wire type's.
         let mut info = CollationInfo::default();
-        info.set_charset_and_collation(ret_type.charset_name(), ret_type.collation_name());
+        let (charset, collation_name) = ret_type.charset_and_collation();
+        info.set_charset_and_collation(charset, collation_name);
         info.set_coercibility(collation.coer);
         Ok(Self::of_function(
             CiString::new(format!("sig_{:?}", builtin.signature())),

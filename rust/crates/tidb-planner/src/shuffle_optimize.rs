@@ -144,9 +144,13 @@ pub(crate) fn optimize_by_shuffle_in(
             concurrency = concurrency.min(ndv as usize);
         }
     }
-    let mut base = BasePhysicalPlan::new(allocator, "Shuffle", plan.query_block_offset());
-    base.base.set_stats_shared(plan.stats_shared().cloned());
-    base.set_children_req_props(vec![Some(PhysicalProperty::default())]);
+    let base = BasePhysicalPlan::init(
+        allocator,
+        "Shuffle",
+        plan.query_block_offset(),
+        plan.stats_shared().cloned(),
+        vec![Some(PhysicalProperty::default())],
+    );
     let shuffle = PhysicalPlan::Shuffle(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalShuffle {
         base,
         concurrency,

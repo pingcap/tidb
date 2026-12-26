@@ -558,6 +558,11 @@ impl crate::table_source::TableSource for PlannerCatalog {
         self.schema_meta_version
     }
 
+    fn known_without_masking_policies(&self) -> bool {
+        self.masking_policies.iter().all(|cache| cache.loaded_without_policies())
+            && self.mdl_policy_schemas.iter().all(|(_, source)| source.loaded_without_policies())
+    }
+
     fn masking_policy_by_table_column(
         &self,
         table_id: i64,

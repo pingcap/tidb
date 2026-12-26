@@ -237,7 +237,7 @@ impl Session {
     }
 
     /// Go `session.BuiltinFunctionUsageInc`.
-    pub fn builtin_function_usage_inc(&self, scalar_func_sig_name: &str) {
+    pub fn builtin_function_usage_inc(&self, scalar_func_sig_name: &'static str) {
         self.builtin_function_usage
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

@@ -69,7 +69,7 @@ pub fn gen_hints_from_physical_plan(
                 "ImportInto" => return Vec::new(),
                 _ => NodeType::Select,
             };
-            let Some(select) = dml.select_plan.as_deref() else {
+            let Some(select) = dml.select_plan.as_ref() else {
                 return Vec::new();
             };
             (select, node_type)
@@ -130,20 +130,20 @@ fn flatten<'a>(
     out.push((plan, store));
     match plan {
         PhysicalPlan::TableReader(reader) => {
-            if let Some(table_plan) = reader.table_plan.as_deref() {
+            if let Some(table_plan) = reader.table_plan.as_ref() {
                 flatten(table_plan, Store::of_reader(reader.store_type), out, ctes);
             }
         }
         PhysicalPlan::IndexReader(reader) => {
-            if let Some(index_plan) = reader.index_plan.as_deref() {
+            if let Some(index_plan) = reader.index_plan.as_ref() {
                 flatten(index_plan, Store::TiKv, out, ctes);
             }
         }
         PhysicalPlan::IndexLookUpReader(reader) => {
-            if let Some(index_plan) = reader.index_plan.as_deref() {
+            if let Some(index_plan) = reader.index_plan.as_ref() {
                 flatten(index_plan, Store::TiKv, out, ctes);
             }
-            if let Some(table_plan) = reader.table_plan.as_deref() {
+            if let Some(table_plan) = reader.table_plan.as_ref() {
                 flatten(table_plan, Store::TiKv, out, ctes);
             }
         }
@@ -151,7 +151,7 @@ fn flatten<'a>(
             for partial in &reader.partial_plans_raw {
                 flatten(partial, Store::TiKv, out, ctes);
             }
-            if let Some(table_plan) = reader.table_plan.as_deref() {
+            if let Some(table_plan) = reader.table_plan.as_ref() {
                 flatten(table_plan, Store::TiKv, out, ctes);
             }
         }
@@ -264,7 +264,7 @@ impl HintContext<'_> {
                 db: scan.db_name.to_string(),
                 table: self.table_display_name(scan.physical_table_id, scan.table_as_name.as_deref())?,
                 keep_order: scan.keep_order,
-                index_name: Some(scan.index_name.clone()),
+                index_name: Some(scan.index_name.to_string()),
                 table_id: scan.physical_table_id,
             }),
             _ => None,
@@ -296,7 +296,7 @@ impl HintContext<'_> {
                 }
             }
             PhysicalPlan::TableReader(reader) => {
-                let Some(table_scan) = reader.table_plan.as_deref().map(first_leaf) else {
+                let Some(table_scan) = reader.table_plan.as_ref().map(first_leaf) else {
                     return;
                 };
                 let Some(names) = self.scan_names(table_scan) else {
@@ -338,12 +338,12 @@ impl HintContext<'_> {
                 }
             }
             PhysicalPlan::IndexLookUpReader(reader) => {
-                if let Some(index_plan) = reader.index_plan.as_deref() {
+                if let Some(index_plan) = reader.index_plan.as_ref() {
                     self.push_index_reader_hints(first_leaf(index_plan), &qb_name, res);
                 }
             }
             PhysicalPlan::IndexReader(reader) => {
-                if let Some(index_plan) = reader.index_plan.as_deref() {
+                if let Some(index_plan) = reader.index_plan.as_ref() {
                     self.push_index_reader_hints(first_leaf(index_plan), &qb_name, res);
                 }
             }
@@ -633,9 +633,9 @@ impl HintContext<'_> {
             Some((names.db, names.table))
         };
         match plan {
-            PhysicalPlan::TableReader(reader) => leaf_names(reader.table_plan.as_deref()),
-            PhysicalPlan::IndexReader(reader) => leaf_names(reader.index_plan.as_deref()),
-            PhysicalPlan::IndexLookUpReader(reader) => leaf_names(reader.index_plan.as_deref()),
+            PhysicalPlan::TableReader(reader) => leaf_names(reader.table_plan.as_ref()),
+            PhysicalPlan::IndexReader(reader) => leaf_names(reader.index_plan.as_ref()),
+            PhysicalPlan::IndexLookUpReader(reader) => leaf_names(reader.index_plan.as_ref()),
             PhysicalPlan::Sort(_)
             | PhysicalPlan::Selection(_)
             | PhysicalPlan::UnionScan(_)

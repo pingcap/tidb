@@ -173,7 +173,7 @@ fn cached_plan_rebuilds_normal_and_reader_scan_trees_without_mutating_template()
     ].into();
     let table_reader = PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableReader {
         base: BasePhysicalPlan::with_id(2, "TableReader", 0),
-        table_plan: Some(Box::new(table_scan)),
+        table_plan: Some(table_scan),
         ..PhysicalTableReader::default()
     }));
 
@@ -186,7 +186,7 @@ fn cached_plan_rebuilds_normal_and_reader_scan_trees_without_mutating_template()
         dynamic_partition_access: None,
         cost_columns: Vec::new(),
         index_id: 2,
-        index_name: "idx_v".to_owned(),
+        index_name: "idx_v".into(),
         keep_order: false,
         desc: false,
         ranges: vec![point_range(0)].into(),
@@ -202,7 +202,7 @@ fn cached_plan_rebuilds_normal_and_reader_scan_trees_without_mutating_template()
     scan.idx_col_lens = vec![tidb_datatype::UNSPECIFIED_LENGTH];
     let index_reader = PhysicalPlan::IndexLookUpReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalIndexLookUpReader {
         base: BasePhysicalPlan::with_id(4, "IndexLookUp", 0),
-        index_plan: Some(Box::new(index_scan)),
+        index_plan: Some(index_scan),
         ..PhysicalIndexLookUpReader::default()
     }));
 
@@ -218,7 +218,7 @@ fn cached_plan_rebuilds_normal_and_reader_scan_trees_without_mutating_template()
     let PhysicalPlan::TableReader(original_reader) = &template.children()[0] else {
         panic!("table reader");
     };
-    let Some(original_scan) = original_reader.table_plan.as_deref() else {
+    let Some(original_scan) = original_reader.table_plan.as_ref() else {
         panic!("table scan");
     };
     let PhysicalPlan::TableScan(original_scan) = original_scan else {
@@ -231,7 +231,7 @@ fn cached_plan_rebuilds_normal_and_reader_scan_trees_without_mutating_template()
     };
     let PhysicalPlan::TableScan(rebuilt_scan) = rebuilt_reader
         .table_plan
-        .as_deref()
+        .as_ref()
         .expect("rebuilt table plan")
     else {
         panic!("table scan");
@@ -244,7 +244,7 @@ fn cached_plan_rebuilds_normal_and_reader_scan_trees_without_mutating_template()
     };
     let PhysicalPlan::IndexScan(rebuilt_index) = rebuilt_lookup
         .index_plan
-        .as_deref()
+        .as_ref()
         .expect("rebuilt index plan")
     else {
         panic!("index scan");
@@ -267,7 +267,7 @@ fn cached_index_lookup_rebuilds_only_gos_index_plan() {
     let lookup = PhysicalPlan::IndexLookUpReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalIndexLookUpReader {
         base: BasePhysicalPlan::with_id(900, "IndexLookUp", 0),
         index_plan: None,
-        table_plan: Some(Box::new(invalid_table_side)),
+        table_plan: Some(invalid_table_side),
         ..PhysicalIndexLookUpReader::default()
     }));
 
@@ -449,7 +449,7 @@ fn cached_plan_rebuilds_point_batch_index_merge_and_dml_owned_trees() {
         base: BasePhysicalPlan::with_id(14, "Update", 0),
         go_operator: "Update".to_owned(),
         explain_info: None,
-        select_plan: Some(Box::new(index_merge)),
+        select_plan: Some(index_merge),
         full_update_inner: None,
         update_expressions: Vec::new(),
         plan_id: 14,
@@ -466,7 +466,7 @@ fn cached_plan_rebuilds_point_batch_index_merge_and_dml_owned_trees() {
     let PhysicalPlan::Dml(dml) = rebuilt else {
         panic!("DML root");
     };
-    let PhysicalPlan::IndexMergeReader(index_merge) = *tidb_planner_core_operator_physicalop::PlanBox::into_inner(dml).select_plan.expect("select plan") else {
+    let PhysicalPlan::IndexMergeReader(index_merge) = tidb_planner_core_operator_physicalop::PlanBox::into_inner(dml).select_plan.expect("select plan") else {
         panic!("index merge");
     };
     let PhysicalPlan::PointGet(point) = &index_merge.partial_plans_raw[0] else {
@@ -744,7 +744,7 @@ fn cached_plan_rebuilds_index_join_range_and_updates_inner_reader() {
         base: BasePhysicalPlan::with_id(21, "IndexRangeScan", 0),
         physical_table_id: 2,
         index_id: 3,
-        index_name: "idx_probe".to_owned(),
+        index_name: "idx_probe".into(),
         ranges: vec![point_range(0)].into(),
         idx_cols: vec![index_column.clone()],
         idx_col_lens: vec![tidb_datatype::UNSPECIFIED_LENGTH],
@@ -752,7 +752,7 @@ fn cached_plan_rebuilds_index_join_range_and_updates_inner_reader() {
     }));
     let inner_reader = PhysicalPlan::IndexReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalIndexReader {
         base: BasePhysicalPlan::with_id(22, "IndexReader", 0),
-        index_plan: Some(Box::new(inner_scan)),
+        index_plan: Some(inner_scan),
         output_columns: Vec::new(),
         ..Default::default()
     }));
@@ -789,7 +789,7 @@ fn cached_plan_rebuilds_index_join_range_and_updates_inner_reader() {
     };
     let PhysicalPlan::IndexScan(inner_scan) = inner_reader
         .index_plan
-        .as_deref()
+        .as_ref()
         .expect("inner reader plan")
     else {
         panic!("inner index scan");
@@ -1113,7 +1113,7 @@ fn index_merge_resolve_indices_binds_virtual_columns_with_and_without_table_plan
                 .base_mut()
                 .base
                 .set_schema(Some(Schema::new(vec![dependency, generated])));
-            Box::new(table)
+            table
         });
         let mut reader = PhysicalPlan::IndexMergeReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalIndexMergeReader {
             base,
@@ -1125,7 +1125,7 @@ fn index_merge_resolve_indices_binds_virtual_columns_with_and_without_table_plan
         let PhysicalPlan::IndexMergeReader(reader) = &reader else {
             unreachable!();
         };
-        let source = reader.table_plan.as_deref().map_or_else(
+        let source = reader.table_plan.as_ref().map_or_else(
             || reader.base.base.schema().unwrap(),
             |plan| plan.schema().unwrap(),
         );
@@ -1158,7 +1158,7 @@ fn index_merge_resolve_indices_stops_before_partial_plans_on_table_error() {
     base.base.set_schema_shared(table.schema_shared().cloned());
     let mut reader = PhysicalPlan::IndexMergeReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalIndexMergeReader {
         base,
-        table_plan: Some(Box::new(table)),
+        table_plan: Some(table),
         partial_plans_raw: vec![partial],
         ..Default::default()
     }));
@@ -2108,7 +2108,7 @@ fn physical_correlated_rebind_reaches_readers_and_shares_one_outer_cell() {
     ].into();
     let mut inner = PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableReader {
         base: BasePhysicalPlan::with_id(1203, "TableReader", 0),
-        table_plan: Some(Box::new(inner_selection)),
+        table_plan: Some(inner_selection),
         ..PhysicalTableReader::default()
     }));
 
@@ -2802,8 +2802,8 @@ fn test_physical_cte_class_sharing() {
     assert!(Arc::ptr_eq(&class, &original.cte));
     assert!(Arc::ptr_eq(&class, &cloned.cte));
     assert!(!std::ptr::eq(
-        original.seed_plan.as_ref(),
-        cloned.seed_plan.as_ref()
+        original.seed_plan.base(),
+        cloned.seed_plan.base()
     ));
     // A cached plan can retain the complete class beyond the planning thread.
     let writer = class.clone();
@@ -2861,7 +2861,7 @@ fn test_physical_cte_class_sharing() {
     };
     assert!(Arc::ptr_eq(&class, &cloned.cte));
     assert!(!std::ptr::eq(
-        recursive.recur_plan.as_deref().unwrap(),
-        cloned.recur_plan.as_deref().unwrap(),
+        recursive.recur_plan.as_ref().unwrap(),
+        cloned.recur_plan.as_ref().unwrap(),
     ));
 }

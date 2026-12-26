@@ -528,7 +528,7 @@ impl IndexLookUpExecutor {
             index_types.push(FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
         }
         // Go `GetAvgTableRowSize`.
-        let avg_table_row_size = v.table_plan.as_deref().map_or(0.0, |plan| {
+        let avg_table_row_size = v.table_plan.as_ref().map_or(0.0, |plan| {
             plan.cop_avg_row_size(false, crate::builder_utils::enable_chunk_rpc(ctx))
         });
         let index_plan_ids: Arc<[isize]> = index_plans.iter().map(|plan| plan.id() as isize).collect();

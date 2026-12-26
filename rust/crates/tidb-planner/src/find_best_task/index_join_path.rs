@@ -947,7 +947,7 @@ fn split_idx_cols(path: &AccessPath) -> (Vec<Column>, Vec<i64>) {
 /// Go `indexJoinPathConstructResult`'s `eqUsedColsNDV`: read from the
 /// table's own statistics, unless they are pseudo.
 fn eq_used_cols_ndv(ds: &DataSource, idx_cols: &[Column], core: &IndexJoinPathCore, ctx: &DispatchContext<'_>) -> f64 {
-    ds.table_stats.as_ref().filter(|stats| stats.stats_version() != 0).map_or(0.0, |stats| {
+    ds.table_stats.as_deref().filter(|stats| stats.stats_version() != 0).map_or(0.0, |stats| {
         let columns = idx_cols
             .iter()
             .take(core.eq_used_cols_len)
@@ -985,7 +985,7 @@ fn get_index_candidate_for_index_join(
     (candidate.count_after_access_4_index_join, candidate.count_after_access_4_index_join_ok) =
         index_join_path_count_after_access_4_compare(
             candidate.count_after_access,
-            ds.table_stats.as_ref(),
+            ds.table_stats.as_deref(),
             path.full_idx_cols.as_deref().unwrap_or_default(),
             &path.const_cols,
             &core.idx_off2_key_off,
@@ -1019,7 +1019,7 @@ fn index_join_path_compare(
     if let (Some(current_candidate), Some(best_candidate)) = (&current.candidate, &best.candidate) {
         let table_pseudo = ds
             .table_stats
-            .as_ref()
+            .as_deref()
             .and_then(tidb_planner_property::stats_info::StatsInfo::hist_coll)
             .is_none_or(|hist| hist.pseudo);
         let comparison = compare_candidates(

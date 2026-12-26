@@ -1004,7 +1004,7 @@ pub fn cached_insert_expressions(
         let select = match physical {
             PhysicalPlan::Dml(root) => root
                 .select_plan
-                .as_deref()
+                .as_ref()
                 .and_then(PhysicalPlan::schema)
                 .zip(root.insert_select.as_ref()),
             _ => None,

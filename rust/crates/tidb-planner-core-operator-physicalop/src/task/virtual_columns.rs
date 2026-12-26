@@ -9,6 +9,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use tidb_hack::collect::CollectResults;
 use crate::PhysicalPlan;
 use tidb_planner_core_base::PlanError;
 
@@ -80,7 +81,7 @@ fn expand_scans(plan: &mut PhysicalPlan) -> Result<(), PlanError> {
                             )
                         })
                 })
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect_results()?;
             spec.columns = columns;
         }
         scan.base.base.set_schema(Some(schema));

@@ -24,6 +24,7 @@
 //! supported; this port's expression lowering decides from its pushdown
 //! catalog instead (register row X01), so the context carries no client.
 
+use tidb_hack::collect::CollectResults;
 use tidb_expr::expression::Expression;
 use tidb_expr::expr_to_pb::{self, PbConverter};
 use tidb_expr::schema::Schema;
@@ -484,7 +485,7 @@ impl crate::PhysicalIndexScan {
                 }
                 id => tidb_model::column::find_column_info_by_id(&table.columns, id).ok_or_else(|| no("column")),
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect_results()?;
         let pk_col_ids = if self.need_common_handle {
             tidb_table::tables::scan_from_infos::try_get_common_pk_column_ids(&table)
         } else {

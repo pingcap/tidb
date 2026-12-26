@@ -1081,7 +1081,7 @@ fn collect_mlog_scan_plan_ids(plan: &tidb_planner_core_operator_physicalop::Phys
             }
         }
         PhysicalPlan::TableReader(reader) => {
-            if let Some(pushed) = reader.table_plan.as_deref() {
+            if let Some(pushed) = reader.table_plan.as_ref() {
                 collect_mlog_scan_plan_ids(pushed, out);
             }
         }
@@ -2223,7 +2223,7 @@ pub trait MviewRefreshExec: MvSession {
             return None;
         }
         let mut scan_ids = Vec::new();
-        collect_mlog_scan_plan_ids(root.select_plan.as_deref()?, &mut scan_ids);
+        collect_mlog_scan_plan_ids(root.select_plan.as_ref()?, &mut scan_ids);
         if scan_ids.len() != 1 {
             return None;
         }

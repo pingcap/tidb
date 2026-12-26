@@ -933,7 +933,7 @@ pub(crate) struct FKCascadeExec {
     fk_updated_values_map: Vec<(Vec<u8>, UpdatedValuesCouple)>,
     stats: Option<FKCascadeRuntimeStats>,
     /// Go `FKCascade.CascadePlans`, collected for `EXPLAIN ANALYZE`.
-    cascade_plans: Vec<Box<PhysicalPlan>>,
+    cascade_plans: Vec<PhysicalPlan>,
 }
 
 pub(crate) use tidb_planner::dml_optimize::FKCascadeStmt;
@@ -1348,7 +1348,7 @@ fn handle_foreign_key_cascade(
             ctx.set_plans_fk_cascade(true);
             let planned = crate::driver::optimize_for_foreign_key_cascade(&crate::driver::planner_bridge::driver_hooks(catalog), &stmt, catalog, ctx, plan_ids);
             ctx.set_plans_fk_cascade(false);
-            let mut plan = Box::new(planned?);
+            let mut plan = planned?;
             let mut sub = crate::driver::run_fk_cascade(&stmt, &mut plan, catalog, ctx, batch.as_deref_mut());
             // Go: after the cascade executor's `Next`.
             if sub.is_ok()
@@ -1358,7 +1358,7 @@ fn handle_foreign_key_cascade(
                 sub = Err(DriverError::from(crate::ExecError::internal("handleForeignKeyCascadeError")));
             }
             let sub = sub?;
-            let PhysicalPlan::Dml(root) = &mut *plan else {
+            let PhysicalPlan::Dml(root) = &mut plan else {
                 unreachable!("a cascade statement plans a DML root");
             };
             let handled = handle_foreign_key_trigger(

@@ -18,7 +18,7 @@ mod json;
 mod memory;
 mod names;
 
-use tidb_charset::CharsetName;
+pub use tidb_charset::CharsetName;
 use tidb_goruntime::go_runtime::GoSharedSlice;
 use crate::EvalType;
 use tidb_charset::{Charset, Collation};
@@ -828,6 +828,12 @@ impl FieldType {
         &self.collation_name
     }
 
+    /// The charset and the collation names, for a type or an expression that
+    /// takes both: Go copies the two string headers.
+    pub fn charset_and_collation(&self) -> (&CharsetName, &CharsetName) {
+        (&self.charset_name, &self.collation_name)
+    }
+
     /// Replaces the field's registered collation.
     pub fn with_collation(mut self, collation: Collation) -> Self {
         self.collation = collation;
@@ -838,13 +844,13 @@ impl FieldType {
     }
 
     /// Mirrors `FieldType.SetCharset` and preserves source spelling.
-    pub fn with_charset_name(mut self, charset: impl AsRef<str>) -> Self {
+    pub fn with_charset_name(mut self, charset: impl Into<CharsetName>) -> Self {
         self.set_charset_name(charset);
         self
     }
 
     /// Mirrors `FieldType.SetCollate` and preserves source spelling.
-    pub fn with_collation_name(mut self, collation: impl AsRef<str>) -> Self {
+    pub fn with_collation_name(mut self, collation: impl Into<CharsetName>) -> Self {
         self.set_collation_name(collation);
         self
     }
@@ -1151,10 +1157,9 @@ impl FieldType {
     }
 
     /// Mirrors Go `FieldType.SetCharset`: sets the charset name.
-    pub fn set_charset_name(&mut self, charset: impl AsRef<str>) {
-        let charset = charset.as_ref();
-        self.named_charset = Charset::from_name(charset);
+    pub fn set_charset_name(&mut self, charset: impl Into<CharsetName>) {
         self.charset_name = charset.into();
+        self.named_charset = self.charset_name.charset();
     }
 
     /// Mirrors Go `FieldType.SetCollate`: sets the collation name.
@@ -1163,10 +1168,9 @@ impl FieldType {
     /// cache uses the same exact-name lookup and `utf8mb4_bin` fallback as
     /// Go's new-collation runtime; it must never normalize a spelling such as
     /// `BINARY` into a different source collation.
-    pub fn set_collation_name(&mut self, collation: impl AsRef<str>) {
-        let collation = collation.as_ref();
-        self.collation = tidb_charset::charset::exact_new_collation(collation).unwrap_or(tidb_charset::Collation::Utf8Mb4Bin);
+    pub fn set_collation_name(&mut self, collation: impl Into<CharsetName>) {
         self.collation_name = collation.into();
+        self.collation = self.collation_name.exact_collation().unwrap_or(tidb_charset::Collation::Utf8Mb4Bin);
     }
 
     /// Sets the collation from an already-resolved [`Collation`], refreshing

@@ -222,7 +222,7 @@ pub(crate) fn correlated_access_count_after_access(
     count_after_access: f64,
     access_columns: &[Column],
 ) -> f64 {
-    let Some(stats) = source.table_stats.as_ref() else {
+    let Some(stats) = source.table_stats.as_deref() else {
         return count_after_access;
     };
     let hist = stats.hist_coll();
@@ -281,7 +281,7 @@ pub(crate) fn derive_index_path_stats(
     let derived = if idx_cols.is_empty() {
         let realtime = source
             .table_stats
-            .as_ref()
+            .as_deref()
             .and_then(|stats| stats.hist_coll())
             .map_or(0.0, |hist| hist.realtime_count() as f64);
         tidb_stats::RowEstimate::new(realtime, 0.0, 0.0)
@@ -320,7 +320,7 @@ pub(crate) fn derive_index_path_stats(
                 );
             }
             if let (Some(filtered), Some(table)) =
-                (source.base.base.stats_info(), source.table_stats.as_ref())
+                (source.base.base.stats_info(), source.table_stats.as_deref())
             {
                 if estimate.est + tidb_planner_core_cost::TOLERANCE_FACTOR < filtered.row_count()
                     && super::index_merge::path_ranges_include_appended_handle(path)
@@ -598,7 +598,7 @@ pub(crate) fn fill_table_path(
     }
     let stats = source
         .table_stats
-        .as_ref()
+        .as_deref()
         .or_else(|| source.base.base.stats_info());
     let mut count_after_access = stats.map(|stats| stats.row_count());
     // Go `deriveCommonHandleTablePathStats`: with any condition, the PRIMARY
@@ -678,7 +678,7 @@ pub(crate) fn estimate_int_table_path(
 ) -> Result<f64, PlanError> {
     let Some(stats) = source
         .table_stats
-        .as_ref()
+        .as_deref()
         .or_else(|| source.base.base.stats_info())
     else {
         return Ok(path.ranges.len() as f64);

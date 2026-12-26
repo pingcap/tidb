@@ -106,13 +106,13 @@ fn physical_plan_cacheable(
         PhysicalPlan::TableScan(scan) if under_index_merge && scan.is_full_scan() => {
             return Err("IndexMerge plan with full-scan is un-cacheable".to_owned());
         }
-        PhysicalPlan::TableReader(reader) => reader.table_plan.as_deref().into_iter().collect(),
-        PhysicalPlan::IndexReader(reader) => reader.index_plan.as_deref().into_iter().collect(),
+        PhysicalPlan::TableReader(reader) => reader.table_plan.as_ref().into_iter().collect(),
+        PhysicalPlan::IndexReader(reader) => reader.index_plan.as_ref().into_iter().collect(),
         // Go deliberately checks only the index side of IndexLookUpReader.
         PhysicalPlan::IndexLookUpReader(reader) => {
-            reader.index_plan.as_deref().into_iter().collect()
+            reader.index_plan.as_ref().into_iter().collect()
         }
-        PhysicalPlan::Dml(dml) => dml.select_plan.as_deref().into_iter().collect(),
+        PhysicalPlan::Dml(dml) => dml.select_plan.as_ref().into_iter().collect(),
         _ => Vec::new(),
     };
 
@@ -206,7 +206,7 @@ pub fn is_plan_cacheable(
     context: PlanCacheabilityContext,
 ) -> Result<(), String> {
     let physical = match plan {
-        PhysicalPlan::Dml(dml) => match dml.select_plan.as_deref() {
+        PhysicalPlan::Dml(dml) => match dml.select_plan.as_ref() {
             Some(select) => select,
             None => return Ok(()),
         },
@@ -997,15 +997,15 @@ fn update_inner_scan_ranges(
             .is_some_and(|plan| update_inner_scan_ranges(plan, ranges, range_info)),
         PhysicalPlan::TableReader(reader) => reader
             .table_plan
-            .as_deref_mut()
+            .as_mut()
             .is_some_and(|plan| update_inner_scan_ranges(plan, ranges, range_info)),
         PhysicalPlan::IndexReader(reader) => reader
             .index_plan
-            .as_deref_mut()
+            .as_mut()
             .is_some_and(|plan| update_inner_scan_ranges(plan, ranges, range_info)),
         PhysicalPlan::IndexLookUpReader(reader) => reader
             .index_plan
-            .as_deref_mut()
+            .as_mut()
             .is_some_and(|plan| update_inner_scan_ranges(plan, ranges, range_info)),
         _ => false,
     }
@@ -1059,31 +1059,31 @@ pub fn rebuild_ranges_for_cached_plan(
     bind_plan_expressions(plan, context)?;
     match &mut *plan {
         PhysicalPlan::CTE(cte) => {
-            rebuild_ranges_for_cached_plan(cte.seed_plan.as_mut(), context)?;
-            if let Some(recursive) = cte.recur_plan.as_deref_mut() {
+            rebuild_ranges_for_cached_plan(&mut cte.seed_plan, context)?;
+            if let Some(recursive) = cte.recur_plan.as_mut() {
                 rebuild_ranges_for_cached_plan(recursive, context)?;
             }
         }
         PhysicalPlan::TableScan(scan) => rebuild_table_scan(scan, context)?,
         PhysicalPlan::IndexScan(scan) => rebuild_index_scan(scan, context)?,
         PhysicalPlan::TableReader(reader) => {
-            if let Some(table_plan) = reader.table_plan.as_deref_mut() {
+            if let Some(table_plan) = reader.table_plan.as_mut() {
                 rebuild_ranges_for_cached_plan(table_plan, context)?;
             }
         }
         PhysicalPlan::IndexReader(reader) => {
-            if let Some(index_plan) = reader.index_plan.as_deref_mut() {
+            if let Some(index_plan) = reader.index_plan.as_mut() {
                 rebuild_ranges_for_cached_plan(index_plan, context)?;
             }
         }
         PhysicalPlan::IndexLookUpReader(reader) => {
-            if let Some(index_plan) = reader.index_plan.as_deref_mut() {
+            if let Some(index_plan) = reader.index_plan.as_mut() {
                 rebuild_index_plans_head(index_plan, context)?;
             }
             // Go reads a parameter's value at evaluation time; this port
             // binds it into the expression, so the table side's Selection
             // needs the new value as much as the index side's ranges do.
-            if let Some(table_plan) = reader.table_plan.as_deref_mut() {
+            if let Some(table_plan) = reader.table_plan.as_mut() {
                 bind_subtree_expressions(table_plan, context)?;
             }
         }
@@ -1164,12 +1164,12 @@ pub fn rebuild_ranges_for_cached_plan(
             }
             // The final table plan's recheck Selection carries the same
             // parameters as the partials (`a = ? or b = 1`).
-            if let Some(table_plan) = reader.table_plan.as_deref_mut() {
+            if let Some(table_plan) = reader.table_plan.as_mut() {
                 bind_subtree_expressions(table_plan, context)?;
             }
         }
         PhysicalPlan::Dml(dml) => {
-            if let Some(select_plan) = dml.select_plan.as_deref_mut() {
+            if let Some(select_plan) = dml.select_plan.as_mut() {
                 rebuild_ranges_for_cached_plan(select_plan, context)?;
             }
         }

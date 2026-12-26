@@ -139,13 +139,13 @@ fn collect_actual_rows(
         collect_actual_rows(child, child_probes, stats, rows);
     }
     let pushed = match plan {
-        PhysicalPlan::TableReader(reader) => vec![reader.table_plan.as_deref()],
-        PhysicalPlan::IndexReader(reader) => vec![reader.index_plan.as_deref()],
-        PhysicalPlan::IndexLookUpReader(reader) => vec![reader.index_plan.as_deref(), reader.table_plan.as_deref()],
+        PhysicalPlan::TableReader(reader) => vec![reader.table_plan.as_ref()],
+        PhysicalPlan::IndexReader(reader) => vec![reader.index_plan.as_ref()],
+        PhysicalPlan::IndexLookUpReader(reader) => vec![reader.index_plan.as_ref(), reader.table_plan.as_ref()],
         PhysicalPlan::IndexMergeReader(reader) => {
-            reader.partial_plans_raw.iter().map(Some).chain([reader.table_plan.as_deref()]).collect()
+            reader.partial_plans_raw.iter().map(Some).chain([reader.table_plan.as_ref()]).collect()
         }
-        PhysicalPlan::ShuffleReceiver(receiver) => vec![Some(&*receiver.data_source)],
+        PhysicalPlan::ShuffleReceiver(receiver) => vec![Some(&receiver.data_source)],
         _ => Vec::new(),
     };
     for child in pushed.into_iter().flatten() {
@@ -179,7 +179,7 @@ impl TaskCoster for Ver2Coster {
                     // Go: "TiFlash can run cop task as well, check whether this
                     // cop task will run on TiKV or TiFlash."
                     let mut task_type = TaskType::CopSingleRead;
-                    if let Some(table) = cop.table_plan.as_deref() {
+                    if let Some(table) = cop.table_plan.as_ref() {
                         let mut leaf = table;
                         while let Some(child) = leaf.children().first() {
                             leaf = child;
@@ -602,7 +602,7 @@ impl Ver2Coster {
                 // divides the whole reader by `DistSQLScanConcurrency`.
                 let child_rows = reader
                     .table_plan
-                    .as_deref()
+                    .as_ref()
                     .map_or(rows, |plan| self.rows(plan));
                 let child_task_type =
                     if reader.store_type == tidb_kv::store_type::StoreType::TiFlash {
@@ -610,13 +610,13 @@ impl Ver2Coster {
                     } else {
                         TaskType::CopSingleRead
                     };
-                let inner = reader.table_plan.as_deref().map_or_else(
+                let inner = reader.table_plan.as_ref().map_or_else(
                     || tidb_planner_costusage::ZERO_COST_VER2,
                     |plan| self.price(plan, child_task_type),
                 );
                 let net_owner = if reader
                     .table_plan
-                    .as_deref()
+                    .as_ref()
                     .is_some_and(|plan| matches!(plan, PhysicalPlan::ExchangeSender(_)))
                 {
                     crate::plan_cost_ver2::NetOwner::TiDbToTiFlash
@@ -680,11 +680,11 @@ impl Ver2Coster {
             PhysicalPlan::IndexLookUpReader(reader) => {
                 let mut index_rows = reader
                     .index_plan
-                    .as_deref()
+                    .as_ref()
                     .map_or(rows, |plan| self.rows(plan));
                 let mut table_rows = reader
                     .table_plan
-                    .as_deref()
+                    .as_ref()
                     .map_or(rows, |plan| self.rows(plan));
                 if let Some(pushed) = &reader.pushed_limit {
                     // Go clamps both sides to the pushed count.
@@ -698,7 +698,7 @@ impl Ver2Coster {
                     crate::plan_cost_ver2::NetOwner::TiDbToTiKv,
                 );
 
-                let index_plan = reader.index_plan.as_deref();
+                let index_plan = reader.index_plan.as_ref();
                 let index_child = index_plan.map_or_else(
                     || tidb_planner_costusage::ZERO_COST_VER2,
                     |plan| self.price_with_scan_context(plan, TaskType::CopMultiRead, Some(false)),
@@ -721,7 +721,7 @@ impl Ver2Coster {
                     dist_concurrency,
                 );
 
-                let table_plan = reader.table_plan.as_deref();
+                let table_plan = reader.table_plan.as_ref();
                 let table_child = table_plan.map_or_else(
                     || tidb_planner_costusage::ZERO_COST_VER2,
                     |plan| self.price_with_scan_context(plan, TaskType::CopMultiRead, Some(true)),
@@ -792,9 +792,9 @@ impl Ver2Coster {
             PhysicalPlan::IndexReader(reader) => {
                 let child_rows = reader
                     .index_plan
-                    .as_deref()
+                    .as_ref()
                     .map_or(rows, |plan| self.rows(plan));
-                let inner = reader.index_plan.as_deref().map_or_else(
+                let inner = reader.index_plan.as_ref().map_or_else(
                     || tidb_planner_costusage::ZERO_COST_VER2,
                     |plan| self.price(plan, TaskType::CopSingleRead),
                 );
@@ -836,7 +836,7 @@ impl Ver2Coster {
                     .iter()
                     .map(|plan| side(plan, false))
                     .collect();
-                let table_side = reader.table_plan.as_deref().map(|plan| side(plan, true));
+                let table_side = reader.table_plan.as_ref().map(|plan| side(plan, true));
                 crate::plan_cost_ver2::index_merge_reader_cost(
                     self.cost_option(),
                     table_side.as_ref(),
@@ -1288,11 +1288,11 @@ impl Ver2Coster {
 /// build rows. A lookup's table side carries no ranges of its own.
 fn number_of_ranges(plan: &PhysicalPlan) -> usize {
     match plan {
-        PhysicalPlan::TableReader(reader) => reader.table_plan.as_deref().map_or(0, number_of_ranges),
-        PhysicalPlan::IndexReader(reader) => reader.index_plan.as_deref().map_or(0, number_of_ranges),
+        PhysicalPlan::TableReader(reader) => reader.table_plan.as_ref().map_or(0, number_of_ranges),
+        PhysicalPlan::IndexReader(reader) => reader.index_plan.as_ref().map_or(0, number_of_ranges),
         PhysicalPlan::IndexLookUpReader(reader) => {
-            reader.index_plan.as_deref().map_or(0, number_of_ranges)
-                + reader.table_plan.as_deref().map_or(0, number_of_ranges)
+            reader.index_plan.as_ref().map_or(0, number_of_ranges)
+                + reader.table_plan.as_ref().map_or(0, number_of_ranges)
         }
         PhysicalPlan::TableScan(scan) => scan.ranges.len(),
         PhysicalPlan::IndexScan(scan) => scan.ranges.len(),
@@ -1307,15 +1307,15 @@ fn number_of_ranges(plan: &PhysicalPlan) -> usize {
 fn plan_is_temporary(plan: &PhysicalPlan) -> bool {
     match plan {
         PhysicalPlan::TableReader(reader) => {
-            reader.table_plan.as_deref().is_some_and(plan_is_temporary)
+            reader.table_plan.as_ref().is_some_and(plan_is_temporary)
         }
         PhysicalPlan::IndexReader(reader) => {
-            reader.index_plan.as_deref().is_some_and(plan_is_temporary)
+            reader.index_plan.as_ref().is_some_and(plan_is_temporary)
         }
         PhysicalPlan::IndexLookUpReader(reader) => {
-            reader.table_plan.as_deref().is_some_and(plan_is_temporary)
+            reader.table_plan.as_ref().is_some_and(plan_is_temporary)
         }
-        PhysicalPlan::IndexMergeReader(reader) => match reader.table_plan.as_deref() {
+        PhysicalPlan::IndexMergeReader(reader) => match reader.table_plan.as_ref() {
             Some(table_plan) => plan_is_temporary(table_plan),
             None => reader
                 .partial_plans_raw
@@ -1381,13 +1381,13 @@ mod tests {
             ..Default::default()
         }));
         let plan = PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableReader {
-            table_plan: Some(Box::new(scan)),
+            table_plan: Some(scan),
             ..Default::default()
         }));
         let coster = Ver2Coster::default().with_explain_cache();
         let root_cost = coster.plan_cost(&plan, TaskType::Root, false).value();
         let PhysicalPlan::TableReader(reader) = &plan else { unreachable!() };
-        let scan = reader.table_plan.as_deref().unwrap();
+        let scan = reader.table_plan.as_ref().unwrap();
         let scan_key = std::ptr::from_ref(scan) as usize;
         let cached = coster.explain_costs.as_ref().unwrap().borrow()[&scan_key].value();
         assert_eq!(coster.plan_cost(scan, TaskType::Root, false).value(), cached);
@@ -1451,7 +1451,7 @@ mod tests {
         };
         let coster = Ver2Coster::default();
         let cop = Task::Cop(Box::new(tidb_planner_core_operator_physicalop::task::CopTask {
-            table_plan: Some(Box::new(scan())),
+            table_plan: Some(scan()),
             index_plan_finished: true,
             ..Default::default()
         }));
@@ -1486,31 +1486,31 @@ mod tests {
         }
         fn reader(index: PhysicalPlan, table: PhysicalPlan) -> PhysicalPlan {
             PhysicalPlan::IndexLookUpReader(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalIndexLookUpReader {
-                index_plan: Some(Box::new(index)),
-                table_plan: Some(Box::new(table)),
+                index_plan: Some(index),
+                table_plan: Some(table),
                 ..Default::default()
             }))
         }
         let coster = Ver2Coster::default();
         let cop = Task::Cop(Box::new(tidb_planner_core_operator_physicalop::task::CopTask {
-            index_plan: Some(Box::new(scan(true))),
-            table_plan: Some(Box::new(scan(false))),
+            index_plan: Some(scan(true)),
+            table_plan: Some(scan(false)),
             index_plan_finished: true,
             ..Default::default()
         }));
         coster.task_cost(&cop).unwrap();
         let Task::Cop(cop) = cop else { unreachable!() };
-        let table = *cop.table_plan.unwrap();
+        let table = cop.table_plan.unwrap();
         let task_priced = table.base().plan_cost_ver2.get().expect("priced by the task").value();
         let row_id_priced = coster.plan_cost(&scan(false), TaskType::CopMultiRead, true).value();
         assert_ne!(task_priced, row_id_priced);
 
-        let from_task = reader(*cop.index_plan.unwrap(), table);
+        let from_task = reader(cop.index_plan.unwrap(), table);
         let fresh = reader(scan(true), scan(false));
         let from_task_cost = coster.plan_cost(&from_task, TaskType::Root, false).value();
         let fresh_cost = coster.plan_cost(&fresh, TaskType::Root, false).value();
         let PhysicalPlan::IndexLookUpReader(built) = &from_task else { unreachable!() };
-        let table = built.table_plan.as_deref().unwrap();
+        let table = built.table_plan.as_ref().unwrap();
         assert_eq!(table.base().plan_cost_ver2.get().unwrap().value(), task_priced);
         assert_ne!(from_task_cost, fresh_cost);
     }
@@ -1525,7 +1525,7 @@ mod tests {
         assert!(partial_cost > 0.0 && table_cost > 0.0);
         let mut cop = tidb_planner_core_operator_physicalop::task::CopTask {
             idx_merge_part_plans: vec![partial.clone(), partial],
-            table_plan: Some(Box::new(table)),
+            table_plan: Some(table),
             ..Default::default()
         };
         // Go getTaskPlanCost handles a nil live plan as unfinished merge:
@@ -1572,10 +1572,10 @@ mod tests {
         )])));
         let cte = PhysicalPlan::CTE(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalCTE {
             base: cte_base,
-            seed_plan: Box::new(PhysicalPlan::TableDual(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableDual {
+            seed_plan: PhysicalPlan::TableDual(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableDual {
                 base: BasePhysicalPlan::new(&allocator, "TableDual", 0),
                 row_count: 0,
-            }))),
+            })),
             recur_plan: None,
 
             cte_as_name: String::new(),

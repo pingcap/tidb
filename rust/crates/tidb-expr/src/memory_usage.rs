@@ -30,14 +30,14 @@ use crate::scalar_function::ScalarFunction;
 use crate::schema::Schema;
 
 /// Go `emptyColumnSize` (`column.go:866`): `unsafe.Sizeof(Column{})`.
-pub const GO_EMPTY_COLUMN_SIZE: i64 = 160;
+pub const GO_EMPTY_COLUMN_SIZE: i64 = 168;
 /// Go `emptyConstantSize` (`constant.go:660`).
-pub const GO_EMPTY_CONSTANT_SIZE: i64 = 192;
+pub const GO_EMPTY_CONSTANT_SIZE: i64 = 200;
 /// Go `emptyScalarFunctionSize` (`scalar_function.go:956`).
-pub const GO_EMPTY_SCALAR_FUNCTION_SIZE: i64 = 104;
+pub const GO_EMPTY_SCALAR_FUNCTION_SIZE: i64 = 120;
 /// Go `emptyBaseBuiltinFunc` (`builtin.go:1080`): the builtin object every
 /// `ScalarFunction` owns and charges through `Function.MemoryUsage()`.
-pub const GO_EMPTY_BASE_BUILTIN_FUNC_SIZE: i64 = 152;
+pub const GO_EMPTY_BASE_BUILTIN_FUNC_SIZE: i64 = 160;
 /// Go `emptyLocalColumnPoolSize` (`builtin_vectorized.go:79`), the builtin's
 /// `bufAllocator`.
 pub const GO_EMPTY_LOCAL_COLUMN_POOL_SIZE: i64 = 40;

@@ -1756,7 +1756,7 @@ impl ColumnResolver for PlanScopeResolver<'_> {
         self.warning_context?.user_vars()
     }
 
-    fn builtin_function_usage_inc(&self, scalar_func_sig_name: &str) {
+    fn builtin_function_usage_inc(&self, scalar_func_sig_name: &'static str) {
         if let Some(context) = self.warning_context {
             context.builtin_function_usage_inc(scalar_func_sig_name);
         }
@@ -2178,7 +2178,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         }
     }
 
-    fn raise_mpp_warning(&self, message: &str) {
+    fn raise_mpp_warning(&self, message: std::fmt::Arguments<'_>) {
         if let Some(sink) = self.mpp_warning_sink {
             sink.raise_mpp_warning(message);
         }
@@ -3660,12 +3660,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// tableInfo.Name.L, "", authErr)` (`buildDataSource`), with the
     /// `ErrTableaccessDenied` error Go attaches when the session has a user.
     fn append_select_visit(&mut self, db_name: &str, table_name: &str) {
-        let table = tidb_mysql::to_lowercase(table_name);
+        let table = tidb_ast::lower_name(table_name);
         self.visit_info.push(visit_info::VisitInfo {
             privilege: tidb_mysql::SelectPriv,
-            database: tidb_mysql::to_lowercase(db_name),
+            database: tidb_ast::lower_name(db_name),
             table: table.clone(),
-            column: String::new(),
+            column: tidb_ast::Name::default(),
             error: visit_info::VisitAuthError::TableAccessDenied {
                 command: "SELECT",
                 table,
@@ -3682,12 +3682,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     fn append_lock_visit(&mut self, database: &str, table: &str) {
         self.visit_info.push(visit_info::VisitInfo {
             privilege: tidb_mysql::DeletePriv | tidb_mysql::UpdatePriv | tidb_mysql::LockTablesPriv,
-            database: database.to_owned(),
-            table: table.to_owned(),
-            column: String::new(),
+            database: database.into(),
+            table: table.into(),
+            column: tidb_ast::Name::default(),
             error: visit_info::VisitAuthError::TableAccessDenied {
                 command: "SELECT with locking clause",
-                table: table.to_owned(),
+                table: table.into(),
             },
             dynamic_privs: Vec::new(),
             dynamic_with_grant: false,
@@ -3867,8 +3867,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
                 ));
             }
-            [table] => (self.source.current_database().to_owned(), table.to_string()),
-            [db, table] => (db.to_string(), table.to_string()),
+            [table] => (tidb_ast::Name::from(self.source.current_database()), table.clone()),
+            [db, table] => (db.clone(), table.clone()),
             _ => {
                 return Err(PlanError::internal(format!(
                     "Unknown table '{}'",
@@ -3961,7 +3961,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             return Err(PlanError::from(
                 tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.fast_gen_by_args(&[
                     (tidb_hack::go_to_lower(&db_name)).into(),
-                    table_name.into(),
+                    table_name.as_str().into(),
                 ]),
             ));
         };
@@ -3985,7 +3985,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if self.is_create_view && table.is_local_temporary() {
             return Err(PlanError::from(
                 tidb_plannererrors::ERR_VIEW_SELECT_TEMPORARY_TABLE
-                    .gen_with_stack_by_args(&[(&table_name).into()]),
+                    .gen_with_stack_by_args(&[table_name.as_str().into()]),
             ));
         }
         // Go master 53dfbb9d6d: a table a view expands to is outside the
@@ -4149,64 +4149,39 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             }
         }
 
-        let mut columns = Vec::with_capacity(table.columns.len() + 2);
-        let mut schema_columns = Vec::with_capacity(table.columns.len() + 2);
-        let mut names = Vec::with_capacity(table.columns.len() + 2);
-        let handle_cols: Vec<Column>;
-        let handle_is_int: bool;
-
-        // The qualifiers every column's `FieldName` shares, built once: Go
-        // copies the same `CIStr` headers into each name.
+        // The columns and names every read of this table starts from, kept
+        // with the loaded table when this source lists exactly its public
+        // columns.
         let table_name = table.table_name();
-        let database_ident = IdentifierMetadata::new(&db_name);
-        let original_table_ident = IdentifierMetadata::new(&table_name);
-        let visible_table_ident = IdentifierMetadata::new(&visible_table);
-        // The loaded table's shared column types, when this source lists
-        // exactly its public columns (Go's columns point at them).
-        let shared_types = table
+        let loaded = table
             .table
             .as_ref()
-            .filter(|loaded| std::sync::Arc::ptr_eq(&loaded.shared_columns(), &table.columns))
-            .map(|loaded| loaded.public_column_types());
-        for (position, source_column) in table.columns.iter().enumerate() {
-            let info = source_column.read();
-            // Go `ColName: col.Name, OrigColName: col.Name`: the model's own
-            // `CIStr`, shared rather than lowered again.
-            let column_ident = IdentifierMetadata::from_names(
-                info.name.original_name(),
-                info.name.lowercase_name().clone(),
-            );
-            let name = FieldName {
-                names: FieldNameMetadata {
-                    database: database_ident.clone(),
-                    table: visible_table_ident.clone(),
-                    original_table: original_table_ident.clone(),
-                    column: column_ident.clone(),
-                    original_column: column_ident,
-                },
-                hidden: info.hidden,
-                not_explicit_usable: info.state != tidb_model::SchemaState::PUBLIC,
-                redundant: false,
-            };
-            let mut column = match shared_types.as_ref().and_then(|types| types.get(position)) {
-                Some(shared) => Column::new_shared(self.column_ids.alloc(), shared.clone()),
-                None => Column::new(self.column_ids.alloc(), info.field_type.clone()),
-            };
-            column.id = info.id;
-            // Go `buildDataSource` sets `Column.OrigName` from the PRE-alias
-            // `FieldName` (`logical_plan_builder.go:5259`) and
-            // `buildResultSetNode` renames only the OUTPUT `FieldName` to the
-            // table alias (`:518-522`). A base-table column therefore keeps
-            // `db.table.column` with the ORIGINAL table name, which is what
-            // expression text and explain render.
-            column.orig_name = name.original_display_name();
-            column.is_hidden = info.hidden;
-            drop(info);
-            // Go `ds.Columns = append(ds.Columns, col.ToInfo())`.
-            columns.push(source_column.info.clone());
-            schema_columns.push(column);
-            names.push(name);
+            .filter(|loaded| std::sync::Arc::ptr_eq(&loaded.shared_columns(), &table.columns));
+        let built;
+        let source_columns = match loaded
+            .map(|loaded| loaded.source_columns(|| build_source_columns(table, &db_name, &table_name)))
+            .filter(|kept| kept.database == *db_name && kept.table == *table_name)
+        {
+            Some(kept) => kept,
+            None => {
+                built = build_source_columns(table, &db_name, &table_name);
+                &built
+            }
+        };
+        let mut schema_columns = source_columns.columns.clone();
+        for column in &mut schema_columns {
+            column.unique_id = self.column_ids.alloc();
         }
+        let names = if *visible_table == *table_name {
+            std::sync::Arc::clone(&source_columns.names)
+        } else {
+            let visible_table_ident = IdentifierMetadata::new(&visible_table);
+            let mut names = Vec::clone(&source_columns.names);
+            for name in &mut names {
+                name.names.table.clone_from(&visible_table_ident);
+            }
+            std::sync::Arc::new(names)
+        };
 
         // Go rewrites every virtual generated expression after the complete
         // DataSource schema exists, in the reading statement's expression
@@ -4231,12 +4206,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // (`ExtractDependentColumns` follows it); a generated column
             // reads only earlier ones, so rewriting in offset order over the
             // schema built so far gives every reference its expression.
-            let mut generated_schema = Schema::new(schema_columns.clone());
+            let stored = table.columns.len();
+            let mut generated_schema = Schema::new(schema_columns[..stored].to_vec());
             let no_markers = BTreeMap::new();
             for (offset, expression) in generated_expressions {
                 let original = self.allow_build_cast_array.replace(true);
                 let expression =
-                    self.rewrite_scalar(&expression, &generated_schema, &names, &no_markers);
+                    self.rewrite_scalar(&expression, &generated_schema, &names[..stored], &no_markers);
                 self.allow_build_cast_array.set(original);
                 let expression = Some(Box::new(expression?));
                 generated_schema.columns[offset].virtual_expr.clone_from(&expression);
@@ -4244,77 +4220,22 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             }
         }
 
-        // `:5221` "We append an extra handle column to the schema when the
-        // handle column is not the primary key."
         let handle_col_offsets = table.handle_col_offsets();
-        if handle_col_offsets.is_empty() && table.is_cluster_table {
+        let (handle_cols, handle_is_int): (Vec<Column>, bool) = if let Some(extra) = source_columns.extra_handle {
+            (vec![schema_columns[extra].clone()], true)
+        } else if handle_col_offsets.is_empty() {
             // "Cluster tables are memory tables that don't support
             // ExtraHandleID": `ds.HandleCols` stays nil.
-            handle_cols = Vec::new();
-            handle_is_int = true;
-        } else if handle_col_offsets.is_empty() {
-            let mut ret_type = FieldType::new(FieldTypeCode::LongLong);
-            ret_type
-                .set_flag(ret_type.flags() | FieldTypeFlags::NOT_NULL | FieldTypeFlags::PRI_KEY);
-            let mut extra = Column::new(self.column_ids.alloc(), ret_type);
-            extra.id = EXTRA_HANDLE_ID;
-            let name = self.table_field_name(
-                &db_name,
-                &table_name,
-                &visible_table,
-                EXTRA_HANDLE_NAME,
-                false,
-                false,
-            );
-            // Go `NewExtraHandleSchemaCol`: `OrigName` is `db.table.col` with
-            // the ORIGINAL table name, as for every other base-table column.
-            extra.orig_name = name.original_display_name();
-            // Go's `types.FieldName` for the extra handle names no
-            // `OrigTblName`.
-            let mut name = name;
-            name.names.original_table = IdentifierMetadata::default();
-            handle_cols = vec![extra.clone()];
-            handle_is_int = true;
-            columns.push(tidb_model::GoShared::new(
-                tidb_model::ColumnInfo::new_extra_handle_col_info(),
-            ));
-            schema_columns.push(extra);
-            names.push(name);
+            (Vec::new(), true)
         } else {
-            handle_cols = handle_col_offsets
-                .iter()
-                .filter_map(|offset| schema_columns.get(*offset).cloned())
-                .collect();
-            handle_is_int = table.handle_is_int();
-        }
-
-        // `:5244` the extra commit-ts column, appended for every non-cluster
-        // table. `unfoldWildStar` (`:4115`) excludes it by column ID, which
-        // [`Self::unfold_wild_star`] reproduces.
-        if !table.is_cluster_table {
-            let mut commit_ts_type = FieldType::new(FieldTypeCode::LongLong);
-            commit_ts_type.set_flag(commit_ts_type.flags() | FieldTypeFlags::UNSIGNED);
-            let mut commit_ts = Column::new(self.column_ids.alloc(), commit_ts_type);
-            commit_ts.id = EXTRA_COMMIT_TS_ID;
-            let commit_ts_name = self.table_field_name(
-                &db_name,
-                &table_name,
-                &visible_table,
-                EXTRA_COMMIT_TS_NAME,
-                false,
-                false,
-            );
-            commit_ts.orig_name = commit_ts_name.original_display_name();
-            // Go's `types.FieldName` for the commit ts names no
-            // `OrigTblName`.
-            let mut commit_ts_name = commit_ts_name;
-            commit_ts_name.names.original_table = IdentifierMetadata::default();
-            columns.push(tidb_model::GoShared::new(
-                tidb_model::ColumnInfo::new_extra_commit_ts_col_info(),
-            ));
-            schema_columns.push(commit_ts);
-            names.push(commit_ts_name);
-        }
+            (
+                handle_col_offsets
+                    .iter()
+                    .filter_map(|offset| schema_columns.get(*offset).cloned())
+                    .collect(),
+                table.handle_is_int(),
+            )
+        };
 
         // Go keeps `DataSource.TblCols` unchanged when `PruneColumns`
         // narrows `Schema`/`Columns`; physical table-scan cost is based on
@@ -4378,12 +4299,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             table_info: table.table_info.clone(),
             table: table.table.clone(),
             table_as_name: as_name.as_deref().map(tidb_ast::Name::from),
-            db_name: db_name.into(),
+            db_name,
             physical_table_id: table.physical_table_id,
             sample_info,
             partition_def_idx: table.partition_def_idx,
             partition_names: table_ref.partitions.clone(),
-            columns,
+            columns: source_columns.infos.clone(),
             table_columns: std::sync::Arc::new(table_columns),
             is_cluster_table: table.is_cluster_table,
             handle_cols,
@@ -4407,11 +4328,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // replica (a hypothetical one is available) blocks enforced MPP.
         match &table.tiflash_replica() {
             _ if hypo_tiflash_replica => {}
-            None => self.raise_mpp_warning(&format!(
+            None => self.raise_mpp_warning(format_args!(
                 "MPP mode may be blocked because there aren't tiflash replicas of table `{}`.",
                 table.table_name()
             )),
-            Some(replica) if !replica.available => self.raise_mpp_warning(&format!(
+            Some(replica) if !replica.available => self.raise_mpp_warning(format_args!(
                 "MPP mode may be blocked because tiflash replicas of table `{}` not ready.",
                 table.table_name()
             )),
@@ -4534,7 +4455,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .base
             .base
             .set_schema(Some(Schema::new(schema_columns)));
-        data_source.base.base.set_output_names(names);
+        data_source.base.base.set_output_names_shared(Some(names));
         data_source.initialize_index_columns();
 
         // boundary: `tableInfo.IsView()` / `IsSequence()` (`:5047`, `:5081`)
@@ -4710,7 +4631,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if let Some(hinted) = plan_hints.prefer_tikv(Some(&table)) {
             if data_source.all_possible_access_paths.iter().any(|path| !path.is_tiflash_path()) {
                 data_source.prefer_store_type |= PREFER_TIKV;
-                self.raise_mpp_warning(&format!(
+                self.raise_mpp_warning(format_args!(
                     "MPP mode may be blocked because you have set a hint to read table `{}` from TiKV.",
                     hinted.table_name
                 ));
@@ -4793,29 +4714,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let tbl_info = table.table_info.clone()?;
         let idx_info = tidb_table::tables::scan_from_infos::find_primary_index(&tbl_info.read())?;
         Some(HandleCols::Common(CommonHandleCols { tbl_info, idx_info, columns: handle_cols.to_vec() }))
-    }
-
-    fn table_field_name(
-        &self,
-        db_name: &str,
-        original_table: &str,
-        visible_table: &str,
-        column_name: &str,
-        not_explicit_usable: bool,
-        hidden: bool,
-    ) -> FieldName {
-        FieldName {
-            names: FieldNameMetadata {
-                database: IdentifierMetadata::new(db_name),
-                table: IdentifierMetadata::new(visible_table),
-                original_table: IdentifierMetadata::new(original_table),
-                column: IdentifierMetadata::new(column_name),
-                original_column: IdentifierMetadata::new(column_name),
-            },
-            hidden,
-            not_explicit_usable,
-            redundant: false,
-        }
     }
 
     /// Go `buildResultSetNode(ctx, node, isCTE)`
@@ -6786,5 +6684,138 @@ impl<S: TableSource> PlanBuilder<'_, S, tidb_sessionctx::StmtContext> {
         self.init_session_vars();
         self.resolve_names_only = true;
         self
+    }
+}
+
+/// The `types.FieldName` of one column of a table read.
+fn table_field_name(
+    db_name: &str,
+    original_table: &str,
+    visible_table: &str,
+    column_name: &str,
+    not_explicit_usable: bool,
+    hidden: bool,
+) -> FieldName {
+    FieldName {
+        names: FieldNameMetadata {
+            database: IdentifierMetadata::new(db_name),
+            table: IdentifierMetadata::new(visible_table),
+            original_table: IdentifierMetadata::new(original_table),
+            column: IdentifierMetadata::new(column_name),
+            original_column: IdentifierMetadata::new(column_name),
+        },
+        hidden,
+        not_explicit_usable,
+        redundant: false,
+    }
+}
+
+/// The columns of Go `buildDataSource`'s `DataSource` over `table`, read
+/// under the table's own name: the stored ones, the extra handle of a table
+/// without a handle column and the extra commit ts. Every read of the table
+/// starts from these; what a statement adds is each column's `UniqueID`, the
+/// table's alias and the virtual columns' expressions.
+fn build_source_columns(
+    table: &tidb_infoschema::table_source::SourceTable,
+    db_name: &str,
+    table_name: &str,
+) -> tidb_table::tables::SourceColumns {
+    let capacity = table.columns.len() + 2;
+    let mut infos = Vec::with_capacity(capacity);
+    let mut columns = Vec::with_capacity(capacity);
+    let mut names = Vec::with_capacity(capacity);
+    // The qualifiers every column's `FieldName` shares, built once: Go
+    // copies the same `CIStr` headers into each name.
+    let database_ident = IdentifierMetadata::new(db_name);
+    let table_ident = IdentifierMetadata::new(table_name);
+    // The loaded table's shared column types, when this source lists exactly
+    // its public columns (Go's columns point at them).
+    let shared_types = table
+        .table
+        .as_ref()
+        .filter(|loaded| std::sync::Arc::ptr_eq(&loaded.shared_columns(), &table.columns))
+        .map(|loaded| loaded.public_column_types());
+    for (position, source_column) in table.columns.iter().enumerate() {
+        let info = source_column.read();
+        // Go `ColName: col.Name, OrigColName: col.Name`: the model's own
+        // `CIStr`, shared rather than lowered again.
+        let column_ident =
+            IdentifierMetadata::from_names(info.name.original_name(), info.name.lowercase_name().clone());
+        let name = FieldName {
+            names: FieldNameMetadata {
+                database: database_ident.clone(),
+                table: table_ident.clone(),
+                original_table: table_ident.clone(),
+                column: column_ident.clone(),
+                original_column: column_ident,
+            },
+            hidden: info.hidden,
+            not_explicit_usable: info.state != tidb_model::SchemaState::PUBLIC,
+            redundant: false,
+        };
+        let mut column = match shared_types.as_ref().and_then(|types| types.get(position)) {
+            Some(shared) => Column::new_shared(0, shared.clone()),
+            None => Column::new(0, info.field_type.clone()),
+        };
+        column.id = info.id;
+        // Go `buildDataSource` sets `Column.OrigName` from the PRE-alias
+        // `FieldName` (`logical_plan_builder.go:5259`) and
+        // `buildResultSetNode` renames only the OUTPUT `FieldName` to the
+        // table alias (`:518-522`). A base-table column therefore keeps
+        // `db.table.column` with the ORIGINAL table name, which is what
+        // expression text and explain render.
+        column.orig_name = name.original_display_name();
+        column.is_hidden = info.hidden;
+        drop(info);
+        // Go `ds.Columns = append(ds.Columns, col.ToInfo())`.
+        infos.push(source_column.info.clone());
+        columns.push(column);
+        names.push(name);
+    }
+    // An extra column's `types.FieldName` names no `OrigTblName`, while its
+    // `OrigName` is `db.table.col` as for every other base-table column (Go
+    // `NewExtraHandleSchemaCol`).
+    let mut push_extra = |id: i64, name: &str, flags: u32, info: tidb_model::ColumnInfo| {
+        let mut ret_type = FieldType::new(FieldTypeCode::LongLong);
+        ret_type.set_flag(ret_type.flags() | flags);
+        let mut column = Column::new(0, ret_type);
+        column.id = id;
+        let mut name = table_field_name(db_name, table_name, table_name, name, false, false);
+        column.orig_name = name.original_display_name();
+        name.names.original_table = IdentifierMetadata::default();
+        infos.push(tidb_model::GoShared::new(info));
+        columns.push(column);
+        names.push(name);
+        columns.len() - 1
+    };
+    // `:5221` "We append an extra handle column to the schema when the
+    // handle column is not the primary key." "Cluster tables are memory
+    // tables that don't support ExtraHandleID."
+    let extra_handle = (table.handle_col_offsets().is_empty() && !table.is_cluster_table).then(|| {
+        push_extra(
+            EXTRA_HANDLE_ID,
+            EXTRA_HANDLE_NAME,
+            FieldTypeFlags::NOT_NULL | FieldTypeFlags::PRI_KEY,
+            tidb_model::ColumnInfo::new_extra_handle_col_info(),
+        )
+    });
+    // `:5244` the extra commit-ts column, appended for every non-cluster
+    // table. `unfoldWildStar` (`:4115`) excludes it by column ID, which
+    // `unfold_wild_star` reproduces.
+    if !table.is_cluster_table {
+        push_extra(
+            EXTRA_COMMIT_TS_ID,
+            EXTRA_COMMIT_TS_NAME,
+            FieldTypeFlags::UNSIGNED,
+            tidb_model::ColumnInfo::new_extra_commit_ts_col_info(),
+        );
+    }
+    tidb_table::tables::SourceColumns {
+        database: db_name.into(),
+        table: table_name.into(),
+        infos: infos.into(),
+        columns,
+        names: std::sync::Arc::new(names),
+        extra_handle,
     }
 }

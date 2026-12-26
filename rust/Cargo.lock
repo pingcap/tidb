@@ -11950,6 +11950,7 @@ dependencies = [
  "tidb-expression-aggregation",
  "tidb-failpoint",
  "tidb-goruntime",
+ "tidb-hack",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -11994,7 +11995,10 @@ dependencies = [
 name = "tidb-planner-core-access"
 version = "0.0.0"
 dependencies = [
+ "tidb-ast",
  "tidb-dev-unify",
+ "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-proto",
 ]

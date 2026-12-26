@@ -22,6 +22,7 @@ use crate::find_best_task::coster::Ver2Coster;
 use prost::Message;
 use tidb_hack::GoToLower;
 use tidb_infoschema::SessionExtendedInfoSchema;
+use tidb_ast::Name;
 use tidb_planner_core_access::{AccessObject, IndexAccess, OtherAccessObject, ScanAccessObject};
 use tidb_planner_core_operator_physicalop::{PhysicalPlan, RedactMode};
 use tidb_proto::tipb::{ExplainData, ExplainOperator as PbExplainOperator, OperatorLabel};
@@ -713,30 +714,82 @@ fn table_name(catalog: &SessionExtendedInfoSchema, table_id: i64, alias: Option<
     )
 }
 
+/// The database, table and partition of Go `PhysicalTableScan.AccessObject`
+/// and `PhysicalIndexScan.AccessObject`: what the scan itself holds.
+/// `partition` is the partition a static-prune scan reads.
+fn scan_access(
+    db_name: &Name,
+    table: Option<&tidb_model::GoShared<tidb_model::TableInfo>>,
+    alias: Option<&Name>,
+    partition: Option<i64>,
+) -> ScanAccessObject {
+    let table = table.map(tidb_model::GoShared::read);
+    let name = alias.filter(|alias| !alias.is_empty()).cloned();
+    ScanAccessObject {
+        database: db_name.clone(),
+        table: name
+            .or_else(|| table.as_ref().map(|table| table.name.original_name()))
+            .unwrap_or_default(),
+        partitions: partition
+            .and_then(|id| {
+                let info = table.as_ref()?.get_partition_info()?;
+                let name = info.read().get_name_by_id(id);
+                Some(name.into())
+            })
+            .into_iter()
+            .collect(),
+        ..ScanAccessObject::default()
+    }
+}
+
+/// The index a scan of `table` names (Go `PhysicalIndexScan.AccessObject`
+/// and `PhysicalTableScan.AccessObject`'s `UsedColumnarIndexes` loop): a
+/// hidden column prints the expression it is generated from.
+fn scanned_index_access(table: Option<&tidb_model::TableInfo>, index: &tidb_model::IndexInfo) -> IndexAccess {
+    IndexAccess {
+        name: index.name.original_name(),
+        cols: (0..index.columns.len())
+            .filter_map(|position| index.columns.get(position))
+            .map(|idx_col| {
+                let idx_col = idx_col.read();
+                table
+                    .and_then(|table| table.columns.get(idx_col.offset as usize))
+                    .and_then(|tbl_col| {
+                        let tbl_col = tbl_col.read();
+                        tbl_col.hidden.then(|| tbl_col.generated_expr_string.as_str().into())
+                    })
+                    .unwrap_or_else(|| idx_col.name.original_name())
+            })
+            .collect(),
+        is_clustered_index: false,
+    }
+}
+
 fn table_access(
     catalog: &SessionExtendedInfoSchema,
     table_id: i64,
-    alias: Option<&str>,
 ) -> ScanAccessObject {
+    let found = catalog.table_by_id(table_id);
     let mut access = ScanAccessObject {
-        database: catalog
-            .physical_kv_table_database_by_id(table_id)
-            .unwrap_or_default()
-            .to_owned(),
-        table: table_name(catalog, table_id, alias),
+        database: found
+            .and_then(|(database, _)| catalog.database_name(database))
+            .unwrap_or_default(),
+        table: found.map_or_else(
+            || table_id.to_string().into(),
+            |(_, table)| table.read_meta().name.original_name(),
+        ),
         ..ScanAccessObject::default()
     };
-    if let Some(table) = catalog.physical_kv_table_by_id(table_id) {
-        if let Some(name) = table.read_meta().get_partition_info().and_then(|pi| {
-            pi.read()
+    if let Some(partition) = found.and_then(|(_, table)| table.read_meta().get_partition_info()) {
+        let partition = partition.read();
+        access.partitions.extend(
+            partition
                 .definitions
                 .snapshot()
-                .into_iter()
+                .iter()
                 .find(|definition| definition.id == table_id)
-                .map(|definition| definition.name.original().to_owned())
-        }) {
-            access.partitions.push(name);
-        }
+                .map(|definition| definition.name.original_name()),
+        );
     }
     access
 }
@@ -745,54 +798,33 @@ fn index_access(
     catalog: &SessionExtendedInfoSchema,
     hypo_indexes: Option<&tidb_variable::hypo_index::HypoIndexes>,
     table_id: i64,
-    alias: Option<&str>,
     index_id: i64,
-    index_name: Option<&str>,
 ) -> ScanAccessObject {
-    let mut table_access = table_access(catalog, table_id, alias);
-    let Some(table) = catalog.physical_kv_table_by_id(table_id) else {
-        if let Some(name) = index_name {
-            table_access.indexes.push(IndexAccess {
-                name: name.to_owned(),
-                ..IndexAccess::default()
-            });
-        }
-        return table_access;
-    };
+    let mut table_access = table_access(catalog, table_id);
+    let table = catalog.table_by_id(table_id).map(|(_, table)| &**table);
     // Go prints the plan's own `p.Index`, which for an EXPLAIN may be one of
     // the session's hypothetical indexes rather than one the table stores.
-    let hypo_index = || {
-        let database = catalog.physical_kv_table_database_by_id(table_id)?;
-        tidb_table::tables::hypo_kv_indexes(hypo_indexes?, &database, &table)
+    let hypo_index = |table: &tidb_table::tables::TableCommon| {
+        tidb_table::tables::hypo_kv_indexes(hypo_indexes?, &table_access.database, table)
             .into_iter()
             .find(|index| index.read().id == index_id)
     };
     // The plan's index, visible or not: `tidb_opt_use_invisible_indexes`
     // lets a plan read an invisible one.
-    let Some(index) = table
-        .indexes()
-        .iter()
-        .find(|index| index.read().id == index_id)
-        .cloned()
-        .or_else(hypo_index)
+    let stored = table.and_then(|table| table.indexes().iter().find(|index| index.read().id == index_id));
+    let Some((table, index)) =
+        table.and_then(|table| Some((table, stored.cloned().or_else(|| hypo_index(table))?)))
     else {
-        if let Some(name) = index_name {
-            table_access.indexes.push(IndexAccess {
-                name: name.to_owned(),
-                ..IndexAccess::default()
-            });
-        }
         return table_access;
     };
     // A hypothetical index's parts name the columns of the table EXPLAIN
     // planned (Go `GetHypoIndexTableInfo`, c09f6278deb).
-    let hypo_table = (!table.indexes().iter().any(|stored| stored.read().id == index_id))
-        .then(|| {
-            let database = catalog.physical_kv_table_database_by_id(table_id)?;
-            tidb_table::tables::hypo_table(hypo_indexes?, &database, &table)
-        })
-        .flatten();
-    let table: &tidb_table::tables::TableCommon = hypo_table.as_ref().unwrap_or(&table);
+    let hypo_table = if stored.is_none() {
+        hypo_indexes.and_then(|hypo| tidb_table::tables::hypo_table(hypo, &table_access.database, table))
+    } else {
+        None
+    };
+    let table = hypo_table.as_ref().unwrap_or(table);
     // Go `PhysicalIndexScan.AccessObject`: a hidden expression-index column
     // prints its `GeneratedExprString`.
     let cols = index
@@ -800,12 +832,12 @@ fn index_access(
         .iter()
         .filter_map(|offset| table.columns().get(*offset).map(|column| (*offset, column)))
         .map(|(offset, column)| match &column.generated {
-            Some(generated) if table.is_hidden(offset) => generated.expr_text.clone(),
-            _ => column.read().name.original().to_owned(),
+            Some(generated) if table.is_hidden(offset) => generated.expr_text.as_str().into(),
+            _ => column.read().name.original_name(),
         })
         .collect();
     table_access.indexes.push(IndexAccess {
-        name: index.read().name.original().to_owned(),
+        name: index.read().name.original_name(),
         cols,
         is_clustered_index: false,
     });
@@ -819,10 +851,10 @@ fn point_access(
     index_id: Option<i64>,
 ) -> ScanAccessObject {
     match index_id {
-        Some(index_id) => index_access(catalog, hypo_indexes, table_id, None, index_id, None),
+        Some(index_id) => index_access(catalog, hypo_indexes, table_id, index_id),
         None => {
-            let mut access = table_access(catalog, table_id, None);
-            let Some(table) = catalog.physical_kv_table_by_id(table_id) else {
+            let mut access = table_access(catalog, table_id);
+            let Some(table) = catalog.table_by_id(table_id).map(|(_, table)| table) else {
                 return access;
             };
             if table.common_handle_offsets().is_empty() {
@@ -832,10 +864,10 @@ fn point_access(
                     .common_handle_offsets()
                     .iter()
                     .filter_map(|offset| table.columns().get(*offset))
-                    .map(|column| column.read().name.original().to_owned())
+                    .map(|column| column.read().name.original_name())
                     .collect();
                 access.indexes.push(IndexAccess {
-                    name: "PRIMARY".to_owned(),
+                    name: Name::new_static("PRIMARY"),
                     cols: columns,
                     is_clustered_index: true,
                 });
@@ -956,72 +988,66 @@ fn physical_access(
         }
         PhysicalPlan::TableReader(reader) => reader
             .table_plan
-            .as_deref()
+            .as_ref()
             .and_then(dynamic_partition_access),
         PhysicalPlan::IndexReader(reader) => reader
             .index_plan
-            .as_deref()
+            .as_ref()
             .and_then(dynamic_partition_access),
         PhysicalPlan::IndexLookUpReader(reader) => reader
             .index_plan
-            .as_deref()
+            .as_ref()
             .and_then(dynamic_partition_access),
         PhysicalPlan::IndexMergeReader(reader) => reader
             .table_plan
-            .as_deref()
+            .as_ref()
             .and_then(dynamic_partition_access),
-        // Go `PhysicalTableScan.AccessObject` names the scan's own `Table.Name.O`
-        // (or its alias); a cluster table has no stored table to look up.
-        PhysicalPlan::TableScan(scan)
-            if scan.store_type == tidb_kv::store_type::StoreType::TiDb =>
-        {
-            Some(AccessObject::Scan(ScanAccessObject {
-                database: scan.db_name.to_string(),
-                table: scan
-                    .table_as_name
-                    .as_deref()
-                    .filter(|alias| !alias.is_empty())
-                    .unwrap_or(&scan.table_name)
-                    .to_string(),
-                ..ScanAccessObject::default()
-            }))
-        }
         PhysicalPlan::TableScan(scan) => {
-            let mut access = table_access(
-                catalog,
-                scan.physical_table_id,
-                scan.table_as_name.as_deref(),
+            let mut access = scan_access(
+                &scan.db_name,
+                scan.table.as_ref(),
+                scan.table_as_name.as_ref(),
+                scan.is_partition.then_some(scan.physical_table_id),
             );
-            access.indexes.extend(columnar_index_accesses(scan));
+            let table = scan.table.as_ref().map(tidb_model::GoShared::read);
+            access.indexes.extend(
+                scan.used_columnar_indexes
+                    .iter()
+                    .map(|idx| scanned_index_access(table.as_deref(), &idx.index_info.read())),
+            );
             Some(AccessObject::Scan(access))
         }
         // Go `PhysicalTableSample` is no `dataAccesser`: its access object
         // is empty (gorun-master).
         PhysicalPlan::TableSample(_) => None,
         PhysicalPlan::MemTable(scan) => Some(AccessObject::Scan(ScanAccessObject {
-            database: scan.db_name.to_string(),
-            table: scan.table.read().name.original().to_owned(),
+            database: scan.db_name.clone(),
+            table: scan.table.read().name.original_name(),
             ..ScanAccessObject::default()
         })),
-        PhysicalPlan::IndexScan(scan) => Some(AccessObject::Scan(index_access(
-            catalog,
-            hypo_indexes,
-            scan.physical_table_id,
-            scan.table_as_name.as_deref(),
-            scan.index_id,
-            Some(&scan.index_name),
-        ))),
+        PhysicalPlan::IndexScan(scan) => {
+            let mut access = scan_access(
+                &scan.db_name,
+                scan.table.as_ref(),
+                scan.table_as_name.as_ref(),
+                scan.is_partition.then_some(scan.physical_table_id),
+            );
+            if let (Some(table), Some(index)) = (&scan.table, &scan.index) {
+                access.indexes.push(scanned_index_access(Some(&table.read()), &index.read()));
+            }
+            Some(AccessObject::Scan(access))
+        }
         PhysicalPlan::PointGet(point) => {
             let mut access = point_access(catalog, hypo_indexes, point.table_id, point.index_id);
             // Go `PointGetPlan.AccessObject`: the partition `PartitionIdx`
             // names, `dual` for -1, none when unset.
             if let Some(idx) = point.partition.as_ref().and_then(|p| p.partition_idx) {
                 access.partitions = match usize::try_from(idx) {
-                    Err(_) => vec!["dual".to_owned()],
+                    Err(_) => vec![Name::new_static("dual")],
                     Ok(idx) => catalog
                         .physical_kv_table_by_id(point.table_id)
                         .and_then(|table| table.read_meta().get_partition_info())
-                        .and_then(|pi| pi.read().definitions.snapshot().get(idx).map(|d| d.name.original().to_owned()))
+                        .and_then(|pi| pi.read().definitions.snapshot().get(idx).map(|d| d.name.original_name()))
                         .into_iter()
                         .collect(),
                 };
@@ -1039,7 +1065,7 @@ fn physical_access(
                             .snapshot()
                             .iter()
                             .filter(|definition| ids.contains(&definition.id))
-                            .map(|definition| definition.name.original().to_owned())
+                            .map(|definition| definition.name.original_name())
                             .collect();
                     }
                 }
@@ -1140,39 +1166,6 @@ impl crate::memtable_predicate_extractor::MemTableExplainEnv for MemTableExplain
             tidb_vardef::defaults::DEF_TIDB_METRIC_SCHEMA_RANGE_DURATION,
         )
     }
-}
-
-/// Go `PhysicalTableScan.AccessObject`'s `UsedColumnarIndexes` loop: an index
-/// column over a hidden column is named by its generated expression.
-fn columnar_index_accesses(
-    scan: &tidb_planner_core_operator_physicalop::PhysicalTableScan,
-) -> Vec<tidb_planner_core_access::IndexAccess> {
-    scan.used_columnar_indexes
-        .iter()
-        .map(|idx| {
-            let index_info = idx.index_info.read();
-            let table = scan.table.as_ref().map(|table| table.read());
-            tidb_planner_core_access::IndexAccess {
-                name: index_info.name.original().to_owned(),
-                cols: (0..index_info.columns.len())
-                    .filter_map(|position| index_info.columns.get(position))
-                    .map(|idx_col| {
-                        let idx_col = idx_col.read();
-                        table
-                            .as_ref()
-                            .and_then(|table| table.columns.get(idx_col.offset as usize))
-                            .map(|tbl_col| tbl_col.read().clone())
-                            .filter(|tbl_col| tbl_col.hidden)
-                            .map_or_else(
-                                || idx_col.name.original().to_owned(),
-                                |tbl_col| tbl_col.generated_expr_string,
-                            )
-                    })
-                    .collect(),
-                is_clustered_index: false,
-            }
-        })
-        .collect()
 }
 
 /// Go `PhysicalTableScan.explainColumnarIndexes` without its leading `", "`.
@@ -1625,7 +1618,7 @@ fn physical_operator_own_info(
         // Go `PhysicalTableReader.ExplainInfo`: the table plan's ExplainID,
         // which names a scan with runtime or correlated ranges
         // `TableRangeScan` exactly as the scan's own row does.
-        PhysicalPlan::TableReader(reader) => match reader.table_plan.as_deref() {
+        PhysicalPlan::TableReader(reader) => match reader.table_plan.as_ref() {
             Some(scan @ PhysicalPlan::TableScan(_))
                 if reader.read_req_type != tidb_planner_core_operator_physicalop::physical_table_reader::ReadReqType::Mpp =>
             {
@@ -1667,7 +1660,7 @@ fn physical_operator_own_info(
             "index:{}",
             reader
                 .index_plan
-                .as_deref()
+                .as_ref()
                 .map_or_else(String::new, |plan| match plan {
                     PhysicalPlan::IndexScan(_) => {
                         let name = physical_operator_name(plan);
@@ -1899,7 +1892,7 @@ fn physical_explain_operator(
         )],
         PhysicalPlan::TableReader(reader) => reader
             .table_plan
-            .as_deref()
+            .as_ref()
             .map(|child| {
                 // Go `explainChildOperator`: `ReadReqType.Name()[StoreType.Name()]`
                 // -- `mpp[tiflash]` for an MPP reader (a TiFlash store over an
@@ -1931,7 +1924,7 @@ fn physical_explain_operator(
             .unwrap_or_default(),
         PhysicalPlan::IndexReader(reader) => reader
             .index_plan
-            .as_deref()
+            .as_ref()
             .map(|child| {
                 vec![physical_explain_operator(
                     costs,
@@ -1952,8 +1945,8 @@ fn physical_explain_operator(
             })
             .unwrap_or_default(),
         PhysicalPlan::IndexLookUpReader(reader) => [
-            reader.index_plan.as_deref().map(|child| (child, "(Build)")),
-            reader.table_plan.as_deref().map(|child| (child, "(Probe)")),
+            reader.index_plan.as_ref().map(|child| (child, "(Build)")),
+            reader.table_plan.as_ref().map(|child| (child, "(Probe)")),
         ]
         .into_iter()
         .flatten()
@@ -1980,7 +1973,7 @@ fn physical_explain_operator(
             .partial_plans_raw
             .iter()
             .map(|child| (child, "(Build)"))
-            .chain(reader.table_plan.as_deref().map(|child| (child, "(Probe)")))
+            .chain(reader.table_plan.as_ref().map(|child| (child, "(Probe)")))
             .map(|(child, label)| {
                 physical_explain_operator(
                     costs,
@@ -2003,7 +1996,7 @@ fn physical_explain_operator(
         PhysicalPlan::Dml(root) => {
             let mut children = root
                 .select_plan
-                .as_deref()
+                .as_ref()
                 .map(|child| {
                     vec![physical_explain_operator(
                         costs,
@@ -2022,7 +2015,7 @@ fn physical_explain_operator(
                 .unwrap_or_default();
             // Go master `MViewDeltaMerge.Children()`: the full-update lookup
             // child follows the merge source.
-            if let Some(inner) = root.full_update_inner.as_deref() {
+            if let Some(inner) = root.full_update_inner.as_ref() {
                 children.push(physical_explain_operator(
                     costs,
                     eval_ctx,
@@ -2288,7 +2281,7 @@ fn cte_definitions(
             1.0,
         )];
         collect_ctes(&cte.seed_plan, &mut ctes);
-        if let Some(recursive) = cte.recur_plan.as_deref() {
+        if let Some(recursive) = cte.recur_plan.as_ref() {
             children.push(physical_explain_operator(
                 costs,
                 eval_ctx,
@@ -2390,25 +2383,25 @@ fn collect_ctes_in<'a>(plan: &'a PhysicalPlan, is_root: bool, out: &mut Vec<&'a 
             collect_ctes_in(&receiver.data_source, is_root, out)
         }
         PhysicalPlan::TableReader(reader) => {
-            if let Some(child) = reader.table_plan.as_deref() {
+            if let Some(child) = reader.table_plan.as_ref() {
                 collect_ctes_in(child, false, out);
             }
         }
         PhysicalPlan::IndexReader(reader) => {
-            if let Some(child) = reader.index_plan.as_deref() {
+            if let Some(child) = reader.index_plan.as_ref() {
                 collect_ctes_in(child, false, out);
             }
         }
         PhysicalPlan::IndexLookUpReader(reader) => {
-            if let Some(child) = reader.index_plan.as_deref() {
+            if let Some(child) = reader.index_plan.as_ref() {
                 collect_ctes_in(child, false, out);
             }
-            if let Some(child) = reader.table_plan.as_deref() {
+            if let Some(child) = reader.table_plan.as_ref() {
                 collect_ctes_in(child, false, out);
             }
         }
         PhysicalPlan::Dml(root) => {
-            if let Some(child) = root.select_plan.as_deref() {
+            if let Some(child) = root.select_plan.as_ref() {
                 collect_ctes_in(child, true, out);
             }
         }
@@ -2740,15 +2733,15 @@ fn first_table_scan(
         PhysicalPlan::ShuffleReceiver(receiver) => first_table_scan(&receiver.data_source),
         PhysicalPlan::TableScan(scan) => Some(scan),
         PhysicalPlan::TableReader(reader) => {
-            reader.table_plan.as_deref().and_then(first_table_scan)
+            reader.table_plan.as_ref().and_then(first_table_scan)
         }
         PhysicalPlan::IndexLookUpReader(reader) => {
-            reader.table_plan.as_deref().and_then(first_table_scan)
+            reader.table_plan.as_ref().and_then(first_table_scan)
         }
         PhysicalPlan::IndexMergeReader(reader) => {
-            reader.table_plan.as_deref().and_then(first_table_scan)
+            reader.table_plan.as_ref().and_then(first_table_scan)
         }
-        PhysicalPlan::Dml(root) => root.select_plan.as_deref().and_then(first_table_scan),
+        PhysicalPlan::Dml(root) => root.select_plan.as_ref().and_then(first_table_scan),
         _ => plan.children().iter().find_map(first_table_scan),
     }
 }
@@ -2760,15 +2753,15 @@ fn first_index_scan(
         PhysicalPlan::ShuffleReceiver(receiver) => first_index_scan(&receiver.data_source),
         PhysicalPlan::IndexScan(scan) => Some(scan),
         PhysicalPlan::IndexReader(reader) => {
-            reader.index_plan.as_deref().and_then(first_index_scan)
+            reader.index_plan.as_ref().and_then(first_index_scan)
         }
         PhysicalPlan::IndexLookUpReader(reader) => {
-            reader.index_plan.as_deref().and_then(first_index_scan)
+            reader.index_plan.as_ref().and_then(first_index_scan)
         }
         PhysicalPlan::IndexMergeReader(reader) => {
             reader.partial_plans_raw.iter().find_map(first_index_scan)
         }
-        PhysicalPlan::Dml(root) => root.select_plan.as_deref().and_then(first_index_scan),
+        PhysicalPlan::Dml(root) => root.select_plan.as_ref().and_then(first_index_scan),
         _ => plan.children().iter().find_map(first_index_scan),
     }
 }
@@ -2802,20 +2795,20 @@ pub fn collect_executor_process_fields(
             collect_executor_process_fields(&receiver.data_source, catalog, table_ids, index_names)
         }
         PhysicalPlan::TableReader(reader) => {
-            if let Some(scan) = reader.table_plan.as_deref().and_then(first_table_scan) {
+            if let Some(scan) = reader.table_plan.as_ref().and_then(first_table_scan) {
                 table_ids.push(logical_table_id(catalog, scan.physical_table_id));
             }
         }
         PhysicalPlan::IndexReader(reader) => {
-            if let Some(scan) = reader.index_plan.as_deref().and_then(first_index_scan) {
+            if let Some(scan) = reader.index_plan.as_ref().and_then(first_index_scan) {
                 index_names.push(index_process_name(catalog, scan));
             }
         }
         PhysicalPlan::IndexLookUpReader(reader) => {
-            if let Some(scan) = reader.index_plan.as_deref().and_then(first_index_scan) {
+            if let Some(scan) = reader.index_plan.as_ref().and_then(first_index_scan) {
                 index_names.push(index_process_name(catalog, scan));
             }
-            if let Some(scan) = reader.table_plan.as_deref().and_then(first_table_scan) {
+            if let Some(scan) = reader.table_plan.as_ref().and_then(first_table_scan) {
                 table_ids.push(logical_table_id(catalog, scan.physical_table_id));
             }
         }
@@ -2833,7 +2826,7 @@ pub fn collect_executor_process_fields(
                     }
                 }
             }
-            if let Some(scan) = reader.table_plan.as_deref().and_then(first_table_scan) {
+            if let Some(scan) = reader.table_plan.as_ref().and_then(first_table_scan) {
                 table_ids.push(logical_table_id(catalog, scan.physical_table_id));
             }
         }
@@ -2871,7 +2864,7 @@ pub fn collect_executor_process_fields(
             table_ids.push(logical_table_id(catalog, sample.physical_table_id));
         }
         PhysicalPlan::Dml(root) => {
-            if let Some(select) = root.select_plan.as_deref() {
+            if let Some(select) = root.select_plan.as_ref() {
                 collect_executor_process_fields(select, catalog, table_ids, index_names);
             }
         }
@@ -2902,17 +2895,17 @@ pub fn collect_stats_info(
             collect_stats_info(&receiver.data_source, catalog, stats_info);
         }
         PhysicalPlan::TableReader(reader) => {
-            if let Some(inner) = reader.table_plan.as_deref() {
+            if let Some(inner) = reader.table_plan.as_ref() {
                 collect_stats_info(inner, catalog, stats_info);
             }
         }
         PhysicalPlan::IndexReader(reader) => {
-            if let Some(inner) = reader.index_plan.as_deref() {
+            if let Some(inner) = reader.index_plan.as_ref() {
                 collect_stats_info(inner, catalog, stats_info);
             }
         }
         PhysicalPlan::IndexLookUpReader(reader) => {
-            if let Some(inner) = reader.index_plan.as_deref() {
+            if let Some(inner) = reader.index_plan.as_ref() {
                 collect_stats_info(inner, catalog, stats_info);
             }
         }
@@ -2925,7 +2918,7 @@ pub fn collect_stats_info(
             stats_info.insert(name, stats_version(plan.stats_info()));
         }
         PhysicalPlan::Dml(root) => {
-            if let Some(select) = root.select_plan.as_deref() {
+            if let Some(select) = root.select_plan.as_ref() {
                 collect_stats_info(select, catalog, stats_info);
             }
         }
@@ -3324,7 +3317,7 @@ fn append_normalized_info(
         index_join_node @ (PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_)) => { let Some(join) = index_join_node.index_join() else { unreachable!("an index join arm") }; text.push_str(&index_join_normalized_info(eval_ctx, join)); }
         PhysicalPlan::IndexReader(reader) => {
             text.push_str("index:");
-            text.push_str(reader.index_plan.as_deref().map_or("", physical_operator_name));
+            text.push_str(reader.index_plan.as_ref().map_or("", physical_operator_name));
         }
         PhysicalPlan::TableScan(scan) => {
             append_access(text);
@@ -3437,7 +3430,7 @@ pub fn normalize_flat_plan(
             let next = depth + 1;
             match plan {
                 PhysicalPlan::TableReader(reader) => {
-                    if let Some(child) = reader.table_plan.as_deref() {
+                    if let Some(child) = reader.table_plan.as_ref() {
                         self.node(
                             child,
                             false,
@@ -3448,15 +3441,15 @@ pub fn normalize_flat_plan(
                     }
                 }
                 PhysicalPlan::IndexReader(reader) => {
-                    if let Some(child) = reader.index_plan.as_deref() {
+                    if let Some(child) = reader.index_plan.as_ref() {
                         self.node(child, false, 0, next, false);
                     }
                 }
                 PhysicalPlan::IndexLookUpReader(reader) => {
-                    if let Some(child) = reader.index_plan.as_deref() {
+                    if let Some(child) = reader.index_plan.as_ref() {
                         self.node(child, false, 0, next, in_probe);
                     }
-                    if let Some(child) = reader.table_plan.as_deref() {
+                    if let Some(child) = reader.table_plan.as_ref() {
                         self.node(child, false, 0, next, true);
                     }
                 }
@@ -3464,7 +3457,7 @@ pub fn normalize_flat_plan(
                     for child in &reader.partial_plans_raw {
                         self.node(child, false, 0, next, in_probe);
                     }
-                    if let Some(child) = reader.table_plan.as_deref() {
+                    if let Some(child) = reader.table_plan.as_ref() {
                         self.node(child, false, 0, next, true);
                     }
                 }
@@ -3482,7 +3475,7 @@ pub fn normalize_flat_plan(
         }
     }
     let select_plan = match physical {
-        PhysicalPlan::Dml(root) => root.select_plan.as_deref(),
+        PhysicalPlan::Dml(root) => root.select_plan.as_ref(),
         other => Some(other),
     };
     // Shared texts, as Go's strings are: the process row, the summary and
@@ -3775,21 +3768,21 @@ mod tests {
             }));
             let readers = [
                 PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableReader {
-                    table_plan: Some(Box::new(table.clone())),
+                    table_plan: Some(table.clone()),
                     ..Default::default()
                 })),
                 PhysicalPlan::IndexReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalIndexReader {
-                    index_plan: Some(Box::new(index.clone())),
+                    index_plan: Some(index.clone()),
                     ..Default::default()
                 })),
                 PhysicalPlan::IndexLookUpReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalIndexLookUpReader {
-                    index_plan: Some(Box::new(index.clone())),
-                    table_plan: Some(Box::new(table.clone())),
+                    index_plan: Some(index.clone()),
+                    table_plan: Some(table.clone()),
                     ..Default::default()
                 })),
                 PhysicalPlan::IndexMergeReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalIndexMergeReader {
                     partial_plans_raw: vec![index.clone()],
-                    table_plan: Some(Box::new(table.clone())),
+                    table_plan: Some(table.clone()),
                     ..Default::default()
                 })),
             ];

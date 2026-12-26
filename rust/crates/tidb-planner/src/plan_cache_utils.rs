@@ -1090,11 +1090,11 @@ pub fn prepared_limit_parameter_orders(stmt: &tidb_ast::Stmt) -> Vec<usize> {
 pub fn collect_prepared_table_names(
     query: &tidb_ast::QueryStmt,
     current_database: &str,
-    names: &mut Vec<(String, String)>,
+    names: &mut Vec<(tidb_ast::Name, tidb_ast::Name)>,
 ) {
     struct Collector<'a> {
         current_database: &'a str,
-        names: &'a mut Vec<(String, String)>,
+        names: &'a mut Vec<(tidb_ast::Name, tidb_ast::Name)>,
     }
 
     impl tidb_ast::Visitor for Collector<'_> {
@@ -1105,7 +1105,7 @@ pub fn collect_prepared_table_names(
             if let Ok((database, table)) =
                 tidb_infoschema::split_table_path(&table_ref.name, self.current_database)
             {
-                let item = (database.to_owned(), table.to_owned());
+                let item = (database.into(), table.into());
                 if !self.names.contains(&item) {
                     self.names.push(item);
                 }
@@ -1143,10 +1143,10 @@ pub fn prepared_dml_kind(dml: &tidb_ast::DmlStmt) -> bool {
 pub fn prepared_dml_table_names(
     statement: &tidb_ast::Stmt,
     current_database: &str,
-) -> Vec<(String, String)> {
+) -> Vec<(tidb_ast::Name, tidb_ast::Name)> {
     struct Collector<'a> {
         current_database: &'a str,
-        names: Vec<(String, String)>,
+        names: Vec<(tidb_ast::Name, tidb_ast::Name)>,
     }
 
     impl tidb_ast::Visitor for Collector<'_> {
@@ -1157,7 +1157,7 @@ pub fn prepared_dml_table_names(
             if let Ok((database, table)) =
                 tidb_infoschema::split_table_path(&table_ref.name, self.current_database)
             {
-                let name = (database.to_owned(), table.to_owned());
+                let name = (database.into(), table.into());
                 if !self.names.contains(&name) {
                     self.names.push(name);
                 }
@@ -1182,7 +1182,7 @@ pub fn prepared_dml_table_names(
             if let Ok((database, table)) =
                 tidb_infoschema::split_table_path(&insert.table, current_database)
             {
-                let target = (database.to_owned(), table.to_owned());
+                let target = (database.into(), table.into());
                 if !collector.names.contains(&target) {
                     collector.names.push(target);
                 }
@@ -1200,7 +1200,7 @@ pub fn generate_plan_cache_stmt_with_ast(
     stmt: &tidb_ast::Stmt,
     parameter_count: usize,
     current_database: &str,
-    table_names: Vec<(String, String)>,
+    table_names: Vec<(tidb_ast::Name, tidb_ast::Name)>,
 ) -> crate::plan_cache::PlanCacheStmt {
     let table_keys: Vec<tidb_infoschema::CatalogTableKey> = table_names
         .iter()

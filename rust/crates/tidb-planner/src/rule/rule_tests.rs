@@ -1991,7 +1991,7 @@ fn build_key_info_portal_runs_bottom_up_over_the_whole_tree() {
                 };
                 info
             }),
-    ];
+    ].into();
     let source = LogicalPlan::DataSource(Box::new(source));
 
     let mut limit = LogicalPlan::Limit(Box::new(LogicalLimit::new(

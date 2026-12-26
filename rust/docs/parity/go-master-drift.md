@@ -6,6 +6,8 @@ Unresolved Go master changes since the branch's merge-base (b94006d3abf, 2026-07
 
 ## Verified gaps
 
+Struct sizes: `python3 -I rust/scripts/go-sizeof-audit.py ../gomaster` asks the Go compiler for every `unsafe.Sizeof` the port writes down (the plan cache admits a plan by their sum).
+
 Sysvars: `python3 -I rust/scripts/go-vardef-audit.py ../gomaster` lists the Go `tidb_vars.go` sysvar names `tidb-vardef` lacks (`tidb_dml_max_execution_time`, defined outside vardef, and the seven `tidb_exp_embed_*` keys) and compares literal defaults; its baseline ratchets both counts.
 
 - bf712cf67f6 (database-level read-only mode): ALTER DATABASE ... READ ONLY, the job's drain (which drops the warnings of its own query that Go refuses on, `schema.go` `executeReadOnlyTxnQuery`), the statement guard, SCHEMATA_EXTENSIONS and the FK-cascade check are ported (`ddl/db_read_only` replays clean); still unported: the replica-writer bypass of IMPORT INTO, of MV refresh/compare/purge internal sessions and of the CREATE MATERIALIZED VIEW build (5d20b5fc6c4: the job-carried `__tidb_mview_build_read_only_schema` authorization and its schema-mismatch check), BR restore's bypass, `activateSchemaReadOnlyWrite` for batch (non-transactional) DML and LOAD DATA, `checkLatestSchemaReadOnly` for local temporary DDL, `tryLockMDLAndUpdateSchemaIfNecessary`'s non-MDL related tables, `ShowInternalTxnList` (internal sessions' transactions in TIDB_TRX), and the TTL delete error in the plan cache.

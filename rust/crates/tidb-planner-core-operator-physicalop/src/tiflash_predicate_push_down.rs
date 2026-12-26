@@ -22,7 +22,7 @@
 use std::collections::BTreeMap;
 
 use tidb_expr::expression::Expression;
-use tidb_planner_cardinality::derive_stats::StatsInfoScale as _;
+use tidb_planner_cardinality::derive_stats::StatsInfoScale;
 
 use crate::PhysicalTableScan;
 

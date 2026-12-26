@@ -16,11 +16,11 @@
 use std::sync::Arc;
 
 use tidb_kv::store_type::StoreType;
-use tidb_planner_cardinality::derive_stats::StatsInfoScale;
+use tidb_planner_cardinality::derive_stats::ScaleByExpectCnt;
 use tidb_planner_core_operator_logicalop::DataSource;
 use tidb_planner_core_operator_physicalop::enforce::get_expr_ctx;
 use tidb_planner_core_operator_physicalop::range_rebuild::{IndexRangeRebuild, PointRangeRebuild};
-use tidb_planner_core_operator_physicalop::task::{expand_virtual_column_schema, RootTask, Task};
+use tidb_planner_core_operator_physicalop::task::{expand_virtual_column_schema, Task};
 use tidb_planner_core_operator_physicalop::{
     BasePhysicalPlan, BatchPointGetPlan, PhysicalPlan, PlanBox, PointAccessCols, PointGetPartition, PointGetPlan,
 };
@@ -116,10 +116,10 @@ fn new_point_base(
     }));
     let keys = path.ranges.len() as f64;
     let access_cnt = path.count_after_access().map_or(keys, |count| count.min(keys));
-    base.base.set_stats(
+    base.base.set_stats_shared(
         ds.table_stats
             .as_ref()
-            .or_else(|| ds.base.base.stats_info())
+            .or_else(|| ds.base.base.stats_shared())
             .map(|stats| stats.scale_by_expect_cnt(access_cnt, ctx.skew_ratio)),
     );
     base
@@ -170,12 +170,10 @@ fn point_get_task(
         point
     } else {
         let stats =
-            ds.base.base.stats_info().map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, ctx.skew_ratio));
+            ds.base.base.stats_shared().map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, ctx.skew_ratio));
         new_selection(ds, ctx, conditions, stats, point)
     };
-    let mut root = RootTask::default();
-    root.set_plan(plan);
-    Task::Root(root)
+    Task::root(plan)
 }
 
 /// Go `convertToPointGet`.

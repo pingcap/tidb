@@ -65,8 +65,9 @@ pub struct QBHintHandler {
     left_hints: HashMap<i32, tidb_ast::HintList>,
     warnings: Vec<HintWarning>,
     select_stmt_offset: i32,
-    /// The tables of each query block, see [`Self::resolve_hint_db_name`].
-    block_tables: HashMap<i32, Vec<BlockTable>>,
+    /// The tables of the query blocks in visit order, see
+    /// [`Self::resolve_hint_db_name`].
+    block_tables: Vec<BlockTable>,
     /// The offsets of the query blocks being visited.
     offset_stack: Vec<i32>,
 }
@@ -75,8 +76,10 @@ pub struct QBHintHandler {
 /// has one; `db_name` is empty when the name is written without a database.
 #[derive(Clone, Debug, Default)]
 struct BlockTable {
-    db_name: String,
-    name: String,
+    offset: i32,
+    /// As written: only a hint that names a table compares them.
+    db_name: tidb_ast::Name,
+    name: tidb_ast::Name,
 }
 
 impl QBHintHandler {
@@ -136,11 +139,12 @@ impl QBHintHandler {
     /// Go `recordBlockTable`: a table or aliased derived table of the query
     /// block being visited; tables outside any SELECT (UPDATE and DELETE
     /// targets) belong to block 0.
-    fn record_block_table(&mut self, db_name: Option<&str>, name: &str) {
+    fn record_block_table(&mut self, db_name: Option<&tidb_ast::Name>, name: &tidb_ast::Name) {
         let offset = self.offset_stack.last().copied().unwrap_or(0);
-        self.block_tables.entry(offset).or_default().push(BlockTable {
-            db_name: tidb_mysql::to_lowercase(db_name.unwrap_or_default()),
-            name: tidb_mysql::to_lowercase(name),
+        self.block_tables.push(BlockTable {
+            offset,
+            db_name: db_name.cloned().unwrap_or_default(),
+            name: name.clone(),
         });
     }
 
@@ -152,22 +156,20 @@ impl QBHintHandler {
     /// whatever the current database); if they are in several, the name is
     /// ambiguous and the current database is kept, so the hint matches none.
     pub fn resolve_hint_db_name(&self, offset: i32, table_name: &str, current_db: &str) -> String {
-        let current = tidb_mysql::to_lowercase(current_db);
-        let table_name = tidb_mysql::to_lowercase(table_name);
         let mut resolved: Option<&str> = None;
-        for table in self.block_tables.get(&offset).into_iter().flatten() {
-            if table.name != table_name {
+        for table in self.block_tables.iter().filter(|table| table.offset == offset) {
+            if !tidb_mysql::lowercase_equal(&table.name, table_name) {
                 continue;
             }
-            if table.db_name.is_empty() || table.db_name == current {
+            if table.db_name.is_empty() || tidb_mysql::lowercase_equal(&table.db_name, current_db) {
                 return current_db.to_owned();
             }
-            if resolved.is_some_and(|resolved| resolved != table.db_name) {
+            if resolved.is_some_and(|resolved| !tidb_mysql::lowercase_equal(resolved, &table.db_name)) {
                 return current_db.to_owned();
             }
             resolved = Some(&table.db_name);
         }
-        resolved.map_or_else(|| current_db.to_owned(), str::to_owned)
+        resolved.map_or_else(|| current_db.to_owned(), tidb_mysql::to_lowercase)
     }
 
     /// Go `MaxSelectStmtOffset`.
@@ -519,18 +521,21 @@ impl QBHintHandler {
         } else if let Some(select) = node.downcast_ref::<tidb_ast::SelectStmt>() {
             self.select_stmt_offset += 1;
             select.query_block_offset.set(self.select_stmt_offset);
-            let mut left = select.hints.clone();
-            self.handle_view_hints(&mut left, self.select_stmt_offset);
-            self.check_query_block_hints(&left, self.select_stmt_offset);
-            self.left_hints.insert(self.select_stmt_offset, left);
+            // A block without hints leaves none.
+            if !select.hints.is_empty() {
+                let mut left = select.hints.clone();
+                self.handle_view_hints(&mut left, self.select_stmt_offset);
+                self.check_query_block_hints(&left, self.select_stmt_offset);
+                self.left_hints.insert(self.select_stmt_offset, left);
+            }
             self.offset_stack.push(self.select_stmt_offset);
         } else if let Some(table) = node.downcast_ref::<tidb_ast::TableRef>() {
             let (db_name, name) = match table.name.as_slice() {
-                [db, name] => (Some(db.as_str()), name.as_str()),
-                [.., name] => (None, name.as_str()),
+                [db, name] => (Some(db), name),
+                [.., name] => (None, name),
                 [] => return false,
             };
-            match table.alias.as_deref().filter(|alias| !alias.is_empty()) {
+            match table.alias.as_ref().filter(|alias| !alias.is_empty()) {
                 Some(alias) => self.record_block_table(db_name, alias),
                 None => self.record_block_table(db_name, name),
             }
@@ -539,7 +544,7 @@ impl QBHintHandler {
         {
             // A derived table is in the current database for hint matching,
             // like `ExtractTableAlias`; one without an alias names nothing.
-            if let Some(alias) = alias.as_deref().filter(|alias| !alias.is_empty()) {
+            if let Some(alias) = alias.as_ref().filter(|alias| !alias.is_empty()) {
                 self.record_block_table(None, alias);
             }
         } else if node.is::<tidb_ast::ExplainStmt>() || node.is::<tidb_ast::CreateBindingStmt>() {
@@ -561,7 +566,9 @@ impl Visitor for QBHintHandler {
     fn enter(&mut self, node: &mut dyn Any) -> bool {
         let skip_children = self.enter_node(node);
         if let Some(select) = node.downcast_mut::<tidb_ast::SelectStmt>() {
-            select.hints.clone_from(&self.left_hints[&self.select_stmt_offset]);
+            if let Some(left) = self.left_hints.get(&self.select_stmt_offset) {
+                select.hints.clone_from(left);
+            }
         }
         skip_children
     }

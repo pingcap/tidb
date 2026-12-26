@@ -39,7 +39,7 @@ pub(crate) enum MppJoinHead {
 
 fn raise(ctx: &DispatchContext<'_>, message: &str) {
     if let Some(sink) = ctx.mpp_warning_sink {
-        sink.raise_mpp_warning(message);
+        sink.raise_mpp_warning(format_args!("{message}"));
     }
 }
 

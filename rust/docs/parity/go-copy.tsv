@@ -103,8 +103,6 @@ code	tidb-planner-core-operator-physicalop::adjust_three_stage_multi_distinct_wi
 code	tidb-planner-core-operator-physicalop::adjust_three_stage_multi_distinct_with_group_ndv_skew_ratio tidb-planner::heavy_topn_split	43
 code	tidb-planner-core-operator-physicalop::append_extra_handle_col tidb-planner::convert_mpp_join_partition_keys_if_need	49
 code	tidb-planner-core-operator-physicalop::partition_table_scan_to_pb_for_flash tidb-planner-core-operator-physicalop::to_pb	132
-code	tidb-planner-core-operator-physicalop::project_origin_schema tidb-planner::identity_projection	45
-code	tidb-planner-core-operator-physicalop::project_origin_schema tidb-planner::inject_proj_below_union	45
 code	tidb-planner-core-rule::discounted_handle_prefix tidb-planner::partial_handle_columns	51
 code	tidb-planner::build_compare_materialized_view tidb-planner::build_ddl	177
 code	tidb-planner::build_complete_diff_handle_cols tidb-planner::build_mv_table_pk_handle_cols	103
@@ -113,8 +111,7 @@ code	tidb-planner::build_set_opr_trim_projection tidb-planner::build_trim_projec
 code	tidb-planner::get tidb-planner::get_borrowed	103
 code	tidb-planner::get_full_analyze_columns_info tidb-stats-handle-autoanalyze-priorityqueue::current_index_names	50
 code	tidb-planner::index_join_normalized_info tidb-planner::physical_operator_own_info	210
-code	tidb-planner::inject_proj_below_agg tidb-planner::turn_nominal_sort_into_proj	123
-code	tidb-planner::inject_proj_below_sort tidb-planner::turn_nominal_sort_into_proj	270
+code	tidb-planner::inject_proj_below_sort tidb-planner::turn_nominal_sort_into_proj	262
 code	tidb-planner::map_min_max_to_count_expr_dependencies tidb-planner::map_sum_to_count_expr_dependencies	101
 code	tidb-planner::optimize_apply tidb-planner::pull_up_aggregation	228
 code	tidb-planner::optimize_apply tidb-planner::pull_up_projection	219
@@ -299,7 +296,6 @@ idle	tidb-meta::set_schema_cache_size	5
 idle	tidb-metaservice::resolve_etcd_dial_info	17
 idle	tidb-metrics::init_ruv2_metrics	9
 idle	tidb-model::find_next_non_touched_partition_id	15
-idle	tidb-model::get_name_by_id	11
 idle	tidb-model::get_rename_tables_args_from_v_1	22
 idle	tidb-model::get_state_by_id	9
 idle	tidb-model::replace_with_overlapping_partition_idx	13
@@ -830,15 +826,12 @@ near	tidb-parser::parse_with_config_and_connection tidb-parser::parse_with_sql_m
 near	tidb-parser::reduce_in_list_with_single_literal tidb-parser::reduce_in_row_list_with_single_literal	80
 near	tidb-placement::parse_flow_mapping tidb-placement::parse_flow_sequence	105
 near	tidb-planner-core-joinorder::has_remaining_edges tidb-planner-core-joinorder::has_remaining_edges_in_subset	55
-near	tidb-planner-core-operator-logicalop::deep_clone tidb-planner-core-rule::collect_tree	95
+near	tidb-planner-core-operator-logicalop::deep_clone tidb-planner-core-rule::collect_tree	91
 near	tidb-planner-core-operator-logicalop::join_type_name tidb-planner::join_type_text	39
 near	tidb-planner-core-operator-physicalop::build_physical_join_schema tidb-planner::apply_schema	218
-near	tidb-planner-core-operator-physicalop::deep_clone tidb-planner-core-rule::collect_tree	79
-near	tidb-planner-core-operator-physicalop::exhaust_physical_plans_4_logical_limit tidb-planner-core-operator-physicalop::get_phys_limits	164
 near	tidb-planner-core-operator-physicalop::extract_cor_columns_by_schema_4_physical_plan tidb-planner::matching_cor_columns_by_schema	109
-near	tidb-planner-core-operator-physicalop::find_best_task_4_logical_show tidb-planner-core-operator-physicalop::find_best_task_4_logical_show_ddl_jobs	98
-near	tidb-planner-core-operator-physicalop::find_best_task_4_logical_table_dual tidb-planner::empty_range_dual_task	78
-near	tidb-planner-core-operator-physicalop::physical_window tidb-planner-core-operator-physicalop::sort_base	70
+near	tidb-planner-core-operator-physicalop::find_best_task_4_logical_show tidb-planner-core-operator-physicalop::find_best_task_4_logical_show_ddl_jobs	77
+near	tidb-planner-core-operator-physicalop::find_best_task_4_logical_table_dual tidb-planner::empty_range_dual_task	61
 near	tidb-planner-core-operator-physicalop::to_pb tidb-planner-core-operator-physicalop::to_pb_v2	74
 near	tidb-planner-core-rule::range_columns_max_cmp tidb-planner-core-rule::range_columns_min_cmp	84
 near	tidb-planner-coretestsdk::mock_state_none_column_table tidb-planner-coretestsdk::mock_unsigned_table	104
@@ -849,7 +842,6 @@ near	tidb-planner::check_view_for_found_rows tidb-planner::revalidate_sql_calc_f
 near	tidb-planner::collect_prepared_table_names tidb-planner::prepared_dml_table_names	153
 near	tidb-planner::delete_targets tidb-planner::single_update_assignments	68
 near	tidb-planner::delete_targets tidb-planner::update_target_columns	62
-near	tidb-planner::enter tidb-planner::leave	90
 near	tidb-planner::remove_locks tidb-planner::remove_union_scans	77
 near	tidb-planner::single_update_assignments tidb-planner::update_target_columns	57
 near	tidb-privilege::clear_failed_login_count tidb-privilege::verify_account_auto_lock	71

@@ -307,7 +307,7 @@ fn has_lock(plan: &tidb_planner_core_operator_physicalop::PhysicalPlan) -> bool 
                 PhysicalPlan::PointGet(point) => point.lock || point.select_lock.is_some(),
                 PhysicalPlan::BatchPointGet(batch) => batch.lock || batch.select_lock.is_some(),
                 PhysicalPlan::CTE(cte) => {
-                    has_lock(&cte.seed_plan) || cte.recur_plan.as_deref().is_some_and(has_lock)
+                    has_lock(&cte.seed_plan) || cte.recur_plan.as_ref().is_some_and(has_lock)
                 }
                 _ => false,
             };

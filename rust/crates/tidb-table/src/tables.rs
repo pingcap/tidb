@@ -500,6 +500,26 @@ struct TableDerived {
     point_v2: OnceLock<Arc<(Vec<tidb_rowcodec::ColumnInfo>, Vec<i64>)>>,
     /// Every column as [`ChunkDecoder`] reads it.
     chunk_decoder_columns: OnceLock<Arc<[row_decoder::ChunkDecoderColumn]>>,
+    /// What a `DataSource` over the table starts from.
+    source_columns: OnceLock<Arc<SourceColumns>>,
+}
+
+/// The columns of Go `buildDataSource`'s `DataSource` over one table, read
+/// under the table's own name.
+#[derive(Clone, Debug)]
+pub struct SourceColumns {
+    /// The database these names carry, as the reading statement resolved it.
+    pub database: tidb_ast::Name,
+    /// The table these names carry.
+    pub table: tidb_ast::Name,
+    /// Go `DataSource.Columns`.
+    pub infos: tidb_hack::shared::Shared<Vec<tidb_model::GoShared<tidb_model::ColumnInfo>>>,
+    /// Go `DataSource.Schema().Columns`, without their `UniqueID`s.
+    pub columns: Vec<tidb_expr::column::Column>,
+    /// Go `DataSource.OutputNames()`.
+    pub names: Arc<Vec<tidb_datatype::FieldName>>,
+    /// The position of the extra handle, for a table that has one.
+    pub extra_handle: Option<usize>,
 }
 
 /// A table whose rows live as TiKV-format bytes in a sorted key/value map.
@@ -2974,6 +2994,12 @@ impl TableCommon {
                 .map(|column| tidb_datatype::SharedFieldType::new(column.read().field_type.clone()))
                 .collect()
         }))
+    }
+
+    /// What a `DataSource` over the table starts from: `build`'s, kept until
+    /// a column changes.
+    pub fn source_columns(&self, build: impl FnOnce() -> SourceColumns) -> &SourceColumns {
+        self.derived.source_columns.get_or_init(|| Arc::new(build()))
     }
 
     /// The offsets of [`Self::visible_columns`].

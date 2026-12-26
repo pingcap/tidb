@@ -422,7 +422,7 @@ impl Session {
     pub fn require_statement_table_privileges(
         &self,
         stmt: &tidb_ast::Stmt,
-        table_names: Option<&[(String, String)]>,
+        table_names: Option<&[(tidb_ast::Name, tidb_ast::Name)]>,
     ) -> Result<(), DriverError> {
         self.require_table_privileges(stmt, table_names, false)
     }
@@ -441,7 +441,7 @@ impl Session {
     fn require_table_privileges(
         &self,
         stmt: &tidb_ast::Stmt,
-        table_names: Option<&[(String, String)]>,
+        table_names: Option<&[(tidb_ast::Name, tidb_ast::Name)]>,
         in_explain: bool,
     ) -> Result<(), DriverError> {
         // Go `CheckPrivilege` reads the visit infos of the statement
@@ -906,7 +906,7 @@ impl Session {
     pub(crate) fn deny_missing_tables_without_privileges(
         &self,
         stmt: &tidb_ast::Stmt,
-        table_names: Option<&[(String, String)]>,
+        table_names: Option<&[(tidb_ast::Name, tidb_ast::Name)]>,
     ) -> Result<(), DriverError> {
         if self.privilege_context().is_none() {
             return Ok(());
@@ -915,7 +915,7 @@ impl Session {
             let catalog = self.lock_catalog()?;
             let mut ids = self.statement_handles.mdl_name_ids.borrow_mut();
             if names.iter().all(|(schema, table)| {
-                let schema = if schema.is_empty() { &self.vars.current_db } else { schema };
+                let schema = if schema.is_empty() { self.vars.current_db.as_str() } else { schema.as_str() };
                 ids.resolve(&catalog, schema, table).is_some()
             }) {
                 return Ok(());
@@ -1332,11 +1332,7 @@ fn check_privilege_requests(
                     tidb_plannererrors::ERR_DBACCESS_DENIED.gen_with_stack_by_args(&[
                         user.into(),
                         host.into(),
-                        (request
-                            .database_in_error
-                            .clone()
-                            .unwrap_or_else(|| request.database.clone()))
-                        .into(),
+                        request.database_in_error.as_ref().unwrap_or(&request.database).as_str().into(),
                     ]),
                 )
             } else if request.table_named_in_error {
@@ -1351,7 +1347,7 @@ fn check_privilege_requests(
                                 command.into(),
                                 user.into(),
                                 host.into(),
-                                table.clone().into(),
+                                table.as_str().into(),
                             ]),
                     ),
                     None => DriverError::from(

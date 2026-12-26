@@ -14,6 +14,7 @@
 //! `SET` expression rewritten over `mockTablePlan` (`buildValuesListOfInsert`,
 //! `getInsertColExpr`).
 
+use tidb_hack::collect::CollectResults;
 use std::collections::BTreeMap;
 
 use tidb_ast::{Expr, InsertStmt};
@@ -471,7 +472,7 @@ pub fn resolve_insert_target(
                         )
                     })
             })
-            .collect::<Result<Vec<_>, _>>()?
+            .collect_results()?
     } else {
         (0..columns.len()).collect()
     };

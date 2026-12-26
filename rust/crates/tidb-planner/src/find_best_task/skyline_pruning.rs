@@ -421,10 +421,10 @@ pub(super) fn skyline_pruning<'a>(
     } else {
         None
     };
-    let table_rows = ds.table_stats.as_ref().map_or(0.0, |stats| stats.row_count());
+    let table_rows = ds.table_stats.as_deref().map_or(0.0, |stats| stats.row_count());
     let table_pseudo = ds
         .table_stats
-        .as_ref()
+        .as_deref()
         .and_then(tidb_planner_property::stats_info::StatsInfo::hist_coll)
         .is_none_or(|hist| hist.pseudo);
     let mut candidates = Vec::with_capacity(paths.len());
@@ -593,7 +593,9 @@ pub(super) fn get_pruning_info(
         }
         message.push('}');
     }
-    let _ = write!(message, "] remain after pruning paths for {table_name} given Prop{{SortItems: [");
+    message.push_str("] remain after pruning paths for ");
+    message.push_str(&table_name);
+    message.push_str(" given Prop{SortItems: [");
     for (position, item) in prop.sort_items.iter().enumerate() {
         if position > 0 {
             message.push(' ');
@@ -611,7 +613,9 @@ pub(super) fn get_pruning_info(
         }
         let _ = write!(message, "{item}");
     }
-    let _ = write!(message, "], TaskTp: {}}}", prop.task_tp.as_str());
+    message.push_str("], TaskTp: ");
+    message.push_str(prop.task_tp.as_str());
+    message.push('}');
     Some(message)
 }
 

@@ -83,7 +83,7 @@ impl MppTask {
                 })
             {
                 session.raise_mpp_warning(
-                    "MPP mode may be blocked because when `new_collation_enabled` is true, HashJoin or HashAgg with string key is not supported now.",
+                    format_args!("MPP mode may be blocked because when `new_collation_enabled` is true, HashJoin or HashAgg with string key is not supported now."),
                 );
                 return Ok(Box::new(MppTask::default()));
             }
@@ -201,7 +201,7 @@ pub fn enforce_property_in(
         if !prop.is_sort_item_all_for_partition() {
             if let Some(sink) = mpp_warning_sink {
                 sink.raise_mpp_warning(
-                    "MPP mode may be blocked because operator `Sort` is not supported now.",
+                    format_args!("MPP mode may be blocked because operator `Sort` is not supported now."),
                 );
             }
             return Ok(Task::invalid_task());
@@ -233,9 +233,13 @@ pub fn enforce_property_in(
     let child = task
         .plan()
         .ok_or_else(|| PlanError::internal("EnforceProperty: the task has no plan to sort"))?;
-    let mut base = BasePhysicalPlan::new(allocator, "Sort", child.query_block_offset());
-    base.base.set_stats_shared(child.stats_shared().cloned());
-    base.set_children_req_props(vec![Some(sort_req_prop)]);
+    let base = BasePhysicalPlan::init(
+        allocator,
+        "Sort",
+        child.query_block_offset(),
+        child.stats_shared().cloned(),
+        vec![Some(sort_req_prop)],
+    );
     let by_items = prop
         .sort_items
         .iter()
@@ -287,7 +291,7 @@ impl MppWarningSink for tidb_sessionctx::StmtContext {
         self
     }
 
-    fn raise_mpp_warning(&self, message: &str) {
+    fn raise_mpp_warning(&self, message: std::fmt::Arguments<'_>) {
         tidb_sessionctx::StmtContext::raise_warning_when_mpp_enforced(self, message);
     }
 
@@ -410,8 +414,8 @@ mod tests {
                 &tidb_exprctx::NoColumns
             }
 
-            fn raise_mpp_warning(&self, message: &str) {
-                self.warnings.borrow_mut().push(message.to_owned());
+            fn raise_mpp_warning(&self, message: std::fmt::Arguments<'_>) {
+                self.warnings.borrow_mut().push(message.to_string());
             }
             fn set_hint_warning(&self, _message: &str) {}
             fn has_warning(&self, _message: &str) -> bool {
@@ -493,7 +497,7 @@ pub trait MppWarningSink: PushDownWarningSink {
     fn get_expr_ctx(&self) -> &dyn tidb_exprctx::Columns;
 
     /// Raises one source-shaped MPP refusal warning when enforcement is on.
-    fn raise_mpp_warning(&self, message: &str);
+    fn raise_mpp_warning(&self, message: std::fmt::Arguments<'_>);
 
     /// Go `StatementContext.SetHintWarning`: a planner `ErrInternal` hint warning.
     fn set_hint_warning(&self, message: &str);

@@ -1427,7 +1427,7 @@ mod tests {
     fn reader(table_plan_id: i32) -> PhysicalPlan {
         PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableReader {
             base: base(10, Vec::new()),
-            table_plan: Some(Box::new(selection(table_plan_id, Vec::new()))),
+            table_plan: Some(selection(table_plan_id, Vec::new())),
             ..PhysicalTableReader::default()
         }))
     }

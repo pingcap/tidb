@@ -1513,7 +1513,7 @@ fn write_visits_follow_the_targets_the_builder_resolved() {
         visits[0].error,
         VisitAuthError::TableAccessDenied {
             command: "DELETE",
-            table: "t".to_owned()
+            table: "t".into()
         }
     );
 

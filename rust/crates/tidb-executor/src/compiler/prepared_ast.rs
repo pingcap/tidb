@@ -69,12 +69,12 @@ pub use tidb_planner::plan_cache_utils::PreparedPlanCacheEnvironmentCache;
 /// when the schema version moved (step 4); the names are kept with the
 /// version they were preprocessed under. Shared by clones of a definition.
 #[derive(Debug, Clone, Default)]
-pub struct PreparedTableNames(Arc<tidb_goruntime::sync::Mutex<Option<(u64, Arc<[(String, String)]>)>>>);
+pub struct PreparedTableNames(Arc<tidb_goruntime::sync::Mutex<Option<(u64, Arc<[(tidb_ast::Name, tidb_ast::Name)]>)>>>);
 
 impl PreparedTableNames {
     /// Hands `read` the names preprocessed under `schema_version`; `None`
     /// when there are none.
-    pub fn with<R>(&self, schema_version: u64, read: impl FnOnce(&[(String, String)]) -> R) -> Option<R> {
+    pub fn with<R>(&self, schema_version: u64, read: impl FnOnce(&[(tidb_ast::Name, tidb_ast::Name)]) -> R) -> Option<R> {
         let names = self.0.lock().ok()?;
         names
             .as_ref()
@@ -83,7 +83,7 @@ impl PreparedTableNames {
     }
 
     /// Keeps the names preprocessed under `schema_version`.
-    pub fn set(&self, schema_version: u64, names: Arc<[(String, String)]>) {
+    pub fn set(&self, schema_version: u64, names: Arc<[(tidb_ast::Name, tidb_ast::Name)]>) {
         if let Ok(mut kept) = self.0.lock() {
             *kept = Some((schema_version, names));
         }
@@ -116,14 +116,14 @@ pub fn schema_changed_error(error: DriverError) -> DriverError {
 /// `ErrSchemaChanged` over the lookup's 1146.
 pub fn check_related_tables(
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
-    related_tables: &[(String, String)],
+    related_tables: &[(tidb_ast::Name, tidb_ast::Name)],
 ) -> Result<(), DriverError> {
     for (database, name) in related_tables {
         // A memory table is never dropped, and may not be loaded yet.
         if !tidb_metadef::is_mem_db(database) && catalog.table_in(database, name).is_none() {
             return Err(schema_changed_error(DriverError::from(
                 tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[database.into(), name.into()]),
+                    .gen_with_stack_by_args(&[database.as_str().into(), name.as_str().into()]),
             )));
         }
     }

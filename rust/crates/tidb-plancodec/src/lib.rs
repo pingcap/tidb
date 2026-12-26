@@ -792,7 +792,11 @@ pub fn decode_binary_plan_for_connection(
         .collect())
 }
 
-fn decode_explain_data(plan: &[u8]) -> std::result::Result<ExplainData, PlanCodecError> {
+/// The `tipb.ExplainData` a compressed binary plan holds.
+///
+/// # Errors
+/// The text is no compressed plan.
+pub fn decode_explain_data(plan: &[u8]) -> std::result::Result<ExplainData, PlanCodecError> {
     let bytes = decompress(plan)?;
     Ok(ExplainData::decode(bytes.as_slice())?)
 }

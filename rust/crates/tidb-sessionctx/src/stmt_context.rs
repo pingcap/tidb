@@ -1767,7 +1767,7 @@ pub struct StmtSessionHandles {
     pub rand_session: Option<Arc<MysqlRng>>,
     /// Go `session.BuiltinFunctionUsageInc`, lent by the session that owns
     /// the counts. `None` is a context with no session behind it.
-    pub builtin_function_usage_inc: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    pub builtin_function_usage_inc: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
     /// Go `StatementContext.LastInsertID`/`LastInsertIDSet`: the id this
     /// statement publishes as `LAST_INSERT_ID()`.
     ///
@@ -8519,14 +8519,15 @@ impl StmtContext {
     /// Go `SessionVars.RaiseWarningWhenMPPEnforced`: only an actually
     /// enforced MPP statement raises, and EXPLAIN routes to ordinary warnings
     /// while every other statement uses the extra-warning handler.
-    pub fn raise_warning_when_mpp_enforced(&self, message: &str) {
+    pub fn raise_warning_when_mpp_enforced(&self, message: std::fmt::Arguments<'_>) {
         if !self.cost_session.mpp_enforced {
             return;
         }
+        let message = message.to_string();
         if self.in_explain_stmt {
-            self.append_warning_parts(1105, message);
+            self.append_warning_parts(1105, &message);
         } else {
-            self.append_extra_warning_parts(1105, message);
+            self.append_extra_warning_parts(1105, &message);
         }
     }
 
@@ -9505,7 +9506,7 @@ impl Columns for StmtContext {
         self.user_vars.as_ref()
     }
 
-    fn builtin_function_usage_inc(&self, scalar_func_sig_name: &str) {
+    fn builtin_function_usage_inc(&self, scalar_func_sig_name: &'static str) {
         if let Some(inc) = &self.handles.builtin_function_usage_inc {
             inc(scalar_func_sig_name);
         }

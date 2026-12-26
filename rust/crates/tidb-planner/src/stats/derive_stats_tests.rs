@@ -67,7 +67,7 @@ fn stated_source(
     ndvs: &[(i64, f64)],
 ) -> LogicalPlan {
     let mut source = DataSource::new(base(allocator, "DataSource", Some(schema_of(ids))), 1, "t");
-    source.table_stats = Some(StatsInfo::new(row_count, ndvs.iter().copied()));
+    source.table_stats = Some(StatsInfo::new(row_count, ndvs.iter().copied()).into());
     LogicalPlan::DataSource(Box::new(source))
 }
 
@@ -143,7 +143,7 @@ fn attach_pseudo_collection(op: &mut DataSource) {
     }
     op.table_stats = Some(
         StatsInfo::new(rows, profile.col_ndvs().iter().map(|(id, ndv)| (*id, *ndv)))
-            .with_hist_coll(std::sync::Arc::new(coll)),
+            .with_hist_coll(std::sync::Arc::new(coll)).into(),
     );
 }
 
@@ -551,7 +551,7 @@ fn a_pushed_equality_charges_gos_pseudo_rate() {
                 ..tidb_model::ColumnInfo::default()
             };
             info
-        })];
+        })].into();
     op.pushed_down_conds = vec![Expression::ScalarFunction(eq_condition_to_constant(1, 7).into())].into();
     attach_pseudo_collection(op);
 
@@ -581,7 +581,7 @@ fn two_pseudo_bounds_form_one_column_range() {
                 ..tidb_model::ColumnInfo::default()
             };
             info
-        })];
+        })].into();
     op.pushed_down_conds = vec![
         Expression::ScalarFunction(comparison_condition_to_constant("ge", 1, 1).into()),
         Expression::ScalarFunction(comparison_condition_to_constant("le", 1, 3).into()),
@@ -643,7 +643,7 @@ fn pseudo_column_range_quota_changes_statistics_cover() {
                     ..tidb_model::ColumnInfo::default()
                 };
                 info
-            })];
+            })].into();
         op.pushed_down_conds = vec![
             Expression::ScalarFunction(comparison_condition_to_constant("ge", 1, 1).into()),
             Expression::ScalarFunction(comparison_condition_to_constant("le", 1, 3).into()),
@@ -742,7 +742,7 @@ fn deriving_a_data_source_fills_each_index_path_row_count_from_its_collection() 
                 ..tidb_model::ColumnInfo::default()
             };
             info
-        })];
+        })].into();
     op.set_table_indices(vec![tidb_model::GoShared::new(tidb_model::IndexInfo {
         id: 8,
         name: tidb_ast::CiString::new("ia"),
@@ -810,7 +810,7 @@ fn deriving_an_index_path_records_the_index_in_the_used_stats_ledger() {
                     ..tidb_model::ColumnInfo::default()
                 };
                 info
-            })];
+            })].into();
         op.set_table_indices(vec![tidb_model::GoShared::new(tidb_model::IndexInfo {
             id: 8,
             name: tidb_ast::CiString::new("ia"),
@@ -877,7 +877,7 @@ fn derive_stats_by_filter_uses_mlog_commit_ts_selectivity() {
         materialized_view_log: Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewLogInfo::default())),
         ..tidb_model::TableInfo::default()
     }));
-    source.table_stats = Some(StatsInfo::new(100.0, []));
+    source.table_stats = Some(StatsInfo::new(100.0, []).into());
     let bound = |name: &str, tso: u64| {
         tidb_expr::new_function_base(
             &tidb_exprctx::NoColumns,

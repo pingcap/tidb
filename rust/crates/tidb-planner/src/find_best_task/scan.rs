@@ -14,10 +14,11 @@
 //! `convertToIndexScan`) and the index join's inner builders
 //! (`constructDS2TableScanTask`, `constructDS2IndexScanTask`).
 
+use tidb_hack::shared::Shared;
 use tidb_expr::expression::{Expression, SharedConditions};
 use tidb_expr::schema::Schema;
 use tidb_kv::store_type::StoreType;
-use tidb_planner_cardinality::derive_stats::StatsInfoScale;
+use tidb_planner_cardinality::derive_stats::ScaleByExpectCnt;
 use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::data_source_paths::{
     ResolvedTableDescriptor, ResolvedTableScanKind, TableScanExplainIdSuffix,
@@ -34,6 +35,7 @@ use tidb_planner_core_operator_physicalop::{
 };
 use tidb_planner_property::stats_info::StatsInfo;
 use tidb_planner_util::path::AccessPath;
+use tidb_ranger::types::SharedRanges;
 
 use super::dispatch::{add_selection_condition_for_global_index, data_source_handle_cols, DispatchContext};
 use super::convert_index_merge::{data_source_column_infos, index_scan_schema};
@@ -49,8 +51,14 @@ pub(super) fn table_descriptor(ds: &DataSource, scan_kind: ResolvedTableScanKind
 }
 
 /// `PhysicalTableScan{...}.Init(ds.SCtx(), ds.QueryBlockOffset())` with the
-/// fields every table scan of `ds` takes from it; the caller sets the rest.
-pub(super) fn new_physical_table_scan(ds: &DataSource, ctx: &DispatchContext<'_>) -> PhysicalTableScan {
+/// fields every table scan of `ds` takes from it, over `ranges`; the caller
+/// sets the rest. Every field is written once here: a default to update from
+/// would build lists only to drop them.
+pub(super) fn new_physical_table_scan(
+    ds: &DataSource,
+    ranges: SharedRanges,
+    ctx: &DispatchContext<'_>,
+) -> PhysicalTableScan {
     let mut base = BasePhysicalPlan::new(ctx.allocator, "TableScan", ds.base.base.query_block_offset());
     base.base.set_schema_shared(ds.base.base.schema_shared().cloned());
     PhysicalTableScan {
@@ -72,7 +80,27 @@ pub(super) fn new_physical_table_scan(ds: &DataSource, ctx: &DispatchContext<'_>
         used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
         table_scan_penalty: ds.table_scan_penalty_input(),
         resolved_descriptor: Some(table_descriptor(ds, ResolvedTableScanKind::RowId)),
-        ..PhysicalTableScan::default()
+        ranges,
+        handle_idx: Vec::new(),
+        is_mpp_or_batch_cop: false,
+        keep_order: false,
+        desc: false,
+        skip_scan: false,
+        skip_scan_prefix_column_count: 0,
+        skip_scan_hinted: false,
+        group_by_col_idxs: Vec::new(),
+        grouped_ranges: Vec::new(),
+        by_items: Vec::new(),
+        access_condition: Default::default(),
+        range_info: String::new(),
+        tikv_pushdown: None,
+        plan_part_info: None,
+        filter_condition: Default::default(),
+        late_materialization_filter_condition: Vec::new(),
+        late_materialization_selectivity: 0.0,
+        used_columnar_indexes: Vec::new(),
+        runtime_filter_list: Vec::new(),
+        prop: None,
     }
 }
 
@@ -80,8 +108,8 @@ pub(super) fn new_physical_table_scan(ds: &DataSource, ctx: &DispatchContext<'_>
 /// side finds. Only its `StatsVersion` is known here: `FinishIndexPlan` fills
 /// in the rest.
 pub(super) fn new_lookup_table_scan(ds: &DataSource, ctx: &DispatchContext<'_>) -> PhysicalTableScan {
-    let mut ts = new_physical_table_scan(ds, ctx);
-    let stats_version = ds.table_stats.as_ref().map_or(0, StatsInfo::stats_version);
+    let mut ts = new_physical_table_scan(ds, Default::default(), ctx);
+    let stats_version = ds.table_stats.as_deref().map_or(0, StatsInfo::stats_version);
     ts.base.base.set_stats(Some(StatsInfo::new(0.0, []).with_stats_version(stats_version)));
     ts
 }
@@ -131,13 +159,15 @@ pub(super) fn append_extra_handle_col(
 }
 
 /// `PhysicalIndexScan{...}.Init(ds.SCtx(), ds.QueryBlockOffset())` over
-/// `path`'s index with `InitSchema` applied; the caller sets the ranges, the
-/// order and the statistics. `data_source_schema` is the narrower schema a
+/// `path`'s index with `InitSchema` applied, reading `ranges`; the caller sets
+/// the order and the statistics. `data_source_schema` is the narrower schema a
 /// covered partial index reads (`notNullIndexReaderSchema`).
 pub(super) fn new_physical_index_scan(
     ds: &DataSource,
     ctx: &DispatchContext<'_>,
     path: &AccessPath,
+    ranges: SharedRanges,
+    access_condition: SharedConditions,
     is_double_read: bool,
     data_source_schema: Option<Schema>,
 ) -> Result<PhysicalIndexScan, PlanError> {
@@ -151,7 +181,7 @@ pub(super) fn new_physical_index_scan(
     let (idx_cols, idx_col_lens) = path.idx_cols.iter().cloned().unzip();
     let (index_id, index_name) = {
         let info = index.read();
-        (info.id, info.name.original().to_owned())
+        (info.id, info.name.original_name())
     };
     Ok(PhysicalIndexScan {
         base,
@@ -177,7 +207,21 @@ pub(super) fn new_physical_index_scan(
         pk_is_handle_col: ds.pk_is_handle().then(|| ds.handle_cols.first().cloned()).flatten(),
         is_temporary: ds.is_temporary(),
         used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
-        ..PhysicalIndexScan::default()
+        ranges,
+        access_condition,
+        keep_order: false,
+        desc: false,
+        skip_scan: false,
+        skip_scan_prefix_column_count: 0,
+        skip_scan_hinted: false,
+        group_by_col_idxs: Vec::new(),
+        nulls_high_col_idxs: Vec::new(),
+        grouped_ranges: Vec::new(),
+        by_items: Vec::new(),
+        range_info: String::new(),
+        covering_ranges: Vec::new(),
+        tikv_pushdown: None,
+        prop: None,
     })
 }
 
@@ -187,12 +231,12 @@ pub(super) fn new_selection(
     ds: &DataSource,
     ctx: &DispatchContext<'_>,
     conditions: SharedConditions,
-    stats: Option<StatsInfo>,
+    stats: Option<Shared<StatsInfo>>,
     child: PhysicalPlan,
 ) -> PhysicalPlan {
     let mut base = BasePhysicalPlan::new(ctx.allocator, "Selection", ds.base.base.query_block_offset());
     base.base.set_schema_shared(child.schema_shared().cloned());
-    base.base.set_stats(stats);
+    base.base.set_stats_shared(stats);
     base.set_children(vec![child]);
     PhysicalPlan::Selection(PlanBox::new(PhysicalSelection { base, conditions, from_data_source: false }))
 }
@@ -208,7 +252,7 @@ pub(super) fn pushed_down_selection_conditions(
     if ts.store_type != StoreType::TiFlash || ts.filter_condition.is_empty() {
         return ts.filter_condition.clone();
     }
-    let table_stats = ds.table_stats.as_ref().or_else(|| ds.base.base.stats_info());
+    let table_stats = ds.table_stats.as_deref().or_else(|| ds.base.base.stats_info());
     tiflash_predicate_push_down::handle_tiflash_predicate_push_down(
         ts,
         table_stats.and_then(StatsInfo::hist_coll).map_or(0, |hist_coll| hist_coll.realtime_count),
@@ -236,7 +280,7 @@ pub(super) fn add_pushed_down_selection_4_physical_table_scan(
     mut ts: PhysicalTableScan,
     cop: &mut CopTask,
     ds: &DataSource,
-    stats: Option<StatsInfo>,
+    stats: Option<Shared<StatsInfo>>,
     ctx: &DispatchContext<'_>,
 ) {
     let (pushed, root_task_conds) = split_scan_filters(
@@ -260,7 +304,7 @@ pub(super) fn add_pushed_down_selection_4_physical_table_scan(
         };
         new_selection(ds, ctx, pushed, stats, scan)
     };
-    cop.table_plan = Some(Box::new(plan));
+    cop.table_plan = Some(plan);
 }
 
 /// The `AccessPath` fields `addPushedDownSelection4PhysicalIndexScan` reads.
@@ -281,7 +325,7 @@ pub(super) fn add_pushed_down_selection_4_physical_index_scan(
     cop: &mut CopTask,
     ds: &DataSource,
     filters: IndexScanFilters,
-    final_stats: Option<StatsInfo>,
+    final_stats: Option<Shared<StatsInfo>>,
     ctx: &DispatchContext<'_>,
 ) {
     let (table_conds, root_task_conds) = split_virtual_column_filters(filters.table_filters);
@@ -324,7 +368,7 @@ pub(super) fn add_pushed_down_selection_4_physical_index_scan(
         let stats = ds.table_stats.as_ref().map(|stats| stats.scale_by_expect_cnt(count, ctx.skew_ratio));
         new_selection(ds, ctx, index_conds, stats, scan)
     };
-    cop.index_plan = Some(Box::new(index_plan));
+    cop.index_plan = Some(index_plan);
 
     if !table_conds.is_empty() {
         cop.finish_index_plan();
@@ -334,7 +378,7 @@ pub(super) fn add_pushed_down_selection_4_physical_index_scan(
             } else {
                 ctx.pushed_filter_stats(ds, table_plan.stats_info(), &table_conds)
             };
-            cop.table_plan = Some(Box::new(new_selection(ds, ctx, table_conds, stats, *table_plan)));
+            cop.table_plan = Some(new_selection(ds, ctx, table_conds, stats, table_plan));
         }
     }
 }

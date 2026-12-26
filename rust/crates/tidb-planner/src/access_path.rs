@@ -115,25 +115,21 @@ pub fn filter_path_by_isolation_read<P: std::borrow::Borrow<AccessPath>>(
     mpp_warning_sink: Option<&dyn tidb_planner_core_operator_physicalop::enforce::MppWarningSink>,
 ) -> Result<(), tidb_planner_core_base::PlanError> {
     // Go `metadef.IsSystemRelatedDB`.
-    if matches!(
-        tidb_mysql::to_lowercase(db_name).as_str(),
-        "mysql" | "sys" | "workload_schema"
-    ) {
+    if ["mysql", "sys", "workload_schema"].iter().any(|system| tidb_mysql::lowercase_equal(db_name, system)) {
         return Ok(());
     }
-    let available_engines = paths.iter().rev().fold(Vec::<&'static str>::new(), |mut engines, path| {
-        let engine = match path.borrow().store_type {
-            tidb_kv::store_type::StoreType::TiFlash => "tiflash",
-            tidb_kv::store_type::StoreType::TiDb => "tidb",
-            _ => "tikv",
-        };
-        if !engines.contains(&engine) {
-            engines.push(engine);
-        }
-        engines
-    });
-    paths.retain(|path| isolation_read.permits(path.borrow()));
-    if paths.is_empty() {
+    if !paths.iter().any(|path| isolation_read.permits(path.borrow())) {
+        let available_engines = paths.iter().rev().fold(Vec::<&'static str>::new(), |mut engines, path| {
+            let engine = match path.borrow().store_type {
+                tidb_kv::store_type::StoreType::TiFlash => "tiflash",
+                tidb_kv::store_type::StoreType::TiDb => "tidb",
+                _ => "tikv",
+            };
+            if !engines.contains(&engine) {
+                engines.push(engine);
+            }
+            engines
+        });
         let help = if isolation_read.value.to_ascii_lowercase().contains("tiflash") {
             if isolation_read.tiflash_engine_removed_due_to_strict_sql_mode {
                 ". Please check tiflash replica or check if the query is not readonly and sql mode is strict"
@@ -155,11 +151,12 @@ pub fn filter_path_by_isolation_read<P: std::borrow::Borrow<AccessPath>>(
             .into()]),
         ));
     }
+    paths.retain(|path| isolation_read.permits(path.borrow()));
     if let (false, Some(sink)) = (isolation_read.tiflash, mpp_warning_sink) {
         if isolation_read.tiflash_engine_removed_due_to_strict_sql_mode {
-            sink.raise_mpp_warning("MPP mode may be blocked because the query is not readonly and sql mode is strict.");
+            sink.raise_mpp_warning(format_args!("MPP mode may be blocked because the query is not readonly and sql mode is strict."));
         } else {
-            sink.raise_mpp_warning(&format!(
+            sink.raise_mpp_warning(format_args!(
                 "MPP mode may be blocked because 'tidb_isolation_read_engines'(value: '{}') not match, need 'tiflash'.",
                 isolation_read.value
             ));

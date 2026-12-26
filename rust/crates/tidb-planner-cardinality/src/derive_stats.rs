@@ -69,6 +69,7 @@ pub type ColumnId = i64;
 /// `StatsInfo` (the second port of `property/stats_info.go`, keyed `u64`)
 /// is deleted; what the DP rules read is the same profile every plan node
 /// carries.
+use tidb_hack::shared::Shared;
 pub use tidb_planner_property::stats_info::StatsInfo;
 
 /// Go `cardinality.ScaleNDV` (`cardinality/ndv.go:215-262`).
@@ -135,21 +136,31 @@ pub fn estimate_cols_ndv_with_matched_len_and_skew_ratio(
     crate::ndv::estimate_cols_ndv_with_stats(cols, profile, skew_ratio)
 }
 
-/// `StatsInfo.Scale` and `ScaleByExpectCnt` with this package's NDV scaling,
-/// the function Go's `cardinality` registers as `property.ScaleNDVFunc`.
+/// `StatsInfo.scale_with` with this package's NDV scaling, the function Go's
+/// `cardinality` registers as `property.ScaleNDVFunc`.
 pub trait StatsInfoScale {
     /// Go `StatsInfo.Scale`.
     fn scale(&self, factor: f64, skew_ratio: f64) -> StatsInfo;
-    /// Go `StatsInfo.ScaleByExpectCnt`.
-    fn scale_by_expect_cnt(&self, expect_cnt: f64, skew_ratio: f64) -> StatsInfo;
 }
 
 impl StatsInfoScale for StatsInfo {
     fn scale(&self, factor: f64, skew_ratio: f64) -> StatsInfo {
         self.scale_with(factor, skew_ratio, scale_ndv)
     }
+}
 
-    fn scale_by_expect_cnt(&self, expect_cnt: f64, skew_ratio: f64) -> StatsInfo {
-        self.scale_by_expect_cnt_with(expect_cnt, skew_ratio, scale_ndv)
+/// Go `StatsInfo.ScaleByExpectCnt` on the pointer Go calls it on.
+pub trait ScaleByExpectCnt {
+    /// Go `StatsInfo.ScaleByExpectCnt`: the same statistics when nothing is
+    /// scaled down.
+    fn scale_by_expect_cnt(&self, expect_cnt: f64, skew_ratio: f64) -> Self;
+}
+
+impl ScaleByExpectCnt for Shared<StatsInfo> {
+    fn scale_by_expect_cnt(&self, expect_cnt: f64, skew_ratio: f64) -> Self {
+        match self.expect_cnt_factor(expect_cnt) {
+            Some(factor) => self.scale(factor, skew_ratio).into(),
+            None => self.clone(),
+        }
     }
 }

@@ -160,6 +160,7 @@ impl GroupKeys {
         std::mem::swap(&mut self.encoded, &mut self.prefixes);
         self.encoded.clear();
         self.encoded.bytes.reserve(self.prefixes.bytes.len() + item_bytes);
+        self.encoded.ends.reserve(self.key_caps.len());
         for (row, cap) in self.key_caps.iter_mut().enumerate() {
             let start = self.encoded.bytes.len();
             self.encoded.bytes.extend_from_slice(self.prefixes.get(row));

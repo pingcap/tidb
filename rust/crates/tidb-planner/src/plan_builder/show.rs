@@ -87,9 +87,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     ) {
         self.visit_info.push(VisitInfo {
             privilege,
-            database: database.to_owned(),
-            table: table.to_owned(),
-            column: String::new(),
+            database: database.into(),
+            table: table.into(),
+            column: tidb_ast::Name::default(),
             error,
             dynamic_privs: Vec::new(),
             dynamic_with_grant: false,
@@ -106,9 +106,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     ) {
         self.visit_info.push(VisitInfo {
             privilege: tidb_mysql::ExtendedPriv,
-            database: String::new(),
-            table: String::new(),
-            column: String::new(),
+            database: tidb_ast::Name::default(),
+            table: tidb_ast::Name::default(),
+            column: tidb_ast::Name::default(),
             error,
             dynamic_privs: privs.iter().map(|privilege| (*privilege).to_owned()).collect(),
             dynamic_with_grant: with_grant,
@@ -195,7 +195,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         &table_l,
                         VisitAuthError::TableAccessDenied {
                             command: "SHOW VIEW",
-                            table: table_l.clone(),
+                            table: table_l.clone().into(),
                         },
                     );
                 } else {
@@ -210,7 +210,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         &table_l,
                         VisitAuthError::TableAccessDenied {
                             command: "SHOW",
-                            table: table_l.clone(),
+                            table: table_l.clone().into(),
                         },
                     );
                 }
@@ -229,7 +229,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         privilege,
                         &schema_l,
                         &mlog,
-                        VisitAuthError::TableAccessDenied { command, table: mlog.clone() },
+                        VisitAuthError::TableAccessDenied { command, table: mlog.clone().into() },
                     );
                 }
             }
@@ -239,7 +239,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         privilege,
                         &schema_l,
                         &table_l,
-                        VisitAuthError::TableAccessDenied { command, table: table_l.clone() },
+                        VisitAuthError::TableAccessDenied { command, table: table_l.clone().into() },
                     );
                 }
             }
@@ -247,7 +247,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 tidb_mysql::ShowViewPriv,
                 &schema_l,
                 &table_l,
-                VisitAuthError::TableAccessDenied { command: "SHOW VIEW", table: table_l.clone() },
+                VisitAuthError::TableAccessDenied { command: "SHOW VIEW", table: table_l.clone().into() },
             ),
             T::MaterializedViewLogWaitPurge => {
                 let mlog = self.materialized_view_log_name_for_base_table(&schema_l, show);
@@ -255,7 +255,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     tidb_mysql::ShowViewPriv,
                     &schema_l,
                     &mlog,
-                    VisitAuthError::TableAccessDenied { command: "SHOW VIEW", table: mlog.clone() },
+                    VisitAuthError::TableAccessDenied { command: "SHOW VIEW", table: mlog.clone().into() },
                 );
             }
             T::CreateView => {
@@ -265,7 +265,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     &table_l,
                     VisitAuthError::TableAccessDenied {
                         command: "SELECT",
-                        table: table_l.clone(),
+                        table: table_l.clone().into(),
                     },
                 );
                 self.append_show_visit(
@@ -274,7 +274,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     &table_l,
                     VisitAuthError::TableAccessDenied {
                         command: "SHOW VIEW",
-                        table: table_l.clone(),
+                        table: table_l.clone().into(),
                     },
                 );
             }
@@ -313,7 +313,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     "mysql",
                     "",
                     VisitAuthError::DbAccessDenied {
-                        database: "mysql".to_owned(),
+                        database: "mysql".into(),
                     },
                 );
                 if show.tp == T::StatsHealthy {
@@ -330,7 +330,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     &table_l,
                     VisitAuthError::TableAccessDenied {
                         command: "SHOW",
-                        table: table_l.clone(),
+                        table: table_l.clone().into(),
                     },
                 );
                 if show.tp == T::StatsMeta {

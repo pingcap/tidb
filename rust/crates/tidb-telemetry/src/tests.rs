@@ -66,7 +66,7 @@ impl Session for MockSession {
 #[test]
 fn sub_windows_aggregate_by_hour_and_rotation_takes_the_counters() {
     CURRENT_EXECUTE_COUNT.store(3, Ordering::Relaxed);
-    GLOBAL_BUILTIN_FUNCTIONS_USAGE.collect(&BuiltinFunctionsUsage(HashMap::from([("PlusInt".to_owned(), 2)])));
+    GLOBAL_BUILTIN_FUNCTIONS_USAGE.collect(&BuiltinFunctionsUsage(HashMap::from([("PlusInt", 2)])));
     rotate_sub_window();
     assert_eq!(CURRENT_EXECUTE_COUNT.load(Ordering::Relaxed), 0);
     for _ in 0..60 {

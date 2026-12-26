@@ -48,7 +48,7 @@ impl ColumnResolver for TableResolver<'_> {
         self.constant_context.user_vars()
     }
 
-    fn builtin_function_usage_inc(&self, scalar_func_sig_name: &str) {
+    fn builtin_function_usage_inc(&self, scalar_func_sig_name: &'static str) {
         tidb_exprctx::Columns::builtin_function_usage_inc(&self.constant_context, scalar_func_sig_name);
     }
 

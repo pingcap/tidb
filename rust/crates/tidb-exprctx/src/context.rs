@@ -912,7 +912,7 @@ pub trait Columns {
     /// Go `planctx.PlanContext.BuiltinFunctionUsageInc`: counts one use of
     /// the builtin signature named `scalar_func_sig_name`. A context with no
     /// session behind it counts nothing, as Go's `mock.Context`.
-    fn builtin_function_usage_inc(&self, scalar_func_sig_name: &str) {
+    fn builtin_function_usage_inc(&self, scalar_func_sig_name: &'static str) {
         let _ = scalar_func_sig_name;
     }
 

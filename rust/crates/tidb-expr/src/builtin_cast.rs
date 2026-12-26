@@ -183,7 +183,8 @@ fn new_base_builtin_cast_func_4_string(
         return new_base_builtin_func(ctx, func_name, args, tp);
     }
     let mut collation = crate::expr_collation::CollationInfo::default();
-    collation.set_charset_and_collation(tp.charset_name(), tp.collation_name());
+    let (charset, collation_name) = tp.charset_and_collation();
+    collation.set_charset_and_collation(charset, collation_name);
     collation.set_coercibility(Coercibility::EXPLICIT);
     collation.set_explicit_charset(true);
     collation.set_repertoire(if tp.charset_name() == CHARSET_ASCII {
@@ -242,9 +243,10 @@ impl FunctionClass for CastAsStringFunctionClass {
         match arg_ft.eval_type() {
             EvalType::VectorFloat32 => bf.pb_code = ScalarFuncSig::CastVectorFloat32AsString,
             EvalType::String => {
+                let (charset, collation) = self.tp.charset_and_collation();
                 let ec = ExprCollation {
-                    charset: tidb_charset::CharsetName::from(self.tp.charset_name()),
-                    collation: tidb_charset::CharsetName::from(self.tp.collation_name()),
+                    charset: charset.clone(),
+                    collation: collation.clone(),
                     ..ExprCollation::default()
                 };
                 let arg = bf.args.remove(0);

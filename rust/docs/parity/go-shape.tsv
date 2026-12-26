@@ -100,11 +100,11 @@ long	tidb-planner-core-operator-logicalop::predicate_push_down_local	233
 long	tidb-planner-core-operator-physicalop::adjust_three_stage_multi_distinct_with_group_ndv_skew_ratio	209
 long	tidb-planner-core-operator-physicalop::build_final_mode_aggregation_of	214
 long	tidb-planner-core-operator-physicalop::build_index_look_up_task	162
-long	tidb-planner-core-operator-physicalop::clone_shallow	462
+long	tidb-planner-core-operator-physicalop::clone_shallow	461
 long	tidb-planner-core-operator-physicalop::convert_expanded_to_root_task	250
 long	tidb-planner-core-operator-physicalop::get_stream_aggs	169
 long	tidb-planner-core-operator-physicalop::go_node_memory_usage	195
-long	tidb-planner::attach2_task_in	835
+long	tidb-planner::attach2_task_in	834
 long	tidb-planner::attach_hash_agg_to_mpp	317
 long	tidb-planner::build_fast_point_physical_plan	255
 long	tidb-planner::build_multi_update_dml_source	292

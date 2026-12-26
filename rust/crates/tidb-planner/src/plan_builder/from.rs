@@ -135,6 +135,7 @@ use tidb_infoschema::table_source::SourceTable;
 use super::handle_col_helper::HandleCols;
 use super::marker::MarkerKind;
 use super::{
+    table_field_name,
     lower_name_matches, snapshot_schema_and_names, PlanBuilder, EXTRA_COMMIT_TS_NAME,
     EXTRA_HANDLE_NAME,
 };
@@ -236,7 +237,7 @@ pub fn set_preferred_join_type_and_order(
             .into_iter()
             .flatten()
             .map(|alias| tidb_hint::HintedTable {
-                database_name: hints.alias_database(alias),
+                database_name: hints.alias_database(alias).to_owned(),
                 table_name: alias.table_name.clone(),
                 select_offset: alias.select_offset,
                 ..tidb_hint::HintedTable::default()
@@ -1668,9 +1669,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if self.in_explain_stmt {
             self.visit_info.push(super::visit_info::VisitInfo {
                 privilege: tidb_mysql::ShowViewPriv,
-                database: db_lower,
-                table: view_lower,
-                column: String::new(),
+                database: db_lower.into(),
+                table: view_lower.into(),
+                column: tidb_ast::Name::default(),
                 error: super::visit_info::VisitAuthError::ViewNoExplain,
                 dynamic_privs: Vec::new(),
                 dynamic_with_grant: false,
@@ -1931,7 +1932,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 "{}.{}.{}",
                 source.db_name, source.table_name(), EXTRA_PHYS_TBL_ID_NAME
             );
-            let name = self.table_field_name(
+            let name = table_field_name(
                 &source.db_name,
                 &source.table_name(),
                 source

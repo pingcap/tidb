@@ -67,8 +67,8 @@ fn table_reader_clone_rebuilds_the_owned_physical_tree() {
     assert_eq!(cloned.table_scans().len(), 1);
     assert_eq!(cloned.table_scan().unwrap().physical_table_id, 42);
     assert!(!std::ptr::eq(
-        original.table_plan.as_deref().unwrap(),
-        cloned.table_plan.as_deref().unwrap(),
+        original.table_plan.as_ref().unwrap(),
+        cloned.table_plan.as_ref().unwrap(),
     ));
     assert!(cloned.is_common_handle());
     assert_eq!(cloned.store_type, StoreType::TiFlash);
@@ -90,7 +90,7 @@ fn multi_scan_reader_reports_the_real_tree_cardinality() {
     }));
     let reader = PhysicalTableReader {
         base: BasePhysicalPlan::with_id(8, "TableReader", 0),
-        table_plan: Some(Box::new(table_plan)),
+        table_plan: Some(table_plan),
         read_req_type: ReadReqType::Mpp,
         ..PhysicalTableReader::default()
     };

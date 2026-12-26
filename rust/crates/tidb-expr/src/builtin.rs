@@ -761,8 +761,7 @@ pub(crate) fn new_return_field_type_for_base_builtin_func(
             .build(),
     };
     if field_type.has_flag(FieldTypeFlags::BINARY) && field_type.code() != FieldTypeCode::Json {
-        field_type.set_charset_name("binary");
-        field_type.set_collation_name("binary");
+        field_type.set_collation(tidb_charset::Collation::Binary);
     }
     if is_boolean_function(func_name) {
         field_type.add_flags(FieldTypeFlags::IS_BOOLEAN);

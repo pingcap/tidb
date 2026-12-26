@@ -14,28 +14,29 @@ default, and no code that is harder to maintain than Go's shape.
 ## State
 
 Testbed (16-vCPU Xeon 8573C TiDB pod, three TiKV), 256 threads, build
-`77464f6bda`, median of three rounds, against the stored Go baseline:
+`3772cd62e6`, median of at least three rounds, against the stored Go baseline:
 
 | Workload | Rust / Go TPS | Ratio |
 | --- | --- | --- |
-| point select, text protocol | 126.0k / 64.8k | 1.95 |
-| point select | 163.0k / 96.6k | 1.69 |
-| write only | 12,784 / 8,153 | 1.57 |
-| read write | 3,879 / 2,505 | 1.55 |
-| read write, text protocol | 2,428 / 1,724 | **1.41** |
+| point select, text protocol | 126.5k / 64.8k | 1.95 |
+| point select | 159.3k / 96.6k | 1.65 |
+| write only | 12,551 / 8,153 | 1.54 |
+| read write | 3,834 / 2,505 | 1.53 |
+| read write, text protocol | 2,491 / 1,724 | **1.44** |
 
 Below the goal in earlier runs, mostly limited by TiKV: `update_non_index` 1.31,
 insert 1.19, delete 1.11, `bulk_insert` 0.88.
 
 ## Remaining
 
-- [ ] Text read/write needs about 6.5% more. The profile is flat, so this is the
+- [ ] Text read/write needs about 4% more. The profile is flat, so this is the
   statement path as a whole, not one function: P3 of
   `go-shape-refactors-execplan.md` (one bound statement, a statement context that
   refers to the session's state instead of copying it) and P4 (two transaction
   layers instead of four).
 - [ ] The four TiKV-limited workloads: how much of each is TiDB's.
-- [ ] Write only, p99.99: this build measured 78.6 ms, the one before 48.3 ms.
+- [ ] Write only, p99.99: one round of three measured 227 ms, the others 47 and 49 ms;
+  the cause is not known.
 - [ ] No tokio runtime in the server (Go has one runtime). What is left is
   `tidb-background`, two threads, which `TikvStore::runtime()` gives to
   synchronous transactions, the GC worker, log backup and resource-group control.

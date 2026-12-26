@@ -177,7 +177,7 @@ fn datasource_prunes_partial_paths_and_marks_the_ordinary_cached_plan() {
                 ..tidb_model::ColumnInfo::default()
             };
             info
-        })];
+        })].into();
     source.set_table_indices(vec![
         tidb_model::GoShared::new(tidb_model::IndexInfo {
             id: 10,

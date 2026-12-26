@@ -118,8 +118,9 @@ impl CteClass {
     /// Go `CTEClass.MemoryUsage` (`logical_cte.go`). Logical plans are not
     /// charged; physical plans and expressions are, even when shared.
     pub fn memory_usage(&self) -> i64 {
-        // Go unsafe.Sizeof(CTEClass{}) on 64-bit, captured by zzprobe/p01.
-        160 + self
+        /// Go `emptyCTEClassSize`.
+        const EMPTY_CTE_CLASS_SIZE: i64 = 160;
+        EMPTY_CTE_CLASS_SIZE + self
             .seed_part_physical_plan
             .as_ref()
             .map_or(0, |p| p.memory_usage())

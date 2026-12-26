@@ -247,7 +247,7 @@ fn execute_insert_plan(
             Some(planned),
             catalog,
             ctx,
-            root.select_plan.as_deref(),
+            root.select_plan.as_ref(),
             Some(FkTriggerSite { triggers: &mut fk_triggers, plan_id: root.plan_id }),
             None,
             Some(&dml),
@@ -375,7 +375,7 @@ pub(crate) fn run_fk_cascade(
                 catalog,
                 &current_db,
                 ctx,
-                root.select_plan.as_deref(),
+                root.select_plan.as_ref(),
                 &root.fk_triggers,
                 root.delete_col_pos.as_ref(),
                 &root.delete_tables,
@@ -397,7 +397,7 @@ pub(crate) fn run_fk_cascade(
                 catalog,
                 &current_db,
                 ctx,
-                root.select_plan.as_deref(),
+                root.select_plan.as_ref(),
                 Some(root.update_expressions.as_slice()),
                 root.fk_triggers.as_slice(),
                 (root.update_tables.as_slice(), root.update_assigns.as_slice()),
@@ -3047,7 +3047,7 @@ fn run_prepared_update(
         catalog,
         current_db,
         ctx,
-        root.select_plan.as_deref(),
+        root.select_plan.as_ref(),
         Some(root.update_expressions.as_slice()),
         root.fk_triggers.as_slice(),
         (root.update_tables.as_slice(), root.update_assigns.as_slice()),
@@ -3167,12 +3167,12 @@ fn mark_dml_point_source_lock(plan: &mut tidb_planner_core_operator_physicalop::
     use tidb_planner_core_operator_physicalop::PhysicalPlan;
     match plan {
         PhysicalPlan::Dml(root) => {
-            if let Some(child) = root.select_plan.as_deref_mut() {
+            if let Some(child) = root.select_plan.as_mut() {
                 mark_dml_point_source_lock(child, pessimistic);
             }
         }
         PhysicalPlan::TableReader(reader) => {
-            if let Some(child) = reader.table_plan.as_deref_mut() {
+            if let Some(child) = reader.table_plan.as_mut() {
                 mark_dml_point_source_lock(child, pessimistic);
             }
         }
@@ -3752,7 +3752,7 @@ pub fn run_delete_stmt_with_physical(
         catalog,
         current_db,
         ctx,
-        root.select_plan.as_deref(),
+        root.select_plan.as_ref(),
         &root.fk_triggers,
         root.delete_col_pos.as_ref(),
         &root.delete_tables,

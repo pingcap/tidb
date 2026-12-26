@@ -392,12 +392,12 @@ impl MdlTableLocks<'_> {
     fn lock_view_tables(
         &self,
         catalog: &mut tidb_infoschema::SessionExtendedInfoSchema,
-        views: &[(&str, &String)],
+        views: &[(&str, &tidb_ast::Name)],
     ) -> Result<bool, DriverError> {
         let config = self.session.vars.build_parser_config();
         let mut updated = false;
         for (db, table) in views {
-            let mut bodies = vec![((*db).to_owned(), (*table).clone())];
+            let mut bodies = vec![((*db).to_owned(), table.to_string())];
             let mut next = 0;
             while let Some((db, table)) = bodies.get(next).cloned() {
                 next += 1;
@@ -1518,7 +1518,7 @@ impl Session {
     /// autocommit records nothing (`IsAutoCommitTxn && IsReadOnly` returns
     /// before the store), so the hot point-read path pays nothing here
     /// either.
-    fn record_mdl_related_tables(&mut self, stmt: &Stmt, names: &[(String, String)]) -> Result<(), DriverError> {
+    fn record_mdl_related_tables(&mut self, stmt: &Stmt, names: &[(tidb_ast::Name, tidb_ast::Name)]) -> Result<(), DriverError> {
         // Go's `IsAutoCommitTxn && StmtCtx.IsReadOnly` exemption does not
         // apply to locking reads. `SELECT ... FOR UPDATE/FOR SHARE` enters
         // the transaction's related-table map even when autocommit is on.
@@ -1550,7 +1550,7 @@ impl Session {
                         [db, table] => (db.to_string(), table.to_string()),
                         _ => (String::new(), String::new()),
                     };
-                    names.to_mut().push((tidb_hack::go_to_lower(&db), tidb_hack::go_to_lower(&table)));
+                    names.to_mut().push((tidb_ast::lower_name(&db), tidb_ast::lower_name(&table)));
                 }
             }
             // Go `!StmtCtx.IsReadOnly` (`plannercore.IsReadOnly`): a write
@@ -1610,7 +1610,7 @@ impl Session {
     /// Returns whether a table changed since the transaction began was
     /// swapped in: Go's `GetPlanFromPlanCache` step 3 then finds the cached
     /// plan's `RelateVersion` stale (`schemaNotMatch`) and replans.
-    fn record_mdl_related_table_names(&mut self, names: &[(String, String)], read_only: bool) -> Result<bool, DriverError> {
+    fn record_mdl_related_table_names(&mut self, names: &[(tidb_ast::Name, tidb_ast::Name)], read_only: bool) -> Result<bool, DriverError> {
         self.mdl_statement_tables.write().clear();
         self.mdl_statement_locks = if self.in_transaction() {
             crate::MdlStatementLocks::locking(
@@ -1642,7 +1642,7 @@ impl Session {
     /// still update; here the plan reads one image from start to end.
     fn record_mdl_named_tables(
         &mut self,
-        names: &[(String, String)],
+        names: &[(tidb_ast::Name, tidb_ast::Name)],
         implicit_mlogs: bool,
         statement: Option<&Stmt>,
     ) -> Result<bool, DriverError> {
@@ -1707,7 +1707,7 @@ impl Session {
         if let Some(latest) = latest {
             for (db, table) in &locked {
                 if let Some(mlog_name) = Self::implicit_mlog_of(&mut catalog, latest.as_ref(), db, table)? {
-                    mlogs.push((db.to_string(), mlog_name));
+                    mlogs.push((db.as_ref().into(), mlog_name.into()));
                 }
             }
         }
@@ -2618,7 +2618,7 @@ impl Session {
         &mut self,
         sql: &str,
         stmt: Stmt,
-        table_names: Option<&[(String, String)]>,
+        table_names: Option<&[(tidb_ast::Name, tidb_ast::Name)]>,
         prepared: Option<&[tidb_executor::table_privilege::TablePrivilegeRequest]>,
         select_plan: Option<RetainedSelectPlan<'_>>,
         dml_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
@@ -2806,7 +2806,7 @@ impl Session {
         &mut self,
         sql: &str,
         mut stmt: Stmt,
-        table_names: Option<&[(String, String)]>,
+        table_names: Option<&[(tidb_ast::Name, tidb_ast::Name)]>,
         prepared: Option<&[tidb_executor::table_privilege::TablePrivilegeRequest]>,
         mut select_plan: Option<RetainedSelectPlan<'_>>,
         dml_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
@@ -3915,7 +3915,7 @@ struct CachedDmlPreprocess {
     generation: u64,
     current_db: String,
     walked: Stmt,
-    table_names: std::sync::Arc<[(String, String)]>,
+    table_names: std::sync::Arc<[(tidb_ast::Name, tidb_ast::Name)]>,
     has_as_of: bool,
     ignore_calc_found_rows: bool,
     /// The bound tree of the last execution, which the next one binds again

@@ -2599,7 +2599,7 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn rand_ref(&self) -> &Arc<MysqlRng>;
     /// Go `session.BuiltinFunctionUsageInc`, as the statement's plan context
     /// calls it.
-    fn builtin_function_usage_inc_fn(&self) -> Arc<dyn Fn(&str) + Send + Sync>;
+    fn builtin_function_usage_inc_fn(&self) -> Arc<dyn Fn(&'static str) + Send + Sync>;
     /// Go `SessionVars` / `StmtCtx` state `rand`, mutably.
     fn rand_mut(&mut self) -> &mut Arc<MysqlRng>;
     /// Go `SessionVars` / `StmtCtx` state `retry_auto_ids`, read.

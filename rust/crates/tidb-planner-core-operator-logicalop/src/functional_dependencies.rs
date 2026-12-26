@@ -822,7 +822,7 @@ mod tests {
                     };
                     info
                 }),
-        ];
+        ].into();
         source.set_table_indices(vec![tidb_model::GoShared::new(tidb_model::IndexInfo {
             id: 1,
             name: tidb_ast::CiString::new("bc"),
@@ -981,7 +981,7 @@ mod tests {
         };
         let pruned = tidb_model::GoShared::new(tidb_model::ColumnInfo::default());
         pruned.write().add_flag(u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
-        source.columns = vec![pruned];
+        source.columns = vec![pruned].into();
         source.base.base.set_schema(Some(schema(&[3])));
         let fds = plan.extract_fd(&tidb_exprctx::NoColumns);
         assert!(fds.in_closure(&FastIntSet::new([1]), &FastIntSet::new([2, 3])));

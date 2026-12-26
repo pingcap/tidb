@@ -40,7 +40,7 @@ pub fn use_mpp_execution(ctx: &crate::StmtContext, tr: &PhysicalTableReader) -> 
     if !ctx.cost_session().mpp_allowed {
         return false;
     }
-    matches!(tr.table_plan.as_deref(), Some(PhysicalPlan::ExchangeSender(_)))
+    matches!(tr.table_plan.as_ref(), Some(PhysicalPlan::ExchangeSender(_)))
 }
 
 /// Go `collectPlanIDs`.
@@ -63,7 +63,7 @@ pub struct MppGather {
     mpp_query_id: MppQueryId,
     resp_iter: Option<SelectResponseIter>,
     /// Go `columns`: the single table scan's columns.
-    columns: Vec<tidb_model::GoShared<tidb_model::ColumnInfo>>,
+    columns: tidb_hack::shared::Shared<Vec<tidb_model::GoShared<tidb_model::ColumnInfo>>>,
     /// Go `virtualColumnIndex`.
     virtual_column_index: Vec<usize>,
     /// Go `virtualColumnRetFieldTypes`.
@@ -160,7 +160,7 @@ impl MppGather {
             })?;
         let original_plan = v
             .table_plan
-            .as_deref()
+            .as_ref()
             .cloned()
             .ok_or_else(|| ExecError::Internal("the MPP reader has no plan".into()))?;
         let has_virtual_col = meta
@@ -188,7 +188,7 @@ impl MppGather {
                     "should only have one TableScan in MPP fragment(hasVirtualCol: {has_virtual_col}, encounterUnionScan: false)"
                 )));
             }
-            (Vec::new(), Vec::new(), Vec::new())
+            (Default::default(), Vec::new(), Vec::new())
         };
         // Go `b.getSnapshotTS()`.
         let start_ts = ctx.txn_store().map_or(0, |store| store.start_ts());

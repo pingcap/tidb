@@ -185,14 +185,14 @@ pub(crate) fn estimate_index_ranges(
     } else {
         execution_ranges
     };
-    let Some(hist) = ds.table_stats.as_ref().and_then(|stats| stats.hist_coll()) else {
+    let Some(hist) = ds.table_stats.as_deref().and_then(|stats| stats.hist_coll()) else {
         // Go's table always carries a collection; a profile without one
         // keeps the pseudo rate.
         return Ok(tidb_stats::default_row_est(
             tidb_planner_cardinality::ranger_stats_bridge::pseudo_count_by_index_ranges(
                 ranges,
                 ds.table_stats
-                    .as_ref()
+                    .as_deref()
                     .map_or(ranges.len() as f64, |stats| stats.row_count()),
                 source_index.read().unique.then_some(source_index.read().columns.len()),
             ),
@@ -363,7 +363,7 @@ fn generate_and_index_merge_for_normal_index(
     }
     let count_after_access = ds
         .table_stats
-        .as_ref()
+        .as_deref()
         .map_or(0.0, |stats| stats.row_count())
         * super::ordinary::filter_selectivity(ds, &partial_filters, ctx);
     Some(AccessPath {

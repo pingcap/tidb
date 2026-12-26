@@ -718,11 +718,11 @@ impl ColumnInfo {
         self.field_type.set_decimal(decimal);
     }
     /// Go `SetCharset`.
-    pub fn set_charset(&mut self, charset: impl AsRef<str>) {
+    pub fn set_charset(&mut self, charset: impl Into<tidb_parser_types::field_type::CharsetName>) {
         self.field_type.set_charset_name(charset);
     }
     /// Go `SetCollate`.
-    pub fn set_collate(&mut self, collate: impl AsRef<str>) {
+    pub fn set_collate(&mut self, collate: impl Into<tidb_parser_types::field_type::CharsetName>) {
         self.field_type.set_collation_name(collate);
     }
     /// Go `SetElems`.

@@ -1363,9 +1363,9 @@ pub(crate) fn plan_storage_flags(plan: &tidb_planner_core_operator_physicalop::P
             // they are owned fields here, not children.
             PhysicalPlan::CTE(cte) => {
                 stack.push(&cte.seed_plan);
-                stack.extend(cte.recur_plan.as_deref());
+                stack.extend(cte.recur_plan.as_ref());
             }
-            PhysicalPlan::Dml(dml) => stack.extend(dml.select_plan.as_deref()),
+            PhysicalPlan::Dml(dml) => stack.extend(dml.select_plan.as_ref()),
             _ => {}
         }
         stack.extend(node.children());

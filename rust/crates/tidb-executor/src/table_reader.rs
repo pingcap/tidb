@@ -507,7 +507,7 @@ impl TableReaderExecutor {
     ) -> Result<Option<Self>, ExecError> {
         let table_plan = v
             .table_plan
-            .as_deref()
+            .as_ref()
             .ok_or_else(|| ExecError::Internal("the table reader has no plan".into()))?;
         let mut reader = Self::over_plan_with_memo(
             meta,
@@ -1299,13 +1299,13 @@ mod reader_plan_memo_tests {
     #[test]
     fn a_reader_plan_computes_its_net_size_once_per_setting() {
         let scan = PhysicalPlan::TableScan(PlanBox::new(PhysicalTableScan::default()));
-        let reader = PhysicalTableReader { table_plan: Some(Box::new(scan.clone())), ..Default::default() };
+        let reader = PhysicalTableReader { table_plan: Some(scan.clone()), ..Default::default() };
         let memo = ReaderPlanMemo::of(&reader);
         assert!(std::sync::Arc::ptr_eq(&memo, &ReaderPlanMemo::of(&reader.clone())));
         for chunk_rpc in [false, true] {
             assert_eq!(memo.net_data_size(&scan, chunk_rpc), scan.cop_net_data_size(false, chunk_rpc));
         }
-        let fresh = PhysicalTableReader { table_plan: Some(Box::new(scan)), ..Default::default() };
+        let fresh = PhysicalTableReader { table_plan: Some(scan), ..Default::default() };
         assert!(!std::sync::Arc::ptr_eq(&memo, &ReaderPlanMemo::of(&fresh)));
     }
 
@@ -1316,7 +1316,7 @@ mod reader_plan_memo_tests {
         use std::sync::Arc;
         use tidb_kv::store_type::StoreType;
         let mut scan = PhysicalTableScan::default();
-        scan.columns = vec![tidb_model::GoShared::new(tidb_model::ColumnInfo::default())];
+        scan.columns = vec![tidb_model::GoShared::new(tidb_model::ColumnInfo::default())].into();
         let columns = scan.columns.clone();
         let plan = PhysicalPlan::TableScan(PlanBox::new(scan));
         let memo = ReaderPlanMemo::default();

@@ -119,9 +119,9 @@ pub trait SessionPlanContext {
 fn visit(privilege: PrivilegeType, database: &str, table: &str, error: VisitAuthError) -> VisitInfo {
     VisitInfo {
         privilege,
-        database: database.to_owned(),
-        table: table.to_owned(),
-        column: String::new(),
+        database: database.into(),
+        table: table.into(),
+        column: tidb_ast::Name::default(),
         error,
         dynamic_privs: Vec::new(),
         dynamic_with_grant: false,
@@ -133,9 +133,9 @@ fn visit(privilege: PrivilegeType, database: &str, table: &str, error: VisitAuth
 fn dynamic_visit(privs: &[&str], with_grant: bool, error: VisitAuthError) -> VisitInfo {
     VisitInfo {
         privilege: tidb_mysql::ExtendedPriv,
-        database: String::new(),
-        table: String::new(),
-        column: String::new(),
+        database: tidb_ast::Name::default(),
+        table: tidb_ast::Name::default(),
+        column: tidb_ast::Name::default(),
         error,
         dynamic_privs: privs.iter().map(|privilege| (*privilege).to_owned()).collect(),
         dynamic_with_grant: with_grant,
@@ -147,14 +147,14 @@ fn dynamic_visit(privs: &[&str], with_grant: bool, error: VisitAuthError) -> Vis
 fn table_denied(command: &'static str, table: &str) -> VisitAuthError {
     VisitAuthError::TableAccessDenied {
         command,
-        table: table.to_owned(),
+        table: table.into(),
     }
 }
 
 /// Go `ErrDBaccessDenied.GenWithStackByArgs(user, host, db)`.
 fn db_denied(database: &str) -> VisitAuthError {
     VisitAuthError::DbAccessDenied {
-        database: database.to_owned(),
+        database: database.into(),
     }
 }
 
@@ -1928,7 +1928,7 @@ pub fn visit_info_4_priv_check(
                             // from the database, not the table.
                             Some(VisitInfo {
                                 privilege: tidb_mysql::CreateTMPTablePriv,
-                                table: String::new(),
+                                table: tidb_ast::Name::default(),
                                 ..visit
                             })
                         } else {
