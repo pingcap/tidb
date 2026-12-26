@@ -135,7 +135,11 @@ func TestValidator(t *testing.T) {
 			infoschema.ErrTableNotExists.GenWithStackByArgs("test", "missing_t")},
 		{"select SQL_CALC_FOUND_ROWS * from missing_t where (select SQL_CALC_FOUND_ROWS 1)", false,
 			plannererrors.ErrCantUseOptionHere.GenWithStackByArgs("SQL_CALC_FOUND_ROWS")},
+		{"select SQL_CALC_FOUND_ROWS * from t for update of t", false,
+			plannererrors.ErrNotSupportedYet.GenWithStackByArgs("SQL_CALC_FOUND_ROWS with locking reads")},
 		{"select SQL_CALC_FOUND_ROWS * from t for update of missing_t", false,
+			plannererrors.ErrNotSupportedYet.GenWithStackByArgs("SQL_CALC_FOUND_ROWS with locking reads")},
+		{"select * from t for update of missing_t", false,
 			plannererrors.ErrUnknownTable.GenWithStackByArgs("missing_t", "locking clause")},
 		{"create global binding for select SQL_CALC_FOUND_ROWS a from t using select SQL_CALC_FOUND_ROWS a from t", false, nil},
 		{"drop global binding for select SQL_CALC_FOUND_ROWS a from t", false, nil},
@@ -467,6 +471,19 @@ func TestValidator(t *testing.T) {
 	is := infoschema.MockInfoSchema([]*model.TableInfo{coretestsdk.MockSignedTable()})
 	for _, tt := range tests {
 		runSQL(t, tk.Session(), is, tt.sql, tt.inPrepare, tt.err)
+	}
+
+	// issue 74647: binding OF targets must not replace the noop error.
+	tk.MustExec("set tidb_enable_noop_functions = off")
+	for _, sql := range []string{
+		"select * from t for share",
+		"select * from t for share of t",
+		"select * from t for share of t nowait",
+		"select * from t as a for share of a",
+		"select * from t for share of test.t",
+	} {
+		runSQL(t, tk.Session(), is, sql, false,
+			expression.ErrFunctionsNoopImpl.GenWithStackByArgs("LOCK IN SHARE MODE"))
 	}
 
 	// The same access boundary applies when materialized view DDL is enabled.

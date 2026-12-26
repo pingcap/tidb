@@ -163,7 +163,7 @@ func revalidateSQLCalcFoundRows(sctx sessionctx.Context, node ast.Node) error {
 }
 
 // foundRowsPreprocessor validates SELECT entry while retaining the preprocessor's
-// Enter/Leave pairing, including lock-target checks on rejected SELECTs.
+// Enter/Leave pairing.
 type foundRowsPreprocessor struct {
 	*preprocessor
 	allowedSelect     *ast.SelectStmt

@@ -71,6 +71,10 @@ SELECT * FROM t1 LOCK IN SHARE MODE;
 Error 1235 (42000): function LOCK IN SHARE MODE has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions
 SELECT * FROM t1 WHERE a=1 LOCK IN SHARE MODE;
 Error 1235 (42000): function LOCK IN SHARE MODE has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions
+SELECT * FROM t1 FOR SHARE OF t1;
+Error 1235 (42000): function LOCK IN SHARE MODE has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions
+SELECT * FROM t1 FOR SHARE OF t1 NOWAIT;
+Error 1235 (42000): function LOCK IN SHARE MODE has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions
 SELECT * FROM t1 GROUP BY a DESC;
 Error 1235 (42000): function GROUP BY expr ASC|DESC has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions
 SELECT * FROM t1 GROUP BY a ASC;
