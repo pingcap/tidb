@@ -31,7 +31,7 @@ type fkMutator struct {
 	fkGraph
 	ctx     *jobContext
 	job     *model.Job
-	renamed map[fkTable]schemaIDAndTableInfo
+	renamed fkOpRename
 	loaded  map[fkTable]schemaIDAndTableInfo
 	dirty   map[int64]schemaIDAndTableInfo
 }
@@ -124,14 +124,14 @@ func (m *fkMutator) dirtyTables() []schemaIDAndTableInfo {
 }
 
 func (m *fkMutator) rewriteAfterRename() error {
+	if err := validateFK(m.is, m.job, m.renamed); err != nil {
+		return err
+	}
 	if !vardef.EnableForeignKey.Load() {
 		return nil
 	}
 	for old, info := range m.renamed {
-		db, ok := m.is.SchemaByID(info.schemaID)
-		if !ok {
-			return fkError{err: infoschema.ErrDatabaseNotExists.GenWithStackByArgs(info.schemaID)}
-		}
+		db, _ := m.is.SchemaByID(info.schemaID)
 		if !m.renameChangesReference(old, info.tblInfo.ID, db.Name, info.tblInfo.Name) {
 			continue
 		}
@@ -144,6 +144,10 @@ func (m *fkMutator) rewriteAfterRename() error {
 			return err
 		}
 	}
+	return nil
+}
+
+func (m *fkMutator) persistRenamedChildren() error {
 	for _, info := range m.dirty {
 		if err := updateTable(m.ctx.metaMut, info.schemaID, info.tblInfo, false); err != nil {
 			return err

@@ -172,7 +172,7 @@ func initializeChangingIndexes(
 	return nil
 }
 
-func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
+func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, err error) {
 	args, err := model.GetModifyColumnArgs(job)
 	defer func() {
 		failpoint.InjectCall("getModifyColumnType", args.ModifyColumnType)
@@ -187,6 +187,15 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		return ver, errors.Trace(err)
 	}
 
+	// A failed step restores the entry flags in KV even if precheck cleared them in memory.
+	hadModifyFlag := hasModifyFlag(oldCol)
+	defer func() {
+		if err != nil && hadModifyFlag && job.SchemaState == model.StateNone && !job.IsRollingback() &&
+			(isFKError(err) || job.IsCancelled()) && args.ModifyColumnType != model.ModifyTypeNone {
+			job.State = model.JobStateRollingback
+		}
+	}()
+
 	// The column found by name may not be the one checked when the job was submitted.
 	if job.SchemaState == model.StateNone && !job.IsRollingback() {
 		if err := validateOwnerFK(jobCtx, job, fkOpModifyCol{
@@ -195,11 +204,6 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 			oldCol: oldCol,
 			newCol: args.Column,
 		}); err != nil {
-			// A checked change can persist temporary flags while still in StateNone.
-			if isFKError(err) && hasModifyFlag(oldCol) &&
-				args.ModifyColumnType != model.ModifyTypeNone {
-				job.State = model.JobStateRollingback
-			}
 			return ver, err
 		}
 		if err := checkGeometryModify(oldCol, args.Column); err != nil {
@@ -561,10 +565,6 @@ func (w *worker) finishModifyColumnWithoutReorg(
 
 	childTableInfos, err := rewriteAfterColumnRename(jobCtx, job, tblInfo, oldCol.Name, newCol.Name)
 	if err != nil {
-		// A checked change can persist temporary flags while still in StateNone.
-		if isFKError(err) && hasModifyFlag(oldCol) {
-			job.State = model.JobStateRollingback
-		}
 		return ver, errors.Trace(err)
 	}
 	mvRelatedInfos, err := buildMaterializedViewRelatedTableInfoForModifyColumn(
@@ -577,9 +577,6 @@ func (w *worker) finishModifyColumnWithoutReorg(
 	multiInfos := append(childTableInfos, mvRelatedInfos...)
 	ver, err = updateVersionAndTableInfoWithCheck(jobCtx, job, tblInfo, true, multiInfos...)
 	if err != nil {
-		if (isFKError(err) || job.IsCancelled()) && hasModifyFlag(oldCol) {
-			job.State = model.JobStateRollingback
-		}
 		return ver, errors.Trace(err)
 	}
 
@@ -2460,13 +2457,15 @@ func GetModifiableColumnJob(
 	if err = processModifyColumnOptions(sctx, newCol, specNewColumn.Options, col.GeneratedExprString); err != nil {
 		return nil, errors.Trace(err)
 	}
-	if err = validateFK(is, nil, fkOpModifyCol{
-		schema: schema.Name.L,
-		tbl:    t.Meta(),
-		oldCol: col.ColumnInfo,
-		newCol: newCol.ColumnInfo,
-	}); err != nil {
-		return nil, errors.Trace(err)
+	if is != nil {
+		if err = validateFK(is, nil, fkOpModifyCol{
+			schema: schema.Name.L,
+			tbl:    t.Meta(),
+			oldCol: col.ColumnInfo,
+			newCol: newCol.ColumnInfo,
+		}); err != nil {
+			return nil, errors.Trace(err)
+		}
 	}
 
 	if err = checkGeometryColumn(newCol.ColumnInfo); err != nil {

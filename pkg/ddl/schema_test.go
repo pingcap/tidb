@@ -1241,12 +1241,23 @@ func TestForeignKeyReadOnlyChild(t *testing.T) {
 			other.MustExec("alter database ro_late read only = 1")
 		})
 		// Simulate a child created after the job's write targets were collected.
+		var sawFlag atomic.Bool
+		var jobID atomic.Int64
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
 			if job.Type == model.ActionModifyColumn {
 				job.InvolvingSchemaInfo = nil
+				jobID.Store(job.ID)
+				info, err := meta.NewReader(store.GetSnapshot(kv.MaxVersion)).GetTable(job.SchemaID, job.TableID)
+				if err == nil && mysql.HasPreventNullInsertFlag(info.Columns[0].GetFlag()) {
+					sawFlag.Store(true)
+				}
 			}
 		})
 		tk.MustGetErrCode("alter table p_late change id k int not null", errno.ErrSchemaInReadOnlyMode)
+		require.True(t, sawFlag.Load())
+		history, err := ddl.GetHistoryJobByID(tk.Session(), jobID.Load())
+		require.NoError(t, err)
+		require.Equal(t, model.JobStateRollbackDone, history.State)
 		// Rollback must remove the temporary NULL write restriction.
 		tk.MustExec("insert into p_late(id) values (null)")
 		tk.MustQuery("select referenced_column_name from information_schema.key_column_usage " +

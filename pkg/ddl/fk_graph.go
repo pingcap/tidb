@@ -87,6 +87,37 @@ func (g fkGraph) childExists(ref *model.ReferredFKInfo) (bool, error) {
 	return err == nil, err
 }
 
+func (g fkGraph) hasLiveIncomingRef(schema, name string) (bool, error) {
+	for _, ref := range g.incomingRefs(schema, name) {
+		live, err := g.childExists(ref)
+		if err != nil {
+			return false, fkLookupError{err}
+		}
+		if live {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (g fkGraph) liveTableEdges(schema, name string, outgoing []*model.FKInfo) ([]fkEdge, error) {
+	edges := g.tableEdges(schema, name, outgoing)
+	live := edges[:0]
+	for _, edge := range edges {
+		if edge.child != nil {
+			exists, err := g.childExists(edge.child)
+			if err != nil {
+				return nil, fkLookupError{err}
+			}
+			if !exists {
+				continue
+			}
+		}
+		live = append(live, edge)
+	}
+	return live, nil
+}
+
 // A rename chain can return to the same lookup key with different casing.
 // Compare with the stored name because the SQL source spelling may differ.
 func (g fkGraph) renameChangesReference(old fkTable, id int64, schema, name ast.CIStr) bool {

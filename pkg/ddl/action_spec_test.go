@@ -16,9 +16,9 @@ package ddl
 
 import (
 	"context"
-	"errors"
 	"testing"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -60,6 +60,16 @@ func TestActionSpecsComplete(t *testing.T) {
 }
 
 func TestActionSpecsDispatchAndEdgeCases(t *testing.T) {
+	for _, state := range []model.SchemaState{model.StateWriteOnly, model.StateWriteReorganization} {
+		job := &model.Job{
+			Type: model.ActionAddForeignKey, State: model.JobStateCancelling,
+			SchemaState: state, MultiSchemaInfo: &model.MultiSchemaInfo{},
+		}
+		_, err := cancelAddForeignKey(nil, nil, job)
+		require.ErrorIs(t, err, dbterror.ErrCancelledDDLJob)
+		require.True(t, job.IsRollingback())
+	}
+
 	// Unknown / deprecated / reserved action types are rejected cleanly.
 	for _, tp := range []model.ActionType{
 		model.ActionNone,
@@ -265,7 +275,7 @@ var auditedActionFKPolicies = map[model.ActionType]fkAudit{
 	model.ActionAddIndex:                        fkAuditNone,
 	model.ActionDropIndex:                       fkAuditSingleTableTransition,
 	model.ActionAddForeignKey:                   fkAuditNonSingleTableLifecycle,
-	model.ActionDropForeignKey:                  fkAuditNone,
+	model.ActionDropForeignKey:                  fkAuditNonSingleTableLifecycle,
 	model.ActionTruncateTable:                   fkAuditNonSingleTableLifecycle,
 	model.ActionModifyColumn:                    fkAuditSingleTableTransition,
 	model.ActionRebaseAutoID:                    fkAuditNone,
@@ -276,8 +286,8 @@ var auditedActionFKPolicies = map[model.ActionType]fkAudit{
 	model.ActionRenameIndex:                     fkAuditNone,
 	model.ActionAddTablePartition:               fkAuditNone,
 	model.ActionDropTablePartition:              fkAuditNone,
-	model.ActionCreateView:                      fkAuditNone,
-	model.ActionModifyTableCharsetAndCollate:    fkAuditNone,
+	model.ActionCreateView:                      fkAuditNonSingleTableLifecycle,
+	model.ActionModifyTableCharsetAndCollate:    fkAuditSingleTableTransition,
 	model.ActionTruncateTablePartition:          fkAuditNone,
 	model.ActionDropView:                        fkAuditNone,
 	model.ActionRecoverTable:                    fkAuditNonSingleTableLifecycle,
@@ -287,9 +297,9 @@ var auditedActionFKPolicies = map[model.ActionType]fkAudit{
 	model.ActionRepairTable:                     fkAuditNone,
 	model.ActionSetTiFlashReplica:               fkAuditNone,
 	model.ActionUpdateTiFlashReplicaStatus:      fkAuditNone,
-	model.ActionAddPrimaryKey:                   fkAuditNone,
+	model.ActionAddPrimaryKey:                   fkAuditSingleTableTransition,
 	model.ActionDropPrimaryKey:                  fkAuditSingleTableTransition,
-	model.ActionCreateSequence:                  fkAuditNone,
+	model.ActionCreateSequence:                  fkAuditNonSingleTableLifecycle,
 	model.ActionAlterSequence:                   fkAuditNone,
 	model.ActionDropSequence:                    fkAuditNone,
 	model.ActionModifyTableAutoIDCache:          fkAuditNone,
@@ -334,15 +344,15 @@ var auditedActionFKPolicies = map[model.ActionType]fkAudit{
 	model.ActionAlterMaskingPolicy:              fkAuditNone,
 	model.ActionDropMaskingPolicy:               fkAuditNone,
 	model.ActionAlterTableSetRegionSplitPolicy:  fkAuditNone,
-	model.ActionCreateMaterializedViewLog:       fkAuditNone,
-	model.ActionCreateMaterializedView:          fkAuditNone,
+	model.ActionCreateMaterializedViewLog:       fkAuditNonSingleTableLifecycle,
+	model.ActionCreateMaterializedView:          fkAuditNonSingleTableLifecycle,
 	model.ActionDropMaterializedViewLog:         fkAuditNone,
 	model.ActionDropMaterializedView:            fkAuditNone,
 	model.ActionAlterMaterializedViewRefresh:    fkAuditNone,
 	model.ActionAlterMaterializedViewLogPurge:   fkAuditNone,
 	model.ActionAlterMaterializedViewAttributes: fkAuditNone,
 	model.ActionMViewRefreshOutOfPlaceCutover:   fkAuditNone,
-	model.ActionCreateMaterializedViewShadow:    fkAuditNone,
+	model.ActionCreateMaterializedViewShadow:    fkAuditNonSingleTableLifecycle,
 	model.ActionDropMaterializedViewShadow:      fkAuditNone,
 	model.ActionAlterTableAffinityPolicy:        fkAuditNone,
 	model.ActionRecalculateStorageClassInterval: fkAuditNone,
@@ -482,6 +492,84 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 	ref := &model.ReferredFKInfo{
 		ChildSchema: name("test"), ChildTable: child.Name, ChildFKName: name("fk"), Cols: []ast.CIStr{col.Name},
 	}
+	t.Run("Same index loses coverage", func(t *testing.T) {
+		for _, tp := range []byte{mysql.TypeVarchar, mysql.TypeBlob} {
+			p, c := parent.Clone(), child.Clone()
+			p.Columns[0].SetType(tp)
+			c.Columns[0].SetType(tp)
+			snapshot := &recoverTableForeignKeyInfoSchema{InfoSchema: infoschema.MockInfoSchema([]*model.TableInfo{p, c})}
+			for _, old := range []*model.TableInfo{p, c} {
+				snapshot.referred = nil
+				if old == p {
+					snapshot.referred = []*model.ReferredFKInfo{ref}
+				}
+				old.Indices[0].Columns[0].Length = 10
+				next := old.Clone()
+				next.Columns[0].SetFlen(20)
+				err := validateFK(snapshot, nil, fkOpTransition{schema: "test", oldTbl: old, newTbl: next})
+				require.ErrorIsf(t, err, dbterror.ErrDropIndexNeededInForeignKey, "%s type %d", old.Name, tp)
+			}
+		}
+	})
+	t.Run("Incoming eligibility", func(t *testing.T) {
+		is.referred = []*model.ReferredFKInfo{ref}
+		defer func() { is.referred = nil }()
+		defer vardef.EnableForeignKey.Store(true)
+		for _, tc := range []struct {
+			tbl  model.TableInfo
+			want error
+		}{
+			{model.TableInfo{}, nil},
+			{model.TableInfo{Partition: &model.PartitionInfo{Enable: true}}, infoschema.ErrForeignKeyOnPartitioned},
+			{model.TableInfo{TTLInfo: &model.TTLInfo{}}, dbterror.ErrUnsupportedTTLReferencedByFK},
+			{model.TableInfo{TempTableType: model.TempTableGlobal}, infoschema.ErrCannotAddForeign},
+			{model.TableInfo{View: &model.ViewInfo{}}, infoschema.ErrCannotAddForeign},
+			{model.TableInfo{Sequence: &model.SequenceInfo{}}, infoschema.ErrCannotAddForeign},
+			{model.TableInfo{MaterializedView: &model.MaterializedViewInfo{}}, infoschema.ErrCannotAddForeign},
+			{model.TableInfo{MaterializedViewLog: &model.MaterializedViewLogInfo{}}, infoschema.ErrCannotAddForeign},
+			{model.TableInfo{MaterializedViewShadow: &model.MaterializedViewShadowInfo{}}, infoschema.ErrCannotAddForeign},
+		} {
+			tc.tbl.Name, tc.tbl.Columns, tc.tbl.Indices = parent.Name, parent.Columns, parent.Indices
+			for _, enabled := range []bool{true, false} {
+				vardef.EnableForeignKey.Store(enabled)
+				require.ErrorIs(t, validateFK(is, nil, fkOpAdd{schema: "test", tbl: &tc.tbl}), tc.want)
+			}
+		}
+	})
+	t.Run("Incoming lookups", func(t *testing.T) {
+		is.referred = []*model.ReferredFKInfo{ref}
+		defer func() { is.referred = nil }()
+		info := &model.RecoverTableInfo{TableInfo: parent}
+		transient := errors.New("snapshot unavailable")
+		reader := &recoverTableForeignKeySnapshotReader{err: errors.Trace(fkLookupError{transient})}
+		require.Same(t, transient, validateFK(is, nil, fkOpRecover{
+			schema: "test", snap: reader,
+			info: &model.RecoverTableInfo{TableInfo: child, OldSchemaName: "test", OldTableName: "old", SnapshotTS: 1},
+		}))
+		db, ok := is.SchemaByName(name("test"))
+		require.True(t, ok)
+		for _, op := range []fkOp{
+			fkOpRename{{"test", "old"}: {schemaID: db.ID, tblInfo: parent}},
+			fkOpAdd{schema: "test", tbl: parent},
+			fkOpDrop{targets: []ast.Ident{{Schema: name("test"), Name: parent.Name}}, action: model.ActionDropTable, fkCheck: true},
+			fkOpIsolate{schema: "test", tbl: parent, action: model.ActionAlterTTLInfo},
+			fkOpDropCol{schema: "test", tbl: parent, col: "a"},
+			fkOpDropIdx{schema: "test", tbl: parent, idx: parent.Indices[0]},
+			fkOpModifyCol{schema: "test", tbl: parent, oldCol: col, newCol: col.Clone()},
+			fkOpRecover{schema: "test", info: info},
+			fkOpRecoverSchema{schema: "test", oldSchema: "test", tables: []*model.RecoverTableInfo{info}},
+			fkOpTransition{schema: "test", oldTbl: parent, newTbl: parent.Clone()},
+		} {
+			failure := fkLookupFailure{InfoSchema: is, err: errors.Trace(errors.New("transient read"))}
+			err := validateFK(failure, nil, op)
+			require.Samef(t, failure.err, err, "%T", op)
+			require.Samef(t, failure.err, validateFK(failure, &model.Job{}, op), "%T", op)
+			require.False(t, isFKError(err))
+			require.False(t, isPermanentRecoverTableForeignKeyError(err))
+			failure.err = infoschema.ErrTableNotExists
+			require.NoError(t, validateFK(failure, nil, op))
+		}
+	})
 	t.Run("OwnerFKSnapshot", func(t *testing.T) {
 		store, err := mockstore.NewMockStore()
 		require.NoError(t, err)
@@ -630,6 +718,12 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 			action:  model.ActionDropTable,
 			fkCheck: true,
 		}))
+		err := validateFK(failure, nil, fkOpRecover{
+			schema: "test",
+			info:   &model.RecoverTableInfo{TableInfo: parent},
+		})
+		require.Same(t, failure.err, err)
+		require.False(t, isPermanentRecoverTableForeignKeyError(err))
 		for _, missing := range []error{infoschema.ErrTableNotExists, infoschema.ErrDatabaseNotExists} {
 			failure.err = missing
 			add.fkCheck = true
@@ -642,7 +736,11 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 	})
 	t.Run("missing child table", func(t *testing.T) {
 		stale := &recoverTableForeignKeyInfoSchema{InfoSchema: infoschema.MockInfoSchema([]*model.TableInfo{parent}), referred: []*model.ReferredFKInfo{ref}}
-		require.NoError(t, (fkValidator{fkGraph: fkGraph{stale}}).validateTableEdges("test", parent, true))
+		require.NoError(t, (fkValidator{fkGraph: fkGraph{stale}}).validateIncoming("test", parent))
+		require.NoError(t, validateFK(stale, nil, fkOpRecover{
+			schema: "test",
+			info:   &model.RecoverTableInfo{TableInfo: parent},
+		}))
 		graph := fkGraph{is: infoschema.MockInfoSchema([]*model.TableInfo{parent})}
 		other, err := graph.oppositeColumn(fkEdge{child: ref}, 0)
 		require.NoError(t, err)

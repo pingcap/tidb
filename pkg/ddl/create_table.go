@@ -405,6 +405,9 @@ func (w *worker) onCreateTables(jobCtx *jobContext, job *model.Job) (int64, erro
 		tableInfo := tblArgs.TableInfo
 		stubJob.TableID = tableInfo.ID
 		if tableInfo.Sequence != nil {
+			if err := validateOwnerFK(jobCtx, job, fkOpAdd{schema: job.SchemaName, tbl: tableInfo}); err != nil {
+				return ver, err
+			}
 			err := createSequenceWithCheck(jobCtx.metaMut, stubJob, tableInfo)
 			if err != nil {
 				job.State = model.JobStateCancelled
@@ -489,6 +492,9 @@ func onCreateView(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 		return ver, errors.Trace(err)
 	}
 	tbInfo, orReplace := args.TableInfo, args.OnExistReplace
+	if err := validateOwnerFK(jobCtx, job, fkOpAdd{schema: job.SchemaName, tbl: tbInfo}); err != nil {
+		return ver, err
+	}
 	tbInfo.State = model.StateNone
 
 	metaMut := jobCtx.metaMut

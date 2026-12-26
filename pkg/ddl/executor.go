@@ -951,7 +951,7 @@ func (e *executor) RecoverSchema(ctx sessionctx.Context, recoverSchemaInfo *mode
 	recoverTbls := recoverSchemaInfo.RecoverTableInfos
 	if recoverSchemaInfo.LoadTablesOnExecute {
 		snap := meta.NewReader(e.store.GetSnapshot(kv.NewVersion(recoverSchemaInfo.SnapshotTS)))
-		tables, err := snap.ListTables(context.Background(), recoverSchemaInfo.DBInfo.ID)
+		tables, err := snap.ListTables(e.ctx, recoverSchemaInfo.DBInfo.ID)
 		if err != nil {
 			return errors.Trace(err)
 		}
@@ -1300,6 +1300,12 @@ func (e *executor) createTableWithInfoJob(
 		actionType = model.ActionCreateSequence
 	default:
 		actionType = model.ActionCreateTable
+	}
+
+	if tbInfo.IsView() || tbInfo.IsSequence() {
+		if err := validateFK(is, nil, fkOpAdd{schema: schema.Name.L, tbl: tbInfo}); err != nil {
+			return nil, err
+		}
 	}
 
 	var involvingSchemas []model.InvolvingSchemaInfo
@@ -5438,6 +5444,13 @@ func (e *executor) renameTable(ctx sessionctx.Context, oldIdent, newIdent ast.Id
 		if isSystemTableInNextGen(schemas[0].Name.L, tbl.Meta().Name.L) {
 			return dbterror.ErrForbiddenDDL.FastGenByArgs(fmt.Sprintf("Rename system table '%s.%s'", schemas[0].Name.L, oldIdent.Name.L))
 		}
+		dest := *tbl.Meta()
+		dest.Name = newIdent.Name
+		if err := validateFK(is, nil, fkOpRename{
+			{schemas[0].Name.L, oldIdent.Name.L}: {schemaID: schemas[1].ID, tblInfo: &dest},
+		}); err != nil {
+			return err
+		}
 	}
 
 	job := &model.Job{
@@ -5475,6 +5488,8 @@ func (e *executor) renameTables(ctx sessionctx.Context, oldIdents, newIdents []a
 
 	tables := make(map[string]int64)
 	infos := make([]*model.RenameTableArgs, 0, len(oldIdents))
+	renamed := make(fkOpRename)
+	sources := make(map[int64]fkTable)
 	for i := range oldIdents {
 		schemas, tableID, err = ExtractTblInfos(is, oldIdents[i], newIdents[i], isAlterTable, tables)
 		if err != nil {
@@ -5496,6 +5511,12 @@ func (e *executor) renameTables(ctx sessionctx.Context, oldIdents, newIdents []a
 			if isSystemTableInNextGen(schemas[0].Name.L, oldIdents[i].Name.L) {
 				return dbterror.ErrForbiddenDDL.FastGenByArgs(fmt.Sprintf("Rename system table '%s.%s'", schemas[0].Name.L, oldIdents[i].Name.L))
 			}
+			if _, ok := sources[tableID]; !ok {
+				sources[tableID] = fkTable{schemas[0].Name.L, oldIdents[i].Name.L}
+			}
+			dest := *t.Meta()
+			dest.Name = newIdents[i].Name
+			renamed[sources[tableID]] = schemaIDAndTableInfo{schemaID: schemas[1].ID, tblInfo: &dest}
 		}
 
 		infos = append(infos, &model.RenameTableArgs{
@@ -5515,6 +5536,10 @@ func (e *executor) renameTables(ctx sessionctx.Context, oldIdents, newIdents []a
 				Database: schemas[1].Name.L, Table: newIdents[i].Name.L,
 			},
 		)
+	}
+
+	if err := validateFK(is, nil, renamed); err != nil {
+		return err
 	}
 
 	job := &model.Job{
@@ -8296,6 +8321,7 @@ func (e *executor) DoDDLJobWrapper(ctx sessionctx.Context, jobW *JobWrapper) (re
 		SessionAlias: ctx.GetSessionVars().SessionAlias,
 		TraceID:      traceevent.TraceIDFromContext(ctx.GetTraceCtx()),
 	}
+	involveFKChildren(e.infoCache.GetLatest(), jobW)
 	if err := job.CheckInvolvingSchemaInfo(); err != nil {
 		return err
 	}
@@ -8307,7 +8333,6 @@ func (e *executor) DoDDLJobWrapper(ctx sessionctx.Context, jobW *JobWrapper) (re
 	job.AddSystemVars(vardef.DefaultWeekFormat, ctx.GetExprCtx().GetEvalCtx().GetDefaultWeekFormatMode())
 	// Get a global job ID and put the DDL job in the queue.
 	setDDLJobQuery(ctx, job)
-	involveFKChildren(e.infoCache.GetLatest(), jobW)
 	// A job can wait behind a read-only transition after its SQL passed
 	// preprocessing. Persist the submitter's bypass decision for the owner.
 	// RefreshMeta must publish restored metadata even for a read-only database.

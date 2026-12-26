@@ -124,6 +124,8 @@ type fkOp interface {
 	isFKOp()
 }
 
+type fkOpRename map[fkTable]schemaIDAndTableInfo
+
 type fkOpAdd struct {
 	schema        string
 	tbl           *model.TableInfo
@@ -184,6 +186,7 @@ type fkOpTransition struct {
 	newTbl *model.TableInfo
 }
 
+func (fkOpRename) isFKOp()        {}
 func (fkOpTransition) isFKOp()    {}
 func (fkOpAdd) isFKOp()           {}
 func (fkOpDrop) isFKOp()          {}
@@ -197,6 +200,8 @@ func (fkOpDropIdx) isFKOp()       {}
 func (v fkValidator) validate(op fkOp) error {
 	var err error
 	switch op := op.(type) {
+	case fkOpRename:
+		err = v.validateRename(op)
 	case fkOpTransition:
 		err = v.validateTableTransition(op)
 	case fkOpAdd:
@@ -206,10 +211,9 @@ func (v fkValidator) validate(op fkOp) error {
 	case fkOpIsolate:
 		err = v.validateLifecycle(op.schema, op.tbl, op.action)
 	case fkOpRecoverSchema:
-		return v.validateSchemaRecovery(op)
+		err = v.validateSchemaRecovery(op)
 	case fkOpRecover:
-		// The recovery handler distinguishes permanent failures from retryable snapshot errors.
-		return v.validateRecovery(op.schema, op.info, op.snap)
+		err = v.validateRecovery(op.schema, op.info, op.snap)
 	case fkOpModifyCol:
 		err = v.validateColumnChange(op.schema, op.tbl, op.oldCol, op.newCol)
 	case fkOpDropCol:
@@ -219,7 +223,8 @@ func (v fkValidator) validate(op fkOp) error {
 	default:
 		err = errors.Errorf("unknown foreign key operation %T", op)
 	}
-	if lookup, ok := err.(fkLookupError); ok {
+	var lookup fkLookupError
+	if goerrors.As(err, &lookup) {
 		return lookup.error
 	}
 	if err == nil || v.job == nil {
@@ -228,20 +233,40 @@ func (v fkValidator) validate(op fkOp) error {
 	return fkError{err: err}
 }
 
+func (v fkValidator) validateRename(renamed fkOpRename) error {
+	for _, info := range renamed {
+		db, ok := v.is.SchemaByID(info.schemaID)
+		if !ok {
+			return infoschema.ErrDatabaseNotExists.GenWithStackByArgs(info.schemaID)
+		}
+		dest := fkTable{db.Name.L, info.tblInfo.Name.L}
+		// With enforcement disabled the incoming references stay at the old name.
+		if prev, moved := renamed[dest]; moved && (vardef.EnableForeignKey.Load() || prev.tblInfo.ID == info.tblInfo.ID) {
+			continue
+		}
+		if err := v.validateIncoming(dest.schema, info.tblInfo); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (v fkValidator) validateAdd(op fkOpAdd) error {
-	if !vardef.EnableForeignKey.Load() {
-		if op.edge == nil {
-			if op.tbl.GetPartitionInfo() != nil {
-				return v.validateLifecycle(op.schema, op.tbl, model.ActionAlterTablePartitioning)
-			}
-			if op.tbl.TTLInfo != nil {
-				return v.validateLifecycle(op.schema, op.tbl, model.ActionAlterTTLInfo)
+	if op.edge == nil {
+		if vardef.EnableForeignKey.Load() {
+			for _, fk := range op.tbl.ForeignKeys {
+				if fk.Version < model.FKVersion1 {
+					continue
+				}
+				if err := v.validateEdge(op.schema, op.tbl, fk, op.fkCheck); err != nil {
+					return err
+				}
 			}
 		}
-		return nil
+		return v.validateIncoming(op.schema, op.tbl)
 	}
-	if op.edge == nil {
-		return v.validateTableEdges(op.schema, op.tbl, op.fkCheck)
+	if !vardef.EnableForeignKey.Load() {
+		return nil
 	}
 	if err := v.validateEdge(op.schema, op.tbl, op.edge, op.fkCheck); err != nil {
 		return err
@@ -256,14 +281,17 @@ func (v fkValidator) validateAdd(op fkOpAdd) error {
 	return nil
 }
 
-func (v fkValidator) validateTableEdges(schema string, t *model.TableInfo, fkCheck bool) error {
-	for _, fk := range t.ForeignKeys {
-		if fk.Version < model.FKVersion1 {
-			continue
+func (v fkValidator) validateIncoming(schema string, t *model.TableInfo) error {
+	if !vardef.EnableForeignKey.Load() {
+		ineligible := checkFKTableEligibility(t, true)
+		if ineligible == nil {
+			return nil
 		}
-		if err := v.validateEdge(schema, t, fk, fkCheck); err != nil {
+		live, err := v.hasLiveIncomingRef(schema, t.Name.L)
+		if err != nil || !live {
 			return err
 		}
+		return ineligible
 	}
 	for _, ref := range v.incomingRefs(schema, t.Name.L) {
 		child, fk, err := v.childConstraint(ref)
@@ -296,14 +324,12 @@ func (v fkValidator) validateSchemaRecovery(op fkOpRecoverSchema) error {
 				return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("flashback database with foreign keys outside the recovered tables")
 			}
 		}
-		for _, ref := range v.incomingRefs(op.schema, tbl.Name.L) {
-			exists, err := v.childExists(ref)
-			if err != nil {
-				return err
-			}
-			if exists {
-				return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("flashback database referenced by foreign keys")
-			}
+		live, err := v.hasLiveIncomingRef(op.schema, tbl.Name.L)
+		if err != nil {
+			return err
+		}
+		if live {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("flashback database referenced by foreign keys")
 		}
 	}
 	return nil
@@ -356,9 +382,12 @@ func (v fkValidator) validateRecovery(
 				"recover/flashback table with foreign keys")
 		}
 	}
-	if len(v.incomingRefs(schema, tbInfo.Name.L)) > 0 {
-		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
-			"recover/flashback table referenced by foreign keys")
+	live, err := v.hasLiveIncomingRef(schema, tbInfo.Name.L)
+	if err != nil {
+		return err
+	}
+	if live {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("recover/flashback table referenced by foreign keys")
 	}
 	return nil
 }
@@ -401,15 +430,26 @@ func (v fkValidator) validateEdge(
 	return checkTableForeignKey(referTblInfo, tbInfo, fk)
 }
 
-func checkTableForeignKey(referTblInfo, tblInfo *model.TableInfo, fkInfo *model.FKInfo) error {
-	if referTblInfo.TempTableType != model.TempTableNone || tblInfo.TempTableType != model.TempTableNone {
+func checkFKTableEligibility(tbl *model.TableInfo, asParent bool) error {
+	if tbl.TempTableType != model.TempTableNone || tbl.IsView() || tbl.IsSequence() ||
+		tbl.MaterializedView != nil || tbl.MaterializedViewLog != nil || tbl.MaterializedViewShadow != nil {
 		return infoschema.ErrCannotAddForeign
 	}
-	if referTblInfo.TTLInfo != nil {
+	if asParent && tbl.TTLInfo != nil {
 		return dbterror.ErrUnsupportedTTLReferencedByFK
 	}
-	if referTblInfo.GetPartitionInfo() != nil || tblInfo.GetPartitionInfo() != nil {
+	if tbl.GetPartitionInfo() != nil {
 		return infoschema.ErrForeignKeyOnPartitioned
+	}
+	return nil
+}
+
+func checkTableForeignKey(referTblInfo, tblInfo *model.TableInfo, fkInfo *model.FKInfo) error {
+	if err := checkFKTableEligibility(referTblInfo, true); err != nil {
+		return err
+	}
+	if err := checkFKTableEligibility(tblInfo, false); err != nil {
+		return err
 	}
 
 	for i := range fkInfo.RefCols {
@@ -461,21 +501,10 @@ func validateTableFKTransition(jobCtx *jobContext, job *model.Job, tblInfo *mode
 func (v fkValidator) validateTableTransition(op fkOpTransition) error {
 	schema, oldTbl, newTbl := op.schema, op.oldTbl, op.newTbl
 	// The snapshot still indexes incoming references by the original table name.
-	edges := v.tableEdges(schema, oldTbl.Name.L, newTbl.ForeignKeys)
-	live := edges[:0]
-	for _, edge := range edges {
-		if edge.child != nil {
-			exists, err := v.childExists(edge.child)
-			if err != nil {
-				return fkLookupError{err}
-			}
-			if !exists {
-				continue
-			}
-		}
-		live = append(live, edge)
+	edges, err := v.liveTableEdges(schema, oldTbl.Name.L, newTbl.ForeignKeys)
+	if err != nil {
+		return err
 	}
-	edges = live
 	if len(edges) == 0 {
 		return nil
 	}
@@ -492,21 +521,11 @@ func (v fkValidator) validateTableTransition(op fkOpTransition) error {
 		return nil
 	}
 
-	lost := make([]*model.IndexInfo, 0, len(oldTbl.Indices))
-	for _, idx := range oldTbl.Indices {
-		if idx.State == model.StatePublic {
-			if next := newTbl.FindIndexByID(idx.ID); next == nil || next.State != model.StatePublic {
-				lost = append(lost, idx)
-			}
-		}
-	}
 	match := fkIndexMatchForJob(v.job)
 	var checked map[int64]bool
 	for _, edge := range edges {
 		oldNames, newNames := edge.cols, edge.cols
-		if len(lost) > 0 {
-			oldNames, newNames = slices.Clone(edge.cols), slices.Clone(edge.cols)
-		}
+		renamed := false
 		for i, name := range edge.cols {
 			oldCol, newCol := transitionColumns(oldTbl, newTbl, name, edge.outgoing != nil)
 			if oldCol == nil || oldCol.State != model.StatePublic {
@@ -520,7 +539,11 @@ func (v fkValidator) validateTableTransition(op fkOpTransition) error {
 				}
 				return dbterror.ErrFkColumnCannotDrop.GenWithStackByArgs(name.L, edge.name)
 			}
-			if len(lost) > 0 {
+			if oldCol.Name.L != newCol.Name.L {
+				if !renamed {
+					oldNames, newNames = slices.Clone(edge.cols), slices.Clone(edge.cols)
+					renamed = true
+				}
 				oldNames[i], newNames[i] = oldCol.Name, newCol.Name
 			}
 			if checked[oldCol.ID] || (sameFKColumnType(oldCol, newCol) &&
@@ -535,10 +558,11 @@ func (v fkValidator) validateTableTransition(op fkOpTransition) error {
 				return err
 			}
 		}
-		for _, idx := range lost {
-			if model.IsIndexPrefixCoveredForForeignKey(oldTbl, idx, oldNames...) &&
-				!hasSupportingIndex(newTbl, newTbl.Indices, newNames, match) {
-				return dbterror.ErrDropIndexNeededInForeignKey.GenWithStackByArgs(idx.Name)
+		if !hasSupportingIndex(newTbl, newTbl.Indices, newNames, match) {
+			for _, idx := range oldTbl.Indices {
+				if idx.State == model.StatePublic && model.IsIndexPrefixCoveredForForeignKey(oldTbl, idx, oldNames...) {
+					return dbterror.ErrDropIndexNeededInForeignKey.GenWithStackByArgs(idx.Name)
+				}
 			}
 		}
 	}
@@ -583,10 +607,13 @@ func sameFKColumnType(a, b *model.ColumnInfo) bool {
 func (v fkValidator) validateColumnChange(
 	dbName string, tbInfo *model.TableInfo, originalCol, newCol *model.ColumnInfo,
 ) error {
-	if v.is == nil || !vardef.EnableForeignKey.Load() {
+	if !vardef.EnableForeignKey.Load() {
 		return nil
 	}
-	edges := v.tableEdges(dbName, tbInfo.Name.L, tbInfo.ForeignKeys)
+	edges, err := v.liveTableEdges(dbName, tbInfo.Name.L, tbInfo.ForeignKeys)
+	if err != nil {
+		return err
+	}
 	return v.validateColumnEdges(edges, originalCol, newCol, originalCol.Name, fkOpTransition{
 		schema: dbName,
 		oldTbl: tbInfo,
@@ -704,7 +731,11 @@ func (v fkValidator) validateDropIndex(
 	remaining := slices.DeleteFunc(slices.Clone(t.Indices), func(other *model.IndexInfo) bool {
 		return other.ID == idx.ID
 	})
-	for _, edge := range v.tableEdges(schema, t.Name.L, t.ForeignKeys) {
+	edges, err := v.liveTableEdges(schema, t.Name.L, t.ForeignKeys)
+	if err != nil {
+		return err
+	}
+	for _, edge := range edges {
 		cols := edge.cols
 		if edge.child != nil && projectCols != nil {
 			cols = slices.Clone(cols)
@@ -722,7 +753,11 @@ func (v fkValidator) validateDropColumn(schema string, t *model.TableInfo, col s
 	if !vardef.EnableForeignKey.Load() {
 		return nil
 	}
-	for _, edge := range v.tableEdges(schema, t.Name.L, t.ForeignKeys) {
+	edges, err := v.liveTableEdges(schema, t.Name.L, t.ForeignKeys)
+	if err != nil {
+		return err
+	}
+	for _, edge := range edges {
 		for _, c := range edge.cols {
 			if c.L != col {
 				continue
@@ -757,14 +792,12 @@ func (v fkValidator) validateLifecycle(schema string, t *model.TableInfo, action
 	case model.ActionAlterTTLInfo:
 		violation = dbterror.ErrUnsupportedTTLReferencedByFK
 	}
-	for _, ref := range v.incomingRefs(schema, t.Name.L) {
-		exists, err := v.childExists(ref)
-		if err != nil {
-			return fkLookupError{err}
-		}
-		if exists {
-			return violation
-		}
+	live, err := v.hasLiveIncomingRef(schema, t.Name.L)
+	if err != nil {
+		return err
+	}
+	if live {
+		return violation
 	}
 	return nil
 }

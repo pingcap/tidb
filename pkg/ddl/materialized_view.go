@@ -601,6 +601,9 @@ func (e *executor) CreateMaterializedViewLog(ctx sessionctx.Context, s *ast.Crea
 		return err
 	}
 
+	if err := validateFK(is, nil, fkOpAdd{schema: schema.Name.L, tbl: mlogTableInfo}); err != nil {
+		return err
+	}
 	job := &model.Job{
 		Version:    model.GetJobVerInUse(),
 		SchemaID:   schema.ID,
@@ -875,6 +878,9 @@ func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateM
 		{Database: schema.Name.L, Table: mvTableInfo.Name.L},
 		{Database: schema.Name.L, Table: baseTableInfo.Name.L},
 		{Database: schema.Name.L, Table: mlogTableInfo.Name.L},
+	}
+	if err := validateFK(is, nil, fkOpAdd{schema: schema.Name.L, tbl: mvTableInfo}); err != nil {
+		return err
 	}
 	job := &model.Job{
 		Version:             model.GetJobVerInUse(),
@@ -2151,12 +2157,16 @@ func (e *executor) CreateMaterializedViewShadowTable(
 	involvingSchemas := []model.InvolvingSchemaInfo{{Database: schemaName.L, Table: shadowTableInfo.Name.L}}
 	sessionVars := ctx.GetSessionVars() //nolint:forbidigo
 	refreshTargetName := shadowTableInfo.Name
-	if sourceMView, ok := e.infoCache.GetLatest().TableByID(e.ctx, shadowTableInfo.MaterializedViewShadow.SourceMViewID); ok {
+	is := e.infoCache.GetLatest()
+	if sourceMView, ok := is.TableByID(e.ctx, shadowTableInfo.MaterializedViewShadow.SourceMViewID); ok {
 		if err := checkTableModeIsNormal(sourceMView.Meta()); err != nil {
 			return err
 		}
 		refreshTargetName = sourceMView.Meta().Name
 		involvingSchemas = append(involvingSchemas, model.InvolvingSchemaInfo{Database: schemaName.L, Table: sourceMView.Meta().Name.L, Mode: model.SharedInvolving})
+	}
+	if err := validateFK(is, nil, fkOpAdd{schema: schemaName.L, tbl: shadowTableInfo}); err != nil {
+		return err
 	}
 	job := &model.Job{
 		Version: model.GetJobVerInUse(), SchemaID: schemaID, SchemaName: schemaName.L,
