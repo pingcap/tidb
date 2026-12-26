@@ -5489,6 +5489,10 @@ fn test_history_read_in_txn() {
     }
     let ts1 = session.current_tso().value() as u64;
     rows(&mut session, "ROLLBACK");
+    // Go `@a`: a time after the first version and before the second.
+    for sql in ["DO SLEEP(0.002)", "SET @a = NOW(6)", "DO SLEEP(0.002)"] {
+        rows(&mut session, sql);
+    }
     rows(&mut session, "CREATE TABLE his_t1 (id INT PRIMARY KEY, v INT)");
     rows(&mut session, "UPDATE his_t0 SET v=11");
     rows(&mut session, "BEGIN");
@@ -5500,6 +5504,19 @@ fn test_history_read_in_txn() {
         Arc::new(tidb_sqlexec::exec_option_use_cur_session) as tidb_sqlexec::OptionFuncAlias,
         tidb_sqlexec::exec_option_with_snapshot(ts2),
     ];
+    const QUERY: &str = "select v from his_t0 where id=1";
+    let restricted = |session: &mut Session, options: &[tidb_sqlexec::OptionFuncAlias]| {
+        displayed(session.execute_restricted_sql(&tidb_sqlexec::BackgroundContext, options, QUERY, &[]).unwrap().0)
+    };
+    // A separate snapshot must leave the caller's one-shot stale read pending.
+    rows(&mut session, "SET @@tx_read_ts = @a");
+    assert_eq!(restricted(&mut session, &options), [["11"]]);
+    assert_eq!(displayed(rows(&mut session, QUERY)), [["10"]]);
+    assert_eq!(displayed(rows(&mut session, QUERY)), [["12"]]);
+    // Without a snapshot override the restricted read itself consumes tx_read_ts.
+    rows(&mut session, "SET @@tx_read_ts = @a");
+    assert_eq!(restricted(&mut session, &options[..1]), [["10"]]);
+    assert_eq!(displayed(rows(&mut session, QUERY)), [["12"]]);
     for isolation in ["none", "optimistic", "REPEATABLE-READ", "READ-COMMITTED"] {
         for set_snapshot_before_txn in [false, true] {
             rows(&mut session, "ROLLBACK");
@@ -5550,9 +5567,9 @@ fn test_history_read_in_txn() {
                 )
                 .is_err());
             assert_eq!(session.vars.snapshot_ts(), ts1);
-            // Go useCurrentSession's clean clears the system-variable text
-            // before restoring SnapshotTS, even when ParseWithParams fails.
-            assert_eq!(session.vars.get_system(tidb_vardef::tidb_vars::TIDB_SNAPSHOT).unwrap(), "");
+            // The system-variable text comes back too, even when
+            // ParseWithParams fails.
+            assert_eq!(displayed(rows(&mut session, &format!("select @@tidb_snapshot = '{ts1}'"))), [["1"]]);
             assert!(session
                 .execute_restricted_sql(
                     &tidb_sqlexec::BackgroundContext,
@@ -5827,6 +5844,66 @@ fn test_unchanged_replace_locks_the_physical_row() {
     }
 }
 
+/// Go `handlePessimisticDML`: a write in a pessimistic transaction locks its
+/// keys before its `EXPLAIN ANALYZE` renders, so the write shows the lock as
+/// one more round (`loops:2`) with its RU, and the foreign-key check whose
+/// key it locked shows the lock's time.
+#[test]
+fn an_explained_write_shows_its_lock_step_as_go_does() {
+    let (stack, _users) = cop_backed_stack();
+    // NextGen commits an autocommit write pessimistically by default.
+    let _optimistic = crate::testkit::update_global_config(|config| config.pessimistic_txn.pessimistic_auto_commit.0 = false);
+    let mut session = stack.factory.open_session(session_context(1304)).expect("session opens");
+    for sql in [
+        "use test",
+        "create table lock_p (id int primary key, v int)",
+        "create table lock_c (id int primary key, pid int, foreign key (pid) references lock_p (id))",
+        "insert into lock_p values (1, 1)",
+    ] {
+        rows(&mut session, sql);
+    }
+    let insert = "explain analyze insert into lock_c values (10, 1)";
+    session.node_conn().control_transaction("BEGIN PESSIMISTIC").expect("begin");
+    let plan = displayed(rows(&mut session, insert));
+    assert!(plan[0][5].contains("loops:2, ") && !plan[0][5].contains("RU:0.00"), "{plan:?}");
+    assert!(plan[1][5].contains(", check:") && plan[1][5].contains(", lock:"), "{plan:?}");
+    session.node_conn().control_transaction("ROLLBACK").expect("rollback");
+    // An autocommit write is optimistic: it has no lock step.
+    let plan = displayed(rows(&mut session, insert));
+    assert!(plan[0][5].contains("loops:1, "), "{plan:?}");
+}
+
+/// Go `ExecStmt.observePhaseDurations` and the run duration
+/// `FinishExecuteStmt` observes: a query's build, open and read each count
+/// once, under its session's `internal` label.
+#[test]
+fn a_statements_phases_are_observed_as_go_does() {
+    use tidb_metrics::executor::{get_phase_duration_observer, ExecPhase};
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(1305)).expect("session opens");
+    rows(&mut session, "create table test.phases (id int primary key, v int)");
+    let run = tidb_metrics::session::SESSION_EXECUTE.with_label_values(&["general"]);
+    let counts = || {
+        let phase = |phase| get_phase_duration_observer(phase, false).get_sample_count();
+        [
+            phase(ExecPhase::BuildFinal),
+            phase(ExecPhase::OpenFinal),
+            phase(ExecPhase::NextFinal),
+            phase(ExecPhase::CommitPrewrite),
+            run.get_sample_count(),
+        ]
+    };
+    for (sql, expected) in [
+        ("select v from test.phases where v > 0", [1, 1, 1, 0, 1]),
+        ("insert into test.phases values (1, 1)", [1, 0, 1, 1, 1]),
+    ] {
+        let before = counts();
+        rows(&mut session, sql);
+        let after = counts();
+        assert_eq!(std::array::from_fn::<_, 5, _>(|i| after[i] - before[i]), expected, "{sql}");
+    }
+}
+
 /// Go `autoCommitAfterStmt`'s `shouldRollbackTxnOnError`: a deadlock in a
 /// pessimistic transaction rolls the whole transaction back, so the victim's
 /// earlier write and lock go and the other transaction proceeds. The lock's
@@ -5856,11 +5933,14 @@ fn a_pessimistic_deadlock_rolls_the_victim_transaction_back() {
         });
         tidb_goruntime::proc::sleep(std::time::Duration::from_millis(300));
         // Closes the cycle: row 1 is the survivor's.
+        let detected = &*tidb_metrics::session::STATEMENT_DEADLOCK_DETECT_DURATION;
+        let before = detected.get_sample_count();
         let error = victim
             .node_conn()
             .execute_write("UPDATE test.deadlock_rb SET v = 2 WHERE id = 1")
             .expect_err("the cycle is a deadlock");
         assert_eq!(error.code, 1213, "{error:?}");
+        assert_eq!(detected.get_sample_count(), before + 1);
         assert!(!victim.in_transaction(), "the deadlock rolled the transaction back");
         let history = tidb_deadlockhistory::GLOBAL_DEADLOCK_HISTORY.get_all();
         assert_eq!(history.len(), 1, "the deadlock is recorded once");
@@ -5876,17 +5956,21 @@ fn a_pessimistic_deadlock_rolls_the_victim_transaction_back() {
 }
 
 /// Go `doCommit` returns for `txn.IsReadOnly()` before `LazyTxn.Commit`: an
-/// autocommit point read (its transaction opened at MaxTS) commits nothing,
-/// so a commit failpoint there never fires for it, while a write still
-/// commits through it.
+/// autocommit read commits nothing, whether its transaction opened at MaxTS (a
+/// point read) or took a timestamp, so a commit failpoint there never fires
+/// for it, while a write still commits through it.
 #[test]
-fn an_autocommit_point_read_commits_nothing_as_go_does() {
+fn an_autocommit_read_commits_nothing_as_go_does() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1013)).unwrap();
     rows(&mut session, "CREATE TABLE test.pk_read (id INT PRIMARY KEY, v INT)");
     session.node_conn().execute_write("INSERT INTO test.pk_read VALUES (1, 10)").unwrap();
     let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/session/mockCommitError8942", "return(true)");
     assert_eq!(displayed(rows(&mut session, "SELECT v FROM test.pk_read WHERE id = 1")), [["10"]]);
+    let slow = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/session/mockSlowCommit", "panic(a read entered the commit)");
+    assert_eq!(displayed(rows(&mut session, "SELECT v FROM test.pk_read")), [["10"]]);
+    rows(&mut session, "INSERT IGNORE INTO test.pk_read SELECT * FROM test.pk_read WHERE id > 5");
+    drop(slow);
     assert!(session.node_conn().execute_write("INSERT INTO test.pk_read VALUES (2, 20)").is_err(), "a write commits through the failpoint");
 }
 
@@ -5949,4 +6033,61 @@ fn drop_sequence_waits_for_a_transaction_that_used_it() {
     }
     rows(&mut reader, "commit");
     drop.join().unwrap();
+}
+
+/// Go `decideTxnMode` with `pessimistic-auto-commit = true`: only a user
+/// session's INSERT / UPDATE / DELETE (`isDMLStatement`) runs its implicit
+/// transaction pessimistically. LOAD DATA and an internal session's DML stay
+/// optimistic and lock no key before the commit.
+#[test]
+fn only_a_users_dml_is_pessimistic_under_pessimistic_auto_commit() {
+    struct ConfigGuard;
+    impl Drop for ConfigGuard {
+        fn drop(&mut self) {
+            tidb_config::config_tree::config::update_global(|config| {
+                config.pessimistic_txn.pessimistic_auto_commit = tidb_config::config_tree::AtomicBool::new(false);
+            });
+        }
+    }
+
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(1936)).unwrap();
+    let mut internal = stack.factory.open_system_session().unwrap();
+    rows(&mut session, "USE test");
+    rows(&mut session, "CREATE TABLE auto_mode (id INT PRIMARY KEY, v INT)");
+    let _guard = ConfigGuard;
+    tidb_config::config_tree::config::update_global(|config| {
+        config.pessimistic_txn.pessimistic_auto_commit = tidb_config::config_tree::AtomicBool::new(true);
+    });
+    let table_id = displayed(rows(
+        &mut session,
+        "SELECT tidb_table_id FROM information_schema.tables WHERE table_schema='test' AND table_name='auto_mode'",
+    ))[0][0]
+        .parse::<i64>()
+        .unwrap();
+    let locked: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+    let recorded = Arc::clone(&locked);
+    let prefix = tidb_tablecodec::table_key::encode_table_prefix(table_id);
+    stack.rpc.set_send_hook(Some(Arc::new(move |request| {
+        if let Some(request) = request.as_any().downcast_ref::<tikv_client::proto::kvrpcpb::PessimisticLockRequest>() {
+            let keys = request.mutations.iter().filter(|mutation| logical_rpc_key(&mutation.key).starts_with(prefix.as_ref())).count();
+            recorded.fetch_add(keys, std::sync::atomic::Ordering::Relaxed);
+        }
+    })));
+    let took = |locked: &std::sync::atomic::AtomicUsize| locked.swap(0, std::sync::atomic::Ordering::Relaxed);
+
+    rows(&mut session, "INSERT INTO auto_mode VALUES (1, 1)");
+    assert_eq!(took(&locked), 1, "a user's INSERT locks its row");
+
+    let sql = "LOAD DATA LOCAL INFILE '/tmp/auto_mode.txt' INTO TABLE auto_mode";
+    let stmt = session.parse_at_statement_boundary(sql).unwrap();
+    assert!(session.node_conn().execute_stmt(sql, &stmt).unwrap().is_none());
+    session.node_conn().finish_local_infile(Arc::new(b"2\t2\n3\t3\n".to_vec())).unwrap();
+    assert_eq!(took(&locked), 0, "LOAD DATA is optimistic");
+
+    rows(&mut internal, "UPDATE test.auto_mode SET v = v + 1 WHERE v > 0");
+    assert_eq!(took(&locked), 0, "an internal session's UPDATE is optimistic");
+
+    stack.rpc.set_send_hook(None);
+    assert_eq!(displayed(rows(&mut session, "SELECT id, v FROM auto_mode ORDER BY id")), [["1", "2"], ["2", "3"], ["3", "4"]]);
 }

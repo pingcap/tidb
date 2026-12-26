@@ -12,7 +12,7 @@ use tidb_objstore::storeapi::{Storage, WriterOption};
 
 use crate::file::{encode_to_buf, KeyValueStore, DUP_SUFFIX, LENGTH_BYTES, STAT_SUFFIX};
 use crate::writer::{
-    found_duplicate_keys, int_field, rand_partitioned_prefix, str_field, MultipleFilesStat,
+    found_duplicate_keys, int_field, rand_partitioned_prefix, MultipleFilesStat,
     OnWriterCloseFunc, RangePropertiesCollector, WriterSummary, MAX_UPLOAD_WORKERS_PER_THREAD,
     MIN_UPLOAD_PART_SIZE,
 };
@@ -140,7 +140,7 @@ impl OneFileWriter {
             Err(e) => {
                 tidb_log::info(
                     "create stat writer failed",
-                    &[str_field("error", &e.to_string())],
+                    &[tidb_log::Field::string("error", &e.to_string())],
                 );
                 let _ = data_writer.close(ctx);
                 return Err(e.into());
@@ -149,9 +149,9 @@ impl OneFileWriter {
         tidb_log::info(
             "one file writer",
             &[
-                str_field("data-file", &data_file),
-                str_field("stat-file", &stat_file),
-                str_field("on-dup", &self.on_dup.to_string()),
+                tidb_log::Field::string("data-file", &data_file),
+                tidb_log::Field::string("stat-file", &stat_file),
+                tidb_log::Field::string("on-dup", &self.on_dup.to_string()),
             ],
         );
         self.data_file = data_file;
@@ -184,7 +184,7 @@ impl OneFileWriter {
             .inspect_err(|e| {
                 tidb_log::info(
                     "create dup writer failed",
-                    &[str_field("error", &e.to_string())],
+                    &[tidb_log::Field::string("error", &e.to_string())],
                 )
             })?;
         self.dup_file = dup_file;
@@ -217,7 +217,7 @@ impl OneFileWriter {
                 tidb_log::info(
                     "one file writer progress",
                     &[
-                        str_field("writerID", &self.writer_id),
+                        tidb_log::Field::string("writerID", &self.writer_id),
                         int_field("partSize", self.part_size),
                         tidb_log::Field::new("totalSize", tidb_log::Value::U64(self.total_size)),
                         tidb_log::Field::new(
@@ -363,7 +363,7 @@ impl OneFileWriter {
         tidb_log::info(
             "close one file writer",
             &[
-                str_field("writerID", &self.writer_id),
+                tidb_log::Field::string("writerID", &self.writer_id),
                 tidb_log::Field::new("totalCnt", tidb_log::Value::U64(self.total_cnt)),
                 tidb_log::Field::new("totalSize", tidb_log::Value::U64(self.total_size)),
                 int_field("recordedDupCnt", self.recorded_dup_cnt as i64),
@@ -415,13 +415,13 @@ impl OneFileWriter {
             data_writer.close(ctx).inspect_err(|e| {
                 tidb_log::error(
                     "Close data writer failed",
-                    &[str_field("error", &e.to_string())],
+                    &[tidb_log::Field::string("error", &e.to_string())],
                 );
             })?;
             stat_writer.close(ctx).inspect_err(|e| {
                 tidb_log::error(
                     "Close stat writer failed",
-                    &[str_field("error", &e.to_string())],
+                    &[tidb_log::Field::string("error", &e.to_string())],
                 );
             })?;
         }
@@ -429,7 +429,7 @@ impl OneFileWriter {
             dup_writer.close(ctx).inspect_err(|e| {
                 tidb_log::error(
                     "Close dup writer failed",
-                    &[str_field("error", &e.to_string())],
+                    &[tidb_log::Field::string("error", &e.to_string())],
                 );
             })?;
         }

@@ -157,8 +157,15 @@ impl<PdC: PdClient> RegionLockResolver for BaseRegionLockResolver<PdC> {
         loop {
             // client-go sends to the location's region at its epoch; a region
             // that left the cache answers a region error.
-            let region = pd.region_for_id(resolved_location.region.id).await?;
-            let resolved = if region.ver_id() == resolved_location.region {
+            let region = match pd.region_for_id(resolved_location.region.id).await {
+                Ok(region) => Some(region),
+                // PD does not know the region: it was merged away.
+                Err(Error::RegionNotFoundInResponse { .. }) => None,
+                Err(error) => return Err(error),
+            };
+            let resolved = if let Some(region) =
+                region.filter(|region| region.ver_id() == resolved_location.region)
+            {
                 LockResolver::new(self.store.lock_resolver_context())
                     .batch_resolve_locks(
                         bo,
@@ -336,9 +343,10 @@ pub async fn resolve_locks_for_range(
 
 /// client-go `NewGcResolveLockMaxBackoffer`.
 pub fn new_gc_resolve_lock_max_backoffer(cancellation: Cancellation) -> SharedBackoffer {
-    SharedBackoffer::new(tokio::sync::Mutex::new(RetryBackoffer::new(
+    SharedBackoffer::new(tokio::sync::Mutex::new(RetryBackoffer::with_variables(
         cancellation,
         GC_RESOLVE_LOCK_MAX_BACKOFF,
+        crate::kv::default_variables(),
     )))
 }
 
@@ -599,6 +607,25 @@ mod tests {
         .await;
         result.unwrap();
         assert_eq!(stat.completed_regions, 1);
+        assert_eq!(remaining_locks(&resolver).await, 0);
+    }
+
+    /// A region merged away between the scan and the resolve, which PD does not
+    /// know any more, sends the resolver to look the locks up again.
+    #[tokio::test]
+    async fn locks_of_a_region_that_is_gone_are_located_again() {
+        let (store, _) = store_with_locks(&[], &[b"a"]).await;
+        let resolver = BaseRegionLockResolver::new("test", store);
+        let bo = new_gc_resolve_lock_max_backoffer(Cancellation::default());
+        let (locks, location) = resolver
+            .scan_locks_in_one_region(&bo, &[], &[], u64::MAX, 100)
+            .await
+            .unwrap();
+        let actual = location.unwrap();
+        let mut gone = actual.clone();
+        gone.region.id = u64::MAX;
+        let resolved = resolver.resolve_locks_in_one_region(&bo, locks, Some(gone)).await.unwrap();
+        assert_eq!(resolved.unwrap().region, actual.region);
         assert_eq!(remaining_locks(&resolver).await, 0);
     }
 

@@ -118,9 +118,10 @@ where
         // Go builds a new table object -- and with it an empty sequence
         // cache -- for every published `TableInfo`: an `ALTER SEQUENCE` that
         // changes the options or `RESTART`s the counter must not keep issuing
-        // from the batch reserved before it.
+        // from the batch reserved before it, and a renamed sequence answers
+        // under its new name.
         if let Some((update_ts, held)) = sequences.get(&table.id) {
-            if *update_ts == table.update_ts {
+            if *update_ts == table.update_ts && held.name == table.name.original() {
                 return held.clone();
             }
         }
@@ -190,7 +191,8 @@ where
     fn rebuild_allocators(&self, table_id: i64, action: tidb_model::ActionType) {
         let kinds: &[AutoIdKind] = match action {
             tidb_model::ActionType::ACTION_REBASE_AUTO_RANDOM_BASE => &[AutoIdKind::AutoRandom],
-            tidb_model::ActionType::ACTION_RECOVER_TABLE
+            tidb_model::ActionType::ACTION_MODIFY_TABLE_AUTO_IDCACHE
+            | tidb_model::ActionType::ACTION_RECOVER_TABLE
             | tidb_model::ActionType::ACTION_REPAIR_TABLE
             | tidb_model::ActionType::ACTION_EXCHANGE_TABLE_PARTITION
             | tidb_model::ActionType::ACTION_RECOVER_SCHEMA => {
@@ -352,6 +354,7 @@ mod tests {
     impl tidb_autoid::auto_id_client::AutoIdLeader for RefusedLeader {
         fn leader(
             &self,
+            _path: &str,
         ) -> Result<Option<String>, tidb_autoid::cluster_auto_id::AutoIdServiceRpcError> {
             Err(tidb_autoid::cluster_auto_id::AutoIdServiceRpcError::Other(
                 "service discovery reached".into(),
@@ -437,7 +440,7 @@ mod tests {
         );
         assert!(next(first.clone())
             .unwrap_err()
-            .0
+            .to_string()
             .contains("service discovery reached"));
         let mut rebased = table.clone();
         rebased.auto_inc_id = 100;
@@ -445,7 +448,7 @@ mod tests {
         assert!(!first.same_allocator_as(&after_ddl));
         assert!(next(after_ddl)
             .unwrap_err()
-            .0
+            .to_string()
             .contains("service discovery reached"));
         let mut renamed = table.clone();
         renamed.auto_id_schema_id = 1;

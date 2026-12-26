@@ -195,8 +195,7 @@ fn rewrite_join(ctx: &RuleContext<'_>, plan: &mut LogicalPlan) -> Result<bool, P
             &build,
             Expression::Column(string_cast.original.clone()),
             Some(&integer_type),
-        )
-        .map_err(|error| PlanError::internal(format!("{error:?}")))?;
+        )?;
         let string_output = Column::new(
             ctx.column_allocator.alloc(),
             string_as_int
@@ -210,12 +209,9 @@ fn rewrite_join(ctx: &RuleContext<'_>, plan: &mut LogicalPlan) -> Result<bool, P
                 &build,
                 Expression::Column(string_cast.original.clone()),
                 Some(&integer_type),
-            )
-            .map_err(|error| PlanError::internal(format!("{error:?}")))?,
-        )
-        .map_err(|error| PlanError::internal(format!("{error:?}")))?;
-        let guard_right = wrap_with_cast_as_real(&build, Expression::Column(string_cast.original))
-            .map_err(|error| PlanError::internal(format!("{error:?}")))?;
+            )?,
+        )?;
+        let guard_right = wrap_with_cast_as_real(&build, Expression::Column(string_cast.original))?;
         let guard = ctx
             .builder
             .new_function("eq", Some(tiny_int_type()), vec![guard_left, guard_right])

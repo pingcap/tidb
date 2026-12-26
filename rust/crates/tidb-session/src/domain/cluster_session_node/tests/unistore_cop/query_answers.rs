@@ -19,6 +19,9 @@
 use super::sql_kit::*;
 
 go_answers! { "query_answers_go.txt":
+    foreign_key_on_update_unchanged_key,
+    exchange_partition_partial_index,
+    create_like_keeps_the_source_check_constraints,
     joins_over_an_eliminated_aggregation,
     the_hidden_side_of_a_using_join,
     window_frames_and_parameters,
@@ -44,6 +47,8 @@ go_answers! { "query_answers_go.txt":
     integers_too_large_for_a_position,
     lateral_on_clause_subqueries,
     names_in_errors,
+    names_in_sequence_and_prepare_errors,
+    tablesample_point_reads,
     order_by_a_correlated_subquery,
     outer_aggregates_in_inner_order_by_and_having,
     parenthesised_in_lists,
@@ -156,4 +161,6 @@ go_answers! { "query_answers_go.txt":
     concurrency_variables_are_deprecated,
     a_clamped_value_is_warned_about_before_the_variables_own_check,
     unique_keys_outside_the_column_range,
+    written_row_ids_under_shard_bits,
+    global_bindings_of_writes,
 }

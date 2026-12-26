@@ -921,8 +921,8 @@ fn restore_range_literal(value: &Datum) -> Result<String, String> {
         Datum::Int(value) => Ok(value.to_string()),
         Datum::UInt(value) => Ok(value.to_string()),
         Datum::Decimal(value) => Ok(value.to_string()),
-        Datum::Real(value) => Ok(format_go_scientific(format!("{value:e}"))),
-        Datum::Float32(value) => Ok(format_go_scientific(format!("{:e}", *value as f32))),
+        Datum::Real(value) => Ok(tidb_go_strconv::format_float(*value, b'e', -1, 64)),
+        Datum::Float32(value) => Ok(tidb_go_strconv::format_float(*value, b'e', -1, 32)),
         Datum::String(value) => quote_range_bytes(value.bytes()),
         Datum::Bytes(value) => quote_range_bytes(value),
         Datum::BinaryLiteral(value) => Ok(value.to_bit_literal_string(true)),
@@ -947,21 +947,6 @@ fn quote_range_bytes(bytes: &[u8]) -> Result<String, String> {
         "'{}'",
         text.replace('\\', "\\\\").replace('\'', "''")
     ))
-}
-
-fn format_go_scientific(rendered: String) -> String {
-    match rendered.as_str() {
-        "NaN" => return "NaN".to_owned(),
-        "inf" => return "+Inf".to_owned(),
-        "-inf" => return "-Inf".to_owned(),
-        _ => {}
-    }
-    let Some((mantissa, exponent)) = rendered.split_once('e') else {
-        return rendered;
-    };
-    let exponent = exponent.parse::<i32>().unwrap_or(0);
-    let sign = if exponent < 0 { '-' } else { '+' };
-    format!("{mantissa}e{sign}{:02}", exponent.abs())
 }
 
 #[cfg(test)]

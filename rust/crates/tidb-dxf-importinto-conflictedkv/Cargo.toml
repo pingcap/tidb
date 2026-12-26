@@ -16,6 +16,7 @@ tidb-dxf-metering = { path = "../tidb-dxf-metering" }
 tidb-backoff = { path = "../tidb-backoff" }
 tidb-config-configtypes = { path = "../tidb-config-configtypes" }
 tidb-datatype = { path = "../tidb-datatype" }
+tidb-driver-error = { path = "../tidb-driver-error" }
 tidb-dxf-execute = { path = "../tidb-dxf-execute" }
 tidb-dxf-handle = { path = "../tidb-dxf-handle" }
 tidb-failpoint = { path = "../tidb-failpoint" }

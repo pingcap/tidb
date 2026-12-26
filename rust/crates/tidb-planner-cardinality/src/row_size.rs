@@ -75,19 +75,6 @@ pub enum RowSizeStore {
 const PSEUDO_COL_SIZE: f64 = 8.0;
 const RECORD_ROW_KEY_LEN: f64 = 19.0;
 
-// Go's built-in min/max propagate NaN and choose +0 for max(-0,+0), matching
-// math.Min/math.Max at the boundaries used by this file.  Rust's f64 methods
-// intentionally have different NaN behavior, so keep these operations local.
-fn go_max(x: f64, y: f64) -> f64 {
-    if x.is_nan() || y.is_nan() {
-        return f64::NAN;
-    }
-    if x == 0.0 && x == y {
-        return if x.is_sign_negative() { y } else { x };
-    }
-    if x > y { x } else { y }
-}
-
 fn round_two(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
@@ -106,12 +93,12 @@ pub fn avg_col_size(column: &RowSizeColumnStats, count: i64, is_key: bool) -> f6
     }
     let mut not_null_ratio = 1.0;
     if column.total_row_count > 0.0 {
-        not_null_ratio = go_max(0.0, 1.0 - column.null_count as f64 / column.total_row_count);
+        not_null_ratio = tidb_mathutil::float_max(0.0, 1.0 - column.null_count as f64 / column.total_row_count);
     }
     if column.kind.uses_eight_byte_encoding(is_key) {
         return 8.0 * not_null_ratio;
     }
-    go_max(
+    tidb_mathutil::float_max(
         0.0,
         round_two(column.total_column_size as f64 / count as f64),
     )
@@ -131,9 +118,9 @@ pub fn avg_col_size_chunk_format(column: &RowSizeColumnStats, count: i64) -> f64
     }
     let avg_size = column.total_column_size as f64 / count as f64;
     if avg_size < 1.0 {
-        return go_max(0.0, round_two(avg_size)) + 8.0;
+        return tidb_mathutil::float_max(0.0, round_two(avg_size)) + 8.0;
     }
-    go_max(0.0, round_two(avg_size - avg_size.log2())) + 8.0
+    tidb_mathutil::float_max(0.0, round_two(avg_size - avg_size.log2())) + 8.0
 }
 
 /// Computes the average `DataInDiskByRows` column size.
@@ -154,7 +141,7 @@ pub fn avg_col_size_data_in_disk_by_rows(column: &RowSizeColumnStats, count: i64
     }
     let avg_size = column.total_column_size as f64 / count as f64;
     if avg_size < 1.0 {
-        return go_max(0.0, round_two(avg_size));
+        return tidb_mathutil::float_max(0.0, round_two(avg_size));
     }
     round_two(avg_size - avg_size.log2())
 }
@@ -193,7 +180,7 @@ pub fn get_avg_row_size(
             }
         }
     }
-    size = go_max(0.0, size);
+    size = tidb_mathutil::float_max(0.0, size);
     if enable_chunk_rpc && !is_for_scan {
         size + columns.len() as f64 / 8.0
     } else {
@@ -251,7 +238,7 @@ pub fn get_table_avg_row_size(
         RowSizeStore::TiFlash if !handle_in_cols => size += 8.0,
         RowSizeStore::TiFlash | RowSizeStore::TiDb | RowSizeStore::Unspecified => {}
     }
-    go_max(0.0, size)
+    tidb_mathutil::float_max(0.0, size)
 }
 
 /// Computes average on-disk row size for a selected column set.
@@ -283,7 +270,7 @@ pub fn get_avg_row_size_data_in_disk_by_rows(
             }
         }
     }
-    go_max(0.0, size + 8.0 * columns.len() as f64)
+    tidb_mathutil::float_max(0.0, size + 8.0 * columns.len() as f64)
 }
 
 #[cfg(test)]

@@ -19,6 +19,7 @@
 //! table, column and schema jobs keep that table's rows in step with what
 //! they change.
 
+use tidb_datatype::DatumRow as _;
 use tidb_datatype::Datum;
 use tidb_model::{ColumnInfo, MaskingPolicyInfo};
 use tidb_sqlescape::SqlArg;
@@ -27,7 +28,7 @@ use tidb_terror::MysqlError;
 use super::add_index::action_step;
 use super::*;
 
-/// Go `executor.createMaskingPolicyWithInfo`: the job before `doDDLJob2`.
+/// The job of Go `executor.createMaskingPolicyWithInfo`.
 pub fn create_masking_policy_with_info(
     policy: &MaskingPolicyInfo,
     replace_on_exist: bool,
@@ -339,7 +340,7 @@ fn insert_masking_policy_into_sys_table(
             rows.len()
         )));
     }
-    policy.id = datum_int(&rows[0][0]);
+    policy.id = rows[0].get_int64(0);
     Ok(())
 }
 
@@ -750,14 +751,6 @@ pub fn rewrite_masking_policy_expr_column_name(
         return Err("failed to rewrite masking policy expression".to_owned());
     }
     Ok(expr.restore())
-}
-
-fn datum_int(datum: &Datum) -> i64 {
-    match datum {
-        Datum::Int(value) => *value,
-        Datum::UInt(value) => *value as i64,
-        _ => 0,
-    }
 }
 
 /// Go `maskingPolicyFromSysTableRow`.

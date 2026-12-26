@@ -357,6 +357,14 @@ fn parse_opt_ordering_idx_sel_ratio(value: &str) -> f64 {
     crate::varsutil::parse_float(value).unwrap_or(0.01)
 }
 
+pub(crate) fn registry_cartesian_join_order_threshold() -> f64 {
+    parse_cartesian_join_order_threshold(&registry_default("tidb_opt_cartesian_join_order_threshold"))
+}
+
+fn parse_cartesian_join_order_threshold(value: &str) -> f64 {
+    crate::varsutil::parse_float(value).unwrap_or(tidb_vardef::defaults::DEF_OPT_CARTESIAN_JOIN_ORDER_THRESHOLD)
+}
+
 pub(crate) fn registry_index_join_max_scan_rows_ratio() -> f64 {
     parse_index_join_max_scan_rows_ratio(&registry_default("tidb_opt_index_join_max_scan_rows_ratio"))
 }
@@ -1365,6 +1373,18 @@ impl SessionVars {
         self.opt_ordering_idx_sel_ratio
     }
 
+    /// Go `tidb_opt_cartesian_join_order_threshold`'s `SetSession`.
+    pub(crate) fn set_session_cartesian_join_order_threshold(&mut self, value: &str) -> Result<(), VarError> {
+        self.cartesian_join_order_threshold = parse_cartesian_join_order_threshold(value);
+        Ok(())
+    }
+
+    /// Go `SessionVars.CartesianJoinOrderThreshold` (`tidb_opt_cartesian_join_order_threshold`).
+    #[must_use]
+    pub const fn cartesian_join_order_threshold(&self) -> f64 {
+        self.cartesian_join_order_threshold
+    }
+
     /// Go `tidb_opt_index_join_max_scan_rows_ratio`'s `SetSession`.
     pub(crate) fn set_session_index_join_max_scan_rows_ratio(&mut self, value: &str) -> Result<(), VarError> {
         self.index_join_max_scan_rows_ratio = parse_index_join_max_scan_rows_ratio(value);
@@ -1855,6 +1875,25 @@ impl SessionVars {
     #[must_use]
     pub const fn metric_schema_range_duration(&self) -> i64 {
         self.metric_schema_range_duration
+    }
+
+    /// Go `tidb_memory_debug_mode_min_heap_inuse`'s `SetSession`.
+    pub(crate) fn set_session_memory_debug_mode_min_heap_in_use(&mut self, value: &str) -> Result<(), VarError> {
+        self.memory_debug_mode_min_heap_in_use = value.parse().unwrap_or(0);
+        Ok(())
+    }
+
+    /// Go `tidb_memory_debug_mode_alarm_ratio`'s `SetSession`.
+    pub(crate) fn set_session_memory_debug_mode_alarm_ratio(&mut self, value: &str) -> Result<(), VarError> {
+        self.memory_debug_mode_alarm_ratio = value.parse().unwrap_or(0);
+        Ok(())
+    }
+
+    /// Go `SessionVars.MemoryDebugModeMinHeapInUse` and
+    /// `MemoryDebugModeAlarmRatio`.
+    #[must_use]
+    pub const fn memory_debug_mode(&self) -> (i64, i64) {
+        (self.memory_debug_mode_min_heap_in_use, self.memory_debug_mode_alarm_ratio)
     }
 
     /// Go `tidb_enable_parallel_apply`'s `SetSession`.

@@ -22,7 +22,7 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tidb_fastrand::{buf, uint32, uint32_n};
+use tidb_fastrand::{uint32, uint32_n};
 
 const SAMPLE_WINDOW: Duration = Duration::from_millis(100);
 
@@ -55,12 +55,6 @@ fn measure_parallel(name: &str, operation: impl Fn() + Send + Sync + 'static) {
     );
 }
 
-fn benchmark_fast_rand_buf() {
-    measure_parallel("BenchmarkFastRandBuf", || {
-        black_box(buf(20));
-    });
-}
-
 fn benchmark_fast_rand_uint32_n() {
     measure_parallel("BenchmarkFastRandUint32N", || {
         black_box(uint32_n(127));
@@ -82,7 +76,6 @@ fn benchmark_global_rand() {
 }
 
 fn main() {
-    benchmark_fast_rand_buf();
     benchmark_fast_rand_uint32_n();
     benchmark_fast_rand();
     benchmark_global_rand();

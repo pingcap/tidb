@@ -31,7 +31,7 @@ pub fn is_tiflash_contained(plan: &PhysicalPlan) -> (bool, bool) {
             if *push_down
                 && table_reader
                     .table_plan
-                    .as_deref()
+                    .as_ref()
                     .is_some_and(|table_plan| table_plan.tp() == "ExchangeSender")
             {
                 *exchange_push_down = true;

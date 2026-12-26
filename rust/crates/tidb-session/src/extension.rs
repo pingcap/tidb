@@ -134,26 +134,12 @@ impl Session {
     }
     /// Go `stmtEventInfo.User`.
     pub fn extension_user(&self) -> Option<UserIdentity> {
-        let login = self.vars.login_user.as_deref()?;
-        let (username, hostname) = login.rsplit_once('@').unwrap_or((login, ""));
-        let (auth_username, auth_hostname) = self.current_identity().unwrap_or_default();
-        Some(UserIdentity {
-            username: username.into(),
-            hostname: hostname.into(),
-            auth_username: auth_username.into(),
-            auth_hostname: auth_hostname.into(),
-            auth_plugin: self.vars.auth_plugin.clone(),
-            current_user: false,
-        })
+        self.vars.user.as_deref().cloned()
     }
     /// Go `SessionVars.User.String()`: the matched account when there is
     /// one, else the login; empty for a session with no user.
     pub fn session_user_for_log(&self) -> String {
-        match self.extension_user() {
-            Some(user) if !user.auth_username.is_empty() => format!("{}@{}", user.auth_username, user.auth_hostname),
-            Some(user) => format!("{}@{}", user.username, user.hostname),
-            None => String::new(),
-        }
+        self.vars.user.as_deref().map(ToString::to_string).unwrap_or_default()
     }
 
     /// Go `clientConn.onExtensionConnEvent`'s session fields.
@@ -218,7 +204,7 @@ impl Session {
         });
         let prepared = binary
             .and_then(|(p, _)| p.template().cloned())
-            .or_else(|| text_prepared.map(|p| p.statement.clone()));
+            .or_else(|| text_prepared.map(|p| p.ast.statement().clone()));
         let parse_failed = node.is_none() && binary.is_none();
         let original_text = if parse_failed {
             sql.to_owned()
@@ -227,7 +213,7 @@ impl Session {
                 .as_ref()
                 .map(|f| f.original_text.clone())
                 .or_else(|| binary.map(|(p, _)| p.sql().to_string()))
-                .or_else(|| text_prepared.map(|p| p.original_sql.clone()))
+                .or_else(|| text_prepared.map(|p| p.ast.sql().to_owned()))
                 .unwrap_or_else(|| sql.to_owned())
         };
         let (normalized, digest) = if parse_failed {

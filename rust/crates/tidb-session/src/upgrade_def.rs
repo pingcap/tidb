@@ -20,6 +20,7 @@
 //! answers the same message as an error, which the startup turns into a
 //! failed boot.
 
+use tidb_datatype::DatumRow as _;
 use std::collections::{HashMap, HashSet};
 
 use tidb_datatype::Datum;
@@ -52,7 +53,7 @@ pub(crate) const VERSION174: i64 = 174;
 
 /// Go `currentBootstrapVersion`: the largest version in
 /// [`UPGRADE_TO_VER_FUNCTIONS`].
-pub const CURRENT_BOOTSTRAP_VERSION: i64 = 322;
+pub const CURRENT_BOOTSTRAP_VERSION: i64 = 324;
 
 /// Go `versionedUpgradeFunction`: the upgrade function runs when the
 /// bootstrapped version is less than `version`.
@@ -260,6 +261,8 @@ pub(crate) const UPGRADE_TO_VER_FUNCTIONS: &[VersionedUpgradeFunction] = version
     320 => upgrade_to_ver320,
     321 => upgrade_to_ver321,
     322 => upgrade_to_ver322,
+    323 => upgrade_to_ver323,
+    324 => upgrade_to_ver324,
 ];
 
 /// Go `infoschema.ErrColumnExists`.
@@ -291,16 +294,6 @@ fn err_dup_key_name() -> &'static TerrorError {
 /// class and code.
 pub(crate) fn error_equal(error: &SqlQueryError, target: &TerrorError) -> bool {
     error.identity == Some(target.identity())
-}
-
-/// Go `chunk.Row.GetString`.
-pub(crate) fn get_string(row: &[Datum], column: usize) -> String {
-    String::from_utf8_lossy(row[column].go_bytes()).into_owned()
-}
-
-/// Go `chunk.Row.IsNull`.
-pub(crate) fn is_null(row: &[Datum], column: usize) -> bool {
-    matches!(row[column], Datum::Null)
 }
 
 /// Go `upgradeToVer2` updates to version 2.
@@ -412,9 +405,9 @@ fn upgrade_to_ver12(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     let rows = rs.map_err(|error| error.error_string())?;
     let mut sqls = Vec::with_capacity(1);
     for row in &rows {
-        let user = get_string(row, 0);
-        let host = get_string(row, 1);
-        let pass = get_string(row, 2);
+        let user = row.get_string(0);
+        let host = row.get_string(1);
+        let pass = row.get_string(2);
         let new_pass = old_password_upgrade(&pass)?;
         sqls.push(format!(
             r#"UPDATE HIGH_PRIORITY mysql.user SET password = "{new_pass}" WHERE user="{user}" AND host="{host}""#
@@ -780,8 +773,8 @@ fn upgrade_to_ver55(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
         .execute_internal(&select_sql)
         .map_err(|error| error.error_string())?;
     for row in &rows {
-        let n = get_string(row, 0).to_lowercase();
-        let v = get_string(row, 1);
+        let n = row.get_string(0).to_lowercase();
+        let v = row.get_string(1);
         if def_values.get(n.as_str()) != Some(&v.as_str()) {
             return Ok(());
         }
@@ -903,16 +896,16 @@ fn upgrade_to_ver67_in_txn(s: &mut dyn UpgradeSession) -> UpgradeResult {
 fn update_bind_info(rows: &[Vec<Datum>], bind_map: &mut Vec<(String, BindInfo)>) -> UpgradeResult {
     use tidb_bindinfo::binding::{STATUS_BUILTIN, STATUS_ENABLED, STATUS_USING};
     for row in rows {
-        let bind = get_string(row, 0);
-        let db = get_string(row, 1);
-        let status = get_string(row, 2);
+        let bind = row.get_string(0);
+        let db = row.get_string(1);
+        let status = row.get_string(2);
 
         if status != STATUS_ENABLED && status != STATUS_USING && status != STATUS_BUILTIN {
             continue;
         }
 
-        let charset = get_string(row, 4);
-        let collation = get_string(row, 5);
+        let charset = row.get_string(4);
+        let collation = row.get_string(5);
         let stmt = tidb_parser::parse(&bind)
             .map_err(|error| format!("updateBindInfo error: {}", error.message))?;
         let restored = tidb_parser::util_parser::restore_with_default_db(&stmt, &db, &bind);
@@ -938,7 +931,7 @@ fn update_bind_info(rows: &[Vec<Datum>], bind_map: &mut Vec<(String, BindInfo)>)
                 create_time,
                 charset,
                 collation,
-                source: get_string(row, 6),
+                source: row.get_string(6),
             },
         ));
     }
@@ -1127,27 +1120,19 @@ fn import_config_option(
     must_execute(s, &sql, &[])
 }
 
-fn bool_to_on_off(b: bool) -> &'static str {
-    if b {
-        "ON"
-    } else {
-        "OFF"
-    }
-}
-
 fn upgrade_to_ver90(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     let config = tidb_config::config_tree::config::get_global_config();
-    import_config_option(s, "enable-batch-dml", vardef::TIDB_ENABLE_BATCH_DML, bool_to_on_off(config.enable_batch_dml))?;
+    import_config_option(s, "enable-batch-dml", vardef::TIDB_ENABLE_BATCH_DML, tidb_vardef::option_values::bool_to_on_off(config.enable_batch_dml))?;
     import_config_option(s, "mem-quota-query", vardef::TIDB_MEM_QUOTA_QUERY, &config.mem_quota_query.to_string())?;
     import_config_option(s, "query-log-max-len", vardef::TIDB_QUERY_LOG_MAX_LEN, &config.log.query_log_max_len.to_string())?;
     import_config_option(s, "committer-concurrency", vardef::TIDB_COMMITTER_CONCURRENCY, &config.performance.committer_concurrency.to_string())?;
-    import_config_option(s, "run-auto-analyze", vardef::TIDB_ENABLE_AUTO_ANALYZE, bool_to_on_off(config.performance.run_auto_analyze))?;
+    import_config_option(s, "run-auto-analyze", vardef::TIDB_ENABLE_AUTO_ANALYZE, tidb_vardef::option_values::bool_to_on_off(config.performance.run_auto_analyze))?;
     import_config_option(s, "oom-action", vardef::TIDB_MEM_OOM_ACTION, &config.oom_action)
 }
 
 fn upgrade_to_ver91(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     let config = tidb_config::config_tree::config::get_global_config();
-    import_config_option(s, "prepared-plan-cache.enable", vardef::TIDB_ENABLE_PREP_PLAN_CACHE, bool_to_on_off(config.prepared_plan_cache.enabled))?;
+    import_config_option(s, "prepared-plan-cache.enable", vardef::TIDB_ENABLE_PREP_PLAN_CACHE, tidb_vardef::option_values::bool_to_on_off(config.prepared_plan_cache.enabled))?;
 
     import_config_option(s, "prepared-plan-cache.capacity", vardef::TIDB_PREP_PLAN_CACHE_SIZE, &(config.prepared_plan_cache.capacity as i64).to_string())?;
 
@@ -1156,7 +1141,7 @@ fn upgrade_to_ver91(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 
 fn upgrade_to_ver93(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     let config = tidb_config::config_tree::config::get_global_config();
-    import_config_option(s, "oom-use-tmp-storage", vardef::TIDB_ENABLE_TMP_STORAGE_ON_OOM, bool_to_on_off(config.oom_use_tmp_storage))
+    import_config_option(s, "oom-use-tmp-storage", vardef::TIDB_ENABLE_TMP_STORAGE_ON_OOM, tidb_vardef::option_values::bool_to_on_off(config.oom_use_tmp_storage))
 }
 
 fn upgrade_to_ver94(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -1362,10 +1347,10 @@ fn upgrade_to_ver141(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     let Some(row) = rows.first() else {
         return Ok(());
     };
-    if is_null(row, 0) {
+    if row.is_null(0) {
         return Ok(());
     }
-    let val = get_string(row, 0);
+    let val = row.get_string(0);
 
     must_execute(
         s,
@@ -1453,8 +1438,8 @@ fn upgrade_to_ver175(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
         .map_err(|error| format!("upgradeToVer175 error: {}", error.error_string()))?;
     let mut update_stmts = Vec::with_capacity(4);
     for row in &rows {
-        let original_normalized_sql = get_string(row, 0);
-        let bind_sql = get_string(row, 1);
+        let original_normalized_sql = row.get_string(0);
+        let bind_sql = row.get_string(1);
         let new_normalized_sql = tidb_parser::normalize_for_binding(&bind_sql, false);
         // update `in (?)` to `in (...)`
         if original_normalized_sql == new_normalized_sql {
@@ -1730,8 +1715,8 @@ fn upgrade_to_ver246(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
         })?;
     let mut duplicated_digests = HashSet::new();
     for row in &rows {
-        let plan_digest = get_string(row, 0);
-        let sql_digest = get_string(row, 1);
+        let plan_digest = row.get_string(0);
+        let sql_digest = row.get_string(1);
         duplicated_digests.insert(format!("{sql_digest}, {plan_digest}"));
     }
     if !duplicated_digests.is_empty() {
@@ -1821,11 +1806,11 @@ fn upgrade_to_ver255(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     let Some(row) = rows.first() else {
         return Ok(());
     };
-    if is_null(row, 0) {
+    if row.is_null(0) {
         return Ok(());
     }
 
-    let old_value = get_string(row, 0);
+    let old_value = row.get_string(0);
     if old_value != "1" {
         return Ok(());
     }
@@ -1867,7 +1852,7 @@ fn upgrade_to_ver278(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     let Some(row) = rows.first() else {
         return Ok(());
     };
-    let value = get_string(row, 0);
+    let value = row.get_string(0);
     if value.is_empty() {
         return Ok(());
     }
@@ -1919,11 +1904,11 @@ fn upgrade_to_ver282(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     let mut seen_digest_pair: HashSet<(String, String)> = HashSet::new();
     for row in &rows {
         let row_id = row[0].get_int64();
-        let binding_sql = get_string(row, 1);
-        let default_db = get_string(row, 2);
-        let plan_digest_not_null = !is_null(row, 5);
+        let binding_sql = row.get_string(1);
+        let default_db = row.get_string(2);
+        let plan_digest_not_null = !row.is_null(5);
         let plan_digest = if plan_digest_not_null {
-            get_string(row, 5)
+            row.get_string(5)
         } else {
             String::new()
         };
@@ -2045,7 +2030,7 @@ fn upgrade_to_ver284(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
             return Ok(());
         };
 
-        let enable = bool_to_on_off(!tidb_vardef::option_values::tidb_opt_on(&get_string(row, 0)));
+        let enable = tidb_vardef::option_values::bool_to_on_off(!tidb_vardef::option_values::tidb_opt_on(&row.get_string(0)));
         exec_sql(
             s,
             "REPLACE HIGH_PRIORITY INTO %n.%n VALUES (%?, %?);",
@@ -2148,6 +2133,27 @@ fn upgrade_to_ver322(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     }
     if s.get_store().is_legacy_next_gen()? {
         do_reentrant_ddl(s, metadef::CREATE_TI_DBSTORAGE_CLASS_TRANSITION_HISTORY_TABLE, &[])?;
+    }
+    Ok(())
+}
+
+/// Go `upgradeToVer323`: DXF auto-analyze stays off on an upgraded cluster,
+/// whose nodes of the old version cannot run the tasks. This node does not
+/// know the variable yet and keeps the row for one that does.
+fn upgrade_to_ver323(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
+    init_global_variable_if_not_exists(s, "tidb_enable_dist_task_auto_analyze", SqlArg::String(b"OFF"))
+}
+
+/// Go `upgradeToVer324`: "Existing IMPORT INTO and LOAD DATA jobs may use
+/// private storage endpoints", so a classic cluster without SEM keeps access
+/// to all of them.
+fn upgrade_to_ver324(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
+    if tidb_config_kerneltype::is_classic() && !tidb_sem_compat::is_enabled() {
+        return init_global_variable_if_not_exists(
+            s,
+            vardef::TIDB_CLOUD_STORAGE_ALLOWED_ENDPOINTS,
+            SqlArg::String(b"*"),
+        );
     }
     Ok(())
 }

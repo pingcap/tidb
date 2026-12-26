@@ -23,6 +23,7 @@
 //! drains into its own warnings.
 
 use tidb_datatype::{Datum, FieldType};
+use tidb_txninfo::txn_info::{TxnRunningState, TXN_RUNNING_STATE_STRS};
 use crate::SessionExtendedInfoSchema;
 use crate::DriverError;
 
@@ -299,7 +300,11 @@ impl ViewerState {
                     (now, String::new())
                 };
                 vec![
-                    text(&info.server_type),
+                    text(if info.server_type == "tiflash" && info.engine_role == "write" {
+                        "tiflash_write"
+                    } else {
+                        &info.server_type
+                    }),
                     if redact {
                         text(&info.server_id.to_string())
                     } else {
@@ -411,7 +416,7 @@ impl ViewerState {
         // Go's DDL owner reads `TIFLASH_REPLICA` with its memtable retriever
         // (`dataForTableTiFlashReplica`); it has no INSTANCE column.
         if table_name.eq_ignore_ascii_case("TIFLASH_REPLICA") {
-            return Ok(crate::infoschema_reader::tiflash_replica_rows(catalog, &self.visibility));
+            return crate::infoschema_reader::tiflash_replica_rows(catalog, &self.visibility);
         }
         let source = tidb_infoschema::infoschema_meta::cluster_table_source(table_name)
             .ok_or_else(|| DriverError::unsupported("unsupported TiDB cluster table"))?;
@@ -580,10 +585,7 @@ use tidb_charset::Collation;
         else {
             return Ok(Vec::new());
         };
-        let login_username = self
-            .login_user
-            .as_deref()
-            .and_then(|identity| identity.split_once('@').map(|(user, _)| user));
+        let login_username = self.user.as_deref().map(|user| user.username.as_str());
         let has_process = self.has_process;
         let own_connection = self.own_process_id;
         let transactions: Vec<_> = registry
@@ -596,9 +598,9 @@ use tidb_charset::Collation;
                 // statement reading `TIDB_TRX` sees its own row that way.
                 // The rows here are built while the statement still runs.
                 if Some(transaction.session_id) == own_connection
-                    && transaction.state == "Running"
+                    && transaction.state == TxnRunningState::Running
                 {
-                    transaction.state = "Idle";
+                    transaction.state = TxnRunningState::Idle;
                     transaction.current_sql_digest = None;
                 }
                 transaction
@@ -658,14 +660,8 @@ use tidb_charset::Collation;
                         )
                     })
                     .unwrap_or(Datum::Null);
-                let state_index = match transaction.state {
-                    "Idle" => 1,
-                    "Running" => 2,
-                    "LockWaiting" => 3,
-                    "Committing" => 4,
-                    "RollingBack" => 5,
-                    _ => 1,
-                };
+                // Go `types.NewMysqlEnum(int(info.State + 1))`.
+                let state_index = transaction.state as u64 + 1;
                 vec![
                     Datum::UInt(transaction.start_ts),
                     start,
@@ -678,7 +674,7 @@ use tidb_charset::Collation;
                         .map(Datum::new_string_datum)
                         .unwrap_or(Datum::Null),
                     Datum::new_enum(
-                        MysqlEnum::new(transaction.state, state_index),
+                        MysqlEnum::new(TXN_RUNNING_STATE_STRS[transaction.state as usize], state_index),
                         Collation::Utf8Mb4Bin,
                     ),
                     waiting_start,
@@ -713,7 +709,6 @@ use tidb_charset::Collation;
         catalog: &SessionExtendedInfoSchema,
         required: Option<&std::collections::HashSet<String>>,
     ) -> Result<Vec<Vec<tidb_datatype::Datum>>, DriverError> {
-        use std::fmt::Write as _;
         use tidb_datatype::Datum;
 
         if !self.has_process {
@@ -732,14 +727,7 @@ use tidb_charset::Collation;
                 tidb_resourcegrouptag::decode_resource_group_tag(&wait.resource_group_tag)
                     .ok()
                     .flatten()
-                    .map(|bytes| {
-                        let mut hex = String::with_capacity(bytes.len() * 2);
-                        for byte in bytes {
-                            write!(&mut hex, "{byte:02x}")
-                                .expect("writing hexadecimal to String cannot fail");
-                        }
-                        hex
-                    })
+                    .map(|bytes| tidb_goruntime::go_hex::encode_to_string(&bytes))
             })
             .collect();
         let texts = if required.is_none_or(|set| set.contains("SQL_DIGEST_TEXT")) {
@@ -767,11 +755,7 @@ use tidb_charset::Collation;
             .zip(key_info)
             .zip(digests)
             .map(|((wait, key_info), digest)| {
-                let mut key_hex = String::with_capacity(wait.key.len() * 2);
-                for byte in &wait.key {
-                    write!(&mut key_hex, "{byte:02X}")
-                        .expect("writing hexadecimal to String cannot fail");
-                }
+                let key_hex = tidb_goruntime::go_hex::encode_uppercase_to_string(&wait.key);
                 let digest_text = digest
                     .as_ref()
                     .and_then(|digest| texts.get(digest))
@@ -805,12 +789,11 @@ use tidb_charset::Collation;
     ) -> crate::table_reader::TiDbStoreReader {
         // Go carries Username/Hostname (the presented login), not AuthHostname.
         let user = self
-            .login_user
+            .user
             .as_deref()
-            .and_then(|identity| identity.split_once('@'))
-            .map(|(name, host)| tidb_proto::tipb::UserIdentity {
-                user_name: Some(name.to_owned()),
-                user_host: Some(host.to_owned()),
+            .map(|user| tidb_proto::tipb::UserIdentity {
+                user_name: Some(user.username.clone()),
+                user_host: Some(user.hostname.clone()),
             });
         // A node serving several keyspaces reads its `CLUSTER_*` tables
         // here only (design §6.8): every keyspace's server info names this

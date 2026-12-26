@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local, NaiveDate, TimeZone};
 use tidb_owner::Manager;
 use tidb_pd_client::{EtcdClient, EtcdWatcher};
+use tidb_sqlescape::must_escape_sql_text;
 use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
 use tidb_stmtsummary::statement_summary::STMT_SUMMARY_BY_DIGEST_MAP;
@@ -40,11 +41,7 @@ use tidb_terror::MysqlError;
 
 /// zap `NamedError("err", err)`.
 fn err_field(error: impl std::fmt::Display) -> Field {
-    str_field("err", error)
-}
-
-fn str_field(key: &'static str, value: impl std::fmt::Display) -> Field {
-    Field::new(key, Value::Str(value.to_string()))
+    tidb_log::Field::string("err", error.to_string())
 }
 
 /// Go `errWrongValueForVar.GenWithStackByArgs(name, value)`.
@@ -60,7 +57,7 @@ fn run_with_recover(what: &str, run: impl FnOnce()) {
     if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
         bg_logger().info(
             &format!("workload repository {what} panic"),
-            &[str_field("err", tidb_logutil::panic_text(&*panic)), tidb_logutil::zap_stack()],
+            &[tidb_log::Field::string("err", tidb_logutil::panic_text(&*panic)), tidb_logutil::zap_stack()],
         );
     }
 }
@@ -95,6 +92,23 @@ pub enum SqlArg {
     UInt(u64),
     /// String.
     String(String),
+}
+
+/// The text of `sql` with its `%?` bound, as Go's `ParseWithParams` parses it.
+fn bind_params<'a>(sql: &'a str, args: &[SqlArg]) -> Result<std::borrow::Cow<'a, str>, String> {
+    let args: Vec<_> = args.iter().map(SqlArg::escaped).collect();
+    tidb_sqlexec::sql_with_params(sql, &args).map_err(|error| error.to_string())
+}
+
+impl SqlArg {
+    /// The value as Go's `%?` takes it.
+    fn escaped(&self) -> tidb_sqlescape::SqlArg<'_> {
+        match self {
+            Self::Null => tidb_sqlescape::SqlArg::Null,
+            Self::UInt(value) => tidb_sqlescape::SqlArg::Unsigned(*value),
+            Self::String(value) => tidb_sqlescape::SqlArg::String(value.as_bytes()),
+        }
+    }
 }
 
 /// One source-column definition copied into a repository table.
@@ -266,29 +280,9 @@ pub fn workload_tables() -> Vec<RepositoryTable> {
     tables
 }
 
-fn quote_identifier(value: &str) -> String {
-    format!("`{}`", value.replace('`', "``"))
-}
-
-/// Go `escapeStringBackslash` (`pkg/util/sqlescape/utils.go:92`), the escape
-/// `MustFormatSQL` applies to `%?` string arguments such as column comments.
-fn quote_string(value: &str) -> String {
-    let mut quoted = String::with_capacity(value.len() + 2);
-    quoted.push('\'');
-    for byte in value.chars() {
-        match byte {
-            '\0' => quoted.push_str("\\0"),
-            '\n' => quoted.push_str("\\n"),
-            '\r' => quoted.push_str("\\r"),
-            '\u{1a}' => quoted.push_str("\\Z"),
-            '\'' => quoted.push_str("\\'"),
-            '"' => quoted.push_str("\\\""),
-            '\\' => quoted.push_str("\\\\"),
-            other => quoted.push(other),
-        }
-    }
-    quoted.push('\'');
-    quoted
+/// A Go string argument of `sqlescape.MustFormatSQL`.
+fn name_arg(value: &str) -> tidb_sqlescape::SqlArg<'_> {
+    tidb_sqlescape::SqlArg::String(value.as_bytes())
 }
 
 /// Go `runQuery`: one internal statement, drained, with its debug line.
@@ -299,7 +293,7 @@ fn run_query(
 ) -> Result<Vec<Vec<SqlArg>>, String> {
     let result = session.execute(sql, args);
     if tidb_log::get_level() <= tidb_log::Level::Debug {
-        let mut fields = vec![str_field("sql", sql)];
+        let mut fields = vec![tidb_log::Field::string("sql", sql)];
         fields.extend(result.as_ref().err().map(err_field));
         bg_logger().debug("workload repository execute SQL", &fields);
     }
@@ -308,12 +302,7 @@ fn run_query(
 
 /// Go `strconv.ParseUint(value, 10, 64)` of a stored snapshot ID.
 fn parse_snap_id(value: &[u8]) -> Result<u64, String> {
-    let text = String::from_utf8_lossy(value);
-    let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
-    text.parse::<u64>().ok().filter(|_| digits).ok_or_else(|| {
-        let reason = if digits { "value out of range" } else { "invalid syntax" };
-        format!("strconv.ParseUint: parsing {text:?}: {reason}")
-    })
+    tidb_go_strconv::parse_uint(&String::from_utf8_lossy(value), 10, 64).map_err(|(_, error)| error.to_string())
 }
 
 /// Go `buildCreateQuery`.
@@ -321,23 +310,18 @@ pub fn build_create_query(table: &RepositoryTable, source: &TableInfo) -> Result
     if table.table_type == TableType::Metadata {
         return Err("buildCreateQuery invoked on metadataTable".to_owned());
     }
-    let mut sql = format!(
-        "CREATE TABLE IF NOT EXISTS {}.{} (",
-        quote_identifier(WORKLOAD_SCHEMA),
-        quote_identifier(&table.dest_table)
+    let mut sql = must_escape_sql_text(
+        "CREATE TABLE IF NOT EXISTS %n.%n (",
+        &[name_arg(WORKLOAD_SCHEMA), name_arg(&table.dest_table)],
     );
     if table.table_type == TableType::Snapshot {
         sql.push_str("`SNAP_ID` INT UNSIGNED NOT NULL, ");
     }
     sql.push_str("`TS` DATETIME NOT NULL, `INSTANCE_ID` VARCHAR(64) DEFAULT NULL");
     for column in &source.columns {
-        let _ = write!(
-            sql,
-            ", {} {} COMMENT {} ",
-            quote_identifier(&column.name),
-            column.type_desc,
-            quote_string(&column.comment)
-        );
+        sql.push_str(&must_escape_sql_text(", %n ", &[name_arg(&column.name)]));
+        let _ = write!(sql, "{} COMMENT ", column.type_desc);
+        sql.push_str(&must_escape_sql_text("%? ", &[name_arg(&column.comment)]));
     }
     sql.push_str(") DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin ");
     Ok(sql)
@@ -348,28 +332,27 @@ pub fn build_insert_query(table: &RepositoryTable, source: &TableInfo) -> Result
     if table.table_type == TableType::Metadata {
         return Err("buildInsertQuery invoked on metadataTable".to_owned());
     }
-    let mut columns = Vec::new();
-    let mut selected = Vec::new();
-    if table.table_type == TableType::Snapshot {
-        columns.push("`SNAP_ID`".to_owned());
-        selected.push("%?".to_owned());
-    }
-    columns.extend(["`TS`".to_owned(), "`INSTANCE_ID`".to_owned()]);
-    selected.extend(["now()".to_owned(), "%?".to_owned()]);
-    for column in &source.columns {
-        let name = quote_identifier(&column.name);
-        columns.push(name.clone());
-        selected.push(name);
-    }
-    let mut sql = format!(
-        "INSERT {}.{} ({}) SELECT {} FROM {}.{}",
-        quote_identifier(WORKLOAD_SCHEMA),
-        quote_identifier(&table.dest_table),
-        columns.join(", "),
-        selected.join(", "),
-        quote_identifier(&table.schema),
-        quote_identifier(&table.table)
+    let mut sql = must_escape_sql_text(
+        "INSERT %n.%n (",
+        &[name_arg(WORKLOAD_SCHEMA), name_arg(&table.dest_table)],
     );
+    let columns: String = source
+        .columns
+        .iter()
+        .map(|column| must_escape_sql_text(", %n", &[name_arg(&column.name)]))
+        .collect();
+    if table.table_type == TableType::Snapshot {
+        sql.push_str("`SNAP_ID`, ");
+    }
+    let _ = write!(sql, "`TS`, `INSTANCE_ID`{columns}) SELECT ");
+    if table.table_type == TableType::Snapshot {
+        sql.push_str("%?, ");
+    }
+    let _ = write!(sql, "now(), %?{columns}");
+    sql.push_str(&must_escape_sql_text(
+        " FROM %n.%n",
+        &[name_arg(&table.schema), name_arg(&table.table)],
+    ));
     if !table.where_clause.is_empty() {
         let _ = write!(sql, "WHERE {}", table.where_clause);
     }
@@ -383,7 +366,7 @@ pub fn generate_partition_name(day: NaiveDate) -> String {
 
 /// Go `parsePartitionName`.
 pub fn parse_partition_name(name: &str) -> Result<NaiveDate, String> {
-    NaiveDate::parse_from_str(name, "p%Y%m%d").map_err(|error| error.to_string())
+    tidb_go_time_layout::parse("p20060102", name).map(|time| time.wall.date())
 }
 
 /// Go `generatePartitionRanges`.
@@ -729,7 +712,7 @@ impl Worker {
                     match self.take_snapshot_inner() {
                         Ok(snap_id) => bg_logger().info(
                             "workload repository ran snapshot",
-                            &[str_field("owner", &self.instance_id), Field::new("snapID", Value::U64(snap_id))],
+                            &[tidb_log::Field::string("owner", &self.instance_id), Field::new("snapID", Value::U64(snap_id))],
                         ),
                         Err(error) => bg_logger().info("workload repository snapshot failed", &[err_field(error)]),
                     }
@@ -745,7 +728,7 @@ impl Worker {
                     Ok(snap_id) => self.snapshot_all(snap_id),
                     Err(error) => bg_logger().info(
                         "workload repository snapshot failed: could not parse snapID",
-                        &[str_field("snapID", String::from_utf8_lossy(&value)), err_field(error)],
+                        &[tidb_log::Field::string("snapID", String::from_utf8_lossy(&value)), err_field(error)],
                     ),
                 }
             }
@@ -809,14 +792,14 @@ impl Worker {
             Ok(snap_id) => {
                 bg_logger().info(
                     "workload repository ran manual snapshot",
-                    &[str_field("owner", &self.instance_id), Field::new("snapID", Value::U64(snap_id))],
+                    &[tidb_log::Field::string("owner", &self.instance_id), Field::new("snapID", Value::U64(snap_id))],
                 );
                 Ok(())
             }
             Err(error) => {
                 bg_logger().info(
                     "workload repository manual snapshot failed",
-                    &[str_field("owner", &self.instance_id), err_field(error)],
+                    &[tidb_log::Field::string("owner", &self.instance_id), err_field(error)],
                 );
                 Err(MysqlError::from_terror(
                     &workloadrepo_errors::ERR_COULD_NOT_START_SNAPSHOT.gen_with_stack_by_args(&[]),
@@ -985,7 +968,7 @@ impl Worker {
             Err(error) => {
                 bg_logger().info(
                     "workload repository sampling failed: could not generate insert statement",
-                    &[str_field("tbl", &table.dest_table), err_field(error)],
+                    &[tidb_log::Field::string("tbl", &table.dest_table), err_field(error)],
                 );
                 return;
             }
@@ -993,7 +976,7 @@ impl Worker {
         if let Err(error) = run_query(session.as_mut(), &insert, &[SqlArg::String(self.instance_id.clone())]) {
             bg_logger().info(
                 "workload repository sampling failed: could not run insert statement",
-                &[str_field("tbl", &table.dest_table), err_field(error)],
+                &[tidb_log::Field::string("tbl", &table.dest_table), err_field(error)],
             );
         }
     }
@@ -1115,13 +1098,13 @@ impl Worker {
         let info = session.table_info(WORKLOAD_SCHEMA, table).inspect_err(|error| {
             bg_logger().info(
                 "workload repository cannot get table",
-                &[str_field("tbl", table), err_field(error)],
+                &[tidb_log::Field::string("tbl", table), err_field(error)],
             );
         })?;
         let (skip, definitions) = generate_partition_ranges(&info.partitions, now).inspect_err(|error| {
             bg_logger().info(
                 "workload repository cannot generate partition definitions",
-                &[str_field("table", table), err_field(error)],
+                &[tidb_log::Field::string("table", table), err_field(error)],
             );
         })?;
         if !skip {
@@ -1129,7 +1112,7 @@ impl Worker {
             Self::execute_retry(session, &sql, &[]).inspect_err(|error| {
                 bg_logger().info(
                     "workload repository cannot add partitions",
-                    &[str_field("parts", &sql), err_field(error)],
+                    &[tidb_log::Field::string("parts", &sql), err_field(error)],
                 );
             })?;
         }

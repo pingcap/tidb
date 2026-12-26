@@ -377,7 +377,7 @@ fn show_full_processlist_does_not_truncate_info() {
 fn process_privilege_gates_visibility_on_both_surfaces() {
     let registry = process::ProcessRegistry::default();
     let mut session = Session::new();
-    session.set_user("bob@%".to_owned(), "bob@10.0.0.1".to_owned());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("bob", "10.0.0.1", "bob", "%"));
     let guard = registry.register(
         1,
         "bob".to_owned(),
@@ -459,7 +459,7 @@ fn information_schema_processlist_has_the_captured_column_list() {
 fn information_schema_processlist_where_filters_by_user() {
     let registry = process::ProcessRegistry::default();
     let mut session = Session::new();
-    session.set_user("root@%".to_owned(), "root@127.0.0.1".to_owned());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "127.0.0.1", "root", "%"));
     session.set_process_privilege(true);
     let guard = registry.register(
         1,
@@ -568,7 +568,7 @@ fn kill_of_another_users_connection_requires_super() {
     boot.run("CREATE USER 'bob'@'%'").unwrap();
 
     let mut victim = authenticated_session(&privs, "root", "%");
-    victim.set_user("root@%".to_owned(), "root@10.0.0.1".to_owned());
+    victim.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "10.0.0.1", "root", "%"));
     let victim_guard = registry.register(
         4,
         "root".to_owned(),
@@ -579,7 +579,7 @@ fn kill_of_another_users_connection_requires_super() {
     victim.attach_process(4, victim_guard);
 
     let mut bob = authenticated_session(&privs, "bob", "%");
-    bob.set_user("bob@%".to_owned(), "bob@10.0.0.2".to_owned());
+    bob.set_user(tidb_parser::auth::UserIdentity::authenticated("bob", "10.0.0.2", "bob", "%"));
     let bob_guard = registry.register(
         2,
         "bob".to_owned(),
@@ -621,7 +621,7 @@ fn kill_of_another_users_connection_accepts_connection_admin() {
     boot.run("CREATE USER 'bob'@'%'").unwrap();
 
     let mut victim = authenticated_session(&privs, "root", "%");
-    victim.set_user("root@%".to_owned(), "root@10.0.0.1".to_owned());
+    victim.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "10.0.0.1", "root", "%"));
     let victim_guard = registry.register(
         4,
         "root".to_owned(),
@@ -632,7 +632,7 @@ fn kill_of_another_users_connection_accepts_connection_admin() {
     victim.attach_process(4, victim_guard);
 
     let mut bob = authenticated_session(&privs, "bob", "%");
-    bob.set_user("bob@%".to_owned(), "bob@10.0.0.2".to_owned());
+    bob.set_user(tidb_parser::auth::UserIdentity::authenticated("bob", "10.0.0.2", "bob", "%"));
     let bob_guard = registry.register(
         2,
         "bob".to_owned(),
@@ -686,7 +686,7 @@ fn grant_process_gates_processlist_visibility() {
     let mut boot = bootstrap_session(&privs);
     boot.run("CREATE USER 'bob'@'%'").unwrap();
     let mut session = authenticated_session(&privs, "bob", "%");
-    session.set_user("bob@%".to_owned(), "bob@10.0.0.1".to_owned());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("bob", "10.0.0.1", "bob", "%"));
     let guard = registry.register(
         1,
         "bob".to_owned(),

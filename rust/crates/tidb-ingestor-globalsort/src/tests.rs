@@ -124,10 +124,10 @@ struct SummaryCollector(Arc<SubtaskSummary>);
 
 impl Collector for SummaryCollector {
     fn accepted(&self, b: i64) {
-        MergeCollector::new(Some(Arc::clone(&self.0))).accepted(b);
+        MergeCollector::new(&Context::background(), Some(Arc::clone(&self.0))).accepted(b);
     }
     fn processed(&self, b: i64, r: i64) {
-        MergeCollector::new(Some(Arc::clone(&self.0))).processed(b, r);
+        MergeCollector::new(&Context::background(), Some(Arc::clone(&self.0))).processed(b, r);
     }
 }
 

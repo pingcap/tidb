@@ -9,9 +9,11 @@ description = "Go pkg/sessionctx/variable for the TiDB Rust rewrite."
 
 [dependencies]
 tidb-go-strconv = { path = "../tidb-go-strconv" }
+tidb-keyspace = { path = "../tidb-keyspace" }
 foldhash.workspace = true
 memchr = "2"
 simdutf8 = { version = "0.1.5", features = ["aarch64_neon"] }
+tidb-objstore-endpoint = { path = "../tidb-objstore-endpoint" }
 tidb-mathutil = { path = "../tidb-mathutil" }
 tidb-privilege-ldap = { path = "../tidb-privilege-ldap" }
 tidb-log = { path = "../tidb-log" }
@@ -50,6 +52,7 @@ tidb-stmtctx = { path = "../tidb-stmtctx" }
 tidb-config = { path = "../tidb-config" }
 tidb-config-deploymode = { path = "../tidb-config-deploymode" }
 tidb-datatype = { path = "../tidb-datatype" }
+tidb-dxf = { path = "../tidb-dxf" }
 tidb-hack = { path = "../tidb-hack" }
 tidb-model = { path = "../tidb-model" }
 tidb-mysql = { path = "../tidb-mysql" }

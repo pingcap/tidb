@@ -477,35 +477,30 @@ impl StatsInfo {
         self.group_ndvs = group_ndvs;
     }
 
+    /// The factor Go `StatsInfo.ScaleByExpectCnt` (`property/stats_info.go:91`)
+    /// scales down to `expect_cnt` by — but only when it is genuinely smaller,
+    /// and only when the row count is above 1.0, Go's own overflow guard ("if
+    /// s.RowCount is too small, it will cause overflow"). `None`: the
+    /// statistics stay as they are.
+    #[must_use]
+    pub fn expect_cnt_factor(&self, expect_cnt: f64) -> Option<f64> {
+        if expect_cnt >= self.row_count {
+            return None;
+        }
+        (self.row_count > 1.0).then(|| expect_cnt / self.row_count)
+    }
+
     /// Go `StatsInfo.Scale` (`property/stats_info.go:69-86`).
     ///
     /// Every column NDV is re-scaled through
-    /// `scale_ndv` (the planner's `cardinality::derive_stats::scale_ndv`) against the
+    /// `scale_ndv` (the planner's `cardinality::ndv::scale_ndv`) against the
     /// row count BEFORE the factor was applied — not multiplied by the
     /// factor. At the default skew ratio of `1.0` the two happen to coincide,
     /// because the skewed branch is `ndv * selectedRows / originalRows` and
     /// `selectedRows` is exactly `originalRows * factor`. That equivalence is
     /// a property of the default, not of the rule, which is why the source
     /// expression is kept rather than folded into a multiplication.
-    /// Go `StatsInfo.ScaleByExpectCnt` (`property/stats_info.go:91`): scale
-    /// down to `expect_cnt` — but only when it is genuinely smaller, and only
-    /// when the row count is above 1.0, Go's own overflow guard ("if
-    /// s.RowCount is too small, it will cause overflow").
-    pub fn scale_by_expect_cnt_with(
-        &self,
-        expect_cnt: f64,
-        skew_ratio: f64,
-        scale_ndv: ScaleNdvFunc,
-    ) -> Self {
-        if expect_cnt >= self.row_count {
-            return self.clone();
-        }
-        if self.row_count > 1.0 {
-            return self.scale_with(expect_cnt / self.row_count, skew_ratio, scale_ndv);
-        }
-        self.clone()
-    }
-
+    ///
     /// Scale row count and every NDV through `scale_ndv` (Go's `ScaleNDVFunc`,
     /// which `cardinality` registers to avoid the import cycle).
     pub fn scale_with(&self, factor: f64, skew_ratio: f64, scale_ndv: ScaleNdvFunc) -> Self {
@@ -578,11 +573,11 @@ impl StatsInfo {
     /// Derives limit statistics by capping row count and every column NDV.
     #[must_use]
     pub fn derive_limit_stats(&self, limit_count: f64) -> Self {
-        let row_count = source_min(limit_count, self.row_count);
+        let row_count = tidb_mathutil::math_min(limit_count, self.row_count);
         let col_ndvs = self
             .col_ndvs()
             .iter()
-            .map(|(id, ndv)| (*id, source_min(*ndv, row_count)))
+            .map(|(id, ndv)| (*id, tidb_mathutil::math_min(*ndv, row_count)))
             .collect::<BTreeMap<_, _>>();
         Self {
             row_count,
@@ -631,22 +626,6 @@ pub fn group_ndvs_to_string(groups: &[GroupNdv]) -> String {
 /// Go `DeriveLimitStats`.
 pub fn derive_limit_stats(child: &StatsInfo, limit_count: f64) -> StatsInfo {
     child.derive_limit_stats(limit_count)
-}
-
-// Go's math.Min returns NaN for NaN inputs and otherwise follows ordered
-// comparison semantics, including signed zero.
-fn source_min(left: f64, right: f64) -> f64 {
-    if left.is_nan() || right.is_nan() {
-        return f64::NAN;
-    }
-    if left == 0.0 && right == 0.0 {
-        return if left.is_sign_negative() || right.is_sign_negative() {
-            -0.0
-        } else {
-            0.0
-        };
-    }
-    if left < right { left } else { right }
 }
 
 #[cfg(test)]

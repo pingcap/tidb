@@ -100,6 +100,10 @@ pub struct SessionTransactionOptions {
     /// `prepareTxn`): the source every request of the transaction carries.
     /// `None` leaves the client's.
     pub request_source: Option<tidb_kv::RequestSource>,
+    /// Go `SessionVars.DiskFullOpt`, set at activation (`isolation/base.go`),
+    /// and the priority and disk-full option of a transaction no SQL session
+    /// owns.
+    pub write_level: tidb_kv::TxnWriteLevel,
     /// Go `kv.BackgroundGoroutineLifecycleHooks`, set at activation
     /// (`baseTxnContextProvider.ActivateTxn`): the session's commit wait
     /// group counts every background secondary-commit goroutine.
@@ -222,6 +226,9 @@ impl SessionTransactionOptions {
         if let Some(source) = &self.request_source {
             transaction.set_request_source(source);
         }
+        if self.write_level != tidb_kv::TxnWriteLevel::default() {
+            transaction.set_write_level(self.write_level);
+        }
         if let Some(context) = self.kv_context {
             transaction.set_statement_kv_context(context);
         }
@@ -267,6 +274,13 @@ impl SessionTransactionOptions {
     #[must_use]
     pub fn with_commit_hook(mut self, hook: CommitHook) -> Self {
         self.commit_hook = Some(hook);
+        self
+    }
+
+    /// The transaction's priority and disk-full option.
+    #[must_use]
+    pub const fn with_write_level(mut self, level: tidb_kv::TxnWriteLevel) -> Self {
+        self.write_level = level;
         self
     }
 
@@ -402,6 +416,7 @@ impl From<CommitProtocol> for SessionTransactionOptions {
             kill_signal: None,
             commit_ts_upper_bound_check: None,
             request_source: None,
+            write_level: tidb_kv::TxnWriteLevel::default(),
             background_goroutine_lifecycle_hooks: None,
             commit_hook: None,
         }

@@ -12,9 +12,17 @@ workspace = true
 
 [dependencies]
 tidb-infoschema = { path = "../tidb-infoschema" }
+tidb-metrics = { path = "../tidb-metrics" }
+tidb-util = { path = "../tidb-util" }
+tidb-lightning-metric = { path = "../tidb-lightning-metric" }
+tidb-lightning-log = { path = "../tidb-lightning-log" }
+tidb-logutil = { path = "../tidb-logutil" }
+tidb-redact = { path = "../tidb-redact" }
+tidb-intest = { path = "../tidb-intest" }
 tidb-util-engine = { path = "../tidb-util-engine" }
 tidb-compress = { path = "../tidb-compress" }
 tidb-goruntime = { path = "../tidb-goruntime" }
+tidb-go-semver = { path = "../tidb-go-semver" }
 tidb-lightning-verification = { path = "../tidb-lightning-verification" }
 tidb-lightning-importdef = { path = "../tidb-lightning-importdef" }
 tidb-log = { path = "../tidb-log" }
@@ -43,6 +51,7 @@ tidb-ingestor-globalsort = { path = "../tidb-ingestor-globalsort" }
 tidb-ingestor-simplesst = { path = "../tidb-ingestor-simplesst" }
 tidb-terror = { path = "../tidb-terror" }
 hex = "0.4"
+chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -56,8 +65,13 @@ tidb-br = { path = "../tidb-br" }
 tidb-store-driver-txn = { path = "../tidb-store-driver-txn" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-lightning-backend = { path = "../tidb-lightning-backend" }
+tidb-driver-error = { path = "../tidb-driver-error" }
+tidb-resourcemanager-pool-workerpool = { path = "../tidb-resourcemanager-pool-workerpool" }
+tidb-resourcemanager-poolmanager = { path = "../tidb-resourcemanager-poolmanager" }
+tidb-resourcemanager-util = { path = "../tidb-resourcemanager-util" }
 
 [dev-dependencies]
+tidb-promutil = { path = "../tidb-promutil" }
 flate2.workspace = true
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tempfile.workspace = true

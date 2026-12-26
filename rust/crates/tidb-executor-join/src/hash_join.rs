@@ -320,7 +320,7 @@ impl ChainStore {
         let index = u32::try_from(self.entries.len())
             .ok()
             .filter(|index| *index != CHAIN_END)
-            .ok_or(BuildError::Key)?;
+            .ok_or(BuildError::Key(KeyError::OutsideDomain))?;
         self.entries.push(ChainEntry {
             ptr,
             next: CHAIN_END,
@@ -692,7 +692,7 @@ fn key_part(class: KeyClass, datum: &Datum) -> Result<Option<Vec<u8>>, KeyError>
         // `integer_cmp` orders a signed and an unsigned operand on one number
         // line without reinterpreting either bit pattern, so the exact `i128`
         // position of the value IS its equality class.
-        KeyClass::Int => Some(datum_int_key(datum).ok_or(KeyError)?.to_be_bytes().to_vec()),
+        KeyClass::Int => Some(datum_int_key(datum).ok_or(KeyError::OutsideDomain)?.to_be_bytes().to_vec()),
         // A float comparison promotes an integral operand to `f64`, so an
         // integral datum in a float key column encodes as its `f64` value.
         // `-0.0 == 0.0` is TRUE, so the two must share a key; `NaN = NaN` is
@@ -702,7 +702,7 @@ fn key_part(class: KeyClass, datum: &Datum) -> Result<Option<Vec<u8>>, KeyError>
                 Datum::Real(value) | Datum::Float32(value) => *value,
                 Datum::Int(value) => *value as f64,
                 Datum::UInt(value) => *value as f64,
-                _ => return Err(KeyError),
+                _ => return Err(KeyError::OutsideDomain),
             };
             if value.is_nan() {
                 None
@@ -721,9 +721,9 @@ fn key_part(class: KeyClass, datum: &Datum) -> Result<Option<Vec<u8>>, KeyError>
                 Datum::Decimal(value) => value.clone(),
                 Datum::Int(value) => tidb_datatype::Decimal::from_int(*value),
                 Datum::UInt(value) => tidb_datatype::Decimal::from_uint(*value),
-                _ => return Err(KeyError),
+                _ => return Err(KeyError::OutsideDomain),
             };
-            Some(value.to_hash_key().map_err(|_| KeyError)?.0)
+            Some(value.to_hash_key().map_err(|_| KeyError::BadNumber)?.0)
         }
         // Two byte-valued operands compare under the collation the
         // expression derivation stamped on this `eq`; its sort key is equal
@@ -736,16 +736,16 @@ fn key_part(class: KeyClass, datum: &Datum) -> Result<Option<Vec<u8>>, KeyError>
             Datum::Enum(..) | Datum::Set(..) => Some(collation.key(datum.go_bytes())),
             _ => match datum.as_raw_bytes() {
                 Some(bytes) => Some(collation.key(bytes)),
-                None => return Err(KeyError),
+                None => return Err(KeyError::OutsideDomain),
             },
         },
         KeyClass::Time => match datum {
-            Datum::Time(time) => Some(time.to_packed_uint().map_err(|_| KeyError)?.to_be_bytes().to_vec()),
-            _ => return Err(KeyError),
+            Datum::Time(time) => Some(time.to_packed_uint().map_err(|_| KeyError::OutsideDomain)?.to_be_bytes().to_vec()),
+            _ => return Err(KeyError::OutsideDomain),
         },
         KeyClass::Json => match datum {
-            Datum::Json(value) => Some(value.hash_value().map_err(|_| KeyError)?),
-            _ => return Err(KeyError),
+            Datum::Json(value) => Some(value.hash_value().map_err(|_| KeyError::OutsideDomain)?),
+            _ => return Err(KeyError::OutsideDomain),
         },
         KeyClass::Vector => match datum {
             Datum::VectorFloat32(value) => {
@@ -753,18 +753,27 @@ fn key_part(class: KeyClass, datum: &Datum) -> Result<Option<Vec<u8>>, KeyError>
                 value.serialize_to(&mut key);
                 Some(key)
             }
-            _ => return Err(KeyError),
+            _ => return Err(KeyError::OutsideDomain),
         },
         KeyClass::Duration => match datum {
             Datum::Duration(duration) => Some(duration.nanoseconds().to_be_bytes().to_vec()),
-            _ => return Err(KeyError),
+            _ => return Err(KeyError::OutsideDomain),
         },
     })
 }
 
-/// A datum outside its key column's statically determined class.
+/// Why a datum has no join key encoding.
 #[derive(Debug)]
-pub struct KeyError;
+pub enum KeyError {
+    /// A datum outside its key column's statically determined class.
+    OutsideDomain,
+    /// Go `MyDecimal.ToHashKey`'s `ErrBadNumber`: a decimal with more fraction
+    /// digits than `mysql.MaxDecimalScale`.
+    BadNumber,
+    /// Go `EncodeHashChunkRowIdx`: a cell that is not NULL in a column of this
+    /// type.
+    UnsupportedEncodeType(u8),
+}
 
 /// The whole key of one row: every key column's encoding, length-prefixed so
 /// two columns cannot borrow each other's bytes (`('ab', 'c')` and
@@ -810,7 +819,7 @@ pub fn row_key_by(
         let value_start = encoded.len();
         let present = match key.class {
             KeyClass::Int => {
-                encoded.extend_from_slice(&datum_int_key(&value).ok_or(KeyError)?.to_be_bytes());
+                encoded.extend_from_slice(&datum_int_key(&value).ok_or(KeyError::OutsideDomain)?.to_be_bytes());
                 true
             }
             KeyClass::Real => {
@@ -818,7 +827,7 @@ pub fn row_key_by(
                     Datum::Real(value) | Datum::Float32(value) => value,
                     Datum::Int(value) => value as f64,
                     Datum::UInt(value) => value as f64,
-                    _ => return Err(KeyError),
+                    _ => return Err(KeyError::OutsideDomain),
                 };
                 if value.is_nan() {
                     false
@@ -877,7 +886,7 @@ pub fn row_hash_by(
         let present = match key.class {
             KeyClass::Int => {
                 encoded.write(&16u64.to_be_bytes());
-                encoded.write(&datum_int_key(&value).ok_or(KeyError)?.to_be_bytes());
+                encoded.write(&datum_int_key(&value).ok_or(KeyError::OutsideDomain)?.to_be_bytes());
                 true
             }
             KeyClass::Real => {
@@ -885,7 +894,7 @@ pub fn row_hash_by(
                     Datum::Real(value) | Datum::Float32(value) => value,
                     Datum::Int(value) => value as f64,
                     Datum::UInt(value) => value as f64,
-                    _ => return Err(KeyError),
+                    _ => return Err(KeyError::OutsideDomain),
                 };
                 if value.is_nan() {
                     false
@@ -935,7 +944,7 @@ pub fn row_hash_chunk(
                 encoded.write(&16u64.to_be_bytes());
                 encoded.write(
                     &chunk_int_key(row, at, &types[at])
-                        .ok_or(KeyError)?
+                        .ok_or(KeyError::OutsideDomain)?
                         .to_be_bytes(),
                 );
             }
@@ -954,9 +963,16 @@ pub fn row_hash_chunk(
                 // Go's `HashChunkSelected` hashes a DECIMAL column through
                 // `MyDecimal.ToHashKey` on the packed words; the datum path
                 // below would first print the digits into a `Decimal`.
-                let part = row.get_my_decimal(at).to_hash_key().map_err(|_| KeyError)?;
+                let part = row.get_my_decimal(at).to_hash_key().map_err(|_| KeyError::BadNumber)?;
                 encoded.write(&(part.len() as u64).to_be_bytes());
                 encoded.write(&part);
+            }
+            // Go `HashChunkSelected` takes every row of a NULL column as NULL.
+            _ if is_null_type(&types[at]) => {
+                if !key.null_safe {
+                    return Ok(None);
+                }
+                encoded.write(&u64::MAX.to_be_bytes());
             }
             _ => {
                 let value = row.get_datum(at, &types[at]);
@@ -989,7 +1005,7 @@ pub fn row_hash_chunk_batched(
 ) -> Result<Option<Vec<Option<u64>>>, KeyError> {
     for key in keys {
         let at = offset(key);
-        let field_type = types.get(at).ok_or(KeyError)?;
+        let field_type = types.get(at).ok_or(KeyError::OutsideDomain)?;
         let supported = match key.class {
             KeyClass::Int => !field_type.is_hybrid(),
             KeyClass::Real => matches!(
@@ -1031,7 +1047,7 @@ pub fn row_hash_chunk_batched(
     // vector or remap a physical index for every key part.
     for key in keys {
         let at = offset(key);
-        let field_type = types.get(at).ok_or(KeyError)?;
+        let field_type = types.get(at).ok_or(KeyError::OutsideDomain)?;
         let column = chunk.column(at);
         // Hold one backing-data read guard for the entire key column, as Go's
         // `Int64s`/`Float64s`/`GetBytes` accessors do. The old per-row typed
@@ -1114,18 +1130,18 @@ fn hash_chunk_key_row(
             hasher.write(&16u64.to_be_bytes());
             let raw = raw.get(physical_row);
             let value = if field_type.is_unsigned() {
-                i128::from(u64::from_ne_bytes(raw.try_into().map_err(|_| KeyError)?))
+                i128::from(u64::from_ne_bytes(raw.try_into().map_err(|_| KeyError::OutsideDomain)?))
             } else {
-                i128::from(i64::from_ne_bytes(raw.try_into().map_err(|_| KeyError)?))
+                i128::from(i64::from_ne_bytes(raw.try_into().map_err(|_| KeyError::OutsideDomain)?))
             };
             hasher.write(&value.to_be_bytes());
         }
         KeyClass::Real => {
             let raw = raw.get(physical_row);
             let value = if field_type.code() == tidb_datatype::FieldTypeCode::Float {
-                f64::from(f32::from_ne_bytes(raw.try_into().map_err(|_| KeyError)?))
+                f64::from(f32::from_ne_bytes(raw.try_into().map_err(|_| KeyError::OutsideDomain)?))
             } else {
-                f64::from_ne_bytes(raw.try_into().map_err(|_| KeyError)?)
+                f64::from_ne_bytes(raw.try_into().map_err(|_| KeyError::OutsideDomain)?)
             };
             if value.is_nan() {
                 active[row_idx] = false;
@@ -1136,10 +1152,10 @@ fn hash_chunk_key_row(
         }
         KeyClass::Decimal => {
             let value = tidb_datatype::MyDecimal::from_raw_bytes(
-                raw.get(physical_row).try_into().map_err(|_| KeyError)?,
+                raw.get(physical_row).try_into().map_err(|_| KeyError::OutsideDomain)?,
             )
-            .map_err(|_| KeyError)?;
-            let part = value.to_hash_key().map_err(|_| KeyError)?;
+            .map_err(|_| KeyError::OutsideDomain)?;
+            let part = value.to_hash_key().map_err(|_| KeyError::BadNumber)?;
             hasher.write(&(part.len() as u64).to_be_bytes());
             hasher.write(&part);
         }
@@ -1149,7 +1165,7 @@ fn hash_chunk_key_row(
             hasher.write(part.as_ref());
         }
         // `row_hash_chunk_batched` refuses these classes before reaching here.
-        KeyClass::Time | KeyClass::Duration | KeyClass::Json | KeyClass::Vector => return Err(KeyError),
+        KeyClass::Time | KeyClass::Duration | KeyClass::Json | KeyClass::Vector => return Err(KeyError::OutsideDomain),
     }
     Ok(())
 }
@@ -1158,6 +1174,20 @@ fn hash_chunk_key_row(
 /// can be read as one instead of through a datum.
 fn is_decimal_cell(field_type: &FieldType) -> bool {
     field_type.code() == tidb_datatype::FieldTypeCode::NewDecimal
+}
+
+fn is_null_type(field_type: &FieldType) -> bool {
+    field_type.code() == tidb_datatype::FieldTypeCode::Null
+}
+
+/// Go `EqualChunkRow` encodes both cells of a key, and `EncodeHashChunkRowIdx`
+/// has no encoding for a cell of a NULL column that is not NULL. A recursive
+/// CTE can produce one.
+fn refuse_null_typed_cell(row: Row<'_>, at: usize, field_type: &FieldType) -> Result<(), KeyError> {
+    if is_null_type(field_type) && !row.is_null(at) {
+        return Err(KeyError::UnsupportedEncodeType(field_type.code().mysql_type()));
+    }
+    Ok(())
 }
 
 /// Plain byte-valued cells use the same payload that [`key_part`] reads from
@@ -1311,21 +1341,22 @@ pub fn equi_keys_equal_row(
     for key in keys {
         let row_at = if datums_are_left { key.right } else { key.left };
         let datum_at = if datums_are_left { key.left } else { key.right };
-        let datum = datums.get(datum_at).ok_or(KeyError)?;
+        let datum = datums.get(datum_at).ok_or(KeyError::OutsideDomain)?;
         if row.is_null(row_at) {
             if key.null_safe && matches!(datum, Datum::Null) {
                 continue;
             }
             return Ok(false);
         }
+        let field_type = row_types.get(row_at).ok_or(KeyError::OutsideDomain)?;
         if matches!(datum, Datum::Null) {
+            refuse_null_typed_cell(row, row_at, field_type)?;
             return Ok(false);
         }
-        let field_type = row_types.get(row_at).ok_or(KeyError)?;
         let equal = match key.class {
             KeyClass::Int => {
-                chunk_int_key(row, row_at, field_type).ok_or(KeyError)?
-                    == datum_int_key(datum).ok_or(KeyError)?
+                chunk_int_key(row, row_at, field_type).ok_or(KeyError::OutsideDomain)?
+                    == datum_int_key(datum).ok_or(KeyError::OutsideDomain)?
             }
             KeyClass::Real => {
                 let value = match field_type.code() {
@@ -1336,7 +1367,7 @@ pub fn equi_keys_equal_row(
                     Datum::Real(other) | Datum::Float32(other) => *other,
                     Datum::Int(other) => *other as f64,
                     Datum::UInt(other) => *other as f64,
-                    _ => return Err(KeyError),
+                    _ => return Err(KeyError::OutsideDomain),
                 };
                 value == other
             }
@@ -1344,7 +1375,7 @@ pub fn equi_keys_equal_row(
                 let row_key = row
                     .get_my_decimal(row_at)
                     .to_hash_key()
-                    .map_err(|_| KeyError)?;
+                    .map_err(|_| KeyError::BadNumber)?;
                 match key_part(key.class, datum)? {
                     Some(datum_key) => row_key.as_slice() == datum_key.as_slice(),
                     None => false,
@@ -1356,6 +1387,7 @@ pub fn equi_keys_equal_row(
             | KeyClass::Duration
             | KeyClass::Json
             | KeyClass::Vector => {
+                refuse_null_typed_cell(row, row_at, field_type)?;
                 let row_datum = row.get_datum(row_at, field_type);
                 let (left_datum, right_datum) = if datums_are_left {
                     (datum, &row_datum)
@@ -1392,20 +1424,22 @@ pub fn equi_keys_equal_chunk_rows(
     right_types: &[FieldType],
 ) -> Result<bool, KeyError> {
     for key in keys {
-        let left_type = left_types.get(key.left).ok_or(KeyError)?;
-        let right_type = right_types.get(key.right).ok_or(KeyError)?;
+        let left_type = left_types.get(key.left).ok_or(KeyError::OutsideDomain)?;
+        let right_type = right_types.get(key.right).ok_or(KeyError::OutsideDomain)?;
         let left_null = left.is_null(key.left);
         let right_null = right.is_null(key.right);
         if left_null || right_null {
             if key.null_safe && left_null && right_null {
                 continue;
             }
+            refuse_null_typed_cell(left, key.left, left_type)?;
+            refuse_null_typed_cell(right, key.right, right_type)?;
             return Ok(false);
         }
         let equal = match key.class {
             KeyClass::Int => {
-                chunk_int_key(left, key.left, left_type).ok_or(KeyError)?
-                    == chunk_int_key(right, key.right, right_type).ok_or(KeyError)?
+                chunk_int_key(left, key.left, left_type).ok_or(KeyError::OutsideDomain)?
+                    == chunk_int_key(right, key.right, right_type).ok_or(KeyError::OutsideDomain)?
             }
             KeyClass::Real => {
                 let number = |row: Row<'_>, offset: usize, field_type: &FieldType| {
@@ -1421,11 +1455,11 @@ pub fn equi_keys_equal_chunk_rows(
                 let left = left
                     .get_my_decimal(key.left)
                     .to_hash_key()
-                    .map_err(|_| KeyError)?;
+                    .map_err(|_| KeyError::BadNumber)?;
                 let right = right
                     .get_my_decimal(key.right)
                     .to_hash_key()
-                    .map_err(|_| KeyError)?;
+                    .map_err(|_| KeyError::BadNumber)?;
                 left == right
             }
             KeyClass::Str(collation)
@@ -1445,6 +1479,8 @@ pub fn equi_keys_equal_chunk_rows(
             | KeyClass::Duration
             | KeyClass::Json
             | KeyClass::Vector => {
+                refuse_null_typed_cell(left, key.left, left_type)?;
+                refuse_null_typed_cell(right, key.right, right_type)?;
                 let left = left.get_datum(key.left, left_type);
                 let right = right.get_datum(key.right, right_type);
                 key_part(key.class, &left)? == key_part(key.class, &right)?
@@ -1549,9 +1585,15 @@ fn go_hash_key(
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for key in keys {
         let at = offset(key);
-        let datum = row.get_datum(at, &types[at]);
+        // `HashChunkSelected` takes every row of a NULL column as NULL.
+        let datum = if is_null_type(&types[at]) { Datum::Null } else { row.get_datum(at, &types[at]) };
         let (flag, bytes) =
-            tidb_codec::encode_hash_datum(&datum, &types[at]).map_err(|_| BuildError::Key)?;
+            tidb_codec::encode_hash_datum(&datum, &types[at]).map_err(|error| {
+                BuildError::Key(match error {
+                    tidb_codec::CodecError::DecimalOutOfRange => KeyError::BadNumber,
+                    _ => KeyError::OutsideDomain,
+                })
+            })?;
         for byte in std::iter::once(flag).chain(bytes) {
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
             hash ^= u64::from(byte);
@@ -1662,7 +1704,7 @@ impl BuildTable {
                 keys.first()
                     .filter(|key| keys.len() == 1 && key.class == KeyClass::Int && !key.null_safe)
             });
-        let chk_idx = u32::try_from(self.rows.num_chunks()).map_err(|_| BuildError::Key)?;
+        let chk_idx = u32::try_from(self.rows.num_chunks()).map_err(|_| BuildError::Key(KeyError::OutsideDomain))?;
         // Go `bitmap.NewConcurrentBitmap(chk.NumRows())` appended to
         // `outerMatchedStatus` by the build goroutine.
         if let Some(matched) = &mut self.matched {
@@ -1670,7 +1712,7 @@ impl BuildTable {
         }
         let batched_hashes = if exact_int.is_none() {
             row_hash_chunk_batched(&chunk, keys, types, |key| offset(key), selected)
-                .map_err(|_| BuildError::Key)?
+                .map_err(BuildError::Key)?
         } else {
             None
         };
@@ -1692,7 +1734,7 @@ impl BuildTable {
             // is still stored because the container owns the build data.
             if exact_int.is_some() {
                 if let Some(key) = exact_keys.as_ref().and_then(|keys| keys[row_idx]) {
-                    let row_idx = u32::try_from(row_idx).map_err(|_| BuildError::Key)?;
+                    let row_idx = u32::try_from(row_idx).map_err(|_| BuildError::Key(KeyError::OutsideDomain))?;
                     let pointer = RowPtr { chk_idx, row_idx };
                     let table = exact_buckets
                         .as_deref_mut()
@@ -1725,9 +1767,9 @@ impl BuildTable {
             let key = match batched_hashes.as_ref() {
                 Some(hashes) => hashes[row_idx],
                 None => row_hash_chunk(keys, chunk.get_row(row_idx), types, |key| offset(key))
-                    .map_err(|_| BuildError::Key)?,
+                    .map_err(BuildError::Key)?,
             };
-            let row_idx_u32 = u32::try_from(row_idx).map_err(|_| BuildError::Key)?;
+            let row_idx_u32 = u32::try_from(row_idx).map_err(|_| BuildError::Key(KeyError::OutsideDomain))?;
             let pointer = RowPtr {
                 chk_idx,
                 row_idx: row_idx_u32,
@@ -2019,8 +2061,8 @@ impl BuildTable {
 /// What indexing one build chunk can go wrong with.
 #[derive(Debug)]
 pub enum BuildError {
-    /// A datum outside its key column's statically determined class.
-    Key,
+    /// A join key that cannot be encoded.
+    Key(KeyError),
     /// The spill file rejected the write.
     Disk(String),
     /// The statement was killed while the hash table charged its memory.

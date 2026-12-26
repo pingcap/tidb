@@ -4,7 +4,6 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use tidb_goruntime::sync::Mutex;
 
 use tidb_dxf::{StepResource, Subtask};
 use tidb_dxf_execute::{FrameworkInfoSlot, StepExecFrameworkInfo, StepExecutor, SubtaskSummary};
@@ -15,11 +14,11 @@ use tidb_gocontext::Context;
 
 type StepResult<T> = tidb_dxf_execute::Result<T>;
 use tidb_ingestor_engineapi::ConflictInfo;
-use tidb_log::{Field, Value};
+use tidb_log::{Field, Logger, Value};
 
-use crate::collect_conflicts::{create_conflict_handler_channels, dispatch_mv_index_kv_pairs, get_kv_group_index_info};
+use crate::collect_conflicts::handle_conflicted_kvs;
 use crate::proto::{self, ConflictResolutionStepMeta, TaskMeta};
-use crate::task_executor::{new_table_importer, step_err};
+use crate::task_executor::{as_std, new_table_importer, step_err, StepImporter};
 use crate::{plain, Error};
 
 /// Go `conflictResolutionStepExecutor`.
@@ -27,9 +26,10 @@ pub(crate) struct ConflictResolutionStepExecutor {
     pub(crate) info: FrameworkInfoSlot,
     pub(crate) task_id: i64,
     pub(crate) meta: TaskMeta,
+    pub(crate) logger: Logger,
     /// The task's runtime, whose store Go keeps as `store`.
     pub(crate) runtime: Option<tidb_dxf_dxfutil::TaskRuntime>,
-    pub(crate) table_importer: Mutex<Option<Arc<TableImporter>>>,
+    pub(crate) table_importer: StepImporter,
     pub(crate) summary: Arc<SubtaskSummary>,
 }
 
@@ -63,30 +63,35 @@ pub(crate) fn kv_store(
 }
 
 impl ConflictResolutionStepExecutor {
-    fn importer(&self) -> Result<Arc<TableImporter>, Error> {
-        self.table_importer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .ok_or_else(|| plain("conflict resolution step executor is not initialized"))
-    }
-
-    /// Go `RunSubtask`. The KV groups are resolved one by one; since the
-    /// collection is a separate step, they could run in parallel later.
+    /// Go `RunSubtask`.
     fn run(&self, ctx: &Context, subtask: &mut Subtask) -> Result<(), Error> {
-        let ti = self.importer()?;
         let recorded = crate::planner::new_obj_store_with_recording(
             ctx,
             &self.meta.plan,
             &self.summary,
             self.get_meter_recorder(),
         )?;
-        let obj_store = Arc::clone(&recorded.store);
+        let logger = self.logger.with_fields(&[Field::new("subtask-id", Value::I64(subtask.base.id))]);
+        let task = tidb_lightning_log::begin_logutil_task(logger, "run subtask");
+        let result = self.resolve_conflicts(ctx, subtask, &recorded.store);
+        task.end(tidb_log::Level::Error, as_std(&result), &[]);
+        result
+    }
+
+    /// Resolves the KV groups one by one; since the collection is a separate
+    /// step, they could run in parallel later.
+    fn resolve_conflicts(
+        &self,
+        ctx: &Context,
+        subtask: &Subtask,
+        obj_store: &Arc<dyn tidb_objstore::storeapi::Storage>,
+    ) -> Result<(), Error> {
+        let ti = self.table_importer.get()?;
         let mut step_meta: ConflictResolutionStepMeta = proto::unmarshal(&subtask.meta)?;
         step_meta.read_external(ctx, obj_store.as_ref())?;
         let concurrency = self.get_resource().cpu.capacity().max(1) as usize;
-        for (kv_group, ci) in step_meta.infos.infos().clone() {
-            let mut result = self.resolve_conflicts_of_kv_group(ctx, &ti, &obj_store, concurrency, &kv_group, &ci);
+        for (kv_group, ci) in step_meta.infos.infos() {
+            let mut result = self.resolve_conflicts_of_kv_group(ctx, &ti, obj_store, concurrency, kv_group, ci);
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/importinto/afterResolveOneKVGroup", &mut result);
             result?;
         }
@@ -107,7 +112,7 @@ impl ConflictResolutionStepExecutor {
             concurrency = 1;
         }
         let task = tidb_lightning_log::begin_logutil_task(
-            tidb_logutil::bg_logger().with_fields(&[
+            self.logger.with_fields(&[
                 Field::new("kvGroup", Value::Str(kv_group.to_owned())),
                 Field::new("duplicates", Value::U64(ci.count)),
                 Field::new("fileCount", Value::I64(ci.files.len() as i64)),
@@ -116,63 +121,23 @@ impl ConflictResolutionStepExecutor {
             "resolve conflicts of kv group",
         );
         let result = (|| {
-            let target_idx = get_kv_group_index_info(ti, kv_group)?;
-            let encoders = create_encoders(concurrency, ti)?;
             let store = kv_store(self.runtime.as_ref())?;
             let progress = conflict_collector(&self.summary);
-            let (ctx, cancel) = Context::with_cancel(ctx);
-            let (pair_rx, reader) = tidb_ingestor_globalsort::read_kv_files_async(&ctx, Arc::clone(obj_store), ci.files.clone());
-            let (handler_rxs, dispatch) = create_conflict_handler_channels(pair_rx, concurrency, target_idx.as_ref());
-            let mut first_err: Option<Error> = None;
-            tidb_goruntime::thread::scope(|scope| {
-                let mut handles = Vec::new();
-                for (rx, encoder) in handler_rxs.into_iter().zip(encoders) {
-                    let deleter = Deleter::new(
-                        ti.controller.table.clone(),
-                        Arc::clone(&store),
-                        ti.key_space(),
-                        kv_group,
-                        encoder,
-                        Some(Arc::clone(&progress)),
-                        Some(self.get_meter_recorder() as Arc<dyn tidb_dxf_importinto_conflictedkv::TrafficRecorder>),
-                    );
-                    let (ctx, cancel) = (&ctx, &cancel);
-                    handles.push(scope.spawn(move || {
-                        let r = deleter.run(ctx, &rx);
-                        if r.is_err() {
-                            cancel.cancel();
-                        }
-                        r
-                    }));
-                }
-                if let Some((input, senders)) = dispatch {
-                    let (ctx, cancel) = (&ctx, &cancel);
-                    let columns = target_idx.as_ref().map_or(0, |i| i.columns.len());
-                    handles.push(scope.spawn(move || {
-                        let r = dispatch_mv_index_kv_pairs(ctx, &input, senders, columns);
-                        if r.is_err() {
-                            cancel.cancel();
-                        }
-                        r
-                    }));
-                }
-                for h in handles {
-                    if let Err(e) = h.join().unwrap_or_else(|_| Err(plain("conflict handler panicked"))) {
-                        first_err.get_or_insert(e);
-                    }
-                }
-            });
-            let read = reader.join().unwrap_or_else(|_| Err("reader panicked".into()));
-            if let Some(e) = first_err {
-                return Err(e);
-            }
-            read.map_err(crate::planner::global_sort_error)?;
-            if let Some(e) = ctx.err() {
-                return Err(plain(e.to_string()));
-            }
-            Ok(())
+            handle_conflicted_kvs(ctx, ti, obj_store, concurrency, kv_group, ci, |ctx, rx, encoder| {
+                Deleter::new(
+                    ti.controller.table.clone(),
+                    self.logger.clone(),
+                    Arc::clone(&store),
+                    ti.key_space(),
+                    kv_group,
+                    encoder,
+                    Some(Arc::clone(&progress)),
+                    Some(self.get_meter_recorder() as Arc<dyn tidb_dxf_importinto_conflictedkv::TrafficRecorder>),
+                )
+                .run(ctx, rx)
+            })
         })();
-        task.end(tidb_log::Level::Error, result.as_ref().err().map(|e| e.as_ref() as &(dyn std::error::Error + 'static)), &[]);
+        task.end(tidb_log::Level::Error, as_std(&result), &[]);
         result
     }
 }
@@ -186,8 +151,8 @@ pub(crate) fn create_encoders(concurrency: usize, ti: &TableImporter) -> Result<
 impl StepExecutor for ConflictResolutionStepExecutor {
     /// Go `Init`.
     fn init(&self, ctx: &Context) -> StepResult<()> {
-        let ti = new_table_importer(ctx, self.task_id, &self.meta, self.runtime.as_ref()).map_err(step_err)?;
-        *self.table_importer.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(ti));
+        let ti = new_table_importer(ctx, self.task_id, &self.meta, self.runtime.as_ref(), &self.logger).map_err(step_err)?;
+        self.table_importer.set(ti);
         Ok(())
     }
 
@@ -205,10 +170,7 @@ impl StepExecutor for ConflictResolutionStepExecutor {
 
     /// Go `Cleanup`.
     fn cleanup(&self, _: &Context) -> StepResult<()> {
-        if let Some(ti) = self.table_importer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
-            ti.controller.close();
-            ti.close();
-        }
+        self.table_importer.cleanup(&self.logger);
         Ok(())
     }
 

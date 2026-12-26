@@ -30,6 +30,7 @@ use parse::normalize_pattern;
 mod fallback;
 mod literal;
 mod parse;
+mod repeat;
 mod unicode_class;
 
 const MAX_CACHED_PATTERN_BYTES: usize = 256;
@@ -311,10 +312,8 @@ pub fn error_text(pattern: &str, reason: &str) -> String {
     } else if reason.contains("unclosed character class") {
         let tail = pattern.rfind('[').map_or(pattern, |at| &pattern[at..]);
         format!("missing closing ]: `{tail}`")
-    } else if reason.contains("repetition operator missing expression") {
-        "missing argument to repetition operator".to_owned()
-    } else if reason.contains("invalid repeat count") || reason.contains("repetition quantifier exceeds") {
-        "invalid repeat count".to_owned()
+    } else if let Some(error) = reason.contains("repe").then(|| repeat::repeat_error(pattern)).flatten() {
+        error
     } else {
         reason.lines().last().unwrap_or(reason).trim().to_owned()
     };

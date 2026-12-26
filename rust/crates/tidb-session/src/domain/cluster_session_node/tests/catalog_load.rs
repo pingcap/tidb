@@ -409,10 +409,7 @@ fn loaded_column_ndv_reaches_grouped_cluster_plans() {
         "EXPLAIN FORMAT='brief' SELECT ol_d_id, SUM(ol_amount) \
          FROM order_line WHERE ol_o_id BETWEEN 1 AND 1775 GROUP BY ol_d_id",
     ));
-    let text = |row: usize, column: usize| match &rows[row][column] {
-        Datum::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-        other => format!("{other:?}"),
-    };
+    let text = |row: usize, column: usize| crate::tests_support::cell_text(&rows[row][column]);
     let grouped = rows
         .iter()
         .enumerate()
@@ -625,13 +622,7 @@ fn a_clustered_composite_primary_remains_the_table_path() {
     assert!(skipped.is_empty(), "{skipped:?}");
 
     let rows = result_rows(session.run("EXPLAIN FORMAT='brief' SELECT SUM(v) FROM clustered"));
-    let operators: Vec<_> = rows
-        .iter()
-        .filter_map(|row| match &row[0] {
-            Datum::Bytes(value) => Some(String::from_utf8_lossy(value)),
-            _ => None,
-        })
-        .collect();
+    let operators: Vec<_> = rows.iter().map(|row| crate::tests_support::cell_text(&row[0])).collect();
     assert!(
         operators
             .iter()

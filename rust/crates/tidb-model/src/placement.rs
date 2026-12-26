@@ -62,14 +62,14 @@ pub struct PlacementSettings {
     #[serde(
         rename = "primary_region",
         default,
-        deserialize_with = "crate::serde_helpers::null_default"
+        deserialize_with = "tidb_goruntime::go_json::null_as_default"
     )]
     pub primary_region: String,
     /// The regions.
     #[serde(
         rename = "regions",
         default,
-        deserialize_with = "crate::serde_helpers::null_default"
+        deserialize_with = "tidb_goruntime::go_json::null_as_default"
     )]
     pub regions: String,
     /// The number of learner replicas.
@@ -85,49 +85,49 @@ pub struct PlacementSettings {
     #[serde(
         rename = "schedule",
         default,
-        deserialize_with = "crate::serde_helpers::null_default"
+        deserialize_with = "tidb_goruntime::go_json::null_as_default"
     )]
     pub schedule: String,
     /// The replica constraints.
     #[serde(
         rename = "constraints",
         default,
-        deserialize_with = "crate::serde_helpers::null_default"
+        deserialize_with = "tidb_goruntime::go_json::null_as_default"
     )]
     pub constraints: String,
     /// The leader constraints.
     #[serde(
         rename = "leader_constraints",
         default,
-        deserialize_with = "crate::serde_helpers::null_default"
+        deserialize_with = "tidb_goruntime::go_json::null_as_default"
     )]
     pub leader_constraints: String,
     /// The learner constraints.
     #[serde(
         rename = "learner_constraints",
         default,
-        deserialize_with = "crate::serde_helpers::null_default"
+        deserialize_with = "tidb_goruntime::go_json::null_as_default"
     )]
     pub learner_constraints: String,
     /// The follower constraints.
     #[serde(
         rename = "follower_constraints",
         default,
-        deserialize_with = "crate::serde_helpers::null_default"
+        deserialize_with = "tidb_goruntime::go_json::null_as_default"
     )]
     pub follower_constraints: String,
     /// The voter constraints.
     #[serde(
         rename = "voter_constraints",
         default,
-        deserialize_with = "crate::serde_helpers::null_default"
+        deserialize_with = "tidb_goruntime::go_json::null_as_default"
     )]
     pub voter_constraints: String,
     /// The survival preferences.
     #[serde(
         rename = "survival_preferences",
         default,
-        deserialize_with = "crate::serde_helpers::null_default"
+        deserialize_with = "tidb_goruntime::go_json::null_as_default"
     )]
     pub survival_preferences: String,
 }

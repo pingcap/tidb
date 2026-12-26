@@ -189,8 +189,8 @@ impl TableRegionSampler {
                     },
                     SampleOutputColumn::ExtraCommitTs => {
                         // Go's `DecodeAndEvalRowWithMap` decodes no commit
-                        // version; the local TableStorage seam has none.
-                        req.append_datum(output, &Datum::UInt(0));
+                        // version, so the column stays NULL.
+                        req.append_datum(output, &Datum::Null);
                     }
                 }
             }

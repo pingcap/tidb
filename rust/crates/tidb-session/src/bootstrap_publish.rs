@@ -214,16 +214,22 @@ pub fn notify_committed_bootstrap(
     Ok(schema_version)
 }
 
-/// Go `session.bootstrap`'s line once the owner finished the bootstrap.
+/// Go `runBootstrapSQLFile`: this process bootstrapped the store, so
+/// `BootstrapSession` runs the `initialize-sql-file`.
+static RUN_BOOTSTRAP_SQL_FILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Go `runBootstrapSQLFile`.
+pub(crate) fn run_bootstrap_sql_file() -> bool {
+    RUN_BOOTSTRAP_SQL_FILE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Go `session.bootstrap`'s end once the owner finished the bootstrap:
+/// `runBootstrapSQLFile = true` and the line it logs.
 pub fn log_bootstrap_successful(started: std::time::Instant) {
+    RUN_BOOTSTRAP_SQL_FILE.store(true, std::sync::atomic::Ordering::Release);
     tidb_logutil::bg_logger().info(
         "bootstrap successful",
-        &[tidb_log::Field::new(
-            "take time",
-            tidb_log::Value::Duration(
-                i64::try_from(started.elapsed().as_nanos()).unwrap_or(i64::MAX),
-            ),
-        )],
+        &[tidb_log::Field::duration("take time", started.elapsed())],
     );
 }
 

@@ -24,6 +24,7 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+pub mod format;
 mod zoneinfo_read;
 
 use std::collections::HashMap;

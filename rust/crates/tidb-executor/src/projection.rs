@@ -567,18 +567,12 @@ impl<C: Columns + Send + Sync> ProjectionWorker<C> {
 /// Go `recoveryProjection`: the panicking goroutine's current output reports
 /// the recovered error.
 fn recovery_projection(output: Option<&ProjectionOutput>, payload: &(dyn std::any::Any + Send)) {
-    let message = payload
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| payload.downcast_ref::<&str>().copied())
-        .unwrap_or("projection executor panicked")
-        .to_owned();
     if let Some(output) = output {
-        let _ = output.done.0.send(Err(ExecError::internal(message.clone())));
+        let _ = output.done.0.send(Err(tidb_driver_error::panic_recovery::get_recover_error(payload)));
     }
     tidb_logutil::bg_logger().warn(
         "projection executor panicked",
-        &[tidb_log::Field::new("error", tidb_log::Value::Str(message))],
+        &[tidb_logutil::panic_field("error", payload), tidb_logutil::zap_stack()],
     );
 }
 

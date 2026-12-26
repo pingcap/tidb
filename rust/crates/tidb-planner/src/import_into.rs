@@ -8,6 +8,10 @@ use std::collections::HashMap;
 use tidb_ast::{Assignment, ColumnOrUserVar, Expr, ImportIntoStmt, Visitable, Visitor};
 use tidb_planner_core_base::PlanError;
 
+/// Go `sem.IsEnabled` of `pkg/util/sem/compat`, which the import options are
+/// checked with as well.
+pub use tidb_sem_compat::is_enabled as sem_is_enabled;
+
 /// Go `importIntoCollAssignmentChecker`.
 #[derive(Default)]
 struct ImportIntoCollAssignmentChecker {

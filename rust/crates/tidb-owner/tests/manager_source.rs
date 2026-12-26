@@ -20,11 +20,11 @@ use std::time::{Duration, Instant};
 
 use tidb_owner::{
     acquire_distributed_lock, get_owner_key_info, get_owner_op_value, watch_owner_for_test,
-    Context, Listener, ListenersWrapper, Manager, OpType,
-    OwnerManager, OwnerStore, OwnerWatch,
+    Context, Listener, ListenersWrapper, Manager, OpType, OwnerManager, OwnerStore, OwnerWatch, OwnerWatchEvent,
     WAIT_TIME_ON_FORCE_OWNER_MILLIS,
 };
 use tidb_pd_client::EtcdKeyValue;
+use tidb_util::etcd::{LeaseClient, Session};
 
 #[derive(Default)]
 struct StoreState {
@@ -32,33 +32,29 @@ struct StoreState {
     next_lease: i64,
     leases: HashSet<i64>,
     entries: HashMap<Vec<u8>, EtcdKeyValue>,
+    /// Every deletion with its revision, for watches that start before it.
+    deleted: Vec<(Vec<u8>, i64)>,
+    watches: Vec<(Vec<u8>, i64, tidb_goruntime::chan::Sender<OwnerWatchEvent>)>,
+}
+
+impl StoreState {
+    fn delete(&mut self, key: &[u8]) {
+        if self.entries.remove(key).is_some() {
+            self.revision += 1;
+            self.deleted.push((key.to_vec(), self.revision));
+            for (watched, start_revision, events) in &self.watches {
+                if watched == key && self.revision >= *start_revision {
+                    let _ = events.send(OwnerWatchEvent::Deleted);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Default)]
 struct FakeStore {
     state: Arc<Mutex<StoreState>>,
     fail_grant: Arc<AtomicBool>,
-}
-
-struct FakeWatch {
-    store: FakeStore,
-    key: Vec<u8>,
-    start_revision: i64,
-}
-
-impl OwnerWatch for FakeWatch {
-    fn wait_deleted(&mut self, timeout: Duration) -> Result<bool, String> {
-        let changed = self
-            .store
-            .get_prefix_metadata(&self.key)?
-            .into_iter()
-            .find(|entry| entry.key == self.key)
-            .is_none_or(|entry| entry.create_revision >= self.start_revision);
-        if !changed {
-            tidb_goruntime::proc::sleep(timeout);
-        }
-        Ok(changed)
-    }
 }
 
 impl FakeStore {
@@ -74,7 +70,7 @@ impl FakeStore {
     }
 }
 
-impl OwnerStore for FakeStore {
+impl LeaseClient for FakeStore {
     fn lease_grant(&self, _ttl: i64) -> Result<i64, String> {
         if self.fail_grant.load(Ordering::Acquire) {
             return Err("new session failed".to_owned());
@@ -86,23 +82,23 @@ impl OwnerStore for FakeStore {
         Ok(lease)
     }
 
-    fn lease_keep_alive_once(&self, lease: i64) -> Result<(), String> {
-        let state = self.state.lock().unwrap();
-        state
-            .leases
-            .contains(&lease)
-            .then_some(())
-            .ok_or_else(|| "lease not found".to_owned())
+    fn lease_keep_alive_ttl(&self, lease: i64) -> Result<i64, String> {
+        Ok(i64::from(self.state.lock().unwrap().leases.contains(&lease)))
     }
 
     fn lease_revoke(&self, lease: i64) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
         state.leases.remove(&lease);
-        state.entries.retain(|_, entry| entry.lease != lease);
-        state.revision += 1;
+        let keys: Vec<_> =
+            state.entries.values().filter(|entry| entry.lease == lease).map(|entry| entry.key.clone()).collect();
+        for key in keys {
+            state.delete(&key);
+        }
         Ok(())
     }
+}
 
+impl OwnerStore for FakeStore {
     fn create_with_lease(&self, key: &[u8], value: &[u8], lease: i64) -> Result<bool, String> {
         let mut state = self.state.lock().unwrap();
         if !state.leases.contains(&lease) {
@@ -146,9 +142,7 @@ impl OwnerStore for FakeStore {
     }
 
     fn delete(&self, key: &[u8]) -> Result<(), String> {
-        let mut state = self.state.lock().unwrap();
-        state.entries.remove(key);
-        state.revision += 1;
+        self.state.lock().unwrap().delete(key);
         Ok(())
     }
 
@@ -185,7 +179,7 @@ impl OwnerStore for FakeStore {
     ) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
         for key in delete_keys {
-            state.entries.remove(&key);
+            state.delete(&key);
         }
         state.revision += 1;
         let revision = state.revision;
@@ -202,12 +196,14 @@ impl OwnerStore for FakeStore {
         Ok(())
     }
 
-    fn watch(&self, key: &[u8], start_revision: i64) -> Result<Box<dyn OwnerWatch>, String> {
-        Ok(Box::new(FakeWatch {
-            store: self.clone(),
-            key: key.to_vec(),
-            start_revision,
-        }))
+    fn watch(&self, key: &[u8], start_revision: i64) -> Result<OwnerWatch, String> {
+        let (events, receiver) = tidb_goruntime::chan::unbounded();
+        let mut state = self.state.lock().unwrap();
+        if state.deleted.iter().any(|(deleted, revision)| deleted == key && *revision >= start_revision) {
+            events.send(OwnerWatchEvent::Deleted).unwrap();
+        }
+        state.watches.push((key.to_vec(), start_revision, events));
+        Ok(OwnerWatch::new(receiver, ()))
     }
 }
 
@@ -368,28 +364,53 @@ fn test_cluster() {
     second.close();
 }
 
+fn watch_owner_count(result: &str) -> f64 {
+    tidb_metrics::owner::WATCH_OWNER_TOTAL.with_label_values(&["owner-watch-test", result]).get()
+}
+
+/// Go `TestWatchOwner`: the watch ends with its context, with its session,
+/// and with the owner key, each counted under its own result.
 #[test]
 fn test_watch_owner() {
     let store = Arc::new(FakeStore::default());
-    let owner = manager(Arc::clone(&store), "one", "/owner-watch");
+    let owner =
+        OwnerManager::new(Context::background(), store.clone(), "owner-watch-test", "one", "/owner-watch");
     owner.campaign_owner(&[2]).unwrap();
     wait_until(|| owner.is_owner());
     let watched = store.get_prefix_metadata(b"/owner-watch").unwrap()[0].clone();
-    let key = watched.key.clone();
-    let revision = watched.create_revision;
-    let watching_store = Arc::clone(&store);
-    let watching_key = String::from_utf8(key.clone()).unwrap();
+    let key = String::from_utf8(watched.key.clone()).unwrap();
+    let session = || Session::new(&Context::background(), store.clone(), 60).unwrap();
+
+    // test the ctx is done.
+    let done = watch_owner_count("context_done");
+    let (ctx, _cancel) = Context::with_timeout(&Context::background(), Duration::from_millis(100));
+    watch_owner_for_test(&ctx, &owner, &session(), &key, watched.create_revision).unwrap();
+    assert_eq!(watch_owner_count("context_done"), done + 1.0);
+
+    // test the session is closed.
+    let done = watch_owner_count("session_done");
+    let closed = session();
+    closed.close().unwrap();
+    watch_owner_for_test(&Context::background(), &owner, &closed, &key, watched.create_revision).unwrap();
+    assert_eq!(watch_owner_count("session_done"), done + 1.0);
+
+    // test the leader key is deleted.
+    let deleted = watch_owner_count("deleted");
+    let (watching, watching_key, watcher_session) = (owner.clone(), key.clone(), session());
     let watcher = std::thread::spawn(move || {
-        watch_owner_for_test(
-            &Context::background(),
-            watching_store.as_ref(),
-            &watching_key,
-            revision,
-        )
-        .unwrap();
+        let revision = watched.create_revision;
+        watch_owner_for_test(&Context::background(), &watching, &watcher_session, &watching_key, revision).unwrap();
     });
-    store.delete(&key).unwrap();
+    store.delete(key.as_bytes()).unwrap();
     watcher.join().unwrap();
+    // The manager's own watch ends too, and it campaigns again.
+    wait_until(|| watch_owner_count("deleted") >= deleted + 2.0);
+    let retired = || {
+        tidb_metrics::owner::CAMPAIGN_OWNER_TOTAL
+            .with_label_values(&["owner-watch-test", "no_longer_owner"])
+            .get()
+    };
+    wait_until(|| retired() >= 1.0);
     owner.close();
 }
 
@@ -400,16 +421,10 @@ fn test_watch_owner_after_delete_owner_key() {
     owner.campaign_owner(&[2]).unwrap();
     wait_until(|| owner.is_owner());
     let watched = store.get_prefix_metadata(b"/owner-watch-deleted").unwrap()[0].clone();
-    let key = watched.key.clone();
-    let revision = watched.create_revision;
-    store.delete(&key).unwrap();
-    watch_owner_for_test(
-        &Context::background(),
-        store.as_ref(),
-        &String::from_utf8(key).unwrap(),
-        revision,
-    )
-    .unwrap();
+    store.delete(&watched.key).unwrap();
+    let session = Session::new(&Context::background(), store.clone(), 60).unwrap();
+    let key = String::from_utf8(watched.key).unwrap();
+    watch_owner_for_test(&Context::background(), &owner, &session, &key, watched.create_revision).unwrap();
     owner.close();
 }
 
@@ -507,4 +522,66 @@ fn test_get_owner_key_info_returns_header_revision() {
         get_owner_key_info(&Context::background(), store.as_ref(), "/owner", "one").unwrap();
     assert_eq!(key, "/owner/1");
     assert_eq!(revision, 2, "Go GetOwnerKeyInfo returns resp.Header.Revision");
+}
+
+/// A session whose keepalive fails once keeps its lease and its owner.
+#[test]
+fn one_failed_keepalive_does_not_retire_the_owner() {
+    #[derive(Clone, Default)]
+    struct Flaky(FakeStore, Arc<AtomicUsize>);
+    impl LeaseClient for Flaky {
+        fn lease_grant(&self, ttl: i64) -> Result<i64, String> {
+            self.0.lease_grant(ttl)
+        }
+        fn lease_keep_alive_ttl(&self, lease: i64) -> Result<i64, String> {
+            if self.1.fetch_add(1, Ordering::SeqCst) == 1 {
+                return Err("transport is closing".to_owned());
+            }
+            self.0.lease_keep_alive_ttl(lease)
+        }
+        fn lease_revoke(&self, lease: i64) -> Result<(), String> {
+            self.0.lease_revoke(lease)
+        }
+    }
+    impl OwnerStore for Flaky {
+        fn create_with_lease(&self, key: &[u8], value: &[u8], lease: i64) -> Result<bool, String> {
+            self.0.create_with_lease(key, value, lease)
+        }
+        fn get_prefix_metadata(&self, prefix: &[u8]) -> Result<Vec<EtcdKeyValue>, String> {
+            self.0.get_prefix_metadata(prefix)
+        }
+        fn get_prefix_metadata_with_revision(&self, prefix: &[u8]) -> Result<(Vec<EtcdKeyValue>, i64), String> {
+            self.0.get_prefix_metadata_with_revision(prefix)
+        }
+        fn delete(&self, key: &[u8]) -> Result<(), String> {
+            self.0.delete(key)
+        }
+        fn compare_and_put_with_lease(&self, key: &[u8], rev: i64, value: &[u8], lease: i64) -> Result<bool, String> {
+            self.0.compare_and_put_with_lease(key, rev, value, lease)
+        }
+        fn delete_keys_and_put_with_lease(
+            &self,
+            delete_keys: Vec<Vec<u8>>,
+            key: &[u8],
+            value: &[u8],
+            lease: i64,
+        ) -> Result<(), String> {
+            self.0.delete_keys_and_put_with_lease(delete_keys, key, value, lease)
+        }
+        fn watch(&self, key: &[u8], start_revision: i64) -> Result<OwnerWatch, String> {
+            self.0.watch(key, start_revision)
+        }
+    }
+
+    let store = Arc::new(Flaky::default());
+    let owner = OwnerManager::new(Context::background(), store.clone(), "owner-test", "one", "/owner-flaky");
+    let listener = Arc::new(CountingListener::default());
+    owner.set_listener(listener.clone());
+    owner.campaign_owner(&[1]).unwrap();
+    wait_until(|| owner.is_owner());
+    let lease = store.0.owner_lease(b"/owner-flaky");
+    wait_until(|| store.1.load(Ordering::SeqCst) >= 4);
+    assert_eq!(store.0.owner_lease(b"/owner-flaky"), lease);
+    assert_eq!(listener.retired.load(Ordering::Acquire), 0);
+    owner.close();
 }

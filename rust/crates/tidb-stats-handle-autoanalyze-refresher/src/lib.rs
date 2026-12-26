@@ -23,6 +23,7 @@ use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex, MutexGuard};
+use tidb_log::{Field, Value};
 use tidb_stats_handle_autoanalyze_priorityqueue::{
     AnalysisPriorityQueue, AutoAnalysisTimeWindow, PartitionPruneMode, PriorityQueueSnapshot,
     QueueError, RunningAnalysisJob,
@@ -45,7 +46,7 @@ pub struct RefreshParameters {
 }
 
 /// One job accepted by Go's refresher worker.
-pub trait WorkerJob: Send + 'static {
+pub trait WorkerJob: std::fmt::Display + Send + 'static {
     /// Go `AnalysisJob.GetTableID`.
     fn table_id(&self) -> i64;
 
@@ -90,23 +91,45 @@ impl Worker {
 
     /// Go `UpdateConcurrency`.
     pub fn update_concurrency(&self, new_concurrency: usize) {
-        self.lock_state().max_concurrency = new_concurrency;
+        let mut state = self.lock_state();
+        if new_concurrency == state.max_concurrency {
+            return;
+        }
+        let concurrency = |name, value: usize| Field::new(name, Value::I64(value as i64));
+        tidb_stats_handle_logutil::stats_logger().info(
+            "Update concurrency",
+            &[
+                concurrency("newConcurrency", new_concurrency),
+                concurrency("oldConcurrency", state.max_concurrency),
+            ],
+        );
+        state.max_concurrency = new_concurrency;
     }
 
     /// Go `SubmitJob`. The capacity decision and running-set insertion are
     /// one critical section; panics are recovered and always release the ID.
     pub fn submit_job<J: WorkerJob>(&self, job: J) -> bool {
         let table_id = job.table_id();
+        let job_field = Field::new("job", Value::Str(job.to_string()));
         {
             let mut state = self.lock_state();
             if state.running_jobs.len() >= state.max_concurrency {
+                drop(state);
+                tidb_stats_handle_logutil::stats_logger()
+                    .warn("Worker at maximum capacity, job discarded", &[job_field]);
                 return false;
             }
             state.running_jobs.insert(table_id);
         }
         let state = Arc::clone(&self.state);
         tidb_goruntime::go::spawn_os_thread(move || {
-            let _ = catch_unwind(AssertUnwindSafe(|| Box::new(job).analyze()));
+            if let Err(panic) = catch_unwind(AssertUnwindSafe(|| Box::new(job).analyze())) {
+                tidb_logutil::log_wait_group_panic(&*panic);
+                tidb_stats_handle_logutil::stats_logger().error(
+                    "Auto analyze job execution failed",
+                    &[tidb_logutil::panic_field("recover", &*panic), tidb_logutil::zap_stack()],
+                );
+            }
             let (lock, stopped) = &*state;
             let mut state = lock
                 .lock()
@@ -114,6 +137,7 @@ impl Worker {
             state.running_jobs.remove(&table_id);
             stopped.notify_all();
         });
+        tidb_stats_handle_logutil::stats_logger().info("Job submitted", &[job_field]);
         true
     }
 
@@ -371,6 +395,12 @@ mod tests {
         started: Option<mpsc::Sender<i64>>,
         release: Option<mpsc::Receiver<()>>,
         panic: bool,
+    }
+
+    impl std::fmt::Display for TestJob {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "TestJob {}", self.table_id)
+        }
     }
 
     impl WorkerJob for TestJob {

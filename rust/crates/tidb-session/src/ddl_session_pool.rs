@@ -281,9 +281,11 @@ impl<S: tidb_store_driver_txn::transaction::StoreClient>
 
 /// Go's DDL callers run the pool's sessions under the DDL context
 /// (`kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)`), whose source a
-/// restricted session adopts (`setRequestSource`).
-fn set_ddl_request_source(session: &mut crate::Session) {
+/// restricted session adopts (`setRequestSource`), and `sess.Pool.Get` lets
+/// them write while the disk is almost full.
+fn set_up_ddl_session(session: &mut crate::Session) {
     session.vars.request_source_type = std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_DDL);
+    session.vars.disk_full_opt = tikv_client::proto::kvrpcpb::DiskFullOpt::AllowedOnAlmostFull;
 }
 
 /// Go `ddl.WithResourcePool(sysCtxPool)`: the domain's system sessions as
@@ -301,7 +303,7 @@ impl tidb_ddl_session::ResourcePool<dyn tidb_ddl_session::SessionContext> for No
         let mut session = domain
             .open_system_session()
             .map_err(|error| tidb_ddl_session::Error::new(error.message))?;
-        set_ddl_request_source(&mut session);
+        set_up_ddl_session(&mut session);
         Ok(Arc::new(
             crate::domain::cluster_session_node::ClusterStatsSessionContext::new(
                 session,
@@ -398,6 +400,14 @@ impl DdlSessionPool for NodeDdlSessionPool {
             .map(|domain| Arc::new(NodeStatsProvider { domain }) as _)
     }
 
+    fn expr_pushdown_blacklist(&self) -> Arc<std::collections::HashMap<String, u32>> {
+        self.domain
+            .get()
+            .and_then(Weak::upgrade)
+            .map(|domain| domain.pushdown_blacklists.snapshot().0)
+            .unwrap_or_default()
+    }
+
     /// Go `session.GetAdvisoryLock`: each lock is an internal session of
     /// the node's domain, as a user session's are.
     fn advisory_lock_service(
@@ -429,7 +439,7 @@ impl DdlSessionPool for NodeDdlSessionPool {
             .and_then(Weak::upgrade)
             .ok_or_else(|| MysqlError::unknown("the DDL session pool has no running node"))?;
         let mut session = domain.open_system_session().map_err(sql_to_mysql)?;
-        set_ddl_request_source(&mut session);
+        set_up_ddl_session(&mut session);
         Ok(Box::new(crate::domain::cluster_session_node::SystemSqlExecutor::new(session)))
     }
 
@@ -481,7 +491,7 @@ impl DdlSessionPool for NodeDdlSessionPool {
             .and_then(Weak::upgrade)
             .ok_or_else(|| MysqlError::unknown("the DDL session pool has no running node"))?;
         let mut session = domain.open_system_session().map_err(sql_to_mysql)?;
-        set_ddl_request_source(&mut session);
+        set_up_ddl_session(&mut session);
         Ok(ddl_session(session, domain.global_vars.clone()))
     }
 
@@ -559,7 +569,7 @@ impl CrossKsDdlResourcePool {
             buffer,
         )
         .map_err(sql_to_mysql)?;
-        set_ddl_request_source(&mut session);
+        set_up_ddl_session(&mut session);
         Ok(session)
     }
 
@@ -826,7 +836,6 @@ impl ClusterTransactions for StepTransactions {
             start_ts: self.start_ts,
             binding: self.binding.clone(),
             opened_at: std::time::Instant::now(),
-            statements: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 
@@ -838,7 +847,6 @@ struct StepTransaction {
     start_ts: u64,
     binding: Option<(u64, tidb_store_driver_txn::cluster_storage::NativeMemDb)>,
     opened_at: std::time::Instant,
-    statements: std::sync::atomic::AtomicU64,
 }
 
 impl tidb_domain_core::cluster_transactions::OpenClusterTransaction for StepTransaction {
@@ -861,14 +869,6 @@ impl tidb_domain_core::cluster_transactions::OpenClusterTransaction for StepTran
 
     fn opened_at(&self) -> std::time::Instant {
         self.opened_at
-    }
-
-    fn statement_count(&self) -> u64 {
-        self.statements.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    fn note_statement(&self) {
-        self.statements.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn set_resource_group_name(&self, _name: &str) -> Result<(), String> {

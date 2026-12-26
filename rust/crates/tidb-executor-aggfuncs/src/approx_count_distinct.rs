@@ -24,7 +24,6 @@
 //! that produces it, is what this module ports bit for bit so results match
 //! Go's for large-cardinality groups.
 
-use crate::farmhash;
 
 /// The maximum degree of buffer size before the values are discarded.
 const UNIQUES_HASH_MAX_SIZE_DEGREE: u8 = 17;

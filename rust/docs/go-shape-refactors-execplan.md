@@ -1,26 +1,19 @@
 # Remove the layers and duplicates between Go-shaped code and its callers
 
 This ExecPlan is a living document, kept current as work proceeds (`PLANS.md`).
+It holds remaining work only; finished steps live in commit messages.
 
 ## Purpose / Big Picture
 
-Most slow ports and most recent Go mismatches came from three kinds of debt:
+Most Go mismatches and slow ports come from three kinds of debt:
 
-1. **Translation layers**: a Rust-only vocabulary or wrapper between a
-   Go-shaped type and its callers (the schema-lease error slot;
-   `RegionBackoffBudget` halving Go's backoff budget; four transaction layers
-   where Go has two). Every Go call site needs a second translation and
-   divergences hide in the wrapper.
-2. **Duplicate ports**: one Go concept ported twice, in two crates, drifting
-   apart (`pkg/kv/key.go` in `tidb-kv` and `tidb-txnkv`; `pkg/kv` errors as
-   generated terrors in `tidb-kv` and a hand-written `KvError` in
-   `tidb-txnkv`; client-go's `tikverr` as `tikv_client::Error` and
-   `StorageDriverError`).
-3. **Crate boundaries that are not Go packages**: Go `pkg/kv` is split
-   across `tidb-kv` and `tidb-txnkv`, with the dependency inverted
-   (`tidb-kv` depends on `tidb-txnkv`), so a Go-shaped fix in one is blocked
-   by the other (the `KvError` dedup could not use `tidb_kv::kv_errors` from
-   inside `tidb-txnkv`).
+1. **Layers**: a Rust-only vocabulary or wrapper between a Go-shaped type and its
+   callers, such as four transaction layers where Go has two. Every Go call site
+   needs a second translation, and differences hide in the wrapper.
+2. **Duplicate ports**: one Go function or helper written more than once, drifting
+   apart.
+3. **Merged functions**: one Rust function that holds what Go writes as many, so
+   it cannot be compared with Go, and hides what was left out.
 
 The goal: a Go call site ports as written. One Go package is one crate, each
 Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
@@ -28,7 +21,115 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
 
 ## Progress
 
-### B. Package boundaries and duplicates (new; next)
+### Order of work (user, 2026-12-26: "a plan to fix the structural divergence and remove duplicated implementations")
+
+This section orders the lettered items below; their details stay there.
+Measured on 2026-12-26 (`docs/parity/go-shape.tsv`, `go-copy.tsv`):
+
+- Copies: 1,939 known: 280 idle ports, and 1,659 others, including the helper names
+  and messages that several crates repeat, and look-alikes not yet judged.
+- Shape: 256 known: oversized functions, functions that merge several Go functions,
+  and Go functions ported twice (the last judged: what is left are the layers of one
+  port that name the same Go function).
+- Layers: a transaction has four layers (Go two); statement state is copied
+  through `StmtContext`'s 240 setters and three snapshot types; cancellation has
+  `CancelHandle`, the client's `Cancellation` and `TraceContext` beside Go's one
+  `context.Context`; `TikvStore` stands for client-go's
+  `KVStore` in 51 files.
+
+Rules for every step:
+
+1. Compare the copies with Go before merging them. Where they differ, one is a
+   bug: a recorded Go answer or Go's own test fails first, then the copy that
+   matches Go stays, in the crate of the Go package that owns it. If a caller
+   cannot depend on that crate, the crate boundary is wrong: fix it or record it,
+   do not add a shared helper crate Go does not have.
+2. A move and a behaviour change are separate commits.
+3. A split takes Go's function names, signatures and file. The Go tests of the
+   functions it creates are ported in the same step (about half of Go's 10,377
+   tests have no Rust test of their name).
+4. The baselines only shrink, but zero is not the goal: the copy check also lists
+   code that only looks alike (signed and unsigned twins, wrappers, `match`
+   lists). Each entry is judged once: merged, or kept with a written reason.
+5. A step on a statement's hot path compares the statement budgets before and
+   after, and allocates nothing new. A testbed run closes P2, P3 and P4.
+6. One commit per family or Go file, one gate and push per six to ten commits,
+   with the whole suite, corpus replay and random plans before the gate.
+
+Steps:
+
+- [ ] P0 The checks see more. Done: `go-copy-audit.py` reports a port that Go calls
+  and Rust does not (`idle`). Some have a live function that cites the same Go
+  function; the rest are dead, live under another name, or unported behaviour, and
+  each is read against Go's caller. `go-metric-audit.py` compares
+  the metric families with Go's, `go-log-audit.py` the log messages and the names of recovered panics
+  (`docs/parity/go-log.tsv`), `go-unported-audit.py` the functions and tests Rust
+  never names (`docs/parity/go-unported.tsv`), and `difftests/compare-*.py` two
+  running servers: statements, random plans, metrics, system variables. The copy check's `std` kind names Go standard-library behaviour
+  written outside its shared crate (strconv, URLs, hex, base64, JSON). Open:
+  configuration defaults written as constants beside the setting; the Go commit
+  ledger; reading the 3,900 Go tests Rust never names, package by package; random plans in the pre-gate (F7).
+- [ ] P1 Copies between crates (G6), bugs first. It starts by rechecking the 36
+  groups found by reading (12 already lost at least one copy) and listing the
+  open ones here:
+  a. the 280 idle ports, those with a live twin first;
+  b. statement semantics written twice between planner, executor and DDL;
+  c. standard-library behaviour still written in place: quoting, times, varints;
+  d. autoid, statistics, import and task-framework helpers, with B4 (the second
+     region scan of the ingestor, which retries at a fixed second where Go backs off
+     from 10 ms);
+  e. messages and records declared twice; the missing log messages, one Go file at a
+     time, with the product `eprintln!` lines that bypass the logger.
+  Found, open: Go's one `ddl/util.Watcher` is written in `tidb-schemaver` and in
+  `tidb-ddl-serverstate`, over two etcd interfaces.
+  Merged so far: the etcd session and its keepalive (8 copies), autoid's
+  `RunInNewTxn` loops, the statement count of a transaction, the plan decoding of
+  the statement summary, panic texts, log-field constructors, request-source
+  options, the etcd watch error, partition definitions, region-split keys, strconv,
+  URL forms, hex, base64, the JSON null rules, the timer's JSON decoder.
+  Done: every entry between crates is merged or has its reason.
+- [ ] P1b Before any split: port the newer Go commits and move the pin (H3), so
+  that P2 splits against today's Go; then finish the audit's open packets and
+  the areas the search for duplicates did not reach (ranges, cost and selectivity, partition pruning, chunk, spill and sort, BR and
+  ingest, object stores, PD access, status routes, collation, histogram blobs).
+  A wrong answer there matters more than the shape of a function.
+  Unported and found by the metric and idle checks: the global memory arbitrator,
+  NextGen ingest through the TiKV worker (`pkg/ingestor/ingestcli`), the affinity
+  reconciler, the instance plan cache's eviction and metrics.
+  About 40 product sites drop the stop that `tracker.consume` returns, where Go's
+  `Consume` panics at once; Rust stops only at the next check.
+- [ ] P2 The merged and oversized functions, with their files (F6, G5).
+  The copies inside one crate go with the function that holds them; what is
+  left is merged at the end of the step. In this order:
+  a. INSERT and REPLACE: `run_insert_rows` (994 lines, 16 Go functions);
+  b. ALTER TABLE: `build_alter_table_spec` (873),
+     `plan_persisted_alter_table_job_step` (808), `on_reorganize_partition` (524);
+  c. plan search: `attach2_task_in` (835), `exhaust_physical_plans` (773),
+     `price_uncached` (699);
+  d. the connection and SHOW: `serve_connection_inner` (563), `fetch_show`;
+  e. executor building: `build_with_state` (478); then the rest by size.
+  Not here: functions P3 removes or rewrites (`copy_statement_vars`,
+  `execute_general`, `plan_and_execute_parsed_statement`).
+  Done: no merged function; no function over twice Go's length without a reason.
+- [ ] P3 Statement state (E2-E5): one `StmtCtx` per statement, session variables
+  read instead of copied, one `ExecuteStmt` and one `Compile`.
+- [ ] P4 Transactions and cancellation (R2b-5, R2e, R3, B2.3): `LazyTxn` over
+  `tikvTxn`, one `kv.Transaction`, one `context.Context`, client-go's `KVStore`
+  in the coprocessor and transaction code. Client changes go upstream together.
+- With P3 and P4: the remaining assert sites (R5-47) and testkit (E6, R4). In every
+  step: the failpoints of the Go functions it touches (R5). F7 belongs to P0.
+- [ ] P5 Read everything P1-P4 changed against Go once more, until a pass finds
+  nothing.
+
+Why this order: P1 removes copies a split would otherwise carry along, and
+copies that differ from Go are bugs users can hit. P2 makes each function comparable with Go, which
+P3 and P4 need, since they change the signatures of the same functions. P3 comes
+before P4 because the statement owns the context that P4 passes down.
+
+Differences kept on purpose are in `docs/differences-from-go.md` and are not part
+of this plan.
+
+### B. Package boundaries and duplicates
 
 - [ ] B2.3 Store-driver modules out of `tidb-kv`. Not a pure move: a move of
   `driver/tikv_store` into `tidb-store-driver` is a cycle (`tidb-store-driver`
@@ -61,6 +162,7 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   `SplitClient`, `generateJobForRange` + `newRegionJobs` as Go writes them,
   and the local trait goes. Visible cost today: `region_job::tests::
   test_do_import` waits 40 s on the fixed retries.
+
 ### C. Commit error path (R2 continued, after B)
 
 - Held (2026-12-01): fair locking starts at the first lock of a
@@ -108,230 +210,63 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
   (B2 puts them there): writes through the MemBuffer's `Set` / `Delete`;
   `Commit(ctx)` takes no mutations. Left: `Storage::begin_read_only`
   (Go `GetSnapshot` returns a `Snapshot`, not a transaction). After R3:
-  the reads take `UnaryCallContext` where Go takes `ctx`, and the generic
+  the reads take Go's `ctx`; the generic
   `kv_api::Snapshot` (associated types, not object-safe) is the Go
   interface the object-safe one should become; `scan` / `scan_regions`
   are Go `Iter` drained.
 
-### F. Table access planning in Go's shape (user's decision, 2026-12-25)
+### F, G, H. Planner files, the other files, newer Go commits
 
-`find_best_task_4_logical_data_source_paths` (`tidb-planner/src/find_best_task/
-dispatch.rs`, 2,257 lines) holds what Go writes as `skylinePruning`,
-`convertToPointGet`, `convertToBatchPointGet`, `convertToTableScan`,
-`convertToIndexScan`, `convertToIndexMergeScan`, `constructDS2TableScanTask` and
-`constructDS2IndexScanTask` (`find_best_task.go`, `exhaust_physical_plans.go`).
-Facts Go keeps on `util.AccessPath` are looked up again by index id, and
-`matchProperty` is ported twice. Done when each of those Go functions has one
-Rust function of its name, which reads its facts from the path or the candidate
-it is given. No behaviour of our own; moves and behaviour changes are separate
-commits.
-
-- [x] F1 One `match_property(ds, path, prop)`; `ConstCols` by position on the
-  path (`const_col_ids` goes); Go 36e8a30ec4 (NULLs-high order) lands on it.
-- [ ] F2 `CandidatePath` (Go `candidatePath`: path, match result, matched sort
-  columns, column maps) built once by `get_table_candidate` /
-  `get_index_candidate` in `skyline_pruning`, and passed to every conversion.
-- [ ] F3 `convert_to_point_get` / `convert_to_batch_point_get` out of the loop.
-- [ ] F4 `convert_to_table_scan` (TiKV and TiFlash) and `convert_to_index_scan`,
-  with `add_pushed_down_selection_4_physical_*`.
-- [ ] F5 `construct_ds_2_table_scan_task` / `construct_ds_2_index_scan_task`:
-  the index-join probe leaves the ordinary conversions.
 - [ ] F6 `find_best_task.go`, `exhaust_physical_plans.go` and `task.go`:
   one Rust file per Go file, functions under Go's names
   (`scripts/go-name-audit.py`).
-- [ ] F7 Random tables and queries against Go: plans, rows, warnings (the
-  planner's counterpart of `difftests/compare-parsers.py`), in the pre-gate.
-
-- [x] F8 (user's todo, 2026-12-25; moved before F2 on the user's "we must make
-  sure the code shapes are aligned with Go") The harness finds shape
-  debt itself. The 2,257-line function above passed every gate: the checks
-  compare answers and narrow rules (locks, failpoints, blocking calls), never
-  the shape of a function against Go's. A `scripts/go-shape-audit.py` ratchet
-  in the pre-gate, with a baseline that may only shrink, reports:
-  1. a Rust function much longer than the Go function it ports (length
-     against Go's, not a fixed limit: Go has long functions too);
-  2. one Rust function that cites many Go functions which have no Rust
-     function of their own (merged ports);
-  3. a Go function ported twice (two bodies citing it as their source);
-  4. a Go function of an audited file with no Rust counterpart by name.
-  Its first run lists the next restructuring targets outside the planner; it
-  must report this function on the commit before F1, or it is not done.
-
-- [x] F9 (user, 2026-12-25: "detect that a single implementation with multiple
-  copies") `scripts/go-copy-audit.py` in the pre-gate: a run of code shared by
-  two functions, a helper's name or a message in more crates than Go has it.
-  Run on the commit before the errno text was merged, it reports that helper.
-
-### G. The other merged functions (user, 2026-12-25; after F)
-
-Measured on 2026-12-25 against Go master: 47 Rust functions over 400 lines, 17 in
-Go. `match` tables are fine; these merge Go functions and are split one Rust
-function per Go function, moves and behaviour changes in separate commits:
-
-- [ ] G1 The rest of the plan search: `exhaust_physical_plans` (894 lines),
-  `attach2_task_in` (973), `price_uncached` (803): one function per operator.
-- [ ] G2 `run_insert_rows` (`tidb-executor/src/driver/dml.rs`, 1,299 lines, names
-  33 Go functions): Go's `InsertValues`, `InsertExec`, `ReplaceExec`.
-- [ ] G3 `plan_persisted_alter_table_job_step` (877), `build_alter_table_spec`
-  (920), `on_reorganize_partition` (559, Go's 93): Go's `onXxx` job functions.
-- [ ] G4 `serve_connection_inner` (663; Go `clientConn.Run`, `dispatch`) and
-  `build_with_state` (526; Go's `buildXxx`).
+- [ ] F7 Random tables and queries against Go: plans, rows, warnings.
+  `difftests/compare-plans.py` does it with two running servers; wiring it into
+  the pre-gate is open.
 - [ ] G5 Files: `tidb-sessionctx/src/stmt_context.rs`,
   `tidb-executor/src/driver/physical_builder.rs`, then `tidb-session`: one Rust
   file per Go file.
+- [ ] G7 ADD INDEX reads its rows as Go does. Go's `tableScanWorker` sends a
+  coprocessor table scan (`buildTableScan`, `buildDAGPB`) with the index condition
+  and the generated columns' cheap expressions pushed down
+  (`pkg/ddl/copr/projection.go`), and its ingest worker encodes the chunk. Rust
+  scans whole rows as KV pairs (`table_backfill.rs`, `fetch_ingest_rows`) and
+  decodes them on the node; `tidb-ddl-copr` holds an older `CopContext` that
+  nothing uses. `buildOneRowTableScan` (`reorg.go`) belongs to it.
 - [ ] G6 The copies `go-copy-audit.py --list` reports between crates, each moved
   to the lowest crate its callers share, a wrong copy replaced by the right one.
-  First: Go's `strconv.Quote` and JSON quoting (5), durations (5), `datum_u64`
-  and its kin (7), `net.SplitHostPort` (4), `path.Clean` (3), base64 and hex (3
-  each), account host matching (2), auto_random and resource-group checks (2).
+- [ ] H3 Port Go master's commits after the pinned one, then move the pin.
+- [ ] H4 Read again what the fixes changed; repeat until a pass finds nothing.
 
 ### D. Continuous
 
-- [ ] R3-3 (recon 2026-12-01) `UnaryCallContext` (236 refs / 42 files),
-  `UnaryCancellation` (48) and `CancelHandle` are Go's `ctx` on the kv
-  path: a deadline, cancellation, and the statement's RPC interceptor —
-  which client-go carries as a `ctx` value
-  (`interceptor.WithRPCInterceptor`, `tikvrpc/interceptor/interceptor.go:207`).
-  Steps: (1) done 2026-12-01: `tidb_gocontext` has an async `Done()`
-  (wakers, no thread per wait); Go's `context.AfterFunc` lands with its
-  first caller in step 3; (2) done 2026-12-01: `UnaryCallContext` /
-  `UnaryCancellation` are gone for `tidb_gocontext::Context`; the
-  interceptor is a context value (`with_rpc_interceptor` /
-  `get_rpc_interceptor_from_ctx`), `CancelHandle` is a `WithCancel` scope,
-  `wait_with_call` selects on `Done()` and returns Go's `CtxError`
-  (`CompletionError` went); the 10 ms / 5 ms cancel polls in cluster_peer
-  and the autoid client are Go `select`s. Not Go, kept:
-  `Context::without_deadline` (scans keep the caller's cancellation past
-  the Rust-only per-call deadline) and the per-call `WithTimeout`s
-  themselves (Go runs these calls on the statement `ctx`); (2) `UnaryCallContext` becomes `tidb_gocontext::Context`
-  (deadline = `Deadline()`, interceptor = a context value), callers that
-  build one take a `WithTimeout` child; (3) client-rust's `Cancellation`
-  (its own context stand-in, 423 refs, upstream) is derived per call with
+- [ ] R3-3 `CancelHandle` (83 references in 29 files) goes for
+  `tidb_gocontext::Context`; the client's `Cancellation` is derived per call with
   `AfterFunc(ctx, cancellation.cancel)`, as client-go's `client_async.go:142`
-  bridges its own; `CancelHandle` and `MppContext::check` go.
-  Found 2026-12-01: client-rust splits Go's `ctx` in two of its own —
-  `trace::TraceContext` (values: trace id, the RPC interceptor chain;
-  122 refs there, 125 here) and `async_util::Cancellation` (423) — with
-  deadlines passed beside them. The end state is one `Context` type in
-  client-rust (client-go's `context.Context`), upstreamed, that
-  `tidb_gocontext` re-exports; until then step 2 bridges at the client
-  call (interceptor value -> `with_rpc_interceptor(TraceContext)`,
-  cancellation -> a per-call `Cancellation`).
+  bridges its own. Not Go, kept: `Context::without_deadline` and the per-call
+  `WithTimeout`s (Go runs these calls on the statement `ctx`).
 - [ ] R3-5 client-rust: `async_util::Cancellation` (423 refs) and
   `trace::TraceContext` (122) are one Go `context.Context` in client-go;
   in TiDB crates every client `Cancellation` is `default()` (Go
   `Background()`). One context type in client-rust, upstreamed, that
   `tidb_gocontext` re-exports; `AfterFunc` lands with it.
-- [ ] R3 One `context.Context`: adopt the existing `tidb-gocontext` (do not
-  write another) in place of `schemaver::Context`, serverstate
-  `SleepContext`, `UnaryCallContext`, `CancelHandle`, `MppContext::check`;
+- [ ] R3-6 The DDL notifier's running statement is not cancelled at shutdown (Go
+  cancels its context), so a shutdown can wait for a leftover lock's TTL (12 s seen).
+- [ ] R3 One `context.Context`: the existing `tidb-gocontext` (do not write
+  another) in place of `CancelHandle`;
   client `Cancellation` derives from it, retiring `mpp_backoff`'s external
   wait.
 - [ ] R4 Tests on `tidb_session::testkit`, placed by Go test file.
-- [ ] R5-1 (recon 2026-12-01) `pkg/sessiontxn/isolation`'s seven
-  failpoints come with Go's TSO-count tests
-  (`pkg/sessiontxn/txn_rc_tso_optimize_test.go`,
-  `TestRcTSOCmdCount*`), a precise differential of when the providers
-  request timestamps. Go counts `requestTsoFromPD` in `newOracleFuture`
-  (the request is sent when the future is made): `prepareTxn` (the start
-  ts), RR `getForUpdateTs`, RC `getOracleFuture` (made by
-  `prepareStmtTS`, which the warm-up runs: `AdviseWarmup` from the
-  planner's `AdviseTxnWarmup` and from
-  `AdviseOptimizeWithPlanAndThenWarmUp`, after the advice may already have
-  set the constant future); `RequestTsoFromPD` counts `updateForUpdateTS`
-  (`CurrentVersion`, not a future). Rust requests lazily (the deferred
-  snapshot's source asks at its first read), so its count differs where a
-  statement prepares but does not use a timestamp. Steps: (a) Go
-  `sessiontxn/failpoint.go`'s counters as session state (`TsoCounters`, Go
-  keeps them in `sctx` values) reached through `TxnContext`; (b)
-  `TxnContext::new_oracle_future` starts the request when made
-  (`get_timestamp_async`) and the RC provider's `prepareStmtTS` makes it at
-  warm-up, as Go; (c) the four failpoint sites plus
-  `CallOnStmtRetry`, `injectTSOWaitDelay`,
-  `injectOptimisticTxnRetryable`; (d) port the four `TestRcTSOCmdCount*`
-  tests and fix what they show.
-  Done (a)+(c) (2026-12-01): `tidb_sessiontxn::failpoint::TsoCounters` on
-  the session, through `TxnContext::tso_counters`; all seven Go sites
-  (`requestTsoFromPD` in `new_oracle_future` and the start-ts openers,
-  `RequestTsoFromPD` in `updateForUpdateTS` through
-  `TxnContext::current_version`, `waitTsoOfOracleFuture`,
-  `tsoUseConstantFuture`, `CallOnStmtRetry`, `injectTSOWaitDelay`,
-  `injectOptimisticTxnRetryable`). Ported
-  `TestRcTSOCmdCountForTextSQLExecuteNormal`, ignored until (b): Rust
-  requests 198 timestamps where Go requests 495 (2 per iteration, Go 5):
-  Go also warms up in the planner (`optimize.go:361`, every plan that is
-  not a fast plan) and read committed's `AdviseWarmup` makes the statement's
-  oracle future at once (`prepareStmtTS`), before the advice can replace it
-  by the constant one.
-  Done (b) (2026-12-01): `ClusterTransactions::timestamp_future` (Go
-  `GetTimestampAsync`) and `TxnContext::oracle` send the request when the
-  future is made; the RC provider keeps Go's `stmtState`
-  (`stmtUseStartTS` when the statement started before the transaction was
-  prepared, the warm-up's oracle future, the advice's constant one) and its
-  deferred snapshot waits on it; `StmtContext::advise_txn_warmup` (Go
-  `AdviseTxnWarmup`) runs where Go's `Optimize` does for a plan past
-  `TryFastPlan` (queries, DML, INSERT, a plan-cache miss) and for COMMIT /
-  ROLLBACK, which now start on the provider (`onTxnManagerStmtStartOrRetry`)
-  before they end the transaction. Go `TestRcTSOCmdCountForTextSQLExecute{Normal,Extra}`
-  pass with Go's exact counts (495; all eleven Extra sections).
-  Done (e) (2026-12-01): a prepared write starts its provider before the
-  plan-cache lookup (Go `ExecuteStmt`'s one `OnStmtStart`), and the
-  adapter's later event finds it started (it no longer starts a statement
-  twice); `TestRcTSOCmdCountForPrepareExecuteNormal` passes (398).
-  Done (f) (2026-12-01): a cacheable prepared DML is looked up inside the
-  statement lifecycle, as a SELECT is, so a miss's subquery reads the bound
-  snapshot; all four `TestRcTSOCmdCount*` pass with Go's counts.
-  Was open (f): a prepared UPDATE whose WHERE holds a scalar subquery failed
-  with "no statement snapshot is bound": its plan-cache miss evaluates the
-  subquery (Go `EvalSubqueryFirstRow` during `Optimize`, reading through
-  the provider) before the DML lifecycle binds the statement snapshot;
-  queries look up inside the lifecycle. `...PrepareExecuteExtra` ported,
-  ignored on it.
-  Was open (e): EXECUTE looks up the plan cache before the provider's
-  `OnStmtStart` publishes the advisor, so a miss's warm-up is lost
-  (`cluster_session_node::execute_prepared`: a query starts its provider
-  before the lookup, a write only after; a deferred "pending warm-up" flag
-  run at the advisor's publication did not reach the prepared INSERT's
-  miss -- the write's provider start must move before the lookup, as Go's
-  `ExecuteStmt` orders it)
-  (`TestRcTSOCmdCountForPrepareExecuteNormal` 397 vs 398, ignored;
-  `...PrepareExecuteExtra` not yet ported, same cause). Not isolated by a
-  test: `stmtUseStartTS` (mutant survives; the ported tests run explicit
-  transactions).
-- [ ] R5-47 (in progress; `txn_context_test.go` fully ported, all 19 tests.
-  Landed: `RecordAssert`, `AssertTxnManagerInfoSchema`, the Compile / RunStmt /
-  ShortPointGet / AfterBuildExecutor / AfterPessimisticLockErrorRetry sites,
-  `pkg/testkit/stepped.go`, and the mismatches the tests found: `PrepareTxnCtx`'s
-  schema refresh before a transaction statement; `PlanCacheStmt.SnapshotTSEvaluator`
-  (a statement PREPAREd under `@@tx_read_ts` read the latest data); PREPARE's stale
-  read processor (names resolve against the stale schema, `AS OF` refusals);
-  a protocol PREPARE builds its plan (a missing table is 1146 at PREPARE); the
-  `autocommit = 0` transaction enters unprepared (`isTxnPrepared`); `PrepareTxnCtx`
-  enters nothing over a valid or pending transaction. Left: the sites
+- [ ] R5-47 Go `sessiontxn/failpoint.go`'s assert sites that have no Rust
+  counterpart:
   `...InRebuildPlan`, `assertStmtCtxIsStaleness`, `assertTxnManagerForUpdateTSEqual`,
   `assertTSONotRequest`, the replica-option and prepare-staleness asserts,
   `AssertTxnManagerReadTS`, `AddAssertEntranceForLockError`, `ExecTestHook`, with
-  the Go tests that enable them.)
-  Go `sessiontxn/failpoint.go`'s assert machinery
-  (`RecordAssert`, `AssertTxnManagerInfoSchema`, `AssertTxnManagerReadTS`,
-  `AddAssertEntranceForLockError`, `ExecTestHook`) on the session's value
-  map, its sites (`assertTxnManagerInRunStmt`, `...InCompile`,
-  `...InRebuildPlan`, `...InShortPointGetPlan`, `...AfterBuildExecutor`,
-  `...AfterPessimisticLockErrorRetry`, `assertStmtCtxIsStaleness`,
-  `assertTxnManagerForUpdateTSEqual`, `assertTSONotRequest`,
-  `assert{Batch,}PointReplicaOption`,
-  `assertExecutePrepareStatementStalenessOption`), and Go
-  `sessiontxn/txn_context_test.go` as its test.
+  the Go tests that enable them.
 - [ ] R5 Audits as gates: every Go `failpoint.Inject` in a ported package has
   a `tidb_failpoint` site; no `#[cfg(test)]` failpoint emulation; B1's census.
-  2026-12-01: the census and the lock audit already gate;
-  `scripts/go-failpoint-audit.py` (a ratchet on
-  `go-failpoint-audit.baseline`) now gates the first: 534 of the 858
-  failpoints in claimed Go packages have no Rust site (`--list`: ddl 96,
-  executor 82, executor/join 32, session 22, store/copr 20, ...). The one
-  `cfg(test)` emulation found (`tidb-placement`'s `MockMarshalFailure`
-  thread-local) is a `tidb_failpoint` site now. Left: porting the missing
-  sites (the count only falls).
+  `scripts/go-failpoint-audit.py --list` names the 118 of 858 failpoints without
+  a Rust site; the count only falls.
 
 ### E. Statement spine (new, 2026-12-05; after the calc-found-rows port)
 
@@ -388,48 +323,19 @@ transaction runners and sysbench. Sharing changes pass the stress rule.
 
 ## Surprises & Discoveries
 
-- Go `pkg/kv` lives in two crates with the dependency inverted: `tidb-kv`
-  (3.4k lines) depends on `tidb-txnkv` (14.3k lines, mostly `pkg/kv`
-  modules plus store-driver pieces and the Rust facade). `pkg/kv/key.go` is
-  ported in both; `pkg/kv/error.go` in both (generated terrors in `tidb-kv`,
-  hand-written `KvError` in `tidb-txnkv`).
-- Eleven error vocabularies on the kv / txn path where Go has one interface
-  (references / files): `StorageError` 641/84, `KvError` 208/22,
-  `TransactionCause` 130/24, `OptimisticCoordinatorError` 127/14,
-  `StorageDriverError` 123/15 (gone), `LockSqlError` 120/16,
-  `PessimisticLockFailure` 72/9, `ConvertedDriverError` 47/10,
-  `TikvTransactionError` 45/4, `DuplicateKeyHint` 23/6, `ExtractedKeyError`
-  (gone).
-- A session's transaction is four layers where Go has two
-  (`SessionTransaction` -> `TikvTxn` -> `TikvTransactionDriver` (folded) ->
-  `SyncTransaction`; Go `LazyTxn` -> `tikvTxn{*tikv.KVTxn}`).
-- Ports off the live path: `extract_key_err` (Go `extractKeyErr`) was used
-  only by its test; commits went through `classify_cause`.
 - A sharing refactor can break correctness silently: T32 made the
   transaction's snapshot shared but kept per-read retargeting
   (`SetSnapshotTS`), a race that passed its gate by timing.
-- client-rust's typed errors are `#[error(transparent)]` variants, whose
-  `source()` skips the typed error; Go's `errors.As` finds it. `chain` steps
-  into them.
-- `RegionBackoffBudget` set `backoff_weight: 1` (Go's nil vars weigh 2), and
-  the batch-cop builders made their own budgets instead of the caller's.
 - Some Go tests are racy in Go too (`TestMemoryControlWithUpdate`: ristretto
   admits the first of several queued sets of one key).
+- Two test failures seen once and not explained: `tests_explain::
+  a_parallel_projection_swaps_in_its_last_output_like_go` (4.25 KB for 3.92), and
+  `a_statements_requests_carry_its_label_as_their_source` (three requests without
+  a source while `ADMIN RELOAD EXPR_PUSHDOWN_BLACKLIST` ran; Go labels every
+  internal request).
 
 ## Decision Log
 
-- 2026-12-05: statement spine (E) next, from a reviewed plan: E0/E1 first
-  (small, measurable), then E2 (the root), E3, E4. Stable AST node ids
-  rejected for now. EXPLAIN ANALYZE's direct drain stays (Go
-  `executeAnalyzeExec` drains too).
-
-- 2026-11-30: package boundaries (B) before the rest of R2. R2b-3 was
-  blocked by the inverted `tidb-kv` -> `tidb-txnkv` dependency, R2e needs the
-  traits in `tidb-kv`, and migrating R2d's 30 caller files before the crates
-  move would churn them twice.
-- B2 by pure moves first, dedupe second (B3): a move is verified by
-  `cargo check --tests`; a dedupe changes behavior where the copies drifted
-  and needs tests.
 - A sharing or ownership refactor (`&mut` -> `&self`, a handle shared by
   readers) states Go's ownership of each shared object (per reader, per
   statement, or shared and immutable) and stress-runs the tests on that path
@@ -437,30 +343,18 @@ transaction runners and sysbench. Sharing changes pass the stress rule.
 - A Go test that is racy in Go is reproduced under stress, its interleaving
   identified, and the Rust test pins the interleaving the test describes,
   citing Go's race; the product code stays Go's.
-- R1 keeps the externally driven wait (`prepare_backoff` /
-  `finish_backoff`) until R3 gives the backoffer the statement's ctx.
-
-- 2026-11-30: B2.3 waits for R3. `TikvStore`'s runtime is process-global
-  (`store_runtime()`, the stand-in for Go's scheduler), so the move is mostly
-  placement (54 files) and touches the same copr / txn callers R3 rewrites;
-  C fixes behavior (commit error codes and texts) and goes first.
-
-## Outcomes & Retrospective
-
-(at completion)
 
 ## Context and Orientation
 
-Go owners: `pkg/kv`, `pkg/store/driver/{txn,error,backoff}`,
-`pkg/sessiontxn/isolation`, client-go `txnkv/transaction`, `config/retry`.
-Rust: `tidb-kv`, `tidb-txnkv`, `tidb-store-driver-txn`,
-`tidb-store-driver-error`, `tidb-copr`, client-rust (`rust/third_party`).
+The transaction path: Go `pkg/kv`, `pkg/store/driver/{txn,error,backoff}`,
+`pkg/sessiontxn/isolation`, client-go `txnkv/transaction`, `config/retry`; Rust
+`tidb-kv`, `tidb-store-driver-txn`, `tidb-store-driver-error`, `tidb-copr`,
+`third_party/tikv-client-rs`.
 
 ## Validation and Acceptance
 
-Each step: crate suites of every changed crate, a mutation-checked regression
-test for any behavior change, then the scoped gate (tidb-server,
-tidb-session) and the integration replay (baseline 11 divergences, 9 stale).
+Each step: the suites of every changed crate, a regression test that fails before
+any behavior change, then the gate and the integration replay (no divergence).
 Pure moves: `cargo check --tests`, batched, one gate per batch. Sharing
 changes: the stress rule above. Commit error text: real-TiDB captures (the
 replay compares no error text).

@@ -31,6 +31,7 @@ use tidb_datatype::{Datum, SessionTimeZone};
 use tidb_kv::storage::TableStorage;
 use tidb_kv::Key;
 
+use super::table_meta::IndexState;
 use super::{Index, TableCommon, KvTableError, NonPublicIndex, RowDecodeContext, TableHandle};
 use crate::partition_routing::PartitionExpr;
 
@@ -141,8 +142,10 @@ impl TableCommon {
                 Some(state) if !index.clustered_primary && !mode.changed.contains(&index.read().id) => {
                     stateful.push(NonPublicIndex {
                         index: index.clone(),
-                        state,
-                        backfill_state: tidb_model::BackfillState::INAPPLICABLE,
+                        state: IndexState {
+                            state,
+                            backfill: tidb_model::BackfillState::INAPPLICABLE,
+                        },
                     });
                 }
                 _ => normal.push(index.clone()),

@@ -184,6 +184,8 @@ pub struct LoadDataOpt {
 /// Go `ImportInto` (`pkg/planner/core/common_plans.go`).
 #[derive(Clone, Debug)]
 pub struct ImportInto {
+    /// Go `physicalSchemaProducer`'s base: the operator's id.
+    pub base: tidb_planner_core_operator_physicalop::BasePhysicalPlan,
     /// Go `Table`.
     pub table: tidb_resolve::TableNameW,
     /// Go `ColumnAssignments`.

@@ -406,6 +406,39 @@ pub fn annotate(err: Arc<dyn Error + Send + Sync>, message: impl Into<String>) -
     }
 }
 
+/// Go `multierr`'s combined error (`errors.ErrorGroup`): several errors as
+/// one value, shown joined by `"; "`. `errors.Cause` stops at it.
+#[derive(Clone, Debug, Default)]
+pub struct MultiError(Vec<Arc<dyn Error + Send + Sync>>);
+
+impl MultiError {
+    /// The group of `errors`.
+    #[must_use]
+    pub fn new(errors: Vec<Arc<dyn Error + Send + Sync>>) -> Self {
+        Self(errors)
+    }
+
+    /// Go `ErrorGroup.Errors`: the contained errors in order.
+    #[must_use]
+    pub fn errors(&self) -> &[Arc<dyn Error + Send + Sync>] {
+        &self.0
+    }
+}
+
+impl fmt::Display for MultiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, error) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str("; ")?;
+            }
+            write!(f, "{error}")?;
+        }
+        Ok(())
+    }
+}
+
+impl Error for MultiError {}
+
 /// Source `errors.GetErrStackMsg`: the messages along the error chain
 /// without their error codes, joined by ": ".
 pub fn get_err_stack_msg(err: Option<&(dyn Error + 'static)>) -> String {

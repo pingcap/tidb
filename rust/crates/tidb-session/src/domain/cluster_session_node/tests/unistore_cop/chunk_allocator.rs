@@ -47,7 +47,7 @@ fn a_trace_takes_its_writer_chunk_before_opening_its_child_like_go() {
         drop(seed);
         let mut result = session.node_conn().execute(sql).unwrap();
         let source = result.source();
-        let mut chunk = source.new_write_chunk().expect("connection writer chunk");
+        let mut chunk = source.new_write_chunk();
         assert_eq!(
             chunk.memory_usage(),
             8308,

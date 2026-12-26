@@ -27,6 +27,7 @@ tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-go-rand = { path = "../tidb-go-rand" }
 tidb-exprctx = { path = "../tidb-exprctx" }
 tidb-goruntime = { path = "../tidb-goruntime" }
+tidb-logutil = { path = "../tidb-logutil" }
 tidb-memory = { path = "../tidb-memory" }
 tidb-model = { path = "../tidb-model" }
 tidb-murmur3 = { path = "../tidb-murmur3" }

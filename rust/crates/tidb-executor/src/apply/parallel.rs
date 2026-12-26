@@ -408,7 +408,13 @@ impl Workers {
     }
     /// Go `ParallelNestedLoopApplyExec.handleWorkerPanic`.
     fn handle_worker_panic(&self, work: impl FnOnce() -> Result<(), ExecError>) {
-        let result = tidb_driver_error::panic_recovery::recover_worker_panic(work);
+        let log = |panic: &(dyn std::any::Any + Send)| {
+            tidb_logutil::bg_logger().error(
+                "parallel nested loop join worker panicked",
+                &tidb_driver_error::panic_recovery::panic_fields("error", panic),
+            );
+        };
+        let result = tidb_driver_error::panic_recovery::recover_and_log(log, work);
         if let Err(error) = result {
             if !self.exiting() {
                 self.put_result(Err(error));

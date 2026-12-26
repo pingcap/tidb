@@ -286,6 +286,12 @@ pub fn wrap(logger: ZapLogger) -> Logger {
     Logger::from_zap(logger)
 }
 
+/// Go `log.Wrap` of a `logutil` logger.
+#[must_use]
+pub fn wrap_logutil(logger: tidb_logutil::Logger) -> Logger {
+    Logger { backend: Backend::LogUtil(logger), fields: Vec::new(), filters: Arc::new(Vec::new()) }
+}
+
 #[derive(Debug)]
 struct NullSink;
 
@@ -729,12 +735,7 @@ pub fn begin_task(logger: ZapLogger, name: &str) -> Task {
 /// same `*zap.Logger` type Lightning wraps).
 #[track_caller]
 pub fn begin_logutil_task(logger: tidb_logutil::Logger, name: &str) -> Task {
-    Logger {
-        backend: Backend::LogUtil(logger),
-        fields: Vec::new(),
-        filters: Arc::new(Vec::new()),
-    }
-    .begin(Level::Info, name)
+    wrap_logutil(logger).begin(Level::Info, name)
 }
 
 #[cfg(test)]

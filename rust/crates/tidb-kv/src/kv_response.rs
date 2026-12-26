@@ -58,12 +58,22 @@ impl std::fmt::Display for QueryResponseError {
             Self::Pending => formatter.write_str("DistSQL query response is still pending"),
             Self::Source(message) => formatter.write_str(message),
             Self::Sql { message, .. } => formatter.write_str(message),
-            Self::Cancelled => formatter.write_str("query cancelled by caller"),
+            Self::Cancelled => formatter.write_str("context canceled"),
         }
     }
 }
 
 impl std::error::Error for QueryResponseError {}
+
+/// Go's `Tracker.Consume` panic, recovered by the response's reader or
+/// worker (`util.GetRecoverError`): the statement's own stop is the error.
+impl From<tidb_memory::KillStop> for QueryResponseError {
+    #[cold]
+    fn from(stop: tidb_memory::KillStop) -> Self {
+        let error = stop.to_mysql_error();
+        Self::Sql { code: error.code, message: error.message }
+    }
+}
 
 /// Non-protobuf CopRuntimeStats data attached to one response subset.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

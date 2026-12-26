@@ -5,7 +5,7 @@
 //! `BuildMinimalInfoSchema`, `ParseImportQuery`) lives with the session
 //! (`tidb-session`'s `import_query`), over the types and rules here.
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 /// Go `QuerySource`: the SELECT of IMPORT INTO ... FROM SELECT as the source
 /// of an import: what a worker needs to run the same query as the
@@ -24,7 +24,7 @@ pub struct QuerySource {
     #[serde(rename = "EncodeTimestamp", default)]
     pub encode_timestamp: i64,
     /// Go `Tables`: the included source tables.
-    #[serde(rename = "Tables", default, deserialize_with = "null_default", serialize_with = "nil_when_empty")]
+    #[serde(rename = "Tables", default, deserialize_with = "tidb_goruntime::go_json::null_as_default", serialize_with = "nil_when_empty")]
     pub tables: Vec<SourceTable>,
     /// Go `SessionStates`: the states of the submitting session.
     #[serde(rename = "SessionStates", default)]
@@ -47,10 +47,6 @@ pub struct SourceTable {
     /// Go `Revision`.
     #[serde(rename = "Revision", default)]
     pub revision: u64,
-}
-
-fn null_default<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(d: D) -> Result<T, D::Error> {
-    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
 /// Go marshals a nil slice as `null`.

@@ -17,54 +17,21 @@
 //! `STORAGE_CLASS = tier` sugar, and the storage-class tier they resolve to
 //! for the table and for each partition.
 
-use serde_json::{Map, Value};
+use serde_json::value::RawValue;
+use serde_json::Value;
 use tidb_ast::TableOption;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode, FieldTypeFlags};
 use tidb_model::engine_attribute::{
     STORAGE_CLASS_TIER_DEFAULT, STORAGE_CLASS_TIER_IA, STORAGE_CLASS_TIER_STANDARD,
 };
-use tidb_model::serde_helpers::go_json_field_matches;
-use tidb_model::StorageClassTransitRule;
+use tidb_model::serde_helpers::{go_json_field_matches, RawObjectMembers};
+use tidb_model::{StorageClassDef, StorageClassTransitRule};
 
 use tidb_model::partition::PartitionDefinition;
 use tidb_table::partition_routing::PartitionKind;
 use tidb_terror::MysqlError;
 
 use tidb_table::partition_routing::StorageClass;
-
-/// Go `model.StorageClassDef`, decoded from the written JSON.
-#[derive(Clone, Debug, Default)]
-pub struct StorageClassDef {
-    pub(crate) tier: String,
-    pub(crate) names_in: Vec<String>,
-    pub(crate) less_than: Option<String>,
-    pub(crate) values_in: Vec<String>,
-    pub(crate) transitions: Vec<StorageClassTransitRule>,
-}
-
-impl StorageClassDef {
-    fn has_no_scope_def(&self) -> bool {
-        self.names_in.is_empty() && self.less_than.is_none() && self.values_in.is_empty()
-    }
-
-    /// Go `Tier`.
-    #[must_use]
-    pub fn tier(&self) -> &str {
-        &self.tier
-    }
-
-    /// Go `LessThan`.
-    #[must_use]
-    pub fn less_than(&self) -> Option<&str> {
-        self.less_than.as_deref()
-    }
-
-    /// Go `Transitions`.
-    #[must_use]
-    pub fn transitions(&self) -> &[StorageClassTransitRule] {
-        &self.transitions
-    }
-}
 
 /// What Go's storage class code reads from `tbInfo.Partition`: the method
 /// with its bound types (`kind`, from `Type`, `Columns` and the columns'
@@ -156,7 +123,7 @@ pub fn build_storage_class_settings_from_json(
             ]),
         )
     };
-    let Ok(value) = serde_json::from_slice::<Value>(input) else {
+    let Some(raw) = std::str::from_utf8(input).ok().and_then(|text| serde_json::from_str::<&RawValue>(text).ok()) else {
         return Err(invalid_def());
     };
     let tier_only = |tier: &str| {
@@ -167,27 +134,26 @@ pub fn build_storage_class_settings_from_json(
             ..StorageClassDef::default()
         }])
     };
-    match value {
-        // `json.Unmarshal` into a string accepts a JSON string, and `null`
-        // leaves the string empty.
-        Value::String(tier) => tier_only(&tier),
-        Value::Null => tier_only(""),
-        Value::Object(fields) => {
-            let mut def = decode_def(&fields).ok_or_else(invalid_def)?;
+    // `json.Unmarshal` into a string accepts a JSON string, and `null` leaves
+    // the string empty.
+    let mut tier = String::new();
+    if decode_string(raw, &mut tier).is_some() {
+        return tier_only(&tier);
+    }
+    match raw.get().as_bytes().first() {
+        Some(b'{') => {
+            let mut def = decode_storage_class_def(raw).ok_or_else(invalid_def)?;
             normalize_storage_class_def(&mut def);
             check_storage_class_def(&def)?;
             Ok(vec![def])
         }
-        Value::Array(items) => {
+        Some(b'[') => {
             // A `null` element decodes to a nil `*StorageClassDef`, which
             // `normalizeStorageClassDefs` refuses in list order.
-            let defs = items
-                .iter()
-                .map(|item| match item {
-                    Value::Null => Some(None),
-                    Value::Object(fields) => decode_def(fields).map(Some),
-                    _ => None,
-                })
+            let defs = serde_json::from_str::<Vec<&RawValue>>(raw.get())
+                .map_err(|_| invalid_def())?
+                .into_iter()
+                .map(|item| if item.get() == "null" { Some(None) } else { decode_storage_class_def(item).map(Some) })
                 .collect::<Option<Vec<_>>>()
                 .ok_or_else(invalid_def)?;
             defs.into_iter()
@@ -206,35 +172,27 @@ pub fn build_storage_class_settings_from_json(
                 })
                 .collect()
         }
-        Value::Bool(_) | Value::Number(_) => Err(invalid_def()),
+        _ => Err(invalid_def()),
     }
 }
 
 /// Go `decodeStorageClassDef`: `encoding/json` with `DisallowUnknownFields`,
 /// so an unknown member or a value of the wrong JSON kind fails the decode.
-fn decode_def(fields: &Map<String, Value>) -> Option<StorageClassDef> {
+/// Of two members that name one field, the later in the text wins.
+fn decode_storage_class_def(raw: &RawValue) -> Option<StorageClassDef> {
     let mut def = StorageClassDef::default();
-    for (key, value) in fields {
-        if go_json_field_matches(key, "tier") {
+    for (key, value) in object_members(raw)? {
+        if go_json_field_matches(&key, "tier") {
             decode_string(value, &mut def.tier)?;
-        } else if go_json_field_matches(key, "names_in") {
+        } else if go_json_field_matches(&key, "names_in") {
             def.names_in = decode_strings(value)?;
-        } else if go_json_field_matches(key, "less_than") {
-            def.less_than = match value {
-                Value::Null => None,
-                Value::String(text) => Some(text.clone()),
-                _ => return None,
-            };
-        } else if go_json_field_matches(key, "values_in") {
+        } else if go_json_field_matches(&key, "less_than") {
+            def.less_than = serde_json::from_str(value.get()).ok()?;
+        } else if go_json_field_matches(&key, "values_in") {
             def.values_in = decode_strings(value)?;
-        } else if go_json_field_matches(key, "transitions") {
-            def.transitions = match value {
-                Value::Null => Vec::new(),
-                Value::Array(items) => {
-                    items.iter().map(decode_transition).collect::<Option<_>>()?
-                }
-                _ => return None,
-            };
+        } else if go_json_field_matches(&key, "transitions") {
+            let rules: Option<Vec<&RawValue>> = serde_json::from_str(value.get()).ok()?;
+            def.transitions = rules.unwrap_or_default().into_iter().map(decode_transition).collect::<Option<_>>()?;
         } else {
             return None;
         }
@@ -242,52 +200,43 @@ fn decode_def(fields: &Map<String, Value>) -> Option<StorageClassDef> {
     Some(def)
 }
 
+fn object_members(raw: &RawValue) -> Option<Vec<(String, &RawValue)>> {
+    serde_json::from_str::<RawObjectMembers<'_>>(raw.get()).ok().map(|members| members.0)
+}
+
 /// A JSON `null` leaves a Go string untouched.
-fn decode_string(value: &Value, destination: &mut String) -> Option<()> {
-    match value {
-        Value::Null => {}
-        Value::String(text) => text.clone_into(destination),
-        _ => return None,
+fn decode_string(value: &RawValue, destination: &mut String) -> Option<()> {
+    if let Some(text) = serde_json::from_str::<Option<String>>(value.get()).ok()? {
+        *destination = text;
     }
     Some(())
 }
 
-fn decode_strings(value: &Value) -> Option<Vec<String>> {
-    match value {
-        Value::Null => Some(Vec::new()),
-        Value::Array(items) => items
-            .iter()
-            .map(|item| {
-                let mut text = String::new();
-                decode_string(item, &mut text).map(|()| text)
-            })
-            .collect(),
-        _ => None,
-    }
+fn decode_strings(value: &RawValue) -> Option<Vec<String>> {
+    let texts: Option<Vec<Option<String>>> = serde_json::from_str(value.get()).ok()?;
+    Some(texts.unwrap_or_default().into_iter().map(Option::unwrap_or_default).collect())
 }
 
-fn decode_transition(value: &Value) -> Option<StorageClassTransitRule> {
+fn decode_transition(raw: &RawValue) -> Option<StorageClassTransitRule> {
     let mut rule = StorageClassTransitRule::default();
-    let fields = match value {
-        Value::Null => return Some(rule),
-        Value::Object(fields) => fields,
-        _ => return None,
-    };
+    if raw.get() == "null" {
+        return Some(rule);
+    }
     // A Go `uint` takes only an unsigned integer literal.
-    let decode_uint = |value: &Value, destination: &mut u64| -> Option<()> {
-        match value {
+    let decode_uint = |value: &RawValue, destination: &mut u64| -> Option<()> {
+        match serde_json::from_str::<Value>(value.get()).ok()? {
             Value::Null => {}
             Value::Number(number) => *destination = number.as_u64()?,
             _ => return None,
         }
         Some(())
     };
-    for (key, value) in fields {
-        if go_json_field_matches(key, "tier") {
+    for (key, value) in object_members(raw)? {
+        if go_json_field_matches(&key, "tier") {
             decode_string(value, &mut rule.tier)?;
-        } else if go_json_field_matches(key, "after_days") {
+        } else if go_json_field_matches(&key, "after_days") {
             decode_uint(value, &mut rule.after_days)?;
-        } else if go_json_field_matches(key, "after_seconds") {
+        } else if go_json_field_matches(&key, "after_seconds") {
             decode_uint(value, &mut rule.after_seconds)?;
         } else {
             return None;
@@ -479,7 +428,7 @@ pub fn get_simple_table_storage_class_for_show_create(
     }
     // Go `getOnlyStorageClassEngineAttribute`: a map of raw members, so the
     // attribute qualifies only when `storage_class` is its single key.
-    let fields = serde_json::from_str::<Map<String, Value>>(engine_attribute).map_err(|error| {
+    let fields = serde_json::from_str::<serde_json::Map<String, Value>>(engine_attribute).map_err(|error| {
         MysqlError::from_terror(
             &tidb_dbterror::ERR_ENGINE_ATTRIBUTE_INVALID_FORMAT
                 .gen_with_stack_by_args(&[format!("'{}'", (&error.to_string())).into()]),
@@ -1047,6 +996,20 @@ mod tests {
             (defs[0].tier.as_str(), defs[0].names_in.clone()),
             ("STANDARD", vec!["p0".to_owned()])
         );
+    }
+
+    /// Of two members that name one field Go keeps the later in the text; a
+    /// `null` leaves the field, and an unknown member is refused.
+    #[test]
+    fn a_later_member_of_one_field_wins() {
+        let defs = |json: &str| {
+            build_storage_class_settings_from_json(Some(json.as_bytes())).map_err(|error| error.message)
+        };
+        assert_eq!(defs(r#"{"tier":"IA","Tier":"STANDARD"}"#).unwrap()[0].tier, "STANDARD");
+        assert_eq!(defs(r#"{"Tier":"STANDARD","tier":"IA"}"#).unwrap()[0].tier, "IA");
+        let def = &defs(r#"[{"tier":"IA","tier":null,"names_in":["P0",null],"transitions":null}]"#).unwrap()[0];
+        assert_eq!((def.tier.as_str(), def.names_in.as_slice()), ("IA", &["p0".to_owned(), String::new()][..]));
+        assert!(defs(r#"{"tier":"IA","other":1}"#).unwrap_err().contains("invalid storage class def"));
     }
 
     #[test]

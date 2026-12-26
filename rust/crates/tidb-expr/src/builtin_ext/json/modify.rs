@@ -46,6 +46,9 @@ pub fn binary_json_error(error: BinaryJSONError) -> EvalError {
         BinaryJSONError::InvalidText
         | BinaryJSONError::TrailingValues
         | BinaryJSONError::LoneSurrogate => EvalError::Json(JsonError::InvalidText),
+        error @ BinaryJSONError::NumberOutOfRange(_) => {
+            EvalError::Json(JsonError::InvalidTextDetail(error.to_string()))
+        }
         BinaryJSONError::InvalidPath => EvalError::Json(JsonError::InvalidPathMultipleSelection),
         // A plain Go error, which reaches the client as 1105 with its text.
         BinaryJSONError::Unquote(message) => {

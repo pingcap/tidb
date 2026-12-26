@@ -10,13 +10,14 @@ description = "Go pkg/util/schemacmp: schema comparison and joining over a latti
 autotests = false
 
 [lib]
-# No unit tests: no test harness to compile, link and run (dev-speed-execplan).
+# No unit tests: no test harness to compile, link and run.
 test = false
 
 [lints]
 workspace = true
 
 [dependencies]
+tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-parser-format = { path = "../tidb-parser-format" }
 tidb-ast = { path = "../tidb-ast" }

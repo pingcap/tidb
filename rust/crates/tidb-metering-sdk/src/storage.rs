@@ -220,20 +220,10 @@ fn run<T>(
     ctx: &Context,
     future: impl std::future::Future<Output = opendal::Result<T>>,
 ) -> Result<T, String> {
-    if let Some(error) = ctx.err() {
-        return Err(error.to_string());
-    }
-    RUNTIME.go_block_on(async {
-        tokio::pin!(future);
-        loop {
-            tokio::select! {
-                result = &mut future => return result.map_err(|error| format!("object storage: {}", error.kind())),
-                _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {
-                    if let Some(error) = ctx.err() {return Err(error.to_string());}
-                }
-            }
-        }
-    })
+    RUNTIME
+        .go_block_on(ctx.under(future))
+        .map_err(|error| error.to_string())?
+        .map_err(|error| format!("object storage: {}", error.kind()))
 }
 impl ObjectStorageProvider for CloudProvider {
     /// Go `S3Provider.Upload`, `OSSProvider.Upload`, `AzureProvider.Upload`.
@@ -371,10 +361,12 @@ fn make_cloud_operator(config: &MeteringConfig) -> Result<opendal::Operator, Str
                 .is_some_and(|host| host.parse::<std::net::IpAddr>().is_ok());
             let transport = tidb_oss_sdk::Transport {
                 sender: opendal_http_transport_reqwest::ReqwestTransport::new(client),
-                credentials: provider,
-                region: config.region.clone(),
-                bucket: config.bucket.clone(),
-                path_style,
+                signer: Arc::new(tidb_oss_sdk::Signer {
+                    credentials: provider,
+                    region: config.region.clone(),
+                    bucket: config.bucket.clone(),
+                    path_style,
+                }),
             };
             let mut builder = opendal::services::Oss::default()
                 .skip_signature()
@@ -425,7 +417,7 @@ fn make_cloud_operator(config: &MeteringConfig) -> Result<opendal::Operator, Str
             let provider = Arc::new(tidb_azure_sdk::Credentials::new(credential_config, false)?);
             let transport = tidb_azure_sdk::Transport {
                 sender: opendal_http_transport_reqwest::ReqwestTransport::new(reqwest::Client::new()),
-                credentials: provider,
+                signer: tidb_azure_sdk::Signer(Some(provider)),
             };
             // The transport authenticates every request (the SAS included);
             // `opendal` signs none and consults no ambient credential chain.

@@ -139,6 +139,12 @@ pub trait InternalSqlRunner {
 
     /// Go `GetSessionVars().StmtCtx.AffectedRows()` of the last statement.
     fn affected_rows(&self) -> u64;
+
+    /// Go `SessionVars.UsePlanBaselines`.
+    fn use_plan_baselines(&self) -> bool;
+
+    /// Sets `SessionVars.UsePlanBaselines`.
+    fn set_use_plan_baselines(&mut self, enabled: bool);
 }
 
 /// Go `kv.WithInternalSourceType(context.Background(), kv.InternalTxnBindInfo)`.
@@ -359,12 +365,15 @@ pub fn read_bindings_sql(condition: &str) -> String {
 
 /// Go `readBindingsFromStorage` (lines 145-171).
 ///
-/// The builtin lock row is skipped, and a row whose `bind_sql` no longer
-/// parses is skipped too -- that is Go's `prepareHints` failure path
-/// (`binding.go:364`, another file of the package), which logs and drops the
-/// row. Here the same parse is what derives the matcher's inputs.
+/// The builtin lock row is skipped, and so is a row whose `bind_sql` no
+/// longer parses, no longer plans or has no valid hint (`prepareHints`).
+///
+/// # Errors
+///
+/// The read's failure, or `check`'s of a binding that is not deleted.
 pub fn read_bindings_from_storage<R>(
     runner: &mut R,
+    mut check: Option<&mut dyn FnMut(&Binding) -> Result<(), DriverError>>,
     condition: &str,
     args: &[SqlArg<'_>],
 ) -> Result<Vec<Binding>, DriverError>
@@ -381,9 +390,20 @@ where
             {
                 continue;
             }
-            let Some(binding) = new_binding_from_storage(row) else {
+            let Some(mut binding) = new_binding_from_storage(row) else {
                 continue;
             };
+            // prepareHints may run an internal EXPLAIN on the stored SQL.
+            if let Some(check) = check.as_mut().filter(|_| binding.status != crate::binding::STATUS_DELETED) {
+                check(&binding)?;
+            }
+            if let Err(error) = crate::binding_plan_generation::prepare_hints(runner, &mut binding) {
+                tidb_logutil::bg_logger().warn(
+                    "failed to generate bind record from data row",
+                    &[tidb_logutil::zap_error(error)],
+                );
+                continue;
+            }
             bindings.push(binding);
         }
         Ok(bindings)
@@ -394,7 +414,8 @@ where
 /// derivation `readBindingsFromStorage` runs immediately after it.
 ///
 /// `None` is Go's "failed to generate bind record from data row": a missing
-/// column, an unrepresentable status, or a `bind_sql` that no longer parses.
+/// column, an unrepresentable status, or a `bind_sql` that no longer parses. A
+/// deleted binding keeps no hints, and its `bind_sql` is not parsed.
 #[must_use]
 pub fn new_binding_from_storage(row: &[Datum]) -> Option<Binding> {
     let text = |index: usize| row.get(index).and_then(tidb_datatype::datum_text::sysvar_datum_text);
@@ -403,11 +424,21 @@ pub fn new_binding_from_storage(row: &[Datum]) -> Option<Binding> {
     let status = match text(3)?.as_str() {
         s if s == STATUS_ENABLED || s == STATUS_USING => STATUS_ENABLED,
         s if s == STATUS_DISABLED => STATUS_DISABLED,
+        s if s == crate::binding::STATUS_DELETED => crate::binding::STATUS_DELETED,
         _ => return None,
     };
     let original_sql = text(0)?;
     let bind_sql = text(1)?;
-    let stmt = tidb_parser::parse(&bind_sql).ok()?;
+    let (no_db_digest, table_names, hints) = if status == crate::binding::STATUS_DELETED {
+        Default::default()
+    } else {
+        let stmt = tidb_parser::parse(&bind_sql).ok()?;
+        (
+            crate::binding::no_db_digest(&stmt),
+            crate::binding::collect_table_names(&stmt),
+            crate::binding::collect_hints(&stmt),
+        )
+    };
     Some(Binding {
         original_sql,
         // Go lowercases the schema on the way out of storage as well as in.
@@ -421,9 +452,9 @@ pub fn new_binding_from_storage(row: &[Datum]) -> Option<Binding> {
         sql_digest: text(9).unwrap_or_default(),
         plan_digest: text(10).unwrap_or_default(),
         usage: Default::default(),
-        no_db_digest: crate::binding::no_db_digest(&stmt),
-        table_names: crate::binding::collect_table_names(&stmt),
-        hints: crate::binding::collect_hints(&stmt),
+        no_db_digest,
+        table_names,
+        hints,
         bind_sql,
     })
 }
@@ -651,6 +682,12 @@ mod tests {
         fn affected_rows(&self) -> u64 {
             1
         }
+
+        fn use_plan_baselines(&self) -> bool {
+            true
+        }
+
+        fn set_use_plan_baselines(&mut self, _enabled: bool) {}
     }
 
     impl SqlExecutor for RecordingRunner {
@@ -668,6 +705,9 @@ mod tests {
             sql: &str,
             arguments: &[SqlArg<'_>],
         ) -> tidb_sqlexec::Result<Option<Box<dyn tidb_sqlexec::RecordSet>>> {
+            if sql.starts_with("EXPLAIN FORMAT='hint'") {
+                return if sql.contains("nosuch") { Err("no such table".into()) } else { Ok(None) };
+            }
             if sql.starts_with("UPDATE mysql.bind_info USE INDEX(digest_index) SET last_used_date") {
                 let mut updates = self.usage_updates.lock().unwrap();
                 *updates += 1;
@@ -942,21 +982,28 @@ mod tests {
         // A status this crate cannot represent drops the row, as does an
         // unparsable bind_sql.
         let mut broken = row.clone();
-        broken[3] = Datum::new_string_datum("deleted".to_owned());
+        broken[3] = Datum::new_string_datum("pending verify".to_owned());
         assert!(new_binding_from_storage(&broken).is_none());
         let mut unparsable = row;
         unparsable[1] = Datum::new_string_datum("NOT A STATEMENT".to_owned());
         assert!(new_binding_from_storage(&unparsable).is_none());
+        // A deleted binding reaches the cache whatever its bind_sql.
+        unparsable[3] = Datum::new_string_datum("deleted".to_owned());
+        assert_eq!(
+            new_binding_from_storage(&unparsable).map(|binding| binding.status),
+            Some(crate::binding::STATUS_DELETED)
+        );
     }
 
     /// New coverage: `readBindingsFromStorage` builds Go's statement and skips
-    /// the builtin lock row.
+    /// the builtin lock row and the rows `prepareHints` refuses: a statement
+    /// that does not plan, and hints that are all invalid.
     #[test]
     fn read_bindings_from_storage_skips_the_lock_row() {
-        let row = |original_sql: &str| -> Vec<Datum> {
+        let row = |original_sql: &str, bind_sql: &str| -> Vec<Datum> {
             [
                 original_sql,
-                "SELECT * FROM `test`.`t`",
+                bind_sql,
                 "test",
                 "enabled",
                 "2026-01-01 00:00:00.000000",
@@ -973,14 +1020,16 @@ mod tests {
         };
         let mut runner = RecordingRunner {
             rows: vec![
-                row(BUILTIN_PSEUDO_SQL_4_BIND_LOCK),
-                row("select * from `test` . `t`"),
+                row(BUILTIN_PSEUDO_SQL_4_BIND_LOCK, BUILTIN_PSEUDO_SQL_4_BIND_LOCK),
+                row("select * from `test` . `nosuch`", "SELECT * FROM `test`.`nosuch`"),
+                row("select * from `test` . `t2`", "SELECT /*+ non_exist_hint() */ * FROM `test`.`t2`"),
+                row("select * from `test` . `t`", "SELECT * FROM `test`.`t`"),
             ],
             ..RecordingRunner::default()
         };
 
         let bindings =
-            read_bindings_from_storage(&mut runner, "ORDER BY update_time, create_time", &[])
+            read_bindings_from_storage(&mut runner, None, "ORDER BY update_time, create_time", &[])
                 .unwrap();
         assert_eq!(bindings.len(), 1);
         assert_eq!(bindings[0].original_sql, "select * from `test` . `t`");

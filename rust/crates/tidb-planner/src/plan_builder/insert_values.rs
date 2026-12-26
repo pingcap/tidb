@@ -14,6 +14,7 @@
 //! `SET` expression rewritten over `mockTablePlan` (`buildValuesListOfInsert`,
 //! `getInsertColExpr`).
 
+use tidb_hack::collect::CollectResults;
 use std::collections::BTreeMap;
 
 use tidb_ast::{Expr, InsertStmt};
@@ -96,20 +97,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if !table.columns.iter().any(|column| column.read().is_generated()) {
             return Ok(Vec::new());
         }
-        let mut schema = Schema::default();
-        let mut names = Vec::with_capacity(table.columns.len());
-        for column in table.columns.iter() {
-            let mut built = Column::new(self.column_ids.alloc(), column.read().field_type.clone());
-            built.orig_name = tidb_ast::format_name!("{}.{}.{}", table.db_name, table.table_name(), column.read().name);
-            schema.columns.push(built);
-            names.push(FieldName::new(FieldNameMetadata {
-                original_table: IdentifierMetadata::new(table.table_name().as_str()),
-                original_column: IdentifierMetadata::new(column.read().name.original()),
-                database: IdentifierMetadata::new(table.db_name.as_str()),
-                table: IdentifierMetadata::new(table.table_name().as_str()),
-                column: IdentifierMetadata::new(column.read().name.original()),
-            }));
-        }
+        let (schema, names) = self.table_info_2_schema_and_names(target);
         let saved_clause = self.cur_clause;
         let saved_array = self.allow_build_cast_array.replace(true);
         let mut resolved = Vec::with_capacity(table.columns.len());
@@ -193,7 +181,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         insert: &InsertStmt,
         target: &InsertTarget,
     ) -> Result<InsertValues, PlanError> {
-        let names_a_column = insert.set_syntax || insert.columns_specified;
+        let names_a_column = insert.set_syntax || !insert.columns.is_empty();
         let table = self
             .source
             .try_find_table(&target.database, &target.table)?
@@ -448,13 +436,13 @@ pub fn resolve_insert_target(
         if column.hidden {
             hidden.push(column.name.original().to_owned());
         } else {
-            columns.push((column.name.original().to_owned(), column.field_type.clone()));
+            columns.push(column.name_and_type());
             generated.push(column.is_generated());
         }
     }
     let written = if insert.set_syntax { &insert.set_columns } else { &insert.columns };
     let named = || written.iter().map(|path| path.last().map_or("", |name| name.as_ref()));
-    let names_a_column = insert.set_syntax || insert.columns_specified;
+    let names_a_column = insert.set_syntax || !insert.columns.is_empty();
     let extra_handle_offset = (names_a_column
         && !table.pk_is_handle()
         && !table.is_memory_table
@@ -484,7 +472,7 @@ pub fn resolve_insert_target(
                         )
                     })
             })
-            .collect::<Result<Vec<_>, _>>()?
+            .collect_results()?
     } else {
         (0..columns.len()).collect()
     };

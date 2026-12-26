@@ -29,7 +29,7 @@ pub struct BackfillTaskMeta {
     /// Go `EleIDs`.
     pub ele_ids: Option<Vec<i64>>,
     /// Go `EleTypeKey` (Go JSON byte slices).
-    #[serde(with = "go_bytes")]
+    #[serde(with = "tidb_goruntime::go_json::bytes")]
     pub ele_type_key: Vec<u8>,
     /// Go `CloudStorageURI`.
     pub cloud_storage_uri: String,
@@ -43,25 +43,6 @@ pub struct BackfillTaskMeta {
     /// Go `Version`.
     #[serde(skip_serializing_if = "is_zero")]
     pub version: i32,
-}
-/// Go encoding/json's byte-slice representation.
-pub(crate) mod go_bytes {
-    use base64::Engine;
-    use serde::{Deserialize, Deserializer, Serializer};
-    pub fn serialize<S: Serializer>(value: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        if value.is_empty() {
-            serializer.serialize_none()
-        } else {
-            serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(value))
-        }
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-        Option::<String>::deserialize(deserializer)?.map_or(Ok(Vec::new()), |text| {
-            base64::engine::general_purpose::STANDARD
-                .decode(text)
-                .map_err(serde::de::Error::custom)
-        })
-    }
 }
 #[cfg(test)]
 mod tests {
@@ -94,16 +75,16 @@ pub struct BackfillSubTaskMeta {
     /// Go `PhysicalTableID`.
     pub physical_table_id: i64,
     /// Go `RowStart`: used by read index step.
-    #[serde(with = "go_bytes")]
+    #[serde(with = "tidb_goruntime::go_json::bytes")]
     pub row_start: Vec<u8>,
     /// Go `RowEnd`.
-    #[serde(with = "go_bytes")]
+    #[serde(with = "tidb_goruntime::go_json::bytes")]
     pub row_end: Vec<u8>,
     /// Go `RangeJobKeys`: used by global sort write & ingest step.
-    #[serde(skip_serializing_if = "Vec::is_empty", with = "go_byte_slices")]
+    #[serde(skip_serializing_if = "Vec::is_empty", with = "tidb_goruntime::go_json::byte_slices")]
     pub range_job_keys: Vec<Vec<u8>>,
     /// Go `RangeSplitKeys`.
-    #[serde(skip_serializing_if = "Vec::is_empty", with = "go_byte_slices")]
+    #[serde(skip_serializing_if = "Vec::is_empty", with = "tidb_goruntime::go_json::byte_slices")]
     pub range_split_keys: Vec<Vec<u8>>,
     /// Go `DataFiles`.
     #[serde(rename = "data-files", skip_serializing_if = "Vec::is_empty")]
@@ -204,37 +185,6 @@ pub fn write_external_backfill_sub_task_meta(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     subtask.external_path = external_path;
     subtask.write_external(ctx, store)
-}
-fn base64_value(value: &[u8]) -> Option<String> {
-    use base64::Engine;
-    (!value.is_empty()).then(|| base64::engine::general_purpose::STANDARD.encode(value))
-}
-mod go_byte_slices {
-    use super::base64_value;
-    use base64::Engine;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    pub fn serialize<S: Serializer>(value: &[Vec<u8>], serializer: S) -> Result<S::Ok, S::Error> {
-        value
-            .iter()
-            .map(|v| base64_value(v))
-            .collect::<Vec<_>>()
-            .serialize(serializer)
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<Vec<u8>>, D::Error> {
-        Option::<Vec<Option<String>>>::deserialize(deserializer)?
-            .unwrap_or_default()
-            .into_iter()
-            .map(|s| {
-                s.map_or(Ok(Vec::new()), |s| {
-                    base64::engine::general_purpose::STANDARD
-                        .decode(s)
-                        .map_err(serde::de::Error::custom)
-                })
-            })
-            .collect()
-    }
 }
 /// Go `decodeBackfillSubTaskMeta`; the external reader supplies bytes from
 /// `storeapi.Storage.ReadFile`, when the task uses external metadata.

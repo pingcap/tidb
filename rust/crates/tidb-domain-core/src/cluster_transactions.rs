@@ -402,9 +402,8 @@ pub trait OpenClusterTransaction: Send {
         Some(self.start_ts())
     }
 
-    /// Go `KVTxn.IsReadOnly` for a transaction that cannot hold a write or
-    /// a lock (one opened only to read at MaxTS): its commit does nothing
-    /// (Go `doCommit` returns before committing).
+    /// Go `KVTxn.IsReadOnly`: the transaction wrote and locked nothing, so
+    /// its commit does nothing (Go `doCommit` returns before committing).
     fn is_read_only(&self) -> bool {
         false
     }
@@ -417,14 +416,6 @@ pub trait OpenClusterTransaction: Send {
     /// The wall clock this transaction began at (Go's
     /// `tidb_session_transaction_duration_seconds` start point).
     fn opened_at(&self) -> std::time::Instant;
-
-    /// Statements executed inside this transaction (Go's
-    /// `tidb_session_transaction_statement_num` observation input).
-    fn statement_count(&self) -> u64;
-
-    /// Counts one statement against this transaction (Go's
-    /// `TxnCtx.StatementCount`).
-    fn note_statement(&self);
 
     /// Rebinds all subsequent requests to the statement's resolved resource
     /// group while retaining the transaction and its timestamp.
@@ -525,6 +516,12 @@ pub trait OpenClusterTransaction: Send {
 
     /// Go `KVTxn.RetryFairLocking` (`OnStmtRetry` in fair-locking mode).
     fn retry_fair_locking(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Go `KVTxn.CancelFairLocking`: releases the locks the statement took
+    /// fairly and leaves fair locking until the next statement starts.
+    fn cancel_fair_locking(&self) -> Result<(), String> {
         Ok(())
     }
 
@@ -648,7 +645,6 @@ pub struct MaxTsReadTransaction {
     transactions: Arc<dyn ClusterTransactions>,
     resource_group: Mutex<std::borrow::Cow<'static, str>>,
     opened_at: std::time::Instant,
-    statements: std::sync::atomic::AtomicU64,
 }
 
 impl MaxTsReadTransaction {
@@ -659,7 +655,6 @@ impl MaxTsReadTransaction {
             transactions,
             resource_group: Mutex::new(resource_group),
             opened_at: std::time::Instant::now(),
-            statements: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -677,14 +672,6 @@ impl OpenClusterTransaction for MaxTsReadTransaction {
 
     fn opened_at(&self) -> std::time::Instant {
         self.opened_at
-    }
-
-    fn statement_count(&self) -> u64 {
-        self.statements.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    fn note_statement(&self) {
-        self.statements.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn set_resource_group_name(&self, name: &str) -> Result<(), String> {
@@ -1069,6 +1056,7 @@ where
             .block_on(tidb_pdhelper::load_record_region_stats(
                 ctx,
                 &pd_http_client,
+                store.store().keyspace(),
                 table_id,
                 self.timeout,
             ))
@@ -1284,19 +1272,15 @@ where
         SessionTransaction::start_ts(self)
     }
 
+    fn is_read_only(&self) -> bool {
+        SessionTransaction::is_read_only(self)
+    }
+
     fn opened_at(&self) -> std::time::Instant {
         // The exec type's INHERENT method (fields take precedence in method
         // position, and the inherent method terminates the dispatch chain
         // that the trait-method path form would recurse into).
         SessionTransaction::opened_at(self)
-    }
-
-    fn statement_count(&self) -> u64 {
-        SessionTransaction::statement_count(self)
-    }
-
-    fn note_statement(&self) {
-        SessionTransaction::note_statement(self)
     }
 
     fn set_resource_group_name(&self, name: &str) -> Result<(), String> {
@@ -1367,6 +1351,10 @@ where
 
     fn retry_fair_locking(&self) -> Result<(), String> {
         SessionTransaction::retry_fair_locking(self).map_err(|error| error.to_string())
+    }
+
+    fn cancel_fair_locking(&self) -> Result<(), String> {
+        SessionTransaction::cancel_fair_locking(self).map_err(|error| error.to_string())
     }
 
     fn deferred_statement_snapshot(
@@ -1604,6 +1592,7 @@ impl tidb_kv::storage::KvStorage for ClusterKvStorage {
     fn run_in_new_write_txn(
         &self,
         source_type: &str,
+        level: tidb_kv::TxnWriteLevel,
         f: &mut dyn FnMut(u64, &dyn tidb_kv::storage::TableStorage) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
         let context = tidb_kv::RunInNewTxnContext {
@@ -1613,7 +1602,7 @@ impl tidb_kv::storage::KvStorage for ClusterKvStorage {
                 ..tidb_kv::RequestSource::default()
             }),
         };
-        tidb_kv::run_in_new_txn(&context, &mut ClusterWriteTxnStorage(Arc::clone(&self.0)), true, |txn| {
+        tidb_kv::run_in_new_txn(&context, &mut ClusterWriteTxnStorage { transactions: Arc::clone(&self.0), level }, true, |txn| {
             f(txn.start_ts, &mut txn.storage).map_err(ClusterWriteTxnError)
         })
         .map_err(|error| error.0)
@@ -1676,19 +1665,7 @@ impl tidb_kv::NewTxnTransaction for ClusterWriteTxn {
     }
 
     fn set_option(&mut self, option: tidb_kv::OptionKey, value: tidb_kv::TxnOptionValue) {
-        use tidb_kv::{OptionKey, TxnOptionValue};
-        match (option, value) {
-            (OptionKey::RequestSourceInternal, TxnOptionValue::Bool(internal)) => {
-                self.request_source.internal = internal;
-            }
-            (OptionKey::RequestSourceType, TxnOptionValue::String(source_type)) => {
-                self.request_source.source_type = source_type.into();
-            }
-            (OptionKey::ExplicitRequestSourceType, TxnOptionValue::String(source_type)) => {
-                self.request_source.explicit_source_type = source_type;
-            }
-            (option, value) => unreachable!("RunInNewTxn sets no option {option:?} = {value:?}"),
-        }
+        self.request_source.set_option(option, value);
         if let Some(transaction) = &self.transaction {
             transaction.set_request_source(&self.request_source);
         }
@@ -1715,13 +1692,16 @@ impl tidb_kv::NewTxnTransaction for ClusterWriteTxn {
 }
 
 /// The attempts of [`tidb_kv::storage::KvStorage::run_in_new_write_txn`].
-struct ClusterWriteTxnStorage(Arc<dyn ClusterTransactions>);
+struct ClusterWriteTxnStorage {
+    transactions: Arc<dyn ClusterTransactions>,
+    level: tidb_kv::TxnWriteLevel,
+}
 
 impl tidb_kv::NewTxnStorage for ClusterWriteTxnStorage {
     type Transaction = ClusterWriteTxn;
 
     fn keyspace_id(&self) -> u32 {
-        self.0.keyspace_id()
+        self.transactions.keyspace_id()
     }
     type Error = ClusterWriteTxnError;
 
@@ -1729,14 +1709,15 @@ impl tidb_kv::NewTxnStorage for ClusterWriteTxnStorage {
         // Go's internal transactions run in the default resource group, with
         // `Storage.Begin`'s plain options.
         let transaction = self
-            .0
+            .transactions
             .begin(
                 false,
                 false,
                 "default",
                 SessionTransactionOptions::from(
                     tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
-                ),
+                )
+                .with_write_level(self.level),
             )
             .map_err(|error| ClusterWriteTxnError(StorageError::Backend(error)))?;
         let start_ts = transaction.start_ts();
@@ -1951,10 +1932,9 @@ impl<S: StoreClient> tidb_dxf_scheduler::DaemonPdClient for RealDaemonPdClient<S
         let store = self.opener.store();
         let pd = store.store().pd_client();
         let barrier_id = barrier_id.to_owned();
-        let ttl_seconds = i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX);
         store
             .block_on(async move {
-                tikv_client::PdClient::set_keyspace_gc_barrier(pd, keyspace_id, &barrier_id, barrier_ts, ttl_seconds).await
+                tikv_client::PdClient::set_keyspace_gc_barrier(pd, keyspace_id, &barrier_id, barrier_ts, ttl).await
             })
             .map(|_| ())
             .map_err(|error| error.to_string())

@@ -146,7 +146,9 @@ impl TryFrom<JsonColumnWire> for JsonColumn {
         let (fm_sketch, sampled_fm_sketch) = match wire.fm_sketch {
             None => (None, None),
             Some(JsonFmSketchWire::Plain(sketch)) => (Some(sketch), None),
-            Some(JsonFmSketchWire::Sampled(text)) => (None, Some(base64_decode(&text)?)),
+            Some(JsonFmSketchWire::Sampled(text)) => (None, Some(
+                tidb_goruntime::go_base64::decode_string(text.as_bytes()).map_err(|error| error.to_string())?,
+            )),
         };
         Ok(Self {
             histogram: wire.histogram,
@@ -186,59 +188,10 @@ impl Serialize for JsonColumn {
         state.serialize_field("last_update_version", &self.last_update_version)?;
         state.serialize_field("correlation", &GoFloat(self.correlation))?;
         if let Some(sampled) = &self.sampled_fm_sketch {
-            state.serialize_field("fm_sketch", &base64_encode(sampled))?;
+            state.serialize_field("fm_sketch", &tidb_goruntime::go_base64::encode_to_string(sampled))?;
         }
         state.end()
     }
-}
-
-const BASE64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-/// Go `encoding/json`'s `[]byte` form: standard padded base64.
-fn base64_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(BASE64_ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
-/// Go `encoding/json`'s `[]byte` decoding (standard padded base64).
-fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
-    let bytes = text.as_bytes();
-    if bytes.len() % 4 != 0 {
-        return Err(format!("illegal base64 data at input byte {}", bytes.len()));
-    }
-    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for (index, chunk) in bytes.chunks(4).enumerate() {
-        let mut n = 0_u32;
-        let mut padding = 0;
-        for (offset, &c) in chunk.iter().enumerate() {
-            let value = match c {
-                b'=' if index * 4 + offset >= bytes.len() - 2 => {
-                    padding += 1;
-                    0
-                }
-                _ if padding > 0 => return Err(format!("illegal base64 data at input byte {}", index * 4 + offset)),
-                _ => BASE64_ALPHABET
-                    .iter()
-                    .position(|&a| a == c)
-                    .ok_or_else(|| format!("illegal base64 data at input byte {}", index * 4 + offset))?
-                    as u32,
-            };
-            n = (n << 6) | value;
-        }
-        out.extend_from_slice(&n.to_be_bytes()[1..4 - padding]);
-    }
-    Ok(out)
 }
 
 impl JsonColumn {

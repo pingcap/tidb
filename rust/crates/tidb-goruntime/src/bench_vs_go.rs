@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! The runtime's primitives measured the way Go's `testing.B` measures its
-//! own (`docs/goroutine-runtime-execplan.md` holds the Go side), so one
+//! own (`testdata/bench_vs_go_test.go.txt` is the Go side), so one
 //! machine compares the two. Run with
 //! `cargo test --release -p tidb-goruntime bench_vs_go -- --ignored --nocapture --test-threads=1`.
 

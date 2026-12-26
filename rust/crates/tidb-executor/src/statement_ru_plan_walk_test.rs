@@ -55,11 +55,11 @@ fn eq() -> tidb_expr::expression::ScalarFunction {
 fn reader(reader_id: i32, scan_id: i32) -> PhysicalPlan {
     PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableReader {
         base: node(reader_id, "TableReader", Vec::new()),
-        table_plan: Some(Box::new(PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableScan {
+        table_plan: Some(PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableScan {
             base: node(scan_id, "TableFullScan", Vec::new()),
             store_type: StoreType::TiKv,
             ..Default::default()
-        })))),
+        }))),
         store_type: StoreType::TiKv,
         read_req_type: ReadReqType::Cop,
         ..Default::default()
@@ -437,15 +437,15 @@ fn test_index_lookup_counts_only_executed_request_branches() {
     ] {
         let plan = PhysicalPlan::IndexLookUpReader(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalIndexLookUpReader {
             base: node(1, "IndexLookUp", Vec::new()),
-            index_plan: Some(Box::new(PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
+            index_plan: Some(PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
                 base: node(2, "IndexFullScan", Vec::new()),
                 ..Default::default()
-            })))),
-            table_plan: Some(Box::new(PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableScan {
+            }))),
+            table_plan: Some(PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableScan {
                 base: node(3, "TableRowIDScan", Vec::new()),
                 store_type: StoreType::TiKv,
                 ..Default::default()
-            })))),
+            }))),
             ..Default::default()
         }));
         let coll = RuntimeStatsColl::new(None);
@@ -478,10 +478,10 @@ fn test_index_lookup_counts_only_executed_request_branches() {
 fn test_index_reader_counts_its_pushed_scan() {
     let plan = PhysicalPlan::IndexReader(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalIndexReader {
         base: node(1, "IndexReader", Vec::new()),
-        index_plan: Some(Box::new(PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
+        index_plan: Some(PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
             base: node(2, "IndexFullScan", Vec::new()),
             ..Default::default()
-        })))),
+        }))),
         ..Default::default()
     }));
     let coll = RuntimeStatsColl::new(None);
@@ -642,14 +642,14 @@ fn test_window_expression_work() {
 fn test_cop_topn_ordering_expressions() {
     let mut plan = reader(1, 2);
     let PhysicalPlan::TableReader(table_reader) = &mut plan else { unreachable!() };
-    let scan = *table_reader.table_plan.take().unwrap();
+    let scan = table_reader.table_plan.take().unwrap();
     let by = |expr| tidb_expression_aggregation::ByItems { expr, desc: false, nulls_high: false };
-    table_reader.table_plan = Some(Box::new(PhysicalPlan::TopN(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTopN {
+    table_reader.table_plan = Some(PhysicalPlan::TopN(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTopN {
         base: node(3, "TopN", vec![scan]),
         by_items: vec![by(md5()), by(Expression::Column(text_column()))],
         count: 8,
         ..Default::default()
-    }))));
+    })));
     let coll = RuntimeStatsColl::new(None);
     record_cop_rows(&coll, 2, 100);
     let (result, calculator) = walk(&plan, Some(&coll));
@@ -682,7 +682,7 @@ fn test_mpp_join_residual_expression_work() {
     }));
     let plan = PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableReader {
         base: node(1, "TableReader", Vec::new()),
-        table_plan: Some(Box::new(join)),
+        table_plan: Some(join),
         store_type: StoreType::TiFlash,
         read_req_type: ReadReqType::Mpp,
         ..Default::default()

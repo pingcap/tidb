@@ -85,7 +85,7 @@ mod password_history;
 mod password_lock;
 mod privs;
 mod registry_ops;
-pub use registry_ops::{global_priv_require_str, host_matches};
+pub use registry_ops::{compare_host, global_priv_require_str, host_matches};
 mod tls_policy;
 pub mod connection_verification;
 pub mod verification;
@@ -96,7 +96,7 @@ use tls_policy::match_uri_with_wildcard;
 pub use tls_policy::{check_support_x509_name_oneline, parse_and_check_san, x509_name_online};
 pub use tls_policy::{certificate_uri, TlsPeerIdentity};
 
-pub use export::*;
+use export::*;
 pub use password::*;
 pub use password_lock::*;
 pub use privs::*;
@@ -789,7 +789,7 @@ mod tests {
     fn caching_sha2_hash_is_70_bytes_shaped_like_go_and_round_trips_its_own_check() {
         let hash = hash_caching_sha2("hunter2");
         assert_eq!(hash.len(), SHAPWDHashLen as usize);
-        assert!(hash.starts_with("$A$005$"));
+        assert!(hash.starts_with("$A$00A$"));
         // Two hashes of the same password differ (random salt), the same
         // way two `CREATE USER ... IDENTIFIED WITH caching_sha2_password
         // BY` calls never store the same bytes twice.

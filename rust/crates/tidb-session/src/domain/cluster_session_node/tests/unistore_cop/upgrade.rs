@@ -705,3 +705,43 @@ fn test_upgrade_version317_operate_view_privilege() {
     assert_eq!(server_version(&mut tk), [[CURRENT_BOOTSTRAP_VERSION.to_string()]]);
     check_operate_view_privilege_bootstrap_schema(&mut tk);
 }
+
+/// Go `TestCloudStorageAllowedEndpointsClusterDefaults`: a cluster upgraded
+/// without the setting keeps access to every endpoint, unless it is NextGen or
+/// runs SEM; a set value stays.
+#[test]
+fn cloud_storage_allowed_endpoints_cluster_defaults() {
+    struct SemOff;
+    impl Drop for SemOff {
+        fn drop(&mut self) {
+            tidb_sem::disable();
+        }
+    }
+    const NAME: &str = "tidb_cloud_storage_allowed_endpoints";
+    let missing = format!("delete from mysql.global_variables where variable_name='{NAME}'");
+    let every = (!tidb_config_kerneltype::is_next_gen()).then_some("*");
+    for (setup, sem, want) in [
+        (missing.clone(), false, every),
+        (missing, true, None),
+        (format!("set global {NAME} = ''"), false, Some("")),
+        (format!("set global {NAME} = '*.example.com'"), false, Some("*.example.com")),
+    ] {
+        let (stack, _users) = cop_backed_stack();
+        let mut se = stack.factory.open_session(session_context(97)).expect("session opens");
+        let stored = |se: &mut Session| {
+            displayed(rows(se, &format!("select variable_value from mysql.global_variables where variable_name='{NAME}'")))
+        };
+        assert_eq!(stored(&mut se), [[""]]);
+        rows(&mut se, &setup);
+        revert_version_and_variables(&mut se, 323);
+        store(&stack).finish_bootstrap(323).unwrap();
+        let off = sem.then(|| {
+            tidb_sem::enable();
+            SemOff
+        });
+        bootstrap_session(&stack);
+        drop(off);
+        let mut se = stack.factory.open_session(session_context(98)).expect("session opens");
+        assert_eq!(stored(&mut se), want.map(|value| vec![value.to_owned()]).into_iter().collect::<Vec<_>>(), "{setup}");
+    }
+}

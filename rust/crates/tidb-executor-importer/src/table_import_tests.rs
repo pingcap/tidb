@@ -1,6 +1,7 @@
 //! Go `pkg/executor/importer/table_import_test.go` and the
 //! `TestVerifyChecksum` / `TestAdjustDiskQuota` cases.
 
+use std::sync::Arc;
 use super::table_import::*;
 use super::*;
 
@@ -71,18 +72,19 @@ fn test_prepare_sort_dir() {
     let mut cfg = tidb_config::config_tree::config::Config::default();
     cfg.port = 4000;
     cfg.temp_dir = dir.path().to_str().unwrap().to_owned();
+    let e = controller(1500, 500, "", 1);
     let import_dir = dir.path().join("import-4000");
-    let sort_dir = prepare_sort_dir("1", &cfg).unwrap();
+    let sort_dir = prepare_sort_dir(&e, "1", &cfg).unwrap();
     assert_eq!(sort_dir, import_dir.join("1"));
     assert!(import_dir.is_dir() && !sort_dir.exists());
     std::fs::remove_dir(&import_dir).unwrap();
     std::fs::File::create(&import_dir).unwrap();
-    assert_eq!(prepare_sort_dir("2", &cfg).unwrap(), import_dir.join("2"));
+    assert_eq!(prepare_sort_dir(&e, "2", &cfg).unwrap(), import_dir.join("2"));
     assert!(import_dir.is_dir());
-    let sort_dir = prepare_sort_dir("3", &cfg).unwrap();
+    let sort_dir = prepare_sort_dir(&e, "3", &cfg).unwrap();
     assert_eq!(sort_dir, import_dir.join("3"));
     std::fs::create_dir(&sort_dir).unwrap();
-    assert_eq!(prepare_sort_dir("3", &cfg).unwrap(), sort_dir);
+    assert_eq!(prepare_sort_dir(&e, "3", &cfg).unwrap(), sort_dir);
     assert!(import_dir.is_dir() && !sort_dir.exists());
 }
 
@@ -90,23 +92,24 @@ fn test_prepare_sort_dir() {
 #[test]
 fn test_verify_checksum() {
     use tidb_ingestor_ingestctrl::checksum::RemoteChecksum;
+    let (ctx, logger) = (tidb_gocontext::Context::background(), tidb_log::l());
     let local = tidb_lightning_verification::KvChecksum::make(1, 1, 1);
     let mut plan = Plan { checksum: PostOpLevel::Off, ..Plan::default() };
-    verify_checksum(&plan, &local, || unreachable!("checksum off")).unwrap();
+    verify_checksum(&ctx, &plan, &local, &logger, || unreachable!("checksum off")).unwrap();
     plan.checksum = PostOpLevel::Required;
     let equal = || Ok(RemoteChecksum { checksum: 1, total_kvs: 1, total_bytes: 1, ..Default::default() });
     let unequal = || Ok(RemoteChecksum { checksum: 2, total_kvs: 2, total_bytes: 2, ..Default::default() });
-    verify_checksum(&plan, &local, equal).unwrap();
-    let error = crate::DriverError::from(verify_checksum(&plan, &local, unequal).unwrap_err()).to_mysql_error();
+    verify_checksum(&ctx, &plan, &local, &logger, equal).unwrap();
+    let error = crate::DriverError::from(verify_checksum(&ctx, &plan, &local, &logger, unequal).unwrap_err()).to_mysql_error();
     assert_eq!(
         error.error_string(),
         "[Lighting:Restore:ErrChecksumMismatch]checksum mismatched remote vs local => (checksum: 2 vs 1) (total_kvs: 2 vs 1) (total_bytes:2 vs 1)"
     );
     let failed = || Err(plain("mock remote checksum error"));
-    assert!(verify_checksum(&plan, &local, failed).is_err());
+    assert!(verify_checksum(&ctx, &plan, &local, &logger, failed).is_err());
     plan.checksum = PostOpLevel::Optional;
-    verify_checksum(&plan, &local, unequal).unwrap();
-    verify_checksum(&plan, &local, failed).unwrap();
+    verify_checksum(&ctx, &plan, &local, &logger, unequal).unwrap();
+    verify_checksum(&ctx, &plan, &local, &logger, failed).unwrap();
 }
 
 /// Go `TestChecksumTable`'s `errWhenChecksum` cases: `ADMIN CHECKSUM TABLE`
@@ -127,25 +130,63 @@ fn test_checksum_table_retries_err_when_checksum() {
             15
         }
         fn set_distsql_scan_concurrency(&self, _n: usize) {}
+        fn sql_killer(&self) -> Arc<tidb_sqlkiller::SqlKiller> {
+            Arc::default()
+        }
     }
     const ERR_WHEN_CHECKSUM: &str = "github.com/pingcap/tidb/pkg/executor/importer/errWhenChecksum";
+    let (ctx, logger) = (tidb_gocontext::Context::background(), tidb_log::l());
     let local = tidb_lightning_verification::KvChecksum::make(1, 1, 1);
     let mut plan = Plan { checksum: PostOpLevel::Required, distsql_scan_concurrency: 15, ..Plan::default() };
     {
         let _guard = tidb_failpoint::enable_for_test(ERR_WHEN_CHECKSUM, "3*return(true)");
         let error = crate::DriverError::from(
-            verify_checksum(&plan, &local, || remote_checksum_table_by_sql(&Session, &plan)).unwrap_err(),
+            verify_checksum(&ctx, &plan, &local, &logger, || remote_checksum_table_by_sql(&ctx, &Session, &plan, &logger)).unwrap_err(),
         );
         let message = error.to_mysql_error().error_string();
         assert!(message.contains("occur an error when checksum"), "{message}");
     }
     {
         let _guard = tidb_failpoint::enable_for_test(ERR_WHEN_CHECKSUM, "1*return(true)");
-        verify_checksum(&plan, &local, || remote_checksum_table_by_sql(&Session, &plan)).unwrap();
+        verify_checksum(&ctx, &plan, &local, &logger, || remote_checksum_table_by_sql(&ctx, &Session, &plan, &logger)).unwrap();
     }
     plan.checksum = PostOpLevel::Optional;
     let _guard = tidb_failpoint::enable_for_test(ERR_WHEN_CHECKSUM, "3*return(true)");
-    verify_checksum(&plan, &local, || remote_checksum_table_by_sql(&Session, &plan)).unwrap();
+    verify_checksum(&ctx, &plan, &local, &logger, || remote_checksum_table_by_sql(&ctx, &Session, &plan, &logger)).unwrap();
+}
+
+/// Go `RemoteChecksumTableBySQL` interrupts the running statement when its
+/// context ends.
+#[test]
+fn a_canceled_checksum_is_interrupted() {
+    struct Session(Arc<tidb_sqlkiller::SqlKiller>, tidb_gocontext::CancelFunc);
+    impl ChecksumSession for Session {
+        fn exec_sql(&self, _sql: &str) -> Result<Vec<Vec<tidb_datatype::Datum>>, crate::DriverError> {
+            self.1.cancel();
+            for _ in 0..5000 {
+                if let Some(error) = self.0.handle_signal() {
+                    return Err(error.into());
+                }
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
+            }
+            panic!("the statement is not interrupted");
+        }
+        fn set_system_var(&self, _name: &str, _value: &str) -> Result<(), crate::DriverError> {
+            Ok(())
+        }
+        fn distsql_scan_concurrency(&self) -> usize {
+            15
+        }
+        fn set_distsql_scan_concurrency(&self, _n: usize) {}
+        fn sql_killer(&self) -> Arc<tidb_sqlkiller::SqlKiller> {
+            Arc::clone(&self.0)
+        }
+    }
+    let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+    let error = remote_checksum_table_by_sql(&ctx, &Session(Arc::default(), cancel), &Plan::default(), &tidb_log::l())
+        .err()
+        .expect("an interrupted checksum fails");
+    assert_eq!(error.to_mysql_error().code, 1317);
 }
 
 /// Go `TestGetBackoffWeight`'s floor at `DefaultBackoffWeight`.

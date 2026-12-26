@@ -23,6 +23,7 @@ use tidb_jemalloc as _;
 tidb_planner_init::link!();
 
 mod planner_core_casetest_index_index_test;
+mod session_test_meta_session_test;
 mod session_test_session_test;
 mod session_test_variable_variable_test;
 mod sql_calc_found_rows_source;

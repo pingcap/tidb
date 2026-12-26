@@ -30,7 +30,7 @@
 
 use std::fmt;
 use tidb_planner_core_operator_physicalop::range_rebuild::{
-    PointConstantsRebuild, PointKeyConstant, PointRangeRebuild,
+    PointConstantsRebuild, PointKeyConstant, PointKeyKind, PointRangeRebuild,
 };
 use tidb_sessionctx::StmtContext;
 
@@ -106,13 +106,13 @@ fn physical_plan_cacheable(
         PhysicalPlan::TableScan(scan) if under_index_merge && scan.is_full_scan() => {
             return Err("IndexMerge plan with full-scan is un-cacheable".to_owned());
         }
-        PhysicalPlan::TableReader(reader) => reader.table_plan.as_deref().into_iter().collect(),
-        PhysicalPlan::IndexReader(reader) => reader.index_plan.as_deref().into_iter().collect(),
+        PhysicalPlan::TableReader(reader) => reader.table_plan.as_ref().into_iter().collect(),
+        PhysicalPlan::IndexReader(reader) => reader.index_plan.as_ref().into_iter().collect(),
         // Go deliberately checks only the index side of IndexLookUpReader.
         PhysicalPlan::IndexLookUpReader(reader) => {
-            reader.index_plan.as_deref().into_iter().collect()
+            reader.index_plan.as_ref().into_iter().collect()
         }
-        PhysicalPlan::Dml(dml) => dml.select_plan.as_deref().into_iter().collect(),
+        PhysicalPlan::Dml(dml) => dml.select_plan.as_ref().into_iter().collect(),
         _ => Vec::new(),
     };
 
@@ -206,7 +206,7 @@ pub fn is_plan_cacheable(
     context: PlanCacheabilityContext,
 ) -> Result<(), String> {
     let physical = match plan {
-        PhysicalPlan::Dml(dml) => match dml.select_plan.as_deref() {
+        PhysicalPlan::Dml(dml) => match dml.select_plan.as_ref() {
             Some(select) => select,
             None => return Ok(()),
         },
@@ -367,6 +367,11 @@ pub enum PlanCacheRebuildError {
         /// The failure `rebuildRange` returned.
         error: Box<PlanCacheRebuildError>,
     },
+    /// Go's Batch_Point_Get check: the previous execution read fewer
+    /// handles than the statement names.
+    HandlesLengthDiff,
+    /// The same check over a common handle or a unique index.
+    IndexValueLengthDiff,
     /// A point or batch-point rebuild changed the number of point keys.
     RangeCountChanged {
         /// The point plan whose key count changed.
@@ -395,6 +400,10 @@ impl fmt::Display for PlanCacheRebuildError {
             ),
             // Go `buildRangeForTableScan` / `buildRangeForIndexScan`.
             Self::UnsafeRange { .. } => formatter.write_str("rebuild to get an unsafe range"),
+            Self::HandlesLengthDiff => formatter.write_str("rebuild to get an unsafe range, Handles length diff"),
+            Self::IndexValueLengthDiff => {
+                formatter.write_str("rebuild to get an unsafe range, IndexValue length diff")
+            }
             Self::InvalidMetadata { plan_id, detail } => {
                 write!(
                     formatter,
@@ -828,8 +837,6 @@ fn rebuild_point_ranges(
     rebuilt_range_info: &mut Option<String>,
 ) -> Result<(), PlanCacheRebuildError> {
     if let PointRangeRebuild::Constants(constants) = rebuild {
-        // A batch may read fewer distinct keys than it planned; Go keeps the
-        // repeats in the plan and its executor reads each key once.
         return rebuild_point_constants_into(constants, plan_id, context, ranges);
     }
     let original = ranges.clone();
@@ -990,15 +997,15 @@ fn update_inner_scan_ranges(
             .is_some_and(|plan| update_inner_scan_ranges(plan, ranges, range_info)),
         PhysicalPlan::TableReader(reader) => reader
             .table_plan
-            .as_deref_mut()
+            .as_mut()
             .is_some_and(|plan| update_inner_scan_ranges(plan, ranges, range_info)),
         PhysicalPlan::IndexReader(reader) => reader
             .index_plan
-            .as_deref_mut()
+            .as_mut()
             .is_some_and(|plan| update_inner_scan_ranges(plan, ranges, range_info)),
         PhysicalPlan::IndexLookUpReader(reader) => reader
             .index_plan
-            .as_deref_mut()
+            .as_mut()
             .is_some_and(|plan| update_inner_scan_ranges(plan, ranges, range_info)),
         _ => false,
     }
@@ -1052,31 +1059,31 @@ pub fn rebuild_ranges_for_cached_plan(
     bind_plan_expressions(plan, context)?;
     match &mut *plan {
         PhysicalPlan::CTE(cte) => {
-            rebuild_ranges_for_cached_plan(cte.seed_plan.as_mut(), context)?;
-            if let Some(recursive) = cte.recur_plan.as_deref_mut() {
+            rebuild_ranges_for_cached_plan(&mut cte.seed_plan, context)?;
+            if let Some(recursive) = cte.recur_plan.as_mut() {
                 rebuild_ranges_for_cached_plan(recursive, context)?;
             }
         }
         PhysicalPlan::TableScan(scan) => rebuild_table_scan(scan, context)?,
         PhysicalPlan::IndexScan(scan) => rebuild_index_scan(scan, context)?,
         PhysicalPlan::TableReader(reader) => {
-            if let Some(table_plan) = reader.table_plan.as_deref_mut() {
+            if let Some(table_plan) = reader.table_plan.as_mut() {
                 rebuild_ranges_for_cached_plan(table_plan, context)?;
             }
         }
         PhysicalPlan::IndexReader(reader) => {
-            if let Some(index_plan) = reader.index_plan.as_deref_mut() {
+            if let Some(index_plan) = reader.index_plan.as_mut() {
                 rebuild_ranges_for_cached_plan(index_plan, context)?;
             }
         }
         PhysicalPlan::IndexLookUpReader(reader) => {
-            if let Some(index_plan) = reader.index_plan.as_deref_mut() {
+            if let Some(index_plan) = reader.index_plan.as_mut() {
                 rebuild_index_plans_head(index_plan, context)?;
             }
             // Go reads a parameter's value at evaluation time; this port
             // binds it into the expression, so the table side's Selection
             // needs the new value as much as the index side's ranges do.
-            if let Some(table_plan) = reader.table_plan.as_deref_mut() {
+            if let Some(table_plan) = reader.table_plan.as_mut() {
                 bind_subtree_expressions(table_plan, context)?;
             }
         }
@@ -1128,6 +1135,20 @@ pub fn rebuild_ranges_for_cached_plan(
             let Some(rebuild) = batch.range_rebuild.as_mut() else {
                 return Ok(());
             };
+            // Go `PrunePartitionsAndValues` leaves in the plan only the keys
+            // it reads (`p.Handles = handles`, `p.IndexValues =
+            // filteredValues`), so a plan last run with fewer is not reused.
+            // An execution whose handles had no partition at all returns
+            // before that and leaves the plan as it was.
+            if let PointRangeRebuild::Constants(constants) = &*rebuild {
+                let none_had_a_partition = batch.partition_ids.as_ref().is_some_and(Vec::is_empty);
+                if !none_had_a_partition && batch.ranges.len() != constants.rows.len() {
+                    return Err(match constants.kind {
+                        PointKeyKind::IntHandle => PlanCacheRebuildError::HandlesLengthDiff,
+                        _ => PlanCacheRebuildError::IndexValueLengthDiff,
+                    });
+                }
+            }
             rebuild_point_ranges(
                 plan_id,
                 &mut batch.ranges,
@@ -1143,12 +1164,12 @@ pub fn rebuild_ranges_for_cached_plan(
             }
             // The final table plan's recheck Selection carries the same
             // parameters as the partials (`a = ? or b = 1`).
-            if let Some(table_plan) = reader.table_plan.as_deref_mut() {
+            if let Some(table_plan) = reader.table_plan.as_mut() {
                 bind_subtree_expressions(table_plan, context)?;
             }
         }
         PhysicalPlan::Dml(dml) => {
-            if let Some(select_plan) = dml.select_plan.as_deref_mut() {
+            if let Some(select_plan) = dml.select_plan.as_mut() {
                 rebuild_ranges_for_cached_plan(select_plan, context)?;
             }
         }
@@ -1225,15 +1246,15 @@ impl RebuildPlanForCache for PhysicalPlan {
 /// parameters name, written over the plan's own ranges (Go sets `x.Handle`
 /// / `x.IndexValues` in place). The ranges are only ever this rebuild's
 /// output, so a plan whose ranges already have the constants' shape is
-/// rewritten without building any; a batch that may drop repeated keys is
-/// built afresh.
+/// rewritten without building any; a batch over a handle, which may drop
+/// repeated keys, is built afresh.
 fn rebuild_point_constants_into(
     constants: &PointConstantsRebuild,
     plan_id: i32,
     context: &CachedPlanRebuildContext<'_>,
     ranges: &mut Ranges,
 ) -> Result<(), PlanCacheRebuildError> {
-    let in_place = !(constants.handle_batch && constants.rows.len() > 1)
+    let in_place = matches!(constants.kind, PointKeyKind::Single | PointKeyKind::UniqueIndex)
         && ranges.len() == constants.rows.len()
         && ranges.iter().zip(&constants.rows).all(|(range, row)| {
             range.low_val.len() == row.len() && range.high_val.len() == row.len() && range.collators.len() == row.len()
@@ -1245,7 +1266,7 @@ fn rebuild_point_constants_into(
     for (range, row) in ranges.iter_mut().zip(&constants.rows) {
         check_point_row(row, constants, plan_id)?;
         for (column, (part, field_type)) in row.iter().zip(&constants.field_types).enumerate() {
-            let value = point_key_part(part, field_type, constants, row.len(), context)?;
+            let value = point_key_part(part, field_type, constants, context)?;
             range.high_val[column] = value.clone();
             range.low_val[column] = value;
         }
@@ -1253,6 +1274,7 @@ fn rebuild_point_constants_into(
         range.low_exclude = false;
         range.high_exclude = false;
     }
+    ranges.retain(|range| constants.kind.keeps(&[], &range.low_val));
     Ok(())
 }
 
@@ -1277,7 +1299,6 @@ fn point_key_part(
     part: &PointKeyConstant,
     field_type: &tidb_parser_types::field_type::FieldType,
     constants: &PointConstantsRebuild,
-    row_len: usize,
     context: &CachedPlanRebuildContext<'_>,
 ) -> Result<Datum, PlanCacheRebuildError> {
     let Some(order) = part.marker else {
@@ -1288,8 +1309,12 @@ fn point_key_part(
         .get(order)
         .ok_or(PlanCacheRebuildError::MissingParameter(order as i64))?;
     let value = context.convert_constant_to_datum(field_type, parameter)?;
-    Ok(match (constants.handle_batch, value) {
-        (true, Datum::UInt(handle)) if row_len == 1 => Datum::Int(handle as i64),
+    // Only a batch over an index names a NULL; an integer handle is none.
+    if value.is_null() && matches!(constants.kind, PointKeyKind::Single | PointKeyKind::IntHandle) {
+        return Err(PlanCacheRebuildError::ConstantChanged);
+    }
+    Ok(match (constants.kind, value) {
+        (PointKeyKind::IntHandle, Datum::UInt(handle)) => Datum::Int(handle as i64),
         (_, value) => value,
     })
 }
@@ -1305,12 +1330,11 @@ fn rebuild_point_constants(
         check_point_row(row, constants, plan_id)?;
         let mut key = Vec::with_capacity(row.len());
         for (part, field_type) in row.iter().zip(&constants.field_types) {
-            key.push(point_key_part(part, field_type, constants, row.len(), context)?);
+            key.push(point_key_part(part, field_type, constants, context)?);
         }
-        if constants.handle_batch && keys.contains(&key) {
-            continue;
+        if constants.kind.keeps(&keys, &key) {
+            keys.push(key);
         }
-        keys.push(key);
     }
     Ok(keys
         .into_iter()

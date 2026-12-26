@@ -25,7 +25,7 @@
 //! | [`PlanBuilder::extract_agg_funcs_in_exprs`] | `extractAggFuncsInExprs` (:2982) |
 //! | [`PlanBuilder::extract_agg_funcs_in_select_fields`] | `extractAggFuncsInSelectFields` (:2996) |
 //! | [`PlanBuilder::extract_agg_funcs_in_by_items`] | `extractAggFuncsInByItems` (:3011) |
-//! | [`PlanBuilder::extract_correlated_agg_funcs`] | `extractCorrelatedAggFuncs` (:3021) |
+//! | `belongs_to_the_current_block` | `extractCorrelatedAggFuncs` (:3021) |
 //! | [`PlanBuilder::resolve_correlated_aggregates`] | `resolveCorrelatedAggregates` (:3306) + `correlatedAggregateResolver` (:3137-3305) |
 //! | [`resolve_from_select_fields`] | `resolveFromSelectFields` (:2607) |
 //! | [`DistinctFields::check_order_by`] | `checkOrderByInDistinct` |
@@ -93,7 +93,7 @@
 //!   (`extractCorrelatedAggFuncs`, `:3030`) needs the plan-carrying rewrite,
 //!   which is [`super::PlanBuilder::expression_rewriter`]'s seam and not
 //!   [`super::PlanBuilder::rewrite_scalar`]'s.
-//!   [`PlanBuilder::extract_correlated_agg_funcs`] therefore decides
+//!   `belongs_to_the_current_block` therefore decides
 //!   correlation SYNTACTICALLY: an aggregate every one of whose column
 //!   arguments fails to resolve in the current scope but resolves in an outer
 //!   one is correlated, which is Go's `len(corCols) > 0 && len(cols) == 0`
@@ -118,7 +118,7 @@ use super::{
     find_field_name, hide_rewrite_columns, snapshot_schema_and_names, PlanBuilder, ProjectionField,
 };
 use crate::expression_rewriter::ClauseCode;
-use tidb_planner_core_operator_logicalop::aggregation::LogicalAggregation;
+use tidb_planner_core_operator_logicalop::aggregation::{build_distinct_for_schema, LogicalAggregation};
 use tidb_planner_core_rule::flags;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
 use tidb_planner_core_base::PlanError;
@@ -260,50 +260,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         found
     }
 
-    /// Go `extractCorrelatedAggFuncs(ctx, p, aggFuncs)`
-    /// (`logical_plan_builder.go:3021`): the aggregates whose arguments read
-    /// ONLY outer columns, which therefore belong to the outer query block.
-    ///
-    /// Go's test is `len(corCols) > 0 && len(cols) == 0` over the BUILT
-    /// arguments. See this module's narrowing for why the same test is made
-    /// against the two name scopes rather than against a built plan.
-    #[must_use]
-    pub fn extract_correlated_agg_funcs(
-        &self,
-        agg_funcs: &[Expr],
-        names: &[FieldName],
-    ) -> Vec<usize> {
-        // "If decorrelation is disabled, don't extract correlated aggregates"
-        // (`:3035`).
-        if self.no_decorrelate {
-            return Vec::new();
-        }
-        let mut outer = Vec::new();
-        for (position, agg) in agg_funcs.iter().enumerate() {
-            let mut has_inner = false;
-            let mut has_outer = false;
-            walk_exprs(agg, &mut |node| {
-                let Expr::Column(path) = node else {
-                    return false;
-                };
-                if find_field_name(names, path).is_some() {
-                    has_inner = true;
-                } else if self
-                    .outer_names
-                    .iter()
-                    .any(|scope| find_field_name(scope, path).is_some())
-                {
-                    has_outer = true;
-                }
-                true
-            });
-            if has_outer && !has_inner {
-                outer.push(position);
-            }
-        }
-        outer
-    }
-
     /// Go `resolveCorrelatedAggregates(ctx, sel, p)`
     /// (`logical_plan_builder.go:3306`), over `correlatedAggregateResolver`
     /// (`:3137-3305`).
@@ -334,19 +290,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         outer_schema: &std::sync::Arc<Schema>,
     ) -> Result<Vec<Expr>, PlanError> {
         let mut lifted = Vec::new();
-        let mut clauses: Vec<&mut Expr> = Vec::new();
         // Go visits the select list, then HAVING, then ORDER BY, in that
         // order; the marker indices below follow it.
-        let mut field_exprs: Vec<Expr> = fields.iter().map(|field| field.expr.clone()).collect();
-        for expr in &mut field_exprs {
-            clauses.push(expr);
-        }
-        if let Some(having) = having {
-            clauses.push(having);
-        }
-        for item in order_by.iter_mut() {
-            clauses.push(&mut item.expr);
-        }
+        let clauses = fields
+            .iter_mut()
+            .map(|field| &mut field.expr)
+            .chain(having)
+            .chain(order_by.iter_mut().map(|item| &mut item.expr));
 
         // Markers number `correlatedAggMapper` slots across the statement.
         let slot_base = self.correlated_agg_columns.len();
@@ -384,9 +334,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if let Some(error) = error_slot {
             return Err(error);
         }
-        for (index, expr) in field_exprs.into_iter().enumerate() {
-            fields[index].expr = expr;
-        }
 
         // `:3350` each lifted aggregate becomes an auxiliary select field, and
         // its marker index is the position in `correlated_agg_columns` the
@@ -396,6 +343,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             let position = fields.len();
             fields.push(ProjectionField {
                 default_name: None,
+                auxiliary_col_in_agg: false,
                 window_spec_column: false,
                 expr: agg.clone(),
                 column_reference: false,
@@ -663,6 +611,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     }
 }
 
+/// Whether Go `toColumn` looks no further out than `names` for `path`: a name
+/// matches, or several do, which is the error the block's own rewrite raises.
+fn name_ends_search(names: &[FieldName], path: &[tidb_ast::Name]) -> bool {
+    !matches!(find_field_name(names, path), Ok(None))
+}
+
 /// Go `extractCorrelatedAggFuncs`' test at every level up to the current
 /// block: the aggregate belongs to the innermost block that owns a column its
 /// ARGUMENTS read, by SQL's innermost-first rule. That is the current one,
@@ -691,7 +645,7 @@ fn belongs_to_the_current_block(
             let Expr::Column(path) = inner else {
                 return false;
             };
-            let resolves = |names: &std::sync::Arc<Vec<FieldName>>| find_field_name(names, path).is_some();
+            let resolves = |names: &std::sync::Arc<Vec<FieldName>>| name_ends_search(names, path);
             if nested.iter().any(resolves) {
                 reads_no_nested = false;
             } else if resolves(current) {
@@ -771,7 +725,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     // node is resolved against the source only.
                     return false;
                 };
-                let in_source = find_field_name(names, path).is_some();
+                let source = find_field_name(names, path);
+                let in_source = matches!(source, Ok(Some(_)));
                 if in_source && !top_level {
                     return true;
                 }
@@ -800,6 +755,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     return true;
                 }
                 let Some(index) = index else {
+                    // Go keeps `FindFieldName`'s error when the select list
+                    // does not name the column either.
+                    if source.is_err() {
+                        error = Some(PlanError::from(super::ambiguous_column(&tidb_mysql::to_lowercase(&path.join(".")))));
+                    }
                     return true;
                 };
                 let field = &fields[index];
@@ -1116,8 +1076,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             }
             if let Some(separator) = separator {
                 let mut field_type = FieldType::parser(FieldTypeCode::VarString);
-                field_type.set_charset_name(separator.charset.clone());
-                field_type.set_collation_name(separator.collation.clone());
+                field_type.set_charset_name(separator.charset.as_str());
+                field_type.set_collation_name(separator.collation.as_str());
                 built_args.push(Expression::Constant(tidb_expr::constant::Constant::new(
                     tidb_datatype::Datum::new_string_datum(separator.value.as_bytes()),
                     field_type,
@@ -1272,62 +1232,17 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// `length` is `oldLen` — the select list WITHOUT the auxiliary ORDER BY /
     /// HAVING columns — so `select distinct a from t order by b` de-duplicates
     /// on `a` alone while `b` still reaches the sort.
-    ///
-    /// A survey of the crate confirmed nothing prior to this batch built one:
-    /// 6a's `build_select` refuses `DISTINCT` with this exact Go symbol, and
-    /// `tidb-executor`'s driver de-duplicates ROWS at execution rather than
-    /// building an operator. So this is written here rather than reused.
-    ///
-    /// # Errors
-    ///
-    /// The `firstrow()` type-inference error.
-    pub fn build_distinct(
-        &mut self,
-        child: LogicalPlan,
-        length: usize,
-    ) -> Result<LogicalPlan, PlanError> {
+    pub fn build_distinct(&mut self, child: LogicalPlan, length: usize) -> LogicalPlan {
         self.opt_flag |= flags::BUILD_KEY_INFO | flags::PUSH_DOWN_AGG;
         // Go: "flag it if cte contain distinct".
         self.mark_cte_recursive_forbidden_operator();
-        let (schema, names) = snapshot_schema_and_names(&child);
-
-        let group_by_items = schema
-            .columns
-            .iter()
-            .take(length)
-            .cloned()
-            .map(Expression::Column)
-            .collect();
-        let mut descriptors = Vec::with_capacity(schema.columns.len());
-        let mut columns = Vec::with_capacity(schema.columns.len());
-        for column in &schema.columns {
-            let descriptor = AggFuncDesc::new(
-                self.ctx,
-                agg_names::FIRST_ROW,
-                [Expression::Column(column.clone())],
-                false,
-            )
-            .map_err(|error| PlanError::internal(format!("{error}")))?;
-            // "Distinct will be rewritten as first_row, we reset the type here
-            // since the return type of first_row is not always the same as the
-            // column arg of first_row." (`:1994`)
-            let mut output = column.clone();
-            output.ret_type = Some(tidb_datatype::SharedFieldType::new(descriptor.ret_type().clone()));
-            columns.push(output);
-            descriptors.push(descriptor);
-        }
-
-        let mut aggregation = LogicalAggregation::new(
-            self.base(LogicalAggregation::TYPE),
-            descriptors,
-            group_by_items,
-        );
+        let output = child.schema_or_empty().clone();
+        let names = child.output_names_shared().cloned();
+        let keys = output.columns[..length.min(output.len())].to_vec();
+        let mut aggregation = build_distinct_for_schema(self.plan_ids, child, output, names, keys);
         aggregation.prefer_agg_type = self.hints.prefer_agg_type;
         aggregation.prefer_agg_to_cop = self.hints.prefer_agg_to_cop;
-        aggregation.base.set_children(vec![child]);
-        aggregation.base.base.set_schema(Some(Schema::new(columns)));
-        aggregation.base.base.set_output_names_shared(Some(names));
-        Ok(LogicalPlan::Aggregation(Box::new(aggregation)))
+        LogicalPlan::Aggregation(Box::new(aggregation))
     }
 }
 

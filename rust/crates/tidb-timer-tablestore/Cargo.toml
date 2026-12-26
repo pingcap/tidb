@@ -11,12 +11,16 @@ description = "TiDB pkg/timer/tablestore: the system-table timer store and its e
 workspace = true
 
 [dependencies]
+tidb-gocontext = { path = "../tidb-gocontext" }
+tidb-util = { path = "../tidb-util" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-timer = { path = "../tidb-timer" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-timeutil = { path = "../tidb-timeutil" }
 chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-log = { path = "../tidb-log" }
 tidb-pd-client = { path = "../tidb-pd-client" }

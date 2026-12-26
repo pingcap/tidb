@@ -8,13 +8,14 @@ repository.workspace = true
 description = "Go pkg/objstore: storage URL parsing, the storage interface, and the local, memory and cloud storages (Rust rewrite)."
 
 [dependencies]
+tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-go-httpproxy = { path = "../tidb-go-httpproxy" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-ast = { path = "../tidb-ast" }
-base64 = { workspace = true }
 sha2 = { workspace = true }
 tidb-go-url = { path = "../tidb-go-url" }
+tidb-objstore-endpoint = { path = "../tidb-objstore-endpoint" }
 tidb-objstore-s3like = { path = "../tidb-objstore-s3like" }
 tidb-proto = { path = "../tidb-proto" }
 tidb-aws-sdk = { path = "../tidb-aws-sdk" }
@@ -55,6 +56,9 @@ tempfile = { workspace = true }
 tidb-dev-unify = { path = "../tidb-dev-unify" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count"] }
+tidb-intest = { path = "../tidb-intest", features = ["intest"] }
+tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }
+tidb-tracing = { path = "../tidb-tracing", features = ["intest"] }
 # end dev-unify
 
 [lints]

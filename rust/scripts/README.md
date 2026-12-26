@@ -25,8 +25,7 @@ monitor). Live transaction/DistSQL cases run under `tidb-distsql` through the
 `run-realtikv-*.sh` runners, which own cluster setup and cleanup; shared
 fixtures stay under `difftests/transaction-tests/fixtures`.
 
-Go cases and fixtures are the correctness reference. Do not add source-shape,
-call-count, file-size or historical test-count gates. Gate test-only modules
+Go cases and fixtures are the correctness reference. Gate test-only modules
 at their parent declaration so server builds do not load them. Unicode
 runtime tests use the checked-in Go fixture; when maintaining its table, run
 from the repository root:
@@ -46,6 +45,28 @@ it. The method is the `tidb-rust-go-audit` skill in `.agents/skills`.
 fail most and cost least: the audits below, the parser's suites, the parser
 compared with Go master's (`difftests/compare-parsers.py`) and the branch's new
 tests under the NextGen kernel. Run it before the gate.
+
+Five checks compare the source with Go's; each has a baseline in
+`docs/parity/` that may only shrink. `go-shape-audit.py`: a Rust function much
+longer than its Go function, one that merges several, a Go function ported twice.
+`go-copy-audit.py`: code, helpers, messages and types written more than once, and
+ports that Go calls and Rust does not. `go-metric-audit.py`: metric families Go
+has and Rust lacks. `go-log-audit.py`: Go's log messages, and the names of its recovered panics, Rust
+lacks. `go-unported-audit.py`: Go functions and tests whose names no Rust source
+mentions; `--list REGEX --texts` is the best place to look for missing behaviour.
+`go-idle-ports.py` prints each port nothing calls beside Go's callers.
+
+With a Go master server and a Rust server running, `difftests/` compares them:
+
+| Script | Compares |
+| --- | --- |
+| `compare-statements.py` | rows, plans, errors, warnings and (`--ru`) request units, statement by statement; the corpus is `corpus/statements/` |
+| `compare-plans.py` | random queries: plans and rows |
+| `compare-metrics.py` | what each statement does to `/metrics` (`corpus/metrics/`); `--present`: the families and labels only one server has |
+| `compare-sysvars.py` | every system variable set to its own and to given values |
+
+`difftests/record-go-answers.py` records what Go's test kit answers, classic and
+NextGen, in the form the `go_answers!` tests of tidb-session read.
 
 `go-name-audit.py` lists Rust items whose names do not follow their Go
 counterparts.
@@ -97,9 +118,8 @@ leader transfer and blocked shutdown pass together.
 ## The vendored client
 
 `sync-tikv-client-rs.sh` replaces `third_party/tikv-client-rs` with
-`ngaut/client-rust` master (plus any `third_party/patches/tikv-client-rs`;
-there are none since 2026-12-01: the copy equals upstream 9b662cb) and
-regenerates its protobuf bindings (libprotoc 36.2). A client change is made
+`ngaut/client-rust` master and regenerates its protobuf bindings; the copy
+carries no local patches. A client change is made
 upstream first (push to `ngaut/client-rust` master), then synced; an edit made
 only in the tracked copy is lost on the next sync. Name the synced commit in
 the commit message.

@@ -19,6 +19,8 @@
 //! (`DeleteTiFlashPlacementRules`) and the replica poller's group config
 //! (`SetTiFlashGroupConfig`).
 
+use tidb_kv::driver::tikv_store::block_on_pd;
+use crate::info_syncer::{get_tiflash_stores_stat, tiflash_replica_manager};
 use std::sync::{Arc, PoisonError};
 use tidb_goruntime::sync::Mutex;
 
@@ -71,13 +73,13 @@ pub trait TiFlashReplicaManager: Send + Sync {
         replica_count: u64,
         tiflash_stores: &[pd_http::StoreInfo],
     ) -> Result<(f64, f64), String> {
-        let security = self.security();
+        let (security, keyspace_id) = (self.security(), self.keyspace_id());
         calculate_tiflash_progress(
             self.get_region_count_from_pd(table_id),
             table_id,
             replica_count,
             tiflash_stores,
-            |addr| collect_tiflash_status(&security, addr, self.keyspace_id(), table_id),
+            |addr| collect_tiflash_status(&security, addr, keyspace_id, table_id),
         )
     }
     /// Go `SetMockTiFlash`'s type assertion: only the mock manager takes a
@@ -87,6 +89,7 @@ pub trait TiFlashReplicaManager: Send + Sync {
     fn security(&self) -> tidb_pd_client::ClusterSecurity {
         tidb_pd_client::ClusterSecurity::default()
     }
+
 }
 
 /// Go `tiflashProgressCache` with the four methods both of Go's managers
@@ -156,20 +159,16 @@ impl TiFlashReplicaManagerCtx {
     }
 }
 
-fn block_on<T: Send>(request: impl std::future::Future<Output = tikv_client::Result<T>> + Send) -> Result<T, String> {
-    tidb_store_driver_txn::cluster_http::block_on_pd_http(request)
-}
-
 impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
     fn set_tiflash_group_config(&self) -> Result<(), String> {
-        let group_config = block_on(
+        let group_config = block_on_pd(
             self.pd_http_client
                 .get_placement_rule_group_by_id(tidb_placement::TIFLASH_RULE_GROUP_ID),
         )?;
         if group_config.index == tidb_placement::RULE_INDEX_TIFLASH && !group_config.r#override {
             return Ok(());
         }
-        block_on(self.pd_http_client.set_placement_rule_group(&pd_http::RuleGroup {
+        block_on_pd(self.pd_http_client.set_placement_rule_group(&pd_http::RuleGroup {
             id: tidb_placement::TIFLASH_RULE_GROUP_ID.to_owned(),
             index: tidb_placement::RULE_INDEX_TIFLASH,
             r#override: false,
@@ -182,9 +181,9 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
         self.set_tiflash_group_config()?;
         let rule = &tiflash_keyspace::encode_rule(self.codec.as_ref(), rule);
         if rule.count == 0 {
-            return block_on(self.pd_http_client.delete_placement_rule(&rule.group_id, &rule.id));
+            return block_on_pd(self.pd_http_client.delete_placement_rule(&rule.group_id, &rule.id));
         }
-        block_on(self.pd_http_client.set_placement_rule(rule))
+        block_on_pd(self.pd_http_client.set_placement_rule(rule))
     }
 
     /// Go `doSetPlacementRuleBatch`: the group config, then one batch where
@@ -203,11 +202,11 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
                 delete_by_id_prefix: false,
             })
             .collect();
-        block_on(self.pd_http_client.set_placement_rule_in_batch(&rule_ops))
+        block_on_pd(self.pd_http_client.set_placement_rule_in_batch(&rule_ops))
     }
 
     fn get_placement_rule(&self, table_id: i64) -> Result<pd_http::Rule, String> {
-        block_on(
+        block_on_pd(
             self.pd_http_client
                 .get_placement_rule(tidb_placement::TIFLASH_RULE_GROUP_ID, &tiflash_keyspace::rule_id(self.codec.as_ref(), table_id)),
         )
@@ -221,10 +220,10 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
             .iter()
             .map(|&table_id| {
                 let (start, end) = tiflash_keyspace::region_range(self.codec.as_ref(), table_id);
-                pd_http::new_key_range(start, end)
+                pd_http::KeyRange::new(start, end)
             })
             .collect();
-        block_on(self.pd_http_client.accelerate_schedule_in_batch(&key_ranges))
+        block_on_pd(self.pd_http_client.accelerate_schedule_in_batch(&key_ranges))
     }
 
     fn update_tiflash_progress_cache(&self, table_id: i64, progress: f64) {
@@ -244,7 +243,7 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
     }
 
     fn get_stores_stat(&self) -> Result<pd_http::StoresInfo, String> {
-        block_on(self.pd_http_client.get_stores())
+        block_on_pd(self.pd_http_client.get_stores())
     }
 
     fn sync_tiflash_table_schema(&self, table_id: i64, stores: &[pd_http::StoreInfo]) -> Result<(), String> {
@@ -256,9 +255,9 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
 
     fn get_region_count_from_pd(&self, table_id: i64) -> Result<i64, String> {
         let (start, end) = tiflash_keyspace::region_range(self.codec.as_ref(), table_id);
-        block_on(
+        block_on_pd(
             self.pd_http_client
-                .get_region_status_by_key_range(&pd_http::new_key_range(start, end), true),
+                .get_region_status_by_key_range(&pd_http::KeyRange::new(start, end), true),
         )
         .map(|stats| stats.count)
     }
@@ -270,6 +269,8 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
     fn security(&self) -> tidb_pd_client::ClusterSecurity {
         self.security.clone()
     }
+
+
 }
 
 /// Go `mockTiFlashTableInfo`: the regions TiFlash has synced for one table,
@@ -895,6 +896,74 @@ pub fn collect_columnar_status(
 }
 
 pub use tidb_util_engine::{is_tiflash_http_resp, is_tiflash_write_http_resp};
+/// The loop Go's `calculateColumnarProgressWithCtx` and
+/// `CalculateColumnarIndexProgress` share: the `ready_of` count of every
+/// TiKV store over their total, a failed store an error unless it is a
+/// tombstone.
+fn columnar_progress(
+    table_id: i64,
+    index_id: Option<i64>,
+    tikv_stores: &[pd_http::StoreInfo],
+    ready_of: &dyn Fn(&ColumnarStatusResp, &pd_http::StoreInfo) -> Result<u64, String>,
+) -> Result<f64, String> {
+    let manager = tiflash_replica_manager();
+    let (security, keyspace_id) = (manager.security(), manager.keyspace_id());
+    let mut ready = 0;
+    let mut total = 0;
+    for store_stat in tikv_stores {
+        let addr = &store_stat.store.status_address;
+        let Ok(columnar_status) = collect_columnar_status(&security, addr, keyspace_id, table_id, index_id) else {
+            tidb_logutil::bg_logger().error(
+                "Fail to get columnar status from TiKV.",
+                &[
+                    Field::new("tableID", Value::I64(table_id)),
+                    Field::new("addr", Value::Str(addr.clone())),
+                ],
+            );
+            // If the store is not tombstone, return error
+            if store_stat.store.state_name != "Tombstone" {
+                return Err(format!(
+                    "Failed to get columnar status from TiKV, store {addr} is {}",
+                    store_stat.store.state_name
+                ));
+            }
+            continue;
+        };
+        ready += ready_of(&columnar_status, store_stat)?;
+        total += columnar_status.total;
+    }
+    if total == 0 {
+        return Ok(0.0);
+    }
+    Ok(ready as f64 / total as f64)
+}
+
+/// Go `infosync.CalculateColumnarProgress` calculates columnar progress.
+pub fn calculate_columnar_progress(table_id: i64, tikv_stores: &[pd_http::StoreInfo]) -> Result<f64, String> {
+    columnar_progress(table_id, None, tikv_stores, &|status, _| Ok(status.ready))
+}
+
+/// Go `infosync.CalculateColumnarIndexProgress` calculates columnar index
+/// progress.
+pub fn calculate_columnar_index_progress(
+    table_id: i64,
+    index_id: i64,
+    columnar_index_type: tidb_model::ColumnarIndexType,
+    tikv_stores: &[pd_http::StoreInfo],
+) -> Result<f64, String> {
+    columnar_progress(table_id, Some(index_id), tikv_stores, &|status, store_stat| {
+        if columnar_index_type == tidb_model::ColumnarIndexType::FULLTEXT {
+            if !status.has_fts_index_ready {
+                return Err(format!(
+                    "fts-index-ready not found in TiKV columnar_status response from {} (store {}); please check TiKV version",
+                    store_stat.store.status_address, store_stat.store.id
+                ));
+            }
+            return Ok(status.fts_index_ready);
+        }
+        Ok(status.vector_index_ready)
+    })
+}
 
 /// Go `helper.ComputeTiFlashStatus`: a count line followed by
 /// space-separated region IDs.
@@ -1031,15 +1100,199 @@ pub fn calculate_tiflash_progress(
     Ok((full_replica_progress, one_replica_progress))
 }
 
+/// Go `infosync.GetTiFlashProgressStores`: the TiFlash write stores and the
+/// TiKV stores, TiFlash compute nodes left out.
+///
+/// # Errors
+/// PD's error.
+pub fn get_tiflash_progress_stores(
+) -> Result<(Vec<pd_http::StoreInfo>, Vec<pd_http::StoreInfo>), String> {
+    let stats = get_tiflash_stores_stat()?;
+    let (mut tiflash_stores, mut tikv_stores) = (Vec::new(), Vec::new());
+    for store in stats.stores {
+        if tidb_util_engine::is_tiflash_http_resp(&store.store) {
+            if tidb_util_engine::is_tiflash_write_http_resp(&store.store) {
+                tiflash_stores.push(store);
+            }
+            continue;
+        }
+        tikv_stores.push(store);
+    }
+    Ok((tiflash_stores, tikv_stores))
+}
+
+/// Go `infosync.MustGetTiFlashProgress`: the cached progress, or the
+/// lower of the TiFlash progress (with TiFlash stores) and the columnar
+/// progress (with TiKV stores), cached.
+///
+/// # Errors
+/// The calculation's error.
+pub fn must_get_tiflash_progress(
+    table_id: i64,
+    replica_count: u64,
+    tiflash_stores: &[pd_http::StoreInfo],
+    tikv_stores: &[pd_http::StoreInfo],
+) -> Result<f64, String> {
+    let manager = tiflash_replica_manager();
+    if let Some(progress) = manager.get_tiflash_progress_from_cache(table_id) {
+        return Ok(progress);
+    }
+    let mut tiflash_progress = 1.0;
+    let mut columnar_progress = 1.0;
+    if !tiflash_stores.is_empty() {
+        tiflash_progress = manager
+            .calculate_tiflash_progress(table_id, replica_count, tiflash_stores)?
+            .0;
+    }
+    if !tikv_stores.is_empty() {
+        columnar_progress = calculate_columnar_progress(table_id, tikv_stores)?;
+    }
+    let progress = f64::min(tiflash_progress, columnar_progress);
+    manager.update_tiflash_progress_cache(table_id, progress);
+    Ok(progress)
+}
+
+/// Go `infosync.MustGetTiFlashProgressWithCircuitBreaker`:
+/// [`must_get_tiflash_progress`] bounded by `cse.columnar-collect-timeout`,
+/// with whether that timeout passed (the progress is 1 then). The stores are
+/// read on a thread of their own, so a store that does not answer cannot hold
+/// the caller.
+///
+/// # Errors
+/// The calculation's error.
+pub fn must_get_tiflash_progress_with_circuit_breaker(
+    table_id: i64,
+    replica_count: u64,
+    tiflash_stores: &Arc<Vec<pd_http::StoreInfo>>,
+    tikv_stores: &Arc<Vec<pd_http::StoreInfo>>,
+) -> Result<(f64, bool), String> {
+    let nanos = tidb_config::config_tree::config::get_global_config().cse.columnar_collect_timeout;
+    if nanos <= 0 {
+        return Ok((1.0, true));
+    }
+    if let Some(progress) = get_tiflash_progress_from_cache(table_id) {
+        return Ok((progress, false));
+    }
+    let (tiflash_stores, tikv_stores) = (Arc::clone(tiflash_stores), Arc::clone(tikv_stores));
+    let (done_tx, done_rx) = tidb_goruntime::chan::bounded(1);
+    tidb_goruntime::go::spawn_os_thread(move || {
+        let _ = done_tx.send(must_get_tiflash_progress(table_id, replica_count, &tiflash_stores, &tikv_stores));
+    });
+    match done_rx.recv_timeout(std::time::Duration::from_nanos(nanos.unsigned_abs())) {
+        Ok(progress) => Ok((progress?, false)),
+        Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => Ok((1.0, true)),
+        Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected) => {
+            Err("the TiFlash progress calculation panicked".to_owned())
+        }
+    }
+}
+
+/// Go `infosync.UpdateTiFlashProgressCache`.
+pub fn update_tiflash_progress_cache(table_id: i64, progress: f64) {
+    tiflash_replica_manager().update_tiflash_progress_cache(table_id, progress);
+}
+
+/// Go `infosync.GetTiFlashProgressFromCache`.
+pub fn get_tiflash_progress_from_cache(table_id: i64) -> Option<f64> {
+    tiflash_replica_manager().get_tiflash_progress_from_cache(table_id)
+}
+
+/// Go `infosync.DeleteTiFlashProgressFromCache`.
+pub fn delete_tiflash_progress_from_cache(table_id: i64) {
+    tiflash_replica_manager().delete_tiflash_progress_from_cache(table_id);
+}
+
+/// Go `infosync.CleanTiFlashProgressCache`.
+pub fn clean_tiflash_progress_cache() {
+    tiflash_replica_manager().clean_tiflash_progress_cache();
+}
+
+/// Go `infosync.DeleteTiFlashTableSyncProgress`: drops the cached progress
+/// of the table, or of each of its partitions.
+pub fn delete_tiflash_table_sync_progress(table_info: &tidb_model::table_info::TableInfo) {
+    let manager = tiflash_replica_manager();
+    if let Some(pi) = table_info.get_partition_info() {
+        for p in pi.read().definitions.snapshot() {
+            manager.delete_tiflash_progress_from_cache(p.id);
+        }
+    } else {
+        manager.delete_tiflash_progress_from_cache(table_info.id);
+    }
+}
+
+/// Go `infosync.SetTiFlashGroupConfig`.
+pub fn set_tiflash_group_config() -> Result<(), String> {
+    info("SetTiFlashGroupConfig", &[]);
+    tiflash_replica_manager().set_tiflash_group_config()
+}
+
+/// Go `infosync.ConfigureTiFlashPDForTable`.
+pub fn configure_tiflash_pd_for_table(id: i64, count: u64, location_labels: &[String]) -> Result<(), String> {
+    if !tiflash_enabled() {
+        return Ok(());
+    }
+    info(
+        "ConfigureTiFlashPDForTable",
+        &[Field::new("tableID", Value::I64(id)), Field::new("count", Value::U64(count))],
+    );
+    tiflash_replica_manager().set_placement_rule(&make_new_rule(id, count, location_labels))
+}
+
+/// Go `infosync.ConfigureTiFlashPDForPartitions`: one rule per partition in
+/// one batch, then, when `accel`, the accelerated scheduling of them.
+pub fn configure_tiflash_pd_for_partitions(
+    accel: bool,
+    partition_ids: &[i64],
+    count: u64,
+    location_labels: &[String],
+    table_id: i64,
+) -> Result<(), String> {
+    if !tiflash_enabled() {
+        return Ok(());
+    }
+    let rules: Vec<_> = partition_ids
+        .iter()
+        .map(|&id| {
+            info(
+                "ConfigureTiFlashPDForPartitions",
+                &[
+                    Field::new("tableID", Value::I64(table_id)),
+                    Field::new("partID", Value::I64(id)),
+                    Field::new("accel", Value::Bool(accel)),
+                    Field::new("count", Value::U64(count)),
+                ],
+            );
+            make_new_rule(id, count, location_labels)
+        })
+        .collect();
+    let manager = tiflash_replica_manager();
+    manager.set_placement_rule_batch(&rules)?;
+    if accel {
+        manager.post_accelerate_schedule_batch(partition_ids)?;
+    }
+    Ok(())
+}
+
+/// Go `infosync.DeleteTiFlashPlacementRules`: a zero-count rule per table,
+/// which the batch deletes.
+pub fn delete_tiflash_placement_rules(physical_table_ids: &[i64]) -> Result<(), String> {
+    info("DeleteTiFlashPlacementRules", &[]);
+    let rules: Vec<_> = physical_table_ids
+        .iter()
+        .map(|&id| make_new_rule(id, 0, &[]))
+        .collect();
+    tiflash_replica_manager().set_placement_rule_batch(&rules)
+}
+
 /// Go `MakeRuleID`: the rule ID for TiFlash with the given table ID.
 pub fn make_rule_id(id: i64) -> String {
     format!("table-{id}-r")
 }
 
 /// Go `MakeNewRule` (over `makeBaseRule`): the TiFlash learner rule of one
-/// physical table. The raw keys are the record range; the classic (API V1)
-/// codec's `EncodeRange` leaves them as they are, and the rule's JSON carries
-/// them memcomparable-encoded in hex.
+/// physical table. The raw keys are the record range, which the manager's
+/// [`tiflash_keyspace::encode_rule`] puts in its keyspace; the rule's JSON carries them
+/// memcomparable-encoded in hex.
 pub fn make_new_rule(id: i64, count: u64, location_labels: &[String]) -> pd_http::Rule {
     pd_http::Rule {
         group_id: tidb_placement::TIFLASH_RULE_GROUP_ID.to_owned(),
@@ -1062,12 +1315,11 @@ pub fn make_new_rule(id: i64, count: u64, location_labels: &[String]) -> pd_http
 
 /// The record range of `table_id` as PD's region APIs take it:
 /// `EncodeRegionRange` over `GenTableRecordPrefix` .. `EncodeTablePrefix(id+1)`.
-pub fn table_region_range(table_id: i64) -> (Vec<u8>, Vec<u8>) {
-    let mut start = Vec::new();
-    let mut end = Vec::new();
-    tidb_codec::encode_bytes(&mut start, &tidb_tablecodec::table_key::gen_table_record_prefix(table_id));
-    tidb_codec::encode_bytes(&mut end, &tidb_tablecodec::table_key::encode_table_prefix(table_id + 1));
-    (start, end)
+pub(crate) fn tiflash_region_range(codec: tikv_client::request::Keyspace, table_id: i64) -> (Vec<u8>, Vec<u8>) {
+    codec.encode_region_range(
+        &tidb_tablecodec::table_key::gen_table_record_prefix(table_id),
+        &tidb_tablecodec::table_key::encode_table_prefix(table_id + 1),
+    )
 }
 
 #[cfg(test)]
@@ -1097,6 +1349,48 @@ mod tests {
     }
 
     use super::*;
+
+    /// Go `info_test.go`'s `circuitBreakerReturnsOnTimeout`: a store that
+    /// never answers holds the caller for the collect timeout only.
+    #[test]
+    fn the_progress_circuit_breaker_returns_on_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut silent = pd_http::StoreInfo::default();
+        silent.store.id = 1;
+        silent.store.status_address = listener.local_addr().unwrap().to_string();
+        silent.store.state_name = "Up".to_owned();
+        let restore = tidb_config::config_tree::config::restore_func();
+        tidb_config::config_tree::config::update_global(|config| {
+            config.cse.columnar_collect_timeout = 50_000_000;
+        });
+        let answer =
+            must_get_tiflash_progress_with_circuit_breaker(1024, 1, &Arc::default(), &Arc::new(vec![silent]));
+        restore();
+        assert_eq!(answer, Ok((1.0, true)));
+    }
+
+    /// Go `encodeRule`, `encodeRuleID` and `GetRegionCountFromPD`'s range:
+    /// bare under API V1, in the store's keyspace under API V2.
+    #[test]
+    fn a_keyspaces_rules_and_ranges_carry_the_keyspace() {
+        use tikv_client::request::Keyspace;
+        let rule = make_new_rule(100, 1, &[]);
+        let v1 = tiflash_keyspace::encode_rule(None, &rule);
+        assert_eq!((v1.id.as_str(), &v1.start_key, &v1.end_key), ("table-100-r", &rule.start_key, &rule.end_key));
+
+        let codec = Keyspace::try_enable(42).unwrap();
+        let api = tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, 42).unwrap();
+        let v2 = tiflash_keyspace::encode_rule(Some(&api), &rule);
+        assert_eq!(v2.id, "keyspace-42-table-100-r");
+        assert_eq!(v2.start_key, [&[b'x', 0, 0, 42][..], &rule.start_key].concat());
+        assert_eq!(v2.end_key, [&[b'x', 0, 0, 42][..], &rule.end_key].concat());
+
+        let mut start = Vec::new();
+        tidb_codec::encode_bytes(&mut start, &v2.start_key);
+        let mut end = Vec::new();
+        tidb_codec::encode_bytes(&mut end, &v2.end_key);
+        assert_eq!(super::tiflash_region_range(codec, 100), (start, end));
+    }
 
     #[test]
     fn a_tiflash_rule_delete_is_go_make_new_rule_with_a_zero_count() {

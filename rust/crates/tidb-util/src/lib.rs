@@ -20,6 +20,7 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+pub mod etcd;
 pub mod gogc;
 pub mod misc;
 pub mod prefix_helper;

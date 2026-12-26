@@ -69,10 +69,10 @@ impl<T: TaskMayPanic<OperatorError>> Operator for SimpleDataSource<T> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .expect("SimpleDataSource sink is required");
-        let cancelled = self.context.cancelled();
+        let context = Arc::clone(&self.context);
         let handle = tidb_goruntime::go::spawn_os_thread(move || {
             for input in inputs {
-                if !target.send_or_cancel(input, &cancelled) {
+                if !target.send_or_done(input, &context) {
                     target.try_finish();
                     return Err(OperatorError::canceled());
                 }

@@ -135,6 +135,7 @@
 
 #[allow(unused_imports)]
 use crate::RowDecodeContextExt;
+use tidb_goruntime::go_heap;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 #[cfg(test)]
 use std::collections::BTreeSet;
@@ -530,17 +531,32 @@ impl HandleHeap {
         Ok(())
     }
 
-    /// Go `handleHeap.Less`, with the sign convention spelled out: the raw
-    /// comparison is negated for an ASCENDING item, so "less" means "sorts
-    /// later".
-    fn less(&self, a: MergeRowIndex, b: MergeRowIndex) -> Result<bool, ExecError> {
-        compare_merge_keys(
-            &self.key_comparators,
-            &self.by_items,
-            (&self.tasks[a.task].sort_keys, a.row),
-            (&self.tasks[b.task].sort_keys, b.row),
-        )
-        .map(|order| order.is_gt())
+    /// Runs one heap operation under Go `handleHeap.Less`: the raw comparison
+    /// is negated for an ASCENDING item, so "less" means "sorts later". The
+    /// first failed comparison is the operation's error.
+    fn sift<R>(
+        &mut self,
+        operation: impl FnOnce(&mut Vec<MergeRowIndex>, &mut dyn FnMut(&MergeRowIndex, &MergeRowIndex) -> bool) -> R,
+    ) -> Result<R, ExecError> {
+        let (comparators, by_items, tasks) = (&self.key_comparators, &self.by_items, &self.tasks);
+        let mut failure = None;
+        let result = operation(&mut self.entries, &mut |a, b| {
+            failure.is_none()
+                && compare_merge_keys(
+                    comparators,
+                    by_items,
+                    (&tasks[a.task].sort_keys, a.row),
+                    (&tasks[b.task].sort_keys, b.row),
+                )
+                .map_or_else(
+                    |error| {
+                        failure = Some(error);
+                        false
+                    },
+                    |order| order.is_gt(),
+                )
+        });
+        failure.map_or(Ok(result), Err)
     }
 
     fn retain_task(&mut self, task: PartialHandleBatch) -> usize {
@@ -557,44 +573,21 @@ impl HandleHeap {
     /// early-exit is a scan-shortening optimization over an already-sorted
     /// path and cannot change the retained set.
     fn push(&mut self, index: MergeRowIndex) -> Result<bool, ExecError> {
-        self.entries.push(index);
+        self.sift(|entries, less| go_heap::push(entries, index, less))?;
         // Go charges unsafe.Sizeof(h.idx), a three-word slice header, for
         // each Push/Pop. This is its accounting contract, not Rust slot size.
         self.consume(24)?;
-        let mut position = self.entries.len() - 1;
-        while position > 0 {
-            let parent = (position - 1) / 2;
-            if !self.less(self.entries[position], self.entries[parent])? {
-                break;
-            }
-            self.entries.swap(position, parent);
-            position = parent;
-        }
         if self.required_cnt == 0 || self.entries.len() <= self.required_cnt {
             return Ok(false);
         }
-        let pushed = position == 0;
+        let pushed = self.entries[0] == index;
         self.pop()?;
         Ok(pushed)
     }
 
     /// Go heap.Pop: remove the largest ordering key and restore the heap.
     fn pop(&mut self) -> Result<MergeRowIndex, ExecError> {
-        let result = self.entries.swap_remove(0);
-        let mut parent = 0;
-        while parent * 2 + 1 < self.entries.len() {
-            let mut child = parent * 2 + 1;
-            if child + 1 < self.entries.len()
-                && self.less(self.entries[child + 1], self.entries[child])?
-            {
-                child += 1;
-            }
-            if !self.less(self.entries[child], self.entries[parent])? {
-                break;
-            }
-            self.entries.swap(parent, child);
-            parent = child;
-        }
+        let result = self.sift(|entries, less| go_heap::pop(entries, less))?.expect("a non-empty heap");
         self.consume(-24)?;
         Ok(result)
     }
@@ -841,6 +834,14 @@ pub(crate) struct FinalTableReader {
     pub keep_order: Option<(tidb_planner_util::handle_cols::HandleCols, Option<usize>)>,
     /// Go `tableRequest`, built on `Open` and encoded once for every task.
     pub table_request: Option<crate::cop_reader::PreparedTableReadDag>,
+}
+
+/// The log of Go `handleWorkerPanic`: the recovered error alone.
+fn log_recovered_worker(panic: &(dyn std::any::Any + Send)) {
+    let [error, _stack] = tidb_driver_error::panic_recovery::panic_fields("error", panic);
+    if let tidb_log::Value::Str(message) = error.value {
+        tidb_logutil::bg_logger().warn(&message, &[]);
+    }
 }
 
 impl IndexMergeReaderExecutor {
@@ -1362,7 +1363,7 @@ impl Executor for IndexMergeReaderExecutor {
         let result = (|| {
             let memory = self.decode_context.expression().statement_memory();
             if !self.started {
-                tidb_driver_error::panic_recovery::recover_worker_panic(|| self.start_workers())?;
+                tidb_driver_error::panic_recovery::recover_and_log(log_recovered_worker, || self.start_workers())?;
             }
             req.reset();
             loop {
@@ -1385,14 +1386,14 @@ impl Executor for IndexMergeReaderExecutor {
                     }
                 }
                 let wait_started = std::time::Instant::now();
-                let Some(handles) = tidb_driver_error::panic_recovery::recover_worker_panic(|| self.next_table_task())? else {
+                let Some(handles) = tidb_driver_error::panic_recovery::recover_and_log(log_recovered_worker, || self.next_table_task())? else {
                     return Ok(());
                 };
                 let wait = wait_started.elapsed();
                 let task_started = std::time::Instant::now();
                 // Keep the exhausted previous task until the replacement is
                 // complete, as Go getResultTask does while waiting on doneCh.
-                let task = tidb_driver_error::panic_recovery::recover_worker_panic(|| self.execute_table_task(handles))?;
+                let task = tidb_driver_error::panic_recovery::recover_and_log(log_recovered_worker, || self.execute_table_task(handles))?;
                 if let Some(stats) = &self.merge_stats {
                     stats.record_table_task(wait, task_started, task.rows.len());
                 }

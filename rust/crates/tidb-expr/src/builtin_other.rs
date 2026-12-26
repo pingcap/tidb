@@ -343,7 +343,7 @@ impl FunctionClass for RowFunctionClass {
 
 function_class!(
     /// Go `bitCountFunctionClass`.
-    BitCountFunctionClass, Int, [Int], Unspecified => crate::scalar_function::Kernel::Values(crate::scalar_function::class_kernels::bit_count), |bf, _ctx| {
+    BitCountFunctionClass, Int, [Int], Unspecified => crate::scalar_function::Kernel::Row(crate::scalar_function::class_kernels::bit_count), |bf, _ctx| {
         bf.tp.set_flen(2);
     }
 );

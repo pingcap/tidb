@@ -128,7 +128,7 @@ fn prepared_server_result_retains_the_executing_statement_authority() {
             panic!("SELECT must retain its executor");
         };
         let result = result.source();
-        let mut chunk = result.new_chunk().expect("an executor's chunk");
+        let mut chunk = result.new_chunk();
         // Go exec.newExecutorChunkAllocator captures the statement's variables.
         assert_eq!(chunk.capacity(), 8);
         assert_eq!(chunk.required_rows(), 64);

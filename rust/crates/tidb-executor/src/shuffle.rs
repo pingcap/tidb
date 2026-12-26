@@ -370,13 +370,12 @@ impl ShuffleWorker {
     }
 }
 
+/// Go `recoveryShuffleExec`.
 fn report_panic(output: &Sender<ShuffleOutput>, payload: Box<dyn std::any::Any + Send>) {
-    let message = payload
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| payload.downcast_ref::<&str>().copied())
-        .unwrap_or("shuffle panicked");
-    let _ = output.send(ShuffleOutput::Err(ExecError::internal(message.to_owned())));
+    let error = tidb_driver_error::panic_recovery::get_recover_error(&*payload);
+    let _ = output.send(ShuffleOutput::Err(error));
+    tidb_logutil::bg_logger()
+        .warn("shuffle panicked", &tidb_driver_error::panic_recovery::panic_fields("error", &*payload));
 }
 
 /// Go `partitionSplitter` (`shuffle.go:440`): assigns each input row a worker.
@@ -452,15 +451,25 @@ impl<C: Columns> PartitionSplitter<C> for PartitionHashSplitter {
                 tidb_datatype::FieldTypeCode::NewDecimal => field_type.set_flen(0),
                 _ => {}
             }
+            let mut truncated = false;
             for row_index in 0..num_rows {
                 let datum = item.eval(ctx, input.get_row(row_index))?;
-                tidb_codec::append_hash_group_key_in_timezone(
+                match tidb_codec::append_hash_group_key_in_timezone(
                     &timezone,
                     &datum,
                     &field_type,
                     &mut self.hash_keys[row_index],
-                )
-                .map_err(|error| ExecError::internal(error.to_string()))?;
+                ) {
+                    Ok(()) => {}
+                    Err(tidb_codec::CodecError::DecimalTruncated) => truncated = true,
+                    Err(error) => return Err(ExecError::internal(error.to_string())),
+                }
+            }
+            // Go `GetGroupKey`'s `errCtx.HandleError(err)`.
+            if truncated {
+                ctx.handle_truncate_error(
+                    tidb_datatype::types_errors::ERR_TRUNCATED.gen_with_stack_by_args(&[]),
+                )?;
             }
         }
 
@@ -1319,7 +1328,7 @@ use tidb_charset::Collation;
         };
         let stub = PhysicalShuffleReceiverStub {
             base: Default::default(),
-            data_source: Box::new(PhysicalPlan::TableDual(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableDual::default()))),
+            data_source: PhysicalPlan::TableDual(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableDual::default())),
             receiver: Default::default(),
         };
         assert!(crate::driver::physical_builder::build_shuffle_receiver_stub(&stub).is_err());

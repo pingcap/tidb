@@ -45,7 +45,6 @@ use tidb_model::SchemaState;
 
 use tidb_stats_handle_storage::cluster_stats_load::{ClusterStatsItem, ClusterTableStats};
 use tidb_syssession::mysql_system_tables::SystemTableError;
-use tidb_table::origin_default::origin_default;
 
 pub use crate::analyze::{AnalyzeOptions, AnalyzeStatement, STATS_VERSION_2};
 
@@ -297,24 +296,12 @@ fn cluster_analyze_plan(
         }
         let qualified = format!("`{}`.`{}`", table.name.original(), column.name.original());
         let collation = AnalyzedColumn::sampling_collation(&column.field_type, &qualified)?;
-        // Materialised once, here, so a column whose origin default this
-        // node cannot express refuses the whole ANALYZE instead of
-        // silently analyzing its pre-DDL rows as NULL.
-        let absent_value = origin_default(&column, table.name.original()).map_err(|error| {
-            AnalyzeError::unsupported(format!(
-                "this node does not analyze `{}`.`{}`: a row written before the column existed \
-                 reads as its origin default, which it cannot materialise ({error})",
-                table.name.original(),
-                column.name.original()
-            ))
-        })?;
         by_offset.insert(column.offset, columns.len());
         columns.push(AnalyzedColumn {
             id: column.id,
             name: column.name.lowercase().to_owned(),
             field_type: column.field_type.clone(),
             collation,
-            absent_value,
         });
     }
 
@@ -692,7 +679,7 @@ mod tests {
         assert_eq!(schema.handle_positions, vec![1, 0]);
         assert_eq!(schema.statistics_slots(&plan), vec![0, 1, 2]);
         let request = schema
-            .request(&plan, &AnalyzeOptions::default(), 0.01, 0, 0)
+            .request(&plan, &AnalyzeOptions::default(), 0.01, 0, &tidb_datatype::SessionTimeZone::utc())
             .unwrap();
         let request: tidb_proto::tipb::AnalyzeReq =
             prost::Message::decode(request.data.as_slice()).unwrap();
@@ -720,7 +707,7 @@ mod tests {
         let plan = cluster_analyze_plan(&table, None, false).unwrap();
         let schema = super::sampling::SamplingSchema::new(&table, &plan).unwrap();
         let request = schema
-            .request(&plan, &AnalyzeOptions::default(), 0.01, 0, 0)
+            .request(&plan, &AnalyzeOptions::default(), 0.01, 0, &tidb_datatype::SessionTimeZone::utc())
             .unwrap();
         let request: tidb_proto::tipb::AnalyzeReq =
             prost::Message::decode(request.data.as_slice()).unwrap();
@@ -730,6 +717,35 @@ mod tests {
         assert_eq!(columns.columns_info[1].pk_handle, Some(true));
         assert_eq!(schema.statistics_slots(&plan), vec![0]);
         assert_eq!(columns.sample_rate, Some(0.01));
+    }
+
+    /// Go `buildAnalyzeSamplingPushdown`: the columns are
+    /// `util.ColumnsToProto`'s with `tables.SetPBColumnsDefaultValue`, so a
+    /// column without a default sends none.
+    #[test]
+    fn a_sampling_request_describes_its_columns_as_a_scan_does() {
+        let table = TableInfo {
+            columns: vec![
+                ColumnInfo::new(7, "a", FieldType::new(FieldTypeCode::LongLong)),
+                ColumnInfo {
+                    offset: 1,
+                    origin_default_value: tidb_model::go_any::ColumnDefaultValue::Str("5".into()).into(),
+                    ..ColumnInfo::new(8, "b", FieldType::new(FieldTypeCode::LongLong))
+                },
+            ]
+            .into(),
+            ..TableInfo::default()
+        };
+        let plan = cluster_analyze_plan(&table, None, false).unwrap();
+        let schema = super::sampling::SamplingSchema::new(&table, &plan).unwrap();
+        let zone = tidb_datatype::SessionTimeZone::utc();
+        let request = schema.request(&plan, &AnalyzeOptions::default(), 0.01, 0, &zone).unwrap();
+        let request: tidb_proto::tipb::AnalyzeReq = prost::Message::decode(request.data.as_slice()).unwrap();
+        let sent = request.col_req.unwrap().columns_info;
+        assert_eq!(sent.iter().map(|column| column.default_val.is_some()).collect::<Vec<_>>(), [false, true, false]);
+        let mut scanned = tidb_util::misc::columns_to_proto(&schema.columns, false, false, false);
+        tidb_table::tables::scan_from_infos::set_pb_columns_default_value(&zone, &mut scanned, &schema.columns, "t").unwrap();
+        assert_eq!(sent, scanned);
     }
 
     #[test]

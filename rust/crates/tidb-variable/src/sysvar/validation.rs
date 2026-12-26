@@ -611,6 +611,12 @@ pub(super) fn tidb_analyze_column_options(
     )))
 }
 
+/// Go's refusal of `tidb_auto_analyze_concurrency` while auto analyze is off.
+#[must_use]
+pub fn auto_analyze_concurrency_needs_auto_analyze(name: &str) -> String {
+    format!("cannot set {name}: requires tidb_enable_auto_analyze to be true")
+}
+
 /// Direct registry users (including Go's validation unit tests) may
 /// toggle the process-wide scheduler products without a GLOBAL table.
 /// Preserve the source closure's prerequisite check here; SQL writes
@@ -622,24 +628,8 @@ pub(super) fn tidb_auto_analyze_concurrency(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<String, ValidationError> {
-    // The two switches of the table being written when there is one (a
-    // keyspace's own values on a multi-keyspace node, design §6.3), else the
-    // process's.
-    let switch = |name: &str, process: &std::sync::atomic::AtomicBool| {
-        lookup
-            .and_then(|lookup| lookup.read(name))
-            .map_or_else(|| process.load(std::sync::atomic::Ordering::SeqCst), |value| tidb_vardef::option_values::tidb_opt_on(&value))
-    };
-    let run_auto_analyze = switch(tidb_vardef::tidb_vars::TIDB_ENABLE_AUTO_ANALYZE, &tidb_vardef::RUN_AUTO_ANALYZE);
-    let enable_auto_analyze_priority_queue = switch(
-        tidb_vardef::tidb_vars::TIDB_ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE,
-        &tidb_vardef::ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE,
-    );
-    if !run_auto_analyze || !enable_auto_analyze_priority_queue {
-        return Err(ValidationError::Refused(format!(
-            "cannot set {}: requires both tidb_enable_auto_analyze and tidb_enable_auto_analyze_priority_queue to be true. Current values: tidb_enable_auto_analyze={}, tidb_enable_auto_analyze_priority_queue={}",
-            def.name, run_auto_analyze, enable_auto_analyze_priority_queue
-        )));
+    if !lookup.and_then(|lookup| lookup.read(tidb_vardef::tidb_vars::TIDB_ENABLE_AUTO_ANALYZE)).map_or_else(|| tidb_vardef::RUN_AUTO_ANALYZE.load(std::sync::atomic::Ordering::SeqCst), |value| tidb_vardef::option_values::tidb_opt_on(&value)) {
+        return Err(ValidationError::Refused(auto_analyze_concurrency_needs_auto_analyze(def.name)));
     }
     Ok(validated)
 }
@@ -993,7 +983,7 @@ pub(super) fn tidb_runtime_filter_mode(
 }
 
 /// Go's init_connect Validation (`sysvar.go:704`): the value must
-/// parse as SQL (Go parses with the session's SQL mode; this
+/// parse as SQL, one statement or several (Go parses with the session's SQL mode; this
 /// boundary has no mode, so the stock mode stands in). A parse
 /// failure is `ErrWrongTypeForVar` (1232); an empty value parses as
 /// zero statements and passes, as in Go.
@@ -1004,7 +994,7 @@ pub(super) fn init_connect(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<String, ValidationError> {
-    if !validated.is_empty() && tidb_parser::parse(&validated).is_err() {
+    if !validated.is_empty() && tidb_parser::parse_multi(&validated).is_err() {
         return Err(ValidationError::WrongType);
     }
     Ok(validated)
@@ -1180,10 +1170,7 @@ pub(super) fn tidb_schema_cache_size(
     )))
 }
 
-/// Go's `ValidAnalyzeSkipColumnTypes` (`varsutil.go:501`): tokens are
-/// lowercased and trimmed, must each be one of the seven column
-/// types, and the joined lower-case list is stored; anything else is
-/// `ErrWrongValueForVar` (1231) carrying the original value.
+/// `tidb_analyze_skip_column_types`; a refusal is 1231 carrying the value.
 pub(super) fn tidb_analyze_skip_column_types(
     def: &SysVarDef,
     validated: String,
@@ -1191,27 +1178,7 @@ pub(super) fn tidb_analyze_skip_column_types(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<String, ValidationError> {
-    const ALLOWED: [&str; 7] = [
-        "json",
-        "text",
-        "mediumtext",
-        "longtext",
-        "blob",
-        "mediumblob",
-        "longblob",
-    ];
-    if validated.is_empty() {
-        return Ok(String::new());
-    }
-    let mut column_types: Vec<String> = Vec::new();
-    for item in validated.split(',') {
-        let column_type = item.trim().to_ascii_lowercase();
-        if !ALLOWED.contains(&column_type.as_str()) {
-            return Err(ValidationError::WrongValue);
-        }
-        column_types.push(column_type);
-    }
-    Ok(column_types.join(","))
+    crate::varsutil::valid_analyze_skip_column_types(&validated).map_err(|_| ValidationError::WrongValue)
 }
 
 /// Go's tidb_max_dist_task_nodes Validation (`sysvar.go`): zero is
@@ -1276,37 +1243,6 @@ pub(super) fn tidb_evolve_plan_baselines(
     Ok(validated)
 }
 
-/// Go's `checkIsolationLevel` (`varsutil.go:116`): SERIALIZABLE and
-/// READ-UNCOMMITTED are refused with `ErrUnsupportedIsolationLevel`
-/// (8048) unless the session's own
-/// `tidb_skip_isolation_level_check` is ON, in which case the set
-/// proceeds with that warning (no sink on this boundary).
-pub(super) fn tx_isolation_one_shot(
-    def: &SysVarDef,
-    validated: String,
-    original: &str,
-    scope: u8,
-    lookup: Lookup<'_>,
-) -> Result<String, ValidationError> {
-    if matches!(
-        validated.as_str(),
-        "SERIALIZABLE" | "READ-UNCOMMITTED"
-    ) {
-        let skip_on = lookup
-            .and_then(|cx| cx.read("tidb_skip_isolation_level_check"))
-            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "on" | "1" | "true"))
-            .unwrap_or(false);
-        if !skip_on {
-            return Err(ValidationError::SqlError(SqlError::new(
-                8048,
-                &[FormatArg::from(validated.as_str())],
-            )));
-        }
-        return Ok(validated);
-    }
-    Ok(validated)
-}
-
 /// Go's `validateReadConsistencyLevel` (`session.go:702`): only
 /// `strict` and `weak` in any case pass, stored as typed; everything
 /// else is `ErrWrongTypeForVar` (1232).
@@ -1325,7 +1261,8 @@ pub(super) fn tidb_read_consistency(
 }
 
 /// Go `tidb_snapshot`: `parseTSFromNumberOrTime` accepts an unsigned TSO
-/// before datetime parsing, and `tidb_read_staleness` must be clear.
+/// before datetime parsing, after `setSnapshotTS` checked that
+/// `tidb_read_staleness` is clear.
 pub(super) fn tidb_snapshot(
     def: &SysVarDef,
     validated: String,
@@ -1333,6 +1270,15 @@ pub(super) fn tidb_snapshot(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<String, ValidationError> {
+    if let Some(lookup) = lookup {
+        if !validated.is_empty()
+            && lookup.read("tidb_read_staleness").is_some_and(|v| v.parse::<i64>().is_ok_and(|v| v != 0))
+        {
+            return Err(conflict(
+                "tidb_read_staleness should be clear before setting tidb_snapshot",
+            ));
+        }
+    }
     if !original.is_empty() && original.parse::<u64>().is_err() {
         let zone = tidb_datatype::SessionTimeZone::utc();
         if tidb_datatype::parse_datetime(original, &zone, false, false).is_err() {
@@ -1342,15 +1288,6 @@ pub(super) fn tidb_snapshot(
                 &[0],
                 &[FormatArg::from(original)],
             )));
-        }
-    }
-    if let Some(lookup) = lookup {
-        if !validated.is_empty()
-            && lookup.read("tidb_read_staleness").is_some_and(|v| v.parse::<i64>().is_ok_and(|v| v != 0))
-        {
-            return Err(conflict(
-                "tidb_read_staleness should be clear before setting tidb_snapshot",
-            ));
         }
     }
     Ok(validated)
@@ -1861,6 +1798,23 @@ pub(super) fn tidb_enforce_mpp(
         ));
     }
     Ok(validated)
+}
+
+/// Go `tidb_cloud_storage_allowed_endpoints`'s `Validation`: the normalized
+/// list. An invalid entry may be a URL holding credentials, so the error does
+/// not quote it.
+pub(super) fn tidb_cloud_storage_allowed_endpoints(
+    _: &SysVarDef,
+    validated: String,
+    _: &str,
+    _: u8,
+    _: Lookup<'_>,
+) -> Result<String, ValidationError> {
+    tidb_objstore_endpoint::normalize(&validated).ok_or_else(|| {
+        ValidationError::WrongValueWith(
+            "expected comma-separated hosts, wildcard domains like *.example.com, or *".to_owned(),
+        )
+    })
 }
 
 /// Go `tidb_mem_quota_query`'s `Validation`: a positive quota under 128 bytes

@@ -550,141 +550,65 @@ pub(crate) fn alter_table_auto_id_cache<S: MetaSnapshot>(
     )
 }
 
-/// Go `executor.RebaseAutoID`: the typed arguments through job construction.
-#[allow(unused_variables, unused_mut, clippy::too_many_arguments)]
+/// Go `executor.RebaseAutoID` up to its job, for the counter `tp`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn rebase_auto_id<S: MetaSnapshot>(
     snapshot: &mut S,
     catalog: &SessionExtendedInfoSchema,
     schema: &String,
     table: &String,
-    new_base: &i64,
-    force: &bool,
+    new_base: i64,
+    tp: AutoIdKind,
+    force: bool,
     job_context: &dyn DdlSessionContext,
-    multi_schema: bool,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let mut warnings = Vec::new();
-    let mut shared_policy: Option<String> = None;
-    let (action, schema, table, args) = {
-        let (schema_id, stored) = locate_table(catalog, schema, table)?;
-        let stored = stored.read();
-        let mut new_base = *new_base;
-        if !*force {
-            let adjusted = adjust_new_base_to_next_global_id(
-                snapshot,
-                AutoIdKind::Increment,
-                schema_id,
-                &stored,
-                new_base,
-            )?;
-            if adjusted != new_base {
-                warnings.push(tidb_context::SqlWarn::with_code(
-                    WarningLevel::Warning,
-                    tidb_mysql::errors::errcode::ErrUnknown,
-                    cant_reset_auto_increment(new_base, adjusted),
+    let (schema_id, stored) = locate_table(catalog, schema, table)?;
+    let stored = stored.read();
+    let action = match tp {
+        AutoIdKind::Random => {
+            if stored.auto_random_bits == 0 || stored.get_pk_col_info().is_none() {
+                return Err(DdlPlanError::from(
+                    tidb_dbterror::ERR_INVALID_AUTO_RANDOM
+                        .gen_with_stack_by_args(&["alter auto_random_base of a non auto_random table".into()]),
                 ));
             }
-            new_base = adjusted;
-        }
-        (
-            ActionType::ACTION_REBASE_AUTO_ID,
-            schema,
-            table,
-            JobArgsValue::RebaseAutoId(Some(GoShared::new(tidb_model::RebaseAutoIDArgs {
-                new_base: GoField::new(new_base),
-                force: GoField::new(*force),
-            }))),
-        )
-    };
-    finish_alter_table_job(
-        catalog,
-        job_context,
-        action,
-        schema,
-        table,
-        args,
-        warnings,
-        shared_policy,
-    )
-}
-
-/// Go `executor.RebaseAutoID`: the typed arguments through job construction.
-#[allow(unused_variables, unused_mut, clippy::too_many_arguments)]
-pub(crate) fn rebase_auto_random_id<S: MetaSnapshot>(
-    snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    schema: &String,
-    table: &String,
-    next: &i64,
-    force: &bool,
-    job_context: &dyn DdlSessionContext,
-    multi_schema: bool,
-    tiflash_stores: &dyn Fn() -> Result<u64, String>,
-) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
-    let mut warnings = Vec::new();
-    let mut shared_policy: Option<String> = None;
-    let (action, schema, table, args) = {
-        let (schema_id, stored) = locate_table(catalog, schema, table)?;
-        let stored = stored.read();
-        if stored.auto_random_bits == 0 || stored.get_pk_col_info().is_none() {
-            return Err(DdlPlanError::from(
-                tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[
-                    ("alter auto_random_base of a non auto_random table".to_owned()).into(),
-                ]),
-            ));
-        }
-        let unsigned = stored.is_auto_random_bit_col_unsigned();
-        let range_bits = if stored.auto_random_range_bits == 0 {
-            64
-        } else {
-            stored.auto_random_range_bits
-        };
-        let incremental_bits = range_bits - stored.auto_random_bits - u64::from(!unsigned);
-        let maximum = (1_u64 << incremental_bits) - 1;
-        let requested = *next as u64;
-        if *next < 0 || requested & maximum != requested {
-            return Err(DdlPlanError::from(tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[(format!(
-                    "alter auto_random_base to {next} overflows the incremental bits, max allowed base is {maximum}"
-                )).into()])));
-        }
-        let mut new_base = *next;
-        if !*force {
-            let adjusted = adjust_new_base_to_next_global_id(
-                snapshot,
-                AutoIdKind::Random,
-                schema_id,
-                &stored,
-                new_base,
-            )?;
-            if adjusted != new_base {
-                warnings.push(tidb_context::SqlWarn::with_code(
-                    WarningLevel::Warning,
-                    tidb_mysql::errors::errcode::ErrUnknown,
-                    cant_reset_auto_increment(new_base, adjusted),
-                ));
+            let maximum = tidb_autoid::shard_id_format::ShardIdFormat::new(
+                stored.is_auto_random_bit_col_unsigned(),
+                stored.auto_random_bits,
+                stored.auto_random_range_bits,
+            )
+            .incremental_mask();
+            if maximum & new_base != new_base {
+                return Err(DdlPlanError::from(tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[
+                    format!(
+                        "alter auto_random_base to {new_base} overflows the incremental bits, max allowed base is {maximum}"
+                    )
+                    .into(),
+                ])));
             }
-            new_base = adjusted;
+            ActionType::ACTION_REBASE_AUTO_RANDOM_BASE
         }
-        (
-            ActionType::ACTION_REBASE_AUTO_RANDOM_BASE,
-            schema,
-            table,
-            JobArgsValue::RebaseAutoId(Some(GoShared::new(tidb_model::RebaseAutoIDArgs {
-                new_base: GoField::new(new_base),
-                force: GoField::new(*force),
-            }))),
-        )
+        AutoIdKind::Increment => ActionType::ACTION_REBASE_AUTO_ID,
     };
-    finish_alter_table_job(
-        catalog,
-        job_context,
-        action,
-        schema,
-        table,
-        args,
-        warnings,
-        shared_policy,
-    )
+    let requested = new_base;
+    let new_base = if force {
+        requested
+    } else {
+        adjust_new_base_to_next_global_id(snapshot, tp, schema_id, &stored, requested)?
+    };
+    if new_base != requested {
+        warnings.push(tidb_context::SqlWarn::with_code(
+            WarningLevel::Warning,
+            tidb_mysql::errors::errcode::ErrUnknown,
+            cant_reset_auto_increment(requested, new_base),
+        ));
+    }
+    let args = JobArgsValue::RebaseAutoId(Some(GoShared::new(tidb_model::RebaseAutoIDArgs {
+        new_base: GoField::new(new_base),
+        force: GoField::new(force),
+    })));
+    finish_alter_table_job(catalog, job_context, action, schema, table, args, warnings, None)
 }
 
 /// Go `executor.AlterTableTTLInfoOrEnable`: the typed arguments through job construction.
@@ -710,8 +634,7 @@ pub(crate) fn alter_table_ttl_info<S: MetaSnapshot>(
             Some(ttl) => {
                 let mut candidate = stored.clone_like_go();
                 candidate.ttl_info = Some(GoShared::new((**ttl).clone()));
-                let referred = !crate::foreign_key_build::get_table_referred_foreign_keys(
-                    catalog, schema, table,
+                let referred = !catalog.get_table_referred_foreign_keys(schema, table,
                 )
                 .is_empty();
                 tidb_ddl_build::table_info_build::check_ttl_info_valid(&candidate, referred)
@@ -1527,28 +1450,14 @@ fn partition_of(table: &TableInfo, physical_id: i64) -> bool {
 
 /// Go `tables.FindPartitionByName` for a partition-management statement.
 fn find_partition_id(table: &TableInfo, partition: &str) -> Result<i64, DdlPlanError> {
-    let Some(partitioning) = table.get_partition_info() else {
+    if table.get_partition_info().is_none() {
         return Err(driver_refusal(tidb_terror::MysqlError::from_terror(
             &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED
                 .gen_with_stack_by_args(&[]),
         )));
-    };
-    let name = partition.go_to_lower();
-    let found = partitioning
-        .read()
-        .definitions
-        .snapshot()
-        .iter()
-        .find(|definition| definition.name.lowercase() == name)
-        .map(|definition| definition.id);
-    found.ok_or_else(|| {
-        driver_refusal(tidb_terror::MysqlError::from_terror(
-            &tidb_table::table_errors::ERR_UNKNOWN_PARTITION.gen_with_stack_by_args(&[
-                name.to_string().into(),
-                (table.name.original().to_owned()).to_string().into(),
-            ]),
-        ))
-    })
+    }
+    tidb_table::partition_routing::find_partition_by_name(table, partition)
+        .map_err(|error| driver_refusal(tidb_terror::MysqlError::from_terror(&error)))
 }
 
 /// Go's "Can't reset AUTO_INCREMENT" message.
@@ -1560,7 +1469,7 @@ fn cant_reset_auto_increment(requested: i64, adjusted: i64) -> String {
 
 /// Go's `autoid.AllocatorType` for the counters a rebase moves.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum AutoIdKind {
+pub(crate) enum AutoIdKind {
     /// `AutoIncrementType`.
     Increment,
     /// `AutoRandomType`.
@@ -1720,7 +1629,7 @@ fn revertible_point(
 
 /// Go: a multi-schema sub-job stops at its revertible point first, storing
 /// the table as it stands without a new version.
-fn revertible_point_with_table(
+pub(super) fn revertible_point_with_table(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     info: &mut TableInfo,
@@ -2435,7 +2344,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
                     .get_system_var(tidb_vardef::tidb_vars::TIDB_SCATTER_REGION)
                     .map(|scope| scope.to_utf8_lossy_go())
                     .unwrap_or_default();
-                crate::pre_split::pre_split_and_scatter(
+                crate::pre_split::pre_split_and_scatter_table(
                     store.as_ref(),
                     &info,
                     &scatter_scope,

@@ -16,7 +16,6 @@
 //! standard base64 (`null` for nil), strings with Go's HTML escaping, and
 //! `backuppb.File` / `rtree.Range` with their Go field names and order.
 
-use base64::Engine as _;
 use serde_json::Value as Json;
 use tidb_proto::backup::{File, TableMeta};
 
@@ -28,7 +27,7 @@ use crate::errors::{self, Result};
 pub fn bytes(b: &[u8]) -> String {
     format!(
         "\"{}\"",
-        base64::engine::general_purpose::STANDARD.encode(b)
+        tidb_goruntime::go_base64::encode_to_string(b)
     )
 }
 
@@ -49,8 +48,7 @@ pub fn opt_bytes(b: &[u8]) -> String {
 pub fn parse_bytes(v: &Json) -> Result<Vec<u8>> {
     match v {
         Json::Null => Ok(Vec::new()),
-        Json::String(s) => base64::engine::general_purpose::STANDARD
-            .decode(s)
+        Json::String(s) => tidb_goruntime::go_base64::decode_string(s.as_bytes())
             .map_err(|e| errors::errorf(e.to_string())),
         other => Err(errors::errorf(format!(
             "json: cannot unmarshal {other} into Go value of type []uint8"

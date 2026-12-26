@@ -18,16 +18,18 @@ mod type_converter;
 
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::ops::Range;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
 use bytes::Bytes;
-use parquet::basic::{ConvertedType, LogicalType as PqLogicalType, TimeUnit as PqTimeUnit, Type as PhysicalType};
+use parquet::basic::{Compression, ConvertedType, LogicalType as PqLogicalType, TimeUnit as PqTimeUnit, Type as PhysicalType};
+use parquet::column::page::{Page, PageMetadata, PageReader};
 use parquet::column::reader::{get_column_reader, get_typed_column_reader, ColumnReader, ColumnReaderImpl};
 use parquet::data_type::{
     BoolType, ByteArrayType, DataType, DoubleType, FixedLenByteArrayType, FloatType, Int32Type, Int64Type, Int96Type,
 };
-use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData};
+use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData};
 use parquet::file::properties::ReaderProperties;
 use parquet::file::reader::{ChunkReader, Length, RowGroupReader};
 use parquet::file::serialized_reader::{SerializedPageReader, SerializedRowGroupReader};
@@ -63,6 +65,95 @@ pub struct FileMeta {
     /// Go `Loc`: the zone UTC-adjusted times are read in; the system
     /// location when `None`.
     pub loc: Option<SessionTimeZone>,
+    /// Go `allocator`, set only to measure a parser's memory.
+    pub allocator: Option<Arc<TrackingAllocator>>,
+}
+
+/// Go `trackingAllocator`: the bytes of the pages a parser holds, and their
+/// peak.
+#[derive(Debug, Default)]
+pub struct TrackingAllocator {
+    current_allocation: AtomicI64,
+    peak_allocation: AtomicI64,
+}
+
+impl TrackingAllocator {
+    fn allocate(&self, n: i64) {
+        let current = self.current_allocation.fetch_add(n, Ordering::Relaxed) + n;
+        self.peak_allocation.fetch_max(current, Ordering::Relaxed);
+    }
+
+    fn free(&self, n: i64) {
+        self.current_allocation.fetch_sub(n, Ordering::Relaxed);
+    }
+}
+
+/// A column's page reader that counts what its pages hold: a dictionary until
+/// the column ends, a data page until the next one is read, and the compressed
+/// bytes of a page while it is decompressed.
+struct TrackingPageReader {
+    inner: Box<dyn PageReader>,
+    allocator: Arc<TrackingAllocator>,
+    /// The column's compressed size per uncompressed byte; 0 for one whose
+    /// pages are read as they are stored or from a preloaded buffer.
+    compressed_ratio: f64,
+    dictionary: i64,
+    data: i64,
+}
+
+impl TrackingPageReader {
+    fn new(inner: Box<dyn PageReader>, allocator: Arc<TrackingAllocator>, column: &ColumnChunkMetaData, preloaded: bool) -> Self {
+        let compressed_ratio = if preloaded || column.compression() == Compression::UNCOMPRESSED {
+            0.0
+        } else {
+            column.compressed_size() as f64 / column.uncompressed_size().max(1) as f64
+        };
+        Self { inner, allocator, compressed_ratio, dictionary: 0, data: 0 }
+    }
+}
+
+impl Iterator for TrackingPageReader {
+    type Item = parquet::errors::Result<Page>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.get_next_page().transpose()
+    }
+}
+
+impl PageReader for TrackingPageReader {
+    fn get_next_page(&mut self) -> parquet::errors::Result<Option<Page>> {
+        let page = self.inner.get_next_page()?;
+        if let Some(page) = &page {
+            let size = page.buffer().len() as i64;
+            let compressed = (size as f64 * self.compressed_ratio) as i64;
+            self.allocator.allocate(size + compressed);
+            self.allocator.free(compressed);
+            if matches!(page, Page::DictionaryPage { .. }) {
+                self.dictionary += size;
+            } else {
+                self.allocator.free(std::mem::replace(&mut self.data, size));
+            }
+        }
+        Ok(page)
+    }
+
+    fn peek_next_page(&mut self) -> parquet::errors::Result<Option<PageMetadata>> {
+        self.inner.peek_next_page()
+    }
+
+    fn skip_next_page(&mut self) -> parquet::errors::Result<()> {
+        self.inner.skip_next_page()
+    }
+
+    fn at_record_boundary(&mut self) -> parquet::errors::Result<bool> {
+        self.inner.at_record_boundary()
+    }
+}
+
+impl Drop for TrackingPageReader {
+    fn drop(&mut self) {
+        self.allocator.free(self.dictionary + self.data);
+    }
 }
 
 /// Go `parsedef.ErrRowTooLarge`'s text.
@@ -569,6 +660,9 @@ pub struct Parser {
     total_read_rows: i64,
     last_row: Row,
     row_buffer: Vec<Datum>,
+    allocator: Option<Arc<TrackingAllocator>>,
+    /// The size of the current row group's own preload buffer.
+    row_group_preload_bytes: i64,
 }
 
 impl Parser {
@@ -662,6 +756,8 @@ impl Parser {
             total_read_rows: 0,
             last_row: Row::default(),
             row_buffer: Vec::new(),
+            allocator: meta.allocator,
+            row_group_preload_bytes: 0,
         };
         if total_row_group > 0 {
             parser.build_row_group_parser()?;
@@ -675,13 +771,22 @@ impl Parser {
         // Go `getBuilder`: the whole-file preload, else the row group's
         // preload when it fits, else per-column streaming.
         let file = if self.preloaded { self.file.clone() } else { self.file.with_row_group(metadata)? };
+        self.row_group_preload_bytes =
+            if self.preloaded { 0 } else { file.buffered.as_ref().map_or(0, |(_, bytes)| bytes.len() as i64) };
         let props = Arc::new(ReaderProperties::builder().build());
         let total_rows = metadata.num_rows();
         let mut iterators = Vec::with_capacity(self.col_types.len());
+        let tracked = |reader: Box<dyn PageReader>, column: &ColumnChunkMetaData, preloaded| match &self.allocator {
+            Some(allocator) => {
+                Box::new(TrackingPageReader::new(reader, Arc::clone(allocator), column, preloaded)) as Box<dyn PageReader>
+            }
+            None => reader,
+        };
         if file.buffered.is_some() || total_rows == 0 {
             let rg = SerializedRowGroupReader::new(Arc::new(file), metadata, None, props).map_err(pq_err)?;
-            for (i, max_def) in self.max_def_levels.iter().enumerate() {
-                iterators.push(AnyIter::new(rg.get_column_reader(i).map_err(pq_err)?, *max_def));
+            for (i, (column, max_def)) in metadata.columns().iter().zip(&self.max_def_levels).enumerate() {
+                let page_reader = tracked(rg.get_column_page_reader(i).map_err(pq_err)?, column, true);
+                iterators.push(AnyIter::new(get_column_reader(column.column_descr_ptr(), page_reader), *max_def));
             }
         } else {
             let rows = usize::try_from(total_rows).map_err(|_| "invalid Parquet row-group row count")?;
@@ -690,7 +795,8 @@ impl Parser {
                 let page_reader = SerializedPageReader::new_with_properties(
                     Arc::new(stream), column, rows, None, Arc::clone(&props),
                 ).map_err(pq_err)?;
-                let reader = get_column_reader(column.column_descr_ptr(), Box::new(page_reader));
+                let page_reader = tracked(Box::new(page_reader), column, false);
+                let reader = get_column_reader(column.column_descr_ptr(), page_reader);
                 iterators.push(AnyIter::new(reader, *max_def));
             }
         }
@@ -805,6 +911,43 @@ impl Parser {
         }
         (self.total_read_rows as f64 / self.total_rows as f64 * self.file_size as f64) as i64
     }
+}
+
+impl Parser {
+    /// Go `preloadBufferBytes`: the size of the buffer that the file or its
+    /// first row group is preloaded into.
+    fn preload_buffer_bytes(&self) -> i64 {
+        if self.preloaded {
+            return self.file.buffered.as_ref().map_or(0, |(_, bytes)| bytes.len() as i64);
+        }
+        self.row_group_preload_bytes
+    }
+}
+
+/// Go `EstimateParquetReaderMemory`: the peak memory of parsing the Parquet
+/// file, measured by reading its first row group.
+pub fn estimate_parquet_reader_memory(
+    ctx: &Context,
+    store: Arc<dyn Storage>,
+    path: &str,
+    file_size: i64,
+) -> Result<i64, String> {
+    let allocator = Arc::new(TrackingAllocator::default());
+    let meta = FileMeta { allocator: Some(Arc::clone(&allocator)), ..FileMeta::default() };
+    let mut parser = Parser::new(ctx, store, path, file_size, meta)?;
+    if parser.total_row_group == 0 {
+        return Ok(0);
+    }
+    let preload_buffer_bytes = parser.preload_buffer_bytes();
+    for _ in 0..parser.metadata.row_group(0).num_rows() {
+        if let Some(error) = ctx.err() {
+            return Err(error.to_string());
+        }
+        if !parser.read_row()? {
+            break;
+        }
+    }
+    Ok(allocator.peak_allocation.load(Ordering::Relaxed) + preload_buffer_bytes)
 }
 
 /// Go `ReadRowCount`.

@@ -25,17 +25,19 @@ use tidb_planner_core_operator_physicalop::{
     };
 use tidb_planner_core_operator_physicalop::physical_table_reader::ReadReqType;
 use tidb_planner_core_operator_logicalop::data_source_paths::{ResolvedTableDescriptor, ResolvedTableScanKind, TableScanExplainIdSuffix};
-use tidb_planner_core_operator_logicalop::tikv_scan_spec::TiKvTableScanSpec;
 
 fn table_scan(id: i32) -> PhysicalTableScan {
-    let mut scan = PhysicalTableScan::init(id, 0, TiKvTableScanSpec::new(i64::from(id), vec![]));
-    scan.resolved_descriptor = Some(ResolvedTableDescriptor::new(
-        i64::from(id),
-        false,
-        ResolvedTableScanKind::Full,
-        TableScanExplainIdSuffix::Omit,
-    ));
-    scan
+    PhysicalTableScan {
+        base: BasePhysicalPlan::with_id(id, "TableScan", 0),
+        physical_table_id: i64::from(id),
+        resolved_descriptor: Some(ResolvedTableDescriptor::new(
+            i64::from(id),
+            false,
+            ResolvedTableScanKind::Full,
+            TableScanExplainIdSuffix::Omit,
+        )),
+        ..PhysicalTableScan::default()
+    }
 }
 
 #[test]
@@ -67,8 +69,8 @@ fn table_reader_clone_rebuilds_the_owned_physical_tree() {
     assert_eq!(cloned.table_scans().len(), 1);
     assert_eq!(cloned.table_scan().unwrap().physical_table_id, 42);
     assert!(!std::ptr::eq(
-        original.table_plan.as_deref().unwrap(),
-        cloned.table_plan.as_deref().unwrap(),
+        original.table_plan.as_ref().unwrap(),
+        cloned.table_plan.as_ref().unwrap(),
     ));
     assert!(cloned.is_common_handle());
     assert_eq!(cloned.store_type, StoreType::TiFlash);
@@ -90,7 +92,7 @@ fn multi_scan_reader_reports_the_real_tree_cardinality() {
     }));
     let reader = PhysicalTableReader {
         base: BasePhysicalPlan::with_id(8, "TableReader", 0),
-        table_plan: Some(Box::new(table_plan)),
+        table_plan: Some(table_plan),
         read_req_type: ReadReqType::Mpp,
         ..PhysicalTableReader::default()
     };
@@ -100,4 +102,14 @@ fn multi_scan_reader_reports_the_real_tree_cardinality() {
     assert_eq!(error.actual(), 2);
     assert_eq!(error.to_string(), "the count of table scan != 1");
     assert_eq!(reader.explain_normalized_info(), "");
+}
+
+#[test]
+fn a_scan_without_its_table_cannot_become_a_table_reader() {
+    assert_eq!(
+        PhysicalTableReader::from_table_scan(PhysicalTableScan::default())
+            .expect_err("an unresolved scan is refused")
+            .to_string(),
+        "table reader requires a source-resolved table descriptor"
+    );
 }

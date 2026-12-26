@@ -61,6 +61,10 @@ impl<S: tikv_client::PdClient> Clone for TikvStorage<S> {
 }
 
 impl<S: tikv_client::PdClient> TikvStorage<S> {
+    /// The store timeout shared by the DDL step and its placement journal.
+    #[must_use]
+    pub fn rpc_timeout(&self) -> Duration { self.timeout }
+
     /// The node's store for coprocessor reads.
     #[must_use]
     pub fn cop_store(&self) -> Option<&Arc<dyn tidb_copr::cop_store::NativeCopStore>> {
@@ -370,6 +374,8 @@ impl<S> tidb_kv::kv_storage::Storage for TikvStorage<S>
 where
     S: StoreClient + 'static,
 {
+    fn keyspace_id(&self) -> u32 { TikvStorage::keyspace_id(self) }
+
     fn as_helper_storage(&self) -> Option<&dyn tidb_kv::kv_storage::HelperStorage> {
         Some(self)
     }
@@ -389,6 +395,13 @@ where
     ) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
         Ok(TikvStorage::begin_read_only(self)?)
     }
+
+    fn begin_read_only_at(
+        &self,
+        start_ts: u64,
+    ) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+        Ok(TikvStorage::begin_read_only_at(self, start_ts)?)
+    }
 }
 
 /// Go `tikvTxn` as `kv.Transaction`.
@@ -402,6 +415,10 @@ where
 
     fn set_request_source(&mut self, source: &tidb_kv::RequestSource) {
         TikvTxn::set_request_source(self, source);
+    }
+
+    fn set_write_level(&mut self, level: tidb_kv::TxnWriteLevel) {
+        TikvTxn::set_write_level(self, level);
     }
 
     fn set_snapshot_runtime_stats(&mut self, stats: tidb_kv::SnapshotRuntimeStatsHandle) {

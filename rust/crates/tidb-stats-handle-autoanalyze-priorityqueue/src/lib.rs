@@ -20,7 +20,6 @@ use tidb_jemalloc as _;
 
 use chrono::{DateTime, FixedOffset, Timelike, Utc};
 use serde::{ser::SerializeMap, Serialize, Serializer};
-use serde_json::value::RawValue;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use tidb_goruntime::chan::{Receiver, RecvTimeoutError, Sender};
@@ -73,7 +72,8 @@ pub struct IndicatorsJson {
     pub last_analysis_duration: String,
 }
 
-/// Go `AnalysisJobJSON`.
+/// Go `AnalysisJobJSON`. A job type leaves the targets of the other types at
+/// Go's nil slice or map, which JSON writes as `null`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AnalysisJobJson {
     /// Concrete analysis type.
@@ -85,12 +85,12 @@ pub struct AnalysisJobJson {
     #[serde(serialize_with = "serialize_go_json_f64")]
     pub weight: f64,
     /// Dynamic partition targets.
-    pub partition_ids: Vec<i64>,
+    pub partition_ids: Option<Vec<i64>>,
     /// Ordinary/static newly added index targets.
-    pub index_ids: Vec<i64>,
+    pub index_ids: Option<Vec<i64>>,
     /// Dynamic newly added index targets.
     #[serde(serialize_with = "serialize_partition_index_ids")]
-    pub partition_index_ids: HashMap<i64, Vec<i64>>,
+    pub partition_index_ids: Option<HashMap<i64, Vec<i64>>>,
     /// Ranking inputs.
     pub indicators: IndicatorsJson,
     /// Whether index creation supplies the special-event weight.
@@ -98,12 +98,15 @@ pub struct AnalysisJobJson {
 }
 
 fn serialize_partition_index_ids<S>(
-    values: &HashMap<i64, Vec<i64>>,
+    values: &Option<HashMap<i64, Vec<i64>>>,
     serializer: S,
 ) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
 {
+    let Some(values) = values else {
+        return serializer.serialize_none();
+    };
     let mut entries = values
         .iter()
         .map(|(key, value)| (key.to_string(), value))
@@ -132,22 +135,7 @@ where
             }
         )));
     }
-    let absolute = value.abs();
-    let encoded = if absolute != 0.0 && !(1e-6..1e21).contains(&absolute) {
-        let scientific = format!("{value:e}");
-        let (mantissa, exponent) = scientific
-            .split_once('e')
-            .expect("Rust lower-exponential formatting always has an exponent");
-        let exponent = exponent
-            .parse::<i32>()
-            .expect("Rust lower-exponential formatting has an integer exponent");
-        format!("{mantissa}e{exponent:+}")
-    } else {
-        value.to_string()
-    };
-    RawValue::from_string(encoded)
-        .map_err(serde::ser::Error::custom)?
-        .serialize(serializer)
+    tidb_stringutil::serialize_go_float(value, serializer)
 }
 
 /// Rust ownership form of Go's three concrete `AnalysisJob` implementations.
@@ -412,9 +400,9 @@ impl AnalysisJob {
         let common =
             |kind: &str,
              table_id: i64,
-             partition_ids: Vec<i64>,
-             index_ids: Vec<i64>,
-             partition_index_ids: HashMap<i64, Vec<i64>>| AnalysisJobJson {
+             partition_ids: Option<Vec<i64>>,
+             index_ids: Option<Vec<i64>>,
+             partition_index_ids: Option<HashMap<i64, Vec<i64>>>| AnalysisJobJson {
                 kind: kind.to_owned(),
                 table_id,
                 weight: self.weight(),
@@ -432,23 +420,23 @@ impl AnalysisJob {
             Self::NonPartitioned(job) => common(
                 self.analyze_type(),
                 job.table_id,
-                Vec::new(),
-                job.index_ids.iter().copied().collect(),
-                HashMap::new(),
+                None,
+                Some(job.index_ids.iter().copied().collect()),
+                None,
             ),
             Self::StaticPartitioned(job) => common(
                 self.analyze_type(),
                 job.static_partition_id,
-                Vec::new(),
-                job.index_ids.iter().copied().collect(),
-                HashMap::new(),
+                None,
+                Some(job.index_ids.iter().copied().collect()),
+                None,
             ),
             Self::DynamicPartitioned(job) => common(
                 self.analyze_type(),
                 job.global_table_id,
-                job.partition_ids.iter().copied().collect(),
-                Vec::new(),
-                job.partition_index_ids.clone(),
+                Some(job.partition_ids.iter().copied().collect()),
+                None,
+                Some(job.partition_index_ids.clone()),
             ),
         }
     }
@@ -988,6 +976,13 @@ pub struct RunningAnalysisJob {
     queue: std::sync::Weak<AnalysisPriorityQueue>,
 }
 
+/// Go `AnalysisJob.String`.
+impl fmt::Display for RunningAnalysisJob {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.job.fmt(formatter)
+    }
+}
+
 impl RunningAnalysisJob {
     /// Go `GetTableID`.
     pub fn table_id(&self) -> i64 {
@@ -1006,16 +1001,23 @@ impl RunningAnalysisJob {
         result
     }
 
-    /// Go `Analyze`, including the registered success/failure hook.
+    /// Go `Analyze`, including the registered success/failure hook, which
+    /// Go defers: it also runs when the job panics.
     pub fn analyze(self) -> bool {
         let Some(queue) = self.queue.upgrade() else {
             return false;
         };
-        let success = self.job.analyze(queue.source.as_ref());
+        let analyzed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.job.analyze(queue.source.as_ref())
+        }));
+        let success = matches!(analyzed, Ok(true));
         if success {
             queue.finish_success(self.job.table_id());
         } else {
             queue.finish_failure(self.job.table_id(), true);
+        }
+        if let Err(panic) = analyzed {
+            std::panic::resume_unwind(panic);
         }
         success
     }
@@ -1061,9 +1063,10 @@ impl AnalysisPriorityQueue {
             let Some(queue) = queue.upgrade() else {
                 return;
             };
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                queue.run(receiver);
-            }));
+            // Go `pq.wg.RunWithRecover(pq.run, nil)`.
+            if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| queue.run(receiver))) {
+                tidb_logutil::log_wait_group_panic(panic.as_ref());
+            }
             queue.reset_sync_fields();
         });
         *self.lock_worker() = Some(QueueWorker { stop, join });
@@ -1099,7 +1102,7 @@ impl AnalysisPriorityQueue {
 
         for entry in &inventory.tables {
             if tidb_metadef::is_mem_or_sys_db(&entry.schema_name.to_ascii_lowercase())
-                || entry.table.is_view()
+                || !is_table_handled_by_priority_queue(&entry.table)
             {
                 continue;
             }
@@ -1201,7 +1204,7 @@ impl AnalysisPriorityQueue {
             self.handle_ddl_event_unrecovered(run_auto_analyze, event)
         }))
         .unwrap_or_else(|payload| {
-            tidb_logutil::log_recovered_panic("AnalysisPriorityQueue.HandleDDLEvent", payload.as_ref());
+            tidb_util::misc::recover("stats", "AnalysisPriorityQueue.HandleDDLEvent", payload);
             Ok(())
         })
     }
@@ -1512,7 +1515,7 @@ impl AnalysisPriorityQueue {
         let factory = Self::job_factory(inventory);
         for entry in &inventory.tables {
             if tidb_metadef::is_mem_or_sys_db(&entry.schema_name.to_ascii_lowercase())
-                || entry.table.is_view()
+                || !is_table_handled_by_priority_queue(&entry.table)
                 || inventory.locked_table_ids.contains(&entry.table.id)
             {
                 continue;
@@ -1634,6 +1637,9 @@ impl AnalysisPriorityQueue {
         partition_id: Option<i64>,
         factory: &AnalysisJobFactory,
     ) -> Option<AnalysisJob> {
+        if !is_table_handled_by_priority_queue(&entry.table) {
+            return None;
+        }
         if entry.table.partition.is_none() {
             if inventory.locked_table_ids.contains(&entry.table.id) {
                 return None;
@@ -2006,6 +2012,12 @@ fn analyze_version_matches(stats: &Table, requested_version: i32) -> bool {
         stats.hist_coll.pseudo,
         i64::from(requested_version),
     )
+}
+
+/// Go `isTableHandledByPriorityQueue`: a view has no rows, and the
+/// materialized view service analyzes the materialized view logs.
+fn is_table_handled_by_priority_queue(table: &TableInfo) -> bool {
+    !table.is_view() && table.materialized_view_log.is_none()
 }
 
 fn indexes_needing_analyze(table: &TableInfo, stats: &Table) -> HashSet<i64> {
@@ -2787,9 +2799,9 @@ mod tests {
                 kind: "analyzeTable".to_owned(),
                 table_id: 1,
                 weight,
-                partition_ids: Vec::new(),
-                index_ids: Vec::new(),
-                partition_index_ids,
+                partition_ids: None,
+                index_ids: None,
+                partition_index_ids: Some(partition_index_ids),
                 indicators: IndicatorsJson {
                     change_percentage: "0.00%".to_owned(),
                     table_size: "0.00".to_owned(),
@@ -2802,8 +2814,8 @@ mod tests {
             let encoded = serde_json::to_string(&json_value(1.0)).unwrap();
             assert_eq!(
                 encoded,
-                "{\"type\":\"analyzeTable\",\"table_id\":1,\"weight\":1,\"partition_ids\":[],\"index_ids\":[],\"partition_index_ids\":{\"10\":[101],\"2\":[22]},\"indicators\":{\"change_percentage\":\"0.00%\",\"table_size\":\"0.00\",\"last_analysis_duration\":\"0s\"},\"has_newly_added_index\":true}",
-                "Go encoding/json preserves declaration order, emits integral floats without `.0`, and sorts integer map keys by decimal text"
+                "{\"type\":\"analyzeTable\",\"table_id\":1,\"weight\":1,\"partition_ids\":null,\"index_ids\":null,\"partition_index_ids\":{\"10\":[101],\"2\":[22]},\"indicators\":{\"change_percentage\":\"0.00%\",\"table_size\":\"0.00\",\"last_analysis_duration\":\"0s\"},\"has_newly_added_index\":true}",
+                "Go encoding/json preserves declaration order, writes a nil slice as null, emits integral floats without `.0`, and sorts integer map keys by decimal text"
             );
         }
         let encoded_weight = |weight| {
@@ -2979,6 +2991,62 @@ mod tests {
         assert!(queue.is_empty().unwrap());
         queue.close();
         assert_eq!(queue.len().unwrap_err(), QueueError::NotInitialized);
+    }
+
+    /// Go `isTableHandledByPriorityQueue` at both of its call sites: a
+    /// materialized view log gets no job when the queue is built, when its
+    /// row counts change, or when a must-retry table is queued again.
+    #[test]
+    fn materialized_view_log_tables_get_no_job() {
+        let mut log = (*table_info(40, "$mlog$t", &[])).clone();
+        log.materialized_view_log = Some(GoShared::new(Default::default()));
+        let mut image = inventory(
+            vec![InventoryTable {
+                schema_name: "test".to_owned(),
+                table: Arc::new(log),
+                global_stats: Some(stats(40, 5, 100, 60)),
+                partition_stats: HashMap::new(),
+            }],
+            PartitionPruneMode::Dynamic,
+        );
+        let source = Arc::new(MockJobContext {
+            inventory: Mutex::new(Some(image.clone())),
+            next_check_version: std::sync::atomic::AtomicU64::new(10),
+            ..MockJobContext::default()
+        });
+        let queue = AnalysisPriorityQueue::new(source.clone());
+        queue.initialize().unwrap();
+        assert!(queue.is_empty().unwrap());
+
+        image.tables[0].global_stats = Some(stats(40, 11, 100, 70));
+        *source.inventory.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(image);
+        queue.process_dml_changes().unwrap();
+        assert!(queue.is_empty().unwrap());
+
+        queue.lock_state().must_retry_jobs.insert(40);
+        queue.requeue_must_retry_jobs().unwrap();
+        assert!(queue.is_empty().unwrap());
+        queue.close();
+    }
+
+    /// Go master `GET /stats/priority-queue` for each job type: the targets
+    /// a type does not have are nil in Go, so `null`; its own empty slice
+    /// stays `[]`, and its own empty map `{}`.
+    #[test]
+    fn job_json_writes_the_targets_of_other_job_types_as_null() {
+        let targets = |job: AnalysisJob| {
+            let json = serde_json::to_value(job.as_json()).unwrap();
+            ["partition_ids", "index_ids", "partition_index_ids"].map(|key| json[key].to_string())
+        };
+        assert_eq!(targets(job(1, 1.0)), ["null", "[]", "null"]);
+        assert_eq!(
+            targets(AnalysisJob::StaticPartitioned(Default::default())),
+            ["null", "[]", "null"]
+        );
+        assert_eq!(
+            targets(AnalysisJob::DynamicPartitioned(Default::default())),
+            ["[]", "null", "{}"]
+        );
     }
 
     #[test]
@@ -3341,7 +3409,7 @@ mod tests {
             .create_non_partitioned_table_analysis_job(&table, &table_stats)
             .unwrap();
         assert_eq!(job.indicators().change_percentage, 0.0);
-        assert_eq!(job.as_json().index_ids, [7]);
+        assert_eq!(job.as_json().index_ids, Some(vec![7]));
         assert!(matches!(
             job,
             AnalysisJob::NonPartitioned(NonPartitionedTableAnalysisJob {

@@ -1339,7 +1339,7 @@ const UNICODE_LOWERCASE_LETTERS: &[(u32, u32)] = &[
     (0x1E922, 0x1E943),
 ]; // 664 ranges
 
-fn contains_codepoint(ranges: &[(u32, u32)], character: char) -> bool {
+pub(crate) fn contains_codepoint(ranges: &[(u32, u32)], character: char) -> bool {
     let codepoint = character as u32;
     ranges
         .binary_search_by(|&(start, end)| {

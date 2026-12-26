@@ -1,0 +1,242 @@
+## ttl_interval_errors
+create table u0(id varchar(10) primary key, c datetime)
+create table u1(id int primary key, c datetime) ttl = c + interval 'abc' day
+=> ERR 1292 Truncated incorrect DECIMAL value: 'abc'
+create table u2(id int primary key, c datetime) ttl = c + interval '1x' day
+=> ERR 1292 Truncated incorrect DECIMAL value: '1x'
+create table u3(id int primary key, c datetime) ttl = c + interval '' day
+=> ERR 1292 Truncated incorrect DECIMAL value: ''
+create table u4(id int primary key, c datetime) ttl = c + interval '1.5' day
+=> ERR 1292 Truncated incorrect DECIMAL value: '1.5'
+create table u5(id int primary key, c datetime) ttl = c + interval 1.5 day
+create table u6(id int primary key, c datetime) ttl = c + interval 99999 year
+=> ERR 1441 Datetime function: datetime field overflow
+create table u7(id int primary key, c datetime) ttl = c + interval null day
+=> ERR 1292 Incorrect time value: '{0 0 0 0 0 0 0}'
+create table u8(id int primary key, c datetime) ttl = c + interval 99999999999999999999 hour
+=> ERR 1292 Truncated incorrect DECIMAL value: '99999999999999999999'
+create table u9(id int primary key, c datetime) ttl = c + interval '1:3' hour_minute
+create table u10(id int primary key, c datetime) ttl = c + interval 'x:3' hour_minute
+create table u11(id int primary key, c datetime) ttl = c + interval '1' day
+alter table u0 ttl = c + interval 'abc' hour
+=> ERR 1292 Truncated incorrect DECIMAL value: 'abc'
+alter table u0 ttl = c + interval 99999 year
+=> ERR 1441 Datetime function: datetime field overflow
+show create table u0
+=> ROWS u0|CREATE TABLE `u0` (\n  `id` varchar(10) NOT NULL,\n  `c` datetime DEFAULT NULL,\n  PRIMARY KEY (`id`) /*T![clustered_index] CLUSTERED */\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+## add_column_current_timestamp_text
+create table w (a int)
+insert into w values (1)
+alter table w add column c1 varchar(30) default 'CURRENT_TIMESTAMP'
+alter table w add column c2 varchar(30) default 'current_timestamp'
+alter table w add column c3 enum('CURRENT_TIMESTAMP','x') default 'CURRENT_TIMESTAMP'
+alter table w add column c4 set('CURRENT_TIMESTAMP','x') default 'CURRENT_TIMESTAMP'
+alter table w add column c5 varbinary(30) default 'CURRENT_TIMESTAMP'
+alter table w add column c6 int default 'CURRENT_TIMESTAMP'
+=> ERR 1067 Invalid default value for 'c6'
+alter table w add column c8 date default 'CURRENT_TIMESTAMP'
+=> ERR 1067 Invalid default value for 'c8'
+alter table w add column c9 time default 'CURRENT_TIMESTAMP'
+=> ERR 1292 Truncated incorrect time value: 'CURRENT_TIMESTAMP'
+select * from w
+=> ROWS 1|CURRENT_TIMESTAMP|current_timestamp|CURRENT_TIMESTAMP|CURRENT_TIMESTAMP|CURRENT_TIMESTAMP
+## add_primary_key_generated_column
+create table g1 (a int not null, b int as (a+1) not null, c int)
+alter table g1 add primary key (b)
+=> ERR 3106 'Defining a virtual generated column as primary key' is not supported for generated columns.
+alter table g1 add primary key (a, b)
+=> ERR 3106 'Defining a virtual generated column as primary key' is not supported for generated columns.
+alter table g1 add column d int, add primary key (b)
+=> ERR 3106 'Defining a virtual generated column as primary key' is not supported for generated columns.
+create table g2 (a int not null, b int as (a+1) stored not null, c int)
+alter table g2 add primary key (b)
+select column_name, column_key from information_schema.columns where table_name = 'g2' order by ordinal_position
+=> ROWS a|;b|PRI;c|
+## alter_sequence_restart
+create sequence sq1
+alter sequence sq1 restart restart with 50
+select nextval(sq1)
+=> ROWS 50
+alter sequence sq1 restart with 5 restart with 9
+select nextval(sq1)
+=> ROWS 9
+alter sequence sq1 restart with 70 restart
+select nextval(sq1)
+=> ROWS 70
+alter sequence sq1 restart
+select nextval(sq1)
+=> ROWS 1
+create sequence s8 increment -9223372036854775808
+=> ERR 4136 Sequence 'test.s8' values are conflicting
+create sequence s9
+alter sequence s9 increment -9223372036854775808
+=> ERR 4136 Sequence 'test.s9' values are conflicting
+## renamed_sequence_keeps_its_name
+create sequence s6
+select nextval(s6)
+=> ROWS 1
+rename table s6 to s66
+show create sequence s66
+=> ROWS s66|CREATE SEQUENCE `s66` start with 1 minvalue 1 maxvalue 9223372036854775806 increment by 1 cache 1000 nocycle ENGINE=InnoDB
+select nextval(s66)
+=> ROWS 1001
+select nextval(s6)
+=> ERR 1146 Table 'test.s6' doesn't exist
+## timestamp_default_current_date
+create table ts1 (a timestamp default curdate())
+=> ERR 1292 Incorrect datetime value: 'CURRENT_DATE'
+create table ts2 (a timestamp default current_date())
+=> ERR 1292 Incorrect datetime value: 'CURRENT_DATE'
+create table ts3 (a timestamp default (current_date))
+=> ERR 1292 Incorrect datetime value: 'CURRENT_DATE'
+create table ts5 (a timestamp(3) default (curdate()))
+=> ERR 1067 Invalid default value for 'a'
+create table ts6 (a datetime default (curdate()), b date default (current_date))
+alter table ts6 add column c timestamp default (curdate())
+=> ERR 1292 Incorrect datetime value: 'CURRENT_DATE'
+alter table ts6 modify column a timestamp default (curdate())
+=> ERR 1292 Incorrect datetime value: 'CURRENT_DATE'
+alter table ts6 alter column a set default (current_date)
+create table ts7 (a timestamp)
+alter table ts7 alter column a set default (current_date)
+=> ERR 1292 Incorrect datetime value: 'CURRENT_DATE'
+show create table ts6
+=> ROWS ts6|CREATE TABLE `ts6` (\n  `a` datetime DEFAULT (CURRENT_DATE),\n  `b` date DEFAULT (CURRENT_DATE)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+show create table ts7
+=> ROWS ts7|CREATE TABLE `ts7` (\n  `a` timestamp NULL DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+## partition_by_key_without_columns
+create table t33 (a int) partition by key() partitions 3
+=> ERR 1105 expression should not be an empty string
+create table t34 (a int primary key) partition by key() partitions 3
+create table t35 (a int not null, unique key(a)) partition by key() partitions 3
+create table t36 (a int, unique key(a)) partition by key() partitions 3
+=> ERR 1105 Table partition metadata not correct, neither partition expression or list of partition columns
+create table t37 (a int) partition by linear key() partitions 3
+=> ERR 1105 expression should not be an empty string
+create table t38 (a int)
+alter table t38 partition by key() partitions 3
+=> ERR 1105 expression should not be an empty string
+## partition_expression_text
+create table x1(d date) partition by hash(datediff(d,'2020-01-01')) partitions 2
+show create table x1
+=> ROWS x1|CREATE TABLE `x1` (\n  `d` date DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY HASH (DATEDIFF(`d`, _UTF8MB4'2020-01-01')) PARTITIONS 2
+create table x2(d date)
+alter table x2 partition by hash(datediff(d,'2020-01-01')) partitions 2
+show create table x2
+=> ROWS x2|CREATE TABLE `x2` (\n  `d` date DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY HASH (DATEDIFF(`d`, _UTF8MB4'2020-01-01')) PARTITIONS 2
+create table x3(d datetime) partition by range columns(d) (partition p0 values less than ('2020-01-01'))
+show create table x3
+=> ROWS x3|CREATE TABLE `x3` (\n  `d` datetime DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY RANGE COLUMNS(`d`)\n(PARTITION `p0` VALUES LESS THAN ('2020-01-01 00:00:00'))
+## foreign_key_child_index
+create table ps (t text)
+create table c30 (s text, foreign key(s) references ps(t))
+=> ERR 1170 BLOB/TEXT column 's' used in key specification without a key length
+create table c31 (s text, key(s(5)), foreign key(s) references ps(t))
+=> ERR 1170 BLOB/TEXT column 's' used in key specification without a key length
+create table pi (a int primary key)
+create table ci (a int, foreign key fk(a) references pi(a))
+select index_name, column_name from information_schema.statistics where table_name = 'ci'
+=> ROWS fk|a
+## auto_random_allocation_note
+create table ar (a bigint primary key auto_random)
+show warnings
+=> ROWS Note|1105|Available implicit allocation times: 288230376151711743
+create table ar3 (a bigint primary key auto_random(3))
+show warnings
+=> ROWS Note|1105|Available implicit allocation times: 1152921504606846975
+create table ar4 (a bigint primary key auto_random(3,40))
+show warnings
+=> ROWS Note|1105|Available implicit allocation times: 68719476735
+create table ar5 (a bigint unsigned primary key auto_random(3,40))
+show warnings
+=> ROWS Note|1105|Available implicit allocation times: 137438953471
+create table if not exists ar (a bigint primary key auto_random)
+show warnings
+=> ROWS Note|1105|Available implicit allocation times: 288230376151711743;Note|1050|Table 'test.ar' already exists
+## interval_partition_messages
+create table t3 (a datetime) partition by range columns (a) interval (1 month) first partition less than ('2020-01-01') last partition less than ('2020-08-01')
+alter table t3 last partition less than ('2020-08-15')
+=> ERR 8200 Unsupported INTERVAL: expr (2020-08-15 00:00:00) not matching FIRST + n INTERVALs ('2020-08-01 00:00:00' + n * 1 MONTH)
+alter table t3 first partition less than ('2020-01-15')
+=> ERR 8200 Unsupported INTERVAL: expr (2020-01-15 00:00:00) not matching FIRST + n INTERVALs ('2020-01-01 00:00:00' + n * 1 MONTH)
+alter table t3 last partition less than ('2020-09-01')
+show create table t3
+=> ROWS t3|CREATE TABLE `t3` (\n  `a` datetime DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY RANGE COLUMNS(`a`)\n(PARTITION `P_LT_2020-01-01 00:00:00` VALUES LESS THAN ('2020-01-01 00:00:00'),\n PARTITION `P_LT_2020-02-01 00:00:00` VALUES LESS THAN ('2020-02-01 00:00:00'),\n PARTITION `P_LT_2020-03-01 00:00:00` VALUES LESS THAN ('2020-03-01 00:00:00'),\n PARTITION `P_LT_2020-04-01 00:00:00` VALUES LESS THAN ('2020-04-01 00:00:00'),\n PARTITION `P_LT_2020-05-01 00:00:00` VALUES LESS THAN ('2020-05-01 00:00:00'),\n PARTITION `P_LT_2020-06-01 00:00:00` VALUES LESS THAN ('2020-06-01 00:00:00'),\n PARTITION `P_LT_2020-07-01 00:00:00` VALUES LESS THAN ('2020-07-01 00:00:00'),\n PARTITION `P_LT_2020-08-01 00:00:00` VALUES LESS THAN ('2020-08-01 00:00:00'),\n PARTITION `P_LT_2020-09-01 00:00:00` VALUES LESS THAN ('2020-09-01 00:00:00'))
+## cut_decimal_default_warnings
+create table d1 (a decimal(5,2) default '1.555')
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DECIMAL value: '1.555'
+insert into d1 values ()
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DECIMAL value: '1.555'
+insert into d1 values (),()
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DECIMAL value: '1.555'
+insert into d1 values (default)
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DECIMAL value: '1.555'
+insert into d1 set a=default(a)
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DECIMAL value: '1.555'
+update d1 set a=default
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DECIMAL value: '1.555'
+create table d2 (b int)
+show warnings
+=> ROWS 
+alter table d2 add column a decimal(5,2) default '1.555'
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DECIMAL value: '1.555'
+alter table d2 modify column a decimal(5,1) default '1.555'
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DECIMAL value: '1.555'
+alter table d2 alter column a set default '1.777'
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DECIMAL value: '1.777'
+create table w3 (id int primary key, a decimal(5,2) not null default '1.555')
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DECIMAL value: '1.555'
+replace into w3 (id) values (1)
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DECIMAL value: '1.555'
+insert into w3 (id) values (1) on duplicate key update a=default
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DECIMAL value: '1.555';Warning|1292|Truncated incorrect DECIMAL value: '1.555'
+create table w1 (id int, a datetime default '2020-03-27 20:20:20 123456')
+show warnings
+=> ROWS Warning|1292|Truncated incorrect datetime value: '2020-03-27 20:20:20 123456'
+insert into w1 (id) values (1)
+show warnings
+=> ROWS 
+select * from d1
+=> ROWS 1.56;1.56;1.56;1.56;1.56
+select * from w3
+=> ROWS 1|1.56
+## materialized_view_needs_metadata_lock
+set global tidb_mview_enable=on
+set tidb_mview_enable=on
+create table mt (id int primary key, a int, b int)
+create materialized view log on mt (a,b)
+create materialized view mv1 (a, c) as select a, count(*) from mt group by a
+set global tidb_enable_metadata_lock=off
+=> ERR 1105 cannot disable tidb_enable_metadata_lock while materialized views or materialized view logs exist
+=> NEXTGEN ERR 1235 setting tidb_enable_metadata_lock is not supported in the next generation of TiDB
+show warnings
+=> ROWS Error|1105|cannot disable tidb_enable_metadata_lock while materialized views or materialized view logs exist
+=> NEXTGEN ROWS Error|1235|setting tidb_enable_metadata_lock is not supported in the next generation of TiDB
+select @@global.tidb_enable_metadata_lock
+=> ROWS 1
+drop materialized view mv1
+drop materialized view log on mt
+set global tidb_enable_metadata_lock=off
+=> NEXTGEN ERR 1235 setting tidb_enable_metadata_lock is not supported in the next generation of TiDB
+select @@global.tidb_enable_metadata_lock
+=> ROWS 0
+=> NEXTGEN ROWS 1
+create materialized view log on mt (a,b)
+=> ERR 8200 Materialized views and materialized view logs require tidb_enable_metadata_lock to be ON
+=> NEXTGEN OK
+set global tidb_enable_metadata_lock=on
+=> NEXTGEN ERR 1235 setting tidb_enable_metadata_lock is not supported in the next generation of TiDB
+create materialized view log on mt (a,b)
+=> NEXTGEN ERR 1050 Table 'test.$mlog$mt' already exists

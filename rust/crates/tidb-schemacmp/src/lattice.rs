@@ -100,7 +100,7 @@ impl fmt::Display for IncompatibleError {
             match context {
                 ErrorContext::TupleIndex(index) => write!(formatter, "at tuple index {index}: ")?,
                 ErrorContext::MapKey(key) => {
-                    write!(formatter, "at map key {}: ", tidb_mysql::errors::go_quote_string(key))?;
+                    write!(formatter, "at map key {}: ", tidb_go_strconv::quote_bytes(key.as_bytes()))?;
                 }
             }
         }
@@ -876,8 +876,8 @@ impl StringList {
                 return Err(IncompatibleError::raw(format!(
                     "at string list index {}: distinct values ({} vs {})",
                     index,
-                    tidb_mysql::errors::go_quote_bytes(self.0[index].as_bytes()),
-                    tidb_mysql::errors::go_quote_bytes(b.0[index].as_bytes()),
+                    tidb_go_strconv::quote_bytes(self.0[index].as_bytes()),
+                    tidb_go_strconv::quote_bytes(b.0[index].as_bytes()),
                 )));
             }
         }

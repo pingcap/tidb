@@ -84,9 +84,9 @@ use tidb_exprctx::Columns;
 use tidb_memory::{ArcAction, Tracker};
 
 use tidb_variable::mem_quota::StatementMemory;
-use crate::{less_row, build_key_columns};
+use crate::build_key_columns;
 use tidb_expression_aggregation::ByItems;
-use tidb_driver_error::panic_recovery::recover_worker_panic;
+use tidb_driver_error::panic_recovery::recover_and_log;
 use crate::topn_chunk_heap::TopNChunkHeap;
 use crate::topn_spill::{SpilledRun, TopNSpillAction, SPILL_CHUNK_SIZE};
 
@@ -159,10 +159,8 @@ pub struct TopNExec<C: Columns> {
     /// rows it dropped -- Go's `outputRowNum`, which is compared against BOTH
     /// `offset` and `offset + count`.
     merged: u64,
-    /// Go `multiWayMergeImpl.elements`: one current head per non-empty run,
-    /// maintained as a min-heap throughout chunk-at-a-time result emission.
-    merge_heads: Vec<TopNMergeHead>,
-    merge_initialized: bool,
+    /// Go `multiWayMerge`.
+    merger: crate::multi_way_merge::MultiWayMerger,
     /// Go `spillChunkSize` (a package var so tests can shrink it).
     spill_chunk_size: usize,
     /// Go `TopNExec.Concurrency`: workers are activated only after spilling
@@ -215,11 +213,6 @@ fn spill_parallel_worker_heap(
         *accounted = 0;
     }
     Ok(())
-}
-
-struct TopNMergeHead {
-    run_id: usize,
-    key: Vec<Datum>,
 }
 
 /// The prefix-index keys that make Go's RankTopN safe to stop reading.
@@ -381,8 +374,7 @@ where
             runs: Vec::new(),
             spilled_runs: 0,
             merged: 0,
-            merge_heads: Vec::new(),
-            merge_initialized: false,
+            merger: Default::default(),
             spill_chunk_size: SPILL_CHUNK_SIZE,
             cop_heap: false,
             parallelism: 1,
@@ -662,7 +654,7 @@ where
             });
         }
 
-        let fetch_result = recover_worker_panic(|| {
+        let fetch_result = recover_and_log(crate::log_panic, || {
             loop {
                 self.memory.check().map_err(ExecError::from)?;
                 let mut chunk = self.child.new_chunk();
@@ -677,7 +669,7 @@ where
                 let completion_sender = completed_tx.clone();
                 in_flight += 1;
                 tidb_goruntime::worker_pool::enqueue_public(Box::new(move || {
-                    let result = recover_worker_panic(|| worker.process_chunk(chunk));
+                    let result = recover_and_log(crate::log_panic, || worker.process_chunk(chunk));
                     // Exactly one completion per admitted worker, and capacity
                     // for all workers: publication never parks a CPU thread.
                     let _ = completion_sender.send((worker, result));
@@ -691,7 +683,7 @@ where
                     let outcomes = tidb_goruntime::worker_pool::map(
                         std::mem::take(&mut idle).into_iter().map(|mut worker| {
                             move || {
-                                let result = recover_worker_panic(|| worker.spill());
+                                let result = recover_and_log(crate::log_panic, || worker.spill());
                                 (worker, result)
                             }
                         }),
@@ -717,7 +709,7 @@ where
         let results = tidb_goruntime::worker_pool::map(
             idle.into_iter().map(|mut worker| {
                 move || {
-                    recover_worker_panic(|| {
+                    recover_and_log(crate::log_panic, || {
                         worker.spill()?;
                         Ok(ParallelTopNWorkerResult {
                             runs: std::mem::take(&mut worker.runs),
@@ -919,106 +911,22 @@ where
     /// is exactly what Go's shortcut does -- and this port's runs are never
     /// longer than `offset + count`, so the cut Go's shortcut omits can never
     /// fire either.
-    ///
-    /// Like Go's `multiWayMergeImpl`, the current run heads live in a
-    /// persistent min-heap. Replacing one head is O(log runs), and the heap is
-    /// retained when a result chunk fills so later `Next` calls resume without
-    /// rebuilding it.
     fn next_merged(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
-        let limit = self.total_limit;
-        let mut runs = std::mem::take(&mut self.runs);
-        let result = (|| -> Result<(), ExecError> {
-            if !self.merge_initialized {
-                self.merge_heads.clear();
-                for (run_id, run) in runs.iter_mut().enumerate() {
-                    run.load_head(&self.by_items, &self.ctx)?;
-                    if let Some(key) = run.head_key() {
-                        self.merge_heads.push(TopNMergeHead {
-                            run_id,
-                            key: key.to_vec(),
-                        });
-                    }
-                }
-                let mut compare_error = None;
-                tidb_goruntime::go_heap::init(&mut self.merge_heads, &mut |left, right| {
-                    match less_row(&self.by_items, &left.key, &right.key) {
-                        Ok(ordering) => ordering == Ordering::Less,
-                        Err(error) => {
-                            if compare_error.is_none() {
-                                compare_error = Some(error);
-                            }
-                            false
-                        }
-                    }
-                });
-                if let Some(error) = compare_error {
-                    return Err(error);
-                }
-                self.merge_initialized = true;
+        self.merger.init(&mut self.runs, &self.by_items, &self.ctx)?;
+        while !req.is_full() && self.merged < self.total_limit {
+            let Some(run_id) = self.merger.first() else {
+                break;
+            };
+            let run = &mut self.runs[run_id];
+            if self.merged >= self.offset {
+                run.take_head_into(req, self.column_idxs_used_by_child.as_deref());
+            } else {
+                run.drop_head();
             }
-            while !req.is_full() && self.merged < limit {
-                let Some(head) = self.merge_heads.first() else {
-                    break;
-                };
-                let run_id = head.run_id;
-                if self.merged >= self.offset {
-                    runs[run_id].take_head_into(req, self.column_idxs_used_by_child.as_deref());
-                } else {
-                    runs[run_id].drop_head();
-                }
-                self.merged += 1;
-                runs[run_id].load_head(&self.by_items, &self.ctx)?;
-                if let Some(key) = runs[run_id].head_key() {
-                    self.merge_heads[0].key = key.to_vec();
-                    let mut compare_error = None;
-                    tidb_goruntime::go_heap::fix(
-                        &mut self.merge_heads,
-                        0,
-                        &mut |left, right| match less_row(
-                            &self.by_items,
-                            &left.key,
-                            &right.key,
-                        ) {
-                            Ok(ordering) => ordering == Ordering::Less,
-                            Err(error) => {
-                                if compare_error.is_none() {
-                                    compare_error = Some(error);
-                                }
-                                false
-                            }
-                        },
-                    );
-                    if let Some(error) = compare_error {
-                        return Err(error);
-                    }
-                } else {
-                    let mut compare_error = None;
-                    tidb_goruntime::go_heap::remove(
-                        &mut self.merge_heads,
-                        0,
-                        &mut |left, right| match less_row(
-                            &self.by_items,
-                            &left.key,
-                            &right.key,
-                        ) {
-                            Ok(ordering) => ordering == Ordering::Less,
-                            Err(error) => {
-                                if compare_error.is_none() {
-                                    compare_error = Some(error);
-                                }
-                                false
-                            }
-                        },
-                    );
-                    if let Some(error) = compare_error {
-                        return Err(error);
-                    }
-                }
-            }
-            Ok(())
-        })();
-        self.runs = runs;
-        result
+            self.merged += 1;
+            self.merger.advance(run, &self.by_items, &self.ctx)?;
+        }
+        Ok(())
     }
 }
 
@@ -1036,8 +944,7 @@ where
         self.spilled_runs = 0;
         self.parallel_worker_chunks.clear();
         self.merged = 0;
-        self.merge_heads.clear();
-        self.merge_initialized = false;
+        self.merger = Default::default();
         self.need_spill.store(false, SeqCst);
         // Go `TopNExec.Open`: an operator re-opened by an Apply's inner side
         // must not keep charging for the rows it just dropped.
@@ -1067,14 +974,14 @@ where
         if !self.fetched {
             // Go `fetchChunks` and `executeTopN` recover a panic into the
             // result channel.
-            tidb_driver_error::panic_recovery::recover_executor_panic(|| self.fetch_and_select())?;
+            recover_and_log(crate::log_panic, || self.fetch_and_select())?;
             self.fetched = true;
         }
         if !self.runs.is_empty() {
             if let [only] = self.runs.as_mut_slice() {
                 only.generate_top_n_results_when_spill_only_once();
             }
-            return tidb_driver_error::panic_recovery::recover_executor_panic(|| {
+            return recover_and_log(crate::log_panic, || {
                 self.next_merged(req)
             });
         }
@@ -1109,8 +1016,7 @@ where
             run.close();
         }
         self.runs.clear();
-        self.merge_heads.clear();
-        self.merge_initialized = false;
+        self.merger = Default::default();
         if let Some(action) = self.registered_action.take() {
             self.memory
                 .session_tracker()

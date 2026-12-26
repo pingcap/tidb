@@ -147,39 +147,57 @@ fn replace_verbs(template: &str) -> String {
 
 /// The spans of `text` that the verbs of `template` formatted, when `text`
 /// is `template` with its verbs filled in: the error's arguments, which Go
-/// keeps and Rust recovers. Each argument extends to the first occurrence of
-/// the literal that follows its verb.
-fn template_args(template: &str, text: &str) -> Option<Vec<(usize, usize)>> {
+/// keeps and Rust recovers. The literal after a verb may occur in the argument
+/// too: an argument at a `data` position is taken as long as the rest still
+/// matches, so all of a data value is in it, and any other as short.
+fn template_args(template: &str, text: &str, data: &[usize]) -> Option<Vec<(usize, usize)>> {
     let verbs = printf_verbs(template);
-    let mut args = Vec::with_capacity(verbs.len());
-    let mut pos = 0;
-    let mut last = 0;
-    for (index, (start, end)) in verbs.iter().enumerate() {
-        let literal = &template[last..*start];
-        if !text[pos..].starts_with(literal) {
-            return None;
-        }
-        pos += literal.len();
-        let next_literal = &template[*end..verbs.get(index + 1).map_or(template.len(), |next| next.0)];
-        let arg_end = if index + 1 == verbs.len() && next_literal.is_empty() {
-            text.len()
-        } else if next_literal.is_empty() {
-            // Two adjacent verbs: nothing tells where the first one ends.
-            return None;
-        } else if index + 1 == verbs.len() {
-            // The last literal ends the text.
-            if !text.ends_with(next_literal) || text.len() - next_literal.len() < pos {
-                return None;
-            }
-            text.len() - next_literal.len()
-        } else {
-            pos + text[pos..].find(next_literal)?
-        };
-        args.push((pos, arg_end));
-        pos = arg_end;
-        last = *end;
+    let first = verbs.first().map_or(template.len(), |verb| verb.0);
+    let rest = text.strip_prefix(&template[..first])?;
+    if verbs.is_empty() {
+        return rest.is_empty().then(Vec::new);
     }
-    (text[pos..] == template[last..]).then_some(args)
+    let mut args = Vec::with_capacity(verbs.len());
+    match_args(template, text, &verbs, data, first, &mut args).then_some(args)
+}
+
+/// Matches the verbs of `template` after `args` with `text` from `pos` on.
+fn match_args(
+    template: &str,
+    text: &str,
+    verbs: &[(usize, usize)],
+    data: &[usize],
+    pos: usize,
+    args: &mut Vec<(usize, usize)>,
+) -> bool {
+    let index = args.len();
+    let end = verbs[index].1;
+    let Some(next) = verbs.get(index + 1) else {
+        // The last literal ends the text.
+        let Some(value) = text[pos..].strip_suffix(&template[end..]) else {
+            return false;
+        };
+        args.push((pos, pos + value.len()));
+        return true;
+    };
+    let literal = &template[end..next.0];
+    if literal.is_empty() {
+        // Two adjacent verbs: nothing tells where the first one ends.
+        return false;
+    }
+    let mut try_end = |arg_end: usize| {
+        args.push((pos, arg_end));
+        let matched = match_args(template, text, verbs, data, arg_end + literal.len(), args);
+        if !matched {
+            args.pop();
+        }
+        matched
+    };
+    if data.contains(&index) {
+        text[pos..].rmatch_indices(literal).any(|(at, _)| try_end(pos + at))
+    } else {
+        text[pos..].match_indices(literal).any(|(at, _)| try_end(pos + at))
+    }
 }
 
 /// Go `stmtctx.MaskingPolicyCheck`: a masking policy the statement's plan
@@ -232,7 +250,7 @@ pub fn redact_masking_diagnostic(code: Option<u16>, message: &str, evaluated: bo
     let Some(template) = template_of(code) else {
         return keep_txn_retryable_mark(message, redact_masking_text("", code));
     };
-    if template_args(template, message).is_some_and(|args| !args.is_empty()) {
+    if template_args(template, message, &[]).is_some_and(|args| !args.is_empty()) {
         // Nothing tells which arguments are data values.
         return keep_txn_retryable_mark(message, replace_verbs(template));
     }
@@ -264,10 +282,10 @@ fn redact_masking_data_values(code: u16, message: &str) -> Option<String> {
         let Some(template) = template_of(candidate) else {
             continue;
         };
-        let Some(args) = template_args(template, message) else {
+        let pos = MASKING_REDACT_ARG_POS_BY_CODE.get(&candidate).copied().unwrap_or(pos);
+        let Some(args) = template_args(template, message, pos) else {
             continue;
         };
-        let pos = MASKING_REDACT_ARG_POS_BY_CODE.get(&candidate).copied().unwrap_or(pos);
         if args.is_empty() {
             break;
         }
@@ -382,6 +400,23 @@ mod tests {
                 true
             )),
             "Duplicate entry '?' for key 'tu.uk'"
+        );
+        // The value holds the text that follows it in the template.
+        assert_eq!(
+            message(redact_masking_diagnostic(
+                Some(errno::ErrDupEntry),
+                "Duplicate entry 'b' for key 'tail' for key 'h2.PRIMARY'",
+                false
+            )),
+            "Duplicate entry '?' for key 'h2.PRIMARY'"
+        );
+        assert_eq!(
+            message(redact_masking_diagnostic(
+                Some(errno::ErrTruncatedWrongValue),
+                "Truncated incorrect INTEGER value: 'a value: 'b'",
+                false
+            )),
+            "Truncated incorrect INTEGER value: '?'"
         );
         assert_eq!(
             message(redact_masking_diagnostic(

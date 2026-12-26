@@ -352,7 +352,7 @@ impl Drop for RangeTaskMetricReset {
 /// Creates the fresh 20-second cumulative backoffer used by every source
 /// region-cache batch load.
 pub fn new_locate_region_backoffer(cancellation: Cancellation) -> RetryBackoffer {
-    RetryBackoffer::new(cancellation, LOCATE_REGION_MAX_BACKOFF_MS)
+    RetryBackoffer::with_variables(cancellation, LOCATE_REGION_MAX_BACKOFF_MS, crate::kv::default_variables())
 }
 
 /// A reusable destructive range operation with source-compatible progress

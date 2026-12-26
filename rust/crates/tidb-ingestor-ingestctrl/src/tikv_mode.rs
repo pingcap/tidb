@@ -134,18 +134,26 @@ mod tests {
         switched: Mutex<Vec<(String, i32, usize)>>,
     }
 
-    impl ImportClient for Stores {
-        fn get_region(&self, _: &[u8]) -> crate::Result<crate::region_job::RegionInfo> {
+    impl tidb_br::restore::split::ScanRegions for Stores {
+        fn scan_regions(
+            &self,
+            _: &Context,
+            _: &[u8],
+            _: &[u8],
+            _: usize,
+        ) -> tidb_br::errors::Result<Vec<crate::region_job::RegionInfo>> {
             unreachable!()
         }
-        fn invalidate_region(&self, _: &crate::region_job::RegionInfo) {}
+    }
+
+    impl ImportClient for Stores {
         fn write(&self, _: u64, _: Vec<sst::WriteRequest>) -> crate::Result<sst::WriteResponse> {
             unreachable!()
         }
-        fn multi_ingest(&self, _: u64, _: sst::MultiIngestRequest) -> crate::Result<sst::IngestResponse> {
+        fn multi_ingest(&self, _: &Context, _: u64, _: sst::MultiIngestRequest) -> crate::Result<sst::IngestResponse> {
             unreachable!()
         }
-        fn ingest(&self, _: u64, _: sst::IngestRequest) -> crate::Result<sst::IngestResponse> {
+        fn ingest(&self, _: &Context, _: u64, _: sst::IngestRequest) -> crate::Result<sst::IngestResponse> {
             unreachable!()
         }
         fn duplicate_detect(
@@ -174,11 +182,11 @@ mod tests {
         }
     }
 
-    impl crate::localhelper::SplitClient for Stores {
-        fn split_keys_and_scatter(&self, _: &Context, _: &[Vec<u8>]) -> crate::Result<Vec<u64>> {
+    impl tidb_br::restore::split::SplitAndScatter for Stores {
+        fn split_keys_and_scatter(&self, _: &Context, _: &[Vec<u8>]) -> tidb_br::errors::Result<Vec<crate::region_job::RegionInfo>> {
             unreachable!()
         }
-        fn wait_regions_scattered(&self, _: &Context, _: &[u64]) -> crate::Result<usize> {
+        fn wait_regions_scattered(&self, _: &Context, _: &[crate::region_job::RegionInfo]) -> (usize, tidb_br::errors::Result<()>) {
             unreachable!()
         }
     }

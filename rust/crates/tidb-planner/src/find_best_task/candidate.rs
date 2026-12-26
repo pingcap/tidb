@@ -28,6 +28,9 @@ pub struct CandidateMetrics {
     pub multi_valued: bool,
     /// IndexMerge paths have separately estimated partial paths.
     pub partial_paths: bool,
+    /// Go `path.StoreType == kv.TiFlash`: later candidates are not compared
+    /// against a TiFlash path.
+    pub tiflash: bool,
     /// Global indexes win the global/local comparison when applicable.
     pub global: bool,
     /// Whether this candidate matches the required physical property.
@@ -57,11 +60,17 @@ pub struct CandidateMetrics {
     /// Go `countAfterAccess4IndexJoinOK`: whether that count is stable
     /// enough for skyline pruning.
     pub count_after_access_4_index_join_ok: bool,
+    /// Go `skipScanNDV`: how many representatives a Skip Scan candidate reads;
+    /// `None` for any other candidate.
+    pub skip_scan_ndv: Option<f64>,
 }
 
 impl CandidateMetrics {
     /// Go `candidatePath.getCountAfterAccess4SkylinePruning`.
     fn get_count_after_access_4_skyline_pruning(&self) -> Option<f64> {
+        if self.skip_scan_ndv.is_some() {
+            return self.skip_scan_ndv;
+        }
         if self.index_join_cols > 0 {
             return self
                 .count_after_access_4_index_join_ok
@@ -150,17 +159,15 @@ pub(crate) fn get_col2_len_from_access_conds(path: &tidb_planner_util::path::Acc
     extract(path.access_conds.iter(), path.idx_cols.iter())
 }
 
-/// Go `getIndexCandidate`: read both coverage maps and estimate stages from
-/// the logically filled path. Missing facts must not eliminate a competitor.
-pub(crate) fn get_index_candidate(
+/// The comparison facts of an index path: both coverage maps and the row
+/// estimates of its access conditions and index filters.
+pub(crate) fn index_metrics(
     source: &tidb_planner_core_operator_logicalop::DataSource,
-    index: &tidb_model::GoShared<tidb_model::IndexInfo>,
     path: &tidb_planner_util::path::AccessPath,
-    single_scan: bool,
     matches_property: bool,
-) -> Option<CandidateMetrics> {
-    let estimate = path.row_estimate?;
-    let count_after_index = path.count_after_index?;
+) -> CandidateMetrics {
+    let index = path.index.as_ref().expect("an index path reads its index");
+    let estimate = path.row_estimate.unwrap_or_default();
     let access_columns = extract(path.access_conds.iter(), path.idx_cols.iter());
     let index_columns = extract(
         path.access_conds.iter().chain(&path.index_filters),
@@ -184,10 +191,10 @@ pub(crate) fn get_index_candidate(
         path.idx_cols.iter().map(|(column, _)| column),
         &access_columns,
     );
-    Some(CandidateMetrics {
+    CandidateMetrics {
         access_columns,
         index_columns,
-        single_scan,
+        single_scan: path.is_single_scan == Some(true),
         multi_valued: index.read().mv_index,
         global: index.read().global,
         matches_property,
@@ -196,11 +203,11 @@ pub(crate) fn get_index_candidate(
         eq_or_in_count,
         range_count: path.ranges.len(),
         count_after_access: estimate.est,
-        count_after_index,
+        count_after_index: path.count_after_index.unwrap_or_default(),
         min_count_after_access: estimate.min_est,
         max_count_after_access: estimate.max_est,
         ..Default::default()
-    })
+    }
 }
 
 /// Go `hasStatsForEstimation`: the index has statistics, or every column its
@@ -233,15 +240,13 @@ pub(crate) fn has_stats_for_estimation<'a>(
     found == access_columns.len()
 }
 
-/// Go compareCandidates's result and its statement-context fix-control read.
+/// Go `compareCandidates`' two answers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CandidateComparison {
     /// 1 means left wins, -1 right wins, 0 means no skyline winner.
     pub ordering: i8,
     /// Whether the winner lacks analyzed statistics.
     pub winner_is_pseudo: bool,
-    /// Caller must record relevant optimizer fix 45132 when true.
-    pub used_row_count_ratio: bool,
 }
 
 fn compare_bool(left: bool, right: bool) -> i8 {
@@ -370,18 +375,24 @@ pub fn compare_candidates(
     let eq = compare_eq_or_in(left, right, range_max_count);
     let predicates = access + risk + eq;
     let total = access + scan + matched + global;
-    let result = |ordering, used_row_count_ratio| CandidateComparison {
+    // Go `isCandidatesPseudo`: against an index merge, only the table's
+    // statistics count.
+    let (left_pseudo, right_pseudo) = if left.partial_paths || right.partial_paths {
+        (table_pseudo, table_pseudo)
+    } else {
+        (left.pseudo, right.pseudo)
+    };
+    let result = |ordering| CandidateComparison {
         ordering,
-        used_row_count_ratio,
         winner_is_pseudo: if ordering > 0 {
-            left.pseudo
+            left_pseudo
         } else if ordering < 0 {
-            right.pseudo
+            right_pseudo
         } else {
             false
         },
     };
-    if (left.pseudo || right.pseudo)
+    if (left_pseudo || right_pseudo)
         && !table_pseudo
         && (left.eq_or_in_count > 0 || right.eq_or_in_count > 0)
     {
@@ -399,7 +410,7 @@ pub fn compare_candidates(
         if (pseudo > 0 && comparable_access && access > 0 && total >= 0)
             || (pseudo < 0 && comparable_access && access < 0 && total <= 0)
         {
-            return result(pseudo, false);
+            return result(pseudo);
         }
     }
     // For IndexJoin inner candidates, the access count is safe for this
@@ -415,59 +426,57 @@ pub fn compare_candidates(
                 && !right.partial_paths
                 && expected_count == f64::MAX
         });
-    let uses_ratio = ratio_counts.is_some();
-    if uses_ratio {
+    if ratio_counts.is_some() {
         // Go reads the fix control's threshold here.
         tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_45132, "1000");
     }
     if let Some((left_count, right_count)) = ratio_counts.filter(|_| row_count_ratio_threshold > 0.0) {
         if left_count / right_count > row_count_ratio_threshold && risk <= 0 {
-            return result(-1, true);
+            return result(-1);
         }
         if right_count / left_count > row_count_ratio_threshold && risk >= 0 {
-            return result(1, true);
+            return result(1);
         }
     }
     let left_did_not_lose = predicates >= 0 && scan >= 0 && matched >= 0 && global >= 0;
     let right_did_not_lose = predicates <= 0 && scan <= 0 && matched <= 0 && global <= 0;
     if !comparable_access || !comparable_scan {
         if risk > 0 && left_did_not_lose && total >= 0 && predicates > 1 {
-            return result(1, uses_ratio);
+            return result(1);
         }
         if risk < 0 && right_did_not_lose && total <= 0 && predicates < -1 {
-            return result(-1, uses_ratio);
+            return result(-1);
         }
-        return result(0, uses_ratio);
+        return result(0);
     }
     if left_did_not_lose && total > 0 {
-        return result(1, uses_ratio);
+        return result(1);
     }
     if right_did_not_lose && total < 0 {
-        return result(-1, uses_ratio);
+        return result(-1);
     }
-    result(0, uses_ratio)
+    result(0)
 }
 
-/// Inserts a candidate using Go skylinePruning's reverse traversal.
-/// The callback returns None for retained TiFlash paths, which Go skips.
-/// Returns whether the candidate survived, whether a pseudo winner was seen,
-/// and whether fix45132 was read.
+/// `skylinePruning`'s reverse traversal: adds `current` unless an earlier
+/// candidate beats it, and removes the ones it beats. Answers whether a
+/// candidate without statistics won a comparison (Go `idxMissingStats`).
 pub fn insert_skyline_candidate<T>(
     candidates: &mut Vec<T>,
     current: T,
-    metrics: impl Fn(&T) -> Option<&CandidateMetrics>,
+    metrics: impl Fn(&T) -> &CandidateMetrics,
     table_pseudo: bool,
     expected_count: f64,
     row_count_ratio_threshold: f64,
     range_max_count: i64,
     table_row_count: f64,
-) -> (bool, bool, bool) {
-    let mut missing_stats = false;
-    let mut used_ratio = false;
+) -> bool {
+    let mut idx_missing_stats = false;
     for index in (0..candidates.len()).rev() {
-        let (Some(left), Some(right)) = (metrics(&candidates[index]), metrics(&current)) else {
+        let (left, right) = (metrics(&candidates[index]), metrics(&current));
+        if left.tiflash {
             continue;
-        };
+        }
         let result = compare_candidates(
             left,
             right,
@@ -479,17 +488,16 @@ pub fn insert_skyline_candidate<T>(
         // `idx_missing_stats` removes full scan paths later, so a broad
         // index lookup must not set it, even if it won against another index.
         let winner = if result.ordering == 1 { left } else { right };
-        missing_stats |= result.winner_is_pseudo && !is_broad_index_lookup(winner, table_row_count, range_max_count);
-        used_ratio |= result.used_row_count_ratio;
+        idx_missing_stats |= result.winner_is_pseudo && !is_broad_index_lookup(winner, table_row_count, range_max_count);
         if result.ordering > 0 {
-            return (false, missing_stats, used_ratio);
+            return idx_missing_stats;
         }
         if result.ordering < 0 {
             candidates.remove(index);
         }
     }
     candidates.push(current);
-    (true, missing_stats, used_ratio)
+    idx_missing_stats
 }
 
 #[cfg(test)]
@@ -660,11 +668,12 @@ mod skyline_tests {
             idx_cols: vec![(a.clone(), -1)],
             access_conds: vec![eq(&a)].into(),
             eq_or_in_cond_count: 1,
+            index: Some(index.clone()),
             index_filters: vec![eq(&c)].into(),
             count_after_index: Some(8.0),
             ..Default::default()
         };
-        let facts = get_index_candidate(&source, &index, &path, false, false).unwrap();
+        let facts = index_metrics(&source, &path, false);
         assert_eq!(facts.access_columns, Col2Len::from_pairs([(1, -1)]));
         assert_eq!(facts.index_columns, Col2Len::from_pairs([(1, -1), (3, 4)]));
         assert_eq!(
@@ -682,10 +691,9 @@ mod skyline_tests {
             let len = info.columns.len();
             info.columns.delete_go(2, len);
         }
+        path.index = Some(two_keys);
         assert!(
-            get_index_candidate(&source, &two_keys, &path, false, false)
-                .unwrap()
-                .full_index_match,
+            index_metrics(&source, &path, false).full_index_match,
             "non-DNF full match includes index filters, as in Go"
         );
 
@@ -699,18 +707,13 @@ mod skyline_tests {
                 func("and", vec![eq(&a), eq(&c)]),
             ],
         )].into();
-        let facts = get_index_candidate(&source, &two_keys, &path, false, false).unwrap();
+        let facts = index_metrics(&source, &path, false);
         assert_eq!(facts.eq_or_in_count, 2);
         assert!(facts.full_index_match);
         path.access_conds.push(func("not", vec![eq(&c)]));
-        let facts = get_index_candidate(&source, &two_keys, &path, false, false).unwrap();
+        let facts = index_metrics(&source, &path, false);
         assert_eq!(facts.eq_or_in_count, 1);
         assert!(!facts.full_index_match);
-        path.count_after_index = None;
-        assert!(
-            get_index_candidate(&source, &index, &path, false, false).is_none(),
-            "unavailable filter estimates cannot justify eliminating a candidate"
-        );
     }
 
     fn path(columns: &[i64]) -> CandidateMetrics {
@@ -737,7 +740,7 @@ mod skyline_tests {
                 insert_skyline_candidate(
                     &mut candidates,
                     path(&columns),
-                    |path| Some(path),
+                    |path| path,
                     false,
                     f64::MAX,
                     1000.0,
@@ -756,7 +759,7 @@ mod skyline_tests {
         insert_skyline_candidate(
             &mut candidates,
             path(&[2]),
-            |path| Some(path),
+            |path| path,
             false,
             f64::MAX,
             1000.0,
@@ -770,7 +773,7 @@ mod skyline_tests {
         insert_skyline_candidate(
             &mut candidates,
             path(&[1, 2]),
-            |path| Some(path),
+            |path| path,
             false,
             f64::MAX,
             1000.0,
@@ -782,11 +785,12 @@ mod skyline_tests {
 
     #[test]
     fn skipped_tiflash_candidate_is_preserved() {
-        let mut candidates = vec![None, Some(path(&[1]))];
+        let tiflash = CandidateMetrics { tiflash: true, ..path(&[1]) };
+        let mut candidates = vec![tiflash, path(&[1])];
         insert_skyline_candidate(
             &mut candidates,
-            Some(path(&[1, 2])),
-            Option::as_ref,
+            path(&[1, 2]),
+            |path| path,
             false,
             f64::MAX,
             1000.0,
@@ -794,221 +798,7 @@ mod skyline_tests {
             0.0,
         );
         assert_eq!(candidates.len(), 2);
-        assert!(candidates[0].is_none());
-        assert_eq!(candidates[1].as_ref().unwrap().eq_or_in_count, 2);
+        assert!(candidates[0].tiflash);
+        assert_eq!(candidates[1].eq_or_in_count, 2);
     }
-}
-
-/// Go `buildPrunedRangeAccessPath` (Go master 1c0793ea576): a path over the
-/// same index whose ranges use only its first `cutoff` index columns, so the
-/// dropped IN-lists become filters. `Ok(None)` when the cutoff leaves nothing
-/// to prune or the ranges are empty; the error is the ranger's.
-/// `unique_point_lookup` says `original` probes single unique keys, whose
-/// CountAfterAccess reflects the probe count (at most one row per key,
-/// including misses) rather than the matching rows (bb878540a95).
-pub(super) fn build_pruned_range_access_path(
-    ds: &tidb_planner_core_operator_logicalop::DataSource,
-    original: &tidb_planner_util::path::AccessPath,
-    cutoff: usize,
-    unique_point_lookup: bool,
-    ctx: &super::dispatch::DispatchContext<'_>,
-) -> Result<Option<tidb_planner_util::path::AccessPath>, String> {
-    if cutoff >= original.idx_cols.len() || cutoff < 1 {
-        return Ok(None);
-    }
-    let Some(index) = original.index.clone() else {
-        return Ok(None);
-    };
-    let derivation = ctx.access_path_derivation_context();
-    let (columns, lengths): (Vec<_>, Vec<_>) = original.idx_cols[..cutoff].iter().cloned().unzip();
-    let detached = derivation
-        .detach_index_range(&ds.pushed_down_conds, &columns, &lengths)
-        .map_err(|error| error.to_string())?;
-    if detached.ranges.is_empty() {
-        return Ok(None);
-    }
-    // The hint and plan-cache state carry over, so the pruned alternative
-    // obeys the same constraints as the path it was derived from.
-    let mut pruned = original.clone();
-    pruned.ranges = detached.ranges.into();
-    pruned.access_conds = detached.access_conds.into();
-    pruned.eq_cond_count = detached.eq_cond_count;
-    pruned.eq_or_in_cond_count = detached.eq_or_in_count;
-    pruned.is_dnf_cond = detached.is_dnf_cond;
-    pruned.min_access_conds_for_dnf_cond = 0;
-    pruned.correlated_access_count = 0;
-    pruned.const_cols = (0..original.idx_cols.len())
-        .map(|i| detached.column_values.get(i).is_some_and(Option::is_some))
-        .collect();
-    // Go `splitIndexFilterConditions`: the remaining conditions the index
-    // covers are index filters, the rest table filters.
-    let (index_filters, table_filters): (Vec<_>, Vec<_>) =
-        detached.remained_conds.into_iter().partition(|condition| {
-            tidb_planner_core_operator_logicalop::data_source::index_covers_condition(
-                ds,
-                &index,
-                condition,
-                derivation.opt_prefix_index_single_scan,
-            )
-        });
-    pruned.index_filters = index_filters.into();
-    pruned.table_filters = table_filters.into();
-    // As in `detachCondAndBuildRangeForPath`, the estimate reads the index
-    // statistics over the ranges projected to the declared index columns.
-    let count = crate::access_path::index_merge::estimate_index_ranges(
-        ds,
-        &index,
-        &pruned.ranges,
-        &pruned.idx_cols,
-        &derivation,
-    )
-    .map_err(|error| error.to_string())?;
-    let filtered_rows = ds.base.base.stats_info().map_or(0.0, |stats| stats.row_count());
-    let (count_after_access, filtered_lower_bound) = if unique_point_lookup {
-        // A sparse prefix can scan fewer rows than there are probes (where max
-        // would inflate the scan cost), while a dense prefix can scan many more
-        // (where min would undercount it). Use the prefix estimate directly and
-        // cap the post-filter floor so CountAfterIndex cannot exceed
-        // CountAfterAccess.
-        (count.est, filtered_rows.min(count.est))
-    } else {
-        // Prefix ranges are a superset of the original ranges, so they cannot
-        // return fewer rows. Floor by the original path's CountAfterAccess,
-        // which already passed through adjustCountAfterAccess; adjusting again
-        // would charge the selection factor penalty twice whenever summed
-        // per-range estimates exceed the coarser prefix estimate.
-        (count.est.max(original.count_after_access().unwrap_or(0.0)), filtered_rows)
-    };
-    pruned.row_estimate = Some(tidb_stats::RowEstimate::new(
-        count_after_access,
-        count.min_est,
-        count.max_est.max(count_after_access),
-    ));
-    pruned.count_after_index = Some(if pruned.index_filters.is_empty() {
-        count_after_access
-    } else {
-        (count_after_access * crate::access_path::ordinary::filter_selectivity(ds, &pruned.index_filters, &derivation))
-            .max(filtered_lower_bound)
-    });
-    Ok(Some(pruned))
-}
-
-/// Go `prunedRangeMaxRowsPerSavedSeek`: how many rows a pruned-range
-/// alternative may scan, at its upper-bound row estimate, for each seek it
-/// saves. The cost model charges a seek as roughly 30 rows
-/// (`rangeSeekCostVer2`), so this allows about three times the break-even
-/// scan before the alternative is rejected regardless of its estimated cost.
-const PRUNED_RANGE_MAX_ROWS_PER_SAVED_SEEK: f64 = 100.0;
-
-/// Go `appendPrunedRangeCandidates`: for each index candidate that survived
-/// skyline pruning, alternatives that build ranges on a shorter prefix of its
-/// EqOrIn columns, trading seeks for scanned rows. The derived paths go
-/// through the same task conversion and cost comparison as every other
-/// candidate. Eligibility: a strong equality prefix (EqCondCount > 1) or at
-/// least 2 IN-list columns.
-pub(super) fn append_pruned_range_candidates(
-    ds: &tidb_planner_core_operator_logicalop::DataSource,
-    candidates: &[&tidb_planner_util::path::AccessPath],
-    ctx: &super::dispatch::DispatchContext<'_>,
-) -> Vec<tidb_planner_util::path::SharedAccessPath> {
-    let mut derived = Vec::new();
-    // Pruned candidates are index scans, which TiFlash and TableSample don't
-    // support.
-    if ds.prefer_store_type & tidb_planner_core_operator_logicalop::data_source::PREFER_TIFLASH != 0
-        || ds.sample_info.is_some()
-    {
-        return derived;
-    }
-    for &path in candidates {
-        let Some(index) = path.index.as_ref() else {
-            continue;
-        };
-        if !path.partial_index_paths.is_empty()
-            || path.is_table_path()
-            || path.is_dnf_cond
-            || index.read().mv_index
-            || path.eq_or_in_cond_count <= path.eq_cond_count
-            || path.ranges.len() <= 1
-        {
-            continue;
-        }
-        // Count actual IN-list columns using ConstCols: a column in the
-        // EqOrIn prefix that is not constant is an IN-list column. This
-        // handles `a IN (1,2) AND b = 1 AND c IN (1,2)`, where EqCondCount =
-        // 0 but b is an equality.
-        let in_list_count = (0..path.eq_or_in_cond_count)
-            .filter(|&i| path.const_cols.get(i) == Some(&false))
-            .count();
-        if (path.eq_cond_count <= 1 && in_list_count < 2) || !index_has_analyzed_stats(ds, index) {
-            continue;
-        }
-        // Full-key ranges on a unique index match at most one row each and
-        // can become a [Batch]PointGet, so shortening them normally adds scan
-        // work for no benefit. Above a positive RangeMaxCount, still consider
-        // shorter prefixes in case probing many missing keys costs more than
-        // scanning a prefix.
-        let threshold = usize::try_from(ctx.range_max_count).unwrap_or(0);
-        if index.read().unique
-            && ranges_cover_all_index_columns(path, index)
-            && (threshold == 0 || path.ranges.len() <= threshold)
-        {
-            continue;
-        }
-        let unique_point_lookup = super::dispatch::is_point_get_path(path);
-        for cutoff in path.eq_cond_count.max(1)..path.eq_or_in_cond_count {
-            // The pruned path is only an optional alternative: if building it
-            // fails, log it and keep the original path.
-            let pruned = match build_pruned_range_access_path(ds, path, cutoff, unique_point_lookup, ctx) {
-                Ok(pruned) => pruned,
-                Err(error) => {
-                    // Go `logSkippedPrunedRangePath`.
-                    tracing::debug!(index = %index.read().name.original(), cutoff, %error, "skip pruned-range alternative");
-                    continue;
-                }
-            };
-            let Some(pruned) = pruned.filter(|pruned| pruned.ranges.len() < path.ranges.len()) else {
-                continue;
-            };
-            // Safeguard: the dropped columns may be selective, and the cost
-            // comparison trusts the row estimate. Reject the alternative if,
-            // at its upper-bound estimate, it scans too many rows for the
-            // seeks it saves.
-            let saved_seeks = (path.ranges.len() - pruned.ranges.len()) as f64;
-            if pruned.row_estimate.is_some_and(|estimate| {
-                estimate.max_est > saved_seeks * PRUNED_RANGE_MAX_ROWS_PER_SAVED_SEEK
-            }) {
-                continue;
-            }
-            // A required partial order the pruned ranges no longer match is
-            // refused where the path loop matches it (Go checks
-            // `partialOrderMatchResult` here).
-            derived.push(pruned.into());
-        }
-    }
-    derived
-}
-
-/// Go `rangesCoverAllIndexColumns`: whether every range of `path` fixes all
-/// columns of its index.
-fn ranges_cover_all_index_columns(
-    path: &tidb_planner_util::path::AccessPath,
-    index: &tidb_model::GoShared<tidb_model::IndexInfo>,
-) -> bool {
-    let columns = index.read().columns.len();
-    path.ranges.iter().all(|range| range.low_val.len() == columns)
-}
-
-/// Go `indexHasAnalyzedStats`: the row estimates that decide between the
-/// original and the pruned ranges come from the index histogram, and are
-/// not reliable enough to trade seeks for scanned rows without it.
-fn index_has_analyzed_stats(
-    ds: &tidb_planner_core_operator_logicalop::DataSource,
-    index: &tidb_model::GoShared<tidb_model::IndexInfo>,
-) -> bool {
-    let Some(table) = ds.statistic_table.as_ref().filter(|table| !table.hist_coll.pseudo) else {
-        return false;
-    };
-    table.hist_coll.get_index(index.read().id).is_some_and(|stats| {
-        stats.is_analyzed()
-    })
 }

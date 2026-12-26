@@ -625,9 +625,6 @@ where
     /// Wall clock of BEGIN, Go's
     /// `tidb_session_transaction_duration_seconds` start point.
     opened_at: std::time::Instant,
-    /// Statements executed inside this transaction, Go's
-    /// `tidb_session_transaction_statement_num` observation input.
-    statement_count: std::cell::Cell<u64>,
     /// Whether this is a pessimistic transaction -- decided by the
     /// session's `tidb_txn_mode` at `BEGIN`, Go's `DefTiDBTxnMode`
     /// (pessimistic) being the default.
@@ -793,17 +790,6 @@ impl<S: StoreClient> SessionTransaction<S> {
         self.opened_at
     }
 
-    /// Statements executed so far in this transaction.
-    pub fn statement_count(&self) -> u64 {
-        self.statement_count.get()
-    }
-
-    /// Counts one statement against this transaction (Go's
-    /// `tidb_session_transaction_statement_num` observation input).
-    pub fn note_statement(&self) {
-        self.statement_count.set(self.statement_count.get() + 1);
-    }
-
     /// Changes the resource group stamped on subsequent reads, locks, prewrite,
     /// commit, cleanup, and lock-resolution requests of this transaction.
     /// Go refreshes the transaction option from each statement context; the
@@ -947,7 +933,6 @@ impl<S: StoreClient> SessionTransaction<S> {
         };
         Self {
             opened_at: std::time::Instant::now(),
-            statement_count: std::cell::Cell::new(0),
             shared: TxnShared::new(state),
             start_ts,
             pessimistic,
@@ -963,6 +948,20 @@ impl<S: StoreClient> SessionTransaction<S> {
     #[must_use]
     pub const fn is_pessimistic(&self) -> bool {
         self.pessimistic
+    }
+
+    /// Go `KVTxn.IsReadOnly`: nothing written and nothing locked yet.
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        let state = self
+            .shared.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*state {
+            SessionTransactionState::Optimistic(transaction)
+            | SessionTransactionState::Pessimistic { transaction, .. } => transaction.kv_txn.inner().is_read_only(),
+            SessionTransactionState::Finished => true,
+        }
     }
 
     /// Go `TransactionContext.forUpdateTS` as client-go keeps it: the
@@ -1014,6 +1013,26 @@ impl<S: StoreClient> SessionTransaction<S> {
         match &mut *state {
             SessionTransactionState::Pessimistic { transaction, .. } => transaction
                 .retry_fair_locking()
+                .map_err(|error| StorageError::Backend(lock_error_to_sql_error(error.as_ref()).message)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Go `KVTxn.CancelFairLocking`: releases the locks the statement took
+    /// fairly; its later locks are taken without fair locking.
+    ///
+    /// # Errors
+    ///
+    /// The client could not end the fair-locking scope.
+    pub fn cancel_fair_locking(&self) -> Result<(), StorageError> {
+        let mut state = self
+            .shared.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.set_fair_locking(false);
+        match &mut *state {
+            SessionTransactionState::Pessimistic { transaction, .. } => transaction
+                .cancel_fair_locking()
                 .map_err(|error| StorageError::Backend(lock_error_to_sql_error(error.as_ref()).message)),
             _ => Ok(()),
         }

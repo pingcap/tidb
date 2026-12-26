@@ -421,7 +421,7 @@ pub(crate) fn authenticated_session(
     host: &str,
 ) -> Session {
     let mut session = Session::on_accounts(registry);
-    session.set_user(format!("{user}@{host}"), format!("{user}@{host}"));
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated(user, host, user, host));
     session.attach_privileges(registry.clone());
     session
 }
@@ -438,7 +438,7 @@ pub(crate) fn session_as(
     host: &str,
 ) -> Session {
     let mut session = Session::with_catalog(catalog);
-    session.set_user(format!("{user}@{host}"), format!("{user}@{host}"));
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated(user, host, user, host));
     session.attach_privileges(registry.clone());
     session
 }

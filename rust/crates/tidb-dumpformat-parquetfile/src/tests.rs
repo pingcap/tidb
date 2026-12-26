@@ -117,7 +117,7 @@ fn parquet_matches_go_capture() {
         let store: Arc<dyn Storage> = store;
         assert_eq!(read_row_count(&ctx, store.clone(), "f.parquet").unwrap(), rec["row_count"].as_i64().unwrap(), "{case}");
         let loc = SessionTimeZone::from(tidb_timeutil::parse_time_zone(rec["loc"].as_str().unwrap()).unwrap());
-        let meta = FileMeta { loc: Some(loc) };
+        let meta = FileMeta { loc: Some(loc), ..FileMeta::default() };
         let parser = Parser::new(&ctx, store.clone(), "f.parquet", data.len() as i64, meta.clone());
         let mut parser = match parser {
             Ok(p) => p,
@@ -342,4 +342,46 @@ fn parquet_parser_whole_file_in_memory() {
     let (preloaded, opens) = read_all(size);
     WHOLE_FILE_IN_MEMORY_THRESHOLD.store(previous, std::sync::atomic::Ordering::Relaxed);
     assert!(!preloaded && opens > 1, "{opens}");
+}
+
+/// Go `TestEstimateParquetReaderMemoryCtxLifetime` and
+/// `TestParquetParserLargePagePeakMemory`'s file: the estimate covers the
+/// preloaded bytes and the largest decompressed page.
+#[test]
+fn estimate_parquet_reader_memory_covers_a_large_page() {
+    use parquet::data_type::{ByteArray, ByteArrayType};
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    const ROWS: usize = 64;
+    const VALUE_SIZE: usize = 64 << 10;
+    let schema = Arc::new(parquet::schema::parser::parse_message_type("message schema { optional binary data (UTF8); }").unwrap());
+    let mut data = Vec::new();
+    let props = WriterProperties::builder()
+        .set_compression(Compression::SNAPPY)
+        .set_dictionary_enabled(false)
+        .set_data_page_size_limit(ROWS * VALUE_SIZE * 2)
+        .build();
+    let mut writer = SerializedFileWriter::new(&mut data, schema, Arc::new(props)).unwrap();
+    let mut group = writer.next_row_group().unwrap();
+    let mut column = group.next_column().unwrap().unwrap();
+    let values: Vec<_> = (0..ROWS).map(|row| ByteArray::from(vec![b'a' + (row % 26) as u8; VALUE_SIZE])).collect();
+    column.typed::<ByteArrayType>().write_batch(&values, Some(&[1; ROWS]), None).unwrap();
+    column.close().unwrap();
+    group.close().unwrap();
+    writer.close().unwrap();
+
+    let ctx = Context::background();
+    let store = Arc::new(tidb_objstore::MemStorage::new());
+    store.write_file(&ctx, "large.parquet", &data).unwrap();
+    let store: Arc<dyn Storage> = store;
+    // One page holds every value; the file itself compresses to little.
+    let page = (ROWS * VALUE_SIZE) as i64;
+    assert!((data.len() as i64) < page / 4);
+    for file_size in [0, data.len() as i64] {
+        let peak = estimate_parquet_reader_memory(&ctx, Arc::clone(&store), "large.parquet", file_size).unwrap();
+        assert!((page..page + page / 2).contains(&peak), "file size {file_size}: {peak}");
+    }
+    let (canceled, cancel) = Context::with_cancel(&ctx);
+    cancel.cancel();
+    assert!(estimate_parquet_reader_memory(&canceled, store, "large.parquet", 0).is_err());
 }

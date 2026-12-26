@@ -17,12 +17,11 @@
 use super::{Domain, InternalBindingWriter};
 use tidb_bindinfo::binding::Binding;
 use crate::binding_arm::GlobalBindingWriter;
-use tidb_bindinfo::binding_utils::{InternalSqlRunner, BINDING_STORAGE_COLUMNS};
+use tidb_bindinfo::binding_utils::InternalSqlRunner;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Weak,
 };
-use tidb_datatype::Datum;
 
 pub(super) struct BindingSessions {
     factory: Weak<Domain>,
@@ -69,16 +68,16 @@ impl BindingSessions {
 }
 impl tidb_bindinfo::cluster_binding_seam::BindingSessionPool for BindingSessions {
     /// Go `LoadFromStorageToCache`'s `callWithSCtx(h.sPool, false, ...)`.
-    fn load(&self, boundary: Option<&str>) -> Result<Vec<Vec<Datum>>, String> {
+    fn load(&self, boundary: Option<&str>) -> Result<Vec<Binding>, String> {
         let (condition, args) = match boundary {
             Some(boundary) => (
-                "USE INDEX (time_index) WHERE update_time > %?",
+                "USE INDEX (time_index) WHERE update_time > %? ORDER BY update_time, create_time",
                 vec![tidb_sqlescape::SqlArg::from(boundary)],
             ),
-            None => ("", Vec::new()),
+            None => ("ORDER BY update_time, create_time", Vec::new()),
         };
         self.call_with_sctx(|runner| {
-            tidb_bindinfo::binding_utils::exec_rows(runner, &format!("SELECT {BINDING_STORAGE_COLUMNS} FROM mysql.bind_info {condition} ORDER BY update_time, create_time"), &args).map_err(|e| e.to_string())
+            tidb_bindinfo::binding_utils::read_bindings_from_storage(runner, None, condition, &args).map_err(|e| e.to_string())
         })
     }
     fn gc(&self) -> Result<(), String> {
@@ -149,6 +148,20 @@ impl InternalSqlRunner for PooledBindingRunner<'_> {
     fn affected_rows(&self) -> u64 {
         tidb_stats_handle_util::StatsSessionContext::affected_rows(self.context)
     }
+
+    fn use_plan_baselines(&self) -> bool {
+        let state = &super::sessions::cluster_stats_session(self.context).state;
+        let slot = state.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.as_ref().is_some_and(|session| session.vars().use_plan_baselines())
+    }
+
+    fn set_use_plan_baselines(&mut self, enabled: bool) {
+        let state = &super::sessions::cluster_stats_session(self.context).state;
+        let mut slot = state.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(session) = slot.as_mut() {
+            session.vars.set_use_plan_baselines(enabled);
+        }
+    }
 }
 
 /// A storage session of the node as Go bindinfo's pooled `sctx`.
@@ -171,6 +184,14 @@ impl InternalSqlRunner for BindingRunner {
 
     fn affected_rows(&self) -> u64 {
         self.0.affected_rows()
+    }
+
+    fn use_plan_baselines(&self) -> bool {
+        self.0.with_session(|session| session.vars().use_plan_baselines())
+    }
+
+    fn set_use_plan_baselines(&mut self, enabled: bool) {
+        self.0.with_session(|session| session.vars.set_use_plan_baselines(enabled));
     }
 }
 
@@ -205,17 +226,6 @@ impl tidb_bindinfo::binding_auto::PlanExploreSession for BindingRunner {
 
     fn set_current_db(&mut self, db: &str) {
         self.0.with_session(|session| db.clone_into(&mut session.vars.current_db));
-    }
-
-    fn use_plan_baselines(&self) -> bool {
-        self.0.with_session(|session| session.vars().use_plan_baselines())
-    }
-
-    fn set_use_plan_baselines(&mut self, enabled: bool) {
-        let value = if enabled { "ON" } else { "OFF" };
-        let _ = self.0.with_session(|session| {
-            session.set_session_sys_var(tidb_vardef::tidb_vars::TIDB_USE_PLAN_BASELINES, value.to_owned())
-        });
     }
 
     fn enable_redact_log(&self) -> String {
@@ -282,12 +292,6 @@ impl tidb_bindinfo::binding_auto::PlanExploreSession for BindingRunner {
                 tidb_executor::calculate_plan_digest(query, catalog, current_db, ctx)
             }, query)
         })
-    }
-
-    fn check_binding_validation(&mut self, bind_sql: &str) -> Result<(), tidb_driver_error::DriverError> {
-        let hinted = tidb_parser::parse(bind_sql)
-            .map_err(|error| tidb_driver_error::DriverError::Mysql(tidb_terror::MysqlError::unknown(error.message)))?;
-        self.0.with_session(|session| session.validate_binding_statement(&hinted))
     }
 
     fn table_info_by_name(

@@ -26,12 +26,12 @@ use crate::config::Config;
 use crate::oracle;
 use crate::pd::{PdClient, PdRpcClient};
 use crate::proto::{keyspacepb, kvrpcpb};
-use crate::request::NULL_KEYSPACE_ID;
+use crate::request::{keyspace_from_pd_meta, EncodeKeyspace as _, NULL_KEYSPACE_ID};
 use crate::{Error, Result, SecurityManager};
 use crate::{Key, Timestamp, TimestampExt};
 
 mod split_region;
-pub(crate) use split_region::RegionSplitter;
+pub(crate) use split_region::{wait_scatter_region_finish, RegionSplitter};
 
 pub use crate::async_util::Pool;
 // Shared client-go candidate policy for embedding transport/cache adapters.
@@ -155,7 +155,7 @@ pub fn new_backoffer_with_variables(
 }
 
 pub fn new_gc_resolve_lock_max_backoffer(cancellation: Cancellation) -> Backoffer {
-    Backoffer::new(cancellation, 100_000)
+    Backoffer::with_variables(cancellation, 100_000, crate::kv::default_variables())
 }
 
 pub fn new_noop_backoff(cancellation: Cancellation) -> Backoffer {
@@ -263,7 +263,8 @@ pub struct EtcdSafePointKv {
     endpoints: Vec<String>,
     security: Arc<SecurityManager>,
     prefix: String,
-    channel: AsyncMutex<Option<Channel>>,
+    /// The endpoint in use, by its place in `endpoints`, and its connection.
+    channel: AsyncMutex<(usize, Option<Channel>)>,
     closed: AtomicBool,
 }
 
@@ -282,7 +283,7 @@ impl EtcdSafePointKv {
             endpoints,
             security,
             prefix: prefix.into(),
-            channel: AsyncMutex::new(None),
+            channel: AsyncMutex::new((0, None)),
             closed: AtomicBool::new(false),
         };
         this.channel().await?;
@@ -293,20 +294,24 @@ impl EtcdSafePointKv {
         format!("{}{}", self.prefix, key).into_bytes()
     }
 
-    async fn channel(&self) -> Result<Channel> {
+    /// The connection in use; without one, the first endpoint that answers,
+    /// starting after the last one used.
+    async fn channel(&self) -> Result<(usize, Channel)> {
         if self.closed.load(Ordering::Acquire) {
             return Err(Error::StringError("safe-point KV is closed".to_owned()));
         }
-        let mut channel = self.channel.lock().await;
-        if let Some(existing) = channel.as_ref() {
-            return Ok(existing.clone());
+        let mut current = self.channel.lock().await;
+        let (start, channel) = &*current;
+        if let Some(channel) = channel {
+            return Ok((*start, channel.clone()));
         }
         let mut last_error = None;
-        for endpoint in &self.endpoints {
-            match self.security.connect(endpoint, |channel| channel).await {
+        for offset in 0..self.endpoints.len() {
+            let index = (start + offset) % self.endpoints.len();
+            match self.security.connect(&self.endpoints[index], |channel| channel).await {
                 Ok(connected) => {
-                    *channel = Some(connected.clone());
-                    return Ok(connected);
+                    *current = (index, Some(connected.clone()));
+                    return Ok((index, connected));
                 }
                 Err(error) => last_error = Some(error),
             }
@@ -314,6 +319,16 @@ impl EtcdSafePointKv {
         Err(last_error.unwrap_or_else(|| Error::StringError("cannot connect to etcd".to_owned())))
     }
 
+    /// The next call goes to the endpoint after `index`.
+    async fn leave_endpoint(&self, index: usize) {
+        let mut current = self.channel.lock().await;
+        if current.0 == index {
+            *current = ((index + 1) % self.endpoints.len(), None);
+        }
+    }
+
+    /// One call. As etcd's `clientv3` does, an endpoint that is unavailable
+    /// hands the call to the next one.
     async fn unary<Req, Resp>(
         &self,
         request: Req,
@@ -321,24 +336,37 @@ impl EtcdSafePointKv {
         timeout: Duration,
     ) -> Result<Resp>
     where
-        Req: Message + Default + Send + Sync + 'static,
+        Req: Message + Default + Clone + Send + Sync + 'static,
         Resp: Message + Default + Send + Sync + 'static,
     {
-        let channel = self.channel().await?;
-        let mut grpc = tonic::client::Grpc::new(channel);
-        grpc.ready()
-            .await
-            .map_err(|error| Error::StringError(format!("etcd service unavailable: {error}")))?;
-        let mut request = TonicRequest::new(request);
-        request.set_timeout(timeout);
-        Ok(grpc
-            .unary(
-                request,
-                PathAndQuery::from_static(path),
-                ProstCodec::default(),
-            )
-            .await?
-            .into_inner())
+        let deadline = Instant::now() + timeout;
+        let mut endpoints_left = self.endpoints.len();
+        loop {
+            let (index, channel) = self.channel().await?;
+            let mut request = TonicRequest::new(request.clone());
+            request.set_timeout(deadline.saturating_duration_since(Instant::now()));
+            let mut grpc = tonic::client::Grpc::new(channel);
+            let result = match grpc.ready().await {
+                Ok(()) => grpc
+                    .unary(request, PathAndQuery::from_static(path), ProstCodec::default())
+                    .await,
+                Err(error) => Err(tonic::Status::unavailable(format!(
+                    "etcd service unavailable: {error}"
+                ))),
+            };
+            let status = match result {
+                Ok(response) => return Ok(response.into_inner()),
+                Err(status) => status,
+            };
+            endpoints_left -= 1;
+            if status.code() != tonic::Code::Unavailable {
+                return Err(status.into());
+            }
+            self.leave_endpoint(index).await;
+            if endpoints_left == 0 {
+                return Err(status.into());
+            }
+        }
     }
 }
 
@@ -406,7 +434,7 @@ impl SafePointKv for EtcdSafePointKv {
 
     async fn close(&self) -> Result<()> {
         self.closed.store(true, Ordering::Release);
-        self.channel.lock().await.take();
+        self.channel.lock().await.1.take();
         Ok(())
     }
 }
@@ -849,13 +877,17 @@ impl<PdC: PdClient> StoreRuntime<PdC> {
     }
 
     pub(crate) async fn refresh_safe_ts(&self) -> Result<()> {
-        let stores = self.pd.all_stores().await?;
+        let stores = self.pd.cached_data_stores().await?;
+        let keyspace = match &self.keyspace_meta {
+            Some(meta) => keyspace_from_pd_meta(meta)?,
+            None => Keyspace::Disable,
+        };
         let provider = self
             .provider
             .read()
             .expect("resolved-TS lock poisoned")
             .clone();
-        refresh_safe_ts_state(&self.safe_ts, &stores, provider).await
+        refresh_safe_ts_state(keyspace, &self.safe_ts, &stores, provider).await
     }
 
     pub(crate) async fn close(&self) {
@@ -941,15 +973,17 @@ fn is_unimplemented_gc_state(error: &Error) -> bool {
 }
 
 async fn refresh_safe_ts_state(
+    keyspace: Keyspace,
     safe_ts: &RwLock<SafeTsState>,
     stores: &[Store],
     provider: Option<Arc<dyn ResolvedTsProvider>>,
 ) -> Result<()> {
     let transaction_scope = crate::config::get_txn_scope_from_config();
-    refresh_safe_ts_state_for_scope(safe_ts, stores, provider, &transaction_scope).await
+    refresh_safe_ts_state_for_scope(keyspace, safe_ts, stores, provider, &transaction_scope).await
 }
 
 async fn refresh_safe_ts_state_for_scope(
+    keyspace: Keyspace,
     safe_ts: &RwLock<SafeTsState>,
     stores: &[Store],
     provider: Option<Arc<dyn ResolvedTsProvider>>,
@@ -992,7 +1026,7 @@ async fn refresh_safe_ts_state_for_scope(
         let value = if valid_safe_ts(pd_value) {
             Ok(pd_value)
         } else {
-            request_store_safe_ts(store).await
+            request_store_safe_ts(keyspace, store).await
         };
         (store.id, value)
     }))
@@ -1037,9 +1071,10 @@ impl<PdC: PdClient> Drop for StoreRuntime<PdC> {
     }
 }
 
-async fn request_store_safe_ts(store: &Store) -> Result<u64> {
+async fn request_store_safe_ts(keyspace: Keyspace, store: &Store) -> Result<u64> {
+    let range = crate::BoundRange::from((Vec::<u8>::new(), Vec::<u8>::new()));
     let request = crate::transaction::lowering::new_store_safe_ts_request(Some(
-        crate::BoundRange::from((Vec::<u8>::new(), Vec::<u8>::new())),
+        range.encode_keyspace(keyspace, KeyMode::Txn),
     ));
     let response = store
         .safe_ts_client
@@ -1940,7 +1975,7 @@ mod tests {
             .collect();
         let state = RwLock::new(SafeTsState::default());
         refresh_safe_ts_state(
-            &state,
+            Keyspace::Disable, &state,
             &stores,
             provider.map(|provider| Arc::new(provider) as Arc<dyn ResolvedTsProvider>),
         )
@@ -1962,6 +1997,99 @@ mod tests {
         assert_eq!(kv.get("/a/1").await.unwrap(), "11");
         save_safe_point(&kv, 42).await.unwrap();
         assert_eq!(load_safe_point(&kv).await.unwrap(), 42);
+    }
+
+    /// An etcd member that answers every read with its own name until it is
+    /// `gone`.
+    #[derive(Clone)]
+    struct EtcdMember {
+        name: &'static str,
+        gone: Arc<AtomicBool>,
+    }
+
+    impl EtcdMember {
+        async fn start(name: &'static str) -> (String, Arc<AtomicBool>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let member = Self { name, gone: Arc::default() };
+            let gone = member.gone.clone();
+            tokio::spawn(
+                tonic::transport::Server::builder()
+                    .add_service(member)
+                    .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+            );
+            (address, gone)
+        }
+    }
+
+    impl tonic::server::NamedService for EtcdMember {
+        const NAME: &'static str = "etcdserverpb.KV";
+    }
+
+    impl tonic::codegen::Service<TonicRequest<EtcdRangeRequest>> for EtcdMember {
+        type Response = tonic::Response<EtcdRangeResponse>;
+        type Error = tonic::Status;
+        type Future = std::future::Ready<std::result::Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: TonicRequest<EtcdRangeRequest>) -> Self::Future {
+            std::future::ready(if self.gone.load(Ordering::SeqCst) {
+                Err(tonic::Status::unavailable("the member stopped"))
+            } else {
+                Ok(tonic::Response::new(EtcdRangeResponse {
+                    kvs: vec![EtcdKeyValue {
+                        key: request.into_inner().key,
+                        value: self.name.as_bytes().to_vec(),
+                    }],
+                }))
+            })
+        }
+    }
+
+    impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::Body>> for EtcdMember {
+        type Response = tonic::codegen::http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
+            let member = self.clone();
+            Box::pin(async move {
+                Ok(tonic::server::Grpc::new(ProstCodec::default())
+                    .unary(member, request)
+                    .await)
+            })
+        }
+    }
+
+    /// client-go's `EtcdSafePointKV` reads through etcd's `clientv3`, which
+    /// moves to another member when the one in use goes away.
+    #[tokio::test]
+    async fn an_etcd_safe_point_is_read_from_the_next_member_when_one_is_gone() {
+        let (first, first_gone) = EtcdMember::start("first").await;
+        let (second, second_gone) = EtcdMember::start("second").await;
+        let kv = EtcdSafePointKv::new(vec![first, second], Arc::new(SecurityManager::default()), "")
+            .await
+            .unwrap();
+        assert_eq!(kv.get("/k").await.unwrap(), "first");
+        first_gone.store(true, Ordering::SeqCst);
+        assert_eq!(kv.get("/k").await.unwrap(), "second");
+        second_gone.store(true, Ordering::SeqCst);
+        assert!(kv.get("/k").await.is_err());
+        first_gone.store(false, Ordering::SeqCst);
+        assert_eq!(kv.get("/k").await.unwrap(), "first");
     }
 
     #[tokio::test]
@@ -2398,13 +2526,38 @@ mod tests {
         );
     }
 
+    /// client-go's codec encodes the range of `CmdStoreSafeTS`: a keyspace
+    /// asks for its own part of the store.
+    #[tokio::test]
+    async fn a_keyspace_asks_for_the_safe_ts_of_its_own_range() {
+        let ranges = Arc::new(StdMutex::new(Vec::new()));
+        let seen = ranges.clone();
+        let store = Store::new(Arc::new(crate::mock::MockKvClient::with_dispatch_hook(
+            move |request: &dyn Any| {
+                let request = request.downcast_ref::<kvrpcpb::StoreSafeTsRequest>().unwrap();
+                seen.lock().unwrap().push(request.key_range.clone().unwrap());
+                Ok(Box::new(kvrpcpb::StoreSafeTsResponse { safe_ts: 5 }) as Box<dyn Any>)
+            },
+        )));
+        for keyspace in [Keyspace::Disable, Keyspace::try_enable(7).unwrap()] {
+            assert_eq!(request_store_safe_ts(keyspace, &store).await.unwrap(), 5);
+        }
+        assert_eq!(
+            *ranges.lock().unwrap(),
+            [
+                kvrpcpb::KeyRange::default(),
+                kvrpcpb::KeyRange { start_key: b"x\0\0\x07".to_vec(), end_key: b"x\0\0\x08".to_vec() },
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn source_safe_ts_updater_still_skips_regression() {
         let fixtures = [safe_ts_store(1, "z1", crate::store::EndpointType::TiKv, 90)];
         let state = RwLock::new(SafeTsState::default());
         state.write().unwrap().set_store(1, 100);
 
-        refresh_safe_ts_state(&state, &[fixtures[0].store.clone()], None)
+        refresh_safe_ts_state(Keyspace::Disable, &state, &[fixtures[0].store.clone()], None)
             .await
             .unwrap();
 
@@ -2481,7 +2634,7 @@ mod tests {
             .collect::<Vec<_>>();
         let state = RwLock::new(SafeTsState::default());
         refresh_safe_ts_state_for_scope(
-            &state,
+            Keyspace::Disable, &state,
             &stores,
             Some(Arc::new(MockResolvedTsProvider {
                 global: 90,
@@ -2536,7 +2689,7 @@ mod tests {
         let state = RwLock::new(SafeTsState::default());
 
         refresh_safe_ts_state(
-            &state,
+            Keyspace::Disable, &state,
             &stores,
             Some(Arc::new(MockResolvedTsProvider {
                 global: 100,
@@ -2549,7 +2702,7 @@ mod tests {
         assert_eq!(fixtures[0].safe_ts_requests.load(AtomicOrdering::SeqCst), 0);
 
         refresh_safe_ts_state(
-            &state,
+            Keyspace::Disable, &state,
             &stores,
             Some(Arc::new(MockResolvedTsProvider {
                 global: 0,
@@ -2568,7 +2721,7 @@ mod tests {
         let state = RwLock::new(SafeTsState::default());
         let zero_fixture = safe_ts_store(1, "z1", crate::store::EndpointType::TiKv, 0);
         refresh_safe_ts_state(
-            &state,
+            Keyspace::Disable, &state,
             &[zero_fixture.store],
             Some(Arc::new(MockResolvedTsProvider {
                 global: 0,
@@ -2581,7 +2734,7 @@ mod tests {
 
         let pd_fixture = safe_ts_store(1, "z1", crate::store::EndpointType::TiKv, 150);
         refresh_safe_ts_state(
-            &state,
+            Keyspace::Disable, &state,
             &[pd_fixture.store],
             Some(Arc::new(MockResolvedTsProvider {
                 global: 100,
@@ -2595,7 +2748,7 @@ mod tests {
 
         let fallback_fixture = safe_ts_store(1, "z1", crate::store::EndpointType::TiKv, 150);
         refresh_safe_ts_state(
-            &state,
+            Keyspace::Disable, &state,
             &[fallback_fixture.store],
             Some(Arc::new(MockResolvedTsProvider {
                 global: 0,

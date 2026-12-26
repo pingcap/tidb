@@ -53,8 +53,6 @@ pub struct StatsHandle {
     pub view: tidb_goruntime::sync::ShardedRwLock<Option<Arc<StatisticsView>>>,
     /// The tables' statistics when no view is installed.
     pub values: tidb_goruntime::sync::RwLock<HashMap<i64, Arc<tidb_stats::Table>>>,
-    /// The storage loader of one item's statistics.
-    pub loader: tidb_goruntime::sync::RwLock<Option<Arc<dyn StatisticsItemLoader>>>,
     /// Go `statsSyncLoad`.
     pub sync_load: tidb_goruntime::sync::RwLock<Option<Arc<tidb_stats_handle_syncload::sync_load::SyncLoadService>>>,
     /// Each table's latest histogram version (see [`Self::latest_version_of`])
@@ -80,7 +78,7 @@ impl std::fmt::Debug for StatsHandle {
             .field(
                 "has_loader",
                 &self
-                    .loader
+                    .sync_load
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .is_some(),
@@ -118,11 +116,6 @@ impl StatsHandle {
         loader: Arc<dyn StatisticsItemLoader>,
         workers: Arc<StatisticsLoadWorkers>,
     ) {
-        let service_loader = Arc::clone(&loader);
-        *self
-            .loader
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(loader);
         // Go's sync load reads through the handle's one loader: a newly
         // installed loader replaces the service's, over the same workers.
         *self
@@ -130,7 +123,7 @@ impl StatsHandle {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(
             tidb_stats_handle_syncload::sync_load::SyncLoadService::with_pool(
-                service_loader,
+                loader,
                 Arc::downgrade(self) as std::sync::Weak<dyn tidb_stats_handle_types::stats_cache::StatsCache>,
                 workers,
             ),

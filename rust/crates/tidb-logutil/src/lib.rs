@@ -182,7 +182,8 @@ impl tidb_log::Core for SlowLogCore {
     }
     fn write(&self, entry: &Entry, _fields: &[Field]) -> Result<(), String> {
         let encoded = format!("# Time: {}\n{}\n", format_slow_log_time(&entry.time), entry.message);
-        self.output.write(encoded.as_bytes()).map_err(|error| error.to_string())?;
+        // Go writes the message's bytes, whether they are UTF-8 or not.
+        self.output.write(&tidb_hack::raw_bytes::str_to_bytes(&encoded)).map_err(|error| error.to_string())?;
         if entry.level > Level::Error {
             let _ = self.output.sync();
         }
@@ -457,9 +458,10 @@ pub fn init_logger_with_core_fields(cfg: &LogConfig, core_fields: &[Field]) -> R
     Ok(())
 }
 
-/// Replaces the global loggers (Go `ReplaceLogger`).
-pub fn replace_logger(cfg: &LogConfig) -> Result<(), String> {
-    let (global_sink, _, _) = init_global(cfg, &[])?;
+/// Replaces the global loggers (Go `ReplaceLogger`); as Go's options do,
+/// `core_fields` reach the global logger only.
+pub fn replace_logger(cfg: &LogConfig, core_fields: &[Field]) -> Result<(), String> {
+    let (global_sink, _, _) = init_global(cfg, core_fields)?;
 
     // Go ReplaceLogger calls both dedicated constructors unconditionally.
     // Each constructor initializes its own write syncer, even when an empty
@@ -1104,6 +1106,25 @@ mod tests {
         let _ = std::fs::remove_file(&shared_dedicated_file);
     }
 
+    /// The bytes and texts are what Go's loggers write for the same string.
+    #[test]
+    fn a_byte_that_is_not_utf8_is_logged_as_in_go() {
+        let _g = guard();
+        let slow = temp_file("raw_slow.log");
+        let general = temp_file("raw_general.log");
+        let file_cfg = FileLogConfig { filename: general.clone(), max_size: 4096, ..Default::default() };
+        let conf = new_log_config("info", DEFAULT_LOG_FORMAT, &slow, "", file_cfg, false);
+        init_logger(&conf).unwrap();
+        let sql = tidb_hack::raw_bytes::bytes_to_str(b"select 'caf\xe9'");
+        slow_query_logger().info(&sql, &[]);
+        bg_logger().info("raw", &[Field::new("sql", Value::Str(sql.to_string())), Field::new("word", Value::Str(sql[8..].to_owned()))]);
+        let written = std::fs::read(&slow).unwrap();
+        assert!(written.ends_with(b"select 'caf\xe9'\n"), "{written:?}");
+        let written = String::from_utf8(std::fs::read(&general).unwrap()).unwrap();
+        assert!(written.contains(r#"[sql="select 'caf\ufffd'"] [word=caf\ufffd']"#), "{written}");
+        let _ = (std::fs::remove_file(&slow), std::fs::remove_file(&general));
+    }
+
     #[test]
     fn slow_query_fields_preserve_slow_log_encoding() {
         let _g = guard();
@@ -1183,7 +1204,7 @@ mod tests {
         let mut conf = new_log_config("info", DEFAULT_LOG_FORMAT, "", "", file_cfg, false);
         init_logger(&conf).unwrap();
         conf.config.file.max_days = 14;
-        replace_logger(&conf).unwrap();
+        replace_logger(&conf, &[]).unwrap();
 
         // Go ReplaceLogger always recreates the slow-query and general
         // loggers through their dedicated constructors, even when their
@@ -1671,26 +1692,13 @@ pub fn zap_stack() -> tidb_log::Field {
 
 /// The text a panic was raised with (Go's recovered value printed).
 pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|message| (*message).to_owned())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_default()
+    tidb_goruntime::recovered::sprint(payload)
 }
 
-/// Go `util.Recover(metrics.LabelDomain, funcInfo, nil, false)`'s line for a
-/// domain worker whose panic surfaced when it was joined. The panicking
-/// thread's stack is gone by then, so the entry carries no `stack` field.
-pub fn log_recovered_panic(func_info: &str, payload: &(dyn std::any::Any + Send)) {
-    let recovered = panic_text(payload);
-    crate::bg_logger().error(
-        "panic in the recoverable goroutine",
-        &[
-            tidb_log::Field::new("label", tidb_log::Value::Str("domain".to_owned())),
-            tidb_log::Field::new("funcInfo", tidb_log::Value::Str(func_info.to_owned())),
-            tidb_log::Field::new("r", tidb_log::Value::Str(recovered)),
-        ],
-    );
+/// zap `zap.Any(name, r)` of a recovered panic value, `name` being the key
+/// each of Go's sites gives it.
+pub fn panic_field(name: &'static str, payload: &(dyn std::any::Any + Send)) -> tidb_log::Field {
+    tidb_log::Field::new(name, tidb_log::Value::Str(panic_text(payload)))
 }
 
 /// Serializes tests that touch the process-wide logger: `logutil`'s tests
@@ -1708,9 +1716,23 @@ pub fn global_logger_test_guard() -> tidb_goruntime::sync::MutexGuard<'static, (
 /// propagated.
 pub fn run_with_log(f: impl FnOnce()) {
     if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-        bg_logger().error(
-            "panic in the recoverable goroutine",
-            &[Field::new("r", tidb_log::Value::Str(tidb_goruntime::recovered::sprint(panic.as_ref()).into()))],
-        );
+        log_wait_group_panic(panic.as_ref());
     }
+}
+
+/// The log Go's `util.WithRecovery` writes about the panic it recovered.
+pub fn log_with_recovery(panic: &(dyn std::any::Any + Send)) {
+    bg_logger().error(
+        "panic in the recoverable goroutine",
+        &[panic_field("r", panic), Field { key: "stack trace".into(), ..zap_stack() }],
+    );
+}
+
+/// The log `util.WaitGroupWrapper`'s `RunWithLog` and `RunWithRecover` write
+/// for the `panic` they recovered.
+pub fn log_wait_group_panic(panic: &(dyn std::any::Any + Send)) {
+    bg_logger().error(
+        "panic in the wait group",
+        &[Field::new("recover", tidb_log::Value::Str(panic_text(panic))), zap_stack()],
+    );
 }

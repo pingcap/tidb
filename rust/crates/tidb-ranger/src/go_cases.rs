@@ -204,7 +204,7 @@ fn retained_conditions_rebuild_current_ranges_without_rewriting() {
             ranges_to_go_string(&partition.ranges),
             format!("[[{value},+inf]]")
         );
-        let (simple, _, _) = super::detacher::detach_simple_cond_and_build_range_for_index_in(
+        let (simple, _, _) = super::detacher::detach_simple_cond_and_build_range_for_index(
             conditions,
             &cols,
             &lengths,
@@ -1057,13 +1057,8 @@ fn stringify_conds(conds: &[Expression], column_name: &dyn Fn(i64) -> String) ->
 fn cond_datum(datum: &Datum) -> String {
     match datum {
         Datum::Null => "<nil>".to_owned(),
-        Datum::String(text) => String::from_utf8_lossy(text.bytes()).into_owned(),
-        Datum::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-        Datum::Int(value) => value.to_string(),
-        Datum::UInt(value) => value.to_string(),
-        Datum::Decimal(value) => value.to_string(),
         Datum::Real(value) => super::types::go_g_float(*value),
-        other => format!("{other:?}"),
+        other => other.sql_string().unwrap(),
     }
 }
 
@@ -1640,7 +1635,7 @@ fn bin_collation_simple_detach_matches_go() {
     let cols = vec![table.columns[5].clone()];
     let lengths = vec![super::checker::UNSPECIFIED_LENGTH];
     let (ranges, access_conds, remained_conds) =
-        super::detacher::detach_simple_cond_and_build_range_for_index(&conds, &cols, &lengths, 0)
+        super::detacher::detach_simple_cond_and_build_range_for_index(&conds, &cols, &lengths, 0, &crate::points::evaluate_static, super::detacher::RangerOptions::default())
             .expect("detaches");
     assert_eq!(
         stringify_conds(&access_conds, &column_name),

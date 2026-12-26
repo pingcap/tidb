@@ -63,11 +63,11 @@ impl TiFlashComputeWatch {
         let (events, received) = tidb_goruntime::chan::unbounded::<Event>();
         let worker = tidb_goruntime::go::Builder::new()
             .name("watch-tiflash-compute-node".to_owned())
-            .spawn(move || {
+            .spawn(tidb_util::misc::recovered("domain", "WatchTiFlashComputeNodeChange", move || {
                 while let Ok(Event::Changed) | Err(RecvTimeoutError::Timeout) = received.recv_timeout(interval) {
                     invalidate();
                 }
-            })?;
+            }))?;
         Ok(Self { events, worker: Some(worker), watcher: None })
     }
 }

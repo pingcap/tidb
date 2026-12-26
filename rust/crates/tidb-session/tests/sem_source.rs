@@ -38,7 +38,7 @@ fn sem_policy_requires_explicit_restricted_privileges() {
     session
         .run("GRANT RESTRICTED_TABLES_ADMIN ON *.* TO 'sem_role'@'%'")
         .unwrap();
-    session.set_user("root@%".to_owned(), "root@%".to_owned());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "%", "root", "%"));
     tidb_sem::enable();
 
     // The same explicit RESTRICTED_TABLES_ADMIN gate owns schema/table

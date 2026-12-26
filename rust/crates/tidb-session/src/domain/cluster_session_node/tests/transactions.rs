@@ -73,9 +73,28 @@ fn pessimistic_statement_retries_obey_config_and_preserve_prior_writes() {
             // that retried.
             let retry_count = &*tidb_metrics::session::STATEMENT_PESSIMISTIC_RETRY_COUNT;
             let (samples, sum) = (retry_count.get_sample_count(), retry_count.get_sample_sum());
+            // Its attempts are timed one by one, and its phases under the
+            // last attempt or the ones the lock error replaced.
+            let counts = || {
+                use tidb_metrics::executor::{get_phase_duration_observer, ExecPhase};
+                let phase = |phase| get_phase_duration_observer(phase, false).get_sample_count();
+                [
+                    tidb_metrics::session::DML_FIRST_ATTEMPT_DURATION.get_sample_count(),
+                    tidb_metrics::session::DML_RETRY_DURATION.get_sample_count(),
+                    phase(ExecPhase::NextFinal),
+                    phase(ExecPhase::NextLocking),
+                ]
+            };
+            let before = counts();
             session.node_conn().execute_write(sql).unwrap();
             let expected = if limit > 0 { (samples + 1, sum + limit as f64) } else { (samples, sum) };
             assert_eq!((retry_count.get_sample_count(), retry_count.get_sample_sum()), expected);
+            let after = counts();
+            assert_eq!(
+                std::array::from_fn::<_, 4, _>(|i| after[i] - before[i]),
+                [1, limit as u64, 1, u64::from(limit > 0)],
+                "{sql} with {limit} retries"
+            );
             session.node_conn().control_transaction("COMMIT").unwrap();
             let second_value = if sql.contains("WHERE") { 20 } else { 21 };
             assert_eq!(
@@ -291,7 +310,7 @@ fn autocommit_publishes_each_statement_and_takes_a_fresh_snapshot() {
         .execute("SELECT id, v FROM t ORDER BY id DESC")
         .unwrap();
     let source = result.source();
-    let mut chunk = source.new_chunk().expect("query owns native chunks");
+    let mut chunk = source.new_chunk();
     source.next_chunk(&mut chunk).unwrap();
     assert_eq!(
         cluster.live.load(Ordering::Acquire),
@@ -307,13 +326,13 @@ fn autocommit_publishes_each_statement_and_takes_a_fresh_snapshot() {
     source.finish().unwrap();
     assert_eq!(cluster.live.load(Ordering::Acquire), 0);
     // Go adapter_internal_test: metadata/NewChunk survive Finish; Next does not.
-    assert_eq!(source.new_chunk().unwrap().num_cols(), 2);
+    assert_eq!(source.new_chunk().num_cols(), 2);
     assert_eq!(source.next_chunk(&mut chunk).unwrap_err().code, 1317);
     source.close().unwrap();
     drop(result);
     // The same result owner closes its snapshot if the client abandons rows.
     let mut result = session.node_conn().execute("SELECT id FROM t").unwrap();
-    let mut chunk = result.source().new_chunk().unwrap();
+    let mut chunk = result.source().new_chunk();
     result.source().next_chunk(&mut chunk).unwrap();
     assert_eq!(cluster.live.load(Ordering::Acquire), 1);
     drop(result);
@@ -462,12 +481,12 @@ fn an_explicit_transaction_holds_one_transaction_for_every_statement() {
 }
 
 /// Go `TIDB_CURRENT_TSO()` reads the session transaction context rather than
-/// allocating a timestamp of its own. An autocommit statement publishes the
-/// timestamp its first table read opened, while an explicit transaction keeps
-/// one value until COMMIT and then returns to zero.
+/// allocating a timestamp of its own. An autocommit statement reads zero,
+/// while an explicit transaction keeps one value until COMMIT and then
+/// returns to zero.
 #[test]
 fn current_tso_follows_the_cluster_transaction_lifecycle() {
-    let (mut session, cluster) = open_session();
+    let (mut session, _cluster) = open_session();
     session
         .node_conn()
         .execute_write("INSERT INTO t (id, v) VALUES (1, 10)")
@@ -481,12 +500,9 @@ fn current_tso_follows_the_cluster_transaction_lifecycle() {
     let Datum::Int(autocommit_tso) = autocommit[0][0] else {
         panic!("TIDB_CURRENT_TSO must return a signed integer")
     };
-    assert!(autocommit_tso > 0, "the table read opens the statement TSO");
-    assert_eq!(
-        autocommit_tso as u64,
-        cluster.clock.load(Ordering::Acquire),
-        "the builtin reports the timestamp of the read that produced its row"
-    );
+    // Go answers 0 here (checked on a Go server): the builtin is evaluated
+    // before the autocommit statement's read opens its transaction.
+    assert_eq!(autocommit_tso, 0, "an autocommit read has no transaction when the builtin is evaluated");
     assert_eq!(
         rows(&mut session, "SELECT TIDB_CURRENT_TSO()"),
         vec![vec![Datum::Int(0)]],

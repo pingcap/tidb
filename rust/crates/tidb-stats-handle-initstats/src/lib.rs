@@ -180,7 +180,7 @@ impl RangeWorker {
 /// the worker threads have no other recovery.
 fn process_task_with_recover(inner: &WorkerInner, task: Task) -> TaskResult {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (inner.process_task)(task))).unwrap_or_else(|payload| {
-        tidb_logutil::log_recovered_panic("RangeWorker.processTask", payload.as_ref());
+        tidb_util::misc::recover("stats", "RangeWorker.processTask", payload);
         Err(format!(
             "panic in loading {} for table IDs [{}, {})",
             inner.task_name, task.start_tid, task.end_tid

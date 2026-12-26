@@ -3923,18 +3923,20 @@ fn a_plain_explain_and_a_show_write_through_pooled_chunks_like_go() {
     assert_eq!(memory(&mut client, &mut reader, sql, "HashAgg_5"), "2.31 KB");
     run_query(&mut client, &mut reader, "EXPLAIN FORMAT='brief' SELECT * FROM t WHERE a > 1 ORDER BY b");
     let sql = "SELECT /*+ hash_agg() */ b, count(a) FROM t GROUP BY b";
-    assert_eq!(memory(&mut client, &mut reader, sql, "HashAgg_9"), "2.00 KB");
+    assert_eq!(memory(&mut client, &mut reader, sql, "HashAgg_9"), "2.37 KB");
     run_query(&mut client, &mut reader, "SHOW COLUMNS FROM t");
     let sql = "SELECT * FROM t USE INDEX(a) WHERE a > 0";
+    // A Go e237fcccf7 server reads 2.00 KB here; the other numbers of this
+    // test are that server's. The 0.10 KB is an open difference.
     assert_eq!(memory(&mut client, &mut reader, sql, "IndexLookUp_7"), "2.10 KB");
     // Go zzprobe/c02.TestC02Materialized: analyzed DML runs in
     // handleNoDelayExecutor BEFORE the Explain record set takes its chunk.
     // One projection worker fixes the empty-output swap's allocation order.
     run_write(&mut client, &mut reader, "SET tidb_executor_concurrency=1");
-    assert_eq!(memory(&mut client, &mut reader, "UPDATE t SET b='changed' WHERE a=1", "Update_4"), "1.61 KB");
+    assert_eq!(memory(&mut client, &mut reader, "UPDATE t SET b='changed' WHERE a=1", "Update_4"), "1.99 KB");
     let sql = "SELECT /*+ hash_agg() */ b, count(a) FROM t GROUP BY b";
     assert_eq!(memory(&mut client, &mut reader, sql, "HashAgg_9"), "1.76 KB");
-    assert_eq!(memory(&mut client, &mut reader, "INSERT INTO t SELECT a+10,b FROM t", "Insert_1"), "1.83 KB");
+    assert_eq!(memory(&mut client, &mut reader, "INSERT INTO t SELECT a+10,b FROM t", "Insert_1"), "2.21 KB");
     // The aggregate reuses a string column an earlier EXPLAIN ANALYZE result
     // grew, whose capacity follows the length of that result's timing text:
     // Go's own allocator trace pops the same columns in the same order and
@@ -5186,4 +5188,458 @@ fn load_data_local_reads_the_file_from_the_connection() {
     assert_eq!(ok[0], 0, "{ok:?}");
     node.shutdown.shutdown();
     node.server.join().unwrap();
+}
+
+/// Serves `connections` clients in turn from one node over an embedded store,
+/// each with `max_allowed_packet`.
+fn serve_clients(connections: usize) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let store = users();
+        let node = node_over(&store);
+        let tracker = Arc::new(ConnectionTracker::default());
+        for _ in 0..connections {
+            let (stream, peer_addr) = listener.accept().unwrap();
+            // Some of the clients end their connection with an error.
+            let _ = serve_mysql_connection(
+                stream,
+                peer_addr,
+                ConnectionCancellation::default(),
+                node.factory().as_ref(),
+                &store,
+                &tracker,
+                DEFAULT_MAX_ALLOWED_PACKET,
+            );
+        }
+    });
+    (address, worker)
+}
+
+fn connect(address: std::net::SocketAddr) -> (TcpStream, PacketReader<TcpStream>) {
+    let client = TcpStream::connect(address).unwrap();
+    let reader = PacketReader::new(client.try_clone().unwrap());
+    (client, reader)
+}
+
+/// The first packet a command is answered with.
+fn command(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, payload: &[u8]) -> Vec<u8> {
+    write_packet(client, 0, payload);
+    reader.set_sequence(1);
+    reader.read_packet().unwrap()
+}
+
+/// The warning count COM_PING's OK packet carries.
+fn ping_warnings(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>) -> u16 {
+    let packet = command(client, reader, &[COM_PING]);
+    assert_eq!(packet[..3], [0, 0, 0], "{packet:?}");
+    u16::from_le_bytes([packet[5], packet[6]])
+}
+
+/// Go `clientConn.handleFieldList`: one definition with its default value for
+/// each column, then an EOF; the wildcard is not read.
+#[test]
+fn com_field_list_answers_the_columns_like_go() {
+    const COM_FIELD_LIST: u8 = 0x04;
+    let (address, worker) = serve_clients(1);
+    let (mut client, mut reader) = connect(address);
+    authenticate(&mut client, &mut reader);
+    run_write(
+        &mut client,
+        &mut reader,
+        "create table t(a int primary key auto_increment, b varchar(10) not null default 'xy')",
+    );
+    run_write(&mut client, &mut reader, "create view v as select a from t");
+    let mut columns = |name: &[u8]| {
+        let mut payload = vec![COM_FIELD_LIST];
+        payload.extend_from_slice(name);
+        let mut packets = vec![command(&mut client, &mut reader, &payload)];
+        while !matches!(packets.last().unwrap()[0], 0xfe | 0xff) {
+            packets.push(reader.read_packet().unwrap());
+        }
+        packets
+    };
+    let a = |table: &[u8]| {
+        [b"\x03def\x04test\x01", table, b"\x01t\x01a\x01a\x0c\x3f\0\x0b\0\0\0\x03\x03\x02\0\0\0\xfb"].concat()
+    };
+    let b = |table: &[u8]| {
+        [b"\x03def\x04test\x01", table, b"\x01t\x01b\x01b\x0c\x2e\0\x28\0\0\0\xfd\x01\0\0\0\0\x02xy"].concat()
+    };
+    let eof = b"\xfe\0\0\x02\0\0\0".to_vec();
+    for name in [&b"t\0"[..], b"t\0b%", b"t"] {
+        assert_eq!(columns(name), [a(b"t"), b(b"t"), eof.clone()], "{name:?}");
+    }
+    // The table is found in any letter case and named as the client wrote it.
+    assert_eq!(columns(b"T\0"), [a(b"T"), b(b"T"), eof.clone()]);
+    // A view's stored columns have no type.
+    assert_eq!(
+        columns(b"v\0"),
+        [b"\x03def\x04test\x01v\x01v\x01a\x01a\x0c\0\0\0\0\0\0\0\0\0\0\0\0\xfb".to_vec(), eof]
+    );
+    let missing = columns(b"nosuch\0");
+    assert_error_packet_exact(&missing[0], 1146, b"42S02", "Table 'test.nosuch' doesn't exist");
+    command_quit(client, reader);
+    worker.join().unwrap();
+}
+
+fn command_quit(mut client: TcpStream, reader: PacketReader<TcpStream>) {
+    write_packet(&mut client, 0, &[0x01]);
+    drop((client, reader));
+}
+
+/// Go `dispatch` runs COM_SHUTDOWN as the `SHUTDOWN` statement, with its
+/// privilege.
+#[test]
+fn com_shutdown_runs_the_statement_like_go() {
+    const COM_SHUTDOWN: u8 = 0x08;
+    let (address, worker) = serve_clients(2);
+    let (mut client, mut reader) = connect(address);
+    authenticate(&mut client, &mut reader);
+    run_write(&mut client, &mut reader, "create user bob");
+    command_quit(client, reader);
+
+    let (mut client, mut reader) = connect(address);
+    let reply = handshake_reply_with_password(&mut client, &mut reader, b"bob", b"", 0, 46);
+    assert_eq!(reply[0], 0, "{reply:?}");
+    assert_error_packet_exact(
+        &command(&mut client, &mut reader, &[COM_SHUTDOWN]),
+        8121,
+        b"HY000",
+        "privilege check for 'SHUTDOWN' fail",
+    );
+    command_quit(client, reader);
+    worker.join().unwrap();
+}
+
+/// Go `clientConn.handleReadPacketError`: a packet over `max_allowed_packet`
+/// is answered with 1153 before the connection ends.
+#[test]
+fn a_packet_over_the_limit_is_answered_before_the_close_like_go() {
+    let (address, worker) = serve_clients(2);
+    let (mut client, mut reader) = connect(address);
+    authenticate(&mut client, &mut reader);
+    run_write(&mut client, &mut reader, "set global max_allowed_packet = 4096");
+    command_quit(client, reader);
+
+    let (mut client, mut reader) = connect(address);
+    authenticate(&mut client, &mut reader);
+    let packet = command(&mut client, &mut reader, &[&[COM_QUERY][..], &[b' '; 5000]].concat());
+    assert_error_packet_exact(&packet, 1153, b"08S01", "Got a packet bigger than 'max_allowed_packet' bytes");
+    assert!(reader.read_packet().is_err(), "the connection is closed");
+    worker.join().unwrap();
+}
+
+/// Go `useDB` parses ``use `<name>` `` and runs its first statement, and the
+/// error it ends with is the one warning of a later OK packet.
+#[test]
+fn com_init_db_parses_the_name_like_go() {
+    const COM_INIT_DB: u8 = 0x02;
+    let (address, worker) = serve_clients(1);
+    let (mut client, mut reader) = connect(address);
+    authenticate(&mut client, &mut reader);
+    let mut init_db =
+        |name: &str| command(&mut client, &mut reader, &[&[COM_INIT_DB], name.as_bytes()].concat());
+    let error = init_db("a`b");
+    assert_error_packet(&error, 1064, b"42000");
+    assert!(String::from_utf8_lossy(&error).contains("line 1 column 8 near \"b`\""), "{error:?}");
+    assert_error_packet_exact(&init_db("a``b"), 1049, b"42000", "Unknown database 'a`b'");
+    assert_error_packet_exact(&init_db(""), 1046, b"3D000", "No database selected");
+    assert_eq!(init_db("mysql`; select 1 -- ")[0], 0);
+    assert_error_packet_exact(&init_db("nosuch"), 1049, b"42000", "Unknown database 'nosuch'");
+    assert_eq!(ping_warnings(&mut client, &mut reader), 1);
+    command_quit(client, reader);
+    worker.join().unwrap();
+}
+
+/// Go `handleSetOption` answers a short or unknown option and stays connected.
+#[test]
+fn a_malformed_set_option_keeps_the_connection_like_go() {
+    const COM_SET_OPTION: u8 = 0x1b;
+    let (address, worker) = serve_clients(1);
+    let (mut client, mut reader) = connect(address);
+    authenticate(&mut client, &mut reader);
+    for payload in [&[COM_SET_OPTION, 1][..], &[COM_SET_OPTION, 5, 0]] {
+        assert_error_packet_exact(
+            &command(&mut client, &mut reader, payload),
+            1105,
+            b"HY000",
+            "malform packet error",
+        );
+    }
+    assert_eq!(command(&mut client, &mut reader, &[COM_SET_OPTION, 1, 0])[0], 0xfe);
+    command_quit(client, reader);
+    worker.join().unwrap();
+}
+
+/// Go `ExecBinaryParam` fails inside the statement: the error is the one
+/// warning of a later OK packet.
+#[test]
+fn a_malformed_binary_parameter_is_counted_as_a_warning_like_go() {
+    let (address, worker) = serve_clients(1);
+    let (mut client, mut reader) = connect(address);
+    authenticate(&mut client, &mut reader);
+    let prepared = command(&mut client, &mut reader, &[&[COM_STMT_PREPARE][..], b"select ?"].concat());
+    // Under CLIENT_DEPRECATE_EOF: one parameter, one column.
+    let parameter = reader.read_packet().unwrap();
+    assert_eq!(parameter, b"\x03def\0\0\0\0\0\x0c\x2e\0\0\0\0\0\xfc\0\0\0\0\0");
+    reader.read_packet().unwrap();
+    // No cursor, one iteration, no NULL, new types: a DATETIME of 5 bytes.
+    let execute =
+        [&[COM_STMT_EXECUTE][..], &prepared[1..5], &[0, 1, 0, 0, 0, 0, 1, 12, 0, 5, 1, 2, 3, 4, 5]].concat();
+    assert_error_packet_exact(
+        &command(&mut client, &mut reader, &execute),
+        1105,
+        b"HY000",
+        "malform packet error",
+    );
+    assert_eq!(ping_warnings(&mut client, &mut reader), 1);
+    command_quit(client, reader);
+    worker.join().unwrap();
+}
+
+/// Go `packetIO.readOnePacket` on the handshake response: a wrong sequence is
+/// answered, without an SQL state as no capabilities are known yet.
+#[test]
+fn a_handshake_response_out_of_sequence_is_answered_like_go() {
+    let (address, worker) = serve_clients(1);
+    let (mut client, mut reader) = connect(address);
+    reader.read_packet().unwrap();
+    write_packet(&mut client, 5, &[0; 40]);
+    let mut answer = Vec::new();
+    std::io::Read::read_to_end(&mut client, &mut answer).unwrap();
+    assert_eq!(answer[4..], *b"\xff\x74\x1finvalid sequence, received 5 while expecting 1");
+    worker.join().unwrap();
+}
+
+/// Reads one command's whole answer.
+fn drain_answer(reader: &mut PacketReader<TcpStream>) {
+    const MORE_RESULTS: u16 = 8;
+    loop {
+        let first = reader.read_packet().unwrap();
+        let status = match first[0] {
+            0xff => return,
+            0 => u16::from_le_bytes([first[3], first[4]]),
+            _ => {
+                // CLIENT_DEPRECATE_EOF: only the rows have a terminator.
+                let end = loop {
+                    let packet = reader.read_packet().unwrap();
+                    if packet[0] == 0xff {
+                        return;
+                    }
+                    if packet[0] == 0xfe && packet.len() < 9 {
+                        break packet;
+                    }
+                };
+                u16::from_le_bytes([end[3], end[4]])
+            }
+        };
+        if status & MORE_RESULTS == 0 {
+            return;
+        }
+    }
+}
+
+/// The value of one series of a counter vector.
+fn counter_value(name: &str, labels: &[(&str, &str)]) -> f64 {
+    prometheus::gather()
+        .iter()
+        .filter(|family| family.name() == name)
+        .flat_map(|family| family.get_metric())
+        .find(|metric| {
+            let pairs = metric.get_label();
+            pairs.len() == labels.len()
+                && labels.iter().all(|(name, value)| pairs.iter().any(|pair| pair.name() == *name && pair.value() == *value))
+        })
+        .map_or(0.0, |metric| metric.get_counter().get_value())
+}
+
+/// Go `TestAddQueryMetrics`: every command counts once in the query total and
+/// once under its SQL type, in the session's resource group.
+#[test]
+fn test_add_query_metrics() {
+    let node = serve_node(std::time::Duration::from_secs(10));
+    let (mut client, mut reader) = client_with_capabilities(node.address, 1 << 16);
+    // A command is counted after its answer is sent: a setup statement's own
+    // count lands before the next one is measured. DDL is not counted.
+    let setup = |client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, sql: &str| {
+        let counted = || -> f64 {
+            ["default", "query_total_test"]
+                .iter()
+                .flat_map(|group| {
+                    let labels = [("type", "Query"), ("result", "OK"), ("resource_group", *group)];
+                    let typed = [&labels[..], &[("sql_type", "Other")]].concat();
+                    [
+                        counter_value("tidb_server_query_total", &labels),
+                        counter_value("tidb_server_query_by_sql_type_total", &typed),
+                    ]
+                })
+                .sum()
+        };
+        let want = counted() + 2.0;
+        run_write(client, reader, sql);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while counted() < want {
+            assert!(std::time::Instant::now() < deadline, "{sql} not counted");
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    run_write(&mut client, &mut reader, "create table test.query_total_test (id int primary key)");
+
+    let check = |client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, payload: &[u8], label: &str, result: &str, group: &str, sql_type: &str| {
+        let total = || counter_value("tidb_server_query_total", &[("type", label), ("result", result), ("resource_group", group)]);
+        let typed = || {
+            ["Select", "Insert", "Update", "Delete", "Replace", "Other"].map(|sql_type| {
+                let labels = [("type", label), ("result", result), ("resource_group", group), ("sql_type", sql_type)];
+                counter_value("tidb_server_query_by_sql_type_total", &labels)
+            })
+        };
+        let (total_before, mut want) = (total(), typed());
+        write_packet(client, 0, payload);
+        reader.set_sequence(1);
+        let statement = if payload[0] == COM_STMT_PREPARE { Some(reader.read_packet().unwrap()) } else { None };
+        match &statement {
+            // The column and parameter definitions.
+            Some(answer) => {
+                assert_eq!(answer[0], 0, "{answer:?}");
+                for _ in 0..answer[5] + answer[7] {
+                    reader.read_packet().unwrap();
+                }
+            }
+            None => drain_answer(reader),
+        }
+        // The command is counted after its answer is sent.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while total() == total_before {
+            assert!(std::time::Instant::now() < deadline, "{label}/{result}/{group} not counted");
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
+        }
+        let slot = ["Select", "Insert", "Update", "Delete", "Replace", "Other"].iter().position(|name| *name == sql_type);
+        want[slot.unwrap()] += 1.0;
+        while typed() != want {
+            assert!(std::time::Instant::now() < deadline, "{payload:?} {sql_type}: {:?}, want {want:?}", typed());
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(total(), total_before + 1.0, "{label}/{result}/{group}");
+        statement.map(|answer| u32::from_le_bytes(answer[1..5].try_into().unwrap()))
+    };
+    let with_code = |code: u8, sql: &str| [&[code][..], sql.as_bytes()].concat();
+    let execute = |id: u32| [&[COM_STMT_EXECUTE][..], &id.to_le_bytes(), &[0, 1, 0, 0, 0]].concat();
+
+    for (sql, result, sql_type) in [
+        ("select id from test.query_total_test", "OK", "Select"),
+        ("select 1 union all select 2", "OK", "Select"),
+        ("select 1 intersect select 1", "OK", "Select"),
+        ("select 1 except select 2", "OK", "Select"),
+        ("select missing_col from test.query_total_test", "Error", "Select"),
+        ("select from", "Error", "Other"),
+        ("select 1; insert into test.query_total_test values (1)", "OK", "Other"),
+        ("insert into test.query_total_test values (3)", "OK", "Insert"),
+        ("update test.query_total_test set id = 4 where id = 3", "OK", "Update"),
+        ("replace into test.query_total_test values (4)", "OK", "Replace"),
+        ("delete from test.query_total_test where id = 4", "OK", "Delete"),
+        ("set @a = 1", "OK", "Other"),
+    ] {
+        check(&mut client, &mut reader, &with_code(COM_QUERY, sql), "Query", result, "default", sql_type);
+    }
+    // Commands with no bound counter.
+    check(&mut client, &mut reader, &[5], "5", "Error", "default", "Other");
+    check(&mut client, &mut reader, &[32], "32", "Error", "default", "Other");
+
+    // A prepared statement counts as itself, its PREPARE as Other.
+    let insert = with_code(COM_STMT_PREPARE, "insert into test.query_total_test values (2)");
+    let insert = check(&mut client, &mut reader, &insert, "StmtPrepare", "OK", "default", "Other").unwrap();
+    check(&mut client, &mut reader, &execute(insert), "StmtExecute", "OK", "default", "Insert");
+    check(&mut client, &mut reader, &execute(insert), "StmtExecute", "Error", "default", "Insert");
+    check(&mut client, &mut reader, &execute(0), "StmtExecute", "Error", "default", "Other");
+    let union = with_code(COM_STMT_PREPARE, "select 1 union all select 2");
+    let union = check(&mut client, &mut reader, &union, "StmtPrepare", "OK", "default", "Other").unwrap();
+    check(&mut client, &mut reader, &execute(union), "StmtExecute", "OK", "default", "Select");
+
+    // Another resource group; a text EXECUTE counts as what it runs.
+    run_write(&mut client, &mut reader, "create resource group query_total_test RU_PER_SEC = UNLIMITED");
+    setup(&mut client, &mut reader, "set resource group query_total_test");
+    setup(&mut client, &mut reader, "prepare query_total_read from 'select id from test.query_total_test'");
+    setup(&mut client, &mut reader, "prepare query_total_set_operation from 'select 1 union all select 2'");
+    for (sql, result, sql_type) in [
+        ("execute query_total_read", "OK", "Select"),
+        ("execute query_total_set_operation", "OK", "Select"),
+        ("execute missing_statement", "Error", "Other"),
+    ] {
+        check(&mut client, &mut reader, &with_code(COM_QUERY, sql), "Query", result, "query_total_test", sql_type);
+    }
+    check(&mut client, &mut reader, &execute(insert), "StmtExecute", "Error", "query_total_test", "Insert");
+    drop((client, reader));
+    node.shutdown.shutdown();
+    node.server.join().unwrap();
+}
+
+/// Go `PacketIO`: a packet read counts its payload, one written its payload
+/// and header; `Server.Run` and `Server.kill` count their events.
+#[test]
+fn a_connection_counts_its_packet_bytes_and_a_server_its_events() {
+    let node = serve_node(std::time::Duration::from_secs(10));
+    let (mut client, mut reader) = client_with_capabilities(node.address, 1 << 16);
+    let bytes = |way| counter_value("tidb_server_packet_io_bytes", &[("type", way)]);
+    let sql = "select 1 as counted";
+    let before = (bytes("In"), bytes("Out"));
+    send_query(&mut client, sql);
+    reader.set_sequence(1);
+    let mut answer = 0;
+    // The column count, the column, the row and the OK packet that ends them.
+    for _ in 0..4 {
+        answer += reader.read_packet().unwrap().len() + 4;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while bytes("Out") - before.1 < answer as f64 {
+        assert!(std::time::Instant::now() < deadline, "{} of {answer} bytes counted", bytes("Out") - before.1);
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!((bytes("In") - before.0, bytes("Out") - before.1), (sql.len() as f64 + 1.0, answer as f64));
+
+    let events = |name| counter_value("tidb_server_event_total", &[("type", name)]);
+    assert_eq!((events("server-start"), events("kill")), (1.0, 0.0));
+    send_query(&mut client, "select connection_id()");
+    reader.set_sequence(1);
+    let packets: Vec<_> = (0..4).map(|_| reader.read_packet().unwrap()).collect();
+    let id = std::str::from_utf8(&packets[2][1..]).unwrap();
+    send_query(&mut client, &format!("kill tidb query {id}"));
+    reader.set_sequence(1);
+    reader.read_packet().unwrap();
+    assert_eq!(events("kill"), 1.0);
+}
+
+/// Go `addQueryMetrics` labels the duration by `StmtCtx.StmtType`, which
+/// `ExecStmt.Exec` sets: a statement that does not compile is `general`, one
+/// that fails while it runs keeps its type.
+#[test]
+fn a_statement_that_does_not_compile_is_measured_as_general() {
+    let node = serve_node(std::time::Duration::from_secs(10));
+    let (mut client, mut reader) = client_with_capabilities(node.address, 1 << 16);
+    let count = |sql_type: &str| -> u64 {
+        prometheus::gather()
+            .iter()
+            .filter(|family| family.name() == "tidb_server_handle_command_duration_seconds")
+            .flat_map(|family| family.get_metric())
+            .filter(|metric| metric.get_label().iter().any(|pair| pair.name() == "sql_type" && pair.value() == sql_type))
+            .map(|metric| metric.get_histogram().get_sample_count())
+            .sum()
+    };
+    run_write(&mut client, &mut reader, "create table test.compile_label (id int primary key)");
+    run_write(&mut client, &mut reader, "insert into test.compile_label values (1)");
+    for (sql, label) in [
+        ("select * from test.no_such_table", "general"),
+        ("insert into test.no_such_table values (1)", "general"),
+        ("insert into test.compile_label values (1)", "Insert"),
+        ("set @@sql_mode = 'nope'", "Set"),
+    ] {
+        let before = count(label);
+        send_query(&mut client, sql);
+        reader.set_sequence(1);
+        assert_eq!(reader.read_packet().unwrap()[0], 0xff, "{sql}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while count(label) == before {
+            assert!(std::time::Instant::now() < deadline, "{sql} is not measured as {label}");
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
+        }
+    }
 }

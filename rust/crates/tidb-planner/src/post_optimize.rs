@@ -35,7 +35,7 @@ pub fn remove_union_scans(mut plan: PhysicalPlan) -> PhysicalPlan {
         .set_children(children.into_iter().map(remove_union_scans).collect());
     if let PhysicalPlan::Dml(root) = &mut plan {
         if let Some(select) = root.select_plan.take() {
-            root.select_plan = Some(Box::new(remove_union_scans(*select)));
+            root.select_plan = Some(remove_union_scans(select));
         }
     }
     plan
@@ -157,7 +157,7 @@ pub fn merge_continuous_selections(plan: &mut PhysicalPlan) {
     plan.base_mut().set_children(children);
     if let PhysicalPlan::TableReader(reader) = plan {
         if reader.store_type == tidb_kv::store_type::StoreType::TiFlash {
-            if let Some(table_plan) = reader.table_plan.as_deref_mut() {
+            if let Some(table_plan) = reader.table_plan.as_mut() {
                 merge_continuous_selections(table_plan);
             }
         }
@@ -219,11 +219,11 @@ pub(crate) fn eliminate_projection_preserving_shuffle(
     if let PhysicalPlan::TableReader(reader) = &mut plan {
         if reader.store_type == tidb_kv::store_type::StoreType::TiFlash {
             if let Some(table_plan) = reader.table_plan.take() {
-                reader.table_plan = Some(Box::new(eliminate_projection_preserving_shuffle(
-                    *table_plan,
+                reader.table_plan = Some(eliminate_projection_preserving_shuffle(
+                    table_plan,
                     retained,
                     col_ref_from_update_plan,
-                )));
+                ));
             }
         }
     }
@@ -356,7 +356,7 @@ pub fn enable_parallel_apply<C: crate::optimizer::OptimizeContext>(ctx: &C, plan
 pub(crate) fn count_star_rewrite(plan: &mut PhysicalPlan, column_ids: &tidb_planner_core_base::ColumnIdAllocator) {
     count_star_rewrite_internal(plan, column_ids);
     if let PhysicalPlan::TableReader(reader) = plan {
-        if let Some(table_plan) = reader.table_plan.as_deref_mut() {
+        if let Some(table_plan) = reader.table_plan.as_mut() {
             count_star_rewrite(table_plan, column_ids);
         }
         return;

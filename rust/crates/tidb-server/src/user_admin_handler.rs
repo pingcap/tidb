@@ -62,7 +62,7 @@ pub(crate) fn serve(
     domain: Option<&std::sync::Arc<Domain>>,
     peer: &StatusPeer,
 ) -> Option<axum::response::Response> {
-    let route = path.split_once('?').map_or(path, |(route, _)| route);
+    let route = &*crate::http_status::url_path(path);
     let rest = route.strip_prefix(INTERNAL_USER_PARAM_ROUTE)?;
     let handler = if rest.is_empty() {
         Handler::Create
@@ -73,7 +73,7 @@ pub(crate) fn serve(
         if username.is_empty() {
             return None;
         }
-        let username = percent_decode(username);
+        let username = username.to_owned();
         match tail {
             "" => Handler::Delete(username),
             "reset-password" => Handler::ResetPassword(username),
@@ -663,32 +663,8 @@ fn audit_user_from_request(
 
 /// Go `splitHostPort`.
 fn split_host_port(addr: &str) -> (String, String) {
-    if addr.is_empty() {
-        return (String::new(), String::new());
-    }
-    match addr.parse::<std::net::SocketAddr>() {
-        Ok(addr) => (addr.ip().to_string(), addr.port().to_string()),
-        Err(_) => (addr.to_owned(), String::new()),
-    }
-}
-
-/// Gorilla's path variable, percent-decoded as `r.URL.Path` is.
-fn percent_decode(segment: &str) -> String {
-    let bytes = segment.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 3 <= bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(&segment[i + 1..i + 3], 16) {
-                out.push(byte);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    let (host, port) = tidb_go_net::split_host_port(addr).unwrap_or((addr, ""));
+    (host.to_owned(), port.to_owned())
 }
 
 /// Go `userAdminStmtEventInfo`.
@@ -751,6 +727,20 @@ impl tidb_extension::StmtEventInfo for UserAdminStmtEventInfo {
 mod tests {
     use super::*;
 
+    /// Go `splitHostPort` keeps a named zone and returns a text it cannot
+    /// split as the host.
+    #[test]
+    fn a_remote_address_splits_as_go() {
+        for (addr, host, port) in [
+            ("", "", ""),
+            ("127.0.0.1:4000", "127.0.0.1", "4000"),
+            ("[fe80::1%en0]:4000", "fe80::1%en0", "4000"),
+            ("@", "@", ""),
+        ] {
+            assert_eq!(super::split_host_port(addr), (host.to_owned(), port.to_owned()), "{addr}");
+        }
+    }
+
     /// Go's audit text carries `******`, never the password.
     #[test]
     fn audit_statements_are_redacted() {
@@ -785,6 +775,5 @@ mod tests {
         for bad in ["@h", "r@", "a@b@c"] {
             assert_eq!(split_role(bad), Err(format!("invalid role format {bad:?}")));
         }
-        assert_eq!(percent_decode("a%40b"), "a@b");
     }
 }

@@ -23,7 +23,7 @@ use crate::expression::{ConstLevel, Expression};
 use tidb_ast::BinaryOp;
 use tidb_charset::Collation;
 use tidb_chunk::row::Row;
-use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode, VectorFloat32};
+use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode, MySqlDuration, VectorFloat32};
 use tidb_proto::tipb::ScalarFuncSig;
 
 pub(crate) type ValuesKernel = fn(&[Datum], &dyn Columns) -> Result<Datum, EvalError>;
@@ -524,6 +524,21 @@ fn grouping_method(function: &ScalarFunction, values: &[Datum], _: &dyn Columns)
         .extra.get().and_then(|e| e.grouping_metadata.as_ref())
         .ok_or(EvalError::Unsupported("Meta data is not initialized"))?;
     Ok(Datum::UInt(metadata.eval(grouping_id as u64)))
+}
+
+/// Go `builtinHourSig.evalInt` and its `Minute`, `Second` and `MicroSecond`
+/// siblings: an argument that cannot be read as a duration is NULL, not an
+/// error.
+fn duration_part(
+    function: &ScalarFunction,
+    ctx: &dyn Columns,
+    row: Row<'_>,
+    part: impl Fn(MySqlDuration) -> i64,
+) -> Result<Datum, EvalError> {
+    let duration = function.args[0]
+        .eval_arg(ctx, row)
+        .and_then(|value| crate::arg_eval_type::eval_duration(&value));
+    Ok(duration.ok().flatten().map_or(Datum::Null, |duration| Datum::Int(part(duration))))
 }
 
 fn ltrim_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
@@ -1277,16 +1292,12 @@ impl PbBuiltin {
             Date => Kernel::Values(crate::time_fn::date),
             DateDiff => Kernel::Values(builtin_time_vec::projections::date_diff_row),
             DateFormatSig => Kernel::Values(builtin_time_vec::projections::format_row),
-            Hour => Kernel::Values(|values, _| {
-                crate::time_fn::calendar::time_part(values, |time| i64::from(time.0))
+            Hour => Kernel::Row(|function, ctx, row| duration_part(function, ctx, row, MySqlDuration::hour)),
+            Minute => Kernel::Row(|function, ctx, row| duration_part(function, ctx, row, MySqlDuration::minute)),
+            Second => Kernel::Row(|function, ctx, row| duration_part(function, ctx, row, MySqlDuration::second)),
+            MicroSecond => Kernel::Row(|function, ctx, row| {
+                duration_part(function, ctx, row, MySqlDuration::microsecond)
             }),
-            Minute => Kernel::Values(|values, _| {
-                crate::time_fn::calendar::time_part(values, |time| i64::from(time.1))
-            }),
-            Second => Kernel::Values(|values, _| {
-                crate::time_fn::calendar::time_part(values, |time| i64::from(time.2))
-            }),
-            MicroSecond => Kernel::Values(|values, _| crate::time_fn::microsecond(values)),
             Month => Kernel::Values(|values, _| crate::time_fn::month(values)),
             WeekWithMode | WeekWithoutMode => Kernel::Values(|values, ctx| {
                 crate::time_fn::week(values, ctx.default_week_format(), ctx)

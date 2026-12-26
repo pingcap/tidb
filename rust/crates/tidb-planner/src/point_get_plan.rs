@@ -20,7 +20,7 @@ use tidb_ast::{JoinNode, SelectField};
 use tidb_datatype::{Datum, FieldType};
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
-use crate::expression_rewriter::leave::rewrite_expr_resolved;
+use crate::expression_rewriter::leave::{int_literal_datum, rewrite_expr};
 use tidb_expr::column_resolver::ColumnResolver;
 use tidb_expr::schema::Schema;
 use tidb_infoschema::{split_table_path, SessionExtendedInfoSchema, TableEntry};
@@ -29,7 +29,8 @@ use crate::plan_builder::field_name::default_field_display_name;
 use crate::from_scope::{single_table_scope, FromScope, ScopeResolver};
 use crate::point_get_key::point_get_value;
 use tidb_driver_error::DriverError;
-use tidb_table::tables::{TableCommon, TableHandle};
+use tidb_planner_core_operator_physicalop::range_rebuild::PointKeyKind;
+use tidb_table::tables::TableCommon;
 use tidb_hack::GoCaseCompare;
 
 /// The output of a fast point-get plan: which table columns it returns and
@@ -279,7 +280,12 @@ fn try_fast_point_physical_plan_with_allocator_mode(
         build_fast_point_physical_plan(select, catalog, current_db, ctx, plan_ids, dml_source)?;
     // Go `checkFastPlanPrivilege` right after the point plan is built; a
     // point plan always reads the statement's one table.
-    let plan = plan.filter(|_| {
+    let plan = plan.filter(|plan| {
+        // Go `tryUpdatePointPlan` / `tryDeletePointPlan` return the
+        // `PhysicalTableDual` before the privileges are checked.
+        if dml_source && matches!(plan, tidb_planner_core_operator_physicalop::PhysicalPlan::TableDual(_)) {
+            return true;
+        }
         sole_table_ref(&select.from)
             .and_then(|table_ref| split_table_path(&table_ref.name, current_db).ok())
             .is_some_and(|(database, table)| {
@@ -324,11 +330,11 @@ fn apply_point_get_masking(
         return Ok(());
     };
     let tbl = table.meta();
-    let (schema, names) = (
-        plan.base().base.schema().cloned().unwrap_or_default(),
-        plan.base().base.output_names().to_vec(),
-    );
-    let masking_exprs = build_masking_exprs_for_point_get(ctx, catalog, &schema, &names, &tbl)?;
+    let base = &plan.base().base;
+    let Some(schema) = base.schema() else {
+        return Ok(());
+    };
+    let masking_exprs = build_masking_exprs_for_point_get(ctx, catalog, schema, base.output_names(), &tbl)?;
     match plan {
         tidb_planner_core_operator_physicalop::PhysicalPlan::PointGet(point) => point.masking_exprs = masking_exprs,
         tidb_planner_core_operator_physicalop::PhysicalPlan::BatchPointGet(batch) => batch.masking_exprs = masking_exprs,
@@ -485,7 +491,8 @@ fn build_fast_point_physical_plan(
     let Some(table_ref) = sole_table_ref(&select.from) else {
         return Ok(None);
     };
-    if table_ref.as_of.is_some() || table_ref.sample.is_some() {
+    // Go looks at no TABLESAMPLE clause here: a point read answers it whole.
+    if table_ref.as_of.is_some() {
         return Ok(None);
     }
     // Go `handleTableName` leaves an unqualified name that is a usable CTE
@@ -548,12 +555,16 @@ fn build_fast_point_physical_plan(
         };
         output
     };
-    let schema = fast_point_schema(table, &output);
-    // Go `buildSchemaFromFields`' names, which the point plan carries as its
-    // `OutputNames` (the result set's field origins).
-    let names = fast_point_output_names(table, &output, database, table.read_meta().name.original());
+    // Go `buildSchemaFromFields`' schema and names, which the point plan
+    // carries as its `OutputNames` (the result set's field origins). Most
+    // statements that come this far read a range and never need them.
+    let set_output = |base: &mut tidb_planner_core_operator_physicalop::BasePhysicalPlan| {
+        base.base.set_schema(Some(fast_point_schema(table, &output)));
+        base.base
+            .set_output_names(fast_point_output_names(table, &output, database, table.read_meta().name.original()));
+    };
 
-    let mut batch = try_where_in_2_batch_point_get(select, table, columns, &scope.zone, Some(ctx))?;
+    let mut batch = try_where_in_2_batch_point_get(select, table, columns, Some(ctx))?;
     if batch.as_ref().is_some_and(|batch| !batch.ignores_hints()) {
         batch = batch.filter(|batch| {
             let index_name = match batch.index.as_ref() {
@@ -612,8 +623,7 @@ fn build_fast_point_physical_plan(
                 batch.plan_rows as f64,
                 [],
             )));
-        base.base.set_schema(Some(schema));
-            base.base.set_output_names(names);
+        set_output(&mut base);
         let ranges = closed_point_ranges(&batch.key_values);
         return Ok(Some(tidb_planner_core_operator_physicalop::PhysicalPlan::BatchPointGet(
             tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::BatchPointGetPlan {
@@ -644,8 +654,7 @@ fn build_fast_point_physical_plan(
         &PointPlanStmt::of_select(select),
         table,
         columns,
-        &scope.zone,
-        Some(ctx),
+        ctx,
         &mut latest_indexes,
         &mut table_dual,
     )?
@@ -655,7 +664,6 @@ fn build_fast_point_physical_plan(
                 select,
                 table,
                 columns,
-                &scope.zone,
                 database,
                 visible,
                 table_ref,
@@ -664,11 +672,13 @@ fn build_fast_point_physical_plan(
         {
             // Go `tryPointGetPlan`'s `isTableDual` arm: the predicate can
             // equal no stored row, so the answer is empty and no read runs.
+            // Go inits the `PointGetPlan` that carries `IsTableDual` first, so
+            // the dual takes the second plan id.
+            plan_ids.alloc();
             let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(plan_ids, "TableDual", 0);
             base.base
                 .set_stats(Some(tidb_planner_property::stats_info::StatsInfo::new(0.0, [])));
-            base.base.set_schema(Some(schema));
-            base.base.set_output_names(names);
+            set_output(&mut base);
             return Ok(Some(tidb_planner_core_operator_physicalop::PhysicalPlan::TableDual(
                 tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableDual::new(base, 0)),
             )));
@@ -696,8 +706,7 @@ fn build_fast_point_physical_plan(
     let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(plan_ids, "Point_Get", 0);
     base.base
         .set_stats(Some(tidb_planner_property::stats_info::StatsInfo::new(1.0, [])));
-    base.base.set_schema(Some(schema));
-            base.base.set_output_names(names);
+    set_output(&mut base);
     // Go `PointGetPlan.HandleConstant` / `IndexConstants`.
     let constants = tidb_planner_core_operator_physicalop::range_rebuild::PointConstantsRebuild {
         rows: vec![point
@@ -712,7 +721,7 @@ fn build_fast_point_physical_plan(
             )
             .collect()],
         field_types: point.key_types.clone(),
-        handle_batch: false,
+        kind: PointKeyKind::Single,
     };
     let range_rebuild = constants
         .has_parameters()
@@ -757,7 +766,6 @@ fn overflow_plans_table_dual(
     select: &tidb_ast::SelectStmt,
     table: &TableCommon,
     columns: &[(String, FieldType)],
-    zone: &tidb_datatype::SessionTimeZone,
     database: &str,
     visible: &str,
     table_ref: &tidb_ast::TableRef,
@@ -772,14 +780,10 @@ fn overflow_plans_table_dual(
             &table_ref.hints,
         )
     };
-    let mut where_clause = select.where_clause.as_ref();
-    while let Some(tidb_ast::Expr::Paren(inner)) = where_clause {
-        where_clause = Some(inner);
-    }
     let mut pairs = Vec::new();
-    let single_pair = where_clause.is_some_and(|expr| {
+    let single_pair = select.where_clause.as_ref().is_some_and(|expr| {
         matches!(expr, tidb_ast::Expr::Binary(tidb_ast::BinaryOp::Eq, _, _))
-            && get_name_value_pairs(expr, &mut pairs, zone)
+            && get_name_value_pairs(expr, &mut pairs)
     });
     if let Some(handle_offset) = table.pk_handle_offset() {
         let handle_column = &columns[handle_offset].0;
@@ -847,10 +851,7 @@ fn fast_dml_point_output(table: &TableCommon) -> FastPointOutput {
     let mut columns = table
         .columns()
         .iter()
-        .map(|column| {
-            let column = column.read();
-            (column.name.original().to_owned(), column.field_type.clone())
-        })
+        .map(|column| column.read().name_and_type())
         .collect::<Vec<_>>();
     if let Some((offset, field_type)) = extra_handle_output(table) {
         offsets.push(offset);
@@ -1012,43 +1013,42 @@ pub struct BatchPointLookup {
     constants: Option<tidb_planner_core_operator_physicalop::range_rebuild::PointConstantsRebuild>,
 }
 
-/// One IN-list item a batch point plan keys by. Go's `newBatchPointGetPlan`
-/// accepts only a literal (`ValueExpr`) or a marker (`ParamMarkerExpr`),
-/// whose parameter order a cached plan reads again.
-fn batch_point_constant(
-    item: &tidb_ast::Expr,
-    zone: &tidb_datatype::SessionTimeZone,
-) -> Option<(Datum, Option<usize>)> {
-    let Ok(Expression::Constant(constant)) = rewrite_expr_resolved(
-        item,
-        &tidb_expr::column_resolver::ZonedNoResolver::new(zone.clone()),
-    ) else {
-        return None;
-    };
-    if constant.deferred_expr.is_some() {
-        return None;
+/// The value a point plan keys by. Go's `getNameValuePairs` and
+/// `newBatchPointGetPlan` accept only a literal (`ValueExpr`) or a marker
+/// (`ParamMarkerExpr`), whose parameter order a cached plan reads again; the
+/// ordinary planner keys by any other constant (`-1`, `1+1`, `NOW()`).
+fn point_key_constant(expr: &tidb_ast::Expr) -> Option<(Datum, Option<usize>)> {
+    match expr {
+        tidb_ast::Expr::ParamMarker { order, state, .. } => state
+            .read(|state| {
+                state
+                    .value
+                    .as_ref()
+                    .and_then(|value| value.downcast_ref::<Datum>())
+                    .filter(|_| state.in_execute)
+                    .cloned()
+            })
+            .map(|value| (value, Some(*order))),
+        tidb_ast::Expr::Int(text) => int_literal_datum(text).ok().map(|value| (value, None)),
+        literal if literal.is_value_expr() => match rewrite_expr(literal) {
+            Ok(Expression::Constant(constant)) => Some((constant.value.clone(), None)),
+            _ => None,
+        },
+        _ => None,
     }
-    let marker = constant
-        .param_marker
-        .and_then(|marker| usize::try_from(marker.order).ok());
-    // A marker's constant holds the value its parameter carried; evaluating
-    // it would read the parameter again from a statement this has none of.
-    let value = match marker {
-        Some(_) => constant.value.clone(),
-        None => constant.eval().ok()?,
-    };
-    Some((value, marker))
+}
+
+/// `expr` without one pair of parentheses, which Go's batch point plan looks
+/// through around its column and its IN-list items (`*ast.ParenthesesExpr`).
+fn within_parentheses(expr: &tidb_ast::Expr) -> &tidb_ast::Expr {
+    match expr {
+        tidb_ast::Expr::Paren(inner) => inner,
+        other => other,
+    }
 }
 
 impl BatchPointLookup {
-    fn handle(handles: Vec<TableHandle>, plan_rows: usize) -> Self {
-        let key_values = handles
-            .iter()
-            .filter_map(|handle| match handle {
-                TableHandle::Int(value) => Some(vec![Datum::Int(*value)]),
-                TableHandle::Common(_) => None,
-            })
-            .collect();
+    fn handle(key_values: Vec<Vec<Datum>>, plan_rows: usize) -> Self {
         Self {
             index: None,
             common_handle: false,
@@ -1068,18 +1068,24 @@ impl BatchPointLookup {
         }
     }
 
-    /// Keeps the candidate keys a cached plan rebuilds, when any of them
-    /// reads an EXECUTE parameter.
+    /// Leaves the keys the batch reads, and keeps the candidate ones a cached
+    /// plan rebuilds when any of them reads an EXECUTE parameter.
     fn with_constants(
         mut self,
         rows: Vec<Vec<tidb_planner_core_operator_physicalop::range_rebuild::PointKeyConstant>>,
         field_types: Vec<FieldType>,
-        handle_batch: bool,
+        kind: PointKeyKind,
     ) -> Self {
+        self.key_values = self.key_values.into_iter().fold(Vec::new(), |mut kept, key| {
+            if kind.keeps(&kept, &key) {
+                kept.push(key);
+            }
+            kept
+        });
         let rebuild = tidb_planner_core_operator_physicalop::range_rebuild::PointConstantsRebuild {
             rows,
             field_types,
-            handle_batch,
+            kind,
         };
         self.constants = rebuild.has_parameters().then_some(rebuild);
         self
@@ -1124,11 +1130,10 @@ pub fn try_where_in_2_batch_point_get(
     select: &tidb_ast::SelectStmt,
     table: &TableCommon,
     columns: &[(String, FieldType)],
-    zone: &tidb_datatype::SessionTimeZone,
     statement: Option<&dyn tidb_exprctx::Columns>,
 ) -> Result<Option<BatchPointLookup>, DriverError> {
     let stmt = PointPlanStmt::of_select(select);
-    try_batch_point_get_stmt(&stmt, table, columns, zone, statement)
+    try_batch_point_get_stmt(&stmt, table, columns, statement)
 }
 
 /// Go `newBatchPointGetPlan`'s `getPointGetValue` for one `IN` list element:
@@ -1170,6 +1175,16 @@ fn own_column<'a>(
     names_the_table(table_ref, qualifiers.last().map(|part| part.as_str())).then_some(name)
 }
 
+/// Go's `p.TblInfo.IsCommonHandle && p.IndexInfo.Primary`: whether `index`
+/// is the clustered primary key.
+fn unique_key_kind(table: &TableCommon, index: &tidb_table::tables::Index) -> PointKeyKind {
+    if index.read().primary && !table.common_handle_offsets().is_empty() {
+        PointKeyKind::CommonHandle
+    } else {
+        PointKeyKind::UniqueIndex
+    }
+}
+
 /// Go `HasPrefixIndex()` of the clustered primary key: its handle holds only
 /// the leading part of the value, so a value does not name a handle.
 fn has_prefix_common_handle(table: &TableCommon) -> bool {
@@ -1185,7 +1200,6 @@ fn try_batch_point_get_stmt(
     select: &PointPlanStmt<'_>,
     table: &TableCommon,
     columns: &[(String, FieldType)],
-    zone: &tidb_datatype::SessionTimeZone,
     statement: Option<&dyn tidb_exprctx::Columns>,
 ) -> Result<Option<BatchPointLookup>, DriverError> {
     if select.having.is_some()
@@ -1206,11 +1220,12 @@ fn try_batch_point_get_stmt(
     if *not || list.is_empty() {
         return Ok(None);
     }
+    let expr = within_parentheses(expr);
     // The row form is Go's composite-key Batch_Point_Get. Each tuple value
     // is converted into the indexed column's domain before the key lookup;
     // any value that cannot round-trip exactly declines the fast path and
     // leaves the ordinary scan to preserve the written predicate's answer.
-    if let tidb_ast::Expr::Row(left) = &**expr {
+    if let tidb_ast::Expr::Row(left) = expr {
         let mut names = Vec::with_capacity(left.len());
         for column in left {
             let tidb_ast::Expr::Column(path) = column else {
@@ -1241,11 +1256,10 @@ fn try_batch_point_get_stmt(
                 positions.push(position);
             }
             if positions.len() == common_offsets.len() {
-                let mut handles = Vec::with_capacity(list.len());
                 let mut all_key_values = Vec::with_capacity(list.len());
                 let mut constant_rows = Vec::with_capacity(list.len());
                 for candidate in list {
-                    let tidb_ast::Expr::Row(values) = candidate else {
+                    let tidb_ast::Expr::Row(values) = within_parentheses(candidate) else {
                         return Ok(None);
                     };
                     if values.len() != left.len() {
@@ -1254,7 +1268,7 @@ fn try_batch_point_get_stmt(
                     let mut key_values = Vec::with_capacity(common_offsets.len());
                     let mut constant_row = Vec::with_capacity(common_offsets.len());
                     for (offset, position) in common_offsets.iter().zip(&positions) {
-                        let Some((value, marker)) = batch_point_constant(&values[*position], zone)
+                        let Some((value, marker)) = point_key_constant(&values[*position])
                         else {
                             return Ok(None);
                         };
@@ -1269,22 +1283,7 @@ fn try_batch_point_get_stmt(
                         key_values.push(value);
                     }
                     constant_rows.push(constant_row);
-                    let encoded =
-                        tidb_codec::encode_key_in_timezone(zone, &key_values).map_err(|e| {
-                            DriverError::from(tidb_util::misc::syntax_error(format!(
-                                "common handle encode failed: {e:?}"
-                            )))
-                        })?;
-                    let handle = tidb_kv::CommonHandle::new(encoded).map_err(|e| {
-                        DriverError::from(tidb_util::misc::syntax_error(format!(
-                            "common handle build failed: {e:?}"
-                        )))
-                    })?;
-                    let handle = TableHandle::Common(handle.encoded().to_vec());
-                    if !handles.contains(&handle) {
-                        handles.push(handle);
-                        all_key_values.push(key_values);
-                    }
+                    all_key_values.push(key_values);
                 }
                 let key_types = common_offsets
                     .iter()
@@ -1294,7 +1293,7 @@ fn try_batch_point_get_stmt(
                     BatchPointLookup::common_handle(all_key_values, list.len()).with_constants(
                         constant_rows,
                         key_types,
-                        true,
+                        PointKeyKind::CommonHandle,
                     ),
                 ));
             }
@@ -1322,7 +1321,7 @@ fn try_batch_point_get_stmt(
             let mut index_values = Vec::with_capacity(list.len());
             let mut constant_rows = Vec::with_capacity(list.len());
             for candidate in list {
-                let tidb_ast::Expr::Row(values) = candidate else {
+                let tidb_ast::Expr::Row(values) = within_parentheses(candidate) else {
                     return Ok(None);
                 };
                 if values.len() != left.len() {
@@ -1331,7 +1330,7 @@ fn try_batch_point_get_stmt(
                 let mut key_values = Vec::with_capacity(index.column_offsets.len());
                 let mut constant_row = Vec::with_capacity(index.column_offsets.len());
                 for (offset, position) in index.column_offsets.iter().zip(&positions) {
-                    let Some((value, marker)) = batch_point_constant(&values[*position], zone)
+                    let Some((value, marker)) = point_key_constant(&values[*position])
                     else {
                         return Ok(None);
                     };
@@ -1355,12 +1354,12 @@ fn try_batch_point_get_stmt(
                 .collect();
             return Ok(Some(
                 BatchPointLookup::index(list.len(), table, columns, &index, index_values)
-                    .with_constants(constant_rows, key_types, false),
+                    .with_constants(constant_rows, key_types, unique_key_kind(table, &index)),
             ));
         }
         return Ok(None);
     }
-    let tidb_ast::Expr::Column(path) = &**expr else {
+    let tidb_ast::Expr::Column(path) = expr else {
         return Ok(None);
     };
     let Some(name) = own_column(select.table_ref, path) else {
@@ -1371,7 +1370,7 @@ fn try_batch_point_get_stmt(
     let mut values = Vec::with_capacity(list.len());
     let mut markers = Vec::with_capacity(list.len());
     for item in list {
-        let Some((value, marker)) = batch_point_constant(item, zone) else {
+        let Some((value, marker)) = point_key_constant(within_parentheses(item)) else {
             return Ok(None);
         };
         values.push(value);
@@ -1398,16 +1397,13 @@ fn try_batch_point_get_stmt(
                     marker: *marker,
                     value: Datum::Int(handle),
                 }]);
-                let handle = TableHandle::Int(handle);
-                if !handles.contains(&handle) {
-                    handles.push(handle);
-                }
+                handles.push(vec![Datum::Int(handle)]);
             }
             return Ok(Some(
                 BatchPointLookup::handle(handles, list.len()).with_constants(
                     constant_rows,
                     vec![columns[offset].1.clone()],
-                    true,
+                    PointKeyKind::IntHandle,
                 ),
             ));
         }
@@ -1460,69 +1456,21 @@ fn try_batch_point_get_stmt(
         let field_type = field_type.clone();
         return Ok(Some(
             BatchPointLookup::index(list.len(), table, columns, &index, index_values)
-                .with_constants(constant_rows, vec![field_type], false),
+                .with_constants(constant_rows, vec![field_type], unique_key_kind(table, &index)),
         ));
     }
     Ok(None)
 }
 
-/// Moves every pair's constant into its column's domain, in place.
-///
-/// Returns false when any pair names an unknown column or holds a constant
-/// the column cannot represent exactly, which is Go's "no point plan; let the
-/// scan decide" answer.
-pub fn convert_pairs_to_column_domain(
-    pairs: &mut [NameValuePair],
-    columns: &[(String, FieldType)],
-) -> bool {
-    convert_pairs_to_column_domain_by(pairs, |wanted| {
-        columns
-            .iter()
-            .find(|(name, _)| name.go_lower_eq(wanted))
-            .map(|(_, field_type)| field_type)
-    })
-}
-
-/// [`convert_pairs_to_column_domain`] over any column lookup, so a caller
-/// holding the table's own column list need not copy it first.
-pub fn convert_pairs_to_column_domain_by<'a>(
-    pairs: &mut [NameValuePair],
-    field_type_of: impl Fn(&str) -> Option<&'a FieldType>,
-) -> bool {
-    for pair in pairs {
-        let Some(field_type) = field_type_of(&pair.column) else {
-            return false;
-        };
-        let Some(value) = point_get_value(field_type, &pair.value) else {
-            return false;
-        };
-        pair.value = value;
-    }
-    true
-}
-
 /// One `column = constant` equality from a `WHERE`, Go's `nameValuePair`.
-pub struct NameValuePair {
-    column: String,
+struct NameValuePair<'a> {
+    column: &'a str,
     /// The table qualifier the column was written with (`t` in `t.a = 1`).
-    table: Option<String>,
+    table: Option<&'a str>,
     value: Datum,
     /// Go `nameValuePair.con`: the EXECUTE parameter the value came from,
     /// which a cached plan reads again on every execution.
     marker: Option<usize>,
-}
-
-impl NameValuePair {
-    /// The column this equality pinned.
-    pub fn column(&self) -> &str {
-        &self.column
-    }
-
-    /// The value it pinned the column to, already moved into that column's
-    /// domain by [`convert_pairs_to_column_domain`].
-    pub const fn value(&self) -> &Datum {
-        &self.value
-    }
 }
 
 fn index_key_part_name(table: &TableCommon, offset: usize) -> String {
@@ -1542,114 +1490,44 @@ fn index_key_part_name(table: &TableCommon, offset: usize) -> String {
 /// Go accepts the constant on either side of the `=`, and recurses only
 /// through `AND`; anything else (an `OR`, a comparison, a function call)
 /// makes the statement ineligible for a point get, which is what returning
-/// `None` means here.
-pub fn get_name_value_pairs(
-    expr: &tidb_ast::Expr,
-    pairs: &mut Vec<NameValuePair>,
-    zone: &tidb_datatype::SessionTimeZone,
-) -> bool {
-    point_equal_pairs(expr, pairs, zone, &[])
+/// `false` means here. Parentheses are such a thing (`*ast.ParenthesesExpr`):
+/// the ordinary planner builds the point read of `(id) = 1`.
+fn get_name_value_pairs<'a>(expr: &'a tidb_ast::Expr, pairs: &mut Vec<NameValuePair<'a>>) -> bool {
+    point_equal_pairs_visiting(expr, pairs, &mut |_| true)
 }
 
-/// [`Self::get_name_value_pairs`]-shaped walker that ALSO resolves `?` markers
-/// against EXECUTE parameters, so one implementation decides the point-pin
-/// rule for a bound tree and for a PREPARE template alike. A template whose
-/// marker position is unfilled refuses, exactly like a non-literal.
-pub fn point_equal_pairs(
-    expr: &tidb_ast::Expr,
-    pairs: &mut Vec<NameValuePair>,
-    zone: &tidb_datatype::SessionTimeZone,
-    params: &[Datum],
-) -> bool {
-    point_equal_pairs_visiting(expr, pairs, zone, params, &mut |_| true)
-}
-
-/// [`point_equal_pairs`] that hands each pair to `visit` as the walk reaches
+/// [`get_name_value_pairs`] that hands each pair to `visit` as the walk reaches
 /// it, before the next conjunct is looked at, and stops the walk when `visit`
 /// refuses. This is the order Go's `getNameValuePairs` checks and converts a
 /// pair in, which is observable: the conversion of an earlier pair reports
 /// its warnings even when a later conjunct declines the point plan.
-fn point_equal_pairs_visiting(
-    expr: &tidb_ast::Expr,
-    pairs: &mut Vec<NameValuePair>,
-    zone: &tidb_datatype::SessionTimeZone,
-    params: &[Datum],
-    visit: &mut dyn FnMut(&mut NameValuePair) -> bool,
+fn point_equal_pairs_visiting<'a>(
+    expr: &'a tidb_ast::Expr,
+    pairs: &mut Vec<NameValuePair<'a>>,
+    visit: &mut dyn FnMut(&mut NameValuePair<'a>) -> bool,
 ) -> bool {
     use tidb_ast::{BinaryOp, Expr};
-    fn unparenthesized(expr: &Expr) -> &Expr {
-        match expr {
-            Expr::Paren(inner) => unparenthesized(inner),
-            other => other,
-        }
-    }
     match expr {
-        Expr::Paren(inner) => point_equal_pairs_visiting(inner, pairs, zone, params, visit),
         Expr::Binary(BinaryOp::LogicAnd, lhs, rhs) => {
-            point_equal_pairs_visiting(lhs, pairs, zone, params, visit)
-                && point_equal_pairs_visiting(rhs, pairs, zone, params, visit)
+            point_equal_pairs_visiting(lhs, pairs, visit)
+                && point_equal_pairs_visiting(rhs, pairs, visit)
         }
         Expr::Binary(BinaryOp::Eq, lhs, rhs) => {
-            // Stripped on both sides for the reason the arm above recurses
-            // through `Expr::Paren`: parentheses are syntax, and Go has
-            // unwrapped them before a point-get key is ever looked for, so
-            // `(a)=1` names the same key that `a=1` does.
-            let (column, value_expr) = match (unparenthesized(lhs), unparenthesized(rhs)) {
-                (Expr::Column(path), other) => (path, other),
-                (other, Expr::Column(path)) => (path, other),
+            // Go matches the nodes as written: a parenthesized side or
+            // conjunct (`ast.ParenthesesExpr`) declines the fast plan.
+            let (column, value_expr) = match (&**lhs, &**rhs) {
+                (Expr::Column(path), other) | (other, Expr::Column(path)) => (path, other),
                 _ => return false,
             };
             let Some(name) = column.last() else {
                 return false;
             };
-            // A `?` marker IS a literal once its parameter arrived (Go
-            // `ParamMarkerExpression` reads the value the marker carries);
-            // every other shape must resolve to a constant exactly as
-            // [`get_name_value_pairs`] demands — anything needing evaluation
-            // against a row is not a point-get key.
-            let (value, marker) = if let Expr::ParamMarker { order, state, .. } = unparenthesized(value_expr) {
-                let datum = match params.get(*order) {
-                    Some(datum) => datum.clone(),
-                    None => match state.read(|state| {
-                        state
-                            .value
-                            .as_ref()
-                            .and_then(|value| value.downcast_ref::<Datum>())
-                            .filter(|_| state.in_execute)
-                            .cloned()
-                    }) {
-                        Some(datum) => datum,
-                        None => return false,
-                    },
-                };
-                (datum, Some(*order))
-            } else {
-                let Ok(value) = rewrite_expr_resolved(
-                    value_expr,
-                    &tidb_expr::column_resolver::ZonedNoResolver::new(zone.clone()),
-                ) else {
-                    return false;
-                };
-                let Expression::Constant(constant) = value else {
-                    return false;
-                };
-                // Go keys only a literal or a marker: a constant built from a
-                // parameter or a deferred function (`NOW()`) is an
-                // expression, whose value a cached point plan cannot replay.
-                if constant.param_marker.is_some() || constant.deferred_expr.is_some() {
-                    return false;
-                }
-                let Ok(value) = constant.eval() else {
-                    return false;
-                };
-                (value, None)
+            let Some((value, marker)) = point_key_constant(value_expr) else {
+                return false;
             };
             let mut pair = NameValuePair {
-                column: name.to_string(),
-                table: column
-                    .len()
-                    .checked_sub(2)
-                    .map(|position| column[position].to_string()),
+                column: name.as_str(),
+                table: column.len().checked_sub(2).map(|position| column[position].as_str()),
                 value,
                 marker,
             };
@@ -1758,8 +1636,7 @@ pub fn try_point_get(
     select: &PointPlanStmt<'_>,
     table: &TableCommon,
     columns: &[(String, FieldType)],
-    zone: &tidb_datatype::SessionTimeZone,
-    statement: Option<&dyn tidb_exprctx::Columns>,
+    ctx: &dyn tidb_exprctx::Columns,
     latest_indexes: &mut LatestPublicIndexes<'_>,
     table_dual: &mut bool,
 ) -> Result<Option<PointGetPin>, DriverError> {
@@ -1780,45 +1657,40 @@ pub fn try_point_get(
         return Ok(None);
     };
     let mut pairs = Vec::new();
-    let walked = match statement {
-        Some(ctx) => {
-            point_equal_pairs_visiting(where_clause, &mut pairs, zone, &[], &mut |pair| {
-                // Go declines a foreign qualifier before converting the pair.
-                if !names_the_table(select.table_ref, pair.table.as_deref()) {
-                    return false;
-                }
-                // A pair whose column Go does not find stays unconverted
-                // (`types.NewFieldType(mysql.TypeLonglong)`); the handle arm
-                // below reads `_tidb_rowid` from it, and any other unknown
-                // column declines after the walk.
-                let Some((_, field_type)) = columns
-                    .iter()
-                    .find(|(name, _)| name.go_lower_eq(&pair.column))
-                else {
-                    // "Partition table can't use `_tidb_rowid` to generate
-                    // PointGet Plan", not even with one partition named.
-                    return table.partition().is_none()
-                        || !pair.column.go_lower_eq(tidb_model::column::EXTRA_HANDLE_NAME);
-                };
-                match crate::point_get_value::name_value_pair_value(
-                    ctx,
-                    field_type,
-                    &pair.value,
-                ) {
-                    crate::point_get_value::NameValuePairValue::Key(value) => {
-                        pair.value = value;
-                        true
-                    }
-                    crate::point_get_value::NameValuePairValue::TableDual => {
-                        *table_dual = true;
-                        false
-                    }
-                    crate::point_get_value::NameValuePairValue::Decline => false,
-                }
-            })
+    let walked = point_equal_pairs_visiting(where_clause, &mut pairs, &mut |pair| {
+        // Go declines a foreign qualifier before converting the pair.
+        if !names_the_table(select.table_ref, pair.table) {
+            return false;
         }
-        None => get_name_value_pairs(where_clause, &mut pairs, zone),
-    };
+        // A pair whose column Go does not find stays unconverted
+        // (`types.NewFieldType(mysql.TypeLonglong)`); the handle arm
+        // below reads `_tidb_rowid` from it, and any other unknown
+        // column declines after the walk.
+        let Some((_, field_type)) = columns
+            .iter()
+            .find(|(name, _)| name.go_lower_eq(pair.column))
+        else {
+            // "Partition table can't use `_tidb_rowid` to generate
+            // PointGet Plan", not even with one partition named.
+            return table.partition().is_none()
+                || !pair.column.go_lower_eq(tidb_model::column::EXTRA_HANDLE_NAME);
+        };
+        match crate::point_get_value::name_value_pair_value(
+            ctx,
+            field_type,
+            &pair.value,
+        ) {
+            crate::point_get_value::NameValuePairValue::Key(value) => {
+                pair.value = value;
+                true
+            }
+            crate::point_get_value::NameValuePairValue::TableDual => {
+                *table_dual = true;
+                false
+            }
+            crate::point_get_value::NameValuePairValue::Decline => false,
+        }
+    });
     if !walked || pairs.is_empty() {
         return Ok(None);
     }
@@ -1848,12 +1720,6 @@ pub fn try_point_get(
     // for `select *,_tidb_rowid from t partition(p0) where _tidb_rowid=1`,
     // and a `TableRangeScan` for both the bare form and `partition(p0,p1)`.
     // The statement walk above already declined a foreign qualifier.
-    if pairs
-        .iter()
-        .any(|pair| !names_the_table(select.table_ref, pair.table.as_deref()))
-    {
-        return Ok(None);
-    }
     let single_named_partition = select.named_partitions.len() == 1;
     if table.pk_handle_offset().is_none()
         && table.common_handle_offsets().is_empty()
@@ -1875,21 +1741,10 @@ pub fn try_point_get(
         }));
     }
 
-    // Go `getNameValuePairs` moves every constant into its column's domain
-    // before the pair is usable as a key, and abandons the whole point plan
-    // when one of them will not survive the round trip. Doing it once for
-    // every pair is what keeps the handle arm below dealing only in integers
-    // and the unique-index arm dealing only in column-typed values; the
-    // statement walk above already did it.
-    if statement.is_some() {
-        if pairs.iter().any(|pair| {
-            !columns
-                .iter()
-                .any(|(name, _)| name.go_lower_eq(&pair.column))
-        }) {
-            return Ok(None);
-        }
-    } else if !convert_pairs_to_column_domain(&mut pairs, columns) {
+    if pairs
+        .iter()
+        .any(|pair| !columns.iter().any(|(name, _)| name.go_lower_eq(pair.column)))
+    {
         return Ok(None);
     }
 

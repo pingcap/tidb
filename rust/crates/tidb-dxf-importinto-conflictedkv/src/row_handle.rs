@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::RwLock;
 
-use tidb_log::{Field, Value};
+use tidb_log::{Field, Logger, Value};
 
 /// Go `initMapSizeForConflictedRows`: the initial capacity hint of a set.
 /// A conflicted row may have several conflicted KVs, and its data KV may not
@@ -57,6 +57,7 @@ impl KeyFilter {
 /// other sets of the subtask. A row key, not a handle, so the partition
 /// is part of it.
 pub struct BoundedKeySet {
+    logger: Logger,
     shared_size: Arc<AtomicI64>,
     size_limit: i64,
     row_keys: HashSet<Vec<u8>>,
@@ -65,9 +66,9 @@ pub struct BoundedKeySet {
 impl BoundedKeySet {
     /// Go `NewBoundedKeySet`.
     #[must_use]
-    pub fn new(shared_size: Arc<AtomicI64>, limit: i64) -> Self {
+    pub fn new(logger: Logger, shared_size: Arc<AtomicI64>, limit: i64) -> Self {
         let size = if shared_size.load(Ordering::SeqCst) >= limit { 0 } else { INIT_MAP_SIZE_FOR_CONFLICTED_ROWS };
-        Self { shared_size, size_limit: limit, row_keys: HashSet::with_capacity(size) }
+        Self { logger, shared_size, size_limit: limit, row_keys: HashSet::with_capacity(size) }
     }
 
     /// Go `Add` / `addStr`: nothing once the bound is exceeded. The key that
@@ -81,7 +82,7 @@ impl BoundedKeySet {
         let new_size = self.shared_size.fetch_add(delta, Ordering::SeqCst) + delta;
         self.row_keys.insert(row_key.to_vec());
         if new_size >= self.size_limit && new_size - delta < self.size_limit {
-            tidb_logutil::bg_logger().info(
+            self.logger.info(
                 "too many conflict rows from index, skip checking",
                 &[
                     Field::new(

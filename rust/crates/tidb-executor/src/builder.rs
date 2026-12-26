@@ -125,7 +125,6 @@ pub trait ExecutorBuild: BuildSession {
                 let tidb_ast::DmlStmt::ImportInto(import) = dml.as_ref() else {
                     unreachable!("ImportInto plan has an IMPORT statement")
                 };
-                tidb_executor_importer::import_into_options::validate_import_into_options(import)?;
                 crate::import_into::ImportIntoExec::import_into_exec(self, plan, import).map(Some)
             }
             Plan::Ddl(_) => crate::ddl_exec::TemporaryTableDdlExec::ddl_exec(self, stmt),

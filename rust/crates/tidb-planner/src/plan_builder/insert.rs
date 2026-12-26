@@ -51,7 +51,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let (select_plan, insert_select) = if insert.source.is_some() {
             let (plan, output) =
                 self.build_select_plan_of_insert(insert, &target, &mut do_optimize)?;
-            (Some(Box::new(plan)), Some(output))
+            (Some(plan), Some(output))
         } else {
             (None, None)
         };
@@ -71,7 +71,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         fk_triggers.sort_by_key(|node| node.operator == "Foreign_Key_Cascade");
         let plan_id = self.plan_ids.current();
         let select = select_plan
-            .as_deref()
+            .as_ref()
             .and_then(PhysicalPlan::schema)
             .zip(insert_select.as_ref());
         let expressions = self.build_insert_expressions(insert, &target, select)?;
@@ -114,7 +114,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         )?;
         self.check_insert_select(
             target,
-            actual_col_len.unwrap_or_else(|| logical.schema().map_or(0, Schema::len)),
+            // Go's `SelectInto`, the plan of a SELECT ... INTO OUTFILE, has an
+            // empty schema.
+            match query {
+                tidb_ast::QueryStmt::Select(select) if select.into_outfile.is_some() => 0,
+                _ => actual_col_len.unwrap_or_else(|| logical.schema().map_or(0, Schema::len)),
+            },
         )?;
         let names = logical.output_names().to_vec();
         let physical = do_optimize(self, logical, self.get_opt_flag())?;

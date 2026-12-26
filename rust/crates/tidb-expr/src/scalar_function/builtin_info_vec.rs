@@ -30,6 +30,7 @@ pub(super) fn supported(function: &ScalarFunction) -> bool {
             | "found_rows"
             | "last_insert_id"
             | "version"
+            | "version_with_update"
             | "tidb_decode_key"
     )
 }
@@ -92,7 +93,7 @@ pub(super) fn eval(
         return Ok(());
     }
     let value = function.pb_builtin.eval_values(function, Vec::new(), ctx)?;
-    crate::chunk_executor::allocate(domain, input.num_rows(), result);
+    result.allocate_for_eval_type(domain, input.num_rows());
     for i in 0..input.num_rows() {
         vec_eval::put(result, i, domain, &value)?;
     }

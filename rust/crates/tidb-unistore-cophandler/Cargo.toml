@@ -11,6 +11,7 @@ description = "TiDB pkg/store/mockstore/unistore/cophandler: the unistore coproc
 workspace = true
 
 [dependencies]
+tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tikv-client.workspace = true

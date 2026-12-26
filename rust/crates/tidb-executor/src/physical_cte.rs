@@ -306,17 +306,26 @@ impl CteProducer {
         self.has_limit && storage.num_rows() as u64 >= self.limit_end
     }
 
+    /// The bytes Go `HashChunkSelected` and `EqualChunkRow` compare rows by.
     fn row_key(&self, row: &[Datum]) -> Result<Vec<u8>, ExecError> {
         if row.len() != self.output_types.len() {
             return Err(ExecError::internal("CTE DISTINCT row width mismatch"));
         }
         let mut key = Vec::new();
-        let timezone = self.context.session_zone();
         let mut part = Vec::new();
         for (value, field_type) in row.iter().zip(&self.output_types) {
             part.clear();
-            tidb_codec::append_hash_group_key_in_timezone(&timezone, value, field_type, &mut part)
-                .map_err(|error| ExecError::internal(error.to_string()))?;
+            // `HashChunkSelected` takes every row of a NULL column as NULL.
+            let value = if field_type.code() == tidb_datatype::FieldTypeCode::Null { &Datum::Null } else { value };
+            tidb_codec::append_hash_datum(value, field_type, &mut part).map_err(|error| match error {
+                // Go `MyDecimal.ToHashKey`'s ErrBadNumber.
+                tidb_codec::CodecError::DecimalOutOfRange => {
+                    ExecError::Eval(tidb_exprctx::EvalError::Conversion(
+                        tidb_datatype::types_errors::ERR_BAD_NUMBER.clone(),
+                    ))
+                }
+                error => ExecError::internal(error.to_string()),
+            })?;
             key.extend_from_slice(&(part.len() as u64).to_le_bytes());
             key.extend_from_slice(&part);
         }
@@ -335,6 +344,17 @@ impl CteProducer {
             let values = chunk.get_row(row_index).get_datum_row(&self.output_types);
             if self.seen.insert(self.row_key(&values)?) {
                 sel.push(chunk.sel().map_or(row_index, |sel| sel[row_index]));
+                continue;
+            }
+            // Go `EqualChunkRow` compares the row with the one it repeats, and
+            // cannot encode a cell of a NULL column that is not NULL.
+            for (value, field_type) in values.iter().zip(&self.output_types) {
+                let code = field_type.code();
+                if code == tidb_datatype::FieldTypeCode::Null && !value.is_null() {
+                    return Err(ExecError::internal(
+                        tidb_codec::CodecError::UnsupportedEncodeType(code.mysql_type()).to_string(),
+                    ));
+                }
             }
         }
         chunk.set_sel(Some(sel));

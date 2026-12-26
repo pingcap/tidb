@@ -102,11 +102,6 @@ pub struct StaticInfo {
     /// TiDB RPC target. Only read here (the GC affinity topology check).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disable_rpc: bool,
-    /// Go master `GCAffinityGroups` (6cc48a0c639): this node's GC worker
-    /// deletes retired PD affinity groups during delete-range GC; older
-    /// nodes omit it, and DDL then deletes retired groups post-commit.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub gc_affinity_groups: bool,
     /// Go master `StorageClassInterval` (74567244061): this node evaluates
     /// storage class `less_than` interval selectors. Older nodes omit it,
     /// and new interval rules are rejected until every node advertises it.
@@ -133,7 +128,6 @@ impl std::fmt::Debug for StaticInfo {
             .field("json_server_id", &self.json_server_id)
             .field("schema_read_only", &self.schema_read_only)
             .field("disable_rpc", &self.disable_rpc)
-            .field("gc_affinity_groups", &self.gc_affinity_groups)
             .field("storage_class_interval", &self.storage_class_interval)
             .finish()
     }
@@ -286,7 +280,6 @@ mod tests {
                 json_server_id: 0,
                 schema_read_only: false,
                 disable_rpc: false,
-                gc_affinity_groups: false,
                 storage_class_interval: false,
             },
             dynamic_info: DynamicInfo {

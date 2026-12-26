@@ -75,11 +75,11 @@ fn log_timeout_action_matches_source() {
     let mut conf = new_config();
     assert_eq!(conf.log.timeout_action, "panic");
     conf.valid().unwrap();
-    assert_eq!(conf.log.to_log_config().timeout_action, "panic");
+    assert_eq!(conf.log.to_log_config().config.timeout_action, "panic");
 
     conf.log.timeout_action = "discard".to_owned();
     conf.valid().unwrap();
-    assert_eq!(conf.log.to_log_config().timeout_action, "discard");
+    assert_eq!(conf.log.to_log_config().config.timeout_action, "discard");
 
     conf.log.timeout_action = "DISCARD".to_owned();
     conf.valid().unwrap();

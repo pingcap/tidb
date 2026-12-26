@@ -116,6 +116,8 @@ impl std::fmt::Display for DriverError {
     }
 }
 
+impl std::error::Error for DriverError {}
+
 #[cfg(test)]
 mod source_tests {
     use super::*;

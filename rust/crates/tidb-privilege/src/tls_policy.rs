@@ -89,335 +89,38 @@ pub fn parse_and_check_san(raw: &str) -> Result<BTreeMap<String, Vec<String>>, S
     Ok(result)
 }
 
-// Go's wildcard is a whole, nonempty path segment. Never normalize host case,
-// collapse dot segments or let a wildcard change authority/query/fragment.
+/// Go `matchURIWithWildcard`: URI SANs match when a required path segment that
+/// is exactly `*` stands for one non-empty segment and all else is equal.
 pub(super) fn match_uri_with_wildcard(required: &str, given: &str) -> bool {
     if !required.contains('*') {
         return required == given;
     }
-    let (Some(required), Some(given)) = (UriParts::parse(required), UriParts::parse(given)) else {
+    let (Ok(required), Ok(given)) = (tidb_go_url::parse(required), tidb_go_url::parse(given)) else {
         return false;
     };
-    if required.fixed != given.fixed {
+    let user = |uri: &tidb_go_url::URL| uri.user.as_ref().map(tidb_go_url::Userinfo::string);
+    if required.scheme != given.scheme
+        || required.opaque != given.opaque
+        || user(&required) != user(&given)
+        || required.host != given.host
+        || required.omit_host != given.omit_host
+        || required.force_query != given.force_query
+        || required.raw_query != given.raw_query
+        || required.escaped_fragment() != given.escaped_fragment()
+    {
         return false;
     }
-    let required: Vec<_> = required.path.split('/').collect();
-    let given: Vec<_> = given.path.split('/').collect();
+    let (required, given) = (required.escaped_path(), given.escaped_path());
+    let required: Vec<_> = required.split(|b| *b == b'/').collect();
+    let given: Vec<_> = given.split(|b| *b == b'/').collect();
     required.len() == given.len()
-        && required
-            .iter()
-            .zip(given)
-            .all(|(r, g)| if *r == "*" { !g.is_empty() } else { *r == g })
+        && required.iter().zip(given).all(|(r, g)| if *r == b"*" { !g.is_empty() } else { *r == g })
 }
 
-#[derive(PartialEq, Eq)]
-struct UriParts {
-    fixed: (
-        String,
-        String,
-        Option<String>,
-        String,
-        bool,
-        bool,
-        String,
-        String,
-    ),
-    path: String,
-}
-impl UriParts {
-    fn parse(raw: &str) -> Option<Self> {
-        if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
-            return None;
-        }
-        let (raw, fragment) = raw.split_once('#').unwrap_or((raw, ""));
-        let fragment = escaped(fragment, true)?;
-        let (scheme, rest) = if let Some((scheme, rest)) = raw
-            .split_once(':')
-            .filter(|(scheme, _)| !scheme.contains('/'))
-        {
-            if scheme.is_empty()
-                || !scheme.bytes().enumerate().all(|(i, b)| {
-                    b.is_ascii_alphabetic()
-                        || (i > 0 && (b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.')))
-                })
-            {
-                return None;
-            }
-            (scheme.to_ascii_lowercase(), rest)
-        } else {
-            (String::new(), raw)
-        };
-        let force_query = rest.ends_with('?') && rest.bytes().filter(|b| *b == b'?').count() == 1;
-        let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
-        if !scheme.is_empty() && !rest.starts_with('/') {
-            return Some(Self {
-                fixed: (
-                    scheme,
-                    rest.into(),
-                    None,
-                    String::new(),
-                    false,
-                    force_query,
-                    query.into(),
-                    fragment,
-                ),
-                path: String::new(),
-            });
-        }
-        let mut host = String::new();
-        let mut user = None;
-        let mut path = rest;
-        let omit_host = !scheme.is_empty() && !rest.starts_with("//");
-        if let Some(authority_path) = rest
-            .strip_prefix("//")
-            .filter(|_| !scheme.is_empty() || !rest.starts_with("///"))
-        {
-            let end = authority_path.find('/').unwrap_or(authority_path.len());
-            let authority = &authority_path[..end];
-            path = &authority_path[end..];
-            let authority = if let Some((info, host)) = authority.rsplit_once('@') {
-                let (name, password) = info
-                    .split_once(':')
-                    .map_or((info, None), |(n, p)| (n, Some(p)));
-                let name = user_component(name)?;
-                user = Some(match password {
-                    Some(p) => format!("{name}:{}", user_component(p)?),
-                    None => name,
-                });
-                host
-            } else {
-                authority
-            };
-            host = parse_host(authority)?;
-        } else if scheme.is_empty() && path.split('/').next().is_some_and(|s| s.contains(':')) {
-            return None;
-        }
-        Some(Self {
-            fixed: (
-                scheme,
-                String::new(),
-                user,
-                host,
-                omit_host,
-                force_query,
-                query.into(),
-                fragment,
-            ),
-            path: escaped(path, false)?,
-        })
-    }
-}
-fn host_byte(b: u8) -> bool {
-    b >= 128
-        || b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'-' | b'_'
-                | b'.'
-                | b'~'
-                | b'!'
-                | b'$'
-                | b'&'
-                | b'\''
-                | b'('
-                | b')'
-                | b'*'
-                | b'+'
-                | b','
-                | b';'
-                | b'='
-                | b':'
-                | b'['
-                | b']'
-                | b'<'
-                | b'>'
-                | b'"'
-        )
-}
-fn unescape_host(raw: &str, zone: bool) -> Option<String> {
-    let bytes = raw.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        let b = bytes[index];
-        if b == b'%' {
-            let high = char::from(*bytes.get(index + 1)?).to_digit(16)?;
-            let low = char::from(*bytes.get(index + 2)?).to_digit(16)?;
-            let decoded = (high * 16 + low) as u8;
-            let percent = &bytes[index..index + 3] == b"%25";
-            if if zone {
-                !percent && decoded != b' ' && !host_byte(decoded)
-            } else {
-                decoded < 128 && !percent
-            } {
-                return None;
-            }
-            index += 3;
-        } else {
-            if !host_byte(b) {
-                return None;
-            }
-            index += 1;
-        }
-    }
-    String::from_utf8(unescape(raw)?).ok()
-}
-fn parse_host(raw: &str) -> Option<String> {
-    let optional_port = |value: &str| {
-        value.is_empty()
-            || value
-                .strip_prefix(':')
-                .is_some_and(|port| port.bytes().all(|b| b.is_ascii_digit()))
-    };
-    if let Some(open) = raw.rfind('[') {
-        if open != 0 {
-            return None;
-        }
-        let close = raw.rfind(']')?;
-        let port = &raw[close + 1..];
-        if !optional_port(port) {
-            return None;
-        }
-        let hostname = &raw[1..close];
-        let hostname = if let Some(zone) = hostname.find("%25") {
-            format!(
-                "{}{}",
-                unescape_host(&hostname[..zone], false)?,
-                unescape_host(&hostname[zone..], true)?
-            )
-        } else {
-            unescape_host(hostname, false)?
-        };
-        let (address, zone) = hostname
-            .split_once('%')
-            .map_or((hostname.as_str(), None), |(a, z)| (a, Some(z)));
-        if zone.is_some_and(str::is_empty) || address.parse::<std::net::Ipv6Addr>().is_err() {
-            return None;
-        }
-        Some(format!("[{hostname}]{}", unescape_host(port, false)?))
-    } else {
-        if raw.rfind(':').is_some_and(|i| !optional_port(&raw[i..])) {
-            return None;
-        }
-        unescape_host(raw, false)
-    }
-}
-
-/// Go net/url representation of a certificate URI, before account comparison.
-/// Retains escaped path spelling and case-sensitive authority.
+/// A certificate's URI name as Go reads it (`url.Parse`) and prints it
+/// (`uri.String()`).
 pub fn certificate_uri(raw: &str) -> Option<String> {
-    let parts = UriParts::parse(raw)?;
-    let (scheme, opaque, user, host, omit_host, force_query, query, fragment) = parts.fixed;
-    let mut result = String::new();
-    if !scheme.is_empty() {
-        result.push_str(&scheme);
-        result.push(':');
-    }
-    if !opaque.is_empty() {
-        result.push_str(&opaque);
-    } else {
-        if !scheme.is_empty() || !host.is_empty() || user.is_some() {
-            if !(omit_host && host.is_empty() && user.is_none()) {
-                if !host.is_empty() || !parts.path.is_empty() || user.is_some() {
-                    result.push_str("//");
-                }
-                if let Some(user) = user {
-                    result.push_str(&user);
-                    result.push('@');
-                }
-                for b in host.bytes() {
-                    if b < 128 && host_byte(b) {
-                        result.push(char::from(b));
-                    } else {
-                        use std::fmt::Write;
-                        write!(result, "%{b:02X}").ok()?;
-                    }
-                }
-            }
-        }
-        if !parts.path.is_empty() && !parts.path.starts_with('/') && !host.is_empty() {
-            result.push('/');
-        }
-        if result.is_empty()
-            && parts
-                .path
-                .split('/')
-                .next()
-                .is_some_and(|s| s.contains(':'))
-        {
-            result.push_str("./");
-        }
-        result.push_str(&parts.path);
-    }
-    if force_query || !query.is_empty() {
-        result.push('?');
-        result.push_str(&query);
-    }
-    if !fragment.is_empty() {
-        result.push('#');
-        result.push_str(&fragment);
-    }
-    Some(result)
-}
-
-fn unescape(raw: &str) -> Option<Vec<u8>> {
-    let mut result = Vec::new();
-    let mut bytes = raw.bytes();
-    while let Some(b) = bytes.next() {
-        if b == b'%' {
-            let a = char::from(bytes.next()?).to_digit(16)?;
-            let b = char::from(bytes.next()?).to_digit(16)?;
-            result.push((a * 16 + b) as u8);
-        } else {
-            result.push(b);
-        }
-    }
-    Some(result)
-}
-fn escaped(raw: &str, fragment: bool) -> Option<String> {
-    let decoded = unescape(raw)?;
-    let unreserved = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
-    let reserved = |b: u8| {
-        matches!(
-            b,
-            b'$' | b'&' | b'+' | b',' | b'/' | b':' | b';' | b'=' | b'@'
-        ) || (fragment && matches!(b, b'?' | b'!' | b'(' | b')' | b'*'))
-    };
-    let valid_raw = raw.bytes().all(|b| {
-        unreserved(b)
-            || reserved(b)
-            || matches!(b, b'!' | b'\'' | b'(' | b')' | b'*' | b'[' | b']' | b'%')
-    });
-    if valid_raw {
-        return Some(raw.into());
-    }
-    let mut result = String::new();
-    for b in decoded {
-        if unreserved(b) || reserved(b) {
-            result.push(char::from(b));
-        } else {
-            use std::fmt::Write;
-            write!(result, "%{b:02X}").ok()?;
-        }
-    }
-    Some(result)
-}
-
-fn user_component(raw: &str) -> Option<String> {
-    let mut result = String::new();
-    for b in unescape(raw)? {
-        if b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b'-' | b'_' | b'.' | b'~' | b'$' | b'&' | b'+' | b',' | b';' | b'='
-            )
-        {
-            result.push(char::from(b));
-        } else {
-            use std::fmt::Write;
-            write!(result, "%{b:02X}").ok()?;
-        }
-    }
-    Some(result)
+    tidb_go_url::parse(raw).ok().map(|uri| uri.string())
 }
 
 #[cfg(test)]
@@ -472,6 +175,14 @@ mod tests {
                 "{required:?} vs {given:?}"
             );
         }
+    }
+
+    /// What Go's `url.Parse` makes of a colon in the query of a URI without a
+    /// scheme, and of a user name with a byte it refuses.
+    #[test]
+    fn a_certificate_uri_is_read_as_go_reads_it() {
+        assert_eq!(certificate_uri("a?b:c").as_deref(), Some("a?b:c"));
+        assert_eq!(certificate_uri("spiffe://a b@host/x"), None);
     }
 
     /// Go `util.TestX509NameParseMatch`.

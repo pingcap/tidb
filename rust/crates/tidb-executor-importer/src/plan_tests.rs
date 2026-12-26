@@ -26,6 +26,7 @@ fn session(rec: &Value) -> ImportSessionInfo {
         keyspace: String::new(),
         new_collation: true,
         max_dist_task_nodes: Some("-1".to_owned()),
+        cloud_storage_allowed_endpoints: String::new(),
         max_node_count_by_stores: 3,
     }
 }

@@ -366,7 +366,7 @@ impl HashJoinSpill {
                 let result_tx = result_tx.clone();
                 spill_lanes
                     .submit(move || {
-                        let outcome = recover_worker_panic(|| {
+                        let outcome = tidb_driver_error::panic_recovery::recover_and_log(tidb_logutil::log_wait_group_panic, || {
                             let mut valid = 0;
                             let mut lane =
                                 lane.lock().unwrap_or_else(|poisoned| poisoned.into_inner());

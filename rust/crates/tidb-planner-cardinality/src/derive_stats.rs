@@ -69,46 +69,8 @@ pub type ColumnId = i64;
 /// `StatsInfo` (the second port of `property/stats_info.go`, keyed `u64`)
 /// is deleted; what the DP rules read is the same profile every plan node
 /// carries.
+use tidb_hack::shared::Shared;
 pub use tidb_planner_property::stats_info::StatsInfo;
-
-/// Go `cardinality.ScaleNDV` (`cardinality/ndv.go:215-262`).
-///
-/// `skew_ratio` blends the skewed estimate with the uniform one; the session
-/// default is [`DEF_SCALE_NDV_SKEW_RATIO`].
-#[must_use]
-pub fn scale_ndv(
-    original_ndv: f64,
-    original_rows: f64,
-    selected_rows: f64,
-    skew_ratio: f64,
-) -> f64 {
-    let uniform = estimate_uniform_ndv(original_ndv, original_rows, selected_rows);
-    let skewed = estimate_skewed_ndv(original_ndv, original_rows, selected_rows);
-    skewed * skew_ratio + uniform * (1.0 - skew_ratio)
-}
-
-/// Go `estimateUniformNDV` (`cardinality/ndv.go:234-254`).
-fn estimate_uniform_ndv(original_ndv: f64, original_rows: f64, selected_rows: f64) -> f64 {
-    if original_rows <= 0.0 || selected_rows <= 0.0 || original_ndv <= 0.0 {
-        return 0.0;
-    }
-    if selected_rows >= original_rows {
-        return original_ndv;
-    }
-    let selectivity = selected_rows / original_rows;
-    let rows_per_value = original_rows / original_ndv;
-    let not_selected_poss_per_value = (1.0 - selectivity).powf(rows_per_value);
-    let new_ndv = original_ndv * (1.0 - not_selected_poss_per_value);
-    new_ndv.max(1.0).min(selected_rows)
-}
-
-/// Go `estimateSkewedNDV` (`cardinality/ndv.go:257-262`).
-fn estimate_skewed_ndv(original_ndv: f64, original_rows: f64, selected_rows: f64) -> f64 {
-    if original_rows <= 0.0 {
-        return 0.0;
-    }
-    original_ndv * selected_rows / original_rows
-}
 
 /// Go `EstimateColsNDVWithMatchedLen` (`cardinality/ndv.go:87-123`), production
 /// path.
@@ -135,21 +97,31 @@ pub fn estimate_cols_ndv_with_matched_len_and_skew_ratio(
     crate::ndv::estimate_cols_ndv_with_stats(cols, profile, skew_ratio)
 }
 
-/// `StatsInfo.Scale` and `ScaleByExpectCnt` with this package's NDV scaling,
-/// the function Go's `cardinality` registers as `property.ScaleNDVFunc`.
+/// `StatsInfo.scale_with` with this package's NDV scaling, the function Go's
+/// `cardinality` registers as `property.ScaleNDVFunc`.
 pub trait StatsInfoScale {
     /// Go `StatsInfo.Scale`.
     fn scale(&self, factor: f64, skew_ratio: f64) -> StatsInfo;
-    /// Go `StatsInfo.ScaleByExpectCnt`.
-    fn scale_by_expect_cnt(&self, expect_cnt: f64, skew_ratio: f64) -> StatsInfo;
 }
 
 impl StatsInfoScale for StatsInfo {
     fn scale(&self, factor: f64, skew_ratio: f64) -> StatsInfo {
-        self.scale_with(factor, skew_ratio, scale_ndv)
+        self.scale_with(factor, skew_ratio, crate::ndv::scale_ndv)
     }
+}
 
-    fn scale_by_expect_cnt(&self, expect_cnt: f64, skew_ratio: f64) -> StatsInfo {
-        self.scale_by_expect_cnt_with(expect_cnt, skew_ratio, scale_ndv)
+/// Go `StatsInfo.ScaleByExpectCnt` on the pointer Go calls it on.
+pub trait ScaleByExpectCnt {
+    /// Go `StatsInfo.ScaleByExpectCnt`: the same statistics when nothing is
+    /// scaled down.
+    fn scale_by_expect_cnt(&self, expect_cnt: f64, skew_ratio: f64) -> Self;
+}
+
+impl ScaleByExpectCnt for Shared<StatsInfo> {
+    fn scale_by_expect_cnt(&self, expect_cnt: f64, skew_ratio: f64) -> Self {
+        match self.expect_cnt_factor(expect_cnt) {
+            Some(factor) => self.scale(factor, skew_ratio).into(),
+            None => self.clone(),
+        }
     }
 }

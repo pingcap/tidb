@@ -35,6 +35,7 @@ use std::borrow::Cow;
 use tidb_proto::backup;
 
 mod compact_text;
+pub use compact_text::write_string;
 
 /// Go `redact.String`: redacts `input` according to `mode`.
 ///
@@ -297,7 +298,7 @@ pub fn key(key: &[u8]) -> Cow<'static, str> {
     if key.is_empty() {
         return Cow::Borrowed("");
     }
-    Cow::Owned(encode_key(key))
+    Cow::Owned(tidb_goruntime::go_hex::encode_uppercase_to_string(key))
 }
 
 /// Redacts a key as an owned string for consumers that retain it.
@@ -305,18 +306,8 @@ pub fn key_owned(key: &[u8]) -> String {
     if need_redact() {
         "?".to_owned()
     } else {
-        encode_key(key)
+        tidb_goruntime::go_hex::encode_uppercase_to_string(key)
     }
-}
-
-fn encode_key(key: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(key.len() * 2);
-    for &byte in key {
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 15)]));
-    }
-    out
 }
 
 /// Go `redact.WriteRedact`: appends `v` to `build`, redacted per `redact`.

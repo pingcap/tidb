@@ -875,6 +875,21 @@ fn append_index_bound(
     Ok(())
 }
 
+/// Go `TableHandleRangesToKVRanges` for one physical table: the ranges of its
+/// common handle or of its integer handle.
+pub fn table_handle_ranges_to_kv_ranges(
+    location: Option<&tidb_datatype::SessionTimeZone>,
+    tid: i64,
+    is_common_handle: bool,
+    ranges: &[Range],
+) -> Result<Vec<KeyRange>, KvRequestBuildError> {
+    if is_common_handle {
+        common_handle_ranges_to_kv_ranges(location, tid, ranges)
+    } else {
+        table_ranges_to_kv_ranges(tid, ranges)
+    }
+}
+
 /// Go `CommonHandleRangesToKVRanges` for one physical table: each range's
 /// `EncodeIndexKey` bounds under the table's record prefix.
 pub fn common_handle_ranges_to_kv_ranges(

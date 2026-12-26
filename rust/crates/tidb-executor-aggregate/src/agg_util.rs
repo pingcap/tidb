@@ -48,11 +48,16 @@ pub(crate) struct AfFinalResult {
 /// tracker's kill among them) becomes an error on `output`, and the worker's
 /// remaining deferred work still runs.
 pub(crate) fn recover_hash_agg(output: &tidb_goruntime::chan::Sender<AfFinalResult>, body: impl FnOnce()) {
-    if let Err(error) = tidb_driver_error::panic_recovery::recover_worker_panic(|| {
+    let log = |panic: &(dyn std::any::Any + Send)| {
+        tidb_logutil::bg_logger().warn(
+            "parallel hash aggregation panicked",
+            &tidb_driver_error::panic_recovery::panic_fields("error", panic),
+        );
+    };
+    if let Err(error) = tidb_driver_error::panic_recovery::recover_and_log(log, || {
         body();
         Ok(())
     }) {
-        tracing::warn!(?error, "parallel hash aggregation panicked");
         let _ = output.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });
     }
 }
@@ -155,6 +160,7 @@ impl GroupKeys {
         std::mem::swap(&mut self.encoded, &mut self.prefixes);
         self.encoded.clear();
         self.encoded.bytes.reserve(self.prefixes.bytes.len() + item_bytes);
+        self.encoded.ends.reserve(self.key_caps.len());
         for (row, cap) in self.key_caps.iter_mut().enumerate() {
             let start = self.encoded.bytes.len();
             self.encoded.bytes.extend_from_slice(self.prefixes.get(row));
@@ -357,13 +363,23 @@ pub(crate) fn get_group_key(ctx: &dyn Columns, input: &Chunk, group_key: &mut Gr
             }
         }
 
+        let mut truncated = false;
         group_key.append_item(0, |row, key| {
             let value = item.eval(ctx, input.get_row(row)).map_err(ExecError::Eval)?;
             encoded.clear();
-            tidb_codec::append_hash_group_key_in_timezone(&timezone, &value, &key_type, &mut encoded)
-                .map_err(|error| ExecError::internal(error.to_string()))?;
+            match tidb_codec::append_hash_group_key_in_timezone(&timezone, &value, &key_type, &mut encoded) {
+                Ok(()) => {}
+                // The key holds the digits that fit. Go `HashGroupKey` stops
+                // at this row and leaves the later rows without a key.
+                Err(tidb_codec::CodecError::DecimalTruncated) => truncated = true,
+                Err(error) => return Err(ExecError::internal(error.to_string())),
+            }
             append_hash_group_key_pieces(key, eval_type, &encoded)
         })?;
+        // Go `err = errCtx.HandleError(err)`, once for the column.
+        if truncated {
+            ctx.handle_truncate_error(tidb_datatype::types_errors::ERR_TRUNCATED.gen_with_stack_by_args(&[]))?;
+        }
     }
     Ok(())
 }
@@ -501,5 +517,41 @@ mod sel_fast_path_tests {
             assert_eq!(keys.key_caps, caps);
             assert_eq!(get_group_key_mem_usage(&keys), (caps.iter().sum::<usize>() + 24 * slices) as i64);
         }
+    }
+    /// Go `GetGroupKey`: `HashGroupKey`'s `ErrTruncated` for a quotient, which
+    /// holds more fraction digits than it shows, is one warning for the
+    /// column. Every row keeps its own key.
+    #[test]
+    fn quotient_group_keys_warn_once_and_stay_distinct() {
+        use tidb_datatype::{Datum, Decimal};
+        struct Warnings(std::cell::RefCell<Vec<u16>>);
+        impl Columns for Warnings {
+            fn get(&self, _: &[tidb_exprctx::Name]) -> Option<Datum> {
+                None
+            }
+            fn truncate_level(&self) -> tidb_exprctx::ErrorLevel {
+                tidb_exprctx::ErrorLevel::Warn
+            }
+            fn append_warning(&self, code: u16, _: &str) {
+                self.0.borrow_mut().push(code);
+            }
+        }
+        let mut field = FieldType::new(FieldTypeCode::NewDecimal);
+        field.set_flen(24);
+        field.set_decimal(14);
+        let mut chk = Chunk::new(std::slice::from_ref(&field), 5, 5);
+        for dividend in 1..=5 {
+            let value = Decimal::parse_mysql(&format!("{dividend}.0000000000")).0;
+            let value = value.decimal_div(&Decimal::parse_mysql("7.0000000000").0, 4).unwrap();
+            chk.append_datum(0, &Datum::Decimal(value));
+        }
+        let mut column = Column::new(1, field);
+        column.index = 0;
+        let warnings = Warnings(Default::default());
+        let mut keys = GroupKeys::new();
+        get_group_key(&warnings, &chk, &mut keys, &[Expression::Column(column)]).unwrap();
+        let distinct: std::collections::HashSet<_> = (0..5).map(|row| keys.key(row).to_vec()).collect();
+        assert_eq!(distinct.len(), 5);
+        assert_eq!(*warnings.0.borrow(), [1265]);
     }
 }

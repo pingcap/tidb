@@ -39,16 +39,16 @@ pub enum SessionStateType {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreparedStmtInfo {
     /// The SQL PREPARE name; empty for a binary protocol statement.
-    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "String::is_empty")]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default", skip_serializing_if = "String::is_empty")]
     pub name: String,
     /// The statement text.
-    #[serde(rename = "text", default, deserialize_with = "null_default")]
+    #[serde(rename = "text", default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub stmt_text: String,
     /// The database selected when it was prepared.
     #[serde(
         rename = "db",
         default,
-        deserialize_with = "null_default",
+        deserialize_with = "tidb_goruntime::go_json::null_as_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub stmt_db: String,
@@ -56,8 +56,7 @@ pub struct PreparedStmtInfo {
     #[serde(
         rename = "types",
         default,
-        serialize_with = "serialize_go_bytes",
-        deserialize_with = "deserialize_go_bytes",
+        with = "tidb_goruntime::go_json::bytes",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub param_types: Vec<u8>,
@@ -67,25 +66,25 @@ pub struct PreparedStmtInfo {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct QueryInfo {
     /// The transaction scope.
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub txn_scope: String,
     /// The transaction's start timestamp.
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub start_ts: u64,
     /// The transaction's for-update timestamp.
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub for_update_ts: u64,
     /// The statement's read and write RU.
-    #[serde(default, deserialize_with = "null_default", serialize_with = "tidb_stringutil::serialize_go_float")]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default", serialize_with = "tidb_stringutil::serialize_go_float")]
     pub ru_consumption: f64,
     /// Go `RUV2Consumption`: the statement's RU v2 total.
-    #[serde(default, deserialize_with = "null_default", serialize_with = "tidb_stringutil::serialize_go_float")]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default", serialize_with = "tidb_stringutil::serialize_go_float")]
     pub ru_v2_consumption: f64,
     /// The statement's error, `err.Error()`.
     #[serde(
         rename = "error",
         default,
-        deserialize_with = "null_default",
+        deserialize_with = "tidb_goruntime::go_json::null_as_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub err_msg: String,
@@ -96,10 +95,10 @@ pub struct QueryInfo {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastDDLInfo {
     /// The DDL statement.
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub query: String,
     /// The job's sequence number.
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub seq_num: u64,
 }
 
@@ -144,7 +143,7 @@ pub struct SessionStates {
     #[serde(
         rename = "user-var-values",
         default,
-        deserialize_with = "null_default",
+        deserialize_with = "tidb_goruntime::go_json::null_as_default",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub user_vars: BTreeMap<String, JsonDatum>,
@@ -152,7 +151,7 @@ pub struct SessionStates {
     #[serde(
         rename = "user-var-types",
         default,
-        deserialize_with = "null_default",
+        deserialize_with = "tidb_goruntime::go_json::null_as_default",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub user_var_types: BTreeMap<String, FieldType>,
@@ -160,7 +159,7 @@ pub struct SessionStates {
     #[serde(
         rename = "sys-vars",
         default,
-        deserialize_with = "null_default",
+        deserialize_with = "tidb_goruntime::go_json::null_as_default",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub system_vars: BTreeMap<String, String>,
@@ -168,7 +167,7 @@ pub struct SessionStates {
     #[serde(
         rename = "prepared-stmts",
         default,
-        deserialize_with = "null_default",
+        deserialize_with = "tidb_goruntime::go_json::null_as_default",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub prepared_stmts: BTreeMap<u32, PreparedStmtInfo>,
@@ -176,18 +175,18 @@ pub struct SessionStates {
     #[serde(
         rename = "prepared-stmt-id",
         default,
-        deserialize_with = "null_default",
+        deserialize_with = "tidb_goruntime::go_json::null_as_default",
         skip_serializing_if = "is_zero_u32"
     )]
     pub prepared_stmt_id: u32,
     /// The server status flags.
-    #[serde(rename = "status", default, deserialize_with = "null_default", skip_serializing_if = "is_zero_u32")]
+    #[serde(rename = "status", default, deserialize_with = "tidb_goruntime::go_json::null_as_default", skip_serializing_if = "is_zero_u32")]
     pub status: u32,
     /// The current database.
     #[serde(
         rename = "current-db",
         default,
-        deserialize_with = "null_default",
+        deserialize_with = "tidb_goruntime::go_json::null_as_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub current_db: String,
@@ -195,7 +194,7 @@ pub struct SessionStates {
     #[serde(
         rename = "txn-info",
         default,
-        deserialize_with = "null_default",
+        deserialize_with = "tidb_goruntime::go_json::null_as_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub last_txn_info: String,
@@ -209,7 +208,7 @@ pub struct SessionStates {
     #[serde(
         rename = "found-rows",
         default,
-        deserialize_with = "null_default",
+        deserialize_with = "tidb_goruntime::go_json::null_as_default",
         skip_serializing_if = "is_zero_u64"
     )]
     pub last_found_rows: u64,
@@ -217,7 +216,7 @@ pub struct SessionStates {
     #[serde(
         rename = "in-plan-cache",
         default,
-        deserialize_with = "null_default",
+        deserialize_with = "tidb_goruntime::go_json::null_as_default",
         skip_serializing_if = "is_false"
     )]
     pub found_in_plan_cache: bool,
@@ -225,7 +224,7 @@ pub struct SessionStates {
     #[serde(
         rename = "in-binding",
         default,
-        deserialize_with = "null_default",
+        deserialize_with = "tidb_goruntime::go_json::null_as_default",
         skip_serializing_if = "is_false"
     )]
     pub found_in_binding: bool,
@@ -233,7 +232,7 @@ pub struct SessionStates {
     #[serde(
         rename = "seq-values",
         default,
-        deserialize_with = "null_default",
+        deserialize_with = "tidb_goruntime::go_json::null_as_default",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub sequence_latest_values: BTreeMap<i64, i64>,
@@ -241,7 +240,7 @@ pub struct SessionStates {
     #[serde(
         rename = "affected-rows",
         default,
-        deserialize_with = "null_default",
+        deserialize_with = "tidb_goruntime::go_json::null_as_default",
         skip_serializing_if = "is_zero_i64"
     )]
     pub last_affected_rows: i64,
@@ -249,7 +248,7 @@ pub struct SessionStates {
     #[serde(
         rename = "last-insert-id",
         default,
-        deserialize_with = "null_default",
+        deserialize_with = "tidb_goruntime::go_json::null_as_default",
         skip_serializing_if = "is_zero_u64"
     )]
     pub last_insert_id: u64,
@@ -257,7 +256,7 @@ pub struct SessionStates {
     #[serde(
         rename = "warnings",
         default,
-        deserialize_with = "null_default",
+        deserialize_with = "tidb_goruntime::go_json::null_as_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub warnings: Vec<SqlWarn>,
@@ -265,7 +264,7 @@ pub struct SessionStates {
     #[serde(
         rename = "bindings",
         default,
-        deserialize_with = "null_default",
+        deserialize_with = "tidb_goruntime::go_json::null_as_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub bindings: String,
@@ -273,7 +272,7 @@ pub struct SessionStates {
     #[serde(
         rename = "rs-group",
         default,
-        deserialize_with = "null_default",
+        deserialize_with = "tidb_goruntime::go_json::null_as_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub resource_group_name: String,
@@ -281,7 +280,7 @@ pub struct SessionStates {
     #[serde(
         rename = "hypo-indexes",
         default,
-        deserialize_with = "null_default",
+        deserialize_with = "tidb_goruntime::go_json::null_as_default",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub hypo_indexes: HypoIndexMap,
@@ -289,7 +288,7 @@ pub struct SessionStates {
     #[serde(
         rename = "hypo-tiflash-replicas",
         default,
-        deserialize_with = "null_default",
+        deserialize_with = "tidb_goruntime::go_json::null_as_default",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub hypo_tiflash_replicas: HypoTiFlashReplicaMap,
@@ -304,33 +303,6 @@ pub struct SessionStates {
 pub fn decode_session_states(text: &str) -> Result<SessionStates, serde_json::Error> {
     let mut decoder = serde_json::Deserializer::from_str(text);
     Option::<SessionStates>::deserialize(&mut decoder).map(Option::unwrap_or_default)
-}
-
-/// Go `encoding/json` decoding into a non-pointer field: `null` leaves the
-/// zero value.
-fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de> + Default,
-{
-    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
-}
-
-/// Go `encoding/json`'s `[]byte`: standard base64.
-pub(crate) fn serialize_go_bytes<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-    use base64::Engine as _;
-    serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(bytes))
-}
-
-/// Go `encoding/json`'s `[]byte`: standard base64, `null` for none.
-pub(crate) fn deserialize_go_bytes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-    use base64::Engine as _;
-    let Some(text) = Option::<String>::deserialize(deserializer)? else {
-        return Ok(Vec::new());
-    };
-    base64::engine::general_purpose::STANDARD
-        .decode(text)
-        .map_err(serde::de::Error::custom)
 }
 
 fn is_zero_u32(value: &u32) -> bool {

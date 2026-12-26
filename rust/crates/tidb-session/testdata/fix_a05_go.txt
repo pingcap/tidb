@@ -1,0 +1,195 @@
+## zero_date_malformed_text
+set sql_mode='STRICT_TRANS_TABLES'
+create table zd(id int, d date, dt datetime, ts timestamp null)
+insert into zd(id,d) values(1,'2020-10-10a')
+show warnings
+=> ROWS 
+insert into zd(id,dt) values(2,'2020-10-10 10:1x:10')
+=> ERR 1292 Incorrect datetime value: '2020-10-10 10:1x:10' for column 'dt' at row 1
+show warnings
+=> ROWS Error|1292|Incorrect datetime value: '2020-10-10 10:1x:10' for column 'dt' at row 1
+insert into zd(id,ts) values(3,'2020-10-10a')
+show warnings
+=> ROWS 
+insert into zd(id,d) values(4,'abc')
+=> ERR 1292 Incorrect date value: 'abc' for column 'd' at row 1
+update zd set d='2021-01-01b' where id=2
+show warnings
+=> ROWS 
+select id,d,dt,ts from zd order by id
+=> ROWS 1|0000-00-00|NULL|NULL;3|NULL|NULL|0000-00-00 00:00:00
+set sql_mode='STRICT_TRANS_TABLES,NO_ZERO_DATE'
+insert into zd(id,d) values(5,'2020-10-10a')
+=> ERR 1292 Incorrect date value: '2020-10-10a' for column 'd' at row 1
+set sql_mode=''
+insert into zd(id,d) values(6,'2020-10-10a')
+show warnings
+=> ROWS 
+select id,d from zd where id=6
+=> ROWS 6|0000-00-00
+select cast('2020-10-10a' as date)
+=> ROWS NULL
+show warnings
+=> ROWS Warning|8034|Incorrect datetime value: '2020-10-10a'
+## division_reserved_words
+create table w(id int, a decimal(65,30), b decimal(65,30))
+insert into w values(1,5000000000,5.5),(2,5000000000,55.5)
+create table r(q decimal(65,30))
+insert into r select a/b from w where id=2
+update w set a=a/b where id=1
+=> ERR 1292 Truncated incorrect DECIMAL value: '909090909.090909090909090909090909090909'
+select a from w order by id
+=> ROWS 5000000000.000000000000000000000000000000;5000000000.000000000000000000000000000000
+select count(*) from r
+=> ROWS 1
+select a div b from w where id=1
+=> ROWS 909090909
+select 5000000000.000000000000000000000000000000/5.500000000000000000000000000000
+=> ROWS 909090909.090909090909090909090909090909
+show warnings
+=> ROWS Warning|1292|Truncated incorrect DECIMAL value: '909090909.090909090909090909090909090909'
+## quotient_group_keys
+create table pq(id int, p decimal(20,10), q decimal(20,10))
+insert into pq values(1,1,3),(2,1,3)
+select p/q,count(*) from pq group by p/q
+=> ROWS 0.33333333333333|2
+select distinct p/q from pq
+=> ROWS 0.33333333333333
+create table p1(id int, p decimal(20,10), q decimal(20,10))
+insert into p1 values(1,1,3)
+select p/q x from p1 union select 1.5 order by x
+=> ROWS 0.33333333333333;1.50000000000000
+select id,row_number() over(partition by p/q order by id) from p1
+=> ROWS 1|1
+select p/q from p1 except select 1.5
+=> ROWS 0.33333333333333
+select /*+ stream_agg() */ p/q,count(*) from pq group by p/q
+=> ROWS 0.33333333333333|2
+select count(distinct p/q) from pq
+=> ERR 8029 Bad Number
+select sum(distinct p/q) from pq
+=> ERR 8029 Bad Number
+select avg(distinct p/q) from pq
+=> ERR 8029 Bad Number
+select approx_count_distinct(p/q) from pq
+=> ERR 8029 Bad Number
+select /*+ hash_join(a,b) */ a.id,b.id from pq a join pq b on a.p/a.q=b.p/b.q
+=> ERR 8029 Bad Number
+select id from pq where p/q in (select p/q from pq)
+=> ERR 8029 Bad Number
+with recursive c as (select p/q x, 1 n from pq union distinct select x,n+1 from c where n<3) select * from c
+=> ERR 8029 Bad Number
+set tidb_hash_join_version='legacy'
+select /*+ hash_join(a,b) */ a.id,b.id from pq a join pq b on a.p/a.q=b.p/b.q
+=> ERR 8029 Bad Number
+## recursive_cte_quotient
+create table cn(a decimal(10,4), b int)
+insert into cn values(1,3)
+with recursive c as (select a/b x, 1 n from cn union distinct select x,n+1 from c where n<3) select * from c
+=> ROWS 0.33333333|1;0.33333333|2;0.33333333|3
+## unsupported_conversions
+create table v(id int primary key, v vector(2))
+insert into v values(1,'[1,2]')
+create table t(id int, i int, u bigint unsigned, ti tinyint, tm time, vv vector, bt bit(8), e enum('a','b'), yr year)
+insert into t(id,vv) values(1,3)
+=> ERR 1105 cannot convert datum from bigint to type vector
+insert into t(id,vv) values(1,1.5)
+=> ERR 1105 cannot convert datum from decimal to type vector
+insert into t(id,vv) values(1,cast('1' as json))
+=> ERR 1105 cannot convert datum from json to type vector
+insert into t(id,vv) values(1,x'41')
+=> ERR 1105 cannot convert datum from bit/hex literal to type vector
+insert ignore into t(id,vv) values(2,3)
+show warnings
+=> ROWS Warning|1105|cannot convert datum from bigint to type vector
+insert into t(id,tm) values(3,x'00')
+=> ERR 1105 cannot convert datum from bit/hex literal to type time
+insert into t(id,tm) select 3,v from v
+=> ERR 1105 cannot convert datum from vector to type time
+insert ignore into t(id,tm) values(3,x'00')
+show warnings
+=> ROWS Warning|1105|cannot convert datum from bit/hex literal to type time
+insert into t(id,bt,e) values(4,1,'a')
+insert into t(id,tm) select 5,bt from t where id=4
+=> ERR 1105 cannot convert datum from bit to type time
+insert into t(id,tm) select 5,e from t where id=4
+=> ERR 1105 cannot convert datum from enum to type time
+insert ignore into t(id,tm) select 5,bt from t where id=4
+show warnings
+=> ROWS Warning|1105|cannot convert datum from bit to type time
+insert into t(id,i) select 6,v from v
+=> ERR 1105 cannot convert [1,2](type types.VectorFloat32) to int64
+insert into t(id,u) select 6,v from v
+=> ERR 1105 cannot convert datum from vector to type bigint
+insert ignore into t(id,i) select 6,v from v
+show warnings
+=> ROWS Warning|1105|cannot convert [1,2](type types.VectorFloat32) to int64
+insert ignore into t(id,u) select 7,v from v
+show warnings
+=> ROWS Warning|1105|cannot convert datum from vector to type bigint
+insert ignore into t(id,ti) select 8,v from v
+show warnings
+=> ROWS Warning|1105|cannot convert [1,2](type types.VectorFloat32) to int64
+insert ignore into t(id,yr) select 9,v from v
+show warnings
+=> ROWS Warning|1105|cannot convert datum from vector to type year
+select id,i,u,ti,tm,vv,bt+0,yr from t order by id
+=> ROWS 2|NULL|NULL|NULL|NULL|NULL|NULL|NULL;3|NULL|NULL|NULL|NULL|NULL|NULL|NULL;4|NULL|NULL|NULL|NULL|NULL|1|NULL;5|NULL|NULL|NULL|NULL|NULL|NULL|NULL;6|0|NULL|NULL|NULL|NULL|NULL|NULL;7|NULL|NULL|NULL|NULL|NULL|NULL|NULL;8|NULL|NULL|0|NULL|NULL|NULL|NULL;9|NULL|NULL|NULL|NULL|NULL|NULL|0
+## vector_join_columns
+create table a(id int primary key, i int, v vector(2))
+create table b(id int primary key, v vector(2))
+insert into a values(1,1,'[1,2]'),(2,2,null),(3,3,'[5,6]')
+insert into b values(1,'[1,2]'),(2,null),(4,'[7,8]')
+select /*+ hash_join(a,b) */ a.id,vec_as_text(a.v),vec_as_text(b.v) from a join b on a.id=b.id order by a.id
+=> ROWS 1|[1,2]|[1,2];2|NULL|NULL
+select /*+ hash_join(a,b) */ a.id,vec_as_text(a.v),vec_as_text(b.v) from a left join b on a.id=b.id order by a.id
+=> ROWS 1|[1,2]|[1,2];2|NULL|NULL;3|[5,6]|NULL
+select /*+ hash_join(a,b) */ a.id,b.id,a.v,b.v from b right join a on a.id=b.id and a.v=b.v order by a.id
+=> ERR 1105 unsupport column type for pre-alloc 225
+select /*+ hash_join(a,b) */ a.id from a join b on a.id=b.id and vec_l2_distance(a.v,b.v)<1
+=> ROWS 1
+with c as (select id,v from a) select x.id,vec_as_text(x.v),vec_as_text(y.v) from c x join c y on x.id=y.id order by x.id
+=> ROWS 1|[1,2]|[1,2];2|NULL|NULL;3|[5,6]|[5,6]
+select /*+ hash_join(a,b) */ a.id from a join b on a.v=b.v
+=> ERR 1105 unsupport column type for pre-alloc 225
+select a.id from a where v in (select v from b)
+=> ERR 1105 unsupport column type for pre-alloc 225
+select /*+ hash_join(a,b) */ a.id from a join b on a.i=b.v
+=> ERR 1105 cannot cast from int to vector
+select hex(v) from a
+=> ERR 1105 Hex invalid args, need int or string but get *types.FieldType
+select unix_timestamp(v) from a order by id
+=> ROWS 0;0;0
+## json_document_errors
+create table jt(id int primary key, j json)
+insert into jt values(1,'[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]')
+=> ERR 3157 The JSON document exceeds the maximum depth.
+insert into jt values(0,'[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]')
+insert into jt values(1,'  ')
+=> ERR 3140 Invalid JSON text: The document root must not be followed by other values.
+insert into jt values(1,'')
+=> ERR 3140 Invalid JSON text: The document is empty
+insert into jt values(1,'1e400')
+=> ERR 3140 Invalid JSON text: strconv.ParseFloat: parsing "1e400": value out of range
+insert into jt values(1,'{"a":[-1e400]}')
+=> ERR 3140 Invalid JSON text: strconv.ParseFloat: parsing "-1e400": value out of range
+insert into jt values(1,'1 2')
+=> ERR 3140 Invalid JSON text: The document root must not be followed by other values.
+insert into jt values(1,'[1]')
+update jt set j='1e400' where id=1
+=> ERR 3140 Invalid JSON text: strconv.ParseFloat: parsing "1e400": value out of range
+select id,json_type(j) from jt order by id
+=> ROWS 0|ARRAY;1|ARRAY
+select cast('  ' as json)
+=> ERR 3140 Invalid JSON text: The document root must not be followed by other values.
+select cast('' as json)
+=> ERR 3140 Invalid JSON text: The document is empty
+## round_decimal_columns
+create table rs(a decimal(65,0))
+insert into rs values(5)
+select round(a,10),round(a,30),truncate(a,30) from rs
+=> ROWS 5.0000000000|5.000000000000000000000000000000|5.000000000000000000000000000000
+create table s5(p decimal(65,30))
+insert into s5 values(1),(2)
+select sum(p),avg(p) from s5
+=> ROWS 3.000000000000000000000000000000|1.500000000000000000000000000000

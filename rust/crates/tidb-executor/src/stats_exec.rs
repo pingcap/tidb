@@ -24,7 +24,6 @@ use crate::analyze::exec::AnalyzeExec;
 use tidb_stats_handle_storage::json::parse_stats_json;
 use tidb_stats_util::JsonTable;
 use crate::{DriverError, TableCommon, TableEntry};
-use tidb_hack::go_to_lower;
 
 /// The physical tables a `FLUSH STATS_DELTA` dumps.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -309,16 +308,21 @@ pub trait StatsExec: AnalyzeExec {
                 })?;
             tables.push(table);
         }
+        let physical_ids = |table: &TableCommon, partitions: &[String]| {
+            tidb_planner::plan_builder::analyze::get_physical_ids_and_partition_names(&table.read_meta(), partitions)
+                .map(|(ids, _)| ids)
+                .map_err(crate::driver::planner_error_to_driver)
+        };
         let mut ids = Vec::new();
         if stmt.global {
             ids.push(tables[0].table_id());
         } else if stmt.partitions.is_empty() {
             for table in &tables {
-                ids.extend(get_physical_ids_and_partition_names(table, &[])?);
+                ids.extend(physical_ids(table, &[])?);
                 ids.push(table.table_id());
             }
         } else {
-            ids = get_physical_ids_and_partition_names(&tables[0], &stmt.partitions)?;
+            ids = physical_ids(&tables[0], &stmt.partitions)?;
         }
         let mut seen = std::collections::BTreeSet::new();
         ids.retain(|id| seen.insert(*id));
@@ -383,40 +387,4 @@ pub fn parse_load_stats_dump(data: &[u8]) -> Result<Option<JsonTable>, DriverErr
         return Ok(None);
     }
     Ok(Some(json))
-}
-
-/// Go `GetPhysicalIDsAndPartitionNames`' ids: a partition name matches by
-/// its lower-case form (`def.Name.L == name.L`).
-pub fn get_physical_ids_and_partition_names(
-    table: &TableCommon,
-    partition_names: &[String],
-) -> Result<Vec<i64>, DriverError> {
-    let Some(pi) = table.read_meta().get_partition_info() else {
-        if !partition_names.is_empty() {
-            return Err(DriverError::from(
-                tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED
-                    .gen_with_stack_by_args(&[]),
-            ));
-        }
-        return Ok(vec![table.table_id()]);
-    };
-    let definitions = pi.read().definitions.snapshot();
-    if partition_names.is_empty() {
-        return Ok(definitions.iter().map(|definition| definition.id).collect());
-    }
-    partition_names
-        .iter()
-        .map(|name| {
-            let name_lower = go_to_lower(name);
-            definitions
-                .iter()
-                .find(|definition| definition.name.lowercase() == name_lower)
-                .map(|definition| definition.id)
-                .ok_or_else(|| {
-                    DriverError::unsupported(format!(
-                        "can not found the specified partition name {name} in the table definition"
-                    ))
-                })
-        })
-        .collect()
 }

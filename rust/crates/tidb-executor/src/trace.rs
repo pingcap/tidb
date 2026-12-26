@@ -446,29 +446,6 @@ pub fn generate_log_result(
     (result_columns("log").expect("log schema"), rows)
 }
 
-fn base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let value = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        out.push(char::from(TABLE[(value >> 18) as usize & 63]));
-        out.push(char::from(TABLE[(value >> 12) as usize & 63]));
-        out.push(if chunk.len() > 1 {
-            char::from(TABLE[(value >> 6) as usize & 63])
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            char::from(TABLE[value as usize & 63])
-        } else {
-            '='
-        });
-    }
-    out
-}
-
 /// Go `json.Marshal(traces)` over appdash's trace: one document split into
 /// 4096-byte rows.
 #[must_use]
@@ -476,18 +453,13 @@ pub fn json_format(
     root: &Span,
     started: std::time::SystemTime,
 ) -> (Vec<(String, FieldType)>, Vec<Vec<Datum>>) {
-    fn rfc3339(started: std::time::SystemTime, offset: i64, nanos: bool) -> String {
-        let local = clock(started, offset);
-        if nanos {
-            local.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, false)
-        } else {
-            local.to_rfc3339_opts(chrono::SecondsFormat::Micros, false)
-        }
+    fn rfc3339(started: std::time::SystemTime, offset: i64) -> String {
+        tidb_go_time_layout::format_rfc3339_nano(&clock(started, offset))
     }
     fn annotation(key: &str, value: Option<&str>) -> String {
         let value = value.map_or_else(
             || "null".to_owned(),
-            |value| tidb_goruntime::go_json_literal(&base64(value.as_bytes())),
+            |value| tidb_goruntime::go_json_literal(&tidb_goruntime::go_base64::encode_to_string(value.as_bytes())),
         );
         format!("{{\"Key\":{},\"Value\":{value}}}", tidb_goruntime::go_json_literal(key))
     }
@@ -506,7 +478,7 @@ pub fn json_format(
         ];
         for (offset, message) in &span.logs {
             annotations.push(annotation("Msg", Some(message)));
-            annotations.push(annotation("Time", Some(&rfc3339(started, *offset, false))));
+            annotations.push(annotation("Time", Some(&rfc3339(started, *offset))));
             annotations.push(annotation("_schema:log", None));
         }
         // appdash's recorder: one annotation per tag, its `%+v` value.
@@ -515,11 +487,11 @@ pub fn json_format(
         }
         annotations.push(annotation(
             "Span.End",
-            Some(&rfc3339(started, span.end, true)),
+            Some(&rfc3339(started, span.end)),
         ));
         annotations.push(annotation(
             "Span.Start",
-            Some(&rfc3339(started, span.start, true)),
+            Some(&rfc3339(started, span.start)),
         ));
         annotations.push(annotation("_schema:Timespan", None));
         let mut children = span.children.iter().collect::<Vec<_>>();
@@ -861,7 +833,7 @@ mod tests {
             "planner.Optimize",
             "planner.Preprocess",
         ]
-        .map(|name| base64(name.as_bytes()));
+        .map(|name| tidb_goruntime::go_base64::encode_to_string(name.as_bytes()));
         assert_eq!(order, expected);
     }
 

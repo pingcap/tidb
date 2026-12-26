@@ -26,11 +26,16 @@ use tidb_terror::MysqlError;
 ///
 /// # Errors
 ///
-/// `tidb_mview_enable` is off.
+/// `tidb_mview_enable` or the metadata lock is off.
 pub(crate) fn check_materialized_view_enabled(context: &dyn DdlSessionContext) -> Result<(), MysqlError> {
     if !context.enable_mview() {
         return Err(MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(
             "Materialized View is disabled, please set `tidb_mview_enable` to `ON` to enable it",
+        )));
+    }
+    if !tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()) {
+        return Err(MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(
+            "Materialized views and materialized view logs require tidb_enable_metadata_lock to be ON",
         )));
     }
     Ok(())
@@ -427,13 +432,7 @@ pub(crate) fn cause_mysql_error(error: &(dyn std::error::Error + 'static)) -> My
             None => break,
         }
     }
-    if let Some(error) = cause.downcast_ref::<MysqlError>() {
-        return error.clone();
-    }
-    if let Some(error) = cause.downcast_ref::<tidb_terror::TerrorError>() {
-        return MysqlError::from_terror(error);
-    }
-    MysqlError::unknown(error.to_string())
+    MysqlError::of_cause(error)
 }
 
 /// Go `isAlterMaterializedScheduleInfoUpdateLockContentionErr`.
@@ -695,6 +694,12 @@ impl tidb_ast::Visitor for MviewCurrentTimeChecker {
 /// in place of the template.
 fn general_unsupported(message: impl Into<String>) -> MysqlError {
     MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(message.into()))
+}
+
+/// The refusal of an aggregate a materialized view cannot hold, by Go
+/// `AggregateFuncExpr.F`.
+fn unsupported_aggregate(name: &str) -> MysqlError {
+    general_unsupported(format!("unsupported aggregate function in CREATE MATERIALIZED VIEW: agg {name}"))
 }
 
 /// Go master `extractSingleTableNameAndAliasFromSelect`: the table path and
@@ -1021,16 +1026,16 @@ pub(crate) fn validate_create_materialized_view_query(
                 use_col(&mut used_cols, &name);
                 select_col_idx.push((name, offset));
             }
-            tidb_ast::Expr::Aggregate { name, written, distinct, args } => {
-                if *distinct {
-                    return Err(general_unsupported("CREATE MATERIALIZED VIEW does not support DISTINCT aggregate function"));
-                }
+            tidb_ast::Expr::Aggregate { distinct, .. } | tidb_ast::Expr::GroupConcat { distinct, .. } if *distinct => {
+                return Err(general_unsupported("CREATE MATERIALIZED VIEW does not support DISTINCT aggregate function"));
+            }
+            tidb_ast::Expr::GroupConcat { written, .. } => {
+                return Err(unsupported_aggregate(written.as_deref().unwrap_or("group_concat")));
+            }
+            tidb_ast::Expr::Aggregate { name, written, args, .. } => {
                 let agg = name.to_ascii_lowercase();
                 if !matches!(agg.as_str(), "count" | "sum" | "min" | "max") {
-                    let written = written.as_deref().unwrap_or(name);
-                    return Err(general_unsupported(format!(
-                        "unsupported aggregate function in CREATE MATERIALIZED VIEW: agg {written}"
-                    )));
+                    return Err(unsupported_aggregate(written.as_deref().unwrap_or(name)));
                 }
                 if agg == "count" {
                     let [arg] = args.as_slice() else {
@@ -1459,7 +1464,7 @@ fn query_output_types_on(
         };
         let rows = tidb_sqlexec::drain_record_set(&exec_context, record_set.as_mut(), 1)
             .map_err(|error| cause_mysql_error(error.as_ref()))?;
-        Ok(rows.first().map(|row| row.iter().map(datum_text).collect()).unwrap_or_default())
+        Ok(rows.first().map(|row| row.iter().map(|datum| tidb_datatype::datum_text::sysvar_datum_text(datum).unwrap_or_default()).collect()).unwrap_or_default())
     };
     // Go's `ExecOptionWithSessionVarsSetup`: the definition's settings for
     // this statement, the session's own restored afterwards.
@@ -1503,17 +1508,6 @@ fn query_output_types_on(
         );
     }
     result
-}
-
-/// A system variable's value as `SELECT @@var` answers it.
-fn datum_text(datum: &tidb_datatype::Datum) -> String {
-    match datum {
-        tidb_datatype::Datum::Int(value) => value.to_string(),
-        tidb_datatype::Datum::UInt(value) => value.to_string(),
-        tidb_datatype::Datum::String(value) => String::from_utf8_lossy(value.bytes()).into_owned(),
-        tidb_datatype::Datum::Bytes(value) => String::from_utf8_lossy(value).into_owned(),
-        _ => String::new(),
-    }
 }
 
 /// Go master `executor.DropMaterializedView` up to `dropTableObject`: the

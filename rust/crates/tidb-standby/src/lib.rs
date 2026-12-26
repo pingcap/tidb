@@ -97,7 +97,7 @@ pub struct ActivateRequest {
     pub max_idle_seconds: usize,
     /// Keyspace metadata sent by the manager during activation, such as
     /// tenant, project, and cluster identifiers.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub metadata: BTreeMap<String, String>,
     #[serde(default)]
     /// Go `RunAutoAnalyze`.
@@ -295,7 +295,9 @@ impl LoadKeyspaceController {
     }
 
     fn activate(&self, svr: Option<&dyn StandbyServer>, request: &Request<'_>) -> Response {
-        let Ok(req) = serde_json::from_slice::<ActivateRequest>(request.body) else {
+        // Go `json.NewDecoder(body).Decode`: the first value of the body.
+        let mut values = serde_json::Deserializer::from_slice(request.body).into_iter::<ActivateRequest>();
+        let Some(Ok(req)) = values.next() else {
             return Response::status(400);
         };
         if req.keyspace_name.is_empty() {
@@ -370,7 +372,7 @@ impl LoadKeyspaceController {
             "receiving exit request",
             &[
                 Field::new("graceful", Value::Bool(options.graceful)),
-                Field::new("wait", Value::Duration(i64::try_from(options.wait.as_nanos()).unwrap_or(i64::MAX))),
+                Field::duration("wait", options.wait),
                 Field::new("skip_auto_id_owner", Value::Bool(options.skip_auto_id_owner)),
                 Field::new("need_mgr_free", Value::Bool(options.need_mgr_free)),
             ],
@@ -540,7 +542,7 @@ impl LoadKeyspaceController {
         }
         bg_logger().info(
             "waiting for tiproxy to migrate and close all connections",
-            &[Field::new("maxWaitTime", Value::Duration(i64::try_from(max_wait_time.as_nanos()).unwrap_or(i64::MAX)))],
+            &[Field::duration("maxWaitTime", max_wait_time)],
         );
         let (done, finished) = tidb_goruntime::chan::bounded(1);
         let waiting = Arc::clone(svr);

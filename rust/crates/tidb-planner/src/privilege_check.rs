@@ -44,9 +44,9 @@ pub enum TemporaryPrivilege {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TablePrivilegeRequest {
     /// Schema name, already resolved against the session's current database.
-    pub database: String,
+    pub database: tidb_ast::Name,
     /// Table name as written.
-    pub table: String,
+    pub table: tidb_ast::Name,
     /// The privilege Go's `appendVisitInfo` recorded.
     pub privilege: PrivilegeType,
     /// Whether Go attached a statement-specific `authErr` naming the table
@@ -61,11 +61,11 @@ pub struct TablePrivilegeRequest {
     pub database_named_in_error: bool,
     /// The database Go's `ErrDBaccessDenied` names, when it differs from the
     /// checked scope (a `LOCK TABLES` visit names its schema).
-    pub database_in_error: Option<String>,
+    pub database_in_error: Option<tidb_ast::Name>,
     /// Adapt admission without discarding original observation table names.
     pub temporary_privilege: TemporaryPrivilege,
     /// Go authErr can name a different command/table than the checked visit.
-    pub table_error_override: Option<(&'static str, String)>,
+    pub table_error_override: Option<(&'static str, tidb_ast::Name)>,
     /// Go `appendDynamicVisitInfo`: dynamic privileges any one of which
     /// grants the visit (SUPER standing in for each); empty for an ordinary
     /// static-privilege visit.
@@ -88,10 +88,10 @@ pub struct TablePrivilegeRequest {
 
 impl TablePrivilegeRequest {
     /// A checked request of `privilege` on `database`.`table`.
-    pub fn new(database: &str, table: &str, privilege: PrivilegeType) -> Self {
+    pub fn new(database: impl Into<tidb_ast::Name>, table: impl Into<tidb_ast::Name>, privilege: PrivilegeType) -> Self {
         Self {
-            database: database.to_owned(),
-            table: table.to_owned(),
+            database: database.into(),
+            table: table.into(),
             privilege,
             table_named_in_error: true,
             database_named_in_error: false,
@@ -176,14 +176,7 @@ pub fn required_table_privileges(
             // failure that depends on it (`get_lock(..), no_such_fn()` folds the
             // first call before the error), so a failed pass contributes no
             // visits and the statement's own planning raises the error.
-            for visit in resolve_read(query).unwrap_or_default() {
-                requests.push(request_of_visit(&visit));
-            }
-            // Go `buildSelectInto` appends FILE after planning the query.
-            if matches!(&**query, tidb_ast::QueryStmt::Select(select) if select.into_outfile.is_some())
-            {
-                requests.push(TablePrivilegeRequest::specific(tidb_mysql::FilePriv, "FILE"));
-            }
+            requests = query_requests(query, &resolve_read(query).unwrap_or_default());
         }
         Stmt::Dml(dml) => match &**dml {
             // `buildInsert` (`planbuilder.go` around line 4176): `InsertPriv`
@@ -234,11 +227,8 @@ pub fn required_table_privileges(
                     }
                 }
                 if let tidb_ast::ImportSource::File { path, .. } = &import.source {
-                    // `objstore.IsLocal`: no scheme, or the `file` scheme.
-                    let local = path
-                        .split_once("://")
-                        .is_none_or(|(scheme, _)| scheme.is_empty() || scheme == "file");
-                    if local {
+                    // The build refuses a path that does not parse.
+                    if tidb_objstore::is_local_path(path).unwrap_or(false) {
                         requests.push(TablePrivilegeRequest::specific(tidb_mysql::FilePriv, "FILE"));
                     }
                 }
@@ -322,7 +312,7 @@ pub fn request_of_visit(
         alternatives.insert(0, tidb_mysql::DeletePriv);
     }
     let primary = alternatives.first().copied().unwrap_or(tidb_mysql::SelectPriv);
-    let mut request = TablePrivilegeRequest::new(&visit.database, &visit.table, primary);
+    let mut request = TablePrivilegeRequest::new(visit.database.clone(), visit.table.clone(), primary);
     request.alter_writable = visit.alter_writable;
     request.also_granted_by = alternatives.into_iter().skip(1).collect();
     match &visit.error {
@@ -415,6 +405,26 @@ pub fn statement_request_of_visit(
     }
 }
 
+/// The `CheckPrivilege` of Go `PlanBuilder.checkSubQueryPrivilege`: the
+/// privileges alone, before a subquery runs while the plan is built. A
+/// context without the check belongs to internal SQL.
+///
+/// # Errors
+/// The first denial among `visits`.
+pub fn check_sub_query_privilege(
+    ctx: &tidb_sessionctx::StmtContext,
+    visits: &[crate::plan_builder::visit_info::VisitInfo],
+) -> Result<(), tidb_planner_core_base::PlanError> {
+    let Some(check) = ctx
+        .plan_privilege_check_any()
+        .and_then(|check| check.downcast_ref::<PlanPrivilegeCheck>())
+    else {
+        return Ok(());
+    };
+    let requests: Vec<_> = visits.iter().map(statement_request_of_visit).collect();
+    check(&requests).map_err(crate::optimize::driver_error_to_plan)
+}
+
 /// [`check_plan_privilege`] over requests already derived from visit infos.
 pub fn check_plan_privilege_requests(
     ctx: &tidb_sessionctx::StmtContext,
@@ -476,6 +486,38 @@ pub fn check_fast_plan_privilege(
         })
         .collect();
     check_plan_privilege_requests(ctx, catalog, &requests).is_ok()
+}
+
+/// The requests of a query's visit infos. Go `buildSelectInto` appends FILE
+/// after planning the query.
+#[must_use]
+pub fn query_requests(
+    query: &tidb_ast::QueryStmt,
+    visits: &[crate::plan_builder::visit_info::VisitInfo],
+) -> Vec<TablePrivilegeRequest> {
+    let mut requests: Vec<_> = visits.iter().map(request_of_visit).collect();
+    if is_select_into(query) {
+        requests.push(select_into_file_request());
+    }
+    requests
+}
+
+fn is_select_into(query: &tidb_ast::QueryStmt) -> bool {
+    matches!(query, tidb_ast::QueryStmt::Select(select) if select.into_outfile.is_some())
+}
+
+/// Go `buildSelectInto`'s first step: SEM v1 admits no `SELECT ... INTO`.
+///
+/// # Errors
+///
+/// `ErrNotSupportedWithSem`.
+pub fn check_select_into(query: &tidb_ast::QueryStmt) -> Result<(), tidb_driver_error::DriverError> {
+    if is_select_into(query) && tidb_sem::is_enabled() {
+        return Err(tidb_plannererrors::ERR_NOT_SUPPORTED_WITH_SEM
+            .gen_with_stack_by_args(&["SELECT INTO".into()])
+            .into());
+    }
+    Ok(())
 }
 
 /// Go `buildSelectInto`'s `appendVisitInfo(mysql.FilePriv, "", "", "",

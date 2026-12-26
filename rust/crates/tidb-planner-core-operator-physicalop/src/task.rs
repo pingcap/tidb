@@ -46,7 +46,7 @@ use tidb_kv::store_type::StoreType;
 use tidb_planner_core_base::PlanError;
 use std::sync::Arc;
 use tidb_expr::expression::Expression;
-use tidb_planner_cardinality::derive_stats::StatsInfoScale;
+use tidb_planner_cardinality::derive_stats::{ScaleByExpectCnt, StatsInfoScale};
 
 mod virtual_columns;
 pub use virtual_columns::{expand as expand_virtual_column, expand_schema as expand_virtual_column_schema};
@@ -223,11 +223,11 @@ pub struct RootTask {
     /// root task [`Task::invalid`] — `base.InvalidTask` is exactly an empty
     /// `RootTask`.
     ///
-    /// Shared, because Go's `Copy` copies the task and keeps the plan
-    /// POINTER (`p: t.p`). Writes go through [`Task::plan_mut`] and
-    /// [`Self::take_plan`], which copy first if another task still holds
-    /// this plan, so the sharing is invisible to every caller.
-    plan: Option<Arc<PhysicalPlan>>,
+    /// Go's `Copy` copies the task and keeps the plan POINTER (`p: t.p`);
+    /// a plan is a shared handle ([`crate::PlanBox`]), so a clone is that
+    /// pointer copy, and a write copies the operator another task still
+    /// holds.
+    plan: Option<PhysicalPlan>,
     /// Go `RootTask.IndexJoinInfo`, passed through unary root operators until
     /// the owning physical index join consumes it.
     pub index_join_info: Option<Box<IndexJoinInfo>>,
@@ -245,26 +245,21 @@ impl RootTask {
     #[must_use]
     pub fn get_plan(&self) -> &PhysicalPlan {
         self.plan
-            .as_deref()
+            .as_ref()
             .expect("RootTask.GetPlan on an invalid task: Go nil-derefs here")
     }
 
     /// Go `SetPlan`.
     pub fn set_plan(&mut self, plan: PhysicalPlan) {
-        self.plan = Some(Arc::new(plan));
+        self.plan = Some(plan);
     }
 
     /// Takes the plan out, for the ownership handoff `attachPlan2Task`'s
     /// `p.SetChildren(v.GetPlan()); v.SetPlan(p)` pair performs.
     ///
-    /// Go hands over the pointer it shares; here the tree is copied when
-    /// another task still holds it, and moved out untouched when this task
-    /// is its only owner (the common case: the memo stores its copy only
-    /// after the winning task is built).
+    /// The handle moves, as Go's pointer does.
     pub fn take_plan(&mut self) -> Option<PhysicalPlan> {
-        self.plan
-            .take()
-            .map(|plan| Arc::try_unwrap(plan).unwrap_or_else(|shared| (*shared).clone()))
+        self.plan.take()
     }
 
     /// Go `Copy` (`task_base.go:131-142`): the same plan, warnings COPIED so
@@ -288,7 +283,7 @@ impl RootTask {
 #[derive(Clone, Debug, Default)]
 pub struct MppTask {
     /// Go's private `p`.
-    pub plan: Option<Box<PhysicalPlan>>,
+    pub plan: Option<PhysicalPlan>,
     /// Go's private `partTp`.
     pub part_tp: MppPartitionType,
     /// Go `HashCols`, retained so exchange enforcement can compare and carry
@@ -326,7 +321,7 @@ impl MppTask {
         warnings: impl IntoIterator<Item = SimpleWarnings>,
     ) -> MppTask {
         let mut task = MppTask {
-            plan: Some(Box::new(plan)),
+            plan: Some(plan),
             part_tp,
             hash_cols,
             root_task_conds: Vec::new(),
@@ -360,7 +355,7 @@ impl MppTask {
     /// Go `MppTask.Plan`.
     #[must_use]
     pub fn plan(&self) -> Option<&PhysicalPlan> {
-        self.plan.as_deref()
+        self.plan.as_ref()
     }
 
     /// Go `Copy`: struct copy plus a fresh warnings slice.
@@ -395,9 +390,9 @@ impl MppTask {
             .ok_or_else(|| PlanError::internal("MppTask.ConvertToRootTaskImpl: empty plan"))?;
         virtual_columns::expand(&mut plan)?;
         if !self.root_task_conds.is_empty()
-            && !matches!(&*plan, PhysicalPlan::TableScan(_))
+            && !matches!(&plan, PhysicalPlan::TableScan(_))
             && !matches!(
-                &*plan,
+                &plan,
                 PhysicalPlan::Selection(selection)
                     if matches!(selection.base.children(), [PhysicalPlan::TableScan(_)])
             )
@@ -416,7 +411,7 @@ impl MppTask {
         );
         sender_base.base.set_stats_shared(plan.stats_shared().cloned());
         sender_base.base.set_schema_shared(plan.schema_shared().cloned());
-        let mut plan = *plan;
+        let mut plan = plan;
         // Go `PhysicalTableReader.Init`: an MPP reader's scans read through
         // MPP (`setMppOrBatchCopForTableScan`).
         crate::set_mpp_or_batch_cop_for_table_scan(&mut plan);
@@ -454,7 +449,7 @@ impl MppTask {
         reader_base.base.set_schema_shared(sender.schema_shared().cloned());
         let reader = PhysicalPlan::TableReader(crate::PlanBox::new(crate::PhysicalTableReader {
             base: reader_base,
-            table_plan: Some(Box::new(sender)),
+            table_plan: Some(sender),
             store_type: StoreType::TiFlash,
             is_common_handle: false,
             read_req_type: ReadReqType::Mpp,
@@ -497,9 +492,9 @@ pub struct IndexMergeOrder {
 #[derive(Clone, Debug, Default)]
 pub struct CopTask {
     /// Go `IndexPlan`.
-    pub index_plan: Option<Box<PhysicalPlan>>,
+    pub index_plan: Option<PhysicalPlan>,
     /// Go `TablePlan`.
-    pub table_plan: Option<Box<PhysicalPlan>>,
+    pub table_plan: Option<PhysicalPlan>,
     /// Go `ExtraHandleCol`.
     pub extra_handle_col: Option<tidb_expr::column::Column>,
     /// Go `CommonHandleCols`.
@@ -571,9 +566,9 @@ impl CopTask {
     #[must_use]
     pub fn plan(&self) -> Option<&PhysicalPlan> {
         if self.index_plan_finished {
-            self.table_plan.as_deref()
+            self.table_plan.as_ref()
         } else {
-            self.index_plan.as_deref()
+            self.index_plan.as_ref()
         }
     }
 
@@ -582,9 +577,9 @@ impl CopTask {
     #[must_use]
     pub fn count(&self) -> f64 {
         let plan = if self.index_plan_finished {
-            self.table_plan.as_deref()
+            self.table_plan.as_ref()
         } else {
-            self.index_plan.as_deref()
+            self.index_plan.as_ref()
         };
         plan.and_then(|plan| plan.base().base.stats_info())
             .map_or_else(
@@ -612,7 +607,7 @@ impl CopTask {
         }
         self.index_plan_finished = true;
         if let (Some(table), Some(index)) =
-            (self.table_plan.as_deref_mut(), self.index_plan.as_deref())
+            (self.table_plan.as_mut(), self.index_plan.as_ref())
         {
             let index_stats = index.base().base.stats_info().cloned();
             // Go calls FinishIndexPlan before datasource table filters are
@@ -747,15 +742,16 @@ impl CopTask {
             .take()
             .ok_or_else(|| PlanError::internal("BuildIndexLookUpTask without a table half"))?;
         let agg_pushed_down = matches!(
-            &*table_plan,
+            &table_plan,
             PhysicalPlan::HashAgg(_) | PhysicalPlan::StreamAgg(_)
         );
-        let mut base = crate::BasePhysicalPlan::new(
+        let mut base = crate::BasePhysicalPlan::init(
             allocator,
             "IndexLookUp",
             table_plan.query_block_offset(),
+            table_plan.stats_shared().cloned(),
+            Vec::new(),
         );
-        base.base.set_stats_shared(table_plan.stats_shared().cloned());
         base.base.set_schema_shared(table_plan.schema_shared().cloned());
         let mut index_look_up_push_down = if self.index_lookup_push_down_by
             == tidb_planner_util::path::IndexLookUpPushDownByType::None
@@ -866,7 +862,7 @@ impl CopTask {
                 )
             })();
             if let Ok(rewritten) = rewrite {
-                index_plan = Box::new(rewritten);
+                index_plan = rewritten;
                 zero_stats(&mut table_plan);
                 base.base.set_stats_shared(index_plan.stats_shared().cloned());
             } else {
@@ -925,7 +921,7 @@ impl CopTask {
         self.finish_index_plan();
         if let Some(plan) = self
             .table_plan
-            .as_deref_mut()
+            .as_mut()
             .filter(|plan| virtual_columns::scans_a_virtual_column(plan))
         {
             let origin = plan.schema().cloned();
@@ -941,6 +937,7 @@ impl CopTask {
         self.convert_expanded_to_root_task(allocator, evaluate)
     }
 
+    /// Projects `plan`'s rows back to the columns the cop task started with.
     fn project_origin_schema(
         plan: PhysicalPlan,
         schema: Option<tidb_expr::schema::Schema>,
@@ -949,22 +946,7 @@ impl CopTask {
         let schema = schema.ok_or_else(|| {
             PlanError::internal("NeedExtraProj requires the cop task's OriginSchema")
         })?;
-        let mut base = crate::BasePhysicalPlan::new(
-            allocator,
-            "Projection",
-            plan.query_block_offset(),
-        );
-        base.base.set_stats_shared(plan.stats_shared().cloned());
-        base.base.set_schema(Some(schema.clone()));
-        base.set_children(vec![plan]);
-        Ok(PhysicalPlan::Projection(
-            crate::PlanBox::new(crate::PhysicalProjection {
-                base,
-                exprs: schema.columns.into_iter().map(Expression::Column).collect(),
-                calculate_no_delay: false,
-                avoid_column_evaluator: false,
-            }),
-        ))
+        Ok(PhysicalPlan::Projection(crate::PlanBox::new(crate::PhysicalProjection::of_columns(plan, schema, allocator))))
     }
 
     fn convert_expanded_to_root_task(
@@ -984,13 +966,13 @@ impl CopTask {
                 first.query_block_offset(),
             );
             let table_plan = self.table_plan.take();
-            let handle_cols = crate::PhysicalIndexMergeReader::table_plan_handle_cols(table_plan.as_deref());
+            let handle_cols = crate::PhysicalIndexMergeReader::table_plan_handle_cols(table_plan.as_ref());
             // Go `PhysicalIndexMergeReader.Init`: with a table plan, its stats
             // and schema; without one (an index-only merge, Go 44174cf4745),
             // the first partial's stats scaled to the partials' total row
             // count, and the schema of the first partial's leaf scan — an
             // index scan's DataSourceSchema, a table scan's own schema.
-            if let Some(table_plan) = table_plan.as_deref() {
+            if let Some(table_plan) = table_plan.as_ref() {
                 base.base.set_stats_shared(table_plan.stats_shared().cloned());
                 base.base.set_schema_shared(table_plan.schema_shared().cloned());
             } else {
@@ -998,7 +980,7 @@ impl CopTask {
                     .iter()
                     .map(|plan| plan.stats_count().unwrap_or_default())
                     .sum();
-                base.base.set_stats(first.stats_info().map(|stats| {
+                base.base.set_stats_shared(first.stats_shared().map(|stats| {
                     stats.scale_by_expect_cnt(total_row_count, stats_context.scale_ndv_skew_ratio)
                 }));
                 let leaf = crate::flatten_list_push_down_plan(first)[0];
@@ -1073,22 +1055,23 @@ impl CopTask {
             // index plan in a PhysicalIndexReader carrying its stats, at its
             // query-block offset. The reader reuses the pushed plan's id —
             // the same named narrowing as the table branch.
-            let mut base = crate::BasePhysicalPlan::new(
+            let mut base = crate::BasePhysicalPlan::init(
                 allocator,
                 "IndexReader",
                 index_plan.query_block_offset(),
+                index_plan.stats_shared().cloned(),
+                Vec::new(),
             );
-            base.base.set_stats_shared(index_plan.stats_shared().cloned());
             // Go PhysicalIndexReader.SetSchema keeps aggregate/projection
             // output, otherwise it exposes the scan's DataSourceSchema.
             // Other unary pushed operators retain the leaf datasource output.
             let output_schema = if matches!(
-                &*index_plan,
+                &index_plan,
                 PhysicalPlan::HashAgg(_) | PhysicalPlan::StreamAgg(_) | PhysicalPlan::Projection(_)
             ) {
                 index_plan.schema()
             } else {
-                let mut scan = &*index_plan;
+                let mut scan = &index_plan;
                 while let [child] = scan.children() {
                     scan = child;
                 }
@@ -1134,7 +1117,7 @@ impl CopTask {
                 "convertToRootTaskImpl: a cop task with neither half",
             ));
         };
-        let mut bottom = &*table_plan;
+        let mut bottom = &table_plan;
         while let Some(child) = bottom.children().first() {
             bottom = child;
         }
@@ -1148,7 +1131,7 @@ impl CopTask {
         let store_type = scan.store_type;
         let projection_stats = scan.base.base.stats_info().cloned();
         let agg_pushed_down = matches!(
-            &*table_plan,
+            &table_plan,
             PhysicalPlan::HashAgg(_) | PhysicalPlan::StreamAgg(_)
         );
         let is_common_handle = scan
@@ -1161,7 +1144,7 @@ impl CopTask {
         // aggregation or TopN, 2: always).
         let read_req_type = if store_type == tidb_kv::store_type::StoreType::TiFlash {
             let mut plans = Vec::new();
-            let mut node = Some(&*table_plan);
+            let mut node = Some(&table_plan);
             while let Some(plan) = node {
                 plans.push(plan);
                 node = plan.children().first();
@@ -1169,7 +1152,7 @@ impl CopTask {
             let any_keep_order = plans
                 .iter()
                 .any(|plan| matches!(plan, PhysicalPlan::TableScan(scan) if scan.keep_order));
-            if matches!(&*table_plan, PhysicalPlan::ExchangeSender(_)) {
+            if matches!(&table_plan, PhysicalPlan::ExchangeSender(_)) {
                 crate::physical_table_reader::ReadReqType::Mpp
             } else if any_keep_order {
                 crate::physical_table_reader::ReadReqType::Cop
@@ -1196,12 +1179,13 @@ impl CopTask {
         ) {
             crate::set_mpp_or_batch_cop_for_table_scan(&mut table_plan);
         }
-        let mut base = crate::BasePhysicalPlan::new(
+        let mut base = crate::BasePhysicalPlan::init(
             allocator,
             "TableReader",
             table_plan.query_block_offset(),
+            table_plan.stats_shared().cloned(),
+            Vec::new(),
         );
-        base.base.set_stats_shared(table_plan.stats_shared().cloned());
         base.base.set_schema_shared(table_plan.schema_shared().cloned());
         let reader = PhysicalPlan::TableReader(crate::PlanBox::new(crate::PhysicalTableReader {
             base,
@@ -1242,7 +1226,7 @@ impl CopTask {
     /// with its own store, anything else is TiKV.
     #[must_use]
     pub fn get_store_type(&self) -> StoreType {
-        let Some(mut plan) = self.table_plan.as_deref() else {
+        let Some(mut plan) = self.table_plan.as_ref() else {
             return StoreType::TiKv;
         };
         while !plan.children().is_empty() {
@@ -1279,6 +1263,14 @@ impl Task {
         Task::Root(RootTask::default())
     }
 
+    /// A root task that is `plan` (Go `&RootTask{}` + `SetPlan`).
+    #[must_use]
+    pub fn root(plan: PhysicalPlan) -> Task {
+        let mut root = RootTask::default();
+        root.set_plan(plan);
+        Task::Root(root)
+    }
+
     /// Go `Count()`.
     #[must_use]
     pub fn count(&self) -> f64 {
@@ -1291,7 +1283,7 @@ impl Task {
             Task::Cop(task) => task.count(),
             Task::Mpp(task) => task
                 .plan
-                .as_deref()
+                .as_ref()
                 .and_then(|plan| plan.base().base.stats_info())
                 .map_or_else(
                     || panic!("MppTask.Count with no stats: Go nil-derefs here"),
@@ -1316,9 +1308,9 @@ impl Task {
     #[must_use]
     pub fn plan(&self) -> Option<&PhysicalPlan> {
         match self {
-            Task::Root(task) => task.plan.as_deref(),
+            Task::Root(task) => task.plan.as_ref(),
             Task::Cop(task) => task.plan(),
-            Task::Mpp(task) => task.plan.as_deref(),
+            Task::Mpp(task) => task.plan.as_ref(),
         }
     }
 
@@ -1326,15 +1318,15 @@ impl Task {
     /// side effects Go writes onto the selected plan tree.
     pub fn plan_mut(&mut self) -> Option<&mut PhysicalPlan> {
         match self {
-            Task::Root(task) => task.plan.as_mut().map(Arc::make_mut),
+            Task::Root(task) => task.plan.as_mut(),
             Task::Cop(task) => {
                 if task.index_plan_finished {
-                    task.table_plan.as_deref_mut()
+                    task.table_plan.as_mut()
                 } else {
-                    task.index_plan.as_deref_mut()
+                    task.index_plan.as_mut()
                 }
             }
-            Task::Mpp(task) => task.plan.as_deref_mut(),
+            Task::Mpp(task) => task.plan.as_mut(),
         }
     }
 

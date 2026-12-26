@@ -16,6 +16,7 @@
 //! (a17d9ca1220): the combined TopN + histogram merge of partition stats
 //! into global stats.
 
+use tidb_goruntime::go_heap;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -123,63 +124,36 @@ impl BucketMergeHeap {
         self.entries.len()
     }
 
-    fn less(&self, i: usize, j: usize) -> Result<bool, GlobalMergeError> {
-        Ok(cmp_bounds(&self.entries[i].upper, &self.entries[j].upper)? == Ordering::Less)
-    }
-
-    fn up(&mut self, mut j: usize) -> Result<(), GlobalMergeError> {
-        loop {
-            // Go `i := (j - 1) / 2` truncates toward zero, so the root is
-            // its own parent.
-            let i = j.saturating_sub(1) / 2;
-            if i == j || !self.less(j, i)? {
-                break;
-            }
-            self.entries.swap(i, j);
-            j = i;
-        }
-        Ok(())
-    }
-
-    fn down(&mut self, i0: usize, n: usize) -> Result<(), GlobalMergeError> {
-        let mut i = i0;
-        loop {
-            let j1 = 2 * i + 1;
-            if j1 >= n {
-                break;
-            }
-            let mut j = j1;
-            let j2 = j1 + 1;
-            if j2 < n && self.less(j2, j1)? {
-                j = j2;
-            }
-            if !self.less(j, i)? {
-                break;
-            }
-            self.entries.swap(i, j);
-            i = j;
-        }
-        Ok(())
+    /// Runs one heap operation under Go `Less`; the first failed comparison
+    /// is the operation's error.
+    fn sift<R>(
+        &mut self,
+        operation: impl FnOnce(&mut Vec<BucketMergeEntry>, &mut dyn FnMut(&BucketMergeEntry, &BucketMergeEntry) -> bool) -> R,
+    ) -> Result<R, GlobalMergeError> {
+        let mut failure = None;
+        let result = operation(&mut self.entries, &mut |a, b| {
+            failure.is_none()
+                && cmp_bounds(&a.upper, &b.upper).map_or_else(
+                    |error| {
+                        failure = Some(error);
+                        false
+                    },
+                    |order| order == Ordering::Less,
+                )
+        });
+        failure.map_or(Ok(result), Err)
     }
 
     fn push_entry(&mut self, entry: BucketMergeEntry) -> Result<(), GlobalMergeError> {
-        self.entries.push(entry);
-        self.up(self.entries.len() - 1)
+        self.sift(|entries, less| go_heap::push(entries, entry, less))
     }
 
     fn pop_min(&mut self) -> Result<BucketMergeEntry, GlobalMergeError> {
-        let n = self.entries.len() - 1;
-        self.entries.swap(0, n);
-        self.down(0, n)?;
-        Ok(self.entries.pop().expect("a non-empty heap"))
+        Ok(self.sift(|entries, less| go_heap::pop(entries, less))?.expect("a non-empty heap"))
     }
 
     fn init_heap(&mut self) -> Result<(), GlobalMergeError> {
-        let n = self.entries.len();
-        for i in (0..n / 2).rev() {
-            self.down(i, n)?;
-        }
-        Ok(())
+        self.sift(|entries, less| go_heap::init(entries, less))
     }
 
     fn peek(&self) -> Option<&BucketMergeEntry> {

@@ -29,7 +29,6 @@ use tidb_size::{SIZE_OF_INTERFACE, SIZE_OF_POINTER, SIZE_OF_SLICE};
 use crate::column::Column;
 use crate::explain::{physical_expression_text_with_columns, ExpressionTextStyle};
 use crate::expression::Expression;
-use crate::schema::Schema;
 use crate::simple_expr::extract_columns;
 
 /// Go `GroupingSets`: the grouping sets definition.
@@ -350,10 +349,13 @@ pub fn rollup_grouping_sets(rollup_exprs: &[Expression]) -> GroupingSets {
 
 /// Go `AdjustNullabilityFromGroupingSets`: a grouping column missing from
 /// some grouping set is filled with null there, so it loses `NotNull`.
-pub fn adjust_nullability_from_grouping_sets(gss: &GroupingSets, schema: &mut Schema) {
+///
+/// Go passes the Expand's schema, whose columns share their types with every
+/// reader; here `columns` names each copy to narrow.
+pub fn adjust_nullability_from_grouping_sets<'a>(gss: &GroupingSets, columns: impl IntoIterator<Item = &'a mut Column>) {
     let grouping_ids = gss.all_sets_col_ids();
     let grouping_ids_slice: Vec<FastIntSet> = gss.iter().map(GroupingSet::all_col_ids).collect();
-    for col in &mut schema.columns {
+    for col in columns {
         if !grouping_ids.has(col.unique_id) {
             continue;
         }
@@ -394,6 +396,7 @@ pub fn restore_gby_expression(exprs: &[Column], idxes: &[usize]) -> Vec<Expressi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::Schema;
     use tidb_datatype::{FieldType, FieldTypeCode};
 
     fn col(unique_id: i64) -> Expression {
@@ -502,7 +505,7 @@ mod tests {
         // remove the first grouping set {}
         // so the {a,b,c},{a,b},{a}, a is every grouping set, and it should be changed as nullable.
         let rollup_grouping_sets2 = GroupingSets(rollup_grouping_sets[1..].to_vec());
-        adjust_nullability_from_grouping_sets(&rollup_grouping_sets2, &mut expand_schema2);
+        adjust_nullability_from_grouping_sets(&rollup_grouping_sets2, &mut expand_schema2.columns);
         let not_null = |schema: &Schema, i: usize| {
             schema.columns[i].ret_type.as_deref().unwrap().has_flag(FieldTypeFlags::NOT_NULL)
         };
@@ -511,7 +514,7 @@ mod tests {
         assert!(!not_null(&expand_schema2, 2));
         assert!(not_null(&expand_schema2, 3));
 
-        adjust_nullability_from_grouping_sets(&rollup_grouping_sets, &mut expand_schema);
+        adjust_nullability_from_grouping_sets(&rollup_grouping_sets, &mut expand_schema.columns);
         assert!(!not_null(&expand_schema, 0));
         assert!(!not_null(&expand_schema, 1));
         assert!(!not_null(&expand_schema, 2));

@@ -65,24 +65,6 @@ fn expand_scans(plan: &mut PhysicalPlan) -> Result<(), PlanError> {
         if schema.len() == original_len {
             return Ok(());
         }
-        if let Some(spec) = &mut scan.tikv_pushdown {
-            let columns = schema
-                .columns
-                .iter()
-                .map(|column| {
-                    spec.columns
-                        .iter()
-                        .find(|info| info.column_id == column.id)
-                        .cloned()
-                        .ok_or_else(|| {
-                            PlanError::internal(
-                                "virtual column expansion requires resolved dependency metadata",
-                            )
-                        })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            spec.columns = columns;
-        }
         scan.base.base.set_schema(Some(schema));
     } else if matches!(
         plan,

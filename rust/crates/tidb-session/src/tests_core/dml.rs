@@ -1669,11 +1669,12 @@ fn test_import_into_build_plan() {
 fn import_into_source_url_is_checked_like_go() {
     let mut session = Session::new();
     session.run("create table t (a int)").unwrap();
+    session.run("set global tidb_cloud_storage_allowed_endpoints='*'").unwrap();
     let error = session.run("IMPORT INTO t FROM '1invalid:'").unwrap_err().to_mysql_error();
     assert_eq!(error.code, 8158);
     assert!(
         error.message.starts_with(
-            r#"The URI of data source is invalid. Reason: parse "1invalid:": first path segment in URL cannot contain colon. Please provide a valid URI"#
+            r#"The URI of data source is invalid. Reason: invalid storage URL. Please provide a valid URI"#
         ),
         "{}",
         error.message
@@ -1683,7 +1684,7 @@ fn import_into_source_url_is_checked_like_go() {
         .unwrap_err()
         .to_mysql_error();
     assert_eq!(error.code, 8158);
-    assert!(error.message.contains(r#"invalid character " " in host name"#), "{}", error.message);
+    assert!(error.message.contains("Reason: invalid storage URL. "), "{}", error.message);
     assert!(!error.message.contains("AKSECRET") && !error.message.contains("SKSECRET"));
 
     tidb_sem::enable();
@@ -1706,12 +1707,19 @@ fn import_into_source_url_is_checked_like_go() {
         );
     }
     // SEM v1 lets a remote source through to the data store, which this
-    // endpoint refuses.
+    // endpoint refuses; Go's NextGen refuses the local sort first.
     let error = session
         .run("IMPORT INTO t FROM 's3://bucket/a.csv?endpoint=http://127.0.0.1:1&access-key=a&secret-access-key=b'")
         .unwrap_err()
         .to_mysql_error();
-    assert_ne!(error.code, 8132, "{}", error.message);
+    if tidb_config_kerneltype::is_next_gen() {
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (8132, "Feature 'IMPORT INTO with local sort' is not supported when security enhanced mode is enabled")
+        );
+    } else {
+        assert_ne!(error.code, 8132, "{}", error.message);
+    }
 }
 
 /// Go testkit `zzprobe/e05.TestImportIntoPlannerHandoff`, captured with

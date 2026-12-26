@@ -87,9 +87,10 @@ impl KVReader {
         filename: &str,
         concurrency: usize,
         buf_size_per_conc: usize,
+        limiter: Option<Arc<tidb_lightning_membuf::Limiter>>,
     ) {
         self.byte_reader
-            .enable_concurrent_read(store, filename, concurrency, buf_size_per_conc);
+            .enable_concurrent_read(store, filename, concurrency, buf_size_per_conc, limiter);
     }
 
     /// Go `SwitchConcurrentMode`.

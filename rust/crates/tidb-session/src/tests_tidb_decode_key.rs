@@ -138,9 +138,9 @@ fn tidb_decode_key_uses_table_column_and_index_metadata() {
             &mut session,
             &format!("SELECT TIDB_DECODE_KEY('{}')", wrapped_hex(&key)),
         ),
-        format!(
-            r#"{{"handle":{{"a":"bbbb","b":"10","c":"2020-01-01 00:00:00"}},"table_id":{table_id}}}"#
-        )
+        // Go `DecodeHandleToDatumMap` leaves out a collated string column: the
+        // key holds only its sort key.
+        format!(r#"{{"handle":{{"b":"10","c":"2020-01-01 00:00:00"}},"table_id":{table_id}}}"#)
     );
     let (_, handle) = decode_record_key(&key).unwrap();
     let mut columns = handle.encoded_columns().unwrap();

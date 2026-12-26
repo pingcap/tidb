@@ -1208,6 +1208,20 @@ pub struct WatchResponse {
     pub cancel_reason: String,
 }
 
+impl WatchResponse {
+    /// clientv3 `WatchResponse.Err` of a canceled watch.
+    #[must_use]
+    pub fn cancel_error(&self) -> String {
+        if self.compact_revision != 0 {
+            "etcdserver: mvcc: required revision has been compacted".to_owned()
+        } else if self.cancel_reason.is_empty() {
+            "etcdserver: mvcc: required revision is a future revision".to_owned()
+        } else {
+            self.cancel_reason.clone()
+        }
+    }
+}
+
 /// What a watch has observed, for tests and for operators.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct EtcdWatchStats {

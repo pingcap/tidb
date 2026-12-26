@@ -804,6 +804,7 @@ pub fn query_visit_info(
     current_database: &str,
     ctx: &StmtContext,
 ) -> Result<Vec<crate::plan_builder::visit_info::VisitInfo>, DriverError> {
+    crate::privilege_check::check_select_into(query)?;
     // Planning raises warnings (a folded cast, a hint); this pass plans the
     // statement a second time, so its warnings must not reach the statement's.
     let _no_folding = tidb_expr::constant_fold::suspend_constant_folding();
@@ -853,11 +854,16 @@ fn query_visit_info_inner(
     let defaults = |database: &str, table: &str, column: &str| {
         hooks.field_default(ctx, database, table, column)
     };
+    let privilege_check = |visits: &[crate::plan_builder::visit_info::VisitInfo]| {
+        crate::privilege_check::check_sub_query_privilege(ctx, visits)
+    };
     let mut builder = PlanBuilder::new(&source, ctx, &plan_ids, &column_ids, session_zone.clone())
         .with_subquery_evaluator(&evaluator)
+        .with_sub_query_privilege_check(&privilege_check)
         .with_default_evaluator(&defaults);
     // Go `PlanBuilder.Init(sctx, ...)`: the session variables the build reads.
     builder.init_session_vars();
+    builder.flags.disable_subquery_preprocessing = hooks.no_execution();
     let node = tidb_resolve::NodeW::new(query.clone());
     builder
         .build_query_node(&node, false)
@@ -998,7 +1004,7 @@ pub fn cached_insert_expressions(
         let select = match physical {
             PhysicalPlan::Dml(root) => root
                 .select_plan
-                .as_deref()
+                .as_ref()
                 .and_then(PhysicalPlan::schema)
                 .zip(root.insert_select.as_ref()),
             _ => None,

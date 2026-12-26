@@ -226,12 +226,12 @@ fn check_worker_counters(worker: &HookWorker, expected: [u64; 6]) {
     let counters = &worker.counters;
     assert_eq!(
         [
-            counters.trigger_request.val(),
-            counters.on_pre_sched_event.val(),
-            counters.on_pre_sched_event_err.val(),
-            counters.on_pre_sched_event_delay.val(),
-            counters.on_sched_event.val(),
-            counters.on_sched_event_err.val(),
+            counters.trigger_request.get() as u64,
+            counters.on_pre_sched_event.get() as u64,
+            counters.on_pre_sched_event_err.get() as u64,
+            counters.on_pre_sched_event_delay.get() as u64,
+            counters.on_sched_event.get() as u64,
+            counters.on_sched_event_err.get() as u64,
         ],
         expected
     );

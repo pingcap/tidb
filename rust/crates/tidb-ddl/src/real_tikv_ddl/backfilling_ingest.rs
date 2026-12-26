@@ -84,12 +84,10 @@ pub(super) fn expected_ingest_worker_cnt(
         0.5
     } else if avg_row_size <= 500 {
         1.0
-    } else if avg_row_size <= 1000 {
-        2.0
-    } else if avg_row_size <= 3000 {
-        4.0
     } else {
-        8.0
+        // Each local ingest reader buffers a whole scan task, so the ratio
+        // stops at 2 to limit peak memory.
+        2.0
     };
     (
         ((concurrency as f64 * ratio) as usize).max(1),
@@ -101,7 +99,6 @@ pub(super) fn expected_ingest_worker_cnt(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn add_index_with_local_ingest<S: StoreClient>(
     opener: &Arc<TikvStorage<S>>,
-    timeout: Duration,
     backfiller: &dyn IndexBackfiller,
     sess_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
     reorg: &AddIndexReorg,
@@ -109,7 +106,7 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
     handle: &ReorgHandle,
     check_owner: &(dyn Fn() -> Result<(), String> + Sync),
     step_cancelled: &AtomicBool,
-    warnings: &mut Vec<(u16, String, i64)>,
+    row_count: &Arc<AtomicI64>,
 ) -> Result<ReorgResult, ClusterDdlError> {
     if !reorg_runnable(step_cancelled, check_owner)? {
         return Ok(ReorgResult::Interrupted);
@@ -127,7 +124,16 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
                 .ok_or_else(|| ClusterDdlError::backfill_message(format!("index info not found: {id}")))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let ctx = tidb_gocontext::Context::background();
+    // Go `addPhysicalTableIndex`: the job's ingest metrics live as long as its
+    // table's backfill.
+    struct RegisteredMetrics(i64, Arc<tidb_lightning_metric::Common>);
+    impl Drop for RegisteredMetrics {
+        fn drop(&mut self) {
+            tidb_metrics::ddl::unregister_lightning_common_metrics_for_ddl(self.0, &self.1);
+        }
+    }
+    let metrics = RegisteredMetrics(job.id, tidb_metrics::ddl::register_lightning_common_metrics_for_ddl(job.id));
+    let ctx = tidb_lightning_metric::with_common_metric(&tidb_gocontext::Context::background(), Arc::clone(&metrics.1));
     let backend = if tidb_config::config_tree::config::get_global_config()
         .store
         .0
@@ -135,6 +141,7 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
     {
         Some(
             create_local_backend(
+                &ctx,
                 opener.store().clone(),
                 job,
                 uniques.iter().any(|v| *v),
@@ -180,22 +187,20 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
         .with_checkpoint_manager_param(sess_pool, handle.physical_id)
         .build(backend.clone())
         .map_err(|e| ClusterDdlError::backfill(&e))?;
+    let collector = Arc::new(LocalRowCntCollector {
+        row_count: Arc::clone(row_count),
+        counter: crate::backfill_metrics::ingest_counter(reorg, handle.physical_id),
+        prev_physical_row_cnt: row_count.load(Ordering::SeqCst),
+        cur_physical_row_cnt: Mutex::new(0),
+    });
     // Go `NewLocalWorkerCtx`.
     let wctx = Arc::new(Context::new());
-    let scan = Arc::new(ScanContext {
-        opener: Arc::clone(opener),
-        timeout,
-        backfiller: backfiller.shared(),
-        reorg: Arc::new(reorg.clone()),
-        physical_id: handle.physical_id,
-        warnings: Arc::default(),
-        vardef,
-    });
     let result = (|| {
         let engines = bc.register(&reorg.index_ids, &uniques, &reorg.table)?;
+        let scan = ScanContext::of_reorg(backfiller.shared(), Arc::new(reorg.clone()), handle.physical_id, Arc::clone(&vardef))?;
         let pipe = new_add_index_ingest_pipeline(
             &wctx,
-            Arc::clone(&scan),
+            scan,
             Arc::clone(&bc),
             engines,
             job.id,
@@ -204,12 +209,12 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
             job.reorg_meta.clone(),
             avg_row_size,
             reorg.concurrency,
-            Arc::new(tidb_dxf_execute::NoopCollector),
-        );
+            Arc::clone(&collector) as Arc<dyn tidb_dxf_execute::Collector>,
+        )?;
         let result = execute_and_close_pipeline(
             &wctx,
             &pipe,
-            Some((job, &update_config, &scan.vardef)),
+            Some((job, &update_config, &vardef)),
             Some(&bc),
             avg_row_size,
             check_owner,
@@ -229,15 +234,19 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
         }
     })();
     wctx.cancel();
-    super::super::backfilling::merge_warnings(warnings, std::mem::take(&mut scan.warnings.lock().unwrap()));
-    let rows = bc.total_key_count();
+    // Go `indexWriteResultSink.collectResult`: once every result was written,
+    // the checkpoint's count is the partition's.
+    let total = bc.total_key_count();
+    if total > 0 && !matches!(result, Err(PipelineError::Interrupted)) {
+        collector.set_total(total);
+    }
+    let rows = row_count.load(Ordering::SeqCst);
     bc.close();
-    let close = backend.as_ref().map_or(Ok(()), |backend| backend.close());
+    if let Some(backend) = &backend {
+        backend.close();
+    }
     match result {
-        Ok(()) => {
-            close.map_err(|e| ClusterDdlError::backfill(&e))?;
-            Ok(ReorgResult::Done(rows))
-        }
+        Ok(()) => Ok(ReorgResult::Done(rows)),
         Err(PipelineError::Interrupted) => Ok(ReorgResult::Interrupted),
         Err(PipelineError::Sql(error)) => Ok(sql_failure(&error, rows)),
         Err(PipelineError::Storage(error)) => Err(error),
@@ -249,6 +258,36 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
         Err(PipelineError::Operator(error)) => Err(ClusterDdlError::backfill(&error)),
     }
 }
+/// Go `localRowCntCollector`: a local ingest's rows, counted into the job's
+/// while they are written.
+struct LocalRowCntCollector {
+    /// Go `reorgCtx`'s row count.
+    row_count: Arc<AtomicI64>,
+    counter: prometheus::Counter,
+    /// The rows of the physical tables before this one.
+    prev_physical_row_cnt: i64,
+    cur_physical_row_cnt: Mutex<i64>,
+}
+
+impl LocalRowCntCollector {
+    /// Go `localRowCntCollector.SetTotal`.
+    fn set_total(&self, total: i64) {
+        self.row_count.store(self.prev_physical_row_cnt + total, Ordering::SeqCst);
+    }
+}
+
+impl tidb_dxf_execute::Collector for LocalRowCntCollector {
+    fn accepted(&self, _: i64) {}
+
+    fn processed(&self, _: i64, rows: i64) {
+        let mut current = self.cur_physical_row_cnt.lock().unwrap();
+        *current += rows;
+        self.row_count.store(self.prev_physical_row_cnt + *current, Ordering::SeqCst);
+        drop(current);
+        self.counter.inc_by(rows as f64);
+    }
+}
+
 /// Go `readIndexStepExecutor.ResourceModified` and the tuning half of
 /// `adjustWorkerCntAndMaxWriteSpeed`: the pipeline's reader and writer pools
 /// take the worker counts `concurrency` calls for.
@@ -431,11 +470,12 @@ mod tests {
             (10, 0, false, 5, 7),
             (40, 0, false, 16, 16),
             (1, 0, false, 1, 2),
-            (10, 100, false, 5, 10),
-            (10, 300, false, 10, 10),
-            (10, 600, false, 20, 10),
-            (10, 2000, false, 40, 10),
-            (10, 5000, false, 80, 10),
+            (10, 200, false, 5, 10),
+            (10, 201, false, 10, 10),
+            (10, 500, false, 10, 10),
+            (10, 501, false, 20, 10),
+            (10, 2000, false, 20, 10),
+            (10, 5000, false, 20, 10),
         ] {
             assert_eq!(
                 expected_ingest_worker_cnt(concurrency, size, global),

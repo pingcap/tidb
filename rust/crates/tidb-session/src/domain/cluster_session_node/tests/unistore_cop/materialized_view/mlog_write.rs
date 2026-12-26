@@ -804,6 +804,14 @@ fn ddl_test_kit(stack: &UnistoreClusterStack) -> Session {
 
 const MLOG_ROWS: &str = "select id, tracked, `_MLOG$_DML_TYPE`, `_MLOG$_OLD_NEW` from `$mlog$t`";
 
+/// Go `disableMDLForExistingMLogTest`: "Model a legacy installation whose
+/// MLogs already exist with MDL disabled."
+fn disable_mdl_for_existing_mlog_test() -> RestoreMdl {
+    let restore = RestoreMdl(tidb_vardef::is_mdl_enabled(false));
+    tidb_vardef::set_enable_mdl(false);
+    restore
+}
+
 #[test]
 fn test_m_log_online_ddl_add_untracked_column() {
     // Go `skipMLogTestRequiringMDLDisabled`: "MDL is always enabled and read only in nextgen".
@@ -814,11 +822,11 @@ fn test_m_log_online_ddl_add_untracked_column() {
     must_exec_all(&mut tk, &[
         "use test",
         "set tidb_mview_enable = on",
-        "set @@global.tidb_enable_metadata_lock=0",
         "create table t (id int primary key, tracked int, untracked int)",
         "create materialized view log on t (id, tracked)",
-        "insert into t values (1, 10, 100)",
     ]);
+    let _restore = disable_mdl_for_existing_mlog_test();
+    must_exec_all(&mut tk, &["insert into t values (1, 10, 100)"]);
     exec_as_mview_maintenance(&mut tk, "delete from `$mlog$t`");
     let mut ctrl = start_ddl_paused_at_failpoint(ddl_test_kit(&stack), ADD_COLUMN_STATE_WRITE_REORG_FAILPOINT, "alter table t add column c_new int default 0 after id");
     ctrl.wait_until_paused("add-column write-reorg");
@@ -841,10 +849,10 @@ fn test_m_log_add_column_rejects_non_public_base_column() {
     must_exec_all(&mut tk, &[
         "use test",
         "set tidb_mview_enable = on",
-        "set @@global.tidb_enable_metadata_lock=0",
         "create table t (id int primary key, tracked int)",
         "create materialized view log on t (id)",
     ]);
+    let _restore = disable_mdl_for_existing_mlog_test();
     let mut ctrl = start_ddl_paused_at_failpoint(ddl_test_kit(&stack), ADD_COLUMN_STATE_WRITE_REORG_FAILPOINT, "alter table t add column added int default 0");
     ctrl.wait_until_paused("base-table add-column write-reorg");
     // "The base column is non-public while ADD COLUMN is paused, so the mlog
@@ -870,11 +878,13 @@ fn test_m_log_online_ddl_add_tracked_column() {
     must_exec_all(&mut tk, &[
         "use test",
         "set tidb_mview_enable = on",
-        "set @@global.tidb_enable_metadata_lock=0",
         "create table t (id int primary key, tracked int, added int, untracked int)",
         "create materialized view log on t (id, tracked)",
-        "insert into t values (1, 10, 100, 1000)",
+        "create table t_drop_race (id int primary key, tracked int, added int)",
+        "create materialized view log on t_drop_race (id)",
     ]);
+    let _restore = disable_mdl_for_existing_mlog_test();
+    must_exec_all(&mut tk, &["insert into t values (1, 10, 100, 1000)"]);
     exec_as_mview_maintenance(&mut tk, "delete from `$mlog$t`");
     let mut ctrl = start_ddl_paused_at_failpoint(ddl_test_kit(&stack), ADD_COLUMN_STATE_WRITE_REORG_FAILPOINT, "alter materialized view log on t add column (added)");
     ctrl.wait_until_paused("mlog add-column write-reorg");
@@ -893,10 +903,6 @@ fn test_m_log_online_ddl_add_tracked_column() {
         vec!["1 11 100 U -1", "1 11 101 U 1"]
     );
 
-    must_exec_all(&mut tk, &[
-        "create table t_drop_race (id int primary key, tracked int, added int)",
-        "create materialized view log on t_drop_race (id)",
-    ]);
     let mut ctrl2 = start_ddl_paused_at_failpoint(ddl_test_kit(&stack), ADD_COLUMN_STATE_WRITE_REORG_FAILPOINT, "alter materialized view log on t_drop_race add column (added)");
     ctrl2.wait_until_paused("mlog add-column write-reorg before base drop");
     let mut tk_drop = ddl_test_kit(&stack);
@@ -926,11 +932,11 @@ fn test_m_log_online_ddl_drop_untracked_column() {
     must_exec_all(&mut tk, &[
         "use test",
         "set tidb_mview_enable = on",
-        "set @@global.tidb_enable_metadata_lock=0",
         "create table t (id int primary key, to_drop int, tracked int)",
         "create materialized view log on t (id, tracked)",
-        "insert into t values (1, 100, 10)",
     ]);
+    let _restore = disable_mdl_for_existing_mlog_test();
+    must_exec_all(&mut tk, &["insert into t values (1, 100, 10)"]);
     exec_as_mview_maintenance(&mut tk, "delete from `$mlog$t`");
     let mut ctrl = start_ddl_paused_at_failpoint(ddl_test_kit(&stack), DROP_COLUMN_STATE_WRITE_ONLY_FAILPOINT, "alter table t drop column to_drop");
     ctrl.wait_until_paused("drop-untracked-column write-only");

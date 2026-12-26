@@ -135,15 +135,13 @@ impl fmt::Display for MetaError {
             };
         }
         match self {
-            Self::InvalidFieldInteger { value, failure, .. } => write!(
-                formatter,
-                "strconv.Atoi: parsing {}: {}",
-                tidb_go_strconv::quote_bytes(value),
-                match failure {
-                    IntegerParseFailure::Syntax => "invalid syntax",
-                    IntegerParseFailure::Range => "value out of range",
-                }
-            ),
+            Self::InvalidFieldInteger { value, failure, .. } => {
+                let reason = match failure {
+                    IntegerParseFailure::Syntax => tidb_go_strconv::ERR_SYNTAX,
+                    IntegerParseFailure::Range => tidb_go_strconv::ERR_RANGE,
+                };
+                formatter.write_str(&tidb_go_strconv::num_error_text("Atoi", value, reason))
+            }
             Self::InvalidUnsignedIntValue => {
                 formatter.write_str("invalid meta unsigned integer value")
             }

@@ -673,6 +673,12 @@ pub const TIDB_BACK_OFF_WEIGHT: &str = "tidb_backoff_weight";
 /// TiDBDDLReorgWorkerCount defines the count of ddl reorg workers.
 /// Go `TiDBDDLReorgWorkerCount`.
 pub const TIDB_DDL_REORG_WORKER_COUNT: &str = "tidb_ddl_reorg_worker_cnt";
+/// TiDBDDLReorgTaskConcurrencyLimit raises the number of concurrent DDL reorg jobs.
+/// Go `TiDBDDLReorgTaskConcurrencyLimit`.
+pub const TIDB_DDL_REORG_TASK_CONCURRENCY_LIMIT: &str = "tidb_ddl_reorg_task_concurrency_limit";
+/// TiDBDXFTaskConcurrencyLimit raises the number of concurrent DXF tasks of all types.
+/// Go `TiDBDXFTaskConcurrencyLimit`.
+pub const TIDB_DXF_TASK_CONCURRENCY_LIMIT: &str = "tidb_dxf_task_concurrency_limit";
 /// TiDBDDLFlashbackConcurrency defines the count of ddl flashback workers.
 /// Go `TiDBDDLFlashbackConcurrency`.
 pub const TIDB_DDL_FLASHBACK_CONCURRENCY: &str = "tidb_ddl_flashback_concurrency";
@@ -1426,6 +1432,9 @@ pub const TIDB_DDL_ENABLE_FAST_REORG: &str = "tidb_ddl_enable_fast_reorg";
 /// TiDBDDLDiskQuota used to set disk quota for lightning add index.
 /// Go `TiDBDDLDiskQuota`.
 pub const TIDB_DDL_DISK_QUOTA: &str = "tidb_ddl_disk_quota";
+/// TiDBCloudStorageAllowedEndpoints extends the built-in endpoints for IMPORT INTO and LOAD DATA.
+/// Go `TiDBCloudStorageAllowedEndpoints`.
+pub const TIDB_CLOUD_STORAGE_ALLOWED_ENDPOINTS: &str = "tidb_cloud_storage_allowed_endpoints";
 /// TiDBCloudStorageURI used to set a cloud storage uri for ddl add index and import into.
 /// Go `TiDBCloudStorageURI`.
 pub const TIDB_CLOUD_STORAGE_URI: &str = "tidb_cloud_storage_uri";
@@ -1681,56 +1690,6 @@ pub const TIDB_INDEX_LOOK_UP_PUSH_DOWN_POLICY: &str = "tidb_index_lookup_pushdow
 /// TiDBEnableConnectionEventLog controls whether to log connection events.
 /// Go `TiDBEnableConnectionEventLog`.
 pub const TIDB_ENABLE_CONNECTION_EVENT_LOG: &str = "tidb_enable_connection_event_log";
-/// Go `DefHostname`.
-pub const DEF_HOSTNAME: &str = "localhost";
-/// Go `DefAutoAnalyzeStartTime`.
-pub const DEF_AUTO_ANALYZE_START_TIME: &str = "00:00 +0000";
-/// Go `DefAutoAnalyzeEndTime`.
-pub const DEF_AUTO_ANALYZE_END_TIME: &str = "23:59 +0000";
-/// Go `DefTiDBTraceEvent`.
-pub const DEF_TIDB_TRACE_EVENT: &str = "";
-/// Go `DefBlockEncryptionMode`.
-pub const DEF_BLOCK_ENCRYPTION_MODE: &str = "aes-128-ecb";
-/// Go `DefTiDBMPPStoreFailTTL`.
-pub const DEF_TIDB_MPP_STORE_FAIL_TTL: &str = "0s";
-/// Go `DefTiDBEvolvePlanTaskStartTime`.
-pub const DEF_TIDB_EVOLVE_PLAN_TASK_START_TIME: &str = "00:00 +0000";
-/// Go `DefTiDBEvolvePlanTaskEndTime`.
-pub const DEF_TIDB_EVOLVE_PLAN_TASK_END_TIME: &str = "23:59 +0000";
-/// Go `DefTiDBPartitionPruneMode`.
-pub const DEF_TIDB_PARTITION_PRUNE_MODE: &str = "dynamic";
-/// Go `DefTimestamp`.
-pub const DEF_TIMESTAMP: &str = "0";
-/// Go `DefTiDBAnalyzeColumnOptions`.
-pub const DEF_TIDB_ANALYZE_COLUMN_OPTIONS: &str = "ALL";
-/// Go `DefTiDBMemOOMAction`.
-pub const DEF_TIDB_MEM_OOM_ACTION: &str = "CANCEL";
-/// Go `DefTiDBOptPartialOrderedIndexForTopN`.
-pub const DEF_TIDB_OPT_PARTIAL_ORDERED_INDEX_FOR_TOP_N: &str = "DISABLE";
-/// Go `DefTiDBTTLJobScheduleWindowStartTime`.
-pub const DEF_TIDB_TTL_JOB_SCHEDULE_WINDOW_START_TIME: &str = "00:00 +0000";
-/// Go `DefTiDBTTLJobScheduleWindowEndTime`.
-pub const DEF_TIDB_TTL_JOB_SCHEDULE_WINDOW_END_TIME: &str = "23:59 +0000";
-/// Go `DefAuthenticationLDAPSASLAuthMethodName`.
-pub const DEF_AUTHENTICATION_LDAPSASL_AUTH_METHOD_NAME: &str = "SCRAM-SHA-1";
-/// Go `DefAuthenticationLDAPSASLUserSearchAttr`.
-pub const DEF_AUTHENTICATION_LDAPSASL_USER_SEARCH_ATTR: &str = "uid";
-/// Go `DefAuthenticationLDAPSimpleAuthMethodName`.
-pub const DEF_AUTHENTICATION_LDAP_SIMPLE_AUTH_METHOD_NAME: &str = "SIMPLE";
-/// Go `DefAuthenticationLDAPSimpleUserSearchAttr`.
-pub const DEF_AUTHENTICATION_LDAP_SIMPLE_USER_SEARCH_ATTR: &str = "uid";
-/// Go `DefRuntimeFilterType`.
-pub const DEF_RUNTIME_FILTER_TYPE: &str = "IN";
-/// Go `DefRuntimeFilterMode`.
-pub const DEF_RUNTIME_FILTER_MODE: &str = "OFF";
-/// Go `DefTiDBDMLType`.
-pub const DEF_TIDB_DML_TYPE: &str = "STANDARD";
-/// Go `DefDefaultWeekFormat`.
-pub const DEF_DEFAULT_WEEK_FORMAT: &str = "0";
-/// Go `DefTiDBMemArbitratorQueryReservedText`.
-pub const DEF_TIDB_MEM_ARBITRATOR_QUERY_RESERVED_TEXT: &str = "0";
-/// Go `DefTiDBMemArbitratorWaitAverse`.
-pub const DEF_TIDB_MEM_ARBITRATOR_WAIT_AVERSE: &str = "0";
 /// OptObjectiveDeterminate is a possible value for TiDBOptObjective.
 /// Go `OptObjectiveDeterminate`.
 pub const OPT_OBJECTIVE_DETERMINATE: &str = "determinate";

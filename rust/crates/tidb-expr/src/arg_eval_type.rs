@@ -68,6 +68,10 @@ pub(crate) fn eval_int(v: &Datum) -> Result<Option<i64>, EvalError> {
         Datum::Null => Ok(None),
         Datum::Int(value) => Ok(Some(*value)),
         Datum::UInt(value) => Ok(Some(*value as i64)),
+        // A BIT column's integer is its bits (Go `Column.EvalInt`).
+        Datum::Bit(bits) => Ok(Some(
+            bits.as_bytes().iter().fold(0, |value, &byte| value << 8 | i64::from(byte)),
+        )),
         // The build declared this position `types.ETInt`, so nothing else
         // can arrive unless the signature was reached without its build.
         // Refuse loudly instead of re-deriving the cast here: a silent NULL

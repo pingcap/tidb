@@ -13,11 +13,12 @@
 // limitations under the License.
 
 use std::any::Any;
+use std::borrow::Cow;
 use hashbrown::HashSet;
 
 use tidb_ast::{
-    DmlStmt, Expr, Hint, HintKind, HintTable, IndexHint, IndexHintKind, IndexHintScope,
-    LeadingElement, QueryStmt, SetOprStmt, SetOprTermBody, Stmt, TableRef, Visitable as _, Visitor,
+    DmlStmt, Expr, Hint, HintKind, HintList, HintTable, IndexHint, IndexHintKind, IndexHintScope,
+    LeadingElement, QueryStmt, SetOprTermBody, Stmt, TableRef, Visitable as _, Visitor,
 };
 
 use crate::{generate_qb_name, HintWarning, NodeType, QBHintHandler};
@@ -173,67 +174,71 @@ pub fn bind_hint(statement: &mut Stmt, hints: &HintsSet) {
 
 /// Go `ExtractTableHintsFromStmtNode`.
 pub fn extract_table_hints_from_stmt_node(statement: &Stmt) -> (Vec<Hint>, Vec<HintWarning>) {
-    let mut warnings = Vec::new();
-    let hints = match statement {
-        Stmt::Query(query) => extract_query_hints(query),
-        Stmt::Dml(dml) => extract_dml_hints(dml, &mut warnings),
-        _ => Vec::new(),
-    };
-    (hints, warnings)
+    (stmt_node_table_hints(statement).to_vec(), check_insert_stmt_hint_duplicated(statement))
 }
 
-fn extract_query_hints(query: &QueryStmt) -> Vec<Hint> {
-    match query {
-        QueryStmt::Select(select) => select.hints.to_vec(),
-        QueryStmt::SetOpr(set_operation) => extract_set_operation_hints(set_operation),
+/// The hints of Go `ExtractTableHintsFromStmtNode`: a single block's own list,
+/// and a joined one only when another block has hints to add.
+pub fn stmt_node_table_hints(statement: &Stmt) -> Cow<'_, HintList> {
+    let dml = match statement {
+        Stmt::Query(query) => return query_table_hints(query),
+        Stmt::Dml(dml) => dml,
+        _ => return Cow::Owned(HintList::default()),
+    };
+    match &**dml {
+        DmlStmt::Update(update) => Cow::Borrowed(&update.hints),
+        DmlStmt::Delete(delete) => Cow::Borrowed(&delete.hints),
+        // Go supports statement-level hints in the sub-select:
+        // `insert into t select /* ... */ ...`.
+        DmlStmt::Insert(insert) => {
+            let source = insert.source.as_deref().map(query_table_hints).unwrap_or_default();
+            if !source.iter().any(is_stmt_hint) {
+                return Cow::Borrowed(&insert.hints);
+            }
+            let mut result = insert.hints.to_vec();
+            result.extend(source.iter().filter(|hint| is_stmt_hint(hint)).cloned());
+            Cow::Owned(result.into())
+        }
+        _ => Cow::Owned(HintList::default()),
     }
 }
 
-fn extract_set_operation_hints(set_operation: &SetOprStmt) -> Vec<Hint> {
-    let mut result = Vec::new();
-    for term in &set_operation.terms {
-        match &term.body {
-            SetOprTermBody::Select(select) => result.extend(select.hints.to_vec()),
-            SetOprTermBody::Nested(nested) => {
-                result.extend(extract_set_operation_hints(nested));
-            }
-        }
+fn query_table_hints(query: &QueryStmt) -> Cow<'_, HintList> {
+    let set_operation = match query {
+        QueryStmt::Select(select) => return Cow::Borrowed(&select.hints),
+        QueryStmt::SetOpr(set_operation) => set_operation,
+    };
+    let mut blocks = set_operation.terms.iter().filter_map(|term| match &term.body {
+        // A term in parentheses is Go's `SetOprSelectList`, no statement node.
+        SetOprTermBody::Select(select) if !term.in_braces => Some(&select.hints),
+        _ => None,
+    });
+    let Some(first) = blocks.find(|hints| !hints.is_empty()) else {
+        return Cow::Owned(HintList::default());
+    };
+    let mut result = Cow::Borrowed(first);
+    for hints in blocks.filter(|hints| !hints.is_empty()) {
+        let joined: Vec<Hint> = result.iter().chain(hints).cloned().collect();
+        result = Cow::Owned(joined.into());
     }
     result
 }
 
-fn extract_dml_hints(statement: &DmlStmt, warnings: &mut Vec<HintWarning>) -> Vec<Hint> {
-    match statement {
-        DmlStmt::Update(update) => update.hints.to_vec(),
-        DmlStmt::Delete(delete) => delete.hints.to_vec(),
-        DmlStmt::Insert(insert) => {
-            let mut result = insert.hints.to_vec();
-            let source_hints = insert
-                .source
-                .as_deref()
-                .map(extract_query_hints)
-                .unwrap_or_default();
-            if let Some(outer) = insert
-                .hints
-                .iter()
-                .find(|hint| hint.lower_name() == "memory_quota")
-            {
-                if let Some(inner) = source_hints
-                    .iter()
-                    .find(|hint| hint.lower_name() == outer.lower_name())
-                {
-                    warnings.push(HintWarning::err_warn_conflicting_hint(format!(
-                        "{}(`{}`)",
-                        inner.written_name(),
-                        hint_scalar_value(inner)
-                    )));
-                }
-            }
-            result.extend(source_hints.into_iter().filter(is_stmt_hint));
-            result
-        }
-        _ => Vec::new(),
-    }
+/// Go `checkInsertStmtHintDuplicated`: a `MEMORY_QUOTA` hint both the INSERT
+/// and its source write.
+pub fn check_insert_stmt_hint_duplicated(statement: &Stmt) -> Vec<HintWarning> {
+    let Stmt::Dml(dml) = statement else { return Vec::new() };
+    let DmlStmt::Insert(insert) = &**dml else { return Vec::new() };
+    let memory_quota = |hints: &[Hint]| hints.iter().find(|hint| hint.lower_name() == "memory_quota").cloned();
+    let Some(source) = insert.source.as_deref().filter(|_| memory_quota(&insert.hints).is_some()) else {
+        return Vec::new();
+    };
+    memory_quota(&query_table_hints(source))
+        .map(|inner| {
+            HintWarning::err_warn_conflicting_hint(format!("{}(`{}`)", inner.written_name(), hint_scalar_value(&inner)))
+        })
+        .into_iter()
+        .collect()
 }
 
 fn hint_scalar_value(hint: &Hint) -> String {
@@ -268,9 +273,9 @@ pub fn contain_table_hint_in_stmt_node(statement: &Stmt, hint_name: &str) -> boo
     let query_contains = |query: &QueryStmt| match query {
         QueryStmt::Select(select) => contains(&select.hints),
         QueryStmt::SetOpr(set) => set.terms.iter().any(|term| match &term.body {
-            SetOprTermBody::Select(select) => contains(&select.hints),
-            // Go sees a nested SetOprSelectList here. Only statement nodes
-            // participate in ContainTableHintInStmtNode.
+            // Go sees a SetOprSelectList for a term in parentheses. Only
+            // statement nodes participate in ContainTableHintInStmtNode.
+            SetOprTermBody::Select(select) => !term.in_braces && contains(&select.hints),
             SetOprTermBody::Nested(_) => false,
         }),
     };

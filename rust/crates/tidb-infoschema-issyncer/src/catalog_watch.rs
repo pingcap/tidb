@@ -156,6 +156,13 @@ pub struct InfoCache {
     publish_hook: RwLock<Option<PublishHook>>,
 }
 
+/// Go `InfoCache.GetLatest`'s counters. A schema is always published here,
+/// so every read is a hit.
+fn count_get_latest() {
+    tidb_metrics::domain::INFOCACHE_GET_LATEST.inc();
+    tidb_metrics::domain::INFOCACHE_HIT_LATEST.inc();
+}
+
 impl std::fmt::Debug for InfoCache {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -424,6 +431,7 @@ impl InfoCache {
     /// Lends the index view of [`Self::get_latest`], without a copy of a v2
     /// schema or a count on the view every session shares.
     pub fn read_latest_index_schema(&self, read: &mut dyn FnMut(&Arc<tidb_infoschema::table_source::LatestIndexSchema>)) {
+        count_get_latest();
         read(self.published.load().latest_index_schema());
     }
 
@@ -437,6 +445,7 @@ impl InfoCache {
     /// Go `InfoCache.GetLatest`: the `InfoSchema` in force now.
     #[must_use]
     pub fn get_latest(&self) -> Arc<SessionExtendedInfoSchema> {
+        count_get_latest();
         let schema = self.published.load();
         if schema.is_v2() {
             Arc::new((**schema).clone())
@@ -455,6 +464,7 @@ impl InfoCache {
         capacity: usize,
     ) -> Result<Arc<SessionExtendedInfoSchema>, tidb_infoschema::cluster_catalog::ClusterCatalogError>
     {
+        let _total = tidb_metrics::domain::LOAD_SCHEMA_DURATION_TOTAL.start_timer();
         let version = crate::catalog_reload::get_schema_version_with_non_empty_diff(snapshot)?;
         let start_ts = snapshot.start_ts();
         let mut schema_ts = if version > 0 { snapshot.schema_commit_ts(version).unwrap_or(0) } else { 0 };
@@ -617,6 +627,7 @@ impl InfoCache {
         tidb_infoschema::cluster_catalog::ClusterCatalogError,
     > {
         use crate::catalog_reload::ReloadedCatalog;
+        let _total = tidb_metrics::domain::LOAD_SCHEMA_DURATION_TOTAL.start_timer();
         let version = crate::catalog_reload::get_schema_version_with_non_empty_diff(snapshot)?;
         let use_v2 = tidb_vardef::SCHEMA_CACHE_SIZE.load(Ordering::SeqCst) > 0;
         if current.uses_infoschema_v2() == use_v2 && version == current.schema_meta_version() {
@@ -953,7 +964,7 @@ impl Syncer {
         let worker_stats = Arc::clone(&stats);
         let worker = tidb_goruntime::go::Builder::new()
             .name("catalog-reloader".to_owned())
-            .spawn(move || {
+            .spawn(tidb_util::misc::recovered_or_quit("domain", "SyncLoop", move || {
                 let (lock, condvar) = &*worker_signal;
                 loop {
                     // Waiting on the condvar rather than sleeping is what makes
@@ -995,7 +1006,7 @@ impl Syncer {
                     *count.lock().unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
                     waiting.notify_all();
                 }
-            })
+            }))
             .map_err(|error| CatalogReloadError::Spawn(error.to_string()))?;
         Ok(Self {
             signal,

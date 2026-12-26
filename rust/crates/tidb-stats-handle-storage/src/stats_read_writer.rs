@@ -170,10 +170,7 @@ pub fn handle_slow_stats_saving(
     logger.warn(
         "Update stats cache is too slow",
         &[
-            Field::new(
-                "duration",
-                Value::Duration(i64::try_from(elapsed.as_nanos()).unwrap_or(i64::MAX)),
-            ),
+            Field::duration("duration", elapsed),
             Field::new("physicalID", Value::I64(table_id)),
         ],
     );

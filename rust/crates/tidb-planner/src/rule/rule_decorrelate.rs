@@ -360,7 +360,7 @@ impl DecorrelateSolver {
                 }
             }
             LogicalPlan::Aggregation(mut aggregation) => {
-                match Self::pull_up_aggregation(&mut apply, &outer_schema, &mut aggregation)? {
+                match Self::pull_up_aggregation(ctx, &mut apply, &outer_schema, &mut aggregation)? {
                     PullUpAggregation::NotFired => {}
                     PullUpAggregation::Above => {
                         let optimized =
@@ -542,14 +542,8 @@ impl DecorrelateSolver {
     ///
     /// Both leave the apply uncorrelated, so the recursion converts it to a
     /// join.
-    ///
-    /// # Narrowing
-    ///
-    /// Go's `aggDefaultValueMap` arm (a scalar `COUNT`/`BIT_AND`/`BIT_OR`/
-    /// `BIT_XOR` aggregation) needs the `ifnull`/HAVING projections and is not
-    /// ported, so step 2 is skipped when a default value would apply. The
-    /// apply simply stays correlated, which is a valid plan.
     fn pull_up_aggregation(
+        ctx: &RuleContext<'_>,
         apply: &mut LogicalApply,
         outer_schema: &Schema,
         aggregation: &mut LogicalAggregation,
@@ -564,7 +558,7 @@ impl DecorrelateSolver {
             .and_then(LogicalPlan::schema)
             .cloned()
             .unwrap_or_default();
-        if apply.can_pull_up_agg(outer_schema) && aggregation.can_pull_up(&child_schema) {
+        if apply.can_pull_up_agg(outer_schema) && aggregation.can_pull_up(ctx.builder, &child_schema) {
             let Some(agg_child) = aggregation.base.children().first().cloned() else {
                 return Ok(PullUpAggregation::NotFired);
             };
@@ -1060,7 +1054,7 @@ fn skip_decorrelate_projection_for_left_outer_apply(
             expr,
             &inner_schema,
             true,
-            &tidb_exprctx::NoColumns,
+            false,
             &opts,
         ) {
             Ok(Expression::Constant(constant)) => {

@@ -221,6 +221,7 @@ pub fn is_unfoldable_function(name: &str) -> bool {
                 | "connection_id"
                 | "row_count"
                 | "version"
+                | "version_with_update"
                 | "tidb_version"
                 | "tidb_decode_sql_digests"
                 | "nextval"
@@ -327,6 +328,10 @@ pub(super) struct ScalarFunctionExtra {
         crate::builtin_ext::BuiltinFuncCache<crate::like::CompiledIlikePattern>,
     /// Go `ScalarFunction.source`, set by `SubstituteSources.Set`.
     pub(super) substitute_source: Option<crate::substitute_source::SubstituteSourceRef>,
+    /// What `constant_fold::fold_value` made of this function over other
+    /// functions: its constant value, or `Some(None)` when it has none. A
+    /// function built over this one reads it instead of folding it again.
+    pub(super) folded_value: Option<Option<Datum>>,
 }
 
 impl ScalarFunctionExtra {
@@ -345,6 +350,7 @@ impl ScalarFunctionExtra {
     }
 
     fn invalidate_cached_arguments(&mut self) {
+        self.folded_value = None;
         self.in_cache = None;
         self.in_string_hash_set = None;
         self.in_string_non_const_args.clear();
@@ -764,7 +770,8 @@ impl ScalarFunction {
         // Go `newBaseBuiltinFuncWithFieldType`: the signature's charset and
         // collation are the wire type's.
         let mut info = CollationInfo::default();
-        info.set_charset_and_collation(ret_type.charset_name(), ret_type.collation_name());
+        let (charset, collation_name) = ret_type.charset_and_collation();
+        info.set_charset_and_collation(charset, collation_name);
         info.set_coercibility(collation.coer);
         Ok(Self::of_function(
             CiString::new(format!("sig_{:?}", builtin.signature())),
@@ -1134,6 +1141,9 @@ impl ScalarFunction {
     /// keys.
     pub fn clean_hash_code(&mut self) {
         self.hashcode = std::sync::OnceLock::new();
+        if let Some(extra) = self.extra.get_mut() {
+            extra.folded_value = None;
+        }
     }
 
     /// Go `ConstLevel`.
@@ -1679,39 +1689,10 @@ impl ScalarFunction {
         } else {
             std::cmp::Ordering::Less
         };
-        // Go casts every argument to DECIMAL at that argument's
-        // OWN decimal (integers at 0), returns the winner raw,
-        // and folds a fully-constant call to the return type's
-        // max-argument scale. The per-argument decimals and the
-        // constness are what the chunk evaluator knows that the
-        // values alone cannot say.
-        let arg_decimals: Vec<i64> = self
-            .args
-            .iter()
-            .map(|a| {
-                a.static_type()
-                    .map_or(tidb_datatype::UNSPECIFIED_LENGTH, |ft| {
-                        // Go `WrapWithCastAsDecimal` pins integer
-                        // arguments to scale 0 regardless of the
-                        // field type's own (often unspecified) value.
-                        if ft.eval_type() == tidb_datatype::EvalType::Int {
-                            0
-                        } else {
-                            ft.decimal()
-                        }
-                    })
-            })
-            .collect();
-        let all_constant = self
-            .args
-            .iter()
-            .all(|a| a.const_level() == crate::expression::ConstLevel::STRICT);
         crate::builtin_ext::extremum_with_signature(
             vals,
             want,
             self.extremum_signature(),
-            &arg_decimals,
-            all_constant,
             collation,
             ctx,
         )

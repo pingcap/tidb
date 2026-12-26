@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 
-use chrono::{DateTime, FixedOffset, TimeZone, Timelike};
+use chrono::{DateTime, FixedOffset, TimeZone};
 use serde_derive::{Deserialize, Serialize};
 
 use super::codec::{hex_encode, key_hex_str_to_raw_key, query_escape, raw_key_to_key_hex_str};
@@ -57,30 +57,9 @@ impl Time {
         self.0 == go_zero_time()
     }
 
-    /// Go `time.RFC3339Nano`: trailing fractional zeros are trimmed and a zero
-    /// offset is written as `Z`.
+    /// Go `Time.Format(time.RFC3339Nano)`.
     pub fn format_rfc3339_nano(&self) -> String {
-        let time = self.0;
-        let mut out = time.format("%Y-%m-%dT%H:%M:%S").to_string();
-        let nanos = time.nanosecond() % 1_000_000_000;
-        if nanos != 0 {
-            let fraction = format!("{nanos:09}");
-            out.push('.');
-            out.push_str(fraction.trim_end_matches('0'));
-        }
-        let offset = time.offset().local_minus_utc();
-        if offset == 0 {
-            out.push('Z');
-        } else {
-            let sign = if offset < 0 { '-' } else { '+' };
-            let offset = offset.abs();
-            out.push_str(&format!(
-                "{sign}{:02}:{:02}",
-                offset / 3600,
-                (offset % 3600) / 60
-            ));
-        }
-        out
+        crate::util::format_rfc3339_nano(&self.0)
     }
 }
 
@@ -1403,10 +1382,10 @@ pub struct UpdateAffinityGroupPeersRequest {
 // Go `encoding/json` for `[]byte`: standard base64 text; `null` decodes to
 // an empty key.
 mod go_bytes {
-    use super::super::codec::{base64_decode, base64_encode};
+    use crate::util::base64::{decode_string, encode_to_string};
 
     pub fn serialize<S: serde::Serializer>(value: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&base64_encode(value))
+        serializer.serialize_str(&encode_to_string(value))
     }
 
     pub fn deserialize<'de, D: serde::Deserializer<'de>>(
@@ -1414,7 +1393,7 @@ mod go_bytes {
     ) -> Result<Vec<u8>, D::Error> {
         match <Option<String> as serde::Deserialize>::deserialize(deserializer)? {
             None => Ok(Vec::new()),
-            Some(text) => base64_decode(&text).map_err(serde::de::Error::custom),
+            Some(text) => decode_string(&text).map_err(serde::de::Error::custom),
         }
     }
 }
@@ -1425,7 +1404,7 @@ mod go_bytes {
 mod pb_json {
     use serde_derive::{Deserialize, Serialize};
 
-    use super::super::codec::{base64_decode, base64_encode};
+    use crate::util::base64::{decode_string, encode_to_string};
     use super::{is_zero_u64, pdpb};
     use crate::proto::encryptionpb;
 
@@ -1627,7 +1606,7 @@ mod pb_json {
     }
 
     pub(super) mod opt_encryption_meta {
-        use super::{base64_decode, base64_encode, encryptionpb, EncryptionMetaJson};
+        use super::{decode_string, encode_to_string, encryptionpb, EncryptionMetaJson};
 
         pub fn serialize<S: serde::Serializer>(
             value: &Option<encryptionpb::EncryptionMeta>,
@@ -1635,7 +1614,7 @@ mod pb_json {
         ) -> Result<S::Ok, S::Error> {
             let value = value.as_ref().map(|meta| EncryptionMetaJson {
                 key_id: meta.key_id,
-                iv: base64_encode(&meta.iv),
+                iv: encode_to_string(&meta.iv),
             });
             serde::Serialize::serialize(&value, serializer)
         }
@@ -1650,7 +1629,7 @@ mod pb_json {
                     let mut meta = encryptionpb::EncryptionMeta::default();
                     meta.key_id = json.key_id;
                     meta.iv =
-                        base64_decode(&json.iv).map_err(<D::Error as serde::de::Error>::custom)?;
+                        decode_string(&json.iv).map_err(<D::Error as serde::de::Error>::custom)?;
                     Ok(meta)
                 })
                 .transpose()

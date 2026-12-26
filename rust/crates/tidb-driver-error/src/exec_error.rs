@@ -85,6 +85,16 @@ impl From<tidb_terror::TerrorError> for ExecError {
     }
 }
 
+impl From<tidb_table::column::CastError> for ExecError {
+    #[cold]
+    fn from(error: tidb_table::column::CastError) -> Self {
+        match error {
+            tidb_table::column::CastError::Column(error, _) => Self::Mysql(error),
+            tidb_table::column::CastError::Eval(error) => Self::Eval(error),
+        }
+    }
+}
+
 impl From<EvalError> for ExecError {
     #[cold]
     fn from(err: EvalError) -> Self {

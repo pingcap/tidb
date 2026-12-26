@@ -141,7 +141,7 @@ fn exchange_partition_validates_the_rows_exchanged_in() {
         .unwrap();
 }
 
-/// Go `checkExchangePartition` and `checkTableDefCompatible`.
+/// Go `checkExchangePartition` and `checkExchangePartitionTableDefCompatible`.
 #[test]
 fn exchange_partition_refuses_incompatible_tables() {
     let mut session = Session::new();

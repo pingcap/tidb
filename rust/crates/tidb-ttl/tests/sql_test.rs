@@ -782,6 +782,17 @@ fn test_format_sql_datum() {
     );
 }
 
+/// Go `writeDatum` writes a non-binary string key's bytes as they are, so a
+/// `latin1` key that is not UTF-8 reaches the parser unchanged: the text
+/// carries exactly the bytes `'A\xe9\''`.
+#[test]
+fn format_sql_datum_keeps_bytes_that_are_not_utf8() {
+    for code in [FieldTypeCode::Varchar, FieldTypeCode::String] {
+        let text = format_sql_datum(&Datum::new_string_datum(b"A\xe9'".to_vec()), &FieldType::new(code)).unwrap();
+        assert_eq!(&*tidb_hack::raw_bytes::str_to_bytes(&text), b"'A\xe9\\''");
+    }
+}
+
 fn time_datum(unix: i64) -> Datum {
     use chrono::{Datelike, Timelike};
     let value = chrono::DateTime::from_timestamp(unix, 0).unwrap().naive_utc();

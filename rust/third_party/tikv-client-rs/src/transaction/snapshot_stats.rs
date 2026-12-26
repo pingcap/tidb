@@ -16,7 +16,7 @@ use crate::interceptor::RpcDispatchResult;
 use crate::proto::kvrpcpb;
 use crate::request::{ApiV2Codec, KeyMode};
 use crate::store::Request;
-use crate::util::format_duration;
+use crate::util::{format_duration, ScanDetail, TimeDetail};
 
 /// Snapshot RPC commands that contribute to [`SnapshotRuntimeStats`].
 ///
@@ -85,9 +85,9 @@ struct BackoffRuntimeStat {
 #[derive(Clone, Default)]
 struct SnapshotRuntimeStatsInner {
     rpc: RpcStats,
-    scan_detail: SnapshotScanDetail,
+    scan_detail: ScanDetail,
     point_response: PointResponseCoverage,
-    time_detail: SnapshotTimeDetail,
+    time_detail: TimeDetail,
     resolve_lock_duration: Duration,
     backoff: BTreeMap<&'static str, BackoffRuntimeStat>,
     read_pool_task_details: SnapshotPoolTaskDetails,
@@ -226,125 +226,6 @@ impl PointResponseStats {
     }
 }
 
-/// Aggregated TiKV MVCC/RocksDB scan details returned with snapshot reads.
-///
-/// Fields retain client-go's `util.ScanDetail` meaning and accumulate across
-/// every physical response attached to a snapshot collector.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct SnapshotScanDetail {
-    pub total_keys: u64,
-    pub total_keys_size: u64,
-    pub processed_keys: u64,
-    pub processed_keys_size: u64,
-    pub rocksdb_delete_skipped_count: u64,
-    pub rocksdb_key_skipped_count: u64,
-    pub rocksdb_block_cache_hit_count: u64,
-    pub rocksdb_block_read_count: u64,
-    pub rocksdb_block_read_byte: u64,
-    pub rocksdb_block_read_duration: Duration,
-    pub get_snapshot_duration: Duration,
-    pub read_index_propose_wait_duration: Duration,
-    pub read_index_confirm_wait_duration: Duration,
-    pub read_pool_schedule_wait_duration: Duration,
-    pub ia_cache_hit_count: u64,
-    pub ia_remote_read_segment_count: u64,
-    pub ia_remote_read_segment_bytes: u64,
-    pub ia_remote_read_segment_duration: Duration,
-}
-
-impl SnapshotScanDetail {
-    fn merge_from_pb(&mut self, detail: &kvrpcpb::ScanDetailV2) {
-        self.total_keys += detail.total_versions;
-        self.total_keys_size += detail.total_versions_size;
-        self.processed_keys += detail.processed_versions;
-        self.processed_keys_size += detail.processed_versions_size;
-        self.rocksdb_delete_skipped_count += detail.rocksdb_delete_skipped_count;
-        self.rocksdb_key_skipped_count += detail.rocksdb_key_skipped_count;
-        self.rocksdb_block_cache_hit_count += detail.rocksdb_block_cache_hit_count;
-        self.rocksdb_block_read_count += detail.rocksdb_block_read_count;
-        self.rocksdb_block_read_byte += detail.rocksdb_block_read_byte;
-        self.rocksdb_block_read_duration += Duration::from_nanos(detail.rocksdb_block_read_nanos);
-        self.get_snapshot_duration += Duration::from_nanos(detail.get_snapshot_nanos);
-        self.read_index_propose_wait_duration +=
-            Duration::from_nanos(detail.read_index_propose_wait_nanos);
-        self.read_index_confirm_wait_duration +=
-            Duration::from_nanos(detail.read_index_confirm_wait_nanos);
-        self.read_pool_schedule_wait_duration +=
-            Duration::from_nanos(detail.read_pool_schedule_wait_nanos);
-        self.ia_cache_hit_count += detail.ia_cache_hit_count;
-        self.ia_remote_read_segment_count += detail.ia_remote_read_segment_count;
-        self.ia_remote_read_segment_bytes += detail.ia_remote_read_segment_bytes;
-        self.ia_remote_read_segment_duration +=
-            Duration::from_nanos(detail.ia_remote_read_segment_nanos);
-    }
-
-    fn merge(&mut self, other: &Self) {
-        self.total_keys += other.total_keys;
-        self.total_keys_size += other.total_keys_size;
-        self.processed_keys += other.processed_keys;
-        self.processed_keys_size += other.processed_keys_size;
-        self.rocksdb_delete_skipped_count += other.rocksdb_delete_skipped_count;
-        self.rocksdb_key_skipped_count += other.rocksdb_key_skipped_count;
-        self.rocksdb_block_cache_hit_count += other.rocksdb_block_cache_hit_count;
-        self.rocksdb_block_read_count += other.rocksdb_block_read_count;
-        self.rocksdb_block_read_byte += other.rocksdb_block_read_byte;
-        self.rocksdb_block_read_duration += other.rocksdb_block_read_duration;
-        self.get_snapshot_duration += other.get_snapshot_duration;
-        self.read_index_propose_wait_duration += other.read_index_propose_wait_duration;
-        self.read_index_confirm_wait_duration += other.read_index_confirm_wait_duration;
-        self.read_pool_schedule_wait_duration += other.read_pool_schedule_wait_duration;
-        self.ia_cache_hit_count += other.ia_cache_hit_count;
-        self.ia_remote_read_segment_count += other.ia_remote_read_segment_count;
-        self.ia_remote_read_segment_bytes += other.ia_remote_read_segment_bytes;
-        self.ia_remote_read_segment_duration += other.ia_remote_read_segment_duration;
-    }
-}
-
-/// Aggregated TiKV execution-time details returned with snapshot reads.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct SnapshotTimeDetail {
-    pub process_time: Duration,
-    pub suspend_time: Duration,
-    pub wait_time: Duration,
-    pub kv_read_wall_time: Duration,
-    pub kv_grpc_process_time: Duration,
-    pub kv_grpc_wait_time: Duration,
-    pub total_rpc_wall_time: Duration,
-}
-
-impl SnapshotTimeDetail {
-    fn merge_from_pb(
-        &mut self,
-        time_detail_v2: Option<&kvrpcpb::TimeDetailV2>,
-        time_detail: Option<&kvrpcpb::TimeDetail>,
-    ) {
-        if let Some(detail) = time_detail_v2 {
-            self.wait_time += Duration::from_nanos(detail.wait_wall_time_ns);
-            self.process_time += Duration::from_nanos(detail.process_wall_time_ns);
-            self.suspend_time += Duration::from_nanos(detail.process_suspend_wall_time_ns);
-            self.kv_read_wall_time += Duration::from_nanos(detail.kv_read_wall_time_ns);
-            self.kv_grpc_process_time += Duration::from_nanos(detail.kv_grpc_process_time_ns);
-            self.kv_grpc_wait_time += Duration::from_nanos(detail.kv_grpc_wait_time_ns);
-            self.total_rpc_wall_time += Duration::from_nanos(detail.total_rpc_wall_time_ns);
-        } else if let Some(detail) = time_detail {
-            self.wait_time += Duration::from_millis(detail.wait_wall_time_ms);
-            self.process_time += Duration::from_millis(detail.process_wall_time_ms);
-            self.kv_read_wall_time += Duration::from_millis(detail.kv_read_wall_time_ms);
-            self.total_rpc_wall_time += Duration::from_nanos(detail.total_rpc_wall_time_ns);
-        }
-    }
-
-    fn merge(&mut self, other: &Self) {
-        self.process_time += other.process_time;
-        self.suspend_time += other.suspend_time;
-        self.wait_time += other.wait_time;
-        self.kv_read_wall_time += other.kv_read_wall_time;
-        self.kv_grpc_process_time += other.kv_grpc_process_time;
-        self.kv_grpc_wait_time += other.kv_grpc_wait_time;
-        self.total_rpc_wall_time += other.total_rpc_wall_time;
-    }
-}
-
 /// Aggregated scheduling and execution details reported by TiKV read-pool
 /// tasks: client-go's `util.PoolTaskDetails`, which the snapshot shares.
 pub type SnapshotPoolTaskDetails = crate::util::PoolTaskDetails;
@@ -412,10 +293,9 @@ impl SnapshotRuntimeStats {
     }
 
     /// Return a point-in-time copy of the accumulated TiKV scan detail.
-    pub fn scan_detail(&self) -> SnapshotScanDetail {
+    pub fn scan_detail(&self) -> ScanDetail {
         self.inner()
             .scan_detail
-            .clone()
     }
 
     /// Return a point-in-time copy of point-read response statistics.
@@ -423,10 +303,10 @@ impl SnapshotRuntimeStats {
         let inner = self.inner();
         PointResponseStats {
             scan_detail: PointReadScanDetail {
-                total_keys: inner.scan_detail.total_keys as i64,
-                total_keys_size: inner.scan_detail.total_keys_size as i64,
-                processed_keys: inner.scan_detail.processed_keys as i64,
-                processed_keys_size: inner.scan_detail.processed_keys_size as i64,
+                total_keys: inner.scan_detail.total_keys,
+                total_keys_size: inner.scan_detail.total_keys_size,
+                processed_keys: inner.scan_detail.processed_keys,
+                processed_keys_size: inner.scan_detail.processed_keys_size,
             },
             payload_bytes: inner.point_response.payload_bytes,
             seen_response: inner.point_response.seen_response,
@@ -436,10 +316,9 @@ impl SnapshotRuntimeStats {
     }
 
     /// Return a point-in-time copy of the accumulated TiKV execution times.
-    pub fn time_detail(&self) -> SnapshotTimeDetail {
+    pub fn time_detail(&self) -> TimeDetail {
         self.inner()
             .time_detail
-            .clone()
     }
 
     /// Return a point-in-time copy of TiKV read-pool task details, if any.
@@ -560,9 +439,7 @@ impl SnapshotRuntimeStats {
     }
 
     fn merge_exec_detail(inner: &mut SnapshotRuntimeStatsInner, detail: &kvrpcpb::ExecDetailsV2) {
-        if let Some(scan_detail) = &detail.scan_detail_v2 {
-            inner.scan_detail.merge_from_pb(scan_detail);
-        }
+        inner.scan_detail.merge_from_pb(detail.scan_detail_v2.as_ref());
         inner
             .time_detail
             .merge_from_pb(detail.time_detail_v2.as_ref(), detail.time_detail.as_ref());
@@ -668,18 +545,20 @@ impl fmt::Display for SnapshotRuntimeStats {
                 format_duration(stat.duration)
             ));
         }
-        if let Some(detail) = format_time_detail(&inner.time_detail) {
+        let time_detail = inner.time_detail.to_string();
+        if !time_detail.is_empty() {
             output.push_str(", ");
-            output.push_str(&detail);
+            output.push_str(&time_detail);
         }
         if !inner.resolve_lock_duration.is_zero() {
             output.push_str(", ");
             output.push_str("resolve_lock_time:");
             output.push_str(&format_duration(inner.resolve_lock_duration));
         }
-        if let Some(detail) = format_scan_detail(&inner.scan_detail) {
+        let scan_detail = inner.scan_detail.to_string();
+        if !scan_detail.is_empty() {
             output.push_str(", ");
-            output.push_str(&detail);
+            output.push_str(&scan_detail);
         }
         if !inner.read_pool_task_details.is_empty() {
             if !output.is_empty() {
@@ -690,165 +569,6 @@ impl fmt::Display for SnapshotRuntimeStats {
         }
         formatter.write_str(&output)?;
         Ok(())
-    }
-}
-
-fn format_time_detail(detail: &SnapshotTimeDetail) -> Option<String> {
-    let mut fields = Vec::new();
-    for (name, duration) in [
-        ("total_process_time", detail.process_time),
-        ("total_suspend_time", detail.suspend_time),
-        ("total_wait_time", detail.wait_time),
-        ("total_kv_read_wall_time", detail.kv_read_wall_time),
-        ("tikv_grpc_process_time", detail.kv_grpc_process_time),
-        ("tikv_grpc_wait_time", detail.kv_grpc_wait_time),
-        ("tikv_wall_time", detail.total_rpc_wall_time),
-    ] {
-        if !duration.is_zero() {
-            fields.push(format!("{name}: {}", format_duration(duration)));
-        }
-    }
-    (!fields.is_empty()).then(|| format!("time_detail: {{{}}}", fields.join(", ")))
-}
-
-fn format_scan_detail(detail: &SnapshotScanDetail) -> Option<String> {
-    if detail.total_keys == 0
-        && detail.processed_keys == 0
-        && detail.processed_keys_size == 0
-        && detail.rocksdb_delete_skipped_count == 0
-        && detail.rocksdb_key_skipped_count == 0
-        && detail.rocksdb_block_cache_hit_count == 0
-        && detail.rocksdb_block_read_count == 0
-        && detail.rocksdb_block_read_byte == 0
-        && detail.rocksdb_block_read_duration.is_zero()
-        && detail.get_snapshot_duration.is_zero()
-        && detail.ia_cache_hit_count == 0
-        && detail.ia_remote_read_segment_count == 0
-        && detail.ia_remote_read_segment_bytes == 0
-        && detail.ia_remote_read_segment_duration.is_zero()
-    {
-        return None;
-    }
-    let mut fields = Vec::new();
-    if detail.processed_keys > 0 {
-        fields.push(format!("total_process_keys: {}", detail.processed_keys));
-    }
-    if detail.processed_keys_size > 0 {
-        fields.push(format!(
-            "total_process_keys_size: {}",
-            detail.processed_keys_size
-        ));
-    }
-    if detail.total_keys > 0 {
-        fields.push(format!("total_keys: {}", detail.total_keys));
-    }
-    if !detail.get_snapshot_duration.is_zero() {
-        fields.push(format!(
-            "get_snapshot_time: {}",
-            format_duration(detail.get_snapshot_duration)
-        ));
-    }
-    if detail.ia_cache_hit_count > 0
-        || detail.ia_remote_read_segment_count > 0
-        || detail.ia_remote_read_segment_bytes > 0
-        || !detail.ia_remote_read_segment_duration.is_zero()
-    {
-        let mut ia = Vec::new();
-        if detail.ia_cache_hit_count > 0 {
-            ia.push(format!("cache_hit_count: {}", detail.ia_cache_hit_count));
-        }
-        if detail.ia_remote_read_segment_count > 0 {
-            ia.push(format!(
-                "remote_read_segment_count: {}",
-                detail.ia_remote_read_segment_count
-            ));
-        }
-        if detail.ia_remote_read_segment_bytes > 0 {
-            ia.push(format!(
-                "remote_read_segment_bytes: {}",
-                format_bytes(detail.ia_remote_read_segment_bytes)
-            ));
-        }
-        if !detail.ia_remote_read_segment_duration.is_zero() {
-            ia.push(format!(
-                "remote_read_segment_wait_time: {}",
-                format_duration(detail.ia_remote_read_segment_duration)
-            ));
-        }
-        fields.push(format!("ia: {{{}}}", ia.join(", ")));
-    }
-    let mut rocksdb = Vec::new();
-    if detail.rocksdb_delete_skipped_count > 0 {
-        rocksdb.push(format!(
-            "delete_skipped_count: {}",
-            detail.rocksdb_delete_skipped_count
-        ));
-    }
-    if detail.rocksdb_key_skipped_count > 0 {
-        rocksdb.push(format!(
-            "key_skipped_count: {}",
-            detail.rocksdb_key_skipped_count
-        ));
-    }
-    let mut block = Vec::new();
-    if detail.rocksdb_block_cache_hit_count > 0 {
-        block.push(format!(
-            "cache_hit_count: {}",
-            detail.rocksdb_block_cache_hit_count
-        ));
-    }
-    if detail.rocksdb_block_read_count > 0 {
-        block.push(format!("read_count: {}", detail.rocksdb_block_read_count));
-    }
-    if detail.rocksdb_block_read_byte > 0 {
-        block.push(format!(
-            "read_byte: {}",
-            format_bytes(detail.rocksdb_block_read_byte)
-        ));
-    }
-    if !detail.rocksdb_block_read_duration.is_zero() {
-        block.push(format!(
-            "read_time: {}",
-            format_duration(detail.rocksdb_block_read_duration)
-        ));
-    }
-    rocksdb.push(format!("block: {{{}}}", block.join(", ")));
-    fields.push(format!("rocksdb: {{{}}}", rocksdb.join(", ")));
-    Some(format!("scan_detail: {{{}}}", fields.join(", ")))
-}
-
-fn format_bytes(bytes: u64) -> String {
-    const KIB: u64 = 1 << 10;
-    const MIB: u64 = 1 << 20;
-    const GIB: u64 = 1 << 30;
-    if bytes <= KIB {
-        return format!("{bytes} Bytes");
-    }
-    let (unit, suffix) = if bytes > GIB {
-        (GIB, "GB")
-    } else if bytes > MIB {
-        (MIB, "MB")
-    } else {
-        (KIB, "KB")
-    };
-    let precision = if bytes.is_multiple_of(unit) {
-        0
-    } else if bytes < unit * 10 {
-        2
-    } else {
-        1
-    };
-    if precision == 0 {
-        return format!("{} {suffix}", bytes / unit);
-    }
-    let scale = 10_u64.pow(precision);
-    let scaled = (bytes % unit * scale + unit / 2) / unit;
-    let whole = bytes / unit + scaled / scale;
-    let fraction = scaled % scale;
-    if precision == 1 {
-        format!("{whole}.{fraction} {suffix}")
-    } else {
-        format!("{whole}.{fraction:02} {suffix}")
     }
 }
 

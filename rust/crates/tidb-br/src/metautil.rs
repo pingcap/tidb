@@ -362,6 +362,43 @@ fn walk_leaf_meta_file(
     Ok(())
 }
 
+/// Go `CheckBackupMetaCompatibilityFromBytes`: refuses a backup whose
+/// metadata needs a newer schema reader or holds protobuf fields this binary
+/// does not know.
+///
+/// # Errors
+/// `ErrVersionMismatch`, or bytes that are not a backupmeta.
+pub fn check_backup_meta_compatibility_from_bytes(
+    backup_meta_bytes: &[u8],
+    backup_meta: &tidb_proto::backup::BackupMeta,
+) -> crate::errors::Result<()> {
+    use crate::errors::{annotate, annotatef, errorf, ERR_INVALID_ARGUMENT, ERR_VERSION_MISMATCH};
+    if backup_meta.backup_schema_version > BACKUP_SCHEMA_VERSION {
+        return Err(annotatef(
+            &ERR_VERSION_MISMATCH,
+            format!(
+                "backupmeta requires schema version {}, current BR supports up to {BACKUP_SCHEMA_VERSION}. restoring with an older BR may silently ignore newer backup metadata semantics. backup cluster version: {}, backup BR version: {}. use --check-requirements=false to skip this check",
+                backup_meta.backup_schema_version, backup_meta.cluster_version, backup_meta.br_version
+            ),
+        ));
+    }
+    if backup_meta_bytes.is_empty() {
+        return Err(annotatef(&ERR_INVALID_ARGUMENT, "backupmeta bytes are required for compatibility check"));
+    }
+    let unknown = crate::utils::descriptor::detect_unknown_protobuf_fields(backup_meta_bytes, ".backup.BackupMeta")
+        .map_err(|e| annotate(errorf(e), "failed to detect unknown fields in backupmeta"))?;
+    if !unknown {
+        return Ok(());
+    }
+    Err(annotatef(
+        &ERR_VERSION_MISMATCH,
+        format!(
+            "backupmeta contains unknown protobuf fields. restoring with an older BR may silently ignore newer backup metadata. backup cluster version: {}, backup BR version: {}. use --check-requirements=false to skip this check",
+            backup_meta.cluster_version, backup_meta.br_version
+        ),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

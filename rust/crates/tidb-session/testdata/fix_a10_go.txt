@@ -1,0 +1,36 @@
+## import_options_are_checked_once
+create table t(a int)
+import into t from '/tmp/x.csv' with nosuch
+=> ERR 8163 Unknown option nosuch
+show warnings
+=> ROWS 
+import into t from '/tmp/x.csv' with disk_quota='0x10'
+=> ERR 8164 Invalid option value for disk_quota
+show warnings
+=> ROWS 
+import into t from '/tmp/x.csv' format 'xx'
+=> ERR 8157 The FORMAT 'xx' is not supported
+show warnings
+=> ROWS 
+import into t from 's3://b/a' with cloud_storage_uri='S3://b/a?access-key=x', __force_merge_step, __force_merge_step
+=> ERR 8165 Option __force_merge_step specified more than once
+show warnings
+=> ROWS 
+## import_cloud_storage_uri_is_parsed
+create table t(a int)
+import into t from 's3://b/a' with cloud_storage_uri='s3://b/%zz'
+=> ERR 8164 Invalid option value for cloud_storage_uri
+import into t from 's3://b/a' with cloud_storage_uri='s3://b/a?sse-kms-context=zz'
+=> ERR 8164 Invalid option value for cloud_storage_uri
+import into t from 's3://b/a' with cloud_storage_uri='s3:///a'
+=> ERR 8164 Invalid option value for cloud_storage_uri
+## import_source_errors_have_no_class_code
+create table t(a int)
+import into t from 'hdfs://b/x.csv'
+=> ERR 8160 Failed to read source files. Reason: currently HDFS backend only support rawkv backup: the operation is not supported. Please check the file location is correct
+show warnings
+=> ROWS 
+import into t from 'zzz://b/x.csv'
+=> ERR 8158 The URI of data source is invalid. Reason: storage zzz not support yet: invalid external storage config. Please provide a valid URI, such as 's3://import/test.csv?access-key={your_access_key_id ID}&secret-access-key={your_secret_access_key}&session-token={your_session_token}'
+import into t from 's3:///x.csv'
+=> ERR 8158 The URI of data source is invalid. Reason: please specify the bucket for s3 in s3:: invalid external storage config. Please provide a valid URI, such as 's3://import/test.csv?access-key={your_access_key_id ID}&secret-access-key={your_secret_access_key}&session-token={your_session_token}'

@@ -3062,7 +3062,7 @@ mod tests {
         base.base
             .set_stats(Some(StatsInfo::new(rows, [(column_id, rows)])));
         let mut data_source = DataSource::new(base, column_id, format!("t{column_id}"));
-        data_source.table_stats = Some(StatsInfo::new(rows, [(column_id, rows)]));
+        data_source.table_stats = Some(StatsInfo::new(rows, [(column_id, rows)]).into());
         LogicalPlan::DataSource(Box::new(data_source))
     }
 

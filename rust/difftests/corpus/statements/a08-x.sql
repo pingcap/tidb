@@ -1,0 +1,15 @@
+create table t(a int);
+create user udp;
+insert into mysql.global_grants (user, host, priv, with_grant_option) values ('udp','%','NOSUCH_DYN_PRIV','N'),('udp','%','BACKUP_ADMIN','Y');
+flush privileges;
+show grants for udp;
+drop user udp;
+plan replayer dump explain select zz from t;
+show warnings;
+plan replayer dump explain ("select zz from t");
+show warnings;
+create placement policy p1 followers=2;
+create table tp (a int) placement policy p1 partition by range (a) (partition p0 values less than (10), partition p1 values less than (20));
+show placement for table tp;
+drop table tp;
+drop placement policy p1;

@@ -16,8 +16,7 @@
 
 use sha1::{Digest, Sha1};
 use tidb_server::{
-    generate_handshake_salt, verify_candidate, NativePasswordHash, NativePasswordHashError,
-    HANDSHAKE_SALT_LEN,
+    new_auth_salt, verify_candidate, NativePasswordHash, NativePasswordHashError,
 };
 
 const ABC_STAGE_TWO: &str = "*0D3CED9BEC10A777AEC23CCC353A8C08A633045E";
@@ -117,14 +116,16 @@ fn challenge_verifier_matches_independent_client_scramble() {
     assert!(!verify_candidate(None, &SOURCE_SALT, &response));
 }
 
+/// Go `TestNewConnAuthSalt`: 7-bit bytes without NUL or `$`, matching MySQL,
+/// that never repeat. Bytes come uniformly from the system's random source, so
+/// 127 must show up in 256*20 of them (miss probability about 4e-18); the
+/// earlier fastrand salt could only produce 1..126.
 #[test]
-fn source_fastrand_salt_has_protocol_width_and_excludes_separators() {
-    for _ in 0..32 {
-        let salt = generate_handshake_salt();
-        assert_eq!(salt.len(), HANDSHAKE_SALT_LEN);
-        assert!(salt.iter().all(|byte| *byte != 0));
-        assert!(salt.iter().all(|byte| *byte != b'$'));
-    }
+fn test_new_conn_auth_salt() {
+    let salts: Vec<_> = (0..256).map(|_| new_auth_salt()).collect();
+    assert!(salts.iter().flatten().all(|byte| *byte != 0 && *byte != b'$' && *byte < 0x80));
+    assert_eq!(salts.iter().collect::<std::collections::HashSet<_>>().len(), salts.len());
+    assert!(salts.iter().flatten().any(|byte| *byte == 0x7f));
 }
 
 fn scramble(password: &[u8], salt: &[u8]) -> [u8; 20] {

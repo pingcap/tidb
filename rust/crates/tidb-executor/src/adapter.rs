@@ -307,7 +307,7 @@ fn has_lock(plan: &tidb_planner_core_operator_physicalop::PhysicalPlan) -> bool 
                 PhysicalPlan::PointGet(point) => point.lock || point.select_lock.is_some(),
                 PhysicalPlan::BatchPointGet(batch) => batch.lock || batch.select_lock.is_some(),
                 PhysicalPlan::CTE(cte) => {
-                    has_lock(&cte.seed_plan) || cte.recur_plan.as_deref().is_some_and(has_lock)
+                    has_lock(&cte.seed_plan) || cte.recur_plan.as_ref().is_some_and(has_lock)
                 }
                 _ => false,
             };
@@ -352,6 +352,28 @@ pub enum PessimisticStep {
     },
 }
 
+/// What the lock step of a pessimistic statement took.
+#[derive(Default)]
+pub struct LockStepDurations {
+    /// When the first `LockKeys` began: the executor had run by then.
+    pub started: Option<tidb_goruntime::time::Instant>,
+    /// How many `LockKeys` there were.
+    pub calls: u32,
+    /// The time of all of them.
+    pub elapsed: std::time::Duration,
+    /// Go `updateFKCheckLockStats`' `lockDur`, after the locks succeeded.
+    pub fk_checks: Option<std::time::Duration>,
+}
+
+impl LockStepDurations {
+    /// One `LockKeys` ended.
+    fn record(&mut self, start_locking: tidb_goruntime::time::Instant) {
+        self.started.get_or_insert(start_locking);
+        self.calls += 1;
+        self.elapsed += start_locking.elapsed();
+    }
+}
+
 /// What Go's `handlePessimisticDML` lock step reaches through `a.Ctx`: the
 /// statement's transaction, its staged writes and the session's lock state.
 pub trait PessimisticDmlSession {
@@ -376,6 +398,11 @@ pub trait PessimisticDmlSession {
     fn publish_lock_waiting(&self, waiting: bool);
     /// Go `handlePessimisticLockError` / `AddAssertEntranceForLockError`.
     fn record_lock_error(&mut self, code: u16);
+    /// Records what the lock step took: Go `tryLockKeys`'
+    /// `a.phaseLockDurations[0] += elapsed` and
+    /// `e.RuntimeStats().Record(elapsed, 0)`, then
+    /// `updateFKCheckLockStats(e, elapsed)`.
+    fn record_lock_durations(&self, locking: &LockStepDurations);
     /// Go `sessiontxn.GetTxnManager(sctx).GetStmtForUpdateTS()` for the
     /// statement's lock step, and the session's statement ctx values
     /// `newLockCtx` reads; `None` without a transaction.
@@ -421,7 +448,8 @@ pub trait PessimisticDmlSession {
         // them in share mode after the exclusive locks, except a key this
         // transaction wrote (`moveWrittenSharedLockKeysToExclusive`).
         let mut shared_keys = Vec::new();
-        if !taken.unchanged_shared.is_empty() && self.foreign_key_check_in_shared_lock() {
+        let shared_lock = self.foreign_key_check_in_shared_lock();
+        if !taken.unchanged_shared.is_empty() && shared_lock {
             let exclusive: std::collections::BTreeSet<Vec<u8>> = keys.iter().cloned().collect();
             for key in taken.unchanged_shared {
                 if exclusive.contains(&key) {
@@ -444,16 +472,26 @@ pub trait PessimisticDmlSession {
         if !keys.is_empty() {
             requests.push((wait, keys));
         }
+        let mut locking = LockStepDurations::default();
+        let mut start_lock = std::time::Instant::now();
+        let mut step = Ok(PessimisticStep::Done);
         for (wait, keys) in requests {
-            match self.lock_pessimistic_keys(savepoint, keys, wait, false)? {
-                PessimisticStep::Done => {}
-                retry => return Ok(retry),
+            step = self.lock_pessimistic_keys(savepoint, keys, wait, false, &mut locking);
+            if !matches!(step, Ok(PessimisticStep::Done)) {
+                break;
             }
         }
-        if !shared_keys.is_empty() {
-            return self.lock_pessimistic_keys(savepoint, shared_keys, wait, true);
+        if shared_lock {
+            start_lock = std::time::Instant::now();
         }
-        Ok(PessimisticStep::Done)
+        if matches!(step, Ok(PessimisticStep::Done)) && !shared_keys.is_empty() {
+            step = self.lock_pessimistic_keys(savepoint, shared_keys, wait, true, &mut locking);
+        }
+        if matches!(step, Ok(PessimisticStep::Done)) {
+            locking.fk_checks = Some(start_lock.elapsed());
+        }
+        self.record_lock_durations(&locking);
+        step
     }
 
     /// Go `SelectLockExec.Next` -> `doLockKeys` in an optimistic
@@ -481,6 +519,7 @@ pub trait PessimisticDmlSession {
         keys: Vec<Vec<u8>>,
         wait: tidb_kv::transaction::LockWaitTime,
         shared: bool,
+        locking: &mut LockStepDurations,
     ) -> Result<PessimisticStep, tidb_store_driver_error::sql_query_error::SqlQueryError> {
         use tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome;
         // Go `tryLockKeys`' `filterTemporaryTableKeys`: a temporary table's
@@ -508,7 +547,9 @@ pub trait PessimisticDmlSession {
         };
         let mut lock_ctx = crate::select_lock::new_lock_ctx(for_update_ts, Some(&kv_context), wait, shared);
         self.publish_lock_waiting(true);
+        let start_locking = tidb_goruntime::time::Instant::now();
         let lock_result = self.lock_txn_keys(&mut lock_ctx, &keys, duplicate_hints);
+        locking.record(start_locking);
         self.publish_lock_waiting(false);
         let outcome = match lock_result {
             None => return Ok(PessimisticStep::Done),
@@ -525,6 +566,7 @@ pub trait PessimisticDmlSession {
                 Ok(PessimisticStep::Retry { lock_error })
             }
             LockKeysOutcome::StatementError(error) => {
+                observe_deadlock_detect_duration(&error, start_locking.elapsed());
                 self.record_lock_error(error.code);
                 // Statement-scoped, Go's 1205/1213 family: this statement's
                 // writes go, the transaction stays open.
@@ -532,6 +574,7 @@ pub trait PessimisticDmlSession {
                 Err(tidb_store_driver_error::sql_query_error::lock_sql_error(&error))
             }
             LockKeysOutcome::TransactionError(error) => {
+                observe_deadlock_detect_duration(&error, start_locking.elapsed());
                 self.record_lock_error(error.code);
                 // The transaction is no longer usable; later statements and
                 // `ROLLBACK` report that state on their own.
@@ -539,6 +582,17 @@ pub trait PessimisticDmlSession {
                 Err(tidb_store_driver_error::sql_query_error::lock_sql_error(&error))
             }
         }
+    }
+}
+
+/// Go `handlePessimisticDML`'s `StatementDeadlockDetectDuration` of a deadlock
+/// error, since `start`.
+fn observe_deadlock_detect_duration(
+    error: &tidb_store_driver_error::pessimistic_lock_error::LockSqlError,
+    elapsed: std::time::Duration,
+) {
+    if error.code == tidb_errno::errcode::ErrLockDeadlock {
+        tidb_metrics::session::STATEMENT_DEADLOCK_DETECT_DURATION.observe(elapsed.as_secs_f64());
     }
 }
 
@@ -670,10 +724,11 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
     fn retract_statement_failure(&mut self, code: u16, message: &str);
     /// Rewrites the statement's recorded last query error.
     fn rerecord_last_query_error(&mut self, error: &str);
-    /// Go `finishStmt`'s timeout check before the commit: a pending
-    /// `MaxExecTimeExceeded` kill signal is honored even when the execution
-    /// did not see it yet.
-    fn pending_max_exec_time_error(&self) -> Option<tidb_store_driver_error::sql_query_error::SqlQueryError> {
+    /// Go `finishStmt`'s kill check before the commit
+    /// (`handlePendingSQLKillerSignal`): a pending `MaxExecTimeExceeded` is
+    /// honored even when the execution did not see it yet, and any signal
+    /// after the connection check a long statement makes.
+    fn pending_sql_killer_error(&self) -> Option<tidb_store_driver_error::sql_query_error::SqlQueryError> {
         None
     }
     /// Go `finishStmt`: the statement's commit outside a transaction
@@ -784,12 +839,26 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
             }
             // Go `handlePessimisticDML` / `handlePessimisticSelectForUpdate`:
             // `OnPessimisticStmtStart` before the statement executes (a no-op
-            // for an optimistic provider).
-            if let Err(error) = self.provider_pessimistic_stmt_start() {
-                let _ = self.finish_statement_snapshot();
-                break Err(error);
+            // for an optimistic provider). A retry goes on under the same
+            // start: one that left fair locking stays out of it.
+            if retries.count() == 0 {
+                if let Err(error) = self.provider_pessimistic_stmt_start() {
+                    let _ = self.finish_statement_snapshot();
+                    break Err(error);
+                }
             }
+            let start_time = std::time::Instant::now();
             let outcome = self.run_execution(run, resource_group, read_ts);
+            if self.statement_txn_pessimistic() == Some(true) {
+                use tidb_metrics::session as m;
+                let duration = match (shape, retries.count()) {
+                    (crate::access_path::StatementReadShape::LockingRead, 0) => &m::SELECT_FOR_UPDATE_FIRST_ATTEMPT_DURATION,
+                    (crate::access_path::StatementReadShape::LockingRead, _) => &m::SELECT_FOR_UPDATE_RETRY_DURATION,
+                    (_, 0) => &m::DML_FIRST_ATTEMPT_DURATION,
+                    (_, _) => &m::DML_RETRY_DURATION,
+                };
+                duration.observe(start_time.elapsed().as_secs_f64());
+            }
             self.end_execution_attempt(read_ts, autocommit_write);
             let finished = self.finish_statement_snapshot();
             match outcome {
@@ -811,10 +880,11 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
                         }
                         Err(error) => break Err(error),
                     }
-                    // Go `finishStmt`: honor a timeout signal before the
-                    // commit of a statement that is not read-only.
+                    // Go `finishStmt`: honor a timeout signal, or a lost
+                    // connection, before the commit of a statement that is
+                    // not read-only.
                     if is_dml {
-                        if let Some(error) = self.pending_max_exec_time_error() {
+                        if let Some(error) = self.pending_sql_killer_error() {
                             break Err(error);
                         }
                     }
@@ -849,6 +919,9 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
                             }
                         }
                         Some(StatementLockFailure::Statement(error) | StatementLockFailure::Transaction(error)) => {
+                            if shape == crate::access_path::StatementReadShape::Write {
+                                observe_deadlock_detect_duration(&error, start_time.elapsed());
+                            }
                             self.record_lock_error(error.code);
                             let error = tidb_store_driver_error::sql_query_error::lock_sql_error(&error);
                             self.rerecord_last_query_error(&error.error_string());

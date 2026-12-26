@@ -63,6 +63,13 @@ pub fn up<T>(data: &mut [T], j0: usize, less: &mut dyn FnMut(&T, &T) -> bool) {
     }
 }
 
+/// Go `container/heap.Push`.
+pub fn push<T>(data: &mut Vec<T>, element: T, less: &mut dyn FnMut(&T, &T) -> bool) {
+    data.push(element);
+    let last = data.len() - 1;
+    up(data, last, less);
+}
+
 /// Go `container/heap.Init`.
 pub fn init<T>(data: &mut [T], less: &mut dyn FnMut(&T, &T) -> bool) {
     let n = data.len();

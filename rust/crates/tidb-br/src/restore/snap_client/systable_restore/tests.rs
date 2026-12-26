@@ -278,15 +278,65 @@ fn privilege_rows_collate_compatibility() {
     c.state().rows[0].1 = count(3);
     rc.check_privilege_table_rows_collate_compatibility(&ctx, "mysql", "db", &up, &down)
         .unwrap();
-    let bad = tbl(2, "db", bin_cols(&["host", "db"]));
+    // Go `TestCheckPrivilegeTableRowsCollateCompatibility`'s bin-to-bin case:
+    // equal collations need no count, whatever it says.
+    c.state().rows[0].1 = count(2);
+    let bin = tbl(2, "db", bin_cols(&["host", "db"]));
+    rc.check_privilege_table_rows_collate_compatibility(&ctx, "mysql", "db", &up, &bin)
+        .unwrap();
     let err = rc
-        .check_privilege_table_rows_collate_compatibility(&ctx, "mysql", "db", &up, &bad)
+        .check_privilege_table_rows_collate_compatibility(&ctx, "mysql", "db", &down, &bin)
         .unwrap_err();
     assert!(
-        err.to_string()
-            .contains("downstream table mysql.db column db collate"),
+        err.to_string().contains(
+            "downstream table mysql.db column db collate is utf8mb4_bin but should be utf8mb4_general_ci"
+        ),
         "{err}"
     );
+}
+
+/// Go `TestRestoreSystemSchemasRejectsNullInUpgradedNullableColumn`: a column
+/// that only an upgrade made nullable is restored unless it holds a NULL.
+#[test]
+fn null_in_upgraded_nullable_column_is_refused() {
+    let ctx = Context::background();
+    let c = MockCluster::default();
+    let rc = client(&c);
+    let not_null = || varchar("utf8mb4_bin").with_added_flags(FieldTypeFlags::NOT_NULL);
+    let up = tbl(1, "user", bin_cols(&["host", "Create_tablespace_priv"]));
+    let down = tbl(
+        2,
+        "user",
+        vec![col("host", varchar("utf8mb4_bin")), col("Create_tablespace_priv", not_null())],
+    );
+    let db = SysDatabase {
+        existing_tables: [("user".to_owned(), down.clone())].into_iter().collect(),
+        name: CiString::new("mysql"),
+        temporary_name: CiString::new(temporary_db_name("mysql")),
+    };
+    let nulls = |n: i64| {
+        vec![(
+            "`user` WHERE `create_tablespace_priv` IS NULL".to_owned(),
+            vec![vec![tidb_datatype::Datum::new_int(n)]],
+        )]
+    };
+    c.state().rows = nulls(1);
+    let err = rc.replace_temporary_table_to_systable(&ctx, &up, &db).unwrap_err();
+    assert!(
+        err.to_string().contains(
+            "1 rows of mysql.user in backup data have NULL in Create_tablespace_priv, which is NOT NULL in cluster"
+        ),
+        "{err}"
+    );
+    assert!(!c.state().stmts.iter().any(|s| s.starts_with("REPLACE")));
+    c.state().rows = nulls(0);
+    rc.replace_temporary_table_to_systable(&ctx, &up, &db).unwrap();
+    assert!(c.state().stmts.iter().any(|s| s.starts_with("REPLACE")));
+
+    // The compatibility check lets such a column pass, for a logical restore.
+    c.add_db(db_info("mysql", 1), vec![down]);
+    let backup = metautil::Table::with_schema(temp_mysql(), up);
+    assert!(!check_sys_table_compatibility(&c, &[backup], false).unwrap());
 }
 
 /// Go `TestTemporaryTableChecker`.

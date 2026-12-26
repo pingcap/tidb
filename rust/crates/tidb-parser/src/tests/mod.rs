@@ -181,6 +181,7 @@ mod flush;
 mod format;
 mod functions;
 mod generated_source;
+mod go_text_source;
 mod grant_revoke_role_source;
 mod grant_tls_source;
 mod hints;

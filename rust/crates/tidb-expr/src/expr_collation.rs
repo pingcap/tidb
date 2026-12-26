@@ -171,7 +171,7 @@ impl CollationInfo {
     }
 
     /// Go `SetCharsetAndCollation`.
-    pub fn set_charset_and_collation(&mut self, chs: &str, coll: &str) {
+    pub fn set_charset_and_collation(&mut self, chs: impl Into<CharsetName>, coll: impl Into<CharsetName>) {
         self.charset = chs.into();
         self.collation = coll.into();
     }

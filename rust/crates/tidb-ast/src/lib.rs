@@ -45,6 +45,12 @@ use tidb_jemalloc as _;
 /// parsing, cloning or dropping a name never allocates for a typical name.
 pub type Name = smol_str::SmolStr;
 
+/// Go `strings.ToLower` of a name: `name`'s own characters when they are
+/// lowercase already, which allocates only for a long name.
+pub fn lower_name(name: &str) -> Name {
+    tidb_mysql::to_lowercase_cow(name).into()
+}
+
 /// A dotted name (`col`, `t.col`, `db.t.col`): one or two parts held inline,
 /// so a typical column or table reference is parsed, cloned and dropped
 /// without an allocation. It reads as a slice of [`Name`]s.

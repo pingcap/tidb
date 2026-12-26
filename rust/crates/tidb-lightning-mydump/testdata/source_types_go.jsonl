@@ -17,3 +17,4 @@
 ["compression","file.unknown",0]
 ["compression",".gz",1]
 ["compression","dir.gz/file",0]
+["compression","file.gz ",1]

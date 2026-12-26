@@ -29,35 +29,20 @@ use crate::resultset::OkPacket;
 use tidb_protocol::PacketIoWriter;
 use tidb_protocol::PacketWriter;
 use crate::resultset::ResultSetOptions;
-use tidb_server_internal_column::BINARY_DEFAULT_COLLATION_ID;
-use crate::prepared_statement::MYSQL_TYPE_LONGLONG;
 
 use crate::mysql_connection::MysqlConnectionError;
 use crate::mysql_connection::ER_UNKNOWN_STMT_HANDLER;
 use crate::mysql_tls::ClientStream;
-use crate::resultset_writer::{ResultSetSink, SinkWriteError};
+use crate::resultset_writer::ResultSetSink;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_variable::wire_status::WireStatus;
 
 /// Writes an OK packet with the Go-compatible length-encoded info string.
 fn push_lenenc_u64_buf(buf: &mut [u8], pos: &mut usize, value: u64) {
-    if value < 251 {
-        buf[*pos] = value as u8;
-        *pos += 1;
-    } else if value < (1 << 16) {
-        buf[*pos] = 0xfc;
-        buf[*pos + 1..*pos + 3].copy_from_slice(&(value as u16).to_le_bytes());
-        *pos += 3;
-    } else if value < (1 << 24) {
-        buf[*pos] = 0xfd;
-        let b = value.to_le_bytes();
-        buf[*pos + 1..*pos + 4].copy_from_slice(&b[..3]);
-        *pos += 4;
-    } else {
-        buf[*pos] = 0xfe;
-        buf[*pos + 1..*pos + 9].copy_from_slice(&value.to_le_bytes());
-        *pos += 9;
-    }
+    let (bytes, len) = tidb_server_internal_dump::length_encoded_int(value);
+    buf[*pos..*pos + len].copy_from_slice(&bytes[..len]);
+    *pos += len;
 }
 
 pub(crate) fn write_affected_rows_ok_with_info<O: ConnectionPacketOutput + ?Sized>(
@@ -112,18 +97,20 @@ pub(crate) fn write_malformed_packet<O: ConnectionPacketOutput + ?Sized>(
     write_error(output, 1, crate::mysql_connection::ER_UNKNOWN_ERROR, *b"HY000", tidb_mysql::errors::ERR_MALFORM_PACKET, protocol_41)
 }
 
+/// Go `TiDBContext.Prepare`: every parameter is described by
+/// `&column.Info{Type: mysql.TypeBlob}`.
 pub(crate) fn prepared_parameter_column() -> ColumnInfo {
     ColumnInfo {
         schema: Default::default(),
         table: Default::default(),
         org_table: Default::default(),
-        name: "?".into(),
+        name: Default::default(),
         org_name: Default::default(),
-        column_length: 20,
-        charset: BINARY_DEFAULT_COLLATION_ID,
+        column_length: 0,
+        charset: 0,
         flag: 0,
         decimal: 0,
-        type_code: MYSQL_TYPE_LONGLONG,
+        type_code: tidb_server_internal_column::TYPE_BLOB,
         default_value: None,
     }
 }
@@ -145,17 +132,10 @@ pub(crate) fn write_packet_to<O: ConnectionPacketOutput + ?Sized>(
 pub(crate) fn write_eof_or_ok<O: ConnectionPacketOutput + ?Sized>(
     output: &mut O,
     sequence: u8,
-    options: ResultSetOptions,
+    options: &ResultSetOptions,
 ) -> Result<(), MysqlConnectionError> {
-    let payload = crate::resultset::encode_eof_packet(&crate::resultset::EofPacket {
-        affected_rows: options.affected_rows,
-        last_insert_id: options.last_insert_id,
-        warnings: options.warnings,
-        status_flags: options.status_flags,
-        deprecate_eof: options.deprecate_eof,
-        protocol_41: options.protocol_41,
-        info: options.info,
-    });
+    let mut payload = Vec::new();
+    crate::resultset::append_eof_packet(&mut payload, options);
     write_packet_to(output, sequence, &payload)
 }
 
@@ -419,6 +399,7 @@ impl ConnectionPacketOutput for ClientStream {
         let mut writer = PacketWriter::with_sequence(self, sequence);
         writer.write_packet(payload)?;
         writer.flush()?;
+        crate::packet_io::count_written(payload.len() + 4);
         Ok(writer.sequence())
     }
 }
@@ -451,6 +432,7 @@ impl<W: Write + ClientErrorRecorder> ConnectionPacketOutput for PacketIoWriter<W
     fn write_packet(&mut self, sequence: u8, payload: &[u8]) -> Result<u8, MysqlConnectionError> {
         self.set_sequence(sequence);
         self.write_packet(payload)?;
+        crate::packet_io::count_written(payload.len() + 4);
         let next_sequence = self.sequence();
         self.flush()?;
         Ok(next_sequence)
@@ -468,7 +450,6 @@ impl<W: Write + ClientErrorRecorder> ConnectionPacketOutput for PacketIoWriter<W
 pub(crate) struct TcpResultSetSink<'a, W: Write> {
     output: &'a mut PacketIoWriter<W>,
     sequence: u8,
-    packets: usize,
     /// PacketIoWriter owns the bytes; the result sink only bounds admission.
     /// Count headers too so even empty logical packets eventually flush.
     pending_bytes: usize,
@@ -486,7 +467,6 @@ impl<'a, W: Write> TcpResultSetSink<'a, W> {
         Self {
             output,
             sequence,
-            packets: 0,
             pending_bytes: 0,
         }
     }
@@ -499,22 +479,19 @@ impl<'a, W: Write> TcpResultSetSink<'a, W> {
     }
 
     /// Sends any remaining frames and flushes the transport.
-    fn flush_pending(&mut self) -> Result<(), SinkWriteError> {
+    fn flush_pending(&mut self) -> Result<(), MysqlError> {
         if self.pending_bytes == 0 {
             return Ok(());
         }
         let result = self.output.flush();
+        crate::packet_io::count_written(self.pending_bytes);
         self.pending_bytes = 0;
-        result.map_err(|error| SinkWriteError {
-            message: error.to_string(),
-            bytes_escaped: true,
-        })
+        Ok(result.map_err(|error| error.to_string())?)
     }
 }
 
 impl<W: Write> ResultSetSink for TcpResultSetSink<'_, W> {
-    fn write_payload(&mut self, payload: &[u8]) -> Result<(), SinkWriteError> {
-        self.packets += 1;
+    fn write_payload(&mut self, payload: &[u8]) -> Result<(), MysqlError> {
         // A compressed flush synchronizes PacketIoWriter's inner/outer
         // counters. Preserve this response's logical sequence across bounded
         // flushes, just as the former connection-output adapter did.
@@ -524,10 +501,7 @@ impl<W: Write> ResultSetSink for TcpResultSetSink<'_, W> {
         } else {
             self.output.buffer_packet(payload)
         };
-        result.map_err(|error| SinkWriteError {
-            message: error.to_string(),
-            bytes_escaped: true,
-        })?;
+        result.map_err(|error| error.to_string())?;
         self.sequence = self.output.sequence();
         self.pending_bytes += payload.len().saturating_add(4);
         if self.pending_bytes >= SINK_COALESCE_FLUSH_BYTES {
@@ -536,11 +510,7 @@ impl<W: Write> ResultSetSink for TcpResultSetSink<'_, W> {
         Ok(())
     }
 
-    fn packets_written(&self) -> usize {
-        self.packets
-    }
-
-    fn flush(&mut self) -> Result<(), SinkWriteError> {
+    fn flush(&mut self) -> Result<(), MysqlError> {
         self.flush_pending()
     }
 }
@@ -606,7 +576,6 @@ mod tests {
             sink.write_payload(b"terminal").unwrap();
             sink.flush().unwrap();
             assert_eq!(sink.next_sequence(), 2);
-            assert_eq!(sink.packets_written(), 4);
             drop(sink);
             let mut reader =
                 PacketIoReader::new(Cursor::new(output.into_inner()), algorithm).unwrap();

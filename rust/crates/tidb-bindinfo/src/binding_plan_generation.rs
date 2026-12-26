@@ -110,13 +110,20 @@ fn generate_plans_in(
     Ok(())
 }
 
-/// Go `prepareHints` (`binding.go`) for a binding built in code: its hints,
+/// Go `prepareHints` (`binding.go`) for a binding built in code or read from
+/// storage: its hints,
 /// tables and digests from its bind SQL, which must still plan.
 ///
 /// # Errors
 ///
 /// The bind SQL does not parse, or does not plan.
-pub fn prepare_hints(sctx: &mut dyn PlanExploreSession, binding: &mut Binding) -> Result<(), DriverError> {
+pub fn prepare_hints<R>(sctx: &mut R, binding: &mut Binding) -> Result<(), DriverError>
+where
+    R: crate::binding_utils::InternalSqlRunner + ?Sized,
+{
+    if binding.status == crate::binding::STATUS_DELETED {
+        return Ok(());
+    }
     let stmt = tidb_parser::parse(&binding.bind_sql).map_err(|error| plain_error(error.compatibility_message(&binding.bind_sql)))?;
     let table_names = crate::binding::collect_table_names(&stmt);
     let is_cross_db = table_names.iter().any(|(schema, _)| schema == "*");
@@ -126,7 +133,7 @@ pub fn prepare_hints(sctx: &mut dyn PlanExploreSession, binding: &mut Binding) -
         tidb_hint::parse_hints_set(&binding.bind_sql, &binding.charset, &binding.collation, db_name)
             .map_err(plain_error)?;
     if !is_cross_db && !has_param(&stmt) {
-        sctx.check_binding_validation(&binding.bind_sql)?;
+        check_binding_validation(sctx, &binding.bind_sql)?;
     }
     // A totally invalid hint escalates its warning to an error.
     if hints_set.restore().is_empty() {
@@ -141,6 +148,19 @@ pub fn prepare_hints(sctx: &mut dyn PlanExploreSession, binding: &mut Binding) -
     binding.no_db_digest = crate::binding::no_db_digest(&stmt);
     binding.table_names = table_names;
     Ok(())
+}
+
+/// Go `checkBindingValidation` (`binding.go`): `EXPLAIN FORMAT='hint'` of the
+/// bind SQL, an internal statement planned without bindings.
+fn check_binding_validation<R>(sctx: &mut R, binding_sql: &str) -> Result<(), DriverError>
+where
+    R: crate::binding_utils::InternalSqlRunner + ?Sized,
+{
+    let use_plan_baselines = sctx.use_plan_baselines();
+    sctx.set_use_plan_baselines(false);
+    let explained = crate::binding_utils::exec(sctx, &format!("EXPLAIN FORMAT='hint' {binding_sql}"), &[]);
+    sctx.set_use_plan_baselines(use_plan_baselines);
+    explained.map(|_| ())
 }
 
 /// Go `hasParam`: whether the statement holds a `?` parameter marker.
@@ -585,9 +605,8 @@ fn adjust_fix(fix_id: u64, fix_val: &str) -> Result<String, DriverError> {
             }
         }
         tidb_fixcontrol::FIX_45132 => {
-            let num: i64 = fix_val
-                .parse()
-                .map_err(|_| plain_error(format!("strconv.ParseInt: parsing \"{fix_val}\": invalid syntax")))?;
+            let num = tidb_go_strconv::parse_int(fix_val, 10, 64)
+                .map_err(|(_, error)| plain_error(error.to_string()))?;
             if num <= 10 {
                 return Ok(fix_val.to_owned());
             }

@@ -23,6 +23,7 @@
 //! clones the result into the child, so the parent keeps final-mode
 //! descriptors exactly as Go leaves them.
 
+use tidb_hack::collect::CollectResults;
 use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode, FieldTypeFlags};
 use tidb_expression_aggregation::{names, AggFuncDesc, AggFunctionMode, ByItems};
 use tidb_expr::column::Column;
@@ -323,10 +324,10 @@ fn make_new_agg(
 /// Go `getDefaultValues` (`rule_aggregation_push_down.go:293`): one value per
 /// aggregate for the outer-join NULL row; `None` when any function cannot
 /// produce one (evaluation error or the avg/group_concat arm).
-fn get_default_values(agg: &LogicalAggregation, child_schema: &Schema) -> Option<Vec<Datum>> {
+fn get_default_values(ctx: &RuleContext<'_>, agg: &LogicalAggregation, child_schema: &Schema) -> Option<Vec<Datum>> {
     let mut default_values = Vec::with_capacity(agg.agg_funcs.len());
     for agg_func in &agg.agg_funcs {
-        match agg_func.eval_null_value_in_outer_join(&NoColumns, child_schema) {
+        match agg_func.eval_null_value_in_outer_join(ctx.builder, child_schema) {
             Ok((value, true)) => default_values.push(value),
             // Go treats an evaluation error as "no default value".
             _ => return None,
@@ -402,7 +403,7 @@ fn try_to_push_down_agg(
     if (child_idx == 0 && join_type == LogicalJoinType::RightOuter)
         || (child_idx == 1 && join_type == LogicalJoinType::LeftOuter)
     {
-        match get_default_values(agg, &child_schema) {
+        match get_default_values(ctx, agg, &child_schema) {
             Some(values) => join.default_values = values,
             None => {
                 join.default_values = Vec::new();
@@ -840,7 +841,7 @@ fn push_down_over_join(
     // aggregations' own key info (their group-by columns are unique) is what
     // lets the join keep the other side's key, and with it the outer
     // aggregation's elimination below.
-    let mut join_plan = tidb_planner_core_operator_logicalop::rewrite::build_key_info_portal_with_allocator(
+    let mut join_plan = tidb_planner_core_operator_logicalop::rewrite::build_key_info_portal(
         LogicalPlan::Join(Box::new(join)),
         ctx.column_allocator,
     );
@@ -883,7 +884,7 @@ fn push_down_over_join(
     join_plan.set_children(vec![new_l, new_r]);
     if changed {
         // Go: join.SetChildren(lChild, rChild); BuildKeyInfoPortal(join).
-        join_plan = tidb_planner_core_operator_logicalop::rewrite::build_key_info_portal_with_allocator(
+        join_plan = tidb_planner_core_operator_logicalop::rewrite::build_key_info_portal(
             join_plan,
             ctx.column_allocator,
         );
@@ -966,7 +967,7 @@ fn agg_push_down(ctx: &RuleContext<'_>, plan: LogicalPlan) -> Result<LogicalPlan
         let new_children = children
             .into_iter()
             .map(|child| agg_push_down(ctx, child))
-            .collect::<Result<Vec<_>, PlanError>>()?;
+            .collect_results()?;
         plan.set_children(new_children);
     }
     Ok(plan)
@@ -1032,7 +1033,7 @@ mod tests {
         base.base
             .set_stats(Some(StatsInfo::new(rows, [(id, rows)])));
         let mut source = DataSource::new(base, id, table);
-        source.table_stats = Some(StatsInfo::new(rows, [(id, rows)]));
+        source.table_stats = Some(StatsInfo::new(rows, [(id, rows)]).into());
         LogicalPlan::DataSource(Box::new(source))
     }
 

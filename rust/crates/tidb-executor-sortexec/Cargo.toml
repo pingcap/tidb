@@ -20,6 +20,7 @@ tidb-memory = { path = "../tidb-memory" }
 tidb-spill-storage = { path = "../tidb-spill-storage" }
 tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 tidb-goruntime = { path = "../tidb-goruntime" }
+tidb-logutil = { path = "../tidb-logutil" }
 tidb-driver-error = { path = "../tidb-driver-error" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-go-rand = { path = "../tidb-go-rand" }

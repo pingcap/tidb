@@ -542,11 +542,9 @@ const JOIN_PREDICATE_PUSH_DOWN: &[PushDownCase] = &[
     (
         "select * from t as t1 join t as t2 on t1.b = t2.b \
          where (t1.c=1 and ((t1.a=3 and t2.a=3) or (t1.a=4 and t2.a=4)))",
-        // Live Go: the c=1 residual rides as a Selection above the
-        // Batch_Point_Get; the corpus parser clears pending at the
-        // anonymous `table:t` point-get row, so the parsed per-side
-        // contract here is empty on both sides.
-        "[]",
+        // Live Go: the c=1 residual rides as a Selection above the left
+        // Batch_Point_Get, which prints the base table `t`.
+        "[eq(test.t.c, 1)]",
         "[]",
         &[],
     ),
@@ -953,6 +951,7 @@ fn conditions_by_side(session: &mut Session, sql: &str) -> (Vec<String>, Vec<Str
     let mut left = Vec::new();
     let mut right = Vec::new();
     let mut pending: Vec<String> = Vec::new();
+    let mut scan_seen = false;
     for row in &plan[join_at + 1..] {
         let access_object = cell_text(&row[3]);
         let info = cell_text(&row[4]);
@@ -981,11 +980,16 @@ fn conditions_by_side(session: &mut Session, sql: &str) -> (Vec<String>, Vec<Str
             pending.extend(conditions);
             continue;
         };
-        // `t1` is Go's Left and `t2` its Right; any other alias is a table
-        // this corpus does not name, and its conditions go with it.
+        // `t1` is Go's Left and `t2` its Right. A point get prints the base
+        // table `t` for either alias: the join's first scan is its left child.
+        // Any other alias is a table this corpus does not name, and its
+        // conditions go with it.
+        let first_scan = !std::mem::replace(&mut scan_seen, true);
         let side = match alias {
             "t1" => &mut left,
             "t2" => &mut right,
+            "t" if first_scan => &mut left,
+            "t" => &mut right,
             _ => {
                 pending.clear();
                 continue;

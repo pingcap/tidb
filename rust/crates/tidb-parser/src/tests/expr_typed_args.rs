@@ -158,6 +158,7 @@ fn extract() {
     assert_eq!(
         expr,
         &Expr::Extract {
+            name: "extract".into(),
             unit: "YEAR".to_string(),
             value: Box::new(Expr::Column(tidb_ast::name_path(["a"]))),
         }

@@ -45,3 +45,22 @@ fn show_variants_distinct_and_constants() {
 
     assert_eq!(strings(&mut session, "select 1 + 1, 'x'"), vec![vec!["2", "x"]]);
 }
+
+/// Go `collate.GetSupportedCollations`: a cluster on the old collation
+/// framework has only the parser's binary collations.
+#[test]
+fn the_old_collation_framework_lists_its_own_collations() {
+    let mut session = Session::new();
+    tidb_datatype::set_new_collation_enabled_for_test(false);
+    let names = "ascii_bin binary gb18030_bin gbk_bin latin1_bin utf8_bin utf8mb4_bin";
+    for sql in [
+        "show collation",
+        "select collation_name from information_schema.collations",
+        "select collation_name from information_schema.collation_character_set_applicability",
+    ] {
+        let mut listed: Vec<String> =
+            strings(&mut session, sql).into_iter().map(|mut row| row.remove(0)).collect();
+        listed.sort();
+        assert_eq!(listed.join(" "), names, "{sql}");
+    }
+}

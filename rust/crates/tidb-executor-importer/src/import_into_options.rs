@@ -62,6 +62,14 @@ const CSV_ONLY_OPTIONS: &[&str] = &[
 /// Go `allowedOptionsOfImportFromQuery`.
 const QUERY_ALLOWED_OPTIONS: &[&str] = &["disk_quota", "thread", "disable_precheck"];
 
+/// Go `disallowedOptionsOfNextGen`: a next-gen cluster under SEM only
+/// imports by global sort, through its own cloud storage URI.
+const DISALLOWED_OPTIONS_OF_NEXT_GEN: &[&str] =
+    &["disk_quota", "max_write_speed", "cloud_storage_uri", "thread", "checksum_table", "record_errors"];
+
+/// Go `disallowedOptionsForSEM`.
+const DISALLOWED_OPTIONS_FOR_SEM: &[&str] = &["__max_engine_size", "__force_merge_step", "__manual_recovery"];
+
 /// What the constant an option's literal folds to is, in the terms Go's
 /// `optAsString` / `optAsInt64` test.
 enum OptionValue {
@@ -94,7 +102,7 @@ fn unsupported_option(name: &str, reason: &str) -> DriverError {
     )
 }
 
-fn bytes_text(bytes: &[u8]) -> OptionValue {
+fn option_text(bytes: &[u8]) -> OptionValue {
     // The plan is stored as JSON, which has no bytes outside UTF-8.
     OptionValue::Text(String::from_utf8_lossy(bytes).into_owned())
 }
@@ -107,8 +115,8 @@ fn classify(value: &Expr) -> OptionValue {
         Expr::CharsetString { value, .. } => OptionValue::Text(value.clone()),
         // A hex or bit literal is the string of its bytes, `TypeVarString` too.
         Expr::Hex(digits) => tidb_datatype::parse_hex_str(&format!("0x{digits}"))
-            .map_or(OptionValue::Other, |literal| bytes_text(literal.as_bytes())),
-        Expr::Bit(value) => bytes_text(value.as_bytes()),
+            .map_or(OptionValue::Other, |literal| option_text(literal.as_bytes())),
+        Expr::Bit(value) => option_text(value.as_bytes()),
         Expr::CharsetBinary { value, .. } => classify(value),
         Expr::Int(text) => text.parse::<i64>().map_or(OptionValue::Other, OptionValue::Int),
         Expr::Unary(UnaryOp::Plus, inner) => match classify(inner) {
@@ -142,20 +150,21 @@ pub(crate) fn as_int(option: &LoadDataOption) -> Result<i64, DriverError> {
 /// Go `units.RAMInBytes`.
 pub(crate) use tidb_config_configtypes::ram_in_bytes;
 
-/// `objstore.ParseBackend` + `isSupportedCloudStorageBackend`: only the S3,
-/// GCS and Azure families are cloud storage backends.
-fn is_supported_cloud_storage_uri(uri: &str) -> bool {
-    let Some((scheme, rest)) = uri.split_once("://") else {
-        return false;
-    };
-    if scheme.is_empty() || !scheme.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'-' || byte == b'.') {
-        return false;
+/// Go `initOptions` for `cloud_storage_uri`: its endpoint is one
+/// `allowed_endpoints` admits, and its backend is of the S3, GCS or Azure
+/// family.
+fn check_cloud_storage_uri(name: &str, uri: &str, allowed_endpoints: &str) -> Result<(), DriverError> {
+    let mut url = tidb_objstore::parse_raw_url(uri).map_err(|_| invalid(name))?;
+    if !tidb_objstore::endpoint::is_allowed_endpoint(&url, allowed_endpoints).map_err(|_| invalid(name))? {
+        return Err(DriverError::from(tidb_exeerrors::ERR_LOAD_DATA_INVALID_URI.fast_gen_by_args(&[
+            name.into(),
+            "storage endpoint is not allowed by tidb_cloud_storage_allowed_endpoints".into(),
+        ])));
     }
-    let bucket = rest.split(['/', '?']).next().unwrap_or_default();
-    matches!(
-        scheme.to_ascii_lowercase().as_str(),
-        "s3" | "ks3" | "oss" | "tos" | "gcs" | "gs" | "azure" | "azblob"
-    ) && !bucket.is_empty()
+    match tidb_objstore::parse_backend_from_url(&mut url, None) {
+        Ok(backend) if super::import::is_supported_cloud_storage_backend(&backend) => Ok(()),
+        _ => Err(invalid(name)),
+    }
 }
 
 /// Go `config.ParseCharset`.
@@ -177,13 +186,18 @@ fn is_valid_name(name: &str, max_len: usize) -> bool {
 /// Validates an `IMPORT INTO` statement the way Go's planner and executor do
 /// before reading its source: `initOptions` in its order, then the path and
 /// format checks of `checkFieldParams`.
-pub fn validate_import_into_options(stmt: &ImportIntoStmt) -> Result<(), DriverError> {
-    validate_import_into_options_with_cloud_storage(stmt, "")?;
-    check_field_params(stmt)
+pub fn validate_import_into_options(stmt: &ImportIntoStmt, allowed_endpoints: &str) -> Result<(), DriverError> {
+    validate_import_into_options_with_cloud_storage(stmt, "", allowed_endpoints)?;
+    crate::import::Plan::new_import_plan(stmt, 1, "")?.check_field_params()
 }
 
 /// Go `Plan.initOptions`: validation before controller construction.
-pub(crate) fn validate_import_into_options_with_cloud_storage(stmt: &ImportIntoStmt, default_cloud_storage_uri: &str) -> Result<(), DriverError> {
+/// `allowed_endpoints` is `@@global.tidb_cloud_storage_allowed_endpoints`.
+pub(crate) fn validate_import_into_options_with_cloud_storage(
+    stmt: &ImportIntoStmt,
+    default_cloud_storage_uri: &str,
+    allowed_endpoints: &str,
+) -> Result<(), DriverError> {
     let (format, path) = match &stmt.source {
         ImportSource::File { path, format } => (
             format
@@ -217,6 +231,29 @@ pub(crate) fn validate_import_into_options_with_cloud_storage(stmt: &ImportIntoS
         specified.push(option);
     }
     let find = |name: &str| specified.iter().copied().find(|option| option.name == name);
+
+    if tidb_planner::import_into::sem_is_enabled() {
+        if tidb_config_kerneltype::is_next_gen() {
+            // Checked here, not in the planner, so the cloud storage URI
+            // cannot change in between.
+            if default_cloud_storage_uri.is_empty() {
+                return Err(DriverError::from(
+                    tidb_plannererrors::ERR_NOT_SUPPORTED_WITH_SEM
+                        .gen_with_stack_by_args(&["IMPORT INTO with local sort".into()]),
+                ));
+            }
+            for name in DISALLOWED_OPTIONS_OF_NEXT_GEN {
+                if find(name).is_some() {
+                    return Err(unsupported_option(name, "nextgen kernel"));
+                }
+            }
+        }
+        for name in DISALLOWED_OPTIONS_FOR_SEM {
+            if find(name).is_some() {
+                return Err(unsupported_option(name, "SEM enabled"));
+            }
+        }
+    }
 
     if format != "csv" && format != "auto" {
         for name in CSV_ONLY_OPTIONS {
@@ -321,8 +358,8 @@ pub(crate) fn validate_import_into_options_with_cloud_storage(stmt: &ImportIntoS
     let mut cloud_storage_uri = default_cloud_storage_uri.to_owned();
     if let Some(option) = find("cloud_storage_uri") {
         cloud_storage_uri = as_string(option)?;
-        if !cloud_storage_uri.is_empty() && !is_supported_cloud_storage_uri(&cloud_storage_uri) {
-            return Err(invalid(&option.name));
+        if !cloud_storage_uri.is_empty() {
+            check_cloud_storage_uri(&option.name, &cloud_storage_uri, allowed_endpoints)?;
         }
     }
     if let Some(option) = find("__max_engine_size") {
@@ -345,29 +382,5 @@ pub(crate) fn validate_import_into_options_with_cloud_storage(stmt: &ImportIntoS
         ));
     }
 
-    Ok(())
-}
-
-/// Go `LoadDataController.checkFieldParams`: invoked after plan construction.
-pub(crate) fn check_field_params(stmt: &ImportIntoStmt) -> Result<(), DriverError> {
-    let (format, path) = match &stmt.source {
-        ImportSource::File { path, format } => (
-            format.as_deref().map_or_else(|| "auto".to_owned(), str::to_ascii_lowercase),
-            Some(path.as_str()),
-        ),
-        ImportSource::Select(_) => ("auto".to_owned(), None),
-    };
-    if let Some("") = path {
-        return Err(code(
-            &tidb_exeerrors::ERR_LOAD_DATA_EMPTY_PATH,
-            "The value of INFILE must not be empty when LOAD DATA from LOCAL".to_owned(),
-        ));
-    }
-    if !matches!(format.as_str(), "csv" | "parquet" | "sql" | "auto") {
-        return Err(code(
-            &tidb_exeerrors::ERR_LOAD_DATA_UNSUPPORTED_FORMAT,
-            format!("The FORMAT '{format}' is not supported"),
-        ));
-    }
     Ok(())
 }

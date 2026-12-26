@@ -670,17 +670,11 @@ impl Read for JsonTokenReader<'_> {
     }
 }
 
-fn parse_hex_quad(bytes: Option<&[u8]>) -> Option<u16> {
-    let bytes: &[u8; 4] = bytes?.try_into().ok()?;
-    bytes.iter().try_fold(0_u16, |value, byte| {
-        let digit = match byte {
-            b'0'..=b'9' => u16::from(byte - b'0'),
-            b'a'..=b'f' => u16::from(byte - b'a' + 10),
-            b'A'..=b'F' => u16::from(byte - b'A' + 10),
-            _ => return None,
-        };
-        Some(value * 16 + digit)
-    })
+fn parse_hex_quad(digits: Option<&[u8]>) -> Option<u16> {
+    let (pairs, _) = digits?.as_chunks::<2>();
+    let mut bytes = [0; 2];
+    tidb_goruntime::go_hex::decode_pairs(&mut bytes, pairs).ok()?;
+    Some(u16::from_be_bytes(bytes))
 }
 
 #[cfg(test)]

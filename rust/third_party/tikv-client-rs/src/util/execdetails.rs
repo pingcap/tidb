@@ -9,6 +9,7 @@ use std::time::Duration;
 use crate::proto::kvrpcpb;
 use crate::trace::TraceContext;
 
+use super::duration::go_duration;
 use super::{format_bytes, format_duration};
 
 struct CommitDetailsContextKey;
@@ -1201,21 +1202,21 @@ impl fmt::Display for WriteDetail {
             format_duration(self.apply_write_memtable_duration),
             format_duration(self.scheduler_process_duration),
         )?;
-        if !self.scheduler_latch_wait_duration.is_zero() {
+        if go_duration(self.scheduler_latch_wait_duration) > 0 {
             write!(
                 formatter,
                 ", latch_wait: {}",
                 format_duration(self.scheduler_latch_wait_duration)
             )?;
         }
-        if !self.scheduler_pessimistic_lock_wait_duration.is_zero() {
+        if go_duration(self.scheduler_pessimistic_lock_wait_duration) > 0 {
             write!(
                 formatter,
                 ", pessimistic_lock_wait: {}",
                 format_duration(self.scheduler_pessimistic_lock_wait_duration)
             )?;
         }
-        if !self.scheduler_throttle_duration.is_zero() {
+        if go_duration(self.scheduler_throttle_duration) > 0 {
             write!(
                 formatter,
                 ", throttle: {}",
@@ -1283,7 +1284,7 @@ impl fmt::Display for TimeDetail {
         ];
         let mut present = fields
             .into_iter()
-            .filter(|(_, duration)| !duration.is_zero())
+            .filter(|(_, duration)| go_duration(*duration) > 0)
             .peekable();
         if present.peek().is_none() {
             return Ok(());
@@ -2138,6 +2139,42 @@ mod tests {
         assert_eq!(left.get_snapshot_duration, millis(6));
     }
 
+    /// client-go's texts of counters that TiKV sent below zero.
+    #[test]
+    fn wrapped_counters_are_negative_as_in_client_go() {
+        let below_zero = |nanos: u64| nanos.wrapping_neg();
+        let mut detail = WriteDetail::default();
+        detail.merge_from_pb(Some(&kvrpcpb::WriteDetail {
+            persist_log_nanos: 3_000_000,
+            raft_db_write_leader_wait_nanos: below_zero(125),
+            apply_log_nanos: 2_000_000,
+            apply_write_leader_wait_nanos: below_zero(84),
+            latch_wait_nanos: below_zero(1),
+            process_nanos: 1_000,
+            ..Default::default()
+        }));
+        let text = |wait| {
+            format!("write_detail: {{store_batch_wait: 0s, propose_send_wait: 0s, persist_log: {{total: 3ms, write_leader_wait: {wait}, sync_log: 0s, write_memtable: 0s}}, commit_log: 0s, apply_batch_wait: 0s, apply: {{total:2ms, mutex_lock: 0s, write_leader_wait: -84ns, write_wal: 0s, write_memtable: 0s}}, scheduler: {{process: 1µs}}}}")
+        };
+        assert_eq!(detail.to_string(), text("-125ns"));
+        detail.merge_from_pb(Some(&kvrpcpb::WriteDetail {
+            raft_db_write_leader_wait_nanos: 1_125,
+            ..Default::default()
+        }));
+        assert_eq!(detail.to_string(), text("1µs"));
+
+        let mut detail = TimeDetail::default();
+        detail.merge_from_pb(
+            Some(&kvrpcpb::TimeDetailV2 {
+                wait_wall_time_ns: below_zero(7),
+                process_wall_time_ns: 1_000_000,
+                ..Default::default()
+            }),
+            None,
+        );
+        assert_eq!(detail.to_string(), "time_detail: {total_process_time: 1ms}");
+    }
+
     fn full_write_detail(multiplier: u32) -> WriteDetail {
         WriteDetail {
             store_batch_wait_duration: millis(1) * multiplier,
@@ -2578,32 +2615,6 @@ mod tests {
             let untouched = Arc::new(ExecDetails::default());
             transaction(false).get(vec![5_u8]).await.unwrap();
             assert_eq!(untouched.snapshot(), Default::default());
-        }
-
-        /// The legacy traffic scope only collects when the statement has no
-        /// `ExecDetails`, so a caller summing both never double counts.
-        #[tokio::test(flavor = "multi_thread")]
-        async fn traffic_goes_to_exec_details_before_the_legacy_scope() {
-            let details = Arc::new(ExecDetails::default());
-            let network = Arc::new(crate::traffic::NetworkTrafficDetails::default());
-            let context =
-                context_with_exec_details(&crate::trace::TraceContext::new(), details.clone());
-            let txn = transaction(false);
-            crate::trace::with_trace_context(
-                context,
-                crate::traffic::with_network_traffic_details(network.clone(), txn.get(vec![5_u8])),
-            )
-            .await
-            .unwrap();
-            assert!(details.snapshot().traffic.sent_kv_total > 0);
-            assert_eq!(network.snapshot(), Default::default());
-
-            let network = Arc::new(crate::traffic::NetworkTrafficDetails::default());
-            let txn = transaction(false);
-            crate::traffic::with_network_traffic_details(network.clone(), txn.get(vec![5_u8]))
-                .await
-                .unwrap();
-            assert!(network.snapshot().sent_kv_total > 0);
         }
     }
 }

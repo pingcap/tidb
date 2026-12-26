@@ -106,7 +106,7 @@ impl std::error::Error for SqlQueryError {}
 pub fn mysql_error_of(error: Box<dyn std::error::Error + Send + Sync>) -> tidb_terror::MysqlError {
     match error.downcast::<SqlQueryError>() {
         Ok(error) => (*error).into(),
-        Err(error) => tidb_terror::MysqlError::unknown(error.to_string()),
+        Err(error) => tidb_terror::MysqlError::of_cause(&*error),
     }
 }
 
@@ -228,6 +228,7 @@ pub fn lock_sql_error(error: &LockSqlError) -> SqlQueryError {
     SqlQueryError {
         write_conflict: error.write_conflict.clone(),
         identity: error.identity,
+        cause: error.deadlock.clone(),
         ..SqlQueryError::new(error.code, error.state, error.message.clone())
     }
 }

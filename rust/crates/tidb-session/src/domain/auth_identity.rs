@@ -21,7 +21,6 @@
 //! leaf models only that request/result contract. A matched identity is not a
 //! password check and does not claim an authenticated session.
 
-use std::cmp::Ordering;
 
 /// Go's default authentication plugin used by the SkipWithGrant path.
 pub const DEFAULT_AUTH_PLUGIN: &str = "mysql_native_password";
@@ -278,7 +277,7 @@ impl IdentityCatalog {
     #[must_use]
     pub fn new(records: impl IntoIterator<Item = MatchedIdentity>) -> Self {
         let mut records: Vec<_> = records.into_iter().collect();
-        records.sort_by(|left, right| compare_host(&left.host, &right.host));
+        records.sort_by(|left, right| tidb_privilege::compare_host(&left.host, &right.host));
         Self { records }
     }
 
@@ -353,38 +352,3 @@ impl IdentityCatalog {
             .find(|identity| identity.username == username && tidb_privilege::host_matches(&identity.host, host))
     }
 }
-
-fn compare_host(left: &str, right: &str) -> Ordering {
-    // This is the source compareHost ordering: `%` and the empty string are
-    // catch-alls, then non-suffix patterns precede suffix `%` patterns, and
-    // longer suffix patterns are more specific.
-    if left == "%" || right == "%" {
-        return match (left == "%", right == "%") {
-            (true, true) => Ordering::Equal,
-            (false, true) => Ordering::Less,
-            (true, false) => Ordering::Greater,
-            (false, false) => unreachable!("catch-all branch requires a percent pattern"),
-        };
-    }
-    if left.is_empty() || right.is_empty() {
-        return match (left.is_empty(), right.is_empty()) {
-            (true, true) => Ordering::Equal,
-            (false, true) => Ordering::Less,
-            (true, false) => Ordering::Greater,
-            (false, false) => unreachable!("catch-all branch requires an empty pattern"),
-        };
-    }
-
-    let left_suffix = left.ends_with('%');
-    let right_suffix = right.ends_with('%');
-    if left_suffix || right_suffix {
-        return match (left_suffix, right_suffix) {
-            (false, true) => Ordering::Less,
-            (true, false) => Ordering::Greater,
-            (true, true) => right.len().cmp(&left.len()),
-            (false, false) => unreachable!("suffix branch requires a suffix pattern"),
-        };
-    }
-    left.cmp(right)
-}
-

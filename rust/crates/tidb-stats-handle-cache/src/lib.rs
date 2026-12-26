@@ -242,7 +242,7 @@ impl StatsCacheImpl {
             self.update_from_source_unrecovered(source, physical_ids, is_cancelled)
         }))
         .unwrap_or_else(|payload| {
-            tidb_logutil::log_recovered_panic("StatsCacheImpl.Update", payload.as_ref());
+            tidb_util::misc::recover("stats", "StatsCacheImpl.Update", payload);
             Err(UpdateError::Panicked)
         })
     }

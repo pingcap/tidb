@@ -1257,9 +1257,8 @@ fn multi_statement_admission_follows_capability_then_sysvar() {
         2
     );
 
-    // WARN admits and DEFERS the warning: it must survive the statements'
-    // own warning resets and land after the LAST one runs, where the next
-    // SHOW WARNINGS reads it (Go appends parserWarns to the last StmtCtx).
+    // WARN admits and the warning belongs to the LAST statement (Go appends
+    // parserWarns to the last StmtCtx, before its result is written).
     session
         .run("SET SESSION tidb_multi_statement_mode='WARN'")
         .unwrap();
@@ -1271,16 +1270,34 @@ fn multi_statement_admission_follows_capability_then_sysvar() {
         2
     );
     session.run("SELECT 1").unwrap();
+    assert_eq!(session.warnings().len(), 0, "not the last statement");
     session.run("SELECT 2").unwrap();
-    assert_eq!(session.warnings().len(), 0, "not yet flushed");
-    session.flush_multi_statement_warning();
     let warnings = warnings_of(&session);
     assert_eq!(warnings.len(), 1);
     assert_eq!(warnings[0].0, 8130);
 
-    // The flush is one-shot: nothing left for a second chain's flush.
+    // Nothing is left for the next statement.
     session.run("SELECT 3").unwrap();
-    session.flush_multi_statement_warning();
+    assert_eq!(session.warnings().len(), 0);
+
+    // The parser warnings of an earlier statement move to the last one too,
+    // before 8130.
+    session
+        .split_statements("SELECT /*+ nosuch(1) */ 1; SELECT 2", false)
+        .unwrap();
+    session.run("SELECT /*+ nosuch(1) */ 1").unwrap();
+    assert_eq!(session.warnings().len(), 0, "the hint's warning waits");
+    session.run("SELECT 2").unwrap();
+    let warnings = warnings_of(&session);
+    assert_eq!(warnings.iter().map(|warning| warning.0).collect::<Vec<_>>(), [8061, 8130]);
+
+    // An aborted text drops them.
+    session
+        .split_statements("SELECT /*+ nosuch(1) */ 1; SELECT 2", false)
+        .unwrap();
+    session.run("SELECT /*+ nosuch(1) */ 1").unwrap();
+    session.finish_multi_statements();
+    session.run("SELECT 2").unwrap();
     assert_eq!(session.warnings().len(), 0);
 
     // A text that does not parse is handed back WHOLE, so the ordinary

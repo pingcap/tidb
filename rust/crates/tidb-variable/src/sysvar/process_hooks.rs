@@ -29,7 +29,7 @@ fn on(value: &str) -> bool {
 
 /// Go `BoolToOnOff`.
 fn on_off(value: bool) -> String {
-    if value { "ON" } else { "OFF" }.to_owned()
+    tidb_vardef::option_values::bool_to_on_off(value).to_owned()
 }
 
 /// `|vd, s|`: `vd` is the session's keyspace runtime's vardef snapshot
@@ -118,8 +118,11 @@ set_global! {
     set_tidb_max_auto_analyze_time => |vd, s| if let Ok(v) = s.parse::<i64>() {
         vd.max_auto_analyze_time().store(v, SeqCst);
     };
-    set_tidb_stats_cache_mem_quota => |vd, s| if let Ok(v) = s.parse::<i64>() {
-        tidb_vardef::STATS_CACHE_MEM_QUOTA.store(v, SeqCst);
+    set_tidb_stats_cache_mem_quota => |vd, s| {
+        let v = crate::varsutil::tidb_opt_int64(s, tidb_vardef::defaults::DEF_TIDB_STATS_CACHE_MEM_QUOTA);
+        if tidb_vardef::STATS_CACHE_MEM_QUOTA.swap(v, SeqCst) != v {
+            crate::domain_slots::stats_cache_capacity(v);
+        }
     };
     set_tidb_memory_usage_alarm_keep_record_num => |vd, s| if let Ok(v) = s.parse::<i64>() {
         tidb_vardef::MEMORY_USAGE_ALARM_KEEP_RECORD_NUM.store(v, SeqCst);
@@ -148,6 +151,8 @@ set_global! {
             .unwrap_or(tidb_vardef::defaults::DEF_TIDB_DDL_REORG_WORKER_COUNT as i32),
         SeqCst,
     );
+    set_tidb_ddl_reorg_task_concurrency_limit => |vd, s| tidb_vardef::DDL_REORG_TASK_CONCURRENCY_LIMIT.store(s.parse().unwrap_or(0), SeqCst);
+    set_tidb_dxf_task_concurrency_limit => |vd, s| tidb_vardef::DXF_TASK_CONCURRENCY_LIMIT.store(s.parse().unwrap_or(0), SeqCst);
     set_tidb_ddl_reorg_batch_size => |vd, s| vd.ddl_reorg_batch_size().store(
         s.parse::<i32>().ok().filter(|cnt| *cnt > 0)
             .unwrap_or(tidb_vardef::defaults::DEF_TIDB_DDL_REORG_BATCH_SIZE as i32),
@@ -320,6 +325,10 @@ pub(super) fn set_tidb_circuit_breaker_pd_metadata_error_rate_threshold_ratio(
         )));
     }
     tidb_vardef::set_circuit_breaker_pd_metadata_error_rate_threshold_ratio(v);
+    // Go `changePDMetadataCircuitBreakerErrorRateThresholdRatio`.
+    tikv_client::change_pd_region_meta_circuit_breaker_settings(|config| {
+        config.error_rate_threshold_pct = (v * 100.0) as u32;
+    });
     Ok(())
 }
 
@@ -354,21 +363,6 @@ get_global! { |vd|
         tidb_vardef::circuit_breaker_pd_metadata_error_rate_threshold_ratio().to_string();
 }
 
-/// Go `fmt.Sprintf("%g", v)` for a ratio: the shortest representation,
-/// in exponent form (`1e-05`) below 1e-4.
-fn go_g(v: f64) -> String {
-    if v != 0.0 && v.abs() < 1e-4 {
-        let formatted = format!("{v:e}");
-        let (mantissa, exponent) = formatted.split_once('e').expect("exponent form");
-        let (sign, digits) = match exponent.strip_prefix('-') {
-            Some(digits) => ('-', digits),
-            None => ('+', exponent),
-        };
-        return format!("{mantissa}e{sign}{digits:0>2}");
-    }
-    v.to_string()
-}
-
 /// Go `mysql.Priority2Str`.
 fn priority_to_str(priority: i32) -> String {
     match priority {
@@ -383,7 +377,7 @@ fn priority_to_str(priority: i32) -> String {
 
 get_global! { |vd|
     get_tidb_enable_resource_control => on_off(tidb_vardef::ENABLE_RESOURCE_CONTROL.load(SeqCst));
-    get_tidb_memory_usage_alarm_ratio => go_g(tidb_vardef::memory_usage_alarm_ratio());
+    get_tidb_memory_usage_alarm_ratio => tidb_go_strconv::format_float(tidb_vardef::memory_usage_alarm_ratio(), b'g', -1, 64);
     get_tidb_force_priority => priority_to_str(tidb_vardef::FORCE_PRIORITY.load(SeqCst));
 }
 
@@ -402,9 +396,6 @@ set_global! {
         crate::varsutil::tidb_opt_int64(s, tidb_vardef::defaults::DEF_TIDB_ANALYZE_SAMPLED_NDV_THRESHOLD),
         SeqCst,
     );
-    set_tidb_enable_auto_analyze_priority_queue => |vd, s| {
-        vd.enable_auto_analyze_priority_queue().store(on(s), SeqCst);
-    };
     // Go: `oracles.EnableTSValidation.Store(TiDBOptOn(val))`.
     set_tidb_enable_ts_validation => |vd, s| {
         tikv_client::oracle::oracles::ENABLE_TS_VALIDATION.store(on(s), SeqCst);
@@ -422,7 +413,7 @@ get_global! { |vd|
     get_tidb_analyze_default_num_buckets => vd.analyze_default_num_buckets().load(SeqCst).to_string();
     get_tidb_analyze_default_num_top_n => vd.analyze_default_num_top_n().load(SeqCst).to_string();
     get_tidb_analyze_sampled_ndv_threshold => vd.analyze_sampled_ndv_threshold().load(SeqCst).to_string();
-    get_tidb_enable_auto_analyze_priority_queue => on_off(vd.enable_auto_analyze_priority_queue().load(SeqCst));
+    get_tidb_enable_auto_analyze_priority_queue => on_off(true);
     get_tidb_committer_concurrency => tidb_tikvutil::COMMITTER_CONCURRENCY.load(SeqCst).to_string();
     get_tidb_enable_metadata_lock => on_off(tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()));
     get_tidb_schema_cache_size => tidb_vardef::SCHEMA_CACHE_SIZE_ORIGIN_TEXT
@@ -678,7 +669,7 @@ get_global! { |vd|
     get_tidb_stmt_summary_file_max_days => tidb_config::config_tree::config::get_global_config().instance.stmt_summary_file_max_days.to_string();
     get_tidb_stmt_summary_file_max_size => tidb_config::config_tree::config::get_global_config().instance.stmt_summary_file_max_size.to_string();
     get_tidb_stmt_summary_file_max_backups => tidb_config::config_tree::config::get_global_config().instance.stmt_summary_file_max_backups.to_string();
-    get_tidb_log_file_max_days => tidb_config::config_tree::config::get_global_config().log.file.max_days.to_string();
+    get_tidb_log_file_max_days => tidb_vardef::GLOBAL_LOG_MAX_DAYS.load(SeqCst).to_string();
 }
 
 set_global! {
@@ -718,10 +709,18 @@ set_global! {
         let value = crate::varsutil::tidb_opt_int64(s, 0) as u32;
         tidb_config::config_tree::config::update_global(|c| c.instance.max_connections = value);
     };
-    // Go also replaces the logger with the new file retention.
-    set_tidb_log_file_max_days => |vd, s| if let Ok(max_age) = s.parse::<i32>() {
-        tidb_config::config_tree::config::update_global(|c| c.log.file.max_days = max_age as _);
-    };
+}
+
+/// Go `tidb_log_file_max_days`'s `SetGlobal`: the running loggers are
+/// replaced by ones with the new file retention; the configuration keeps the
+/// value the server started with.
+pub(super) fn set_tidb_log_file_max_days(_vars: &mut SessionVars, val: &str) -> Result<(), VarError> {
+    let max_age = tidb_go_strconv::parse_int(val, 10, 32).map_err(|(_, error)| VarError::unknown(error.to_string()))?;
+    tidb_vardef::GLOBAL_LOG_MAX_DAYS.store(max_age as i32, SeqCst);
+    let mut cfg = tidb_config::config_tree::config::get_global_config().log.to_log_config();
+    cfg.config.file.max_days = max_age;
+    let core_fields = if tidb_keyspace::is_multi_keyspace_mode() { Vec::new() } else { Vec::from_iter(tidb_keyspace::keyspace_name_log_field()) };
+    tidb_logutil::replace_logger(&cfg, &core_fields).map_err(VarError::unknown)
 }
 
 /// Go `tidb_enable_ddl`'s `SetGlobal`: a change starts or ends this

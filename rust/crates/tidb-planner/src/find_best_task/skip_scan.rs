@@ -34,7 +34,7 @@ const UNSPECIFIED_LENGTH: i64 = -1;
 /// row in each, so the global estimate can undercount both the scan's and
 /// the partial aggregation's rows.
 pub(super) fn estimate_skip_scan_ndv(ds: &DataSource, sort_items: &[SortItem], group_ndv_skew_ratio: f64) -> f64 {
-    let (Some(stats), Some(table)) = (ds.table_stats.as_ref(), ds.statistic_table.as_ref()) else {
+    let (Some(stats), Some(table)) = (ds.table_stats.as_deref(), ds.statistic_table.as_ref()) else {
         return 0.0;
     };
     if sort_items.is_empty() || stats.stats_version() == tidb_stats::PSEUDO_VERSION {
@@ -110,40 +110,6 @@ pub(super) fn warn_skip_scan_before_path_matching(ds: &DataSource, reason: &str,
     if !sink.has_warning(&message) {
         sink.set_hint_warning(&message);
     }
-}
-
-/// The skip-scan half of Go `skylinePruning`'s path loop: keeps the paths
-/// that match the request, and only the one a `SKIP_SCAN` hint marked when it
-/// matches, which the answer reports.
-pub(super) fn retain_skip_scan_paths(
-    ds: &DataSource,
-    paths: &mut super::candidate_preparation::CostedPaths<'_>,
-    prop: &PhysicalProperty,
-    sink: Option<&dyn MppWarningSink>,
-) -> bool {
-    let mut kept = super::candidate_preparation::CostedPaths::new();
-    for &path in paths.iter() {
-        let (matched, matches_ignoring_order) = matches_skip_scan(ds, path, prop);
-        if !matched {
-            if path.force_skip_scan && !matches_ignoring_order {
-                if let Some(sink) = sink {
-                    sink.set_hint_warning(
-                        "skip_scan is inapplicable because the index cannot match the skip scan query pattern",
-                    );
-                }
-            }
-            continue;
-        }
-        if path.force_skip_scan {
-            kept.clear();
-            kept.push(path);
-            *paths = kept;
-            return true;
-        }
-        kept.push(path);
-    }
-    *paths = kept;
-    false
 }
 
 /// Go `matchesSkipScan`: whether a path can satisfy a property with
@@ -272,10 +238,10 @@ pub(super) fn has_hinted_skip_scan(plan: &PhysicalPlan) -> bool {
     match plan {
         PhysicalPlan::IndexScan(scan) => scan.skip_scan_hinted,
         PhysicalPlan::TableScan(scan) => scan.skip_scan_hinted,
-        PhysicalPlan::IndexReader(reader) => reader.index_plan.as_deref().is_some_and(has_hinted_skip_scan),
-        PhysicalPlan::TableReader(reader) => reader.table_plan.as_deref().is_some_and(has_hinted_skip_scan),
+        PhysicalPlan::IndexReader(reader) => reader.index_plan.as_ref().is_some_and(has_hinted_skip_scan),
+        PhysicalPlan::TableReader(reader) => reader.table_plan.as_ref().is_some_and(has_hinted_skip_scan),
         PhysicalPlan::CTE(cte) => {
-            has_hinted_skip_scan(&cte.seed_plan) || cte.recur_plan.as_deref().is_some_and(has_hinted_skip_scan)
+            has_hinted_skip_scan(&cte.seed_plan) || cte.recur_plan.as_ref().is_some_and(has_hinted_skip_scan)
         }
         _ => plan.children().iter().any(has_hinted_skip_scan),
     }
@@ -316,7 +282,7 @@ pub(super) fn apply_skip_scan_to_cop_task(prefix_count: usize, ndv: f64, hinted:
     if !cop.keep_order || !cop.root_task_conds.is_empty() {
         return false;
     }
-    let scan = if cop.index_plan_finished { cop.table_plan.as_deref_mut() } else { cop.index_plan.as_deref_mut() };
+    let scan = if cop.index_plan_finished { cop.table_plan.as_mut() } else { cop.index_plan.as_mut() };
     let Some(scan) = scan else {
         return false;
     };

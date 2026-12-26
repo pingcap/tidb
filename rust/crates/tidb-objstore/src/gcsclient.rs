@@ -20,6 +20,7 @@ use tidb_goruntime::proc::GoBlockOn as _;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
+use crate::retry::{Retryer, SendError};
 
 /// Go `storage.ScopeReadWrite`, the scope `opendal`'s GCS service asks for.
 const GCS_SCOPE: &str = "https://www.googleapis.com/auth/devstorage.read_write";
@@ -168,33 +169,100 @@ pub(crate) struct GcsClient {
     pub token: Option<GcsToken>,
     /// The JSON API's base, `opendal`'s endpoint.
     pub endpoint: String,
+    /// Go `opts.AccessRecording`.
+    pub access_rec: Option<Arc<tidb_objstore_recording::AccessStats>>,
 }
 
-/// Go `url.PathEscape`, which the Go storage client applies to bucket and
-/// object names: the unreserved bytes and `$&+:=@` stay, `/` and every
-/// other byte is escaped.
-fn escape_segment(segment: &str) -> String {
-    let mut escaped = String::with_capacity(segment.len());
-    for byte in segment.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'$' | b'&' | b'+' | b':' | b'=' | b'@') {
-            escaped.push(byte as char);
-        } else {
-            escaped.push_str(&format!("%{byte:02X}"));
-        }
+/// Go `roundTripperWrapper` and the storage client's retries, under
+/// `opendal`'s GCS service.
+pub(crate) struct Transport {
+    pub sender: opendal_http_transport_reqwest::ReqwestTransport,
+    pub access_rec: Option<Arc<tidb_objstore_recording::AccessStats>>,
+}
+
+/// Go `activeUploadWorkerCnt`: the parts being uploaded to GCS.
+static ACTIVE_UPLOAD_WORKER_CNT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Go `GetActiveUploadWorkerCount`.
+#[must_use]
+pub fn get_active_upload_worker_count() -> i64 {
+    ACTIVE_UPLOAD_WORKER_CNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// One of [`ACTIVE_UPLOAD_WORKER_CNT`], until its part is sent or dropped.
+struct ActiveUploadWorker;
+
+impl ActiveUploadWorker {
+    fn new() -> Self {
+        ACTIVE_UPLOAD_WORKER_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self
     }
-    escaped
 }
 
-#[cfg(test)]
-mod tests {
-    /// Go `url.PathEscape("p/a b+c=d;e?f")`.
-    #[test]
-    fn escape_segment_is_go_path_escape() {
-        assert_eq!(super::escape_segment("p/a b+c=d;e?f,g@h"), "p%2Fa%20b+c=d%3Be%3Ff%2Cg@h");
+impl Drop for ActiveUploadWorker {
+    fn drop(&mut self) {
+        ACTIVE_UPLOAD_WORKER_CNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl opendal::HttpTransport for Transport {
+    async fn fetch(
+        &self,
+        req: http::Request<opendal::Buffer>,
+    ) -> opendal::Result<http::Response<opendal::HttpBody>> {
+        let has = |name: &str| {
+            req.uri().query().is_some_and(|q| q.split('&').any(|p| p.split('=').next() == Some(name)))
+        };
+        // Go `GCSWriter`'s XML multipart requests go around the storage
+        // client.
+        let _worker = has("partNumber").then(ActiveUploadWorker::new);
+        let retryer = if has("partNumber") {
+            Retryer::GcsPart
+        } else if has("uploads") || has("uploadId") {
+            Retryer::GcsOnce
+        } else {
+            Retryer::Gcs
+        };
+        retryer
+            .fetch(|| {
+                if let Some(rec) = &self.access_rec {
+                    rec.rec_request(Some(req.method().as_str()));
+                }
+                self.sender.fetch(req.clone())
+            })
+            .await
     }
 }
 
 impl GcsClient {
+    /// One attempt of a rewrite request, authorized and counted.
+    async fn send_rewrite(&self, url: &str) -> std::result::Result<reqwest::Response, SendError> {
+        let mut req = http::Request::post(url)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(b"{}".to_vec())
+            .map_err(|_| Error::other("invalid GCS rewrite request"))?;
+        if let Some(loader) = &self.token {
+            use reqsign_core::{ProvideCredential as _, SignRequest as _};
+            let token = loader
+                .provide_credential(&self.ctx)
+                .await
+                .map_err(|_| Error::other("cannot load the GCS token"))?;
+            if let Some(token) = token {
+                let (mut parts, body) = req.into_parts();
+                reqsign_google::RequestSigner::new("storage")
+                    .with_scope(GCS_SCOPE)
+                    .sign_request(&self.ctx, &mut parts, Some(&token), None)
+                    .await
+                    .map_err(|_| Error::other("cannot sign the GCS request"))?;
+                req = http::Request::from_parts(parts, body);
+            }
+        }
+        if let Some(rec) = &self.access_rec {
+            rec.rec_request(Some(req.method().as_str()));
+        }
+        crate::retry::execute(&self.http, "GCS rewrite", req).await
+    }
+
     /// Go `ObjectHandle.CopierFrom(src).Run`: the rewrite of `src_bucket` /
     /// `src_name` to `dst_bucket` / `dst_name`, repeated with its rewrite
     /// token until the service reports it done.
@@ -202,39 +270,18 @@ impl GcsClient {
         let base = format!(
             "{}/storage/v1/b/{}/o/{}/rewriteTo/b/{}/o/{}",
             self.endpoint.trim_end_matches('/'),
-            escape_segment(src_bucket),
-            escape_segment(src_name),
-            escape_segment(dst_bucket),
-            escape_segment(dst_name),
+            tidb_go_url::path_escape_string(src_bucket),
+            tidb_go_url::path_escape_string(src_name),
+            tidb_go_url::path_escape_string(dst_bucket),
+            tidb_go_url::path_escape_string(dst_name),
         );
         let mut rewrite_token: Option<String> = None;
         loop {
             let url = match &rewrite_token {
-                Some(token) => format!("{base}?rewriteToken={}", escape_segment(token)),
+                Some(token) => format!("{base}?rewriteToken={}", tidb_go_url::path_escape_string(token)),
                 None => base.clone(),
             };
-            let mut req = http::Request::post(url)
-                .header(http::header::CONTENT_TYPE, "application/json")
-                .body(b"{}".to_vec())
-                .map_err(|_| Error::other("invalid GCS rewrite request"))?;
-            if let Some(loader) = &self.token {
-                use reqsign_core::{ProvideCredential as _, SignRequest as _};
-                let token = loader
-                    .provide_credential(&self.ctx)
-                    .await
-                    .map_err(|_| Error::other("cannot load the GCS token"))?;
-                if let Some(token) = token {
-                    let (mut parts, body) = req.into_parts();
-                    reqsign_google::RequestSigner::new("storage")
-                        .with_scope(GCS_SCOPE)
-                        .sign_request(&self.ctx, &mut parts, Some(&token), None)
-                        .await
-                        .map_err(|_| Error::other("cannot sign the GCS request"))?;
-                    req = http::Request::from_parts(parts, body);
-                }
-            }
-            let req = reqwest::Request::try_from(req).map_err(|_| Error::other("invalid GCS rewrite request"))?;
-            let resp = self.http.execute(req).await.map_err(|e| Error::other(format!("GCS rewrite: {}", e.without_url())))?;
+            let resp = Retryer::Gcs.run(|| self.send_rewrite(&url)).await?;
             let status = resp.status();
             let body = resp.bytes().await.unwrap_or_default();
             if !status.is_success() {

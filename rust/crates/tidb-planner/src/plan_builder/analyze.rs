@@ -238,7 +238,7 @@ impl Default for AnalyzePlanVars {
             enable_ddl_analyze_exec_opt: false,
             analyze_skip_column_types: BTreeSet::new(),
             persist_analyze_options: true,
-            analyze_column_options: tidb_vardef::tidb_vars::DEF_TIDB_ANALYZE_COLUMN_OPTIONS.to_owned(),
+            analyze_column_options: tidb_vardef::defaults::DEF_TIDB_ANALYZE_COLUMN_OPTIONS.to_owned(),
             default_num_buckets: tidb_vardef::ANALYZE_DEFAULT_NUM_BUCKETS.load(std::sync::atomic::Ordering::SeqCst),
             default_num_topn: tidb_vardef::ANALYZE_DEFAULT_NUM_TOP_N.load(std::sync::atomic::Ordering::SeqCst),
             analyze_sampled_ndv_threshold: tidb_vardef::ANALYZE_SAMPLED_NDV_THRESHOLD

@@ -28,7 +28,7 @@ use tidb_datatype::{DatumValueError, FieldType};
 use tidb_mysql::errors::SqlError;
 use tidb_sqlkiller::SqlKiller;
 
-use tidb_stats::cmsketch::{CmsSketch, MergeError, TopN};
+use tidb_stats::cmsketch::TopN;
 use tidb_stats::histogram::{merge_part_top_n_and_hist_to_global, GlobalMergeError, Histogram, HistogramMergeError};
 use tidb_stats::fm_sketch_ndv;
 use tidb_stats::merge_fm_sketch;
@@ -39,8 +39,6 @@ use tidb_stats::FmSketch;
 pub struct PartitionStatsItem {
     /// Partition histogram.
     pub histogram: Histogram,
-    /// Partition CMSketch.
-    pub cmsketch: Option<CmsSketch>,
     /// Partition TopN.
     pub topn: Option<TopN>,
     /// Partition FM sketch.
@@ -52,8 +50,6 @@ pub struct PartitionStatsItem {
 pub struct GlobalStatsItem {
     /// Global histogram, absent only when no partition item was supplied.
     pub histogram: Option<Histogram>,
-    /// Merged CMSketch.
-    pub cmsketch: Option<CmsSketch>,
     /// Global TopN.
     pub topn: Option<TopN>,
 }
@@ -67,8 +63,6 @@ pub enum GlobalStatsMergeError {
     Merge(GlobalMergeError),
     /// The decoded value could not be compared.
     Datum(DatumValueError),
-    /// Partition CMSketch dimensions differ.
-    Cms(MergeError),
     /// Partition histograms could not be merged.
     Histogram(HistogramMergeError),
 }
@@ -79,7 +73,6 @@ impl fmt::Display for GlobalStatsMergeError {
             Self::Killed(error) => error.message.fmt(formatter),
             Self::Merge(error) => error.fmt(formatter),
             Self::Datum(error) => error.fmt(formatter),
-            Self::Cms(error) => error.fmt(formatter),
             Self::Histogram(error) => error.fmt(formatter),
         }
     }
@@ -103,12 +96,6 @@ impl From<DatumValueError> for GlobalStatsMergeError {
     }
 }
 
-impl From<MergeError> for GlobalStatsMergeError {
-    fn from(error: MergeError) -> Self {
-        Self::Cms(error)
-    }
-}
-
 impl From<HistogramMergeError> for GlobalStatsMergeError {
     fn from(error: HistogramMergeError) -> Self {
         Self::Histogram(error)
@@ -129,7 +116,6 @@ pub fn merge_partition_stats_item<TZ: TimeZone + 'static>(
     if partitions.is_empty() {
         return Ok(GlobalStatsItem {
             histogram: None,
-            cmsketch: None,
             topn: None,
         });
     }
@@ -140,11 +126,6 @@ pub fn merge_partition_stats_item<TZ: TimeZone + 'static>(
             .iter()
             .map(|partition| partition.fm_sketch.as_ref()),
     );
-    let cmsketch = merge_partition_cmsketches(
-        partitions
-            .iter()
-            .map(|partition| partition.cmsketch.as_ref()),
-    )?;
     let histograms: Vec<Option<&Histogram>> = partitions.iter().map(|partition| Some(&partition.histogram)).collect();
     let topns: Vec<Option<&TopN>> = partitions.iter().map(|partition| partition.topn.as_ref()).collect();
     // Go's combined TopN + histogram merge; it leaves bucket NDV = 0 and the
@@ -162,7 +143,6 @@ pub fn merge_partition_stats_item<TZ: TimeZone + 'static>(
     histogram.ndv = global_ndv;
     Ok(GlobalStatsItem {
         histogram: Some(histogram),
-        cmsketch,
         topn,
     })
 }
@@ -184,23 +164,6 @@ pub fn merge_partition_fm_sketches<'a>(
     }
     fm_sketch_ndv(fm_sketch.as_ref()).min(total_count)
 }
-
-/// Go's CMS-worker reduction (`AsyncMergePartitionStats2GlobalStats`): it
-/// adopts the first non-nil sketch it receives.
-pub fn merge_partition_cmsketches<'a>(
-    sketches: impl IntoIterator<Item = Option<&'a CmsSketch>>,
-) -> Result<Option<CmsSketch>, GlobalStatsMergeError> {
-    let mut cmsketch = None;
-    for source in sketches {
-        match (&mut cmsketch, source) {
-            (None, Some(source)) => cmsketch = Some(source.clone()),
-            (Some(destination), Some(source)) => destination.merge(source)?,
-            _ => {}
-        }
-    }
-    Ok(cmsketch)
-}
-
 
 /// Go `uniqueGlobalNDV`: absent/empty partition histograms contribute zero;
 /// current rows bound old partition NDVs retained after deletes.

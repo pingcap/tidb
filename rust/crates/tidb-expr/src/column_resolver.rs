@@ -142,7 +142,7 @@ pub trait ColumnResolver {
 
     /// Go `er.planCtx.builder.ctx.BuiltinFunctionUsageInc`. A rewrite with no
     /// plan builder behind it (Go's nil `planCtx`) counts nothing.
-    fn builtin_function_usage_inc(&self, _scalar_func_sig_name: &str) {}
+    fn builtin_function_usage_inc(&self, _scalar_func_sig_name: &'static str) {}
 
     /// The current typed value of a prepared marker. Its absolute order is
     /// retained in the compiled expression, independently of this snapshot.
@@ -176,8 +176,13 @@ pub trait ColumnResolver {
     /// plan-aware rewriter produces. Ordinary scopes return a plain column;
     /// a nested-query scope may override this with a `CorrelatedColumn` that
     /// retains the outer binding identity.
-    fn resolve_expression(&self, path: &[tidb_ast::Name]) -> Option<Expression> {
-        self.resolve_column(path).map(Expression::Column)
+    ///
+    /// # Errors
+    ///
+    /// Go `toColumn`'s `ErrAmbiguous`: several columns of one scope match, and
+    /// no scope further out is asked.
+    fn resolve_expression(&self, path: &[tidb_ast::Name]) -> Result<Option<Expression>, EvalError> {
+        Ok(self.resolve_column(path).map(Expression::Column))
     }
 
     /// Go `clauseMsg` (`planbuilder.go:132`): the clause an unknown-column
@@ -405,7 +410,7 @@ impl<T: ColumnResolver + ?Sized> ColumnResolver for &T {
     fn user_vars(&self) -> Option<&tidb_variable::user_vars::UserVars> {
         (**self).user_vars()
     }
-    fn builtin_function_usage_inc(&self, scalar_func_sig_name: &str) {
+    fn builtin_function_usage_inc(&self, scalar_func_sig_name: &'static str) {
         (**self).builtin_function_usage_inc(scalar_func_sig_name);
     }
     fn allow_build_cast_array(&self) -> bool {
@@ -422,7 +427,7 @@ impl<T: ColumnResolver + ?Sized> ColumnResolver for &T {
     fn resolve_column(&self, path: &[tidb_ast::Name]) -> Option<Column> {
         (**self).resolve_column(path)
     }
-    fn resolve_expression(&self, path: &[tidb_ast::Name]) -> Option<Expression> {
+    fn resolve_expression(&self, path: &[tidb_ast::Name]) -> Result<Option<Expression>, EvalError> {
         (**self).resolve_expression(path)
     }
     fn clause_message(&self) -> &'static str {
@@ -601,9 +606,6 @@ impl ColumnResolver for ContextResolver<'_> {
     }
 
     fn fold_constant(&self, expression: &mut Expression, mode: ConstantFoldMode) {
-        if mode != ConstantFoldMode::Disabled {
-            crate::constant_fold::derive_constant_null_flag(expression);
-        }
         crate::constant_fold::fold_constant_in_mode(expression, self.0, mode);
     }
 

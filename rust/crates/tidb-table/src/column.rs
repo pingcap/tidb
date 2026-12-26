@@ -838,15 +838,15 @@ fn apply_zero_date(
 /// SQL-visible: it survives `sql_mode = ''` as an ERROR, because it is the
 /// document that cannot exist, not a value that can be clamped.
 pub fn json_write_error(error: &tidb_datatype::DatumValueError) -> Option<tidb_exprctx::EvalError> {
-    let json = match error {
-        tidb_datatype::DatumValueError::InvalidJsonCharset => tidb_exprctx::JsonError::InvalidCharset,
-        tidb_datatype::DatumValueError::Json(tidb_datatype::BinaryJSONError::EmptyDocument) => {
-            tidb_exprctx::JsonError::EmptyText
+    match error {
+        tidb_datatype::DatumValueError::InvalidJsonCharset => {
+            Some(tidb_exprctx::EvalError::Json(tidb_exprctx::JsonError::InvalidCharset))
         }
-        tidb_datatype::DatumValueError::Json(_) => tidb_exprctx::JsonError::InvalidText,
-        _ => return None,
-    };
-    Some(tidb_exprctx::EvalError::Json(json))
+        tidb_datatype::DatumValueError::Json(error) => {
+            Some(tidb_expr::binary_json_error(error.clone()))
+        }
+        _ => None,
+    }
 }
 
 /// A value as MySQL prints it inside a conversion error message.

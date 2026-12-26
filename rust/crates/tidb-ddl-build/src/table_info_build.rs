@@ -83,6 +83,7 @@ use crate::column_field_type::{
     build_field_type as build_shared_field_type,
     process_column_flags, check_too_big_field_length_and_try_auto_convert, ColumnTypeError,
 };
+use tidb_goruntime::go_runtime::GoSharedSlice;
 use tidb_hack::GoCaseCompare;
 use tidb_model::column::{
     ColumnDefaultValue, ColumnInfo, GoAny, GoStringSet, CURR_LATEST_COLUMN_INFO_VERSION,
@@ -497,6 +498,10 @@ fn build_table_info_with_column_types(
     let mut columns = Vec::with_capacity(create.columns.len());
     let mut inline_slots = Vec::new();
     for (offset, column) in create.columns.iter().enumerate() {
+        if let Some(types) = field_types {
+            let built = &types[offset];
+            warn_deprecated_integer_display_width(built.code(), (built.flen() != -1).then(|| built.flen()), context);
+        }
         let (info, inline) = build_column(
             offset,
             column,
@@ -591,7 +596,7 @@ fn build_table_info_with_column_types(
     // Go `buildTableInfo`: FOREIGN KEY -> FKInfo (plus its auto index) runs
     // inside the constraint loop, before `BuildTableInfo` appends the check
     // constraints that read `tbInfo.ForeignKeys`.
-    crate::foreign_key::build_fk_infos(create, schema, &mut table)?;
+    crate::foreign_key::build_fk_infos(create, schema, &mut table, context)?;
     append_check_constraints(
         &mut table,
         &check_constraints,
@@ -634,6 +639,10 @@ fn build_table_info_with_column_types(
     {
         table.auto_random_bits = spec.shard_bits;
         table.auto_random_range_bits = spec.range_bits;
+        context.append_note(WarnErr::Message(format!(
+            "Available implicit allocation times: {}",
+            spec.format().incremental_mask()
+        )));
     }
     // Go `buildTableInfoWithCheck` validates the table comment right after
     // `handleTableOptions`, under the statement's SQL mode.
@@ -725,26 +734,9 @@ fn build_table_info_with_column_types(
                 tidb_dbterror::ERR_UNSUPPORTED_CREATE_PARTITION.generate(message),
             ));
         }
-        let names = table
-            .columns
-            .iter_deref()
-            .map(|column| column.read().name.original().to_owned())
-            .collect::<Vec<_>>();
-        let indexes = table
-            .indices
-            .iter_deref()
-            .map(|index| index.read().clone())
-            .collect::<Vec<_>>();
-        // `handle_offsets` is the CLUSTERED primary key's, already resolved
-        // above: it is no entry in `indices` -- its encoding IS the row key
-        // -- which is why Go reports the unique-key rule against
-        // `CLUSTERED INDEX` rather than against an index name.
         if let Some((mut metadata, spec)) = crate::table_partition::build_partition_metadata(
             create,
-            &names,
-            &fields,
-            &indexes,
-            &handle_offsets,
+            &table,
             &mut || 0,
             context,
         )
@@ -766,7 +758,7 @@ fn build_table_info_with_column_types(
             // indexes, and the partition records what was written.
             let partitioning = create.partitioning.as_ref().expect("the clause was built above");
             if !partitioning.update_indexes.is_empty() {
-                let updated = crate::table_partition::apply_update_indexes(partitioning, &indexes, &handle_offsets)
+                let updated = crate::table_partition::apply_update_indexes(partitioning, &table)
                     .map_err(partition_refusal)?;
                 for (index, updated) in table.indices.iter_deref().zip(updated) {
                     let mut index = index.write();
@@ -845,9 +837,18 @@ pub fn build_table_info_with_like(
             .map(Some)
             .collect(),
     );
+    info.constraints = tidb_model::GoSharedPointerSlice::from_handles(
+        info.constraints
+            .iter_deref()
+            .filter(|constraint| constraint.read().state == SchemaState::PUBLIC)
+            .map(Some)
+            .collect(),
+    );
     info.name = CiString::from(table);
     info.auto_inc_id = 0;
     info.foreign_keys = tidb_model::GoSharedPointerSlice::from_handles(Vec::new());
+    info.lock = None;
+    info.exchange_partition_info = None;
     // Go master: a copy is a plain table -- no materialized view, log,
     // shadow or base-table metadata comes with it.
     info.materialized_view_base = None;
@@ -873,6 +874,19 @@ pub fn build_table_info_with_like(
         info.ttl_info = None;
         info.affinity = None;
     }
+    if let Some(partition) = &info.partition {
+        let mut partition = partition.write();
+        partition.definitions = clone_partition_definitions(&partition.definitions);
+        // What a running DDL job keeps of the source's partitions is not the
+        // new table's.
+        partition.clear_reorg_intermediate_info();
+        partition.adding_definitions = Default::default();
+        partition.dropping_definitions = Default::default();
+        partition.new_partition_ids = Default::default();
+        partition.original_partition_ids_order = Default::default();
+        partition.ddl_update_indexes = Default::default();
+        partition.states = Default::default();
+    }
     // Go `renameCheckConstraint`: target-local names from `<table>_chk_1` in
     // declaration order, pointed at the target table.
     for (offset, constraint) in info.constraints.iter_deref().enumerate() {
@@ -882,6 +896,23 @@ pub fn build_table_info_with_like(
         constraint.table = CiString::from(table);
     }
     Ok(info)
+}
+
+/// Go `clonePartitionDefinitions`: the definitions with their own LIST values.
+fn clone_partition_definitions(
+    definitions: &GoSharedSlice<tidb_model::PartitionDefinition>,
+) -> GoSharedSlice<tidb_model::PartitionDefinition> {
+    GoSharedSlice::from_vec(definitions.map_visible(|definition| {
+        let mut cloned = definition.clone_like_go();
+        if definition.in_values.is_allocated() {
+            cloned.in_values = GoSharedSlice::from_vec(
+                definition
+                    .in_values
+                    .map_visible(|values| GoSharedSlice::from_vec(values.snapshot())),
+            );
+        }
+        cloned
+    }))
 }
 
 /// Go `CreateTable`'s region split loop (`executor.go:1053`), after
@@ -1181,7 +1212,7 @@ pub fn check_ttl_info_valid(
         &ttl.interval_expr_str,
         tidb_ttl::TimeUnitType::from_i64(ttl.interval_time_unit),
     )
-    .map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))?;
+    .map_err(|error| error.to_mysql_error())?;
     crate::check_ttl_job_interval(&ttl.job_interval)?;
     if table.is_common_handle {
         if let Some(primary) = table
@@ -1317,7 +1348,7 @@ fn check_generated_columns(
     .map_err(generated_column_admission_error)
 }
 
-/// Go `BuildIndexInfo`'s partial-index half for `index` on `table`:
+/// The partial-index half of Go `BuildIndexInfo` for `index` on `table`:
 /// `CheckAndBuildIndexConditionString`, then `buildAffectColumn` over the
 /// stored condition. An index with no condition is left as it is.
 pub fn build_index_condition(
@@ -1468,13 +1499,16 @@ struct KeyPart {
 /// Go `CheckPKOnGeneratedColumn`: every key part names a public column, and
 /// none is a VIRTUAL generated column -- a hidden one is an expression index
 /// (3756), any other is 3106.
-fn check_pk_on_generated_column(table: &TableInfo, constraint: &Constraint) -> Refusal<()> {
-    for part in &constraint.parts {
-        let Some(column) = table.find_public_column_by_name(&tidb_hack::go_to_lower(&part.name))
+pub fn check_pk_on_generated_column<'a>(
+    table: &TableInfo,
+    key_parts: impl IntoIterator<Item = &'a str>,
+) -> Refusal<()> {
+    for part in key_parts {
+        let Some(column) = table.find_public_column_by_name(&tidb_hack::go_to_lower(part))
         else {
             return Err(DdlAdmissionError::from_terror(
                 &tidb_dbterror::ERR_KEY_COLUMN_DOES_NOT_EXITS
-                    .gen_with_stack_by_args(&[part.name.clone().into()]),
+                    .gen_with_stack_by_args(&[part.to_owned().into()]),
             ));
         };
         let column = column.read();
@@ -2040,7 +2074,7 @@ pub fn build_columnar_info_with_check(
     }
 }
 
-/// Go `BuildIndexInfo` for a columnar index, `index_option` being the job's
+/// The columnar half of Go `BuildIndexInfo`, `index_option` being the job's
 /// `ast.IndexOption`.
 ///
 /// # Errors
@@ -2078,7 +2112,7 @@ pub fn build_columnar_index_info(
     )
     .map_err(default_admission_error)?;
     let tp = IndexType(index_option.tp);
-    let index = IndexInfo {
+    let mut index = IndexInfo {
         name: index_name.clone(),
         columns: index_columns.into(),
         state,
@@ -2097,6 +2131,7 @@ pub fn build_columnar_index_info(
         full_text_info: columnar.full_text_info.clone().map(GoShared::new),
         ..IndexInfo::default()
     };
+    crate::index::set_global_index_version(table, &mut index);
     Ok((index, columnar))
 }
 
@@ -2243,7 +2278,7 @@ fn synthesize_expression_index_columns(
             ));
         }
         let hidden =
-            crate::expression_index::build_hidden_columns_with_like_default_escape(
+            crate::expression_index::build_hidden_column_info(
                 table,
                 &constraint.name,
                 &constraint.keys,
@@ -2476,17 +2511,10 @@ pub fn new_modified_column(
 /// Unlike CREATE's `columnDefToCol`, a key, a reference or a check is refused
 /// here, AUTO_INCREMENT only stamps its flag, and neither DEFAULT nor NULL
 /// drops `ON UPDATE`.
-pub fn process_modify_column_options(
-    info: &mut ColumnInfo,
-    column: &ColumnDef,
-    context: &tidb_metabuild::Context,
-) -> Refusal<()> {
-    process_modify_column_options_of(info, column, context, "")
-}
-
-/// Go `processModifyColumnOptions`: `original_expr` is the modified column's
+///
+/// `original_expr` is the modified column's
 /// stored generated expression (`GetModifiableColumnJob`), empty otherwise.
-pub fn process_modify_column_options_of(
+pub fn process_modify_column_options(
     info: &mut ColumnInfo,
     column: &ColumnDef,
     context: &tidb_metabuild::Context,
@@ -2563,7 +2591,7 @@ pub fn process_modify_column_options_of(
             } => {
                 let charset = context.get_expr_ctx().get_charset_info().0;
                 info.generated_expr_string =
-                    expression.restore_with_flags_and_string_charset(modify_generated_restore_flags(), charset);
+                    expression.restore_with_flags_and_string_charset(tidb_table::generated_column::generated_restore_flags(), charset);
                 // Go `processModifyColumnOptions` (3189a0ef128): an unchanged
                 // legacy definition keeps its omitted WEEK modes; any other
                 // captures the session's.
@@ -2572,7 +2600,7 @@ pub fn process_modify_column_options_of(
                         context.get_expr_ctx().get_eval_ctx().default_week_format(),
                         expression,
                     )
-                    .restore_with_flags_and_string_charset(modify_generated_restore_flags(), charset);
+                    .restore_with_flags_and_string_charset(tidb_table::generated_column::generated_restore_flags(), charset);
                 }
                 info.generated_stored = *stored;
                 // Go `FindColumnNamesInExpr`, keyed by `Name.L`: no qualifier
@@ -2654,18 +2682,6 @@ pub fn process_modify_column_options_of(
     }
     crate::column_field_type::check_column_field_length(&info.field_type, &name)
         .map_err(|error| DdlAdmissionError::from_terror(&error))
-}
-
-/// Go `ProcessModifyColumnOptions`' restore flags for a generated
-/// expression: CREATE / ADD COLUMN's, schema and table qualifiers stripped
-/// (Go master f0599c2f6cc fixed a repeated `RestoreWithoutSchemaName`).
-fn modify_generated_restore_flags() -> tidb_parser_format::RestoreFlags {
-    tidb_parser_format::RestoreFlags::STRING_SINGLE_QUOTES
-        | tidb_parser_format::RestoreFlags::KEYWORD_LOWERCASE
-        | tidb_parser_format::RestoreFlags::NAME_BACK_QUOTES
-        | tidb_parser_format::RestoreFlags::SPACES_AROUND_BINARY_OPERATION
-        | tidb_parser_format::RestoreFlags::WITHOUT_SCHEMA_NAME
-        | tidb_parser_format::RestoreFlags::WITHOUT_TABLE_NAME
 }
 
 /// Go `GetModifiableColumnJob`: once a MODIFY / CHANGE may change the
@@ -2848,7 +2864,17 @@ fn stamp_origin_default(
                 ))
             }
         };
-        if text.eq_ignore_ascii_case("CURRENT_TIMESTAMP") {
+        // The word itself is the origin default of any other type.
+        let stamped = if text == "CURRENT_TIMESTAMP" {
+            match info.field_type.code() {
+                FieldTypeCode::Timestamp => Some(tidb_datatype::TimeType::Timestamp),
+                FieldTypeCode::Datetime => Some(tidb_datatype::TimeType::DateTime),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(time_type) = stamped {
             // Go `generateOriginDefaultValue` stamps the statement's
             // timestamp once, at DDL time (`GetStmtTimestamp`, so a session
             // `@@timestamp` applies): existing rows report the moment the
@@ -2856,22 +2882,12 @@ fn stamp_origin_default(
             // CURRENT_TIMESTAMP for every later INSERT to evaluate. TIMESTAMP
             // stores the UTC wall clock, DATETIME the session zone's, at the
             // column's fsp (`types.NewTime(FromGoTime(t), tp, decimal)`).
-            let time_type = match info.field_type.code() {
-                FieldTypeCode::Timestamp => tidb_datatype::TimeType::Timestamp,
-                FieldTypeCode::Datetime => tidb_datatype::TimeType::DateTime,
-                other => {
-                    return Err(DdlAdmissionError::unsupported(format!(
-                        "a CURRENT_TIMESTAMP default on a {other:?} column is not a shape \
-                         Go's DDL stamps"
-                    )))
-                }
-            };
             Some(statement_instant_text(
                 context,
                 time_type,
                 info.field_type.decimal(),
             ))
-        } else if info.default_is_expr {
+        } else if info.default_is_expr && text != "CURRENT_TIMESTAMP" {
             Some(expression_default_origin(
                 info,
                 &text,
@@ -3022,7 +3038,7 @@ fn build_column_field_type(
     // `OverwriteCollationWithBinaryFlag`.
     let default_utf8mb4_coll = context.get_default_collation_for_utf8mb4();
     let (chs, coll) =
-        crate::column_types::get_charset_and_collate_in_column_def_ref(column, default_utf8mb4_coll)
+        crate::column_types::get_charset_and_collate_in_column_def(column, default_utf8mb4_coll)
             .map_err(default_admission_error)?;
     let (charset, collate) = crate::column_types::resolve_charset_collation_ref(
         &[(&chs, &coll), (table_charset, table_collate)],
@@ -3042,31 +3058,37 @@ fn build_column_field_type(
             tidb_dbterror::ERR_AUTO_CONVERT.generate(warning),
         ));
     }
-    // go deprecates an EXPLICIT integer display width
-    // (`ErrIntegerDisplayWidthDeprecated`, 1681), warned even when the width
-    // equals the type's default (`int(11)`); the `tinyint(1)` boolean
-    // convention is the one exemption.
-    if matches!(
-        field_type.code(),
-        FieldTypeCode::Tiny
-            | FieldTypeCode::Short
-            | FieldTypeCode::Int24
-            | FieldTypeCode::Long
-            | FieldTypeCode::LongLong
-    ) {
-        let declared_width = match column.ty.args.as_slice() {
-            [tidb_ast::ColumnTypeArg::Text(text)] => text.parse::<i64>().ok(),
-            _ => None,
-        };
-        let boolean_convention =
-            field_type.code() == FieldTypeCode::Tiny && declared_width == Some(1);
-        if declared_width.is_some() && !boolean_convention {
-            context.append_warning(WarnErr::Terror(
-                tidb_dbterror::ERR_WARN_DEPRECATED_INTEGER_DISPLAY_WIDTH.clone(),
-            ));
-        }
-    }
+    let declared_width = match column.ty.args.as_slice() {
+        [tidb_ast::ColumnTypeArg::Text(text)] => text.parse::<i64>().ok(),
+        _ => None,
+    };
+    warn_deprecated_integer_display_width(field_type.code(), declared_width, context);
     Ok(field_type)
+}
+
+/// Go `buildColumnsAndConstraints` deprecates an integer display width
+/// (`ErrWarnDeprecatedIntegerDisplayWidth`, 1681), warned even when the width
+/// equals the type's default (`int(11)`); the `tinyint(1)` boolean convention
+/// is the one exemption.
+fn warn_deprecated_integer_display_width(
+    code: FieldTypeCode,
+    width: Option<i64>,
+    context: &tidb_metabuild::Context,
+) {
+    // Go `types.TiDBStrictIntegerDisplayWidth`.
+    if !tidb_datatype::strict_integer_display_width() {
+        return;
+    }
+    let deprecated = match code {
+        FieldTypeCode::Tiny => width.is_some_and(|width| width != 1),
+        FieldTypeCode::Short | FieldTypeCode::Int24 | FieldTypeCode::Long | FieldTypeCode::LongLong => width.is_some(),
+        _ => false,
+    };
+    if deprecated {
+        context.append_warning(WarnErr::Terror(
+            tidb_dbterror::ERR_WARN_DEPRECATED_INTEGER_DISPLAY_WIDTH.clone(),
+        ));
+    }
 }
 
 /// Go `checkColumnAttributes`, which ADD COLUMN and MODIFY COLUMN run on the
@@ -3580,6 +3602,7 @@ pub fn recheck_column_default_in_reorg_context(info: &ColumnInfo) -> Refusal<()>
         info.version,
         tidb_datatype::DEFAULT_STATEMENT_FLAGS,
         &zone,
+        None,
     )
     .map_err(default_admission_error)?;
     Ok(())
@@ -3737,7 +3760,10 @@ fn build_table(
 
     for constraint in &constraints {
         if constraint.kind == ConstraintKind::PrimaryKey {
-            check_pk_on_generated_column(&table, constraint)?;
+            check_pk_on_generated_column(
+                &table,
+                constraint.parts.iter().map(|part| part.name.as_str()),
+            )?;
             // Go `buildTableInfo` blocks every partial primary key.
             if constraint.condition.is_some() {
                 return Err(DdlAdmissionError::from_terror(
@@ -4034,6 +4060,19 @@ fn stage_column_default(
                 // byte that is not UTF-8 as U+FFFD.
                 return Ok(StagedColumnDefault::Computed(go_json_text(&computed.text)));
             }
+            // Go `convertTimestampDefaultValToUTC` parses every other word: a
+            // TIMESTAMP takes no CURRENT_DATE.
+            if !computed.text.eq_ignore_ascii_case("CURRENT_TIMESTAMP") {
+                let eval_ctx = context.get_expr_ctx().get_eval_ctx();
+                crate::column_defaults::convert_timestamp_default_val_to_utc(
+                    tidb_datatype::Datum::new_string_datum(computed.text.as_str()),
+                    field_type,
+                    name,
+                    eval_ctx.type_ctx_flags(),
+                    &eval_ctx.time_zone(),
+                )
+                .map_err(default_admission_error)?;
+            }
             Ok(StagedColumnDefault::TemporalMarker(go_json_text(
                 &computed.text,
             )))
@@ -4051,11 +4090,9 @@ fn stage_column_default(
 /// A Go string as meta JSON writes it: each byte that is not UTF-8 (carried
 /// as a `tidb_hack::raw_bytes` escape) becomes U+FFFD.
 fn go_json_text(text: &str) -> String {
-    if tidb_hack::raw_bytes::contains_escapes(text) {
-        tidb_goruntime::decode_go_utf8_lossy(tidb_hack::raw_bytes::str_to_bytes(text).as_ref())
-    } else {
-        text.to_owned()
-    }
+    let mut text = text.to_owned();
+    tidb_table::tables::table_meta::go_json_text_round_trip(&mut text);
+    text
 }
 
 /// Go `checkDefaultValue` followed by `ColumnInfo.SetDefaultValue`, after the
@@ -4114,6 +4151,7 @@ fn persist_column_default(
                 info.version,
                 context.get_expr_ctx().get_eval_ctx().type_ctx_flags(),
                 &zone,
+                Some(context),
             )
             .map_err(default_admission_error)?;
             let stored = if settled.stored.is_null() {
@@ -4622,5 +4660,145 @@ mod full_text_tests {
             true,
         ));
         tidb_config::config_tree::config::store_global_config((*previous).clone());
+    }
+
+    fn ci(name: &str) -> CiString {
+        CiString::from(name)
+    }
+
+    fn like(source: &TableInfo) -> TableInfo {
+        build_table_info_with_like("other", "base", source, tidb_ast::CreateTableTemporary::None, false).unwrap()
+    }
+
+    fn definition(id: i64, less_than: &[&str], in_values: Option<&[&str]>) -> tidb_model::PartitionDefinition {
+        let mut definition = tidb_model::PartitionDefinition { id, name: ci("p0"), ..Default::default() };
+        definition.less_than = GoSharedSlice::from_vec(less_than.iter().map(|value| (*value).to_owned()).collect());
+        if let Some(values) = in_values {
+            definition.in_values = GoSharedSlice::from_vec(
+                values.iter().map(|value| GoSharedSlice::from_vec(vec![(*value).to_owned()])).collect(),
+            );
+        }
+        definition
+    }
+
+    /// Go `TestBuildTableInfoWithLikeIsolation`'s "constraints filtered and
+    /// cloned without mutating source".
+    #[test]
+    fn a_copy_has_its_own_public_constraints() {
+        let constraint = |id, name: &str, column: &str, enforced, state| tidb_model::table::ConstraintInfo {
+            id,
+            name: ci(name),
+            table: ci("base"),
+            constraint_cols: vec![ci(column)].into(),
+            enforced,
+            expr_string: format!("{column} > 0"),
+            state,
+            ..Default::default()
+        };
+        let source = TableInfo {
+            name: ci("base"),
+            constraints: tidb_model::GoSharedPointerSlice::from_nullable(vec![
+                Some(constraint(2, "base_chk_2", "b", true, SchemaState::PUBLIC)),
+                Some(constraint(3, "base_chk_1", "a", false, SchemaState::PUBLIC)),
+                Some(constraint(4, "pending_chk", "c", true, SchemaState::WRITE_ONLY)),
+            ]),
+            lock: Some(tidb_model::GoShared::new(tidb_model::table::TableLockInfo::default())),
+            exchange_partition_info: Some(tidb_model::GoShared::new(tidb_model::table::ExchangePartitionInfo {
+                exchange_partition_table_id: 100,
+                exchange_partition_def_id: 200,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let summary = |info: &TableInfo| -> Vec<(String, String, bool)> {
+            info.constraints
+                .iter_deref()
+                .map(|constraint| {
+                    let constraint = constraint.read();
+                    (constraint.name.original().to_owned(), constraint.expr_string.clone(), constraint.enforced)
+                })
+                .collect()
+        };
+        let row = |name: &str, expr: &str, enforced| (name.to_owned(), expr.to_owned(), enforced);
+        let before = summary(&source);
+        let copy = like(&source);
+        assert_eq!(summary(&copy), [row("base_chk_1", "b > 0", true), row("base_chk_2", "a > 0", false)]);
+        assert!(copy.lock.is_none() && copy.exchange_partition_info.is_none());
+        assert_eq!(summary(&source), before);
+        assert!(source.lock.is_some() && source.exchange_partition_info.is_some());
+    }
+
+    /// Its "list partition validation does not mutate source InValues" and
+    /// "range partition preserves nil InValues".
+    #[test]
+    fn a_copy_has_its_own_partition_values() {
+        let partitioned = |partition_type, definition| TableInfo {
+            name: ci("source"),
+            partition: Some(tidb_model::GoShared::new(tidb_model::PartitionInfo {
+                partition_type,
+                enable: true,
+                definitions: GoSharedSlice::from_vec(vec![definition]),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let first = |info: &TableInfo| info.partition.as_ref().unwrap().read().definitions.get(0);
+        let source = partitioned(tidb_ast::PartitionType::LIST, definition(1, &[], Some(&["1 + 1", "3"])));
+        let copy = like(&source);
+        first(&copy).in_values.set(0, GoSharedSlice::from_vec(vec!["2".to_owned()]));
+        assert_eq!(first(&source).in_values.get(0).snapshot(), ["1 + 1"]);
+
+        let source = partitioned(tidb_ast::PartitionType::RANGE, definition(1, &["10"], None));
+        let copy = like(&source);
+        assert!(!first(&copy).in_values.is_allocated());
+        first(&copy).less_than.set(0, "20".to_owned());
+        assert_eq!(first(&source).less_than.snapshot(), ["10"]);
+    }
+
+    /// Its "in-flight partition DDL state cleared without mutating source".
+    #[test]
+    fn a_copy_has_no_running_partition_ddl() {
+        let running = tidb_model::PartitionInfo {
+            partition_type: tidb_ast::PartitionType::RANGE,
+            expr: "`id`".to_owned(),
+            enable: true,
+            num: 2,
+            definitions: GoSharedSlice::from_vec(vec![definition(1, &["10"], None)]),
+            adding_definitions: GoSharedSlice::from_vec(vec![definition(2, &["20"], None)]),
+            dropping_definitions: GoSharedSlice::from_vec(vec![definition(3, &["30"], None)]),
+            new_partition_ids: GoSharedSlice::from_vec(vec![4]),
+            original_partition_ids_order: GoSharedSlice::from_vec(vec![1, 3]),
+            states: GoSharedSlice::from_vec(vec![tidb_model::PartitionState { id: 2, state: SchemaState::WRITE_ONLY }]),
+            ddl_action: tidb_model::ActionType::ACTION_EXCHANGE_TABLE_PARTITION,
+            ddl_state: SchemaState::WRITE_ONLY,
+            new_table_id: 99,
+            ddl_type: tidb_ast::PartitionType::HASH,
+            ddl_expr: "`id`".to_owned(),
+            ddl_columns: GoSharedSlice::from_vec(vec![ci("id")]),
+            ..Default::default()
+        };
+        let json = |info: &tidb_model::PartitionInfo| serde_json::to_value(info).unwrap();
+        let mut idle = running.clone_like_go();
+        idle.definitions = GoSharedSlice::from_vec(vec![definition(1, &["10"], None)]);
+        idle.adding_definitions = Default::default();
+        idle.dropping_definitions = Default::default();
+        idle.new_partition_ids = Default::default();
+        idle.original_partition_ids_order = Default::default();
+        idle.states = Default::default();
+        idle.ddl_action = Default::default();
+        idle.ddl_state = SchemaState::NONE;
+        idle.new_table_id = 0;
+        idle.ddl_type = Default::default();
+        idle.ddl_expr = String::new();
+        idle.ddl_columns = Default::default();
+
+        let before = json(&running);
+        let source = TableInfo {
+            name: ci("source"),
+            partition: Some(tidb_model::GoShared::new(running)),
+            ..Default::default()
+        };
+        assert_eq!(json(&like(&source).partition.unwrap().read()), json(&idle));
+        assert_eq!(json(&source.partition.unwrap().read()), before);
     }
 }

@@ -192,7 +192,7 @@ impl PlanReplayerRuntime {
             let stop = Arc::clone(&stop);
             threads.push(
                 tidb_worker_stack::sql_worker_thread("plan-replayer-collect")
-                    .spawn(in_keyspace(Box::new(move || {
+                    .spawn(in_keyspace(Box::new(tidb_util::misc::recovered("domain", "PlanReplayerTaskCollectHandle", move || {
                         while !stop.wait(PLAN_REPLAYER_HANDLE_LEASE) {
                             if let Err(error) = handle.collector.collect_plan_replayer_task() {
                                 tidb_logutil::bg_logger().warn(
@@ -201,7 +201,7 @@ impl PlanReplayerRuntime {
                                 );
                             }
                         }
-                    })))
+                    }))))
                     .expect("plan replayer collector spawns"),
             );
         }
@@ -260,12 +260,12 @@ impl PlanReplayerRuntime {
             if !lease.is_zero() {
                 threads.push(
                     tidb_worker_stack::sql_worker_thread("dump-file-gc")
-                        .spawn(in_keyspace(Box::new(move || {
+                        .spawn(in_keyspace(Box::new(tidb_util::misc::recovered("domain", "dumpFileGcCheckerLoop", move || {
                             while !stop.wait(lease) {
                                 let retention = chrono::Duration::nanoseconds(tidb_vardef::plan_replayer_file_retention_time());
                                 checker.gc_dump_files(&storage, chrono::Utc::now(), retention, chrono::Duration::days(7));
                             }
-                        })))
+                        }))))
                         .expect("dump file gc checker spawns"),
                 );
             }

@@ -45,20 +45,29 @@ pub(crate) fn ensure_benchmark_eval_type(
     Ok(())
 }
 
-/// The name path a sequence builtin's first argument carries on the CHUNK path,
-/// where the rewriter replaced the parser's column reference with one string
-/// constant (see `rewriter::rewrite_expr_resolved`).
+/// Go `handleTableName` under `inSequenceFunction`: the table `NEXTVAL`,
+/// `LASTVAL` or `SETVAL` names must exist (1146) and be a sequence (1347). A
+/// context without sequences checks nothing.
 ///
-/// The segments are joined by NUL rather than `.` so the split back is exact:
-/// a backquoted identifier may contain a dot, but no identifier can contain a
-/// NUL byte. That keeps the chunk path handing `Columns::sequence_nextval` the
-/// SAME `&[String]` the row path hands it straight from the parser.
-pub const SEQUENCE_PATH_SEPARATOR: char = '\0';
+/// # Errors
+///
+/// The lookup's.
+pub fn check_sequence_name(ctx: &dyn Columns, schema: &str, name: &str) -> Result<(), EvalError> {
+    if ctx
+        .get_optional_prop_provider(tidb_exprctx::OptionalEvalPropKey::SequenceOperator)
+        .is_none()
+    {
+        return Ok(());
+    }
+    tidb_expropt::SequenceOperatorPropReader
+        .get_sequence_operator(ctx, schema, name)
+        .map(drop)
+        .map_err(crate::builtin_ext::misc::opt_prop_error)
+}
 
-///
-/// Any other first argument is evaluated, as Go's `b.args[0].EvalString`:
-/// `getSchemaAndSequence` splits the text at its dots into the database and
-/// the sequence (`SETVAL(CONCAT('db.', name), n)`).
+/// Go `getSchemaAndSequence` over a sequence builtin's first argument, the
+/// text its `EvalString` answers: the name split at the dots into the
+/// database and the sequence (`SETVAL(CONCAT('db.', name), n)`).
 pub(crate) fn sequence_path(value: &Datum) -> Result<Vec<String>, EvalError> {
     let name = match value {
         Datum::Bytes(bytes) => String::from_utf8(bytes.clone())
@@ -67,10 +76,6 @@ pub(crate) fn sequence_path(value: &Datum) -> Result<Vec<String>, EvalError> {
             .sql_string()
             .map_err(|_| EvalError::Unsupported("a sequence name must be text"))?,
     };
-    if name.contains(SEQUENCE_PATH_SEPARATOR) {
-        return Ok(name.split(SEQUENCE_PATH_SEPARATOR).map(str::to_owned).collect());
-    }
-    // Go `getSchemaAndSequence`.
     let mut parts = name.split('.');
     let first = parts.next().unwrap_or_default().to_owned();
     Ok(match parts.next() {

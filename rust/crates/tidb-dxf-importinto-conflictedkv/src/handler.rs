@@ -70,6 +70,18 @@ pub trait EncodedRowHandler {
     fn handle_encoded_row(&mut self, ctx: &Context, row_key: &[u8], row: &[Datum], pairs: &Pairs) -> Result<()>;
 }
 
+/// Go `tikv.Codec.DecodeKey` of the codec of `keyspace`: a key of the keyspace
+/// without its prefix; without a keyspace (API V1) the key itself.
+///
+/// # Errors
+/// The key is not of the keyspace.
+pub fn decode_key<'a>(keyspace: &[u8], key: &'a [u8]) -> Result<&'a [u8]> {
+    if key.is_empty() {
+        return Ok(key);
+    }
+    key.strip_prefix(keyspace).ok_or_else(|| other("given key does not belong to the keyspace"))
+}
+
 /// Go `BaseHandler`.
 pub struct BaseHandler {
     target_table: TableCommon,
@@ -98,17 +110,6 @@ impl BaseHandler {
             encoder,
             collector: collector.unwrap_or_else(|| Arc::new(NoopCollector)),
         }
-    }
-
-    /// Go `tikv.Codec.DecodeKey`: a key of the keyspace without its prefix;
-    /// without a keyspace (API V1) the key itself.
-    fn decode_key(&self, key: &[u8]) -> Result<Vec<u8>> {
-        if self.keyspace.is_empty() || key.is_empty() {
-            return Ok(key.to_vec());
-        }
-        key.strip_prefix(self.keyspace.as_slice())
-            .map(<[u8]>::to_vec)
-            .ok_or_else(|| other("given key does not belong to the keyspace"))
     }
 
     /// Go `encodeAndHandleRow`: the row of a data KV re-encoded, then
@@ -243,7 +244,7 @@ impl<R: EncodedRowHandler> ConflictKVHandler<R> {
     fn handle_pair(&mut self, ctx: &Context, key: &[u8], value: Cow<'_, [u8]>) -> Result<()> {
         // Go `h.codec.DecodeKey(kv.Key)`: the sorted files hold the store's
         // encoded keys.
-        let key = self.base.decode_key(key)?;
+        let key = decode_key(&self.base.keyspace, key)?;
         match &mut self.kind {
             KVHandlerKind::Data => {
                 let handle = match tidb_tablecodec::table_key::decode_row_key(&key).map_err(|e| other(e.to_string()))? {

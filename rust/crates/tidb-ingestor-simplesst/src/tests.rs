@@ -7,7 +7,6 @@
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
-use base64::Engine;
 use serde_json::{json, Value};
 use tidb_gocontext::Context;
 use tidb_ingestor_engineapi::OnDuplicateKey;
@@ -30,7 +29,7 @@ fn borrowed_records_follow_refills_and_concurrent_mode_switches() {
     store.write_file(&ctx, "data", &data).unwrap();
 
     let mut reader = KVReader::new(&ctx, "data", store.as_ref(), 0, 63).unwrap();
-    reader.enable_concurrent_read(store.clone(), "data", 3, 17);
+    reader.enable_concurrent_read(store.clone(), "data", 3, 17, None);
     reader.switch_concurrent_mode(true).unwrap();
     let first = reader.next_kv().unwrap();
     for i in 1_u8..40 {
@@ -73,7 +72,7 @@ fn go_bytes(b: &[u8]) -> Value {
     if b.is_empty() {
         Value::Null
     } else {
-        Value::String(base64::engine::general_purpose::STANDARD.encode(b))
+        Value::String(tidb_goruntime::go_base64::encode_to_string(b))
     }
 }
 

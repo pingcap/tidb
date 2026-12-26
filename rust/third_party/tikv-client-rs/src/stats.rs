@@ -1025,13 +1025,13 @@ pub(crate) fn observe_txn_heart_beat(succeeded: bool, duration: Duration) {
         .observe_with_label_values(&[if succeeded { "ok" } else { "err" }], duration_to_sec(duration));
 }
 
-pub(crate) struct SnapshotCommandTimer {
+pub(crate) struct TxnCommandTimer {
     started: Instant,
     command: &'static str,
     scope: &'static str,
 }
 
-impl Drop for SnapshotCommandTimer {
+impl Drop for TxnCommandTimer {
     fn drop(&mut self) {
         TIKV_TXN_CMD_DURATION.observe_with_label_values(
             &[self.command, self.scope],
@@ -1040,11 +1040,11 @@ impl Drop for SnapshotCommandTimer {
     }
 }
 
-pub(crate) fn snapshot_command_timer(
+pub(crate) fn txn_command_timer(
     command: &'static str,
     internal: bool,
-) -> SnapshotCommandTimer {
-    SnapshotCommandTimer {
+) -> TxnCommandTimer {
+    TxnCommandTimer {
         started: Instant::now(),
         command,
         scope: if internal { "internal" } else { "general" },
@@ -1053,8 +1053,42 @@ pub(crate) fn snapshot_command_timer(
 
 
 pub(crate) fn observe_snapshot_regions(internal: bool, regions: usize) {
+    observe_txn_regions("snapshot", internal, regions);
+}
+
+/// client-go `doActionOnGroupMutations`' `action.tiKVTxnRegionsNumHistogram()`
+/// for the request's source.
+pub(crate) fn observe_two_pc_regions(
+    action: &'static str,
+    context: Option<&crate::proto::kvrpcpb::Context>,
+    regions: usize,
+) {
+    let internal = context.is_some_and(|context| crate::util::is_internal_request(&context.request_source));
+    observe_txn_regions(action, internal, regions);
+}
+
+/// [`observe_two_pc_regions`] of a commit or cleanup, which its committer
+/// groups.
+pub(crate) fn observe_committer_regions(action: &'static str, internal: bool, regions: usize) {
+    observe_txn_regions(action, internal, regions);
+}
+
+/// The groupings recorded for `action` and the regions they counted.
+#[cfg(test)]
+pub(crate) fn observed_txn_regions(action: &str) -> (u64, f64) {
+    let observer = TIKV_TXN_REGIONS_NUM.with_label_values(&[action, "general"]);
+    (observer.get_sample_count(), observer.get_sample_sum())
+}
+
+/// The commands recorded for `command`.
+#[cfg(test)]
+pub(crate) fn observed_txn_commands(command: &str) -> u64 {
+    TIKV_TXN_CMD_DURATION.with_label_values(&[command, "general"]).get_sample_count()
+}
+
+fn observe_txn_regions(action: &'static str, internal: bool, regions: usize) {
     TIKV_TXN_REGIONS_NUM.observe_with_label_values(
-        &["snapshot", if internal { "internal" } else { "general" }],
+        &[action, if internal { "internal" } else { "general" }],
         regions as f64,
     );
 }

@@ -36,6 +36,7 @@ use crate::store::KvConnect;
 use crate::store::RegionStore;
 use crate::store::TikvConnect;
 use crate::store::{KvClient, Store};
+use crate::util::duration::parse_go_duration;
 use crate::BoundRange;
 use crate::Config;
 use crate::Key;
@@ -290,17 +291,6 @@ pub trait PdClient: Send + Sync + 'static {
     }
 
     /// pd-client `GetGCStatesClient(keyspaceID).SetGCBarrier` for the
-    /// client's keyspace: the barrier PD set.
-    async fn set_gc_barrier(
-        self: Arc<Self>,
-        _barrier_id: &str,
-        _barrier_ts: u64,
-        _ttl_seconds: i64,
-    ) -> Result<pdpb::GcBarrierInfo> {
-        Err(crate::Error::Unimplemented)
-    }
-
-    /// pd-client `GetGCStatesClient(keyspaceID).SetGCBarrier` for the
     /// keyspace `keyspace_id`, which need not be the client's: the barrier
     /// PD set.
     async fn set_keyspace_gc_barrier(
@@ -308,14 +298,8 @@ pub trait PdClient: Send + Sync + 'static {
         _keyspace_id: u32,
         _barrier_id: &str,
         _barrier_ts: u64,
-        _ttl_seconds: i64,
+        _ttl: Duration,
     ) -> Result<pdpb::GcBarrierInfo> {
-        Err(crate::Error::Unimplemented)
-    }
-
-    /// pd-client `GetGCStatesClient(keyspaceID).DeleteGCBarrier` for the
-    /// client's keyspace.
-    async fn delete_gc_barrier(self: Arc<Self>, _barrier_id: &str) -> Result<()> {
         Err(crate::Error::Unimplemented)
     }
 
@@ -563,6 +547,13 @@ pub trait PdClient: Send + Sync + 'static {
     }
 
     async fn all_stores(&self) -> Result<Vec<Store>>;
+
+    /// client-go `RegionCache.GetAllStores`: the resolved TiKV and TiFlash
+    /// stores of the region cache, without asking PD. A client without a
+    /// store cache answers [`Self::all_stores`].
+    async fn cached_data_stores(&self) -> Result<Vec<Store>> {
+        self.all_stores().await
+    }
 
     /// pd-client `GetAllStores`: every store PD knows, as PD reports it --
     /// tombstones and every engine included -- where [`Self::all_stores`]
@@ -1530,29 +1521,13 @@ where
     }
 }
 
-/// Parses the Go duration grammar used by `store-liveness-timeout`. The
-/// setting is intentionally kept separate from request/RPC timeouts: source
-/// health probes bound both connection establishment and Health/Check by it.
-fn parse_source_duration(value: &str) -> Option<Duration> {
-    let value = value.trim();
-    for (suffix, unit) in [
-        ("ms", 1e-3_f64),
-        ("us", 1e-6),
-        ("µs", 1e-6),
-        ("ns", 1e-9),
-        ("s", 1.0),
-        ("m", 60.0),
-        ("h", 3_600.0),
-    ] {
-        if let Some(number) = value.strip_suffix(suffix) {
-            let seconds = number.trim().parse::<f64>().ok()? * unit;
-            if seconds.is_sign_negative() || !seconds.is_finite() {
-                return None;
-            }
-            return Some(Duration::from_secs_f64(seconds));
-        }
-    }
-    None
+/// `store-liveness-timeout`, which bounds a health probe's connection and
+/// check: Go `time.ParseDuration`. A negative one has expired already.
+fn configured_store_liveness_timeout(value: &str) -> Result<Duration> {
+    let nanos = parse_go_duration(value).map_err(|error| {
+        crate::Error::StringError(format!("invalid store-liveness-timeout: {error}"))
+    })?;
+    Ok(Duration::from_nanos(u64::try_from(nanos).unwrap_or(0)))
 }
 
 impl<KvC, P> PdRpcClient<KvC, P>
@@ -1560,6 +1535,28 @@ where
     KvC: KvConnect + Send + Sync + 'static,
     P: RetryClientTrait + Send + Sync + 'static,
 {
+    /// The clients of `pb_stores`.
+    async fn store_clients(&self, pb_stores: Vec<metapb::Store>) -> Result<Vec<Store>> {
+        let mut stores = Vec::with_capacity(pb_stores.len());
+        for store in pb_stores {
+            let client = self.kv_client(&store.address).await?;
+            client.set_event_listener(self.region_cache.client_event_listener());
+            let mut target = Store::new(Arc::new(client))
+                .with_target(store.address.clone())
+                .with_metadata(&store);
+            if target.endpoint_type == crate::store::EndpointType::TiFlash
+                && !target.peer_address.is_empty()
+                && target.peer_address != target.target
+            {
+                let safe_ts_client = self.kv_client(&target.peer_address).await?;
+                safe_ts_client.set_event_listener(self.region_cache.client_event_listener());
+                target = target.with_safe_ts_client(Arc::new(safe_ts_client));
+            }
+            stores.push(target);
+        }
+        Ok(stores)
+    }
+
     /// Returns the live region cache shared by this client's request plans.
     /// Existing and future requests observe mutations through the returned
     /// `Arc`, matching client-go's `KVStore.GetRegionCache` ownership.
@@ -2089,24 +2086,11 @@ where
 
     async fn all_stores(&self) -> Result<Vec<Store>> {
         let pb_stores = self.region_cache.read_through_all_stores().await?;
-        let mut stores = Vec::with_capacity(pb_stores.len());
-        for store in pb_stores {
-            let client = self.kv_client(&store.address).await?;
-            client.set_event_listener(self.region_cache.client_event_listener());
-            let mut target = Store::new(Arc::new(client))
-                .with_target(store.address.clone())
-                .with_metadata(&store);
-            if target.endpoint_type == crate::store::EndpointType::TiFlash
-                && !target.peer_address.is_empty()
-                && target.peer_address != target.target
-            {
-                let safe_ts_client = self.kv_client(&target.peer_address).await?;
-                safe_ts_client.set_event_listener(self.region_cache.client_event_listener());
-                target = target.with_safe_ts_client(Arc::new(safe_ts_client));
-            }
-            stores.push(target);
-        }
-        Ok(stores)
+        self.store_clients(pb_stores).await
+    }
+
+    async fn cached_data_stores(&self) -> Result<Vec<Store>> {
+        self.store_clients(self.region_cache.cached_data_stores()).await
     }
 
     async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp> {
@@ -2216,24 +2200,14 @@ where
             .await
     }
 
-    async fn set_gc_barrier(
-        self: Arc<Self>,
-        barrier_id: &str,
-        barrier_ts: u64,
-        ttl_seconds: i64,
-    ) -> Result<pdpb::GcBarrierInfo> {
-        let keyspace_id = self.gc_keyspace_id()?;
-        self.set_keyspace_gc_barrier(keyspace_id, barrier_id, barrier_ts, ttl_seconds)
-            .await
-    }
-
     async fn set_keyspace_gc_barrier(
         self: Arc<Self>,
         keyspace_id: u32,
         barrier_id: &str,
         barrier_ts: u64,
-        ttl_seconds: i64,
+        ttl: Duration,
     ) -> Result<pdpb::GcBarrierInfo> {
+        let ttl_seconds = round_up_duration_to_seconds(ttl);
         self.pd
             .clone()
             .set_gc_barrier(keyspace_id, barrier_id.to_owned(), barrier_ts, ttl_seconds)
@@ -2242,11 +2216,6 @@ where
             .ok_or_else(|| {
                 crate::Error::StringError("PD SetGCBarrier response has no barrier".to_owned())
             })
-    }
-
-    async fn delete_gc_barrier(self: Arc<Self>, barrier_id: &str) -> Result<()> {
-        let keyspace_id = self.gc_keyspace_id()?;
-        self.delete_keyspace_gc_barrier(keyspace_id, barrier_id).await
     }
 
     async fn delete_keyspace_gc_barrier(self: Arc<Self>, keyspace_id: u32, barrier_id: &str) -> Result<()> {
@@ -2294,7 +2263,7 @@ where
         end_key: Vec<u8>,
         limit: usize,
     ) -> Result<Vec<RegionWithLeader>> {
-        self.pd.clone().scan_regions(start_key, end_key, limit).await
+        self.pd.clone().scan_regions(start_key, end_key, limit, Default::default()).await
     }
 
     async fn pd_get_store(self: Arc<Self>, store_id: u64) -> Result<Option<metapb::Store>> {
@@ -2993,14 +2962,9 @@ impl<KvC: KvConnect + Send + Sync + 'static, P> PdRpcClient<KvC, P> {
                 .security_manager()
                 .map_err(|error| crate::Error::StringError(error.to_string()))?,
         );
-        let store_liveness_timeout =
-            parse_source_duration(&config.tikv_client.store_liveness_timeout).ok_or_else(|| {
-                crate::Error::StringError(format!(
-                    "invalid store-liveness-timeout: {}",
-                    config.tikv_client.store_liveness_timeout
-                ))
-            })?;
-        set_store_liveness_timeout(store_liveness_timeout);
+        set_store_liveness_timeout(configured_store_liveness_timeout(
+            &config.tikv_client.store_liveness_timeout,
+        )?);
         Ok(security_mgr)
     }
 
@@ -3306,6 +3270,36 @@ fn make_key_range(start_key: Vec<u8>, end_key: Vec<u8>) -> kvrpcpb::KeyRange {
     key_range
 }
 
+/// pd-client `roundUpDurationToSeconds`: whole seconds, rounded up; Go's
+/// longest duration means "never expires".
+pub(crate) fn round_up_duration_to_seconds(d: Duration) -> i64 {
+    if d.as_nanos() >= i64::MAX as u128 {
+        return i64::MAX;
+    }
+    d.as_secs() as i64 + i64::from(d.subsec_nanos() != 0)
+}
+
+#[cfg(test)]
+mod duration_tests {
+    use super::*;
+
+    /// pd-client `roundUpDurationToSeconds`.
+    #[test]
+    fn a_barriers_ttl_is_rounded_up_to_seconds() {
+        for (ttl, seconds) in [
+            (Duration::ZERO, 0),
+            (Duration::from_nanos(1), 1),
+            (Duration::from_millis(500), 1),
+            (Duration::from_secs(1), 1),
+            (Duration::from_millis(1001), 2),
+            (Duration::from_nanos(i64::MAX as u64), i64::MAX),
+            (Duration::MAX, i64::MAX),
+        ] {
+            assert_eq!(round_up_duration_to_seconds(ttl), seconds, "{ttl:?}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod access_path_tests;
 
@@ -3534,16 +3528,6 @@ pub mod test {
             StoreLiveness::Unknown
         );
         assert_eq!(source_health_status_liveness(2), StoreLiveness::Unreachable);
-        assert_eq!(
-            parse_source_duration("1.5s"),
-            Some(Duration::from_millis(1500))
-        );
-        assert_eq!(
-            parse_source_duration("250ms"),
-            Some(Duration::from_millis(250))
-        );
-        assert_eq!(parse_source_duration("0s"), Some(Duration::ZERO));
-        assert_eq!(parse_source_duration("bad"), None);
     }
 
     #[test]
@@ -3554,6 +3538,21 @@ pub mod test {
         set_store_liveness_timeout(Duration::ZERO);
         assert_eq!(get_store_liveness_timeout(), Duration::ZERO);
         set_store_liveness_timeout(original);
+    }
+
+    #[test]
+    fn a_store_liveness_timeout_is_a_go_duration() {
+        for (value, timeout) in [
+            ("1.5s", Duration::from_millis(1_500)),
+            ("1m30s", Duration::from_secs(90)),
+            ("0s", Duration::ZERO),
+            ("-1s", Duration::ZERO),
+        ] {
+            assert_eq!(configured_store_liveness_timeout(value).unwrap(), timeout, "{value}");
+        }
+        for value in ["bad", " 1s", "1"] {
+            assert!(configured_store_liveness_timeout(value).is_err(), "{value}");
+        }
     }
 
     #[tokio::test]

@@ -89,7 +89,7 @@ async fn build_batch_cop_tasks<S: tikv_client::PdClient>(
     kv_context: &tidb_kv::StatementKvContext,
     ranges_for_each_physical_table: Vec<Ranges>,
     partition_ids: &[i64],
-) -> Result<(Vec<MppStoreTask>, Vec<String>), String> {
+) -> Result<(Vec<MppStoreTask>, Vec<String>), QueryResponseError> {
     crate::batch_cop_tasks::build_batch_cop_tasks(
         bo,
         store,
@@ -105,7 +105,11 @@ async fn build_batch_cop_tasks<S: tikv_client::PdClient>(
         kv_context,
     )
     .await
-    .map_err(|error| error.to_string())
+    .map_err(|error| match error.code {
+        1105 => QueryResponseError::Source(error.message),
+        // Go's terror keeps its code.
+        code => QueryResponseError::Sql { code, message: error.to_string() },
+    })
 }
 
 /// Go `appendWarning(warn)` for each of a task build's warnings.
@@ -118,7 +122,8 @@ fn append_warnings(append_warning: Option<&tidb_kv::AppendWarning>, warnings: Ve
 /// Go `CopClient.sendBatch`.
 ///
 /// # Errors
-/// Go's `copErrorResponse`: an ordered request, or a task build that failed.
+/// An ordered request. A task build that failed answers Go's
+/// `copErrorResponse`.
 pub fn send_batch<S: tikv_client::PdClient + 'static>(
     store: &TikvStore<S>,
     request: &TransportRequest,
@@ -177,9 +182,11 @@ pub fn send_batch<S: tikv_client::PdClient + 'static>(
     let Some(tasks) = tasks else {
         return Ok(tidb_kv::CopErrorResponse::boxed(sql_error(&tidb_exeerrors::ERR_MAX_EXEC_TIME_EXCEEDED)));
     };
-    let tasks = tasks?;
+    let (tasks, warnings) = match tasks {
+        Ok(tasks) => tasks,
+        Err(error) => return Ok(tidb_kv::CopErrorResponse::boxed(error)),
+    };
     let append_warning = request.append_warning();
-    let (tasks, warnings) = tasks;
     append_warnings(append_warning.as_ref(), warnings);
     let (resp_chan, receiver) = tokio::sync::mpsc::channel(RESP_CHAN_SIZE);
     let start_ts = req.start_ts;
@@ -298,7 +305,6 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
             append_warnings(self.append_warning.as_ref(), warnings);
             tasks
         })
-        .map_err(QueryResponseError::Source)
     }
 
     /// Go `batchCopIterator.handleTaskOnce`: the tasks that replace `task`

@@ -1,5 +1,6 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `pkg/ddl/index.go`'s distributed add-index task controls.
+use tidb_logutil::zap_error;
 use tidb_model::GoShared;
 
 /// Go `MockDMLExecution`: the hook the `mockDMLExecution` failpoint calls
@@ -250,12 +251,12 @@ pub fn estimate_table_row_size<S: tikv_client::PdClient>(
         }
         estimate_row_size_from_region(store, table_id)
     };
-    // Go `defer util.Recover(...)`: a panic estimates 0.
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(estimate))
-        .unwrap_or_else(|_| Err("panic in estimateTableRowSize".to_owned()));
-    let (size, error) = match result {
-        Ok(size) => (size, None),
-        Err(error) => (0, Some(error)),
+    // Go's deferred log runs before its `util.Recover`, so a panic logs size 0
+    // without an error.
+    let (size, error, panic) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(estimate)) {
+        Ok(Ok(size)) => (size, None, None),
+        Ok(Err(error)) => (0, Some(error), None),
+        Err(panic) => (0, None, Some(panic)),
     };
     let mut fields = vec![
         Field::new("tableID", Value::I64(table_id)),
@@ -265,6 +266,9 @@ pub fn estimate_table_row_size<S: tikv_client::PdClient>(
         fields.push(zap_error(&error));
     }
     tidb_ddl_logutil::ddl_logger().info("estimate row size", &fields);
+    if let Some(panic) = panic {
+        tidb_util::misc::recover("ddl", "estimateTableRowSize", panic);
+    }
     size
 }
 
@@ -281,7 +285,7 @@ fn estimate_row_size_from_region<S: tikv_client::PdClient>(
     let (start, end) = store.store().keyspace().encode_region_range(&sk, &ek);
     // We use the second region to prevent the influence of the front and back tables.
     let region_limit = 3;
-    let region_infos = tidb_store_driver_txn::cluster_http::block_on_pd_http(
+    let region_infos = tidb_kv::driver::tikv_store::block_on_pd(
         pd_cli.get_regions_by_key_range(&tikv_client::pd_http::KeyRange::new(start, end), region_limit),
     )?;
     if region_infos.regions.len() != region_limit as usize {
@@ -295,11 +299,6 @@ fn estimate_row_size_from_region<S: tikv_client::PdClient>(
         return Err("zero approximate size".to_owned());
     }
     Ok(((size_in_mib as u64) * (1 << 20)) as i64 / sample.approximate_keys)
-}
-
-/// zap `zap.Error(err)`.
-fn zap_error(error: &dyn std::fmt::Display) -> Field {
-    Field::new("error", Value::Str(error.to_string()))
 }
 
 /// Go `adjustConcurrency`.
@@ -540,14 +539,21 @@ pub(crate) fn is_retryable_error(
             return true;
         }
     }
-    if let Some(error) = cause.downcast_ref::<tidb_terror::TerrorError>() {
-        return tidb_dbterror::REORG_RETRYABLE_ERR_CODES
-            .contains(&tidb_terror::MysqlError::from_terror(error).code);
+    let sql_error = if let Some(error) = cause.downcast_ref::<tidb_terror::TerrorError>() {
+        tidb_terror::MysqlError::from_terror(error)
+    } else if let Some(error) = cause.downcast_ref::<tidb_ddl_build::table_info_build::DdlAdmissionError>() {
+        error.to_mysql_error()
+    } else if let Some(error) = cause.downcast_ref::<tidb_terror::MysqlError>() {
+        error.clone()
+    } else {
+        return retry_unknown;
+    };
+    // Go reads the code of a `*terror.Error` only: 1105 without a class is a
+    // plain error.
+    if sql_error.identity.is_none() && sql_error.code == tidb_errno::errcode::ErrUnknown {
+        return retry_unknown;
     }
-    if let Some(error) = cause.downcast_ref::<tidb_terror::MysqlError>() {
-        return tidb_dbterror::REORG_RETRYABLE_ERR_CODES.contains(&error.code);
-    }
-    retry_unknown
+    tidb_dbterror::REORG_RETRYABLE_ERR_CODES.contains(&sql_error.code)
 }
 
 /// Go `TaskKeyBuilder`.
@@ -671,6 +677,12 @@ mod ingest_retry_tests {
         }
         let disk_full = errdef::ERR_KV_DISK_FULL.gen_with_stack("store disk full");
         assert!(!super::is_retryable_error(&disk_full, false));
+        // Go `isRetryableError(errors.New("..."), true)`: a plain error is
+        // retried, one with an unknown code of a class is not.
+        let plain = tidb_terror::MysqlError::unknown("a plain error".to_owned());
+        assert!(super::is_retryable_error(&plain, true));
+        let typed = tidb_terror::MysqlError::from_terror(&tidb_ddl_build::plan_error::unknown_ddl_job_error("typed"));
+        assert!(!super::is_retryable_error(&typed, true));
         let job_error = tidb_ddl_build::plan_error::DdlPlanError::Source(disk_full);
         assert!(!crate::real_tikv_ddl::is_retryable_job_error(&job_error, 0, limit));
     }

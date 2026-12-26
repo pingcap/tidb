@@ -201,11 +201,8 @@ fn http_error() -> TopologyError {
     TopologyError::internal("get tiflash_compute topology failed")
 }
 fn client() -> Result<Client, String> {
-    // Go http.DefaultTransport's dial timeout; neither http.Get nor this
-    // client imposes a whole-response timeout.
-    Client::builder()
-        .timeout(None)
-        .connect_timeout(std::time::Duration::from_secs(30))
+    // Go `http.Get`, the default client.
+    tidb_go_httpproxy::default_transport_client_builder()?
         .build()
         .map_err(|_| http_error().to_string())
 }

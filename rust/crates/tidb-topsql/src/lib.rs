@@ -223,11 +223,8 @@ pub fn attach_and_register_process_info(ctx: Option<LabelSet>, conn_id: u64, sql
 
 /// Go `linkSQLTextWithDigest`.
 fn link_sql_text_with_digest(sql_digest: &[u8], normalized_sql: &str, is_internal: bool) {
-    let mut end = normalized_sql.len().min(MAX_SQL_TEXT_SIZE);
-    // Go slices bytes; a cut inside a character keeps its whole prefix here.
-    while !normalized_sql.is_char_boundary(end) {
-        end -= 1;
-    }
+    // Go slices bytes; the protobuf string here must be whole characters.
+    let end = normalized_sql.floor_char_boundary(MAX_SQL_TEXT_SIZE);
     global_top_profiling_report().register_sql(sql_digest, &normalized_sql[..end], is_internal);
 }
 

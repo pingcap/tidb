@@ -19,6 +19,7 @@
 //! access, aggregation, join, sort, or reader policy; the AST is used only
 //! for client-visible result-column labels.
 
+use tidb_hack::collect::CollectResults;
 use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
 use crate::mem_table_retrieval::StmtMemTableRetrieval as _;
 use std::collections::HashMap;
@@ -779,92 +780,6 @@ fn sort_handles_for_keep_order(
     });
 }
 
-/// Go `MaxOneRowExec`: emit one row (NULL when the child is empty) and reject
-/// a second row. The retained physical operator caps its child request at two;
-/// this executor still performs the second pull because not every child fills
-/// a requested chunk.
-struct MaxOneRowExec {
-    meta: ExecutorMeta,
-    child: Box<dyn Executor>,
-    evaluated: bool,
-}
-
-impl MaxOneRowExec {
-    fn new(meta: ExecutorMeta, child: Box<dyn Executor>) -> Self {
-        Self {
-            meta,
-            child,
-            evaluated: false,
-        }
-    }
-}
-
-impl Executor for MaxOneRowExec {
-    fn open(&mut self) -> Result<(), crate::ExecError> {
-        self.evaluated = false;
-        self.child.open()
-    }
-
-    fn next(&mut self, req: &mut Chunk) -> Result<(), crate::ExecError> {
-        req.reset();
-        if self.evaluated {
-            return Ok(());
-        }
-        self.evaluated = true;
-        self.child.next(req)?;
-        match req.num_rows() {
-            0 => {
-                if self.meta.schema().is_empty() {
-                    req.set_num_virtual_rows(1);
-                } else {
-                    for column in 0..self.meta.schema().len() {
-                        req.append_null(column);
-                    }
-                }
-                Ok(())
-            }
-            1 => {
-                let mut extra = self.child.new_chunk();
-                self.child.next(&mut extra)?;
-                if extra.num_rows() == 0 {
-                    Ok(())
-                } else {
-                    Err(tidb_exeerrors::ERR_SUBQUERY_MORE_THAN1_ROW
-                        .gen_with_stack_by_args(&[])
-                        .into())
-                }
-            }
-            _ => Err(tidb_exeerrors::ERR_SUBQUERY_MORE_THAN1_ROW
-                .gen_with_stack_by_args(&[])
-                .into()),
-        }
-    }
-
-    fn close(&mut self) -> Result<(), crate::ExecError> {
-        self.child.close()
-    }
-
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
-    }
-}
-
 /// Go `buildCheckTable`'s lookups: each reader built by
 /// `buildNoRangeIndexLookUpReader` and armed by `buildIndexLookUpChecker`.
 ///
@@ -1066,7 +981,7 @@ pub(crate) fn correlated_index_range_rebuilder(
         // (including the suffix after a correlated TIMESTAMP equality); see
         // SplitCorColAccessCondFromFilters.
         let (ranges, _, _) =
-            tidb_ranger::detacher::detach_simple_cond_and_build_range_for_index_in(
+            tidb_ranger::detacher::detach_simple_cond_and_build_range_for_index(
                 &access,
                 &idx_cols,
                 &idx_col_lens,
@@ -1185,7 +1100,7 @@ fn build_table_sample(
                     DriverError::unsupported("physical table-sample ID is absent from the catalog")
                 })
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect_results()?;
     let table = tables
         .first()
         .ok_or_else(|| DriverError::unsupported("a physical table sample has no table"))?;
@@ -1212,7 +1127,7 @@ fn build_table_sample(
                     ))
                 })
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect_results()?;
     let stores = tables
         .iter()
         .map(|_| crate::statement_store(ctx))
@@ -1453,7 +1368,7 @@ fn build_mem_table(
                     )
                 })
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect_results()?;
     // The extractor's claimed predicates left the Selection above this scan;
     // Go's reader requests only what they keep, so the whole materialized
     // table is filtered by them here.
@@ -1477,9 +1392,9 @@ fn build_mem_table(
                             )
                         })
                     })
-                    .collect::<Result<Vec<_>, _>>()
+                    .collect_results()
             })
-            .collect::<Result<Vec<_>, DriverError>>()
+            .collect_results()
     };
     let meta = meta(ctx, plan, plan_schema(plan)?);
     // Go's builder gives a `memtableRetriever` table's reader a tracker
@@ -1739,6 +1654,7 @@ fn build_hash_agg_from_child_exec(
     let memory = ctx.statement_memory();
     let runtime_stats = ctx.executor_runtime_stats_source().filter(|_| register_runtime_stats).cloned();
     let ctx = ctx.clone();
+    tidb_metrics::executor::EXECUTOR_COUNTER_HASH_AGG_EXEC.inc();
     Ok(Some(Box::new(move |child| {
         let mut executor = tidb_executor_aggregate::agg_hash_executor::HashAggExec::new(
             executor_meta,
@@ -1827,6 +1743,7 @@ fn build_stream_agg_from_child_exec(
     let stmt_mem_tracker = track.then(|| std::sync::Arc::clone(memory.stmt_tracker()));
     let group_checker = tidb_executor_internal_vecgroupchecker::VecGroupChecker::new(group_by);
     let ctx = ctx.clone();
+    tidb_metrics::executor::EXECUTOR_STREAM_AGG_EXEC.inc();
     Ok(Some(Box::new(move |child| {
         tidb_executor_aggregate::agg_stream_executor::StreamAggExec::new(
             executor_meta,
@@ -1865,7 +1782,7 @@ fn build_window(
         .partition_by
         .iter()
         .map(|item| resolve_expression(Expression::Column(item.col.clone()), child_schema))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect_results()?;
     let order_by = window
         .order_by
         .iter()
@@ -2234,7 +2151,7 @@ fn physical_join_output_offsets(
                         DriverError::unsupported("semi join output is absent from its outer schema")
                     })
                 })
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect_results()?;
             offsets.push(left_schema.len());
             Ok(offsets)
         }
@@ -2365,7 +2282,7 @@ fn index_join_probe_key_domains(
                         )
                     })
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect_results()?;
         // Go `fillIndexPath` (`DataSource::handle_cols_to_append`): a
         // non-unique, non-primary secondary index carries the table's handle
         // columns after its declared columns (either the integer handle or the
@@ -2417,7 +2334,7 @@ fn index_join_probe_key_domains(
                         )
                     })
             })
-            .collect::<Result<Vec<_>, _>>()?
+            .collect_results()?
     } else {
         vec![table
             .pk_handle_offset()
@@ -2571,15 +2488,15 @@ impl DataReaderBuilder {
             };
         }
         let index_plan = match leaf {
-            PhysicalPlan::IndexReader(reader) => reader.index_plan.as_deref(),
-            PhysicalPlan::IndexLookUpReader(reader) => reader.index_plan.as_deref(),
+            PhysicalPlan::IndexReader(reader) => reader.index_plan.as_ref(),
+            PhysicalPlan::IndexLookUpReader(reader) => reader.index_plan.as_ref(),
             _ => None,
         };
         // The scanned table and the index whose usage `Close` reports.
         let (table_id, usage_index_id) = match (leaf, index_plan.and_then(embedded_index_scan)) {
             (_, Some(scan)) => (scan.physical_table_id, Some(scan.index_id)),
             (PhysicalPlan::TableReader(reader), None) if reader.store_type == tidb_kv::store_type::StoreType::TiKv => {
-                let Some(ts) = reader.table_plan.as_deref().and_then(embedded_table_scan) else {
+                let Some(ts) = reader.table_plan.as_ref().and_then(embedded_table_scan) else {
                     return Ok(None);
                 };
                 (ts.physical_table_id, None)
@@ -3357,7 +3274,7 @@ fn build_index_join(
                 collation,
             )
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect_results()?;
     let key_flags = |key: &tidb_expr::column::Column| key.ret_type.as_deref().map_or(0, FieldType::raw_flags);
     let hash_key_flags: Vec<(u64, u64)> = left_keys
         .iter()
@@ -3380,7 +3297,7 @@ fn build_index_join(
                     resolve_expression(argument.clone(), outer.schema())
                         .map(|arg| LookupProbeBound { arg })
                 })
-                .collect::<Result<Vec<_>, _>>()
+                .collect_results()
         })
         .transpose()?
         .unwrap_or_default();
@@ -3420,6 +3337,7 @@ fn build_index_join(
             "an index join's output interleaves its children's columns",
         ));
     };
+    tidb_metrics::executor::EXECUTOR_COUNTER_INDEX_LOOKUP_JOIN.inc();
     build_index_look_up_join(
         plan,
         join,
@@ -3658,7 +3576,7 @@ fn build_join_over_children(
                 None,
             )
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect_results()?;
     // Go's null-aware anti-join keeps its `NAEQConditions` on its own field,
     // separate from `EqualConditions`/`OtherConditions`
     // (`buildHashJoinFromChildExecs`, `builder.go`); kept separate here too
@@ -3674,7 +3592,7 @@ fn build_join_over_children(
                     &condition_schema,
                 )
             })
-            .collect::<Result<Vec<_>, _>>()?
+            .collect_results()?
     } else {
         Vec::new()
     };
@@ -3782,6 +3700,7 @@ fn build_hash_join_from_child_execs(
     executor.set_hash_build_is_left(build_child_idx == 0);
     executor.set_parallelism(join.concurrency);
     executor.set_default_values(join.default_values.clone()).map_err(DriverError::Exec)?;
+    tidb_metrics::executor::EXECUTOR_COUNT_HASH_JOIN_EXEC.inc();
     Ok(executor)
 }
 
@@ -4027,6 +3946,7 @@ fn build_hash_join_v2_from_child_execs(
             .cloned(),
         is_ga_for_hash_join_v2(join),
     );
+    tidb_metrics::executor::EXECUTOR_COUNT_HASH_JOIN_EXEC.inc();
     Ok(HashJoinV2FromChildExecs { executor, plan: plan.clone(), output_schema, output_order })
 }
 
@@ -4068,7 +3988,7 @@ fn build_apply(
         .cloned()
         .map(Expression::from)
         .map(|condition| resolve_expression(condition, &condition_schema))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect_results()?;
     conditions.extend(resolve_expressions(
         &apply.hash_join.other_conditions,
         &condition_schema,
@@ -4211,6 +4131,7 @@ fn build_apply(
         apply.can_use_cache,
         ctx.clone(),
     );
+    tidb_metrics::executor::EXECUTOR_COUNTER_NESTED_LOOP_APPLY_EXEC.inc();
     let sink = state.apply_runtime_sink();
     let executor = Box::new(executor.with_runtime_sink(sink.clone()));
     Ok(register_apply_stats_on_close(executor, ctx, plan, sink))
@@ -4404,7 +4325,7 @@ fn table_output_columns(
                     ))
                 })
         })
-        .collect()
+        .collect_results()
 }
 
 fn point_range_values(
@@ -4458,7 +4379,7 @@ fn point_handles(
                 )),
             }
         })
-        .collect()
+        .collect_results()
 }
 
 /// The casts of Go `EncodeUniqueIndexValuesForKey`: each key value in its
@@ -4828,7 +4749,7 @@ fn batch_partition_routes(
             // "Skip on any error, like: No matching partition, overflow etc."
             Ok(table.row_partition_route(&row, ctx).ok().flatten().map(|(_, id)| id))
         })
-        .collect::<Result<Vec<_>, DriverError>>()
+        .collect_results()
         .map(Some)
 }
 
@@ -5222,6 +5143,23 @@ pub(super) fn point_plan_prefetch_keys(
     Ok((idx_keys, row_keys))
 }
 
+/// The context a point read decodes its rows under. An error of a virtual
+/// generated column names the columns `schema.table.column`, as Go's
+/// `ColumnInfos2ColumnsAndNames` names them; a table without one reads no name.
+fn point_row_decode_context(
+    table: &crate::TableCommon,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+) -> RowDecodeContext {
+    let decode = RowDecodeContext::for_query(ctx);
+    if table.columns().iter().any(|column| column.generated.as_ref().is_some_and(|generated| !generated.stored)) {
+        if let Some((database, name)) = catalog.table_names_by_id(table.meta().read().id) {
+            return decode.with_qualifier(&database, &name);
+        }
+    }
+    decode
+}
+
 fn build_point_get(
     plan: &PhysicalPlan,
     point: &PointGetPlan,
@@ -5276,7 +5214,7 @@ fn build_point_get(
                 index_id,
                 index_values.into_iter().next().expect("checked one key"),
                 output.clone(),
-                RowDecodeContext::for_query(ctx),
+                point_row_decode_context(&table, catalog, ctx),
             )
             .with_partition_names(allowed)
             .with_lock(point_lock(&table, point.lock, point.select_lock, ctx))
@@ -5306,7 +5244,7 @@ fn build_point_get(
             point_store(&table, ctx),
             handles.into_iter().next().expect("checked one handle"),
             output.clone(),
-            RowDecodeContext::for_query(ctx),
+            point_row_decode_context(&table, catalog, ctx),
         )
         .with_lock(point_lock(&table, point.lock, point.select_lock, ctx))
             .with_masking(point.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone()))),
@@ -5378,7 +5316,7 @@ fn build_batch_point_get(
                 index_id,
                 index_values,
                 output,
-                RowDecodeContext::for_query(ctx),
+                point_row_decode_context(&table, catalog, ctx),
             )
             .with_partition_names(allowed)
             .with_lock(point_lock(&table, batch.lock, batch.select_lock, ctx))
@@ -5429,7 +5367,7 @@ fn build_batch_point_get(
             point_store(&table, ctx),
             handles,
             output,
-            RowDecodeContext::for_query(ctx),
+            point_row_decode_context(&table, catalog, ctx),
         )
         .with_partition_ids(partition_ids)
         .with_lock(point_lock(&table, batch.lock, batch.select_lock, ctx))
@@ -5671,7 +5609,7 @@ fn build_partial_table_worker(
             usize::try_from(schema.column_index(column))
                 .map_err(|_| DriverError::unsupported("an index-merge table partial's order column is absent from its scan"))
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect_results()?;
     Ok(crate::index_merge_reader::PartialTableWorker {
         reader: partial_reader,
         tables,
@@ -5714,7 +5652,7 @@ fn build_index_merge_reader(
             ));
         }
     }
-    let table_plan = reader.table_plan.as_deref().ok_or_else(|| {
+    let table_plan = reader.table_plan.as_ref().ok_or_else(|| {
         DriverError::unsupported("a physical index-merge reader has no final table plan")
     })?;
     if retained_table_id(table_plan)? != table_id {
@@ -5979,7 +5917,7 @@ pub(crate) fn build_for_explain(
     let target = match plan {
         PhysicalPlan::Dml(root) => {
             crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
-            match root.select_plan.as_deref() {
+            match root.select_plan.as_ref() {
                 Some(select) => select,
                 None => return Ok(()),
             }
@@ -6113,7 +6051,7 @@ fn build_cluster_table_reader(
             };
             let table_plan = table_reader
                 .table_plan
-                .as_deref()
+                .as_ref()
                 .ok_or_else(|| DriverError::unsupported("a TiDB-store reader has no pushed plan"))?;
             let executor = crate::table_reader::TableReaderExecutor::over_plan_with_client(
                 meta,
@@ -6167,12 +6105,44 @@ fn request_memory_table_rows(plan: &PhysicalPlan, catalog: &SessionExtendedInfoS
     ctx.mem_table_retrieval().request(read);
 }
 
+/// Go `executorBuilder.validCanReadTemporaryOrCacheTable`, for every node that
+/// reads a table: a stale read refuses a temporary and a cached table.
+fn valid_can_read_temporary_or_cache_table(
+    plan: &PhysicalPlan,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+) -> Result<(), DriverError> {
+    if !ctx.is_staleness() {
+        return Ok(());
+    }
+    let table_id = match plan {
+        PhysicalPlan::TableScan(scan) => scan.physical_table_id,
+        PhysicalPlan::IndexScan(scan) => scan.physical_table_id,
+        PhysicalPlan::PointGet(point) => point.table_id,
+        PhysicalPlan::BatchPointGet(batch) => batch.table_id,
+        _ => return Ok(()),
+    };
+    let Some(table) = catalog.physical_kv_table_ref_by_id(table_id) else {
+        return Ok(());
+    };
+    // Go `validCanReadTemporaryTable`.
+    if table.temp_table_type() != tidb_model::TempTableType::NONE {
+        return Err(DriverError::unsupported("can not stale read temporary table"));
+    }
+    // Go `validCanReadCacheTable`.
+    if table.cache_status() != tidb_model::TableCacheStatusType::DISABLE {
+        return Err(DriverError::unsupported("can not stale read cache table"));
+    }
+    Ok(())
+}
+
 fn prepare_execution_plan_node(
     plan: &mut PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     retrieve: bool,
 ) -> Result<(), DriverError> {
+    valid_can_read_temporary_or_cache_table(plan, catalog, ctx)?;
     if retrieve {
         request_memory_table_rows(plan, catalog, ctx);
     }
@@ -6217,20 +6187,20 @@ fn prepare_execution_plan_node(
             prepare_execution_plan_node(&mut receiver.data_source, catalog, ctx, retrieve)?;
         }
         PhysicalPlan::TableReader(reader) => {
-            if let Some(plan) = reader.table_plan.as_deref_mut() {
+            if let Some(plan) = reader.table_plan.as_mut() {
                 prepare_execution_plan_node(plan, catalog, ctx, retrieve)?;
             }
         }
         PhysicalPlan::IndexReader(reader) => {
-            if let Some(plan) = reader.index_plan.as_deref_mut() {
+            if let Some(plan) = reader.index_plan.as_mut() {
                 prepare_execution_plan_node(plan, catalog, ctx, retrieve)?;
             }
         }
         PhysicalPlan::IndexLookUpReader(reader) => {
-            if let Some(plan) = reader.index_plan.as_deref_mut() {
+            if let Some(plan) = reader.index_plan.as_mut() {
                 prepare_execution_plan_node(plan, catalog, ctx, retrieve)?;
             }
-            if let Some(plan) = reader.table_plan.as_deref_mut() {
+            if let Some(plan) = reader.table_plan.as_mut() {
                 prepare_execution_plan_node(plan, catalog, ctx, retrieve)?;
             }
         }
@@ -6238,18 +6208,18 @@ fn prepare_execution_plan_node(
             for partial in &mut reader.partial_plans_raw {
                 prepare_execution_plan_node(partial, catalog, ctx, retrieve)?;
             }
-            if let Some(plan) = reader.table_plan.as_deref_mut() {
+            if let Some(plan) = reader.table_plan.as_mut() {
                 prepare_execution_plan_node(plan, catalog, ctx, retrieve)?;
             }
         }
         PhysicalPlan::Dml(root) => {
-            if let Some(plan) = root.select_plan.as_deref_mut() {
+            if let Some(plan) = root.select_plan.as_mut() {
                 prepare_execution_plan_node(plan, catalog, ctx, retrieve)?;
             }
         }
         PhysicalPlan::CTE(cte) => {
             prepare_execution_plan_node(&mut cte.seed_plan, catalog, ctx, retrieve)?;
-            if let Some(plan) = cte.recur_plan.as_deref_mut() {
+            if let Some(plan) = cte.recur_plan.as_mut() {
                 prepare_execution_plan_node(plan, catalog, ctx, retrieve)?;
             }
         }
@@ -6339,10 +6309,10 @@ fn build_cte(
 
     let recursive = cte
         .recur_plan
-        .as_deref()
+        .as_ref()
         .map(|recursive| build_with_state(recursive, catalog, ctx, state))
         .transpose()?;
-    if let Some(recursive) = cte.recur_plan.as_deref() {
+    if let Some(recursive) = cte.recur_plan.as_ref() {
         cor_cols.extend(tidb_planner_core_operator_physicalop::extract_outer_apply_correlated_cols(recursive));
     }
     let producer = Arc::new(Mutex::new(CteProducer::new(
@@ -6415,7 +6385,7 @@ fn build_shuffle(
             .iter()
             .cloned()
             .map(|item| resolve_expression(item, &schema))
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect_results()?;
         splitters.push(match shuffle.splitter_type {
             PartitionSplitterType::Hash => {
                 Box::new(PartitionHashSplitter::new(shuffle.concurrency, items))
@@ -6567,7 +6537,7 @@ fn build_reader_node(
             // `indexUsageReporter.ReportCopIndexUsageForHandle`.
             let scan = reader
                 .table_plan
-                .as_deref()
+                .as_ref()
                 .and_then(embedded_table_scan)
                 .ok_or_else(|| DriverError::unsupported("a TiKV table reader has no table scan"))?;
             let table = catalog
@@ -6584,7 +6554,7 @@ fn build_reader_node(
         }
         PhysicalPlan::IndexReader(reader) => {
             // Go `buildIndexReader`.
-            let scan = reader.index_plan.as_deref().and_then(embedded_index_scan);
+            let scan = reader.index_plan.as_ref().and_then(embedded_index_scan);
             let scan = scan.ok_or_else(|| DriverError::unsupported("an index reader has no index scan"))?;
             let executor: Box<dyn Executor> = if state.dummy_reader {
                 let mut e = crate::index_reader::IndexReaderExecutor::build_no_range(
@@ -6647,6 +6617,7 @@ fn build_reader_node(
                 )
                 .map_err(DriverError::from)?
             };
+            ctx.mark_physical_table_reader();
             let table = catalog
                 .physical_kv_table_by_id(scan.physical_table_id)
                 .ok_or_else(|| DriverError::unsupported("physical table ID is absent from the catalog"))?;
@@ -6719,7 +6690,7 @@ fn build_cluster_table_scan(
                     )
                 })
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect_results()?;
     // `pushLimitDownToTiDBCop` keeps the scan in handle order for its pushed
     // Limit: Go's slow-query retriever then reads its files forwards, or
     // backwards for a descending scan (`SlowQueryExtractor.Desc`).
@@ -6748,9 +6719,9 @@ fn build_cluster_table_scan(
                             )
                         })
                     })
-                    .collect::<Result<Vec<_>, _>>()
+                    .collect_results()
             })
-            .collect::<Result<Vec<_>, DriverError>>()?;
+            .collect_results()?;
         if let Some(position) = handle_position {
             rows.sort_by(|left, right| {
                 let order = left[position]
@@ -6881,7 +6852,9 @@ fn build_with_state(
             // Go `buildIndexLookUpReader`: `b.Ti.UseTableLookUp.Store(true)`.
             ctx.telemetry_info().use_table_lookup = true;
             get_snapshot_ts(ctx)?;
-            build_reader_node(plan, catalog, ctx, state)
+            let executor = build_reader_node(plan, catalog, ctx, state)?;
+            tidb_metrics::executor::EXECUTOR_COUNTER_INDEX_LOOKUP_EXECUTOR.inc();
+            Ok(executor)
         }
         PhysicalPlan::IndexMergeReader(reader) => {
             // Go `buildIndexMergeReader`.
@@ -6904,6 +6877,7 @@ fn build_with_state(
             get_snapshot_ts(ctx)?;
             let executor = build_index_merge_reader(plan, reader, catalog, ctx, state)?;
             ctx.mark_physical_table_reader();
+            tidb_metrics::executor::EXECUTOR_COUNTER_INDEX_MERGE_READER_EXECUTOR.inc();
             Ok(executor)
         }
         PhysicalPlan::PointGet(point) => {
@@ -7106,8 +7080,9 @@ fn build_with_state(
                         nulls_high: item.nulls_high,
                     })
                 })
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect_results()?;
             let schema = unary_schema(plan, child.as_ref());
+            tidb_metrics::executor::EXECUTOR_COUNTER_SORT_EXEC.inc();
             Ok(Box::new(
                 SortExec::new(
                     meta(ctx, plan, schema),
@@ -7133,7 +7108,7 @@ fn build_with_state(
                         nulls_high: item.nulls_high,
                     })
                 })
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect_results()?;
             let schema = unary_schema(plan, child.as_ref());
             let output_offsets = inline_projection_offsets(&schema, child.schema());
             let child_schema = child.schema().clone();
@@ -7166,6 +7141,7 @@ fn build_with_state(
                 })?;
                 executor = executor.with_rank_prefix(index, topn.prefix_len as i64, field_type);
             }
+            tidb_metrics::executor::EXECUTOR_COUNTER_TOPN_EXEC.inc();
             Ok(Box::new(executor) as Box<dyn Executor>)
         }
         PhysicalPlan::HashAgg(aggregation) => build_aggregation(
@@ -7262,6 +7238,7 @@ fn build_with_state(
             executor
                 .set_default_values(join.default_values.clone())
                 .map_err(DriverError::Exec)?;
+            tidb_metrics::executor::EXECUTOR_COUNTER_MERGE_JOIN_EXEC.inc();
             Ok(Box::new(executor) as Box<dyn Executor>)
         }
         PhysicalPlan::IndexJoin(join) => {
@@ -7294,7 +7271,7 @@ fn build_with_state(
                 .children()
                 .iter()
                 .map(|child| build_with_state(child, catalog, ctx, state))
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect_results()?;
             Ok(Box::new(crate::union_all::UnionExec::new(
                 meta(ctx, plan, plan_schema(plan)?),
                 children,
@@ -7308,7 +7285,7 @@ fn build_with_state(
             // `newBaseExecutor`, whose `AllocPool` is the session's.
             let executor_meta = ExecutorMeta::new(plan_schema_owned(plan)?, i64::from(plan.base().base.id()), 2, 2)
                 .with_alloc_pool(ctx.chunk_allocator());
-            Ok(Box::new(MaxOneRowExec::new(executor_meta, child)) as Box<dyn Executor>)
+            Ok(Box::new(crate::max_one_row::MaxOneRowExec::new(executor_meta, child)) as Box<dyn Executor>)
         }
         PhysicalPlan::NominalSort(_) => build_with_state(only_child(plan)?, catalog, ctx, state),
         PhysicalPlan::UnionScan(union_scan) => {
@@ -7455,11 +7432,7 @@ fn build_partial_worker_kv_ranges(
                         );
                         // Go `TableHandleRangesToKVRanges` of each part.
                         let to_kv = |ranges: &[tidb_ranger::types::Range]| {
-                            if table_info.is_common_handle {
-                                tidb_distsql::common_handle_ranges_to_kv_ranges(Some(&zone), pid, ranges)
-                            } else {
-                                tidb_distsql::table_ranges_to_kv_ranges(pid, ranges)
-                            }
+                            tidb_distsql::table_handle_ranges_to_kv_ranges(Some(&zone), pid, table_info.is_common_handle, ranges)
                         };
                         let mut combined = to_kv(&first).map_err(encoding)?;
                         combined.extend(to_kv(&second).map_err(encoding)?);
@@ -7495,7 +7468,7 @@ fn build_mem_index_merge_reader(
     // Under static pruning the reader's table is one partition.
     let (columns, physical_table_id) = merge
         .table_plan
-        .as_deref()
+        .as_ref()
         .and_then(embedded_table_scan)
         .map(|scan| (scan.columns.clone(), scan.physical_table_id))
         .ok_or_else(|| DriverError::unsupported("an index merge's table plan has no table scan"))?;
@@ -7806,7 +7779,7 @@ fn union_scan_reader(plan: &PhysicalPlan) -> Result<Option<UnionScanReader>, Dri
         PhysicalPlan::TableReader(reader)
             if reader.store_type != tidb_kv::store_type::StoreType::TiDb =>
         {
-            let Some(scan) = reader.table_plan.as_deref().and_then(embedded_table_scan) else {
+            let Some(scan) = reader.table_plan.as_ref().and_then(embedded_table_scan) else {
                 return Ok(None);
             };
             Some(UnionScanReader {
@@ -7818,7 +7791,7 @@ fn union_scan_reader(plan: &PhysicalPlan) -> Result<Option<UnionScanReader>, Dri
             })
         }
         PhysicalPlan::IndexReader(reader) => {
-            let Some(scan) = reader.index_plan.as_deref().and_then(embedded_index_scan) else {
+            let Some(scan) = reader.index_plan.as_ref().and_then(embedded_index_scan) else {
                 return Ok(None);
             };
             Some(UnionScanReader {
@@ -7830,7 +7803,7 @@ fn union_scan_reader(plan: &PhysicalPlan) -> Result<Option<UnionScanReader>, Dri
             })
         }
         PhysicalPlan::IndexLookUpReader(reader) => {
-            let Some(scan) = reader.index_plan.as_deref().and_then(embedded_index_scan) else {
+            let Some(scan) = reader.index_plan.as_ref().and_then(embedded_index_scan) else {
                 return Ok(None);
             };
             Some(UnionScanReader {
@@ -7842,7 +7815,7 @@ fn union_scan_reader(plan: &PhysicalPlan) -> Result<Option<UnionScanReader>, Dri
             })
         }
         PhysicalPlan::IndexMergeReader(reader) => {
-            let Some(scan) = reader.table_plan.as_deref().and_then(embedded_table_scan) else {
+            let Some(scan) = reader.table_plan.as_ref().and_then(embedded_table_scan) else {
                 return Ok(None);
             };
             // Go `buildUnionScanFromReader`: an index merge with `byItems`
@@ -8150,9 +8123,9 @@ fn build_union_scan_from_reader(
     // decodes the stored columns, and the union scan evaluates the virtual
     // ones over every row it returns.
     let table_plan = match reader_plan {
-        PhysicalPlan::TableReader(table_reader) => table_reader.table_plan.as_deref(),
-        PhysicalPlan::IndexLookUpReader(lookup) => lookup.table_plan.as_deref(),
-        PhysicalPlan::IndexMergeReader(merge) => merge.table_plan.as_deref(),
+        PhysicalPlan::TableReader(table_reader) => table_reader.table_plan.as_ref(),
+        PhysicalPlan::IndexLookUpReader(lookup) => lookup.table_plan.as_ref(),
+        PhysicalPlan::IndexMergeReader(merge) => merge.table_plan.as_ref(),
         _ => None,
     };
     let virtual_column_index = table_plan
@@ -8569,7 +8542,7 @@ fn build_kept_point_get(
         return Ok((build(plan, catalog, ctx)?, None));
     };
     if let Some(mut kept) = memo.take_executor() {
-        if recreate_point_get(kept.as_mut(), plan, point, &table, read)? {
+        if recreate_point_get(kept.as_mut(), plan, point, &table, catalog, read)? {
             #[cfg(any(test, feature = "test-util"))]
             POINT_GET_EXECUTORS_RECREATED.with(|count| count.set(count.get() + 1));
             return Ok((kept, Some(memo)));
@@ -8593,6 +8566,7 @@ fn recreate_point_get(
     plan: &PhysicalPlan,
     point: &PointGetPlan,
     table: &Arc<crate::TableCommon>,
+    catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<bool, DriverError> {
     let source = ctx.executor_runtime_stats_source().cloned();
@@ -8643,7 +8617,7 @@ fn recreate_point_get(
             handle,
             idx,
             lock: point_lock(table, point.lock, point.select_lock, ctx),
-            decode_context: RowDecodeContext::for_query(ctx),
+            decode_context: point_row_decode_context(table, catalog, ctx),
             masking: point.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone())),
         }),
     };
@@ -8693,12 +8667,14 @@ pub(crate) fn execute_for_explain(
     };
     let mut root = build_with_state(physical, catalog, ctx, &mut state)?;
     crate::notify_before_executor_first_run(ctx)?;
+    let mut memory_debug_mode = None;
     let result = (|| {
         // Go `ExplainExec.Open` opens the analyzed tree; the connection then
         // takes its write chunk (`rs.NewChunk`) before `Next` runs the tree.
         root.open()?;
         ctx.new_result_write_chunk(explain_fields);
         ctx.set_reading_rows();
+        memory_debug_mode = crate::explain::MemoryDebugMode::start(ctx);
         let mut req = root.new_chunk();
         loop {
             super::next_executor(root.as_mut(), &mut req, &ctx.statement_memory())?;
@@ -8715,10 +8691,21 @@ pub(crate) fn execute_for_explain(
     })();
     // Go `executeAnalyzeExec` registers the RU before its deferred `Close`.
     crate::explain::register_ru_runtime_stats(ctx, i64::from(physical.id()));
-    let close_result = root.close().map_err(DriverError::from);
-    result?;
-    close_result?;
-    Ok(())
+    drop(memory_debug_mode);
+    with_close_error(result, root.close().map_err(DriverError::from))
+}
+
+/// Go `executeAnalyzeExec`'s deferred close: its error joins the drain's, as
+/// `errors.New(err.Error() + ", " + err1.Error())`.
+fn with_close_error(result: Result<(), DriverError>, close_result: Result<(), DriverError>) -> Result<(), DriverError> {
+    match (result, close_result) {
+        (Err(error), Err(close_error)) => Err(DriverError::from(tidb_terror::MysqlError::unknown(format!(
+            "{}, {}",
+            error.error_string(),
+            close_error.error_string()
+        )))),
+        (result, close_result) => result.and(close_result),
+    }
 }
 
 /// Go `executor.EvalSubqueryFirstRow` (`pkg/executor/select.go:598`): build
@@ -8839,6 +8826,16 @@ mod tests {
 use super::*;
     
     use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, PhysicalCTE, PhysicalCTETable, PhysicalMaxOneRow, PhysicalSelection, PhysicalTableDual, PhysicalTableReader, PhysicalUnionAll};
+
+    /// Go `TestExplainAnalyzeInvokeNextAndClose`: "next error, close error".
+    #[test]
+    fn an_analyzed_statement_reports_its_drain_and_close_errors() {
+        let error = |text: &str| Err(DriverError::from(tidb_terror::MysqlError::unknown(text)));
+        let text = |result: Result<(), DriverError>| result.expect_err("an error").error_string();
+        assert_eq!(text(with_close_error(error("next error"), error("close error"))), "next error, close error");
+        assert_eq!(text(with_close_error(Ok(()), error("close error"))), "close error");
+        assert_eq!(text(with_close_error(error("next error"), Ok(()))), "next error");
+    }
 
     /// Go `LimitExec.Close`: a close that takes over a millisecond records
     /// `limitExec.Close` from when the close began, under the span the
@@ -9545,8 +9542,8 @@ use super::*;
         base.base.set_schema(Some(empty_schema()));
         PhysicalPlan::CTE(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalCTE {
             base,
-            seed_plan: Box::new(seed),
-            recur_plan: recursive.map(Box::new),
+            seed_plan: seed,
+            recur_plan: recursive,
 
             cte_as_name: "r".to_owned(),
             cte_name: "r".to_owned(),
@@ -9699,7 +9696,7 @@ use super::*;
         base.base.set_schema(scan.schema().cloned());
         let plan = PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableReader {
             base,
-            table_plan: Some(Box::new(scan)),
+            table_plan: Some(scan),
             store_type: tidb_kv::store_type::StoreType::TiKv,
             is_common_handle: false,
             read_req_type: tidb_planner_core_operator_physicalop::physical_table_reader::ReadReqType::Cop,

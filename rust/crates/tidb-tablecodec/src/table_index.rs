@@ -241,7 +241,7 @@ pub fn render_index_values_from_columns(
         let datum = decode_column_value(encoded, field_type, timezone)?;
         let mut rendered = datum.sql_bytes().unwrap_or_else(|_| encoded.to_vec());
         if field_type.is_binary_string() || field_type.code() == FieldTypeCode::Bit {
-            rendered = format_non_ascii_printable_to_hex(&rendered);
+            rendered = tidb_stringutil::fmt_non_ascii_printable_char_to_hex(&rendered, rendered.len(), true).into_bytes();
         }
         Ok(rendered)
     })
@@ -273,25 +273,6 @@ fn map_index_values<T>(
         .zip(columns)
         .map(|(encoded, column)| project(encoded, &column.field_type))
         .collect()
-}
-
-fn format_non_ascii_printable_to_hex(bytes: &[u8]) -> Vec<u8> {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-
-    let mut rendered = Vec::with_capacity(bytes.len());
-    for &byte in bytes {
-        if (32..127).contains(&byte) {
-            rendered.push(byte);
-        } else {
-            rendered.extend_from_slice(&[
-                b'\\',
-                b'x',
-                HEX[usize::from(byte >> 4)],
-                HEX[usize::from(byte & 0x0f)],
-            ]);
-        }
-    }
-    rendered
 }
 
 /// Whether `decode_index_kv` should materialize the row handle.
@@ -1596,6 +1577,19 @@ pub enum TempIndexValueFlag {
     /// Non-distinct deletion.
     NonDistinctDeleted = 3,
 }
+
+/// Go `tablecodec.TempIndexKeyTypeNone`: not a temporary-index write.
+pub const TEMP_INDEX_KEY_TYPE_NONE: u8 = 0;
+/// Go `tablecodec.TempIndexKeyTypeDelete`: written before reorg (delete-only
+/// or write-only); it shadows earlier entries on the same handle and merge
+/// drops it (the backfill snapshot already covers it).
+pub const TEMP_INDEX_KEY_TYPE_DELETE: u8 = b'd';
+/// Go `tablecodec.TempIndexKeyTypeBackfill`: written in write-reorganization
+/// with `BackfillStateRunning`; merge replays it onto the origin index.
+pub const TEMP_INDEX_KEY_TYPE_BACKFILL: u8 = b'b';
+/// Go `tablecodec.TempIndexKeyTypeMerge`: double-written in
+/// `BackfillStateReadyToMerge` or `BackfillStateMerging`; merge drops it.
+pub const TEMP_INDEX_KEY_TYPE_MERGE: u8 = b'm';
 
 /// One temporary-index history element.
 #[derive(Clone, Debug)]

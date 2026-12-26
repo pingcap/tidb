@@ -375,7 +375,7 @@ pub(super) fn eval(
         vec_eval::eval_into(arg, source, ctx, input, result)?;
     } else {
         vec_eval::eval_into(arg, source, ctx, input, &mut buffer)?;
-        crate::chunk_executor::allocate(target, input.num_rows(), result);
+        result.allocate_for_eval_type(target, input.num_rows());
     }
     // Go CastJSONAsJSON delegates directly, retaining the source column.
     if source == EvalType::Json && target == EvalType::Json {
@@ -403,7 +403,7 @@ fn cast_fixed<const INPUT: usize, const OUTPUT: usize>(
         unreachable!()
     };
     let source = vec_eval::read_argument(&function.args[0], source, ctx, input)?.into_contiguous();
-    crate::chunk_executor::allocate(target, input.num_rows(), result);
+    result.allocate_for_eval_type(target, input.num_rows());
     result.merge_nulls(&[&source]);
     let source = source.raw_cells();
     result.with_fixed_cells_mut(|cells, bitmap| {
@@ -428,7 +428,7 @@ fn cast_text<const N: usize>(
     let source =
         vec_eval::read_argument(&function.args[0], EvalType::String, ctx, input)?.into_contiguous();
     let target = function.get_static_type().expect("cast type").eval_type();
-    crate::chunk_executor::allocate(target, input.num_rows(), result);
+    result.allocate_for_eval_type(target, input.num_rows());
     result.merge_nulls(&[&source]);
     let source = source.raw_cells();
     result.with_fixed_cells_mut(|cells, bitmap| {

@@ -30,6 +30,7 @@ use tidb_ast::{ColumnOrUserVar, LoadDataOnDuplicate, LoadDataStmt};
 use tidb_datatype::Datum;
 
 use crate::{SessionExtendedInfoSchema, DriverError, TableEntry};
+use tidb_lightning_mydump::{parse_compression_on_file_extension, Compression};
 use tidb_lightning_mydump::{CharsetConvertor, CsvConfig, CsvError, CsvParser};
 use tidb_hack::GoCaseCompare;
 use tidb_hack::GoToLower;
@@ -305,35 +306,6 @@ pub fn build_load_data(
     })
 }
 
-/// Go `mydump.Compression` in declaration order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Compression {
-    None,
-    Gz,
-    Lz4,
-    Zstd,
-    Xz,
-    Lzo,
-    Snappy,
-}
-
-/// Go `ParseCompressionOnFileExtension`.
-fn compression_of(path: &str) -> Compression {
-    let extension = std::path::Path::new(path)
-        .extension()
-        .map(|extension| extension.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    match extension.trim() {
-        "gz" | "gzip" => Compression::Gz,
-        "lz4" => Compression::Lz4,
-        "zstd" | "zst" => Compression::Zstd,
-        "xz" => Compression::Xz,
-        "lzo" => Compression::Lzo,
-        "snappy" => Compression::Snappy,
-        _ => Compression::None,
-    }
-}
-
 /// Go `LoadDataReaderBuilder`: asks the client for its file and reads it from
 /// the connection as the client sends it.
 pub trait LoadDataReaderBuilder: Send + Sync {
@@ -406,14 +378,14 @@ fn decompress_reader(
         })?;
         Ok(Box::new(SimpleSeekerOnRead { reader, pos: 0 }))
     }
-    match compression_of(path) {
+    match parse_compression_on_file_extension(path) {
         Compression::None => Ok(Box::new(SimpleSeekerOnRead { reader: file, pos: 0 })),
-        Compression::Gz => opened(flate2::read::MultiGzDecoder::new(file)),
-        Compression::Zstd => {
+        Compression::GZ => opened(flate2::read::MultiGzDecoder::new(file)),
+        Compression::ZStd => {
             opened(zstd::stream::read::Decoder::new(file).map_err(|error| plain_error(error.to_string()))?)
         }
         Compression::Snappy => opened(snap::read::FrameDecoder::new(file)),
-        compression @ (Compression::Lz4 | Compression::Xz | Compression::Lzo) => Err(plain_error(format!(
+        compression @ (Compression::LZ4 | Compression::XZ | Compression::LZO) => Err(plain_error(format!(
             "compression {} doesn't have related storage compressType",
             compression as u8
         ))),
@@ -426,23 +398,138 @@ fn read_failure(error: &CsvError) -> DriverError {
         )))
 }
 
-/// Go `LoadDataExec.Open` and `Next` for a client file: decodes it, encodes every
+/// Go `LoadDataReaderInfo.Opener`.
+type LoadDataReaderOpener<'a> = Box<dyn FnOnce() -> Result<Box<dyn tidb_lightning_mydump::ReadSeek>, DriverError> + 'a>;
+
+/// Where a LOAD DATA reads its rows from (Go `FileLocRef`).
+pub enum LoadDataSource<'a> {
+    /// Go `FileLocClient`: the file the client sends.
+    Client(&'a dyn LoadDataReaderBuilder),
+    /// Go `FileLocServerOrRemote`: the files [`load_remote`] found.
+    Remote(&'a tidb_executor_importer::LoadDataController),
+}
+
+/// Go `LoadDataExec.loadRemote` up to its reader infos: opens the object store of the
+/// statement's URL and lists its files. A path on the server is refused.
+///
+/// # Errors
+///
+/// When the path is the server's, or the store or its files cannot be read.
+pub fn load_remote(
+    prepared: &PreparedLoadData,
+    catalog: &SessionExtendedInfoSchema,
+) -> Result<tidb_executor_importer::LoadDataController, DriverError> {
+    let Some(TableEntry::Kv(table)) = catalog.table_in(&prepared.database, &prepared.table) else {
+        return Err(DriverError::from(
+            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                .gen_with_stack_by_args(&[(&prepared.database).into(), (&prepared.table).into()]),
+        ));
+    };
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let plan = tidb_executor_importer::Plan {
+        path: prepared.path.clone(),
+        format: "delimited data".to_owned(),
+        data_source_type: "file".to_owned(),
+        fields_terminated_by: text(&prepared.csv.fields_terminated_by),
+        fields_enclosed_by: text(&prepared.csv.fields_enclosed_by),
+        lines_terminated_by: text(&prepared.csv.lines_terminated_by),
+        ..Default::default()
+    };
+    let ast_args = tidb_executor_importer::ASTArgs { columns_and_user_vars: Vec::new(), column_assignments: Vec::new() };
+    let mut controller = tidb_executor_importer::LoadDataController::new(plan, table.as_ref().clone(), ast_args)?;
+    let found = controller.init_data_files(&tidb_gocontext::Context::background());
+    if let Err(error) = found {
+        controller.close();
+        return Err(error);
+    }
+    Ok(controller)
+}
+
+/// Go `LoadDataController.GetLoadDataReaderInfos`: one opener for each file.
+fn get_load_data_reader_infos(controller: &tidb_executor_importer::LoadDataController) -> Vec<LoadDataReaderOpener<'_>> {
+    let Some(store) = &controller.data_store else { return Vec::new() };
+    controller
+        .data_files
+        .iter()
+        .map(|file| -> LoadDataReaderOpener<'_> {
+            Box::new(move || {
+                let reader = tidb_lightning_mydump::open_reader(
+                    &tidb_gocontext::Context::background(),
+                    file,
+                    store,
+                    tidb_objstore::compressedio::DecompressConfig::default(),
+                )
+                .map_err(|error| {
+                    DriverError::from(tidb_exeerrors::ERR_LOAD_DATA_CANT_READ.gen_with_stack_by_args(&[
+                        error.into(),
+                        "Please check the INFILE path is correct".into(),
+                    ]))
+                })?;
+                Ok(Box::new(reader) as Box<dyn tidb_lightning_mydump::ReadSeek>)
+            })
+        })
+        .collect()
+}
+
+/// Go `createColAssignExprs`: the SET expressions, built once against no
+/// schema, and what building them warns, which is kept for `setResult`.
+fn create_col_assign_exprs(
+    prepared: &PreparedLoadData,
+    ctx: &crate::StmtContext,
+) -> Result<(Vec<tidb_expr::expression::Expression>, Vec<tidb_context::SqlWarn>), DriverError> {
+    let warnings_before = ctx.warning_count();
+    let resolver = crate::driver::TableResolver {
+        database: None,
+        table_name: "",
+        columns: &[],
+        constant_context: ctx.clone(),
+        zone: ctx.session_zone(),
+        no_unsigned_subtraction: ctx.no_unsigned_subtraction(),
+        div_precision_increment: ctx.div_precision_increment(),
+        clause_message: "expression",
+        subquery_constants: &[],
+    };
+    let mut assignment_exprs = Vec::with_capacity(prepared.assignments.len());
+    for assignment in &prepared.assignments {
+        let expr = tidb_expr::column_resolver::rewrite_expr_resolved(&assignment.value, &resolver)
+            .map_err(|error| match error {
+                tidb_exprctx::EvalError::UnknownColumn(column) => DriverError::from(
+                    tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
+                        tidb_hack::go_to_lower(&column.go_to_lower()).into(),
+                        ("expression".to_owned()).into(),
+                    ]),
+                ),
+                other => DriverError::Exec(crate::ExecError::Eval(other)),
+            })?;
+        assignment_exprs.push(expr);
+    }
+    ctx.drain_fold_warnings();
+    Ok((assignment_exprs, ctx.split_off_warnings(warnings_before)))
+}
+
+/// Go `LoadDataExec.Open` and `Next`: decodes each file, encodes every
 /// row and writes it through the INSERT executor, then sets Go's
 /// `Records: ...  Deleted: ...  Skipped: ...  Warnings: ...` message.
 /// Answers the affected rows and the first allocated id.
 pub fn run_load_data(
     prepared: &PreparedLoadData,
-    builder: &dyn LoadDataReaderBuilder,
+    source: LoadDataSource<'_>,
     catalog: &mut SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
     env: &LoadDataEnv,
 ) -> Result<(u64, Option<u64>), DriverError> {
     let _ = current_db;
-    // Go `LoadDataExec.Open`.
-    let file = builder
-        .build(&prepared.path)
-        .map_err(|error| plain_error(error.to_string()))?;
+    let readers = match source {
+        LoadDataSource::Client(builder) => {
+            // Go `LoadDataExec.Open`.
+            let file = builder
+                .build(&prepared.path)
+                .map_err(|error| plain_error(error.to_string()))?;
+            vec![Box::new(move || decompress_reader(&prepared.path, file)) as LoadDataReaderOpener<'_>]
+        }
+        LoadDataSource::Remote(controller) => get_load_data_reader_infos(controller),
+    };
     // Go `createInsertValues`.
     if prepared
         .insert_columns
@@ -471,51 +558,7 @@ pub fn run_load_data(
     };
     let columns = table.columns().to_vec();
 
-    // Go `createColAssignExprs`: built once against no schema.
-    let resolver = crate::driver::TableResolver {
-        database: None,
-        table_name: "",
-        columns: &[],
-        constant_context: ctx.clone(),
-        zone: ctx.session_zone(),
-        no_unsigned_subtraction: ctx.no_unsigned_subtraction(),
-        div_precision_increment: ctx.div_precision_increment(),
-        clause_message: "expression",
-        subquery_constants: &[],
-    };
-    let mut assignment_exprs = Vec::with_capacity(prepared.assignments.len());
-    for assignment in &prepared.assignments {
-        let expr = tidb_expr::column_resolver::rewrite_expr_resolved(&assignment.value, &resolver)
-            .map_err(|error| match error {
-                tidb_exprctx::EvalError::UnknownColumn(column) => DriverError::from(
-                    tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
-                        tidb_hack::go_to_lower(&column.go_to_lower()).into(),
-                        ("expression".to_owned()).into(),
-                    ]),
-                ),
-                other => DriverError::Exec(crate::ExecError::Eval(other)),
-            })?;
-        assignment_exprs.push(expr);
-    }
-
-    // Go `GetParser` / `newLoadDataParser`.
-    let source = decompress_reader(&prepared.path, file)?;
-    let convertor = match &prepared.charset {
-        Some(charset) => {
-            Some(CharsetConvertor::new(charset, "\u{FFFD}").map_err(wrong_format_config)?)
-        }
-        None => None,
-    };
-    let mut parser = CsvParser::from_reader(&prepared.csv, source, convertor)
-        .map_err(|error| wrong_format_config(error.to_string()))?;
-    // Go `HandleSkipNRows`.
-    for _ in 0..prepared.ignore_lines {
-        match parser.read_until_terminator() {
-            Ok(_) => {}
-            Err(CsvError::Eof) => break,
-            Err(error) => return Err(plain_error(error.to_string())),
-        }
-    }
+    let (assignment_exprs, col_assign_expr_warnings) = create_col_assign_exprs(prepared, ctx)?;
 
     let eval_chunk = {
         let mut chunk = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
@@ -531,111 +574,6 @@ pub fn run_load_data(
     let field_count = prepared.field_mappings.len();
     let restrictive = prepared.restrictive;
     let mut row_count: usize = 0;
-    let mut at_eof = false;
-    // Go `encodeWorker.parserData2TableData` for the next file row.
-    let mut encode_next = |row_count: &mut usize| -> Result<Option<Vec<Datum>>, DriverError> {
-        let parsed = match parser.read_row() {
-            Ok(parsed) => parsed,
-            Err(CsvError::Eof) => return Ok(None),
-            Err(error) => return Err(read_failure(&error)),
-        };
-        *row_count += 1;
-        let row_number = *row_count;
-        let mismatch = if parsed.len() < field_count {
-            Some((
-                &tidb_exeerrors::ERR_WARN_TOO_FEW_RECORDS,
-                format!("Row {row_number} doesn't contain data for all columns"),
-            ))
-        } else if parsed.len() > field_count {
-            Some((
-                &tidb_exeerrors::ERR_WARN_TOO_MANY_RECORDS,
-                format!(
-                    "Row {row_number} was truncated; it contained more data than there were input columns"
-                ),
-            ))
-        } else {
-            None
-        };
-        if let Some((proto, message)) = mismatch {
-            if restrictive {
-                return Err(DriverError::from((proto).gen_with_stack(message)));
-            }
-            ctx.append_warning_parts(proto.to_sql_error().code, &message);
-        }
-        let set_var = |name: &str, value: Option<&Datum>| {
-            if let Some(vars) = &user_vars {
-                let name = name.to_lowercase();
-                match value {
-                    Some(value) if !value.is_null() => vars.set_user_var_val(&name, value.clone()),
-                    _ => vars.unset_user_var(&name),
-                }
-            }
-        };
-        let mut row = Vec::with_capacity(field_count + assignment_exprs.len());
-        for (index, mapping) in prepared.field_mappings.iter().enumerate() {
-            let value = parsed.get(index);
-            match mapping {
-                FieldMapping::UserVar(name) => set_var(name, value),
-                FieldMapping::Column { offset } => {
-                    let column = &columns[*offset];
-                    match value {
-                        // Missing fields use schema defaults; explicit NULL
-                        // and empty fields do not.
-                        None if column.generated.is_some() => row.push(Datum::Null),
-                        None => {
-                            let value = match &default_cache[*offset] {
-                                Some(value) => value.clone(),
-                                None => {
-                                    let value = crate::driver::materialize_column_default(
-                                        &default_meta[*offset],
-                                        crate::driver::DefaultUse::Insert,
-                                        ctx,
-                                        eval_chunk.get_row(0),
-                                    )?;
-                                    let is_expr = matches!(
-                                        &default_meta[*offset].default_value,
-                                        Some(tidb_table::column_default::ColumnDefault::Computed(computed))
-                                            if computed.is_expr()
-                                    );
-                                    if !is_expr {
-                                        default_cache[*offset] = Some(value.clone());
-                                    }
-                                    value
-                                }
-                            };
-                            row.push(value);
-                        }
-                        // A generated column's value is never the file's.
-                        Some(_) if column.generated.is_some() => row.push(Datum::Null),
-                        Some(value) => row.push(value.clone()),
-                    }
-                }
-            }
-        }
-        for expr in &assignment_exprs {
-            match expr.eval(ctx, eval_chunk.get_row(0)) {
-                Ok(value) => row.push(value),
-                Err(error) => {
-                    let error = DriverError::Exec(crate::ExecError::Eval(error));
-                    if restrictive {
-                        return Err(error);
-                    }
-                    let rendered = error.to_mysql_error();
-                    ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            rendered.code,
-            rendered.message.clone(),
-            rendered.identity,
-        ));
-                    row.push(Datum::Null);
-                }
-            }
-        }
-        // `getRow` reads only the insert columns.
-        row.truncate(prepared.insert_columns.len());
-        Ok(Some(row))
-    };
-
     let insert = tidb_ast::InsertStmt {
         hints: Default::default(),
         priority: tidb_ast::StatementPriority::None,
@@ -662,53 +600,185 @@ pub fn run_load_data(
     let mut first_allocated = None;
     // Go `processOneStream` / `commitWork`: batches of `maxRowsInBatch`.
     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/BeforeCommitWork", |_| {});
-    while !at_eof {
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/CommitWorkError").is_some() {
-            return Err(plain_error("mock commit work error"));
-        }
-        let first_row = row_count;
-        let mut in_batch = 0;
-        let mut next_row = || -> Result<Option<Vec<Datum>>, DriverError> {
-            if in_batch == MAX_ROWS_IN_BATCH {
-                return Ok(None);
+    for open in readers {
+        // Go `GetParser` / `newLoadDataParser`.
+        let source = open()?;
+        let convertor = match &prepared.charset {
+            Some(charset) => {
+                Some(CharsetConvertor::new(charset, "\u{FFFD}").map_err(wrong_format_config)?)
             }
-            match encode_next(&mut row_count)? {
-                Some(row) => {
-                    in_batch += 1;
-                    Ok(Some(row))
-                }
-                None => {
-                    at_eof = true;
-                    Ok(None)
-                }
-            }
+            None => None,
         };
-        let (counts, allocated) = crate::driver::check_and_insert_one_batch(
-            &insert,
-            crate::driver::LoadDataRows {
-                next_row: &mut next_row,
-                restrictive,
-                first_row,
-            },
-            catalog,
-            &prepared.database,
-            ctx,
-        )?;
-        // Go `commitOneTask`, after `checkAndInsertOneBatch`.
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/commitOneTaskErr").is_some() {
-            return Err(plain_error("mock commit one task error"));
+        let mut parser = CsvParser::from_reader(&prepared.csv, source, convertor)
+            .map_err(|error| wrong_format_config(error.to_string()))?;
+        // Go `HandleSkipNRows`.
+        for _ in 0..prepared.ignore_lines {
+            match parser.read_until_terminator() {
+                Ok(_) => {}
+                Err(CsvError::Eof) => break,
+                Err(error) => return Err(plain_error(error.to_string())),
+            }
         }
-        totals.records += counts.records;
-        totals.deleted += counts.deleted;
-        totals.copied += counts.copied;
-        first_allocated = first_allocated.or(allocated);
-        if counts.records == 0 {
-            break;
+
+        let mut at_eof = false;
+        // Go `encodeWorker.parserData2TableData` for the next file row.
+        let mut encode_next = |row_count: &mut usize| -> Result<Option<Vec<Datum>>, DriverError> {
+            let parsed = match parser.read_row() {
+                Ok(parsed) => parsed,
+                Err(CsvError::Eof) => return Ok(None),
+                Err(error) => return Err(read_failure(&error)),
+            };
+            *row_count += 1;
+            let row_number = *row_count;
+            let mismatch = if parsed.len() < field_count {
+                Some((
+                    &tidb_exeerrors::ERR_WARN_TOO_FEW_RECORDS,
+                    format!("Row {row_number} doesn't contain data for all columns"),
+                ))
+            } else if parsed.len() > field_count {
+                Some((
+                    &tidb_exeerrors::ERR_WARN_TOO_MANY_RECORDS,
+                    format!(
+                        "Row {row_number} was truncated; it contained more data than there were input columns"
+                    ),
+                ))
+            } else {
+                None
+            };
+            if let Some((proto, message)) = mismatch {
+                if restrictive {
+                    return Err(DriverError::from((proto).gen_with_stack(message)));
+                }
+                ctx.append_warning_parts(proto.to_sql_error().code, &message);
+            }
+            let set_var = |name: &str, value: Option<&Datum>| {
+                if let Some(vars) = &user_vars {
+                    let name = name.to_lowercase();
+                    match value {
+                        Some(value) if !value.is_null() => vars.set_user_var_val(&name, value.clone()),
+                        _ => vars.unset_user_var(&name),
+                    }
+                }
+            };
+            let mut row = Vec::with_capacity(field_count + assignment_exprs.len());
+            for (index, mapping) in prepared.field_mappings.iter().enumerate() {
+                let value = parsed.get(index);
+                match mapping {
+                    FieldMapping::UserVar(name) => set_var(name, value),
+                    FieldMapping::Column { offset } => {
+                        let column = &columns[*offset];
+                        match value {
+                            // Missing fields use schema defaults; explicit NULL
+                            // and empty fields do not.
+                            None if column.generated.is_some() => row.push(Datum::Null),
+                            None => {
+                                let value = match &default_cache[*offset] {
+                                    Some(value) => value.clone(),
+                                    None => {
+                                        let value = crate::driver::materialize_column_default(
+                                            &default_meta[*offset],
+                                            crate::driver::DefaultUse::Insert,
+                                            ctx,
+                                            eval_chunk.get_row(0),
+                                        )?;
+                                        let is_expr = matches!(
+                                            &default_meta[*offset].default_value,
+                                            Some(tidb_table::column_default::ColumnDefault::Computed(computed))
+                                                if computed.is_expr()
+                                        );
+                                        if !is_expr {
+                                            default_cache[*offset] = Some(value.clone());
+                                        }
+                                        value
+                                    }
+                                };
+                                row.push(value);
+                            }
+                            // A generated column's value is never the file's.
+                            Some(_) if column.generated.is_some() => row.push(Datum::Null),
+                            Some(value) => row.push(value.clone()),
+                        }
+                    }
+                }
+            }
+            for expr in &assignment_exprs {
+                match expr.eval(ctx, eval_chunk.get_row(0)) {
+                    Ok(value) => row.push(value),
+                    Err(error) => {
+                        let error = DriverError::Exec(crate::ExecError::Eval(error));
+                        if restrictive {
+                            return Err(error);
+                        }
+                        let rendered = error.to_mysql_error();
+                        ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
+                tidb_context::WarningLevel::Warning,
+                rendered.code,
+                rendered.message.clone(),
+                rendered.identity,
+            ));
+                        row.push(Datum::Null);
+                    }
+                }
+            }
+            // `getRow` reads only the insert columns.
+            row.truncate(prepared.insert_columns.len());
+            Ok(Some(row))
+        };
+        while !at_eof {
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/CommitWorkError").is_some() {
+                return Err(plain_error("mock commit work error"));
+            }
+            let first_row = row_count;
+            let mut in_batch = 0;
+            let mut next_row = || -> Result<Option<Vec<Datum>>, DriverError> {
+                if in_batch == MAX_ROWS_IN_BATCH {
+                    return Ok(None);
+                }
+                match encode_next(&mut row_count)? {
+                    Some(row) => {
+                        in_batch += 1;
+                        Ok(Some(row))
+                    }
+                    None => {
+                        at_eof = true;
+                        Ok(None)
+                    }
+                }
+            };
+            let (counts, allocated) = crate::driver::check_and_insert_one_batch(
+                &insert,
+                crate::driver::LoadDataRows {
+                    next_row: &mut next_row,
+                    restrictive,
+                    first_row,
+                },
+                catalog,
+                &prepared.database,
+                ctx,
+            )?;
+            // Go `commitOneTask`, after `checkAndInsertOneBatch`.
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/commitOneTaskErr").is_some() {
+                return Err(plain_error("mock commit one task error"));
+            }
+            totals.records += counts.records;
+            totals.deleted += counts.deleted;
+            totals.copied += counts.copied;
+            first_allocated = first_allocated.or(allocated);
+            if counts.records == 0 {
+                break;
+            }
         }
     }
 
-    // Go `LoadDataWorker.setResult`.
-    let warnings = (ctx.warning_count() as u64).min(u64::from(u16::MAX));
+    // Go `LoadDataWorker.setResult`: the assignment expressions' build
+    // warnings count once for each row processed.
+    let warnings = (ctx.warning_count() as u64)
+        .saturating_add(totals.records.saturating_mul(col_assign_expr_warnings.len() as u64))
+        .min(u64::from(u16::MAX));
+    if !col_assign_expr_warnings.is_empty() {
+        let room = (warnings as usize).saturating_sub(ctx.warning_count());
+        ctx.extend_warnings(col_assign_expr_warnings.iter().cycle().take(room).cloned().collect());
+    }
     ctx.set_message(format!(
         "Records: {}  Deleted: {}  Skipped: {}  Warnings: {}",
         totals.records,
@@ -781,18 +851,5 @@ pub trait LoadDataExec: crate::show::exec::ShowExec {
 
     /// Everything Go checks before `LoadDataExec.Open`: the table, the
     /// privileges, then the executor builder and `NewLoadDataWorker`.
-    fn prepare_load_data(&mut self, load: &LoadDataStmt) -> Result<PreparedLoadData, DriverError> {
-        let current_db = self.session_vars().current_db.clone();
-        let env = self.load_data_env();
-        let privileges = match load.table.as_slice() {
-            [schema, table] => self.load_data_privileges(schema, table, load.on_duplicate),
-            [table] if !current_db.is_empty() => {
-                self.load_data_privileges(&current_db, table, load.on_duplicate)
-            }
-            _ => Ok(()),
-        };
-        self.with_catalog_mut(|catalog| {
-            build_load_data(load, catalog, &current_db, &env, |_, _| privileges)
-        })
-    }
+    fn prepare_load_data(&mut self, load: &LoadDataStmt) -> Result<PreparedLoadData, DriverError>;
 }

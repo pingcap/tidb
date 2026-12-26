@@ -864,6 +864,7 @@ pub fn evaluate(
             unreachable!("a default is settled or computed")
         };
         let zone = ctx.time_zone();
+        let warnings = tidb_expr::constant::ConversionWarnings(ctx);
         let converted = materialize_stored_literal(
             value,
             field_type,
@@ -871,7 +872,7 @@ pub fn evaluate(
             &tidb_datatype::ConversionContext::new(
                 flags,
                 tidb_datatype::ConversionLocation::from_time_zone(&zone),
-                &tidb_context::IGNORE_CONVERSION_WARNINGS,
+                &warnings,
             ),
             &zone,
         );

@@ -102,5 +102,26 @@ impl ExplainFormat {
             None
         }
     }
+
+    /// The format's name in Go (`types.ExplainFormat*`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Row => "row",
+            Self::Verbose => "verbose",
+            Self::Brief => "brief",
+            Self::PlanTree => "plan_tree",
+            Self::Dot => "dot",
+            Self::Hint => "hint",
+            Self::CostTrace => "cost_trace",
+            Self::TrueCardCost => "true_card_cost",
+            Self::Json => "json",
+            Self::PlanCache => "plan_cache",
+            Self::TidbJson => "tidb_json",
+            Self::Binary => "binary",
+            Self::Ru => "ru",
+            Self::Vars => "vars",
+        }
+    }
 }
 

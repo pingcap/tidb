@@ -138,6 +138,7 @@ fn session_activation_retains_options_after_timestamp_future_failure() {
             entry_size_limit: 0,
             guarantee_linearizability: true,
             low_resolution_tso: false,
+            write_level: tidb_kv::TxnWriteLevel::default(),
             backoff_lock_fast: tikv_client::kv::DEF_BACKOFF_LOCK_FAST,
             backoff_weight: tikv_client::kv::DEF_BACKOFF_WEIGHT,
             disable_txn_file: false,

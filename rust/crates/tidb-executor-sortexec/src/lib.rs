@@ -36,6 +36,7 @@ pub mod topn;
 pub mod topn_chunk_heap;
 pub mod sort_partition;
 pub mod topn_spill;
+mod multi_way_merge;
 
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -53,18 +54,14 @@ use tidb_exprctx::Columns;
 use tidb_memory::{ArcAction, Tracker};
 
 use tidb_variable::mem_quota::StatementMemory;
+use tidb_driver_error::panic_recovery::recover_and_log;
+
 use crate::parallel_sort::{
     ParallelSortContext, ParallelSortSpillAction, ParallelSortSpillHelper, SortKeys,
 };
 use crate::sort_partition::{spill_action, SortPartition, SPILL_CHUNK_SIZE};
 
 use tidb_expression_aggregation::ByItems;
-
-#[derive(Clone)]
-struct MergeHead {
-    partition_id: usize,
-    key: Vec<Datum>,
-}
 
 /// Evaluates every supported by-item against `row`, producing an owned
 /// merge-head key.
@@ -225,10 +222,8 @@ pub struct SortExec<C: Columns> {
     /// Go `Unparallel.sortPartitions`: the sorted runs, in creation order.
     /// One entry, unspilled, is the common in-memory case.
     partitions: Vec<SortPartition>,
-    /// Go `multiWayMergeImpl.elements`: one current head per live run.
-    merge_heads: Vec<MergeHead>,
-    /// Whether [`Self::merge_heads`] has been initialized from the runs.
-    merge_initialized: bool,
+    /// Go `multiWayMerge`.
+    merger: multi_way_merge::MultiWayMerger,
     /// The statement's memory budget, which this operator's tracker hangs off
     /// and whose quota it checks after each `Consume`.
     memory: StatementMemory,
@@ -307,8 +302,7 @@ where
             child,
             fetched: false,
             partitions: Vec::new(),
-            merge_heads: Vec::new(),
-            merge_initialized: false,
+            merger: Default::default(),
             memory,
             tracker,
             disk_tracker,
@@ -523,7 +517,7 @@ where
     /// in-memory run to disk (`spillSortedRowsInMemory`).
     fn after_parallel_batch(&mut self) -> Result<(), ExecError> {
         let in_memory = self.parallel_in_memory;
-        tidb_driver_error::panic_recovery::recover_executor_panic(|| {
+        recover_and_log(log_panic, || {
             parallel_sort::inject_parallel_sort_random_fail(if in_memory { 3 } else { 1 });
             Ok(())
         })?;
@@ -550,7 +544,7 @@ where
         let tracker = Arc::clone(&self.tracker);
         let memory_usage = self.parallel_memory_usage;
         let mut released = false;
-        let result = tidb_driver_error::panic_recovery::recover_executor_panic(|| {
+        let result = recover_and_log(log_panic, || {
             parallel_sort::spill_impl(&sort, merged, &mut sorted_rows_in_disk, || {
                 let _ = tracker.consume(-memory_usage);
                 released = true;
@@ -576,94 +570,17 @@ where
         if self.partitions.len() == 1 {
             return self.partitions[0].append_sorted_rows_into(req, batch);
         }
-        let mut partitions = std::mem::take(&mut self.partitions);
-        let result = (|| -> Result<(), ExecError> {
-            if !self.merge_initialized {
-                self.merge_heads.clear();
-                for (partition_id, partition) in partitions.iter_mut().enumerate() {
-                    partition.load_head(&self.keys.by_items, &self.keys.ctx)?;
-                    if let Some(key) = partition.head_key() {
-                        self.merge_heads.push(MergeHead {
-                            partition_id,
-                            key: key.to_vec(),
-                        });
-                    }
-                }
-                let mut compare_error = None;
-                tidb_goruntime::go_heap::init(&mut self.merge_heads, &mut |left, right| {
-                    match less_row(&self.keys.by_items, &left.key, &right.key) {
-                        Ok(ordering) => ordering == Ordering::Less,
-                        Err(error) => {
-                            if compare_error.is_none() {
-                                compare_error = Some(error);
-                            }
-                            false
-                        }
-                    }
-                });
-                if let Some(error) = compare_error {
-                    return Err(error);
-                }
-                self.merge_initialized = true;
-            }
-            while req.num_rows() < batch {
-                let Some(head) = self.merge_heads.first() else {
-                    break;
-                };
-                let partition_id = head.partition_id;
-                partitions[partition_id].take_head_into(req);
-                partitions[partition_id].load_head(&self.keys.by_items, &self.keys.ctx)?;
-                if let Some(key) = partitions[partition_id].head_key() {
-                    self.merge_heads[0].key = key.to_vec();
-                    let mut compare_error = None;
-                    tidb_goruntime::go_heap::fix(
-                        &mut self.merge_heads,
-                        0,
-                        &mut |left, right| match less_row(
-                            &self.keys.by_items,
-                            &left.key,
-                            &right.key,
-                        ) {
-                            Ok(ordering) => ordering == Ordering::Less,
-                            Err(error) => {
-                                if compare_error.is_none() {
-                                    compare_error = Some(error);
-                                }
-                                false
-                            }
-                        },
-                    );
-                    if let Some(error) = compare_error {
-                        return Err(error);
-                    }
-                } else {
-                    let mut compare_error = None;
-                    tidb_goruntime::go_heap::remove(
-                        &mut self.merge_heads,
-                        0,
-                        &mut |left, right| match less_row(
-                            &self.keys.by_items,
-                            &left.key,
-                            &right.key,
-                        ) {
-                            Ok(ordering) => ordering == Ordering::Less,
-                            Err(error) => {
-                                if compare_error.is_none() {
-                                    compare_error = Some(error);
-                                }
-                                false
-                            }
-                        },
-                    );
-                    if let Some(error) = compare_error {
-                        return Err(error);
-                    }
-                }
-            }
-            Ok(())
-        })();
-        self.partitions = partitions;
-        result
+        let (by_items, ctx) = (&self.keys.by_items, &self.keys.ctx);
+        self.merger.init(&mut self.partitions, by_items, ctx)?;
+        while req.num_rows() < batch {
+            let Some(partition_id) = self.merger.first() else {
+                break;
+            };
+            let partition = &mut self.partitions[partition_id];
+            partition.take_head_into(req);
+            self.merger.advance(partition, by_items, ctx)?;
+        }
+        Ok(())
     }
 }
 
@@ -678,8 +595,7 @@ where
             partition.close();
         }
         self.partitions.clear();
-        self.merge_heads.clear();
-        self.merge_initialized = false;
+        self.merger = Default::default();
         // Go `SortExec.Open`: `e.memTracker.ReplaceBytesUsed(0)` -- a re-opened
         // sort (an Apply's inner side re-runs per outer row) must not keep
         // charging for rows it has just dropped.
@@ -725,8 +641,7 @@ where
             partition.close();
         }
         self.partitions.clear();
-        self.merge_heads.clear();
-        self.merge_initialized = false;
+        self.merger = Default::default();
         if let Some(action) = self.registered_action.take() {
             action.set_finished();
             self.memory
@@ -758,6 +673,12 @@ where
     fn new_chunk(&self) -> Chunk {
         self.meta.new_chunk()
     }
+}
+
+/// The log of Go `processPanicAndLog`, whose error goes to the caller.
+fn log_panic(panic: &(dyn std::any::Any + Send)) {
+    tidb_logutil::bg_logger()
+        .warn("executor panicked", &tidb_driver_error::panic_recovery::panic_fields("error", panic));
 }
 
 #[cfg(test)]

@@ -548,6 +548,13 @@ pub trait TableSource {
     /// `ErrBadDB` rather than `ErrNoSuchTable`.
     fn database_exists(&self, db_name: &str) -> bool;
 
+    /// Whether the statement carries a `HYPO_INDEX` hint (Go
+    /// `StmtCtx.HintedHypoIndexes`) and is no EXPLAIN, which
+    /// `getPossibleAccessPaths` warns about.
+    fn hypo_index_hint_outside_explain(&self) -> bool {
+        false
+    }
+
     /// Go `SessionVars.HypoIndexes[dbName.L][tblInfo.Name.L]`, read by
     /// `getPossibleAccessPaths` only under `StmtCtx.InExplainStmt`; a source
     /// outside an `EXPLAIN` answers none. Each comes back as the index Go
@@ -580,6 +587,12 @@ pub trait TableSource {
     /// statement plans against.
     fn schema_meta_version(&self) -> u64 {
         0
+    }
+
+    /// Whether no column has a masking policy, known without loading any
+    /// ([`Self::masking_policy_by_table_column`] would find none).
+    fn known_without_masking_policies(&self) -> bool {
+        false
     }
 
     /// Go `b.is.MaskingPolicyByTableColumn(ctx, tableID, columnID)`: the

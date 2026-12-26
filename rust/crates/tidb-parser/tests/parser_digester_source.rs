@@ -10,6 +10,28 @@ use tidb_parser::{
     normalize_for_binding, normalize_keep_hint, RedactMode,
 };
 
+/// Go `Scanner.scan` gives `->`, `->>`, a nameless `@@` and an unclosed comment
+/// no text, and only `invalid` ends `sqlDigester.normalize`. The digests are Go
+/// master's `tidb_encode_sql_digest`.
+#[test]
+fn test_tokens_without_text() {
+    for (sql, expected) in [
+        ("select j->'$.a'", "c11f98e4abe72b368613edda0986b21af068fe993e9cc915fc3232b5b0542828"),
+        (
+            "select j->>'$.a' from t where a->'$.b'=1",
+            "05e7fa99f75bf311c6f940b986055a8176f7c9dec3513cb028dcc1f3028cbc0d",
+        ),
+        ("select a @@ b", "8d5790280c55778e0cccbfc0be040f3a6a33b9fef0cb75cfa256758c284ba589"),
+        ("select a @@", "57266ac5a00d5bd4d5fa3c9956d7e86da61e990bf102ef79a1b3879773a2c0b3"),
+        ("select 1 /* abc", "1bbe0f578fe3aa0120e8f64660a10ea43e1c71391d9595f10930134c381593cd"),
+        ("select 1 /*", "1bbe0f578fe3aa0120e8f64660a10ea43e1c71391d9595f10930134c381593cd"),
+        ("select @, @@, 1", "8bd3beb3801b775e32ae33d48ad27781d05c5106b8ac964860ab3775cf9e6e5c"),
+        ("select /*+ hash_join(t) */ a->'$.a'", "ea6add756e0870057fb0eee3a486c4d415fb41f32ab151500ec295a84eda08ed"),
+    ] {
+        assert_eq!(normalize_digest(sql).1.as_str(), expected, "{sql}");
+    }
+}
+
 #[test]
 fn test_normalize() {
     let rows = [

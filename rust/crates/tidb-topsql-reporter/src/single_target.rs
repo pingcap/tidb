@@ -353,13 +353,7 @@ async fn recover_send(send: impl std::future::Future<Output = Result<(), String>
     .catch_unwind()
     .await
     .unwrap_or_else(|payload| {
-        Err(if let Some(message) = payload.downcast_ref::<&str>() {
-            (*message).to_owned()
-        } else if let Some(message) = payload.downcast_ref::<String>() {
-            message.clone()
-        } else {
-            "non-string panic payload".to_owned()
-        })
+        Err(tidb_logutil::panic_text(&*payload))
     })
 }
 

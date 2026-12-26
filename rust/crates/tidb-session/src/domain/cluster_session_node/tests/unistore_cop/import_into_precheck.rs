@@ -13,16 +13,19 @@ use tidb_executor_importer::{self as importer, job, precheck::PrecheckSession};
 #[derive(Default)]
 struct FakeEtcd(Mutex<BTreeMap<String, Vec<u8>>>);
 
-impl tidb_domain_serverinfo::serverinfo_syncer::EtcdOps for FakeEtcd {
+impl tidb_util::etcd::LeaseClient for FakeEtcd {
     fn lease_grant(&self, _: i64) -> Result<i64, String> {
         Ok(1)
     }
-    fn lease_keep_alive_once(&self, _: i64) -> Result<(), String> {
-        Ok(())
+    fn lease_keep_alive_ttl(&self, _: i64) -> Result<i64, String> {
+        Ok(1)
     }
     fn lease_revoke(&self, _: i64) -> Result<(), String> {
         Ok(())
     }
+}
+
+impl tidb_domain_serverinfo::serverinfo_syncer::EtcdOps for FakeEtcd {
     fn put_with_lease(&self, key: &str, value: &[u8], _: i64) -> Result<(), String> {
         self.put(key, value)
     }
@@ -30,7 +33,7 @@ impl tidb_domain_serverinfo::serverinfo_syncer::EtcdOps for FakeEtcd {
         let map = self.0.lock().unwrap();
         Ok(map.iter().filter(|(k, _)| k.starts_with(prefix)).map(|(k, v)| (k.clone(), v.clone())).collect())
     }
-    fn delete(&self, key: &str) -> Result<(), String> {
+    fn delete(&self, key: &str, _: std::time::Duration) -> Result<(), String> {
         self.0.lock().unwrap().remove(key);
         Ok(())
     }
@@ -131,11 +134,11 @@ fn test_check_requirements() {
         c.plan.disable_precheck = true;
         c.check_requirements(&ctx, &pre).unwrap();
         c.plan.disable_precheck = false;
-        tidb_domain_serverinfo::serverinfo_syncer::EtcdOps::delete(&etcd, pitr_key).unwrap();
+        tidb_domain_serverinfo::serverinfo_syncer::EtcdOps::delete(&etcd, pitr_key, std::time::Duration::from_secs(1)).unwrap();
         let cdc_key = "/tidb/cdc/testcluster/test_ns/changefeed/info/test_cf";
         tidb_domain_serverinfo::serverinfo_syncer::EtcdOps::put(&etcd, cdc_key, br#"{"state":"normal"}"#).unwrap();
         assert_pre_check_failed(c.check_requirements(&ctx, &pre), "found CDC changefeed");
-        tidb_domain_serverinfo::serverinfo_syncer::EtcdOps::delete(&etcd, cdc_key).unwrap();
+        tidb_domain_serverinfo::serverinfo_syncer::EtcdOps::delete(&etcd, cdc_key, std::time::Duration::from_secs(1)).unwrap();
         c.check_requirements(&ctx, &pre).unwrap();
 
         // Global sort.

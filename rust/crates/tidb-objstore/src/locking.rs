@@ -47,23 +47,6 @@ impl std::fmt::Display for LockMetaInput {
     }
 }
 
-mod b64 {
-    use base64::Engine as _;
-    use serde::{Deserialize as _, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(v: &[u8], s: S) -> Result<S::Ok, S::Error> {
-        if v.is_empty() {
-            return s.serialize_none();
-        }
-        s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(v))
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-        let v: Option<String> = Option::deserialize(d)?;
-        v.map_or(Ok(Vec::new()), |s| base64::engine::general_purpose::STANDARD.decode(s).map_err(serde::de::Error::custom))
-    }
-}
-
 /// Go `LockMeta`, the JSON content of a lock file.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LockMeta {
@@ -77,7 +60,7 @@ pub struct LockMeta {
     #[serde(default)]
     pub locker_pid: i64,
     /// Go `TxnID`.
-    #[serde(default, with = "b64")]
+    #[serde(default, with = "tidb_goruntime::go_json::bytes")]
     pub txn_id: Vec<u8>,
     /// Go `OwnerID`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -124,7 +107,7 @@ fn hostname() -> String {
 #[must_use]
 pub fn make_lock_meta(input: &LockMetaInput) -> LockMeta {
     LockMeta {
-        locked_at: chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+        locked_at: tidb_go_zoneinfo::format::format_rfc3339_nano(&chrono::Local::now()),
         locker_host: hostname(),
         locker_pid: i64::from(std::process::id()),
         txn_id: Vec::new(),

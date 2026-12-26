@@ -22,7 +22,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     tidb_config::config_tree::config::get_global_keyspace_name,
                     |session| session.keyspace_name(),
                 );
-                let (path, local) = check_import_source_path(path, &keyspace)?;
+                let (path, local) = check_import_source_path(path, &keyspace, &|| allowed_endpoints(self.ctx))?;
                 (path, format.clone(), local)
             }
             ImportSource::Select(_) => (String::new(), None, false),
@@ -76,6 +76,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 "IMPORT INTO does not support cached table",
             ));
         }
+        let base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(self.plan_ids, "ImportInto", 0);
         for (privilege, command) in [
             (tidb_mysql::SelectPriv, "SELECT"),
             (tidb_mysql::UpdatePriv, "UPDATE"),
@@ -85,12 +86,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         ] {
             self.visit_info.push(VisitInfo {
                 privilege,
-                database: tidb_hack::go_to_lower(database),
-                table: tidb_hack::go_to_lower(name),
-                column: String::new(),
+                database: tidb_ast::lower_name(database),
+                table: tidb_ast::lower_name(name),
+                column: tidb_ast::Name::default(),
                 error: VisitAuthError::TableAccessDenied {
                     command,
-                    table: name.to_owned(),
+                    table: name.into(),
                 },
                 dynamic_privs: Vec::new(),
                 dynamic_with_grant: false,
@@ -100,9 +101,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if local {
             self.visit_info.push(VisitInfo {
                 privilege: tidb_mysql::FilePriv,
-                database: String::new(),
-                table: String::new(),
-                column: String::new(),
+                database: tidb_ast::Name::default(),
+                table: tidb_ast::Name::default(),
+                column: tidb_ast::Name::default(),
                 error: VisitAuthError::SpecificAccessDenied { privilege: "FILE" },
                 dynamic_privs: Vec::new(),
                 dynamic_with_grant: false,
@@ -127,12 +128,20 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let target = InsertTarget {
             database: table.db_name.clone(),
             table: table.table_name().to_string(),
-            columns: Vec::new(),
+            columns: table
+                .columns
+                .iter()
+                .map(|column| {
+                    let column = column.read();
+                    (column.name.original().into(), column.field_type.clone())
+                })
+                .collect(),
             generated: Vec::new(),
             hidden: Vec::new(),
             offsets: Vec::new(),
             extra_handle_offset: None,
         };
+        self.table_info_2_schema_and_names(&target);
         let gen_cols = self
             .resolve_generated_columns(&target)?
             .into_iter()
@@ -171,6 +180,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             }
         };
         Ok(Plan::ImportInto(Box::new(ImportInto {
+            base,
             table: tidb_resolve::TableNameW {
                 table_name: TableRef {
                     identity: Default::default(),
@@ -201,20 +211,52 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     }
 }
 
+/// Go `GlobalVarsAccessor.GetGlobalSysVar(TiDBCloudStorageAllowedEndpoints)`:
+/// "the current global setting of the calling session's keyspace, including
+/// for sessions opened before SET GLOBAL".
+fn allowed_endpoints(ctx: &dyn Columns) -> Option<String> {
+    let vars = tidb_expropt::SessionVarsPropReader.get_session_vars(ctx).ok()?;
+    vars.get_global_sys_var(tidb_vardef::tidb_vars::TIDB_CLOUD_STORAGE_ALLOWED_ENDPOINTS).ok()
+}
+
+/// Go `PlanBuilder.parseImportSource`: the storage URL IMPORT INTO or LOAD
+/// DATA reads, whose endpoint `allowed_endpoints` (the global variable, when it
+/// can be read) admits. No error quotes the URL.
+///
+/// # Errors
+///
+/// 8158 for a malformed URL or an endpoint that is not allowed.
+pub fn parse_import_source(
+    path: &str,
+    allowed_endpoints: &dyn Fn() -> Option<String>,
+) -> Result<tidb_go_url::URL, PlanError> {
+    let refused = |reason: &str| {
+        PlanError::from(
+            tidb_exeerrors::ERR_LOAD_DATA_INVALID_URI.fast_gen_by_args(&["data source".into(), reason.into()]),
+        )
+    };
+    let u = tidb_objstore::parse_raw_url(path).map_err(|_| refused("invalid storage URL"))?;
+    if !tidb_objstore::is_local(&u) {
+        let allowed = allowed_endpoints()
+            .and_then(|endpoints| tidb_objstore::endpoint::is_allowed_endpoint(&u, &endpoints).ok())
+            .ok_or_else(|| refused("invalid storage URL query"))?;
+        if !allowed {
+            return Err(refused("storage endpoint is not allowed by tidb_cloud_storage_allowed_endpoints"));
+        }
+    }
+    Ok(u)
+}
+
 /// Go `buildImportInto`'s source checks for `IMPORT INTO ... FROM <path>`:
-/// the path must parse as a URL, SEM v1 forbids server disk, and a
+/// [`parse_import_source`], SEM v1 forbids server disk, and a
 /// next-generation kernel under SEM stamps its keyspace as the S3 external
 /// ID. Answers the (possibly rewritten) path and whether it is server disk.
-/// `keyspace` is the session's (Go `config.GetGlobalConfig().KeyspaceName`).
-pub(crate) fn check_import_source_path(path: &str, keyspace: &str) -> Result<(String, bool), PlanError> {
-    let mut u = tidb_go_url::parse(path).map_err(|err| {
-        // Go reports `err.Error()`, which quotes the path; its credentials
-        // are redacted here.
-        PlanError::from(tidb_exeerrors::ERR_LOAD_DATA_INVALID_URI.fast_gen_by_args(&[
-            "data source".into(),
-            err.redact_url(tidb_ast::redact_url).to_string().into(),
-        ]))
-    })?;
+pub(crate) fn check_import_source_path(
+    path: &str,
+    keyspace: &str,
+    allowed_endpoints: &dyn Fn() -> Option<String>,
+) -> Result<(String, bool), PlanError> {
+    let mut u = parse_import_source(path, allowed_endpoints)?;
     let import_from_server = tidb_objstore::is_local(&u);
     if tidb_sem::is_enabled() && import_from_server {
         return Err(PlanError::from(

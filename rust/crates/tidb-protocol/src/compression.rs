@@ -235,6 +235,11 @@ impl<W: Write> CompressedWriter<W> {
         &self.inner
     }
 
+    /// Borrows the underlying writer to change what it carries besides bytes.
+    pub fn get_mut(&mut self) -> &mut W {
+        &mut self.inner
+    }
+
     /// Consumes the writer and returns the underlying stream.
     pub fn into_inner(self) -> W {
         self.inner

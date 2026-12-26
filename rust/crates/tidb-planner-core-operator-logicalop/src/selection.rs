@@ -24,7 +24,7 @@
 use tidb_expr::column::Column;
 use tidb_expr::expression::{CorrelatedColumn, Expression};
 use tidb_expr::schema::Schema;
-use tidb_expr::simple_expr::{extract_columns_from_expressions, extract_cor_columns};
+use tidb_expr::simple_expr::{columns_of, extract_cor_columns};
 
 use crate::BaseLogicalPlan;
 use tidb_planner_property::stats_info::StatsInfo;
@@ -128,9 +128,8 @@ impl LogicalSelection {
     /// The recursion into `children[0]` belongs to the enum-level driver; see
     /// [`crate::LogicalPlan::prune_columns`].
     #[must_use]
-    pub fn child_used_cols(&self, parent_used_cols: &[Column]) -> Vec<Column> {
-        let mut used = parent_used_cols.to_vec();
-        used.extend(extract_columns_from_expressions(&self.conditions, None));
+    pub fn child_used_cols(&self, mut used: Vec<Column>) -> Vec<Column> {
+        used.extend(columns_of(&self.conditions).into_iter().cloned());
         used
     }
 

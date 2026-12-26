@@ -62,7 +62,7 @@ fn joined(session: &mut Session, sql: &str) -> String {
 #[test]
 fn a_failed_digest_fails_the_whole_history_batch() {
     let mut session = Session::new();
-    session.set_user("root@%".into(), "root@localhost".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     session.run("CREATE TABLE t1(a INT, b INT, c INT, INDEX ia(a))").unwrap();
     session.run("CREATE TABLE t2(a INT, b INT, c INT, INDEX ia(a))").unwrap();
     session.run("INSERT INTO t1 SELECT * FROM t2 WHERE a = 1").unwrap();
@@ -515,6 +515,20 @@ fn a_global_binding_is_a_row_every_session_on_the_catalog_reads() {
     peer.run("select * from t where a = 2").expect("select");
     assert_eq!(matched(&mut peer), "0");
     assert_eq!(joined(&mut peer, "show global bindings"), "");
+}
+
+/// Go `newBindingFromStorage`: a row of an old version's `using` status is an
+/// enabled binding.
+#[test]
+fn a_using_binding_is_enabled() {
+    let mut session = binding_session();
+    session
+        .run("create global binding for select * from t where a = 1 using select * from t use index(kb) where a = 1")
+        .unwrap();
+    session.run("update mysql.bind_info set status = 'using' where status = 'enabled'").unwrap();
+    let mut peer = Session::with_catalog(session.shared_catalog());
+    let status = query_text(&mut peer, "show global bindings").1.into_iter().map(|row| row[3].clone()).collect::<Vec<_>>();
+    assert_eq!(status, ["enabled"]);
 }
 
 /// A SESSION binding shadows a GLOBAL one for the session that holds it,

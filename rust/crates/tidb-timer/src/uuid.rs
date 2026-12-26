@@ -12,37 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `boundary:` `github.com/google/uuid`, which `mem_store.go` and `client.go`
-//! use in one shape only: `uid := uuid.New(); hex.EncodeToString(uid[:])`.
-//!
-//! No `uuid` crate is in this workspace's lockfile or local registry cache, so
-//! the offline build cannot add one. What the package needs from it is a fresh,
-//! unguessable, collision-free 128-bit value rendered as 32 lowercase hex
-//! digits — never the RFC 4122 text form, never parsing, never version or
-//! variant inspection. That is `getrandom` plus the version-4 bit stamping,
-//! which is reproduced here so the produced values are indistinguishable from
-//! `uuid.New()`'s.
+//! `github.com/google/uuid` as `mem_store.go` and `client.go` use it.
 
 /// Go `hex.EncodeToString(uuid.New()[:])`: a random version-4 UUID as 32
 /// lowercase hex digits.
-///
-/// # Panics
-///
-/// Panics when the operating system's entropy source fails, matching
-/// `uuid.New`, which panics on a `rand.Read` error.
 pub fn new_uuid_hex() -> String {
-    let mut bytes = [0_u8; 16];
-    getrandom::fill(&mut bytes).expect("the OS entropy source is available");
-    // RFC 4122: version 4 in the high nibble of octet 6, variant 10 in octet 8.
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-
-    let mut text = String::with_capacity(32);
-    for byte in bytes {
-        text.push(char::from_digit(u32::from(byte >> 4), 16).expect("nibble is hex"));
-        text.push(char::from_digit(u32::from(byte & 0x0f), 16).expect("nibble is hex"));
-    }
-    text
+    uuid::Uuid::new_v4().simple().to_string()
 }
 
 #[cfg(test)]

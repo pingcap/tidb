@@ -1,0 +1,13 @@
+select cast('--5' as decimal)
+select cast('-5x' as decimal)
+select cast('-x' as decimal)
+select cast('++5' as decimal)
+select cast('+-5' as decimal)
+select cast('-+5' as decimal)
+select cast('---5' as decimal)
+select cast(' --5' as decimal)
+select cast('+5x' as decimal)
+select cast('-' as decimal)
+select cast('--' as decimal)
+select cast('x' as decimal)
+select '--5'+1.5

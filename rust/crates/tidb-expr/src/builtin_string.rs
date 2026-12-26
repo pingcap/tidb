@@ -453,7 +453,7 @@ string_class!(
                 Ok(bf)
             }
             _ => Err(EvalError::Unsupported(
-                "Hex invalid args, need int or string",
+                "Hex invalid args, need int or string but get *types.FieldType",
             )),
         }
     }

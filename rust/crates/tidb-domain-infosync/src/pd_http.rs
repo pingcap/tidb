@@ -145,6 +145,10 @@ pub fn http_service_error(message: &str) -> Option<tidb_terror::TerrorError> {
 /// The info syncer's `pdHTTPCli` (Go `pd.Client`), for the calls
 /// `region.go` makes.
 pub trait PdHttpClient: Send + Sync {
+    /// Go `GetRegionsReplicatedStateByKeyRange`.
+    fn get_regions_replicated_state_by_key_range(&self, _range: &pd_http::KeyRange) -> Result<String, String> {
+        Err("placement state unavailable".to_owned())
+    }
     /// Go `GetRegionDistributionByKeyRange`.
     fn get_region_distribution_by_key_range(
         &self,
@@ -164,18 +168,24 @@ pub trait PdHttpClient: Send + Sync {
 }
 
 impl PdHttpClient for pd_http::Client {
+    fn get_regions_replicated_state_by_key_range(&self, range: &pd_http::KeyRange) -> Result<String, String> {
+        tidb_kv::driver::tikv_store::block_on_pd(
+            pd_http::Client::get_regions_replicated_state_by_key_range(self, range),
+        )
+    }
+
     fn get_region_distribution_by_key_range(
         &self,
         key_range: &pd_http::KeyRange,
         engine: &str,
     ) -> Result<pd_http::RegionDistributions, String> {
-        tidb_store_driver_txn::cluster_http::block_on_pd_http(
+        tidb_kv::driver::tikv_store::block_on_pd(
             pd_http::Client::get_region_distribution_by_key_range(self, key_range, engine),
         )
     }
 
     fn get_scheduler_config(&self, scheduler_name: &str) -> Result<serde_json::Value, String> {
-        tidb_store_driver_txn::cluster_http::block_on_pd_http(pd_http::Client::get_scheduler_config(
+        tidb_kv::driver::tikv_store::block_on_pd(pd_http::Client::get_scheduler_config(
             self,
             scheduler_name,
         ))
@@ -186,13 +196,13 @@ impl PdHttpClient for pd_http::Client {
         name: &str,
         input: &mut HashMap<String, serde_json::Value>,
     ) -> Result<(), String> {
-        tidb_store_driver_txn::cluster_http::block_on_pd_http(
+        tidb_kv::driver::tikv_store::block_on_pd(
             pd_http::Client::create_scheduler_with_input(self, name, input),
         )
     }
 
     fn cancel_scheduler_job(&self, scheduler_name: &str, job_id: u64) -> Result<(), String> {
-        tidb_store_driver_txn::cluster_http::block_on_pd_http(pd_http::Client::cancel_scheduler_job(
+        tidb_kv::driver::tikv_store::block_on_pd(pd_http::Client::cancel_scheduler_job(
             self,
             scheduler_name,
             job_id,

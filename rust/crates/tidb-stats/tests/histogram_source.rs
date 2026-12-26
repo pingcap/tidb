@@ -277,6 +277,11 @@ fn source_out_of_range_estimation_matches_go_boundaries() {
         },
     );
     assert_eq!(impossible_unsigned, default_row_est(0.0));
+    // Go `TestOutOfRangeNullOnlyRange`: [NULL, MinNotNull) and [NULL, NULL]
+    // hold only NULLs, which have no out-of-range part.
+    for high in [Datum::MinNotNull, Datum::Null] {
+        assert_eq!(histogram.out_of_range_row_count(&Datum::Null, &high, context), default_row_est(0.0));
+    }
     assert_eq!(
         Histogram::default().out_of_range_row_count(
             &Datum::new_int(-1),

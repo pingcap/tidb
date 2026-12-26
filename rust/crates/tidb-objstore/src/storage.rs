@@ -32,11 +32,17 @@ pub fn new_from_url(ctx: &Context, uri: &str) -> Result<Arc<dyn Storage>> {
     new_with_default_opt(ctx, &backend)
 }
 
-/// Go `New`.
+/// Go `New`, for a caller that does not send the backend on.
 pub fn new(ctx: &Context, backend: &StorageBackend, opts: Option<&Options>) -> Result<Arc<dyn Storage>> {
+    new_with_backend(ctx, &mut backend.clone(), opts)
+}
+
+/// Go `New`: what an S3 storage finds out about its bucket (the region, the
+/// Object Lock state) is written into `backend`.
+pub fn new_with_backend(ctx: &Context, backend: &mut StorageBackend, opts: Option<&Options>) -> Result<Arc<dyn Storage>> {
     let default = Options::default();
     let opts = opts.unwrap_or(&default);
-    match &backend.backend {
+    match &mut backend.backend {
         Some(Backend::Local(local)) => Ok(Arc::new(crate::local::LocalStorage::new(&local.path)?)),
         Some(Backend::Hdfs(hdfs)) => Ok(Arc::new(crate::hdfs::HdfsStorage::new(&hdfs.remote))),
         // Go: the KS3 SDK provider is `s3store.NewKS3Storage` (inside

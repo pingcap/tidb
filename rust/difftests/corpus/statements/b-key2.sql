@@ -1,0 +1,12 @@
+drop table if exists g1,g2;
+create table g1(a int not null, b int not null, unique key x((a+1)) global, unique key y(b)) partition by key() partitions 4;
+show create table g1;
+insert into g1 values (1,10),(2,20),(3,30),(4,40),(5,50),(6,60),(7,70),(8,80);
+select a from g1 partition(p0) order by a;
+select a from g1 partition(p1) order by a;
+select a from g1 partition(p2) order by a;
+select a from g1 partition(p3) order by a;
+select partition_expression from information_schema.partitions where table_name='g1' and partition_name='p0' and table_schema=database();
+create table g2(a int not null, b int not null, unique key x((a+1)));
+alter table g2 partition by key() partitions 2;
+show create table g2;

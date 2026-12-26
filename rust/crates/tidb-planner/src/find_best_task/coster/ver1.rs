@@ -184,7 +184,7 @@ impl Ver2Coster {
                 child_cost + cpu_cost + (1.0 + concurrency) * f.concurrency
             }
             PhysicalPlan::IndexLookUpReader(reader) => {
-                let (Some(index_plan), Some(table_plan)) = (reader.index_plan.as_deref(), reader.table_plan.as_deref()) else {
+                let (Some(index_plan), Some(table_plan)) = (reader.index_plan.as_ref(), reader.table_plan.as_ref()) else {
                     return 0.0;
                 };
                 let mut cost = self.child_ver1(index_plan, TaskType::CopMultiRead)
@@ -233,7 +233,7 @@ impl Ver2Coster {
                 cost
             }
             PhysicalPlan::IndexReader(reader) => {
-                let Some(index_plan) = reader.index_plan.as_deref() else {
+                let Some(index_plan) = reader.index_plan.as_ref() else {
                     return 0.0;
                 };
                 let mut cost = self.child_ver1(index_plan, TaskType::CopSingleRead);
@@ -244,7 +244,7 @@ impl Ver2Coster {
                 cost / s.distsql_scan_concurrency
             }
             PhysicalPlan::TableReader(reader) => {
-                let Some(table_plan) = reader.table_plan.as_deref() else {
+                let Some(table_plan) = reader.table_plan.as_ref() else {
                     return 0.0;
                 };
                 let net_factor = table_net_factor(table_plan, f);
@@ -284,7 +284,7 @@ impl Ver2Coster {
             }
             PhysicalPlan::IndexMergeReader(reader) => {
                 let mut cost = 0.0;
-                if let Some(tbl_scan) = reader.table_plan.as_deref() {
+                if let Some(tbl_scan) = reader.table_plan.as_ref() {
                     cost += self.child_ver1(tbl_scan, TaskType::CopSingleRead);
                     cost += card(tbl_scan)
                         * tbl_scan.cop_avg_row_size(false, s.enable_chunk_rpc)

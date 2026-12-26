@@ -34,7 +34,7 @@ use crate::errors::{self, Result};
 use crate::metautil;
 use crate::restore::import_client::ImporterClient;
 use crate::restore::restorer::{BackupFileSet, BalancedFileImporter, FileImporter};
-use crate::restore::split::{RegionInfo, SplitClient};
+use crate::restore::split::{RegionInfo, ScanRegions, SplitAndScatter, SplitClient};
 use crate::restore_utils::{get_rewrite_rules, CreatedTable, RewriteRules, WRITE_CF_NAME};
 
 fn enc(k: &[u8]) -> Vec<u8> {
@@ -82,36 +82,7 @@ struct FakeSplitClient {
     max_flight: Option<i32>,
 }
 
-impl SplitClient for FakeSplitClient {
-    fn get_store(&self, _: &Context, id: u64) -> Result<metapb::Store> {
-        Ok(metapb::Store {
-            id,
-            ..Default::default()
-        })
-    }
-    fn get_region(&self, _: &Context, _: &[u8]) -> Result<Option<RegionInfo>> {
-        unimplemented!()
-    }
-    fn get_region_by_id(&self, _: &Context, _: u64) -> Result<Option<RegionInfo>> {
-        unimplemented!()
-    }
-    fn split_keys_and_scatter(&self, _: &Context, _: &[Vec<u8>]) -> Result<Vec<RegionInfo>> {
-        Ok(Vec::new())
-    }
-    fn split_keys(&self, _: &Context, _: &[Vec<u8>]) -> Result<Vec<RegionInfo>> {
-        Ok(Vec::new())
-    }
-    fn split_wait_and_scatter(
-        &self,
-        _: &Context,
-        _: &RegionInfo,
-        _: &[Vec<u8>],
-    ) -> Result<Vec<RegionInfo>> {
-        unimplemented!()
-    }
-    fn get_operator(&self, _: &Context, _: u64) -> Result<pdpb::GetOperatorResponse> {
-        unimplemented!()
-    }
+impl ScanRegions for FakeSplitClient {
     fn scan_regions(
         &self,
         _: &Context,
@@ -150,6 +121,44 @@ impl SplitClient for FakeSplitClient {
         }
         Ok(out)
     }
+}
+
+impl SplitAndScatter for FakeSplitClient {
+    fn split_keys_and_scatter(&self, _: &Context, _: &[Vec<u8>]) -> Result<Vec<RegionInfo>> {
+        Ok(Vec::new())
+    }
+    fn wait_regions_scattered(&self, _: &Context, _: &[RegionInfo]) -> (usize, Result<()>) {
+        (0, Ok(()))
+    }
+}
+
+impl SplitClient for FakeSplitClient {
+    fn get_store(&self, _: &Context, id: u64) -> Result<metapb::Store> {
+        Ok(metapb::Store {
+            id,
+            ..Default::default()
+        })
+    }
+    fn get_region(&self, _: &Context, _: &[u8]) -> Result<Option<RegionInfo>> {
+        unimplemented!()
+    }
+    fn get_region_by_id(&self, _: &Context, _: u64) -> Result<Option<RegionInfo>> {
+        unimplemented!()
+    }
+    fn split_keys(&self, _: &Context, _: &[Vec<u8>]) -> Result<Vec<RegionInfo>> {
+        Ok(Vec::new())
+    }
+    fn split_wait_and_scatter(
+        &self,
+        _: &Context,
+        _: &RegionInfo,
+        _: &[Vec<u8>],
+    ) -> Result<Vec<RegionInfo>> {
+        unimplemented!()
+    }
+    fn get_operator(&self, _: &Context, _: u64) -> Result<pdpb::GetOperatorResponse> {
+        unimplemented!()
+    }
     fn get_placement_rule(
         &self,
         _: &Context,
@@ -166,9 +175,6 @@ impl SplitClient for FakeSplitClient {
     }
     fn set_stores_label(&self, _: &Context, _: &[u64], _: &str, _: &str) -> Result<()> {
         unimplemented!()
-    }
-    fn wait_regions_scattered(&self, _: &Context, _: &[RegionInfo]) -> (usize, Result<()>) {
-        (0, Ok(()))
     }
 }
 
@@ -820,4 +826,33 @@ fn placement_rule_manager_online_no_stores() {
     let tables = vec![new_created_table(100, 200, &[1], &[2])];
     m.set_placement_rule(&bg(), &tables).unwrap();
     m.reset_placement_rules(&bg()).unwrap();
+}
+
+/// Go `downloadSST`: the NextGen leader alone downloads a file; on the
+/// classic kernel every peer does.
+#[test]
+fn next_gen_downloads_to_the_leader_only() {
+    let import = Arc::new(FakeImporterClient::default());
+    let peer = |store_id| metapb::Peer { store_id, ..Default::default() };
+    let region = RegionInfo {
+        region: metapb::Region {
+            id: 1,
+            start_key: enc(&encode_table_prefix(1)),
+            end_key: enc(&encode_table_prefix(2)),
+            peers: vec![peer(1), peer(2), peer(3)],
+            ..Default::default()
+        },
+        leader: Some(peer(2)),
+        ..Default::default()
+    };
+    let split = Arc::new(FakeSplitClient { regions: vec![region], ..Default::default() });
+    let stores: Vec<_> = (1..=3)
+        .map(|id| metapb::Store { id, state: metapb::StoreState::Up as i32, ..Default::default() })
+        .collect();
+    let opt = options(split, Arc::clone(&import) as _, stores, RewriteMode::Keyspace, 1, 0);
+    let importer = SnapFileImporter::new(kvrpcpb::ApiVersion::V1, KvMode::TiDBFull, opt).unwrap();
+    importer.import(&bg(), &[one_write_file_set()]).unwrap();
+    importer.close().unwrap();
+    let want = if tidb_config_kerneltype::is_next_gen() { 1 } else { 3 };
+    assert_eq!(import.download_calls.load(Ordering::SeqCst), want);
 }

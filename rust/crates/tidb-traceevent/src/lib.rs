@@ -607,10 +607,7 @@ fn field_value_to_json(value: &Value) -> serde_json::Value {
             let seconds = *nanos as f64 / 1e9;
             serde_json::Number::from_f64(seconds).map_or(Json::Null, Json::Number)
         }
-        Value::Binary(bytes) => {
-            use base64::Engine as _;
-            Json::String(base64::engine::general_purpose::STANDARD.encode(bytes))
-        }
+        Value::Binary(bytes) => Json::String(tidb_goruntime::go_base64::encode_to_string(bytes)),
         Value::ByteString(bytes) => Json::String(String::from_utf8_lossy(bytes).into_owned()),
         Value::Reflect(json) => {
             serde_json::from_str(json).unwrap_or_else(|_| Json::String(json.clone()))

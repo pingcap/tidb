@@ -774,3 +774,61 @@ fn a_scheduler_that_panics_is_cleaned_up() {
     assert!(tc.manager.get_schedulers().is_empty());
     assert_eq!(runtime_handle.released.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+/// Go `TestDXFTaskConcurrencyLimit`.
+#[test]
+fn test_dxf_task_concurrency_limit() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let task_mgr = Arc::new(MockTaskManager::default());
+    let mgr = new_manager(&Context::background(), Arc::clone(&task_mgr));
+    expect_runtime_from_new_session(&task_mgr, new_runtime_with_store(""));
+    task_mgr.expect_get_all_nodes(Ok((0..16)
+        .map(|i| tidb_dxf::ManagedNode { id: format!("node-{i}"), cpu_count: 64, ..tidb_dxf::ManagedNode::default() })
+        .collect()));
+    mgr.node_mgr.refresh_nodes(&Context::background(), task_mgr.as_ref(), &mgr.slot_mgr);
+    mgr.slot_mgr.update_capacity(64);
+    *task_mgr.used_slots_any_times.lock().unwrap() = true;
+    register_scheduler_factory(
+        IMPORT_INTO.clone(),
+        Arc::new(|ctx, task, _| {
+            let scheduler = MockScheduler::new(task);
+            scheduler.ext.expect("Init", Ok::<(), Error>(()));
+            scheduler.ext.expect("ScheduleTask", ());
+            let done = ctx.done();
+            *scheduler.on_schedule_task.lock().unwrap() = Some(Box::new(move || {
+                let _ = done.recv();
+            }));
+            scheduler.ext.expect("Close", ());
+            Arc::new(scheduler)
+        }),
+    );
+    let tasks: Vec<TaskBase> = (1..=65)
+        .map(|id| TaskBase {
+            id,
+            tp: IMPORT_INTO.clone(),
+            state: TASK_STATE_PENDING.clone(),
+            required_slots: 16,
+            ..TaskBase::default()
+        })
+        .collect();
+    for task in &tasks[..64] {
+        expect_task(&task_mgr, task);
+    }
+    mgr.start_schedulers(tasks.clone()).unwrap();
+    assert_eq!(mgr.get_scheduler_count(), 16);
+    let limit = &tidb_vardef::DXF_TASK_CONCURRENCY_LIMIT;
+    let previous = limit.swap(64, SeqCst);
+    task_mgr.expect("GetTopUnfinishedTasks", Ok::<Vec<TaskBase>, StorageError>(tasks));
+    let pending = mgr.get_schedulable_tasks().unwrap();
+    assert_eq!(pending.len(), 49);
+    mgr.start_schedulers(pending).unwrap();
+    assert_eq!(mgr.get_scheduler_count(), 64);
+    limit.store(0, SeqCst);
+    task_mgr.expect("GetTopNoNeedResourceTasks", Ok::<Vec<TaskBase>, StorageError>(Vec::new()));
+    mgr.get_schedulable_tasks().unwrap();
+    assert_eq!(mgr.get_scheduler_count(), 64);
+    task_mgr.assert_satisfied();
+    limit.store(previous, SeqCst);
+    mgr.stop();
+    clear_scheduler_factory();
+}

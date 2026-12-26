@@ -227,7 +227,7 @@ impl Session {
             if let Stmt::Session(session) = stmt {
                 if let tidb_ast::SessionStmt::Execute { name, .. } = session.as_ref() {
                     return self.validate_execute_read_only_in_staleness(
-                        self.prepared_statements.get(name).map(|prepared| &prepared.statement),
+                        self.prepared_statements.get(name).map(|prepared| prepared.ast.statement()),
                     );
                 }
             }

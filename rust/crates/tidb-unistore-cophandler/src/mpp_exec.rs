@@ -43,6 +43,7 @@ use std::sync::Arc;
 
 use tidb_datatype::{Datum, FieldType, SessionTimeZone};
 use tidb_proto::coprocessor;
+use tidb_proto::kvrpcpb::ScanDetailV2;
 use tidb_proto::metapb;
 use tidb_proto::tipb;
 use tidb_tablecodec::table_key::RecordHandle;
@@ -221,10 +222,13 @@ pub(crate) trait MppExec<'a> {
         self.base().exec_summary.build_summary()
     }
 
-    /// Go `genRespWithMPPExec`'s type switch over `*tableScanExec` and
-    /// `*indexScanExec`: the scan's `rowCnt`, every version it processed.
-    fn scan_row_cnt(&self) -> Option<i64> {
-        None
+    /// Go `baseMPPExec.scanDetail`: what the scans below this executor read.
+    fn scan_detail(&self) -> ScanDetailV2 {
+        let mut detail = ScanDetailV2::default();
+        for child in self.get_children() {
+            merge_scan_detail_v2(&mut detail, &child.scan_detail());
+        }
+        detail
     }
 
     /// Go `baseMPPExec.takeIntermediateResults`.
@@ -479,6 +483,23 @@ enum SendOutcome {
     DoneChosen(ScanResult),
 }
 
+/// Go `mergeScanDetailV2`, over the counters the embedded store's scans set.
+fn merge_scan_detail_v2(dst: &mut ScanDetailV2, src: &ScanDetailV2) {
+    dst.processed_versions += src.processed_versions;
+    dst.processed_versions_size += src.processed_versions_size;
+    dst.total_versions += src.total_versions;
+    dst.total_versions_size += src.total_versions_size;
+}
+
+/// Go `recordScannedKV`.
+fn record_scanned_kv(detail: &mut ScanDetailV2, key_len: usize, value_len: usize) {
+    let kv_size = (key_len + value_len) as u64;
+    detail.processed_versions += 1;
+    detail.total_versions += 1;
+    detail.processed_versions_size += kv_size;
+    detail.total_versions_size += kv_size;
+}
+
 /// Go `tableScanExec`: a goroutine scans the ranges into `DefaultBatchSize`
 /// chunks and sends each full one over a one-slot channel; `next` receives.
 pub(crate) struct TableScanExec<'a> {
@@ -488,6 +509,7 @@ pub(crate) struct TableScanExec<'a> {
     db_reader: Box<dyn DbReader + 'a>,
     counts: Option<Rc<RangeCounts>>,
     row_cnt: i64,
+    scan_stats: ScanDetailV2,
     decoder: TableRowDecoder,
     desc: bool,
     paging: Option<SharedPaging>,
@@ -531,6 +553,7 @@ impl<'a> TableScanExec<'a> {
             db_reader,
             counts,
             row_cnt: 0,
+            scan_stats: ScanDetailV2::default(),
             decoder,
             desc,
             paging,
@@ -552,6 +575,7 @@ impl<'a> TableScanExec<'a> {
         if let Some(error) = pair_error(pair) {
             return Err(error);
         }
+        let value_len = pair.value.len();
         let row = self.decoder.decode_to_row(
             &pair.key,
             std::mem::take(&mut pair.value),
@@ -559,6 +583,7 @@ impl<'a> TableScanExec<'a> {
         )?;
         let key = pair.key.clone();
         self.chk.push(row);
+        record_scanned_kv(&mut self.scan_stats, key.len(), value_len);
         self.row_cnt += 1;
         Ok(key)
     }
@@ -809,8 +834,8 @@ impl<'a> MppExec<'a> for TableScanExec<'a> {
         Ok(())
     }
 
-    fn scan_row_cnt(&self) -> Option<i64> {
-        Some(self.row_cnt)
+    fn scan_detail(&self) -> ScanDetailV2 {
+        self.scan_stats.clone()
     }
 }
 
@@ -825,6 +850,7 @@ pub(crate) struct IndexScanExec<'a> {
     counts: Option<Rc<RangeCounts>>,
     prev_vals: Vec<Vec<u8>>,
     row_cnt: i64,
+    scan_stats: ScanDetailV2,
     ndv_cnt: i64,
     chk: Chunk,
     chk_idx: usize,
@@ -883,6 +909,7 @@ impl<'a> IndexScanExec<'a> {
             counts,
             prev_vals,
             row_cnt: 0,
+            scan_stats: ScanDetailV2::default(),
             ndv_cnt: 0,
             chk: Vec::new(),
             chk_idx: 0,
@@ -956,6 +983,7 @@ impl<'a> IndexScanExec<'a> {
             ));
         }
         self.chk.push(row);
+        record_scanned_kv(&mut self.scan_stats, physical_key.len(), value.len());
         if is_full(&self.chk) {
             self.chunks.push(std::mem::take(&mut self.chk));
             if self.paging.is_some() {
@@ -1064,8 +1092,8 @@ impl<'a> MppExec<'a> for IndexScanExec<'a> {
         Ok(None)
     }
 
-    fn scan_row_cnt(&self) -> Option<i64> {
-        Some(self.row_cnt)
+    fn scan_detail(&self) -> ScanDetailV2 {
+        self.scan_stats.clone()
     }
 }
 
@@ -1094,6 +1122,8 @@ pub(crate) struct IndexLookUpExec<'a> {
     pub(crate) extra_reader_provider: Option<&'a dyn ExtraDbReaderProvider>,
     pub(crate) build_table_scan: BuildTableScan<'a>,
     pub(crate) index_chunks: Vec<Chunk>,
+    /// What the table scans of finished batches read.
+    pub(crate) table_scan_stats: ScanDetailV2,
 }
 
 /// Go `indexLookUpExec.buildTableScan`.
@@ -1337,6 +1367,7 @@ impl<'a> MppExec<'a> for IndexLookUpExec<'a> {
             if let Err(error) = tbl_scan.stop() {
                 panic!("{error:?}");
             }
+            merge_scan_detail_v2(&mut self.table_scan_stats, &tbl_scan.scan_detail());
             scanned?;
             assert!(
                 expect_cnt == read_cnt,
@@ -1354,6 +1385,13 @@ impl<'a> MppExec<'a> for IndexLookUpExec<'a> {
     /// Go `indexLookUpExec.getIntermediateFieldTypes`.
     fn get_intermediate_field_types(&self) -> Vec<FieldType> {
         self.base.children[0].get_field_types().to_vec()
+    }
+
+    /// Go `indexLookUpExec.scanDetail`.
+    fn scan_detail(&self) -> ScanDetailV2 {
+        let mut detail = self.base.children[0].scan_detail();
+        merge_scan_detail_v2(&mut detail, &self.table_scan_stats);
+        detail
     }
 }
 

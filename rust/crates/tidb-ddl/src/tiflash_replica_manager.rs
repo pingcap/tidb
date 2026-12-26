@@ -37,6 +37,7 @@
 //! store's PD HTTP client (`pdHTTPCli`), and the TiFlash status ports through
 //! `util.InternalHTTPClient`.
 
+use tidb_logutil::zap_error;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tidb_goruntime::chan as mpsc;
@@ -864,14 +865,6 @@ impl Drop for TiFlashReplicaManager {
     }
 }
 
-/// zap `zap.Error(err)`.
-fn zap_error(error: &str) -> Field {
-    Field::new("error", Value::Str(error.to_owned()))
-}
-
-
-
-
 #[cfg(test)]
 mod tests {
     /// Go `helper.ComputeTiFlashStatus`.
@@ -1553,9 +1546,7 @@ mod tests {
         use tidb_domain_infosync::tiflash_manager::{collect_columnar_status, ColumnarStatusResp};
         let http = HttpFixture::new(columnar_response);
         let security = tidb_pd_client::ClusterSecurity::default();
-        let collect = |table_id, index_id| {
-            collect_columnar_status(&security, &http.address, tikv_client::tikv::NULLSPACE_ID, table_id, index_id)
-        };
+        let collect = |table_id, index_id| collect_columnar_status(&security, &http.address, tikv_client::tikv::NULLSPACE_ID, table_id, index_id);
         let status = |ready, vector_index_ready, total| ColumnarStatusResp {
             ready,
             vector_index_ready,

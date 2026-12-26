@@ -348,6 +348,9 @@ impl tidb_syssession::SessionContext for MockSession {
 }
 
 impl SessionContext for MockSession {
+    fn sql_killer(&self) -> Arc<tidb_sqlkiller::SqlKiller> {
+        Arc::default()
+    }
     fn commit_txn(&self, _: &dyn tidb_sqlexec::ExecutionContext) -> Result<()> {
         Ok(())
     }

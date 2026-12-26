@@ -3,7 +3,7 @@
 use hmac::{KeyInit as _, Mac};
 use sha2::Digest;
 /// Go `signer.escapePath`: URI encoding retains separators; query encoding does not.
-fn escape(value: &str, separator: bool) -> String {
+pub(crate) fn escape(value: &str, separator: bool) -> String {
     let mut result = String::new();
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) || byte == b'/' && !separator {

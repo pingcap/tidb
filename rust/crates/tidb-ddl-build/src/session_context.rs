@@ -43,6 +43,10 @@ pub trait DdlSessionContext: Send + Sync {
     fn ddl_query(&self) -> &str;
     /// Go `StmtCtx.IsDDLJobInQueue.Store(in_queue)`.
     fn set_ddl_job_in_queue(&self, _in_queue: bool) {}
+    /// Go `SessionVars.SQLKiller`; `None` outside a session.
+    fn sql_killer(&self) -> Option<std::sync::Arc<tidb_sqlkiller::SqlKiller>> {
+        None
+    }
     /// The complete `SessionVars.SQLMode` the job records.
     fn ddl_sql_mode(&self) -> i64;
     /// The lexer's view of the SQL mode (`ANSI_QUOTES` and friends).
@@ -73,12 +77,8 @@ pub trait DdlSessionContext: Send + Sync {
     fn table_lock_context(&self) -> Option<tidb_sessionctx::SessionTableLocks> {
         None
     }
-    /// Go `SessionVars.User` as `(username, hostname)`.
-    fn ddl_login_user(&self) -> Option<(String, String)> {
-        None
-    }
-    /// Go `SessionVars.User.String()`.
-    fn ddl_current_user(&self) -> Option<String> {
+    /// Go `SessionVars.User`.
+    fn session_user(&self) -> Option<&tidb_parser::auth::UserIdentity> {
         None
     }
     /// Go `privilege.HasExplicitReplicaWriterAdmin` (bf712cf67f6): an
@@ -178,12 +178,8 @@ impl<T: DdlSessionContext + ?Sized> DdlSessionContext for std::sync::Arc<T> {
         (**self).table_lock_context()
     }
 
-    fn ddl_login_user(&self) -> Option<(String, String)> {
-        (**self).ddl_login_user()
-    }
-
-    fn ddl_current_user(&self) -> Option<String> {
-        (**self).ddl_current_user()
+    fn session_user(&self) -> Option<&tidb_parser::auth::UserIdentity> {
+        (**self).session_user()
     }
 
     fn has_explicit_replica_writer_admin(&self) -> bool {
@@ -237,6 +233,10 @@ impl<T: DdlSessionContext + ?Sized> DdlSessionContext for std::sync::Arc<T> {
 
     fn set_ddl_job_in_queue(&self, in_queue: bool) {
         (**self).set_ddl_job_in_queue(in_queue);
+    }
+
+    fn sql_killer(&self) -> Option<std::sync::Arc<tidb_sqlkiller::SqlKiller>> {
+        (**self).sql_killer()
     }
 
     fn ddl_sql_mode(&self) -> i64 {

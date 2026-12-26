@@ -30,8 +30,16 @@ pub(crate) mod ordinary;
 /// `isolation-read.engines` when the session names none.
 const DEFAULT_ENGINES: &str = "tikv,tiflash,tidb";
 
-fn has_engine(value: &str, name: &str) -> bool {
-    value.split(',').any(|engine| engine.trim().eq_ignore_ascii_case(name))
+/// Which of TiKV, TiFlash and TiDB `value` names, in that order.
+fn engines(value: &str) -> [bool; 3] {
+    let mut named = [false; 3];
+    for engine in value.split(',') {
+        let engine = engine.trim();
+        for (named, name) in named.iter_mut().zip(["tikv", "tiflash", "tidb"]) {
+            *named |= engine.eq_ignore_ascii_case(name);
+        }
+    }
+    named
 }
 
 /// Go `SessionVars.GetIsolationReadEngines()` with the statement state
@@ -63,10 +71,11 @@ impl IsolationRead {
     pub fn new(value: &str, tiflash_engine_removed_due_to_strict_sql_mode: bool) -> Self {
         let value: std::borrow::Cow<'static, str> =
             if value.is_empty() { DEFAULT_ENGINES.into() } else { value.to_owned().into() };
+        let [tikv, tiflash, tidb] = engines(&value);
         Self {
-            tikv: has_engine(&value, "tikv"),
-            tidb: has_engine(&value, "tidb"),
-            tiflash: Self::reads_tiflash(&value, tiflash_engine_removed_due_to_strict_sql_mode),
+            tikv,
+            tidb,
+            tiflash: tiflash && !tiflash_engine_removed_due_to_strict_sql_mode,
             value,
             tiflash_engine_removed_due_to_strict_sql_mode,
         }
@@ -76,7 +85,7 @@ impl IsolationRead {
     #[must_use]
     pub fn reads_tiflash(value: &str, removed_due_to_strict_sql_mode: bool) -> bool {
         let value = if value.is_empty() { DEFAULT_ENGINES } else { value };
-        !removed_due_to_strict_sql_mode && has_engine(value, "tiflash")
+        !removed_due_to_strict_sql_mode && engines(value)[1]
     }
 
     /// Whether the engines admit `path`'s store.
@@ -106,25 +115,21 @@ pub fn filter_path_by_isolation_read<P: std::borrow::Borrow<AccessPath>>(
     mpp_warning_sink: Option<&dyn tidb_planner_core_operator_physicalop::enforce::MppWarningSink>,
 ) -> Result<(), tidb_planner_core_base::PlanError> {
     // Go `metadef.IsSystemRelatedDB`.
-    if matches!(
-        tidb_mysql::to_lowercase(db_name).as_str(),
-        "mysql" | "sys" | "workload_schema"
-    ) {
+    if ["mysql", "sys", "workload_schema"].iter().any(|system| tidb_mysql::lowercase_equal(db_name, system)) {
         return Ok(());
     }
-    let available_engines = paths.iter().rev().fold(Vec::<&'static str>::new(), |mut engines, path| {
-        let engine = match path.borrow().store_type {
-            tidb_kv::store_type::StoreType::TiFlash => "tiflash",
-            tidb_kv::store_type::StoreType::TiDb => "tidb",
-            _ => "tikv",
-        };
-        if !engines.contains(&engine) {
-            engines.push(engine);
-        }
-        engines
-    });
-    paths.retain(|path| isolation_read.permits(path.borrow()));
-    if paths.is_empty() {
+    if !paths.iter().any(|path| isolation_read.permits(path.borrow())) {
+        let available_engines = paths.iter().rev().fold(Vec::<&'static str>::new(), |mut engines, path| {
+            let engine = match path.borrow().store_type {
+                tidb_kv::store_type::StoreType::TiFlash => "tiflash",
+                tidb_kv::store_type::StoreType::TiDb => "tidb",
+                _ => "tikv",
+            };
+            if !engines.contains(&engine) {
+                engines.push(engine);
+            }
+            engines
+        });
         let help = if isolation_read.value.to_ascii_lowercase().contains("tiflash") {
             if isolation_read.tiflash_engine_removed_due_to_strict_sql_mode {
                 ". Please check tiflash replica or check if the query is not readonly and sql mode is strict"
@@ -146,11 +151,12 @@ pub fn filter_path_by_isolation_read<P: std::borrow::Borrow<AccessPath>>(
             .into()]),
         ));
     }
+    paths.retain(|path| isolation_read.permits(path.borrow()));
     if let (false, Some(sink)) = (isolation_read.tiflash, mpp_warning_sink) {
         if isolation_read.tiflash_engine_removed_due_to_strict_sql_mode {
-            sink.raise_mpp_warning("MPP mode may be blocked because the query is not readonly and sql mode is strict.");
+            sink.raise_mpp_warning(format_args!("MPP mode may be blocked because the query is not readonly and sql mode is strict."));
         } else {
-            sink.raise_mpp_warning(&format!(
+            sink.raise_mpp_warning(format_args!(
                 "MPP mode may be blocked because 'tidb_isolation_read_engines'(value: '{}') not match, need 'tiflash'.",
                 isolation_read.value
             ));
@@ -326,7 +332,8 @@ pub(crate) fn generate_index_merge_path(
                             .partial_alternative_index_paths
                             .iter()
                             .flatten()
-                            .any(|alternative| index_merge::is_mv_alternative(alternative));
+                            .flatten()
+                            .any(|path| index_merge::is_mv_index_path(path));
                         if !contain_mv_path {
                             merges.remove(i);
                         }
@@ -461,8 +468,9 @@ pub fn get_possible_access_paths(
     // through the implicit `_tidb_rowid`. `handle_is_int()` would misread
     // that case — the first version of this port did, and the test caught it.
     let is_common_handle = table.is_common_handle();
-    let mut paths = Vec::with_capacity(table.table_indices().len() + 1);
-    let primary_index = table.table_indices().iter().find(|index| index.read().primary).cloned();
+    let indices = table.table_indices();
+    let mut paths = Vec::with_capacity(indices.len() + 1);
+    let primary_index = indices.iter().find(|index| index.read().primary).cloned();
     // Go: `tp := kv.TiKV; if tbl.Type().IsClusterTable() { tp = kv.TiDB }`.
     let store_type = if table.is_cluster_table {
         tidb_kv::store_type::StoreType::TiDb
@@ -481,7 +489,7 @@ pub fn get_possible_access_paths(
     let mut check_latest_schema =
         (is_for_update_read || !repeatable_read) && connection_id.is_some_and(|id| id > 0);
     let mut latest_indexes = None;
-    for index in &table.table_indices() {
+    for index in &indices {
         if !index.read().is_public() {
             continue;
         }
@@ -1145,17 +1153,11 @@ mod index_range_collation_tests {
             high_exclude: false,
         };
         assert_eq!(ordinal_of_range_cond(&range), 1);
-        assert!(tidb_planner_core_operator_logicalop::data_source_paths::only_point_ranges(
-            tidb_planner_core_operator_logicalop::data_source_paths::PointRangePath::Index { column_count: 1 },
-            std::slice::from_ref(&range),
-        ));
+        assert!(range.is_point_non_nullable());
         let mut binary_range = range.clone();
         binary_range.collators[0] = Collation::Binary;
         assert_eq!(ordinal_of_range_cond(&binary_range), 0);
-        assert!(!tidb_planner_core_operator_logicalop::data_source_paths::only_point_ranges(
-            tidb_planner_core_operator_logicalop::data_source_paths::PointRangePath::Index { column_count: 1 },
-            &[binary_range],
-        ));
+        assert!(!binary_range.is_point_non_nullable());
     }
 
     #[test]
@@ -1168,10 +1170,7 @@ mod index_range_collation_tests {
             high_exclude: false,
         };
         assert_eq!(ordinal_of_range_cond(&range), 1);
-        assert!(tidb_planner_core_operator_logicalop::data_source_paths::only_point_ranges(
-            tidb_planner_core_operator_logicalop::data_source_paths::PointRangePath::Index { column_count: 2 },
-            &[range],
-        ));
+        assert!(range.is_point_non_nullable());
     }
 
     #[test]

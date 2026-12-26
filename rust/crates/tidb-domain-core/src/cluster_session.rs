@@ -35,10 +35,10 @@
 
 use std::sync::Arc;
 use tidb_stats_handle_syncload::stats_watch::{StatsSnapshot, TableStatsState};
-use tidb_infoschema::{SessionExtendedInfoSchema, TableEntry, ViewDef};
+use tidb_infoschema::{SessionExtendedInfoSchema, TableEntry};
 #[cfg(test)]
-use tidb_model::GoShared;
-use tidb_model::{SchemaState, TableInfo};
+use tidb_model::{GoShared, SchemaState};
+use tidb_model::TableInfo;
 
 /// Go `mysql.PriKeyFlag`: what marks the column `PKIsHandle` points at.
 #[cfg(test)]
@@ -237,14 +237,7 @@ fn build_cluster_session_catalog(
         catalog.load_stored_schema_tables_from_handles(database.clone(), templates.as_ref(), |source| {
             let table = source.read();
             if table.is_view() {
-                let name = table.name.original();
-                return match cluster_view(&table) {
-                    Ok(view) => Some(TableEntry::View(view)),
-                    Err(reason) => {
-                        skipped.push(SkippedTable { name: format!("{schema}.{name}"), reason });
-                        None
-                    }
-                };
+                return Some(TableEntry::View(source.clone()));
             }
             if table.is_sequence() {
                 // Go loads every PUBLIC sequence into the infoschema
@@ -318,20 +311,6 @@ fn report_unbuildable_table(schema: &str, table: &TableInfo, reason: &str) {
             reason
         );
     }
-}
-
-/// Translates Go's persisted `TableInfo.View` into the driver's metadata-only
-/// view entry. The body is parsed and planned when the view is read, as Go's
-/// `BuildDataSourceFromView` does, so an invalidated definition remains in the
-/// infoschema and reports a view error instead of disappearing at load time.
-fn cluster_view(table: &TableInfo) -> Result<ViewDef, String> {
-    if table.state != SchemaState::PUBLIC {
-        return Err(format!(
-            "its schema state is {} rather than public",
-            table.state.0
-        ));
-    }
-    ViewDef::from_table_info(table)
 }
 
 #[cfg(test)]
@@ -1277,8 +1256,8 @@ impl tidb_infoschema::infoschema_v2::TableLoader for InfoSchemaV2TableLoader {
             })?;
         normalize_diff_loaded_table_info(&mut info);
         let (info, entry) = if info.is_view() {
-            let view = ViewDef::from_table_info(&info).map_err(ClusterCatalogError::Decode)?;
-            (tidb_model::GoShared::new(info), TableEntry::View(view))
+            let info = tidb_model::GoShared::new(info);
+            (info.clone(), TableEntry::View(info))
         } else if info.is_sequence() {
             let sequence = self
                 .auto_ids

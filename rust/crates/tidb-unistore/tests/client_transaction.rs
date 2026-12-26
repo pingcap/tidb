@@ -1303,3 +1303,34 @@ fn store_facade_requests_carry_the_published_resource_group() {
     assert!(!groups.is_empty() && groups.iter().all(|group| group.as_deref() == Some("rg_ddl")), "{groups:?}");
 }
 
+
+/// Go `KVTxn.CancelFairLocking` on a single-statement deadlock: the locks
+/// the statement took fairly go at once, earlier statements' stay, and the
+/// statement's later locks are ordinary ones.
+#[test]
+fn a_cancelled_fair_locking_releases_the_statement_locks() {
+    use tidb_kv::transaction::LockWaitTime;
+    let store = Store::new();
+    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(20)).0;
+    let mut txn = pessimistic(&store);
+    lock_keys_plain(&mut txn, &[b"prior".to_vec()], LockWaitTime::NoWait, &call).unwrap();
+    txn.set_fair_locking(true);
+    lock_keys_plain(&mut txn, &[b"taken".to_vec()], LockWaitTime::NoWait, &call).unwrap();
+    txn.cancel_fair_locking().unwrap();
+    assert!(!txn.is_in_fair_locking_mode());
+    assert_eq!(txn.locked_keys(), vec![b"prior".to_vec()]);
+    // The other transaction of the deadlock takes the key.
+    let mut other = pessimistic(&store);
+    // unistore answers a waiter that a release wakes with a write conflict,
+    // at which the statement asks again.
+    while let Err(error) = lock_keys_plain(&mut other, &[b"taken".to_vec()], LockWaitTime::AlwaysWait, &call) {
+        assert!(format!("{error:?}").starts_with("WriteConflict"), "{error:?}");
+        update_for_update_ts(&store, &mut other);
+    }
+    other.rollback_statement_and_txn(&call).unwrap();
+    lock_keys_plain(&mut txn, &[b"later".to_vec()], LockWaitTime::NoWait, &call).unwrap();
+    assert!(!txn.is_statement_locking());
+    txn.finish_statement(true).unwrap();
+    assert_eq!(txn.locked_keys(), vec![b"later".to_vec(), b"prior".to_vec()]);
+    txn.rollback_statement_and_txn(&call).unwrap();
+}

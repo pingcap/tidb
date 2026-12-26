@@ -527,6 +527,7 @@ fn clean_global_index_entries_from_dropped_partitions(
             job_id: active.job.id,
             schema_name: active.job.schema_name.clone(),
             query: active.job.query.clone(),
+            priority: active.job.priority,
             stage,
             table: Box::new(old_info.clone_like_go()),
             index_ids: index_ids.clone(),
@@ -541,6 +542,7 @@ fn clean_global_index_entries_from_dropped_partitions(
             clean_up_global_index: true,
             partition_phase: None,
             schema_id: active.job.schema_id,
+            metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
         };
     match outcome.map(|outcome| &outcome.result) {
         // Only an index reorganization answers an error.
@@ -557,6 +559,13 @@ fn clean_global_index_entries_from_dropped_partitions(
         }
         None | Some(ReorgResult::Interrupted) => {
             let handle = get_ddl_reorg_handle(snapshot, active)?;
+            // Go `runReorgJob`: a job submitted without reorg settings runs
+            // under the default ones.
+            active.job.reorg_meta.get_or_insert_with(|| {
+                let mut meta = tidb_model::DDLReorgMeta::new(0, tidb_model::TimeZoneLocation::new("UTC", 0), "");
+                meta.use_new_collate = None;
+                GoShared::new(meta)
+            });
             let reorg = request(active, ReorgStageRequest::Run(handle));
             Ok(Some(reorg_step(&active.job, reorg)))
         }
@@ -592,18 +601,9 @@ fn check_add_partition_too_many_partitions(count: usize) -> Result<(), DdlPlanEr
     Ok(())
 }
 
-/// Go `strconv.Atoi` of a stored bound, as `checkAddPartitionValue` reads
-/// it.
+/// A stored bound as Go `checkAddPartitionValue` reads it.
 fn atoi(text: &str) -> Result<i64, DdlPlanError> {
-    text.parse::<i64>().map_err(|error| {
-        let reason = match error.kind() {
-            std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
-                "value out of range"
-            }
-            _ => "invalid syntax",
-        };
-        DdlPlanError::Encode(format!("strconv.Atoi: parsing {text:?}: {reason}"))
-    })
+    tidb_go_strconv::atoi(text).map_err(|(_, error)| DdlPlanError::Encode(error.to_string()))
 }
 
 /// Go `checkAddPartitionValue`: a RANGE table's new bounds keep increasing
@@ -845,22 +845,7 @@ pub(super) fn on_add_table_partition(
                 partition.adding_definitions = Vec::new().into();
                 adding.iter().map(|definition| definition.id).collect::<Vec<_>>()
             };
-            // Go `preSplitAndScatter(..., addingDefinitions, scatterScope)`.
-            if let Some(store) = txn.region_store() {
-                let scatter_scope = active
-                    .job
-                    .get_system_var(tidb_vardef::tidb_vars::TIDB_SCATTER_REGION)
-                    .map(|scope| scope.to_utf8_lossy_go())
-                    .unwrap_or_default();
-                crate::pre_split::pre_split_and_scatter_parts(
-                    store.as_ref(),
-                    &info,
-                    &adding_ids,
-                    &scatter_scope,
-                    &tidb_timeutil::system_location().into(),
-                    crate::pre_split::SPLIT_REGION_TIMEOUT,
-                );
-            }
+            pre_split_by_job(txn, active, &info, &adding_ids);
             {
                 let mut partition = partition.write();
                 partition.ddl_state = SchemaState::NONE;
@@ -886,6 +871,32 @@ pub(super) fn on_add_table_partition(
         }
         state => Err(invalid_partition_state(state)),
     }
+}
+
+/// [`crate::pre_split::pre_split_and_scatter`] with the scatter scope the job
+/// carries.
+fn pre_split_by_job(
+    txn: &JobTxn<'_>,
+    active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    info: &TableInfo,
+    partition_ids: &[i64],
+) {
+    let Some(store) = txn.region_store() else {
+        return;
+    };
+    let scatter_scope = active
+        .job
+        .get_system_var(tidb_vardef::tidb_vars::TIDB_SCATTER_REGION)
+        .map(|scope| scope.to_utf8_lossy_go())
+        .unwrap_or_default();
+    crate::pre_split::pre_split_and_scatter(
+        store.as_ref(),
+        info,
+        partition_ids,
+        &scatter_scope,
+        &tidb_timeutil::system_location().into(),
+        crate::pre_split::SPLIT_REGION_TIMEOUT,
+    );
 }
 
 /// Go `rollbackLikeDropPartition`, for an ADD PARTITION and a partition
@@ -1350,6 +1361,7 @@ pub(super) fn on_truncate_table_partition(
                     &info,
                     label_rules::PartitionLabelJob::Truncate,
                 )?;
+                pre_split_by_job(txn, active, &info, &get_partition_ids_from_definitions(&new_definitions));
             }
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/truncatePartFail1").is_some_and(|val| val.bool()) {
                 active.job.error_count += tidb_vardef::ddl_error_count_limit() / 2;

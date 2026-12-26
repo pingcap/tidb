@@ -35,6 +35,7 @@ pub mod stats_maintenance;
 
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
+use tidb_datatype::DatumRow as _;
 use tidb_goruntime::sync::{Condvar, Mutex};
 use tidb_stats_handle_storage::stats_read_writer::StatsSessionPool as _;
 use std::time::{Duration, Instant, SystemTime};
@@ -79,6 +80,10 @@ pub struct ClusterTiFlashSystemTables {
 impl tidb_kv::tiflash_system_table::TiFlashSystemTableClient for ClusterTiFlashSystemTables {
     fn get_tiflash_system_table(&self, address: &str, sql: &str, timeout: Duration) -> Result<Vec<u8>, String> {
         self.transactions.get_tiflash_system_table(address, sql, timeout)
+    }
+
+    fn keyspace_id(&self) -> u32 {
+        self.transactions.keyspace_id()
     }
 }
 
@@ -204,15 +209,6 @@ fn in_table_ids(ids: &[i64]) -> String {
     format!("table_id in ({})", ids.join(","))
 }
 
-/// Go `row.GetInt64(i)`.
-fn row_i64(row: &[tidb_datatype::Datum], index: usize) -> i64 {
-    match row.get(index) {
-        Some(tidb_datatype::Datum::Int(value)) => *value,
-        Some(tidb_datatype::Datum::UInt(value)) => *value as i64,
-        _ => 0,
-    }
-}
-
 impl SessionSizeReads<'_> {
     /// Go `getRowCountTables`.
     fn read_row_counts(&self, ids: &[i64]) -> Result<Vec<(i64, u64)>, String> {
@@ -224,7 +220,7 @@ impl SessionSizeReads<'_> {
         Ok(self
             .rows(&sql)?
             .iter()
-            .map(|row| (row_i64(row, 0), row_i64(row, 1) as u64))
+            .map(|row| (row.get_int64(0), row.get_int64(1) as u64))
             .collect())
     }
 
@@ -245,7 +241,7 @@ impl SessionSizeReads<'_> {
         Ok(self
             .rows(&sql)?
             .iter()
-            .map(|row| ((row_i64(row, 0), row_i64(row, 1)), row_i64(row, 2).max(0) as u64))
+            .map(|row| ((row.get_int64(0), row.get_int64(1)), row.get_int64(2).max(0) as u64))
             .collect())
     }
 }
@@ -311,12 +307,7 @@ pub struct ClusterApproximateTableCountProvider {
     pub transactions: Arc<dyn ClusterTransactions>,
     /// Go `domain.GetAnalyzeStatsHandle(sctx).SPool()`'s owner.
     domain: Arc<std::sync::OnceLock<Weak<Domain>>>,
-    /// The cached counts.
-    pub cache: Arc<Mutex<tidb_pdhelper::ApproximateTableCountCache>>,
-    /// Wakes the cache cleanup worker.
-    pub cleanup_tx: tidb_goruntime::chan::Sender<bool>,
-    /// The cache cleanup worker, joined on drop.
-    pub cleanup_worker: Mutex<Option<tidb_goruntime::proc::JoinHandle<()>>>,
+    helper: tidb_pdhelper::PDHelper,
 }
 
 impl ClusterApproximateTableCountProvider {
@@ -324,46 +315,10 @@ impl ClusterApproximateTableCountProvider {
         transactions: Arc<dyn ClusterTransactions>,
         domain: Arc<std::sync::OnceLock<Weak<Domain>>>,
     ) -> Self {
-        let cache = Arc::new(Mutex::new(
-            tidb_pdhelper::ApproximateTableCountCache::new(
-                1_048_576,
-                Duration::from_secs(30),
-            ),
-        ));
-        let (cleanup_tx, cleanup_rx) = tidb_goruntime::chan::bounded(1);
-        let cleanup_cache = Arc::clone(&cache);
-        let cleanup_worker = tidb_goruntime::go::Builder::new()
-            .name("pd-helper-cleanup".to_owned())
-            .spawn(move || loop {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default();
-                let wait = cleanup_cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .next_expiration_delay(now)
-                    .max(Duration::from_micros(1));
-                match cleanup_rx.recv_timeout(wait) {
-                    Ok(true) | Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected) => break,
-                    Ok(false) => {}
-                    Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => {
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default();
-                        cleanup_cache
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .delete_expired(now);
-                    }
-                }
-            })
-            .expect("PD helper cleanup worker must start");
         Self {
             transactions,
             domain,
-            cache,
-            cleanup_tx,
-            cleanup_worker: Mutex::new(Some(cleanup_worker)),
+            helper: tidb_pdhelper::PDHelper::default().start(),
         }
     }
 
@@ -399,20 +354,6 @@ impl ClusterApproximateTableCountProvider {
     }
 }
 
-impl Drop for ClusterApproximateTableCountProvider {
-    fn drop(&mut self) {
-        let _ = self.cleanup_tx.send(true);
-        if let Some(worker) = self
-            .cleanup_worker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            let _ = worker.join();
-        }
-    }
-}
-
 impl tidb_pdhelper::ApproximateTableCountProvider
     for ClusterApproximateTableCountProvider
 {
@@ -424,46 +365,23 @@ impl tidb_pdhelper::ApproximateTableCountProvider
         table: &str,
         partition: &str,
     ) -> (f64, bool) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        let key = tidb_pdhelper::approximate_table_count_key(
-            physical_id,
-            database,
-            table,
-            partition,
-        );
-        if let Some(count) = self
-            .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key, now)
-        {
-            return (count, true);
-        }
-        // Go's concurrent cache releases its lock before invoking PD or
-        // restricted SQL, so concurrent misses may load the same key twice.
-        let mut region_stats = self.transactions.record_region_stats(ctx, physical_id);
-        // Go `getApproximateTableCountFromStorage`'s
-        // `calcSampleRateByStorageCount`: PD answers one region of a million
-        // keys.
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/pdhelper/calcSampleRateByStorageCount").is_some() {
-            region_stats = Ok(Some(tidb_pdhelper::RegionCountStats { count: 1, storage_keys: 1_000_000 }));
-        }
-        let loaded = match region_stats {
-            Ok(Some(stats)) if stats.count > 2 => (stats.storage_keys as f64, true),
-            Ok(Some(_)) => {
-                self.count_table_rows(ctx, database, table, partition)
-                    .map_or((0.0, false), |count| (count as f64, true))
+        self.helper.get_approximate_table_count_from_storage(physical_id, database, table, partition, || {
+            let mut region_stats = self.transactions.record_region_stats(ctx, physical_id);
+            // Go `getApproximateTableCountFromStorage`'s
+            // `calcSampleRateByStorageCount`: PD answers one region of a million
+            // keys.
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/pdhelper/calcSampleRateByStorageCount").is_some() {
+                region_stats = Ok(Some(tidb_pdhelper::RegionCountStats { count: 1, storage_keys: 1_000_000 }));
             }
-            Ok(None) | Err(_) => (0.0, false),
-        };
-        self.cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, now, loaded.0);
-        let _ = self.cleanup_tx.try_send(false);
-        loaded
+            match region_stats {
+                Ok(Some(stats)) if stats.count > 2 => (stats.storage_keys as f64, true),
+                Ok(Some(_)) => {
+                    self.count_table_rows(ctx, database, table, partition)
+                        .map_or((0.0, false), |count| (count as f64, true))
+                }
+                Ok(None) | Err(_) => (0.0, false),
+            }
+        })
     }
 }
 
@@ -953,20 +871,6 @@ fn go_time_format(time: tidb_datatype::Time) -> Result<String, String> {
         .map_err(|error| error.to_string())
 }
 
-/// Go `row.GetUint64(i)`.
-fn datum_u64(datum: &tidb_datatype::Datum) -> Option<u64> {
-    match datum {
-        tidb_datatype::Datum::UInt(value) => Some(*value),
-        tidb_datatype::Datum::Int(value) => Some(*value as u64),
-        _ => None,
-    }
-}
-
-/// Go `row.GetString(i)`.
-fn datum_text(datum: &tidb_datatype::Datum) -> String {
-    String::from_utf8_lossy(datum.go_bytes()).into_owned()
-}
-
 /// `BatchUpdateAnalyzeJobSQL` over `job_ids` (quoted, as Go's `[]string`
 /// argument is), logged as Go logs it.
 fn batch_fail_analyze_jobs(
@@ -991,6 +895,19 @@ fn batch_fail_analyze_jobs(
         )],
     );
     Ok(())
+}
+
+/// Go `setStatsCacheCapacity`: the `tidb_stats_cache_mem_quota` setter reaches
+/// the domain's statistics cache.
+fn install_stats_cache_capacity(stats: &Arc<SharedStats>) {
+    tidb_variable::domain_slots::set_stats_cache_capacity_func(Arc::new({
+        let stats = Arc::downgrade(stats);
+        move |capacity| {
+            if let Some(stats) = stats.upgrade() {
+                stats.set_stats_cache_capacity(capacity);
+            }
+        }
+    }));
 }
 
 impl Domain {
@@ -1165,6 +1082,7 @@ impl Domain {
             global_vars.set_external_timestamp_provider(external_timestamp);
         } else {
             tidb_variable::domain_slots::set_external_timestamp_funcs(external_timestamp);
+            install_stats_cache_capacity(&stats);
         }
         let boot_skipped =
             cluster_session_catalog(&catalog.get_latest(), &stats.load(), auto_ids.as_ref())
@@ -1216,7 +1134,7 @@ impl Domain {
                     .or_else(|| value.parse::<u64>().ok()).ok_or_else(|| "invalid schema cache size".to_owned())?;
                 let key = tidb_structure::encode_string_data_key(tidb_tablecodec::table_key::META_PREFIX, tidb_meta::key::SCHEMA_CACHE_SIZE);
                 crate::cluster_transactions::ClusterKvStorage(transactions.clone()).run_in_new_write_txn(
-                    tidb_kv::INTERNAL_TXN_DDL, &mut |_, txn| txn.set(key.clone().into(), bytes.to_string().into_bytes())
+                    tidb_kv::INTERNAL_TXN_DDL, tidb_kv::TxnWriteLevel::META_MUTATOR, &mut |_, txn| txn.set(key.clone().into(), bytes.to_string().into_bytes())
                 ).map_err(|error| error.to_string())?;
                 if bytes > 0 { data.set_cache_capacity(bytes); }
                 Ok(())
@@ -1593,11 +1511,11 @@ impl Domain {
                 let job_ids: Vec<String> = rows
                     .iter()
                     .filter(|row| {
-                        row.get(1).and_then(datum_u64).is_some_and(|process_id| {
+                        Some(row.get_uint64(1)).filter(|_| !row.is_null(1)).is_some_and(|process_id| {
                             !current_running_process_ids.contains(&process_id)
                         })
                     })
-                    .map(|row| row.first().and_then(datum_u64).unwrap_or(0).to_string())
+                    .map(|row| row.get_uint64(0).to_string())
                     .collect();
                 batch_fail_analyze_jobs(sctx, &job_ids, "clean up the potentially corrupted analyze jobs from current instance")
             },
@@ -1645,10 +1563,10 @@ impl Domain {
                 let job_ids: Vec<String> = rows
                     .iter()
                     .filter(|row| {
-                        let instance = row.get(1).map(datum_text).unwrap_or_default();
+                        let instance = row.get_string(1);
                         !instances.contains(&instance)
                     })
-                    .map(|row| row.first().and_then(datum_u64).unwrap_or(0).to_string())
+                    .map(|row| row.get_uint64(0).to_string())
                     .collect();
                 batch_fail_analyze_jobs(sctx, &job_ids, "clean up the potentially corrupted analyze jobs from dead instances")
             },
@@ -1755,17 +1673,17 @@ impl Domain {
     /// over the store's PD client.
     pub fn start_ru_stats_writer<S>(
         self: &Arc<Self>,
-        pd: tidb_kv::driver::tikv_store::TikvStore,
         opener: Arc<tidb_store_driver_txn::transaction::TikvStorage<S>>,
         timeout: Duration,
     ) where
-        S: tidb_store_driver_txn::transaction::StoreClient + 'static,
+        S: tidb_store_driver_txn::transaction::StoreClient
+            + tikv_client::pd_resource_group::controller::ResourceGroupProvider
+            + 'static,
     {
         if self.ru_stats_writer.get().is_some() {
             return;
         }
         let deps = ru_stats_writer::ClusterRuStatsDeps::new(
-            pd,
             opener,
             self.advanced_sys_session_pool(),
             timeout,
@@ -1839,15 +1757,29 @@ impl Domain {
             return;
         };
         let refresher = self.auto_analyze_refresher(stats_lease);
-        let _ = refresher
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .analyze_highest_priority_tables(&parameters);
+        // Go `handleAutoAnalyze` recovers, so its loop goes on.
+        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            refresher
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .analyze_highest_priority_tables(&parameters)
+        })) {
+            tidb_stats_handle_logutil::stats_logger().error(
+                "HandleAutoAnalyze panicked",
+                &[tidb_logutil::panic_field("recover", &*panic), tidb_logutil::zap_stack()],
+            );
+        }
     }
 
     /// Go `statsUsageImpl.DumpColStatsUsageToKV`: each batch of Go
     /// `DumpColStatsUsageEntries` one statement on a statistics session.
     pub fn dump_col_stats_usage_to_kv(&self) -> Result<(), String> {
+        dump_with_recover("DumpColStatsUsageToKV", |seconds| tidb_stats_handle_metrics::STATS_USAGE_UPDATE_HISTOGRAM.observe(seconds), || {
+            self.dump_col_stats_usage()
+        })
+    }
+
+    fn dump_col_stats_usage(&self) -> Result<(), String> {
         let pool = self.stats_session_pool()?;
         let mut pending = self
             .stats_usage
@@ -1900,7 +1832,22 @@ impl Domain {
         force_dump: bool,
         target_table_ids: &[i64],
     ) -> Result<(), String> {
+        dump_with_recover("DumpStatsDeltaToKV", |seconds| tidb_stats_handle_metrics::STATS_DELTA_UPDATE_HISTOGRAM.observe(seconds), || {
+            Self::dump_stats_deltas(stats_usage, catalog_store, stats_store, stats_pool, force_dump, target_table_ids)
+        })
+    }
+
+    fn dump_stats_deltas(
+        stats_usage: &tidb_stats_handle_usage::StatsUsageHandle,
+        catalog_store: &InfoCache,
+        stats_store: &SharedStats,
+        stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
+        force_dump: bool,
+        target_table_ids: &[i64],
+    ) -> Result<(), String> {
+        let start = Instant::now();
         let mut pending = stats_usage.session_stats_list().begin_table_delta_dump();
+        warn_if_dump_step_is_slow("Sweeping session list is too slow", pending.table_count(), start.elapsed());
         let table_ids = pending.collect_pending_stats_delta_table_ids(target_table_ids);
         for batch in table_ids.chunks(tidb_stats_handle_usage::DUMP_DELTA_BATCH_SIZE) {
             let batch_time = SystemTime::now();
@@ -1949,6 +1896,11 @@ impl Domain {
                     is_locked: false,
                 });
             }
+            warn_if_dump_step_is_slow(
+                "Collecting batch updates is too slow",
+                original_updates.len(),
+                batch_start.elapsed(),
+            );
             if original_updates.is_empty() {
                 continue;
             }
@@ -1980,6 +1932,8 @@ impl Domain {
                             |table_id| parents.get(&table_id).copied(),
                             &locked,
                         );
+                        // Dumps of the same tables wait for each other here, with no row locked.
+                        tidb_stats_handle_storage::update::lock_stats_meta_buckets(sctx, updates.iter().map(|update| update.table_id))?;
                         tidb_stats_handle_storage::update::update_stats_meta(sctx, stats_version, &updates)
                     },
                     &[tidb_stats_handle_util::FLAG_WRAP_TXN],
@@ -1988,6 +1942,7 @@ impl Domain {
             for update in original_updates {
                 pending.mark_persisted(update.table_id);
             }
+            warn_if_dump_step_is_slow("Dumping batch updates is too slow", updates.len(), batch_start.elapsed());
             let unlocked_table_ids: Vec<i64> = updates
                 .iter()
                 .filter(|update| !update.is_locked)
@@ -2047,6 +2002,8 @@ impl Domain {
         stats_pool
             .call_with_sctx(
                 &mut |sctx| {
+                    // It locks the same rows as a dump, so it takes the buckets first too.
+                    tidb_stats_handle_storage::update::lock_stats_meta_buckets(sctx, table_ids.iter().copied())?;
                     stats_version = tidb_stats_handle_storage::update::update_stats_meta_ver(sctx, table_ids)?;
                     Ok(())
                 },
@@ -2483,7 +2440,7 @@ impl AutoAnalyzeWorker {
         let weak = Arc::downgrade(factory);
         let running = Arc::clone(&stop);
         let thread = tidb_worker_stack::sql_worker_thread("auto-analyze")
-            .spawn(move || loop {
+            .spawn(tidb_util::misc::recovered("domain", "autoAnalyzeWorker", move || loop {
                 if running.wait(stats_lease) {
                     return;
                 }
@@ -2495,7 +2452,7 @@ impl AutoAnalyzeWorker {
                     factory.vardef().run_auto_analyze().load(std::sync::atomic::Ordering::SeqCst),
                     stats_lease,
                 );
-            })
+            }))
             .expect("auto-analyze worker spawns");
         Self {
             stop,
@@ -2527,7 +2484,7 @@ impl AnalyzeJobsCleanupWorker {
         let weak = Arc::downgrade(factory);
         let running = Arc::clone(&stop);
         let thread = tidb_worker_stack::sql_worker_thread("analyze-jobs-cleanup")
-            .spawn(move || {
+            .spawn(tidb_util::misc::recovered("domain", "analyzeJobsCleanupWorker", move || {
                 let gc_interval = Duration::from_secs(60 * 60);
                 let cleanup_interval = stats_lease.saturating_mul(100);
                 let mut next_gc = std::time::Instant::now() + gc_interval;
@@ -2587,7 +2544,7 @@ impl AnalyzeJobsCleanupWorker {
                         }
                     }
                 }
-            })
+            }))
             .expect("analyze-jobs cleanup worker spawns");
         Self {
             stop,
@@ -2957,13 +2914,13 @@ impl SigningCertLoop {
         let (exit, exited) = tidb_goruntime::chan::unbounded::<()>();
         let thread = tidb_goruntime::go::Builder::new()
             .name("load-signing-cert-loop".to_owned())
-            .spawn(move || {
+            .spawn(tidb_util::misc::recovered("domain", "LoadSigningCertLoop", move || {
                 while let Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) =
                     exited.recv_timeout(tidb_sessionstates::get_load_cert_interval())
                 {
                     tidb_sessionstates::reload_signing_cert();
                 }
-            })
+            }))
             .ok();
         Self {
             exit: Some(exit),
@@ -2990,8 +2947,13 @@ pub(crate) fn spawn_usage_worker(
 ) -> tidb_goruntime::proc::JoinHandle<()> {
     let worker_name = name.to_owned();
     let log_name = worker_name.clone();
+    let func_info = match name {
+        "index-usage-gc" => "indexUsageWorker",
+        "column-stats-usage-dump" => "dumpColStatsUsageWorker",
+        _ => "deltaUpdateTickerWorker",
+    };
     tidb_worker_stack::sql_worker_thread(worker_name)
-        .spawn(move || {
+        .spawn(tidb_util::misc::recovered("domain", func_info, move || {
             while !stop.wait(interval) {
                 let Some(factory) = factory.upgrade() else {
                     return;
@@ -3000,7 +2962,7 @@ pub(crate) fn spawn_usage_worker(
                     log_usage_worker_failure(&log_name, error);
                 }
             }
-        })
+        }))
         .expect("spawning statistics usage worker")
 }
 
@@ -3019,6 +2981,36 @@ pub(crate) fn log_usage_worker_failure(name: &str, error: String) {
             tidb_logutil::bg_logger().warn("dump column stats usage failed", &error);
         }
         _ => tidb_logutil::bg_logger().warn("dump stats delta failed", &error),
+    }
+}
+
+/// Runs a statistics dump under Go's `defer util.Recover(metrics.LabelStats,
+/// name, nil, false)`, after which a panicked dump answers no error, and
+/// observes how long it took.
+fn dump_with_recover(
+    name: &str,
+    observe: impl FnOnce(f64),
+    dump: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let start = Instant::now();
+    let mut result = Ok(());
+    tidb_util::misc::with_recover("stats", name, || result = dump());
+    observe(start.elapsed().as_secs_f64());
+    result
+}
+
+/// Go `tooSlowThreshold` of a statistics delta dump.
+const TOO_SLOW_THRESHOLD: Duration = Duration::from_secs(20);
+
+fn warn_if_dump_step_is_slow(message: &str, table_count: usize, duration: Duration) {
+    if duration > TOO_SLOW_THRESHOLD {
+        tidb_stats_handle_logutil::stats_sample_logger().warn(
+            message,
+            &[
+                tidb_log::Field::new("tableCount", tidb_log::Value::I64(i64::try_from(table_count).unwrap_or(i64::MAX))),
+                tidb_log::Field::duration("duration", duration),
+            ],
+        );
     }
 }
 
@@ -3440,6 +3432,10 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::AnalysisJobContext
             },
             &[],
         )
+        .inspect_err(|error| {
+            tidb_stats_handle_logutil::stats_err_verbose_sample_logger()
+                .error("Auto analyze job execution failed", &[tidb_logutil::zap_error(error)]);
+        })
         .is_ok()
             && analyzed
     }

@@ -108,15 +108,15 @@ pub(crate) fn eval_storage_class_interval_changes(
     }
     for (i, part) in partitions.iter().enumerate() {
         let def = evaluator.matching_def(part)?;
-        let new_tier = def.map_or(STORAGE_CLASS_TIER_DEFAULT, |def| def.tier());
+        let new_tier = def.map_or(STORAGE_CLASS_TIER_DEFAULT, |def| &*def.tier);
         let old_tier = normalized_storage_class_transition_target(&part.storage_class_tier);
         let new_tier = normalized_storage_class_transition_target(new_tier);
         if old_tier == STORAGE_CLASS_TIER_STANDARD && new_tier == STORAGE_CLASS_TIER_IA {
             let def = def.expect("only a definition moves a partition to IA");
             changes.to_ia.push(StorageClassIntervalMove {
                 partition: i,
-                tier: def.tier().to_owned(),
-                transitions: def.transitions().to_vec(),
+                tier: def.tier.clone(),
+                transitions: def.transitions.clone(),
             });
         }
     }
@@ -290,7 +290,7 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
         if let Err(panic) = round {
             warn(
                 "storage class interval recalculation panicked",
-                &[field("recover", tidb_log::Value::Str(panic_message(&panic)))],
+                &[tidb_logutil::panic_field("recover", &*panic)],
             );
             count_failed();
         }
@@ -369,7 +369,7 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
             Ok(Err(error)) => (false, Some(error)),
             Err(panic) => {
                 warn("storage class interval recalculation panicked", &[]);
-                (false, Some(format!("storage class interval recalculation panicked: {}", panic_message(&panic))))
+                (false, Some(format!("storage class interval recalculation panicked: {}", tidb_logutil::panic_text(&*panic))))
             }
         }
     }
@@ -429,14 +429,6 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
         );
         Ok(())
     }
-}
-
-fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
-    panic
-        .downcast_ref::<&str>()
-        .map(|message| (*message).to_owned())
-        .or_else(|| panic.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "unknown panic".to_owned())
 }
 
 #[cfg(test)]

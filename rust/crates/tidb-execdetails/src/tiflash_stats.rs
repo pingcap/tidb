@@ -1399,6 +1399,7 @@ mod tests {
         let stmt_network_stats = stats
             .get_stmt_cop_runtime_stats()
             .tiflash_network_stats
+            .get()
             .unwrap();
         let stmt_network_stats = stmt_network_stats
             .lock()

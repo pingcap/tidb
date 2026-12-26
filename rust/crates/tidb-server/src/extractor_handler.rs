@@ -18,7 +18,7 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, FixedOffset, NaiveDateTime};
+use chrono::{DateTime, FixedOffset};
 use tidb_domain::extract::{ExtractHandle, ExtractTask, ExtractType};
 
 const EXTRACT_PLAN_TASK_TYPE: &str = "plan";
@@ -37,7 +37,7 @@ pub fn extract_task_serve_response(
     path: &str,
     handler: Option<&Arc<ExtractHandle>>,
 ) -> Option<axum::response::Response> {
-    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let (route, query) = (&*crate::http_status::url_path(path), crate::http_status::raw_query(path));
     if route != "/extract_task/dump" {
         return None;
     }
@@ -52,8 +52,8 @@ pub fn extract_task_serve_response(
         builder.body(axum::body::Body::from(body)).expect("status response headers")
     };
     // Go `handler.WriteError`.
-    let write_error = |message: String| respond(400, "text/plain", None, message.into_bytes());
-    let values = crate::mvcc_routes::url_query(query);
+    let write_error = |message: String| respond(400, "text/plain; charset=utf-8", None, message.into_bytes());
+    let values = tidb_go_url::parse_query(query).0;
     let (task, is_dump) = match build_extract_task(&values) {
         Ok(built) => built,
         Err(error) => {
@@ -98,8 +98,8 @@ fn stream_extract_response(name: &str) -> Result<Vec<u8>, String> {
     storage.read_file(&tidb_gocontext::Context::background(), &path).map_err(|error| error.to_string())
 }
 
-fn build_extract_task(values: &crate::mvcc_routes::Values) -> Result<(ExtractTask, bool), String> {
-    let extract_task_type = query_get(values, TYPE);
+fn build_extract_task(values: &tidb_go_url::Values) -> Result<(ExtractTask, bool), String> {
+    let extract_task_type = &*String::from_utf8_lossy(values.get(TYPE));
     if extract_task_type.to_lowercase() == EXTRACT_PLAN_TASK_TYPE {
         return build_extract_plan_task(values);
     }
@@ -107,9 +107,9 @@ fn build_extract_task(values: &crate::mvcc_routes::Values) -> Result<(ExtractTas
     Err("unknown extract task type".to_owned())
 }
 
-fn build_extract_plan_task(values: &crate::mvcc_routes::Values) -> Result<(ExtractTask, bool), String> {
-    let begin_str = query_get(values, BEGIN);
-    let end_str = query_get(values, END);
+fn build_extract_plan_task(values: &tidb_go_url::Values) -> Result<(ExtractTask, bool), String> {
+    let begin_str = &*String::from_utf8_lossy(values.get(BEGIN));
+    let end_str = &*String::from_utf8_lossy(values.get(END));
     let now = || chrono::Local::now().fixed_offset();
     let begin = if begin_str.is_empty() {
         now() + chrono::Duration::minutes(30)
@@ -153,30 +153,14 @@ fn build_extract_plan_task(values: &crate::mvcc_routes::Values) -> Result<(Extra
 
 /// Go `time.Parse(types.TimeFormat, s)`: a UTC time.
 fn parse_time_format(s: &str) -> Result<DateTime<FixedOffset>, String> {
-    NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
-        .map(|time| time.and_utc().fixed_offset())
-        .map_err(|_| format!("parsing time {s:?} as \"2006-01-02 15:04:05\": cannot parse {s:?} as \"2006\""))
+    tidb_go_time_layout::parse("2006-01-02 15:04:05", s).map(|time| time.to_datetime())
 }
 
 /// Go `extractBoolParam`.
-fn extract_bool_param(param: &str, default_value: bool, values: &crate::mvcc_routes::Values) -> bool {
-    let s = query_get(values, param);
+fn extract_bool_param(param: &str, default_value: bool, values: &tidb_go_url::Values) -> bool {
+    let s = &*String::from_utf8_lossy(values.get(param));
     if s.is_empty() {
         return default_value;
     }
-    // Go `strconv.ParseBool`.
-    match s {
-        "1" | "t" | "T" | "TRUE" | "true" | "True" => true,
-        "0" | "f" | "F" | "FALSE" | "false" | "False" => false,
-        _ => default_value,
-    }
-}
-
-/// Go `url.Values.Get`.
-fn query_get<'a>(values: &'a crate::mvcc_routes::Values, key: &str) -> &'a str {
-    values
-        .iter()
-        .find(|(name, _)| name == key)
-        .and_then(|(_, list)| list.first())
-        .map_or("", String::as_str)
+    tidb_go_strconv::parse_bool(s).unwrap_or(default_value)
 }

@@ -28,6 +28,9 @@ use tidb_datatype::Datum;
 /// `predicateMatch` / `nonViableFTSMatch` marks.
 #[derive(Debug, Default)]
 pub struct AlternativeLogicalPlanSignals {
+    /// Go `StmtCtx.SkipAlternativeLogicalPlans`: a rebuild would evaluate
+    /// again what may be evaluated only once.
+    pub skip_rounds: AtomicBool,
     /// Go `StmtCtx.AlternativeLogicalPlanDecorrelatedApply`.
     pub decorrelated_apply: AtomicBool,
     /// Go `StmtCtx.AlternativeLogicalPlanSameOrderIndexJoin`.
@@ -315,6 +318,9 @@ pub enum JsonError {
     /// column write path can produce it -- a SQL string literal reaching a
     /// JSON builtin is never empty by the time it is parsed.
     EmptyText,
+    /// `ErrInvalidJSONText` (3140) whose argument is the error Go met after the
+    /// document passed `json.Valid`, such as a number outside float64.
+    InvalidTextDetail(String),
     /// `ErrInvalidJSONTextInParam` (3141): an argument's JSON text is invalid,
     /// as `jsonSchemaValidFunctionClass.verifyArgs` reports an empty constant
     /// document while building the function.
@@ -906,7 +912,7 @@ pub trait Columns {
     /// Go `planctx.PlanContext.BuiltinFunctionUsageInc`: counts one use of
     /// the builtin signature named `scalar_func_sig_name`. A context with no
     /// session behind it counts nothing, as Go's `mock.Context`.
-    fn builtin_function_usage_inc(&self, scalar_func_sig_name: &str) {
+    fn builtin_function_usage_inc(&self, scalar_func_sig_name: &'static str) {
         let _ = scalar_func_sig_name;
     }
 

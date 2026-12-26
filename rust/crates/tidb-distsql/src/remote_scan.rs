@@ -18,29 +18,9 @@
 
 use std::sync::Arc;
 
-use tidb_datatype::{Datum, FieldType, SessionTimeZone};
+use tidb_datatype::SessionTimeZone;
 
 use crate::DistSQLContext;
-
-/// One column a remote scan must return, in the order the caller wants it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PushdownScanColumn {
-    /// The table column's stable id, or `model.ExtraHandleID` for the
-    /// synthetic handle column of a table whose handle is no column of its
-    /// own.
-    pub id: i64,
-    /// The column's declared type, which decides how its bytes decode.
-    pub field_type: FieldType,
-    /// Whether the row handle *is* this column's value, so the backend reads
-    /// it from the record key rather than from the row value (Go's
-    /// `ColumnInfo.PkHandle`).
-    pub is_handle: bool,
-    /// Go `ColumnInfo.OriginDefaultValue` as the datum a row written before
-    /// this column existed reads back — carried so the coprocessor's
-    /// `ColumnInfo.default_val` names it (Go `util.ColumnToProto`), because
-    /// only the region sees which rows lack the column's bytes.
-    pub origin_default: Option<Datum>,
-}
 
 /// The statement's side of every request its readers send. A reader builds it
 /// once when it opens and lends it to each request

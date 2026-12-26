@@ -394,7 +394,9 @@ impl LeaseState {
             return Err("server-ID lease expired".into());
         }
         let key = format!("{SERVER_ID_PATH}/{}", self.authority.id());
-        etcd.put_with_lease_retry(&key, b"0", lease, 3)
+        tidb_domain_serverinfo::serverinfo_syncer::put_kv_to_etcd(
+            &tidb_gocontext::Context::background(), etcd.as_ref(), 3, &key, b"0", Some(lease),
+        )
     }
     /// Whether a tenant reservation's process now holds another ID: a
     /// fresh candidate after its SYSTEM lease was lost.
@@ -672,7 +674,7 @@ mod tests {
         /// server-ID keys) fails.
         fail_publish: AtomicBool,
     }
-    impl EtcdOps for Etcd {
+    impl tidb_util::etcd::LeaseClient for Etcd {
         fn lease_grant(&self, _: i64) -> Result<i64, String> {
             Ok(self.next.fetch_add(1, Ordering::SeqCst) + 1)
         }
@@ -698,6 +700,8 @@ mod tests {
                 .retain(|_, (_, owner)| *owner != lease);
             Ok(())
         }
+    }
+    impl EtcdOps for Etcd {
         fn put_with_lease(&self, key: &str, value: &[u8], lease: i64) -> Result<(), String> {
             if self.fail_publish.load(Ordering::SeqCst) && !key.starts_with(SERVER_ID_PATH) {
                 return Err("publication unavailable".into());
@@ -738,7 +742,7 @@ mod tests {
                 .map(|(key, (value, _))| (key.clone(), value.clone()))
                 .collect())
         }
-        fn delete(&self, key: &str) -> Result<(), String> {
+        fn delete(&self, key: &str, _timeout: Duration) -> Result<(), String> {
             self.keys.lock().unwrap().remove(key);
             Ok(())
         }

@@ -40,7 +40,7 @@ pub fn use_mpp_execution(ctx: &crate::StmtContext, tr: &PhysicalTableReader) -> 
     if !ctx.cost_session().mpp_allowed {
         return false;
     }
-    matches!(tr.table_plan.as_deref(), Some(PhysicalPlan::ExchangeSender(_)))
+    matches!(tr.table_plan.as_ref(), Some(PhysicalPlan::ExchangeSender(_)))
 }
 
 /// Go `collectPlanIDs`.
@@ -63,7 +63,7 @@ pub struct MppGather {
     mpp_query_id: MppQueryId,
     resp_iter: Option<SelectResponseIter>,
     /// Go `columns`: the single table scan's columns.
-    columns: Vec<tidb_model::GoShared<tidb_model::ColumnInfo>>,
+    columns: tidb_hack::shared::Shared<Vec<tidb_model::GoShared<tidb_model::ColumnInfo>>>,
     /// Go `virtualColumnIndex`.
     virtual_column_index: Vec<usize>,
     /// Go `virtualColumnRetFieldTypes`.
@@ -160,7 +160,7 @@ impl MppGather {
             })?;
         let original_plan = v
             .table_plan
-            .as_deref()
+            .as_ref()
             .cloned()
             .ok_or_else(|| ExecError::Internal("the MPP reader has no plan".into()))?;
         let has_virtual_col = meta
@@ -188,7 +188,7 @@ impl MppGather {
                     "should only have one TableScan in MPP fragment(hasVirtualCol: {has_virtual_col}, encounterUnionScan: false)"
                 )));
             }
-            (Vec::new(), Vec::new(), Vec::new())
+            (Default::default(), Vec::new(), Vec::new())
         };
         // Go `b.getSnapshotTS()`.
         let start_ts = ctx.txn_store().map_or(0, |store| store.start_ts());
@@ -226,56 +226,16 @@ impl MppGather {
 impl MppGather {
     /// Go `table.FillVirtualColumnValue` over the gather's virtual columns.
     fn fill_virtual_column_value(&self, req: &mut Chunk) -> Result<(), ExecError> {
-        fill_virtual_column_value(
-            &self.ctx,
-            self.meta.schema(),
-            &self.columns,
-            &self.virtual_column_index,
+        tidb_table::generated_column::fill_virtual_column_value(
             &self.virtual_column_ret_field_types,
+            &self.virtual_column_index,
+            &self.meta.schema().columns,
+            |offset| &self.columns[offset],
+            &self.ctx,
             req,
-        )
+        )?;
+        Ok(())
     }
-}
-
-/// Go `table.FillVirtualColumnValue`: each virtual column of `req` computed
-/// from its generating expression and cast to the column's type.
-pub(crate) fn fill_virtual_column_value(
-    ctx: &crate::StmtContext,
-    schema: &Schema,
-    columns: &[tidb_model::GoShared<tidb_model::ColumnInfo>],
-    virtual_column_index: &[usize],
-    virtual_column_ret_field_types: &[FieldType],
-    req: &mut Chunk,
-) -> Result<(), ExecError> {
-    if virtual_column_index.is_empty() {
-        return Ok(());
-    }
-    let mut vir_cols = Chunk::new_chunk_with_capacity(virtual_column_ret_field_types, req.capacity());
-    let flags = tidb_exprctx::Columns::type_flags(ctx);
-    for (i, &idx) in virtual_column_index.iter().enumerate() {
-        let exp_col = &schema.columns[idx];
-        let virtual_expr = exp_col
-            .virtual_expr
-            .as_ref()
-            .ok_or_else(|| ExecError::internal("mpp gather: virtual column has no generating expression"))?;
-        let col_info = columns[idx].read();
-        for row_idx in 0..req.num_rows() {
-            let datum = virtual_expr.eval(ctx, req.get_row(row_idx))?;
-            // Because the expression might return different type from
-            // the generated column, we should wrap a CAST on the result.
-            let cast_datum = tidb_table::generated_column::cast_virtual_column_value(
-                datum,
-                &col_info.field_type,
-                col_info.name.original(),
-                ctx,
-                flags,
-            )
-            .map_err(|error| ExecError::Mysql(error.to_mysql_error()))?;
-            vir_cols.append_datum(i, &cast_datum);
-        }
-        req.set_col(idx, vir_cols.column_handle(i));
-    }
-    Ok(())
 }
 
 /// Go `ExecutorWithRetry.setupMPPCoordinator`: a new gather id, the
@@ -408,7 +368,7 @@ impl Executor for MppGather {
                 .map_err(|error| match (&error, self.ctx.statement_memory().check()) {
                     // Go `NormalizeStmtCancellationError`.
                     (tidb_copr::response_channel::ResponseChannelError::Cancelled, Err(stop)) => stop.into(),
-                    _ => ExecError::from(crate::cop_reader::select_response_error(error)),
+                    _ => ExecError::from(tidb_distsql::select_response::select_response_error(error)),
                 })?
             {
                 self.exhausted = true;
@@ -426,7 +386,7 @@ impl Executor for MppGather {
         match self.resp_iter.take() {
             Some(mut resp_iter) => resp_iter
                 .close()
-                .map_err(|error| ExecError::from(crate::cop_reader::select_response_error(error))),
+                .map_err(|error| ExecError::from(tidb_distsql::select_response::select_response_error(error))),
             None => Ok(()),
         }
     }

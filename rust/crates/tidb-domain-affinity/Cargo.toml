@@ -17,7 +17,6 @@ tidb-errno = { path = "../tidb-errno" }
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 serde.workspace = true
 tracing = "0.1"
-base64.workspace = true
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }

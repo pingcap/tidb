@@ -1113,8 +1113,8 @@ pub fn get_name_for_anonymous_index(
         if existing[position].go_to_lower() == name.go_to_lower() {
             name = format!("{column_name}_{id}");
             if crate::check_too_long_identifier(&name).is_err() {
-                let truncated = go_byte_prefix(column_name, 30);
-                name = get_name_for_anonymous_index(existing, truncated, &format!("{truncated}_2"));
+                let truncated = tidb_hack::raw_bytes::byte_prefix(column_name, 30).0;
+                name = get_name_for_anonymous_index(existing, &truncated, &format!("{truncated}_2"));
             }
             position = 0;
             id += 1;
@@ -1123,16 +1123,6 @@ pub fn get_name_for_anonymous_index(
         position += 1;
     }
     name
-}
-
-/// Go `s[:n]` on a string: the first `n` bytes, here stopped at a character
-/// boundary so the result stays a `str`.
-fn go_byte_prefix(text: &str, bytes: usize) -> &str {
-    let mut end = bytes.min(text.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
 }
 
 /// Go `IndexInfo.Invisible`, read off the statement that declares the index.
@@ -1357,14 +1347,11 @@ pub fn build_index_info(
             .columns
             .iter_deref()
             .filter(|column| !column.read().hidden)
-            .map(|column| {
-                let column = column.read();
-                (column.name.original().to_owned(), column.field_type.clone())
-            })
+            .map(|column| column.read().name_and_type())
             .collect::<Vec<_>>();
         let (names, types): (Vec<_>, Vec<_>) = visible.into_iter().unzip();
         let hidden =
-            crate::expression_index::build_hidden_columns_with_like_default_escape(
+            crate::expression_index::build_hidden_column_info(
                 info.name.original(),
                 name,
                 &parts,
@@ -1413,6 +1400,9 @@ pub fn build_index_info(
     crate::table_info_build::check_too_many_columns(public_columns + hidden_columns)?;
     let (columns, offsets, prefix_lengths) =
         resolve_index_columns(info, &mut added, Some(&context.metabuild_context()))?;
+    if added.primary {
+        check_pk_columns(info, &added)?;
+    }
     let indexed = columns
         .iter()
         .map(|column| IndexedTableColumn {
@@ -1472,7 +1462,21 @@ pub fn build_index_info(
     Ok(added)
 }
 
-/// Go `BuildIndexInfo`'s `buildIndexColumns` over the table's columns, the new
+/// Go `CheckPKOnGeneratedColumn` over the key parts of `index`.
+///
+/// # Errors
+///
+/// A part names no public column, or a VIRTUAL generated one.
+pub fn check_pk_columns(info: &TableInfo, index: &IndexInfo) -> Result<(), DdlAdmissionError> {
+    let parts: Vec<String> = index
+        .columns
+        .iter_deref()
+        .map(|part| part.read().name.original().to_owned())
+        .collect();
+    crate::table_info_build::check_pk_on_generated_column(info, parts.iter().map(String::as_str))
+}
+
+/// The call of `buildIndexColumns` in Go `BuildIndexInfo`, over the table's columns, the new
 /// hidden ones included: the index's key parts resolved to their columns and
 /// normalized lengths. Returns the columns, each part's offset and length.
 pub fn resolve_index_columns(

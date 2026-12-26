@@ -18,6 +18,7 @@
 //! infoschema as Go's `createSessionWithOpt` does. This module holds the
 //! helpers of `bootstrap.go` the upgrade (`crate::upgrade_def`) runs on.
 
+use tidb_datatype::DatumRow as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,7 +29,7 @@ use tidb_store_driver_txn::meta_txn::{MetaTxnError, MetaTxnStorage};
 use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 
 use crate::mysql_bootstrap::TIDB_SERVER_VERSION_VAR;
-use crate::upgrade_def::{get_string, is_null, CURRENT_BOOTSTRAP_VERSION};
+use crate::upgrade_def::CURRENT_BOOTSTRAP_VERSION;
 
 /// Go's `logutil.BgLogger().Fatal` message, answered instead of ending the
 /// process: the startup that ran the step fails with it.
@@ -412,10 +413,7 @@ pub fn do_dml_works(s: &mut dyn UpgradeSession) -> UpgradeResult {
             "doDMLWorks failed",
             &[
                 tidb_log::Field::new("error", tidb_log::Value::Str(error.error_string())),
-                tidb_log::Field::new(
-                    "sleeping time",
-                    tidb_log::Value::Duration(i64::try_from(sleep_time.as_nanos()).unwrap_or(i64::MAX)),
-                ),
+                tidb_log::Field::duration("sleeping time", sleep_time),
             ],
         );
         tidb_goruntime::proc::sleep(sleep_time);
@@ -446,10 +444,10 @@ pub(crate) fn get_tidb_var(
     let Some(row) = rows.first() else {
         return Ok(None);
     };
-    if is_null(row, 0) {
+    if row.is_null(0) {
         return Ok(None);
     }
-    Ok(Some(get_string(row, 0)))
+    Ok(Some(row.get_string(0)))
 }
 
 /// Go `acquireLock`: the etcd mutex the upgrading node holds; without etcd
@@ -546,9 +544,7 @@ pub(crate) fn get_bootstrap_version(s: &mut dyn UpgradeSession) -> Result<i64, S
     else {
         return Ok(0);
     };
-    s_val
-        .parse::<i64>()
-        .map_err(|error| format!("strconv.ParseInt: parsing {s_val:?}: {error}"))
+    tidb_go_strconv::parse_int(&s_val, 10, 64).map_err(|(_, error)| error.to_string())
 }
 
 /// Go `mustExecute`.
@@ -564,21 +560,12 @@ pub(crate) fn must_execute(
 
 /// Go `oldPasswordUpgrade` upgrade password to MySQL compatible format.
 pub(crate) fn old_password_upgrade(pass: &str) -> Result<String, String> {
-    if pass.len() % 2 != 0 {
-        return Err("encoding/hex: odd length hex string".to_owned());
-    }
-    let hash1 = (0..pass.len())
-        .step_by(2)
-        .map(|i| {
-            u8::from_str_radix(&pass[i..i + 2], 16)
-                .map_err(|_| format!("encoding/hex: invalid byte: {:?}", &pass[i..i + 2]))
-        })
-        .collect::<Result<Vec<u8>, String>>()?;
+    let hash1 = tidb_goruntime::go_hex::decode_string(pass)?;
 
     let hash2 = tidb_parser::auth::sha1_hash(&hash1);
     let newpass = format!(
         "*{}",
-        hash2.iter().map(|byte| format!("{byte:02X}")).collect::<String>()
+        tidb_goruntime::go_hex::encode_uppercase_to_string(&hash2)
     );
     Ok(newpass)
 }
@@ -590,10 +577,7 @@ mod tests {
     #[test]
     fn old_password_upgrade_follows_go() {
         let pwd = "abc";
-        let oldpwd = tidb_parser::auth::sha1_hash(pwd.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02X}"))
-            .collect::<String>();
+        let oldpwd = tidb_goruntime::go_hex::encode_uppercase_to_string(&tidb_parser::auth::sha1_hash(pwd.as_bytes()));
         let newpwd = super::old_password_upgrade(&oldpwd).unwrap();
         assert_eq!(newpwd, "*0D3CED9BEC10A777AEC23CCC353A8C08A633045E");
     }

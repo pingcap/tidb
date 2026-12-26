@@ -1280,3 +1280,12 @@ fn test_set_pwd_stmt_secure_text() {
         assert_eq!(statement.secure_text(), expected);
     }
 }
+
+/// Go `startWithAt` answers the byte after `@@` as the token, and that byte
+/// is 0, the parser's end of input, at the end of the text.
+#[test]
+fn a_nameless_system_variable_at_the_end_of_the_text_ends_it() {
+    assert_eq!(r("select a @@"), "SELECT `a`");
+    assert_eq!(r("select a @@global."), "SELECT `a`");
+    assert!(parse("select a @@ b").is_err());
+}

@@ -23,4 +23,5 @@ pub mod misc;
 pub mod null_misc;
 pub mod path;
 pub mod handle_cols;
+pub use tidb_hint::join_hint_flags;
 

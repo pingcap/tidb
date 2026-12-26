@@ -279,6 +279,8 @@ impl Drop for MppFailedStoreProber {
 }
 
 fn scan(inner: &Arc<ProbeInner>) {
+    // The probe's heartbeat.
+    tidb_metrics::server::TIFLASH_FAILED_STORE.with_label_values(&["probe"]).set(-1);
     let mut probes = inner
         .probes
         .lock()
@@ -323,6 +325,10 @@ fn detect_one(inner: &Arc<ProbeInner>, state: &Arc<MppStoreState>) {
     {
         return;
     }
+    let failed_store = |address: &str, value| {
+        tidb_metrics::server::TIFLASH_FAILED_STORE.with_label_values(&[address]).set(value);
+    };
+    failed_store(&state.address, 0);
     let available = state
         .client
         .is_alive(&state.address, inner.detect_timeout)
@@ -331,6 +337,7 @@ fn detect_one(inner: &Arc<ProbeInner>, state: &Arc<MppStoreState>) {
     if available {
         times.recovery_time.get_or_insert_with(Instant::now);
     } else {
+        failed_store(&state.address, 1);
         times.recovery_time = None;
     }
     let remove = times
@@ -475,6 +482,29 @@ mod tests {
         detect_one(&prober.inner, &state);
         assert!(!prober.is_recovery("store", Duration::ZERO));
         assert!(prober.is_recovery("missing", Duration::ZERO));
+    }
+
+    /// Go `detect` and `scan`: the gauge of a store that does not answer is
+    /// 1, of one that does 0, and each scan is the probe's heartbeat.
+    #[test]
+    fn a_detection_sets_the_failed_store_gauge() {
+        let gauge = |address: &str| tidb_metrics::server::TIFLASH_FAILED_STORE.with_label_values(&[address]).get();
+        let prober = MppFailedStoreProber::new(
+            Duration::ZERO,
+            Duration::from_secs(1),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
+        scan(&prober.inner);
+        assert_eq!(gauge("probe"), -1);
+        let client = Arc::new(MockClient(AtomicU8::new(0)));
+        prober.add("gauge-store", client.clone());
+        let state = prober.inner.stores.lock().unwrap()["gauge-store"].clone();
+        for (answer, expected) in [(0, 1), (2, 0), (1, 1)] {
+            client.0.store(answer, SeqCst);
+            detect_one(&prober.inner, &state);
+            assert_eq!(gauge("gauge-store"), expected, "answer {answer}");
+        }
     }
 
     #[test]

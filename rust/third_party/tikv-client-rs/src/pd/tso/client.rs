@@ -43,6 +43,9 @@ pub(crate) struct CliCore {
     factory: StreamBuilderFactory,
     /// Go `leaderURL`.
     leader_url: RwLock<String>,
+    /// Go `leaderSwitchedCh`: wakes a connection attempt waiting for its next
+    /// try when the leader URL changes.
+    leader_switched: tokio::sync::Notify,
     /// Go `conCtxMgr`.
     con_ctx_mgr: Manager<Arc<TsoStream>>,
     /// Go `updateConCtxsCh`: one pending wake-up.
@@ -82,6 +85,7 @@ impl Cli {
                 svc_discovery,
                 factory,
                 leader_url: RwLock::new(String::new()),
+                leader_switched: tokio::sync::Notify::new(),
                 // Go `cctx.NewManagerWithEvictHook((*tsoStream).markEvicted)`.
                 con_ctx_mgr: Manager::new_with_evict_hook(Some(Box::new(
                     |stream: &Arc<TsoStream>| stream.mark_evicted(),
@@ -155,6 +159,7 @@ impl Cli {
     /// Go `updateTSOLeaderURL` (the leader-switched callback).
     pub(crate) fn update_tso_leader_url(self: &Arc<Self>, url: &str) {
         *self.core.leader_url.write().unwrap() = url.to_owned();
+        self.core.leader_switched.notify_waiters();
         log::info!("new-url" = url; "[tso] switch the tso leader serving url");
         self.try_create_tso_dispatcher();
         self.core.schedule_update_tso_connection_ctxs();
@@ -475,19 +480,16 @@ impl CliCore {
         let mut network_err_num = 0_u64;
         let mut last_error: Option<Error> = None;
         let mut url = String::new();
-        for attempt in 0..MAX_RETRY_TIMES {
-            if attempt > 0 {
-                tokio::select! {
-                    _ = ctx.cancelled() => {
-                        return match last_error {
-                            Some(error) => Err(error),
-                            None => Ok(()),
-                        };
-                    }
-                    _ = crate::go::transport::sleep(RETRY_INTERVAL) => {}
-                }
-            }
+        for _ in 0..MAX_RETRY_TIMES {
+            // The next attempt starts one interval after this one starts, or
+            // earlier if the leader switches, so a slow attempt does not add a
+            // full interval on top of itself.
+            let next_attempt = tokio::time::Instant::now() + RETRY_INTERVAL;
             self.svc_discovery.schedule_check_member_changed();
+            let leader_switched = self.leader_switched.notified();
+            tokio::pin!(leader_switched);
+            // From before the URL is read, so a switch in between is not missed.
+            leader_switched.as_mut().enable();
             let (channel, leader) = self.get_tso_leader_client_conn().await;
             url = leader;
             if self.con_ctx_mgr.exist(&url) {
@@ -496,33 +498,44 @@ impl CliCore {
                 self.con_ctx_mgr.gc(|stream_url| stream_url != current);
                 return Ok(());
             }
-            let Some(channel) = channel else {
-                network_err_num += 1;
-                continue;
-            };
-            let cctx = ctx.child();
-            match self
-                .factory
-                .make_builder(channel, &url)
-                .build(&cctx, None, self.timeout)
-                .await
-            {
-                Ok(stream) => {
-                    let connection = Self::connection(cctx.clone(), &url, stream);
-                    if !self.con_ctx_mgr.clean_all_and_store(&connection) {
+            if let Some(channel) = channel {
+                let cctx = ctx.child();
+                match self
+                    .factory
+                    .make_builder(channel, &url)
+                    .build(&cctx, None, self.timeout)
+                    .await
+                {
+                    Ok(stream) => {
+                        let connection = Self::connection(cctx.clone(), &url, stream);
+                        if !self.con_ctx_mgr.clean_all_and_store(&connection) {
+                            cctx.cancel();
+                        }
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        // A stream whose construction was cancelled by its own
+                        // timeout counts as a network error too.
+                        if self.option.enable_forwarding && is_network_or_canceled(&error) {
+                            network_err_num += 1;
+                        }
+                        last_error = Some(error);
                         cctx.cancel();
                     }
-                    return Ok(());
                 }
-                Err(error) => {
-                    // A stream whose construction was cancelled by its own
-                    // timeout counts as a network error too.
-                    if self.option.enable_forwarding && is_network_or_canceled(&error) {
-                        network_err_num += 1;
-                    }
-                    last_error = Some(error);
-                    cctx.cancel();
+            } else {
+                network_err_num += 1;
+            }
+            tokio::select! {
+                _ = ctx.cancelled() => {
+                    return match last_error {
+                        Some(error) => Err(error),
+                        None => Ok(()),
+                    };
                 }
+                _ = crate::go::transport::sleep_until(next_attempt) => {}
+                // Retry with the new leader without waiting for the interval.
+                _ = leader_switched => {}
             }
         }
 

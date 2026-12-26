@@ -87,7 +87,7 @@ pub(crate) fn serve(
     if !tidb_config_kerneltype::is_next_gen() || domain.store_keyspace() != tidb_keyspace::SYSTEM {
         return None;
     }
-    let (route, _) = path.split_once('?').unwrap_or((path, ""));
+    let route = &*crate::http_status::url_path(path);
     if route != "/keyspaces/jobs/active" {
         return None;
     }

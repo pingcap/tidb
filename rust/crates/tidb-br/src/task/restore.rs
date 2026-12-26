@@ -365,12 +365,12 @@ fn log_err(msg: &str, err: &errors::Error) {
 }
 
 /// Go `ReadBackupMeta` (and `SnapshotStorageRef.LoadBackupMeta` for the
-/// legacy layout): the storage and the backup meta, its schema version
-/// checked. Go also refuses unknown protobuf fields, which this port's
-/// decoder drops unseen.
+/// legacy layout): the storage and the backup meta, its compatibility
+/// checked.
 ///
 /// # Errors
-/// The storage, read, decrypt or decode error, or a newer schema version.
+/// The storage, read, decrypt or decode error, or a backup that needs a
+/// newer version.
 pub fn read_backup_meta(
     ctx: &Context,
     cfg: &Config,
@@ -388,9 +388,8 @@ pub fn read_backup_meta(
         cfg.send_creds,
     )
     .map_err(errors::errorf)?;
-    let data = s
-        .read_file(ctx, metautil::META_FILE)
-        .map_err(|e| errors::annotate(errors::errorf(e.to_string()), "load backupmeta failed"))?;
+    let (data, s) = super::read_backup_meta_file(ctx, &u, s, cfg.no_creds, cfg.send_creds)
+        .map_err(errors::errorf)?;
     let data = super::decrypt_full_backup_meta_if_needed(&data, &cfg.cipher_info)
         .map_err(errors::errorf)?;
     let meta = BackupMeta::decode(data.as_slice()).map_err(|e| {
@@ -399,17 +398,7 @@ pub fn read_backup_meta(
             "parse backupmeta failed because of wrong aes cipher",
         )
     })?;
-    if meta.backup_schema_version > metautil::BACKUP_SCHEMA_VERSION {
-        let err = errors::annotatef(
-            &errors::ERR_VERSION_MISMATCH,
-            format!(
-                "backupmeta requires schema version {}, current BR supports up to {}. restoring with an older BR may silently ignore newer backup metadata semantics. backup cluster version: {}, backup BR version: {}. use --check-requirements=false to skip this check",
-                meta.backup_schema_version,
-                metautil::BACKUP_SCHEMA_VERSION,
-                meta.cluster_version,
-                meta.br_version
-            ),
-        );
+    if let Err(err) = metautil::check_backup_meta_compatibility_from_bytes(&data, &meta) {
         if cfg.check_requirements {
             return Err(err);
         }
@@ -604,7 +593,12 @@ impl crate::streamhelper::MetaStore for EtcdOpsMetaStore {
         self.put(key, value)
     }
     fn delete(&self, key: &[u8]) -> Result<()> {
-        self.0.delete(&String::from_utf8_lossy(key)).map_err(errors::errorf)
+        self.0
+            .delete(
+                &String::from_utf8_lossy(key),
+                tidb_domain_serverinfo::serverinfo::KEY_OP_DEFAULT_TIMEOUT,
+            )
+            .map_err(errors::errorf)
     }
     fn watch_prefix(
         &self,
@@ -637,39 +631,13 @@ fn check_incompatible_changefeed(
     Ok(())
 }
 
-/// The server's etcd client as the task register's `clientv3` calls.
-struct RegisterEtcdOps(Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>);
-
-impl crate::utils::register::RegisterEtcd for RegisterEtcdOps {
-    fn get_key_lease(&self, key: &str) -> std::result::Result<Option<i64>, String> {
-        self.0.get_key_lease(key)
-    }
-    fn lease_grant(&self, ttl_seconds: i64) -> std::result::Result<i64, String> {
-        self.0.lease_grant(ttl_seconds)
-    }
-    fn put_with_lease(
-        &self,
-        key: &str,
-        value: &[u8],
-        lease: i64,
-    ) -> std::result::Result<(), String> {
-        self.0.put_with_lease(key, value, lease)
-    }
-    fn lease_keep_alive_once(&self, lease: i64) -> std::result::Result<(), String> {
-        self.0.lease_keep_alive_once(lease)
-    }
-    fn lease_revoke(&self, lease: i64) -> std::result::Result<(), String> {
-        self.0.lease_revoke(lease)
-    }
-}
-
 /// Go `registerTaskToPD`: `/tidb/brie/import/restore/restore-<uuid>`, so
 /// TiCDC and log backup see the restore.
 fn register_task_to_pd(
     etcd: Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>,
 ) -> Result<crate::utils::register::TaskRegister> {
     let mut register = crate::utils::register::TaskRegister::new(
-        Arc::new(RegisterEtcdOps(etcd)),
+        etcd,
         crate::utils::register::RegisterTaskType::Restore,
         &format!("restore-{}", uuid::Uuid::new_v4()),
     );

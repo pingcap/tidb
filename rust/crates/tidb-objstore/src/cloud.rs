@@ -5,8 +5,8 @@
 //! follow the Go storages; the SDK clients are replaced by `opendal`'s.
 //!
 //! Errors never carry a request URL or credential: an `opendal` failure is
-//! reported as its kind, annotated with the bucket and key the way Go
-//! annotates SDK errors.
+//! reported as its kind with the service's code and message, annotated with
+//! the bucket and key the way Go annotates SDK errors.
 
 use tidb_goruntime::proc::GoBlockOn as _;
 use std::future::IntoFuture;
@@ -20,6 +20,7 @@ use tidb_proto::backup::{AzureBlobStorage, Gcs, S3};
 use crate::error::{berrors, check_ctx, Error, ErrorKind, Result};
 use crate::gopath;
 use crate::objectio::{BufferedWriter, Reader, Writer};
+use crate::s3_transport::{is_protected, protect_key};
 use crate::storeapi::{self, BucketPrefix, Options, ReaderOption, Storage, WalkOption, WriterOption};
 
 pub(crate) static RUNTIME: LazyLock<Arc<tokio::runtime::Runtime>> =
@@ -28,21 +29,47 @@ pub(crate) static RUNTIME: LazyLock<Arc<tokio::runtime::Runtime>> =
 /// An `opendal` failure without its request details.
 pub(crate) fn native_error(error: &opendal::Error) -> Error {
     let kind = if error.kind() == opendal::ErrorKind::NotFound { ErrorKind::NotFound } else { ErrorKind::Other };
-    Error::new(kind, format!("object storage: {}", error.kind()))
+    let message = error.message();
+    let reason = match message.strip_prefix(crate::s3_transport::OWN_ERROR) {
+        Some(own) => Some(own.to_owned()),
+        None => service_error(message),
+    };
+    match reason {
+        Some(reason) => Error::new(kind, format!("object storage: {}, {reason}", error.kind())),
+        None => Error::new(kind, format!("object storage: {}", error.kind())),
+    }
 }
 
-/// Runs `future` on the storage runtime, stopping when `ctx` is done.
-pub(crate) fn run<T>(ctx: &Context, future: impl std::future::Future<Output = opendal::Result<T>>) -> Result<T> {
-    check_ctx(ctx)?;
-    RUNTIME.go_block_on(async {
-        tokio::pin!(future);
+/// The service's code and message as the SDKs print them (`api error
+/// AccessDenied: Access Denied`), out of the parsed error `opendal` keeps in
+/// its debug form (`S3Error { code: "AccessDenied", message: "..." }`). Any
+/// other text may quote the request, so it is left out.
+fn service_error(message: &str) -> Option<String> {
+    let field = |name: &str| -> Option<String> {
+        let rest = message.split_once(&format!("{name}: "))?.1;
+        let Some(quoted) = rest.strip_prefix('"') else {
+            return Some(rest.chars().take_while(char::is_ascii_alphanumeric).collect());
+        };
+        let (mut text, mut chars) = (String::new(), quoted.chars());
         loop {
-            tokio::select! {
-                result = &mut future => return result.map_err(|e| native_error(&e)),
-                () = tokio::time::sleep(Duration::from_millis(20)) => check_ctx(ctx)?,
+            match chars.next()? {
+                '"' => return Some(text),
+                '\\' => match chars.next()? {
+                    'n' => text.push(' '),
+                    escaped => text.push(escaped),
+                },
+                c => text.push(c),
             }
         }
-    })
+    };
+    message.contains(" { ").then_some(())?;
+    let code = field("code").filter(|code| !code.is_empty())?;
+    Some(format!("api error {code}: {}", field("message").unwrap_or_default()))
+}
+
+/// [`run_client`] for a request `opendal` sends.
+pub(crate) fn run<T>(ctx: &Context, future: impl std::future::Future<Output = opendal::Result<T>>) -> Result<T> {
+    run_client(ctx, async { future.await.map_err(|e| native_error(&e)) })
 }
 
 /// Go `azblobChunkSize`: an Azure writer's block size when the writer option
@@ -102,6 +129,29 @@ impl CloudStorage {
         }
     }
 
+    /// [`CloudStorage::key`] as `opendal` must be given it.
+    fn op_key(&self, name: &str) -> String {
+        match self.flavor {
+            Flavor::S3 | Flavor::Ks3 => protect_key(self.key(name)),
+            Flavor::Gcs | Flavor::Azure => self.key(name),
+        }
+    }
+
+    /// Go `s3like.RecordAPICall` of the S3-compatible stores: one per API
+    /// call, not per attempt.
+    fn record_api_calls(&self, api: &str, calls: usize) {
+        use tidb_objstore_s3like::metrics as m;
+        let backend = match (self.flavor, &self.client) {
+            (Flavor::S3, CloudClient::Oss(_)) => m::BACKEND_OSS,
+            (Flavor::S3, _) => m::BACKEND_S3,
+            (Flavor::Ks3, _) => m::BACKEND_KS3,
+            (Flavor::Gcs | Flavor::Azure, _) => return,
+        };
+        for _ in 0..calls {
+            m::record_api_call(backend, api);
+        }
+    }
+
     fn file_info(&self, name: &str) -> String {
         match self.flavor {
             Flavor::S3 | Flavor::Ks3 => format!("file info: input.bucket='{}', input.key='{}'", self.bucket, self.key(name)),
@@ -119,7 +169,8 @@ impl CloudStorage {
 
 impl Storage for CloudStorage {
     fn write_file(&self, ctx: &Context, name: &str, data: &[u8]) -> Result<()> {
-        run(ctx, self.op.write(&self.key(name), data.to_vec()))
+        self.record_api_calls(tidb_objstore_s3like::metrics::API_CALL_PUT_OBJECT, 1);
+        run(ctx, self.op.write(&self.op_key(name), data.to_vec()))
             .map_err(|e| e.annotate(format!("failed to write file, {}", self.file_info(name))))?;
         if let Some(rec) = &self.access_rec {
             rec.rec_write(data.len());
@@ -128,7 +179,8 @@ impl Storage for CloudStorage {
     }
 
     fn read_file(&self, ctx: &Context, name: &str) -> Result<Vec<u8>> {
-        let data = run(ctx, self.op.read(&self.key(name)))
+        let key = self.op_key(name);
+        let data = run(ctx, reading_again(|| self.op.read(&key)))
             .map_err(|e| e.annotate(format!("failed to read file, {}", self.file_info(name))))?
             .to_vec();
         if let Some(rec) = &self.access_rec {
@@ -138,25 +190,32 @@ impl Storage for CloudStorage {
     }
 
     fn file_exists(&self, ctx: &Context, name: &str) -> Result<bool> {
-        run(ctx, self.op.exists(&self.key(name)))
+        self.record_api_calls(tidb_objstore_s3like::metrics::API_CALL_HEAD_OBJECTS, 1);
+        run(ctx, self.op.exists(&self.op_key(name)))
     }
 
     fn delete_file(&self, ctx: &Context, name: &str) -> Result<()> {
-        run(ctx, self.op.delete(&self.key(name)))
+        run(ctx, self.op.delete(&self.op_key(name)))
             .map_err(|e| e.annotate(format!("failed to delete file, {}", self.file_info(name))))
     }
 
     fn delete_files(&self, ctx: &Context, names: &[String]) -> Result<()> {
         // Go s3like batches `S3DeleteObjectsLimit` keys per DeleteObjects call.
         for batch in names.chunks(storeapi::S3_DELETE_OBJECTS_LIMIT) {
-            let keys: Vec<String> = batch.iter().map(|n| self.key(n)).collect();
+            // A marked key is only taken out of a request's URI, not out of
+            // the batch's body.
+            let (marked, keys): (Vec<String>, Vec<String>) =
+                batch.iter().map(|n| self.op_key(n)).partition(|key| is_protected(key));
+            for key in marked {
+                run(ctx, self.op.delete(&key))?;
+            }
             run(ctx, self.op.delete_iter(keys))?;
         }
         Ok(())
     }
 
     fn open(&self, ctx: &Context, path: &str, o: Option<&ReaderOption>) -> Result<Box<dyn Reader>> {
-        let key = self.key(path);
+        let key = self.op_key(path);
         let size = run(ctx, self.op.stat(&key))
             .map_err(|e| e.annotate(format!("failed to open file, {}", self.file_info(path))))?
             .content_length() as i64;
@@ -203,17 +262,27 @@ impl Storage for CloudStorage {
         };
         let page = if opt.list_count > 0 { opt.list_count as usize } else { 1000 };
         let start_after = match self.flavor {
-            Flavor::S3 if !opt.start_after.is_empty() => Some(self.key(&opt.start_after)),
+            Flavor::S3 if !opt.start_after.is_empty() => Some(self.op_key(&opt.start_after)),
             Flavor::Gcs if !opt.start_after.is_empty() => Some(self.key(&opt.start_after)),
             _ => None,
         };
+        self.record_api_calls(tidb_objstore_s3like::metrics::API_CALL_LIST_OBJECTS, 1);
         let entries = run(ctx, async {
-            let mut builder = self.op.list_with(&list_prefix).recursive(true).limit(page);
+            let op_prefix = match self.flavor {
+                Flavor::S3 | Flavor::Ks3 => protect_key(list_prefix.clone()),
+                Flavor::Gcs | Flavor::Azure => list_prefix.clone(),
+            };
+            let mut builder = self.op.list_with(&op_prefix).recursive(true).limit(page);
             if let Some(after) = &start_after {
                 builder = builder.start_after(after);
             }
             builder.await
         })?;
+        // `opendal` asked for the pages after the first one itself.
+        self.record_api_calls(
+            tidb_objstore_s3like::metrics::API_CALL_LIST_OBJECTS,
+            entries.len().div_ceil(page).saturating_sub(1),
+        );
         let mut keys: Vec<(String, i64)> = entries
             .into_iter()
             .filter(|e| !e.metadata().is_dir() || e.path().ends_with('/'))
@@ -266,7 +335,7 @@ impl Storage for CloudStorage {
         // `GCSWriter` refuse the part past `MaxUploadParts`.
         let s3_parts = self.flavor == Flavor::S3 && matches!(self.client, CloudClient::S3(_));
         let max_parts = (s3_parts || gcs_parts).then_some(crate::storeapi::MAX_UPLOAD_PARTS);
-        let key = self.key(path);
+        let key = self.op_key(path);
         let writer = run(ctx, self.op.writer_with(&key).chunk(chunk).concurrent(concurrency).into_future_writer())
             .map_err(|e| e.annotate(format!("failed to create file, {}", self.file_info(path))))?;
         let inner = Box::new(CloudWriter { writer: Some(writer), err: None, ctx: ctx.clone(), max_parts, parts: 0 });
@@ -306,9 +375,9 @@ impl Storage for CloudStorage {
         }
         if let CloudClient::Oss(client) = &self.client {
             check_ctx(ctx)?;
-            return client.presign(&self.bucket, &self.key(file_name), expire);
+            return client.presign(&self.key(file_name), expire);
         }
-        run(ctx, self.op.presign_read(&self.key(file_name), expire)).map(|req| req.uri().to_string())
+        run(ctx, self.op.presign_read(&self.op_key(file_name), expire)).map(|req| req.uri().to_string())
     }
 
     /// Go `OSSStore.Close`; the other storages close nothing.
@@ -365,7 +434,10 @@ impl storeapi::Copier for CloudStorage {
                 // replaces, so that object goes first.
                 (CloudClient::S3(client), CloudClient::S3(source_client)) if self.flavor == Flavor::Ks3 => {
                     let client = crate::s3client::S3Client {
-                        credentials: source_client.credentials.clone(),
+                        signer: crate::s3_transport::Signer {
+                            credentials: source_client.signer.credentials.clone(),
+                            ..client.signer.clone()
+                        },
                         ..client.clone()
                     };
                     loop {
@@ -376,13 +448,13 @@ impl storeapi::Copier for CloudStorage {
                             return Err(error
                                 .annotate(format!("failed to copy object, bucket={} from={from} to={to}", self.bucket)));
                         }
-                        self.op.delete(&to).await.map_err(|e| {
+                        self.op.delete(&protect_key(to.clone())).await.map_err(|e| {
                             native_error(&e).annotate("during deleting an exist object for making place for copy".to_owned())
                         })?;
                     }
                 }
                 (CloudClient::Oss(client), _) => client
-                    .copy_object(&source.bucket, &from, &self.bucket, &to)
+                    .copy_object(&source.bucket, &from, &to)
                     .await
                     .map_err(|e| e.annotate(format!("failed to copy object, bucket={} from={from} to={to}", self.bucket))),
                 (CloudClient::S3(client), _) => client
@@ -422,6 +494,26 @@ impl<F: std::future::IntoFuture<Output = opendal::Result<opendal::Writer>>> Into
     }
 }
 
+/// Go `s3like.maxErrorRetries`: how often a response that broke off while its
+/// body was read is asked for again.
+const MAX_ERROR_RETRIES: usize = 3;
+
+/// Reads whole ranges again after a broken body: Go `doReadFile` and
+/// `s3ObjectReader.Read`'s reopening at its position. A request that failed
+/// has had its retries in the transport and is not temporary.
+async fn reading_again<F>(mut read: impl FnMut() -> F) -> opendal::Result<opendal::Buffer>
+where
+    F: IntoFuture<Output = opendal::Result<opendal::Buffer>>,
+{
+    let mut retry_cnt = 0;
+    loop {
+        match read().into_future().await {
+            Err(error) if error.is_temporary() && retry_cnt < MAX_ERROR_RETRIES => retry_cnt += 1,
+            result => return result,
+        }
+    }
+}
+
 /// The part size a cloud reader fetches per range request.
 const READ_CHUNK: i64 = 4 * 1024 * 1024;
 
@@ -446,7 +538,9 @@ impl Read for CloudReader {
             }
             let upto = (self.pos + READ_CHUNK).min(self.end);
             let range = self.pos as u64..upto as u64;
-            self.buf = run(&self.ctx, self.op.read_with(&self.key).range(range).into_future()).map_err(io::Error::from)?.to_vec();
+            self.buf = run(&self.ctx, reading_again(|| self.op.read_with(&self.key).range(range.clone())))
+                .map_err(io::Error::from)?
+                .to_vec();
             self.buf_pos = 0;
             if self.buf.is_empty() {
                 return Ok(0);
@@ -565,11 +659,18 @@ impl Writer for CloudWriter {
 
 /// Go `s3store.NewS3Storage`, and `s3store.NewKS3Storage` for the KS3 SDK
 /// provider; `storage::new` sends the OSS provider to
-/// `ossstore::new_oss_storage`.
-pub fn new_s3_storage(ctx: &Context, s3: &S3, opts: &Options) -> Result<CloudStorage> {
+/// `ossstore::new_oss_storage`. As in Go, the detected region and, when
+/// asked for, the bucket's Object Lock state are written into `backend`,
+/// which is what TiKV is sent.
+pub fn new_s3_storage(ctx: &Context, backend: &mut S3, opts: &Options) -> Result<CloudStorage> {
+    let s3 = &backend.clone();
     // `url.Parse` only checks syntax; SDK endpoint errors and retry logs can
     // expose the full URL, so a malformed one is refused before any request.
     let ks3 = s3.provider == tidb_objstore_s3like::KS3_SDK_PROVIDER;
+    // The KS3 SDK cannot resolve KS3 endpoints from a region alone.
+    if ks3 && s3.endpoint.is_empty() {
+        return Err(berrors::annotate(berrors::ERR_STORAGE_INVALID_CONFIG, "KS3 endpoint is required"));
+    }
     if tidb_go_url::parse(&s3.endpoint).is_err() {
         let message = if ks3 { "invalid KS3 endpoint URL" } else { "invalid S3 endpoint URL" };
         return Err(berrors::annotate(berrors::ERR_STORAGE_INVALID_CONFIG, message));
@@ -588,20 +689,26 @@ pub fn new_s3_storage(ctx: &Context, s3: &S3, opts: &Options) -> Result<CloudSto
     let http = crate::s3client::http_client()?;
     let credentials = crate::s3client::credentials(s3, region, opts, &http, ks3)?;
     let endpoint = crate::s3client::configured_endpoint(s3, opts);
-    let build = |region: &str| -> Result<opendal::Operator> {
+    let mut signer = crate::s3_transport::Signer {
+        ctx: tidb_aws_sdk::signing_context(http.clone()),
+        credentials: credentials.clone(),
+        region: region.to_owned(),
+        bucket: s3.bucket.clone(),
+        path_style: s3.force_path_style,
+        ks3,
+        access_rec: opts.access_recording.clone(),
+    };
+    let build = |signer: crate::s3_transport::Signer| -> Result<opendal::Operator> {
         let _guard = tidb_goruntime::proc::enter(RUNTIME.handle());
         // The transport adds Go's canned ACL and signs (SigV4, or KS3's V2).
         let transport = crate::s3_transport::Transport {
             sender: opendal_http_transport_reqwest::ReqwestTransport::new(http.clone()),
-            ctx: tidb_aws_sdk::signing_context(http.clone()),
-            credentials: credentials.clone(),
-            region: region.to_owned(),
-            bucket: s3.bucket.clone(),
-            path_style: s3.force_path_style,
-            ks3,
             acl: s3.acl.clone(),
+            sse_kms_encryption_context: s3.sse_kms_encryption_context.clone(),
+            signer,
         };
-        let mut builder = opendal::services::S3::default().bucket(&s3.bucket).region(region);
+        let mut builder =
+            opendal::services::S3::default().bucket(&s3.bucket).region(&transport.signer.region);
         if ks3 {
             builder = builder.disable_list_objects_v2();
         }
@@ -628,13 +735,20 @@ pub fn new_s3_storage(ctx: &Context, s3: &S3, opts: &Options) -> Result<CloudSto
             .map_err(|e| native_error(&e))?
             .with_context(opendal::OperationContext::new().with_http_transport(opendal::HttpTransporter::new(transport))))
     };
-    let mut op = build(region)?;
-    let mut resolved_region = region.to_owned();
+    let mut s3_client = crate::s3client::S3Client {
+        http: http.clone(),
+        signer: signer.clone(),
+        endpoint: crate::s3client::bucket_endpoint(s3, region, endpoint.as_deref()),
+        sse: s3.sse.clone(),
+        sse_kms_key_id: s3.sse_kms_key_id.clone(),
+        sse_kms_encryption_context: s3.sse_kms_encryption_context.clone(),
+    };
     // Go: only the official S3 detects the bucket's region
     // (`manager.GetBucketRegion`, a HEAD of the bucket signed with the
-    // storage's credentials); other providers keep the configured one.
-    if !ks3 && (s3.provider.is_empty() || s3.provider == "aws") {
-        let detected = detect_bucket_region(ctx, &op, &http, credentials.as_ref(), region)
+    // storage's credentials); other providers keep the configured one. GCS's
+    // S3-compatible endpoints may refuse the HEAD.
+    if !ks3 && (s3.provider.is_empty() || s3.provider == "aws") && !is_gcs_s3_compatible(s3) {
+        let detected = run_client(ctx, s3_client.get_bucket_region())
             .map_err(|e| e.annotate(format!("failed to get region of bucket {}", s3.bucket)))?;
         if !s3.region.is_empty() && s3.region != detected {
             return Err(Error::other(format!(
@@ -642,24 +756,12 @@ pub fn new_s3_storage(ctx: &Context, s3: &S3, opts: &Options) -> Result<CloudSto
                 s3.bucket, s3.region
             )));
         }
-        if detected != region {
-            op = build(&detected)?;
-        }
-        resolved_region = detected;
+        s3_client.endpoint = crate::s3client::bucket_endpoint(s3, &detected, endpoint.as_deref());
+        signer.region.clone_from(&detected);
+        s3_client.signer = signer.clone();
+        backend.region = detected;
     }
-    let s3_client = crate::s3client::S3Client {
-        ctx: tidb_aws_sdk::signing_context(http.clone()),
-        http,
-        credentials,
-        region: resolved_region.clone(),
-        endpoint: crate::s3client::bucket_endpoint(s3, &resolved_region, endpoint.as_deref()),
-        sse: s3.sse.clone(),
-        sse_kms_key_id: s3.sse_kms_key_id.clone(),
-        sse_kms_encryption_context: s3.sse_kms_encryption_context.clone(),
-        bucket: s3.bucket.clone(),
-        ks3,
-        path_style: s3.force_path_style,
-    };
+    let op = build(signer)?;
     let storage = CloudStorage {
         op,
         flavor: if ks3 { Flavor::Ks3 } else { Flavor::S3 },
@@ -670,64 +772,33 @@ pub fn new_s3_storage(ctx: &Context, s3: &S3, opts: &Options) -> Result<CloudSto
         client: CloudClient::S3(s3_client),
     };
     check_permissions(ctx, &storage, &opts.check_permissions)?;
+    if let (CloudClient::S3(client), true, false) = (&storage.client, opts.check_s3_object_lock_options, ks3) {
+        backend.object_lock_enabled = run_client(ctx, async { Ok(client.is_object_lock_enabled().await) })?;
+    }
     Ok(storage)
 }
 
-/// Go `manager.GetBucketRegion`: the `x-amz-bucket-region` of a HEAD of the
-/// bucket, `us-east-1` when the response names none (Go's normalization).
-fn detect_bucket_region(
-    ctx: &Context,
-    op: &opendal::Operator,
-    http: &reqwest::Client,
-    credentials: Option<&tidb_aws_sdk::SharedAwsCredentials>,
-    region: &str,
-) -> Result<String> {
-    let bucket_url = {
-        let signed = run(ctx, op.presign_stat("", Duration::from_secs(60)))?;
-        let mut url = reqwest::Url::parse(&signed.uri().to_string()).map_err(|_| Error::other("invalid bucket URL"))?;
-        url.set_query(None);
-        url
-    };
-    check_ctx(ctx)?;
-    let head = async {
-        use reqsign_core::ProvideCredential as _;
-        let mut request = http::Request::head(bucket_url.as_str())
-            .body(Vec::<u8>::new())
-            .map_err(|_| Error::other("invalid bucket request"))?;
-        if let Some(loader) = credentials {
-            let ctx = tidb_aws_sdk::signing_context(http.clone());
-            let credential = loader
-                .provide_credential(&ctx)
-                .await
-                .map_err(|_| Error::other("failed to load S3 credentials"))?
-                .ok_or_else(|| Error::other("no S3 credentials"))?;
-            request = crate::s3_transport::sign_v4(&ctx, region, request, &credential)
-                .await
-                .map_err(|()| Error::other("S3 signing failed"))?;
-        }
-        let request = reqwest::Request::try_from(request).map_err(|_| Error::other("invalid bucket request"))?;
-        http.execute(request).await.map_err(|_| Error::other("HTTP request failed"))
-    };
-    let response = RUNTIME.go_block_on(async {
-        tokio::pin!(head);
-        loop {
-            tokio::select! {
-                result = &mut head => return result,
-                () = tokio::time::sleep(Duration::from_millis(20)) => check_ctx(ctx)?,
-            }
-        }
-    })?;
-    let header = response
-        .headers()
-        .get("x-amz-bucket-region")
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
-    match header {
-        Some(detected) => Ok(detected),
-        None if response.status().is_success() => Ok("us-east-1".to_owned()),
-        None => Err(Error::other(format!("HTTP {}", response.status().as_u16()))),
+/// Go `gcsProvider`.
+const GCS_PROVIDER: &str = "gcs";
+/// Go `gcsEndpoint`.
+const GCS_ENDPOINT: &str = "storage.googleapis.com";
+
+/// Go `isGCSS3Compatible`.
+pub(crate) fn is_gcs_s3_compatible(s3: &S3) -> bool {
+    if s3.provider.eq_ignore_ascii_case(GCS_PROVIDER) {
+        return true;
     }
+    let Ok(url) = reqwest::Url::parse(&s3.endpoint) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    host == GCS_ENDPOINT || host.strip_suffix(GCS_ENDPOINT).is_some_and(|rest| rest.ends_with('.'))
+}
+
+/// Runs a client's request on the storage runtime, stopping when `ctx` is
+/// done.
+pub(crate) fn run_client<T>(ctx: &Context, future: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    RUNTIME.go_block_on(ctx.under(future))?
 }
 
 /// Go `NewGCSStorage`.
@@ -753,6 +824,7 @@ pub fn new_gcs_storage(ctx: &Context, gcs: &Gcs, opts: &Options) -> Result<Cloud
         http: http.clone(),
         token,
         endpoint: if gcs.endpoint.is_empty() { "https://storage.googleapis.com".to_owned() } else { gcs.endpoint.clone() },
+        access_rec: opts.access_recording.clone(),
     };
     if !gcs.predefined_acl.is_empty() {
         builder = builder.predefined_acl(&gcs.predefined_acl);
@@ -765,7 +837,10 @@ pub fn new_gcs_storage(ctx: &Context, gcs: &Gcs, opts: &Options) -> Result<Cloud
         opendal::Operator::new(builder)
             .map_err(|e| native_error(&e))?
             .with_context(opendal::OperationContext::new().with_http_transport(opendal::HttpTransporter::new(
-                opendal_http_transport_reqwest::ReqwestTransport::new(http),
+                crate::gcsclient::Transport {
+                    sender: opendal_http_transport_reqwest::ReqwestTransport::new(http),
+                    access_rec: opts.access_recording.clone(),
+                },
             )))
     };
     let storage = CloudStorage {
@@ -847,46 +922,20 @@ pub fn new_azure_blob_storage(ctx: &Context, az: &AzureBlobStorage, opts: &Optio
     if tidb_go_url::parse(&endpoint).is_err() {
         return Err(berrors::annotate(berrors::ERR_STORAGE_INVALID_CONFIG, "invalid Azure endpoint URL"));
     }
-    let http = crate::s3client::http_client()?;
-    // Go `containerClient.GetProperties`.
-    if let Some(credentials) = &credentials {
-        let mut target = reqwest::Url::parse(&endpoint).map_err(|_| Error::other("invalid Azure endpoint"))?;
-        let path = format!("{}/{}", target.path().trim_end_matches('/'), az.bucket);
-        target.set_path(&path);
-        let mut query = target.query().map(str::to_owned).unwrap_or_default();
-        if !query.is_empty() {
-            query.push('&');
-        }
-        query.push_str("restype=container");
-        target.set_query(Some(&query));
-        let request = async {
-            if credentials.is_bearer() && target.scheme() != "https" {
-                return Err(Error::other("Azure bearer credentials require HTTPS"));
-            }
-            let cred = credentials.load().await.map_err(|_| Error::other("cannot load Azure credentials"))?;
-            let mut request = http::Request::get(target.as_str())
-                .header("x-ms-version", "2022-11-02")
-                .body(Vec::<u8>::new())
-                .map_err(|_| Error::other("invalid Azure request"))?;
-            if !matches!(cred, tidb_azure_sdk::AzureStorageCredential::SharedAccessSignature(..)) {
-                request = cred.sign(request).await.map_err(|()| Error::other("Azure signing failed"))?;
-            }
-            let request = reqwest::Request::try_from(request).map_err(|_| Error::other("invalid Azure request"))?;
-            let response = http.execute(request).await.map_err(|_| Error::other("Azure container properties request failed"))?;
-            if !response.status().is_success() {
-                return Err(Error::other(format!("Azure container properties: HTTP {}", response.status().as_u16())));
-            }
-            Ok(())
-        };
-        RUNTIME.go_block_on(async {
-            tokio::pin!(request);
-            loop {
-                tokio::select! {
-                    result = &mut request => return result,
-                    () = tokio::time::sleep(Duration::from_millis(20)) => check_ctx(ctx)?,
-                }
-            }
-        })?;
+    // The SAS is sent as the endpoint's query; the data endpoint drops it
+    // and the signer appends it once.
+    let mut data_endpoint = reqwest::Url::parse(&endpoint).map_err(|_| Error::other("invalid Azure endpoint"))?;
+    if explicit_sas {
+        data_endpoint.set_query(None);
+    }
+    let azure_client = crate::azclient::AzureClient {
+        http: crate::s3client::http_client()?,
+        endpoint: data_endpoint.as_str().trim_end_matches('/').to_owned(),
+        container: az.bucket.clone(),
+        signer: tidb_azure_sdk::Signer(credentials),
+    };
+    if azure_client.signer.0.is_some() {
+        run_client(ctx, azure_client.get_container_properties())?;
     }
     let has_key = az.encryption_key.is_some();
     if (!az.encryption_scope.is_empty() || has_key) && !az.storage_class.is_empty() {
@@ -905,13 +954,6 @@ pub fn new_azure_blob_storage(ctx: &Context, az: &AzureBlobStorage, opts: &Optio
         "Hot" | "hot" => "Hot",
         other => other,
     };
-    // The SAS is sent as the endpoint's query; the data endpoint drops it
-    // and the transport's credential appends it once.
-    let mut data_endpoint = reqwest::Url::parse(&endpoint).map_err(|_| Error::other("invalid Azure endpoint"))?;
-    if explicit_sas {
-        data_endpoint.set_query(None);
-    }
-    let data_endpoint = data_endpoint.as_str().trim_end_matches('/').to_owned();
     let op = {
         let _guard = tidb_goruntime::proc::enter(RUNTIME.handle());
         // The transport authenticates every request; `opendal` signs none
@@ -919,7 +961,7 @@ pub fn new_azure_blob_storage(ctx: &Context, az: &AzureBlobStorage, opts: &Optio
         let mut builder = opendal::services::Azblob::default()
             .skip_signature()
             .container(&az.bucket)
-        .endpoint(&data_endpoint)
+        .endpoint(&azure_client.endpoint)
         .account_name(&account);
         if let Some(key) = &az.encryption_key {
             builder = builder
@@ -928,20 +970,16 @@ pub fn new_azure_blob_storage(ctx: &Context, az: &AzureBlobStorage, opts: &Optio
                 .encryption_key_sha256(&key.encryption_key_sha256);
         }
         let transport = crate::azclient::Transport {
-            sender: opendal_http_transport_reqwest::ReqwestTransport::new(http.clone()),
-            credentials: credentials.clone(),
+            client: tidb_azure_sdk::Transport {
+                sender: opendal_http_transport_reqwest::ReqwestTransport::new(azure_client.http.clone()),
+                signer: azure_client.signer.clone(),
+            },
             tier: tier.to_owned(),
             scope: az.encryption_scope.clone(),
         };
         opendal::Operator::new(builder)
             .map_err(|e| native_error(&e))?
             .with_context(opendal::OperationContext::new().with_http_transport(opendal::HttpTransporter::new(transport)))
-    };
-    let azure_client = crate::azclient::AzureClient {
-        http,
-        endpoint: data_endpoint,
-        container: az.bucket.clone(),
-        credentials,
     };
     let storage = CloudStorage {
         op,
@@ -956,17 +994,23 @@ pub fn new_azure_blob_storage(ctx: &Context, az: &AzureBlobStorage, opts: &Optio
     Ok(storage)
 }
 
-/// Go `s3like.CheckPermissions` over `s3Client` (and KS3's
-/// `permissionCheckFnKS3`), as `NewS3Storage` / `NewKS3Storage` run it: each
+/// The error code of a service's XML refusal, empty when it names none.
+pub(crate) fn service_error_code(body: &[u8]) -> String {
+    #[derive(serde::Deserialize)]
+    struct ServiceError {
+        #[serde(rename = "Code")]
+        code: String,
+    }
+    quick_xml::de::from_reader::<_, ServiceError>(body).map(|e| e.code).unwrap_or_default()
+}
+
+/// Go `s3like.CheckPermissions` over `s3Client` and OSS's client (and KS3's
+/// `permissionCheckFnKS3`), as the storages' constructors run it: each
 /// permission one request whose status decides, in the caller's order. Go's
 /// GCS and Azure storages check nothing.
-fn check_permissions(ctx: &Context, storage: &CloudStorage, perms: &[storeapi::Permission]) -> Result<()> {
-    let CloudClient::S3(client) = &storage.client else {
-        return Ok(());
-    };
+pub(crate) fn check_permissions(ctx: &Context, storage: &CloudStorage, perms: &[storeapi::Permission]) -> Result<()> {
     for perm in perms {
-        let result = client.check_permission(ctx, *perm, &storage.bucket_prefix, &storage.op);
-        result.map_err(|e| {
+        check_permission(ctx, storage, *perm).map_err(|e| {
             let message = if storage.flavor == Flavor::Ks3 {
                 format!("check permission {} failed due to {e}", perm.as_str())
             } else {
@@ -976,4 +1020,35 @@ fn check_permissions(ctx: &Context, storage: &CloudStorage, perms: &[storeapi::P
         })?;
     }
     Ok(())
+}
+
+/// Go `CheckBucketExistence`, `CheckListObjects` (one key under the prefix),
+/// `CheckGetObject` (a random key, `NoSuchKey` meaning the permission is
+/// there) and `CheckPutAndDeleteObject`.
+fn check_permission(ctx: &Context, storage: &CloudStorage, perm: storeapi::Permission) -> Result<()> {
+    use storeapi::Permission as P;
+    let key = storage.bucket_prefix.object_key(&format!("perm-check/{}", uuid::Uuid::new_v4()));
+    if matches!(perm, P::PutObject | P::PutAndDeleteObject) {
+        let key = protect_key(key);
+        let put = run(ctx, storage.op.write(&key, b"check".to_vec())).map(|_| ());
+        // Go deletes the probe even when the put failed.
+        let delete = run(ctx, storage.op.delete(&key));
+        return put.and(delete);
+    }
+    let prefix = storage.bucket_prefix.prefix_str();
+    let (status, body) = match &storage.client {
+        CloudClient::S3(client) => run_client(ctx, client.permission_request(perm, prefix, &key))?,
+        CloudClient::Oss(client) => {
+            run_client(ctx, crate::ossstore::permission_request(client, perm, prefix, &key))?
+        }
+        CloudClient::Gcs(_) | CloudClient::Azure(_) => return Ok(()),
+    };
+    if (200..300).contains(&status) {
+        return Ok(());
+    }
+    let code = service_error_code(&body);
+    if perm == P::GetObject && code == crate::s3client::NO_SUCH_KEY {
+        return Ok(());
+    }
+    Err(Error::other(if code.is_empty() { format!("HTTP {status}") } else { format!("{code}: HTTP {status}") }))
 }

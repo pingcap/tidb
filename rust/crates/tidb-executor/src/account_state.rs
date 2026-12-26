@@ -37,10 +37,8 @@ pub struct AccountState {
     pub privileges: Option<tidb_privilege::PrivilegeRegistry>,
     /// Whether privilege checks are skipped (an internal session).
     pub privilege_bypassed: bool,
-    /// Go `SessionVars.User`: the login identity.
-    pub login_user: Option<String>,
-    /// `CURRENT_USER()`, `user@host`.
-    pub current_user: Option<String>,
+    /// Go `SessionVars.User`.
+    pub user: Option<std::sync::Arc<tidb_parser::auth::UserIdentity>>,
     /// Go `SessionVars.ActiveRoles`.
     pub active_roles: Vec<tidb_privilege::Account>,
     /// Go `GetRestrictedSQLExecutor` for the `mysql.user` read.
@@ -48,9 +46,9 @@ pub struct AccountState {
 }
 
 impl AccountState {
-    /// The `CURRENT_USER()` identity split into user and host.
+    /// The account the login matched.
     fn current_identity(&self) -> Option<(&str, &str)> {
-        self.current_user.as_deref()?.split_once('@')
+        self.user.as_deref().map(tidb_parser::auth::UserIdentity::auth_account)
     }
 
     fn active_roles(&self) -> &[tidb_privilege::Account] {
@@ -77,10 +75,9 @@ impl AccountState {
             return Vec::new();
         };
         let identity = self
-            .login_user
+            .user
             .as_deref()
-            .and_then(|identity| identity.split_once('@'))
-            .map(|(user, host)| (user.to_owned(), host.to_owned()));
+            .map(|user| (user.username.clone(), user.hostname.clone()));
         // Go's `UserPrivilegesTable` deliberately calls the raw privilege
         // cache rather than the SkipWithGrant-aware manager wrapper. A
         // bypassed no-row identity therefore sees no account rows here; it

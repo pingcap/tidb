@@ -1371,7 +1371,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// simplifications of ordinary statements, even when policies exist on
     /// other tables.
     pub(crate) fn masking_enabled(&mut self, plans: &[&LogicalPlan]) -> Result<bool, PlanError> {
-        if self.ctx.in_restricted_sql() {
+        if self.ctx.in_restricted_sql() || self.source.known_without_masking_policies() {
             return Ok(false);
         }
         // References to one CTE share its seed plan: visit each plan only once.
@@ -1390,6 +1390,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// the caller pops.
     pub(crate) fn push_masking_outer_plan(&mut self, plan: &LogicalPlan) -> Result<(), PlanError> {
         let with_source = !self.ctx.in_restricted_sql()
+            && !self.source.known_without_masking_policies()
             && self.plan_has_masking_source(plan, &mut HashSet::new())?;
         self.masking_outer_plans.push(with_source.then(|| plan.clone()));
         Ok(())
@@ -1445,13 +1446,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         &mut self,
         tbl_info: &tidb_model::GoShared<tidb_model::TableInfo>,
     ) -> Result<bool, PlanError> {
-        let (table_id, column_ids): (i64, Vec<i64>) = {
-            let info = tbl_info.read();
-            (info.id, info.columns.iter_deref().map(|col| col.read().id).collect())
-        };
+        let table_id = tbl_info.read().id;
         if let Some(found) = self.masking_policy_tables.get(&table_id) {
             return Ok(*found);
         }
+        let column_ids: Vec<i64> = tbl_info.read().columns.iter_deref().map(|col| col.read().id).collect();
         let mut found = false;
         for column_id in column_ids {
             if self

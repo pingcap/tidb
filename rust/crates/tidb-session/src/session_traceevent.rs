@@ -67,6 +67,11 @@ impl Session {
         self.txn_statement_count.set(before + 1);
     }
 
+    /// Go `TxnCtx.StatementCount`.
+    pub(crate) fn txn_ctx_statement_count(&self) -> u64 {
+        self.txn_statement_count.get()
+    }
+
     /// The statement's ctx (Go `session.currentCtx`).
     fn trace_ctx(&self) -> TraceContext {
         self.statement_kv_context
@@ -132,7 +137,7 @@ impl Session {
         check_client_dump_trigger(&ctx, "dump_trigger.user_command.sql_digest", |config| {
             command_is(config, |command| command.sql_digest == digest)
         });
-        let user = self.vars.current_user.as_deref().map_or("", |user| user.rsplit_once('@').map_or(user, |(name, _)| name));
+        let user = self.vars.user.as_deref().map_or("", |user| user.username.as_str());
         if !user.is_empty() {
             check_client_dump_trigger(&ctx, "dump_trigger.user_command.by_user", |config| {
                 command_is(config, |command| command.by_user == user)
@@ -228,7 +233,7 @@ impl Session {
             return;
         }
         let fields = vec![
-            Field::new("duration", Value::Duration(i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX))),
+            Field::duration("duration", duration),
             Field::new("stmt_count", Value::U64(self.txn_statement_count.get())),
             Field::new("slow", Value::Bool(slow)),
             self.conn_id_field(),

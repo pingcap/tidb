@@ -21,7 +21,7 @@ use tidb_goruntime::sync::Mutex;
 
 use tikv_client::pd_http;
 
-use tidb_store_driver_txn::cluster_http::block_on_pd_http;
+use tidb_kv::driver::tikv_store::block_on_pd;
 
 /// Go `ScheduleManager`: manages schedule configs.
 pub trait ScheduleManager: Send + Sync + std::fmt::Debug {
@@ -56,11 +56,11 @@ impl PdScheduleManager {
 
 impl ScheduleManager for PdScheduleManager {
     fn get_schedule_config(&self) -> Result<HashMap<String, serde_json::Value>, String> {
-        block_on_pd_http(self.pd_http_client.get_schedule_config())
+        block_on_pd(self.pd_http_client.get_schedule_config())
     }
 
     fn set_schedule_config(&self, config: &HashMap<String, serde_json::Value>) -> Result<(), String> {
-        block_on_pd_http(self.pd_http_client.set_schedule_config(config))
+        block_on_pd(self.pd_http_client.set_schedule_config(config))
     }
 }
 

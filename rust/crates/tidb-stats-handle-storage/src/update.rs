@@ -80,6 +80,40 @@ pub struct DeltaUpdate {
     pub is_locked: bool,
 }
 
+/// Go `StatsMetaLockBucketWidth`: how many consecutive table IDs share one
+/// bucket lock key.
+pub const STATS_META_LOCK_BUCKET_WIDTH: i64 = 128;
+
+/// Go `statsMetaLockBucketBase`: the bucket keys lie below every real table
+/// ID, so no bucket key is a real row and all of them are in one region.
+const STATS_META_LOCK_BUCKET_BASE: i64 = -(1 << 50);
+
+/// Go `LockStatsMetaBuckets`: locks one `mysql.stats_meta` key for each bucket
+/// of table IDs. A delta dump takes these locks before any row lock, so dumps
+/// of the same tables wait for each other with no row locked and cannot
+/// deadlock. The caller is in a pessimistic transaction.
+pub fn lock_stats_meta_buckets<C: StatsSessionContext + ?Sized>(
+    sctx: &C,
+    table_ids: impl IntoIterator<Item = i64>,
+) -> Result<(), SqlExecError> {
+    let mut seen = std::collections::HashSet::new();
+    let keys: Vec<String> = table_ids
+        .into_iter()
+        .map(|id| STATS_META_LOCK_BUCKET_BASE - id / STATS_META_LOCK_BUCKET_WIDTH)
+        .filter(|key| seen.insert(*key))
+        .map(|key| key.to_string())
+        .collect();
+    if keys.is_empty() {
+        return Ok(());
+    }
+    exec_rows(
+        sctx,
+        &format!("select table_id from mysql.stats_meta where table_id in ({}) for update", keys.join(",")),
+        &[],
+    )?;
+    Ok(())
+}
+
 /// Go `UpdateStatsMeta`: each locked table's delta stashed in
 /// `mysql.stats_table_locked`, each other table's applied to
 /// `mysql.stats_meta` at `start_ts`, after locking the rows they touch.

@@ -57,6 +57,8 @@ fn test_mview_refresh_source_info_lifecycle() {
 
 #[test]
 fn test_create_materialized_view_validation_coverage() {
+    // Go's test binaries leave `TiDBStrictIntegerDisplayWidth` off.
+    tidb_datatype::set_strict_integer_display_width(false);
     tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &["set time_zone = '+08:00'", "create table t_mv_validation (a int not null, b int not null)"]);
@@ -239,6 +241,8 @@ fn test_create_materialized_view_column_flags() {
 
 #[test]
 fn test_materialized_view_comment_length() {
+    // Go's test binaries leave `TiDBStrictIntegerDisplayWidth` off.
+    tidb_datatype::set_strict_integer_display_width(false);
     tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[

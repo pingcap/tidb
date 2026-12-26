@@ -30,7 +30,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use tidb_datatype::{ConversionFlags, Datum, FieldType, FieldTypeCode, SessionTimeZone};
+use tidb_datatype::{ConversionFlags, Datum, FieldType, SessionTimeZone};
 
 use super::{is_column_writable, TableCommon, KvTableError, TableHandle};
 use tidb_kv::storage::TableStorage;
@@ -183,7 +183,9 @@ impl TableCommon {
                     }
                 },
             };
-            if changing.code() == FieldTypeCode::String && datum_text(&value) != datum_text(data) {
+            // Even strict casts can trim trailing spaces without an error, but
+            // the row encoder stores the original value.
+            if changing.code().is_type_char() && datum_text(&value) != datum_text(data) {
                 return Err(KvTableError::Mysql(tidb_terror::MysqlError::unknown(
                     "data truncation error during modify column",
                 )));

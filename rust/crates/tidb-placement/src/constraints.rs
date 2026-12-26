@@ -14,8 +14,6 @@
 
 //! Go `constraints.go`: sets of label constraints and their fingerprint.
 
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine as _;
 use sha2::{Digest as _, Sha256};
 
 use crate::constraint::{
@@ -166,7 +164,7 @@ pub fn constraints_finger_print(constraints: &[LabelConstraint]) -> String {
     let hash = Sha256::digest(combined_constraints.as_bytes());
 
     // Encode the hash as a base64 string.
-    STANDARD.encode(hash)
+    tidb_goruntime::go_base64::encode_to_string(&hash)
 }
 
 /// Go `constraintToString`.

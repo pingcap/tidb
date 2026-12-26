@@ -1,0 +1,388 @@
+## auto_inc_to_auto_random_cache_0_add_column
+use test;
+set @@tidb_allow_remove_auto_inc = true;
+drop table if exists t;
+create table t (id bigint primary key clustered auto_increment, v int);
+insert into t(v) values (1), (2);
+insert into t values (100, 3);
+alter table t modify column id bigint auto_random(5), add column x int;
+insert into t(v) values (4);
+select (id & 288230376151711743) > 100 from t where v = 4;
+=> ROWS 1
+insert into t(v) values (5);
+select count(*) from t;
+=> ROWS 5
+admin check table t;
+drop table t;
+## auto_inc_to_auto_random_cache_0_add_index_first
+use test;
+set @@tidb_allow_remove_auto_inc = true;
+drop table if exists t;
+create table t (id bigint primary key clustered auto_increment, v int);
+insert into t(v) values (1), (2);
+insert into t values (100, 3);
+alter table t add index idx_v(v), modify column id bigint auto_random(5);
+insert into t(v) values (4);
+select (id & 288230376151711743) > 100 from t where v = 4;
+=> ROWS 1
+insert into t(v) values (5);
+select count(*) from t;
+=> ROWS 5
+admin check table t;
+drop table t;
+## auto_inc_to_auto_random_cache_1_add_column
+use test;
+set @@tidb_allow_remove_auto_inc = true;
+drop table if exists t;
+create table t (id bigint primary key clustered auto_increment, v int) auto_id_cache=1;
+insert into t(v) values (1), (2);
+insert into t values (100, 3);
+alter table t modify column id bigint auto_random(5), add column x int;
+insert into t(v) values (4);
+select (id & 288230376151711743) > 100 from t where v = 4;
+=> ROWS 1
+insert into t(v) values (5);
+select count(*) from t;
+=> ROWS 5
+admin check table t;
+drop table t;
+## auto_inc_to_auto_random_cache_1_add_index_first
+use test;
+set @@tidb_allow_remove_auto_inc = true;
+drop table if exists t;
+create table t (id bigint primary key clustered auto_increment, v int) auto_id_cache=1;
+insert into t(v) values (1), (2);
+insert into t values (100, 3);
+alter table t add index idx_v(v), modify column id bigint auto_random(5);
+insert into t(v) values (4);
+select (id & 288230376151711743) > 100 from t where v = 4;
+=> ROWS 1
+insert into t(v) values (5);
+select count(*) from t;
+=> ROWS 5
+admin check table t;
+drop table t;
+## dual_allocator_rebase_multi_schema_cache_0
+use test;
+drop table if exists t;
+create table t (a bigint primary key clustered auto_random(5), b int auto_increment unique);
+insert into t values ();
+select a & 288230376151711743, b from t;
+=> ROWS 1|1
+alter table t auto_increment = 3000000, add column x int;
+insert into t(x) values (10);
+select a & 288230376151711743, b from t where x = 10;
+=> ROWS 2|3000000
+admin check table t;
+drop table t;
+## dual_allocator_rebase_multi_schema_cache_1
+use test;
+drop table if exists t;
+create table t (a bigint primary key clustered auto_random(5), b int auto_increment unique) auto_id_cache=1;
+insert into t values ();
+select a & 288230376151711743, b from t;
+=> ROWS 1|1
+alter table t auto_increment = 3000000, add column x int;
+insert into t(x) values (10);
+select a & 288230376151711743, b from t where x = 10;
+=> ROWS 2|3000000
+admin check table t;
+drop table t;
+## auto_random_rebase_and_cache_modify
+use test;
+drop table if exists t1, t2;
+create table t1 (a bigint primary key clustered auto_random(5), b int auto_increment unique) auto_id_cache=1;
+insert into t1 values ();
+alter table t1 auto_random_base = 3000000;
+insert into t1 values ();
+select max(a & 288230376151711743), max(b) from t1;
+=> ROWS 3000000|2
+create table t2 (a bigint primary key clustered auto_random(5)) auto_id_cache=100;
+insert into t2 values ();
+alter table t2 auto_id_cache = 5;
+insert into t2 values ();
+select a & 288230376151711743 from t2 order by a & 288230376151711743;
+=> ROWS 1;101
+show table t2 next_row_id;
+=> ROWS test|t2|a|106|AUTO_RANDOM
+admin check table t1;
+admin check table t2;
+drop table t1, t2;
+## auto_id_cache_change_drops_the_reserved_ids
+use test;
+create table t3 (a bigint primary key clustered auto_increment, v int) auto_id_cache=100;
+insert into t3(v) values (1);
+alter table t3 auto_id_cache = 5;
+insert into t3(v) values (2);
+select * from t3 order by a;
+=> ROWS 1|1;101|2
+show table t3 next_row_id;
+=> ROWS test|t3|a|106|_TIDB_ROWID
+create table t4 (v int) auto_id_cache=100;
+insert into t4 values (1);
+alter table t4 auto_id_cache = 5, add column w int;
+=> ERR 8200 Unsupported multi schema change for modify auto id cache
+insert into t4(v) values (2);
+select _tidb_rowid, v from t4 order by v;
+=> ROWS 1|1;2|2
+show table t4 next_row_id;
+=> ROWS test|t4|_tidb_rowid|101|_TIDB_ROWID
+drop table t3, t4;
+## narrow_auto_inc_signedness_preserves_cache
+use test;
+drop table if exists t;
+create table t (id int primary key clustered, b tinyint auto_increment unique) auto_id_cache=300;
+insert into t(id) values (1);
+alter table t modify column b tinyint unsigned auto_increment;
+insert into t(id) values (2);
+select id, b from t order by id;
+=> ROWS 1|1;2|2
+admin check table t;
+drop table t;
+## remove_large_unsigned_auto_inc_keeps_rowid_working
+use test;
+set @@tidb_allow_remove_auto_inc = true;
+drop table if exists t;
+create table t (a bigint unsigned auto_increment unique);
+alter table t auto_increment = 12345678901234567890;
+insert into t values ();
+alter table t modify column a bigint unsigned not null;
+insert into t values (7);
+select a from t order by a;
+=> ROWS 7;12345678901234567890
+admin check table t;
+drop table t;
+## auto_id_cache_to_the_same_value
+use test;
+create table t5 (a bigint primary key clustered auto_increment, v int) auto_id_cache=100;
+insert into t5(v) values (1);
+alter table t5 auto_id_cache = 100;
+insert into t5(v) values (2);
+select * from t5 order by a;
+=> ROWS 1|1;101|2
+create table t6 (a bigint primary key clustered auto_random(5)) auto_id_cache=100;
+insert into t6 values ();
+alter table t6 auto_id_cache = 100;
+insert into t6 values ();
+select a & 288230376151711743 from t6 order by a & 288230376151711743;
+=> ROWS 1;101
+create table t7 (v int) auto_id_cache=100;
+insert into t7 values (1);
+alter table t7 auto_id_cache = 100;
+insert into t7 values (2);
+select _tidb_rowid, v from t7 order by v;
+=> ROWS 1|1;101|2
+drop table t5, t6, t7;
+## modify_column_padding
+use test;
+create table pd0 (c tinytext);
+insert into pd0 values ('a ');
+alter table pd0 modify c char(255);
+insert into pd0 values ('a ');
+select hex(c) from pd0;
+=> ROWS 61;61
+admin check table pd0;
+create table pd1 (c tinyblob);
+insert into pd1 values ('a');
+alter table pd1 modify c binary(255);
+insert into pd1 values ('a');
+select hex(c) from pd1;
+=> ROWS 610000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000;610000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+admin check table pd1;
+create table pd2 (c binary(4));
+insert into pd2 values ('a');
+alter table pd2 modify c binary(4);
+insert into pd2 values ('a');
+select hex(c) from pd2;
+=> ROWS 61000000;61000000
+admin check table pd2;
+create table pd3 (c varbinary(4));
+insert into pd3 values ('a');
+alter table pd3 modify c binary(4);
+insert into pd3 values ('a');
+select hex(c) from pd3;
+=> ROWS 61000000;61000000
+admin check table pd3;
+create table pd4 (c varchar(10));
+insert into pd4 values ('a ');
+alter table pd4 modify c char(10);
+insert into pd4 values ('a ');
+select hex(c) from pd4;
+=> ROWS 61;61
+admin check table pd4;
+create table pd5 (c char(5));
+insert into pd5 values ('a');
+alter table pd5 modify c binary(5);
+insert into pd5 values ('a');
+select hex(c) from pd5;
+=> ROWS 6100000000;6100000000
+admin check table pd5;
+create table pd6 (c tinyblob);
+insert into pd6 values ('a');
+alter table pd6 modify c varbinary(300);
+insert into pd6 values ('a');
+select hex(c) from pd6;
+=> ROWS 61;61
+admin check table pd6;
+create table pd7 (c varbinary(4));
+insert into pd7 values ('a ');
+alter table pd7 modify c tinytext;
+insert into pd7 values ('a ');
+select hex(c) from pd7;
+=> ROWS 6120;6120
+admin check table pd7;
+## modify_column_float_scale
+use test;
+create table fd (v double(5,2));
+insert into fd values (123.45);
+alter table fd modify v double(5,4);
+=> ERR 1690 DOUBLE value is out of range in ''
+select v from fd;
+=> ROWS 123.45
+alter table fd modify v double(7,4);
+select v from fd;
+=> ROWS 123.45
+update fd set v = 9.99;
+alter table fd modify v double(5,4);
+select v from fd;
+=> ROWS 9.99
+create table fe (v float(5,2), key(v));
+insert into fe values (1.25);
+alter table fe modify v float(6,4);
+select v from fe;
+=> ROWS 1.25
+alter table fe modify v float;
+select v from fe;
+=> ROWS 1.25
+alter table fe modify v float(25,2);
+select v from fe;
+=> ROWS 1.25
+create table ff (v double);
+insert into ff values (123.456);
+alter table ff modify v double(25,2);
+select v from ff;
+=> ROWS 123.46
+admin check table fe;
+## modify_column_origin_defaults
+use test;
+create table od0 (id int primary key);
+insert into od0 values (1);
+alter table od0 add column c char(10) collate utf8mb4_bin default 'saved ';
+insert into od0 values (2, 'saved ');
+alter table od0 add index idx(c);
+alter table od0 modify column c varchar(20) collate utf8mb4_bin default 'future';
+select id, hex(c) from od0 force index(idx) order by id;
+=> ROWS 1|7361766564;2|7361766564
+select id, hex(c) from od0 ignore index(idx) order by id;
+=> ROWS 1|7361766564;2|7361766564
+insert into od0 (id) values (3);
+select c from od0 where id=3;
+=> ROWS future
+admin check table od0;
+create table od1 (id int primary key);
+insert into od1 values (1);
+alter table od1 add column c char(10) collate utf8mb4_bin default 'saved ';
+insert into od1 values (2, 'saved ');
+alter table od1 modify column c tinytext collate utf8mb4_bin;
+select id, hex(c) from od1 order by id;
+=> ROWS 1|7361766564;2|7361766564
+admin check table od1;
+create table od2 (id int primary key);
+insert into od2 values (1);
+alter table od2 add column c binary(8) default 'saved ';
+insert into od2 values (2, 'saved ');
+alter table od2 add index idx(c);
+alter table od2 modify column c varbinary(10) default 'future';
+select id, hex(c) from od2 force index(idx) order by id;
+=> ROWS 1|7361766564200000;2|7361766564200000
+select id, hex(c) from od2 ignore index(idx) order by id;
+=> ROWS 1|7361766564200000;2|7361766564200000
+insert into od2 (id) values (3);
+select c from od2 where id=3;
+=> ROWS future
+admin check table od2;
+create table od3 (id int primary key);
+insert into od3 values (1);
+alter table od3 add column c varchar(10) default 'saved ';
+insert into od3 values (2, 'saved ');
+alter table od3 add index idx(c);
+alter table od3 modify column c char(10) default 'future';
+select id, hex(c) from od3 force index(idx) order by id;
+=> ROWS 1|7361766564;2|7361766564
+select id, hex(c) from od3 ignore index(idx) order by id;
+=> ROWS 1|7361766564;2|7361766564
+insert into od3 (id) values (3);
+select c from od3 where id=3;
+=> ROWS future
+admin check table od3;
+create table od4 (id int primary key);
+insert into od4 values (1);
+alter table od4 add column c varbinary(8) default 'saved ';
+insert into od4 values (2, 'saved ');
+alter table od4 add index idx(c);
+alter table od4 modify column c binary(8) default 'future';
+select id, hex(c) from od4 force index(idx) order by id;
+=> ROWS 1|7361766564200000;2|7361766564200000
+select id, hex(c) from od4 ignore index(idx) order by id;
+=> ROWS 1|7361766564200000;2|7361766564200000
+insert into od4 (id) values (3);
+select hex(c) from od4 where id=3;
+=> ROWS 6675747572650000
+admin check table od4;
+create table od5 (id int primary key);
+insert into od5 values (1);
+alter table od5 add column c varchar(10) default 'saved ';
+insert into od5 values (2, 'saved ');
+alter table od5 modify column c varchar(6);
+select id, hex(c) from od5 order by id;
+=> ROWS 1|736176656420;2|736176656420
+admin check table od5;
+## modify_column_to_zero_length
+use test;
+create table zl0 (id int primary key);
+insert into zl0 values (1);
+alter table zl0 add c char(4) default 'a';
+insert into zl0 values (2, 'a');
+alter table zl0 modify c char(0);
+=> ERR 1265 Data truncated for column 'c', value is 'a'
+select id, hex(c) from zl0 order by id;
+=> ROWS 1|61;2|61
+create table zl1 (id int primary key);
+insert into zl1 values (1);
+alter table zl1 add c char(4) default 'a';
+insert into zl1 values (2, 'a');
+alter table zl1 modify c varchar(0);
+=> ERR 1265 Data truncated for column 'c', value is 'a'
+select id, hex(c) from zl1 order by id;
+=> ROWS 1|61;2|61
+create table zl2 (id int primary key);
+insert into zl2 values (1);
+alter table zl2 add c varchar(4) default 'a';
+insert into zl2 values (2, 'a');
+alter table zl2 modify c varchar(0);
+=> ERR 1265 Data truncated for column 'c', value is 'a'
+select id, hex(c) from zl2 order by id;
+=> ROWS 1|61;2|61
+create table zl3 (id int primary key);
+insert into zl3 values (1);
+alter table zl3 add c binary(4) default 'aaaa';
+insert into zl3 values (2, 'aaaa');
+alter table zl3 modify c varbinary(0);
+=> ERR 1265 Data truncated for column 'c', value is 'aaaa'
+select id, hex(c) from zl3 order by id;
+=> ROWS 1|61616161;2|61616161
+create table zl4 (id int primary key);
+insert into zl4 values (1);
+alter table zl4 add c varbinary(4) default 'a';
+insert into zl4 values (2, 'a');
+alter table zl4 modify c varbinary(0);
+=> ERR 1265 Data truncated for column 'c', value is 'a'
+select id, hex(c) from zl4 order by id;
+=> ROWS 1|61;2|61
+create table zl9 (id int primary key);
+insert into zl9 values (1);
+alter table zl9 add c varchar(4) default '';
+insert into zl9 values (2, ''), (3, null);
+alter table zl9 modify c varchar(0);
+select id, length(c) from zl9 order by id;
+=> ROWS 1|0;2|0;3|NULL

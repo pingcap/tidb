@@ -114,6 +114,7 @@ pub struct StatementVarSnapshot {
     enable_skew_distinct_agg: bool,
     max_execution_time_ms: u64,
     constraint_check_in_place: bool,
+    cartesian_join_order_threshold: f64,
     index_join_max_scan_rows_ratio: f64,
     allow_projection_push_down: bool,
     allow_distinct_agg_push_down: bool,
@@ -137,8 +138,9 @@ pub struct StatementVarSnapshot {
     max_allowed_packet: u64,
     group_concat_max_len: u64,
     /// Go `SessionVars.MetricSchemaStep` and `MetricSchemaRangeDuration`.
-    metric_schema_step: i64,
-    metric_schema_range_duration: i64,
+    metric_schema: (i64, i64),
+    /// Go `SessionVars.MemoryDebugModeMinHeapInUse` and `MemoryDebugModeAlarmRatio`.
+    memory_debug_mode: (i64, i64),
     enable_parallel_apply: bool,
     /// Go `SessionVars.EnableChunkRPC` (`tidb_enable_chunk_rpc`).
     enable_chunk_rpc: bool,
@@ -754,39 +756,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// 654320955ns, which is why the truncating readers report `.654320`
     /// while the rounding ones report `.654321`.
     fn statement_clock(&self, zone: &crate::SessionTimeZone) -> (i64, u32, i32) {
-        use crate::SessionTimeZone;
-        let pinned = self.read_statement_vars(|vars| vars.timestamp);
-        let utc = chrono::Utc::now();
-        let (seconds, nanos) = match pinned {
-            #[expect(clippy::cast_possible_truncation, reason = "Go's int64(seconds)")]
-            #[expect(clippy::cast_sign_loss, reason = "@@timestamp's MinValue is 0")]
-            Some(timestamp) => (
-                timestamp.trunc() as i64,
-                (timestamp.fract() * 1e9) as u32 % 1_000_000_000,
-            ),
-            None => (utc.timestamp(), utc.timestamp_subsec_nanos()),
-        };
-        let offset = match zone {
-            SessionTimeZone::Local => {
-                use chrono::TimeZone;
-                let at = chrono::DateTime::from_timestamp(seconds, nanos)
-                    .unwrap_or(utc)
-                    .naive_utc();
-                chrono::Offset::fix(&chrono::Local.offset_from_utc_datetime(&at)).local_minus_utc()
-            }
-            SessionTimeZone::Fixed { offset_secs, .. } => *offset_secs,
-            SessionTimeZone::Named(zone) => {
-                use chrono::TimeZone;
-                // A named zone's offset is a property of the INSTANT (DST), so
-                // it has to be taken at the statement's own instant -- the
-                // pinned one when `@@timestamp` fixes the clock.
-                let at = chrono::DateTime::from_timestamp(seconds, nanos)
-                    .unwrap_or(utc)
-                    .naive_utc();
-                chrono::Offset::fix(&zone.offset_from_utc_datetime(&at)).local_minus_utc()
-            }
-        };
-        (seconds, nanos, offset)
+        tidb_tblctx::resolve_statement_clock(self.read_statement_vars(|vars| vars.timestamp), zone)
     }
 
     /// The evaluation context for one statement, which is Go's
@@ -853,14 +823,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// is this session's, which is the whole point: a front end must not lex
     /// with a mode of its own.
     fn parse_statement(&self, sql: &str) -> Result<tidb_ast::Stmt, DriverError> {
-        let started = std::time::Instant::now();
-        let stmt = self.parse(sql);
-        // Go observes the parse histogram only after a successful parse
-        // (`session.Parse` returns on the error path before observing).
-        if stmt.is_ok() {
-            self.observe_parse_duration(started.elapsed().as_secs_f64(), false);
-        }
-        stmt
+        self.parse(sql)
     }
 
     /// Parses `sql` with the session's parser configuration.
@@ -1066,17 +1029,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// hands DDL a finished definition.
     fn resolve_cluster_view(
         &mut self,
-        sql: &str,
-    ) -> Result<Option<(String, String, bool, crate::ViewDef)>, DriverError> {
-        let stmt = self.parse(sql)?;
-        self.resolve_cluster_view_parsed(&stmt)
-    }
-
-    /// [`Self::resolve_cluster_view`] over an already-parsed statement.
-    fn resolve_cluster_view_parsed(
-        &mut self,
         stmt: &tidb_ast::Stmt,
-    ) -> Result<Option<(String, String, bool, crate::ViewDef)>, DriverError> {
+    ) -> Result<Option<(String, bool, tidb_model::TableInfo)>, DriverError> {
         let tidb_ast::Stmt::Ddl(ddl) = stmt else {
             return Ok(None);
         };
@@ -1095,10 +1049,10 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         let current_db = self.session_vars().current_db.clone();
         let ctx = self.statement_context(false);
         let or_replace = create.or_replace;
-        let (database, name, view) = self.with_catalog_mut(|catalog| {
+        let (database, info) = self.with_catalog_retrieving(&ctx, |catalog| {
             crate::resolve_view_definition(&create, catalog, &current_db, &ctx)
         })?;
-        Ok(Some((database, name, or_replace, view)))
+        Ok(Some((database, or_replace, info)))
     }
 
     /// Go `DDLExec.executeCreateView` preprocesses the view's SELECT as a
@@ -1381,6 +1335,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             enable_skew_distinct_agg: self.session_vars().enable_skew_distinct_agg(),
             max_execution_time_ms: self.session_vars().max_execution_time(),
             constraint_check_in_place: self.session_vars().constraint_check_in_place(),
+            cartesian_join_order_threshold: self.session_vars().cartesian_join_order_threshold(),
             index_join_max_scan_rows_ratio: self.session_vars().index_join_max_scan_rows_ratio(),
             allow_projection_push_down: self.session_vars().allow_projection_push_down(),
             allow_distinct_agg_push_down: self.session_vars().allow_distinct_agg_push_down(),
@@ -1415,8 +1370,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             group_concat_max_len: self
                 .session_vars()
                 .group_concat_max_len(),
-            metric_schema_step: self.session_vars().metric_schema_step(),
-            metric_schema_range_duration: self.session_vars().metric_schema_range_duration(),
+            metric_schema: (self.session_vars().metric_schema_step(), self.session_vars().metric_schema_range_duration()),
+            memory_debug_mode: self.session_vars().memory_debug_mode(),
             enable_parallel_apply: self.session_vars().enable_parallel_apply(),
             enable_chunk_rpc: self
                 .session_vars()
@@ -1546,14 +1501,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                         |value| tidb_vardef::option_values::tidb_opt_on(&value),
                     )
             },
-            foreign_key_checks: {
-                static IDX: tidb_variable::sysvar::StaticSysVarIndex =
-                    tidb_variable::sysvar::StaticSysVarIndex::new("foreign_key_checks");
-                !matches!(
-                    self.session_vars().system_value_at(IDX.get()).as_deref(),
-                    Ok("OFF") | Ok("off") | Ok("0")
-                )
-            },
+            foreign_key_checks: self.session_vars().foreign_key_checks(),
             allow_remove_auto_inc: {
                 static IDX: tidb_variable::sysvar::StaticSysVarIndex =
                     tidb_variable::sysvar::StaticSysVarIndex::new("tidb_allow_remove_auto_inc");
@@ -1710,7 +1658,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .with_pipelined_window_exec(snapshot.enable_pipelined_window_exec)
                 .with_max_allowed_packet(snapshot.max_allowed_packet)
                 .with_group_concat_max_len(snapshot.group_concat_max_len)
-                .with_metric_schema(((snapshot.metric_schema_step, snapshot.metric_schema_range_duration)).0, ((snapshot.metric_schema_step, snapshot.metric_schema_range_duration)).1)
+                .with_metric_schema(snapshot.metric_schema)
+                .with_memory_debug_mode(snapshot.memory_debug_mode)
                 .with_apply_cache_capacity(apply_cache_capacity)
                 .with_parallel_apply(snapshot.enable_parallel_apply)
                 .with_enable_chunk_rpc(snapshot.enable_chunk_rpc)
@@ -2154,6 +2103,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_mview_maintenance(vars.in_mview_maintenance, vars.restricted_sql)
                     .with_resource_group_runtime_state(resource_controller)
                     .with_ru_version_provider(self.ru_version_provider())
+                    .with_internal_sql_scan_user_table(vars.internal_sql_scan_user_table)
+                    .with_cartesian_join_order_threshold(snapshot.cartesian_join_order_threshold)
                     .with_request_source(session_request_source(vars))
                     .with_kv_exec_counter(self.statement_kv_exec_counter())
                     .with_keys_read(crate::KeysReadBudget::new(
@@ -2165,9 +2116,9 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_primary_key_required(!vars.restricted_sql && snapshot.primary_key_required)
                     // The session's identity.
                     .with_current_db(current_db)
-                    .with_user(vars.current_user.as_ref(), vars.login_user.as_ref())
-                    .with_connection_info(vars.connection_info.as_ref(), &vars.auth_plugin)
-                    .with_active_roles(vars.current_user.as_ref().map(|_| &vars.active_roles))
+                    .with_user(vars.user.as_ref())
+                    .with_connection_info(vars.connection_info.as_ref())
+                    .with_active_roles(vars.user.as_ref().map(|_| &vars.active_roles))
                     .with_connection_id(vars.connection_id)
                     .with_user_vars(self.user_vars())
                     .with_readonly_user_vars(self.readonly_user_vars_ref())
@@ -2184,7 +2135,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_in_transaction(in_multi_statement_txn)
                     .with_txn_is_explicit(self.server_status_in_trans())
                     .with_optimistic_transaction(in_multi_statement_txn && !txn_mode_is_pessimistic)
-                    .with_table_delta(Arc::clone(self.transaction_table_delta_ref()))
+                    .with_txn_writes(Arc::clone(self.txn_writes_ref()))
                     .with_rc_check_ts(self.stmt_rc_check_ts())
                     .with_txn_plan_advisor(self.txn_plan_advisor())
                     // The optimizer.
@@ -2262,10 +2213,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         context
     }
 
-    /// Go `SessionVars.ForeignKeyChecks`, read off `@@foreign_key_checks`.
-    /// The registry stores a boolean as `ON`/`OFF`, and an unreadable value
-    /// falls back to the ON default rather than silently disabling the
-    /// checks.
+    /// Go `SessionVars.ForeignKeyChecks`, the session's typed field.
     fn foreign_key_checks(&self) -> bool {
         self.read_statement_vars(|vars| vars.extra.foreign_key_checks)
     }
@@ -2690,7 +2638,7 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn rand_ref(&self) -> &Arc<MysqlRng>;
     /// Go `session.BuiltinFunctionUsageInc`, as the statement's plan context
     /// calls it.
-    fn builtin_function_usage_inc_fn(&self) -> Arc<dyn Fn(&str) + Send + Sync>;
+    fn builtin_function_usage_inc_fn(&self) -> Arc<dyn Fn(&'static str) + Send + Sync>;
     /// Go `SessionVars` / `StmtCtx` state `rand`, mutably.
     fn rand_mut(&mut self) -> &mut Arc<MysqlRng>;
     /// Go `SessionVars` / `StmtCtx` state `retry_auto_ids`, read.
@@ -2779,10 +2727,10 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn stmt_hints_ref(&self) -> &tidb_hint::StmtHints;
     /// Go `SessionVars` / `StmtCtx` state `stmt_hints`, mutably.
     fn stmt_hints_mut(&mut self) -> &mut tidb_hint::StmtHints;
-    /// Go `SessionVars` / `StmtCtx` state `transaction_table_delta`, read.
-    fn transaction_table_delta_ref(&self) -> &std::sync::Arc<tidb_variable::table_delta::TableDeltaMap>;
-    /// Go `SessionVars` / `StmtCtx` state `transaction_table_delta`, mutably.
-    fn transaction_table_delta_mut(&mut self) -> &mut std::sync::Arc<tidb_variable::table_delta::TableDeltaMap>;
+    /// Go `SessionVars` / `StmtCtx` state `txn_writes`, read.
+    fn txn_writes_ref(&self) -> &std::sync::Arc<tidb_variable::table_delta::TxnWrites>;
+    /// Go `SessionVars` / `StmtCtx` state `txn_writes`, mutably.
+    fn txn_writes_mut(&mut self) -> &mut std::sync::Arc<tidb_variable::table_delta::TxnWrites>;
     /// Whether a transaction is open (Go `SessionVars.InTxn`, the wire's
     /// `SERVER_STATUS_IN_TRANS`).
     fn in_transaction(&self) -> bool;
@@ -2820,6 +2768,14 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
         &mut self,
         body: impl FnOnce(&mut crate::SessionExtendedInfoSchema) -> Result<T, DriverError>,
     ) -> Result<T, DriverError>;
+    /// Runs `attempt` over the statement's catalog, answering the memory
+    /// tables it asks for (Go's `MemTableReaderExec` retrievers) and
+    /// retrying.
+    fn with_catalog_retrieving<T>(
+        &mut self,
+        ctx: &crate::StmtContext,
+        attempt: impl FnMut(&mut crate::SessionExtendedInfoSchema) -> Result<T, DriverError>,
+    ) -> Result<T, DriverError>;
     /// Session primitive.
     fn statement_txn_mode(&self) -> tidb_vardef::txn_mode::SessionTxnMode;
     /// Whether the open transaction is a stale read (Go `TxnCtx.IsStaleness`).
@@ -2844,11 +2800,6 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// Go `StmtCtx.ExecDetails` of the running statement, `None` outside a
     /// recorded one.
     fn statement_exec_details(&self) -> Option<Arc<tidb_execdetails::exec_details::SyncExecDetails>>;
-    /// Go `SessionVars.ChooseMppVersion()`: `mpp_version`, the newest when
-    /// unspecified.
-    fn choose_mpp_version(&self) -> tidb_kv::MppVersion {
-        choose_mpp_version_live(self.session_vars())
-    }
 
     /// Go `ChooseMppExchangeCompressionMode()` when `ChooseMppVersion()` is
     /// at least `MppVersionV1` (an unspecified version is the newest), the
@@ -2943,8 +2894,6 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn current_resource_group(&self) -> &str;
     /// Session primitive.
     fn breakpoint_notify_func(&self) -> Option<Arc<dyn Fn(String) + Send + Sync + 'static>>;
-    /// Go `session.ExecuteStmt`'s parse observation (`session.go:2611`).
-    fn observe_parse_duration(&self, seconds: f64, internal: bool);
 }
 
 /// An adapter over `update_col_stats_usage`: Go `session.UpdateColStatsUsage` over the session's collector: every

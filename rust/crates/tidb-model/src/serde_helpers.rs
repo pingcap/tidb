@@ -15,7 +15,7 @@
 //! Serde adapters that reproduce `encoding/json` semantics for the meta model.
 //!
 //! Go marshals a nil slice or nil map as `null`. Fresh derived Rust values use
-//! [`null_default`] where an owned field needs Go's zero value, while the
+//! [`tidb_goruntime::go_json::null_as_default`] where an owned field needs Go's zero value, while the
 //! receiver-mutating job/backfill codecs use the seeds here to preserve Go's
 //! distinct null rules for scalars, pointers, slices, and maps.
 
@@ -292,7 +292,8 @@ impl<T: Serialize> Serialize for GoPointerSlice<T> {
     }
 }
 
-pub(crate) struct RawObjectMembers<'de>(pub(crate) Vec<(String, &'de RawValue)>);
+/// A JSON object's members in the order of the text.
+pub struct RawObjectMembers<'de>(pub Vec<(String, &'de RawValue)>);
 
 pub(crate) struct RawArrayMembers<'de>(pub(crate) Vec<&'de RawValue>);
 
@@ -1513,25 +1514,6 @@ where
 pub mod go_bytes {
     use serde::{Deserialize, Deserializer, Serializer};
 
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-    fn encode(bytes: &[u8]) -> String {
-        let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
-        for chunk in bytes.chunks(3) {
-            let second = *chunk.get(1).unwrap_or(&0);
-            let third = *chunk.get(2).unwrap_or(&0);
-            let value = (u32::from(chunk[0]) << 16) | (u32::from(second) << 8) | u32::from(third);
-            for position in 0..4 {
-                if position <= chunk.len() {
-                    output.push(ALPHABET[((value >> (18 - 6 * position)) & 0x3f) as usize] as char);
-                } else {
-                    output.push('=');
-                }
-            }
-        }
-        output
-    }
-
     pub(crate) fn decode_with_capacity<E: serde::de::Error>(
         text: &str,
     ) -> Result<(Vec<u8>, usize), E> {
@@ -1541,47 +1523,7 @@ pub mod go_bytes {
         // before decoding, so CR/LF and padding affect the observable slice
         // capacity even though they do not contribute output bytes.
         let decoded_capacity = text.len() / 4 * 3;
-        let compact: Vec<u8> = text
-            .bytes()
-            .filter(|byte| !matches!(byte, b'\r' | b'\n'))
-            .collect();
-        if !compact.len().is_multiple_of(4) {
-            return Err(E::custom("illegal base64 data"));
-        }
-
-        let mut output = Vec::with_capacity(compact.len() / 4 * 3);
-        let quartet_count = compact.len() / 4;
-        for (quartet_index, quartet) in compact.chunks_exact(4).enumerate() {
-            let is_last = quartet_index + 1 == quartet_count;
-            let value = |byte| {
-                ALPHABET
-                    .iter()
-                    .position(|candidate| *candidate == byte)
-                    .map(|position| position as u32)
-                    .ok_or_else(|| E::custom("illegal base64 data"))
-            };
-            let first = value(quartet[0])?;
-            let second = value(quartet[1])?;
-            output.push(((first << 2) | (second >> 4)) as u8);
-
-            if quartet[2] == b'=' {
-                if !is_last || quartet[3] != b'=' {
-                    return Err(E::custom("illegal base64 data"));
-                }
-                continue;
-            }
-            let third = value(quartet[2])?;
-            output.push((((second & 0x0f) << 4) | (third >> 2)) as u8);
-
-            if quartet[3] == b'=' {
-                if !is_last {
-                    return Err(E::custom("illegal base64 data"));
-                }
-                continue;
-            }
-            let fourth = value(quartet[3])?;
-            output.push((((third & 0x03) << 6) | fourth) as u8);
-        }
+        let output = tidb_goruntime::go_base64::decode_string(text.as_bytes()).map_err(E::custom)?;
         Ok((output, decoded_capacity))
     }
 
@@ -1596,7 +1538,7 @@ pub mod go_bytes {
     ) -> Result<S::Ok, S::Error> {
         match value {
             None => serializer.serialize_none(),
-            Some(bytes) => serializer.serialize_str(&encode(bytes)),
+            Some(bytes) => serializer.serialize_str(&tidb_goruntime::go_base64::encode_to_string(bytes)),
         }
     }
 
@@ -1680,18 +1622,7 @@ impl serde_json::ser::Formatter for GoFloatFormatter {
         writer: &mut W,
         value: f64,
     ) -> std::io::Result<()> {
-        let magnitude = value.abs();
-        if magnitude != 0.0 && !(1e-6..1e21).contains(&magnitude) {
-            // Go emits a signed exponent with no padding: 1e+21, 1e-07 -> 1e-7.
-            let exponential = format!("{value:e}");
-            let (mantissa, exponent) = exponential.split_once('e').unwrap_or((&exponential, "0"));
-            let (sign, digits) = exponent
-                .strip_prefix('-')
-                .map_or(('+', exponent), |rest| ('-', rest));
-            write!(writer, "{mantissa}e{sign}{digits}")
-        } else {
-            write!(writer, "{value}")
-        }
+        writer.write_all(tidb_stringutil::go_json_float(value).as_bytes())
     }
 
     fn write_raw_fragment<W: std::io::Write + ?Sized>(
@@ -1774,16 +1705,6 @@ pub fn to_go_json<T: Serialize>(value: &T) -> Result<Vec<u8>, serde_json::Error>
         rest = tail;
     }
     Ok(out)
-}
-
-/// Deserializes `null` (and a missing field, via `#[serde(default)]`) into
-/// `T::default()`, matching Go's zero-value handling of a JSON null.
-pub fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Default + Deserialize<'de>,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// Serializes an empty slice as `null` rather than `[]`.

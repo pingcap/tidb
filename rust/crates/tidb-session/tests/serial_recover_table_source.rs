@@ -233,7 +233,7 @@ fn test_flashback_schema() {
     let mut new_tk = tk.new_tk();
     new_tk
         .session()
-        .set_user("testflashbackschema@localhost".to_owned(), "testflashbackschema@localhost".to_owned());
+        .set_user(tidb_parser::auth::UserIdentity::authenticated("testflashbackschema", "localhost", "testflashbackschema", "localhost"));
     // Go errno.ErrDBaccessDenied.
     new_tk.must_get_err_code("flashback database t_recover", 1044);
 

@@ -17,6 +17,7 @@
 
 use std::time::Duration;
 
+use tidb_datatype::DatumRow as _;
 use tidb_datatype::Datum;
 use tidb_sqlescape::SqlArg;
 use tidb_sqlexec::{SqlExecError, SqlExecutor};
@@ -260,8 +261,8 @@ impl StateRemoteHandle {
             Datum::Enum(value, _) => CachedTableLockType::from_enum_offset(value.value() - 1),
             other => return Err(format!("table_cache_meta lock_type is {other:?}").into()),
         };
-        let lease = get_uint64(&row[1]);
-        let old_read_lease = get_uint64(&row[2]);
+        let lease = row.get_uint64(1);
+        let old_read_lease = row.get_uint64(2);
 
         // Also keep a local copy after loadRow().
         self.lock_type = lock_type;
@@ -420,15 +421,6 @@ impl StateRemote for StateRemoteHandle {
             self.lease = new_lease;
         }
         Ok(succ)
-    }
-}
-
-/// Go `chunk.Row.GetUint64` over a stored BIGINT.
-fn get_uint64(datum: &Datum) -> u64 {
-    match datum {
-        Datum::UInt(value) => *value,
-        Datum::Int(value) => *value as u64,
-        _ => 0,
     }
 }
 

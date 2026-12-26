@@ -175,7 +175,7 @@ fn starter_username_policy_in_simple_exec() {
     run(&mut tk, "create user if not exists `SYSTEM.u_sys`@`%`");
     run(&mut tk, "grant system_user on *.* to `SYSTEM.u_sys`@`%`");
     let mut admin_tk = store.new_session().unwrap();
-    admin_tk.set_user("SYSTEM.admin@%".to_owned(), "SYSTEM.admin@%".to_owned());
+    admin_tk.set_user(tidb_parser::auth::UserIdentity::authenticated("SYSTEM.admin", "%", "SYSTEM.admin", "%"));
     admin_tk.attach_privileges(privs.clone());
     contains_err(&mut admin_tk, "alter user u_sys identified by 'pwd4'", "SYSTEM_USER or SUPER");
     assert_eq!(
@@ -1619,8 +1619,8 @@ fn a_tenant_reads_only_its_own_diagnostics() {
     let (mut a, mut b) = (a_store.new_session().unwrap(), b_store.new_session().unwrap());
     // A user's statements, which the summary records (an internal
     // session's are not).
-    a.set_user("root@%".into(), "root@localhost".into());
-    b.set_user("root@%".into(), "root@localhost".into());
+    a.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
+    b.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
     tidb_keyspace::set_multi_keyspace_mode(true);
     let run = |session: &mut Session, sql: &str| {
         session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));

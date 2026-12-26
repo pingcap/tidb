@@ -22,6 +22,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tidb_ast::Stmt;
+use tidb_execdetails::exec_details::ExecDetails;
+use tidb_metrics::metricsutil::{get_db_names, DbNames};
 use tidb_session::domain::session_api::{ActiveQueryCancellation, GeneralExecuteOutcome, PreparedGeneral, QueryResult, SessionContext};
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_variable::wire_status::WireStatus;
@@ -76,6 +78,12 @@ pub trait QuerySession {
         None
     }
 
+    /// Go `SessionVars.GetPreparedStmtByName`: the statement a text PREPARE
+    /// of this session parsed.
+    fn prepared_stmt_by_name(&self, _name: &str) -> Option<&tidb_ast::Stmt> {
+        None
+    }
+
     /// Go SessionVars.ResourceGroupName for command metrics.
     fn metrics_resource_group(&self) -> &str {
         "default"
@@ -83,6 +91,11 @@ pub trait QuerySession {
     /// Go StmtCtx.ResourceGroupName, including an admitted statement hint.
     fn metrics_statement_resource_group(&self) -> &str {
         self.metrics_resource_group()
+    }
+    /// What Go `addQueryMetrics` reads of the last statement: its database
+    /// labels (`metricsutil.GetDBNames`) and `StmtCtx.GetExecDetails`.
+    fn with_statement_metrics(&self, observe: &mut dyn FnMut(DbNames<'_>, Option<&ExecDetails>)) {
+        observe(get_db_names(false, None, ""), None);
     }
 
     /// Parses one COM_QUERY statement once: Go `handleQuery` runs
@@ -141,6 +154,12 @@ pub trait QuerySession {
     /// statement's leftovers. Default: nothing, for sessions without a
     /// warning buffer.
     fn record_parse_failure(&mut self, _error: &SqlQueryError) {}
+
+    /// Whether the statement failed to compile, so Go `StmtCtx.StmtType` is
+    /// empty and its metrics are labeled `general`.
+    fn compile_failed(&self) -> bool {
+        false
+    }
 
     /// Go `OnStmtErrorForNextAction(StmtErrAfterQuery, error)`, which the
     /// connection asks for every failed statement: `Ok(true)` for
@@ -227,10 +246,16 @@ pub trait QuerySession {
     /// prefetch built no point plans.
     fn set_point_plan_value(&mut self, _index: Option<usize>) {}
 
-    /// Called once after a multi-statement chain's LAST statement completes;
-    /// Go appends the admission's parser warnings there (`conn.go:2262`).
-    /// An aborted chain is never flushed, as Go's error return drops them.
-    fn flush_multi_statement_warning(&mut self) {}
+    /// The end of a COM_QUERY's statements, complete or aborted: the parser
+    /// warnings Go's `handleQuery` still holds go with it.
+    fn finish_multi_statements(&mut self) {}
+
+    /// Go `QueryCtx.FieldList`: the columns of a table of the current
+    /// database, with their defaults. Default: none, for sessions without a
+    /// catalog.
+    fn field_list(&mut self, _table: &str) -> Result<Vec<tidb_server_internal_column::ColumnInfo>, SqlQueryError> {
+        Ok(Vec::new())
+    }
 
     /// The command-scoped cancellation authority installed before parsing.
     fn query_cancellation(&self) -> Option<Arc<dyn ActiveQueryCancellation>> {

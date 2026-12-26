@@ -668,6 +668,48 @@ impl SessionExtendedInfoSchema {
         })
     }
 
+    /// Go `InfoSchema.GetTableReferredForeignKeys`: the foreign keys that
+    /// cite `schema`.`table`, by child schema, child table and key name.
+    #[must_use]
+    pub fn get_table_referred_foreign_keys(&self, schema: &str, table: &str) -> Vec<tidb_model::table::ReferredFKInfo> {
+        if !self.has_foreign_keys() {
+            return Vec::new();
+        }
+        let (schema, table) = (schema.go_to_lower(), table.go_to_lower());
+        if let Some(v2) = self.v2() {
+            return v2.get_table_referred_foreign_keys(&schema, &table);
+        }
+        let mut referred = Vec::new();
+        for database in &self.stored_schemas() {
+            let database = database.read();
+            for child in database.deprecated_tables.iter_deref() {
+                let child = child.read();
+                for fk in child.foreign_keys.iter_deref() {
+                    let fk = fk.read();
+                    if fk.version < tidb_model::table::FK_VERSION1
+                        || *fk.ref_schema.lowercase() != *schema
+                        || *fk.ref_table.lowercase() != *table
+                    {
+                        continue;
+                    }
+                    referred.push(tidb_model::table::ReferredFKInfo {
+                        cols: fk.ref_cols.snapshot().into(),
+                        child_schema: database.name.clone(),
+                        child_table: child.name.clone(),
+                        child_fk_name: fk.name.clone(),
+                    });
+                }
+            }
+        }
+        referred.sort_by(|left, right| {
+            let key = |fk: &tidb_model::table::ReferredFKInfo| {
+                [&fk.child_schema, &fk.child_table, &fk.child_fk_name].map(|name| name.lowercase().to_owned())
+            };
+            key(left).cmp(&key(right))
+        });
+        referred
+    }
+
     /// Go `InfoSchema.SchemaSimpleTableInfos`: enumerate IDs and names without loads.
     pub fn schema_simple_table_infos(&self, schema: &str) -> Vec<infoschema_v2::TableItem> {
         if let Some(v2) = self.v2() { return v2.schema_simple_table_infos(schema); }
@@ -1041,99 +1083,6 @@ impl SessionExtendedInfoSchema {
     }
 }
 
-/// A view: Go `model.TableInfo` whose `View` field is set. A view stores no
-/// rows -- its `SELECT` is re-run whenever the name is read.
-///
-/// `columns` holds the names the view reports -- the explicit
-/// `CREATE VIEW v (...)` list when one was written, the body's field names
-/// otherwise -- paired with the types the body had at `CREATE VIEW`. The
-/// names are fixed, but the types are not: Go re-plans the body for every
-/// read and for every metadata answer, so `ALTER TABLE base MODIFY` shows
-/// through immediately (captured: `DESCRIBE` and
-/// `information_schema.columns` both report the new type). Use
-/// [`view_column_list`] rather than these cached types wherever the answer is
-/// user-visible.
-///
-/// NOT MODELLED (documented): enforcing `WITH CHECK OPTION` on write-through
-/// -- the mode is recorded and reported, but this tier refuses writes through
-/// a view outright, which is the only place the check would apply.
-#[derive(Clone, Debug)]
-pub struct ViewDef {
-    /// The view name as written, for `SHOW CREATE VIEW`.
-    pub name: String,
-    /// The output columns, resolved when the view was created. The names are
-    /// the explicit `CREATE VIEW v (...)` list when one was written.
-    pub columns: Vec<(String, FieldType)>,
-    /// The view's `SELECT`, canonicalized as Go stores it: every field
-    /// explicitly aliased, every table reference schema-qualified.
-    pub select_sql: String,
-    /// The definer's user name (empty when the session has no user, which is
-    /// this tier's only case).
-    pub definer_user: String,
-    /// The definer's host name.
-    pub definer_host: String,
-    /// The creator connection's client character set.
-    pub character_set_client: String,
-    /// The creator connection's collation.
-    pub collation_connection: String,
-    /// The `ALGORITHM` as written, defaulting to `UNDEFINED`.
-    pub algorithm: String,
-    /// The `SQL SECURITY` mode as written, defaulting to `DEFINER`.
-    pub security: String,
-    /// The `WITH CHECK OPTION` mode, `CASCADED` unless `LOCAL` was written.
-    /// Go records it on every view, written or not, and reports it as
-    /// `information_schema.views.CHECK_OPTION`; `SHOW CREATE VIEW` never
-    /// prints it.
-    pub check_option: String,
-    /// Go `TableInfo.UpdateTS`, the TSO of the job that created it (0 when
-    /// none was recorded).
-    pub update_ts: u64,
-    /// Go `TableInfo.ID` (0 when the tier allocated none).
-    pub id: i64,
-}
-
-impl ViewDef {
-    /// Go `TableFromMeta` for a view: built in any state (a DROP VIEW
-    /// passes through WRITE_ONLY and DELETE_ONLY); only planning requires
-    /// PUBLIC.
-    ///
-    /// # Errors
-    /// The table has no view metadata.
-    pub fn from_table_info(table: &tidb_model::TableInfo) -> Result<Self, String> {
-        let view = table
-            .view
-            .as_ref()
-            .ok_or_else(|| "its view metadata is missing".to_owned())?
-            .read();
-        let columns = table
-            .present_cols()
-            .into_iter()
-            .map(|column| {
-                let column = column.read();
-                (column.name.original().to_owned(), column.field_type.clone())
-            })
-            .collect();
-        let (definer_user, definer_host) = view.definer.as_deref().map_or_else(
-            || (String::new(), String::new()),
-            |definer| (definer.username.clone(), definer.hostname.clone()),
-        );
-        Ok(Self {
-            name: table.name.original().to_owned(),
-            columns,
-            select_sql: view.select_stmt.clone(),
-            definer_user,
-            definer_host,
-            character_set_client: table.charset.clone(),
-            collation_connection: table.collate.clone(),
-            algorithm: view.algorithm.sql().to_owned(),
-            security: view.security.sql().to_owned(),
-            check_option: view.check_option.sql().to_owned(),
-            update_ts: table.update_ts,
-            id: table.id,
-        })
-    }
-}
-
 /// A catalog table's backing store.
 #[derive(Clone, Debug)]
 pub enum TableEntry {
@@ -1151,8 +1100,11 @@ pub enum TableEntry {
     /// transaction's snapshot forks away first, exactly as before this
     /// change.
     Kv(std::sync::Arc<TableCommon>),
-    /// A view: a stored `SELECT` rather than stored rows.
-    View(ViewDef),
+    /// A view: Go's `model.TableInfo` whose `View` is set, a stored `SELECT`
+    /// rather than stored rows. Its columns have names and no types: each
+    /// reader plans the body for them (Go `tryFillViewColumnType`). Writing
+    /// through a view is refused, so `WITH CHECK OPTION` is only reported.
+    View(tidb_model::GoShared<tidb_model::TableInfo>),
     /// A sequence: a counter rather than rows. It lives in the TABLE
     /// namespace because Go stores it as a `model.TableInfo` with `Sequence`
     /// set -- which is why `CREATE TABLE` over a sequence name collides, and
@@ -1167,7 +1119,7 @@ impl TableEntry {
     pub fn stored_name(&self) -> String {
         match self {
             TableEntry::Kv(table) => table.name(),
-            TableEntry::View(view) => view.name.clone(),
+            TableEntry::View(view) => view.read().name.original().to_owned(),
             TableEntry::Sequence(sequence) => sequence.name.clone(),
         }
     }
@@ -1202,10 +1154,15 @@ impl TableEntry {
                 .into_iter()
                 .map(|(_, column)| {
                     let column = column.read();
-                    (column.name.original().to_owned(), column.field_type.clone())
+                    column.name_and_type()
                 })
                 .collect(),
-            TableEntry::View(view) => view.columns.clone(),
+            TableEntry::View(view) => view
+                .read()
+                .present_cols()
+                .into_iter()
+                .map(|column| column.read().name_and_type())
+                .collect(),
             // Go gives a sequence a fixed one-column schema, but no statement
             // this tier accepts ever reads it: `SELECT * FROM <sequence>` is
             // refused, and `nextval` reaches the allocator directly.
@@ -1343,7 +1300,7 @@ impl SessionExtendedInfoSchema {
             .values()
             .filter_map(|entry| match entry.as_ref() {
                 TableEntry::Kv(table) => Some(table.name()),
-                TableEntry::View(view) => Some(view.name.clone()),
+                TableEntry::View(view) => Some(view.read().name.original().to_owned()),
                 TableEntry::Sequence(sequence) => Some(sequence.name.clone()),
             })
             .collect();
@@ -1526,53 +1483,6 @@ impl SessionExtendedInfoSchema {
         self.schema_mut().policies
             .insert(policy.name.lowercase().to_owned(), policy);
         if self.is_v2() { self.update_info_schema_bundles_v2(); }
-    }
-
-    /// Go `CheckPlacementPolicyNotInUseFromInfoSchema`: the first table or
-    /// partition still pointing at `name`, if any.
-    ///
-    /// Go refuses `DROP PLACEMENT POLICY` while anything references it
-    /// (8241), because dropping it would leave those objects naming a policy
-    /// that no longer exists.
-    #[must_use]
-    pub fn check_placement_policy_not_in_use_from_info_schema(&self, name: &str) -> bool {
-        let folded = tidb_ast::CiString::new(name).lowercase().to_owned();
-        if let Some(v2) = self.v2() {
-            if v2.list_tables_with_special_attribute(|t| {
-                t.placement_policy_ref.as_ref().is_some_and(|p| p.read().name.lowercase() == folded)
-                    || t.partition.as_ref().is_some_and(|p| p.read().definitions.with_visible(|defs| defs.iter().any(|d| d.placement_policy_ref.as_ref().is_some_and(|p| p.read().name.lowercase() == folded))))
-            }).iter().any(|(_, tables)| !tables.is_empty()) { return true; }
-        }
-        self.schema.databases.values().any(|database| {
-            // Go `checkPlacementPolicyNotInUseFromInfoSchema` checks each
-            // schema's default before its tables.
-            database
-                .placement_policy()
-                .is_some_and(|reference| reference.name.lowercase() == folded)
-                || database.tables.values().any(|entry| {
-                    let crate::TableEntry::Kv(table) = &**entry else {
-                        return false;
-                    };
-                    if table
-                        .placement_policy()
-                        .is_some_and(|reference| reference.name.lowercase() == folded)
-                    {
-                        return true;
-                    }
-                    table.read_meta().get_partition_info().is_some_and(|pi| {
-                        pi.read().definitions.with_visible(|definitions| {
-                            definitions.iter().any(|definition| {
-                                definition
-                                    .placement_policy_ref
-                                    .as_ref()
-                                    .is_some_and(|reference| {
-                                        reference.read().name.lowercase() == folded
-                                    })
-                            })
-                        })
-                    })
-                })
-        })
     }
 
     /// Go `infoschema.Builder.createSchemaTablesForDB`'s schema half: a
@@ -1770,6 +1680,13 @@ impl SessionExtendedInfoSchema {
             schema.set_policy(policy);
         }
         for database in databases {
+            for table in database.read().deprecated_tables.iter_deref() {
+                let (locked, mode, foreign_keys) = table_flags_from_meta(&table.read());
+                let schema = schema.schema_mut();
+                schema.table_locks_present |= locked;
+                schema.table_modes_present |= mode;
+                schema.foreign_keys_present |= foreign_keys;
+            }
             schema.create_schema_tables_for_db(database);
         }
         schema
@@ -1920,6 +1837,25 @@ impl SessionExtendedInfoSchema {
         self.mdl_tables.iter().find_map(|(key, entry)| match entry.as_ref() {
             TableEntry::Kv(table) if table.table_id() == id => Some((key.database.as_str(), table)),
             _ => None,
+        })
+    }
+
+    /// The pinned table that is `physical_id` or has it as a partition: a
+    /// partition the DDL made is in no other schema of the transaction.
+    fn mdl_table_by_physical_id(&self, physical_id: i64) -> Option<(&str, &Arc<crate::TableCommon>)> {
+        self.mdl_table_by_id(physical_id).or_else(|| {
+            self.mdl_tables.iter().find_map(|(key, entry)| match entry.as_ref() {
+                TableEntry::Kv(table)
+                    if table.read_meta().get_partition_info().is_some_and(|partitions| {
+                        partitions.read().definitions.with_visible(|definitions| {
+                            definitions.iter().any(|definition| definition.id == physical_id)
+                        })
+                    }) =>
+                {
+                    Some((key.database.as_str(), table))
+                }
+                _ => None,
+            })
         })
     }
 
@@ -2179,7 +2115,10 @@ impl SessionExtendedInfoSchema {
     pub fn related_table_id_for_mdl(&self, database: &str, name: &str) -> Option<Option<i64>> {
         match self.get_in(database, name)? {
             TableEntry::Kv(table) => Some(Some(table.table_id())),
-            TableEntry::View(view) => Some((view.id != 0).then_some(view.id)),
+            TableEntry::View(view) => {
+                let id = view.read().id;
+                Some((id != 0).then_some(id))
+            }
             TableEntry::Sequence(_) => Some(None),
         }
     }
@@ -2618,7 +2557,7 @@ impl SessionExtendedInfoSchema {
             }
             _ => None,
         });
-        local.or_else(|| self.mdl_table_by_id(physical_id)).or_else(|| {
+        local.or_else(|| self.mdl_table_by_physical_id(physical_id)).or_else(|| {
             if let Some(v2) = self.v2() {
                 if let Some((key, table)) = self.v2_pins.get_entry_by_id(v2, physical_id).ok()? {
                     return match self.stored_table_or(key, &table.table) {
@@ -2791,9 +2730,14 @@ impl SessionExtendedInfoSchema {
     }
 
     /// Resolves a logical or partition table ID to its owning database name.
-    pub fn physical_kv_table_database_by_id(&self, physical_id: i64) -> Option<String> {
+    pub fn physical_kv_table_database_by_id(&self, physical_id: i64) -> Option<tidb_ast::Name> {
         let (database, _) = self.table_by_id(physical_id)?;
-        Some(self.schema.databases.get(database)?.name())
+        self.database_name(database)
+    }
+
+    /// Go `DBInfo.Name.O` of the database with this folded name.
+    pub fn database_name(&self, database: &str) -> Option<tidb_ast::Name> {
+        Some(self.schema.databases.get(database)?.info.read().name.original_name())
     }
 
     /// A table of the default database, for tests that inspect the entry.

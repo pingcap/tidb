@@ -74,6 +74,18 @@ struct VisibilityContext {
     active_roles: Vec<tidb_privilege::Account>,
 }
 
+impl VisibilityContext {
+    fn has_restricted_tables_admin(&self) -> bool {
+        self.registry.has_dynamic_priv_with_roles(
+            &self.user,
+            &self.host,
+            &self.active_roles,
+            "RESTRICTED_TABLES_ADMIN",
+            false,
+        )
+    }
+}
+
 /// Which of Go's two masks a retriever filters with.
 #[derive(Clone, Copy)]
 pub enum PrivMask {
@@ -81,8 +93,10 @@ pub enum PrivMask {
     Any,
     /// `mysql.AllColumnPrivs`, which only `COLUMNS` uses.
     Column,
-    /// `mysql.SelectPriv`, which the check-constraint tables ask for.
+    /// `mysql.SelectPriv`, which `PARTITIONS` asks for.
     Select,
+    /// `mysql.AllTablePrivMask`, which the constraint tables ask for.
+    Table,
 }
 
 impl SchemaVisibility {
@@ -110,6 +124,14 @@ impl SchemaVisibility {
         }
     }
 
+    /// Whether SEM hides the cluster's addresses from the session: it is on,
+    /// and the session has no privilege checker or lacks
+    /// `RESTRICTED_TABLES_ADMIN`.
+    pub(crate) fn sem_hides_addresses(&self) -> bool {
+        tidb_sem_compat::is_enabled()
+            && !self.context.as_ref().is_some_and(VisibilityContext::has_restricted_tables_admin)
+    }
+
     /// Go `RequestVerification(activeRoles, database, table, "", mask)`.
     #[must_use]
     pub fn allows(&self, database: &str, table: &str, mask: PrivMask) -> bool {
@@ -120,6 +142,7 @@ impl SchemaVisibility {
                 PrivMask::Any => tidb_privilege::all_priv_mask(),
                 PrivMask::Column => tidb_privilege::all_column_privs_mask(),
                 PrivMask::Select => tidb_mysql::SelectPriv.bit(),
+                PrivMask::Table => tidb_mysql::AllTablePrivMask.bit(),
             },
         )
     }
@@ -148,13 +171,7 @@ impl SchemaVisibility {
         let Some(context) = &self.context else {
             return true;
         };
-        let has_restricted_tables_admin = context.registry.has_dynamic_priv_with_roles(
-            &context.user,
-            &context.host,
-            &context.active_roles,
-            "RESTRICTED_TABLES_ADMIN",
-            false,
-        );
+        let has_restricted_tables_admin = context.has_restricted_tables_admin();
         if let Some(verdict) = tidb_privilege::verification::sem_verdict_mask(
             database,
             table,
@@ -267,15 +284,21 @@ pub fn set_data_from_index_usage(
             rows.push(usage_row(
                 &schema,
                 &table.name(),
-                "primary",
+                "PRIMARY",
                 collector.get_index_usage(table.table_id(), 0),
             ));
         }
         for index in table.indexes() {
+            let index_info = index.read();
+            // Go prints the lower-case name, but `PRIMARY` for the primary key.
+            let index_name = match index_info.name.lowercase() {
+                "primary" => "PRIMARY",
+                name => name,
+            };
             rows.push(usage_row(
                 &schema,
                 &table.name(),
-                index.read().name.lowercase(),
+                index_name,
                 collector.get_index_usage(table.table_id(), index.read().id),
             ));
         }
@@ -327,108 +350,111 @@ pub fn serves_table(name: &str) -> bool {
 }
 
 /// The rows of one `information_schema` table, computed from `catalog` and
-/// filtered by what `visibility` may see.
-#[must_use]
+/// filtered by what `visibility` may see; `None` for a table this module
+/// does not answer.
+///
+/// # Errors
+/// `TIFLASH_REPLICA`'s, when the stores cannot be read.
 pub fn table_rows(
     name: &str,
     catalog: &SessionExtendedInfoSchema,
     visibility: &SchemaVisibility,
     ctx: &crate::StmtContext,
-) -> Option<Vec<Vec<Datum>>> {
+) -> Result<Option<Vec<Vec<Datum>>>, crate::DriverError> {
     if name.go_lower_eq("SCHEMATA") {
-        return Some(schemata_rows(catalog, visibility));
+        return Ok(Some(schemata_rows(catalog, visibility)));
     }
     if name.go_lower_eq("SCHEMATA_EXTENSIONS") {
-        return Some(schemata_extensions_rows(catalog, visibility));
+        return Ok(Some(schemata_extensions_rows(catalog, visibility)));
     }
     if name.go_lower_eq("TABLES") {
-        return Some(tables_rows(catalog, visibility, ctx));
+        return Ok(Some(tables_rows(catalog, visibility, ctx)));
     }
     if name.go_lower_eq("PARTITIONS") {
-        return Some(partitions_rows(catalog, visibility, &ctx.session_zone()));
+        return Ok(Some(partitions_rows(catalog, visibility)));
     }
     if name.go_lower_eq("VIEWS") {
-        return Some(views_rows(catalog, visibility));
+        return Ok(Some(views_rows(catalog, visibility)));
     }
     if name.go_lower_eq("COLUMNS") {
-        return Some(columns_rows(catalog, visibility, ctx));
+        return Ok(Some(columns_rows(catalog, visibility, ctx)));
     }
     if name.go_lower_eq("KEY_COLUMN_USAGE") {
-        return Some(key_column_usage_rows(catalog, visibility));
+        return Ok(Some(key_column_usage_rows(catalog, visibility)));
     }
     if name.go_lower_eq("STATISTICS") {
-        return Some(statistics_rows(catalog, visibility));
+        return Ok(Some(statistics_rows(catalog, visibility)));
     }
     if name.go_lower_eq("TABLE_CONSTRAINTS") {
-        return Some(table_constraints_rows(catalog, visibility));
+        return Ok(Some(table_constraints_rows(catalog, visibility)));
     }
     if name.go_lower_eq("CHECK_CONSTRAINTS") {
-        return Some(check_constraints_rows(catalog, visibility, false));
+        return Ok(Some(check_constraints_rows(catalog, visibility, false)));
     }
     if name.go_lower_eq("TIDB_CHECK_CONSTRAINTS") {
-        return Some(check_constraints_rows(catalog, visibility, true));
+        return Ok(Some(check_constraints_rows(catalog, visibility, true)));
     }
     if name.go_lower_eq("KEYWORDS") {
-        return Some(keywords_rows());
+        return Ok(Some(keywords_rows()));
     }
     if name.go_lower_eq("TIFLASH_REPLICA") {
-        return Some(tiflash_replica_rows(catalog, visibility));
+        return tiflash_replica_rows(catalog, visibility).map(Some);
     }
     if name.go_lower_eq("REFERENTIAL_CONSTRAINTS") {
-        return Some(referential_constraints_rows(catalog, visibility));
+        return Ok(Some(referential_constraints_rows(catalog, visibility)));
     }
     if name.go_lower_eq("CHARACTER_SETS") {
-        return Some(character_sets_rows());
+        return Ok(Some(character_sets_rows()));
     }
     if name.go_lower_eq("ENGINES") {
-        return Some(engines_rows());
+        return Ok(Some(engines_rows()));
     }
     if name.go_lower_eq("TRIGGERS") {
-        return Some(triggers_rows());
+        return Ok(Some(triggers_rows()));
     }
     if name.go_lower_eq("ROUTINES") {
-        return Some(routines_rows());
+        return Ok(Some(routines_rows()));
     }
     if name.go_lower_eq("EVENTS") {
-        return Some(events_rows());
+        return Ok(Some(events_rows()));
     }
     if name.go_lower_eq("TIDB_INDEXES") {
-        return Some(tidb_indexes_rows(catalog, visibility));
+        return Ok(Some(tidb_indexes_rows(catalog, visibility)));
     }
     if name.go_lower_eq("METRICS_TABLES") {
-        return Some(metrics_tables_rows());
+        return Ok(Some(metrics_tables_rows()));
     }
     if name.go_lower_eq("PARAMETERS") {
-        return Some(parameters_rows());
+        return Ok(Some(parameters_rows()));
     }
     if name.go_lower_eq("PLUGINS") {
-        return Some(plugins_rows());
+        return Ok(Some(plugins_rows()));
     }
     if name.go_lower_eq("SEQUENCES") {
-        return Some(sequences_rows(catalog, visibility));
+        return Ok(Some(sequences_rows(catalog, visibility)));
     }
     if name.go_lower_eq("RESOURCE_GROUPS") {
-        return Some(resource_groups_rows(catalog));
+        return Ok(Some(resource_groups_rows(catalog)));
     }
     if name.go_lower_eq("COLLATIONS") {
-        return Some(collations_rows());
+        return Ok(Some(collations_rows()));
     }
     if name.go_lower_eq("COLLATION_CHARACTER_SET_APPLICABILITY") {
-        return Some(
-            SUPPORTED_COLLATIONS
+        return Ok(Some(
+            tidb_datatype::supported_collations()
                 .iter()
-                .map(|c| vec![text(c.name), text(c.charset)])
+                .map(|c| vec![text(&c.name), text(&c.charset_name)])
                 .collect(),
-        );
+        ));
     }
     if name.go_lower_eq("TIDB_MVIEWS") {
-        return Some(tidb_mviews_rows(catalog, visibility, &ctx.session_zone()));
+        return Ok(Some(tidb_mviews_rows(catalog, visibility, &ctx.session_zone())));
     }
     if name.go_lower_eq("TIDB_MLOGS") {
-        return Some(tidb_mlogs_rows(catalog, visibility));
+        return Ok(Some(tidb_mlogs_rows(catalog, visibility)));
     }
     if name.go_lower_eq("TIDB_TABLE_MVIEW_DEPENDENCIES") {
-        return Some(tidb_table_mview_dependencies_rows(catalog, visibility));
+        return Ok(Some(tidb_table_mview_dependencies_rows(catalog, visibility)));
     }
     if name.go_lower_eq("SCHEMA_PRIVILEGES")
         || name.go_lower_eq("TABLE_PRIVILEGES")
@@ -436,45 +462,89 @@ pub fn table_rows(
     {
         // Declared but never retrieved in Go, even with grants present --
         // the header exists, the body never does.
-        return Some(Vec::new());
+        return Ok(Some(Vec::new()));
     }
-    None
+    Ok(None)
 }
 
-/// Go `dataForTableTiFlashReplica` (pkg/executor/infoschema_reader.go:2838):
-/// one row per table carrying a `TiFlashReplica`, reporting the persisted
-/// replica metadata. PROGRESS mirrors AVAILABLE (1.0 once the replica is
-/// readable, 0.0 while the learners are being placed): the live fraction
-/// lives in the replica manager's progress cache, which this seam does not
-/// see yet.
-/// Go `memtableRetriever.dataForTableTiFlashReplica`.
-pub(crate) fn tiflash_replica_rows(catalog: &SessionExtendedInfoSchema, visibility: &SchemaVisibility) -> Vec<Vec<Datum>> {
+/// Go `memtableRetriever.dataForTableTiFlashReplica`: one row per table with
+/// a TiFlash replica. PROGRESS is read from the stores through the progress
+/// cache; once a read exceeds `cse.columnar-collect-timeout`, this table and
+/// the ones after it report 1 or 0 by their AVAILABLE.
+///
+/// # Errors
+/// The stores of a schema with TiFlash replicas cannot be read from PD.
+pub(crate) fn tiflash_replica_rows(
+    catalog: &SessionExtendedInfoSchema,
+    visibility: &SchemaVisibility,
+) -> Result<Vec<Vec<Datum>>, crate::DriverError> {
+    use tidb_domain_infosync::tiflash_manager;
+    let log_table = |table_id: i64| tidb_log::Field::new("tableID", tidb_log::Value::I64(table_id));
     let mut rows = Vec::new();
-    for (schema, table_name) in visible_tables(catalog, visibility, ANY_PRIV) {
+    let mut stores = None;
+    let mut circuit_breaker_triggered = false;
+    for (schema, table_name) in visible_tables(catalog, &SchemaVisibility::unrestricted(), ANY_PRIV) {
         let Some(TableEntry::Kv(table)) = catalog.table_in(&schema, &table_name) else {
             continue;
         };
         let Some(replica) = table.tiflash_replica() else {
             continue;
         };
-        let fallback = f64::from(replica.available);
-        let progress = if let Some(pi) = table.read_meta().get_partition_info() {
-            let ids = pi.read().definitions.map_visible(|definition| definition.id);
-            if ids.is_empty() {
-                fallback
-            } else {
-                ids.iter()
-                    .map(|id| {
-                        tidb_domain_infosync::info_syncer::get_tiflash_progress_from_cache(*id)
-                            .unwrap_or(fallback)
-                    })
-                    .sum::<f64>()
-                    / ids.len() as f64
+        let (tiflash_stores, tikv_stores) = match &stores {
+            Some(stores) => stores,
+            None => {
+                let (tiflash_stores, mut tikv_stores) =
+                    tiflash_manager::get_tiflash_progress_stores().map_err(crate::DriverError::unsupported)?;
+                if !tidb_config::config_tree::config::get_global_config().cse.is_columnar_store_enabled() {
+                    tikv_stores = Vec::new();
+                }
+                &*stores.insert((std::sync::Arc::new(tiflash_stores), std::sync::Arc::new(tikv_stores)))
             }
-        } else {
-            tidb_domain_infosync::info_syncer::get_tiflash_progress_from_cache(table.table_id())
-                .unwrap_or(fallback)
         };
+        if !visibility.allows(&schema, &table_name, ANY_PRIV) {
+            continue;
+        }
+        // The physical tables: the partitions, or the table itself.
+        let partitions = table
+            .read_meta()
+            .get_partition_info()
+            .map(|pi| pi.read().definitions.map_visible(|definition| definition.id))
+            .filter(|ids| !ids.is_empty());
+        let physical_ids = partitions.unwrap_or_else(|| vec![table.table_id()]);
+        let mut progress = 0.0;
+        for physical_id in &physical_ids {
+            if circuit_breaker_triggered {
+                break;
+            }
+            match tiflash_manager::must_get_tiflash_progress_with_circuit_breaker(
+                *physical_id,
+                replica.count,
+                tiflash_stores,
+                tikv_stores,
+            ) {
+                Ok((physical_progress, triggered)) => {
+                    progress += physical_progress;
+                    circuit_breaker_triggered = triggered;
+                }
+                Err(error) => tidb_logutil::bg_logger().error(
+                    "dataForTableTiFlashReplica error",
+                    &[
+                        log_table(table.table_id()),
+                        tidb_log::Field::new("partitionID", tidb_log::Value::I64(*physical_id)),
+                        tidb_log::Field::new("error", tidb_log::Value::Str(error)),
+                    ],
+                ),
+            }
+        }
+        if circuit_breaker_triggered {
+            tidb_logutil::bg_logger().info(
+                "dataForTableTiFlashReplica circuit breaker triggered",
+                &[log_table(table.table_id())],
+            );
+            progress = f64::from(replica.available);
+        } else {
+            progress /= physical_ids.len() as f64;
+        }
         let progress = tidb_datatype::truncate(progress, 2);
         rows.push(vec![
             text(&schema),
@@ -493,7 +563,7 @@ pub(crate) fn tiflash_replica_rows(catalog: &SessionExtendedInfoSchema, visibili
             Datum::Real(progress),
         ]);
     }
-    rows
+    Ok(rows)
 }
 
 /// One row per column of every `PRIMARY KEY` or `UNIQUE` index.
@@ -713,9 +783,10 @@ fn statistics_row(
     ]
 }
 
+/// Go `setDataFromTableConstraints`.
 fn table_constraints_rows(catalog: &SessionExtendedInfoSchema, visibility: &SchemaVisibility) -> Vec<Vec<Datum>> {
     let mut rows = Vec::new();
-    for (schema, table_name) in visible_tables(catalog, visibility, ANY_PRIV) {
+    for (schema, table_name) in visible_tables(catalog, visibility, PrivMask::Table) {
         let Some(TableEntry::Kv(table)) = catalog.table_in(&schema, &table_name) else {
             continue;
         };
@@ -753,6 +824,18 @@ for foreign_key in table.read_meta().foreign_keys.iter_deref() {
                 &table_name,
                 foreign_key.name.original(),
                 "FOREIGN KEY",
+            ));
+        }
+        for constraint in table.constraints() {
+            // CHECK_CONSTRAINTS reports only public constraints.
+            if constraint.state != tidb_model::SchemaState::PUBLIC {
+                continue;
+            }
+            rows.push(table_constraint_row(
+                &schema,
+                &table_name,
+                constraint.name.original(),
+                "CHECK",
             ));
         }
     }
@@ -808,7 +891,7 @@ fn referential_rule(action: i64) -> &'static str {
 /// One `TABLE_CONSTRAINTS` row.
 /// Go `setDataFromCheckConstraints` / `setDataFromTiDBCheckConstraints`
 /// (`infoschema_reader.go:937`/`:982`): each PUBLIC check constraint of a
-/// table the session may SELECT from, its clause parenthesized; the TiDB form
+/// table the session holds any table privilege on, its clause parenthesized; the TiDB form
 /// adds the table's name and id.
 fn check_constraints_rows(
     catalog: &SessionExtendedInfoSchema,
@@ -816,7 +899,7 @@ fn check_constraints_rows(
     tidb_form: bool,
 ) -> Vec<Vec<Datum>> {
     let mut rows = Vec::new();
-    for (schema, table_name) in visible_tables(catalog, visibility, PrivMask::Select) {
+    for (schema, table_name) in visible_tables(catalog, visibility, PrivMask::Table) {
         let Some(TableEntry::Kv(table)) = catalog.table_in(&schema, &table_name) else {
             continue;
         };
@@ -971,8 +1054,10 @@ fn schemata_extensions_rows(catalog: &SessionExtendedInfoSchema, visibility: &Sc
 fn partitions_rows(
     catalog: &SessionExtendedInfoSchema,
     visibility: &SchemaVisibility,
-    zone: &tidb_datatype::SessionTimeZone,
 ) -> Vec<Vec<Datum>> {
+    // Go `types.FromGoTime(table.GetUpdateTime())`: CREATE_TIME is in the
+    // server's zone here, not in the session's as in TABLES.
+    let zone = &tidb_datatype::SessionTimeZone::Local;
     let mut rows = Vec::new();
     // One row of an object with no partitions: every partition cell NULL, the
     // storage cells at the counts given, CREATE_TIME the creating TSO.
@@ -1014,7 +1099,7 @@ fn partitions_rows(
             Datum::Null,
         ]
     };
-    for (schema, table_name) in visible_tables(catalog, visibility, ANY_PRIV) {
+    for (schema, table_name) in visible_tables(catalog, visibility, PrivMask::Select) {
         // Go's partition reader lists views and sequences like any
         // unpartitioned table: every partition cell NULL, zero storage
         // statistics, the creating TSO as CREATE_TIME.
@@ -1024,7 +1109,7 @@ fn partitions_rows(
                     &schema,
                     &table_name,
                     (0, 0, 0, 0),
-                    view.update_ts,
+                    view.read().update_ts,
                     Datum::Null,
                 ));
                 continue;
@@ -1174,9 +1259,13 @@ use tidb_hack::{GoCaseCompare, GoToLower};
 /// `TIDB_TABLE_ID` comes from `tableIDMap`. Emitted for EVERY table Go
 /// registers, served here or not -- the id and the name are the table's
 /// METADATA, from Go's own source; only QUERYING an unserved one refuses.
-fn information_schema_tables_rows(zone: &tidb_datatype::SessionTimeZone) -> Vec<Vec<Datum>> {
+fn information_schema_tables_rows(
+    visibility: &SchemaVisibility,
+    zone: &tidb_datatype::SessionTimeZone,
+) -> Vec<Vec<Datum>> {
     INFORMATION_SCHEMA_TABLE_IDS
         .iter()
+        .filter(|(_, name)| visibility.allows(INFORMATION_SCHEMA, name, ANY_PRIV))
         .map(|(offset, name)| {
             let mut row = vec![
                 text(CATALOG),
@@ -1307,15 +1396,17 @@ pub fn set_data_for_attributes(
 
 /// Go `DDLJobsReaderExec`: the history newest-first, each job rendered by
 /// `appendJobToChunk` and kept when the session holds any privilege on the
-/// table it names.
+/// table it names. `tz` is Go's `DDLJobRetriever.TZLoc`, the zone of the time
+/// columns.
 pub fn ddl_jobs_rows(
     jobs: &[tidb_model::Job],
     visibility: &SchemaVisibility,
     catalog: &crate::SessionExtendedInfoSchema,
+    tz: &tidb_datatype::SessionTimeZone,
 ) -> Vec<Vec<Datum>> {
     let mut rows = Vec::new();
     for job in jobs {
-        let job_rows = crate::ddl_jobs::ddl_job_rows(job, false, catalog);
+        let job_rows = crate::ddl_jobs::ddl_job_rows(job, false, catalog, tz);
         let names = |cell: &Datum| match cell {
             Datum::Bytes(bytes) => String::from_utf8_lossy(bytes).go_to_lower(),
             _ => String::new(),
@@ -1586,7 +1677,7 @@ fn tables_rows(
         let table = match catalog.table_in(&schema, &table_name) {
             Some(TableEntry::Kv(table)) => table,
             Some(TableEntry::View(view)) => {
-                rows.push(view_tables_row(&schema, &table_name, view, zone));
+                rows.push(view_tables_row(&schema, &table_name, &view.read(), zone));
                 continue;
             }
             Some(TableEntry::Sequence(sequence)) => {
@@ -1637,7 +1728,7 @@ fn tables_rows(
             text(table_create_options(table)),
             text(&table.comment()),
             Datum::Int(table.table_id()),
-            text(&sharding_info(table)),
+            sharding_info(&schema, table),
             text(&pk_type(table)),
             table
                 .placement_policy()
@@ -1650,7 +1741,7 @@ fn tables_rows(
         ]);
     }
     // go lists information_schema's own tables after the user schemas.
-    rows.extend(information_schema_tables_rows(zone));
+    rows.extend(information_schema_tables_rows(visibility, zone));
     // go seeds metrics_schema and sys with their own SYSTEM VIEW / VIEW rows
     // (the oracle cells: the epoch CREATE_TIME for the metrics tables; the
     // view's own creation time for sys; the TIDB_TABLE_ID blocks the
@@ -1684,6 +1775,9 @@ fn tables_rows(
             .unwrap_or(tidb_datatype::Datum::Null)
         };
         for (table_name, table_id) in tables {
+            if !visibility.allows(schema_upper, table_name, ANY_PRIV) {
+                continue;
+            }
             let mut row = vec![
                 text(CATALOG),
                 text(schema_upper),
@@ -1752,7 +1846,7 @@ fn tables_rows(
 fn view_tables_row(
     schema: &str,
     table_name: &str,
-    view: &crate::ViewDef,
+    view: &tidb_model::TableInfo,
     zone: &tidb_datatype::SessionTimeZone,
 ) -> Vec<Datum> {
     let mut row = vec![text(CATALOG), text(schema), text(table_name), text("VIEW")];
@@ -1837,19 +1931,21 @@ fn views_rows(catalog: &SessionExtendedInfoSchema, visibility: &SchemaVisibility
         let Some(TableEntry::View(view)) = catalog.table_in(&schema, &table_name) else {
             continue;
         };
+        let table = view.read();
+        let view = table.view.as_ref().expect("a view entry holds a view").read();
         rows.push(vec![
             text(CATALOG),
             text(&schema),
             text(&table_name),
-            text(&view.select_sql),
-            text(&view.check_option),
+            text(&view.select_stmt),
+            text(view.check_option.sql()),
             text("NO"),
-            text(&format!("{}@{}", view.definer_user, view.definer_host)),
-            text(&view.security),
+            text(&view.definer.as_deref().map(ToString::to_string).unwrap_or_default()),
+            text(view.security.sql()),
             // Go reads the view's own charset and collation (the session's
             // connection ones at CREATE VIEW), falling back to the defaults.
-            text(non_empty_or(&view.character_set_client, CHARSET)),
-            text(non_empty_or(&view.collation_connection, COLLATION)),
+            text(non_empty_or(&table.charset, CHARSET)),
+            text(non_empty_or(&table.collate, COLLATION)),
         ]);
     }
     rows
@@ -1858,8 +1954,12 @@ fn views_rows(catalog: &SessionExtendedInfoSchema, visibility: &SchemaVisibility
 /// Go `GetShardingInfo` (`pkg/infoschema/tables.go`): the AUTO_RANDOM branch
 /// prints the shard bit count (with a RANGE BITS suffix only when the range
 /// bits are non-default), then SHARD_BITS, then the two NOT_SHARDED forms.
-fn sharding_info(table: &TableCommon) -> String {
-    if let Some(spec) = table.auto_random() {
+/// NULL for a table of a system schema.
+fn sharding_info(schema: &str, table: &TableCommon) -> Datum {
+    if tidb_metadef::is_mem_or_sys_db(&schema.go_to_lower()) {
+        return Datum::Null;
+    }
+    let info = if let Some(spec) = table.auto_random() {
         let mut info = format!("PK_AUTO_RANDOM_BITS={}", spec.shard_bits);
         if spec.range_bits != 0 && spec.range_bits != 64 {
             info = format!("{info}, RANGE BITS={}", spec.range_bits);
@@ -1871,7 +1971,8 @@ fn sharding_info(table: &TableCommon) -> String {
         "NOT_SHARDED(PK_IS_HANDLE)".to_owned()
     } else {
         "NOT_SHARDED".to_owned()
-    }
+    };
+    text(&info)
 }
 
 /// Go `TIDB_PK_TYPE`: how the primary key is stored.
@@ -1935,7 +2036,7 @@ fn columns_rows(
             // table entirely, which is what Go answers (captured: a view
             // over a dropped column reports no COLUMNS rows at all).
             Some(TableEntry::View(view)) => {
-                let Ok(columns) = crate::view_column_list(view, &schema, catalog, ctx)
+                let Ok(columns) = crate::view_column_list(&view.read(), &schema, catalog, ctx)
                 else {
                     continue;
                 };
@@ -2028,7 +2129,7 @@ fn column_row(
         charset_name,
         collation_name,
         text(&field_type.info_schema_str(strict_integer_display_width())),
-        text(&crate::show::columns::column_key_flag(table, offset)),
+        text(crate::show::columns::column_key_flag(field_type)),
         text(&crate::show::columns::column_extra(
             field_type,
             table.auto_increment_offset() == Some(offset),
@@ -2244,140 +2345,6 @@ fn numeric_precision_of(field_type: &FieldType, flen: i64) -> i64 {
         _ => 0,
     }
 }
-
-/// One row of Go's collation registry (`parser/charset/charset.go`'s
-/// `collations` table), restricted to the names `collate.newCollatorMap`
-/// registers minus the hidden `utf8mb4_zh_pinyin_tidb_as_cs` — exactly Go's
-/// `GetSupportedCollations()` under new collation, already name-sorted.
-struct SupportedCollation {
-    name: &'static str,
-    charset: &'static str,
-    id: i64,
-    sortlen: i64,
-    pad_space: bool,
-}
-
-impl SupportedCollation {
-    /// Whether this collation is its charset's default — DERIVED from the
-    /// datatype registry, which applies Go's `collate.switchDefaultCollation`
-    /// at startup (under new collation, `gbk`/`gb18030` default to their
-    /// `_chinese_ci` collations, NOT the literal `_bin` ones in
-    /// `CharacterSetInfos`). A literal here was a THIRD spelling of that
-    /// switch, and it was wrong the first time it was read — probe 23
-    /// caught `SHOW CHARACTER SET` and this memtable disagreeing.
-    fn is_default(&self) -> bool {
-        tidb_charset::Collation::from_name(self.name)
-            .is_some_and(|collation| collation.charset().default_collation() == collation)
-    }
-}
-
-const SUPPORTED_COLLATIONS: &[SupportedCollation] = &[
-    SupportedCollation {
-        name: "ascii_bin",
-        charset: "ascii",
-        id: 65,
-        sortlen: 1,
-        pad_space: true,
-    },
-    SupportedCollation {
-        name: "binary",
-        charset: "binary",
-        id: 63,
-        sortlen: 1,
-        pad_space: false,
-    },
-    SupportedCollation {
-        name: "gb18030_bin",
-        charset: "gb18030",
-        id: 249,
-        sortlen: 1,
-        pad_space: true,
-    },
-    SupportedCollation {
-        name: "gb18030_chinese_ci",
-        charset: "gb18030",
-        id: 248,
-        sortlen: 1,
-        pad_space: true,
-    },
-    SupportedCollation {
-        name: "gbk_bin",
-        charset: "gbk",
-        id: 87,
-        sortlen: 1,
-        pad_space: true,
-    },
-    SupportedCollation {
-        name: "gbk_chinese_ci",
-        charset: "gbk",
-        id: 28,
-        sortlen: 1,
-        pad_space: true,
-    },
-    SupportedCollation {
-        name: "latin1_bin",
-        charset: "latin1",
-        id: 47,
-        sortlen: 1,
-        pad_space: true,
-    },
-    SupportedCollation {
-        name: "utf8_bin",
-        charset: "utf8",
-        id: 83,
-        sortlen: 1,
-        pad_space: true,
-    },
-    SupportedCollation {
-        name: "utf8_general_ci",
-        charset: "utf8",
-        id: 33,
-        sortlen: 1,
-        pad_space: true,
-    },
-    SupportedCollation {
-        name: "utf8_unicode_ci",
-        charset: "utf8",
-        id: 192,
-        sortlen: 8,
-        pad_space: true,
-    },
-    SupportedCollation {
-        name: "utf8mb4_0900_ai_ci",
-        charset: "utf8mb4",
-        id: 255,
-        sortlen: 0,
-        pad_space: false,
-    },
-    SupportedCollation {
-        name: "utf8mb4_0900_bin",
-        charset: "utf8mb4",
-        id: 309,
-        sortlen: 1,
-        pad_space: false,
-    },
-    SupportedCollation {
-        name: "utf8mb4_bin",
-        charset: "utf8mb4",
-        id: 46,
-        sortlen: 1,
-        pad_space: true,
-    },
-    SupportedCollation {
-        name: "utf8mb4_general_ci",
-        charset: "utf8mb4",
-        id: 45,
-        sortlen: 1,
-        pad_space: true,
-    },
-    SupportedCollation {
-        name: "utf8mb4_unicode_ci",
-        charset: "utf8mb4",
-        id: 224,
-        sortlen: 8,
-        pad_space: true,
-    },
-];
 
 /// Go `setDataFromCharacterSets` (`infoschema_reader.go:1804`) over
 /// `charset.CharacterSetInfos`, name-sorted as `GetSupportedCharsets` sorts.
@@ -2617,6 +2584,31 @@ fn go_sprint_json(value: &serde_json::Value) -> String {
     }
 }
 
+/// Go `escapeTiFlashStringLiteral`: `value` as a SQL string literal for a query
+/// sent to TiFlash. TiFlash's parser does not know MySQL's `\Z` for ASCII SUB
+/// (0x1a) and reads it as a `Z`, so that escape is written `\x1a`.
+fn escape_tiflash_string_literal(value: &str) -> String {
+    let escaped = tidb_sqlescape::must_escape_sql_text("%?", &[tidb_sqlescape::SqlArg::String(value.as_bytes())]);
+    if !value.contains('\x1a') {
+        return escaped;
+    }
+    let mut out = String::with_capacity(escaped.len() + 2);
+    let mut chars = escaped.chars();
+    while let Some(c) = chars.next() {
+        match (c, if c == '\\' { chars.next() } else { None }) {
+            (_, Some('Z')) => out.push_str("\\x1a"),
+            (_, Some(next)) => out.extend(['\\', next]),
+            (_, None) => out.push(c),
+        }
+    }
+    out
+}
+
+/// Go `escapeTiFlashStringList`.
+pub(crate) fn escape_tiflash_string_list(values: &std::collections::BTreeSet<String>) -> String {
+    values.iter().map(|value| escape_tiflash_string_literal(value)).collect::<Vec<_>>().join(",")
+}
+
 /// Go `TiFlashSystemTableRetriever.retrieve` over every selected instance:
 /// `initialize` lists the TiFlash stores (`GetStoreServerInfo`, filtered by
 /// the extractor's `TiFlashInstances`) and `dataForTiFlashSystemTables` pages
@@ -2649,8 +2641,7 @@ pub(crate) fn tiflash_system_table_rows(
         .collect();
     let mut instance_ids = Vec::new();
     for info in stores {
-        // Go's `ServerType` is `tiflash` for a write node too.
-        if info.server_type != "tiflash" && info.server_type != "tiflash_write" {
+        if info.server_type != "tiflash" {
             continue;
         }
         if !extractor.tiflash_instances.is_empty() && !extractor.tiflash_instances.contains(&info.address) {
@@ -2724,18 +2715,14 @@ pub(crate) fn tiflash_system_table_rows(
                     let column = output[output_idx].1;
                     output_row[output_idx] = match column.code() {
                         FieldTypeCode::Varchar => text(&value),
-                        FieldTypeCode::LongLong => Datum::Int(value.parse::<i64>().map_err(|_| {
-                            crate::DriverError::unsupported(format!(
-                                "strconv.ParseInt: parsing {}: invalid syntax",
-                                tidb_go_strconv::quote_bytes(value.as_bytes())
-                            ))
-                        })?),
-                        FieldTypeCode::Double => Datum::Real(value.parse::<f64>().map_err(|_| {
-                            crate::DriverError::unsupported(format!(
-                                "strconv.ParseFloat: parsing {}: invalid syntax",
-                                tidb_go_strconv::quote_bytes(value.as_bytes())
-                            ))
-                        })?),
+                        FieldTypeCode::LongLong => Datum::Int(
+                            tidb_go_strconv::parse_int(&value, 10, 64)
+                                .map_err(|(_, error)| crate::DriverError::unsupported(error.to_string()))?,
+                        ),
+                        FieldTypeCode::Double => Datum::Real(
+                            tidb_go_strconv::parse_float(&value)
+                                .map_err(|(_, error)| crate::DriverError::unsupported(error.to_string()))?,
+                        ),
                         _ => {
                             return Err(crate::DriverError::unsupported(format!(
                                 "Meet column of unknown type {}",
@@ -2906,17 +2893,17 @@ fn resource_group_row(group: &tidb_model::ResourceGroupInfo) -> Vec<Datum> {
 /// the fixed "Yes"; IS_DEFAULT is empty rather than "No" for a non-default
 /// collation — Go's own spelling.
 fn collations_rows() -> Vec<Vec<Datum>> {
-    SUPPORTED_COLLATIONS
+    tidb_datatype::supported_collations()
         .iter()
         .map(|c| {
             vec![
-                text(c.name),
-                text(c.charset),
-                Datum::Int(c.id),
-                text(if c.is_default() { "Yes" } else { "" }),
+                text(&c.name),
+                text(&c.charset_name),
+                Datum::Int(i64::from(c.id)),
+                text(if c.is_default { "Yes" } else { "" }),
                 text("Yes"),
-                Datum::Int(c.sortlen),
-                text(if c.pad_space { "PAD SPACE" } else { "NO PAD" }),
+                Datum::Int(c.sortlen as i64),
+                text(&c.pad_attribute),
             ]
         })
         .collect()
@@ -2970,6 +2957,10 @@ mod tiflash_system_table_tests {
             self.sent.lock().unwrap().push((address.to_owned(), sql.to_owned()));
             Ok(serde_json::to_vec(&(self.answer)(address, sql)).unwrap())
         }
+
+        fn keyspace_id(&self) -> u32 {
+            7
+        }
     }
 
     fn store(server_type: &str, address: &str) -> ClusterServer {
@@ -2998,16 +2989,16 @@ mod tiflash_system_table_tests {
             answer: Box::new(|address, sql| {
                 let rows = if address == "tf1:3930" && sql.ends_with("LIMIT 0, 1024") { 1024 } else { 1 };
                 serde_json::json!({
-                    "meta": [{"name": "tidb_database"}, {"name": "unknown"}, {"name": "TABLE_ID"}, {"name": "delta_rate_rows"}],
+                    "meta": [{"name": "tidb_database"}, {"name": "keyspace_id"}, {"name": "TABLE_ID"}, {"name": "delta_rate_rows"}],
                     "data": (0..rows).map(|i| serde_json::json!(["test", 7, i.to_string(), 1000000])).collect::<Vec<_>>(),
                 })
             }),
         };
-        let stores = [store("tikv", "kv:20160"), store("tiflash", "tf1:3930"), store("tiflash_write", "tf2:3930")];
+        let stores = [store("tikv", "kv:20160"), store("tiflash", "tf1:3930"), store("tiflash", "tf2:3930")];
         let mut extractor = TiFlashSystemTableExtractor::default();
-        extractor.database_set.insert("test".to_owned());
+        extractor.tidb_databases.insert("test".to_owned());
         let read = |columns: &[&str], extractor: &TiFlashSystemTableExtractor| {
-            tiflash_system_table_rows("TIFLASH_TABLES", &names(columns), extractor, &stores, None, Some(&client), &catalog)
+            tiflash_system_table_rows("TIFLASH_TABLES", &names(columns), extractor, &stores, tidb_config_kerneltype::is_next_gen().then_some(7), Some(&client), &catalog)
         };
         let columns = tidb_infoschema::infoschema_meta::table_schema("TIFLASH_TABLES").unwrap();
         let at = |name: &str| columns.iter().position(|(column, _)| column == name).unwrap();
@@ -3019,7 +3010,8 @@ mod tiflash_system_table_tests {
         assert_eq!(rows[1024][at("TIFLASH_INSTANCE")], text("tf1:3930"));
         assert_eq!(rows[1025][at("TIFLASH_INSTANCE")], text("tf2:3930"));
         let sent: Vec<_> = client.sent.lock().unwrap().drain(..).collect();
-        let base = "SELECT * FROM system.dt_tables WHERE tidb_database IN ('test')";
+        let keyspace = if tidb_config_kerneltype::is_next_gen() { "keyspace_id=7 AND " } else { "" };
+        let base = format!("SELECT * FROM system.dt_tables WHERE {keyspace}tidb_database IN ('test')");
         assert_eq!(
             sent,
             [
@@ -3049,6 +3041,39 @@ mod tiflash_system_table_tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("strconv.ParseInt: parsing \"1e+06\": invalid syntax"), "{error}");
+    }
+
+    /// Go `TestTiFlashSystemTableQueryEscaping`: the names of the predicates
+    /// stay string literals in the query TiFlash runs.
+    #[test]
+    fn test_tiflash_system_table_query_escaping() {
+        let client = FakeTiFlash {
+            sent: Mutex::new(Vec::new()),
+            answer: Box::new(|_, _| serde_json::json!({"meta": [], "data": []})),
+        };
+        let mut extractor = TiFlashSystemTableExtractor::default();
+        extractor.tidb_databases.insert("test'\x1a or 1=1 -- ".to_owned());
+        extractor.tidb_tables.insert("t'\x1a or 1=1 -- ".to_owned());
+        extractor.tidb_tables.insert("a\\Z\"b".to_owned());
+        let rows = tiflash_system_table_rows(
+            "TIFLASH_TABLES",
+            &names(&["TIDB_DATABASE"]),
+            &extractor,
+            &[store("tiflash", "tf1:3930")],
+            tidb_config_kerneltype::is_next_gen().then_some(7),
+            Some(&client),
+            &tidb_infoschema_perfschema::mock_catalog(),
+        )
+        .unwrap();
+        assert!(rows.is_empty());
+        let keyspace = if tidb_config_kerneltype::is_next_gen() { "keyspace_id=7 AND " } else { "" };
+        assert_eq!(
+            client.sent.lock().unwrap()[0].1,
+            format!(
+                "SELECT * FROM system.dt_tables WHERE {keyspace}tidb_database IN ('test\\'\\x1a or 1=1 -- ') \
+                 AND tidb_table IN ('a\\\\Z\\\"b','t\\'\\x1a or 1=1 -- ') LIMIT 0, 1024"
+            )
+        );
     }
 
     /// Go's TIFLASH_INDEXES names its column and index from the TableInfo of

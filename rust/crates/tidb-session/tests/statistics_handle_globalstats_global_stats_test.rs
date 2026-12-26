@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Go `pkg/statistics/handle/globalstats/global_stats_test.go`'s failpoint
-//! tests (`TestGlobalStatsPanicInIOWorker`, `TestGlobalStatsWithCMSketchErr`,
+//! tests (`TestGlobalStatsPanicInIOWorker`,
 //! `TestGlobalStatsWithHistogramAndTopNErr`, `TestGlobalStatsPanicInCPUWorker`,
 //! `TestGlobalStatsPanicSametime`, `TestGlobalStatsErrorSametime`), on the
 //! mock store through the session, as Go's testkit runs them.
@@ -42,12 +42,6 @@ fn with_failpoint(name: &str, terms: &str) {
 #[test]
 fn test_global_stats_panic_in_io_worker() {
     with_failpoint("PanicInIOWorker", "panic(\"inject panic\")");
-}
-
-/// Go `TestGlobalStatsWithCMSketchErr`.
-#[test]
-fn test_global_stats_with_cm_sketch_err() {
-    with_failpoint("dealCMSketchErr", "return(true)");
 }
 
 /// Go `TestGlobalStatsWithHistogramAndTopNErr`.

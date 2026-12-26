@@ -208,6 +208,48 @@ fn like_respects_equality(source: &Column, target: &Column) -> bool {
         && matches!(source.collation_name(), "binary" | "utf8mb4_0900_bin")
 }
 
+/// Go `dealWithPossibleHybridType`: the constant that takes the place of an
+/// ENUM column is the member it names. `None` for a SET or BIT column, and for
+/// a constant that names no member.
+fn deal_with_possible_hybrid_type(
+    builder: &dyn FunctionBuilder,
+    column: &Column,
+    constant: &Constant,
+) -> Option<Constant> {
+    let Some(column_type) = column.get_static_type().filter(|field_type| field_type.is_hybrid()) else {
+        return Some(constant.clone());
+    };
+    if column_type.code() != FieldTypeCode::Enum {
+        return None;
+    }
+    let ctx = builder.fold_context();
+    let value = constant.eval_in(ctx).ok()?;
+    if maybe_over_optimized_4_plan_cache(
+        ctx.use_plan_cache(),
+        &[Expression::Constant(constant.clone())],
+    ) {
+        ctx.set_skip_plan_cache("Skip plan cache since mutable constant is restored and propagated");
+    }
+    let member = column_type.with_elems_visible(|elements| match &value {
+        Datum::Int(number) => tidb_datatype::parse_enum_value(elements, *number as u64).ok(),
+        Datum::String(name) => tidb_datatype::parse_enum_name(elements, name.bytes(), name.collation()).ok(),
+        _ => None,
+    });
+    match (member, value) {
+        (Some(member), _) => {
+            // Go `types.NewMysqlEnumDatum`.
+            let mut member = Constant::new(
+                Datum::new_enum(member, tidb_charset::Collation::Utf8Mb4Bin),
+                column_type.clone(),
+            );
+            member.collation = column.collation.clone();
+            Some(member)
+        }
+        (None, Datum::Enum(..) | Datum::Set(..)) => Some(constant.clone()),
+        (None, _) => None,
+    }
+}
+
 fn propagate_constant_equalities(
     builder: &dyn FunctionBuilder,
     use_plan_cache: bool,
@@ -617,18 +659,21 @@ fn pick_outer_constants(
         let Some((column, constant)) = extract_column_equal_constant(condition) else {
             continue;
         };
-        if !outer.contains(column) || column.get_static_type().is_some_and(FieldType::is_hybrid) {
+        let Some(constant) = deal_with_possible_hybrid_type(builder, column, constant) else {
+            continue;
+        };
+        if !outer.contains(column) {
             continue;
         }
         visited[offset] = true;
         match known.get(&column.unique_id) {
-            Some(previous) if !constants_agree(column, previous, constant) => {
-                return Err(Some(constant.clone()));
+            Some(previous) if !constants_agree(column, previous, &constant) => {
+                return Err(Some(constant));
             }
             Some(_) => {}
             None => {
                 known.insert(column.unique_id, constant.clone());
-                fresh.push((column.clone(), constant.clone()));
+                fresh.push((column.clone(), constant));
             }
         }
     }

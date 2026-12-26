@@ -102,7 +102,7 @@ impl GcBarrierDaemon {
         let tasks = match task_mgr.get_all_tasks(ctx) {
             Ok(tasks) => tasks,
             Err(err) => {
-                self.warn("get tasks for gc barrier daemon failed", &[error_field(err)]);
+                self.warn("get tasks for gc barrier daemon failed", &[tidb_logutil::zap_error(err)]);
                 return;
             }
         };
@@ -162,7 +162,7 @@ impl GcBarrierDaemon {
                 Err(err) => {
                     self.warn(
                         "read query snapshot metadata failed",
-                        &[Field::new("task-id", Value::I64(*task_id)), error_field(err)],
+                        &[Field::new("task-id", Value::I64(*task_id)), tidb_logutil::zap_error(err)],
                     );
                     Ok(QuerySnapshotTarget::default())
                 }
@@ -233,7 +233,7 @@ impl GcBarrierDaemon {
                                 Field::new("keyspace", Value::Str(target.keyspace.clone())),
                                 Field::new("task-id", Value::I64(target.task_id)),
                                 Field::new("read-ts", Value::U64(target.read_ts)),
-                                error_field(err),
+                                tidb_logutil::zap_error(err),
                             ],
                         );
                     }
@@ -283,10 +283,6 @@ impl GcBarrierDaemon {
         };
         pd_cli.set_gc_barrier(ctx, ks_id, &gc_barrier_id(read_ts), read_ts, read(&GC_BARRIER_TTL))
     }
-}
-
-fn error_field(err: impl std::fmt::Display) -> Field {
-    Field::new("error", Value::Str(err.to_string()))
 }
 
 /// Go `newGCBarrierDaemon`.

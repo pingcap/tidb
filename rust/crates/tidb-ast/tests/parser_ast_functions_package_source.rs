@@ -219,6 +219,7 @@ fn func_call_expr_restore() {
         ),
         (
             Expr::Extract {
+                name: "EXTRACT".into(),
                 unit: "DAY".to_string(),
                 value: Box::new(string("2000-01-01")),
             },
@@ -226,6 +227,7 @@ fn func_call_expr_restore() {
         ),
         (
             Expr::Extract {
+                name: "EXTRACT".into(),
                 unit: "DAY".to_string(),
                 value: Box::new(string("1999-01-01")),
             },
@@ -233,6 +235,7 @@ fn func_call_expr_restore() {
         ),
         (
             Expr::GetFormat {
+                name: "GET_FORMAT".into(),
                 selector: GetFormatSelector::Date,
                 expr: Box::new(string("EUR")),
             },
@@ -240,6 +243,7 @@ fn func_call_expr_restore() {
         ),
         (
             Expr::Position {
+                name: "POSITION".into(),
                 substr: Box::new(string("a")),
                 str: Box::new(string("abc")),
             },
@@ -247,6 +251,7 @@ fn func_call_expr_restore() {
         ),
         (
             Expr::Trim {
+                name: "TRIM".into(),
                 expr: Box::new(string("  bar   ")),
                 remstr: None,
                 direction: None,
@@ -255,6 +260,7 @@ fn func_call_expr_restore() {
         ),
         (
             Expr::Trim {
+                name: "TRIM".into(),
                 expr: Box::new(string("  bar   ")),
                 remstr: Some(Box::new(string("a"))),
                 direction: None,
@@ -380,6 +386,7 @@ fn func_call_expr_restore() {
         ),
         (
             Expr::WeightString {
+                name: "WEIGHT_STRING".into(),
                 expr: Box::new(column(&["a"])),
                 as_type: None,
             },
@@ -387,6 +394,7 @@ fn func_call_expr_restore() {
         ),
         (
             Expr::WeightString {
+                name: "WEIGHT_STRING".into(),
                 expr: Box::new(column(&["test", "a"])),
                 as_type: None,
             },
@@ -461,6 +469,7 @@ fn func_call_expr_restore() {
     ];
     // The BOTH `col1` FROM `col2` row needs column operands directly.
     let col_trim = Expr::Trim {
+        name: "TRIM".into(),
         expr: Box::new(column(&["col2"])),
         remstr: Some(Box::new(column(&["col1"]))),
         direction: Some(TrimDirection::Both),
@@ -474,6 +483,7 @@ fn func_call_expr_restore() {
 
 fn trim(expr: &str, remstr: &str, direction: TrimDirection) -> Expr {
     Expr::Trim {
+        name: "TRIM".into(),
         expr: Box::new(string(expr)),
         remstr: Some(Box::new(string(remstr))),
         direction: Some(direction),
@@ -491,6 +501,7 @@ fn agg(name: &str, distinct: bool, args: Vec<Expr>) -> Expr {
 
 fn weight_str(expr: Expr, as_type: Option<(WeightStringType, u64)>) -> Expr {
     Expr::WeightString {
+        name: "WEIGHT_STRING".into(),
         expr: Box::new(expr),
         as_type,
     }
@@ -515,6 +526,7 @@ fn func_cast_expr_restore() {
     let cases: [(Expr, &str); 5] = [
         (
             Expr::ConvertUsing {
+                name: "CONVERT".into(),
                 expr: Box::new(string("Müller")),
                 charset: "utf8".to_string(),
             },
@@ -522,6 +534,7 @@ fn func_cast_expr_restore() {
         ),
         (
             Expr::ConvertUsing {
+                name: "CONVERT".into(),
                 expr: Box::new(string("Müller")),
                 charset: "utf8mb4".to_string(),
             },

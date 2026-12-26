@@ -239,7 +239,7 @@ impl BindingCache {
         }
     }
     /// Initial load uses the same update path as subsequent refreshes.
-    pub fn from_storage_rows(rows: Vec<Vec<tidb_datatype::Datum>>, max_cost: i64) -> Self {
+    pub fn from_storage_rows(rows: Vec<Binding>, max_cost: i64) -> Self {
         let cache = Self::new(max_cost);
         cache.update_storage_rows(rows, max_cost, true);
         cache
@@ -258,12 +258,12 @@ impl BindingCache {
     pub fn last_update_time(&self) -> String {
         self.last_update_time.lock().unwrap().clone()
     }
-    /// Apply committed storage rows without replacing the live cache or its
+    /// Apply the bindings `read_bindings_from_storage` answered without replacing the live cache or its
     /// frequency sketch. Equal-version reloads preserve the old binding Arc,
     /// including usage timestamps. A same-version live row beats a tombstone.
     pub fn update_storage_rows(
         &self,
-        mut rows: Vec<Vec<tidb_datatype::Datum>>,
+        mut rows: Vec<Binding>,
         max_cost: i64,
         full_load: bool,
     ) {
@@ -277,31 +277,15 @@ impl BindingCache {
         } else {
             binding_time(&last).map(|v| v - chrono::Duration::seconds(10))
         };
-        rows.sort_by_key(|row| {
-            (
-                row.get(5).and_then(tidb_datatype::datum_text::sysvar_datum_text),
-                row.get(4).and_then(tidb_datatype::datum_text::sysvar_datum_text),
-            )
-        });
+        rows.sort_by(|a, b| (&a.update_time, &a.create_time).cmp(&(&b.update_time, &b.create_time)));
         let mut bindings = Vec::with_capacity(rows.len());
-        for row in rows {
-            let updated = row.get(5).and_then(tidb_datatype::datum_text::sysvar_datum_text).unwrap_or_default();
-            if boundary.is_some_and(|boundary| {
-                binding_time(&updated).is_some_and(|value| value <= boundary)
-            }) {
+        for binding in rows {
+            let updated = binding_time(&binding.update_time);
+            if boundary.is_some_and(|boundary| updated.is_some_and(|value| value <= boundary)) {
                 continue;
             }
-            if row.first().and_then(tidb_datatype::datum_text::sysvar_datum_text).as_deref()
-                == Some(crate::binding_utils::BUILTIN_PSEUDO_SQL_4_BIND_LOCK)
-            {
-                continue;
-            }
-            let Some(binding) = Binding::from_storage_row(&row, tidb_lexer::SqlMode::default())
-            else {
-                continue;
-            };
-            if binding_time(&updated) > binding_time(&last) {
-                *last = updated;
+            if updated > binding_time(&last) {
+                last.clone_from(&binding.update_time);
             }
             bindings.push(Arc::new(binding));
         }
@@ -588,6 +572,7 @@ mod tests {
             .map(|value| Datum::new_string_datum(value.to_owned()))
             .collect::<Vec<_>>()
         };
+        let row = |status: &str, updated: &str| crate::binding_utils::new_binding_from_storage(&row(status, updated)).unwrap();
         let old = "2026-09-07 00:00:00";
         let new = "2026-09-07 00:00:01";
         for reversed in [false, true] {
@@ -638,12 +623,6 @@ mod tests {
             BindingCache::from_storage_rows(vec![row("enabled", old)], 1).size(),
             0
         );
-        let mut invalid = row("enabled", new);
-        invalid[1] = Datum::new_string_datum("this is not SQL".to_owned());
-        assert_eq!(
-            BindingCache::from_storage_rows(vec![invalid], 1_000_000).size(),
-            0
-        );
     }
 
     #[test]
@@ -684,6 +663,7 @@ mod tests {
             .map(|value| Datum::new_string_datum(value.to_owned()))
             .collect::<Vec<_>>()
         };
+        let row = |digest: &str, status: &str, updated: &str| crate::binding_utils::new_binding_from_storage(&row(digest, status, updated)).unwrap();
         let quota = 1_000_000;
         let cache = BindingCache::from_storage_rows(
             vec![row("one", "enabled", "2026-10-03 00:00:20.000000")],

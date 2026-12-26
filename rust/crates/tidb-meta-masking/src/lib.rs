@@ -17,6 +17,7 @@
 
 #[cfg(test)]
 use tidb_jemalloc as _;
+use tidb_datatype::DatumRow as _;
 
 mod expression;
 pub use expression::check_expression_syntax;
@@ -41,24 +42,6 @@ pub fn select_sql() -> String {
     query
 }
 
-/// Go `row.GetString`: a string column's bytes.
-fn get_string(row: &[Datum], index: usize) -> String {
-    match &row[index] {
-        Datum::String(text) => String::from_utf8_lossy(text.bytes()).into_owned(),
-        Datum::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-        _ => String::new(),
-    }
-}
-
-/// Go `row.GetInt64`.
-fn get_int64(row: &[Datum], index: usize) -> i64 {
-    match row[index] {
-        Datum::Int(value) => value,
-        Datum::UInt(value) => value as i64,
-        _ => 0,
-    }
-}
-
 /// Go `row.GetTime(index).GoTime(time.UTC)` of a non-NULL column.
 fn get_utc_time(
     row: &[Datum],
@@ -80,11 +63,11 @@ fn get_utc_time(
 ///
 /// An unknown status or restrict option, or an audit time Go cannot hold.
 pub fn decode_masking_policy_row(row: &[Datum]) -> Result<MaskingPolicyInfo, String> {
-    let status = parse_masking_policy_status(&get_string(row, 8))?;
+    let status = parse_masking_policy_status(&row.get_string(8))?;
     let restrict_on = if matches!(row[10], Datum::Null) {
         String::new()
     } else {
-        get_string(row, 10)
+        row.get_string(10)
     };
     let restrict_ops = parse_masking_policy_restrict_ops(&restrict_on)?;
     let zero = MaskingPolicyInfo::default();
@@ -103,19 +86,19 @@ pub fn decode_masking_policy_row(row: &[Datum]) -> Result<MaskingPolicyInfo, Str
     let created_by = if matches!(row[13], Datum::Null) {
         String::new()
     } else {
-        get_string(row, 13)
+        row.get_string(13)
     };
     Ok(MaskingPolicyInfo {
-        id: get_int64(row, 0),
-        name: CiString::new(get_string(row, 1)),
-        db_name: CiString::new(get_string(row, 2)),
-        table_name: CiString::new(get_string(row, 3)),
-        table_id: get_int64(row, 4),
-        column_name: CiString::new(get_string(row, 5)),
-        column_id: get_int64(row, 6),
-        expression: get_string(row, 7),
+        id: row.get_int64(0),
+        name: CiString::new(row.get_string(1)),
+        db_name: CiString::new(row.get_string(2)),
+        table_name: CiString::new(row.get_string(3)),
+        table_id: row.get_int64(4),
+        column_name: CiString::new(row.get_string(5)),
+        column_id: row.get_int64(6),
+        expression: row.get_string(7),
         status,
-        masking_type: parse_masking_policy_type(&get_string(row, 9)),
+        masking_type: parse_masking_policy_type(&row.get_string(9)),
         restrict_ops,
         created_at,
         updated_at,

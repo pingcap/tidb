@@ -17,13 +17,14 @@
 
 use std::collections::HashMap;
 
+use tidb_datatype::DatumRow as _;
 use tidb_dxf::{
     Step, Subtask, SubtaskBase, SubtaskState, SUBTASK_STATE_CANCELED, SUBTASK_STATE_FAILED, SUBTASK_STATE_PENDING,
     SUBTASK_STATE_RUNNING,
 };
 use tidb_dxf_execute::SubtaskSummary;
 
-use crate::converter::{get_bytes, get_int64, get_json_string, get_string, is_null, row2_basic_sub_task};
+use crate::converter::{get_json_string, row2_basic_sub_task};
 use crate::task_table::{sql_args, Arg};
 use crate::{exec_sql, row2_sub_task, task_id_to_key, Result, StorageError, TaskManager, BASIC_SUBTASK_COLUMNS, SUBTASK_COLUMNS};
 
@@ -178,7 +179,7 @@ impl TaskManager {
 		) as combined",
             &sql_args(&args),
         )?;
-        Ok(rows.first().map_or(0, |row| get_int64(row, 0)))
+        Ok(rows.first().map_or(0, |row| row.get_int64(0)))
     }
 
     /// Go `UpdateSubtaskSummary`.
@@ -211,7 +212,7 @@ impl TaskManager {
         )?;
         Ok(rows
             .iter()
-            .map(|row| (SubtaskState::new(get_string(row, 0)), get_int64(row, 1)))
+            .map(|row| (SubtaskState::new(row.get_string(0)), row.get_int64(1)))
             .collect())
     }
 
@@ -236,12 +237,12 @@ impl TaskManager {
         let mut cnt_by_states: HashMap<SubtaskState, i64> = HashMap::with_capacity(rows.len());
         let mut errors = Vec::new();
         for row in &rows {
-            let state = SubtaskState::new(get_string(row, 0));
+            let state = SubtaskState::new(row.get_string(0));
             *cnt_by_states.entry(state.clone()).or_default() += 1;
             if state != SUBTASK_STATE_FAILED && state != SUBTASK_STATE_CANCELED {
                 continue;
             }
-            if let Some(error) = unmarshal_subtask_error(&get_bytes(row, 1), is_null(row, 1))? {
+            if let Some(error) = unmarshal_subtask_error(row.get_bytes(1), row.is_null(1))? {
                 errors.push(error);
             }
         }
@@ -265,7 +266,7 @@ impl TaskManager {
             &sql_args(&args),
         )?;
         rows.iter()
-            .map(|row| unmarshal_subtask_error(&get_bytes(row, 0), is_null(row, 0)))
+            .map(|row| unmarshal_subtask_error(row.get_bytes(0), row.is_null(0)))
             .collect()
     }
 

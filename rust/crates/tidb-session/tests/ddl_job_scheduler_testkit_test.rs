@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/ddl/job_scheduler_testkit_test.go` (`TestDDLScheduling`), on the
+//! Go `pkg/ddl/job_scheduler_testkit_test.go` (`TestDDLScheduling`,
+//! `TestDDLReorgTaskConcurrencyLimit`), on the
 //! mock store through the session, as Go's testkit runs it.
 
 use crate::support::testkit::*;
@@ -145,4 +146,125 @@ fn check(record: &[i64], ids: &[i64]) {
             }
         }
     }
+}
+
+/// Go `require.Eventually` with its 10 s and 10 ms.
+fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !condition() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Go `TestDDLReorgTaskConcurrencyLimit`.
+#[test]
+fn test_ddl_reorg_task_concurrency_limit() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    if tidb_config_kerneltype::is_next_gen() {
+        // Next-gen schedules add index jobs on the background worker pool.
+        return;
+    }
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    let default_limit = (std::thread::available_parallelism().map_or(1, |n| n.get()) / 4).clamp(1, 10);
+    let total = default_limit + 2;
+    for i in 0..total {
+        tk.must_exec(&format!("create table t{i} (a int)"));
+    }
+
+    // Count dispatch synchronously in the scheduler and hold each worker
+    // before its first transaction.
+    let dispatched = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&dispatched);
+    let _delivery = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeDeliveryJob", move |job| {
+        if job.downcast_mut::<tidb_model::Job>().unwrap().type_ == tidb_model::ActionType::ACTION_ADD_INDEX {
+            count.fetch_add(1, SeqCst);
+        }
+    });
+    let (release, released) = tidb_goruntime::chan::bounded::<()>(1);
+    let _transit = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep", move |arg| {
+        let held = {
+            let job = arg.downcast_mut::<tidb_model::JobW>().unwrap().job.as_ref().unwrap().read();
+            job.type_ == tidb_model::ActionType::ACTION_ADD_INDEX && job.is_queueing()
+        };
+        if held {
+            let _ = released.recv();
+        }
+    });
+    let workers: Vec<_> = (0..total)
+        .map(|i| {
+            let mut worker = tk.new_tk();
+            std::thread::spawn(move || worker.must_exec(&format!("alter table test.t{i} add index idx(a)")))
+        })
+        .collect();
+    eventually("every index job is queued", || {
+        tk.must_query("select count(*) from mysql.tidb_ddl_job where reorg = 1").rows()[0][0] == total.to_string()
+    });
+    // A later general DDL can finish only after the scheduler has considered
+    // the earlier index jobs.
+    tk.must_exec("create table at_default (a int)");
+    assert_eq!(dispatched.load(SeqCst), default_limit);
+
+    tk.must_exec(&format!("set global tidb_ddl_reorg_task_concurrency_limit = {}", default_limit + 1));
+    eventually("a higher limit admits one more job", || dispatched.load(SeqCst) == default_limit + 1);
+
+    tk.must_exec("set global tidb_ddl_reorg_task_concurrency_limit = 0");
+    tk.must_exec("create table after_reset (a int)");
+    // The job leaves the queue before the worker returns. Wait for its slot
+    // to be free.
+    let returned = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&returned);
+    let _returned = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterDDLWorkerReturned", move |reorg| {
+        if *reorg.downcast_mut::<bool>().unwrap() {
+            seen.store(true, SeqCst);
+        }
+    });
+    release.send(()).unwrap();
+    eventually("the released worker returns", || returned.load(SeqCst));
+    // The default number of jobs are still running, so the free slot must
+    // stay idle.
+    tk.must_exec("create table after_completion (a int)");
+    assert_eq!(dispatched.load(SeqCst), default_limit + 1);
+    // Dropping below the default limit must admit the last job without
+    // another SET GLOBAL.
+    release.send(()).unwrap();
+    eventually("the last job is admitted", || dispatched.load(SeqCst) == total);
+    drop(release);
+    for worker in workers {
+        worker.join().unwrap();
+    }
+}
+
+/// Go `TestLoadDDLDistributeVars`' task limits
+/// (`pkg/executor/test/ddl/ddl_test.go`).
+#[test]
+fn test_load_ddl_distribute_vars() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use tidb_vardef::{DDL_REORG_TASK_CONCURRENCY_LIMIT as DDL_LIMIT, DXF_TASK_CONCURRENCY_LIMIT as DXF_LIMIT};
+    let names = ["tidb_ddl_reorg_task_concurrency_limit", "tidb_dxf_task_concurrency_limit"];
+    if tidb_config_kerneltype::is_next_gen() {
+        for name in names {
+            assert!(tidb_variable::sysvar::get_sys_var(name).is_none(), "{name}");
+        }
+        return;
+    }
+    let mut tk = TestKit::new();
+    let limits = "select @@global.tidb_ddl_reorg_task_concurrency_limit, @@global.tidb_dxf_task_concurrency_limit";
+    assert_eq!(tk.must_query(limits).rows(), [["0", "0"]]);
+    for name in names {
+        tk.must_exec_to_err(&format!("set session {name} = 64"));
+        tk.must_get_err_code(&format!("set global {name} = invalid_val"), 1232);
+    }
+    tk.must_exec("set global tidb_ddl_reorg_task_concurrency_limit = 128");
+    assert_eq!((DDL_LIMIT.load(SeqCst), DXF_LIMIT.load(SeqCst)), (128, 0));
+    tk.must_exec("set global tidb_dxf_task_concurrency_limit = 1000");
+    assert_eq!(tk.must_query(limits).rows(), [["128", "1000"]]);
+    tk.must_exec("set global tidb_ddl_reorg_task_concurrency_limit = 129");
+    tk.must_exec("set global tidb_dxf_task_concurrency_limit = 1001");
+    assert_eq!(tk.must_query(limits).rows(), [["128", "1000"]]);
+    tk.must_exec("set global tidb_ddl_reorg_task_concurrency_limit = 0");
+    assert_eq!((DDL_LIMIT.load(SeqCst), DXF_LIMIT.load(SeqCst)), (0, 1000));
+    tk.must_exec("set global tidb_dxf_task_concurrency_limit = default");
+    assert_eq!(DXF_LIMIT.load(SeqCst), 0);
 }

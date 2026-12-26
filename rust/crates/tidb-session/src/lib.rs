@@ -607,6 +607,9 @@ pub struct Session {
     /// `ROW_COUNT()` promotion that a routed statement does not reach
     /// through the executor's own boundary.
     routed_statement_kind: Option<crate::classify::StatementKind>,
+    /// The `PlanCacheStmt.UncacheableReason` of the prepared statement a
+    /// routed EXECUTE runs, while it runs.
+    routed_uncacheable_reason: Option<String>,
     previous_summary_statement: Option<Arc<tidb_executor::exec_stmt_observation::StatementLogText>>,
     statement_stats: Arc<tidb_topsql_stmtstats::StatementStats>,
     /// Go's statement ctx values (`RUDetails`, resource-group taggers) of the
@@ -683,11 +686,8 @@ pub struct Session {
     /// The warnings the last statement produced, which Go keeps in
     /// `StmtCtx.warnings` and `SHOW WARNINGS` reads.
     warnings: Vec<SqlWarn>,
-    /// Go `handleQuery`'s `parserWarns`: the multi-statement 8130 warning is
-    /// carried OUTSIDE the per-statement warning buffer and appended to the
-    /// LAST statement's context after it runs (`conn.go:2262`), so the reset
-    /// each statement performs cannot clear it.
-    deferred_multi_statement_warning: bool,
+    /// Go `handleQuery`'s `parserWarns` of the running multi-statement text.
+    multi_statements: warnings::MultiStatements,
     /// Why Go's prepared plan cache refused the running EXECUTE (`hint_only`
     /// without `use_plan_cache()`, or an `ignore_plan_cache()` hint),
     /// reported after the uncached statement's boundary.
@@ -885,8 +885,9 @@ pub struct Session {
     /// Go's session-local `SessionStatsItem`, swept into the statistics
     /// handle independently of statement execution.
     stats_collector: Option<std::sync::Arc<tidb_stats_handle_usage::SessionStatsItem>>,
-    /// Go `SessionVars.TxnCtx.TableDeltaMap`, published only after commit.
-    transaction_table_delta: std::sync::Arc<tidb_variable::table_delta::TableDeltaMap>,
+    /// Go `SessionVars.TxnCtx.TableDeltaMap`, published only after commit,
+    /// and `InsertTTLRowsCount`.
+    txn_writes: std::sync::Arc<tidb_variable::table_delta::TxnWrites>,
     /// Parsed-products cache over the raw system-variable text, keyed by
     /// [`vars::SessionVars::generation`]. Go holds these as typed fields on
     /// `SessionVars`, updated by each variable's `SetSession` hook, so a
@@ -1257,6 +1258,7 @@ impl Session {
             ctx_exec_details: None,
             routed_statement_observation_depth: 0,
             routed_statement_kind: None,
+            routed_uncacheable_reason: None,
             previous_summary_statement: None,
             statement_stats: tidb_topsql_stmtstats::create_statement_stats(),
             statement_kv_context: tidb_kv::StatementKvContextCell::default(),
@@ -1281,7 +1283,7 @@ impl Session {
             active_resource_group: "default".to_owned(),
             statement_retargets_txn_resource_group: false,
             warnings: Vec::new(),
-            deferred_multi_statement_warning: false,
+            multi_statements: warnings::MultiStatements::default(),
             pending_plan_cache_refusal: None,
             hints_from_cached_plan: false,
             in_show_warning: false,
@@ -1353,9 +1355,7 @@ impl Session {
             ddl_job_history_store: None,
             statement_handles: StatementHandles::default(),
             stats_collector: None,
-            transaction_table_delta: std::sync::Arc::new(
-                tidb_variable::table_delta::TableDeltaMap::new(),
-            ),
+            txn_writes: std::sync::Arc::default(),
             mdl_related_tables: None,
             mdl_statement_locks: MdlStatementLocks::Off,
             mdl_tables_recorded_by_plan_cache: false,
@@ -1555,6 +1555,7 @@ mod compiler_session;
 mod stmt_ctx_session;
 mod tiflash_cluster;
 mod execute_prepared;
+mod field_list;
 mod prepare_build;
 pub use binding_arm::GlobalBindingWriter;
 use tidb_executor::blacklist;
@@ -1580,13 +1581,13 @@ mod gcutil;
 mod mview_session;
 pub mod restricted_sql;
 mod session_telemetry;
-pub mod session_metrics;
+pub mod session_log;
+mod session_metrics;
 mod identity;
 pub mod load_stats_arm;
 mod perfschema_retriever;
 use tidb_executor::compiler::non_prepared_plan_cache;
 mod nontransactional;
-pub use nontransactional::{NonTransactionalDml, NonTransactionalInput, NonTransactionalStep};
 mod noop;
 mod observation;
 use tidb_executor::compiler::prepared_ast;
@@ -1828,7 +1829,7 @@ impl Session {
         let process = self.process.as_ref()?.transaction_updater();
         Some(tidb_sessionctx::select_lock::LockStateObserver::new(
             move |waiting| {
-                process.transaction_state(if waiting { "LockWaiting" } else { "Running" });
+                process.transaction_lock_waiting(waiting);
             },
         ))
     }
@@ -1838,7 +1839,7 @@ impl Session {
         let Some(process) = self.process.as_ref() else {
             return;
         };
-        process.transaction_state(if waiting { "LockWaiting" } else { "Running" });
+        process.transaction_lock_waiting(waiting);
     }
 
     /// Binds the node's server-info syncer, which is what
@@ -2129,7 +2130,7 @@ impl Session {
 
     /// Publishes Go's committed `TxnCtx.TableDeltaMap` to the session collector.
     pub fn publish_table_delta(&self) {
-        let delta = self.transaction_table_delta.get_delta_and_reset();
+        let delta = self.txn_writes.table_delta_map.get_delta_and_reset();
         if let Some(collector) = &self.stats_collector {
             for (table_id, item) in delta {
                 if table_id > 0 {
@@ -2139,25 +2140,26 @@ impl Session {
         }
     }
 
-    /// Discards Go's rolled-back `TxnCtx.TableDeltaMap`.
-    pub fn clear_table_delta(&self) {
-        self.transaction_table_delta.reset();
+    /// Discards what the rolled-back transaction's rows added to Go's
+    /// `TxnCtx`.
+    pub fn clear_txn_writes(&self) {
+        self.txn_writes.reset();
     }
 
-    /// Clones Go's table-delta part of one transaction savepoint.
+    /// Clones the written rows' part of one transaction savepoint.
     #[must_use]
-    pub fn table_delta_savepoint(
+    pub fn txn_writes_savepoint(
         &self,
-    ) -> tidb_variable::table_delta::TableDeltaSavepoint {
-        self.transaction_table_delta.snapshot()
+    ) -> tidb_variable::table_delta::TxnWritesSavepoint {
+        self.txn_writes.get_current_savepoint()
     }
 
-    /// Restores Go's table-delta part of one transaction savepoint.
-    pub fn restore_table_delta_savepoint(
+    /// Restores the written rows' part of one transaction savepoint.
+    pub fn restore_txn_writes_savepoint(
         &self,
-        savepoint: tidb_variable::table_delta::TableDeltaSavepoint,
+        savepoint: tidb_variable::table_delta::TxnWritesSavepoint,
     ) {
-        self.transaction_table_delta.restore(savepoint);
+        self.txn_writes.restore_by_savepoint(savepoint);
     }
 
     /// Installs the same storage authority `kv.Storage.GetLockWaits` reads in
@@ -2879,6 +2881,7 @@ impl Session {
         // Go `handleQuery` clears `InMultiStmts` for every COM_QUERY and sets
         // it once a multi-statement text is admitted.
         self.vars.in_multi_stmts = false;
+        self.finish_multi_statements();
         // Go parses this text ONCE; the admission parse below is this tier's
         // second pass over every COM_QUERY. A text that provably holds exactly
         // one statement needs no admission answer from a parser -- the
@@ -2915,9 +2918,10 @@ impl Session {
                     return Err(DriverError::from((&tidb_server_err::servererr_errors::ERR_MULTI_STATEMENT_DISABLED).gen_with_stack(DISABLED.to_owned())))
                 }
                 1 => {}
-                _ => self.deferred_multi_statement_warning = true,
+                _ => self.multi_statements.mode_warning = true,
             }
         }
+        self.multi_statements.left = statements.len();
         // Each statement's exact source bytes (Go `OriginalText`), carried as
         // the whole text was for the parse each one gets again.
         Ok(statements
@@ -2928,21 +2932,11 @@ impl Session {
             .collect())
     }
 
-    /// Go `conn.go:2262`: after the LAST statement of a multi-statement
-    /// COM_QUERY runs, the parser-level warnings its admission produced are
-    /// appended to that statement's context, where the next `SHOW WARNINGS`
-    /// reads them. An aborted chain never reaches this, exactly as Go's
-    /// error return drops `parserWarns`.
-    pub fn flush_multi_statement_warning(&mut self) {
-        if std::mem::take(&mut self.deferred_multi_statement_warning) {
-            self.append_warning(
-                WarningLevel::Warning,
-                8130,
-                "client has multi-statement capability disabled. Run SET GLOBAL \
-                 tidb_multi_statement_mode='ON' after you understand the security risk"
-                    .to_owned(),
-            );
-        }
+    /// The end of a multi-statement COM_QUERY, complete or aborted: Go's
+    /// `parserWarns` lives as long as `handleQuery`, so what an aborted text
+    /// did not hand to its last statement is dropped.
+    pub fn finish_multi_statements(&mut self) {
+        self.multi_statements = warnings::MultiStatements::default();
     }
 
     /// Go `ExecStmt.OutputNames` of the last statement's materialized query
@@ -2954,8 +2948,6 @@ impl Session {
         (&self.last_result_output_names, &self.last_result_current_db)
     }
 
-    /// Parses and executes one SQL statement, reducing the output to rows
-    /// or an affected count.
     /// The autocommit `EXPLAIN ANALYZE` write the statement left to render
     /// once it committed.
     pub(crate) fn take_pending_explain_analyze(&mut self) -> Option<tidb_executor::AnalyzedWrite> {
@@ -2970,8 +2962,11 @@ impl Session {
         result
     }
 
-    /// Runs `sql` and returns its rows or affected count.
+    /// Runs `sql` and returns its rows or affected count: the tests' entry,
+    /// where an ANALYZE first waits for the rows it is to count.
     pub fn run(&mut self, sql: &str) -> Result<StmtResult, DriverError> {
+        #[cfg(any(test, feature = "testkit"))]
+        testkit::commits_land_before_analyze(self, sql);
         Ok(match self.run_with_columns(sql)? {
             StmtOutput::Rows { rows, .. } => StmtResult::Rows(rows),
             StmtOutput::Affected(count) => StmtResult::Affected(count),
@@ -3277,11 +3272,7 @@ impl Session {
         execute: impl FnOnce(&mut Self) -> Result<StmtOutput, DriverError>,
     ) -> Result<(StmtOutput, Option<ResultMaterializationAuthority>), DriverError> {
         self.begin_statement_execution(sql)?;
-        let table_delta_savepoint = self.table_delta_savepoint();
         let result = execute(self);
-        if result.is_err() {
-            self.restore_table_delta_savepoint(table_delta_savepoint);
-        }
         let result_authority = (capture_result_authority
             && matches!(&result, Ok(StmtOutput::Rows { .. })))
         .then(|| self.result_materialization_authority());
@@ -4118,10 +4109,7 @@ impl tidb_planner::plan_builder::stmt_build::SessionPlanContext for Session {
     }
 
     fn login_user(&self) -> Option<String> {
-        // Go `SessionVars.User.Username`: the name the process list shows.
-        self.current_identity()
-            .is_some()
-            .then(|| self.process_list_user())
+        self.vars.user.as_deref().map(|user| user.username.clone())
     }
 
     fn user_identity(&self) -> Option<(String, String)> {
@@ -4334,27 +4322,6 @@ impl std::fmt::Debug for PipelinedDmlDecision {
     }
 }
 
-impl PipelinedDmlDecision {
-    /// Go `GetTableReferredForeignKeys(db, table)` is not empty.
-    fn table_is_referred(is: &SessionExtendedInfoSchema, db: &str, table: &str) -> bool {
-        use tidb_hack::{GoCaseCompare as _, GoToLower as _};
-        if let Some(v2) = is.v2() {
-            return !v2.get_table_referred_foreign_keys(&db.go_to_lower(), &table.go_to_lower()).is_empty();
-        }
-        is.table_entries().any(|(_, _, entry)| {
-            let tidb_infoschema::TableEntry::Kv(child) = entry else {
-                return false;
-            };
-            child.read_meta().foreign_keys.iter_deref().any(|fk| {
-                let fk = fk.read();
-                fk.version >= tidb_model::table::FK_VERSION1
-                    && fk.ref_schema.original().go_lower_eq(db)
-                    && fk.ref_table.original().go_lower_eq(table)
-            })
-        })
-    }
-}
-
 impl tidb_sessionctx::SessionTxnFuture for PipelinedDmlDecision {
     fn bulk_dml_enabled(&self) -> bool {
         self.bulk_dml_enabled
@@ -4432,7 +4399,7 @@ impl tidb_sessionctx::SessionTxnFuture for PipelinedDmlDecision {
             };
             let info = info.read();
             if ctx.foreign_key_checks()
-                && (!info.foreign_keys.is_empty() || Self::table_is_referred(is, &table.db, &table.table))
+                && (!info.foreign_keys.is_empty() || !is.get_table_referred_foreign_keys(&table.db, &table.table).is_empty())
             {
                 warn("Pipelined DML can not be used on table with foreign keys when foreign_key_checks = ON. Fallback to standard mode");
                 return None;
@@ -4499,6 +4466,7 @@ impl Session {
                     source_type: self.vars.request_source_type.clone(),
                     explicit_source_type: self.vars.explicit_request_source_type().to_owned(),
                 });
+                options.write_level.disk_full_opt = self.vars.disk_full_opt;
                 return options;
             }
         }
@@ -4594,6 +4562,11 @@ pub(crate) struct StatementHandles {
     /// published (`publish_statement_resource_group`): its second
     /// publication, after its hints, is skipped when neither changed.
     published_resource_group: std::cell::RefCell<(String, tidb_goruntime::proc::Priority)>,
+    /// The query counter of the last statement's resource group.
+    resource_group_queries: std::cell::RefCell<Option<(String, tikv_client::metrics::ShardedCounter)>>,
+    /// Whether the last observed statement failed in Go's `Compile`, before
+    /// `ExecStmt.Exec` sets `StmtCtx.StmtType`.
+    compile_failed: bool,
     /// Go `SetOptionsOnTxnActive`'s values read off the session variables,
     /// kept for the variable-table generation (and restricted flag) they
     /// were read at.
@@ -4653,7 +4626,7 @@ pub(crate) struct StatementHandles {
     /// on a statement's first use and dropped when the session replaces an
     /// input: Go's statement reaches the same cells through the session, so
     /// one callback serves every statement.
-    pub(crate) builtin_function_usage_inc: std::sync::OnceLock<std::sync::Arc<dyn Fn(&str) + Send + Sync>>,
+    pub(crate) builtin_function_usage_inc: std::sync::OnceLock<std::sync::Arc<dyn Fn(&'static str) + Send + Sync>>,
     pub(crate) column_stats_usage: std::sync::OnceLock<Option<tidb_sessionctx::ColStatsUsageUpdater>>,
     pub(crate) tiflash_cluster: std::sync::OnceLock<Option<std::sync::Arc<dyn tidb_sessionctx::TiFlashClusterInfo>>>,
     /// The current database's name as the statement contexts share it.
@@ -4814,6 +4787,8 @@ impl Default for StatementHandles {
             mdl_name_ids: Default::default(),
             view_tables: Default::default(),
             published_resource_group: std::cell::RefCell::new((String::new(), tidb_goruntime::proc::Priority::Normal)),
+            resource_group_queries: std::cell::RefCell::new(None),
+            compile_failed: false,
             txn_options_from_vars: Default::default(),
             pipelined_dml_decision: Default::default(),
             kv_kill_signal: Default::default(),

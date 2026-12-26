@@ -323,25 +323,13 @@ impl<'sql> Parser<'sql> {
         let rest = text
             .strip_prefix("@@")
             .ok_or_else(|| self.err_here("expected a system variable"))?;
-        let (is_global, is_instance, name) = match rest.split_once('.') {
-            Some((prefix, name)) if prefix.eq_ignore_ascii_case("GLOBAL") => (true, false, name),
-            Some((prefix, name)) if prefix.eq_ignore_ascii_case("INSTANCE") => (false, true, name),
-            Some((prefix, name))
-                if prefix.eq_ignore_ascii_case("SESSION")
-                    || prefix.eq_ignore_ascii_case("LOCAL") =>
-            {
-                (false, false, name)
-            }
-            _ => (false, false, rest),
-        };
-        if name.is_empty() {
+        let quoted = rest.ends_with(['`', '\'', '"']);
+        let (scope, name) = self.parse_system_variable(rest);
+        if name.is_empty() && !quoted {
             return Err(self.err_here("expected a system variable name"));
         }
-        Ok((
-            is_global,
-            is_instance,
-            decode_set_variable_name(self, name).to_ascii_lowercase(),
-        ))
+        let is = |wanted| scope == Some(wanted);
+        Ok((is(tidb_ast::SysVarScope::Global), is(tidb_ast::SysVarScope::Instance), name))
     }
 
     /// Go `parseVariableName`.
@@ -452,14 +440,4 @@ impl<'sql> Parser<'sql> {
 
 fn set_stmt(set: SetStmt) -> SessionStmt {
     SessionStmt::Set(Box::new(set))
-}
-
-fn decode_set_variable_name(parser: &Parser<'_>, raw: &str) -> String {
-    if matches!(raw.as_bytes().first(), Some(b'\'') | Some(b'"')) {
-        parser.decode_string(raw)
-    } else if raw.starts_with('`') && raw.ends_with('`') && raw.len() >= 2 {
-        raw[1..raw.len() - 1].replace("``", "`")
-    } else {
-        raw.to_string()
-    }
 }

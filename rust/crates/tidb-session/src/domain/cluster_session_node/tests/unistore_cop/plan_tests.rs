@@ -231,6 +231,9 @@ fn plan_replayer_dump_writes_gos_archive_and_status() {
     let text = |name: &str| String::from_utf8(files[name].clone()).unwrap();
     assert_eq!(text("sql/sql0.sql"), "SELECT * FROM replayed WHERE a = 1");
     assert!(!text("sql_meta.toml").contains("enableHistoricalStats"), "{}", text("sql_meta.toml"));
+    // Go `GetTxnManager(sctx).GetStmtReadTS()`.
+    assert!(!text("sql_meta.toml").contains("startTS = \"0\""), "{}", text("sql_meta.toml"));
+    assert!(text("sql_meta.toml").contains("startTS = \""), "{}", text("sql_meta.toml"));
     assert!(text("schema/test.replayed.schema.txt").starts_with("create database if not exists `test`; use `test`;CREATE TABLE `replayed`"));
     assert!(text("explain.txt").contains("IndexLookUp") || text("explain.txt").contains("Reader"), "{}", text("explain.txt"));
     let stats: serde_json::Value = serde_json::from_slice(&files["stats/test.replayed.json"]).unwrap();
@@ -1858,8 +1861,10 @@ fn for_update_of_checks_its_targets_on_the_point_get_fast_path() {
 
 /// Go charges a plan by the sum of every operator's `MemoryUsage()` and the
 /// plan cache refuses one above `tidb_plan_cache_max_plan_size`
-/// (`plan_cacheable_checker.go:588`). The sizes below were measured on Go 1.27
-/// of this branch for each statement over `t(a int, b int, c varchar(20))` and
+/// (`plan_cacheable_checker.go:588`). The sizes below are the smallest limit,
+/// to 0.5%, under which Go master (with 832275027f, which stopped charging an
+/// ordinary table's column names) caches each statement over
+/// `t(a int, b int, c varchar(20))` and
 /// `ti(id int primary key, k int, k2 int, v int, key(k), key(k2))`; a plan
 /// under 3% above Go's size must still be cached and one 3% below must be
 /// refused, which fails if any operator's own terms go missing (the partition
@@ -1885,26 +1890,26 @@ fn plan_cache_admission_follows_go_plan_sizes() {
         .execute_write("SET @@tidb_hash_join_concurrency = 1")
         .unwrap();
     let cases: [(&str, i64); 15] = [
-        ("select * from t where a=1", 13_753),
-        ("select a from t", 8_406),
-        ("select * from t where a<10 order by b limit 5", 15_385),
-        ("select a, count(*) from t group by a", 12_488),
-        ("select * from t order by a", 9_245),
-        ("select * from t limit 3", 9_144),
-        ("select max(a) from t", 16_911),
-        ("select k from ti where k=1", 8_056),
-        ("select * from ti where k=1", 12_892),
+        ("select * from t where a=1", 12_033),
+        ("select a from t", 6_640),
+        ("select * from t where a<10 order by b limit 5", 13_769),
+        ("select a, count(*) from t group by a", 10_864),
+        ("select * from t order by a", 7_534),
+        ("select * from t limit 3", 7_406),
+        ("select max(a) from t", 15_473),
+        ("select k from ti where k=1", 7_290),
+        ("select * from ti where k=1", 12_182),
         (
             "select /*+ use_index_merge(ti) */ * from ti where k=1 or k2=2",
-            36_936,
+            36_751,
         ),
-        ("select a from t union all select b from t", 17_523),
-        ("select * from ti where k>2 and v<5", 19_328),
-        ("select distinct a from t", 10_385),
-        ("select * from t where a in (select k from ti)", 32_745),
+        ("select a from t union all select b from t", 14_106),
+        ("select * from ti where k>2 and v<5", 17_781),
+        ("select distinct a from t", 8_671),
+        ("select * from t where a in (select k from ti)", 30_780),
         (
             "select * from t t1 where exists (select 1 from ti where ti.k=t1.a)",
-            25_883,
+            23_682,
         ),
     ];
     let cached_at = |session: &mut Session, sql: &str, max: i64| -> bool {
@@ -2368,14 +2373,14 @@ fn statement_summary_records_cop_task_details_like_go() {
     assert_eq!(
         summary,
         [
-            ["select * from `ct`", "1", "0", "0", "5", "5"],
+            ["select * from `ct`", "1", "5", "5", "5", "5"],
             [
                 "select * from `ct` join `cu` on `ct` . `a` = `cu` . `a` where `ct` . `b` > ?",
-                "2", "0", "0", "7", "7"
+                "2", "7", "7", "7", "7"
             ],
             ["select * from `ct` where `a` = ?", "0", "0", "0", "0", "0"],
-            ["select `a` from `ct` where `b` > ?", "1", "0", "0", "4", "4"],
-            ["select count ( ? ) from `ct` group by `b`", "1", "0", "0", "5", "5"],
+            ["select `a` from `ct` where `b` > ?", "1", "4", "4", "4", "4"],
+            ["select count ( ? ) from `ct` group by `b`", "1", "5", "5", "5", "5"],
         ]
     );
 }

@@ -59,7 +59,7 @@ pub fn parse_compression_on_file_extension(filename: &str) -> Compression {
     let base = filename.rsplit('/').next().unwrap_or(filename);
     match base
         .rsplit_once('.')
-        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .map(|(_, ext)| ext.trim().to_ascii_lowercase())
         .as_deref()
     {
         Some("gz" | "gzip") => Compression::GZ,

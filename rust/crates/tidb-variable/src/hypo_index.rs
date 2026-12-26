@@ -35,6 +35,8 @@ pub struct HypoIndexes {
     by_table: BTreeMap<String, BTreeMap<String, BTreeMap<String, HypoIndexInfo>>>,
     /// How many ids [`Self::add`] has handed out.
     allocated_ids: i64,
+    /// Whether [`Self::with_hinted`] added the statement's own indexes.
+    has_hinted: bool,
 }
 
 use tidb_sessionstates::HypoIndexMap;
@@ -62,6 +64,7 @@ impl HypoIndexes {
         Self {
             by_table,
             allocated_ids,
+            has_hinted: false,
         }
     }
 
@@ -192,6 +195,29 @@ impl HypoIndexes {
         index.id = -self.allocated_ids;
         indexes.insert(name, HypoIndexInfo { index, hidden_columns });
         Ok(())
+    }
+
+    /// The session's indexes and those of the statement's `HYPO_INDEX` hints
+    /// (Go `StmtCtx.HintedHypoIndexes`: `dbName -> tblName -> idxName`), which
+    /// Go `getPossibleAccessPaths` appends to the session's. It finds them by
+    /// `dbName.L`, so a database keyed with an uppercase letter names none.
+    #[must_use]
+    pub fn with_hinted<'a>(&self, hinted: impl IntoIterator<Item = (&'a str, &'a str, &'a IndexInfo)>) -> Self {
+        let mut indexes = self.clone();
+        for (database, table, index) in hinted {
+            indexes.has_hinted = true;
+            if database == database.go_to_lower() {
+                // A session index of the same name serves for both.
+                let _ = indexes.add(database, table, index.clone(), Vec::new());
+            }
+        }
+        indexes
+    }
+
+    /// Whether the statement carries a `HYPO_INDEX` hint.
+    #[must_use]
+    pub fn has_hinted(&self) -> bool {
+        self.has_hinted
     }
 
     /// Go `dropHypoIndexFromCtx`.

@@ -46,16 +46,23 @@ pub fn vec_compare_iu(left: &[i64], right: &[u64], result: &mut [i64]) {
     }
 }
 
-/// Compares two integer bit patterns with independent signedness.
+/// Compares two integer bit patterns with independent signedness, as -1, 0
+/// or 1.
 pub fn compare_int(left: i64, left_unsigned: bool, right: i64, right_unsigned: bool) -> i64 {
-    let ordering = match (left_unsigned, right_unsigned) {
+    ordering_i64(int_ordering(left, left_unsigned, right, right_unsigned))
+}
+
+/// Go `types.CompareInt`: the order of two integer bit patterns with
+/// independent signedness.
+#[must_use]
+pub fn int_ordering(left: i64, left_unsigned: bool, right: i64, right_unsigned: bool) -> Ordering {
+    match (left_unsigned, right_unsigned) {
         (true, true) => (left as u64).cmp(&(right as u64)),
         (true, false) if right < 0 || (left as u64) > i64::MAX as u64 => Ordering::Greater,
         (true, false) => left.cmp(&right),
         (false, true) if left < 0 || (right as u64) > i64::MAX as u64 => Ordering::Less,
         (false, true) | (false, false) => left.cmp(&right),
-    };
-    ordering_i64(ordering)
+    }
 }
 
 const fn ordering_i64(ordering: Ordering) -> i64 {

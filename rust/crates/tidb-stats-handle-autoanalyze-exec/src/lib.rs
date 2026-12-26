@@ -18,7 +18,6 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use std::backtrace::Backtrace;
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, LazyLock};
@@ -37,7 +36,6 @@ use tidb_sqlexec::{
 use tidb_stats_handle_util::{AutoAnalyzeProcIdGenerator, AutoAnalyzeTracker, STATS_CONTEXT};
 use tidb_sqlescape::SqlArg;
 
-const FULL_DAY_TIME_FORMAT: &str = "%H:%M %z";
 
 static AUTO_ANALYZE_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
     let counter = CounterVec::new(
@@ -163,17 +161,9 @@ pub fn run_analyze_stmt<C: AutoAnalyzeSessionContext + ?Sized>(
     })) {
         Ok(result) => result,
         Err(payload) => {
-            let message = payload
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("unknown panic");
             tidb_logutil::bg_logger().warn(
                 "panic in execAnalyzeStmt",
-                &[
-                    Field::new("error", Value::Str(message.to_owned())),
-                    Field::new("stack", Value::Str(Backtrace::force_capture().to_string())),
-                ],
+                &[tidb_logutil::panic_field("error", &*payload), tidb_logutil::zap_stack()],
             );
             Ok((Vec::new(), Vec::new()))
         }
@@ -265,10 +255,7 @@ fn auto_analyze<C: AutoAnalyzeSessionContext + ?Sized>(
                 "auto analyze failed",
                 &[
                     Field::new("sql", Value::Str(escaped)),
-                    Field::new(
-                        "cost_time",
-                        Value::Duration(i64::try_from(elapsed.as_nanos()).unwrap_or(i64::MAX)),
-                    ),
+                    Field::duration("cost_time", elapsed),
                     Field::new("error", Value::Str(error.to_string())),
                 ],
             );
@@ -322,7 +309,7 @@ pub fn parse_auto_analyze_ratio(ratio: &str) -> f64 {
 pub fn parse_auto_analysis_window(
     start: &str,
     end: &str,
-) -> Result<(DateTime<FixedOffset>, DateTime<FixedOffset>), chrono::ParseError> {
+) -> Result<(DateTime<FixedOffset>, DateTime<FixedOffset>), String> {
     let start = if start.is_empty() {
         tidb_vardef::defaults::DEF_AUTO_ANALYZE_START_TIME
     } else {
@@ -334,11 +321,7 @@ pub fn parse_auto_analysis_window(
         end
     };
     let parse = |value: &str| {
-        let parsed = DateTime::parse_from_str(
-            &format!("1970-01-01 {value}"),
-            &format!("%Y-%m-%d {FULL_DAY_TIME_FORMAT}"),
-        )?;
-        Ok(parsed)
+        tidb_go_time_layout::parse(tidb_vardef::tidb_vars::FULL_DAY_TIME_FORMAT, value).map(|time| time.to_datetime())
     };
     Ok((parse(start)?, parse(end)?))
 }
@@ -639,15 +622,15 @@ use tidb_charset::Collation;
         assert!(parse_auto_analyze_ratio("NaN").is_nan());
         let (start, end) = parse_auto_analysis_window("01:00 +0800", "02:00 +0800").unwrap();
         assert_eq!(
-            start.format(FULL_DAY_TIME_FORMAT).to_string(),
+            start.format("%H:%M %z").to_string(),
             "01:00 +0800"
         );
-        assert_eq!(end.format(FULL_DAY_TIME_FORMAT).to_string(), "02:00 +0800");
+        assert_eq!(end.format("%H:%M %z").to_string(), "02:00 +0800");
         let (start, end) = parse_auto_analysis_window("", "").unwrap();
         assert_eq!(
-            start.format(FULL_DAY_TIME_FORMAT).to_string(),
+            start.format("%H:%M %z").to_string(),
             "00:00 +0000"
         );
-        assert_eq!(end.format(FULL_DAY_TIME_FORMAT).to_string(), "23:59 +0000");
+        assert_eq!(end.format("%H:%M %z").to_string(), "23:59 +0000");
     }
 }

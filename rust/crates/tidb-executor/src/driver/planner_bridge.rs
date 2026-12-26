@@ -77,6 +77,7 @@ pub(crate) fn partition_pruning(
             ranger_options: context.ranger_options(),
         },
     )
+    .map(|used| used.indices)
 }
 
 pub(super) use tidb_planner::point_get_plan::is_cte;
@@ -219,6 +220,14 @@ fn default_evaluator_using<'a>(
                 // Go `ErrUnknownColumn.GenWithStackByArgs(colName, "field_list")`.
                 tidb_exprctx::EvalError::UnknownColumnInClause(column.go_to_lower(), "field_list")
             })?;
+        // The default can call NEXTVAL(), which a plan rebuild would repeat.
+        if matches!(
+            &meta.default_value,
+            Some(tidb_table::column_default::ColumnDefault::Computed(default))
+                if default.kind == tidb_table::column_default::ComputedDefaultKind::Expression
+        ) {
+            ctx.alternative_logical_plan_signals().skip_rounds.store(true, std::sync::atomic::Ordering::Release);
+        }
         let mut chunk = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
         chunk.set_num_virtual_rows(1);
         let value =
@@ -255,15 +264,29 @@ fn default_evaluator_using<'a>(
 /// variable `EvalSubqueryFirstRow` and the column default evaluators.
 pub struct DriverHooks<'a> {
     catalog: &'a SessionExtendedInfoSchema,
+    no_execution: bool,
 }
 
 /// The executor's [`tidb_planner::optimize::PlanningHooks`] over
 /// `catalog`.
 pub fn driver_hooks(catalog: &SessionExtendedInfoSchema) -> DriverHooks<'_> {
-    DriverHooks { catalog }
+    DriverHooks { catalog, no_execution: false }
+}
+
+impl DriverHooks<'_> {
+    /// These hooks with Go `PlanBuilderOptNoExecution` as given.
+    #[must_use]
+    pub fn with_no_execution(mut self, no_execution: bool) -> Self {
+        self.no_execution = no_execution;
+        self
+    }
 }
 
 impl tidb_planner::optimize::PlanningHooks for DriverHooks<'_> {
+    fn no_execution(&self) -> bool {
+        self.no_execution
+    }
+
     fn eval_subquery_first_row(&self) -> tidb_planner::optimize::EvalSubqueryFirstRow {
         crate::driver::physical_builder::eval_subquery_first_row
     }

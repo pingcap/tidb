@@ -43,9 +43,9 @@ pub fn execute_use(
     if !ctx.privilege_manager().db_is_visible(name) {
         let vars = ctx.session_vars();
         let (user, host) = vars
-            .current_user
+            .user
             .as_deref()
-            .and_then(|identity| identity.split_once('@'))
+            .map(tidb_parser::auth::UserIdentity::auth_account)
             .unwrap_or_default();
         return Err(DriverError::from(
             tidb_plannererrors::ERR_DBACCESS_DENIED.gen_with_stack_by_args(&[
@@ -115,10 +115,9 @@ pub fn execute_set_role(
     }
     let account = ctx
         .session_vars()
-        .current_user
+        .user
         .as_deref()
-        .and_then(|identity| identity.split_once('@'))
-        .map(|(user, host)| (user.to_owned(), host.to_owned()))
+        .map(|user| (user.auth_username.clone(), user.auth_hostname.clone()))
         .ok_or_else(|| {
             DriverError::unsupported("CURRENT_USER requires a session with an authenticated identity")
         })?;
@@ -205,7 +204,7 @@ pub fn broadcast(
     builder
         .set_from_session_vars(&crate::remote_scan::dist_sql_context(ctx), Some(ctx.keys_read().counter()))
         .set_dag_request(
-            crate::table_reader::executor_shapes(&dag_req),
+            tidb_distsql::RequestEnvelope::from(&dag_req),
             prost::Message::encode_to_vec(&dag_req),
         )
         .set_store_type(tidb_kv::StoreType::TiDb)

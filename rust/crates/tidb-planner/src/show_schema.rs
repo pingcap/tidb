@@ -189,6 +189,24 @@ pub fn build_refresh_observe_schema() -> (Schema, Vec<FieldName>) {
     fixed_schema("", &[("refresh steps", FieldTypeCode::String, tidb_mysql::consts::MaxBlobWidth as i64)])
 }
 
+/// Go `buildShowTrafficJobsSchema`.
+pub fn build_show_traffic_jobs_schema() -> (Schema, Vec<FieldName>) {
+    use FieldTypeCode::{Datetime, Varchar};
+    fixed_schema(
+        "",
+        &[
+            ("START_TIME", Datetime, 19),
+            ("END_TIME", Datetime, 19),
+            ("INSTANCE", Varchar, 256),
+            ("TYPE", Varchar, 32),
+            ("PROGRESS", Varchar, 32),
+            ("STATUS", Varchar, 32),
+            ("FAIL_REASON", Varchar, 256),
+            ("PARAMS", Varchar, 4096),
+        ],
+    )
+}
+
 /// Go `buildTableRegionsSchema`.
 pub fn build_table_regions_schema() -> (Schema, Vec<FieldName>) {
     use FieldTypeCode::{LongLong, Tiny, Varchar};

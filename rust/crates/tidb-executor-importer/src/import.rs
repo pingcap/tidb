@@ -174,8 +174,45 @@ impl Plan {
             field_null_def: vec!["\\N".to_owned()],
             ..Self::default()
         };
-        plan.init_options(stmt, target_node_cpu_cnt, cloud_storage_uri)?;
+        plan.init_options(stmt, target_node_cpu_cnt, cloud_storage_uri, "")?;
         Ok(plan)
+    }
+
+    /// Go `LoadDataController.checkFieldParams`, which reads the plan only.
+    pub fn check_field_params(&self) -> Result<(), DriverError> {
+        let p = self;
+        if p.data_source_type == "file" && p.path.is_empty() {
+            return Err(DriverError::from(
+                tidb_exeerrors::ERR_LOAD_DATA_EMPTY_PATH.gen_with_stack_by_args(&[]),
+            ));
+        }
+        if p.in_import_into {
+            if !matches!(p.format.as_str(), "csv" | "parquet" | "sql" | "auto") {
+                return Err(DriverError::from(
+                    tidb_exeerrors::ERR_LOAD_DATA_UNSUPPORTED_FORMAT
+                        .gen_with_stack_by_args(&[p.format.as_str().into()]),
+                ));
+            }
+        } else {
+            if p.null_value_opt_enclosed && p.fields_enclosed_by.is_empty() {
+                return Err(wrong_format("must specify FIELDS [OPTIONALLY] ENCLOSED BY when use NULL DEFINED BY OPTIONALLY ENCLOSED"));
+            }
+            if p.lines_terminated_by.is_empty() {
+                return Err(wrong_format("LINES TERMINATED BY is empty"));
+            }
+            if p.fields_terminated_by.is_empty() {
+                return Err(wrong_format("load data with empty field terminator"));
+            }
+        }
+        if !p.fields_enclosed_by.is_empty()
+            && (p.fields_enclosed_by.starts_with(&p.fields_terminated_by)
+                || p.fields_terminated_by.starts_with(&p.fields_enclosed_by))
+        {
+            return Err(wrong_format(
+                "FIELDS ENCLOSED BY and TERMINATED BY must not be prefix of each other",
+            ));
+        }
+        Ok(())
     }
 
     /// Go `Plan.initOptions`: retain each validated value for the controller.
@@ -184,11 +221,13 @@ impl Plan {
         stmt: &ImportIntoStmt,
         target_node_cpu_cnt: usize,
         cloud_storage_uri: &str,
+        allowed_endpoints: &str,
     ) -> Result<(), DriverError> {
         self.init_default_options(target_node_cpu_cnt, cloud_storage_uri);
         import_into_options::validate_import_into_options_with_cloud_storage(
             stmt,
             cloud_storage_uri,
+            allowed_endpoints,
         )?;
         self.specified_option_names.clear();
         for opt in &stmt.options {
@@ -243,7 +282,16 @@ impl Plan {
         } else {
             target_node_cpu_cnt
         };
-        self.thread_cnt = self.thread_cnt.min(limit);
+        if self.thread_cnt > limit {
+            tidb_log::info(
+                "adjust IMPORT INTO thread count",
+                &[
+                    tidb_log::Field::new("before", tidb_log::Value::I64(self.thread_cnt as i64)),
+                    tidb_log::Field::new("after", tidb_log::Value::I64(limit as i64)),
+                ],
+            );
+            self.thread_cnt = limit;
+        }
         if self.is_global_sort() {
             self.disable_tikv_import_mode = true;
         }
@@ -403,16 +451,27 @@ pub struct LoadDataController {
     pub total_real_size: i64,
     /// Go `globalSortStore`.
     pub global_sort_store: Option<std::sync::Arc<dyn tidb_objstore::storeapi::Storage>>,
+    /// Go `logger`.
+    pub(crate) logger: tidb_log::Logger,
 }
 
 impl LoadDataController {
+    /// Go `WithLogger`: the controller logging through `logger`.
+    #[must_use]
+    pub fn with_logger(mut self, logger: tidb_log::Logger) -> Self {
+        self.logger = logger;
+        self
+    }
+
     /// Go `NewLoadDataController`.
     pub fn new(
         plan: Plan,
         table: tidb_table::tables::TableCommon,
         ast_args: ASTArgs,
     ) -> Result<Self, DriverError> {
+        let table_name = table.read_meta().name.original().to_owned();
         let mut controller = Self {
+            logger: tidb_log::l().with_fields(&[tidb_log::Field::string("table", table_name)]),
             plan,
             table,
             ast_args,
@@ -424,47 +483,10 @@ impl LoadDataController {
             total_real_size: 0,
             global_sort_store: None,
         };
-        controller.check_field_params()?;
+        controller.plan.check_field_params()?;
         let names = controller.init_field_mappings()?;
         controller.init_load_columns(names)?;
         Ok(controller)
-    }
-
-    /// Go `LoadDataController.checkFieldParams`.
-    pub fn check_field_params(&self) -> Result<(), DriverError> {
-        let p = &self.plan;
-        if p.data_source_type == "file" && p.path.is_empty() {
-            return Err(DriverError::from(
-                tidb_exeerrors::ERR_LOAD_DATA_EMPTY_PATH.gen_with_stack_by_args(&[]),
-            ));
-        }
-        if p.in_import_into {
-            if !matches!(p.format.as_str(), "csv" | "parquet" | "sql" | "auto") {
-                return Err(DriverError::from(
-                    tidb_exeerrors::ERR_LOAD_DATA_UNSUPPORTED_FORMAT
-                        .gen_with_stack_by_args(&[p.format.as_str().into()]),
-                ));
-            }
-        } else {
-            if p.null_value_opt_enclosed && p.fields_enclosed_by.is_empty() {
-                return Err(wrong_format("must specify FIELDS [OPTIONALLY] ENCLOSED BY when use NULL DEFINED BY OPTIONALLY ENCLOSED"));
-            }
-            if p.lines_terminated_by.is_empty() {
-                return Err(wrong_format("LINES TERMINATED BY is empty"));
-            }
-            if p.fields_terminated_by.is_empty() {
-                return Err(wrong_format("load data with empty field terminator"));
-            }
-        }
-        if !p.fields_enclosed_by.is_empty()
-            && (p.fields_enclosed_by.starts_with(&p.fields_terminated_by)
-                || p.fields_terminated_by.starts_with(&p.fields_enclosed_by))
-        {
-            return Err(wrong_format(
-                "FIELDS ENCLOSED BY and TERMINATED BY must not be prefix of each other",
-            ));
-        }
-        Ok(())
     }
 
     /// Go `LoadDataController.initFieldMappings` / `buildFieldMappings`.
@@ -658,7 +680,7 @@ pub fn new_load_data_parser(
             data_store.clone(),
             &file_meta.path,
             file_meta.file_size,
-            tidb_dumpformat_parquetfile::FileMeta { loc: Some(plan_location(plan)?) },
+            tidb_dumpformat_parquetfile::FileMeta { loc: Some(plan_location(plan)?), ..Default::default() },
         )
         .map(|p| Box::new(p) as Box<dyn tidb_lightning_mydump::Parser + Send>)
         .map_err(wrong_format),
@@ -700,6 +722,8 @@ pub struct ImportSessionInfo {
     pub new_collation: bool,
     /// Go `tidb_max_dist_task_nodes`, when the session has it.
     pub max_dist_task_nodes: Option<String>,
+    /// `@@global.tidb_cloud_storage_allowed_endpoints`.
+    pub cloud_storage_allowed_endpoints: String,
     /// Go `CalcMaxNodeCountByStoresNum`, for `tidb_max_dist_task_nodes = -1`.
     pub max_node_count_by_stores: usize,
 }
@@ -761,7 +785,7 @@ impl Plan {
             ..Self::default()
         };
         plan.set_use_new_collate(session.new_collation);
-        plan.init_options(stmt, target_node_cpu_cnt, cloud_storage_uri)?;
+        plan.init_options(stmt, target_node_cpu_cnt, cloud_storage_uri, &session.cloud_storage_allowed_endpoints)?;
         if !tidb_config_kerneltype::is_next_gen() {
             if let Some(value) = &session.max_dist_task_nodes {
                 let n = tidb_opt_int(value, 0);
@@ -1051,10 +1075,10 @@ fn init_external_store(
     u: &mut tidb_go_url::URL,
     target: &str,
 ) -> Result<std::sync::Arc<dyn tidb_objstore::storeapi::Storage>, DriverError> {
-    let backend = tidb_objstore::parse_backend_from_url(u, None).map_err(|e| invalid_uri(target, &e))?;
+    let backend = tidb_objstore::parse_backend_from_url(u, None).map_err(|e| invalid_uri(target, &tidb_objstore::stack_msg(&e)))?;
     tidb_objstore::new_with_default_opt(ctx, &backend).map_err(|e| {
         DriverError::from(
-            tidb_exeerrors::ERR_LOAD_DATA_CANT_ACCESS.gen_with_stack_by_args(&[target.into(), e.to_string().into()]),
+            tidb_exeerrors::ERR_LOAD_DATA_CANT_ACCESS.gen_with_stack_by_args(&[target.into(), e.stack_msg().into()]),
         )
     })
 }
@@ -1098,7 +1122,21 @@ fn estimate_format_size_expansion_ratio(
     if row_size == 0.0 || rows == 0 {
         return Ok(2.0);
     }
-    Ok(((row_size * rows as f64) / file_size as f64).max(1.0))
+    let ratio = (row_size * rows as f64) / file_size as f64;
+    if ratio < 1.0 {
+        tidb_log::info(
+            "estimated size expansion ratio is less than 1.0, normalized to 1.0",
+            &[
+                tidb_log::Field::string("filePath", file_path),
+                tidb_log::Field::new("rows", tidb_log::Value::I64(rows as i64)),
+                tidb_log::Field::new("rowSize", tidb_log::Value::F64(row_size)),
+                tidb_log::Field::new("fileSize", tidb_log::Value::I64(file_size)),
+                tidb_log::Field::new("estimatedRatio", tidb_log::Value::F64(ratio)),
+            ],
+        );
+        return Ok(1.0);
+    }
+    Ok(ratio)
 }
 
 /// Go `maxSampledCompressedFiles`.
@@ -1136,8 +1174,20 @@ impl CompressionEstimator {
         if let Some(v) = self.ratio.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(&tp) {
             return *v;
         }
-        let Ok(mut ratio) = tidb_lightning_mydump::sample_file_compress_ratio(ctx, file_meta, store) else {
-            return 1.0;
+        let mut ratio = match tidb_lightning_mydump::sample_file_compress_ratio(ctx, file_meta, store) {
+            Ok(ratio) => ratio,
+            Err(error) => {
+                tidb_log::error(
+                    "fail to calculate data file compress ratio",
+                    &[
+                        tidb_log::Field::string("category", "loader"),
+                        tidb_log::Field::string("path", &file_meta.path),
+                        tidb_log::Field::string("type", file_meta.r#type.to_string()),
+                        tidb_logutil::zap_error(error),
+                    ],
+                );
+                return 1.0;
+            }
         };
         let mut records = self.records.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut ratios = self.ratio.write().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1212,7 +1262,7 @@ impl LoadDataController {
                     let _ = reader.close();
                     Ok(())
                 }
-                Err(e) => Err(cant_read(&e.to_string(), "Please check the file location is correct")),
+                Err(e) => Err(cant_read(&e.stack_msg(), "Please check the file location is correct")),
             },
             Some(idx) => {
                 let prefix = if tidb_objstore::is_local(&u) { String::new() } else { file_name_key[..idx].to_owned() };
@@ -1226,7 +1276,7 @@ impl LoadDataController {
                 });
                 walked
                     .and_then(|()| first.map_or(Ok(()), |p| store.open(ctx, &p, None).map(|mut r| { let _ = r.close(); })))
-                    .map_err(|e| cant_read(&e.to_string(), "failed to access data source"))
+                    .map_err(|e| cant_read(&e.stack_msg(), "failed to access data source"))
             }
         };
         store.close();
@@ -1270,7 +1320,7 @@ impl LoadDataController {
         match file_name_key.find(['*', '[']) {
             None => {
                 let mut reader = store.open(ctx, &file_name_key, None).map_err(|e| {
-                    cant_read(&e.to_string(), "Please check the file location is correct")
+                    cant_read(&e.stack_msg(), "Please check the file location is correct")
                 })?;
                 let size = std::io::Seek::seek(&mut reader, std::io::SeekFrom::End(0));
                 let _ = reader.close();
@@ -1300,7 +1350,7 @@ impl LoadDataController {
                         all_files.push(tidb_lightning_mydump::RawFile { path: path.to_owned(), size });
                         Ok(())
                     })
-                    .map_err(|e| cant_read(&e.to_string(), "failed to walk dir"))?;
+                    .map_err(|e| cant_read(&e.stack_msg(), "failed to walk dir"))?;
                 // Go's `sync.Once` detects the format and its expansion ratio
                 // from the first matched file.
                 let matched: Vec<_> = all_files
@@ -1374,7 +1424,7 @@ impl LoadDataController {
         if num_of_index_gen_kv > 0 {
             match self.sample_index_size_ratio(ctx, ks_codec) {
                 Ok(ratio) => index_size_ratio = ratio,
-                Err(e) => tidb_logutil::bg_logger().warn(
+                Err(e) => self.logger.warn(
                     "meet error when sampling index size ratio",
                     &[Field::new("error", Value::Str(e.to_mysql_error().to_string()))],
                 ),
@@ -1389,7 +1439,7 @@ impl LoadDataController {
             target_node_cpu_cnt,
         ))
         .unwrap_or(0);
-        tidb_logutil::bg_logger().info(
+        self.logger.info(
             "auto calculate resource related params",
             &[
                 Field::new("db", Value::Str(self.plan.db_name.clone())),
@@ -1415,6 +1465,13 @@ impl LoadDataController {
     fn detect_and_update_format(&mut self, path: &str) {
         if self.plan.format == "auto" {
             self.plan.format = parse_file_type(path).to_owned();
+            self.logger.info(
+                "detect and update import plan format based on file extension",
+                &[
+                    tidb_log::Field::string("file", path),
+                    tidb_log::Field::string("detected format", self.plan.format.as_str()),
+                ],
+            );
             if let Some(parameters) = &mut self.plan.parameters {
                 parameters.format = self.plan.format.clone();
             }

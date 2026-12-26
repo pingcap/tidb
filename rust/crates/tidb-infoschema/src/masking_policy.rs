@@ -212,7 +212,13 @@ impl MaskingPolicyCache {
 
     /// Go `MaskingPoliciesLoaded`: whether lookups can avoid internal SQL.
     pub fn masking_policies_loaded(&self) -> bool {
-        self.lock().loaded || self.factory.is_none()
+        self.known_empty() || self.lock().loaded || self.factory.is_none()
+    }
+
+    /// The policies are loaded and there are none, read without the lock;
+    /// `false` says nothing.
+    fn known_empty(&self) -> bool {
+        self.loaded_empty.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Go `MaskingPoliciesLoaded` and then `!HasMaskingPolicies`, under one
@@ -220,7 +226,7 @@ impl MaskingPolicyCache {
     /// factory loads by marking itself loaded, as
     /// [`Self::has_masking_policies`] would.
     pub fn loaded_without_policies(&self) -> bool {
-        if self.loaded_empty.load(std::sync::atomic::Ordering::Acquire) {
+        if self.known_empty() {
             return true;
         }
         let mut state = self.lock();
@@ -351,6 +357,9 @@ impl MaskingPolicyCache {
         table_id: i64,
         column_id: i64,
     ) -> Result<Option<MaskingPolicyInfo>, MysqlError> {
+        if self.known_empty() {
+            return Ok(None);
+        }
         self.load_masking_policies_if_needed(ctx)?;
         Ok(self
             .lock()
@@ -422,6 +431,9 @@ impl MaskingPolicyCache {
     ///
     /// The policies could not be loaded.
     pub fn has_masking_policies(&self, ctx: &Context) -> Result<bool, MysqlError> {
+        if self.known_empty() {
+            return Ok(false);
+        }
         self.load_masking_policies_if_needed(ctx)?;
         Ok(!self.lock().policies.is_empty())
     }

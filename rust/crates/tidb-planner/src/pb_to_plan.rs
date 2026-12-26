@@ -541,7 +541,7 @@ mod tests {
             panic!("CLUSTER_SLOW_QUERY carries Go's SlowQueryExtractor");
         };
         let max = chrono::NaiveDate::from_ymd_opt(9999, 12, 31)
-            .and_then(|date| date.and_hms_opt(23, 59, 59))
+            .and_then(|date| date.and_hms_micro_opt(23, 59, 59, 999_999))
             .unwrap()
             .and_utc();
         (

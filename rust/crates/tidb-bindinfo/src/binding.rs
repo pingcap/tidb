@@ -242,42 +242,6 @@ impl Binding {
     pub fn mark_usage_saved(&self, saved: chrono::DateTime<chrono::Utc>) {
         self.usage.lock().unwrap().last_saved_at = Some(saved);
     }
-    /// Decode the stored binding projection used by both catalog and node loaders.
-    /// Invalid SQL and builtin rows are ignored; tombstones reach cache resolution.
-    pub fn from_storage_row(
-        row: &[tidb_datatype::Datum],
-        mode: tidb_lexer::SqlMode,
-    ) -> Option<Self> {
-        let text = |index: usize| tidb_datatype::datum_text::sysvar_datum_text(row.get(index)?);
-        let status = match text(3)?.as_str() {
-            STATUS_ENABLED => STATUS_ENABLED,
-            STATUS_USING => STATUS_USING,
-            STATUS_DISABLED => STATUS_DISABLED,
-            STATUS_DELETED => STATUS_DELETED,
-            _ => return None,
-        };
-        let bind_sql = text(1)?;
-        let hinted = tidb_parser::parse_with_sql_mode(&bind_sql, mode).ok()?;
-        Some(Self {
-            original_sql: text(0)?,
-            bind_sql,
-            db: text(2)?,
-            status,
-            charset: text(6).unwrap_or_default(),
-            collation: text(7).unwrap_or_default(),
-            source: crate::binding_utils::binding_source(
-                text(8).unwrap_or_default().as_str(),
-            ),
-            sql_digest: text(9)?,
-            plan_digest: text(10).unwrap_or_default(),
-            usage: Default::default(),
-            create_time: text(4).unwrap_or_default(),
-            update_time: text(5).unwrap_or_default(),
-            no_db_digest: no_db_digest(&hinted),
-            table_names: collect_table_names(&hinted),
-            hints: collect_hints(&hinted),
-        })
-    }
 }
 
 /// Go's `sessionBindingHandle`: one binding per normalized origin statement,

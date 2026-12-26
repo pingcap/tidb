@@ -12,12 +12,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go master's storage class DDL variables (74567244061): the interval
-//! recalculation period and the transition history size.
+//! Go master's storage variables: the endpoints IMPORT INTO and LOAD DATA may
+//! use (c7dce8a94f), and the storage class interval recalculation period and
+//! transition history size (74567244061).
 
 use super::super::{SysVarDef, TypeFlag};
 
-pub(super) static ENTRIES: [SysVarDef; 2] = [
+pub(super) static ENTRIES: [SysVarDef; 3] = [
+    SysVarDef {
+        name: "tidb_cloud_storage_allowed_endpoints",
+        global_config_name: "",
+        scope: 1,
+        value: "",
+        var_type: TypeFlag::Str,
+        read_only: false,
+        allow_auto_value: false,
+        min_value: 0,
+        max_value: 0,
+        possible_values: &[],
+        auto_convert_negative_bool: false,
+        validation: Some(super::super::validation::tidb_cloud_storage_allowed_endpoints),
+        set_session: None,
+        set_global: None,
+        get_session: None,
+        get_global: None,
+        get_state_value: None,
+    },
     SysVarDef {
         name: "tidb_storage_class_interval_recalc_period",
         global_config_name: "",

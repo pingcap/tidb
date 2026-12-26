@@ -507,11 +507,7 @@ fn is_one_of_types(types: &[String], data: Instance<'_>) -> Result<bool, Runtime
         }
         // Go `DataTypeWithHint`: text `strconv.ParseBool` reads is a boolean.
         if wanted == "boolean"
-            && matches!(
-                data.as_str(),
-                Some("1" | "t" | "T" | "TRUE" | "true" | "True")
-                    | Some("0" | "f" | "F" | "FALSE" | "false" | "False")
-            )
+            && data.as_str().is_some_and(|text| tidb_go_strconv::parse_bool(text).is_ok())
         {
             return Ok(true);
         }

@@ -106,7 +106,22 @@ impl PeerService {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(execute)) {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => error_response(error),
-            Err(_) => error_response("panic while executing TiDB coprocessor request".into()),
+            Err(panic) => {
+                tidb_logutil::bg_logger().warn(
+                    "panic when RPC server handing coprocessor",
+                    &[
+                        tidb_logutil::panic_field("r", &*panic),
+                        tidb_log::Field::new(
+                            "stack trace",
+                            tidb_log::Value::Str(std::backtrace::Backtrace::force_capture().to_string()),
+                        ),
+                    ],
+                );
+                error_response(format!(
+                    "panic when RPC server handing coprocessor, stack:{}",
+                    tidb_logutil::panic_text(&*panic)
+                ))
+            }
         }
     }
 
@@ -128,7 +143,7 @@ impl PeerService {
                 .privileges
                 .matching_account(name, host)
                 .unwrap_or_else(|| (name.to_owned(), host.to_owned()));
-            session.set_user(format!("{auth_user}@{auth_host}"), format!("{name}@{host}"));
+            session.set_user(tidb_parser::auth::UserIdentity::authenticated(name, host, &auth_user, &auth_host));
         }
         session.attach_privileges(self.privileges.clone());
         if let Some(peer) = &self.cluster_peer {
@@ -488,16 +503,19 @@ mod tests {
     }
 
     struct Discovery(Vec<(String, Vec<u8>)>);
-    impl tidb_domain_serverinfo::serverinfo_syncer::EtcdOps for Discovery {
+    impl tidb_util::etcd::LeaseClient for Discovery {
         fn lease_grant(&self, _: i64) -> Result<i64, String> {
             Err("read-only discovery".into())
         }
-        fn lease_keep_alive_once(&self, _: i64) -> Result<(), String> {
+        fn lease_keep_alive_ttl(&self, _: i64) -> Result<i64, String> {
             Err("read-only discovery".into())
         }
         fn lease_revoke(&self, _: i64) -> Result<(), String> {
             Err("read-only discovery".into())
         }
+    }
+
+    impl tidb_domain_serverinfo::serverinfo_syncer::EtcdOps for Discovery {
         fn put_with_lease(&self, _: &str, _: &[u8], _: i64) -> Result<(), String> {
             Err("read-only discovery".into())
         }
@@ -509,7 +527,7 @@ mod tests {
                 .cloned()
                 .collect())
         }
-        fn delete(&self, _: &str) -> Result<(), String> {
+        fn delete(&self, _: &str, _: std::time::Duration) -> Result<(), String> {
             Err("read-only discovery".into())
         }
         fn put(&self, _: &str, _: &[u8]) -> Result<(), String> {
@@ -588,10 +606,7 @@ mod tests {
             summary.add(&info);
         }
         let mut session = Session::new();
-        session.set_user(
-            "diagnostic_reader@%".into(),
-            "diagnostic_reader@localhost".into(),
-        );
+        session.set_user(tidb_parser::auth::UserIdentity::authenticated("diagnostic_reader", "localhost", "diagnostic_reader", "%"));
         session.set_process_privilege(true);
         let rows = match table {
             "TIDB_TRX" => {
@@ -1022,7 +1037,7 @@ mod tests {
             queries: Mutex::default(),
         });
         let mut session = Session::new();
-        session.set_user("digest_reader@%".into(), "digest_reader@localhost".into());
+        session.set_user(tidb_parser::auth::UserIdentity::authenticated("digest_reader", "localhost", "digest_reader", "%"));
         session.set_process_privilege(true);
         session.set_restricted_sql_executor(sql.clone());
         struct Waits(Vec<tidb_kv::lock_waits::DataLockWait>);
@@ -1248,7 +1263,7 @@ mod tests {
     fn cluster_diagnostics_batch_deadlock_admission() {
         let mut session = Session::new();
         let _served = serve_own_status_port(&mut session, ProcessRegistry::default(), |_| {});
-        session.set_user("diagnostic@%".into(), "diagnostic@localhost".into());
+        session.set_user(tidb_parser::auth::UserIdentity::authenticated("diagnostic", "localhost", "diagnostic", "%"));
         let error = session
             .run("SELECT * FROM information_schema.CLUSTER_DEADLOCKS")
             .unwrap_err();
@@ -1676,7 +1691,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             visible,
-            vec![vec!["INFORMATION_SCHEMA", "CLUSTER_SLOW_QUERY", "primary"]]
+            vec![vec!["INFORMATION_SCHEMA", "CLUSTER_SLOW_QUERY", "PRIMARY"]]
         );
         producer
             .run("GRANT PROCESS, SELECT ON *.* TO diagnostic_alice")
@@ -1741,7 +1756,7 @@ mod tests {
     fn cluster_summary_batch_sql_tables_share_completed_statements() {
         let mut session = Session::new();
         let _served = serve_own_status_port(&mut session, ProcessRegistry::default(), |_| {});
-        session.set_user("summary_reader@%".into(), "summary_reader@localhost".into());
+        session.set_user(tidb_parser::auth::UserIdentity::authenticated("summary_reader", "localhost", "summary_reader", "%"));
         session.run("SELECT 918273 + 4").unwrap();
         for table in [
             "CLUSTER_STATEMENTS_SUMMARY",
@@ -1765,7 +1780,10 @@ mod tests {
     #[test]
     fn cluster_summary_batch_evicted_requires_process() {
         let mut session = Session::new();
-        session.set_user("summary_reader@%".into(), "summary_reader@localhost".into());
+        let _served = serve_own_status_port(&mut session, ProcessRegistry::default(), |session| {
+            session.set_process_privilege(true);
+        });
+        session.set_user(tidb_parser::auth::UserIdentity::authenticated("summary_reader", "localhost", "summary_reader", "%"));
         let error = session
             .run("SELECT * FROM information_schema.STATEMENTS_SUMMARY_EVICTED")
             .unwrap_err();
@@ -1810,9 +1828,9 @@ mod tests {
         admin.run("CREATE USER summary_alice, summary_bob").unwrap();
         let privileges = admin.privilege_manager().unwrap();
         let mut producer = Session::with_catalog(admin.shared_catalog());
-        producer.set_user("summary_alice@%".into(), "summary_alice@localhost".into());
+        producer.set_user(tidb_parser::auth::UserIdentity::authenticated("summary_alice", "localhost", "summary_alice", "%"));
         producer.run("SELECT 73 + 8").unwrap();
-        producer.set_user("summary_bob@%".into(), "summary_bob@localhost".into());
+        producer.set_user(tidb_parser::auth::UserIdentity::authenticated("summary_bob", "localhost", "summary_bob", "%"));
         producer.run("SELECT 73 * 8").unwrap();
         let mut identity = tidb_domain_serverinfo::serverinfo::ServerInfo::default();
         identity.static_info.id = "summary-node".into();
@@ -2008,7 +2026,7 @@ mod tests {
         local.static_info.id = "unpublished-local".into();
         local.static_info.ip = "127.0.0.1".into();
         let mut origin = Session::with_catalog(admin.shared_catalog());
-        origin.set_user("summary_alice@%".into(), "summary_alice@127.0.0.1".into());
+        origin.set_user(tidb_parser::auth::UserIdentity::authenticated("summary_alice", "127.0.0.1", "summary_alice", "%"));
         origin.attach_privileges(privileges.clone());
         origin.set_server_info_syncer(Arc::new(tidb_domain_serverinfo::serverinfo_syncer::Syncer::new(
             local,
@@ -2074,7 +2092,7 @@ mod tests {
         let _served = serve_own_status_port(&mut session, ProcessRegistry::default(), |session| {
             session.set_process_privilege(true)
         });
-        session.set_user("summary_v2@%".into(), "summary_v2@localhost".into());
+        session.set_user(tidb_parser::auth::UserIdentity::authenticated("summary_v2", "localhost", "summary_v2", "%"));
         session.set_process_privilege(true);
         session.run("SELECT 12 + 19").unwrap();
         session.run("SELECT 12 * 19").unwrap();
@@ -2679,7 +2697,7 @@ mod tests {
         local.static_info.id = "slow-local".into();
         local.static_info.ip = "127.0.0.1".into();
         let mut session = Session::with_catalog(store.shared_catalog());
-        session.set_user("root@%".into(), "root@localhost".into());
+        session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "localhost", "root", "%"));
         session.set_server_info_syncer(Arc::new(
             tidb_domain_serverinfo::serverinfo_syncer::Syncer::new(local, Some(discovery)),
         ));
@@ -2687,7 +2705,7 @@ mod tests {
         session.run("SET @@time_zone='+00:00'").unwrap();
 
         fn hex(bytes: &[u8]) -> String {
-            bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+            tidb_goruntime::go_hex::encode_to_string(&bytes)
         }
         const PREFIX: &str = "74c00000000000002f5f72";
         // (query, key ranges after the record prefix, scan column ids, Desc,

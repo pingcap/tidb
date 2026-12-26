@@ -394,11 +394,7 @@ impl Listener {
             }));
             drop(watcher_done_tx);
             if let Err(p) = res {
-                let msg = p
-                    .downcast_ref::<&str>()
-                    .map(|s| (*s).to_owned())
-                    .or_else(|| p.downcast_ref::<String>().cloned())
-                    .unwrap_or_default();
+                let msg = tidb_goruntime::recovered::sprint(&*p);
                 tidb_log::warn(
                     "Subscriber paniked.",
                     &[Field::new("store", Value::U64(store_id)), Field::new("panic-data", Value::Str(msg.clone()))],

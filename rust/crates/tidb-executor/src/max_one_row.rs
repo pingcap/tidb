@@ -53,6 +53,10 @@ impl Executor for MaxOneRowExec {
         self.child.next(req)?;
         match req.num_rows() {
             0 => {
+                // The row stays when every output column was pruned.
+                if self.schema().is_empty() {
+                    req.set_num_virtual_rows(1);
+                }
                 for column in 0..self.schema().len() {
                     req.append_null(column);
                 }

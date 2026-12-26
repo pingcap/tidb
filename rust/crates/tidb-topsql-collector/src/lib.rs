@@ -131,21 +131,23 @@ fn collect_sql_cpu_loop(
 ) {
     let (profile_consumer, receiver) = ProfileConsumer::new(1);
     let mut registered = false;
-    while !cancel.load(Ordering::SeqCst) {
-        if tidb_topsql_state::top_sql_enabled() {
-            if !registered {
-                registered = true;
-                tidb_cpuprofile::register(&profile_consumer);
+    tidb_util::misc::with_recover("top-sql", "startAnalyzeProfileWorker", || {
+        while !cancel.load(Ordering::SeqCst) {
+            if tidb_topsql_state::top_sql_enabled() {
+                if !registered {
+                    registered = true;
+                    tidb_cpuprofile::register(&profile_consumer);
+                }
+            } else if registered {
+                registered = false;
+                tidb_cpuprofile::unregister(&profile_consumer);
             }
-        } else if registered {
-            registered = false;
-            tidb_cpuprofile::unregister(&profile_consumer);
+            if let Ok(data) = receiver.recv_timeout(DEF_COLLECT_TICKER_INTERVAL) {
+                let updater = updater.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                handle_profile_data(collector, updater.as_deref(), &data);
+            }
         }
-        if let Ok(data) = receiver.recv_timeout(DEF_COLLECT_TICKER_INTERVAL) {
-            let updater = updater.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-            handle_profile_data(collector, updater.as_deref(), &data);
-        }
-    }
+    });
     if registered {
         tidb_cpuprofile::unregister(&profile_consumer);
     }

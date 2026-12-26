@@ -2578,6 +2578,9 @@ fn slow_stats_delta_dump_bumps_the_stats_meta_version() {
     rows(&mut tk, "set global tidb_stmt_summary_internal_query = 1");
     rows(&mut tk, "use test");
     rows(&mut tk, "create table t_lock (a int)");
+    // Go: "Skip a bucket of table IDs, so that the dump of t_other does not
+    // wait for the bucket that the blocked first dump holds."
+    rows(&mut tk, "create table t_gap (a int) partition by hash(a) partitions 128");
     rows(&mut tk, "create table t_other (a int)");
     rows(&mut tk, "insert into t_lock values (1)");
     rows(&mut tk, "insert into t_other values (1)");
@@ -3145,7 +3148,7 @@ fn the_slow_log_reports_lock_keys_time_like_go() {
 /// Captured from a Go tidb-server over the wire (durations masked):
 ///
 /// ```text
-/// | TableReader_7       | 3333.33  | 332760.00  | 1 | root      |         | time:D, ..., cop_task: {num: 1, ... | data:Selection_6               | 256 Bytes | N/A |
+/// | TableReader_7       | 3333.33  | 332760.00  | 1 | root      |         | time:D, ..., cop_task: {num: 1, ... | data:Selection_6               | 262 Bytes | N/A |
 /// | └─Selection_6       | 3333.33  | 4569000.00 | 1 | cop[tikv] |         | tikv_task:{time:D, loops:0}, ...    | gt(test.t.b, 0)                | N/A       | N/A |
 /// |   └─TableFullScan_5 | 10000.00 | 4070000.00 | 3 | cop[tikv] | table:t | tikv_task:{time:D, loops:0}         | keep order:false, stats:pseudo | N/A       | N/A |
 /// ```
@@ -3187,9 +3190,15 @@ fn the_summary_plans_carry_the_statements_runtime_stats_like_go() {
         picks.iter().map(|&i| row[i].clone()).collect()
     };
     let columns = [0, 1, 2, 3, 4, 5, 7, 8, 9];
+    // A NextGen key starts with its keyspace's four bytes.
+    let keys_size = if tidb_config_kerneltype::is_next_gen() { 99 } else { 87 };
+    let scan = format!(
+        "tikv_task:{{time:D, loops:0}}, scan_detail: {{total_process_keys: 3, total_process_keys_size: {keys_size}, \
+         total_keys: 3, rocksdb: {{block: {{}}}}}}"
+    );
     assert_eq!(
         cells(&binary[1], &columns),
-        ["TableReader_7", "3333.33", "332760.00", "1", "root", "", "data:Selection_6", "256 Bytes", "N/A"]
+        ["TableReader_7", "3333.33", "332760.00", "1", "root", "", "data:Selection_6", "262 Bytes", "N/A"]
     );
     assert!(
         binary[1][6].starts_with("time:D, open:D, close:D, loops:2, cop_task: {num: 1, "),
@@ -3205,7 +3214,7 @@ fn the_summary_plans_carry_the_statements_runtime_stats_like_go() {
             "1",
             "cop[tikv]",
             "",
-            "tikv_task:{time:D, loops:0}, scan_detail: {total_process_keys: 3, rocksdb: {block: {}}}",
+            scan.as_str(),
             "gt(test.t.b, 0)",
             "N/A",
             "N/A",
@@ -3235,7 +3244,7 @@ fn the_summary_plans_carry_the_statements_runtime_stats_like_go() {
         shape,
         [
             ["id", "task", "estRows", "operator info", "actRows", "memory", "disk"],
-            ["TableReader_7", "root", "3333.33", "data:Selection_6", "1", "256 Bytes", "N/A"],
+            ["TableReader_7", "root", "3333.33", "data:Selection_6", "1", "262 Bytes", "N/A"],
             ["└─Selection_6", "cop[tikv]", "3333.33", "gt(test.t.b, 0)", "1", "N/A", "N/A"],
             ["└─TableFullScan_5", "cop[tikv]", "10000", "table:t, keep order:false, stats:pseudo", "3", "N/A", "N/A"],
         ]
@@ -3599,4 +3608,47 @@ fn a_moved_row_counts_two_modifications() {
     assert_eq!(counts("UPDATE test.moved SET b = b + 1 WHERE a = 1"), [["4", "3"]]);
     assert_eq!(counts("UPDATE test.moved SET a = a + 100 WHERE a <= 2"), [["8", "3"]]);
     assert_eq!(counts("INSERT INTO test.moved VALUES (3, 1) ON DUPLICATE KEY UPDATE a = 500"), [["10", "3"]]);
+}
+
+/// Go `statsUsageImpl.DumpStatsDeltaToKV` and `DumpColStatsUsageToKV`: a dump
+/// observes its duration once, a panic included. Go's `CallWithSCtx` counts
+/// the panic under `stats` and returns it as an error; the row deltas stay
+/// pending.
+#[test]
+fn a_panicking_statistics_dump_is_recovered_and_keeps_its_deltas() {
+    use tidb_stats_handle_metrics::{STATS_DELTA_UPDATE_HISTOGRAM, STATS_USAGE_UPDATE_HISTOGRAM};
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(231)).unwrap();
+    rows(&mut tk, "use test");
+    rows(&mut tk, "create table t_dump (a int)");
+    let table_id = table_id_of(&mut tk, "t_dump");
+    rows(&mut tk, "insert into t_dump values (1),(2)");
+    let counts = || {
+        [
+            STATS_DELTA_UPDATE_HISTOGRAM.get_sample_count(),
+            STATS_USAGE_UPDATE_HISTOGRAM.get_sample_count(),
+            tidb_metrics::panic::PANIC_TOTAL.with_label_values(&["stats"]).get(),
+        ]
+    };
+    let counted = |dump: &dyn Fn()| {
+        let before = counts();
+        dump();
+        let after = counts();
+        std::array::from_fn::<u64, 3, _>(|i| after[i] - before[i])
+    };
+    let dump_delta = || stack.factory.dump_stats_delta_to_kv(true, &[table_id]);
+    let modified = |tk: &mut Session| {
+        displayed(rows(tk, &format!("select modify_count, count from mysql.stats_meta where table_id = {table_id}")))
+    };
+
+    let panics = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/statistics/handle/usage/beforeDumpStatsDeltaToKV",
+        "panic",
+    );
+    assert_eq!(counted(&|| assert_eq!(dump_delta().unwrap_err(), "panic in CallWithSCtx")), [1, 0, 1]);
+    drop(panics);
+    assert!(modified(&mut tk).is_empty());
+    assert_eq!(counted(&|| dump_delta().unwrap()), [1, 0, 0]);
+    assert_eq!(modified(&mut tk), [["2", "2"]]);
+    assert_eq!(counted(&|| stack.factory.dump_col_stats_usage_to_kv().unwrap()), [0, 1, 0]);
 }

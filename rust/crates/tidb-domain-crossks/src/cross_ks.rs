@@ -160,15 +160,6 @@ impl<C: ?Sized + 'static> Manager<C> {
         state.runtimes.get(ks).filter(|entry| entry.visible()).and_then(|entry| entry.sess_mgr.clone())
     }
 
-    /// Go `Manager.validateTargetKS`.
-    fn validate_target_ks(&self, ks: &str) -> Result<(), String> {
-        if tidb_config_kerneltype::is_classic() || self.store_keyspace == ks {
-            return Err(
-                "cross keyspace is not available in classic kernel or current keyspace".into(),
-            );
-        }
-        Ok(())
-    }
 
     /// Go `Manager.GetOrCreate`: raw callers do not start an idle deadline.
     pub fn get_or_create(
@@ -176,7 +167,7 @@ impl<C: ?Sized + 'static> Manager<C> {
         ks: &str,
         create_session_manager: impl CreateSessionManager<C>,
     ) -> Result<Arc<dyn SessionManager<C>>, String> {
-        self.validate_target_ks(ks)?;
+        validate_target_ks(&self.store_keyspace, ks)?;
         if let Some(manager) = self.get(ks) {
             return Ok(manager);
         }
@@ -208,7 +199,7 @@ impl<C: ?Sized + 'static> Manager<C> {
         if holder_id.is_empty() {
             return Err("cross keyspace runtime holderID must not be empty".into());
         }
-        self.validate_target_ks(ks)?;
+        validate_target_ks(&self.store_keyspace, ks)?;
         let (sess_mgr, entry_id, holder_count) = self.acquire_entry(ctx, ks, holder_id, create_session_manager)?;
         tidb_logutil::bg_logger().info(
             "acquire cross keyspace runtime",
@@ -638,3 +629,11 @@ impl<C: ?Sized + 'static> KsRuntimeHandle<C> for RuntimeHandle<C> {
 #[cfg(test)]
 #[path = "cross_ks_internal_test.rs"]
 mod tests;
+/// Go `Manager.validateTargetKS`.
+pub fn validate_target_ks(store_keyspace: &str, ks: &str) -> Result<(), String> {
+    if tidb_config_kerneltype::is_classic() || store_keyspace == ks {
+        return Err("cross keyspace is not available in classic kernel or current keyspace".into());
+    }
+    Ok(())
+}
+

@@ -30,18 +30,24 @@ pub mod keyspaces;
 use std::collections::HashMap;
 use std::sync::{Arc, Once, PoisonError};
 use tidb_goruntime::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use tidb_autoid::cluster_auto_id::{ClusterAutoIdStore, AUTO_ID_LEADER_PATH};
 use tidb_autoid::cluster_auto_id::{
-    AutoIdServiceAllocRequest, AutoIdServiceRebaseRequest, AutoIdServiceRpc, AutoIdServiceRpcError,
+    get_auto_id_service_leader_etcd_path, AutoIdServiceAllocRequest, AutoIdServiceRebaseRequest, AutoIdServiceRpc,
+    AutoIdServiceRpcError, ClusterAutoIdStore,
 };
 use tidb_autoid::AutoIdCall;
 use tidb_kv::kv_storage::Storage;
+use tidb_metrics::meta::{observe_operation, AUTOID_OPERATION_DURATION, TABLE_AUTO_ID_REBASE};
+use tidb_terror::MysqlError;
 use tikv_client::proto::autoid;
 
 /// Go `errAutoincReadFailed`.
 const ERR_AUTOINC_READ_FAILED: &str = "auto increment action failed";
+
+fn err_autoinc_read_failed() -> MysqlError {
+    MysqlError::unknown(ERR_AUTOINC_READ_FAILED)
+}
 
 /// Go `batch`: the IDs each meta transaction reserves.
 const BATCH: i64 = 4000;
@@ -112,7 +118,7 @@ impl AutoIdValue {
         n: u64,
         increment: i64,
         offset: i64,
-    ) -> Result<(i64, i64), String> {
+    ) -> Result<(i64, i64), MysqlError> {
         // Check offset rebase if necessary.
         if offset.wrapping_sub(1) as u64 > self.base as u64 {
             self.rebase4_unsigned(counter, db_id, tbl_id, offset.wrapping_sub(1) as u64)?;
@@ -121,37 +127,33 @@ impl AutoIdValue {
         let mut n1 = calc_needed_batch_size(self.base, n as i64, increment, offset, true);
         if u64::MAX - self.base as u64 <= n1 as u64 {
             // Go's alloc4Unsigned returns the coded AutoID error only for this check.
-            return Err(tidb_autoid::autoid_errors::ERR_AUTOINC_READ_FAILED.to_string());
+            return Err(MysqlError::from_terror(&tidb_autoid::autoid_errors::ERR_AUTOINC_READ_FAILED));
         }
         // The local rest is not enough for alloc.
         if (self.base as u64).wrapping_add(n1 as u64) > self.end as u64 || self.base == 0 {
             let from_base = self.base;
-            let (base, end) = (self.base, self.end);
-            let (new_base, new_end, needed) = counter
-                .run_in_new_txn(|new_base| {
-                    let mut n1 = n1;
-                    if base == 0 || new_base != end {
-                        n1 = calc_needed_batch_size(new_base, n as i64, increment, offset, true);
-                    }
-                    // Although the step is customized by user, we still need
-                    // to make sure nextStep is big enough for insert batch.
-                    let next_step = BATCH.max(n1);
-                    let tmp_step = (u64::MAX - new_base as u64).min(next_step as u64) as i64;
-                    // The global rest is not enough for alloc.
-                    if tmp_step < n1 {
-                        return (None, Err(ERR_AUTOINC_READ_FAILED.to_owned()));
-                    }
-                    let new_end = new_base.wrapping_add(tmp_step);
-                    (Some(new_end), Ok((new_base, new_end, n1)))
-                })
-                .map_err(|error| error.to_string())??;
-            if base == 0 || new_base != end {
-                self.base = new_base;
-                self.end = new_base;
-                n1 = needed;
-            }
+            let mut next_step = BATCH;
+            let (new_base, new_end) = counter.run_counter_txn(|new_base| {
+                // calcNeededBatchSize calculates the total batch size needed
+                // on the new base.
+                if self.base == 0 || new_base != self.end {
+                    self.base = new_base;
+                    self.end = new_base;
+                    n1 = calc_needed_batch_size(new_base, n as i64, increment, offset, true);
+                }
+                // Although the step is customized by user, we still need to
+                // make sure nextStep is big enough for insert batch.
+                next_step = next_step.max(n1);
+                let tmp_step = (u64::MAX - new_base as u64).min(next_step as u64) as i64;
+                // The global rest is not enough for alloc.
+                if tmp_step < n1 {
+                    return Err(err_autoinc_read_failed());
+                }
+                let new_end = new_base.wrapping_add(tmp_step);
+                Ok((Some(new_end), (new_base, new_end)))
+            })?;
             if new_base as u64 == u64::MAX {
-                return Err(ERR_AUTOINC_READ_FAILED.to_owned());
+                return Err(err_autoinc_read_failed());
             }
             log_info(
                 "alloc4Unsigned from",
@@ -181,7 +183,7 @@ impl AutoIdValue {
         n: u64,
         increment: i64,
         offset: i64,
-    ) -> Result<(i64, i64), String> {
+    ) -> Result<(i64, i64), MysqlError> {
         // Check offset rebase if necessary.
         if offset.wrapping_sub(1) > self.base {
             self.rebase4_signed(counter, db_id, tbl_id, offset.wrapping_sub(1))?;
@@ -191,39 +193,33 @@ impl AutoIdValue {
         // Condition alloc.base+N1 > alloc.end will overflow when alloc.base +
         // N1 > MaxInt64. So need this.
         if i64::MAX.wrapping_sub(self.base) <= n1 {
-            return Err(ERR_AUTOINC_READ_FAILED.to_owned());
+            return Err(err_autoinc_read_failed());
         }
         // The local rest is not enough for allocN. If alloc.base is 0, the
         // alloc may not be initialized, force fetch from remote.
         if self.base.wrapping_add(n1) > self.end || self.base == 0 {
             let from_base = self.base;
-            let (base, end) = (self.base, self.end);
-            let (new_base, new_end, needed) = counter
-                .run_in_new_txn(|new_base| {
-                    let mut n1 = n1;
-                    // alloc.base == 0 means uninitialized; newBase !=
-                    // alloc.end means something abnormal, maybe transaction
-                    // conflict and retry?
-                    if base == 0 || new_base != end {
-                        n1 = calc_needed_batch_size(new_base, n as i64, increment, offset, false);
-                    }
-                    let next_step = BATCH.max(n1);
-                    let tmp_step = i64::MAX.wrapping_sub(new_base).min(next_step);
-                    // The global rest is not enough for alloc.
-                    if tmp_step < n1 {
-                        return (None, Err(ERR_AUTOINC_READ_FAILED.to_owned()));
-                    }
-                    let new_end = new_base.wrapping_add(tmp_step);
-                    (Some(new_end), Ok((new_base, new_end, n1)))
-                })
-                .map_err(|error| error.to_string())??;
-            if base == 0 || new_base != end {
-                self.base = new_base;
-                self.end = new_base;
-                n1 = needed;
-            }
+            let mut next_step = BATCH;
+            let (new_base, new_end) = counter.run_counter_txn(|new_base| {
+                // alloc.base == 0 means uninitialized; newBase != alloc.end
+                // means something abnormal, maybe transaction conflict and
+                // retry?
+                if self.base == 0 || new_base != self.end {
+                    self.base = new_base;
+                    self.end = new_base;
+                    n1 = calc_needed_batch_size(new_base, n as i64, increment, offset, false);
+                }
+                next_step = next_step.max(n1);
+                let tmp_step = i64::MAX.wrapping_sub(new_base).min(next_step);
+                // The global rest is not enough for alloc.
+                if tmp_step < n1 {
+                    return Err(err_autoinc_read_failed());
+                }
+                let new_end = new_base.wrapping_add(tmp_step);
+                Ok((Some(new_end), (new_base, new_end)))
+            })?;
             if new_base == i64::MAX {
-                return Err(ERR_AUTOINC_READ_FAILED.to_owned());
+                return Err(err_autoinc_read_failed());
             }
             log_info(
                 "alloc4Signed from",
@@ -250,7 +246,7 @@ impl AutoIdValue {
         db_id: i64,
         tbl_id: i64,
         required_base: u64,
-    ) -> Result<(), String> {
+    ) -> Result<(), MysqlError> {
         // Satisfied by alloc.base, nothing to do.
         if required_base <= self.base as u64 {
             return Ok(());
@@ -260,14 +256,15 @@ impl AutoIdValue {
             self.base = required_base as i64;
             return Ok(());
         }
-        let (old_value, new_base, new_end) = counter
-            .run_in_new_txn(|current_end| {
-                let u_current_end = current_end as u64;
-                let new_base = u_current_end.max(required_base);
-                let new_end = (u64::MAX - BATCH as u64).min(new_base) + BATCH as u64;
-                (Some(new_end as i64), (current_end, new_base, new_end))
-            })
-            .map_err(|error| error.to_string())?;
+        let start_time = Instant::now();
+        let rebased = counter.run_counter_txn(|current_end| {
+            let u_current_end = current_end as u64;
+            let new_base = u_current_end.max(required_base);
+            let new_end = (u64::MAX - BATCH as u64).min(new_base) + BATCH as u64;
+            Ok((Some(new_end as i64), (current_end, new_base, new_end)))
+        });
+        observe_operation(&AUTOID_OPERATION_DURATION, TABLE_AUTO_ID_REBASE, &rebased, start_time);
+        let (old_value, new_base, new_end) = rebased?;
         log_info(
             "rebase4Unsigned from",
             vec![
@@ -289,7 +286,7 @@ impl AutoIdValue {
         db_id: i64,
         tbl_id: i64,
         required_base: i64,
-    ) -> Result<(), String> {
+    ) -> Result<(), MysqlError> {
         // Satisfied by alloc.base, nothing to do.
         if required_base <= self.base {
             return Ok(());
@@ -299,13 +296,14 @@ impl AutoIdValue {
             self.base = required_base;
             return Ok(());
         }
-        let (old_value, new_base, new_end) = counter
-            .run_in_new_txn(|current_end| {
-                let new_base = current_end.max(required_base);
-                let new_end = (i64::MAX - BATCH).min(new_base) + BATCH;
-                (Some(new_end), (current_end, new_base, new_end))
-            })
-            .map_err(|error| error.to_string())?;
+        let start_time = Instant::now();
+        let rebased = counter.run_counter_txn(|current_end| {
+            let new_base = current_end.max(required_base);
+            let new_end = (i64::MAX - BATCH).min(new_base) + BATCH;
+            Ok((Some(new_end), (current_end, new_base, new_end)))
+        });
+        observe_operation(&AUTOID_OPERATION_DURATION, TABLE_AUTO_ID_REBASE, &rebased, start_time);
+        let (old_value, new_base, new_end) = rebased?;
         log_info(
             "rebase4Signed from",
             vec![
@@ -328,15 +326,14 @@ impl AutoIdValue {
         tbl_id: i64,
         required_base: i64,
         is_unsigned: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), MysqlError> {
         let old_value = counter
-            .run_in_new_txn(|current_end| {
+            .run_counter_txn(|current_end| {
                 // Go `idAcc.Inc(step)` with the step computed in the
                 // variable's domain: it wraps either way, so the stored value
                 // becomes `requiredBase`.
-                (Some(required_base), current_end)
-            })
-            .map_err(|error| error.to_string())?;
+                Ok((Some(required_base), current_end))
+            })?;
         log_info(
             "forceRebase from",
             vec![
@@ -364,7 +361,7 @@ pub struct Service {
     keyspace_id: u32,
     /// Go `cancel`: the owner manager's context, canceled on `Close` before
     /// the campaign is joined.
-    owner_ctx: Option<tidb_owner::Context>,
+    owner_cancel: Option<tidb_gocontext::CancelFunc>,
     /// Go `closeOnce`.
     close_once: Once,
 }
@@ -427,15 +424,15 @@ impl Service {
         // Go `newWithCli`: the owner manager runs under its own context,
         // which startup cancellation reaches only until construction
         // completes.
-        let owner_ctx = tidb_owner::Context::cancelable();
+        let (owner_ctx, owner_cancel) = tidb_owner::Context::with_cancel(&tidb_owner::Context::background());
         let leadership: Arc<dyn tidb_owner::Manager> = Arc::new(tidb_owner::OwnerManager::new(
-            owner_ctx.clone(),
+            owner_ctx,
             owner_store,
             "autoid",
             self_addr,
-            AUTO_ID_LEADER_PATH,
+            get_auto_id_service_leader_etcd_path(keyspace_id),
         ));
-        Self::new_with_manager_context(ctx, self_addr, leadership, Some(owner_ctx), store, keyspace_id)
+        Self::new_with_manager_context(ctx, self_addr, leadership, Some(owner_cancel), store, keyspace_id)
     }
 
     /// Go `newWithCli`: the service over `leadership`, which it campaigns
@@ -466,7 +463,7 @@ impl Service {
         ctx: &tidb_gocontext::Context,
         self_addr: &str,
         leadership: Arc<dyn tidb_owner::Manager>,
-        owner_ctx: Option<tidb_owner::Context>,
+        owner_cancel: Option<tidb_gocontext::CancelFunc>,
         store: Arc<dyn Storage>,
         keyspace_id: u32,
     ) -> Result<Arc<Self>, String> {
@@ -480,7 +477,7 @@ impl Service {
             leadership: Some(Arc::clone(&leadership)),
             store,
             keyspace_id,
-            owner_ctx,
+            owner_cancel,
             close_once: Once::new(),
         });
         // 10 means that autoid service's etcd lease is 10s.
@@ -505,7 +502,7 @@ impl Service {
             leadership: None,
             store,
             keyspace_id,
-            owner_ctx: None,
+            owner_cancel: None,
             close_once: Once::new(),
         })
     }
@@ -514,8 +511,8 @@ impl Service {
     /// the campaign.
     pub fn close(&self) {
         self.close_once.call_once(|| {
-            if let Some(owner_ctx) = &self.owner_ctx {
-                owner_ctx.cancel();
+            if let Some(owner_cancel) = &self.owner_cancel {
+                owner_cancel.cancel();
             }
             if let Some(leadership) = &self.leadership {
                 leadership.close();
@@ -600,7 +597,7 @@ impl Service {
                 });
             }
             // This item is not initialized, get the data from remote.
-            return Ok(match counter.run_in_new_txn(|current_end| (None, current_end)) {
+            return Ok(match counter.run_counter_txn(|current_end| Ok((None, current_end))) {
                 Ok(current_end) => {
                     val.base = current_end;
                     val.end = current_end;
@@ -611,7 +608,7 @@ impl Service {
                     }
                 }
                 Err(error) => autoid::AutoIdResponse {
-                    errmsg: error.to_string().into_bytes().into(),
+                    errmsg: error.error_string().into_bytes().into(),
                     ..Default::default()
                 },
             });
@@ -628,7 +625,7 @@ impl Service {
                 ..Default::default()
             },
             Err(error) => autoid::AutoIdResponse {
-                errmsg: error.into_bytes().into(),
+                errmsg: error.error_string().into_bytes().into(),
                 ..Default::default()
             },
         })
@@ -646,8 +643,8 @@ impl Service {
         let val = self.get_alloc(req.db_id, req.tbl_id);
         let mut val = val.lock().unwrap_or_else(PoisonError::into_inner);
         let counter = self.counter(req.db_id, req.tbl_id);
-        let errmsg = |error: String| autoid::RebaseResponse {
-            errmsg: error.into_bytes().into(),
+        let errmsg = |error: MysqlError| autoid::RebaseResponse {
+            errmsg: error.error_string().into_bytes().into(),
             ..Default::default()
         };
         if req.force {
@@ -735,7 +732,7 @@ impl AutoIdServiceRpc for Service {
                 keyspace: Some(autoid::auto_id_request::Keyspace::KeyspaceId(request.keyspace_id)),
             },
         )
-        .map_err(AutoIdServiceRpcError::Rpc)?;
+        .map_err(AutoIdServiceRpcError::Other)?;
         if !response.errmsg.is_empty() {
             return Err(AutoIdServiceRpcError::Service(
                 String::from_utf8_lossy(&response.errmsg).into_owned(),
@@ -760,7 +757,7 @@ impl AutoIdServiceRpc for Service {
                 keyspace: None,
             },
         )
-        .map_err(AutoIdServiceRpcError::Rpc)?;
+        .map_err(AutoIdServiceRpcError::Other)?;
         if !response.errmsg.is_empty() {
             return Err(AutoIdServiceRpcError::Service(
                 String::from_utf8_lossy(&response.errmsg).into_owned(),
@@ -1039,6 +1036,68 @@ mod autoid_test {
         );
     }
 
+    /// An election store that keeps the keys it is asked to create.
+    #[derive(Default)]
+    struct CampaignKeys(tidb_goruntime::sync::Mutex<Vec<Vec<u8>>>);
+
+    impl tidb_util::etcd::LeaseClient for CampaignKeys {
+        fn lease_grant(&self, _: i64) -> Result<i64, String> {
+            Ok(1)
+        }
+        fn lease_keep_alive_ttl(&self, _: i64) -> Result<i64, String> {
+            Ok(10)
+        }
+        fn lease_revoke(&self, _: i64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    impl tidb_owner::OwnerStore for CampaignKeys {
+        fn create_with_lease(&self, key: &[u8], _: &[u8], _: i64) -> Result<bool, String> {
+            self.0.lock().unwrap().push(key.to_vec());
+            Err("no election here".to_owned())
+        }
+        fn get_prefix_metadata(&self, _: &[u8]) -> Result<Vec<tidb_pd_client::EtcdKeyValue>, String> {
+            Err("no election here".to_owned())
+        }
+        fn get_prefix_metadata_with_revision(
+            &self,
+            _: &[u8],
+        ) -> Result<(Vec<tidb_pd_client::EtcdKeyValue>, i64), String> {
+            Err("no election here".to_owned())
+        }
+        fn delete(&self, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn compare_and_put_with_lease(&self, _: &[u8], _: i64, _: &[u8], _: i64) -> Result<bool, String> {
+            Err("no election here".to_owned())
+        }
+        fn delete_keys_and_put_with_lease(&self, _: Vec<Vec<u8>>, _: &[u8], _: &[u8], _: i64) -> Result<(), String> {
+            Err("no election here".to_owned())
+        }
+        fn watch(&self, _: &[u8], _: i64) -> Result<tidb_owner::OwnerWatch, String> {
+            Err("no election here".to_owned())
+        }
+    }
+
+    /// Go `NewWithContext` campaigns at `GetAutoIDServiceLeaderEtcdPath` of
+    /// its keyspace, where the clients look the leader up.
+    #[test]
+    fn the_service_campaigns_at_the_path_of_its_keyspace() {
+        for (keyspace_id, path) in [(NULLSPACE, "tidb/autoid/leader/"), (5, "/tidb/autoid/leader/")] {
+            let keys = Arc::new(CampaignKeys::default());
+            let service = Service::new("addr", keys.clone(), store(), keyspace_id).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while keys.0.lock().unwrap().is_empty() {
+                assert!(std::time::Instant::now() < deadline, "no campaign");
+                tidb_goruntime::proc::sleep(Duration::from_millis(5));
+            }
+            service.close();
+            let key = String::from_utf8(keys.0.lock().unwrap()[0].clone()).unwrap();
+            assert!(key.starts_with(path), "{key}");
+        }
+    }
+
     /// Go `TestGRPC`: the elected service answers over gRPC. Go campaigns on
     /// an embedded etcd cluster; here the owner crate's mock manager elects.
     #[test]
@@ -1052,7 +1111,7 @@ mod autoid_test {
             tidb_owner::Context::background(),
             addr.clone(),
             Some("autoid_test_grpc"),
-            AUTO_ID_LEADER_PATH,
+            tidb_autoid::cluster_auto_id::AUTO_ID_LEADER_PATH,
         ));
         let service = Service::new_with_manager(&addr, manager, store(), NULLSPACE).unwrap();
         let mut i = 0;

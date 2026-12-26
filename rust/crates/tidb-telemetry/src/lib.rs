@@ -132,10 +132,7 @@ pub fn initial_run(ctx: &mut dyn Session) -> Result<(), String> {
     logger().info(
         "Telemetry configuration",
         &[
-            Field::new(
-                "report_interval",
-                Value::Duration(i64::try_from(REPORT_INTERVAL.as_nanos()).unwrap_or(i64::MAX)),
-            ),
+            Field::duration("report_interval", REPORT_INTERVAL),
             Field::new("enabled", Value::Bool(enabled)),
         ],
     );

@@ -86,6 +86,17 @@ pub fn resolve_modify_column_type_after_precheck(
     apply_execution_restrictions(tbl, old_col, new_col, stored_type, sql_mode, base_type)
 }
 
+/// Go `canResumeWithoutReorg`: an older owner may have selected
+/// NoReorgWithCheck solely for NOT NULL. A range check also needs
+/// `ChangingFieldType` to protect concurrent writes.
+#[must_use]
+pub fn can_resume_without_reorg(old_col: &ColumnInfo, stored: u8, change: u8) -> bool {
+    change == modify_type::NO_REORG
+        || (change == modify_type::NO_REORG_WITH_CHECK
+            && stored == modify_type::NO_REORG_WITH_CHECK
+            && old_col.changing_field_type.is_some())
+}
+
 /// Go `isMetaOnlyChange`: whether the column conversion is strictly
 /// metadata-only regardless of existing row data. Nullability is checked
 /// separately by callers.
@@ -244,7 +255,21 @@ fn classify_by_row_value(old_col: &ColumnInfo, new_col: &ColumnInfo) -> u8 {
         }
         return modify_type::NO_REORG_WITH_CHECK;
     }
-    if same_type && old.code() == FieldTypeCode::NewDecimal {
+    if same_type
+        && matches!(old.code(), FieldTypeCode::Float | FieldTypeCode::Double)
+        && new.decimal() != tidb_datatype::UNSPECIFIED_LENGTH
+    {
+        // FLOAT(M,D) and DOUBLE(M,D) reserve M-D integer digits. Without D,
+        // the source is unrestricted.
+        let (old_scale, new_scale) = (old.decimal(), new.decimal());
+        if same_sign
+            && old_scale != tidb_datatype::UNSPECIFIED_LENGTH
+            && new_scale >= old_scale
+            && new.flen() - new_scale >= old.flen() - old_scale
+        {
+            return modify_type::NO_REORG;
+        }
+    } else if same_type && old.code() == FieldTypeCode::NewDecimal {
         // DECIMAL stores precision and scale alongside its value, even on
         // widening.
         if same_sign && old.flen() == new.flen() && old.decimal() == new.decimal() {
@@ -285,16 +310,20 @@ fn is_charset_metadata_compatible(old_col: &ColumnInfo, new_col: &ColumnInfo) ->
 /// Go `classifyByStringRowValue`.
 fn classify_by_string_row_value(old_col: &ColumnInfo, new_col: &ColumnInfo) -> u8 {
     let (old, new) = (&old_col.field_type, &new_col.field_type);
-    if old.code() == FieldTypeCode::String
-        && new.code() == FieldTypeCode::String
-        && old.is_binary_string()
-        && new.is_binary_string()
-    {
-        // BINARY pads with zero bytes; widening changes existing values too.
-        if old.flen() == new.flen() {
-            return modify_type::NO_REORG;
+    let varchar_to_char = is_varchar_to_char(old_col, new_col);
+    if new.code() == FieldTypeCode::String {
+        if new.is_binary_string() {
+            // BINARY(N) requires exactly N bytes, including zero padding.
+            if old.code() == FieldTypeCode::String && old.is_binary_string() && old.flen() == new.flen() {
+                return modify_type::NO_REORG;
+            }
+            return modify_type::REORG;
         }
-        return modify_type::REORG;
+        // CHAR strips trailing spaces. Only VARCHAR has an online precheck
+        // that proves existing values can be reused without trimming.
+        if old.code() != FieldTypeCode::String && !varchar_to_char {
+            return modify_type::REORG;
+        }
     }
     if needs_string_byte_length_check(old_col, new_col) {
         if old.charset_name() == new.charset_name() {
@@ -302,7 +331,7 @@ fn classify_by_string_row_value(old_col: &ColumnInfo, new_col: &ColumnInfo) -> u
         }
         return modify_type::REORG;
     }
-    if !is_varchar_to_char(old_col, new_col) && preserves_column_range(old_col, new_col) {
+    if !varchar_to_char && preserves_column_range(old_col, new_col) {
         return modify_type::NO_REORG;
     }
     if is_non_binary_char_change(old_col, new_col) {
@@ -336,7 +365,7 @@ pub fn string_length_in_bytes(col: &ColumnInfo) -> bool {
 fn preserves_column_range(old_col: &ColumnInfo, new_col: &ColumnInfo) -> bool {
     let (old, new) = (&old_col.field_type, &new_col.field_type);
     old.is_unsigned() == new.is_unsigned()
-        && (new.flen() <= 0 || (new.flen() >= old.flen() && new.decimal() >= old.decimal()))
+        && (new.flen() == tidb_datatype::UNSPECIFIED_LENGTH || (new.flen() >= old.flen() && new.decimal() >= old.decimal()))
 }
 
 /// Go `needsIndexReorg`.
@@ -441,8 +470,7 @@ fn has_incompatible_stats_encoding(old_col: &ColumnInfo, new_col: &ColumnInfo) -
 /// trailing spaces before deciding between a no-row-reorg path and full
 /// reorg.
 fn needs_varchar_to_char_precheck(old_col: &ColumnInfo, new_col: &ColumnInfo, modify_type: u8) -> bool {
-    old_col.field_type.code() == FieldTypeCode::Varchar
-        && new_col.field_type.code() == FieldTypeCode::String
+    needs_trailing_space_check(old_col, new_col)
         && (modify_type == modify_type::NO_REORG_WITH_CHECK || modify_type == modify_type::INDEX_REORG)
 }
 
@@ -466,6 +494,14 @@ fn is_varchar_to_char(old_col: &ColumnInfo, new_col: &ColumnInfo) -> bool {
     old_col.field_type.code().is_type_varchar() && new_col.field_type.code() == FieldTypeCode::String
 }
 
+/// Go `needsTrailingSpaceCheck`.
+#[must_use]
+pub fn needs_trailing_space_check(old_col: &ColumnInfo, new_col: &ColumnInfo) -> bool {
+    is_varchar_to_char(old_col, new_col)
+        && old_col.field_type.is_character_string()
+        && new_col.field_type.is_character_string()
+}
+
 /// Go `isNonBinaryCharChange`.
 fn is_non_binary_char_change(old_col: &ColumnInfo, new_col: &ColumnInfo) -> bool {
     is_char_or_varchar_change(old_col, new_col)
@@ -474,7 +510,8 @@ fn is_non_binary_char_change(old_col: &ColumnInfo, new_col: &ColumnInfo) -> bool
 }
 
 /// Go `isStringStorageType`.
-const fn is_string_storage_type(tp: FieldTypeCode) -> bool {
+#[must_use]
+pub const fn is_string_storage_type(tp: FieldTypeCode) -> bool {
     matches!(
         tp,
         FieldTypeCode::String

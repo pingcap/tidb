@@ -22,7 +22,7 @@ use tidb_planner::optimize::SqlBinding;
 use tidb_ast::Stmt;
 use tidb_driver_error::DriverError;
 
-use tidb_bindinfo::binding::{self, Binding};
+use tidb_bindinfo::binding;
 use crate::Session;
 
 use tidb_bindinfo::binding::BIND_INFO_COLUMNS;
@@ -146,17 +146,25 @@ impl Session {
     }
 
     /// Go `checkBindingValidation`: `EXPLAIN FORMAT='hint'` of the hinted
-    /// statement, planned without bindings.
+    /// statement, planned without bindings. Go runs it as an internal
+    /// statement of its own, so its variables are bound and its warnings are
+    /// dropped.
     pub(crate) fn validate_binding_statement(&mut self, hinted: &Stmt) -> Result<(), DriverError> {
-        let explain = tidb_ast::ExplainStmt {
-            analyze: false,
-            format: "hint".to_owned(),
-            target: tidb_ast::ExplainTarget::Statement(Box::new(hinted.clone())),
-        };
+        let mut hinted = hinted.clone();
+        let warnings = self.warnings.len();
+        let _fold_warnings = tidb_context::fold_warnings::OwnFoldWarnings::new();
         let use_plan_baselines = self.vars.use_plan_baselines();
         self.vars.set_use_plan_baselines(false);
-        let explained = tidb_executor::compiler::ExplainCompile::explain_stmt(self, &explain);
+        let explained = self.bind_variables(&mut hinted).and_then(|()| {
+            let explain = tidb_ast::ExplainStmt {
+                analyze: false,
+                format: "hint".to_owned(),
+                target: tidb_ast::ExplainTarget::Statement(Box::new(hinted)),
+            };
+            tidb_executor::compiler::ExplainCompile::explain_stmt(self, &explain)
+        });
         self.vars.set_use_plan_baselines(use_plan_baselines);
+        self.truncate_warnings(warnings);
         explained.map(|_| ())
     }
 
@@ -233,7 +241,7 @@ impl Session {
         })?;
         let mut loaded = binding::SessionBindings::default();
         for row in rows {
-            if let Some(binding) = Binding::from_storage_row(&row, self.scanner_sql_mode()) {
+            if let Some(binding) = tidb_bindinfo::binding_utils::new_binding_from_storage(&row) {
                 if binding.status != binding::STATUS_DELETED {
                     loaded.create(binding);
                 }
@@ -269,6 +277,7 @@ pub trait GlobalBindingWriter: Send + Sync {
         sql_or_digest: &str,
         analyze: bool,
         redact_log: &str,
+        check: tidb_bindinfo::binding_auto::ExplorePrivilegeChecker<'_>,
     ) -> Result<Vec<tidb_bindinfo::binding_auto::BindingPlanInfo>, tidb_driver_error::DriverError>;
 }
 

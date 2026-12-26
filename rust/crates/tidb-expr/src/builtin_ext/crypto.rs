@@ -707,7 +707,7 @@ fn encryption_int_argument(value: &Datum) -> Result<Option<i64>, EvalError> {
         Datum::Int(n) => Some(*n),
         Datum::UInt(n) => Some(*n as i64),
         Datum::Decimal(d) => Some(d.round_to_i64_saturating()),
-        Datum::Real(f) => Some(round_float_to_i64_saturating(*f)),
+        Datum::Real(f) => Some(crate::string_fn::round_float_to_i64_saturating(*f)),
         Datum::String(s) => {
             Some(parse_string_i64_saturating(s.as_utf8().map_err(|_| {
                 EvalError::Unsupported("invalid UTF-8 SHA2 length")
@@ -728,18 +728,6 @@ fn encryption_int_argument(value: &Datum) -> Result<Option<i64>, EvalError> {
                 .value,
         ),
     })
-}
-
-/// `types.ConvertFloatToInt` uses `math.RoundToEven`, then clamps overflow.
-fn round_float_to_i64_saturating(value: f64) -> i64 {
-    let rounded = value.round_ties_even();
-    if rounded < i64::MIN as f64 {
-        i64::MIN
-    } else if rounded >= i64::MAX as f64 {
-        i64::MAX
-    } else {
-        rounded as i64
-    }
 }
 
 /// The result side of Go's `types.StrToInt`: after optional whitespace and a

@@ -24,7 +24,43 @@ pub struct PbConverter<'a> {
     zone: &'a tidb_datatype::SessionTimeZone,
 }
 
+/// Whether `value` is a float constant `PbConverter.encodeDatum` refuses.
+fn is_negative_zero(value: f64) -> bool {
+    value == 0.0 && value.is_sign_negative()
+}
+
+/// Whether Go `PbConverter.conOrCorColToPBExpr` converts a constant holding
+/// `value`: [`PbConverter::encode_datum`]'s refusals, without encoding it.
+pub(crate) fn datum_has_pb_expr(value: &Datum) -> bool {
+    match value {
+        Datum::Float32(value) | Datum::Real(value) => !is_negative_zero(*value),
+        Datum::Null
+        | Datum::Int(_)
+        | Datum::UInt(_)
+        | Datum::String(_)
+        | Datum::BinaryLiteral(_)
+        | Datum::Bit(_)
+        | Datum::Bytes(_)
+        | Datum::Duration(_)
+        | Datum::Decimal(_)
+        | Datum::Time(_)
+        | Datum::Enum(..)
+        | Datum::VectorFloat32(_) => true,
+        _ => false,
+    }
+}
+
 impl<'a> PbConverter<'a> {
+    /// Go `plannererrors.ErrInternal.GenWithStack("expression %v cannot be
+    /// pushed down", expr.StringWithCtx(ctx, errors.RedactLogDisable))`.
+    #[cold]
+    fn cannot_be_pushed_down(&self, expr: &Expression) -> tidb_terror::TerrorError {
+        tidb_plannererrors::ERR_INTERNAL.gen_with_stack(format!(
+            "expression {} cannot be pushed down",
+            crate::scalar_function::string_with_ctx(expr, self.ctx).unwrap_or_default()
+        ))
+    }
+
     /// Go `NewPBConverter`.
     pub fn new(
         ctx: &'a dyn crate::Columns,
@@ -113,7 +149,7 @@ impl<'a> PbConverter<'a> {
             // PB float constants reuse mem-comparable encoding, which
             // normalizes -0 to +0; a negative zero stays at root.
             Datum::Float32(value) | Datum::Real(value) => {
-                if *value == 0.0 && value.is_sign_negative() {
+                if is_negative_zero(*value) {
                     return None;
                 }
                 tidb_codec::encode_float(&mut val, *value);
@@ -233,30 +269,30 @@ impl<'a> PbConverter<'a> {
     }
 }
 
-/// Go `ExpressionsToPBList`: every expression, or the first one with no PB
-/// form.
+/// Go `ExpressionsToPBList`.
 ///
 /// # Errors
-/// The expression that cannot be pushed down.
+/// An expression has no PB form.
 pub fn expressions_to_pb_list<'e>(
     pc: &PbConverter<'_>,
     exprs: impl IntoIterator<Item = &'e Expression>,
-) -> Result<Vec<Expr>, &'e Expression> {
+) -> Result<Vec<Expr>, tidb_terror::TerrorError> {
     exprs
         .into_iter()
-        .map(|expr| pc.expr_to_pb(expr).ok_or(expr))
+        .map(|expr| pc.expr_to_pb(expr).ok_or_else(|| pc.cannot_be_pushed_down(expr)))
         .collect()
 }
 
-/// Go `ProjectionExpressionsToPBList`: a bare column is sent whatever its
-/// type is.
+/// Go `ProjectionExpressionsToPBList`: a bare column is converted without the
+/// type check (`columnToPBExpr(column, false)`), since it implies no
+/// calculation.
 ///
 /// # Errors
-/// The expression that cannot be pushed down.
+/// An expression has no PB form.
 pub fn projection_expressions_to_pb_list<'e>(
     pc: &PbConverter<'_>,
     exprs: impl IntoIterator<Item = &'e Expression>,
-) -> Result<Vec<Expr>, &'e Expression> {
+) -> Result<Vec<Expr>, tidb_terror::TerrorError> {
     exprs
         .into_iter()
         .map(|expr| {
@@ -264,7 +300,7 @@ pub fn projection_expressions_to_pb_list<'e>(
                 Expression::Column(column) => pc.column_to_pb_expr(column, false),
                 expr => pc.expr_to_pb(expr),
             }
-            .ok_or(expr)
+            .ok_or_else(|| pc.cannot_be_pushed_down(expr))
         })
         .collect()
 }

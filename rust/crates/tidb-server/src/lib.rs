@@ -51,21 +51,21 @@ mod buffered_read_conn;
 mod packet_io;
 pub mod binary_params;
 pub mod prepared_statement;
+mod proxy_protocol;
 pub mod error_packet;
 pub mod command;
 /// Result-set packets: column definitions, rows and EOF.
 pub mod resultset;
-pub mod resultset_stream;
 pub mod server_errors;
 pub mod plugin_errors;
 pub mod column_convert;
-pub mod connection_resultset;
 mod connection_writers;
 mod cursor_state;
 pub mod driver;
 mod driver_tidb;
 pub mod handshake;
 mod handshake_response;
+mod init_connect;
 pub mod http_settings;
 pub mod http_status;
 /// Go `IngestConcurrencyHandler`.
@@ -88,6 +88,7 @@ pub(crate) use tidb_session::domain::native_password;
 pub(crate) use tidb_domain_core::node_config;
 pub mod peer_rpc;
 pub(crate) use tidb_session::domain::pipeline_session;
+mod metrics_push;
 mod query_metrics;
 pub(crate) use tidb_session::domain::real_tikv_node;
 use tidb_session::domain::resultset_source;
@@ -102,6 +103,7 @@ mod keyspace_registry;
 mod keyspace_runtime;
 pub use cluster_boot::{realtikv_test_stack, run_cluster_session_node};
 pub use cluster_stack::ClusterStack;
+mod session_node;
 mod unistore_run;
 mod node_status;
 mod domain_wire_tests;
@@ -146,7 +148,7 @@ pub use mysql_connection::{
 };
 pub use mysql_tls::{resolve_server_tls, ClientStream, MysqlServerTls, MysqlTlsError};
 pub use native_password::{
-    generate_handshake_salt, verify_candidate, NativePasswordHash, NativePasswordHashError,
+    new_auth_salt, verify_candidate, NativePasswordHash, NativePasswordHashError,
     HANDSHAKE_SALT_LEN, NATIVE_PASSWORD_HASH_LEN,
 };
 pub use node_config::{NodeConfig, NodeConfigError, NodeOptions};
@@ -226,54 +228,10 @@ fn setup_extensions() -> Result<(), RunConfiguredNodeError> {
 /// The log level, file and slow-query file already carry the `-L`,
 /// `--log-file` and `--log-slow-query` overrides (`overrideConfig`).
 fn setup_log() -> Result<(), RunConfiguredNodeError> {
-    let log = tidb_config::config_tree::config::get_global_config()
-        .log
-        .to_log_config();
-    let file = tidb_logutil::FileLogConfig {
-        filename: log.file.filename,
-        max_size: log.file.max_size,
-        max_days: log.file.max_days,
-        max_backups: log.file.max_backups,
-        compression: log.file.compression,
-        is_buffered: log.file.is_buffered,
-        buffer_size: log.file.buffer_size,
-        buffer_flush_interval: log.file.buffer_flush_interval,
-    };
-    let mut log_config = tidb_logutil::new_log_config(
-        &log.level,
-        &log.format,
-        &log.slow_query_file,
-        &log.general_log_file,
-        file,
-        log.disable_timestamp,
-    );
-    log_config.config.disable_error_verbose = log.disable_error_verbose;
-    log_config.config.timeout = log.timeout;
-    log_config.config.timeout_action = log.timeout_action.clone();
-    // `keyspace.WrapZapcoreWithKeyspace`: entries carry `keyspaceName` only
-    // when a keyspace is configured. A multi-keyspace node serves several
-    // keyspaces, so its process-wide records carry none; a connection's or
-    // a runtime's records carry their tenant instead
-    // (`tidb_logutil::enter_tenant`, multi-keyspace design §6.1).
-    let keyspace_name = tidb_keyspace::get_keyspace_name_by_settings();
-    let core_fields = if tidb_keyspace::is_multi_keyspace_mode() || tidb_keyspace::is_keyspace_name_empty(&keyspace_name) {
-        Vec::new()
-    } else {
-        vec![tidb_log::Field::new(
-            "keyspaceName",
-            tidb_log::Value::Str(keyspace_name),
-        )]
-    };
-    tidb_logutil::init_logger_with_core_fields(&log_config, &core_fields)
-        .map_err(RunConfiguredNodeError::Log)
+    let log = tidb_config::config_tree::config::get_global_config().log.to_log_config();
+    let core_fields = if tidb_keyspace::is_multi_keyspace_mode() { Vec::new() } else { Vec::from_iter(tidb_keyspace::keyspace_name_log_field()) };
+    tidb_logutil::init_logger_with_core_fields(&log, &core_fields).map_err(RunConfiguredNodeError::Log)
 }
-
-
-
-
-
-
-
 
 /// Go `printInfo`: the TiDB info is always printed, whatever the level.
 fn print_info() {
@@ -305,6 +263,7 @@ fn run_node_with_log(config: NodeConfig) -> Result<(), RunConfiguredNodeError> {
     let memory_arbitrator = MemoryArbitratorAuthority::open(&config)?;
     tidb_resourcemanager::instance_resource_manager().start();
     let _resource_manager_cleanup = ResourceManagerCleanup;
+    tidb_metrics::metricsutil::register_metrics();
     server_metrics::init();
     install_server_boot_gauges();
     // Go's per-package metric inits run from pkg/metrics' RegisterMetrics and
@@ -314,11 +273,12 @@ fn run_node_with_log(config: NodeConfig) -> Result<(), RunConfiguredNodeError> {
     tidb_metrics::executor::init_dashboard_series();
     tidb_metrics::session::init_dashboard_series();
     tidb_metrics::distsql::init_dashboard_series();
-    tidb_metrics::ddl::init_dashboard_series();
     tidb_metrics::domain::init_dashboard_series();
     tidb_metrics::owner::init_dashboard_series();
     tidb_metrics::log_backup::init_dashboard_series();
-    tidb_metrics::meta::init_dashboard_series();
+    // Go registers this counter, which has no labels, at startup.
+    std::sync::LazyLock::force(&tidb_metrics::meta::AUTOID_CLIENT_CONN_RESET);
+    std::sync::LazyLock::force(&tidb_metrics::session::AUTO_ID_REQ_DURATION);
     tidb_metrics::memory::init_dashboard_series();
     tidb_stats_handle_metrics::init_dashboard_series();
     tidb_metrics::globalsort::init_dashboard_series();
@@ -327,6 +287,11 @@ fn run_node_with_log(config: NodeConfig) -> Result<(), RunConfiguredNodeError> {
     tidb_topsql_reporter_metrics::init_metrics_vars();
     let _statement_observation_cleanup = start_statement_observation();
     tidb_metrics::client_go_metrics::init_dashboard_series();
+    {
+        // Go `setupMetrics`.
+        let status = &tidb_config::config_tree::config::get_global_config().status;
+        metrics_push::push_metric(status.metrics_addr.clone(), std::time::Duration::from_secs(status.metrics_interval as u64));
+    }
     if config.store_kind == node_config::StoreKind::Unistore {
         // Go `createStoreDDLOwnerMgrAndDomain`: `kv.StandAloneTiDB = true`.
         tidb_kv::set_standalone_tidb(true);
@@ -480,15 +445,6 @@ fn install_server_boot_gauges() {
     tidb_metrics::server::CONFIG_STATUS
         .with_label_values(&["max_connections"])
         .set(i64::from(config.max_server_connections));
-    let start_seconds = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    tidb_metrics::server::SERVER_INFO
-        .with_label_values(&[
-            &tidb_mysql::runtime_versions().server_version,
-            tidb_versioninfo::TIDB_GIT_HASH,
-        ])
-        .set(start_seconds as i64);
 }
 
 

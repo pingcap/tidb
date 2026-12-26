@@ -18,19 +18,30 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+// Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
+#[cfg(test)]
+tidb_planner_init::link!();
+
+mod projection;
+
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use tidb_ast::CiString;
 use tidb_datatype::{FieldName, FieldNameMetadata, FieldType, IdentifierMetadata};
 use tidb_expr::column::Column;
-use tidb_exprctx::PlanColumnIdAllocator;
+use tidb_exprctx::SimplePlanColumnIdAllocator;
 use tidb_expr::expression::Expression;
-use tidb_expr::column_resolver::ColumnResolver;
+use tidb_expr::column_resolver::ContextResolver;
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{
     column_infos_2_columns_and_names_with_collate, compose_dnf_condition, extract_columns,
     parse_simple_expr, BuildOptions, ColumnInfoSource, SimpleExprError,
 };
+use tidb_proto::tipb;
+use tidb_table::tables::scan_from_infos::find_primary_index;
+use tidb_table::tables::{dedup_index_columns, extract_columns_from_condition};
+use tidb_tblctx::{MutateContext, StaticMutateContext};
 use tidb_model::column::{EXTRA_HANDLE_ID, EXTRA_HANDLE_NAME};
 use tidb_model::{ColumnInfo, GoShared, IndexColumn, IndexInfo, TableInfo};
 
@@ -39,6 +50,8 @@ use tidb_model::{ColumnInfo, GoShared, IndexColumn, IndexInfo, TableInfo};
 pub enum Error {
     /// Go propagates expression parsing/building errors unchanged.
     Expression(SimpleExprError),
+    /// Go `tables.ExtractColumnsFromCondition`'s error.
+    Condition(String),
     /// Go `fillUsedColumns`' only package-owned error.
     DependentColumnNotFound(String),
 }
@@ -47,6 +60,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Expression(error) => write!(formatter, "{error}"),
+            Self::Condition(message) => formatter.write_str(message),
             Self::DependentColumnNotFound(name) => {
                 write!(formatter, "dependent column {name} not found")
             }
@@ -62,35 +76,80 @@ impl From<SimpleExprError> for Error {
     }
 }
 
-/// The expression services carried by Go `exprctx.BuildContext` that this
-/// package actually consumes.
-#[derive(Clone, Copy)]
-pub struct ExprBuildContext<'a> {
-    /// Name resolution and session expression settings.
-    pub resolver: &'a dyn ColumnResolver,
-    /// Plan-column identity allocation.
-    pub column_ids: &'a dyn PlanColumnIdAllocator,
+/// Go `exprctx.BuildContext` as `newReorgExprCtxWithReorgMeta` builds it: a
+/// reorganization's evaluation context, which carries the collation mode its
+/// job captured, and the plan-column identities its expressions take.
+pub struct ExprContext {
+    eval: StaticMutateContext,
+    column_ids: SimplePlanColumnIdAllocator,
+}
+
+impl ExprContext {
+    /// The build context over `eval`.
+    #[must_use]
+    pub const fn new(eval: StaticMutateContext) -> Self {
+        Self {
+            eval,
+            column_ids: SimplePlanColumnIdAllocator::new(0),
+        }
+    }
+
+    /// Go `GetEvalCtx`.
+    #[must_use]
+    pub const fn eval_ctx(&self) -> &StaticMutateContext {
+        &self.eval
+    }
+
+    /// Go `NewCollationEnabled`.
+    #[must_use]
+    pub fn new_collation_enabled(&self) -> bool {
+        MutateContext::new_collation_enabled(&self.eval)
+    }
+
+    /// Go `expression.ParseSimpleExpr(ctx, text, WithInputSchemaAndNames(...))`.
+    ///
+    /// # Errors
+    /// The text does not parse or build over the schema.
+    pub fn parse_simple_expr(
+        &self,
+        text: &str,
+        (schema, names): (Schema, Vec<FieldName>),
+    ) -> Result<Expression, SimpleExprError> {
+        let options = BuildOptions::new()
+            .with_input_schema_and_names(schema, names)
+            .with_use_new_collate(self.new_collation_enabled());
+        parse_simple_expr(&ContextResolver(&self.eval), text, &options)
+    }
 }
 
 /// Common immutable fields for single- and multi-index contexts.
 #[derive(Clone)]
-pub struct CopContextBase<'a> {
+pub struct CopContextBase {
     /// Go `TableInfo`.
     pub table_info: GoShared<TableInfo>,
     /// Go `PrimaryKeyInfo`; set only for a common handle.
     pub primary_key_info: Option<GoShared<IndexInfo>>,
     /// Go `ExprCtx`, retained so `GetCondition` rebuilds against the current
     /// build context on every call just as the source does.
-    pub expr_context: ExprBuildContext<'a>,
+    pub expr_context: Arc<ExprContext>,
     /// Go `PushDownFlags`.
     pub push_down_flags: u64,
     /// Go `RequestSource`.
     pub request_source: String,
-    /// Go `UseNewCollate`.
-    pub use_new_collate: bool,
-    /// Table columns needed by the index, condition, generated dependencies,
-    /// and handle, in table order (plus `_tidb_rowid` when applicable).
-    pub column_infos: Vec<GoShared<ColumnInfo>>,
+    /// Go `ScanColumnInfos`: the columns TiKV's table scan reads, which a
+    /// pushed-down selection sees: those needed by the index, condition,
+    /// generated dependencies, and handle, in table order (plus
+    /// `_tidb_rowid` when applicable).
+    pub scan_column_infos: Vec<GoShared<ColumnInfo>>,
+    /// Go `scanExpColInfos`, one for one with `scan_column_infos`.
+    scan_expr_column_infos: Vec<Column>,
+    /// Go `ProjectionPBExprs`: the TiKV projection over the scanned columns.
+    /// When there is one, `column_infos`, `field_types`,
+    /// `expr_column_infos` and every output offset describe its output.
+    pub projection_pb_exprs: Vec<tipb::Expr>,
+    /// Go `ColumnInfos`: the columns the request answers; `None` for a
+    /// projected expression.
+    pub column_infos: Vec<Option<GoShared<ColumnInfo>>>,
     /// Field types corresponding one-for-one with `column_infos`.
     pub field_types: Vec<FieldType>,
     /// Expression columns corresponding one-for-one with `column_infos`.
@@ -105,34 +164,34 @@ pub struct CopContextBase<'a> {
 
 /// Go `CopContextSingleIndex`.
 #[derive(Clone)]
-pub struct CopContextSingleIndex<'a> {
+pub struct CopContextSingleIndex {
     /// Shared context fields.
-    pub base: CopContextBase<'a>,
+    pub base: CopContextBase,
     index_info: GoShared<IndexInfo>,
     index_column_output_offsets: Vec<usize>,
 }
 
 /// Go `CopContextMultiIndex`.
 #[derive(Clone)]
-pub struct CopContextMultiIndex<'a> {
+pub struct CopContextMultiIndex {
     /// Shared context fields.
-    pub base: CopContextBase<'a>,
+    pub base: CopContextBase,
     all_index_infos: Vec<GoShared<IndexInfo>>,
     index_column_output_offsets: Vec<Vec<usize>>,
 }
 
 /// The two concrete implementations returned by Go `NewCopContext`.
 #[derive(Clone)]
-pub enum CopContext<'a> {
+pub enum CopContext {
     /// Exactly one index.
-    Single(CopContextSingleIndex<'a>),
+    Single(CopContextSingleIndex),
     /// Zero or more than one index.
-    Multi(CopContextMultiIndex<'a>),
+    Multi(CopContextMultiIndex),
 }
 
-impl CopContext<'_> {
+impl CopContext {
     /// Go `GetBase`.
-    pub fn base(&self) -> &CopContextBase<'_> {
+    pub fn base(&self) -> &CopContextBase {
         match self {
             Self::Single(context) => &context.base,
             Self::Multi(context) => &context.base,
@@ -165,9 +224,9 @@ impl CopContext<'_> {
     }
 }
 
-impl CopContextSingleIndex<'_> {
+impl CopContextSingleIndex {
     /// Go `GetBase`.
-    pub const fn base(&self) -> &CopContextBase<'_> {
+    pub const fn base(&self) -> &CopContextBase {
         &self.base
     }
 
@@ -187,9 +246,9 @@ impl CopContextSingleIndex<'_> {
     }
 }
 
-impl CopContextMultiIndex<'_> {
+impl CopContextMultiIndex {
     /// Go `GetBase`.
-    pub const fn base(&self) -> &CopContextBase<'_> {
+    pub const fn base(&self) -> &CopContextBase {
         &self.base
     }
 
@@ -223,14 +282,13 @@ impl CopContextMultiIndex<'_> {
 }
 
 /// Go `NewCopContext`.
-pub fn new_cop_context<'a>(
-    expr_context: ExprBuildContext<'a>,
+pub fn new_cop_context(
+    expr_context: Arc<ExprContext>,
     push_down_flags: u64,
     table_info: GoShared<TableInfo>,
     all_index_infos: Vec<GoShared<IndexInfo>>,
     request_source: impl Into<String>,
-    use_new_collate: bool,
-) -> Result<CopContext<'a>, Error> {
+) -> Result<CopContext, Error> {
     if all_index_infos.len() == 1 {
         return new_cop_context_single_index(
             expr_context,
@@ -238,7 +296,6 @@ pub fn new_cop_context<'a>(
             table_info,
             all_index_infos[0].clone(),
             request_source,
-            use_new_collate,
         )
         .map(CopContext::Single);
     }
@@ -248,27 +305,22 @@ pub fn new_cop_context<'a>(
         table_info,
         all_index_infos,
         request_source,
-        use_new_collate,
     )
     .map(CopContext::Multi)
 }
 
 /// Go `NewCopContextSingleIndex`.
-pub fn new_cop_context_single_index<'a>(
-    expr_context: ExprBuildContext<'a>,
+pub fn new_cop_context_single_index(
+    expr_context: Arc<ExprContext>,
     push_down_flags: u64,
     table_info: GoShared<TableInfo>,
     index_info: GoShared<IndexInfo>,
     request_source: impl Into<String>,
-    use_new_collate: bool,
-) -> Result<CopContextSingleIndex<'a>, Error> {
+) -> Result<CopContextSingleIndex, Error> {
     let mut columns = index_info.read().columns.iter_deref().collect::<Vec<_>>();
-    columns.extend(extract_columns_from_condition(
-        expr_context,
-        &index_info.read(),
-        &table_info.read(),
-        use_new_collate,
-    )?);
+    columns.extend(
+        extract_columns_from_condition(&index_info.read(), &table_info.read(), false).map_err(Error::Condition)?,
+    );
     let columns = dedup_index_columns(columns);
     let base = new_cop_context_base(
         expr_context,
@@ -276,7 +328,6 @@ pub fn new_cop_context_single_index<'a>(
         table_info,
         &columns,
         request_source.into(),
-        use_new_collate,
     )?;
     let index_column_output_offsets = {
         let table = base.table_info.read();
@@ -291,23 +342,19 @@ pub fn new_cop_context_single_index<'a>(
 }
 
 /// Go `NewCopContextMultiIndex`.
-pub fn new_cop_context_multi_index<'a>(
-    expr_context: ExprBuildContext<'a>,
+pub fn new_cop_context_multi_index(
+    expr_context: Arc<ExprContext>,
     push_down_flags: u64,
     table_info: GoShared<TableInfo>,
     all_index_infos: Vec<GoShared<IndexInfo>>,
     request_source: impl Into<String>,
-    use_new_collate: bool,
-) -> Result<CopContextMultiIndex<'a>, Error> {
+) -> Result<CopContextMultiIndex, Error> {
     let mut all_columns = Vec::new();
     for index_info in &all_index_infos {
         all_columns.extend(index_info.read().columns.iter_deref());
-        all_columns.extend(extract_columns_from_condition(
-            expr_context,
-            &index_info.read(),
-            &table_info.read(),
-            use_new_collate,
-        )?);
+        all_columns.extend(
+            extract_columns_from_condition(&index_info.read(), &table_info.read(), false).map_err(Error::Condition)?,
+        );
     }
     let all_columns = dedup_index_columns(all_columns);
     let base = new_cop_context_base(
@@ -316,7 +363,6 @@ pub fn new_cop_context_multi_index<'a>(
         table_info,
         &all_columns,
         request_source.into(),
-        use_new_collate,
     )?;
     let index_column_output_offsets = {
         let table = base.table_info.read();
@@ -333,14 +379,13 @@ pub fn new_cop_context_multi_index<'a>(
     })
 }
 
-fn new_cop_context_base<'a>(
-    expr_context: ExprBuildContext<'a>,
+fn new_cop_context_base(
+    expr_context: Arc<ExprContext>,
     push_down_flags: u64,
     table_info: GoShared<TableInfo>,
     index_columns: &[GoShared<IndexColumn>],
     request_source: String,
-    use_new_collate: bool,
-) -> Result<CopContextBase<'a>, Error> {
+) -> Result<CopContextBase, Error> {
     let table = table_info.read();
     let mut used_column_ids = fill_used_columns(BTreeSet::new(), index_columns, &table)?;
     let mut handle_ids = Vec::new();
@@ -353,11 +398,7 @@ fn new_cop_context_base<'a>(
         used_column_ids.insert(id);
         handle_ids.push(id);
     } else if table.is_common_handle {
-        let primary = table
-            .indices
-            .iter_deref()
-            .find(|index| index.read().primary)
-            .expect("common-handle table without primary index");
+        let primary = find_primary_index(&table).expect("common-handle table without primary index");
         for index_column in primary.read().columns.iter_deref() {
             let offset = index_column.read().offset as usize;
             let column = table
@@ -394,50 +435,52 @@ fn new_cop_context_base<'a>(
         .map(|column| ColumnView::from_column(&column.read()))
         .collect::<Vec<_>>();
     let (expr_column_infos, _) = column_infos_2_columns_and_names_with_collate(
-        expr_context.resolver,
-        expr_context.column_ids,
+        &ContextResolver(&expr_context.eval),
+        &expr_context.column_ids,
         &IdentifierMetadata::default(),
         &table.name,
         &views,
-        use_new_collate,
+        expr_context.new_collation_enabled(),
     )?;
     let handle_output_offsets = resolve_indices_for_handle(&expr_column_infos, &handle_ids);
     let (virtual_columns_output_offsets, virtual_columns_field_types) =
         collect_virtual_column_offsets_and_types(&expr_column_infos);
     drop(table);
 
-    Ok(CopContextBase {
+    let mut base = CopContextBase {
         table_info,
         primary_key_info,
         expr_context,
         push_down_flags,
         request_source,
-        use_new_collate,
-        column_infos,
+        column_infos: column_infos.iter().cloned().map(Some).collect(),
+        scan_column_infos: column_infos,
+        scan_expr_column_infos: expr_column_infos.clone(),
+        projection_pb_exprs: Vec::new(),
         field_types,
         expr_column_infos,
         handle_output_offsets,
         virtual_columns_output_offsets,
         virtual_columns_field_types,
-    })
+    };
+    if !base.virtual_columns_output_offsets.is_empty()
+        && base.expr_context.new_collation_enabled() == tidb_datatype::new_collation_enabled()
+    {
+        base.init_projection_plan(index_columns);
+    }
+    Ok(base)
 }
 
 fn build_condition(
-    base: &CopContextBase<'_>,
+    base: &CopContextBase,
     index_info: &IndexInfo,
 ) -> Result<Option<Expression>, Error> {
     if !index_info.has_condition() {
         return Ok(None);
     }
-    let (schema, names) = base.get_schema_and_names();
-    let options = BuildOptions::new()
-        .with_input_schema_and_names(schema, names)
-        .with_use_new_collate(base.use_new_collate);
-    let expression = parse_simple_expr(
-        base.expr_context.resolver,
-        &index_info.condition_expr_string,
-        &options,
-    )?;
+    let expression = base
+        .expr_context
+        .parse_simple_expr(&index_info.condition_expr_string, base.scan_schema_and_names())?;
     if extract_columns(&expression)
         .iter()
         .any(|column| column.virtual_expr.is_some())
@@ -447,27 +490,38 @@ fn build_condition(
     Ok(Some(expression))
 }
 
-impl CopContextBase<'_> {
-    /// Go `GetSchemaAndNames`.
+impl CopContextBase {
+    /// Go `GetSchemaAndNames`: the schema of the rows the request answers.
     pub fn get_schema_and_names(&self) -> (Schema, Vec<FieldName>) {
+        self.build_schema_and_names(&self.expr_column_infos)
+    }
+
+    /// Go `scanSchemaAndNames`: the schema a pushed-down selection reads.
+    fn scan_schema_and_names(&self) -> (Schema, Vec<FieldName>) {
+        self.build_schema_and_names(&self.scan_expr_column_infos)
+    }
+
+    /// Go `buildSchemaAndNames`.
+    fn build_schema_and_names(&self, expr_columns: &[Column]) -> (Schema, Vec<FieldName>) {
         let table = self.table_info.read();
         let table_name =
             IdentifierMetadata::from_parts(table.name.original(), table.name.lowercase());
-        let mut columns = Vec::with_capacity(self.expr_column_infos.len());
-        let mut names = Vec::with_capacity(self.expr_column_infos.len());
-        for (offset, column) in self.expr_column_infos.iter().enumerate() {
+        let mut columns = Vec::with_capacity(expr_columns.len());
+        let mut names = Vec::with_capacity(expr_columns.len());
+        for (offset, column) in expr_columns.iter().enumerate() {
             let mut cloned = column.clone();
             cloned.index = offset as i64;
-            let column_name = if column.id == EXTRA_HANDLE_ID {
-                CiString::new(EXTRA_HANDLE_NAME)
-            } else {
-                table
+            let column_name = match column.id {
+                EXTRA_HANDLE_ID => CiString::new(EXTRA_HANDLE_NAME),
+                // A projected expression, which no table column names.
+                0 => CiString::default(),
+                _ => table
                     .columns
                     .get(column.index as usize)
                     .expect("expression column offset outside table")
                     .read()
                     .name
-                    .clone()
+                    .clone(),
             };
             let column_name =
                 IdentifierMetadata::from_parts(column_name.original(), column_name.lowercase());
@@ -482,66 +536,6 @@ impl CopContextBase<'_> {
         }
         (Schema::new(columns), names)
     }
-}
-
-fn extract_columns_from_condition(
-    expr_context: ExprBuildContext<'_>,
-    index_info: &IndexInfo,
-    table_info: &TableInfo,
-    use_new_collate: bool,
-) -> Result<Vec<GoShared<IndexColumn>>, Error> {
-    if !index_info.has_condition() {
-        return Ok(Vec::new());
-    }
-    let table_columns = table_info.columns.iter_deref().collect::<Vec<_>>();
-    let views = table_columns
-        .iter()
-        .map(|column| ColumnView::from_column(&column.read()))
-        .collect::<Vec<_>>();
-    let (columns, names) = column_infos_2_columns_and_names_with_collate(
-        expr_context.resolver,
-        expr_context.column_ids,
-        &IdentifierMetadata::default(),
-        &table_info.name,
-        &views,
-        use_new_collate,
-    )?;
-    let options = BuildOptions::new()
-        .with_input_schema_and_names(Schema::new(columns), names)
-        .with_use_new_collate(use_new_collate);
-    let expression = parse_simple_expr(
-        expr_context.resolver,
-        &index_info.condition_expr_string,
-        &options,
-    )?;
-    Ok(extract_columns(&expression)
-        .into_iter()
-        .map(|column| {
-            let offset = column.index as usize;
-            GoShared::new(IndexColumn {
-                name: table_info
-                    .columns
-                    .get(offset)
-                    .expect("condition column offset outside table")
-                    .read()
-                    .name
-                    .clone(),
-                offset: column.index,
-                ..IndexColumn::default()
-            })
-        })
-        .collect())
-}
-
-fn dedup_index_columns(columns: Vec<GoShared<IndexColumn>>) -> Vec<GoShared<IndexColumn>> {
-    if columns.len() <= 1 {
-        return columns;
-    }
-    let mut seen = BTreeSet::new();
-    columns
-        .into_iter()
-        .filter(|column| seen.insert(column.read().offset))
-        .collect()
 }
 
 fn fill_used_columns(
@@ -681,8 +675,6 @@ impl ColumnInfoSource for ColumnView {
 mod tests {
     use super::*;
     use tidb_datatype::{FieldTypeCode, FieldTypeFlags};
-    use tidb_exprctx::SimplePlanColumnIdAllocator;
-    use tidb_expr::column_resolver::NoResolver;
     use tidb_model::SchemaState;
 
     fn column(name: &str, id: i64, offset: i64) -> ColumnInfo {
@@ -699,11 +691,8 @@ mod tests {
         }
     }
 
-    fn context<'a>(ids: &'a SimplePlanColumnIdAllocator) -> ExprBuildContext<'a> {
-        ExprBuildContext {
-            resolver: &NoResolver,
-            column_ids: ids,
-        }
+    fn context() -> Arc<ExprContext> {
+        Arc::new(ExprContext::new(StaticMutateContext::new()))
     }
 
     // Go `TestNewCopContextSingleIndex`.
@@ -754,9 +743,8 @@ mod tests {
                 is_common_handle: primary_key_type == 2,
                 ..TableInfo::default()
             });
-            let ids = SimplePlanColumnIdAllocator::new(0);
             let cop_context =
-                new_cop_context_single_index(context(&ids), 0, table, index, "", false)
+                new_cop_context_single_index(context(), 0, table, index, "")
                     .expect("context builds");
             assert_eq!(cop_context.base.table_info.read().name.lowercase(), "t");
             if primary_key_type != 2 {
@@ -769,10 +757,53 @@ mod tests {
                 .base
                 .column_infos
                 .iter()
-                .map(|column| column.read().name.lowercase().to_owned())
+                .map(|column| column.as_ref().unwrap().read().name.lowercase().to_owned())
                 .collect::<Vec<_>>();
             assert_eq!(actual, expected);
         }
+    }
+
+    // Go `TestCopContextConditionUsesFixedCollation`: the context a condition
+    // is built in has the collation mode the reorganization captured, not the
+    // process's.
+    #[test]
+    fn cop_context_condition_uses_fixed_collation() {
+        let mut stored = FieldType::new(FieldTypeCode::Varchar);
+        stored.set_charset_name("utf8mb4");
+        stored.set_collation_name("utf8mb4_general_ci");
+        stored.set_flen(16);
+        let mut plain = ColumnInfo::new(1, "c0", stored.clone());
+        plain.state = SchemaState::PUBLIC;
+        let mut generated = ColumnInfo::new(2, "g0", stored);
+        generated.offset = 1;
+        generated.state = SchemaState::PUBLIC;
+        generated.generated_expr_string = "lower(c0)".to_owned();
+        generated.dependences.insert("c0");
+        let index = IndexInfo {
+            id: 1,
+            name: CiString::new("idx"),
+            columns: vec![index_column("g0", 1)].into(),
+            state: SchemaState::PUBLIC,
+            condition_expr_string: "c0 = 'a'".to_owned(),
+            ..IndexInfo::default()
+        };
+        let table = TableInfo {
+            name: CiString::new("t"),
+            columns: vec![plain, generated].into(),
+            indices: vec![index.clone()].into(),
+            ..TableInfo::default()
+        };
+        // The job captured the old framework; the process runs the new one.
+        let context = new_cop_context_single_index(
+            Arc::new(ExprContext::new(StaticMutateContext::new().with_new_collation(false))),
+            0,
+            GoShared::new(table),
+            GoShared::new(index),
+            "",
+        )
+        .expect("context builds");
+        assert!(context.condition().expect("condition builds").is_some());
+        assert!(!context.base().expr_context.new_collation_enabled());
     }
 
     // Go `TestResolveIndicesForHandle`.

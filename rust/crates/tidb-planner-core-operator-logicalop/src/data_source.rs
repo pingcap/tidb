@@ -49,7 +49,7 @@ use tidb_expr::expression::{CorrelatedColumn, Expression};
 use tidb_expr::column_resolver::ColumnResolver;
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{
-    extract_columns_from_expressions, extract_cor_columns, parse_simple_expr, BuildOptions,
+    columns_of, extract_cor_columns, parse_simple_expr, BuildOptions,
 };
 
 use crate::schema_producer;
@@ -212,7 +212,7 @@ pub struct DataSource {
     /// predicates used for execution.
     pub dynamic_partition_access: Option<tidb_planner_core_access::DynamicPartitionAccessObject>,
     /// Go `Columns`, in schema order.
-    pub columns: Vec<DataSourceColumn>,
+    pub columns: tidb_hack::shared::Shared<Vec<DataSourceColumn>>,
     /// Go `TblCols`: the original table columns before logical pruning.
     /// Physical table-scan costing uses this complete row width even when
     /// the scan only returns a narrow projected schema.
@@ -296,7 +296,7 @@ pub struct DataSource {
     /// `TIFLASH_LM_FILTER` forces as late-materialization filter columns.
     pub tiflash_lm_filter_column_ids: Vec<i64>,
     /// Go `TableStats`: the table-level profile before any filtering.
-    pub table_stats: Option<StatsInfo>,
+    pub table_stats: Option<tidb_hack::shared::Shared<StatsInfo>>,
     /// Go `TblColHists` (`StatisticTable.ID2UniqueID(TblCols)`): every
     /// table column's statistics, which the scans price their rows by.
     pub tbl_col_hists: Option<std::sync::Arc<tidb_stats::table::TableColHists>>,
@@ -886,13 +886,26 @@ impl DataSource {
     /// its full-length leading columns (Go master 781f73cb132).
     #[must_use]
     pub fn derive_stats_filled_paths(&self) -> tidb_planner_cardinality::selectivity::FilledPaths<'_> {
-        self.all_possible_access_paths
-            .iter()
+        Self::filled_paths(self.all_possible_access_paths.iter().map(|path| &**path), true)
+    }
+
+    /// Go `ds.PossibleAccessPaths` as the `filledPaths` of an estimate made
+    /// after `deriveStats`, when table paths are filled too.
+    #[must_use]
+    pub fn possible_filled_paths(&self) -> tidb_planner_cardinality::selectivity::FilledPaths<'_> {
+        Self::filled_paths(self.possible_paths_or_all_iter(), false)
+    }
+
+    fn filled_paths<'a>(
+        paths: impl Iterator<Item = &'a tidb_planner_util::path::AccessPath>,
+        table_paths_unfilled: bool,
+    ) -> tidb_planner_cardinality::selectivity::FilledPaths<'a> {
+        paths
             .filter_map(|path| {
                 // Go `Selectivity` keys every path with an `Index` (`selectivity.go:145`).
                 let index = path.index.as_ref()?;
                 let idx_cols: &[(tidb_expr::column::Column, i64)] =
-                    if path.is_table_path() { &[] } else { &path.idx_cols };
+                    if table_paths_unfilled && path.is_table_path() { &[] } else { &path.idx_cols };
                 Some((
                     index.read().id,
                     tidb_planner_cardinality::selectivity::CachedPath {
@@ -1325,11 +1338,7 @@ impl DataSource {
         }
         // Keep the existing unique point/batch-point access path for
         // complete key lookups (Go `OnlyPointRange`).
-        if index.read().unique
-            && path.ranges.iter().all(|range| {
-                range.is_point_non_nullable() && range.high_val.len() == index.read().columns.len()
-            })
-        {
+        if index.read().unique && path.only_point_range(self.table_info.as_ref()?) {
             return None;
         }
         let column = not_null_index_column(predicate)?;
@@ -1390,8 +1399,8 @@ impl DataSource {
         schema: &mut Schema,
     ) -> bool {
         let used = schema_producer::get_used_list(parent_used_cols, schema);
-        let expr_cols = extract_columns_from_expressions(&self.all_conds, None);
-        let expr_used = schema_producer::get_used_list(&expr_cols, schema);
+        let expr_cols = columns_of(&self.all_conds);
+        let expr_used = schema_producer::get_used_list(expr_cols.iter().copied(), schema);
 
         self.cols_requiring_full_len = Some(
             schema
@@ -1415,7 +1424,7 @@ impl DataSource {
                 && !expr_used[i]
                 && !(self.contain_expr_prefix_uk && is_shard_column(&schema.columns[i]))
         });
-        let origin_columns = if empties { self.columns.clone() } else { Vec::new() };
+        let origin_columns = if empties { self.columns.clone() } else { Default::default() };
         let origin_first = empties
             .then(|| Some((schema.columns.first()?.clone(), origin_columns.first()?.clone())))
             .flatten();
@@ -1456,28 +1465,13 @@ impl DataSource {
             }
         } else if emptied {
             // Go `preferKeyColumnFromTable`: an ordinary table first reuses
-            // its live handle, then the immutable PK handle on a later prune
-            // pass, and finally the implicit row id. `table_columns` is this
-            // port's immutable copy of the original DataSource schema.
+            // its live handle, then the one it was built with.
             let forced = self
                 .handle_cols
                 .first()
-                .or_else(|| {
-                    self.pk_is_handle().then(|| {
-                        self.table_columns.iter().find(|column| {
-                            column.ret_type.as_deref().is_some_and(|field_type| {
-                                field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY)
-                            })
-                        })
-                    })?
-                })
-                .or_else(|| {
-                    self.table_columns
-                        .iter()
-                        .find(|column| column.id == EXTRA_HANDLE_ID)
-                })
-                .or_else(|| self.table_columns.first())
-                .cloned();
+                .cloned()
+                .or_else(|| self.un_mutable_int_handle().cloned())
+                .or_else(|| self.table_columns.first().cloned());
             if let Some(forced) = forced {
                 // Go `preferKeyColumnFromTable`'s `*model.ColumnInfo`: the
                 // column's own, from the columns before pruning or the table,
@@ -1486,18 +1480,7 @@ impl DataSource {
                     .iter()
                     .find(|info| info.read().id == forced.id)
                     .cloned()
-                    .or_else(|| {
-                        self.table_info
-                            .as_ref()
-                            .and_then(|table| table.read().find_column_by_id(forced.id))
-                    })
-                    .unwrap_or_else(|| {
-                        assert_eq!(
-                            forced.id, EXTRA_HANDLE_ID,
-                            "a forced column is the table's or its row id"
-                        );
-                        tidb_model::GoShared::new(tidb_model::ColumnInfo::new_extra_handle_col_info())
-                    });
+                    .unwrap_or_else(|| self.stored_column_info(&forced));
                 self.columns.push(info);
                 schema.columns.push(forced);
             }
@@ -1516,6 +1499,66 @@ impl DataSource {
             self.handle_is_int = false;
         }
         emptied
+    }
+
+    /// The column description of a table column or of the row id.
+    fn stored_column_info(&self, column: &Column) -> DataSourceColumn {
+        self.table_info
+            .as_ref()
+            .and_then(|table| table.read().find_column_by_id(column.id))
+            .unwrap_or_else(|| {
+                assert_eq!(column.id, EXTRA_HANDLE_ID, "a stored column is the table's or its row id");
+                tidb_model::GoShared::new(tidb_model::ColumnInfo::new_extra_handle_col_info())
+            })
+    }
+
+    /// Go `UnMutableHandleCols` of an integer handle: the integer primary key
+    /// or the row id the source was built with, which pruning forgets in
+    /// `handle_cols`.
+    fn un_mutable_int_handle(&self) -> Option<&Column> {
+        let pk_is_handle = self.pk_is_handle();
+        self.table_columns.iter().find(|column| {
+            if pk_is_handle {
+                column.ret_type.as_deref().is_some_and(|tp| tp.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY))
+            } else {
+                column.id == EXTRA_HANDLE_ID
+            }
+        })
+    }
+
+    /// Go `exposeIntegerHandle`: restores any handle columns removed by
+    /// column pruning before semi-join decorrelation. The entire key is
+    /// validated before the scan changes.
+    pub(crate) fn expose_integer_handle(&mut self, opt_prefix_index_single_scan: bool) -> Option<Vec<Column>> {
+        // Partition-local handles also need a partition ID.
+        if self.table_info.as_ref()?.read().get_partition_info().is_some() {
+            return None;
+        }
+        let restored = self.handle_cols.is_empty();
+        let keys = if restored { vec![self.un_mutable_int_handle()?.clone()] } else { self.handle_cols.clone() };
+        if !keys.iter().all(|col| col.get_static_type().is_some_and(|tp| tp.code().is_integer_type())) {
+            return None;
+        }
+        let mut schema = self.base.base.schema()?.clone();
+        for col in &keys {
+            if !schema.contains(col) {
+                let info = self.stored_column_info(col);
+                self.columns.push(info);
+                schema.columns.push(col.clone());
+            }
+            if let Some(required) = &mut self.cols_requiring_full_len {
+                if !required.iter().any(|kept| kept.unique_id == col.unique_id) {
+                    required.push(col.clone());
+                }
+            }
+        }
+        self.base.base.set_schema(Some(schema));
+        if restored {
+            self.handle_cols.clone_from(&keys);
+            self.handle_is_int = true;
+        }
+        self.refresh_single_scan_of_index_paths(opt_prefix_index_single_scan);
+        Some(keys)
     }
 
     /// Go `DataSource.PreparePossibleProperties(_, _)`
@@ -2014,7 +2057,7 @@ fn index_covers_column(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_planner_cardinality::derive_stats::StatsInfoScale;
+    use tidb_planner_cardinality::derive_stats::ScaleByExpectCnt;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_stats::histogram::{Bucket, Histogram};
 
@@ -2111,7 +2154,7 @@ mod tests {
 
     #[test]
     fn not_isnull_uses_histogram_realtime_count_after_expected_count_scaling() {
-        let table_stats = profile(1_000.0, 100);
+        let table_stats = tidb_hack::shared::Shared::new(profile(1_000.0, 100));
         // Go StatsInfo.ScaleByExpectCnt retains the HistColl; cardinality
         // selectivity still estimates against HistColl.RealtimeCount.
         let scaled_stats = table_stats.scale_by_expect_cnt(100.0, 1.0);

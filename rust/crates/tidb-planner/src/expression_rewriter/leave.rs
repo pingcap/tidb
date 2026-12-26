@@ -18,6 +18,7 @@
 //! which [`crate::init`] installs as `expression.BuildSimpleExpr`.
 
 
+use tidb_hack::collect::CollectResults;
 use tidb_expr::wrap_cast::{
     wrap_with_cast_as_decimal, wrap_with_cast_as_duration, wrap_with_cast_as_int,
     wrap_with_cast_as_real, wrap_with_cast_as_string,
@@ -366,10 +367,11 @@ fn between_to_expression(
 ) -> Result<Expression, EvalError> {
     // Go `betweenToExpression`.
     ensure_single_column(&[&value, &low, &high])?;
-    let [value, low, high] = wrap_between_arguments(
+    let cmp_type = resolve_type4_between([&value, &low, &high]);
+    let operands = wrap_between_arguments(
         &tidb_expr::builtin::ResolverBuildContext(resolver),
-        [&value, &low, &high],
-        resolve_type4_between([&value, &low, &high]),
+        [value, low, high],
+        cmp_type,
     )?;
     // Go `betweenToExpression`: one collation over all three
     // operands, each cast to it, so `a BETWEEN binary_col AND
@@ -378,8 +380,9 @@ fn between_to_expression(
     let derived = tidb_expr::collation_derive::check_and_derive_collation_from_exprs(
         "BETWEEN",
         EvalType::Int,
-        &[value.clone(), low.clone(), high.clone()],
+        &operands,
     )?;
+    let [value, low, high] = operands;
     let accurate = |left: &Expression, right: &Expression| match (
         left.static_type(),
         right.static_type(),
@@ -847,63 +850,28 @@ fn resolve_type4_between(args: [&Expression; 3]) -> EvalType {
     cmp_type
 }
 
-/// Applies Go's `wrapExpWithCast` to all three BETWEEN operands. The common
-/// type is deliberately chosen once, rather than allowing the lower and upper
-/// comparisons to infer independently from their two arms.
+/// Go `wrapExpWithCast` over all three BETWEEN operands. The common type is
+/// chosen once, rather than allowing the lower and upper comparisons to
+/// infer independently from their two arms.
 fn wrap_between_arguments(
     ctx: &dyn tidb_expr::builtin::BuildContext,
-    args: [&Expression; 3],
+    [expr, low, high]: [Expression; 3],
     cmp_type: EvalType,
 ) -> Result<[Expression; 3], EvalError> {
-    let [expr, low, high] = args;
-    match cmp_type {
-        EvalType::Int => Ok([
-            wrap_with_cast_as_int(ctx, expr.clone(), None)?,
-            wrap_with_cast_as_int(ctx, low.clone(), None)?,
-            wrap_with_cast_as_int(ctx, high.clone(), None)?,
-        ]),
-        EvalType::Real => Ok([
-            wrap_with_cast_as_real(ctx, expr.clone())?,
-            wrap_with_cast_as_real(ctx, low.clone())?,
-            wrap_with_cast_as_real(ctx, high.clone())?,
-        ]),
-        EvalType::Decimal => Ok([
-            wrap_with_cast_as_decimal(ctx, expr.clone())?,
-            wrap_with_cast_as_decimal(ctx, low.clone())?,
-            wrap_with_cast_as_decimal(ctx, high.clone())?,
-        ]),
-        EvalType::String => {
-            // A string kind, which JSON is, needs no cast: each bound is then
-            // compared by its own type.
-            let cast = |operand: &Expression| {
-                if operand.static_type().is_some_and(|tp| tp.eval_type().is_string_kind()) {
-                    return Ok(operand.clone());
-                }
-                wrap_with_cast_as_string(ctx, operand.clone())
-            };
-            Ok([cast(expr)?, cast(low)?, cast(high)?])
-        }
-        EvalType::Duration => Ok([
-            wrap_with_cast_as_duration(ctx, expr.clone())?,
-            wrap_with_cast_as_duration(ctx, low.clone())?,
-            wrap_with_cast_as_duration(ctx, high.clone())?,
-        ]),
-        EvalType::Datetime => {
-            let target = FieldType::new(FieldTypeCode::Datetime);
-            Ok([
-                wrap_with_cast_as_time(ctx, expr.clone(), target.clone())?,
-                wrap_with_cast_as_time(ctx, low.clone(), target.clone())?,
-                wrap_with_cast_as_time(ctx, high.clone(), target)?,
-            ])
-        }
-        // ResolveType4Between returns one of the six cases above for all
-        // currently supported scalar field types. Preserve the source shape
-        // if a future type reaches this narrow adapter before its Go cast is
-        // transcreated.
-        EvalType::Timestamp | EvalType::Json | EvalType::VectorFloat32 => {
-            Ok([expr.clone(), low.clone(), high.clone()])
-        }
-    }
+    let cast = |operand: Expression| match cmp_type {
+        EvalType::Int => wrap_with_cast_as_int(ctx, operand, None),
+        EvalType::Real => wrap_with_cast_as_real(ctx, operand),
+        EvalType::Decimal => wrap_with_cast_as_decimal(ctx, operand),
+        // A string kind, which JSON is, needs no cast: each bound is then
+        // compared by its own type.
+        EvalType::String if operand.static_type().is_some_and(|tp| tp.eval_type().is_string_kind()) => Ok(operand),
+        EvalType::String => wrap_with_cast_as_string(ctx, operand),
+        EvalType::Duration => wrap_with_cast_as_duration(ctx, operand),
+        EvalType::Datetime => wrap_with_cast_as_time(ctx, operand, FieldType::new(FieldTypeCode::Datetime)),
+        // `resolve_type4_between` answers none of these.
+        EvalType::Timestamp | EvalType::Json | EvalType::VectorFloat32 => Ok(operand),
+    };
+    Ok([cast(expr)?, cast(low)?, cast(high)?])
 }
 
 /// Go `expressionRewriter.constructBinaryOpFunction`: a comparison of two
@@ -927,7 +895,7 @@ fn construct_binary_op_function(
         construct_binary_op_function(arg(l), arg(r), op, resolver)
     };
     if matches!(op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::NullEq) {
-        let funcs = (0..l_len).map(|i| pair(op, i)).collect::<Result<Vec<_>, _>>()?;
+        let funcs = (0..l_len).map(|i| pair(op, i)).collect_results()?;
         let join = if op == BinaryOp::Ne { "or" } else { "and" };
         return Ok(compose_condition_with_binary_op(funcs, join, resolver));
     }
@@ -1007,6 +975,17 @@ pub fn rewrite_expr_resolved(
     })
 }
 
+/// Go `StmtCtx.SkipAlternativeLogicalPlans = true` under `er.planCtx`: the
+/// expression may be evaluated only once, so the plan is built only once.
+fn skip_alternative_logical_plans(resolver: &impl ColumnResolver) {
+    if !resolver.has_plan_ctx() {
+        return;
+    }
+    if let Some(signals) = resolver.comparison_context().and_then(|ctx| ctx.alternative_logical_plan_signals()) {
+        signals.skip_rounds.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 fn rewrite_expr_resolved_inner(
     expr: &Expr,
     resolver: &impl ColumnResolver,
@@ -1028,22 +1007,10 @@ fn rewrite_expr_resolved_inner(
             return Ok(constant);
         }
         return resolver
-            .resolve_expression(path)
+            .resolve_expression(path)?
             .ok_or_else(|| resolver.unknown_column_error(path));
     }
-    let mut built = rewrite_leaf(expr, resolver)?;
-    // Go FuncCastExpr calls BuildCastFunctionWithCheck directly, outside
-    // newFunctionWithInit's try/disabled-fold counters. JSON casts alone
-    // stay unfolded because their evaluation flags can still change.
-    let fold_mode = match expr {
-        Expr::Cast(cast) if matches!(cast.cast_type, tidb_ast::CastType::Json) => {
-            ConstantFoldMode::Disabled
-        }
-        Expr::Cast(_) => ConstantFoldMode::Normal,
-        _ => resolver.fold_mode(),
-    };
-    resolver.fold_constant(&mut built, fold_mode);
-    Ok(built)
+    rewrite_leaf(expr, resolver)
 }
 
 /// The cast's target type with its character set settled: `BINARY`, a named
@@ -1250,6 +1217,13 @@ pub(crate) fn rewrite_leaf(expr: &Expr, resolver: &impl ColumnResolver) -> Resul
     }
 }
 
+/// An integer literal's value (Go `ast.NewValueExpr` over the lexer's `toInt`).
+pub(crate) fn int_literal_datum(text: &str) -> Result<Datum, EvalError> {
+    text.parse().map(Datum::Int).or_else(|_| text.parse().map(Datum::UInt)).map_err(|_| {
+        EvalError::Unsupported("integer literal outside the u64 domain")
+    })
+}
+
 /// [`rewrite_leaf`]'s arms for LITERALS and the single-value wrappers, in a function of their own.
 ///
 /// The split is about STACK, not structure. A debug build gives one frame a
@@ -1298,15 +1272,13 @@ fn rewrite_leaf_literal(
         // than u64 never reaches this arm: the lexer already turns it into a
         // `DecLit` (`toInt` -> `toDecimal` on `strconv.ErrRange`).
         Expr::Int(text) => {
-            let (datum, unsigned, printed_len) = match text.parse::<i64>() {
-                Ok(value) => (Datum::Int(value), false, value.to_string().len()),
-                Err(_) => {
-                    let value: u64 = text.parse().map_err(|_| {
-                        EvalError::Unsupported("integer literal outside the u64 domain")
-                    })?;
-                    (Datum::UInt(value), true, value.to_string().len())
-                }
+            let datum = int_literal_datum(text)?;
+            let (value, unsigned) = match datum {
+                Datum::UInt(value) => (value, true),
+                Datum::Int(value) => (value.unsigned_abs(), false),
+                _ => unreachable!("an integer literal's datum"),
             };
+            let printed_len = value.checked_ilog10().map_or(1, |digits| digits as usize + 1);
             Ok(Expression::Constant(Constant::new(
                 datum,
                 int_literal_type(printed_len, unsigned),
@@ -1444,6 +1416,8 @@ fn rewrite_leaf_literal(
             Ok(rewritten)
         }
         Expr::UserVar(name) => {
+            // A rebuild would read the value an assignment left behind.
+            skip_alternative_logical_plans(resolver);
             use tidb_variable::user_vars::UserVarsReader;
             let name = tidb_hack::go_to_lower(name);
             let declared = resolver
@@ -1468,6 +1442,7 @@ fn rewrite_leaf_literal(
         // Go rewriteUserVariable publishes the RHS type while building the
         // plan, even if no rows execute or the RHS later evaluates to NULL.
         Expr::Assign { name, value } => {
+            skip_alternative_logical_plans(resolver);
             let name = tidb_hack::go_to_lower(name);
             let value = rewrite_expr_resolved(value, resolver)?;
             resolver.record_masking_state_write(&value, "user variable assignment");
@@ -1722,6 +1697,8 @@ fn rewrite_leaf_compound(
                 rewrite_expr_resolved(expr, resolver)?,
                 rewrite_expr_resolved(array, resolver)?,
             ];
+            // Each argument is one column, as in every other call.
+            ensure_single_column(&args.iter().collect::<Vec<_>>())?;
             // Go's function name is `ast.JSONMemberOf` = "json_memberof",
             // which EXPLAIN prints and TiKV push-down recognises.
             class_function(
@@ -1911,7 +1888,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
         // the unit into a VARCHAR constant (`expression_rewriter.go:1838`).
         // EXTRACT's evaluator selects the value's datetime/duration signature
         // from this unit and the second argument's static type.
-        Expr::Extract { unit, value } => {
+        Expr::Extract { unit, value, .. } => {
             let unit = keyword_constant(unit);
             let value = rewrite_expr_resolved(value, resolver)?;
             let class = tidb_expr::builtin::funcs("extract").expect("builtin_time.go registers EXTRACT");
@@ -1922,7 +1899,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
         // The first GET_FORMAT argument is grammar, not an expression. Go's
         // parser turns it into the signature's first ETString constant and
         // collapses TIMESTAMP into DATETIME before evaluation.
-        Expr::GetFormat { selector, expr } => {
+        Expr::GetFormat { selector, expr, .. } => {
             let selector = match selector {
                 GetFormatSelector::Date => "DATE",
                 GetFormatSelector::Time => "TIME",
@@ -1943,7 +1920,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
         // `funcs` builds with `locateFunctionClass` -- through the same
         // argument handling as any call, so a gbk argument meeting a binary
         // literal is transcoded (`HandleBinaryLiteral`).
-        Expr::Position { substr, str } => rewrite_expr_resolved(
+        Expr::Position { substr, str, .. } => rewrite_expr_resolved(
             &Expr::Func {
                 name: "position".into(),
                 args: vec![(**substr).clone(), (**str).clone()],
@@ -1965,6 +1942,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
             unit,
             interval,
             expr,
+            ..
         } => {
             let args = vec![
                 keyword_constant(unit),
@@ -1977,7 +1955,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
             ensure_single_column(&args.iter().collect::<Vec<_>>())?;
             class_function(class, "timestampadd", args, resolver)
         }
-        Expr::TimestampDiff { unit, expr1, expr2 } => {
+        Expr::TimestampDiff { unit, expr1, expr2, .. } => {
             let args = vec![
                 keyword_constant(unit),
                 rewrite_expr_resolved(expr1, resolver)?,
@@ -1990,232 +1968,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
             class_function(class, "timestampdiff", args, resolver)
         }
         // An ordinary builtin call: its function class builds the node.
-        Expr::Func { name, args, .. } => {
-            let lowered = name.to_ascii_lowercase();
-            if lowered == "setval" {
-                // Go `funcCallToExpression`: "View bodies are expanded after
-                // the AST cache check. SETVAL must be replanned to recheck
-                // masking access, even when plan caching is forced."
-                if let Some(ctx) = resolver.comparison_context() {
-                    ctx.set_force_plan_cache(false);
-                    ctx.set_skip_plan_cache("query has 'setval' is un-cacheable");
-                }
-            }
-            if lowered == "values" {
-                if !resolver.has_plan_ctx() {
-                    return Err(EvalError::Unsupported(
-                        "planCtx is required when rewriting node: '*ast.ValuesExpr'",
-                    ));
-                }
-                if let [Expr::Column(path)] = args.as_slice() {
-                    if let Some((offset, ret_tp)) = resolver.resolve_values(path) {
-                        return tidb_expr::builtin_other::new_values_func(
-                            &tidb_expr::builtin::ResolverBuildContext(resolver),
-                            offset,
-                            ret_tp,
-                        )
-                        .map(Expression::from);
-                    }
-                }
-            }
-            if lowered == "grouping" {
-                let args = args
-                    .iter()
-                    .map(|arg| rewrite_expr_resolved(arg, resolver))
-                    .collect::<Result<Vec<_>, _>>()?;
-                // Go `funcCallToExpression`: every argument is one column.
-                ensure_single_column(&args.iter().collect::<Vec<_>>())?;
-                if !resolver.has_plan_ctx() {
-                    return Err(EvalError::Unsupported(
-                        "planCtx is required when rewriting node: '*ast.FuncCallExpr', \
-                         grouping function requires plan context",
-                    ));
-                }
-                // Go: the user arguments become the signature's metadata
-                // and the function reads only the Expand's grouping id.
-                let RollExpandGrouping {
-                    gid,
-                    grouping_mode,
-                    grouping_marks,
-                } = resolver.roll_expand_grouping(&args)?;
-                let class = tidb_expr::builtin::funcs("grouping")
-                    .expect("builtin_grouping.go registers GROUPING");
-                let mut function = class_scalar_function(
-                    class,
-                    "grouping",
-                    vec![Expression::Column(gid)],
-                    resolver,
-                )?;
-                function
-                    .set_grouping_metadata(grouping_mode, grouping_marks)
-                    .map_err(|_| EvalError::Unsupported("invalid planner grouping metadata"))?;
-                builtin_function_usage_inc(&function, resolver);
-                return Ok(Expression::ScalarFunction(function.into()));
-            }
-            // Go resolves every FuncCallExpr through its function class
-            // before a physical operator can suppress row evaluation (for
-            // example an empty table). Keep DATE_ADD's Rust interval node
-            // aligned with Go's three internal arguments.
-            let arity_count = if matches!(
-                lowered.as_str(),
-                "date_add" | "date_sub" | "adddate" | "subdate"
-            ) && matches!(args.as_slice(), [_, Expr::Interval { .. }])
-            {
-                3
-            } else {
-                args.len()
-            };
-            if lowered == "nullif" && args.len() != 2 {
-                return Err(EvalError::WrongParameterCount("nullif"));
-            }
-            tidb_expr::builtin_registry::verify_args_by_count(&lowered, arity_count)?;
-            // Go `tidbDecodeSQLDigestsFunctionClass.getFunction` checks the
-            // PROCESS privilege while building, before any row is read.
-            if lowered == "tidb_decode_sql_digests" {
-                if let Some(ctx) = resolver.comparison_context() {
-                    tidb_expr::builtin_ext::misc::check_process_privilege(ctx)?;
-                }
-            }
-            let child_resolver = FoldModeResolver::for_function(resolver, &lowered);
-            // The keyword `NEXTVAL(s)` / `LASTVAL(s)` / `SETVAL(s, n)` name a
-            // SEQUENCE (Go `TableNameExpr`, which the rewriter turns into the
-            // name as a string, `case *ast.TableNameExpr`). Any other
-            // argument, as in a quoted `` `lastval`(c) ``, is evaluated to the
-            // name. The path travels as a string constant so the evaluated
-            // node needs no resolver of its own.
-            if matches!(lowered.as_str(), "nextval" | "lastval" | "setval") {
-                if let Some(Expr::TableName(path)) = args.first() {
-                    let mut rewritten = vec![Expression::Constant(tidb_expr::constant::Constant::new(
-                        Datum::Bytes(
-                            path.join(&tidb_expr::func::SEQUENCE_PATH_SEPARATOR.to_string())
-                                .into_bytes(),
-                        ),
-                        tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::VarString),
-                    ))];
-                    for arg in &args[1..] {
-                        rewritten.push(rewrite_expr_resolved(arg, &child_resolver)?);
-                    }
-                    record_masking_state_writes(&lowered, &rewritten, resolver);
-                    let class = tidb_expr::builtin::funcs(&lowered).expect("sequence function class");
-                    ensure_single_column(&rewritten.iter().collect::<Vec<_>>())?;
-                    return class_function(class, &lowered, rewritten, resolver);
-                }
-            }
-            // The `DATE_ADD` family's second argument is an `Expr::Interval`
-            // -- a value AND a unit keyword. Go's parser hands the function
-            // class three arguments, the unit as an `ast.TimeUnitExpr`, and
-            // the rewriter turns that into a VARCHAR string constant
-            // (`expression_rewriter.go`, `case *ast.TimeUnitExpr`):
-            // `date_add(d, n, "MONTH")`. `ADDDATE`/`SUBDATE` keep their own
-            // names (the parser already normalized their bare-number form to
-            // an `INTERVAL n DAY`).
-            if matches!(
-                lowered.as_str(),
-                "date_add" | "date_sub" | "adddate" | "subdate"
-            ) {
-                if let [date, Expr::Interval { value, unit }] = args.as_slice() {
-                    let unit = unit.to_ascii_uppercase();
-                    // Only the units `date_add` itself implements are built.
-                    // The composite units
-                    // (`HOUR_MINUTE`, `DAY_SECOND`, `YEAR_MONTH`, ...) ARE
-                    // built — `time_fn::calendar::date_add` handles them via
-                    // `composite_spec`.
-                    if !matches!(
-                        unit.as_str(),
-                        "DAY"
-                            | "WEEK"
-                            | "MONTH"
-                            | "QUARTER"
-                            | "YEAR"
-                            | "HOUR"
-                            | "MINUTE"
-                            | "SECOND"
-                            | "MICROSECOND"
-                            | "YEAR_MONTH"
-                            | "DAY_HOUR"
-                            | "DAY_MINUTE"
-                            | "DAY_SECOND"
-                            | "DAY_MICROSECOND"
-                            | "HOUR_MINUTE"
-                            | "HOUR_SECOND"
-                            | "HOUR_MICROSECOND"
-                            | "MINUTE_SECOND"
-                            | "MINUTE_MICROSECOND"
-                            | "SECOND_MICROSECOND"
-                    ) {
-                        return Err(EvalError::Unsupported(
-                            "this INTERVAL unit is not yet built for chunk evaluation",
-                        ));
-                    }
-                    let args = vec![
-                        rewrite_expr_resolved(date, &child_resolver)?,
-                        rewrite_expr_resolved(value, &child_resolver)?,
-                        keyword_constant(&unit),
-                    ];
-                    let class = tidb_expr::builtin::funcs(&lowered)
-                        .expect("builtin_time.go registers the DATE_ADD family");
-                    ensure_single_column(&args.iter().collect::<Vec<_>>())?;
-                    return class_function(class, &lowered, args, resolver);
-                }
-            }
-            // The parser keeps CHAR(... USING charset)'s validated charset as
-            // RawString so it cannot be mistaken for a SQL string literal.
-            // Go appends the same value as the function's final Constant.
-            if lowered == "char_func" {
-                let rewritten = args
-                    .iter()
-                    .enumerate()
-                    .map(|(index, arg)| match (index + 1 == args.len(), arg) {
-                        (true, Expr::RawString(charset)) => Ok(constant_string(charset)),
-                        _ => rewrite_expr_resolved(arg, &child_resolver),
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                // go's charFunctionClass.getFunction validates the charset
-                // argument at build time: an unknown name fails the plan with
-                // the bare 1105 `Unknown charset <name>`, AFTER the argument
-                // casts' own truncation warnings reached the statement buffer
-                // (oracle: CHAR('中文测试', 'ünïcödé') keeps the 1292 row
-                // beside the 1105).
-                if let Some(Expression::Constant(constant)) = rewritten.last() {
-                    if !constant.value.is_null() {
-                        if let Ok(charset) = constant.value.sql_string() {
-                            let lowered_charset = charset.to_ascii_lowercase();
-                            if tidb_charset::get_default_collation(&lowered_charset).is_err() {
-                                // go's build-time arg casts warn BEFORE the
-                                // charset check fails the plan (oracle:
-                                // CHAR('中文测试', 'ünïcödé') keeps the 1292
-                                // truncation row beside the 1105). The plan
-                                // fails here, so the constant code-point casts'
-                                // warnings stash for the error door's drain --
-                                // the successful path re-warns at evaluation,
-                                // which is why this branch stashes instead.
-                                let stash = tidb_expr::constant_fold::FoldWarningContext::new(
-                                    resolver.time_zone(),
-                                );
-                                for code_point in &rewritten[..rewritten.len() - 1] {
-                                    if let Expression::Constant(constant) = code_point {
-                                        let _ = tidb_expr::cast::report_int_truncation(
-                                            &constant.value,
-                                            &stash,
-                                        );
-                                    }
-                                }
-                                return Err(EvalError::Unsupported(Box::leak(
-                                    format!("Unknown charset {lowered_charset}").into_boxed_str(),
-                                )));
-                            }
-                        }
-                    }
-                }
-                return finish_function_call(&lowered, rewritten, resolver);
-            }
-            let rewritten: Vec<Expression> = args
-                .iter()
-                .map(|arg| rewrite_expr_resolved(arg, &child_resolver))
-                .collect::<Result<_, _>>()?;
-            record_masking_state_writes(&lowered, &rewritten, resolver);
-            finish_function_call(&lowered, rewritten, resolver)
-        }
+        Expr::Func { name, args, .. } => func_call_to_expression(name, args, resolver),
         // Go builds one `builtinCast*As*Sig` per target type, so the cast
         // node becomes a one-argument function whose RESULT type carries the
         // target -- `CONVERT(x, t)` and `BINARY x` are the same node.
@@ -2307,7 +2060,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
         // target charset is a build-time keyword, so it becomes a constant
         // argument of the one-argument `convert_using` signature and the
         // RESULT type carries the charset the value is retagged with.
-        Expr::ConvertUsing { expr, charset } => {
+        Expr::ConvertUsing { expr, charset, .. } => {
             let args = vec![
                 rewrite_expr_resolved(expr, resolver)?,
                 constant_string(charset),
@@ -2323,7 +2076,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
         // clause is not syntax sugar over a cast -- it becomes the second and
         // third ARGUMENTS of the builtin, which `verifyArgs` requires to be
         // constants, and only then does `getFunction` pick the padding.
-        Expr::WeightString { expr, as_type } => {
+        Expr::WeightString { expr, as_type, .. } => {
             let mut args = vec![rewrite_expr_resolved(expr, resolver)?];
             if let Some((kind, length)) = as_type {
                 args.push(constant_string(match kind {
@@ -2351,6 +2104,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
             expr,
             remstr,
             direction,
+            ..
         } => {
             let mut args = vec![rewrite_expr_resolved(expr, resolver)?];
             match (remstr, direction) {
@@ -2375,7 +2129,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
             let args = items
                 .iter()
                 .map(|item| rewrite_expr_resolved(item, resolver))
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect_results()?;
             // Go `rowToScalarFunc`. The planner expands this row constructor
             // when comparing subquery operands.
             new_function("row", args, resolver)
@@ -2399,16 +2153,21 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
             let cols = columns
                 .iter()
                 .map(|path| rewrite_expr_resolved(&Expr::Column(path.clone()), resolver))
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect_results()?;
             let against = rewrite_expr_resolved(against, resolver)?;
             match_against_to_expression(expr, *modifier, columns, against, cols, resolver)
         }
         // Go's preprocessor (`preprocess.go`, `*ast.FuncCallExpr` with a
         // schema) answers every qualified call with `ErrFunctionNotExists`,
-        // naming the lowercased `schema.function`.
+        // naming the lowercased `schema.function`; a name the parser gives no
+        // schema is looked up in the current database.
         Expr::GenericFuncCall { schema, name, .. } => Err(EvalError::FunctionNotExists(format!(
             "{}.{}",
-            tidb_mysql::to_lowercase(schema),
+            if schema.is_empty() {
+                tidb_mysql::to_lowercase(&resolver.current_database().unwrap_or_default())
+            } else {
+                tidb_mysql::to_lowercase(schema)
+            },
             tidb_mysql::to_lowercase(name)
         ))),
         // Go `expressionRewriter.requirePlanCtx`: a node that needs the
@@ -2442,6 +2201,279 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
             "expression form is not yet supported by the rewriter",
         )),
     }
+}
+
+/// Go `funcCallToExpression`.
+#[inline(never)]
+fn func_call_to_expression(name: &str, args: &[Expr], resolver: &impl ColumnResolver) -> Result<Expression, EvalError> {
+    let lowered = name.to_ascii_lowercase();
+    // A scalar subquery can call NEXTVAL() while it is planned; a
+    // rebuild would advance the sequence again.
+    if resolver.comparison_context().is_some_and(|ctx| ctx.enable_alternative_logical_plans())
+        && !tidb_expr::expr_util::traits::is_function_safe_to_reuse(&lowered)
+    {
+        skip_alternative_logical_plans(resolver);
+    }
+    if lowered == "setval" {
+        // Go `funcCallToExpression`: "View bodies are expanded after
+        // the AST cache check. SETVAL must be replanned to recheck
+        // masking access, even when plan caching is forced."
+        if let Some(ctx) = resolver.comparison_context() {
+            ctx.set_force_plan_cache(false);
+            ctx.set_skip_plan_cache("query has 'setval' is un-cacheable");
+        }
+    }
+    if lowered == "values" {
+        if !resolver.has_plan_ctx() {
+            return Err(EvalError::Unsupported(
+                "planCtx is required when rewriting node: '*ast.ValuesExpr'",
+            ));
+        }
+        if let [Expr::Column(path)] = args {
+            if let Some((offset, ret_tp)) = resolver.resolve_values(path) {
+                return tidb_expr::builtin_other::new_values_func(
+                    &tidb_expr::builtin::ResolverBuildContext(resolver),
+                    offset,
+                    ret_tp,
+                )
+                .map(Expression::from);
+            }
+        }
+    }
+    if lowered == "grouping" {
+        return func_call_to_expression_with_plan_ctx(args, resolver);
+    }
+    if lowered == "nullif" && args.len() != 2 {
+        return Err(EvalError::WrongParameterCount("nullif"));
+    }
+    // Go resolves every FuncCallExpr through its function class before a
+    // physical operator can suppress row evaluation, for example over an
+    // empty table.
+    tidb_expr::builtin_registry::verify_written_args(&lowered, args)?;
+    // Go `tidbDecodeSQLDigestsFunctionClass.getFunction` checks the
+    // PROCESS privilege while building, before any row is read.
+    if lowered == "tidb_decode_sql_digests" {
+        if let Some(ctx) = resolver.comparison_context() {
+            tidb_expr::builtin_ext::misc::check_process_privilege(ctx)?;
+        }
+    }
+    let child_resolver = FoldModeResolver::for_function(resolver, &lowered);
+    if matches!(lowered.as_str(), "nextval" | "lastval" | "setval") {
+        if let Some(Expr::TableName(path)) = args.first() {
+            return sequence_call(&lowered, path, &args[1..], resolver, &child_resolver);
+        }
+    }
+    if matches!(lowered.as_str(), "date_add" | "date_sub" | "adddate" | "subdate") {
+        if let [date, Expr::Interval { value, unit }] = args {
+            return date_add_call(&lowered, (date, value, unit), resolver, &child_resolver);
+        }
+    }
+    if lowered == "char_func" {
+        return char_call(&lowered, args, resolver, &child_resolver);
+    }
+    let rewritten: Vec<Expression> = args
+        .iter()
+        .map(|arg| rewrite_expr_resolved(arg, &child_resolver))
+        .collect::<Result<_, _>>()?;
+    record_masking_state_writes(&lowered, &rewritten, resolver);
+    finish_function_call(&lowered, rewritten, resolver)
+}
+
+/// Go `funcCallToExpressionWithPlanCtx`: GROUPING().
+#[inline(never)]
+fn func_call_to_expression_with_plan_ctx(args: &[Expr], resolver: &impl ColumnResolver) -> Result<Expression, EvalError> {
+    let args = args
+        .iter()
+        .map(|arg| rewrite_expr_resolved(arg, resolver))
+        .collect_results()?;
+    // Go `funcCallToExpression`: every argument is one column.
+    ensure_single_column(&args.iter().collect::<Vec<_>>())?;
+    if !resolver.has_plan_ctx() {
+        return Err(EvalError::Unsupported(
+            "planCtx is required when rewriting node: '*ast.FuncCallExpr', \
+             grouping function requires plan context",
+        ));
+    }
+    // Go: the user arguments become the signature's metadata
+    // and the function reads only the Expand's grouping id.
+    let RollExpandGrouping {
+        gid,
+        grouping_mode,
+        grouping_marks,
+    } = resolver.roll_expand_grouping(&args)?;
+    let class = tidb_expr::builtin::funcs("grouping")
+        .expect("builtin_grouping.go registers GROUPING");
+    let mut function = class_scalar_function(
+        class,
+        "grouping",
+        vec![Expression::Column(gid)],
+        resolver,
+    )?;
+    function
+        .set_grouping_metadata(grouping_mode, grouping_marks)
+        .map_err(|_| EvalError::Unsupported("invalid planner grouping metadata"))?;
+    builtin_function_usage_inc(&function, resolver);
+    Ok(Expression::ScalarFunction(function.into()))
+}
+
+/// The keyword `NEXTVAL(s)` / `LASTVAL(s)` / `SETVAL(s, n)` name a
+/// SEQUENCE (Go `TableNameExpr`, which `toTable` turns into the
+/// lowercase name as a string, after the preprocessor filled in
+/// the current database). Any other argument, as in a quoted
+/// `` `lastval`(c) ``, is evaluated to the name.
+#[inline(never)]
+fn sequence_call(
+    lowered: &str,
+    path: &tidb_ast::NamePath,
+    args: &[Expr],
+    resolver: &impl ColumnResolver,
+    child_resolver: &impl ColumnResolver,
+) -> Result<Expression, EvalError> {
+    let (schema, sequence) = match path.as_slice() {
+        [schema, sequence] => (tidb_hack::go_to_lower(schema.as_str()), sequence.as_str()),
+        [sequence] => (
+            tidb_hack::go_to_lower(&resolver.current_database().unwrap_or_default()),
+            sequence.as_str(),
+        ),
+        _ => return Err(EvalError::Unsupported("a sequence name has one or two parts")),
+    };
+    // A DDL's expression has no plan context: Go looks its
+    // names up only where the DDL does.
+    if resolver.has_plan_ctx() {
+        if let Some(ctx) = resolver.comparison_context() {
+            tidb_expr::func::check_sequence_name(ctx, &schema, sequence)?;
+        }
+    }
+    let sequence = tidb_hack::go_to_lower(sequence);
+    let full_name = if schema.is_empty() { sequence } else { format!("{schema}.{sequence}") };
+    let mut rewritten = vec![Expression::Constant(tidb_expr::constant::Constant::new(
+        Datum::Bytes(full_name.into_bytes()),
+        tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::VarString),
+    ))];
+    for arg in args {
+        rewritten.push(rewrite_expr_resolved(arg, child_resolver)?);
+    }
+    record_masking_state_writes(lowered, &rewritten, resolver);
+    let class = tidb_expr::builtin::funcs(lowered).expect("sequence function class");
+    ensure_single_column(&rewritten.iter().collect::<Vec<_>>())?;
+    class_function(class, lowered, rewritten, resolver)
+}
+
+/// The `DATE_ADD` family's second argument is an `Expr::Interval`
+/// -- a value AND a unit keyword. Go's parser hands the function
+/// class three arguments, the unit as an `ast.TimeUnitExpr`, and
+/// the rewriter turns that into a VARCHAR string constant
+/// (`expression_rewriter.go`, `case *ast.TimeUnitExpr`):
+/// `date_add(d, n, "MONTH")`. `ADDDATE`/`SUBDATE` keep their own
+/// names (the parser already normalized their bare-number form to
+/// an `INTERVAL n DAY`).
+#[inline(never)]
+fn date_add_call(
+    lowered: &str,
+    (date, value, unit): (&Expr, &Expr, &str),
+    resolver: &impl ColumnResolver,
+    child_resolver: &impl ColumnResolver,
+) -> Result<Expression, EvalError> {
+    let unit = unit.to_ascii_uppercase();
+    // Only the units `date_add` itself implements are built.
+    // The composite units
+    // (`HOUR_MINUTE`, `DAY_SECOND`, `YEAR_MONTH`, ...) ARE
+    // built — `time_fn::calendar::date_add` handles them via
+    // `composite_spec`.
+    if !matches!(
+        unit.as_str(),
+        "DAY"
+            | "WEEK"
+            | "MONTH"
+            | "QUARTER"
+            | "YEAR"
+            | "HOUR"
+            | "MINUTE"
+            | "SECOND"
+            | "MICROSECOND"
+            | "YEAR_MONTH"
+            | "DAY_HOUR"
+            | "DAY_MINUTE"
+            | "DAY_SECOND"
+            | "DAY_MICROSECOND"
+            | "HOUR_MINUTE"
+            | "HOUR_SECOND"
+            | "HOUR_MICROSECOND"
+            | "MINUTE_SECOND"
+            | "MINUTE_MICROSECOND"
+            | "SECOND_MICROSECOND"
+    ) {
+        return Err(EvalError::Unsupported(
+            "this INTERVAL unit is not yet built for chunk evaluation",
+        ));
+    }
+    let args = vec![
+        rewrite_expr_resolved(date, child_resolver)?,
+        rewrite_expr_resolved(value, child_resolver)?,
+        keyword_constant(&unit),
+    ];
+    let class = tidb_expr::builtin::funcs(lowered)
+        .expect("builtin_time.go registers the DATE_ADD family");
+    ensure_single_column(&args.iter().collect::<Vec<_>>())?;
+    class_function(class, lowered, args, resolver)
+}
+
+/// The parser keeps CHAR(... USING charset)'s validated charset as
+/// RawString so it cannot be mistaken for a SQL string literal.
+/// Go appends the same value as the function's final Constant.
+#[inline(never)]
+fn char_call(
+    lowered: &str,
+    args: &[Expr],
+    resolver: &impl ColumnResolver,
+    child_resolver: &impl ColumnResolver,
+) -> Result<Expression, EvalError> {
+    let rewritten = args
+        .iter()
+        .enumerate()
+        .map(|(index, arg)| match (index + 1 == args.len(), arg) {
+            (true, Expr::RawString(charset)) => Ok(constant_string(charset)),
+            _ => rewrite_expr_resolved(arg, child_resolver),
+        })
+        .collect_results()?;
+    // go's charFunctionClass.getFunction validates the charset
+    // argument at build time: an unknown name fails the plan with
+    // the bare 1105 `Unknown charset <name>`, AFTER the argument
+    // casts' own truncation warnings reached the statement buffer
+    // (oracle: CHAR('中文测试', 'ünïcödé') keeps the 1292 row
+    // beside the 1105).
+    if let Some(Expression::Constant(constant)) = rewritten.last() {
+        if !constant.value.is_null() {
+            if let Ok(charset) = constant.value.sql_string() {
+                let lowered_charset = charset.to_ascii_lowercase();
+                if tidb_charset::get_default_collation(&lowered_charset).is_err() {
+                    // go's build-time arg casts warn BEFORE the
+                    // charset check fails the plan (oracle:
+                    // CHAR('中文测试', 'ünïcödé') keeps the 1292
+                    // truncation row beside the 1105). The plan
+                    // fails here, so the constant code-point casts'
+                    // warnings stash for the error door's drain --
+                    // the successful path re-warns at evaluation,
+                    // which is why this branch stashes instead.
+                    let stash = tidb_expr::constant_fold::FoldWarningContext::new(
+                        resolver.time_zone(),
+                    );
+                    for code_point in &rewritten[..rewritten.len() - 1] {
+                        if let Expression::Constant(constant) = code_point {
+                            let _ = tidb_expr::cast::report_int_truncation(
+                                &constant.value,
+                                &stash,
+                            );
+                        }
+                    }
+                    return Err(EvalError::Unsupported(Box::leak(
+                        format!("Unknown charset {lowered_charset}").into_boxed_str(),
+                    )));
+                }
+            }
+        }
+    }
+    finish_function_call(lowered, rewritten, resolver)
 }
 
 #[cfg(test)]

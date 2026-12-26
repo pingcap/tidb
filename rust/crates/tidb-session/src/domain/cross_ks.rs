@@ -7,7 +7,7 @@ use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 use tidb_domain_core::cluster_transactions::{ClusterTransactions, RealClusterTransactions};
 use tidb_domain_serverinfo::serverinfo_syncer::{
-    SyncIntervals, Syncer as ServerInfoSyncer, SyncerRunner,
+    Syncer as ServerInfoSyncer, SyncerRunner,
 };
 use tidb_infoschema_issyncer::catalog_watch::{InfoCache, Syncer as InfoSchemaSyncer};
 use tidb_infoschema_issyncer::real_tikv_catalog::{
@@ -183,13 +183,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
             None,
         );
         let pins = Arc::new(tidb_ddl::schema_sync::SchemaPinRegistry::default());
-        let kv_client = Some(kv_client.unwrap_or_else(|| {
-            Arc::new(tidb_copr::cop_client::CopClient::new(Arc::new(
-                TargetReadSessionFactory {
-                    store: Arc::new(opener.store().clone()),
-                },
-            )))
-        }));
+        let kv_client = Some(kv_client.unwrap_or_else(|| store_kv_client(opener.store().clone())));
         let mpp_client = Some(mpp_client.unwrap_or_else(|| {
             let cache = catalog.clone();
             Arc::new(tidb_copr::mpp_client::MPPClient::new(
@@ -295,10 +289,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
             });
         }).map_err(|error|error.to_string())?);
         }
-        workers.server_info = Some(SyncerRunner::start_cross_ks(
-            server_info,
-            SyncIntervals::default(),
-        )?);
+        workers.server_info = Some(SyncerRunner::start_cross_ks(server_info)?);
         guard.armed = false;
         Ok(Arc::new(Self {
             resources,
@@ -404,6 +395,12 @@ impl<S: StoreClient> Drop for SessionManager<S> {
             }
         }
     }
+}
+
+/// Go `store.GetClient`: the coprocessor client of a store that is not this
+/// node's own.
+pub fn store_kv_client<S: StoreClient>(store: tidb_kv::driver::tikv_store::TikvStore<S>) -> Arc<dyn tidb_kv::Client> {
+    Arc::new(tidb_copr::cop_client::CopClient::new(Arc::new(TargetReadSessionFactory { store: Arc::new(store) })))
 }
 
 /// Go `store.GetClient`: coprocessor requests use the target's own store.

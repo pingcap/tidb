@@ -168,7 +168,7 @@ fn mpp_fragment_to_pb_is_gos_to_the_byte() {
         rows(&mut session, sql);
         let plan = session.published_plan().unwrap_or_else(|| panic!("{sql} publishes its plan"));
         let reader = find_reader(&plan).unwrap_or_else(|| panic!("{sql} reads through a TableReader"));
-        let table_plan = reader.table_plan.as_deref().expect("the reader has a table plan");
+        let table_plan = reader.table_plan.as_ref().expect("the reader has a table plan");
         let eval_ctx = tidb_exprctx::ZonedNoColumns(tidb_datatype::SessionTimeZone::utc());
         let ctx = BuildPbContext {
             expr_ctx: &eval_ctx,
@@ -482,7 +482,7 @@ fn mpp_virtual_column_scan_to_pb_is_gos_to_the_byte() {
     );
     let plan = session.published_plan().expect("the explain publishes its plan");
     let reader = find_reader(&plan).expect("a TableReader");
-    let table_plan = reader.table_plan.as_deref().expect("the reader has a table plan");
+    let table_plan = reader.table_plan.as_ref().expect("the reader has a table plan");
     let eval_ctx = tidb_exprctx::ZonedNoColumns(tidb_datatype::SessionTimeZone::utc());
     let ctx = BuildPbContext {
         expr_ctx: &eval_ctx,
@@ -648,7 +648,7 @@ fn tiflash_late_materialization_explains_costs_and_to_pbs_as_go() {
     );
     let plan = session.published_plan().expect("the explain publishes its plan");
     let reader = find_reader(&plan).expect("a TableReader");
-    let table_plan = reader.table_plan.as_deref().expect("the reader has a table plan");
+    let table_plan = reader.table_plan.as_ref().expect("the reader has a table plan");
     let eval_ctx = tidb_exprctx::ZonedNoColumns(tidb_datatype::SessionTimeZone::utc());
     let ctx = BuildPbContext {
         expr_ctx: &eval_ctx,
@@ -705,7 +705,7 @@ fn tiflash_selection_sends_integer_builtin_types_as_go() {
     );
     let plan = session.published_plan().expect("the explain publishes its plan");
     let reader = find_reader(&plan).expect("a TableReader");
-    let table_plan = reader.table_plan.as_deref().expect("the reader has a table plan");
+    let table_plan = reader.table_plan.as_ref().expect("the reader has a table plan");
     let eval_ctx = tidb_exprctx::ZonedNoColumns(tidb_datatype::SessionTimeZone::utc());
     let ctx = BuildPbContext {
         expr_ctx: &eval_ctx,
@@ -816,7 +816,7 @@ fn find_hash_join(plan: &PhysicalPlan) -> Option<&PhysicalPlan> {
         return Some(plan);
     }
     if let PhysicalPlan::TableReader(reader) = plan {
-        if let Some(found) = reader.table_plan.as_deref().and_then(find_hash_join) {
+        if let Some(found) = reader.table_plan.as_ref().and_then(find_hash_join) {
             return Some(found);
         }
     }

@@ -119,6 +119,8 @@ session_values! {
     database => |ctx| string_or_null(ctx.current_database());
     /// Go `builtinVersionSig`: the string `@@version` reports.
     version => |_ctx| Datum::new_string_datum(tidb_mysql::consts::runtime_versions().server_version.into_bytes());
+    /// Go `builtinVersionWithUpdateSig`: the server version in MySQL's MAJOR.MINOR.PATCH.UPDATE form.
+    version_with_update => |_ctx| Datum::new_string_datum(crate::builtin_info::version_with_update(&tidb_mysql::consts::runtime_versions().server_version).into_bytes());
     /// Go `builtinTiDBVersionSig`.
     tidb_version => |ctx| Datum::new_string_datum(ctx.tidb_info().into_bytes());
     /// Go `builtinTiDBIsDDLOwnerSig.evalInt`: 1 or 0, never NULL.
@@ -284,9 +286,25 @@ pub(crate) fn name_const(values: &[Datum], _: &dyn Columns) -> Result<Datum, Eva
     Ok(values[1].clone())
 }
 
-/// Go `builtinBitCountSig`.
-pub(crate) fn bit_count(values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    crate::string_fn::bit_count(values, ctx)
+/// Go `builtinBitCountSig.evalInt`: an argument out of BIGINT's range counts
+/// all 64 bits.
+pub(crate) fn bit_count(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
+    match function.args[0].eval_arg(ctx, row) {
+        Ok(value) => crate::string_fn::bit_count(&[value], ctx),
+        Err(error) if is_overflow(&error) => Ok(Datum::Int(64)),
+        Err(error) => Err(error),
+    }
+}
+
+/// Go `types.ErrOverflow.Equal(err)`.
+pub(super) fn is_overflow(error: &EvalError) -> bool {
+    matches!(
+        error,
+        EvalError::DataOutOfRange { .. }
+            | EvalError::IntOverflow
+            | EvalError::FloatOverflow
+            | EvalError::DecimalOverflow
+    ) || matches!(error, EvalError::Conversion(error) if error.code() == tidb_terror::TerrorCode::new(1690))
 }
 
 /// Go `builtinTranslate{Binary,UTF8}Sig`.

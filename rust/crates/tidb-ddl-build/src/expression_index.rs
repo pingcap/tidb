@@ -440,6 +440,7 @@ impl AdmissibilityScan {
             Expr::Position {
                 substr: left,
                 str: right,
+                ..
             }
             | Expr::TimestampDiff {
                 expr1: left,
@@ -501,19 +502,7 @@ impl AdmissibilityScan {
             self.illegal_func = true;
             return false;
         }
-        // Go `VerifyArgsWrapper` -> `baseFunctionClass.verifyArgsByCount`,
-        // over the argument count Go's AST carries: DATE_ADD and its
-        // siblings hold the interval's unit as a third argument.
-        let count = if matches!(
-            name.as_str(),
-            "date_add" | "date_sub" | "adddate" | "subdate"
-        ) && matches!(args, [_, Expr::Interval { .. }])
-        {
-            3
-        } else {
-            args.len()
-        };
-        if tidb_expr::builtin_registry::verify_args_by_count(&name, count).is_err() {
+        if tidb_expr::builtin_registry::verify_written_args(&name, args).is_err() {
             self.fail(tidb_terror::MysqlError::from_terror(
                 &tidb_expr::expression_errors::ERR_INCORRECT_PARAMETER_COUNT
                     .gen_with_stack_by_args(&[name.to_string().into()]),
@@ -634,34 +623,14 @@ pub fn check_illegal_fn_4_generated(
 /// Returns one entry per expression part, paired with that part's position in
 /// `parts` so the caller can put the hidden column's offset back in the right
 /// key slot.
-pub fn build_hidden_column_info(
-    table: &str,
-    index_name: &str,
-    parts: &[IndexPart],
-    names: &[String],
-    types: &[FieldType],
-    zone: &tidb_datatype::SessionTimeZone,
-) -> Result<Vec<(usize, HiddenIndexColumn)>, MysqlError> {
-    build_hidden_columns_with_like_default_escape(
-        table,
-        index_name,
-        parts,
-        names,
-        types,
-        zone,
-        b'\\',
-        tidb_mysql::DefaultCharset,
-        0,
-    )
-}
-
-/// Statement-aware form of [`build_hidden_column_info`]. `connection_charset` is
+///
+/// `connection_charset` is
 /// the DDL session's `character_set_connection`: Go's parser gave each plain
 /// string literal of the key part that charset, so the hidden column's
 /// stored expression writes it as the `_charset` introducer. `table` is the
 /// table of Go's `expression.WithTableInfo(CurrentDB, tblInfo)`: a key part's
 /// column qualified by another table is unknown.
-pub fn build_hidden_columns_with_like_default_escape(
+pub fn build_hidden_column_info(
     table: &str,
     index_name: &str,
     parts: &[IndexPart],
@@ -790,7 +759,7 @@ pub fn build_hidden_columns_with_like_default_escape(
             field_type.set_collation_name("binary");
         }
         let expr_text =
-            expr.restore_with_flags_and_string_charset(hidden_restore_flags(), connection_charset);
+            expr.restore_with_flags_and_string_charset(tidb_table::generated_column::generated_restore_flags(), connection_charset);
         built.push((
             position,
             HiddenIndexColumn {
@@ -818,15 +787,4 @@ pub fn build_hidden_columns_with_like_default_escape(
     Ok(built)
 }
 
-/// Go restores an expression index's key part with the same flag set a
-/// generated column uses, which is why `SHOW CREATE TABLE` prints
-/// `` KEY `idx` ((`a` + 1)) ``.
-fn hidden_restore_flags() -> tidb_parser_format::RestoreFlags {
-    tidb_parser_format::RestoreFlags::STRING_SINGLE_QUOTES
-        | tidb_parser_format::RestoreFlags::KEYWORD_LOWERCASE
-        | tidb_parser_format::RestoreFlags::NAME_BACK_QUOTES
-        | tidb_parser_format::RestoreFlags::SPACES_AROUND_BINARY_OPERATION
-        | tidb_parser_format::RestoreFlags::WITHOUT_SCHEMA_NAME
-        | tidb_parser_format::RestoreFlags::WITHOUT_TABLE_NAME
-}
 

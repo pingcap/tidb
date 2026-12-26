@@ -52,7 +52,7 @@ use tidb_test_isolation::isolate_process_globals;
 
 
 
-use tidb_logutil::{log_recovered_panic, zap_error, zap_stack};
+use tidb_logutil::{zap_error, zap_stack};
 use tidb_domain_core::node_config;
 
 pub use tidb_go_net::join_host_port;

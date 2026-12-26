@@ -207,7 +207,15 @@ impl LookupTaskSender {
             }
             let started = std::time::Instant::now();
             let done = task.done.clone();
-            let rows = execute_table_task(&shared, &request, task);
+            let log = |panic: &(dyn std::any::Any + Send)| {
+                tidb_logutil::bg_logger().warn(
+                    "TableWorker in IndexLookUpExecutor panicked",
+                    &tidb_driver_error::panic_recovery::panic_fields("recover", panic),
+                );
+            };
+            let rows = tidb_driver_error::panic_recovery::recover_and_log(log, || {
+                execute_table_task(&shared, &request, task)
+            });
             if let (Some(stats), Ok(rows)) = (shared.stats.as_ref(), rows.as_ref()) {
                 stats
                     .table_task_recorder()
@@ -520,7 +528,7 @@ impl IndexLookUpExecutor {
             index_types.push(FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
         }
         // Go `GetAvgTableRowSize`.
-        let avg_table_row_size = v.table_plan.as_deref().map_or(0.0, |plan| {
+        let avg_table_row_size = v.table_plan.as_ref().map_or(0.0, |plan| {
             plan.cop_avg_row_size(false, crate::builder_utils::enable_chunk_rpc(ctx))
         });
         let index_plan_ids: Arc<[isize]> = index_plans.iter().map(|plan| plan.id() as isize).collect();
@@ -612,6 +620,28 @@ impl IndexLookUpExecutor {
             workers: None,
             dummy,
         }))
+    }
+
+    /// What Go `IndexLookUpExecutor.Close` records once its stats are
+    /// registered.
+    fn observe_close_metrics(&self, stats: &crate::index_lookup_stats::IndexLookUpStatsHandle) {
+        use tidb_metrics::executor as metrics;
+        let index_root = self.index_root_plan_id as i64;
+        let (index_scan_cop_tasks, _) = stats.source.get_cop_count_and_rows(index_root);
+        let index_scan_cop_tasks = u64::try_from(index_scan_cop_tasks).unwrap_or(0);
+        if !self.index_look_up_push_down {
+            metrics::INDEX_LOOKUP_INDEX_SCAN_COP_TASKS_NORMAL.inc_by(index_scan_cop_tasks);
+            return;
+        }
+        metrics::INDEX_LOOKUP_INDEX_SCAN_COP_TASKS_WITH_PUSH_DOWN_ENABLED.inc_by(index_scan_cop_tasks);
+        let basic = |plan_id| stats.source.runtime_stats_coll().and_then(|coll| coll.get_basic_runtime_stats(plan_id, false));
+        if let Some(index_scan) = basic(index_root) {
+            metrics::INDEX_LOOKUP_EXECUTOR_WITH_PUSH_DOWN_ENABLED_ROW_NUMBER.observe(index_scan.get_act_rows() as f64);
+        }
+        if let Some(own) = basic(stats.plan_id) {
+            let elapsed = std::time::Duration::from_nanos(u64::try_from(own.get_time()).unwrap_or(0));
+            metrics::INDEX_LOOKUP_EXECUTOR_WITH_PUSH_DOWN_ENABLED_DURATION.observe(elapsed.as_secs_f64());
+        }
     }
 
     /// Go `e.index`.
@@ -768,18 +798,9 @@ impl IndexLookUpExecutor {
     /// Go `buildTableKeyRanges`: one key-range group a range group and
     /// physical table.
     fn build_table_key_ranges(&self) -> Result<Vec<Vec<tidb_kv::KeyRange>>, ExecError> {
-        // Go `corColInAccess`: the ranges rebuilt over the outer row, and
-        // `groupedRanges` with them when the scan groups them.
         let (ranges, grouped_ranges) = match &self.range_rebuild {
             Some(rebuild) => {
-                let ranges = rebuild().map_err(|error| ExecError::Internal(format!("{error:?}").into()))?;
-                let grouped_ranges = tidb_planner::find_best_task::match_property::group_ranges_by_cols(
-                    &ranges,
-                    &self.group_by_col_idxs,
-                    &self.nulls_high_col_idxs,
-                )
-                .map_err(|error| ExecError::Internal(error.into()))?;
-                (ranges, grouped_ranges)
+                crate::access_path::rebuild_ranges(rebuild, &self.group_by_col_idxs, &self.nulls_high_col_idxs)?
             }
             None => (self.ranges.clone(), self.grouped_ranges.clone()),
         };
@@ -1193,13 +1214,21 @@ impl IndexWorker {
             let _ = done_tx.send(Err(error));
             let _ = sender.publish(done_rx.into());
         };
+        let log = |panic: &(dyn std::any::Any + Send)| {
+            tidb_logutil::bg_logger().warn(
+                "indexWorker in IndexLookupExecutor panicked",
+                &tidb_driver_error::panic_recovery::panic_fields("recover", panic),
+            );
+        };
         if self.index_look_up_push_down {
-            if let Err(error) = self.run_push_down(ranges, sender) {
+            let outcome =
+                tidb_driver_error::panic_recovery::recover_and_log(log, || self.run_push_down(ranges, sender));
+            if let Err(error) = outcome {
                 fail(error);
             }
             return;
         }
-        let outcome = if self.need_merge {
+        let outcome = tidb_driver_error::panic_recovery::recover_and_log(log, || if self.need_merge {
             self.fetch_merged_handles(ranges, sender)
         } else {
             let mut results = Vec::with_capacity(total);
@@ -1209,7 +1238,7 @@ impl IndexWorker {
                 let _ = source.close();
             }
             outcome
-        };
+        });
         if let Err(error) = outcome {
             fail(error);
         }
@@ -1400,6 +1429,7 @@ impl IndexWorker {
                 self.abort_adaptive_limit_reservation(&mut adaptive);
                 return Ok(true);
             }
+            tidb_metrics::executor::INDEX_LOOKUP_NORMAL_ROWS_COUNTER.inc_by(handles.len() as u64);
             if self.shared.finished.load(Ordering::Acquire) || self.ctx.err().is_some() {
                 self.abort_adaptive_limit_reservation(&mut adaptive);
                 return Ok(false);
@@ -1471,6 +1501,8 @@ impl IndexWorker {
                     }
                 };
                 let finish_fetch = std::time::Instant::now();
+                tidb_metrics::executor::INDEX_LOOKUP_PUSH_DOWN_ROWS_COUNTER_HIT.inc_by(rows.len() as u64);
+                tidb_metrics::executor::INDEX_LOOKUP_PUSH_DOWN_ROWS_COUNTER_MISS.inc_by(handles.len() as u64);
                 if self.shared.finished.load(Ordering::Acquire) {
                     break 'results;
                 }
@@ -1540,7 +1572,7 @@ impl IndexWorker {
         while handles.len() + rows.len() < self.batch_size {
             let Some(row) = iter
                 .next_row()
-                .map_err(|error| ExecError::from(crate::cop_reader::select_response_error(error)))?
+                .map_err(|error| ExecError::from(tidb_distsql::select_response::select_response_error(error)))?
             else {
                 exhausted = true;
                 break;
@@ -2145,7 +2177,7 @@ impl Executor for SelectResultExec {
         if !self
             .result
             .fill_chunk_with_required_rows(required, req)
-            .map_err(|error| ExecError::from(crate::cop_reader::select_response_error(error)))?
+            .map_err(|error| ExecError::from(tidb_distsql::select_response::select_response_error(error)))?
         {
             req.reset();
         }
@@ -2155,7 +2187,7 @@ impl Executor for SelectResultExec {
     fn close(&mut self) -> Result<(), ExecError> {
         self.result
             .close()
-            .map_err(|error| ExecError::from(crate::cop_reader::select_response_error(error)))
+            .map_err(|error| ExecError::from(tidb_distsql::select_response::select_response_error(error)))
     }
 
     fn schema(&self) -> &Schema {
@@ -2272,6 +2304,7 @@ impl Executor for IndexLookUpExecutor {
                     self.adaptive_limit_controller.as_deref().map(|controller| controller.snapshot());
             }
             stats.source.register_stats(stats.plan_id, Box::new(snapshot));
+            self.observe_close_metrics(stats);
         }
         Ok(())
     }

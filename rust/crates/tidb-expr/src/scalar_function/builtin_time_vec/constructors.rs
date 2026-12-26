@@ -3,9 +3,10 @@
 use super::{vec_eval, ScalarFunction};
 use crate::arg_eval_type::eval_time;
 use crate::eval_error_sql::EvalErrorSql as _;
-use crate::{time_fn, Columns, EvalError};
+use crate::expression::Expression;
+use crate::{time_fn, Columns, Decimal, EvalError};
 use tidb_chunk::{chunk::Chunk, column::Column};
-use tidb_datatype::{Datum, EvalType, MyDecimal, RoundMode, Time};
+use tidb_datatype::{Datum, EvalType, FieldTypeCode, MyDecimal, RoundMode, Time};
 use tidb_proto::tipb::ScalarFuncSig;
 
 pub(super) fn from_days(
@@ -138,6 +139,16 @@ pub(in crate::scalar_function) fn unix_timestamp_row(
     row: tidb_chunk::row::Row<'_>,
 ) -> Result<Datum, EvalError> {
     let integer_result = function.pb_code() == ScalarFuncSig::UnixTimestampInt;
+    // Go `builtinCastVectorFloat32AsUnsupportedSig.evalTime` fails without the
+    // NULL flag, which `builtinUnixTimestampDecSig` turns into a bare zero.
+    if let Expression::ScalarFunction(cast) = &function.args[0] {
+        let vector = |arg: &Expression| {
+            arg.static_type().is_some_and(|tp| tp.code() == FieldTypeCode::VectorFloat32)
+        };
+        if cast.args.first().is_some_and(vector) {
+            return Ok(Datum::Decimal(Decimal::from_int(0)));
+        }
+    }
     let time = match function.args[0].eval_arg(ctx, row).and_then(|value| eval_time(&value)) {
         Ok(Some(time)) => time,
         // `types.ErrWrongValue`.
@@ -195,11 +206,11 @@ fn binary_int(
 mod tests {
     use super::*;
     use crate::{
-        column::Column as ExpressionColumn, evaluator::EvaluatorSuite, expression::Expression,
+        column::Column as ExpressionColumn, evaluator::EvaluatorSuite,
         new_function::new_function_base, NoColumns,
     };
     use tidb_datatype::SessionTimeZone;
-    use tidb_datatype::{CoreTime, Datum, FieldType, FieldTypeCode, TimeType};
+    use tidb_datatype::{CoreTime, FieldType, TimeType};
 
     #[test]
     fn from_days_preserves_go_vector_year_10000() {

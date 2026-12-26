@@ -169,9 +169,6 @@ pub struct SpilledRun {
     chunk_index: usize,
     chunk: Option<Chunk>,
     row: usize,
-    /// The key of the row the cursor sits on, so the merge can compare heads
-    /// without re-reading the cell.
-    head_key: Option<Vec<Datum>>,
     /// Go `GenerateTopNResultsWhenSpillOnlyOnce`: the run is the only one, so
     /// it is read chunk by chunk with `injectTopNRandomFail(10)`.
     spill_only_once: bool,
@@ -227,7 +224,6 @@ impl SpilledRun {
             chunk_index: 0,
             chunk: None,
             row: 0,
-            head_key: None,
             spill_only_once: false,
         })
     }
@@ -238,44 +234,18 @@ impl SpilledRun {
         self.in_disk.num_rows()
     }
 
-    /// Positions the cursor on the next unread row and computes its key.
-    /// Returns `false` once the run is exhausted.
-    pub fn load_head<C: Columns>(
-        &mut self,
-        by_items: &[ByItems],
-        ctx: &C,
-    ) -> Result<bool, ExecError> {
-        if self.head_key.is_some() {
-            return Ok(true);
-        }
-        if !self.position_cursor()? {
-            return Ok(false);
-        }
-        let chunk = self.chunk.as_ref().expect("positioned chunk");
-        self.head_key = Some(eval_sort_key(by_items, ctx, chunk.get_row(self.row))?);
-        Ok(true)
-    }
-
-    /// The key of the row the cursor sits on; `load_head` must have run.
-    #[must_use]
-    pub fn head_key(&self) -> Option<&[Datum]> {
-        self.head_key.as_deref()
-    }
-
     /// Appends the cursor's row to `req` and advances past it, applying Go's
     /// TopN inline projection only at the output boundary.
     pub fn take_head_into(&mut self, req: &mut Chunk, column_idxs: Option<&[usize]>) {
         let chunk = self.chunk.as_ref().expect("positioned chunk");
         req.append_row_by_col_idxs(chunk.get_row(self.row), column_idxs);
         self.row += 1;
-        self.head_key = None;
     }
 
     /// Skips the cursor's row without emitting it -- the merge's way of
     /// walking past the first `offset` rows.
     pub fn drop_head(&mut self) {
         self.row += 1;
-        self.head_key = None;
     }
 
     /// Go `dataCursor.reloadCursor`: makes sure the cursor names a real row.
@@ -313,7 +283,17 @@ impl SpilledRun {
     pub fn close(&mut self) {
         self.in_disk.close();
         self.chunk = None;
-        self.head_key = None;
+    }
+}
+
+impl crate::multi_way_merge::MultiWayMergeSource for SpilledRun {
+    /// Go `diskSource.next`.
+    fn next_key<C: Columns>(&mut self, by_items: &[ByItems], ctx: &C) -> Result<Option<Vec<Datum>>, ExecError> {
+        if !self.position_cursor()? {
+            return Ok(None);
+        }
+        let chunk = self.chunk.as_ref().expect("positioned chunk");
+        eval_sort_key(by_items, ctx, chunk.get_row(self.row)).map(Some)
     }
 }
 

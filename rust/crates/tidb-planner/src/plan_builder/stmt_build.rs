@@ -129,12 +129,12 @@ pub trait SessionPlanContext {
 }
 
 /// Go `appendVisitInfo(vi, priv, db, tbl, "", err)`.
-fn visit(privilege: PrivilegeType, database: &str, table: &str, error: VisitAuthError) -> VisitInfo {
+pub(super) fn visit(privilege: PrivilegeType, database: &str, table: &str, error: VisitAuthError) -> VisitInfo {
     VisitInfo {
         privilege,
-        database: database.to_owned(),
-        table: table.to_owned(),
-        column: String::new(),
+        database: database.into(),
+        table: table.into(),
+        column: tidb_ast::Name::default(),
         error,
         dynamic_privs: Vec::new(),
         dynamic_with_grant: false,
@@ -143,12 +143,12 @@ fn visit(privilege: PrivilegeType, database: &str, table: &str, error: VisitAuth
 }
 
 /// Go `appendDynamicVisitInfo(vi, privs, withGrant, err)`.
-fn dynamic_visit(privs: &[&str], with_grant: bool, error: VisitAuthError) -> VisitInfo {
+pub(super) fn dynamic_visit(privs: &[&str], with_grant: bool, error: VisitAuthError) -> VisitInfo {
     VisitInfo {
         privilege: tidb_mysql::ExtendedPriv,
-        database: String::new(),
-        table: String::new(),
-        column: String::new(),
+        database: tidb_ast::Name::default(),
+        table: tidb_ast::Name::default(),
+        column: tidb_ast::Name::default(),
         error,
         dynamic_privs: privs.iter().map(|privilege| (*privilege).to_owned()).collect(),
         dynamic_with_grant: with_grant,
@@ -160,14 +160,14 @@ fn dynamic_visit(privs: &[&str], with_grant: bool, error: VisitAuthError) -> Vis
 fn table_denied(command: &'static str, table: &str) -> VisitAuthError {
     VisitAuthError::TableAccessDenied {
         command,
-        table: table.to_owned(),
+        table: table.into(),
     }
 }
 
 /// Go `ErrDBaccessDenied.GenWithStackByArgs(user, host, db)`.
 fn db_denied(database: &str) -> VisitAuthError {
     VisitAuthError::DbAccessDenied {
-        database: database.to_owned(),
+        database: database.into(),
     }
 }
 
@@ -225,6 +225,26 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }
     }
 
+    /// Go `buildExplain`'s checks of `EXPLAIN EXPLORE REPLAYER 'file'`, which
+    /// reads a file of the server.
+    fn require_explore_replayer_priv(&mut self) -> Result<(), PlanError> {
+        if tidb_sem::is_enabled() {
+            return Err(PlanError::from(
+                tidb_plannererrors::ERR_NOT_SUPPORTED_WITH_SEM
+                    .gen_with_stack_by_args(&["EXPLAIN EXPLORE REPLAYER".into()]),
+            ));
+        }
+        self.visit_info.push(visit(tidb_mysql::FilePriv, "", "", specific("FILE")));
+        // Restoring the archive disables global auto-analyze, so require the
+        // same privileges as SET GLOBAL.
+        self.append_dynamic_visit(&["SYSTEM_VARIABLES_ADMIN"], false, specific("SUPER or SYSTEM_VARIABLES_ADMIN"));
+        let auto_analyze = tidb_vardef::tidb_vars::TIDB_ENABLE_AUTO_ANALYZE;
+        if tidb_sem_v2::is_invisible_sys_var(auto_analyze) || tidb_sem_v2::is_read_only_variable(auto_analyze) {
+            self.append_dynamic_visit(&["RESTRICTED_VARIABLES_ADMIN"], false, specific("RESTRICTED_VARIABLES_ADMIN"));
+        }
+        Ok(())
+    }
+
     /// The `AdminStmt` arm of Go's `Build`: the Rust AST groups under
     /// `AdminStmt` statements Go builds through several builders.
     fn build_admin_family(&mut self, stmt: &Stmt, admin: &AdminStmt) -> Result<Plan, PlanError> {
@@ -250,7 +270,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     value,
                 }))
             }
-            AdminStmt::Explain(explain) => Plan::Explain(explain.clone()),
+            AdminStmt::Explain(explain) => {
+                if let tidb_ast::ExplainTarget::ExploreReplayer(_) = &explain.target {
+                    self.require_explore_replayer_priv()?;
+                }
+                Plan::Explain(explain.clone())
+            }
             AdminStmt::ExplainFor(explain_for) => Plan::ExplainFor(explain_for.clone()),
             AdminStmt::Trace(trace) => Plan::Trace(trace.clone()),
             AdminStmt::LoadStats(load) => Plan::LoadStats(load.clone()),
@@ -269,7 +294,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 // Go `buildAnalyze`.
                 Plan::Analyze(Box::new(self.build_analyze(analyze)?))
             }
-            AdminStmt::AnalyzeIncremental(_) => {
+            AdminStmt::AnalyzeIncremental(analyze) => {
+                // Go's preprocessor resolves the tables before the build.
+                for path in &analyze.tables {
+                    self.require_table_exists(path)?;
+                }
                 return Err(PlanError::internal(
                     "the incremental analyze feature has already been removed in TiDB v7.5.0, so this will have no effect",
                 ));
@@ -375,6 +404,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         specific("RELOAD"),
                     )),
                 },
+                AdminStmt::DropStats(drop) => self.require_insert_and_select_priv(drop.tables.iter()),
                 AdminStmt::Grant(grant) => {
                     self.collect_visit_info_from_grant(
                         &grant.privileges,
@@ -799,6 +829,30 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             statement,
             stale_txn_start_ts: 0,
         })))
+    }
+
+    /// A table, view or sequence that must exist: the lookup of Go
+    /// `preprocessor.handleTableName`.
+    fn require_table_exists(&self, path: &[tidb_ast::Name]) -> Result<(), PlanError> {
+        let (schema, name) = match path {
+            [name] => (tidb_hack::go_to_lower(self.source.current_database()), name),
+            [.., schema, name] => (tidb_hack::go_to_lower(schema), name),
+            [] => return Ok(()),
+        };
+        if schema.is_empty() {
+            return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
+        }
+        let name_l = tidb_hack::go_to_lower(name);
+        if self.source.try_find_table(&schema, &name_l).map_err(PlanError::from)?.is_none()
+            && self.source.try_find_view(&schema, &name_l)?.is_none()
+            && self.source.find_sequence(&schema, &name_l).is_none()
+        {
+            return Err(PlanError::from(
+                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                    .gen_with_stack_by_args(&[schema.into(), name.to_string().into()]),
+            ));
+        }
+        Ok(())
     }
 
     /// Go `buildTraffic`.
@@ -1889,7 +1943,7 @@ pub fn visit_info_4_priv_check(
                             // from the database, not the table.
                             Some(VisitInfo {
                                 privilege: tidb_mysql::CreateTMPTablePriv,
-                                table: String::new(),
+                                table: tidb_ast::Name::default(),
                                 ..visit
                             })
                         } else {

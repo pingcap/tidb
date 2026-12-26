@@ -39,7 +39,7 @@ pub(crate) enum MppJoinHead {
 
 fn raise(ctx: &DispatchContext<'_>, message: &str) {
     if let Some(sink) = ctx.mpp_warning_sink {
-        sink.raise_mpp_warning(message);
+        sink.raise_mpp_warning(format_args!("{message}"));
     }
 }
 
@@ -112,11 +112,11 @@ pub(crate) fn mpp_join_head(
                 joins.extend(try_to_get_mpp_hash_join(op, plan, prop, use_bcj, *prefer_join_type, ctx));
             }
         } else {
-            if *prefer_join_type & join_hint_flags::SHUFFLE_JOIN > 0 {
-                hint_warning(ctx, "The join can not push down to the MPP side, the shuffle_join() hint is invalid");
-            }
+            // One warning: with both hints Go reports the broadcast one.
             if *prefer_join_type & join_hint_flags::BC_JOIN > 0 {
                 hint_warning(ctx, "The join can not push down to the MPP side, the broadcast_join() hint is invalid");
+            } else if *prefer_join_type & join_hint_flags::SHUFFLE_JOIN > 0 {
+                hint_warning(ctx, "The join can not push down to the MPP side, the shuffle_join() hint is invalid");
             }
         }
         if prop.is_flash_prop() {

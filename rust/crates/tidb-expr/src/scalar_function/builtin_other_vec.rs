@@ -37,11 +37,7 @@ pub(super) fn eval(
         if let Err(error) =
             vec_eval::eval_into(&function.args[0], EvalType::Int, ctx, input, result)
         {
-            if matches!(
-                error,
-                EvalError::DataOutOfRange { .. } | EvalError::IntOverflow
-            ) || matches!(&error, EvalError::Conversion(error) if error.code() == tidb_terror::TerrorCode::new(1690))
-            {
+            if super::class_kernels::is_overflow(&error) {
                 return super::builtin_control_vec::fallback(function, ctx, input, result);
             }
             return Err(error);
@@ -113,7 +109,7 @@ fn set_var(
     let n = input.num_rows();
     let buf0 = vec_eval::argument(&function.args[0], EvalType::String, ctx, input)?;
     let buf1 = vec_eval::argument(&function.args[1], domain, ctx, input)?;
-    crate::chunk_executor::allocate(domain, n, result);
+    result.allocate_for_eval_type(domain, n);
     let collation = tidb_charset::Collation::from_name(ctx.connection_charset_info().1)
         .unwrap_or(tidb_charset::Collation::DEFAULT);
     for i in 0..n {
@@ -152,7 +148,7 @@ fn get_var(
         _ => "string",
     };
     let buf0 = vec_eval::argument(&function.args[0], EvalType::String, ctx, input)?;
-    crate::chunk_executor::allocate(domain, n, result);
+    result.allocate_for_eval_type(domain, n);
     for i in 0..n {
         if buf0.is_null(i) {
             vec_eval::put(result, i, domain, &Datum::Null)?;

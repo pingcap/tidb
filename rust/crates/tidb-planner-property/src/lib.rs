@@ -806,6 +806,13 @@ impl PhysicalProperty {
         }
     }
 
+    /// [`Self::clone_essential_fields`] for the child of an operator an index
+    /// join's inner side may run through: the index join's request goes down too.
+    #[must_use]
+    pub fn clone_admitting_index_join(&self) -> Self {
+        Self { index_join_prop: self.index_join_prop.clone(), ..self.clone_essential_fields() }
+    }
+
     /// Go `NeedMPPExchangeByEquivalence`: whether a child hash key lies
     /// outside every equivalence closure of the required partition keys.
     pub fn need_mpp_exchange_by_equivalence(
@@ -1012,13 +1019,13 @@ impl PhysicalProperty {
 
     /// Go `PhysicalProperty.MemoryUsage` (`physical_property.go:747`): the
     /// struct, the cached hash code, and every sort item, partition column
-    /// and advisory item it owns. Go's struct is 200 bytes on 64-bit
-    /// (`emptyPhysicalPropertySize`); its `hashcode` is filled the first time
+    /// and advisory item it owns. The struct's size is Go's
+    /// `emptyPhysicalPropertySize`; its `hashcode` is filled the first time
     /// the property keys a task map, which every property attached to a plan
     /// has been.
     #[must_use]
     pub fn go_memory_usage(&self) -> i64 {
-        const EMPTY_PHYSICAL_PROPERTY_SIZE: i64 = 200;
+        const EMPTY_PHYSICAL_PROPERTY_SIZE: i64 = 208;
         let items = |items: &[SortItem]| {
             items
                 .iter()

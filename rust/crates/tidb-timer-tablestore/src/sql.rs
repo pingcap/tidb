@@ -25,7 +25,6 @@ use tidb_timer::go_time::{GoTime, SECOND};
 use tidb_timer::store::{Cond, OperatorTp, TimerCond, TimerUpdate};
 use tidb_timer::timer::{EventExtra, ManualRequest, SchedEventStatus, TimerRecord};
 
-use super::json::{parse, JsonValue};
 
 /// `boundary:` Go's `[]any` SQL argument list, whose elements the upstream
 /// tests compare with `require.Equal` including their dynamic type.
@@ -68,9 +67,11 @@ pub fn indent_string(db_name: &str, table_name: &str) -> String {
 }
 
 /// Go `timerExt`, the JSON document stored in the `TIMER_EXT` column.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
 pub struct TimerExt {
     /// Go `Tags` (`json:"tags,omitempty"`).
+    #[serde(deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub tags: Vec<String>,
     /// Go `Manual` (`json:"manual,omitempty"`).
     pub manual: Option<ManualRequestObj>,
@@ -107,53 +108,9 @@ impl TimerExt {
         out
     }
 
-    /// Go `json.Unmarshal(extJSON, &ext)`. Go's `UnmarshalTypeError` fails the
-    /// whole enclosing `List`, so a mistyped member must error here rather than
-    /// decode into a silently partial record.
+    /// Go `json.Unmarshal(extJSON, &ext)`.
     pub fn unmarshal(text: &str) -> Result<Self> {
-        let document = parse(text).map_err(TimerError::message)?;
-        let type_error = |field: &str, kind: &str| {
-            TimerError::message(format!(
-                "json: cannot unmarshal {kind} into Go struct field timerExt.{field}"
-            ))
-        };
-        let tags = match document.get("tags") {
-            None => Vec::new(),
-            Some(JsonValue::Array(items)) => {
-                let mut tags = Vec::with_capacity(items.len());
-                for item in items {
-                    match item.as_str() {
-                        Some(text) => tags.push(text.to_string()),
-                        None => return Err(type_error("tags", "non-string element")),
-                    }
-                }
-                tags
-            }
-            Some(_) => return Err(type_error("tags", "non-array value")),
-        };
-        let require_object =
-            |value: Option<&JsonValue>, field: &str| -> std::result::Result<bool, TimerError> {
-                match value {
-                    None => Ok(false),
-                    Some(JsonValue::Object(_)) => Ok(true),
-                    Some(_) => Err(type_error(field, "non-object value")),
-                }
-            };
-        let manual = document.get("manual");
-        let event = document.get("event");
-        Ok(Self {
-            tags,
-            manual: if require_object(manual, "manual")? {
-                Some(ManualRequestObj::from_json(manual.unwrap()))
-            } else {
-                None
-            },
-            event: if require_object(event, "event")? {
-                Some(EventExtObj::from_json(event.unwrap()))
-            } else {
-                None
-            },
-        })
+        serde_json::from_str(text).map_err(|error| TimerError::message(error.to_string()))
     }
 }
 
@@ -184,7 +141,8 @@ fn write_optional_i64(out: &mut String, value: &Option<i64>) {
 
 /// Go `manualRequestObj`, whose fields are pointers and carry no `omitempty`,
 /// so an unset one marshals as an explicit `null`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
 pub struct ManualRequestObj {
     /// Go `RequestID` (`json:"request_id"`).
     pub request_id: Option<String>,
@@ -214,22 +172,6 @@ impl ManualRequestObj {
         out.push_str(",\"event_id\":");
         write_optional_string(out, &self.event_id);
         out.push('}');
-    }
-
-    fn from_json(value: &JsonValue) -> Self {
-        Self {
-            request_id: value
-                .get("request_id")
-                .and_then(JsonValue::as_str)
-                .map(str::to_string),
-            request_time_unix: value.get("request_time_unix").and_then(JsonValue::as_i64),
-            timeout_sec: value.get("timeout_sec").and_then(JsonValue::as_i64),
-            processed: value.get("processed").and_then(JsonValue::as_bool),
-            event_id: value
-                .get("event_id")
-                .and_then(JsonValue::as_str)
-                .map(str::to_string),
-        }
     }
 
     /// Go `(*manualRequestObj).ToManualRequest`, including its nil receiver
@@ -284,7 +226,8 @@ pub fn new_manual_request_obj(manual: &ManualRequest) -> Option<ManualRequestObj
 }
 
 /// Go `eventExtObj`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
 pub struct EventExtObj {
     /// Go `ManualRequestID` (`json:"manual_request_id"`).
     pub manual_request_id: Option<String>,
@@ -299,16 +242,6 @@ impl EventExtObj {
         out.push_str(",\"watermark_unix\":");
         write_optional_i64(out, &self.watermark_unix);
         out.push('}');
-    }
-
-    fn from_json(value: &JsonValue) -> Self {
-        Self {
-            manual_request_id: value
-                .get("manual_request_id")
-                .and_then(JsonValue::as_str)
-                .map(str::to_string),
-            watermark_unix: value.get("watermark_unix").and_then(JsonValue::as_i64),
-        }
     }
 
     /// Go `(*eventExtObj).ToEventExtra`, including its nil receiver case.

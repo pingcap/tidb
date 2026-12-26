@@ -126,7 +126,8 @@ impl LoadDataController {
             DriverError::from(tidb_exeerrors::ERR_LOAD_DATA_INVALID_URI.gen_with_stack_by_args(&[target.into(), e.into()]))
         })?;
         let backend = tidb_objstore::parse_backend_from_url(&mut u, None).map_err(|e| {
-            DriverError::from(tidb_exeerrors::ERR_LOAD_DATA_INVALID_URI.gen_with_stack_by_args(&[target.into(), e.into()]))
+            let reason = tidb_objstore::stack_msg(&e);
+            DriverError::from(tidb_exeerrors::ERR_LOAD_DATA_INVALID_URI.gen_with_stack_by_args(&[target.into(), reason.into()]))
         })?;
         if !super::import::is_supported_cloud_storage_backend(&backend) {
             let scheme = String::from_utf8_lossy(&u.scheme).into_owned();

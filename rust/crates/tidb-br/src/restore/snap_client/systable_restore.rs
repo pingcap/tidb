@@ -22,6 +22,7 @@
 use std::collections::HashMap;
 
 use tidb_ast::CiString;
+use tidb_datatype::FieldTypeFlags;
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 use tidb_model::{ColumnInfo, TableInfo};
@@ -641,6 +642,14 @@ impl SnapClient {
                     ctx, db_name, table_name, ti, downstream,
                 )?;
             }
+            self.check_no_null_in_upgraded_nullable_columns(
+                ctx,
+                db.temporary_name.lowercase(),
+                db_name,
+                table_name,
+                ti,
+                downstream,
+            )?;
             // The target's column order may differ from the backup's.
             let (names, exprs) =
                 build_system_table_replace_columns(db_name, table_name, ti, downstream)?;
@@ -754,7 +763,27 @@ pub fn check_sys_table_compatibility(
                     col.field_type
                 )));
             };
-            let (type_eq, collate_eq) = is_type_compatible(&backup_col.field_type, &col.field_type);
+            let mut backup_field_type = backup_col.field_type.clone();
+            if is_upgraded_nullable_system_table_column(
+                sys_db.lowercase(),
+                backup_ti.name.lowercase(),
+                col.name.lowercase(),
+                backup_col,
+                &col,
+            ) {
+                // The logical restore refuses a NULL in such a column before
+                // it copies the rows.
+                tidb_log::warn(
+                    "nullable column in backup data is NOT NULL in cluster",
+                    &[
+                        Field::new("table", Value::Str(backup_ti.name.to_string())),
+                        Field::new("col", Value::Str(format!("{} {}", col.name, col.field_type))),
+                    ],
+                );
+                backup_field_type = backup_field_type.with_added_flags(FieldTypeFlags::NOT_NULL);
+                can_load_physical = false;
+            }
+            let (type_eq, collate_eq) = is_type_compatible(&backup_field_type, &col.field_type);
             can_load_physical = can_load_physical && collate_eq && type_eq;
             let mut collate_compatible = collate_eq;
             if type_eq && !collate_eq && collation_check {
@@ -793,6 +822,35 @@ pub fn check_sys_table_compatibility(
     Ok(can_load_physical)
 }
 
+/// Go `upgradedNullableUserColumns`: the mysql.user columns that the upgrade
+/// from an old TiDB version adds as nullable, while a newly bootstrapped
+/// cluster defines them as NOT NULL.
+const UPGRADED_NULLABLE_USER_COLUMNS: &[&str] = &[
+    "create_role_priv",
+    "drop_role_priv",
+    "account_locked",
+    "shutdown_priv",
+    "reload_priv",
+    "file_priv",
+    "config_priv",
+    "create_tablespace_priv",
+];
+
+/// Go `isUpgradedNullableSystemTableColumn`.
+fn is_upgraded_nullable_system_table_column(
+    db: &str,
+    table: &str,
+    column: &str,
+    backup_col: &ColumnInfo,
+    cluster_col: &ColumnInfo,
+) -> bool {
+    db == SYSTEM_DB
+        && table == SYS_USER_TABLE_NAME
+        && UPGRADED_NULLABLE_USER_COLUMNS.contains(&column)
+        && backup_col.field_type.flags() & FieldTypeFlags::NOT_NULL == 0
+        && cluster_col.field_type.flags() & FieldTypeFlags::NOT_NULL != 0
+}
+
 /// Go `checkSysTableColumnCollateCompatibility`: a `utf8mb4_bin` privilege
 /// column may restore into a `utf8mb4_general_ci` one.
 fn check_sys_table_column_collate_compatibility(
@@ -809,6 +867,61 @@ fn check_sys_table_column_collate_compatibility(
 }
 
 impl SnapClient {
+    /// Go `checkNoNullInUpgradedNullableColumns`: fails when the backup holds
+    /// a NULL in a column that only an upgrade made nullable. The restore
+    /// session has an empty sql_mode, so `REPLACE INTO ... SELECT` would
+    /// store the implicit default instead.
+    fn check_no_null_in_upgraded_nullable_columns(
+        &self,
+        ctx: &Context,
+        temporary_db: &str,
+        db: &str,
+        table: &str,
+        upstream: &TableInfo,
+        downstream: &TableInfo,
+    ) -> Result<()> {
+        let cluster_cols = columns_by_name(downstream);
+        let (mut names, mut conditions) = (Vec::new(), Vec::new());
+        for col in columns(upstream) {
+            let name = col.name.lowercase();
+            if cluster_cols
+                .get(name)
+                .is_some_and(|cluster| is_upgraded_nullable_system_table_column(db, table, name, &col, cluster))
+            {
+                names.push(col.name.original().to_owned());
+                conditions.push(format!("{} IS NULL", enclose_name(name)));
+            }
+        }
+        if conditions.is_empty() {
+            return Ok(());
+        }
+        let sql = format!(
+            "SELECT COUNT(1) FROM {} WHERE {}",
+            enclose_db_and_table(temporary_db, table),
+            conditions.join(" OR ")
+        );
+        let failed = || format!("failed to count NULL values in {db}.{table}");
+        let rows = self
+            .db()?
+            .with_session(|se| se.exec_restricted_sql(ctx, &sql, &[]))
+            .map_err(|e| errors::annotate(e, failed()))?;
+        let null_rows = rows
+            .first()
+            .and_then(|r| r.first())
+            .map(tidb_datatype::Datum::get_int64)
+            .ok_or_else(|| errors::errorf(failed()))?;
+        if null_rows > 0 {
+            return Err(errors::annotatef(
+                &ERR_RESTORE_INCOMPATIBLE_SYS,
+                format!(
+                    "{null_rows} rows of {db}.{table} in backup data have NULL in {}, which is NOT NULL in cluster",
+                    names.join(", ")
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Go `checkPrivilegeTableRowsCollateCompatibility`: the privilege rows
     /// stay distinct under `utf8mb4_general_ci`.
     fn check_privilege_table_rows_collate_compatibility(
@@ -823,7 +936,7 @@ impl SnapClient {
             return Ok(());
         };
         let incompatible = |m: String| errors::annotatef(&ERR_RESTORE_INCOMPATIBLE_SYS, m);
-        let mut count = 0;
+        let mut upstream_collations = HashMap::with_capacity(pair.columns.len());
         for col in columns(upstream) {
             if pair.columns.contains(&col.name.lowercase()) {
                 let collate = col.field_type.collation_name();
@@ -833,21 +946,34 @@ impl SnapClient {
                         col.name.lowercase()
                     )));
                 }
-                count += 1;
+                upstream_collations.insert(col.name.lowercase().to_owned(), collate.to_owned());
             }
         }
+        let count = upstream_collations.len();
         if count != pair.columns.len() {
             return Err(incompatible(format!(
                 "incompatible column collate, upstream table {db}.{table} has only {count} columns with collate utf8mb4_bin"
             )));
         }
-        count = 0;
+        let matching_collations = columns(downstream)
+            .iter()
+            .filter(|col| {
+                upstream_collations.get(col.name.lowercase()).is_some_and(|c| c == col.field_type.collation_name())
+            })
+            .count();
+        // Only collation conversions can introduce collisions between
+        // privilege rows. Upgraded clusters may retain bin columns, so
+        // matching bin-to-bin schemas are valid too.
+        if matching_collations == pair.columns.len() {
+            return Ok(());
+        }
+        let mut count = 0;
         for col in columns(downstream) {
             if pair.columns.contains(&col.name.lowercase()) {
                 let collate = col.field_type.collation_name();
                 if collate != "utf8mb4_general_ci" {
                     return Err(incompatible(format!(
-                        "incompatible column collate, downstream table {db}.{table} column {} collate should be {collate}",
+                        "incompatible column collate, downstream table {db}.{table} column {} collate is {collate} but should be utf8mb4_general_ci",
                         col.name.lowercase()
                     )));
                 }

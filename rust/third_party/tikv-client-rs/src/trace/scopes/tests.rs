@@ -60,10 +60,6 @@ fn every_slot_follows_its_owner_across_a_stack_switch() {
     check!(RPC_SEND_ASYNC, true);
     check!(GRPC_OPEN_TRACING_ENABLED, true);
     check!(CURRENT_EXEC_DETAILS, Arc::new(ExecDetails::default()));
-    check!(
-        NETWORK_TRAFFIC_DETAILS,
-        Arc::new(NetworkTrafficDetails::default())
-    );
     check!(RPC_CANCELLATION, Cancellation::default());
     check!(BACKGROUND_RPC_CANCELLATION, Cancellation::default());
 }

@@ -735,7 +735,7 @@ fn datum_to_unix_nanos(
     // Go `datums[0].ConvertTo(StmtCtx.TypeCtx(), timeType)`; an error keeps
     // the predicate.
     let zone = ctx.time_zone();
-    let warnings = crate::point_get_value::StatementWarnings(ctx);
+    let warnings = tidb_expr::constant::ConversionWarnings(ctx);
     let converted = datum
         .convert_to_in_context(
             &target,
@@ -804,6 +804,23 @@ fn format_metric_time(instant: DateTime<Utc>, tz: &SessionTimeZone) -> String {
 fn format_max_fsp_datetime(instant: DateTime<Utc>, tz: &SessionTimeZone) -> String {
     let core = core_time_from_datetime(wall_clock(instant, tz));
     Time::new(core, TimeType::DateTime, 6).map_or_else(|_| String::new(), |time| time.to_string())
+}
+
+/// Go `types.MinDatetime.GoTime(time.UTC)`.
+fn min_datetime() -> DateTime<Utc> {
+    NaiveDate::from_ymd_opt(1, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc()
+}
+
+/// Go `types.MaxDatetime.GoTime(time.UTC)`.
+fn max_datetime() -> DateTime<Utc> {
+    NaiveDate::from_ymd_opt(9999, 12, 31).unwrap().and_hms_micro_opt(23, 59, 59, 999_999).unwrap().and_utc()
+}
+
+/// Go `formatStatementsSummaryTime`: an open bound prints as itself, any other
+/// instant in the session's time zone.
+fn format_statements_summary_time(instant: DateTime<Utc>, tz: &SessionTimeZone) -> String {
+    let open_bound = instant == min_datetime() || instant == max_datetime();
+    format_max_fsp_datetime(instant, if open_bound { SessionTimeZone::utc_ref() } else { tz })
 }
 
 fn millis_to_instant(millis: i64) -> DateTime<Utc> {
@@ -1274,7 +1291,7 @@ impl MetricTableExtractor {
             "PromQL:{prom_ql}, start_time:{}, end_time:{}, step:{}",
             format_metric_time(self.start_time, &tz),
             format_metric_time(self.end_time, &tz),
-            format_go_duration_seconds(env.metric_schema_step()),
+            tidb_goruntime::go_duration::format_go_duration(env.metric_schema_step().wrapping_mul(1_000_000_000)),
         )
     }
 
@@ -1311,23 +1328,6 @@ impl MetricTableExtractor {
 impl Default for MetricTableExtractor {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// Go `time.Duration.String()` for a whole number of seconds.
-fn format_go_duration_seconds(seconds: i64) -> String {
-    if seconds == 0 {
-        return "0s".to_owned();
-    }
-    let sign = if seconds < 0 { "-" } else { "" };
-    let total = seconds.unsigned_abs();
-    let (hours, minutes, secs) = (total / 3600, total % 3600 / 60, total % 60);
-    if hours > 0 {
-        format!("{sign}{hours}h{minutes}m{secs}s")
-    } else if minutes > 0 {
-        format!("{sign}{minutes}m{secs}s")
-    } else {
-        format!("{sign}{secs}s")
     }
 }
 
@@ -1656,20 +1656,8 @@ impl SlowQueryExtractor {
         if start == 0 && end == 0 {
             return;
         }
-        let start_time = if start == 0 {
-            Utc.with_ymd_and_hms(1, 1, 1, 0, 0, 0)
-                .single()
-                .unwrap_or_default()
-        } else {
-            ExtractHelper::convert_to_time(start)
-        };
-        let end_time = if end == 0 {
-            Utc.with_ymd_and_hms(9999, 12, 31, 23, 59, 59)
-                .single()
-                .unwrap_or_default()
-        } else {
-            ExtractHelper::convert_to_time(end)
-        };
+        let start_time = if start == 0 { min_datetime() } else { ExtractHelper::convert_to_time(start) };
+        let end_time = if end == 0 { max_datetime() } else { ExtractHelper::convert_to_time(end) };
         self.time_ranges.push(TimeRange {
             start_time,
             end_time,
@@ -1760,14 +1748,10 @@ pub struct TiFlashSystemTableExtractor {
     pub skip_request: bool,
     /// Go `TiFlashInstances`.
     pub tiflash_instances: StringSet,
-    /// Go `TiDBDatabases`: the quoted, comma-joined lower-cased names.
-    pub tidb_databases: String,
-    /// Go `TiDBTables`: the quoted, comma-joined lower-cased names.
-    pub tidb_tables: String,
-    /// The names of `tidb_databases`.
-    pub database_set: StringSet,
-    /// The names of `tidb_tables`.
-    pub table_set: StringSet,
+    /// Go `TiDBDatabases`: the lower-cased names.
+    pub tidb_databases: StringSet,
+    /// Go `TiDBTables`: the lower-cased names.
+    pub tidb_tables: StringSet,
 }
 
 impl TiFlashSystemTableExtractor {
@@ -1791,10 +1775,8 @@ impl TiFlashSystemTableExtractor {
             return Vec::new();
         }
         self.tiflash_instances = tiflash_instances;
-        self.tidb_databases = extract_string_from_string_set(&tidb_databases);
-        self.tidb_tables = extract_string_from_string_set(&tidb_tables);
-        self.database_set = tidb_databases;
-        self.table_set = tidb_tables;
+        self.tidb_databases = tidb_databases;
+        self.tidb_tables = tidb_tables;
         remained
     }
 
@@ -1810,10 +1792,10 @@ impl TiFlashSystemTableExtractor {
             ));
         }
         if !self.tidb_databases.is_empty() {
-            parts.push(format!("tidb_databases:[{}]", self.tidb_databases));
+            parts.push(format!("tidb_databases:[{}]", extract_string_from_string_set(&self.tidb_databases)));
         }
         if !self.tidb_tables.is_empty() {
-            parts.push(format!("tidb_tables:[{}]", self.tidb_tables));
+            parts.push(format!("tidb_tables:[{}]", extract_string_from_string_set(&self.tidb_tables)));
         }
         trim_explain(&parts)
     }
@@ -1904,21 +1886,8 @@ impl StatementsSummaryExtractor {
         if start == 0 && end == 0 {
             return None;
         }
-        let mut start_time = DateTime::<Utc>::default();
-        let mut end_time = DateTime::<Utc>::default();
-        if start != 0 {
-            start_time = ExtractHelper::convert_to_time(start);
-        }
-        if end != 0 {
-            end_time = ExtractHelper::convert_to_time(end);
-        }
-        // Go master (8d826c0273a): an open end is MinDatetime / MaxDatetime.
-        if start == 0 {
-            start_time = NaiveDate::from_ymd_opt(1, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc();
-        }
-        if end == 0 {
-            end_time = NaiveDate::from_ymd_opt(9999, 12, 31).unwrap().and_hms_micro_opt(23, 59, 59, 999_999).unwrap().and_utc();
-        }
+        let start_time = if start == 0 { min_datetime() } else { ExtractHelper::convert_to_time(start) };
+        let end_time = if end == 0 { max_datetime() } else { ExtractHelper::convert_to_time(end) };
         Some(TimeRange {
             start_time,
             end_time,
@@ -1940,8 +1909,8 @@ impl StatementsSummaryExtractor {
             let tz = env.time_zone();
             parts.push(format!(
                 "start_time: {}, end_time: {}",
-                format_max_fsp_datetime(range.start_time, &tz),
-                format_max_fsp_datetime(range.end_time, &tz)
+                format_statements_summary_time(range.start_time, &tz),
+                format_statements_summary_time(range.end_time, &tz)
             ));
         }
         trim_explain(&parts)
@@ -2271,8 +2240,8 @@ impl MemTableExtractor {
             Self::TiFlashSystemTable(e) => {
                 !e.skip_request
                     && set_keeps(&e.tiflash_instances, value("tiflash_instance"), false)
-                    && set_keeps(&e.database_set, value("tidb_database"), true)
-                    && set_keeps(&e.table_set, value("tidb_table"), true)
+                    && set_keeps(&e.tidb_databases, value("tidb_database"), true)
+                    && set_keeps(&e.tidb_tables, value("tidb_table"), true)
             }
             Self::StatementsSummary(e) => {
                 !e.skip_request

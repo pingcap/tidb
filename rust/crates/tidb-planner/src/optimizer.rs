@@ -138,6 +138,8 @@ pub trait OptimizeContext:
     fn tidb_opt_enable_advanced_join_reorder(&self) -> bool;
     /// Go `SessionVars.CartesianJoinOrderThreshold`.
     fn cartesian_join_order_threshold(&self) -> f64;
+    /// Go `SessionVars.InternalSQLScanUserTable`.
+    fn internal_sql_scan_user_table(&self) -> bool;
     /// Go `SessionVars.TiDBOptJoinReorderThroughProj`.
     fn tidb_opt_join_reorder_through_proj(&self) -> bool;
     /// Go `SessionVars.TiDBOptJoinReorderThroughSel`.
@@ -246,12 +248,19 @@ pub fn adjust_optimization_flags<C: OptimizeContext>(mut flags: u64, ctx: &C) ->
             | flags::FULL_TEXT_INDEX_RESOLVE_PROJECTION
             | flags::FULL_TEXT_INDEX_RESOLVE_REJECT;
     }
-    // Go enables both statistics rules for every ordinary (non-restricted)
-    // statement; the builder never owns these flags because they are
-    // session/execution policy, not AST shape.
-    flags |= flags::COLLECT_PREDICATE_COLUMNS_POINT | flags::SYNC_WAIT_STATS_LOAD_POINT;
+    // Restricted SQL takes part in the statistics rules only when it scans
+    // user tables, as a TTL scan and a materialized view log scan do. The
+    // builder never owns these flags because they are session/execution
+    // policy, not AST shape.
+    if !tidb_exprctx::Columns::in_restricted_sql(ctx) || ctx.internal_sql_scan_user_table() {
+        flags |= flags::COLLECT_PREDICATE_COLUMNS_POINT | flags::SYNC_WAIT_STATS_LOAD_POINT;
+    }
     // A second column-prune pass whenever a rule after column pruning runs.
-    crate::rule::add_second_column_prune(flags)
+    // The wait point is also where every source gets its base statistics, Go
+    // `initStats`, which Go runs for any statement. Without
+    // `COLLECT_PREDICATE_COLUMNS_POINT` nothing was requested and it waits
+    // for nothing.
+    crate::rule::add_second_column_prune(flags) | flags::SYNC_WAIT_STATS_LOAD_POINT
 }
 
 /// Go `DoOptimize`'s logical half over a built plan.
@@ -269,6 +278,8 @@ pub fn optimize_logical<C: OptimizeContext>(
     plan_ids: &PlanIdAllocator,
     column_ids: &ColumnIdAllocator,
 ) -> Result<LogicalPlan, PlanError> {
+    // Go `IsUseCache()`: false once building the plan has skipped the cache.
+    let use_plan_cache = use_plan_cache && tidb_exprctx::Columns::use_plan_cache(ctx);
     let flags = if ctx.static_partition_prune() {
         flags
     } else {
@@ -534,17 +545,15 @@ fn attach_dynamic_partition_access(
 ) -> Result<(), PlanError> {
     if let LogicalPlan::DataSource(source) = plan {
         if !source.partition_definition_ids().is_empty() {
-            let indices =
+            let used =
                 tidb_planner_core_rule::rule_partition_processor::prune::partition_indices(
                     rule_context,
                     source,
                 )?;
-            let all_partitions = source.partition_names.is_empty()
-                && indices.len() == source.partition_definition_ids().len();
-            let partitions = if all_partitions {
+            let partitions = if used.full_range {
                 Vec::new()
             } else {
-                indices
+                used.indices
                     .into_iter()
                     .filter_map(|index| source.partition_definition_names().get(index).cloned())
                     .collect()
@@ -557,7 +566,7 @@ fn attach_dynamic_partition_access(
                         .clone()
                         .unwrap_or_else(|| source.table_name())
                         .to_string(),
-                    all_partitions,
+                    all_partitions: used.full_range,
                     partitions,
                     error: String::new(),
                 });
@@ -1021,15 +1030,6 @@ impl InitStats<'_> {
         );
         let statistics = statistic_table.as_deref();
         let row_count = crate::stats::stats_table::realtime_row_count(statistics);
-        // Go `buildDataSource`: a table with an available TiFlash replica
-        // marks the statement as reading TiFlash whenever MPP is allowed.
-        if source.has_available_tiflash_replica()
-            && crate::stmt_ctx::PlannerStmtCtx::optimizer_cost_env(self.context)
-                .session
-                .mpp_allowed
-        {
-            self.context.mark_is_tiflash();
-        }
         // Go `initStats`: the statement's `UsedStatsInfo` entry for this
         // source's physical table, `PseudoVersion` (0) for a pseudo table.
         if self.record_used_stats {
@@ -1125,6 +1125,45 @@ pub struct StatementUsedStats<'a> {
     pub context: &'a StmtContext,
 }
 
+impl StatementUsedStats<'_> {
+    /// Go `ColumnStatsIsInvalid` / `IndexStatsIsInvalid`: an estimate that
+    /// finds an item not (fully) loaded asks the background loader for it, so
+    /// that a later statement finds it. A pseudo table never does
+    /// (`HistColl.CanNotTriggerLoad`).
+    fn queue_unloaded_item(
+        &self,
+        statistics: Option<&tidb_stats::Table>,
+        item_id: i64,
+        is_index: bool,
+        enqueue: impl FnOnce(tidb_model::TableItemID, bool),
+    ) {
+        let Some(statistics) = statistics else {
+            return;
+        };
+        let hist_coll = &statistics.hist_coll;
+        let load_needed = if is_index {
+            hist_coll.get_index(item_id).is_none_or(|index| !index.stats_loaded_status.is_full_load())
+        } else {
+            item_id > 0
+                && hist_coll.get_column(item_id).is_none_or(|column| {
+                    let status = column.stats_loaded_status;
+                    !status.stats_initialized() || status.is_load_needed()
+                })
+        };
+        if load_needed && !hist_coll.cannot_trigger_load && !tidb_exprctx::Columns::in_restricted_sql(self.context) {
+            enqueue(
+                tidb_model::TableItemID {
+                    table_id: hist_coll.physical_id,
+                    id: item_id,
+                    is_index,
+                    is_sync_load_failed: self.context.stats_load_wait_ms() > 0,
+                },
+                true,
+            );
+        }
+    }
+}
+
 impl tidb_planner_core_operator_logicalop::plan_context::UsedStatsRecorder
     for StatementUsedStats<'_>
 {
@@ -1137,6 +1176,12 @@ impl tidb_planner_core_operator_logicalop::plan_context::UsedStatsRecorder
         item_id: i64,
         is_index: bool,
     ) {
+        self.queue_unloaded_item(statistics, item_id, is_index, |item, full| {
+            use tidb_stats_handle::stmt_ctx::StatsStmtCtx as _;
+            if let Some(loads) = self.context.stats_handle().sync_load_service() {
+                loads.queue_async_load(item, full);
+            }
+        });
         record_used_item_stats_status(
             self.context,
             table_name,
@@ -1609,6 +1654,46 @@ mod predicate_column_tests {
         );
     }
 
+    /// Go `adjustOptimizationFlags`: restricted SQL takes part in the
+    /// statistics rules only when it scans user tables.
+    #[test]
+    fn restricted_sql_skips_the_statistics_rules_unless_it_scans_user_tables() {
+        let collect = flags::COLLECT_PREDICATE_COLUMNS_POINT;
+        for (restricted, scan_user_table, expected) in [(false, false, collect), (true, false, 0), (true, true, collect)] {
+            let context = tidb_sessionctx::StmtContext::default()
+                .with_mview_maintenance(false, restricted)
+                .with_internal_sql_scan_user_table(scan_user_table);
+            let adjusted = adjust_optimization_flags(0, &context);
+            assert_eq!(adjusted & collect, expected, "{restricted} {scan_user_table}");
+            // The point that attaches the base statistics stays.
+            assert_ne!(adjusted & flags::SYNC_WAIT_STATS_LOAD_POINT, 0);
+        }
+    }
+
+    /// Go `IndexStatsIsInvalid` / `ColumnStatsIsInvalid`: an item that is not
+    /// loaded is queued, unless `HistColl.CanNotTriggerLoad`.
+    #[test]
+    fn unloaded_items_are_queued_unless_the_collection_cannot_trigger_loading() {
+        let catalog = tidb_infoschema_perfschema::mock_catalog();
+        let context = tidb_sessionctx::StmtContext::default();
+        let recorder = StatementUsedStats { catalog: &catalog, context: &context };
+        let needed = tidb_stats_asyncload::NeededStatsMap::new();
+        for (table_id, cannot_trigger_load) in [(9_110_701, false), (9_110_702, true)] {
+            let mut statistics = tidb_stats::Table::from_analyzed_items(table_id, 10, 0, [], []);
+            statistics.hist_coll.cannot_trigger_load = cannot_trigger_load;
+            for is_index in [false, true] {
+                recorder.queue_unloaded_item(Some(&statistics), 1, is_index, |item, full| needed.insert(item, full));
+                let queued: Vec<_> = needed
+                    .all_items()
+                    .into_iter()
+                    .filter(|item| item.table_item_id.table_id == table_id && item.table_item_id.is_index == is_index)
+                    .collect();
+                assert_eq!(queued.len(), usize::from(!cannot_trigger_load));
+                queued.iter().for_each(|item| needed.delete(item.table_item_id));
+            }
+        }
+    }
+
     /// Go `recordUsedItemStatsStatus` reads the item from the collection the
     /// estimate used (`ds.StatisticTable`'s), not the cache's table at record
     /// time: under load, a column a concurrent load cached after `initStats`
@@ -1626,7 +1711,7 @@ mod predicate_column_tests {
         let context = tidb_sessionctx::StmtContext::default();
         source.record_used_item(Some(&StatementUsedStats { catalog: &catalog, context: &context }), 1, false);
         let recorded = context.used_stats_info(7).expect("the item is recorded");
-        assert_eq!(recorded.column_stats_load_status.get(&1).map(String::as_str), Some("unInitialized"));
+        assert_eq!(recorded.column_stats_load_status.get(&1).copied(), Some("unInitialized"));
     }
 }
 
@@ -1639,7 +1724,7 @@ mod statistics_initialization_tests {
     use tidb_expr::constant::{Constant, ParamMarker};
     use tidb_expr::expression::Expression;
     use tidb_expr::schema::Schema;
-    use tidb_planner_cardinality::derive_stats::StatsInfoScale as _;
+    use tidb_planner_cardinality::derive_stats::StatsInfoScale;
     use tidb_planner_core_operator_logicalop::DataSource;
     use tidb_planner_property::stats_info::HistCollExt as _;
     use tidb_table::tables::Index;
@@ -1801,7 +1886,7 @@ mod statistics_initialization_tests {
                 ..tidb_model::ColumnInfo::default()
             };
             info
-        })];
+        })].into();
         let mut column = Column::new(1, field_type.clone());
         column.id = 1;
         column.index = 0;
@@ -1925,7 +2010,7 @@ mod statistics_initialization_tests {
             let LogicalPlan::DataSource(returned) = plan else {
                 panic!("lost datasource");
             };
-            let hist = returned.table_stats.as_ref().unwrap().hist_coll().unwrap();
+            let hist = returned.table_stats.as_deref().unwrap().hist_coll().unwrap();
             assert_eq!(hist.index_ids_for_column(1), &[9, 11]);
             assert!(hist.index_columns(10).is_empty());
             assert_eq!(
@@ -1969,7 +2054,7 @@ mod statistics_initialization_tests {
                 if ndv > 0 { 0.1 } else { 100.0 },
                 "Go NULL estimate after snapshot for NDV {ndv}"
             );
-            let scaled = returned.table_stats.as_ref().unwrap().scale(0.1, 1.0);
+            let scaled = returned.table_stats.as_deref().unwrap().scale(0.1, 1.0);
             assert_eq!(
                 scaled
                     .hist_coll()
@@ -2040,7 +2125,7 @@ mod statistics_initialization_tests {
                 ..tidb_model::ColumnInfo::default()
             };
             info
-        })];
+        })].into();
         let mut column = Column::new(1, field_type.clone());
         column.id = 1;
         column.index = 0;

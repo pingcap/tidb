@@ -158,6 +158,16 @@ fn test_check_sha_password_iterations_invalid() {
     );
 }
 
+/// Go `TestCheckShaPassword10kRoundsMySQL`: a hash MySQL made with CREATE
+/// USER ... IDENTIFIED BY 'test123' and 10,000 rounds.
+#[test]
+fn test_check_sha_password_10k_rounds_mysql() {
+    let hash = hex_decode("24412430304124486E7F14660B5C7E5F0F5F4173051401605F4F1A73486F7A515950515A756B4730346F3875347154467470763061733772574C414235573473436531594C43");
+    assert!(hash.starts_with(b"$A$00A$"));
+    assert!(check_hashing_password(&hash, "test123", AuthCachingSha2Password).unwrap());
+    assert!(!check_hashing_password(&hash, "test124", AuthCachingSha2Password).unwrap());
+}
+
 #[test]
 fn test_new_sha2_password() {
     let password_hash = new_hash_password("testpwd", AuthCachingSha2Password).unwrap();
@@ -165,6 +175,8 @@ fn test_new_sha2_password() {
         check_hashing_password(password_hash.as_bytes(), "testpwd", AuthCachingSha2Password,)
             .unwrap()
     );
+    // 10,000 rounds, stored as rounds/ITERATION_MULTIPLIER in hex.
+    assert!(password_hash.starts_with("$A$00A$"), "{password_hash:?}");
     let salt = &password_hash.as_bytes()[7..27];
     assert!(salt
         .iter()

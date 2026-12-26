@@ -55,6 +55,10 @@ where
     for warning in warnings {
         eprintln!("{warning}");
     }
+    let unused = unused_config_items(&global_config);
+    if !unused.is_empty() {
+        eprintln!("this server does not use these configuration items: {}", unused.join(", "));
+    }
     validate_version_config(&global_config)?;
     if main_flags.config_check {
         return Err(NodeConfigError::ConfigCheckSucceeded);
@@ -66,6 +70,24 @@ where
             affinity_cpus: parse_affinity_cpus(main_flags.affinity_cpus.as_deref().unwrap_or_default())?,
         },
     )
+}
+
+/// The items `config` sets that nothing here reads. Only their names: a URL
+/// among them may hold a secret.
+fn unused_config_items(config: &tidb_config::config_tree::config::Config) -> Vec<&'static str> {
+    let default = tidb_config::config_tree::config::Config::default();
+    [
+        ("status.metrics-addr", config.status.metrics_addr != default.status.metrics_addr),
+        ("status.metrics-interval", config.status.metrics_interval != default.status.metrics_interval),
+        ("performance.gogc", config.performance.gogc != default.performance.gogc),
+        ("opentracing", config.open_tracing != default.open_tracing),
+        ("hosted-embedding", config.hosted_embedding != default.hosted_embedding),
+        ("tikv-worker-url", config.tikv_worker_url != default.tikv_worker_url),
+        ("ru-v2.ddl-weights", config.ru_v2.ddl_weights != default.ru_v2.ddl_weights),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect()
 }
 
 /// Go `initFlagSet`'s `fset.Parse(os.Args[1:])` over the command line,
@@ -312,6 +334,20 @@ mod tests {
     use tidb_domain_core::node_config::{NodeConfigError, StatsLease, StoreKind};
 
     use super::parse_node_config;
+
+    /// The start names the configured items nothing reads, and no value.
+    #[test]
+    fn unused_config_items_are_named_without_their_values() {
+        let mut config = tidb_config::config_tree::config::Config::default();
+        assert!(super::unused_config_items(&config).is_empty());
+        config.status.metrics_addr = "http://user:secret@gateway".to_owned();
+        config.performance.gogc = 50;
+        config.tikv_worker_url = "http://worker?key=secret".to_owned();
+        assert_eq!(
+            super::unused_config_items(&config),
+            ["status.metrics-addr", "performance.gogc", "tikv-worker-url"]
+        );
+    }
 
     #[test]
     fn command_token_flag_reaches_effective_config() {

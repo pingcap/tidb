@@ -688,13 +688,8 @@ impl MVService {
     }
 
     fn log_panic(&self, message: &str, panic: &Box<dyn std::any::Any + Send>) {
-        let text = panic
-            .downcast_ref::<&str>()
-            .map(|s| (*s).to_owned())
-            .or_else(|| panic.downcast_ref::<String>().cloned())
-            .unwrap_or_default();
         let mut fields = self.runtime_log_fields();
-        fields.push(Field::new("panic", Value::Str(text)));
+        fields.extend([tidb_logutil::panic_field("panic", &**panic), tidb_logutil::zap_stack()]);
         bg_logger().error(message, &fields);
     }
 

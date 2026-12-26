@@ -226,17 +226,15 @@ impl<'a> Normalizer<'a> {
     ) -> String {
         loop {
             let source = self.lexer.next_token_borrowed();
-            if source.kind == TokenKind::Invalid {
-                if self.sql[source.offset..].starts_with("/*+") {
-                    self.tokens.push(NormalToken {
-                        kind: Kind::Other,
-                        literal: Cow::Borrowed(""),
-                    });
+            if matches!(source.kind, TokenKind::Invalid | TokenKind::Eof) {
+                if !self.is_textless(&source) {
+                    break;
                 }
-                break;
-            }
-            if source.kind == TokenKind::Eof {
-                break;
+                self.tokens.push(NormalToken {
+                    kind: Kind::Other,
+                    literal: Cow::Borrowed(""),
+                });
+                continue;
             }
             if source.offset == self.sql.len()
                 || (source.offset + 1 == self.sql.len()
@@ -283,6 +281,14 @@ impl<'a> Normalizer<'a> {
         output
     }
 
+    /// Whether Go's scanner reads this token as one without text rather than
+    /// as `invalid` or the end of the text: an unclosed comment
+    /// (`startWithSlash`), or `@@` without a name (`startWithAt`).
+    fn is_textless(&self, token: &BorrowedToken<'a>) -> bool {
+        let raw = &self.sql[token.offset..token.end_offset];
+        self.sql[token.offset..].starts_with("/*") || raw.starts_with("@@") && !raw.contains(['\'', '"', '`'])
+    }
+
     fn normal_token(&self, token: BorrowedToken<'a>) -> NormalToken<'a> {
         let raw = &self.sql[token.offset..token.end_offset];
         let kind = match token.kind {
@@ -313,6 +319,8 @@ impl<'a> Normalizer<'a> {
             Kind::String => string_literal(raw),
             Kind::UserVar => variable_literal(raw),
             Kind::NullLiteral => Cow::Borrowed(raw),
+            // Go's scanner gives `->` and `->>` (`juss`, `jss`) no text.
+            Kind::Other if raw.starts_with("->") => Cow::Borrowed(""),
             _ => token.text,
         };
         let literal = match (kind, &literal) {
@@ -335,7 +343,7 @@ impl<'a> Normalizer<'a> {
         {
             loop {
                 let next = self.lexer.next_token_borrowed();
-                if matches!(next.kind, TokenKind::Invalid | TokenKind::Eof) {
+                if matches!(next.kind, TokenKind::Invalid | TokenKind::Eof) && !self.is_textless(&next) {
                     break;
                 }
                 let ends_hint = if next.kind == TokenKind::Str {
@@ -594,7 +602,7 @@ fn variable_literal(raw: &str) -> Cow<'_, str> {
     };
     let suffix = &raw[start..];
     let name = if suffix.starts_with('`') {
-        Cow::Owned(suffix[1..suffix.len() - 1].replace("``", "`"))
+        tidb_lexer::unquote_backticks(suffix, tidb_charset::Encoding::Utf8)
     } else {
         string_literal(suffix)
     };

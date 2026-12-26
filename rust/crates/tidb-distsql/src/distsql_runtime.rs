@@ -214,6 +214,25 @@ pub fn checksum_result_metadata(store_type: StoreType) -> SelectResultMetadata {
     }
 }
 
+/// Go `SetEncodeType`: chunk RPC when the session enables it
+/// (`canUseChunkRPC`), with the system's chunk memory layout.
+pub fn set_encode_type(enable_chunk_rpc: bool, dag_req: &mut tidb_proto::tipb::DagRequest) {
+    use tidb_proto::tipb;
+    if !enable_chunk_rpc {
+        dag_req.encode_type = Some(tipb::EncodeType::TypeDefault as i32);
+        return;
+    }
+    dag_req.encode_type = Some(tipb::EncodeType::TypeChunk as i32);
+    // Go `setChunkMemoryLayout`.
+    let endian = match system_endian() {
+        SystemEndian::Little => tipb::Endian::LittleEndian,
+        SystemEndian::Big => tipb::Endian::BigEndian,
+    };
+    dag_req.chunk_memory_layout = Some(tipb::ChunkMemoryLayout {
+        endian: Some(endian as i32),
+    });
+}
+
 /// Returns the compile-target endian used in the chunk-memory layout.
 #[must_use]
 pub const fn system_endian() -> SystemEndian {

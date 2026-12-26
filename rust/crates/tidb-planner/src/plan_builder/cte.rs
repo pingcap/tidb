@@ -430,7 +430,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             QueryStmt::SetOpr(set_opr) => self.build_set_opr(set_opr),
         };
         if owns_hint_build {
-            self.end_hint_build();
+            self.end_hint_build(&result);
         }
         result
     }
@@ -911,8 +911,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         &tidb_expr::wrap_cast::ColumnsBuildContext(self.ctx),
                         tidb_expr::expression::Expression::Column(column.clone()),
                         target.into_inner(),
-                    )
-                    .map_err(|error| PlanError::internal(format!("{error:?}")))?,
+                    )?,
                 );
             }
         }
@@ -947,7 +946,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         table_name: &str,
         as_name: Option<&str>,
     ) -> Result<Option<LogicalPlan>, PlanError> {
-        let lower = go_to_lower(table_name);
+        let lower = tidb_ast::lower_name(table_name);
         for index in (0..self.outer_ctes.len()).rev() {
             if self.outer_ctes[index].name != lower {
                 continue;

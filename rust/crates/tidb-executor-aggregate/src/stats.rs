@@ -16,17 +16,14 @@
 //! `AggWorkerStat`: what a parallel hash aggregation registers on its plan
 //! when it closes (`partial_worker:{...}, final_worker:{...}`).
 
+use tidb_execdetails::exec_details::{duration_nanos_i64};
 use std::any::Any;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tidb_model::go_duration::format_go_duration;
 
 use tidb_execdetails::{RuntimeStats, TP_HASH_AGG_RUNTIME_STAT};
-
-fn nanos(duration: Duration) -> i64 {
-    i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX)
-}
 
 /// Go `AggWorkerStat` of one running worker.
 #[derive(Debug, Default)]
@@ -46,19 +43,19 @@ impl AggWorkerStat {
     /// Go `updateWaitTime`.
     pub fn update_wait_time(&self, since: Instant) {
         self.wait_time
-            .fetch_add(nanos(since.elapsed()), Ordering::Relaxed);
+            .fetch_add(duration_nanos_i64(since.elapsed()), Ordering::Relaxed);
     }
 
     /// Go `updateExecTime`.
     pub fn update_exec_time(&self, since: Instant) {
         self.exec_time
-            .fetch_add(nanos(since.elapsed()), Ordering::Relaxed);
+            .fetch_add(duration_nanos_i64(since.elapsed()), Ordering::Relaxed);
     }
 
     /// Go `updateWorkerTime`.
     pub fn update_worker_time(&self, since: Instant) {
         self.worker_time
-            .fetch_add(nanos(since.elapsed()), Ordering::Relaxed);
+            .fetch_add(duration_nanos_i64(since.elapsed()), Ordering::Relaxed);
     }
 
     fn snapshot(&self) -> AggWorkerStatSnapshot {
@@ -117,13 +114,13 @@ impl HashAggRuntimeStats {
     /// Go `atomic.AddInt64(partialWallTimePtr, time.Since(partialStart))`.
     pub fn add_partial_wall_time(&self, since: Instant) {
         self.partial_wall_time
-            .fetch_add(nanos(since.elapsed()), Ordering::Relaxed);
+            .fetch_add(duration_nanos_i64(since.elapsed()), Ordering::Relaxed);
     }
 
     /// Go `atomic.AddInt64(finalWallTimePtr, time.Since(finalStart))`.
     pub fn add_final_wall_time(&self, since: Instant) {
         self.final_wall_time
-            .fetch_add(nanos(since.elapsed()), Ordering::Relaxed);
+            .fetch_add(duration_nanos_i64(since.elapsed()), Ordering::Relaxed);
     }
 
     /// The stats as Close registers them.

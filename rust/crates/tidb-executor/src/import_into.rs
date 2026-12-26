@@ -4,6 +4,7 @@
 //! `ShowExec` rows of `SHOW IMPORT JOBS` / `SHOW IMPORT GROUPS`
 //! (`fetchShowImportJobs`, `fetchShowImportGroups`, `FillOneImportJobInfo`).
 
+use tidb_br::utils::misc::enclose_name;
 use tidb_datatype::Datum;
 use tidb_dxf_importinto::runtime_info::RuntimeInfo;
 use tidb_executor_importer::job::{self as importer_job, JobInfo};
@@ -75,11 +76,6 @@ fn to_mysql_time(t: chrono::DateTime<chrono::FixedOffset>, zone: &tidb_datatype:
 
 fn time_or_null(t: Option<&tidb_datatype::Time>) -> Datum {
     t.filter(|t| !t.is_zero()).map_or(Datum::Null, |t| Datum::Time(*t))
-}
-
-/// Go `utils.EncloseName`.
-fn enclose_name(name: &str) -> String {
-    format!("`{}`", name.replace('`', "``"))
 }
 
 /// Go `FillOneImportJobInfo`.
@@ -180,6 +176,31 @@ fn get_target_node_cpu_cnt(ctx: &Context, from_query: bool, path: &str, enable_d
     Ok(usize::try_from(cnt).unwrap_or(0))
 }
 
+/// Go `ValidateImportIntoColAssignmentsWithEncodeCtx`: a column assignment may
+/// only call functions the encoder's evaluation context can serve.
+fn validate_import_into_col_assignments_with_encode_ctx(
+    sql_mode: i64,
+    important_sys_vars: &std::collections::BTreeMap<String, String>,
+    assigns: &[tidb_ast::Assignment],
+) -> Result<(), DriverError> {
+    let exprs = tidb_executor_importer::kv_encode::create_encode_ctx_col_assign_exprs(sql_mode, important_sys_vars, assigns)
+        .map_err(|e| other(e.to_string()))?;
+    exprs.iter().enumerate().try_for_each(|(idx, expr)| check_expr_with_provided_props(idx, expr))
+}
+
+/// Go `checkExprWithProvidedProps` for the encoder's context, which provides
+/// no optional property.
+fn check_expr_with_provided_props(idx: usize, expr: &tidb_expr::expression::Expression) -> Result<(), DriverError> {
+    let tidb_expr::expression::Expression::ScalarFunction(function) = expr else { return Ok(()) };
+    if !tidb_expr::evaluator::required_optional_eval_props(function).is_empty() {
+        return Err(other(format!(
+            "FUNCTION {} is not supported in IMPORT INTO column assignment, index {idx}",
+            function.func_name.original()
+        )));
+    }
+    function.args.iter().try_for_each(|arg| check_expr_with_provided_props(idx, arg))
+}
+
 /// The columns of a planned statement's result schema.
 fn plan_columns(
     names: &[tidb_datatype::FieldName],
@@ -272,6 +293,10 @@ pub trait ImportIntoExec: ImportIntoSession {
             keyspace: self.import_keyspace(),
             new_collation: tidb_datatype::new_collation_enabled(),
             max_dist_task_nodes: system(tidb_vardef::tidb_vars::TIDB_MAX_DIST_TASK_NODES),
+            cloud_storage_allowed_endpoints: self
+                .import_session_vars()
+                .get_global(tidb_vardef::tidb_vars::TIDB_CLOUD_STORAGE_ALLOWED_ENDPOINTS)
+                .unwrap_or_default(),
             max_node_count_by_stores: tidb_dxf_importinto::import_store().map_or(0, |s| s.max_node_count_by_stores()),
         }
     }
@@ -320,7 +345,13 @@ pub trait ImportIntoExec: ImportIntoSession {
             &tidb_table::table_from_meta::AutoIdSource::Unavailable,
         )?
         .with_new_collation_mode(new_collate);
-        let mut controller = LoadDataController::new(import_plan, table, ASTArgs::from_import_plan(plan))?;
+        let ast_args = ASTArgs::from_import_plan(plan);
+        validate_import_into_col_assignments_with_encode_ctx(
+            import_plan.sql_mode,
+            &import_plan.important_sys_vars,
+            &ast_args.column_assignments,
+        )?;
+        let mut controller = LoadDataController::new(import_plan, table, ast_args)?;
         if from_select {
             // Go `runsQueryOnWorker`: a next-gen kernel runs the SELECT on a
             // DXF worker (`ImportStepQuery`).
@@ -456,7 +487,7 @@ pub trait ImportIntoExec: ImportIntoSession {
         let store = tidb_dxf_importinto::import_store().map_err(|e| import_error(&e))?;
         // Go `CreateSession(userSctx)`: the prechecks read the system tables
         // with an internal session.
-        let etcd = store.etcd();
+        let etcd = store.etcd().map_err(other)?;
         with_task_manager_session(|se| {
             let conn = se.sql_executor();
             let pre = PrecheckSession { ctx, conn: conn.as_ref(), etcd: etcd.as_deref() };
@@ -498,7 +529,10 @@ pub trait ImportIntoExec: ImportIntoSession {
         // Go `CreateSession(userSctx)`: the prechecks and `InitTiKVConfigs`
         // run on an internal session; Go `store.NewEtcdCli` answers no client
         // for a store without one.
-        let etcd = tidb_dxf_importinto::import_store().ok().and_then(|store| store.etcd());
+        let etcd = match tidb_dxf_importinto::import_store() {
+            Ok(store) => store.etcd().map_err(other)?,
+            Err(_) => None,
+        };
         with_task_manager_session(|se| {
             let conn = se.sql_executor();
             let pre = PrecheckSession { ctx, conn: conn.as_ref(), etcd: etcd.as_deref() };
@@ -516,21 +550,45 @@ pub trait ImportIntoExec: ImportIntoSession {
         let table_id = controller.plan.table_info.as_ref().map_or(0, |t| t.id);
         let import_plan = controller.plan.clone();
         let client = store.import_client().map_err(other)?;
-        let ti = tidb_executor_importer::table_import::TableImporter::new(controller, &import_id, client, store.keyspace())
-            .map_err(other)?;
+        let logger = tidb_logutil::bg_logger();
+        logger.info(
+            "importing data from select statement",
+            &[
+                tidb_log::Field::string("import-id", &*import_id),
+                tidb_log::Field::new("concurrency", tidb_log::Value::I64(controller.plan.thread_cnt as i64)),
+                tidb_log::Field::string("target-table", controller.full_table_name()),
+                tidb_log::Field::new("target-table-id", tidb_log::Value::I64(table_id)),
+            ],
+        );
+        let ti = std::sync::Arc::new(
+            tidb_executor_importer::table_import::TableImporter::new(ctx, controller, &import_id, client, store.keyspace())
+                .map_err(other)?,
+        );
         let Some(tidb_planner::common_plans::Plan::Physical(physical)) = plan.select_plan.as_deref() else {
             ti.close();
             return Err(other("IMPORT INTO ... FROM SELECT has no physical SELECT plan"));
         };
         let mut physical = physical.clone();
         let (chunk_tx, chunk_rx) = tidb_goruntime::chan::bounded::<tidb_executor_importer::chunk_process::QueryChunk>(1);
+        ti.set_selected_chunk_ch(chunk_rx);
         let (import_ctx, cancel) = Context::with_cancel(ctx);
         let stmt_ctx = self.import_statement_context();
+        // Go `cancelDispatch`: a KILL cancels the statement's context, which
+        // ends the import of the rows already sent.
+        let killer = self.sql_killer();
+        let kill = killer.get_kill_event_chan();
+        let (stop, stopped) = tidb_goruntime::chan::bounded::<()>(0);
         // Go's errgroup: one goroutine imports, one sends the SELECT's
         // chunks (`sendQueryChunks`); the first error cancels the other.
         let (imported, sent) = tidb_goruntime::thread::scope(|scope| {
+            scope.spawn(|| {
+                tidb_goruntime::select! {
+                    recv(kill) -> _ => cancel.cancel(),
+                    recv(stopped) -> _ => {}
+                }
+            });
             let importer = scope.spawn(|| {
-                let result = ti.import_selected_rows(&import_ctx, &chunk_rx);
+                let result = ti.import_selected_rows(&import_ctx);
                 if result.is_err() {
                     cancel.cancel();
                 }
@@ -560,10 +618,17 @@ pub trait ImportIntoExec: ImportIntoSession {
                 cancel.cancel();
             }
             drop(chunk_tx);
-            (importer.join().unwrap_or_else(|_| Err("import worker panicked".to_owned().into())), sent)
+            let imported = importer.join().unwrap_or_else(|_| Err("import worker panicked".to_owned().into()));
+            drop(stop);
+            (imported, sent)
         });
         self.drain_eval_warnings(&stmt_ctx);
         let result = match (imported, sent) {
+            // The killed statement answers its kill, not the canceled context.
+            (Err(_), _) | (_, Err(_)) if killer.get_kill_signal() != tidb_sqlkiller::KillSignal::default() => {
+                Err(tidb_memory::KillStop::from_killer(&killer)
+                    .map_or_else(|| other("context canceled"), DriverError::from))
+            }
             (Err(e), _) => Err(import_error(&e.0)),
             (Ok(_), Err(e)) => Err(e),
             (Ok(imported), Ok(())) => tidb_dxf_importinto::task_executor::post_process_with_new_session(
@@ -571,6 +636,7 @@ pub trait ImportIntoExec: ImportIntoSession {
                 &import_plan,
                 &imported.max_ids,
                 &imported.checksum,
+                ti.logger(),
             )
             .map(|()| imported.data_kv_count)
             .map_err(|e| import_error(&e)),
@@ -747,3 +813,31 @@ pub trait ImportIntoExec: ImportIntoSession {
 }
 
 impl<T: ImportIntoSession> ImportIntoExec for T {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Go `TestImportIntoValidateColAssignmentsWithEncodeCtx`.
+    #[test]
+    fn test_import_into_validate_col_assignments_with_encode_ctx() {
+        let cases: [(&[&str], Option<&str>); 8] = [
+            (&["'x'", "1+@1", "concat('hello', 'world')", "getvar('var1')", "uncompress(compress(@raw))"], None),
+            (&["setvar('a', 'b')"], Some("FUNCTION setvar is not supported in IMPORT INTO column assignment, index 0")),
+            (&["current_user()"], Some("FUNCTION current_user is not supported in IMPORT INTO column assignment, index 0")),
+            (&["current_role()"], Some("FUNCTION current_role is not supported in IMPORT INTO column assignment, index 0")),
+            (&["connection_id()"], Some("FUNCTION connection_id is not supported in IMPORT INTO column assignment, index 0")),
+            (&["1", "tidb_is_ddl_owner()"], Some("FUNCTION tidb_is_ddl_owner is not supported in IMPORT INTO column assignment, index 1")),
+            (&["sleep(1)"], Some("FUNCTION sleep is not supported in IMPORT INTO column assignment, index 0")),
+            (&["LAST_INSERT_ID()"], Some("FUNCTION last_insert_id is not supported in IMPORT INTO column assignment, index 0")),
+        ];
+        for (exprs, error) in cases {
+            let assignments: Vec<String> = exprs.iter().map(|e| format!("a = {e}")).collect();
+            let sql = format!("import into t set {} from '/a.csv'", assignments.join(", "));
+            let tidb_ast::Stmt::Dml(dml) = tidb_parser::parse(&sql).unwrap() else { panic!("{sql}") };
+            let tidb_ast::DmlStmt::ImportInto(stmt) = dml.as_ref() else { panic!("{sql}") };
+            let got = validate_import_into_col_assignments_with_encode_ctx(0, &Default::default(), &stmt.column_assignments);
+            assert_eq!(got.err().map(|e| e.to_mysql_error().message.to_string()).as_deref(), error, "{sql}");
+        }
+    }
+}

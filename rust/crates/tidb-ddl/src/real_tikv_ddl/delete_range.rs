@@ -23,7 +23,7 @@ use tidb_goruntime::chan::{bounded, Receiver, Sender, TrySendError};
 
 use tidb_kv::transaction::BufferMutation;
 
-use super::add_index_reorg::reorg_transaction;
+use super::add_index_reorg::{run_in_new_txn, NewTxnOptions};
 use super::*;
 use tidb_infoschema::cluster_catalog::PagedMetaSnapshot;
 
@@ -98,12 +98,7 @@ fn run_emulator<S>(
                 "encountered error",
                 &[
                     tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
-                    tidb_log::Field::new(
-                        "stack",
-                        tidb_log::Value::Str(
-                            std::backtrace::Backtrace::force_capture().to_string(),
-                        ),
-                    ),
+                    tidb_logutil::zap_stack(),
                 ],
             );
         }
@@ -164,7 +159,15 @@ where
     let mut old_start_key = task.start_key.clone();
     loop {
         // One transaction deletes up to `delBatchSize` keys.
-        let next_start_key = reorg_transaction(opener, &crate::job_ctx::internal_ddl_source(), |meta, _, _, _| {
+        let options = NewTxnOptions {
+            retryable: false,
+            level: tidb_kv::TxnWriteLevel {
+                disk_full_opt: tikv_client::proto::kvrpcpb::DiskFullOpt::AllowedOnAlmostFull,
+                ..Default::default()
+            },
+            ..NewTxnOptions::new(crate::job_ctx::internal_ddl_source())
+        };
+        let next_start_key = run_in_new_txn(opener, &options, |meta, _, _, _| {
             let pairs = meta
                 .scan_page(&old_start_key, &task.end_key, DEL_BATCH_SIZE)
                 .map_err(DdlPlanError::from)?;

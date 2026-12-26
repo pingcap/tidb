@@ -27,8 +27,10 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
+
+use tidb_ttlcache::Cache;
 
 /// Go `pdhelper.PDHelper`'s approximate-count query as consumed by ANALYZE.
 pub trait ApproximateTableCountProvider: Send + Sync {
@@ -49,8 +51,7 @@ pub trait ApproximateTableCountProvider: Send + Sync {
 /// This intentionally uses the source's direct underscore join. Escaping or
 /// normalizing names would create a different cache identity and belongs to a
 /// higher-level identifier contract.
-#[must_use]
-pub fn approximate_table_count_key(
+fn approximate_table_count_key(
     table_id: i64,
     db_name: &str,
     table_name: &str,
@@ -59,91 +60,67 @@ pub fn approximate_table_count_key(
     format!("{table_id}_{db_name}_{table_name}_{partition_name}")
 }
 
-#[derive(Clone, Copy, Debug)]
-struct CacheEntry {
-    value: f64,
-    expires_at: Duration,
+/// Go `pdhelper.PDHelper`: approximate table counts, each cached until it goes
+/// 30 seconds unread.
+pub struct PDHelper {
+    cache_for_approximate_table_count_from_storage: Arc<Cache<f64>>,
+    /// Go `wg`: the cleanup [`Self::start`] runs.
+    cleanup: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
-/// Bounded TTL/LRU cache for already-computed approximate table counts.
-///
-/// Callers pass the current timestamp to keep the system clock outside this
-/// value owner. A cache hit returns `(value, true)`, matching `PDHelper`'s
-/// source path; the loader's own `has_pd` result is returned only on a miss.
-#[derive(Clone, Debug)]
-pub struct ApproximateTableCountCache {
-    capacity: usize,
-    ttl: Duration,
-    entries: HashMap<String, CacheEntry>,
-    lru: VecDeque<String>,
+impl Default for PDHelper {
+    /// Go `defaultPDHelper`.
+    fn default() -> Self {
+        Self::with_cache(Duration::from_secs(30), 1024 * 1024)
+    }
 }
 
-impl ApproximateTableCountCache {
-    /// Creates an empty cache with the source capacity and TTL policy.
+impl PDHelper {
+    fn with_cache(ttl: Duration, capacity: usize) -> Self {
+        Self { cache_for_approximate_table_count_from_storage: Arc::new(Cache::new(ttl, capacity)), cleanup: None }
+    }
+
+    /// Go `PDHelper.Start`: cleans the cache up until this value drops
+    /// (`Stop`).
     #[must_use]
-    pub fn new(capacity: usize, ttl: Duration) -> Self {
-        Self {
-            capacity,
-            ttl,
-            entries: HashMap::new(),
-            lru: VecDeque::new(),
+    pub fn start(mut self) -> Self {
+        let cache = Arc::clone(&self.cache_for_approximate_table_count_from_storage);
+        self.cleanup = Some(
+            tidb_goruntime::go::Builder::new()
+                .name("pd-helper-cleanup".to_owned())
+                .spawn(move || cache.start())
+                .expect("PD helper cleanup worker must start"),
+        );
+        self
+    }
+
+    /// Go `PDHelper.GetApproximateTableCountFromStorage`: the cached count, or
+    /// what `load` (`getApproximateTableCountFromStorageFunc`) answers, which
+    /// is cached whether or not PD supplied it. `load` runs outside the
+    /// cache's lock, so concurrent misses may load one key twice.
+    pub fn get_approximate_table_count_from_storage(
+        &self,
+        table_id: i64,
+        db_name: &str,
+        table_name: &str,
+        partition_name: &str,
+        load: impl FnOnce() -> (f64, bool),
+    ) -> (f64, bool) {
+        let key = approximate_table_count_key(table_id, db_name, table_name, partition_name);
+        if let Some(count) = self.cache_for_approximate_table_count_from_storage.get(&key) {
+            return (count, true);
         }
+        let (count, has_pd) = load();
+        self.cache_for_approximate_table_count_from_storage.set(&key, count, Duration::ZERO);
+        (count, has_pd)
     }
+}
 
-    /// Reads one unexpired cached value and refreshes its LRU position.
-    pub fn get(&mut self, key: &str, now: Duration) -> Option<f64> {
-        let entry = self.entries.get(key).copied()?;
-        if now >= entry.expires_at {
-            self.entries.remove(key);
-            self.remove_from_lru(key);
-            return None;
-        }
-        self.touch(key);
-        Some(entry.value)
-    }
-
-    /// Inserts one freshly loaded value with this cache's TTL and capacity.
-    pub fn insert(&mut self, key: String, now: Duration, value: f64) {
-        if self.capacity == 0 {
-            return;
-        }
-        self.remove_from_lru(&key);
-        while self.entries.len() >= self.capacity && !self.entries.contains_key(&key) {
-            let Some(oldest) = self.lru.pop_front() else {
-                break;
-            };
-            self.entries.remove(&oldest);
-        }
-        let expires_at = now.checked_add(self.ttl).unwrap_or(Duration::MAX);
-        self.entries
-            .insert(key.clone(), CacheEntry { value, expires_at });
-        self.lru.push_back(key);
-    }
-
-    /// Deletes every entry whose TTL has elapsed.
-    pub fn delete_expired(&mut self, now: Duration) {
-        self.entries.retain(|_, entry| now < entry.expires_at);
-        self.lru.retain(|key| self.entries.contains_key(key));
-    }
-
-    /// Returns how long the cleanup worker should wait for the next expiry.
-    #[must_use]
-    pub fn next_expiration_delay(&self, now: Duration) -> Duration {
-        self.entries
-            .values()
-            .map(|entry| entry.expires_at.saturating_sub(now))
-            .min()
-            .unwrap_or(self.ttl)
-    }
-
-    fn touch(&mut self, key: &str) {
-        self.remove_from_lru(key);
-        self.lru.push_back(key.to_owned());
-    }
-
-    fn remove_from_lru(&mut self, key: &str) {
-        if let Some(index) = self.lru.iter().position(|entry| entry == key) {
-            self.lru.remove(index);
+impl Drop for PDHelper {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            self.cache_for_approximate_table_count_from_storage.stop();
+            let _ = cleanup.join();
         }
     }
 }
@@ -157,33 +134,23 @@ pub struct RegionCountStats {
     pub storage_keys: i64,
 }
 
-/// Go `Helper.GetPDRegionStats(..., noIndexStats=true)`: PD's statistics for
-/// the memcomparable-encoded record-key range of one physical table, through
-/// the store's PD HTTP client (`TryGetPDHTTPClient`, caller ID
-/// `tidb-store-helper`) and `GetRegionStatusByKeyRange(.., false)`. The
-/// request is bounded by `timeout`, the caller's statement budget, and ends
-/// with `ctx`.
+/// `getApproximateTableCountFromStorage`'s read of
+/// `Helper.GetPDRegionStats(ctx, tid, true)`, bounded by `timeout`, the
+/// caller's statement budget, and by `ctx`.
 pub async fn load_record_region_stats(
     ctx: &tidb_gocontext::Context,
     pd_http_client: &tikv_client::pd_http::Client,
+    keyspace: tikv_client::request::Keyspace,
     table_id: i64,
     timeout: Duration,
 ) -> Result<RegionCountStats, String> {
-    let start = tidb_tablecodec::table_key::gen_table_record_prefix(table_id);
-    let end = tidb_kv::Key::from_bytes(start.clone()).prefix_next();
-    let mut encoded_start = Vec::new();
-    let mut encoded_end = Vec::new();
-    tidb_codec::encode_bytes(&mut encoded_start, &start);
-    tidb_codec::encode_bytes(&mut encoded_end, end.as_bytes());
     let pd_cli = pd_http_client.with_caller_id("tidb-store-helper");
-    let key_range = tikv_client::pd_http::new_key_range(encoded_start, encoded_end);
-    let request = pd_cli.get_region_status_by_key_range(&key_range, false);
-    let stats = tokio::select! {
-        biased;
-        () = ctx.done_async() => return Err(ctx.err().map_or_else(String::new, |error| error.to_string())),
-        stats = tokio::time::timeout(timeout, request) => stats,
-    }
-    .map_err(|_| "PD region statistics request timed out".to_owned())?
+    let request = tidb_store_helper::get_pd_region_stats(&pd_cli, keyspace, table_id, true);
+    let stats = ctx
+        .under(tokio::time::timeout(timeout, request))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|_| "PD region statistics request timed out".to_owned())?
     .map_err(|error| error.to_string())?;
     let count = usize::try_from(stats.count).map_err(|error| error.to_string())?;
     Ok(RegionCountStats {
@@ -192,22 +159,10 @@ pub async fn load_record_region_stats(
     })
 }
 
-
-/// Go `PDHelper.GetApproximateTableCountFromStorage` on a store with no PD
-/// HTTP client: a cached count is `(count, true)`; a miss is the loader's
-/// `(0, false)`, cached for the next 30 seconds (Go `defaultPDHelper`'s
-/// capacity and TTL).
-#[derive(Debug)]
-pub struct NoPdApproximateTableCounts(tidb_goruntime::sync::Mutex<ApproximateTableCountCache>);
-
-impl Default for NoPdApproximateTableCounts {
-    fn default() -> Self {
-        Self(tidb_goruntime::sync::Mutex::new(ApproximateTableCountCache::new(
-            1024 * 1024,
-            Duration::from_secs(30),
-        )))
-    }
-}
+/// [`PDHelper`] on a store with no PD HTTP client, whose loader answers
+/// `(0, false)`.
+#[derive(Default)]
+pub struct NoPdApproximateTableCounts(PDHelper);
 
 impl ApproximateTableCountProvider for NoPdApproximateTableCounts {
     fn approximate_table_count(
@@ -218,15 +173,45 @@ impl ApproximateTableCountProvider for NoPdApproximateTableCounts {
         table: &str,
         partition: &str,
     ) -> (f64, bool) {
-        let key = approximate_table_count_key(physical_id, database, table, partition);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        let mut cache = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(count) = cache.get(&key, now) {
-            return (count, true);
-        }
-        cache.insert(key, now, 0.0);
-        (0.0, false)
+        self.0.get_approximate_table_count_from_storage(physical_id, database, table, partition, || (0.0, false))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Go `TestTTLCache`.
+    #[test]
+    fn test_ttl_cache() {
+        let helper = PDHelper::with_cache(Duration::from_millis(100), 2).start();
+        let misses = std::cell::Cell::new(0);
+        let get = |id, db: &str, table: &str| {
+            let answer = helper.get_approximate_table_count_from_storage(id, db, table, "partition", || {
+                misses.set(misses.get() + 1);
+                (1.0, true)
+            });
+            assert_eq!(answer, (1.0, true));
+        };
+        get(1, "db", "table"); // Miss
+        assert_eq!(misses.get(), 1);
+        get(1, "db", "table"); // Hit
+        assert_eq!(misses.get(), 1);
+        get(2, "db1", "table1"); // Miss
+        get(3, "db2", "table2"); // Miss
+        get(1, "db", "table"); // Miss: the capacity evicted it
+        get(3, "db2", "table2"); // Hit
+        assert_eq!(misses.get(), 4);
+        tidb_goruntime::proc::sleep(Duration::from_millis(200));
+        get(1, "db", "table");
+        get(2, "db1", "table1");
+        get(3, "db2", "table2");
+        assert_eq!(misses.get(), 7);
+    }
+
+    #[test]
+    fn approximate_table_count_key_preserves_source_join() {
+        assert_eq!(approximate_table_count_key(42, "db", "table", "p0"), "42_db_table_p0");
+        assert_eq!(approximate_table_count_key(-1, "db_with_under", "table", ""), "-1_db_with_under_table_");
     }
 }

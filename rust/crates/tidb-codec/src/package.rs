@@ -196,6 +196,18 @@ pub fn encode_hash_datum(
     Ok((flag, bytes))
 }
 
+/// Appends one value's flag and bytes as Go `encodeHashChunkRow` does.
+pub fn append_hash_datum(
+    value: &Datum,
+    field_type: &FieldType,
+    output: &mut Vec<u8>,
+) -> Result<(), CodecError> {
+    let (flag, payload) = hash_datum_payload(value, field_type)?;
+    output.push(flag);
+    output.extend_from_slice(payload.as_bytes());
+    Ok(())
+}
+
 enum HashPayload<'a> {
     Word([u8; 8]),
     Bytes(Cow<'a, [u8]>),
@@ -305,7 +317,7 @@ fn hash_datum_payload<'a>(
             Bytes(Cow::Owned(
                 value
                     .to_hash_key()
-                    .map_err(|_| CodecError::InvalidEncoding("invalid decimal hash key"))?
+                    .map_err(|_| CodecError::DecimalOutOfRange)?
                     .0,
             )),
         ),
@@ -338,7 +350,7 @@ fn hash_datum_payload<'a>(
         (FieldTypeCode::Bit, Datum::Bit(value))
         | (FieldTypeCode::Bit, Datum::BinaryLiteral(value)) => (
             UVARINT_FLAG,
-            Word(binary_literal_to_u64(value)?.to_le_bytes()),
+            Word(crate::datum::binary_literal_uint(value)?.to_le_bytes()),
         ),
         (FieldTypeCode::Json, Datum::Json(value)) => (
             JSON_FLAG,
@@ -351,7 +363,9 @@ fn hash_datum_payload<'a>(
         (FieldTypeCode::VectorFloat32, Datum::VectorFloat32(value)) => {
             (VECTOR_FLOAT32_FLAG, Bytes(Cow::Owned(value.serialize())))
         }
-        (FieldTypeCode::Null, _) => (NIL_FLAG, Bytes(Cow::Borrowed(&[]))),
+        (FieldTypeCode::Null, _) => {
+            return Err(CodecError::UnsupportedEncodeType(FieldTypeCode::Null.mysql_type()))
+        }
         _ => {
             return Err(CodecError::InvalidEncoding(
                 "datum and field type do not match",
@@ -480,7 +494,7 @@ pub fn append_hash_group_key_in_timezone<TZ: TimeZone + 'static>(
         }
         (EvalType::Int, Datum::Bit(value) | Datum::BinaryLiteral(value)) => {
             output.push(VARINT_FLAG);
-            encode_varint(output, binary_literal_to_u64(value)? as i64);
+            encode_varint(output, crate::datum::binary_literal_uint(value)? as i64);
         }
         (EvalType::Real, Datum::Real(value) | Datum::Float32(value)) => {
             output.push(FLOAT_FLAG);
@@ -567,6 +581,8 @@ pub fn hash_column(
         let value = row
             .get(column_index)
             .ok_or(CodecError::InvalidEncoding("hash column index"))?;
+        // A column of type NULL is NULL in every row here, whatever it holds.
+        let value = if field_type.code() == FieldTypeCode::Null { &Datum::Null } else { value };
         if value.is_null() {
             is_null[row_index] = !ignore_null;
         }
@@ -606,14 +622,14 @@ pub fn serialize_keys(
             let value = row
                 .get(column_index)
                 .ok_or(CodecError::InvalidEncoding("serialize column index"))?;
-            // Go's `TypeNull` column is null for every row, even when the
-            // row-backed representation carries a non-NULL placeholder
-            // datum. Mark it before serializing so an empty NULL key cannot
-            // collide with an empty byte key in hash join v2.
-            if field_type.code() == FieldTypeCode::Null || value.is_null() {
+            if value.is_null() {
                 nulls[row_index] = true;
                 keys[row_index].clear();
                 break;
+            }
+            // Go serializes nothing for a cell of a `TypeNull` column.
+            if field_type.code() == FieldTypeCode::Null {
+                continue;
             }
             let (_, bytes) = encode_hash_datum(value, field_type)?;
             match (field_type.code(), mode) {
@@ -1050,13 +1066,4 @@ pub fn decode_one_typed_in_timezone<'a, TZ: TimeZone>(
         (_, value) => value,
     };
     Ok((remain, value))
-}
-
-fn binary_literal_to_u64(value: &BinaryLiteral) -> Result<u64, CodecError> {
-    match value.to_int() {
-        tidb_datatype::BinaryLiteralIntOutcome::Exact(value) => Ok(value),
-        tidb_datatype::BinaryLiteralIntOutcome::Truncated { .. } => {
-            Err(CodecError::InvalidEncoding("binary literal exceeds uint64"))
-        }
-    }
 }

@@ -18,68 +18,7 @@
 //! logarithmic time. Snapshots are returned best-to-worst without mutating the
 //! heap.
 
-/// An unexported binary heap that keeps the worst item (smallest per `cmp`) at
-/// the root, backing [`BoundedMinHeap`].
-struct InternalHeap<T, F> {
-    cmp: F,
-    items: Vec<T>,
-}
-
-impl<T, F: Fn(&T, &T) -> isize> InternalHeap<T, F> {
-    fn less(&self, i: usize, j: usize) -> bool {
-        (self.cmp)(&self.items[i], &self.items[j]) < 0
-    }
-
-    /// Sifts the element at `j` up towards the root.
-    fn up(&mut self, mut j: usize) {
-        while j > 0 {
-            let parent = (j - 1) / 2;
-            if !self.less(j, parent) {
-                break;
-            }
-            self.items.swap(j, parent);
-            j = parent;
-        }
-    }
-
-    /// Sifts the element at `i0` down; returns whether it moved.
-    fn down(&mut self, i0: usize, n: usize) -> bool {
-        let mut i = i0;
-        loop {
-            let j1 = 2 * i + 1;
-            if j1 >= n {
-                break;
-            }
-            // Pick the smaller of the two children (left by default).
-            let mut j = j1;
-            let j2 = j1 + 1;
-            if j2 < n && self.less(j2, j1) {
-                j = j2;
-            }
-            if !self.less(j, i) {
-                break;
-            }
-            self.items.swap(i, j);
-            i = j;
-        }
-        i > i0
-    }
-
-    /// Equivalent of `heap.Push`: append then sift up.
-    fn push(&mut self, item: T) {
-        self.items.push(item);
-        self.up(self.items.len() - 1);
-    }
-
-    /// Equivalent of `heap.Fix`: re-establish the heap invariant after the item
-    /// at `i` changed.
-    fn fix(&mut self, i: usize) {
-        let n = self.items.len();
-        if !self.down(i, n) {
-            self.up(i);
-        }
-    }
-}
+use tidb_goruntime::go_heap;
 
 /// Maintains the best `max_size` items efficiently using an internal min-heap.
 ///
@@ -87,7 +26,8 @@ impl<T, F: Fn(&T, &T) -> isize> InternalHeap<T, F> {
 /// root of the internal heap is always the worst item, making it easy to remove
 /// when a better item arrives.
 pub struct BoundedMinHeap<T, F> {
-    data: InternalHeap<T, F>,
+    cmp: F,
+    items: Vec<T>,
     max_size: isize,
 }
 
@@ -99,17 +39,15 @@ impl<T, F: Fn(&T, &T) -> isize> BoundedMinHeap<T, F> {
         let cmp_func = cmp_func.expect("comparison function cannot be nil");
         assert!(max_size >= 0, "maxSize cannot be negative");
         Self {
-            data: InternalHeap {
-                cmp: cmp_func,
-                items: Vec::with_capacity(max_size as usize),
-            },
+            cmp: cmp_func,
+            items: Vec::with_capacity(max_size as usize),
             max_size,
         }
     }
 
     /// Returns the number of items in the heap.
     pub fn len(&self) -> usize {
-        self.data.items.len()
+        self.items.len()
     }
 
     /// Adds an item to the bounded min-heap. If the heap is full and the new
@@ -120,18 +58,18 @@ impl<T, F: Fn(&T, &T) -> isize> BoundedMinHeap<T, F> {
             return;
         }
 
-        if self.data.items.len() < self.max_size as usize {
+        if self.items.len() < self.max_size as usize {
             // Heap not full, just add the item.
-            self.data.push(item);
+            go_heap::push(&mut self.items, item, &mut |a, b| (self.cmp)(a, b) < 0);
             return;
         }
 
         // Heap is full; check if the new item is better than the worst (root of
         // the min-heap).
-        if (self.data.cmp)(&item, &self.data.items[0]) > 0 {
+        if (self.cmp)(&item, &self.items[0]) > 0 {
             // New item is better, replace the worst.
-            self.data.items[0] = item;
-            self.data.fix(0);
+            self.items[0] = item;
+            go_heap::fix(&mut self.items, 0, &mut |a, b| (self.cmp)(a, b) < 0);
         }
     }
 
@@ -141,15 +79,15 @@ impl<T, F: Fn(&T, &T) -> isize> BoundedMinHeap<T, F> {
         T: Clone,
     {
         // Copy items to avoid modifying the heap, then sort best-to-worst.
-        let mut result = self.data.items.clone();
-        Self::sort_best_first(&mut result, &self.data.cmp);
+        let mut result = self.items.clone();
+        Self::sort_best_first(&mut result, &self.cmp);
         result
     }
 
     /// Consumes the heap and returns its items in best-to-worst order.
     pub fn into_sorted_slice(mut self) -> Vec<T> {
-        Self::sort_best_first(&mut self.data.items, &self.data.cmp);
-        self.data.items
+        Self::sort_best_first(&mut self.items, &self.cmp);
+        self.items
     }
 
     fn sort_best_first(items: &mut [T], cmp: &F) {

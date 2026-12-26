@@ -11,12 +11,12 @@ description = "Go's net/http client on the goroutine runtime: HTTP/1.1 over the 
 workspace = true
 
 [dependencies]
-base64.workspace = true
 bytes.workspace = true
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+percent-encoding = "2"
 rustls.workspace = true
 rustls-pemfile.workspace = true
 rustls-platform-verifier = { version = "0.6", default-features = false }

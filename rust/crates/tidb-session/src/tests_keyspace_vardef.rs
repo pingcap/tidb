@@ -215,7 +215,7 @@ fn set_resource_group_follows_the_keyspace_strict_mode() {
         let mut admin = store.new_session().unwrap();
         admin.run("create user if not exists 'u'@'%'").unwrap();
         let mut user = store.new_session().unwrap();
-        user.set_user("u@%".to_owned(), "u@127.0.0.1".to_owned());
+        user.set_user(tidb_parser::auth::UserIdentity::authenticated("u", "127.0.0.1", "u", "%"));
         user.run("set resource group default")
             .map(drop)
             .map_err(|error| error.to_mysql_error().code)

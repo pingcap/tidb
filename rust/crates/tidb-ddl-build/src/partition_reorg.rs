@@ -63,6 +63,8 @@ impl KvTablePartitionReorg for TableCommon {
         let mut records: Vec<(Vec<u8>, TableHandle, Vec<Datum>, Vec<u8>)> = Vec::new();
         let mut task_done = false;
         {
+            let mut slow =
+                crate::backfilling::SlowIteration::start("iterateSnapshotKeys in reorgPartitionWorker fetchRowColVals");
             let mut iter = store.iter(
                 Some(&Key::from_bytes(start.to_vec())),
                 Some(&Key::from_bytes(end.to_vec())),
@@ -72,6 +74,7 @@ impl KvTablePartitionReorg for TableCommon {
                     task_done = true;
                     break;
                 }
+                slow.next();
                 if records.len() >= batch_count {
                     break;
                 }

@@ -199,7 +199,7 @@ pub fn data_for_tikv_store_status(
         )));
     };
     let stores_stat =
-        store_helper::block_on_pd(client.get_stores()).map_err(|error| plain_error(&error))?;
+        tidb_kv::driver::tikv_store::block_on_pd(client.get_stores()).map_err(|error| plain_error(&error))?;
     tikv_store_status_rows_from(&stores_stat, sem_redacts).map_err(|error| plain_error(&error))
 }
 
@@ -322,7 +322,7 @@ pub fn fetch_show_placement_labels(
 ) -> Result<Vec<Vec<Datum>>, String> {
     let client = store_helper::try_get_pdhttp_client(store)
         .ok_or_else(|| PD_HTTP_CLIENT_UNAVAILABLE.to_owned())?;
-    let stores_stat = store_helper::block_on_pd(client.get_stores())?;
+    let stores_stat = tidb_kv::driver::tikv_store::block_on_pd(client.get_stores())?;
     let mut builder = ShowPlacementLabelsResultBuilder::default();
     for row in tikv_store_status_rows_from(&stores_stat, false)? {
         if let Some(Datum::Json(bj)) = row.get(4) {
@@ -364,7 +364,7 @@ pub fn tikv_region_peers_rows(
         // them; `store_map` filters out the peers on other stores.
         store_map.insert(*store_id as i64);
         let store_regions_info =
-            store_helper::block_on_pd(client.get_regions_by_store_id(*store_id))
+            tidb_kv::driver::tikv_store::block_on_pd(client.get_regions_by_store_id(*store_id))
                 .map_err(|error| plain_error(&error))?;
         for region_info in store_regions_info.regions {
             // `region_map` removes duplicate regions.
@@ -389,7 +389,7 @@ pub fn tikv_region_peers_rows(
             // With store IDs the target region came from them; otherwise it
             // is fetched from PD.
             None if extractor.store_ids.is_empty() => regions_info.push(
-                store_helper::block_on_pd(client.get_region_by_id(*region_id))
+                tidb_kv::driver::tikv_store::block_on_pd(client.get_region_by_id(*region_id))
                     .map_err(|error| plain_error(&error))?,
             ),
             None => {}
@@ -693,7 +693,7 @@ pub fn tidb_hot_regions_history_rows(
             let mut request = request.clone();
             request.hot_region_types = vec![typ.clone()];
             let result = match &client {
-                Some(client) => store_helper::block_on_pd(
+                Some(client) => tidb_kv::driver::tikv_store::block_on_pd(
                     client
                         .with_target_url(format!("{scheme}://{address}"))
                         .get_history_hot_regions(&request),
@@ -852,13 +852,17 @@ pub fn table_storage_stats_rows(
     let Some(client) = store_helper::try_get_pdhttp_client(store) else {
         return Err(plain_error("pd unavailable"));
     };
-    let codec = store_helper::RegionCodec::of(store).map_err(|error| plain_error(&error))?;
     let mut rows = Vec::new();
     for (db, tbl) in initial_tables {
         let tbl_ids =
             std::iter::once(tbl.id).chain(tbl.partitions.iter().map(|partition| partition.id));
         for table_id in tbl_ids {
-            let stats = store_helper::get_pd_region_stats(&client, &codec, table_id)
+            let stats = tidb_kv::driver::tikv_store::block_on_pd(store_helper::get_pd_region_stats(
+                &client,
+                store.keyspace(),
+                table_id,
+                false,
+            ))
                 .map_err(|error| plain_error(&error))?;
             let peer_count = stats.store_peer_count.values().sum::<i64>();
             rows.push(vec![
@@ -905,14 +909,33 @@ pub fn set_data_for_pseudo_profiling(profiling: bool) -> Vec<Vec<Datum>> {
     ]]
 }
 
-/// Go `setDataForKeyspaceMeta` for a store without keyspace meta: one row of
-/// an empty name and ID and Go's zero `BinaryJSON` config.
-pub fn set_data_for_keyspace_meta() -> Vec<Vec<Datum>> {
-    vec![vec![
-        text(""),
-        text(""),
-        Datum::Json(tidb_datatype::BinaryJSON::zero()),
-    ]]
+/// Go `setDataForKeyspaceMeta`: one row of the store's keyspace name, ID and
+/// config; an empty name and ID for a store without keyspace meta, and Go's
+/// zero `BinaryJSON` for an empty config.
+pub fn set_data_for_keyspace_meta(
+    meta: Option<&tikv_client::proto::keyspacepb::KeyspaceMeta>,
+) -> Result<Vec<Vec<Datum>>, DriverError> {
+    use tikv_client::proto::keyspacepb::keyspace_meta::Keyspace;
+    let unknown = |error: String| DriverError::Mysql(crate::MysqlError::unknown(error));
+    let mut keyspace_name = "";
+    let mut keyspace_id = String::new();
+    let mut keyspace_cfg = tidb_datatype::BinaryJSON::zero();
+    if let Some(meta) = meta {
+        keyspace_name = &meta.name;
+        let id = match meta.keyspace {
+            Some(Keyspace::Id(id)) => id,
+            _ => 0,
+        };
+        keyspace_id = id.to_string();
+        if !meta.config.is_empty() {
+            // Go `json.Marshal` writes a map's keys in order.
+            let config: std::collections::BTreeMap<_, _> = meta.config.iter().collect();
+            let config = serde_json::to_string(&config).map_err(|error| unknown(error.to_string()))?;
+            keyspace_cfg =
+                tidb_datatype::BinaryJSON::parse(&config).map_err(|error| unknown(format!("{error:?}")))?;
+        }
+    }
+    Ok(vec![vec![text(keyspace_name), text(&keyspace_id), Datum::Json(keyspace_cfg)]])
 }
 
 /// Go `setDataFromPlacementPolicies`: every placement policy, a `FOLLOWERS`
@@ -955,6 +978,23 @@ pub fn set_data_from_placement_policies(catalog: &SessionExtendedInfoSchema) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go `setDataForKeyspaceMeta`: the store codec's keyspace, blank for a
+    /// store without one.
+    #[test]
+    fn keyspace_meta_row_is_the_codecs_keyspace() {
+        let shown = |meta| -> Vec<String> {
+            set_data_for_keyspace_meta(meta).unwrap().remove(0).iter().map(|d| d.sql_string().unwrap().to_string()).collect()
+        };
+        let meta = tikv_client::proto::keyspacepb::KeyspaceMeta {
+            name: "ks1".to_owned(),
+            keyspace: Some(tikv_client::proto::keyspacepb::keyspace_meta::Keyspace::Id(7)),
+            config: [("b", "2"), ("a", "1")].map(|(k, v)| (k.to_owned(), v.to_owned())).into(),
+            ..Default::default()
+        };
+        assert_eq!(shown(Some(&meta)), ["ks1", "7", r#"{"a": "1", "b": "2"}"#]);
+        assert_eq!(shown(None)[..2], ["", ""]);
+    }
 
     fn pd_time(text: &str) -> pd_http::Time {
         serde_json::from_value(serde_json::Value::String(text.to_owned())).unwrap()
@@ -1335,7 +1375,7 @@ impl crate::mem_table_retrieval::MemTableRetriever for InformationSchemaRetrieve
         } else {
             catalog
         };
-        Ok(crate::infoschema_reader::table_rows(&read.table_name, catalog, &self.visibility, ctx)
+        Ok(crate::infoschema_reader::table_rows(&read.table_name, catalog, &self.visibility, ctx)?
             .unwrap_or_default())
     }
 }
@@ -1407,7 +1447,7 @@ impl crate::mem_table_retrieval::MemTableRetriever for CatalogTablesRetriever {
             return Ok(set_data_from_placement_policies(catalog));
         }
         if table.go_lower_eq("KEYSPACE_META") {
-            return Ok(set_data_for_keyspace_meta());
+            return set_data_for_keyspace_meta(store.keyspace_meta());
         }
         if table.go_lower_eq("TIDB_HOT_REGIONS") {
             return set_data_for_tidb_hot_regions(catalog, store.as_ref());
@@ -1490,8 +1530,8 @@ pub fn all_schemas(catalog: &tidb_infoschema::SessionExtendedInfoSchema) -> Vec<
                     is_common_handle: !table.common_handle_offsets().is_empty(),
                 },
                 tidb_infoschema::TableEntry::View(view) => store_helper::HelperTable {
-                    id: view.id,
-                    name: view.name.clone(),
+                    id: view.read().id,
+                    name: view.read().name.original().to_owned(),
                     partitions: Vec::new(),
                     indices: Vec::new(),
                     is_common_handle: false,

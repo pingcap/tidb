@@ -39,8 +39,11 @@ go_answers! { "plan_answers_go.txt":
     constant_join_conditions,
     cost_formulas,
     delete_from_an_alias,
+    explain_import_into,
     failed_statements_and_their_warnings,
+    generated_target_column_ids,
     hash_join_costs,
+    hash_join_left_condition_text,
     index_merge_costs,
     index_merge_of_a_partial_index,
     isolation_read_names_the_alias,
@@ -58,13 +61,38 @@ go_answers! { "plan_answers_go.txt":
     sixty_three_conditions_on_an_analyzed_table,
     truncate_of_a_null_supplied_scale,
     user_variables_in_point_plans,
+    mv_index_single_point_range,
+    union_index_merge_rows_are_capped,
+    locking_reads_on_a_key_prefix,
+    ordered_index_merge_with_root_filters,
+    reversed_expressions_over_a_nullable_column,
+    recommend_index_refuses_parameter_markers,
+    alternative_plans_evaluate_once,
+    semi_join_rewrite_keeps_outer_rows,
+    like_fallback_search_strings,
+    union_merge_row_counts,
+    /// Go `TestCorrelateNotIn`.
+    correlate_not_in,
+    /// Go `TestCorrelateNotInOuterAggregation`.
+    correlate_not_in_outer_aggregation,
+    /// Go `TestCorrelateInVolatileSubquery`.
+    correlate_in_volatile_subquery,
+    /// Go `TestCorrelateNotInEligibility`.
+    correlate_not_in_eligibility,
+    /// Go `TestCorrelateInOuterAggregation`.
+    correlate_in_outer_aggregation,
+    /// Go `TestCorrelateInOrIn`.
+    correlate_in_or_in,
+    /// Go `r/planner/funcdep/only_full_group_by.result`, issue 74836.
+    parenthesised_group_by,
 }
 
 /// Go `GetStatsTable` counts each table a statement plans from without
-/// statistics (counts read from Go master's `/metrics`).
+/// statistics (counts read from Go master's `/metrics`). The counter is the
+/// process's: NextGen's task loop, whose own queries it counts too, is off.
 #[test]
 fn pseudo_estimates_are_counted() {
-    let (stack, _users) = cop_backed_stack();
+    let (stack, _users) = dxf_cop_backed_stack();
     let mut tk = session(&stack, 911);
     exec_all(&mut tk, &[
         "create table t(id int primary key, a int, b int)",

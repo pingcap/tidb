@@ -19,9 +19,6 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[cfg(target_pointer_width = "64")]
-use super::random::Wyrand;
-
 const FALLBACK_INCREMENT: u64 = 0xa076_1d64_78bd_642f;
 static FALLBACK_SEED: AtomicU64 = AtomicU64::new(0xe703_7ed1_a0b4_28db);
 
@@ -31,6 +28,34 @@ thread_local! {
 
 #[cfg(target_pointer_width = "64")]
 type RuntimeRandom = Wyrand;
+
+#[cfg(target_pointer_width = "64")]
+const WYRAND_INCREMENT: u64 = 0xa076_1d64_78bd_642f;
+#[cfg(target_pointer_width = "64")]
+const WYRAND_XOR: u64 = 0xe703_7ed1_a0b4_28db;
+
+/// Go `runtime.cheaprand`'s generator, wyrand.
+#[cfg(target_pointer_width = "64")]
+#[derive(Clone, Copy)]
+struct Wyrand(u64);
+
+#[cfg(target_pointer_width = "64")]
+impl Wyrand {
+    const fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(WYRAND_INCREMENT);
+        wymix(self.0, self.0 ^ WYRAND_XOR)
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const fn wymix(a: u64, b: u64) -> u64 {
+    let product = (a as u128) * (b as u128);
+    (product as u64) ^ ((product >> 64) as u64)
+}
 
 #[cfg(target_pointer_width = "32")]
 #[derive(Clone, Copy)]

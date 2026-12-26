@@ -148,7 +148,6 @@ impl TestKit {
             }
             return Ok(first.expect("at least one statement"));
         }
-        commits_land_before_analyze(&self.session, sql);
         let result = self.session.run(sql).map_err(|error| error.to_mysql_error());
         self.affected_rows = match &result {
             Ok(StmtResult::Affected(rows)) => *rows,
@@ -225,7 +224,7 @@ impl TestKit {
             .prepared_statements
             .get(name)
             .unwrap_or_else(|| panic!("prepared statement {name} not found"));
-        (prepared.snapshot_ts_evaluator, prepared.schema_version)
+        (prepared.ast.snapshot_ts_evaluator(), prepared.ast.schema_version())
     }
 
     /// Go `tk.Session().DropPreparedStmt(stmtID)`.
@@ -736,6 +735,18 @@ pub fn update_global_config(
     }
 }
 
+/// The status port of a server that is not running: a session made under this
+/// guard finds no server in the cluster tables. A real one may be serving the
+/// default port of the test's machine.
+#[must_use]
+pub fn no_status_server() -> ConfigGuard {
+    let unserved = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("a free port")
+        .port();
+    update_global_config(|config| config.status.status_port = unserved.into())
+}
+
 /// The process-wide serial lock alone, for a serial test that mutates
 /// process-wide state other than the config (a `SET GLOBAL` of a sysvar Go
 /// keeps in a process atomic).
@@ -878,9 +889,9 @@ pub fn go_arg(value: impl GoArg) -> tidb_param::PreparedValue {
 
 /// Go `strconv.Atoi(s)`: `(value, err)`.
 pub fn go_atoi(text: &str) -> (i64, Option<String>) {
-    match text.parse::<i64>() {
+    match tidb_go_strconv::atoi(text) {
         Ok(value) => (value, None),
-        Err(error) => (0, Some(format!("strconv.Atoi: parsing {text:?}: {error}"))),
+        Err((value, error)) => (value, Some(error.to_string())),
     }
 }
 

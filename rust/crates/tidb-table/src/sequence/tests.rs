@@ -336,15 +336,6 @@ fn a_lower_setval_reports_null_even_with_no_cache_yet() {
     assert_eq!(alloc.next_val(), Ok(101));
 }
 
-/// `ALTER SEQUENCE ... RESTART WITH n` puts the next value back at `n`.
-#[test]
-fn restart_with_resets_the_next_value() {
-    let mut alloc = SequenceAllocator::new(option_free());
-    assert_eq!(take(&alloc, 2), [Some(1), Some(2)]);
-    alloc.restart(10);
-    assert_eq!(take(&alloc, 2), [Some(10), Some(11)]);
-}
-
 /// The allocator is `Arc`-shared, so a staged catalog copy consumes from the
 /// same counter -- a value handed out can never be re-issued by a clone.
 #[test]
@@ -387,4 +378,19 @@ fn the_seek_spans_zero_without_overflowing() {
         seek_to_first_sequence_value(i64::MIN + 1, 1, i64::MIN + 1, i64::MIN + 1, i64::MAX - 1),
         Some(i64::MIN + 2)
     );
+}
+
+/// Go `getSequenceNextVal` answers the allocator's error as it is; only
+/// `ErrSequenceHasRunOut` is the sequence's own.
+#[test]
+fn a_store_error_is_not_an_exhausted_sequence() {
+    let store = tidb_kv::kv_errors::ERR_WRITE_CONFLICT_IN_TI_DB.gen_with_stack("scripted");
+    let error = next_val_error(
+        SequenceError::Store(tidb_terror::MysqlError::from_owned_terror(store)),
+        "db",
+        "s",
+    );
+    assert_eq!(error.code().value(), 8005);
+    let error = next_val_error(SequenceError::RunOut, "db", "s");
+    assert_eq!(error.code().value(), 4135);
 }

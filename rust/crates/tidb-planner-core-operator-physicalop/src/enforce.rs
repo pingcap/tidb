@@ -83,7 +83,7 @@ impl MppTask {
                 })
             {
                 session.raise_mpp_warning(
-                    "MPP mode may be blocked because when `new_collation_enabled` is true, HashJoin or HashAgg with string key is not supported now.",
+                    format_args!("MPP mode may be blocked because when `new_collation_enabled` is true, HashJoin or HashAgg with string key is not supported now."),
                 );
                 return Ok(Box::new(MppTask::default()));
             }
@@ -201,7 +201,7 @@ pub fn enforce_property_in(
         if !prop.is_sort_item_all_for_partition() {
             if let Some(sink) = mpp_warning_sink {
                 sink.raise_mpp_warning(
-                    "MPP mode may be blocked because operator `Sort` is not supported now.",
+                    format_args!("MPP mode may be blocked because operator `Sort` is not supported now."),
                 );
             }
             return Ok(Task::invalid_task());
@@ -233,25 +233,18 @@ pub fn enforce_property_in(
     let child = task
         .plan()
         .ok_or_else(|| PlanError::internal("EnforceProperty: the task has no plan to sort"))?;
-    let mut base = BasePhysicalPlan::new(allocator, "Sort", child.query_block_offset());
-    base.base.set_stats_shared(child.stats_shared().cloned());
-    base.set_children_req_props(vec![Some(sort_req_prop)]);
-    // Go's `prop.SortItems` hold the complete `*expression.Column`, so the
-    // executor can compile a `keyCmpFunc` from `col.GetType()`. This port
-    // reduces a `SortItem` to a `UniqueID` while matching properties, so the
-    // typed column has to be recovered from the child schema here, where the
-    // Sort is materialized. Without it the executor sees a `Column` whose
-    // `ret_type` is `None` and cannot build the compare function.
+    let base = BasePhysicalPlan::init(
+        allocator,
+        "Sort",
+        child.query_block_offset(),
+        child.stats_shared().cloned(),
+        vec![Some(sort_req_prop)],
+    );
     let by_items = prop
         .sort_items
         .iter()
         .flat_map(|item| {
-            let column = child
-                .schema()
-                .and_then(|schema| schema.retrieve_column(&item.col))
-                .cloned()
-                .unwrap_or_else(|| item.col.clone());
-            let column = tidb_expr::expression::Expression::Column(column);
+            let column = tidb_expr::expression::Expression::Column(item.col.clone());
             // A Sort knows only the default NULL order: a NULLs-high item is
             // written as `ISNULL(col), col`.
             let is_null = item.nulls_high.then(|| {
@@ -298,7 +291,7 @@ impl MppWarningSink for tidb_sessionctx::StmtContext {
         self
     }
 
-    fn raise_mpp_warning(&self, message: &str) {
+    fn raise_mpp_warning(&self, message: std::fmt::Arguments<'_>) {
         tidb_sessionctx::StmtContext::raise_warning_when_mpp_enforced(self, message);
     }
 
@@ -421,8 +414,8 @@ mod tests {
                 &tidb_exprctx::NoColumns
             }
 
-            fn raise_mpp_warning(&self, message: &str) {
-                self.warnings.borrow_mut().push(message.to_owned());
+            fn raise_mpp_warning(&self, message: std::fmt::Arguments<'_>) {
+                self.warnings.borrow_mut().push(message.to_string());
             }
             fn set_hint_warning(&self, _message: &str) {}
             fn has_warning(&self, _message: &str) -> bool {
@@ -504,7 +497,7 @@ pub trait MppWarningSink: PushDownWarningSink {
     fn get_expr_ctx(&self) -> &dyn tidb_exprctx::Columns;
 
     /// Raises one source-shaped MPP refusal warning when enforcement is on.
-    fn raise_mpp_warning(&self, message: &str);
+    fn raise_mpp_warning(&self, message: std::fmt::Arguments<'_>);
 
     /// Go `StatementContext.SetHintWarning`: a planner `ErrInternal` hint warning.
     fn set_hint_warning(&self, message: &str);

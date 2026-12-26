@@ -702,9 +702,14 @@ impl<'a> Lexer<'a> {
                 }
             }
             let body = self.scan_var_body();
+            if body == Some(false) && self.r.eof() {
+                // Go's token is the byte that follows, and `peek` answers 0,
+                // the parser's end of input, at the end of the text.
+                return (TokenKind::Eof, start, self.r.offset());
+            }
             if body.is_none() || !body.unwrap_or(false) {
-                // `@@` and `@@global.` without a name are invalid in the Go
-                // scanner; a malformed quoted body is invalid as well.
+                // `@@` and `@@global.` without a name fit no statement; a
+                // malformed quoted body is Go's `invalid`.
                 return (TokenKind::Invalid, start, self.r.offset());
             }
             return (TokenKind::UserVar, start, self.r.offset());
@@ -1104,13 +1109,12 @@ impl<'a> Lexer<'a> {
                 return (TokenKind::Op, start, self.r.offset());
             }
         }
-        let kind = if is_single_operator(self.r.peek()) {
-            TokenKind::Op
-        } else {
-            TokenKind::Invalid
-        };
+        // Go's `scan` does not step over a byte that starts no token.
+        if !is_single_operator(self.r.peek()) {
+            return (TokenKind::Invalid, start, start);
+        }
         self.r.inc();
-        (kind, start, self.r.offset())
+        (TokenKind::Op, start, self.r.offset())
     }
 }
 
@@ -1299,7 +1303,7 @@ pub fn keyword_lookup(word: &str) -> KeywordId {
 
 /// Go `scanQuotedIdent`'s buffer: the surrounding backticks stripped, a
 /// doubled backtick collapsed, and a client multibyte character copied whole.
-fn unquote_backticks(raw: &str, client: Encoding) -> Cow<'_, str> {
+pub fn unquote_backticks(raw: &str, client: Encoding) -> Cow<'_, str> {
     let inner = raw
         .strip_prefix('`')
         .and_then(|s| s.strip_suffix('`'))
@@ -1401,12 +1405,14 @@ fn find_string_special(input: &[u8], quote: u8, no_backslash_escapes: bool) -> O
 }
 
 /// The error of Go's `ParseHexStr` for the hexadecimal literal `text`: digits
-/// after `0X`, or an odd number of them in quotes.
+/// after `0X`, or an odd number of them in quotes. A text with another byte in
+/// the quotes, or without the closing one, is no such literal
+/// (`startWithXx`).
 pub fn malformed_hex(text: &str) -> Option<String> {
     if text.starts_with("0X") {
         return Some(format!("hex literal: invalid hexadecimal format {text}"));
     }
-    let digits = text.strip_prefix(['x', 'X'])?.trim_matches('\'').len();
+    let digits = text.strip_prefix(['x', 'X'])?.strip_prefix('\'')?.strip_suffix('\'')?.len();
     (digits % 2 != 0).then(|| format!("hex literal: invalid hexadecimal format, must even numbers, but {digits}"))
 }
 

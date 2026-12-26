@@ -14,15 +14,9 @@
 
 //! Domain services and helpers used by the Rust server and session owners.
 //!
-//! This crate is not complete Go `pkg/domain` parity; the structural findings
-//! register (`rust/docs/parity/current-audit/structural-findings.md`) lists
-//! its open integration and lifecycle gaps.
-//!
-//! Live configuration hooks belong to the session/server owners. The unused
-//! `DomainSysVarEnv` facade was retired. [`sysvar_cache`] retains shared cache
-//! behavior. [`topn_slow_query`] retains Go's heap, expiry and FIFO contracts;
-//! integrating them with the live session slow-query recorder remains open.
-//! Preserve the original Go cases alongside these retained algorithms.
+//! Go's `Domain` itself is `tidb-domain-core`; this crate holds the parts of
+//! `pkg/domain` that need no session: the system-variable cache, the top-N slow
+//! queries, plan replayer files, RU statistics, the schema checker and server IDs.
 
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]

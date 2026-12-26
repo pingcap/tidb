@@ -115,7 +115,7 @@ impl ClusterUpgrade {
         let all_servers_info = self.server_info.get_all_server_info()?;
         let owner_id = self
             .ddl_owner
-            .get_owner_id(&tidb_owner::Context::with_timeout(Duration::from_secs(3)))?;
+            .get_owner_id(&tidb_owner::Context::with_timeout(&tidb_owner::Context::background(), Duration::from_secs(3)).0)?;
 
         let mut all_versions_map: HashMap<String, (VersionInfo, usize)> = HashMap::new();
         let mut all_versions: Vec<VersionInfo> = Vec::with_capacity(all_servers_info.len());
@@ -173,7 +173,7 @@ pub fn cluster_upgrade_response(
     request: &str,
     upgrade: Option<&ClusterUpgrade>,
 ) -> Option<Result<Vec<String>, String>> {
-    let route = path.split_once('?').map_or(path, |(route, _)| route);
+    let route = &*crate::http_status::url_path(path);
     let op = route.strip_prefix("/upgrade/")?;
     if op.is_empty() || op.contains('/') {
         return None;

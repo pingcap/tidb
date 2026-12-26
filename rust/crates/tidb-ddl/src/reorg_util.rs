@@ -63,7 +63,9 @@ pub fn get_table_size_by_id<S: tikv_client::PdClient>(
             0
         });
         if size == 0 {
-            match get_pd_region_stats(store, &pd_cli, pid) {
+            let keyspace = store.store().keyspace();
+            let stats = tidb_store_helper::get_pd_region_stats(&pd_cli, keyspace, pid, false);
+            match tidb_kv::driver::tikv_store::block_on_pd(stats) {
                 Ok(stats) => total_size += stats.storage_size * MIB,
                 Err(error) => {
                     tidb_ddl_logutil::ddl_logger().warn(
@@ -90,7 +92,7 @@ fn estimate_table_size_by_id<S: tikv_client::PdClient>(
     let (mut start, end) = store.store().keyspace().encode_region_range(&sk, &ek);
     let mut total_size = 0;
     loop {
-        let region_infos = tidb_store_driver_txn::cluster_http::block_on_pd_http(
+        let region_infos = tidb_kv::driver::tikv_store::block_on_pd(
             pd_cli.get_regions_by_key_range(&tikv_client::pd_http::KeyRange::new(start.clone(), end.clone()), 128),
         )?;
         let Some(last) = region_infos.regions.last() else {
@@ -108,18 +110,4 @@ fn estimate_table_size_by_id<S: tikv_client::PdClient>(
         }
     }
     Ok(total_size)
-}
-
-/// Go `Helper.GetPDRegionStats(ctx, pid, false)`.
-fn get_pd_region_stats<S: tikv_client::PdClient>(
-    store: &tidb_kv::driver::tikv_store::TikvStore<S>,
-    pd_cli: &tikv_client::pd_http::Client,
-    pid: i64,
-) -> Result<tikv_client::pd_http::RegionStats, String> {
-    let start = tidb_tablecodec::table_key::gen_table_prefix(pid);
-    let end = tidb_kv::Key::from(start.clone()).prefix_next().into_bytes();
-    let (start, end) = store.store().keyspace().encode_region_range(&start, &end);
-    tidb_store_driver_txn::cluster_http::block_on_pd_http(
-        pd_cli.get_region_status_by_key_range(&tikv_client::pd_http::KeyRange::new(start, end), false),
-    )
 }

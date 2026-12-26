@@ -412,7 +412,7 @@ pub fn extract_key_exists_err_from_handle(key: &[u8], value: &[u8], tbl_info: &T
             str.truncate(col.length as usize);
         }
         if column.field_type.is_binary_string() || column.field_type.code() == FieldTypeCode::Bit {
-            str = fmt_non_ascii_printable_char_to_hex(&str);
+            str = tidb_stringutil::fmt_non_ascii_printable_char_to_hex(&str, str.len(), true).into_bytes();
         }
         value_str.push(str);
     }
@@ -478,17 +478,4 @@ fn build_rowcodec_col_info_for_index_columns(
             }
         })
         .collect()
-}
-
-/// Go `util.FmtNonASCIIPrintableCharToHex(str, len(str), true)`.
-fn fmt_non_ascii_printable_char_to_hex(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    for &byte in bytes {
-        if (0x20..=0x7e).contains(&byte) {
-            out.push(byte);
-        } else {
-            out.extend_from_slice(format!("\\x{byte:02X}").as_bytes());
-        }
-    }
-    out
 }

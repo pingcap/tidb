@@ -72,10 +72,6 @@ impl CheckIndexRangeExec {
         &self,
         statement: &tidb_distsql::remote_scan::PushdownStatementContext,
     ) -> Result<PreparedTableReadDag, ExecError> {
-        let (time_zone_name, time_zone_offset) = statement.location.dag_zone();
-        let output_offsets = (0..self.meta.schema().columns.len())
-            .map(|i| u32::try_from(i).expect("an output offset fits u32"))
-            .collect();
         let mut exec_pb = self.construct_index_scan_pb();
         if let Some(idx_scan) = exec_pb.idx_scan.as_mut() {
             tidb_table::tables::scan_from_infos::set_pb_columns_default_value(
@@ -86,18 +82,8 @@ impl CheckIndexRangeExec {
             )
             .map_err(ExecError::Mysql)?;
         }
-        // Go `distsql.SetEncodeType`.
-        let (encode_type, chunk_memory_layout) = crate::dag_request::encode_type_pb(tidb_distsql::EncodeType::Chunk);
-        let dag = tipb::DagRequest {
-            time_zone_name: Some(time_zone_name),
-            time_zone_offset: Some(time_zone_offset),
-            flags: Some(statement.push_down_flags),
-            output_offsets,
-            executors: vec![exec_pb],
-            encode_type: Some(encode_type as i32),
-            chunk_memory_layout,
-            ..tipb::DagRequest::default()
-        };
+        let width = self.meta.schema().columns.len();
+        let dag = crate::admin_index_exec::admin_dag(&self.ctx, statement, width, vec![exec_pb]);
         PreparedTableReadDag::new(&dag).map_err(|error| ExecError::Internal(error.into()))
     }
 

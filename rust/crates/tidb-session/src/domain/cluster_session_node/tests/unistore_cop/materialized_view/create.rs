@@ -608,6 +608,8 @@ fn test_create_materialized_view_pause_and_resume() {
 
 #[test]
 fn test_create_materialized_view_if_not_exists() {
+    // Go's test binaries leave `TiDBStrictIntegerDisplayWidth` off.
+    tidb_datatype::set_strict_integer_display_width(false);
     tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     // t.Run("existing")
     {

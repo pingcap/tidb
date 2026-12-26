@@ -36,7 +36,9 @@ use tidb_hack::go_to_lower;
 impl Session {
     /// Go `authenticateWithPlugin`: retain authorization callbacks only after a successful login.
     pub fn set_auth_plugin(&mut self, name: &str) {
-        self.vars.auth_plugin = name.to_owned();
+        if let Some(user) = &mut self.vars.user {
+            Arc::make_mut(user).auth_plugin = name.to_owned();
+        }
         let auth_plugin = tidb_extension::get_extensions()
             .expect("extensions setup before authentication")
             .and_then(|es| es.get_auth_plugins().remove(name))
@@ -182,11 +184,11 @@ impl Session {
     /// tables they read live), the active roles and the bypass flag, plus the
     /// [`PrivilegeExtras`] fields, whose setters drop them.
     pub(crate) fn statement_privilege_checks(&self) -> tidb_executor::stmt_ctx_build::StatementPrivilegeChecks {
-        let identity = self.vars.current_user.as_deref();
+        let identity = self.vars.user.as_ref();
         let roles = self.active_roles();
         let mut cached = self.privilege_extras.checks.write();
         if let Some(cached) = cached.as_ref().filter(|cached| {
-            cached.identity.as_deref() == identity
+            cached.identity.as_ref() == identity
                 && cached.bypassed == self.privilege_bypassed
                 && cached.roles == roles
                 && match (&cached.registry, &self.privileges) {
@@ -206,7 +208,7 @@ impl Session {
             session: enforced.map(session_privilege_check_over),
         };
         *cached = Some(CachedPrivilegeChecks {
-            identity: identity.map(str::to_owned),
+            identity: identity.cloned(),
             registry: self.privileges.clone(),
             roles: roles.to_vec(),
             bypassed: self.privilege_bypassed,
@@ -308,8 +310,7 @@ impl Session {
         tidb_executor::account_state::AccountState {
             privileges: self.privileges.clone(),
             privilege_bypassed: self.privilege_bypassed,
-            login_user: self.vars.login_user.as_deref().map(str::to_owned),
-            current_user: self.vars.current_user.as_deref().map(str::to_owned),
+            user: self.vars.user.clone(),
             active_roles: self.vars.active_roles.to_vec(),
             restricted_sql: self.restricted_sql_executor(),
         }
@@ -422,7 +423,7 @@ impl Session {
     pub fn require_statement_table_privileges(
         &self,
         stmt: &tidb_ast::Stmt,
-        table_names: Option<&[(String, String)]>,
+        table_names: Option<&[(tidb_ast::Name, tidb_ast::Name)]>,
     ) -> Result<(), DriverError> {
         self.require_table_privileges(stmt, table_names, false)
     }
@@ -441,7 +442,7 @@ impl Session {
     fn require_table_privileges(
         &self,
         stmt: &tidb_ast::Stmt,
-        table_names: Option<&[(String, String)]>,
+        table_names: Option<&[(tidb_ast::Name, tidb_ast::Name)]>,
         in_explain: bool,
     ) -> Result<(), DriverError> {
         // Go `CheckPrivilege` reads the visit infos of the statement
@@ -520,10 +521,12 @@ impl Session {
         stmt: &tidb_ast::Stmt,
         in_prepare_stmt: bool,
     ) -> Result<Vec<tidb_executor::table_privilege::TablePrivilegeRequest>, DriverError> {
-        let mut ctx = Self::with_unbound_params(self.statement_context_for_stmt(stmt, false), stmt);
+        let mut ctx = Self::with_unbound_params(self.statement_context_for_stmt(stmt, false), stmt)
+            .without_optimize_engine_removal();
         if in_prepare_stmt {
             ctx = ctx.with_truncate_level(tidb_exprctx::ErrorLevel::Ignore);
         }
+        let ctx = self.with_sub_query_privilege_check(ctx);
         let requests = self.collect_table_privileges_in(stmt, &ctx)?;
         if matches!(stmt, tidb_ast::Stmt::Dml(_)) {
             self.drain_eval_warnings(&ctx);
@@ -549,15 +552,74 @@ impl Session {
                         catalog,
                         &self.vars.current_db,
                         ctx,
+                        false,
                     )
                 })
             },
             |query| {
                 self.with_planning_catalog(|catalog| {
-                    tidb_executor::driver::query_visit_info(query, catalog, &self.vars.current_db, ctx)
+                    tidb_executor::driver::query_visit_info(query, catalog, &self.vars.current_db, ctx, false)
                 })
             },
             |stmt| self.statement_visit_infos(stmt, ctx),
+        )
+    }
+
+    /// Go `Explain.checkExplorePrivileges`: builds only the logical plan of
+    /// an explored statement in the caller's session and checks what it
+    /// reads. `db` is the database of its unqualified names.
+    pub(crate) fn check_explore_privileges(&mut self, stmt: &tidb_ast::Stmt, db: &str) -> Result<(), DriverError> {
+        // The pool cannot see the caller's local temporary tables, nor a
+        // historical schema. Resolve the same persistent objects that the
+        // pool will use, even for shadowed names.
+        let current_db = std::mem::replace(&mut self.vars.current_db, db.to_owned());
+        let local = std::mem::take(&mut self.local_temporary_tables);
+        let stale = self.txn_ctx.as_mut().and_then(|ctx| ctx.stale.take());
+        let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.check_explore_target(stmt)));
+        self.vars.current_db = current_db;
+        self.local_temporary_tables = local;
+        if let Some(ctx) = self.txn_ctx.as_mut() {
+            ctx.stale = stale;
+        }
+        checked.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
+    fn check_explore_target(&mut self, stmt: &tidb_ast::Stmt) -> Result<(), DriverError> {
+        // A stored binding may contain parameter markers.
+        let in_prepare = std::mem::replace(&mut self.in_prepare, true);
+        let mut stmt = stmt.clone();
+        let preprocessed = tidb_planner::preprocess::preprocess(&mut stmt, self);
+        self.in_prepare = in_prepare;
+        preprocessed.map_err(tidb_executor::driver::planner_error_to_driver)?;
+        self.deny_missing_tables_without_privileges(&stmt, None)?;
+        // Do not evaluate uncorrelated subqueries while collecting privileges.
+        let ctx = Self::with_unbound_params(self.statement_context_for_stmt(&stmt, false), &stmt)
+            .without_optimize_engine_removal()
+            .with_in_explain_stmt(true);
+        let requests = self.with_planning_catalog(|catalog| {
+            let current_db = &self.vars.current_db;
+            Ok(match &stmt {
+                tidb_ast::Stmt::Query(query) => {
+                    let visits = tidb_executor::driver::query_visit_info(query, catalog, current_db, &ctx, true)?;
+                    tidb_executor::table_privilege::query_requests(query, &visits)
+                }
+                tidb_ast::Stmt::Dml(dml) => tidb_executor::driver::dml_visit_info(dml, catalog, current_db, &ctx, true)?
+                    .iter()
+                    .map(tidb_executor::table_privilege::request_of_visit)
+                    .collect(),
+                _ => return Err(DriverError::unsupported("EXPLAIN EXPLORE of this statement")),
+            })
+        })?;
+        let Some((_, user, host)) = self.privilege_context() else {
+            return Ok(());
+        };
+        check_privilege_requests(
+            &requests,
+            user,
+            host,
+            |name, with_grant| self.has_dynamic_privilege(name, with_grant),
+            |database, table, privilege| self.has_scoped_privilege(database, table, privilege),
+            |_, _| false,
         )
     }
 
@@ -604,9 +666,13 @@ impl Session {
         // `PlanBuilder.Build` alone: the statement was preprocessed by the
         // `Compile` that called it ([`Self::preprocess_and_build`], or the
         // statement funnel's compile phase).
-        let ctx = self.statement_context_for_stmt(stmt, false);
-        let (plan, visits) = self.with_planning_catalog(|catalog| {
-            tidb_executor::driver::plan_statement(stmt, catalog, &self.vars.current_db, &ctx, self)
+        // Go's builder reaches the session's privilege manager itself
+        // (`checkSubQueryPrivilege`, before a subquery runs while planning).
+        let ctx = self.with_sub_query_privilege_check(self.statement_context_for_stmt(stmt, false));
+        let (plan, visits) = Self::retrieving_memory_tables_of(self, &ctx, |session| {
+            session.with_planning_catalog(|catalog| {
+                tidb_executor::driver::plan_statement(stmt, catalog, &session.vars.current_db, &ctx, *session)
+            })
         })?;
         let visits = tidb_planner::plan_builder::stmt_build::visit_info_4_priv_check(
             stmt,
@@ -841,7 +907,7 @@ impl Session {
     pub(crate) fn deny_missing_tables_without_privileges(
         &self,
         stmt: &tidb_ast::Stmt,
-        table_names: Option<&[(String, String)]>,
+        table_names: Option<&[(tidb_ast::Name, tidb_ast::Name)]>,
     ) -> Result<(), DriverError> {
         if self.privilege_context().is_none() {
             return Ok(());
@@ -850,7 +916,7 @@ impl Session {
             let catalog = self.lock_catalog()?;
             let mut ids = self.statement_handles.mdl_name_ids.borrow_mut();
             if names.iter().all(|(schema, table)| {
-                let schema = if schema.is_empty() { &self.vars.current_db } else { schema };
+                let schema = if schema.is_empty() { self.vars.current_db.as_str() } else { schema.as_str() };
                 ids.resolve(&catalog, schema, table).is_some()
             }) {
                 return Ok(());
@@ -1079,9 +1145,19 @@ impl Session {
         ctx: tidb_sessionctx::StmtContext,
         stmt: &Stmt,
     ) -> Result<tidb_sessionctx::StmtContext, DriverError> {
-        Ok(ctx
-            .with_plan_privilege_check_any(Some(self.plan_privilege_check_any()))
+        Ok(self
+            .with_sub_query_privilege_check(ctx)
             .with_protected_table_mode(self.protected_table_mode(stmt)?))
+    }
+
+    /// `ctx` for a build that is not itself checked (Go's PREPARE, a SET or a
+    /// DDL statement): the session's privilege manager, which Go
+    /// `checkSubQueryPrivilege` asks before a subquery runs.
+    pub(crate) fn with_sub_query_privilege_check(
+        &self,
+        ctx: tidb_sessionctx::StmtContext,
+    ) -> tidb_sessionctx::StmtContext {
+        ctx.with_plan_privilege_check_any(Some(self.plan_privilege_check_any()))
     }
 
     /// [`Self::plan_privilege_check`] as the statement context stores it,
@@ -1100,14 +1176,14 @@ impl Session {
             .statement_observation
             .as_ref()
             .map(|observation| Arc::clone(&observation.phases));
-        let identity = self.vars.current_user.as_deref();
+        let identity = self.vars.user.as_ref();
         let roles = self.active_roles();
         let mut cached = self
             .privilege_extras
             .plan_check
             .write();
         if let Some(cached) = cached.as_ref().filter(|cached| {
-            cached.identity.as_deref() == identity
+            cached.identity.as_ref() == identity
                 && cached.bypassed == self.privilege_bypassed
                 && cached.roles == roles
                 && match (&cached.registry, &self.privileges) {
@@ -1128,7 +1204,7 @@ impl Session {
         }
         let check = tidb_executor::table_privilege::plan_privilege_check_any(self.plan_privilege_check());
         *cached = Some(CachedPlanPrivilegeCheck {
-            identity: identity.map(str::to_owned),
+            identity: identity.cloned(),
             registry: self.privileges.clone(),
             roles: roles.to_vec(),
             bypassed: self.privilege_bypassed,
@@ -1257,11 +1333,7 @@ fn check_privilege_requests(
                     tidb_plannererrors::ERR_DBACCESS_DENIED.gen_with_stack_by_args(&[
                         user.into(),
                         host.into(),
-                        (request
-                            .database_in_error
-                            .clone()
-                            .unwrap_or_else(|| request.database.clone()))
-                        .into(),
+                        request.database_in_error.as_ref().unwrap_or(&request.database).as_str().into(),
                     ]),
                 )
             } else if request.table_named_in_error {
@@ -1276,7 +1348,7 @@ fn check_privilege_requests(
                                 command.into(),
                                 user.into(),
                                 host.into(),
-                                table.clone().into(),
+                                table.as_str().into(),
                             ]),
                     ),
                     None => DriverError::from(
@@ -1305,7 +1377,7 @@ fn check_privilege_requests(
 }
 
 impl Session {
-    /// The `user@host` this session authenticated as, as Go's
+    /// The account this session authenticated as, as Go's
     /// `AuthUsername`/`AuthHostname` pair. `None` for a session with no front
     /// end.
     #[must_use]
@@ -1318,9 +1390,8 @@ impl Session {
     /// Go sets `SessionVars.User` once the connection authenticates; a
     /// front end that has no user leaves it unset and the builtins answer
     /// NULL, which is what Go does for a session without one.
-    pub fn set_user(&mut self, current_user: String, login_user: String) {
-        self.vars.current_user = Some(current_user.into());
-        self.vars.login_user = Some(login_user.into());
+    pub fn set_user(&mut self, user: tidb_parser::auth::UserIdentity) {
+        self.vars.user = Some(Arc::new(user));
     }
 
     /// Grants or revokes this session's `PROCESS` privilege.
@@ -1558,12 +1629,10 @@ impl Session {
         self.vars.active_roles.as_slice()
     }
 
-    /// Splits the `CURRENT_USER()` identity (`user@host`) this session
-    /// authenticated as, for privilege-registry lookups. `None` for a
-    /// session with no front end.
+    /// The account this session authenticated as, for privilege-registry
+    /// lookups. `None` for a session with no front end.
     pub fn current_identity(&self) -> Option<(&str, &str)> {
-        let identity = self.vars.current_user.as_deref()?;
-        identity.split_once('@')
+        self.vars.user.as_deref().map(tidb_parser::auth::UserIdentity::auth_account)
     }
 
     /// Records the connection identifier `CONNECTION_ID()` reports, which Go
@@ -1876,9 +1945,7 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
     }
 
     fn auth_user(&self) -> Option<(String, String)> {
-        self.vars.current_user.as_ref().and_then(|identity| {
-            identity.split_once('@').map(|(user, host)| (user.to_owned(), host.to_owned()))
-        })
+        self.current_identity().map(|(user, host)| (user.to_owned(), host.to_owned()))
     }
 
     fn in_prepare(&self) -> bool {
@@ -2019,7 +2086,7 @@ impl PrivilegeExtras {
 
 /// The plan privilege check and the session inputs it captured.
 struct CachedPlanPrivilegeCheck {
-    identity: Option<String>,
+    identity: Option<Arc<tidb_parser::auth::UserIdentity>>,
     registry: Option<tidb_privilege::PrivilegeRegistry>,
     roles: Vec<tidb_privilege::Account>,
     bypassed: bool,
@@ -2029,7 +2096,7 @@ struct CachedPlanPrivilegeCheck {
 
 /// The statement privilege checks and the session inputs they captured.
 struct CachedPrivilegeChecks {
-    identity: Option<String>,
+    identity: Option<Arc<tidb_parser::auth::UserIdentity>>,
     registry: Option<tidb_privilege::PrivilegeRegistry>,
     roles: Vec<tidb_privilege::Account>,
     bypassed: bool,

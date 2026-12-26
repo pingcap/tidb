@@ -31,7 +31,7 @@ pub(crate) struct PerfSchemaRetriever {
     variables: tidb_executor::account_state::VariablesState,
     registry: Option<tidb_sessmgr::ProcessRegistry>,
     connection_id: u64,
-    login_user: Option<String>,
+    user: Option<Arc<tidb_parser::auth::UserIdentity>>,
     topology: Option<Arc<ClusterTopology>>,
 }
 
@@ -41,7 +41,7 @@ impl PerfSchemaRetriever {
             variables: session.variables_state(),
             registry: session.process.as_ref().map(|guard| guard.registry().clone()),
             connection_id: session.vars.connection_id.unwrap_or(0),
-            login_user: session.vars.login_user.as_deref().map(str::to_owned),
+            user: session.vars.user.clone(),
             topology: session.cluster_topology.clone(),
         }
     }
@@ -59,13 +59,11 @@ impl PerfSchemaContext for StatementPerfSchema<'_> {
     }
 
     fn user(&self) -> Option<(String, String)> {
-        let login = self.retriever.login_user.as_deref()?;
-        let (user, host) = login.rsplit_once('@')?;
-        Some((user.to_owned(), host.to_owned()))
+        self.retriever.user.as_deref().map(|user| (user.username.clone(), user.hostname.clone()))
     }
 
     fn login_string(&self) -> Option<String> {
-        self.retriever.login_user.clone()
+        self.retriever.user.as_deref().map(|user| user.login_string())
     }
 
     fn client_ip(&self) -> Option<String> {

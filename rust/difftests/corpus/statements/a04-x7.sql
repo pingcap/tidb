@@ -1,0 +1,12 @@
+create table t23(i int);
+create view w23 as select i, i+1 j from t23;
+desc w23;
+select column_name,column_type from information_schema.columns where table_name='w23' order by ordinal_position;
+alter table t23 modify i bigint;
+desc w23;
+create table t24(i int primary key, a bigint, k int, key(k));
+insert into t24 values(1,9223372036854775807,1);
+alter table t24 add column w bigint as (a+1) virtual;
+update t24 set k=5 where i=1;
+update t24 set k=5 where i>0;
+delete from t24 where i>0;

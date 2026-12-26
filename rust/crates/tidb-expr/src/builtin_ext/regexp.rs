@@ -34,10 +34,11 @@ use std::{
 use regex::Regex;
 
 use super::BuiltinFuncCache;
+use crate::arg_eval_type::eval_int;
 use crate::coerce::borrow_str_bytes;
 use crate::regexp::{
-    compile_regexp, find_ascii_folded, is_plain_regexp, pattern_text, PositionalRegexp,
-    RegexpMemorizedSig,
+    compile_regexp, err_regexp, find_ascii_folded, is_plain_regexp, pattern_text,
+    PositionalRegexp, RegexpMemorizedSig,
 };
 use tidb_goruntime::go_utf8_text;
 use crate::{Datum, EvalError};
@@ -118,19 +119,6 @@ pub(crate) fn dispatch_with_cache(
     }
 }
 
-fn integer(value: &Datum) -> Result<Option<i64>, EvalError> {
-    match value {
-        Datum::Null => Ok(None),
-        Datum::Int(value) => Ok(Some(*value)),
-        Datum::UInt(value) => i64::try_from(*value)
-            .map(Some)
-            .map_err(|_| EvalError::IntOverflow),
-        _ => Err(EvalError::Unsupported(
-            "regular-expression integer argument coercion",
-        )),
-    }
-}
-
 /// The string a pattern is matched against: the original bytes, and the text
 /// the matcher reads, which spells each byte that is not valid UTF-8 as
 /// U+FFFD.
@@ -172,7 +160,7 @@ impl<'a> Subject<'a> {
     /// `stringutil.TrimUtf8String` does, a character is as long as its first
     /// byte says.
     fn split_at(bytes: &'a [u8], pos: i64) -> Result<(&'a [u8], Self), EvalError> {
-        let invalid = || crate::regexp::err_regexp(INVALID_INDEX);
+        let invalid = || err_regexp(INVALID_INDEX);
         let skip = pos.checked_sub(1).and_then(|skip| usize::try_from(skip).ok()).ok_or_else(invalid)?;
         // Position one is valid even for the empty string.
         if skip == 0 {
@@ -242,7 +230,7 @@ fn regexp_substr_with_compiler(
         return Ok(Datum::Null);
     };
     let pos = if vals.len() >= 3 {
-        let Some(pos) = integer(vals[2].borrow())? else {
+        let Some(pos) = eval_int(vals[2].borrow())? else {
             return Ok(Datum::Null);
         };
         pos
@@ -250,7 +238,7 @@ fn regexp_substr_with_compiler(
         1
     };
     let occurrence = if vals.len() >= 4 {
-        let Some(occurrence) = integer(vals[3].borrow())? else {
+        let Some(occurrence) = eval_int(vals[3].borrow())? else {
             return Ok(Datum::Null);
         };
         occurrence.max(1)
@@ -286,7 +274,7 @@ fn regexp_instr_with_compiler(
         return Ok(Datum::Null);
     };
     let pos = if vals.len() >= 3 {
-        let Some(pos) = integer(vals[2].borrow())? else {
+        let Some(pos) = eval_int(vals[2].borrow())? else {
             return Ok(Datum::Null);
         };
         pos
@@ -294,7 +282,7 @@ fn regexp_instr_with_compiler(
         1
     };
     let occurrence = if vals.len() >= 4 {
-        let Some(occurrence) = integer(vals[3].borrow())? else {
+        let Some(occurrence) = eval_int(vals[3].borrow())? else {
             return Ok(Datum::Null);
         };
         occurrence.max(1)
@@ -302,11 +290,11 @@ fn regexp_instr_with_compiler(
         1
     };
     let return_option = if vals.len() >= 5 {
-        let Some(return_option) = integer(vals[4].borrow())? else {
+        let Some(return_option) = eval_int(vals[4].borrow())? else {
             return Ok(Datum::Null);
         };
         if return_option != 0 && return_option != 1 {
-            return Err(EvalError::Unsupported(INVALID_RETURN_OPTION));
+            return Err(err_regexp(INVALID_RETURN_OPTION));
         }
         return_option
     } else {
@@ -383,7 +371,7 @@ fn render_replacement<'a>(
             ReplacementPart::Literal(literal) => literal,
             ReplacementPart::Group(0) => matched,
             ReplacementPart::Group(group) => {
-                capture(*group).ok_or(EvalError::Unsupported(INVALID_SUBSTITUTION))?
+                capture(*group).ok_or_else(|| err_regexp(INVALID_SUBSTITUTION))?
             }
         });
     }
@@ -503,7 +491,7 @@ fn regexp_replace_with_compiler(
         return Ok(Datum::Null);
     };
     let pos = if vals.len() >= 4 {
-        let Some(pos) = integer(vals[3].borrow())? else {
+        let Some(pos) = eval_int(vals[3].borrow())? else {
             return Ok(Datum::Null);
         };
         pos
@@ -511,7 +499,7 @@ fn regexp_replace_with_compiler(
         1
     };
     let occurrence = if vals.len() >= 5 {
-        let Some(occurrence) = integer(vals[4].borrow())? else {
+        let Some(occurrence) = eval_int(vals[4].borrow())? else {
             return Ok(Datum::Null);
         };
         if occurrence < 0 {
@@ -1100,23 +1088,34 @@ mod tests {
             crate::tests::builtin("regexp_substr", &[string("a"), string("(")]),
             Err(EvalError::Conversion(_))
         ));
-        assert!(matches!(
-            crate::tests::builtin("regexp_instr", &[
-                string("a"),
-                string("a"),
-                Datum::Int(1),
-                Datum::Int(1),
-                Datum::Int(2),
-            ]),
-            Err(EvalError::Unsupported(
-                "Incorrect arguments to regexp_instr: return_option must be 1 or 0"
-            ))
-        ));
-        assert!(matches!(
-            crate::tests::builtin("regexp_replace", &[string("abc"), string("(a)"), string(r"\2"),]),
-            Err(EvalError::Unsupported(
-                "Substitution number is out of range"
-            ))
-        ));
+        // Go `ErrRegexp` (1139) keeps 64 characters of its argument.
+        let text = |result: Result<Datum, EvalError>| match result {
+            Err(EvalError::Conversion(error)) => error.message().to_owned(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            text(crate::tests::builtin(
+                "regexp_instr",
+                &[string("a"), string("a"), Datum::Int(1), Datum::Int(1), Datum::Int(2)],
+            )),
+            "Got error 'Incorrect arguments to regexp_instr: return_option must be 1 or ' from regexp"
+        );
+        assert_eq!(
+            text(crate::tests::builtin("regexp_replace", &[string("abc"), string("(a)"), string(r"\2")])),
+            "Got error 'Substitution number is out of range' from regexp"
+        );
+        // `EvalInt` of an unsigned argument is its bits: a position of -1 is
+        // out of bounds and an occurrence of -1 is the first.
+        assert_eq!(
+            text(crate::tests::builtin("regexp_substr", &[string("a"), string("a"), Datum::UInt(u64::MAX)])),
+            "Got error 'Index out of bounds in regular expression search' from regexp"
+        );
+        assert_eq!(
+            crate::tests::builtin(
+                "regexp_substr",
+                &[string("a"), string("a"), Datum::Int(1), Datum::UInt(u64::MAX)],
+            ),
+            Ok(string("a"))
+        );
     }
 }

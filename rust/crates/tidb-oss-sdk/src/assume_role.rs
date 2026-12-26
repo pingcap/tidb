@@ -1,6 +1,5 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go credentials-go `RAMRoleARNCredentialsProvider` and Meter `CredentialCache.callAssumeRole`.
-use base64::Engine;
 use hmac::{KeyInit as _, Mac};
 use std::collections::BTreeMap;
 
@@ -113,10 +112,10 @@ impl Role {
         params.extend(form.clone());
         let canonical = params
             .into_iter()
-            .map(|(key, value)| format!("{}={}", escape(key), escape(&value)))
+            .map(|(key, value)| format!("{}={}", crate::signer::escape(key, true), crate::signer::escape(&value, true)))
             .collect::<Vec<_>>()
             .join("&");
-        let text = format!("POST&%2F&{}", escape(&canonical));
+        let text = format!("POST&%2F&{}", crate::signer::escape(&canonical, true));
         let mut mac = hmac::Hmac::<sha1::Sha1>::new_from_slice(
             format!("{}&", base.access_key_secret).as_bytes(),
         )
@@ -124,7 +123,7 @@ impl Role {
         mac.update(text.as_bytes());
         query.insert(
             "Signature",
-            base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes()),
+            tidb_goruntime::go_base64::encode_to_string(&mac.finalize().into_bytes()),
         );
         let mut url = url::Url::parse(&self.endpoint).map_err(|_| ())?;
         url.query_pairs_mut().extend_pairs(&query);
@@ -167,19 +166,6 @@ impl Role {
             expires_in: Some(field("Expiration")?.parse().map_err(|_| ())?),
         })
     }
-}
-/// Go credentials SDK `utils.GetURLFormedMap` / RFC3986 query escaping.
-fn escape(value: &str) -> String {
-    let mut output = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
-            output.push(char::from(byte));
-        } else {
-            use std::fmt::Write;
-            write!(output, "%{byte:02X}").unwrap();
-        }
-    }
-    output
 }
 /// Go STS SDK `Client.Init` endpoint map and regional endpoint rule.
 fn meter_endpoint(region: &str) -> String {

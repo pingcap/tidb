@@ -25,7 +25,7 @@ use serde::Deserialize;
 /// Go infoschema.ServerInfo, before SQL datum conversion.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClusterServer {
-    /// Component type, including tiflash_write for the SQL projection.
+    /// Component type.
     pub server_type: String,
     /// Client address.
     pub address: String,
@@ -39,6 +39,9 @@ pub struct ClusterServer {
     pub start_timestamp: i64,
     /// TiDB's live server ID.
     pub server_id: u64,
+    /// The role in TiFlash's disaggregated mode: `write` for a write node,
+    /// empty otherwise.
+    pub engine_role: String,
 }
 
 /// Store topology shared by metadata retrieval and adaptive read policy.
@@ -231,6 +234,7 @@ impl ClusterTopology {
                     .server_id_getter
                     .as_ref()
                     .map_or(info.json_server_id, |get| get()),
+                engine_role: String::new(),
             });
         }
         resolve_servers(&mut servers)?;

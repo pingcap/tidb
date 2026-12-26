@@ -334,11 +334,10 @@ fn build_alter_table_spec<S: MetaSnapshot>(
                     catalog,
                     &(schema),
                     &(table),
-                    &(new_base),
-                    &(matches!(option, tidb_ast::TableOption::ForceAutoIncrement(_))),
+                    new_base,
+                    alter_table::AutoIdKind::Increment,
+                    matches!(option, tidb_ast::TableOption::ForceAutoIncrement(_)),
                     context.as_ref(),
-                    multi_schema,
-                    tiflash_stores,
                 );
             }
             if let tidb_ast::TableOption::Comment(comment) = option {
@@ -407,16 +406,15 @@ fn build_alter_table_spec<S: MetaSnapshot>(
                 .map_err(|_| DdlAdmissionError::plain("AUTO_RANDOM_BASE needs an integer value"))?
                 as i64;
             let (schema, table) = split_name(&alter.name, default_schema, "table")?;
-            alter_table::rebase_auto_random_id(
+            alter_table::rebase_auto_id(
                 snapshot,
                 catalog,
                 &(schema),
                 &(table),
-                &(next),
-                &(force),
+                next,
+                alter_table::AutoIdKind::Random,
+                force,
                 context.as_ref(),
-                multi_schema,
-                tiflash_stores,
             )
         }
         tidb_ast::AlterTableAction::ModifyColumn {

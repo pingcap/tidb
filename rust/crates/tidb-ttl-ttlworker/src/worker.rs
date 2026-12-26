@@ -19,7 +19,6 @@ use tidb_goruntime::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use tidb_goruntime::chan::{Receiver, Sender};
-use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
 use tidb_ttl_client::context::{CancelFunc, Context, CtxError};
 
@@ -204,12 +203,10 @@ impl<M: Send + 'static, S: Send + 'static> BaseWorker<M, S> {
         let err = match result {
             Ok(result) => result.err(),
             Err(panic) => {
-                let message = panic
-                    .downcast_ref::<&str>()
-                    .map(|text| (*text).to_owned())
-                    .or_else(|| panic.downcast_ref::<String>().cloned())
-                    .unwrap_or_default();
-                bg_logger().info("ttl worker panic", &[Field::new("recover", Value::Str(message))]);
+                bg_logger().info(
+                    "ttl worker panic",
+                    &[tidb_logutil::panic_field("recover", &*panic), tidb_logutil::zap_stack()],
+                );
                 debug_assert!(false, "ttl worker panic");
                 None
             }

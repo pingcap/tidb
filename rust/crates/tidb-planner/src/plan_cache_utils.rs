@@ -1090,11 +1090,11 @@ pub fn prepared_limit_parameter_orders(stmt: &tidb_ast::Stmt) -> Vec<usize> {
 pub fn collect_prepared_table_names(
     query: &tidb_ast::QueryStmt,
     current_database: &str,
-    names: &mut Vec<(String, String)>,
+    names: &mut Vec<(tidb_ast::Name, tidb_ast::Name)>,
 ) {
     struct Collector<'a> {
         current_database: &'a str,
-        names: &'a mut Vec<(String, String)>,
+        names: &'a mut Vec<(tidb_ast::Name, tidb_ast::Name)>,
     }
 
     impl tidb_ast::Visitor for Collector<'_> {
@@ -1105,7 +1105,7 @@ pub fn collect_prepared_table_names(
             if let Ok((database, table)) =
                 tidb_infoschema::split_table_path(&table_ref.name, self.current_database)
             {
-                let item = (database.to_owned(), table.to_owned());
+                let item = (database.into(), table.into());
                 if !self.names.contains(&item) {
                     self.names.push(item);
                 }
@@ -1143,10 +1143,10 @@ pub fn prepared_dml_kind(dml: &tidb_ast::DmlStmt) -> bool {
 pub fn prepared_dml_table_names(
     statement: &tidb_ast::Stmt,
     current_database: &str,
-) -> Vec<(String, String)> {
+) -> Vec<(tidb_ast::Name, tidb_ast::Name)> {
     struct Collector<'a> {
         current_database: &'a str,
-        names: Vec<(String, String)>,
+        names: Vec<(tidb_ast::Name, tidb_ast::Name)>,
     }
 
     impl tidb_ast::Visitor for Collector<'_> {
@@ -1157,7 +1157,7 @@ pub fn prepared_dml_table_names(
             if let Ok((database, table)) =
                 tidb_infoschema::split_table_path(&table_ref.name, self.current_database)
             {
-                let name = (database.to_owned(), table.to_owned());
+                let name = (database.into(), table.into());
                 if !self.names.contains(&name) {
                     self.names.push(name);
                 }
@@ -1182,7 +1182,7 @@ pub fn prepared_dml_table_names(
             if let Ok((database, table)) =
                 tidb_infoschema::split_table_path(&insert.table, current_database)
             {
-                let target = (database.to_owned(), table.to_owned());
+                let target = (database.into(), table.into());
                 if !collector.names.contains(&target) {
                     collector.names.push(target);
                 }
@@ -1190,38 +1190,6 @@ pub fn prepared_dml_table_names(
         }
     }
     collector.names
-}
-
-/// Go `GeneratePlanCacheStmtWithAST`'s `PlanCacheStmt` over a statement
-/// whose names `handleTableName` pinned to `current_database`, reading
-/// `table_names`.
-#[must_use]
-pub fn generate_plan_cache_stmt_with_ast(
-    stmt: &tidb_ast::Stmt,
-    parameter_count: usize,
-    current_database: &str,
-    table_names: Vec<(String, String)>,
-) -> crate::plan_cache::PlanCacheStmt {
-    let table_keys: Vec<tidb_infoschema::CatalogTableKey> = table_names
-        .iter()
-        .map(|(database, table)| tidb_infoschema::CatalogTableKey::new(database, table))
-        .collect();
-    crate::plan_cache::PlanCacheStmt {
-        current_database: current_database.to_owned(),
-        stats_table_keys: table_keys.clone(),
-        table_keys,
-        parameter_count,
-        limit_parameter_orders: prepared_limit_parameter_orders(stmt),
-        stmt_info: PlanCacheStmtInfo::of(stmt),
-        statement: stmt.clone(),
-        last_limit_values: tidb_goruntime::sync::Mutex::default(),
-        resolved_tables: tidb_goruntime::sync::Mutex::default(),
-        cache_key: crate::plan_cache::statement_key(current_database, &stmt.restore()).into(),
-        table_names,
-        contains_sequence_functions: statement_contains_sequence_functions(stmt),
-        read_only: stmt.is_read_only(true),
-        exact_decimal_param_offsets: Vec::new(),
-    }
 }
 
 /// The memo of a session's last [`PreparedPlanCacheEnvironment`], keyed by
@@ -1350,10 +1318,10 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
             .with_user_identity(
                 session
                     .get_session_vars()
-                    .current_user
+                    .user
                     .as_deref()
-                    .unwrap_or_default()
-                    .to_owned(),
+                    .map(ToString::to_string)
+                    .unwrap_or_default(),
             )
             .with_pessimistic_transaction(pessimistic_transaction)
             .with_read_only_mode(in_restricted_sql, restricted_read_only, super_read_only)

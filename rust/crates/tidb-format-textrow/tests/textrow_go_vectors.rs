@@ -32,9 +32,13 @@
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 
-use tidb_format_textrow::format_text_value;
-use tidb_format_textrow::TextColumn;
-use tidb_format_textrow::TextScalar;
+use tidb_chunk::chunk::Chunk;
+use tidb_datatype::{
+    parse_duration, BinaryJSON, CoreTime, Datum, Decimal, FieldType, FieldTypeCode, MySqlDuration,
+    MysqlEnum, MysqlSet, Time, TimeType,
+};
+use tidb_format_textrow::result_encoder::ResultEncoder;
+use tidb_format_textrow::{format_value_text, TextColumn, TYPE_DATE, TYPE_TIMESTAMP};
 
 const FIXTURE: &str =
     include_str!("../../../difftests/transaction-tests/fixtures/textrow_vectors.tsv");
@@ -50,76 +54,87 @@ fn unhex(text: &str) -> Vec<u8> {
         .collect()
 }
 
+/// The fields of a rendered time, in order.
+fn time_of(text: &str, type_code: u8, fsp: u8) -> Time {
+    let mut fields = text
+        .split(['-', ' ', ':', '.'])
+        .map(|field| field.parse::<u32>().expect("a time field"));
+    let mut next = || fields.next().unwrap_or(0);
+    let core = CoreTime::from_date(
+        next() as u16,
+        next() as u8,
+        next() as u8,
+        next() as u8,
+        next() as u8,
+        next() as u8,
+        next(),
+    );
+    let kind = match type_code {
+        TYPE_DATE => TimeType::Date,
+        TYPE_TIMESTAMP => TimeType::Timestamp,
+        _ => TimeType::DateTime,
+    };
+    Time::new(core, kind, i64::from(fsp)).expect("time")
+}
+
 #[test]
-fn format_text_value_go_vectors() {
+fn format_value_text_go_vectors() {
     let mut rows = 0_usize;
     for line in FIXTURE.lines().filter(|line| !line.trim().is_empty()) {
         let fields: Vec<&str> = line.split('\t').collect();
         assert!(fields.len() >= 6, "malformed fixture line: {line}");
         let type_code: u8 = fields[0].parse().expect("type code");
-        let flag: u16 = fields[1].parse().expect("flag");
         let decimal: u8 = fields[2].parse().expect("decimal");
-        let table_is_empty = fields[3] == "1";
-        let input = fields[4];
-        let status = fields[5];
-        let want = fields.get(6).copied().unwrap_or("");
-
         let column = TextColumn {
-            type_code,
-            flag,
+            table_is_empty: fields[3] == "1",
+            charset: 46,
+            flag: fields[1].parse().expect("flag"),
             decimal,
-            table_is_empty,
+            type_code,
         };
+        let input = fields[4];
 
         // The input encoding keeps floats as their exact BIT PATTERN, so no
         // decimal round trip stands between Go's value and this one.
         let (tag, payload) = input.split_once(':').expect("tagged input");
-        let bytes;
-        let decimal_text;
+        let bits = |text| u64::from_str_radix(text, 16).expect("float bits");
         let value = match tag {
-            "t" | "dur" => {
-                bytes = payload.as_bytes().to_vec();
-                TextScalar::Temporal(&bytes)
+            "i" => Datum::Int(payload.parse().expect("i64")),
+            "u" => Datum::UInt(payload.parse().expect("u64")),
+            "f64" => Datum::Real(f64::from_bits(bits(payload))),
+            "f32" => Datum::Float32(f64::from(f32::from_bits(bits(payload) as u32))),
+            "d" => Datum::Decimal(Decimal::from_literal(payload)),
+            "b" => Datum::Bytes(unhex(payload)),
+            "t" => Datum::Time(time_of(payload, type_code, decimal)),
+            "dur" => {
+                let parsed = parse_duration(payload.as_bytes(), i64::from(decimal)).expect("duration");
+                Datum::Duration(
+                    MySqlDuration::from_nanoseconds(parsed.nanoseconds(), i64::from(decimal))
+                        .expect("duration"),
+                )
             }
-            "enum" | "set" | "json" => {
-                bytes = if tag == "json" {
-                    br#"{"k": [1, "x", null]}"#.to_vec()
-                } else {
-                    payload.as_bytes().to_vec()
-                };
-                TextScalar::Bytes(&bytes)
-            }
-            "i" => TextScalar::Signed(payload.parse().expect("i64")),
-            "u" => TextScalar::Unsigned(payload.parse().expect("u64")),
-            "f64" => TextScalar::Float {
-                value: f64::from_bits(u64::from_str_radix(payload, 16).expect("f64 bits")),
-                bit_size: 64,
-            },
-            "f32" => TextScalar::Float {
-                value: f64::from(f32::from_bits(
-                    u32::from_str_radix(payload, 16).expect("f32 bits"),
-                )),
-                bit_size: 32,
-            },
-            "d" => {
-                decimal_text = payload.as_bytes().to_vec();
-                TextScalar::Decimal(&decimal_text)
-            }
-            "b" => {
-                bytes = unhex(payload);
-                TextScalar::Bytes(&bytes)
-            }
+            "enum" => Datum::new_enum(MysqlEnum::new(payload, 1), tidb_charset::Collation::DEFAULT),
+            "set" => Datum::new_set(MysqlSet::new(payload, 1), tidb_charset::Collation::DEFAULT),
+            "json" => Datum::Json(BinaryJSON::parse(r#"{"k": [1, "x", null]}"#).expect("JSON")),
             other => panic!("unknown input tag {other}"),
         };
+        let field_type = FieldType::new(FieldTypeCode::from_mysql_type(type_code));
+        let mut chunk = Chunk::new(&[field_type], 1, 1);
+        chunk.append_datum(0, &value);
 
-        let got = format_text_value(column, value);
-        let label = format!("type={type_code} flag={flag} dec={decimal} input={input}");
-        match status {
+        let mut text = Vec::new();
+        let got = format_value_text(
+            &mut text,
+            &chunk.column(0),
+            0,
+            column,
+            &mut ResultEncoder::new("utf8mb4"),
+        );
+        let label = format!("{column:?} input={input}");
+        match fields[5] {
             "OK" => {
-                let formatted = got
-                    .unwrap_or_else(|error| panic!("{label}: Go formatted it, we errored {error}"))
-                    .unwrap_or_else(|| panic!("{label}: Go formatted it, we answered NULL"));
-                assert_eq!(hex(&formatted), want, "{label}");
+                got.unwrap_or_else(|error| panic!("{label}: Go formatted it, we errored {error}"));
+                assert_eq!(hex(&text), fields[6], "{label}");
             }
             "ERR" => assert!(got.is_err(), "{label}: Go refused this shape, we did not"),
             other => panic!("unknown status {other}"),

@@ -26,9 +26,11 @@ locally convenient rule to make a golden pass.
 | `third_party/tikv-client-rs` | The client-go counterpart the store and transaction crates depend on, as Go TiDB depends on `github.com/tikv/client-go/v2` |
 | `difftests` | Differential infrastructure: lexer/parser rings, Go helpers (`gorun`, `goeval`, `godump`), checked corpora, result and transaction fixtures |
 | `scripts` | Real-TiKV runners, benchmarks and generators (`scripts/README.md`) |
-| `docs/parity/current-audit/structural-findings.{md,json}` | The unresolved structural mismatches with Go; a fixed finding is removed |
-| `docs/go-shape-refactors-execplan.md` | The active ExecPlan |
-| `docs/parity/current-audit/structural-audit-2026-11-23.md` | How the current register was audited |
+| `docs/go-shape-refactors-execplan.md` | What is left to give the code Go's structure and remove duplicates |
+| `docs/performance-execplan.md` | What is left to run every workload at 1.5 times Go's throughput |
+| `docs/differences-from-go.md` | Mechanisms that differ from Go on purpose, each with its gain |
+| `docs/parity/go-master-drift.md` | Go behaviour that is not ported yet; a ported row is removed |
+| `docs/parity/*.tsv` | Baselines of the source checks; they may only shrink |
 
 ## Validation
 

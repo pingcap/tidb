@@ -1123,6 +1123,8 @@ How the global statics are kept per keyspace (`tidb_vardef::snapshot`):
 | `MAX_AUTO_ANALYZE_TIME` | `tidb_max_auto_analyze_time` | GLOBAL | global | yes | the keyspace's auto-analyze |
 | `ENABLE_WORKLOAD_BASED_LEARNING` | -- | -- | internal | -- | no system variable |
 | `WORKLOAD_BASED_LEARNING_INTERVAL` | -- | -- | internal | -- | no system variable |
+| `DDL_REORG_TASK_CONCURRENCY_LIMIT` | `tidb_ddl_reorg_task_concurrency_limit` | GLOBAL (classic only) | instance | -- | the process DDL worker limit |
+| `DXF_TASK_CONCURRENCY_LIMIT` | `tidb_dxf_task_concurrency_limit` | GLOBAL (classic only) | instance | -- | the process DXF worker limit |
 | `ENABLE_FAST_CREATE_TABLE` | `tidb_enable_fast_create_table` | GLOBAL | global | yes | the keyspace's DDL submission |
 | `IS_SAND_BOX_MODE_ENABLED` | -- | -- | internal | -- | process config (`security.disconnect-on-expired-password`) |
 | `STORAGE_CLASS_INTERVAL_RECALC_PERIOD` | `tidb_storage_class_interval_recalc_period` | GLOBAL | instance | -- | the DDL owner's storage-class recalculation loop, which reads it outside any keyspace |
@@ -1170,7 +1172,6 @@ How the global statics are kept per keyspace (`tidb_vardef::snapshot`):
 | `SCHEMA_CACHE_SIZE_ORIGIN_TEXT` | `tidb_schema_cache_size` | GLOBAL \| INSTANCE | instance | -- | process memory (the text `SCHEMA_CACHE_SIZE` was set with) |
 | `CIRCUIT_BREAKER_PD_METADATA_ERROR_RATE_THRESHOLD_RATIO` | `tidb_cb_pd_metadata_error_rate_threshold_ratio` | GLOBAL | instance | -- | the PD client |
 | `RUN_AUTO_ANALYZE` | `tidb_enable_auto_analyze` | GLOBAL | global | yes | the keyspace's auto-analyze |
-| `ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE` | `tidb_enable_auto_analyze_priority_queue` | GLOBAL | global | yes | the keyspace's auto-analyze |
 | `GC_MAX_WAIT_TIME` | `tidb_gc_max_wait_time` | GLOBAL | instance | -- | the min-start-ts reports' reader cutoff, read outside any keyspace |
 | `AUTO_ANALYZE_CONCURRENCY` | `tidb_auto_analyze_concurrency` | GLOBAL | global | yes | the keyspace's auto-analyze |
 | `ENABLE_RESOURCE_CONTROL` | `tidb_enable_resource_control` | GLOBAL | instance | -- | the process TiKV client's resource-control switch |
@@ -1209,6 +1210,7 @@ How the global statics are kept per keyspace (`tidb_vardef::snapshot`):
 | `PREPARED_PLAN_CACHE_MEMORY_GUARD_RATIO` | `tidb_prepared_plan_cache_memory_guard_ratio` | GLOBAL | instance | -- | process memory |
 | `ANALYZE_COLUMN_OPTIONS` | `tidb_analyze_column_options` | GLOBAL | global | yes | the keyspace's statistics |
 | `ADVANCER_CHECK_POINT_LAG_LIMIT` | `tidb_advancer_check_point_lag_limit` | GLOBAL | global | yes | the keyspace's log backup |
+| `GLOBAL_LOG_MAX_DAYS` | `tidb_log_file_max_days` | INSTANCE | instance | -- | the running process loggers |
 | `ENABLE_LOCAL_TXN` | `tidb_enable_local_txn` | GLOBAL | global | yes | the keyspace's transactions |
 | `DDL_REORG_MAX_WRITE_SPEED` | `tidb_ddl_reorg_max_write_speed` | GLOBAL | global | yes | the keyspace's DDL jobs |
 | `DDL_SLOW_OPR_THRESHOLD` | `ddl_slow_threshold` | INSTANCE | instance | -- | Go `ScopeInstance`: the process's log |
@@ -1291,8 +1293,9 @@ the cluster's value and cannot set it, and its cache rebuild never writes it.
 | `tidb_ddl_reorg_batch_size` | GLOBAL \| SESSION | the keyspace vardef snapshot | keyspace |
 | `tidb_ddl_reorg_max_write_speed` | GLOBAL | the keyspace vardef snapshot | keyspace |
 | `tidb_ddl_reorg_worker_cnt` | GLOBAL \| SESSION | the keyspace vardef snapshot | keyspace |
+| `tidb_ddl_reorg_task_concurrency_limit` | GLOBAL (classic only) | the process DDL worker limit | process |
+| `tidb_dxf_task_concurrency_limit` | GLOBAL (classic only) | the process DXF worker limit | process |
 | `tidb_enable_auto_analyze` | GLOBAL | the keyspace vardef snapshot | keyspace |
-| `tidb_enable_auto_analyze_priority_queue` | GLOBAL | the keyspace vardef snapshot | keyspace |
 | `tidb_enable_batch_dml` | GLOBAL | the keyspace vardef snapshot | keyspace |
 | `tidb_enable_batch_query_region` | GLOBAL | the process vardef static `ENABLE_BATCH_QUERY_REGION` | process |
 | `tidb_enable_binding_usage` | GLOBAL | the keyspace vardef snapshot | keyspace |
@@ -1329,7 +1332,7 @@ the cluster's value and cannot set it, and its cache rebuild never writes it.
 | `tidb_ignore_inlist_plan_digest` | GLOBAL | the keyspace vardef snapshot | keyspace |
 | `tidb_instance_plan_cache_max_size` | GLOBAL | the process vardef static `INSTANCE_PLAN_CACHE_MAX_MEM_SIZE` | process |
 | `tidb_instance_plan_cache_reserved_percentage` | GLOBAL | the process vardef static `INSTANCE_PLAN_CACHE_RESERVED_PERCENTAGE` | process |
-| `tidb_log_file_max_days` | INSTANCE | the process configuration | process |
+| `tidb_log_file_max_days` | INSTANCE | the running process loggers | process |
 | `tidb_low_resolution_tso_update_interval` | GLOBAL | the process vardef static `LOW_RESOLUTION_TSO_UPDATE_INTERVAL` | process |
 | `tidb_max_auto_analyze_time` | GLOBAL | the keyspace vardef snapshot | keyspace |
 | `tidb_max_delta_schema_count` | GLOBAL | the keyspace vardef snapshot | keyspace |

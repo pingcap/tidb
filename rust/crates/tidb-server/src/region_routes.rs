@@ -19,7 +19,6 @@
 //! `TikvHandlerTool.GetRegionsMeta`. Go registers them only for a TiKV
 //! store (`s.cfg.Store == config.StoreTypeTiKV`).
 
-use base64::Engine;
 use serde::Serialize;
 use tidb_kv::region_map::{PdPeer, PdRegion, RegionStore};
 
@@ -105,11 +104,6 @@ fn get_regions_meta(store: &dyn RegionStore, region_ids: &[u64]) -> Result<Vec<R
         .collect()
 }
 
-/// Go's `[]byte` through `encoding/json`: base64, a nil slice `null`.
-fn bytes_json(bytes: &[u8]) -> Option<String> {
-    (!bytes.is_empty()).then(|| base64::engine::general_purpose::STANDARD.encode(bytes))
-}
-
 /// Go `RangeDetail`.
 #[derive(Serialize)]
 struct RangeDetail {
@@ -122,15 +116,15 @@ struct RangeDetail {
 /// Go `createRangeDetail`.
 fn create_range_detail(start: &[u8], end: &[u8]) -> RangeDetail {
     RangeDetail {
-        start_key: bytes_json(start),
-        end_key: bytes_json(end),
+        start_key: tidb_goruntime::go_json::bytes_text(start),
+        end_key: tidb_goruntime::go_json::bytes_text(end),
         start_key_hex: hex(start),
         end_key_hex: hex(end),
     }
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    tidb_goruntime::go_hex::encode_to_string(&bytes)
 }
 
 /// Go `RegionDetail`: its `RangeDetail` is embedded, so its fields come
@@ -241,7 +235,7 @@ pub fn region_response(
     schema: &Schema,
     security: &tidb_pd_client::ClusterSecurity,
 ) -> Option<Result<String, String>> {
-    let route = path.split_once('?').map_or(path, |(route, _)| route);
+    let route = &*crate::http_status::url_path(path);
     if let Some(rest) = route.strip_prefix("/regions/") {
         if rest.contains('/') {
             return None;
@@ -383,6 +377,7 @@ fn table_response(
     table_name: &str,
     op: &str,
 ) -> Result<String, String> {
+    let (table_name, _) = crate::mvcc_routes::extract_table_and_partition_name(table_name);
     let catalog = schema();
     let Some((_, table)) = catalog.table_info_by_name(db_name, table_name) else {
         return Err(format!("[schema:1146]Table '{db_name}.{table_name}' doesn't exist"));
@@ -416,8 +411,12 @@ fn table_response(
             // Go `handleDiskUsageRequest`: `GetPDRegionStats(ctx, id, false).StorageSize`.
             let client = tidb_store_helper::try_get_pdhttp_client(store)
                 .ok_or_else(|| tidb_store_helper::PD_HTTP_CLIENT_UNAVAILABLE.to_owned())?;
-            let codec = tidb_store_helper::RegionCodec::of(store)?;
-            let stats = tidb_store_helper::get_pd_region_stats(&client, &codec, meta.id)?;
+            let stats = tidb_kv::driver::tikv_store::block_on_pd(tidb_store_helper::get_pd_region_stats(
+                &client,
+                store.keyspace(),
+                meta.id,
+                false,
+            ))?;
             to_json(&stats.storage_size)
         }
     }
@@ -735,6 +734,20 @@ pub(crate) mod hot_scatter_tests {
                 1,
             )
         }
+    }
+
+    /// Go `TableHandler.ServeHTTP` drops the partition of `table(partition)`
+    /// before it looks the table up.
+    #[test]
+    fn a_table_route_takes_a_partition_name() {
+        let store = Store { pd_http: None, pd_addrs: Vec::new(), regions: Vec::new() };
+        let schema = schema_with(table(41, "t", &[(1, "idx")]));
+        let security = tidb_pd_client::ClusterSecurity::plaintext();
+        let ranges = |path: &str| region_response(path, &store, &schema, &security).unwrap();
+        let whole = ranges("/tables/test/t/ranges");
+        assert!(whole.is_ok(), "{whole:?}");
+        assert_eq!(ranges("/tables/test/t(p0)/ranges"), whole);
+        assert!(ranges("/tables/test/u(p0)/ranges").is_err());
     }
 
     /// Go `TableHandler.handleScatterTableRequest` and

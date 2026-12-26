@@ -24,18 +24,15 @@
 use std::collections::HashSet;
 
 use tidb_table::tables::TableCommon;
+use tidb_domain_infosync::region::PlacementScheduleState;
 use tidb_kv::region_map::{RegionMeta, RegionStore};
+use crate::show::placement::{fetch_schedule_state, ScheduleStates};
 use crate::{SessionExtendedInfoSchema, DriverError, MysqlError, TableEntry};
 use tidb_codec::decode_int;
 use tidb_datatype::Datum;
 use tidb_hack::GoCaseCompare;
 use tidb_hack::GoToLower;
 use tidb_model::PlacementSettings;
-
-/// What `fetchSchedulingInfo` reports for a table whose placement policy
-/// applies: the in-process store runs no placement rules, so the schedule
-/// never completes.
-const PENDING: &str = "PENDING";
 
 /// The table a `SHOW TABLE` statement names, reduced to what Go's region
 /// listing reads of its `TableInfo`.
@@ -70,7 +67,7 @@ fn resolve<'a>(
         },
         TableEntry::View(view) => Target {
             name: table_name.to_owned(),
-            id: view.id,
+            id: view.read().id,
             table: None,
         },
         TableEntry::Sequence(sequence) => Target {
@@ -156,7 +153,7 @@ impl KeyDecoder {
             return format!(
                 "t_{id}_i_{}_{}",
                 self.index_id,
-                hex(&key[self.index_prefix.len()..])
+                tidb_goruntime::go_hex::encode_to_string(&key[self.index_prefix.len()..])
             );
         }
         if !self.record_prefix.is_empty() && key.starts_with(&self.record_prefix) {
@@ -173,34 +170,26 @@ impl KeyDecoder {
                     };
                 }
             }
-            return format!("t_{id}_r_{}", hex(rest));
+            return format!("t_{id}_r_{}", tidb_goruntime::go_hex::encode_to_string(rest));
         }
         if !self.table_prefix.is_empty() && key.starts_with(&self.table_prefix) {
             let rest = &key[self.table_prefix.len()..];
             let Some(rest) = rest.strip_prefix(b"_i") else {
-                return format!("t_{id}_{}", hex(rest));
+                return format!("t_{id}_{}", tidb_goruntime::go_hex::encode_to_string(rest));
             };
             if let Ok((tail, index_id)) = decode_int(rest) {
-                return format!("t_{id}_i_{index_id}_{}", hex(tail));
+                return format!("t_{id}_i_{index_id}_{}", tidb_goruntime::go_hex::encode_to_string(tail));
             }
-            return format!("t_{id}_i__{}", hex(rest));
+            return format!("t_{id}_i__{}", tidb_goruntime::go_hex::encode_to_string(rest));
         }
         if let Some(rest) = key.strip_prefix(b"t") {
             if let Ok((tail, table_id)) = decode_int(rest) {
-                return format!("t_{table_id}_{}", hex(tail));
+                return format!("t_{table_id}_{}", tidb_goruntime::go_hex::encode_to_string(tail));
             }
-            return format!("t_{}", hex(rest));
+            return format!("t_{}", tidb_goruntime::go_hex::encode_to_string(rest));
         }
-        hex(key)
+        tidb_goruntime::go_hex::encode_to_string(key)
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    bytes.iter().fold(String::new(), |mut out, byte| {
-        let _ = write!(out, "{byte:02x}");
-        out
-    })
 }
 
 /// Go `getRegionMeta`: the regions not seen yet, with their keys decoded.
@@ -317,13 +306,15 @@ pub fn get_policy_placement(
 fn scheduling(
     catalog: &SessionExtendedInfoSchema,
     target: &Target<'_>,
-) -> Result<std::collections::HashMap<i64, PlacementSettings>, DriverError> {
+) -> Result<std::collections::HashMap<i64, (PlacementSettings, PlacementScheduleState)>, DriverError> {
     let table_placement =
         get_policy_placement(catalog, target.table.and_then(TableCommon::placement_policy).as_ref())?;
+    let mut schedule_state = ScheduleStates::new();
     let mut by_id = std::collections::HashMap::new();
     match target.table.and_then(|table| table.read_meta().get_partition_info()) {
         Some(pi) => {
             for definition in pi.read().definitions.snapshot() {
+                let state = fetch_schedule_state(&mut schedule_state, definition.id)?;
                 let policy = definition
                     .placement_policy_ref
                     .as_ref()
@@ -331,13 +322,14 @@ fn scheduling(
                 let placement = get_policy_placement(catalog, policy.as_ref())?
                     .or_else(|| table_placement.clone());
                 if let Some(placement) = placement {
-                    by_id.insert(definition.id, placement);
+                    by_id.insert(definition.id, (placement, state));
                 }
             }
         }
         None => {
+            let state = fetch_schedule_state(&mut schedule_state, target.id)?;
             if let Some(placement) = table_placement {
-                by_id.insert(target.id, placement);
+                by_id.insert(target.id, (placement, state));
             }
         }
     }
@@ -402,7 +394,7 @@ pub fn show_table_regions(
         .into_iter()
         .map(|row| {
             let (constraints, state) = match placements.get(&row.physical_id) {
-                Some(placement) => (placement.to_string(), PENDING.to_owned()),
+                Some((placement, state)) => (placement.to_string(), state.to_string()),
                 None => (String::new(), String::new()),
             };
             vec![

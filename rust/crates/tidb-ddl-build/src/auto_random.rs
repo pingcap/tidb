@@ -151,9 +151,7 @@ pub fn rebase_error(error: AutoRandomError) -> MysqlError {
         AutoRandomError::AutoId(AutoIdError::OutOfRange { value, type_name }) => {
             tidb_terror::MysqlError::from_terror(&tidb_datatype::types_errors::ERR_OVERFLOW.gen_with_stack(format!("constant {} overflows {}", (value), (type_name))))
         }
-        AutoRandomError::AutoId(AutoIdError::Store(detail)) => {
-            tidb_terror::MysqlError::unknown(detail.0)
-        }
+        AutoRandomError::AutoId(AutoIdError::Store(error)) => error.into(),
         AutoRandomError::ExplicitInsertDisabled => {
             unreachable!("a rebase does not inspect row values")
         }

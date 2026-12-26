@@ -39,9 +39,8 @@
 //!   own upstream test drives them.
 //! - `stmtLogStorage` is reduced to [`stmtsummary::StmtLogStorage`] over the
 //!   [`stmtsummary::StmtLogWriter`] boundary, because `NewStmtSummary` in
-//!   `stmtsummary.go` constructs one. `logger.go`'s zap encoder, its
-//!   lumberjack rotation, and its `metrics.StmtSummaryEvictedLogCounter`
-//!   wiring are absent.
+//!   `stmtsummary.go` constructs one. `logger.go`'s zap encoder and its
+//!   lumberjack rotation are absent.
 
 pub mod column;
 pub mod reader;

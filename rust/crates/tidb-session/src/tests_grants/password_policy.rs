@@ -73,13 +73,13 @@ fn validate_password_enforces_account_writes_and_scores_sql_values() {
     );
     assert!(registry
         .auth_string("sha2-policy", "%")
-        .is_some_and(|value| value.starts_with("$A$005$")));
+        .is_some_and(|value| value.starts_with("$A$00A$")));
 
     session
         .run("CREATE USER 'operator'@'%' IDENTIFIED BY '!Abc87654321'")
         .unwrap();
     let original = registry.auth_string("operator", "%").unwrap();
-    session.set_user("operator@%".to_owned(), "operator@127.0.0.1".to_owned());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("operator", "127.0.0.1", "operator", "%"));
 
     crate::tests_support::assert_err(session.run("ALTER USER CURRENT_USER() IDENTIFIED BY '1234'"), 1819, "Your password does not satisfy the current policy requirements (Require Password Length: 8)");
     assert_eq!(
@@ -397,6 +397,39 @@ fn a_sandboxed_session_may_only_fix_its_own_password() {
     sandbox.run("SELECT 1").unwrap();
 }
 
+/// Go `SimpleExec.checkSandboxMode` and `executeSetPwd`: a sandboxed account
+/// that may alter users stays in the sandbox unless it changes its own
+/// password, and Go's `USER()` form never leaves it.
+#[test]
+fn a_sandboxed_administrator_stays_until_its_own_password_changes() {
+    let mut session = session_with_privileges();
+    session.run("CREATE USER adm IDENTIFIED BY 'old'").unwrap();
+    session.run("GRANT ALL ON *.* TO adm").unwrap();
+    session.run("CREATE USER oth IDENTIFIED BY 'other'").unwrap();
+    let registry = session.privileges.clone().unwrap();
+    let mut sandbox = session_as(&registry, session.catalog.clone(), "adm", "%");
+    sandbox.enable_sandbox_mode();
+    for sql in [
+        "SET PASSWORD FOR oth = 'x'",
+        "ALTER USER oth IDENTIFIED BY 'x'",
+        "ALTER USER oth COMMENT 'x'",
+        "ALTER USER adm COMMENT 'x'",
+        "ALTER USER USER() IDENTIFIED BY 'x'",
+    ] {
+        crate::tests_support::assert_err(
+            sandbox.run(sql),
+            1820,
+            "You must reset your password using ALTER USER statement before executing this statement",
+        );
+        assert!(sandbox.in_sandbox_mode(), "{sql}");
+    }
+    assert_eq!(registry.auth_string("oth", "%"), Some(tidb_privilege::encode_password("other")));
+    // The own account among others is enough, as in Go.
+    sandbox.run("ALTER USER oth IDENTIFIED BY 'y', adm IDENTIFIED BY 'new'").unwrap();
+    assert!(!sandbox.in_sandbox_mode());
+    sandbox.run("SELECT 1").unwrap();
+}
+
 /// The account's `mysql.password_history` rows, as Go's tests count them.
 fn history_count(session: &mut Session, user: &str, host: &str) -> usize {
     row_text(session.run(&format!(
@@ -423,7 +456,7 @@ fn password_history_checks_native_and_salted_credentials_before_publication() {
         session
             .run("ALTER USER history_user IDENTIFIED BY 'second'")
             .unwrap();
-        let before = registry.export();
+        let before = tidb_privilege::load::cluster_image_from_registry(&registry);
         for sql in [
             "ALTER USER history_user IDENTIFIED BY 'first'",
             "SET PASSWORD FOR history_user = 'first'",
@@ -431,7 +464,7 @@ fn password_history_checks_native_and_salted_credentials_before_publication() {
             let error = session.run(sql).unwrap_err().to_mysql_error();
             assert_eq!(error.code, 3638, "{plugin}: {sql}");
             assert_eq!(error.message, "Cannot use these credentials for 'history_user@%' because they contradict the password history policy.");
-            assert_eq!(registry.export(), before);
+            assert_eq!(tidb_privilege::load::cluster_image_from_registry(&registry), before);
         }
         session.run("SET PASSWORD FOR history_user = ''").unwrap();
         // Go checks the encoded string: salted plugins encode empty plaintext

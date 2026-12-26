@@ -5,12 +5,14 @@
 
 #![allow(missing_docs)]
 
+use crate::result_rows::{bigint, fill};
+use tidb_chunk::chunk::Chunk;
 use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
 use std::collections::VecDeque;
 use std::fs;
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use tidb_goruntime::sync::Mutex;
 
 use sha1::{Digest, Sha1};
@@ -57,17 +59,35 @@ struct Lifecycle {
     snapshot_released: usize,
 }
 
+fn two_bigints() -> &'static [FieldType] {
+    static TYPES: LazyLock<[FieldType; 2]> =
+        LazyLock::new(|| std::array::from_fn(|_| FieldType::new(FieldTypeCode::LongLong)));
+    &*TYPES
+}
+
+fn varchar() -> &'static [FieldType] {
+    static TYPES: LazyLock<[FieldType; 1]> =
+        LazyLock::new(|| [FieldType::new(FieldTypeCode::Varchar)]);
+    &*TYPES
+}
+
 struct Rows {
     rows: VecDeque<Vec<Datum>>,
     lifecycle: Arc<Mutex<Lifecycle>>,
 }
 
 impl ResultSetSource for Rows {
-    fn next_batch(
-        &mut self,
-        max_rows: usize,
-    ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
-        Ok((0..max_rows).map_while(|_| self.rows.pop_front()).collect())
+    fn new_chunk(&self) -> Chunk {
+        Chunk::new(self.field_types(), 8, 8)
+    }
+
+    fn field_types(&self) -> &[tidb_datatype::FieldType] {
+        two_bigints()
+    }
+
+    fn next_chunk(&mut self, chunk: &mut Chunk) -> Result<(), tidb_terror::MysqlError> {
+        fill(chunk, self.rows.drain(..));
+        Ok(())
     }
 
     fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {
@@ -502,16 +522,18 @@ struct PreparedRows {
 }
 
 impl ResultSetSource for PreparedRows {
-    fn next_batch(
-        &mut self,
-        _max_rows: usize,
-    ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
+    fn new_chunk(&self) -> Chunk {
+        Chunk::new(self.field_types(), 8, 8)
+    }
+
+    fn field_types(&self) -> &[tidb_datatype::FieldType] {
+        bigint()
+    }
+
+    fn next_chunk(&mut self, chunk: &mut Chunk) -> Result<(), tidb_terror::MysqlError> {
         self.lifecycle.lock().unwrap().next_batches += 1;
-        Ok(self
-            .value
-            .take()
-            .map(|value| vec![vec![Datum::Int(value)]])
-            .unwrap_or_default())
+        fill(chunk, self.value.take().map(|value| vec![Datum::Int(value)]));
+        Ok(())
     }
 
     fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {
@@ -641,21 +663,26 @@ struct CursorEncodingRows {
 }
 
 impl ResultSetSource for CursorEncodingRows {
-    fn next_batch(
-        &mut self,
-        _max_rows: usize,
-    ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
-        if std::mem::replace(&mut self.emitted, true) {
-            return Ok(Vec::new());
-        }
-        Ok(vec![vec![Datum::Bytes(b"not-an-integer".to_vec())]])
+    fn new_chunk(&self) -> Chunk {
+        Chunk::new(self.field_types(), 8, 8)
+    }
+
+    fn field_types(&self) -> &[tidb_datatype::FieldType] {
+        varchar()
+    }
+
+    fn next_chunk(&mut self, chunk: &mut Chunk) -> Result<(), tidb_terror::MysqlError> {
+        let row = (!std::mem::replace(&mut self.emitted, true))
+            .then(|| vec![Datum::Bytes(b"not-an-integer".to_vec())]);
+        fill(chunk, row);
+        Ok(())
     }
 
     fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {
-        // Deliberately inconsistent with the exact Varchar FieldType below:
-        // materialization remains valid, while binary FETCH must reject this
-        // datum/metadata pair before advancing the cursor.
-        Ok(vec![prepared_balance_column()])
+        // The rows materialize, and no binary row can be written of them.
+        let mut column = prepared_balance_column();
+        column.field_type.code = FieldTypeCode::Geometry;
+        Ok(vec![column])
     }
 
     fn finish(&mut self) -> Result<(), tidb_terror::MysqlError> {
@@ -791,7 +818,7 @@ fn cursor_fetch_encoding_error_resets_cursor_atomically() {
     fetch.extend_from_slice(&1_u32.to_le_bytes());
     write_packet(&mut client, 0, &fetch);
     reader.set_sequence(1);
-    assert_mysql_error(&reader.read_packet().unwrap(), 1105, b"HY000");
+    assert_mysql_error(&reader.read_packet().unwrap(), tidb_errno::errcode::ErrInvalidType, b"HY000");
 
     write_packet(&mut client, 0, &fetch);
     reader.set_sequence(1);
@@ -811,13 +838,17 @@ struct CursorReaderFailureRows {
 }
 
 impl ResultSetSource for CursorReaderFailureRows {
-    fn next_batch(
-        &mut self,
-        max_rows: usize,
-    ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
-        Ok((0..max_rows.max(1))
-            .map_while(|_| self.rows.pop_front())
-            .collect())
+    fn new_chunk(&self) -> Chunk {
+        Chunk::new(self.field_types(), 8, 8)
+    }
+
+    fn field_types(&self) -> &[tidb_datatype::FieldType] {
+        varchar()
+    }
+
+    fn next_chunk(&mut self, chunk: &mut Chunk) -> Result<(), tidb_terror::MysqlError> {
+        fill(chunk, self.rows.pop_front());
+        Ok(())
     }
 
     fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {
@@ -2883,10 +2914,16 @@ fn test_stmt_send_long_data_max_allowed_packet() {
 struct FailingBeforeBytesRows;
 
 impl ResultSetSource for FailingBeforeBytesRows {
-    fn next_batch(
-        &mut self,
-        _max_rows: usize,
-    ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
+    fn new_chunk(&self) -> Chunk {
+        Chunk::new(self.field_types(), 8, 8)
+    }
+
+    fn field_types(&self) -> &[tidb_datatype::FieldType] {
+        bigint()
+    }
+
+    fn next_chunk(&mut self, chunk: &mut Chunk) -> Result<(), tidb_terror::MysqlError> {
+        let _ = chunk;
         Err(tidb_terror::MysqlError::unknown("boom before first row"))
     }
 

@@ -100,6 +100,14 @@ fn int64_bits(value: &Datum) -> u64 {
     }
 }
 
+/// The encoding error as it is, when it is one a client reads.
+fn encode_error(error: tidb_table::tables::KvTableError) -> MysqlError {
+    match error {
+        tidb_table::tables::KvTableError::Mysql(error) => error,
+        other => MysqlError::unknown(format!("{other:?}")),
+    }
+}
+
 fn split_range_err(split_range_error: &TerrorError, message: String) -> MysqlError {
     MysqlError::from_terror(&split_range_error.gen_with_stack_by_args(&[message.into()]))
 }
@@ -174,7 +182,7 @@ impl SplitHandleCols {
             Self::Int => Ok(RecordHandle::Int(row.first().map_or(0, int64_bits) as i64)),
             Self::Common(table) => match table
                 .common_handle_of_values(row, zone)
-                .map_err(|error| MysqlError::unknown(format!("{error:?}")))?
+                .map_err(encode_error)?
             {
                 tidb_table::tables::TableHandle::Common(bytes) => Ok(RecordHandle::Common(bytes)),
                 tidb_table::tables::TableHandle::Int(value) => Ok(RecordHandle::Int(value)),
@@ -315,7 +323,7 @@ pub fn get_split_index_keys(
         // affect the split point.
         table
             .split_index_key(&index, values.to_vec(), physical_id, zone)
-            .map_err(|error| MysqlError::unknown(format!("{error:?}")))
+            .map_err(encode_error)
     };
     let lower_idx_key = gen_index_key(lower)?;
     let upper_idx_key = gen_index_key(upper)?;

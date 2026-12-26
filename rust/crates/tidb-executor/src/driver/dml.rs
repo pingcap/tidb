@@ -182,7 +182,7 @@ pub fn compile_insert_plan(
     let optimize = super::start_optimize_region();
     // Go `Optimize`'s warm-up: an INSERT has no fast plan (`optimize.go:361`).
     ctx.advise_txn_warmup();
-    let (physical, planned) = build_insert_plan(insert, catalog, current_db, ctx, false)?;
+    let (physical, planned) = build_insert_plan(&crate::driver::planner_bridge::driver_hooks(catalog), insert, catalog, current_db, ctx, false)?;
     crate::table_privilege::check_plan_privilege(ctx, catalog, &planned.visits)?;
     tidb_planner::privilege_check::check_table_mode_check_tables(&planned.table_mode_check_tables)?;
     optimize.end();
@@ -247,7 +247,7 @@ fn execute_insert_plan(
             Some(planned),
             catalog,
             ctx,
-            root.select_plan.as_deref(),
+            root.select_plan.as_ref(),
             Some(FkTriggerSite { triggers: &mut fk_triggers, plan_id: root.plan_id }),
             None,
             Some(&dml),
@@ -266,6 +266,7 @@ fn execute_insert_plan(
 /// Go `PlanBuilder.buildInsert`: consume the planner's complete build,
 /// preserving its visit infos and scalar subquery registration for callers.
 pub(crate) fn build_insert_plan(
+    hooks: &super::planner_bridge::DriverHooks<'_>,
     insert: &tidb_ast::InsertStmt,
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
@@ -273,7 +274,7 @@ pub(crate) fn build_insert_plan(
     use_plan_cache: bool,
 ) -> Result<(tidb_planner_core_operator_physicalop::PhysicalPlan, PlannedInsert), DriverError> {
     let (built, visits, scalar_subqueries, table_mode_check_tables) =
-        super::planner_bridge::insert_plan(&crate::driver::planner_bridge::driver_hooks(catalog), insert, catalog, current_db, ctx, use_plan_cache)
+        super::planner_bridge::insert_plan(hooks, insert, catalog, current_db, ctx, use_plan_cache)
             .map_err(super::planner_error_to_driver)?;
     let mut physical = built;
     let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root) = &mut physical else {
@@ -374,7 +375,7 @@ pub(crate) fn run_fk_cascade(
                 catalog,
                 &current_db,
                 ctx,
-                root.select_plan.as_deref(),
+                root.select_plan.as_ref(),
                 &root.fk_triggers,
                 root.delete_col_pos.as_ref(),
                 &root.delete_tables,
@@ -396,9 +397,8 @@ pub(crate) fn run_fk_cascade(
                 catalog,
                 &current_db,
                 ctx,
-                root.select_plan.as_deref(),
+                root.select_plan.as_ref(),
                 Some(root.update_expressions.as_slice()),
-                root.fast_update_list,
                 root.fk_triggers.as_slice(),
                 (root.update_tables.as_slice(), root.update_assigns.as_slice()),
                 &dml,
@@ -415,14 +415,16 @@ pub(crate) fn run_fk_cascade(
 /// `VisitInfos` its builder holds, which PREPARE (or a new non-prepared
 /// plan-cache entry) keeps for `checkPreparedPriv`. Its build errors surface
 /// ahead of that check, and its warnings are not the statement's.
+/// `no_execution` is Go `PlanBuilderOptNoExecution`.
 pub fn dml_visit_info(
     dml: &tidb_ast::DmlStmt,
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
+    no_execution: bool,
 ) -> Result<Vec<tidb_planner::plan_builder::visit_info::VisitInfo>, DriverError> {
     let warning_bookmark = ctx.warning_count();
-    let visits = build_dml_visit_info(dml, catalog, current_db, ctx);
+    let visits = build_dml_visit_info(dml, catalog, current_db, ctx, no_execution);
     ctx.truncate_warnings(warning_bookmark);
     visits
 }
@@ -432,9 +434,11 @@ fn build_dml_visit_info(
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
+    no_execution: bool,
 ) -> Result<Vec<tidb_planner::plan_builder::visit_info::VisitInfo>, DriverError> {
     use super::multi_dml::{multi_dml_physical_plan, MultiDmlRef};
     use super::planner_bridge::BuildVisits;
+    let hooks = &super::planner_bridge::driver_hooks(catalog).with_no_execution(no_execution);
     let mut visits = Vec::new();
     let (operator, write, source, fk_spec) = match dml {
         tidb_ast::DmlStmt::Update(update) => match update_source_query(update) {
@@ -446,7 +450,7 @@ fn build_dml_visit_info(
             ),
             None => {
                 let write = MultiDmlRef::Update(update);
-                multi_dml_physical_plan(&crate::driver::planner_bridge::driver_hooks(catalog), write, catalog, current_db, ctx, BuildVisits::Collect(&mut visits))?;
+                multi_dml_physical_plan(hooks, write, catalog, current_db, ctx, BuildVisits::Collect(&mut visits))?;
                 return Ok(visits);
             }
         },
@@ -459,19 +463,19 @@ fn build_dml_visit_info(
             ),
             None => {
                 let write = MultiDmlRef::Delete(delete);
-                multi_dml_physical_plan(&crate::driver::planner_bridge::driver_hooks(catalog), write, catalog, current_db, ctx, BuildVisits::Collect(&mut visits))?;
+                multi_dml_physical_plan(hooks, write, catalog, current_db, ctx, BuildVisits::Collect(&mut visits))?;
                 return Ok(visits);
             }
         },
         // Go `buildInsert`: the source, then the VALUES lists and the ON
         // DUPLICATE assignments.
         tidb_ast::DmlStmt::Insert(insert) => {
-            let (_, planned) = build_insert_plan(insert, catalog, current_db, ctx, false)?;
+            let (_, planned) = build_insert_plan(hooks, insert, catalog, current_db, ctx, false)?;
             return Ok(planned.visits);
         }
         _ => return Ok(visits),
     };
-    physical_dml_plan_with_cache_mode(&crate::driver::planner_bridge::driver_hooks(catalog), operator,
+    physical_dml_plan_with_cache_mode(hooks, operator,
         Some(&source),
         Some(write),
         catalog,
@@ -698,7 +702,7 @@ pub(crate) fn validate_insert_for_explain(
         }
         return refuse_generated_insert_select_targets(&layout);
     }
-    let names_a_column = insert.set_syntax || insert.columns_specified;
+    let names_a_column = insert.set_syntax || !insert.columns.is_empty();
     let mut previous_width = target_width;
     for (index, values) in insert.rows.iter().enumerate() {
         let width = values.len();
@@ -928,6 +932,7 @@ fn run_insert_rows(
     else {
         unreachable!("the INSERT target was validated before reading its source")
     };
+    let is_ttl_table = kv.read_meta().ttl_info.is_some();
 
     // Go's planner wraps a partitioned INSERT target in
     // `partitionTableWithGivenSets`: names are resolved once, then every
@@ -1255,7 +1260,7 @@ fn run_insert_rows(
                                 None => eval_chunk.get_row(0),
                             };
                             expression
-                                .eval(ctx, input)
+                                .eval_datum(ctx, input)
                                 .map_err(|e| DriverError::Exec(ExecError::Eval(e)))?
                         }
                     },
@@ -1304,7 +1309,9 @@ fn run_insert_rows(
             // Go fills the auto-increment column before the default and NOT NULL
             // rules run, so an omitted auto column never looks like a missing
             // value (`adjustAutoIncrementDatum` runs inside the row build).
+            let mut auto_without_default = None;
             if let Some(offset) = auto_increment_offset.and_then(visible_position) {
+                auto_without_default = (!assigned[offset] && column_meta[offset].no_default_value).then_some(offset);
                 // An omitted or explicitly NULL auto column becomes the zero
                 // marker, which allocation replaces; Go does this before the
                 // NOT NULL check, so a NULL here is never a bad-null error.
@@ -1336,6 +1343,16 @@ fn run_insert_rows(
             // A default has its column's type already and is stored as it is:
             // a zero date an older sql_mode let in raises nothing here.
             for offset in 0..row.len() {
+                // Go `fillColValue`: an omitted auto-increment column whose
+                // default was dropped, which IGNORE does not forgive.
+                if auto_without_default == Some(offset) {
+                    let error = tidb_table::table_errors::ERR_NO_DEFAULT_VALUE
+                        .gen_with_stack_by_args(&[column_meta[offset].name.original().into()]);
+                    if ctx.session_sql_mode().has_strict_mode() {
+                        return Err(DriverError::from(error));
+                    }
+                    ctx.append_sql_warn(tidb_context::SqlWarn::raised(tidb_context::WarningLevel::Warning, error));
+                }
                 if auto_random_position == Some(offset) {
                     adjust_auto_random_datum(kv, &mut row[offset], assigned[offset], ctx, &mut first_allocated)?;
                     assigned[offset] = true;
@@ -1469,15 +1486,27 @@ fn run_insert_rows(
                 let zero_is_explicit = ctx.auto_increment_zero_is_explicit();
                 let mut run: std::collections::VecDeque<u64> = std::collections::VecDeque::new();
                 // Go `handleErr`: IGNORE makes the allocator's failure a
-                // warning, and the ids it did not hand out are 0.
-                let warn_exhausted = || {
-                    let error = kv.auto_id_exhausted_error();
+                // warning, and the ids it did not hand out are 0. The AutoID
+                // service's retry limit stays an error.
+                let warned = |error: &AutoIdError| {
+                    let error = match error {
+                        AutoIdError::Exhausted if insert.ignore => kv.auto_id_exhausted_error(),
+                        AutoIdError::Store(error)
+                            if insert.ignore
+                                && !error.is_rpc_retry_limit_error()
+                                && ctx.statement_memory().check().is_ok() =>
+                        {
+                            error.clone().into()
+                        }
+                        _ => return false,
+                    };
                     ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
                         tidb_context::WarningLevel::Warning,
                         error.code,
                         error.message,
                         error.identity,
                     ));
+                    true
                 };
                 for (position, (index, supplied)) in auto_rows.iter().enumerate() {
                     if *supplied
@@ -1507,10 +1536,9 @@ fn run_insert_rows(
                     });
                     let mut preallocated = None;
                     let mut run_error = None;
-                    if batch_values
-                        && !ctx.auto_increment_retry_pending()
-                        && kv.row_takes_auto_increment_id(&new_rows[*index], zero_is_explicit && *supplied)
-                    {
+                    let takes_id =
+                        kv.row_takes_auto_increment_id(&new_rows[*index], zero_is_explicit && *supplied);
+                    if batch_values && !ctx.auto_increment_retry_pending() && takes_id {
                         if run.is_empty() {
                             let count = 1 + auto_rows[position + 1..]
                                 .iter()
@@ -1527,8 +1555,7 @@ fn run_insert_rows(
                                 Ok((first, increment)) => {
                                     run.extend((0..count as u64).map(|k| first.wrapping_add(k.wrapping_mul(increment))));
                                 }
-                                Err(AutoIdError::Exhausted) if insert.ignore => {
-                                    warn_exhausted();
+                                Err(error) if warned(&error) => {
                                     run.extend(std::iter::repeat_n(0, count));
                                 }
                                 Err(error) => run_error = Some(error),
@@ -1549,10 +1576,8 @@ fn run_insert_rows(
                     let applied = match run_error {
                         Some(error) => Err(error),
                         None => match apply(preallocated) {
-                            Err(AutoIdError::Exhausted) if insert.ignore => {
-                                warn_exhausted();
-                                apply(Some(0))
-                            }
+                            // An explicit id's failed rebase is returned.
+                            Err(error) if takes_id && warned(&error) => apply(Some(0)),
                             applied => applied,
                         },
                     };
@@ -1593,7 +1618,9 @@ fn run_insert_rows(
                                         ),
                                     ));
                                     if !has_on_duplicate {
-                                        if !insert.ignore {
+                                        // `insertRowsFromSelect` and LOAD DATA
+                                        // return it as it is.
+                                        if !(insert.ignore && batch_values) {
                                             return Err(DriverError::from(
                                                 tidb_autoid::autoid_errors::ERR_AUTOINC_READ_FAILED
                                                     .gen_with_stack_by_args(&[]),
@@ -1611,10 +1638,8 @@ fn run_insert_rows(
                                         |_| value.parse::<u64>().map_or(0, |id| id as i64),
                                     ))
                                 }
-                                AutoIdError::Store(detail) => {
-                                    return Err(DriverError::from(
-                                        tidb_terror::MysqlError::unknown(detail.0),
-                                    ));
+                                AutoIdError::Store(error) => {
+                                    return Err(DriverError::from(tidb_terror::MysqlError::from(error)));
                                 }
                             }
                         }
@@ -1708,7 +1733,23 @@ fn run_insert_rows(
             };
         // Go's LOAD DATA sets `ErrGroupNoMatchedPartition` to a warning, which
         // its IGNORE and REPLACE batch check (`getKeysNeedCheck`) honours.
-        let partition_warns = insert.ignore || (load_restrictive.is_some() && insert.replace);
+        let partition_warns =
+            (insert.ignore && !has_on_duplicate) || (load_restrictive.is_some() && insert.replace);
+        // Go `batchUpdateDupRows`: `getKeysNeedCheck` warns of every row of the
+        // batch without a partition, and `addRecord` then fails on the first.
+        let warn_partition_errors = |catalog: &mut SessionExtendedInfoSchema, rows: &[Vec<Datum>]| {
+            let table = target(catalog, &database, &table_name);
+            for candidate in rows {
+                let row = extra_handle_offset.map_or(&candidate[..], |offset| &candidate[..offset]);
+                let checked = match &insert_partition_ids {
+                    Some(partitions) => table.validate_insert_partitions(row, partitions, ctx),
+                    None => table.locate_partition(row, ctx).map(|_| ()),
+                };
+                if let Err(error) = checked {
+                    let _ = handle_partition_write_error(kv_write_error(error), true, ctx);
+                }
+            }
+        };
         // Go `checkRows`' `ignored` marks of the batch's rows.
         let mut fk_ignored = vec![false; new_rows.len()];
         // Go `InsertExec.exec` / `ReplaceExec.exec` run once per batch.
@@ -1832,6 +1873,9 @@ fn run_insert_rows(
                 if let Err(error) = target(catalog, &database, &table_name)
                     .validate_insert_partitions(row, partitions, ctx)
                 {
+                    if insert.ignore && has_on_duplicate {
+                        warn_partition_errors(catalog, &new_rows[position..]);
+                    }
                     handle_partition_write_error(kv_write_error(error), partition_warns, ctx)?;
                     continue;
                 }
@@ -1846,6 +1890,9 @@ fn run_insert_rows(
                 }) {
                     Ok(conflicts) => conflicts,
                     Err(error) => {
+                        if insert.ignore && has_on_duplicate {
+                            warn_partition_errors(catalog, &new_rows[position..]);
+                        }
                         handle_partition_write_error(kv_write_error(error), partition_warns, ctx)?;
                         continue;
                     }
@@ -1873,7 +1920,7 @@ fn run_insert_rows(
                                 .conflicting_row(
                                     crate::statement_store_ref(ctx),
                                     conflict,
-                                    &tidb_table::tables::RowDecodeContext::for_write(ctx),
+                                    &old_row_decode_context(&table, &database, ctx),
                                 )
                                 .map_err(|e| kv_read_error("row read failed", e))?;
                             if update_record::equal_datums_as_binary(&existing, row)? {
@@ -2037,6 +2084,9 @@ fn run_insert_rows(
                         fk.borrow_mut()
                             .insert_row_need_to_check(catalog, &database, &table_name, row, ctx)?;
                     }
+                    if is_ttl_table {
+                        ctx.add_insert_ttl_row();
+                    }
                 }
                 Err(error) => {
                     let rendered = kv_write_error(error);
@@ -2054,7 +2104,8 @@ fn run_insert_rows(
                     }
                     // Go's per-row skip writes nothing and rewinds nothing;
                     // earlier conforming rows of the same statement survive.
-                    handle_partition_write_error(rendered, insert.ignore, ctx)?;
+                    // `batchUpdateDupRows`' `addRecord` returns its error.
+                    handle_partition_write_error(rendered, insert.ignore && !has_on_duplicate, ctx)?;
                 }
             }
         }
@@ -2160,8 +2211,8 @@ fn adjust_auto_random_datum(
                 tidb_datatype::types_errors::ERR_OVERFLOW
                     .gen_with_stack(format!("constant {value} overflows {type_name}")),
             ),
-            AutoRandomError::AutoId(AutoIdError::Store(detail)) => {
-                DriverError::from(tidb_terror::MysqlError::unknown(detail.0))
+            AutoRandomError::AutoId(AutoIdError::Store(error)) => {
+                DriverError::from(tidb_terror::MysqlError::from(error))
             }
             AutoRandomError::NotApplicable
             | AutoRandomError::RebaseOverflow { .. }
@@ -2634,6 +2685,21 @@ struct PreparedOnDuplicate {
     row_types: Vec<FieldType>,
 }
 
+/// The context an old row is decoded under. An error of a virtual generated
+/// column names the columns `schema.table.column`, as Go's `ColumnInfos2ColumnsAndNames`
+/// names them; a table without one reads no name.
+fn old_row_decode_context(
+    table: &tidb_table::tables::TableCommon,
+    database: &str,
+    ctx: &crate::StmtContext,
+) -> tidb_table::tables::RowDecodeContext {
+    let decode = tidb_table::tables::RowDecodeContext::for_write(ctx);
+    if table.columns().iter().any(|column| column.generated.as_ref().is_some_and(|generated| !generated.stored)) {
+        return decode.with_qualifier(database, &table.name());
+    }
+    decode
+}
+
 /// Go `ON DUPLICATE KEY UPDATE`: applies the assignments to the row already
 /// stored, and reports what the statement counts as affected.
 ///
@@ -2667,7 +2733,7 @@ fn apply_on_duplicate(
         .conflicting_row(
             &*store,
             conflict,
-            &tidb_table::tables::RowDecodeContext::for_write(ctx),
+            &old_row_decode_context(table, database, ctx),
         )
         .map_err(|e| kv_read_error("row read failed", e))?;
     let field_types: Vec<FieldType> = column_list.iter().map(|(_, ft)| ft.clone()).collect();
@@ -2707,7 +2773,7 @@ fn apply_on_duplicate(
             let chunk = row_chunk(&row4_update, &prepared.row_types)?;
             let value = assignment
                 .value
-                .eval(ctx, chunk.get_row(0))
+                .eval_datum(ctx, chunk.get_row(0))
                 .map_err(|e| DriverError::Exec(ExecError::Eval(e)))?;
             let value = cast_value_for_assignment(
                 value,
@@ -2912,6 +2978,10 @@ pub fn run_update_stmt_with_physical(
         let mut plan = compile_update_plan(update, catalog, current_db, ctx)?;
         return run_update_stmt_with_physical(update, catalog, current_db, ctx, Some(&mut plan));
     };
+    if is_table_dual(plan) {
+        crate::explain::publish_shared_physical_process_info(ctx, plan, catalog)?;
+        return Ok(0);
+    }
     prepare_update_plan(
         tidb_planner_core_operator_physicalop::PhysicalPlan::make_unique(plan),
         catalog,
@@ -2927,6 +2997,12 @@ pub fn run_update_stmt_with_physical(
     // Go reads `StmtCtx.AffectedRows` once the statement, its foreign-key
     // cascades included, has run.
     Ok(ctx.affected_rows())
+}
+
+/// Whether Go `tryUpdatePointPlan` / `tryDeletePointPlan` planned the whole
+/// statement as a `PhysicalTableDual`: it writes no row and sets no message.
+fn is_table_dual(plan: &tidb_planner_core_operator_physicalop::PhysicalPlan) -> bool {
+    matches!(plan, tidb_planner_core_operator_physicalop::PhysicalPlan::TableDual(_))
 }
 
 /// Go `ExecStmt.buildExecutor`'s preparation of an UPDATE plan.
@@ -2971,9 +3047,8 @@ fn run_prepared_update(
         catalog,
         current_db,
         ctx,
-        root.select_plan.as_deref(),
+        root.select_plan.as_ref(),
         Some(root.update_expressions.as_slice()),
-        root.fast_update_list,
         root.fk_triggers.as_slice(),
         (root.update_tables.as_slice(), root.update_assigns.as_slice()),
         &dml,
@@ -3092,12 +3167,12 @@ fn mark_dml_point_source_lock(plan: &mut tidb_planner_core_operator_physicalop::
     use tidb_planner_core_operator_physicalop::PhysicalPlan;
     match plan {
         PhysicalPlan::Dml(root) => {
-            if let Some(child) = root.select_plan.as_deref_mut() {
+            if let Some(child) = root.select_plan.as_mut() {
                 mark_dml_point_source_lock(child, pessimistic);
             }
         }
         PhysicalPlan::TableReader(reader) => {
-            if let Some(child) = reader.table_plan.as_deref_mut() {
+            if let Some(child) = reader.table_plan.as_mut() {
                 mark_dml_point_source_lock(child, pessimistic);
             }
         }
@@ -3124,7 +3199,6 @@ fn run_update_with_physical(
     ctx: &crate::StmtContext,
     physical_source: Option<&tidb_planner_core_operator_physicalop::PhysicalPlan>,
     planned_update_expressions: Option<&[Option<Expression>]>,
-    fast_update_list: bool,
     fk_triggers: &[FkTriggerNode],
     multi_layout: (
         &[tidb_planner_core_operator_physicalop::UpdateTablePos],
@@ -3186,15 +3260,9 @@ fn run_update_with_physical(
         _ => {}
     }
     let table_meta = UpdateTableMeta::of(table, memo);
-    let UpdateTableMeta { stored_meta, visible_offsets, field_types, stored_handle_slot, handle_type, .. } =
+    let UpdateTableMeta { stored_meta, visible_offsets, field_types, stored_handle_slot, .. } =
         &*table_meta;
-    let (stored_handle_slot, handle_type) = (*stored_handle_slot, handle_type.clone());
-    let assignment_type = |offset: usize| -> FieldType {
-        match stored_meta.get(offset) {
-            Some(meta) => meta.field_type.clone(),
-            None => handle_type.clone().expect("only the extra handle follows the columns"),
-        }
-    };
+    let stored_handle_slot = *stored_handle_slot;
 
     // Go `buildUpdateLists` resolved every SET item at plan time: the planner's
     // assignments name the target column of each expression.
@@ -3215,28 +3283,6 @@ fn run_update_with_physical(
     // inner query needs an immutable view of the complete statement snapshot,
     // including the target table itself, and no write is applied until every
     // replacement has been staged.
-    // Go's fast plan (`tryUpdatePointPlan`) reads through a bare point plan,
-    // and its `buildOrderedList` casts every assignment to the target column.
-    if !fast_update_list
-        && try_update_point_plan(update)
-        && physical_source.as_deref().is_some_and(|plan| {
-            matches!(
-                plan,
-                tidb_planner_core_operator_physicalop::PhysicalPlan::PointGet(_)
-                    | tidb_planner_core_operator_physicalop::PhysicalPlan::BatchPointGet(_)
-            )
-        })
-    {
-        for (offset, expression) in &mut set_exprs {
-            *expression = tidb_planner::plan_builder::ordered_list::cast_point_update_assignment(
-                expression.as_ref().clone(),
-                &assignment_type(*offset),
-                ctx,
-            )
-            .map(std::borrow::Cow::Owned)
-            .map_err(|error| DriverError::Exec(ExecError::Eval(error)))?;
-        }
-    }
     let partition_ids = match catalog.get_in(&database, &name) {
         Some(TableEntry::Kv(kv)) if table_ref.partitions.is_empty() => None,
         Some(TableEntry::Kv(kv)) => {
@@ -3411,7 +3457,6 @@ struct UpdateTableMeta {
     /// The statement's columns' types, then the extra handle's.
     field_types: Vec<FieldType>,
     stored_handle_slot: Option<usize>,
-    handle_type: Option<FieldType>,
 }
 
 impl UpdateTableMeta {
@@ -3456,9 +3501,8 @@ impl UpdateTableMeta {
             TableEntry::Kv(kv) => kv.visible_offsets().to_vec(),
             _ => (0..column_metadata(table).len()).collect(),
         };
-        let handle_type = extra_handle_slot.map(|slot| column_list[slot].1.clone());
         let field_types = column_list.into_iter().map(|(_, field_type)| field_type).collect();
-        Self { table: kv, stored_meta, visible_offsets, field_types, stored_handle_slot, handle_type }
+        Self { table: kv, stored_meta, visible_offsets, field_types, stored_handle_slot }
     }
 }
 
@@ -3515,7 +3559,7 @@ impl UpdateRowEvaluator<'_> {
         let mut new_row = row.to_vec();
         for (offset, expr) in self.set_exprs {
             let value = expr
-                .eval(self.ctx, physical_row)
+                .eval_datum(self.ctx, physical_row)
                 .map_err(|error| DriverError::Exec(ExecError::Eval(error)))?;
             // ExtraHandleID has no column metadata in Go composeNewRow:
             // evaluate it, but neither cast it nor put it in the writable row.
@@ -3689,6 +3733,10 @@ pub fn run_delete_stmt_with_physical(
         let mut plan = compile_delete_plan(delete, catalog, current_db, ctx)?;
         return run_delete_stmt_with_physical(delete, catalog, current_db, ctx, Some(&mut plan), batch);
     };
+    if is_table_dual(plan) {
+        crate::explain::publish_shared_physical_process_info(ctx, plan, catalog)?;
+        return Ok(0);
+    }
     let prepared = PhysicalPlan::make_unique(plan);
     mark_dml_point_source_lock(prepared, ctx.pessimistic_transaction());
     super::physical_builder::prepare_execution_plan(prepared, catalog, ctx)?;
@@ -3704,7 +3752,7 @@ pub fn run_delete_stmt_with_physical(
         catalog,
         current_db,
         ctx,
-        root.select_plan.as_deref(),
+        root.select_plan.as_ref(),
         &root.fk_triggers,
         root.delete_col_pos.as_ref(),
         &root.delete_tables,

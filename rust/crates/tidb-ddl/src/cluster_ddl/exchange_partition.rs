@@ -77,7 +77,7 @@ pub(crate) fn exchange_table_partition_job(
                 ),
             )
         })?;
-    check_table_def_compatible(&partitioned, &standalone)?;
+    check_exchange_partition_table_def_compatible(&partitioned, &standalone)?;
     let mut job = session_job(job_context, ActionType::ACTION_EXCHANGE_TABLE_PARTITION);
     job.schema_id = standalone_db_id;
     job.table_id = standalone.id;
@@ -319,7 +319,7 @@ pub(super) fn on_exchange_table_partition(
             ));
         }
         check_exchange_partition(&partitioned, &standalone)
-            .and_then(|()| check_table_def_compatible(&partitioned, &standalone))
+            .and_then(|()| check_exchange_partition_table_def_compatible(&partitioned, &standalone))
             .and_then(|()| {
                 check_exchange_partition_placement_policy(
                     txn,
@@ -412,6 +412,7 @@ pub(super) fn on_exchange_table_partition(
                         job_id: active.job.id,
                         schema_name: active.job.schema_name.clone(),
                         query: active.job.query.clone(),
+                        priority: active.job.priority,
                         stage: ReorgStageRequest::CheckExchangePartition(Box::new(check)),
                         table: Box::new(standalone.clone_like_go()),
                         index_ids: Vec::new(),
@@ -426,6 +427,7 @@ pub(super) fn on_exchange_table_partition(
                         clean_up_global_index: false,
                         partition_phase: None,
                         schema_id: active.job.schema_id,
+                        metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
                     }),
                 });
             }

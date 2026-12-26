@@ -38,7 +38,7 @@ fn other_value(name: &str) -> String {
         _ => {}
     }
     let def = get_sys_var(name).unwrap();
-    let default = def.validate_in_scope(def.value, SCOPE_GLOBAL).map_or_else(|_| def.value.to_owned(), |v| v.value);
+    let default = def.validate_in_scope(def.value, SCOPE_GLOBAL).unwrap_or_else(|_| def.value.to_owned());
     match def.var_type {
         TypeFlag::Bool => if default.eq_ignore_ascii_case("ON") || default == "1" { "OFF" } else { "ON" }.to_owned(),
         TypeFlag::Enum => def

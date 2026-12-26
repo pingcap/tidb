@@ -255,6 +255,26 @@ fn version() {
     assert_eq!(rewrite("version()").static_type().unwrap().flen(), 64);
 }
 
+/// Go `TestVersionWithUpdate` (`builtin_info_test.go`).
+#[test]
+fn version_with_update() {
+    let update = crate::builtin_info::version_with_update;
+    assert_eq!(
+        eval_info("version_with_update", text_ft(), &InfoColumns::default()),
+        Datum::new_string_datum(update(&runtime_versions().server_version).into_bytes())
+    );
+    assert_eq!(rewrite("version_with_update()").static_type().unwrap().flen(), 66);
+    for (version, expected) in [
+        ("8.0.11-TiDB-v9.0.0", "8.0.11.0-TiDB-v9.0.0"),
+        ("8.0.11-TiDB-CLOUD.202603.0", "8.0.11.0-TiDB-CLOUD.202603.0"),
+        ("8.4.2", "8.4.2.0"),
+        ("8.4.2.1-custom", "8.4.2.1-custom"),
+        ("custom", "custom"),
+    ] {
+        assert_eq!(update(version), expected, "{version}");
+    }
+}
+
 /// Go `pkg/expression/builtin_info_test.go:163 TestBenchMark`.
 #[test]
 fn bench_mark() {

@@ -186,6 +186,7 @@ pub(crate) fn split_index_filter_conditions(
 /// left when any does, and the positions of the full-length columns the
 /// equalities pin, for [`mark_const_cols`].
 fn split_correlated_access(
+    context: &AccessPathDerivationContext<'_>,
     access_count: usize,
     remained: &[Expression],
     eq_or_in_count: usize,
@@ -195,12 +196,16 @@ fn split_correlated_access(
         return Default::default();
     }
     let (cols, lengths): (Vec<_>, Vec<_>) = columns.iter().cloned().unzip();
-    tidb_planner_core_operator_logicalop::data_source_paths::split_correlated_access_conditions(
+    let split = tidb_planner_core_operator_logicalop::data_source_paths::split_correlated_access_conditions(
         remained,
         &cols,
         &lengths,
         eq_or_in_count,
-    )
+    );
+    if let (false, Some(marker)) = (split.0.is_empty(), context.plan_cache_marker) {
+        marker.set_skip_plan_cache("Correlated subquery is not cached currently");
+    }
+    split
 }
 
 /// Go `markConstCol`: the columns at `positions` hold one value.
@@ -222,7 +227,7 @@ pub(crate) fn correlated_access_count_after_access(
     count_after_access: f64,
     access_columns: &[Column],
 ) -> f64 {
-    let Some(stats) = source.table_stats.as_ref() else {
+    let Some(stats) = source.table_stats.as_deref() else {
         return count_after_access;
     };
     let hist = stats.hist_coll();
@@ -261,6 +266,7 @@ pub(crate) fn derive_index_path_stats(
     // Go `deriveIndexPathStats`: with every access condition an equality or
     // IN, `SplitCorColAccessCondFromFilters` extends the access prefix.
     let (moved, remained, pinned) = split_correlated_access(
+        context,
         path.access_conds.len(),
         &path.table_filters,
         path.eq_or_in_cond_count,
@@ -281,7 +287,7 @@ pub(crate) fn derive_index_path_stats(
     let derived = if idx_cols.is_empty() {
         let realtime = source
             .table_stats
-            .as_ref()
+            .as_deref()
             .and_then(|stats| stats.hist_coll())
             .map_or(0.0, |hist| hist.realtime_count() as f64);
         tidb_stats::RowEstimate::new(realtime, 0.0, 0.0)
@@ -320,7 +326,7 @@ pub(crate) fn derive_index_path_stats(
                 );
             }
             if let (Some(filtered), Some(table)) =
-                (source.base.base.stats_info(), source.table_stats.as_ref())
+                (source.base.base.stats_info(), source.table_stats.as_deref())
             {
                 if estimate.est + tidb_planner_core_cost::TOLERANCE_FACTOR < filtered.row_count()
                     && super::index_merge::path_ranges_include_appended_handle(path)
@@ -389,6 +395,14 @@ pub(crate) fn table_path_handle(source: &DataSource) -> (Option<&Column>, tidb_d
     (handle_column, handle_type)
 }
 
+/// Go `AccessPath.IsFullScanRange`: whether some range of `path` reads the
+/// whole table.
+pub(crate) fn is_full_scan_range(source: &DataSource, path: &AccessPath) -> bool {
+    let unsigned_int_handle =
+        path.is_int_handle_path && source.pk_is_handle() && table_path_handle(source).1.is_unsigned();
+    tidb_ranger::types::has_full_range(&path.ranges, unsigned_int_handle)
+}
+
 /// Derive a table alternative from its own conditions without applying the
 /// ordinary datasource output-count lower bound to merge partials: `path`'s
 /// `IdxCols` (a common handle's), ranges, access conditions and
@@ -441,6 +455,7 @@ pub(crate) fn detach_table_path(
                 .map_err(map_error)?;
             if correlated_access {
                 let (moved, remained, pinned) = split_correlated_access(
+                    context,
                     detached.access_conds.len(),
                     &detached.remained_conds,
                     detached.eq_or_in_count,
@@ -455,12 +470,10 @@ pub(crate) fn detach_table_path(
             detached
         }
     } else {
-        let access = handle_column.as_ref().map_or_else(Vec::new, |handle| {
-            tidb_ranger::detacher::extract_access_conditions_for_column(conditions, handle, true)
-                .into_iter()
-                .cloned()
-                .collect::<Vec<_>>()
-        });
+        let (mut access, mut remained) = match handle_column.as_ref() {
+            Some(handle) => tidb_ranger::detacher::detach_conds_for_column(conditions, handle, true),
+            None => (Vec::new(), conditions.to_vec()),
+        };
         let built = tidb_ranger::ranger::build_table_range_in(
             &access,
             &handle_type,
@@ -479,32 +492,30 @@ pub(crate) fn detach_table_path(
                 handler.record_range_fallback(context.range_max_size);
             }
         }
-        let mut detached = tidb_ranger::detacher::DetachRangeResult {
-            ranges: built.ranges,
-            access_conds: built.access_conds.to_vec(),
-            remained_conds: tidb_ranger::detacher::remove_conditions(
-                conditions,
-                built.access_conds,
-            ),
-            ..Default::default()
-        };
+        remained.extend_from_slice(built.remained_conds);
+        let ranges = built.ranges;
+        let kept = built.access_conds.len();
         // Go `deriveTablePathStats`: with no access condition, the first
         // `pk = correlated_col` filter becomes the access condition; the
         // executor rebuilds its range for each outer row.
-        if correlated_access && detached.access_conds.is_empty() {
+        if correlated_access && access.is_empty() {
             if let Some(handle) = handle_column.as_ref() {
-                if let Some(position) = detached
-                    .remained_conds
-                    .iter()
-                    .position(|condition| is_handle_eq_correlated(condition, handle))
+                if let Some(position) =
+                    remained.iter().position(|condition| is_handle_eq_correlated(condition, handle))
                 {
-                    let condition = detached.remained_conds.remove(position);
-                    detached.access_conds.push(condition);
+                    access.push(remained.remove(position));
                     correlated_access_count = 1;
                 }
             }
+        } else {
+            access.truncate(kept);
         }
-        detached
+        tidb_ranger::detacher::DetachRangeResult {
+            ranges,
+            access_conds: access,
+            remained_conds: remained,
+            ..Default::default()
+        }
     };
     // Go `detachCondAndBuildRangeForPath` fills `ConstCols` for the
     // common-handle path it builds ranges for.
@@ -594,7 +605,7 @@ pub(crate) fn fill_table_path(
     }
     let stats = source
         .table_stats
-        .as_ref()
+        .as_deref()
         .or_else(|| source.base.base.stats_info());
     let mut count_after_access = stats.map(|stats| stats.row_count());
     // Go `deriveCommonHandleTablePathStats`: with any condition, the PRIMARY
@@ -612,13 +623,14 @@ pub(crate) fn fill_table_path(
         }
         _ => None,
     };
-    if !path.access_conds.is_empty() {
-        count_after_access = match common_index {
-            Some(_) => common_estimate
-                .map(|estimate| estimate.est)
-                .or(count_after_access),
-            None => Some(estimate_int_table_path(source, path, context)?),
-        };
+    match common_index {
+        Some(_) if !path.access_conds.is_empty() => {
+            count_after_access = common_estimate.map(|estimate| estimate.est).or(count_after_access);
+        }
+        None if !source.pushed_down_conds.is_empty() => {
+            count_after_access = Some(estimate_int_table_path(source, path, context)?);
+        }
+        _ => {}
     }
     let mut count_before_split = None;
     if path.correlated_access_count > 0 {
@@ -673,15 +685,23 @@ pub(crate) fn estimate_int_table_path(
 ) -> Result<f64, PlanError> {
     let Some(stats) = source
         .table_stats
-        .as_ref()
+        .as_deref()
         .or_else(|| source.base.base.stats_info())
     else {
         return Ok(path.ranges.len() as f64);
     };
-    if path.access_conds.is_empty() && !path.ranges.is_empty() {
+    // Go `deriveTablePathStats`: a path without access conditions reads the
+    // whole table, but a partitioned table still asks its handle's statistics.
+    let (handle_column, handle_type) = table_path_handle(source);
+    let Some(handle_id) = handle_column.as_ref().map(|column| column.id) else {
+        return Ok(stats.row_count());
+    };
+    let partitioned =
+        source.table_info.as_ref().is_some_and(|info| info.read().get_partition_info().is_some());
+    if path.access_conds.is_empty() && !path.ranges.is_empty() && !partitioned {
         return Ok(stats.row_count());
     }
-    let (handle_column, handle_type) = table_path_handle(source);
+    source.record_used_item(context.used_stats_recorder, handle_id, false);
     let hist = stats.hist_coll();
     let column = handle_column
         .as_ref()

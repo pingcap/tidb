@@ -54,7 +54,7 @@
  {
   "SQL": "explain format = 'brief' select * from t1 where b = 1 and a in (select a from t2) and a not in (select a from snn)",
   "Rows": [
-   "IndexHashJoin 6.40 root  anti semi join, inner:IndexReader, left side:Apply, outer key:test.t1.a, inner key:test.snn.a, equal cond:eq(test.t1.a, test.snn.a)",
+   "Apply 6.40 root  CARTESIAN anti semi join, left side:Apply",
    "├─Apply(Build) 8.00 root  CARTESIAN semi join, left side:TableReader",
    "│ ├─TableReader(Build) 10.00 root  data:Selection",
    "│ │ └─Selection 10.00 cop[tikv]  eq(test.t1.b, 1)",
@@ -63,8 +63,10 @@
    "│   └─IndexReader 10.00 root  index:Limit",
    "│     └─Limit 10.00 cop[tikv]  offset:0, count:1",
    "│       └─IndexRangeScan 10.00 cop[tikv] table:t2, index:a(a) range: decided by [eq(test.t2.a, test.t1.a)], keep order:false, stats:pseudo",
-   "└─IndexReader(Probe) 10.00 root  index:IndexRangeScan",
-   "  └─IndexRangeScan 10.00 cop[tikv] table:snn, index:a(a) range: decided by [eq(test.snn.a, test.t1.a)], keep order:false, stats:pseudo"
+   "└─Limit(Probe) 8.00 root  offset:0, count:1",
+   "  └─IndexReader 8.00 root  index:Limit",
+   "    └─Limit 8.00 cop[tikv]  offset:0, count:1",
+   "      └─IndexRangeScan 8.00 cop[tikv] table:snn, index:a(a) range: decided by [eq(test.snn.a, test.t1.a)], keep order:false, stats:pseudo"
   ]
  },
  {

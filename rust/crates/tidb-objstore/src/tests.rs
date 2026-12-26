@@ -833,8 +833,7 @@ fn test_backend_options_redacted() {
 /// Go `TestS3SSEKMSContextURL`.
 #[test]
 fn test_s3_sse_kms_context_url() {
-    use base64::Engine as _;
-    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    let b64 = |s: &str| tidb_goruntime::go_base64::encode_to_string(s.as_ref());
     let context_json = r#"{"kk":"¾","tenant":"租户😀","value":"a+b / = & ?"}"#;
     let normalized = r#"{"kk":"¾","tenant":"租户😀","value":"a+b / = \u0026 ?"}"#;
     let encoded = b64(normalized);

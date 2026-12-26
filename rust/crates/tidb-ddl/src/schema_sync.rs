@@ -433,7 +433,7 @@ impl SchemaSyncAck {
         let syncer_context = self.syncer_context.clone();
         let syncer_cancel = self.syncer_cancel.clone();
         let syncer_thread =
-            match crate::worker::sql_worker_thread("schema-version-mirror").spawn({
+            match tidb_worker_stack::sql_worker_thread("schema-version-mirror").spawn({
                 let syncer = Arc::clone(&syncer);
                 let context = syncer_context.clone();
                 move || syncer.sync_job_schema_ver_loop(&context)
@@ -453,7 +453,7 @@ impl SchemaSyncAck {
         let global_watch_syncer = Arc::clone(&syncer);
         let global_watch_context = syncer_context.clone();
         let global_watch_waker = reload_waker.clone();
-        let global_watch_thread = match crate::worker::sql_worker_thread(
+        let global_watch_thread = match tidb_worker_stack::sql_worker_thread(
             "schema-global-reload-watch",
         )
         .spawn(move || {
@@ -477,7 +477,7 @@ impl SchemaSyncAck {
         let tick = tick.max(MDL_CHECK_LOOK_DURATION);
         let ack_syncer = Arc::clone(&syncer);
         let ack_context = syncer_context.clone();
-        let thread = match crate::worker::sql_worker_thread("schema-sync-ack").spawn(move || {
+        let thread = match tidb_worker_stack::sql_worker_thread("schema-sync-ack").spawn(move || {
             run_ack_loop(
                 &catalog,
                 &pins,

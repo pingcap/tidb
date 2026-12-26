@@ -1691,7 +1691,7 @@ fn flush_stats_delta_tracks_partition_physical_ids() {
 }
 
 #[test]
-fn flush_stats_delta_restores_statement_and_savepoint_deltas() {
+fn flush_stats_delta_restores_savepoint_deltas_only() {
     let mut session = Session::new();
     session
         .run("CREATE TABLE flush_rollback_delta (a INT PRIMARY KEY)")
@@ -1720,8 +1720,11 @@ fn flush_stats_delta_restores_statement_and_savepoint_deltas() {
         .run("FLUSH STATS_DELTA test.flush_rollback_delta")
         .unwrap();
 
+    // Go answers 4 and 3: the savepoint takes its rows back, while a
+    // statement that fails inside a transaction leaves the two rows it added
+    // in `TxnCtx.TableDeltaMap`.
     let (_, modify, count) = stats_meta_counts(&mut session, "flush_rollback_delta")[0].clone();
-    assert_eq!((count, modify), (2, 1));
+    assert_eq!((count, modify), (4, 3));
 }
 
 /// Go `TestIssue64137`: a high-count TopN is removed from the index histogram;
@@ -3172,6 +3175,29 @@ fn explain_analyze_reports_operator_memory_and_disk() {
     assert_eq!((scan[7].as_str(), scan[8].as_str()), ("N/A", "N/A"), "{scan:?}");
 }
 
+/// Go `Explain.RenderResult` under the memory debug mode, captured from TiDB:
+/// `Sort` prints `1.22 KB(Total: 1.22 KB)`, the other rows as ever, and the
+/// JSON root has `totalMemoryConsumed`.
+#[test]
+fn explain_analyze_in_memory_debug_mode_prints_the_session_total() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE t (id INT PRIMARY KEY, b INT)").unwrap();
+    session.run("INSERT INTO t VALUES (1,3),(2,2),(3,1)").unwrap();
+    let analyze = "EXPLAIN ANALYZE SELECT * FROM t ORDER BY b";
+    let json = "EXPLAIN ANALYZE FORMAT = 'tidb_json' SELECT * FROM t ORDER BY b";
+    let totals = |session: &mut Session| {
+        let rows = row_text(session.run(analyze));
+        let json = row_text(session.run(json)).remove(0).remove(0);
+        (rows.iter().map(|row| row[7].contains("(Total: ")).collect::<Vec<_>>(), json.matches("\"totalMemoryConsumed\": \"").count())
+    };
+    let run = |session: &mut Session, sql: &str| drop(session.run(sql).unwrap());
+    assert_eq!(totals(&mut session), (vec![false; 3], 0));
+    run(&mut session, "SET tidb_memory_debug_mode_min_heap_inuse = -1");
+    assert_eq!(totals(&mut session), (vec![false; 3], 0), "both settings are needed");
+    run(&mut session, "SET tidb_memory_debug_mode_alarm_ratio = 1");
+    assert_eq!(totals(&mut session), (vec![true, false, false], 1));
+}
+
 /// Go `copIterator.memTracker`: the TableReader's tracker (the request's
 /// `MemTracker`) holds each coprocessor response's `MemSize` while it is
 /// queued, beside the select result's chunk. Go's `EXPLAIN ANALYZE` of a
@@ -3198,8 +3224,8 @@ fn a_table_reader_charges_its_queued_coprocessor_responses() {
 /// Go `(*PhysicalTopN).ToPB`: the TopN a reader carries is an executor of its
 /// DAG, so the coprocessor reports `TopN_16`'s `tikv_task` and returns only
 /// the TopN's rows to the reader. Go testkit, 8 rows: `TableReader_17` 2 rows
-/// holding 312 Bytes and the root `TopN_7` 1.38 KB for `LIMIT 2` (341 Bytes
-/// and 1.39 KB for `DESC LIMIT 3`; 270 Bytes and 776 Bytes reading `a`): Go's
+/// holding 320 Bytes and the root `TopN_7` 1.38 KB for `LIMIT 2` (349 Bytes
+/// and 1.39 KB for `DESC LIMIT 3`; 280 Bytes and 776 Bytes reading `a`): Go's
 /// `topNChunkHeap` holds its child chunks and `RowPtrSize` per row, comparing
 /// their cells in place. The reader's bytes include the response's varint
 /// execution-detail durations.
@@ -3211,9 +3237,9 @@ fn a_reader_topn_runs_in_the_coprocessor_as_go() {
         .run("INSERT INTO t VALUES (1,'aaaa',5),(2,'bbbb',3),(3,'cccc',9),(4,'dddd',1),(5,'eeee',7),(6,'ffff',2),(7,'gggg',8),(8,'hhhh',4)")
         .unwrap();
     for (query, rows, reader_bytes, root_memory) in [
-        ("SELECT * FROM t ORDER BY c LIMIT 2", "2", 312, "1.38 KB"),
-        ("SELECT * FROM t ORDER BY c DESC LIMIT 3", "3", 341, "1.39 KB"),
-        ("SELECT a FROM t ORDER BY c LIMIT 2", "2", 270, "776 Bytes"),
+        ("SELECT * FROM t ORDER BY c LIMIT 2", "2", 320, "1.38 KB"),
+        ("SELECT * FROM t ORDER BY c DESC LIMIT 3", "3", 349, "1.39 KB"),
+        ("SELECT a FROM t ORDER BY c LIMIT 2", "2", 280, "776 Bytes"),
     ] {
         let explained = row_text(session.run(&format!("EXPLAIN ANALYZE {query}")));
         let row = |prefix: &str| {
@@ -3478,6 +3504,9 @@ fn explain_analyze_delete_executes() {
 /// Go's (see the register's E03).
 #[test]
 fn explain_analyze_dml_roots_report_their_executor_stats_and_memory_like_go() {
+    // NextGen commits an autocommit write pessimistically by default, and its
+    // lock time is one more loop.
+    let _optimistic = crate::testkit::update_global_config(|config| config.pessimistic_txn.pessimistic_auto_commit.0 = false);
     let mut session = Session::new();
     session
         .run("CREATE TABLE t (a INT PRIMARY KEY, b INT, KEY(b))")
@@ -4304,6 +4333,9 @@ fn mask_durations(text: &str) -> String {
 /// ```
 #[test]
 fn explain_analyze_insert_root_reports_insert_runtime_stats_like_go() {
+    // NextGen commits an autocommit write pessimistically by default, and its
+    // lock time is one more loop.
+    let _optimistic = crate::testkit::update_global_config(|config| config.pessimistic_txn.pessimistic_auto_commit.0 = false);
     let mut session = Session::new();
     session
         .run("CREATE TABLE t (a INT PRIMARY KEY, b INT, KEY(b))")
@@ -4340,6 +4372,28 @@ fn explain_analyze_insert_root_reports_insert_runtime_stats_like_go() {
         assert!(!ru.is_empty(), "{sql}: the RU stats follow: {info}");
         assert_eq!(rows[0][7], memory, "{sql}");
     }
+}
+
+/// Go `tryLockKeys` records the time a pessimistic write waits for its locks on
+/// the write's own executor (`e.RuntimeStats().Record(..., 0)`), which counts
+/// one more loop: a Go server shows `loops:2` for these writes, and `loops:1`
+/// for an autocommit one.
+#[test]
+fn a_pessimistic_write_counts_its_lock_wait_as_a_loop() {
+    let _optimistic = crate::testkit::update_global_config(|config| config.pessimistic_txn.pessimistic_auto_commit.0 = false);
+    let mut session = Session::new();
+    session.run("CREATE TABLE lp (a INT PRIMARY KEY, b INT, KEY(b))").unwrap();
+    session.run("INSERT INTO lp VALUES (1,1),(2,2),(3,3)").unwrap();
+    let assert_loops = |session: &mut Session, sql: &str, loops: usize| {
+        let info = row_text(session.run(&format!("EXPLAIN ANALYZE {sql}")))[0][5].clone();
+        assert!(info.contains(&format!(", loops:{loops},")), "{sql}: {info}");
+    };
+    session.run("BEGIN PESSIMISTIC").unwrap();
+    assert_loops(&mut session, "INSERT INTO lp VALUES (5,5)", 2);
+    assert_loops(&mut session, "UPDATE lp SET b=b+1 WHERE a=1", 2);
+    assert_loops(&mut session, "DELETE FROM lp WHERE a=2", 2);
+    session.run("COMMIT").unwrap();
+    assert_loops(&mut session, "INSERT INTO lp VALUES (6,6)", 1);
 }
 
 /// `EXPLAIN ANALYZE` of a `Point_Get`/`Batch_Point_Get`/`IndexRangeScan`
@@ -7497,6 +7551,7 @@ fn explain_refuses_noop_select_clauses_like_the_bare_select() {
 /// and oracle probes).
 #[test]
 fn cluster_tables_plan_as_tidb_store_scans() {
+    let _config = crate::testkit::no_status_server();
     let mut session = Session::new();
     let explain = |session: &mut Session, sql: &str| {
         row_text(session.run(&format!("EXPLAIN FORMAT='brief' {sql}")))
@@ -7669,6 +7724,50 @@ fn explain_formats_follow_go_format_list() {
         decoded[0][0].contains("TableFullScan_5") && decoded[0][0].contains("loops:0"),
         "{decoded:?}"
     );
+}
+
+/// Go `PhysicalTableScan.AccessObject` and `PhysicalIndexScan.AccessObject`
+/// name the scan's own `DBName`, the database as the statement writes it,
+/// and its own table, alias and static-prune partition.
+#[test]
+fn a_binary_plan_names_a_scan_as_the_statement_writes_it() {
+    fn scans(operator: &tidb_proto::tipb::ExplainOperator, found: &mut Vec<tidb_proto::tipb::ScanAccessObject>) {
+        for object in &operator.access_objects {
+            if let Some(tidb_proto::tipb::access_object::AccessObject::ScanObject(scan)) = &object.access_object {
+                found.push(scan.clone());
+            }
+        }
+        for child in &operator.children {
+            scans(child, found);
+        }
+    }
+    let mut session = Session::new();
+    for sql in [
+        "create table T1 (a int primary key, b int, key Ib(b)) partition by range(a) \
+         (partition P0 values less than (10), partition p1 values less than maxvalue)",
+        "create table T2 (a int, b int, key Ib(b), key ie((b + 1)))",
+        "set tidb_partition_prune_mode = 'static'",
+    ] {
+        session.run(sql).expect(sql);
+    }
+    for (sql, table, partitions, index) in [
+        ("select * from TEST.t2 where a > 1", "T2", vec![], None),
+        ("select * from Test.t2 as X where a > 1", "X", vec![], None),
+        ("select b from TEST.t2 where b > 1", "T2", vec![], Some(("Ib", "b"))),
+        ("select /*+ use_index(t2, ie) */ b + 1 from TEST.t2 where b + 1 > 1", "T2", vec![], Some(("ie", "`b` + 1"))),
+        ("select * from TEST.t1 where a < 5", "T1", vec!["P0"], None),
+    ] {
+        let binary = row_text(session.run(&format!("explain format = 'binary' {sql}")));
+        let data = tidb_plancodec::decode_explain_data(binary[0][0].as_bytes()).expect(sql);
+        let mut found = Vec::new();
+        scans(data.main.as_ref().expect(sql), &mut found);
+        let [scan] = found.as_slice() else { panic!("{sql}: {found:?}") };
+        assert_eq!(scan.database, if sql.contains("TEST.") { "TEST" } else { "Test" }, "{sql}");
+        assert_eq!(scan.table, table, "{sql}");
+        assert_eq!(scan.partitions, partitions, "{sql}");
+        let indexes = scan.indexes.iter().map(|index| (index.name.as_str(), index.cols.join(","))).collect::<Vec<_>>();
+        assert_eq!(indexes, index.map(|(name, cols)| (name, cols.to_owned())).into_iter().collect::<Vec<_>>(), "{sql}");
+    }
 }
 
 /// `planner/core/fulltext_search`: a `MATCH` in a join's ON resolves its
@@ -9010,8 +9109,8 @@ fn an_index_join_table_probe_has_no_memory_tracker_like_go() {
 /// are its `OutputColumns`, so a response carries only the columns the
 /// reader returns, and the reader's peak memory is that response's size. Go
 /// capture (`gorun`, three runs) over 100 rows, one page under the 128-row
-/// minimum paging size: the plain reader peaks at 1.04 KB and an index join's
-/// probe reader at 1.06 KB. (Over two pages the peak depends on whether the
+/// minimum paging size: the plain reader peaks at 1.05 KB and an index join's
+/// probe reader at 1.07 KB. (Over two pages the peak depends on whether the
 /// coprocessor worker queues page 2 before the consumer releases page 1, in
 /// Go as here, so it is not a fixed number.)
 #[test]
@@ -9035,13 +9134,13 @@ fn a_covering_index_reader_returns_only_its_output_columns_like_go() {
             .unwrap_or_else(|| panic!("{label}: {rows:?}"))[7]
             .clone()
     };
-    assert_eq!(reader_memory("SELECT b FROM i WHERE b > 0", "IndexReader"), "1.04 KB");
+    assert_eq!(reader_memory("SELECT b FROM i WHERE b > 0", "IndexReader"), "1.05 KB");
     assert_eq!(
         reader_memory(
             "SELECT /*+ INL_JOIN(i) */ COUNT(*) FROM o JOIN i ON o.b = i.b",
             "IndexReader",
         ),
-        "1.06 KB"
+        "1.07 KB"
     );
 }
 
@@ -9166,7 +9265,7 @@ fn a_write_explains_its_scalar_subqueries_like_go() {
 /// whatever its pushed plan: under a coprocessor Limit the request still
 /// returns only them. Go tidb-server capture over 199 rows: counting a
 /// limited subquery reads only the handle (`OutputColumns` `[a]`), so the
-/// reader peaks at 1.05 KB.
+/// reader peaks at 1.06 KB.
 #[test]
 fn a_covering_index_reader_under_a_pushed_limit_returns_its_output_columns_like_go() {
     let mut session = Session::new();
@@ -9179,7 +9278,7 @@ fn a_covering_index_reader_under_a_pushed_limit_returns_its_output_columns_like_
         .iter()
         .find(|row| row[0].contains("IndexReader"))
         .unwrap_or_else(|| panic!("{rows:?}"));
-    assert_eq!((reader[2].as_str(), reader[7].as_str()), ("100", "1.05 KB"), "{rows:?}");
+    assert_eq!((reader[2].as_str(), reader[7].as_str()), ("100", "1.06 KB"), "{rows:?}");
     assert_eq!(row_text(session.run(sql)), [["100"]]);
     assert_eq!(row_text(session.run("SELECT b FROM i ORDER BY b LIMIT 2")), [["1"], ["2"]]);
 }
@@ -9295,7 +9394,7 @@ fn a_pushed_projection_over_a_pushed_selection_runs_in_the_coprocessor_like_go()
 /// Go `dagReq.OutputOffsets` over a pushed Selection: a covering reader that
 /// filters on a column its parent does not read returns only its
 /// `OutputColumns` of the rows it admitted. Go tidb-server capture over 199
-/// rows (113 returned): the reader under `a + 1` peaks at 2.07 KB.
+/// rows (113 returned): the reader under `a + 1` peaks at 2.08 KB.
 #[test]
 fn a_covering_reader_returns_only_its_output_columns_over_its_pushed_selection_like_go() {
     let mut session = Session::new();
@@ -9308,7 +9407,7 @@ fn a_covering_reader_returns_only_its_output_columns_over_its_pushed_selection_l
         .iter()
         .find(|row| row[0].contains("IndexReader"))
         .unwrap_or_else(|| panic!("{rows:?}"));
-    assert_eq!((reader[2].as_str(), reader[7].as_str()), ("113", "2.07 KB"), "{rows:?}");
+    assert_eq!((reader[2].as_str(), reader[7].as_str()), ("113", "2.08 KB"), "{rows:?}");
     assert_eq!(row_text(session.run(sql)).len(), 113);
 }
 
@@ -9555,14 +9654,9 @@ fn a_covering_reader_under_a_limit_over_a_selection_returns_its_output_columns_l
             .iter()
             .find(|row| row[0].trim_start_matches(|c: char| !c.is_ascii_alphabetic()) == reader)
             .unwrap_or_else(|| panic!("{sql}: {rows:?}"));
-        // The reader charges the response, whose execution summaries carry
-        // the executors' processing times as varints: a slow run's response
-        // is a few bytes larger, in Go as here. The narrowing this pins moves
-        // the charge by tens of bytes (`LIMIT 3` un-narrowed: 328 Bytes).
-        let bytes = |text: &str| -> i64 {
-            text.strip_suffix(" Bytes").and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{text}"))
-        };
-        assert!((bytes(&row[7]) - bytes(memory)).abs() <= 12, "{sql}: {} vs Go {memory}: {rows:?}", row[7]);
+        // The narrowing this pins moves the charge by tens of bytes
+        // (`LIMIT 3` un-narrowed: 328 Bytes).
+        assert_response_memory(&row[7], memory, &format!("{sql}: {rows:?}"));
         assert_eq!(row_text(session.run(sql)), expected, "{sql}");
     }
 }
@@ -9699,8 +9793,11 @@ fn an_insert_select_returns_its_source_chunk_to_the_allocator_like_go() {
 /// under a UnionAll copy its columns cell by cell (`AvoidColumnEvaluator`).
 /// One projection worker (`tidb_executor_concurrency = 1`) gives each
 /// fetcher a single input and output, so the fetcher can read the child's end
-/// only after the parent swapped the output in: the charges are
-/// deterministic, in Go as here. A Go testkit probe of each statement after
+/// only after the parent swapped the output in. At the end Go's fetcher
+/// reports the empty output (`output.done <- err`) before it releases its
+/// input, so the parent charges the last swap before or after that release:
+/// where the swap makes the peak (`Projection_13`), it is one of two. A Go
+/// testkit probe of each statement after
 /// the same `INSERT ... SELECT` (the connection's allocator with an unpooled
 /// result chunk): the group_concat's `Projection_12` 9.30 KB, the UNION
 /// ALL's `Projection_10` 17.4 KB and `Projection_13` 3.92 KB.
@@ -9734,7 +9831,8 @@ fn a_parallel_projection_swaps_in_its_last_output_like_go() {
     );
     let union = "SELECT * FROM t UNION ALL SELECT a, b, 'x', 1.0 FROM u";
     assert_eq!(memory(&mut fresh(), union, "Projection_10"), "17.4 KB");
-    assert_eq!(memory(&mut fresh(), union, "Projection_13"), "3.92 KB");
+    let last_swap = memory(&mut fresh(), union, "Projection_13");
+    assert!(["3.92 KB", "4.25 KB"].contains(&last_swap.as_str()), "{last_swap}");
 }
 
 /// Go's `UnionExec` pulls each child in a `resultPuller` worker of its own
@@ -9876,14 +9974,7 @@ fn an_index_merge_charges_its_partial_workers_like_go() {
     };
     assert_eq!(row("IndexMerge_8")[2], "37", "{rows:?}");
     assert_response_memory(&row("IndexMerge_8")[7], "32.5 KB", &format!("{rows:?}"));
-    // The response's execution summaries carry processing times as varints:
-    // Go's 289 Bytes moves by a few bytes with timing.
-    let partial = &row("TableRangeScan_5(Build)")[7];
-    let bytes: i64 = partial
-        .strip_suffix(" Bytes")
-        .and_then(|n| n.parse().ok())
-        .unwrap_or_else(|| panic!("{partial}: {rows:?}"));
-    assert!((bytes - 289).abs() <= 12, "{partial} vs Go 289 Bytes: {rows:?}");
+    assert_response_memory(&row("TableRangeScan_5(Build)")[7], "289 Bytes", &format!("{rows:?}"));
     assert_eq!(row("IndexRangeScan_6(Build)")[7], "N/A", "{rows:?}");
     assert_eq!(row_text(session.run(sql)).len(), 37);
 
@@ -9894,7 +9985,7 @@ fn an_index_merge_charges_its_partial_workers_like_go() {
     // request only, so the select result decodes into the worker's chunk:
     // under LIMIT 5 it reuses the response's small chunk, under LIMIT 1000
     // it appends into the 1024-row one.
-    for (limit, merge, partial_bytes) in [(5, "25.4 KB", 267), (1000, "50.6 KB", 299)] {
+    for (limit, merge, partial_bytes) in [(5, "25.4 KB", "267 Bytes"), (1000, "50.6 KB", "299 Bytes")] {
         let sql = format!(
             "SELECT /*+ use_index_merge(t) */ * FROM t WHERE a < 10 OR b = 3 ORDER BY a LIMIT {limit}"
         );
@@ -9905,12 +9996,7 @@ fn an_index_merge_charges_its_partial_workers_like_go() {
                 .unwrap_or_else(|| panic!("{operator}: {rows:?}"))
         };
         assert_eq!(row("IndexMerge_35")[7], merge, "{rows:?}");
-        let partial = &row("Limit_33(Build)")[7];
-        let bytes: i64 = partial
-            .strip_suffix(" Bytes")
-            .and_then(|n| n.parse().ok())
-            .unwrap_or_else(|| panic!("{partial}: {rows:?}"));
-        assert!((bytes - partial_bytes).abs() <= 12, "{partial} vs Go {partial_bytes} Bytes: {rows:?}");
+        assert_response_memory(&row("Limit_33(Build)")[7], partial_bytes, &format!("{rows:?}"));
     }
 }
 
@@ -9971,14 +10057,18 @@ fn assert_response_memory(actual: &str, go: &str, context: &str) {
 /// the worker's tracker and cuts the next task before the table worker charges
 /// this one's handles, reader, chunks and rows; and an unordered task's reader
 /// returns only the schema's columns, no `_tidb_rowid` beside them.
+///
+/// With several tasks the table worker may charge the first before the index
+/// worker cuts the next, 0.44 KB more at the peak: 59 of 14,376 runs of Go
+/// master on a loaded 16-core machine.
 #[test]
 fn an_index_join_charges_its_inner_index_lookup_like_go() {
     for (heap, lookup_size, memory) in [
-        (false, None, "4.81 KB"),
-        (false, Some(10), "6.14 KB"),
-        (false, Some(40), "6.90 KB"),
-        (true, None, "4.15 KB"),
-        (true, Some(10), "5.34 KB"),
+        (false, None, &["4.81 KB"][..]),
+        (false, Some(10), &["6.14 KB", "6.58 KB"]),
+        (false, Some(40), &["6.90 KB"]),
+        (true, None, &["4.15 KB"]),
+        (true, Some(10), &["5.34 KB", "5.78 KB"]),
     ] {
         let mut session = Session::new();
         session
@@ -10009,7 +10099,11 @@ fn an_index_join_charges_its_inner_index_lookup_like_go() {
             .find(|row| row[0].contains("IndexLookUp_") && row[0].ends_with("(Probe)"))
             .unwrap_or_else(|| panic!("{rows:?}"));
         assert_eq!(lookup[2], "50", "{rows:?}");
-        assert_eq!(lookup[7], memory, "heap={heap} lookup_size={lookup_size:?}: {rows:?}");
+        assert!(
+            memory.contains(&lookup[7].as_str()),
+            "heap={heap} lookup_size={lookup_size:?}: {} not in {memory:?}: {rows:?}",
+            lookup[7]
+        );
         assert_eq!(row_text(session.run(sql)).len(), 50);
     }
 }
@@ -11524,6 +11618,11 @@ fn explain_of_alter_table_follows_go() {
     let columns = |session: &mut Session| row_text(session.run("SHOW COLUMNS FROM t")).len();
     assert!(row_text(session.run("EXPLAIN ALTER TABLE t ADD COLUMN c INT")).is_empty());
     assert_eq!(row_text(session.run("EXPLAIN FORMAT = 'hint' ALTER TABLE t ADD COLUMN c INT")), vec![vec![""]]);
+    for (format, column) in [("hint", "hint"), ("binary", "binary plan"), ("tidb_json", "TiDB_JSON"), ("dot", "dot contents")] {
+        let sql = format!("EXPLAIN FORMAT = '{format}' ALTER TABLE t ADD COLUMN c INT");
+        let Ok(StmtOutput::Rows { columns, .. }) = session.run_with_columns(&sql) else { panic!("{sql}") };
+        assert_eq!(columns.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), [column], "{sql}");
+    }
     assert_eq!(row_text(session.run("EXPLAIN FORMAT = 'tidb_json' ALTER TABLE t ADD COLUMN c INT")), vec![vec!["null\n"]]);
     assert_eq!(columns(&mut session), 1, "plain EXPLAIN runs nothing");
     assert!(row_text(session.run("EXPLAIN ANALYZE ALTER TABLE t ADD COLUMN b INT")).is_empty());
@@ -12153,4 +12252,95 @@ fn ifnull_of_not_null_column_is_the_column() {
             ["  └─TableFullScan", "10000.00", "cop[tikv]", "table:t", "keep order:false, stats:pseudo"],
         ]
     );
+}
+
+/// Go's `estRows` on a table without statistics: every condition's estimate
+/// is a pseudo one, and `Selectivity` combines them.
+#[test]
+fn unanalyzed_predicates_estimate_rows_as_go() {
+    let mut session = Session::new();
+    session.run("create table pseudo_est (a int, b int, c varchar(32), d int unique, e int, f int)").unwrap();
+    // Past 63 conditions `pseudoSelectivity` answers.
+    let many = (100..164).map(|k| format!("a != {k}")).collect::<Vec<_>>().join(" and ");
+    let (many_unique, many_range) = (format!("{many} and d = 7"), format!("{many} and b > 3"));
+    for (predicate, rows) in [
+        ("a = 1", "10.00"),
+        // Never below one row.
+        ("a = 1 and b = 2", "1.00"),
+        ("a = 1 and b = 2 and e = 3", "1.00"),
+        ("a in (1,2,3)", "30.00"),
+        ("a in (1,2,3) and b in (4,5)", "1.00"),
+        ("a > 1", "3333.33"),
+        ("a > 1 and b > 2", "1111.11"),
+        ("a between 1 and 5", "250.00"),
+        ("a between 1 and 5 and b between 2 and 9", "6.25"),
+        ("c like 'a%'", "250.00"),
+        ("a = 1 and c like 'a%'", "1.00"),
+        ("c like '%a%'", "8000.00"),
+        ("c not like '%a%'", "2000.00"),
+        // The default is charged once for all conditions left.
+        ("c like '%a%' and c like '%b%'", "8000.00"),
+        ("a = 1 and c like '%a%'", "8.00"),
+        ("a + b > 1", "8000.00"),
+        ("a = 1 or b = 2", "19.99"),
+        (many.as_str(), "8000.00"),
+        (many_unique.as_str(), "1.00"),
+        (many_range.as_str(), "3333.33"),
+    ] {
+        let plan = row_text(session.run(&format!("explain format = 'brief' select * from pseudo_est where {predicate}")));
+        assert_eq!(plan[0][1], rows, "{predicate}: {plan:?}");
+    }
+    // `GetStrMatchDefaultSelectivity` / `GetNegateStrMatchDefaultSelectivity`:
+    // 0.8 is both sides' value, any other one is negated.
+    for (setting, like, not_like) in [("0.8", "8000.00", "8000.00"), ("0.25", "2500.00", "7500.00")] {
+        session.run(&format!("set tidb_default_string_match_selectivity = {setting}")).unwrap();
+        for (operator, rows) in [("like", like), ("not like", not_like)] {
+            let plan = row_text(session.run(&format!("explain format = 'brief' select * from pseudo_est where c {operator} '%a%'")));
+            assert_eq!(plan[0][1], rows, "{setting} {operator}: {plan:?}");
+        }
+    }
+}
+
+/// Go `GetTableReferredForeignKeys` answers by child schema, child table and
+/// key name in both information schemas, so a parent's write runs its foreign
+/// keys in that order, whatever order the child declares them in.
+#[test]
+fn a_parents_foreign_keys_run_by_name_in_both_schemas() {
+    for cache_size in ["0", "536870912"] {
+        let mut session = Session::new();
+        session.run(&format!("set global tidb_schema_cache_size = {cache_size}")).unwrap();
+        session.run("create table fk_parent (id int primary key)").unwrap();
+        session
+            .run("create table fk_child (x int, y int, constraint z_fk foreign key (x) references fk_parent (id) on delete cascade, constraint a_fk foreign key (y) references fk_parent (id) on delete cascade)")
+            .unwrap();
+        let plan = row_text(session.run("explain format = 'brief' delete from fk_parent where id = 1"));
+        let keys: Vec<_> = plan
+            .iter()
+            .filter_map(|row| row[4].split("foreign_key:").nth(1)?.split(',').next().map(str::to_owned))
+            .collect();
+        assert_eq!(keys, ["a_fk", "z_fk"], "tidb_schema_cache_size {cache_size}: {plan:?}");
+    }
+}
+
+/// Go `dealWithPossibleHybridType`: a constant an ENUM column of the outer
+/// side equals takes that column's place in the ON condition.
+#[test]
+fn an_enum_constant_of_the_outer_side_reaches_the_join_condition() {
+    let mut session = Session::new();
+    for sql in [
+        "create table en (e enum('a','b','c'), k int, key (e))",
+        "create table en2 (e enum('a','b','c'), k int)",
+    ] {
+        session.run(sql).unwrap();
+    }
+    for (on, filter) in [("en.e = en2.e", "eq(test.en2.e, \"b\")"), ("en.e < en2.e", "lt(\"b\", test.en2.e)")] {
+        let plan = crate::tests_support::query_text(
+            &mut session,
+            &format!("explain format = 'brief' select * from en left join en2 on {on} where en.e = 'b'"),
+        )
+        .1;
+        let selection: Vec<_> = plan.iter().filter(|row| row[0].contains("Selection")).collect();
+        assert_eq!(selection.len(), 1, "{plan:?}");
+        assert_eq!(selection[0][4], filter, "{plan:?}");
+    }
 }

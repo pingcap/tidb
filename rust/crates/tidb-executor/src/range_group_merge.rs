@@ -78,7 +78,7 @@ impl SelectResult for tidb_distsql::select_response::SelectResponseIter {
         let required = chk.required_rows().max(1);
         if !self
             .fill_chunk_with_required_rows(required, chk)
-            .map_err(|error| ExecError::from(crate::cop_reader::select_response_error(error)))?
+            .map_err(|error| ExecError::from(tidb_distsql::select_response::select_response_error(error)))?
         {
             chk.reset();
         }
@@ -87,7 +87,7 @@ impl SelectResult for tidb_distsql::select_response::SelectResponseIter {
 
     fn close(&mut self) -> Result<(), ExecError> {
         tidb_distsql::select_response::SelectResponseIter::close(self)
-            .map_err(|error| ExecError::from(crate::cop_reader::select_response_error(error)))
+            .map_err(|error| ExecError::from(tidb_distsql::select_response::select_response_error(error)))
     }
 }
 
@@ -154,9 +154,7 @@ where
     fn push(&mut self, element: HeapRow) -> Result<(), ExecError> {
         let by_items = &self.by_items;
         let mut error = None;
-        self.heap.push(element);
-        let last = self.heap.len() - 1;
-        go_heap::up(&mut self.heap, last, &mut |left, right| {
+        go_heap::push(&mut self.heap, element, &mut |left, right| {
             ordering_is_less(less_row(by_items, &left.key, &right.key), &mut error)
         });
         error.map_or(Ok(()), Err)

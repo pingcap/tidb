@@ -72,7 +72,7 @@ pub fn get_mvcc_by_key(store: &dyn RegionStore, key: Option<&[u8]>, decode_mvcc_
         return String::new();
     };
     let region_id = get_region_id_by_key(store, key);
-    let decode_key: String = key.iter().map(|byte| format!("{byte:02X}")).collect();
+    let decode_key = tidb_goruntime::go_hex::encode_uppercase_to_string(key);
 
     // Go `json.Marshal(map[string]any)`: the keys in sorted order, "mvcc"
     // the response struct in its field order.
@@ -312,7 +312,7 @@ impl Reporter<'_> {
                 }
             }
         }
-        fs.push(stack_field());
+        fs.push(tidb_logutil::zap_stack());
         tidb_logutil::bg_logger().error("indexLookup found data inconsistency", &fs);
         ERR_LOOKUP_INCONSISTENT.gen_with_stack_by_args(&[
             self.tbl.name.original().into(),
@@ -359,7 +359,7 @@ impl Reporter<'_> {
             }
         }
         fs.push(Field::new("error", Value::Str(err.unwrap_or("<nil>").to_owned())));
-        fs.push(stack_field());
+        fs.push(tidb_logutil::zap_stack());
         tidb_logutil::bg_logger().error("admin check found data inconsistency", &fs);
         ERR_ADMIN_CHECK_INCONSISTENT_WITH_COL_INFO.gen_with_stack_by_args(&[
             self.tbl.name.original().into(),
@@ -432,7 +432,7 @@ impl Reporter<'_> {
                 }
             }
         }
-        fs.push(stack_field());
+        fs.push(tidb_logutil::zap_stack());
         tidb_logutil::bg_logger().error("admin check found data inconsistency", &fs);
         ERR_ADMIN_CHECK_INCONSISTENT.gen_with_stack_by_args(&[
             self.tbl.name.original().into(),
@@ -448,11 +448,6 @@ impl Reporter<'_> {
 fn sprint_handles(handles: &[Handle]) -> String {
     let rendered: Vec<String> = handles.iter().map(ToString::to_string).collect();
     format!("[{}]", rendered.join(" "))
-}
-
-/// Go `zap.Stack("stack")`.
-fn stack_field() -> Field {
-    Field::new("stack", Value::Str(std::backtrace::Backtrace::force_capture().to_string()))
 }
 
 #[cfg(test)]

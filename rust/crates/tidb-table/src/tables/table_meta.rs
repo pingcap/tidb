@@ -228,19 +228,46 @@ pub struct Index {
 pub(crate) struct NonPublicIndex {
     /// The index as a write builds its keys and values.
     pub index: Index,
-    /// Go `IndexInfo.State`.
-    pub state: tidb_model::SchemaState,
-    /// Go `IndexInfo.BackfillState`: whether DML writes go to the
-    /// temporary index, to both, or (inapplicable) to the index itself.
-    pub backfill_state: tidb_model::BackfillState,
+    /// What decides where DML writes go.
+    pub state: IndexState,
 }
 
-impl NonPublicIndex {
+/// Go `IndexInfo.State` and `IndexInfo.BackfillState`, by which a write picks
+/// the index key, the temporary index's key, or both. A partition under
+/// reorganization has indexes in a state of its own.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IndexState {
+    pub state: tidb_model::SchemaState,
+    pub backfill: tidb_model::BackfillState,
+}
+
+impl IndexState {
+    /// The state its metadata gives `index`.
+    pub(crate) fn of(index: &Index) -> Self {
+        let info = index.read();
+        Self {
+            state: info.state,
+            backfill: info.backfill_state,
+        }
+    }
+
+    pub(crate) fn is_public(self) -> bool {
+        self.state == tidb_model::SchemaState::PUBLIC
+    }
+
     /// Go `IsIndexWritable`: every state except the two delete-only ones.
-    #[must_use]
-    pub(crate) fn is_index_writable(&self) -> bool {
+    pub(crate) fn is_index_writable(self) -> bool {
         self.state != tidb_model::SchemaState::DELETE_ONLY
             && self.state != tidb_model::SchemaState::DELETE_REORGANIZATION
+    }
+
+    /// Go `mayDDLMergingTempIndex`: a DDL may be writing the same index keys,
+    /// without locking the records.
+    pub(crate) fn may_ddl_merging_temp_index(self) -> bool {
+        matches!(
+            self.backfill,
+            tidb_model::BackfillState::READY_TO_MERGE | tidb_model::BackfillState::MERGING
+        )
     }
 }
 

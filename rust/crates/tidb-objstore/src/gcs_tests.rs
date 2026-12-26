@@ -17,6 +17,7 @@ struct Faults {
     fail_stage: AtomicBool,
     fail_finalize: AtomicBool,
     fail_delete: AtomicBool,
+    parts: std::sync::atomic::AtomicUsize,
 }
 
 /// Answers initiate (`POST ?uploads`), stage (`PUT ?partNumber=`), finalize
@@ -66,6 +67,8 @@ fn serve(faults: Arc<Faults>) -> String {
                     if faults.fail_finalize.load(SeqCst) { ("500 Internal Server Error", "", "") } else { ("200 OK", "", "") }
                 }
                 "PUT" if has_upload_id => {
+                    assert!(crate::get_active_upload_worker_count() > 0);
+                    faults.parts.fetch_add(1, SeqCst);
                     if faults.fail_stage.load(SeqCst) { ("403 Forbidden", "", "") } else { ("200 OK", "ETag: \"etag\"\r\n", "") }
                 }
                 _ => ("200 OK", "", ""),
@@ -108,6 +111,9 @@ fn test_gcs_writer_aborts_on_error() {
 
     // A completed upload is not aborted.
     write_and_close(&store).unwrap();
+    // Go `activeUploadWorkerCnt` counts a part while it is uploaded.
+    assert_eq!(faults.parts.load(SeqCst), 3);
+    assert_eq!(crate::get_active_upload_worker_count(), 0);
     assert_eq!(faults.deletes.load(SeqCst), 0);
 
     // worker error aborts the upload

@@ -96,8 +96,10 @@ def go_functions(tree):
 
 
 def without_tests(code):
-    """Blank the bodies of `#[cfg(test)]` items and test modules."""
-    for m in list(re.finditer(r'#\[cfg\((?:all\()?test\b[^\]]*\][^;{}]*\{|^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w*tests?\w*\s*\{', code, re.M)):
+    """Blank the bodies of `#[cfg(test)]` items, `#[test]` functions and test modules."""
+    for m in list(re.finditer(r'#\[(?:cfg\((?:all\()?test\b[^\]]*|test)\][^;{}]*\{|^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w*tests?\w*\s*\{', code, re.M)):
+        if code[m.end() - 1] != '{':  # inside a block already blanked
+            continue
         end = close(code, m.end() - 1)
         code = code[:m.start()] + re.sub(r'[^\n]', ' ', code[m.start():end]) + code[end:]
     return code
@@ -113,9 +115,9 @@ def test_modules(text, path):
         yield os.path.join(folder, m.group(1), "")
 
 
-def product_functions(crates):
-    """(path, text, code, start, name, brace, end) of product code;
-    `code` is `text` with its comments, literals and tests blanked."""
+def product_sources(crates):
+    """(path, text, code) of the product files; `code` is `text` with its
+    comments, literals and tests blanked."""
     sources, tests = [], []
     for path in files(crates, ".rs", {"target", "tests", "benches", "generated", "examples"}):
         base = os.path.basename(path)
@@ -125,9 +127,13 @@ def product_functions(crates):
         tests += test_modules(text, path)
         sources.append((path, text))
     for path, text in sources:
-        if path.startswith(tuple(tests)):
-            continue
-        code = without_tests(blank(text, RUST_TOKEN))
+        if not path.startswith(tuple(tests)):
+            yield os.path.relpath(path, crates), text, without_tests(blank(text, RUST_TOKEN))
+
+
+def product_functions(sources):
+    """(path, text, code, start, name, brace, end) of the functions of `sources`."""
+    for path, text, code in sources:
         done = 0
         for m in RUST_FN.finditer(code):
             if m.start() < done:
@@ -139,25 +145,29 @@ def product_functions(crates):
             if not brace or brace.group(0) == ';':
                 continue
             done = close(code, brace.start())
-            yield os.path.relpath(path, crates), text, code, m.start(), m.group(1), brace.start(), done
+            yield path, text, code, m.start(), m.group(1), brace.start(), done
+
+
+def doc_start(text, start):
+    """Where the comments and attributes above the function at `start` begin."""
+    while True:
+        previous = text.rfind('\n', 0, max(start - 1, 0)) + 1
+        if previous == start or not re.match(r'[ \t]*(///|#\[|//)', text[previous:start]):
+            return start
+        start = previous
 
 
 def rust_functions():
     """(path, name, claim, code lines, doc cites, all cites) of product code."""
     out = []
-    for path, text, code, start, name, _, end in product_functions(os.path.join(ROOT, "crates")):
-        doc_start = start
-        while True:
-            previous = text.rfind('\n', 0, max(doc_start - 1, 0)) + 1
-            if previous == doc_start or not re.match(r'[ \t]*(///|#\[|//)', text[previous:doc_start]):
-                break
-            doc_start = previous
-        claim = CLAIM.match(text, doc_start)
+    for path, text, code, start, name, _, end in product_functions(product_sources(os.path.join(ROOT, "crates"))):
+        doc = doc_start(text, start)
+        claim = CLAIM.match(text, doc)
         out.append((
             path, name, claim.group(1).lower() if claim else None,
             code_lines(code, start, end),
-            [c.group(2).lower() for c in CITE.finditer(text, doc_start, start)],
-            {c.group(2).lower() for c in CITE.finditer(text, doc_start, end)},
+            [c.group(2).lower() for c in CITE.finditer(text, doc, start)],
+            {c.group(2).lower() for c in CITE.finditer(text, doc, end)},
         ))
     return out
 

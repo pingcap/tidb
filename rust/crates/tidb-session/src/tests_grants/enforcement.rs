@@ -313,9 +313,18 @@ fn reading_another_accounts_credentials_and_grants_is_privileged() {
         db_denied("bob", "%", "mysql")
     );
 
-    // POSITIVE CONTROL: both self forms stay open -- an account may always
-    // read its own -- and an account with the privilege reads anyone's.
-    assert!(bob.run("SHOW CREATE USER 'bob'@'%'").is_ok());
+    // Go `fetchShowCreateUser` exempts only CURRENT_USER(), not one's own
+    // account by name.
+    assert_eq!(
+        denied(&mut bob, "SHOW CREATE USER 'bob'@'%'"),
+        (
+            1142,
+            "SELECT command denied to user 'bob'@'%' for table 'User'".to_owned(),
+        )
+    );
+
+    // POSITIVE CONTROL: the CURRENT_USER() form stays open, and an account
+    // with the privilege reads anyone's.
     assert!(bob.run("SHOW CREATE USER CURRENT_USER()").is_ok());
     assert!(bob.run("SHOW GRANTS").is_ok());
     assert!(bob.run("SHOW GRANTS FOR CURRENT_USER()").is_ok());

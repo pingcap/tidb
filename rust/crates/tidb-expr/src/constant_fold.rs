@@ -149,14 +149,6 @@ fn fold_constant_in_mode_inner(
     // Build a replacement without changing the original function, so rejecting
     // a warning-producing fold needs neither a tree copy nor a rollback.
     let warning_bookmark = (mode == ConstantFoldMode::Try).then(|| ctx.warning_count());
-    // A fold attempt whose evaluation ERRORED must leave no warnings: go
-    // keeps the original expression and the execution re-evaluates it,
-    // re-emitting the diagnostics. The swallowed error returns `None` like
-    // every non-foldable case; the count delta identifies it. The bookmark
-    // is PER-INVOCATION -- the stash is shared across the statement's fold
-    // attempts, so a rollback must not reach into an earlier node's kept
-    // diagnostics.
-    let error_bookmark = ctx.warning_count();
     let replacement = fold_current_value_in(expr, ctx, preserve_warning_casts);
     if let Some(bookmark) = warning_bookmark {
         if ctx.warning_count() > bookmark {
@@ -164,27 +156,19 @@ fn fold_constant_in_mode_inner(
             return;
         }
     }
-    if replacement.is_none() && ctx.warning_count() > error_bookmark {
-        ctx.truncate_warnings(error_bookmark);
-    }
     let replacement = match replacement {
-        // Go `ifNullFoldHandler` (issue 51765): an IFNULL whose first
-        // argument folds to NULL takes the charset and collation of its
-        // second argument before the fold keeps them.
-        Some(Folded::IfNullSecond(second)) => {
-            if let Expression::ScalarFunction(function) = expr {
-                let second_type = function.args[1].static_type().cloned();
-                if let (Some(ret_type), Some(second_type)) = (function.ret_type.as_deref_mut(), second_type) {
-                    ret_type.set_charset_name(second_type.charset_name());
-                    ret_type.set_collation_name(second_type.collation_name());
-                }
+        // The charset and collation the fold keeps are the ones IFNULL took.
+        Some(Folded::IfNullSecond(second, taken)) => {
+            if let (Some(ret_type), Some(taken)) = (crate::collation_derive::ret_type_mut(expr), taken) {
+                ret_type.set_charset_name(taken.charset_name());
+                ret_type.set_collation_name(taken.collation_name());
             }
             Some(*second)
         }
         other => other,
     };
     match replacement {
-        Some(Folded::IfNullSecond(_)) => unreachable!("peeled above"),
+        Some(Folded::IfNullSecond(..)) => unreachable!("peeled above"),
         Some(Folded::Constant(folded, is_deferred)) => {
             let mut folded = Expression::Constant(folded);
             crate::collation_derive::keep_collation_after_fold(expr, &mut folded);
@@ -211,8 +195,22 @@ enum Folded {
     /// One of the node's own arguments: a special handler picked the branch
     /// a constant condition decides.
     Branch(Expression),
-    /// IFNULL's second argument, picked because the first folds to NULL.
-    IfNullSecond(Box<Folded>),
+    /// IFNULL's second argument, picked because the first folds to NULL, and
+    /// the type whose charset and collation the result takes instead of the
+    /// IFNULL's own (issue 51765): the argument's, or what an IFNULL in its
+    /// place took.
+    IfNullSecond(Box<Folded>, Option<tidb_datatype::FieldType>),
+}
+
+impl Folded {
+    /// The replacement without IFNULL's type, which only an enclosing IFNULL
+    /// passes on.
+    fn without_type(self) -> Self {
+        match self {
+            Folded::IfNullSecond(second, _) => *second,
+            folded => folded,
+        }
+    }
 }
 
 fn fold_current_value_in(
@@ -237,7 +235,7 @@ fn fold_current_value_in(
     if func.is_extension_func() {
         return None;
     }
-    if let Some(folded) = special_fold(expr, func, ctx) {
+    if let Some(folded) = special_fold(expr, func, ctx, preserve_warning_casts) {
         return folded;
     }
     let mut has_null_arg = false;
@@ -291,15 +289,17 @@ fn fold_current_value_in(
     Some(Folded::Constant(folded, is_deferred_const || deferred_self))
 }
 
-/// Go `specialFoldHandler` (`constant_fold.go:31-37`): `if`, `ifnull`,
-/// `case` and `isnull` fold on their deciding argument alone, so a constant
+/// Go `specialFoldHandler` (`ifFoldHandler`, `ifNullFoldHandler`,
+/// `caseWhenHandler`, `isNullHandler`): `if`, `ifnull`, `case` and `isnull` fold on their deciding argument alone, so a constant
 /// condition selects its branch and `isnull` of a NOT NULL argument is 0.
 /// The outer `None` falls through to the ordinary fold; `Some(None)` keeps
-/// the node. Arguments arrive already folded, as Go's recursion leaves them.
+/// the node. The handlers fold the argument they pick: a rewrite that puts an
+/// expression in a column's place does not rebuild the functions around it.
 fn special_fold(
     expr: &Expression,
     func: &crate::scalar_function::ScalarFunction,
     ctx: &dyn crate::Columns,
+    preserve_warning_casts: bool,
 ) -> Option<Option<Folded>> {
     let name = func.func_name.lowercase();
     if !matches!(name, "if" | "ifnull" | "case" | "isnull") {
@@ -328,12 +328,8 @@ fn special_fold(
     let folded_condition = |argument: &Expression| -> Option<crate::constant::Constant> {
         match argument {
             Expression::Constant(constant) => Some(constant.clone()),
-            other => match fold_current_value_in(other, ctx, false) {
-                Some(Folded::Constant(constant, _)) => Some(constant),
-                Some(Folded::IfNullSecond(second)) => match *second {
-                    Folded::Constant(constant, _) => Some(constant),
-                    _ => None,
-                },
+            other => match fold_current_value_in(other, ctx, false)?.without_type() {
+                Folded::Constant(constant, _) => Some(constant),
                 _ => None,
             },
         }
@@ -344,7 +340,8 @@ fn special_fold(
                 let deferred = constant.literal_value().is_none();
                 Folded::Constant(constant.clone(), deferred)
             }
-            other => Folded::Branch(other.clone()),
+            other => fold_current_value_in(other, ctx, preserve_warning_casts)
+                .unwrap_or_else(|| Folded::Branch(other.clone())),
         }
     };
     Some(match name {
@@ -381,7 +378,7 @@ fn special_fold(
             let Some(value) = truth(&condition) else {
                 return Some(None);
             };
-            Some(branch(if value == Some(true) { then } else { otherwise }))
+            Some(branch(if value == Some(true) { then } else { otherwise }).without_type())
         }
         "ifnull" => {
             let [first, second] = func.args.as_slice() else {
@@ -391,7 +388,10 @@ fn special_fold(
                 return Some(None);
             };
             if constant.value.is_null() {
-                Some(Folded::IfNullSecond(Box::new(branch(second))))
+                Some(match branch(second) {
+                    folded @ Folded::IfNullSecond(..) => folded,
+                    folded => Folded::IfNullSecond(Box::new(folded), second.static_type().cloned()),
+                })
             } else {
                 let deferred = constant.literal_value().is_none();
                 Some(Folded::Constant(constant, deferred))
@@ -420,12 +420,12 @@ fn special_fold(
                     return Some(None);
                 };
                 if value == Some(true) {
-                    return Some(Some(with_decimal(branch(&arguments[index + 1]))));
+                    return Some(Some(with_decimal(branch(&arguments[index + 1]).without_type())));
                 }
                 index += 2;
             }
             if arguments.len() % 2 == 1 {
-                Some(with_decimal(branch(&arguments[arguments.len() - 1])))
+                Some(with_decimal(branch(&arguments[arguments.len() - 1]).without_type()))
             } else {
                 None
             }
@@ -517,14 +517,39 @@ fn has_runtime_warning_cast(expr: &Expression) -> bool {
 /// reads as `allConstArg = false`. An evaluation that FAILS also returns
 /// `None` and leaves the flag alone, exactly as Go's `err != nil` arm returns
 /// before the folded `Constant` is built.
+///
+/// Go folds each function once, as it is built. Here the functions keep their
+/// shape, so one built over other functions remembers its value for the
+/// function that is built over it.
 fn fold_value(expr: &mut Expression) -> Option<Datum> {
-    let func = match expr {
-        Expression::Constant(constant) => return constant.literal_value().cloned(),
-        Expression::Column(_) | Expression::CorrelatedColumn(_) | Expression::ScalarSubQuery(_) => {
-            return None
-        }
-        Expression::ScalarFunction(func) => func,
+    #[cfg(test)]
+    FOLD_VISITS.with(|visits| visits.set(visits.get() + 1));
+    let Expression::ScalarFunction(func) = expr else {
+        return match expr {
+            Expression::Constant(constant) => constant.literal_value().cloned(),
+            _ => None,
+        };
     };
+    if let Some(folded) = func.extra.get().and_then(|extra| extra.folded_value.as_ref()) {
+        return folded.clone();
+    }
+    let nested = func.args.iter().any(|arg| matches!(arg, Expression::ScalarFunction(_)));
+    let value = fold_function_value(func, nested);
+    if nested {
+        func.extra.get_mut_or_init().folded_value = Some(value.clone());
+    }
+    value
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many nodes [`fold_value`] has visited.
+    static FOLD_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`fold_value`] of a function; `nested` when one of its arguments is a
+/// function too.
+fn fold_function_value(func: &mut crate::scalar_function::ScalarFunction, nested: bool) -> Option<Datum> {
     if is_unfoldable_call(func.func_name.lowercase(), func.args.len()) || func.is_extension_func() {
         // Go still folds this node's ARGUMENTS -- `foldConstant` recurses
         // through `NewFunction` as each level is built -- it only refuses to
@@ -536,11 +561,24 @@ fn fold_value(expr: &mut Expression) -> Option<Datum> {
     }
     let mut has_null_arg = false;
     let mut all_const_arg = true;
+    // The arguments as Go's `foldConstant` left them: constants.
+    let mut folded_args = Vec::with_capacity(if nested { func.args.len() } else { 0 });
     for arg in &mut func.args {
-        match fold_value(arg) {
-            Some(Datum::Null) => has_null_arg = true,
-            Some(_) => {}
-            None => all_const_arg = false,
+        let Some(value) = fold_value(arg) else {
+            all_const_arg = false;
+            continue;
+        };
+        has_null_arg |= matches!(value, Datum::Null);
+        if nested && all_const_arg {
+            folded_args.push(match arg {
+                Expression::ScalarFunction(arg) => {
+                    let mut constant = crate::constant::Constant::default();
+                    constant.value = value;
+                    constant.ret_type = arg.ret_type.clone();
+                    Expression::Constant(constant)
+                }
+                arg => arg.clone(),
+            });
         }
     }
     if !all_const_arg {
@@ -553,13 +591,16 @@ fn fold_value(expr: &mut Expression) -> Option<Datum> {
         chunk.set_num_virtual_rows(1);
         chunk
     };
-    let value = expr
-        .eval(&tidb_exprctx::context::NoColumns, chunk.get_row(0))
-        .ok()?;
+    let value = if nested {
+        let args = std::mem::replace(&mut func.args, folded_args);
+        let value = func.eval(&tidb_exprctx::context::NoColumns, chunk.get_row(0));
+        func.args = args;
+        value
+    } else {
+        func.eval(&tidb_exprctx::context::NoColumns, chunk.get_row(0))
+    }
+    .ok()?;
     if !has_null_arg {
-        let Expression::ScalarFunction(func) = expr else {
-            unreachable!("matched as a scalar function above")
-        };
         if let Some(ret_type) = func.ret_type.as_deref_mut() {
             if matches!(value, Datum::Null) {
                 ret_type.del_flag(tidb_datatype::FieldTypeFlags::NOT_NULL);
@@ -607,9 +648,8 @@ pub(crate) fn folds_to_constant(expr: &Expression) -> bool {
 /// functions whose result is not a property of their arguments -- a clock, a
 /// counter, a random source, a session variable, or a side effect.
 pub fn is_unfoldable(name: &str) -> bool {
-    // Reads the SESSION transaction context at evaluation: folding it at plan
-    // time would freeze the zero the statement had before its first read
-    // opened a snapshot.
+    // Go folds it over the live session ([`is_unfoldable_in`]); without one
+    // the call stays.
     name == "tidb_current_tso" || crate::scalar_function::is_unfoldable_function(name)
 }
 
@@ -633,8 +673,10 @@ fn is_unfoldable_in(name: &str, arg_count: usize, ctx: &dyn crate::Columns) -> b
             | "connection_id"
             | "row_count"
             | "version"
+            | "version_with_update"
             | "tidb_version"
-    );
+            | "tidb_current_tso"
+    ) || (name == "last_insert_id" && arg_count == 0);
     if reads_session {
         return ctx.connection_id().is_none();
     }
@@ -643,10 +685,11 @@ fn is_unfoldable_in(name: &str, arg_count: usize, ctx: &dyn crate::Columns) -> b
 
 /// Go does not classify `LAST_INSERT_ID` in `unFoldableFunctions`: the
 /// one-argument form is folded by `NewFunction`, and that construction-time
-/// evaluation publishes its value through `SessionVars`. Only the zero-
-/// argument reader must remain runtime-bound because its result comes from
-/// the previous statement. Keep that arity distinction at the fold gate while
-/// leaving [`is_unfoldable`] as the source-name table used by other callers.
+/// evaluation publishes its value through `SessionVars`. The zero-argument
+/// reader folds only over a live session ([`is_unfoldable_in`]), whose
+/// previous statement's id it reads. Keep that arity distinction at the fold
+/// gate while leaving [`is_unfoldable`] as the source-name table used by other
+/// callers.
 fn is_unfoldable_call(name: &str, arg_count: usize) -> bool {
     if name == "last_insert_id" {
         return arg_count == 0;
@@ -744,6 +787,41 @@ mod deferred_function_tests {
         }
     }
 
+    /// Go's `NewFunction` folds each function once, over arguments that are
+    /// folded already, so the work for a chain grows with its length only.
+    #[test]
+    fn a_chain_of_functions_folds_in_linear_work() {
+        use crate::column_resolver::{ColumnResolver, ContextResolver, NoResolver};
+        const TERMS: usize = 200;
+        let int = || FieldType::new(tidb_datatype::FieldTypeCode::LongLong);
+        let one = || Expression::Constant(crate::constant::Constant::new(Datum::Int(1), int()));
+        let column = || {
+            let mut column = crate::column::Column::default();
+            column.ret_type = Some(tidb_datatype::SharedFieldType::new(int()));
+            Expression::Column(column)
+        };
+        let chain = |first: Expression, resolver: &dyn ColumnResolver| {
+            FOLD_VISITS.with(|visits| visits.set(0));
+            let mut chain = first;
+            for _ in 0..TERMS {
+                chain = crate::new_function::new_function_base(&crate::NoColumns, "plus", int(), vec![chain, one()]).unwrap();
+                resolver.fold_constant(&mut chain, ConstantFoldMode::Normal);
+            }
+            (chain, FOLD_VISITS.with(std::cell::Cell::get))
+        };
+
+        for first in [one(), column()] {
+            let constant = matches!(first, Expression::Constant(_));
+            let (mut folded, visits) = chain(first, &NoResolver);
+            assert!(visits < 4 * TERMS, "{visits} visits for {TERMS} functions");
+            assert_eq!(fold_value(&mut folded), constant.then_some(Datum::Int(TERMS as i64 + 1)));
+        }
+        // A resolver with a statement context folds as Go does, and only that.
+        let (folded, visits) = chain(one(), &ContextResolver(&crate::NoColumns));
+        assert_eq!(visits, 0);
+        assert!(matches!(folded, Expression::Constant(_)));
+    }
+
     /// Go `TryFoldFunctions` includes `ast.Interval` (function_traits.go:81):
     /// INTERVAL's arguments are try-folded, and a warning during that fold
     /// keeps the function UNFOLDED with no warning raised at build time. The
@@ -806,6 +884,47 @@ mod deferred_function_tests {
         assert!(matches!(expr, Expression::ScalarFunction(_)));
     }
 
+    /// Go `unFoldableFunctions` lists neither LAST_INSERT_ID nor
+    /// TIDB_CURRENT_TSO (`function_traits.go:55`): a live session answers
+    /// them while the plan is built.
+    #[test]
+    fn last_insert_id_folds_over_a_live_session() {
+        struct SessionColumns(crate::test_identity::TestSession);
+
+        impl Columns for SessionColumns {
+            fn get(&self, _path: &[tidb_ast::Name]) -> Option<Datum> {
+                None
+            }
+
+            fn connection_id(&self) -> Option<u64> {
+                Some(1)
+            }
+
+            fn get_optional_prop_provider(
+                &self,
+                key: tidb_exprctx::OptionalEvalPropKey,
+            ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
+                self.0.props().get(key)
+            }
+        }
+
+        let mut expr = crate::new_function::new_function_base(
+            &crate::NoColumns,
+            "last_insert_id",
+            FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
+            vec![],
+        ).unwrap();
+        let context = SessionColumns(crate::test_identity::TestSession {
+            prev_last_insert_id: 7,
+            ..Default::default()
+        });
+        fold_constant_in_mode(&mut expr, &context, ConstantFoldMode::Normal);
+        let Expression::Constant(constant) = expr else {
+            panic!("LAST_INSERT_ID() stayed a call")
+        };
+        assert_eq!(constant.value, Datum::UInt(7));
+    }
+
     /// Go's one-argument LAST_INSERT_ID is intentionally absent from
     /// `unFoldableFunctions`: `NewFunction` folds it immediately and the fold
     /// publishes the value through the live statement context. Keep that
@@ -863,6 +982,7 @@ mod deferred_function_tests {
             "row_count",
             "version",
             "tidb_version",
+            "tidb_current_tso",
         ] {
             let mut expr = crate::new_function::new_function_base(
                 &crate::NoColumns,

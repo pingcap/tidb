@@ -88,21 +88,16 @@ impl Changefeed {
 
 #[derive(Deserialize)]
 struct ChangefeedInfoView {
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     state: String,
-    #[serde(rename = "start-ts", default, deserialize_with = "null_as_default")]
+    #[serde(rename = "start-ts", default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     start: u64,
 }
 
 #[derive(Deserialize)]
 struct ChangefeedStatusView {
-    #[serde(rename = "checkpoint-ts", default, deserialize_with = "null_as_default")]
+    #[serde(rename = "checkpoint-ts", default, deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     checkpoint: u64,
-}
-
-/// Go's `encoding/json` leaves a field that is null at its zero value.
-fn null_as_default<'de, D: serde::Deserializer<'de>, T: Deserialize<'de> + Default>(deserializer: D) -> Result<T, D::Error> {
-    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 /// TiCDC changefeeds grouped by `cluster/namespace`.
@@ -314,16 +309,19 @@ mod tests {
         }
     }
 
-    impl EtcdOps for FakeEtcd {
+    impl tidb_util::etcd::LeaseClient for FakeEtcd {
         fn lease_grant(&self, _: i64) -> Result<i64, String> {
             unreachable!()
         }
-        fn lease_keep_alive_once(&self, _: i64) -> Result<(), String> {
+        fn lease_keep_alive_ttl(&self, _: i64) -> Result<i64, String> {
             unreachable!()
         }
         fn lease_revoke(&self, _: i64) -> Result<(), String> {
             unreachable!()
         }
+    }
+
+    impl EtcdOps for FakeEtcd {
         fn put_with_lease(&self, _: &str, _: &[u8], _: i64) -> Result<(), String> {
             unreachable!()
         }
@@ -337,7 +335,7 @@ mod tests {
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect())
         }
-        fn delete(&self, _: &str) -> Result<(), String> {
+        fn delete(&self, _: &str, _: std::time::Duration) -> Result<(), String> {
             unreachable!()
         }
         fn put(&self, _: &str, _: &[u8]) -> Result<(), String> {

@@ -64,7 +64,7 @@ impl<'sql> Parser<'sql> {
             }
         };
         self.expect_op(")")?;
-        let written = window_name_as_written(&written);
+        let written = function_name_as_written(&written);
         if windowing && self.is_kw(kw::OVER) {
             return Ok(Expr::Window {
                 name: written,
@@ -373,14 +373,14 @@ impl<'sql> Parser<'sql> {
     }
 }
 
-/// Go `parseWindowFuncExpr`'s `Name`: the function name AS WRITTEN, except
-/// that the `STD`/`STDDEV`/`VARIANCE` synonyms become `STDDEV_POP`/`VAR_POP`.
-/// The spelling is observable: `NewWindowFuncDesc` matches its NOT NULL
-/// fixups against it case-sensitively.
-fn window_name_as_written(written: &str) -> tidb_ast::Name {
+/// The name of Go's `AggregateFuncExpr.F` and `WindowFuncExpr.Name`: as
+/// written, but `ast.AggFuncStddevPop` / `ast.AggFuncVarPop` for every
+/// spelling of those two. It is observable: `NewWindowFuncDesc` matches its
+/// NOT NULL fixups against it case-sensitively, and errors quote it.
+fn function_name_as_written(written: &str) -> tidb_ast::Name {
     match crate::ascii_lower(&written).as_bytes() {
-        b"std" | b"stddev" => tidb_ast::Name::new_static("STDDEV_POP"),
-        b"variance" => tidb_ast::Name::new_static("VAR_POP"),
+        b"std" | b"stddev" | b"stddev_pop" => tidb_ast::Name::new_static("stddev_pop"),
+        b"variance" | b"var_pop" => tidb_ast::Name::new_static("var_pop"),
         _ => tidb_ast::Name::new(written),
     }
 }

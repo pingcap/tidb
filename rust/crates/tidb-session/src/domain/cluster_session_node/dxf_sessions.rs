@@ -51,6 +51,10 @@ impl tidb_dxf_storage::SessionContext for ClusterStatsSessionContext {
             .unwrap_or(tidb_vardef::defaults::DEF_TIDB_MEM_QUOTA_QUERY)
     }
 
+    fn sql_killer(&self) -> std::sync::Arc<tidb_sqlkiller::SqlKiller> {
+        self.with_session(|session| Ok(session.session.sql_killer())).expect("a pooled system session is open")
+    }
+
     /// Go `session.GetStore().GetKeyspace`: the opened store owns the identity.
     fn store_keyspace(&self) -> String {
         self.with_session(|session| Ok(session.node.cross_ks_store.as_ref().map_or_else(||session.node.domain().store_keyspace().to_owned(), |store|store.keyspace.clone())))
@@ -85,10 +89,7 @@ impl tidb_dxf_storage::SessionContext for ClusterStatsSessionContext {
 pub(crate) fn run_import_query_on_worker(
     ctx: &tidb_gocontext::Context,
     sctx: &dyn tidb_dxf_storage::SessionContext,
-    q: &tidb_executor_importer::query_source::QuerySource,
-    import_sql: &str,
-    column_cnt: usize,
-    mem_quota: i64,
+    query: &tidb_dxf_importinto::ImportQuery<'_>,
     output: &tidb_goruntime::chan::Sender<tidb_executor_importer::chunk_process::QueryChunk>,
 ) -> std::result::Result<(), tidb_dxf_importinto::Error> {
     let error = |e: String| -> tidb_dxf_importinto::Error { std::sync::Arc::new(tidb_terror::MysqlError::unknown(e)) };
@@ -98,7 +99,7 @@ pub(crate) fn run_import_query_on_worker(
         .ok_or_else(|| error("the import query needs a system session of this node".to_owned()))?;
     let mut result = None;
     sctx.with_session(|conn| {
-        result = Some(conn.session.run_import_query(ctx, q, import_sql, column_cnt, mem_quota, output));
+        result = Some(conn.session.run_import_query(ctx, query, output));
         Ok(())
     })
     .map_err(|e| error(e.to_string()))?;

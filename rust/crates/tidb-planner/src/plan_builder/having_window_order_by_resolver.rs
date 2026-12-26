@@ -28,8 +28,8 @@
 //! | `windowAggMap[agg]` | [`MarkerKind::Column`] | the projection |
 //!
 //! A column inside an aggregate is no field of its own: the aggregate is
-//! built over the source, so the name becomes the source column's, or the
-//! expression of the select field it means.
+//! built over the source, so the name becomes the expression of the select
+//! field it means, or the source column's.
 
 use tidb_ast::{Expr, WindowDef, WindowOver};
 use tidb_datatype::FieldName;
@@ -42,7 +42,7 @@ use super::aggregation::{
     column_paths_match, has_window_flag, is_aggregate_call, resolve_from_select_fields, visit_exprs,
 };
 use super::marker::{self, MarkerKind, PlanMarker};
-use super::{field_is_column, field_name_ambiguity, find_field_name, item_position, PlanBuilder, ProjectionField};
+use super::{field_is_column, find_field_name, item_position, PlanBuilder, ProjectionField};
 use crate::expression_rewriter::ClauseCode;
 
 pub(super) struct HavingWindowAndOrderbyExprResolver<'a> {
@@ -215,10 +215,6 @@ impl<'a> HavingWindowAndOrderbyExprResolver<'a> {
             // "We should ignore the err when resolving from schema. Because we
             // could resolve successfully when considering select fields."
             match self.source_name(&path) {
-                Ok(Some(name)) if self.in_agg => {
-                    *node = source_column(name);
-                    return Ok(());
-                }
                 Ok(Some(name)) => Some(self.source_field(name)),
                 _ if matches!(self.clause, ClauseCode::FieldList | ClauseCode::WindowOrderBy | ClauseCode::PartitionBy) => {
                     None
@@ -321,6 +317,7 @@ impl<'a> HavingWindowAndOrderbyExprResolver<'a> {
     fn append(&mut self, expr: Expr, alias: Option<String>) {
         self.fields.push(ProjectionField {
             default_name: None,
+            auxiliary_col_in_agg: self.in_agg && alias.is_none(),
             window_spec_column: self.in_named_spec && alias.is_none(),
             column_reference: matches!(expr, Expr::Column(_)),
             expr,
@@ -333,16 +330,8 @@ impl<'a> HavingWindowAndOrderbyExprResolver<'a> {
 
 /// Go `expression.FindFieldName`: 1052 for a name of several columns.
 fn find_name(names: &[FieldName], path: &[tidb_ast::Name]) -> Result<Option<usize>, PlanError> {
-    let index = find_field_name(names, path);
-    if index.is_none() {
-        if let Some(name) = field_name_ambiguity(names, path) {
-            return Err(PlanError::from(
-                tidb_plannererrors::ERR_AMBIGUOUS
-                    .gen_with_stack_by_args(&[tidb_mysql::to_lowercase(&name).into(), "field list".into()]),
-            ));
-        }
-    }
-    Ok(index)
+    find_field_name(names, path)
+        .map_err(|_| PlanError::from(super::ambiguous_column(&tidb_mysql::to_lowercase(&path.join(".")))))
 }
 
 /// The reference to a source column by its full name.

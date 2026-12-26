@@ -47,6 +47,17 @@ pub struct DateModes {
     pub allow_invalid_dates: bool,
 }
 
+impl From<tidb_mysql::SqlMode> for DateModes {
+    /// The three date bits of a SQL mode.
+    fn from(mode: tidb_mysql::SqlMode) -> Self {
+        Self {
+            no_zero_date: mode.has_no_zero_date_mode(),
+            no_zero_in_date: mode.has_no_zero_in_date_mode(),
+            allow_invalid_dates: mode.has_allow_invalid_dates_mode(),
+        }
+    }
+}
+
 impl DateModes {
     /// TiDB's shipped `DefaultSQLMode`, in these three bits: both zero-date
     /// modes on, invalid dates off.

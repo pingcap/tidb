@@ -260,7 +260,7 @@ pub(super) fn dayname_index(
     input: &Chunk,
     result: &mut Column,
 ) -> Result<(), EvalError> {
-    crate::chunk_executor::allocate(target, input.num_rows(), result);
+    result.allocate_for_eval_type(target, input.num_rows());
     let argument = vec_eval::read_argument(&function.args[0], EvalType::Datetime, ctx, input)?;
     let cells = argument.cells();
     let read = cells.fixed::<8>();

@@ -30,23 +30,17 @@ pub(crate) fn viewer_keyspace_id(viewer: Option<&str>) -> Result<Option<u32>, Dr
 /// quote in a name must not end the list and widen the read to another
 /// keyspace (Go replaces the names' quotes only).
 pub(crate) fn filters(keyspace_id: Option<u32>, extractor: &TiFlashSystemTableExtractor) -> Vec<String> {
-    let names = |column: &str, names: Vec<&String>| {
-        let mut names: Vec<_> = names.into_iter().map(|name| quote(name)).collect();
-        names.sort();
-        (!names.is_empty()).then(|| format!("{column} IN ({})", names.join(",")))
-    };
-    [
-        keyspace_id.map(|id| format!("keyspace_id={id}")),
-        names("tidb_database", extractor.database_set.iter().collect()),
-        names("tidb_table", extractor.table_set.iter().collect()),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
-}
-
-fn quote(name: &str) -> String {
-    format!("'{}'", name.replace('\\', "\\\\").replace('\'', "\\'"))
+    let mut filters = Vec::new();
+    if let Some(id) = keyspace_id {
+        filters.push(format!("keyspace_id={id}"));
+    }
+    for (column, names) in [("tidb_database", &extractor.tidb_databases), ("tidb_table", &extractor.tidb_tables)] {
+        if !names.is_empty() {
+            let values = crate::infoschema_reader::escape_tiflash_string_list(names);
+            filters.push(format!("{column} IN ({values})"));
+        }
+    }
+    filters
 }
 
 /// Checks that every row of TiFlash's answer is of `keyspace_id`, so an
@@ -84,13 +78,13 @@ mod tests {
         let mut extractor = TiFlashSystemTableExtractor::default();
         assert!(filters(None, &extractor).is_empty());
         assert_eq!(filters(Some(7), &extractor), ["keyspace_id=7"]);
-        extractor.database_set.insert("test".to_owned());
-        extractor.table_set.extend(["t2".to_owned(), "t1".to_owned()]);
+        extractor.tidb_databases.insert("test".to_owned());
+        extractor.tidb_tables.extend(["t2".to_owned(), "t1".to_owned()]);
         assert_eq!(
             filters(Some(7), &extractor),
             ["keyspace_id=7", "tidb_database IN ('test')", "tidb_table IN ('t1','t2')"]
         );
-        extractor.table_set = ["x') or 1=1 --".to_owned(), r"y\".to_owned()].into_iter().collect();
+        extractor.tidb_tables = ["x') or 1=1 --".to_owned(), r"y\".to_owned()].into_iter().collect();
         assert_eq!(filters(None, &extractor)[1], r"tidb_table IN ('x\') or 1=1 --','y\\')");
     }
 

@@ -28,6 +28,23 @@ use tidb_session::domain::real_tikv_node::RunConfiguredNodeError;
 use crate::sql_node::ConcurrentSqlNode;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
+fn install_import_node(
+    stack: &ClusterStack,
+    authority: &tidb_store_driver::real_tikv_read::ProductionReadProcessAuthority,
+    config: &NodeConfig,
+) {
+    tidb_dxf_importinto::register();
+    // Go `executor.RunImportQuery`, which the query step's workers call.
+    tidb_session::import_query::register_import_query_runner();
+    // Go `handle.GetCloudStorageURI` reads the cluster ID from the store.
+    tidb_dxf_handle::set_cluster_id(authority.tikv_store().cluster_id());
+    tidb_dxf_importinto::set_import_store(Some(Arc::new(crate::import_store::TikvImportStore::new(
+        authority.transaction_opener(),
+        Arc::clone(&stack.factory),
+        Arc::new(config.clone()),
+    ))));
+}
+
 /// Starts the convergence node: wide SQL over cluster storage and cluster
 /// accounts, served on the MySQL port.
 pub fn run_cluster_session_node(config: NodeConfig) -> Result<(), RunConfiguredNodeError> {
@@ -54,6 +71,7 @@ pub fn realtikv_test_stack(
     let global_vars = tidb_domain::global_sysvars::GlobalSysvars::before_domain();
     crate::set_global_vars::set_global_vars(config, &global_vars);
     let (mut stack, authority) = cluster_session_stack(config, global_vars, spill_storage, None, None)?;
+    install_import_node(&stack, &authority, config);
     install_brie_node(&stack, &authority);
     let dist_task_loop = stack
         .factory
@@ -461,7 +479,7 @@ mod status_tests {
     fn cluster_status_serves_the_auto_id_service() {
         struct StatusLeader(String);
         impl tidb_autoid::auto_id_client::AutoIdLeader for StatusLeader {
-            fn leader(&self) -> Result<Option<String>, tidb_autoid::service_rpc::AutoIdServiceRpcError> {
+            fn leader(&self, _path: &str) -> Result<Option<String>, tidb_autoid::service_rpc::AutoIdServiceRpcError> {
                 Ok(Some(self.0.clone()))
             }
         }

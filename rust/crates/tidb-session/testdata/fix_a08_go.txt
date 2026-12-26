@@ -1,0 +1,238 @@
+## grant_on_a_missing_database_or_table
+create user u15
+grant create on nodb.t to u15
+=> ERR 1146 Table 'nodb.t' doesn't exist
+grant all on nodb.t to u15
+=> ERR 1146 Table 'nodb.t' doesn't exist
+grant create on newtbl to u15
+grant create on test.newtbl2 to u15
+select db,user,table_name from mysql.tables_priv where user='u15'
+=> ROWS test|u15|newtbl;test|u15|newtbl2
+## grant_stores_the_objects_own_names
+create user u16
+create database a08_G
+create table a08_G.Tb(a int, Bc int)
+grant select on A08_g.* to u16
+grant select on a08_g.tB to u16
+grant select(a, bC) on a08_g.tB to u16
+select db,user from mysql.db where user='u16'
+=> ROWS a08_G|u16
+select db,user,table_name from mysql.tables_priv where user='u16'
+=> ROWS a08_G|u16|Tb
+select db,user,table_name,column_name from mysql.columns_priv where user='u16'
+=> ROWS a08_G|u16|Tb|a;a08_G|u16|Tb|Bc
+revoke update on A08_G.TB from u16
+revoke select(bc) on a08_g.TB from u16
+revoke select on a08_G.tb from u16
+revoke select on A08_g.* from u16
+select db,user from mysql.db where user='u16'
+=> ROWS 
+select db,user,table_name from mysql.tables_priv where user='u16'
+=> ROWS 
+use a08_g
+grant insert on tb to u16
+grant insert on * to u16
+use test
+drop database a08_G
+## ddl_job_times_are_in_the_sessions_time_zone
+set time_zone='-05:00'
+create table t(a int)
+select abs(timestampdiff(second, create_time, now()))<100, abs(timestampdiff(second, start_time, now()))<100, abs(timestampdiff(second, end_time, now()))<100 from information_schema.ddl_jobs order by job_id desc limit 1
+=> ROWS 1|1|1
+set time_zone='+09:30'
+select abs(timestampdiff(second, create_time, now()))<100, abs(timestampdiff(second, start_time, now()))<100, abs(timestampdiff(second, end_time, now()))<100 from information_schema.ddl_jobs order by job_id desc limit 1
+=> ROWS 1|1|1
+## admin_check_of_partial_and_multi_valued_indexes
+create table a1(a int primary key, b int, j json, key mv((cast(j as signed array))) where b > 5)
+insert into a1 values (1,1,'[1,2]'),(2,6,'[3,4,4]'),(3,7,'[]'),(4,8,null)
+admin check table a1
+admin check index a1 mv
+create table a2(a int, c int, j json, key k1(c) where a > 5, key mv((cast(j as char(10) array))))
+insert into a2 values (1,1,'["1","2"]'),(6,6,'["3","4"]')
+admin check table a2
+create table a3(a int, c int, j json, key mv(c, (cast(j as unsigned array)), a)) partition by hash(a) partitions 3
+insert into a3 values (1,1,'[1,2]'),(6,6,'[3,4]'),(7,null,'[3,4]')
+admin check table a3
+set tidb_enable_fast_table_check=OFF
+admin check table a1
+=> ERR 8273 Validation of partial indexes requires tidb_enable_fast_table_check=ON
+admin check index a1 mv
+=> ERR 8273 Validation of partial indexes requires tidb_enable_fast_table_check=ON
+admin check table a2
+=> ERR 8273 Validation of partial indexes requires tidb_enable_fast_table_check=ON
+admin check table a3
+## hypo_index_hint_paths
+create table t(a int, b int, key ia(a))
+explain format='brief' select /*+ hypo_index(t, i1, b) */ * from t where b=1
+=> ROWS IndexLookUp|10.00|root||;├─IndexRangeScan(Build)|10.00|cop[tikv]|table:t, index:i1(b)|range:[1,1], keep order:false, stats:pseudo;└─TableRowIDScan(Probe)|10.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+explain format='brief' select /*+ hypo_index(t, i1, b) use_index(t, i1) */ * from t where b=1
+=> ROWS IndexLookUp|10.00|root||;├─IndexRangeScan(Build)|10.00|cop[tikv]|table:t, index:i1(b)|range:[1,1], keep order:false, stats:pseudo;└─TableRowIDScan(Probe)|10.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+explain format='brief' select /*+ hypo_index(t, i2, b, a) */ a, b from t where b=1
+=> ROWS IndexReader|10.00|root||index:IndexRangeScan;└─IndexRangeScan|10.00|cop[tikv]|table:t, index:i2(b, a)|range:[1,1], keep order:false, stats:pseudo
+explain format='brief' update /*+ hypo_index(t, i1, b) */ t set a=1 where b=1
+=> ROWS Update|N/A|root||N/A;└─IndexLookUp|10.00|root||;  ├─IndexRangeScan(Build)|10.00|cop[tikv]|table:t, index:i1(b)|range:[1,1], keep order:false, stats:pseudo;  └─TableRowIDScan(Probe)|10.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+=> NEXTGEN ROWS Update|N/A|root||N/A;└─SelectLock|10.00|root||for update 0;  └─IndexLookUp|10.00|root||;    ├─IndexRangeScan(Build)|10.00|cop[tikv]|table:t, index:i1(b)|range:[1,1], keep order:false, stats:pseudo;    └─TableRowIDScan(Probe)|10.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+explain format='brief' select /*+ hypo_index(t, i1, b) */ * from t t1 where t1.b=1
+=> ROWS IndexLookUp|10.00|root||;├─IndexRangeScan(Build)|10.00|cop[tikv]|table:t1, index:i1(b)|range:[1,1], keep order:false, stats:pseudo;└─TableRowIDScan(Probe)|10.00|cop[tikv]|table:t1|keep order:false, stats:pseudo
+select /*+ hypo_index(t, i1, b) */ * from t
+=> ROWS 
+show warnings
+=> ROWS Warning|1105|can only use HYPO_INDEX hint in explain-statements
+select /*+ hypo_index(t, i1, b) */ * from t t1 join t t2 on t1.a=t2.a
+=> ROWS 
+show warnings
+=> ROWS Warning|1105|can only use HYPO_INDEX hint in explain-statements;Warning|1105|can only use HYPO_INDEX hint in explain-statements
+## statement_summary_ia_exec_count
+select IA_EXEC_COUNT from information_schema.statements_summary where 1=0
+=> ROWS 
+select IA_REMOTE_EXEC_COUNT from information_schema.statements_summary where 1=0
+=> ERR 1054 Unknown column 'ia_remote_exec_count' in 'field list'
+select table_name,column_name,ordinal_position,column_type,is_nullable,column_comment from information_schema.columns where table_name like '%statements%' and column_name like '%IA%_COUNT' order by 1,3
+=> ROWS 
+## analyze_incremental_resolves_the_table
+analyze incremental table nosuch index
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+analyze incremental table nosuch index ia
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+create table t(a int, key ia(a))
+analyze incremental table t index
+=> ERR 1105 the incremental analyze feature has already been removed in TiDB v7.5.0, so this will have no effect
+create view v as select 1
+analyze incremental table v index
+=> ERR 1105 the incremental analyze feature has already been removed in TiDB v7.5.0, so this will have no effect
+## show_create_sequence_under_ansi_quotes
+create sequence s1
+create sequence `s``2` comment 'x'
+set sql_mode='ANSI_QUOTES'
+show create sequence s1
+=> ROWS s1|CREATE SEQUENCE "s1" start with 1 minvalue 1 maxvalue 9223372036854775806 increment by 1 cache 1000 nocycle ENGINE=InnoDB
+show create table s1
+=> ROWS s1|CREATE SEQUENCE "s1" start with 1 minvalue 1 maxvalue 9223372036854775806 increment by 1 cache 1000 nocycle ENGINE=InnoDB
+show create sequence "s`2"
+=> ROWS s`2|CREATE SEQUENCE "s`2" start with 1 minvalue 1 maxvalue 9223372036854775806 increment by 1 cache 1000 nocycle ENGINE=InnoDB COMMENT='x'
+set sql_mode=default
+show create sequence `s``2`
+=> ROWS s`2|CREATE SEQUENCE `s``2` start with 1 minvalue 1 maxvalue 9223372036854775806 increment by 1 cache 1000 nocycle ENGINE=InnoDB COMMENT='x'
+## set_password_of_an_auth_socket_user
+create user us15 identified with auth_socket
+set password for us15='x'
+show warnings
+=> ROWS Note|1699|SET PASSWORD has no significance for user 'us15'@'%' as authentication plugin does not support it.
+select authentication_string from mysql.user where user='us15'
+=> ROWS 
+drop user us15
+## both_mpp_join_hints_warn_once
+create table t(a int, b int)
+create table t2(a int, b int)
+explain format='brief' select /*+ shuffle_join(t) broadcast_join(t2) */ * from t join t2 on t.a=t2.a
+=> ROWS HashJoin|12487.50|root||inner join, equal:[eq(test.t.a, test.t2.a)];├─TableReader(Build)|9990.00|root||data:Selection;│ └─Selection|9990.00|cop[tikv]||not(isnull(test.t2.a));│   └─TableFullScan|10000.00|cop[tikv]|table:t2|keep order:false, stats:pseudo;└─TableReader(Probe)|9990.00|root||data:Selection;  └─Selection|9990.00|cop[tikv]||not(isnull(test.t.a));    └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+show warnings
+=> ROWS Warning|1815|The join can not push down to the MPP side, the broadcast_join() hint is invalid
+explain format='brief' select /*+ shuffle_join(t) */ * from t join t2 on t.a=t2.a
+=> ROWS HashJoin|12487.50|root||inner join, equal:[eq(test.t.a, test.t2.a)];├─TableReader(Build)|9990.00|root||data:Selection;│ └─Selection|9990.00|cop[tikv]||not(isnull(test.t2.a));│   └─TableFullScan|10000.00|cop[tikv]|table:t2|keep order:false, stats:pseudo;└─TableReader(Probe)|9990.00|root||data:Selection;  └─Selection|9990.00|cop[tikv]||not(isnull(test.t.a));    └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+show warnings
+=> ROWS Warning|1815|The join can not push down to the MPP side, the shuffle_join() hint is invalid
+## create_user_as_hash_validates_the_password_text
+set global validate_password.enable=on
+create user a08_b identified with mysql_native_password as '*81F5E21E35407D884A6CD4A731AEBFB6AF209E1B'
+=> ERR 1819 Your password does not satisfy the current policy requirements (Require Password Length: 8)
+create user a08_b2 identified with mysql_native_password as '*81f5E21E35407D884A6CD4A731AEBFB6AF209E1B'
+=> ERR 1819 Your password does not satisfy the current policy requirements (Require Password Length: 8)
+alter user root@'%' identified with mysql_native_password as '*81f5E21E35407D884A6CD4A731AEBFB6AF209E1B'
+set global validate_password.enable=off
+## plan_replayer_dump_resolves_its_tables
+plan replayer dump explain select * from nosuch
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+plan replayer dump explain delete from nosuch
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+plan replayer dump explain (select a from nosuch)
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+plan replayer dump explain analyze select * from nosuch
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+plan replayer dump explain with c as (select 1 a) select * from c join nosuch
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+## show_create_placement_policy_prints_the_written_name
+create placement policy PolA followers=1
+show create placement policy pola
+=> ROWS pola|CREATE PLACEMENT POLICY `PolA` FOLLOWERS=1
+show create placement policy POLA
+=> ROWS POLA|CREATE PLACEMENT POLICY `PolA` FOLLOWERS=1
+drop placement policy PolA
+## version_with_update
+select version_with_update()=version(), version_with_update() like '%-TiDB-%', length(version_with_update())>5
+=> ROWS 0|1|1
+select version_with_update(1)
+=> ERR 1582 Incorrect parameter count in the call to native function 'version_with_update'
+select collation(version_with_update()), charset(version_with_update()), coercibility(version_with_update()), coercibility(version())
+=> ROWS utf8mb4_bin|utf8mb4|3|3
+create table t(a varchar(100) default (version_with_update()))
+=> ERR 3770 Default value expression of column 'a' contains a disallowed function: `version_with_update`.
+create table t(a int, b varchar(100) as (version_with_update()))
+=> ERR 3102 Expression of generated column 'b' contains a disallowed function.
+set tidb_enable_check_constraint=1
+=> ERR 1229 Variable 'tidb_enable_check_constraint' is a GLOBAL variable and should be set with SET GLOBAL
+set global tidb_enable_check_constraint=1
+create table t(a int, check (version_with_update() > 'a'))
+=> ERR 3814 An expression of a check constraint 't_chk_1' contains disallowed function: version_with_update.
+create table t2(a varchar(100), key((version_with_update())))
+=> ERR 3758 Expression of expression index 'expression_index' contains a disallowed function
+set global tidb_enable_check_constraint=0
+select substring_index(substring_index(version_with_update(),'-',1),'.',4) = concat(substring_index(version(),'-',1),'.0')
+=> ROWS 1
+## binding_of_a_missing_table_is_not_loaded
+create table t(a int, key ia(a))
+insert into mysql.bind_info(original_sql, bind_sql, default_db, status, create_time, update_time, charset, collation, source, sql_digest, plan_digest) values ('select * from `test` . `nosuch`', 'SELECT * FROM `test`.`nosuch`', 'test', 'enabled', '2026-01-02 00:00:00.000', '2026-01-02 00:00:00.000', 'utf8mb4', 'utf8mb4_bin', 'manual', 'd1', '')
+insert into mysql.bind_info(original_sql, bind_sql, default_db, status, create_time, update_time, charset, collation, source, sql_digest, plan_digest) values ('select * from `test` . `t`', 'SELECT /*+ use_index(`t` `ia`)*/ * FROM `test`.`t`', 'test', 'enabled', '2026-01-02 00:00:00.000', '2026-01-02 00:00:00.000', 'utf8mb4', 'utf8mb4_bin', 'manual', 'd2', '')
+insert into mysql.bind_info(original_sql, bind_sql, default_db, status, create_time, update_time, charset, collation, source, sql_digest, plan_digest) values ('select `a` from `test` . `t`', 'SELECT /*+ nosuchhint(t) */ a FROM `test`.`t`', 'test', 'enabled', '2026-01-02 00:00:00.000', '2026-01-02 00:00:00.000', 'utf8mb4', 'utf8mb4_bin', 'manual', 'd3', '')
+admin reload bindings
+show warnings
+=> ROWS 
+show global bindings where sql_digest in ('d1','d2','d3')
+=> ROWS select * from `test` . `t`|SELECT /*+ use_index(`t` `ia`)*/ * FROM `test`.`t`|test|enabled|2026-01-02 00:00:00.000000|2026-01-02 00:00:00.000000|utf8mb4|utf8mb4_bin|manual|d2|
+## recover_and_flashback_of_missing_tables
+flashback table nosuch to timestamp '2026-01-01 00:00:00'
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+create table t(a int)
+flashback table t to timestamp '2026-01-01 00:00:00'
+=> ERR 8200 Unsupported FLASHBACK table TO TIMESTAMP
+flashback table nosuch2, t to timestamp '2026-01-01 00:00:00'
+=> ERR 1146 Table 'test.nosuch2' doesn't exist
+flashback table t, nosuch2 to timestamp '2026-01-01 00:00:00'
+=> ERR 1146 Table 'test.nosuch2' doesn't exist
+recover table by job 99999999
+=> ERR 8224 DDL Job:99999999 not found
+## unregistered_dynamic_privilege_in_show_grants
+create user udp
+insert into mysql.global_grants (user, host, priv, with_grant_option) values ('udp','%','NOSUCH_DYN_PRIV','N'),('udp','%','BACKUP_ADMIN','Y')
+flush privileges
+drop user udp
+## drop_user_if_exists_deletes_leftover_grants
+create user lft
+create user lfr
+grant select on test.* to lft
+grant backup_admin on *.* to lft
+grant lfr to lft
+delete from mysql.user where user='lft'
+flush privileges
+drop user if exists lft
+show warnings
+=> ROWS Note|3162|User lft@% does not exist.
+select user from mysql.db where user='lft'
+=> ROWS 
+select user from mysql.global_grants where user='lft'
+=> ROWS 
+select to_user from mysql.role_edges where to_user='lft'
+=> ROWS 
+create user lft
+drop user lft, lfr
+## create_binding_drops_the_validations_warnings
+create table t(a int, key ia(a))
+create binding for select * from t where a = 1 using select /*+ use_index(t, nosuchidx) */ * from t where a = 1
+show warnings
+=> ROWS 
+create global binding for select * from t where a = 2 using select /*+ hash_join(tx) */ * from t where a = 2
+show warnings
+=> ROWS 
+create binding for select * from t where a = 1 using select /*+ use_index(t, ia) nosuchhint(t) */ * from t where a = 1
+show warnings
+=> ROWS Warning|8061|Optimizer hint nosuchhint is not supported by TiDB and is ignored

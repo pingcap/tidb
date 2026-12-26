@@ -467,14 +467,10 @@ fn safe_execute(task_name: &str, task: TaskFn) -> Result<(), String> {
     match catch_unwind(AssertUnwindSafe(task)) {
         Ok(result) => result,
         Err(panic) => {
-            let message = panic
-                .downcast_ref::<&str>()
-                .map(|s| (*s).to_owned())
-                .or_else(|| panic.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "unknown panic".to_owned());
+            let message = tidb_logutil::panic_text(&*panic);
             bg_logger().error(
                 "task panicked in executor",
-                &[Field::new("task", Value::Str(task_name.to_owned())), Field::new("panic", Value::Str(message.clone()))],
+                &[Field::new("task", Value::Str(task_name.to_owned())), Field::new("panic", Value::Str(message.clone())), tidb_logutil::zap_stack()],
             );
             Err(format!("task panicked, task={task_name}, panic={message}"))
         }

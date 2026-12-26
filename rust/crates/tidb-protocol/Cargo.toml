@@ -9,7 +9,7 @@ description = "Source-backed MySQL packet framing for the TiDB Rust rewrite."
 autotests = false
 
 [lib]
-# No unit tests: no test harness to compile, link and run (dev-speed-execplan).
+# No unit tests: no test harness to compile, link and run.
 test = false
 
 [dependencies]

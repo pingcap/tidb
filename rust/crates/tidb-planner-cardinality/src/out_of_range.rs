@@ -69,16 +69,16 @@ pub fn out_of_range_full_ndv(
 
     let mut new_rows = realtime_row_count - orig_row_count;
     if not_null_count <= 0.0 {
-        not_null_count = super::go_min(orig_row_count, realtime_row_count);
+        not_null_count = tidb_mathutil::float_min(orig_row_count, realtime_row_count);
     }
     if new_rows < 0.0 {
-        new_rows = super::go_min(not_null_count, realtime_row_count);
+        new_rows = tidb_mathutil::float_min(not_null_count, realtime_row_count);
     }
     if ndv <= 0.0 {
-        ndv = super::go_max(not_null_count, realtime_row_count).sqrt();
+        ndv = tidb_mathutil::float_max(not_null_count, realtime_row_count).sqrt();
     } else {
         ndv *= increase_factor;
     }
-    ndv = super::go_max(ndv, OUT_OF_RANGE_BETWEEN_RATE);
-    super::go_max(1.0, new_rows / ndv)
+    ndv = tidb_mathutil::float_max(ndv, OUT_OF_RANGE_BETWEEN_RATE);
+    tidb_mathutil::float_max(1.0, new_rows / ndv)
 }

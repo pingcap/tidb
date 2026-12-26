@@ -687,7 +687,7 @@ fn after_create_tables<S: StoreClient>(
         let table = table.read().clone();
         if executor.scheduler.start_mode != crate::StartMode::Br {
             if let Some(regions) = regions.as_ref() {
-                crate::pre_split::pre_split_and_scatter(
+                crate::pre_split::pre_split_and_scatter_table(
                     regions.as_ref(),
                     &table,
                     &scatter_scope,
@@ -1516,7 +1516,8 @@ pub fn alter_schema<E: ExecutorStore>(
     Ok(report)
 }
 
-/// Go `executor.AlterTableSetTiFlashReplica`.
+/// Runs [`crate::cluster_ddl::alter_table::alter_table_set_ti_flash_replica`]
+/// against the store's latest schema and submits its job.
 pub fn alter_table_set_tiflash_replica<E: ExecutorStore>(
     executor: &E,
     schema: &str,
@@ -1622,9 +1623,6 @@ pub(super) fn recover_table<S: StoreClient>(
         .map_err(|e| SqlQueryError::from(e.to_mysql_error()))?;
     executor.with_meta(context.as_ref(), |snapshot, _, _| {
         let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-        let safe_point = crate::cluster_ddl::recover_table::get_gc_safe_point(
-            executor.scheduler.session_pool.as_ref(),
-        )?;
         let at = crate::real_tikv_ddl::StoreSnapshotMeta {
             opener: Arc::clone(&executor.opener),
         };
@@ -1636,7 +1634,9 @@ pub(super) fn recover_table<S: StoreClient>(
             &new_name.to_owned(),
             &flashback,
             context.as_ref(),
-            safe_point,
+            &|| {
+                crate::cluster_ddl::recover_table::get_gc_safe_point(executor.scheduler.session_pool.as_ref())
+            },
             &at,
         )?;
         Ok(Some(AddIndexSubmission::Job(Box::new(job), Vec::new())))
@@ -1897,11 +1897,10 @@ fn throw_err_if_in_mem_or_sys_db(
     context: &dyn DdlSessionContext,
     db: &str,
 ) -> Result<(), SqlQueryError> {
-    let login = context.ddl_login_user();
     tidb_ddl_build::table_lock::throw_err_if_in_mem_or_sys_db(
-        login
-            .as_ref()
-            .map(|(user, host)| (user.as_str(), host.as_str())),
+        context
+            .session_user()
+            .map(|user| (user.username.as_str(), user.hostname.as_str())),
         db,
     )
     .map_err(mysql_query_error)

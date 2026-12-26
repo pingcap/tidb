@@ -451,3 +451,84 @@ fn explain_format_vars_lists_what_the_optimizer_read() {
         "'explain format=vars' only works on a statement, without 'analyze' or 'explore'"
     );
 }
+
+/// What the store receives of the user's transactions: each prewrite's and
+/// commit's priority and disk-full option.
+fn write_levels(
+    stack: &crate::domain::unistore_node::UnistoreClusterStack,
+) -> std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<(i32, i32)>>> {
+    use tikv_client::proto::kvrpcpb::{CommitRequest, PrewriteRequest};
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+    let sink = std::sync::Arc::clone(&seen);
+    stack.rpc.set_send_hook(Some(std::sync::Arc::new(move |request| {
+        let context = match request.as_any().downcast_ref::<PrewriteRequest>() {
+            Some(request) => request.context.as_ref(),
+            None => match request.as_any().downcast_ref::<CommitRequest>() {
+                Some(request) => request.context.as_ref(),
+                None => return,
+            },
+        };
+        let context = context.expect("a request carries its context");
+        if !context.request_source.starts_with("external") {
+            return;
+        }
+        sink.lock().unwrap().insert((context.priority, context.disk_full_opt));
+    })));
+    seen
+}
+
+/// Go `LoadDataWorker.checkAndInsertOneBatch`: `LOAD DATA LOW_PRIORITY`
+/// commits its transaction at low priority, and only its own.
+#[test]
+fn a_low_priority_load_commits_at_low_priority() {
+    use tikv_client::proto::kvrpcpb::CommandPri;
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = stack.factory.open_session(session_context(1121)).unwrap();
+    rows(&mut tk, "create table test.low_load (a int)");
+    let _hook = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCClientSendHook", "return(true)");
+    for (low, want) in [("low_priority ", CommandPri::Low), ("", CommandPri::Normal)] {
+        let sql = format!("load data {low}local infile '/x' into table test.low_load");
+        let levels = write_levels(&stack);
+        let stmt = tk.parse_at_statement_boundary(&sql).unwrap();
+        assert!(tk.node_conn().execute_stmt(&sql, &stmt).unwrap().is_none());
+        tk.node_conn().finish_local_infile(std::sync::Arc::new(b"1\n2\n".to_vec())).unwrap();
+        stack.rpc.set_send_hook(None);
+        assert_eq!(*levels.lock().unwrap(), [(want as i32, 0)].into(), "{sql}");
+    }
+}
+
+/// Go `getSessionFactoryInternal`: an internal session skips the global
+/// variables, so what `NewSessionVars` leaves unset stays unset: no paging,
+/// optimistic transactions, no sql_mode. Go's domain pool and
+/// `CreateSession`-like doors share one setup.
+#[test]
+fn internal_sessions_keep_what_go_leaves_unset() {
+    let (stack, _users) = cop_backed_stack();
+    let mut user = stack.factory.open_session(session_context(1122)).unwrap();
+    let mut internal = stack.factory.open_system_session().unwrap();
+    let read = |session: &mut Session| {
+        displayed(rows(
+            session,
+            "select @@tidb_enable_paging, @@tidb_store_batch_size, @@tidb_opt_range_max_size, @@tidb_enable_chunk_rpc, @@tidb_constraint_check_in_place_pessimistic",
+        ))
+    };
+    assert_eq!(read(&mut user), [["1", "4", "67108864", "1", "1"]]);
+    assert_eq!(read(&mut internal), [["0", "0", "0", "0", "1"]]);
+    assert_eq!(internal.vars().txn_mode(), tidb_vardef::txn_mode::SessionTxnMode::Optimistic);
+
+    let pooled = crate::domain::cluster_session_node::open_pool_session(&stack.factory, 1123).unwrap();
+    crate::domain::cluster_session_node::cluster_stats_session(&*pooled)
+        .with_session(|session| {
+            let vars = session.session.vars();
+            for (name, unset) in [
+                ("tidb_enable_paging", "OFF"),
+                ("tidb_store_batch_size", "0"),
+                ("tidb_opt_range_max_size", "0"),
+                ("tidb_enable_chunk_rpc", "OFF"),
+            ] {
+                assert_eq!(vars.system_value(name).unwrap(), unset, "{name}");
+            }
+            Ok(())
+        })
+        .unwrap();
+}

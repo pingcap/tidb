@@ -188,18 +188,6 @@ pub fn first_out_of_bound_key_range_in_location(
     None
 }
 
-/// Go `ensureMonotonicKeyRanges`: detects invalid/order issues and sorts a
-/// copied flat sequence only when necessary. Returns whether it reordered.
-pub fn ensure_monotonic_key_ranges(ranges: &mut KeyRanges) -> bool {
-    if range_issues_for_key_ranges(ranges).is_empty() {
-        return false;
-    }
-    let mut sorted = ranges.to_ranges();
-    sorted.sort_by(compare_range_order);
-    ranges.reset(sorted);
-    true
-}
-
 pub(crate) fn compare_range_order(left: &KeyRange, right: &KeyRange) -> Ordering {
     left.start_key
         .cmp(&right.start_key)
@@ -216,7 +204,7 @@ mod tests {
 
     #[test]
     fn classifies_and_repairs_the_source_range_issue_categories() {
-        let mut ranges = KeyRanges::new(vec![
+        let ranges = KeyRanges::new(vec![
             range(b"d", b"f"),
             range(b"d", b"f"),
             range(b"e", b"g"),
@@ -230,8 +218,9 @@ mod tests {
         assert_eq!(issues.out_of_order, 1);
         assert_eq!(issues.infinite_tail, 1);
         assert_eq!(issues.invalid_bound, 1);
-        assert!(ensure_monotonic_key_ranges(&mut ranges));
-        assert_eq!(ranges.ref_at(0).start_key.as_bytes(), b"b");
+        let ranges = crate::cop_paging::cop_worker::reorder_ranges(&ranges.to_ranges());
+        assert_eq!(ranges[0].start_key.as_bytes(), b"b");
+        assert!(range_issues_for_key_ranges(&KeyRanges::new(ranges)).out_of_order == 0);
     }
 
     #[test]

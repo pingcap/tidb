@@ -169,7 +169,7 @@ pub fn name_value_pair_value(
             None => NameValuePairValue::Decline,
         };
     }
-    let warnings = StatementWarnings(ctx);
+    let warnings = tidb_expr::constant::ConversionWarnings(ctx);
     let zone = ctx.time_zone();
     let context = tidb_datatype::ConversionContext::new(
         ctx.type_flags(),
@@ -225,11 +225,15 @@ pub fn convert_constant_to_datum(
     column: &FieldType,
     value: &Datum,
 ) -> Result<Datum, ConvertConstantError> {
-    if value.is_null() || !check_can_convert_in_point_get(column, value) {
+    // Go's `ConvertTo` keeps a NULL, and two NULLs compare equal.
+    if value.is_null() {
+        return Ok(Datum::Null);
+    }
+    if !check_can_convert_in_point_get(column, value) {
         return Err(ConvertConstantError::Changed);
     }
     let value = in_column_collation(column, value);
-    let warnings = StatementWarnings(ctx);
+    let warnings = tidb_expr::constant::ConversionWarnings(ctx);
     let zone = ctx.time_zone();
     let context = tidb_datatype::ConversionContext::new(
         ctx.type_flags(),
@@ -257,7 +261,10 @@ pub fn convert_constant_without_statement(
     column: &FieldType,
     value: &Datum,
 ) -> Option<Result<Datum, ConvertConstantError>> {
-    if value.is_null() || !check_can_convert_in_point_get(column, value) {
+    if value.is_null() {
+        return Some(Ok(Datum::Null));
+    }
+    if !check_can_convert_in_point_get(column, value) {
         return Some(Err(ConvertConstantError::Changed));
     }
     if column.code() == FieldTypeCode::Timestamp {
@@ -310,19 +317,4 @@ fn compares_equal(
         Some(_) => return false,
     }
     ordering == std::cmp::Ordering::Equal
-}
-
-/// The statement's warning list as the conversion's warning sink.
-pub(crate) struct StatementWarnings<'a>(pub(crate) &'a dyn Columns);
-
-impl tidb_context::ConversionWarningAppender for StatementWarnings<'_> {
-    fn append_conversion_warning(&self, warning: tidb_terror::TerrorError) {
-        let warning = warning.to_sql_error();
-        self.0.append_sql_warn(tidb_context::SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            warning.code,
-            warning.message.clone(),
-            warning.identity,
-        ));
-    }
 }

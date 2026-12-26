@@ -622,11 +622,18 @@ impl SnapFileImporter {
                 download_reqs.insert(file.name.clone(), req);
             }
         }
+        // The NextGen leader converts and uploads the file while it ingests,
+        // so it alone needs it; NotLeader makes the caller download again.
+        let download_peers = if tidb_config_kerneltype::is_next_gen() {
+            region.leader.as_slice()
+        } else {
+            &region.region.peers
+        };
         let result: Mutex<HashMap<String, import_sstpb::SstMeta>> = Mutex::default();
         let (ectx, ecancel) = Context::with_cancel(ctx);
         let first: Mutex<Option<Error>> = Mutex::new(None);
         tidb_goruntime::thread::scope(|scope| {
-            for peer in &region.region.peers {
+            for peer in download_peers {
                 let (ectx, ecancel, first, result, reqs, metas) = (
                     &ectx,
                     &ecancel,
@@ -770,7 +777,11 @@ impl SnapFileImporter {
                 );
                 return Ok(());
             };
-            if let Some(not_leader) = &err_pb.not_leader {
+            let not_leader = err_pb
+                .not_leader
+                .as_ref()
+                .filter(|_| !tidb_config_kerneltype::is_next_gen());
+            if let Some(not_leader) = not_leader {
                 let new_info = if let Some(leader) = &not_leader.leader {
                     RegionInfo {
                         leader: Some(*leader),
@@ -811,7 +822,10 @@ impl SnapFileImporter {
             } else {
                 return Err(errors::annotatef(
                     &errors::ERR_KV_INGEST_FAILED,
-                    format!("ingest error {err_pb:?}"),
+                    format!(
+                        "ingest error {}",
+                        crate::utils::descriptor::compact_text_string(&err_pb, ".errorpb.Error")
+                    ),
                 ));
             }
         }

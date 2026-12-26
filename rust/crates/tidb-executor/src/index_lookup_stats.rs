@@ -16,6 +16,7 @@
 //! `pkg/executor/index_merge_reader.go`'s `IndexMergeRuntimeStat`: what the
 //! double readers register on their plan when they close.
 
+use tidb_execdetails::exec_details::{duration_from_i64_nanos, duration_nanos_i64};
 use std::any::Any;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
@@ -29,12 +30,8 @@ use tidb_execdetails::{
 use tidb_execdetails::runtime_stats::ExecutorRuntimeStats;
 use tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource;
 
-fn nanos(duration: Duration) -> i64 {
-    i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX)
-}
-
 fn fmt(nanos: i64) -> String {
-    format_duration(Duration::from_nanos(u64::try_from(nanos).unwrap_or(0)))
+    format_duration(duration_from_i64_nanos(nanos))
 }
 
 /// Go `IndexLookUpRunTimeStats` while the lookup runs.
@@ -65,16 +62,16 @@ impl IndexLookUpRunTimeStats {
     /// `FetchHandleTotal` and `TaskWait`.
     pub fn record_index_task(&self, fetch_handle: Duration, total: Duration, wait: Duration) {
         self.fetch_handle
-            .fetch_add(nanos(fetch_handle), Ordering::Relaxed);
+            .fetch_add(duration_nanos_i64(fetch_handle), Ordering::Relaxed);
         self.fetch_handle_total
-            .fetch_add(nanos(total), Ordering::Relaxed);
-        self.task_wait.fetch_add(nanos(wait), Ordering::Relaxed);
+            .fetch_add(duration_nanos_i64(total), Ordering::Relaxed);
+        self.task_wait.fetch_add(duration_nanos_i64(wait), Ordering::Relaxed);
     }
 
     /// Go `tableWorker.executeTask`'s `TableRowScan` and `TableTaskNum`.
     pub fn record_table_task(&self, elapsed: Duration) {
         self.table_row_scan
-            .fetch_add(nanos(elapsed), Ordering::Relaxed);
+            .fetch_add(duration_nanos_i64(elapsed), Ordering::Relaxed);
         self.table_task_num.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -82,11 +79,11 @@ impl IndexLookUpRunTimeStats {
     /// `NextWaitTableLookUpBuild` and `NextWaitTableLookUpResp`.
     pub fn record_next_wait(&self, index_scan: Duration, build: Duration, resp: Duration) {
         self.next_wait_index_scan
-            .fetch_add(nanos(index_scan), Ordering::Relaxed);
+            .fetch_add(duration_nanos_i64(index_scan), Ordering::Relaxed);
         self.next_wait_table_lookup_build
-            .fetch_add(nanos(build), Ordering::Relaxed);
+            .fetch_add(duration_nanos_i64(build), Ordering::Relaxed);
         self.next_wait_table_lookup_resp
-            .fetch_add(nanos(resp), Ordering::Relaxed);
+            .fetch_add(duration_nanos_i64(resp), Ordering::Relaxed);
     }
 
     /// The stats as Close registers them.
@@ -317,20 +314,20 @@ impl IndexMergeRuntimeStat {
     /// Go partial workers' `FetchIdxTime`.
     pub fn add_fetch_idx_time(&self, elapsed: Duration) {
         self.fetch_idx_time
-            .fetch_add(nanos(elapsed), Ordering::Relaxed);
+            .fetch_add(duration_nanos_i64(elapsed), Ordering::Relaxed);
     }
 
     /// Go process worker's `IndexMergeProcess`.
     pub fn add_index_merge_process(&self, elapsed: Duration) {
         self.index_merge_process
-            .fetch_add(nanos(elapsed), Ordering::Relaxed);
+            .fetch_add(duration_nanos_i64(elapsed), Ordering::Relaxed);
     }
 
     /// Go table worker's `WaitTime`, `FetchRow` and `TableTaskNum`.
     pub fn record_table_task(&self, wait: Duration, fetch_row: Duration) {
-        self.wait_time.fetch_add(nanos(wait), Ordering::Relaxed);
+        self.wait_time.fetch_add(duration_nanos_i64(wait), Ordering::Relaxed);
         self.fetch_row
-            .fetch_add(nanos(fetch_row), Ordering::Relaxed);
+            .fetch_add(duration_nanos_i64(fetch_row), Ordering::Relaxed);
         self.table_task_num.fetch_add(1, Ordering::Relaxed);
     }
 

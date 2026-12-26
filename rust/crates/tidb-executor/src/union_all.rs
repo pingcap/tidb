@@ -163,15 +163,14 @@ impl ResultPuller {
     /// Go `resultPuller`, its recovered panic sent as the worker's error.
     fn run(self) {
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.pull())) {
-            let message = payload
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| payload.downcast_ref::<&str>().copied())
-                .unwrap_or("resultPuller panicked");
+            tidb_logutil::bg_logger().warn(
+                "resultPuller panicked",
+                &[tidb_logutil::panic_field("recover", &*payload), tidb_logutil::zap_stack()],
+            );
             self.stop_fetch_data.store(true, Ordering::SeqCst);
             let _ = self.send_result(UnionWorkerResult {
                 chk: None,
-                err: Some(ExecError::internal(message.to_owned())),
+                err: Some(tidb_driver_error::panic_recovery::get_recover_error(&*payload)),
                 src: self.worker_id,
             });
         }

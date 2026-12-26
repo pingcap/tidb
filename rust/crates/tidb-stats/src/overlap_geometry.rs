@@ -29,8 +29,8 @@ pub fn left_overlap_percent(
     if histogram_width <= 0.0 {
         return 0.0;
     }
-    left = source_max(left, bound_left);
-    right = source_min(right, histogram_left);
+    left = tidb_mathutil::float_max(left, bound_left);
+    right = tidb_mathutil::float_min(right, histogram_left);
     if left >= right {
         return 0.0;
     }
@@ -51,8 +51,8 @@ pub fn right_overlap_percent(
     if histogram_width <= 0.0 {
         return 0.0;
     }
-    left = source_max(left, histogram_right);
-    right = source_min(right, bound_right);
+    left = tidb_mathutil::float_max(left, histogram_right);
+    right = tidb_mathutil::float_min(right, bound_right);
     if left >= right {
         return 0.0;
     }
@@ -62,34 +62,3 @@ pub fn right_overlap_percent(
     (left_range - right_range) / width_squared
 }
 
-fn source_min(left: f64, right: f64) -> f64 {
-    if left.is_nan() || right.is_nan() {
-        f64::NAN
-    } else if left == 0.0 && right == 0.0 {
-        if left.is_sign_negative() || right.is_sign_negative() {
-            -0.0
-        } else {
-            0.0
-        }
-    } else if left < right {
-        left
-    } else {
-        right
-    }
-}
-
-fn source_max(left: f64, right: f64) -> f64 {
-    if left.is_nan() || right.is_nan() {
-        f64::NAN
-    } else if left == 0.0 && right == 0.0 {
-        if left.is_sign_positive() || right.is_sign_positive() {
-            0.0
-        } else {
-            -0.0
-        }
-    } else if left > right {
-        left
-    } else {
-        right
-    }
-}

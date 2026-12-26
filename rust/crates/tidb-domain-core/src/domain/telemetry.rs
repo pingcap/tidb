@@ -103,7 +103,7 @@ impl TelemetryWorker {
         let running = Arc::clone(&stop);
         let weak: Weak<Domain> = Arc::downgrade(factory);
         let thread = tidb_worker_stack::sql_worker_thread("telemetry-loop")
-            .spawn(move || {
+            .spawn(tidb_util::misc::recovered("domain", "TelemetryReportLoop", move || {
                 if let Err(error) = tidb_telemetry::initial_run(&mut session) {
                     tidb_logutil::bg_logger().warn(
                         "Initial telemetry run failed",
@@ -134,7 +134,7 @@ impl TelemetryWorker {
                     }
                 }
                 tidb_logutil::bg_logger().info("TelemetryReportLoop exited.", &[]);
-            })
+            }))
             .expect("telemetry worker spawns");
         Some(Self {
             stop,

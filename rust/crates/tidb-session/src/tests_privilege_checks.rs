@@ -1019,3 +1019,23 @@ fn recommend_index_checks_the_user_s_privileges() {
     assert_eq!(row_text(root.run("select count(*) from mysql.index_advisor_results")), [["0"]]);
     root.run("recommend index set max_num_index=7").unwrap();
 }
+
+/// Go `TestAnalyzeTable`'s DROP STATS half (`privileges_test.go`): each
+/// table asks for INSERT and SELECT, as ANALYZE does.
+#[test]
+fn drop_stats_checks_every_table() {
+    let (registry, mut root) = setup();
+    for sql in [
+        "create database atest",
+        "create table atest.t1 (a int)",
+        "create user anobody",
+        "grant select on atest.* to anobody",
+    ] {
+        root.run(sql).unwrap();
+    }
+    let mut user = session_as(&registry, root.shared_catalog(), "anobody", "%");
+    assert_eq!(error_of(&mut user, "drop stats atest.t1"), denied("INSERT", "anobody", "t1"));
+    root.run("grant insert on atest.* to anobody").unwrap();
+    let mut user = session_as(&registry, root.shared_catalog(), "anobody", "%");
+    assert_eq!(error_of(&mut user, "drop stats atest.t1, mysql.user"), denied("INSERT", "anobody", "user"));
+}

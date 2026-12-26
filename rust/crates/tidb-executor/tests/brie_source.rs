@@ -165,7 +165,7 @@ fn test_visit_info_brie() {
     root.attach_privileges(registry.clone());
     root.run("create user 'brie'@'%'").unwrap();
     let mut session = Session::with_catalog(root.shared_catalog());
-    session.set_user("brie@%".into(), "brie@%".into());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("brie", "%", "brie", "%"));
     session.attach_privileges(registry.clone());
     for (sql, privilege) in [
         ("SHOW BACKUPS", "BACKUP_ADMIN"),

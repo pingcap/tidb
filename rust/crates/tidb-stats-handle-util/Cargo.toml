@@ -15,6 +15,7 @@ failpoints = ["dep:tidb-failpoint", "tidb-failpoint/failpoints", "tidb-build-tag
 intest = ["tidb-build-tags/intest"]
 
 [dependencies]
+tidb-util = { path = "../tidb-util" }
 tidb-build-tags = { path = "../tidb-build-tags" }
 tidb-intest = { path = "../tidb-intest" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }

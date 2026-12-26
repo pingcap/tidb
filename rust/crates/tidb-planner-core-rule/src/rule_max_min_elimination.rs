@@ -462,7 +462,7 @@ mod tests {
                         };
                         info
                     }),
-            ],
+            ].into(),
             ..DataSource::default()
         };
         let index = AccessPath::index_path(source.table_indices()[0].clone());

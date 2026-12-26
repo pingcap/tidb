@@ -214,6 +214,13 @@ fn prepared_statement_publishes_its_prepare_time_digest() {
             "test",
             "autocommit",
         );
+        // Go `SetProcessInfo` leaves the transaction's row alone;
+        // `LazyTxn.onStmtStart` writes the digest there.
+        guard.record_statement_started_with_digest(
+            "select c from t where id = ?",
+            Some(&prepared_digest),
+            "autocommit",
+        );
         let transactions = registry.transaction_snapshot();
         assert_eq!(
             transactions[0].current_sql_digest.as_deref(),
@@ -223,6 +230,7 @@ fn prepared_statement_publishes_its_prepare_time_digest() {
     // A statement without a known digest still derives it from the text.
     {
         let _statement = guard.statement_started("select 1", "test", "autocommit");
+        guard.record_statement_started_with_digest("select 1", None, "autocommit");
         let derived = tidb_parser::normalize_digest("select 1").1.to_string();
         assert_eq!(
             registry.transaction_snapshot()[0]

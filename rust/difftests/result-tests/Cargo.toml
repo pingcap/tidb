@@ -15,6 +15,7 @@ workspace = true
 [dependencies]
 difftest = { path = ".." }
 tidb-ast = { path = "../../crates/tidb-ast" }
+tidb-chunk = { path = "../../crates/tidb-chunk" }
 tidb-datatype = { path = "../../crates/tidb-datatype" }
 tidb-executor = { path = "../../crates/tidb-executor" }
 tidb-driver-error = { path = "../../crates/tidb-driver-error" }

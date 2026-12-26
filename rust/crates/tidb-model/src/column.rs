@@ -516,7 +516,7 @@ pub struct ColumnInfo {
     #[serde(
         rename = "generated_expr_string",
         default,
-        deserialize_with = "crate::serde_helpers::null_default"
+        deserialize_with = "tidb_goruntime::go_json::null_as_default"
     )]
     pub generated_expr_string: String,
     /// Whether a generated column is stored.
@@ -542,7 +542,7 @@ pub struct ColumnInfo {
     #[serde(
         rename = "comment",
         default,
-        deserialize_with = "crate::serde_helpers::null_default"
+        deserialize_with = "tidb_goruntime::go_json::null_as_default"
     )]
     pub comment: String,
     /// Whether the column is hidden (internal, e.g. expression indexes).
@@ -718,11 +718,11 @@ impl ColumnInfo {
         self.field_type.set_decimal(decimal);
     }
     /// Go `SetCharset`.
-    pub fn set_charset(&mut self, charset: impl AsRef<str>) {
+    pub fn set_charset(&mut self, charset: impl Into<tidb_parser_types::field_type::CharsetName>) {
         self.field_type.set_charset_name(charset);
     }
     /// Go `SetCollate`.
-    pub fn set_collate(&mut self, collate: impl AsRef<str>) {
+    pub fn set_collate(&mut self, collate: impl Into<tidb_parser_types::field_type::CharsetName>) {
         self.field_type.set_collation_name(collate);
     }
     /// Go `SetElems`.
@@ -903,6 +903,12 @@ const CHARSET_BIN: &str = "binary";
 const COLLATION_BIN: &str = "binary";
 
 impl ColumnInfo {
+    /// The column as a result or scope names it.
+    #[must_use]
+    pub fn name_and_type(&self) -> (String, FieldType) {
+        (self.name.original().to_owned(), self.field_type.clone())
+    }
+
     /// A plain public column with the given id, name, and type; every other
     /// field takes its zero value (offset set by the caller). This is the
     /// construction DDL performs when building a table's columns (Go builds

@@ -2331,3 +2331,75 @@ fn decimal_round_to_i64_accepts_negative_limit() {
         assert_eq!(value.round_to_i64(), expected, "{text}");
     }
 }
+
+/// Go `doDivMod` reserves the integer words from the operands' leading words:
+/// 5000000000 / 5.5 is given ten digits, two words, though the quotient fills
+/// one, so one of its eight fraction words is dropped.
+#[test]
+fn division_reserves_go_integer_words() {
+    use crate::DecimalCodecWarning::Truncated;
+    let divide = |left: &str, right: &str| {
+        Decimal::parse_mysql(left)
+            .0
+            .div_mysql_with_warning(&Decimal::parse_mysql(right).0, 4)
+            .unwrap()
+    };
+    let wide = format!("5000000000.{}", "0".repeat(30));
+    let (value, warning) = divide(&wide, &format!("5.5{}", "0".repeat(29)));
+    assert_eq!(warning, Some(Truncated));
+    assert_eq!(value.to_string(), "909090909.090909090909090909090909090909");
+    // The dividend's leading word is the smaller one, so one word is enough.
+    let (_, warning) = divide(&wide, &format!("55.5{}", "0".repeat(29)));
+    assert_eq!(warning, None);
+    let (value, warning) = divide("1000000000", "5");
+    assert_eq!((value.to_string().as_str(), warning), ("200000000.0000", None));
+}
+
+/// Go `MyDecimal.Round` returns `ErrTruncated` when the integer words leave no
+/// room for the fraction, and when a carry takes a word from it.
+#[test]
+fn round_with_error_reports_the_word_limit() {
+    use crate::DecimalCodecWarning::Truncated;
+    let nines = |count| Decimal::parse_mysql(&"9".repeat(count)).0;
+    assert_eq!(nines(65).round_with_error(10, true).map(|value| value.to_string()), Err(Truncated));
+    assert_eq!(nines(65).round_with_error(30, false).map(|value| value.to_string()), Err(Truncated));
+    assert_eq!(
+        nines(65).round_with_error(9, true).unwrap().to_string(),
+        format!("{}.{}", "9".repeat(65), "0".repeat(9))
+    );
+    let carry = Decimal::parse_mysql(&format!("{}.{}", "9".repeat(63), "9".repeat(18))).0;
+    assert_eq!(carry.round_with_error(12, true).map(|value| value.to_string()), Err(Truncated));
+    assert_eq!(nines(65).round_with_error(-3, true).unwrap().to_string(), format!("1{}", "0".repeat(65)));
+    assert_eq!(Decimal::from_int(5).round_with_error(30, true).unwrap().to_string(), format!("5.{}", "0".repeat(30)));
+}
+
+/// Go `DecimalMul` of values whose product has no room for its 30 fraction
+/// digits: `digitsFrac` is what the nine words hold, `resultFrac` stays 30.
+/// Go's answers.
+#[test]
+fn a_truncated_product_keeps_its_stored_fraction() {
+    let dec = |text: &str| Decimal::parse_mysql(text).0;
+    let check = |name: &str, value: &Decimal, string: &str, stored: &str, precision_and_frac: (i32, i32)| {
+        for value in [value.clone(), Decimal::from_my_decimal(&value.to_my_decimal().unwrap())] {
+            assert_eq!(value.to_string(), string, "{name}");
+            assert_eq!(value.storage_string(), stored, "{name}");
+            assert_eq!(value.precision_and_frac(), precision_and_frac, "{name}");
+        }
+    };
+    let product = "15241578753238836750495351551440329355144032935514.250877763907940987639079420";
+    let zero = "0.000000000000000000000000000000";
+    let (mul, warning) = dec("12345678901234567890123456789012345678901234567890").mul_mysql(&dec("1.234567890123456789012345678901"));
+    assert_eq!(warning, Some(DecimalCodecWarning::Truncated));
+    check("mul", &mul, product, product, (77, 27));
+    let (sub, _) = mul.sub_mysql(&mul);
+    check("sub", &sub, zero, zero, (30, 30));
+    let (add, _) = sub.add_mysql(&dec("0.1"));
+    check("add", &add, "0.100000000000000000000000000000", "0.100000000000000000000000000000", (30, 30));
+    let one_more = "15241578753238836750495351551440329355144032935515.250877763907940987639079420";
+    let (add1, warning) = mul.add_mysql(&dec("1"));
+    assert_eq!(warning, None);
+    check("add1", &add1, one_more, one_more, (77, 27));
+    assert_eq!(mul.round_with_error(30, true).unwrap_err(), DecimalCodecWarning::Truncated);
+    let round5 = "15241578753238836750495351551440329355144032935514.25088";
+    check("round5", &mul.round_with_error(5, true).unwrap(), round5, round5, (55, 5));
+}

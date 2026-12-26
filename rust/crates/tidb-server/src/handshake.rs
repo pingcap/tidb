@@ -470,50 +470,11 @@ fn read_lenenc_bytes<'a>(
 }
 
 fn read_lenenc(data: &[u8], offset: usize) -> Result<(Option<u64>, usize), HandshakeError> {
-    let first = *data.get(offset).ok_or_else(|| {
-        HandshakeError::Malformed("length-encoded integer is truncated".to_owned())
-    })?;
-    match first {
-        0xfb => Ok((None, 1)),
-        0xfc => {
-            let bytes = data.get(offset + 1..offset + 3).ok_or_else(|| {
-                HandshakeError::Malformed("two-byte length-encoded integer is truncated".to_owned())
-            })?;
-            Ok((
-                Some(u64::from(u16::from_le_bytes(
-                    bytes.try_into().expect("checked length"),
-                ))),
-                3,
-            ))
-        }
-        0xfd => {
-            let bytes = data.get(offset + 1..offset + 4).ok_or_else(|| {
-                HandshakeError::Malformed(
-                    "three-byte length-encoded integer is truncated".to_owned(),
-                )
-            })?;
-            Ok((
-                Some(
-                    u64::from(bytes[0]) | (u64::from(bytes[1]) << 8) | (u64::from(bytes[2]) << 16),
-                ),
-                4,
-            ))
-        }
-        0xfe => {
-            let bytes = data.get(offset + 1..offset + 9).ok_or_else(|| {
-                HandshakeError::Malformed(
-                    "eight-byte length-encoded integer is truncated".to_owned(),
-                )
-            })?;
-            Ok((
-                Some(u64::from_le_bytes(
-                    bytes.try_into().expect("checked length"),
-                )),
-                9,
-            ))
-        }
-        value => Ok((Some(u64::from(value)), 1)),
-    }
+    let (value, is_null, consumed) = data
+        .get(offset..)
+        .and_then(tidb_server_internal_util::parse_length_encoded_int)
+        .ok_or_else(|| HandshakeError::Malformed("length-encoded integer is truncated".to_owned()))?;
+    Ok(((!is_null).then_some(value), consumed))
 }
 
 fn read_nul_bytes<'a>(

@@ -15,6 +15,7 @@
 //! Go `table_util.go`.
 
 use chrono::{DateTime, FixedOffset};
+use tidb_datatype::DatumRow as _;
 use tidb_datatype::Datum;
 use tidb_dxf::{NodeResource, Subtask, Task, TaskState, TASK_STATE_CANCELLING, TASK_STATE_PENDING};
 use tidb_dxf_storage::{
@@ -31,14 +32,6 @@ fn local_time(row: &[Datum], idx: usize) -> Result<DateTime<FixedOffset>> {
             .map(|time| time.fixed_offset())
             .map_err(|error| tidb_dxf_storage::StorageError::Other(error.to_string())),
         _ => Ok(tidb_dxf::go_zero_time()),
-    }
-}
-
-fn get_string(row: &[Datum], idx: usize) -> String {
-    match row.get(idx) {
-        Some(Datum::String(value)) => String::from_utf8_lossy(value.bytes()).into_owned(),
-        Some(Datum::Bytes(value)) => String::from_utf8_lossy(value).into_owned(),
-        _ => String::new(),
     }
 }
 
@@ -142,7 +135,7 @@ pub fn get_subtask_nodes(ctx: &tidb_gocontext::Context, mgr: &TaskManager, task_
 \t\tselect distinct(exec_id) from mysql.tidb_background_subtask_history where task_key=%?",
         &[SqlArg::String(key.as_bytes()), SqlArg::String(key.as_bytes())],
     )?;
-    Ok(rs.iter().filter(|r| !matches!(r.first(), None | Some(Datum::Null))).map(|r| get_string(r, 0)).collect())
+    Ok(rs.iter().filter(|r| !matches!(r.first(), None | Some(Datum::Null))).map(|r| r.get_string(0)).collect())
 }
 
 /// Go `UpdateSubtaskExecID`.

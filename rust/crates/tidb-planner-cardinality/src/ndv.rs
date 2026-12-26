@@ -22,41 +22,6 @@
 use tidb_planner_property::stats_info::GroupNdv;
 use super::apply_exponential_backoff;
 
-fn go_max(x: f64, y: f64) -> f64 {
-    if x == f64::INFINITY || y == f64::INFINITY {
-        return f64::INFINITY;
-    }
-    if x.is_nan() || y.is_nan() {
-        return f64::NAN;
-    }
-    if x == 0.0 && x == y {
-        return if x.is_sign_negative() { y } else { x };
-    }
-    if x > y {
-        x
-    } else {
-        y
-    }
-}
-
-fn go_min(x: f64, y: f64) -> f64 {
-    if x == f64::NEG_INFINITY || y == f64::NEG_INFINITY {
-        return f64::NEG_INFINITY;
-    }
-    if x.is_nan() || y.is_nan() {
-        return f64::NAN;
-    }
-    if x == 0.0 && x == y {
-        return if x.is_sign_negative() { x } else { y };
-    }
-    if x < y {
-        x
-    } else {
-        y
-    }
-}
-
-
 /// Estimates the NDV for a set of column IDs using the source's conservative
 /// and exponential-backoff paths.
 ///
@@ -126,13 +91,13 @@ fn estimate_cols_ndv_with_matched_len_lookup(
         group_columns.sort_unstable();
         group_columns == ids
     }) {
-        return (go_max(group.ndv, 1.0), group.columns.len());
+        return (tidb_mathutil::math_max(group.ndv, 1.0), group.columns.len());
     }
 
     if ids.len() == 1 {
         let ndv = column_ndv(ids[0])
             .filter(|ndv| *ndv > 0.0)
-            .map_or(1.0, |ndv| go_max(ndv, 1.0));
+            .map_or(1.0, |ndv| tidb_mathutil::float_max(ndv, 1.0));
         return (ndv, 1);
     }
 
@@ -144,7 +109,7 @@ fn estimate_cols_ndv_with_matched_len_lookup(
         .filter_map(|id| column_ndv(*id))
         .filter(|ndv| *ndv > 0.0)
         .collect::<Vec<_>>();
-    let conservative_ndv = values.iter().copied().fold(1.0, go_max);
+    let conservative_ndv = values.iter().copied().fold(1.0, tidb_mathutil::math_max);
 
     let mut values = values;
     values.sort_by(|left, right| right.total_cmp(left));
@@ -152,7 +117,7 @@ fn estimate_cols_ndv_with_matched_len_lookup(
     let exponential_ndv = if values.is_empty() {
         1.0
     } else {
-        let lower_bound = go_max(values[0], 1.0);
+        let lower_bound = tidb_mathutil::float_max(values[0], 1.0);
         if row_count <= lower_bound {
             lower_bound
         } else {
@@ -200,8 +165,8 @@ fn estimate_uniform_ndv(original_ndv: f64, original_rows: f64, selected_rows: f6
     let not_selected_probability_per_row = 1.0 - selectivity;
     let not_selected_probability_per_value = not_selected_probability_per_row.powf(rows_per_value);
     new_ndv = original_ndv * (1.0 - not_selected_probability_per_value);
-    new_ndv = go_max(new_ndv, 1.0);
-    go_min(new_ndv, selected_rows)
+    new_ndv = tidb_mathutil::float_max(new_ndv, 1.0);
+    tidb_mathutil::float_min(new_ndv, selected_rows)
 }
 
 /// Applies the source's skewed linear NDV estimate.

@@ -72,7 +72,7 @@ impl<'a> RuntimeFilterGenerator<'a> {
             PhysicalPlan::HashJoin(join) => self.generate_runtime_filter_interval(plan, join),
             PhysicalPlan::TableScan(scan) => self.assign_runtime_filter(scan),
             PhysicalPlan::TableReader(reader) => {
-                if let Some(table_plan) = reader.table_plan.as_deref() {
+                if let Some(table_plan) = reader.table_plan.as_ref() {
                     self.generate_runtime_filter(table_plan);
                 }
             }
@@ -212,7 +212,7 @@ fn set_runtime_filter_lists(plan: &mut PhysicalPlan, filters: &[RuntimeFilter], 
         PhysicalPlan::HashJoin(join) => join.runtime_filter_list = list(join.base.base.id()),
         PhysicalPlan::TableScan(scan) => scan.runtime_filter_list = list(scan.base.base.id()),
         PhysicalPlan::TableReader(reader) => {
-            if let Some(table_plan) = reader.table_plan.as_deref_mut() {
+            if let Some(table_plan) = reader.table_plan.as_mut() {
                 set_runtime_filter_lists(table_plan, filters, assigned);
             }
         }

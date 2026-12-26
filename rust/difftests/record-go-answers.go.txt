@@ -1,0 +1,78 @@
+package zzrecord
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/parser/terror"
+	parsertypes "github.com/pingcap/tidb/pkg/parser/types"
+	"github.com/pingcap/tidb/pkg/session"
+	"github.com/pingcap/tidb/pkg/testkit"
+)
+
+func answer(tk *testkit.TestKit, sql string) string {
+	fail := func(err error) string {
+		if te, ok := errors.Cause(err).(*terror.Error); ok {
+			e := terror.ToSQLError(te)
+			return fmt.Sprintf("=> ERR %d %s", e.Code, e.Message)
+		}
+		return "=> ERR 1105 " + err.Error()
+	}
+	rs, err := tk.Exec(sql)
+	if err != nil {
+		return fail(err)
+	}
+	if rs == nil {
+		return ""
+	}
+	rows, err := session.ResultSetToStringSlice(context.Background(), tk.Session(), rs)
+	if err != nil {
+		return fail(err)
+	}
+	out := make([]string, 0, len(rows))
+	for _, r := range rows {
+		for i := range r {
+			if r[i] == "<nil>" {
+				r[i] = "NULL"
+			}
+		}
+		out = append(out, strings.Join(r, "|"))
+	}
+	kind := "=> ROWS "
+	if os.Getenv("ORDERED") == "" {
+		sort.Strings(out)
+		kind = "=> RS "
+	}
+	return kind + strings.ReplaceAll(strings.Join(out, ";"), "\n", "\\n")
+}
+
+func TestRecord(t *testing.T) {
+	// A real server sets this from deprecate-integer-display-length (default true) in setGlobalVars.
+	if os.Getenv("LOOSE_WIDTH") == "" {
+		parsertypes.TiDBStrictIntegerDisplayWidth = true
+	}
+	b, err := os.ReadFile(os.Getenv("PROBE"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sec := range strings.Split("\n"+strings.TrimSpace(string(b)), "\n## ")[1:] {
+		lines := strings.Split(sec, "\n")
+		t.Run(lines[0], func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			fmt.Println("REC ## " + lines[0])
+			for _, sql := range lines[1:] {
+				fmt.Println("REC " + sql)
+				if a := answer(tk, sql); a != "" {
+					fmt.Println("REC " + a)
+				}
+			}
+		})
+	}
+}

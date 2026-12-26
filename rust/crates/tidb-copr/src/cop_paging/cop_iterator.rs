@@ -981,7 +981,7 @@ impl<R: CopTaskSource + Send + 'static> WorkerGroup<R> {
         }
         drop(pending);
         if need_wait {
-            blocking(|| {
+            tidb_kv::rpc::blocking(|| {
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 while state.live_workers != 0 {
                     state = self.joined.wait(state).unwrap_or_else(|p| p.into_inner());
@@ -1207,22 +1207,6 @@ pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
     Box::new(ConcurrentResponse { group })
 }
 
-/// A wait on other threads: a tokio worker is handed back meanwhile.
-pub(super) fn blocking<T>(work: impl FnOnce() -> T) -> T {
-    // A goroutine's worker is a current-thread runtime whatever runtime the
-    // goroutine has entered: no worker to hand back.
-    if tidb_goruntime::proc::is_goroutine() {
-        return work();
-    }
-    if tokio::runtime::Handle::try_current()
-        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-    {
-        tokio::task::block_in_place(work)
-    } else {
-        work()
-    }
-}
-
 pub(super) fn completion_error(
     error: tidb_gocontext::CtxError,
     variables: Option<&tikv_client::Variables>,
@@ -1239,24 +1223,26 @@ fn recover(
     next: impl FnOnce() -> Result<Option<QueryResultSubset>, QueryResponseError>,
 ) -> Result<Option<QueryResultSubset>, QueryResponseError> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(next)).unwrap_or_else(|panic| {
-        let message = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .unwrap_or("non-string panic payload");
-        tidb_logutil::bg_logger().warn(
-            "copIteratorWork meet panic",
-            &[
-                super::log_fields::text("r", message),
-                super::log_fields::text(
-                    "stack trace",
-                    std::backtrace::Backtrace::force_capture().to_string(),
-                ),
-            ],
-        );
+        let message = tidb_logutil::panic_text(&*panic);
+        log_worker_panic(message.clone());
         // Go `util.GetRecoverError(r)`: `errors.Errorf("%v", r)`.
-        Err(QueryResponseError::Source(message.to_owned()))
+        Err(QueryResponseError::Source(message))
     })
+}
+
+/// The warning of `handleTask` and `liteSendReq` for a recovered panic.
+#[cold]
+pub(super) fn log_worker_panic(message: String) {
+    tidb_logutil::bg_logger().warn(
+        "copIteratorWork meet panic",
+        &[
+            tidb_log::Field::string("r", message),
+            tidb_log::Field::string(
+                "stack trace",
+                std::backtrace::Backtrace::force_capture().to_string(),
+            ),
+        ],
+    );
 }
 
 #[cfg(test)]

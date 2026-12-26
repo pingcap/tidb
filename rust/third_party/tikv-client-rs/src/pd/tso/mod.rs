@@ -29,11 +29,11 @@ pub(crate) const MAX_RETRY_TIMES: u64 = 6;
 /// Go `defaultMaxTSOBatchSize`.
 pub(crate) const DEFAULT_MAX_TSO_BATCH_SIZE: usize = 10_000;
 /// Go `servicediscovery.UpdateMemberBackOffBaseTime`.
-const UPDATE_MEMBER_BACKOFF_BASE_TIME: Duration = Duration::from_millis(20);
+pub(crate) const UPDATE_MEMBER_BACKOFF_BASE_TIME: Duration = Duration::from_millis(20);
 /// Go `servicediscovery.UpdateMemberMaxBackoffTime`.
-const UPDATE_MEMBER_MAX_BACKOFF_TIME: Duration = Duration::from_millis(100);
+pub(crate) const UPDATE_MEMBER_MAX_BACKOFF_TIME: Duration = Duration::from_millis(100);
 /// Go `servicediscovery.UpdateMemberTimeout`.
-const UPDATE_MEMBER_TIMEOUT: Duration = Duration::from_secs(1);
+pub(crate) const UPDATE_MEMBER_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The `servicediscovery.ServiceDiscovery` methods the TSO client uses: the
 /// PD leader/followers in PD mode, a keyspace group's primary/secondaries in

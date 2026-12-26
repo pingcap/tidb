@@ -5,7 +5,7 @@ use tidb_ingestor_ingestctrl::rate_limiter_param::IngestParam;
 
 /// Go `startStatusHTTP`'s four ingest-control routes.
 pub fn ingest_param(path: &str) -> Option<IngestParam> {
-    match path.split_once('?').map_or(path, |(path, _)| path) {
+    match &*crate::http_status::url_path(path) {
         "/ingest/max-batch-split-ranges" => Some(IngestParam::MaxBatchSplitRanges),
         "/ingest/max-split-ranges-per-sec" => Some(IngestParam::MaxSplitRangesPerSec),
         "/ingest/max-ingest-inflight" => Some(IngestParam::MaxInflight),

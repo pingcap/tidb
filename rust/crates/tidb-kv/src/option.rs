@@ -454,6 +454,9 @@ pub struct StatementKvContext {
     /// Go `txn.SetOption(kv.RequestSourceType, ...)` for the statement that
     /// runs (`session.setRequestSource`, the DDL worker's `prepareTxn`).
     pub request_source_type: Option<std::borrow::Cow<'static, str>>,
+    /// Go `txn.SetOption(kv.Priority, ...)` by the statement that runs
+    /// (`LOAD DATA LOW_PRIORITY`); the transaction keeps it afterwards.
+    pub txn_priority: Option<crate::Priority>,
     /// Go `txn.SetOption(kv.ResourceGroupName, ...)` for the statement that
     /// runs (the DDL worker's `prepareTxn`).
     pub resource_group_name: Option<String>,
@@ -675,6 +678,22 @@ pub struct RequestSource {
     pub source_type: std::borrow::Cow<'static, str>,
     /// Explicit user/client category.
     pub explicit_source_type: String,
+}
+
+impl RequestSource {
+    /// Go `kv.Transaction.SetOption` of the request-source options, the only
+    /// ones `RunInNewTxn` sets.
+    pub fn set_option(&mut self, option: OptionKey, value: crate::TxnOptionValue) {
+        use crate::TxnOptionValue;
+        match (option, value) {
+            (OptionKey::RequestSourceInternal, TxnOptionValue::Bool(internal)) => self.internal = internal,
+            (OptionKey::RequestSourceType, TxnOptionValue::String(source_type)) => self.source_type = source_type.into(),
+            (OptionKey::ExplicitRequestSourceType, TxnOptionValue::String(source_type)) => {
+                self.explicit_source_type = source_type;
+            }
+            (option, value) => unreachable!("RunInNewTxn sets no option {option:?} = {value:?}"),
+        }
+    }
 }
 
 /// Returns the internal source type carried by a typed request context.

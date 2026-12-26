@@ -622,7 +622,6 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
     ) -> Descend<Self::Down, Self::Up> {
         let child_count = node.children().len();
         let schemas = child_schemas(node);
-        let all_join_leaf = all_join_leaf_schemas(node);
         let own_schema = effective_schema(node);
         let names = node.base().base.output_names_shared().cloned().unwrap_or_default();
         let query_block_offset = node.base().base.query_block_offset();
@@ -659,6 +658,8 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
             // Go `LogicalJoin.PredicatePushDown` (`logical_join.go:171`).
             LogicalPlan::Join(op) => {
                 let opts = SubstituteOptions::new(self.ctx.builder);
+                let all_join_leaf: Vec<_> =
+                    op.base.children().iter().flat_map(all_join_leaf_schemas).collect();
                 let left_schema = schemas.first().unwrap_or(&own_schema);
                 let right_schema = schemas.get(1).unwrap_or(&own_schema);
                 let split = op.predicate_push_down_local(
@@ -712,6 +713,8 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
             // spell out another override.
             LogicalPlan::Apply(op) => {
                 let opts = SubstituteOptions::new(self.ctx.builder);
+                let all_join_leaf: Vec<_> =
+                    op.join.base.children().iter().flat_map(all_join_leaf_schemas).collect();
                 let left_schema = schemas.first().unwrap_or(&own_schema);
                 let right_schema = schemas.get(1).unwrap_or(&own_schema);
                 let split = op.join.predicate_push_down_local(
@@ -992,10 +995,13 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                         // `updateEQCond`; the inserted projections changed the
                         // schemas and key identities this join consumes.
                         node =
-                            build_key_info_portal_with_allocator(node, self.ctx.column_allocator);
+                            build_key_info_portal(node, self.ctx.column_allocator);
                     }
                     Ok(false) => {}
                     Err(error) => self.failure.record(error),
+                }
+                if let LogicalPlan::Join(join) = node {
+                    node = join.semi_join_rewrite(self.ctx);
                 }
                 (node, ret)
             }
@@ -1144,7 +1150,7 @@ impl PruneColumns<'_, '_> {
             // Go `LogicalSelection.PruneColumns` (`logical_selection.go:127`).
             LogicalPlan::Selection(op) => {
                 self.stash.push(PendingColumns::Nothing);
-                Descend::Children(crate::fold::Downs::from_iter([op.child_used_cols(&parent_used_cols)]))
+                Descend::Children(crate::fold::Downs::from_iter([op.child_used_cols(parent_used_cols)]))
             }
             // Go `LogicalProjection.PruneColumns` (`logical_projection.go:105`).
             LogicalPlan::Projection(op) => {
@@ -1611,7 +1617,7 @@ pub fn prune_columns(
     let mut rewrite = PruneColumns {
         ctx,
         failure: RewriteFailure::default(),
-        stash: Vec::new(),
+        stash: Vec::with_capacity(8),
     };
     let (plan, ()) = fold_owned(&mut rewrite, plan, parent_used_cols);
     (plan, rewrite.failure.take())
@@ -1900,8 +1906,7 @@ impl OwnedRewrite for PushDownTopN<'_> {
                             &op.exprs,
                             &opts,
                         ),
-                        &tidb_exprctx::NoColumns,
-                        &opts,
+                        self.builder,
                     );
                     // "if the order-by expression is un-deterministic like
                     // 'order by rand()', stop pushing down."
@@ -2043,7 +2048,7 @@ struct BuildKeyInfo<'a> {
     /// column for every computed expression while deriving key metadata.
     /// The identity is only a temporary matching placeholder, but the
     /// allocation is statement-visible and must advance Go's column stream.
-    column_allocator: Option<&'a ColumnIdAllocator>,
+    column_allocator: &'a ColumnIdAllocator,
 }
 
 impl OwnedRewrite for BuildKeyInfo<'_> {
@@ -2066,12 +2071,10 @@ impl OwnedRewrite for BuildKeyInfo<'_> {
         if had_schema {
             node.base_mut().base.set_schema_shared(Some(self_schema));
         }
-        if let (Some(allocator), LogicalPlan::Projection(projection)) =
-            (self.column_allocator, &node)
-        {
+        if let LogicalPlan::Projection(projection) = &node {
             for expression in &projection.exprs {
                 if !matches!(expression, Expression::Column(_)) {
-                    allocator.alloc();
+                    self.column_allocator.alloc();
                 }
             }
         }
@@ -2085,30 +2088,17 @@ impl OwnedRewrite for BuildKeyInfo<'_> {
 /// Go's `childSchemaSlicePool` is a `sync.Pool` reuse of the per-node child
 /// schema slice; it is an allocation optimization with no semantic content and
 /// is not modelled.
-#[must_use]
-pub fn build_key_info_portal(plan: LogicalPlan) -> LogicalPlan {
-    let (plan, ()) = fold_owned(
-        &mut BuildKeyInfo {
-            column_allocator: None,
-        },
-        plan,
-        (),
-    );
-    plan
-}
-
-/// Go `BuildKeyInfoPortal` with the statement's `AllocPlanColumnID` stream.
 ///
-/// Production optimizer calls use this form so `buildSchemaByExprs`'s
-/// temporary computed-column allocations remain visible to later rules.
+/// The statement's `AllocPlanColumnID` stream makes `buildSchemaByExprs`'s
+/// temporary computed-column allocations visible to later rules.
 #[must_use]
-pub fn build_key_info_portal_with_allocator(
+pub fn build_key_info_portal(
     plan: LogicalPlan,
     column_allocator: &ColumnIdAllocator,
 ) -> LogicalPlan {
     let (plan, ()) = fold_owned(
         &mut BuildKeyInfo {
-            column_allocator: Some(column_allocator),
+            column_allocator,
         },
         plan,
         (),

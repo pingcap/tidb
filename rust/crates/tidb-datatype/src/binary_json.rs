@@ -1446,6 +1446,8 @@ pub enum BinaryJSONError {
     TrailingValues,
     /// Text is not valid JSON.
     InvalidText,
+    /// A number token is outside the float64 range; carries the token.
+    NumberOutOfRange(String),
     /// Binary bytes violate the source layout.
     InvalidBinary,
     /// Document nesting exceeds TiDB's limit.
@@ -1469,6 +1471,13 @@ impl fmt::Display for BinaryJSONError {
                 formatter.write_str("The document root must not be followed by other values.")
             }
             Self::InvalidText => formatter.write_str("invalid JSON text"),
+            Self::NumberOutOfRange(number) => {
+                formatter.write_str(&tidb_go_strconv::num_error_text(
+                    "ParseFloat",
+                    number.as_bytes(),
+                    tidb_go_strconv::ERR_RANGE,
+                ))
+            }
             Self::InvalidBinary => formatter.write_str("invalid binary JSON"),
             Self::TooDeep => formatter.write_str("JSON document is too deep"),
             Self::KeyTooLong => formatter.write_str(
@@ -1599,7 +1608,7 @@ impl BinaryJSON {
 
     /// Parses JSON text and builds TiDB's binary representation.
     pub fn parse(text: &str) -> Result<Self, BinaryJSONError> {
-        if text.trim().is_empty() {
+        if text.is_empty() {
             return Err(BinaryJSONError::EmptyDocument);
         }
         let text = &*integer_zeros(text);
@@ -1613,7 +1622,7 @@ impl BinaryJSON {
                 // 10000) and only then refuses one deeper than 100;
                 // `serde_json` stops at 128 levels instead.
                 if error.to_string().contains("recursion limit exceeded") {
-                    return Err(if crate::json_scanner::valid(text.as_bytes()) {
+                    return Err(if tidb_goruntime::go_json_scanner::valid(text.as_bytes()) {
                         BinaryJSONError::TooDeep
                     } else {
                         BinaryJSONError::InvalidText
@@ -1626,7 +1635,10 @@ impl BinaryJSON {
                 // verbatim, so a text without surrogate escapes fails again
                 // identically.
                 let sanitized = replace_lone_surrogate_escapes(text);
-                serde_json::from_str(&sanitized).map_err(|_| BinaryJSONError::InvalidText)?
+                serde_json::from_str(&sanitized).map_err(|_| match number_out_of_range(text) {
+                    Some(number) => BinaryJSONError::NumberOutOfRange(number.to_owned()),
+                    None => BinaryJSONError::InvalidText,
+                })?
             }
         };
         Self::from_value(&value)
@@ -3598,7 +3610,7 @@ impl BinaryJSON {
             return Ok(format!(
                 "\"base64:type{}:{}\"",
                 opaque.type_code,
-                encode_base64(&opaque.bytes)
+                tidb_goruntime::go_base64::encode_to_string(&opaque.bytes)
             ));
         }
         if let Ok(mut time) = self.as_time(6) {
@@ -3701,7 +3713,7 @@ fn format_json_ref(
             let (&type_code, payload) = value.value.split_first().ok_or(fmt::Error)?;
             let (length, prefix) = decode_uvarint(payload).map_err(|_| fmt::Error)?;
             let bytes = payload.get(prefix..prefix + length).ok_or(fmt::Error)?;
-            let encoded = encode_base64(bytes);
+            let encoded = tidb_goruntime::go_base64::encode_to_string(bytes);
             write!(output, "\"base64:type{type_code}:{encoded}\"")
         }
         _ => {
@@ -4070,15 +4082,8 @@ fn decode_one_escaped_unicode(hex: &[u8]) -> Result<char, (BinaryJSONError, bool
         let mut unit = 0_u16;
         for &byte in digits {
             let Some(nibble) = (byte as char).to_digit(16) else {
-                // Go `hex.InvalidByteError`: `encoding/hex: invalid byte: %#U`.
-                let rune = char::from(byte);
-                let shown = if rune.is_control() {
-                    format!("U+{:04X}", u32::from(rune))
-                } else {
-                    format!("U+{:04X} '{rune}'", u32::from(rune))
-                };
                 return Err((
-                    BinaryJSONError::Unquote(format!("encoding/hex: invalid byte: {shown}")),
+                    BinaryJSONError::Unquote(tidb_goruntime::go_hex::invalid_byte_message(byte)),
                     false,
                 ));
             };
@@ -4142,6 +4147,40 @@ fn integer_zeros(text: &str) -> Cow<'_, str> {
         output.push(ch);
     }
     Cow::Owned(output)
+}
+
+/// The first number of a valid document that `strconv.ParseFloat` finds out of
+/// range, which is where Go's decoded `json.Number` fails to convert.
+fn number_out_of_range(text: &str) -> Option<&str> {
+    if !tidb_goruntime::go_json_scanner::valid(text.as_bytes()) {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => {
+                index += 1;
+                while bytes[index] != b'"' {
+                    index += if bytes[index] == b'\\' { 2 } else { 1 };
+                }
+                index += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                let length = bytes[index..]
+                    .iter()
+                    .take_while(|byte| matches!(byte, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9'))
+                    .count();
+                let number = &text[index..index + length];
+                if number.parse::<f64>().is_ok_and(f64::is_infinite) {
+                    return Some(number);
+                }
+                index += length;
+            }
+            _ => index += 1,
+        }
+    }
+    None
 }
 
 /// Rewrites the `\uXXXX` surrogate escapes that Go `encoding/json` decodes
@@ -4233,29 +4272,6 @@ fn decode_hex_u16(hex: &[u8]) -> Result<u16, BinaryJSONError> {
             .ok_or(BinaryJSONError::InvalidText)?;
         Ok((value << 4) | digit as u16)
     })
-}
-
-fn encode_base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let value = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        output.push(TABLE[((value >> 18) & 0x3f) as usize] as char);
-        output.push(TABLE[((value >> 12) & 0x3f) as usize] as char);
-        output.push(if chunk.len() > 1 {
-            TABLE[((value >> 6) & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-        output.push(if chunk.len() > 2 {
-            TABLE[(value & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-    }
-    output
 }
 
 /// Compares two binary JSON values using TiDB's JSON precedence and scalar rules.
@@ -5112,7 +5128,7 @@ pub(crate) fn encode_uvarint(mut value: usize, output: &mut Vec<u8>) {
     output.push(value as u8);
 }
 
-fn decode_uvarint(bytes: &[u8]) -> Result<(usize, usize), BinaryJSONError> {
+pub(crate) fn decode_uvarint(bytes: &[u8]) -> Result<(usize, usize), BinaryJSONError> {
     let (&first, rest) = bytes.split_first().ok_or(BinaryJSONError::InvalidBinary)?;
     if first < 0x80 {
         return Ok((usize::from(first), 1));
@@ -5212,7 +5228,7 @@ mod tests {
                         ch
                     })
                     .collect();
-                assert_eq!(BinaryJSON::parse(&text).is_ok(), crate::json_scanner::valid(text.as_bytes()), "{text}");
+                assert_eq!(BinaryJSON::parse(&text).is_ok(), tidb_goruntime::go_json_scanner::valid(text.as_bytes()), "{text}");
             }
         }
     }
@@ -6006,6 +6022,19 @@ mod tests {
             BinaryJSON::parse(r#""a"""#).unwrap_err().to_string(),
             "The document root must not be followed by other values."
         );
+        // Go tests the length, so blank text is malformed, not empty.
+        assert_eq!(BinaryJSON::parse(" \t"), Err(BinaryJSONError::InvalidText));
+        // `json.Number.Float64`'s error, for a valid document only.
+        for (text, number) in [
+            ("1e400", "1e400"),
+            (r#"{"9e999\"": [1, -1e400]}"#, "-1e400"),
+        ] {
+            assert_eq!(
+                BinaryJSON::parse(text).unwrap_err().to_string(),
+                format!("strconv.ParseFloat: parsing \"{number}\": value out of range")
+            );
+        }
+        assert_eq!(BinaryJSON::parse("[1e400"), Err(BinaryJSONError::InvalidText));
     }
 
     #[test]

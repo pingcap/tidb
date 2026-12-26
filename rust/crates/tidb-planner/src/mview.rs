@@ -27,7 +27,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use tidb_ast::{Expr, JoinNode, QueryStmt, SelectField, SelectStmt, Stmt};
+use tidb_ast::{back_quote, Expr, JoinNode, QueryStmt, SelectField, SelectStmt, Stmt};
 use tidb_model::{ColumnInfo, TableInfo};
 use tidb_planner_util::handle_cols::{
     new_common_handles_cols_without_cols_align, new_int_handle_cols, HandleCols,
@@ -1352,9 +1352,9 @@ fn build_merge_source_select(
     let sql = format!(
         "SELECT {} FROM (SELECT 1) AS {} LEFT JOIN {} AS {} ON {on_expr}",
         fields.join(", "),
-        escape(DELTA_TABLE_ALIAS),
+        back_quote(DELTA_TABLE_ALIAS),
         qual_table(db_name, mv.name.original()),
-        escape(MV_TABLE_ALIAS),
+        back_quote(MV_TABLE_ALIAS),
     );
     let mut sel = parse_select_from_sql(sctx, &sql)?;
     set_derived_table(&mut sel, DELTA_TABLE_ALIAS, delta_sel)?;
@@ -1441,8 +1441,8 @@ fn build_full_update_lookup_template_select(
         qual_table(db_name, FULL_UPDATE_OUTER_ALIAS),
         qual_table(db_name, FULL_UPDATE_INNER_ALIAS),
         fields.join(", "),
-        escape(FULL_UPDATE_OUTER_ALIAS),
-        escape(FULL_UPDATE_INNER_ALIAS),
+        back_quote(FULL_UPDATE_OUTER_ALIAS),
+        back_quote(FULL_UPDATE_INNER_ALIAS),
     );
     let mut sel = parse_select_from_sql(sctx, &sql)?;
     set_derived_table(&mut sel, FULL_UPDATE_OUTER_ALIAS, outer_sel)?;
@@ -1604,24 +1604,19 @@ fn has_column(t: &TableInfo, col_name: &str) -> bool {
     t.columns.iter_deref().any(|c| c.read().name.lowercase() == col_name)
 }
 
-/// A back-quoted identifier.
-fn escape(name: &str) -> String {
-    format!("`{}`", name.replace('`', "``"))
-}
-
 /// Go `ast.TableName{Schema, Name}`.
 fn qual_table(db_name: &str, table: &str) -> String {
-    format!("{}.{}", escape(db_name), escape(table))
+    format!("{}.{}", back_quote(db_name), back_quote(table))
 }
 
 /// Go master `qualColExpr`.
 fn qual_col_expr(table: &str, col: &str) -> String {
-    format!("{}.{}", escape(table), escape(col))
+    format!("{}.{}", back_quote(table), back_quote(col))
 }
 
 /// Go master `colExpr`.
 fn col_expr(col: &str) -> String {
-    escape(col)
+    back_quote(col)
 }
 
 /// Go master `binary`.
@@ -1641,7 +1636,7 @@ fn or_expr(l: &str, r: &str) -> String {
 
 /// Go `ast.SelectField{Expr, AsName}`.
 fn field(expr: &str, as_name: &str) -> String {
-    format!("{expr} AS {}", escape(as_name))
+    format!("{expr} AS {}", back_quote(as_name))
 }
 
 /// Go master `buildReadFromStorageTiFlashHint`.
@@ -1795,9 +1790,9 @@ pub fn build_complete_diff_source(
         build_read_from_storage_tiflash_hint(&db_name, DIFF_CURRENT_ALIAS),
         build_hash_join_probe_hint(&db_name, DIFF_CURRENT_ALIAS),
         fields.join(", "),
-        escape(DIFF_RECOMPUTED_ALIAS),
+        back_quote(DIFF_RECOMPUTED_ALIAS),
         qual_table(&db_name, name),
-        escape(DIFF_CURRENT_ALIAS),
+        back_quote(DIFF_CURRENT_ALIAS),
     );
     let mut diff_sel = parse_select_from_sql(sctx, &sql)?;
     set_derived_table(&mut diff_sel, DIFF_RECOMPUTED_ALIAS, mv_sel)?;

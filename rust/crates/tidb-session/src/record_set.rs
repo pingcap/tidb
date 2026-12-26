@@ -89,8 +89,8 @@ impl tidb_executor::record_set::RecordSetSession for Session {
     }
 
 
-    fn observe_execute_duration(seconds: f64, internal: bool) {
-        tidb_metrics::session::observe_execute_duration(seconds, internal);
+    fn add_executor_phase_durations(&mut self, open: std::time::Duration, next: std::time::Duration) {
+        self.with_executor_phases(|phases| phases.record_set_ran(open, next));
     }
 }
 
@@ -109,7 +109,7 @@ mod tests {
             .expect("SELECT must return an opened executor");
         let result = result.source();
         result.finish().unwrap();
-        let mut req = result.new_chunk().expect("an executor's chunk");
+        let mut req = result.new_chunk();
         assert_eq!(req.num_cols(), 1);
         assert_eq!(result.fields().unwrap().len(), 1);
         assert_eq!(result.next_chunk(&mut req).unwrap_err().code, 1317);

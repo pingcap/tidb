@@ -108,13 +108,13 @@ impl dyn SequenceSchema + '_ {
         }
     }
 
-    /// The lowercase `(database, name)` the lookup and its errors name for
-    /// `path`.
+    /// The `(database, name)` the lookup and its errors name for `path`: the
+    /// database in lower case and the name as written.
     pub fn key<S: AsRef<str>>(&self, path: &[S]) -> (String, String) {
         use tidb_hack::GoToLower;
         match path {
-            [name] => (self.current_db().go_to_lower(), name.go_to_lower()),
-            [database, name] => (database.go_to_lower(), name.go_to_lower()),
+            [name] => (self.current_db().go_to_lower(), name.as_ref().to_owned()),
+            [database, name] => (database.go_to_lower(), name.as_ref().to_owned()),
             [] => (String::new(), String::new()),
             [leading @ .., name] => (
                 leading
@@ -122,7 +122,7 @@ impl dyn SequenceSchema + '_ {
                     .map(|part| part.go_to_lower())
                     .collect::<Vec<_>>()
                     .join("."),
-                name.go_to_lower(),
+                name.as_ref().to_owned(),
             ),
         }
     }
@@ -199,6 +199,53 @@ pub fn is_global_unicast(ip: std::net::IpAddr) -> bool {
             }
         },
     }
+}
+
+/// Go `ReadLine`: one line without its `\n` or `\r\n`; `None` is Go's
+/// `io.EOF`.
+///
+/// # Errors
+/// The read failed, or the line is longer than `max_line_size`.
+pub fn read_line<R: std::io::BufRead + ?Sized>(reader: &mut R, max_line_size: usize) -> Result<Option<Vec<u8>>, String> {
+    let mut line = Vec::new();
+    // The two bytes of a line end and one byte that is too many.
+    let limit = max_line_size as u64 + 3;
+    let read = std::io::BufRead::read_until(&mut std::io::Read::take(&mut *reader, limit), b'\n', &mut line)
+        .map_err(|error| error.to_string())?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if line.last() == Some(&b'\n') {
+        line.pop();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+    }
+    if line.len() > max_line_size {
+        return Err(format!("single line length exceeds limit: {max_line_size}"));
+    }
+    Ok(Some(line))
+}
+
+/// Go `ReadLines`: up to `count` lines; `None` when the input ended before
+/// the first.
+///
+/// # Errors
+/// As [`read_line`].
+pub fn read_lines<R: std::io::BufRead + ?Sized>(
+    reader: &mut R,
+    count: usize,
+    max_line_size: usize,
+) -> Result<Option<Vec<Vec<u8>>>, String> {
+    let mut lines = Vec::with_capacity(count);
+    for _ in 0..count {
+        match read_line(reader, max_line_size)? {
+            Some(line) => lines.push(line),
+            None if lines.is_empty() => return Ok(None),
+            None => break,
+        }
+    }
+    Ok(Some(lines))
 }
 
 #[cfg(test)]
@@ -468,6 +515,55 @@ mod column_to_proto_tests {
     }
 }
 
+/// Go `Recover`, for the `panic` that `catch_unwind` or a join returned:
+/// logs it and counts it under `metrics_label`. The caller does what Go's
+/// `recoverFn` would.
+pub fn recover(metrics_label: &str, func_info: &str, panic: Box<dyn std::any::Any + Send>) {
+    let text = tidb_logutil::panic_text(panic.as_ref());
+    tidb_logutil::bg_logger().error(
+        "panic in the recoverable goroutine",
+        &[
+            tidb_log::Field::string("label", metrics_label),
+            tidb_log::Field::string("funcInfo", func_info),
+            tidb_log::Field::string("r", &text),
+            tidb_logutil::zap_stack(),
+        ],
+    );
+    tidb_metrics::panic::PANIC_TOTAL.with_label_values(&[metrics_label]).inc();
+    if tidb_intest::in_test() && text.contains("assert failed") {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// Runs `f` under Go's `defer Recover(metrics_label, func_info, nil, false)`,
+/// answering whether it returned.
+pub fn with_recover(metrics_label: &str, func_info: &str, f: impl FnOnce()) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .map_err(|panic| recover(metrics_label, func_info, panic))
+        .is_ok()
+}
+
+/// `f` as a goroutine's body under Go's
+/// `defer Recover(metrics_label, func_info, nil, false)`.
+pub fn recovered(metrics_label: &'static str, func_info: &'static str, f: impl FnOnce()) -> impl FnOnce() {
+    move || {
+        with_recover(metrics_label, func_info, f);
+    }
+}
+
+/// `f` as a goroutine's body under Go's
+/// `defer Recover(metrics_label, func_info, nil, true)`: the server does not
+/// work without this goroutine, so its panic ends the process.
+pub fn recovered_or_quit(metrics_label: &'static str, func_info: &'static str, f: impl FnOnce()) -> impl FnOnce() {
+    move || {
+        if !with_recover(metrics_label, func_info, f) {
+            // Wait for metrics to be pushed.
+            tidb_goruntime::proc::sleep(std::time::Duration::from_secs(15));
+            std::process::exit(1);
+        }
+    }
+}
+
 /// Go `RetryInterval`: the retry interval in milliseconds.
 pub const RETRY_INTERVAL: u64 = 500;
 
@@ -580,5 +676,34 @@ mod run_with_retry_tests {
         });
         assert!(err.is_err());
         assert_eq!(cnt, 1);
+    }
+}
+
+#[cfg(test)]
+mod read_line_tests {
+    use super::{read_line, read_lines};
+
+    #[test]
+    fn lines_end_and_stop_as_in_go() {
+        let mut input: &[u8] = b"a\r\n\nb\xff\nlast\r";
+        let mut next = || read_line(&mut input, 8).unwrap();
+        assert_eq!(next().as_deref(), Some(&b"a"[..]));
+        assert_eq!(next().as_deref(), Some(&b""[..]));
+        assert_eq!(next().as_deref(), Some(&b"b\xff"[..]));
+        assert_eq!(next().as_deref(), Some(&b"last\r"[..]));
+        assert_eq!(next(), None);
+        let long = |text: &str| read_line(&mut text.as_bytes(), 3);
+        assert_eq!(long("abc\r\n").unwrap().as_deref(), Some(&b"abc"[..]));
+        assert_eq!(long("abcd\n").unwrap_err(), "single line length exceeds limit: 3");
+        assert_eq!(long("abcdefgh").unwrap_err(), "single line length exceeds limit: 3");
+    }
+
+    #[test]
+    fn a_short_input_yields_the_lines_it_has() {
+        let mut input: &[u8] = b"a\nb\nc\n";
+        let lines = |list: &[&str]| Some(list.iter().map(|line| line.as_bytes().to_vec()).collect::<Vec<_>>());
+        assert_eq!(read_lines(&mut input, 2, 8).unwrap(), lines(&["a", "b"]));
+        assert_eq!(read_lines(&mut input, 2, 8).unwrap(), lines(&["c"]));
+        assert_eq!(read_lines(&mut input, 2, 8).unwrap(), None);
     }
 }

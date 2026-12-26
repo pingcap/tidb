@@ -59,9 +59,9 @@ use tidb_datatype::{Datum, FieldType, SessionTimeZone};
 use tidb_charset::Collation;
 use tidb_exprstatic::ExprContext;
 use tidb_expr::column_resolver::ZonedNoResolver;
-use tidb_expr::simple_expr::{parse_simple_expr, BuildOptions};
+use tidb_expr::simple_expr::{parse_simple_expr, BuildOptions, SimpleExprError};
 use tidb_expr::eval_expression_once;
-use tidb_exprctx::ZonedNoColumns;
+use tidb_exprctx::{Columns, ErrorLevel, EvalError};
 use tidb_model::{ColumnInfo, GoShared, IndexInfo, PartitionDefinition, SchemaState, TableInfo};
 use tidb_tablecodec::table_key;
 use tidb_kv::Key;
@@ -1471,18 +1471,20 @@ fn truncate_to_second<Tz: chrono::TimeZone>(value: DateTime<Tz>) -> DateTime<Tz>
 /// here — it is what pins the evaluation zone, and Go asserts exactly that
 /// (`intest.Assert(exprCtx.GetEvalCtx().Location() == time.UTC)`) — and its
 /// location is threaded into the zone-carrying resolver/eval pair.
+///
+/// # Errors
+///
+/// The interval's parse, build or evaluation error, with its MySQL code: a
+/// truncated amount and an overflow are errors in Go's static context.
 pub fn eval_expire_time<Tz: chrono::TimeZone>(
     now: &DateTime<Tz>,
     interval: &str,
     unit: TimeUnitType,
-) -> Result<DateTime<Tz>> {
+) -> std::result::Result<DateTime<Tz>, SimpleExprError> {
     // Firstly, we should use the UTC time zone to compute the expired time to
     // avoid time shift caused by DST. The start time should be a time with the
     // same datetime string as `now` but it is in the UTC timezone.
-    let start = Utc
-        .from_local_datetime(&now.naive_local())
-        .single()
-        .ok_or_else(|| error("the current time has no UTC representation"))?;
+    let start = now.naive_local().and_utc();
 
     let expr_ctx = ExprContext::new([]);
     // we need to set the location to UTC to make sure the time is in the same
@@ -1499,29 +1501,49 @@ pub fn eval_expire_time<Tz: chrono::TimeZone>(
         &ZonedNoResolver::new(location.clone()),
         &sql,
         &BuildOptions::new(),
-    )
-    .map_err(|err| error(err.to_string()))?;
+    )?;
 
-    // Go `expr.EvalTime(exprCtx.GetEvalCtx(), chunk.Row{})`.
-    let value = eval_expression_once(&expr, &ZonedNoColumns(location))
-        .map_err(|err| error(format!("{err:?}")))?;
-    let Datum::Time(time) = value else {
-        return Err(error(format!(
-            "the TTL interval expression did not evaluate to a time: {value:?}"
-        )));
+    // Go `expr.EvalTime(exprCtx.GetEvalCtx(), chunk.Row{})`, whose value is
+    // the zero time for a NULL.
+    let core_time = match eval_expression_once(&expr, &StaticNoColumns(location))? {
+        Datum::Time(time) => time.core_time(),
+        _ => tidb_datatype::CoreTime::default(),
     };
 
     // Go `tm.GoTime(time.UTC)`.
-    let end = time
-        .core_time()
-        .to_datetime(&Utc)
-        .map_err(|err| error(err.to_string()))?;
+    let end = core_time.to_datetime(&Utc).map_err(|_| {
+        EvalError::Conversion(tidb_datatype::types_errors::ERR_WRONG_VALUE.generate(
+            tidb_datatype::types_errors::wrong_value_text("time", core_time),
+        ))
+    })?;
 
     // Then we should add the duration between the time get from the previous
     // SQL and the start time to the now time. Truncate to second to make sure
     // the precision is always the same with the one stored in a table to avoid
     // some comparing problems in testing.
     Ok(truncate_to_second(now.clone() + (end - start)))
+}
+
+/// The evaluation half of Go `exprstatic.NewExprContext()`: no columns, and
+/// `types.DefaultStmtFlags`, under which truncation is an error.
+struct StaticNoColumns(SessionTimeZone);
+
+impl Columns for StaticNoColumns {
+    fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
+        None
+    }
+
+    fn time_zone(&self) -> SessionTimeZone {
+        self.0.clone()
+    }
+
+    fn truncate_level(&self) -> ErrorLevel {
+        ErrorLevel::Error
+    }
+
+    fn division_by_zero_level(&self) -> ErrorLevel {
+        ErrorLevel::Error
+    }
 }
 
 impl PhysicalTable {
@@ -1578,17 +1600,18 @@ impl PhysicalTable {
         // split into a concrete zone type here so daylight saving survives the
         // arithmetic -- see [`eval_expire_time`]'s zone boundary.
         let instant = now.naive_utc().and_utc();
+        let eval_error = |err: SimpleExprError| error(err.to_string());
         let expire = match &global_tz {
             tidb_timeutil::TimeZone::Named(zone) => {
-                eval_expire_time(&instant.with_timezone(zone), &interval, unit)?.naive_utc()
+                eval_expire_time(&instant.with_timezone(zone), &interval, unit).map_err(eval_error)?.naive_utc()
             }
             tidb_timeutil::TimeZone::Local => {
-                eval_expire_time(&instant.with_timezone(&Local), &interval, unit)?.naive_utc()
+                eval_expire_time(&instant.with_timezone(&Local), &interval, unit).map_err(eval_error)?.naive_utc()
             }
             tidb_timeutil::TimeZone::Fixed { offset_secs, .. } => {
                 let offset = FixedOffset::east_opt(*offset_secs)
                     .ok_or_else(|| error("the global time zone offset is out of range"))?;
-                eval_expire_time(&instant.with_timezone(&offset), &interval, unit)?.naive_utc()
+                eval_expire_time(&instant.with_timezone(&offset), &interval, unit).map_err(eval_error)?.naive_utc()
             }
         };
 

@@ -204,13 +204,11 @@ fn source_wire_rejects_malformed_inputs() {
         decode_fm_sketch(Some(&[0x0b])).unwrap_err(),
         FmSketchCodecError::InvalidWireType
     );
-    assert_eq!(
-        decode_fm_sketch(Some(&[
-            0x08, 0x82, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02,
-        ]))
-        .unwrap_err(),
-        FmSketchCodecError::VarintOverflow
-    );
+    // The generated Go code shifts the tenth byte's high bits out; only a
+    // continued tenth byte overflows.
+    let tenth = |last: u8| [0x08, 0x82, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, last];
+    assert_eq!(decode_fm_sketch(Some(&tenth(0x02))).unwrap().unwrap().mask(), 2);
+    assert_eq!(decode_fm_sketch(Some(&tenth(0x80))).unwrap_err(), FmSketchCodecError::VarintOverflow);
     // A leading zero byte is the sampled sketch marker (6e7213df1bb); version
     // 0 is not one Go decodes.
     assert_eq!(decode_fm_sketch(Some(&[0x00, 0x00])).unwrap_err(), FmSketchCodecError::UnsupportedSampledFormat);
@@ -224,8 +222,31 @@ fn source_wire_rejects_malformed_inputs() {
             FmSketchCodecError::InvalidWireType
         );
     }
-    let balanced_unknown_group = [0x1b, 0x20, 0x01, 0x1c];
-    assert!(decode_fm_sketch(Some(&balanced_unknown_group)).is_ok());
+}
+
+/// Go `DecodeFMSketch` of the same bytes: field 3 is `multi_hashset`, unknown
+/// groups are balanced by depth only, and a field number is its low 32 bits.
+#[test]
+fn unknown_sketch_fields_are_passed_as_in_go() {
+    use FmSketchCodecError::{InvalidWireType, Truncated};
+    let decode = |data: &[u8]| decode_fm_sketch(Some(data)).map(|sketch| sketch.unwrap().ndv());
+    assert_eq!(decode(&[0x23, 0x28, 0x01, 0x24]), Ok(0));
+    assert_eq!(decode(&[0x23, 0x2c]), Ok(0));
+    assert_eq!(decode(&[0x23, 0x03, 0x04, 0x24]), Ok(0));
+    assert_eq!(decode(&[0x1a, 0x01, 0x05]), Ok(0));
+    assert_eq!(decode(&[0xa0, 0x80, 0x80, 0x80, 0x80, 0x01, 0x05]), Ok(0));
+    assert_eq!(decode(&[0x90, 0x80, 0x80, 0x80, 0x80, 0x01, 0x05]), Ok(1));
+    for refused in [
+        &[0x1b, 0x20, 0x01, 0x1c][..],
+        &[0x1d, 0, 0, 0, 0],
+        &[0x24],
+        &[0x82, 0x80, 0x80, 0x80, 0x80, 0x01, 0x01, 0x05],
+    ] {
+        assert_eq!(decode(refused), Err(InvalidWireType), "{refused:x?}");
+    }
+    for short in [&[0x23][..], &[0x25, 0, 0]] {
+        assert_eq!(decode(short), Err(Truncated), "{short:x?}");
+    }
 }
 
 #[test]

@@ -3,9 +3,16 @@
 use crate::{
     Error, Result,
     local::BackendConfig,
-    region_job::{ImportClient, ingest_api_error},
+    region_job::{ImportClient, RegionInfo, ingest_api_error, short_error},
 };
+use std::sync::atomic::Ordering;
+use tidb_br::logutil;
 use tidb_gocontext::Context;
+use tidb_goruntime::chan::{bounded, Receiver, Sender};
+use tidb_goruntime::sync::Mutex;
+use tidb_ingestor_engineapi::Range;
+use tidb_log::{Field, Value};
+use tidb_logutil::Logger;
 use tidb_proto::{import_sstpb as sst, kvrpcpb};
 /// Go `dupeDetector.RecordIndexConflictError`: identical index key/value
 /// versions from repeated imports do not conflict; distinct values do.
@@ -31,91 +38,299 @@ impl IndexConflictDetector {
         Ok(())
     }
 }
-/// Go `collectDuplicateRowsFromTiKV` / `NewRemoteDupKVStream` for one index
-/// range, `[start, end)` encoded with the store's codec as Go's duplicate
-/// tasks are (`EncodeRange`).
-pub fn collect_remote_duplicate_rows(
+/// Go `maxDupCollectAttemptTimes`.
+const MAX_DUP_COLLECT_ATTEMPT_TIMES: usize = 5;
+
+/// Go `scannedRegionRange`: the part of a key range that is in one region.
+struct ScannedRegionRange {
+    region: RegionInfo,
+    key_range: Range,
+}
+
+/// Why a region's rows were not collected.
+struct RegionFailure {
+    error: Error,
+    /// Go `regionError`: the store answered that the region has changed.
+    is_region_error: bool,
+}
+
+impl From<Error> for RegionFailure {
+    fn from(error: Error) -> Self {
+        Self { error, is_region_error: false }
+    }
+}
+
+/// Go `regionPool`: how many regions all tasks together check at once.
+struct RegionPool {
+    enter: Sender<()>,
+    leave: Receiver<()>,
+}
+
+impl RegionPool {
+    fn new(limit: usize) -> Self {
+        let (enter, leave) = bounded(limit);
+        Self { enter, leave }
+    }
+
+    /// Runs `f` once a worker is free.
+    fn apply<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _ = self.enter.send(());
+        let result = f();
+        let _ = self.leave.recv();
+        result
+    }
+}
+
+/// What the regions of all tasks are checked with.
+struct RemoteDetection<'a> {
+    client: &'a dyn ImportClient,
+    cfg: &'a BackendConfig,
+    min_commit_ts: u64,
+    region_pool: RegionPool,
+}
+
+/// Go `dupeDetector.collectDuplicateRowsFromTiKV` with `ErrorOnDup`: the
+/// tasks run side by side, and the first error ends the others.
+///
+/// # Errors
+/// A conflict, or the last error of a task that ran out of attempts.
+pub(crate) fn collect_duplicate_rows_from_tikv(
     ctx: &Context,
     client: &dyn ImportClient,
     cfg: &BackendConfig,
-    start: &[u8],
-    end: &[u8],
+    tasks: Vec<DupTask>,
     min_commit_ts: u64,
 ) -> Result<()> {
-    let mut start = start.to_vec();
-    while start.as_slice() < end {
-        let mut last_error = None;
-        let mut completed = None;
-        for _ in 0..20 {
-            if let Some(error) = ctx.err() {
-                return Err(Error::Other(error.to_string()));
-            }
-            let region = client.get_region(&start)?;
-            let leader = region.leader.as_ref().ok_or_else(|| {
-                Error::Ingest(
-                    tidb_ingestor_errdef::ERR_NO_LEADER
-                        .gen_with_stack_by_args(&[(region.region.id as i64).into()]),
-                )
-            })?;
-            let range_end = if region.region.end_key.is_empty() {
-                end.to_vec()
-            } else {
-                region.region.end_key.clone().min(end.to_vec())
-            };
-            let request = sst::DuplicateDetectRequest {
-                context: Some(kvrpcpb::Context {
-                    region_id: region.region.id,
-                    region_epoch: region.region.region_epoch,
-                    peer: Some(*leader),
-                    resource_control_context: Some(kvrpcpb::ResourceControlContext {
-                        resource_group_name: cfg.resource_group_name.clone(),
-                        ..Default::default()
-                    }),
-                    request_source: format!("internal_lightning_{}", cfg.task_type),
-                    ..Default::default()
-                }),
-                start_key: start.clone(),
-                end_key: range_end.clone(),
-                min_commit_ts,
-                key_only: false,
-            };
-            let mut detector = IndexConflictDetector::default();
-            let result = client.duplicate_detect(leader.store_id, request, &mut |response| {
-                if let Some(error) = ctx.err() {
-                    return Err(Error::Other(error.to_string()));
+    tidb_log::info(
+        "collect duplicate rows from tikv",
+        &[Field::string("category", "detect-dupe"), Field::new("tasks", Value::I64(tasks.len() as i64))],
+    );
+    let limit = cfg.worker_concurrency.get().max(1);
+    let detection = RemoteDetection { client, cfg, min_commit_ts, region_pool: RegionPool::new(limit) };
+    let (ctx, cancel) = Context::with_cancel(ctx);
+    let workers = limit.min(tasks.len());
+    let pending = Mutex::new(tasks.into_iter());
+    let first_error = Mutex::new(None);
+    tidb_goruntime::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let next = pending.lock().unwrap().next();
+                let Some(task) = next else { return };
+                let mut fields = vec![
+                    logutil::key("startKey", &task.start_key),
+                    logutil::key("endKey", &task.end_key),
+                    Field::new("tableID", Value::I64(task.table_id)),
+                ];
+                if let Some(index) = &task.index_info {
+                    let index = index.read();
+                    fields.push(Field::string("indexName", index.name.original()));
+                    fields.push(Field::new("indexID", Value::I64(index.id)));
                 }
-                if let Some(error) = response.region_error {
-                    return Err(ingest_api_error(*error));
+                let logger = tidb_logutil::bg_logger().with_fields(&fields);
+                if let Err(error) = process_remote_dup_task(&ctx, &detection, &logger, task) {
+                    first_error.lock().unwrap().get_or_insert(error);
+                    cancel.cancel();
                 }
-                if let Some(error) = response.key_error {
-                    return Err(Error::Other(format!(
-                        "meet key error in duplicate detect response: {}",
-                        error.message
-                    )));
-                }
-                for pair in response.pairs {
-                    detector.next(pair)?;
-                }
-                Ok(())
             });
-            match result {
-                Ok(()) => {
-                    completed = Some(range_end);
-                    break;
+        }
+    });
+    cancel.cancel();
+    first_error.into_inner().unwrap().map_or(Ok(()), Err)
+}
+
+/// Go `dupeDetector.processRemoteDupTask`.
+fn process_remote_dup_task(
+    ctx: &Context,
+    detection: &RemoteDetection<'_>,
+    logger: &Logger,
+    task: DupTask,
+) -> Result<()> {
+    let mut region_err_retry_attempts = tidb_br::restore::split::WAIT_REGION_ONLINE_ATTEMPT_TIMES.load(Ordering::Relaxed);
+    let mut remain_attempts = MAX_DUP_COLLECT_ATTEMPT_TIMES;
+    // Go `pendingKeyRanges`.
+    let mut remain_key_ranges = vec![Range { start: task.start_key, end: task.end_key }];
+    let warn = |message, error: &Error, name, remain: usize| {
+        logger.warn(
+            message,
+            &[
+                Field::string("category", "detect-dupe"),
+                short_error(error),
+                Field::new(name, Value::I64(remain as i64)),
+            ],
+        );
+    };
+    loop {
+        let (made_progress, failure) = process_remote_dup_task_once(ctx, detection, logger, &mut remain_key_ranges);
+        let Some(RegionFailure { error, is_region_error }) = failure else { return Ok(()) };
+        if let Some(error) = ctx.err() {
+            // stop retry when user cancel the context
+            return Err(error.into());
+        }
+        // The rows do not change between attempts, so a conflict is final.
+        if matches!(error, Error::Duplicate { .. }) {
+            return Err(error);
+        }
+        if !made_progress {
+            if is_region_error && region_err_retry_attempts > 0 {
+                region_err_retry_attempts -= 1;
+                if region_err_retry_attempts % 10 == 0 {
+                    warn(
+                        "process remote dupTask encounters region error, retrying",
+                        &error,
+                        "remainRegionErrAttempts",
+                        region_err_retry_attempts as usize,
+                    );
                 }
-                Err(error @ Error::Duplicate { .. }) => return Err(error),
-                Err(error) => {
-                    if tidb_ingestor_errdef::is_kv_disk_full_error(&error) {
-                        return Err(error);
-                    }
-                    last_error = Some(error);
-                    client.invalidate_region(&region);
-                }
+                continue;
+            }
+            remain_attempts -= 1;
+            if remain_attempts == 0 {
+                logger.error(
+                    "all attempts to process the remote dupTask have failed",
+                    &[Field::string("category", "detect-dupe"), short_error(&error)],
+                );
+                return Err(error);
             }
         }
-        start = completed.ok_or_else(|| last_error.unwrap())?;
+        warn("process remote dupTask encounters error, retrying", &error, "remainAttempts", remain_attempts);
     }
-    Ok(())
+}
+
+/// Go `dupeDetector.processRemoteDupTaskOnce`: collects the rows of every
+/// region of `remain_key_ranges`, which keeps the ranges that failed. Returns
+/// whether any region was finished, and the first failure.
+fn process_remote_dup_task_once(
+    ctx: &Context,
+    detection: &RemoteDetection<'_>,
+    logger: &Logger,
+    remain_key_ranges: &mut Vec<Range>,
+) -> (bool, Option<RegionFailure>) {
+    let mut ranges = Vec::new();
+    for key_range in remain_key_ranges.iter() {
+        match split_key_range_by_regions(ctx, detection.client, key_range) {
+            Ok(sub_ranges) => ranges.extend(sub_ranges),
+            Err(error) => return (false, Some(error.into())),
+        }
+    }
+    let total = ranges.len();
+    let concurrency = detection.cfg.worker_concurrency.get().clamp(1, total.max(1));
+    let pending = Mutex::new(ranges.into_iter());
+    let failed = Mutex::new((Vec::new(), None));
+    tidb_goruntime::thread::scope(|scope| {
+        for _ in 0..concurrency {
+            scope.spawn(|| loop {
+                let next = pending.lock().unwrap().next();
+                let Some(range) = next else { return };
+                let result = match ctx.err() {
+                    Some(error) => Err(Error::from(error).into()),
+                    None => detection.region_pool.apply(|| collect_region_duplicate_rows(ctx, detection, &range)),
+                };
+                log_region_result(logger, &range, &result);
+                if let Err(failure) = result {
+                    let mut failed = failed.lock().unwrap();
+                    failed.0.push(range.key_range);
+                    failed.1.get_or_insert(failure);
+                }
+            });
+        }
+    });
+    let (mut unfinished, failure) = failed.into_inner().unwrap();
+    unfinished.sort_by(|a: &Range, b| a.start.cmp(&b.start));
+    let made_progress = unfinished.len() < total;
+    *remain_key_ranges = unfinished;
+    (made_progress, failure)
+}
+
+fn log_region_result(logger: &Logger, range: &ScannedRegionRange, result: &std::result::Result<(), RegionFailure>) {
+    let mut fields = vec![
+        Field::new("regionID", Value::U64(range.region.region.id)),
+        logutil::key("dupDetectStartKey", &range.key_range.start),
+        logutil::key("dupDetectEndKey", &range.key_range.end),
+        Field::string("category", "detect-dupe"),
+    ];
+    let Err(failure) = result else {
+        logger.debug("collect duplicate rows from region completed", &fields);
+        return;
+    };
+    fields.push(short_error(&failure.error));
+    if failure.is_region_error {
+        logger.debug("collect duplicate rows from region failed due to region error", &fields);
+    } else {
+        logger.warn("collect duplicate rows from region failed", &fields);
+    }
+}
+
+/// Go `dupeDetector.splitKeyRangeByRegions`.
+fn split_key_range_by_regions(ctx: &Context, client: &dyn ImportClient, key_range: &Range) -> Result<Vec<ScannedRegionRange>> {
+    let scan: &dyn tidb_br::restore::split::ScanRegions = client;
+    let regions = tidb_br::restore::split::paginate_scan_region(ctx, scan, &key_range.start, &key_range.end, 1024)
+        .map_err(Error::Source)?;
+    Ok(regions
+        .into_iter()
+        .filter_map(|region| {
+            let start = key_range.start.clone().max(region.region.start_key.clone());
+            let end = if region.region.end_key.is_empty() {
+                key_range.end.clone()
+            } else {
+                key_range.end.clone().min(region.region.end_key.clone())
+            };
+            (start < end).then_some(ScannedRegionRange { region, key_range: Range { start, end } })
+        })
+        .collect())
+}
+
+/// Go `NewRemoteDupKVStream` and `RecordIndexConflictError` of one region.
+fn collect_region_duplicate_rows(
+    ctx: &Context,
+    detection: &RemoteDetection<'_>,
+    range: &ScannedRegionRange,
+) -> std::result::Result<(), RegionFailure> {
+    let cfg = detection.cfg;
+    let region = &range.region.region;
+    let leader = range.region.leader.ok_or_else(|| {
+        Error::Ingest(tidb_ingestor_errdef::ERR_NO_LEADER.gen_with_stack_by_args(&[(region.id as i64).into()]))
+    })?;
+    let request = sst::DuplicateDetectRequest {
+        context: Some(kvrpcpb::Context {
+            region_id: region.id,
+            region_epoch: region.region_epoch,
+            peer: Some(leader),
+            resource_control_context: Some(kvrpcpb::ResourceControlContext {
+                resource_group_name: cfg.resource_group_name.clone(),
+                ..Default::default()
+            }),
+            request_source: format!("internal_lightning_{}", cfg.task_type),
+            ..Default::default()
+        }),
+        start_key: range.key_range.start.clone(),
+        end_key: range.key_range.end.clone(),
+        min_commit_ts: detection.min_commit_ts,
+        key_only: false,
+    };
+    let mut detector = IndexConflictDetector::default();
+    let mut is_region_error = false;
+    detection
+        .client
+        .duplicate_detect(leader.store_id, request, &mut |response| {
+            if let Some(error) = ctx.err() {
+                return Err(error.into());
+            }
+            if let Some(error) = response.region_error {
+                is_region_error = true;
+                return Err(ingest_api_error(*error));
+            }
+            if let Some(error) = response.key_error {
+                return Err(Error::Other(format!(
+                    "meet key error in duplicate detect response: {}",
+                    error.message
+                )));
+            }
+            for pair in response.pairs {
+                detector.next(pair)?;
+            }
+            Ok(())
+        })
+        .map_err(|error| RegionFailure { error, is_region_error })
 }
 
 /// Go `dupTask`.
@@ -146,21 +361,20 @@ pub fn physical_table_ids(table: &tidb_model::TableInfo) -> Vec<i64> {
     ids
 }
 /// Go `dupeDetector`'s table/keyspace task planner.
-pub struct DupeDetector {
+pub struct DupeDetector<'a> {
     /// Go `tbl.Meta()`.
-    pub table: tidb_model::TableInfo,
+    pub table: &'a tidb_model::TableInfo,
     /// Go `indexID`, zero means record keys plus public unique indexes.
     pub index_id: i64,
-    /// Go `tikvCodec`.
-    pub keyspace: tikv_client::request::Keyspace,
+    /// Go `tikvCodec.EncodeKey`.
+    pub codec: tidb_ingestor_simplesst::KeyCodec,
 }
-impl DupeDetector {
+impl DupeDetector<'_> {
     /// Go `dupeDetector.buildDupTasks` and `buildIndexDupTasks`.
     pub fn build_dup_tasks(&self) -> Result<Vec<DupTask>> {
-        use tikv_client::request::{EncodeKeyspace, KeyMode};
         let mut tasks = Vec::new();
         let mut add = |index: Option<tidb_model::GoShared<tidb_model::IndexInfo>>| -> Result<()> {
-            for id in physical_table_ids(&self.table) {
+            for id in physical_table_ids(self.table) {
                 let mut builder = tidb_distsql::RequestBuilder::new();
                 match &index {
                     Some(index) => {
@@ -186,12 +400,8 @@ impl DupeDetector {
                 for ranges in request.key_ranges.as_ref().unwrap().partitions() {
                     for range in ranges {
                         tasks.push(DupTask {
-                            start_key: tikv_client::Key::from(range.start_key.as_slice().to_vec())
-                                .encode_keyspace(self.keyspace, KeyMode::Txn)
-                                .into(),
-                            end_key: tikv_client::Key::from(range.end_key.as_slice().to_vec())
-                                .encode_keyspace(self.keyspace, KeyMode::Txn)
-                                .into(),
+                            start_key: (self.codec)(range.start_key.as_slice()),
+                            end_key: (self.codec)(range.end_key.as_slice()),
                             table_id: id,
                             index_info: index.clone(),
                         });
@@ -413,9 +623,9 @@ mod task_tests {
     fn test_build_dup_task() {
         for (id, record, indices) in [(0, true, vec![]), (1, false, vec![1]), (2, false, vec![2])] {
             let tasks = DupeDetector {
-                table: table(false),
+                table: &table(false),
                 index_id: id,
-                keyspace: tikv_client::request::Keyspace::Disable,
+                codec: std::sync::Arc::new(<[u8]>::to_vec),
             }
             .build_dup_tasks()
             .unwrap();
@@ -433,9 +643,9 @@ mod task_tests {
             }
         }
         let tasks = DupeDetector {
-            table: table(true),
+            table: &table(true),
             index_id: 0,
-            keyspace: tikv_client::request::Keyspace::Disable,
+            codec: std::sync::Arc::new(<[u8]>::to_vec),
         }
         .build_dup_tasks()
         .unwrap();
@@ -446,16 +656,21 @@ mod task_tests {
     /// Go `TestBuildIndexDupTaskEncodesKeyspaceRange`.
     #[test]
     fn test_build_index_dup_task_encodes_keyspace_range() {
+        let codec =
+            tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, 42).unwrap();
         let tasks = DupeDetector {
-            table: table(false),
+            table: &table(false),
             index_id: 1,
-            keyspace: tikv_client::request::Keyspace::Enable { keyspace_id: 42 },
+            codec: std::sync::Arc::new(|key| {
+                use tikv_client::request::{EncodeKeyspace, KeyMode, Keyspace};
+                tikv_client::Key::from(key.to_vec())
+                    .encode_keyspace(Keyspace::Enable { keyspace_id: 42 }, KeyMode::Txn)
+                    .into()
+            }),
         }
         .build_dup_tasks()
         .unwrap();
         assert_eq!(tasks.len(), 1);
-        let codec =
-            tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, 42).unwrap();
         let (start, _) = codec
             .decode_range(&tasks[0].start_key, &tasks[0].end_key)
             .unwrap();

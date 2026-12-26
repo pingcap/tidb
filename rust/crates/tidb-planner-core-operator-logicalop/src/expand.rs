@@ -438,7 +438,7 @@ impl LogicalExpand {
         hasher.hash_uint64(schema_producer::schema_hash64(schema));
         hasher.hash_int(self.distinct_group_by_col.len() as i64);
         for col in &self.distinct_group_by_col {
-            hash_column(&mut hasher, col);
+            crate::schema_producer::hash_column(&mut hasher, col);
         }
         hasher.hash_int(self.distinct_gby_exprs.len() as i64);
         for expr in &self.distinct_gby_exprs {
@@ -537,18 +537,11 @@ fn uint64_const(value: u64, like: &Column) -> Constant {
     constant
 }
 
-/// Go `Column.Hash64` as the generated bodies consume it: the identity triple.
-fn hash_column(hasher: &mut impl Hasher, column: &Column) {
-    hasher.hash_int64(column.id);
-    hasher.hash_int64(column.unique_id);
-    hasher.hash_int64(column.index);
-}
-
 fn hash_column_option(hasher: &mut impl Hasher, column: Option<&Column>) {
     match column {
         Some(column) => {
             hasher.hash_byte(NOT_NIL_FLAG);
-            hash_column(hasher, column);
+            crate::schema_producer::hash_column(hasher, column);
         }
         None => hasher.hash_byte(NIL_FLAG),
     }

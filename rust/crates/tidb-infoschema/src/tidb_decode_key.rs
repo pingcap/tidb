@@ -15,7 +15,6 @@
 use tidb_goruntime::go_hex::decode_string;
 use std::collections::HashMap;
 
-use std::fmt::Write as _;
 
 use serde_json::{Map, Number, Value};
 use tidb_tablecodec::table_key::{decode_index_key, decode_key_head, decode_record_key, KeyHead};
@@ -48,6 +47,21 @@ struct DecodeTable {
     common_handle_offsets: Vec<usize>,
     indexes: Vec<DecodeIndex>,
     use_new_collation: bool,
+}
+
+/// Why a key does not decode: the warning Go's `decodeKeyFromString` appends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodeKeyError {
+    /// The MySQL error number, 1105 for a plain error.
+    pub code: u16,
+    /// The warning's text.
+    pub message: String,
+}
+
+impl From<String> for DecodeKeyError {
+    fn from(message: String) -> Self {
+        Self { code: 1105, message }
+    }
 }
 
 /// Immutable table metadata used by `TIDB_DECODE_KEY` and
@@ -114,7 +128,10 @@ impl TidbDecodeKeySnapshot {
     }
 
     /// Decodes the hexadecimal argument using the statement's catalog and time zone.
-    pub fn decode(&self, input: &[u8], zone: &SessionTimeZone) -> Result<Vec<u8>, String> {
+    ///
+    /// # Errors
+    /// The warning Go's `decodeKeyFromString` appends.
+    pub fn decode(&self, input: &[u8], zone: &SessionTimeZone) -> Result<Vec<u8>, DecodeKeyError> {
         let mut key = decode_string(input).map_err(|_| {
             // Go names the key by the bytes before the first bad digit.
             invalid_key(&input.chunks(2).map_while(|pair| decode_string(pair).ok()).flatten().collect::<Vec<_>>())
@@ -124,7 +141,7 @@ impl TidbDecodeKeySnapshot {
         }
         let physical_table_id = tidb_tablecodec::table_key::decode_table_id(&key);
         if physical_table_id <= 0 {
-            return Err(invalid_key(&key));
+            return Err(invalid_key(&key).into());
         }
         let mut loaded = Self::default();
         if !self.tables.contains_key(&physical_table_id) {
@@ -143,9 +160,9 @@ impl TidbDecodeKeySnapshot {
         } else if tidb_tablecodec::is_table_key(&key) {
             decode_table(physical_table_id, table)
         } else {
-            return Err(invalid_key(&key));
+            return Err(invalid_key(&key).into());
         };
-        serde_json::to_vec(&Value::Object(output)).map_err(|error| error.to_string())
+        serde_json::to_vec(&Value::Object(output)).map_err(|error| error.to_string().into())
     }
 }
 
@@ -154,8 +171,11 @@ fn decode_record(
     physical_table_id: i64,
     table: Option<&DecodeTable>,
     zone: &SessionTimeZone,
-) -> Result<Map<String, Value>, String> {
-    let (_, handle) = decode_record_key(key).map_err(|error| error.to_string())?;
+) -> Result<Map<String, Value>, DecodeKeyError> {
+    let (_, handle) = decode_record_key(key).map_err(|error| DecodeKeyError {
+        code: error.mysql_error_code(),
+        message: invalid_record_key(key),
+    })?;
     let mut output = Map::new();
     if let Some(value) = handle.int_value() {
         let table_id = add_table_ids(&mut output, physical_table_id, table);
@@ -178,23 +198,28 @@ fn decode_record(
     if table.common_handle_offsets.is_empty() {
         return Err(format!(
             "primary key not found when decoding record key: {}",
-            uppercase_hex(key)
-        ));
+            tidb_goruntime::go_hex::encode_uppercase_to_string(key)
+        )
+        .into());
     }
     let encoded = handle
         .encoded_columns()
         .map_err(|error| error.to_string())?;
     if encoded.len() != table.common_handle_offsets.len() {
-        return Err("primary key length not match handle columns number in key".to_owned());
+        return Err("primary key length not match handle columns number in key".to_owned().into());
     }
     let mut values = Map::new();
     for (encoded, offset) in encoded.iter().zip(&table.common_handle_offsets) {
         let column = table.columns.get(*offset).ok_or_else(|| {
             format!(
                 "column not found when decoding record key: {}",
-                uppercase_hex(key)
+                tidb_goruntime::go_hex::encode_uppercase_to_string(key)
             )
         })?;
+        // Go `DecodeHandleToDatumMap`: the handle holds only the sort key.
+        if column.field_type.need_restored_data_with_collation(table.use_new_collation) {
+            continue;
+        }
         let datum = decode_column_value(encoded, &column.field_type, Some(zone))
             .map_err(|error| error.to_string())?;
         values.insert(column.name.clone(), datum_json(&datum)?);
@@ -213,7 +238,7 @@ fn decode_index(
 ) -> Result<Map<String, Value>, String> {
     let index_id = match decode_key_head(key) {
         Ok(KeyHead::Index { index_id, .. }) => index_id,
-        _ => return Err(format!("invalid record/index key: {}", uppercase_hex(key))),
+        _ => return Err(format!("invalid record/index key: {}", tidb_goruntime::go_hex::encode_uppercase_to_string(key))),
     };
     let mut output = Map::new();
     if let Some(table) = table {
@@ -224,7 +249,7 @@ fn decode_index(
             .ok_or_else(|| {
                 format!(
                     "index not found when decoding index key: {}",
-                    uppercase_hex(key)
+                    tidb_goruntime::go_hex::encode_uppercase_to_string(key)
                 )
             })?;
         let columns = index
@@ -268,7 +293,7 @@ fn decode_index(
     }
 
     let (_, _, values) =
-        decode_index_key(key).map_err(|_| format!("invalid index key: {}", uppercase_hex(key)))?;
+        decode_index_key(key).map_err(|_| format!("invalid index key: {}", tidb_goruntime::go_hex::encode_uppercase_to_string(key)))?;
     output.insert("index_id".to_owned(), Value::Number(Number::from(index_id)));
     output.insert("index_vals".to_owned(), Value::String(values.join(", ")));
     output.insert(
@@ -310,16 +335,29 @@ fn datum_json(datum: &Datum) -> Result<Value, String> {
     Ok(Value::String(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
-fn invalid_key(key: &[u8]) -> String {
-    format!("invalid key: {}", uppercase_hex(key))
+/// Go `tablecodec.DecodeRecordKey`'s `errInvalidRecordKey` text: the key and,
+/// for a common handle, why its first undecodable column fails.
+fn invalid_record_key(key: &[u8]) -> String {
+    let mut message = format!("invalid record key - \"{}\"", tidb_goruntime::go_hex::encode_uppercase_to_string(key).to_lowercase());
+    let mut encoded = key.get((tidb_tablecodec::table_key::RECORD_ROW_KEY_LEN - 8)..).unwrap_or_default();
+    while let Some(flag) = encoded.first() {
+        match tidb_codec::decode_one(encoded) {
+            Ok((remain, _)) => encoded = remain,
+            Err(tidb_codec::CodecError::InvalidEncoding("unknown datum flag")) => {
+                message.push_str(&format!(" invalid encoded key flag {flag}"));
+                break;
+            }
+            Err(error) => {
+                message.push_str(&format!(" {error}"));
+                break;
+            }
+        }
+    }
+    message
 }
 
-fn uppercase_hex(bytes: &[u8]) -> String {
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(&mut output, "{byte:02X}").expect("writing to a String cannot fail");
-    }
-    output
+fn invalid_key(key: &[u8]) -> String {
+    format!("invalid key: {}", tidb_goruntime::go_hex::encode_uppercase_to_string(key))
 }
 
 #[cfg(test)]
@@ -365,7 +403,8 @@ mod tests {
         assert_eq!(
             TidbDecodeKeySnapshot::default()
                 .decode(b"7480xx", &UTC)
-                .unwrap_err(),
+                .unwrap_err()
+                .message,
             "invalid key: 7480"
         );
     }

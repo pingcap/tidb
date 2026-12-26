@@ -1599,3 +1599,32 @@ fn test_min_max_string_collation() {
         }
     }
 }
+
+/// Go `TestMinMaxTextValueTypes`.
+#[test]
+fn test_min_max_text_value_types() {
+    use crate::merge_minmax::validate_min_max_value_types;
+    let with = |field: &FieldType, charset: &str, collation: &str| {
+        let mut field = field.clone();
+        field.set_charset_name(charset);
+        field.set_collation_name(collation);
+        field
+    };
+    let mut text = with(&ft(FieldTypeCode::Blob), "utf8mb4", "utf8mb4_bin");
+    text.set_flen(65535);
+    let mut medium = text.clone();
+    medium.set_code(FieldTypeCode::MediumBlob);
+    medium.set_flen(16_777_215);
+    assert!(validate_min_max_value_types(&medium, &text, &text).is_ok());
+    assert!(validate_min_max_value_types(&text, &medium, &medium).is_err());
+    assert!(validate_min_max_value_types(&medium, &text, &medium).is_err());
+    let other = with(&text, "utf8mb4", "utf8mb4_general_ci");
+    assert!(validate_min_max_value_types(&medium, &other, &other).is_err());
+    let other = with(&text, "utf8", "utf8_bin");
+    assert!(validate_min_max_value_types(&medium, &other, &other).is_err());
+    let mut other = text.clone();
+    other.set_flen(100);
+    assert!(validate_min_max_value_types(&medium, &other, &other).is_err());
+    let (medium, text) = (with(&medium, "binary", "binary"), with(&text, "binary", "binary"));
+    assert!(validate_min_max_value_types(&medium, &text, &text).is_err());
+}

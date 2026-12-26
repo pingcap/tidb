@@ -137,6 +137,31 @@ fn test_v2_basic() {
         schema_version: 2
     }));
 }
+/// Go `infoschemaV2.TableByName` times its cache hits and misses; a lookup
+/// by ID, of an absent table or of a special schema is not timed.
+#[test]
+fn table_by_name_times_its_hits_and_misses() {
+    use tidb_metrics::domain::{TABLE_BY_NAME_HIT_DURATION, TABLE_BY_NAME_MISS_DURATION};
+    let (is, store) = fixture();
+    let table = table(2, "test");
+    store.tables.lock().unwrap().insert((1, 2), table.clone());
+    is.data.add(item("testDB", &table, 2), table);
+    let timed = |lookup: &dyn Fn()| {
+        let counts =
+            || [&TABLE_BY_NAME_HIT_DURATION, &TABLE_BY_NAME_MISS_DURATION].map(|duration| duration.get_sample_count());
+        let before = counts();
+        lookup();
+        let after = counts();
+        [after[0] - before[0], after[1] - before[1]]
+    };
+    assert_eq!(timed(&|| drop(is.table_by_name("testDB", "test", None).unwrap())), [1, 0]);
+    assert_eq!(timed(&|| drop(is.table_by_id(2, None).unwrap())), [0, 0]);
+    assert_eq!(timed(&|| assert!(is.table_by_name("testDB", "absent", None).is_err())), [0, 0]);
+    is.evict_table("testDB", "test");
+    assert_eq!(timed(&|| drop(is.table_by_name("testDB", "test", None).unwrap())), [0, 1]);
+    assert_eq!(timed(&|| drop(is.table_by_name("testDB", "test", None).unwrap())), [1, 0]);
+}
+
 /// Go `TestInfoschemaCache`, pkg/infoschema/infoschemav2_cache_test.go.
 /// Capacity follows Go's three sizing-fixture entries; longer names push it over.
 #[test]

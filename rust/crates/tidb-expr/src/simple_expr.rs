@@ -67,10 +67,6 @@
 //!   `DefaultIsExpr`. That leg is NOT ported; it stays available to callers
 //!   through [`ColumnResolver::resolve_default`], which
 //!   [`SchemaNameResolver`] forwards to its base context.
-//! - `// boundary:` `WithAllowCastArray(true)`. The flag is stored and
-//!   reported, but this crate's rewriter rejects every `CAST(.. AS .. ARRAY)`
-//!   (`rewriter.rs`, "a CAST with the ARRAY modifier is not supported yet"),
-//!   so the permissive leg cannot yet be exercised.
 //! - `// boundary:` `WithUseNewCollate`. Stored and reported, but this crate
 //!   derives collation from the process-wide
 //!   `tidb_datatype::new_collation_enabled()` rather than a
@@ -160,7 +156,18 @@ impl std::fmt::Display for SimpleExprError {
                 )
             }
             Self::Parse(message) => write!(formatter, "{message}"),
-            Self::Build(error) => write!(formatter, "{error:?}"),
+            Self::Build(error) => formatter.write_str(&crate::EvalErrorSql::to_mysql_error(error).message),
+        }
+    }
+}
+
+impl SimpleExprError {
+    /// The code, SQLSTATE and message this failure reports.
+    #[must_use]
+    pub fn to_mysql_error(&self) -> tidb_terror::MysqlError {
+        match self {
+            Self::Build(error) => crate::EvalErrorSql::to_mysql_error(error),
+            _ => tidb_terror::MysqlError::unknown(self.to_string()),
         }
     }
 }
@@ -223,8 +230,7 @@ pub struct BuildOptions {
     pub input_names: Vec<FieldName>,
     /// Go `SourceTableDB`.
     pub source_table_db: IdentifierMetadata,
-    /// Go `AllowCastArray`. See this module's boundary note: stored, but the
-    /// permissive leg is not reachable yet.
+    /// Go `AllowCastArray`: whether `CAST(.. AS .. ARRAY)` builds.
     pub allow_cast_array: bool,
     /// Go `TargetFieldType`: when set, the built expression is wrapped in a
     /// cast to it.
@@ -350,6 +356,8 @@ pub struct SchemaNameResolver<'a> {
     names: &'a [FieldName],
     /// Go `rewriter.disableFoldCounter++` for `BuildOptions.DisableFold`.
     disable_fold: bool,
+    /// Go `rewriter.allowBuildCastArray`, from `BuildOptions.AllowCastArray`.
+    allow_cast_array: bool,
 }
 
 impl<'a> SchemaNameResolver<'a> {
@@ -361,11 +369,21 @@ impl<'a> SchemaNameResolver<'a> {
             schema,
             names,
             disable_fold: false,
+            allow_cast_array: false,
         }
     }
 }
 
 impl ColumnResolver for SchemaNameResolver<'_> {
+    /// Go `buildSimpleExpr`'s rewriter has no `planCtx`.
+    fn has_plan_ctx(&self) -> bool {
+        false
+    }
+
+    fn allow_build_cast_array(&self) -> bool {
+        self.allow_cast_array
+    }
+
     /// The caller's session context: a function built here reads it as one
     /// built by the caller does (Go builds the expression with the caller's
     /// `BuildContext`; AES_ENCRYPT takes its `block_encryption_mode`).
@@ -563,6 +581,7 @@ pub fn build_simple_expr(
     let schema = options.input_schema.as_ref().unwrap_or(&empty);
     let mut resolver = SchemaNameResolver::new(ctx, schema, &options.input_names);
     resolver.disable_fold = options.disable_fold;
+    resolver.allow_cast_array = options.allow_cast_array;
 
     let mut expr = rewrite_expr_resolved(node, &resolver)?;
     if !options.deferred_functions.is_empty() {

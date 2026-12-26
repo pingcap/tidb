@@ -426,10 +426,10 @@ pub fn new_flashback_backoff_strategy() -> BackoffStrategyImpl {
 
 /// Go `NewChecksumBackoffStrategy`.
 #[must_use]
-pub fn new_checksum_backoff_strategy() -> BackoffStrategyImpl {
+pub fn new_checksum_backoff_strategy(wait: Duration) -> BackoffStrategyImpl {
     new_backoff_strategy(vec![
         with_remaining_attempts(CHECKSUM_RETRY_TIME),
-        with_delay_time(CHECKSUM_WAIT_INTERVAL),
+        with_delay_time(wait),
         with_error_context(Arc::new(ErrorContext::new_zero_retry("checksum"))),
         with_retry_error_func(always_true()),
         with_non_retry_error_func(always_false()),

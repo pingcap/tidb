@@ -9,6 +9,9 @@ description = "TiDB schema validator: Go pkg/infoschema/isvalidator (Rust rewrit
 
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
+tidb-log = { path = "../tidb-log" }
+tidb-logutil = { path = "../tidb-logutil" }
+tidb-metrics = { path = "../tidb-metrics" }
 tikv-client.workspace = true
 tidb-vardef = { path = "../tidb-vardef" }
 

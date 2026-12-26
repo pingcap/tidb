@@ -59,11 +59,8 @@
 //! - Go `ComposeDNFCondition` (`expression.go:847`) ->
 //!   [`crate::simple_expr::compose_dnf_condition`]
 //!
-//! `constant_fold.rs` already holds the rewriter-tier fold (`foldConstant`'s
-//! bottom-up walk as the AST rewriter needs it, plus `folds_to_constant`).
-//! [`fold::fold_constant`] here is the PUBLIC `FoldConstant`
-//! entry point over a built `Expression` tree, which that file does not
-//! expose; it does not re-derive the walk, it drives the same predicates.
+//! `constant_fold.rs` holds Go's `foldConstant`; [`fold::fold_constant`] here
+//! is the `FoldConstant` entry point over a built `Expression` tree.
 //!
 //! # Boundaries (this is a seed, not the package)
 //!
@@ -149,7 +146,7 @@ pub use explain_normalized::{
     sorted_explain_expression_list_ignore_inlist, sorted_explain_normalized_expression_list,
     sorted_explain_normalized_scalar_func_list,
 };
-pub use fold::{fold_constant, fold_constant_with, FoldOptions};
+pub use fold::fold_constant;
 pub use sql_digest_text_retriever::SqlDigestTextRetriever;
 pub use param::{
     construct_position_expr, datum_to_constant, get_int_from_constant, get_string_from_constant,

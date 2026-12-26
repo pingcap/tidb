@@ -755,7 +755,21 @@ impl From<EvalError> for PlanError {
                     clause.into(),
                 ]),
             ),
+            // A resolver's `ErrAmbiguous`: a planner error, not an evaluation's.
+            EvalError::Conversion(error) if error.equal(Some(&*tidb_plannererrors::ERR_AMBIGUOUS)) => Self::from(error),
             other => Self::eval(other),
+        }
+    }
+}
+
+/// A function the planner builds fails with the error the builder raised, as
+/// Go's `NewFunction` callers return it.
+impl From<tidb_expr::expr_util::FunctionBuildError> for PlanError {
+    #[cold]
+    fn from(error: tidb_expr::expr_util::FunctionBuildError) -> Self {
+        match error.error {
+            Some(error) => error.into(),
+            None => Self::internal(error.to_string()),
         }
     }
 }

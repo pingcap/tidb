@@ -39,6 +39,46 @@ fn pd_http_cli(name: &str) -> Result<Arc<dyn PdHttpClient>, String> {
         .ok_or_else(|| format!("[PD:client:ErrClientGetLeader]get leader failed, {name}"))
 }
 
+/// Go `PlacementScheduleState`, ordered from the least to the most complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PlacementScheduleState {
+    /// "PENDING" from PD.
+    Pending,
+    /// "INPROGRESS" from PD.
+    InProgress,
+    /// "REPLICATED" from PD.
+    Scheduled,
+}
+
+impl std::fmt::Display for PlacementScheduleState {
+    /// Go `PlacementScheduleState.String`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Scheduled => "SCHEDULED",
+            Self::InProgress => "INPROGRESS",
+            Self::Pending => "PENDING",
+        })
+    }
+}
+
+/// Go `GetReplicationState`: whether PD has replicated the regions of a key
+/// range as their placement rules ask; pending on a node without PD.
+///
+/// # Errors
+/// PD's.
+pub fn get_replication_state(start_key: &[u8], end_key: &[u8]) -> Result<PlacementScheduleState, String> {
+    let cli = crate::info_syncer::get().pd_http_cli();
+    let Some(cli) = cli else {
+        return Ok(PlacementScheduleState::Pending);
+    };
+    let state = cli.get_regions_replicated_state_by_key_range(&pd_http::KeyRange::new(start_key, end_key))?;
+    Ok(match state.as_str() {
+        "REPLICATED" => PlacementScheduleState::Scheduled,
+        "INPROGRESS" => PlacementScheduleState::InProgress,
+        _ => PlacementScheduleState::Pending,
+    })
+}
+
 /// Go `GetRegionDistributionByKeyRange`.
 ///
 /// # Errors

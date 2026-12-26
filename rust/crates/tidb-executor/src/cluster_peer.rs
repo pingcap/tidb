@@ -222,17 +222,10 @@ impl ClusterPeerClient {
         let columns_pb = selected
             .iter()
             .map(|(offset, field_type)| {
-                crate::cop_reader::column_parts_to_proto(
-                    (*offset + 1) as i64,
-                    field_type,
-                    false,
-                    None,
-                )
-                .map(crate::dag_request::column_into_pb)
-                .ok_or_else(|| "unsupported cluster memory-table column".to_owned())
+                let column = tidb_model::ColumnInfo::new((*offset + 1) as i64, "", (*field_type).clone());
+                tidb_util::misc::column_to_proto(&column, false, false)
             })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(DriverError::unsupported)?;
+            .collect();
         dag.output_offsets = (0..selected.len() as u32).collect();
         dag.executors.push(tipb::Executor {
             tp: Some(tipb::ExecType::TypeTableScan as i32),

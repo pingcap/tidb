@@ -11,6 +11,7 @@ description = "TiDB auto-analyze execution package."
 workspace = true
 
 [dependencies]
+tidb-go-time-layout = { path = "../tidb-go-time-layout" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-charset = { path = "../tidb-charset" }
 tidb-logutil = { path = "../tidb-logutil" }

@@ -25,7 +25,6 @@
 use tidb_planner_property::stats_info::HistCollExt as _;
 use tidb_planner_property::stats_info::PseudoColumn;
 
-use crate::derive_stats::StatsInfoScale;
 
 /// Source pseudo divisor for equality predicates and one value's average
 /// frequency.
@@ -244,7 +243,8 @@ pub fn pseudo_row_count_by_signed_int_ranges(
     clamp_to_table(row_count, table_row_count)
 }
 
-/// Estimates unsigned integer ranges using the source pseudo rates.
+/// Go `getPseudoRowCountByUnsignedIntRanges`: unsigned integer ranges at the
+/// source pseudo rates.
 #[must_use]
 pub fn pseudo_row_count_by_unsigned_int_ranges(
     ranges: &[UnsignedIntRange],
@@ -283,8 +283,8 @@ pub fn pseudo_row_count_by_unsigned_int_ranges(
     clamp_to_table(row_count, table_row_count)
 }
 
-/// Estimates generic normalized scalar ranges using equality/less/between
-/// markers.  The caller performs any source Datum/collation comparison before
+/// Go `getPseudoRowCountByColumnRanges`: normalized scalar ranges by their
+/// equality/less/between markers.  The caller performs any source Datum/collation comparison before
 /// constructing this numeric range; no comparison/session error is invented.
 #[must_use]
 pub fn pseudo_row_count_by_scalar_ranges(ranges: &[ScalarRange], table_row_count: f64) -> f64 {
@@ -439,7 +439,7 @@ pub fn pseudo_selectivity(
         };
         match kind {
             PseudoFunctionKind::Equality => {
-                min_factor = min_factor.min(1.0 / PSEUDO_EQUAL_RATE);
+                min_factor = tidb_mathutil::math_min(min_factor, 1.0 / PSEUDO_EQUAL_RATE);
                 let Some(column) = column else {
                     continue;
                 };
@@ -451,7 +451,7 @@ pub fn pseudo_selectivity(
                 }
             }
             PseudoFunctionKind::Ordering => {
-                min_factor = min_factor.min(1.0 / PSEUDO_LESS_RATE);
+                min_factor = tidb_mathutil::math_min(min_factor, 1.0 / PSEUDO_LESS_RATE);
             }
             PseudoFunctionKind::Other => {}
         }
@@ -557,32 +557,7 @@ pub fn hist_coll_pseudo_selectivity(
     )
 }
 
-/// Go `deriveStatsByFilter` (`core/stats.go`), the UNANALYZED-table slice:
-/// `Selectivity` over a collection with no column and no index statistics
-/// takes the `pseudoSelectivity` path unconditionally (`selectivity.go:69`),
-/// and the profile is `TableStats.Scale(selectivity)`.
-///
-/// Go's error fallback to `cost.SelectionFactor` is unreachable on this
-/// path — `pseudoSelectivity` cannot fail — and is therefore not modelled.
-/// The histogram-backed slice of `Selectivity` is the statistics handle's
-/// work and stays a named boundary at the caller.
-#[must_use]
-pub fn derive_stats_by_filter(
-    table_stats: &tidb_planner_property::stats_info::StatsInfo,
-    conds: &[tidb_expr::expression::Expression],
-    resolve: &dyn Fn(i64) -> Option<PseudoColumn>,
-    indexes: &[PseudoIndex],
-    selectivity_factor: f64,
-    scale_ndv_skew_ratio: f64,
-) -> tidb_planner_property::stats_info::StatsInfo {
-    table_stats.scale(
-        pseudo_filter_selectivity(table_stats, conds, resolve, indexes, selectivity_factor),
-        scale_ndv_skew_ratio,
-    )
-}
-
-/// The `Selectivity` half of [`derive_stats_by_filter`]: the unanalyzed
-/// table's `pseudoSelectivity` of `conds`.
+/// Go `Selectivity` of an unanalyzed table: `pseudoSelectivity` of `conds`.
 #[must_use]
 pub fn pseudo_filter_selectivity(
     table_stats: &tidb_planner_property::stats_info::StatsInfo,

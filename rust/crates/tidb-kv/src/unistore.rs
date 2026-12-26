@@ -39,7 +39,6 @@ mod mock_pd {
     use std::collections::HashMap;
     use std::fmt;
 
-    use tonic::transport::Endpoint;
 
     /// Highest keyspace ID accepted by PD client-go.
     pub const MAX_KEYSPACE_ID: u32 = 0x00ff_ffff;
@@ -79,7 +78,8 @@ mod mock_pd {
             let mut clients = Vec::new();
             for address in addresses {
                 let address = address.as_ref();
-                if let Some(url) = normalize_mock_pd_url(address) {
+                // Go `normalizeMockPDAddrs` drops an address it cannot read.
+                if let Ok(url) = tidb_util_serviceurl::normalize_service_url(address, "http") {
                     service_urls.push(url.clone());
                     clients.push(MockPdServiceClient { url });
                 }
@@ -101,49 +101,6 @@ mod mock_pd {
         pub fn all_service_clients(&self) -> &[MockPdServiceClient] {
             &self.clients
         }
-    }
-
-    fn normalize_mock_pd_url(address: &str) -> Option<String> {
-        let address = address.trim();
-        if address.is_empty() {
-            return None;
-        }
-
-        let normalized = if let Some((scheme, rest)) = address.split_once("://") {
-            match scheme {
-                // Go's ServiceURL parser deliberately keeps unix-family
-                // endpoints opaque: the address may be a socket path or a
-                // mock name rather than a host:port pair.
-                "unix" | "unixs" if !rest.is_empty() => format!("{scheme}://{rest}"),
-                "http" | "https" if valid_host_port(rest) && !has_path(rest) => address.to_owned(),
-                // Do not accept schemes that the Go parser rejects. The
-                // previous list (ftp/tcp/udp/ws/wss) was Rust-only behavior.
-                _ => return None,
-            }
-        } else if address.contains(':') || address.contains('.') {
-            if !valid_host_port(address) {
-                return None;
-            }
-            format!("http://{address}")
-        } else {
-            return None;
-        };
-
-        if normalized.starts_with("http") {
-            Endpoint::from_shared(normalized.clone()).ok()?;
-        }
-        Some(normalized)
-    }
-
-    fn has_path(address: &str) -> bool {
-        address.contains('/')
-    }
-
-    fn valid_host_port(address: &str) -> bool {
-        let Some((host, port)) = address.rsplit_once(':') else {
-            return false;
-        };
-        !host.is_empty() && !port.is_empty() && (!host.contains(':') || host.starts_with('['))
     }
 
     /// One keyspace metadata entry managed by [`MockKeyspaceManager`].

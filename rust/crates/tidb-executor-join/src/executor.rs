@@ -392,15 +392,15 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Executor<C> {
             let probe = self.children[1 - build_index]
                 .as_deref_mut()
                 .expect("probe child missing before prepare");
-            // Go `hash_join_base.go` probe fetcher: `exec.NewFirstChunk`.
-            let mut first_probe = tidb_executor_internal_exec::new_first_chunk(&*probe);
-            if ProbeStage::should_limit_fetch_size(plan.join_type, plan.right_as_build_side) {
-                first_probe.set_required_rows(required_rows as isize, probe.max_chunk_size());
-            }
             let mut build_state = runtime
                 .build_state
                 .take()
                 .expect("V2 build state missing before build");
+            // Go `hash_join_base.go` probe fetcher: `exec.NewFirstChunk`.
+            let mut first_probe = tidb_executor_internal_exec::new_first_chunk(&*probe);
+            if build_state.build.ctx.should_limit_probe_fetch_size() {
+                first_probe.set_required_rows(required_rows as isize, probe.max_chunk_size());
+            }
             let layout = runtime.layout.clone();
             let build_keys = runtime.build_keys.clone();
             let memory = self.memory.clone();
@@ -418,7 +418,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Executor<C> {
             // chunk (including EOF), and never probe an unfinished table.
             coordinator
                 .submit(move || {
-                    let build_result = recover_worker_panic(|| {
+                    let build_result = tidb_driver_error::panic_recovery::recover_and_log(tidb_logutil::log_wait_group_panic, || {
                         let build_context = BuildContext::new(
                             &layout,
                             PartitionInfo::new(concurrency),
@@ -778,6 +778,7 @@ fn field_categories(fields: &[FieldType]) -> Result<Vec<ColumnType>, ExecError> 
                 }
                 FieldTypeCode::Set => ColumnType::Set,
                 FieldTypeCode::Json => ColumnType::Json,
+                FieldTypeCode::VectorFloat32 => ColumnType::VectorFloat32,
                 FieldTypeCode::Bit => ColumnType::Bit,
                 FieldTypeCode::Null => ColumnType::Null,
                 other => {

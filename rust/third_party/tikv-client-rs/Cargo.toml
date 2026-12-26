@@ -30,6 +30,7 @@ name = "tikv_client"
 [workspace]
 members = [
     ".",
+    "farmhash",
     "kvproto",
     "proto-build",
     "unistore",
@@ -63,7 +64,7 @@ prost-types = "0.14"
 rand = "0.10"
 regex = "1"
 crc32fast = "1"
-farmhash = "1"
+farmhash = { path = "farmhash", package = "tikv-client-farmhash" }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pemfile = "2"

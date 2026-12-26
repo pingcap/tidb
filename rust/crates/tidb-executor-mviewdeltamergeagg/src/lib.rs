@@ -34,6 +34,7 @@ pub use exec::{
     ChunkResult, Exec, Mapping, MergeRuntimeStats, MergeWorkerData, MergeWriterStats, NoopWriter, ResultWriter, RowOp,
     RowOpType,
 };
+pub use merge_minmax::matches_output_type;
 pub use writer::{TargetColumn, TargetTable};
 pub use recompute::{
     MinMaxBatchBuildRequest, MinMaxBatchExecBuilder, MinMaxBatchLookupContent, MinMaxRecomputeExec,

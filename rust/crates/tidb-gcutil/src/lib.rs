@@ -87,7 +87,7 @@ pub fn check_gc_enable<C: Context>(ctx: &mut C) -> Result<bool, Error<C::Error>>
     let value = ctx
         .get_global_sys_var(tidb_vardef::tidb_vars::TIDB_GC_ENABLE)
         .map_err(Error::Context)?;
-    Ok(tidb_opt_on(&value))
+    Ok(tidb_vardef::option_values::tidb_opt_on(&value))
 }
 
 /// Go `DisableGC`.
@@ -149,10 +149,6 @@ pub fn get_gc_safe_point<C: Context>(ctx: &mut C) -> Result<u64, Error<C::Error>
     tikv_client::util::compatible_parse_gc_time(&value)
         .map(go_time_to_ts)
         .map_err(|_| Error::InvalidGcTime { value })
-}
-
-fn tidb_opt_on(value: &str) -> bool {
-    value == "1" || value.eq_ignore_ascii_case("ON")
 }
 
 fn go_time_to_ts(value: chrono::DateTime<chrono::FixedOffset>) -> u64 {

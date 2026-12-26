@@ -210,7 +210,7 @@ fn super_is_the_fallback_for_every_dynamic_privilege() {
 #[test]
 fn user_privileges_table_reports_static_and_dynamic_rows() {
     let mut session = session_with_privileges();
-    session.set_user("root@%".to_owned(), "root@127.0.0.1".to_owned());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "127.0.0.1", "root", "%"));
     session.run("CREATE USER 'zz'@'%'").unwrap();
     session.run("CREATE USER 'aa'@'%'").unwrap();
     session.run("GRANT SELECT ON *.* TO 'aa'@'%'").unwrap();
@@ -241,7 +241,7 @@ fn user_privileges_table_reports_static_and_dynamic_rows() {
 #[test]
 fn user_privileges_does_not_render_grant_option_as_usage() {
     let mut session = session_with_privileges();
-    session.set_user("root@%".to_owned(), "root@127.0.0.1".to_owned());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "127.0.0.1", "root", "%"));
     session.run("CREATE USER 'grant_only'@'%'").unwrap();
     session
         .run("GRANT GRANT OPTION ON *.* TO 'grant_only'@'%'")
@@ -284,7 +284,7 @@ fn user_privileges_uses_raw_host_patterns_and_mysql_schema_select() {
     let mut alice = Session::with_catalog(admin.shared_catalog());
     // The login host is the address the raw USER_PRIVILEGES cache matches;
     // CURRENT_USER holds the most-specific mysql.user row selected by auth.
-    alice.set_user("alice@localhost".to_owned(), "alice@127.0.0.1".to_owned());
+    alice.set_user(tidb_parser::auth::UserIdentity::authenticated("alice", "127.0.0.1", "alice", "localhost"));
     alice.attach_privileges(registry.clone());
 
     let own_rows = row_text(
@@ -419,4 +419,50 @@ fn alter_user_protects_a_restricted_user_admin_under_sem() {
         "Access denied; you need (at least one of) the RESTRICTED_USER_ADMIN privilege(s) for this operation",
     );
     allowed.unwrap();
+}
+
+/// Go `MySQLPrivilege.RequestDynamicVerification`: SUPER from one active role
+/// and GRANT OPTION from another together satisfy a grantable dynamic check.
+#[test]
+fn a_grantable_dynamic_check_joins_every_active_role() {
+    let mut session = session_with_privileges();
+    for sql in [
+        "CREATE USER ru",
+        "CREATE USER rv",
+        "CREATE ROLE ra, rb",
+        "GRANT SUPER ON *.* TO ra",
+        "GRANT SELECT ON *.* TO rb WITH GRANT OPTION",
+        "GRANT ra, rb TO ru",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let registry = session.privileges.clone().unwrap();
+    let mut user = session_as(&registry, session.catalog.clone(), "ru", "%");
+    user.run("SET ROLE ra").unwrap();
+    assert_eq!(user.run("GRANT BACKUP_ADMIN ON *.* TO rv").unwrap_err().to_mysql_error().code, 1227);
+    user.run("SET ROLE ALL").unwrap();
+    user.run("GRANT BACKUP_ADMIN ON *.* TO rv").unwrap();
+}
+
+/// Go `showGrants` prints a `mysql.global_grants` row whose privilege no
+/// plugin registers.
+#[test]
+fn show_grants_prints_an_unregistered_dynamic_privilege() {
+    let mut session = session_with_privileges();
+    session.run("CREATE USER udp").unwrap();
+    session
+        .run(
+            "INSERT INTO mysql.global_grants (user, host, priv, with_grant_option) \
+             VALUES ('udp','%','NOSUCH_DYN_PRIV','N'),('udp','%','BACKUP_ADMIN','Y')",
+        )
+        .unwrap();
+    session.run("FLUSH PRIVILEGES").unwrap();
+    assert_eq!(
+        row_text(session.run("SHOW GRANTS FOR udp")),
+        [
+            ["GRANT USAGE ON *.* TO `udp`@`%`"],
+            ["GRANT NOSUCH_DYN_PRIV ON *.* TO `udp`@`%`"],
+            ["GRANT BACKUP_ADMIN ON *.* TO `udp`@`%` WITH GRANT OPTION"],
+        ]
+    );
 }

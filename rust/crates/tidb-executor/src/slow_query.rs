@@ -25,11 +25,13 @@
 //! so this reader parses the files once, front to back, and the cluster scan
 //! that pushes a descending Limit orders its rows itself.
 
+use crate::DriverError;
 use crate::slow_query_cache::{update_slow_query_key, SlowQueryKey};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, Utc};
+use tidb_hack::raw_bytes::{bytes_to_str, str_to_bytes};
 use tidb_datatype::{
     core_time_from_datetime, BinaryJSON, Datum, FieldType, SessionTimeZone, Time, TimeType,
 };
@@ -115,36 +117,23 @@ struct LogFile {
 /// Go `ParseTime`: RFC3339Nano, then the old `2006-01-02-15:04:05.999999999
 /// -0700` layout.
 pub fn parse_time(s: &str) -> Result<DateTime<FixedOffset>, String> {
-    if let Ok(t) = DateTime::parse_from_rfc3339(s) {
-        return Ok(t);
+    // `time.RFC3339` reads what `time.RFC3339Nano` does.
+    if let Ok(time) = tidb_go_time_layout::parse_rfc3339(s) {
+        return Ok(time);
     }
-    DateTime::parse_from_str(s, "%Y-%m-%d-%H:%M:%S%.f %z").map_err(|error| {
-        format!(
+    match tidb_go_time_layout::parse("2006-01-02-15:04:05.999999999 -0700", s) {
+        Ok(time) => Ok(time.to_datetime()),
+        Err(error) => Err(format!(
             "string \"{s}\" doesn't has a prefix that matches format \"2006-01-02T15:04:05.999999999Z07:00\", err: {error}"
-        )
-    })
+        )),
+    }
 }
 
-/// Go `util.ReadLine` through `getOneLine`: one line without its `\n` or
-/// `\r\n`; `None` at the end of the input.
-fn read_line(reader: &mut dyn BufRead) -> Result<Option<String>, String> {
-    let mut buf = Vec::new();
-    let read = reader
-        .read_until(b'\n', &mut buf)
-        .map_err(|error| error.to_string())?;
-    if read == 0 {
-        return Ok(None);
-    }
-    if buf.last() == Some(&b'\n') {
-        buf.pop();
-        if buf.last() == Some(&b'\r') {
-            buf.pop();
-        }
-    }
-    if buf.len() > MAX_LINE_SIZE {
-        return Err(format!("single line length exceeds limit: {MAX_LINE_SIZE}"));
-    }
-    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+/// Go `getOneLine`: one line; `None` at the end of the input. A byte that is
+/// not UTF-8 is carried as its `raw_bytes` escape.
+fn get_one_line(reader: &mut dyn BufRead) -> Result<Option<String>, String> {
+    let line = tidb_util::misc::read_line(reader, MAX_LINE_SIZE)?;
+    Ok(line.map(|line| bytes_to_str(&line).into_owned()))
 }
 
 /// Opens a log file for line reading, decompressing a `.gz` rotation.
@@ -167,7 +156,7 @@ fn go_open_error(path: &str, error: &std::io::Error) -> String {
 fn file_start_time(path: &str, compressed: bool) -> Result<Option<DateTime<FixedOffset>>, String> {
     let mut reader = open_reader(path, compressed)?;
     for _ in 0..128 {
-        let Some(line) = read_line(reader.as_mut())? else {
+        let Some(line) = get_one_line(reader.as_mut())? else {
             // Go's `io.EOF`, which the caller skips without a warning.
             return Ok(None);
         };
@@ -221,7 +210,7 @@ fn read_last_lines(file: &mut std::fs::File, end_cursor: u64) -> Result<(Vec<Str
         }
     }
     let tail = &lines[first_non_newline..];
-    Ok((split_slow_log_lines(&String::from_utf8_lossy(tail)), tail.len()))
+    Ok((split_slow_log_lines(&bytes_to_str(tail)), tail.len()))
 }
 
 /// Go `splitSlowLogLines`.
@@ -475,14 +464,14 @@ fn parse_user_or_host_value(value: &str) -> String {
 
 /// Go `parsePlan`: the decoded `tidb_decode_plan('...')` payload, or the raw
 /// text when it does not decode.
-fn parse_plan(plan: &str) -> String {
+fn parse_plan(plan: &str) -> Vec<u8> {
     if plan.len() <= SLOW_LOG_PLAN_PREFIX.len() + SLOW_LOG_PLAN_SUFFIX.len() {
-        return plan.to_owned();
+        return str_to_bytes(plan).into_owned();
     }
     let inner = &plan[SLOW_LOG_PLAN_PREFIX.len()..plan.len() - SLOW_LOG_PLAN_SUFFIX.len()];
     match tidb_plancodec::decode_plan(inner) {
-        Ok(decoded) => String::from_utf8_lossy(&decoded).into_owned(),
-        Err(_) => inner.to_owned(),
+        Ok(decoded) => decoded,
+        Err(_) => str_to_bytes(inner).into_owned(),
     }
 }
 
@@ -597,6 +586,48 @@ fn column_kind(name: &str) -> Option<ColumnKind> {
         "Session_connect_attrs" => ColumnKind::Json,
         _ => return None,
     })
+}
+
+/// Go `slowQueryRetriever.memConsume`'s charge on the statement's tracker,
+/// from every parse worker. What is still charged when the read ends, however
+/// it ends, is released.
+struct SlowLogMemCharge<'a> {
+    tracker: Option<&'a std::sync::Arc<tidb_memory::Tracker>>,
+    held: std::sync::atomic::AtomicI64,
+    /// The kill a consumption met, which Go raises as `Consume`'s panic.
+    stop: std::sync::OnceLock<tidb_memory::KillStop>,
+}
+
+impl<'a> SlowLogMemCharge<'a> {
+    fn new(tracker: Option<&'a std::sync::Arc<tidb_memory::Tracker>>) -> Self {
+        Self {
+            tracker,
+            held: std::sync::atomic::AtomicI64::new(0),
+            stop: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Go `slowQueryRetriever.memConsume`.
+    fn mem_consume(&self, bytes: i64) {
+        let Some(tracker) = self.tracker else { return };
+        self.held.fetch_add(bytes, std::sync::atomic::Ordering::SeqCst);
+        if let Err(stop) = tracker.consume(bytes) {
+            let _ = self.stop.set(stop);
+        }
+    }
+
+    /// The kill or exceeded quota a consumption met.
+    fn stopped(&self) -> Result<(), DriverError> {
+        self.stop.get().map_or(Ok(()), |stop| Err(stop.clone().into()))
+    }
+}
+
+impl Drop for SlowLogMemCharge<'_> {
+    fn drop(&mut self) {
+        if let Some(tracker) = self.tracker {
+            let _ = tracker.consume(-self.held.load(std::sync::atomic::Ordering::SeqCst));
+        }
+    }
 }
 
 /// The rows of one SLOW_QUERY read, and the warnings Go appends to the
@@ -768,18 +799,16 @@ impl Parser<'_> {
                     };
                     Datum::new_string_datum(value)
                 }
-                ColumnKind::Uint => Datum::UInt(value.parse::<u64>().map_err(|_| {
-                    format!("strconv.ParseUint: parsing {value:?}: invalid syntax")
-                })?),
-                ColumnKind::Float => Datum::Real(value.parse::<f64>().map_err(|_| {
-                    format!("strconv.ParseFloat: parsing {value:?}: invalid syntax")
-                })?),
-                ColumnKind::Text => Datum::new_string_datum(value),
-                ColumnKind::Int => {
-                    Datum::Int(value.parse::<i64>().map_err(|_| {
-                        format!("strconv.ParseInt: parsing {value:?}: invalid syntax")
-                    })?)
-                }
+                ColumnKind::Uint => Datum::UInt(
+                    tidb_go_strconv::parse_uint(value, 10, 64).map_err(|(_, error)| error.to_string())?,
+                ),
+                ColumnKind::Float => Datum::Real(
+                    tidb_go_strconv::parse_float(value).map_err(|(_, error)| error.to_string())?,
+                ),
+                ColumnKind::Text => Datum::new_string_datum(str_to_bytes(value).into_owned()),
+                ColumnKind::Int => Datum::Int(
+                    tidb_go_strconv::parse_int(value, 10, 64).map_err(|(_, error)| error.to_string())?,
+                ),
                 ColumnKind::Bool => Datum::Int(i64::from(tidb_go_strconv::parse_bool(value).map_err(|error| error.error())?)),
                 ColumnKind::Json => {
                     if value.is_empty() {
@@ -796,9 +825,11 @@ impl Parser<'_> {
     /// another: `getBatchLog` reads up to [`PARSE_SLOW_LOG_BATCH_SIZE`] entries
     /// across the files, `parseLog` turns the batch into rows, and the reader's
     /// `memConsume` charges what Go's does -- the batch's log size while it is
-    /// parsed (`calculateLogSize`), each row's `EstimatedMemUsage`, and the
-    /// previous batch's rows released when the next is fetched
-    /// (`dataForSlowLog`'s `lastFetchSize`).
+    /// parsed (`calculateLogSize`) and each row's `EstimatedMemUsage`. Go
+    /// hands one batch out at a time and releases it when the next is fetched
+    /// (`dataForSlowLog`'s `lastFetchSize`); this read holds every batch until
+    /// it returns, so it holds their charge as long. The statement's kill or
+    /// memory quota ends the read after the batch that meets it.
     fn parse(
         &mut self,
         next_batch: &mut dyn FnMut(usize, &mut SlowQueryRuntimeStats) -> Result<Vec<(String, usize)>, String>,
@@ -806,14 +837,11 @@ impl Parser<'_> {
         stats: &mut SlowQueryRuntimeStats,
         limit: u64,
         concurrency: usize,
-    ) -> Result<Vec<Vec<Datum>>, String> {
-        let mem_consume = |bytes: i64| {
-            if let Some(tracker) = mem_tracker {
-                let _ = tracker.consume(bytes);
-            }
-        };
+    ) -> Result<Vec<Vec<Datum>>, DriverError> {
+        let unknown = |error: String| DriverError::Mysql(crate::MysqlError::unknown(error));
+        let charge = SlowLogMemCharge::new(mem_tracker);
+        let mem_consume = |bytes: i64| charge.mem_consume(bytes);
         let mut data = Vec::new();
-        let mut last_fetch_size = 0;
         if limit > 0 {
             // Go `parseSlowLogByBatchGetterWithLimit`: serial, `batchSize =
             // min(ParseSlowLogBatchSize, limit)`, stopping once `limit` rows
@@ -822,7 +850,7 @@ impl Parser<'_> {
             while data.len() < limit {
                 let remaining = limit - data.len();
                 let started = std::time::Instant::now();
-                let log = next_batch(PARSE_SLOW_LOG_BATCH_SIZE.min(remaining), stats)?;
+                let log = next_batch(PARSE_SLOW_LOG_BATCH_SIZE.min(remaining), stats).map_err(unknown)?;
                 stats.read_file += started.elapsed();
                 if log.is_empty() {
                     break;
@@ -835,14 +863,13 @@ impl Parser<'_> {
                 stats.parse_log += started.elapsed();
                 self.warnings.extend(warnings);
                 mem_consume(-log_size);
-                let (mut rows, mut keys) = parsed?;
+                let (mut rows, mut keys) = parsed.map_err(unknown)?;
                 rows.truncate(remaining);
                 keys.truncate(remaining);
-                mem_consume(-last_fetch_size);
-                last_fetch_size = self.fill_in_memory_original_query(&mut rows, keys, &mem_consume);
+                self.fill_in_memory_original_query(&mut rows, keys, &mem_consume);
+                charge.stopped()?;
                 data.extend(rows);
             }
-            mem_consume(-last_fetch_size);
             return Ok(data);
         }
         // Go `parseSlowLogByBatchGetter`: the sender reads batches in order
@@ -854,7 +881,7 @@ impl Parser<'_> {
             let started = std::time::Instant::now();
             let mut batches = Vec::with_capacity(concurrency);
             while batches.len() < concurrency {
-                let log = next_batch(PARSE_SLOW_LOG_BATCH_SIZE, stats)?;
+                let log = next_batch(PARSE_SLOW_LOG_BATCH_SIZE, stats).map_err(unknown)?;
                 if log.is_empty() {
                     break;
                 }
@@ -893,13 +920,12 @@ impl Parser<'_> {
                 // Go adds each worker's `parseLog` time.
                 stats.parse_log += elapsed;
                 self.warnings.extend(warnings);
-                let (mut rows, keys) = parsed?;
-                mem_consume(-last_fetch_size);
-                last_fetch_size = self.fill_in_memory_original_query(&mut rows, keys, mem_consume);
+                let (mut rows, keys) = parsed.map_err(unknown)?;
+                self.fill_in_memory_original_query(&mut rows, keys, mem_consume);
+                charge.stopped()?;
                 data.extend(rows);
             }
         }
-        mem_consume(-last_fetch_size);
         Ok(data)
     }
 
@@ -907,7 +933,7 @@ impl Parser<'_> {
     /// from the plaintext cache, one value per row (`keys` stay aligned with
     /// `rows`); a cache without a worker leaves the parsed zero value. The
     /// rows were charged before the fill, so the growth is charged here, and
-    /// the returned size is what the next fetch releases. Lookups do not
+    /// the returned size is what the rows are charged for. Lookups do not
     /// consult `tidb_redact_log`.
     fn fill_in_memory_original_query(
         &self,
@@ -919,7 +945,7 @@ impl Parser<'_> {
         if let Some(index) = self.in_memory_original_query_index {
             if let Some(unredacted_queries) = crate::slow_query_cache::global_unredacted_queries(keys) {
                 for (row, query) in rows.iter_mut().zip(unredacted_queries) {
-                    row[index] = Datum::new_string_datum(query);
+                    row[index] = Datum::new_string_datum(str_to_bytes(&query).into_owned());
                 }
             }
         }
@@ -1077,7 +1103,7 @@ const PARSE_SLOW_LOG_BATCH_SIZE: usize = 64;
 
 /// Go `calculateLogSize`.
 fn calculate_log_size(log: &[(String, usize)]) -> i64 {
-    log.iter().map(|(line, _)| line.len() as i64).sum()
+    log.iter().map(|(line, _)| str_to_bytes(line).len() as i64).sum()
 }
 
 /// Go `calculateDatumsSize`.
@@ -1122,7 +1148,7 @@ impl<'a> BatchReader<'a> {
                     self.file_line = 0;
                 }
                 let reader = self.reader.as_mut().expect("opened above");
-                let Some(line) = read_line(reader.as_mut())? else {
+                let Some(line) = get_one_line(reader.as_mut())? else {
                     self.reader = None;
                     continue;
                 };
@@ -1310,7 +1336,7 @@ fn load_compressed_blocks(path: &str) -> Result<Vec<Vec<String>>, String> {
     let mut blocks = Vec::new();
     let mut block = Vec::new();
     let mut has_start_flag = false;
-    while let Some(line) = read_line(reader.as_mut())? {
+    while let Some(line) = get_one_line(reader.as_mut())? {
         if line.starts_with(SLOW_LOG_START_PREFIX_STR) {
             if has_start_flag {
                 block.clear();
@@ -1350,10 +1376,11 @@ pub fn retrieve_slow_query_rows(
     limit: u64,
     desc: bool,
     concurrency: usize,
-) -> Result<SlowQueryRows, String> {
+) -> Result<SlowQueryRows, DriverError> {
     let mut warnings = Vec::new();
     let mut stats = SlowQueryRuntimeStats::default();
-    let mut files = get_all_files(checker, log_file_path, &mut warnings, &mut stats)?;
+    let mut files = get_all_files(checker, log_file_path, &mut warnings, &mut stats)
+        .map_err(|error| DriverError::Mysql(crate::MysqlError::unknown(error)))?;
     let mut parser = Parser {
         columns,
         kinds: columns.iter().map(|(name, _)| column_kind(name)).collect(),
@@ -1473,6 +1500,88 @@ mod tests {
             )),
             "{stats}"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Go's strings hold any bytes: a statement a latin1 client sent comes
+    /// back from the slow log as it was.
+    #[test]
+    fn a_statements_raw_bytes_survive_the_slow_log() {
+        let dir = std::env::temp_dir().join(format!("slow-query-raw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tidb-slow.log");
+        let mut log = b"# Time: 2026-11-05T10:00:00.000000+08:00\n# Prev_stmt: set @a = '\xe9'\nselect 'caf\xe9';\n".to_vec();
+        std::fs::write(&path, &log).unwrap();
+        let columns = tidb_infoschema::infoschema_meta::table_schema("SLOW_QUERY").unwrap();
+        let checker = SlowLogChecker { has_process_priv: true, ..Default::default() };
+        let tz = SessionTimeZone::utc_ref();
+        let tracker = tidb_memory::Tracker::new(1, -1);
+        let read = retrieve_slow_query_rows(&columns, &checker, tz, path.to_str().unwrap(), Some(&tracker), 0, false, 1).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let value = |name: &str| {
+            let index = columns.iter().position(|(column, _)| column.eq_ignore_ascii_case(name)).unwrap();
+            read.rows[0][index].clone()
+        };
+        assert_eq!(value("Query"), Datum::new_string_datum(b"select 'caf\xe9';".to_vec()));
+        assert_eq!(value("Prev_stmt"), Datum::new_string_datum(b"set @a = '\xe9'".to_vec()));
+        log.retain(|byte| *byte != b'\n');
+        assert_eq!(tracker.max_consumed(), log.len() as i64 + calculate_datums_size(&read.rows));
+    }
+
+    #[test]
+    fn a_number_out_of_range_warns_with_strconvs_text() {
+        let dir = std::env::temp_dir().join(format!("slow-query-range-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tidb-slow.log");
+        let log = "# Time: 2026-11-05T10:00:00.000000+08:00\n# Conn_ID: 18446744073709551616\nselect 1;\n";
+        std::fs::write(&path, log).unwrap();
+        let columns = tidb_infoschema::infoschema_meta::table_schema("SLOW_QUERY").unwrap();
+        let checker = SlowLogChecker { has_process_priv: true, ..Default::default() };
+        let tz = SessionTimeZone::utc_ref();
+        let read = retrieve_slow_query_rows(&columns, &checker, tz, path.to_str().unwrap(), None, 0, false, 1).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(read.rows.len(), 1);
+        let reason = "strconv.ParseUint: parsing \"18446744073709551616\": value out of range";
+        assert!(read.warnings.iter().any(|warning| warning.ends_with(reason)), "{:?}", read.warnings);
+    }
+
+    /// Go `slowQueryRetriever.memConsume` -> `Tracker.Consume`: the read holds
+    /// the charge of every batch it still holds, so a statement whose rows do
+    /// not fit `tidb_mem_quota_query` ends with 8175 (Go raises it as
+    /// `Consume`'s panic), and the charge is released.
+    #[test]
+    fn a_slow_log_read_stops_at_the_memory_quota() {
+        let dir = std::env::temp_dir().join(format!("slow-query-quota-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tidb-slow.log");
+        let entry = "# Time: 2026-11-05T10:00:00.000000+08:00\n# Query_time: 1.5\nselect 1;\n";
+        std::fs::write(&path, entry.repeat(20 * PARSE_SLOW_LOG_BATCH_SIZE)).unwrap();
+        let columns = tidb_infoschema::infoschema_meta::table_schema("SLOW_QUERY").unwrap();
+        let checker = SlowLogChecker {
+            has_process_priv: true,
+            ..Default::default()
+        };
+        let read = |tracker: &std::sync::Arc<tidb_memory::Tracker>, limit| {
+            retrieve_slow_query_rows(
+                &columns,
+                &checker,
+                SessionTimeZone::utc_ref(),
+                path.to_str().unwrap(),
+                Some(tracker),
+                limit,
+                false,
+                1,
+            )
+        };
+        let one_batch = tidb_memory::Tracker::new(1, -1);
+        assert_eq!(read(&one_batch, PARSE_SLOW_LOG_BATCH_SIZE as u64).unwrap().rows.len(), PARSE_SLOW_LOG_BATCH_SIZE);
+        for limit in [0, 20 * PARSE_SLOW_LOG_BATCH_SIZE as u64] {
+            let memory = crate::StatementMemory::new(4 * one_batch.max_consumed(), crate::OomAction::Cancel, 7);
+            let tracker = memory.operator_tracker(3);
+            let error = read(&tracker, limit).err().expect("the rows exceed the quota");
+            assert_eq!(error.to_mysql_error().code, 8175);
+            assert_eq!(tracker.bytes_consumed(), 0);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

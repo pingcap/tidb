@@ -62,9 +62,9 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use tidb_goruntime::go_base64::encode_to_string;
 use tidb_goruntime::sync::RwLock;
 
-use base64::Engine as _;
 use tidb_datatype::{
     ConversionFlags, Datum, EvalType, FieldType, FieldTypeCode, SessionTimeZone,
     DEFAULT_STATEMENT_FLAGS,
@@ -127,10 +127,6 @@ pub fn parse_stats_json(data: &str) -> Result<JsonTable, LoadStatsError> {
     serde_json::from_str(data).map_err(|error| LoadStatsError::Json(error.to_string()))
 }
 
-fn encode_base64(value: &[u8]) -> String {
-    base64_simd::STANDARD.encode_to_string(value)
-}
-
 fn histogram_to_json(
     histogram: &Histogram,
     column_bounds: bool,
@@ -141,10 +137,10 @@ fn histogram_to_json(
             if column_bounds {
                 value
                     .sql_bytes()
-                    .map(|bytes| encode_base64(&bytes))
+                    .map(|bytes| encode_to_string(&bytes))
                     .map_err(|error| LoadStatsError::Convert(error.to_string()))
             } else {
-                Ok(encode_base64(value.go_bytes()))
+                Ok(encode_to_string(value.go_bytes()))
             }
         };
         buckets.push(Some(JsonBucket {
@@ -184,7 +180,7 @@ fn cmsketch_to_json(
             .enumerate()
             .map(|(index, entry)| {
                 Some(JsonCmSketchTopN {
-                    data: Some(topn.with_resolved_bytes(index, encode_base64)),
+                    data: Some(topn.with_resolved_bytes(index, encode_to_string)),
                     count: entry.count,
                 })
             })
@@ -297,11 +293,8 @@ pub fn gen_json_table_from_stats(
 fn decode_base64(field: Option<&String>) -> Result<Vec<u8>, LoadStatsError> {
     match field {
         None => Ok(Vec::new()),
-        Some(text) => base64_simd::STANDARD.decode_to_vec(text).or_else(|_| {
-            base64::engine::general_purpose::STANDARD
-                .decode(text)
-                .map_err(|error| LoadStatsError::Base64(error.to_string()))
-        }),
+        Some(text) => tidb_goruntime::go_base64::decode_string(text.as_bytes())
+            .map_err(|error| LoadStatsError::Base64(error.to_string())),
     }
 }
 
@@ -739,20 +732,15 @@ mod tests {
     }
 
     #[test]
-    fn stats_base64_keeps_padding_and_invalid_input_errors() {
-        let scalar = base64::engine::general_purpose::STANDARD;
-        for len in [0, 1, 2, 3, 31, 32, 33, 63, 64, 65, 2_800] {
-            let bytes: Vec<_> = (0..len).map(|i| (i * 157) as u8).collect();
-            let encoded = encode_base64(&bytes);
-            assert_eq!(encoded, scalar.encode(&bytes));
-            assert_eq!(decode_base64(Some(&encoded)).unwrap(), bytes);
-        }
-        for malformed in ["A===", "Zh==", "Zg", "Zg==\r\n", "Zg== ", "AAé="] {
-            let expected = scalar.decode(malformed).unwrap_err().to_string();
-            assert_eq!(
-                decode_base64(Some(&malformed.to_owned())),
-                Err(LoadStatsError::Base64(expected))
-            );
+    fn stats_base64_reads_what_go_reads() {
+        let read = |text: &str| decode_base64(Some(&text.to_owned()));
+        assert_eq!(read("Zg=="), Ok(b"f".to_vec()));
+        // Go skips line ends and ignores the unused low bits.
+        assert_eq!(read("Zg==\r\n"), Ok(b"f".to_vec()));
+        assert_eq!(read("Zh=="), Ok(b"f".to_vec()));
+        for (malformed, offset) in [("A===", 1), ("Zg", 0), ("Zg== ", 4), ("AA\u{e9}=", 2)] {
+            let expected = format!("illegal base64 data at input byte {offset}");
+            assert_eq!(read(malformed), Err(LoadStatsError::Base64(expected)));
         }
     }
 

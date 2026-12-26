@@ -42,6 +42,9 @@ pub trait Transaction: Send {
     /// kv.ExplicitRequestSourceType, ...)`.
     fn set_request_source(&mut self, source: &crate::RequestSource);
 
+    /// Go `SetOption(kv.Priority, ...)` and `SetDiskFullOpt(...)`.
+    fn set_write_level(&mut self, level: crate::TxnWriteLevel);
+
     /// Go `SetOption(kv.CollectRuntimeStats, stats)`: the snapshot's reads
     /// also collect their RPCs into `stats`.
     fn set_snapshot_runtime_stats(&mut self, stats: crate::SnapshotRuntimeStatsHandle);
@@ -129,6 +132,9 @@ pub trait HelperStorage: Send + Sync {
 
 /// Go `kv.Storage`, narrowed to `Begin` and `GetSnapshot`.
 pub trait Storage: Send + Sync {
+    /// Keyspace for internal transactions. In-memory test stores have no keyspace.
+    fn keyspace_id(&self) -> u32 { u32::MAX }
+
     /// Go `store.(helper.Storage)`: `None` for a store that is not one.
     fn as_helper_storage(&self) -> Option<&dyn HelperStorage> {
         None
@@ -146,11 +152,17 @@ pub trait Storage: Send + Sync {
     /// Go `GetSnapshot(CurrentVersion)`: a transaction at a fresh timestamp
     /// that may only read.
     fn begin_read_only(&self) -> Result<Box<dyn Transaction>, crate::Error>;
+
+    /// Go `GetSnapshot(kv.NewVersion(startTS))`: a transaction at `start_ts`
+    /// that may only read.
+    fn begin_read_only_at(&self, start_ts: u64) -> Result<Box<dyn Transaction>, crate::Error>;
 }
 
 /// A shared storage handle is the storage, as Go's `kv.Storage` interface
 /// value is whatever pointer carries it.
 impl<T: Storage + ?Sized> Storage for std::sync::Arc<T> {
+    fn keyspace_id(&self) -> u32 { (**self).keyspace_id() }
+
     fn as_helper_storage(&self) -> Option<&dyn HelperStorage> {
         (**self).as_helper_storage()
     }
@@ -165,5 +177,9 @@ impl<T: Storage + ?Sized> Storage for std::sync::Arc<T> {
 
     fn begin_read_only(&self) -> Result<Box<dyn Transaction>, crate::Error> {
         (**self).begin_read_only()
+    }
+
+    fn begin_read_only_at(&self, start_ts: u64) -> Result<Box<dyn Transaction>, crate::Error> {
+        (**self).begin_read_only_at(start_ts)
     }
 }

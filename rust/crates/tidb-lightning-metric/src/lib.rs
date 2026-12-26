@@ -27,6 +27,7 @@ use prometheus::{
     HistogramVec, Opts,
 };
 
+use tidb_gocontext::Context;
 use tidb_promutil::{Factory, Registry};
 
 /// The pending table state.
@@ -538,27 +539,27 @@ struct CommonMetricKey;
 
 /// Returns a context carrying all Lightning metrics.
 pub fn with_metric(
-    context: &tikv_client::trace::TraceContext,
+    context: &Context,
     metrics: Arc<Metrics>,
-) -> tikv_client::trace::TraceContext {
-    with_common_metric(context, Arc::clone(&metrics.common)).with_value::<AllMetricKey, _>(metrics)
+) -> Context {
+    Context::with_value::<AllMetricKey, _>(&with_common_metric(context, Arc::clone(&metrics.common)), metrics)
 }
 
 /// Returns a context carrying common Lightning metrics.
 pub fn with_common_metric(
-    context: &tikv_client::trace::TraceContext,
+    context: &Context,
     metrics: Arc<Common>,
-) -> tikv_client::trace::TraceContext {
-    context.with_value::<CommonMetricKey, _>(metrics)
+) -> Context {
+    Context::with_value::<CommonMetricKey, _>(context, metrics)
 }
 
 /// Retrieves all Lightning metrics from a context.
-pub fn from_context(context: &tikv_client::trace::TraceContext) -> Option<Arc<Metrics>> {
+pub fn from_context(context: &Context) -> Option<Arc<Metrics>> {
     context.value::<AllMetricKey, Arc<Metrics>>().cloned()
 }
 
 /// Retrieves common Lightning metrics from a context.
-pub fn get_common_metric(context: &tikv_client::trace::TraceContext) -> Option<Arc<Common>> {
+pub fn get_common_metric(context: &Context) -> Option<Arc<Common>> {
     context.value::<CommonMetricKey, Arc<Common>>().cloned()
 }
 
@@ -658,13 +659,13 @@ mod tests {
         let factory = new_default_factory();
         let metrics = Arc::new(Metrics::new(factory.as_ref()));
         let context = with_metric(
-            &tikv_client::trace::TraceContext::default(),
+            &Context::background(),
             Arc::clone(&metrics),
         );
         assert!(from_context(&context).is_some());
         assert!(get_common_metric(&context).is_some());
         let context = with_common_metric(
-            &tikv_client::trace::TraceContext::default(),
+            &Context::background(),
             Arc::clone(&metrics.common),
         );
         assert!(from_context(&context).is_none());

@@ -228,8 +228,6 @@ pub(crate) fn extremum_with_signature(
     vals: &[Datum],
     want: Ordering,
     signature: Option<GlSignature>,
-    arg_decimals: &[i64],
-    all_constant: bool,
     collation: tidb_charset::Collation,
     ctx: &dyn crate::Columns,
 ) -> Result<Datum, EvalError> {
@@ -268,7 +266,7 @@ pub(crate) fn extremum_with_signature(
             }
             return Ok(best.map_or(Datum::Null, Datum::Int));
         }
-        return extremum_numeric(vals, want, arg_decimals, all_constant);
+        return extremum_numeric(vals, want);
     }
     if mode != GlCmpStringMode::Directly {
         let cmp_as_date = mode == GlCmpStringMode::AsDate;
@@ -374,8 +372,6 @@ fn extremum_time(
 fn extremum_numeric(
     vals: &[Datum],
     want: Ordering,
-    arg_decimals: &[i64],
-    all_constant: bool,
 ) -> Result<Datum, EvalError> {
     let op = if want == Ordering::Greater {
         BinaryOp::Gt
@@ -402,47 +398,10 @@ fn extremum_numeric(
         return Ok(Datum::Real(to_f64(best.clone())));
     }
     if vals.iter().any(|v| matches!(v, Datum::Decimal(_))) {
-        // Go casts every argument to DECIMAL at that argument's OWN scale
-        // (`WrapWithCastAsDecimal`: an integer argument is `SetDecimal(0)`, a
-        // decimal argument passes through as-is) and returns the winner RAW
-        // -- so the winning argument's own scale survives. The ONE exception
-        // is a fully-constant call: the planner folds it and the folded
-        // constant carries the RETURN type's scale, which
-        // `fixFlenAndDecimalForGreatestAndLeast` set to the MAX over the
-        // argument decimals. CAPTURED from real TiDB (column `i int`, column
-        // `d decimal(10,3)`, row `(-5, 2.500)`):
-        //
-        //   least(i, d)        -5      greatest(i, d)        2.500
-        //   least(1, d)        1       least(i, 2.5)         -5
-        //   least(1, 2.5)      1.0     greatest(1, 2.5)      2.5
-        //   least(1, 2.5, 3.25) 1.00   greatest(3, 2.55, 1)  3.00
-        //
-        // The all-literal rows are both all-constant AND typed, so the
-        // value-derived fallback below (no argument types at all) keeps the
-        // same max-scale answer they were pinned with.
-        let max_datum_scale = vals
-            .iter()
-            .map(|value| match value {
-                Datum::Decimal(value) => value.scale(),
-                _ => 0,
-            })
-            .max()
-            .unwrap_or(0);
-        let scale = if all_constant && arg_decimals.iter().any(|dec| *dec >= 0) {
-            arg_decimals
-                .iter()
-                .copied()
-                .filter(|dec| *dec >= 0)
-                .max()
-                .unwrap_or(0i64)
-        } else if arg_decimals.get(best_index).is_some_and(|dec| *dec >= 0) {
-            arg_decimals[best_index]
-        } else {
-            max_datum_scale as i64
-        };
-        return Ok(Datum::Decimal(
-            to_decimal(best.clone()).cast_to_precision(0, scale as u32),
-        ));
+        // The winner as `WrapWithCastAsDecimal` left it, at its own scale: an
+        // integer at 0. Only reading a folded constant pads it to the result's
+        // scale (Go `Constant.adjustDecimal`).
+        return Ok(Datum::Decimal(to_decimal(best.clone())));
     }
     // TiDB's common numeric type for a mixed signed/unsigned integer list is
     // DECIMAL. Preserve that result domain even when the winning value is an

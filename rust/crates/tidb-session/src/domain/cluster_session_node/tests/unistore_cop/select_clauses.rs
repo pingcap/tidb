@@ -266,7 +266,9 @@ fn table_sample_regions_uses_the_ordinary_physical_executor_path() {
         "INSERT INTO partition_sample VALUES (2), (1), (12), (11)",
     ]);
     assert_eq!(displayed(rows(&mut tk, "SELECT a FROM smp TABLESAMPLE REGIONS()")), [["1"]]);
-    assert!(rows(&mut tk, "SELECT a FROM smp TABLESAMPLE REGIONS() WHERE a = 2").is_empty());
+    assert!(rows(&mut tk, "SELECT a FROM smp TABLESAMPLE REGIONS() WHERE a > 1").is_empty());
+    // Go's fast point plan (`TryFastPlan`) reads the row and samples nothing.
+    assert_eq!(displayed(rows(&mut tk, "SELECT a FROM smp TABLESAMPLE REGIONS() WHERE a = 2")), [["2"]]);
     assert_eq!(displayed(rows(&mut tk, "SELECT count(*) FROM smp TABLESAMPLE REGIONS()")), [["1"]]);
     assert!(rows(&mut tk, "SELECT a FROM empty_sample TABLESAMPLE REGIONS()").is_empty());
     assert_eq!(displayed(rows(&mut tk, "SELECT a FROM partition_sample TABLESAMPLE REGIONS() ORDER BY a")), [["2"], ["12"]]);

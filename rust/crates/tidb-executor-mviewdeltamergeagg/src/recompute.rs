@@ -642,7 +642,7 @@ impl RecomputeCtx<'_> {
                 }
                 let output_tp = &self.child_types[output_col_id as usize];
                 let result_tp = &batch_types[result_col_idx as usize];
-                if !output_tp.equal(result_tp) {
+                if !crate::matches_output_type(output_tp, result_tp) {
                     return Err(err(format!(
                         "min/max batch result type mismatch for mapping {mapping_idx} output position {pos}: output={output_tp} result={result_tp}"
                     )));

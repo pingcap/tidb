@@ -100,6 +100,21 @@ impl NewTxnError for tidb_terror::TerrorError {
     }
 }
 
+impl NewTxnError for tidb_terror::MysqlError {
+    fn is_retryable(&self) -> bool {
+        use crate::kv_errors::{ERR_TXN_RETRYABLE, ERR_WRITE_CONFLICT, ERR_WRITE_CONFLICT_IN_TI_DB};
+        self.equal(&ERR_TXN_RETRYABLE) || self.equal(&ERR_WRITE_CONFLICT) || self.equal(&ERR_WRITE_CONFLICT_IN_TI_DB)
+    }
+
+    fn txn_retryable() -> Self {
+        Self::from_terror(&crate::kv_errors::ERR_TXN_RETRYABLE)
+    }
+
+    fn new_error(message: &str) -> Self {
+        Self::unknown(message)
+    }
+}
+
 /// Typed context fields consumed by `setRequestSourceForInnerTxn`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RunInNewTxnContext {
@@ -107,14 +122,47 @@ pub struct RunInNewTxnContext {
     pub request_source: Option<RequestSource>,
 }
 
-struct TrackedTimestamp<'a> {
+/// The attempts of one `RunInNewTxn` call: the first one's start timestamp is
+/// registered until the call returns, so that the log of long internal
+/// transactions can name it.
+pub struct InnerTxnAttempts<'a> {
     registry: &'a InnerTxnStartTsBox,
-    start_ts: u64,
+    original_start_ts: Option<u64>,
 }
 
-impl Drop for TrackedTimestamp<'_> {
+impl<'a> InnerTxnAttempts<'a> {
+    /// Keep this call's first timestamp in its store's registry.
+    pub fn new(registry: &'a InnerTxnStartTsBox) -> Self {
+        Self { registry, original_start_ts: None }
+    }
+
+    /// An attempt began at `start_ts`.
+    pub fn began(&mut self, start_ts: u64) {
+        if self.original_start_ts.is_none() {
+            self.original_start_ts = Some(start_ts);
+            self.registry.store_inner_txn_ts(start_ts);
+        }
+    }
+
+    /// The attempt at `start_ts` failed with `error` and another one follows.
+    pub fn retried(&self, start_ts: u64, error: &dyn std::fmt::Display) {
+        use tidb_log::{Field, Value};
+        tidb_logutil::bg_logger().warn(
+            "RunInNewTxn",
+            &[
+                Field::new("retry txn", Value::U64(start_ts)),
+                Field::new("original txn", Value::U64(self.original_start_ts.unwrap_or_default())),
+                Field::new("error", Value::Str(error.to_string())),
+            ],
+        );
+    }
+}
+
+impl Drop for InnerTxnAttempts<'_> {
     fn drop(&mut self) {
-        self.registry.delete_inner_txn_ts(self.start_ts);
+        if let Some(start_ts) = self.original_start_ts {
+            self.registry.delete_inner_txn_ts(start_ts);
+        }
     }
 }
 
@@ -157,24 +205,24 @@ where
     F: FnMut(&mut S::Transaction) -> Result<(), S::Error>,
     B: FnMut(u32),
 {
-    let mut tracked = TrackedTimestamp {
-        registry,
-        start_ts: 0,
-    };
+    let mut attempts = InnerTxnAttempts::new(registry);
     let mut last_error = None;
 
     for attempt in 0..max_retry_count {
-        let mut transaction = storage.begin()?;
+        let mut transaction = storage.begin().inspect_err(|error| {
+            tidb_logutil::bg_logger().error(
+                "RunInNewTxn",
+                &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+            );
+        })?;
         set_request_source(context, &mut transaction);
-
-        if attempt == 0 {
-            tracked.start_ts = transaction.start_ts();
-            registry.store_inner_txn_ts(tracked.start_ts);
-        }
+        let start_ts = transaction.start_ts();
+        attempts.began(start_ts);
 
         if let Err(error) = callback(&mut transaction) {
             let _ = transaction.rollback();
             if retryable && error.is_retryable() {
+                attempts.retried(start_ts, &error);
                 last_error = Some(error);
                 continue;
             }
@@ -197,6 +245,7 @@ where
         match committed {
             Ok(()) => return Ok(()),
             Err(error) if retryable && error.is_retryable() => {
+                attempts.retried(start_ts, &error);
                 last_error = Some(error);
                 backoff(attempt);
             }

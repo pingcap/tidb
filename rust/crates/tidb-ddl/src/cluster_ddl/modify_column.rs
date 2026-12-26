@@ -34,6 +34,7 @@ use super::add_index::{
     AddIndexSubmission, ColumnDataCheck, ColumnReorgSpec, CreateIndexReorg, ReorgOutcome,
     ReorgResult, ReorgStageRequest,
 };
+use super::alter_table::revertible_point_with_table;
 use super::*;
 
 /// Go `mysql.TypeNull`, the `ModifyColumnType` older versions submitted.
@@ -151,7 +152,7 @@ pub(crate) fn modify_column_with_info<S: MetaSnapshot>(
         &stored,
         reorg_store,
         true,
-        true,
+        need_reorg,
         false,
     )?));
     // Go `ModifyColumn` / `ChangeColumn`, right before `DoDDLJobWrapper`.
@@ -212,10 +213,6 @@ pub(crate) fn rename_column<S: MetaSnapshot>(
             vars.enable_ddl_analyze.clone().into(),
         ),
         (
-            tidb_vardef::tidb_vars::TIDB_ANALYZE_VERSION.to_owned(),
-            vars.analyze_version.clone().into(),
-        ),
-        (
             tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY.to_owned(),
             vars.dist_sql_scan_concurrency.to_string().into(),
         ),
@@ -227,7 +224,7 @@ pub(crate) fn rename_column<S: MetaSnapshot>(
         &stored,
         reorg_store,
         true,
-        true,
+        need_reorg,
         false,
     )?));
     Ok(Some(AddIndexSubmission::Job(
@@ -350,7 +347,7 @@ fn get_modifiable_column_job(
         new_col.field_type.add_flags(FieldTypeFlags::NOT_NULL);
     }
 
-    tidb_ddl_build::table_info_build::process_modify_column_options_of(
+    tidb_ddl_build::table_info_build::process_modify_column_options(
         &mut new_col,
         column,
         &metabuild,
@@ -1136,17 +1133,12 @@ fn check_and_apply_auto_random_bits<S: MetaSnapshot>(
     if new_shard_bits == 0 {
         return Ok(());
     }
-    // Go `autoid.NewShardIDFormat` over the table's range bits, an unset
-    // (zero) one meaning BIGINT's `RowIDBitLength`, in unsigned arithmetic.
-    let range_bits = match info.auto_random_range_bits {
-        0 => 64,
-        bits => bits,
-    };
-    let incremental_bits = if new.field_type.is_unsigned() {
-        range_bits.wrapping_sub(new_shard_bits)
-    } else {
-        range_bits.wrapping_sub(new_shard_bits).wrapping_sub(1)
-    };
+    let incremental_bits = tidb_autoid::shard_id_format::ShardIdFormat::new(
+        new.field_type.is_unsigned(),
+        new_shard_bits,
+        info.auto_random_range_bits,
+    )
+    .incremental_bits;
     let converted = old.field_type.has_flag(FieldTypeFlags::AUTO_INCREMENT);
     let counter_key = if !converted {
         key::auto_random_table_id_kv_key(database_id, info.id)
@@ -1288,35 +1280,47 @@ fn is_null_to_not_null_change(old: &tidb_model::ColumnInfo, new: &tidb_model::Co
 /// Go `preserveOriginDefaultValue`: `old_col`'s origin default value is
 /// kept when MODIFY COLUMN reuses existing row storage without rewriting
 /// rows.
-fn preserve_origin_default_value(new_col: &mut tidb_model::ColumnInfo, old_col: &tidb_model::ColumnInfo) {
+fn preserve_origin_default_value(new_col: &mut tidb_model::ColumnInfo, old_col: &tidb_model::ColumnInfo) -> Result<(), DdlPlanError> {
     new_col.origin_default_value = old_col.origin_default_value.clone();
     new_col.origin_default_value_bit = old_col.origin_default_value_bit.clone();
     new_col.version = old_col.version;
     if new_col.get_origin_default_value().is_nil() || old_col.field_type == new_col.field_type {
-        return;
+        return Ok(());
     }
-    // If the old origin default does not fit the narrowed target type
-    // (possible only when no row depends on it, otherwise data validation
-    // would have failed), clear it so coprocessor scans do not emit
-    // truncation warnings when encoding defaults. Go evaluates it under
-    // `newReorgExprCtx` with truncation as an error.
-    if !origin_default_fits(new_col) {
-        new_col.origin_default_value = tidb_model::GoAny::nil();
-        new_col.origin_default_value_bit = Default::default();
+    let string_storage = tidb_ddl_build::modify_column_change::is_string_storage_type;
+    if string_storage(old_col.field_type.code()) && string_storage(new_col.field_type.code()) {
+        // Older versions could leave an oversized origin default after
+        // narrowing. Decode it as SELECT would, then enforce the target
+        // length strictly.
+        let value = tidb_table::origin_default::origin_default(old_col, "").map_err(DdlPlanError::from_mysql_error)?;
+        if let Some(converted) = convert_origin_default_strictly(&value, new_col) {
+            new_col.origin_default_value =
+                tidb_model::ColumnDefaultValue::string_bytes(converted.to_bytes().unwrap_or_default()).into();
+            return Ok(());
+        }
+    } else if tidb_table::origin_default::materialise(new_col, &new_col.get_origin_default_value(), "", None)
+        .is_ok_and(|value| convert_origin_default_strictly(&value, new_col).is_some())
+    {
+        return Ok(());
     }
+    // A narrowed type can exclude an unused origin default. Data validation
+    // already checked every row that still depends on it.
+    new_col.origin_default_value = tidb_model::GoAny::nil();
+    new_col.origin_default_value_bit = Default::default();
+    Ok(())
 }
 
-/// Go `table.GetColOriginDefaultValue` under `newReorgExprCtx`
-/// (`DefaultStmtFlags`, `ModeNone`) with truncation raised as an error:
-/// whether the column's origin default converts to its type.
-fn origin_default_fits(col: &tidb_model::ColumnInfo) -> bool {
-    let Ok(datum) = tidb_table::origin_default::materialise(col, &col.get_origin_default_value(), "", None) else {
-        return false;
-    };
+/// `value` cast to `col`'s type under Go `newReorgExprCtx`
+/// (`DefaultStmtFlags`, `ModeNone`) with truncation raised as an error;
+/// `None` when it does not fit.
+fn convert_origin_default_strictly(
+    value: &tidb_datatype::Datum,
+    col: &tidb_model::ColumnInfo,
+) -> Option<tidb_datatype::Datum> {
     let flags = tidb_datatype::ConversionFlags::from_bits(
         tidb_datatype::ConversionFlags::ALLOW_NEGATIVE_TO_UNSIGNED | tidb_datatype::ConversionFlags::IGNORE_ZERO_DATE_ERR,
     );
-    datum
+    value
         .convert_to_in_context(
             &col.field_type,
             &tidb_datatype::ConversionContext::new(
@@ -1326,7 +1330,9 @@ fn origin_default_fits(col: &tidb_model::ColumnInfo) -> bool {
             ),
             tidb_datatype::SessionTimeZone::utc_ref(),
         )
-        .is_ok_and(|converted| converted.error.is_none())
+        .ok()
+        .filter(|converted| converted.error.is_none())
+        .map(|converted| converted.value)
 }
 
 /// Go `checkColumnAlreadyExists`.
@@ -1379,6 +1385,7 @@ fn check_request(
             job_id: active.job.id,
             schema_name: active.job.schema_name.clone(),
             query: active.job.query.clone(),
+            priority: active.job.priority,
             stage: ReorgStageRequest::Check(ColumnDataCheck {
                 schema: target.schema.clone(),
                 table: Box::new(target.info.clone_like_go()),
@@ -1399,23 +1406,9 @@ fn check_request(
             clean_up_global_index: false,
             partition_phase: None,
             schema_id: active.job.schema_id,
+            metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
         },
     )
-}
-
-/// The outcome of this job's column check, if the owner ran one.
-fn checked_outcome(
-    active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
-    outcome: Option<&ReorgOutcome>,
-) -> Option<Option<tidb_store_driver_error::pessimistic_lock_error::LockSqlError>> {
-    match outcome {
-        Some(ReorgOutcome {
-            job_id,
-            result: ReorgResult::Checked(found),
-            ..
-        }) if *job_id == active.job.id => Some(found.clone()),
-        _ => None,
-    }
 }
 
 /// Go `onModifyColumn`.
@@ -1464,6 +1457,7 @@ fn plan_modify_column_step(
     step
 }
 
+/// The body of Go `onModifyColumn`; its deferred failpoint is the caller's.
 fn plan_modify_column_step_with_args(
     txn: &mut JobTxn<'_>,
     catalog: &SessionExtendedInfoSchema,
@@ -1588,8 +1582,32 @@ fn plan_modify_column_step_with_args(
     )
     .map_err(|error| cancel_ddl_job(active, error))?;
     if !resolved_modify_type {
-        tidb_ddl_build::modify_column_change::analyze_modify_column(&target.info, &old, &new)
-            .map_err(|error| cancel_ddl_job(active, modify_column_analysis_error(error)))?;
+        let no_reorg = matches!(args.modify_column_type, modify_type::NO_REORG | modify_type::NO_REORG_WITH_CHECK);
+        let error = match tidb_ddl_build::modify_column_change::analyze_modify_column(&target.info, &old, &new) {
+            Err(error) => Some(modify_column_analysis_error(error)),
+            Ok(change)
+                if no_reorg
+                    && !tidb_ddl_build::modify_column_change::can_resume_without_reorg(
+                        &old,
+                        args.modify_column_type,
+                        change,
+                    ) =>
+            {
+                Some(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::from_terror(
+                    &tidb_dbterror::ERR_UNSUPPORTED_MODIFY_COLUMN.gen_with_stack_by_args(&[
+                        "the saved plan cannot safely reuse existing rows, please retry the DDL".into(),
+                    ]),
+                )))
+            }
+            Ok(_) => None,
+        };
+        if let Some(error) = error {
+            if no_reorg && has_modify_flag(&old) {
+                active.job.state = JobState::ROLLINGBACK;
+                return Err(error);
+            }
+            return Err(cancel_ddl_job(active, error));
+        }
     }
     check_column_referenced_by_partial_condition(&target.info, new.name.original())
         .map_err(|error| cancel_ddl_job(active, error))?;
@@ -1903,7 +1921,7 @@ fn adjust_table_info_after_modify_column(
     let mut new = new.clone_like_go();
     new.offset = old_offset;
     new.state = old_state;
-    preserve_origin_default_value(&mut new, &old.read());
+    preserve_origin_default_value(&mut new, &old.read())?;
     let table_name = info.name.original().to_owned();
     if let tidb_ast::ColumnPosition::After(anchor) = position {
         if anchor.last().is_some_and(|name| name.go_to_lower() == old_name.lowercase()) {
@@ -2025,7 +2043,7 @@ fn adjust_foreign_key_children(
     // Go: `is.GetTableReferredForeignKeys`, each child loaded once
     // (`fkh.getTableFromStorage`), a vanished child skipped.
     let mut children: Vec<(i64, TableInfo)> = Vec::new();
-    for referred in crate::foreign_key_build::get_table_referred_foreign_keys(catalog, &schema, &table_name) {
+    for referred in catalog.get_table_referred_foreign_keys(&schema, &table_name) {
         let Some((database, child)) = catalog.table_info_by_name(
             referred.child_schema.original(),
             referred.child_table.original(),
@@ -2240,14 +2258,8 @@ fn revertible_point(
     args: &tidb_model::ModifyColumnArgs,
     start_ts: u64,
 ) -> Result<Option<PersistedDdlActionStep>, DdlPlanError> {
-    if !is_revertible_sub_job(&active.job) {
-        return Ok(None);
-    }
-    active.job.mark_non_revertible();
-    let database_id = active.job.schema_id;
-    check_table_info_or_cancel(active, &mut target.info)?;
-    let write = update_version_and_table_info(txn, active, database_id, &target.info, false, start_ts)?;
-    Ok(Some(with_args(active, args, action_step(write))))
+    let step = revertible_point_with_table(txn, active, &mut target.info, true, start_ts)?;
+    Ok(step.map(|step| with_args(active, args, step)))
 }
 
 /// The first visit of the checked courses: the old column refuses NULL and
@@ -2303,7 +2315,7 @@ fn do_modify_column_with_check(
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeDoModifyColumnSkipReorgCheck", &mut ());
         return mark_modifying(txn, active, target, args, new, start_ts);
     }
-    match checked_outcome(active, outcome) {
+    match ReorgOutcome::checked(outcome, active.job.id) {
         None => {
             let check_value_range =
                 !tidb_ddl_build::modify_column_change::is_meta_only_change(&target.info, &old, new);
@@ -2346,7 +2358,7 @@ fn precheck_for_varchar_to_char(
     if !has_modify_flag(&old) {
         return mark_modifying(txn, active, target, args, new, start_ts);
     }
-    match checked_outcome(active, outcome) {
+    match ReorgOutcome::checked(outcome, active.job.id) {
         None => {
             let step = check_request(active, target, new, true);
             Ok(with_args(active, args, step))
@@ -2930,7 +2942,7 @@ fn do_modify_column_index_reorg(
             );
             Ok(with_args(active, args, action_step(write)))
         }
-        SchemaState::DELETE_ONLY => match checked_outcome(active, outcome) {
+        SchemaState::DELETE_ONLY => match ReorgOutcome::checked(outcome, active.job.id) {
             None => {
                 let step = check_request(active, target, &new, true);
                 Ok(with_args(active, args, step))
@@ -3033,7 +3045,7 @@ fn do_modify_column_index_reorg(
                 (old.field_type.clone(), old.name.clone(), old.id, old.offset)
             };
             let mut replaced = new.clone_like_go();
-            preserve_origin_default_value(&mut replaced, &target.old.read());
+            preserve_origin_default_value(&mut replaced, &target.old.read())?;
             replaced.changing_field_type = Some(GoShared::new(old_type));
             replaced.offset = old_offset;
             replaced.id = old_id;
@@ -3218,7 +3230,7 @@ fn do_modify_column_type_with_data(
             // Go: NULL -> NOT NULL checks the rows first.
             let old = target.old.read().clone_like_go();
             if is_null_to_not_null_change(&old, &changing.read()) {
-                match checked_outcome(active, outcome) {
+                match ReorgOutcome::checked(outcome, active.job.id) {
                     None => {
                         let step = check_request(active, target, &new, false);
                         return Ok(with_args(active, args, step));
@@ -3496,6 +3508,7 @@ fn do_reorg_work_for_modify_column(
             job_id: active.job.id,
             schema_name: active.job.schema_name.clone(),
             query: active.job.query.clone(),
+            priority: active.job.priority,
             stage,
             table: Box::new(target.info.clone_like_go()),
             index_ids: Vec::new(),
@@ -3510,6 +3523,7 @@ fn do_reorg_work_for_modify_column(
             clean_up_global_index: false,
             partition_phase: None,
             schema_id: active.job.schema_id,
+            metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
         };
     Ok(match outcome.map(|outcome| &outcome.result) {
         // Only an index reorganization answers an error.
@@ -3758,7 +3772,7 @@ fn build_check_sql_from_modify_column(
                 "{length_func}({check_col_name}) > {}",
                 changing_col.field_type.flen()
             ));
-            if old_tp == FieldTypeCode::Varchar && changing_tp == FieldTypeCode::String {
+            if tidb_ddl_build::modify_column_change::needs_trailing_space_check(old_col, changing_col) {
                 conditions.push(format!("{check_col_name} LIKE '% '"));
             }
         }

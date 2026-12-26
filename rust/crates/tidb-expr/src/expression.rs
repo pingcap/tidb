@@ -849,6 +849,23 @@ impl Expression {
         Ok(self.apply_enum_set_as_int(value))
     }
 
+    /// Go's generic `Expression.Eval` as a statement takes a value from it
+    /// (SET, INSERT, UPDATE): a constant answers the datum it holds.
+    /// [`Self::eval`] also stands for the typed `EvalDecimal`, which pads a
+    /// decimal constant to the scale of its type.
+    pub fn eval_datum(
+        &self,
+        ctx: &dyn tidb_exprctx::context::Columns,
+        row: tidb_chunk::row::Row<'_>,
+    ) -> Result<tidb_datatype::Datum, tidb_exprctx::context::EvalError> {
+        match self {
+            Expression::Constant(constant) if constant.param_marker.is_none() && constant.deferred_expr.is_none() => {
+                Ok(self.apply_enum_set_as_int(constant.value.clone()))
+            }
+            _ => self.eval(ctx, row),
+        }
+    }
+
     /// The value a function reads of this argument (Go's typed `Eval*`
     /// methods, not the generic `Eval`): see [`Constant::eval_arg`].
     #[inline]

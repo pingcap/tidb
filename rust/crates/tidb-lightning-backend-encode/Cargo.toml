@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Go pkg/lightning/backend/encode: the encoder contract shared by Lightning backends and IMPORT INTO (Rust rewrite)."
 
 [lib]
-# No unit tests: no test harness to compile, link and run (dev-speed-execplan).
+# No unit tests: no test harness to compile, link and run.
 test = false
 
 [dependencies]

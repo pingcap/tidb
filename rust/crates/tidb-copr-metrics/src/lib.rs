@@ -12,52 +12,40 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Native counters for `pkg/store/copr/metrics/metrics.go`'s `evict`, `hit`,
-//! and `miss` label values. The server metrics exporter can sample this
-//! process-global source without coupling the DistSQL crate to Prometheus.
+//! Go `pkg/store/copr/metrics`: the coprocessor cache's counters.
 
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::LazyLock;
+use tikv_client::metrics::ShardedCounter;
 
-static EVICT: AtomicU64 = AtomicU64::new(0);
-static HIT: AtomicU64 = AtomicU64::new(0);
-static MISS: AtomicU64 = AtomicU64::new(0);
-
-/// One monotonic snapshot of the source cache counters.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct CoprCacheMetricSnapshot {
-    /// Entries removed by capacity eviction.
-    pub evict: u64,
-    /// TiKV match-version cache hits restored locally.
-    pub hit: u64,
-    /// Every non-hit TiKV response, admitted or not.
-    pub miss: u64,
+/// Go `CoprCacheCounterEvict`, `CoprCacheCounterHit` and
+/// `CoprCacheCounterMiss`.
+struct CoprCacheCounters {
+    evict: ShardedCounter,
+    hit: ShardedCounter,
+    miss: ShardedCounter,
 }
 
-/// Reads all three monotonic counters.
-#[must_use]
-pub fn copr_cache_metric_snapshot() -> CoprCacheMetricSnapshot {
-    CoprCacheMetricSnapshot {
-        evict: EVICT.load(Relaxed),
-        hit: HIT.load(Relaxed),
-        miss: MISS.load(Relaxed),
-    }
-}
+/// Go `InitMetricsVars`.
+static COUNTERS: LazyLock<CoprCacheCounters> = LazyLock::new(|| {
+    let of = |label| tidb_metrics::distsql::COPR_CACHE.with_label_values(&[label]);
+    CoprCacheCounters { evict: of("evict"), hit: of("hit"), miss: of("miss") }
+});
 
 /// Counts a coprocessor cache eviction.
 pub fn record_evict() {
-    EVICT.fetch_add(1, Relaxed);
+    COUNTERS.evict.inc();
 }
 
 /// Counts a coprocessor cache hit.
 pub fn record_hit() {
-    HIT.fetch_add(1, Relaxed);
+    COUNTERS.hit.inc();
 }
 
 /// Counts a coprocessor cache miss.
 pub fn record_miss() {
-    MISS.fetch_add(1, Relaxed);
+    COUNTERS.miss.inc();
 }

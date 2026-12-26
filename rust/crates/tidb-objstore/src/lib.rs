@@ -15,6 +15,7 @@ mod options;
 mod cloud;
 pub mod compress;
 pub mod compressedio;
+pub mod endpoint;
 pub mod error;
 pub mod gopath;
 mod hdfs;
@@ -24,6 +25,7 @@ pub mod locking;
 mod memstore;
 mod noop;
 mod ossstore;
+mod retry;
 mod s3_transport;
 mod azclient;
 mod gcsclient;
@@ -37,14 +39,17 @@ mod storage_tests;
 mod azblob_tests;
 #[cfg(test)]
 mod gcs_tests;
+#[cfg(test)]
+mod cloud_tests;
 
 pub use cloud::{new_azure_blob_storage, new_gcs_storage, new_s3_storage, CloudStorage};
-pub use error::{berrors, Error, ErrorKind};
+pub use gcsclient::get_active_upload_worker_count;
+pub use error::{berrors, stack_msg, Error, ErrorKind};
 pub use hdfs::HdfsStorage;
 pub use local::{LocalStorage, LOCAL_URI_PREFIX, TOMBSTONE_SIZE};
 pub use memstore::MemStorage;
 pub use noop::{NoopStorage, NoopWriter};
-pub use storage::{create, new, new_from_url, new_with_default_opt, read_data_in_range, validate_cloud_storage_uri};
+pub use storage::{create, new, new_with_backend, new_from_url, new_with_default_opt, read_data_in_range, validate_cloud_storage_uri};
 
 pub use options::{AzblobBackendOptions, GCSBackendOptions, QueryParameters};
 
@@ -269,6 +274,17 @@ fn parse_backend_inner(
     }
 }
 
+/// Go `ParseQuery`: "decodes all storage options without exposing query values
+/// in errors". `URL.Query` silently drops options it cannot decode.
+pub(crate) fn parse_query(u: &URL) -> Result<tidb_go_url::Values, String> {
+    let (values, err) = tidb_go_url::parse_query(&u.raw_query);
+    if err.is_some() {
+        // The decoder error may quote part of the query.
+        return Err(invalid_config("parse storage URL query failed: invalid format"));
+    }
+    Ok(values)
+}
+
 /// Go `ExtractQueryParameters`: moves the URL's query parameters into
 /// `options`, matching each normalized key to a json tag, then clears the
 /// query. Go walks the query map in random order, so two keys that
@@ -280,14 +296,7 @@ pub fn extract_query_parameters(
     u: &mut URL,
     options: &mut dyn QueryParameters,
 ) -> Result<(), String> {
-    let (values, err) = tidb_go_url::parse_query(&u.raw_query);
-    if err.is_some() {
-        // The decoder error may quote part of the query.
-        return Err(invalid_config(
-            "parse storage URL query failed: invalid format",
-        ));
-    }
-    for (key, params) in values.0 {
+    for (key, params) in parse_query(u)?.0 {
         let Some(param) = params.first() else {
             continue;
         };

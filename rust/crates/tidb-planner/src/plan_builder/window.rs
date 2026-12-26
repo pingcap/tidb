@@ -895,7 +895,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     ) -> Result<(), PlanError> {
         let (inner, hint_flags) = self.build_expression_subquery(plan, query, ctx)?;
         let correlated =
-            tidb_planner_core_operator_logicalop::cte::extract_correlated_cols_for_plan(&inner);
+            tidb_planner_core_operator_logicalop::correlated_misc::extract_correlated_cols_4_logical_plan(&inner);
         let kind = match ctx {
             SubQueryCtx::Scalar => Some(SubqueryKind::Scalar),
             SubQueryCtx::Exists => Some(SubqueryKind::Exists),
@@ -1277,7 +1277,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             _ => get_uint64_from_constant(&constant, self.ctx),
         };
         match checked_offset {
-            Some((_, false)) => {}
+            // Go tests the `EvalInt` value: an unsigned offset above
+            // `i64::MAX` is negative there.
+            Some((value, false)) if value as i64 >= 0 => {}
+            // "If it has paramMarker and is in prepare stmt. We don't need to
+            // eval it since its value is not decided yet."
+            _ if param_marker_in_prepare(std::slice::from_ref(value_expr)) => {}
             _ => {
                 return Err(PlanError::from(
                     tidb_plannererrors::ERR_WINDOW_FRAME_ILLEGAL
@@ -1874,8 +1879,8 @@ fn take_only_child(plan: LogicalPlan) -> LogicalPlan {
 }
 
 /// Go `expression.ParamMarkerInPrepareChecker` over a window function's
-/// arguments: whether the marker visited last is not in an `EXECUTE`, which
-/// is `NewWindowFuncDesc`'s `skipCheckArgs`.
+/// arguments or a frame bound: whether the marker visited last is not in an
+/// `EXECUTE`, which is `NewWindowFuncDesc`'s `skipCheckArgs`.
 fn param_marker_in_prepare(args: &[Expr]) -> bool {
     let mut in_prepare_stmt = false;
     for arg in args {
@@ -1892,7 +1897,7 @@ fn param_marker_in_prepare(args: &[Expr]) -> bool {
 
 /// Whether `expr` holds a subquery anywhere, which only a rewrite with a plan
 /// (Go `planCtx`) can build.
-pub(super) fn has_subquery(expr: &Expr) -> bool {
+pub(crate) fn has_subquery(expr: &Expr) -> bool {
     struct Finder(bool);
     impl tidb_ast::VisitorRef for Finder {
         fn enter(&mut self, node: &dyn std::any::Any) -> bool {
@@ -2004,6 +2009,7 @@ pub(super) fn append_auxiliary_fields(fields: &mut Vec<ProjectionField>, columns
         }
         fields.push(ProjectionField {
             default_name: None,
+            auxiliary_col_in_agg: false,
             window_spec_column: false,
             expr: super::having_window_order_by_resolver::source_column(column),
             column_reference: true,

@@ -50,11 +50,10 @@
 
 use std::fmt;
 
-use tidb_ast::{CiString, DdlStmt, Stmt};
+use tidb_ast::{DdlStmt, Stmt};
 use tidb_meta::{key, value};
 use tidb_metadef::BootstrapTable;
 use tidb_model::schema_diff::SchemaDiff;
-use tidb_model::schema_state::SchemaState;
 use tidb_model::table_info::TableInfo;
 use tidb_kv::transaction::{BufferMutation, MutationSetError};
 
@@ -671,40 +670,26 @@ fn build_bootstrap_view(
     start_ts: u64,
 ) -> TableInfo {
     use tidb_model::table::ViewInfo;
-    let columns = view
-        .columns
-        .iter()
-        .enumerate()
-        .map(|(offset, name)| tidb_model::ColumnInfo {
-            id: i64::try_from(offset).expect("a column offset fits in i64") + 1,
-            name: CiString::new(*name),
-            offset: i64::try_from(offset).expect("a column offset fits in i64"),
-            state: SchemaState::PUBLIC,
-            ..tidb_model::ColumnInfo::default()
-        })
-        .collect::<Vec<_>>();
     TableInfo {
         id: table_id,
-        name: CiString::new(view.name),
-        charset: SYSTEM_DB_CHARSET.to_owned(),
-        collate: SYSTEM_DB_COLLATION.to_owned(),
-        max_column_id: i64::try_from(view.columns.len()).expect("a column count fits in i64"),
-        columns: columns.into(),
-        state: SchemaState::PUBLIC,
-        version: tidb_model::table_info::TABLE_INFO_VERSION5,
         update_ts: start_ts,
-        view: Some(tidb_model::GoShared::new(ViewInfo {
-            algorithm: tidb_ast::ViewAlgorithm(0),
-            definer: Some(Box::new(tidb_parser::auth::UserIdentity {
-                current_user: true,
-                ..tidb_parser::auth::UserIdentity::default()
-            })),
-            security: tidb_ast::ViewSecurity(view.security),
-            select_stmt: view.select_stmt.to_owned(),
-            check_option: tidb_ast::ViewCheckOption(1),
-            ..ViewInfo::default()
-        })),
-        ..TableInfo::default()
+        ..tidb_executor::view::build_view_table_info(
+            view.name,
+            view.columns.iter().copied(),
+            SYSTEM_DB_CHARSET,
+            SYSTEM_DB_COLLATION,
+            ViewInfo {
+                algorithm: tidb_ast::ViewAlgorithm(0),
+                definer: Some(Box::new(tidb_parser::auth::UserIdentity {
+                    current_user: true,
+                    ..tidb_parser::auth::UserIdentity::default()
+                })),
+                security: tidb_ast::ViewSecurity(view.security),
+                select_stmt: view.select_stmt.to_owned(),
+                check_option: tidb_ast::ViewCheckOption(1),
+                ..ViewInfo::default()
+            },
+        )
     }
 }
 

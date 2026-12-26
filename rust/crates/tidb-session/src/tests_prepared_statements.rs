@@ -1364,3 +1364,43 @@ fn a_prepared_statement_classifies_its_own_read_only() {
     drop(session.execute_prepared_stmt(&update, &values).unwrap());
     assert!(!session.statement_read_only, "a prepared UPDATE after a SELECT is not read-only");
 }
+
+/// Go `GeneratePlanCacheStmtWithAST` serves both PREPARE protocols: the kinds
+/// it refuses, and more parameters than the response can count, are refused
+/// in both.
+#[test]
+fn both_prepare_protocols_refuse_the_same_statements() {
+    use tidb_executor::compiler::prepared_ast::PreparedAstCompile as _;
+    let mut session = Session::new();
+    session.run("create table refused (a int)").unwrap();
+    let many = format!("select 1 from refused where a in ({})", vec!["?"; 65_536].join(","));
+    for (sql, code) in [
+        ("select 1 into outfile '/tmp/refused'", 1295),
+        ("load data local infile '/tmp/refused' into table refused", 1295),
+        ("import into refused from '/tmp/refused.csv'", 1295),
+        ("prepare inner_stmt from 'select 1'", 1295),
+        ("deallocate prepare inner_stmt", 1295),
+        (many.as_str(), 1390),
+    ] {
+        let binary = session.prepare_ast(sql).map(drop).unwrap_err().to_mysql_error();
+        assert_eq!(binary.code, code, "{}", binary.message);
+        session.run(&format!("set @refused = '{}'", sql.replace('\'', "''"))).unwrap();
+        let text = session.run("prepare refused_stmt from @refused").map(drop).unwrap_err().to_mysql_error();
+        assert_eq!(text.code, code, "{}", text.message);
+    }
+}
+
+/// Go keeps the statement as the user wrote it, so a binding of the same text
+/// matches its EXECUTE, a marker in the select list or not.
+#[test]
+fn a_binding_matches_a_prepared_statement_with_a_marker_field() {
+    let mut session = Session::new();
+    session.run("create table bound_field (a int, b int, key kb (b))").unwrap();
+    session
+        .run("create session binding for select a + 1 from bound_field where b = 1 using select a + 1 from bound_field use index (kb) where b = 1")
+        .unwrap();
+    session.run("prepare bound_field_stmt from 'select a + ? from bound_field where b = ?'").unwrap();
+    session.run("set @one = 1").unwrap();
+    session.run("execute bound_field_stmt using @one, @one").unwrap();
+    assert_eq!(row_text(session.run("select @@last_plan_from_binding")), [["1"]]);
+}

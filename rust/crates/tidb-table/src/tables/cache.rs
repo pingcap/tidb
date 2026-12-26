@@ -418,7 +418,8 @@ impl CachedTable {
         self.put_state_remote_handle(handle);
         match renewed {
             Err(error) => {
-                if !is_txn_retryable(&*error) {
+                let error = tidb_store_driver_error::sql_query_error::mysql_error_of(error);
+                if !renew_is_retryable(&error) {
                     tracing::warn!(%error, "Renew read lease error");
                 }
             }
@@ -494,14 +495,10 @@ impl CachedTable {
     }
 }
 
-/// Go `kv.IsTxnRetryableError`. The internal session reports its error as
-/// text, so the retryable classes are told apart by their MySQL messages:
-/// ErrWriteConflict and ErrTxnRetryable.
-fn is_txn_retryable(error: &(dyn std::error::Error + Send + Sync)) -> bool {
-    let message = error.to_string();
-    message.contains("try again later") || message.contains("Write conflict")
+/// Go `kv.IsTxnRetryableError`: another node renewed the lease first.
+fn renew_is_retryable(error: &tidb_terror::MysqlError) -> bool {
+    tidb_kv::NewTxnError::is_retryable(error)
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -586,6 +583,25 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(5), "timed out");
             std::thread::yield_now();
         }
+    }
+
+    /// Go `kv.IsTxnRetryableError` tells the errors apart by identity: a
+    /// schema change is not one, though its text also says to try again later.
+    #[test]
+    fn only_a_transactions_own_conflict_renews_quietly() {
+        let retryable = |error: &tidb_terror::TerrorError| {
+            let error = tidb_store_driver_error::sql_query_error::SqlQueryError::from(
+                tidb_terror::MysqlError::from_terror(error),
+            );
+            renew_is_retryable(&tidb_store_driver_error::sql_query_error::mysql_error_of(Box::new(error)))
+        };
+        assert!(retryable(&tidb_kv::ERR_WRITE_CONFLICT));
+        assert!(retryable(&tidb_kv::ERR_TXN_RETRYABLE));
+        let schema_changed = tidb_terror::TerrorError::compatible(
+            tidb_terror::TerrorCode::new(tidb_errno::errcode::ErrInfoSchemaChanged as isize),
+            "Information schema is changed during the execution of the statement. [try again later]",
+        );
+        assert!(!retryable(&schema_changed));
     }
 
     /// Go `TryReadFromCache` / `UpdateLockForRead`: nothing to read until the

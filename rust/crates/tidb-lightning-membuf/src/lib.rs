@@ -263,6 +263,66 @@ impl Limiter {
     }
 }
 
+/// What a [`Buffer`] charges its pool's [`Limiter`], for bytes the caller
+/// keeps in memory of its own: whole blocks, and a batch of slice headers at a
+/// time. Dropping it is Go's `Buffer.Destroy`.
+pub struct Reservation {
+    limiter: Arc<Limiter>,
+    block_size: isize,
+    block_left: isize,
+    overhead_left: isize,
+    reserved: isize,
+}
+
+impl Reservation {
+    /// Nothing reserved yet, of `limiter` in blocks of `block_size`.
+    #[must_use]
+    pub fn new(limiter: Arc<Limiter>, block_size: usize) -> Self {
+        Self {
+            limiter,
+            block_size: block_size as isize,
+            block_left: 0,
+            overhead_left: 0,
+            reserved: 0,
+        }
+    }
+
+    /// Go `TryAllocBytes`'s charge for `n` bytes. More than a block is
+    /// allocated on its own and not charged.
+    ///
+    /// # Errors
+    /// The limiter has no room; nothing more is reserved.
+    pub fn try_add(&mut self, n: usize) -> Result<(), ErrCannotAcquireMemory> {
+        let n = n as isize;
+        if n > self.block_size {
+            return Ok(());
+        }
+        let new_block = n > self.block_left;
+        let new_overhead = SIZE_OF_SLICE > self.overhead_left;
+        let need = if new_block { self.block_size } else { 0 }
+            + if new_overhead { SMALL_OBJ_OVERHEAD_BATCH } else { 0 };
+        if need > 0 && !self.limiter.try_acquire(need) {
+            return Err(ErrCannotAcquireMemory);
+        }
+        self.reserved += need;
+        if new_block {
+            self.block_left = self.block_size;
+        }
+        if new_overhead {
+            self.overhead_left += SMALL_OBJ_OVERHEAD_BATCH;
+        }
+        self.block_left -= n;
+        self.overhead_left -= SIZE_OF_SLICE;
+        Ok(())
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.limiter.release(self.reserved);
+    }
+}
+
 enum PoolOptionKind {
     BlockNum(isize),
     BlockSize(isize),
@@ -878,6 +938,33 @@ mod tests {
     use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
     use tidb_goruntime::chan as mpsc;
     use std::time::Duration;
+
+    /// A reservation charges its limiter as a buffer of the same pool does,
+    /// for the same bytes.
+    #[test]
+    fn reservation_charges_as_a_buffer() {
+        const MIB: isize = 1024 * 1024;
+        let sizes: Vec<usize> = (0..40_000).map(|i| (i * 37) % 300).chain([2 * MIB as usize, 700_000, 400_000]).collect();
+        let (of_buffer, of_reservation) = (Arc::new(Limiter::new(7 * MIB)), Arc::new(Limiter::new(7 * MIB)));
+        let pool = Arc::new(Pool::new([
+            with_block_num(0),
+            with_block_size(MIB),
+            with_pool_memory_limiter(Some(Arc::clone(&of_buffer))),
+        ]));
+        let mut buffer = pool.new_buffer([]);
+        let mut reservation = Reservation::new(Arc::clone(&of_reservation), MIB as usize);
+        let mut failed = 0;
+        for size in sizes {
+            let want = buffer.try_alloc_bytes(size as isize).map(|_| ());
+            assert_eq!(reservation.try_add(size), want);
+            assert_eq!(of_reservation.limit(), of_buffer.limit());
+            failed += usize::from(want.is_err());
+        }
+        assert!(failed > 0);
+        buffer.destroy();
+        drop(reservation);
+        assert_eq!((of_buffer.limit(), of_reservation.limit()), (7 * MIB, 7 * MIB));
+    }
 
     #[derive(Default)]
     struct TestAllocator {

@@ -1,0 +1,15 @@
+drop table if exists c1;
+create table c1(a int, b int, v vector(3), primary key(a));
+alter table c1 set tiflash replica 0;
+create columnar index ic on c1(b) using inverted where b > 3;
+create vector index iv on c1((vec_cosine_distance(v))) using hnsw where b > 3;
+alter table c1 add columnar index ic2(b) using inverted where nope > 3;
+show create table c1;
+create table c2(a int, b int, v vector(3), columnar index ic (b) using inverted where b > 3);
+show create table c2;
+create table c3(a int, v vector(3), vector index iv ((vec_cosine_distance(v))) where a > 3);
+show create table c3;
+drop table if exists c4;
+create table c4(a int, b int) partition by hash(a) partitions 2;
+create columnar index ic on c4(b) using inverted global;
+show create table c4;

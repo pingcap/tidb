@@ -160,3 +160,24 @@ fn sql_dump_tokens_keep_their_values_and_offsets_across_refills() {
         assert_eq!(parser.read_row(), Err(CsvError::Eof), "block size {block_size}");
     }
 }
+
+/// Go `TestChunkParserTooLargeRow`: a row may be written twice as long as
+/// the entry limit, and no longer.
+#[test]
+fn test_chunk_parser_too_large_row() {
+    const LIMIT: usize = 1024;
+    let read = |content: String| {
+        let mut parser = ChunkParser::with_block_size(content.into_bytes(), false, 64);
+        assert_eq!(parser.max_row_size, 2 * 120 * 1024 * 1024);
+        parser.max_row_size = LIMIT * SQL_ROW_TEXT_LEN_RATIO;
+        let result = parser.read_row();
+        (result, parser)
+    };
+    // "hex literal source text longer than value limit"
+    let (result, parser) = read(format!("INSERT INTO t VALUES (0x{})", "ab".repeat(LIMIT / 2)));
+    result.unwrap();
+    assert_eq!(parser.last_row().row[0].sql_bytes().unwrap().len(), LIMIT / 2);
+    // "source text too long"
+    let (result, _) = read(format!("INSERT INTO t VALUES ('{}')", "d".repeat(2 * LIMIT)));
+    assert_eq!(result, Err(CsvError::RowTooLarge));
+}

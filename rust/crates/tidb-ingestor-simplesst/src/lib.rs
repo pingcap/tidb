@@ -62,6 +62,8 @@ pub enum Error {
         /// The generated `ErrFoundDuplicateKeys`.
         error: tidb_terror::TerrorError,
     },
+    /// Go `membuf.ErrCannotAcquireMemory`.
+    CannotAcquireMemory(tidb_lightning_membuf::ErrCannotAcquireMemory),
     /// Any other Go error text.
     Other(String),
 }
@@ -96,6 +98,7 @@ impl std::fmt::Display for Error {
             Self::Eof => f.write_str("EOF"),
             Self::UnexpectedEof(text) | Self::Other(text) => f.write_str(text),
             Self::Storage(e) => e.fmt(f),
+            Self::CannotAcquireMemory(e) => e.fmt(f),
             Self::Terror(e) | Self::FoundDuplicateKeys { error: e, .. } => e.fmt(f),
         }
     }
@@ -105,6 +108,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Terror(e) | Self::FoundDuplicateKeys { error: e, .. } => Some(e),
+            Self::CannotAcquireMemory(e) => Some(e),
             _ => None,
         }
     }
@@ -113,6 +117,12 @@ impl std::error::Error for Error {
 impl From<tidb_objstore::Error> for Error {
     fn from(e: tidb_objstore::Error) -> Self {
         Self::Storage(e)
+    }
+}
+
+impl From<tidb_lightning_membuf::ErrCannotAcquireMemory> for Error {
+    fn from(e: tidb_lightning_membuf::ErrCannotAcquireMemory) -> Self {
+        Self::CannotAcquireMemory(e)
     }
 }
 

@@ -260,7 +260,7 @@ pub fn cross_estimate_row_count(
     if !remained_conditions.is_empty() {
         scan_count /= 0.8; // Go cardinality.SelectionFactor.
     }
-    (scan_count.min(path_count_after_access), true, 0.0)
+    (tidb_mathutil::float_min(scan_count, path_count_after_access), true, 0.0)
 }
 
 fn estimate_correlation_range(

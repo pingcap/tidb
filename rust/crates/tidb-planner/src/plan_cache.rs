@@ -1424,7 +1424,7 @@ pub struct PlanCacheStmt {
     /// the entry under.
     pub last_limit_values: tidb_goruntime::sync::Mutex<Vec<u64>>,
     /// The qualified tables the statement reads, for transaction MDL.
-    pub table_names: Vec<(String, String)>,
+    pub table_names: Vec<(tidb_ast::Name, tidb_ast::Name)>,
     /// Whether the statement calls a sequence builtin.
     pub contains_sequence_functions: bool,
     /// Go `IsReadOnly(stmt.PreparedAst.Stmt, vars)`.
@@ -1461,6 +1461,37 @@ pub struct PlanFromCache {
 }
 
 impl PlanCacheStmt {
+    /// The `PlanCacheStmt` of Go `GeneratePlanCacheStmtWithAST` over a
+    /// statement whose names `handleTableName` pinned to `current_database`,
+    /// reading `table_names`.
+    fn new(
+        stmt: &Stmt,
+        parameter_count: usize,
+        current_database: &str,
+        table_names: Vec<(tidb_ast::Name, tidb_ast::Name)>,
+    ) -> Self {
+        let table_keys: Vec<tidb_infoschema::CatalogTableKey> = table_names
+            .iter()
+            .map(|(database, table)| tidb_infoschema::CatalogTableKey::new(database, table))
+            .collect();
+        Self {
+            current_database: current_database.to_owned(),
+            stats_table_keys: table_keys.clone(),
+            table_keys,
+            parameter_count,
+            limit_parameter_orders: crate::plan_cache_utils::prepared_limit_parameter_orders(stmt),
+            stmt_info: crate::plan_cache_utils::PlanCacheStmtInfo::of(stmt),
+            statement: stmt.clone(),
+            last_limit_values: tidb_goruntime::sync::Mutex::default(),
+            resolved_tables: tidb_goruntime::sync::Mutex::default(),
+            cache_key: statement_key(current_database, &stmt.restore()).into(),
+            table_names,
+            contains_sequence_functions: crate::plan_cache_utils::statement_contains_sequence_functions(stmt),
+            read_only: stmt.is_read_only(true),
+            exact_decimal_param_offsets: Vec::new(),
+        }
+    }
+
     /// Retains Go's original or parameterized SQL identity.
     pub fn set_sql(&mut self, sql: &str) {
         self.cache_key = statement_key(&self.current_database, sql).into();
@@ -1672,7 +1703,8 @@ impl PlanCacheStmt {
                 generation,
                 cache_hit: true,
                 schema_version,
-                planning_warnings: Vec::new(),
+                // The rebuild converted the parameters to the key types again.
+                planning_warnings: ctx.map(StmtContext::take_local_warnings).unwrap_or_default(),
                 reads_masked_column: ctx.is_some_and(StmtContext::reads_masked_column),
             }));
         }
@@ -1726,15 +1758,24 @@ fn new_plan_for_cache(
     let Some((plan, cacheable)) = generate_new_plan(bound, &ctx)? else {
         return Ok(None);
     };
+    // The folds of this plan warn on the statement, as Go's one `StmtCtx`
+    // does: before the rebuild below, whose own warnings are dropped.
+    ctx.drain_fold_warnings();
     let mut plan = plan.with_masking_policy_checks(ctx.masking_policy_checks());
     // A rejected cache candidate still executes its plan once; a view
     // expanded while planning can fall back to the noop.
     let admit = admit.filter(|_| cacheable && !ctx.ignore_calc_found_rows());
     // Go `generateNewPlan` caches the tree it just optimized without
     // rebuilding it; a rebuild this tree cannot pass (a prefix column keeps
-    // its filter) fails on the next hit instead, which then replans.
+    // its filter) fails on the next hit instead, which then replans. What the
+    // rebuild warns repeats what planning reported.
     let generation = match admit {
-        Some(_) => plan.bind(values, Some(&ctx)).unwrap_or(0),
+        Some(_) => {
+            let planned = ctx.warning_count();
+            let generation = plan.bind(values, Some(&ctx)).unwrap_or(0);
+            ctx.truncate_warnings(planned);
+            generation
+        }
         None => 0,
     };
     let plan = Arc::new(Mutex::new(plan));
@@ -1930,7 +1971,7 @@ impl PlanCacheStmt {
 
     /// Qualified table names read by this plan, for transaction MDL tracking.
     #[must_use]
-    pub fn table_names(&self) -> &[(String, String)] {
+    pub fn table_names(&self) -> &[(tidb_ast::Name, tidb_ast::Name)] {
         &self.table_names
     }
 
@@ -2157,7 +2198,7 @@ pub fn build_prepared_select_plan(
     }
     let mut table_names = Vec::new();
     collect_prepared_table_names(query, current_database, &mut table_names);
-    Some(crate::plan_cache_utils::generate_plan_cache_stmt_with_ast(
+    Some(PlanCacheStmt::new(
         stmt,
         parameter_count,
         current_database,
@@ -2184,7 +2225,7 @@ pub fn build_prepared_dml_plan(
     }
     let table_names = prepared_dml_table_names(statement, current_db);
     Ok(Some(
-        crate::plan_cache_utils::generate_plan_cache_stmt_with_ast(
+        PlanCacheStmt::new(
             statement,
             parameter_count,
             current_db,

@@ -55,7 +55,7 @@ use super::pseudo::{
 };
 use tidb_stats::RowEstimate;
 use super::uniform::{estimate_uniform_equality, UniformEqualityStats};
-use super::{apply_exponential_backoff, go_max, go_min, MAX_EXPONENTIAL_BACKOFF_COLS};
+use super::{apply_exponential_backoff, MAX_EXPONENTIAL_BACKOFF_COLS};
 use tidb_planner_core_cost::TOLERANCE_FACTOR;
 
 /// Go `statistics.Version1`.
@@ -468,20 +468,6 @@ fn encode_datum(value: &Datum, options: &EstimatorOptions) -> Result<Vec<u8>, ti
 #[cfg(test)]
 fn encode_datums(values: &[Datum]) -> Vec<u8> {
     encode_key(values).unwrap()
-}
-
-/// Go `kv.Key.PrefixNext`.
-fn prefix_next(key: &[u8]) -> Vec<u8> {
-    let mut buf = key.to_vec();
-    for index in (0..buf.len()).rev() {
-        buf[index] = buf[index].wrapping_add(1);
-        if buf[index] != 0 {
-            return buf;
-        }
-    }
-    let mut buf = key.to_vec();
-    buf.push(0);
-    buf
 }
 
 /// A range endpoint as the histogram stores its own bounds: Go
@@ -1018,7 +1004,7 @@ fn pseudo_row_count(
     {
         let equality_count = pseudo_equal_count(table_row_count);
         let row_count = (0..ranges.len()).fold(0.0_f64, |total, _| total + equality_count);
-        return row_count.min(table_row_count);
+        return tidb_mathutil::float_min(row_count, table_row_count);
     }
     let scalar: Vec<ScalarRange> = ranges
         .iter()
@@ -1594,7 +1580,7 @@ pub fn exp_backoff_estimation_by_col_ids(
                         };
                         let candidate_realtime = candidate.row_counts.index_realtime as f64;
                         selectivity = count.est / candidate_realtime;
-                        max_sel = go_min(max_sel, count.max_est / candidate_realtime);
+                        max_sel = tidb_mathutil::float_min(max_sel, count.max_est / candidate_realtime);
                         found_stats = true;
                         break;
                     }
@@ -1622,7 +1608,7 @@ pub fn exp_backoff_estimation_by_col_ids(
             options,
         )?;
         let selectivity = count.est / realtime_row_count as f64;
-        max_sel = go_min(max_sel, count.max_est / realtime_row_count as f64);
+        max_sel = tidb_mathutil::float_min(max_sel, count.max_est / realtime_row_count as f64);
         single_column_results.push(selectivity);
         min_sel *= selectivity;
     }
@@ -1646,12 +1632,12 @@ pub fn exp_backoff_estimation_by_col_ids(
     if len < num_idx_cols {
         idx_low_bound /= 0.9;
     }
-    max_sel = go_max(idx_low_bound, max_sel);
-    min_sel = go_max(min_bound, min_sel);
+    max_sel = tidb_mathutil::float_max(idx_low_bound, max_sel);
+    min_sel = tidb_mathutil::float_max(min_bound, min_sel);
 
     let max_cols = MAX_EXPONENTIAL_BACKOFF_COLS.min(len);
     for value in single_column_results.iter().take(max_cols) {
-        min_bound = go_min(min_bound, *value);
+        min_bound = tidb_mathutil::float_min(min_bound, *value);
     }
     let result = apply_exponential_backoff(&single_column_results, min_bound, 1.0);
     Ok(Some((result, min_sel, max_sel)))
@@ -1708,10 +1694,10 @@ pub fn get_index_row_count_for_stats_v2(
 
         // Case 2: an interval, normalized to [low, high).
         if range.low_exclude {
-            lb = prefix_next(&lb);
+            tidb_ranger::types::prefix_next(&mut lb);
         }
         if !range.high_exclude {
-            rb = prefix_next(&rb);
+            tidb_ranger::types::prefix_next(&mut rb);
         }
         let low_is_null = lb == null_key;
         if is_single_col_idx && low_is_null {
@@ -1774,7 +1760,7 @@ pub fn get_index_row_count_for_stats_v2(
                 // floor.
                 if backoff.est < lower_limit {
                     backoff.est = lower_limit;
-                    backoff.max_est = backoff.max_est.max(lower_limit);
+                    backoff.max_est = tidb_mathutil::float_max(backoff.max_est, lower_limit);
                 }
                 count.add(backoff);
             }
@@ -3126,8 +3112,9 @@ fn pin_shared<T>(pins: &mut Vec<std::sync::Arc<T>>, shared: std::sync::Arc<T>) -
 impl IndexEstimationPins {
     /// Pins one index estimation over Go's current `Idx2ColUniqueIDs`
     /// mapping (path preparation may extend the declared prefix with the
-    /// handle). `valid_columns` overrides the estimation-valid column list
-    /// (`idxCols`) by planner unique ID. Returns the estimation's handle.
+    /// handle). `valid_columns` is Go's `idxCols` by planner unique ID, whose
+    /// statistics stand in for an index without usable ones. Returns the
+    /// estimation's handle.
     pub fn pin(
         &mut self,
         coll: &tidb_planner_property::stats_info::HistColl,
@@ -3135,7 +3122,11 @@ impl IndexEstimationPins {
         valid_columns: Option<&[i64]>,
     ) -> usize {
         let declared = coll.index_columns(index_id);
-        let valid_ids: &[i64] = valid_columns.unwrap_or(declared);
+        let index = coll.index_histogram(index_id);
+        // Go's `expBackoffEstimation` reads `Idx2ColUniqueIDs`, whatever
+        // `idxCols` holds: a range can bound more columns than those.
+        let index_is_usable = index.as_ref().is_some_and(|index| index.total_row_count() != 0.0);
+        let valid_ids: &[i64] = valid_columns.filter(|_| !index_is_usable).unwrap_or(declared);
         let valid_columns = valid_ids
             .iter()
             .map(|id| {
@@ -3147,9 +3138,7 @@ impl IndexEstimationPins {
             .iter()
             .map(|id| coll.histogram(*id).map(|column| pin_shared(&mut self.columns, column)))
             .collect();
-        let index = coll
-            .index_histogram(index_id)
-            .map(|index| pin_shared(&mut self.indexes, index));
+        let index = index.map(|index| pin_shared(&mut self.indexes, index));
         let unique_columns = coll.index_info(index_id).and_then(|info| {
             let info = info.read();
             info.unique.then_some(info.columns.len())

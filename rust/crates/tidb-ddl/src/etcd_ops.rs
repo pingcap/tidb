@@ -26,10 +26,11 @@ use std::sync::Arc;
 use tidb_goruntime::chan as mpsc;
 use std::time::Duration;
 
-use tidb_domain_serverinfo::serverinfo::{KEY_OP_DEFAULT_RETRY_CNT, KEY_OP_DEFAULT_TIMEOUT};
+use tidb_domain_serverinfo::serverinfo::KEY_OP_DEFAULT_TIMEOUT;
 use tidb_domain_serverinfo::serverinfo_syncer::EtcdOps;
 use tidb_domain_serverinfo::status_endpoint_claim::{ObservedStatusEndpointClaim, StatusEndpointClaimCreate};
 use tidb_pd_client::EtcdClient;
+use tidb_util::etcd::LeaseClient;
 use tidb_schemaver::etcd_syncer::{EtcdWatchOps, WatchStream};
 use tidb_schemaver::{SharedRecv, WatchEvent};
 
@@ -43,6 +44,20 @@ impl EtcdClientOps {
     #[must_use]
     pub fn new(client: Arc<EtcdClient>) -> Self {
         Self { client }
+    }
+}
+
+impl LeaseClient for EtcdClientOps {
+    fn lease_grant(&self, ttl: i64) -> Result<i64, String> {
+        LeaseClient::lease_grant(self.client.as_ref(), ttl)
+    }
+
+    fn lease_keep_alive_ttl(&self, lease: i64) -> Result<i64, String> {
+        self.client.lease_keep_alive_ttl(lease)
+    }
+
+    fn lease_revoke(&self, lease: i64) -> Result<(), String> {
+        LeaseClient::lease_revoke(self.client.as_ref(), lease)
     }
 }
 
@@ -61,33 +76,6 @@ impl EtcdOps for EtcdClientOps {
                 Duration::from_secs(10),
             )
             .map(|outcome| outcome.created)
-            .map_err(|error| error.to_string())
-    }
-
-    fn lease_keep_alive_ttl(&self, lease: i64) -> Result<i64, String> {
-        match self.client.lease_keep_alive_once(lease) {
-            Ok(ttl) => Ok(ttl),
-            Err(tidb_pd_client::EtcdError::LeaseExpired) => Ok(0),
-            Err(error) => Err(error.to_string()),
-        }
-    }
-    fn lease_grant(&self, ttl_seconds: i64) -> Result<i64, String> {
-        self.client
-            .lease_grant(ttl_seconds)
-            .map(|(id, _ttl)| id)
-            .map_err(|error| error.to_string())
-    }
-
-    fn lease_keep_alive_once(&self, lease: i64) -> Result<(), String> {
-        self.client
-            .lease_keep_alive_once(lease)
-            .map(|_ttl| ())
-            .map_err(|error| error.to_string())
-    }
-
-    fn lease_revoke(&self, lease: i64) -> Result<(), String> {
-        self.client
-            .lease_revoke(lease)
             .map_err(|error| error.to_string())
     }
 
@@ -122,13 +110,9 @@ impl EtcdOps for EtcdClientOps {
             .map_err(|error| error.to_string())
     }
 
-    fn delete(&self, key: &str) -> Result<(), String> {
+    fn delete(&self, key: &str, timeout: Duration) -> Result<(), String> {
         self.client
-            .delete_with_retry(
-                key.as_bytes(),
-                KEY_OP_DEFAULT_RETRY_CNT,
-                KEY_OP_DEFAULT_TIMEOUT,
-            )
+            .delete_with_timeout(key.as_bytes(), timeout)
             .map_err(|error| error.to_string())
     }
 
@@ -276,15 +260,7 @@ impl EtcdWatchOps for EtcdClientOps {
         let canceled = Arc::clone(&stop);
         let on_response = move |response: &tidb_pd_client::WatchResponse| {
             if response.canceled {
-                let message = if response.cancel_reason.is_empty() {
-                    format!(
-                        "watch canceled at compact revision {}",
-                        response.compact_revision
-                    )
-                } else {
-                    response.cancel_reason.clone()
-                };
-                let _ = sender.send(Err(message));
+                let _ = sender.send(Err(response.cancel_error()));
                 return;
             }
             for event in &response.events {

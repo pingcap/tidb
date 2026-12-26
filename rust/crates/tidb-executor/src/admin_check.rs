@@ -178,6 +178,14 @@ fn check_record_and_index_in(
                     .origin_default_value(context.type_flags(), context.zone())
                     .map_err(decode)?;
             }
+            // A row outside a partial index's condition has no entry. Go checks
+            // a partial multi-valued index in its fast check
+            // (`check_table_mv_index.go`), which evaluates the condition; this
+            // record walk stands in for it.
+            if idx_meta.has_condition() && !table.index_condition_holds(index, &row, &zone).map_err(decode)? {
+                iterator.next().map_err(|error| AdminCheckError::Decode(error.to_string()))?;
+                continue;
+            }
             match table
                 .index_exist_for_check(store, index, &row, &handle, physical_id, context.zone())
                 .map_err(decode)?

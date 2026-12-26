@@ -29,6 +29,7 @@ tidb-spill-storage = { path = "../tidb-spill-storage" }
 tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 tidb-exeerrors = { path = "../tidb-exeerrors" }
 tidb-goruntime = { path = "../tidb-goruntime" }
+tidb-logutil = { path = "../tidb-logutil" }
 tidb-tracing = { path = "../tidb-tracing" }
 tidb-driver-error = { path = "../tidb-driver-error" }
 tidb-chunk = { path = "../tidb-chunk" }

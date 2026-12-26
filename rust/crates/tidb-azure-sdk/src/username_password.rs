@@ -266,10 +266,9 @@ impl UsernamePasswordCredential {
                         .await?;
                     let (grant, assertion) =
                         saml_assertion(std::str::from_utf8(&response).map_err(|_| failure())?)?;
-                    use base64::Engine;
                     (
                         grant.to_owned(),
-                        Some(base64::engine::general_purpose::STANDARD.encode(assertion)),
+                        Some(tidb_goruntime::go_base64::encode_to_string(assertion.as_ref())),
                     )
                 }
                 _ => return Err(failure()),
@@ -546,8 +545,7 @@ mod tests {
                     assert!(form["scope"].split_whitespace().any(|value| value == scope));
                 }
                 if self.federated {
-                    use base64::Engine;
-                    assert_eq!(base64::engine::general_purpose::STANDARD.decode(form["assertion"].as_bytes()).unwrap(),b"\n<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"fixture\">fixture</saml:Assertion>\n");
+                    assert_eq!(tidb_goruntime::go_base64::decode_string(form["assertion"].as_bytes()).unwrap(),b"\n<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"fixture\">fixture</saml:Assertion>\n");
                 }
                 if self.refresh {r#"{"access_token":"fixture-token","expires_in":1,"refresh_token":"fixture-refresh","token_type":"Bearer"}"#} else {r#"{"access_token":"fixture-token","expires_in":3600,"token_type":"Bearer"}"#}.to_owned()
             };

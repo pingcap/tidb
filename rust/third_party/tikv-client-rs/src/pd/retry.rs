@@ -97,6 +97,7 @@ pub trait RetryClientTrait {
         start_key: Vec<u8>,
         end_key: Vec<u8>,
         limit: usize,
+        _options: RegionScanOptions,
     ) -> Result<Vec<RegionWithLeader>> {
         let mut next: crate::Key = start_key.into();
         let end: crate::Key = end_key.into();
@@ -478,6 +479,10 @@ macro_rules! retry_core {
                     // Empty metadata belongs to RegionCache's BoPDRPC budget,
                     // not the transport's reconnect loop.
                     Err(error @ Error::RegionForKeyNotFound { .. }) => return Err(error),
+                    // PD's own answer: another leader would refuse as well.
+                    Err(error @ Error::StringError(_)) if !crate::pd::errs::is_leader_change(Some(&error)) => {
+                        return Err(error)
+                    }
                     Err(e) => last_err = Err(e),
                 }
 
@@ -533,6 +538,31 @@ macro_rules! retry {
             // wait for an RPC-duration cluster guard.
             request.await
         })
+    }};
+}
+
+/// One attempt of a PD call, as every pd-client method makes it: a failed call
+/// schedules a membership check (Go `respForErr`) and is the caller's to repeat.
+/// The calls that write go through it, since PD may have run the failed one.
+macro_rules! send_once {
+    ($self: ident, $tag: literal, |$cluster: ident| $call: expr) => {{
+        let stats = pd_stats($tag);
+        let request = {
+            let guard = $self.cluster.read().await;
+            let $cluster = &guard.0;
+            $call
+        };
+        let result = tokio::select! {
+            biased;
+            _ = $self.cancellation.cancelled() => Err(Error::ContextCanceled),
+            result = request => result,
+        };
+        if let Err(error) = &result {
+            if !matches!(error, Error::StringError(_)) || crate::pd::errs::is_leader_change(Some(error)) {
+                $self.reconnect.members_changed.notify_one();
+            }
+        }
+        stats.done(result)
     }};
 }
 
@@ -963,6 +993,13 @@ impl RetryClient<Cluster> {
                 let mut ticks =
                     crate::go::interval_at(tokio::time::Instant::now() + period, period);
                 ticks.set_missed_tick_behavior(crate::go::MissedTick::Skip);
+                // pd-client `updateMemberLoop`: a leader elected a moment after
+                // the wake-up is found by the next try, not the next wake-up.
+                let mut bo = super::backoff::Backoffer::new(
+                    super::tso::UPDATE_MEMBER_BACKOFF_BASE_TIME.as_nanos() as i64,
+                    super::tso::UPDATE_MEMBER_MAX_BACKOFF_TIME.as_nanos() as i64,
+                    super::tso::UPDATE_MEMBER_TIMEOUT.as_nanos() as i64,
+                );
                 loop {
                     tokio::select! {
                         _ = ticks.tick() => {},
@@ -971,10 +1008,13 @@ impl RetryClient<Cluster> {
                     let Some(cluster) = cluster.upgrade() else {
                         break;
                     };
-                    if let Err(error) =
-                        refresh_cluster(&cluster, &connection, &refresh, timeout, 0, None, false)
-                            .await
-                    {
+                    // This worker is dropped when the client closes.
+                    let updated = bo
+                        .exec(std::future::pending(), || {
+                            refresh_cluster(&cluster, &connection, &refresh, timeout, 0, None, false)
+                        })
+                        .await;
+                    if let Err(error) = updated {
                         let urls = cluster.read().await.0.service_urls();
                         log::warn!(
                             "sorted-urls":serde = urls,
@@ -1541,6 +1581,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
         start_key: Vec<u8>,
         end_key: Vec<u8>,
         limit: usize,
+        options: RegionScanOptions,
     ) -> Result<Vec<RegionWithLeader>> {
         retry_recording_pd_wait!(self, "scan_regions", |cluster| {
             cluster
@@ -1549,7 +1590,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
                     end_key.clone(),
                     limit,
                     self.timeout,
-                    true,
+                    options.allow_follower_handle,
                 )
                 .map(|result| result.and_then(regions_from_scan_response))
         })
@@ -1573,8 +1614,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
         split_keys: Vec<Vec<u8>>,
         retry_limit: u64,
     ) -> Result<pdpb::SplitRegionsResponse> {
-        retry!(self, "split_regions", |cluster| {
-            let split_keys = split_keys.clone();
+        send_once!(self, "split_regions", |cluster| {
             cluster.split_regions(split_keys, retry_limit, self.timeout)
         })
     }
@@ -1658,7 +1698,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
     }
 
     async fn set_external_timestamp(self: Arc<Self>, timestamp: u64) -> Result<()> {
-        retry!(self, "set_external_timestamp", |cluster| {
+        send_once!(self, "set_external_timestamp", |cluster| {
             cluster.set_external_timestamp(timestamp, self.timeout)
         })
     }
@@ -1674,7 +1714,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
     }
 
     async fn update_safepoint_value(self: Arc<Self>, safepoint: u64) -> Result<u64> {
-        retry!(self, "update_gc_safepoint", |cluster| {
+        send_once!(self, "update_gc_safepoint", |cluster| {
             cluster
                 .update_safepoint(safepoint, self.timeout)
                 .map(|result| result.map(|resp| resp.new_safe_point))
@@ -1686,7 +1726,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
         keyspace_id: u32,
         safe_point: u64,
     ) -> Result<u64> {
-        retry!(self, "update_gc_safe_point_v2", |cluster| {
+        send_once!(self, "update_gc_safe_point_v2", |cluster| {
             cluster
                 .update_gc_safe_point_v2(keyspace_id, safe_point, self.timeout)
                 .map(|result| result.map(|resp| resp.new_safe_point))
@@ -1699,7 +1739,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
         ttl: i64,
         safe_point: u64,
     ) -> Result<u64> {
-        retry!(self, "update_service_gc_safe_point", |cluster| {
+        send_once!(self, "update_service_gc_safe_point", |cluster| {
             cluster
                 .update_service_gc_safe_point(&service_id, ttl, safe_point, self.timeout)
                 .map(|result| result.map(|resp| resp.min_safe_point))
@@ -1713,7 +1753,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
         ttl: i64,
         safe_point: u64,
     ) -> Result<u64> {
-        retry!(self, "update_service_safe_point_v2", |cluster| {
+        send_once!(self, "update_service_safe_point_v2", |cluster| {
             cluster
                 .update_service_safe_point_v2(
                     keyspace_id,
@@ -1787,8 +1827,8 @@ impl RetryClientTrait for RetryClient<Cluster> {
         group: crate::proto::resource_manager::ResourceGroup,
         add: bool,
     ) -> Result<String> {
-        retry!(self, "put_resource_group", |cluster| {
-            cluster.put_resource_group(keyspace_id, group.clone(), add, self.timeout)
+        send_once!(self, "put_resource_group", |cluster| {
+            cluster.put_resource_group(keyspace_id, group, add, self.timeout)
         })
     }
 
@@ -1797,8 +1837,8 @@ impl RetryClientTrait for RetryClient<Cluster> {
         keyspace_id: u32,
         name: String,
     ) -> Result<String> {
-        retry!(self, "delete_resource_group", |cluster| {
-            cluster.delete_resource_group(keyspace_id, name.clone(), self.timeout)
+        send_once!(self, "delete_resource_group", |cluster| {
+            cluster.delete_resource_group(keyspace_id, name, self.timeout)
         })
     }
 
@@ -1899,7 +1939,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
         keyspace_id: u32,
         target: u64,
     ) -> Result<pdpb::AdvanceTxnSafePointResponse> {
-        retry!(self, "advance_txn_safe_point", |cluster| {
+        send_once!(self, "advance_txn_safe_point", |cluster| {
             cluster.advance_txn_safe_point(keyspace_id, target, self.timeout)
         })
     }
@@ -1909,7 +1949,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
         keyspace_id: u32,
         target: u64,
     ) -> Result<pdpb::AdvanceGcSafePointResponse> {
-        retry!(self, "advance_gc_safe_point", |cluster| {
+        send_once!(self, "advance_gc_safe_point", |cluster| {
             cluster.advance_gc_safe_point(keyspace_id, target, self.timeout)
         })
     }
@@ -1921,8 +1961,8 @@ impl RetryClientTrait for RetryClient<Cluster> {
         barrier_ts: u64,
         ttl_seconds: i64,
     ) -> Result<pdpb::SetGcBarrierResponse> {
-        retry!(self, "set_gc_barrier", |cluster| {
-            cluster.set_gc_barrier(keyspace_id, barrier_id.clone(), barrier_ts, ttl_seconds, self.timeout)
+        send_once!(self, "set_gc_barrier", |cluster| {
+            cluster.set_gc_barrier(keyspace_id, barrier_id, barrier_ts, ttl_seconds, self.timeout)
         })
     }
 
@@ -1931,8 +1971,8 @@ impl RetryClientTrait for RetryClient<Cluster> {
         keyspace_id: u32,
         barrier_id: String,
     ) -> Result<pdpb::DeleteGcBarrierResponse> {
-        retry!(self, "delete_gc_barrier", |cluster| {
-            cluster.delete_gc_barrier(keyspace_id, barrier_id.clone(), self.timeout)
+        send_once!(self, "delete_gc_barrier", |cluster| {
+            cluster.delete_gc_barrier(keyspace_id, barrier_id, self.timeout)
         })
     }
 
@@ -1941,8 +1981,8 @@ impl RetryClientTrait for RetryClient<Cluster> {
         region_ids: Vec<u64>,
         group: String,
     ) -> Result<pdpb::ScatterRegionResponse> {
-        retry!(self, "scatter_regions", |cluster| {
-            cluster.scatter_regions(region_ids.clone(), group.clone(), self.timeout)
+        send_once!(self, "scatter_regions", |cluster| {
+            cluster.scatter_regions(region_ids, group, self.timeout)
         })
     }
 
@@ -1950,13 +1990,13 @@ impl RetryClientTrait for RetryClient<Cluster> {
         self: Arc<Self>,
         region_ids: Vec<u64>,
     ) -> Result<pdpb::ScatterRegionResponse> {
-        retry!(self, "scatter_regions", |cluster| {
-            cluster.scatter_regions_skip_store_limit(region_ids.clone(), self.timeout)
+        send_once!(self, "scatter_regions", |cluster| {
+            cluster.scatter_regions_skip_store_limit(region_ids, self.timeout)
         })
     }
 
     async fn scatter_region(self: Arc<Self>, region_id: u64) -> Result<pdpb::ScatterRegionResponse> {
-        retry!(self, "scatter_region", |cluster| {
+        send_once!(self, "scatter_region", |cluster| {
             cluster.scatter_region(region_id, self.timeout)
         })
     }
@@ -2453,6 +2493,59 @@ mod test {
             lookup(client).await,
             Err(Error::RegionForKeyNotFound { .. })
         ));
+    }
+
+    /// pd-client sends every call once: PD's own refusal is the answer, and a
+    /// write that failed is not repeated.
+    #[tokio::test]
+    async fn a_refusal_and_a_failed_write_are_not_sent_again() {
+        struct Inner {
+            members_changed: tokio::sync::Notify,
+        }
+        struct MockClient {
+            cluster: RwLock<(AtomicUsize, Instant)>,
+            cancellation: Cancellation,
+            reconnect: Inner,
+        }
+        #[async_trait]
+        impl Reconnect for MockClient {
+            type Cl = ();
+            async fn reconnect(&self, _: u64) -> Result<()> {
+                Ok(())
+            }
+        }
+        async fn read(client: &MockClient, answer: fn() -> Error) -> Result<()> {
+            retry!(client, "test", |calls| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                ready(Err(answer()))
+            })
+        }
+        async fn write(client: &MockClient, answer: fn() -> Error) -> Result<()> {
+            send_once!(client, "test", |calls| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                ready(Err(answer()))
+            })
+        }
+        let client = MockClient {
+            cluster: RwLock::new((AtomicUsize::new(0), Instant::now())),
+            cancellation: Cancellation::default(),
+            reconnect: Inner { members_changed: tokio::sync::Notify::new() },
+        };
+        let refused = || Error::StringError("the group already exists".to_owned());
+        let moved = || Error::StringError("not leader".to_owned());
+        let lost = || Error::GrpcAPI(tonic::Status::unavailable("PD is restarting"));
+        let calls = || async { client.cluster.read().await.0.swap(0, Ordering::SeqCst) };
+        let checks_members = || futures::FutureExt::now_or_never(client.reconnect.members_changed.notified()).is_some();
+
+        assert_eq!(read(&client, refused).await.unwrap_err().to_string(), refused().to_string());
+        assert_eq!(calls().await, 1);
+        read(&client, moved).await.unwrap_err();
+        assert_eq!(calls().await, LEADER_CHANGE_RETRY);
+        for (answer, checked) in [(refused as fn() -> Error, false), (moved, true), (lost, true)] {
+            write(&client, answer).await.unwrap_err();
+            assert_eq!(calls().await, 1);
+            assert_eq!(checks_members(), checked);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

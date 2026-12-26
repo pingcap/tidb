@@ -1870,14 +1870,13 @@ fn test_wrap_with_cast_as_duration() {
 fn test_cast_duration_as_year_yields_the_current_year() {
     let source = FieldType::new(C::Duration);
     let value = Datum::Duration(MySqlDuration::new(12, 59, 59, 0, 0).expect("duration"));
-    let got = crate::cast::eval_cast(
-        &tidb_ast::CastType::Year,
-        value,
-        Some(&source),
-        &ClockCtx::default(),
-    )
-    .expect("CAST AS YEAR");
-    assert_eq!(got, Datum::Int(2020));
+    let ctx = ClockCtx::default();
+    let year = || i64::from(chrono::Datelike::year(&chrono::Utc::now().with_timezone(&crate::Columns::time_zone(&ctx))));
+    let before = year();
+    let got = crate::cast::eval_cast(&tidb_ast::CastType::Year, value, Some(&source), &ctx)
+        .expect("CAST AS YEAR");
+    // The statement clock is in 2020; Go reads the wall clock.
+    assert!(got == Datum::Int(before) || got == Datum::Int(year()), "{got:?}");
 }
 
 #[test]

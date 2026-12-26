@@ -129,6 +129,28 @@ fn a_kill_ends_the_request_in_flight() {
     }
 }
 
+/// Go `builtinSleepSig` in a query that reads a table answers the kill error;
+/// `buildIndexLookUpReader` is such a reader (`StmtCtx.IsReadOnly` readers
+/// mark the statement), as a table scan is.
+#[test]
+fn a_killed_sleep_over_an_index_lookup_answers_the_kill() {
+    let mut session = Session::new();
+    session.run("create table sleep_kill (a int, b int, key ia(a))").unwrap();
+    session.run("insert into sleep_kill values (1, 1), (2, 2)").unwrap();
+    for hint in ["use index()", "use index(ia)"] {
+        let command = session.begin_command();
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            command.cancel_with(tidb_sqlkiller::KillSignal::MaxExecTimeExceeded);
+            command
+        });
+        let result = session.run(&format!("select a, b, sleep(3) from sleep_kill {hint} where a > 0"));
+        drop(killer.join().unwrap());
+        let error = result.map(drop).unwrap_err().to_mysql_error();
+        assert_eq!(error.code, 3024, "{hint}: {}", error.message);
+    }
+}
+
 /// Go runs a statement's internal SQL under the statement's ctx, so a kill
 /// ends the internal request in flight as well: ANALYZE's approximate row
 /// count (`pdhelper.countTableRows`) reads the table with an internal

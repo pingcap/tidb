@@ -174,6 +174,26 @@ impl IsolationLevel {
     }
 }
 
+/// What a transaction asks of the stores it writes to: Go
+/// `txn.SetOption(kv.Priority, ...)` and `txn.SetDiskFullOpt(...)`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TxnWriteLevel {
+    /// Go `kv.Priority`.
+    pub priority: Priority,
+    /// Go `kvrpcpb.DiskFullOpt`: whether the writes may still land on a store
+    /// whose disk is almost full.
+    pub disk_full_opt: tikv_client::proto::kvrpcpb::DiskFullOpt,
+}
+
+impl TxnWriteLevel {
+    /// Go `meta.NewMutator`'s options: metadata goes first and is written
+    /// even when a disk is almost full.
+    pub const META_MUTATOR: Self = Self {
+        priority: Priority::High,
+        disk_full_opt: tikv_client::proto::kvrpcpb::DiskFullOpt::AllowedOnAlmostFull,
+    };
+}
+
 /// Transaction/request priority.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Priority(isize);

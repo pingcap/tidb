@@ -214,18 +214,33 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Go `encoding/json` of a `float64`: an integral value has no fraction.
 fn serialize_go_f64<S: serde::Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
     if !value.is_finite() {
         return Err(serde::ser::Error::custom(format!(
             "json: unsupported value: {value}"
         )));
     }
+    if value.fract() == 0.0 && value.abs() < 1e15 {
+        return serializer.serialize_i64(*value as i64);
+    }
     serializer.serialize_f64(*value)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Node, Status};
+    use super::{get_default_tune_factors, Node, Status, TtlTuneFactors, TuneFactors};
+
+    /// Go `TTLTuneFactors.String` over `encoding/json`, which prints 1.0 as 1.
+    #[test]
+    fn tune_factors_print_go_numbers() {
+        let mut factors = TtlTuneFactors { tune_factors: get_default_tune_factors(), ..Default::default() };
+        let text = factors.string();
+        assert!(text.ends_with(r#""amplify_factor":1}"#), "{text}");
+        assert_eq!(serde_json::from_str::<TtlTuneFactors>(&text).unwrap(), factors);
+        factors.tune_factors = TuneFactors { amplify_factor: 1.5 };
+        assert!(factors.string().ends_with(r#""amplify_factor":1.5}"#));
+    }
 
     /// Go `TestStatusPrint`.
     #[test]

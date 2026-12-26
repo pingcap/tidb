@@ -470,8 +470,9 @@ fn check_and_normalize_placement_policy<S: MetaSnapshot>(
                 .gen_with_stack_by_args(&[name.original().into()]),
         )));
     };
-    placement_policy_ref.write().id = policy.id;
-    Ok(Some(placement_policy_ref))
+    // A fresh copy: the reference may be shared with the cached metadata of the
+    // table that a CREATE TABLE ... LIKE copies.
+    Ok(Some(tidb_model::GoShared::new(tidb_model::PolicyRefInfo { id: policy.id, name })))
 }
 
 /// The statement's `PLACEMENT POLICY = name` option as Go's
@@ -579,41 +580,6 @@ fn partition_has_placement(partition: &PartitionInfo) -> bool {
         definitions
             .iter()
             .any(|definition| definition.placement_policy_ref.is_some())
-    })
-}
-
-/// Go `CheckPlacementPolicyNotInUseFromInfoSchema`: whether any table or
-/// partition still names this policy.
-fn policy_referenced(catalog: &SessionExtendedInfoSchema, policy: &CiString) -> bool {
-    catalog
-        .list_tables_with_special_attribute(placement_policy_attribute)
-        .into_iter()
-        .any(|(_, tables)| {
-        tables.into_iter().any(|table| {
-            let table = table.read();
-            if table
-                .placement_policy_ref
-                .as_ref()
-                .is_some_and(|reference| reference.read().name.lowercase() == policy.lowercase())
-            {
-                return true;
-            }
-            table.partition.as_ref().is_some_and(|partition| {
-                partition
-                    .read()
-                    .definitions
-                    .snapshot()
-                    .iter()
-                    .any(|definition| {
-                        definition
-                            .placement_policy_ref
-                            .as_ref()
-                            .is_some_and(|reference| {
-                                reference.read().name.lowercase() == policy.lowercase()
-                            })
-                    })
-            })
-        })
     })
 }
 
@@ -1596,9 +1562,12 @@ fn verify_no_overflow_shard_bits<S: MetaSnapshot>(
         None => 0,
     };
     let next_global = counter.wrapping_add(1);
-    const ROW_ID_BIT_LENGTH: u64 = 64;
-    let mask = ((1u64 << shard_row_id_bits) - 1) << (ROW_ID_BIT_LENGTH - shard_row_id_bits - 1);
-    if next_global & (mask as i64) > 0 {
+    if tidb_table::tables::overflow_shard_bits(
+        next_global,
+        shard_row_id_bits,
+        tidb_autoid::shard_id_format::ROW_ID_BIT_LENGTH,
+        true,
+    ) {
         return Err(coded_refusal(
             &tidb_autoid::autoid_errors::ERR_AUTOINC_READ_FAILED,
             format!(
@@ -2572,6 +2541,11 @@ pub struct DdlJobSchemaState {
     /// own schemas, which it reads from meta (`jobCtx.metaMut`). `None` reads
     /// the whole schema from the snapshot.
     pub info_cache: Option<std::sync::Arc<tidb_infoschema_issyncer::catalog_watch::InfoCache>>,
+    /// Go `stepOutcome.panicked` of the step that ran last: the job waits
+    /// before its next step, whether or not this one could be saved.
+    pub(crate) step_panicked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// When the step began, for Go's `DDLWorkerHistogram`.
+    pub(crate) step_started: std::time::Instant,
 }
 
 impl DdlJobSchemaState {
@@ -2588,6 +2562,8 @@ impl DdlJobSchemaState {
             keyspace: None,
             vardef: None,
             info_cache: None,
+            step_panicked: Default::default(),
+            step_started: std::time::Instant::now(),
         }
     }
 }
@@ -3040,7 +3016,12 @@ fn recover_schema_before_step<S: MetaSnapshot>(
             }
             Ok(_) => {}
             Err(tidb_ddl_systable::SystemTableManagerError::NotFound) => {}
-            Err(error) => return Err(DdlPlanError::Encode(error.to_string())),
+            Err(error) => {
+                tidb_ddl_logutil::ddl_logger()
+                    .with_fields(&[tidb_log::Field::new("jobID", tidb_log::Value::I64(ddl_job_id))])
+                    .warn("check MDL info failed", &[tidb_logutil::zap_error(&error)]);
+                return Err(DdlPlanError::Encode(error.to_string()));
+            }
         }
         Some(info)
     } else {
@@ -3078,6 +3059,21 @@ fn recover_schema_before_step<S: MetaSnapshot>(
         None
     };
     Ok((mdl_info, None))
+}
+
+/// Go `runOneJobStep`'s log line.
+fn log_run_one_job_step(job: &Job) {
+    if job.type_ != ActionType::ACTION_MULTI_SCHEMA_CHANGE {
+        tidb_ddl_logutil::ddl_logger()
+            .with_fields(&[tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id))])
+            .info("run one job step", &[tidb_log::Field::string("job", job.to_string())]);
+    }
+}
+
+/// Go `runOneJobStep`'s deferred `DDLWorkerHistogram` sample.
+fn observe_run_one_job_step(job: &Job, failed: bool, started: std::time::Instant) {
+    let result = if failed { "err" } else { "ok" };
+    tidb_metrics::ddl::observe_ddl_worker_operation("run_one_step", &job.type_.to_string(), result, started);
 }
 
 // All persisted actions share the queue, MDL recovery and history owner.
@@ -3165,9 +3161,6 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
                 }
                 _ => {}
             }
-            // Go master 6cc48a0c639: retired groups wait for delete-range GC,
-            // unless a serving TiDB cannot GC them.
-            crate::ddl_affinity::cleanup_retired_affinity_groups_for_mixed_cluster(&session.keyspace, &active.job);
         }
         // Go `finishDDLJob`'s `finishRecoverTable` / `finishRecoverSchema` /
         // `finishFlashbackCluster`.
@@ -3183,6 +3176,10 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
     // Go `transitOneJobStep`, before `runOneJobStep`.
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", &mut active.job);
 
+    // A step resumed after its reorganization logged itself when it began.
+    if schema_state.reorg.is_empty() {
+        log_run_one_job_step(&active.job);
+    }
     // Go processJobPausingRequest runs before action dispatch. The pause
     // signal is control flow, not an action error: keep the prior error and
     // undecoded raw args, and never publish a schema or move to history.
@@ -3205,6 +3202,7 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
             error_count: active.job.error_count,
         }));
     }
+    let entry_state = active.job.state;
     let cancelling = active.job.is_cancelling();
     let was_rollingback = active.job.is_rollingback();
     let previous_schema_version = active.job.last_schema_version;
@@ -3230,6 +3228,7 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
         }
     };
     *schema_state.worker.step_ctx.step_outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    schema_state.step_panicked.store(false, std::sync::atomic::Ordering::Relaxed);
     let outcome = recover_ddl_action(|| {
         // Go `runOneJobStep`: mock for run ddl job panic, under its recover.
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockPanicInRunDDLJob");
@@ -3345,7 +3344,7 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
             // Go's recovered runOneJobStep also skips LastSchemaVersion and
             // raw-argument publication after the panicking action call.
             active.job.last_schema_version = previous_schema_version;
-            count_ddl_action_panic(&mut active.job, load_error_count_limit);
+            count_for_panic(&mut active.job, entry_state, load_error_count_limit);
             job_control_step(&active.job)
         }
     };
@@ -3386,6 +3385,7 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
             outcome: explicit_outcome,
         },
     );
+    schema_state.step_panicked.store(outcome.panicked, std::sync::atomic::Ordering::Relaxed);
     if outcome.discard_writes {
         step.write = job_only_write(ddl_job_id, Vec::new());
         schema_state.worker.step_buffer.restore(schema_state.worker.step_start);
@@ -3410,6 +3410,7 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
         );
     }
     step.run_error = outcome.err;
+    observe_run_one_job_step(&active.job, step.run_error.is_some(), schema_state.step_started);
     // Go resets the action's transaction before handleJobDone on cancellation.
     // This also covers rollback handlers that cancel without a fresh error.
     // An outcome finalizes the job only when it says so.
@@ -3613,6 +3614,13 @@ fn finish_persisted_ddl_job(
             &[],
         )
         .map_err(DdlPlanError::from_mysql_error)?;
+    tidb_ddl_logutil::ddl_logger().info(
+        "finish DDL job",
+        &[
+            tidb_log::Field::new("jobID", tidb_log::Value::I64(active.job.id)),
+            tidb_log::Field::string("job", active.job.to_string()),
+        ],
+    );
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterFinishDDLJob", &mut active.job);
     add_history_ddl_job(session, start_ts, &mut active.job, encoded, &mut mutations)?;
     Ok(PersistedDdlJobStep {
@@ -5309,9 +5317,14 @@ fn count_ddl_action_error(job: &mut Job, error: &DdlPlanError, load_limit: &dyn 
 
 // Go worker.countForPanic is distinct from countForError: below the limit it
 // keeps the earlier error (including nil), and counts every panic just once.
-fn count_ddl_action_panic(job: &mut Job, load_limit: &dyn Fn() -> i64) {
-    job.state = if job.is_rollingback() && !rollingback::needs_schema_read_only_rollback(job) {
-        JobState::CANCELLED
+//
+// A job whose rollback is already saved goes on rolling back, so that one
+// panic does not leave a half-made schema object behind. A step that only
+// turned the job to its rollback in memory returns to its entry, and the job
+// is cancelled again.
+fn count_for_panic(job: &mut Job, entry_state: JobState, load_limit: &dyn Fn() -> i64) {
+    job.state = if entry_state == JobState::ROLLINGBACK {
+        JobState::ROLLINGBACK
     } else {
         JobState::CANCELLING
     };
@@ -5331,31 +5344,11 @@ fn count_ddl_action_panic(job: &mut Job, load_limit: &dyn Fn() -> i64) {
 // incomplete outputs before publishing a checkpoint. This is why asserting
 // unwind safety for the action's borrowed snapshot/buffer is sound.
 pub(crate) fn recover_ddl_action<T>(action: impl FnOnce() -> T) -> Result<T, ()> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(action)).map_err(|panic| {
-        tidb_metrics::panic::PANIC_TOTAL
-            .with_label_values(&["ddl-worker"])
-            .inc();
-        let message = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .unwrap_or("non-string panic payload");
-        // Go `tidbutil.Recover(metrics.LabelDDLWorker, fmt.Sprintf("%s
-        // runOneJobStep", w), ...)`. Rust runs jobs on no numbered worker,
-        // so `funcInfo` names the step without Go's `worker N, tp T` prefix.
-        tidb_logutil::bg_logger().error(
-            "panic in the recoverable goroutine",
-            &[
-                tidb_log::Field::new("label", tidb_log::Value::Str("ddl-worker".to_owned())),
-                tidb_log::Field::new("funcInfo", tidb_log::Value::Str("runOneJobStep".to_owned())),
-                tidb_log::Field::new("r", tidb_log::Value::Str(message.to_owned())),
-                tidb_log::Field::new(
-                    "stack",
-                    tidb_log::Value::Str(std::backtrace::Backtrace::force_capture().to_string()),
-                ),
-            ],
-        );
-    })
+    // Go `tidbutil.Recover(metrics.LabelDDLWorker, fmt.Sprintf("%s
+    // runOneJobStep", w), ...)`. Rust runs jobs on no numbered worker, so
+    // `funcInfo` names the step without Go's `worker N, tp T` prefix.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(action))
+        .map_err(|panic| tidb_util::misc::recover("ddl-worker", "runOneJobStep", panic))
 }
 
 fn record_ddl_plan_error(job: &mut Job, error: &DdlPlanError) {
@@ -5925,8 +5918,9 @@ fn check_exchange_partition(
         .map_err(DdlPlanError::from_mysql_error)
 }
 
-/// Go `checkTableDefCompatible`.
-fn check_table_def_compatible(partitioned: &TableInfo, standalone: &TableInfo) -> Result<(), DdlPlanError> {
+/// Go `checkExchangePartitionTableDefCompatible`: whether a partitioned table
+/// and a table without partitions can exchange a partition.
+fn check_exchange_partition_table_def_compatible(partitioned: &TableInfo, standalone: &TableInfo) -> Result<(), DdlPlanError> {
     if standalone.temp_table_type != tidb_model::TempTableType::NONE {
         return Err(exchange_refusal(
             &tidb_dbterror::ERR_PARTITION_EXCHANGE_TEMP_TABLE,
@@ -6010,6 +6004,8 @@ fn check_table_def_compatible(partitioned: &TableInfo, standalone: &TableInfo) -
         if source.tp != target.tp
             || source.unique != target.unique
             || source.primary != target.primary
+            // A partitioned table has no partial index.
+            || target.has_condition()
             || source.columns.len() != target.columns.len()
         {
             return Err(different_metadata());
@@ -6113,7 +6109,7 @@ fn add_history_ddl_job_2_table(
     job: &Job,
     encoded: &[u8],
 ) -> Result<(), tidb_terror::MysqlError> {
-    let quote = tidb_mysql::errors::go_quote_string;
+    let quote = |text: &str| tidb_go_strconv::quote_bytes(text.as_bytes());
     let sql = format!(
         "insert ignore into mysql.tidb_ddl_history(job_id, job_meta, db_name, table_name, schema_ids, table_ids, create_time) values ({}, {}, {}, {}, {}, {}, {})",
         job.id,
@@ -6183,7 +6179,7 @@ fn build_create_table_info(
     // Go `checkTTLInfoValid`'s foreign-key half, which reads the infoschema
     // the builder does not see.
     if info.ttl_info.is_some()
-        && !crate::foreign_key_build::get_table_referred_foreign_keys(catalog, schema, table)
+        && !catalog.get_table_referred_foreign_keys(schema, table)
             .is_empty()
     {
         let error = tidb_terror::MysqlError::from_terror(
@@ -6312,8 +6308,8 @@ pub(crate) fn handle_auto_inc_id<T: tidb_meta::transaction::MetaTransaction>(
     Ok(())
 }
 
-/// Go `checkModifyCharsetAndCollation` under `AlterTableCharsetAndCollate`,
-/// which rewords the indexed-collation refusal for the column.
+/// [`tidb_ddl_build::modify_column_type::check_modify_charset_and_collation`]
+/// as Go `AlterTableCharsetAndCollate` calls it, which rewords the indexed-collation refusal for the column.
 fn check_modify_charset_and_collation(
     to_charset: &str,
     to_collate: &str,
@@ -6504,7 +6500,7 @@ struct CreatedForeignKey {
     needs_index: bool,
 }
 
-/// Go `CreateForeignKey`: `name` is already settled, as `AlterTable` names
+/// The checks of Go `CreateForeignKey`: `name` is already settled, as `AlterTable` names
 /// an anonymous key `fk_{MaxForeignKeyID+n}` before any spec runs.
 fn create_foreign_key(
     catalog: &SessionExtendedInfoSchema,
@@ -6631,14 +6627,13 @@ fn build_index_info(
     Ok(added)
 }
 
-/// Gives a planned index its id and table, as Go's `checkAndBuildIndexInfo`
+/// Gives a planned index its id, as Go's `checkAndBuildIndexInfo`
 /// does (`AllocateIndexID`) with `setGlobalIndexVersion`. The key columns'
 /// flags wait for the public state (Go `AddIndexColumnFlag` and, for a
 /// primary key, `UpdateColsNull2NotNull`).
 fn allocate_added_index(info: &mut TableInfo, added: &mut IndexInfo) {
     info.max_index_id += 1;
     added.id = info.max_index_id;
-    added.table = info.name.clone();
     set_global_index_version(info, added);
 }
 

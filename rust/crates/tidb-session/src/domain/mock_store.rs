@@ -70,6 +70,24 @@ mod multi_keyspace;
 pub use multi_keyspace::MockTenant;
 
 impl MockStoreDomain {
+    /// Go `h.LoadNeededHistograms()`: one pass of the domain's asynchronous
+    /// statistics load.
+    ///
+    /// # Errors
+    ///
+    /// The storage read that failed.
+    pub fn load_needed_histograms(&self) -> Result<(), String> {
+        let factory = &self.stack.factory;
+        let pool = factory.advanced_sys_session_pool();
+        tidb_stats_handle_syncload::real_tikv_stats::load_needed_histograms(
+            &tidb_domain_core::sys_session::StatsPool { session_pool: Some(&pool) },
+            &crate::domain::real_tikv_node::schema_following::current_stats_targets(&factory.catalog)?,
+            &factory.stats,
+            &factory.load_workers(),
+        )
+        .map_err(|error| error.to_string())
+    }
+
     /// Boots a fresh store with Go testkit's settings: a 500ms schema lease
     /// (`vardef.SetSchemaLease(500 * time.Millisecond)`) and the bootstrap's
     /// passwordless `root`@`%`.
@@ -225,6 +243,9 @@ fn testkit_config() -> Result<NodeConfig, String> {
             config.store = tidb_config::store::StoreType("unistore".to_owned());
             config.port = 0;
             config.lease = "500ms".to_owned();
+            // Go `getServerInfo` reads the process's config, which a test edits.
+            config.status.status_port =
+                tidb_config::config_tree::config::get_global_config().status.status_port;
         },
         NodeOptions::default(),
     )

@@ -43,6 +43,8 @@ pub struct AddIndexReorg {
     pub schema_name: tidb_goruntime::GoString,
     /// Go `job.Query`, which the reorganization's workers attach to Top SQL.
     pub query: tidb_goruntime::GoString,
+    /// Go `job.Priority`, the priority of the reorganization's reads and writes.
+    pub priority: i64,
     /// What to do.
     pub stage: ReorgStageRequest,
     /// The table as the job sees it, the indexes being added among its own.
@@ -78,6 +80,8 @@ pub struct AddIndexReorg {
     /// The table's database, whose auto-ID counters a partition copy may
     /// draw a fresh `_tidb_rowid` from.
     pub schema_id: i64,
+    /// What the backfill's metrics read of the job.
+    pub metric: crate::backfill_metrics::JobMetricInfo,
 }
 
 /// Go `reorgPartitionDataAndIndex`'s phases, in order.
@@ -179,6 +183,21 @@ pub struct ReorgOutcome {
     pub warnings: Vec<(u16, String, i64)>,
     /// The result.
     pub result: ReorgResult,
+}
+
+impl ReorgOutcome {
+    /// What the job's row check found, if the owner ran one.
+    pub(super) fn checked(
+        outcome: Option<&Self>,
+        job_id: i64,
+    ) -> Option<Option<tidb_store_driver_error::pessimistic_lock_error::LockSqlError>> {
+        match outcome {
+            Some(Self { job_id: checked, result: ReorgResult::Checked(found), .. }) if *checked == job_id => {
+                Some(found.clone())
+            }
+            _ => None,
+        }
+    }
 }
 
 /// See [`ReorgOutcome`].
@@ -1381,6 +1400,9 @@ fn check_and_build_index_info(
         };
         build_index_info(info, &template, condition.as_ref(), arg.index_name.original())?
     };
+    if is_pk {
+        tidb_ddl_build::index::check_pk_columns(info, &added).map_err(DdlPlanError::Admission)?;
+    }
     // Go `checkTooManyIndexes(tblInfo.Indices)` once the new index is
     // appended, counted before the table is touched.
     tidb_ddl_build::table_info_build::check_too_many_indexes(info.indices.len() + 1).map_err(|error| {
@@ -2122,6 +2144,7 @@ pub(super) fn do_reorg_work_for_create_index(
             job_id: active.job.id,
             schema_name: active.job.schema_name.clone(),
             query: active.job.query.clone(),
+            priority: active.job.priority,
             stage,
             table: Box::new(info.clone_like_go()),
             index_ids: indexes.iter().map(|index| index.read().id).collect(),
@@ -2136,6 +2159,7 @@ pub(super) fn do_reorg_work_for_create_index(
             clean_up_global_index: false,
             partition_phase: None,
             schema_id: active.job.schema_id,
+            metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
         };
     // Go `runReorgJobAndHandleErr`'s entry, with the job's index infos.
     let mut all_index_infos: Vec<IndexInfo> = indexes.iter().map(|index| index.read().clone()).collect();
@@ -2567,16 +2591,22 @@ pub(super) fn rollingback_add_index(
     })
 }
 
-/// Go `getDDLReorgHandle`: the job's `mysql.tidb_ddl_reorg` row, selected on
-/// the step's session.
+/// Go `getReorgInfo`'s `rh.GetDDLReorgHandle`: the job's
+/// `mysql.tidb_ddl_reorg` row, selected on the step's session. A job without
+/// one takes a new snapshot in its next step.
 pub(super) fn get_ddl_reorg_handle(
     txn: &mut JobTxn<'_>,
-    active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<ReorgHandle, DdlPlanError> {
-    find_ddl_reorg_handle(txn, active)?.ok_or_else(|| {
-        // Go `meta.ErrDDLReorgElementNotExist`.
-        DdlPlanError::Encode(format!("DDL job {} has no reorg handle", active.job.id))
-    })
+    if let Some(handle) = find_ddl_reorg_handle(txn, active)? {
+        return Ok(handle);
+    }
+    active.job.snapshot_version = 0;
+    tidb_ddl_logutil::ddl_logger().warn(
+        "get reorg info, the element does not exist",
+        &[tidb_log::Field::new("job", tidb_log::Value::Str(active.job.to_string()))],
+    );
+    Err(DdlPlanError::Source(tidb_meta::meta_errors::ERR_DDL_REORG_ELEMENT_NOT_EXIST.gen_with_stack_by_args(&[])))
 }
 
 /// Go `GetDDLReorgHandle` with `meta.ErrDDLReorgElementNotExist` as `None`.

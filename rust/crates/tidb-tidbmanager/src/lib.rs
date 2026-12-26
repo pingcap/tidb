@@ -57,7 +57,10 @@ pub fn new_client(
 ) -> Box<dyn Client> {
     let (scheme, builder) = match tls {
         Some(builder) => ("https://", builder),
-        None => ("http://", reqwest::blocking::Client::builder()),
+        None => (
+            "http://",
+            tidb_go_httpproxy::default_transport_client_builder().expect("the environment's proxy"),
+        ),
     };
     Box::new(ManagerClient {
         http_client: builder.timeout(DEFAULT_TIMEOUT).build().expect("the manager HTTP client"),

@@ -33,43 +33,17 @@ use tidb_goruntime::sync::{Condvar, Mutex};
 use tidb_goruntime::proc::JoinHandle;
 use std::time::Duration;
 
-use tidb_privilege::cluster_privilege_load::ClusterPrivileges;
 #[cfg(test)]
-use tidb_privilege::load::cluster_image_from_registry;
+use tidb_privilege::{
+    cluster_privilege_load::ClusterPrivileges,
+    load::{cluster_image_from_registry, registry_from_cluster},
+};
 use tidb_privilege::cluster_privilege_load::{PrivilegeTableRows, PrivilegeTables};
 use tidb_stats_handle_storage::stats_read_writer::StatsSessionPool;
 use tidb_syssession::mysql_system_tables::{SystemTableError, SystemTableView};
 
 use tidb_privilege::PrivilegeRegistry;
 
-
-use tidb_privilege::load::registry_from_cluster;
-
-/// The cluster rows a registry built by [`registry_from_cluster`] would not
-/// carry, as sentences.
-///
-/// A node that writes its account table BACK into `mysql.*` writes what the
-/// registry holds, so anything the load dropped would be dropped from the
-/// cluster too. That is a silent privilege loss, and the only safe answer is
-/// to refuse the write: this reports every reason to, and an empty answer is
-/// the licence to proceed.
-#[must_use]
-pub fn unwritable_account_rows(loaded: &ClusterPrivileges) -> Vec<String> {
-    let reasons: Vec<String> = registry_from_cluster(loaded)
-        .skipped
-        .into_iter()
-        .map(|grant| {
-            format!(
-                "{} grants {} to {}, which this node does not model",
-                grant.source, grant.privilege, grant.account
-            )
-        })
-        .collect();
-    reasons
-}
-
-/// Creates one account row, preserving the distinction Go encodes in
-/// `Account_locked`: a locked, passwordless row IS a role.
 /// Keeps a node's live [`PrivilegeRegistry`] following the cluster's own
 /// `mysql.*` on a cadence, so a `GRANT`/`CREATE USER`/`DROP USER` a Go node
 /// commits reaches this node without a restart.
@@ -203,9 +177,17 @@ pub fn priv_reload_event(registry: &PrivilegeRegistry, event: &PrivilegeEvent) -
 pub struct SysSessionPrivilegeLoader {
     /// The domain's system sessions.
     pub session_pool: Arc<crate::sys_session::DomainSysSessionPool>,
+    /// Go `Handle.globalVars`.
+    pub global_vars: tidb_domain::global_sysvars::GlobalSysvars,
 }
 
 impl tidb_privilege::PrivilegeLoader for SysSessionPrivilegeLoader {
+    fn default_auth_plugin(&self) -> String {
+        self.global_vars
+            .get("default_authentication_plugin")
+            .unwrap_or_default()
+    }
+
     fn with_tables(
         &self,
         load: &mut dyn FnMut(&mut dyn PrivilegeTables) -> Result<(), SystemTableError>,
@@ -340,7 +322,7 @@ impl PrivilegeReloader {
         let worker_signal = Arc::clone(&signal);
         let worker_stats = Arc::clone(&stats);
         let worker = tidb_worker_stack::sql_worker_thread("privilege-reloader")
-            .spawn(move || {
+            .spawn(tidb_util::misc::recovered("domain", "loadPrivilegeInLoop", move || {
                 let (lock, condvar) = &*worker_signal;
                 loop {
                     // Waiting on the condvar rather than sleeping is what
@@ -379,7 +361,7 @@ impl PrivilegeReloader {
                     }
                     run_one_privilege_reload_pass(&event, reload.as_mut(), &worker_stats);
                 }
-            })
+            }))
             .map_err(PrivilegeReloadError::Spawn)?;
         Ok(Self {
             signal,
@@ -443,7 +425,11 @@ fn run_one_privilege_reload_pass(
     stats: &PrivilegeReloadCounters,
 ) {
     stats.passes.fetch_add(1, Ordering::AcqRel);
-    match reload(event) {
+    let reloaded = reload(event);
+    tidb_metrics::domain::LOAD_PRIVILEGE_COUNTER
+        .with_label_values(&[tidb_metrics::ret_label(&reloaded)])
+        .inc();
+    match reloaded {
         Ok(()) => {
             stats.reloads.fetch_add(1, Ordering::AcqRel);
         }
@@ -804,7 +790,7 @@ mod tests {
         assert!(built
             .registry
             .has_global_priv("", "localhost", tidb_mysql::SelectPriv));
-        assert!(unwritable_account_rows(&loaded).is_empty());
+        assert!(built.skipped.is_empty());
         assert_eq!(cluster_image_from_registry(&built.registry), loaded);
     }
 
@@ -855,7 +841,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dynamic_privilege_this_node_does_not_model_is_named_rather_than_dropped() {
+    fn a_dynamic_privilege_no_plugin_registers_is_kept() {
         let loaded = ClusterPrivileges {
             users: vec![user("bridge", "%", "", false, Vec::new())],
             dynamic_grants: vec![
@@ -878,9 +864,11 @@ mod tests {
         assert!(built
             .registry
             .request_dynamic_verification("bridge", "%", "SYSTEM_VARIABLES_ADMIN", false));
-        assert_eq!(built.skipped.len(), 1);
-        assert_eq!(built.skipped[0].privilege, "NOT_A_REAL_PRIVILEGE");
-        assert_eq!(built.skipped[0].account, "'bridge'@'%'");
+        assert!(built.skipped.is_empty());
+        // Go `showGrants` prints it, although no statement can grant it.
+        assert!(built
+            .registry
+            .has_explicitly_granted_dynamic_privilege("bridge", "%", "NOT_A_REAL_PRIVILEGE", false));
     }
 
     #[test]

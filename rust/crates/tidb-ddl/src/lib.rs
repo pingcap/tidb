@@ -43,9 +43,11 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+pub mod backfill_metrics;
 mod cluster_bdr;
 /// Go `pkg/ddl/index.go` distributed-task control.
 pub mod index;
+pub mod index_cop;
 pub mod reorg_util;
 pub mod stat;
 pub mod ddl_history;
@@ -64,8 +66,8 @@ pub mod ddl_delete_range;
 pub mod ddl_job_scheduler;
 pub mod ddl_reorg_table;
 pub mod foreign_key_build;
-pub mod placement_delivery;
 pub mod real_tikv_ddl;
+pub mod placement_delivery;
 pub mod tiflash_replica_manager;
 pub mod embedded_store;
 pub mod etcd_ops;
@@ -192,10 +194,7 @@ pub(crate) fn delay_for_async_commit() {
     let duration = config.tikv_client.async_commit.safe_window + config.tikv_client.async_commit.allowed_clock_drift;
     tidb_ddl_logutil::ddl_logger().info(
         "sleep before DDL finishes to make async commit and 1PC safe",
-        &[tidb_log::Field::new(
-            "duration",
-            tidb_log::Value::Duration(i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX)),
-        )],
+        &[tidb_log::Field::duration("duration", duration)],
     );
     tidb_goruntime::proc::sleep(duration);
 }

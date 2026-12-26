@@ -622,7 +622,7 @@ impl DistSqlStats {
             record_execution_summaries_for_tiflash_tasks(&**coll, summaries, store_type, plan_ids);
             // Report MPP cross AZ network traffic bytes to the resource
             // control manager.
-            let inter_zone_bytes = coll.get_stmt_cop_runtime_stats().tiflash_network_stats.map_or(0, |stats| {
+            let inter_zone_bytes = coll.get_stmt_cop_runtime_stats().tiflash_network_stats.get().map_or(0, |stats| {
                 stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_inter_zone_traffic_bytes()
             });
             if let Some(controller) = self.resource_controller.as_ref().filter(|_| inter_zone_bytes > 0) {

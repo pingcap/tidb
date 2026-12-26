@@ -112,13 +112,13 @@ impl FieldTypeBuilder {
     }
 
     /// Replaces the character-set spelling.
-    pub fn charset_set(mut self, charset: impl AsRef<str>) -> Self {
+    pub fn charset_set(mut self, charset: impl Into<tidb_charset::CharsetName>) -> Self {
         self.field_type = self.field_type.with_charset_name(charset);
         self
     }
 
     /// Replaces the collation spelling.
-    pub fn collation_set(mut self, collation: impl AsRef<str>) -> Self {
+    pub fn collation_set(mut self, collation: impl Into<tidb_charset::CharsetName>) -> Self {
         self.field_type = self.field_type.with_collation_name(collation);
         self
     }

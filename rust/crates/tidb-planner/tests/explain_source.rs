@@ -13,8 +13,9 @@
 use tidb_ast::{DmlStmt, Stmt};
 use tidb_planner_core_access::{AccessObject, IndexAccess, ScanAccessObject};
 use tidb_planner::explain::{
-    new_line_fields_info, Explain, ExplainContext, ExplainFormat, ExplainOperator, ExplainTask,
+    new_line_fields_info, Explain, ExplainContext, ExplainOperator, ExplainTask,
 };
+use tidb_sessionctx::explain_format::ExplainFormat;
 
 #[test]
 fn explain_format_schema_and_context_leaf() {
@@ -30,6 +31,7 @@ fn explain_format_schema_and_context_leaf() {
         ("cost_trace", 7),
         ("plan_cache", 5),
         ("plan_tree", 4),
+        ("vars", 4),
     ];
     for (written, field_count) in cases {
         let format = ExplainFormat::parse(written).expect("valid Go format spelling");
@@ -56,10 +58,10 @@ fn plan_tree_renderer_leaf() {
     let mut build = ExplainOperator::new("IndexRangeScan", 2)
         .with_task(task.clone())
         .with_access_object(AccessObject::Scan(ScanAccessObject {
-            table: "t".to_owned(),
+            table: "t".into(),
             indexes: vec![IndexAccess {
-                name: "idx".to_owned(),
-                cols: vec!["a".to_owned()],
+                name: "idx".into(),
+                cols: vec!["a".into()],
                 is_clustered_index: false,
             }],
             ..ScanAccessObject::default()
@@ -70,7 +72,7 @@ fn plan_tree_renderer_leaf() {
     let mut probe = ExplainOperator::new("TableRowIDScan", 3)
         .with_task(task)
         .with_access_object(AccessObject::Scan(ScanAccessObject {
-            table: "t".to_owned(),
+            table: "t".into(),
             ..ScanAccessObject::default()
         }))
         .with_operator_info("keep order:false, stats:pseudo");

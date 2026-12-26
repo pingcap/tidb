@@ -261,7 +261,7 @@ fn string_field(out: &mut String, name: &str, value: &str) {
 fn string_field_present(out: &mut String, name: &str, value: &str) {
     out.push_str(name);
     out.push(':');
-    quote_bytes(out, value.as_bytes());
+    write_string(out, value.as_bytes());
     out.push(' ');
 }
 
@@ -271,7 +271,7 @@ fn bytes_field(out: &mut String, name: &str, value: &[u8]) {
     }
     out.push_str(name);
     out.push(':');
-    quote_bytes(out, value);
+    write_string(out, value);
     out.push(' ');
 }
 
@@ -299,7 +299,9 @@ fn enum_field(out: &mut String, name: &str, value: i32, enum_name: fn(i32) -> St
     let _ = write!(out, "{name}:{value}{value} ");
 }
 
-fn quote_bytes(out: &mut String, value: &[u8]) {
+/// gogo/protobuf `writeString` (text.go): C-style escapes, octal for the
+/// bytes that do not print.
+pub fn write_string(out: &mut String, value: &[u8]) {
     out.push('"');
     for &byte in value {
         match byte {

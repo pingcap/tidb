@@ -8,7 +8,7 @@
 
 use tikv_client::{pd_http, request::ApiV2Codec};
 
-use crate::tiflash_manager::{make_rule_id, table_region_range};
+use crate::tiflash_manager::{make_rule_id, tiflash_region_range};
 
 /// Go `codec.GetKeyspaceID()`: the null keyspace of an API-V1 store.
 #[must_use]
@@ -53,7 +53,7 @@ pub fn region_range(codec: Option<&ApiV2Codec>, table_id: i64) -> (Vec<u8>, Vec<
             &tidb_tablecodec::table_key::gen_table_record_prefix(table_id),
             &tidb_tablecodec::table_key::encode_table_prefix(table_id + 1),
         ),
-        None => table_region_range(table_id),
+        None => tiflash_region_range(tikv_client::request::Keyspace::Disable, table_id),
     }
 }
 
@@ -89,7 +89,7 @@ mod tests {
         let (start_a, end_a) = region_range(Some(&a), 100);
         let (start_b, end_b) = region_range(Some(&b), 100);
         assert!(start_a < end_a && end_a < start_b && start_b < end_b);
-        assert_eq!(region_range(None, 100), table_region_range(100));
+        assert_eq!(region_range(None, 100), tiflash_region_range(tikv_client::request::Keyspace::Disable, 100));
         assert_eq!((keyspace_id(Some(&b)), keyspace_id(None)), (2, tikv_client::tikv::NULLSPACE_ID));
     }
 

@@ -908,21 +908,46 @@ fn source_serialize_keys_modes_and_nulls() {
 }
 
 #[test]
-fn source_serialize_keys_marks_type_null_columns_as_null() {
-    // A TypeNull chunk has no payload.  Keep a non-NULL placeholder datum in
-    // the row to model the typed-column path: Go's codec uses the field type
-    // itself to call canSkip, so this row must not remain an empty valid key.
-    let rows = vec![vec![Datum::new_bytes_datum(Vec::new())]];
-    let (keys, nulls) = serialize_keys(
-        &rows,
-        &[0],
-        &[FieldType::new(FieldTypeCode::Null)],
-        &[SerializeMode::Normal],
-        None,
-    )
+fn source_type_null_columns_follow_their_cells() {
+    // Go `SerializeKeys` runs `canSkip` per cell: only a NULL cell marks its
+    // row, and another cell is a valid key without bytes.
+    let null_type = FieldType::new(FieldTypeCode::Null);
+    let cell = Datum::new_bytes_datum(Vec::new());
+    let rows = vec![vec![cell.clone()], vec![Datum::Null]];
+    let (keys, nulls) =
+        serialize_keys(&rows, &[0], std::slice::from_ref(&null_type), &[SerializeMode::Normal], None).unwrap();
+    assert_eq!(keys, vec![Vec::<u8>::new(); 2]);
+    assert_eq!(nulls, [false, true]);
+
+    let mut columnar = tidb_codec::SerializedJoinKeys::default();
+    let chunk = {
+        let mut chunk = tidb_chunk::chunk::Chunk::new(std::slice::from_ref(&null_type), 2, 2);
+        chunk.append_datum(0, &cell);
+        chunk.append_datum(0, &Datum::Null);
+        chunk
+    };
+    let mut nulls = Vec::new();
+    tidb_codec::JoinKeyColumns {
+        indices: vec![0],
+        types: vec![null_type.clone()],
+        modes: vec![SerializeMode::Normal],
+    }
+    .serialize(&chunk, &[0, 1], None, &mut nulls, &mut columnar)
     .unwrap();
-    assert_eq!(keys, vec![Vec::<u8>::new()]);
-    assert_eq!(nulls, [true]);
+    assert!(columnar[0].is_empty());
+    assert_eq!(nulls, [false, true]);
+    assert_eq!(columnar.active_rows(), [(0, 0)]);
+
+    // Go `EncodeHashChunkRowIdx` has no arm for the type, and
+    // `HashChunkSelected` takes every row of it as NULL.
+    assert_eq!(encode_hash_datum(&Datum::Null, &null_type).unwrap().1, Vec::<u8>::new());
+    assert_eq!(
+        encode_hash_datum(&cell, &null_type).unwrap_err().to_string(),
+        "unsupport column type for encode 6"
+    );
+    let (hashed, nulls) = hash_column(&rows, &null_type, 0, None, false).unwrap();
+    assert_eq!(hashed[0], hashed[1]);
+    assert_eq!(nulls, [true, true]);
 }
 
 #[test]

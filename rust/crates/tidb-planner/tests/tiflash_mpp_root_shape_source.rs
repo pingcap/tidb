@@ -40,7 +40,7 @@ fn mpp_reader_over_sender(sender_id: i32) -> PhysicalTableReader {
     sender_base.set_children(vec![scan]);
     PhysicalTableReader {
         base: BasePhysicalPlan::with_id(5, "TableReader", 0),
-        table_plan: Some(Box::new(PhysicalPlan::ExchangeSender(
+        table_plan: Some(PhysicalPlan::ExchangeSender(
             tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalExchangeSender {
                 base: sender_base,
                 exchange_type: ExchangeType::PassThrough,
@@ -49,7 +49,7 @@ fn mpp_reader_over_sender(sender_id: i32) -> PhysicalTableReader {
                 target_tasks: Vec::new(),
                 tasks: Vec::new(),
             }),
-        ))),
+        )),
         store_type: StoreType::TiFlash,
         is_common_handle: false,
         read_req_type: ReadReqType::Mpp,
@@ -73,7 +73,7 @@ fn mpp_reader_explain_carries_the_newest_mpp_version_and_the_sender() {
 #[test]
 fn passthrough_sender_explain_matches_go() {
     let reader = mpp_reader_over_sender(9);
-    let Some(PhysicalPlan::ExchangeSender(sender)) = reader.table_plan.as_deref() else {
+    let Some(PhysicalPlan::ExchangeSender(sender)) = reader.table_plan.as_ref() else {
         panic!("the sender hangs off TablePlan");
     };
     assert_eq!(sender.explain_info(&tidb_exprctx::NoColumns, false), "ExchangeType: PassThrough");

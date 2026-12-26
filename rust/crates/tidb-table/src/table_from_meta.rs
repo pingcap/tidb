@@ -251,8 +251,8 @@ impl tidb_autoid::AutoIdStore for UnavailableAutoIdStore {
     }
 
     fn next_global(&self) -> Result<u64, tidb_autoid::AutoIdStoreError> {
-        Err(tidb_autoid::AutoIdStoreError(
-            "the table has no auto-id counter home".to_owned(),
+        Err(tidb_autoid::AutoIdStoreError::new(
+            "the table has no auto-id counter home",
         ))
     }
 
@@ -279,10 +279,9 @@ impl tidb_autoid::AutoIdStore for UnavailableAutoIdStore {
 }
 
 fn unavailable_counter() -> tidb_autoid::AutoIdStoreError {
-    tidb_autoid::AutoIdStoreError(
+    tidb_autoid::AutoIdStoreError::new(
         "this table was built to walk its stored rows, not to insert, so its \
-         auto-increment counter was never given a home"
-            .to_owned(),
+         auto-increment counter was never given a home",
     )
 }
 
@@ -768,7 +767,7 @@ fn table_from_meta_impl(
             let Ok(nonpublic) = kv_index(&shared, kv_table.deletable_columns()) else {
                 continue;
             };
-            kv_table.add_nonpublic_index(nonpublic, index.state, index.backfill_state);
+            kv_table.add_nonpublic_index(nonpublic);
             if index.has_condition() {
                 let condition = index.condition_expr().map_err(|error| {
                     format!(

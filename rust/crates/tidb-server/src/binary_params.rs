@@ -149,46 +149,9 @@ fn take_binary_param_value(
 /// for `utf8mb4`/`utf8` it is the identity, and for a legacy charset such as
 /// `gbk` the parameter's bytes are decoded to UTF-8 here, before any value
 /// reaches the expression layer.
-pub fn parse_binary_params(
-    param_count: usize,
-    bound_params: &[Option<&[u8]>],
-    null_bitmap: &[u8],
-    param_types: &[u8],
-    param_values: &[u8],
-    input_charset: &str,
-) -> Result<Vec<BinaryParam>, BinaryParamError> {
-    split_binary_params(
-        param_count,
-        bound_params.iter().map(|bound| bound.map(Cow::Borrowed)),
-        null_bitmap,
-        param_types,
-        param_values,
-        input_charset,
-        Cow::into_owned,
-    )
-}
-
-/// Splits parameters while borrowing values that need no charset conversion.
-pub fn parse_binary_params_refs<'a>(
-    param_count: usize,
-    bound_params: &[Option<&'a [u8]>],
-    null_bitmap: &[u8],
-    param_types: &[u8],
-    param_values: &'a [u8],
-    input_charset: &str,
-) -> Result<Vec<BinaryParam<Cow<'a, [u8]>>>, BinaryParamError> {
-    split_binary_params(
-        param_count,
-        bound_params.iter().map(|bound| bound.map(Cow::Borrowed)),
-        null_bitmap,
-        param_types,
-        param_values,
-        input_charset,
-        std::convert::identity,
-    )
-}
-
-pub(crate) fn split_binary_params<'a, B>(
+/// `materialize` receives each value, borrowed when it needs no charset
+/// conversion.
+pub fn parse_binary_params<'a, B>(
     param_count: usize,
     mut bound_params: impl Iterator<Item = Option<Cow<'a, [u8]>>>,
     null_bitmap: &[u8],

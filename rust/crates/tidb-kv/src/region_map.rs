@@ -105,6 +105,12 @@ pub trait RegionStore: Send + Sync + std::fmt::Debug {
         tikv_client::request::Keyspace::Disable
     }
 
+    /// Go `GetStore().GetCodec().GetKeyspaceMeta()`; `None` for a store
+    /// without a keyspace.
+    fn keyspace_meta(&self) -> Option<&tikv_client::proto::keyspacepb::KeyspaceMeta> {
+        None
+    }
+
     /// client-go `SplitRegions(keys, scatter, tableID)`: the ids of the
     /// regions the split produced -- one per region it created, as client-go
     /// drops each response's last region -- and the error that stopped it

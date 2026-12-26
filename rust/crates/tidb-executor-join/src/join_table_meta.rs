@@ -57,6 +57,8 @@ pub enum ColumnType {
     Set,
     /// JSON value.
     Json,
+    /// Vector value, carried as a variable-length column.
+    VectorFloat32,
     /// Bit is unsigned but never inlineable in the source.
     Bit,
 }
@@ -120,7 +122,12 @@ impl ColumnType {
                 is_integer: false,
                 is_unsigned: false,
             },
-            Self::String | Self::Decimal | Self::Enum | Self::Set | Self::Json => KeyProperty {
+            Self::String
+            | Self::Decimal
+            | Self::Enum
+            | Self::Set
+            | Self::Json
+            | Self::VectorFloat32 => KeyProperty {
                 can_be_inlined: false,
                 key_length: None,
                 is_integer: false,
@@ -149,7 +156,8 @@ impl ColumnType {
             | Self::Decimal
             | Self::Enum
             | Self::Set
-            | Self::Json => None,
+            | Self::Json
+            | Self::VectorFloat32 => None,
             _ => Some(8),
         }
     }

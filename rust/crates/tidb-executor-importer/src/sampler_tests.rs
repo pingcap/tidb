@@ -10,7 +10,6 @@
 //! most three files every file is sampled, so Go's random order does not
 //! change the sums.
 
-use base64::Engine as _;
 use serde_json::Value;
 use tidb_gocontext::Context;
 use tidb_lightning_mydump::{Compression, SourceFileMeta, SourceType};
@@ -40,7 +39,7 @@ fn sampled_kv_sizes_match_go() {
         let dir = tempfile::tempdir().unwrap();
         for f in rec["files"].as_array().unwrap() {
             let fname = f["name"].as_str().unwrap();
-            let data = base64::engine::general_purpose::STANDARD.decode(f["data"].as_str().unwrap()).unwrap();
+            let data = tidb_goruntime::go_base64::decode_string(f["data"].as_str().unwrap().as_bytes()).unwrap();
             std::fs::write(dir.path().join(fname), &data).unwrap();
             ctrl.data_files.push(SourceFileMeta {
                 path: fname.to_owned(),

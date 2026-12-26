@@ -37,14 +37,14 @@ pub enum VisitAuthError {
         /// The command the message names (`SELECT`, `SELECT with locking clause`).
         command: &'static str,
         /// The table name as Go prints it (`TableInfo.Name.L`).
-        table: String,
+        table: tidb_ast::Name,
     },
     /// `plannererrors.ErrViewNoExplain`.
     ViewNoExplain,
     /// `plannererrors.ErrDBaccessDenied` (1044) for the database named.
     DbAccessDenied {
         /// The database as Go prints it.
-        database: String,
+        database: tidb_ast::Name,
     },
     /// `plannererrors.ErrSpecificAccessDenied` (1227) naming the privilege.
     SpecificAccessDenied {
@@ -63,11 +63,11 @@ pub struct VisitInfo {
     /// asks for `DELETE|UPDATE|LOCK TABLES` and is satisfied by any one).
     pub privilege: PrivilegeType,
     /// Lowercased schema.
-    pub database: String,
+    pub database: tidb_ast::Name,
     /// Lowercased table.
-    pub table: String,
+    pub table: tidb_ast::Name,
     /// Column, empty for the table scope.
-    pub column: String,
+    pub column: tidb_ast::Name,
     /// Go's `authErr`.
     pub error: VisitAuthError,
     /// Go `dynamicPrivs`: any one of them passes the check.

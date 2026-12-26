@@ -269,6 +269,45 @@ pub fn qualify_error<S: GeneratedColumnSlot>(
     }
 }
 
+/// Go `FillVirtualColumnValue`: each virtual column of `req` computed from its
+/// generating expression and cast to the column's type. `column_info` is Go's
+/// `colInfos[idx]`.
+///
+/// # Errors
+/// A generating expression or the cast of its value fails.
+pub fn fill_virtual_column_value<'c>(
+    virtual_ret_types: &[FieldType],
+    virtual_column_index: &[usize],
+    expr_columns: &[tidb_expr::column::Column],
+    column_info: impl Fn(usize) -> &'c tidb_model::GoShared<tidb_model::ColumnInfo>,
+    ctx: &dyn tidb_tblctx::MutateContext,
+    req: &mut tidb_chunk::chunk::Chunk,
+) -> Result<(), crate::column::CastError> {
+    if virtual_column_index.is_empty() {
+        return Ok(());
+    }
+    let mut virtual_columns = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(virtual_ret_types, req.capacity());
+    let flags = tidb_exprctx::Columns::type_flags(ctx);
+    for (i, &idx) in virtual_column_index.iter().enumerate() {
+        let virtual_expr = expr_columns[idx]
+            .virtual_expr
+            .as_ref()
+            .expect("a virtual column has its generating expression");
+        let column = column_info(idx).read();
+        for row_idx in 0..req.num_rows() {
+            let datum = virtual_expr
+                .eval(ctx, req.get_row(row_idx))
+                .map_err(crate::column::CastError::Eval)?;
+            // Because the expression might return different type from
+            // the generated column, we should wrap a CAST on the result.
+            let cast = cast_virtual_column_value(datum, &column.field_type, column.name.original(), ctx, flags)?;
+            virtual_columns.append_datum(i, &cast);
+        }
+        req.set_col(idx, virtual_columns.column_handle(i));
+    }
+    Ok(())
+}
+
 /// Go FillVirtualColumnValue: cast with the caller's context, then apply
 /// the virtual reader's unsigned clipping and NULL substitution rules.
 pub fn fill_virtual_column_values<S: GeneratedColumnSlot>(

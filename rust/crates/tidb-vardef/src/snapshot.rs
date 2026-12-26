@@ -130,7 +130,6 @@ vardef_snapshot! {
     ttl_enable_index_scan: AtomicBool = TTL_ENABLE_INDEX_SCAN (AtomicBool::new(defaults::DEF_TIDB_TTL_ENABLE_INDEX_SCAN));
     txn_entry_size_limit: AtomicU64 = TXN_ENTRY_SIZE_LIMIT (AtomicU64::new(defaults::DEF_TIDB_TXN_ENTRY_SIZE_LIMIT as u64));
     run_auto_analyze: AtomicBool = RUN_AUTO_ANALYZE (AtomicBool::new(defaults::DEF_TIDB_ENABLE_AUTO_ANALYZE));
-    enable_auto_analyze_priority_queue: AtomicBool = ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE (AtomicBool::new(defaults::DEF_TIDB_ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE));
     auto_analyze_concurrency: AtomicI64 = AUTO_ANALYZE_CONCURRENCY (AtomicI64::new(defaults::DEF_TIDB_AUTO_ANALYZE_CONCURRENCY));
     max_user_connections_value: std::sync::atomic::AtomicU32 = MAX_USER_CONNECTIONS_VALUE (std::sync::atomic::AtomicU32::new(defaults::DEF_MAX_USER_CONNECTIONS as u32));
     accelerate_user_creation_update: AtomicBool = ACCELERATE_USER_CREATION_UPDATE (AtomicBool::new(defaults::DEF_TIDB_ACCELERATE_USER_CREATION_UPDATE));

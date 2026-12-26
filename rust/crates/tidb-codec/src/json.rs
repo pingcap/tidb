@@ -194,8 +194,7 @@ pub fn peek_json_len(input: &[u8]) -> Result<usize, CodecError> {
             1 + size
         }
         JSON_TYPE_CODE_STRING => {
-            let (prefix_len, value_len) = decode_json_uvarint(input.get(1..).unwrap_or_default())?;
-            1 + prefix_len + value_len
+            1 + peek_prefixed_len(input.get(1..).unwrap_or_default())?
         }
         JSON_TYPE_CODE_INT64
         | JSON_TYPE_CODE_UINT64
@@ -205,9 +204,7 @@ pub fn peek_json_len(input: &[u8]) -> Result<usize, CodecError> {
         | JSON_TYPE_CODE_TIMESTAMP => 1 + 8,
         JSON_TYPE_CODE_LITERAL => 1 + 1,
         JSON_TYPE_CODE_OPAQUE => {
-            let (prefix_len, value_len) =
-                decode_json_uvarint(input.get(2..).ok_or(CodecError::InsufficientBytes)?)?;
-            1 + 1 + prefix_len + value_len
+            1 + 1 + peek_prefixed_len(input.get(2..).ok_or(CodecError::InsufficientBytes)?)?
         }
         JSON_TYPE_CODE_DURATION => 1 + 12,
         _ => return Err(CodecError::InvalidEncoding("unknown JSON type code")),
@@ -229,19 +226,11 @@ pub fn decode_json(input: &[u8]) -> Result<(&[u8], RawJson<'_>), CodecError> {
     Ok((&input[length..], RawJson { type_code, value }))
 }
 
-fn decode_json_uvarint(input: &[u8]) -> Result<(usize, usize), CodecError> {
-    if let Some(&first @ 0..=127) = input.first() {
-        return Ok((1, usize::from(first)));
+/// The length of a value behind its `binary.Uvarint` length.
+fn peek_prefixed_len(input: &[u8]) -> Result<usize, CodecError> {
+    let (value, length) = crate::number::decode_uvarint(input)?;
+    if length > value.len() as u64 {
+        return Err(CodecError::InsufficientBytes);
     }
-    let mut value = 0_usize;
-    for (index, byte) in input.iter().copied().enumerate() {
-        if index >= std::mem::size_of::<usize>() || index >= 9 {
-            return Err(CodecError::InvalidEncoding("JSON length varint overflow"));
-        }
-        value |= usize::from(byte & 0x7f) << (7 * index);
-        if byte < 0x80 {
-            return Ok((index + 1, value));
-        }
-    }
-    Err(CodecError::InsufficientBytes)
+    Ok(input.len() - value.len() + length as usize)
 }

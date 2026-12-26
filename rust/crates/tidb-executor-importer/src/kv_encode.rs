@@ -20,12 +20,31 @@ pub struct TableKVEncoder {
     insert_columns: Vec<usize>,
 }
 
-/// Go `CreateColAssignSimpleExprs` over the encoder's expression context.
-fn create_col_assign_simple_exprs(
-    base: &BaseKVEncoder,
+/// The assignments' expressions as an encoder of `plan` builds them (Go
+/// `litkv.NewSession` of the plan's SQL mode and system variables).
+///
+/// # Errors
+///
+/// When an expression cannot be built.
+pub fn create_encode_ctx_col_assign_exprs(
+    sql_mode: i64,
+    sys_vars: &std::collections::BTreeMap<String, String>,
     assignments: &[tidb_ast::Assignment],
 ) -> Result<Vec<Expression>, EncodeError> {
-    let ctx = base.session().context();
+    let session = tidb_lightning_backend_kv::Session::new(&tidb_lightning_backend_encode::SessionOptions {
+        sql_mode,
+        sys_vars: sys_vars.clone(),
+        ..Default::default()
+    });
+    create_col_assign_simple_exprs(&session, assignments)
+}
+
+/// Go `CreateColAssignSimpleExprs` over the encoder's expression context.
+fn create_col_assign_simple_exprs(
+    session: &tidb_lightning_backend_kv::Session,
+    assignments: &[tidb_ast::Assignment],
+) -> Result<Vec<Expression>, EncodeError> {
+    let ctx = session.context();
     let resolver = tidb_expr::column_resolver::ContextResolver(ctx);
     assignments
         .iter()
@@ -71,7 +90,7 @@ impl TableKVEncoder {
         allocators: PanickingAllocators,
     ) -> Result<Self, EncodeError> {
         let base = BaseKVEncoder::new(config, allocators)?;
-        let column_assignments = create_col_assign_simple_exprs(&base, assignments)?;
+        let column_assignments = create_col_assign_simple_exprs(base.session(), assignments)?;
         Ok(Self { base, column_assignments, field_mappings, insert_columns })
     }
 

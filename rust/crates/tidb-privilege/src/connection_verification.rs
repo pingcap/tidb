@@ -101,10 +101,11 @@ impl UserPrivileges<'_> {
         ) {
             return (info, Err(VerificationError::AccessDenied));
         }
-        let (primary, plugin, secondary) = self
-            .handle
-            .login_credentials(user, host)
-            .expect("a matched identity has its account row");
+        // Go `ConnectionVerification`: `record == nil`, an account dropped
+        // since its identity was matched.
+        let Some((primary, plugin, secondary)) = self.handle.login_credentials(user, host) else {
+            return (info, Err(VerificationError::AccessDenied));
+        };
         // A stored string that is not its plugin's hash shape is refused
         // before any password.
         if !crate::is_valid_hash(&plugin, &primary) {

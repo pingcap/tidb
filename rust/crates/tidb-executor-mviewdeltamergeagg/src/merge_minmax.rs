@@ -157,9 +157,32 @@ struct MinMaxMerger {
     ret_tp: FieldType,
 }
 
+/// Go `MatchesOutputType`: whether a refresh value fits the stored MV column
+/// without conversion. CREATE MATERIALIZED VIEW can promote a multibyte TEXT
+/// result to MEDIUMTEXT when it reads the byte limit as a character count.
+#[must_use]
+pub fn matches_output_type(output: &FieldType, input: &FieldType) -> bool {
+    if output.equal(input) {
+        return true;
+    }
+    if output.code() != FieldTypeCode::MediumBlob || input.code() != FieldTypeCode::Blob {
+        return false;
+    }
+    if !tidb_charset::get_charset_info(input.charset_name()).is_ok_and(|charset| charset.maxlen > 1) {
+        return false;
+    }
+    if input.flen() != i64::from(FieldTypeCode::Blob.get_default_field_length_and_decimal().0) {
+        return false;
+    }
+    let mut promoted = input.clone();
+    promoted.set_code(FieldTypeCode::MediumBlob);
+    promoted.set_flen(i64::from(FieldTypeCode::MediumBlob.get_default_field_length_and_decimal().0));
+    output.equal(&promoted)
+}
+
 /// Go `validateMinMaxValueTypes`.
-fn validate_min_max_value_types(output_tp: &FieldType, added_tp: &FieldType, removed_tp: &FieldType) -> Result<(), ExecError> {
-    if !output_tp.equal(added_tp) || !output_tp.equal(removed_tp) {
+pub(crate) fn validate_min_max_value_types(output_tp: &FieldType, added_tp: &FieldType, removed_tp: &FieldType) -> Result<(), ExecError> {
+    if !added_tp.equal(removed_tp) || !matches_output_type(output_tp, added_tp) {
         return Err(err(format!("value type mismatch: output={output_tp} added={added_tp} removed={removed_tp}")));
     }
     Ok(())

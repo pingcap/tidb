@@ -18,10 +18,11 @@
 use std::error::Error;
 
 use chrono::{DateTime, FixedOffset};
+use tidb_datatype::DatumRow as _;
 use tidb_dxf::{Task, TaskBase, TaskState, TaskType, TASK_STATE_FAILED, TASK_STATE_REVERTED};
 use tidb_sqlescape::SqlArg;
 
-use crate::converter::{get_int64, get_local_time, get_string, is_null, row2_task_basic, row2_task_error, zero_time};
+use crate::converter::{get_local_time, row2_task_basic, row2_task_error, zero_time};
 use crate::task_table::{sql_args, Arg};
 use crate::{
     exec_sql, is_cancelled_err, task_id_to_key, Result, SessionContext, StorageError, TaskManager, BASIC_TASK_COLUMNS,
@@ -241,7 +242,7 @@ impl TaskManager {
             items: rows.iter().map(|row| row2_history_task_summary(row)).collect(),
             has_more,
             next_page_token: 0,
-            approx_total_count: count_rows.first().map_or(0, |row| get_int64(row, 0)),
+            approx_total_count: count_rows.first().map_or(0, |row| row.get_int64(0)),
         };
         if has_more {
             page.next_page_token = page.items.last().map_or(0, |item| item.task_base.id);
@@ -281,13 +282,13 @@ impl TaskManager {
         )?;
         for row in &rows {
             let mut info = TaskCleanupInfo {
-                id: get_int64(row, 0),
-                tp: TaskType::new(get_string(row, 1)),
-                state: TaskState::new(get_string(row, 2)),
+                id: row.get_int64(0),
+                tp: TaskType::new(row.get_string(1)),
+                state: TaskState::new(row.get_string(2)),
                 end_time: None,
             };
-            if !is_null(row, 3) && get_int64(row, 3) > 0 {
-                info.end_time = DateTime::from_timestamp(get_int64(row, 3), 0).map(|t| t.fixed_offset());
+            if !row.is_null(3) && row.get_int64(3) > 0 {
+                info.end_time = DateTime::from_timestamp(row.get_int64(3), 0).map(|t| t.fixed_offset());
             }
             result.insert(info.id, info);
         }
@@ -332,13 +333,13 @@ fn row2_history_task_summary(r: &[tidb_datatype::Datum]) -> HistoryTaskSummary {
         item.error_code = task_error_code(task_err);
         item.error_category = classify_task_error(&item.task_base.state, Some(task_err));
     }
-    if !is_null(r, 13) {
+    if !r.is_null(13) {
         item.start_time = get_local_time(r, 13);
     }
-    if !is_null(r, 14) {
+    if !r.is_null(14) {
         item.state_update_time = get_local_time(r, 14);
     }
-    if !is_null(r, 15) {
+    if !r.is_null(15) {
         item.end_time = get_local_time(r, 15);
     }
     item

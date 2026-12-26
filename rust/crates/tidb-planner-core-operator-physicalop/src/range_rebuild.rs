@@ -141,10 +141,48 @@ pub struct PointConstantsRebuild {
     pub rows: Vec<Vec<PointKeyConstant>>,
     /// The key columns' types, aligned with each row.
     pub field_types: Vec<FieldType>,
-    /// A batch over a record handle: a repeated key is read once, and an
-    /// unsigned integer handle is keyed by its signed bit pattern, as the
-    /// planned batch was.
-    pub handle_batch: bool,
+    /// What the keys look up.
+    pub kind: PointKeyKind,
+}
+
+/// The key a fast point plan reads by, which decides what Go
+/// `PrunePartitionsAndValues` leaves of a batch's keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointKeyKind {
+    /// A `PointGetPlan`'s one key.
+    Single,
+    /// A batch over the integer handle (Go `Handles`): a repeated key is read
+    /// once, and an unsigned handle is keyed by its signed bit pattern.
+    IntHandle,
+    /// A batch over the clustered primary key (Go `IndexValues`): a key with
+    /// a NULL is in no row, and a repeated key is read once.
+    CommonHandle,
+    /// A batch over any other unique index (Go `IndexValues`): a key with a
+    /// NULL is in no entry.
+    UniqueIndex,
+}
+
+impl PointKeyKind {
+    /// Whether a batch over this kind keeps `key` beside the `kept` ones.
+    #[must_use]
+    pub fn keeps(self, kept: &[Vec<Datum>], key: &[Datum]) -> bool {
+        match self {
+            Self::Single => true,
+            Self::IntHandle => !kept.iter().any(|other| same_key(other, key)),
+            Self::CommonHandle => !key.iter().any(Datum::is_null) && !kept.iter().any(|other| same_key(other, key)),
+            Self::UniqueIndex => !key.iter().any(Datum::is_null),
+        }
+    }
+}
+
+/// Whether two keys in their columns' domains name one handle: strings do
+/// when their collation finds them equal, as their encoded keys are.
+fn same_key(left: &[Datum], right: &[Datum]) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right).all(|(left, right)| match left {
+            Datum::String(text) => left.compare(right, text.collation()) == Ok(std::cmp::Ordering::Equal),
+            _ => left == right,
+        })
 }
 
 impl PointConstantsRebuild {

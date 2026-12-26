@@ -16,6 +16,7 @@
 //! fragment applies. Go's build node and target node share one filter object;
 //! here both hold a copy made when the generator finishes.
 
+use tidb_hack::collect::CollectResults;
 use tidb_expr::column::Column;
 use tidb_expr::expr_to_pb::PbConverter;
 use tidb_expr::expression::Expression;
@@ -78,7 +79,7 @@ impl RuntimeFilter {
                         )))
                     })
                 })
-                .collect::<Result<Vec<_>, _>>()
+                .collect_results()
         };
         Ok(tipb::RuntimeFilter {
             id: Some(self.id),
@@ -106,5 +107,5 @@ pub fn runtime_filter_list_to_pb(
     ctx: &BuildPbContext<'_>,
     runtime_filter_list: &[RuntimeFilter],
 ) -> Result<Vec<tipb::RuntimeFilter>, PlanError> {
-    runtime_filter_list.iter().map(|filter| filter.to_pb(ctx)).collect()
+    runtime_filter_list.iter().map(|filter| filter.to_pb(ctx)).collect_results()
 }

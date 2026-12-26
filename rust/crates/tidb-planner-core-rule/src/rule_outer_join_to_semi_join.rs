@@ -277,12 +277,16 @@ fn convert(
         .iter()
         .map(|column| column.unique_id)
         .collect::<BTreeSet<_>>();
-    let inner_non_null = inner_schema
-        .retrieve_column(is_null_column)
-        .and_then(|column| column.get_static_type())
-        .is_some_and(|field_type| field_type.has_flag(FieldTypeFlags::NOT_NULL));
-    if !join_condition_null_rejects(&join, &inner_ids, is_null_column.unique_id) && !inner_non_null
-    {
+    // The dependencies know the columns the inner side's conditions reject
+    // NULL of, and those an outer join below makes nullable.
+    let inner_non_null = || {
+        inner_schema.contains(is_null_column)
+            && join.base.children()[inner_index]
+                .extract_fd(ctx.eval_context)
+                .not_null_cols()
+                .has(is_null_column.unique_id)
+    };
+    if !join_condition_null_rejects(&join, &inner_ids, is_null_column.unique_id) && !inner_non_null() {
         return Ok(None);
     }
 

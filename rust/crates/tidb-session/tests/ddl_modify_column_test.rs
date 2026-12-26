@@ -74,6 +74,26 @@ fn test_modify_column_with_skip_reorg() {
     }
     assert!(!inserted.lock().unwrap().is_empty());
 
+    // VARCHAR -> VARCHAR(0): a strict cast trims the space without an error,
+    // and the check still refuses it.
+    tk.must_exec("create table t_varchar (c varchar(4))");
+    inserted.lock().unwrap().clear();
+    {
+        let (tk2, inserted) = (tk2.clone(), inserted.clone());
+        let _check = tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/afterDoModifyColumnSkipReorgCheck",
+            move |_| {
+                let mut tk2 = tk2.lock().unwrap();
+                tk2.must_exec("insert into test.t_varchar values ('')");
+                let err = tk2.exec_to_err("insert into test.t_varchar values (' ')");
+                inserted.lock().unwrap().push(err.is_some());
+            },
+        );
+        tk.must_exec("alter table t_varchar modify c varchar(0)");
+    }
+    assert_eq!(std::mem::take(&mut *inserted.lock().unwrap()), [true]);
+    tk.must_query("select length(c) from t_varchar").check(["0"]);
+
     // VARCHAR -> CHAR
     let got_tp = Arc::new(Mutex::new(None::<u8>));
     let seen = got_tp.clone();

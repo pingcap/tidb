@@ -76,7 +76,7 @@ pub fn flash_replica_deprecated_response(
     request: &str,
     handler: Option<&FlashReplicaDeprecated>,
 ) -> Option<Result<Option<String>, String>> {
-    let route = path.split_once('?').map_or(path, |(route, _)| route);
+    let route = &*crate::http_status::url_path(path);
     if route != "/tiflash/replica-deprecated" {
         return None;
     }
@@ -273,33 +273,25 @@ fn local_profile_time(time: chrono::DateTime<chrono::FixedOffset>) -> tidb_execu
 /// `count`), as graphviz `dot`. Go `handler.WriteError` answers 400 with the
 /// error text.
 pub(crate) fn metrics_profile_response(path: &str, session: Option<&MetricsProfileSession>) -> Option<(u16, String)> {
-    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let (route, query) = (&*crate::http_status::url_path(path), crate::http_status::raw_query(path));
     if route != "/metrics/profile" {
         return None;
     }
     let Some(session) = session else {
         return Some((400, "metric profile has no session on this node".to_owned()));
     };
-    let form_value = |key: &str| {
-        query
-            .split('&')
-            .filter_map(|pair| pair.split_once('=').or(Some((pair, ""))))
-            .find(|(name, _)| crate::mvcc_routes::query_unescape(name).is_ok_and(|name| name == key))
-            .map_or(Ok(String::new()), |(_, value)| crate::mvcc_routes::query_unescape(value))
-    };
+    let form_value = |key: &str| crate::http_status::query_value(query, key);
     let parse = |key: &str| -> Result<Option<chrono::DateTime<chrono::FixedOffset>>, String> {
-        let value = form_value(key)?;
+        let value = form_value(key);
         if value.is_empty() {
             return Ok(None);
         }
-        chrono::DateTime::parse_from_rfc3339(&value)
-            .map(Some)
-            .map_err(|error| format!("parsing time {value:?} as \"2006-01-02T15:04:05Z07:00\": {error}"))
+        tidb_go_time_layout::parse_rfc3339(&value).map(Some)
     };
     let result = (|| -> Result<Vec<u8>, String> {
         let end = parse("end")?.unwrap_or_else(|| chrono::Local::now().fixed_offset());
         let start = parse("start")?.unwrap_or_else(|| end - chrono::Duration::minutes(10));
-        let value_tp = form_value("type")?;
+        let value_tp = form_value("type");
         session(&mut |exec| {
             let mut pb = tidb_executor::inspection_profile::ProfileBuilder::new(
                 exec,

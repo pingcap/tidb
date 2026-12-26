@@ -752,6 +752,10 @@ fn test_issue55808() {
     tk.must_exec("set global tidb_ddl_enable_fast_reorg=on;");
     tk.must_exec("set global tidb_enable_dist_task = off;");
     tk.must_exec("set global tidb_ddl_error_count_limit = 0");
+    // A new table's region is split in the background. A write to the region
+    // from before the split fails first, and its error can then be the job's
+    // (Go's `dispatcher` and worker race for it, too): wait for the split.
+    tk.must_exec("set @@session.tidb_scatter_region = 'table';");
 
     let retry = &tidb_ingestor_ingestctrl::local::MAX_WRITE_AND_INGEST_RETRY_TIMES;
     let backup = retry.swap(1, Ordering::SeqCst);
@@ -1593,7 +1597,7 @@ fn test_backend_ctx_concurrent_unregister() {
 
     let concurrency =
         real_job.reorg_meta.as_ref().unwrap().read().get_concurrency(tidb_ddl::index::reorg_defaults(&tidb_vardef::snapshot::process())) as usize;
-    let bd = tidb_ddl_ingest::backend_mgr::create_local_backend(store.tikv_store().clone(), &real_job, false, false, concurrency, 0)
+    let bd = tidb_ddl_ingest::backend_mgr::create_local_backend(&tidb_gocontext::Context::background(), store.tikv_store().clone(), &real_job, false, false, concurrency, 0)
         .unwrap();
     let ctx = tidb_gocontext::Context::background();
     let b_ctx = tidb_ddl_ingest::backend_mgr::BackendCtxBuilder::new(ctx.clone(), store.tikv_store().clone(), real_job)
@@ -1611,7 +1615,7 @@ fn test_backend_ctx_concurrent_unregister() {
         }
     });
     b_ctx.close();
-    bd.close().unwrap();
+    bd.close();
 }
 
 // Go `operator_test.go`.
@@ -1635,7 +1639,7 @@ fn get_real_add_index_job(tk: &mut Tk) -> tidb_model::Job {
     job
 }
 
-type ScanContext = tidb_ddl::real_tikv_ddl::backfilling_operators::ScanContext<tikv_client::PdRpcClient>;
+use tidb_ddl::real_tikv_ddl::backfilling_operators::ScanContext;
 
 /// Go `prepare`: table `op.t` with one row in each of `region_cnt` regions,
 /// and the scan of its index `idx` (Go's `copCtx` and session pool).
@@ -1671,15 +1675,7 @@ fn prepare_operator_table(
     )));
     let backfiller = tidb_ddl::worker::new_index_backfiller(&row_ids, store.ddl_session_pool(), Some(store.region_store()), &schema_ver);
     let physical_id = table.id;
-    let scan = ScanContext::new(
-        store.transaction_opener(),
-        std::time::Duration::from_secs(60),
-        backfiller,
-        job,
-        table,
-        vec![index_id],
-        physical_id,
-    );
+    let scan = ScanContext::new(backfiller, job, table, vec![index_id], physical_id).unwrap();
     (scan, start, end)
 }
 
@@ -1690,7 +1686,7 @@ fn operator_backend(
     job: &tidb_model::Job,
 ) -> (Arc<tidb_ingestor_ingestctrl::local::Backend>, Arc<dyn tidb_ddl_ingest::backend::BackendCtx>) {
     let concurrency = job.reorg_meta.as_ref().unwrap().read().get_concurrency(tidb_ddl::index::reorg_defaults(&tidb_vardef::snapshot::process())) as usize;
-    let bd = tidb_ddl_ingest::backend_mgr::create_local_backend(store.tikv_store().clone(), job, false, false, concurrency, 0)
+    let bd = tidb_ddl_ingest::backend_mgr::create_local_backend(&tidb_gocontext::Context::background(), store.tikv_store().clone(), job, false, false, concurrency, 0)
         .unwrap();
     let b_ctx = tidb_ddl_ingest::backend_mgr::BackendCtxBuilder::new(
         tidb_gocontext::Context::background(),
@@ -1815,7 +1811,7 @@ fn test_backfill_operators() {
         wctx.cancel();
         assert!(wctx.operator_err().is_none());
         b_ctx.close();
-        bd.close().unwrap();
+        bd.close();
     }
 }
 
@@ -1840,13 +1836,13 @@ fn test_backfill_operator_pipeline() {
         0,
         2,
         Arc::new(tidb_dxf_execute::TestCollector::default()),
-    );
+    ).unwrap();
     pipeline.execute().unwrap();
     pipeline.close().unwrap();
     assert!(wctx.operator_err().is_none());
     wctx.cancel();
     b_ctx.close();
-    bd.close().unwrap();
+    bd.close();
 }
 
 /// Go `TestBackfillOperatorPipelineException`.
@@ -1897,7 +1893,7 @@ fn test_backfill_operator_pipeline_exception() {
             0,
             2,
             Arc::new(tidb_dxf_execute::TestCollector::default()),
-        );
+        ).unwrap();
         pipeline.execute().unwrap();
         let err = pipeline.close().expect_err(fail_point_path);
         assert!(err.to_string().contains(close_err_msg), "case: {fail_point_path}: {err}");
@@ -1910,7 +1906,7 @@ fn test_backfill_operator_pipeline_exception() {
         wctx.cancel();
     }
     b_ctx.close();
-    bd.close().unwrap();
+    bd.close();
 }
 
 /// Go `TestTuneWorkerPoolSize`.
@@ -1966,6 +1962,6 @@ fn test_tune_worker_pool_size() {
         wctx.cancel();
         assert!(wctx.operator_err().is_none());
         b_ctx.close();
-        bd.close().unwrap();
+        bd.close();
     }
 }

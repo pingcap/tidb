@@ -358,28 +358,11 @@ pub struct NumericPrefix {
 /// Returns the subject Go includes in a `Truncated incorrect DOUBLE value`
 /// diagnostic. `StrToFloat` trims Unicode whitespace before
 /// `getValidFloatPrefix`, and that helper shortens the same subject to the
-/// number it has read when it meets a NUL byte.
+/// number it has read when it meets a NUL byte. The message template cuts it to
+/// 128 characters.
 pub fn float_warning_input(input: &(impl AsRef<[u8]> + ?Sized)) -> Cow<'_, str> {
     let input = trim_space(input.as_ref());
-    let nul_cut = &input[..scan_float_prefix(input).effective_len];
-    // An input that is not UTF-8 is decoded after the cut, and only then grows.
-    match String::from_utf8_lossy(nul_cut) {
-        Cow::Borrowed(text) => Cow::Borrowed(warning_subject_byte_cap(text)),
-        Cow::Owned(_) => String::from_utf8_lossy(&nul_cut[..nul_cut.len().min(128)]),
-    }
-}
-
-/// Go's `ErrTruncatedWrongVal` template caps the quoted subject at 128 bytes
-/// (`"Truncated incorrect %-.64s value: '%-.128s'"`). The cut rounds down to
-/// a char boundary: identical for ASCII, multi-byte input loses the partial
-/// rune Go's byte cut would have split.
-pub fn warning_subject_byte_cap(input: &str) -> &str {
-    let end = input.len().min(128);
-    let mut cut = end;
-    while cut > 0 && !input.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    &input[..cut]
+    String::from_utf8_lossy(&input[..scan_float_prefix(input).effective_len])
 }
 
 impl NumericPrefix {
@@ -1589,6 +1572,12 @@ mod tests {
         // Only a NUL byte that the scan reaches cuts the text.
         assert_eq!(float_warning_input("12x\0y"), "12x\0y");
         assert_eq!(float_warning_input("+\0y"), "");
+        // The message template cuts at 128 characters, not bytes.
+        let long = "中".repeat(200);
+        assert_eq!(
+            crate::types_errors::truncated_wrong_value_text("DOUBLE", float_warning_input(&long)),
+            format!("Truncated incorrect DOUBLE value: '{}'", "中".repeat(128))
+        );
     }
 
     /// `pkg/types/convert_test.go:843` `TestGetValidInt`, first table: the

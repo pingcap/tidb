@@ -610,7 +610,7 @@ fn max_min_count_outer_join_null_input_uses_count_default() {
     for name in [names::MAX_COUNT, names::MIN_COUNT] {
         let d = desc(name, vec![int_const(95)]);
         let (value, can_be_null) = d
-            .eval_null_value_in_outer_join(&NoColumns, &schema)
+            .eval_null_value_in_outer_join(&tidb_expr::expr_util::builder::RealFunctionBuilder::new(&NoColumns), &schema)
             .unwrap();
         assert_eq!(value, Datum::new_int(1), "{name} follows count semantics");
         assert!(can_be_null);

@@ -401,7 +401,7 @@ count_distinct! {
         Datum::Decimal(value) => {
             let (hash, _) = value
                 .to_hash_key()
-                .map_err(|error| ExecError::internal(format!("{error:?}")))?;
+                .map_err(crate::aggfuncs::bad_number)?;
             Ok(Some(GoString::from(hash)))
         }
         _ => Err(ExecError::internal("COUNT(DISTINCT) over a decimal read a non-decimal")),

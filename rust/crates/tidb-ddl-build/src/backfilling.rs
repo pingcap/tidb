@@ -36,3 +36,41 @@ pub struct ReorgBatch {
     /// recurred, for the job's `ReorgMeta`.
     pub warnings: Vec<(u16, String, i64)>,
 }
+
+/// Go `logSlowOperations`: a step that took at least `threshold`
+/// milliseconds, or `ddl_slow_threshold` when that is 0.
+pub fn log_slow_operations(elapsed: std::time::Duration, slow_msg: &str, threshold: u32) {
+    let threshold = match threshold {
+        0 => tidb_vardef::DDL_SLOW_OPR_THRESHOLD.load(std::sync::atomic::Ordering::Relaxed),
+        threshold => threshold,
+    };
+    if elapsed >= std::time::Duration::from_millis(threshold.into()) {
+        tidb_ddl_logutil::ddl_logger().info(
+            "slow operations",
+            &[
+                tidb_log::Field::new("takeTimes", tidb_log::Value::Duration(tidb_execdetails::exec_details::duration_nanos_i64(elapsed))),
+                tidb_log::Field::new("msg", tidb_log::Value::Str(slow_msg.to_owned())),
+            ],
+        );
+    }
+}
+
+/// The time between two rows Go's snapshot iterations hand their callbacks,
+/// logged when slow.
+pub(crate) struct SlowIteration {
+    slow_msg: &'static str,
+    opr_start_time: std::time::Instant,
+}
+
+impl SlowIteration {
+    pub(crate) fn start(slow_msg: &'static str) -> Self {
+        Self { slow_msg, opr_start_time: std::time::Instant::now() }
+    }
+
+    /// The iteration reached its next row.
+    pub(crate) fn next(&mut self) {
+        let opr_end_time = std::time::Instant::now();
+        log_slow_operations(opr_end_time - self.opr_start_time, self.slow_msg, 0);
+        self.opr_start_time = opr_end_time;
+    }
+}

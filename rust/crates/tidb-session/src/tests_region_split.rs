@@ -179,6 +179,20 @@ fn split_table_and_index_count_the_regions_their_keys_create() {
     );
 }
 
+/// Go `buildSplitTableRegion` and `buildSplitIndexRegion` read
+/// `split-region-max-num`.
+#[test]
+fn split_table_reads_the_configured_region_limit() {
+    let _config = crate::testkit::update_global_config(|config| config.split_region_max_num = 4);
+    let mut s = Session::new();
+    s.run("create table lim (a int primary key, b int, key ib (b))").unwrap();
+    for (what, target) in [("table", "lim"), ("index", "lim index ib")] {
+        let over = format!("split table {target} between (0) and (1000000) regions 5");
+        assert_eq!(code(&mut s, &over), (1105, format!("Split {what} region num exceeded the limit 4")));
+        s.run(&format!("split table {target} between (0) and (1000000) regions 4")).unwrap();
+    }
+}
+
 /// Go `calculateIntBoundValue` over the whole int64 domain, and the
 /// column-type conversion that refuses a bound the handle cannot hold.
 #[test]

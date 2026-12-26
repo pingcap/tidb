@@ -35,7 +35,7 @@ use tidb_ttl_metrics::{
 use crate::del::TtlDeleteTask;
 use crate::session::{eval_expire_time, new_scan_session, with_session, SessionPool};
 use crate::worker::{BaseWorker, Worker, WorkerStatus};
-use crate::{field, int_field, session_now, Result, Row, Session};
+use crate::{int_field, session_now, Result, Row, Session};
 
 /// Go `scanTaskExecuteSQLMaxRetry`.
 pub static SCAN_TASK_EXECUTE_SQL_MAX_RETRY: AtomicUsize = AtomicUsize::new(5);
@@ -226,10 +226,10 @@ impl TtlScanTask {
     /// Go `taskLogger`'s fields.
     pub fn task_log_fields(&self) -> Vec<tidb_log::Field> {
         vec![
-            field("jobID", self.task.job_id()),
+            tidb_log::Field::string("jobID", self.task.job_id()),
             int_field("scanID", self.task.scan_id()),
             int_field("tableID", self.task.table_id()),
-            field("table", self.tbl.full_name()),
+            tidb_log::Field::string("table", self.tbl.full_name()),
         ]
     }
 
@@ -361,7 +361,7 @@ impl TtlScanTask {
         let (sess, restore_session) = new_scan_session(scan_ctx, raw_sess, &self.tbl, &expire_time)?;
         let result = self.scan_with_generator(task_ctx, ctx, scan_ctx, tracer, del_ch, &sess, &expire_time);
         if let Err(err) = restore_session(raw_sess) {
-            bg_logger().warn("encountered error", &[field("error", err)]);
+            bg_logger().warn("encountered error", &[tidb_log::Field::string("error", err)]);
         }
         result
     }
@@ -414,6 +414,7 @@ impl TtlScanTask {
         }
         .map_err(|err| err.to_string())?;
 
+        let sql_ctx = tidb_ttl::session::with_job_context(scan_ctx, self.task.job_id());
         let mut retry_sql = String::new();
         let mut retry_times = 0;
         let mut last_result: Vec<Vec<Datum>> = Vec::new();
@@ -443,7 +444,7 @@ impl TtlScanTask {
             }
 
             let sql_start = std::time::Instant::now();
-            let (rows, retryable, sql_err) = sess.execute_sql_with_check(scan_ctx, tracer, &sql);
+            let (rows, retryable, sql_err) = sess.execute_sql_with_check(&sql_ctx, tracer, &sql);
             let select_interval = sql_start.elapsed();
             if let Some(sql_err) = sql_err {
                 SELECT_ERROR_DURATION.observe(select_interval.as_secs_f64());
@@ -453,10 +454,10 @@ impl TtlScanTask {
                 bg_logger().warn(
                     "execute query for ttl scan task failed",
                     &[
-                        field("SQL", sql.clone()),
+                        tidb_log::Field::string("SQL", sql.clone()),
                         int_field("retryTimes", retry_times as i64),
                         tidb_log::Field::new("needRetry", tidb_log::Value::Bool(need_retry)),
-                        field("error", sql_err.clone()),
+                        tidb_log::Field::string("error", sql_err.clone()),
                     ],
                 );
 

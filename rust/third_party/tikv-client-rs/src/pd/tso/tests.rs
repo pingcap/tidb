@@ -678,6 +678,9 @@ impl Server {
     }
 }
 
+/// A leader URL no connection can be made to.
+const GONE_LEADER: &str = "http://gone-leader";
+
 /// A fixed `ServiceDiscovery` over one PD server (the TSO client's view of a
 /// single-member cluster).
 struct FixedDiscovery {
@@ -706,7 +709,10 @@ impl ServiceDiscovery for FixedDiscovery {
     fn get_backup_urls(&self) -> Vec<String> {
         Vec::new()
     }
-    async fn get_or_create_grpc_conn(&self, _url: &str) -> crate::Result<Channel> {
+    async fn get_or_create_grpc_conn(&self, url: &str) -> crate::Result<Channel> {
+        if url == GONE_LEADER {
+            return Err(crate::Error::StringError("the leader is gone".to_owned()));
+        }
         Ok(self.channel.clone())
     }
     fn remove_client_conn(&self, _url: &str) {}
@@ -745,6 +751,30 @@ async fn test_cli(
     cli.update_tso_leader_url(&server.service.endpoint);
     cli.setup().await;
     cli
+}
+
+/// Go `tryConnectToTSO`: a leader switch ends the wait for the next attempt.
+#[tokio::test]
+async fn a_leader_switch_wakes_the_waiting_tso_connection() {
+    let server = Server::start(Reply::Timestamp).await;
+    let timeout = Duration::from_secs(1);
+    let cli = Cli::new(
+        &Cancellation::default(),
+        Arc::new(crate::pd::opt::Options::new()),
+        timeout,
+        fixed_discovery(&server),
+        StreamBuilderFactory::Pd,
+    );
+    cli.update_tso_leader_url(GONE_LEADER);
+    cli.setup().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let switched = std::time::Instant::now();
+    cli.update_tso_leader_url(&server.service.endpoint);
+    while cli.connection_urls_for_test() != [server.service.endpoint.clone()] {
+        assert!(switched.elapsed() < Duration::from_millis(300), "the attempt waits out its interval");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    cli.close().await;
 }
 
 /// The dispatcher's provider without a `Cli`: one stream to one server.
@@ -995,6 +1025,13 @@ async fn wait_region_entered(server: &Server) {
     .forget();
 }
 
+fn follower_scan() -> crate::pd::RegionScanOptions {
+    crate::pd::RegionScanOptions {
+        allow_follower_handle: true,
+        ..Default::default()
+    }
+}
+
 #[tokio::test]
 async fn source_pd_concurrency_metadata_requests_overlap() {
     let server = Server::start(Reply::Timestamp).await;
@@ -1005,7 +1042,7 @@ async fn source_pd_concurrency_metadata_requests_overlap() {
         tokio::try_join!(
             client.clone().get_region(b"free".to_vec()),
             client.clone().get_all_stores(),
-            client.clone().scan_regions(b"a".to_vec(), b"z".to_vec(), 1),
+            client.clone().scan_regions(b"a".to_vec(), b"z".to_vec(), 1, follower_scan()),
             client.clone().get_timestamp(),
         )
     })
@@ -2802,7 +2839,7 @@ async fn pd_region_batch_native_cache_permission_fallback_and_close() {
     for _ in 0..2 {
         client
             .clone()
-            .scan_regions(b"a".to_vec(), b"z".to_vec(), 1)
+            .scan_regions(b"a".to_vec(), b"z".to_vec(), 1, follower_scan())
             .await
             .unwrap();
     }
@@ -3081,7 +3118,7 @@ async fn pd_forwarding_batch_leader_required_region_is_forwarded() {
     let request_client = client.clone();
     let request = tokio::spawn(async move {
         request_client
-            .scan_regions(b"a".to_vec(), b"z".to_vec(), 1)
+            .scan_regions(b"a".to_vec(), b"z".to_vec(), 1, follower_scan())
             .await
     });
     tokio::time::timeout(

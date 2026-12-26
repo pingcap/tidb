@@ -55,9 +55,6 @@
 //! - `// boundary:` Go `github.com/tikv/client-go/v2/tikv.SchemaVer` — the
 //!   one-method interface `CheckBySchemaVer` takes. Reproduced as
 //!   [`SchemaVer`], with `intSchemaVer` as [`IntSchemaVer`].
-//! - `// boundary:` Go `pkg/metrics.SchemaLeaseErrorCounter` — the
-//!   `"changed"` and `"outdated"` increments are pure telemetry and change
-//!   no result; dropped.
 //! - `// boundary:` Go `pkg/domain/domain.go` `ErrInfoSchemaChanged` /
 //!   `ErrInfoSchemaExpired` (`domain.go:3012-3016`). `domain.go` is a later
 //!   batch, but this file cannot return anything else, so the two errors are
@@ -74,6 +71,7 @@ use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use tidb_errno::{errcode, errname};
+use tidb_metrics::session::SCHEMA_LEASE_ERROR_COUNTER;
 
 /// Go `validatorapi.Result`: the verdict of one validator check.
 ///
@@ -343,14 +341,14 @@ impl<V: SchemaValidator + ?Sized, S: RetrySleeper> SchemaChecker<'_, V, S> {
             );
             match check_result {
                 CheckResult::Succ => return Ok(None),
-                // boundary: Go `metrics.SchemaLeaseErrorCounter` "changed".
                 CheckResult::Fail => {
+                    SCHEMA_LEASE_ERROR_COUNTER.with_label_values(&["changed"]).inc();
                     return Err((related_change, SchemaCheckError::InfoSchemaChanged))
                 }
                 CheckResult::Unknown => self.sleeper.sleep(retry_interval),
             }
         }
-        // boundary: Go `metrics.SchemaLeaseErrorCounter` "outdated".
+        SCHEMA_LEASE_ERROR_COUNTER.with_label_values(&["outdated"]).inc();
         Err((None, SchemaCheckError::InfoSchemaExpired))
     }
 }
@@ -487,10 +485,13 @@ mod tests {
         };
         let v = ScriptedValidator::new(vec![(Some(change.clone()), CheckResult::Fail)]);
         let c = checker(&v, CountingSleeper::default(), 1, Some(vec![2]));
+        let changed = SCHEMA_LEASE_ERROR_COUNTER.with_label_values(&["changed"]);
+        let before = changed.get();
         assert_eq!(
             c.check(9),
             Err((Some(change), SchemaCheckError::InfoSchemaChanged))
         );
+        assert_eq!(changed.get() - before, 1.0);
     }
 
     #[test]
@@ -524,7 +525,10 @@ mod tests {
         };
         let v = ScriptedValidator::new(vec![(Some(change), CheckResult::Unknown)]);
         let c = checker(&v, CountingSleeper::default(), 4, None);
+        let outdated = SCHEMA_LEASE_ERROR_COUNTER.with_label_values(&["outdated"]);
+        let before = outdated.get();
         assert_eq!(c.check(1), Err((None, SchemaCheckError::InfoSchemaExpired)));
+        assert_eq!(outdated.get() - before, 1.0);
         assert_eq!(c.validator.calls.borrow().len(), 3);
         assert_eq!(c.sleeper.slept.borrow().len(), 3);
     }

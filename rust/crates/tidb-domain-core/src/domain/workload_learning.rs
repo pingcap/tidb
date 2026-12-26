@@ -110,7 +110,7 @@ impl WorkloadLearningWorker {
             u64::try_from(tidb_vardef::WORKLOAD_BASED_LEARNING_INTERVAL.load(Ordering::Relaxed)).unwrap_or(0),
         );
         let thread = tidb_worker_stack::sql_worker_thread("read-table-cost")
-            .spawn(move || loop {
+            .spawn(tidb_util::misc::recovered("domain", "readTableCostWorker", move || loop {
                 if running.wait(interval) {
                     return;
                 }
@@ -122,7 +122,7 @@ impl WorkloadLearningWorker {
                     handle.handle_table_read_cost(&factory.catalog.get_latest());
                     cache.update_table_read_cost_cache();
                 }
-            })
+            }))
             .expect("workload-based learning worker spawns");
         Self {
             stop,

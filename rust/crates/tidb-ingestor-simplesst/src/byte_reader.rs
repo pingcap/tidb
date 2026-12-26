@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use tidb_gocontext::Context;
 use tidb_goruntime::worker_pool::LanePool;
+use tidb_lightning_membuf::{Limiter, Reservation};
 use tidb_objstore::objectio::Reader as ObjReader;
 use tidb_objstore::storeapi::{ReaderOption, Storage};
 
@@ -157,6 +158,10 @@ fn read_range(
 /// Go `byteReader.concurrentReader`.
 #[derive(Default)]
 struct ConcurrentState {
+    /// The limiter of Go's `largeBufferPool`, which the large buffers are
+    /// charged to, and their charge.
+    limiter: Option<Arc<Limiter>>,
+    reserved: Option<Reservation>,
     store: Option<Arc<dyn Storage>>,
     filename: String,
     concurrency: usize,
@@ -238,7 +243,9 @@ impl ByteReader {
         filename: &str,
         concurrency: usize,
         buf_size_per_conc: usize,
+        limiter: Option<Arc<Limiter>>,
     ) {
+        self.concurrent.limiter = limiter;
         self.concurrent.store = Some(store);
         self.concurrent.filename = filename.to_owned();
         self.concurrent.concurrency = concurrency;
@@ -280,6 +287,16 @@ impl ByteReader {
         let file_size = self.storage_reader.get_file_size()?;
         let c = &mut self.concurrent;
         let unread = file_size.saturating_sub(curr_offset as i64).max(0) as usize;
+        c.reserved = match &c.limiter {
+            Some(limiter) => {
+                let mut reserved = Reservation::new(Arc::clone(limiter), c.buf_size_per_conc);
+                for _ in 0..c.concurrency {
+                    reserved.try_add(c.buf_size_per_conc)?;
+                }
+                Some(reserved)
+            }
+            None => None,
+        };
         let useful_lanes = c.concurrency.min(unread.div_ceil(c.buf_size_per_conc.max(1)));
         c.reader = Some(ConcurrentFileReader {
             ctx: self.ctx.clone(),
@@ -469,6 +486,7 @@ impl ByteReader {
             ],
         );
         c.large_buf = Vec::new();
+        c.reserved = None;
         c.large_lens = Vec::new();
         c.reader = None;
         c.now = false;

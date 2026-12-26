@@ -21,6 +21,7 @@
 //! `GlobalOperationAfterSetResettingStatus`, `FindAndDeleteMatchingTask`)
 //! are not ported.
 
+use tidb_datatype::DatumRow as _;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -332,14 +333,6 @@ fn str_arg(s: &str) -> SqlArg<'_> {
     SqlArg::String(s.as_bytes())
 }
 
-fn datum_u64(d: &Datum) -> u64 {
-    d.as_uint().unwrap_or_else(|| d.get_int64() as u64)
-}
-
-fn datum_string(d: &Datum) -> String {
-    String::from_utf8_lossy(d.go_bytes()).into_owned()
-}
-
 /// Go `hasRestoreRegistryRouteSchema`: the route columns are public and
 /// only the route-aware unique index exists.
 #[must_use]
@@ -543,8 +536,8 @@ impl Registry {
                 .exec_restricted_sql(ctx, lookup_sql, &lookup_args)
                 .map_err(|e| errors::annotate(e, "failed to look up existing task"))?;
             if let Some(row) = rows.first() {
-                let existing = datum_u64(&row[0]);
-                let status = datum_string(&row[1]);
+                let existing = row.get_uint64(0);
+                let status = row.get_string(1);
                 if existing == 0 {
                     return Err(errors::errorf("invalid task ID: got 0 from lookup"));
                 }
@@ -628,7 +621,7 @@ impl Registry {
             let Some(row) = last.first() else {
                 return Err(errors::errorf("failed to get LAST_INSERT_ID()"));
             };
-            let id = datum_u64(&row[0]);
+            let id = row.get_uint64(0);
             if id == 0 {
                 return Err(errors::errorf(
                     "invalid task ID: got 0 from LAST_INSERT_ID()",
@@ -649,7 +642,7 @@ impl Registry {
         let rows = self
             .rows(ctx, SELECT_RESETTING_STATUS_TASKS_SQL, &[])
             .map_err(|e| errors::annotate(e, "failed to look up tasks with resetting status"))?;
-        *self.wait_ids.lock().unwrap() = rows.iter().map(|r| datum_u64(&r[0])).collect();
+        *self.wait_ids.lock().unwrap() = rows.iter().map(|r| r.get_uint64(0)).collect();
         Ok(())
     }
 
@@ -762,7 +755,7 @@ impl Registry {
             })?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            let id = datum_u64(&row[0]);
+            let id = row.get_uint64(0);
             tidb_log::info(
                 "found existing restore task",
                 &[
@@ -770,19 +763,19 @@ impl Registry {
                     Field::new("max_id", Value::U64(max_id)),
                 ],
             );
-            let mut filter_strings = datum_string(&row[1]);
+            let mut filter_strings = row.get_string(1);
             let mut route_strings = Vec::new();
             let mut route_hash = String::new();
             let mut offset = 0;
             if self.route_schema_ready {
-                let source = datum_string(&row[2]);
+                let source = row.get_string(2);
                 if !source.is_empty() {
                     filter_strings = source;
                 }
-                route_strings = unmarshal_route_strings(&datum_string(&row[3])).map_err(|e| {
+                route_strings = unmarshal_route_strings(&row.get_string(3)).map_err(|e| {
                     errors::annotate(e, format!("invalid routes in restore registration {id}"))
                 })?;
-                route_hash = datum_string(&row[4]);
+                route_hash = row.get_string(4);
                 offset = 3;
             }
             let mut info = RegistrationInfo {
@@ -793,11 +786,11 @@ impl Registry {
                 route_strings,
                 route_hash,
                 filter_hash_input: String::new(),
-                start_ts: datum_u64(&row[2 + offset]),
-                restored_ts: datum_u64(&row[3 + offset]),
-                upstream_cluster_id: datum_u64(&row[4 + offset]),
+                start_ts: row.get_uint64(2 + offset),
+                restored_ts: row.get_uint64(3 + offset),
+                upstream_cluster_id: row.get_uint64(4 + offset),
                 with_sys_table: row[5 + offset].get_int64() != 0,
-                cmd: datum_string(&row[7 + offset]),
+                cmd: row.get_string(7 + offset),
             };
             normalize_registration_routes(&mut info).map_err(|e| {
                 errors::annotate(e, format!("invalid routes in restore registration {id}"))
@@ -969,9 +962,9 @@ impl Registry {
             return Ok(info.restored_ts);
         };
         let (id, existing_ts, status, heartbeat) = (
-            datum_u64(&row[0]),
-            datum_u64(&row[1]),
-            datum_string(&row[2]),
+            row.get_uint64(0),
+            row.get_uint64(1),
+            row.get_string(2),
             row[3].get_int64(),
         );
         tidb_log::info(
@@ -1111,7 +1104,7 @@ impl Registry {
                 })?;
             Ok(rows
                 .first()
-                .is_some_and(|r| datum_string(&r[0]) == TaskStatus::Paused.as_str()))
+                .is_some_and(|r| r.get_string(0) == TaskStatus::Paused.as_str()))
         })
     }
 }

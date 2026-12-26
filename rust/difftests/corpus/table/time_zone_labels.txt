@@ -11,7 +11,7 @@ begin
 set time_zone='SYSTEM'
 rollback
 select @@time_zone
-set time_zone='utc'
+set time_zone='UTC'
 select @@time_zone
 set time_zone='system'
 select @@time_zone

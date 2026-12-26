@@ -36,7 +36,7 @@ use super::aggregation::{
 };
 use super::apply::{find_child_full_schema, LogicalApply};
 use super::cte::{
-    extract_correlated_cols_for_plan, get_has_tiflash, CteClass, CtePredicatePushDown, LogicalCTE,
+    get_has_tiflash, CteClass, CtePredicatePushDown, LogicalCTE,
     LogicalCTETable,
 };
 use super::data_source::{DataSource};
@@ -71,7 +71,7 @@ use super::table_scan::LogicalTableScan;
 use super::tikv_single_gather::TiKVSingleGather;
 use super::topn::LogicalTopN;
 use super::union_all::{LogicalPartitionUnionAll, LogicalUnionAll};
-use super::union_scan::{contains_virtual_column, LogicalUnionScan, EXTRA_PHYS_TBL_ID};
+use super::union_scan::{LogicalUnionScan, EXTRA_PHYS_TBL_ID};
 use super::window::{
     BoundType, FrameBound, FrameType, LogicalWindow, RangeCmpDataType, WindowFrame,
 };
@@ -270,7 +270,7 @@ fn selection_adds_its_own_columns_to_the_child_request() {
         BaseLogicalPlan::with_id(1, LogicalSelection::TYPE, 0),
         vec![eq(col_expr(5), one())],
     );
-    let requested = selection.child_used_cols(&[column(2)]);
+    let requested = selection.child_used_cols(vec![column(2)]);
     let ids: Vec<i64> = requested.iter().map(|c| c.unique_id).collect();
     assert_eq!(ids, vec![2, 5]);
 }
@@ -441,10 +441,10 @@ fn aggregation_can_pull_up_needs_no_grouping_and_null_arguments() {
         vec![agg("sum", vec![col_expr(1)])],
         Vec::new(),
     );
-    assert!(sum.can_pull_up(&child));
+    assert!(sum.can_pull_up(&tidb_expr::expr_util::RealFunctionBuilder::new(&tidb_exprctx::NoColumns), &child));
     sum.group_by_items = vec![col_expr(1)].into();
     assert!(
-        !sum.can_pull_up(&child),
+        !sum.can_pull_up(&tidb_expr::expr_util::RealFunctionBuilder::new(&tidb_exprctx::NoColumns), &child),
         "a grouping makes the pull-up unsound"
     );
 
@@ -454,7 +454,7 @@ fn aggregation_can_pull_up_needs_no_grouping_and_null_arguments() {
         Vec::new(),
     );
     assert!(
-        !count.can_pull_up(&child),
+        !count.can_pull_up(&tidb_expr::expr_util::RealFunctionBuilder::new(&tidb_exprctx::NoColumns), &child),
         "COUNT's constant argument is not NULL over an empty input"
     );
 }
@@ -1053,6 +1053,10 @@ fn join_redundant_column_mapping_round_trips() {
         .unwrap();
     assert_eq!(resolved.unique_id, 2);
 
+    // The hidden side of an outer join keeps its own values.
+    join.join_type = LogicalJoinType::LeftOuter;
+    assert!(join.resolve_redundant_column(&redundant, &output, &[]).is_none());
+
     // A type mismatch is refused, so no wrong value is ever read back.
     let differently_typed = Column::new(98, FieldType::new(FieldTypeCode::Varchar));
     assert!(!join.register_redundant_column_mapping(&differently_typed, &column(2), &output));
@@ -1209,7 +1213,7 @@ fn data_source_build_key_info_adds_the_int_primary_key() {
                 info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
                 info
             }),
-    ];
+    ].into();
     let mut output = schema(&[1, 2]);
     source.build_key_info(&mut output, Vec::new());
     assert_eq!(output.pk_or_uk.len(), 1);
@@ -1281,7 +1285,7 @@ fn data_source_unique_index_keys_keep_nullability_and_pruning_semantics() {
                 info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
                 info
             }),
-    ];
+    ].into();
     source.set_table_indices(vec![tidb_model::GoShared::new(tidb_model::IndexInfo {
         columns: vec![
             tidb_model::IndexColumn {
@@ -2938,7 +2942,7 @@ fn cte_extracts_correlated_cols_from_the_seed_subtree() {
         vec![eq(cor_expr(1), one())],
     )));
     // The walk reaches BOTH levels.
-    assert_eq!(extract_correlated_cols_for_plan(&seed).len(), 2);
+    assert_eq!(crate::correlated_misc::extract_correlated_cols_4_logical_plan(&seed).len(), 2);
 
     let c = cte(cte_class(|class| {
         class.seed_part_logical_plan = Some(Box::new(seed));
@@ -3148,15 +3152,10 @@ fn union_scan_holds_back_virtual_column_predicates() {
     generated.virtual_expr = Some(Box::new(one()));
     let split = LogicalUnionScan::predicate_push_down(&[
         eq(col_expr(1), one()),
-        eq(Expression::Column(generated.clone()), one()),
+        eq(Expression::Column(generated), one()),
     ]);
     assert_eq!(split.without_virtual_column.len(), 1);
     assert_eq!(split.with_virtual_column.len(), 1);
-    assert!(contains_virtual_column(&eq(
-        Expression::Column(generated),
-        one()
-    )));
-    assert!(!contains_virtual_column(&eq(col_expr(1), one())));
 }
 
 /// Go `LogicalUnionScan.PruneColumns` (`logical_union_scan.go:88`): the handle,
@@ -4308,4 +4307,22 @@ fn possible_properties_take_the_session_tiflash_and_mpp_switches() {
 
 fn grouping_set(ids: &[i64]) -> GroupingSet {
     GroupingSet(vec![GroupingExprs(ids.iter().map(|id| Expression::Column(column(*id))).collect())])
+}
+
+/// Go `coreusage.ExtractCorrelatedCols4LogicalPlan` appends a plan's own
+/// columns, then its children's from left to right.
+#[test]
+fn correlated_cols_of_a_plan_come_from_left_to_right() {
+    let selection = |id, column, children| {
+        let mut base = BaseLogicalPlan::with_id(id, LogicalSelection::TYPE, 0);
+        base.set_children(children);
+        LogicalPlan::Selection(Box::new(LogicalSelection::new(base, vec![eq(cor_expr(column), one())])))
+    };
+    let plan = selection(1, 1, vec![selection(2, 2, vec![selection(3, 3, vec![])]), selection(4, 4, vec![])]);
+    let order: Vec<i64> = crate::correlated_misc::extract_correlated_cols_4_logical_plan(&plan)
+        .iter()
+        .map(|column| column.column.unique_id)
+        .collect();
+    assert_eq!(order, [1, 2, 3, 4]);
+    plan.dismantle();
 }

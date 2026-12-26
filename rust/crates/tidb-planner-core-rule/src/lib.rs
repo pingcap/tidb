@@ -198,7 +198,7 @@ impl LogicalOptRule for BuildKeySolver {
         plan: LogicalPlan,
     ) -> Result<(LogicalPlan, bool), (LogicalPlan, PlanError)> {
         Ok((
-            tidb_planner_core_operator_logicalop::rewrite::build_key_info_portal_with_allocator(plan, _ctx.column_allocator),
+            tidb_planner_core_operator_logicalop::rewrite::build_key_info_portal(plan, _ctx.column_allocator),
             false,
         ))
     }

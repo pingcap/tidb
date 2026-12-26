@@ -33,6 +33,22 @@ pub fn from_environment(
     Ok(Some(Proxy::custom(move |url| selector.proxy_for(url).cloned())))
 }
 
+/// A client over Go's `http.DefaultTransport`: its dialer timeout and
+/// `ProxyFromEnvironment`: `HTTP_PROXY` / `HTTPS_PROXY` (upper case first)
+/// minus `NO_PROXY`, never for a loopback host -- and never the operating
+/// system's proxy settings, which reqwest would otherwise read. Go's default
+/// client has no whole-request timeout.
+pub fn default_transport_client_builder() -> Result<reqwest::blocking::ClientBuilder, String> {
+    let builder = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(None)
+        .connect_timeout(std::time::Duration::from_secs(30));
+    Ok(match from_environment(|key| std::env::var(key).ok()).map_err(str::to_owned)? {
+        Some(proxy) => builder.proxy(proxy),
+        None => builder,
+    })
+}
+
 /// Go `http.ProxyFromEnvironment` as a function of the request URL: the
 /// proxy for it, or `None` to dial it directly.
 pub struct Selector {

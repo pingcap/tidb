@@ -25,7 +25,7 @@ use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use std::borrow::Cow;
 
 use tidb_ast::{DmlStmt, SessionStmt, Stmt, Visitable, Visitor};
-use tidb_datatype::Datum;
+use tidb_datatype::{Datum, FieldTypeFlags};
 use tidb_driver_error::DriverError;
 use tidb_hack::{GoCaseCompare, GoToLower};
 
@@ -41,31 +41,27 @@ enum ResourceGroupHintRejection {
     AccessDenied,
 }
 
-/// Go `SysVar.GetNativeValType` (`pkg/sessionctx/variable/variable.go:455`),
-/// which `rewriteSystemVariable` applies to every `@@var` it folds into a
-/// constant: the registry's `Type` -- not the variable's name -- decides the
-/// value's domain. `TypeBool` becomes the signed `1`/`0` of `TiDBOptOn`, so
-/// `SELECT @@autocommit` reports `1` and never the stored `ON`; `TypeUnsigned`
-/// becomes a number; every other type stays the stored string.
-///
-/// Go builds a `Uint` datum for `TypeUnsigned`, which this AST has no literal
-/// for: [`Expr::Int`] carries the digits, and `eval_in` settles the datum —
-/// `Int` below `i64::MAX`, `UInt` above — so the full unsigned domain renders
-/// as a number exactly as go's does.
-fn sysvar_native_expr(name: &str, value: String) -> tidb_ast::Expr {
-    use tidb_ast::Expr;
-    match sysvar::get_sys_var(name).map(|def| def.var_type) {
-        Some(sysvar::TypeFlag::Bool) => {
-            let on = value.eq_ignore_ascii_case("ON") || value == "1";
-            Expr::Int(tidb_ast::ToSmolStr::to_smolstr(&i32::from(on)))
-        }
-        Some(sysvar::TypeFlag::Unsigned)
-            if value.parse::<i64>().is_ok() || value.parse::<u64>().is_ok() =>
-        {
-            Expr::Int(value.into())
-        }
-        _ => Expr::String(value),
+/// The constant Go `rewriteSystemVariable` puts in place of a `@@var`: the
+/// value in its variable's native type, a string in the connection's character
+/// set and collation and a number in `binary`.
+fn system_variable_constant(def: &sysvar::SysVarDef, value: &str, vars: &crate::SessionVars) -> tidb_ast::Expr {
+    let (datum, code, flags) = def.get_native_val_type(value);
+    let mut field_type = tidb_datatype::FieldType::new(code);
+    if flags.unsigned {
+        field_type.add_flags(FieldTypeFlags::UNSIGNED);
     }
+    if flags.binary {
+        field_type.add_flags(FieldTypeFlags::BINARY);
+    }
+    if code == tidb_datatype::FieldTypeCode::VarString {
+        let info = vars.charset_info();
+        field_type.set_charset_name(&info.0);
+        field_type.set_collation_name(&info.1);
+    } else {
+        field_type.set_charset_name("binary");
+        field_type.set_collation_name("binary");
+    }
+    tidb_expr::ValueExprDatum { datum, field_type }.into_expr()
 }
 
 /// One complete mutable AST pass for variable substitution.
@@ -228,7 +224,7 @@ impl Session {
     pub fn statement_resource_group<'a>(&'a self, stmt: &Stmt) -> Cow<'a, str> {
         // A statement without hints runs in the session's group; only hints
         // are parsed for a `RESOURCE_GROUP` one.
-        if statement_hints(stmt).is_none_or(|hints| hints.is_empty()) {
+        if statement_hints(stmt).is_empty() {
             return Cow::Borrowed(&self.vars.resource_group);
         }
         let stmt_hints = parse_statement_hints_without_catalog(stmt, &self.vars.current_db);
@@ -297,6 +293,24 @@ impl Session {
         }
     }
 
+    /// Go `ExecuteStmt`'s `ResourceGroupQueryTotalCounter` of a statement that
+    /// ran.
+    pub(crate) fn count_resource_group_query(&self) {
+        let group = &self.active_resource_group;
+        if group.is_empty() {
+            return;
+        }
+        let mut counted = self.statement_handles.resource_group_queries.borrow_mut();
+        match &*counted {
+            Some((name, counter)) if name == group => counter.inc(),
+            _ => {
+                let counter = tidb_metrics::session::RESOURCE_GROUP_QUERY_TOTAL.with_label_values(&[group, group]);
+                counter.inc();
+                *counted = Some((group.clone(), counter));
+            }
+        }
+    }
+
     /// Publishes the statement's resource group to this connection's
     /// process-list entry.
     pub(crate) fn publish_statement_resource_group(&mut self) {
@@ -353,10 +367,7 @@ impl Session {
 
     fn resolve_statement_resource_group(&mut self, stmt: &Stmt) {
         self.active_resource_group.clone_from(&self.vars.resource_group);
-        let Some(hints) = statement_hints(stmt) else {
-            return;
-        };
-        if hints.is_empty() {
+        if statement_hints(stmt).is_empty() {
             return;
         }
         let stmt_hints = parse_statement_hints_without_catalog(stmt, &self.vars.current_db);
@@ -424,6 +435,8 @@ impl Session {
             }
         }
         let database = self.current_database().to_owned();
+        // For Go `checkSubQueryPrivilege`, in a SET and in its PREPARE.
+        let ctx = &self.with_sub_query_privilege_check(ctx.clone());
         let (plan, visits) = self.with_catalog_retrieving(ctx, |catalog| {
             tidb_executor::driver::plan_set_stmt(&set, catalog, &database, ctx)
         })?;
@@ -525,12 +538,17 @@ impl Session {
         } else {
             value.clone()
         };
-        // The value stored, not what `GetGlobal` reports for it (an LDAP
-        // bind password reads back masked).
-        let result = self
-            .vars
-            .set_global_sys_var(name, value)
-            .and_then(|()| self.vars.global_sysvars().get(name));
+        // The value stored, not what a read reports for it: an LDAP bind
+        // password reads back masked, and a value a `Validation` let through
+        // outside the variable's range reads back clamped. An INSTANCE-only
+        // variable has no row.
+        let result = self.vars.set_global_sys_var(name, value).and_then(|()| {
+            let globals = self.vars.global_sysvars();
+            match globals.overrides().remove(&name.to_ascii_lowercase()) {
+                Some(stored) => Ok(stored),
+                None => globals.get(name),
+            }
+        });
         self.swap_globals(live);
         self.take_var_warnings();
         // `SetGlobal` stores Go's type-normalized value, which the hooks
@@ -778,7 +796,7 @@ impl Session {
                     _ => self.vars.get_system(name),
                 };
                 match result {
-                    Ok(value) => sysvar_native_expr(name, value),
+                    Ok(value) => system_variable_constant(def, &value, &self.vars),
                     Err(error) => return Err(var_error(error)),
                 }
             }
@@ -816,13 +834,11 @@ impl Session {
     ///
     pub(crate) fn apply_set_var_hints(&mut self, stmt: &Stmt) -> Result<(), DriverError> {
         let from_cached_plan = std::mem::take(&mut self.hints_from_cached_plan);
-        let Some(hints) = statement_hints(stmt) else {
-            return Ok(());
-        };
+        let hints = statement_hints(stmt);
         if hints.is_empty() {
             return Ok(());
         }
-        self.apply_hints(stmt, hints, from_cached_plan)
+        self.apply_hints(stmt, &hints, from_cached_plan)
     }
 
     /// [`Self::apply_set_var_hints`] of a statement that carries hints.
@@ -861,7 +877,23 @@ impl Session {
         // Go takes a cached plan's hints from the entry (`StmtHints`), whose
         // parse warned when the plan was built.
         if !from_cached_plan {
-            for warning in warnings {
+            // Go extracts the hints before it parses them, and an EXPLAIN's
+            // target once more for the EXPLAIN itself.
+            let extracted = match stmt {
+                Stmt::Admin(admin) => match &**admin {
+                    tidb_ast::AdminStmt::Explain(explain) => explain
+                        .statement()
+                        .map(|inner| {
+                            let mut twice = tidb_hint::check_insert_stmt_hint_duplicated(inner);
+                            twice.extend_from_within(..);
+                            twice
+                        })
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                },
+                _ => tidb_hint::check_insert_stmt_hint_duplicated(stmt),
+            };
+            for warning in extracted.into_iter().chain(warnings) {
                 self.append_sql_warning(tidb_context::SqlWarn::from_error(
                     tidb_context::WarningLevel::Warning,
                     warning.code,
@@ -982,27 +1014,21 @@ fn add_extra_limit(stmt: &mut Stmt, cap: u64) {
 /// SQL bindings may replace a statement's hints later in optimization; that
 /// producer belongs to `pkg/bindinfo` and is deliberately not folded into
 /// this direct-AST helper.
-pub(crate) fn statement_hints(stmt: &Stmt) -> Option<&tidb_ast::HintList> {
+pub(crate) fn statement_hints(stmt: &Stmt) -> Cow<'_, tidb_ast::HintList> {
     match stmt {
-        Stmt::Query(query) => match &**query {
-            tidb_ast::QueryStmt::Select(select) => Some(&select.hints),
-            tidb_ast::QueryStmt::SetOpr(set_opr) => set_opr.terms.first().and_then(|term| {
-                if let tidb_ast::SetOprTermBody::Select(select) = &term.body {
-                    Some(&select.hints)
-                } else {
-                    None
-                }
-            }),
+        Stmt::Dml(dml) => match &**dml {
+            DmlStmt::Batch(batch) => match &batch.dml {
+                tidb_ast::BatchDml::Insert(insert) => Cow::Borrowed(&insert.hints),
+                tidb_ast::BatchDml::Update(update) => Cow::Borrowed(&update.hints),
+                tidb_ast::BatchDml::Delete(delete) => Cow::Borrowed(&delete.hints),
+            },
+            _ => tidb_hint::stmt_node_table_hints(stmt),
         },
-        Stmt::Dml(dml) => dml_hints(dml),
-        Stmt::Admin(admin) => {
-            if let tidb_ast::AdminStmt::Explain(explain) = &**admin {
-                explain.statement().and_then(statement_hints)
-            } else {
-                None
-            }
-        }
-        Stmt::Ddl(_) | Stmt::Session(_) => None,
+        Stmt::Admin(admin) => match &**admin {
+            tidb_ast::AdminStmt::Explain(explain) => explain.statement().map(statement_hints).unwrap_or_default(),
+            _ => Cow::default(),
+        },
+        _ => tidb_hint::stmt_node_table_hints(stmt),
     }
 }
 
@@ -1037,11 +1063,12 @@ pub(crate) fn parse_statement_hints_without_catalog(
     stmt: &Stmt,
     current_database: &str,
 ) -> tidb_hint::StmtHints {
-    let Some(hints) = statement_hints(stmt).filter(|hints| !hints.is_empty()) else {
+    let hints = statement_hints(stmt);
+    if hints.is_empty() {
         // Go `ParseStmtHints` of no hints: the defaults.
         return tidb_hint::StmtHints::default();
-    };
-    parse_hints_without_catalog(hints, current_database)
+    }
+    parse_hints_without_catalog(&hints, current_database)
 }
 
 #[inline(never)] // seldom run: kept out of its hot caller
@@ -1058,23 +1085,6 @@ fn parse_hints_without_catalog(hints: &tidb_ast::HintList, current_database: &st
         REPLICA_READ_FOLLOWER,
     )
     .0
-}
-
-fn dml_hints(dml: &DmlStmt) -> Option<&tidb_ast::HintList> {
-    match dml {
-        DmlStmt::Insert(insert) => Some(&insert.hints),
-        DmlStmt::Update(update) => Some(&update.hints),
-        DmlStmt::Delete(delete) => Some(&delete.hints),
-        DmlStmt::Batch(batch) => match &batch.dml {
-            tidb_ast::BatchDml::Insert(insert) => Some(&insert.hints),
-            tidb_ast::BatchDml::Update(update) => Some(&update.hints),
-            tidb_ast::BatchDml::Delete(delete) => Some(&delete.hints),
-        },
-        DmlStmt::ImportInto(_)
-        | DmlStmt::LoadData(_)
-        | DmlStmt::DistributeTable(_)
-        | DmlStmt::Call(_) => None,
-    }
 }
 
 /// On a node serving several keyspaces a tenant sets its keyspace's GLOBAL

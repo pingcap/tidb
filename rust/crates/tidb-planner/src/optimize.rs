@@ -313,7 +313,7 @@ fn optimize_rounds(
     // round's build sets signals too.
     let enabled_rounds: Vec<&AlternativeRound> = ALTERNATIVE_ROUNDS
         .iter()
-        .filter(|round| (round.enabled)(ctx))
+        .filter(|round| !signals.skip_rounds.load(Ordering::Acquire) && (round.enabled)(ctx))
         .collect();
     let mut last_alt_round_err = None;
     for alternative in enabled_rounds {
@@ -363,6 +363,9 @@ use crate::stmt_ctx::PlannerStmtCtx as _;
 
 /// What Go's executor gives the planner for one statement's planning.
 pub trait PlanningHooks {
+    /// Go `PlanBuilderOptNoExecution`: the plan is built for what it reads
+    /// alone, so its uncorrelated subqueries stay in it and none is run.
+    fn no_execution(&self) -> bool;
     /// Go's `EvalSubqueryFirstRow` function variable, which the executor
     /// sets: run a subquery's physical plan for its first row.
     fn eval_subquery_first_row(&self) -> EvalSubqueryFirstRow;
@@ -471,6 +474,9 @@ impl BuilderParts<'_> {
         let evaluator = |inner: &LogicalPlan, kind: SubqueryKind, opt_flag: u64, evaluate: bool| {
             evaluate_subquery(self, inner, kind, opt_flag, evaluate)
         };
+        let privilege_check = |visits: &[VisitInfo]| {
+            crate::privilege_check::check_sub_query_privilege(ctx, visits)
+        };
         let prune_fallback = |table_id: i64, table_name: &str| {
             dynamic_prune_fallback(catalog, ctx, table_id, table_name)
         };
@@ -483,6 +489,7 @@ impl BuilderParts<'_> {
         let mut builder =
             PlanBuilder::new(&source, ctx, self.plan_ids, self.column_ids, session_zone)
                 .with_subquery_evaluator(&evaluator)
+                .with_sub_query_privilege_check(&privilege_check)
                 .with_default_evaluator(&defaults)
                 .with_insert_default_evaluator(&insert_defaults)
                 .with_mpp_warning_sink(ctx);
@@ -491,6 +498,7 @@ impl BuilderParts<'_> {
         }
         // Go `PlanBuilder.Init(sctx, ...)`: the session variables the build reads.
         builder.init_session_vars();
+        builder.flags.disable_subquery_preprocessing = hooks.no_execution();
         builder.set_partition_processor_enabled(
             ctx.static_partition_prune()
                 && !query.is_some_and(|query| {
@@ -1110,6 +1118,7 @@ pub fn optimize_query_stmt(
     // Go `optimize` -> `buildLogicalPlan` -> `PlanBuilder.Build`, past
     // `TryFastPlan`: the statement's one build, whose visit infos
     // `CheckPrivilege` reads before the optimizer runs.
+    crate::privilege_check::check_select_into(query)?;
     let (logical, physical) = optimize_query(parts, query, BuildVisits::Check, QueryBuild::Statement)
         .map_err(planner_error_to_driver)?;
     // Go's collector frees the logical plan after the response is written.
@@ -1598,6 +1607,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
             &limited,
         )
         .map_err(|error| {
+            planner_context.drain_fold_warnings();
             hint_warnings.extend(planner_context.take_warnings());
             crate::plan_cache::GenerateNewPlanError { error, warnings: hint_warnings }
         })
@@ -2041,9 +2051,7 @@ pub fn gen_brief_plan(
     let mut plan_text: Vec<Vec<String>> = Vec::new();
     for root in roots.into_iter().map(crate::flat_plan::into_plan_order) {
         let mut explain = crate::explain::Explain::new(
-            crate::flat_plan::planner_explain_format(
-                tidb_sessionctx::explain_format::ExplainFormat::Brief,
-            ),
+            tidb_sessionctx::explain_format::ExplainFormat::Brief,
             false,
             root,
         );

@@ -132,7 +132,15 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
     }
 
     fn hypo_indexes(&self) -> std::sync::Arc<tidb_variable::hypo_index::HypoIndexes> {
-        std::sync::Arc::clone(&self.hypo_indexes)
+        let hinted = &self.stmt_hints.hinted_hypo_indexes;
+        if hinted.is_empty() {
+            return std::sync::Arc::clone(&self.hypo_indexes);
+        }
+        std::sync::Arc::new(self.hypo_indexes.with_hinted(hinted.iter().flat_map(|(database, tables)| {
+            tables.iter().flat_map(move |(table, indexes)| {
+                indexes.values().map(move |index| (database.as_str(), table.as_str(), index))
+            })
+        })))
     }
 
     fn advisory_locks_ref(&self) -> &tidb_sessionctx::advisory_lock_state::AdvisoryLockSession {
@@ -263,7 +271,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &self.vars.rng
     }
 
-    fn builtin_function_usage_inc_fn(&self) -> Arc<dyn Fn(&str) + Send + Sync> {
+    fn builtin_function_usage_inc_fn(&self) -> Arc<dyn Fn(&'static str) + Send + Sync> {
         Arc::clone(self.statement_handles.builtin_function_usage_inc.get_or_init(|| {
             let usage = self.builtin_function_usage_cell();
             Arc::new(move |scalar_func_sig_name| {
@@ -520,12 +528,12 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &mut self.stmt_hints
     }
 
-    fn transaction_table_delta_ref(&self) -> &std::sync::Arc<tidb_variable::table_delta::TableDeltaMap> {
-        &self.transaction_table_delta
+    fn txn_writes_ref(&self) -> &std::sync::Arc<tidb_variable::table_delta::TxnWrites> {
+        &self.txn_writes
     }
 
-    fn transaction_table_delta_mut(&mut self) -> &mut std::sync::Arc<tidb_variable::table_delta::TableDeltaMap> {
-        &mut self.transaction_table_delta
+    fn txn_writes_mut(&mut self) -> &mut std::sync::Arc<tidb_variable::table_delta::TxnWrites> {
+        &mut self.txn_writes
     }
 
 
@@ -594,6 +602,14 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         body: impl FnOnce(&mut tidb_infoschema::SessionExtendedInfoSchema) -> Result<T, DriverError>,
     ) -> Result<T, DriverError> {
         Session::with_catalog_mut(self, body)
+    }
+
+    fn with_catalog_retrieving<T>(
+        &mut self,
+        ctx: &tidb_sessionctx::StmtContext,
+        attempt: impl FnMut(&mut tidb_infoschema::SessionExtendedInfoSchema) -> Result<T, DriverError>,
+    ) -> Result<T, DriverError> {
+        Session::with_catalog_retrieving(self, ctx, attempt)
     }
 
     fn statement_txn_mode(&self) -> SessionTxnMode {
@@ -787,10 +803,6 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
             .get(tidb_breakpoint::NOTIFY_BREAK_POINT_FUNC_KEY)
             .and_then(|value| value.downcast_ref::<Arc<dyn Fn(String) + Send + Sync + 'static>>())
             .cloned()
-    }
-
-    fn observe_parse_duration(&self, seconds: f64, internal: bool) {
-        tidb_metrics::session::observe_parse_duration(seconds, internal);
     }
 }
 

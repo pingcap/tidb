@@ -25,7 +25,7 @@
 
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use tidb_ast::{LoadDataOnDuplicate, LoadDataStmt, Stmt};
-use tidb_executor::load_data::{LoadDataExec, LoadDataReaderBuilder};
+use tidb_executor::load_data::{LoadDataExec, LoadDataReaderBuilder, LoadDataSource};
 
 use crate::{DriverError, StmtOutput};
 
@@ -41,6 +41,12 @@ impl LoadDataExec for crate::Session {
         let mut statement = Stmt::Dml(tidb_ast::NodeBox::new(tidb_ast::DmlStmt::LoadData(Box::new(load.clone()))));
         tidb_planner::preprocess::schema_read_only_checker(&mut statement, &*self)
             .map_err(tidb_executor::driver::planner_error_to_driver)?;
+        // LOCAL paths name client files and must not be interpreted as
+        // storage URLs.
+        if !load.local {
+            tidb_planner::plan_builder::parse_import_source(&load.path, &|| self.cloud_storage_allowed_endpoints())
+                .map_err(tidb_executor::driver::planner_error_to_driver)?;
+        }
         let current_db = self.vars.current_db.clone();
         let env = self.load_data_env();
         let privileges = match load.table.as_slice() {
@@ -62,6 +68,14 @@ impl LoadDataExec for crate::Session {
 }
 
 impl crate::Session {
+    /// `@@global.tidb_cloud_storage_allowed_endpoints`.
+    pub(crate) fn cloud_storage_allowed_endpoints(&self) -> Option<String> {
+        self.vars
+            .global_sysvars()
+            .get(tidb_vardef::tidb_vars::TIDB_CLOUD_STORAGE_ALLOWED_ENDPOINTS)
+            .ok()
+    }
+
     /// Go `clientConn.preprocessLoadDataLocal` accepted the statement (the
     /// client can send files) and the executor was built: on success the
     /// connection may request the file. A failure is the statement's error,
@@ -120,32 +134,42 @@ impl crate::Session {
             return Err(not_allowed());
         }
         let prepared = self.prepare_load_data(load)?;
-        if !load.local {
-            // Go `InitDataFiles`: only a remote URL is read; a server path is
-            // refused once the executor is built.
-            return Err(DriverError::from((&tidb_exeerrors::ERR_LOAD_DATA_FROM_SERVER_DISK).gen_with_stack(format!(
-                    "Don't support load data from tidb-server's disk. Or if you want to load local data via client, the path of INFILE '{}' needs to specify the clause of LOCAL first",
-                    load.path
-                ))));
-        }
-        let builder = builder.ok_or_else(not_allowed)?;
+        // Go `LoadDataExec.Next`'s `loadRemote`.
+        let controller = if load.local {
+            None
+        } else {
+            Some(self.with_catalog_mut(|catalog| tidb_executor::load_data::load_remote(&prepared, catalog))?)
+        };
         let env = self.load_data_env();
         let restrictive = env.strict_sql_mode && load.on_duplicate != LoadDataOnDuplicate::Ignore;
         let ctx = self
             .statement_context_ignoring(true, !restrictive)
             .with_statement_priority(tidb_executor::stmt_ctx_build::statement_priority(stmt))
             .with_statement_class(tidb_sessionctx::StatementClass::LoadData);
+        // Go `LoadDataWorker.checkAndInsertOneBatch`: LOW_PRIORITY lowers both
+        // the reads and the commit of the transaction it writes in.
+        if ctx.statement_priority() == tidb_ast::StatementPriority::Low {
+            self.statement_kv_context.update(|context| context.txn_priority = Some(tidb_kv::Priority::Low));
+        }
         let current_db = self.vars.current_db.clone();
         let result = self.with_staged_catalog(|catalog| {
+            let source = match (&controller, &builder) {
+                (Some(controller), _) => LoadDataSource::Remote(controller),
+                (None, Some(builder)) => LoadDataSource::Client(&**builder),
+                (None, None) => return Err(not_allowed()),
+            };
             tidb_executor::load_data::run_load_data(
                 &prepared,
-                &*builder,
+                source,
                 catalog,
                 &current_db,
                 &ctx,
                 &env,
             )
         });
+        if let Some(controller) = &controller {
+            controller.close();
+        }
         self.drain_eval_warnings(&ctx);
         self.vars.statement_insert_id = ctx
             .published_last_insert_id()

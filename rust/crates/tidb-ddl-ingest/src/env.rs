@@ -2,6 +2,8 @@
 //! Go `pkg/ddl/ingest/env.go`.
 use crate::Result;
 use std::path::{Path, PathBuf};
+use tidb_log::{Field, Value};
+use tidb_logutil::zap_error;
 
 /// Go `GetIngestTempDataDir`.
 pub fn get_ingest_temp_data_dir() -> PathBuf {
@@ -11,7 +13,19 @@ pub fn get_ingest_temp_data_dir() -> PathBuf {
 /// Go `GenIngestTempDataDir`.
 pub fn gen_ingest_temp_data_dir() -> Result<PathBuf> {
     let path = get_ingest_temp_data_dir();
-    create_dir(&path)?;
+    let logger = tidb_ddl_logutil::ddl_ingest_logger();
+    let sort_path = || Field::string("sort path", path.display().to_string());
+    if let Err(error) = std::fs::metadata(&path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            logger.error("stat ingest sort path error", &[sort_path(), zap_error(&error)]);
+            return Err(error.into());
+        }
+    }
+    if let Err(error) = create_dir(&path) {
+        logger.error("create ingest sort path error", &[sort_path(), zap_error(&error)]);
+        return Err(error.into());
+    }
+    logger.info("the ingest sorted directory", &[Field::string("data path", path.display().to_string())]);
     Ok(path)
 }
 /// Go `os.MkdirAll(path, 0700)` used by ingest.
@@ -202,11 +216,26 @@ static LIGHTNING_ENV: std::sync::OnceLock<LightningEnv> = std::sync::OnceLock::n
 pub fn init_global_lightning_env(path: &Path) -> bool {
     use std::sync::{Arc, atomic::Ordering};
     let cfg = tidb_config::config_tree::config::get_global_config();
+    let logger = tidb_ddl_logutil::ddl_ingest_logger();
     if cfg.store.0 != tidb_config::store::STORE_TYPE_TIKV {
+        logger.warn(
+            LIT_WARN_ENV_INIT_FAIL,
+            &[
+                Field::string("storage limitation", "only support TiKV storage"),
+                Field::string("current storage", cfg.store.0.to_string()),
+                Field::new("lightning is initialized", Value::Bool(LIT_INITIALIZED.load(Ordering::SeqCst))),
+            ],
+        );
         return false;
     }
-    LIGHTNING_ENV.get_or_init(|| {
-        let mut memory = tidb_memory::mem_total().map(|n| n / 2).unwrap_or(2 << 30);
+    let env = LIGHTNING_ENV.get_or_init(|| {
+        let mut memory = match tidb_memory::mem_total() {
+            Ok(total) => total / 2,
+            Err(error) => {
+                logger.warn("get total memory fail", &[zap_error(error)]);
+                2 << 30
+            }
+        };
         if let Some(value) =
             tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/ingest/setMemTotalInMB")
         {
@@ -215,13 +244,7 @@ pub fn init_global_lightning_env(path: &Path) -> bool {
         let disk_root = Arc::new(crate::disk_root::DiskRootImpl::new(path.to_owned()));
         disk_root.update_usage();
         if let Err(error) = disk_root.startup_check() {
-            tidb_log::warn(
-                "ingest backfill may not be available",
-                &[tidb_log::Field::new(
-                    "error",
-                    tidb_log::Value::Str(error.to_string()),
-                )],
-            );
+            logger.warn("ingest backfill may not be available", &[zap_error(error)]);
         }
         LightningEnv {
             mem_root: Arc::new(crate::mem_root::MemRootImpl::new(memory as i64)),
@@ -230,6 +253,15 @@ pub fn init_global_lightning_env(path: &Path) -> bool {
         }
     });
     LIT_INITIALIZED.store(true, Ordering::SeqCst);
+    logger.info(
+        "init global ingest backend environment finished",
+        &[
+            Field::new("memory limitation", Value::U64(env.mem_root.max_memory_quota() as u64)),
+            Field::string("disk usage info", env.disk_root.usage_info()),
+            Field::new("max open file number", Value::U64(env.rlimit)),
+            Field::new("lightning is initialized", Value::Bool(true)),
+        ],
+    );
     true
 }
 /// Go ingest's initialized process resources.

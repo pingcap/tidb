@@ -159,6 +159,9 @@ pub trait SessionContext {
     /// Go `variable.SessionVarsProvider.GetSessionVars`.
     fn get_session_vars(&self) -> &Self::SessionVars;
 
+    /// Go `vars.TTLJobID = jobID`, answering the job ID it replaces.
+    fn swap_ttl_job_id(&self, job_id: String) -> String;
+
     /// Go `SessionVars.GetGlobalSystemVar`.
     fn get_global_system_var(&self, name: &str) -> Result<String>;
 
@@ -267,6 +270,22 @@ fn sql_args(args: &[Datum]) -> Result<Vec<SqlArg<'_>>> {
         .collect()
 }
 
+/// Go `jobContextKey`.
+struct JobContextKey;
+
+/// Go `WithJobContext`: attributes user-table scans, deletes and their
+/// commits to a TTL job. Metadata operations and the session's setup keep the
+/// original context.
+#[must_use]
+pub fn with_job_context(ctx: &tidb_gocontext::Context, job_id: &str) -> tidb_gocontext::Context {
+    tidb_gocontext::Context::with_value::<JobContextKey, String>(ctx, job_id.to_owned())
+}
+
+/// Go `ctx.Value(jobContextKey{}).(string)`: empty without a job.
+fn ttl_job_id(ctx: &tidb_gocontext::Context) -> &str {
+    ctx.value::<JobContextKey, String>().map_or("", String::as_str)
+}
+
 /// Go's unexported `session` struct.
 ///
 /// Go caches `sctx.GetSQLExecutor()` in a field so `GetSQLExecutor` can hand it
@@ -320,17 +339,11 @@ impl<C: SessionContext> Session for TtlSession<C> {
     }
 
     fn execute_sql(&self, ctx: &tidb_gocontext::Context, sql: &str, args: &[Datum]) -> Result<Vec<Self::Row>> {
-        // Go `kv.WithInternalSourceType(ctx, kv.InternalTxnTTL)`.
-        let ctx = tidb_kv::with_internal_source_type(ctx, tidb_kv::INTERNAL_TXN_TTL);
-        let args = sql_args(args)?;
-        let rs = self.get_sql_executor().execute_internal(&ctx, sql, &args).map_err(sql_exec_error)?;
-        let Some(mut rs) = rs else {
-            return Ok(Vec::new());
-        };
-        let rows = tidb_sqlexec::drain_record_set(&ctx, rs.as_mut(), 8);
-        // Go `defer terror.Log(rs.Close())`.
-        let _ = rs.close();
-        Ok(rows.map_err(sql_exec_error)?.into_iter().map(C::Row::from).collect())
+        let previous_job_id = self.sctx.swap_ttl_job_id(ttl_job_id(ctx).to_owned());
+        let rows = self.execute_sql_in_job(ctx, sql, args);
+        // Go `defer func() { vars.TTLJobID = previousJobID }()`.
+        self.sctx.swap_ttl_job_id(previous_job_id);
+        rows
     }
 
     fn run_in_txn(
@@ -354,8 +367,10 @@ impl<C: SessionContext> Session for TtlSession<C> {
             // context to avoid that this behavior will be changed in the
             // future. Go logs the rollback error through `terror.Log` and
             // drops it.
-            let (rollback_ctx, cancel) =
-                tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), std::time::Duration::from_secs(1));
+            let (rollback_ctx, cancel) = tidb_gocontext::Context::with_timeout(
+                &with_job_context(&tidb_gocontext::Context::background(), ttl_job_id(ctx)),
+                std::time::Duration::from_secs(1),
+            );
             let _ = self.execute_sql(&rollback_ctx, "ROLLBACK", &[]);
             cancel.cancel();
         }
@@ -394,6 +409,21 @@ impl<C: SessionContext> Session for TtlSession<C> {
 }
 
 impl<C: SessionContext> TtlSession<C> {
+    /// Go `ExecuteSQL` with `SessionVars.TTLJobID` set.
+    fn execute_sql_in_job(&self, ctx: &tidb_gocontext::Context, sql: &str, args: &[Datum]) -> Result<Vec<C::Row>> {
+        // Go `kv.WithInternalSourceType(ctx, kv.InternalTxnTTL)`.
+        let ctx = tidb_kv::with_internal_source_type(ctx, tidb_kv::INTERNAL_TXN_TTL);
+        let args = sql_args(args)?;
+        let rs = self.get_sql_executor().execute_internal(&ctx, sql, &args).map_err(sql_exec_error)?;
+        let Some(mut rs) = rs else {
+            return Ok(Vec::new());
+        };
+        let rows = tidb_sqlexec::drain_record_set(&ctx, rs.as_mut(), 8);
+        // Go `defer terror.Log(rs.Close())`.
+        let _ = rs.close();
+        Ok(rows.map_err(sql_exec_error)?.into_iter().map(C::Row::from).collect())
+    }
+
     /// The body of Go's `RunInTxn` between its `defer`s and `success = true`.
     fn run_in_txn_body(
         &self,

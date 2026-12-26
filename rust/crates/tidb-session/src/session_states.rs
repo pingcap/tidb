@@ -48,7 +48,7 @@ impl Session {
         let statement = match stmt {
             tidb_ast::Stmt::Session(session) => match &**session {
                 tidb_ast::SessionStmt::Execute { name, .. } => {
-                    &self.prepared_statements.get(name)?.statement
+                    self.prepared_statements.get(name)?.ast.statement()
                 }
                 _ => stmt,
             },
@@ -86,14 +86,14 @@ impl Session {
     /// Go `session.CheckCanMigrateStates`: whether the session's state can
     /// move to another session.
     pub fn check_can_migrate_states(&self) -> Result<(), DriverError> {
-        // Go `s.txn.Valid()`: a `tidb_snapshot` statement's read context is
-        // no transaction there -- Go reads that snapshot without activating
-        // one -- so only this port's statement-scoped stale context is
-        // excluded.
-        let valid = self
-            .txn_ctx
-            .as_ref()
-            .is_some_and(|txn| !(txn.stale.is_some() && !txn.is_staleness));
+        // Go `s.txn.Valid()`: a transaction `autocommit = 0` opened is only
+        // pending until a statement activates it, which publishes its start
+        // timestamp; `BEGIN` activates its own at once. A `tidb_snapshot`
+        // statement's read context is no transaction there -- Go reads that
+        // snapshot without activating one -- so only this port's
+        // statement-scoped stale context is excluded.
+        let valid = self.server_status_in_trans()
+            && !self.txn_ctx.as_ref().is_some_and(|txn| txn.stale.is_some() && !txn.is_staleness);
         if valid {
             return Err(DriverError::Mysql(MysqlError::from_terror(
                 &tidb_sessionstates::sessionstates_errors::ERR_CANNOT_MIGRATE_SESSION
@@ -224,7 +224,7 @@ impl Session {
                 statement.id,
                 PreparedStmtInfo {
                     name: name.clone(),
-                    stmt_text: statement.original_sql.clone(),
+                    stmt_text: statement.ast.sql().to_owned(),
                     stmt_db: statement.database.clone(),
                     param_types: Vec::new(),
                 },
@@ -390,7 +390,7 @@ impl Session {
             if !self.vars.resource_control_strict_mode()
                 || (self.privilege_bypassed
                     || self.privileges.is_none()
-                    || self.vars.current_user.is_none())
+                    || self.vars.user.is_none())
                 || self.has_dynamic_privilege("RESOURCE_GROUP_ADMIN", false)
                 || self.has_dynamic_privilege("RESOURCE_GROUP_USER", false)
             {
@@ -450,6 +450,17 @@ fn binding_time_to_json(text: &str) -> Value {
 ///
 /// The decoder's error when the text is not Go's shape.
 pub fn parse_session_states(text: &str) -> Result<SessionStates, DriverError> {
+    // Go decodes with a `json.Decoder`, which reports a text that ends early
+    // as `io.ErrUnexpectedEOF`.
+    tidb_goruntime::go_json_scanner::check_valid(text.as_bytes()).map_err(|error| match error {
+        tidb_goruntime::go_json_scanner::SyntaxError::UnexpectedEnd => invalid_state("unexpected EOF"),
+        error => invalid_state(error),
+    })?;
+    if let Some(kind) = tidb_goruntime::go_json_scanner::non_object_kind(text) {
+        return Err(invalid_state(format_args!(
+            "json: cannot unmarshal {kind} into Go value of type sessionstates.SessionStates"
+        )));
+    }
     tidb_sessionstates::decode_session_states(text).map_err(invalid_state)
 }
 

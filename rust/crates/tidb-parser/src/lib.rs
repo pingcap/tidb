@@ -204,16 +204,10 @@ fn advance_line_column(start: (usize, usize), source: &str, limit: usize) -> (us
 
 /// What Go's `Scanner.Errorf` quotes from `offset` on: at most 2048 bytes, and
 /// for a longer rest its length.
-fn near_excerpt(source: &str, offset: usize) -> (&str, String) {
-    let rest = &source[offset.min(source.len())..];
-    if rest.len() <= 2048 {
-        return (rest, String::new());
-    }
-    let mut end = 2048;
-    while !rest.is_char_boundary(end) {
-        end -= 1;
-    }
-    (&rest[..end], format!("(total length {})", rest.len()))
+fn near_excerpt(source: &str, offset: usize) -> (Cow<'_, str>, String) {
+    let (near, length) = raw_bytes::byte_prefix(&source[offset.min(source.len())..], 2048);
+    let total = if length > 2048 { format!("(total length {length})") } else { String::new() };
+    (near, total)
 }
 
 type PResult<T> = Result<T, ParseError>;
@@ -488,12 +482,7 @@ fn parse_one_with_parser_grammar(sql: &str, p: &mut Parser) -> PResult<Stmt> {
         let (encoding, text) = p.source_text(&sql[start..end]);
         stmt.set_text(encoding, text);
     }
-    let (checked_stmt, depth_exceeded) =
-        ast_depth_exceeded(stmt, p.toks.len() > LARGE_AST_VISIT_TOKEN_THRESHOLD);
-    if depth_exceeded {
-        return Err(ast_depth_error(p));
-    }
-    let stmt = checked_stmt.expect("a non-over-depth AST is retained by the depth checker");
+    let stmt = within_ast_depth(stmt, p.toks.len()).ok_or_else(|| ast_depth_error(p))?;
     p.skip_semicolons();
     if !p.at_eof() {
         // go's parser parses the WHOLE input as a statement list: the
@@ -801,15 +790,7 @@ fn parse_multi_with_parser_grammar(sql: &str, p: &mut Parser) -> PResult<Vec<Stm
         // as the single-statement entry point does. A large batch of shallow
         // statements does not need a new large-stack thread for each one.
         let statement_tokens = p.pos - token_start + 1;
-        let (checked_statement, depth_exceeded) = ast_depth_exceeded(
-            statement,
-            statement_tokens > LARGE_AST_VISIT_TOKEN_THRESHOLD,
-        );
-        if depth_exceeded {
-            return Err(ast_depth_error(p));
-        }
-        let statement =
-            checked_statement.expect("a non-over-depth AST is retained by the depth checker");
+        let statement = within_ast_depth(statement, statement_tokens).ok_or_else(|| ast_depth_error(p))?;
         statements.push(statement);
         if !had_delimiter && !p.at_eof() {
             return Err(p.err_here("expected ';' between statements"));
@@ -943,6 +924,9 @@ fn recycle_token_buffer(mut toks: Vec<BorrowedToken<'_>>) {
 const MAX_PARENTHESES_DEPTH: usize = 10_000;
 const MAX_AST_DEPTH: usize = MAX_PARENTHESES_DEPTH + 64;
 const LARGE_AST_VISIT_TOKEN_THRESHOLD: usize = 4_096;
+/// More AST levels than any one token opens: the deepest is a bare table
+/// name's, through the FROM clause, its join and its table source.
+const MAX_AST_LEVELS_PER_TOKEN: usize = 16;
 
 fn parentheses_depth_error(toks: &[BorrowedToken<'_>]) -> Option<ParseError> {
     // The depth never exceeds the number of tokens.
@@ -1028,22 +1012,22 @@ impl Visitor for AstDepthChecker {
     }
 }
 
-fn visit_ast_depth(mut stmt: Stmt) -> (Option<Stmt>, bool) {
+fn visit_ast_depth(mut stmt: Stmt) -> Option<Stmt> {
     let mut checker = AstDepthChecker {
         depth: 0,
         exceeded: false,
     };
     let _ = stmt.accept(&mut checker);
-    if checker.exceeded {
-        drop(stmt);
-        (None, true)
-    } else {
-        (Some(stmt), false)
-    }
+    (!checker.exceeded).then_some(stmt)
 }
 
-fn ast_depth_exceeded(stmt: Stmt, large_stack: bool) -> (Option<Stmt>, bool) {
-    if !large_stack {
+/// `stmt`, parsed from `tokens` tokens, unless it nests deeper than
+/// [`MAX_AST_DEPTH`]. Too few tokens to nest that deep need no walk.
+fn within_ast_depth(stmt: Stmt, tokens: usize) -> Option<Stmt> {
+    if tokens <= MAX_AST_DEPTH / MAX_AST_LEVELS_PER_TOKEN {
+        return Some(stmt);
+    }
+    if tokens <= LARGE_AST_VISIT_TOKEN_THRESHOLD {
         return visit_ast_depth(stmt);
     }
     tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
@@ -1366,7 +1350,9 @@ impl<'sql> Parser<'sql> {
             Some(b'\'') | Some(b'"') => {
                 decode_string_with_mode(rest, self.no_backslash_escapes, self.charset_client)
             }
-            Some(b'`') => rest.trim_matches('`').replace("``", "`"),
+            Some(b'`') => {
+                tidb_lexer::unquote_backticks(rest, self.charset_client).into_owned()
+            }
             _ => rest.to_string(),
         }
     }
@@ -2469,15 +2455,14 @@ pub(crate) struct AsciiFolded {
 }
 
 impl AsciiFolded {
-    fn new(text: &str, upper: bool) -> Self {
+    fn new(text: &str) -> Self {
         let bytes = text.as_bytes();
         if bytes.len() > 64 {
-            let heap = if upper { text.to_ascii_uppercase() } else { text.to_ascii_lowercase() };
-            return Self { inline: [0; 64], len: 0, heap: Some(heap) };
+            return Self { inline: [0; 64], len: 0, heap: Some(text.to_ascii_lowercase()) };
         }
         let mut inline = [0u8; 64];
         for (slot, &byte) in inline.iter_mut().zip(bytes) {
-            *slot = if upper { byte.to_ascii_uppercase() } else { byte.to_ascii_lowercase() };
+            *slot = byte.to_ascii_lowercase();
         }
         Self { inline, len: bytes.len(), heap: None }
     }
@@ -2492,14 +2477,9 @@ impl AsciiFolded {
     }
 }
 
-/// [`str::to_ascii_uppercase`] without a heap copy for keyword-sized words.
-pub(crate) fn ascii_upper(text: &str) -> AsciiFolded {
-    AsciiFolded::new(text, true)
-}
-
 /// [`str::to_ascii_lowercase`] without a heap copy for keyword-sized words.
 pub(crate) fn ascii_lower(text: &str) -> AsciiFolded {
-    AsciiFolded::new(text, false)
+    AsciiFolded::new(text)
 }
 
 fn explain_stmt(analyze: bool, format: String, target: ExplainTarget) -> Stmt {

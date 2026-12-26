@@ -28,8 +28,13 @@ use std::sync::atomic::Ordering;
 use super::*;
 use tidb_hack::{GoCaseCompare, GoToUpper};
 use tidb_hack::go_to_upper;
+use tidb_log::{Field, Value};
 
-fn compare_host(left: &str, right: &str) -> Comparison {
+/// Go `compareHost` (`pkg/privilege/privileges/cache.go`): `%` and the empty
+/// string are catch-alls and come last, patterns that end in `%` come after the
+/// others, and of two of them the longer first.
+#[must_use]
+pub fn compare_host(left: &str, right: &str) -> Comparison {
     if left == "%" || right == "%" {
         return match (left == "%", right == "%") {
             (true, true) => Comparison::Equal,
@@ -183,19 +188,19 @@ impl PrivilegeRegistry {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn lock_db(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<DbPrivKey, u64>> {
+    pub(super) fn lock_db(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<DbPrivKey, u64>> {
         self.db_privs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn lock_table(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<TablePrivKey, u64>> {
+    pub(super) fn lock_table(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<TablePrivKey, u64>> {
         self.table_privs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn lock_column(&self) -> tidb_goruntime::sync::MutexGuard<'_, Vec<ColumnPrivRecord>> {
+    pub(super) fn lock_column(&self) -> tidb_goruntime::sync::MutexGuard<'_, Vec<ColumnPrivRecord>> {
         self.column_privs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -249,19 +254,19 @@ impl PrivilegeRegistry {
             })
     }
 
-    fn lock_dynamic(&self) -> tidb_goruntime::sync::MutexGuard<'_, AccountMap<DynamicPrivs>> {
+    pub(super) fn lock_dynamic(&self) -> tidb_goruntime::sync::MutexGuard<'_, AccountMap<DynamicPrivs>> {
         self.dynamic_privs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn lock_role_edges(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<Account, BTreeSet<Account>>> {
+    pub(super) fn lock_role_edges(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<Account, BTreeSet<Account>>> {
         self.role_edges
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn lock_default_roles(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<Account, BTreeSet<Account>>> {
+    pub(super) fn lock_default_roles(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<Account, BTreeSet<Account>>> {
         self.default_roles
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1180,10 +1185,9 @@ impl PrivilegeRegistry {
         self.has_global_priv(user, host, tidb_mysql::SuperPriv)
     }
 
-    /// [`Self::has_dynamic_priv`] widened to the account's active roles, the
-    /// same way [`Self::has_global_priv_with_roles`] widens the static check
-    /// (captured: `SHOW GRANTS` merges a role's DYNAMIC privileges into the
-    /// account's own dynamic line once the role is active).
+    /// Go `MySQLPrivilege.RequestDynamicVerification(activeRoles, ...)`: each
+    /// step asks the account and its effective roles together, so the
+    /// explicit row, `GRANT OPTION` and SUPER may come from different roles.
     #[must_use]
     pub fn has_dynamic_priv_with_roles(
         &self,
@@ -1194,11 +1198,19 @@ impl PrivilegeRegistry {
         with_grant: bool,
     ) -> bool {
         let _view = self.read_view();
-        self.identities_for_check(user, host, active_roles)
-            .into_iter()
-            .any(|(role_user, role_host)| {
-                self.request_dynamic_verification(&role_user, &role_host, name, with_grant)
-            })
+        let name = go_to_upper(name);
+        if self.has_explicitly_granted_dynamic_privilege_with_roles(user, host, active_roles, &name, with_grant) {
+            return true;
+        }
+        if tidb_sem_compat::is_enabled()
+            && tidb_sem_compat::is_restricted_privilege(&name)
+        {
+            return false;
+        }
+        if with_grant && !self.has_global_priv_with_roles(user, host, active_roles, tidb_mysql::GrantPriv) {
+            return false;
+        }
+        self.has_global_priv_with_roles(user, host, active_roles, tidb_mysql::SuperPriv)
     }
 
     /// Go `MySQLPrivilege.HasExplicitlyGrantedDynamicPrivilege(activeRoles,
@@ -1487,66 +1499,16 @@ impl PrivilegeRegistry {
         peer: Option<&TlsPeerIdentity>,
     ) -> bool {
         let _view = self.read_view();
-        let rows = self.global_priv.lock().unwrap();
-        let Some(row) = rows
+        // Go `matchGlobalPriv`.
+        let row = self
+            .global_priv
+            .lock()
+            .unwrap()
             .iter()
             .filter(|row| row.user == user && host_matches(&row.host, host))
             .min_by(|left, right| compare_host(&left.host, &right.host))
-        else {
-            return true;
-        };
-        let Some(policy) = global_ssl_type(&row.priv_json) else {
-            return false;
-        };
-        if policy != SslType::Specified {
-            return policy.admits_verified(is_tls, verified_client);
-        }
-        if !is_tls || !verified_client {
-            return false;
-        }
-        let Some(peer) = peer else {
-            return false;
-        };
-        let Ok(fields) = serde_json::from_str::<GlobalPrivJsonFields>(&row.priv_json) else {
-            return false;
-        };
-        let value = |key| {
-            fields
-                .0
-                .get(key)
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-        };
-        for (key, given) in [
-            ("ssl_cipher", peer.cipher.as_str()),
-            ("x509_issuer", peer.issuer.as_str()),
-            ("x509_subject", peer.subject.as_str()),
-        ] {
-            let required = value(key);
-            if !required.is_empty() && required != given {
-                return false;
-            }
-        }
-        let san = value("san");
-        if san.is_empty() {
-            return true;
-        }
-        let Ok(required) = parse_and_check_san(san) else {
-            return false;
-        };
-        required.iter().all(|(kind, alternatives)| {
-            peer.sans.get(kind).is_some_and(|given| {
-                alternatives.iter().any(|required| {
-                    given.iter().any(|given| {
-                        if kind == "URI" {
-                            match_uri_with_wildcard(required, given)
-                        } else {
-                            required == given
-                        }
-                    })
-                })
-            })
-        })
+            .cloned();
+        row.is_none_or(|row| check_ssl(&row, is_tls, verified_client, peer))
     }
 
     // The caller holds the user lock through publication/retirement.
@@ -2014,140 +1976,6 @@ impl PrivilegeRegistry {
     pub fn accounts_with_dynamic_privs(&self) -> Vec<(String, String)> {
         self.lock_dynamic().keys().cloned().collect()
     }
-
-    /// This whole account table, row by row -- the exact inverse of the
-    /// [`Self::replace_from`] a cluster load publishes.
-    ///
-    /// A node whose registry is a *read* of somebody else's `mysql.*` needs
-    /// this to write a change back: the statement handlers above have already
-    /// validated and applied it here, and the persist step's whole job is
-    /// making the stored rows say the same thing. Exporting the table rather
-    /// than each statement's delta is what keeps the two halves from becoming
-    /// two implementations of `GRANT`.
-    ///
-    /// Every row shape mirrors the `mysql.*` table it came from, so a caller
-    /// can map it back one-to-one without re-deciding anything.
-    #[must_use]
-    pub fn export(&self) -> RegistryExport {
-        let mut users: Vec<ExportedUser> = self
-            .lock()
-            .iter()
-            .map(|((user, host), record)| ExportedUser {
-                user: user.clone(),
-                host: host.clone(),
-                auth_string: record.auth_string.clone(),
-                plugin: record.plugin.clone(),
-                account_locked: record.is_role,
-                password_expired: record.password_expired,
-                password_lifetime: record.password_lifetime,
-                max_user_connections: record.max_user_connections,
-                password_last_changed: record
-                    .password_last_changed
-                    .map(tidb_datatype::Time::go_raw),
-                password_reuse_history: record.password_reuse_history,
-                password_reuse_time: record.password_reuse_time,
-                token_issuer: record.auth_token_issuer.clone(),
-                user_attributes: record.export_attributes(),
-                privileges: printed_privileges(record.privs),
-            })
-            .collect();
-        users.sort_by(|left, right| (&left.host, &left.user).cmp(&(&right.host, &right.user)));
-
-        let mut db_grants: Vec<ExportedScopedGrant> = self
-            .lock_db()
-            .iter()
-            .map(|((user, host, database), mask)| ExportedScopedGrant {
-                user: user.clone(),
-                host: host.clone(),
-                database: database.clone(),
-                table: String::new(),
-                column: String::new(),
-                privileges: printed_privileges(*mask),
-            })
-            .collect();
-        db_grants.sort();
-
-        let mut table_grants: Vec<ExportedScopedGrant> = self
-            .lock_table()
-            .iter()
-            .map(
-                |((user, host, database, table), mask)| ExportedScopedGrant {
-                    user: user.clone(),
-                    host: host.clone(),
-                    database: database.clone(),
-                    table: table.clone(),
-                    column: String::new(),
-                    privileges: printed_privileges(*mask),
-                },
-            )
-            .collect();
-        table_grants.sort();
-
-        let mut column_grants: Vec<ExportedScopedGrant> = self
-            .lock_column()
-            .iter()
-            .map(|record| ExportedScopedGrant {
-                user: record.user.clone(),
-                host: record.host.clone(),
-                database: record.database.clone(),
-                table: record.table.clone(),
-                column: record.column.clone(),
-                privileges: printed_privileges(record.privs),
-            })
-            .collect();
-        column_grants.sort();
-
-        let mut dynamic_grants: Vec<ExportedDynamicGrant> = self
-            .lock_dynamic()
-            .iter()
-            .flat_map(|((user, host), privs)| {
-                privs
-                    .iter()
-                    .map(|(name, grantable)| ExportedDynamicGrant {
-                        user: user.clone(),
-                        host: host.clone(),
-                        privilege: name.clone(),
-                        with_grant_option: *grantable,
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        dynamic_grants.sort();
-
-        let mut role_edges: Vec<(Account, Account)> = self
-            .lock_role_edges()
-            .iter()
-            .flat_map(|(grantee, roles)| {
-                roles
-                    .iter()
-                    .map(|role| (role.clone(), grantee.clone()))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        role_edges.sort();
-
-        let mut default_roles: Vec<(Account, Account)> = self
-            .lock_default_roles()
-            .iter()
-            .flat_map(|(account, roles)| {
-                roles
-                    .iter()
-                    .map(|role| (account.clone(), role.clone()))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        default_roles.sort();
-
-        RegistryExport {
-            users,
-            db_grants,
-            table_grants,
-            column_grants,
-            dynamic_grants,
-            role_edges,
-            default_roles,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -2381,4 +2209,87 @@ pub fn global_priv_require_str(priv_json: &str) -> String {
         }
         policy => policy.show_create_user_clause().into(),
     }
+}
+
+/// Go `UserPrivileges.checkSSL`.
+fn check_ssl(
+    row: &crate::loaded::LoadedGlobalPriv,
+    is_tls: bool,
+    verified_client: bool,
+    peer: Option<&TlsPeerIdentity>,
+) -> bool {
+    let account = [Field::string("user", &*row.user), Field::string("host", &*row.host)];
+    let logger = tidb_logutil::bg_logger();
+    let refuse = |message: &str| {
+        logger.info(message, &account);
+        false
+    };
+    let Some(policy) = global_ssl_type(&row.priv_json) else {
+        return refuse("ssl check failure, due to broken global_priv record");
+    };
+    match policy {
+        SslType::None => return true,
+        SslType::Any => return is_tls || refuse("ssl check failure, require ssl but not use ssl"),
+        SslType::X509 if !is_tls => return refuse("ssl check failure, require x509 but not use ssl"),
+        SslType::X509 => return verified_client || refuse("ssl check failure, require x509 but no verified cert"),
+        SslType::Specified if !is_tls => {
+            return refuse("ssl check failure, require subject/issuer/cipher but not use ssl")
+        }
+        SslType::Specified => {}
+    }
+    let Ok(GlobalPrivJsonFields(fields)) = serde_json::from_str(&row.priv_json) else {
+        return refuse("ssl check failure, due to broken global_priv record");
+    };
+    let value = |key| fields.get(key).and_then(serde_json::Value::as_str).unwrap_or("");
+    let differs = |message: &str, required: &str, given: &str| {
+        let differs = !required.is_empty() && required != given;
+        if differs {
+            logger
+                .with_fields(&account)
+                .info(message, &[Field::string("require", required), Field::string("given", given)]);
+        }
+        differs
+    };
+    let Some(peer) = peer.filter(|_| verified_client) else {
+        return refuse("ssl check failure, require issuer/subject/SAN but no verified cert");
+    };
+    if differs("ssl check failure for cipher", value("ssl_cipher"), &peer.cipher) {
+        return false;
+    }
+    let issuer = !differs("ssl check failure for issuer", value("x509_issuer"), &peer.issuer);
+    let subject = !differs("ssl check failure for subject", value("x509_subject"), &peer.subject);
+    issuer && subject && check_cert_san(&account, value("san"), peer)
+}
+
+/// Go `checkCertSAN`.
+fn check_cert_san(account: &[Field], san: &str, peer: &TlsPeerIdentity) -> bool {
+    if san.is_empty() {
+        return true;
+    }
+    let Ok(required) = parse_and_check_san(san) else {
+        return false;
+    };
+    required.iter().all(|(kind, alternatives)| {
+        let given = peer.sans.get(kind).map(Vec::as_slice).unwrap_or_default();
+        let matched = alternatives.iter().any(|required| {
+            given.iter().any(|given| {
+                if kind == "URI" {
+                    match_uri_with_wildcard(required, given)
+                } else {
+                    required == given
+                }
+            })
+        });
+        if !matched {
+            tidb_logutil::bg_logger().with_fields(account).info(
+                "ssl check failure for subject",
+                &[
+                    Field::string("require", san),
+                    Field::new("given", Value::Array(given.iter().cloned().map(Value::Str).collect())),
+                    Field::string("type", &**kind),
+                ],
+            );
+        }
+        matched
+    })
 }

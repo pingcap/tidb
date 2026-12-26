@@ -200,7 +200,7 @@ pub(crate) fn run_multi_update(
             columns: kv
                 .columns()
                 .iter()
-                .map(|column| (column.read().name.original().to_owned(), column.read().field_type.clone()))
+                .map(|column| column.read().name_and_type())
                 .collect(),
             default_meta: super::dml::stored_column_metadata(entry),
             generated_columns: kv
@@ -332,10 +332,13 @@ pub(crate) fn run_multi_update(
                 }
                 let expression = expressions
                     .get(assign.expr)
-                    .and_then(Option::as_ref)
                     .ok_or_else(|| DriverError::unsupported("an UPDATE assignment was not planned"))?;
+                // A generated column's own DEFAULT writes nothing.
+                let Some(expression) = expression else {
+                    return Ok(None);
+                };
                 let value = expression
-                    .eval(ctx, source_row)
+                    .eval_datum(ctx, source_row)
                     .map_err(|error| DriverError::Exec(ExecError::Eval(error)))?;
                 if extra {
                     return Ok(None);

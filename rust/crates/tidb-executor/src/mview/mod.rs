@@ -172,8 +172,6 @@ pub trait MvSession: crate::stmt_ctx_build::ResetContextOfStmt + Sized + Send + 
         sql: &str,
         stmt: &tidb_ast::Stmt,
     ) -> Result<(u64, u64), tidb_store_driver_error::sql_query_error::SqlQueryError>;
-    /// Whether the session has a domain.
-    fn has_domain(&self) -> bool;
     /// Go `domain.GetDomain(sctx).InfoSchema()`.
     fn refresh_latest_info_schema(&self) -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema>;
     /// Go `staleread.GetSessionSnapshotInfoSchema` at `ts`.
@@ -200,12 +198,6 @@ pub trait MvSession: crate::stmt_ctx_build::ResetContextOfStmt + Sized + Send + 
     ///
     /// The snapshot's failure.
     fn snapshot_meta(&self, ts: u64) -> Result<tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot, String>;
-    /// Go `domain.Reload()`.
-    ///
-    /// # Errors
-    ///
-    /// The reload's failure.
-    fn reload_schema(&self) -> Result<(), String>;
     /// Go's DDL executor.
     fn ddl_service(&self) -> Option<std::sync::Arc<dyn crate::ddl_exec::DdlService + Send + Sync>>;
     /// Go `newDataReaderBuilderWithSnapshot`'s reader: `ctx` reading at a

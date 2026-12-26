@@ -22,6 +22,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicI64;
 
+use tidb_datatype::DatumRow as _;
 use tidb_datatype::Datum;
 use tidb_model::{GoShared, IndexInfo, TableInfo};
 use tidb_table::tables::TableHandle;
@@ -127,32 +128,14 @@ struct GroupByChecksum {
     count: i64,
 }
 
-/// Go `row.GetUint64` of an integer column: the value's 64 bits.
-fn row_u64(datum: &Datum) -> u64 {
-    match datum {
-        Datum::UInt(value) => *value,
-        Datum::Int(value) => *value as u64,
-        _ => 0,
-    }
-}
-
-/// Go `row.GetInt64`.
-fn row_i64(datum: &Datum) -> i64 {
-    match datum {
-        Datum::Int(value) => *value,
-        Datum::UInt(value) => *value as i64,
-        _ => 0,
-    }
-}
-
 /// Go `getCheckSum`.
 fn get_check_sum(se: &dyn SqlExecutor, sql: &str) -> Result<Vec<GroupByChecksum>, DriverError> {
     Ok(query_to_row(&admin_context(), se, sql)?
         .iter()
         .map(|row| GroupByChecksum {
-            bucket: row_u64(&row[1]),
-            checksum: row_u64(&row[0]),
-            count: row_i64(&row[2]),
+            bucket: row.get_uint64(1),
+            checksum: row.get_uint64(0),
+            count: row.get_int64(2),
         })
         .collect())
 }
@@ -163,7 +146,7 @@ fn get_global_check_sum(se: &dyn SqlExecutor, sql: &str) -> Result<(u64, i64), D
     let Some(row) = rows.first() else {
         return Ok((0, 0));
     };
-    Ok((row_u64(&row[0]), row_i64(&row[1])))
+    Ok((row.get_uint64(0), row.get_int64(1)))
 }
 
 /// Go `TableName`: `schema`.`table`.
@@ -434,10 +417,10 @@ fn handle_task(
                 .map_err(|error| DriverError::unsupported(error.to_string()))?;
             return Ok(TableHandle::Common(handle_bytes));
         }
-        Ok(TableHandle::Int(row_i64(&row[0])))
+        Ok(TableHandle::Int(row.get_int64(0)))
     };
     let get_value_from_row = |row: &[Datum]| row[pk_cols.len()..pk_cols.len() + idx_columns.len()].to_vec();
-    let get_check_sum = |row: &[Datum]| row_u64(&row[pk_cols.len() + idx_columns.len()]);
+    let get_check_sum = |row: &[Datum]| row.get_uint64(pk_cols.len() + idx_columns.len());
     // Go `ir()`: the reporter over the table's record keys and the index's
     // keys of a record's values (`w.table.Indices()`' `GenIndexKey`).
     let report = |handle: &TableHandle, index: Option<&RecordData>, table: Option<&RecordData>| -> DriverError {

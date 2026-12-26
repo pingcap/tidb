@@ -16,6 +16,7 @@
 //! and `TestResolveStepOutcomeContracts`.
 
 use super::*;
+use super::super::count_for_panic;
 use tidb_model::{ActionType, AdminCommandOperator, GoField, JobVersion, SchemaState};
 
 fn engine_attribute_args(value: &str) -> GoShared<tidb_model::ModifyTableEngineAttributeArgs> {
@@ -350,4 +351,36 @@ fn test_resolve_step_outcome_contracts() {
         assert!(out.restore_entry_job);
         assert_eq!(out.finish, StepFinishAction::FinalizeJob);
     }
+}
+
+/// Go `TestCountForPanicEntryStatePolicy`: the state a panicked step leaves.
+#[test]
+fn count_for_panic_entry_state_policy() {
+    let limit = || 3;
+    // A step that turned the job to its rollback in memory is cancelled again.
+    for entry_state in [JobState::RUNNING, JobState::CANCELLING] {
+        let mut job = job(ActionType::ACTION_MODIFY_ENGINE_ATTRIBUTE, JobState::ROLLINGBACK);
+        count_for_panic(&mut job, entry_state, &limit);
+        assert_eq!((job.state, job.error_count), (JobState::CANCELLING, 1));
+    }
+
+    // already-persisted Rollingback job stays Rollingback until error limit
+    let mut rolling = job(ActionType::ACTION_ADD_INDEX, JobState::ROLLINGBACK);
+    rolling.schema_state = SchemaState::DELETE_ONLY;
+    rolling.error_count = 1;
+    for (state, error_count) in [(JobState::ROLLINGBACK, 2), (JobState::ROLLINGBACK, 3), (JobState::CANCELLED, 4)] {
+        count_for_panic(&mut rolling, JobState::ROLLINGBACK, &limit);
+        assert_eq!((rolling.state, rolling.error_count), (state, error_count));
+    }
+    assert_eq!(
+        rolling.error.as_ref().unwrap().read().message(),
+        "panic in handling DDL logic and error count beyond the limitation 3, cancelled"
+    );
+
+    // pending schema read-only rollback stays recoverable beyond error limit
+    let mut read_only = job(ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY, JobState::CANCELLING);
+    read_only.schema_state = SchemaState::PENDING_READ_ONLY;
+    read_only.error_count = 10;
+    count_for_panic(&mut read_only, JobState::CANCELLING, &limit);
+    assert_eq!((read_only.state, read_only.error_count), (JobState::CANCELLING, 11));
 }

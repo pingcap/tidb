@@ -166,7 +166,7 @@ fn grant_revoke_and_show_grants_round_trip() {
 #[test]
 fn show_grants_for_current_user_reports_root_bootstrap() {
     let mut session = session_with_privileges();
-    session.set_user("root@%".to_owned(), "root@127.0.0.1".to_owned());
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("root", "127.0.0.1", "root", "%"));
     assert_eq!(
         row_text(session.run("SHOW GRANTS")),
         [["GRANT ALL PRIVILEGES ON *.* TO `root`@`%` WITH GRANT OPTION"]]

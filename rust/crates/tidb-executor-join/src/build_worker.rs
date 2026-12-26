@@ -277,7 +277,7 @@ impl HashJoinV2Exec {
                             // Go `splitPartitionAndAppendToRowTable`'s cost,
                             // reported by `updatePartitionData` on exit.
                             let mut cost = std::time::Duration::ZERO;
-                            let result = recover_worker_panic(|| {
+                            let result = tidb_driver_error::panic_recovery::recover_and_log(tidb_logutil::log_wait_group_panic, || {
                                 let mut build_context = owned_context.borrowed();
                                 loop {
                                     let mut chunk = select_biased! {
@@ -540,7 +540,7 @@ impl HashJoinV2Exec {
                 let stats = self.ctx.stats.clone();
                 handles.push(scope.spawn(move || {
                     let mut cost = std::time::Duration::ZERO;
-                    let result = recover_worker_panic(|| {
+                    let result = tidb_driver_error::panic_recovery::recover_and_log(tidb_logutil::log_wait_group_panic, || {
                         let mut build_context = BuildContext::new(context.meta, context.partition, context.key_serializer);
                         build_context.build_filter = context.build_filter;
                         build_context.memory_tracker = Some(tracker);
@@ -832,7 +832,7 @@ impl HashJoinV2Exec {
             move || {
                 use std::sync::atomic::Ordering;
                 let started = std::time::Instant::now();
-                let result = recover_worker_panic(|| {
+                let result = tidb_driver_error::panic_recovery::recover_and_log(tidb_logutil::log_wait_group_panic, || {
                     if stopped.load(Ordering::Acquire) {
                         return Ok(());
                     }

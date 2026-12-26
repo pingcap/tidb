@@ -999,14 +999,13 @@ impl<'sql> Parser<'sql> {
     /// Go `FieldAsNameOpt`: an identifier or a string, after an optional
     /// `AS`. RETURNING without `AS` starts a DML's RETURNING clause.
     fn parse_opt_alias(&mut self) -> PResult<Option<tidb_ast::Name>> {
-        if self.peek().kind == TokenKind::Str {
-            return Ok(Some(self.bumped_string().into()));
-        }
-        if self.is_kw(kw::AS) && self.peek_n(1).kind == TokenKind::Str {
+        if self.peek().kind != TokenKind::Str {
+            if !(self.is_kw(kw::AS) && self.peek_n(1).kind == TokenKind::Str) {
+                return self.parse_opt_table_alias_with(true);
+            }
             self.advance();
-            return Ok(Some(self.bumped_string().into()));
         }
-        self.parse_opt_table_alias_with(true)
+        Ok(non_empty_alias(self.bumped_string().into()))
     }
 
     /// Go `TableAsNameOpt`.
@@ -1026,18 +1025,23 @@ impl<'sql> Parser<'sql> {
         }
         if self.is_kw(kw::AS) {
             self.advance();
-            return self.parse_identifier_name().map(Some);
+            return self.parse_identifier_name().map(non_empty_alias);
         }
         if disallow_returning_alias && self.is_kw(kw::RETURNING) || !self.is_implicit_alias_at(0) {
             return Ok(None);
         }
-        self.parse_identifier_name().map(Some)
+        self.parse_identifier_name().map(non_empty_alias)
     }
 
     /// Whether the word at `n` is an alias without `AS`.
     fn is_implicit_alias_at(&self, n: usize) -> bool {
         crate::is_identifier(self.peek_n(n)) && !self.is_full_outer_join_at(n)
     }
+}
+
+/// An empty name is no alias: Go tests `AsName.L != ""`.
+fn non_empty_alias(name: tidb_ast::Name) -> Option<tidb_ast::Name> {
+    (!name.is_empty()).then_some(name)
 }
 
 fn is_string_value_literal(expr: &Expr) -> bool {

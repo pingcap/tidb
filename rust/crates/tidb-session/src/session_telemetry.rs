@@ -186,6 +186,13 @@ impl Session {
         self.successful_compiles
     }
 
+    /// Whether Go `StmtCtx.StmtType` is still empty when the statement's
+    /// metrics are recorded: it failed to compile.
+    #[must_use]
+    pub fn compile_failed(&self) -> bool {
+        self.statement_handles.compile_failed
+    }
+
     /// [`Self::count_stmt_node`]'s labels, taken before the statement is
     /// planned; [`tidb_executor::compiler::count_stmt_node::StmtNodeCount::record`]
     /// charges them once `Compile` succeeded.
@@ -207,7 +214,7 @@ impl Session {
             tidb_ast::Stmt::Session(session) => match &**session {
                 tidb_ast::SessionStmt::Execute { name, .. } => {
                     match self.prepared_statements.get(name) {
-                        Some(prepared) => &prepared.statement,
+                        Some(prepared) => prepared.ast.statement(),
                         // Go `GetPreparedStmt` fails `Compile`.
                         None => return None,
                     }
@@ -230,7 +237,7 @@ impl Session {
     }
 
     /// Go `session.BuiltinFunctionUsageInc`.
-    pub fn builtin_function_usage_inc(&self, scalar_func_sig_name: &str) {
+    pub fn builtin_function_usage_inc(&self, scalar_func_sig_name: &'static str) {
         self.builtin_function_usage
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

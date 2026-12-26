@@ -31,6 +31,7 @@ fn server(server_type: &str, address: &str, status_address: &str) -> ClusterServ
         git_hash: String::new(),
         start_timestamp: 0,
         server_id: 0,
+        engine_role: String::new(),
     }
 }
 

@@ -192,6 +192,14 @@ impl<'a> BuildContext<'a> {
     }
 }
 
+/// The `ErrBadNumber` Go's `MyDecimal.ToHashKey` refuses a decimal join key
+/// with.
+pub(crate) fn bad_number(error: &tidb_codec::CodecError) -> Option<tidb_exprctx::EvalError> {
+    matches!(error, tidb_codec::CodecError::DecimalOutOfRange).then(|| {
+        tidb_exprctx::EvalError::Conversion(tidb_datatype::types_errors::ERR_BAD_NUMBER.clone())
+    })
+}
+
 /// Errors the source returns when an element cannot be length-prefixed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RowTableBuildError {
@@ -444,7 +452,10 @@ impl RowTableBuilder {
         };
         // Go charges row segments and buckets, not reusable key scratch. In
         // particular, spill selection must count the storage it can release.
-        result.map_err(|error| RowTableBuildError::KeyEncoding(error.to_string()))?;
+        result.map_err(|error| match bad_number(&error) {
+            Some(error) => RowTableBuildError::Expression(error),
+            None => RowTableBuildError::KeyEncoding(error.to_string()),
+        })?;
         if self
             .serialized_key_vector_buffer
             .iter()

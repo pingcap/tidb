@@ -81,10 +81,7 @@ impl UnaryOp {
 
     /// Returns the canonical AST restore spelling for this unary adapter.
     pub fn canonical_literal(self) -> &'static str {
-        match self.opcode() {
-            Op::NotKeyword => "NOT ",
-            op => op.literal(),
-        }
+        self.opcode().literal()
     }
 
     pub(crate) fn restore(self) -> &'static str {

@@ -137,23 +137,13 @@ impl SetConfigExec {
 
 /// Go `isValidInstance`: a `host:port` whose host resolves.
 fn is_valid_instance(instance: &str) -> bool {
-    let Some((host, port)) = split_host_port(instance) else {
+    let Some((host, port)) = tidb_go_net::split_host_port(instance) else {
         return false;
     };
     if port.is_empty() {
         return false;
     }
     std::net::ToSocketAddrs::to_socket_addrs(&(host, 0)).is_ok()
-}
-
-/// Go `net.SplitHostPort` for the shapes `isValidInstance` accepts.
-fn split_host_port(instance: &str) -> Option<(&str, &str)> {
-    if let Some(rest) = instance.strip_prefix('[') {
-        let (host, port) = rest.split_once("]:")?;
-        return Some((host, port));
-    }
-    let (host, port) = instance.rsplit_once(':')?;
-    (!host.contains(':')).then_some((host, port))
 }
 
 /// Go `ConvertConfigItem2JSON`: `{"<key>":<value>}`, the value written by
@@ -205,6 +195,16 @@ mod tests {
     use tidb_expr::constant::Constant;
 
     use super::*;
+
+    /// Go `net.SplitHostPort` refuses a misplaced bracket.
+    #[test]
+    fn an_instance_is_a_host_and_a_port() {
+        assert!(super::is_valid_instance("127.0.0.1:20160"));
+        assert!(super::is_valid_instance("[::1]:20160"));
+        for text in ["127.0.0.1", "127.0.0.1:", "::1:20160", "[::1]:[1", "[[::1]:1"] {
+            assert!(!super::is_valid_instance(text), "{text}");
+        }
+    }
 
     /// Go `TestSetClusterConfigJSONData` (`pkg/executor/set_test.go`); Go's
     /// `nil` expression case has no Rust counterpart.

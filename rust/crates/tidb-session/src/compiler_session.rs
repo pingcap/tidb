@@ -32,13 +32,26 @@ impl tidb_executor::compiler::CompilerSession for Session {
         // The markers have no value yet: Go's `ParamMarkerExpr` holds NULL.
         let markers = vec![Datum::Null; tidb_executor::parsed_parameter_count(statement)];
         let previous = self.prepared_params.replace(markers.into());
-        let evaluated = self.prepare_begin_as_of(statement).and_then(|()| {
-            Session::prepare_stale_read(self, statement, preprocessed)
-        });
+        let evaluated = Session::prepare_stale_read(self, statement, preprocessed);
         self.prepared_params = previous;
         evaluated
     }
 
+
+    fn plan_import_into(
+        &self,
+        stmt: &tidb_ast::Stmt,
+        ctx: &tidb_sessionctx::StmtContext,
+    ) -> Result<Box<tidb_planner::common_plans::ImportInto>, DriverError> {
+        let (plan, visits) = self.with_planning_catalog(|catalog| {
+            tidb_executor::driver::plan_statement(stmt, catalog, &self.vars.current_db, ctx, self)
+        })?;
+        self.check_visit_infos(&visits)?;
+        match plan {
+            tidb_planner::common_plans::Plan::ImportInto(import) => Ok(import),
+            _ => unreachable!("an IMPORT INTO statement builds an ImportInto plan"),
+        }
+    }
 
     fn reset_statement_related_table_ids(&self) {
         self.statement_handles
@@ -149,6 +162,10 @@ impl tidb_executor::compiler::CompilerSession for Session {
         Session::with_plan_privilege_check(self, ctx, stmt)
     }
 
+    fn with_sub_query_privilege_check(&self, ctx: tidb_sessionctx::StmtContext) -> tidb_sessionctx::StmtContext {
+        Session::with_sub_query_privilege_check(self, ctx)
+    }
+
     fn bind_explained_statement(&mut self, stmt: &Stmt) -> Option<tidb_planner::optimize::SqlBinding> {
         tidb_planner::optimize::bind_sql_binding(self, stmt, |_| false)
     }
@@ -182,7 +199,9 @@ impl tidb_executor::compiler::CompilerSession for Session {
         let current_db = self.vars.current_db.clone();
         let (charset, collation) = (self.binding_charset(), self.binding_collation());
         let redact_log = self.vars.enable_redact_log().to_owned();
-        writer.explore_plans_for_sql(&current_db, &charset, &collation, sql_or_digest, analyze, &redact_log)
+        writer.explore_plans_for_sql(&current_db, &charset, &collation, sql_or_digest, analyze, &redact_log, &mut |stmt, db| {
+            self.check_explore_privileges(stmt, db)
+        })
     }
 
     fn apply_set_var_hints(&mut self, stmt: &Stmt) -> Result<(), DriverError> {

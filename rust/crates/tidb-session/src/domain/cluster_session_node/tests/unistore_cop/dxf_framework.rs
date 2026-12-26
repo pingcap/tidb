@@ -27,9 +27,55 @@ use tidb_dxf_testutil as testutil;
 /// count to 8, the node resource's default.
 fn init_table_test() -> (UnistoreClusterStack, Arc<TaskManager>) {
     let (stack, _users) = dxf_cop_backed_stack();
-    let gm = Arc::new(TaskManager::new(stack.factory.dxf_session_pool()));
+    let gm = Arc::new(TaskManager::new(Arc::new(ClientSessions(stack.factory.dxf_session_pool()))));
     set_task_manager(Some(Arc::clone(&gm)));
     (stack, gm)
+}
+
+/// Go `getResourcePool`: testkit sessions, whose transactions are a client's,
+/// pessimistic, where a domain pool session's are optimistic.
+struct ClientSessions(Arc<tidb_domain_core::sys_session::DxfSessionPool>);
+
+impl ClientSessions {
+    fn client(session: &tidb_syssession::Session<dyn tidb_dxf_storage::SessionContext>) -> tidb_sqlexec::Result<()> {
+        session.with_session_context(|context| {
+            context.set_system_var("tidb_txn_mode", "pessimistic").map_err(|error| tidb_sqlexec::SqlExecError::from(error.to_string()))
+        })
+    }
+}
+
+impl tidb_syssession::Pool<dyn tidb_dxf_storage::SessionContext> for ClientSessions {
+    fn get(&self) -> tidb_syssession::Result<tidb_syssession::Session<dyn tidb_dxf_storage::SessionContext>> {
+        let session = tidb_syssession::Pool::get(&*self.0)?;
+        Self::client(&session).unwrap();
+        Ok(session)
+    }
+
+    fn put(&self, session: &tidb_syssession::Session<dyn tidb_dxf_storage::SessionContext>) {
+        tidb_syssession::Pool::put(&*self.0, session);
+    }
+
+    fn with_session(
+        &self,
+        callback: &mut dyn FnMut(&tidb_syssession::Session<dyn tidb_dxf_storage::SessionContext>) -> tidb_sqlexec::Result<()>,
+    ) -> tidb_sqlexec::Result<()> {
+        tidb_syssession::Pool::with_session(&*self.0, &mut |session| {
+            Self::client(session)?;
+            callback(session)
+        })
+    }
+
+    fn with_force_block_gc_session(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+        callback: &mut dyn FnMut(&tidb_syssession::Session<dyn tidb_dxf_storage::SessionContext>) -> tidb_sqlexec::Result<()>,
+    ) -> tidb_sqlexec::Result<()> {
+        tidb_syssession::Pool::with_force_block_gc_session(&*self.0, cancelled, callback)
+    }
+
+    fn close(&self) {
+        tidb_syssession::Pool::close(&*self.0);
+    }
 }
 
 /// Go `time.Unix(time.Now().Unix(), 0)`.
@@ -581,6 +627,12 @@ fn test_get_top_unfinished_tasks() {
         ["key/6", "key/5", "key/1", "key/2", "key/3", "key/4", "key/8", "key/9", "key/10", "key/11", "key/12"]
     );
     restore_max_concurrent_task();
+
+    let limit = &tidb_vardef::DXF_TASK_CONCURRENCY_LIMIT;
+    let previous = limit.swap(64, std::sync::atomic::Ordering::SeqCst);
+    let tasks = gm.get_top_unfinished_tasks(&tidb_gocontext::Context::background()).unwrap();
+    limit.store(previous, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(tasks.len(), 11);
 
     let restore_max_concurrent_task = set_max_concurrent_task_for_test(3);
     let tasks = gm.get_top_no_need_resource_tasks(&tidb_gocontext::Context::background()).unwrap();
@@ -2496,6 +2548,19 @@ fn test_get_from_history() {
     assert!(info.duration.collect_conflicts.is_empty());
     assert!(info.duration.resolve_conflicts.is_empty());
     assert!(info.duration.post_process.is_empty());
+    // An import from a query encodes in its query step.
+    let task_id = tm.create_task(&ctx,
+        &tidb_dxf_importinto_taskkey::for_job_in_keyspace("ks1", 9529),
+        &IMPORT_INTO, "ks1", 8, "", 4, &ExtraParams::default(), meta).unwrap();
+    let id = testutil::insert_subtask(&tm, task_id, IMPORT_STEP_QUERY, "tidb-1", Some(b"{}"),
+        &SUBTASK_STATE_SUCCEED, &IMPORT_INTO, 8);
+    tm.execute_sql_with_new_session(&ctx,
+        "update mysql.tidb_background_subtask set start_time = 100, state_update_time = 400 where id = %?",
+        &[SqlArg::Signed(id)]).unwrap();
+    let task = tm.get_task_by_id(&ctx, task_id).unwrap();
+    tm.transfer_tasks2_history(&ctx, &[task]).unwrap();
+    let info = tidb_dxf_importinto_jobhistory::get_from_history(&ctx, &tm, "ks1", 9529).unwrap();
+    assert_eq!(info.duration.encode, "5m0s");
     let error = tidb_dxf_importinto_jobhistory::get_from_history(&ctx, &tm, "ks1", 9528).unwrap_err();
     assert!(error.to_string().contains("not found in history"));
     assert!(error.is(&tidb_dxf_storage::StorageError::TaskNotFound));

@@ -34,7 +34,6 @@ mod row_decoder_source;
 mod table_mode_transition_source;
 mod tagged_ptr_source;
 mod window_executor_source;
-mod explain_exec_source;
 mod analyze_commit_size_source;
 
 mod analyze_panic_error_source;
@@ -42,7 +41,6 @@ mod apply_hash_agg_source;
 mod brie_source;
 mod cluster_config_source;
 mod cluster_peer_source;
-mod tikv_scan_dag_lowering_source;
 mod txn_summary_source;
 
 // Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.

@@ -47,12 +47,6 @@ impl OrderMatch {
     pub(super) fn matched(&self) -> bool {
         self.result.matched()
     }
-
-    /// Go `convertToBatchPointGet`: "we don't try to satisfy the sort
-    /// property with an extra merge sort", which more than one point needs.
-    pub(super) fn allows_point_get(&self, points: usize) -> bool {
-        points == 1 || self.result != PhysicalPropMatchResult::MatchedNeedMergeSort
-    }
 }
 
 fn not_null(column: &Column) -> bool {

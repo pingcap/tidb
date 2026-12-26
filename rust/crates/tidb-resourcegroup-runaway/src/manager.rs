@@ -30,7 +30,7 @@ use crate::record::{
     QuarantineRecord, Record, RecordKey,
 };
 use crate::syncer::{Syncer, WATCH_SYNC_INTERVAL, WATCH_SYNC_OVERLAP};
-use crate::ttlcache::{Cache, EvictionReason};
+use tidb_ttlcache::{Cache, EvictionReason};
 use crate::{DdlOwner, InfoCache, ResourceGroupsController, SessionPool};
 
 /// Go `ManualSource`: the item added manually.
@@ -194,7 +194,7 @@ impl Manager {
         info_cache: Arc<dyn InfoCache>,
         ddl: Arc<dyn DdlOwner>,
     ) -> Arc<Self> {
-        let watch_list = Arc::new(Cache::new(MAX_WATCH_LIST_CAP));
+        let watch_list = Arc::new(Cache::new(Duration::ZERO, MAX_WATCH_LIST_CAP).disable_touch_on_hit());
         let active_group = Arc::new(ActiveGroups::default());
         let channels = Arc::new(RecordChannels::default());
         {

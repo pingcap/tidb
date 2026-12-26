@@ -20,6 +20,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tidb_ast::Stmt;
+use tidb_execdetails::exec_details::ExecDetails;
+use tidb_metrics::metricsutil::DbNames;
 use tidb_executor::compiler::prepared::PrepareExec as _;
 use tidb_executor::ddl_exec::map_error;
 use tidb_session::domain::cluster_session_node::DomainSessions;
@@ -146,8 +148,16 @@ impl QuerySession for Session {
         self.record_parse_failure_coded(error.code, error.message.clone(), error.identity);
     }
 
+    fn compile_failed(&self) -> bool {
+        Session::compile_failed(self)
+    }
+
     fn sql_cpu_usages(&self) -> Option<std::sync::Arc<tidb_ppcpuusage::SqlCpuUsages>> {
         Some(std::sync::Arc::clone(Session::sql_cpu_usages(self)))
+    }
+
+    fn prepared_stmt_by_name(&self, name: &str) -> Option<&tidb_ast::Stmt> {
+        Session::prepared_stmt_by_name(self, name)
     }
 
     fn metrics_resource_group(&self) -> &str {
@@ -155,6 +165,9 @@ impl QuerySession for Session {
     }
     fn metrics_statement_resource_group(&self) -> &str {
         self.active_resource_group()
+    }
+    fn with_statement_metrics(&self, observe: &mut dyn FnMut(DbNames<'_>, Option<&ExecDetails>)) {
+        Session::with_statement_metrics(self, observe);
     }
 
     /// Go `TiDBContext.Parse`.
@@ -250,8 +263,17 @@ impl QuerySession for Session {
         Session::set_point_plan_value(self, index);
     }
 
-    fn flush_multi_statement_warning(&mut self) {
-        Session::flush_multi_statement_warning(self);
+    fn finish_multi_statements(&mut self) {
+        Session::finish_multi_statements(self);
+    }
+
+    fn field_list(&mut self, table: &str) -> Result<Vec<tidb_server_internal_column::ColumnInfo>, SqlQueryError> {
+        self.node_conn().rebuild_catalog_if_stale();
+        let fields = Session::field_list(self, table).map_err(map_error)?;
+        Ok(fields
+            .into_iter()
+            .map(|(field, column)| crate::column_convert::convert_field_list_column(field, &column.read()))
+            .collect())
     }
 
     /// The live status word Go reads with `cc.ctx.Status()` before every
@@ -318,10 +340,24 @@ impl QuerySession for Session {
     ) -> Result<(), SqlQueryError> {
         self.node_conn().finish_local_infile(file)
     }
-    /// The catalog is refreshed first so a schema another node created since
-    /// this connection opened is selectable, exactly as it is for a statement.
+    /// Go `clientConn.useDB`: the first statement of ``use `name` ``, run as
+    /// any other statement.
     fn select_database(&mut self, name: &str) -> Result<(), SqlQueryError> {
-        self.node_conn().select_database(name)
+        let sql = format!("use `{name}`");
+        Session::finish_multi_statements(self);
+        let first = match self.parse_statements(&sql) {
+            Ok(statements) => match statements.into_iter().next() {
+                Some(first) => String::from_utf8_lossy(first.original_text()).into_owned(),
+                None => sql,
+            },
+            Err(error) => {
+                let error = map_error(error);
+                QuerySession::record_parse_failure(self, &error);
+                return Err(error);
+            }
+        };
+        let stmt = QuerySession::parse_statement(self, &first)?;
+        QuerySession::execute_stmt(self, &first, &stmt).map(drop)
     }
     fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, SqlQueryError> {
         let prepared = self.node_conn().prepare_general(sql)?;

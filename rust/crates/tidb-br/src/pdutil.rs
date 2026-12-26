@@ -744,7 +744,7 @@ pub trait LabelRuleClient: Send + Sync {
 
 impl LabelRuleClient for pd_http::Client {
     fn set_region_label_rule(&self, rule: &pd_http::LabelRule) -> std::result::Result<(), String> {
-        tidb_store_driver_txn::cluster_http::block_on_pd_http(pd_http::Client::set_region_label_rule(self, rule))
+        tidb_kv::driver::tikv_store::block_on_pd(pd_http::Client::set_region_label_rule(self, rule))
     }
 
     fn patch_region_label_rules(
@@ -754,9 +754,9 @@ impl LabelRuleClient for pd_http::Client {
     ) -> std::result::Result<(), String> {
         let patch_rules = pd_http::Client::patch_region_label_rules(self, patch);
         let Some(timeout) = timeout else {
-            return tidb_store_driver_txn::cluster_http::block_on_pd_http(patch_rules);
+            return tidb_kv::driver::tikv_store::block_on_pd(patch_rules);
         };
-        tidb_store_driver_txn::cluster_http::block_on_pd_http(async move {
+        tidb_kv::driver::tikv_store::block_on_pd(async move {
             tokio::time::timeout(timeout, patch_rules)
                 .await
                 .unwrap_or_else(|_| Err(tikv_client::Error::StringError("context deadline exceeded".to_owned())))

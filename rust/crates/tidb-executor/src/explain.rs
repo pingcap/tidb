@@ -18,9 +18,8 @@
 //! `EXPLAIN ANALYZE` attaches row counters while draining that executor tree;
 //! plain `EXPLAIN` only renders it and never executes the target statement.
 
-
-mod exec;
-pub use exec::*;
+mod memory_debug;
+pub(crate) use memory_debug::MemoryDebugMode;
 use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_planner::explain::{
@@ -451,9 +450,12 @@ fn plan_facts(
     let (normalized_plan, plan_digest) = normalize_flat_plan(statement_context, physical, catalog);
     let (mut table_ids, mut index_names) = (smallvec::SmallVec::new(), smallvec::SmallVec::new());
     collect_executor_process_fields(physical, catalog, &mut table_ids, &mut index_names);
+    let (is_tikv, is_tiflash) = crate::exec_stmt_observation::plan_storage_flags(physical);
     tidb_stmtctx::process_plan::CachedPlanFacts {
         normalized_plan,
         plan_digest,
+        is_tikv,
+        is_tiflash,
         table_ids: tidb_stmtctx::process_plan::CachedPlanFacts::table_ids_of(&table_ids),
         index_names: tidb_stmtctx::process_plan::CachedPlanFacts::index_names_of(index_names),
     }
@@ -596,7 +598,7 @@ fn render_physical_plan(
         return Ok(if matches!(format, ExplainFormat::TidbJson) {
             (
                 vec![("TiDB_JSON".to_owned(), field_type)],
-                vec![vec![text(&explain_tidb_json(&roots, analyze))]],
+                vec![vec![text(&explain_tidb_json(&roots, analyze, total_memory_consumed(statement_context, analyze)))]],
             )
         } else {
             (
@@ -654,7 +656,7 @@ fn render_physical_plan(
     let mut rows = Vec::new();
     let mut columns = Vec::new();
     for root in roots {
-        let mut explain = PlannerExplain::new(planner_explain_format(format), analyze, root);
+        let mut explain = PlannerExplain::new(format, analyze, root);
         let mut explain_context = PlannerExplainContext::default();
         let schema = explain
             .prepare_schema(&mut explain_context)
@@ -677,7 +679,19 @@ fn render_physical_plan(
                 .map(|row| row.iter().map(|value| text(value)).collect::<Vec<_>>()),
         );
     }
+    if let (Some(total), Some(row)) = (total_memory_consumed(statement_context, analyze), rows.first_mut()) {
+        // Go `row[7] = row[7] + "(Total: " + ... + ")"`, whatever column that is.
+        row[7] = text(&format!("{}(Total: {total})", row[7].sql_string().unwrap_or_default()));
+    }
     Ok((columns, rows))
+}
+
+/// Go `Explain.RenderResult` under the memory debug mode: the most the
+/// session's tracker held.
+fn total_memory_consumed(ctx: &crate::StmtContext, analyze: bool) -> Option<String> {
+    let (min_heap_in_use, alarm_ratio) = ctx.memory_debug_mode();
+    (analyze && min_heap_in_use != 0 && alarm_ratio > 0)
+        .then(|| tidb_memory::format_bytes(ctx.statement_memory().session_tracker().max_consumed()))
 }
 
 
@@ -727,18 +741,18 @@ fn prepare_task_dot(plan: &PhysicalPlan, is_child_of_inl: bool, task_tp: &str, b
         let first = cop_tasks.len();
         match current {
             PhysicalPlan::TableReader(reader) => {
-                cop_tasks.extend(reader.table_plan.as_deref().map(|plan| (plan, false)));
+                cop_tasks.extend(reader.table_plan.as_ref().map(|plan| (plan, false)));
             }
             PhysicalPlan::IndexReader(reader) => {
-                cop_tasks.extend(reader.index_plan.as_deref().map(|plan| (plan, false)));
+                cop_tasks.extend(reader.index_plan.as_ref().map(|plan| (plan, false)));
             }
             PhysicalPlan::IndexLookUpReader(reader) => {
-                cop_tasks.extend(reader.table_plan.as_deref().map(|plan| (plan, true)));
-                cop_tasks.extend(reader.index_plan.as_deref().map(|plan| (plan, false)));
+                cop_tasks.extend(reader.table_plan.as_ref().map(|plan| (plan, true)));
+                cop_tasks.extend(reader.index_plan.as_ref().map(|plan| (plan, false)));
             }
             PhysicalPlan::IndexMergeReader(reader) => {
                 cop_tasks.extend(reader.partial_plans_raw.iter().map(|plan| (plan, false)));
-                cop_tasks.extend(reader.table_plan.as_deref().map(|plan| (plan, true)));
+                cop_tasks.extend(reader.table_plan.as_ref().map(|plan| (plan, true)));
             }
             _ => {}
         }
@@ -848,6 +862,30 @@ pub fn explain_mview_delta_merge(
     render_physical_plan(ctx, ctx, &physical, catalog, format, false, false, &[])
 }
 
+/// Go `Explain.RenderResult` over `ImportInto`: the operator over its
+/// optimized SELECT, or alone for an import from files.
+pub fn explain_import_into(
+    import: &tidb_planner::common_plans::ImportInto,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+    format: ExplainFormat,
+) -> Result<SelectMeta, DriverError> {
+    let select_plan = import.select_plan.as_deref().map(|select| match select {
+        tidb_planner::common_plans::Plan::Physical(select) => select.deep_clone(),
+        _ => unreachable!("the SELECT of an import is optimized"),
+    });
+    let mut physical = PhysicalPlan::Dml(tidb_planner_core_operator_physicalop::PlanBox::new(
+        tidb_planner_core_operator_physicalop::PhysicalDmlRoot {
+            base: import.base.clone(),
+            go_operator: "ImportInto".to_owned(),
+            select_plan,
+            ..Default::default()
+        },
+    ));
+    crate::driver::physical_builder::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
+    render_built_plan(ctx, &physical, catalog, format, &[])
+}
+
 /// Reports a plan the statement already has -- EXPLAIN FORMAT =
 /// 'plan_cache' over the plan the non-prepared cache gave it -- as EXPLAIN
 /// rows, executing nothing.
@@ -899,7 +937,7 @@ pub fn explain_ddl_plan(
     format: ExplainFormat,
     analyze: bool,
 ) -> Result<SelectMeta, DriverError> {
-    let explain = PlannerExplain::new(planner_explain_format(format), analyze, ExplainOperator::new(String::new(), 0));
+    let explain = PlannerExplain::new(format, analyze, ExplainOperator::new(String::new(), 0));
     let schema = explain
         .prepare_schema(&mut PlannerExplainContext::default())
         .map_err(|error| DriverError::unsupported(error.to_string()))?;
@@ -916,7 +954,7 @@ pub fn explain_ddl_plan(
 
 fn explain_field_types(format: ExplainFormat, analyze: bool) -> Result<Vec<FieldType>, DriverError> {
     let explain = PlannerExplain::new(
-        planner_explain_format(format),
+        format,
         analyze,
         ExplainOperator::new(String::new(), 0),
     );
@@ -934,7 +972,7 @@ pub fn explain_connection_brief_plan(
     runtime: bool,
 ) -> Result<SelectMeta, DriverError> {
     let mut explain = PlannerExplain::new(
-        planner_explain_format(format),
+        format,
         false,
         ExplainOperator::new(String::new(), 0),
     );
@@ -950,7 +988,7 @@ pub fn explain_connection_brief_plan(
         .collect();
     let rows = tidb_plancodec::decode_binary_plan_for_connection(
         brief_binary_plan,
-        planner_explain_format(format).as_str(),
+        format.as_str(),
         false,
     )
     .map_err(|error| DriverError::unsupported(error.to_string()))?
@@ -1123,12 +1161,12 @@ pub fn explain_insert_stmt(
     // width before it builds an INSERT ... SELECT's source.
     crate::driver::validate_insert_for_explain(insert, catalog, current_db, ctx, None)?;
     let (physical, planned) =
-        crate::driver::build_insert_plan(insert, catalog, current_db, ctx, false)?;
+        crate::driver::build_insert_plan(&crate::driver::planner_bridge::driver_hooks(catalog), insert, catalog, current_db, ctx, false)?;
     crate::table_privilege::check_plan_privilege(ctx, catalog, &planned.visits)?;
     tidb_planner::privilege_check::check_table_mode_check_tables(&planned.table_mode_check_tables)?;
     // The source's own width: Go appends ON DUPLICATE fields past it.
     let select_width = match &physical {
-        PhysicalPlan::Dml(root) => root.select_plan.as_deref().and_then(|select| {
+        PhysicalPlan::Dml(root) => root.select_plan.as_ref().and_then(|select| {
             root.insert_select
                 .as_ref()
                 .and_then(|output| output.actual_col_len)
@@ -1159,6 +1197,13 @@ impl AnalyzedWrite {
     #[must_use]
     pub fn statement_context(&self) -> &crate::StmtContext {
         &self.ctx
+    }
+
+    /// The write's plan and the stats its execution collects.
+    #[must_use]
+    pub fn plan_and_runtime_stats(&self) -> Option<(&PhysicalPlan, &tidb_execdetails::runtime_stats::RuntimeStatsColl)> {
+        let source: &dyn std::any::Any = self.ctx.executor_runtime_stats_source()?.as_ref();
+        Some((&self.physical, source.downcast_ref()?))
     }
 
     /// Go `executeAnalyzeExec`'s `RURuntimeStats` registration, then
@@ -1218,7 +1263,7 @@ pub fn explain_analyze_insert_stmt(
         Some(physical) => (physical, None),
         None => {
             let (physical, planned) =
-                crate::driver::build_insert_plan(insert, catalog, current_db, ctx, false)?;
+                crate::driver::build_insert_plan(&crate::driver::planner_bridge::driver_hooks(catalog), insert, catalog, current_db, ctx, false)?;
             (std::sync::Arc::new(physical), Some(planned))
         }
     };

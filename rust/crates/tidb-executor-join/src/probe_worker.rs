@@ -235,7 +235,7 @@ impl ProbeWorkerV2 {
         restored: Option<(&mut DataInDiskByChunks, Chunk)>,
     ) {
         let killed = memory.sql_killer().get_kill_event_chan();
-        let result = tidb_driver_error::panic_recovery::recover_worker_panic(|| {
+        let result = tidb_driver_error::panic_recovery::recover_and_log(tidb_logutil::log_wait_group_panic, || {
             match self.run_inner(probe, memory, &killed, restored) {
                 Ok(()) | Err(Stop::Closed) => Ok(()),
                 Err(Stop::Error(error)) => Err(error),

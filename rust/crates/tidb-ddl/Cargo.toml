@@ -12,6 +12,7 @@ description = "Go pkg/ddl's worker side: the owner-stepped DDL job scheduler, th
 workspace = true
 
 [dependencies]
+tidb-store-helper = { path = "../tidb-store-helper" }
 tidb-util-engine = { path = "../tidb-util-engine" }
 tidb-config-configtypes = { path = "../tidb-config-configtypes" }
 tidb-codec = { path = "../tidb-codec" }
@@ -22,6 +23,12 @@ foldhash.workspace = true
 tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 tidb-ddl-util = { path = "../tidb-ddl-util" }
 tidb-ddl-ingest = { path = "../tidb-ddl-ingest" }
+tidb-ddl-copr = { path = "../tidb-ddl-copr" }
+tidb-distsql = { path = "../tidb-distsql" }
+tidb-errctx = { path = "../tidb-errctx" }
+tidb-execdetails = { path = "../tidb-execdetails" }
+tidb-memory = { path = "../tidb-memory" }
+prost.workspace = true
 tidb-ingestor-ingestctrl = { path = "../tidb-ingestor-ingestctrl" }
 tidb-ingestor-globalsort = { path = "../tidb-ingestor-globalsort" }
 tidb-ingestor-simplesst = { path = "../tidb-ingestor-simplesst" }
@@ -30,6 +37,7 @@ tidb-objstore = { path = "../tidb-objstore" }
 tidb-dxf-metering = { path = "../tidb-dxf-metering" }
 tidb-objstore-recording = { path = "../tidb-objstore-recording" }
 tidb-ingestor-errdef = { path = "../tidb-ingestor-errdef" }
+tidb-lightning-metric = { path = "../tidb-lightning-metric" }
 tidb-lightning-common = { path = "../tidb-lightning-common" }
 tidb-dxf = { path = "../tidb-dxf" }
 tidb-dxf-dxfutil = { path = "../tidb-dxf-dxfutil" }
@@ -86,10 +94,10 @@ tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer" }
 tidb-infoschema-isvalidator = { path = "../tidb-infoschema-isvalidator" }
 tidb-metrics = { path = "../tidb-metrics" }
+prometheus = { version = "0.14", default-features = false }
 tikv-client.workspace = true
 serde_json.workspace = true
 serde.workspace = true
-base64.workspace = true
 tidb-ast = { path = "../tidb-ast" }
 tidb-config = { path = "../tidb-config" }
 tidb-chunk = { path = "../tidb-chunk" }

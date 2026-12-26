@@ -15,7 +15,7 @@
 //! Derivation consumes expression, range and statistics inputs only. Physical
 //! property convergence and task construction belong to `find_best_task`.
 
-use tidb_planner_util::path::AccessPath;
+use tidb_planner_util::path::{AccessPath, SharedAccessPath};
 use super::AccessPathDerivationContext;
 use tidb_planner_core_operator_logicalop::DataSource;
 use tidb_planner_core_base::PlanError;
@@ -62,131 +62,78 @@ pub(crate) fn enumerated_indexes(
         .filter_map(tidb_planner_util::path::AccessPath::index_info)
 }
 
-pub(crate) fn estimate_union_access(
+/// Go `estimateCountAfterAccessForIndexMergeOR`: the rows the union of the
+/// decided partial paths reads, from the predicates they evaluate before the
+/// row-ID probe. With an MV partial the paths unite by
+/// `CalcTotalSelectivityForMVIdxPath`.
+pub(crate) fn estimate_count_after_access_for_index_merge_or(
     ds: &DataSource,
-    selected: &[&[tidb_planner_util::path::SharedAccessPath]],
+    decided_partial_paths: &[SharedAccessPath],
     ctx: &AccessPathDerivationContext<'_>,
 ) -> f64 {
-    // Go `estimateCountAfterAccessForIndexMergeOR`: with an MV partial the
-    // decided paths unite by `CalcTotalSelectivityForMVIdxPath`.
-    let paths = || selected.iter().flat_map(|alternative| alternative.iter());
-    if selected.iter().any(|alternative| is_mv_alternative(alternative)) {
-        let rows = paths().map(|path| path.count_after_access().unwrap_or(0.0));
-        return ds.table_stats.as_ref().map_or(0.0, |stats| stats.row_count())
-            * super::mv_index::union_selectivity(ds, rows);
-    }
-    let mut total_rows = paths()
-        .map(|path| path.count_after_access().unwrap_or(0.0))
-        .sum::<f64>();
-    let access_branches = selected
-        .iter()
-        .map(|alternative| {
-            let first = &alternative[0];
-            if is_mv_alternative(alternative) {
-                tidb_expr::simple_expr::compose_dnf_condition(
-                    alternative
-                        .iter()
-                        .filter_map(|path| {
-                            tidb_expr::simple_expr::compose_cnf_condition(path.access_conds.to_vec())
-                        })
-                        .collect(),
-                )
-            } else if first.is_table_path() {
-                tidb_expr::simple_expr::compose_cnf_condition(first.access_conds.to_vec())
-            } else {
-                let mut conditions = first.access_conds.to_vec();
-                conditions.extend(first.index_filters.iter().cloned());
-                tidb_expr::simple_expr::compose_cnf_condition(conditions)
-            }
-        })
-        .collect::<Option<Vec<_>>>();
-    if let Some(stats) = &ds.table_stats {
-        let access_dnf = access_branches.and_then(tidb_expr::simple_expr::compose_dnf_condition);
-        // Estimate only the predicates enforced before the row-ID probe.
-        // Residual source-OR predicates must not reduce this access count.
-        if let Some(access_dnf) = access_dnf {
-            total_rows =
-                stats.row_count() * super::ordinary::filter_selectivity(ds, &[access_dnf], ctx);
-        }
-    }
-
-    total_rows
-}
-
-// Go cmpAlternatives prefers empty/unique-point alternatives before row
-// count. Physical convergence additionally prefers global indexes on ties.
-/// Go: an OR-branch alternative over a multi-valued index -- one partial
-/// path per value (`Index.MVIndex`).
-pub(crate) fn is_mv_alternative(alternative: &[tidb_planner_util::path::SharedAccessPath]) -> bool {
-    alternative
-        .first()
-        .and_then(|path| path.index_info())
-        .is_some_and(|index| index.read().mv_index)
-}
-
-pub(crate) fn compare_alternatives(
-    left: &[tidb_planner_util::path::SharedAccessPath],
-    right: &[tidb_planner_util::path::SharedAccessPath],
-    physical: bool,
-) -> std::cmp::Ordering {
-    let attributes = |alternative: &[tidb_planner_util::path::SharedAccessPath]| {
-        let first = &alternative[0];
-        let (point, rows, global) = if first.is_table_path() {
-            (
-                first.ranges.iter().all(|range| range.is_point_nullable()),
-                first.count_after_access().unwrap_or(0.0),
-                false,
-            )
-        } else if is_mv_alternative(alternative) {
-            // Go cmpAlternatives: every path must be empty or unique-point,
-            // and a multi-path alternative compares by its largest count.
-            let index = first.index_info().expect("an MV alternative reads its index");
-            let point = alternative.iter().all(|path| {
-                let ranges = &path.ranges;
-                ranges.is_empty()
-                    || (index.read().unique
-                        && ranges.iter().all(|range| {
-                            range.is_point_non_nullable()
-                                && range.high_val.len() == index.read().columns.len()
-                        }))
-            });
-            let rows = alternative
-                .iter()
-                .map(|path| {
-                    if path.index_filters.is_empty() {
-                        path.count_after_access().unwrap_or(0.0)
-                    } else {
-                        path.count_after_index.unwrap_or(0.0)
-                    }
-                })
-                .fold(0.0, f64::max);
-            (point, rows, index.read().global)
-        } else {
-            let index = first.index_info().expect("an index alternative reads its index");
-            let ranges = &first.ranges;
-            let point = ranges.is_empty()
-                || (index.read().unique
-                    && ranges.iter().all(|range| {
-                        range.is_point_non_nullable()
-                            && range.high_val.len() == index.read().columns.len()
-                    }));
-            let rows = first.count_after_access().unwrap_or(0.0);
-            (point, first.count_after_index.unwrap_or(rows), index.read().global)
-        };
-        (point, rows, global)
+    let rows = || decided_partial_paths.iter().map(|path| path.count_after_access().unwrap_or(0.0));
+    let Some(stats) = &ds.table_stats else {
+        return rows().sum();
     };
-    let (left_point, left_rows, left_global) = attributes(left);
-    let (right_point, right_rows, right_global) = attributes(right);
-    right_point
-        .cmp(&left_point)
-        .then_with(|| left_rows.total_cmp(&right_rows))
-        .then_with(|| {
-            if physical {
-                right_global.cmp(&left_global)
-            } else {
-                std::cmp::Ordering::Equal
-            }
+    if decided_partial_paths.iter().any(|path| is_mv_index_path(path)) {
+        return stats.row_count() * super::mv_index::calc_total_selectivity_for_mv_idx_path(ds, decided_partial_paths, false);
+    }
+    let access_conds = decided_partial_paths
+        .iter()
+        .filter_map(|path| {
+            tidb_expr::simple_expr::compose_cnf_condition(
+                path.access_conds.iter().chain(&path.index_filters).cloned().collect(),
+            )
         })
+        .collect();
+    match tidb_expr::simple_expr::compose_dnf_condition(access_conds) {
+        // The union never reads more than its partial paths do together, but
+        // the selectivity of the disjunction may say so.
+        Some(access_dnf) => (stats.row_count() * super::ordinary::filter_selectivity(ds, &[access_dnf], ctx))
+            .min(sum_row_count_4_index_merge_or(decided_partial_paths)),
+        None => rows().sum(),
+    }
+}
+
+/// Go `sumRowCount4IndexMergeOR`.
+fn sum_row_count_4_index_merge_or(partial_paths: &[SharedAccessPath]) -> f64 {
+    partial_paths.iter().map(|path| rows_after_index_filters(path)).sum()
+}
+
+/// The rows a partial path hands to the table lookup: those left after its
+/// index filters, when it has any.
+fn rows_after_index_filters(path: &AccessPath) -> f64 {
+    if path.index_filters.is_empty() { path.count_after_access() } else { path.count_after_index }.unwrap_or_default()
+}
+
+/// Go `isMVIndexPath`.
+pub(crate) fn is_mv_index_path(path: &AccessPath) -> bool {
+    path.index_info().is_some_and(|index| index.read().mv_index)
+}
+
+/// Go `cmpAlternatives`: an alternative that reads only points or nothing
+/// comes first, then the one whose largest path reads fewer rows.
+pub(crate) fn cmp_alternatives(
+    ds: &DataSource,
+    left: &[SharedAccessPath],
+    right: &[SharedAccessPath],
+) -> std::cmp::Ordering {
+    let table_info = ds.table_info.as_ref().expect("a data source reads a table");
+    let all_point_or_empty_range = |paths: &[SharedAccessPath]| {
+        paths.iter().all(|path| {
+            path.ranges.is_empty()
+                || (path.index_info().is_none_or(|index| index.read().unique) && path.only_point_range(table_info))
+        })
+    };
+    let max_row_count = |paths: &[SharedAccessPath]| {
+        paths
+            .iter()
+            .map(|path| rows_after_index_filters(path))
+            .fold(0.0, f64::max)
+    };
+    all_point_or_empty_range(right)
+        .cmp(&all_point_or_empty_range(left))
+        .then_with(|| max_row_count(left).total_cmp(&max_row_count(right)))
 }
 
 /// Go `detachCondAndBuildRangeForPath`'s `CountAfterAccess`
@@ -238,14 +185,14 @@ pub(crate) fn estimate_index_ranges(
     } else {
         execution_ranges
     };
-    let Some(hist) = ds.table_stats.as_ref().and_then(|stats| stats.hist_coll()) else {
+    let Some(hist) = ds.table_stats.as_deref().and_then(|stats| stats.hist_coll()) else {
         // Go's table always carries a collection; a profile without one
         // keeps the pseudo rate.
         return Ok(tidb_stats::default_row_est(
             tidb_planner_cardinality::ranger_stats_bridge::pseudo_count_by_index_ranges(
                 ranges,
                 ds.table_stats
-                    .as_ref()
+                    .as_deref()
                     .map_or(ranges.len() as f64, |stats| stats.row_count()),
                 source_index.read().unique.then_some(source_index.read().columns.len()),
             ),
@@ -416,7 +363,7 @@ fn generate_and_index_merge_for_normal_index(
     }
     let count_after_access = ds
         .table_stats
-        .as_ref()
+        .as_deref()
         .map_or(0.0, |stats| stats.row_count())
         * super::ordinary::filter_selectivity(ds, &partial_filters, ctx);
     Some(AccessPath {

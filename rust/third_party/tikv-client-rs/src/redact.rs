@@ -98,6 +98,16 @@ pub fn redact_key_error_if_necessary(error: &mut ProtoKeyError) {
     }
 }
 
+/// client-go `redact.RegionMeta`: the region with its bounds redacted when
+/// redaction is enabled, for logs and error texts.
+pub fn region_meta(mut region: crate::proto::metapb::Region) -> crate::proto::metapb::Region {
+    if need_redact() {
+        redact_nonempty(&mut region.start_key);
+        redact_nonempty(&mut region.end_key);
+    }
+    region
+}
+
 fn redact_lock_info(lock_info: &mut crate::proto::kvrpcpb::LockInfo) {
     redact_nonempty(&mut lock_info.primary_lock);
     redact_nonempty(&mut lock_info.key);
@@ -256,6 +266,23 @@ mod tests {
             panic!("{error:?}");
         };
         assert_eq!(error.already_exist.key, b"existing");
+    }
+
+    #[test]
+    #[serial]
+    fn a_region_meta_hides_its_bounds_under_redaction() {
+        let region = || crate::proto::metapb::Region {
+            id: 1,
+            start_key: b"secret".to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(region_meta(region()), region());
+        let _disable = DisableRedaction;
+        set_redact_log_enabled(true);
+        let redacted = region_meta(region());
+        assert_eq!(redacted.start_key, b"?");
+        assert!(redacted.end_key.is_empty());
+        assert_eq!(redacted.id, 1);
     }
 
     #[test]

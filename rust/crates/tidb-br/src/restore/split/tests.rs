@@ -940,6 +940,22 @@ struct RecordingSplitClient {
     calls: Mutex<Vec<(Vec<Vec<u8>>, bool)>>,
 }
 
+impl ScanRegions for RecordingSplitClient {
+    fn scan_regions(&self, _: &Context, _: &[u8], _: &[u8], _: usize) -> Result<Vec<RegionInfo>> {
+        unimplemented!()
+    }
+}
+
+impl SplitAndScatter for RecordingSplitClient {
+    fn split_keys_and_scatter(&self, _: &Context, keys: &[Vec<u8>]) -> Result<Vec<RegionInfo>> {
+        self.calls.lock().unwrap().push((keys.to_vec(), true));
+        Ok(Vec::new())
+    }
+    fn wait_regions_scattered(&self, _: &Context, _: &[RegionInfo]) -> (usize, Result<()>) {
+        (0, Ok(()))
+    }
+}
+
 impl SplitClient for RecordingSplitClient {
     fn get_store(&self, _: &Context, _: u64) -> Result<metapb::Store> {
         unimplemented!()
@@ -949,10 +965,6 @@ impl SplitClient for RecordingSplitClient {
     }
     fn get_region_by_id(&self, _: &Context, _: u64) -> Result<Option<RegionInfo>> {
         unimplemented!()
-    }
-    fn split_keys_and_scatter(&self, _: &Context, keys: &[Vec<u8>]) -> Result<Vec<RegionInfo>> {
-        self.calls.lock().unwrap().push((keys.to_vec(), true));
-        Ok(Vec::new())
     }
     fn split_keys(&self, _: &Context, keys: &[Vec<u8>]) -> Result<Vec<RegionInfo>> {
         self.calls.lock().unwrap().push((keys.to_vec(), false));
@@ -967,9 +979,6 @@ impl SplitClient for RecordingSplitClient {
         unimplemented!()
     }
     fn get_operator(&self, _: &Context, _: u64) -> Result<pdpb::GetOperatorResponse> {
-        unimplemented!()
-    }
-    fn scan_regions(&self, _: &Context, _: &[u8], _: &[u8], _: usize) -> Result<Vec<RegionInfo>> {
         unimplemented!()
     }
     fn get_placement_rule(
@@ -988,9 +997,6 @@ impl SplitClient for RecordingSplitClient {
     }
     fn set_stores_label(&self, _: &Context, _: &[u64], _: &str, _: &str) -> Result<()> {
         unimplemented!()
-    }
-    fn wait_regions_scattered(&self, _: &Context, _: &[RegionInfo]) -> (usize, Result<()>) {
-        (0, Ok(()))
     }
 }
 

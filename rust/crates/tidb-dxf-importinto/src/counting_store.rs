@@ -60,9 +60,9 @@ impl ImportStore for CountingImportStore {
         Err("counting import store".to_owned())
     }
 
-    fn etcd(&self) -> Option<Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>> {
+    fn etcd(&self) -> Result<Option<Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>>, String> {
         self.called();
-        None
+        Ok(None)
     }
 
     fn local_server_info(&self) -> Option<serde_json::Value> {

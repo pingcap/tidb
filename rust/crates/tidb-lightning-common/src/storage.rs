@@ -48,6 +48,15 @@ pub fn get_storage_size(dir: impl AsRef<Path>) -> io::Result<StorageSize> {
     })
 }
 
+/// Go `DiskCapacityThreshold`: the maximum fraction of disk capacity used
+/// before local sort starts reclaiming space.
+pub const DISK_CAPACITY_THRESHOLD: f64 = 0.9;
+
+/// Go `MinFreeDiskBytes`: the minimum free disk space reserved for local sort.
+pub fn min_free_disk_bytes(capacity: u64) -> u64 {
+    capacity - (capacity as f64 * DISK_CAPACITY_THRESHOLD) as u64
+}
+
 /// Go `SameDisk`: whether `dir1` and `dir2` are on the same disk.
 ///
 /// # Errors
@@ -69,5 +78,13 @@ mod tests {
         let size = get_storage_size(d.path()).unwrap();
         assert!(size.capacity > 0);
         assert!(size.available > 0);
+    }
+
+    /// Go `TestMinFreeDiskBytes`.
+    #[test]
+    fn test_min_free_disk_bytes() {
+        assert_eq!(min_free_disk_bytes(0), 0);
+        assert_eq!(min_free_disk_bytes(100), 10);
+        assert_eq!(min_free_disk_bytes(101), 11);
     }
 }

@@ -50,20 +50,7 @@ impl KeyspaceEtcd {
     }
 }
 
-impl EtcdOps for KeyspaceEtcd {
-    fn get_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
-        if !prefix.starts_with(CDC_PREFIX) {
-            return self.own.get_prefix(prefix);
-        }
-        let mut pairs = self.cluster.get_prefix(prefix)?;
-        pairs.retain(|(key, _)| self.is_own(key));
-        Ok(pairs)
-    }
-
-    fn create_if_absent_with_lease(&self, key: &str, value: &[u8], lease: i64) -> Result<bool, String> {
-        self.own.create_if_absent_with_lease(key, value, lease)
-    }
-
+impl tidb_domain_serverinfo::serverinfo_syncer::LeaseClient for KeyspaceEtcd {
     fn lease_keep_alive_ttl(&self, lease: i64) -> Result<i64, String> {
         self.own.lease_keep_alive_ttl(lease)
     }
@@ -79,6 +66,21 @@ impl EtcdOps for KeyspaceEtcd {
     fn lease_revoke(&self, lease: i64) -> Result<(), String> {
         self.own.lease_revoke(lease)
     }
+}
+
+impl EtcdOps for KeyspaceEtcd {
+    fn get_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+        if !prefix.starts_with(CDC_PREFIX) {
+            return self.own.get_prefix(prefix);
+        }
+        let mut pairs = self.cluster.get_prefix(prefix)?;
+        pairs.retain(|(key, _)| self.is_own(key));
+        Ok(pairs)
+    }
+
+    fn create_if_absent_with_lease(&self, key: &str, value: &[u8], lease: i64) -> Result<bool, String> {
+        self.own.create_if_absent_with_lease(key, value, lease)
+    }
 
     fn put_with_lease(&self, key: &str, value: &[u8], lease: i64) -> Result<(), String> {
         self.own.put_with_lease(key, value, lease)
@@ -92,8 +94,8 @@ impl EtcdOps for KeyspaceEtcd {
         self.own.get_key_lease(key)
     }
 
-    fn delete(&self, key: &str) -> Result<(), String> {
-        self.own.delete(key)
+    fn delete(&self, key: &str, timeout: std::time::Duration) -> Result<(), String> {
+        self.own.delete(key, timeout)
     }
 
     fn put(&self, key: &str, value: &[u8]) -> Result<(), String> {

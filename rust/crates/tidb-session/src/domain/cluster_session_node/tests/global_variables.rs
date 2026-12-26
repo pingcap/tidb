@@ -160,7 +160,7 @@ fn a_session_copies_the_global_tier_at_its_first_statement_as_go() {
             .node_conn()
             .execute_internal("SELECT @@div_precision_increment, @@max_execution_time")
             .unwrap(),
-        [[tidb_datatype::Datum::Int(7), tidb_datatype::Datum::Int(1100000)]]
+        [[tidb_datatype::Datum::UInt(7), tidb_datatype::Datum::UInt(1100000)]]
     );
 }
 

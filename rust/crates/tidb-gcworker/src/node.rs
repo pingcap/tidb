@@ -23,7 +23,6 @@ use tidb_session::domain::cluster_session_node::DomainSessions as _;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
 
 use crate::seams::{GcError, GcResult, GcRuleClient, GcSession, GcSessionFactory};
 use tidb_ddl::ddl_delete_range::DelRangeTask;
@@ -34,10 +33,6 @@ use tidb_sqlescape::SqlArg;
 use tidb_session::domain::cluster_session_node::SystemSqlExecutor;
 use tidb_domain_core::domain::Domain;
 use tidb_session::domain::session_api::SessionContext;
-
-/// How long one internal request to PD or TiKV may take before the worker
-/// gives up on it.
-const GC_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A started GC worker. Dropping it stops the worker (Go `GCWorker.Close`).
 pub struct NodeGcWorker {
@@ -85,7 +80,7 @@ pub fn gc_worker_deps<S: tidb_store_driver_txn::transaction::StoreClient + 'stat
             }),
         )),
         rules: Arc::new(NodeGcRules {
-            journal: Arc::new(tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::clone(&journal_opener), GC_RPC_TIMEOUT)),
+            journal: Arc::new(tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::clone(&journal_opener), journal_opener.rpc_timeout())),
             // Go `w.store.GetCodec()`: the keyspace the bundles are keyed by,
             // as the DDL job's delivery keys them.
             codec: tidb_domain_infosync::info_syncer::store_codec(tidb_keyspace::KeyspaceCodec::keyspace_id(store)),
@@ -155,20 +150,13 @@ impl GcSessionFactory for NodeGcSessions {
             .ok_or_else(|| GcError::new("cluster session factory is stopped"))
             .and_then(|factory| {
                 factory
-                    .open_session(SessionContext {
-                        connection_id: self.next_connection_id.fetch_add(1, Ordering::Relaxed),
-                        peer_addr: tidb_session::domain::peer_address::PeerAddress::Tcp(
-                "127.0.0.1:0".parse().expect("loopback socket address"),
-            ),
-                        identity: tidb_session::domain::configured_user_store::AuthenticatedIdentity::internal(),
-                        client_capability: 0,
-                        tls_state: None,
-                        compression_algorithm: tidb_mysql::consts::CompressionNone,
-                        compression_level: 0,
-                        cancellation: tidb_session::domain::session_api::ConnectionCancellation::default(),
-                        close: tidb_session::domain::session_api::ConnectionClose::default(),
+                    .open_session(SessionContext::internal(self.next_connection_id.fetch_add(1, Ordering::Relaxed)))
+                    .map(|mut session| {
+                        let vars = session.vars_mut();
+                        vars.mark_common_global_loaded();
+                        vars.disk_full_opt = tikv_client::proto::kvrpcpb::DiskFullOpt::AllowedOnAlmostFull;
+                        SystemSqlExecutor::new(session)
                     })
-                    .map(SystemSqlExecutor::new)
                     .map_err(|error| GcError::new(error.message))
             });
         Box::new(NodeGcSession {
@@ -481,7 +469,8 @@ mod tests {
     /// alive with it).
     fn journal() -> (tidb_unistore_tikv::tso::InProcessPd, Arc<dyn tidb_meta::MetaStore>) {
         let (pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
-        (pd, Arc::new(tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::new(opener), GC_RPC_TIMEOUT)))
+        let timeout = opener.rpc_timeout();
+        (pd, Arc::new(tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::new(opener), timeout)))
     }
 
     /// A keyspace's GC finds a dropped table's label rule by the ranges the

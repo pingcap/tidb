@@ -13,11 +13,16 @@
 // limitations under the License.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
-use tidb_goruntime::sync::Mutex;
-use tidb_goruntime::proc::JoinHandle;
 use std::time::Duration;
+
+use tidb_gocontext::CancelFunc;
+use tidb_goruntime::chan::Receiver;
+use tidb_goruntime::proc::JoinHandle;
+use tidb_goruntime::sync::Mutex;
+use tidb_log::{Field, Level};
+use tidb_logutil::bg_logger;
 
 use crate::{lock, Context, Listener, Manager, OpType};
 
@@ -93,37 +98,9 @@ impl MockGlobalStateSelector {
     }
 }
 
-/// The campaign loop's stop: Go's `timeutil.Sleep(m.ctx, ...)` returns as
-/// soon as `Close` cancels the context, so a stop wakes the loop's sleep.
-#[derive(Default)]
-struct CampaignStop {
-    stopped: Mutex<bool>,
-    wake: tidb_goruntime::sync::Condvar,
-}
-
-impl CampaignStop {
-    fn stop(&self) {
-        *lock(&self.stopped) = true;
-        self.wake.notify_all();
-    }
-
-    fn is_stopped(&self) -> bool {
-        *lock(&self.stopped)
-    }
-
-    /// Sleeps `duration` unless stopped first; whether it was stopped.
-    fn sleep(&self, duration: Duration) -> bool {
-        let stopped = lock(&self.stopped);
-        let (stopped, _) = self
-            .wake
-            .wait_timeout_while(stopped, duration, |stopped| !*stopped)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *stopped
-    }
-}
-
 struct MockCampaign {
-    stop: Arc<CampaignStop>,
+    /// Go `campaignDone`.
+    done: CancelFunc,
     /// Go `resignDone`, unbuffered: a resign waits for the loop's next tick.
     resign: tidb_goruntime::chan::Sender<()>,
     worker: JoinHandle<()>,
@@ -132,10 +109,78 @@ struct MockCampaign {
 struct MockInner {
     id: String,
     selector: MockGlobalStateSelector,
-    context: Context,
+    ctx: Context,
+    cancel: CancelFunc,
     listener: Mutex<Option<Arc<dyn Listener>>>,
     campaign: Mutex<Option<MockCampaign>>,
-    closed: AtomicBool,
+}
+
+impl MockInner {
+    /// The fields each of the manager's log lines carries.
+    fn log_fields(&self) -> [Field; 2] {
+        [tidb_log::Field::string("ownerKey", &self.selector.owner_key), tidb_log::Field::string("ID", &self.id)]
+    }
+
+    /// Logs a debug line; its fields are built only when it is written.
+    fn debug(&self, message: &str, fields: impl FnOnce(&Self) -> Vec<Field>) {
+        let logger = bg_logger();
+        if logger.level() <= Level::Debug {
+            logger.debug(message, &fields(self));
+        }
+    }
+
+    fn is_owner(&self) -> bool {
+        self.debug("owner manager checks owner", |m| m.log_fields().to_vec());
+        self.selector.is_owner(&self.id)
+    }
+
+    /// Go `toBeOwner`.
+    fn to_be_owner(&self) {
+        if self.selector.set_owner(&self.id) {
+            bg_logger().info("owner manager gets owner", &self.log_fields());
+            let listener = lock(&self.listener).clone();
+            if let Some(listener) = listener {
+                listener.on_become_owner();
+            }
+        }
+    }
+
+    /// Go `RetireOwner`.
+    fn retire_owner(&self) {
+        if self.selector.unset_owner(&self.id) {
+            bg_logger().info("owner manager retire owner", &self.log_fields());
+            let listener = lock(&self.listener).clone();
+            if let Some(listener) = listener {
+                listener.on_retire_owner();
+            }
+        }
+    }
+
+    /// The loop of Go `CampaignOwner`, which `campaign_ctx` ends for both
+    /// `campaignDone` and the manager's own context.
+    fn campaign_loop(&self, campaign_ctx: &Context, resign_done: &Receiver<()>) {
+        self.debug("owner manager campaign owner", |m| m.log_fields().to_vec());
+        while campaign_ctx.err().is_none() {
+            if resign_done.try_recv().is_ok() {
+                self.retire_owner();
+                campaign_ctx.sleep(Duration::from_secs(1)); // Give a chance to the other owner managers to get owner.
+                continue;
+            }
+            self.to_be_owner();
+            campaign_ctx.sleep(Duration::from_secs(1)); // Speed up domain.Close()
+            self.debug("owner manager tick", |m| {
+                vec![
+                    tidb_log::Field::string("ID", &m.id),
+                    tidb_log::Field::string("ownerKey", &m.selector.owner_key),
+                    tidb_log::Field::string("currentOwner", &m.selector.get_owner()),
+                ]
+            });
+        }
+        self.retire_owner();
+        let message =
+            if self.ctx.err().is_some() { "owner manager is cancelled" } else { "owner manager campaign done" };
+        self.debug(message, |m| vec![tidb_log::Field::string("ID", &m.id)]);
+    }
 }
 
 /// Local-store manager used by Go for unistore and tests.
@@ -148,11 +193,13 @@ impl MockManager {
     /// Creates a mock manager. A missing store ID uses Go's
     /// `"mock_store_id"` identity.
     pub fn new(
-        context: Context,
+        ctx: Context,
         id: impl Into<String>,
         store_id: Option<&str>,
         owner_key: &str,
     ) -> Self {
+        let (ctx, cancel) = Context::with_cancel(&ctx);
+        // Make sure the mock op value is initialized before GetOwnerOpValue in bootstrap.
         MOCK_OWNER_OP_VALUE.store(OpType::NONE.as_byte(), Ordering::Release);
         let state = Arc::clone(
             MOCK_GLOBAL_STATE_ENTRY.get_or_init(|| Arc::new(MockGlobalState::default())),
@@ -161,10 +208,10 @@ impl MockManager {
             inner: Arc::new(MockInner {
                 id: id.into(),
                 selector: state.owner_key(store_id.unwrap_or("mock_store_id"), owner_key),
-                context,
+                ctx,
+                cancel,
                 listener: Mutex::new(None),
                 campaign: Mutex::new(None),
-                closed: AtomicBool::new(false),
             }),
         }
     }
@@ -182,15 +229,11 @@ impl Manager for MockManager {
     }
 
     fn is_owner(&self) -> bool {
-        self.inner.selector.is_owner(&self.inner.id)
+        self.inner.is_owner()
     }
 
     fn retire_owner(&self) {
-        if self.inner.selector.unset_owner(&self.inner.id) {
-            if let Some(listener) = lock(&self.inner.listener).as_ref() {
-                listener.on_retire_owner();
-            }
-        }
+        self.inner.retire_owner();
     }
 
     fn get_owner_id(&self, _context: &Context) -> Result<String, String> {
@@ -211,41 +254,21 @@ impl Manager for MockManager {
         if lock(&self.inner.campaign).is_some() {
             return Ok(());
         }
-        let stop = Arc::new(CampaignStop::default());
+        let (campaign_ctx, done) = Context::with_cancel(&self.inner.ctx);
         let (resign, resign_done) = tidb_goruntime::chan::bounded(0);
-        let worker_stop = Arc::clone(&stop);
-        let manager = self.clone();
-        let worker = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
-            .name("mock-owner".to_owned()), move || {
-                while !worker_stop.is_stopped() && !manager.inner.context.is_done() {
-                    if resign_done.try_recv().is_ok() {
-                        manager.retire_owner();
-                        // Give a chance to the other owner managers to get owner.
-                        worker_stop.sleep(Duration::from_secs(1));
-                        continue;
-                    }
-                    if manager.inner.selector.set_owner(&manager.inner.id) {
-                        if let Some(listener) = lock(&manager.inner.listener).as_ref() {
-                            listener.on_become_owner();
-                        }
-                    }
-                    worker_stop.sleep(Duration::from_secs(1));
-                }
-                manager.retire_owner();
-            })
+        let manager = Arc::clone(&self.inner);
+        let worker = tidb_goruntime::go::Builder::new()
+            .name("mock-owner".to_owned())
+            .spawn(move || manager.campaign_loop(&campaign_ctx, &resign_done))
             .map_err(|error| error.to_string())?;
-        *lock(&self.inner.campaign) = Some(MockCampaign {
-            stop,
-            resign,
-            worker,
-        });
+        *lock(&self.inner.campaign) = Some(MockCampaign { done, resign, worker });
         Ok(())
     }
 
     fn campaign_cancel(&self) {
         let campaign = lock(&self.inner.campaign).take();
         if let Some(campaign) = campaign {
-            campaign.stop.stop();
+            campaign.done.cancel();
             let _ = campaign.worker.join();
         }
     }
@@ -266,8 +289,9 @@ impl Manager for MockManager {
     }
 
     fn close(&self) {
-        self.inner.closed.store(true, Ordering::Release);
+        self.inner.cancel.cancel();
         self.campaign_cancel();
+        bg_logger().info("owner manager is canceled", &self.inner.log_fields());
     }
 
     fn set_listener(&self, listener: Arc<dyn Listener>) {

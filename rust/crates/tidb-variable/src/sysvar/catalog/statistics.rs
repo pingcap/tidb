@@ -399,7 +399,7 @@ pub(super) static ENTRIES: [SysVarDef; 42] = [
         auto_convert_negative_bool: false,
         validation: Some(super::super::validation::tidb_enable_auto_analyze_priority_queue),
         set_session: None,
-        set_global: Some(super::super::process_hooks::set_tidb_enable_auto_analyze_priority_queue),
+        set_global: None,
         get_session: None,
         get_global: Some(super::super::process_hooks::get_tidb_enable_auto_analyze_priority_queue),
         get_state_value: None,

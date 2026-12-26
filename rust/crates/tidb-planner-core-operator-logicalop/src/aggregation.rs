@@ -28,7 +28,7 @@ use tidb_expression_aggregation::AggFuncDesc;
 use tidb_expression_aggregation::AggFunctionMode;
 use tidb_expr::column::Column;
 use tidb_expr::expr_util::substitute::{evaluate_expr_with_null, SubstituteOptions};
-use tidb_expr::expr_util::RealFunctionBuilder;
+use tidb_expr::expr_util::FunctionBuilder;
 use tidb_expr::expression::{ConstLevel, CorrelatedColumn, Expression};
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{column_refs, extract_cor_columns};
@@ -50,6 +50,34 @@ pub const AGG_FUNC_COUNT: &str = "count";
 pub const AGG_FUNC_MAX: &str = "max";
 /// Go `ast.AggFuncMin`.
 pub const AGG_FUNC_MIN: &str = "min";
+
+/// Go `BuildDistinctForSchema`: one representative row of `child` for each
+/// group of `keys`, exposing only `output`'s columns even when the keys
+/// include internal handles.
+#[must_use]
+pub fn build_distinct_for_schema(
+    allocator: &tidb_planner_core_base::PlanIdAllocator,
+    child: crate::LogicalPlan,
+    mut output: Schema,
+    names: Option<std::sync::Arc<Vec<tidb_datatype::FieldName>>>,
+    keys: Vec<Column>,
+) -> LogicalAggregation {
+    let first_row = |col: &Column| {
+        AggFuncDesc::new(&NoColumns, AGG_FUNC_FIRST_ROW, vec![Expression::Column(col.clone())], false)
+            .expect("firstrow of a column has the column's type")
+    };
+    let agg_funcs = output.columns.iter().map(first_row).collect();
+    let base = BaseLogicalPlan::new(allocator, LogicalAggregation::TYPE, child.query_block_offset());
+    let mut agg = LogicalAggregation::new(base, agg_funcs, keys.into_iter().map(Expression::Column).collect());
+    // Go: the return type of first_row is not always the column's.
+    for (col, func) in output.columns.iter_mut().zip(agg.agg_funcs.iter()) {
+        col.ret_type = Some(tidb_datatype::SharedFieldType::new(func.ret_type().clone()));
+    }
+    agg.base.set_children(vec![child]);
+    agg.base.base.set_schema(Some(output));
+    agg.base.base.set_output_names_shared(names);
+    agg
+}
 
 /// Go `logicalop.LogicalAggregation` (`logical_aggregation.go:38`).
 #[derive(Clone, Debug, Default)]
@@ -333,8 +361,7 @@ impl LogicalAggregation {
                 if let Some(schema) = &const_result_schema {
                     cnf_item = fold_constant(
                         &column_substitute(&cnf_item, schema, &const_result_exprs, opts),
-                        &NoColumns,
-                        opts,
+                        opts.builder,
                     );
                 }
                 let (sub_conds_to_push, sub_ret) = pusher.push_down_dnf_predicates(
@@ -507,24 +534,16 @@ impl LogicalAggregation {
     /// NULL child row may be pulled above an apply. That is exactly what makes
     /// the pull-up sound: an empty input contributes no value, so the outer
     /// join's NULL extension is the same answer.
-    ///
-    /// # Narrowing
-    ///
-    /// Go evaluates through the statement's `ExprContext`; this port has no
-    /// `Columns` value here, so the substitution/evaluation uses
-    /// [`NoColumns`]. An argument that needs the session context therefore
-    /// answers `false`, which only keeps the apply correlated.
     #[must_use]
-    pub fn can_pull_up(&self, child_schema: &Schema) -> bool {
+    pub fn can_pull_up(&self, builder: &dyn FunctionBuilder, child_schema: &Schema) -> bool {
         if !self.group_by_items.is_empty() {
             return false;
         }
-        let builder = RealFunctionBuilder::new(&NoColumns);
-        let options = SubstituteOptions::new(&builder);
+        let options = SubstituteOptions::new(builder);
         for func in &self.agg_funcs {
             for arg in func.args() {
                 let Ok(result) =
-                    evaluate_expr_with_null(arg, child_schema, true, &NoColumns, &options)
+                    evaluate_expr_with_null(arg, child_schema, true, false, &options)
                 else {
                     return false;
                 };

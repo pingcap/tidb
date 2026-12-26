@@ -22,17 +22,11 @@ use crate::LogicalPlan;
 
 /// Go `coreusage.ExtractCorrelatedCols4LogicalPlan(p)`
 /// (`correlated_misc.go:38`): every node's own correlated columns, whole
-/// subtree.
-///
-/// Go recurses; this walks an explicit stack, per the tree's depth-safety rule.
+/// subtree, a parent before its children and those from left to right.
 #[must_use]
 pub fn extract_correlated_cols_4_logical_plan(plan: &LogicalPlan) -> Vec<CorrelatedColumn> {
     let mut result = Vec::new();
-    let mut stack = vec![plan];
-    while let Some(node) = stack.pop() {
-        result.extend(node.extract_correlated_cols());
-        stack.extend(node.children().iter());
-    }
+    plan.walk_preorder(&mut |node| result.extend(node.extract_correlated_cols()));
     result
 }
 

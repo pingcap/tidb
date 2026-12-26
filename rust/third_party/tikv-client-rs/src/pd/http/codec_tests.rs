@@ -67,11 +67,6 @@ fn test_go_stdlib_encoders() {
         hex_decode("zz").unwrap_err().to_string(),
         "encoding/hex: invalid byte: U+007A 'z'"
     );
-    let raws: [&[u8]; 6] = [b"", b"f", b"fo", b"foo", b"foob", b"\x00\xff\x10"];
-    for raw in raws {
-        assert_eq!(base64_decode(&base64_encode(raw)).unwrap(), raw);
-    }
-    assert_eq!(base64_encode(b"fo"), "Zm8=");
-    assert!(base64_decode("Zm8").is_err());
-    assert_eq!(go_quote(&[1, b'a', b'"', 0xff]), "\"\\x01a\\\"\\xff\"");
+    // Go `encodePathSegment` escapes "," and ";", which the path keeps.
+    assert_eq!(path_escape("a,b;c/d$&+:=@ ~"), "a%2Cb%3Bc%2Fd$&+:=@%20~");
 }

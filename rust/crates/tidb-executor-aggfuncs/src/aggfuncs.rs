@@ -241,6 +241,21 @@ pub fn group_concat_bytes(value: &Datum) -> Result<Vec<u8>, ExecError> {
     })
 }
 
+/// The Go error a decimal operation returns beside its bounded value.
+pub(crate) fn decimal_error(error: tidb_datatype::DecimalCodecWarning) -> ExecError {
+    ExecError::Eval(tidb_exprctx::EvalError::Conversion(match error {
+        tidb_datatype::DecimalCodecWarning::Overflow => tidb_datatype::types_errors::ERR_OVERFLOW.clone(),
+        tidb_datatype::DecimalCodecWarning::Truncated => tidb_datatype::types_errors::ERR_TRUNCATED.clone(),
+    }))
+}
+
+/// Go `MyDecimal.ToHashKey`'s `ErrBadNumber`.
+pub(crate) fn bad_number(_: tidb_datatype::DecimalCodecError) -> ExecError {
+    ExecError::Eval(tidb_exprctx::EvalError::Conversion(
+        tidb_datatype::types_errors::ERR_BAD_NUMBER.clone(),
+    ))
+}
+
 /// One argument's contribution to the hashed tuple of `APPROX_COUNT_DISTINCT`
 /// and of the generic `COUNT(DISTINCT ...)` (Go `countOriginalWithDistinct`),
 /// Go `func_count_distinct.go`'s `evalAndEncode`: each argument type has its
@@ -280,7 +295,7 @@ pub fn approx_count_distinct_encode(
         // same 8 raw bytes as a signed one with that bit pattern.
         Datum::UInt(value) => value.to_le_bytes().to_vec(),
         Datum::Real(value) | Datum::Float32(value) => value.to_le_bytes().to_vec(),
-        Datum::Decimal(value) => value.to_hash_key().map_err(|_| unsupported())?.0,
+        Datum::Decimal(value) => value.to_hash_key().map_err(bad_number)?.0,
         Datum::String(text) => {
             let key = collation.immutable_key(text.bytes());
             let mut encoded = Vec::new();

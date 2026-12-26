@@ -31,7 +31,6 @@ use serde::{Deserialize, Serialize};
 use tidb_mysql::errors::FormatArg;
 use tidb_terror::TerrorError;
 
-use crate::session_states::{deserialize_go_bytes, serialize_go_bytes};
 
 /// A token needs a lifetime to avoid brute force attack.
 const TOKEN_LIFETIME: Duration = Duration::from_secs(60);
@@ -94,8 +93,7 @@ pub struct SessionToken {
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
-        serialize_with = "serialize_go_bytes",
-        deserialize_with = "deserialize_go_bytes"
+        with = "tidb_goruntime::go_json::bytes"
     )]
     pub signature: Vec<u8>,
 }

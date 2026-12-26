@@ -264,8 +264,12 @@ fn reload_catalog<S: MetaSnapshot>(snapshot: &mut S, current: &SessionExtendedIn
             to: needed,
         }
     } else {
+        let start = std::time::Instant::now();
         match apply_diff_range(snapshot, current, loaded, needed, row_ids, cross_ks, is_legacy_next_gen)? {
-            Ok(applied) => return Ok(applied),
+            Ok(applied) => {
+                tidb_metrics::domain::LOAD_SCHEMA_DURATION_LOAD_DIFF.observe(start.elapsed().as_secs_f64());
+                return Ok(applied);
+            }
             Err(reason) => reason,
         }
     };
@@ -367,51 +371,15 @@ fn apply_diff_range<S: MetaSnapshot>(
             Ok(ids) => ids,
             Err(reason) => return Ok(Err(reason)),
         };
-        // Go `applyCreateTable` recreates the table's allocators for a
-        // rebase, a multi-schema change's sub-action included, for a
-        // recovered table, whose diff names no old table to keep them from,
-        // and for a repaired or exchanged one (`dropTableForUpdate`).
         if let Some(row_ids) = row_ids {
-            for action in
-                std::iter::once(diff.action_type).chain(diff.sub_action_types.iter().copied())
-            {
-                if matches!(
-                    action,
-                    ActionType::ACTION_REBASE_AUTO_ID
-                        | ActionType::ACTION_REBASE_AUTO_RANDOM_BASE
-                        | ActionType::ACTION_RECOVER_TABLE
-                        | ActionType::ACTION_REPAIR_TABLE
-                        | ActionType::ACTION_EXCHANGE_TABLE_PARTITION
-                ) {
-                    row_ids.rebuild_allocators(diff.table_id, action);
-                }
-            }
-            // An exchange raises both tables' stored counters.
-            if diff.action_type == ActionType::ACTION_EXCHANGE_TABLE_PARTITION {
-                for affected in diff.affected_options.iter_handles().flatten() {
-                    row_ids.rebuild_allocators(affected.read().table_id, diff.action_type);
-                }
-            }
-            // Go `applyRecoverSchema` creates every recovered table without
-            // allocators to keep.
-            if diff.action_type == ActionType::ACTION_RECOVER_SCHEMA {
-                for id in &ids {
-                    row_ids.rebuild_allocators(*id, diff.action_type);
-                }
-            }
+            rebuild_changed_allocators(row_ids, &diff, &ids);
         }
         // Go `Builder.SetSchemaVersion(diff.Version)`; the stored diff's own
         // version field and its key agree, and the key is authoritative.
         catalog.set_schema_meta_version(version);
         catalog.record_v2_diff_image(version);
         applied += 1;
-        // Go `canSkipSchemaCheckerDDL` (`loader.go:624-630`): a TiFlash
-        // replica change never invalidates a transaction.
-        if !matches!(
-            diff.action_type,
-            ActionType::ACTION_UPDATE_TI_FLASH_REPLICA_STATUS
-                | ActionType::ACTION_SET_TI_FLASH_REPLICA
-        ) {
+        if !can_skip_schema_checker_ddl(diff.action_type) {
             let action = u64::from(diff.action_type.0);
             changes
                 .action_types
@@ -427,6 +395,49 @@ fn apply_diff_range<S: MetaSnapshot>(
         applied,
         changes,
     }))
+}
+
+/// Go `canSkipSchemaCheckerDDL`: a TiFlash replica change never invalidates
+/// a transaction.
+fn can_skip_schema_checker_ddl(action: ActionType) -> bool {
+    matches!(
+        action,
+        ActionType::ACTION_UPDATE_TI_FLASH_REPLICA_STATUS | ActionType::ACTION_SET_TI_FLASH_REPLICA
+    )
+}
+
+/// Go `getKeptAllocators`, seen from the allocators that are not kept: a
+/// rebase or an AUTO_ID_CACHE change drops them, a multi-schema change's
+/// sub-action included. `applyCreateTable` also recreates them for a
+/// recovered table, whose diff names no old table to keep them from, and for
+/// a repaired or exchanged one (`dropTableForUpdate`).
+fn rebuild_changed_allocators(row_ids: &dyn tidb_table::table_from_meta::TableAutoIds, diff: &tidb_model::SchemaDiff, ids: &[i64]) {
+    for action in std::iter::once(diff.action_type).chain(diff.sub_action_types.iter().copied()) {
+        if matches!(
+            action,
+            ActionType::ACTION_REBASE_AUTO_ID
+                | ActionType::ACTION_REBASE_AUTO_RANDOM_BASE
+                | ActionType::ACTION_MODIFY_TABLE_AUTO_IDCACHE
+                | ActionType::ACTION_RECOVER_TABLE
+                | ActionType::ACTION_REPAIR_TABLE
+                | ActionType::ACTION_EXCHANGE_TABLE_PARTITION
+        ) {
+            row_ids.rebuild_allocators(diff.table_id, action);
+        }
+    }
+    // An exchange raises both tables' stored counters.
+    if diff.action_type == ActionType::ACTION_EXCHANGE_TABLE_PARTITION {
+        for affected in diff.affected_options.iter_handles().flatten() {
+            row_ids.rebuild_allocators(affected.read().table_id, diff.action_type);
+        }
+    }
+    // Go `applyRecoverSchema` creates every recovered table without
+    // allocators to keep.
+    if diff.action_type == ActionType::ACTION_RECOVER_SCHEMA {
+        for id in ids {
+            row_ids.rebuild_allocators(*id, diff.action_type);
+        }
+    }
 }
 
 /// One applied diff: the physical table IDs it touched (Go `ApplyDiff`'s
@@ -1156,6 +1167,16 @@ fn create_table<S: MetaSnapshot>(
     normalize_diff_loaded_table_info(&mut table);
     if table.indices.iter_deref().all(|index| index.read().state == tidb_model::SchemaState::PUBLIC) {
         tidb_metrics::ddl_ingest_collector::ddl_reset_temp_index_write(table.id);
+        if tidb_metrics::ddl::ddl_has_backfill_metrics()
+            && table.columns.iter_deref().all(|column| column.read().state == tidb_model::SchemaState::PUBLIC)
+        {
+            tidb_metrics::ddl::ddl_clear_backfill_metrics(table.id);
+            if let Some(partition) = &table.partition {
+                for def in partition.read().definitions.snapshot().iter() {
+                    tidb_metrics::ddl::ddl_clear_backfill_metrics(def.id);
+                }
+            }
+        }
     }
     let mut ids = Vec::new();
     affected_ids(&table, &mut ids);
@@ -1183,11 +1204,14 @@ pub fn load_info_schema<S: MetaSnapshot + ?Sized>(
 /// Go `Loader.fetchAllSchemasWithTables` with the selected V1/V2 mode.
 pub fn load_info_schema_for_mode<S: MetaSnapshot + ?Sized>(snapshot: &mut S, use_v2: bool) -> Result<SessionExtendedInfoSchema, ClusterCatalogError> {
     use tidb_domainutil::REPAIR_INFO;
-    tidb_infoschema::cluster_catalog::load_info_schema_for_mode(snapshot, &mut |di, tbl| {
+    let start = std::time::Instant::now();
+    let loaded = tidb_infoschema::cluster_catalog::load_info_schema_for_mode(snapshot, &mut |di, tbl| {
         !(REPAIR_INFO.in_repair_mode()
             && REPAIR_INFO.check_and_fetch_repaired_table(di, tbl)
             && tbl.read().state != tidb_model::schema_state::SchemaState::PUBLIC)
-    }, use_v2)
+    }, use_v2)?;
+    tidb_metrics::domain::LOAD_SCHEMA_DURATION_LOAD_ALL.observe(start.elapsed().as_secs_f64());
+    Ok(loaded)
 }
 
 /// Go `applyCreateTable`'s failpoint `repairFetchCreateTable`: a repair test

@@ -24,7 +24,7 @@ use tidb_dxf::{NodeResource, TaskBase, TASK_STATE_PAUSING, TASK_STATE_REVERTING,
 use tidb_dxf_storage::{StorageError, TaskExecInfo};
 use tidb_gocontext::{CancelFunc, Context};
 
-use crate::task_executor::{as_dyn, error_field, i64_field, plain, read, retry_err, str_field};
+use crate::task_executor::{as_dyn, i64_field, plain, read, retry_err};
 use crate::{get_task_executor_factory, Error, Param, SlotManager, TaskExecutor, TaskTable};
 
 /// Go `TaskCheckInterval`: how often the manager looks for tasks to run.
@@ -73,7 +73,7 @@ impl Manager {
         let mut logger = tidb_logutil::err_verbose_logger();
         let mut fields = Vec::new();
         if tidb_intest::in_test() {
-            fields.push(str_field("server-id", id));
+            fields.push(tidb_log::Field::string("server-id", id));
             logger = logger.with_fields(&fields);
         }
         let sample_logger = tidb_dxf_handle::new_sample_err_verbose_logger(&fields);
@@ -128,7 +128,7 @@ impl Manager {
             .spawn(move || loop {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&manager))) {
                     Ok(()) => return,
-                    Err(panic) => tidb_logutil::log_recovered_panic(name, panic.as_ref()),
+                    Err(panic) => tidb_util::misc::recover("domain", name, panic),
                 }
             })
             .expect("the task executor manager thread spawns");
@@ -194,9 +194,8 @@ impl Manager {
             tidb_dxf_dxfmetric::USED_SLOTS_GAUGE
                 .with_label_values(&[&tidb_vardef::service_scope()])
                 .set(self.slot_manager.used_slots() as f64);
-            // Go also sets `GlobalSortUploadWorkerCount` from
-            // `objstore.GetActiveUploadWorkerCount()`; `pkg/objstore` is not
-            // ported.
+            tidb_metrics::globalsort::UPLOAD_WORKER_COUNT
+                .set(tidb_objstore::get_active_upload_worker_count() as f64);
         }
     }
 
@@ -216,7 +215,7 @@ impl Manager {
         let tasks = match self.task_table.get_task_exec_info_by_exec_id(&self.ctx, &self.id) {
             Ok(tasks) => tasks,
             Err(err) => {
-                self.sample_logger.error("failed to get executable task", &[error_field(&err)]);
+                self.sample_logger.error("failed to get executable task", &[tidb_logutil::zap_error(&err)]);
                 return;
             }
         };
@@ -230,11 +229,11 @@ impl Manager {
                 }
             } else if *state == TASK_STATE_PAUSING {
                 if let Err(err) = self.handle_pausing_task(task.task_base.id) {
-                    self.logger.error("failed to handle task in pausing state", &[error_field(&err)]);
+                    self.logger.error("failed to handle task in pausing state", &[tidb_logutil::zap_error(&err)]);
                 }
             } else if *state == TASK_STATE_REVERTING {
                 if let Err(err) = self.handle_reverting_task(task.task_base.id) {
-                    self.logger.error("failed to handle task in reverting state", &[error_field(&err)]);
+                    self.logger.error("failed to handle task in reverting state", &[tidb_logutil::zap_error(&err)]);
                 }
             }
         }
@@ -253,8 +252,8 @@ impl Manager {
                     self.sample_logger.info(
                         "wait for non-preemptible tasks of low ranking to finish current subtask",
                         &[
-                            str_field("task", format!("{:?}", task.task_base)),
-                            str_field("tasksNeedFree", format!("{tasks_need_free:?}")),
+                            tidb_log::Field::string("task", format!("{:?}", task.task_base)),
+                            tidb_log::Field::string("tasksNeedFree", format!("{tasks_need_free:?}")),
                         ],
                     );
                 } else {
@@ -262,8 +261,8 @@ impl Manager {
                     self.logger.info(
                         "need to preempt tasks of low ranking",
                         &[
-                            str_field("task", format!("{:?}", task.task_base)),
-                            str_field("preemptedTasks", format!("{tasks_need_free:?}")),
+                            tidb_log::Field::string("task", format!("{:?}", task.task_base)),
+                            tidb_log::Field::string("preemptedTasks", format!("{tasks_need_free:?}")),
                         ],
                     );
                 }
@@ -276,7 +275,7 @@ impl Manager {
                 // try to run tasks of low ranking
                 self.logger.debug(
                     "no enough slots to run task",
-                    &[i64_field("task-id", task.task_base.id), str_field("task-key", task.task_base.key.clone())],
+                    &[i64_field("task-id", task.task_base.id), tidb_log::Field::string("task-key", task.task_base.key.clone())],
                 );
                 continue;
             }
@@ -335,7 +334,7 @@ impl Manager {
                 }
                 recv(ticker) -> _ => {
                     if let Err(err) = self.recover_meta() {
-                        self.logger.error("failed to recover node meta", &[error_field(&err)]);
+                        self.logger.error("failed to recover node meta", &[tidb_logutil::zap_error(&err)]);
                     }
                 }
             }
@@ -382,7 +381,7 @@ impl Manager {
             Err(err) => {
                 self.logger.error(
                     "get task failed",
-                    &[i64_field("task-id", task_base.id), str_field("task-key", task_base.key.clone()), error_field(&err)],
+                    &[i64_field("task-id", task_base.id), tidb_log::Field::string("task-key", task_base.key.clone()), tidb_logutil::zap_error(&err)],
                 );
                 return false;
             }
@@ -393,7 +392,7 @@ impl Manager {
                 "alloc slots failed, maybe other task executor alloc more slots at runtime",
                 &[
                     i64_field("task-id", task_base.id),
-                    str_field("task-key", task_base.key.clone()),
+                    tidb_log::Field::string("task-key", task_base.key.clone()),
                     i64_field("required-slots", task_base.required_slots as i64),
                     i64_field("remaining-slots", self.slot_manager.available_slots() as i64),
                 ],
@@ -419,7 +418,7 @@ impl Manager {
                 Err(err) => {
                     self.logger.warn(
                         "acquire task runtime failed",
-                        &[i64_field("task-id", task_base.id), str_field("task-key", task_base.key.clone()), error_field(&err)],
+                        &[i64_field("task-id", task_base.id), tidb_log::Field::string("task-key", task_base.key.clone()), tidb_logutil::zap_error(&err)],
                     );
                     return false;
                 }
@@ -459,8 +458,8 @@ impl Manager {
             "task executor started",
             &[
                 i64_field("task-id", task_id),
-                str_field("task-key", task_key.clone()),
-                str_field("type", task_type.to_string()),
+                tidb_log::Field::string("task-key", task_key.clone()),
+                tidb_log::Field::string("type", task_type.to_string()),
                 i64_field("required-slots", required_slots as i64),
                 i64_field("runtime-slots", runtime_slots as i64),
                 i64_field("node-remaining-slots", self.slot_manager.available_slots() as i64),
@@ -481,7 +480,7 @@ impl Manager {
                 manager.slot_manager.free(task_id);
                 manager.logger.info(
                     "task executor exit",
-                    &[i64_field("task-id", task_id), str_field("task-key", task_key), str_field("type", task_type.to_string())],
+                    &[i64_field("task-id", task_id), tidb_log::Field::string("task-key", task_key), tidb_log::Field::string("type", task_type.to_string())],
                 );
             })
             .expect("the task executor thread spawns");
@@ -515,9 +514,9 @@ impl Manager {
     /// `Init` has code that needs retry: a retryable error is skipped until
     /// that is decoupled.
     fn fail_subtask(&self, err: &Error, task_id: i64, task_executor: Option<&dyn TaskExecutor>) {
-        self.logger.error("update one subtask as failed", &[error_field(err)]);
+        self.logger.error("update one subtask as failed", &[tidb_logutil::zap_error(err)]);
         if task_executor.is_some_and(|executor| executor.is_retryable_error(as_dyn(err.as_ref()))) {
-            self.logger.warn("met retryable err", &[error_field(err)]);
+            self.logger.warn("met retryable err", &[tidb_logutil::zap_error(err)]);
             return;
         }
         let err1 = self.run_with_retry(
@@ -525,7 +524,7 @@ impl Manager {
             "update to subtask failed",
         );
         if err1.is_ok() {
-            self.logger.info("update error to subtask success", &[i64_field("task-id", task_id), error_field(err)]);
+            self.logger.info("update error to subtask success", &[i64_field("task-id", task_id), tidb_logutil::zap_error(err)]);
         }
     }
 
@@ -536,7 +535,7 @@ impl Manager {
             (true, f())
         })
         .map_err(|err1| {
-            self.logger.warn(msg, &[error_field(&err1)]);
+            self.logger.warn(msg, &[tidb_logutil::zap_error(&err1)]);
             retry_err(err1)
         })
     }

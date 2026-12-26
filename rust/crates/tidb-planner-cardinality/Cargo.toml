@@ -11,6 +11,8 @@ description = "TiDB pkg/planner/cardinality (Rust)."
 workspace = true
 
 [dependencies]
+tidb-mathutil = { path = "../tidb-mathutil" }
+tidb-hack = { path = "../tidb-hack" }
 hashbrown.workspace = true
 smallvec = { workspace = true }
 tidb-failpoint = { path = "../tidb-failpoint" }

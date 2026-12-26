@@ -1029,9 +1029,6 @@ struct StmtCells {
     /// (`EXPLAIN ANALYZE` of an INSERT/UPDATE/DELETE), which the result
     /// set's terminal OK packet reports.
     affected_rows: std::sync::atomic::AtomicU64,
-    /// Go `StmtCtx.IsTiFlash` as `buildDataSource` sets it: MPP is allowed
-    /// and a table the statement reads has an available TiFlash replica.
-    is_tiflash: AtomicBool,
     /// Go `StmtCtx.UseDynamicPruneMode = false`, set while building a data
     /// source when a partitioned table has no global statistics: the rest of
     /// this statement prunes statically.
@@ -1112,7 +1109,6 @@ impl StmtCells {
             updated_rows: Default::default(),
             plans_fk_cascade: Default::default(),
             affected_rows: Default::default(),
-            is_tiflash: Default::default(),
             dynamic_prune_disabled: std::sync::atomic::AtomicBool::new(false),
             ddl_query_rewrite: Default::default(),
             hypo_tiflash_replica_writes: Default::default(),
@@ -1162,7 +1158,6 @@ impl StmtCells {
         *self.updated_rows.get_mut() = 0;
         self.plans_fk_cascade.store(false, std::sync::atomic::Ordering::Relaxed);
         *self.affected_rows.get_mut() = 0;
-        *self.is_tiflash.get_mut() = false;
         self.dynamic_prune_disabled.store(false, std::sync::atomic::Ordering::Relaxed);
         *self.ddl_query_rewrite.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.hypo_tiflash_replica_writes.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
@@ -1777,7 +1772,7 @@ pub struct StmtSessionHandles {
     pub rand_session: Option<Arc<MysqlRng>>,
     /// Go `session.BuiltinFunctionUsageInc`, lent by the session that owns
     /// the counts. `None` is a context with no session behind it.
-    pub builtin_function_usage_inc: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    pub builtin_function_usage_inc: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
     /// Go `StatementContext.LastInsertID`/`LastInsertIDSet`: the id this
     /// statement publishes as `LAST_INSERT_ID()`.
     ///
@@ -1961,33 +1956,6 @@ struct StmtSessionVars {
     fts_function_is_used: Arc<std::sync::atomic::AtomicBool>,
     connection_info: Option<Arc<tidb_variable::connection_info::ConnectionInfo>>,
     global_sysvars: Option<Arc<dyn GlobalSysvarAccessor>>,
-}
-
-/// Go `SessionVars.User` of a session that matched the account
-/// `current_user` from the login `login_user` (each `user@host`; the login
-/// defaults to the account, and an unmatched login has empty
-/// `AuthUsername` / `AuthHostname`); `None` when neither is known.
-fn session_user(
-    current_user: Option<&str>,
-    login_user: Option<&str>,
-    auth_plugin: &str,
-) -> Option<Arc<tidb_parser::auth::UserIdentity>> {
-    let split = |identity: &str| {
-        let (user, host) = identity.rsplit_once('@').unwrap_or((identity, ""));
-        (user.to_owned(), host.to_owned())
-    };
-    login_user.or(current_user).map(|login| {
-        let (auth_username, auth_hostname) = current_user.map(split).unwrap_or_default();
-        let (username, hostname) = split(login);
-        Arc::new(tidb_parser::auth::UserIdentity {
-            username,
-            hostname,
-            current_user: false,
-            auth_username,
-            auth_hostname,
-            auth_plugin: auth_plugin.to_owned(),
-        })
-    })
 }
 
 impl tidb_expropt::SessionVars for StmtSessionVars {
@@ -2583,6 +2551,9 @@ pub struct StmtVars {
     /// which a `metrics_schema` scan's PromQL and its retriever read.
     metric_schema_step: i64,
     metric_schema_range_duration: i64,
+    /// Go `SessionVars.MemoryDebugModeMinHeapInUse` and
+    /// `MemoryDebugModeAlarmRatio`, which an `EXPLAIN ANALYZE` reads.
+    memory_debug_mode: (i64, i64),
     /// `@@tidb_mem_quota_apply_cache`, captured once for this statement so
     /// every Apply operator uses the same session-visible cache budget.
     apply_cache_capacity: i64,
@@ -2737,10 +2708,9 @@ pub struct StmtContextData {
     /// DDL workers use reorganization flags independently of statement class.
     reorg: bool,
     current_db: Option<Arc<str>>,
-    current_user: Option<Arc<str>>,
-    auth_plugin: std::borrow::Cow<'static, str>,
+    /// Go `SessionVars.User`.
+    user: Option<Arc<tidb_parser::auth::UserIdentity>>,
     connection_info: Option<Arc<tidb_variable::connection_info::ConnectionInfo>>,
-    login_user: Option<Arc<str>>,
     /// Go `tablelock.TableLockContext` of the session running the statement.
     table_lock_context: Option<SessionTableLocks>,
     /// Go `SessionVars.ActiveRoles`; `CURRENT_ROLE()` renders this only when
@@ -2968,6 +2938,7 @@ pub struct StmtContextData {
     /// the materialized view guards read them.
     in_mview_maintenance: bool,
     in_restricted_sql: bool,
+    internal_sql_scan_user_table: bool,
     /// Go master `PlanCtxExtended.mlogCommitTSEstimation`.
     mlog_commit_ts_estimation: Option<tidb_exprctx::MLogCommitTSEstimation>,
     /// The statement snapshot consumed by Go's
@@ -3108,8 +3079,9 @@ pub struct StmtContextData {
     /// Go `execdetails.RUV2MetricsFromContext(ctx)`: the statement's RU v2
     /// metrics (`SessionVars.RUV2Metrics`), which `exec.Next` records into.
     ruv2_metrics: Option<Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>>,
-    /// Go `SessionVars.TxnCtx.TableDeltaMap` for the open transaction.
-    table_delta: Option<Arc<tidb_variable::table_delta::TableDeltaMap>>,
+    /// Go `SessionVars.TxnCtx.TableDeltaMap` and `InsertTTLRowsCount` for the
+    /// open transaction.
+    txn_writes: Option<Arc<tidb_variable::table_delta::TxnWrites>>,
     /// Go `PlanCacheTracker.cacheType`: whether a cached plan for this
     /// statement comes from the non-prepared cache rather than a PREPARE.
     non_prepared_plan_cache: bool,
@@ -3285,7 +3257,7 @@ impl StmtContextData {
         self.executor_runtime_stats_source = None;
         self.explain_target_memory = None;
         self.ruv2_metrics = None;
-        self.table_delta = None;
+        self.txn_writes = None;
         self.chunk_allocator = None;
         self.result_write_chunk = None;
         // The transaction's handles go back to the session, which empties
@@ -3543,16 +3515,6 @@ context_configuration! {
         self
     }
 
-    /// Installs Go `StmtCtx.IndexUsageCollector`.
-    #[must_use]
-    pub fn with_index_usage_collector(
-        mut self,
-        collector: Option<Arc<tidb_stats_handle_usage_indexusage::StmtIndexUsageCollector>>,
-    ) -> Self {
-        self.index_usage_collector = collector;
-        self
-    }
-
     /// Go `NewStmtIndexUsageCollector(session)` for this statement: a
     /// reused context resets the collector it kept for the same session
     /// (Go `StmtIndexUsageCollector.Reset`) instead of allocating another.
@@ -3607,10 +3569,11 @@ context_configuration! {
         self
     }
 
-    /// Installs Go `SessionVars.TxnCtx.TableDeltaMap`.
+    /// Installs Go `SessionVars.TxnCtx.TableDeltaMap` and
+    /// `InsertTTLRowsCount`.
     #[must_use]
-    pub fn with_table_delta(mut self, delta: Arc<tidb_variable::table_delta::TableDeltaMap>) -> Self {
-        self.table_delta = Some(delta);
+    pub fn with_txn_writes(mut self, writes: Arc<tidb_variable::table_delta::TxnWrites>) -> Self {
+        self.txn_writes = Some(writes);
         self
     }
 
@@ -3655,6 +3618,20 @@ context_configuration! {
 
     /// Go ParallelApply's independently cancellable child request context.
     pub fn with_coprocessor_worker_scope(mut self) -> Self { self.memory = StatementMemorySlot(Some(self.memory.get().clone().with_coprocessor_worker_scope())); self }
+
+    /// Sets `@@tidb_opt_cartesian_join_order_threshold` for this statement.
+    #[must_use]
+    pub fn with_cartesian_join_order_threshold(mut self, threshold: f64) -> Self {
+        self.cartesian_join_order_threshold = threshold;
+        self
+    }
+
+    /// Sets the session's `InternalSQLScanUserTable` for this statement.
+    #[must_use]
+    pub fn with_internal_sql_scan_user_table(mut self, internal_sql_scan_user_table: bool) -> Self {
+        self.internal_sql_scan_user_table = internal_sql_scan_user_table;
+        self
+    }
 
     /// Sets the session's `InMViewMaintenance` and `InRestrictedSQL` for
     /// this statement.
@@ -3820,17 +3797,6 @@ context_configuration! {
     }
 
 
-    /// Shares the session's planning-phase clocks (Go `SessionVars`'
-    /// `RewritePhaseInfo` and `DurationOptimizer`) with this statement.
-    #[must_use]
-    pub fn with_phase_durations(
-        mut self,
-        durations: tidb_variable::phase_durations::SessionPhaseDurations,
-    ) -> Self {
-        Arc::make_mut(&mut self.handles).phase_durations = durations;
-        self
-    }
-
     /// Attaches the session's request source to the statement's DistSQL
     /// requests (Go `SetFromSessionVars`).
     #[must_use]
@@ -3903,18 +3869,8 @@ context_configuration! {
         self
     }
 
-    /// Attaches Go's query-scoped per-store coprocessor limiter to this
-    /// statement. All remote scans cloned from the context share this Arc.
-    #[must_use]
-    pub fn with_query_cop_store_limiter(
-        mut self,
-        limiter: Option<Arc<tidb_kv::QueryCopStoreLimiter>>,
-    ) -> Self {
-        self.query_cop_store_limiter = limiter;
-        self
-    }
-
-    /// The statement's limiter for `limit` (Go `NewQueryCopStoreLimiter`):
+    /// The statement's per-store coprocessor limiter for `limit` (Go
+    /// `NewQueryCopStoreLimiter`), which its remote scans share:
     /// a reused context empties the one it kept, when nothing else holds it
     /// and its limit is the same, instead of allocating another.
     #[must_use]
@@ -4069,14 +4025,10 @@ context_configuration! {
         self
     }
 
-    /// Go `SessionVars.ConnectionInfo` and `SessionVars.User.AuthPlugin`.
+    /// Go `SessionVars.ConnectionInfo`.
     #[must_use]
-    pub fn with_connection_info(mut self, info: Option<&Arc<tidb_variable::connection_info::ConnectionInfo>>, plugin: &str) -> Self {
+    pub fn with_connection_info(mut self, info: Option<&Arc<tidb_variable::connection_info::ConnectionInfo>>) -> Self {
         keep_or_set(&mut self.connection_info, info);
-        self.auth_plugin = static_or_owned(
-            plugin,
-            &["mysql_native_password", "caching_sha2_password", "tidb_sm3_password", "auth_socket", "tidb_auth_token", "authentication_ldap_sasl", "authentication_ldap_simple", ""],
-        );
         self
     }
 
@@ -4087,9 +4039,8 @@ context_configuration! {
     }
 
     /// Go `SessionVars.User`.
-    pub fn with_user(mut self, current_user: Option<&Arc<str>>, login_user: Option<&Arc<str>>) -> Self {
-        keep_or_set(&mut self.current_user, current_user);
-        keep_or_set(&mut self.login_user, login_user);
+    pub fn with_user(mut self, user: Option<&Arc<tidb_parser::auth::UserIdentity>>) -> Self {
+        keep_or_set(&mut self.user, user);
         self
     }
 
@@ -4229,7 +4180,7 @@ context_configuration! {
         before: tidb_mysql::SqlMode,
         hinted: tidb_mysql::SqlMode,
     ) -> Self {
-        self.type_flag_date_modes = Some(date_modes_of(before));
+        self.type_flag_date_modes = Some(before.into());
         self.set_sql_mode_bits(
             tidb_mysql::consts::ModeAllowInvalidDates,
             before.has_allow_invalid_dates_mode(),
@@ -4524,9 +4475,16 @@ stmt_vars_configuration! {
     /// The statement's snapshot of `tidb_metric_query_step` and
     /// `tidb_metric_query_range_duration`.
     #[must_use]
-    pub fn with_metric_schema(mut self, step: i64, range_duration: i64) -> Self {
-        self.metric_schema_step = step;
-        self.metric_schema_range_duration = range_duration;
+    pub fn with_metric_schema(mut self, step_and_range: (i64, i64)) -> Self {
+        (self.metric_schema_step, self.metric_schema_range_duration) = step_and_range;
+        self
+    }
+
+    /// The statement's snapshot of `tidb_memory_debug_mode_min_heap_inuse`
+    /// and `tidb_memory_debug_mode_alarm_ratio`.
+    #[must_use]
+    pub fn with_memory_debug_mode(mut self, memory_debug_mode: (i64, i64)) -> Self {
+        self.memory_debug_mode = memory_debug_mode;
         self
     }
     /// Go EnableParallelApply, captured at statement start.
@@ -5038,8 +4996,7 @@ statement_context_fields! {
     // unchanged handle costs no count. The blacklists' would be written by
     // every connection.
     sticky{
-        current_user: None,
-        login_user: None,
+        user: None,
         connection_info: None,
         active_roles: None,
         column_stats_usage: None,
@@ -5084,7 +5041,6 @@ statement_context_fields! {
             string_type_flags: tidb_datatype::ConversionFlags::default(),
             reorg: false,
             current_db: None,
-            auth_plugin: std::borrow::Cow::Borrowed(""),
             table_lock_context: None,
             connection_id: None,
             selected_lock_keys: None,
@@ -5149,6 +5105,7 @@ statement_context_fields! {
                 tidb_vardef::defaults::DEF_OPT_CARTESIAN_JOIN_ORDER_THRESHOLD,
             in_mview_maintenance: false,
             in_restricted_sql: false,
+            internal_sql_scan_user_table: false,
             mlog_commit_ts_estimation: None,
             index_lookup_push_down_session:
                 IndexLookupPushDownSession::default(),
@@ -5187,7 +5144,7 @@ statement_context_fields! {
             executor_runtime_stats_source: None,
             explain_target_memory: None,
             ruv2_metrics: None,
-            table_delta: None,
+            txn_writes: None,
             non_prepared_plan_cache: false,
             always_warn_skip_plan_cache: false,
 
@@ -5672,6 +5629,13 @@ impl StmtContext {
         self
     }
 
+    /// Go `SessionVars.MemoryDebugModeMinHeapInUse` and
+    /// `MemoryDebugModeAlarmRatio`.
+    #[must_use]
+    pub fn memory_debug_mode(&self) -> (i64, i64) {
+        self.vars.memory_debug_mode
+    }
+
     /// Initial capacity and maximum rows for this statement's ordinary executors.
     #[must_use]
     pub fn executor_chunk_sizes(&self) -> (usize, usize) {
@@ -6112,11 +6076,6 @@ impl StmtContext {
         self.handles.sql_cpu_usages.as_ref()
     }
 
-    /// Go `buildDataSource`: `StmtCtx.IsTiFlash.Store(true)`.
-    pub fn mark_is_tiflash(&self) {
-        self.cells.is_tiflash.store(true, Ordering::Relaxed);
-    }
-
     /// Go `StmtCtx.IsSyncStatsFailed`.
     #[must_use]
     pub fn sync_stats_failed(&self) -> bool {
@@ -6197,7 +6156,7 @@ impl StmtContext {
         modify_count: i64,
         item_id: i64,
         is_index: bool,
-        status: &str,
+        status: &'static str,
     ) {
         if physical_table_id <= 0 || item_id <= 0 {
             return;
@@ -6221,7 +6180,7 @@ impl StmtContext {
         } else {
             &mut entry.column_stats_load_status
         };
-        statuses.insert(item_id, status.to_owned());
+        statuses.insert(item_id, status);
     }
 
     /// Returns the statuses Go attaches to a physical table's scan plan.
@@ -6259,8 +6218,15 @@ impl StmtContext {
 
     /// Go `TransactionContext.UpdateDeltaForTable`.
     pub fn update_delta_for_table(&self, physical_table_id: i64, delta: i64, count: i64) {
-        if let Some(table_delta) = &self.table_delta {
-            table_delta.update(physical_table_id, delta, count);
+        if let Some(writes) = &self.txn_writes {
+            writes.table_delta_map.update(physical_table_id, delta, count);
+        }
+    }
+
+    /// Go `TxnCtx.InsertTTLRowsCount++`.
+    pub fn add_insert_ttl_row(&self) {
+        if let Some(writes) = &self.txn_writes {
+            writes.add_insert_ttl_row();
         }
     }
 
@@ -6426,6 +6392,7 @@ impl StmtContext {
     pub fn reset_alternative_logical_plan_signals(&self) {
         let signals = &self.cells.alternative_logical_plan_signals;
         for signal in [
+            &signals.skip_rounds,
             &signals.decorrelated_apply,
             &signals.same_order_index_join,
             &signals.order_aware_join_reorder,
@@ -6535,14 +6502,10 @@ impl StmtContext {
         self.table_lock_context.as_ref()
     }
 
-    /// Go `SessionVars.User`, as `user@host`.
-    pub fn login_user_name(&self) -> Option<&str> {
-        self.login_user.as_deref()
-    }
-
-    /// Go `SessionVars.User.String()` (the current user).
-    pub fn current_user_name(&self) -> Option<&str> {
-        self.current_user.as_deref()
+    /// Go `SessionVars.User`.
+    #[must_use]
+    pub fn session_user(&self) -> Option<&tidb_parser::auth::UserIdentity> {
+        self.user.as_deref()
     }
 
     /// The privilege answer the planner asks for a DEFINER view's definer.
@@ -6640,7 +6603,7 @@ impl StmtContext {
     /// The authenticated account used for `CURRENT_USER()`.
     #[must_use]
     pub fn authenticated_identity(&self) -> Option<(&str, &str)> {
-        self.current_user.as_deref()?.split_once('@')
+        self.user.as_deref().map(tidb_parser::auth::UserIdentity::auth_account)
     }
 
     /// Re-parses this statement's own text under its `sql_mode`. Every entry
@@ -6962,10 +6925,16 @@ impl StmtContext {
         self.vars.advanced_join_reorder
     }
 
-    /// Go `SessionVars.CartesianJoinOrderThreshold`.
+    /// The session's `@@tidb_opt_cartesian_join_order_threshold`.
     #[must_use]
     pub fn cartesian_join_order_threshold(&self) -> f64 {
         self.cartesian_join_order_threshold
+    }
+
+    /// Go `SessionVars.InternalSQLScanUserTable`.
+    #[must_use]
+    pub fn internal_sql_scan_user_table(&self) -> bool {
+        self.internal_sql_scan_user_table
     }
 
     /// The statement's snapshot of Go `SessionVars.EnableAdvancedJoinHint`.
@@ -7388,7 +7357,6 @@ impl StmtContext {
         // can add a used-statistics status.
         plan.used_stats = tidb_stmtctx::process_plan::UsedStatsSource::new(Arc::clone(&self.used_stats_info));
         plan.is_sync_stats_failed = self.sync_stats_failed();
-        plan.is_tiflash = self.cells.is_tiflash.load(Ordering::Relaxed);
         plan.runaway_rule_kill_action = self.runaway_rule_kill_action();
         self.publish_process_plan_info(plan);
     }
@@ -7786,6 +7754,14 @@ impl StmtContext {
     #[must_use]
     pub fn with_tiflash_engine_removed_due_to_strict_sql_mode(mut self) -> Self {
         self.tiflash_engine_removed_due_to_strict_sql_mode = true;
+        self
+    }
+
+    /// Go `GeneratePlanCacheStmtWithAST` builds the plan without `Optimize`,
+    /// which is what sets `TiFlashEngineRemovedDueToStrictSQLMode`.
+    #[must_use]
+    pub fn without_optimize_engine_removal(mut self) -> Self {
+        self.tiflash_engine_removed_due_to_strict_sql_mode = false;
         self
     }
 
@@ -8399,7 +8375,7 @@ impl StmtContext {
     /// The SQL mode's temporal bits; see Go `pkg/table`'s zero-date checks.
     #[must_use]
     pub fn date_modes(&self) -> tidb_datatype::DateModes {
-        date_modes_of(self.session_sql_mode())
+        self.session_sql_mode().into()
     }
 
     /// The date modes the statement's type flags were built from.
@@ -8566,14 +8542,15 @@ impl StmtContext {
     /// Go `SessionVars.RaiseWarningWhenMPPEnforced`: only an actually
     /// enforced MPP statement raises, and EXPLAIN routes to ordinary warnings
     /// while every other statement uses the extra-warning handler.
-    pub fn raise_warning_when_mpp_enforced(&self, message: &str) {
+    pub fn raise_warning_when_mpp_enforced(&self, message: std::fmt::Arguments<'_>) {
         if !self.cost_session.mpp_enforced {
             return;
         }
+        let message = message.to_string();
         if self.in_explain_stmt {
-            self.append_warning_parts(1105, message);
+            self.append_warning_parts(1105, &message);
         } else {
-            self.append_extra_warning_parts(1105, message);
+            self.append_extra_warning_parts(1105, &message);
         }
     }
 
@@ -8613,7 +8590,7 @@ impl StmtContext {
     /// Go `sctx.GetSessionVars()` as the statement's builtins see it.
     fn session_vars(&self) -> StmtSessionVars {
         StmtSessionVars {
-            user: session_user(self.current_user.as_deref(), self.login_user.as_deref(), &self.auth_plugin),
+            user: self.user.clone(),
             active_roles: self
                 .active_roles
                 .iter()
@@ -9385,10 +9362,7 @@ impl Columns for StmtContext {
     }
 
     fn auth_user(&self) -> Option<(String, String)> {
-        self.current_user.as_deref().map(|identity| {
-            let (user, host) = identity.rsplit_once('@').unwrap_or((identity, ""));
-            (user.to_owned(), host.to_owned())
-        })
+        self.authenticated_identity().map(|(user, host)| (user.to_owned(), host.to_owned()))
     }
 
     /// Go `shouldRemoveColumnNumbers` (`expression/column.go:456`).
@@ -9552,7 +9526,7 @@ impl Columns for StmtContext {
         self.user_vars.as_ref()
     }
 
-    fn builtin_function_usage_inc(&self, scalar_func_sig_name: &str) {
+    fn builtin_function_usage_inc(&self, scalar_func_sig_name: &'static str) {
         if let Some(inc) = &self.handles.builtin_function_usage_inc {
             inc(scalar_func_sig_name);
         }
@@ -9774,15 +9748,6 @@ impl Columns for StmtContext {
 
 
 
-}
-
-/// The three date bits of a SQL mode.
-fn date_modes_of(mode: tidb_mysql::SqlMode) -> tidb_datatype::DateModes {
-    tidb_datatype::DateModes {
-        no_zero_date: mode.has_no_zero_date_mode(),
-        no_zero_in_date: mode.has_no_zero_in_date_mode(),
-        allow_invalid_dates: mode.has_allow_invalid_dates_mode(),
-    }
 }
 
 /// A sequence error as its producer raised it.
@@ -10401,20 +10366,20 @@ mod tests {
     #[test]
     fn cached_stmt_ctx_keeps_session_handles_and_replaces_changed_ones() {
         let cache = CachedStmtCtx::new();
-        let first: Arc<str> = Arc::from("u1@%");
-        let second: Arc<str> = Arc::from("u2@%");
+        let first = Arc::new(tidb_parser::auth::UserIdentity::authenticated("u1", "localhost", "u1", "%"));
+        let second = Arc::new(tidb_parser::auth::UserIdentity::authenticated("u2", "localhost", "u2", "%"));
         let acquire = || cache.acquire_for_query(StatementMemory::default(), StmtContextSessionState::default());
-        drop(acquire().with_user(Some(&first), Some(&first)));
+        drop(acquire().with_user(Some(&first)));
         let ctx = acquire();
-        assert_eq!(ctx.current_user_name(), Some("u1@%"), "the reused context keeps the session's handle");
-        let ctx = ctx.with_user(Some(&first), Some(&first));
-        assert_eq!(Arc::strong_count(&first), 1 + 2);
+        assert_eq!(ctx.session_user(), Some(&*first), "the reused context keeps the session's handle");
+        let ctx = ctx.with_user(Some(&first));
+        assert_eq!(Arc::strong_count(&first), 1 + 1);
         drop(ctx);
-        let ctx = acquire().with_user(Some(&second), Some(&second));
-        assert_eq!(ctx.current_user_name(), Some("u2@%"));
+        let ctx = acquire().with_user(Some(&second));
+        assert_eq!(ctx.session_user(), Some(&*second));
         drop(ctx);
-        let ctx = acquire().with_user(None, None);
-        assert_eq!(ctx.current_user_name(), None);
+        let ctx = acquire().with_user(None);
+        assert_eq!(ctx.session_user(), None);
     }
 
     #[test]
@@ -10799,6 +10764,7 @@ fn build_statement_default_vars() -> Arc<StmtVars> {
             group_concat_max_len: 1024,
             metric_schema_step: tidb_vardef::defaults::DEF_TIDB_METRIC_SCHEMA_STEP,
             metric_schema_range_duration: tidb_vardef::defaults::DEF_TIDB_METRIC_SCHEMA_RANGE_DURATION,
+            memory_debug_mode: (0, 0),
             apply_cache_capacity: tidb_vardef::defaults::DEF_TIDB_MEM_QUOTA_APPLY_CACHE,
             enable_parallel_apply: false,
             allow_derive_topn: false,

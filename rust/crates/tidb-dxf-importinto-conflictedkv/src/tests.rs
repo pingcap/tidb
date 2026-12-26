@@ -36,6 +36,9 @@ type TxnResult<T> = std::result::Result<T, tidb_kv::Error>;
 struct MemStore {
     data: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
     ts: AtomicU64,
+    /// A transaction refuses its second deletion.
+    refuse_deletes: bool,
+    rollbacks: AtomicU64,
 }
 
 struct MemTxn {
@@ -67,6 +70,9 @@ impl Storage for SharedStore {
     fn begin_read_only(&self) -> TxnResult<Box<dyn Transaction>> {
         Ok(Box::new(self.txn()))
     }
+    fn begin_read_only_at(&self, start_ts: u64) -> TxnResult<Box<dyn Transaction>> {
+        Ok(Box::new(MemTxn { start_ts, ..self.txn() }))
+    }
 }
 
 fn unsupported() -> tidb_kv::Error {
@@ -78,6 +84,7 @@ impl Transaction for MemTxn {
         self.start_ts
     }
     fn set_request_source(&mut self, _: &tidb_kv::RequestSource) {}
+    fn set_write_level(&mut self, _: tidb_kv::TxnWriteLevel) {}
     fn set_snapshot_runtime_stats(&mut self, _: tidb_kv::SnapshotRuntimeStatsHandle) {}
     fn set_commit_details(&mut self, _: tikv_client::util::SharedCommitDetails) {}
     fn get(&mut self, key: &[u8], _: &tidb_gocontext::Context) -> TxnResult<Option<Vec<u8>>> {
@@ -101,6 +108,9 @@ impl Transaction for MemTxn {
         Err(unsupported())
     }
     fn stage(&mut self, mutation: BufferMutation) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if self.store.refuse_deletes && !self.staged.is_empty() {
+            return Err("entry too large".into());
+        }
         self.staged.push(mutation);
         Ok(())
     }
@@ -123,7 +133,8 @@ impl Transaction for MemTxn {
         Ok(self.start_ts + 1)
     }
     fn rollback(self: Box<Self>) -> TxnResult<()> {
-        Err(unsupported())
+        self.store.rollbacks.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 }
 
@@ -226,7 +237,7 @@ fn row_key(table_id: i64, h: i64) -> Vec<u8> {
 }
 
 fn new_set(size: &Arc<AtomicI64>, limit: i64) -> BoundedKeySet {
-    BoundedKeySet::new(Arc::clone(size), limit)
+    BoundedKeySet::new(tidb_logutil::bg_logger(), Arc::clone(size), limit)
 }
 
 /// Go `TestKeyFilter`.
@@ -486,13 +497,36 @@ fn deleter() {
         let old = BUFFERED_KEY_COUNT_LIMIT.swap(2, Ordering::SeqCst);
         let traffic = Arc::new(Traffic::default());
         let storage: Arc<dyn Storage> = Arc::new(store.clone());
-        let deleter = Deleter::new(tbl.clone(), storage, &[], kv_group, encoder(&meta, &tbl), None, Some(traffic.clone()));
+        let deleter = Deleter::new(tbl.clone(), tidb_logutil::bg_logger(), storage, &[], kv_group, encoder(&meta, &tbl), None, Some(traffic.clone()));
         deleter.run(&Context::background(), &receiver(conflicted_kvs)).unwrap();
         BUFFERED_KEY_COUNT_LIMIT.store(old, Ordering::SeqCst);
         assert_eq!(*store.0.data.lock().unwrap(), kept, "{kv_group}");
         assert!(traffic.read.load(Ordering::SeqCst) > 0);
         assert!(traffic.write.load(Ordering::SeqCst) > 0);
     }
+}
+
+/// Go `deleteBufferedKeys`: a deletion the transaction refuses is the
+/// deleter's error, and the transaction is rolled back.
+#[test]
+fn a_refused_deletion_is_rolled_back() {
+    let (meta, tbl) = table("tc");
+    let store = SharedStore(Arc::new(MemStore { refuse_deletes: true, ..Default::default() }));
+    let mut conflicted = None;
+    for p in row_pairs(&mut encoder(&meta, &tbl), 1, 1, 1).pairs {
+        if index_id(&p.key).is_none() {
+            conflicted = Some(KVPair { key: p.key.clone(), value: p.val.clone() });
+        }
+        store.0.data.lock().unwrap().insert(p.key, p.val);
+    }
+    let rows = store.0.data.lock().unwrap().clone();
+    let storage: Arc<dyn Storage> = Arc::new(store.clone());
+    let deleter =
+        Deleter::new(tbl.clone(), tidb_logutil::bg_logger(), storage, &[], "data", encoder(&meta, &tbl), None, None);
+    let error = deleter.run(&Context::background(), &receiver(conflicted.into_iter().collect())).unwrap_err();
+    assert!(error.to_string().contains("entry too large"), "{error}");
+    assert_eq!(store.0.rollbacks.load(Ordering::SeqCst), 1);
+    assert_eq!(*store.0.data.lock().unwrap(), rows);
 }
 
 /// Go `TestCollectResultMerge`.
@@ -538,6 +572,7 @@ fn collector_records_rows() {
     let storage: Arc<dyn Storage> = Arc::new(SharedStore(Arc::default()));
     let mut c = Collector::new(
         tbl.clone(),
+        tidb_logutil::bg_logger(),
         obj,
         &storage,
         &[],

@@ -55,6 +55,24 @@ pub struct UserIdentity {
 }
 
 impl UserIdentity {
+    /// The login `username`@`hostname` that matched the account
+    /// `auth_username`@`auth_hostname`.
+    pub fn authenticated(username: &str, hostname: &str, auth_username: &str, auth_hostname: &str) -> Self {
+        Self {
+            username: username.to_owned(),
+            hostname: hostname.to_owned(),
+            auth_username: auth_username.to_owned(),
+            auth_hostname: auth_hostname.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// The account the login matched.
+    #[must_use]
+    pub fn auth_account(&self) -> (&str, &str) {
+        (&self.auth_username, &self.auth_hostname)
+    }
+
     /// Restores the identity exactly as Go `UserIdentity.Restore` does.
     pub fn restore<W: RestoreWriter>(&self, context: &mut RestoreCtx<W>) {
         if self.current_user {
@@ -174,13 +192,7 @@ pub fn encode_password_bytes(password: &[u8]) -> String {
     }
     let stage_one = sha1_hash(password);
     let stage_two = sha1_hash(&stage_one);
-    let mut encoded = String::with_capacity(41);
-    encoded.push('*');
-    for byte in stage_two {
-        use fmt::Write as _;
-        let _ = write!(encoded, "{byte:02X}");
-    }
-    encoded
+    format!("*{}", tidb_goruntime::go_hex::encode_uppercase_to_string(&stage_two))
 }
 
 /// Encodes a UTF-8 plaintext password using the source byte algorithm.
@@ -403,10 +415,17 @@ pub fn new_hash_password_bytes(password: &[u8], plugin: &str) -> Result<Vec<u8>,
 /// a second implementation drifting from authentication verification. Unknown
 /// plugins return an empty value, matching [`new_hash_password_bytes`].
 pub fn hash_password_with_salt_bytes(password: &[u8], salt: &[u8], plugin: &str) -> Vec<u8> {
-    if plugin != AuthCachingSha2Password && plugin != AuthTiDBSM3Password {
+    let rounds = if plugin == AuthCachingSha2Password {
+        // 10,000 rounds matches the caching_sha2_password_digest_rounds
+        // default of MySQL 9.5 and later (WL#16974). The round count is stored
+        // in the hash, so hashes with other counts are still verified.
+        10
+    } else if plugin == AuthTiDBSM3Password {
+        5
+    } else {
         return Vec::new();
-    }
-    hash_crypt(password, salt, 5 * ITERATION_MULTIPLIER as i64, plugin)
+    };
+    hash_crypt(password, salt, rounds * ITERATION_MULTIPLIER as i64, plugin)
 }
 
 /// Incremental SM3 state transcreated from TiDB's Go implementation.
@@ -645,10 +664,7 @@ mod tests {
         ];
         for (input, expected_hex) in cases {
             let digest = sm3_hash(input);
-            let actual_hex = digest
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
+            let actual_hex = tidb_goruntime::go_hex::encode_to_string(&digest);
             assert_eq!(actual_hex, expected_hex);
         }
     }

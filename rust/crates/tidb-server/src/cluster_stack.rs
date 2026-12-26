@@ -208,6 +208,9 @@ pub fn cluster_session_stack(
     let users = node_accounts(config, global_vars);
     // Go `domain_sysvars.go`: the TSO and follower sysvars tune the store's
     // PD client (`store.GetPDClient().UpdateOption`).
+    if let Some(id) = authority.tikv_store().store().keyspace().context_keyspace_id() {
+        tidb_metrics::metricsutil::set_keyspace_id(id);
+    }
     if let Some(options) = authority.tikv_store().store().pd_client().pd_options() {
         users
             .global_vars()
@@ -394,6 +397,7 @@ pub fn cluster_session_stack(
     // Go `BootstrapSession`: the plan replayer handle and the dump-file GC
     // loop start before the historical stats worker.
     tidb_session::domain::cluster_session_node::start_plan_replayer_handle(&factory);
+    tidb_session::domain::cluster_session_node::bootstrap_sql_file(&factory);
     tidb_session::domain::cluster_session_node::setup_extract_handle(&factory);
     // Go `initResourceGroupsController`'s runaway manager, whose loops
     // `Domain.Start` runs.
@@ -416,7 +420,6 @@ pub fn cluster_session_stack(
         Arc::clone(&ddl_session_pool) as _,
     );
     factory.start_ru_stats_writer(
-        authority.tikv_store().clone(),
         Arc::new(authority.transaction_opener()),
         TRANSACTION_RPC_TIMEOUT,
     );
@@ -782,12 +785,7 @@ fn run_in_bootstrap_session(process: &NodeProcess<'_>, ver: i64) -> Result<(), R
         "bootstrap cluster finished",
         &[
             tidb_log::Field::new("bootMode", tidb_log::Value::Str(start_mode.as_str().into())),
-            tidb_log::Field::new(
-                "cost",
-                tidb_log::Value::Duration(
-                    i64::try_from(start_time.elapsed().as_nanos()).unwrap_or(i64::MAX),
-                ),
-            ),
+            tidb_log::Field::duration("cost", start_time.elapsed()),
         ],
     );
     result
@@ -873,12 +871,7 @@ fn bootstrap(
             upgrade(domain, upgrade_store, tidb_session::upgrade_run::LegacyMdlMigration::Skip)?;
             tidb_logutil::bg_logger().info(
                 "upgrade successful in bootstrap",
-                &[tidb_log::Field::new(
-                    "take time",
-                    tidb_log::Value::Duration(
-                        i64::try_from(start_time.elapsed().as_nanos()).unwrap_or(i64::MAX),
-                    ),
-                )],
+                &[tidb_log::Field::duration("take time", start_time.elapsed())],
             );
             return Ok(());
         }
@@ -1111,7 +1104,6 @@ fn new_cluster_domain(
     info_syncer.init_server_info_syncer(Some(Arc::clone(&server_info)));
     let server_info_runner = match tidb_domain_serverinfo::serverinfo_syncer::SyncerRunner::start(
         Arc::clone(&server_info),
-        tidb_domain_serverinfo::serverinfo_syncer::SyncIntervals::default(),
     ) {
         Ok(runner) => Some(runner),
         Err(error) => {

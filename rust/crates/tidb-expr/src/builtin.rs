@@ -260,6 +260,7 @@ pub fn funcs(name: &str) -> Option<&'static dyn FunctionClass> {
         "session_user" => &i::UserFunctionClass { func_name: "session_user" },
         "system_user" => &i::UserFunctionClass { func_name: "system_user" },
         "version" => &i::VersionFunctionClass { func_name: "version" },
+        "version_with_update" => &i::VersionWithUpdateFunctionClass { func_name: "version_with_update" },
         "found_rows" => &i::FoundRowsFunctionClass { func_name: "found_rows" },
         "connection_id" => &i::ConnectionIdFunctionClass { func_name: "connection_id" },
         "tidb_version" => &i::TidbVersionFunctionClass { func_name: "tidb_version" },
@@ -760,8 +761,7 @@ pub(crate) fn new_return_field_type_for_base_builtin_func(
             .build(),
     };
     if field_type.has_flag(FieldTypeFlags::BINARY) && field_type.code() != FieldTypeCode::Json {
-        field_type.set_charset_name("binary");
-        field_type.set_collation_name("binary");
+        field_type.set_collation(tidb_charset::Collation::Binary);
     }
     if is_boolean_function(func_name) {
         field_type.add_flags(FieldTypeFlags::IS_BOOLEAN);

@@ -46,9 +46,6 @@
 //!
 //! Narrowings applied to `statement_summary.go` itself:
 //!
-//! - `pkg/metrics` Prometheus gauges (`metrics.SetStmtSummaryWindowMetrics`)
-//!   narrow to the [`statement_summary::WindowMetricsSink`] trait, defaulting
-//!   to [`statement_summary::NoopWindowMetricsSink`].
 //! - `go.uber.org/atomic` option cells narrow to `std::sync::atomic` types.
 //! - `sync.Pool` (`StmtDigestKeyPool`) is dropped; keys are allocated per call.
 //! - `*stmtctx.StatementContext` narrows to
@@ -99,8 +96,6 @@
 //! - `*time.Location` narrows to `tidb_go_zoneinfo::Location`; `[]*model.ColumnInfo` and
 //!   `*auth.UserIdentity` are the real `tidb_model::ColumnInfo` and
 //!   `tidb_parser::auth::UserIdentity`.
-//! - `logutil.BgLogger()` has no boundary here: a `plancodec::DecodePlan`
-//!   failure is not logged, it only yields Go's empty plan string.
 //!
 //! Narrowings applied to the upstream tests:
 //!
@@ -111,11 +106,6 @@
 //! - Go's `columnValueFactory(nil, nil, nil, stats)` becomes a call with a
 //!   column-less reader standing in for the nil receiver, which none of the
 //!   factories under test reads.
-//! - `TestStmtSummaryMetrics` and `TestStmtSummaryMetricsAfterCapacityChange`
-//!   read Go's process-global Prometheus gauges; here the map is built by
-//!   [`statement_summary::StmtSummaryByDigestMap::new_stmt_summary_by_digest_map`] over a
-//!   [`statement_summary::WindowMetricsSink`] that keeps the last values
-//!   published.
 //! - Go shares one reader across the goroutines of the parallel tests; the
 //!   borrowing reader is shared the same way through scoped threads.
 

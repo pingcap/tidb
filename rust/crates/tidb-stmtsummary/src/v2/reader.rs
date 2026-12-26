@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
-use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 use tidb_goruntime::chan::{Receiver, Sender, bounded, never};
 use tidb_goruntime::select_biased;
 use tidb_datatype::Datum;
@@ -43,7 +43,8 @@ use tidb_model::ColumnInfo;
 use tidb_parser::auth::UserIdentity;
 
 use crate::v2::column::{make_column_factories, ColumnFactory, ColumnInfoSource};
-use crate::v2::record::{nanos_to_duration, StmtRecord};
+use crate::v2::record::StmtRecord;
+use tidb_execdetails::exec_details::duration_from_i64_nanos;
 use crate::v2::stmtsummary::{time_now, LockedStmtRecord, StmtSummary, StmtWindow};
 
 /// Go `logFileTimeFormat`: depends on lumberjack's `backupTimeFormat`.
@@ -334,9 +335,7 @@ fn as_utc_datetime(
 ) -> Result<DateTime<Utc>, String> {
     match value {
         None | Some(serde_json::Value::Null) => Ok(DateTime::<Utc>::default()),
-        Some(serde_json::Value::String(s)) => DateTime::parse_from_rfc3339(s)
-            .map(|t| t.with_timezone(&Utc))
-            .map_err(|_| type_error(field, "non-RFC3339 string")),
+        Some(serde_json::Value::String(s)) => tidb_go_time_layout::parse_rfc3339(s).map(|t| t.with_timezone(&Utc)),
         Some(_) => Err(type_error(field, "non-string value")),
     }
 }
@@ -373,30 +372,30 @@ fn apply_record_field(
         "exec_count" => record.exec_count = as_i64(key, member)?,
         "sum_errors" => record.sum_errors = as_i64(key, member)?,
         "sum_warnings" => record.sum_warnings = as_i64(key, member)?,
-        "sum_latency" => record.sum_latency = nanos_to_duration(as_i64(key, member)?),
-        "max_latency" => record.max_latency = nanos_to_duration(as_i64(key, member)?),
-        "min_latency" => record.min_latency = nanos_to_duration(as_i64(key, member)?),
-        "sum_parse_latency" => record.sum_parse_latency = nanos_to_duration(as_i64(key, member)?),
-        "max_parse_latency" => record.max_parse_latency = nanos_to_duration(as_i64(key, member)?),
+        "sum_latency" => record.sum_latency = duration_from_i64_nanos(as_i64(key, member)?),
+        "max_latency" => record.max_latency = duration_from_i64_nanos(as_i64(key, member)?),
+        "min_latency" => record.min_latency = duration_from_i64_nanos(as_i64(key, member)?),
+        "sum_parse_latency" => record.sum_parse_latency = duration_from_i64_nanos(as_i64(key, member)?),
+        "max_parse_latency" => record.max_parse_latency = duration_from_i64_nanos(as_i64(key, member)?),
         "sum_compile_latency" => {
-            record.sum_compile_latency = nanos_to_duration(as_i64(key, member)?);
+            record.sum_compile_latency = duration_from_i64_nanos(as_i64(key, member)?);
         }
         "max_compile_latency" => {
-            record.max_compile_latency = nanos_to_duration(as_i64(key, member)?);
+            record.max_compile_latency = duration_from_i64_nanos(as_i64(key, member)?);
         }
         "sum_num_cop_tasks" => record.sum_num_cop_tasks = as_i64(key, member)?,
         "max_cop_process_time" => {
-            record.max_cop_process_time = nanos_to_duration(as_i64(key, member)?);
+            record.max_cop_process_time = duration_from_i64_nanos(as_i64(key, member)?);
         }
         "max_cop_process_address" => record.max_cop_process_address = as_string(key, member)?,
-        "max_cop_wait_time" => record.max_cop_wait_time = nanos_to_duration(as_i64(key, member)?),
+        "max_cop_wait_time" => record.max_cop_wait_time = duration_from_i64_nanos(as_i64(key, member)?),
         "max_cop_wait_address" => record.max_cop_wait_address = as_string(key, member)?,
-        "sum_process_time" => record.sum_process_time = nanos_to_duration(as_i64(key, member)?),
-        "max_process_time" => record.max_process_time = nanos_to_duration(as_i64(key, member)?),
-        "sum_wait_time" => record.sum_wait_time = nanos_to_duration(as_i64(key, member)?),
-        "max_wait_time" => record.max_wait_time = nanos_to_duration(as_i64(key, member)?),
-        "sum_backoff_time" => record.sum_backoff_time = nanos_to_duration(as_i64(key, member)?),
-        "max_backoff_time" => record.max_backoff_time = nanos_to_duration(as_i64(key, member)?),
+        "sum_process_time" => record.sum_process_time = duration_from_i64_nanos(as_i64(key, member)?),
+        "max_process_time" => record.max_process_time = duration_from_i64_nanos(as_i64(key, member)?),
+        "sum_wait_time" => record.sum_wait_time = duration_from_i64_nanos(as_i64(key, member)?),
+        "max_wait_time" => record.max_wait_time = duration_from_i64_nanos(as_i64(key, member)?),
+        "sum_backoff_time" => record.sum_backoff_time = duration_from_i64_nanos(as_i64(key, member)?),
+        "max_backoff_time" => record.max_backoff_time = duration_from_i64_nanos(as_i64(key, member)?),
         "sum_total_keys" => record.sum_total_keys = as_i64(key, member)?,
         "max_total_keys" => record.max_total_keys = as_i64(key, member)?,
         "sum_processed_keys" => record.sum_processed_keys = as_i64(key, member)?,
@@ -431,7 +430,7 @@ fn apply_record_field(
         "max_rocksdb_block_read_byte" => {
             record.max_rocksdb_block_read_byte = as_u64(key, member)?;
         }
-        "ia_remote_exec_count" => record.ia_exec_count = as_i64(key, member)?,
+        "ia_exec_count" => record.ia_exec_count = as_i64(key, member)?,
         "sum_ia_remote_read_segment_count" => {
             record.sum_ia_remote_read_segment_count = as_u64(key, member)?;
         }
@@ -445,27 +444,27 @@ fn apply_record_field(
             record.max_ia_remote_read_segment_size = as_u64(key, member)?;
         }
         "sum_ia_remote_read_segment_wait_time" => {
-            record.sum_ia_remote_read_segment_wait_time = nanos_to_duration(as_i64(key, member)?);
+            record.sum_ia_remote_read_segment_wait_time = duration_from_i64_nanos(as_i64(key, member)?);
         }
         "max_ia_remote_read_segment_wait_time" => {
-            record.max_ia_remote_read_segment_wait_time = nanos_to_duration(as_i64(key, member)?);
+            record.max_ia_remote_read_segment_wait_time = duration_from_i64_nanos(as_i64(key, member)?);
         }
         "commit_count" => record.commit_count = as_i64(key, member)?,
         "sum_get_commit_ts_time" => {
-            record.sum_get_commit_ts_time = nanos_to_duration(as_i64(key, member)?);
+            record.sum_get_commit_ts_time = duration_from_i64_nanos(as_i64(key, member)?);
         }
         "max_get_commit_ts_time" => {
-            record.max_get_commit_ts_time = nanos_to_duration(as_i64(key, member)?);
+            record.max_get_commit_ts_time = duration_from_i64_nanos(as_i64(key, member)?);
         }
-        "sum_prewrite_time" => record.sum_prewrite_time = nanos_to_duration(as_i64(key, member)?),
-        "max_prewrite_time" => record.max_prewrite_time = nanos_to_duration(as_i64(key, member)?),
-        "sum_commit_time" => record.sum_commit_time = nanos_to_duration(as_i64(key, member)?),
-        "max_commit_time" => record.max_commit_time = nanos_to_duration(as_i64(key, member)?),
+        "sum_prewrite_time" => record.sum_prewrite_time = duration_from_i64_nanos(as_i64(key, member)?),
+        "max_prewrite_time" => record.max_prewrite_time = duration_from_i64_nanos(as_i64(key, member)?),
+        "sum_commit_time" => record.sum_commit_time = duration_from_i64_nanos(as_i64(key, member)?),
+        "max_commit_time" => record.max_commit_time = duration_from_i64_nanos(as_i64(key, member)?),
         "sum_local_latch_time" => {
-            record.sum_local_latch_time = nanos_to_duration(as_i64(key, member)?);
+            record.sum_local_latch_time = duration_from_i64_nanos(as_i64(key, member)?);
         }
         "max_local_latch_time" => {
-            record.max_local_latch_time = nanos_to_duration(as_i64(key, member)?);
+            record.max_local_latch_time = duration_from_i64_nanos(as_i64(key, member)?);
         }
         "sum_commit_backoff_time" => record.sum_commit_backoff_time = as_i64(key, member)?,
         "max_commit_backoff_time" => record.max_commit_backoff_time = as_i64(key, member)?,
@@ -487,11 +486,11 @@ fn apply_record_field(
         "sum_disk" => record.sum_disk = as_i64(key, member)?,
         "max_disk" => record.max_disk = as_i64(key, member)?,
         "sum_affected_rows" => record.sum_affected_rows = as_u64(key, member)?,
-        "sum_kv_total" => record.sum_kv_total = nanos_to_duration(as_i64(key, member)?),
-        "sum_pd_total" => record.sum_pd_total = nanos_to_duration(as_i64(key, member)?),
-        "sum_backoff_total" => record.sum_backoff_total = nanos_to_duration(as_i64(key, member)?),
+        "sum_kv_total" => record.sum_kv_total = duration_from_i64_nanos(as_i64(key, member)?),
+        "sum_pd_total" => record.sum_pd_total = duration_from_i64_nanos(as_i64(key, member)?),
+        "sum_backoff_total" => record.sum_backoff_total = duration_from_i64_nanos(as_i64(key, member)?),
         "sum_write_sql_resp_total" => {
-            record.sum_write_sql_resp_total = nanos_to_duration(as_i64(key, member)?);
+            record.sum_write_sql_resp_total = duration_from_i64_nanos(as_i64(key, member)?);
         }
         "sum_tidb_cpu" => record.sum_tidb_cpu = as_i64(key, member)?,
         "sum_tikv_cpu" => record.sum_tikv_cpu = as_i64(key, member)?,
@@ -505,19 +504,19 @@ fn apply_record_field(
         "plan_cache_hits" => record.plan_cache_hits = as_i64(key, member)?,
         "plan_in_binding" => record.plan_in_binding = as_bool(key, member)?,
         "exec_retry_count" => record.exec_retry_count = as_u64(key, member)?,
-        "exec_retry_time" => record.exec_retry_time = nanos_to_duration(as_i64(key, member)?),
+        "exec_retry_time" => record.exec_retry_time = duration_from_i64_nanos(as_i64(key, member)?),
         "keyspace_name" => record.keyspace_name = as_string(key, member)?,
         "keyspace_id" => record.keyspace_id = as_u32(key, member)?,
         "resource_group_name" => record.resource_group_name = as_string(key, member)?,
         "sum_rru" => record.ru.sum_rru = as_f64(key, member)?,
         "sum_wru" => record.ru.sum_wru = as_f64(key, member)?,
         "sum_ru_wait_duration" => {
-            record.ru.sum_ru_wait_duration = nanos_to_duration(as_i64(key, member)?);
+            record.ru.sum_ru_wait_duration = duration_from_i64_nanos(as_i64(key, member)?);
         }
         "max_rru" => record.ru.max_rru = as_f64(key, member)?,
         "max_wru" => record.ru.max_wru = as_f64(key, member)?,
         "max_ru_wait_duration" => {
-            record.ru.max_ru_wait_duration = nanos_to_duration(as_i64(key, member)?);
+            record.ru.max_ru_wait_duration = duration_from_i64_nanos(as_i64(key, member)?);
         }
         "plan_cache_unqualified_count" => {
             record.plan_cache_unqualified_count = as_i64(key, member)?;
@@ -681,8 +680,7 @@ fn parse_end_ts_in<Tz: TimeZone>(path: &Path, local: &Tz) -> Result<i64, String>
         return Ok(0);
     };
     // 2022-12-27T16-21-20.245
-    let naive = NaiveDateTime::parse_from_str(time_str, LOG_FILE_TIME_FORMAT)
-        .map_err(|error| error.to_string())?;
+    let naive = tidb_go_time_layout::parse("2006-01-02T15-04-05.000", time_str)?.wall;
     // Rotation names contain local wall time without an offset. A repeated
     // time can denote a later instant, so it is not a safe pruning bound;
     // neither is a nonexistent one (Go's ParseInLocation normalizes it, so it
@@ -1550,40 +1548,14 @@ fn schedule_tasks(
     drop(rows_tx); // task done: close rowsCh
 }
 
-/// Go `util.ReadLine`: one line up to `maxLineSize`; `Err("EOF")` mirrors
-/// `io.EOF`.
+/// Go `readLine`; `Err("EOF")` is Go's `io.EOF`.
 fn read_line<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, String> {
-    let mut line = Vec::new();
-    let read = reader
-        .read_until(b'\n', &mut line)
-        .map_err(|e| e.to_string())?;
-    if read == 0 {
-        return Err("EOF".to_owned());
-    }
-    if line.last() == Some(&b'\n') {
-        line.pop();
-        if line.last() == Some(&b'\r') {
-            line.pop();
-        }
-    }
-    if line.len() > MAX_LINE_SIZE {
-        return Err(format!("single line length exceeds limit: {MAX_LINE_SIZE}"));
-    }
-    Ok(line)
+    tidb_util::misc::read_line(reader, MAX_LINE_SIZE)?.ok_or_else(|| "EOF".to_owned())
 }
 
-/// Go `util.ReadLines`: `count` lines; a trailing short read with at least
-/// one line collected is not an error.
+/// Go `readLines`; `Err("EOF")` is Go's `io.EOF`.
 fn read_lines<R: BufRead>(reader: &mut R, count: usize) -> Result<Vec<Vec<u8>>, String> {
-    let mut lines = Vec::with_capacity(count);
-    for _ in 0..count {
-        match read_line(reader) {
-            Ok(line) => lines.push(line),
-            Err(error) if error == "EOF" && !lines.is_empty() => return Ok(lines),
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(lines)
+    tidb_util::misc::read_lines(reader, count, MAX_LINE_SIZE)?.ok_or_else(|| "EOF".to_owned())
 }
 
 trait SeekReadStart {
@@ -2077,7 +2049,7 @@ pub(crate) mod tests {
 
         std::fs::write(
             &filename1,
-            "{\"begin\":1672128520,\"end\":1672128530,\"digest\":\"digest1\",\"exec_count\":10,\"ia_remote_exec_count\":3}\n\
+            "{\"begin\":1672128520,\"end\":1672128530,\"digest\":\"digest1\",\"exec_count\":10,\"ia_exec_count\":3}\n\
              {\"begin\":1672129270,\"end\":1672129280,\"digest\":\"digest2\",\"exec_count\":20}\n\
              {\"begin\":1672129270,\"end\":1672129280,\"digest\":\"evicted_digest\",\"exec_count\":99,\"evicted\":true}\n",
         )
@@ -2393,7 +2365,7 @@ mod rotation_time_zone_tests {
             if unbounded {
                 assert_eq!(end, 0, "{name}: ambiguous or nonexistent wall time must not prune");
             } else {
-                let naive = NaiveDateTime::parse_from_str(stamp, "%Y-%m-%dT%H-%M-%S%.f").unwrap();
+                let naive = chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%dT%H-%M-%S%.f").unwrap();
                 assert_eq!(end, zone.from_local_datetime(&naive).unwrap().timestamp(), "{name}");
             }
         }

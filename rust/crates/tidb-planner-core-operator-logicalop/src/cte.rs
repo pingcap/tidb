@@ -118,8 +118,9 @@ impl CteClass {
     /// Go `CTEClass.MemoryUsage` (`logical_cte.go`). Logical plans are not
     /// charged; physical plans and expressions are, even when shared.
     pub fn memory_usage(&self) -> i64 {
-        // Go unsafe.Sizeof(CTEClass{}) on 64-bit, captured by zzprobe/p01.
-        160 + self
+        /// Go `emptyCTEClassSize`.
+        const EMPTY_CTE_CLASS_SIZE: i64 = 160;
+        EMPTY_CTE_CLASS_SIZE + self
             .seed_part_physical_plan
             .as_ref()
             .map_or(0, |p| p.memory_usage())
@@ -405,7 +406,7 @@ impl LogicalCTE {
     /// correlated columns of the SEED subtree, then of the recursive one.
     ///
     /// This is the only operator whose correlated columns come from a plan that
-    /// is not one of its children; see [`extract_correlated_cols_for_plan`].
+    /// is not one of its children; see [`crate::correlated_misc::extract_correlated_cols_4_logical_plan`].
     #[must_use]
     pub fn extract_correlated_cols(&self) -> Vec<CorrelatedColumn> {
         let Some(cte) = &self.cte else {
@@ -414,10 +415,10 @@ impl LogicalCTE {
         let cte = cte.read().unwrap();
         let mut cor_cols = Vec::new();
         if let Some(seed) = &cte.seed_part_logical_plan {
-            cor_cols.extend(extract_correlated_cols_for_plan(seed));
+            cor_cols.extend(crate::correlated_misc::extract_correlated_cols_4_logical_plan(seed));
         }
         if let Some(recursive) = &cte.recursive_part_logical_plan {
-            cor_cols.extend(extract_correlated_cols_for_plan(recursive));
+            cor_cols.extend(crate::correlated_misc::extract_correlated_cols_4_logical_plan(recursive));
         }
         cor_cols
     }
@@ -504,19 +505,6 @@ impl LogicalCTETable {
             seed_schema: self.seed_schema.clone(),
         }
     }
-}
-
-/// Go `coreusage.ExtractCorrelatedCols4LogicalPlan(p)`
-/// (`pkg/planner/util/coreusage/`): every correlated column of `plan` and of
-/// every plan below it.
-///
-/// Written with an explicit stack; see the [`crate`] header for why a
-/// tree walk here is never recursive.
-#[must_use]
-pub fn extract_correlated_cols_for_plan(plan: &LogicalPlan) -> Vec<CorrelatedColumn> {
-    let mut cor_cols = Vec::new();
-    plan.walk_preorder(&mut |node| cor_cols.extend(node.extract_correlated_cols()));
-    cor_cols
 }
 
 /// Go `logicalop.GetHasTiFlash(lp)` (`logical_plans_misc.go:128`): the

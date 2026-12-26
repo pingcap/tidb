@@ -16,6 +16,7 @@
 //! what a hash join v2 registers on its plan when it closes
 //! (`build_hash_table:{...}, probe:{...}`).
 
+use tidb_execdetails::exec_details::{duration_from_i64_nanos, duration_nanos_i64};
 use std::any::Any;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
@@ -66,12 +67,8 @@ pub struct HashJoinRuntimeStatsV2 {
 /// The live stats a running join's workers update.
 pub type SharedHashJoinRuntimeStatsV2 = Arc<Mutex<HashJoinRuntimeStatsV2>>;
 
-fn nanos(duration: Duration) -> i64 {
-    i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX)
-}
-
 fn fmt(nanos: i64) -> String {
-    format_duration(Duration::from_nanos(u64::try_from(nanos).unwrap_or(0)))
+    format_duration(duration_from_i64_nanos(nanos))
 }
 
 /// Go `util.ByteToGiB`.
@@ -103,12 +100,12 @@ impl HashJoinRuntimeStatsV2 {
     /// Go `fetchAndBuildHashTableImpl`'s deferred
     /// `stats.fetchAndBuildHashTable += time.Since(start)`.
     pub fn add_fetch_and_build_hash_table(&mut self, elapsed: Duration) {
-        self.fetch_and_build_hash_table += nanos(elapsed);
+        self.fetch_and_build_hash_table += duration_nanos_i64(elapsed);
     }
 
     /// Go `BuildWorkerV2.updatePartitionData`.
     pub fn update_partition_data(&mut self, cost: Duration) {
-        let cost = nanos(cost);
+        let cost = duration_nanos_i64(cost);
         self.partition_data += cost;
         self.max_partition_data_for_current_round =
             self.max_partition_data_for_current_round.max(cost);
@@ -116,7 +113,7 @@ impl HashJoinRuntimeStatsV2 {
 
     /// Go `BuildWorkerV2.buildHashTable`'s deferred update.
     pub fn update_build_hash_table(&mut self, cost: Duration) {
-        let cost = nanos(cost);
+        let cost = duration_nanos_i64(cost);
         self.build_hash_table += cost;
         self.max_build_hash_table_for_current_round =
             self.max_build_hash_table_for_current_round.max(cost);
@@ -124,8 +121,8 @@ impl HashJoinRuntimeStatsV2 {
 
     /// Go `ProbeWorkerV2.updateProbeStatistic`.
     pub fn update_probe_statistic(&mut self, start: Instant, probe_time: Duration) {
-        let worker = nanos(start.elapsed());
-        let probe = nanos(probe_time);
+        let worker = duration_nanos_i64(start.elapsed());
+        let probe = duration_nanos_i64(probe_time);
         self.probe += probe;
         self.worker_fetch_and_probe += worker;
         self.max_probe_for_current_round = self.max_probe_for_current_round.max(probe);
@@ -136,7 +133,7 @@ impl HashJoinRuntimeStatsV2 {
 
     /// Go `waitJoinWorkers`' `stats.fetchAndProbe` and `probeCollision`.
     pub fn finish_probe(&mut self, start: Instant, probe_collision: u64) {
-        self.fetch_and_probe += nanos(start.elapsed());
+        self.fetch_and_probe += duration_nanos_i64(start.elapsed());
         self.probe_collision += i64::try_from(probe_collision).unwrap_or(i64::MAX);
     }
 

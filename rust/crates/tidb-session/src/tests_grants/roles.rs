@@ -181,10 +181,7 @@ fn set_default_role_replaces_the_whole_default_set() {
 #[test]
 fn skip_unknown_current_user_is_not_the_explicit_self_shortcut() {
     let mut session = session_with_privileges();
-    session.set_user(
-        "missing@127.0.0.1".to_owned(),
-        "missing@127.0.0.1".to_owned(),
-    );
+    session.set_user(tidb_parser::auth::UserIdentity::authenticated("missing", "127.0.0.1", "missing", "127.0.0.1"));
     session.enable_privilege_bypass();
 
     session

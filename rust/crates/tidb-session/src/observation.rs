@@ -119,6 +119,40 @@ impl Session {
         }
     }
 
+    /// The plan the running statement's root executor runs and the runtime
+    /// stats it collects (Go `e.RuntimeStats()`), when it does.
+    pub(crate) fn with_running_plan_stats(
+        &self,
+        record: impl FnOnce(
+            &tidb_planner_core_operator_physicalop::PhysicalPlan,
+            &tidb_execdetails::runtime_stats::RuntimeStatsColl,
+        ),
+    ) {
+        use tidb_executor::exec_stmt_observation::ExecStmtObservation as _;
+        if let Some(write) = &self.pending_explain_analyze {
+            if let Some((plan, stats)) = write.plan_and_runtime_stats() {
+                record(plan, stats);
+            }
+            return;
+        }
+        let cell = self.process_plan_info_cell().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let plan = cell.stmt_plan.as_ref().and_then(tidb_stmtctx::StoredPlan::downcast_ref);
+        let stats = cell.stmt_runtime_stats_coll.as_ref().and_then(tidb_stmtctx::StoredPlan::downcast_ref);
+        if let (Some(plan), Some(stats)) = (plan, stats) {
+            record(plan, stats);
+        }
+    }
+
+    /// The running statement's `ExecStmt.phase*Durations`.
+    pub(crate) fn with_executor_phases(
+        &self,
+        record: impl FnOnce(&mut tidb_executor::exec_stmt_observation::ExecPhaseDurations),
+    ) {
+        if let Some(observation) = &self.statement_observation {
+            record(&mut observation.phases.lock().unwrap_or_else(std::sync::PoisonError::into_inner).executor);
+        }
+    }
+
     /// Go `ExecStmt.handlePessimisticLockError`: `retryCount++` and
     /// `retryStartTime = time.Now()` before the running statement is
     /// executed again at a newer for-update timestamp.
@@ -130,8 +164,10 @@ impl Session {
                 .phases
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = tidb_goruntime::time::Instant::now();
             phases.exec_retry_count += 1;
-            phases.retry_start = Some(tidb_goruntime::time::Instant::now());
+            phases.retry_start = Some(now);
+            phases.executor.reset_phase_durations(now);
         }
     }
 
@@ -218,7 +254,7 @@ impl Session {
             hooks.statement_started = observation.started;
             keep_arc(&mut hooks.ru_details, &observation.ru_details);
             // Compared before it is cloned: the kept user is usually this one.
-            let user = self.vars.current_user.as_ref().filter(|identity| identity.contains('@'));
+            let user = self.vars.user.as_ref();
             match (&hooks.user, user) {
                 (Some(current), Some(user)) if Arc::ptr_eq(current, user) => {}
                 _ => hooks.user = user.cloned(),
@@ -243,7 +279,7 @@ impl Session {
                 restricted_sql: self.vars.restricted_sql,
                 statement_started: observation.started,
                 ru_details: Arc::clone(&observation.ru_details),
-                user: self.top_ru_user(),
+                user: self.vars.user.clone(),
                 ru_version: self.domain_ru_version(),
                 // Go `ExecStmt.Exec`'s `SetProcessInfo` after `buildExecutor`:
                 // the process row's `State` is the status the build left.
@@ -364,6 +400,7 @@ impl Session {
             .take()
             .map(|spent| (spent.cop_stats, spent.phases))
             .unwrap_or_default();
+        self.statement_handles.compile_failed = false;
         self.statement_observation = Some(StatementObservation {
             source,
             secure_text: None,
@@ -540,6 +577,7 @@ impl Session {
                 pessimistic_lock_resource_group_tagger,
                 commit_details,
                 request_source_type,
+                txn_priority,
                 // The session sets its transaction's group per statement
                 // itself (`SessionTransaction::set_resource_group_name`).
                 resource_group_name,
@@ -562,6 +600,7 @@ impl Session {
                 (true, _) => *request_source_type = Some(source_type.clone()),
                 (false, _) => *request_source_type = None,
             }
+            *txn_priority = None;
             *resource_group_name = None;
             if keyspace_name != keyspace.name() {
                 keyspace.name().clone_into(keyspace_name);
@@ -654,12 +693,6 @@ impl Session {
             .map(|pending| Arc::clone(pending.source.digest.shared_str()))
     }
 
-    /// Go `vars.User.String()` for Top RU: `user@host`, empty with no user.
-    /// The session keeps the identity as that text already.
-    fn top_ru_user(&self) -> Option<Arc<str>> {
-        self.vars.current_user.clone().filter(|identity| identity.contains('@'))
-    }
-
     /// The session's statement ctx values, shared with the transactions and
     /// snapshots its statements use; see [`tidb_kv::StatementKvContextCell`].
     #[must_use]
@@ -739,7 +772,6 @@ impl Session {
         {
             return;
         }
-        let user = self.top_ru_user();
         let ru_version = self.domain_ru_version();
         let mut started = false;
         if let Some(observation) = &mut self.statement_observation {
@@ -753,7 +785,7 @@ impl Session {
                     stmt,
                     &self.statement_stats,
                     self.vars.restricted_sql,
-                    user.as_deref().unwrap_or_default(),
+                    self.vars.user.as_deref(),
                     ru_version,
                 );
             }
@@ -982,6 +1014,29 @@ impl Session {
         });
     }
 
+    /// The last statement's database labels (Go `metricsutil.GetDBNames`)
+    /// and details (Go `StmtCtx.GetExecDetails`), which its connection
+    /// records with the command.
+    pub fn with_statement_metrics(
+        &self,
+        observe: &mut dyn FnMut(tidb_metrics::metricsutil::DbNames<'_>, Option<&tidb_execdetails::exec_details::ExecDetails>),
+    ) {
+        let record_db_label = tidb_config::config_tree::config::get_global_config().status.record_db_label;
+        use tidb_executor::sessionctx::SessionContext as _;
+        let mut labels = |phases: Option<&tidb_executor::exec_stmt_observation::StatementPhases>, details: Option<&_>| {
+            let tables = phases.into_iter().flat_map(|phases| phases.tables.iter().map(|table| table.db.as_str()));
+            observe(
+                tidb_metrics::metricsutil::get_db_names(record_db_label, tables, &self.session_vars().current_db),
+                details,
+            );
+        };
+        let Some(spent) = &self.statement_handles.spent_observation else {
+            return labels(None, None);
+        };
+        let phases = spent.phases.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        spent.cop_stats.with_exec_details(|details| labels(Some(&phases), details));
+    }
+
     fn publish_observation_records(
         &mut self,
         observation: &StatementObservation,
@@ -1037,6 +1092,7 @@ impl Session {
         // record set's `Close` never reaches `FinishExecuteStmt`, so a detached
         // statement is not summarized, slow-logged or counted.
         if detached {
+            self.count_resource_group_query();
             return;
         }
         let mut phases = observation
@@ -1045,6 +1101,14 @@ impl Session {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Go GetTotalCostDuration includes parsing before ExecuteStmt.
         let elapsed = observation.started.elapsed() + phases.parse_before_start;
+        // Go `ExecuteStmt` returns a failed `Compile`'s error before there is
+        // an `ExecStmt` to finish.
+        if !succeeded && !phases.compile_finished && !phases.execution_started {
+            self.statement_handles.compile_failed = true;
+            self.statement_stats.clear_ru_exec_context();
+            return;
+        }
+        self.count_resource_group_query();
         let compiled = phases.compile_finished || phases.execution_started;
         tidb_executor::exec_stmt_observation::FinishExecuteStmt::finish_execute_stmt(
             self,
@@ -1191,7 +1255,7 @@ impl Session {
                     tidb_log::Value::Str(observation.source.text.to_string()),
                 ));
             }
-            fields.push(tidb_log::Field::new("user", tidb_log::Value::Str(self.vars.current_user.as_deref().unwrap_or_default().to_owned())));
+            fields.push(tidb_log::Field::new("user", tidb_log::Value::Str(self.session_user_for_log())));
             tidb_logutil::bg_logger().info("CRUCIAL OPERATION", &fields);
             return;
         }
@@ -1227,7 +1291,7 @@ impl Session {
             ),
             tidb_log::Field::new(
                 "user",
-                tidb_log::Value::Str(self.vars.login_user.as_deref().unwrap_or_default().to_owned()),
+                tidb_log::Value::Str(self.vars.user.as_deref().map(|user| user.login_string()).unwrap_or_default()),
             ),
             tidb_log::Field::new("schemaVersion", tidb_log::Value::I64(schema_version)),
             tidb_log::Field::new("txnStartTS", tidb_log::Value::U64(start_ts)),
@@ -1259,7 +1323,7 @@ impl Session {
         if *origin != *observation.source.text.as_bytes() {
             fields.push(tidb_log::Field::new(
                 "originText",
-                tidb_log::Value::Str(tidb_mysql::errors::go_quote_bytes(&origin)),
+                tidb_log::Value::Str(tidb_go_strconv::quote_bytes(&origin)),
             ));
         }
         tidb_logutil::general_logger().info("GENERAL_LOG", &fields);
@@ -1275,7 +1339,7 @@ fn observe_control_statement_begin(
     stmt: &Stmt,
     stats: &Arc<tidb_topsql_stmtstats::StatementStats>,
     restricted_sql: bool,
-    user: &str,
+    user: Option<&tidb_parser::auth::UserIdentity>,
     ru_version: tidb_pd_client::rm_client::RuVersion,
 ) {
     let mut phases = observation
@@ -1302,6 +1366,7 @@ fn observe_control_statement_begin(
         ru_version,
     );
     phases.execution_started = true;
+    phases.executor.executor_ready(tidb_goruntime::time::Instant::now());
 }
 
 /// The table hints of a statement that has some, after Go `QBHintHandler`
@@ -1630,10 +1695,6 @@ impl tidb_executor::exec_stmt_observation::FinishExecuteStmt for Session {
         &self.statement_stats
     }
 
-    fn top_ru_user(&self) -> String {
-        Session::top_ru_user(self).as_deref().unwrap_or_default().to_owned()
-    }
-
     fn statement_ru_session_facts(&self) -> tidb_executor::exec_stmt_observation::StatementRuSessionFacts {
         tidb_executor::exec_stmt_observation::StatementRuSessionFacts {
             root_eof: self.stmt_ctx_shared.statement_ru_root_eof(),
@@ -1663,9 +1724,7 @@ pub(crate) struct SessionStatementHooks {
     restricted_sql: bool,
     statement_started: tidb_goruntime::time::Instant,
     ru_details: Arc<tikv_client::RuDetails>,
-    user: Option<Arc<str>>,
-    /// Go `domain.GetDomain(sctx).GetRUVersion()` of the session's own
-    /// domain (its keyspace's).
+    user: Option<Arc<tidb_parser::auth::UserIdentity>>,
     ru_version: tidb_pd_client::rm_client::RuVersion,
     process: Option<tidb_sessmgr::StatementStateUpdater>,
     autocommit: bool,
@@ -1684,13 +1743,15 @@ impl tidb_sessionctx::StatementHooks for SessionStatementHooks {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match phase {
             tidb_sessionctx::StatementPhase::PlanReady => {
+                let now = tidb_goruntime::time::Instant::now();
+                phases.executor.start_build(now);
                 if phases.compile_finished {
                     return;
                 }
                 phases.compile_finished = true;
                 phases.compile_measured = true;
                 phases.compile = match phases.compile_started {
-                    Some(started) => started.elapsed(),
+                    Some(started) => now.duration_since(started),
                     // Retained prepared plans bypass the compile wrapper.
                     None => self
                         .statement_started
@@ -1700,6 +1761,7 @@ impl tidb_sessionctx::StatementHooks for SessionStatementHooks {
                 return;
             }
             tidb_sessionctx::StatementPhase::ExecutorReady => {
+                phases.executor.executor_ready(tidb_goruntime::time::Instant::now());
                 if phases.execution_started {
                     return;
                 }
@@ -1744,7 +1806,7 @@ impl tidb_sessionctx::StatementHooks for SessionStatementHooks {
             phases.sql_registered,
             &plan,
             &self.ru_details,
-            self.user.as_deref().unwrap_or_default(),
+            self.user.as_deref(),
             self.ru_version,
         );
     }
@@ -1804,7 +1866,7 @@ impl SessionStatementTagger {
     fn plan_digest(&self, buf: &mut [u8; 64]) -> usize {
         self.plan.as_ref().and_then(std::sync::Weak::upgrade).map_or(0, |plan| {
             let plan = plan.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            tidb_executor::exec_stmt_observation::decode_hex_digest_into(&plan.facts().plan_digest, buf)
+            tidb_goruntime::go_hex::decode_prefix(buf, &*plan.facts().plan_digest)
         })
     }
 }

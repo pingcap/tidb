@@ -45,12 +45,16 @@ impl SessionSql<'_> {
         sql: &str,
     ) -> Result<Option<Box<dyn tidb_sqlexec::RecordSet>>, tidb_sqlexec::SqlExecError> {
         let stmt = tidb_parser::parse(sql).map_err(|parse| parse.compatibility_message(sql))?;
-        let output = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .execute_statement_owned(stmt, sql)
-            .map_err(|error| error.to_mysql_error().message)?;
+        let mut session = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let output = match session.execute_statement_owned(stmt, sql) {
+            Ok(output) => output,
+            Err(error) => {
+                // Go's nested `Execute` leaves the error in the session's warnings.
+                session.append_driver_error(tidb_context::WarningLevel::Error, &error);
+                return Err(Box::new(error.to_mysql_error()));
+            }
+        };
+        drop(session);
         let StmtOutput::Rows { columns, rows } = output else {
             return Ok(None);
         };
@@ -509,8 +513,12 @@ impl tidb_domain::extract::ExtractSessionContext for ExtractWorkerSession {
 
 /// Go `PlanReplayerExec`'s `sctx`.
 impl tidb_executor::plan_replayer::PlanReplayerSession for Session {
-    fn statement_read_ts(&self) -> u64 {
-        self.statement_snapshot.as_ref().map_or(0, |(ts, _)| *ts)
+    fn statement_read_ts(&self) -> Result<u64, DriverError> {
+        match (self.historical_read_ts(), self.transaction_store()) {
+            (Some(ts), _) => Ok(ts),
+            (None, Some(store)) => Ok(store.stmt_read_ts()?),
+            (None, None) => Ok(0),
+        }
     }
 
     fn plan_replayer_load_info(&mut self) -> &mut Option<String> {

@@ -60,11 +60,6 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     fn require_visible_database(&self, database: &str) -> Result<(), DriverError>;
     /// Go `ErrNoDB` for an unqualified name with no current database.
     fn require_current_database(&self) -> Result<&str, DriverError>;
-    /// Go `buildShow`'s SHOW CREATE privilege check.
-    fn require_show_create_privilege(&self, database: &str, table_name: &str)
-        -> Result<(), DriverError>;
-    /// Go `buildShow`'s SELECT check on the `mysql` stats table.
-    fn require_show_stats_privilege(&self, table: &str) -> Result<(), DriverError>;
     /// Go `infoschema`'s `TableSizeStats` image: the statement's catalog
     /// with the table-size cache folded in.
     fn table_storage_statistics_catalog(&mut self) -> Result<crate::SessionExtendedInfoSchema, DriverError>;
@@ -403,8 +398,8 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         }
         // Go `fetchShowCreatePlacementPolicy` (`executor/show.go:1774`)
         // looks the policy up and reports `ErrPlacementPolicyNotExists`
-        // (8239) for a name that is not there. The row is the policy's
-        // ORIGINAL-cased name beside
+        // (8239) for a name that is not there. The row is the written name
+        // beside
         // `ConstructResultOfShowCreatePlacementPolicy` (`:1742`).
         if contents.tp == tidb_ast::ShowStmtType::CreatePlacementPolicy {
             let policy_name = &contents.db_name;
@@ -426,7 +421,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                         )
                     })
             })?;
-            return Ok(crate::show::create_placement_policy::rows(&reported, &clause));
+            return Ok(crate::show::create_placement_policy::rows(policy_name, &reported, &clause));
         }
         // `SHOW CREATE SEQUENCE` and `SHOW CREATE TABLE` take the
         // SAME path: Go's `buildShow` picks the column names from
@@ -451,12 +446,12 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         let want_sequence = contents.tp == tidb_ast::ShowStmtType::CreateSequence;
         let (database, table_name) =
             (contents.db_name.clone(), contents.table_name.clone().unwrap_or_default());
-        self.require_show_create_privilege(&database, &table_name)?;
         let ctx = self.statement_context(false);
         // A view answers either spelling with the same row, which
         // is Go's own behaviour; only `SHOW CREATE VIEW` on a base
         // table is refused.
-        let ansi_quotes = self.session_vars().sql_mode().has_ansi_quotes_mode();
+        let sql_mode = self.session_vars().sql_mode();
+        let ansi_quotes = sql_mode.has_ansi_quotes_mode();
         // Go `preprocess.go` detaches the LOCAL temporary tables for
         // `SHOW CREATE VIEW` as for `SHOW CREATE SEQUENCE`: a
         // temporary table of the same name does not shadow either.
@@ -484,15 +479,12 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             }
             match entry {
                 crate::TableEntry::View(view) => Ok((
-                    crate::show::create::construct_result_of_show_create_view(view, ansi_quotes),
-                    view.name.clone(),
-                    Some((
-                        view.character_set_client.clone(),
-                        view.collation_connection.clone(),
-                    )),
+                    crate::show::create::construct_result_of_show_create_view(&view.read(), ansi_quotes),
+                    view.read().name.original().to_owned(),
+                    Some((view.read().charset.clone(), view.read().collate.clone())),
                 )),
                 crate::TableEntry::Sequence(sequence) => Ok((
-                    crate::show_create_sequence(sequence),
+                    crate::show_create_sequence(sequence, sql_mode),
                     sequence.name.clone(),
                     None,
                 )),
@@ -563,11 +555,12 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             match entry {
                 crate::TableEntry::Kv(table) => table
                     .next_global_row_ids(Some(&ctx as &dyn tidb_tblctx::MutateContext))
-                    .map_err(|error| DriverError::from(tidb_terror::MysqlError::unknown(error.0))),
+                    .map_err(|error| DriverError::from(tidb_terror::MysqlError::from(error))),
                 crate::TableEntry::View(_) => Ok(vec![unused_row_id()]),
                 crate::TableEntry::Sequence(sequence) => {
-                    let next = sequence.allocator.next_global_auto_id().map_err(|error| {
-                        DriverError::from(tidb_terror::MysqlError::unknown(error.to_string()))
+                    let next = sequence.allocator.next_global_auto_id().map_err(|error| match error {
+                        tidb_autoid::sequence::SequenceError::Store(error) => DriverError::from(error),
+                        error => DriverError::from(tidb_terror::MysqlError::unknown(error.to_string())),
                     })?;
                     Ok(vec![unused_row_id(), (String::new(), next, "SEQUENCE")])
                 }
@@ -704,10 +697,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 ))
             }
             // Go `ShowExec.fetchShowStatsMeta` (`executor/show_stats.go:36`).
-            T::StatsMeta => {
-                self.require_show_stats_privilege("stats_meta")?;
-                self.stats_meta_rows(leaf.extractor.as_deref())?
-            }
+            T::StatsMeta => self.stats_meta_rows(leaf.extractor.as_deref())?,
             T::StatsHealthy => self.stats_healthy_rows(leaf.extractor.as_deref())?,
             T::ColumnStatsUsage => self.column_stats_usage_rows()?,
             T::HistogramsInFlight => {
@@ -767,18 +757,9 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             // Go `fetchShowDistributionJobs`.
             T::DistributionJobs => crate::distribute::fetch_show_distribution_jobs(contents.distribution_job_id)?,
             T::StatsTopN => self.stats_topn_rows()?,
-            T::StatsBuckets => {
-                self.require_show_stats_privilege("stats_buckets")?;
-                self.stats_buckets_rows()?
-            }
-            T::StatsHistograms => {
-                self.require_show_stats_privilege("stats_histograms")?;
-                self.stats_histograms_rows()?
-            }
-            T::StatsLocked => {
-                self.require_show_stats_privilege("stats_table_locked")?;
-                self.stats_locked_rows()?
-            }
+            T::StatsBuckets => self.stats_buckets_rows()?,
+            T::StatsHistograms => self.stats_histograms_rows()?,
+            T::StatsLocked => self.stats_locked_rows()?,
             T::CreateUser => {
                 let spec = contents
                     .user
@@ -895,7 +876,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             .table_in(database, table_name)
             .map(|entry| match entry {
                 crate::TableEntry::Kv(table) if !table.name().is_empty() => table.name().to_owned(),
-                crate::TableEntry::View(view) => view.name.clone(),
+                crate::TableEntry::View(view) => view.read().name.original().to_owned(),
                 _ => table_name.to_owned(),
             })
         else {
@@ -950,7 +931,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 // body that no longer resolves fails the statement with its
                 // own error rather than with ErrViewInvalid.
                 let view = view.clone();
-                let columns = crate::view_column_list(&view, &database, catalog, &ctx)?;
+                let columns = crate::view_column_list(&view.read(), &database, catalog, &ctx)?;
                 return Ok(columns
                     .iter()
                     .filter(|(candidate, _)| admits(candidate))
@@ -1676,18 +1657,17 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                                 .gen_with_stack_by_args(&[(database.clone()).into()]),
                         ));
                     };
-                    Ok(database_rows(catalog, &name)?.into_iter().collect())
+                    Ok(database_rows(catalog, &mut ScheduleStates::new(), &name)?.into_iter().collect())
                 })
             }
             tidb_ast::ShowStmtType::PlacementForTable => {
                 let path = [show.db_name.clone(), show.table_name.clone().unwrap_or_default()];
                 let path = path.as_slice();
                 let (database, table_name) = self.placement_table_name(path)?;
-                self.require_show_create_privilege(&database, &table_name)?;
                 self.with_catalog_mut(|catalog| {
                     let (database, entry_name, entry) =
                         placement_table(catalog, &database, &table_name)?;
-                    table_rows(catalog, &database, entry, &entry_name)
+                    table_rows(catalog, &mut ScheduleStates::new(), &database, entry, &entry_name)
                         .map(|(own, _)| own.into_iter().collect())
                 })
             }
@@ -1696,7 +1676,6 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 let table = table.as_slice();
                 let partition = &show.partition;
                 let (database, table_name) = self.placement_table_name(table)?;
-                self.require_show_create_privilege(&database, &table_name)?;
                 self.with_catalog_mut(|catalog| {
                     let (database, entry_name, entry) =
                         placement_table(catalog, &database, &table_name)?;
@@ -1729,19 +1708,17 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                         .map(|reference| reference.read().clone());
                     let placement = crate::show_regions::get_policy_placement(catalog, policy.as_ref())?
                         .or(table_placement);
-                    Ok(placement
-                        .map(|placement| {
-                            row(
-                                format!(
-                                    "TABLE {database}.{entry_name} PARTITION {}",
-                                    definition.name
-                                ),
-                                &placement,
-                                PENDING,
-                            )
-                        })
-                        .into_iter()
-                        .collect())
+                    let Some(placement) = placement else {
+                        return Ok(Vec::new());
+                    };
+                    Ok(vec![row(
+                        format!(
+                            "TABLE {database}.{entry_name} PARTITION {}",
+                            definition.name
+                        ),
+                        &placement,
+                        fetch_schedule_state(&mut ScheduleStates::new(), definition.id)?,
+                    )])
                 })
             }
             // Go `fetchShowPlacementLabels`, whose restricted SQL fails with
@@ -1851,9 +1828,10 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 .collect();
             let mut names = catalog.database_names();
             names.sort();
+            let mut schedule_state = ScheduleStates::new();
             let mut databases = Vec::new();
             for name in &names {
-                databases.push((name.clone(), database_rows(catalog, name)?));
+                databases.push((name.clone(), database_rows(catalog, &mut schedule_state, name)?));
             }
             // The v2 infoschema walks its table btree downwards, so the
             // schemas come out by lower-cased name, last first.
@@ -1866,7 +1844,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     let Some(entry) = catalog.table_in(&database, &table_name) else {
                         continue;
                     };
-                    let (own, partitions) = table_rows(catalog, &database, entry, &table_name)?;
+                    let (own, partitions) = table_rows(catalog, &mut schedule_state, &database, entry, &table_name)?;
                     let rows: Vec<_> = own.into_iter().chain(partitions).collect();
                     if !rows.is_empty() {
                         sets.push(TableSet {

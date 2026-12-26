@@ -405,68 +405,11 @@ impl fmt::Display for KeyRanges {
             write!(
                 formatter,
                 "[{}, {}]",
-                GoQuotedBytes(range.start_key.as_bytes()),
-                GoQuotedBytes(range.end_key.as_bytes())
+                tidb_go_strconv::quote_bytes(range.start_key.as_bytes()),
+                tidb_go_strconv::quote_bytes(range.end_key.as_bytes())
             )?;
         }
         Ok(())
-    }
-}
-
-/// Formats byte keys in the quoted form used by Go's `%q` string verb.
-struct GoQuotedBytes<'a>(&'a [u8]);
-
-impl fmt::Display for GoQuotedBytes<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("\"")?;
-        let mut bytes = self.0;
-        while !bytes.is_empty() {
-            let valid_length = match std::str::from_utf8(bytes) {
-                Ok(valid) => valid.len(),
-                Err(error) => error.valid_up_to(),
-            };
-            if valid_length > 0 {
-                // `valid_length` is guaranteed to end on a UTF-8 boundary.
-                let valid = std::str::from_utf8(&bytes[..valid_length])
-                    .expect("validated UTF-8 prefix must decode");
-                for character in valid.chars() {
-                    write_go_quoted_character(formatter, character)?;
-                }
-                bytes = &bytes[valid_length..];
-                continue;
-            }
-
-            // Go's strconv quoting emits an invalid UTF-8 byte as `\xNN` and
-            // then resumes decoding at the following byte.
-            write!(formatter, "\\x{:02x}", bytes[0])?;
-            bytes = &bytes[1..];
-        }
-        formatter.write_str("\"")
-    }
-}
-
-fn write_go_quoted_character(formatter: &mut fmt::Formatter<'_>, character: char) -> fmt::Result {
-    match character {
-        '\x07' => formatter.write_str("\\a"),
-        '\x08' => formatter.write_str("\\b"),
-        '\x0c' => formatter.write_str("\\f"),
-        '\n' => formatter.write_str("\\n"),
-        '\r' => formatter.write_str("\\r"),
-        '\t' => formatter.write_str("\\t"),
-        '\x0b' => formatter.write_str("\\v"),
-        '\\' => formatter.write_str("\\\\"),
-        '\"' => formatter.write_str("\\\""),
-        ' '..='~' => write!(formatter, "{character}"),
-        character if tidb_go_strconv::is_print(character) => {
-            write!(formatter, "{character}")
-        }
-        character if character < ' ' || character == '\u{007f}' => {
-            write!(formatter, "\\x{:02x}", u32::from(character))
-        }
-        character if u32::from(character) <= 0xffff => {
-            write!(formatter, "\\u{:04x}", u32::from(character))
-        }
-        character => write!(formatter, "\\U{:08x}", u32::from(character)),
     }
 }
 

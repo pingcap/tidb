@@ -22,7 +22,7 @@ use chrono::Utc;
 use tidb_codec::encode_key;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_stats::histogram::{Bucket, Histogram};
-use tidb_stats::{CmsSketch, FmSketch, TopN, MAX_SKETCH_SIZE};
+use tidb_stats::{FmSketch, TopN, MAX_SKETCH_SIZE};
 use tidb_stats_handle_globalstats::{merge_partition_stats_item, GlobalStatsMergeError, PartitionStatsItem};
 use tidb_sqlkiller::{KillSignal, SqlKiller};
 
@@ -48,7 +48,6 @@ fn partition_item(fm_hashes: impl IntoIterator<Item = u64>) -> PartitionStatsIte
             }].into(),
             ..Default::default()
         },
-        cmsketch: None,
         topn: None,
         fm_sketch: Some(FmSketch::from_raw_parts(0, MAX_SKETCH_SIZE, fm_hashes)),
     }
@@ -111,39 +110,8 @@ fn source_empty_histograms_are_noop() {
         )
         .expect("empty histogram merge is a no-op");
         assert!(merged.histogram.is_none());
-        assert!(merged.cmsketch.is_none());
         assert!(merged.topn.is_none());
     }
-}
-
-#[test]
-fn source_cms_nil_order_matches_go_worker() {
-    let killer = SqlKiller::default();
-    let first = partition_item([1]);
-    let mut second = partition_item([2]);
-    let mut cms = CmsSketch::new(2, 8);
-    cms.insert_bytes_by_count(b"x", 5);
-    second.cmsketch = Some(cms);
-    let merge = || {
-        merge_partition_stats_item(
-            Some(&Utc),
-            100,
-            256,
-            20,
-            &FieldType::new(FieldTypeCode::Tiny),
-            false,
-            vec![first.clone(), second.clone()],
-            &killer,
-        )
-        .expect("global item merge succeeds")
-    };
-    assert_eq!(
-        merge()
-            .cmsketch
-            .expect("async worker adopts the later sketch")
-            .total_count(),
-        5
-    );
 }
 
 /// Go `MergePartTopNAndHistToGlobal` polls the statement killer on its

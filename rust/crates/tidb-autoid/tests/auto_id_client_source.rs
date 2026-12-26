@@ -130,9 +130,11 @@ impl Drop for Server {
 struct Leader {
     addresses: Mutex<Vec<String>>,
     lookups: AtomicUsize,
+    paths: Mutex<Vec<String>>,
 }
 impl AutoIdLeader for Leader {
-    fn leader(&self) -> Result<Option<String>, Error> {
+    fn leader(&self, path: &str) -> Result<Option<String>, Error> {
+        self.paths.lock().unwrap().push(path.to_owned());
         let index = self.lookups.fetch_add(1, Ordering::SeqCst);
         let addresses = self.addresses.lock().unwrap();
         Ok(addresses
@@ -141,12 +143,16 @@ impl AutoIdLeader for Leader {
     }
 }
 fn client(addresses: Vec<String>) -> (Arc<AutoIdClient>, Arc<Leader>) {
+    client_of_keyspace(addresses, u32::MAX)
+}
+fn client_of_keyspace(addresses: Vec<String>, keyspace_id: u32) -> (Arc<AutoIdClient>, Arc<Leader>) {
     let leader = Arc::new(Leader {
         addresses: Mutex::new(addresses),
         lookups: AtomicUsize::new(0),
+        paths: Mutex::default(),
     });
     (
-        Arc::new(AutoIdClient::new(leader.clone(), ClusterSecurity::plaintext()).unwrap()),
+        Arc::new(AutoIdClient::for_keyspace(leader.clone(), ClusterSecurity::plaintext(), keyspace_id).unwrap()),
         leader,
     )
 }
@@ -259,4 +265,17 @@ fn auto_id_owner_sql_kill_interrupts_service_discovery() {
         .sql_killer()
         .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
     assert!(worker.join().unwrap().is_err());
+}
+
+/// Go `ClientDiscover.GetClient`: the leader is looked up at
+/// `GetAutoIDServiceLeaderEtcdPath(keyspaceID)`. A keyspace's etcd client
+/// adds its namespace, which has no trailing slash, before the path.
+#[test]
+fn the_leader_is_looked_up_at_the_path_of_the_keyspace() {
+    let server = Server::start(Arc::default());
+    for (keyspace_id, path) in [(u32::MAX, "tidb/autoid/leader"), (5, "/tidb/autoid/leader")] {
+        let (client, leader) = client_of_keyspace(vec![server.address.clone()], keyspace_id);
+        SinglePointAlloc::new(client, 1, 2, false, keyspace_id).alloc(&call(), 1, 1, 1).unwrap();
+        assert_eq!(*leader.paths.lock().unwrap(), [path]);
+    }
 }

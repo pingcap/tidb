@@ -175,9 +175,6 @@ pub(super) fn table_size(info: &TableInfo, table: &crate::TableEntry) -> u64 {
             bytes += index.info.heap(&mut s);
         }
     }
-    if let crate::TableEntry::View(view) = table {
-        bytes += view.heap(&mut s);
-    }
     if let crate::TableEntry::Sequence(sequence) = table {
         bytes += sequence.name.capacity() + sequence.comment.capacity();
     }
@@ -188,5 +185,3 @@ impl<A: Heap, B: Heap> Heap for (A, B) {
         self.0.heap(s) + self.1.heap(s)
     }
 }
-fields!(crate::ViewDef; name, columns, select_sql, definer_user, definer_host, character_set_client,
-    collation_connection, algorithm, security, check_option);

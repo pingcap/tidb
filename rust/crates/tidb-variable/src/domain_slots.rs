@@ -30,6 +30,29 @@ pub type PdClientDynamicOption = Arc<dyn Fn(&str, &str) -> Result<(), VarError> 
 pub type LowResolutionTsoUpdateInterval = Arc<dyn Fn(Duration) -> Result<(), VarError> + Send + Sync>;
 
 static SET_PD_CLIENT_DYNAMIC_OPTION: RwLock<Option<PdClientDynamicOption>> = RwLock::new(None);
+/// Go `variable.SetStatsCacheCapacity`'s function type.
+pub type StatsCacheCapacity = Arc<dyn Fn(i64) + Send + Sync>;
+
+static SET_STATS_CACHE_CAPACITY: RwLock<Option<StatsCacheCapacity>> = RwLock::new(None);
+
+/// Go `variable.SetStatsCacheCapacity.Store(&do.setStatsCacheCapacity)`.
+pub fn set_stats_cache_capacity_func(set: StatsCacheCapacity) {
+    *SET_STATS_CACHE_CAPACITY
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(set);
+}
+
+/// Go `(*SetStatsCacheCapacity.Load())(v)`.
+pub fn stats_cache_capacity(capacity: i64) {
+    let set = SET_STATS_CACHE_CAPACITY
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(set) = set {
+        set(capacity);
+    }
+}
+
 static SET_LOW_RESOLUTION_TSO_UPDATE_INTERVAL: RwLock<Option<LowResolutionTsoUpdateInterval>> =
     RwLock::new(None);
 

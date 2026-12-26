@@ -120,18 +120,14 @@ pub struct ViewerState {
     /// The id the session's process-registry guard registered, absent when no
     /// server front end owns the session.
     pub own_process_id: Option<u64>,
-    /// The connection's user name.
-    pub process_user: String,
     /// The connection's current schema.
     pub current_db: String,
     /// The connection's status text.
     pub status: String,
     /// The connection's resource group.
     pub resource_group: String,
-    /// The login (`user@host`) and the authenticated account.
-    pub login_user: Option<String>,
-    /// The authenticated `(user, host)`.
-    pub auth_identity: Option<(String, String)>,
+    /// Go `SessionVars.User`.
+    pub user: Option<Arc<tidb_parser::auth::UserIdentity>>,
     /// `@@tidb_distsql_scan_concurrency`, the statement-summary history
     /// reader's worker count.
     pub scan_concurrency: usize,
@@ -186,6 +182,11 @@ pub struct ViewerState {
 }
 
 impl ViewerState {
+    /// Go `SessionVars.User.Username`, empty without a user.
+    fn login_username(&self) -> &str {
+        self.user.as_deref().map_or("", |user| user.username.as_str())
+    }
+
     /// Go `setDataForProcessList`: "If you have the PROCESS privilege, you
     /// can see all threads. Otherwise, you can see only your own threads";
     /// an internal session with no login user is not filtered at all.
@@ -196,8 +197,9 @@ impl ViewerState {
         if self.has_process {
             return rows;
         }
+        let login_username = self.login_username();
         rows.into_iter()
-            .filter(|row| row.user == self.process_user)
+            .filter(|row| row.user == login_username)
             .collect()
     }
 
@@ -208,7 +210,7 @@ impl ViewerState {
             Some(registry) => registry.snapshot(),
             None => vec![process::ProcessRow {
                 id: self.connection_id,
-                user: self.process_user.clone(),
+                user: self.login_username().to_owned(),
                 host: String::new(),
                 db: self.current_db.clone(),
                 command: "Query".to_owned(),
@@ -258,11 +260,7 @@ impl ViewerState {
         }
         let mut checker = crate::slow_query::SlowLogChecker {
             has_process_priv: self.has_process,
-            user: self
-                .login_user
-                .as_deref()
-                .map(|identity| identity.split_once('@').map_or(identity, |(user, _)| user))
-                .map(str::to_owned),
+            user: self.user.as_deref().map(|user| user.username.clone()),
             keyspace: self.keyspace.clone(),
             ..Default::default()
         };
@@ -294,8 +292,7 @@ impl ViewerState {
             },
             matches!(extractors, [extractor] if extractor.desc),
             concurrency,
-        )
-        .map_err(|error| DriverError::Mysql(crate::MysqlError::unknown(error)))?;
+        )?;
         Ok((read.rows, read.warnings, read.stats))
     }
 
@@ -323,27 +320,8 @@ impl ViewerState {
         digests: Option<&std::collections::HashSet<String>>,
         time_ranges: Vec<tidb_stmtsummary::v2::reader::StmtTimeRange>,
     ) -> Result<Vec<Vec<Datum>>, DriverError> {
-        use tidb_parser::auth::UserIdentity;
         let has_process = internal || self.has_process;
-        let user = self
-            .login_user
-            .as_deref()
-            .filter(|_| !internal)
-            .map(|login| {
-                let (username, hostname) = login.split_once('@').unwrap_or((login, ""));
-                let (auth_username, auth_hostname) = self
-                    .auth_identity
-                    .as_ref()
-                    .map_or(("", ""), |(user, host)| (user.as_str(), host.as_str()));
-                UserIdentity {
-                    username: username.to_owned(),
-                    hostname: hostname.to_owned(),
-                    current_user: false,
-                    auth_username: auth_username.to_owned(),
-                    auth_hostname: auth_hostname.to_owned(),
-                    auth_plugin: String::new(),
-                }
-            });
+        let user = self.user.as_deref().filter(|_| !internal).cloned();
         statement_summary_rows(
             table_name,
             columns,
@@ -480,6 +458,7 @@ impl MemTableRetriever for InstanceStateRetriever {
                 &jobs,
                 &self.viewer.visibility,
                 catalog,
+                &ctx.location(),
             ));
         }
         if table.go_lower_eq("ANALYZE_STATUS") {
@@ -606,7 +585,7 @@ impl MemTableRetriever for InstanceStateRetriever {
             return set_data_for_client_errors_summary(
                 table,
                 self.viewer.has_process,
-                self.viewer.login_user.as_deref(),
+                self.viewer.user.as_deref().map(|user| user.username.as_str()),
                 self.viewer.keyspace.as_deref().unwrap_or_default(),
             );
         }
@@ -877,7 +856,7 @@ pub fn memory_ops_history_rows(keyspace: Option<&str>) -> Vec<Vec<tidb_datatype:
 pub fn set_data_for_client_errors_summary(
     table_name: &str,
     has_process: bool,
-    login_user: Option<&str>,
+    login_username: Option<&str>,
     keyspace: &str,
 ) -> Result<Vec<Vec<tidb_datatype::Datum>>, DriverError> {
     use chrono::{DateTime, Local};
@@ -950,8 +929,6 @@ pub fn set_data_for_client_errors_summary(
             append_scoped(&mut rows, &host, stats);
         }
     } else {
-        let login_username = login_user
-            .and_then(|identity| identity.split_once('@').map(|(user, _)| user));
         for (user, stats) in infoschema::user_stats(keyspace) {
             if !has_process && login_username.is_some_and(|login| login != user) {
                 continue;

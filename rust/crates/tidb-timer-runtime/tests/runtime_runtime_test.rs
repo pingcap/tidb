@@ -704,9 +704,9 @@ fn test_full_refresh_timers() {
     t6_new.version += 1;
 
     mock_core.on_list.once(Outcome::Err("mockErr"));
-    assert_eq!(runtime.full_refresh_timer_counter().val(), 0);
+    assert_eq!(runtime.full_refresh_timer_counter().get() as u64, 0);
     runtime.full_refresh_timers();
-    assert_eq!(runtime.full_refresh_timer_counter().val(), 1);
+    assert_eq!(runtime.full_refresh_timer_counter().get() as u64, 1);
     assert_eq!(runtime.cache().items.len(), 7);
 
     mock_core.on_list.once(Outcome::Ok(vec![
@@ -717,7 +717,7 @@ fn test_full_refresh_timers() {
         t6_new.clone_record(),
     ]));
     runtime.full_refresh_timers();
-    assert_eq!(runtime.full_refresh_timer_counter().val(), 2);
+    assert_eq!(runtime.full_refresh_timer_counter().get() as u64, 2);
     mock_core.assert_expectations();
 
     let cache = runtime.cache();
@@ -810,7 +810,7 @@ fn test_batch_handler_watch_responses() {
         t10.clone_record(),
     ]));
 
-    assert_eq!(runtime.partial_refresh_timer_counter().val(), 0);
+    assert_eq!(runtime.partial_refresh_timer_counter().get() as u64, 0);
     runtime.batch_handle_watch_responses(&[
         WatchTimerResponse {
             events: vec![
@@ -837,7 +837,7 @@ fn test_batch_handler_watch_responses() {
             ],
         },
     ]);
-    assert_eq!(runtime.partial_refresh_timer_counter().val(), 1);
+    assert_eq!(runtime.partial_refresh_timer_counter().get() as u64, 1);
     mock_core.assert_expectations();
 
     let conds = mock_core.list_conds.lock().unwrap();

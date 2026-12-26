@@ -213,6 +213,7 @@ mod check_index_range;
 mod admin_index_exec;
 #[cfg(test)]
 mod tests_passwordtest_source;
+pub mod traffic;
 pub mod union_scan;
 pub mod view;
 
@@ -239,10 +240,11 @@ pub use driver::{
     run_update_in, run_update_on, run_update_stmt, run_update_stmt_with_physical,
     ImportSelectSource, SelectMeta,
 };
-use tidb_infoschema::{SessionExtendedInfoSchema, TableEntry, ViewDef};
+use tidb_infoschema::{SessionExtendedInfoSchema, TableEntry};
 use tidb_driver_error::DriverError;
 use tidb_terror::MysqlError;
 use tidb_driver_error::ExecError;
+pub use foreign_key::update_fk_check_lock_stats;
 pub use explain::{brief_binary_plan, calculate_plan_digest, gen_brief_plan, record_relevant_opt_vars_and_fixes, AnalyzedWrite, explain_analyze_delete_stmt, explain_analyze_insert_stmt, explain_connection_brief_plan, explain_connection_plan, query_plan_cost, explain_analyze_physical_plan, explain_analyze_select_stmt, explain_analyze_set_opr_stmt, explain_analyze_update_stmt, explain_delete_stmt, explain_insert_stmt, explain_mview_complete_delta_apply, explain_mview_delta_merge, explain_physical_plan, explain_select_stmt, explain_set_opr_stmt, explain_update_stmt, process_plan_info};
 use tidb_sessionctx::explain_format::ExplainFormat;
 pub use kv_table::{KvTableReader, RowDecodeContextExt};

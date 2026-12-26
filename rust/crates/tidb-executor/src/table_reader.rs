@@ -28,10 +28,6 @@ use std::sync::Arc;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::FieldType;
 use tidb_distsql::select_response::SelectResponseIter;
-use tidb_distsql::{
-    ExecutorKind, ExecutorShape,
-    RequestEnvelope,
-};
 use tidb_driver_error::ExecError;
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_expr::schema::Schema;
@@ -168,27 +164,6 @@ mod paging_size_bytes_tests {
     }
 }
 
-/// The executor shapes `RequestBuilder.SetDAGRequest` reads off the DAG.
-pub(crate) fn executor_shapes(dag: &tipb::DagRequest) -> RequestEnvelope {
-    RequestEnvelope::new(
-        dag.executors
-            .iter()
-            .map(|executor| {
-                match executor.tp.and_then(|tp| tipb::ExecType::try_from(tp).ok()) {
-                    Some(tipb::ExecType::TypeTableScan) => {
-                        ExecutorShape::new(ExecutorKind::TableScan)
-                    }
-                    Some(tipb::ExecType::TypeLimit) => ExecutorShape::limit(
-                        executor.limit.as_ref().and_then(|limit| limit.limit).unwrap_or(0),
-                        None,
-                    ),
-                    _ => ExecutorShape::new(ExecutorKind::Other),
-                }
-            })
-            .collect(),
-    )
-}
-
 /// The `kv.TiDB` store's request facts of a [`TableReaderExecutor`].
 struct TiDbStoreTarget {
     /// Go `buildTableReader`'s `dagReq.User`.
@@ -213,20 +188,15 @@ pub struct TiDbStoreReader {
     pub ddl_owner_server_id: Option<Arc<dyn Fn() -> Result<u64, String> + Send + Sync>>,
 }
 
-/// Go `kvRangeBuilderFromRangeAndPartition`'s `TableHandleRangesToKVRanges`
-/// for one physical table.
-fn table_handle_ranges_to_kv_ranges(
+/// Go `kvRangeBuilderFromRangeAndPartition`'s ranges of one physical table.
+fn physical_table_kv_ranges(
     time_zone: &tidb_datatype::SessionTimeZone,
     tid: i64,
     is_common_handle: bool,
     ranges: &[tidb_ranger::types::Range],
 ) -> Result<Vec<tidb_kv::KeyRange>, ExecError> {
-    let ranges = if is_common_handle {
-        tidb_distsql::common_handle_ranges_to_kv_ranges(Some(time_zone), tid, ranges)
-    } else {
-        tidb_distsql::table_ranges_to_kv_ranges(tid, ranges)
-    };
-    ranges.map_err(|error| ExecError::Internal(format!("{error:?}").into()))
+    tidb_distsql::table_handle_ranges_to_kv_ranges(Some(time_zone), tid, is_common_handle, ranges)
+        .map_err(|error| ExecError::Internal(format!("{error:?}").into()))
 }
 
 /// Go `TableReaderExecutor` over the `kv.TiKV` store, or over the
@@ -484,7 +454,7 @@ impl TableReaderExecutor {
     ) -> Result<Option<Self>, ExecError> {
         let table_plan = v
             .table_plan
-            .as_deref()
+            .as_ref()
             .ok_or_else(|| ExecError::Internal("the table reader has no plan".into()))?;
         let mut reader = Self::over_plan_with_memo(
             meta,
@@ -955,7 +925,7 @@ impl TableReaderExecutor {
         let partitions = self.partitions.as_deref().unwrap_or_default();
         let mut kv_reqs = Vec::with_capacity(partitions.len());
         for &pid in partitions {
-            let key_ranges = table_handle_ranges_to_kv_ranges(zone, pid, self.is_common_handle, ranges)?;
+            let key_ranges = physical_table_kv_ranges(zone, pid, self.is_common_handle, ranges)?;
             let mut dag = dag.request.clone();
             update_executor_table_id(&mut dag, &[pid])?;
             kv_reqs.push(KvReq { dag: dag.into(), key_ranges, key_range_hints: Vec::new(), partition_id_and_ranges: Vec::new() });
@@ -975,7 +945,7 @@ impl TableReaderExecutor {
         let pids = self.partitions.clone().unwrap_or_default();
         let mut partition_id_and_ranges = Vec::with_capacity(pids.len());
         for &pid in &pids {
-            let key_ranges = table_handle_ranges_to_kv_ranges(zone, pid, self.is_common_handle, ranges)?;
+            let key_ranges = physical_table_kv_ranges(zone, pid, self.is_common_handle, ranges)?;
             partition_id_and_ranges.push(tidb_kv::PartitionIdAndRanges { id: pid, key_ranges });
         }
         let mut dag = dag.request.clone();
@@ -994,7 +964,7 @@ impl TableReaderExecutor {
         let zone = &statement.time_zone;
         let mut key_ranges = Vec::new();
         for &pid in self.partitions.as_deref().unwrap_or(std::slice::from_ref(&self.physical_table_id)) {
-            key_ranges.extend(table_handle_ranges_to_kv_ranges(zone, pid, self.is_common_handle, ranges)?);
+            key_ranges.extend(physical_table_kv_ranges(zone, pid, self.is_common_handle, ranges)?);
         }
         Ok(KvReq { dag: TableReadDag::Prepared(&dag.encoded), key_ranges, key_range_hints: Vec::new(), partition_id_and_ranges: Vec::new() })
     }
@@ -1082,14 +1052,9 @@ impl Executor for TableReaderExecutor {
         self.kv_ranges = None;
         self.results.clear();
         self.cur = 0;
-        // Go `corColInAccess`: the ranges rebuilt over the outer row, and
-        // `groupedRanges` with them when it was set.
         if let Some(rebuild) = &self.range_rebuild {
-            let ranges = rebuild().map_err(|error| ExecError::Internal(format!("{error:?}").into()))?;
-            self.grouped_ranges =
-                tidb_planner::find_best_task::match_property::group_ranges_by_cols(&ranges, &self.group_by_col_idxs, &[])
-                    .map_err(|error| ExecError::Internal(error.into()))?;
-            self.ranges = ranges.into();
+            let (ranges, grouped_ranges) = crate::access_path::rebuild_ranges(rebuild, &self.group_by_col_idxs, &[])?;
+            (self.ranges, self.grouped_ranges) = (ranges.into(), grouped_ranges);
         }
         // To make the code more clean, we use a unified `groupedRanges` to
         // represent the ranges to be read, no matter whether they are from
@@ -1169,14 +1134,15 @@ impl Executor for TableReaderExecutor {
             }
             let rows = req.num_rows() as u64;
             tidb_kv::storage::note_storage_op(|ops| ops.cop_rows += rows);
-            return crate::mpp_gather::fill_virtual_column_value(
-                &self.ctx,
-                self.meta.schema(),
-                &self.columns,
-                &self.virtual_column_index,
+            tidb_table::generated_column::fill_virtual_column_value(
                 &self.virtual_column_ret_field_types,
+                &self.virtual_column_index,
+                &self.meta.schema().columns,
+                |offset| &self.columns[offset],
+                &self.ctx,
                 req,
-            );
+            )?;
+            return Ok(());
         }
         Ok(())
     }
@@ -1276,13 +1242,13 @@ mod reader_plan_memo_tests {
     #[test]
     fn a_reader_plan_computes_its_net_size_once_per_setting() {
         let scan = PhysicalPlan::TableScan(PlanBox::new(PhysicalTableScan::default()));
-        let reader = PhysicalTableReader { table_plan: Some(Box::new(scan.clone())), ..Default::default() };
+        let reader = PhysicalTableReader { table_plan: Some(scan.clone()), ..Default::default() };
         let memo = ReaderPlanMemo::of(&reader);
         assert!(std::sync::Arc::ptr_eq(&memo, &ReaderPlanMemo::of(&reader.clone())));
         for chunk_rpc in [false, true] {
             assert_eq!(memo.net_data_size(&scan, chunk_rpc), scan.cop_net_data_size(false, chunk_rpc));
         }
-        let fresh = PhysicalTableReader { table_plan: Some(Box::new(scan)), ..Default::default() };
+        let fresh = PhysicalTableReader { table_plan: Some(scan), ..Default::default() };
         assert!(!std::sync::Arc::ptr_eq(&memo, &ReaderPlanMemo::of(&fresh)));
     }
 
@@ -1293,7 +1259,7 @@ mod reader_plan_memo_tests {
         use std::sync::Arc;
         use tidb_kv::store_type::StoreType;
         let mut scan = PhysicalTableScan::default();
-        scan.columns = vec![tidb_model::GoShared::new(tidb_model::ColumnInfo::default())];
+        scan.columns = vec![tidb_model::GoShared::new(tidb_model::ColumnInfo::default())].into();
         let columns = scan.columns.clone();
         let plan = PhysicalPlan::TableScan(PlanBox::new(scan));
         let memo = ReaderPlanMemo::default();

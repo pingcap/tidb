@@ -61,7 +61,7 @@ pub(super) fn eval(
         .expect("date arithmetic type")
         .eval_type();
     let Some(unit) = crate::arg_eval_type::eval_string(&unit)? else {
-        crate::chunk_executor::allocate(target, input.num_rows(), result);
+        result.allocate_for_eval_type(target, input.num_rows());
         for row in 0..input.num_rows() {
             vec_eval::put(result, row, target, &Datum::Null)?;
         }
@@ -114,7 +114,7 @@ pub(super) fn eval(
     if reuse {
         // Go `vecGetDateFromDatetime` / the duration kernel: `result.Resize
         // {Time,GoDuration}(n, false)` before the date column is copied in.
-        crate::chunk_executor::allocate(domain, input.num_rows(), result);
+        result.allocate_for_eval_type(domain, input.num_rows());
     }
     vec_eval::eval_into(
         &function.args[0],
@@ -124,7 +124,7 @@ pub(super) fn eval(
         if reuse { &mut *result } else { &mut dates },
     )?;
     if !reuse {
-        crate::chunk_executor::allocate(target, input.num_rows(), result);
+        result.allocate_for_eval_type(target, input.num_rows());
     }
     // Date parsing is a complete column step before any date arithmetic.
     let mut parsed = Vec::with_capacity(input.num_rows());
@@ -157,7 +157,7 @@ fn datetime_integer(
     result: &mut Column,
 ) -> Result<(), EvalError> {
     let amounts = vec_eval::read_argument(&function.args[1], EvalType::Int, ctx, input)?;
-    crate::chunk_executor::allocate(domain, input.num_rows(), result);
+    result.allocate_for_eval_type(domain, input.num_rows());
     vec_eval::eval_into(&function.args[0], domain, ctx, input, result)?;
     let amounts = amounts.cells();
     let clock = tidb_datatype::is_clock_unit(unit);
@@ -322,11 +322,18 @@ fn date(unit: &str, value: Datum, ctx: &dyn Columns) -> Result<Datum, EvalError>
                     let integer = text.split('.').next().unwrap_or("");
                     match integer.parse() {
                         Ok(integer) => wrong_number(integer),
-                        Err(_) => tidb_datatype::types_errors::wrong_value_text("time", integer),
+                        // Go `ParseTimeFromDecimal` returns the error of
+                        // `MyDecimal.ToInt` as it is.
+                        Err(_) => {
+                            return Err(crate::constant::constant_decimal_error(
+                                tidb_datatype::DecimalError::Overflow,
+                            ))
+                        }
                     }
                 }
                 _ => {
                     let text = crate::arg_eval_type::eval_string(&value)?.expect("date string");
+                    crate::cast::report_datetime_truncation(&text, false, ctx);
                     tidb_datatype::parse_time_error_text(
                         &text,
                         TimeType::DateTime,

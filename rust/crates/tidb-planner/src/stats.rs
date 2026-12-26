@@ -26,13 +26,14 @@ mod derive_stats_tests;
 
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
-use tidb_planner_cardinality::derive_stats::StatsInfoScale;
+use tidb_planner_cardinality::derive_stats::{ScaleByExpectCnt, StatsInfoScale};
 use tidb_planner_core_base::PlanError;
 use tidb_planner_property::stats_info::StatsInfo;
 
 use tidb_planner_core_operator_logicalop::data_source::DataSource;
 use tidb_planner_core_operator_logicalop::rewrite::{DataSourceStatsDeriver, DeriveStatsEnv};
 
+#[cfg(test)]
 pub(crate) fn analyzed_filter_selectivity(
     table_stats: &StatsInfo,
     conditions: &[Expression],
@@ -44,6 +45,7 @@ pub(crate) fn analyzed_filter_selectivity(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn analyzed_filter_selectivity_with_options(
     table_stats: &StatsInfo,
     conditions: &[Expression],
@@ -55,6 +57,18 @@ pub(crate) fn analyzed_filter_selectivity_with_options(
         options,
         &tidb_ranger::points::evaluate_static,
     )
+}
+
+/// Go `derivePathStatsAndTryHeuristics`' `path.IsSingleScan`: a table path
+/// always reads once, an index path when it covers what `source` reads.
+fn is_single_scan(source: &DataSource, position: usize, opt_prefix_index_single_scan: bool) -> bool {
+    source.all_possible_access_paths[position].index_info().is_none_or(|index| {
+        tidb_planner_core_operator_logicalop::data_source::index_path_is_single_scan(
+            source,
+            index,
+            opt_prefix_index_single_scan,
+        )
+    })
 }
 
 pub(crate) fn analyzed_filter_selectivity_in(
@@ -164,17 +178,7 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
                         .iter()
                         .enumerate()
                         .filter(|(_, path)| path.is_single_scan.is_none())
-                        .filter_map(|(position, path)| {
-                            let index = path.index_info()?;
-                            Some((
-                                position,
-                                tidb_planner_core_operator_logicalop::data_source::index_path_is_single_scan(
-                                    op,
-                                    index,
-                                    env.opt_prefix_index_single_scan,
-                                ),
-                            ))
-                        })
+                        .map(|(position, _)| (position, is_single_scan(op, position, env.opt_prefix_index_single_scan)))
                         .collect::<Vec<_>>();
                     for (position, single_scan) in missing {
                         op.all_possible_access_paths[position].is_single_scan = Some(single_scan);
@@ -264,15 +268,8 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
                     // with the first stats profile. Join reorder can derive
                     // this before the final column-pruning pass.
                     for position in 0..op.all_possible_access_paths.len() {
-                        let path = &op.all_possible_access_paths[position];
-                        let is_single_scan = path.index_info().map(|index| {
-                            tidb_planner_core_operator_logicalop::data_source::index_path_is_single_scan(
-                                op,
-                                index,
-                                env.opt_prefix_index_single_scan,
-                            )
-                        });
-                        op.all_possible_access_paths[position].is_single_scan = is_single_scan;
+                        op.all_possible_access_paths[position].is_single_scan =
+                            Some(is_single_scan(op, position, env.opt_prefix_index_single_scan));
                     }
                     op.base.base.set_stats(Some(stats.clone()));
                     Ok((stats, op.all_conds.is_empty()))
@@ -336,13 +333,13 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
                         if stats.row_count() > max_rows {
                             let scaled =
                                 table_stats.scale_by_expect_cnt(max_rows, env.scale_ndv_skew_ratio);
-                            op.base.base.set_stats(Some(scaled.clone()));
-                            *stats = scaled;
+                            op.base.base.set_stats_shared(Some(scaled.clone()));
+                            *stats = scaled.into_inner();
                         }
                     }
                     let (min_selectivity, index_force) = get_general_attributes_from_paths(
                         op.possible_paths().into_iter().flatten(),
-                        op.table_stats.as_ref().map_or(0.0, StatsInfo::row_count),
+                        op.table_stats.as_deref().map_or(0.0, StatsInfo::row_count),
                     );
                     op.access_path_min_selectivity = min_selectivity;
                     if index_force {
@@ -389,17 +386,6 @@ fn get_general_attributes_from_paths<'p>(
         index_force |= path.forced;
     }
     (min_selectivity, index_force)
-}
-
-/// Go `AccessPath.OnlyPointRange`.
-fn only_point_range(path: &tidb_planner_util::path::AccessPath) -> bool {
-    if path.is_int_handle_path {
-        return path.ranges.iter().all(tidb_ranger::Range::is_point_nullable);
-    }
-    let columns = path.index.as_ref().map_or(0, |index| index.read().columns.len());
-    path.ranges
-        .iter()
-        .all(|range| range.is_point_non_nullable() && range.high_val.len() == columns)
 }
 
 /// Go `derivePathStatsAndTryHeuristics` (`stats.go`): derives each path's
@@ -456,14 +442,18 @@ fn derive_path_stats_and_try_heuristics(
                 )
             })
         };
-        // step3: the heuristic rules, the TiFlash path's point range
-        // included.
+        // step3: the heuristic rules. An explicit locking read filters the
+        // engines only at physical planning, so a TiFlash path must not prune
+        // the TiKV point lookup before then.
         let path = &ds.all_possible_access_paths[position];
+        if path.is_tiflash_path() && ds.is_for_update_read && env.eval_context.txn_is_explicit() {
+            continue;
+        }
         if path.ranges.is_empty() {
             selected = Some((position, single_scan));
             break;
         }
-        if only_point_range(path) {
+        if path.only_point_range(ds.table_info.as_ref().expect("a data source reads a table")) {
             if path.is_table_path() || path.index.as_ref().is_some_and(|index| index.read().unique) {
                 if single_scan {
                     selected = Some((position, single_scan));

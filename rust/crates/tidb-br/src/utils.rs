@@ -17,6 +17,7 @@
 //! and telemetry reads.
 
 pub mod backoff;
+pub(crate) mod descriptor;
 pub mod error_handling;
 pub mod filter;
 pub mod key;

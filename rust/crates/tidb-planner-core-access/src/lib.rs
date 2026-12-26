@@ -20,30 +20,42 @@ use tidb_jemalloc as _;
 
 use std::fmt;
 
+use tidb_ast::Name;
 use tidb_proto::tipb;
 use tipb::access_object::AccessObject as PbAccessObjectKind;
+
+/// Appends Go `strings.Join(names, separator)`.
+fn push_joined(names: &[Name], separator: &str, output: &mut String) {
+    for (index, name) in names.iter().enumerate() {
+        if index > 0 {
+            output.push_str(separator);
+        }
+        output.push_str(name);
+    }
+}
 
 /// Go `ScanAccessObject`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ScanAccessObject {
     /// Database name.
-    pub database: String,
+    pub database: Name,
     /// Table name.
-    pub table: String,
+    pub table: Name,
     /// Accessed indexes.
     pub indexes: Vec<IndexAccess>,
     /// Accessed static partitions.
-    pub partitions: Vec<String>,
+    pub partitions: Vec<Name>,
 }
 
 impl ScanAccessObject {
     /// Go `NormalizedString`.
     pub fn normalized_string(&self) -> String {
-        self.render(true)
+        let mut output = String::new();
+        self.render(true, &mut output);
+        output
     }
 
-    fn render(&self, normalized: bool) -> String {
-        let mut output = String::new();
+    fn render(&self, normalized: bool, output: &mut String) {
         if !self.table.is_empty() {
             output.push_str("table:");
             output.push_str(&self.table);
@@ -53,7 +65,7 @@ impl ScanAccessObject {
             if normalized {
                 output.push('?');
             } else {
-                output.push_str(&self.partitions.join(","));
+                push_joined(&self.partitions, ",", output);
             }
         }
         for index in &self.indexes {
@@ -64,25 +76,26 @@ impl ScanAccessObject {
             }
             output.push_str(&index.name);
             output.push('(');
-            output.push_str(&index.cols.join(", "));
+            push_joined(&index.cols, ", ", output);
             output.push(')');
         }
-        output
     }
 
     fn to_pb(&self) -> tipb::ScanAccessObject {
         tipb::ScanAccessObject {
-            database: self.database.clone(),
-            table: self.table.clone(),
+            database: self.database.to_string(),
+            table: self.table.to_string(),
             indexes: self.indexes.iter().map(IndexAccess::to_pb).collect(),
-            partitions: self.partitions.clone(),
+            partitions: self.partitions.iter().map(Name::to_string).collect(),
         }
     }
 }
 
 impl fmt::Display for ScanAccessObject {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.render(false))
+        let mut output = String::new();
+        self.render(false, &mut output);
+        formatter.write_str(&output)
     }
 }
 
@@ -90,9 +103,9 @@ impl fmt::Display for ScanAccessObject {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct IndexAccess {
     /// Index name.
-    pub name: String,
+    pub name: Name,
     /// Index column names.
-    pub cols: Vec<String>,
+    pub cols: Vec<Name>,
     /// Whether this is the clustered primary index.
     pub is_clustered_index: bool,
 }
@@ -101,8 +114,8 @@ impl IndexAccess {
     /// Go `ToPB` for a non-nil receiver.
     pub fn to_pb(&self) -> tipb::IndexAccess {
         tipb::IndexAccess {
-            name: self.name.clone(),
-            cols: self.cols.clone(),
+            name: self.name.to_string(),
+            cols: self.cols.iter().map(Name::to_string).collect(),
             is_clustered_index: self.is_clustered_index,
         }
     }
@@ -203,6 +216,15 @@ impl AccessObject {
         }
     }
 
+    /// Appends [`Self::normalized_string`] to `output`.
+    pub fn append_normalized(&self, output: &mut String) {
+        match self {
+            Self::Scan(object) => object.render(true, output),
+            Self::Other(object) => output.push_str(&object.0),
+            Self::DynamicPartitions(object) => output.push_str(&object.normalized_string()),
+        }
+    }
+
     /// Calls the source implementor's `SetIntoPB`.
     pub fn set_into_pb(&self, operator: &mut tipb::ExplainOperator) {
         let access_object = match self {
@@ -257,21 +279,21 @@ mod tests {
     #[test]
     fn scan_strings_and_pb_match_go() {
         let object = ScanAccessObject {
-            database: "test".to_owned(),
-            table: "t".to_owned(),
+            database: "test".into(),
+            table: "t".into(),
             indexes: vec![
                 IndexAccess {
-                    name: "idx".to_owned(),
-                    cols: vec!["a".to_owned(), "b".to_owned()],
+                    name: "idx".into(),
+                    cols: vec!["a".into(), "b".into()],
                     is_clustered_index: false,
                 },
                 IndexAccess {
-                    name: "PRIMARY".to_owned(),
-                    cols: vec!["a".to_owned()],
+                    name: "PRIMARY".into(),
+                    cols: vec!["a".into()],
                     is_clustered_index: true,
                 },
             ],
-            partitions: vec!["p0".to_owned(), "p1".to_owned()],
+            partitions: vec!["p0".into(), "p1".into()],
         };
         assert_eq!(
             object.to_string(),

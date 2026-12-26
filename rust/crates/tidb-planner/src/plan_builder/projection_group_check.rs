@@ -47,7 +47,7 @@ pub(super) fn check(
     let closure = fds.closure_of_strict(&fds.group_by_cols);
     for (offset, expr) in projection.exprs.iter().take(fields.len()).enumerate() {
         let in_order_by = order_by_range.is_some_and(|(from, to)| (from..to).contains(&offset));
-        if ungrouped && in_order_by {
+        if fields[offset].auxiliary_col_in_agg || (ungrouped && in_order_by) {
             continue;
         }
         let item = match expr {

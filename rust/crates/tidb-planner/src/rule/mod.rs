@@ -526,7 +526,7 @@ fn run_rule_list(
     rule_flags: &[u64; 34],
     interactions: bool,
 ) -> Result<OptimizeOutcome, (LogicalPlan, PlanError)> {
-    let mut applied = Vec::new();
+    let mut applied = Vec::with_capacity(flag.count_ones() as usize);
     let mut skipped = Vec::new();
     let mut again: Vec<RuleId> = Vec::new();
 

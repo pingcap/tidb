@@ -21,7 +21,7 @@ use tidb_infoschema::TableEntry;
 /// `dom.InfoSchema().TableByName` reads it.
 fn view_columns(tk: &TestKit, db: &str, name: &str) -> Vec<String> {
     match tk.get_table_by_name(db, name) {
-        TableEntry::View(view) => view.columns.iter().map(|(name, _)| name.clone()).collect(),
+        view @ TableEntry::View(_) => view.columns().map(|(name, _)| name).collect(),
         other => panic!("expected a view, got {other:?}"),
     }
 }

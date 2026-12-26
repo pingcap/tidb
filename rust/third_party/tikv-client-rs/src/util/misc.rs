@@ -22,6 +22,26 @@ pub struct GcTimeParseError {
     value: String,
 }
 
+/// Go `Time.Format(time.RFC3339Nano)`: trailing fractional zeros are trimmed
+/// and a zero offset is written as `Z`.
+pub(crate) fn format_rfc3339_nano(time: &DateTime<FixedOffset>) -> String {
+    let mut out = time.format("%Y-%m-%dT%H:%M:%S").to_string();
+    let nanos = time.timestamp_subsec_nanos() % 1_000_000_000;
+    if nanos != 0 {
+        out.push('.');
+        out.push_str(format!("{nanos:09}").trim_end_matches('0'));
+    }
+    let offset = time.offset().local_minus_utc();
+    if offset == 0 {
+        out.push('Z');
+    } else {
+        let sign = if offset < 0 { '-' } else { '+' };
+        let minutes = offset.abs() / 60;
+        out.push_str(&format!("{sign}{:02}:{:02}", minutes / 60, minutes % 60));
+    }
+    out
+}
+
 /// Parse the persisted GC timestamp, accepting one legacy trailing zone token.
 pub fn compatible_parse_gc_time(value: &str) -> Result<DateTime<FixedOffset>, GcTimeParseError> {
     fn parse(value: &str) -> Option<DateTime<FixedOffset>> {

@@ -337,7 +337,7 @@ fn statement_ru_unused_probe(
             if let Some(tasks) = statement_ru_table_task_count(stats, i64::from(parent.origin.id())) {
                 return tasks == 0;
             }
-            let (Some(index_plan), Some(table_plan)) = (reader.index_plan.as_deref(), reader.table_plan.as_deref()) else {
+            let (Some(index_plan), Some(table_plan)) = (reader.index_plan.as_ref(), reader.table_plan.as_ref()) else {
                 return false;
             };
             let build = stats.get_cop_rows_snapshot(i64::from(index_plan.id()));
@@ -517,7 +517,7 @@ fn calculate_statement_ru_plan_child_first(
             } else {
                 // A TableReader contributes its single TiKV table
                 // request's scan evidence once.
-                let Some(table_plan) = reader.table_plan.as_deref() else {
+                let Some(table_plan) = reader.table_plan.as_ref() else {
                     return operator_state(Unsupported);
                 };
                 if !operator.is_root
@@ -534,7 +534,7 @@ fn calculate_statement_ru_plan_child_first(
             }
         }
         FlatOrigin::Plan(PhysicalPlan::IndexReader(reader)) => {
-            let Some(index_plan) = reader.index_plan.as_deref() else {
+            let Some(index_plan) = reader.index_plan.as_ref() else {
                 return operator_state(Unsupported);
             };
             if !operator.is_root || operator.children_idx.len() != 1 {
@@ -549,7 +549,7 @@ fn calculate_statement_ru_plan_child_first(
         FlatOrigin::Plan(PhysicalPlan::IndexLookUpReader(reader)) => {
             // Distinct index/build and table/probe requests, each collected
             // once at this boundary.
-            let (Some(index_plan), Some(table_plan)) = (reader.index_plan.as_deref(), reader.table_plan.as_deref()) else {
+            let (Some(index_plan), Some(table_plan)) = (reader.index_plan.as_ref(), reader.table_plan.as_ref()) else {
                 return operator_state(Unsupported);
             };
             if !operator.is_root
@@ -579,7 +579,7 @@ fn calculate_statement_ru_plan_child_first(
         FlatOrigin::Plan(PhysicalPlan::IndexMergeReader(reader)) => {
             // Child subtree RU plus the weighted partial and table scan
             // bytes; TiDB handle union/intersection has no separate charge.
-            let Some(table_plan) = reader.table_plan.as_deref() else {
+            let Some(table_plan) = reader.table_plan.as_ref() else {
                 return operator_state(Unsupported);
             };
             if !operator.is_root {
@@ -1404,6 +1404,8 @@ pub struct StatementRuFinish<'a> {
     pub read_only_or_select: bool,
     /// Go `SessionVars.ConnectionID`.
     pub connection_id: u64,
+    /// Go `owner.ttlJobAtInstall`: the RU also counts as a TTL job's.
+    pub ttl_job: bool,
 }
 
 /// Go `classifyStatementRUPlan` over the executed plan and the statement's
@@ -1515,6 +1517,7 @@ pub fn finish_statement_ru(finish: &StatementRuFinish<'_>) -> f64 {
         }
         return 0.0;
     }
+    finalized.ttl_job = finish.ttl_job;
     crate::statement_ru_result::publish_statement_ru_finalized_snapshot(None, finish.connection_id, &finalized);
     finalized.result.total_ru
 }

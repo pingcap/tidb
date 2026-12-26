@@ -587,13 +587,19 @@ fn the_like_fallback_reads_the_search_string_the_rewriter_folded() {
     let mut session = articles_session();
     for (sql, want) in [
         ("select id from articles where match(title) against(concat('My','SQL'))", &[&["1"][..], &["2"]][..]),
-        ("select id from articles where match(title) against(@p)", &[&["3"]]),
-        ("select id from articles where match(title) against(concat(@p,'gre'))", &[&["3"]]),
         ("select id from articles where match(title) against(lower('POST'))", &[&["3"]]),
-        ("select id from articles where match(title) against(@n)", &[]),
-        ("select id from articles where match(title) against(@undefined)", &[]),
     ] {
         assert_eq!(sorted(&mut session, sql), rows(want), "{sql}");
+    }
+    // Go runs no alternative round over a user variable (8c2eb8b4f8), so an
+    // unindexed MATCH that reads one has no plan.
+    for sql in [
+        "select id from articles where match(title) against(@p)",
+        "select id from articles where match(title) against(concat(@p,'gre'))",
+        "select id from articles where match(title) against(@n)",
+        "select id from articles where match(title) against(@undefined)",
+    ] {
+        assert_eq!(error_of(&mut session, sql), own((1105, "failed to build logical plan")), "{sql}");
     }
     for (sql, want) in [
         ("select id from articles where match(title) against(@i)", NON_STRING_CONSTANT),
@@ -611,7 +617,7 @@ fn the_like_fallback_reads_the_search_string_the_rewriter_folded() {
     }
     for (sql, pattern) in [
         ("select id from articles where match(title) against(concat('My','SQL'))", "%MySQL%"),
-        ("select id from articles where match(title) against(@p)", "%Post%"),
+        ("select id from articles where match(title) against(lower('POST'))", "%post%"),
     ] {
         assert_eq!(
             plan_of(&mut session, sql).into_iter().find(|row| row.contains("Selection")),

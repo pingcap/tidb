@@ -26,7 +26,7 @@ pub fn storage_engine_usage(plan: &PhysicalPlan) -> (bool, bool) {
             let (seed_tikv, seed_tiflash) = storage_engine_usage(&cte.seed_plan);
             let (recur_tikv, recur_tiflash) = cte
                 .recur_plan
-                .as_deref()
+                .as_ref()
                 .map_or((false, false), storage_engine_usage);
             return (seed_tikv || recur_tikv, seed_tiflash || recur_tiflash);
         }

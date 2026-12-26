@@ -167,7 +167,7 @@ pub type StatsPriorityQueue = Arc<dyn Fn() -> Result<String, String> + Send + Sy
 
 /// Go `StatsPriorityQueueHandler` (`/stats/priority-queue`).
 fn stats_priority_queue_response(path: &str, source: Option<&StatsPriorityQueue>) -> Option<Result<String, String>> {
-    let route = path.split_once('?').map_or(path, |(route, _)| route);
+    let route = &*url_path(path);
     if route != "/stats/priority-queue" {
         return None;
     }
@@ -178,16 +178,18 @@ fn stats_priority_queue_response(path: &str, source: Option<&StatsPriorityQueue>
 /// db, table)`: the response's JSON text.
 pub type TtlJobTrigger = Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>;
 
-/// Go `TTLJobTriggerHandler` (`/test/ttl/trigger/{db}/{table}`), which Go
-/// registers for tests to accelerate a TTL job's schedule.
+/// Go's `enableTestAPI`-failpoint `TTLJobTriggerHandler`
+/// (`/test/ttl/trigger/{db}/{table}`), with which tests accelerate a TTL
+/// job's schedule.
 fn ttl_job_trigger_response(
     path: &str,
     request: &str,
     trigger: Option<&TtlJobTrigger>,
 ) -> Option<Result<String, String>> {
-    let route = path.split_once('?').map_or(path, |(route, _)| route);
+    let route = &*url_path(path);
     let rest = route.strip_prefix("/test/ttl/trigger/")?;
     let (db, table) = rest.split_once('/').filter(|(db, table)| !db.is_empty() && !table.is_empty() && !table.contains('/'))?;
+    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/server/enableTestAPI")?;
     if request.split_whitespace().next() != Some("POST") {
         return Some(Err("This api only support POST method".to_owned()));
     }
@@ -215,15 +217,23 @@ fn ttl_job_trigger_response(
 /// (`db`, `table`), as JSON text.
 pub type SchemaStorage = Arc<dyn Fn(Option<&str>, Option<&str>) -> Result<String, String> + Send + Sync>;
 
+/// The variables of the mux routes `prefix`, `prefix/{a}`, `prefix/{a}/{b}`,
+/// ..., each one non-empty path segment. `None` for another route, one with
+/// a trailing slash included.
+fn route_vars<'a>(route: &'a str, prefix: &str) -> Option<Vec<&'a str>> {
+    let rest = route.strip_prefix(prefix)?;
+    if rest.is_empty() {
+        return Some(Vec::new());
+    }
+    let vars: Vec<&str> = rest.strip_prefix('/')?.split('/').collect();
+    vars.iter().all(|var| !var.is_empty()).then_some(vars)
+}
+
 /// Go `SchemaStorageHandler` (`/schema_storage`, `/schema_storage/{db}`,
 /// `/schema_storage/{db}/{table}`).
 fn schema_storage_response(path: &str, storage: Option<&SchemaStorage>) -> Option<Result<String, String>> {
-    let route = path.split_once('?').map_or(path, |(route, _)| route);
-    let rest = route.strip_prefix("/schema_storage")?;
-    if !rest.is_empty() && !rest.starts_with('/') {
-        return None;
-    }
-    let parts: Vec<&str> = rest.split('/').filter(|part| !part.is_empty()).collect();
+    let route = &*url_path(path);
+    let parts = route_vars(route, "/schema_storage")?;
     let (db, table) = match parts.as_slice() {
         [] => (None, None),
         [db] => (Some(*db), None),
@@ -266,6 +276,8 @@ pub fn start_status_listener_with_routes(
     let accept_interrupt = Arc::clone(&interrupt);
     let global = tidb_config::config_tree::config::get_global_config();
     let config = global.status.clone();
+    let cors: Arc<str> = global.cors.as_str().into();
+    std::sync::LazyLock::force(&BALLAST);
     // Go `NewRPCServer`: the diagnostics service searches the configured log file.
     let diagnostics = tidb_sysutil::DiagnosticsServer::new(global.log.file.filename.clone());
     // Go `go s.startHTTPServer()`: the accept loop is a goroutine.
@@ -312,7 +324,12 @@ pub fn start_status_listener_with_routes(
                         git_hash.clone(),
                         routes.clone(),
                     );
-                    async move { http_response(request, tracker, version, git_hash, routes).await }
+                    let cors = Arc::clone(&cors);
+                    async move {
+                        let mut response = http_response(request, tracker, version, git_hash, routes).await;
+                        set_cors_headers(&mut response, &cors);
+                        response
+                    }
                 });
                 // Go closes HTTP and stops gRPC immediately. The transport ends
                 // every connection and incomplete TLS handshake on stop.
@@ -351,7 +368,7 @@ async fn http_response(
         }
     };
     let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
-    if parts.uri.path() == "/debug/traceevent" {
+    if url_path(path) == "/debug/traceevent" {
         return traceevent_response(body);
     }
     let mut request = format!("{} {} HTTP/1.1\r\n", parts.method, path);
@@ -492,20 +509,21 @@ fn traceevent_response(body: &str) -> axum::response::Response {
         .expect("status response headers")
 }
 
-/// Go `DDLHookHandler` at `/test/ddl/hook`: POST `ddl_hook=ctc_hook` makes
+/// Go's `enableTestAPI`-failpoint `DDLHookHandler` at `/test/ddl/hook`: POST `ddl_hook=ctc_hook` makes
 /// each step of a `MODIFY COLUMN` job in a delete-only, write-only or
 /// write-reorganization state wait half a second before it runs
 /// (`beforeRunOneJobStep`), and `default_hook` removes that.
 pub(crate) fn ddl_hook_answer(path: &str, request: &str) -> Option<Result<String, String>> {
     const BEFORE_RUN_ONE_JOB_STEP: &str = "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep";
-    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let (route, query) = (&*url_path(path), raw_query(path));
     if route != "/test/ddl/hook" {
         return None;
     }
+    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/server/enableTestAPI")?;
     if request.split(' ').next() != Some("POST") {
         return Some(Err("This api only support POST method".to_owned()));
     }
-    let hook = request_form(query, request).unwrap_or_default().remove("ddl_hook").unwrap_or_default();
+    let hook = form_value(&request_form(query, request).0, "ddl_hook");
     match hook.as_str() {
         "ctc_hook" => {
             let _ = tidb_failpoint::enable_call(BEFORE_RUN_ONE_JOB_STEP, |job: &mut dyn std::any::Any| {
@@ -551,7 +569,7 @@ pub(crate) fn ddl_hook_answer(path: &str, request: &str) -> Option<Result<String
 fn test_handler_answer(path: &str, request: &str, routes: &StatusRoutes) -> Option<Result<String, String>> {
     // Go `TestHandler.gcIsRunning`.
     static GC_IS_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let (route, query) = (&*url_path(path), raw_query(path));
     let ["", "test", module, op] = route.split('/').collect::<Vec<_>>()[..] else {
         return None;
     };
@@ -570,8 +588,7 @@ fn test_handler_answer(path: &str, request: &str, routes: &StatusRoutes) -> Opti
         if op != "resolvelock" {
             return Err(format!("operation({op}) not supported"));
         }
-        // Go `req.FormValue` ignores a malformed form.
-        let safe_point = request_form(query, request).unwrap_or_default().remove("safepoint").unwrap_or_default();
+        let safe_point = form_value(&request_form(query, request).0, "safepoint");
         let parsed = tidb_go_strconv::parse_uint(&safe_point, 10, 64)
             .map_err(|_| format!("parse safePoint({safe_point}) failed"))?;
         tidb_logutil::bg_logger().info(
@@ -610,7 +627,7 @@ fn delete_key_answer(_path: &str, _request: &str, _routes: &StatusRoutes) -> Opt
 /// disables it.
 #[cfg(feature = "failpoints")]
 fn failpoint_response(path: &str, request: &str) -> Option<axum::response::Response> {
-    let route = path.split_once('?').map_or(path, |(route, _)| route);
+    let route = &*url_path(path);
     if !route.starts_with("/fail/") || tidb_failpoint::eval("github.com/pingcap/tidb/pkg/server/enableTestAPI").is_none() {
         return None;
     }
@@ -699,7 +716,7 @@ fn debug_pprof_symbol_response(path: &str, request: &str) -> axum::response::Res
     let input = if method == "POST" {
         request.split_once("\r\n\r\n").map_or("", |(_, body)| body)
     } else {
-        path.split_once('?').map_or("", |(_, query)| query)
+        raw_query(path)
     };
     let mut out = String::new();
     for word in input.split('+') {
@@ -719,19 +736,14 @@ fn debug_pprof_symbol_response(path: &str, request: &str) -> axum::response::Res
         if pc == 0 {
             continue;
         }
-        // Go `runtime.FuncForPC(pc).Name()`. `backtrace::resolve` takes its
-        // address for a return address and looks up the byte before it, so
-        // it is handed `pc + 1`: a function's entry would otherwise resolve
-        // to the function laid out before it.
+        // Go `runtime.FuncForPC(pc).Name()`. `resolve` takes a return address
+        // and looks up the byte before it.
         let mut name = None;
-        backtrace::resolve(
-            pc.wrapping_add(1) as usize as *mut std::ffi::c_void,
-            |symbol| {
-                if name.is_none() {
-                    name = symbol.name().map(|name| name.to_string());
-                }
-            },
-        );
+        backtrace::resolve(pc.wrapping_add(1) as usize as *mut std::ffi::c_void, |symbol| {
+            if name.is_none() {
+                name = symbol.name().map(|name| name.to_string());
+            }
+        });
         if let Some(name) = name {
             out.push_str(&format!("{pc:#x} {name}\n"));
         }
@@ -745,13 +757,280 @@ fn debug_pprof_symbol_response(path: &str, request: &str) -> axum::response::Res
         .expect("status response headers")
 }
 
-/// Go `r.URL.Query().Get(key)` without unescaping.
-fn query_value(query: &str, key: &str) -> String {
-    query
-        .split('&')
-        .filter_map(|pair| pair.split_once('=').or(Some((pair, ""))))
-        .find(|(name, _)| *name == key)
-        .map_or_else(String::new, |(_, value)| value.to_owned())
+/// Go `r.URL.Path`: the path of a request target with its escapes decoded.
+/// `route_response_with_context` refuses a malformed escape before any
+/// handler reads the path.
+pub(crate) fn url_path(target: &str) -> String {
+    let path = target.split_once('?').map_or(target, |(path, _)| path);
+    tidb_go_url::path_unescape(path.as_bytes())
+        .map_or_else(|_| path.to_owned(), |path| String::from_utf8_lossy(&path).into_owned())
+}
+
+/// Go `r.URL.RawQuery`.
+pub(crate) fn raw_query(target: &str) -> &str {
+    target.split_once('?').map_or("", |(_, query)| query)
+}
+
+/// Go `r.URL.Query().Get(key)`.
+pub(crate) fn query_value(query: &str, key: &str) -> String {
+    form_value(&tidb_go_url::parse_query(query).0, key)
+}
+
+/// Go `cleanPath` of `net/http.ServeMux` and `gorilla/mux`: the rooted path
+/// without empty, `.` and `..` elements, keeping a trailing slash.
+fn clean_path(path: &str) -> String {
+    let mut elements = Vec::new();
+    for element in path.split('/') {
+        match element {
+            "" | "." => {}
+            ".." => {
+                elements.pop();
+            }
+            element => elements.push(element),
+        }
+    }
+    let mut cleaned = format!("/{}", elements.join("/"));
+    if path.ends_with('/') && cleaned != "/" {
+        cleaned.push('/');
+    }
+    cleaned
+}
+
+/// Go `net/http.htmlEscape`.
+fn html_escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&#34;").replace('\'', "&#39;")
+}
+
+/// What Go answers before its router matches a path: 400 for a target
+/// `net/http` cannot parse, `ServeMux`'s redirect of an unclean path and
+/// `mux.Router.ServeHTTP`'s of one that is unclean once decoded.
+fn unroutable_response(target: &str, request: &str) -> Option<axum::response::Response> {
+    let redirect = |code: u16, location: String, body: Option<String>| {
+        let mut builder = axum::http::Response::builder().status(code).header("location", location);
+        if body.is_some() {
+            builder = builder.header("content-type", "text/html; charset=utf-8");
+        }
+        builder.body(axum::body::Body::from(body.unwrap_or_default())).expect("redirect headers")
+    };
+    let path = target.split_once('?').map_or(target, |(path, _)| path);
+    let Ok(decoded) = tidb_go_url::path_unescape(path.as_bytes()) else {
+        return Some(
+            axum::http::Response::builder()
+                .status(400)
+                .header("content-type", "text/plain; charset=utf-8")
+                .header("connection", "close")
+                .body(axum::body::Body::from("400 Bad Request"))
+                .expect("status response headers"),
+        );
+    };
+    let cleaned = clean_path(path);
+    if cleaned != path {
+        let location = format!("{cleaned}{}", &target[path.len()..]);
+        // Go `http.Redirect` writes its note for GET and HEAD only.
+        let body = matches!(request.split(' ').next(), Some("GET" | "HEAD")).then(|| {
+            format!("<a href=\"{}\">Temporary Redirect</a>.\n", html_escape(&location))
+        });
+        return Some(redirect(307, location, body));
+    }
+    let decoded = String::from_utf8_lossy(&decoded);
+    let cleaned = clean_path(&decoded);
+    if cleaned == decoded {
+        return None;
+    }
+    let escaped: Vec<_> = cleaned
+        .split('/')
+        .map(|element| String::from_utf8_lossy(&tidb_go_url::path_escape(element.as_bytes())).into_owned())
+        .collect();
+    Some(redirect(301, format!("{}{}", escaped.join("/"), &target[path.len()..]), None))
+}
+
+/// Go `CorsHandler.ServeHTTP`: the two headers every status answer carries
+/// when `cors` is configured.
+fn set_cors_headers(response: &mut axum::response::Response, cors: &str) {
+    if cors.is_empty() {
+        return;
+    }
+    if let Ok(origin) = axum::http::HeaderValue::from_str(cors) {
+        let headers = response.headers_mut();
+        headers.insert("access-control-allow-origin", origin);
+        headers.insert("access-control-allow-methods", axum::http::HeaderValue::from_static("GET"));
+    }
+}
+
+/// Go `Ballast`: an allocation that only holds memory.
+struct Ballast {
+    ballast: std::sync::Mutex<Vec<u8>>,
+    max_size: i64,
+}
+
+/// Go `startHTTPServer`'s ballast, sized by the configuration.
+static BALLAST: std::sync::LazyLock<Ballast> = std::sync::LazyLock::new(|| {
+    let config = tidb_config::config_tree::config::get_global_config();
+    let ballast = Ballast::new(config.max_ballast_object_size);
+    if let Err(error) = ballast.set_size(config.ballast_object_size) {
+        tidb_logutil::bg_logger()
+            .error("set initial ballast object size failed", &[tidb_logutil::zap_error(&error)]);
+    }
+    ballast
+});
+
+impl Ballast {
+    /// Go `newBallast`: at most `max_size`, or the smaller of 2 GiB and a
+    /// quarter of the machine's memory when that is not set.
+    fn new(max_size: i64) -> Self {
+        let max_size = if max_size > 0 {
+            max_size
+        } else {
+            match tidb_memory::mem_total() {
+                Ok(total) => i64::try_from(total >> 2).unwrap_or(i64::MAX).min(2 << 30),
+                Err(error) => {
+                    tidb_logutil::bg_logger().error(
+                        "failed to get the total amount of RAM on this system",
+                        &[tidb_logutil::zap_error(error.to_string())],
+                    );
+                    2 << 30
+                }
+            }
+        };
+        Self { ballast: std::sync::Mutex::new(Vec::new()), max_size }
+    }
+
+    /// Go `Ballast.GetSize`.
+    fn get_size(&self) -> usize {
+        self.ballast.lock().expect("ballast lock poisoned").len()
+    }
+
+    /// Go `Ballast.SetSize`.
+    fn set_size(&self, new_sz: i64) -> Result<(), String> {
+        let size = usize::try_from(new_sz).map_err(|_| format!("newSz cannot be negative: {new_sz}"))?;
+        if new_sz > self.max_size {
+            return Err(format!("newSz cannot be bigger than {} but it has value {new_sz}", self.max_size));
+        }
+        *self.ballast.lock().expect("ballast lock poisoned") = vec![0; size];
+        Ok(())
+    }
+
+    /// Go `Ballast.GenHTTPHandler` (`/debug/ballast-object-sz`): GET answers
+    /// the size, POST sets it from the body.
+    fn serve_http(&self, request: &str) -> (u16, &'static str, String) {
+        number_response(request, || self.get_size() as i64, |new_sz| self.set_size(new_sz))
+    }
+}
+
+/// The index page of Go `startHTTPServer` (`/`): a link to each named route,
+/// in the order the router holds them. It leaves out the named routes this
+/// server does not serve (`/regions/cache/*`, `/web/trace`).
+fn index_page(system_keyspace: bool) -> String {
+    let mut routes = vec![
+        ("/status", "Status"),
+        ("/metrics", "Metrics"),
+        ("/stats/dump/{db}/{table}", "StatsDump"),
+        ("/stats/priority-queue", "StatsPriorityQueue"),
+        ("/plan_replayer/dump/{filename}", "PlanReplayerDump"),
+        ("/extract_task/dump", "ExtractTaskDump"),
+        ("/optimize_trace/dump/{filename}", "OptimizeTraceDump"),
+        ("/settings", "Settings"),
+        ("/schema", "Schema"),
+        ("/schema_storage", "Schema Storage"),
+        ("/ddl/history", "DDL_History"),
+        ("/ddl/owner/resign", "DDL_Owner_Resign"),
+    ];
+    if system_keyspace {
+        routes.extend([
+            ("/keyspaces/jobs/active", "Keyspace_Active_Jobs"),
+            ("/dxf/schedule/status", "DXF_Schedule_Status"),
+            ("/dxf/schedule", "DXF_Schedule"),
+            ("/dxf/schedule/tune", "DXF_Schedule_Tune"),
+            ("/dxf/task/active", "DXF_Task_Active"),
+            ("/dxf/nodes", "DXF_Nodes"),
+            ("/dxf/task/history", "DXF_Task_History"),
+            ("/dxf/schedule/max_concurrent_task", "DXF_Schedule_Max_Concurrent_Task"),
+            ("/dxf/schedule/task_cleanup_batch_size", "DXF_Schedule_Task_Cleanup_Batch_Size"),
+            ("/dxf/import-into/history/job/{keyspace}/{job_id}", "DXF_Import_Into_History_Job_Info"),
+            ("/dxf/task/{taskID}/max_runtime_slots", "DXF_Task_Max_Runtime_Slots"),
+        ]);
+    }
+    if tidb_config_kerneltype::is_next_gen() {
+        routes.extend([("/ddl/check/{db}/{table}/{index}", "DDL_Check"), ("/variables/global", "GlobalVariables")]);
+    }
+    routes.extend([
+        ("/labels", "Labels"),
+        ("/info", "Info"),
+        ("/info/all", "InfoALL"),
+        ("/internal/v1/users/{username}/reset-password", "InternalUserResetPassword"),
+        ("/internal/v1/users/{username}/roles", "InternalUserBindRoles"),
+        ("/internal/v1/users/{username}", "InternalUserDelete"),
+        ("/internal/v1/users", "InternalUserCreate"),
+        ("/tiflash/replica", "TiFlashReplicaSummary"),
+        ("/upgrade/{op}", "upgrade operations"),
+    ]);
+    if tidb_config_deploymode::is_starter() {
+        routes.push(("/owner_manager/auto_id_service", "isAutoIDServiceOwner"));
+    }
+    routes.extend([
+        ("/ingest/max-batch-split-ranges", "IngestMaxBatchSplitRanges"),
+        ("/ingest/max-split-ranges-per-sec", "IngestMaxSplitRangesPerSec"),
+        ("/ingest/max-ingest-inflight", "IngestMaxInflight"),
+        ("/ingest/max-ingest-per-sec", "IngestMaxPerSec"),
+    ]);
+    // Go writes this link after the walk.
+    routes.push(("/debug/pprof/", "Debug"));
+    let mut page = String::from(
+        "<html><head><title>TiDB Status and Metrics Report</title></head><body><h1>TiDB Status and Metrics Report</h1><table>",
+    );
+    for (path, name) in routes {
+        page.push_str(&format!("<tr><td><a href='{path}'>{name}</a><td></tr>"));
+    }
+    page.push_str("</table></body></html>");
+    page
+}
+
+/// Go `withProfilingRequestLog(pprof.Index)` on the other `/debug/pprof/`
+/// paths: the list of profiles, or 404 for a name no profile has. The
+/// profiles of the Go runtime (`heap`, `goroutine`, ...) have no counterpart
+/// here, so neither the list nor the lookup knows them.
+fn debug_pprof_index_response(route: &str, query: &str, request: &str) -> Option<axum::response::Response> {
+    const PROFILES: [(&str, &str); 3] = [
+        ("cmdline", "The command line invocation of the current program"),
+        ("profile", "CPU profile. You can specify the duration in the seconds GET parameter. After you get the profile file, use the go tool pprof command to investigate the profile."),
+        ("symbol", "Maps given program counters to function names. Counters can be specified in a GET raw query or POST body, multiple counters are separated by &#39;+&#39;."),
+    ];
+    let name = route.strip_prefix("/debug/pprof/")?;
+    with_profiling_request_log(route, query, request);
+    if name == "trace" {
+        return Some(serve_error(500, "Could not enable tracing: this server has no Go execution tracer"));
+    }
+    if !name.is_empty() {
+        return Some(serve_error(404, "Unknown profile"));
+    }
+    let mut page = String::from(
+        "<html>\n<head>\n<title>/debug/pprof/</title>\n<style>\n.profile-name{\n\tdisplay:inline-block;\n\twidth:6rem;\n}\n</style>\n</head>\n<body>\n/debug/pprof/\n<br>\n<p>Set debug=1 as a query parameter to export in legacy text format</p>\n<br>\nTypes of profiles available:\n<table>\n<thead><td>Count</td><td>Profile</td></thead>\n",
+    );
+    for (name, _) in PROFILES {
+        page.push_str(&format!("<tr><td>0</td><td><a href='{name}?debug=1'>{name}</a></td></tr>\n"));
+    }
+    page.push_str("</table>\n<br>\n<p>\nProfile Descriptions:\n<ul>\n");
+    for (name, description) in PROFILES {
+        page.push_str(&format!("<li><div class=profile-name>{name}: </div> {description}</li>\n"));
+    }
+    page.push_str("</ul>\n</p>\n</body>\n</html>");
+    Some(
+        axum::http::Response::builder()
+            .status(200)
+            .header("x-content-type-options", "nosniff")
+            .header("content-type", "text/html; charset=utf-8")
+            .body(axum::body::Body::from(page))
+            .expect("status response headers"),
+    )
+}
+
+/// Go's `/covdata`: the coverage counters of a binary built with `go build
+/// -cover`, which this one is not.
+fn covdata_response() -> axum::response::Response {
+    if std::env::var_os("TIDB_GOCOVERDIR").is_none_or(|dir| dir.is_empty()) {
+        return serve_error(500, "TIDB_GOCOVERDIR is not set");
+    }
+    serve_error(500, "write coverage meta failed")
 }
 
 /// Go `withProfilingRequestLog`.
@@ -786,7 +1065,7 @@ fn serve_error(code: u16, text: &str) -> axum::response::Response {
 /// CPU `profile`, the `config` and the `version`. The first three are Go
 /// runtime profiles this process does not have.
 fn debug_zip_response(path: &str, request: &str) -> Option<axum::response::Response> {
-    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let (route, query) = (&*url_path(path), raw_query(path));
     if route != "/debug/zip" {
         return None;
     }
@@ -838,7 +1117,7 @@ fn debug_zip_response(path: &str, request: &str) -> Option<axum::response::Respo
 /// `/debug/pprof/profile`: a `seconds` (default 30) CPU profile of this
 /// process, gzipped `profile.proto`, collected from the global profiler.
 fn debug_pprof_profile_response(path: &str, request: &str) -> Option<axum::response::Response> {
-    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let (route, query) = (&*url_path(path), raw_query(path));
     if route != "/debug/pprof/profile" {
         return None;
     }
@@ -872,8 +1151,8 @@ struct DownloadFile {
 /// `OptimizeTraceHandler` (`/optimize_trace/dump/{filename}`): Go
 /// `handleDownloadFile`.
 fn download_file_response(path: &str, routes: &StatusRoutes) -> Option<axum::response::Response> {
-    let (route, query) = path.split_once('?').unwrap_or((path, ""));
-    let file = if let Some(name) = route.strip_prefix("/plan_replayer/dump/").filter(|name| !name.contains('/')) {
+    let (route, query) = (&*url_path(path), raw_query(path));
+    let file = if let Some(name) = route.strip_prefix("/plan_replayer/dump/").filter(|name| !name.is_empty() && !name.contains('/')) {
         if name.starts_with("capture_replayer_") {
             // Go: "Older TiDB versions used this prefix both for bundles
             // with embedded statistics and for bundles that expected
@@ -889,7 +1168,7 @@ fn download_file_response(path: &str, routes: &StatusRoutes) -> Option<axum::res
             url_path: format!("plan_replayer/dump/{name}"),
             downloaded_filename: "plan_replayer",
         }
-    } else if let Some(name) = route.strip_prefix("/optimize_trace/dump/").filter(|name| !name.contains('/')) {
+    } else if let Some(name) = route.strip_prefix("/optimize_trace/dump/").filter(|name| !name.is_empty() && !name.contains('/')) {
         let instance_id = routes
             .server_info
             .as_ref()
@@ -904,10 +1183,7 @@ fn download_file_response(path: &str, routes: &StatusRoutes) -> Option<axum::res
     } else {
         return None;
     };
-    let is_forwarded = query
-        .split('&')
-        .filter_map(|pair| pair.split_once('=').or(Some((pair, ""))))
-        .any(|(key, value)| key == "forward" && !value.is_empty());
+    let is_forwarded = !query_value(query, "forward").is_empty();
     Some(handle_download_file(&file, is_forwarded, routes))
 }
 
@@ -926,7 +1202,7 @@ fn handle_download_file(file: &DownloadFile, is_forwarded: bool, routes: &Status
         builder.body(axum::body::Body::from(body)).expect("status response headers")
     };
     // Go `handler.WriteError`.
-    let write_error = |message: String| respond(400, "text/plain", None, message.into_bytes());
+    let write_error = |message: String| respond(400, "text/plain; charset=utf-8", None, message.into_bytes());
     let zip = |body: Vec<u8>| {
         respond(
             200,
@@ -978,7 +1254,7 @@ fn handle_download_file(file: &DownloadFile, is_forwarded: bool, routes: &Status
                 ("forwarded", tidb_log::Value::Bool(is_forwarded)),
             ],
         );
-        return respond(404, "text/plain", None, Vec::new());
+        return respond(404, "text/plain; charset=utf-8", None, Vec::new());
     };
     // Ask every other TiDB server for the file.
     let topos = match syncer.get_all_tidb_topology() {
@@ -1039,7 +1315,7 @@ fn handle_download_file(file: &DownloadFile, is_forwarded: bool, routes: &Status
     );
     respond(
         404,
-        "text/plain",
+        "text/plain; charset=utf-8",
         None,
         format!("can't find dump file {} in any remote server", file.file_name).into_bytes(),
     )
@@ -1064,11 +1340,26 @@ fn route_response(
     route_response_with_context(path,request,tracker,version,git_hash,routes,&tidb_gocontext::Context::background(),&crate::user_admin_handler::StatusPeer::default())
 }
 
+/// Go `startHTTPServer`'s `/debug/pprof/...`, `/debug/zip` and `/covdata`.
+fn debug_response(route: &str, path: &str, request: &str) -> Option<axum::response::Response> {
+    match route {
+        "/debug/pprof/cmdline" => Some(debug_pprof_cmdline_response(request)),
+        "/debug/pprof/symbol" => Some(debug_pprof_symbol_response(path, request)),
+        "/covdata" => Some(covdata_response()),
+        _ => debug_pprof_profile_response(path, request)
+            .or_else(|| debug_zip_response(path, request))
+            .or_else(|| debug_pprof_index_response(route, raw_query(path), request)),
+    }
+}
+
 /// Go `Server.startStatusHTTP`: retain the request context through dispatch.
 fn route_response_with_context(
     path:&str,request:&str,tracker:&ConnectionTracker,version:&str,git_hash:&str,routes:&StatusRoutes,
     context:&tidb_gocontext::Context,peer:&crate::user_admin_handler::StatusPeer,
 )->axum::response::Response {
+    if let Some(response) = unroutable_response(path, request) {
+        return response;
+    }
     // Go 2e822bc2d6f: the internal user admin APIs (mTLS only).
     if let Some(response) = crate::user_admin_handler::serve(path, request, routes.keyspace_domain.as_ref(), peer) {
         return response;
@@ -1088,11 +1379,11 @@ fn route_response_with_context(
     }
     // Go `if deploymode.IsStarter() { router.Handle("/owner_manager/auto_id_service", ...) }`.
     if tidb_config_deploymode::is_starter()
-        && path.split_once('?').map_or(path, |(route, _)| route) == "/owner_manager/auto_id_service"
+        && url_path(path) == "/owner_manager/auto_id_service"
     {
         let (code, kind, body) = match crate::standby_node::auto_id_owner_status(is_auto_id_owner) {
             Ok(status) => (200, "application/json", write_data(&status)),
-            Err(()) => (500, "text/plain", String::new()),
+            Err(()) => (500, "text/plain; charset=utf-8", String::new()),
         };
         return axum::http::Response::builder()
             .status(code)
@@ -1115,23 +1406,14 @@ fn route_response_with_context(
     {
         return response;
     }
-    if let Some(response) = debug_pprof_profile_response(path, request) {
-        return response;
-    }
-    if let Some(response) = debug_zip_response(path, request) {
-        return response;
-    }
-    if path.split_once('?').map_or(path, |(route, _)| route) == "/debug/pprof/cmdline" {
-        return debug_pprof_cmdline_response(request);
-    }
-    if path.split_once('?').map_or(path, |(route, _)| route) == "/debug/pprof/symbol" {
-        return debug_pprof_symbol_response(path, request);
-    }
     #[cfg(feature = "failpoints")]
     if let Some(response) = failpoint_response(path, request) {
         return response;
     }
-    let route = path.split_once('?').map_or(path, |(route, _)| route);
+    let route = &*url_path(path);
+    if let Some(response) = debug_response(route, path, request) {
+        return response;
+    }
     let (code, content_type, body) = if route == "/status"
         && !crate::standby_node::SERVER_HEALTH.load(std::sync::atomic::Ordering::Acquire)
     {
@@ -1157,7 +1439,7 @@ fn route_response_with_context(
         )
     } else if route == "/metrics" {
         let mut body = prometheus::TextEncoder::new()
-            .encode_to_string(&prometheus::gather())
+            .encode_to_string(&tidb_metrics::metricsutil::gather())
             .expect("registered metrics encode as Prometheus text");
         // rust-prometheus omits registered vectors without children; Go exposes
         // their HELP/TYPE headers. Both client and server use their shared owners.
@@ -1182,7 +1464,7 @@ fn route_response_with_context(
                 format!("{}\n", tidb_stringutil::go_json_html_escape(&body)),
             ),
             Ok(body) => (200, "application/json", write_data(&body)),
-            Err(message) => (400, "text/plain", message),
+            Err(message) => (400, "text/plain; charset=utf-8", message),
         }
     } else if let Some(answer) = routes
         .schema
@@ -1192,8 +1474,14 @@ fn route_response_with_context(
         match answer {
             Ok(body) => (200, "application/json", write_data(&body)),
             // Go `handler.WriteError`: 400 with the error text.
-            Err(message) => (400, "text/plain", message),
+            Err(message) => (400, "text/plain; charset=utf-8", message),
         }
+    } else if route == "/" {
+        let system_keyspace = tidb_config_kerneltype::is_next_gen()
+            && routes.keyspace_domain.as_ref().is_some_and(|domain| domain.store_keyspace() == tidb_keyspace::SYSTEM);
+        (200, "text/html; charset=utf-8", index_page(system_keyspace))
+    } else if route == "/debug/ballast-object-sz" {
+        BALLAST.serve_http(request)
     } else if route == "/debug/gogc" {
         debug_gogc_response(request)
     } else if let Some((code, body)) =
@@ -1208,8 +1496,8 @@ fn route_response_with_context(
         match answer {
             Ok(Some(body)) => (200, "application/json", write_data(&body)),
             // A status report that succeeds writes nothing.
-            Ok(None) => (200, "text/plain", String::new()),
-            Err(message) => (400, "text/plain", message),
+            Ok(None) => (200, "text/plain; charset=utf-8", String::new()),
+            Err(message) => (400, "text/plain; charset=utf-8", message),
         }
     } else if let Some(answer) = crate::upgrade_handler::cluster_upgrade_response(
         path,
@@ -1223,7 +1511,7 @@ fn route_response_with_context(
                 "application/json",
                 documents.iter().map(|document| write_data(document)).collect(),
             ),
-            Err(message) => (400, "text/plain", message),
+            Err(message) => (400, "text/plain; charset=utf-8", message),
         }
     } else if let Some(answer) = routes
         .schema
@@ -1247,15 +1535,15 @@ fn route_response_with_context(
             crate::mvcc_routes::mvcc_response(path, store.as_ref(), schema.as_ref())
         })
         .or_else(|| delete_key_answer(path, request, routes))
-        .or_else(|| test_handler_answer(path, request, routes))
         .or_else(|| ddl_hook_answer(path, request))
+        .or_else(|| test_handler_answer(path, request, routes))
     {
         match answer {
             Ok(body) => (200, "application/json", write_data(&body)),
-            Err(message) => (400, "text/plain", message),
+            Err(message) => (400, "text/plain; charset=utf-8", message),
         }
     } else {
-        (404, "text/plain", String::new())
+        return http_error(404, "404 page not found");
     };
     axum::http::Response::builder()
         .status(code)
@@ -1652,7 +1940,7 @@ mod tests {
         let fetch = |path: &str| {
             let mut stream = std::net::TcpStream::connect(addr).expect("connects");
             stream
-                .write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+                .write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes())
                 .expect("writes");
             let mut response = String::new();
             stream.read_to_string(&mut response).expect("reads");
@@ -1691,7 +1979,7 @@ fn settings_response(
     request: &str,
     settings: Option<&crate::http_settings::Settings>,
 ) -> Option<Result<String, String>> {
-    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let (route, query) = (&*url_path(path), raw_query(path));
     if !matches!(route, "/settings" | "/config") {
         return None;
     }
@@ -1700,15 +1988,27 @@ fn settings_response(
     if route == "/config" || method != "POST" {
         return Some(settings.read());
     }
-    Some(request_form(query, request).and_then(|form| {
-        settings.apply(&form)?;
-        Ok(String::new())
-    }))
+    let (form, error) = request_form(query, request);
+    if let Some(error) = error {
+        return Some(Err(error.to_string()));
+    }
+    Some(settings.apply(&form).map(|()| String::new()))
 }
 
-/// Go `Request.ParseForm`: a form-encoded POST body's values, then the
-/// query's.
-pub(crate) fn request_form(query: &str, request: &str) -> Result<std::collections::HashMap<String, String>, String> {
+/// Go `Request.ParseForm` over the raw query and a form-encoded POST body:
+/// `Request.Form`, the body's values before the query's, and the first
+/// error, which `Request.FormValue` ignores.
+pub(crate) fn parse_form(query: &str, body: &str) -> (tidb_go_url::Values, Option<tidb_go_url::Error>) {
+    let (mut form, body_error) = tidb_go_url::parse_query(body);
+    let (query, query_error) = tidb_go_url::parse_query(query);
+    for (key, values) in query.0 {
+        form.0.entry(key).or_default().extend(values);
+    }
+    (form, body_error.or(query_error))
+}
+
+/// [`parse_form`] of a whole request.
+pub(crate) fn request_form(query: &str, request: &str) -> (tidb_go_url::Values, Option<tidb_go_url::Error>) {
     let (headers, body) = request.split_once("\r\n\r\n").unwrap_or((request, ""));
     let is_form = headers
         .lines()
@@ -1719,7 +2019,12 @@ pub(crate) fn request_form(query: &str, request: &str) -> Result<std::collection
                     kind.eq_ignore_ascii_case("application/x-www-form-urlencoded")
                 })
         });
-    crate::http_settings::parse_form(query, if is_form { body } else { "" })
+    parse_form(query, if is_form { body } else { "" })
+}
+
+/// Go `Request.FormValue` of a parsed form.
+pub(crate) fn form_value(form: &tidb_go_url::Values, key: &str) -> String {
+    String::from_utf8_lossy(form.get(key)).into_owned()
 }
 
 /// Go `ServerInfoHandler` (`/info`) and `AllServerInfoHandler`
@@ -1729,7 +2034,7 @@ fn info_response(
     server_info: Option<&tidb_domain_serverinfo::serverinfo_syncer::Syncer>,
     ddl_owner: Option<&dyn tidb_owner::Manager>,
 ) -> Option<Result<String, String>> {
-    let route = path.split_once('?').map_or(path, |(route, _)| route);
+    let route = &*url_path(path);
     match route {
         "/info" => Some((|| {
             // Go `infosync.GetServerInfo` without a syncer.
@@ -1751,7 +2056,7 @@ fn info_response(
             let all = server_info.ok_or_else(not_found)?.get_all_server_info().map_err(|_| not_found())?;
             let owner_id = ddl_owner
                 .ok_or_else(not_found)?
-                .get_owner_id(&tidb_owner::Context::with_timeout(std::time::Duration::from_secs(3)))
+                .get_owner_id(&tidb_owner::Context::with_timeout(&tidb_owner::Context::background(), std::time::Duration::from_secs(3)).0)
                 .map_err(|_| not_found())?;
             // Go ranges over a map here; the servers are taken by ID.
             let all: std::collections::BTreeMap<_, _> = all.into_iter().collect();
@@ -1788,32 +2093,28 @@ fn info_response(
 /// columnar store type.
 fn flash_replica_summary_response(path: &str, request: &str, routes: &StatusRoutes) -> (u16, &'static str, String) {
     if request.split_whitespace().next() != Some("GET") {
-        return (405, "text/plain", "method not allowed".to_owned());
+        return (405, "text/plain; charset=utf-8", String::new());
     }
-    let query = path.split_once('?').map_or("", |(_, query)| query);
+    let query = raw_query(path);
     // Go `parseFlashReplicaReloadQuery` over `URL.Query().Get("reload")`.
-    let raw = query
-        .split('&')
-        .find_map(|pair| pair.split_once('=').filter(|(key, _)| *key == "reload").map(|(_, value)| value))
-        .unwrap_or("");
-    let do_reload = match raw {
-        "" => false,
-        "1" | "t" | "T" | "TRUE" | "true" | "True" => true,
-        "0" | "f" | "F" | "FALSE" | "false" | "False" => false,
-        _ => {
+    let raw = query_value(query, "reload");
+    let do_reload = match tidb_go_strconv::parse_bool(&raw) {
+        _ if raw.is_empty() => false,
+        Ok(reload) => reload,
+        Err(_) => {
             return (
                 400,
-                "text/plain",
+                "text/plain; charset=utf-8",
                 format!("invalid reload query value \"{raw}\", expect true/false/1/0"),
             )
         }
     };
     let (Some(schema), Some(settings)) = (&routes.schema, &routes.settings) else {
-        return (500, "text/plain", "schema is unavailable".to_owned());
+        return (500, "text/plain; charset=utf-8", "schema is unavailable".to_owned());
     };
     if do_reload {
         if let Some(Err(error)) = routes.schema_reload.as_ref().map(|reload| reload()) {
-            return (500, "text/plain", error);
+            return (500, "text/plain; charset=utf-8", error);
         }
     }
     // Go `ListTablesWithSpecialAttribute(TiFlashAttribute)`.
@@ -1821,7 +2122,7 @@ fn flash_replica_summary_response(path: &str, request: &str, routes: &StatusRout
         .iter().map(|(_, tables)| tables.len()).sum::<usize>();
     let enabled = match settings.get_global_var(tidb_vardef::tidb_vars::TIDB_COLUMNAR_STORAGE_ENABLED) {
         Ok(enabled) => enabled,
-        Err(error) => return (500, "text/plain", error),
+        Err(error) => return (500, "text/plain; charset=utf-8", error),
     };
     let config = tidb_config::config_tree::config::get_global_config();
     // Go `BoolToOnOff(TiDBOptOn(...))`.
@@ -1864,35 +2165,23 @@ fn txn_gc_states_response(
                 state.keyspace_id, state.txn_safe_point, state.gc_safe_point
             )),
         ),
-        Err(message) => (400, "text/plain", message),
+        Err(message) => (400, "text/plain; charset=utf-8", message),
     }
 }
 
 /// Go `StatsHandler` (`/stats/dump/{db}/{table}`): the table's statistics
 /// JSON; `dumpPartitionStats` (Go `strconv.ParseBool`) defaults to true.
 fn stats_dump_response(path: &str, dump: Option<&StatsDump>) -> Option<Result<String, String>> {
-    let (route, query) = path.split_once('?').unwrap_or((path, ""));
-    let parts: Vec<&str> = route.strip_prefix("/stats/dump/")?.split('/').collect();
+    let (route, query) = (&*url_path(path), raw_query(path));
+    let parts = route_vars(route, "/stats/dump")?;
     let [database, table] = parts.as_slice() else {
         return None;
     };
     Some((|| {
         let mut dump_partition_stats = true;
-        if let Some(value) = query
-            .split('&')
-            .find_map(|pair| pair.split_once('=').filter(|(key, _)| *key == "dumpPartitionStats").map(|(_, value)| value))
-            .filter(|value| !value.is_empty())
-        {
-            dump_partition_stats = match value {
-                "1" | "t" | "T" | "TRUE" | "true" | "True" => true,
-                "0" | "f" | "F" | "FALSE" | "false" | "False" => false,
-                _ => {
-                    return Err(format!(
-                        "strconv.ParseBool: parsing {}: invalid syntax",
-                        tidb_go_strconv::quote_bytes(value.as_bytes())
-                    ))
-                }
-            };
+        let value = query_value(query, "dumpPartitionStats");
+        if !value.is_empty() {
+            dump_partition_stats = tidb_go_strconv::parse_bool(&value).map_err(|error| error.to_string())?;
         }
         let dump = dump.ok_or_else(|| "this node has no statistics to dump".to_owned())?;
         dump(database, table, StatsDumpRequest::Latest { dump_partition_stats })
@@ -1905,37 +2194,23 @@ fn ddl_history_response(
     path: &str,
     store: Option<&dyn tidb_ddl::ddl_history::DdlJobHistoryStore>,
 ) -> Option<Result<String, String>> {
-    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let (route, query) = (&*url_path(path), raw_query(path));
     if route != "/ddl/history" {
         return None;
     }
-    let form = |name: &str| {
-        query
-            .split('&')
-            .find_map(|pair| pair.split_once('=').filter(|(key, _)| *key == name).map(|(_, value)| value))
-            .filter(|value| !value.is_empty())
-    };
-    // Go `strconv.Atoi`.
-    let atoi = |value: &str| {
-        value.parse::<i64>().map_err(|error| match error.kind() {
-            std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => format!(
-                "strconv.Atoi: parsing {}: value out of range",
-                tidb_go_strconv::quote_bytes(value.as_bytes())
-            ),
-            _ => format!("strconv.Atoi: parsing {}: invalid syntax", tidb_go_strconv::quote_bytes(value.as_bytes())),
-        })
-    };
+    let form = |name: &str| Some(query_value(query, name)).filter(|value| !value.is_empty());
+    let atoi = |value: &str| tidb_go_strconv::atoi(value).map_err(|(_, error)| error.to_string());
     Some((|| {
         let mut job_id = 0;
         if let Some(value) = form("start_job_id") {
-            job_id = atoi(value)?;
+            job_id = atoi(&value)?;
             if job_id < 1 {
                 return Err("ddl history start_job_id must be greater than 0".to_owned());
             }
         }
         let mut limit = 0;
         if let Some(value) = form("limit") {
-            limit = atoi(value)?;
+            limit = atoi(&value)?;
             if limit < 1 || limit > i64::from(tidb_ddl::ddl_history::DEF_NUM_GET_DDL_HISTORY_JOBS) {
                 return Err(format!(
                     "ddl history limit must be greater than 0 and less than or equal to {}",
@@ -1962,24 +2237,29 @@ fn ddl_history_response(
 /// from the body (`strconv.Atoi`, a bad value answering 400 with its
 /// error); any other method writes nothing.
 fn debug_gogc_response(request: &str) -> (u16, &'static str, String) {
-    const TEXT: &str = "text/plain; charset=utf-8";
-    match request.split_whitespace().next() {
-        Some("GET") => (200, TEXT, tidb_util::gogc::get_gogc().to_string()),
+    number_response(request, tidb_util::gogc::get_gogc, |val| {
+        tidb_util::gogc::set_gogc(val);
+        Ok(())
+    })
+}
+
+/// A debug route over one number: GET answers it, POST sets it from the
+/// body, any other method writes nothing.
+fn number_response(
+    request: &str,
+    get: impl FnOnce() -> i64,
+    set: impl FnOnce(i64) -> Result<(), String>,
+) -> (u16, &'static str, String) {
+    let result = match request.split_whitespace().next() {
+        Some("GET") => Ok(get().to_string()),
         Some("POST") => {
             let body = request.split_once("\r\n\r\n").map_or("", |(_, body)| body);
-            match tidb_go_strconv::parse_int(body, 10, 64) {
-                Ok(val) => {
-                    tidb_util::gogc::set_gogc(val);
-                    (200, TEXT, String::new())
-                }
-                Err((_, mut error)) => {
-                    error.func = "Atoi";
-                    (400, TEXT, error.to_string())
-                }
-            }
+            tidb_go_strconv::atoi(body).map_err(|(_, error)| error.to_string()).and_then(set).map(|()| String::new())
         }
-        _ => (200, TEXT, String::new()),
-    }
+        _ => Ok(String::new()),
+    };
+    let (code, body) = result.map_or_else(|error| (400, error), |body| (200, body));
+    (code, "text/plain; charset=utf-8", body)
 }
 
 /// Go `DDLResignOwnerHandler` (`/ddl/owner/resign`): POST resigns this
@@ -1989,7 +2269,7 @@ fn ddl_resign_owner_response(
     request: &str,
     ddl_owner: Option<&dyn tidb_owner::Manager>,
 ) -> Option<Result<String, String>> {
-    let route = path.split_once('?').map_or(path, |(route, _)| route);
+    let route = &*url_path(path);
     if route != "/ddl/owner/resign" {
         return None;
     }
@@ -2004,6 +2284,12 @@ fn ddl_resign_owner_response(
     })
 }
 
+/// Go `zap.Any("labels", labels)`: the map as JSON, its keys sorted.
+fn labels_field(labels: &std::collections::HashMap<String, String>) -> tidb_log::Field {
+    let sorted: std::collections::BTreeMap<_, _> = labels.iter().collect();
+    tidb_log::Field::new("labels", tidb_log::Value::Reflect(serde_json::to_string(&sorted).unwrap_or_default()))
+}
+
 /// Go `LabelHandler.ServeHTTP` (`/labels`): a POSTed JSON object of labels
 /// is merged over the configured ones, republished through the server-info
 /// syncer (a failure is logged, as Go does) and stored in the global config;
@@ -2013,7 +2299,7 @@ fn labels_response(
     request: &str,
     server_info: Option<&tidb_domain_serverinfo::serverinfo_syncer::Syncer>,
 ) -> Option<Result<String, String>> {
-    let route = path.split_once('?').map_or(path, |(route, _)| route);
+    let route = &*url_path(path);
     if route != "/labels" {
         return None;
     }
@@ -2034,16 +2320,18 @@ fn labels_response(
             if let Err(error) = syncer.update_server_label(&labels) {
                 tidb_logutil::bg_logger().error(
                     "update etcd labels failed",
-                    &[tidb_log::Field::new("error", tidb_log::Value::Str(error))],
+                    &[labels_field(&config.labels), tidb_log::Field::new("error", tidb_log::Value::Str(error))],
                 );
             }
         }
         config.labels = labels;
+        let field = labels_field(&config.labels);
         tidb_config::config_tree::config::store_global_config(config);
+        tidb_logutil::bg_logger().info("update server labels", &[field]);
     }
     // Go `WriteData` of the map: its keys sorted.
-    let labels: std::collections::BTreeMap<_, _> =
-        tidb_config::config_tree::config::get_global_config().labels.clone().into_iter().collect();
+    let config = tidb_config::config_tree::config::get_global_config();
+    let labels: std::collections::BTreeMap<_, _> = config.labels.iter().collect();
     Some(serde_json::to_string(&labels).map_err(|error| error.to_string()))
 }
 
@@ -2054,8 +2342,8 @@ fn db_table_response(
     path: &str,
     source: &dyn Fn() -> tidb_infoschema::SessionExtendedInfoSchema,
 ) -> Option<Result<String, String>> {
-    let route = path.split_once('?').map_or(path, |(route, _)| route);
-    let table_id = route.strip_prefix("/db-table/").filter(|id| !id.contains('/'))?;
+    let route = &*url_path(path);
+    let table_id = route.strip_prefix("/db-table/").filter(|id| !id.is_empty() && !id.contains('/'))?;
     let Ok(physical_id) = table_id.parse::<i64>() else {
         return Some(Err(format!("Wrong tableID: {table_id}")));
     };
@@ -2083,62 +2371,25 @@ fn db_table_response(
     }))
 }
 
-/// Go `strconv.ParseInt(s, 0, 64)`: base from the prefix (`0x`, `0o`, `0b`,
-/// a leading `0` for octal), `_` separators allowed after a prefix.
-fn go_parse_int_base0(s: &str) -> Result<i64, String> {
-    let syntax = || format!("strconv.ParseInt: parsing {}: invalid syntax", tidb_go_strconv::quote_bytes(s.as_bytes()));
-    let (negative, digits) = match s.as_bytes().first() {
-        Some(b'-') => (true, &s[1..]),
-        Some(b'+') => (false, &s[1..]),
-        _ => (false, s),
-    };
-    let lower = digits.to_ascii_lowercase();
-    let (radix, body, prefixed) = if let Some(rest) = lower.strip_prefix("0x") {
-        (16, rest.to_owned(), true)
-    } else if let Some(rest) = lower.strip_prefix("0o") {
-        (8, rest.to_owned(), true)
-    } else if let Some(rest) = lower.strip_prefix("0b") {
-        (2, rest.to_owned(), true)
-    } else if lower.len() > 1 && lower.starts_with('0') {
-        (8, lower[1..].to_owned(), true)
-    } else {
-        (10, lower.clone(), false)
-    };
-    if body.is_empty() || (!prefixed && body.contains('_')) || body.starts_with('_') || body.ends_with('_') || body.contains("__") {
-        return Err(syntax());
-    }
-    let magnitude = u64::from_str_radix(&body.replace('_', ""), radix).map_err(|error| match error.kind() {
-        std::num::IntErrorKind::PosOverflow => {
-            format!("strconv.ParseInt: parsing {}: value out of range", tidb_go_strconv::quote_bytes(s.as_bytes()))
-        }
-        _ => syntax(),
-    })?;
-    let range = || format!("strconv.ParseInt: parsing {}: value out of range", tidb_go_strconv::quote_bytes(s.as_bytes()));
-    if negative {
-        if magnitude > i64::MAX as u64 + 1 {
-            return Err(range());
-        }
-        Ok((magnitude as i64).wrapping_neg())
-    } else {
-        i64::try_from(magnitude).map_err(|_| range())
-    }
+/// Go `strconv.ParseInt(s, 0, 64)`.
+fn parse_int_base0(s: &str) -> Result<i64, String> {
+    tidb_go_strconv::parse_int(s, 0, 64).map_err(|(_, error)| error.to_string())
 }
 
 /// Go `ValueHandler.ServeHTTP` (`/tables/{colID}/{colTp}/{colFlag}/{colLen}`):
 /// decodes column `colID` of the base64 `rowBin` row as a column of that
 /// type (decimal 6, UTC) and answers its `ToString` as a JSON string.
 fn value_response(path: &str) -> Option<Result<String, String>> {
-    let (route, query) = path.split_once('?').unwrap_or((path, ""));
-    let parts: Vec<&str> = route.strip_prefix("/tables/")?.split('/').collect();
+    let (route, query) = (&*url_path(path), raw_query(path));
+    let parts = route_vars(route, "/tables")?;
     let [col_id, col_tp, col_flag, col_len] = parts.as_slice() else {
         return None;
     };
     Some((|| {
-        let col_id = go_parse_int_base0(col_id)?;
-        let col_tp = go_parse_int_base0(col_tp)?;
-        let col_flag = go_parse_int_base0(col_flag)
-            .map_err(|error| error.replace("ParseInt", "ParseUint"))?;
-        let col_len = go_parse_int_base0(col_len)?;
+        let col_id = parse_int_base0(col_id)?;
+        let col_tp = parse_int_base0(col_tp)?;
+        let col_flag = tidb_go_strconv::parse_uint(col_flag, 0, 64).map_err(|(_, error)| error.to_string())?;
+        let col_len = parse_int_base0(col_len)?;
         // Go `parseQuery(RawQuery, values, false)`: `&` or `;` separated,
         // values left escaped.
         let row_bin: Vec<&str> = query
@@ -2151,10 +2402,7 @@ fn value_response(path: &str) -> Option<Result<String, String>> {
                 row_bin.join(" ")
             ));
         };
-        use base64::Engine as _;
-        let value_data = base64::engine::general_purpose::STANDARD
-            .decode(bin)
-            .map_err(|error| format!("illegal base64 data at input byte {}", base64_error_offset(&error)))?;
+        let value_data = tidb_goruntime::go_base64::decode_string(bin.as_bytes()).map_err(|error| error.to_string())?;
         // Go `byte(colTp)`.
         let code = tidb_datatype::FieldTypeCode::from_mysql_type(col_tp as u8);
         let mut field_type = tidb_datatype::FieldType::new(code);
@@ -2174,15 +2422,6 @@ fn value_response(path: &str) -> Option<Result<String, String>> {
     })())
 }
 
-/// The input offset Go's `base64.CorruptInputError` reports.
-fn base64_error_offset(error: &base64::DecodeError) -> usize {
-    match error {
-        base64::DecodeError::InvalidByte(offset, _) | base64::DecodeError::InvalidLastSymbol { offset, .. } => *offset,
-        base64::DecodeError::InvalidLength(length) => *length,
-        base64::DecodeError::InvalidPadding => 0,
-    }
-}
-
 /// Go getTableByIDStr searches all schemas by globally unique table ID.
 fn find_table_by_id(
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
@@ -2196,7 +2435,7 @@ fn get_table_by_id_str(
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
     table_id: &str,
 ) -> Result<tidb_model::GoShared<tidb_model::TableInfo>, String> {
-    let id = crate::dxf_handler::atoi(table_id)? as i64;
+    let id = tidb_go_strconv::atoi(table_id).map_err(|(_, error)| error.to_string())?;
     Some(id)
         .filter(|id| *id >= 0)
         .and_then(|id| find_table_by_id(catalog, id).or_else(|| catalog.physical_table_info_by_id(id)))
@@ -2220,23 +2459,10 @@ fn schema_response(
 ) -> Option<Result<String, String>> {
     // Go's mux strips the query string before matching, and the handler then
     // reads its own form values from it.
-    let (path, query) = match path.split_once('?') {
-        Some((path, query)) => (path, query),
-        None => (path, ""),
-    };
-    let form = |name: &str| {
-        query.split('&').find_map(|pair| {
-            pair.split_once('=')
-                .filter(|(key, _)| *key == name)
-                .map(|(_, value)| value)
-        })
-    };
-    let rest = path.strip_prefix("/schema")?;
-    let parts: Vec<&str> = rest.split('/').filter(|part| !part.is_empty()).collect();
-    if !rest.is_empty() && !rest.starts_with('/') {
-        // `/schema_storage` and friends are different routes, not this one.
-        return None;
-    }
+    let (path, query) = (&*url_path(path), raw_query(path));
+    // Go `len(...) > 0`: an empty value is no value.
+    let form = |name: &str| Some(query_value(query, name)).filter(|value| !value.is_empty());
+    let parts = route_vars(path, "/schema")?;
     let catalog = source();
     let encode = |bytes: Result<Vec<u8>, String>| -> Result<String, String> {
         bytes.and_then(|body| String::from_utf8(body).map_err(|error| error.to_string()))
@@ -2244,15 +2470,13 @@ fn schema_response(
     // Go reads `table_id`/`table_ids` BEFORE falling through to all
     // databases, so they only apply to the bare `/schema` route.
     if parts.is_empty() {
-        // Go `len(...) > 0`: an empty value is no value.
-        let form = |name: &str| form(name).filter(|value| !value.is_empty());
         let table_json = |id: &str| -> Result<(i64, String), String> {
             let found = get_table_by_id_str(&catalog, id)?;
             let found = found.read();
             encode(tidb_infoschema::cluster_catalog::stored_table_info_json(&found)).map(|body| (found.id, body))
         };
         if let Some(id) = form("table_id") {
-            return Some(table_json(id).map(|(_, body)| body));
+            return Some(table_json(&id).map(|(_, body)| body));
         }
         if let Some(ids) = form("table_ids") {
             // Go builds a map keyed by the table's id, skipping ids it
@@ -2301,7 +2525,7 @@ fn schema_response(
             };
             // Go `SchemaSimpleTableInfos`: `{id, name}` per table, for a
             // caller that wants the listing without every column.
-            if form("id_name_only") == Some("true") {
+            if form("id_name_only").as_deref() == Some("true") {
                 let mut out = String::from("[");
                 for (index, table) in catalog.schema_simple_table_infos(found.read().name.original()).into_iter().enumerate() {
                     if index > 0 { out.push(','); }
@@ -2555,7 +2779,7 @@ mod schema_route_tests {
         );
         assert_eq!(
             txn_gc_states_response("GET /txn-gc-states HTTP/1.1\r\n\r\n", None),
-            (400, "text/plain", "GC API only support storage with PD".to_owned())
+            (400, "text/plain; charset=utf-8", "GC API only support storage with PD".to_owned())
         );
     }
 
@@ -2594,7 +2818,7 @@ mod schema_route_tests {
         assert_eq!(reloads.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(
             get("/tiflash/replica?reload=yes"),
-            (400, "text/plain", "invalid reload query value \"yes\", expect true/false/1/0".to_owned())
+            (400, "text/plain; charset=utf-8", "invalid reload query value \"yes\", expect true/false/1/0".to_owned())
         );
         assert_eq!(
             flash_replica_summary_response("/tiflash/replica", "POST / HTTP/1.1\r\n\r\n", &routes).0,
@@ -2636,7 +2860,6 @@ mod schema_route_tests {
     /// `ToString` as a JSON string.
     #[test]
     fn the_value_route_decodes_one_column_of_a_row() {
-        use base64::Engine as _;
         let utc = tidb_datatype::SessionTimeZone::utc();
         let row = [
             tidb_datatype::Datum::Int(100),
@@ -2644,7 +2867,7 @@ mod schema_route_tests {
             tidb_datatype::Datum::Decimal(tidb_datatype::Decimal::from_literal("1")),
         ];
         let bytes = tidb_tablecodec::encode_table_row(Some(&utc), &row, &[1, 2, 3], true, None).unwrap();
-        let bin = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let bin = tidb_goruntime::go_base64::encode_to_string(&bytes);
         let decode = |column: &str| value_response(&format!("/tables/{column}?rowBin={bin}")).unwrap();
         assert_eq!(decode("1/8/0/20").unwrap(), "\"100\"");
         assert_eq!(decode("2/15/0/-1").unwrap(), "\"abc\"");
@@ -2835,7 +3058,9 @@ mod schema_route_tests {
         let routes = routes.lock().unwrap().clone();
         let text = |(code, _, body): (u16, String, Vec<u8>)| (code, String::from_utf8(body).unwrap());
 
-        assert_eq!(text(routed("/test/gc/resolvelock?safepoint=5", &routes)).0, 404, "no test API without enableTestAPI");
+        for path in ["/test/gc/resolvelock?safepoint=5", "/test/ddl/hook"] {
+            assert_eq!(text(routed(path, &routes)).0, 404, "{path}: no test API without enableTestAPI");
+        }
         tidb_failpoint::enable("github.com/pingcap/tidb/pkg/server/enableTestAPI", "return").unwrap();
         assert_eq!(text(routed("/test/gc/resolvelock?safepoint=5", &routes)), (200, String::new()));
         assert_eq!(text(routed("/test/GC/ResolveLock?safepoint=6", &routes)), (200, String::new()));
@@ -2843,7 +3068,8 @@ mod schema_route_tests {
         assert_eq!(text(routed("/test/gc/resolvelock?safepoint=x", &routes)), (400, "parse safePoint(x) failed".to_owned()));
         assert_eq!(text(routed("/test/gc/resolvelock", &routes)), (400, "parse safePoint() failed".to_owned()));
         assert_eq!(text(routed("/test/gc/other", &routes)), (400, "operation(other) not supported".to_owned()));
-        assert_eq!(text(routed("/test/ddl/hook", &routes)), (400, "module(ddl) not supported".to_owned()));
+        assert_eq!(text(routed("/test/ddl/hook", &routes)), (400, "This api only support POST method".to_owned()));
+        assert_eq!(text(routed("/test/ddl/other", &routes)), (400, "module(ddl) not supported".to_owned()));
         assert_eq!(
             text(routed("/test/gc/resolvelock?safepoint=7", &routes)),
             (400, "resolveLocks failed: region unavailable".to_owned())
@@ -2875,6 +3101,103 @@ mod schema_route_tests {
             .unwrap()
             .to_vec();
         (code, format!("{content_type}|{disposition}"), body)
+    }
+
+    /// Go's `mux.Router` matches the decoded path, and its handlers read
+    /// decoded names and form values.
+    #[test]
+    fn escaped_paths_reach_their_routes_like_go() {
+        let routes = StatusRoutes::default();
+        // `/status` answers 500 until the server is healthy; an unknown path is a 404.
+        assert_ne!(routed("/st%61tus", &routes).0, 404);
+        assert_eq!(url_path("/schema/a%20b/%E4%B8%AD?x=1"), "/schema/a b/\u{4e2d}");
+        assert_eq!(query_value(raw_query("/schema?table_id=%31&a=b%20c+d"), "table_id"), "1");
+        assert_eq!(query_value(raw_query("/schema?table_id=%31&a=b%20c+d"), "a"), "b c d");
+        // A target `net/http` cannot parse.
+        assert_eq!(routed("/st%zztus", &routes), (400, "text/plain; charset=utf-8|".to_owned(), b"400 Bad Request".to_vec()));
+    }
+
+    /// Go `ServeMux` redirects an unclean path with 307, `mux.Router` one
+    /// that is unclean once decoded with 301; a trailing slash is another
+    /// path, and `http.NotFound` writes a body.
+    #[test]
+    fn unclean_paths_are_redirected_like_go() {
+        let location = |path: &str| {
+            let response = route_response(
+                path,
+                &format!("GET {path} HTTP/1.1\r\n\r\n"),
+                &ConnectionTracker::default(),
+                "v",
+                "h",
+                &StatusRoutes::default(),
+            );
+            let location = response.headers().get("location").map(|value| value.to_str().unwrap().to_owned());
+            (response.status().as_u16(), location)
+        };
+        assert_eq!(location("//status?a=1"), (307, Some("/status?a=1".to_owned())));
+        assert_eq!(location("/info/../status"), (307, Some("/status".to_owned())));
+        assert_eq!(location("/info/%2e%2e/status"), (301, Some("/status".to_owned())));
+        let not_found = (404, "text/plain; charset=utf-8|".to_owned(), b"404 page not found\n".to_vec());
+        for path in ["/status/", "/nosuch", "/debug/pprof"] {
+            assert_eq!(routed(path, &StatusRoutes::default()), not_found, "{path}");
+        }
+    }
+
+    /// Go `startHTTPServer`'s `/`, `/debug/pprof/` and `/covdata`.
+    #[test]
+    fn the_index_pages_answer_like_go() {
+        let routes = StatusRoutes::default();
+        let (code, kind, body) = routed("/", &routes);
+        let body = String::from_utf8(body).unwrap();
+        assert_eq!((code, kind.as_str()), (200, "text/html; charset=utf-8|"));
+        assert!(
+            body.starts_with(
+                "<html><head><title>TiDB Status and Metrics Report</title></head><body><h1>TiDB Status and Metrics Report</h1><table><tr><td><a href='/status'>Status</a><td></tr><tr><td><a href='/metrics'>Metrics</a><td></tr>"
+            ),
+            "{body}"
+        );
+        assert!(body.ends_with("<tr><td><a href='/debug/pprof/'>Debug</a><td></tr></table></body></html>"), "{body}");
+        let (code, kind, body) = routed("/debug/pprof/", &routes);
+        assert_eq!((code, kind.as_str()), (200, "text/html; charset=utf-8|"));
+        assert!(String::from_utf8(body).unwrap().contains("<a href='profile?debug=1'>profile</a>"));
+        assert_eq!(
+            routed("/debug/pprof/nosuch", &routes),
+            (404, "text/plain; charset=utf-8|".to_owned(), b"Unknown profile\n".to_vec())
+        );
+        assert_eq!(
+            routed("/covdata", &routes),
+            (500, "text/plain; charset=utf-8|".to_owned(), b"TIDB_GOCOVERDIR is not set\n".to_vec())
+        );
+    }
+
+    /// Go `Ballast.GenHTTPHandler`.
+    #[test]
+    fn the_ballast_reads_and_sets_its_size_like_go() {
+        let ballast = Ballast::new(100);
+        let post = |body: &str| {
+            let (code, _, answer) = ballast.serve_http(&format!("POST / HTTP/1.1\r\n\r\n{body}"));
+            (code, answer)
+        };
+        let size = || ballast.serve_http("GET / HTTP/1.1\r\n\r\n").2;
+        assert_eq!(size(), "0");
+        assert_eq!(post("64"), (200, String::new()));
+        assert_eq!(size(), "64");
+        assert_eq!(post("101"), (400, "newSz cannot be bigger than 100 but it has value 101".to_owned()));
+        assert_eq!(post("-1"), (400, "newSz cannot be negative: -1".to_owned()));
+        assert_eq!(post("x"), (400, "strconv.Atoi: parsing \"x\": invalid syntax".to_owned()));
+        assert_eq!(size(), "64");
+        assert_eq!(routed("/debug/ballast-object-sz", &StatusRoutes::default()).0, 200);
+    }
+
+    /// Go `CorsHandler.ServeHTTP`: only a configured `cors` adds its headers.
+    #[test]
+    fn cors_adds_its_headers_like_go() {
+        let mut response = http_error(404, "x");
+        set_cors_headers(&mut response, "");
+        assert!(!response.headers().contains_key("access-control-allow-origin"));
+        set_cors_headers(&mut response, "https://a.example");
+        assert_eq!(response.headers()["access-control-allow-origin"], "https://a.example");
+        assert_eq!(response.headers()["access-control-allow-methods"], "GET");
     }
 
     /// Go `/debug/pprof/profile` (`cpuprofile.ProfileHTTPHandler`): a
@@ -3015,6 +3338,9 @@ mod schema_route_tests {
         );
         let (code, _, _) = routed("/metrics/profile?end=yesterday", &routes);
         assert_eq!(code, 400);
+        // Go `FormValue` drops a pair it cannot read.
+        let (code, _, _) = routed("/metrics/profile?start=%zz&type=count", &routes);
+        assert_eq!(code, 200);
     }
 
     /// Go `StatsPriorityQueueHandler`: the snapshot through `WriteData`,
@@ -3041,7 +3367,9 @@ mod schema_route_tests {
     }
 
     /// Go `TTLJobTriggerHandler`: POST only, the names lowered, the
-    /// response written with `WriteData` and an error with `WriteError`.
+    /// response written with `WriteData` and an error with `WriteError`; no
+    /// route without `enableTestAPI`.
+    #[cfg(feature = "failpoints")]
     #[test]
     fn ttl_trigger_route_is_gos_post_only_handler() {
         let trigger: TtlJobTrigger = Arc::new(|db: &str, table: &str| {
@@ -3062,6 +3390,8 @@ mod schema_route_tests {
                 .unwrap();
             (code, String::from_utf8(body.to_vec()).unwrap())
         };
+        assert_eq!(post("/test/ttl/trigger/test/t1").0, 404);
+        let _api = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/server/enableTestAPI", "return");
         assert_eq!(
             post("/test/ttl/trigger/Test/T1"),
             (

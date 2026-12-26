@@ -31,8 +31,6 @@ use tidb_proto::tipb::ScalarFuncSig;
 
 /// Go `mysql.MaxRealWidth`.
 const MAX_REAL_WIDTH: i64 = 23;
-/// Go `mysql.MaxDatetimeWidthNoFsp`: `YYYY-MM-DD HH:MM:SS`.
-const MAX_DATETIME_WIDTH_NO_FSP: i64 = 19;
 /// Go `mysql.DefaultCharset`.
 const DEFAULT_CHARSET: &str = "utf8mb4";
 /// Go `mysql.DefaultCollationName`.
@@ -194,7 +192,7 @@ fn add_collate_and_charset_and_flag_from_args(
             }
         }
         "coalesce" => {
-            let arg_types: Vec<FieldType> = args.iter().map(type_of).collect();
+            let arg_types: Vec<FieldType> = args.iter().map(type_of).cloned().collect();
             let non_binary_str_exist = arg_types.iter().any(is_non_binary_str);
             let binary_str_exist = arg_types.iter().any(is_binary_str);
             if !binary_str_exist && non_binary_str_exist {
@@ -216,15 +214,6 @@ fn add_collate_and_charset_and_flag_from_args(
     Ok(())
 }
 
-/// Go `types.TryToFixFlenOfDatetime`.
-fn try_to_fix_flen_of_datetime(result_tp: &mut FieldType) {
-    if result_tp.code() == FieldTypeCode::Datetime {
-        result_tp.set_flen(MAX_DATETIME_WIDTH_NO_FSP);
-        if result_tp.decimal() > 0 {
-            result_tp.set_flen(result_tp.flen() + result_tp.decimal() + 1);
-        }
-    }
-}
 
 /// Go `InferType4ControlFuncs`: the result type of `IF`, `IFNULL`, `NULLIF`,
 /// `CASE`, `COALESCE`, `LEAD` and `LAG`.
@@ -242,6 +231,7 @@ pub fn infer_type_4_control_funcs(
     let (null_fields, not_null_fields): (Vec<FieldType>, Vec<FieldType>) = args
         .iter()
         .map(type_of)
+        .cloned()
         .partition(|tp| tp.code() == FieldTypeCode::Null);
     if null_fields.len() == args_num {
         // Every field is TypeNull.
@@ -291,7 +281,7 @@ pub fn infer_type_4_control_funcs(
         }
     }
     // Fix the flen for datetime.
-    try_to_fix_flen_of_datetime(&mut result_field_type);
+    tidb_datatype::try_to_fix_flen_of_datetime(&mut result_field_type);
     Ok(result_field_type)
 }
 
@@ -320,7 +310,7 @@ impl FunctionClass for CaseWhenFunctionClass {
         for i in (0..l - 1).step_by(2) {
             let condition = std::mem::replace(&mut args[i], Expression::Constant(Default::default()));
             args[i] = wrap_with_is_true(ctx, true, condition, false)?;
-            arg_tps.push(type_of(&args[i]));
+            arg_tps.push(type_of(&args[i]).clone());
             arg_tps.push(field_tp.clone());
         }
         if l % 2 == 1 {
@@ -367,7 +357,7 @@ impl FunctionClass for IfFunctionClass {
         let eval_tps = ret_tp.eval_type();
         let condition = std::mem::replace(&mut args[0], Expression::Constant(Default::default()));
         args[0] = wrap_with_is_true(ctx, true, condition, false)?;
-        let arg_tps = [type_of(&args[0]), ret_tp.clone(), ret_tp.clone()];
+        let arg_tps = [type_of(&args[0]).clone(), ret_tp.clone(), ret_tp.clone()];
         let bf = new_base_builtin_func_with_field_types(ctx, "if", args, eval_tps, &arg_tps)?;
         ret_tp.add_flags(bf.tp.flags());
         Ok(BaseBuiltinFunc {

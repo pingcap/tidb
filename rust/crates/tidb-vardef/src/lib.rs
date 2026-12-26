@@ -135,6 +135,14 @@ pub static ENABLE_WORKLOAD_BASED_LEARNING: std::sync::atomic::AtomicBool =
 pub static WORKLOAD_BASED_LEARNING_INTERVAL: AtomicI64 =
     AtomicI64::new(defaults::DEF_TIDB_WORKLOAD_BASED_LEARNING_INTERVAL);
 
+/// Go `vardef.DDLReorgTaskConcurrencyLimit`.
+pub static DDL_REORG_TASK_CONCURRENCY_LIMIT: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(0);
+
+/// Go `vardef.DXFTaskConcurrencyLimit`.
+pub static DXF_TASK_CONCURRENCY_LIMIT: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(0);
+
 /// Go `vardef.EnableFastCreateTable`: the DDL submitter merges CREATE TABLE
 /// jobs.
 pub static ENABLE_FAST_CREATE_TABLE: std::sync::atomic::AtomicBool =
@@ -392,11 +400,6 @@ pub static CIRCUIT_BREAKER_PD_METADATA_ERROR_RATE_THRESHOLD_RATIO: AtomicU64 =
 
 /// Go `vardef.RunAutoAnalyze`, the process-wide auto-analyze enable switch.
 pub static RUN_AUTO_ANALYZE: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_ENABLE_AUTO_ANALYZE);
-
-/// Go `vardef.EnableAutoAnalyzePriorityQueue`, the process-wide scheduler
-/// mode switch consulted by auto-analyze concurrency validation.
-pub static ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE: AtomicBool =
-    AtomicBool::new(defaults::DEF_TIDB_ENABLE_AUTO_ANALYZE_PRIORITY_QUEUE);
 
 /// Go `vardef.GCMaxWaitTime`, in seconds, stored by `tidb_gc_max_wait_time`'s
 /// `SetGlobal`.
@@ -692,6 +695,10 @@ pub static ANALYZE_COLUMN_OPTIONS: tidb_goruntime::sync::RwLock<String> = tidb_g
 /// Go `vardef.AdvancerCheckPointLagLimit`, in nanoseconds.
 pub static ADVANCER_CHECK_POINT_LAG_LIMIT: AtomicI64 =
     AtomicI64::new(defaults::DEF_TIDB_ADVANCER_CHECK_POINT_LAG_LIMIT);
+
+/// Go `vardef.GlobalLogMaxDays` (`tidb_log_file_max_days`), which the server
+/// starts at `log.file.max-days`.
+pub static GLOBAL_LOG_MAX_DAYS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// Go `vardef.EnableLocalTxn`.
 pub static ENABLE_LOCAL_TXN: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_ENABLE_LOCAL_TXN);

@@ -201,40 +201,7 @@ impl WarnAppender for IgnoreWarn {
     fn append_note(&self, _err: SharedError) {}
 }
 
-/// Concrete stand-in for `"pingcap/errors".ErrorGroup` (the interface
-/// `go.uber.org/multierr` satisfies): several errors traveling as one value.
-/// [`Context::handle_error`] detects it by downcast, as Go type-asserts.
-#[derive(Clone, Debug, Default)]
-pub struct MultiError(Vec<SharedError>);
-
-impl MultiError {
-    /// Combines errors into one group value, mirroring `multierr.Append`.
-    pub fn new(errors: Vec<SharedError>) -> Self {
-        Self(errors)
-    }
-
-    /// Source `Errors()`: the contained errors in order.
-    pub fn errors(&self) -> &[SharedError] {
-        &self.0
-    }
-}
-
-impl fmt::Display for MultiError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // multierr joins the messages with "; ".
-        let mut first = true;
-        for error in &self.0 {
-            if !first {
-                formatter.write_str("; ")?;
-            }
-            first = false;
-            write!(formatter, "{error}")?;
-        }
-        Ok(())
-    }
-}
-
-impl Error for MultiError {}
+pub use tidb_terror::MultiError;
 
 /// Source `Context`: defines how to handle an error.
 #[derive(Clone)]

@@ -392,7 +392,7 @@ pub trait Shardable {
     /// `region_groups` regions and `batches` batches: on the request's first
     /// grouping, and again (`regroup`) when a region error relocates a batch
     /// (`handleRegionError` running the action's `doActionOnMutations`).
-    /// Only prewrite and pessimistic lock record it.
+    /// The 2PC actions record it.
     fn observe_grouping(&self, _region_groups: usize, _batches: usize, _regroup: bool) {}
 
     /// client-go's batch executor finished one concurrent batch on its own
@@ -893,6 +893,9 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
 
     fn observe_grouping(&self, region_groups: usize, batches: usize, regroup: bool) {
         self.request.observe_grouping(region_groups, batches, regroup);
+        if let Some(hook) = self.prewrite_ambiguity() {
+            hook.check_one_pc_fall_back(batches);
+        }
     }
 
     fn observe_batch_backoff(&self, sleep_ms: u64, types: &[&'static str]) {
@@ -908,12 +911,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
     }
 
     fn cancels_others(&self) {
-        if let Some(hook) = self
-            .env
-            .interceptor
-            .as_ref()
-            .and_then(crate::interceptor::RpcInterceptorChain::prewrite_ambiguity)
-        {
+        if let Some(hook) = self.prewrite_ambiguity() {
             hook.cancels_others(crate::store::Request::as_any(&self.request));
         }
     }
@@ -1417,7 +1415,6 @@ mod test {
             execution_details_trace_handler: None,
             client_span_context: None,
             trace_context: crate::trace::TraceContext::new(),
-            network_traffic_details: None,
             exec_details: None,
             resource_control: None,
             store_resource_control: None,
@@ -1486,7 +1483,6 @@ mod test {
             execution_details_trace_handler: None,
             client_span_context: None,
             trace_context: crate::trace::TraceContext::new(),
-            network_traffic_details: None,
             exec_details: None,
             resource_control: None,
             store_resource_control: None,
@@ -1569,7 +1565,6 @@ mod test {
             execution_details_trace_handler: None,
             client_span_context: None,
             trace_context: crate::trace::TraceContext::new(),
-            network_traffic_details: None,
             exec_details: None,
             resource_control: None,
             store_resource_control: None,
@@ -1648,7 +1643,6 @@ mod test {
             execution_details_trace_handler: None,
             client_span_context: None,
             trace_context: crate::trace::TraceContext::new(),
-            network_traffic_details: None,
             exec_details: None,
             resource_control: None,
             store_resource_control: None,

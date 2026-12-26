@@ -32,7 +32,7 @@ use tidb_infoschema::table_source::SourceColumn;
 use super::marker::{MarkerKind, PlanMarker};
 use super::{PlanBuilder, ProjectionField};
 use tidb_planner_core_base::ColumnIdAllocator;
-use tidb_planner_core_operator_logicalop::{prepare_possible_properties, LogicalPlan};
+use tidb_planner_core_operator_logicalop::LogicalPlan;
 use tidb_planner_core_base::PlanIdAllocator;
 
 // ***** the catalogue *****
@@ -237,48 +237,6 @@ fn find<'a>(plan: &'a LogicalPlan, tp: &str) -> Option<&'a LogicalPlan> {
         return Some(plan);
     }
     plan.children().iter().find_map(|child| find(child, tp))
-}
-
-#[test]
-fn possible_properties_use_equalities_above_the_data_source() {
-    let mut harness = Harness::new();
-    { let mut indexes = harness.catalog.tables[0].table_indices(); indexes.push(tidb_model::GoShared::new(tidb_model::IndexInfo {
-        id: 2,
-        name: tidb_ast::CiString::new("idx_bc"),
-        columns: vec![
-            tidb_model::IndexColumn {
-                name: tidb_ast::CiString::new("b"),
-                offset: 1,
-                length: -1,
-                ..tidb_model::IndexColumn::default()
-            },
-            tidb_model::IndexColumn {
-                name: tidb_ast::CiString::new("c"),
-                offset: 2,
-                length: -1,
-                ..tidb_model::IndexColumn::default()
-            },
-        ].into(),
-        state: tidb_model::SchemaState::PUBLIC,
-        ..tidb_model::IndexInfo::default()
-    })); harness.catalog.tables[0].set_table_indices(indexes); }
-    let mut builder = harness.builder();
-    let (plan, _) = builder
-        .build_select(&parse_select(
-            "SELECT c, COUNT(*) FROM t WHERE b = 1 GROUP BY c",
-        ))
-        .expect("the grouped select builds");
-    let (plan, _) = prepare_possible_properties(plan, false, false);
-    let LogicalPlan::Aggregation(aggregation) =
-        find(&plan, "Aggregation").expect("the plan contains an aggregation")
-    else {
-        panic!("the located operator is not an aggregation");
-    };
-    assert!(aggregation
-        .possible_properties
-        .orders
-        .iter()
-        .any(|order| { order.len() == 1 && order[0].id == 3 }));
 }
 
 // ***** GROUP BY + aggregate builds a LogicalAggregation *****
@@ -1001,6 +959,7 @@ fn test_resolve_from_select_fields_precedence() {
     let fields = vec![
         ProjectionField {
             default_name: None,
+            auxiliary_col_in_agg: false,
             window_spec_column: false,
             expr: Expr::Column(tidb_ast::name_path(["b"])),
             column_reference: true,
@@ -1010,6 +969,7 @@ fn test_resolve_from_select_fields_precedence() {
         },
         ProjectionField {
             default_name: None,
+            auxiliary_col_in_agg: false,
             window_spec_column: false,
             expr: Expr::Column(tidb_ast::name_path(["c"])),
             column_reference: true,
@@ -1019,6 +979,7 @@ fn test_resolve_from_select_fields_precedence() {
         },
         ProjectionField {
             default_name: None,
+            auxiliary_col_in_agg: false,
             window_spec_column: false,
             expr: Expr::Column(tidb_ast::name_path(["hidden"])),
             column_reference: true,
@@ -1089,7 +1050,7 @@ fn test_build_distinct_reports_every_child_column() {
         .schema()
         .map(|schema: &Schema| schema.columns.len())
         .unwrap_or_default();
-    let plan = builder.build_distinct(child, 1).expect("DISTINCT builds");
+    let plan = builder.build_distinct(child, 1);
     let LogicalPlan::Aggregation(agg) = &plan else {
         panic!("expected an Aggregation, got {}", plan.tp());
     };
@@ -1139,10 +1100,12 @@ fn test_an_aggregate_order_by_term_is_appended_as_a_hidden_field() {
     builder.resolve_order_by(&plan, &select.order_by, &mut fields).expect("ORDER BY resolves");
     assert_eq!(
         fields.len(),
-        3,
-        "the aggregate order-by term is appended as a hidden field"
+        4,
+        "the aggregate's column and the aggregate order-by term are appended as hidden fields"
     );
-    let appended = &fields[2];
+    // Go visits the aggregate's argument first (`AuxiliaryColInAgg`).
+    assert!(fields[2].hidden && fields[2].auxiliary_col_in_agg, "{:?}", fields[2].expr);
+    let appended = &fields[3];
     assert!(appended.hidden, "the appended aggregate field is hidden");
     assert!(
         matches!(&appended.expr, Expr::Aggregate { .. }),
@@ -1550,7 +1513,7 @@ fn write_visits_follow_the_targets_the_builder_resolved() {
         visits[0].error,
         VisitAuthError::TableAccessDenied {
             command: "DELETE",
-            table: "t".to_owned()
+            table: "t".into()
         }
     );
 
@@ -1795,10 +1758,7 @@ fn insert_generated_columns_are_expressions_over_the_whole_row() {
     let (names, types): (Vec<String>, Vec<FieldType>) = generated.catalog.tables[0]
         .columns
         .iter()
-        .map(|column| {
-            let column = column.read();
-            (column.name.original().to_owned(), column.field_type.clone())
-        })
+        .map(|column| column.read().name_and_type())
         .unzip();
     std::sync::Arc::make_mut(&mut generated.catalog.tables[0].columns)[2].generated = Some(
         tidb_table::generated_column::build_generated_expr(

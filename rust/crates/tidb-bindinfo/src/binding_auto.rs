@@ -60,10 +60,6 @@ pub trait PlanExploreSession: InternalSqlRunner {
     fn current_db(&self) -> String;
     /// Sets `SessionVars.CurrentDB`.
     fn set_current_db(&mut self, db: &str);
-    /// Go `SessionVars.UsePlanBaselines`.
-    fn use_plan_baselines(&self) -> bool;
-    /// Sets `SessionVars.UsePlanBaselines`.
-    fn set_use_plan_baselines(&mut self, enabled: bool);
     /// Sets `SessionVars.CostModelVersion`.
     fn set_cost_model_version(&mut self, version: i64);
     /// Go `SessionVars.EnableRedactLog`.
@@ -102,13 +98,6 @@ pub trait PlanExploreSession: InternalSqlRunner {
     ///
     /// The statement does not plan.
     fn calculate_plan_digest(&mut self, stmt: &Stmt) -> Result<String, DriverError>;
-    /// Go `checkBindingValidation`: `EXPLAIN FORMAT='hint' <bind SQL>` with
-    /// plan baselines off.
-    ///
-    /// # Errors
-    ///
-    /// The bind SQL does not plan.
-    fn check_binding_validation(&mut self, bind_sql: &str) -> Result<(), DriverError>;
     /// Go `GetLatestInfoSchema().TableInfoByName(schema, table)`.
     fn table_info_by_name(&mut self, schema: &str, table: &str) -> Option<tidb_model::GoShared<tidb_model::TableInfo>>;
     /// Go `SessionVars.OptimizerUseInvisibleIndexes`.
@@ -137,13 +126,18 @@ pub trait PlanExploreSessionPool {
     ) -> Result<(), DriverError>;
 }
 
+/// Go `ExplorePrivilegeChecker`: checks a target statement, whose
+/// unqualified names are of the given database, in the caller's session.
+pub type ExplorePrivilegeChecker<'a> = &'a mut dyn FnMut(&Stmt, &str) -> Result<(), DriverError>;
+
 /// Go `bindingAuto.ExplorePlansForSQL`: the historical plan candidates, the
 /// generated ones (run when `analyze`), all scored and the best
 /// recommended.
 ///
 /// # Errors
 ///
-/// The SQL does not normalize, or a candidate's plan or run fails.
+/// The SQL does not normalize, `check` refuses it, or a candidate's plan or
+/// run fails.
 pub fn explore_plans_for_sql(
     pool: &dyn PlanExploreSessionPool,
     current_db: &str,
@@ -152,22 +146,28 @@ pub fn explore_plans_for_sql(
     sql_or_digest: &str,
     analyze: bool,
     redact_log: &str,
+    check: ExplorePrivilegeChecker<'_>,
 ) -> Result<Vec<BindingPlanInfo>, DriverError> {
-    let historical_plans = get_binding_plan_info(pool, current_db, sql_or_digest, charset, collation)?;
-    // Go 47dc1214658: `stmtSCtx.GetSessionVars().EnableRedactLog`.
-    let mut generated_plans = crate::binding_plan_generation::generate(
-        pool,
-        current_db,
-        sql_or_digest,
-        charset,
-        collation,
-        redact_log,
-    )?;
-    if analyze {
-        run_to_get_exec_info(pool, &mut generated_plans)?;
+    // A 64-byte string without spaces is a digest.
+    let sql_or_digest = sql_or_digest.trim();
+    let by_digest = sql_or_digest.len() == 64 && !sql_or_digest.contains(' ');
+    let mut plan_candidates =
+        get_binding_plan_info(pool, current_db, sql_or_digest, by_digest, charset, collation, check)?;
+    if !by_digest {
+        // Go 47dc1214658: `stmtSCtx.GetSessionVars().EnableRedactLog`.
+        let mut generated_plans = crate::binding_plan_generation::generate(
+            pool,
+            current_db,
+            sql_or_digest,
+            charset,
+            collation,
+            redact_log,
+        )?;
+        if analyze {
+            run_to_get_exec_info(pool, &mut generated_plans)?;
+        }
+        plan_candidates.extend(generated_plans);
     }
-    let mut plan_candidates = historical_plans;
-    plan_candidates.extend(generated_plans);
     match fill_recommendation(&mut plan_candidates, &RuleBasedPlanPerfPredictor, "rule-based") {
         Err(error) => return Err(error),
         Ok(true) => return Ok(plan_candidates), // hit a rule
@@ -213,27 +213,64 @@ fn get_binding_plan_info(
     pool: &dyn PlanExploreSessionPool,
     current_db: &str,
     sql_or_digest: &str,
-    _charset: &str,
-    _collation: &str,
+    by_digest: bool,
+    charset: &str,
+    collation: &str,
+    check: ExplorePrivilegeChecker<'_>,
 ) -> Result<Vec<BindingPlanInfo>, DriverError> {
-    // A 64-byte string without spaces is a digest.
-    let sql_or_digest = sql_or_digest.trim();
-    let (where_cond, value) = if sql_or_digest.len() == 64 && !sql_or_digest.contains(' ') {
+    let parse = |sql: &str, charset: &str, collation: &str| {
+        tidb_parser::parse_with_sql_mode_and_connection(sql, tidb_lexer::SqlMode::default(), charset, collation)
+    };
+    let (where_cond, value) = if by_digest {
         ("where sql_digest = %?", sql_or_digest.to_owned())
     } else {
-        let stmt = tidb_parser::parse(sql_or_digest).map_err(|error| {
+        let stmt = parse(sql_or_digest, charset, collation).map_err(|error| {
             DriverError::Mysql(tidb_terror::MysqlError::unknown(format!(
                 "failed to normalize the SQL: {}",
                 error.compatibility_message(sql_or_digest)
             )))
         })?;
-        let db = crate::binding::get_default_db(&stmt, current_db);
-        let (normalized, _) = crate::binding::normalize_stmt_for_binding(&stmt, &db);
+        // Go `NormalizeStmtForBinding` skips the EXPLAIN and answers no text
+        // for any other kind of statement.
+        let target = match &stmt {
+            Stmt::Admin(admin) => match admin.as_ref() {
+                tidb_ast::AdminStmt::Explain(explain) => explain.statement(),
+                _ => None,
+            },
+            stmt => Some(stmt),
+        }
+        .filter(|target| match target {
+            Stmt::Query(_) => true,
+            Stmt::Dml(dml) => matches!(
+                dml.as_ref(),
+                tidb_ast::DmlStmt::Insert(_) | tidb_ast::DmlStmt::Update(_) | tidb_ast::DmlStmt::Delete(_)
+            ),
+            _ => false,
+        })
+        .ok_or_else(|| {
+            DriverError::Mysql(tidb_terror::MysqlError::unknown("unsupported EXPLAIN EXPLORE target".to_owned()))
+        })?;
+        let db = crate::binding::get_default_db(target, current_db);
+        let (normalized, _) = crate::binding::normalize_stmt_for_binding(target, &db);
+        // Check once before reading history or exploring any hints in the pool.
+        check(target, current_db)?;
         ("where original_sql = %?", normalized)
+    };
+    // Only the stored binding identifies the target of a digest lookup.
+    let mut check_binding = |binding: &Binding| {
+        let stmt = parse(&binding.bind_sql, &binding.charset, &binding.collation).map_err(|error| {
+            DriverError::Mysql(tidb_terror::MysqlError::unknown(error.compatibility_message(&binding.bind_sql)))
+        })?;
+        check(&stmt, &binding.db)
     };
     let mut bindings = Vec::new();
     pool.call_with_sctx(&mut |sctx| {
-        bindings = crate::binding_utils::read_bindings_from_storage(sctx, where_cond, &[SqlArg::from(value.as_str())])?;
+        bindings = crate::binding_utils::read_bindings_from_storage(
+            sctx,
+            if by_digest { Some(&mut check_binding) } else { None },
+            where_cond,
+            &[SqlArg::from(value.as_str())],
+        )?;
         Ok(())
     })?;
 
@@ -242,17 +279,6 @@ fn get_binding_plan_info(
     for mut binding in bindings {
         if binding.status == crate::binding::STATUS_DELETED {
             continue;
-        }
-        // Go's `readBindingsFromStorage` ran `prepareHints`: the hints as
-        // `hint.ParseHintsSet` normalizes them (query-block names, database).
-        let db_name = if binding.table_names.iter().any(|(schema, _)| schema == "*") {
-            "*".to_owned()
-        } else {
-            binding.db.clone()
-        };
-        match tidb_hint::parse_hints_set(&binding.bind_sql, &binding.charset, &binding.collation, &db_name) {
-            Ok((hints, _, _)) => binding.hints = hints,
-            Err(_) => continue, // Go logs and drops a binding whose hints do not parse
         }
         if binding.plan_digest.is_empty() {
             let mut plan_digest = String::new();
@@ -297,14 +323,24 @@ fn get_binding_plan_digest(sctx: &mut dyn PlanExploreSession, schema: &str, bind
     let (original_baseline, original_db) = (sctx.use_plan_baselines(), sctx.current_db());
     sctx.set_use_plan_baselines(false);
     sctx.set_current_db(schema);
-    let mut plan_digest = String::new();
-    if let Ok(stmt) = tidb_parser::parse(binding_sql) {
+    let plan_digest = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match tidb_parser::parse(binding_sql) {
         // A '?' (`create binding using select a from t where a=?`) could
         // make the plan digest wrong.
-        if !crate::binding_plan_generation::has_param(&stmt) {
-            plan_digest = sctx.calculate_plan_digest(&stmt).unwrap_or_default();
+        Ok(stmt) if !crate::binding_plan_generation::has_param(&stmt) => {
+            sctx.calculate_plan_digest(&stmt).unwrap_or_default()
         }
-    }
+        _ => String::new(),
+    }))
+    .unwrap_or_else(|panic| {
+        tidb_logutil::with_category(&tidb_logutil::bg_logger(), "sql-bind").error(
+            "panic when filling plan digest for binding",
+            &[
+                tidb_log::Field::new("binding_sql", tidb_log::Value::Str(binding_sql.to_owned())),
+                tidb_logutil::panic_field("panic", &*panic),
+            ],
+        );
+        String::new()
+    });
     sctx.set_use_plan_baselines(original_baseline);
     sctx.set_current_db(&original_db);
     plan_digest

@@ -320,14 +320,17 @@ impl FkValueHelper {
         ctx: &crate::StmtContext,
     ) -> Result<Option<Vec<Datum>>, DriverError> {
         let vals = self.fetch_fk_values(row)?;
-        if has_null_value(&vals) {
-            return Ok(None);
-        }
-        let key = encode_key(&vals, ctx.new_collation_enabled(), ctx)?;
-        if !self.fk_values_set.insert(key) {
+        if has_null_value(&vals) || self.check_and_insert_fk_values(&vals, ctx)? {
             return Ok(None);
         }
         Ok(Some(vals))
+    }
+
+    /// Go `checkAndInsertFKValues`: whether the statement already handed
+    /// these values over; they are remembered.
+    fn check_and_insert_fk_values(&mut self, vals: &[Datum], ctx: &crate::StmtContext) -> Result<bool, DriverError> {
+        let key = encode_key(vals, ctx.new_collation_enabled(), ctx)?;
+        Ok(!self.fk_values_set.insert(key))
     }
 
     /// Go `fetchFKValues`.
@@ -366,22 +369,44 @@ fn encode_key(
 /// Go `oldVals[i].Compare(sc.TypeCtx(), &newVals[i], collate.GetCollator(...))`
 /// over every value: a comparison error means the value must be checked.
 fn same_values(left: &[Datum], right: &[Datum], ctx: &crate::StmtContext) -> bool {
+    values_equal(left, right, |value| value.collation().unwrap_or(tidb_charset::Collation::Binary), ctx)
+        .unwrap_or(false)
+}
+
+/// Go `isSameFKValues`: whether an update leaves the referenced values as
+/// they are, byte for byte. Values that differ only under the column's
+/// collation (`'a'` and `'A'`) are a change, as in MySQL.
+fn is_same_fk_values(old: &[Datum], new: &[Datum], ctx: &crate::StmtContext) -> Result<bool, DriverError> {
+    values_equal(old, new, |_| tidb_charset::Collation::Binary, ctx)
+        .map_err(|error| DriverError::unsupported(error.to_string()))
+}
+
+/// Go's `Datum.Compare` over both lists, up to the first difference.
+fn values_equal(
+    left: &[Datum],
+    right: &[Datum],
+    collation: impl Fn(&Datum) -> tidb_charset::Collation,
+    ctx: &crate::StmtContext,
+) -> Result<bool, tidb_datatype::DatumValueError> {
     let zone = ctx.session_zone();
     let context = tidb_datatype::ConversionContext::new(
         tidb_exprctx::Columns::type_flags(ctx),
         tidb_datatype::ConversionLocation::from_time_zone(&zone),
         &tidb_context::IGNORE_CONVERSION_WARNINGS,
     );
-    left.len() == right.len()
-        && left.iter().zip(right).all(|(left, right)| {
-            let (ordering, error) = left.compare_with_context(
-                right,
-                left.collation().unwrap_or(tidb_charset::Collation::Binary),
-                &context,
-                &zone,
-            );
-            error.is_none() && ordering == std::cmp::Ordering::Equal
-        })
+    if left.len() != right.len() {
+        return Ok(false);
+    }
+    for (left, right) in left.iter().zip(right) {
+        let (ordering, error) = left.compare_with_context(right, collation(left), &context, &zone);
+        if let Some(error) = error {
+            return Err(error);
+        }
+        if ordering != std::cmp::Ordering::Equal {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The `table.Table` a check or cascade names: its storage half.
@@ -908,7 +933,7 @@ pub(crate) struct FKCascadeExec {
     fk_updated_values_map: Vec<(Vec<u8>, UpdatedValuesCouple)>,
     stats: Option<FKCascadeRuntimeStats>,
     /// Go `FKCascade.CascadePlans`, collected for `EXPLAIN ANALYZE`.
-    cascade_plans: Vec<Box<PhysicalPlan>>,
+    cascade_plans: Vec<PhysicalPlan>,
 }
 
 pub(crate) use tidb_planner::dml_optimize::FKCascadeStmt;
@@ -924,10 +949,7 @@ impl FKCascadeExec {
                 child
                     .columns()
                     .get(*offset)
-                    .map(|column| {
-                        let column = column.read();
-                        (column.name.original().to_owned(), column.field_type.clone())
-                    })
+                    .map(|column| column.read().name_and_type())
                     .ok_or_else(|| DriverError::unsupported("foreign key column is not found"))
             })
             .collect::<Result<_, _>>()?;
@@ -974,16 +996,22 @@ impl FKCascadeExec {
         new_row: &[Datum],
         ctx: &crate::StmtContext,
     ) -> Result<(), DriverError> {
-        let Some(old_vals) = self.helper.fetch_fk_values_with_check(old_row, ctx)? else {
+        let old_vals = self.helper.fetch_fk_values(old_row)?;
+        if has_null_value(&old_vals) {
             return Ok(());
-        };
+        }
+        let new_vals = self.helper.fetch_fk_values(new_row)?;
+        if is_same_fk_values(&old_vals, &new_vals, ctx)?
+            || self.helper.check_and_insert_fk_values(&old_vals, ctx)?
+        {
+            return Ok(());
+        }
         // Go reads `fk.OnUpdate`; an update's cascade is the on-update one.
         let (_, set_null) = self.tp();
         if set_null {
             self.fk_values.push(old_vals);
             return Ok(());
         }
-        let new_vals = self.helper.fetch_fk_values(new_row)?;
         let new_vals_key = encode_key(&new_vals, ctx.new_collation_enabled(), ctx)?;
         match self
             .fk_updated_values_map
@@ -1317,7 +1345,7 @@ fn handle_foreign_key_cascade(
             ctx.set_plans_fk_cascade(true);
             let planned = crate::driver::optimize_for_foreign_key_cascade(&crate::driver::planner_bridge::driver_hooks(catalog), &stmt, catalog, ctx, plan_ids);
             ctx.set_plans_fk_cascade(false);
-            let mut plan = Box::new(planned?);
+            let mut plan = planned?;
             let mut sub = crate::driver::run_fk_cascade(&stmt, &mut plan, catalog, ctx, batch.as_deref_mut());
             // Go: after the cascade executor's `Next`.
             if sub.is_ok()
@@ -1327,7 +1355,7 @@ fn handle_foreign_key_cascade(
                 sub = Err(DriverError::from(crate::ExecError::internal("handleForeignKeyCascadeError")));
             }
             let sub = sub?;
-            let PhysicalPlan::Dml(root) = &mut *plan else {
+            let PhysicalPlan::Dml(root) = &mut plan else {
                 unreachable!("a cascade statement plans a DML root");
             };
             let handled = handle_foreign_key_trigger(
@@ -1390,6 +1418,24 @@ pub(crate) struct FKCheckRuntimeStats {
     pub(crate) check: Duration,
     pub(crate) lock: Duration,
     pub(crate) keys: usize,
+}
+
+/// Go `updateFKCheckLockStats`: a pessimistic statement locks the keys its
+/// foreign-key checks deferred after it ran, and `lock` is what that took.
+pub fn update_fk_check_lock_stats(
+    plan: &PhysicalPlan,
+    runtime_stats: &tidb_execdetails::runtime_stats::RuntimeStatsColl,
+    lock: Duration,
+) {
+    let PhysicalPlan::Dml(root) = plan else {
+        return;
+    };
+    for check in root.fk_triggers.iter().filter(|trigger| !matches!(trigger.kind, FkTriggerKind::Cascade { .. })) {
+        runtime_stats.register_stats(
+            i64::from(check.id),
+            Box::new(FKCheckRuntimeStats { total: lock, lock, ..FKCheckRuntimeStats::default() }),
+        );
+    }
 }
 
 impl tidb_execdetails::RuntimeStats for FKCheckRuntimeStats {

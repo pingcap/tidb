@@ -112,7 +112,7 @@ fn check_valid(
     // Go `is.GetTableReferredForeignKeys`: children created earlier with
     // `foreign_key_checks=0` that reference this (new) table, each read
     // through `is.TableByName`.
-    for referred in get_table_referred_foreign_keys(catalog, &schema_l, table.name.lowercase()) {
+    for referred in catalog.get_table_referred_foreign_keys(&schema_l, table.name.lowercase()) {
         let Some((_, child)) = catalog.table_info_by_name(
             referred.child_schema.original(),
             referred.child_table.original(),
@@ -224,7 +224,7 @@ pub(crate) fn check_recover_table_foreign_keys(
             return Err(unsupported("recover/flashback table with foreign keys"));
         }
     }
-    if !get_table_referred_foreign_keys(catalog, schema, &name).is_empty() {
+    if !catalog.get_table_referred_foreign_keys(schema, &name).is_empty() {
         return Err(unsupported("recover/flashback table referenced by foreign keys"));
     }
     Ok(())
@@ -241,60 +241,6 @@ pub(crate) fn is_permanent_recover_table_foreign_key_error(error: &tidb_ddl_buil
     .any(|proto| error.equal(proto))
 }
 
-/// Go `InfoSchema.GetTableReferredForeignKeys`: the foreign keys of every
-/// table that cite `schema`.`table`, as `addReferredForeignKeys` builds the
-/// `referredForeignKeyMap` entry -- version-1 keys only, ordered by child
-/// schema, child table and key name.
-pub(crate) fn get_table_referred_foreign_keys(
-    catalog: &SessionExtendedInfoSchema,
-    schema: &str,
-    table: &str,
-) -> Vec<ReferredFKInfo> {
-    let (schema, table) = (
-        tidb_hack::go_to_lower(schema),
-        tidb_hack::go_to_lower(table),
-    );
-    if let Some(v2) = catalog.v2() {
-        return v2.get_table_referred_foreign_keys(&schema, &table);
-    }
-    let mut referred = Vec::new();
-    for database in &catalog.stored_schemas() {
-        for child in database.read().deprecated_tables.iter_deref() {
-            let child = child.read();
-            for fk in child.foreign_keys.iter_deref() {
-                let fk = fk.read();
-                if fk.version < FK_VERSION1
-                    || fk.ref_schema.lowercase() != schema
-                    || fk.ref_table.lowercase() != table
-                {
-                    continue;
-                }
-                referred.push(ReferredFKInfo {
-                    cols: tidb_model::serde_helpers::GoValueSlice::allocated(
-                        fk.ref_cols.snapshot(),
-                    ),
-                    child_schema: database.read().name.clone(),
-                    child_table: child.name.clone(),
-                    child_fk_name: fk.name.clone(),
-                });
-            }
-        }
-    }
-    referred.sort_by(|left, right| {
-        (
-            left.child_schema.lowercase(),
-            left.child_table.lowercase(),
-            left.child_fk_name.lowercase(),
-        )
-            .cmp(&(
-                right.child_schema.lowercase(),
-                right.child_table.lowercase(),
-                right.child_fk_name.lowercase(),
-            ))
-    });
-    referred
-}
-
 /// Go `checkTableHasForeignKeyReferred`: the first key, from a table that
 /// still exists and is not among `ignored` (schema, table) pairs, that cites
 /// `schema`.`table`. `None` when `fk_check` is off.
@@ -308,7 +254,7 @@ pub(crate) fn check_table_has_foreign_key_referred(
     if !fk_check {
         return None;
     }
-    get_table_referred_foreign_keys(catalog, schema, table)
+    catalog.get_table_referred_foreign_keys(schema, table)
         .into_iter()
         .filter(|referred| {
             !ignored.iter().any(|(ignored_schema, ignored_table)| {
@@ -335,7 +281,7 @@ pub(crate) fn check_index_needed_in_foreign_key(
     tb_info: &TableInfo,
     idx_info: &IndexInfo,
 ) -> Refusal<()> {
-    let referred_fks = get_table_referred_foreign_keys(catalog, db_name, tb_info.name.original());
+    let referred_fks = catalog.get_table_referred_foreign_keys(db_name, tb_info.name.original());
     if tb_info.foreign_keys.is_empty() && referred_fks.is_empty() {
         return Ok(());
     }
@@ -404,7 +350,7 @@ pub(crate) fn check_drop_column_with_foreign_key_constraint(
             ));
         }
     }
-    for referred_fk in get_table_referred_foreign_keys(catalog, db_name, tb_info.name.original()) {
+    for referred_fk in catalog.get_table_referred_foreign_keys(db_name, tb_info.name.original()) {
         if referred_fk
             .cols
             .iter()
@@ -498,7 +444,7 @@ pub(crate) fn check_modify_column_with_foreign_key_constraint(
             }
         }
     }
-    for referred_fk in get_table_referred_foreign_keys(catalog, db_name, tb_info.name.original()) {
+    for referred_fk in catalog.get_table_referred_foreign_keys(db_name, tb_info.name.original()) {
         for (i, col) in referred_fk.cols.iter().enumerate() {
             if col.lowercase() != original_name {
                 continue;

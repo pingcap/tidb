@@ -35,67 +35,72 @@ use tidb_planner_util::path::AccessPath;
 /// an index lookup driven by the outer row.
 pub struct CorrelateSolver;
 
+/// Go `correlateResult`.
+struct CorrelateResult {
+    plan: LogicalPlan,
+    changed: bool,
+    has_table_sample: bool,
+}
+
 impl CorrelateSolver {
     /// Go `(*CorrelateSolver).correlate`.
-    fn correlate(ctx: &RuleContext<'_>, mut p: LogicalPlan) -> Result<(LogicalPlan, bool), PlanError> {
+    fn correlate(ctx: &RuleContext<'_>, mut p: LogicalPlan) -> Result<CorrelateResult, PlanError> {
+        // CTEs are optimized independently.
         if matches!(p, LogicalPlan::CTE(_)) {
-            return Ok((p, false));
+            return Ok(CorrelateResult { plan: p, changed: false, has_table_sample: false });
         }
 
-        let mut plan_changed = false;
+        let mut changed = false;
+        let mut has_table_sample =
+            matches!(&p, LogicalPlan::DataSource(source) if source.sample_info.is_some());
+        // Report samples anywhere in this subtree to the parent. Only the
+        // inner child would be reopened for each outer key at this join.
+        let mut inner_has_table_sample = false;
         let children = std::mem::take(p.base_mut().children_mut());
         let mut new_children = Vec::with_capacity(children.len());
-        for child in children {
-            let (np, changed) = Self::correlate(ctx, child)?;
-            plan_changed = plan_changed || changed;
-            new_children.push(np);
+        for (index, child) in children.into_iter().enumerate() {
+            let child = Self::correlate(ctx, child)?;
+            changed |= child.changed;
+            has_table_sample |= child.has_table_sample;
+            if index == 1 {
+                inner_has_table_sample = child.has_table_sample;
+            }
+            new_children.push(child.plan);
         }
         p.base_mut().set_children(new_children);
+        let unconverted = |plan| Ok(CorrelateResult { plan, changed, has_table_sample });
 
         let LogicalPlan::Join(join) = &p else {
-            return Ok((p, plan_changed));
+            return unconverted(p);
         };
         if !is_semi_join(join.join_type) || !join.prefer_correlate {
-            return Ok((p, plan_changed));
+            return unconverted(p);
+        }
+        // A table sample does not reset its sampler when it is opened again.
+        if inner_has_table_sample {
+            return unconverted(p);
         }
         if join.equal_conditions.is_empty() {
-            return Ok((p, plan_changed));
+            return unconverted(p);
         }
         if !join.na_eq_conditions.is_empty()
             || !join.left_conditions.is_empty()
             || !join.other_conditions.is_empty()
         {
-            return Ok((p, plan_changed));
+            return unconverted(p);
         }
 
         let left_schema = join.base.children()[0].schema().cloned().unwrap_or_default();
         let right_schema = join.base.children()[1].schema().cloned().unwrap_or_default();
-
-        // A NULL on either side of a LeftOuterSemi / AntiLeftOuterSemi key
-        // answers NULL, which the correlated filter cannot.
-        if matches!(
-            join.join_type,
-            LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi
-        ) {
-            for eq_cond in &join.equal_conditions {
-                let Some((left_col, right_col)) = join_key_columns(eq_cond, &left_schema, &right_schema)
-                else {
-                    return Ok((p, plan_changed));
-                };
-                if !has_not_null_flag(left_col) || !has_not_null_flag(right_col) {
-                    return Ok((p, plan_changed));
-                }
-            }
-        }
 
         let mut sel_conds =
             Vec::with_capacity(join.equal_conditions.len() + join.right_conditions.len());
         let mut cor_cols = Vec::with_capacity(join.equal_conditions.len());
         for eq_cond in &join.equal_conditions {
             let Some((cond, cor_col)) =
-                Self::build_correlated_cond(ctx, eq_cond, &left_schema, &right_schema)?
+                Self::build_correlated_cond(ctx, eq_cond, &left_schema, &right_schema, join)?
             else {
-                return Ok((p, plan_changed));
+                return unconverted(p);
             };
             sel_conds.push(cond);
             cor_cols.push(cor_col);
@@ -103,7 +108,7 @@ impl CorrelateSolver {
         sel_conds.extend(join.right_conditions.iter().cloned());
 
         let Some(cloned_inner) = clone_logical_subtree(ctx, &join.base.children()[1]) else {
-            return Ok((p, plan_changed));
+            return unconverted(p);
         };
         let cloned_inner = lift_data_source_conds(ctx, cloned_inner);
 
@@ -116,7 +121,7 @@ impl CorrelateSolver {
 
         let Ok((_, mut inner_plan)) = LogicalPlan::Selection(Box::new(sel)).predicate_push_down(ctx, Vec::new())
         else {
-            return Ok((p, plan_changed));
+            return unconverted(p);
         };
 
         reset_stats_for_correlated_ds(&mut inner_plan);
@@ -154,7 +159,7 @@ impl CorrelateSolver {
             cor_cols,
             ..LogicalApply::default()
         };
-        Ok((LogicalPlan::Apply(Box::new(ap)), true))
+        Ok(CorrelateResult { plan: LogicalPlan::Apply(Box::new(ap)), changed: true, has_table_sample })
     }
 
     /// Go `(*CorrelateSolver).buildCorrelatedCond`: `rightCol <op>
@@ -164,10 +169,20 @@ impl CorrelateSolver {
         eq_cond: &ScalarFunction,
         left_schema: &Schema,
         right_schema: &Schema,
+        join: &LogicalJoin,
     ) -> Result<Option<(Expression, CorrelatedColumn)>, PlanError> {
         let Some((left_col, right_col)) = join_key_columns(eq_cond, left_schema, right_schema) else {
             return Ok(None);
         };
+        // A positive IN under OR can also use an existence probe when its
+        // marker only feeds the filter. NOT IN and other scalar uses must
+        // preserve UNKNOWN. Check the current schemas, including outer-join
+        // null extension.
+        let can_treat_unknown_as_false = join.join_type == LogicalJoinType::Semi
+            || (join.join_type == LogicalJoinType::LeftOuterSemi && join.can_treat_unknown_as_false);
+        if !can_treat_unknown_as_false && !(has_not_null_flag(left_col) && has_not_null_flag(right_col)) {
+            return Ok(None);
+        }
         let cor_col = CorrelatedColumn::new(left_col.clone());
         let cond = ctx
             .builder
@@ -355,7 +370,7 @@ impl LogicalOptRule for CorrelateSolver {
         ctx: &RuleContext<'_>,
         plan: LogicalPlan,
     ) -> Result<(LogicalPlan, bool), (LogicalPlan, PlanError)> {
-        Self::correlate(ctx, plan).map_err(|error| (LogicalPlan::rule_error_placeholder(), error))
+        Self::correlate(ctx, plan).map(|result| (result.plan, result.changed)).map_err(|error| (LogicalPlan::rule_error_placeholder(), error))
     }
 
     fn name(&self) -> &'static str {

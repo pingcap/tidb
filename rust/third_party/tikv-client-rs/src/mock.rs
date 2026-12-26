@@ -110,8 +110,6 @@ pub struct MockPdClient {
     #[new(default)]
     split_region_keys: Arc<Mutex<Vec<Vec<Vec<u8>>>>>,
     #[new(default)]
-    split_region_ids: Arc<Mutex<Vec<u64>>>,
-    #[new(default)]
     scattered_region_ids: Arc<Mutex<Vec<Vec<u64>>>>,
     #[new(default)]
     operator_region_ids: Arc<Mutex<Vec<u64>>>,
@@ -172,7 +170,6 @@ impl MockPdClient {
             loaded_keyspaces: Arc::default(),
             regions: Arc::default(),
             split_region_keys: Arc::default(),
-            split_region_ids: Arc::default(),
             scattered_region_ids: Arc::default(),
             operator_region_ids: Arc::default(),
             operators: Arc::default(),
@@ -302,11 +299,6 @@ impl MockPdClient {
     #[cfg(test)]
     pub(crate) fn split_region_keys(&self) -> Vec<Vec<Vec<u8>>> {
         self.split_region_keys.lock().unwrap().clone()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_split_region_ids(&self, region_ids: Vec<u64>) {
-        *self.split_region_ids.lock().unwrap() = region_ids;
     }
 
     #[cfg(test)]
@@ -444,7 +436,7 @@ impl PdClient for MockPdClient {
         _retry_limit: u64,
     ) -> Result<Vec<u64>> {
         self.split_region_keys.lock().unwrap().push(split_keys);
-        Ok(self.split_region_ids.lock().unwrap().clone())
+        Ok(Vec::new())
     }
 
     async fn scatter_regions(

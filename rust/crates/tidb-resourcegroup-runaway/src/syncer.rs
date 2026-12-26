@@ -16,6 +16,7 @@
 //! `mysql.tidb_runaway_watch_done` that keep every node's watch list in step.
 
 use std::sync::Arc;
+use tidb_datatype::DatumRow as _;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -267,21 +268,6 @@ fn go_time_utc(datum: &Datum) -> Option<DateTime<Utc>> {
     }
 }
 
-fn datum_i64(datum: Option<&Datum>) -> i64 {
-    match datum {
-        Some(Datum::Int(value)) => *value,
-        Some(Datum::UInt(value)) => *value as i64,
-        _ => 0,
-    }
-}
-
-fn datum_string(datum: Option<&Datum>) -> String {
-    match datum {
-        Some(Datum::Null) | None => String::new(),
-        Some(datum) => datum.sql_string().unwrap_or_default(),
-    }
-}
-
 /// Go `decodeQuarantineRecord`: `None` when `start_time` or a non-NULL
 /// `end_time` fails to convert.
 fn decode_quarantine_record(row: &[Datum], cols: QuarantineColumns) -> Option<QuarantineRecord> {
@@ -291,18 +277,18 @@ fn decode_quarantine_record(row: &[Datum], cols: QuarantineColumns) -> Option<Qu
         Some(datum) => go_time_utc(datum)?,
     };
     Some(QuarantineRecord {
-        id: datum_i64(row.get(cols.id)),
-        resource_group_name: datum_string(row.get(cols.resource_group_name)),
+        id: row.get_int64(cols.id),
+        resource_group_name: row.get_string(cols.resource_group_name),
         start_time,
         end_time,
-        watch: rmpb::RunawayWatchType::try_from(datum_i64(row.get(cols.watch)) as i32)
+        watch: rmpb::RunawayWatchType::try_from(row.get_int64(cols.watch) as i32)
             .unwrap_or(rmpb::RunawayWatchType::NoneWatch),
-        watch_text: datum_string(row.get(cols.watch_text)),
-        source: datum_string(row.get(cols.source)),
-        action: rmpb::RunawayAction::try_from(datum_i64(row.get(cols.action)) as i32)
+        watch_text: row.get_string(cols.watch_text),
+        source: row.get_string(cols.source),
+        action: rmpb::RunawayAction::try_from(row.get_int64(cols.action) as i32)
             .unwrap_or(rmpb::RunawayAction::NoneAction),
-        switch_group_name: datum_string(row.get(cols.switch_group_name)),
-        exceed_cause: datum_string(row.get(cols.exceed_cause)),
+        switch_group_name: row.get_string(cols.switch_group_name),
+        exceed_cause: row.get_string(cols.exceed_cause),
     })
 }
 

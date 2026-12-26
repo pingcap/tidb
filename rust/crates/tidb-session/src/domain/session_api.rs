@@ -42,6 +42,12 @@ pub trait ActiveQueryCancellation: Send + Sync {
         let _ = signal;
         self.cancel();
     }
+
+    /// Fires it because the server closed the connection (Go
+    /// `KillAllConnections`).
+    fn shutdown(&self) {
+        self.cancel();
+    }
 }
 
 impl ActiveQueryCancellation for tidb_variable::mem_quota::CommandCancellation {
@@ -52,11 +58,17 @@ impl ActiveQueryCancellation for tidb_variable::mem_quota::CommandCancellation {
     fn cancel_with(&self, signal: tidb_sqlkiller::KillSignal) {
         tidb_variable::mem_quota::CommandCancellation::cancel_with(self, signal);
     }
+
+    fn shutdown(&self) {
+        tidb_variable::mem_quota::CommandCancellation::shutdown(self);
+    }
 }
 
 #[derive(Default)]
 struct ConnectionCancellationState {
     requested: bool,
+    /// Go `connStatusShutdown`: the server closed the connection.
+    shutdown: bool,
     generation: u64,
     active: Option<Arc<dyn ActiveQueryCancellation>>,
 }
@@ -81,7 +93,7 @@ impl ConnectionCancellation {
         &self,
         cancellation: Arc<dyn ActiveQueryCancellation>,
     ) -> QueryCancellationLease {
-        let (generation, requested) = {
+        let (generation, requested, shutdown) = {
             let mut state = self
                 .state
                 .lock()
@@ -90,9 +102,11 @@ impl ConnectionCancellation {
             let generation = state.generation;
             let requested = state.requested;
             state.active = Some(Arc::clone(&cancellation));
-            (generation, requested)
+            (generation, requested, state.shutdown)
         };
-        if requested {
+        if shutdown {
+            cancellation.shutdown();
+        } else if requested {
             cancellation.cancel();
         }
         QueryCancellationLease {
@@ -101,19 +115,31 @@ impl ConnectionCancellation {
         }
     }
 
-    /// Cancels the connection's running statement (Go `KILL QUERY`).
+    /// Go `KillAllConnections` for this connection: the server closes it and
+    /// interrupts its running statement.
     pub fn cancel(&self) {
-        let cancellation = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.requested = true;
-            state.active.clone()
-        };
-        if let Some(cancellation) = cancellation {
-            cancellation.cancel();
+        if let Some(active) = self.request_cancel(true) {
+            active.shutdown();
         }
+    }
+
+    /// Go `Server.kill` of the connection: a client's `KILL` ends it.
+    fn kill(&self) {
+        if let Some(active) = self.request_cancel(false) {
+            active.cancel();
+        }
+    }
+
+    /// Latches the request for the connection's later statements; the
+    /// statement running now is returned to be interrupted.
+    fn request_cancel(&self, shutdown: bool) -> Option<Arc<dyn ActiveQueryCancellation>> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.requested = true;
+        state.shutdown |= shutdown;
+        state.active.clone()
     }
 
     /// Cancels only the statement running right now, leaving the connection
@@ -240,12 +266,12 @@ impl ProcessKillTarget for ConnectionKillTarget {
     }
 
     fn kill_connection(&self) {
-        self.cancellation.cancel();
+        self.cancellation.kill();
         self.close.request();
     }
 
     fn kill_connection_with_normal_close_msg(&self, normal_close_msg: &str) {
-        self.cancellation.cancel();
+        self.cancellation.kill();
         self.close.request_with_normal_close_msg(normal_close_msg);
     }
 }
@@ -537,19 +563,15 @@ impl<'a> QueryResult<'a> {
         self
     }
 
-    /// Attaches the statement values Go's `writeEOF` forwards to its
-    /// deprecated-EOF OK packet. Legacy EOF clients ignore these fields.
+    /// [`Self::with_statement_status`], and the statement values Go's
+    /// `writeEOF` forwards to its deprecated-EOF OK packet. Legacy EOF clients
+    /// ignore those.
     #[must_use]
-    pub fn with_statement_output(
-        mut self,
-        affected_rows: u64,
-        last_insert_id: u64,
-        info: Vec<u8>,
-    ) -> Self {
-        self.affected_rows = affected_rows;
-        self.last_insert_id = last_insert_id;
-        self.info = info;
-        self
+    pub fn with_statement_output(mut self, output: &crate::domain::resultset_source::StatementStatus<'_>) -> Self {
+        self.affected_rows = output.affected_rows;
+        self.last_insert_id = output.last_insert_id;
+        self.info = output.info.to_vec();
+        self.with_statement_status(output.warnings, output.status)
     }
 
     /// The status word for the EOF packets that frame this result set.
@@ -643,10 +665,10 @@ impl ResultSetSource for ProcessTrackedResultSet<'_> {
     fn statement_status(&self) -> Option<crate::domain::resultset_source::StatementStatus<'_>> {
         self.inner.statement_status()
     }
-    fn new_chunk(&self) -> Option<tidb_chunk::chunk::Chunk> {
+    fn new_chunk(&self) -> tidb_chunk::chunk::Chunk {
         self.inner.new_chunk()
     }
-    fn new_write_chunk(&self) -> Option<tidb_chunk::chunk::Chunk> {
+    fn new_write_chunk(&mut self) -> tidb_chunk::chunk::Chunk {
         self.inner.new_write_chunk()
     }
     fn next_chunk(
@@ -657,13 +679,6 @@ impl ResultSetSource for ProcessTrackedResultSet<'_> {
     }
     fn field_types(&self) -> &[tidb_datatype::FieldType] {
         self.inner.field_types()
-    }
-
-    fn next_batch(
-        &mut self,
-        max_rows: usize,
-    ) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_terror::MysqlError> {
-        self.inner.next_batch(max_rows)
     }
 
     fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {
@@ -710,10 +725,10 @@ impl ResultSetSource for BoxedResultSetSource<'_> {
     fn statement_status(&self) -> Option<crate::domain::resultset_source::StatementStatus<'_>> {
         self.inner.statement_status()
     }
-    fn new_chunk(&self) -> Option<tidb_chunk::chunk::Chunk> {
+    fn new_chunk(&self) -> tidb_chunk::chunk::Chunk {
         self.inner.new_chunk()
     }
-    fn new_write_chunk(&self) -> Option<tidb_chunk::chunk::Chunk> {
+    fn new_write_chunk(&mut self) -> tidb_chunk::chunk::Chunk {
         self.inner.new_write_chunk()
     }
     fn next_chunk(
@@ -724,13 +739,6 @@ impl ResultSetSource for BoxedResultSetSource<'_> {
     }
     fn field_types(&self) -> &[tidb_datatype::FieldType] {
         self.inner.field_types()
-    }
-
-    fn next_batch(
-        &mut self,
-        max_rows: usize,
-    ) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_terror::MysqlError> {
-        self.inner.next_batch(max_rows)
     }
 
     fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {
@@ -784,5 +792,23 @@ pub struct SessionContext {
     pub cancellation: ConnectionCancellation,
     /// Handle a `KILL` uses to end this connection.
     pub close: ConnectionClose,
+}
+
+impl SessionContext {
+    /// A session TiDB opens for itself: no client, no user.
+    #[must_use]
+    pub fn internal(connection_id: u64) -> Self {
+        Self {
+            connection_id,
+            peer_addr: crate::domain::peer_address::PeerAddress::Tcp(std::net::SocketAddr::from(([127, 0, 0, 1], 0))),
+            identity: AuthenticatedIdentity::internal(),
+            client_capability: 0,
+            tls_state: None,
+            compression_algorithm: tidb_mysql::consts::CompressionNone,
+            compression_level: 0,
+            cancellation: ConnectionCancellation::default(),
+            close: ConnectionClose::default(),
+        }
+    }
 }
 

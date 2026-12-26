@@ -36,6 +36,8 @@ mod collation;
 pub mod sort_key_pattern;
 mod compare;
 pub mod conversion_context;
+mod datum_row;
+pub use datum_row::DatumRow;
 pub mod datum_text;
 mod convert;
 mod core_time;
@@ -51,7 +53,6 @@ mod field_name;
 mod field_type;
 mod fsp;
 mod json_path;
-pub mod json_scanner;
 mod mydecimal;
 mod mysql_time;
 mod numeric_helper;
@@ -121,7 +122,7 @@ pub use collation::{
     substitute_missing_collation_to_default, supported_collations, CollationError, Collator,
     WildcardPattern, DEFAULT_LEN,
 };
-pub use compare::{compare_int, vec_compare_ii, vec_compare_iu, vec_compare_ui, vec_compare_uu};
+pub use compare::{compare_int, int_ordering, vec_compare_ii, vec_compare_iu, vec_compare_ui, vec_compare_uu};
 pub use conversion_context::{
     ConversionContext, ConversionFlags, ConversionLocation, DateModes, DEFAULT_STATEMENT_FLAGS,
     STRICT_FLAGS,
@@ -134,7 +135,7 @@ pub use convert::{
     json_to_decimal, json_to_float, json_to_int, json_to_int64, number_to_duration,
     parse_duration_in_context, parse_duration_with_flags, round_integer_string, scalar_to_string, str_to_datetime,
     str_to_duration, str_to_float, str_to_int, str_to_uint, valid_float_prefix,
-    valid_integer_prefix, warning_subject_byte_cap, Converted, DurationOrTime, NumericPrefix,
+    valid_integer_prefix, Converted, DurationOrTime, NumericPrefix,
     ScalarConversionError, ScalarConversionEvent, ScalarStringValue,
 };
 pub use core_time::{
@@ -188,7 +189,7 @@ pub use field_name::{
 pub use field_type::{
     agg_field_type, aggregate_eval_type, default_field_type_for_value, enum_set_display_length,
     enum_set_display_length_from_lengths, field_type_has_charset, infer_param_type_from_datum,
-    merge_field_type, parser_default_field_type_for_value, set_type_flag, str_to_type, type_str,
+    merge_field_type, parser_default_field_type_for_value, set_type_flag, str_to_type, try_to_fix_flen_of_datetime, type_str,
     type_to_str, GeometryType, RuntimeCollator, FieldType, SharedFieldType, FieldTypeBuilder, FieldTypeCode, FieldTypeFlags, FieldTypeValue,
     MAX_DECIMAL_SCALE, MAX_DECIMAL_WIDTH, set_strict_integer_display_width, strict_integer_display_width, UNSPECIFIED_LENGTH,
     VAR_STORAGE_LEN,
@@ -229,7 +230,7 @@ pub use time_parse::{
     parse_time_error_text, parse_time_from_int64, parse_time_from_num, parse_time_from_year,
     numeric_dst_clock_text, parse_time_num_error_text, parse_time_with_flags,
     parse_year, time_from_days,
-    timestamp_diff, ParsedInterval, ParsedTime,
+    timestamp_diff, truncates_datetime, ParsedInterval, ParsedTime,
 };
 pub use truncate::{is_truncation_error_code, TruncationPolicy};
 pub use vector::{

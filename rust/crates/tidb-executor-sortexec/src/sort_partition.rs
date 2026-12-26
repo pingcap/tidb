@@ -197,9 +197,6 @@ pub struct SortPartition {
     disk_chunk_idx: usize,
     disk_chunk: Option<Chunk>,
     disk_row: usize,
-    /// The key of the row the cursor currently sits on, for the multi-way
-    /// merge to compare without materializing the row.
-    head_key: Option<Vec<Datum>>,
 }
 
 impl SortPartition {
@@ -232,7 +229,6 @@ impl SortPartition {
             disk_chunk_idx: 0,
             disk_chunk: None,
             disk_row: 0,
-            head_key: None,
         }
     }
 
@@ -681,36 +677,6 @@ impl SortPartition {
         Ok(())
     }
 
-    /// Positions the cursor on the next unread row and computes its key.
-    /// Returns `false` once the partition is exhausted (Go's empty `chunk.Row`).
-    pub fn load_head<C: Columns>(
-        &mut self,
-        by_items: &[ByItems],
-        ctx: &C,
-    ) -> Result<bool, ExecError> {
-        if self.head_key.is_some() {
-            return Ok(true);
-        }
-        if self.in_disk.is_some() {
-            if !self.position_disk_cursor()? {
-                return Ok(false);
-            }
-            let chunk = self.disk_chunk.as_ref().expect("positioned chunk");
-            self.head_key = Some(eval_sort_key(by_items, ctx, chunk.get_row(self.disk_row))?);
-            return Ok(true);
-        }
-        if self.cursor >= self.rows.len() {
-            return Ok(false);
-        }
-        self.head_key = Some(eval_sort_key(by_items, ctx, self.rows[self.cursor].of(&self.chunks))?);
-        Ok(true)
-    }
-
-    /// The key of the row the cursor sits on; `load_head` must have run.
-    pub fn head_key(&self) -> Option<&[Datum]> {
-        self.head_key.as_deref()
-    }
-
     /// Appends the cursor's row to `req` and advances past it.
     pub fn take_head_into(&mut self, req: &mut Chunk) {
         if self.in_disk.is_some() {
@@ -721,7 +687,6 @@ impl SortPartition {
             req.append_row(self.rows[self.cursor].of(&self.chunks));
             self.cursor += 1;
         }
-        self.head_key = None;
     }
 
     /// Streams one already-sorted run directly into `req`.
@@ -816,4 +781,21 @@ pub fn spill_action(
 
 fn spill_error(error: tidb_chunk::chunk_in_disk::DiskError) -> ExecError {
     ExecError::SpillFailed(error.to_string())
+}
+
+impl crate::multi_way_merge::MultiWayMergeSource for SortPartition {
+    /// Go `getNextSortedRow`.
+    fn next_key<C: Columns>(&mut self, by_items: &[ByItems], ctx: &C) -> Result<Option<Vec<Datum>>, ExecError> {
+        if self.in_disk.is_some() {
+            if !self.position_disk_cursor()? {
+                return Ok(None);
+            }
+            let chunk = self.disk_chunk.as_ref().expect("positioned chunk");
+            return eval_sort_key(by_items, ctx, chunk.get_row(self.disk_row)).map(Some);
+        }
+        let Some(row) = self.rows.get(self.cursor) else {
+            return Ok(None);
+        };
+        eval_sort_key(by_items, ctx, row.of(&self.chunks)).map(Some)
+    }
 }

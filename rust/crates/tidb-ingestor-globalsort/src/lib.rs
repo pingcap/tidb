@@ -19,7 +19,7 @@ mod util;
 #[cfg(test)]
 mod tests;
 
-pub use engine::{Engine, EngineConfig, MemoryIngestData};
+pub use engine::{Engine, EngineConfig, EngineResource, MemoryIngestData};
 pub use kvgroup::{index_id_2_kv_group, kv_group_2_index_id, DATA_KV_GROUP};
 pub use merge::{merge_overlapping_files, MergeCollector, MergeOperator, MAX_MERGING_FILES_PER_THREAD};
 pub use reader::read_kv_files_async;
@@ -43,10 +43,6 @@ pub(crate) fn other(message: impl Into<String>) -> Error {
 /// A `simplesst` error, kept as itself.
 pub(crate) fn sst(e: tidb_ingestor_simplesst::Error) -> Error {
     Box::new(e)
-}
-
-pub(crate) fn str_field(key: &'static str, value: &str) -> tidb_log::Field {
-    tidb_log::Field::new(key, tidb_log::Value::Str(value.to_owned()))
 }
 
 pub(crate) fn int_field(key: &'static str, value: i64) -> tidb_log::Field {

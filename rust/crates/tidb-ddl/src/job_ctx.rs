@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, PoisonError};
 use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tidb_cpuprofile::labels::LabelSet;
 use tidb_model::ActionType;
@@ -46,10 +46,8 @@ pub(crate) struct ReorgContext {
     pub(crate) cloud_storage_uri: String,
     /// Go `analyzeDone`: the running ANALYZE's report, an error or none.
     pub(crate) analyze_done: Option<mpsc::Receiver<Option<String>>>,
-    /// Go `analyzeStartTime`.
-    pub(crate) analyze_start_time: Option<Instant>,
-    /// Go `analyzeCumulativeTimeout`.
-    pub(crate) analyze_cumulative_timeout: Option<Duration>,
+    /// Go `analyzeCancel`: ends the running ANALYZE.
+    pub(crate) analyze_cancel: Option<tidb_gocontext::CancelFunc>,
 }
 
 impl ReorgContext {
@@ -94,7 +92,7 @@ fn ddl_backfiller(job_type: ActionType) -> Option<&'static str> {
 }
 
 /// Go `getDDLRequestSource`.
-fn get_ddl_request_source(job_type: ActionType) -> String {
+pub(crate) fn get_ddl_request_source(job_type: ActionType) -> String {
     match ddl_backfiller(job_type) {
         Some(tp) => format!("{}{tp}", tidb_kv::INTERNAL_TXN_BACKFILL_DDL_PREFIX),
         None => tidb_kv::INTERNAL_TXN_DDL.to_owned(),
@@ -239,12 +237,16 @@ pub(crate) fn get_resource_group_tagger_for_top_sql(
         .and_then(|ctx| ctx.get_resource_group_tagger_for_top_sql(keyspace))
 }
 
-/// Go `removeJobCtx`: the job is done with its context.
-pub(crate) fn remove_job_ctx(job: JobKey) {
-    JOB_CTX_MAP
+/// Go `removeJobCtx`: the job is done with its context, and an ANALYZE it
+/// still runs ends.
+pub(crate) fn remove_job_ctx(job_id: JobKey) {
+    let removed = JOB_CTX_MAP
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .remove(&job);
+        .remove(&job_id);
+    if let Some(cancel) = removed.and_then(|ctx| ctx.analyze_cancel) {
+        cancel.cancel();
+    }
 }
 
 #[cfg(test)]
@@ -403,9 +405,7 @@ impl SchemaVersionManager {
                 Ok(())
             },
         );
-        tidb_metrics::ddl::DDL_WORKER_OPERATION_DURATION
-            .with_label_values(&["incr_schema_ver", "*", "*"])
-            .observe(start.elapsed().as_secs_f64());
+        tidb_metrics::ddl::observe_ddl_worker_operation("incr_schema_ver", "*", "*", start);
         result.map(|()| schema_version)
     }
 
@@ -422,9 +422,7 @@ impl SchemaVersionManager {
         while held.is_some() {
             held = self.unlocked.wait(held).unwrap_or_else(PoisonError::into_inner);
         }
-        tidb_metrics::ddl::DDL_WORKER_OPERATION_DURATION
-            .with_label_values(&["lock_schema_ver", "*", "*"])
-            .observe(start.elapsed().as_secs_f64());
+        tidb_metrics::ddl::observe_ddl_worker_operation("lock_schema_ver", "*", "*", start);
         *held = Some(Instant::now());
         self.lock_owner.store(job_id, Ordering::SeqCst);
     }
@@ -438,9 +436,7 @@ impl SchemaVersionManager {
         self.lock_owner.store(0, Ordering::SeqCst);
         let mut held = self.schema_version_mu.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(lock_start) = held.take() {
-            tidb_metrics::ddl::DDL_WORKER_OPERATION_DURATION
-                .with_label_values(&["lock_ver_duration", "*", "*"])
-                .observe(lock_start.elapsed().as_secs_f64());
+            tidb_metrics::ddl::observe_ddl_worker_operation("lock_ver_duration", "*", "*", lock_start);
         }
         drop(held);
         self.unlocked.notify_one();

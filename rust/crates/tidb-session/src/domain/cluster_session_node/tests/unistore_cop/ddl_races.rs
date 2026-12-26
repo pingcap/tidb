@@ -42,6 +42,17 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 /// against the schema before `first` and its job runs after. Answers both,
 /// with the second session.
 fn queued_behind(stack: &UnistoreClusterStack, setup: &[&str], first: &str, second: &str) -> (String, String, Session) {
+    queued_behind_step(stack, setup, |_| true, first, second)
+}
+
+/// The same, with `second` admitted once a job's next step is one of `step`.
+fn queued_behind_step(
+    stack: &UnistoreClusterStack,
+    setup: &[&str],
+    step: fn(&tidb_model::Job) -> bool,
+    first: &str,
+    second: &str,
+) -> (String, String, Session) {
     let mut tk = session(stack, 1001);
     exec_all(&mut tk, &["set tidb_enable_exchange_partition = on"]);
     exec_all(&mut tk, setup);
@@ -49,8 +60,9 @@ fn queued_behind(stack: &UnistoreClusterStack, setup: &[&str], first: &str, seco
     let started = AtomicBool::new(false);
     let hook = tidb_failpoint::enable_call_for_test(BEFORE_STEP, {
         let (later, factory, second) = (Arc::clone(&later), stack.factory.clone(), second.to_owned());
-        move |_| {
-            if started.swap(true, Ordering::SeqCst) {
+        move |job| {
+            let job = job.downcast_ref::<tidb_model::Job>().expect("the failpoint passes the job");
+            if !step(job) || started.swap(true, Ordering::SeqCst) {
                 return;
             }
             let mut other = factory.open_session(session_context(1002)).expect("session opens");
@@ -94,6 +106,38 @@ fn reorganize_partition_checks_the_partitions_of_its_turn() {
         let names = "select group_concat(partition_name order by partition_ordinal_position) from information_schema.partitions where table_schema='test' and table_name='t'";
         assert_eq!(answer(&mut tk, names), "p0,p1,p2");
     }
+}
+
+/// Go `TestCreateConstraintForTable`'s "like during exchange partition resets
+/// partition DDL state": a copy made while the source's partition is being
+/// exchanged keeps nothing of that job.
+#[test]
+fn create_like_during_an_exchange_copies_no_running_state() {
+    let (stack, _users) = cop_backed_stack();
+    let (first, second, mut tk) = queued_behind_step(
+        &stack,
+        &[
+            "set @@global.tidb_enable_check_constraint = 1",
+            "create table pt (id int primary key, check (id > 0)) partition by range (id) (partition p0 values less than (10), partition p1 values less than (20))",
+            "create table nt (id int primary key, check (id > 0))",
+        ],
+        |job| {
+            job.type_ == tidb_model::ActionType::ACTION_EXCHANGE_TABLE_PARTITION
+                && job.schema_state == tidb_model::SchemaState::WRITE_ONLY
+        },
+        "alter table pt exchange partition p0 with table nt",
+        "create table pt_like like pt",
+    );
+    assert_eq!((first.as_str(), second.as_str()), ("OK", "OK"));
+    let table = stack.factory.catalog.get_latest().table_info_by_name("test", "pt_like").expect("the copy").1;
+    let table = table.read();
+    assert!(table.exchange_partition_info.is_none());
+    let partition = table.partition.as_ref().expect("partitioned").read().clone();
+    assert_eq!(
+        (partition.ddl_state, partition.ddl_action),
+        (tidb_model::SchemaState::NONE, tidb_model::ActionType::ACTION_NONE)
+    );
+    exec_all(&mut tk, &["insert into pt_like values (1), (15)", "admin check table pt_like"]);
 }
 
 /// Go `doBatchDeleteTablesRange` writes nothing for no table: the second job

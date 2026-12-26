@@ -86,7 +86,7 @@ pub(super) fn extremum(
         EvalType::Datetime | EvalType::Timestamp
     );
     if allocate {
-        crate::chunk_executor::allocate(domain, input.num_rows(), result);
+        result.allocate_for_eval_type(domain, input.num_rows());
     } else {
         vec_eval::eval_into(&function.args[0], domain, ctx, input, result)?;
     }

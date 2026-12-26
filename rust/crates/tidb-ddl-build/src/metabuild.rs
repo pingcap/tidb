@@ -54,6 +54,10 @@ impl crate::session_context::DdlSessionContext for StmtContext {
         StmtContext::set_ddl_job_in_queue(self, in_queue);
     }
 
+    fn sql_killer(&self) -> Option<std::sync::Arc<tidb_sqlkiller::SqlKiller>> {
+        Some(std::sync::Arc::clone(self.statement_memory().sql_killer()))
+    }
+
     fn enable_row_level_checksum(&self) -> bool {
         self.ddl_enable_row_level_checksum()
     }
@@ -134,10 +138,6 @@ impl crate::session_context::DdlSessionContext for StmtContext {
         StmtContext::table_lock_context(self).cloned()
     }
 
-    fn ddl_current_user(&self) -> Option<String> {
-        self.current_user_name().map(str::to_owned)
-    }
-
     fn has_explicit_replica_writer_admin(&self) -> bool {
         self.can_write_read_only_schema(None)
     }
@@ -160,9 +160,8 @@ impl crate::session_context::DdlSessionContext for StmtContext {
             .map(|check| check(database, table, "", privilege))
     }
 
-    fn ddl_login_user(&self) -> Option<(String, String)> {
-        let (user, host) = self.login_user_name()?.split_once('@')?;
-        Some((user.to_owned(), host.to_owned()))
+    fn session_user(&self) -> Option<&tidb_parser::auth::UserIdentity> {
+        StmtContext::session_user(self)
     }
 
     fn connection_charset_info(&self) -> (&str, &str) {

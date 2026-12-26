@@ -305,7 +305,7 @@ fn go_field_name(json_name: &str) -> String {
 /// zap's `zap.Duration` value as TiDB's logger encodes it (Go
 /// `time.Duration.String()`), for structured log fields.
 pub fn go_duration(duration: std::time::Duration) -> String {
-    crate::trace::format_go_duration(duration)
+    crate::util::duration::go_duration_string(crate::util::duration::duration_nanos(duration))
 }
 
 /// `units.HumanSize` of docker/go-units: four significant digits and a
@@ -496,7 +496,7 @@ fn append_go_json_value(output: &mut String, value: &Value) {
         Value::String(value) => append_go_json_string(output, value),
         Value::Bytes(value) => {
             output.push('"');
-            output.push_str(&base64_std(value));
+            output.push_str(&crate::util::base64::encode_to_string(value));
             output.push('"');
         }
         Value::Message(value) => append_go_json_message(output, value),
@@ -596,25 +596,6 @@ fn append_go_json_string(output: &mut String, value: &str) {
     }
     output.push('"');
 }
-
-fn base64_std(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let triple = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        for index in 0..4 {
-            if index <= chunk.len() {
-                output.push(ALPHABET[((triple >> (18 - 6 * index)) & 0x3f) as usize] as char);
-            } else {
-                output.push('=');
-            }
-        }
-    }
-    output
-}
-
 
 /// Go's runtime on a panic that no goroutine recovers: after printing the
 /// panic (Rust's panic hook has printed it) the process exits with status 2.
@@ -973,7 +954,6 @@ mod go_encoding_tests {
         assert_eq!(go_json_float(1e21, 64), "1e+21");
         assert_eq!(go_json_float(1e-7, 64), "1e-7");
         assert_eq!(go_json_float(0.25, 64), "0.25");
-        assert_eq!(base64_std(b"ab"), "YWI=");
     }
 
     /// Answers of docker/go-units v0.5.0's `HumanSize`.

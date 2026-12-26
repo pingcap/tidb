@@ -24,6 +24,7 @@
 //! supported; this port's expression lowering decides from its pushdown
 //! catalog instead (register row X01), so the context carries no client.
 
+use tidb_hack::collect::CollectResults;
 use tidb_expr::expression::Expression;
 use tidb_expr::expr_to_pb::{self, PbConverter};
 use tidb_expr::schema::Schema;
@@ -60,24 +61,9 @@ fn expr_to_pb(ctx: &BuildPbContext<'_>, expr: &Expression, _input: &Schema) -> O
     PbConverter::new(ctx.expr_ctx, true, &ctx.expr_ctx.time_zone()).expr_to_pb(expr)
 }
 
-/// Go `plannererrors.ErrInternal.GenWithStack("expression %v cannot be
-/// pushed down", expr.StringWithCtx(ctx, errors.RedactLogDisable))`.
-fn cannot_be_pushed_down(ctx: &BuildPbContext<'_>, expr: &Expression) -> PlanError {
-    PlanError::from(tidb_plannererrors::ERR_INTERNAL.gen_with_stack(format!(
-        "expression {} cannot be pushed down",
-        expression_string(ctx, expr)
-    )))
-}
-
 /// Go `expr.StringWithCtx(evalCtx, errors.RedactLogDisable)`.
 pub(crate) fn expression_string(ctx: &BuildPbContext<'_>, expr: &Expression) -> String {
-    tidb_expr::explain::physical_expression_text_with_columns(
-        ctx.expr_ctx,
-        expr,
-        &[],
-        tidb_expr::explain::ExpressionTextStyle::StringWithCtx(tidb_expr::explain::RedactionMode::Disabled),
-    )
-    .unwrap_or_default()
+    tidb_expr::scalar_function::string_with_ctx(expr, ctx.expr_ctx).unwrap_or_default()
 }
 
 /// Go `expression.ExpressionsToPBList`.
@@ -87,9 +73,10 @@ pub(crate) fn expression_string(ctx: &BuildPbContext<'_>, expr: &Expression) -> 
 pub fn expressions_to_pb_list(
     ctx: &BuildPbContext<'_>,
     exprs: &[Expression],
-    input: &Schema,
+    _input: &Schema,
 ) -> Result<Vec<tipb::Expr>, PlanError> {
-    exprs.iter().map(|expr| expr_to_pb(ctx, expr, input).ok_or_else(|| cannot_be_pushed_down(ctx, expr))).collect()
+    let zone = ctx.expr_ctx.time_zone();
+    expr_to_pb::expressions_to_pb_list(&PbConverter::new(ctx.expr_ctx, true, &zone), exprs).map_err(PlanError::from)
 }
 
 /// Go `expression.GroupingSets.ToPB` (`GroupingSet.ToPB` per set).
@@ -122,20 +109,11 @@ pub fn grouping_sets_to_pb(
 pub fn projection_expressions_to_pb_list(
     ctx: &BuildPbContext<'_>,
     exprs: &[Expression],
-    input: &Schema,
+    _input: &Schema,
 ) -> Result<Vec<tipb::Expr>, PlanError> {
-    exprs
-        .iter()
-        .map(|expr| {
-            let v = match expr {
-                Expression::Column(column) => {
-                    PbConverter::new(ctx.expr_ctx, true, &ctx.expr_ctx.time_zone()).column_to_pb_expr(column, false)
-                }
-                _ => expr_to_pb(ctx, expr, input),
-            };
-            v.ok_or_else(|| cannot_be_pushed_down(ctx, expr))
-        })
-        .collect()
+    let zone = ctx.expr_ctx.time_zone();
+    expr_to_pb::projection_expressions_to_pb_list(&PbConverter::new(ctx.expr_ctx, true, &zone), exprs)
+        .map_err(PlanError::from)
 }
 
 /// Go `expression.SortByItemToPB`.
@@ -484,7 +462,7 @@ impl crate::PhysicalIndexScan {
                 }
                 id => tidb_model::column::find_column_info_by_id(&table.columns, id).ok_or_else(|| no("column")),
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect_results()?;
         let pk_col_ids = if self.need_common_handle {
             tidb_table::tables::scan_from_infos::try_get_common_pk_column_ids(&table)
         } else {
@@ -647,12 +625,12 @@ impl crate::PhysicalCTESink {
         let field_types = schema_field_types(plan, store_type)?;
         Ok(tipb::Executor {
             tp: Some(tipb::ExecType::TypeCteSink as i32),
+            // The coordinator fills the two counts per task before dispatch.
             cte_sink: Some(Box::new(tipb::CteSink {
                 cte_id: self.id_for_storage as u32,
-                cte_source_num: self.cte_source_num,
-                cte_sink_num: self.cte_sink_num,
                 child: Some(child),
                 field_types,
+                ..tipb::CteSink::default()
             })),
             executor_id: Some(executor_id(plan)),
             ..go_executor()
@@ -667,11 +645,11 @@ impl crate::PhysicalCTESource {
         let field_types = schema_field_types(plan, store_type)?;
         Ok(tipb::Executor {
             tp: Some(tipb::ExecType::TypeCteSource as i32),
+            // The coordinator fills the two counts per task before dispatch.
             cte_source: Some(tipb::CteSource {
                 cte_id: self.id_for_storage as u32,
-                cte_source_num: self.cte_source_num,
-                cte_sink_num: self.cte_sink_num,
                 field_types,
+                ..tipb::CteSource::default()
             }),
             executor_id: Some(executor_id(plan)),
             ..go_executor()

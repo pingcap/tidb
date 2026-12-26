@@ -363,10 +363,11 @@ pub fn parse_server_memory_limit(text: &str) -> Result<u64, String> {
             .iter()
             .find_map(|(suffix, scale)| text.strip_suffix(suffix).map(|digits| (digits, *scale)))
             .unwrap_or((text, 1));
+        // Go `parseByteSize` shifts the uint64 count, which wraps.
         digits
             .parse::<u64>()
             .ok()
-            .and_then(|value| value.checked_mul(scale))
+            .map(|value| value.wrapping_mul(scale))
             .ok_or_else(|| format!("invalid tidb_server_memory_limit {text:?}"))?
     };
     // Go `parseMemoryLimit`'s deferred floor: a positive limit below

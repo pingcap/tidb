@@ -448,11 +448,43 @@ fn an_autocommit_update_that_loses_the_race_is_retried_at_a_new_read() {
     let opened_before = cluster.opened.load(Ordering::Acquire);
     let prepared_before = cluster.prepared.load(Ordering::Acquire);
 
+    // Go `s.retry` observes one replay, whose own `TxnCtx` has counted no
+    // statement, and logs both attempts.
+    let samples = || {
+        use tidb_metrics::session::{SESSION_RETRY, STATEMENT_PER_TRANSACTION};
+        let retries = SESSION_RETRY.with_label_values(&["general"]);
+        let statements = STATEMENT_PER_TRANSACTION.with_label_values(&["pessimistic", "ok", "general"]);
+        [
+            retries.get_sample_count(),
+            retries.get_sample_sum() as u64,
+            statements.get_sample_count(),
+            statements.get_sample_sum() as u64,
+        ]
+    };
+    let samples_before = samples();
+    let (logger, logs) = tidb_logutil::observer::new(tidb_log::Level::Warn);
+    let globals = tidb_log::replace_globals(logger);
+
     cluster.race_next_read.store(true, Ordering::Release);
     session
         .node_conn()
         .execute_write("UPDATE t SET v = v + 5 WHERE id = 1")
         .expect("a conflicted autocommit statement is retried, not refused");
+    globals.restore();
+
+    let samples_now = samples();
+    assert_eq!(std::array::from_fn::<u64, 4, _>(|i| samples_now[i] - samples_before[i]), [1, 1, 1, 0]);
+    let failed = logs.filter_message("sql");
+    assert_eq!(failed.len(), 1, "the losing commit");
+    let failed = failed[0].context_map();
+    assert_eq!(failed["label"], "general");
+    assert_eq!(failed["txn"], "Txn{state=invalid}");
+    let retrying = logs.filter_message("retrying");
+    assert_eq!(retrying.len(), 1);
+    let retrying = retrying[0].context_map();
+    assert_eq!(retrying["retryCnt"], "0");
+    assert_eq!(retrying["sql"], "UPDATE t SET v = v + 5 WHERE id = 1");
+    assert_eq!(logs.filter_message("transaction association").len(), 1);
 
     assert_eq!(
         cluster.opened.load(Ordering::Acquire),

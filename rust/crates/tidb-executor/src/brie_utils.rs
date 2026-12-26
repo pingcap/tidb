@@ -81,9 +81,8 @@ fn show_restored_create_table(
     br_comment: &str,
 ) -> Result<String, SqlQueryError> {
     if table.is_view() {
-        let view = tidb_infoschema::ViewDef::from_table_info(table).map_err(query_error)?;
         let text = crate::show::create::construct_result_of_show_create_view(
-            &view,
+            table,
             vars.sql_mode().ansi_quotes,
         );
         return Ok(format!("{br_comment}{text}"));
@@ -108,7 +107,7 @@ fn show_restored_create_table(
         };
         return Ok(format!(
             "{br_comment}{}",
-            crate::ddl_sequence::show_create_sequence(&sequence)
+            crate::ddl_sequence::show_create_sequence(&sequence, vars.session_sql_mode())
         ));
     }
     let common = tidb_table::table_from_meta::table_from_meta(
@@ -259,7 +258,7 @@ pub fn construct_result_of_show_create_placement_policy(policy: &PolicyInfo) -> 
         .as_ref()
         .map(|s| s.read().to_clause())
         .unwrap_or_default();
-    let rows = crate::show::create_placement_policy::rows(policy.name.original(), &settings);
+    let rows = crate::show::create_placement_policy::rows(policy.name.original(), policy.name.original(), &settings);
     match &rows[0][1] {
         tidb_datatype::Datum::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
         _ => String::new(),

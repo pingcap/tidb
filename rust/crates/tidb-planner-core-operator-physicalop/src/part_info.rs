@@ -37,19 +37,15 @@ const GO_EMPTY_PARTITION_INFO_SIZE: i64 = 96;
 /// Go `PhysPlanPartInfo`.
 #[derive(Clone, Debug, Default)]
 pub struct PhysPlanPartInfo {
-    /// Go `PruningConds`: kept for a partitioned table, the only reader
-    /// (the executor's partition pruning).
+    /// Go `PruningConds`: every condition on the table.
     pub pruning_conds: tidb_expr::expression::SharedConditions,
-    /// `MemoryUsage` of Go's `PruningConds`, which the plan cache charges for
-    /// every table, partitioned or not.
-    pub pruning_conds_memory: i64,
     /// Go `PartitionNames`.
     pub partition_names: Vec<IdentifierMetadata>,
     /// Go `Columns`.
     pub columns: Arc<Vec<Column>>,
     /// Go `ColumnNames.MemoryUsage()`: the plan cache's charge for the names
-    /// `rule.ReconstructTableColNames` builds, the only thing this port
-    /// reads of them.
+    /// `rule.ReconstructTableColNames` builds for a partitioned table, the
+    /// only thing this port reads of them.
     pub column_names_memory: i64,
 }
 
@@ -65,15 +61,14 @@ impl PhysPlanPartInfo {
             .as_ref()
             .is_some_and(|info| info.read().get_partition_info().is_some());
         Arc::new(Self {
-            pruning_conds: if partitioned { ds.all_conds.clone() } else { Default::default() },
-            pruning_conds_memory: ds.all_conds.iter().map(Expression::memory_usage).sum(),
+            pruning_conds: ds.all_conds.clone(),
             partition_names: ds
                 .partition_names
                 .iter()
                 .map(|name| IdentifierMetadata::new(name.as_str()))
                 .collect(),
             columns: ds.table_columns.clone(),
-            column_names_memory: reconstructed_names_memory(ds),
+            column_names_memory: if partitioned { reconstructed_names_memory(ds) } else { 0 },
         })
     }
 
@@ -81,7 +76,7 @@ impl PhysPlanPartInfo {
     #[must_use]
     pub fn memory_usage(&self) -> i64 {
         GO_EMPTY_PARTITION_INFO_SIZE
-            + self.pruning_conds_memory
+            + self.pruning_conds.iter().map(Expression::memory_usage).sum::<i64>()
             + self
                 .partition_names
                 .iter()
@@ -198,7 +193,7 @@ mod tests {
         let ordinary = |original: &str, lower: &str| 2 * ci_str(original, lower) + database + 2 * table + 3;
         let handle = 32 + 2 * ci_str("_tidb_rowid", "_tidb_rowid") + database + table + 3;
         assert_eq!(
-            PhysPlanPartInfo::from_data_source(&ds).column_names_memory,
+            reconstructed_names_memory(&ds),
             ordinary("Abc", "abc") + ordinary("d", "d") + handle,
         );
     }

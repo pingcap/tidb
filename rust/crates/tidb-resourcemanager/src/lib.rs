@@ -34,19 +34,6 @@ use tidb_resourcemanager_util::{
     MIN_SCHEDULER_INTERVAL_NANOS,
 };
 
-/// Returns a random UUID name used by source tests.
-pub fn random_name() -> String {
-    let mut bytes = [0_u8; 16];
-    getrandom::fill(&mut bytes).expect("the OS entropy source is available");
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
-    )
-}
-
 /// Local instance resource manager.
 pub struct ResourceManager {
     pool_map: Arc<RwLock<Arc<ShardPoolMap>>>,

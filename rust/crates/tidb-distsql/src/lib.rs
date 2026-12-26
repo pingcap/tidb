@@ -50,7 +50,7 @@ pub use chunk_decode::{
 pub use context::{set_tiflash_conf_vars_in_context, DistSQLContext, DistSqlContext, PagingConfig, SessionContext, TiFlashConfVars, DEFAULT_DIST_SQL_CONCURRENCY};
 #[cfg(test)]
 use tidb_mysql::Priority;
-pub use distsql_runtime::{analyze_request_source, analyze_result_metadata, checksum_result_metadata, mpp_result_metadata, select_result_metadata, select_with_runtime_stats, system_endian, EncodeType, SelectInput, SelectResultMetadata, SystemEndian, ANALYZE_RESULT_LABEL, CHECKSUM_RESULT_LABEL, DAG_RESULT_LABEL, GENERAL_SQL_TYPE, INTERNAL_SQL_TYPE, INTERNAL_TXN_STATS_SOURCE, MPP_RESULT_LABEL};
+pub use distsql_runtime::{analyze_request_source, analyze_result_metadata, checksum_result_metadata, mpp_result_metadata, select_result_metadata, select_with_runtime_stats, set_encode_type, system_endian, EncodeType, SelectInput, SelectResultMetadata, SystemEndian, ANALYZE_RESULT_LABEL, CHECKSUM_RESULT_LABEL, DAG_RESULT_LABEL, GENERAL_SQL_TYPE, INTERNAL_SQL_TYPE, INTERNAL_TXN_STATS_SOURCE, MPP_RESULT_LABEL};
 pub use envelope::{ExecutorKind, ExecutorShape, RequestEnvelope, ESTIMATED_REGION_ROW_COUNT};
 pub use execution::{CpuUsage, ExecutionState, KillHandle};
 use tidb_kv::CancelHandle;
@@ -60,7 +60,7 @@ pub use query_runtime::{checksum, select_with_runtime_stats_over_client, Injecte
 pub use request_builder::{
     build_table_ranges, common_handle_ranges_to_kv_ranges, index_ranges_to_kv_ranges,
     index_ranges_to_kv_ranges_with_mem_tracker, scan_limit_with_minimal_concurrency,
-    split_ranges_across_int64_boundary, table_ranges_to_kv_ranges,
+    split_ranges_across_int64_boundary, table_handle_ranges_to_kv_ranges, table_ranges_to_kv_ranges,
     KvRequestBuildError, KvRequestBuilder, RequestBuilder, TableIndexRangeSpec, TableRangeSpec, DC_LABEL_KEY,
     GLOBAL_REPLICA_SCOPE,
 };

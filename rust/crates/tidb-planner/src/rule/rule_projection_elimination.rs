@@ -19,7 +19,6 @@ use std::collections::BTreeMap;
 use tidb_datatype::FieldTypeFlags;
 use tidb_expr::column::Column;
 use tidb_expr::expr_util::predicates::exprs_has_side_effects;
-use tidb_expr::expr_util::substitute::SubstituteOptions;
 use tidb_expr::expression::{Expression, ScalarFunction};
 use tidb_expr::schema::{merge_schema, Schema};
 
@@ -304,20 +303,10 @@ fn merge_adjacent_projections(
         return projection;
     }
     let child_schema = child.base.base.schema().cloned().unwrap_or_default();
-    let options = SubstituteOptions::new(builder);
     for expression in &mut projection.exprs {
         let replaced =
             tidb_planner_core_rule_util::replace_column_of_expr(expression, &child.exprs, &child_schema);
-        // go folds the merged expression with the LIVE statement context
-        // (`FoldConstant` over `BuildContext`); the diagnostics belong to the
-        // statement. The planner boundary resets the live list between
-        // planning and execution, so -- exactly like every construction-time
-        // fold -- the delta re-homes into the thread stash the record set
-        // drains post-execution.
-        let context = builder.fold_context();
-        let bookmark = context.warning_count();
-        let mut folded = tidb_expr::expr_util::fold::fold_constant(&replaced, context, &options);
-        tidb_expr::constant_fold::move_live_warnings_to_stash(context, bookmark);
+        let mut folded = tidb_expr::expr_util::fold::fold_constant(&replaced, builder);
         preserve_not_null_flag(&replaced, &mut folded);
         *expression = folded;
     }

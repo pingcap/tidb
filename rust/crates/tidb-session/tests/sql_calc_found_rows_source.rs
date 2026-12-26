@@ -375,7 +375,8 @@ fn noop_fallback_shapes(tk: &mut TestKit) {
     tk.must_exec("create table fr_fts(id int primary key, txt varchar(32))");
     tk.must_exec("insert into fr_fts values (1, 'hello world'), (2, 'hello tidb')");
     tk.must_exec("set tidb_opt_enable_alternative_logical_plans=ON");
-    let alt_view_sql = "select SQL_CALC_FOUND_ROWS f.id from fr_fts f join fr_v_rand_nested v on f.id = v.id where match(f.txt) against ('hello') order by f.id limit 1";
+    tk.must_exec("create view fr_v_win as select id, row_number() over (order by id) as rn from fr_t");
+    let alt_view_sql = "select SQL_CALC_FOUND_ROWS f.id from fr_fts f join fr_v_win v on f.id = v.id where match(f.txt) against ('hello') order by f.id limit 1";
     tk.must_get_err_code(alt_view_sql, 1235);
     tk.must_exec("set tidb_enable_noop_functions=WARN");
     tk.must_query(alt_view_sql).check(["1"]);

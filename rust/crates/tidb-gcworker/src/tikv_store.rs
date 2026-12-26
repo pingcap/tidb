@@ -341,9 +341,10 @@ impl<PdC: PdClient> GcKvClient for TikvStoreClient<PdC> {
             safe_point,
             ..kvrpcpb::GcRequest::default()
         };
-        let backoffer = Arc::new(tokio::sync::Mutex::new(tikv_client::tikv::Backoffer::new(
+        let backoffer = Arc::new(tokio::sync::Mutex::new(tikv_client::tikv::Backoffer::with_variables(
             Cancellation::default(),
             GC_ONE_REGION_MAX_BACKOFF_MS,
+            tikv_client::kv::default_variables(),
         )));
         let sent = self
             .runtime

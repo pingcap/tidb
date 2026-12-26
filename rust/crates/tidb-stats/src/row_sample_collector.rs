@@ -65,6 +65,7 @@
 //! facts. This type owns the slots; deciding what a slot means is the
 //! caller's, exactly as it is `analyze_col_sampling.go`'s.
 
+use tidb_goruntime::go_heap;
 use std::borrow::Cow;
 
 use tidb_datatype::Datum;
@@ -444,7 +445,7 @@ impl RowSampleCollector {
                     let fills_reservoir = room != 0 && other.samples.len() == room;
                     self.append_samples(&mut other.samples);
                     if fills_reservoir {
-                        self.heapify();
+                        go_heap::init(&mut self.samples, &mut lighter_sample);
                     }
                 } else {
                     let mut incoming = other.samples.into_iter();
@@ -452,7 +453,7 @@ impl RowSampleCollector {
                         // Build the heap at the same point as Go's per-row
                         // merge, before testing any weight against its root.
                         self.samples.extend(incoming.by_ref().take(room));
-                        self.heapify();
+                        go_heap::init(&mut self.samples, &mut lighter_sample);
                     }
                     self.merge_reservoir_samples(incoming, std::convert::identity);
                 }
@@ -497,7 +498,7 @@ impl RowSampleCollector {
         for (weight, row) in incoming {
             if self.samples[0].0 < weight {
                 self.samples[0] = (weight, into_columns(row));
-                self.sift_down(0);
+                go_heap::fix(&mut self.samples, 0, &mut lighter_sample);
             }
         }
     }
@@ -718,7 +719,7 @@ impl RowSampleCollector {
                 if self.samples.len() < max_sample_size {
                     self.samples.push((weight, into_columns()));
                     if self.samples.len() == max_sample_size {
-                        self.heapify();
+                        go_heap::init(&mut self.samples, &mut lighter_sample);
                     }
                     return;
                 }
@@ -727,7 +728,7 @@ impl RowSampleCollector {
                 // the sample's size where it was.
                 if self.samples[0].0 < weight {
                     self.samples[0] = (weight, into_columns());
-                    self.sift_down(0);
+                    go_heap::fix(&mut self.samples, 0, &mut lighter_sample);
                 }
             }
         }
@@ -800,33 +801,11 @@ impl RowSampleCollector {
             .collect();
         Ok((self.count, slots, rows))
     }
+}
 
-    fn heapify(&mut self) {
-        for index in (0..self.samples.len() / 2).rev() {
-            self.sift_down(index);
-        }
-    }
-
-    fn sift_down(&mut self, mut index: usize) {
-        loop {
-            let left = index * 2 + 1;
-            if left >= self.samples.len() {
-                break;
-            }
-            let right = left + 1;
-            let child =
-                if right < self.samples.len() && self.samples[right].0 < self.samples[left].0 {
-                    right
-                } else {
-                    left
-                };
-            if self.samples[child].0 >= self.samples[index].0 {
-                break;
-            }
-            self.samples.swap(index, child);
-            index = child;
-        }
-    }
+/// Go `WeightedRowSampleHeap.Less`.
+fn lighter_sample<R>(a: &(i64, R), b: &(i64, R)) -> bool {
+    a.0 < b.0
 }
 
 fn sample_column_bytes(column: &Datum) -> Vec<u8> {

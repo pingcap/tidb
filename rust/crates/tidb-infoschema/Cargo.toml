@@ -13,6 +13,7 @@ description = "TiDB infoschema: the schema image (Go pkg/infoschema) (Rust rewri
 failpoints = ["tidb-failpoint/failpoints"]
 
 [dependencies]
+tidb-txninfo = { path = "../tidb-txninfo" }
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-zeropool = { path = "../tidb-zeropool" }
 arc-swap = "1.9.2"

@@ -201,6 +201,7 @@ impl<'a> MppExecBuilder<'a> {
                 )
             }),
             index_chunks: Vec::new(),
+            table_scan_stats: Default::default(),
         })
     }
 

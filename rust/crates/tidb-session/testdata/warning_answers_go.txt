@@ -1,0 +1,572 @@
+## execute_of_ddl_and_utility_statements_warns
+create table tp(a int);
+prepare s2 from 'alter table tp comment="x"';
+show warnings;
+=> ROWS Warning|1105|skip prepared plan-cache: not a SELECT/UPDATE/INSERT/DELETE/SET statement
+execute s2;
+show warnings;
+=> ROWS Warning|1105|skip prepared plan-cache: not a SELECT/UPDATE/INSERT/DELETE/SET statement
+execute s2;
+show warnings;
+=> ROWS Warning|1105|skip prepared plan-cache: not a SELECT/UPDATE/INSERT/DELETE/SET statement
+execute s7;
+=> ERR 8111 Prepared statement not found
+show warnings;
+=> ROWS Warning|1105|skip prepared plan-cache: not a SELECT/UPDATE/INSERT/DELETE/SET statement;Error|8111|Prepared statement not found
+prepare s9 from 'begin';
+show warnings;
+=> ROWS Warning|1105|skip prepared plan-cache: not a SELECT/UPDATE/INSERT/DELETE/SET statement
+execute s9;
+show warnings;
+=> ROWS Warning|1105|skip prepared plan-cache: not a SELECT/UPDATE/INSERT/DELETE/SET statement
+prepare s9 from 'commit';
+show warnings;
+=> ROWS Warning|1105|skip prepared plan-cache: not a SELECT/UPDATE/INSERT/DELETE/SET statement
+execute s9;
+show warnings;
+=> ROWS Warning|1105|skip prepared plan-cache: not a SELECT/UPDATE/INSERT/DELETE/SET statement
+prepare s4 from 'show tables';
+show warnings;
+=> ROWS Warning|1105|skip prepared plan-cache: not a SELECT/UPDATE/INSERT/DELETE/SET statement
+execute s4;
+=> ROWS tp
+show warnings;
+=> ROWS Warning|1105|skip prepared plan-cache: not a SELECT/UPDATE/INSERT/DELETE/SET statement
+prepare s10 from 'do 1';
+show warnings;
+=> ROWS Warning|1105|skip prepared plan-cache: not a SELECT/UPDATE/INSERT/DELETE/SET statement
+execute s10;
+show warnings;
+=> ROWS Warning|1105|skip prepared plan-cache: not a SELECT/UPDATE/INSERT/DELETE/SET statement
+prepare s11 from 'set @a=1';
+show warnings;
+=> ROWS Warning|1105|skip prepared plan-cache: not a SELECT/UPDATE/INSERT/DELETE/SET statement
+execute s11;
+show warnings;
+=> ROWS Warning|1105|skip prepared plan-cache: not a SELECT/UPDATE/INSERT/DELETE/SET statement
+## names_folds_and_system_tables
+create table n1(a int, b int);
+create table z9(a int primary key, b varchar(10), key(b));
+insert into z9 values(1,'x'),(2,'y');
+show warnings;
+=> ROWS 
+do nosuch;
+=> ERR 1054 Unknown column 'nosuch' in ''
+show warnings;
+=> ROWS Error|1054|Unknown column 'nosuch' in ''
+do (select nosuch from z9);
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+show warnings;
+=> ROWS Error|1054|Unknown column 'nosuch' in 'field list'
+do sum(nosuch);
+=> ERR 1054 Unknown column 'nosuch' in ''
+show warnings;
+=> ROWS Error|1054|Unknown column 'nosuch' in ''
+show tables where 1/0 is null and tables_in_zr='z9';
+=> ERR 1054 Unknown column 'tables_in_zr' in 'where clause'
+show warnings;
+=> ROWS Warning|1365|Division by 0;Error|1054|Unknown column 'tables_in_zr' in 'where clause'
+show columns from z9 where 1/0 is null;
+=> ROWS a|int|NO|PRI|NULL|;b|varchar(10)|YES|MUL|NULL|
+show warnings;
+=> ROWS Warning|1365|Division by 0
+show index from z9 where 1/0 is null;
+=> ROWS z9|0|PRIMARY|1|a|A|0|NULL|NULL||BTREE|||YES|NULL|YES|NO;z9|1|b|1|b|A|0|NULL|NULL|YES|BTREE|||YES|NULL|NO|NO
+show warnings;
+=> ROWS Warning|1365|Division by 0
+show variables where 1/0 is null and variable_name='autocommit';
+=> ROWS autocommit|ON
+show warnings;
+=> ROWS Warning|1365|Division by 0
+show warnings where 1/0 is null;
+=> ROWS Warning|1365|Division by 0;Warning|1365|Division by 0
+select /*+ use_index(z9, nokey) */ * from nope;
+=> ERR 1146 Table 'test.nope' doesn't exist
+show warnings;
+=> ROWS Error|1146|Table 'test.nope' doesn't exist
+select /*+ hash_join(z9) use_index_merge(nope) */ * from nope;
+=> ERR 1146 Table 'test.nope' doesn't exist
+show warnings;
+=> ROWS Error|1146|Table 'test.nope' doesn't exist
+insert into n1 values(greatest(7,1.50),1);
+show warnings;
+=> ROWS 
+create table d1(a varchar(20));
+insert into d1 values(greatest(7,1.50)),(coalesce(7,1.50)),(ifnull(7,1.50)),(if(1,7,1.50)),(case when 1 then 7 else 1.50 end),(least(7,8.500));
+show warnings;
+=> ROWS 
+insert into d1 select coalesce(7,1.50);
+show warnings;
+=> ROWS 
+update d1 set a=coalesce(7,1.50);
+show warnings;
+=> ROWS 
+select * from d1;
+=> ROWS 7;7;7;7;7;7;7
+show warnings;
+=> ROWS 
+select a, row_number() over(order by any_value(b)+1) from z9 group by a;
+=> ROWS 1|1;2|2
+show warnings;
+=> ROWS Warning|1292|Truncated incorrect DOUBLE value: 'x';Warning|1292|Truncated incorrect DOUBLE value: 'y'
+select b, row_number() over(order by any_value(a)+1), a from z9 group by b;
+=> ERR 1055 Expression #3 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.z9.a' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+show warnings;
+=> ROWS Error|1055|Expression #3 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.z9.a' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+## constant_scale_in_update
+create table d1(id int auto_increment primary key,a varchar(20));
+insert into d1(a) values(1),(2);
+show warnings;
+=> ROWS 
+update d1 set a=coalesce(7,1.50);
+show warnings;
+=> ROWS 
+select * from d1;
+=> ROWS 1|7;2|7
+show warnings;
+=> ROWS 
+update d1 set a=coalesce(7,1.50) where id=1;
+show warnings;
+=> ROWS 
+select * from d1;
+=> ROWS 1|7.00;2|7
+show warnings;
+=> ROWS 
+update d1 set a=cast(7 as decimal(5,2));
+show warnings;
+=> ROWS 
+select * from d1;
+=> ROWS 1|7.00;2|7.00
+show warnings;
+=> ROWS 
+update d1 set a=(select coalesce(7,1.50));
+show warnings;
+=> ROWS 
+select * from d1;
+=> ROWS 1|7.00;2|7.00
+show warnings;
+=> ROWS 
+update d1 set a=concat(coalesce(7,1.50));
+show warnings;
+=> ROWS 
+select * from d1;
+=> ROWS 1|7.00;2|7.00
+show warnings;
+=> ROWS 
+insert into d1 values(1,3) on duplicate key update a=coalesce(7,1.50);
+show warnings;
+=> ROWS 
+select * from d1;
+=> ROWS 1|7;2|7.00
+show warnings;
+=> ROWS 
+## constant_scale_in_insert_and_set
+create table d1(id int auto_increment primary key,a varchar(20));
+insert into d1(a) values(greatest(7,1.50));
+show warnings;
+=> ROWS 
+insert into d1(a) values(greatest(7,1.50)),(least(7,8.50)),(coalesce(7,1.50)),(if(1,7,1.50));
+show warnings;
+=> ROWS 
+insert into d1 set a=greatest(7,1.50);
+show warnings;
+=> ROWS 
+replace into d1(a) values(greatest(7,1.50));
+show warnings;
+=> ROWS 
+insert into d1 values(1,3) on duplicate key update a=greatest(7,1.50);
+show warnings;
+=> ROWS 
+select * from d1;
+=> ROWS 1|7;2|7;3|7;4|7;5|7.00;6|7;7|7
+show warnings;
+=> ROWS 
+update d1 set a=greatest(7,1.50) order by id limit 2;
+show warnings;
+=> ROWS 
+select * from d1;
+=> ROWS 1|7;2|7;3|7;4|7;5|7.00;6|7;7|7
+show warnings;
+=> ROWS 
+update d1 set a=if(id=1,greatest(7,1.50),3) where id<3;
+show warnings;
+=> ROWS 
+select * from d1;
+=> ROWS 1|7.00;2|3.00;3|7;4|7;5|7.00;6|7;7|7
+show warnings;
+=> ROWS 
+set @x=greatest(7,1.50);
+select @x;
+=> ROWS 7
+show warnings;
+=> ROWS 
+create table g1(a int, b varchar(10) default (coalesce(7,1.50)));
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 55 near "(7,1.50)));" 
+insert into g1(a) values(1);
+=> ERR 1146 Table 'test.g1' doesn't exist
+show warnings;
+=> ROWS Error|1146|Table 'test.g1' doesn't exist
+select * from g1;
+=> ERR 1146 Table 'test.g1' doesn't exist
+show warnings;
+=> ROWS Error|1146|Table 'test.g1' doesn't exist
+## on_duplicate_key_names
+create table oa(x int primary key, y int, z varchar(30));
+create table ob(x int, y int, v varchar(10), w varchar(10));
+insert into oa values(1,1,'a');
+show warnings;
+=> ROWS 
+insert into ob values(1,2,'5','6');
+show warnings;
+=> ROWS 
+insert into oa(x,y) select x,y from ob on duplicate key update z=concat(ob.w,w);
+show warnings;
+=> ROWS 
+select * from oa;
+=> ROWS 1|1|66
+show warnings;
+=> ROWS 
+insert into oa(x,y) select x,y from ob on duplicate key update z=w, y=length(ob.w);
+show warnings;
+=> ROWS 
+insert into oa(x,y) select x,y from ob on duplicate key update z=concat(ob.w,ob.v), y=v;
+show warnings;
+=> ROWS 
+insert into oa(x,y) select x,y from ob on duplicate key update z=concat(zr.ob.w,ob.w,w);
+=> ERR 1054 Unknown column 'zr.ob.w' in 'field list'
+show warnings;
+=> ROWS Error|1054|Unknown column 'zr.ob.w' in 'field list'
+insert into oa(x,y) select x,y from ob on duplicate key update z=concat(W,w);
+show warnings;
+=> ROWS 
+insert into oa(x,y) select x,y from ob on duplicate key update z=concat(w,ob.w);
+show warnings;
+=> ROWS 
+insert into oa(x,y) select x+1,y from ob on duplicate key update z=concat(X,ob.x);
+=> ERR 1052 Column 'X' in field list is ambiguous
+show warnings;
+=> ROWS Error|1052|Column 'X' in field list is ambiguous
+insert into oa(x,y) select x+0,w from ob on duplicate key update z=concat(ob.W,Ob.w,w);
+show warnings;
+=> ROWS 
+insert into oa(x,y) select o1.x,o2.y from ob o1 join ob o2 on 1 on duplicate key update z=concat(o1.w,o2.w);
+show warnings;
+=> ROWS 
+insert into oa(x,y) select o1.x,o2.y from ob o1 join ob o2 on 1 on duplicate key update z=concat(o1.w,w);
+show warnings;
+=> ROWS 
+insert into oa(x,y) select o1.x,o2.y from ob o1 join ob o2 on 1 on duplicate key update z=w;
+=> ERR 1052 Column 'w' in field list is ambiguous
+show warnings;
+=> ROWS Error|1052|Column 'w' in field list is ambiguous
+insert into oa(x,y) select x as w,y from ob on duplicate key update z=concat(ob.w,w);
+=> ERR 1052 Column 'w' in field list is ambiguous
+show warnings;
+=> ROWS Error|1052|Column 'w' in field list is ambiguous
+select * from oa;
+=> ROWS 1|5|66
+show warnings;
+=> ROWS 
+## each_node_folds_once
+select 1e308 div 3;
+=> ERR 1690 BIGINT value is out of range in '(999999999999999999999999999999999999999999999999999999999999999999999999999999999 DIV 3)'
+show warnings;
+=> ROWS Warning|1292|Truncated incorrect DECIMAL value: '1e+308';Warning|1292|Truncated incorrect DECIMAL value: '333333333333333333333333333333333333333333333333333333333333333333333333333333333';Warning|1292|Truncated incorrect DECIMAL value: '333333333333333333333333333333333333333333333333333333333333333333333333333333333'
+select cast(1e308 as decimal(65,0)) div 3;
+=> ERR 1690 BIGINT value is out of range in '(99999999999999999999999999999999999999999999999999999999999999999 DIV 3)'
+show warnings;
+=> ROWS Warning|1292|Truncated incorrect DECIMAL value: '1e+308';Warning|1690|DECIMAL value is out of range in '(65, 0)'
+select 5 div 1e-200;
+=> ROWS NULL
+show warnings;
+=> ROWS Warning|1365|Division by 0
+explain select 1e308 div 3;
+=> ROWS Projection_3|1.00|root||intdiv(999999999999999999999999999999999999999999999999999999999999999999999999999999999, 3)->Column#1;└─TableDual_4|1.00|root||rows:1
+show warnings;
+=> ROWS Warning|1292|Truncated incorrect DECIMAL value: '1e+308';Warning|1292|Truncated incorrect DECIMAL value: '333333333333333333333333333333333333333333333333333333333333333333333333333333333'
+select 1e308 div 3 from (select 1) t;
+=> ERR 1690 BIGINT value is out of range in '(999999999999999999999999999999999999999999999999999999999999999999999999999999999 DIV 3)'
+show warnings;
+=> ROWS Warning|1292|Truncated incorrect DECIMAL value: '1e+308';Warning|1292|Truncated incorrect DECIMAL value: '333333333333333333333333333333333333333333333333333333333333333333333333333333333';Warning|1292|Truncated incorrect DECIMAL value: '333333333333333333333333333333333333333333333333333333333333333333333333333333333';Warning|1292|Truncated incorrect DECIMAL value: '333333333333333333333333333333333333333333333333333333333333333333333333333333333'
+create table cc(a varchar(3),b decimal(5,2),c int,primary key(a,b));
+## batch_point_keys_with_null_and_duplicates
+create table pk(id int primary key, u int, v int, unique(u));
+insert into pk values(1,1,1),(2,2,2),(3,3,3);
+show warnings;
+=> ROWS 
+set @x=1,@y=2,@n=null,@z=9;
+prepare s from 'select * from pk where u in (?,?)';
+show warnings;
+=> ROWS 
+execute s using @x,@n;
+=> ROWS 1|1|1
+show warnings;
+=> ROWS 
+execute s using @x,@y;
+=> ROWS 1|1|1;2|2|2
+show warnings;
+=> ROWS 
+execute s using @x,@y;
+=> ROWS 1|1|1;2|2|2
+select @@last_plan_from_cache;
+=> ROWS 1
+prepare s from 'select * from pk where u in (?,?)';
+show warnings;
+=> ROWS 
+execute s using @x,@x;
+=> ROWS 1|1|1
+show warnings;
+=> ROWS 
+execute s using @x,@y;
+=> ROWS 1|1|1;2|2|2
+select @@last_plan_from_cache;
+=> ROWS 1
+create table ck(a int, b int, c int, primary key(a,b) clustered);
+insert into ck values(1,1,1),(2,2,2);
+show warnings;
+=> ROWS 
+prepare s from 'select * from ck where (a,b) in ((?,?),(?,?))';
+show warnings;
+=> ROWS 
+execute s using @x,@x,@y,@n;
+=> ROWS 1|1|1
+show warnings;
+=> ROWS 
+execute s using @x,@x,@y,@y;
+=> ROWS 1|1|1;2|2|2
+show warnings;
+=> ROWS 
+execute s using @x,@x,@y,@y;
+=> ROWS 1|1|1;2|2|2
+show warnings;
+=> ROWS 
+create table hu(id int, v int, unique(id)) partition by range(id) (partition p0 values less than (3));
+insert into hu values(1,1),(2,2);
+show warnings;
+=> ROWS 
+prepare s from 'select * from hu where id in (?,?)';
+show warnings;
+=> ROWS 
+execute s using @x,@z;
+=> ROWS 1|1
+show warnings;
+=> ROWS 
+execute s using @x,@y;
+=> ROWS 1|1;2|2
+show warnings;
+=> ROWS Warning|1105|skip plan-cache: plan rebuild failed, rebuild to get an unsafe range, IndexValue length diff
+execute s using @x,@y;
+=> ROWS 1|1;2|2
+select @@last_plan_from_cache;
+=> ROWS 1
+create table ct(a varchar(5), v int, primary key(a) clustered) partition by key(a) partitions 3;
+insert into ct values('1',1),('2',2);
+show warnings;
+=> ROWS 
+set @a='1',@b='2';
+prepare s from 'select * from ct where a in (?,?)';
+show warnings;
+=> ROWS 
+execute s using @a,@a;
+=> ROWS 1|1
+show warnings;
+=> ROWS Warning|1105|skip prepared plan-cache: Batch/PointGet plans may be over-optimized
+execute s using @a,@b;
+=> RS 2|2;1|1
+show warnings;
+=> ROWS 
+execute s using @a,@b;
+=> RS 2|2;1|1
+select @@last_plan_from_cache;
+=> ROWS 1
+create table sv(s varchar(10) primary key clustered, v int);
+insert into sv values('a',1),('b',2);
+show warnings;
+=> ROWS 
+set @a='a',@b='b';
+prepare s from 'select * from sv where s in (?,?)';
+show warnings;
+=> ROWS 
+execute s using @a,@a;
+=> ROWS a|1
+show warnings;
+=> ROWS 
+execute s using @a,@b;
+=> ROWS a|1;b|2
+show warnings;
+=> ROWS Warning|1105|skip plan-cache: plan rebuild failed, rebuild to get an unsafe range, IndexValue length diff
+execute s using @a,@b;
+=> ROWS a|1;b|2
+select @@last_plan_from_cache;
+=> ROWS 1
+## prepared_batch_point_keys
+create table pk(id int primary key, u int, v int, unique(u));
+insert into pk values(1,1,1),(2,2,2),(3,3,3),(4,null,4),(0,0,0);
+show warnings;
+=> ROWS 
+set @x=1,@y=2,@n=null,@z=9;
+prepare s from 'select * from pk where u=?';
+show warnings;
+=> ROWS 
+execute s using @x;
+=> ROWS 1|1|1
+show warnings;
+=> ROWS 
+execute s using @n;
+=> ROWS 
+show warnings;
+=> ROWS Warning|1105|skip prepared plan-cache: '<nil>' may be converted to INT
+execute s using @x;
+=> ROWS 1|1|1
+select @@last_plan_from_cache;
+=> ROWS 1
+prepare s from 'select * from pk where id=?';
+show warnings;
+=> ROWS 
+execute s using @x;
+=> ROWS 1|1|1
+show warnings;
+=> ROWS 
+execute s using @n;
+=> ROWS 
+show warnings;
+=> ROWS Warning|1105|skip prepared plan-cache: '<nil>' may be converted to INT
+execute s using @x;
+=> ROWS 1|1|1
+select @@last_plan_from_cache;
+=> ROWS 1
+prepare s from 'select * from pk where id in (?,?)';
+show warnings;
+=> ROWS 
+execute s using @x,@y;
+=> ROWS 1|1|1;2|2|2
+show warnings;
+=> ROWS 
+execute s using @x,@n;
+=> ROWS 1|1|1
+show warnings;
+=> ROWS Warning|1105|skip prepared plan-cache: '<nil>' may be converted to INT
+execute s using @x,@y;
+=> ROWS 1|1|1;2|2|2
+select @@last_plan_from_cache;
+=> ROWS 1
+prepare s from 'select * from pk where u in (?,?)';
+show warnings;
+=> ROWS 
+execute s using @x,@y;
+=> ROWS 1|1|1;2|2|2
+show warnings;
+=> ROWS 
+execute s using @x,@n;
+=> ROWS 1|1|1
+select @@last_plan_from_cache;
+=> ROWS 0
+execute s using @x,@y;
+=> ROWS 1|1|1;2|2|2
+select @@last_plan_from_cache;
+=> ROWS 1
+execute s using @x,@y;
+=> ROWS 1|1|1;2|2|2
+select @@last_plan_from_cache;
+=> ROWS 1
+prepare s from 'select * from pk where u in (?,?)';
+show warnings;
+=> ROWS 
+execute s using @x,@y;
+=> ROWS 1|1|1;2|2|2
+show warnings;
+=> ROWS 
+execute s using @n,@n;
+=> ROWS 
+show warnings;
+=> ROWS 
+execute s using @x,@y;
+=> ROWS 1|1|1;2|2|2
+show warnings;
+=> ROWS 
+create table ck(a int, b int, c int, primary key(a,b) clustered);
+insert into ck values(1,1,1),(2,2,2);
+show warnings;
+=> ROWS 
+prepare s from 'select * from ck where (a,b) in ((?,?),(?,?))';
+show warnings;
+=> ROWS 
+execute s using @x,@x,@y,@y;
+=> ROWS 1|1|1;2|2|2
+show warnings;
+=> ROWS 
+execute s using @x,@x,@y,@n;
+=> ROWS 1|1|1
+show warnings;
+=> ROWS 
+execute s using @x,@x,@y,@y;
+=> ROWS 1|1|1;2|2|2
+show warnings;
+=> ROWS 
+prepare s from 'select * from ck where a=? and b=?';
+show warnings;
+=> ROWS 
+execute s using @x,@x;
+=> ROWS 1|1|1
+show warnings;
+=> ROWS 
+execute s using @x,@n;
+=> ROWS 
+show warnings;
+=> ROWS Warning|1105|skip prepared plan-cache: '<nil>' may be converted to INT
+select * from ck where (a,b) in ((1,null),(null,2));
+=> ROWS 
+show warnings;
+=> ROWS 
+explain format='brief' select * from ck where (a,b) in ((1,null),(2,2));
+=> ROWS Batch_Point_Get|2.00|root|table:ck, clustered index:PRIMARY(a, b)|keep order:false, desc:false
+show warnings;
+=> ROWS 
+select * from pk where u in (null,null);
+=> ROWS 
+show warnings;
+=> ROWS 
+select * from pk where u in (null,2,2);
+=> ROWS 2|2|2
+show warnings;
+=> ROWS 
+explain format='brief' select * from pk where u in (null,2,2);
+=> ROWS Batch_Point_Get|3.00|root|table:pk, index:u(u)|keep order:false, desc:false
+show warnings;
+=> ROWS 
+explain format='brief' select * from pk where id in (null,2,2);
+=> ROWS Point_Get|1.00|root|table:pk|handle:2
+show warnings;
+=> ROWS 
+select * from pk where u in (null,1) for update;
+=> ROWS 1|1|1
+show warnings;
+=> ROWS 
+update pk set v=v+1 where u in (null,2);
+show warnings;
+=> ROWS 
+## a_missing_table_is_the_only_complaint_of_prepare
+create table z9(a int primary key, b varchar(10));
+prepare s5 from 'select * from nope';
+=> ERR 1146 Table 'test.nope' doesn't exist
+show warnings;
+=> ROWS Error|1146|Table 'test.nope' doesn't exist
+prepare s5 from 'select * from z9 join nope';
+=> ERR 1146 Table 'test.nope' doesn't exist
+show warnings;
+=> ROWS Error|1146|Table 'test.nope' doesn't exist
+prepare s5 from 'with c as (select 1) select * from c';
+show warnings;
+=> ROWS 
+prepare s5 from 'update nope set a=1';
+=> ERR 1146 Table 'test.nope' doesn't exist
+show warnings;
+=> ROWS Error|1146|Table 'test.nope' doesn't exist
+prepare s5 from 'insert into nope select * from z9';
+=> ERR 1146 Table 'test.nope' doesn't exist
+show warnings;
+=> ROWS Error|1146|Table 'test.nope' doesn't exist
+prepare s5 from 'delete from nope';
+=> ERR 1146 Table 'test.nope' doesn't exist
+show warnings;
+=> ROWS Error|1146|Table 'test.nope' doesn't exist

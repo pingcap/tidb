@@ -25,15 +25,15 @@
 use std::collections::HashMap;
 
 use tidb_kv::Key;
+use tidb_store_driver_txn::txn_error::extract_key_exists_err_from_index;
 
 use tidb_table::tables::index_entries::convert_handle;
 use tidb_table::tables::row_decoder::RowDecoder;
 use tidb_table::tables::{Index, TableCommon, KvTableError, RowDecodeContext, TableHandle};
+use tidb_tablecodec::{TEMP_INDEX_KEY_TYPE_DELETE, TEMP_INDEX_KEY_TYPE_MERGE};
 
-/// Go `TempIndexKeyTypeMerge`: a double write made after the backfill.
-const TEMP_INDEX_KEY_TYPE_MERGE: u8 = b'm';
-/// Go `TempIndexKeyTypeDelete`: written in the delete-only state.
-const TEMP_INDEX_KEY_TYPE_DELETE: u8 = b'd';
+#[cfg(test)]
+mod merge_tests;
 
 pub use crate::backfilling::ReorgBatch;
 
@@ -56,9 +56,7 @@ pub(crate) fn reorg_row_decoder(
 }
 
 fn key_next(key: &[u8]) -> Vec<u8> {
-    let mut next = key.to_vec();
-    next.push(0);
-    next
+    Key::from(key).next().into_bytes()
 }
 
 /// Go `GetRangeEndKey`: the key past the last record in `[start, end)` at
@@ -155,10 +153,6 @@ pub trait KvTableBackfill {
 
     /// Go `tablecodec.EncodeRecordKey` of `handle` under `physical_id`.
     fn record_key_of(&self, physical_id: i64, handle: &TableHandle) -> Vec<u8>;
-
-    /// Go `ExtractKeyExistsErrFromIndex`'s value text: the index key's
-    /// values.
-    fn duplicate_text_of_key(&self, index: &Index, key: &[u8]) -> String;
 
     /// Go `updateColumnWorker.BackfillData`: one batch of a MODIFY COLUMN's
     /// row rewrite over `[start, end)`. Each row not yet carrying the
@@ -271,6 +265,7 @@ impl KvTableBackfill for TableCommon {
         let mut task_done = false;
         let mut read_bytes = 0u64;
         {
+            let mut slow = crate::backfilling::SlowIteration::start("iterateSnapshotKeys in baseIndexWorker fetchRowColVals");
             let mut iter = store.iter(
                 Some(&Key::from_bytes(start.to_vec())),
                 Some(&Key::from_bytes(end.to_vec())),
@@ -280,6 +275,7 @@ impl KvTableBackfill for TableCommon {
                     task_done = true;
                     break;
                 }
+                slow.next();
                 if rows.len() >= batch_count {
                     break;
                 }
@@ -549,11 +545,13 @@ impl KvTableBackfill for TableCommon {
         let mut last_key: Option<Vec<u8>> = None;
         let mut scanned = 0_u64;
         {
+            let mut slow = crate::backfilling::SlowIteration::start("iterate temporary index in merge process");
             let mut iter = store.iter(
                 Some(&Key::from_bytes(start.to_vec())),
                 Some(&Key::from_bytes(end.to_vec())),
             )?;
             while iter.valid() {
+                slow.next();
                 let key = iter.key().as_bytes().to_vec();
                 if key.as_slice() >= end || records.len() >= batch_count {
                     break;
@@ -634,17 +632,16 @@ impl KvTableBackfill for TableCommon {
                         // Go `checkTempIndexKey`.
                         if !record.delete {
                             if record.distinct && original != record.value {
+                                let duplicate = extract_key_exists_err_from_index(
+                                    &record.origin_key,
+                                    &original,
+                                    &self.meta().read(),
+                                    index.read().id,
+                                );
                                 return Err(KvTableError::Mysql(
                                     tidb_terror::MysqlError::from_terror(
                                         &tidb_kv::kv_errors::ERR_KEY_EXISTS
-                                            .fast_gen_by_args(&[
-                                                (self.duplicate_text_of_key(
-                                                    &index,
-                                                    &record.origin_key,
-                                                ))
-                                                .into(),
-                                                (self.qualified_key(index.read().name.original())).into(),
-                                            ]),
+                                            .fast_gen_by_args(&[duplicate.value.into(), duplicate.key.into()]),
                                     ),
                                 ));
                             }
@@ -690,6 +687,10 @@ impl KvTableBackfill for TableCommon {
             ..ReorgBatch::default()
         };
         for record in records {
+            // Retire processed temp history even when the normal index needs no
+            // update. A surviving delete marker could hide a later normal entry
+            // for the same handle.
+            store.delete(Key::from_bytes(record.temp_key))?;
             if record.skip {
                 continue;
             }
@@ -699,7 +700,6 @@ impl KvTableBackfill for TableCommon {
             } else {
                 store.set(origin, record.value)?;
             }
-            store.delete(Key::from_bytes(record.temp_key))?;
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/mockDMLExecutionMergingInTxn", &mut ());
             batch.added += 1;
         }
@@ -714,23 +714,6 @@ impl KvTableBackfill for TableCommon {
             }
         };
         tidb_tablecodec::table_key::encode_row_key_with_handle(physical_id, &handle)
-    }
-
-    fn duplicate_text_of_key(&self, index: &Index, key: &[u8]) -> String {
-        tidb_tablecodec::cut_index_key(key, index.column_offsets.len())
-            .ok()
-            .map(|(values, _)| {
-                values
-                    .iter()
-                    .map(|encoded| {
-                        tidb_codec::decode_one(encoded)
-                            .map(|(_, datum)| tidb_table::tables::datum_text(&datum))
-                            .unwrap_or_default()
-                    })
-                    .collect::<Vec<_>>()
-                    .join("-")
-            })
-            .unwrap_or_default()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -774,6 +757,7 @@ impl KvTableBackfill for TableCommon {
         let mut rows = Vec::new();
         let mut task_done = false;
         {
+            let mut slow = crate::backfilling::SlowIteration::start("iterateSnapshotKeys in updateColumnWorker fetchRowColVals");
             let mut iter = store.iter(
                 Some(&Key::from_bytes(start.to_vec())),
                 Some(&Key::from_bytes(end.to_vec())),
@@ -783,6 +767,7 @@ impl KvTableBackfill for TableCommon {
                     task_done = true;
                     break;
                 }
+                slow.next();
                 if rows.len() >= batch_count {
                     break;
                 }
@@ -960,54 +945,40 @@ pub struct IndexKV {
     /// Go `KvPair.RowID`, the encoded table handle.
     pub row_id:Vec<u8>,
 }
-/// Go `IndexRecordChunk.Chunk`: the rows one batch of a table scan task
-/// read, with the batch's end key and decode warnings.
-pub struct IngestRows {
-    /// Go row count, end key and decode warnings.
-    pub batch:ReorgBatch,
-    /// The decoded rows: record key, handle and column values.
-    pub rows:Vec<(Vec<u8>,TableHandle,Vec<tidb_datatype::Datum>)>,
-}
-impl IngestRows {
-    /// Go `Chunk.NumRows`.
-    #[must_use]
-    pub fn num_rows(&self)->usize{self.rows.len()}
-}
-/// Go `tableScanWorker.scanRecords`' `fetchTableScanResult`: at most
-/// `batch_count` rows of `[start, end)`, decoded with the same row decoder
-/// as table writes. Callers hold one read snapshot per task.
-pub fn fetch_ingest_rows(
-    table:&mut TableCommon,
-    store:&dyn tidb_kv::storage::TableStorage,
-    start:&[u8],end:&[u8],batch_count:usize,
-    decode_context:&RowDecodeContext,
-)->Result<IngestRows,KvTableError>{
-    let (rows,mut batch)=table.fetch_reorg_rows(store,start,end,batch_count,decode_context)?;
-    batch.scanned=rows.len() as u64;
-    Ok(IngestRows{batch,rows})
-}
-/// Go `writeChunk`: the index KVs of `rows` for each index of `index_ids`,
-/// with the same index codecs as table writes. A partial index takes the rows
-/// its condition holds for.
+/// Go `writeChunk`'s work on one row (`writeOneKV` for each index): the KVs of
+/// `handle`'s row for each index of `index_ids`, with the same index codecs as
+/// table writes, appended to `entries`. A partial index takes the rows its
+/// condition holds for, which `skip_conditions` says are all.
 pub fn encode_index_kvs(
-    table:&TableCommon,
-    index_ids:&[i64],physical_id:i64,
-    rows:&[(Vec<u8>,TableHandle,Vec<tidb_datatype::Datum>)],
-    zone:&tidb_datatype::SessionTimeZone,
-)->Result<Vec<IndexKV>,KvTableError>{
-    let indexes=index_ids.iter().map(|id|table.indexes().iter().find(|i|i.read().id==*id).cloned().ok_or_else(||KvTableError::Decode(format!("index {id} is not on the table")))).collect::<Result<Vec<_>,_>>()?;
-    let mut entries=Vec::new();
-    for (_,handle,row) in rows {
-        let row_id=match handle{TableHandle::Int(value)=>{let mut bytes=Vec::new();tidb_codec::encode_int(&mut bytes,*value);bytes},TableHandle::Common(bytes)=>bytes.clone()};
-        for index in &indexes {
-            if !table.index_condition_holds(index,row,zone)? {
-                continue;
-            }
-            for entry in table.index_entries_for_write(index,row,handle,physical_id,zone)? {
-                let value=table.gen_index_value(index,&entry.values,row,handle,entry.distinct,physical_id,zone)?;
-                entries.push(IndexKV{index_id:index.read().id,key:entry.key,value,row_id:row_id.clone()});
-            }
+    table: &TableCommon,
+    index_ids: &[i64],
+    physical_id: i64,
+    (handle, row): (&TableHandle, &[tidb_datatype::Datum]),
+    skip_conditions: bool,
+    zone: &tidb_datatype::SessionTimeZone,
+    entries: &mut Vec<IndexKV>,
+) -> Result<(), KvTableError> {
+    let row_id = match handle {
+        TableHandle::Int(value) => {
+            let mut bytes = Vec::new();
+            tidb_codec::encode_int(&mut bytes, *value);
+            bytes
+        }
+        TableHandle::Common(bytes) => bytes.clone(),
+    };
+    for index_id in index_ids {
+        let index = table
+            .indexes()
+            .iter()
+            .find(|index| index.read().id == *index_id)
+            .ok_or_else(|| KvTableError::Decode(format!("index {index_id} is not on the table")))?;
+        if !skip_conditions && !table.index_condition_holds(index, row, zone)? {
+            continue;
+        }
+        for entry in table.index_entries_for_write(index, row, handle, physical_id, zone)? {
+            let value = table.gen_index_value(index, &entry.values, row, handle, entry.distinct, physical_id, zone)?;
+            entries.push(IndexKV { index_id: *index_id, key: entry.key, value, row_id: row_id.clone() });
         }
     }
-    Ok(entries)
+    Ok(())
 }

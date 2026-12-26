@@ -58,6 +58,18 @@ pub trait CompilerSession: crate::admin::AdminExec + tidb_planner::optimize::Pla
     >;
 
 
+    /// Go `buildExplain`'s `OptimizeAstNode` of an IMPORT INTO target: its
+    /// optimized plan, after `CheckPrivilege`.
+    ///
+    /// # Errors
+    ///
+    /// The builder's, the optimizer's or the privilege check's refusal.
+    fn plan_import_into(
+        &self,
+        stmt: &Stmt,
+        ctx: &crate::StmtContext,
+    ) -> Result<Box<tidb_planner::common_plans::ImportInto>, DriverError>;
+
     /// Go `ResetContextOfStmt`'s `clear(sc.RelatedTableIDs)`: a statement
     /// starts with no related tables.
     fn reset_statement_related_table_ids(&self) {}
@@ -202,6 +214,9 @@ pub trait CompilerSession: crate::admin::AdminExec + tidb_planner::optimize::Pla
         ctx: crate::StmtContext,
         stmt: &Stmt,
     ) -> Result<crate::StmtContext, DriverError>;
+    /// `ctx` for a build that is not itself checked, such as PREPARE's: Go
+    /// `checkSubQueryPrivilege` still asks before a subquery runs.
+    fn with_sub_query_privilege_check(&self, ctx: crate::StmtContext) -> crate::StmtContext;
     /// Go `Optimize`'s binding step over an EXPLAIN's statement: `TryFastPlan`
     /// plans no EXPLAIN, so a binding applies to a point read too.
     fn bind_explained_statement(&mut self, stmt: &Stmt) -> Option<tidb_planner::optimize::SqlBinding>;

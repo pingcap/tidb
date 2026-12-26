@@ -16,6 +16,7 @@ test-util = []
 workspace = true
 
 [dependencies]
+tidb-mathutil = { path = "../tidb-mathutil" }
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-go-time-layout = { path = "../tidb-go-time-layout" }
 hashbrown.workspace = true
@@ -34,6 +35,7 @@ tidb-objstore = { path = "../tidb-objstore" }
 tidb-objstore-s3like = { path = "../tidb-objstore-s3like" }
 tidb-sem = { path = "../tidb-sem" }
 tidb-execdetails = { path = "../tidb-execdetails" }
+tidb-stats-asyncload = { path = "../tidb-stats-asyncload" }
 tidb-planner-core-rule = { path = "../tidb-planner-core-rule" }
 tidb-planner-core-joinorder = { path = "../tidb-planner-core-joinorder" }
 tidb-planner-core-operator-physicalop = { path = "../tidb-planner-core-operator-physicalop" }
@@ -97,6 +99,7 @@ tidb-ast = { path = "../tidb-ast" }
 tidb-chunk = { path = "../tidb-chunk" }
 tidb-codec = { path = "../tidb-codec" }
 tidb-datatype = { path = "../tidb-datatype" }
+tidb-expropt = { path = "../tidb-expropt" }
 tidb-expr = { path = "../tidb-expr" }
 tidb-hint = { path = "../tidb-hint" }
 tidb-infoschema = { path = "../tidb-infoschema" }

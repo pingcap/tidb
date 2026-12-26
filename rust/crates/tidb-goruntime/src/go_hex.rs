@@ -138,6 +138,24 @@ pub fn decode_pairs(dst: &mut [u8], pairs: &[[u8; 2]]) -> Result<(), u8> {
     Ok(())
 }
 
+/// Go `hex.Decode` for a caller that drops the error: decodes the pairs
+/// before the first invalid one, as far as `dst` holds them, and returns how
+/// many bytes it wrote.
+#[inline]
+pub fn decode_prefix(dst: &mut [u8], text: impl AsRef<[u8]>) -> usize {
+    let (pairs, _) = text.as_ref().as_chunks::<2>();
+    let mut len = 0;
+    for (out, &[a, b]) in dst.iter_mut().zip(pairs) {
+        let (hi, lo) = (DIGITS[a as usize], DIGITS[b as usize]);
+        if hi | lo == INVALID {
+            break;
+        }
+        *out = hi << 4 | lo;
+        len += 1;
+    }
+    len
+}
+
 /// Go `hex.DecodeString`, with its errors' text.
 pub fn decode_string(text: impl AsRef<[u8]>) -> Result<Vec<u8>, String> {
     let input = text.as_ref();
@@ -168,7 +186,7 @@ pub fn decode_string(text: impl AsRef<[u8]>) -> Result<Vec<u8>, String> {
 }
 
 /// Go `hex.InvalidByteError.Error` formats a byte as a Unicode code point.
-fn invalid_byte_message(byte: u8) -> String {
+pub fn invalid_byte_message(byte: u8) -> String {
     const PREFIX: &str = "encoding/hex: invalid byte: U+00";
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut message = String::with_capacity(PREFIX.len() + 7);

@@ -99,15 +99,12 @@ fn parse_unix_date_in_zone(
     value: &str,
     zone: &tidb_timeutil::TimeZone,
 ) -> Result<i64, String> {
-    // Go ignores a valid weekday and resolves the abbreviation against Local;
-    // an unknown abbreviation has offset zero. UTC always has offset zero.
-    let parts: Vec<_> = value.split_whitespace().collect();
-    if parts.len() != 6 || !["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].contains(&parts[0]) {
-        return Err(format!("invalid Go UnixDate: {value}"));
-    }
-    let calendar = format!("{} {} {} {}", parts[1], parts[2], parts[3], parts[5]);
-    let naive = chrono::NaiveDateTime::parse_from_str(&calendar, "%b %d %H:%M:%S %Y")
-        .map_err(|error| error.to_string())?;
+    // Go resolves the abbreviation against Local; an unknown one has offset
+    // zero.
+    let time = tidb_go_time_layout::parse(tidb_go_time_layout::UNIX_DATE, value)?;
+    let (naive, tidb_go_time_layout::ParsedZone::Name(name)) = (time.wall, &time.zone) else {
+        return Ok(time.to_datetime().timestamp());
+    };
     match zone {
         tidb_timeutil::TimeZone::Named(zone) => {
             for instant in [
@@ -117,7 +114,7 @@ fn parse_unix_date_in_zone(
             .into_iter()
             .flatten()
             {
-                if instant.format("%Z").to_string() == parts[4] {
+                if instant.format("%Z").to_string() == *name {
                     return Ok(instant.timestamp());
                 }
             }
@@ -130,17 +127,17 @@ fn parse_unix_date_in_zone(
             .into_iter()
             .flatten()
             {
-                if instant.format("%Z").to_string() == parts[4] {
+                if instant.format("%Z").to_string() == *name {
                     return Ok(instant.timestamp());
                 }
             }
         }
-        tidb_timeutil::TimeZone::Fixed { name, offset_secs } if name == parts[4] => {
+        tidb_timeutil::TimeZone::Fixed { name: zone_name, offset_secs } if zone_name == name => {
             return Ok(naive.and_utc().timestamp() - i64::from(*offset_secs))
         }
         _ => {}
     }
-    Ok(naive.and_utc().timestamp())
+    Ok(time.to_datetime().timestamp())
 }
 
 /// Go UnixDate in the process-local named zone, retaining the original instant.

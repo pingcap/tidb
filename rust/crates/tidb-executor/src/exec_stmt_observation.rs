@@ -116,6 +116,104 @@ pub struct StatementPhases {
     /// Go `StmtCtx.IsSQLRegistered`: `ExecuteStmt` registered the SQL text
     /// with Top SQL.
     pub sql_registered: bool,
+    /// Go `ExecStmt.phaseBuildDurations` and its fellows.
+    pub executor: ExecPhaseDurations,
+}
+
+/// Go `ExecStmt`'s `phaseBuildDurations`, `phaseOpenDurations`,
+/// `phaseNextDurations` and `phaseLockDurations`: the last attempt's time in
+/// each phase, then that of the attempts a lock error replaced.
+#[derive(Clone, Copy, Default)]
+pub struct ExecPhaseDurations {
+    build: [Duration; 2],
+    open: [Duration; 2],
+    next: [Duration; 2],
+    lock: [Duration; 2],
+    /// When `buildExecutor` began, until the executor is ready.
+    building: Option<tidb_goruntime::time::Instant>,
+    /// When the executor was ready, for a statement that runs in one piece
+    /// rather than through a record set, until it ran. Its open is within.
+    running: Option<tidb_goruntime::time::Instant>,
+}
+
+impl ExecPhaseDurations {
+    /// `buildExecutor` begins.
+    pub fn start_build(&mut self, now: tidb_goruntime::time::Instant) {
+        self.building = Some(now);
+        self.running = None;
+    }
+
+    /// `buildExecutor` returned; the executor opens next.
+    pub fn executor_ready(&mut self, now: tidb_goruntime::time::Instant) {
+        if let Some(building) = self.building.take() {
+            self.build[0] += now.duration_since(building);
+        }
+        self.running.get_or_insert(now);
+    }
+
+    /// The statement's record set opened its executor and read it.
+    pub fn record_set_ran(&mut self, open: Duration, next: Duration) {
+        self.running = None;
+        self.open[0] += open;
+        self.next[0] += next;
+    }
+
+    /// The statement ran to its end, at `now`, without a record set.
+    fn ran(&mut self, now: tidb_goruntime::time::Instant) {
+        if let Some(running) = self.running.take() {
+            self.next[0] += now.duration_since(running);
+        }
+    }
+
+    /// The statement ran, and from `started` on its deferred keys were
+    /// locked, or failed to.
+    pub fn locked(&mut self, started: tidb_goruntime::time::Instant, elapsed: Duration) {
+        self.ran(started);
+        self.lock[0] += elapsed;
+    }
+
+    /// Go `ExecStmt.resetPhaseDurations`, before `handlePessimisticLockError`
+    /// builds the executor again.
+    pub fn reset_phase_durations(&mut self, now: tidb_goruntime::time::Instant) {
+        self.ran(now);
+        for phase in [&mut self.build, &mut self.open, &mut self.next, &mut self.lock] {
+            let attempt = std::mem::take(&mut phase[0]);
+            phase[1] += attempt;
+        }
+        self.start_build(now);
+    }
+
+    /// Go `ExecStmt.observePhaseDurations`.
+    fn observe_phase_durations(
+        &self,
+        internal: bool,
+        commit_details: Option<&tidb_execdetails::exec_details::CommitDetails>,
+        write_sql_resp: Duration,
+    ) {
+        use tidb_metrics::executor::{get_phase_duration_observer, ExecPhase};
+        let observe = |duration: Duration, phase| {
+            if !duration.is_zero() {
+                get_phase_duration_observer(phase, internal).observe(duration.as_secs_f64());
+            }
+        };
+        observe(self.build[0], ExecPhase::BuildFinal);
+        observe(self.build[1], ExecPhase::BuildLocking);
+        observe(self.open[0], ExecPhase::OpenFinal);
+        observe(self.open[1], ExecPhase::OpenLocking);
+        observe(self.next[0], ExecPhase::NextFinal);
+        observe(self.next[1], ExecPhase::NextLocking);
+        observe(self.lock[0], ExecPhase::LockFinal);
+        observe(self.lock[1], ExecPhase::LockLocking);
+        if let Some(commit) = commit_details {
+            observe(commit.prewrite_time, ExecPhase::CommitPrewrite);
+            observe(commit.commit_time, ExecPhase::CommitCommit);
+            observe(commit.get_commit_ts_time, ExecPhase::CommitWaitCommitTs);
+            observe(commit.get_latest_ts_time, ExecPhase::CommitWaitLatestTs);
+            observe(commit.local_latch_time, ExecPhase::CommitWaitLatch);
+            observe(commit.wait_prewrite_binlog_time, ExecPhase::CommitWaitBinlog);
+        }
+        observe(write_sql_resp, ExecPhase::WriteResponse);
+    }
 }
 
 impl StatementPhases {
@@ -634,20 +732,13 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             None if self.statement_began_txn() => 0,
             None => self.txn_start_and_for_update_ts().0,
         };
-        let (storage_kv, storage_mpp) = match &plan.plan {
-            Some(stored) if !observation.routed => {
-                let (tikv, tiflash) = stored
-                    .get::<tidb_planner_core_operator_physicalop::PhysicalPlan>()
-                    .map_or((false, false), |plan| plan_storage_flags(&plan));
-                (tikv, tiflash || plan.is_tiflash)
-            }
-            _ => (false, false),
-        };
+        let (storage_kv, storage_mpp) =
+            if observation.routed { (false, false) } else { (plan.facts().is_tikv, plan.facts().is_tiflash) };
         let login = self
-            .session_vars().login_user
+            .session_vars()
+            .user
             .as_deref()
-            .and_then(|identity| identity.split_once('@'))
-            .map(|(user, host)| (user.to_owned(), host.to_owned()));
+            .map(|user| (user.username.clone(), user.hostname.clone()));
         let keyspace_name = self.observed_keyspace_name();
         let items = tidb_variable::slow_log::SlowQueryLogItems {
             txn_ts,
@@ -841,7 +932,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             conn_id,
             sess_alias: session_alias,
             txn_ts,
-            user: self.session_vars().current_user.as_deref().unwrap_or_default().to_owned(),
+            user: self.session_vars().user.as_deref().map(ToString::to_string).unwrap_or_default(),
             db: self.session_vars().current_db.clone(),
             table_ids,
             index_names: items.index_names,
@@ -1094,8 +1185,8 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
                 tikv_cpu_time: self.sql_tikv_cpu_time(),
                 tidb_cpu_time: self.sql_tidb_cpu_time(),
             },
-            storage_kv: false,
-            storage_mpp: false,
+            storage_kv: plan_facts.as_ref().is_some_and(|facts| facts.is_tikv),
+            storage_mpp: plan_facts.as_ref().is_some_and(|facts| facts.is_tiflash),
             // Read from the statement's details, under their lock.
             exec_detail: &no_details,
             cop_tasks: None,
@@ -1147,6 +1238,8 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         ctx.stmt_type = observation.label.clone();
         ctx.tables = tables;
         ctx.index_names = index_names;
+        ctx.is_tikv = fast.storage_kv.into();
+        ctx.is_tiflash = fast.storage_mpp.into();
         ctx.add_affected_rows(fast.affected_rows);
         ctx.set_warning_count(u32::try_from(fast.warning_count).unwrap_or(u32::MAX));
         // The variables as parsed for this variable-table generation, not a
@@ -1258,7 +1351,7 @@ fn with_details<'a>(
 /// TiKV table reader, an index reader, index lookup or index merge reader, a
 /// point or batch point get, or a table sample reads TiKV; a TiFlash table
 /// reader reads TiFlash.
-fn plan_storage_flags(plan: &tidb_planner_core_operator_physicalop::PhysicalPlan) -> (bool, bool) {
+pub(crate) fn plan_storage_flags(plan: &tidb_planner_core_operator_physicalop::PhysicalPlan) -> (bool, bool) {
     use tidb_planner_core_operator_physicalop::PhysicalPlan;
     use tidb_kv::store_type::StoreType;
     let (mut tikv, mut tiflash) = (false, false);
@@ -1280,9 +1373,9 @@ fn plan_storage_flags(plan: &tidb_planner_core_operator_physicalop::PhysicalPlan
             // they are owned fields here, not children.
             PhysicalPlan::CTE(cte) => {
                 stack.push(&cte.seed_plan);
-                stack.extend(cte.recur_plan.as_deref());
+                stack.extend(cte.recur_plan.as_ref());
             }
-            PhysicalPlan::Dml(dml) => stack.extend(dml.select_plan.as_deref()),
+            PhysicalPlan::Dml(dml) => stack.extend(dml.select_plan.as_ref()),
             _ => {}
         }
         stack.extend(node.children());
@@ -1420,64 +1513,10 @@ pub trait PlanReplayerCapture: crate::sessionctx::SessionContext + crate::plan_r
 /// plan by (an odd or non-hex tail is dropped).
 #[must_use]
 pub fn decode_hex_digest(hex: &str) -> Vec<u8> {
-    let mut buf = [0u8; 64];
-    let len = decode_hex_digest_into(hex, &mut buf);
-    if len < buf.len() {
-        return buf[..len].to_vec();
-    }
-    decode_hex_digest_vec(hex)
-}
-
-/// [`decode_hex_digest`] into `buf`, for a caller that only reads the bytes
-/// (a plan digest is 32 of them); returns how many it wrote, `buf.len()`
-/// when the text may hold more.
-pub fn decode_hex_digest_into(hex: &str, buf: &mut [u8]) -> usize {
-    // A byte's nibble value, or `INVALID`: one load per character, run once
-    // or twice per statement over a 64-character digest.
-    const INVALID: u8 = 0xff;
-    const NIBBLE: [u8; 256] = {
-        let mut table = [INVALID; 256];
-        let mut byte = 0;
-        while byte < 256 {
-            table[byte] = match byte as u8 {
-                b @ b'0'..=b'9' => b - b'0',
-                b @ b'a'..=b'f' => b - b'a' + 10,
-                b @ b'A'..=b'F' => b - b'A' + 10,
-                _ => INVALID,
-            };
-            byte += 1;
-        }
-        table
-    };
-    let mut len = 0;
-    for pair in hex.as_bytes().chunks_exact(2) {
-        let (high, low) = (NIBBLE[usize::from(pair[0])], NIBBLE[usize::from(pair[1])]);
-        if high == INVALID || low == INVALID {
-            break;
-        }
-        if len == buf.len() {
-            return len;
-        }
-        buf[len] = high << 4 | low;
-        len += 1;
-    }
-    len
-}
-
-fn decode_hex_digest_vec(hex: &str) -> Vec<u8> {
-    // Go `fromHexChar`.
-    const fn nibble(byte: u8) -> Option<u8> {
-        match byte {
-            b'0'..=b'9' => Some(byte - b'0'),
-            b'a'..=b'f' => Some(byte - b'a' + 10),
-            b'A'..=b'F' => Some(byte - b'A' + 10),
-            _ => None,
-        }
-    }
-    hex.as_bytes()
-        .chunks_exact(2)
-        .map_while(|pair| Some(nibble(pair[0])? << 4 | nibble(pair[1])?))
-        .collect()
+    let mut bytes = vec![0; hex.len() / 2];
+    let len = tidb_goruntime::go_hex::decode_prefix(&mut bytes, hex);
+    bytes.truncate(len);
+    bytes
 }
 
 #[cfg(test)]
@@ -1492,7 +1531,7 @@ mod decode_hex_digest_tests {
         assert_eq!(super::decode_hex_digest(""), Vec::<u8>::new());
         // The buffered form writes the same bytes and reports a full buffer.
         let mut buf = [0u8; 2];
-        assert_eq!(super::decode_hex_digest_into("0aFf10", &mut buf), 2);
+        assert_eq!(tidb_goruntime::go_hex::decode_prefix(&mut buf, "0aFf10"), 2);
         assert_eq!(buf, [0x0a, 0xff]);
         let digest = "ab".repeat(40);
         assert_eq!(super::decode_hex_digest(&digest), vec![0xab; 40]);
@@ -1504,7 +1543,6 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
     /// The session's Top SQL statement stats (`sctx.GetStmtStats()`).
     fn statement_stats(&self) -> &Arc<tidb_topsql_stmtstats::StatementStats>;
     /// Go's Top RU user of the session.
-    fn top_ru_user(&self) -> String;
     /// What statement RU's terminal reads off the session.
     fn statement_ru_session_facts(&self) -> StatementRuSessionFacts;
 
@@ -1558,12 +1596,30 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
             let plan_info = Arc::clone(self.process_plan_info_cell());
             let plan = plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let (txn_ts, _) = self.txn_start_and_for_update_ts();
+            update_network_traffic_stats_and_metrics(observation, &plan);
             self.check_plan_replayer_capture(observation, &plan, txn_ts);
             self.log_slow_query(observation, elapsed, succeeded, result_rows, &plan, phases, statement_ru_total);
+            let is_tiflash = !observation.routed && plan.facts().is_tiflash;
             drop(plan);
+            if is_tiflash {
+                count_tiflash_query(succeeded, error.as_deref());
+            }
             self.update_prev_stmt(&log_text);
             self.record_last_query_info(observation, error, statement_ru_total);
             self.record_affected_rows_2_metrics(&observation.label, affected_rows);
+            let internal = self.session_vars().restricted_sql;
+            phases.executor.ran(tidb_goruntime::time::Instant::now());
+            observation.cop_stats.with_exec_details(|details| {
+                phases.executor.observe_phase_durations(
+                    internal,
+                    details.and_then(|details| details.commit_detail.as_ref()),
+                    phases.write_sql_resp,
+                );
+            });
+            // Go `GetExecuteDuration`: since the statement started, less its
+            // compile.
+            let execute_duration = elapsed.saturating_sub(phases.parse).saturating_sub(phases.compile);
+            tidb_metrics::session::observe_execute_duration(execute_duration.as_secs_f64(), internal);
             // Go: restricted SQL helpers already record query durations.
             // One sample per user statement, its total cost including
             // parsing, under each of its database labels.
@@ -1619,20 +1675,22 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
                 exec_duration_ns: i64::try_from(elapsed.as_nanos()).unwrap_or(i64::MAX),
                 top_ru_enabled: top_ru,
                 ru_details: top_ru.then(|| Arc::clone(&observation.ru_details)),
-                user: if top_ru { self.top_ru_user() } else { String::new() },
+                user: self.session_vars().user.as_deref().filter(|_| top_ru).map(ToString::to_string).unwrap_or_default(),
                 total_ru_v2: statement_ru_total,
                 ..tidb_topsql_stmtstats::ExecFinishInfo::default()
             }),
         );
     }
 
-    /// Go `ExecStmt.finishStatementRU` over this statement's evidence.
+    /// [`crate::statement_ru_plan_walk::finish_statement_ru`] over this
+    /// statement's evidence.
     #[inline(never)] // seldom run: kept out of its hot caller
     fn finish_statement_ru(&self, observation: &StatementObservation, succeeded: bool) -> f64 {
         let facts = self.statement_ru_session_facts();
+        let ttl_job = is_statement_ru_ttl_job(self.session_vars());
         // Go `newStatementRUCalculationSetup`: restricted work (not a TTL
         // job) is outside the user-statement population, with no owner.
-        if facts.restricted_sql {
+        if facts.restricted_sql && !ttl_job {
             return 0.0;
         }
         let plan_info = self.process_plan_info_cell().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1663,7 +1721,110 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
             ineligible: facts.cursor_exists,
             read_only_or_select: facts.read_only_or_select,
             connection_id: facts.connection_id,
+            ttl_job,
         })
+    }
+}
+
+/// Go `ExecStmt.updateNetworkTrafficStatsAndMetrics`.
+/// Go `FinishExecuteStmt`'s `TiFlashQueryTotalCounter`: a failure is counted
+/// under its code (`ExecuteErrorToLabel`), which starts the error's text.
+#[cold]
+fn count_tiflash_query(succeeded: bool, error: Option<&str>) {
+    let (label, result) = if succeeded {
+        ("", tidb_metrics::server::labels::OK)
+    } else {
+        let code = error.and_then(|text| text.strip_prefix('[')).and_then(|text| text.split_once(']'));
+        (code.map_or("unknown", |(code, _)| code), tidb_metrics::server::labels::ERROR)
+    };
+    tidb_metrics::server::TIFLASH_QUERY_TOTAL.with_label_values(&[label, result]).inc();
+}
+
+fn update_network_traffic_stats_and_metrics(observation: &StatementObservation, plan: &crate::ProcessPlanInfo) {
+    use tidb_metrics::executor as metrics;
+    let has_mpp_traffic = update_mpp_network_traffic(&observation.exec_details, plan);
+    let traffic = tidb_variable::slow_log::load_tikv_exec_details(&observation.exec_details).traffic;
+    let bytes = |value: i64| u64::try_from(value).unwrap_or(0);
+    metrics::EXECUTOR_NETWORK_TRANSMISSION_SENT_TIKV_TOTAL.inc_by(bytes(traffic.sent_kv_total));
+    metrics::EXECUTOR_NETWORK_TRANSMISSION_SENT_TIKV_CROSS_ZONE.inc_by(bytes(traffic.sent_kv_cross_zone));
+    metrics::EXECUTOR_NETWORK_TRANSMISSION_RECEIVED_TIKV_TOTAL.inc_by(bytes(traffic.received_kv_total));
+    metrics::EXECUTOR_NETWORK_TRANSMISSION_RECEIVED_TIKV_CROSS_ZONE.inc_by(bytes(traffic.received_kv_cross_zone));
+    if has_mpp_traffic {
+        metrics::EXECUTOR_NETWORK_TRANSMISSION_SENT_TIFLASH_TOTAL.inc_by(bytes(traffic.sent_mpp_total));
+        metrics::EXECUTOR_NETWORK_TRANSMISSION_SENT_TIFLASH_CROSS_ZONE.inc_by(bytes(traffic.sent_mpp_cross_zone));
+        metrics::EXECUTOR_NETWORK_TRANSMISSION_RECEIVED_TIFLASH_TOTAL.inc_by(bytes(traffic.received_mpp_total));
+        metrics::EXECUTOR_NETWORK_TRANSMISSION_RECEIVED_TIFLASH_CROSS_ZONE.inc_by(bytes(traffic.received_mpp_cross_zone));
+    }
+}
+
+/// Go `ExecStmt.updateMPPNetworkTraffic`: the traffic the statement's MPP
+/// tasks reported joins its `ExecDetails`.
+fn update_mpp_network_traffic(details: &tikv_client::util::ExecDetails, plan: &crate::ProcessPlanInfo) -> bool {
+    let traffic = plan
+        .stmt_runtime_stats_coll
+        .as_ref()
+        .and_then(crate::StoredPlan::downcast_ref::<tidb_execdetails::runtime_stats::RuntimeStatsColl>)
+        .and_then(|coll| coll.get_stmt_cop_runtime_stats().tiflash_network_stats.get());
+    let Some(traffic) = traffic else {
+        return false;
+    };
+    traffic
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .update_tikv_exec_details(details);
+    true
+}
+
+/// The network traffic a statement's MPP tasks report joins its details,
+/// which the slow log, the statement summary and the metrics read.
+#[cfg(test)]
+#[test]
+fn a_statement_details_hold_its_mpp_traffic() {
+    let details = tikv_client::util::ExecDetails::default();
+    let coll = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::default());
+    let plan = crate::ProcessPlanInfo {
+        stmt_runtime_stats_coll: Some(crate::StoredPlan::new(Arc::clone(&coll))),
+        ..crate::ProcessPlanInfo::default()
+    };
+    assert!(!update_mpp_network_traffic(&details, &plan), "no task reported any");
+    let summary = tidb_proto::tipb::ExecutorExecutionSummary {
+        tiflash_network_summary: Some(tidb_proto::tipb::TiFlashNetWorkSummary {
+            inner_zone_send_bytes: Some(1),
+            inter_zone_send_bytes: Some(20),
+            inner_zone_receive_bytes: Some(300),
+            inter_zone_receive_bytes: Some(4000),
+        }),
+        ..Default::default()
+    };
+    coll.record_one_cop_task(1, tidb_kv::store_type::StoreType::TiFlash, &summary);
+    assert!(update_mpp_network_traffic(&details, &plan));
+    let traffic = tidb_variable::slow_log::load_tikv_exec_details(&details).traffic;
+    assert_eq!(
+        [traffic.sent_mpp_total, traffic.sent_mpp_cross_zone, traffic.received_mpp_total, traffic.received_mpp_cross_zone],
+        [21, 20, 4300, 4000]
+    );
+}
+
+/// Go `isStatementRUTTLJob`: a TTL job's own scan, delete or commit.
+fn is_statement_ru_ttl_job(vars: &tidb_variable::SessionVars) -> bool {
+    vars.restricted_sql && vars.request_source_type == tidb_kv::INTERNAL_TXN_TTL && !vars.ttl_job_id.is_empty()
+}
+
+/// Go `TestStatementRUTTLJobEligibility`'s cases.
+#[cfg(test)]
+#[test]
+fn test_statement_ru_ttl_job_eligibility() {
+    for (restricted, source, job_id, ttl) in [
+        (true, tidb_kv::INTERNAL_TXN_TTL, "job-1", true),
+        (true, tidb_kv::INTERNAL_TXN_TTL, "", false),
+        (true, tidb_kv::INTERNAL_TXN_OTHERS, "job-1", false),
+        (false, tidb_kv::INTERNAL_TXN_TTL, "job-1", false),
+    ] {
+        let mut vars = tidb_variable::SessionVars::default();
+        vars.restricted_sql = restricted;
+        vars.request_source_type = std::borrow::Cow::Borrowed(source);
+        vars.ttl_job_id = job_id.to_owned();
+        assert_eq!(is_statement_ru_ttl_job(&vars), ttl, "{restricted} {source} {job_id}");
     }
 }
 
@@ -1733,7 +1894,7 @@ pub fn observe_stmt_begin_for_top_profiling(
     sql_registered: bool,
     plan: &TopProfilingPlan,
     ru_details: &Arc<tikv_client::RuDetails>,
-    user: &str,
+    user: Option<&tidb_parser::auth::UserIdentity>,
     ru_version: tidb_pd_client::rm_client::RuVersion,
 ) {
     use tidb_topsql_stmtstats::StatementObserver as _;
@@ -1742,7 +1903,7 @@ pub fn observe_stmt_begin_for_top_profiling(
     }
     // Go `GetPlanDigest`: empty until the plan is published.
     let mut plan_digest_buf = [0u8; 64];
-    let plan_digest_len = decode_hex_digest_into(&plan.plan_digest, &mut plan_digest_buf);
+    let plan_digest_len = tidb_goruntime::go_hex::decode_prefix(&mut plan_digest_buf, &*plan.plan_digest);
     let plan_digest_bytes: std::borrow::Cow<'_, [u8]> = if plan_digest_len < plan_digest_buf.len() {
         std::borrow::Cow::Borrowed(&plan_digest_buf[..plan_digest_len])
     } else {
@@ -1785,7 +1946,7 @@ pub fn observe_stmt_begin_for_top_profiling(
 #[must_use]
 pub fn top_profiling_begin_info(
     ru_details: &Arc<tikv_client::RuDetails>,
-    user: &str,
+    user: Option<&tidb_parser::auth::UserIdentity>,
     ru_version: tidb_pd_client::rm_client::RuVersion,
 ) -> tidb_topsql_stmtstats::ExecBeginInfo {
     let top_ru = tidb_topsql_state::top_ru_enabled();
@@ -1795,7 +1956,7 @@ pub fn top_profiling_begin_info(
     };
     if top_ru {
         info.ru_details = Some(Arc::clone(ru_details));
-        info.user = user.to_owned();
+        info.user = user.map(ToString::to_string).unwrap_or_default();
         // Go `stmtstats.NormalizeRUVersion(do.GetRUVersion())`.
         info.ru_version = tidb_topsql_stmtstats::normalize_ru_version(ru_version);
     }

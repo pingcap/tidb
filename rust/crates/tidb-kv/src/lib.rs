@@ -48,7 +48,6 @@ pub mod tikv_errors;
 mod counter;
 pub mod driver;
 mod error;
-mod farmhash;
 mod fault_injection;
 pub mod gc_state;
 mod handle;
@@ -138,7 +137,7 @@ pub use kv_contract::{
     find_keys_in_stage, new_copr_request_limiter, new_query_cop_store_limiter,
     set_txn_entry_size_limit, set_txn_total_size_limit, txn_entry_size_limit, txn_total_size_limit,
     CoprRequestLimiter, CoprocessorRequestAdjuster, IsolationLevel, Paging, PartitionIdAndRanges,
-    PartitionedKeyRanges, Priority, QueryCopStoreLimiter, Request, RequestType, RunawayChecker, RunawayCheckerDeriver, StoreLabel, StoreType, DEFAULT_TXN_ENTRY_SIZE_LIMIT,
+    PartitionedKeyRanges, Priority, QueryCopStoreLimiter, Request, RequestType, RunawayChecker, RunawayCheckerDeriver, StoreLabel, StoreType, TxnWriteLevel, DEFAULT_TXN_ENTRY_SIZE_LIMIT,
     DEFAULT_TXN_TOTAL_SIZE_LIMIT, GLOBAL_REPLICA_SCOPE, SUPER_LARGE_TXN_SIZE, UNCOMMITTED_INDEX_KV_FLAG,
 };
 pub use kv_request::{
@@ -151,7 +150,7 @@ pub use kv_response::{
 pub use mem_storage::{MemIterator, MemStorage, MemStorageError};
 pub use mpp::{CancelMppTasksParam, MppBuildTasksRequest, MppClient, MppCoordinator, MppDispatchRequest, MppError, MppQueryId, MppRpcError, MppStoreTask, MppStreamResponse, MppTask, MppTaskLocation, MppTaskState, MppVersion};
 pub use new_txn::{
-    run_in_new_txn, run_in_new_txn_with, set_txn_resource_group, NewTxnError,
+    run_in_new_txn, run_in_new_txn_with, set_txn_resource_group, InnerTxnAttempts, NewTxnError,
     NewTxnStorage, NewTxnTransaction, RunInNewTxnContext, TxnOptionValue, TxnResourceGroup,
     MAX_RETRY_COUNT,
 };

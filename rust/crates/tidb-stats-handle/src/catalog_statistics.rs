@@ -30,8 +30,6 @@ use crate::StatsHandle;
 pub trait CatalogStatistics {
     /// Drops the satisfied needed items; the count left.
     fn clean_needed_statistics_items(&self, handle: &StatsHandle) -> i64;
-    /// Go `LoadNeededHistograms`.
-    fn load_needed_histograms(&self, handle: &StatsHandle) -> Result<(), String>;
     /// Which items a statement's `usage` needs, and whether each is full.
     fn statistics_demand(
         &self,
@@ -83,63 +81,6 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
             }
         }
         really_needed
-    }
-
-    /// Go `storage.LoadNeededHistograms`: drains the domain's asynchronous
-    /// demand on the domain tick. Each item is attempted at most once and is
-    /// removed even when storage returns an error; a later item remains queued
-    /// when an earlier load fails.
-    fn load_needed_histograms(&self, handle: &StatsHandle) -> Result<(), String> {
-        let loader = handle
-            .loader
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let (Some(loader), Some(needed)) = (loader, handle.sync_load_service()) else {
-            return Ok(());
-        };
-        for requested in needed.async_load_items() {
-            let item = requested.table_item_id;
-            // Go `TableInfoGetter.TableInfoByID`: a partition's statistics have
-            // its table's columns and indexes.
-            let valid_metadata = self.table_by_id(item.table_id).is_some_and(|(_, table)| {
-                if item.is_index {
-                    table.indexes().iter().any(|index| index.read().id == item.id)
-                } else {
-                    item.id > 0 && table.columns().iter().any(|column| column.read().id == item.id)
-                }
-            });
-            let load_needed = handle
-                .table_statistics(item.table_id, || self.statistics_schema(item.table_id))
-                .is_some_and(|statistics| {
-                    if item.is_index {
-                        statistics.index_load_needed(item.id).1
-                    } else {
-                        // Go also proceeds for an unanalyzed column, to
-                        // publish its fake `EmptyColumn`; the loader makes it.
-                        statistics.column_load_needed(item.id, true).1
-                    }
-                });
-            if !valid_metadata || !load_needed {
-                needed.finish_async_load(item);
-                continue;
-            }
-            let requested = tidb_model::StatsLoadItem {
-                table_item_id: item,
-                full_load: item.is_index || requested.full_load,
-            };
-            let loaded = loader.load_items(std::slice::from_ref(&requested));
-            needed.finish_async_load(item);
-            let tables = loaded?;
-            let mut values = handle
-                .values
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (table_id, statistics) in tables {
-                values.insert(table_id, statistics);
-            }
-        }
-        Ok(())
     }
 
     /// Go `CollectPredicateColumnsPoint`'s demand after `collectSyncIndices`
@@ -207,7 +148,6 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
             }
         }
 
-        let mut items: HashMap<tidb_model::TableItemID, bool> = columns.clone();
         // Go `CollectDependingVirtualCols` is used only to discover expression
         // indexes; virtual columns themselves are not load items.
         // Go `indexedColumns` (e55756b2312): a column there only as the base
@@ -220,21 +160,18 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
             let Some(table) = self.kv_table_by_id(column.table_id) else {
                 continue;
             };
-            let Some(name) = table
-                .columns()
-                .iter()
-                .find(|metadata| metadata.read().id == column.id)
-                .map(|metadata| metadata.read().name.original().to_owned())
-            else {
+            let Some(source_column) = table.columns().iter().find(|metadata| metadata.read().id == column.id) else {
                 continue;
             };
+            let source_column = source_column.read();
+            let name = source_column.name.original();
             index_source_columns.extend(table.columns().iter().filter_map(|metadata| {
                 let generated = metadata.generated.as_ref()?;
                 (!generated.stored
                     && generated
                         .dependencies
                         .iter()
-                        .any(|dependency| dependency.go_lower_eq(&name)))
+                        .any(|dependency| dependency.go_lower_eq(name)))
                 .then_some(tidb_model::TableItemID {
                     table_id: column.table_id,
                     id: metadata.read().id,
@@ -243,6 +180,7 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
                 })
             }));
         }
+        let mut items: HashMap<tidb_model::TableItemID, bool> = columns;
         for column in index_source_columns {
             let Some(table) = self.kv_table_by_id(column.table_id) else {
                 continue;
@@ -288,6 +226,9 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
 
         // Go expands the combined column/index demand after collection. The
         // map is populated only by static-pruning partition data sources.
+        if usage.table_partition_ids.is_empty() {
+            return items;
+        }
         let logical_items = items.clone();
         for (item, full_load) in logical_items {
             if let Some(partition_ids) = usage.table_partition_ids.get(&item.table_id) {

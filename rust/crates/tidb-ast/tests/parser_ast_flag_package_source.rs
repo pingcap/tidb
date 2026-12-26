@@ -198,6 +198,7 @@ fn flag() {
             BinaryOp::Plus,
             func_expr("now", Vec::new()),
             Expr::Extract {
+                name: "EXTRACT".into(),
                 unit: "YEAR".to_string(),
                 value: Box::new(string("2009-07-02")),
             },

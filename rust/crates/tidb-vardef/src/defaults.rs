@@ -286,6 +286,8 @@ pub const DEF_TIDB_ROW_FORMAT_V1: i64 = 1;
 pub const DEF_TIDB_ROW_FORMAT_V2: i64 = 2;
 /// Go `DefTiDBDDLReorgWorkerCount` (= `4`).
 pub const DEF_TIDB_DDL_REORG_WORKER_COUNT: i64 = 4;
+/// Go `MaxDDLReorgTaskConcurrency`: the cap on the DDL owner's reorg workers.
+pub const MAX_DDL_REORG_TASK_CONCURRENCY: u64 = 128;
 /// Go `DefTiDBDDLReorgBatchSize` (= `256`).
 pub const DEF_TIDB_DDL_REORG_BATCH_SIZE: i64 = 256;
 /// Go `DefTiDBDDLFlashbackConcurrency` (= `64`).

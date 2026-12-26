@@ -80,7 +80,7 @@ fn test_tidb_encode_key() {
     // answer as Go's do (captured from Go: `alice@%`, `alice@localhost`,
     // `NONE`).
     let mut from_localhost = Session::with_catalog(tk.shared_catalog());
-    from_localhost.set_user("alice@%".to_owned(), "alice@localhost".to_owned());
+    from_localhost.set_user(tidb_parser::auth::UserIdentity::authenticated("alice", "localhost", "alice", "%"));
     from_localhost.attach_privileges(registry.clone());
     assert_eq!(
         error_text(&mut from_localhost, "select tidb_encode_record_key('test', 't1(p1)', 1);"),

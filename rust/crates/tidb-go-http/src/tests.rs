@@ -152,3 +152,23 @@ fn a_server_closed_kept_alive_connection_does_not_fail_the_next_request() {
         assert_eq!(response.text().unwrap(), "ok");
     }
 }
+
+/// Go `send` authorizes with the URL's user info, decoded, unless the caller
+/// did; `stripPassword` keeps the password out of an error.
+#[test]
+fn a_urls_user_info_authorizes_and_stays_out_of_errors() {
+    fn authorization(request: Request<Bytes>) -> HyperResponse<Full<Bytes>> {
+        let value = request.headers().get("authorization").map_or("", |v| v.to_str().unwrap());
+        HyperResponse::new(Full::new(Bytes::from(format!("{} {value}", request.uri()))))
+    }
+    let (addr, _) = serve(authorization);
+    let client = ClientBuilder::new().build().unwrap();
+    // base64("us er:p@ss")
+    let answer = client.get(format!("http://us%20er:p%40ss@{addr}/a")).send().unwrap().text().unwrap();
+    assert_eq!(answer, "/a Basic dXMgZXI6cEBzcw==");
+    let answer = client.get(format!("http://u:p@{addr}/a")).header("authorization", "own").send().unwrap().text().unwrap();
+    assert_eq!(answer, "/a own");
+
+    let error = client.get("http://u:secret@127.0.0.1:1/a").send().unwrap_err().to_string();
+    assert!(error.starts_with("Get \"http://u:***@127.0.0.1:1/a\": "), "{error}");
+}

@@ -109,8 +109,9 @@ pub const HOOK_DESTINATIONS: &[HookDestination] = &[
     HookDestination { sysvar: "tidb_ddl_reorg_batch_size", scope: HookScope::Keyspace, writes: "the keyspace vardef snapshot" },
     HookDestination { sysvar: "tidb_ddl_reorg_max_write_speed", scope: HookScope::Keyspace, writes: "the keyspace vardef snapshot" },
     HookDestination { sysvar: "tidb_ddl_reorg_worker_cnt", scope: HookScope::Keyspace, writes: "the keyspace vardef snapshot" },
+    HookDestination { sysvar: "tidb_dxf_task_concurrency_limit", scope: HookScope::Process, writes: "the process task concurrency limit" },
+    HookDestination { sysvar: "tidb_ddl_reorg_task_concurrency_limit", scope: HookScope::Process, writes: "the process task concurrency limit" },
     HookDestination { sysvar: "tidb_enable_auto_analyze", scope: HookScope::Keyspace, writes: "the keyspace vardef snapshot" },
-    HookDestination { sysvar: "tidb_enable_auto_analyze_priority_queue", scope: HookScope::Keyspace, writes: "the keyspace vardef snapshot" },
     HookDestination { sysvar: "tidb_enable_batch_dml", scope: HookScope::Keyspace, writes: "the keyspace vardef snapshot" },
     HookDestination { sysvar: "tidb_enable_batch_query_region", scope: HookScope::Process, writes: "the process vardef static `ENABLE_BATCH_QUERY_REGION`" },
     HookDestination { sysvar: "tidb_enable_binding_usage", scope: HookScope::Keyspace, writes: "the keyspace vardef snapshot" },
@@ -147,7 +148,7 @@ pub const HOOK_DESTINATIONS: &[HookDestination] = &[
     HookDestination { sysvar: "tidb_ignore_inlist_plan_digest", scope: HookScope::Keyspace, writes: "the keyspace vardef snapshot" },
     HookDestination { sysvar: "tidb_instance_plan_cache_max_size", scope: HookScope::Process, writes: "the process vardef static `INSTANCE_PLAN_CACHE_MAX_MEM_SIZE`" },
     HookDestination { sysvar: "tidb_instance_plan_cache_reserved_percentage", scope: HookScope::Process, writes: "the process vardef static `INSTANCE_PLAN_CACHE_RESERVED_PERCENTAGE`" },
-    HookDestination { sysvar: "tidb_log_file_max_days", scope: HookScope::Process, writes: "the process configuration" },
+    HookDestination { sysvar: "tidb_log_file_max_days", scope: HookScope::Process, writes: "the running process loggers" },
     HookDestination { sysvar: "tidb_low_resolution_tso_update_interval", scope: HookScope::Process, writes: "the process vardef static `LOW_RESOLUTION_TSO_UPDATE_INTERVAL`" },
     HookDestination { sysvar: "tidb_max_auto_analyze_time", scope: HookScope::Keyspace, writes: "the keyspace vardef snapshot" },
     HookDestination { sysvar: "tidb_max_delta_schema_count", scope: HookScope::Keyspace, writes: "the keyspace vardef snapshot" },
@@ -248,7 +249,10 @@ mod tests {
             .map(|def| def.name)
             .collect();
         hooked.sort_unstable();
-        let mut classified: Vec<&str> = HOOK_DESTINATIONS.iter().map(|hook| hook.sysvar).collect();
+        let mut classified: Vec<&str> = HOOK_DESTINATIONS.iter().map(|hook| hook.sysvar)
+            .filter(|name| !tidb_config_kerneltype::is_next_gen()
+                || !matches!(*name, "tidb_ddl_reorg_task_concurrency_limit" | "tidb_dxf_task_concurrency_limit"))
+            .collect();
         classified.sort_unstable();
         assert_eq!(hooked, classified);
     }

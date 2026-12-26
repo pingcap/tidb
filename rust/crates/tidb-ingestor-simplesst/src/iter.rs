@@ -17,7 +17,7 @@ use crate::byte_reader::{
 };
 use crate::codec::RangeProperty;
 use crate::kv_reader::{KVReader, StatsReader};
-use crate::writer::{str_field, MultipleFilesStat, MAX_MERGE_SORT_OVERLAP_THRESHOLD};
+use crate::writer::{MultipleFilesStat, MAX_MERGE_SORT_OVERLAP_THRESHOLD};
 use crate::{Error, Result};
 
 /// Go `heapElem`. Elements own their bytes, so Go's `cloneInnerFields` has
@@ -55,9 +55,7 @@ fn heap_less<T: HeapElem>(a: &MergeHeapElem<T>, b: &MergeHeapElem<T>) -> bool {
 
 /// Go `heap.Push`.
 fn heap_push<T: HeapElem>(h: &mut Vec<MergeHeapElem<T>>, x: MergeHeapElem<T>) {
-    h.push(x);
-    let n = h.len() - 1;
-    go_heap::up(h, n, &mut heap_less);
+    go_heap::push(h, x, &mut heap_less);
 }
 
 /// Go `openAndGetFirstElem`: opens the readers concurrently and reads each
@@ -186,8 +184,8 @@ impl<R: SortedReader + Send> MergeIter<R> {
                 tidb_log::warn(
                     "failed to close reader",
                     &[
-                        str_field("path", &r.path()),
-                        str_field("error", &e.to_string()),
+                        tidb_log::Field::string("path", &r.path()),
+                        tidb_log::Field::string("error", &e.to_string()),
                     ],
                 );
                 first_err.get_or_insert(e);
@@ -239,8 +237,8 @@ impl<R: SortedReader + Send> MergeIter<R> {
                         tidb_log::warn(
                             "failed to close reader",
                             &[
-                                str_field("path", &rd.path()),
-                                str_field("error", &close_err.to_string()),
+                                tidb_log::Field::string("path", &rd.path()),
+                                tidb_log::Field::string("error", &close_err.to_string()),
                             ],
                         );
                     }
@@ -252,8 +250,8 @@ impl<R: SortedReader + Send> MergeIter<R> {
                     tidb_log::error(
                         "failed to read next element",
                         &[
-                            str_field("path", &rd.path()),
-                            str_field("error", &e.to_string()),
+                            tidb_log::Field::string("path", &rd.path()),
+                            tidb_log::Field::string("error", &e.to_string()),
                         ],
                     );
                     self.err = Some(e);
@@ -474,6 +472,7 @@ impl MergeKVIter {
                             &path,
                             concurrency,
                             concurrent_reader_buffer_size_per_conc(),
+                            None,
                         );
                     }
                     Ok(KvReaderProxy { p: path, r: rd })

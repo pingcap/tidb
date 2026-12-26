@@ -20,6 +20,8 @@
 //! key material, region routing, or TiKV transport state. Those boundaries
 //! remain separate leaves until their source consumers are ported.
 
+use tidb_proto::tipb;
+
 /// The source threshold below which a scan limit can use minimal
 /// concurrency. This is `estimatedRegionRowCount` in the Go builder.
 pub const ESTIMATED_REGION_ROW_COUNT: u64 = 100_000;
@@ -230,6 +232,30 @@ impl RequestEnvelope {
     #[must_use]
     pub fn limit_size(&self) -> Option<u64> {
         self.executors.last().and_then(|executor| executor.limit)
+    }
+}
+
+/// Go `RequestBuilder.SetDAGRequest`'s view of a DAG: its list executors'
+/// kinds and a Limit's count (a tree-based request has none).
+impl From<&tipb::DagRequest> for RequestEnvelope {
+    fn from(dag: &tipb::DagRequest) -> Self {
+        use tipb::ExecType;
+        Self::new(
+            dag.executors
+                .iter()
+                .map(|executor| match executor.tp() {
+                    ExecType::TypeTableScan => ExecutorShape::new(ExecutorKind::TableScan),
+                    ExecType::TypeIndexScan => ExecutorShape::new(ExecutorKind::IndexScan),
+                    ExecType::TypePartitionTableScan => ExecutorShape::new(ExecutorKind::PartitionTableScan),
+                    ExecType::TypeIndexLookUp => ExecutorShape::new(ExecutorKind::IndexLookup),
+                    ExecType::TypeLimit => ExecutorShape::limit(
+                        executor.limit.as_ref().map_or(0, |limit| limit.limit()),
+                        executor.parent_idx.map(|idx| idx as usize),
+                    ),
+                    _ => ExecutorShape::new(ExecutorKind::Other),
+                })
+                .collect(),
+        )
     }
 }
 

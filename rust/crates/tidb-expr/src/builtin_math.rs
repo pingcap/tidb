@@ -130,7 +130,7 @@ impl FunctionClass for AbsFunctionClass {
         ctx: &dyn BuildContext,
         args: Vec<Expression>,
     ) -> Result<BaseBuiltinFunc, EvalError> {
-        let arg_field_tp = type_of(&args[0]);
+        let arg_field_tp = type_of(&args[0]).clone();
         let arg_tp = int_decimal_or_real(&args[0]);
         let unsigned = arg_field_tp.has_flag(FieldTypeFlags::UNSIGNED);
         let mut bf = new_base_builtin_func_with_tp(ctx, "abs", args, arg_tp, &[arg_tp])?;

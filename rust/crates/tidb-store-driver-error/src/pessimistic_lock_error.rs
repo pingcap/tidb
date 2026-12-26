@@ -74,6 +74,9 @@ pub struct LockSqlError {
     /// `[tikv:1205]`, ...), `None` for a plain error. The wire drops it;
     /// `err.Error()` -- `@@tidb_last_query_info`, logs -- prints it.
     pub identity: Option<tidb_terror::TerrorIdentity>,
+    /// The `*tikverr.ErrDeadlock` under the error (Go `errors.Cause`), which
+    /// the transaction's provider logs before it retries.
+    pub deadlock: Option<crate::sql_query_error::ErrorCause>,
 }
 
 /// A Go error raised as the statement's failure: its code, SQLSTATE, message
@@ -86,6 +89,7 @@ impl From<tidb_terror::MysqlError> for LockSqlError {
             message: error.message,
             write_conflict: None,
             identity: error.identity,
+            deadlock: None,
         }
     }
 }
@@ -173,10 +177,13 @@ pub fn lock_error_action(error: &(dyn std::error::Error + 'static)) -> LockError
 /// the error itself through `ToSQLError`.
 #[must_use]
 pub fn lock_error_to_sql_error(error: &(dyn std::error::Error + 'static)) -> LockSqlError {
-    if lock_error_deadlock(error).is_some() {
-        return LockSqlError::from(tidb_terror::MysqlError::from_terror(
-            &tidb_exeerrors::ERR_DEADLOCK.gen_with_stack_by_args(&[]),
-        ));
+    if let Some(deadlock) = lock_error_deadlock(error) {
+        return LockSqlError {
+            deadlock: Some(crate::sql_query_error::ErrorCause(std::sync::Arc::new(deadlock.clone()))),
+            ..LockSqlError::from(tidb_terror::MysqlError::from_terror(
+                &tidb_exeerrors::ERR_DEADLOCK.gen_with_stack_by_args(&[]),
+            ))
+        };
     }
     go_error_to_sql_error(error)
 }

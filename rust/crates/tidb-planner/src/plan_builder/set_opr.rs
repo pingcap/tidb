@@ -99,20 +99,6 @@ use super::{snapshot_schema_and_names, PlanBuilder};
 /// Go `mysql.MaxIntWidth` (`parser/mysql/type.go`).
 const MAX_INT_WIDTH: i64 = 20;
 
-/// Go `types.TryToFixFlenOfDatetime` (`types/field_type.go`).
-///
-/// Transcribed rather than imported: `tidb_expr`'s copy lives inside
-/// `rewriter::control_type` and is private there. Both are the same four
-/// lines, and Go likewise has one function called from several packages.
-fn try_to_fix_flen_of_datetime(ft: &mut FieldType) {
-    /// Go `mysql.MaxDatetimeWidthNoFsp`.
-    const MAX_DATETIME_WIDTH_NO_FSP: i64 = 19;
-    if ft.code() == FieldTypeCode::Datetime {
-        let decimal = ft.decimal();
-        ft.set_flen(MAX_DATETIME_WIDTH_NO_FSP + if decimal > 0 { decimal + 1 } else { 0 });
-    }
-}
-
 /// Go `unionJoinFieldType(a, b)` (`logical_plan_builder.go:2001`): "finds the
 /// type which can carry the given types in Union".
 ///
@@ -151,7 +137,7 @@ pub fn union_join_field_type(a: &FieldType, b: &FieldType) -> FieldType {
             (a.flen() - a.decimal()).max(b.flen() - b.decimal()) + result.decimal(),
         );
     }
-    try_to_fix_flen_of_datetime(&mut result);
+    tidb_datatype::try_to_fix_flen_of_datetime(&mut result);
     if result.eval_type() != tidb_datatype::EvalType::Int
         && (a.eval_type() == tidb_datatype::EvalType::Int
             || b.eval_type() == tidb_datatype::EvalType::Int)
@@ -327,8 +313,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                             &tidb_expr::wrap_cast::ColumnsBuildContext(self.ctx),
                             Expression::Column(src_col.clone()),
                             dst_type.into_inner(),
-                        )
-                        .map_err(|error| PlanError::internal(format!("{error:?}")))?,
+                        )?,
                     );
                 }
             }
@@ -403,7 +388,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut union_distinct_plan = self.build_union_all(distinct_select_plans)?;
         if let Some(plan) = union_distinct_plan.take() {
             let length = schema_len(&plan);
-            let distinct = self.build_distinct(plan, length)?;
+            let distinct = self.build_distinct(plan, length);
             if all_select_plans.is_empty() {
                 union_distinct_plan = Some(distinct);
             } else {
@@ -448,7 +433,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         join_type: LogicalJoinType,
     ) -> Result<LogicalPlan, PlanError> {
         let length = schema_len(&left_origin_plan);
-        let left_plan = self.build_distinct(left_origin_plan, length)?;
+        let left_plan = self.build_distinct(left_origin_plan, length);
 
         let (left_schema, left_names) = snapshot_schema_and_names(&left_plan);
         let (right_schema, _) = snapshot_schema_and_names(&right_plan);
@@ -470,8 +455,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         Expression::Column(left_col.clone()),
                         Expression::Column(right_col.clone()),
                     ],
-                )
-                .map_err(|error| PlanError::internal(format!("{error:?}")))?;
+                )?;
             let Expression::ScalarFunction(sf) = eq_cond else {
                 // Go asserts the result IS a `*ScalarFunction`. A folded
                 // result cannot be a join KEY, so it goes to the general

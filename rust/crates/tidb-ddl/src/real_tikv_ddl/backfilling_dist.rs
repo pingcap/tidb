@@ -7,7 +7,7 @@ use crate::backfilling_dist_executor::{
 use crate::backfilling_dist_scheduler::{LitBackfillScheduler, calculate_region_batch};
 use tidb_goruntime::sync::RwLock;
 use tidb_ddl_ingest::backend::{BackendCtx, UnregisterOpt};
-use tidb_ddl_ingest::backend_mgr::{BackendCtxBuilder, create_local_backend};
+use tidb_ddl_ingest::backend_mgr::{create_ingestor, create_local_backend, BackendCtxBuilder};
 use tidb_dxf::*;
 use tidb_dxf_execute::{FrameworkInfoSlot, StepExecFrameworkInfo, StepExecutor, SubtaskSummary};
 use tidb_dxf_scheduler::{BaseScheduler, Scheduler};
@@ -141,6 +141,7 @@ pub(super) fn reorg_for_task(meta: &BackfillTaskMeta, table: tidb_model::TableIn
         job_id: meta.job.id,
         schema_name: meta.job.schema_name.clone(),
         query: meta.job.query.clone(),
+        priority: meta.job.priority,
         stage: ReorgStageRequest::Init,
         table: Box::new(table),
         index_ids: meta.ele_ids.clone().unwrap_or_default(),
@@ -155,6 +156,7 @@ pub(super) fn reorg_for_task(meta: &BackfillTaskMeta, table: tidb_model::TableIn
         clean_up_global_index: false,
         partition_phase: None,
         schema_id: meta.job.schema_id,
+        metric: crate::backfill_metrics::JobMetricInfo::of(&meta.job),
     }
 }
 /// Go `LitBackfillScheduler` with the framework base.
@@ -287,9 +289,9 @@ fn generate_read_index_plan<S: StoreClient>(
     let backfiller = ddl.new_backfiller();
     let mut metas = Vec::new();
     for id in &reorg.physical_ids {
-        let range = reorg_transaction(
+        let range = run_in_new_txn(
             &ddl.opener,
-            &crate::job_ctx::backfill_request_source(crate::job_ctx::JobKey::new(ddl.opener.keyspace_id(), reorg.job_id)),
+            &NewTxnOptions::of_job(reorg, ddl.opener.keyspace_id()),
             |_, snapshot, buffer, _| {
                 Ok((
                     table_range(backfiller.as_ref(), reorg, *id, snapshot, buffer)?,
@@ -897,7 +899,7 @@ impl<S: StoreClient> StepExecutor for MergeSortStepExecutor<S> {
             &prefix,
             tidb_ingestor_simplesst::DEFAULT_BLOCK_SIZE,
             on_writer_close,
-            Some(Arc::new(tidb_ingestor_globalsort::MergeCollector::new(None))),
+            Some(Arc::new(tidb_ingestor_globalsort::MergeCollector::new(ctx, None))),
             res.cpu.capacity().max(1) as usize,
             true,
             tidb_ingestor_engineapi::OnDuplicateKey::Error,
@@ -977,7 +979,11 @@ struct CloudImportStepExecutor<S: StoreClient> {
     table: tidb_model::TableInfo,
     indexes: Vec<tidb_model::IndexInfo>,
     cloud_store_uri: String,
-    backend: Mutex<Option<Arc<tidb_ingestor_ingestctrl::local::Backend>>>,
+    ingestor: Mutex<Option<Arc<tidb_ingestor_ingestctrl::local::Ingestor>>>,
+    /// Go `metric`: the job's registered ingest metrics.
+    metrics: Mutex<Option<Arc<tidb_lightning_metric::Common>>>,
+    /// Go `engine`: the resource of the engine a running subtask imports.
+    engine: Mutex<Option<Arc<tidb_ingestor_globalsort::EngineResource>>>,
     summary: Arc<SubtaskSummary>,
 }
 
@@ -989,14 +995,16 @@ impl<S: StoreClient> StepExecFrameworkInfo for CloudImportStepExecutor<S> {
 
 impl<S: StoreClient> StepExecutor for CloudImportStepExecutor<S> {
     /// Go `cloudImportExecutor.Init`.
-    fn init(&self, _: &Context) -> tidb_dxf_execute::Result<()> {
+    fn init(&self, ctx: &Context) -> tidb_dxf_execute::Result<()> {
         tidb_ddl_logutil::ddl_logger().info("cloud import executor init subtask exec env", &[]);
+        let metrics = tidb_metrics::ddl::register_lightning_common_metrics_for_ddl(self.job.id);
+        let ctx = &tidb_lightning_metric::with_common_metric(ctx, Arc::clone(&metrics));
+        *self.metrics.lock().unwrap() = Some(metrics);
         let concurrency = self.get_resource().cpu.capacity() as usize;
-        *self.backend.lock().unwrap() = Some(create_local_backend(
+        *self.ingestor.lock().unwrap() = Some(create_ingestor(
+            ctx,
             self.ddl.opener.store().clone(),
             &self.job,
-            self.indexes.iter().any(|index| index.unique),
-            false,
             crate::cluster_ddl::add_index::job_concurrency(&self.job, &executor_vardef()),
             concurrency,
         )?);
@@ -1011,11 +1019,11 @@ impl<S: StoreClient> StepExecutor for CloudImportStepExecutor<S> {
         let obj_store = Arc::clone(&recorded.store);
         let read = read_external_with(ctx, obj_store.as_ref());
         let sm = decode_backfill_sub_task_meta(&subtask.meta, Some(&read))?;
-        let local_backend =
-            self.backend.lock().unwrap().clone().ok_or_else(|| std::io::Error::other("local backend not found"))?;
+        let ingestor =
+            self.ingestor.lock().unwrap().clone().ok_or_else(|| std::io::Error::other("ingestor not found"))?;
         // Go `ingestCollector`: since the region job might be retried, this
         // value might be larger than the total KV size.
-        local_backend.set_collector(Some(Arc::new(move |bytes: i64, _rows: i64| {
+        ingestor.set_collector(Some(Arc::new(move |bytes: i64, _rows: i64| {
             meter_rec.inc_cluster_write_bytes(bytes as u64);
         })));
         let (current_idx, _) = get_index_info_and_id(&sm.ele_ids, &self.indexes)?;
@@ -1051,12 +1059,14 @@ impl<S: StoreClient> StepExecutor for CloudImportStepExecutor<S> {
             res.cpu.capacity().max(1) as usize,
             ts,
         );
-        let mut result = local_backend.ingest_external_engine(
+        *self.engine.lock().unwrap() = Some(Arc::clone(engine.resource()));
+        let mut result = ingestor.ingest_external_engine(
             ctx,
             &mut engine,
             SPLIT_REGION_SIZE,
             SPLIT_REGION_KEYS,
         );
+        self.engine.lock().unwrap().take();
         if let Err(error) = tidb_ingestor_engineapi::Engine::close(&mut engine) {
             tidb_ddl_logutil::ddl_logger().warn(
                 "close external engine failed",
@@ -1064,7 +1074,7 @@ impl<S: StoreClient> StepExecutor for CloudImportStepExecutor<S> {
             );
         }
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockCloudImportRunSubtaskError").is_some() {
-            result = Err(tidb_ingestor_ingestctrl::Error::Other("context deadline exceeded".into()));
+            result = Err(tidb_gocontext::CtxError::DeadlineExceeded.into());
         }
         let Err(error) = result else {
             return Ok(());
@@ -1091,8 +1101,9 @@ impl<S: StoreClient> StepExecutor for CloudImportStepExecutor<S> {
     /// Go `cloudImportExecutor.Cleanup`.
     fn cleanup(&self, _: &Context) -> tidb_dxf_execute::Result<()> {
         tidb_ddl_logutil::ddl_logger().info("cloud import executor clean up subtask env", &[]);
-        if let Some(backend) = self.backend.lock().unwrap().take() {
-            backend.close()?;
+        self.ingestor.lock().unwrap().take();
+        if let Some(metrics) = self.metrics.lock().unwrap().take() {
+            tidb_metrics::ddl::unregister_lightning_common_metrics_for_ddl(self.job.id, &metrics);
         }
         Ok(())
     }
@@ -1105,31 +1116,47 @@ impl<S: StoreClient> StepExecutor for CloudImportStepExecutor<S> {
             let new_max_write_speed = new.read().get_max_write_speed();
             if new_max_write_speed != old.read().get_max_write_speed() {
                 old.read().set_max_write_speed(new_max_write_speed);
-                if let Some(backend) = self.backend.lock().unwrap().as_ref() {
-                    backend.update_write_speed_limit(new_max_write_speed);
+                if let Some(ingestor) = self.ingestor.lock().unwrap().as_ref() {
+                    ingestor.update_write_speed_limit(new_max_write_speed);
                 }
             }
         }
         Ok(())
     }
 
-    /// Go `cloudImportExecutor.ResourceModified` resizes the running
-    /// engine and the backend's worker concurrency. The ported backend's
-    /// concurrency and the external engine's memory are fixed when they are
-    /// created, so a new resource applies from the next subtask.
-    fn resource_modified(&self, _: &Context, _: &StepResource) -> tidb_dxf_execute::Result<()> {
+    /// Go `cloudImportExecutor.ResourceModified`: changes the concurrency for
+    /// ingest.
+    fn resource_modified(&self, ctx: &Context, new: &StepResource) -> tidb_dxf_execute::Result<()> {
         tidb_ddl_logutil::ddl_logger().info("cloud import executor update resource", &[]);
-        Ok(())
+        let ingestor =
+            self.ingestor.lock().unwrap().clone().ok_or_else(|| std::io::Error::other("ingestor not found"))?;
+        let engine = self.engine.lock().unwrap().clone();
+        update_import_resource(ctx, &ingestor.cfg.worker_concurrency, engine.as_deref(), new)
     }
+}
+
+/// The change of Go `cloudImportExecutor.ResourceModified`: `engine`, which is
+/// being imported, and then the ingestor's `worker_concurrency` take `new`.
+fn update_import_resource(
+    ctx: &Context,
+    worker_concurrency: &tidb_ingestor_ingestctrl::local::WorkerConcurrency,
+    engine: Option<&tidb_ingestor_globalsort::EngineResource>,
+    new: &StepResource,
+) -> tidb_dxf_execute::Result<()> {
+    let new_concurrency = new.cpu.capacity();
+    if new_concurrency == worker_concurrency.get() as i64 {
+        return Ok(());
+    }
+    // let framework retry
+    let engine = engine.ok_or_else(|| std::io::Error::other("engine not started"))?;
+    engine.update_resource(ctx, new_concurrency as i32, new.mem.capacity())?;
+    worker_concurrency.set(new_concurrency as usize);
+    Ok(())
 }
 
 /// Go `encodeTempIndexRange(physicalID, idxID, idxID)`.
 fn encode_temp_index_range(physical_id: i64, index_id: i64) -> (Vec<u8>, Vec<u8>) {
-    let temp_id = tidb_tablecodec::table_key::TEMP_INDEX_PREFIX | index_id;
-    (
-        tidb_tablecodec::table_key::encode_index_seek_key(physical_id, temp_id, &[]),
-        tidb_tablecodec::table_key::encode_index_seek_key(physical_id, temp_id, &[255]),
-    )
+    tidb_tablecodec::get_table_index_key_range(physical_id, tidb_tablecodec::table_key::TEMP_INDEX_PREFIX | index_id)
 }
 
 /// Go `calculateTempIndexRegionBatch`.
@@ -1284,11 +1311,19 @@ impl<S: StoreClient> StepExecutor for MergeTempIndexStepExecutor<S> {
         let index_id = tidb_tablecodec::table_key::decode_index_id(&start)
             .map_err(|e| Box::new(std::io::Error::other(e.to_string())) as tidb_dxf_execute::Error)?
             & tidb_tablecodec::INDEX_ID_MASK;
-        if !self.table.indices.iter_deref().any(|index| index.read().id == index_id) {
+        let Some(index_name) = self
+            .table
+            .indices
+            .iter_deref()
+            .find(|index| index.read().id == index_id)
+            .map(|index| index.read().name.lowercase().to_owned())
+        else {
             return Err(Box::new(std::io::Error::other(format!("index (id={index_id}) not found"))));
-        }
+        };
         let mut reorg = reorg_for_task(&meta, self.table.clone_like_go());
         reorg.merging = true;
+        let counters =
+            crate::backfill_metrics::BackfillCounters::of_merge_subtask(&reorg, sm.physical_table_id, &index_name);
         // Go `job.ReorgMeta.GetBatchSize()` and `GetResource().CPU.Capacity()`.
         let batch_cnt = reorg.batch_size;
         let concurrency = (self.get_resource().cpu.capacity() as usize).max(1);
@@ -1301,6 +1336,7 @@ impl<S: StoreClient> StepExecutor for MergeTempIndexStepExecutor<S> {
             reorg: Arc::new(reorg),
             physical_id,
             index_id,
+            conflict_counter: counters.conflict,
         });
         // Go `workerpool.NewContext(ctx)` and `mergeTempIndexCollector`.
         let wctx = Arc::new(operator::Context::with_parent(ctx.done()));
@@ -1320,6 +1356,7 @@ impl<S: StoreClient> StepExecutor for MergeTempIndexStepExecutor<S> {
         super::ingest::execute_and_close_pipeline(&wctx, &pipe, None, None, 0, &check, &stopped)
             .map_err(pipeline_error)?;
         let added = collector.add_count.load(Ordering::SeqCst);
+        counters.metric.inc_by(added as f64);
         self.summary.row_cnt.fetch_add(added, Ordering::SeqCst);
         tidb_logutil::bg_logger().info(
             "merge temp index executor finish subtask",
@@ -1376,6 +1413,7 @@ fn check_duplicate_for_unique_index<S: StoreClient>(
                     == tidb_config::store::STORE_TYPE_TIKV
                 {
                     backend = Some(create_local_backend(
+                        &ctx,
                         opener.store().clone(),
                         job,
                         true,
@@ -1404,7 +1442,7 @@ fn check_duplicate_for_unique_index<S: StoreClient>(
         backend_ctx.close();
     }
     if let Some(backend) = backend {
-        let _ = backend.close();
+        backend.close();
     }
     result
 }
@@ -1487,6 +1525,7 @@ impl<S: StoreClient> tidb_dxf_taskexecutor::Extension for BackfillDistExecutor<S
                     table,
                     meta: RwLock::new(meta),
                     backend: Mutex::new(None),
+                    metrics: Mutex::new(None),
                     curr_pipe: Mutex::new(None),
                     summary: Arc::new(SubtaskSummary::default()),
                 }))
@@ -1517,7 +1556,9 @@ impl<S: StoreClient> tidb_dxf_taskexecutor::Extension for BackfillDistExecutor<S
                 table,
                 cloud_store_uri: meta.cloud_storage_uri.clone(),
                 job: meta.job,
-                backend: Mutex::new(None),
+                ingestor: Mutex::new(None),
+                metrics: Mutex::new(None),
+                engine: Mutex::new(None),
                 summary: Arc::new(SubtaskSummary::default()),
             })),
             _ => Err(plain(format!(
@@ -1582,6 +1623,8 @@ struct ReadIndexStepExecutor<S: StoreClient> {
     table: tidb_model::TableInfo,
     meta: RwLock<BackfillTaskMeta>,
     backend: Mutex<Option<Arc<tidb_ingestor_ingestctrl::local::Backend>>>,
+    /// Go `metric`: the job's registered ingest metrics.
+    metrics: Mutex<Option<Arc<tidb_lightning_metric::Common>>>,
     curr_pipe: Mutex<Option<Arc<operator::AsyncPipeline>>>,
     summary: Arc<SubtaskSummary>,
 }
@@ -1656,15 +1699,14 @@ impl<S: StoreClient> ReadIndexStepExecutor<S> {
             })
         };
         let concurrency = reorg.concurrency;
-        let scan = Arc::new(super::operators::ScanContext {
-            opener: Arc::clone(&self.ddl.opener),
-            timeout: self.ddl.timeout,
-            backfiller: self.ddl.new_backfiller().shared(),
-            reorg: Arc::new(reorg),
-            physical_id: sm.physical_table_id,
-            warnings: Arc::default(),
-            vardef: executor_vardef(),
-        });
+        let row_cnt_collector = Arc::new(DistTaskRowCntCollector::new(&self.summary, &reorg, sm.physical_table_id));
+        let scan = super::operators::ScanContext::of_reorg(
+            self.ddl.new_backfiller().shared(),
+            Arc::new(reorg),
+            sm.physical_table_id,
+            executor_vardef(),
+        )
+        .map_err(pipeline_error)?;
         let pipe = super::operators::new_write_index_to_external_storage_pipeline(
             wctx,
             scan,
@@ -1678,9 +1720,9 @@ impl<S: StoreClient> ReadIndexStepExecutor<S> {
             meta.estimate_row_size,
             concurrency,
             &self.get_resource(),
-            Arc::new(DistTaskRowCntCollector { summary: Arc::clone(&self.summary) }),
-            // Go `r.backend.GetTiKVCodec()`.
-            self.backend.lock().unwrap().as_ref().map(|backend| backend.get_tikv_codec()),
+            row_cnt_collector,
+            // Go `r.store.GetCodec()`.
+            Some(tidb_ingestor_ingestctrl::region_job::get_codec(self.ddl.opener.store())),
         );
         *self.curr_pipe.lock().unwrap() = Some(Arc::clone(&pipe));
         let check = || ctx.err().map_or(Ok(()), |e| Err(e.to_string()));
@@ -1702,7 +1744,7 @@ impl<S: StoreClient> StepExecFrameworkInfo for ReadIndexStepExecutor<S> {
     }
 }
 impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
-    fn init(&self, _: &Context) -> tidb_dxf_execute::Result<()> {
+    fn init(&self, ctx: &Context) -> tidb_dxf_execute::Result<()> {
         tidb_ddl_logutil::ddl_logger().info("read index executor init subtask exec env", &[]);
         let meta = self.meta.read().unwrap();
         if !meta.cloud_storage_uri.is_empty() {
@@ -1719,10 +1761,8 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
             // ADMIN ALTER DDL JOB raises the concurrency.
             tidb_ddl_ingest::disk_root::check_local_sort_disk_space(&self.exec_id, self.runtime_slots)?;
         }
-        if tidb_config::config_tree::config::get_global_config()
-            .store
-            .0
-            == tidb_config::store::STORE_TYPE_TIKV
+        if tidb_config::config_tree::config::get_global_config().store.0 == tidb_config::store::STORE_TYPE_TIKV
+            && meta.cloud_storage_uri.is_empty()
         {
             let unique = self.table.indices.iter_deref().any(|i| {
                 meta.ele_ids
@@ -1731,7 +1771,11 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
                     .contains(&i.read().id)
                     && i.read().unique
             });
+            let metrics = tidb_metrics::ddl::register_lightning_common_metrics_for_ddl(meta.job.id);
+            let ctx = tidb_lightning_metric::with_common_metric(ctx, Arc::clone(&metrics));
+            *self.metrics.lock().unwrap() = Some(metrics);
             *self.backend.lock().unwrap() = Some(create_local_backend(
+                &ctx,
                 self.ddl.opener.store().clone(),
                 &meta.job,
                 unique,
@@ -1804,9 +1848,9 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
         if let Some(etcd) = &self.ddl.etcd {
             let etcd = etcd.clone();
             builder = builder.with_import_distributed_lock(
-                Arc::new(move |id| {
+                Arc::new(move |ctx, id| {
                     tidb_owner::acquire_distributed_lock(
-                        &tidb_owner::Context::background(),
+                        ctx,
                         etcd.clone(),
                         &format!("/tidb/distributeLock/{id}"),
                         10,
@@ -1832,17 +1876,16 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
                 })
                 .collect::<Vec<_>>();
             let engines = bc.register(&reorg.index_ids, &uniques, &self.table)?;
+            let row_cnt_collector = Arc::new(DistTaskRowCntCollector::new(&self.summary, &reorg, sm.physical_table_id));
             // Go `workerpool.NewContext(ctx)` over the subtask's context.
             let wctx = Arc::new(operator::Context::with_parent(ctx.done()));
-            let scan = Arc::new(super::operators::ScanContext {
-                opener: Arc::clone(&self.ddl.opener),
-                timeout: self.ddl.timeout,
-                backfiller: self.ddl.new_backfiller().shared(),
-                reorg: Arc::new(reorg.clone()),
-                physical_id: sm.physical_table_id,
-                warnings: Arc::default(),
-                vardef: executor_vardef(),
-            });
+            let scan = super::operators::ScanContext::of_reorg(
+                self.ddl.new_backfiller().shared(),
+                Arc::new(reorg.clone()),
+                sm.physical_table_id,
+                executor_vardef(),
+            )
+            .map_err(pipeline_error)?;
             // Go `buildLocalStorePipeline`.
             let pipe = super::operators::new_add_index_ingest_pipeline(
                 &wctx,
@@ -1855,8 +1898,9 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
                 meta.job.reorg_meta.clone(),
                 meta.estimate_row_size,
                 reorg.concurrency,
-                Arc::new(DistTaskRowCntCollector { summary: Arc::clone(&self.summary) }),
-            );
+                row_cnt_collector,
+            )
+            .map_err(pipeline_error)?;
             *self.curr_pipe.lock().unwrap() = Some(Arc::clone(&pipe));
             let check = || ctx.err().map_or(Ok(()), |e| Err(e.to_string()));
             let stopped = AtomicBool::new(false);
@@ -1904,8 +1948,12 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
         self.summary.reset();
     }
     fn cleanup(&self, _: &Context) -> tidb_dxf_execute::Result<()> {
+        tidb_logutil::bg_logger().info("read index executor cleanup subtask exec env", &[]);
         if let Some(backend) = self.backend.lock().unwrap().take() {
-            backend.close()?;
+            backend.close();
+        }
+        if let Some(metrics) = self.metrics.lock().unwrap().take() {
+            tidb_metrics::ddl::unregister_lightning_common_metrics_for_ddl(self.meta.read().unwrap().job.id, &metrics);
         }
         Ok(())
     }
@@ -2030,6 +2078,21 @@ mod cloud_storage_uri_tests {
 mod modification_tests {
     use super::*;
 
+    /// Go `TestCloudImportResourceModifiedUsesIngestor`.
+    #[test]
+    fn test_cloud_import_resource_modified_uses_ingestor() {
+        let ctx = Context::background();
+        let concurrency = tidb_ingestor_ingestctrl::local::WorkerConcurrency::from(4);
+        let resource = |cpu| StepResource {
+            cpu: tidb_dxf::Allocatable::new(cpu),
+            mem: tidb_dxf::Allocatable::new(1 << 30),
+        };
+        update_import_resource(&ctx, &concurrency, None, &resource(4)).unwrap();
+        let error = update_import_resource(&ctx, &concurrency, None, &resource(8)).unwrap_err();
+        assert_eq!(error.to_string(), "engine not started");
+        assert_eq!(concurrency.get(), 4);
+    }
+
     /// A paused task whose job runs is resumed, never counted as finished;
     /// a task still pausing is waited for.
     #[test]
@@ -2117,6 +2180,14 @@ fn pipeline_error(error: super::ingest::PipelineError) -> tidb_dxf_execute::Erro
 /// Go `distTaskRowCntCollector`: the subtask's realtime summary.
 struct DistTaskRowCntCollector {
     summary: Arc<SubtaskSummary>,
+    counter: prometheus::Counter,
+}
+
+impl DistTaskRowCntCollector {
+    /// Go `newDistTaskRowCntCollector`.
+    fn new(summary: &Arc<SubtaskSummary>, reorg: &AddIndexReorg, table_id: i64) -> Self {
+        Self { summary: Arc::clone(summary), counter: crate::backfill_metrics::ingest_counter(reorg, table_id) }
+    }
 }
 
 impl tidb_dxf_execute::Collector for DistTaskRowCntCollector {
@@ -2129,6 +2200,7 @@ impl tidb_dxf_execute::Collector for DistTaskRowCntCollector {
     fn processed(&self, bytes: i64, rows: i64) {
         self.summary.processed.fetch_add(bytes, Ordering::SeqCst);
         self.summary.row_cnt.fetch_add(rows, Ordering::SeqCst);
+        self.counter.inc_by(rows as f64);
     }
 }
 
@@ -2168,6 +2240,7 @@ pub(super) fn execute_dist_task<S: StoreClient>(
     job: &Job,
     check_owner: &(dyn Fn() -> Result<(), String> + Sync),
     step_cancelled: &AtomicBool,
+    row_count: &AtomicI64,
 ) -> Result<ReorgResult, ClusterDdlError> {
     let ctx = Context::background();
     // The values of the keyspace whose DDL runs this step; the modify loop
@@ -2273,11 +2346,14 @@ pub(super) fn execute_dist_task<S: StoreClient>(
                 last.2,
             );
         });
-        let result = wait_dist_task(opener, sess_pool, reorg, job, check_owner, step_cancelled, &ctx, &key, &manager, &task, &vardef);
+        let result = wait_dist_task(opener, sess_pool, reorg, job, check_owner, step_cancelled, &ctx, &key, &manager, &task, &vardef, row_count);
         drop(done_tx);
         result
     })
 }
+
+/// Go `UpdateBackfillJobRowCountInterval`.
+const UPDATE_BACKFILL_JOB_ROW_COUNT_INTERVAL: Duration = Duration::from_secs(3);
 
 /// What the job does next about its task's state.
 #[derive(Debug, PartialEq, Eq)]
@@ -2323,8 +2399,22 @@ fn wait_dist_task<S: StoreClient>(
     manager: &Arc<tidb_dxf_storage::TaskManager>,
     task: &Task,
     vardef: &tidb_vardef::VardefSnapshot,
+    row_count: &AtomicI64,
 ) -> Result<ReorgResult, ClusterDdlError> {
+    // Go `worker.updateDistTaskRowCount`.
+    let update_dist_task_row_count = || match manager.get_subtask_row_count(ctx, task.base.id, BACKFILL_STEP_READ_INDEX) {
+        Ok(rows) => row_count.store(rows, Ordering::SeqCst),
+        Err(error) => tidb_ddl_logutil::ddl_logger().warn(
+            "cannot get subtask row count",
+            &[tidb_log::Field::new("task_key", tidb_log::Value::Str(key.to_owned())), tidb_logutil::zap_error(error)],
+        ),
+    };
+    let mut row_count_updated = std::time::Instant::now();
     loop {
+        if row_count_updated.elapsed() >= UPDATE_BACKFILL_JOB_ROW_COUNT_INTERVAL {
+            row_count_updated = std::time::Instant::now();
+            update_dist_task_row_count();
+        }
         if !reorg_runnable(step_cancelled, check_owner)? {
             if let Some(job) = latest_job(sess_pool, reorg.job_id)? {
                 if job.state == JobState::PAUSING || job.state == JobState::PAUSED {
@@ -2351,9 +2441,8 @@ fn wait_dist_task<S: StoreClient>(
             tidb_dxf_handle::resume_task(ctx, key).map_err(|e| ClusterDdlError::backfill(&e))?;
         }
         if next == TaskWait::Finished {
-            let rows = manager
-                .get_subtask_row_count(&ctx, task.base.id, BACKFILL_STEP_READ_INDEX)
-                .map_err(|e| ClusterDdlError::backfill(&e))?;
+            update_dist_task_row_count();
+            let rows = row_count.load(Ordering::SeqCst);
             let found = tidb_dxf_handle::wait_task_done_or_paused_with_result(&ctx, task.base.id);
             match found {
                 Ok(_) => {

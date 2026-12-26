@@ -27,6 +27,7 @@
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use std::sync::Arc;
 
+use tidb_log::{Field, Value};
 use tidb_store_driver_txn::cluster_table_storage::{
     LockKeysOutcome, StatementLockFailure,
 };
@@ -218,6 +219,31 @@ impl StatementLifecycle<'_> {
         .into()
     }
 
+    /// What Go `session.retry` does before it runs the statement again.
+    fn enter_replay(&mut self, retried: u32) {
+        // Go `session.retry`: `StmtCtx.ResetForRetry`.
+        self.session.set_retrying_statement(true);
+        // The ids the losing attempt assigned carry into the
+        // replay -- Go's `RetryInfo.ResetOffset`
+        // (`pkg/session/session.go:1197`). The IDS cross between
+        // attempts; the timestamp must not, which is why this
+        // rewinds a list and touches nothing about the snapshot.
+        self.session
+            .retry_auto_ids()
+            .write()
+            .begin_attempt();
+        // Go's replay calls `RebuildPlan` per attempt
+        // (`pkg/session/session.go:1207`), so a schema that moved
+        // under the conflict is picked up before the next try.
+        self.follower.rebuild_if_stale(self.session, self.txn);
+        // Go's replay enters a new transaction, whose
+        // `SchemaVer` its commit checks.
+        self.hooks.schema_version = self.follower.schema_version();
+        self.txn.pin_statement_schema(self.hooks.schema_version);
+        self.session.assert_txn_manager_in_rebuild_plan();
+        self.log_retrying(retried - 1);
+    }
+
     fn run_bound_statement<T>(
         &mut self,
         shape: StatementReadShape,
@@ -243,12 +269,12 @@ impl StatementLifecycle<'_> {
                 .with_lock_state_observer(self.session.transaction_lock_state_observer())
                 .with_lock_in_execution(transaction.is_pessimistic())
             }));
-        let delta_savepoint = self.session.table_delta_savepoint();
         let mut retried: u32 = 0;
         // Go `doCommitWithRetry` reads the failed transaction's
         // `TxnCtx.CouldRetry` once; `s.retry` then replays within its budget
         // although each replay's transaction is pessimistic.
         let mut could_retry = None;
+        let mut original_start_ts = None;
         self.session.begin_external_mpp_query_scope();
         let outcome = loop {
             match self.attempt_statement(
@@ -260,32 +286,36 @@ impl StatementLifecycle<'_> {
                 is_dml,
                 run,
             ) {
-                Ok(value) => break Ok(value),
+                Ok(value) => {
+                    if retried > 0 {
+                        self.log_transaction_association(original_start_ts);
+                    }
+                    break Ok(value);
+                }
                 Err(error) => {
-                    self.session
-                        .restore_table_delta_savepoint(delta_savepoint.clone());
+                    // A failed statement outside a transaction takes its
+                    // `TxnCtx` with it; inside one, Go's `TxnCtx` keeps what
+                    // the statement's rows added.
+                    if self.txn.explicit().is_none() {
+                        self.session.clear_txn_writes();
+                    }
                     let could_retry = *could_retry.get_or_insert_with(|| self.txn.could_retry());
+                    if retried > 0 {
+                        self.log_transaction_association(original_start_ts);
+                    } else {
+                        original_start_ts = self.txn.failed_commit_start_ts();
+                    }
                     if !self.may_retry_autocommit_statement(&error, retried, could_retry) {
+                        self.finish_failed_autocommit(&error, retried);
                         break Err(error);
                     }
+                    self.log_retried_commit(&error);
+                    // Go backs off between replays, not before the first.
+                    if retried > 0 {
+                        tidb_kv::back_off(retried);
+                    }
                     retried += 1;
-                    tidb_kv::back_off(retried);
-                    // Go `session.retry`: `StmtCtx.ResetForRetry`.
-                    self.session.set_retrying_statement(true);
-                    // The ids the losing attempt assigned carry into the
-                    // replay -- Go's `RetryInfo.ResetOffset`
-                    // (`pkg/session/session.go:1197`). The IDS cross between
-                    // attempts; the timestamp must not, which is why this
-                    // rewinds a list and touches nothing about the snapshot.
-                    self.session
-                        .retry_auto_ids()
-                        .write()
-                        .begin_attempt();
-                    // Go's replay calls `RebuildPlan` per attempt
-                    // (`pkg/session/session.go:1207`), so a schema that moved
-                    // under the conflict is picked up before the next try.
-                    self.follower.rebuild_if_stale(self.session, self.txn);
-                    self.session.assert_txn_manager_in_rebuild_plan();
+                    self.enter_replay(retried);
                     // An autocommit attempt's failure ended its transaction
                     // and reset the whole buffer; the replay is a new
                     // transaction with a statement checkpoint of its own.
@@ -295,6 +325,9 @@ impl StatementLifecycle<'_> {
                 }
             }
         };
+        if retried > 0 && outcome.is_ok() {
+            self.session.observe_txn_retries(retried);
+        }
         self.session.set_retrying_statement(false);
         self.session.end_external_mpp_query_scope(outcome.is_err());
         if outcome.is_ok()
@@ -327,8 +360,18 @@ impl StatementLifecycle<'_> {
                 && self.session.in_transaction()
                 && should_rollback_txn_on_error(error, pessimistic)
             {
+                let ended = self.txn.explicit().map(|txn| (txn.start_ts_if_active().unwrap_or(0), txn.opened_at()));
+                let (start_ts, created) = ended.unwrap_or((0, std::time::Instant::now()));
+                let txn = tidb_log::Field::new("txn", tidb_log::Value::U64(start_ts));
+                if error.identity == Some(tidb_kv::ERR_SHARED_LOCK_LOST.identity()) {
+                    let error = tidb_logutil::zap_error(error.error_string());
+                    tidb_logutil::bg_logger().info("rollbackTxn for shared lock loss", &[txn, error]);
+                } else {
+                    tidb_logutil::bg_logger().info("rollbackTxn for deadlock", &[txn]);
+                }
                 self.session.leave_txn_ctx_for_rollback();
                 let _ = self.discard_explicit();
+                crate::txn_manager::record_abort_txn_duration(self.session, pessimistic, created);
             }
         }
         outcome
@@ -391,11 +434,6 @@ impl StatementLifecycle<'_> {
         )
     }
 
-    /// Go `decideTxnMode` for an autocommit DML's implicit transaction.
-    pub fn autocommit_write_is_pessimistic(&self, retrying: bool) -> bool {
-        autocommit_dml_is_pessimistic(self.session, retrying)
-    }
-
     /// Installs (or, with `false`, clears) an autocommit statement's
     /// pessimistic mode: Go `TxnCtx.IsPessimistic`, and the session lock wait
     /// its locking point reads take (`getLockWaitTime`).
@@ -414,6 +452,71 @@ impl StatementLifecycle<'_> {
         self.session.set_selected_lock_keys(selected);
     }
 
+    /// Go `doCommitWithRetry`'s and `s.retry`'s log of a failed commit that
+    /// is tried again.
+    fn log_retried_commit(&self, error: &SqlQueryError) {
+        self.session.logger().warn(
+            "sql",
+            &[
+                self.session.sql_label_field(),
+                tidb_logutil::zap_error(error.error_string()),
+                Field::new("txn", Value::Str(crate::txn_manager::INVALID_TXN.to_owned())),
+            ],
+        );
+    }
+
+    /// Go `s.retry`'s log of the statement it replays, with its text the
+    /// first time only.
+    fn log_retrying(&self, retry_cnt: u32) {
+        let mut fields = vec![
+            Field::new("schemaVersion", Value::I64(self.hooks.schema_version)),
+            Field::new("retryCnt", Value::U64(retry_cnt.into())),
+            Field::new("queryNum", Value::I64(0)),
+        ];
+        if retry_cnt == 0 {
+            fields.push(Field::new("sql", Value::Str(self.session.sql_for_log())));
+        }
+        self.session.logger().warn("retrying", &fields);
+    }
+
+    /// Go `s.retry`'s log after each replay.
+    fn log_transaction_association(&self, original_start_ts: Option<u64>) {
+        self.session.logger().warn(
+            "transaction association",
+            &[
+                Field::new("retrying txnStartTS", Value::U64(self.session.txn_ctx_start_ts())),
+                Field::new("original txnStartTS", Value::U64(original_start_ts.unwrap_or(0))),
+            ],
+        );
+    }
+
+    /// The failing end of Go `doCommitWithRetry`, after `retried` replays:
+    /// `error` is not retried (any more).
+    fn finish_failed_autocommit(&mut self, error: &SqlQueryError, retried: u32) {
+        if self.txn.failed_commit_start_ts().is_none() {
+            return;
+        }
+        if retried == 0 {
+            self.txn.log_can_not_retry(self.session, error);
+        } else {
+            let (reason, field, retry_cnt) = if is_txn_retryable_error(error) {
+                let reached = Field::new("retry reached max count", Value::U64(retried.into()));
+                ("reach max", vec![reached], retried)
+            } else {
+                let session = Field::new("session", Value::Str(self.session.string()));
+                ("unretryable", vec![session, tidb_logutil::zap_error(error.error_string())], retried - 1)
+            };
+            let mut fields = vec![self.session.sql_label_field()];
+            fields.extend(field);
+            self.session.logger().warn("sql", &fields);
+            tidb_metrics::session::SESSION_RETRY_ERROR
+                .with_label_values(&[self.session.get_sql_label(), reason])
+                .inc();
+            self.session.observe_txn_retries(retry_cnt + 1);
+        }
+        self.txn.finish_failed_commit(self.session, error, retried > 0);
+    }
+
     /// Go `doCommitWithRetry` (`session.go:806`) after an autocommit
     /// statement's commit failed: replay it when the error is retryable (Go
     /// `isTxnRetryableError`), `@@tidb_batch_insert` is off (its earlier batches are
@@ -427,16 +530,7 @@ impl StatementLifecycle<'_> {
     /// (whose `CouldRetry` only restricted SQL can set, since user SQL
     /// always has `tidb_disable_txn_auto_retry = ON`) is not replayed.
     pub fn may_retry_autocommit_statement(&self, error: &SqlQueryError, retried: u32, could_retry: bool) -> bool {
-        // Go `isTxnRetryableError`: `kv.IsTxnRetryableError`, or a schema
-        // that changed under the statement.
-        [
-            &tidb_kv::ERR_TXN_RETRYABLE,
-            &tidb_kv::ERR_WRITE_CONFLICT,
-            &tidb_kv::ERR_WRITE_CONFLICT_IN_TIDB,
-            &tidb_domain::domain_errors::ERR_INFO_SCHEMA_CHANGED,
-        ]
-        .iter()
-        .any(|retryable| retryable.code().value() == error.code as isize)
+        is_txn_retryable_error(error)
             && !self.session.vars().batch_insert()
             && could_retry
             && !self.txn.implicit_txn_pipelined()
@@ -771,6 +865,9 @@ impl StatementLifecycle<'_> {
             finished
         };
         // Whatever the read did not commit ends with it (Go `RollbackTxn`).
+        if !success && self.txn.explicit().is_none() && !self.session.in_transaction() {
+            self.record_autocommit_abort();
+        }
         self.txn.rollback_implicit();
         self.txn.buffer().release(statement.savepoint);
         self.end_statement_scope(&StatementScope {
@@ -810,7 +907,11 @@ impl StatementLifecycle<'_> {
     /// Commits the implicit transaction when the session is not inside
     /// `BEGIN`; see [`TxnManager::flush_if_autocommit`].
     pub fn flush_if_autocommit(&mut self) -> Result<(), SqlQueryError> {
-        self.txn.flush_if_autocommit(self.session, &self.hooks)
+        let outcome = self.txn.flush_if_autocommit(self.session, &self.hooks);
+        if let Err(error) = &outcome {
+            self.finish_failed_autocommit(error, 0);
+        }
+        outcome
     }
 
     /// Ends the explicit transaction by publishing its buffer at its own start
@@ -860,6 +961,18 @@ impl StatementLifecycle<'_> {
         self.txn.rollback(self.session)
     }
 
+    /// Go `autoCommitAfterStmt`'s record of a statement that failed outside a
+    /// transaction.
+    fn record_autocommit_abort(&self) {
+        // Go `ExecuteStmt` returns a failed `Compile`'s error before `runStmt`.
+        if self.session.statement_handles.compile_failed {
+            return;
+        }
+        if let Some((pessimistic, created)) = self.txn.current().map(|txn| (txn.is_pessimistic(), txn.opened_at())) {
+            self.txn.record_autocommit_abort(self.session, pessimistic, created);
+        }
+    }
+
     /// See [`prepare_snapshot`].
     pub fn prepare_snapshot(&self) -> Result<(), SqlQueryError> {
         prepare_snapshot(self.slot)
@@ -874,26 +987,6 @@ impl StatementLifecycle<'_> {
     pub fn finish_snapshot(&self) -> Result<(), SqlQueryError> {
         finish_snapshot(self.slot)
     }
-}
-
-/// Go `decideTxnMode` for an autocommit DML's implicit transaction:
-/// pessimistic under `pessimistic-auto-commit` (bulk DML excepted), or for a
-/// retry.
-pub fn autocommit_dml_is_pessimistic(session: &Session, retrying: bool) -> bool {
-    let vars = session.vars();
-    crate::txn_mode::decide_txn_mode(
-        crate::txn_mode::StatementTxnModeInputs {
-            txn_mode_var: vars.txn_mode().as_str(),
-            retrying,
-            autocommit: true,
-            pessimistic_auto_commit: tidb_config::config_tree::config::get_global_config()
-                .pessimistic_txn
-                .pessimistic_auto_commit
-                .load(),
-            is_dml: !vars.bulk_dml_enabled(),
-        },
-    )
-    .is_pessimistic()
 }
 
 /// The slot every table of a session reads through.
@@ -973,6 +1066,23 @@ impl tidb_executor::adapter::PessimisticDmlSession for StatementLifecycle<'_> {
         self.session.record_pessimistic_lock_error(code);
     }
 
+    fn record_lock_durations(&self, locking: &tidb_executor::adapter::LockStepDurations) {
+        if let Some(started) = locking.started {
+            self.session.with_executor_phases(|phases| phases.locked(started, locking.elapsed));
+        }
+        self.session.with_running_plan_stats(|plan, stats| {
+            if locking.started.is_some() {
+                if let Some(basic) = stats.get_basic_runtime_stats(i64::from(plan.id()), false) {
+                    basic.record(locking.elapsed, 0);
+                    (1..locking.calls).for_each(|_| basic.record(std::time::Duration::ZERO, 0));
+                }
+            }
+            if let Some(fk_checks) = locking.fk_checks {
+                tidb_executor::update_fk_check_lock_stats(plan, stats, fk_checks);
+            }
+        });
+    }
+
     fn lock_ctx_inputs(&self) -> Option<(u64, tidb_kv::StatementKvContextCell)> {
         // The provider's `GetStmtForUpdateTS` is its transaction's: the
         // statement has run, so its for-update timestamp is resolved.
@@ -1028,7 +1138,7 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
     }
 
     fn decide_autocommit_pessimistic(&self, retrying: bool) -> bool {
-        StatementLifecycle::autocommit_write_is_pessimistic(self, retrying)
+        retrying || self.session.statement_is_pessimistic()
     }
 
     fn begin_autocommit_locks(&mut self, pessimistic: bool) {
@@ -1133,15 +1243,8 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
         self.session.rerecord_last_query_error(error);
     }
 
-    fn pending_max_exec_time_error(&self) -> Option<SqlQueryError> {
-        // Go `handlePendingSQLKillerSignal`, for the timeout signal only.
-        let killer = self.session.sql_killer();
-        if killer.get_kill_signal() != tidb_sqlkiller::KillSignal::MaxExecTimeExceeded {
-            return None;
-        }
-        killer
-            .handle_signal()
-            .map(|error| SqlQueryError::from(tidb_terror::MysqlError::from_terror(&error)))
+    fn pending_sql_killer_error(&self) -> Option<SqlQueryError> {
+        handle_pending_sql_killer_signal(self.session)
     }
 
     fn finish_stmt(&mut self) -> Result<(), SqlQueryError> {
@@ -1162,7 +1265,8 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
                     tidb_tracing::begin_thread_region_scope("session.doCommitWithRetry"),
                 )
             });
-            self.flush_if_autocommit()
+            // The statement's loop may replay a commit that failed.
+            self.txn.flush_if_autocommit(self.session, &self.hooks)
         })
     }
 
@@ -1178,6 +1282,7 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
         let start_ts = self.session.txn_ctx_start_ts();
         if rollback_txn {
             self.session.trace_txn_rollback();
+            self.record_autocommit_abort();
         }
         self.txn.rollback_implicit();
         if rollback_txn {
@@ -1216,11 +1321,91 @@ fn finish_stmt_error(session: &Session) -> Option<SqlQueryError> {
     injected
 }
 
+/// Go `isTxnRetryableError`: `kv.IsTxnRetryableError`, or a schema that
+/// changed under the statement.
+fn is_txn_retryable_error(error: &SqlQueryError) -> bool {
+    [
+        &tidb_kv::ERR_TXN_RETRYABLE,
+        &tidb_kv::ERR_WRITE_CONFLICT,
+        &tidb_kv::ERR_WRITE_CONFLICT_IN_TIDB,
+        &tidb_domain::domain_errors::ERR_INFO_SCHEMA_CHANGED,
+    ]
+    .iter()
+    .any(|retryable| retryable.code().value() == error.code as isize)
+}
+
 /// Go `shouldRollbackTxnOnError` (`pkg/session/tidb.go`): `ErrSharedLockLost`,
 /// or `exeerrors.ErrDeadlock` in a pessimistic transaction.
 fn should_rollback_txn_on_error(error: &SqlQueryError, pessimistic: bool) -> bool {
     error.identity == Some(tidb_kv::ERR_SHARED_LOCK_LOST.identity())
         || (pessimistic && error.identity == Some(tidb_exeerrors::ERR_DEADLOCK.identity()))
+}
+
+/// Go `minConnectionAliveCheckBeforeCommitDuration`: fast DML does not probe
+/// the socket.
+const MIN_CONNECTION_ALIVE_CHECK_BEFORE_COMMIT_DURATION: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Go `shouldCheckConnectionAliveBeforeCommit`: an autocommit INSERT, UPDATE
+/// or DELETE (an EXECUTE's included) that has run for a second.
+fn should_check_connection_alive_before_commit(session: &Session) -> bool {
+    session.is_autocommit()
+        && !session.in_transaction()
+        && session.statement_kind == crate::classify::StatementKind::Dml
+        && session
+            .statement_observation
+            .as_ref()
+            .is_none_or(|observation| observation.started.elapsed() >= MIN_CONNECTION_ALIVE_CHECK_BEFORE_COMMIT_DURATION)
+}
+
+/// Go `finishStmt`'s kill check of a statement that is not read-only
+/// (`handlePendingSQLKillerSignal`): signals other than the timeout are the
+/// executors' unless the connection was checked here.
+fn handle_pending_sql_killer_signal(session: &Session) -> Option<SqlQueryError> {
+    let killer = session.sql_killer();
+    let check_connection_alive = should_check_connection_alive_before_commit(session);
+    if check_connection_alive {
+        killer.check_connection_alive();
+    }
+    let signal = killer.get_kill_signal();
+    if signal == tidb_sqlkiller::KillSignal::UnspecifiedKillSignal
+        || !check_connection_alive && signal != tidb_sqlkiller::KillSignal::MaxExecTimeExceeded
+    {
+        return None;
+    }
+    killer
+        .handle_signal()
+        .map(|error| SqlQueryError::from(tidb_terror::MysqlError::from_terror(&error)))
+}
+
+#[cfg(test)]
+mod finish_stmt_kill_tests {
+    use super::handle_pending_sql_killer_signal;
+    use crate::classify::StatementKind;
+
+    /// Go `finishStmt`: an autocommit DML that ran for a second and whose
+    /// client is gone ends with the interruption instead of its commit; a
+    /// fast one, one inside a transaction and any other statement do not
+    /// probe the connection.
+    #[test]
+    fn a_long_autocommit_dml_checks_the_connection_before_its_commit() {
+        let mut session = crate::Session::new();
+        let killer = session.sql_killer();
+        let _probe = killer.set_is_connection_alive(std::sync::Arc::new(|| false));
+        let mut answer = |kind, started_ago: u64, autocommit: &str| {
+            killer.reset();
+            session.run(&format!("set autocommit = {autocommit}")).unwrap();
+            session.begin_statement_observation("insert into t values (1)");
+            session.statement_observation.as_mut().expect("the statement is observed").started =
+                tidb_goruntime::time::Instant::now() - std::time::Duration::from_millis(started_ago);
+            session.statement_kind = kind;
+            handle_pending_sql_killer_signal(&session).map(|error| error.code)
+        };
+        assert_eq!(answer(StatementKind::Dml, 1_500, "1"), Some(1317));
+        assert_eq!(answer(StatementKind::Dml, 0, "1"), None);
+        assert_eq!(answer(StatementKind::Select, 1_500, "1"), None);
+        assert_eq!(answer(StatementKind::Other, 1_500, "1"), None);
+        assert_eq!(answer(StatementKind::Dml, 1_500, "0"), None);
+    }
 }
 
 #[cfg(test)]

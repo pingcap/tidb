@@ -187,13 +187,6 @@ pub fn restore_node_to_canonical_sql(expr: &Expr) -> String {
     )
 }
 
-fn simple_expr_mysql_error(error: &tidb_expr::simple_expr::SimpleExprError) -> MysqlError {
-    match error {
-        tidb_expr::simple_expr::SimpleExprError::Build(error) => tidb_expr::EvalErrorSql::to_mysql_error(error),
-        _ => MysqlError::unknown(error.to_string()),
-    }
-}
-
 /// Go `BuildAndValidateMViewScheduleExpr`: the expression's canonical SQL,
 /// when its type is DATE, DATETIME or TIMESTAMP.
 ///
@@ -208,7 +201,7 @@ pub fn build_and_validate_mview_schedule_expr(
 ) -> Result<String, MysqlError> {
     let sql = restore_node_to_canonical_sql(expr);
     let built = tidb_expr::simple_expr::build_simple_expr(ctx, expr, &tidb_expr::simple_expr::BuildOptions::default())
-        .map_err(|error| simple_expr_mysql_error(&error))?;
+        .map_err(|error| error.to_mysql_error())?;
     let Some(field_type) = built.static_type() else {
         return Err(MysqlError::unknown(format!("failed to infer expression type for {clause}")));
     };
@@ -521,11 +514,7 @@ struct ScheduleEvalContext {
 
 impl ScheduleEvalContext {
     fn date_modes(&self) -> tidb_datatype::DateModes {
-        tidb_datatype::DateModes {
-            no_zero_date: self.sql_mode.has_no_zero_date_mode(),
-            no_zero_in_date: self.sql_mode.has_no_zero_in_date_mode(),
-            allow_invalid_dates: self.sql_mode.has_allow_invalid_dates_mode(),
-        }
+        self.sql_mode.into()
     }
 }
 
@@ -622,7 +611,7 @@ pub fn eval_materialized_schedule_expr(
     )
     .map_err(|error| MysqlError::unknown(error.compatibility_message(expr_sql)))?;
     let built = tidb_expr::simple_expr::build_simple_expr(&ctx, &expr, &tidb_expr::simple_expr::BuildOptions::default())
-        .map_err(|error| simple_expr_mysql_error(&error))?;
+        .map_err(|error| error.to_mysql_error())?;
     let value = built.eval(&ctx, tidb_chunk::row::Row::empty()).map_err(|error| tidb_expr::EvalErrorSql::to_mysql_error(&error))?;
     let wrong = |what: &str| {
         MysqlError::unknown(format!(

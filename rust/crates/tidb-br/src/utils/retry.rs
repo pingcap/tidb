@@ -21,34 +21,10 @@ use std::time::Duration;
 
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
+use tidb_terror::MultiError;
 
 use super::backoff::{BackoffStrategy, Sentinel};
 use crate::errors;
-
-/// Go `multierr`'s combined error: the errors of every attempt, shown
-/// joined by `"; "`.
-#[derive(Debug, Clone)]
-pub struct MultiError(pub Vec<errors::Error>);
-
-impl std::fmt::Display for MultiError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for (i, e) in self.0.iter().enumerate() {
-            if i > 0 {
-                f.write_str("; ")?;
-            }
-            write!(f, "{e}")?;
-        }
-        Ok(())
-    }
-}
-
-impl std::error::Error for MultiError {
-    /// Go's `errors.Cause` stops at a multierr (it has no `Cause`); Go's
-    /// `errors.Is` sees every error. The first error is the source here.
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        None
-    }
-}
 
 /// Go `multierr.Append`.
 #[must_use]
@@ -58,7 +34,7 @@ pub fn multierr_append(all: Option<errors::Error>, err: errors::Error) -> errors
         Some(all) => {
             let mut v = multierr_errors(&all);
             v.extend(multierr_errors(&err));
-            Arc::new(MultiError(v))
+            Arc::new(MultiError::new(v))
         }
     }
 }
@@ -67,7 +43,7 @@ pub fn multierr_append(all: Option<errors::Error>, err: errors::Error) -> errors
 #[must_use]
 pub fn multierr_errors(err: &errors::Error) -> Vec<errors::Error> {
     match err.downcast_ref::<MultiError>() {
-        Some(m) => m.0.clone(),
+        Some(m) => m.errors().to_vec(),
         None => vec![err.clone()],
     }
 }

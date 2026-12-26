@@ -35,12 +35,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         );
         let named = |privilege, command: &'static str| VisitInfo {
             privilege,
-            database: database.clone(),
-            table: table.clone(),
-            column: String::new(),
+            database: database.clone().into(),
+            table: table.clone().into(),
+            column: tidb_ast::Name::default(),
             error: VisitAuthError::TableAccessDenied {
                 command,
-                table: table.clone(),
+                table: table.clone().into(),
             },
             dynamic_privs: Vec::new(),
             dynamic_with_grant: false,
@@ -59,7 +59,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// (a repeat of the same lowered pair checks nothing new).
     pub fn update_write_visits(&mut self, update: &UpdateStmt) -> Result<Vec<VisitInfo>, PlanError> {
         let mut visits: Vec<VisitInfo> = Vec::new();
-        for target in self.resolve_update_targets(update)? {
+        // The read's own build reported the warnings of the table refs.
+        let reported = self.ctx.warning_count();
+        let targets = self.resolve_update_targets(update)?;
+        self.ctx.truncate_warnings(reported);
+        for target in targets {
             let database = tidb_mysql::to_lowercase(&target.database);
             let table = tidb_mysql::to_lowercase(&target.table);
             if visits
@@ -70,9 +74,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             }
             visits.push(VisitInfo {
                 privilege: tidb_mysql::UpdatePriv,
-                database,
-                table,
-                column: String::new(),
+                database: database.into(),
+                table: table.into(),
+                column: tidb_ast::Name::default(),
                 error: VisitAuthError::None,
                 dynamic_privs: Vec::new(),
                 dynamic_with_grant: false,
@@ -150,12 +154,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             }
             visits.push(VisitInfo {
                 privilege: tidb_mysql::DeletePriv,
-                database,
-                table: table.clone(),
-                column: String::new(),
+                database: database.into(),
+                table: table.clone().into(),
+                column: tidb_ast::Name::default(),
                 error: VisitAuthError::TableAccessDenied {
                     command: "DELETE",
-                    table,
+                    table: table.into(),
                 },
                 dynamic_privs: Vec::new(),
                 dynamic_with_grant: false,

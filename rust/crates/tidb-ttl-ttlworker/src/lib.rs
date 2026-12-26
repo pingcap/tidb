@@ -59,7 +59,7 @@ pub mod worker;
 use std::sync::Arc;
 
 use tidb_ast::CiString;
-use tidb_datatype::{CoreTime, Datum, Time, TimeType};
+use tidb_datatype::{CoreTime, Datum, DatumRow as _, Time, TimeType};
 use tidb_model::{GoShared, TableInfo};
 use tidb_timer::go_time::GoTime;
 use tidb_timeutil::TimeZone;
@@ -74,7 +74,7 @@ pub type Error = String;
 /// This package's `Result`.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Go `chunk.Row` as `ExecuteSQL` returns it: one row's datums.
+/// One row's datums, as `ExecuteSQL` returns them.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Row(pub Vec<Datum>);
 
@@ -86,34 +86,19 @@ impl From<Vec<Datum>> for Row {
 
 impl ResultRow for Row {
     fn is_null(&self, col_idx: usize) -> bool {
-        matches!(self.0.get(col_idx), None | Some(Datum::Null))
+        self.0.is_null(col_idx)
     }
 
     fn get_int64(&self, col_idx: usize) -> i64 {
-        match self.0.get(col_idx) {
-            Some(Datum::Int(value)) => *value,
-            Some(Datum::UInt(value)) => *value as i64,
-            _ => 0,
-        }
+        self.0.get_int64(col_idx)
     }
 
     fn get_string(&self, col_idx: usize) -> String {
-        match self.0.get(col_idx) {
-            Some(Datum::String(value)) => String::from_utf8_lossy(value.bytes()).into_owned(),
-            Some(Datum::Bytes(value)) => String::from_utf8_lossy(value).into_owned(),
-            Some(Datum::Json(value)) => value.to_string(),
-            Some(Datum::Null) | None => String::new(),
-            Some(other) => other.string(),
-        }
+        self.0.get_string(col_idx)
     }
 
     fn get_bytes(&self, col_idx: usize) -> Vec<u8> {
-        match self.0.get(col_idx) {
-            Some(Datum::String(value)) => value.bytes().to_vec(),
-            Some(Datum::Bytes(value)) => value.clone(),
-            Some(Datum::Json(value)) => value.to_string().into_bytes(),
-            _ => Vec::new(),
-        }
+        self.0.get_bytes(col_idx).to_vec()
     }
 
     fn get_time(&self, col_idx: usize) -> Time {
@@ -255,6 +240,10 @@ impl tidb_ttl::session::SessionContext for SctxRef {
         self.0.get_session_vars()
     }
 
+    fn swap_ttl_job_id(&self, job_id: String) -> String {
+        self.0.swap_ttl_job_id(job_id)
+    }
+
     fn get_global_system_var(&self, name: &str) -> tidb_ttl::session::Result<String> {
         self.0.get_global_system_var(name)
     }
@@ -350,11 +339,6 @@ pub(crate) fn wrap_execute_sql(err: impl std::fmt::Display, sql: &str) -> Error 
 /// A Go `string` argument.
 pub(crate) fn str_arg(value: &str) -> Datum {
     Datum::new_string_datum(value.as_bytes().to_vec())
-}
-
-/// Shorthand for a string log field.
-pub(crate) fn field(key: &str, value: impl Into<String>) -> tidb_log::Field {
-    tidb_log::Field::new(key, tidb_log::Value::Str(value.into()))
 }
 
 /// Shorthand for an integer log field.

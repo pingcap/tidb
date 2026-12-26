@@ -33,7 +33,7 @@ mod rand;
 
 pub use exponential_average::ExponentialMovingAverage;
 pub use math::{
-    abs, clamp, divide_2_batches, is_finite, next_power_of_two, str_len_of_int64_fast,
+    abs, clamp, divide_2_batches, float_max, float_min, is_finite, math_max, math_min, next_power_of_two, str_len_of_int64_fast,
     str_len_of_uint64_fast, INT_BITS, MAX_INT, MAX_UINT, MIN_INT,
 };
 pub use rand::MysqlRng;

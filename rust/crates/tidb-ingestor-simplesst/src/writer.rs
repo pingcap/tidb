@@ -343,64 +343,24 @@ impl WriterBuilder {
     }
 }
 
-/// Go encoding/json of a `[]byte` (`kv.Key`): standard base64, `null` for
-/// an empty key.
-pub mod go_bytes {
-    use base64::Engine;
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    /// Serializes `value`.
-    ///
-    /// # Errors
-    /// The serializer failed.
-    pub fn serialize<S: Serializer>(value: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        if value.is_empty() {
-            serializer.serialize_none()
-        } else {
-            serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(value))
-        }
-    }
-
-    /// Deserializes a `[]byte`.
-    ///
-    /// # Errors
-    /// The value is not base64 or null.
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<u8>, D::Error> {
-        Option::<String>::deserialize(deserializer)?.map_or(Ok(Vec::new()), |text| {
-            base64::engine::general_purpose::STANDARD
-                .decode(text)
-                .map_err(serde::de::Error::custom)
-        })
-    }
-}
-
 /// Go `MultipleFilesStat`: statistics of up to [`MULTI_FILE_STAT_NUM`]
 /// files, used to estimate how much the data overlaps.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MultipleFilesStat {
     /// Go `MinKey`.
-    #[serde(rename = "min-key", with = "go_bytes")]
+    #[serde(rename = "min-key", with = "tidb_goruntime::go_json::bytes")]
     pub min_key: Vec<u8>,
     /// Go `MaxKey`.
-    #[serde(rename = "max-key", with = "go_bytes")]
+    #[serde(rename = "max-key", with = "tidb_goruntime::go_json::bytes")]
     pub max_key: Vec<u8>,
     /// Go `Filenames`: `[data file, stat file]` pairs sorted by the data
     /// file's first key.
-    #[serde(rename = "filenames", deserialize_with = "null_as_empty")]
+    #[serde(rename = "filenames", deserialize_with = "tidb_goruntime::go_json::null_as_default")]
     pub filenames: Vec<[String; 2]>,
     /// Go `MaxOverlappingNum`.
     #[serde(rename = "max-overlapping-num")]
     pub max_overlapping_num: i64,
-}
-
-/// Go decodes a JSON `null` slice as nil.
-fn null_as_empty<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> std::result::Result<Vec<[String; 2]>, D::Error> {
-    Ok(Option::<Vec<[String; 2]>>::deserialize(d)?.unwrap_or_default())
 }
 
 impl MultipleFilesStat {
@@ -621,12 +581,12 @@ impl Writer {
         tidb_log::info(
             "close writer",
             &[
-                str_field("writerID", &self.writer_id),
-                str_field("minKey", &hex::encode(&self.min_key)),
-                str_field("maxKey", &hex::encode(&self.max_key)),
+                tidb_log::Field::string("writerID", &self.writer_id),
+                tidb_log::Field::string("minKey", &hex::encode(&self.min_key)),
+                tidb_log::Field::string("maxKey", &hex::encode(&self.max_key)),
                 int_field("kv-file-count", self.kv_file_count),
                 int_field("dup-file-count", self.conflict_info.files.len() as i64),
-                str_field(
+                tidb_log::Field::string(
                     "total-size",
                     &tidb_config_configtypes::bytes_size(self.total_size as f64),
                 ),
@@ -806,7 +766,7 @@ impl Writer {
                     tidb_log::warn(
                         "flush sorted kv failed",
                         &[
-                            str_field("error", &e.to_string()),
+                            tidb_log::Field::string("error", &e.to_string()),
                             int_field("retry-count", i as i64),
                         ],
                     );
@@ -820,8 +780,8 @@ impl Writer {
             &[
                 int_field("bytes", self.batch_size as i64),
                 int_field("kv-cnt", batch_kv_cnt as i64),
-                str_field("writer-id", &self.writer_id),
-                str_field("on-dup", &self.on_dup.to_string()),
+                tidb_log::Field::string("writer-id", &self.writer_id),
+                tidb_log::Field::string("on-dup", &self.on_dup.to_string()),
                 int_field("dup-cnt", dup_cnt as i64),
                 int_field("recorded-dup-cnt", dup_locs.len() as i64),
                 int_field("write-time-ms", write_duration.as_millis() as i64),
@@ -1002,10 +962,6 @@ impl Writer {
     fn get_partitioned_prefix(&mut self) -> String {
         rand_partitioned_prefix(&self.filename_prefix, &mut self.rnd)
     }
-}
-
-pub(crate) fn str_field(key: &'static str, value: &str) -> tidb_log::Field {
-    tidb_log::Field::new(key, tidb_log::Value::Str(value.to_owned()))
 }
 
 pub(crate) fn int_field(key: &'static str, value: i64) -> tidb_log::Field {

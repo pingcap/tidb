@@ -155,15 +155,6 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     /// Go `DDLJobRetriever.initial`: the running jobs, then the meta
     /// history newest first, read on a fresh system-session transaction.
     fn all_ddl_jobs(&mut self) -> Result<(Vec<tidb_model::Job>, Vec<tidb_model::Job>), DriverError>;
-    /// Runs `attempt` over the statement's catalog, answering the memory
-    /// tables it asks for (Go's `MemTableReaderExec` retrievers) and
-    /// retrying.
-    fn with_catalog_retrieving<T>(
-        &mut self,
-        ctx: &crate::StmtContext,
-        attempt: impl FnMut(&mut crate::SessionExtendedInfoSchema) -> Result<T, DriverError>,
-    ) -> Result<T, DriverError>;
-
     /// Resolves a written table path against the current database.
     fn split_table_path(
         &self,
@@ -193,26 +184,37 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         let timeout = self.session_vars().split_region_timeout();
         let row = self.with_catalog_mut(|catalog| {
             let catalog = &*catalog;
-            match catalog.table_in(&database, &name) {
-                Some(crate::TableEntry::Kv(table)) => {
-                    crate::split_region::split_region(
-                        split,
-                        table,
-                        catalog,
-                        &current_db,
-                        &ctx,
-                        wait_finish,
-                        timeout,
-                    )
+            // Go splits whatever `TableInfo` the name has: a view or a
+            // sequence has no index and an implicit row handle.
+            let without_rows = |id: i64, name: &str| {
+                tidb_table::tables::TableCommon::loaded(
+                    tidb_model::TableInfo {
+                        id,
+                        name: tidb_ast::CiString::new(name),
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                )
+            };
+            let built;
+            let table = match catalog.table_in(&database, &name) {
+                Some(crate::TableEntry::Kv(table)) => &**table,
+                Some(crate::TableEntry::View(view)) => {
+                    built = without_rows(view.read().id, view.read().name.original());
+                    &built
                 }
-                Some(_) => Err(DriverError::unsupported(
-                    "SPLIT names a table without regions",
-                )),
-                None => Err(DriverError::from(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[tidb_hack::go_to_lower(&database).into(), (&name).into()]),
-                )),
-            }
+                Some(crate::TableEntry::Sequence(sequence)) => {
+                    built = without_rows(sequence.id, &sequence.name);
+                    &built
+                }
+                None => {
+                    return Err(DriverError::from(
+                        tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                            .gen_with_stack_by_args(&[tidb_hack::go_to_lower(&database).into(), (&name).into()]),
+                    ))
+                }
+            };
+            crate::split_region::split_region(split, table, catalog, &current_db, &ctx, wait_finish, timeout)
         })?;
         Ok(StmtOutput::Rows {
             columns: crate::split_region::build_split_regions_schema(),
@@ -253,7 +255,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                     }
                     Some(crate::TableEntry::View(view)) => {
                         contexts.push(crate::checksum::ChecksumContext::without_rows(
-                            database, &view.name, view.id,
+                            database, view.read().name.original(), view.read().id,
                         ));
                     }
                     Some(crate::TableEntry::Sequence(sequence)) => {
@@ -568,12 +570,14 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             // `job_number` history jobs.
             let (running, history) = self.all_ddl_jobs()?;
             // Go `ShowDDLJobsExec.Open`: names resolve through the
-            // statement's InfoSchema (`DDLJobRetriever.is = e.is`).
+            // statement's InfoSchema (`DDLJobRetriever.is = e.is`), times
+            // through the session's zone (`TZLoc`).
+            let tz = ctx.location();
             let rows = self.with_catalog_mut(|catalog| {
                 Ok(running
                     .iter()
                     .chain(history.iter().take(job_number))
-                    .flat_map(|job| crate::ddl_jobs::ddl_job_rows(job, true, catalog))
+                    .flat_map(|job| crate::ddl_jobs::ddl_job_rows(job, true, catalog, &tz))
                     .collect::<Vec<_>>())
             })?;
             ctx.show_retrieval().supply(plan_id, rows);
@@ -813,8 +817,8 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         let ctx = self.statement_context(false);
         let decode_context = crate::RowDecodeContext::for_query(&ctx);
         // Go `buildCheckTable`: `FastCheckTableExec` under
-        // `tidb_enable_fast_table_check` when no checked index is
-        // multi-valued, columnar or over a column prefix.
+        // `tidb_enable_fast_table_check` when no checked index is columnar
+        // or over a column prefix.
         let fast_check = self.session_vars().system_bool("tidb_enable_fast_table_check", true);
         let plan = self.with_catalog_mut(|catalog| {
             if matches!(
@@ -837,6 +841,9 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             return Ok(0);
         };
         if let Some((table_info, index_infos)) = plan.filter(|_| fast_check) {
+            let checked = index_infos.len();
+            let (mv_index_infos, index_infos): (Vec<_>, Vec<_>) =
+                index_infos.into_iter().partition(|index| index.read().mv_index);
             let vars = crate::fast_check_table::FastCheckSessionVars {
                 copied: crate::fast_check_table::FAST_CHECK_COPIED_VARS
                     .iter()
@@ -853,35 +860,57 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 &crate::admin_check::ReportContext::of(&ctx),
                 decode_context.zone(),
             )?;
-            return Ok(index_infos.len());
+            // `CheckTableExec`'s lookup stands in for Go
+            // `check_table_mv_index.go`'s checksum over a multi-valued index.
+            for index in mv_index_infos {
+                let index = index.read().name.lowercase().to_owned();
+                self.run_check_table_exec(&database, &name, Some(&index), statement, &ctx, true)?;
+            }
+            return Ok(checked);
         }
-        // Go `buildAdminCheckTable` and `buildCheckTable`'s `CheckTableExec`.
+        self.run_check_table_exec(&database, &name, only_index.as_deref(), statement, &ctx, false)
+    }
+
+    /// Go `buildAdminCheckTable` and `buildCheckTable`'s `CheckTableExec`,
+    /// run to its end; answers how many indexes it checked. `fast_check` says
+    /// that a partial index is checked rather than refused.
+    fn run_check_table_exec(
+        &mut self,
+        database: &str,
+        name: &str,
+        only_index: Option<&str>,
+        statement: &'static str,
+        ctx: &tidb_sessionctx::StmtContext,
+        fast_check: bool,
+    ) -> Result<usize, DriverError> {
+        let decode_context = crate::RowDecodeContext::for_query(ctx);
         let current_db = self.require_current_database().map(str::to_owned).unwrap_or_default();
         let (plan, srcs) = self.with_catalog_mut(|catalog| {
-            admin_check_table_mut(catalog, &database, &name, statement)?;
+            admin_check_table_mut(catalog, database, name, statement)?;
             let plan = crate::driver::planner_bridge::admin_check_table_plan(
                 catalog,
                 &current_db,
-                &ctx,
-                &database,
-                &name,
-                only_index.as_deref(),
+                ctx,
+                database,
+                name,
+                only_index,
             )?;
             let srcs = crate::driver::physical_builder::build_check_table_lookups(
                 &plan.index_look_up_readers,
                 catalog,
-                &ctx,
+                ctx,
             )?;
             Ok((plan, srcs))
         })?;
         let checked = plan.index_infos.len();
         let table_name = plan.table_info.read().name.original().to_owned();
         let mut exec = crate::check_table_index::CheckTableExec::new(
-            database.clone(),
+            database.to_owned(),
             table_name,
             plan.index_infos,
             srcs,
             plan.check_index,
+            fast_check,
         );
         exec.open()?;
         // Go `CheckIndicesCount`'s snapshot: the transaction's start, or
@@ -892,10 +921,10 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         };
         let result = exec.next(&mut AdminCheckTableSession {
             exec: self,
-            database: &database,
-            name: &name,
+            database,
+            name,
             statement,
-            ctx: &ctx,
+            ctx,
             decode_context: &decode_context,
             snapshot,
         });
@@ -1026,6 +1055,55 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         &mut self,
         stmt: &tidb_ast::CalibrateResourceStmt,
     ) -> Result<StmtOutput, DriverError>;
+
+    /// Go `infoschema.GetClusterServerInfo(e.Ctx())`.
+    fn cluster_server_info(&mut self) -> Result<Vec<tidb_domain::cluster_topology::ClusterServer>, DriverError>;
+
+    /// Go `TrafficCaptureExec`, `TrafficReplayExec`, `TrafficCancelExec` and
+    /// `TrafficShowExec` (`executor/traffic.go`).
+    fn traffic_stmt(&mut self, stmt: &tidb_ast::TrafficStmt) -> Result<StmtOutput, DriverError> {
+        use crate::traffic;
+        let addrs = traffic::get_tiproxy_addrs(&self.cluster_server_info()?)?;
+        // Go `hasTrafficPriv`.
+        let capture_priv = self.has_dynamic_privilege("TRAFFIC_CAPTURE_ADMIN", false);
+        let replay_priv = self.has_dynamic_privilege("TRAFFIC_REPLAY_ADMIN", false);
+        match stmt {
+            tidb_ast::TrafficStmt::Capture { dir, options } => {
+                traffic::traffic_capture(&addrs, traffic::capture_args(dir, options))?;
+            }
+            tidb_ast::TrafficStmt::Replay { dir, options } => {
+                let ctx = tidb_gocontext::Context::background();
+                if let Some(warning) = traffic::traffic_replay(&ctx, &addrs, traffic::replay_args(dir, options), None)? {
+                    self.append_sql_warning(tidb_context::SqlWarn::with_code(
+                        tidb_context::WarningLevel::Warning,
+                        tidb_errno::errcode::ErrUnknown,
+                        warning,
+                    ));
+                }
+            }
+            tidb_ast::TrafficStmt::CancelJobs => traffic::traffic_cancel(&addrs, capture_priv, replay_priv)?,
+            tidb_ast::TrafficStmt::ShowJobs => {
+                let rows = traffic::traffic_show(&addrs, capture_priv, replay_priv, &mut |error| {
+                    self.append_sql_warning(tidb_context::SqlWarn::with_code(
+                        tidb_context::WarningLevel::Error,
+                        tidb_errno::errcode::ErrUnknown,
+                        error,
+                    ));
+                })?;
+                let (schema, names) = tidb_planner::show_schema::build_show_traffic_jobs_schema();
+                let columns = schema
+                    .columns
+                    .iter()
+                    .zip(names)
+                    .filter_map(|(column, name)| {
+                        Some((name.names.column.original.to_string(), column.ret_type.as_deref()?.clone()))
+                    })
+                    .collect();
+                return Ok(StmtOutput::Rows { columns, rows });
+            }
+        }
+        Ok(StmtOutput::Affected(0))
+    }
 
     /// The id of the TiDB server this session runs on (Go `GetServerID`).
     fn server_id(&self) -> u64;
@@ -1220,11 +1298,8 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             tidb_ast::AdminStmt::CalibrateResource(calibrate) => {
                 self.calibrate_resource_stmt(calibrate).map(Some)
             }
-            // Go `getTiProxyAddrs`: every TRAFFIC statement talks to a
-            // TiProxy, and this deployment has none.
-            tidb_ast::AdminStmt::Traffic(_) => Err(DriverError::Mysql(crate::MysqlError::unknown(
-                "no tiproxy server found",
-            ))),
+            // Go `executorBuilder.buildTraffic`.
+            tidb_ast::AdminStmt::Traffic(traffic) => self.traffic_stmt(traffic).map(Some),
             // Go `RecommendIndexExec` (`executor/recommend_index.go`).
             tidb_ast::AdminStmt::RecommendIndex(recommend) => {
                 self.recommend_index_stmt(recommend).map(Some)
@@ -1255,6 +1330,19 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             }
             // Go `SimpleExec.executeFlush`.
             tidb_ast::AdminStmt::Flush(flush) => {
+                // Go `Preprocess` resolves the statement's table names.
+                if let tidb_ast::FlushStmtType::Tables { tables, .. } = &flush.target {
+                    for path in tables {
+                        let (database, name) = self.split_table_path(path)?;
+                        self.with_catalog_mut(|catalog| match catalog.table_in(&database, &name) {
+                            Some(_) => Ok(()),
+                            None => Err(DriverError::from(
+                                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                                    .gen_with_stack_by_args(&[tidb_hack::go_to_lower(&database).into(), (&name).into()]),
+                            )),
+                        })?;
+                    }
+                }
                 if matches!(flush.target, tidb_ast::FlushStmtType::Status) {
                     self.session_vars_mut().keys_examined = 0;
                 }
@@ -1592,39 +1680,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         self.stmt_ctx_shared().set_reading_rows();
         crate::trace::refuse_trace_plan(trace)
             .map_err(|message| DriverError::Mysql(crate::MysqlError::unknown(message)))?;
-        let inner_sql = crate::trace::statement_text(&trace.statement);
-        let inner = (*trace.statement).clone();
-        let recorder = crate::trace::StatementTrace::start();
-        let entered = recorder.enter();
-        // Go `session.ExecuteStmt`; this path drains the record set
-        // inside it.
-        let execute_stmt = tidb_tracing::begin_thread_region_scope("session.ExecuteStmt");
-        let outcome = self.execute_statement_owned(inner, &inner_sql);
-        drop(execute_stmt);
-        drop(entered);
-        // Go `executeChild` and `drainRecordSet`'s events.
-        let affected = match outcome {
-            Ok(StmtOutput::Rows { rows, .. }) => {
-                recorder.event(&format!(
-                    "execute done, ReturnRow: {}, ModifyRow: 0",
-                    rows.len()
-                ));
-                0
-            }
-            Ok(StmtOutput::Affected(count)) => count,
-            Ok(_) => 0,
-            Err(error) => {
-                let mysql = error.to_mysql_error();
-                recorder.event(&format!(
-                    "execute with error({}): {}",
-                    mysql.code, mysql.message
-                ));
-                0
-            }
-        };
-        recorder.event(&format!("execute done, modify row: {affected}"));
-        let (spans, started) = recorder.finish();
-        let (columns, rows) = crate::trace::render(&trace.format, &spans, started)
+        let (columns, rows) = crate::trace::trace_exec_next(&mut TraceSession(self), trace)
             .map_err(|message| DriverError::Mysql(crate::MysqlError::unknown(message)))?;
         Ok(Some(StmtOutput::Rows { columns, rows }))
     }
@@ -1677,6 +1733,38 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     }
 }
 
+/// Go `TraceExec`'s `sctx` over a session that answers a statement with its
+/// whole result.
+struct TraceSession<'a, E: ?Sized>(&'a mut E);
+
+impl<E: AdminExec + ?Sized> crate::trace::TraceExecSession for TraceSession<'_, E> {
+    fn execute_child(
+        &mut self,
+        sql: &str,
+        stmt: &tidb_ast::Stmt,
+    ) -> Result<crate::trace::TraceChild<'_>, crate::trace::TraceChildError> {
+        let _execute_stmt = tidb_tracing::begin_thread_region_scope("session.ExecuteStmt");
+        match self.0.execute_statement_owned(stmt.clone(), sql) {
+            Ok(StmtOutput::Rows { rows, .. }) => Ok(crate::trace::TraceChild::Rows(Box::new(ReadRows(rows.len())))),
+            Ok(StmtOutput::Affected(count)) => Ok(crate::trace::TraceChild::Done(count)),
+            Ok(_) => Ok(crate::trace::TraceChild::Done(0)),
+            Err(error) => {
+                let error = error.to_mysql_error();
+                Err(crate::trace::TraceChildError { code: error.code, message: error.message })
+            }
+        }
+    }
+}
+
+/// The rows of a record set that was read already.
+struct ReadRows(usize);
+
+impl crate::trace::TraceChildRows for ReadRows {
+    fn next_batch(&mut self) -> Result<usize, crate::trace::TraceChildError> {
+        Ok(std::mem::take(&mut self.0))
+    }
+}
+
 /// What a passing `ADMIN CHECK TABLE`/`CHECK INDEX` answers.
 ///
 /// NOT an empty result set: Go's `CheckTable` plan is a
@@ -1720,9 +1808,9 @@ fn fast_check_plan(
         .collect();
     let can_use_fast_check = index_infos.iter().all(|index| {
         let index = index.read();
-        !index.mv_index
-            && !index.is_columnar_index()
-            && index.columns.iter_deref().all(|col| col.read().length == tidb_datatype::UNSPECIFIED_LENGTH)
+        !index.is_columnar_index()
+            && (index.mv_index
+                || index.columns.iter_deref().all(|col| col.read().length == tidb_datatype::UNSPECIFIED_LENGTH))
     });
     can_use_fast_check.then(|| (tidb_model::GoShared::new(table.clone()), index_infos))
 }
@@ -1773,7 +1861,7 @@ pub(crate) fn admin_index_table_mut<'a>(
     match catalog.table_mut_in(database, name) {
         Some(crate::TableEntry::Kv(table)) => Ok(std::sync::Arc::make_mut(table)),
         // A view and a sequence have no index.
-        Some(crate::TableEntry::View(view)) => Err(secondary_index_not_found(index, &view.name)),
+        Some(crate::TableEntry::View(view)) => Err(secondary_index_not_found(index, view.read().name.original())),
         Some(crate::TableEntry::Sequence(sequence)) => {
             Err(secondary_index_not_found(index, &sequence.name))
         }

@@ -390,7 +390,6 @@ pub mod projection;
 pub mod rewrite;
 pub mod data_source_paths;
 pub mod plan_context;
-pub mod tikv_scan_spec;
 pub mod schema_producer;
 pub mod selection;
 pub mod sequence;

@@ -21,7 +21,7 @@
 //! the process's local zone, which is what Go's `QueryTimeRange.Condition`
 //! renders them as.
 
-use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike};
+use chrono::{DateTime, Duration, Local, TimeZone, Timelike};
 
 use tidb_exprctx::Columns;
 
@@ -92,200 +92,20 @@ fn format_metric_table_time(time: DateTime<Local>) -> String {
 /// Go `time.ParseInLocation(util.MetricTableTimeFormat, text, time.Local)`.
 /// An error is Go's `*time.ParseError` text.
 fn parse_in_local(text: &str) -> Result<DateTime<Local>, String> {
-    let naive = parse_metric_table_time(text)?;
+    let naive = tidb_go_time_layout::parse(METRIC_TABLE_TIME_FORMAT, text)?.wall;
     Ok(Local
         .from_local_datetime(&naive)
         .earliest()
         .unwrap_or_else(|| Local.from_utc_datetime(&naive)))
 }
 
-/// Go `newParseError(...).Error()`.
-fn parse_error(value: &str, layout_elem: &str, value_elem: &str, message: &str) -> String {
-    if message.is_empty() {
-        format!(
-            "parsing time {} as {}: cannot parse {} as {}",
-            tidb_go_time_layout::go_time_quote(value),
-            tidb_go_time_layout::go_time_quote(METRIC_TABLE_TIME_FORMAT),
-            tidb_go_time_layout::go_time_quote(value_elem),
-            tidb_go_time_layout::go_time_quote(layout_elem)
-        )
-    } else {
-        format!("parsing time {}{message}", tidb_go_time_layout::go_time_quote(value))
-    }
-}
-
-/// Go `time.skip`: matches a layout literal, where a space matches any run
-/// of spaces. On failure, the value where matching stopped.
-fn skip<'a>(mut value: &'a str, mut prefix: &str) -> Result<&'a str, &'a str> {
-    while let Some(first) = prefix.bytes().next() {
-        if first == b' ' {
-            if value.bytes().next().is_some_and(|byte| byte != b' ') {
-                return Err(value);
-            }
-            prefix = prefix.trim_start_matches(' ');
-            value = value.trim_start_matches(' ');
-            continue;
-        }
-        if value.bytes().next() != Some(first) {
-            return Err(value);
-        }
-        prefix = &prefix[1..];
-        value = &value[1..];
-    }
-    Ok(value)
-}
-
-fn is_digit(text: &str, index: usize) -> bool {
-    text.as_bytes().get(index).is_some_and(u8::is_ascii_digit)
-}
-
-/// Go `time.getnum`.
-fn getnum(text: &str, fixed: bool) -> Option<(u32, &str)> {
-    if !is_digit(text, 0) {
-        return None;
-    }
-    let bytes = text.as_bytes();
-    if !is_digit(text, 1) {
-        if fixed {
-            return None;
-        }
-        return Some((u32::from(bytes[0] - b'0'), &text[1..]));
-    }
-    Some((
-        u32::from(bytes[0] - b'0') * 10 + u32::from(bytes[1] - b'0'),
-        &text[2..],
-    ))
-}
-
-/// Go `time.Parse` over [`METRIC_TABLE_TIME_FORMAT`], element by element:
-/// `2006`, `-01`, `-02`, ` 15`, `:04`, `:05`, `.999`.
-fn parse_metric_table_time(original: &str) -> Result<NaiveDateTime, String> {
-    #[derive(Clone, Copy)]
-    enum Element {
-        LongYear,
-        ZeroMonth,
-        ZeroDay,
-        Hour,
-        ZeroMinute,
-        ZeroSecond,
-        FracSecond9,
-    }
-    const CHUNKS: &[(&str, Element, &str)] = &[
-        ("", Element::LongYear, "2006"),
-        ("-", Element::ZeroMonth, "01"),
-        ("-", Element::ZeroDay, "02"),
-        (" ", Element::Hour, "15"),
-        (":", Element::ZeroMinute, "04"),
-        (":", Element::ZeroSecond, "05"),
-        ("", Element::FracSecond9, ".999"),
-    ];
-    let (mut year, mut month, mut day) = (0_i32, 0_u32, 0_u32);
-    let (mut hour, mut minute, mut second, mut nanosecond) = (0_u32, 0_u32, 0_u32, 0_u32);
-    let mut value = original;
-    for &(prefix, element, layout_elem) in CHUNKS {
-        value =
-            skip(value, prefix).map_err(|stopped| parse_error(original, prefix, stopped, ""))?;
-        let hold = value;
-        let mut range_error = "";
-        let parsed: Option<()> = match element {
-            Element::LongYear => {
-                if value.len() < 4 || !is_digit(value, 0) {
-                    None
-                } else {
-                    let (digits, rest) = value.split_at(4);
-                    value = rest;
-                    digits
-                        .parse::<i32>()
-                        .ok()
-                        .filter(|_| digits.bytes().all(|b| b.is_ascii_digit()))
-                        .map(|parsed| year = parsed)
-                }
-            }
-            Element::ZeroMonth => getnum(value, true).map(|(parsed, rest)| {
-                month = parsed;
-                value = rest;
-                if month == 0 || month > 12 {
-                    range_error = "month";
-                }
-            }),
-            Element::ZeroDay => getnum(value, true).map(|(parsed, rest)| {
-                day = parsed;
-                value = rest;
-            }),
-            Element::Hour => getnum(value, false).map(|(parsed, rest)| {
-                hour = parsed;
-                value = rest;
-                if hour >= 24 {
-                    range_error = "hour";
-                }
-            }),
-            Element::ZeroMinute => getnum(value, true).map(|(parsed, rest)| {
-                minute = parsed;
-                value = rest;
-                if minute >= 60 {
-                    range_error = "minute";
-                }
-            }),
-            Element::ZeroSecond => getnum(value, true).map(|(parsed, rest)| {
-                second = parsed;
-                value = rest;
-                if second >= 60 {
-                    range_error = "second";
-                }
-                // The layout's `.999` follows, so a fractional second in the
-                // value is left for it.
-            }),
-            Element::FracSecond9 => {
-                let bytes = value.as_bytes();
-                if bytes.len() < 2 || !matches!(bytes[0], b'.' | b',') || !bytes[1].is_ascii_digit()
-                {
-                    // Fractional second omitted.
-                    Some(())
-                } else {
-                    let mut digits = 0;
-                    while digits + 1 < bytes.len() && bytes[digits + 1].is_ascii_digit() {
-                        digits += 1;
-                    }
-                    // Go `parseNanoseconds`: at most nine digits count.
-                    let counted = &value[1..(1 + digits).min(10)];
-                    let scale = 9 - counted.len() as u32;
-                    nanosecond = counted.parse::<u32>().unwrap_or(0) * 10_u32.pow(scale);
-                    value = &value[1 + digits..];
-                    Some(())
-                }
-            }
-        };
-        if !range_error.is_empty() {
-            return Err(parse_error(
-                original,
-                layout_elem,
-                value,
-                &format!(": {range_error} out of range"),
-            ));
-        }
-        if parsed.is_none() {
-            return Err(parse_error(original, layout_elem, hold, ""));
-        }
-    }
-    if !value.is_empty() {
-        return Err(parse_error(
-            original,
-            "",
-            value,
-            &format!(": extra text: {}", tidb_go_time_layout::go_time_quote(value)),
-        ));
-    }
-    let date = NaiveDate::from_ymd_opt(year, month, day).filter(|_| day >= 1);
-    let Some(date) = date else {
-        return Err(parse_error(original, "", value, ": day out of range"));
-    };
-    date.and_hms_nano_opt(hour, minute, second, nanosecond)
-        .ok_or_else(|| parse_error(original, "", value, ": day out of range"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_wall(text: &str) -> Result<chrono::NaiveDateTime, String> {
+        tidb_go_time_layout::parse(METRIC_TABLE_TIME_FORMAT, text).map(|time| time.wall)
+    }
 
     /// Go's answers for `time.ParseInLocation("2006-01-02 15:04:05.999", s,
     /// time.Local)`, captured from Go.
@@ -359,7 +179,7 @@ mod tests {
             );
         }
         assert_eq!(
-            parse_metric_table_time("2020-01-01 00:00:00.1234567891234")
+            parse_wall("2020-01-01 00:00:00.1234567891234")
                 .unwrap()
                 .nanosecond(),
             123_456_789

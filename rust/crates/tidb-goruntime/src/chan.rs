@@ -99,10 +99,10 @@ impl Waiter {
     /// its waits, already holding its waker: a goroutine waits on one thing
     /// at a time), else from this thread's cache (Go's per-P `sudogcache`).
     fn take() -> Arc<Self> {
-        if let Some(waiter) = crate::proc::take_goroutine_waiter() {
+        if let Some(waiter) = crate::proc::take_goroutine_waiter().filter(Self::renew) {
             return waiter;
         }
-        let waiter = WAITERS.with(|cache| cache.borrow_mut().pop()).unwrap_or_else(Self::new);
+        let waiter = WAITERS.with(|cache| cache.borrow_mut().pop()).filter(Self::renew).unwrap_or_else(Self::new);
         crate::proc::with_current_waker(|current| {
             // SAFETY: the waiter is this thread's alone (fresh or cached):
             // no queue holds it yet.
@@ -114,17 +114,25 @@ impl Waiter {
         waiter
     }
 
-    /// Back to the cache, unless a completing side still holds it.
-    fn recycle(self: Arc<Self>) {
-        if Arc::strong_count(&self) != 1 {
-            return;
+    /// Readies a kept waiter for another wait; `false` while the side that
+    /// completed its last one still holds it. Asked here and not in
+    /// [`Self::recycle`]: that side lets go a moment after its owner sees
+    /// `done`.
+    fn renew(self: &Arc<Self>) -> bool {
+        if Arc::strong_count(self) != 1 {
+            return false;
         }
         // Pairs with the completing side's release of its reference (`Arc`
         // drops release): its read of `waker` after `done` happens before
-        // the next `take` rewrites it.
+        // `take` rewrites it.
         std::sync::atomic::fence(Ordering::Acquire);
         self.selected.store(NONE, Ordering::Relaxed);
         self.done.store(false, Ordering::Relaxed);
+        true
+    }
+
+    /// Keeps the waiter, in no queue any more, for the next wait.
+    fn recycle(self: Arc<Self>) {
         // A goroutine's own waiter goes back to it; its waker stays valid.
         let Some(waiter) = crate::proc::keep_goroutine_waiter(self) else { return };
         // The waker stays: the next wait on this thread is often the same
@@ -151,9 +159,9 @@ impl Waiter {
 
     /// Wakes the owner of a waiter [`Self::complete`]d through `self`.
     fn wake_owner(&self) {
-        // SAFETY: the owner writes `waker` only in `take`, on a waiter
-        // `recycle` cached, and `recycle` caches it only once this side's
-        // reference is gone (it checks the count, then fences). So reading
+        // SAFETY: the owner writes `waker` only in `take`, on a waiter that
+        // `renew` found this side's reference gone from (it checks the
+        // count, then fences). So reading
         // it after `done`, through that reference, needs no clone of the
         // waker (two atomic operations on every hand-off).
         if let Some(waker) = unsafe { (*self.waker.get()).as_ref() } {
@@ -260,15 +268,46 @@ impl<T> Elem<T> {
     }
 }
 
-/// Pops the first entry whose waiter this side completes; entries of
-/// selects another case already completed are dropped (Go `dequeue`).
-fn dequeue<T>(queue: &mut VecDeque<Sudog<T>>) -> Option<Sudog<T>> {
-    while let Some(sudog) = queue.pop_front() {
-        if sudog.case == LONE || sudog.waiter.claim(sudog.case) {
-            return Some(sudog);
+/// Go `waitq`. Go's queue links the waiters' own reused `sudog`s, so waiting
+/// allocates nothing; here the first waiter sits in the channel itself, and
+/// only a second one waiting at the same time takes a list.
+struct WaitQueue<T> {
+    /// Empty only when `rest` is.
+    first: Option<Sudog<T>>,
+    rest: VecDeque<Sudog<T>>,
+}
+
+impl<T> WaitQueue<T> {
+    const fn new() -> Self {
+        Self { first: None, rest: VecDeque::new() }
+    }
+
+    fn enqueue(&mut self, sudog: Sudog<T>) {
+        if self.first.is_none() {
+            self.first = Some(sudog);
+        } else {
+            self.rest.push_back(sudog);
         }
     }
-    None
+
+    /// Pops the first entry whose waiter this side completes; entries of
+    /// selects another case already completed are dropped (Go `dequeue`).
+    fn dequeue(&mut self) -> Option<Sudog<T>> {
+        while let Some(sudog) = std::mem::replace(&mut self.first, self.rest.pop_front()) {
+            if sudog.case == LONE || sudog.waiter.claim(sudog.case) {
+                return Some(sudog);
+            }
+        }
+        None
+    }
+
+    /// Go `dequeueSudoG`: removes the entries of `waiter`.
+    fn remove(&mut self, waiter: &Arc<Waiter>) {
+        self.rest.retain(|sudog| !Arc::ptr_eq(&sudog.waiter, waiter));
+        if self.first.as_ref().is_some_and(|sudog| Arc::ptr_eq(&sudog.waiter, waiter)) {
+            self.first = self.rest.pop_front();
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -277,8 +316,8 @@ fn dequeue<T>(queue: &mut VecDeque<Sudog<T>>) -> Option<Sudog<T>> {
 struct State<T> {
     buf: VecDeque<T>,
     cap: usize,
-    recvq: VecDeque<Sudog<T>>,
-    sendq: VecDeque<Sudog<T>>,
+    recvq: WaitQueue<T>,
+    sendq: WaitQueue<T>,
     senders: usize,
     receivers: usize,
 }
@@ -342,7 +381,7 @@ fn send_locked<T>(state: &mut State<T>, value: T, wake: &mut Woken) -> Result<Re
     if state.receivers == 0 {
         return Err(SendError(value));
     }
-    if let Some(receiver) = dequeue(&mut state.recvq) {
+    if let Some(receiver) = state.recvq.dequeue() {
         // SAFETY: `dequeue` claimed the receiver's waiter for this side.
         unsafe { receiver.elem.put(value) };
         *wake = Some(receiver.waiter.complete());
@@ -358,7 +397,7 @@ fn send_locked<T>(state: &mut State<T>, value: T, wake: &mut Woken) -> Result<Re
 /// Go `chanrecv` with the channel locked: `Some(Ok)` a value, `Some(Err)`
 /// closed and drained, `None` the receive must wait.
 fn recv_locked<T>(state: &mut State<T>, wake: &mut Woken) -> Option<Result<T, RecvError>> {
-    if let Some(sender) = dequeue(&mut state.sendq) {
+    if let Some(sender) = state.sendq.dequeue() {
         // SAFETY: `dequeue` claimed the sender's waiter for this side.
         let given = unsafe { sender.elem.take() }.expect("a waiting sender holds its value");
         *wake = Some(sender.waiter.complete());
@@ -414,8 +453,8 @@ pub fn bounded<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
         state: UnsafeCell::new(State {
             buf: VecDeque::with_capacity(if capacity == usize::MAX { 0 } else { capacity.min(64) }),
             cap: capacity,
-            recvq: VecDeque::new(),
-            sendq: VecDeque::new(),
+            recvq: WaitQueue::new(),
+            sendq: WaitQueue::new(),
             senders: 1,
             receivers: 1,
         }),
@@ -449,7 +488,7 @@ impl<T> Drop for Sender<T> {
             state.senders -= 1;
             let mut wakers = Vec::new();
             if state.closed() {
-                while let Some(receiver) = dequeue(&mut state.recvq) {
+                while let Some(receiver) = state.recvq.dequeue() {
                     wakers.push(receiver.waiter.complete());
                 }
             }
@@ -492,7 +531,7 @@ impl<T> Sender<T> {
         // in a select's pass 1 and 2) and skips the select engine.
         let slot = UnsafeCell::new(Some(value));
         let waiter = Waiter::take();
-        state.sendq.push_back(Sudog { waiter: Arc::clone(&waiter), case: LONE, elem: Elem::new(&slot) });
+        state.sendq.enqueue(Sudog { waiter: Arc::clone(&waiter), case: LONE, elem: Elem::new(&slot) });
         drop(guard);
         park_queued(waiter, std::panic::Location::caller());
         // The value still here: every receiver went away instead.
@@ -709,7 +748,7 @@ impl<T> Drop for Receiver<T> {
             if state.receivers != 0 {
                 return (wakers, VecDeque::new());
             }
-            while let Some(sender) = dequeue(&mut state.sendq) {
+            while let Some(sender) = state.sendq.dequeue() {
                 wakers.push(sender.waiter.complete());
             }
             (wakers, std::mem::take(&mut state.buf))
@@ -748,7 +787,7 @@ impl<T> Receiver<T> {
             // Go `chanrecv`'s blocking half, as in `Sender::send`.
             let slot = UnsafeCell::new(None);
             let waiter = Waiter::take();
-            state.recvq.push_back(Sudog { waiter: Arc::clone(&waiter), case: LONE, elem: Elem::new(&slot) });
+            state.recvq.enqueue(Sudog { waiter: Arc::clone(&waiter), case: LONE, elem: Elem::new(&slot) });
             drop(guard);
             park_queued(waiter, std::panic::Location::caller());
             // No value: the channel closed.
@@ -970,14 +1009,14 @@ impl<'a, T> SelectCase<'a> for RecvCase<'a, T> {
         if let Flavor::Chan(chan) = &self.receiver.flavor {
             let elem = Elem::new(&self.slot);
             // SAFETY: the engine holds this channel's lock (pass 2).
-            unsafe { chan.state_locked() }.recvq.push_back(Sudog { waiter: Arc::clone(waiter), case, elem });
+            unsafe { chan.state_locked() }.recvq.enqueue(Sudog { waiter: Arc::clone(waiter), case, elem });
         }
     }
 
     fn dequeue_locked(&mut self, waiter: &Arc<Waiter>) {
         if let Flavor::Chan(chan) = &self.receiver.flavor {
             // SAFETY: the engine holds this channel's lock (pass 3).
-            unsafe { chan.state_locked() }.recvq.retain(|sudog| !Arc::ptr_eq(&sudog.waiter, waiter));
+            unsafe { chan.state_locked() }.recvq.remove(waiter);
         }
     }
 
@@ -1038,12 +1077,12 @@ impl<'a, T> SelectCase<'a> for SendCase<'a, T> {
     fn enqueue_locked(&mut self, waiter: &Arc<Waiter>, case: usize) {
         let elem = Elem::new(&self.value);
         // SAFETY: the engine holds this channel's lock (pass 2).
-        unsafe { self.sender.chan.state_locked() }.sendq.push_back(Sudog { waiter: Arc::clone(waiter), case, elem });
+        unsafe { self.sender.chan.state_locked() }.sendq.enqueue(Sudog { waiter: Arc::clone(waiter), case, elem });
     }
 
     fn dequeue_locked(&mut self, waiter: &Arc<Waiter>) {
         // SAFETY: the engine holds this channel's lock (pass 3).
-        unsafe { self.sender.chan.state_locked() }.sendq.retain(|sudog| !Arc::ptr_eq(&sudog.waiter, waiter));
+        unsafe { self.sender.chan.state_locked() }.sendq.remove(waiter);
         // Not this case: the value stays in `value`.
     }
 
@@ -1336,6 +1375,36 @@ mod tests {
     use std::time::{Duration, Instant};
 
     const STACK: usize = 256 * 1024;
+
+    /// A lone waiter allocates nothing, as in Go: whether the peer answers
+    /// before or after the wait begins does not change what a call costs,
+    /// nor does a peer that lets go of the waiter after its owner woke.
+    #[test]
+    fn a_lone_wait_allocates_nothing() {
+        let (senders, receivers): (Vec<_>, Vec<_>) = (0..8).map(|_| bounded::<usize>(1)).unzip();
+        let sent = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&sent);
+        let peer = std::thread::spawn(move || {
+            for (value, sender) in senders.into_iter().enumerate() {
+                while sender.chan.with_locked(|state, _| state.recvq.first.is_none()) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                sender.send(value).unwrap();
+                counted.fetch_add(1, Ordering::Release);
+            }
+        });
+        // The first wait makes the thread's waiter.
+        assert_eq!(receivers[0].recv(), Ok(0));
+        let before = tidb_jemalloc::thread_allocations();
+        for (value, receiver) in receivers.iter().enumerate().skip(1) {
+            while sent.load(Ordering::Acquire) < value {
+                std::thread::yield_now();
+            }
+            assert_eq!(receiver.recv(), Ok(value));
+        }
+        assert_eq!(tidb_jemalloc::thread_allocations() - before, 0);
+        peer.join().unwrap();
+    }
 
     /// A goroutine waiting on an empty channel lets the goroutine that fills
     /// it (on the same worker) run; a full channel likewise.

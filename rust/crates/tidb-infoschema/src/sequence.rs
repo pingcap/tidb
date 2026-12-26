@@ -111,9 +111,17 @@ impl tidb_util::misc::SequenceSchema for SequenceSnapshot {
             })?;
         match entry.as_ref() {
             TableEntry::Sequence(found) => Ok(found as &dyn tidb_util::misc::SequenceTable),
-            _ => Err(crate::infoschema_errors::ERR_WRONG_OBJECT.gen_with_stack_by_args(
-                &[schema.into(), sequence.into(), "SEQUENCE".into()],
-            )),
+            // Go `preprocessor.handleTableName`: the names as they are stored.
+            other => {
+                let database = self
+                    .databases
+                    .get(&key.database)
+                    .map(|database| database.info.clone())
+                    .or_else(|| self.v2.as_ref()?.schema_by_name(schema));
+                let database = database.map_or_else(|| schema.to_owned(), |info| info.read().name.original().to_owned());
+                Err(crate::infoschema_errors::ERR_WRONG_OBJECT
+                    .gen_with_stack_by_args(&[database.into(), other.stored_name().into(), "SEQUENCE".into()]))
+            }
         }
     }
 }

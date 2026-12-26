@@ -37,20 +37,25 @@
 
 use tidb_model::table::SequenceInfo;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::sequence::{
     calc_sequence_batch_size, get_offset, SequenceCounter, SequenceError,
 };
 use tidb_tablecodec::table_key::encode_meta_key;
-use tidb_meta::{key, value};
-use tidb_kv::kv_storage::{Storage, Transaction};
+use tidb_kv::kv_storage::Storage;
+use tidb_log::{Field, Value};
+use tidb_meta::key;
+use tidb_metrics::meta::{observe_operation, AUTOID_OPERATION_DURATION, GLOBAL_AUTO_ID, TABLE_AUTO_ID_ALLOC, TABLE_AUTO_ID_REBASE};
 
-use crate::cluster_auto_id::MAX_RESERVE_RETRIES;
+use crate::autoid_errors::ERR_AUTOINC_READ_FAILED;
+use crate::counter_txn::run_counter_txn;
 
 /// One sequence's shared counter over the cluster meta keys.
 pub struct ClusterSequenceCounter {
     opener: Arc<dyn Storage>,
+    db_id: i64,
+    table_id: i64,
     /// Go's `SEV:<tableID>` field under the database hash key: the batch end.
     value_key: Vec<u8>,
     /// Go's `SEC:<tableID>` field under the same hash key; written only when
@@ -58,10 +63,6 @@ pub struct ClusterSequenceCounter {
     cycle_key: Vec<u8>,
     timeout: Duration,
 }
-
-/// The concrete transaction type [`TikvStorage::begin`]
-/// hands back.
-type CounterTransaction = Box<dyn Transaction>;
 
 impl std::fmt::Debug for ClusterSequenceCounter {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -83,6 +84,8 @@ impl ClusterSequenceCounter {
     ) -> Self {
         ClusterSequenceCounter {
             opener,
+            db_id,
+            table_id,
             value_key: encode_meta_key(&key::db_key(db_id), &key::sequence_key(table_id)),
             cycle_key: encode_meta_key(
                 &key::db_key(db_id),
@@ -97,250 +100,89 @@ impl ClusterSequenceCounter {
     pub fn shared(self) -> Arc<dyn SequenceCounter> {
         Arc::new(self)
     }
-
-    /// Reads both fields at one snapshot. Go `HGetInt64`: a missing field is
-    /// zero.
-    fn read(&self, transaction: &mut CounterTransaction) -> Result<(i64, i64), String> {
-        let mut get = |key: &[u8]| {
-            transaction
-                .get(key, &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0)
-                .map_err(crate::cluster_auto_id::snapshot_read_error)
-        };
-        let stored = get(&self.value_key)?;
-        let round = get(&self.cycle_key)?;
-        let parse = |bytes: Option<Vec<u8>>| match bytes {
-            None => Ok(0),
-            Some(bytes) => value::parse_int_value(&bytes).map_err(|error| error.to_string()),
-        };
-        let stored = parse(stored)?;
-        let round = parse(round)?;
-        Ok((stored, round))
-    }
-
-    fn commit_end_and_round(
-        &self,
-        call: tidb_gocontext::Context,
-        mut transaction: CounterTransaction,
-        new_end: i64,
-        round: i64,
-        round_changed: bool,
-    ) -> Result<(), CommitFailure> {
-        // Go `HSet`s the batch end, and the round when it changed.
-        transaction
-            .set(self.value_key.clone(), value::encode_int_value(new_end))
-            .map_err(|error| CommitFailure::Failed(error.to_string()))?;
-        if round_changed {
-            transaction
-                .set(self.cycle_key.clone(), value::encode_int_value(round))
-                .map_err(|error| CommitFailure::Failed(error.to_string()))?;
-        }
-        match transaction.commit(&call) {
-            Ok(_) => Ok(()),
-            // A peer reserved from this same key first. Go's `RunInNewTxn`
-            // re-reads and tries again on a retryable error, which is the
-            // only answer that keeps the two ranges disjoint.
-            Err(error) if tidb_kv::is_txn_retryable_error(Some(&*error)) => Err(CommitFailure::Conflict),
-            Err(error) => Err(CommitFailure::Failed(error.to_string())),
-        }
-    }
 }
 
-/// What one reservation commit came back as.
-enum CommitFailure {
-    /// A peer reserved first; re-read and retry.
-    Conflict,
-    /// The store refused; retrying cannot help.
-    Failed(String),
+/// Go `ErrAutoincReadFailed` of `CalcSequenceBatchSize`.
+fn run_out() -> tidb_terror::MysqlError {
+    tidb_terror::MysqlError::from_terror(&ERR_AUTOINC_READ_FAILED)
 }
 
 impl SequenceCounter for ClusterSequenceCounter {
     fn next_global_auto_id(&self) -> Result<i64, SequenceError> {
-        let mut transaction = self
-            .opener
-            .begin()
-            .map_err(|error| SequenceError::Store(error.to_string()))?;
-        let (stored, _) = self.read(&mut transaction).map_err(SequenceError::Store)?;
-        Ok(stored.wrapping_add(1))
+        let start_time = Instant::now();
+        let stored = run_counter_txn(&*self.opener, self.timeout, None, |txn| txn.get_counter(&self.value_key));
+        observe_operation(&AUTOID_OPERATION_DURATION, GLOBAL_AUTO_ID, &stored, start_time);
+        Ok(stored?.wrapping_add(1))
     }
 
+    /// Go `alloc4Sequence`.
     fn alloc_seq_cache(&self, info: &SequenceInfo) -> Result<(i64, i64, i64), SequenceError> {
-        let size = if info.cache { info.cache_value } else { 1 };
-        let mut conflicts = 0usize;
-        loop {
-            let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
-            // Two keys at most: the batch end, and the cycle round only when
-            // a wrap happens -- sharing the transaction so the wrap and its
-            // round bump commit together.
-            let mut transaction = self
-                .opener
-                .begin()
-                .map_err(|error| SequenceError::Store(error.to_string()))?;
-            let (mut base, mut round) =
-                self.read(&mut transaction).map_err(SequenceError::Store)?;
-            // Go `alloc4Sequence`: the real offset is the wrapped-to bound
-            // once `CYCLE` has wrapped at least once.
-            let mut offset = get_offset(info, if info.cycle { round } else { 0 });
-            let step = match calc_sequence_batch_size(
-                base,
-                size,
-                info.increment,
-                offset,
-                info.min_value,
-                info.max_value,
-            ) {
+        let cache_size = if info.cache { info.cache_value } else { 1 };
+        let start_time = Instant::now();
+        let result = run_counter_txn(&*self.opener, self.timeout, None, |txn| {
+            // The real offset is the wrapped-to bound once `CYCLE` has
+            // wrapped at least once.
+            let mut round = if info.cycle { txn.get_counter(&self.cycle_key)? } else { 0 };
+            let mut offset = get_offset(info, round);
+            let mut new_base = txn.get_counter(&self.value_key)?;
+            let batch = |base, offset| {
+                calc_sequence_batch_size(base, cache_size, info.increment, offset, info.min_value, info.max_value)
+            };
+            let step = match batch(new_base, offset) {
                 Some(step) => step,
+                None if !info.cycle => return Err(run_out()),
                 None => {
-                    if !info.cycle {
-                        return Err(SequenceError::RunOut);
-                    }
                     // Go resets the counter one step OUTSIDE the wrapped-to
                     // bound, PUTs it together with the bumped round, then
                     // recomputes -- all inside this one reservation.
-                    if info.increment > 0 {
-                        base = info.min_value.wrapping_sub(1);
-                        offset = info.min_value;
+                    (new_base, offset) = if info.increment > 0 {
+                        (info.min_value.wrapping_sub(1), info.min_value)
                     } else {
-                        base = info.max_value.wrapping_add(1);
-                        offset = info.max_value;
-                    }
-                    round += 1;
-                    let recomputed = calc_sequence_batch_size(
-                        base,
-                        size,
-                        info.increment,
-                        offset,
-                        info.min_value,
-                        info.max_value,
-                    )
-                    .ok_or(SequenceError::RunOut)?;
-                    let delta = if info.increment > 0 {
-                        recomputed
-                    } else {
-                        -recomputed
+                        (info.max_value.wrapping_add(1), info.max_value)
                     };
-                    // Go `HInc`: `base += step` in int64, which wraps.
-                    let new_end = base.wrapping_add(delta);
-                    match self.commit_end_and_round(call, transaction, new_end, round, true) {
-                        Ok(()) => return Ok((base, new_end, round)),
-                        Err(CommitFailure::Conflict) => {
-                            conflicts += 1;
-                            if conflicts >= MAX_RESERVE_RETRIES {
-                                return Err(SequenceError::Store(format!(
-                                    "the sequence counter could not be reserved after \
-                                     {conflicts} attempts"
-                                )));
-                            }
-                        }
-                        Err(CommitFailure::Failed(message)) => {
-                            return Err(SequenceError::Store(message));
-                        }
-                    }
-                    continue;
+                    round += 1;
+                    txn.set_counter(&self.cycle_key, round)?;
+                    batch(new_base, offset).ok_or_else(run_out)?
                 }
             };
             let delta = if info.increment > 0 { step } else { -step };
             // Go `HInc`: `base += step` in int64, which wraps.
-            let new_end = base.wrapping_add(delta);
-            match self.commit_end_and_round(call, transaction, new_end, round, false) {
-                Ok(()) => return Ok((base, new_end, round)),
-                Err(CommitFailure::Conflict) => {
-                    conflicts += 1;
-                    if conflicts >= MAX_RESERVE_RETRIES {
-                        return Err(SequenceError::Store(format!(
-                            "the sequence counter could not be reserved after \
-                             {conflicts} attempts"
-                        )));
-                    }
-                }
-                Err(CommitFailure::Failed(message)) => {
-                    return Err(SequenceError::Store(message));
-                }
-            }
-        }
-    }
-
-    fn rebase_seq(&self, info: &SequenceInfo, required: i64) -> Result<(i64, bool), SequenceError> {
-        loop {
-            let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
-            let mut transaction = self
-                .opener
-                .begin()
-                .map_err(|error| SequenceError::Store(error.to_string()))?;
-            let (stored, _) = self.read(&mut transaction).map_err(SequenceError::Store)?;
-            // Go `rebase4Sequence`: already at or past `required` means no
-            // write at all -- `alreadySatisfied`.
-            let already_satisfied = if info.increment > 0 {
-                stored >= required
+            let new_end = new_base.wrapping_add(delta);
+            txn.set_counter(&self.value_key, new_end)?;
+            Ok((new_base, new_end, round))
+        });
+        observe_operation(&AUTOID_OPERATION_DURATION, TABLE_AUTO_ID_ALLOC, &result, start_time);
+        let (new_base, new_end, round) = result.map_err(|error| {
+            if error.equal(&ERR_AUTOINC_READ_FAILED) {
+                SequenceError::RunOut
             } else {
-                stored <= required
-            };
-            if already_satisfied {
-                transaction
-                    .rollback()
-                    .map_err(|error| SequenceError::Store(error.to_string()))?;
-                return Ok((0, true));
+                SequenceError::Store(error)
             }
-            transaction
-                .set(self.value_key.clone(), value::encode_int_value(required))
-                .map_err(|error| SequenceError::Store(error.to_string()))?;
-            match transaction.commit(&call) {
-                Ok(_) => return Ok((required, false)),
-                // A peer moved the counter first; Go's `RunInNewTxn` re-reads
-                // on a retryable error.
-                Err(error) if tidb_kv::is_txn_retryable_error(Some(&*error)) => {}
-                Err(error) => return Err(SequenceError::Store(error.to_string())),
-            }
-        }
+        })?;
+        tidb_logutil::bg_logger().debug(
+            "alloc sequence value",
+            &[
+                Field::new(" from value", Value::U64(new_base as u64)),
+                Field::new("to value", Value::U64(new_end as u64)),
+                Field::new("table ID", Value::I64(self.table_id)),
+                Field::new("database ID", Value::I64(self.db_id)),
+            ],
+        );
+        Ok((new_base, new_end, round))
     }
 
-    fn restart(&self, info: &SequenceInfo, with: i64) {
-        let stored = if info.increment > 0 {
-            with - 1
-        } else {
-            with + 1
-        };
-        // Go `AlterSequence` RESTART PUTs the counter directly. This node does
-        // not serve `ALTER SEQUENCE`; the arm exists so the trait contract
-        // holds should that change. Go returns a failure to the statement and
-        // logs nothing; this contract has no error to return.
-        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
-        if let Ok(mut transaction) = self.opener.begin() {
-            if transaction.set(self.value_key.clone(), value::encode_int_value(stored)).is_ok() {
-                let _ = transaction.commit(&call);
+    /// Go `rebase4Sequence`.
+    fn rebase_seq(&self, info: &SequenceInfo, required: i64) -> Result<(i64, bool), SequenceError> {
+        let start_time = Instant::now();
+        let already_satisfied = run_counter_txn(&*self.opener, self.timeout, None, |txn| {
+            let current_end = txn.get_counter(&self.value_key)?;
+            let satisfied = if info.increment > 0 { current_end >= required } else { current_end <= required };
+            if !satisfied {
+                txn.set_counter(&self.value_key, required)?;
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::scripted_store::{not_retryable, write_conflict, ScriptedStore};
-
-    fn info() -> SequenceInfo {
-        SequenceInfo { start: 1, min_value: 1, max_value: 100, increment: 1, ..Default::default() }
-    }
-
-    // Go `alloc4Sequence` / `RebaseSeq` run in `kv.RunInNewTxn`: a commit
-    // error `kv.IsTxnRetryableError` accepts re-reads; any other returns.
-    #[test]
-    fn sequence_commits_retry_only_txn_retryable_errors() {
-        let store = ScriptedStore::new([write_conflict(), Ok(())]);
-        let counter = ClusterSequenceCounter::new(store.storage(), 1, 2, Duration::from_secs(1));
-        counter.alloc_seq_cache(&info()).unwrap();
-        assert_eq!(store.begun(), 2);
-        let store = ScriptedStore::new([not_retryable()]);
-        let counter = ClusterSequenceCounter::new(store.storage(), 1, 2, Duration::from_secs(1));
-        assert!(counter.alloc_seq_cache(&info()).is_err());
-        assert_eq!(store.begun(), 1);
-
-        let store = ScriptedStore::new([write_conflict(), Ok(())]);
-        let counter = ClusterSequenceCounter::new(store.storage(), 1, 2, Duration::from_secs(1));
-        assert_eq!(counter.rebase_seq(&info(), 50).unwrap(), (50, false));
-        assert_eq!(store.begun(), 2);
-        let store = ScriptedStore::new([not_retryable()]);
-        let counter = ClusterSequenceCounter::new(store.storage(), 1, 2, Duration::from_secs(1));
-        assert!(counter.rebase_seq(&info(), 50).is_err());
-        assert_eq!(store.begun(), 1);
+            Ok(satisfied)
+        });
+        observe_operation(&AUTOID_OPERATION_DURATION, TABLE_AUTO_ID_REBASE, &already_satisfied, start_time);
+        Ok(if already_satisfied? { (0, true) } else { (required, false) })
     }
 }

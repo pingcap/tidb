@@ -412,17 +412,6 @@ struct KvCheckConstraint {
     like_default_escape_sensitive: bool,
 }
 
-/// Go `CheckAndBuildIndexConditionString`'s restore flags
-/// (`pkg/ddl/index.go`).
-fn partial_index_condition_flags() -> tidb_parser_format::RestoreFlags {
-    tidb_parser_format::RestoreFlags::STRING_SINGLE_QUOTES
-        | tidb_parser_format::RestoreFlags::KEYWORD_LOWERCASE
-        | tidb_parser_format::RestoreFlags::NAME_BACK_QUOTES
-        | tidb_parser_format::RestoreFlags::SPACES_AROUND_BINARY_OPERATION
-        | tidb_parser_format::RestoreFlags::WITHOUT_SCHEMA_NAME
-        | tidb_parser_format::RestoreFlags::WITHOUT_TABLE_NAME
-}
-
 /// The lightweight evaluation context used by a partial-index predicate.
 /// Index maintenance historically received only a session timezone rather
 /// than the whole statement context; carrying the row and table columns here
@@ -500,6 +489,26 @@ struct TableDerived {
     point_v2: OnceLock<Arc<(Vec<tidb_rowcodec::ColumnInfo>, Vec<i64>)>>,
     /// Every column as [`ChunkDecoder`] reads it.
     chunk_decoder_columns: OnceLock<Arc<[row_decoder::ChunkDecoderColumn]>>,
+    /// What a `DataSource` over the table starts from.
+    source_columns: OnceLock<Arc<SourceColumns>>,
+}
+
+/// The columns of Go `buildDataSource`'s `DataSource` over one table, read
+/// under the table's own name.
+#[derive(Clone, Debug)]
+pub struct SourceColumns {
+    /// The database these names carry, as the reading statement resolved it.
+    pub database: tidb_ast::Name,
+    /// The table these names carry.
+    pub table: tidb_ast::Name,
+    /// Go `DataSource.Columns`.
+    pub infos: tidb_hack::shared::Shared<Vec<tidb_model::GoShared<tidb_model::ColumnInfo>>>,
+    /// Go `DataSource.Schema().Columns`, without their `UniqueID`s.
+    pub columns: Vec<tidb_expr::column::Column>,
+    /// Go `DataSource.OutputNames()`.
+    pub names: Arc<Vec<tidb_datatype::FieldName>>,
+    /// The position of the extra handle, for a table that has one.
+    pub extra_handle: Option<usize>,
 }
 
 /// A table whose rows live as TiKV-format bytes in a sorted key/value map.
@@ -960,29 +969,22 @@ fn skips_null_without_default(column: &tidb_model::ColumnInfo, value: &Datum) ->
     value.is_null() && column.get_default_value().is_nil() && column.get_origin_default_value().is_nil()
 }
 pub use error::KvTableError;
+use tidb_autoid::shard_id_format::{ShardIdFormat, ROW_ID_BIT_LENGTH};
 use tidb_kv::staged_writes::{StagedWrites, TxnStaging};
 
-/// Go `ShardIDFormat.Compose` for a SIGNED `BIGINT` handle, which is what
-/// `_tidb_rowid` always is.
-///
-/// `NewShardIDFormat` computes `incrementalBits = RowIDBitLength - shardBits`
-/// and then subtracts one more for the sign bit, so with
-/// `SHARD_ROW_ID_BITS = 15` the shard occupies the top 15 value bits and the
-/// counter keeps the low 48 -- which is why the corpus reads a row's shard as
-/// `_tidb_rowid >> 48`.
-///
-/// Zero shard bits leave the id alone: an unsharded table's handle is the
-/// counter itself.
-fn compose_row_id_shard(shard_bits: u64, shard: i64, id: i64) -> i64 {
-    if shard_bits == 0 {
-        return id;
-    }
-    let incremental_bits = ROW_ID_BIT_LENGTH - shard_bits - 1;
-    ((shard & ((1 << shard_bits) - 1)) << incremental_bits) | id
+/// Go `tables.OverflowShardBits`: whether `record_id` reaches the shard bits
+/// of a `type_bits_length`-bit id, `reserved_sign_bit` leaving the sign alone.
+#[must_use]
+pub fn overflow_shard_bits(
+    record_id: i64,
+    shard_row_id_bits: u64,
+    type_bits_length: u64,
+    reserved_sign_bit: bool,
+) -> bool {
+    let mask = ((1u64 << shard_row_id_bits) - 1)
+        << (type_bits_length - shard_row_id_bits - u64::from(reserved_sign_bit));
+    record_id & (mask as i64) > 0
 }
-
-/// Go `autoid.RowIDBitLength`.
-const ROW_ID_BIT_LENGTH: u64 = 64;
 
 /// Go `col.State != StateDeleteOnly && != StateDeleteReorganization`: a
 /// column DML writes its value into.
@@ -1781,18 +1783,22 @@ impl TableCommon {
                     .collect(),
             ),
             Some(_) => None,
-            None if self.read_partitions.is_none() && self.partition.is_none() => Some(
-                handles
-                    .iter()
-                    .map(|handle| {
-                        Key::from_bytes(encode_row_key_with_handle(
-                            self.table_id,
-                            &handle.record_handle(),
-                        ))
-                    })
-                    .collect(),
-            ),
-            None => None,
+            None => {
+                let physical_id = match (self.read_partitions.as_deref(), &self.partition) {
+                    // The plan has routed the read to its one partition.
+                    (Some(&[routed]), _) => routed,
+                    (None, None) => self.table_id,
+                    _ => return None,
+                };
+                Some(
+                    handles
+                        .iter()
+                        .map(|handle| {
+                            Key::from_bytes(encode_row_key_with_handle(physical_id, &handle.record_handle()))
+                        })
+                        .collect(),
+                )
+            }
         }
     }
 
@@ -2007,6 +2013,12 @@ impl TableCommon {
     #[must_use]
     pub fn shard_row_id_bits(&self) -> u64 {
         self.meta.read().shard_row_id_bits
+    }
+
+    /// Go `TableInfo.MaxShardRowIDBits`.
+    #[must_use]
+    pub fn max_shard_row_id_bits(&self) -> u64 {
+        self.meta.read().max_shard_row_id_bits
     }
 
     /// Go `TableInfo.PreSplitRegions`.
@@ -2488,7 +2500,7 @@ impl TableCommon {
                 1,
             )
             .map_err(|error| match error {
-                AutoIdError::Store(detail) => KvTableError::Encode(detail.0),
+                AutoIdError::Store(error) => KvTableError::Mysql(error.into()),
                 _ => KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
                     &tidb_autoid::autoid_errors::ERR_AUTOINC_READ_FAILED.gen_with_stack_by_args(&[]),
                 )),
@@ -2498,11 +2510,32 @@ impl TableCommon {
         if shard_bits == 0 {
             return Ok((base, max));
         }
+        // Past the largest shard the table ever had, a row id would meet the
+        // shard bits and collide with an id handed out earlier.
+        if overflow_shard_bits(max, self.max_shard_row_id_bits(), ROW_ID_BIT_LENGTH, true) {
+            return Err(KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
+                &tidb_autoid::autoid_errors::ERR_AUTOINC_READ_FAILED.gen_with_stack_by_args(&[]),
+            )));
+        }
         let shard = ctx.map_or(0, |ctx| ctx.next_row_id_shard(n) as i64);
-        Ok((
-            compose_row_id_shard(shard_bits, shard, base),
-            compose_row_id_shard(shard_bits, shard, max),
-        ))
+        let format = ShardIdFormat::of_row_id(shard_bits);
+        Ok((format.compose(shard, base), format.compose(shard, max)))
+    }
+
+    /// Go `rebaseImplicitRowID`: a written `_tidb_rowid` lifts the counter by
+    /// its incremental part, without the shard bits; a negative one never.
+    fn rebase_implicit_row_id(
+        &self,
+        record_id: i64,
+        ctx: Option<&dyn tidb_tblctx::MutateContext>,
+    ) -> Result<(), KvTableError> {
+        if record_id < 0 {
+            return Ok(());
+        }
+        let format = ShardIdFormat::of_row_id(self.shard_row_id_bits());
+        self.row_id_allocator_in(ctx)
+            .rebase_allocating((format.incremental_mask() & record_id) as u64)
+            .map_err(|error| KvTableError::Mysql(error.into()))
     }
 
     /// The handle a row's values produce.
@@ -2935,7 +2968,7 @@ impl TableCommon {
                 .iter()
                 .map(|offset| {
                     let column = self.public_columns[*offset].read();
-                    (column.name.original().to_owned(), column.field_type.clone())
+                    column.name_and_type()
                 })
                 .collect()
         }))
@@ -2950,6 +2983,12 @@ impl TableCommon {
                 .map(|column| tidb_datatype::SharedFieldType::new(column.read().field_type.clone()))
                 .collect()
         }))
+    }
+
+    /// What a `DataSource` over the table starts from: `build`'s, kept until
+    /// a column changes.
+    pub fn source_columns(&self, build: impl FnOnce() -> SourceColumns) -> &SourceColumns {
+        self.derived.source_columns.get_or_init(|| Arc::new(build()))
     }
 
     /// The offsets of [`Self::visible_columns`].
@@ -3259,10 +3298,10 @@ impl TableCommon {
         }
         // Go walks `t.Indices()` keeping the writable ones: an index a DDL is
         // still adding counts too.
-        for (index, nonpublic) in self.writable_unique_check_indexes() {
+        for (index, state) in self.writable_unique_check_indexes() {
             if !index.read().unique
                 || index.clustered_primary
-                || !self.index_condition_holds(&index, row, &zone)?
+                || !self.index_condition_holds(index, row, &zone)?
             {
                 continue;
             }
@@ -3271,16 +3310,13 @@ impl TableCommon {
             // A multi-valued index checks every element key (Go
             // `getKeysNeedCheckOneRow` iterates `GenIndexKVIter`).
             for (key, distinct) in
-                self.index_keys_for_row(&index, row, &TableHandle::Int(0), physical_id, &zone)?
+                self.index_keys_for_row(index, row, &TableHandle::Int(0), physical_id, &zone)?
             {
                 if !distinct {
                     continue;
                 }
-                let key = match &nonpublic {
-                    Some(nonpublic) => nonpublic.check_key(key)?,
-                    None => key,
-                };
-                let Some(duplicated) = self.fetch_duplicated_handle(store, &key)? else {
+                let (key, temp_key_ver) = state.check_key(key)?;
+                let Some(duplicated) = self.fetch_duplicated_handle(store, &key, temp_key_ver)? else {
                     continue;
                 };
                 let handle = index_entries::convert_handle(&duplicated);
@@ -3300,10 +3336,10 @@ impl TableCommon {
                                 // `GenIndexKVIter`'s `Next` cut them in place.
                                 match text {
                                     DuplicateText::BatchChecker => {
-                                        batch_check_key_text(self.projected_index_values(&index, row))
+                                        batch_check_key_text(self.projected_index_values(index, row))
                                     }
                                     DuplicateText::TableLayer => {
-                                        self.index_duplicate_value_text(&index, row)
+                                        self.index_duplicate_value_text(index, row)
                                     }
                                 }
                                 .into(),
@@ -3340,21 +3376,18 @@ impl TableCommon {
             None
         };
         let mut unique_keys = Vec::new();
-        for (index, nonpublic) in self.writable_unique_check_indexes() {
+        for (index, state) in self.writable_unique_check_indexes() {
             if !index.read().unique
                 || index.clustered_primary
-                || !self.index_condition_holds(&index, row, &zone)?
+                || !self.index_condition_holds(index, row, &zone)?
             {
                 continue;
             }
             for (key, distinct) in
-                self.index_keys_for_row(&index, row, &TableHandle::Int(0), physical_id, &zone)?
+                self.index_keys_for_row(index, row, &TableHandle::Int(0), physical_id, &zone)?
             {
                 if distinct {
-                    unique_keys.push(Key::from_bytes(match &nonpublic {
-                        Some(nonpublic) => nonpublic.check_key(key)?,
-                        None => key,
-                    }));
+                    unique_keys.push(Key::from_bytes(state.check_key(key)?.0));
                 }
             }
         }
@@ -3380,7 +3413,20 @@ impl TableCommon {
                 continue;
             };
             keys.extend(handle_key);
-            keys.extend(unique_keys);
+            for key in unique_keys {
+                // Duplicate resolution may need the current owner in the
+                // normal index.
+                let origin = tidb_tablecodec::table_key::is_temp_index_key(key.as_ref())
+                    .then(|| {
+                        let mut origin = key.as_ref().to_vec();
+                        tidb_tablecodec::temp_index_key_to_index_key(&mut origin)
+                            .map_err(|error| KvTableError::Encode(format!("{error:?}")))?;
+                        Ok::<_, KvTableError>(Key::from_bytes(origin))
+                    })
+                    .transpose()?;
+                keys.push(key);
+                keys.extend(origin);
+            }
         }
         // Go `tikvTxn.BatchGet`, the driver transaction's read.
         let _batch_get = tidb_tracing::start_thread_region_ex("tikvTxn.BatchGet");
@@ -3616,18 +3662,10 @@ impl TableCommon {
     /// Adds an index a DDL is still adding or dropping, which only the write
     /// path maintains (by its state, as Go's `TableFromMeta` keeps every
     /// index that is not `StateNone`).
-    pub fn add_nonpublic_index(
-        &mut self,
-        index: Index,
-        state: tidb_model::SchemaState,
-        backfill_state: tidb_model::BackfillState,
-    ) {
+    pub fn add_nonpublic_index(&mut self, index: Index) {
         self.record_mv_key_part_source(&index);
-        Arc::make_mut(&mut self.nonpublic_indexes).push(NonPublicIndex {
-            index,
-            state,
-            backfill_state,
-        });
+        let state = table_meta::IndexState::of(&index);
+        Arc::make_mut(&mut self.nonpublic_indexes).push(NonPublicIndex { index, state });
     }
 
     /// Go `completeError`'s lookup: the name of the index whose key part is
@@ -3716,7 +3754,7 @@ impl TableCommon {
             .map(|condition| {
                 condition
                     .source
-                    .restore_with_flags(partial_index_condition_flags())
+                    .restore_with_flags(crate::generated_column::generated_restore_flags())
             })
     }
 
@@ -4220,11 +4258,7 @@ impl TableCommon {
                 // ascending run of explicit row ids crosses to the counter's
                 // home once per reserved window.
                 if rebase_written_id {
-                    self.row_id_allocator_in(stats_ctx)
-                        .rebase_allocating(value as u64)
-                        .map_err(|error| {
-                            KvTableError::from(tidb_kv::storage::StorageError::Backend(error.0))
-                        })?;
+                    self.rebase_implicit_row_id(value, stats_ctx)?;
                 }
                 Some(TableHandle::Int(value))
             }
@@ -4533,7 +4567,7 @@ impl TableCommon {
                             stop.to_mysql_error(),
                         ));
                     }
-                    KvTableError::from(tidb_kv::storage::StorageError::Backend(error.0))
+                    KvTableError::Mysql(error.into())
                 })?;
         }
         // Go rebases the AUTO_RANDOM allocator under the same "changed" rule.
@@ -4935,23 +4969,10 @@ fn batch_check_key_text(values: impl Iterator<Item = impl std::borrow::Borrow<Da
                 let kept = bytes.iter().rposition(|byte| *byte != 0).map_or(0, |last| last + 1);
                 bytes = if kept == 0 { &[0] } else { &bytes[..kept] };
             }
-            fmt_non_ascii_printable_char_to_hex(bytes)
+            tidb_stringutil::fmt_non_ascii_printable_char_to_hex(bytes, bytes.len(), true)
         })
         .collect::<Vec<_>>()
         .join("-")
-}
-
-/// Go `util.FmtNonASCIIPrintableCharToHex(str, len(str), true)`.
-fn fmt_non_ascii_printable_char_to_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        if (0x20..=0x7e).contains(&byte) {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("\\x{byte:02X}"));
-        }
-    }
-    out
 }
 
 /// The text a clustered-key duplicate reports: the key columns joined by `-`,

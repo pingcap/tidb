@@ -309,7 +309,7 @@ impl AggFunc for Sum4Decimal {
             frac = MAX_DECIMAL_SCALE as i64;
         }
         // Go `p.val.Round(&p.val, frac, types.ModeHalfUp)`.
-        p.val = p.val.round_to_scale(frac as i32);
+        p.val = p.val.round_with_error(frac as i32, true).map_err(crate::aggfuncs::decimal_error)?;
         chk.append_datum(self.base.ordinal, &Datum::Decimal(p.val.clone()));
         Ok(())
     }
@@ -471,7 +471,7 @@ impl BaseSumDistinct4Decimal {
             };
             let (hash, _) = input
                 .to_hash_key()
-                .map_err(|error| ExecError::internal(format!("{error:?}")))?;
+                .map_err(crate::aggfuncs::bad_number)?;
             let key_str = GoString::from(hash);
             if p.val_set.get(&key_str).is_some() {
                 continue;

@@ -9,8 +9,10 @@ description = "The Go runtime and standard-library semantics the TiDB Rust rewri
 
 [dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"], optional = true }
+base64-simd = "0.8"
 bytes.workspace = true
 async-task = "4.7"
+memchr = "2"
 mio = { version = "1", default-features = false, features = ["os-poll", "os-ext", "net"] }
 rustix = { workspace = true, features = ["time"] }
 corosensei = "0.3.4"

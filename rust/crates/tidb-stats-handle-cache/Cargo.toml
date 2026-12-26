@@ -14,6 +14,7 @@ workspace = true
 failpoints = ["dep:tidb-failpoint", "tidb-failpoint/failpoints"]
 
 [dependencies]
+tidb-util = { path = "../tidb-util" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-logutil = { path = "../tidb-logutil" }
 arc-swap = "1.9.2"

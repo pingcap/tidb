@@ -497,9 +497,7 @@ pub(super) fn on_reorganize_partition(
                     .foreign_keys
                     .iter_deref()
                     .any(|fk| fk.read().version >= tidb_model::table::FK_VERSION1)
-                    || !crate::foreign_key_build::get_table_referred_foreign_keys(
-                        catalog,
-                        &schema,
+                    || !catalog.get_table_referred_foreign_keys(&schema,
                         info.name.lowercase(),
                     )
                     .is_empty())
@@ -1088,6 +1086,7 @@ fn do_partition_reorg_work(
             job_id: active.job.id,
             schema_name: active.job.schema_name.clone(),
             query: active.job.query.clone(),
+            priority: active.job.priority,
             stage,
             table: Box::new(info.clone_like_go()),
             index_ids,
@@ -1102,6 +1101,7 @@ fn do_partition_reorg_work(
             clean_up_global_index: false,
             partition_phase: Some(phase),
             schema_id: active.job.schema_id,
+            metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
         }
     };
     // A phase with nothing to cover is skipped.

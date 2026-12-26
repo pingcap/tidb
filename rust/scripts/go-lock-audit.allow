@@ -34,5 +34,6 @@ Session.builtin_function_usage  Go functionUsageMu (syncutil.RWMutex)
 SqlKiller.finish  Go FinishFuncLock
 StmtCopRuntimeStats.tiflash_network_stats  Go: merged under RuntimeStatsColl.mu (RecordCopStats)
 TableDeltaMap.delta  Go TransactionContext.tdmLock
+TableImporter.chunk_ch  Go sets chunkCh on the shared importer before the engine reads it, without a lock; Rust needs one to set a shared field
 TidbGlue.info  Go shares *brieTaskInfo between the BRIE goroutine and SHOW BACKUPS without a lock (a race in Go); Rust locks it
 UnionExec.max_opened_child_id  Go mu struct{*syncutil.Mutex; maxOpenedChildID}

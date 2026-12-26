@@ -109,6 +109,11 @@ impl JSONPathExpression {
         self.flags & (CONTAINS_ASTERISK | CONTAINS_DOUBLE_ASTERISK) != 0
     }
 
+    /// Go `ContainsRecursiveDescent`: whether the expression contains `**`.
+    pub fn contains_recursive_descent(&self) -> bool {
+        self.flags & CONTAINS_DOUBLE_ASTERISK != 0
+    }
+
     /// Returns whether the expression contains an array range.
     pub fn contains_any_range(&self) -> bool {
         self.flags & CONTAINS_RANGE != 0
@@ -409,7 +414,7 @@ impl Parser {
             )
         };
         let wrapped = format!("\"{raw_key}\"");
-        if !crate::json_scanner::valid(wrapped.as_bytes()) {
+        if !tidb_goruntime::go_json_scanner::valid(wrapped.as_bytes()) {
             return false;
         }
         let Ok(key) = crate::binary_json::unquote_json_string(&raw_key) else {

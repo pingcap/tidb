@@ -163,13 +163,13 @@ impl StatsMaintenanceWorker {
                         if let Err(payload) =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tick(kind)))
                         {
-                            tidb_logutil::log_recovered_panic("gcStatsWorker", payload.as_ref());
+                            tidb_util::misc::recover("domain", "gcStatsWorker", payload);
                         }
                     }
                 }));
                 // Go `defer util.Recover(metrics.LabelDomain, "gcStatsWorker", nil, false)`.
                 if let Err(payload) = result {
-                    tidb_logutil::log_recovered_panic("gcStatsWorker", payload.as_ref());
+                    tidb_util::misc::recover("domain", "gcStatsWorker", payload);
                 }
             })
             .map_err(|error| format!("start statistics maintenance: {error}"))?;

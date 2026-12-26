@@ -127,19 +127,19 @@ pub fn type_infer_for_null(args: &mut [Expression]) {
     }
     // Go scans from the END, so the inferred type is the LAST non-NULL
     // argument's, and stops as soon as both a NULL and a type have been seen.
-    let mut ret_field_type: Option<FieldType> = None;
+    let mut ret_field_type: Option<&FieldType> = None;
     let mut has_null_arg = false;
     for arg in args.iter().rev() {
         let is_null_arg = is_untyped_null(arg);
         if !is_null_arg && ret_field_type.is_none() {
-            ret_field_type = arg.static_type().cloned();
+            ret_field_type = arg.static_type();
         }
         has_null_arg = has_null_arg || is_null_arg;
         if has_null_arg && ret_field_type.is_some() {
             break;
         }
     }
-    let (true, Some(ret_field_type)) = (has_null_arg, ret_field_type) else {
+    let (true, Some(ret_field_type)) = (has_null_arg, ret_field_type.cloned()) else {
         return;
     };
     // Go skips an argument already equal to the target type when that target

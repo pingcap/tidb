@@ -52,13 +52,14 @@ const MAX_DATETIME_WIDTH_WITH_FSP: i64 = 26;
 /// Go `mysql.MaxDatetimeFullWidth`.
 const MAX_DATETIME_FULL_WIDTH: i64 = 29;
 
-/// Go `Constant.EvalString` on an empty row: `None` is NULL.
+/// Go `Constant.EvalString` on an empty row: `None` is NULL. A byte that is not
+/// UTF-8 reads as U+FFFD.
 fn eval_string(ctx: &dyn BuildContext, arg: &Expression) -> Result<Option<String>, EvalError> {
     match ctx.eval_constant(arg)? {
         Datum::Null => Ok(None),
         value => value
-            .sql_string()
-            .map(Some)
+            .sql_bytes()
+            .map(|text| Some(tidb_goruntime::go_utf8_text(&text).into_owned()))
             .map_err(|_| EvalError::Unsupported("the constant has no string form")),
     }
 }
@@ -66,7 +67,14 @@ fn eval_string(ctx: &dyn BuildContext, arg: &Expression) -> Result<Option<String
 /// Go `getExpressionFsp`.
 fn get_expression_fsp(ctx: &dyn BuildContext, expression: &Expression) -> Result<i64, EvalError> {
     if matches!(expression, Expression::Constant(_)) {
-        return Ok(eval_string(ctx, expression)?.map_or(0, |value| i64::from(get_fsp(&value))));
+        let value = ctx.eval_constant(expression)?;
+        if value.is_null() {
+            return Ok(0);
+        }
+        let text = value
+            .sql_bytes()
+            .map_err(|_| EvalError::Unsupported("the constant has no string form"))?;
+        return Ok(i64::from(get_fsp(&text)));
     }
     let wrapped =
         wrap_with_cast_as_time(ctx, expression.clone(), FieldType::new(FieldTypeCode::Datetime))?;
@@ -369,7 +377,7 @@ string_class!(
         } else {
             (EvalType::Datetime, &[EvalType::Decimal])
         };
-        let arg0_tp = type_of(&args[0]);
+        let arg0_tp = type_of(&args[0]).clone();
         let is_arg0_str = arg0_tp.eval_type() == EvalType::String;
         let mut bf = new_base_builtin_func_with_tp(ctx, func_name, args, ret_tp, arg_tps)?;
 
@@ -905,7 +913,7 @@ fn get_bf_4_time_add_sub(
     func_name: &str,
     args: Vec<Expression>,
 ) -> Result<(FieldType, FieldType, BaseBuiltinFunc), EvalError> {
-    let (tp1, tp2) = (type_of(&args[0]), type_of(&args[1]));
+    let (tp1, tp2) = (type_of(&args[0]).clone(), type_of(&args[1]).clone());
     let (arg_tp1, ret_tp) = match tp1.code() {
         FieldTypeCode::Datetime | FieldTypeCode::Timestamp => {
             (EvalType::Datetime, EvalType::Datetime)
