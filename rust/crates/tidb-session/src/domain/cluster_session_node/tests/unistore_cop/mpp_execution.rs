@@ -2088,8 +2088,9 @@ fn a_tiflash_request_names_no_resource_group_without_resource_control_like_go() 
         };
         if let Some((kind, context)) = context {
             let context = context.unwrap();
-            // A background session's read is not the statement's.
-            if !context.request_source.starts_with("internal") {
+            // A background session's read is not the statement's; client-go names
+            // the replica before a cop request's source (`leader_internal_…`).
+            if !context.request_source.contains("internal") {
                 let name = context.resource_control_context.unwrap().resource_group_name;
                 recorded.lock().unwrap().push((kind, name));
             }

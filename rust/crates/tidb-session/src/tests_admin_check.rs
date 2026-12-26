@@ -1293,7 +1293,7 @@ fn admin_index_reads_follow_the_chunk_rpc_switch() {
                 let Some(request) = request.as_any().downcast_ref::<tikv_client::proto::coprocessor::Request>() else {
                     return;
                 };
-                let internal = request.context.as_ref().is_some_and(|context| context.request_source.starts_with("internal"));
+                let internal = request.context.as_ref().is_some_and(|context| context.request_source.contains("internal"));
                 if !internal {
                     let dag: tipb::DagRequest = prost::Message::decode(&request.data[..]).unwrap();
                     sent.lock().unwrap().push(dag.encode_type());
