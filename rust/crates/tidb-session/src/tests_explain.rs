@@ -7726,6 +7726,50 @@ fn explain_formats_follow_go_format_list() {
     );
 }
 
+/// Go `PhysicalTableScan.AccessObject` and `PhysicalIndexScan.AccessObject`
+/// name the scan's own `DBName`, the database as the statement writes it,
+/// and its own table, alias and static-prune partition.
+#[test]
+fn a_binary_plan_names_a_scan_as_the_statement_writes_it() {
+    fn scans(operator: &tidb_proto::tipb::ExplainOperator, found: &mut Vec<tidb_proto::tipb::ScanAccessObject>) {
+        for object in &operator.access_objects {
+            if let Some(tidb_proto::tipb::access_object::AccessObject::ScanObject(scan)) = &object.access_object {
+                found.push(scan.clone());
+            }
+        }
+        for child in &operator.children {
+            scans(child, found);
+        }
+    }
+    let mut session = Session::new();
+    for sql in [
+        "create table T1 (a int primary key, b int, key Ib(b)) partition by range(a) \
+         (partition P0 values less than (10), partition p1 values less than maxvalue)",
+        "create table T2 (a int, b int, key Ib(b), key ie((b + 1)))",
+        "set tidb_partition_prune_mode = 'static'",
+    ] {
+        session.run(sql).expect(sql);
+    }
+    for (sql, table, partitions, index) in [
+        ("select * from TEST.t2 where a > 1", "T2", vec![], None),
+        ("select * from Test.t2 as X where a > 1", "X", vec![], None),
+        ("select b from TEST.t2 where b > 1", "T2", vec![], Some(("Ib", "b"))),
+        ("select /*+ use_index(t2, ie) */ b + 1 from TEST.t2 where b + 1 > 1", "T2", vec![], Some(("ie", "`b` + 1"))),
+        ("select * from TEST.t1 where a < 5", "T1", vec!["P0"], None),
+    ] {
+        let binary = row_text(session.run(&format!("explain format = 'binary' {sql}")));
+        let data = tidb_plancodec::decode_explain_data(binary[0][0].as_bytes()).expect(sql);
+        let mut found = Vec::new();
+        scans(data.main.as_ref().expect(sql), &mut found);
+        let [scan] = found.as_slice() else { panic!("{sql}: {found:?}") };
+        assert_eq!(scan.database, if sql.contains("TEST.") { "TEST" } else { "Test" }, "{sql}");
+        assert_eq!(scan.table, table, "{sql}");
+        assert_eq!(scan.partitions, partitions, "{sql}");
+        let indexes = scan.indexes.iter().map(|index| (index.name.as_str(), index.cols.join(","))).collect::<Vec<_>>();
+        assert_eq!(indexes, index.map(|(name, cols)| (name, cols.to_owned())).into_iter().collect::<Vec<_>>(), "{sql}");
+    }
+}
+
 /// `planner/core/fulltext_search`: a `MATCH` in a join's ON resolves its
 /// columns against the FROM schema like one in WHERE. The resolver used to
 /// plan the FROM with that ON still holding the unrewritten MATCH, which

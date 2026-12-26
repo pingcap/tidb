@@ -714,21 +714,70 @@ fn table_name(catalog: &SessionExtendedInfoSchema, table_id: i64, alias: Option<
     )
 }
 
+/// The database, table and partition of Go `PhysicalTableScan.AccessObject`
+/// and `PhysicalIndexScan.AccessObject`: what the scan itself holds.
+/// `partition` is the partition a static-prune scan reads.
+fn scan_access(
+    db_name: &Name,
+    table: Option<&tidb_model::GoShared<tidb_model::TableInfo>>,
+    alias: Option<&Name>,
+    partition: Option<i64>,
+) -> ScanAccessObject {
+    let table = table.map(tidb_model::GoShared::read);
+    let name = alias.filter(|alias| !alias.is_empty()).cloned();
+    ScanAccessObject {
+        database: db_name.clone(),
+        table: name
+            .or_else(|| table.as_ref().map(|table| table.name.original_name()))
+            .unwrap_or_default(),
+        partitions: partition
+            .and_then(|id| {
+                let info = table.as_ref()?.get_partition_info()?;
+                let name = info.read().get_name_by_id(id);
+                Some(name.into())
+            })
+            .into_iter()
+            .collect(),
+        ..ScanAccessObject::default()
+    }
+}
+
+/// The index a scan of `table` names (Go `PhysicalIndexScan.AccessObject`
+/// and `PhysicalTableScan.AccessObject`'s `UsedColumnarIndexes` loop): a
+/// hidden column prints the expression it is generated from.
+fn scanned_index_access(table: Option<&tidb_model::TableInfo>, index: &tidb_model::IndexInfo) -> IndexAccess {
+    IndexAccess {
+        name: index.name.original_name(),
+        cols: (0..index.columns.len())
+            .filter_map(|position| index.columns.get(position))
+            .map(|idx_col| {
+                let idx_col = idx_col.read();
+                table
+                    .and_then(|table| table.columns.get(idx_col.offset as usize))
+                    .and_then(|tbl_col| {
+                        let tbl_col = tbl_col.read();
+                        tbl_col.hidden.then(|| tbl_col.generated_expr_string.as_str().into())
+                    })
+                    .unwrap_or_else(|| idx_col.name.original_name())
+            })
+            .collect(),
+        is_clustered_index: false,
+    }
+}
+
 fn table_access(
     catalog: &SessionExtendedInfoSchema,
     table_id: i64,
-    alias: Option<&str>,
 ) -> ScanAccessObject {
     let found = catalog.table_by_id(table_id);
     let mut access = ScanAccessObject {
         database: found
             .and_then(|(database, _)| catalog.database_name(database))
             .unwrap_or_default(),
-        table: match (alias, found) {
-            (Some(alias), _) => alias.into(),
-            (None, Some((_, table))) => table.read_meta().name.original_name(),
-            (None, None) => table_id.to_string().into(),
-        },
+        table: found.map_or_else(
+            || table_id.to_string().into(),
+            |(_, table)| table.read_meta().name.original_name(),
+        ),
         ..ScanAccessObject::default()
     };
     if let Some(partition) = found.and_then(|(_, table)| table.read_meta().get_partition_info()) {
@@ -749,11 +798,9 @@ fn index_access(
     catalog: &SessionExtendedInfoSchema,
     hypo_indexes: Option<&tidb_variable::hypo_index::HypoIndexes>,
     table_id: i64,
-    alias: Option<&str>,
     index_id: i64,
-    index_name: Option<&str>,
 ) -> ScanAccessObject {
-    let mut table_access = table_access(catalog, table_id, alias);
+    let mut table_access = table_access(catalog, table_id);
     let table = catalog.table_by_id(table_id).map(|(_, table)| &**table);
     // Go prints the plan's own `p.Index`, which for an EXPLAIN may be one of
     // the session's hypothetical indexes rather than one the table stores.
@@ -768,10 +815,6 @@ fn index_access(
     let Some((table, index)) =
         table.and_then(|table| Some((table, stored.cloned().or_else(|| hypo_index(table))?)))
     else {
-        table_access.indexes.extend(index_name.map(|name| IndexAccess {
-            name: name.into(),
-            ..IndexAccess::default()
-        }));
         return table_access;
     };
     // A hypothetical index's parts name the columns of the table EXPLAIN
@@ -808,9 +851,9 @@ fn point_access(
     index_id: Option<i64>,
 ) -> ScanAccessObject {
     match index_id {
-        Some(index_id) => index_access(catalog, hypo_indexes, table_id, None, index_id, None),
+        Some(index_id) => index_access(catalog, hypo_indexes, table_id, index_id),
         None => {
-            let mut access = table_access(catalog, table_id, None);
+            let mut access = table_access(catalog, table_id);
             let Some(table) = catalog.table_by_id(table_id).map(|(_, table)| table) else {
                 return access;
             };
@@ -959,29 +1002,19 @@ fn physical_access(
             .table_plan
             .as_ref()
             .and_then(dynamic_partition_access),
-        // Go `PhysicalTableScan.AccessObject` names the scan's own `Table.Name.O`
-        // (or its alias); a cluster table has no stored table to look up.
-        PhysicalPlan::TableScan(scan)
-            if scan.store_type == tidb_kv::store_type::StoreType::TiDb =>
-        {
-            Some(AccessObject::Scan(ScanAccessObject {
-                database: scan.db_name.clone(),
-                table: scan
-                    .table_as_name
-                    .as_ref()
-                    .filter(|alias| !alias.is_empty())
-                    .unwrap_or(&scan.table_name)
-                    .clone(),
-                ..ScanAccessObject::default()
-            }))
-        }
         PhysicalPlan::TableScan(scan) => {
-            let mut access = table_access(
-                catalog,
-                scan.physical_table_id,
-                scan.table_as_name.as_deref(),
+            let mut access = scan_access(
+                &scan.db_name,
+                scan.table.as_ref(),
+                scan.table_as_name.as_ref(),
+                scan.is_partition.then_some(scan.physical_table_id),
             );
-            access.indexes.extend(columnar_index_accesses(scan));
+            let table = scan.table.as_ref().map(tidb_model::GoShared::read);
+            access.indexes.extend(
+                scan.used_columnar_indexes
+                    .iter()
+                    .map(|idx| scanned_index_access(table.as_deref(), &idx.index_info.read())),
+            );
             Some(AccessObject::Scan(access))
         }
         // Go `PhysicalTableSample` is no `dataAccesser`: its access object
@@ -992,14 +1025,18 @@ fn physical_access(
             table: scan.table.read().name.original_name(),
             ..ScanAccessObject::default()
         })),
-        PhysicalPlan::IndexScan(scan) => Some(AccessObject::Scan(index_access(
-            catalog,
-            hypo_indexes,
-            scan.physical_table_id,
-            scan.table_as_name.as_deref(),
-            scan.index_id,
-            Some(&scan.index_name),
-        ))),
+        PhysicalPlan::IndexScan(scan) => {
+            let mut access = scan_access(
+                &scan.db_name,
+                scan.table.as_ref(),
+                scan.table_as_name.as_ref(),
+                scan.is_partition.then_some(scan.physical_table_id),
+            );
+            if let (Some(table), Some(index)) = (&scan.table, &scan.index) {
+                access.indexes.push(scanned_index_access(Some(&table.read()), &index.read()));
+            }
+            Some(AccessObject::Scan(access))
+        }
         PhysicalPlan::PointGet(point) => {
             let mut access = point_access(catalog, hypo_indexes, point.table_id, point.index_id);
             // Go `PointGetPlan.AccessObject`: the partition `PartitionIdx`
@@ -1129,39 +1166,6 @@ impl crate::memtable_predicate_extractor::MemTableExplainEnv for MemTableExplain
             tidb_vardef::defaults::DEF_TIDB_METRIC_SCHEMA_RANGE_DURATION,
         )
     }
-}
-
-/// Go `PhysicalTableScan.AccessObject`'s `UsedColumnarIndexes` loop: an index
-/// column over a hidden column is named by its generated expression.
-fn columnar_index_accesses(
-    scan: &tidb_planner_core_operator_physicalop::PhysicalTableScan,
-) -> Vec<tidb_planner_core_access::IndexAccess> {
-    scan.used_columnar_indexes
-        .iter()
-        .map(|idx| {
-            let index_info = idx.index_info.read();
-            let table = scan.table.as_ref().map(|table| table.read());
-            tidb_planner_core_access::IndexAccess {
-                name: index_info.name.original_name(),
-                cols: (0..index_info.columns.len())
-                    .filter_map(|position| index_info.columns.get(position))
-                    .map(|idx_col| {
-                        let idx_col = idx_col.read();
-                        table
-                            .as_ref()
-                            .and_then(|table| table.columns.get(idx_col.offset as usize))
-                            .map(|tbl_col| tbl_col.read().clone())
-                            .filter(|tbl_col| tbl_col.hidden)
-                            .map_or_else(
-                                || idx_col.name.original_name(),
-                                |tbl_col| tbl_col.generated_expr_string.into(),
-                            )
-                    })
-                    .collect(),
-                is_clustered_index: false,
-            }
-        })
-        .collect()
 }
 
 /// Go `PhysicalTableScan.explainColumnarIndexes` without its leading `", "`.

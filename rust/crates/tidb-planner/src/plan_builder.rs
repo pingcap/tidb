@@ -3867,8 +3867,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
                 ));
             }
-            [table] => (self.source.current_database().to_owned(), table.to_string()),
-            [db, table] => (db.to_string(), table.to_string()),
+            [table] => (tidb_ast::Name::from(self.source.current_database()), table.clone()),
+            [db, table] => (db.clone(), table.clone()),
             _ => {
                 return Err(PlanError::internal(format!(
                     "Unknown table '{}'",
@@ -3961,7 +3961,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             return Err(PlanError::from(
                 tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.fast_gen_by_args(&[
                     (tidb_hack::go_to_lower(&db_name)).into(),
-                    table_name.into(),
+                    table_name.as_str().into(),
                 ]),
             ));
         };
@@ -3985,7 +3985,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if self.is_create_view && table.is_local_temporary() {
             return Err(PlanError::from(
                 tidb_plannererrors::ERR_VIEW_SELECT_TEMPORARY_TABLE
-                    .gen_with_stack_by_args(&[(&table_name).into()]),
+                    .gen_with_stack_by_args(&[table_name.as_str().into()]),
             ));
         }
         // Go master 53dfbb9d6d: a table a view expands to is outside the
@@ -4299,7 +4299,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             table_info: table.table_info.clone(),
             table: table.table.clone(),
             table_as_name: as_name.as_deref().map(tidb_ast::Name::from),
-            db_name: db_name.into(),
+            db_name,
             physical_table_id: table.physical_table_id,
             sample_info,
             partition_def_idx: table.partition_def_idx,
