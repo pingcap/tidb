@@ -1454,6 +1454,73 @@ impl Drop for SharedNode {
     }
 }
 
+/// Both stores own the same numeric table and column. Planning in A must
+/// queue the histogram only in A, even if B's loader runs first.
+#[test]
+fn asynchronous_demand_stays_with_the_domain_that_planned() {
+    use tidb_session::domain::mock_store::{set_stats_lease_for_test, MockTenant};
+
+    if !tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
+    let _modes = ProcessModes::set("ks_a", tidb_config_deploymode::get(), false);
+    let system = MockStoreDomain::create_for_keyspace(tidb_keyspace::SYSTEM).unwrap();
+    // A positive lease leaves the analyzed histogram evicted until requested.
+    set_stats_lease_for_test(Some(std::time::Duration::from_secs(3)));
+    let a = MockTenant::open("ks_a", &system, None);
+    let b = MockTenant::open("ks_b", &system, None);
+    set_stats_lease_for_test(None);
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let _node = SharedNode::start();
+    let prepare = |store: &MockTenant| {
+        let mut session = store.new_session().unwrap();
+        for sql in [
+            "use test",
+            "create table t (v int)",
+            "insert into t values (1), (2), (3)",
+            "flush stats_delta t cluster",
+            "analyze table t all columns",
+            "set tidb_stats_load_sync_wait = 0",
+        ] {
+            session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        }
+        let id = row_text(session.run(
+            "select tidb_table_id from information_schema.tables where table_schema = 'test' and table_name = 't'",
+        ))[0][0].parse::<i64>().unwrap();
+        (session, id)
+    };
+    let (mut sa, table_id) = prepare(&a);
+    let (mut sb, other_id) = prepare(&b);
+    assert_eq!(table_id, other_id);
+    let status = |session: &mut Session| {
+        row_text(session.run("show stats_histograms where table_name = 't'"))[0][10].clone()
+    };
+    let queued = |store: &MockTenant| {
+        store.factory().load_workers().async_load_items().iter().any(|request| {
+            let item = &request.table_item_id;
+            item.table_id == table_id && item.id == 1 && !item.is_index
+        })
+    };
+    let drain = |store: &MockTenant| {
+        let _scope = tidb_vardef::snapshot::enter(store.scope());
+        let _syncer = tidb_domain_infosync::info_syncer::enter(store.info_syncer());
+        store.load_needed_histograms().unwrap();
+    };
+    assert_eq!(status(&mut sa), "allEvicted");
+    assert_eq!(status(&mut sb), "allEvicted");
+    assert!(!queued(&a) && !queued(&b));
+    assert_eq!(row_text(sa.run("select v from t where v = 2")), [["2"]]);
+    assert!(queued(&a));
+    assert!(!queued(&b));
+    drain(&b);
+    assert!(queued(&a), "B drained A's request");
+    assert_eq!(status(&mut sb), "allEvicted");
+    drain(&a);
+    assert!(!queued(&a));
+    assert_eq!(status(&mut sa), "allLoaded");
+    assert_eq!(status(&mut sb), "allEvicted");
+}
+
 /// Go broadcasts ANALYZE's flush and the CLUSTER statistics and binding
 /// statements to every TiDB. A node that serves several keyspaces runs each
 /// one itself, in the statement's own keyspace (design §6.8), and the
