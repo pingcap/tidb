@@ -233,9 +233,13 @@ pub fn enforce_property_in(
     let child = task
         .plan()
         .ok_or_else(|| PlanError::internal("EnforceProperty: the task has no plan to sort"))?;
-    let mut base = BasePhysicalPlan::new(allocator, "Sort", child.query_block_offset());
-    base.base.set_stats_shared(child.stats_shared().cloned());
-    base.set_children_req_props(vec![Some(sort_req_prop)]);
+    let base = BasePhysicalPlan::init(
+        allocator,
+        "Sort",
+        child.query_block_offset(),
+        child.stats_shared().cloned(),
+        vec![Some(sort_req_prop)],
+    );
     let by_items = prop
         .sort_items
         .iter()

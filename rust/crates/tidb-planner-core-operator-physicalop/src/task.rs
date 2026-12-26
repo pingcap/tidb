@@ -745,12 +745,13 @@ impl CopTask {
             &table_plan,
             PhysicalPlan::HashAgg(_) | PhysicalPlan::StreamAgg(_)
         );
-        let mut base = crate::BasePhysicalPlan::new(
+        let mut base = crate::BasePhysicalPlan::init(
             allocator,
             "IndexLookUp",
             table_plan.query_block_offset(),
+            table_plan.stats_shared().cloned(),
+            Vec::new(),
         );
-        base.base.set_stats_shared(table_plan.stats_shared().cloned());
         base.base.set_schema_shared(table_plan.schema_shared().cloned());
         let mut index_look_up_push_down = if self.index_lookup_push_down_by
             == tidb_planner_util::path::IndexLookUpPushDownByType::None
@@ -936,6 +937,7 @@ impl CopTask {
         self.convert_expanded_to_root_task(allocator, evaluate)
     }
 
+    /// Projects `plan`'s rows back to the columns the cop task started with.
     fn project_origin_schema(
         plan: PhysicalPlan,
         schema: Option<tidb_expr::schema::Schema>,
@@ -944,22 +946,7 @@ impl CopTask {
         let schema = schema.ok_or_else(|| {
             PlanError::internal("NeedExtraProj requires the cop task's OriginSchema")
         })?;
-        let mut base = crate::BasePhysicalPlan::new(
-            allocator,
-            "Projection",
-            plan.query_block_offset(),
-        );
-        base.base.set_stats_shared(plan.stats_shared().cloned());
-        base.base.set_schema(Some(schema.clone()));
-        base.set_children(vec![plan]);
-        Ok(PhysicalPlan::Projection(
-            crate::PlanBox::new(crate::PhysicalProjection {
-                base,
-                exprs: schema.columns.into_iter().map(Expression::Column).collect(),
-                calculate_no_delay: false,
-                avoid_column_evaluator: false,
-            }),
-        ))
+        Ok(PhysicalPlan::Projection(crate::PlanBox::new(crate::PhysicalProjection::of_columns(plan, schema, allocator))))
     }
 
     fn convert_expanded_to_root_task(
@@ -1068,12 +1055,13 @@ impl CopTask {
             // index plan in a PhysicalIndexReader carrying its stats, at its
             // query-block offset. The reader reuses the pushed plan's id —
             // the same named narrowing as the table branch.
-            let mut base = crate::BasePhysicalPlan::new(
+            let mut base = crate::BasePhysicalPlan::init(
                 allocator,
                 "IndexReader",
                 index_plan.query_block_offset(),
+                index_plan.stats_shared().cloned(),
+                Vec::new(),
             );
-            base.base.set_stats_shared(index_plan.stats_shared().cloned());
             // Go PhysicalIndexReader.SetSchema keeps aggregate/projection
             // output, otherwise it exposes the scan's DataSourceSchema.
             // Other unary pushed operators retain the leaf datasource output.
@@ -1191,12 +1179,13 @@ impl CopTask {
         ) {
             crate::set_mpp_or_batch_cop_for_table_scan(&mut table_plan);
         }
-        let mut base = crate::BasePhysicalPlan::new(
+        let mut base = crate::BasePhysicalPlan::init(
             allocator,
             "TableReader",
             table_plan.query_block_offset(),
+            table_plan.stats_shared().cloned(),
+            Vec::new(),
         );
-        base.base.set_stats_shared(table_plan.stats_shared().cloned());
         base.base.set_schema_shared(table_plan.schema_shared().cloned());
         let reader = PhysicalPlan::TableReader(crate::PlanBox::new(crate::PhysicalTableReader {
             base,
@@ -1272,6 +1261,14 @@ impl Task {
     #[must_use]
     pub fn invalid_task() -> Task {
         Task::Root(RootTask::default())
+    }
+
+    /// A root task that is `plan` (Go `&RootTask{}` + `SetPlan`).
+    #[must_use]
+    pub fn root(plan: PhysicalPlan) -> Task {
+        let mut root = RootTask::default();
+        root.set_plan(plan);
+        Task::Root(root)
     }
 
     /// Go `Count()`.

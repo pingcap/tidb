@@ -162,16 +162,8 @@ fn inject_proj_below_union(
             if !need_change {
                 return ch;
             }
-            let mut base = BasePhysicalPlan::new(ctx.plan_ids, tidb_planner_core_operator_logicalop::LogicalProjection::TYPE, 0);
-            base.base.set_stats_shared(ch.stats_shared().cloned());
-            base.base.set_schema(Some(union_schema.clone()));
-            base.set_children(vec![ch]);
-            PhysicalPlan::Projection(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalProjection {
-                base,
-                exprs,
-                calculate_no_delay: false,
-                avoid_column_evaluator: false,
-            }))
+            let projection = PhysicalProjection::over(ch, exprs, union_schema.clone(), 0, ctx.plan_ids);
+            PhysicalPlan::Projection(tidb_planner_core_operator_physicalop::PlanBox::new(projection))
         })
         .collect();
     union_all.base.set_children(children);
@@ -288,12 +280,13 @@ fn inject_proj_below_agg(
     let stats = child
         .stats_shared()
         .map(|stats| stats.scale_by_expect_cnt(child_prop.expected_cnt, ctx.skew_ratio));
-    let mut base = BasePhysicalPlan::new(
+    let mut base = BasePhysicalPlan::init(
         ctx.plan_ids,
         tidb_planner_core_operator_logicalop::LogicalProjection::TYPE,
         block_offset,
+        stats,
+        Vec::new(),
     );
-    base.base.set_stats_shared(stats);
     base.base.set_schema(Some(Schema::new(proj_schema_cols)));
     base.set_children(vec![child]);
     base.set_children_req_props(vec![Some(child_prop)]);

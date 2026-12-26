@@ -20,7 +20,7 @@ use tidb_planner_cardinality::derive_stats::ScaleByExpectCnt;
 use tidb_planner_core_operator_logicalop::DataSource;
 use tidb_planner_core_operator_physicalop::enforce::get_expr_ctx;
 use tidb_planner_core_operator_physicalop::range_rebuild::{IndexRangeRebuild, PointRangeRebuild};
-use tidb_planner_core_operator_physicalop::task::{expand_virtual_column_schema, RootTask, Task};
+use tidb_planner_core_operator_physicalop::task::{expand_virtual_column_schema, Task};
 use tidb_planner_core_operator_physicalop::{
     BasePhysicalPlan, BatchPointGetPlan, PhysicalPlan, PlanBox, PointAccessCols, PointGetPartition, PointGetPlan,
 };
@@ -173,9 +173,7 @@ fn point_get_task(
             ds.base.base.stats_shared().map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, ctx.skew_ratio));
         new_selection(ds, ctx, conditions, stats, point)
     };
-    let mut root = RootTask::default();
-    root.set_plan(plan);
-    Task::Root(root)
+    Task::root(plan)
 }
 
 /// Go `convertToPointGet`.

@@ -701,12 +701,13 @@ fn sink_into_index_merge(
                 .zip(actual.into_iter().flat_map(|schema| &schema.columns))
                 .any(|(left, right)| left.unique_id != right.unique_id);
         if need_projection {
-            let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
+            let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::init(
                 allocator,
                 "Projection",
                 limit.base.base.query_block_offset(),
+                limit.base.base.stats_shared().cloned(),
+                Vec::new(),
             );
-            base.base.set_stats_shared(limit.base.base.stats_shared().cloned());
             base.base.set_schema(output.cloned());
             let exprs = output
                 .into_iter()
@@ -1556,12 +1557,13 @@ pub(crate) fn attach2_task_in(
                 let selection = if conds.len() < selection.conditions.len() {
                     // Go builds a new Selection rather than modifying sel,
                     // which may also be attached to other child tasks.
-                    let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
+                    let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::init(
                         allocator,
                         "Selection",
                         selection.base.base.query_block_offset(),
+                        selection.base.base.stats_shared().cloned(),
+                        Vec::new(),
                     );
-                    base.base.set_stats_shared(selection.base.base.stats_shared().cloned());
                     base.base.set_schema_shared(selection.base.base.schema_shared().cloned());
                     tidb_planner_core_operator_physicalop::PhysicalSelection {
                         base,
@@ -1890,9 +1892,7 @@ pub(crate) fn attach2_task_in(
                 children.push(child);
             }
             plan.base_mut().set_children(children);
-            let mut root = RootTask::default();
-            root.set_plan(plan);
-            Ok(Task::Root(root))
+            Ok(Task::root(plan))
         }
         // `attach2Task4PhysicalApply` (`task.go:127`): convert both children
         // to root, wire them in, build the join schema
@@ -5242,20 +5242,6 @@ fn negotiate_mpp_join_key_type(
     (common, left_convert, right_convert)
 }
 
-/// Go `getProj`: an identity projection over `plan`.
-fn identity_projection(plan: PhysicalPlan, allocator: &tidb_planner_core_base::PlanIdAllocator) -> tidb_planner_core_operator_physicalop::PhysicalProjection {
-    let schema = plan.schema().cloned().unwrap_or_default();
-    let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(allocator, "Projection", plan.query_block_offset());
-    base.base.set_stats_shared(plan.stats_shared().cloned());
-    base.base.set_schema(Some(schema.clone()));
-    base.set_children(vec![plan]);
-    tidb_planner_core_operator_physicalop::PhysicalProjection {
-        base,
-        exprs: schema.columns.into_iter().map(Expression::Column).collect(),
-        ..Default::default()
-    }
-}
-
 /// Go `convertPartitionKeysIfNeed4PhysicalHashJoin`: where a shuffle join's
 /// partition keys differ in type, cast them in a projection below a new
 /// hash exchange on that side.
@@ -5293,7 +5279,10 @@ fn convert_mpp_join_partition_keys_if_need(
                 plan = below.clone();
             }
         }
-        let mut projection = identity_projection(plan, allocator);
+        // Go `getProj`.
+        let schema = plan.schema().cloned().unwrap_or_default();
+        let mut projection =
+            tidb_planner_core_operator_physicalop::PhysicalProjection::of_columns(plan, schema, allocator);
         let mut partition_keys = Vec::with_capacity(keys.len());
         for (key, cast) in keys.into_iter().zip(&casts) {
             let target = if side == 0 { &cast.0 } else { &cast.1 };

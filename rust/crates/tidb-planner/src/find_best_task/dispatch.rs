@@ -1804,16 +1804,14 @@ fn exhaust_physical_plans(
             for _ in 0..hash_joins_built {
                 ctx.allocator.alloc();
             }
-            let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
+            let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::init(
                 ctx.allocator,
                 tidb_planner_core_operator_logicalop::LogicalApply::TYPE,
                 op.base().base.query_block_offset(),
-            );
-            base.base.set_stats_shared(
                 stats.map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, ctx.skew_ratio)),
+                vec![Some(outer_prop), Some(inner_prop)],
             );
             base.base.set_schema_shared(op.base().base.schema_shared().cloned());
-            base.set_children_req_props(vec![Some(outer_prop), Some(inner_prop)]);
             let apply = tidb_planner_core_operator_physicalop::PhysicalApply {
                 hash_join: tidb_planner_core_operator_physicalop::PhysicalHashJoin {
                     runtime_filter_list: Vec::new(),
@@ -2368,13 +2366,13 @@ fn find_best_task_4_logical_mem_table(
         return Ok(Task::invalid_task());
     }
 
-    let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
+    let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::init(
         ctx.allocator,
         tidb_planner_core_operator_logicalop::LogicalMemTable::TYPE,
         mem_table.base.base.query_block_offset(),
+        mem_table.base.base.stats_shared().cloned(),
+        Vec::new(),
     );
-    base.base
-        .set_stats_shared(mem_table.base.base.stats_shared().cloned());
     base.base.set_schema_shared(mem_table.base.base.schema_shared().cloned());
     // Go's `buildMemTable` preserves the logical source's output names on the
     // physical scan. The result-field adapter uses these names for wildcard
@@ -2390,9 +2388,7 @@ fn find_best_task_4_logical_mem_table(
         query_time_range: mem_table.query_time_range.clone(),
         extractor: mem_table.extractor.clone(),
     }));
-    let mut root = tidb_planner_core_operator_physicalop::task::RootTask::default();
-    root.set_plan(physical);
-    Ok(Task::Root(root))
+    Ok(Task::root(physical))
 }
 
 /// Go `tryToGetDualTask` (`find_best_task.go:749`): a pushed-down constant
@@ -2429,17 +2425,16 @@ pub(super) fn try_to_get_dual_task(
 /// converting the selected access path into a scan.  Keep the same shape for
 /// both constant-false predicates and ranger-proven empty ranges.
 pub(super) fn empty_range_dual_task(ds: &tidb_planner_core_operator_logicalop::DataSource, ctx: &DispatchContext<'_>) -> Task {
-    let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
+    let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::init(
         ctx.allocator,
         tidb_planner_core_operator_logicalop::LogicalTableDual::TYPE,
         ds.base.base.query_block_offset(),
+        ds.base.base.stats_shared().cloned(),
+        Vec::new(),
     );
-    base.base.set_stats_shared(ds.base.base.stats_shared().cloned());
     base.base.set_schema_shared(ds.base.base.schema_shared().cloned());
     let dual = PhysicalPlan::TableDual(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableDual { base, row_count: 0 }));
-    let mut root = tidb_planner_core_operator_physicalop::task::RootTask::default();
-    root.set_plan(dual);
-    Task::Root(root)
+    Task::root(dual)
 }
 
 /// Go's `[]*util.ByItems` built from a property's sort items.
