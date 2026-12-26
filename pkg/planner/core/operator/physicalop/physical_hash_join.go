@@ -97,6 +97,12 @@ type PhysicalHashJoin struct {
 	// use the outer table to build a hash table when the outer table is smaller.
 	UseOuterToBuild bool
 
+	// KeepProbeOrder makes the join deliver its rows in probe-side order, letting an
+	// ORDER BY be served by an ordered probe child instead of a Sort above the join. The
+	// executor probes in parallel and emits the results in probe-chunk order. Only ever set for hash join
+	// v2 and only when the build side is the inner side; see canKeepProbeOrder.
+	KeepProbeOrder bool
+
 	// on which store the join executes.
 	StoreTp        kv.StoreType
 	MppShuffleJoin bool
@@ -195,6 +201,7 @@ func (p *PhysicalHashJoin) Clone(newCtx base.PlanContext) (base.PhysicalPlan, er
 	cloned.BasePhysicalJoin = *base
 	cloned.Concurrency = p.Concurrency
 	cloned.UseOuterToBuild = p.UseOuterToBuild
+	cloned.KeepProbeOrder = p.KeepProbeOrder
 	for _, c := range p.EqualConditions {
 		cloned.EqualConditions = append(cloned.EqualConditions, c.Clone().(*expression.ScalarFunction))
 	}
@@ -295,6 +302,9 @@ func (p *PhysicalHashJoin) explainInfo(normalized bool) string {
 	if p.TiFlashFineGrainedShuffleStreamCount > 0 {
 		fmt.Fprintf(buffer, ", stream_count: %d", p.TiFlashFineGrainedShuffleStreamCount)
 	}
+	if p.KeepProbeOrder {
+		buffer.WriteString(", keep probe order:true")
+	}
 
 	// for runtime filter
 	if len(p.runtimeFilterList) > 0 {
@@ -356,7 +366,7 @@ func (p *PhysicalHashJoin) MemoryUsage() (sum int64) {
 		return
 	}
 
-	sum = p.BasePhysicalJoin.MemoryUsage() + size.SizeOfUint + size.SizeOfSlice + size.SizeOfBool*2 + size.SizeOfUint8
+	sum = p.BasePhysicalJoin.MemoryUsage() + size.SizeOfUint + size.SizeOfSlice + size.SizeOfBool*3 + size.SizeOfUint8
 
 	for _, expr := range p.EqualConditions {
 		sum += expr.MemoryUsage()

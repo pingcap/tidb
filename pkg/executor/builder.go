@@ -2125,7 +2125,38 @@ func (b *executorBuilder) buildHashJoinV2(v *physicalop.PhysicalHashJoin) exec.E
 	if b.err != nil {
 		return nil
 	}
+	if v.KeepProbeOrder {
+		probeExec := leftExec
+		if v.InnerChildIdx == 0 {
+			probeExec = rightExec
+		}
+		limitOrderedProbeLookupBatch(probeExec, b.sctx.GetSessionVars().MaxChunkSize)
+	}
 	return b.buildHashJoinV2FromChildExecs(leftExec, rightExec, v)
+}
+
+// limitOrderedProbeLookupBatch caps the lookup batch of an index lookup that feeds the
+// probe side of an order-preserving hash join. Such a join reads only a part of its probe
+// side, while the index lookup reads ahead on its own: its index worker keeps scanning
+// and its table workers fetch whole batches, whether or not the join asks for them. With
+// the default batch of tidb_index_lookup_size handles, the rows looked up but never used
+// can cost far more than the join saves. One chunk of handles for each batch bounds that.
+func limitOrderedProbeLookupBatch(probeExec exec.Executor, maxChunkSize int) {
+	for {
+		switch x := probeExec.(type) {
+		case *ProjectionExec:
+			children := x.AllChildren()
+			if len(children) != 1 {
+				return
+			}
+			probeExec = children[0]
+		case *IndexLookUpExecutor:
+			x.indexLookupSize = min(x.indexLookupSize, maxChunkSize)
+			return
+		default:
+			return
+		}
+	}
 }
 
 func (b *executorBuilder) buildHashJoinV2FromChildExecs(leftExec, rightExec exec.Executor, v *physicalop.PhysicalHashJoin) *join.HashJoinV2Exec {
@@ -2165,6 +2196,7 @@ func (b *executorBuilder) buildHashJoinV2FromChildExecs(leftExec, rightExec exec
 	} else if v.InnerChildIdx == 0 && !v.UseOuterToBuild {
 		e.HashJoinCtxV2.RightAsBuildSide = false
 	}
+	e.HashJoinCtxV2.KeepProbeOrder = v.KeepProbeOrder
 
 	lhsTypes, rhsTypes := exec.RetTypes(leftExec), exec.RetTypes(rightExec)
 	joinedTypes := make([]*types.FieldType, 0, len(lhsTypes)+len(rhsTypes))
@@ -2291,7 +2323,10 @@ func (b *executorBuilder) buildHashJoinV2FromChildExecs(leftExec, rightExec exec
 }
 
 func (b *executorBuilder) buildHashJoin(v *physicalop.PhysicalHashJoin) exec.Executor {
-	if b.sctx.GetSessionVars().UseHashJoinV2 && joinversion.IsHashJoinV2Supported() && v.CanUseHashJoinV2() {
+	// A plan that keeps the probe order has no Sort or TopN above the join and only hash
+	// join v2 returns rows in that order, so it must run on v2 even if the session switched
+	// to the legacy version after the plan was built and cached.
+	if (b.sctx.GetSessionVars().UseHashJoinV2 || v.KeepProbeOrder) && joinversion.IsHashJoinV2Supported() && v.CanUseHashJoinV2() {
 		return b.buildHashJoinV2(v)
 	}
 	leftExec := b.build(v.Children()[0])
