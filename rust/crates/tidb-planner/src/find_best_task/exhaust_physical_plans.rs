@@ -322,8 +322,7 @@ fn construct_ds_2_table_scan_task(
     if probe.keep_order && !ds.partition_definition_ids().is_empty() {
         return None;
     }
-    let mut ts = new_physical_table_scan(ds, ctx);
-    ts.ranges = probe.ranges;
+    let mut ts = new_physical_table_scan(ds, probe.ranges, ctx);
     ts.range_info = probe.range_info;
     ts.keep_order = probe.keep_order;
     ts.desc = probe.desc;
@@ -406,8 +405,15 @@ fn construct_ds_2_index_scan_task(
         return Ok(None);
     };
     let is_single_scan = path.is_single_scan == Some(true);
-    let mut is = new_physical_index_scan(ds, ctx, path, !is_single_scan, None)?;
-    is.ranges = result.core.ranges.clone().into();
+    let mut is = new_physical_index_scan(
+        ds,
+        ctx,
+        path,
+        result.core.ranges.clone().into(),
+        Default::default(),
+        !is_single_scan,
+        None,
+    )?;
     is.range_info = result.range_info.clone();
     is.keep_order = keep_order;
     is.desc = desc;

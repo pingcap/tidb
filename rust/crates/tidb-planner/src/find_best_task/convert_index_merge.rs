@@ -291,7 +291,7 @@ fn build_index_merge_table_scan(
     match_prop: bool,
     ctx: &DispatchContext<'_>,
 ) -> IndexMergeTableSide {
-    let mut ts = new_physical_table_scan(ds, ctx);
+    let mut ts = new_physical_table_scan(ds, Default::default(), ctx);
     ts.handle_cols = index_merge_table_scan_handle_cols(ds, ctx);
     ts.base
         .base

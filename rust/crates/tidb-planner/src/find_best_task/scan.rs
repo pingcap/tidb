@@ -35,6 +35,7 @@ use tidb_planner_core_operator_physicalop::{
 };
 use tidb_planner_property::stats_info::StatsInfo;
 use tidb_planner_util::path::AccessPath;
+use tidb_ranger::types::SharedRanges;
 
 use super::dispatch::{add_selection_condition_for_global_index, data_source_handle_cols, DispatchContext};
 use super::convert_index_merge::{data_source_column_infos, index_scan_schema};
@@ -50,8 +51,14 @@ pub(super) fn table_descriptor(ds: &DataSource, scan_kind: ResolvedTableScanKind
 }
 
 /// `PhysicalTableScan{...}.Init(ds.SCtx(), ds.QueryBlockOffset())` with the
-/// fields every table scan of `ds` takes from it; the caller sets the rest.
-pub(super) fn new_physical_table_scan(ds: &DataSource, ctx: &DispatchContext<'_>) -> PhysicalTableScan {
+/// fields every table scan of `ds` takes from it, over `ranges`; the caller
+/// sets the rest. Every field is written once here: a default to update from
+/// would build lists only to drop them.
+pub(super) fn new_physical_table_scan(
+    ds: &DataSource,
+    ranges: SharedRanges,
+    ctx: &DispatchContext<'_>,
+) -> PhysicalTableScan {
     let mut base = BasePhysicalPlan::new(ctx.allocator, "TableScan", ds.base.base.query_block_offset());
     base.base.set_schema_shared(ds.base.base.schema_shared().cloned());
     PhysicalTableScan {
@@ -73,7 +80,27 @@ pub(super) fn new_physical_table_scan(ds: &DataSource, ctx: &DispatchContext<'_>
         used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
         table_scan_penalty: ds.table_scan_penalty_input(),
         resolved_descriptor: Some(table_descriptor(ds, ResolvedTableScanKind::RowId)),
-        ..PhysicalTableScan::default()
+        ranges,
+        handle_idx: Vec::new(),
+        is_mpp_or_batch_cop: false,
+        keep_order: false,
+        desc: false,
+        skip_scan: false,
+        skip_scan_prefix_column_count: 0,
+        skip_scan_hinted: false,
+        group_by_col_idxs: Vec::new(),
+        grouped_ranges: Vec::new(),
+        by_items: Vec::new(),
+        access_condition: Default::default(),
+        range_info: String::new(),
+        tikv_pushdown: None,
+        plan_part_info: None,
+        filter_condition: Default::default(),
+        late_materialization_filter_condition: Vec::new(),
+        late_materialization_selectivity: 0.0,
+        used_columnar_indexes: Vec::new(),
+        runtime_filter_list: Vec::new(),
+        prop: None,
     }
 }
 
@@ -81,7 +108,7 @@ pub(super) fn new_physical_table_scan(ds: &DataSource, ctx: &DispatchContext<'_>
 /// side finds. Only its `StatsVersion` is known here: `FinishIndexPlan` fills
 /// in the rest.
 pub(super) fn new_lookup_table_scan(ds: &DataSource, ctx: &DispatchContext<'_>) -> PhysicalTableScan {
-    let mut ts = new_physical_table_scan(ds, ctx);
+    let mut ts = new_physical_table_scan(ds, Default::default(), ctx);
     let stats_version = ds.table_stats.as_deref().map_or(0, StatsInfo::stats_version);
     ts.base.base.set_stats(Some(StatsInfo::new(0.0, []).with_stats_version(stats_version)));
     ts
@@ -132,13 +159,15 @@ pub(super) fn append_extra_handle_col(
 }
 
 /// `PhysicalIndexScan{...}.Init(ds.SCtx(), ds.QueryBlockOffset())` over
-/// `path`'s index with `InitSchema` applied; the caller sets the ranges, the
-/// order and the statistics. `data_source_schema` is the narrower schema a
+/// `path`'s index with `InitSchema` applied, reading `ranges`; the caller sets
+/// the order and the statistics. `data_source_schema` is the narrower schema a
 /// covered partial index reads (`notNullIndexReaderSchema`).
 pub(super) fn new_physical_index_scan(
     ds: &DataSource,
     ctx: &DispatchContext<'_>,
     path: &AccessPath,
+    ranges: SharedRanges,
+    access_condition: SharedConditions,
     is_double_read: bool,
     data_source_schema: Option<Schema>,
 ) -> Result<PhysicalIndexScan, PlanError> {
@@ -152,7 +181,7 @@ pub(super) fn new_physical_index_scan(
     let (idx_cols, idx_col_lens) = path.idx_cols.iter().cloned().unzip();
     let (index_id, index_name) = {
         let info = index.read();
-        (info.id, info.name.original().to_owned())
+        (info.id, info.name.original_name())
     };
     Ok(PhysicalIndexScan {
         base,
@@ -178,7 +207,21 @@ pub(super) fn new_physical_index_scan(
         pk_is_handle_col: ds.pk_is_handle().then(|| ds.handle_cols.first().cloned()).flatten(),
         is_temporary: ds.is_temporary(),
         used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
-        ..PhysicalIndexScan::default()
+        ranges,
+        access_condition,
+        keep_order: false,
+        desc: false,
+        skip_scan: false,
+        skip_scan_prefix_column_count: 0,
+        skip_scan_hinted: false,
+        group_by_col_idxs: Vec::new(),
+        nulls_high_col_idxs: Vec::new(),
+        grouped_ranges: Vec::new(),
+        by_items: Vec::new(),
+        range_info: String::new(),
+        covering_ranges: Vec::new(),
+        tikv_pushdown: None,
+        prop: None,
     })
 }
 

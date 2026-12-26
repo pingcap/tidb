@@ -3061,7 +3061,7 @@ pub struct PhysicalIndexScan {
     /// Go `Index.ID`.
     pub index_id: i64,
     /// Go `Index.Name.O`, for explain identity.
-    pub index_name: String,
+    pub index_name: tidb_ast::Name,
     /// Go `KeepOrder`.
     pub keep_order: bool,
     /// Go `Desc`.

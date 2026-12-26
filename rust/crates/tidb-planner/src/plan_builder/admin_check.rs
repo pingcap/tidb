@@ -256,7 +256,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             columns: idx_col_infos.clone(),
             index: Some(idx.clone()),
             index_id: idx_info.id,
-            index_name: idx_info.name.original().to_owned(),
+            index_name: idx_info.name.original().into(),
             idx_cols,
             idx_col_lens,
             data_source_schema: Some(Box::new(idx_col_schema.clone())),

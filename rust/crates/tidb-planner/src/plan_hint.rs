@@ -264,7 +264,7 @@ impl HintContext<'_> {
                 db: scan.db_name.to_string(),
                 table: self.table_display_name(scan.physical_table_id, scan.table_as_name.as_deref())?,
                 keep_order: scan.keep_order,
-                index_name: Some(scan.index_name.clone()),
+                index_name: Some(scan.index_name.to_string()),
                 table_id: scan.physical_table_id,
             }),
             _ => None,

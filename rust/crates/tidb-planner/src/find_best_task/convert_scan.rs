@@ -94,10 +94,9 @@ pub(super) fn get_original_physical_table_scan(
     is_match_prop: bool,
     ctx: &DispatchContext<'_>,
 ) -> (PhysicalTableScan, f64) {
-    let mut ts = new_physical_table_scan(ds, ctx);
+    let mut ts = new_physical_table_scan(ds, path.ranges.clone(), ctx);
     // Go `getPossibleAccessPaths`: TiDB serves a cluster table.
     ts.store_type = if ds.is_cluster_table { StoreType::TiDb } else { path.store_type };
-    ts.ranges = path.ranges.clone();
     ts.access_condition = path.access_conds.clone();
     ts.filter_condition = path.table_filters.clone();
     ts.prop = Some(Box::new(prop.clone()));
@@ -143,9 +142,15 @@ pub(super) fn get_original_physical_index_scan(
     data_source_schema: Option<Schema>,
     ctx: &DispatchContext<'_>,
 ) -> Result<PhysicalIndexScan, PlanError> {
-    let mut is = new_physical_index_scan(ds, ctx, path, !is_single_scan, data_source_schema)?;
-    is.ranges = path.ranges.clone();
-    is.access_condition = path.access_conds.clone();
+    let mut is = new_physical_index_scan(
+        ds,
+        ctx,
+        path,
+        path.ranges.clone(),
+        path.access_conds.clone(),
+        !is_single_scan,
+        data_source_schema,
+    )?;
     is.prop = Some(Box::new(prop.clone()));
     let table_stats = ds.table_stats.as_ref().or_else(|| ds.base.base.stats_shared());
     let table_rows = table_stats.map_or(0.0, |stats| stats.row_count());

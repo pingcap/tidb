@@ -946,7 +946,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         table_name: &str,
         as_name: Option<&str>,
     ) -> Result<Option<LogicalPlan>, PlanError> {
-        let lower = go_to_lower(table_name);
+        let lower = tidb_ast::lower_name(table_name);
         for index in (0..self.outer_ctes.len()).rev() {
             if self.outer_ctes[index].name != lower {
                 continue;

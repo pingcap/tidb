@@ -237,7 +237,7 @@ pub fn set_preferred_join_type_and_order(
             .into_iter()
             .flatten()
             .map(|alias| tidb_hint::HintedTable {
-                database_name: hints.alias_database(alias),
+                database_name: hints.alias_database(alias).to_owned(),
                 table_name: alias.table_name.clone(),
                 select_offset: alias.select_offset,
                 ..tidb_hint::HintedTable::default()
