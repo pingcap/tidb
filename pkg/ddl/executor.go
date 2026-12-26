@@ -3547,10 +3547,13 @@ func (e *executor) DropTablePartition(ctx sessionctx.Context, ident ast.Ident, s
 }
 
 func checkFieldTypeCompatible(ft *types.FieldType, other *types.FieldType) bool {
-	// Integer display widths may differ. A BIT length must match for either
-	// validation mode, even when both lengths fit in the same number of bytes.
+	// Integer display widths may differ. A BIT length and a DECIMAL precision
+	// must match for either validation mode: both affect the stored encoding
+	// (DECIMAL index keys carry precision/frac metadata), even though neither
+	// type has variable storage length.
 	lengthCompatible := ft.GetFlen() == other.GetFlen() ||
-		(ft.GetType() != mysql.TypeBit && ft.StorageLength() != types.VarStorageLen)
+		(ft.GetType() != mysql.TypeBit && ft.GetType() != mysql.TypeNewDecimal &&
+			ft.StorageLength() != types.VarStorageLen)
 	partialEqual := ft.GetType() == other.GetType() &&
 		ft.GetGeometryType() == other.GetGeometryType() &&
 		ft.GetDecimal() == other.GetDecimal() &&
