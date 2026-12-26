@@ -10,8 +10,9 @@ derived from it (`X = metrics.Family.WithLabelValues(...)`).
 
 A Rust family is a static whose definition holds the same full name. It is
 recorded when product code uses the static, or one derived from it, outside
-the definitions and outside the `init_dashboard_series` /
-`histogram_definitions` helpers that only shape the exposition.
+the definitions, outside the `init_dashboard_series` /
+`histogram_definitions` helpers that only shape the exposition, and in more
+than a statement that registers it or creates one of its series.
 
 `docs/parity/go-metric.tsv` lists the accepted gaps, each with its reason.
 The list only shrinks: a new gap fails, and so does an entry that is gone. A
@@ -154,6 +155,13 @@ SHAPE_ONLY = re.compile(r"\nfn (?:init_dashboard_series|histogram_definitions|fa
                         r"\npub(?:\([^)]*\))? fn (?:init_dashboard_series|histogram_definitions|family_catalog)\b")
 
 
+# Creating or registering a series shows it, at 0; it records nothing.
+SHOWN_ONLY = re.compile(
+    r"LazyLock::force\([^)]*\)|\bBox::new\([\w:&*]*\.clone\(\)\)|\bregister\([^;{}]*?\);|"
+    r"\blet _ =\s*[\w:]+\s*\.with_label_values\([^;]*?\]\s*\)\s*;|"
+    r"(?m:^)\s*[\w:]+\s*\.with_label_values\([^;]*?\]\s*\)\s*;")
+
+
 def rust_recorded(go):
     """The families of `go` Rust defines, those it records, and those defined more often than Go does."""
     # A Rust definition spells the full name, or the Name beside a subsystem.
@@ -206,6 +214,7 @@ def rust_recorded(go):
     used = set()
     for text in texts.values():
         text = re.sub(r"(?m)^\s*(?:pub(?:\([^)]*\))? )?use [^;]*;", "", text)
+        text = SHOWN_ONLY.sub("", text)
         used.update(re.findall(r"\b[A-Z][A-Z0-9_]{2,}\b", text))
 
     def live(static, seen):

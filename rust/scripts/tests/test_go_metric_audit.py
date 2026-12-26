@@ -93,6 +93,13 @@ class Audit(unittest.TestCase):
         self.assertEqual(self.rust(family + child), ({"tidb_s_family"}, set(), {}))
         self.assertEqual(self.rust(family + child, "fn f() {\n    CHILD.inc();\n}\n"), ({"tidb_s_family"}, {"tidb_s_family"}, {}))
 
+    def test_a_series_only_shown_at_startup_is_not_recorded(self):
+        family = DEFINE.format(static="FAMILY", name="tidb_s_family") + DEFINE.format(static="DIRECT", name="tidb_s_direct")
+        shown = ('fn init() {\n    LazyLock::force(&DIRECT);\n    registry.register(Box::new(DIRECT.clone()));\n'
+                 '    let _ = FAMILY.with_label_values(&["a"]);\n}\n')
+        self.assertEqual(self.rust(family, shown)[1], set())
+        self.assertEqual(self.rust(family, shown + 'fn f() {\n    FAMILY.with_label_values(&["a"]).inc();\n}\n')[1], {"tidb_s_family"})
+
     def test_a_family_defined_twice_is_reported(self):
         one, two = (DEFINE.format(static=name, name="tidb_s_direct") for name in ("DIRECT", "AGAIN"))
         self.assertEqual(self.rust(one, two)[2], {"tidb_s_direct": ["c0/src/lib.rs:DIRECT", "c1/src/lib.rs:AGAIN"]})
