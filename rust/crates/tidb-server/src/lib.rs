@@ -101,6 +101,7 @@ pub(crate) use tidb_session::domain::session_api;
 mod cluster_boot;
 pub use cluster_boot::{realtikv_test_stack, run_cluster_session_node};
 pub use cluster_stack::ClusterStack;
+mod session_node;
 mod unistore_run;
 mod node_status;
 mod domain_wire_tests;

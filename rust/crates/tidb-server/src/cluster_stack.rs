@@ -404,7 +404,6 @@ pub fn cluster_session_stack(
         Arc::clone(&ddl_session_pool) as _,
     );
     factory.start_ru_stats_writer(
-        authority.tikv_store().clone(),
         Arc::new(authority.transaction_opener()),
         TRANSACTION_RPC_TIMEOUT,
     );

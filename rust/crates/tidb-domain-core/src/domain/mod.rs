@@ -1606,17 +1606,17 @@ impl Domain {
     /// over the store's PD client.
     pub fn start_ru_stats_writer<S>(
         self: &Arc<Self>,
-        pd: tidb_kv::driver::tikv_store::TikvStore,
         opener: Arc<tidb_store_driver_txn::transaction::TikvStorage<S>>,
         timeout: Duration,
     ) where
-        S: tidb_store_driver_txn::transaction::StoreClient + 'static,
+        S: tidb_store_driver_txn::transaction::StoreClient
+            + tikv_client::pd_resource_group::controller::ResourceGroupProvider
+            + 'static,
     {
         if self.ru_stats_writer.get().is_some() {
             return;
         }
         let deps = ru_stats_writer::ClusterRuStatsDeps::new(
-            pd,
             opener,
             self.advanced_sys_session_pool(),
             timeout,

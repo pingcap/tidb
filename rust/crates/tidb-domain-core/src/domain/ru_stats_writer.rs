@@ -14,11 +14,9 @@
 
 //! Go `Domain.requestUnitsWriterLoop` on this node.
 //!
-//! `tidb_domain::ru_stats` has long carried Go's writer -- the daily totals,
-//! the probe, the GC -- but nothing ran it, so a live server never wrote
-//! `mysql.request_unit_by_group`. This is the half it was missing: the
-//! production [`RuStatsDeps`] over PD, meta and the domain's internal-session
-//! pool, and the owner-gated worker that drives Go's loop.
+//! `tidb_domain::ru_stats` is Go's writer: the daily totals, the probe, the
+//! GC. This is the production [`RuStatsDeps`] over PD, meta and the domain's
+//! internal-session pool, and the owner-gated worker that drives Go's loop.
 //!
 //! Each dependency is the one Go's writer reaches through `*Domain`
 //! (`pkg/domain/ru_stats.go:45-60`): `RMClient` is the PD ResourceManager,
@@ -33,6 +31,8 @@ use tidb_domain::ru_stats::{
     ResourceGroupInfo, ResourceGroupWithRuStats, RuStatsDeps, RuStatsError, RuStatsWriter,
 };
 use tidb_store_driver_txn::meta_txn::{MetaTxnError, MetaTxnStorage};
+use tikv_client::pd_resource_group::controller::ResourceGroupProvider;
+use tikv_client::pd_resource_manager::with_ru_stats;
 use tidb_meta::transaction::{Consumption, Mutator, RuStats};
 use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 use tidb_kv::{
@@ -48,9 +48,8 @@ struct InternalTxnOthers;
 
 /// The production dependencies of Go's RU statistics writer.
 pub(super) struct ClusterRuStatsDeps<S: StoreClient> {
-    /// The store whose PD client reads the resource manager, within the
+    /// The store, whose PD client reads the resource manager within the
     /// store's keyspace (Go `store.GetPDClient()`).
-    pd: tidb_kv::driver::tikv_store::TikvStore,
     opener: Arc<TikvStorage<S>>,
     pool: Arc<crate::sys_session::DomainSysSessionPool>,
     timeout: Duration,
@@ -61,13 +60,11 @@ where
     S: StoreClient,
 {
     pub(super) fn new(
-        pd: tidb_kv::driver::tikv_store::TikvStore,
         opener: Arc<TikvStorage<S>>,
         pool: Arc<crate::sys_session::DomainSysSessionPool>,
         timeout: Duration,
     ) -> Self {
         Self {
-            pd,
             opener,
             pool,
             timeout,
@@ -120,15 +117,17 @@ where
 
 impl<S> RuStatsDeps for ClusterRuStatsDeps<S>
 where
-    S: StoreClient,
+    S: StoreClient + ResourceGroupProvider,
 {
     fn list_resource_groups_with_ru_stats(
         &self,
     ) -> Result<Vec<ResourceGroupWithRuStats>, RuStatsError> {
-        let pd = self.pd.store().pd_client();
-        let groups = self
-            .pd
-            .block_on(async move { pd.list_resource_groups(true).await })
+        let store = self.opener.store();
+        let pd = store.store().pd_client();
+        let groups = store
+            .block_on(async move {
+                ResourceGroupProvider::list_resource_groups(&*pd, &[with_ru_stats]).await
+            })
             .map_err(|error| RuStatsError::Other(error.to_string()))?;
         Ok(groups
             .into_iter()

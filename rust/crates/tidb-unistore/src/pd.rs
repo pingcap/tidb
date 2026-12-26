@@ -27,15 +27,16 @@
 //!
 //! # Narrowings, by name
 //!
-//! * Global config, member listing, service discovery, resource groups and
-//!   meta storage: client-rust's PD trait has no such calls.
+//! * Global config, member listing, service discovery, meta storage, and
+//!   resource groups other than their list, which nothing asks of it (the
+//!   controller's provider is `embedded_resource_groups`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use tikv_client::proto::keyspacepb::{self, keyspace_meta, KeyspaceMeta};
-use tikv_client::proto::{metapb, pdpb};
+use tikv_client::proto::{metapb, pdpb, resource_manager as rmpb};
 use tikv_client::{
     Error, RegionId, RegionScanOptions, RegionWithLeader, Result, RetryClientTrait, StoreId,
     Timestamp,
@@ -528,6 +529,14 @@ impl RetryClientTrait for PdClient {
     }
 
     /// Go `LoadKeyspace`.
+    async fn list_resource_groups(
+        self: Arc<Self>,
+        _keyspace_id: u32,
+        _with_ru_stats: bool,
+    ) -> Result<Vec<rmpb::ResourceGroup>> {
+        tidb_domain_infosync::resource_manager_client::list_resource_groups().map_err(Error::StringError)
+    }
+
     async fn load_keyspace(&self, keyspace: &str) -> Result<keyspacepb::KeyspaceMeta> {
         self.keyspaces
             .load_keyspace(keyspace)
