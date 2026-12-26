@@ -294,6 +294,9 @@ func TestMemberTableAndDropGroup(t *testing.T) {
 			require.NoError(t, err)
 			// The job was submitted for the first group.
 			args.TableInfo.Affinity.GroupID = group.ID
+			job.FillArgs(args)
+			_, err = job.Encode(true)
+			require.NoError(t, err)
 		})
 	})
 	e.tk.MustGetErrCode(createTable, errno.ErrAffinityTableGroupNotExists)
@@ -323,6 +326,9 @@ func TestMemberTableOwnerChecks(t *testing.T) {
 			args, err := model.GetCreateTableArgs(job)
 			require.NoError(t, err)
 			tc.change(args.TableInfo.Partition.Definitions)
+			job.FillArgs(args)
+			_, err = job.Encode(true)
+			require.NoError(t, err)
 		})
 		require.ErrorContains(t, e.tk.ExecToErr(createTable), "[ddl:8204]", tc.name)
 		require.Equal(t, model.JobStateCancelled, e.lastJob().State, tc.name)
