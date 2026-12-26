@@ -36,6 +36,7 @@ import (
 	"github.com/pingcap/tidb/pkg/server/internal/packetio"
 	"github.com/pingcap/tidb/pkg/server/internal/testutil"
 	"github.com/pingcap/tidb/pkg/server/internal/util"
+	"github.com/pingcap/tidb/pkg/session/sessionapi"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
@@ -116,6 +117,29 @@ func TestIssue46197(t *testing.T) {
 	// clean up
 	path := testdata.ConvertRowsToStrings(tk.MustQuery("select @@tidb_last_plan_replayer_token").Rows())
 	require.NoError(t, storage.DeleteFile(ctx, filepath.Join(replayer.GetPlanReplayerDirName(), path[0])))
+}
+
+type processListSession struct {
+	sessionapi.Session
+	show func() *sessmgr.ProcessInfo
+}
+
+func (s *processListSession) ShowProcess() *sessmgr.ProcessInfo {
+	return s.show()
+}
+
+func TestGetUserProcessList(t *testing.T) {
+	cc := &clientConn{}
+	server := &Server{clients: map[uint64]*clientConn{1: cc}}
+	info := &sessmgr.ProcessInfo{ID: 1}
+	cc.SetCtx(&TiDBContext{Session: &processListSession{show: func() *sessmgr.ProcessInfo {
+		// Publishing a plan can require compression. Connection registration
+		// and removal must still be able to take the write lock.
+		require.True(t, server.rwlock.TryLock())
+		server.rwlock.Unlock()
+		return info
+	}}})
+	require.Same(t, info, server.ShowProcessList()[info.ID])
 }
 
 func TestGetConAttrs(t *testing.T) {

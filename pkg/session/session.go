@@ -1084,11 +1084,16 @@ func (s *session) RollbackTxn(ctx context.Context) {
 		)
 	}
 
-	s.setLastTxnInfoBeforeTxnEnd()
+	// A forced close can overlap statement finalization. Leave the last
+	// transaction info and its cache to the statement owner in that case.
+	closing := ctx.Value(inCloseSession{}) != nil
+	if !closing {
+		s.setLastTxnInfoBeforeTxnEnd()
+	}
 	if s.txn.Valid() {
 		terror.Log(s.txn.Rollback())
 	}
-	if ctx.Value(inCloseSession{}) == nil {
+	if !closing {
 		s.cleanRetryInfo()
 	}
 	s.txn.changeToInvalid()

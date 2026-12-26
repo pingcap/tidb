@@ -38,6 +38,10 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
+	plannercore "github.com/pingcap/tidb/pkg/planner/core"
+	"github.com/pingcap/tidb/pkg/planner/core/base"
+	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
+	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/resourcegroup/runaway"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
@@ -294,20 +298,56 @@ func TestLastTxnInfoBeforeTxnEnd(t *testing.T) {
 	vars.TxnCtx.StartTS = 0
 	s.setLastTxnInfoBeforeTxnEnd()
 	require.Contains(t, vars.LastTxnInfo, `"start_ts":45`)
+
+	t.Run("rollback on session close", func(t *testing.T) {
+		vars.TxnCtx.StartTS = 46
+		s.RollbackTxn(context.Background())
+		require.Contains(t, vars.LastTxnInfo, `"start_ts":46`)
+		last := vars.LastTxnInfo
+
+		// A forced close can roll back while the handler is still finishing a statement.
+		vars.TxnCtx.StartTS = 47
+		s.RollbackTxn(context.WithValue(context.Background(), inCloseSession{}, struct{}{}))
+		require.Equal(t, last, vars.LastTxnInfo)
+		require.Equal(t, uint64(46), s.lastTxnInfoBeforeCommit.startTS)
+	})
+
+	t.Run("close during statement finalization", func(t *testing.T) {
+		vars.TxnCtx.StartTS = 48
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.setLastTxnInfoBeforeTxnEnd()
+		}()
+		s.RollbackTxn(context.WithValue(context.Background(), inCloseSession{}, struct{}{}))
+		<-done
+		require.Contains(t, vars.LastTxnInfo, `"start_ts":48`)
+	})
 }
 
 func TestProcessInfoPlanSnapshot(t *testing.T) {
-	for _, size := range []int{128, 8192} {
+	for _, width := range []int{2, 128} {
 		s := &session{sessionVars: variable.NewSessionVars(nil)}
-		info := &s.processInfo
-		info.pending.Plan = &struct{}{}
-		info.current = &info.pending
-		info.snapshot = make([]byte, size)
-		want := info.snapshot.Encode()
+		s.sessionVars.StmtCtx.InitMemTracker(memory.LabelForSQLText, -1)
+		s.sessionVars.StmtCtx.InitDiskTracker(memory.LabelForSQLText, -1)
+		s.pctx = newPlanContextImpl(s)
+		plan := physicalop.PhysicalUnionAll{}.Init(s.pctx, &property.StatsInfo{RowCount: float64(width)}, 0)
+		children := make([]base.PhysicalPlan, width)
+		for i := range children {
+			children[i] = physicalop.PhysicalTableDual{RowCount: 1}.Init(s.pctx, &property.StatsInfo{RowCount: 1}, 0)
+		}
+		plan.SetChildren(children...)
+		want := plannercore.GetBriefBinaryPlan(plan)
 		require.NotEmpty(t, want)
-		if size > 4096 {
-			info.pending.BriefBinaryPlan = want
-			info.snapshot = nil
+		s.currentPlan = plan
+		s.SetProcessInfo("", time.Now(), mysql.ComSleep, 0)
+		info := &s.processInfo
+		if width == 2 {
+			require.NotEmpty(t, info.snapshot)
+			require.Empty(t, info.pending.BriefBinaryPlan)
+		} else {
+			require.Empty(t, info.snapshot)
+			require.Equal(t, want, info.pending.BriefBinaryPlan)
 		}
 
 		// Queries without a new plan carry the previous one forward.

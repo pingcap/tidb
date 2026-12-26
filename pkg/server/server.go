@@ -1066,8 +1066,7 @@ func (s *Server) checkConnectionCount() error {
 
 // ShowProcessList implements the SessionManager interface.
 func (s *Server) ShowProcessList() map[uint64]*sessmgr.ProcessInfo {
-	rs := make(map[uint64]*sessmgr.ProcessInfo)
-	maps.Copy(rs, s.GetUserProcessList())
+	rs := s.GetUserProcessList()
 	if s.dom != nil {
 		maps.Copy(rs, s.dom.SysProcTracker().GetSysProcessList())
 	}
@@ -1076,11 +1075,20 @@ func (s *Server) ShowProcessList() map[uint64]*sessmgr.ProcessInfo {
 
 // GetUserProcessList returns all process info that are created by user.
 func (s *Server) GetUserProcessList() map[uint64]*sessmgr.ProcessInfo {
+	// The first ShowProcess after a statement may compress its plan. Take a
+	// snapshot of the sessions so that work doesn't block connection changes.
 	s.rwlock.RLock()
-	defer s.rwlock.RUnlock()
-	rs := make(map[uint64]*sessmgr.ProcessInfo)
+	sessions := make([]*TiDBContext, 0, len(s.clients))
 	for _, client := range s.clients {
-		if pi := client.ctx.ShowProcess(); pi != nil {
+		if ctx := client.getCtx(); ctx != nil {
+			sessions = append(sessions, ctx)
+		}
+	}
+	s.rwlock.RUnlock()
+
+	rs := make(map[uint64]*sessmgr.ProcessInfo, len(sessions))
+	for _, ctx := range sessions {
+		if pi := ctx.ShowProcess(); pi != nil {
 			rs[pi.ID] = pi
 		}
 	}
