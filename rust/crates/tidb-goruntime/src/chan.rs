@@ -99,10 +99,10 @@ impl Waiter {
     /// its waits, already holding its waker: a goroutine waits on one thing
     /// at a time), else from this thread's cache (Go's per-P `sudogcache`).
     fn take() -> Arc<Self> {
-        if let Some(waiter) = crate::proc::take_goroutine_waiter() {
+        if let Some(waiter) = crate::proc::take_goroutine_waiter().filter(Self::renew) {
             return waiter;
         }
-        let waiter = WAITERS.with(|cache| cache.borrow_mut().pop()).unwrap_or_else(Self::new);
+        let waiter = WAITERS.with(|cache| cache.borrow_mut().pop()).filter(Self::renew).unwrap_or_else(Self::new);
         crate::proc::with_current_waker(|current| {
             // SAFETY: the waiter is this thread's alone (fresh or cached):
             // no queue holds it yet.
@@ -114,17 +114,25 @@ impl Waiter {
         waiter
     }
 
-    /// Back to the cache, unless a completing side still holds it.
-    fn recycle(self: Arc<Self>) {
-        if Arc::strong_count(&self) != 1 {
-            return;
+    /// Readies a kept waiter for another wait; `false` while the side that
+    /// completed its last one still holds it. Asked here and not in
+    /// [`Self::recycle`]: that side lets go a moment after its owner sees
+    /// `done`.
+    fn renew(self: &Arc<Self>) -> bool {
+        if Arc::strong_count(self) != 1 {
+            return false;
         }
         // Pairs with the completing side's release of its reference (`Arc`
         // drops release): its read of `waker` after `done` happens before
-        // the next `take` rewrites it.
+        // `take` rewrites it.
         std::sync::atomic::fence(Ordering::Acquire);
         self.selected.store(NONE, Ordering::Relaxed);
         self.done.store(false, Ordering::Relaxed);
+        true
+    }
+
+    /// Keeps the waiter, in no queue any more, for the next wait.
+    fn recycle(self: Arc<Self>) {
         // A goroutine's own waiter goes back to it; its waker stays valid.
         let Some(waiter) = crate::proc::keep_goroutine_waiter(self) else { return };
         // The waker stays: the next wait on this thread is often the same
@@ -151,9 +159,9 @@ impl Waiter {
 
     /// Wakes the owner of a waiter [`Self::complete`]d through `self`.
     fn wake_owner(&self) {
-        // SAFETY: the owner writes `waker` only in `take`, on a waiter
-        // `recycle` cached, and `recycle` caches it only once this side's
-        // reference is gone (it checks the count, then fences). So reading
+        // SAFETY: the owner writes `waker` only in `take`, on a waiter that
+        // `renew` found this side's reference gone from (it checks the
+        // count, then fences). So reading
         // it after `done`, through that reference, needs no clone of the
         // waker (two atomic operations on every hand-off).
         if let Some(waker) = unsafe { (*self.waker.get()).as_ref() } {
@@ -1369,22 +1377,29 @@ mod tests {
     const STACK: usize = 256 * 1024;
 
     /// A lone waiter allocates nothing, as in Go: whether the peer answers
-    /// before or after the wait begins does not change what a call costs.
+    /// before or after the wait begins does not change what a call costs,
+    /// nor does a peer that lets go of the waiter after its owner woke.
     #[test]
     fn a_lone_wait_allocates_nothing() {
         let (senders, receivers): (Vec<_>, Vec<_>) = (0..8).map(|_| bounded::<usize>(1)).unzip();
+        let sent = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&sent);
         let peer = std::thread::spawn(move || {
             for (value, sender) in senders.into_iter().enumerate() {
                 while sender.chan.with_locked(|state, _| state.recvq.first.is_none()) {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 sender.send(value).unwrap();
+                counted.fetch_add(1, Ordering::Release);
             }
         });
         // The first wait makes the thread's waiter.
         assert_eq!(receivers[0].recv(), Ok(0));
         let before = tidb_jemalloc::thread_allocations();
         for (value, receiver) in receivers.iter().enumerate().skip(1) {
+            while sent.load(Ordering::Acquire) < value {
+                std::thread::yield_now();
+            }
             assert_eq!(receiver.recv(), Ok(value));
         }
         assert_eq!(tidb_jemalloc::thread_allocations() - before, 0);
