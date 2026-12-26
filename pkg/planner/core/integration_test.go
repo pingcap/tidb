@@ -3404,3 +3404,85 @@ func TestUnionAllCorrelatedQuantifiedPredicate(t *testing.T) {
 	tk.MustQuery("select t1.id from v_union_fd as t1 where (t1.id <= all (select 1)) in (select t1.id)").Check(testkit.Rows("1", "1"))
 	tk.MustQuery(corrAllQuery).Sort().Check(testkit.Rows("-1", "-1", "0", "0", "1", "1", "2", "2"))
 }
+
+func TestSetOpTypeCoercion(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+
+	// Issue #75498: EXCEPT/INTERSECT must compare in the merged column type domain.
+	tk.MustQuery("SELECT COUNT(*) AS c FROM (SELECT 0 AS x EXCEPT SELECT 'a') q").Check(testkit.Rows("1"))
+	tk.MustQuery("SELECT 0 AS x EXCEPT SELECT 'a'").Check(testkit.Rows("0"))
+	tk.MustQuery("SELECT COUNT(*) AS c FROM (SELECT 0 AS x INTERSECT SELECT 'a') q").Check(testkit.Rows("0"))
+	tk.MustQuery("SELECT 0 AS x INTERSECT SELECT 'a'").Check(testkit.Rows())
+	tk.MustQuery("SELECT COUNT(*) AS c FROM (SELECT 1 AS x EXCEPT SELECT 'a') q").Check(testkit.Rows("1"))
+
+	// Reverse arm order.
+	tk.MustQuery("SELECT 'a' AS x EXCEPT SELECT 0").Check(testkit.Rows("a"))
+	tk.MustQuery("SELECT 'a' AS x INTERSECT SELECT 0").Check(testkit.Rows())
+
+	// String domain comparison: '0' == '0', but '0' != '00' and '1.0' != '1'.
+	tk.MustQuery("SELECT 0 AS x EXCEPT SELECT '0'").Check(testkit.Rows())
+	tk.MustQuery("SELECT 0 AS x INTERSECT SELECT '0'").Check(testkit.Rows("0"))
+	tk.MustQuery("SELECT 0 AS x EXCEPT SELECT '00'").Check(testkit.Rows("0"))
+	tk.MustQuery("SELECT 0 AS x INTERSECT SELECT '00'").Check(testkit.Rows())
+	tk.MustQuery("SELECT 1.0 AS x EXCEPT SELECT '1'").Check(testkit.Rows("1.0"))
+	tk.MustQuery("SELECT 1.0 AS x INTERSECT SELECT '1'").Check(testkit.Rows())
+
+	// Verify EXPLAIN does not coerce numeric/string arms to DOUBLE.
+	for _, sql := range []string{
+		"EXPLAIN SELECT 0 AS x EXCEPT SELECT 'a'",
+		"EXPLAIN SELECT 0 AS x INTERSECT SELECT 'a'",
+	} {
+		plan := fmt.Sprint(tk.MustQuery(sql).Rows())
+		require.NotContains(t, plan, "double", sql)
+	}
+
+	// Table reproducer from issue #75498, including lexicographic ordering on the merged VARCHAR output.
+	tk.MustExec("CREATE TABLE t76 (c1 TINYINT)")
+	tk.MustExec("INSERT INTO t76 VALUES (-126),(-117),(-98),(-93),(-76),(-56),(-42),(-39),(-28),(-16),(0),(6),(18),(24),(43),(54),(61),(71),(92),(93),(118)")
+	tk.MustExec("CREATE TABLE t75 (id INT, ccol VARCHAR(10))")
+	tk.MustExec("INSERT INTO t75 VALUES (1,'a'),(2,'a'),(3,'a')")
+	tk.MustQuery("SELECT COUNT(*) AS except_cnt FROM (SELECT c1 FROM t76 EXCEPT SELECT ccol FROM t75) q").Check(testkit.Rows("21"))
+	tk.MustQuery("SELECT GROUP_CONCAT(c1 ORDER BY c1) AS v FROM (SELECT c1 FROM t76 EXCEPT SELECT ccol FROM t75) q").Check(
+		testkit.Rows("-117,-126,-16,-28,-39,-42,-56,-76,-93,-98,0,118,18,24,43,54,6,61,71,92,93"))
+	tk.MustQuery("SELECT c1 AS intersect_phantom FROM t76 INTERSECT SELECT ccol FROM t75").Check(testkit.Rows())
+	tk.MustQuery("SELECT COUNT(*) AS c FROM (SELECT c1 FROM t76 UNION SELECT ccol FROM t75) q").Check(testkit.Rows("22"))
+
+	// Multi-column EXCEPT / INTERSECT.
+	tk.MustQuery("SELECT 0 AS x, 1 AS y EXCEPT SELECT 'a', 1").Check(testkit.Rows("0 1"))
+	tk.MustQuery("SELECT 0 AS x, 1 AS y INTERSECT SELECT 'a', 1").Check(testkit.Rows())
+	tk.MustQuery("SELECT 0 AS x, 1 AS y INTERSECT SELECT '0', 1").Check(testkit.Rows("0 1"))
+
+	// NULL handling.
+	tk.MustQuery("SELECT NULL AS x EXCEPT SELECT 1").Check(testkit.Rows("<nil>"))
+	tk.MustQuery("SELECT 1 AS x EXCEPT SELECT NULL").Check(testkit.Rows("1"))
+	tk.MustQuery("SELECT NULL AS x EXCEPT SELECT NULL").Check(testkit.Rows())
+	tk.MustQuery("SELECT NULL AS x INTERSECT SELECT NULL").Check(testkit.Rows("<nil>"))
+	tk.MustQuery("SELECT NULL AS x INTERSECT SELECT 1").Check(testkit.Rows())
+	tk.MustQuery("SELECT 1 AS x, NULL AS y INTERSECT SELECT 1, NULL").Check(testkit.Rows("1 <nil>"))
+	tk.MustQuery("SELECT 1 AS x, NULL AS y EXCEPT SELECT 1, NULL").Check(testkit.Rows())
+
+	// Numeric, signed/unsigned, and temporal coercions.
+	tk.MustQuery("SELECT 1 AS x EXCEPT SELECT 1.0").Check(testkit.Rows())
+	tk.MustQuery("SELECT 1 AS x EXCEPT SELECT 2.5").Check(testkit.Rows("1.0"))
+	tk.MustQuery("SELECT -1 AS x EXCEPT SELECT CAST(18446744073709551615 AS UNSIGNED)").Check(testkit.Rows("-1"))
+	tk.MustQuery("SELECT DATE '2020-01-01' AS d EXCEPT SELECT 'a'").Check(testkit.Rows("2020-01-01"))
+	tk.MustQuery("SELECT DATE '2020-01-01' AS d INTERSECT SELECT '2020-01-01'").Check(testkit.Rows("2020-01-01"))
+
+	// Collations and BINARY strings.
+	tk.MustQuery("SELECT 'a' COLLATE utf8mb4_general_ci EXCEPT SELECT 'A' COLLATE utf8mb4_general_ci").Check(testkit.Rows())
+	tk.MustQuery("SELECT 'a' COLLATE utf8mb4_general_ci INTERSECT SELECT 'A' COLLATE utf8mb4_general_ci").Check(testkit.Rows("a"))
+	tk.MustQuery("SELECT BINARY 'a' EXCEPT SELECT 'A'").Check(testkit.Rows("a"))
+	tk.MustQuery("SELECT 'A' EXCEPT SELECT BINARY 'a'").Check(testkit.Rows("A"))
+	tk.MustGetErrCode("SELECT 'a' COLLATE utf8mb4_unicode_ci EXCEPT SELECT 'a' COLLATE utf8mb4_general_ci", mysql.ErrCantAggregateNcollations)
+	tk.MustGetErrCode("SELECT 'a' COLLATE utf8mb4_unicode_ci INTERSECT SELECT 'a' COLLATE utf8mb4_general_ci", mysql.ErrCantAggregateNcollations)
+
+	// Multi-way chains and explicit parenthesization.
+	tk.MustQuery("SELECT 1 EXCEPT SELECT 1.0 EXCEPT SELECT '1.0'").Check(testkit.Rows("1"))
+	tk.MustQuery("(SELECT 1 EXCEPT SELECT 1.0) EXCEPT SELECT '1.0'").Check(testkit.Rows())
+	tk.MustQuery("SELECT 1 INTERSECT SELECT 1.0 INTERSECT SELECT '1.0'").Check(testkit.Rows())
+	tk.MustQuery("(SELECT 1 INTERSECT SELECT 1.0) INTERSECT SELECT '1.0'").Check(testkit.Rows("1.0"))
+	tk.MustQuery("SELECT 0 UNION SELECT 1 EXCEPT SELECT 'a'").Sort().Check(testkit.Rows("0", "1"))
+	tk.MustQuery("SELECT 0 EXCEPT SELECT 'a' UNION SELECT 1").Sort().Check(testkit.Rows("0", "1"))
+}
