@@ -35,12 +35,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         );
         let named = |privilege, command: &'static str| VisitInfo {
             privilege,
-            database: database.clone(),
-            table: table.clone(),
-            column: String::new(),
+            database: database.clone().into(),
+            table: table.clone().into(),
+            column: tidb_ast::Name::default(),
             error: VisitAuthError::TableAccessDenied {
                 command,
-                table: table.clone(),
+                table: table.clone().into(),
             },
             dynamic_privs: Vec::new(),
             dynamic_with_grant: false,
@@ -74,9 +74,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             }
             visits.push(VisitInfo {
                 privilege: tidb_mysql::UpdatePriv,
-                database,
-                table,
-                column: String::new(),
+                database: database.into(),
+                table: table.into(),
+                column: tidb_ast::Name::default(),
                 error: VisitAuthError::None,
                 dynamic_privs: Vec::new(),
                 dynamic_with_grant: false,
@@ -154,12 +154,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             }
             visits.push(VisitInfo {
                 privilege: tidb_mysql::DeletePriv,
-                database,
-                table: table.clone(),
-                column: String::new(),
+                database: database.into(),
+                table: table.clone().into(),
+                column: tidb_ast::Name::default(),
                 error: VisitAuthError::TableAccessDenied {
                     command: "DELETE",
-                    table,
+                    table: table.into(),
                 },
                 dynamic_privs: Vec::new(),
                 dynamic_with_grant: false,

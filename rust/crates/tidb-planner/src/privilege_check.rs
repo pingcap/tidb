@@ -44,9 +44,9 @@ pub enum TemporaryPrivilege {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TablePrivilegeRequest {
     /// Schema name, already resolved against the session's current database.
-    pub database: String,
+    pub database: tidb_ast::Name,
     /// Table name as written.
-    pub table: String,
+    pub table: tidb_ast::Name,
     /// The privilege Go's `appendVisitInfo` recorded.
     pub privilege: PrivilegeType,
     /// Whether Go attached a statement-specific `authErr` naming the table
@@ -61,11 +61,11 @@ pub struct TablePrivilegeRequest {
     pub database_named_in_error: bool,
     /// The database Go's `ErrDBaccessDenied` names, when it differs from the
     /// checked scope (a `LOCK TABLES` visit names its schema).
-    pub database_in_error: Option<String>,
+    pub database_in_error: Option<tidb_ast::Name>,
     /// Adapt admission without discarding original observation table names.
     pub temporary_privilege: TemporaryPrivilege,
     /// Go authErr can name a different command/table than the checked visit.
-    pub table_error_override: Option<(&'static str, String)>,
+    pub table_error_override: Option<(&'static str, tidb_ast::Name)>,
     /// Go `appendDynamicVisitInfo`: dynamic privileges any one of which
     /// grants the visit (SUPER standing in for each); empty for an ordinary
     /// static-privilege visit.
@@ -88,10 +88,10 @@ pub struct TablePrivilegeRequest {
 
 impl TablePrivilegeRequest {
     /// A checked request of `privilege` on `database`.`table`.
-    pub fn new(database: &str, table: &str, privilege: PrivilegeType) -> Self {
+    pub fn new(database: impl Into<tidb_ast::Name>, table: impl Into<tidb_ast::Name>, privilege: PrivilegeType) -> Self {
         Self {
-            database: database.to_owned(),
-            table: table.to_owned(),
+            database: database.into(),
+            table: table.into(),
             privilege,
             table_named_in_error: true,
             database_named_in_error: false,
@@ -312,7 +312,7 @@ pub fn request_of_visit(
         alternatives.insert(0, tidb_mysql::DeletePriv);
     }
     let primary = alternatives.first().copied().unwrap_or(tidb_mysql::SelectPriv);
-    let mut request = TablePrivilegeRequest::new(&visit.database, &visit.table, primary);
+    let mut request = TablePrivilegeRequest::new(visit.database.clone(), visit.table.clone(), primary);
     request.alter_writable = visit.alter_writable;
     request.also_granted_by = alternatives.into_iter().skip(1).collect();
     match &visit.error {

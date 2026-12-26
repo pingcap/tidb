@@ -165,9 +165,9 @@ pub trait PreprocessContext {
 #[derive(Clone, Debug)]
 pub enum TableNames {
     /// Built by this walk.
-    Walked(Vec<(String, String)>),
+    Walked(Vec<(tidb_ast::Name, tidb_ast::Name)>),
     /// A kept walk's, shared rather than copied.
-    Shared(std::sync::Arc<[(String, String)]>),
+    Shared(std::sync::Arc<[(tidb_ast::Name, tidb_ast::Name)]>),
 }
 
 impl Default for TableNames {
@@ -177,7 +177,7 @@ impl Default for TableNames {
 }
 
 impl std::ops::Deref for TableNames {
-    type Target = [(String, String)];
+    type Target = [(tidb_ast::Name, tidb_ast::Name)];
 
     fn deref(&self) -> &Self::Target {
         match self {
@@ -188,7 +188,7 @@ impl std::ops::Deref for TableNames {
 }
 
 impl TableNames {
-    fn push(&mut self, name: (String, String)) {
+    fn push(&mut self, name: (tidb_ast::Name, tidb_ast::Name)) {
         if let Self::Shared(shared) = self {
             *self = Self::Walked(shared.to_vec());
         }
@@ -198,7 +198,7 @@ impl TableNames {
     }
 
     /// The list as one a kept walk shares: converted once, then shared.
-    pub fn share(&mut self) -> std::sync::Arc<[(String, String)]> {
+    pub fn share(&mut self) -> std::sync::Arc<[(tidb_ast::Name, tidb_ast::Name)]> {
         if let Self::Walked(names) = self {
             *self = Self::Shared(std::mem::take(names).into());
         }
@@ -562,14 +562,14 @@ impl Preprocessor<'_> {
 
     fn collect_table_name(&mut self, name: &[tidb_ast::Name]) {
         let (schema, table) = match name {
-            [table] => ("", table.as_str()),
-            [schema, table] => (schema.as_str(), table.as_str()),
+            [table] => (tidb_ast::Name::default(), table),
+            [schema, table] => (tidb_ast::lower_name(schema), table),
             _ => return,
         };
         self.result.select_reads_table |= matches!(self.stmt_tp, StmtType::Select);
         self.result
             .table_names
-            .push((go_to_lower(schema), go_to_lower(table)));
+            .push((schema, tidb_ast::lower_name(table)));
     }
 
     /// Go `handleTableName`'s schema fill for a repair lookup: the lowered
@@ -2915,8 +2915,8 @@ mod preprocessor_tests {
         assert_eq!(
             names.table_names[..],
             [
-                (String::new(), "t1".to_owned()),
-                ("db".to_owned(), "t2".to_owned())
+                ("".into(), "t1".into()),
+                ("db".into(), "t2".into())
             ]
         );
         assert!(names.has_as_of);

@@ -1669,9 +1669,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if self.in_explain_stmt {
             self.visit_info.push(super::visit_info::VisitInfo {
                 privilege: tidb_mysql::ShowViewPriv,
-                database: db_lower,
-                table: view_lower,
-                column: String::new(),
+                database: db_lower.into(),
+                table: view_lower.into(),
+                column: tidb_ast::Name::default(),
                 error: super::visit_info::VisitAuthError::ViewNoExplain,
                 dynamic_privs: Vec::new(),
                 dynamic_with_grant: false,

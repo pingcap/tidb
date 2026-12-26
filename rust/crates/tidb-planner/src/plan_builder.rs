@@ -3660,12 +3660,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// tableInfo.Name.L, "", authErr)` (`buildDataSource`), with the
     /// `ErrTableaccessDenied` error Go attaches when the session has a user.
     fn append_select_visit(&mut self, db_name: &str, table_name: &str) {
-        let table = tidb_mysql::to_lowercase(table_name);
+        let table = tidb_ast::lower_name(table_name);
         self.visit_info.push(visit_info::VisitInfo {
             privilege: tidb_mysql::SelectPriv,
-            database: tidb_mysql::to_lowercase(db_name),
+            database: tidb_ast::lower_name(db_name),
             table: table.clone(),
-            column: String::new(),
+            column: tidb_ast::Name::default(),
             error: visit_info::VisitAuthError::TableAccessDenied {
                 command: "SELECT",
                 table,
@@ -3682,12 +3682,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     fn append_lock_visit(&mut self, database: &str, table: &str) {
         self.visit_info.push(visit_info::VisitInfo {
             privilege: tidb_mysql::DeletePriv | tidb_mysql::UpdatePriv | tidb_mysql::LockTablesPriv,
-            database: database.to_owned(),
-            table: table.to_owned(),
-            column: String::new(),
+            database: database.into(),
+            table: table.into(),
+            column: tidb_ast::Name::default(),
             error: visit_info::VisitAuthError::TableAccessDenied {
                 command: "SELECT with locking clause",
-                table: table.to_owned(),
+                table: table.into(),
             },
             dynamic_privs: Vec::new(),
             dynamic_with_grant: false,

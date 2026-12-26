@@ -1424,7 +1424,7 @@ pub struct PlanCacheStmt {
     /// the entry under.
     pub last_limit_values: tidb_goruntime::sync::Mutex<Vec<u64>>,
     /// The qualified tables the statement reads, for transaction MDL.
-    pub table_names: Vec<(String, String)>,
+    pub table_names: Vec<(tidb_ast::Name, tidb_ast::Name)>,
     /// Whether the statement calls a sequence builtin.
     pub contains_sequence_functions: bool,
     /// Go `IsReadOnly(stmt.PreparedAst.Stmt, vars)`.
@@ -1940,7 +1940,7 @@ impl PlanCacheStmt {
 
     /// Qualified table names read by this plan, for transaction MDL tracking.
     #[must_use]
-    pub fn table_names(&self) -> &[(String, String)] {
+    pub fn table_names(&self) -> &[(tidb_ast::Name, tidb_ast::Name)] {
         &self.table_names
     }
 

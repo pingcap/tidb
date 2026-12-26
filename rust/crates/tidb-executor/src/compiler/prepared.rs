@@ -113,7 +113,7 @@ pub struct PreparedStatement {
     pub table_names: crate::compiler::prepared_ast::PreparedTableNames,
     /// The tables the build resolved (`StmtCtx.RelatedTableIDs`), a view's
     /// base tables included, as `(database, name)`.
-    pub related_tables: Vec<(String, String)>,
+    pub related_tables: Vec<(tidb_ast::Name, tidb_ast::Name)>,
 }
 
 /// SQL names retain their shared connection-wide prepared statement ID.
@@ -510,13 +510,13 @@ pub trait PrepareExec: super::CompilerSession {
             // Go `GeneratePlanCacheStmtWithAST` keys the entry on the tables
             // the build resolved (`StmtCtx.RelatedTableIDs`), a view's base
             // tables included.
-            let related_names: Vec<(String, String)> = self
+            let related_names: Vec<(tidb_ast::Name, tidb_ast::Name)> = self
                 .statement_related_table_ids()
                 .into_iter()
                 .filter_map(|id| {
                     let (database, table) = catalog.table_by_id(id)?;
-                    let name = table.read_meta().name.original().to_owned();
-                    Some((database.to_owned(), name))
+                    let name = table.read_meta().name.original().into();
+                    Some((database.into(), name))
                 })
                 .collect();
             let related_tables: Vec<tidb_infoschema::CatalogTableKey> = related_names

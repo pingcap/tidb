@@ -82,12 +82,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         ] {
             self.visit_info.push(VisitInfo {
                 privilege,
-                database: tidb_hack::go_to_lower(database),
-                table: tidb_hack::go_to_lower(name),
-                column: String::new(),
+                database: tidb_ast::lower_name(database),
+                table: tidb_ast::lower_name(name),
+                column: tidb_ast::Name::default(),
                 error: VisitAuthError::TableAccessDenied {
                     command,
-                    table: name.to_owned(),
+                    table: name.into(),
                 },
                 dynamic_privs: Vec::new(),
                 dynamic_with_grant: false,
@@ -97,9 +97,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if local {
             self.visit_info.push(VisitInfo {
                 privilege: tidb_mysql::FilePriv,
-                database: String::new(),
-                table: String::new(),
-                column: String::new(),
+                database: tidb_ast::Name::default(),
+                table: tidb_ast::Name::default(),
+                column: tidb_ast::Name::default(),
                 error: VisitAuthError::SpecificAccessDenied { privilege: "FILE" },
                 dynamic_privs: Vec::new(),
                 dynamic_with_grant: false,
