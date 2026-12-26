@@ -730,9 +730,10 @@ fn debug_pprof_symbol_response(path: &str, request: &str) -> axum::response::Res
         if pc == 0 {
             continue;
         }
-        // Go `runtime.FuncForPC(pc).Name()`.
+        // Go `runtime.FuncForPC(pc).Name()`. `resolve` takes a return address
+        // and looks up the byte before it.
         let mut name = None;
-        backtrace::resolve(pc as usize as *mut std::ffi::c_void, |symbol| {
+        backtrace::resolve(pc.wrapping_add(1) as usize as *mut std::ffi::c_void, |symbol| {
             if name.is_none() {
                 name = symbol.name().map(|name| name.to_string());
             }
