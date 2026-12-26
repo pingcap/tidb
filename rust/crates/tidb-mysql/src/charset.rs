@@ -1261,25 +1261,10 @@ const UNICODE_DECIMAL_DIGITS: &[(u32, u32)] = &[
 
 // END GENERATED PARSER MYSQL UNICODE RANGES
 
-fn contains_codepoint(ranges: &[(u32, u32)], character: char) -> bool {
-    let codepoint = character as u32;
-    ranges
-        .binary_search_by(|&(start, end)| {
-            if codepoint < start {
-                std::cmp::Ordering::Greater
-            } else if codepoint > end {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Equal
-            }
-        })
-        .is_ok()
-}
-
 /// Mirrors `unicode.IsOneOf(RangeGraph, character)` using the source Go
 /// Unicode tables, including letters, marks, numbers, punctuation, and symbols.
 pub fn is_range_graph(character: char) -> bool {
-    contains_codepoint(RANGE_GRAPH_CODEPOINTS, character)
+    crate::unicode_category::contains_codepoint(RANGE_GRAPH_CODEPOINTS, character)
 }
 
 /// Mirrors Go `unicode.IsDigit` for password and locale classification.
@@ -1287,5 +1272,5 @@ pub fn is_unicode_decimal_digit(character: char) -> bool {
     if character <= '\u{ff}' {
         return character.is_ascii_digit();
     }
-    contains_codepoint(UNICODE_DECIMAL_DIGITS, character)
+    crate::unicode_category::contains_codepoint(UNICODE_DECIMAL_DIGITS, character)
 }

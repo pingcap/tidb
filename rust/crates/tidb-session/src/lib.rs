@@ -1581,7 +1581,6 @@ pub mod load_stats_arm;
 mod perfschema_retriever;
 use tidb_executor::compiler::non_prepared_plan_cache;
 mod nontransactional;
-pub use nontransactional::{NonTransactionalDml, NonTransactionalInput, NonTransactionalStep};
 mod noop;
 mod observation;
 use tidb_executor::compiler::prepared_ast;

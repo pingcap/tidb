@@ -160,7 +160,7 @@ fn lower(value: &str) -> String {
 /// lifecycle, so the session hands each one out as a
 /// [`NonTransactionalStep`] and takes its outcome back as a
 /// [`NonTransactionalInput`].
-pub struct NonTransactionalDml {
+struct NonTransactionalDml {
     stmt: BatchDmlStmt,
     read_staleness: Option<String>,
     /// `tidb_dml_type`, to restore, when it was `bulk`.
@@ -195,7 +195,7 @@ struct JobRun {
 }
 
 /// The outcome of the step the host last ran.
-pub enum NonTransactionalInput {
+enum NonTransactionalInput {
     /// The first step: nothing has run yet.
     Start,
     /// The shard SELECT's rows, or why it failed.
@@ -205,7 +205,7 @@ pub enum NonTransactionalInput {
 }
 
 /// What the host runs next for a BATCH statement.
-pub enum NonTransactionalStep {
+enum NonTransactionalStep {
     /// The shard column SELECT (Go `ExecuteInternal`); its rows come back as
     /// [`NonTransactionalInput::ShardRows`].
     ShardSelect(String),
@@ -217,6 +217,30 @@ pub enum NonTransactionalStep {
     Done(StmtOutput),
 }
 
+/// Go `HandleNonTransactionalDML` on `host`, whose session `session` answers:
+/// `shard_rows` runs the shard column SELECT (Go `ExecuteInternal`) and `job`
+/// one job's DML as a statement of its own (Go `ExecuteStmt`).
+pub(crate) fn handle_non_transactional_dml<H>(
+    host: &mut H,
+    stmt: &BatchDmlStmt,
+    session: impl Fn(&mut H) -> &mut Session,
+    shard_rows: impl Fn(&mut H, &str) -> Result<Vec<Vec<Datum>>, DriverError>,
+    job: impl Fn(&mut H, &str, tidb_ast::Stmt) -> Result<(), DriverError>,
+) -> Result<StmtOutput, DriverError> {
+    let mut dml = session(host).begin_non_transactional_dml(stmt);
+    let mut input = NonTransactionalInput::Start;
+    let outcome = loop {
+        input = match session(host).non_transactional_step(&mut dml, input) {
+            Err(error) => break Err(error),
+            Ok(NonTransactionalStep::Done(output)) => break Ok(output),
+            Ok(NonTransactionalStep::ShardSelect(sql)) => NonTransactionalInput::ShardRows(shard_rows(host, &sql)),
+            Ok(NonTransactionalStep::Job(sql, stmt)) => NonTransactionalInput::JobDone(job(host, &sql, stmt)),
+        };
+    };
+    session(host).finish_non_transactional_dml(dml);
+    outcome
+}
+
 impl Session {
     /// Go `HandleNonTransactionalDML` with every step run by this session
     /// itself.
@@ -224,35 +248,25 @@ impl Session {
         &mut self,
         stmt: &BatchDmlStmt,
     ) -> Result<StmtOutput, DriverError> {
-        let mut dml = self.begin_non_transactional_dml(stmt);
-        let mut input = NonTransactionalInput::Start;
-        let outcome = loop {
-            input = match self.non_transactional_step(&mut dml, input) {
-                Err(error) => break Err(error),
-                Ok(NonTransactionalStep::Done(output)) => break Ok(output),
-                Ok(NonTransactionalStep::ShardSelect(sql)) => NonTransactionalInput::ShardRows(
-                    self.run_with_columns(&sql).and_then(|output| match output {
-                        StmtOutput::Rows { rows, .. } => Ok(rows),
-                        _ => Err(plain_error(
-                            "Non-transactional DML, expecting 1 record set, but got 0",
-                        )),
-                    }),
-                ),
-                Ok(NonTransactionalStep::Job(sql, stmt)) => NonTransactionalInput::JobDone(
-                    self.reset_context_of_parsed_stmt(&sql, &stmt)
-                        .and_then(|()| self.run_with_columns_parsed(stmt, &sql))
-                        .map(|_| ()),
-                ),
-            };
-        };
-        self.finish_non_transactional_dml(dml);
-        outcome
+        handle_non_transactional_dml(
+            self,
+            stmt,
+            |session| session,
+            |session, sql| match session.run_with_columns(sql)? {
+                StmtOutput::Rows { rows, .. } => Ok(rows),
+                _ => Err(plain_error("Non-transactional DML, expecting 1 record set, but got 0")),
+            },
+            |session, sql, stmt| {
+                session.reset_context_of_parsed_stmt(sql, &stmt)?;
+                session.run_with_columns_parsed(stmt, sql).map(|_| ())
+            },
+        )
     }
 
     /// Opens one BATCH statement. Every opened statement must reach
     /// [`Self::finish_non_transactional_dml`], which restores the variables
     /// the statement overrides.
-    pub fn begin_non_transactional_dml(&mut self, stmt: &BatchDmlStmt) -> NonTransactionalDml {
+    fn begin_non_transactional_dml(&mut self, stmt: &BatchDmlStmt) -> NonTransactionalDml {
         // NT-DML is a write operation and should not be affected by
         // read_staleness, which is supposed to affect only SELECT.
         let read_staleness = self.override_system_var("tidb_read_staleness", "0");
@@ -277,7 +291,7 @@ impl Session {
     }
 
     /// Closes one BATCH statement, restoring the variables it overrode.
-    pub fn finish_non_transactional_dml(&mut self, mut dml: NonTransactionalDml) {
+    fn finish_non_transactional_dml(&mut self, mut dml: NonTransactionalDml) {
         self.restore_shard_select_overrides(&mut dml);
         self.restore_system_var("tidb_read_staleness", dml.read_staleness);
         self.restore_system_var("tidb_dml_type", dml.dml_type);
@@ -285,7 +299,7 @@ impl Session {
     }
 
     /// Advances the statement by the outcome of the last step.
-    pub fn non_transactional_step(
+    fn non_transactional_step(
         &mut self,
         dml: &mut NonTransactionalDml,
         input: NonTransactionalInput,

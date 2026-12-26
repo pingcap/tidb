@@ -65,10 +65,7 @@ pub mod stats_version;
 pub mod status;
 pub mod table;
 
-pub use analysis_policy::{
-    is_eligible_for_analysis, meets_auto_analyze_min_count, table_is_analyzed,
-    AUTO_ANALYZE_MIN_CNT, DEFAULT_AUTO_ANALYZE_MIN_COUNT,
-};
+pub use analysis_policy::{AUTO_ANALYZE_MIN_CNT, DEFAULT_AUTO_ANALYZE_MIN_COUNT};
 pub use analyze_jobs::{
     go_zero_time, AnalyzeJob, AnalyzeProgress, AnalyzeStatusJob, JobType, ANALYZE_FAILED,
     ANALYZE_FINISHED, ANALYZE_PENDING, ANALYZE_RUNNING, DUMP_TIME_INTERVAL, MAX_DELTA,

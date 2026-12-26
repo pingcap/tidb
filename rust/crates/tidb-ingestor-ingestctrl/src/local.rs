@@ -1187,12 +1187,7 @@ fn tikv_side_check_free_space(importer: &dyn ImportClient) -> bool {
     // Go `ForTiKVVersions`: the stores that are up or offline.
     let checked = importer.stores_info().and_then(|stores| {
         for store in stores.iter().filter(|store| store.store.state <= 1) {
-            let (address, version) = (&store.store.address, &store.store.version);
-            if !is_version_since_8(version) {
-                return Err(Error::Other(format!(
-                    "TiKV (at {address}) has version {version}, it does not support server side free space check"
-                )));
-            }
+            check_store_version(&store.store.address, &store.store.version)?;
         }
         Ok(())
     });
@@ -1208,18 +1203,18 @@ fn tikv_side_check_free_space(importer: &dyn ImportClient) -> bool {
     }
 }
 
-/// Whether a store's semantic version is not less than 8.0.0; a pre-release
-/// of 8.0.0 is.
-fn is_version_since_8(version: &str) -> bool {
-    let version = version.trim_start_matches('v').split('+').next().unwrap_or_default();
-    let (core, pre_release) = version.split_once('-').map_or((version, false), |(core, _)| (core, true));
-    let mut parts = core.split('.').map(str::parse::<u64>);
-    match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch)), None) => {
-            major > 8 || major == 8 && (minor, patch, !pre_release) >= (0, 0, true)
-        }
-        _ => false,
+/// Go `tikvSideCheckFreeSpace`'s action on one store, under `ForTiKVVersions`:
+/// a store older than `tikvSideFreeSpaceCheck` (8.0.0) is refused.
+fn check_store_version(address: &str, version: &str) -> Result<()> {
+    let component = format!("TiKV (at {address})");
+    let version = tidb_go_semver::new_version(version.strip_prefix('v').unwrap_or(version))
+        .map_err(|error| Error::Other(format!("{component}: {error}")))?;
+    if version.less_than(&tidb_go_semver::new("8.0.0")) {
+        return Err(Error::Other(format!(
+            "{component} has version {version}, it does not support server side free space check"
+        )));
     }
+    Ok(())
 }
 
 /// Go `checkDiskAvail`; unknown heartbeat sizes are best-effort skips.
@@ -1343,7 +1338,13 @@ mod check_tests {
             ("", false),
             ("8.0", false),
         ] {
-            assert_eq!(is_version_since_8(version), own, "{version:?}");
+            assert_eq!(check_store_version("s", version).is_ok(), own, "{version:?}");
+        }
+        for (version, text) in [
+            ("v7.5.3", "TiKV (at s) has version 7.5.3, it does not support server side free space check"),
+            ("8.0", "TiKV (at s): 8.0 is not in dotted-tri format"),
+        ] {
+            assert_eq!(check_store_version("s", version).unwrap_err().to_string(), text);
         }
     }
     /// Go `TestCheckRequirementsTiFlash`.

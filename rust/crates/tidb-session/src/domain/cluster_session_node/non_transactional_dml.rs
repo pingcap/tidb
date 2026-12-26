@@ -21,9 +21,8 @@
 
 use super::{map_error, ClusterServerSession, QueryResult};
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
-use tidb_datatype::Datum;
 use tidb_driver_error::DriverError;
-use crate::{NonTransactionalInput, NonTransactionalStep, StmtOutput};
+use crate::StmtOutput;
 
 fn driver_error(error: SqlQueryError) -> DriverError {
     DriverError::Mysql(
@@ -37,21 +36,18 @@ impl<'s> ClusterServerSession<'s> {
         mut self,
         batch: &tidb_ast::BatchDmlStmt,
     ) -> Result<QueryResult<'s>, SqlQueryError> {
-        let mut dml = self.session.begin_non_transactional_dml(batch);
-        let mut input = NonTransactionalInput::Start;
-        let outcome = loop {
-            input = match self.session.non_transactional_step(&mut dml, input) {
-                Err(error) => break Err(error),
-                Ok(NonTransactionalStep::Done(output)) => break Ok(output),
-                Ok(NonTransactionalStep::ShardSelect(select)) => {
-                    NonTransactionalInput::ShardRows(self.non_transactional_rows(&select))
-                }
-                Ok(NonTransactionalStep::Job(sql, job)) => {
-                    NonTransactionalInput::JobDone(self.non_transactional_job(&sql, &job))
-                }
-            };
-        };
-        self.session.finish_non_transactional_dml(dml);
+        let outcome = crate::nontransactional::handle_non_transactional_dml(
+            &mut self,
+            batch,
+            |node| &mut node.session,
+            // The rows, read through the node's own statement path.
+            |node, sql| node.execute_internal(sql).map_err(driver_error),
+            // Published on success when the session is auto-committing.
+            |node, sql, job| {
+                node.session.reset_context_of_parsed_stmt(sql, &job)?;
+                node.execute_internal_stmt(sql, &job, |_, _| ()).map(|_| ()).map_err(driver_error)
+            },
+        );
         // Go `TiDBContext.ExecuteStmt` files what `HandleNonTransactionalDML`
         // answered with the statement run last.
         let outcome = outcome.map_err(map_error).inspect_err(|error| {
@@ -64,17 +60,5 @@ impl<'s> ClusterServerSession<'s> {
             }
         };
         Ok(self.materialized_result(&columns, rows))
-    }
-
-    /// The shard SELECT's rows, read through the node's own statement path.
-    fn non_transactional_rows(&mut self, sql: &str) -> Result<Vec<Vec<Datum>>, DriverError> {
-        self.execute_internal(sql).map_err(driver_error)
-    }
-
-    /// One job's DML as a statement of its own, published on success when
-    /// the session is auto-committing.
-    fn non_transactional_job(&mut self, sql: &str, job: &tidb_ast::Stmt) -> Result<(), DriverError> {
-        self.session.reset_context_of_parsed_stmt(sql, job)?;
-        self.execute_internal_stmt(sql, job, |_, _| ()).map(|_| ()).map_err(driver_error)
     }
 }

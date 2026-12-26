@@ -31,10 +31,10 @@ long	tidb-ddl::plan_persisted_check_constraint_job_step	374
 long	tidb-ddl::plan_persisted_ddl_job_with	305
 long	tidb-ddl::poll_once	172
 long	tidb-ddl::recover_table_by_job_or_name	168
-long	tidb-ddl::reorg_add_index	187
+long	tidb-ddl::reorg_add_index	182
 long	tidb-ddl::reorganize_partitions_job	219
 long	tidb-ddl::run_local_reorg	253
-long	tidb-ddl::transit_one_job_step_and_wait_sync	160
+long	tidb-ddl::transit_one_job_step_and_wait_sync	158
 long	tidb-domain-core::new	156
 long	tidb-execdetails::fmt	183
 long	tidb-executor-join::build_table	178
@@ -136,9 +136,7 @@ long	tidb-server::handle_other_command	389
 long	tidb-server::handle_stmt_execute	342
 long	tidb-server::new_cluster_domain	371
 long	tidb-server::route_response_with_context	189
-long	tidb-server::run_cluster_session_node_with_spill	152
 long	tidb-server::run_connection_commands	249
-long	tidb-server::run_unistore_cluster_session	154
 long	tidb-server::serve_connection_inner	563
 long	tidb-session::decode_states	151
 long	tidb-session::execute_general	393

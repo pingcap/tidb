@@ -41,7 +41,6 @@ pkg/ddl	backfilling.go	Info	backfill worker exit on context done
 pkg/ddl	backfilling.go	Info	backfill worker exit on error
 pkg/ddl	backfilling.go	Info	get backfill range task, change end key
 pkg/ddl	backfilling.go	Info	get backfill range task, get reverse key failed
-pkg/ddl	backfilling.go	Info	slow operations
 pkg/ddl	backfilling_clean_s3.go	Warn	failed to parse cloud storage uri
 pkg/ddl	backfilling_dist_scheduler.go	Error	meet empty kv group when getting subtask summary
 pkg/ddl	backfilling_dist_scheduler.go	Info	available local disk space resource
@@ -50,7 +49,6 @@ pkg/ddl	backfilling_dist_scheduler.go	Warn	invalid modify type
 pkg/ddl	backfilling_merge_temp.go	Info	initialize merge temp index executor by meta
 pkg/ddl	backfilling_merge_temp.go	Info	merge temp index executor clean up subtask env
 pkg/ddl	backfilling_merge_temp.go	Info	merge temp index executor run subtask
-pkg/ddl	backfilling_operators.go	Error	tableScanWorker get session from pool failed
 pkg/ddl	backfilling_operators.go	Info	temp index result sink context done
 pkg/ddl	backfilling_read_index.go	Error	cannot register new engine
 pkg/ddl	backfilling_read_index.go	Error	get table range error
@@ -155,8 +153,6 @@ pkg/ddl	index.go	Warn	run add index ingest job error
 pkg/ddl	index.go	Warn	run add index job failed, convert job to rollback, RemoveDDLReorgHandle failed
 pkg/ddl	index.go	Warn	run drop column index but syncing TiFlash schema failed
 pkg/ddl	index.go	Warn	run reorg job failed, convert job to rollback
-pkg/ddl	index_cop.go	Info	fail to push down the selection expression for index condition
-pkg/ddl	index_cop.go	Info	skip pushing down the selection expression for index condition due to collation mode mismatch
 pkg/ddl	index_merge_tmp.go	Debug	merge temp index txn fetches handle info
 pkg/ddl	job_scheduler.go	Info	get global state and global state change
 pkg/ddl	job_scheduler.go	Info	no worker available now

@@ -9654,14 +9654,9 @@ fn a_covering_reader_under_a_limit_over_a_selection_returns_its_output_columns_l
             .iter()
             .find(|row| row[0].trim_start_matches(|c: char| !c.is_ascii_alphabetic()) == reader)
             .unwrap_or_else(|| panic!("{sql}: {rows:?}"));
-        // The reader charges the response, whose execution summaries carry
-        // the executors' processing times as varints: a slow run's response
-        // is a few bytes larger, in Go as here. The narrowing this pins moves
-        // the charge by tens of bytes (`LIMIT 3` un-narrowed: 328 Bytes).
-        let bytes = |text: &str| -> i64 {
-            text.strip_suffix(" Bytes").and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{text}"))
-        };
-        assert!((bytes(&row[7]) - bytes(memory)).abs() <= 12, "{sql}: {} vs Go {memory}: {rows:?}", row[7]);
+        // The narrowing this pins moves the charge by tens of bytes
+        // (`LIMIT 3` un-narrowed: 328 Bytes).
+        assert_response_memory(&row[7], memory, &format!("{sql}: {rows:?}"));
         assert_eq!(row_text(session.run(sql)), expected, "{sql}");
     }
 }
@@ -9979,14 +9974,7 @@ fn an_index_merge_charges_its_partial_workers_like_go() {
     };
     assert_eq!(row("IndexMerge_8")[2], "37", "{rows:?}");
     assert_response_memory(&row("IndexMerge_8")[7], "32.5 KB", &format!("{rows:?}"));
-    // The response's execution summaries carry processing times as varints:
-    // Go's 289 Bytes moves by a few bytes with timing.
-    let partial = &row("TableRangeScan_5(Build)")[7];
-    let bytes: i64 = partial
-        .strip_suffix(" Bytes")
-        .and_then(|n| n.parse().ok())
-        .unwrap_or_else(|| panic!("{partial}: {rows:?}"));
-    assert!((bytes - 289).abs() <= 12, "{partial} vs Go 289 Bytes: {rows:?}");
+    assert_response_memory(&row("TableRangeScan_5(Build)")[7], "289 Bytes", &format!("{rows:?}"));
     assert_eq!(row("IndexRangeScan_6(Build)")[7], "N/A", "{rows:?}");
     assert_eq!(row_text(session.run(sql)).len(), 37);
 
@@ -9997,7 +9985,7 @@ fn an_index_merge_charges_its_partial_workers_like_go() {
     // request only, so the select result decodes into the worker's chunk:
     // under LIMIT 5 it reuses the response's small chunk, under LIMIT 1000
     // it appends into the 1024-row one.
-    for (limit, merge, partial_bytes) in [(5, "25.4 KB", 267), (1000, "50.6 KB", 299)] {
+    for (limit, merge, partial_bytes) in [(5, "25.4 KB", "267 Bytes"), (1000, "50.6 KB", "299 Bytes")] {
         let sql = format!(
             "SELECT /*+ use_index_merge(t) */ * FROM t WHERE a < 10 OR b = 3 ORDER BY a LIMIT {limit}"
         );
@@ -10008,12 +9996,7 @@ fn an_index_merge_charges_its_partial_workers_like_go() {
                 .unwrap_or_else(|| panic!("{operator}: {rows:?}"))
         };
         assert_eq!(row("IndexMerge_35")[7], merge, "{rows:?}");
-        let partial = &row("Limit_33(Build)")[7];
-        let bytes: i64 = partial
-            .strip_suffix(" Bytes")
-            .and_then(|n| n.parse().ok())
-            .unwrap_or_else(|| panic!("{partial}: {rows:?}"));
-        assert!((bytes - partial_bytes).abs() <= 12, "{partial} vs Go {partial_bytes} Bytes: {rows:?}");
+        assert_response_memory(&row("Limit_33(Build)")[7], partial_bytes, &format!("{rows:?}"));
     }
 }
 

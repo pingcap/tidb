@@ -22,6 +22,7 @@ tidb-intest = { path = "../tidb-intest" }
 tidb-util-engine = { path = "../tidb-util-engine" }
 tidb-compress = { path = "../tidb-compress" }
 tidb-goruntime = { path = "../tidb-goruntime" }
+tidb-go-semver = { path = "../tidb-go-semver" }
 tidb-lightning-verification = { path = "../tidb-lightning-verification" }
 tidb-lightning-importdef = { path = "../tidb-lightning-importdef" }
 tidb-log = { path = "../tidb-log" }

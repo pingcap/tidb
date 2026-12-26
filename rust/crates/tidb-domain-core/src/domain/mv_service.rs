@@ -334,7 +334,7 @@ impl tidb_mvservice::MVServiceStatsHandle for DomainMvStatsHandle {
             stats_ver: table.hist_coll.stats_version,
             realtime_count: table.hist_coll.realtime_count,
             modify_count: table.hist_coll.modify_count,
-            analyzed: tidb_stats::table_is_analyzed(table.last_analyze_version),
+            analyzed: table.is_analyzed(),
             analyze_row_count: table.hist_coll.analyze_row_count(),
         })
     }

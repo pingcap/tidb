@@ -18,7 +18,6 @@
 
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
-mod analysis_policy_source;
 mod analyze_jobs_source;
 mod analyze_version_policy_source;
 mod builder_source;
