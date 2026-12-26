@@ -301,6 +301,9 @@ func testCompareMaterializedViewStaleReadOnlyTransaction(t *testing.T) {
 			require.Len(t, tk.MustQuery(compareSQL).Rows(), 1)
 
 			tk.MustGetErrMsg(outputSQL, "only support read-only statement during read-only staleness transactions")
+			// Reading information_schema must not end the stale read txn, see https://github.com/pingcap/tidb/issues/73640
+			tk.MustQuery("select count(*) from information_schema.tables where table_schema = database()")
+			tk.MustGetErrMsg(outputSQL, "only support read-only statement during read-only staleness transactions")
 			require.True(t, vars.InTxn())
 			require.True(t, vars.TxnCtx.IsStaleness)
 			require.Equal(t, startTS, vars.TxnCtx.StartTS)
