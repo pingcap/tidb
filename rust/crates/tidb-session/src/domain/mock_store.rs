@@ -214,6 +214,9 @@ fn testkit_config() -> Result<NodeConfig, String> {
             config.store = tidb_config::store::StoreType("unistore".to_owned());
             config.port = 0;
             config.lease = "500ms".to_owned();
+            // Go `getServerInfo` reads the process's config, which a test edits.
+            config.status.status_port =
+                tidb_config::config_tree::config::get_global_config().status.status_port;
         },
         NodeOptions::default(),
     )

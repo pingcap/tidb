@@ -735,6 +735,18 @@ pub fn update_global_config(
     }
 }
 
+/// The status port of a server that is not running: a session made under this
+/// guard finds no server in the cluster tables. A real one may be serving the
+/// default port of the test's machine.
+#[must_use]
+pub fn no_status_server() -> ConfigGuard {
+    let unserved = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("a free port")
+        .port();
+    update_global_config(|config| config.status.status_port = unserved.into())
+}
+
 /// The process-wide serial lock alone, for a serial test that mutates
 /// process-wide state other than the config (a `SET GLOBAL` of a sysvar Go
 /// keeps in a process atomic).

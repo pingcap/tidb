@@ -7497,6 +7497,7 @@ fn explain_refuses_noop_select_clauses_like_the_bare_select() {
 /// and oracle probes).
 #[test]
 fn cluster_tables_plan_as_tidb_store_scans() {
+    let _config = crate::testkit::no_status_server();
     let mut session = Session::new();
     let explain = |session: &mut Session, sql: &str| {
         row_text(session.run(&format!("EXPLAIN FORMAT='brief' {sql}")))
@@ -9699,8 +9700,11 @@ fn an_insert_select_returns_its_source_chunk_to_the_allocator_like_go() {
 /// under a UnionAll copy its columns cell by cell (`AvoidColumnEvaluator`).
 /// One projection worker (`tidb_executor_concurrency = 1`) gives each
 /// fetcher a single input and output, so the fetcher can read the child's end
-/// only after the parent swapped the output in: the charges are
-/// deterministic, in Go as here. A Go testkit probe of each statement after
+/// only after the parent swapped the output in. At the end Go's fetcher
+/// reports the empty output (`output.done <- err`) before it releases its
+/// input, so the parent charges the last swap before or after that release:
+/// where the swap makes the peak (`Projection_13`), it is one of two. A Go
+/// testkit probe of each statement after
 /// the same `INSERT ... SELECT` (the connection's allocator with an unpooled
 /// result chunk): the group_concat's `Projection_12` 9.30 KB, the UNION
 /// ALL's `Projection_10` 17.4 KB and `Projection_13` 3.92 KB.
@@ -9734,7 +9738,8 @@ fn a_parallel_projection_swaps_in_its_last_output_like_go() {
     );
     let union = "SELECT * FROM t UNION ALL SELECT a, b, 'x', 1.0 FROM u";
     assert_eq!(memory(&mut fresh(), union, "Projection_10"), "17.4 KB");
-    assert_eq!(memory(&mut fresh(), union, "Projection_13"), "3.92 KB");
+    let last_swap = memory(&mut fresh(), union, "Projection_13");
+    assert!(["3.92 KB", "4.25 KB"].contains(&last_swap.as_str()), "{last_swap}");
 }
 
 /// Go's `UnionExec` pulls each child in a `resultPuller` worker of its own

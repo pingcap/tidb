@@ -1135,7 +1135,7 @@ mod tests {
             .take()
             .unwrap();
         assert!(!recorded.is_empty(), "expected parallel sort workers to run");
-        let pool_threads = std::thread::available_parallelism().map_or(4, usize::from).max(2);
+        let pool_threads = tidb_goruntime::proc::gomaxprocs().max(2);
         let caller_id = std::thread::current().id();
         let mut saw_pool_worker = false;
         for (tid, name) in &recorded {

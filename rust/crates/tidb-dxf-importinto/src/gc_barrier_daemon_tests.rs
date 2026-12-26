@@ -397,8 +397,11 @@ fn test_gc_barrier_daemon_backlog() {
     const STALLED: i64 = 64;
     let paused_read_ts = 100;
     let task_timeout = Duration::from_millis(30);
-    let _timing = override_timing(Some(Duration::from_millis(40)), Some(Duration::from_millis(200)), Some(task_timeout));
-    let mut pd = ExpiringPd::default();
+    let ttl = Duration::from_millis(200);
+    let _timing = override_timing(Some(Duration::from_millis(40)), Some(ttl), Some(task_timeout));
+    // The barrier exists when GC starts. Go's test leaves the daemon one GC
+    // tick (10 ms) to set it, and a daemon that is later is refused for good.
+    let mut pd = ExpiringPd::with(0, &[(paused_read_ts, ttl)]);
     pd.ks_ids = HashMap::from([("ks-healthy".to_owned(), 1001)]);
     let pd = Arc::new(pd);
     let task_mgr = Arc::new(MockTaskManager::default());

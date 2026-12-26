@@ -1957,6 +1957,7 @@ fn a_utf8mb4_column_validates_its_bytes_and_a_binary_column_does_not() {
 /// showed up once the declared types stopped being "LongLong or VarString".
 #[test]
 fn every_information_schema_cell_matches_its_declared_column_type() {
+    let _config = crate::testkit::no_status_server();
     let mut session = Session::new();
     session
         .run(
@@ -3006,35 +3007,22 @@ fn inspection_and_storage_stats_tables_answer_as_go() {
 ///
 /// Go fills CLUSTER_HARDWARE / CLUSTER_LOAD / CLUSTER_SYSTEMINFO by asking the
 /// diagnostics service at each TiDB's status address (Go testkit's default,
-/// 10080); the capture had nothing serving it. When something does (a local
-/// playground), both servers answer its rows instead.
+/// 10080); the capture had nothing serving it.
 #[test]
 fn remaining_information_schema_tables_answer_as_go() {
+    let _config = crate::testkit::no_status_server();
     let mut session = Session::new();
     let rows = |session: &mut Session, sql: &str| crate::tests_support::row_text(session.run(sql));
     let error = |session: &mut Session, sql: &str| {
         let error = session.run(sql).unwrap_err().to_mysql_error();
         (error.code, error.message)
     };
-    let status_served = std::net::TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], 10080)),
-        std::time::Duration::from_millis(200),
-    )
-    .is_ok();
     for server_info in ["CLUSTER_HARDWARE", "CLUSTER_LOAD", "CLUSTER_SYSTEMINFO"] {
         let got = rows(
             &mut session,
             &format!("select * from information_schema.{server_info}"),
         );
-        if status_served {
-            assert!(
-                !got.is_empty() && got.iter().all(|row| row[0] == "tidb"),
-                "{server_info}: {got:?} {:?}",
-                rows(&mut session, "show warnings")
-            );
-        } else {
-            assert!(got.is_empty(), "{server_info}: {got:?}");
-        }
+        assert!(got.is_empty(), "{server_info}: {got:?}");
     }
     for empty in [
         "COLUMN_STATISTICS",
