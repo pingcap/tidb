@@ -231,30 +231,26 @@ func (*FullTextIndexResolverProjection) onEnterDataSource(v *FullTextIndexPlanVi
 		return false, nil
 	}
 
-	var planSelection *logicalop.LogicalSelection
-	var planTopN *logicalop.LogicalTopN
+	var hasSelection, hasLimit bool
 	var planProjection *logicalop.LogicalProjection
-	for i := len(v.parents) - 1; i >= 0; i-- {
-		stopHere := false
+	// A residual filter and an optional row bound may sit between the
+	// projection and its scan. A plain LIMIT needs no score sort key.
+	for i := len(v.parents) - 1; i >= 0 && planProjection == nil; i-- {
 		switch p := v.parents[i].(type) {
 		case *logicalop.LogicalSelection:
-			if planTopN != nil || planProjection != nil || planSelection != nil {
+			if hasLimit || hasSelection {
 				return false, nil
 			}
-			planSelection = p
-		case *logicalop.LogicalTopN:
-			if planTopN != nil || planProjection != nil {
+			hasSelection = true
+		case *logicalop.LogicalTopN, *logicalop.LogicalLimit:
+			if hasLimit {
 				return false, nil
 			}
-			planTopN = p
+			hasLimit = true
 		case *logicalop.LogicalProjection:
 			planProjection = p
-			stopHere = true
 		default:
 			return false, nil
-		}
-		if stopHere {
-			break
 		}
 	}
 	if planProjection == nil {

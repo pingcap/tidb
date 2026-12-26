@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
@@ -88,6 +89,31 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 	tk.MustExec("insert into t1 values (1, 'this is title', 'this is body')")
 	dom := domain.GetDomain(tk.Session())
 	testkit.SetTiFlashReplica(t, dom, "test", "t1")
+	t.Run("score projection over an empty result", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		const query = "select id, fts_match_word('hello', title) as score from t1 where "
+		const match = "fts_match_word('hello', title)"
+		for _, predicate := range []string{match + " and false", "1 = 0 and " + match, match + " and null"} {
+			rs, err := tk.Exec(query + predicate)
+			require.NoError(t, err)
+			fields := rs.Fields()
+			tk.ResultSetToResult(rs, predicate).Check(testkit.Rows())
+			require.Len(t, fields, 2)
+			require.Equal(t, "id", fields[0].ColumnAsName.O)
+			require.Equal(t, "score", fields[1].ColumnAsName.O)
+			require.Equal(t, expression.NewFTSScoreFieldType().GetType(), fields[1].Column.GetType())
+		}
+		for _, predicate := range []string{
+			"false",
+			"fts_match_word('other', title) and false",
+			"false and fts_match_word('hello', body)",
+			match + " and fts_match_word('other', body) and false",
+			"(" + match + " or id = 1) and false",
+		} {
+			tk.MustContainErrMsg(query+predicate, "matching 'FTS_MATCH_WORD()' in WHERE")
+		}
+	})
 	t.Run("score request matches the pruned scan schema", func(t *testing.T) {
 		const match = "fts_match_word('starter', title)"
 		for _, tc := range []struct {
@@ -99,6 +125,8 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			{"select " + match + " from t1 where " + match, tipb.FTSQueryType_FTSQueryTypeWithScore},
 			{"select id from t1 where " + match + " order by " + match + " desc limit 1", tipb.FTSQueryType_FTSQueryTypeWithScore},
 			{"select id from t1 where " + match + " and fts_match_word('second', title)", tipb.FTSQueryType_FTSQueryTypeNoScore},
+			{"select id, " + match + " as score from t1 where " + match + " limit 3", tipb.FTSQueryType_FTSQueryTypeWithScore},
+			{"select id, " + match + " as score from t1 where " + match + " order by " + match + " desc limit 3", tipb.FTSQueryType_FTSQueryTypeWithScore},
 			{"select fts_score(), " + match + " from t1 where " + match, tipb.FTSQueryType_FTSQueryTypeWithScore},
 			{"select fts_score() from t1 where " + match + " or fts_match_word('second', title)", tipb.FTSQueryType_FTSQueryTypeWithScore},
 			{"select id from t1 where " + match + " order by fts_score() desc", tipb.FTSQueryType_FTSQueryTypeWithScore},
@@ -146,6 +174,7 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			both   = a + " and " + b
 			either = a + " or " + b
 		)
+		tk.MustContainErrMsg("explain select id, fts_score() from t_multi where "+a+" and not ("+b+" or d='tenant')", "nullable")
 		abbreviate := strings.NewReplacer(
 			"apple IN test.t_multi.a", "A",
 			"berry IN test.t_multi.b", "B",
@@ -178,6 +207,7 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		}{
 			{both + " order by fts_score() desc limit 7 offset 3", true},
 			{both + " and d = 'tenant' order by fts_score() desc limit 10", true},
+			{both + " and d not in ('other', 'tenant') order by fts_score() desc limit 10", false},
 			{both + " and id > 5 order by fts_score() desc limit 10", false},
 			{both + " and length(c) > 5 order by fts_score() desc limit 10", false},
 			{both + " and b like 'abcd%wxyz' order by fts_score() desc limit 10", false},

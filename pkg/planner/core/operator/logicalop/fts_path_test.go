@@ -2001,9 +2001,16 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 
 	t.Run("logical trees are rebuilt only when every leaf is covered", func(t *testing.T) {
 		exact := newScalar(ast.EQ, exactColumn, expression.NewStrConst("hello"))
-		numeric := newScalar(ast.EQ, numberColumn, expression.NewInt64Const(42))
+		number := numberColumn.Clone().(*expression.Column)
+		number.RetType = numberColumn.RetType.Clone()
+		numeric := newScalar(ast.EQ, number, expression.NewInt64Const(42))
 		input := newScalar(ast.LogicAnd, exact, newScalar(ast.UnaryNot, numeric))
 		rebuilt, ok := bindings.rebuildCoveredPredicate(ctx, input, table, index)
+		require.False(t, ok)
+		require.Nil(t, rebuilt)
+
+		number.RetType.AddFlag(mysql.NotNullFlag)
+		rebuilt, ok = bindings.rebuildCoveredPredicate(ctx, input, table, index)
 		require.True(t, ok)
 		require.NotSame(t, input, rebuilt)
 

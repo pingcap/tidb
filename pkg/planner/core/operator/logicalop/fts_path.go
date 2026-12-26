@@ -508,6 +508,27 @@ func findCurrentFTSPath(paths []*util.AccessPath, indexID int64) *util.AccessPat
 	return nil
 }
 
+// BindEmptyFTSScore preserves a single matching projection when constant
+// folding will remove the scan. For nonempty plans the selected index must
+// resolve the parser choices before the planner can compare the two matches.
+func (p *LogicalSelection) BindEmptyFTSScore(match *expression.ScalarFunction) expression.Expression {
+	ds, ok := p.Children()[0].(*DataSource)
+	if !ok || !slices.ContainsFunc(p.Conditions, func(cond expression.Expression) bool {
+		return IsConstFalse(p.SCtx().GetSessionVars().StmtCtx, cond)
+	}) {
+		return match
+	}
+	indexes := collectFTSConditionIndexes(p.Conditions)
+	if indexes.Len() != 1 {
+		return match
+	}
+	i, _ := indexes.Next(0)
+	if !match.Equal(p.SCtx().GetExprCtx().GetEvalCtx(), unwrapFTSPredicate(p.Conditions[i])) {
+		return match
+	}
+	return ds.EnsureFTSScoreColumn()
+}
+
 func unwrapFTSPredicate(predicate expression.Expression) expression.Expression {
 	wrapper, ok := predicate.(*expression.ScalarFunction)
 	if !ok || wrapper.FuncName.L != ast.IsTruthWithNull || len(wrapper.GetArgs()) != 1 {
@@ -735,6 +756,22 @@ func (bindings ftsIndexBindings) buildColumnarFTSPrefilterRecursive(
 	}
 }
 
+// A missing index field is a non-match. Negating it would turn SQL UNKNOWN
+// into TRUE. Explicit full-text matches already have two-valued semantics.
+func hasNullableSQLFilter(expr expression.Expression) bool {
+	switch e := expr.(type) {
+	case *expression.Column:
+		return !mysql.HasNotNullFlag(e.RetType.GetFlag())
+	case *expression.ScalarFunction:
+		// Nested exclusions have already been checked during the rebuild.
+		if e.FuncName.L == ast.FTSMatchWord || e.FuncName.L == ast.UnaryNot {
+			return false
+		}
+		return slices.ContainsFunc(e.GetArgs(), hasNullableSQLFilter)
+	}
+	return false
+}
+
 func (bindings ftsIndexBindings) checkExprCoveredByColumnarFTSAndRebuild(
 	ctx expression.BuildContext,
 	expr expression.Expression,
@@ -764,6 +801,11 @@ func (bindings ftsIndexBindings) checkExprCoveredByColumnarFTSAndRebuild(
 		}
 		if e.FuncName.L == ast.IsTruthWithNull {
 			return child, true, nil
+		}
+		if hasNullableSQLFilter(e.GetArgs()[0]) {
+			// A standalone SQL filter can stay residual. An inseparable FTS
+			// subtree must report the unsupported condition to the caller.
+			return nil, false, errors.NewNoStackError("cannot negate a nullable SQL filter inside a full-text query")
 		}
 		rebuilt, ok := rebuildFTSScalarFunction(ctx, e, child)
 		return rebuilt, ok, nil
