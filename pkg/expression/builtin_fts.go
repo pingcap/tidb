@@ -18,6 +18,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/expression/expropt"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tipb/go-tipb"
@@ -25,6 +26,7 @@ import (
 
 var (
 	_ functionClass = &ftsMatchWordFunctionClass{}
+	_ functionClass = &ftsScoreFunctionClass{}
 	_ functionClass = &ftsMysqlMatchAgainstFunctionClass{}
 )
 
@@ -36,6 +38,26 @@ var (
 type ftsMatchWordFunctionClass struct {
 	baseFunctionClass
 	expropt.SessionVarsPropReader
+}
+
+// NewFTSScoreFieldType matches the Float32 value returned by a full-text scan.
+func NewFTSScoreFieldType() *types.FieldType {
+	tp := types.NewFieldType(mysql.TypeFloat)
+	tp.SetFlag(mysql.NotNullFlag)
+	return tp
+}
+
+// FTS_SCORE() is a reference to a scan column. Only the planner can resolve
+// it against the WHERE clause of the current query block.
+type ftsScoreFunctionClass struct {
+	baseFunctionClass
+}
+
+func (c *ftsScoreFunctionClass) getFunction(_ BuildContext, args []Expression) (builtinFunc, error) {
+	if err := c.verifyArgs(args); err != nil {
+		return nil, err
+	}
+	return nil, errors.New("FTS_SCORE() requires a full-text match in WHERE of the same query block")
 }
 
 type builtinFtsMatchWordSig struct {
@@ -101,13 +123,17 @@ func (c *ftsMatchWordFunctionClass) getFunction(ctx BuildContext, args []Express
 		args = append(args, parserArg)
 	}
 	argsMatch := args[1 : len(args)-1]
-	if _, ok := ftsParserNames(args[len(args)-1], len(argsMatch)); !ok {
-		return nil, errors.New("invalid FTS_MATCH_WORD parser argument")
+	if _, _, ok := decodeFTSMatchWordArg(args[len(args)-1], len(argsMatch)); !ok {
+		return nil, errors.New("invalid FTS_MATCH_WORD parser or options argument")
 	}
 	for _, arg := range argsMatch {
 		_, ok := arg.(*Column)
 		if !ok {
 			return nil, ErrNotSupportedYet.GenWithStackByArgs("not matching a column")
+		}
+		// Reject native EXACT columns before a string cast hides the column.
+		if arg.GetType(ctx.GetEvalCtx()).EvalType() != types.ETString {
+			return nil, errors.New("FTS_MATCH_WORD requires a string column")
 		}
 	}
 
@@ -127,6 +153,9 @@ func (c *ftsMatchWordFunctionClass) getFunction(ctx BuildContext, args []Express
 	}
 	sessionVars.StmtCtx.FTSFunctionIsUsed = true
 
+	// TopN and outer projections may copy the result type before the
+	// planner replaces the match expression with the scan's score column.
+	bf.tp = NewFTSScoreFieldType()
 	sig := &builtinFtsMatchWordSig{baseBuiltinFunc: bf}
 	sig.setPbCode(tipb.ScalarFuncSig_FTSMatchWord)
 	return sig, nil

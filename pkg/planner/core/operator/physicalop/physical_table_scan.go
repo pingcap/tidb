@@ -679,10 +679,7 @@ func (p *PhysicalTableScan) explainFullTextIndex(idx *ColumnarIndexExtra, normal
 	if len(ftsQueryInfo.MatchExpr) > 0 {
 		if clause, err := expression.DecodeFTSQueryClause(ftsQueryInfo.MatchExpr[0]); err == nil && clause.Query != nil && len(clause.Fields) > 0 {
 			queryText = fmt.Sprint(clause.Query)
-			columnNames = make([]string, 0, len(clause.Fields))
-			for _, field := range clause.Fields {
-				columnNames = append(columnNames, ftsExplainColumnName(p, field.ColID))
-			}
+			columnNames = ftsExplainFields(p, clause, normalized, redactMode)
 		} else {
 			queryText = formatFTSMatchExprForExplain(p, ftsQueryInfo.MatchExpr[0], normalized, redactMode)
 			columnNames = nil
@@ -739,10 +736,7 @@ func formatFTSMatchExprForExplain(p *PhysicalTableScan, expr tipb.Expr, normaliz
 			redact.WriteRedact(&buffer, query, redactMode)
 			query = buffer.String()
 		}
-		fields := make([]string, 0, len(clause.Fields))
-		for _, field := range clause.Fields {
-			fields = append(fields, ftsExplainColumnName(p, field.ColID))
-		}
+		fields := ftsExplainFields(p, clause, normalized, redactMode)
 		result = query
 		if len(fields) > 0 {
 			result += " IN " + strings.Join(fields, ", ")
@@ -770,6 +764,43 @@ func formatFTSMatchExprForExplain(p *PhysicalTableScan, expr tipb.Expr, normaliz
 		result = "filter(" + result + ")"
 	}
 	return result
+}
+
+// Use the bound analyzer of each field, including implicit selections. Keep
+// the compact rendering for queries that use the legacy wire format.
+func ftsExplainFields(p *PhysicalTableScan, clause expression.QueryClause, normalized bool, redactMode string) []string {
+	if normalized {
+		redactMode = errors.RedactLogEnable
+	}
+	options := clause.WordOptions
+	fields := make([]string, len(clause.Fields))
+	for i, field := range clause.Fields {
+		fields[i] = ftsExplainColumnName(p, field.ColID)
+		if options == (expression.FTSWordOptions{}) {
+			continue
+		}
+		parser := ast.GetFullTextParserTypeByName(field.IndexField)
+		operator := options.Operator
+		if operator == "" {
+			operator = "OR"
+			if parser == ast.FullTextParserTypeNgramV1 {
+				operator = "AND"
+			}
+		}
+		var buf strings.Builder
+		buf.WriteString(fields[i])
+		buf.WriteString(" WITH PARSER ")
+		buf.WriteString(parser.SQLName())
+		buf.WriteString(" [operator=")
+		redact.WriteRedact(&buf, operator, redactMode)
+		buf.WriteString(", distance=")
+		redact.WriteRedact(&buf, strconv.FormatInt(options.Distance, 10), redactMode)
+		buf.WriteString(", last_as_prefix=")
+		redact.WriteRedact(&buf, strconv.FormatBool(options.LastAsPrefix), redactMode)
+		buf.WriteByte(']')
+		fields[i] = buf.String()
+	}
+	return fields
 }
 
 func ftsExplainColumnName(p *PhysicalTableScan, columnID int64) string {

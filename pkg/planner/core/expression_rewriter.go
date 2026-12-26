@@ -3750,6 +3750,16 @@ func (er *expressionRewriter) betweenToExpression(not bool, tp *types.FieldType)
 // Otherwise it should return false to indicate (the caller) that original behavior needs to be performed.
 func (er *expressionRewriter) rewriteFuncCall(v *ast.FuncCallExpr) bool {
 	switch v.FnName.L {
+	case ast.FTSScore:
+		if er.err = expression.VerifyArgsWrapper(v.FnName.L, len(v.Args)); er.err != nil {
+			return true
+		}
+		var score *expression.Column
+		score, er.err = er.planCtx.resolveFTSScore()
+		if er.err == nil {
+			er.ctxStackAppend(score, types.EmptyName)
+		}
+		return true
 	// when column is not null, ifnull on such column can be optimized to a cast.
 	case ast.Ifnull:
 		if len(v.Args) != 2 {
@@ -3977,7 +3987,17 @@ func ftsMatchWordParserArg(call *ast.FuncCallExpr) (*expression.Constant, error)
 			return nil, plannererrors.ErrWrongUsage.FastGen("FTS_MATCH_WORD fields must be columns")
 		}
 	}
-	return expression.NewFTSParserArg(names)
+	var options expression.FTSWordOptions
+	if opts := call.FTSOptions; opts != nil {
+		options.Operator = opts.Operator
+		if opts.Distance != nil {
+			options.Distance = *opts.Distance
+		}
+		if opts.LastAsPrefix != nil {
+			options.LastAsPrefix = *opts.LastAsPrefix
+		}
+	}
+	return expression.NewFTSMatchWordArg(names, options)
 }
 
 // Now TableName in expression only used by sequence function like nextval(seq).

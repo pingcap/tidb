@@ -1556,6 +1556,12 @@ func (b *PlanBuilder) buildSelection(ctx context.Context, p base.LogicalPlan, wh
 				if ret {
 					continue
 				}
+				// FTS_SCORE() still needs the WHERE clause when binding SELECT
+				// and ORDER BY. Let predicate pushdown build the empty plan later.
+				if b.ctx.GetSessionVars().StmtCtx.FTSFunctionIsUsed && containsFullTextSearchFn(expressions) {
+					cnfExpres = append(cnfExpres, item)
+					continue
+				}
 				// If there is condition which is always false, return dual plan directly.
 				dual := logicalop.LogicalTableDual{}.Init(b.ctx, b.getSelectOffset())
 				if join, ok := p.(*logicalop.LogicalJoin); ok && join.FullSchema != nil {
@@ -1998,6 +2004,11 @@ func (b *PlanBuilder) buildProjection(ctx context.Context, p base.LogicalPlan, f
 		// the column inside aggregate (only sum(b) here) should be resolved to original source column,
 		// while for others, just use expanded columns if exists: a'+ 1, b', group(gid)
 		newExpr = b.replaceGroupingFunc(newExpr)
+		if match, ok := newExpr.(*expression.ScalarFunction); ok && match.FuncName.L == ast.FTSMatchWord {
+			if selection, ok := np.(*logicalop.LogicalSelection); ok && selection.QueryBlockOffset() == b.getSelectOffset() {
+				newExpr = selection.BindEmptyFTSScore(match)
+			}
+		}
 
 		// For window functions in the order by clause, we will append an field for it.
 		// We need rewrite the window mapper here so order by clause could find the added field.
