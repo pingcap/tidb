@@ -77,12 +77,11 @@ select @@last_sql_use_alloc;
 0
 explain format='brief' select t1.id1 from t1,t2 where t1.id2 > '1'and t1.id1 = t2.id1;
 id	estRows	task	access object	operator info
-MergeJoin	4166.67	root		inner join, left key:executor__chunk_reuse.t1.id1, right key:executor__chunk_reuse.t2.id1
-├─TableReader(Build)	10000.00	root		data:TableFullScan
-│ └─TableFullScan	10000.00	cop[tikv]	table:t2	keep order:true, stats:pseudo
-└─TableReader(Probe)	3333.33	root		data:Selection
-  └─Selection	3333.33	cop[tikv]		gt(executor__chunk_reuse.t1.id2, "1")
-    └─TableFullScan	10000.00	cop[tikv]	table:t1	keep order:true, stats:pseudo
+HashJoin	4166.67	root		inner join, equal:[eq(executor__chunk_reuse.t1.id1, executor__chunk_reuse.t2.id1)]
+├─IndexReader(Build)	3333.33	root		index:IndexRangeScan
+│ └─IndexRangeScan	3333.33	cop[tikv]	table:t1, index:id2(id2)	range:("1",+inf], keep order:false, stats:pseudo
+└─IndexReader(Probe)	10000.00	root		index:IndexFullScan
+  └─IndexFullScan	10000.00	cop[tikv]	table:t2, index:id2(id2)	keep order:false, stats:pseudo
 select t1.id1 from t1,t2 where t1.id2 > '1' and t1.id1 = t2.id1;
 id1
 2

@@ -18,6 +18,8 @@ import (
 	"fmt"
 	"math/rand"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/pingcap/failpoint"
@@ -262,13 +264,13 @@ WHERE
       w
   );`).Check(testkit.Rows(
 		"Projection 9990.00 root  1->Column#17",
-		"└─IndexJoin 9990.00 root  inner join, inner:IndexReader, outer key:test.p.groupid, inner key:test.g.groupid, equal cond:eq(test.p.groupid, test.g.groupid)",
-		"  ├─HashAgg(Build) 12800.00 root  group by:test.p.groupid, funcs:firstrow(test.p.groupid)->test.p.groupid",
-		"  │ └─Selection 12800.00 root  not(isnull(test.p.groupid))",
-		"  │   └─CTEFullScan 16000.00 root CTE:w data:CTE_0",
-		"  └─IndexReader(Probe) 9990.00 root  index:Selection",
-		"    └─Selection 9990.00 cop[tikv]  not(isnull(test.g.groupid))",
-		"      └─IndexRangeScan 10000.00 cop[tikv] table:g, index:k2(groupid, parentid) range: decided by [eq(test.g.groupid, test.p.groupid)], keep order:false, stats:pseudo",
+		"└─MergeJoin 9990.00 root  inner join, left key:test.g.groupid, right key:test.p.groupid",
+		"  ├─Sort(Build) 12800.00 root  test.p.groupid",
+		"  │ └─HashAgg 12800.00 root  group by:test.p.groupid, funcs:firstrow(test.p.groupid)->test.p.groupid",
+		"  │   └─Selection 12800.00 root  not(isnull(test.p.groupid))",
+		"  │     └─CTEFullScan 16000.00 root CTE:w data:CTE_0",
+		"  └─IndexReader(Probe) 9990.00 root  index:IndexFullScan",
+		"    └─IndexFullScan 9990.00 cop[tikv] table:g, index:k2(groupid, parentid) keep order:true, stats:pseudo",
 		"CTE_0 16000.00 root  Recursive CTE",
 		"├─IndexReader(Seed Part) 10000.00 root  index:IndexFullScan",
 		"│ └─IndexFullScan 10000.00 cop[tikv] table:p, index:k1(groupid) keep order:false, stats:pseudo",
@@ -279,4 +281,60 @@ WHERE
 		"    ├─IndexRangeScan(Build) 10000.00 cop[tikv] table:g, index:k1(parentid) range: decided by [eq(test.g.parentid, test.p.groupid)], keep order:false, stats:pseudo",
 		"    └─TableRowIDScan(Probe) 10000.00 cop[tikv] table:g keep order:false, stats:pseudo"))
 	tk.MustQuery(`show warnings`).Check(testkit.Rows())
+}
+
+func TestCTERecursivePartRescanCost(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table seed (id int)")
+	tk.MustExec("create table g (id int, parent int, key(parent))")
+	// 3 chains of 50 rows: the recursive part runs 50 times with 3 rows in the working table.
+	tk.MustExec("insert into seed values (1), (2), (3)")
+	tk.MustExec("insert into g with recursive c(n) as (select 4 union all select n + 1 from c where n < 153) select n, n - 3 from c")
+	tk.MustExec("analyze table seed, g all columns")
+
+	recursivePart := func(hint string) string {
+		return fmt.Sprintf("select /*+ %s */ g.id, w.d + 1 from g join w on g.parent = w.id where w.d < 100", hint)
+	}
+	query := func(hint string) string {
+		return "with recursive w(id, d) as (select id, 0 from seed union all " + recursivePart(hint) + ") " +
+			"select count(*), sum(id), sum(d), max(d) from w"
+	}
+	// cost returns the cost of the operator whose id contains name.
+	cost := func(sql, name string) float64 {
+		rows := tk.MustQuery("explain format = 'verbose' " + sql).Rows()
+		for _, row := range rows {
+			if strings.Contains(row[0].(string), name) {
+				c, err := strconv.ParseFloat(row[2].(string), 64)
+				require.NoError(t, err)
+				return c
+			}
+		}
+		require.Fail(t, "operator not found", "%s in %v", name, rows)
+		return 0
+	}
+
+	// The join type does not change the result.
+	expected := tk.MustQuery(query("inl_join(g)")).Rows()
+	require.Equal(t, "153", expected[0][0])
+	require.Equal(t, "50", expected[0][3])
+	for _, hint := range []string{"hash_join(g)", "merge_join(g)"} {
+		tk.MustQuery(query(hint)).Check(expected)
+	}
+
+	// g is read again by every iteration of a hash join or a merge join, so in the recursive part the
+	// join costs several times what the same join costs when it runs once. The cost of an index join
+	// follows the rows of the working table and is the same in both places.
+	tk.MustExec("create table w (id int, d int)")
+	tk.MustExec("insert into w values (1, 0), (2, 0), (3, 0)")
+	tk.MustExec("analyze table w all columns")
+	for _, tc := range []struct{ hint, op string }{{"hash_join(g)", "HashJoin"}, {"merge_join(g)", "MergeJoin"}} {
+		once := cost(recursivePart(tc.hint), tc.op)
+		perIteration := cost(query(tc.hint), "Recursive Part")
+		require.Greater(t, perIteration, 3*once, tc.hint)
+	}
+	once := cost(recursivePart("inl_join(g)"), "Join")
+	perIteration := cost(query("inl_join(g)"), "Recursive Part")
+	require.Less(t, perIteration, 2*once)
 }
