@@ -343,6 +343,10 @@ func (e *ProjectionExec) Close() error {
 			e.drainInputCh(w.inputCh)
 			e.drainOutputCh(w.outputCh)
 		}
+		// Close can be called again without a successful Open in between, for example
+		// when Apply re-opens its inner side and a sibling or child executor fails to
+		// open. Without this reset, finishCh would be closed a second time.
+		e.prepared = false
 	}
 	if e.BaseExecutorV2.RuntimeStats() != nil {
 		runtimeStats := &execdetails.RuntimeStatsWithConcurrencyInfo{}
