@@ -115,10 +115,6 @@ fn cached_prepared_index_lookup_uses_one_timestamp() {
                 panic!("expected rows");
             };
             let source = result.source();
-            assert!(
-                source.new_chunk().is_some(),
-                "prepared SELECT retains chunks"
-            );
             assert_eq!(source.next_batch(8).unwrap(), expected);
             assert_eq!(node.live.load(Ordering::Acquire), 1);
             assert!(source.next_batch(8).unwrap().is_empty());
@@ -158,8 +154,7 @@ fn prepared_cursor_retains_its_statement_overlay() {
     };
     let point_chunk = result
         .source()
-        .new_chunk()
-        .expect("cached point get returns a native executor");
+        .new_chunk();
     assert_eq!(
         point_chunk.required_rows(),
         1,

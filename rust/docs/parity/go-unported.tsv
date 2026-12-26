@@ -37,12 +37,11 @@ func	pkg/executor/join	95
 func	pkg/executor/metrics	1
 func	pkg/executor/mviewdeltamergeagg	3
 func	pkg/executor/sortexec	17
-func	pkg/expression	154
+func	pkg/expression	153
 func	pkg/expression/aggregation	3
 func	pkg/expression/fulltext	4
 func	pkg/expression/generator	21
 func	pkg/extworkload/client	1
-func	pkg/format/textrow	1
 func	pkg/importinto/jobstats	1
 func	pkg/importsdk	37
 func	pkg/inference	13
@@ -95,7 +94,7 @@ func	pkg/planner/core/generator/plan_cache	3
 func	pkg/planner/core/generator/shallow_ref	3
 func	pkg/planner/core/joinorder	24
 func	pkg/planner/core/operator/logicalop	44
-func	pkg/planner/core/operator/physicalop	52
+func	pkg/planner/core/operator/physicalop	51
 func	pkg/planner/core/rule	67
 func	pkg/planner/extstore	1
 func	pkg/planner/funcdep	1
@@ -116,7 +115,6 @@ func	pkg/resourcemanager/util	1
 func	pkg/server	34
 func	pkg/server/handler/optimizor	2
 func	pkg/server/handler/tikvhandler	10
-func	pkg/server/internal/column	1
 func	pkg/server/internal/packetio	9
 func	pkg/server/internal/resultset	2
 func	pkg/server/internal/testserverclient	9
@@ -149,7 +147,7 @@ func	pkg/store	2
 func	pkg/store/copr	24
 func	pkg/store/driver	3
 func	pkg/store/driver/options	1
-func	pkg/store/driver/txn	6
+func	pkg/store/driver/txn	5
 func	pkg/store/helper	3
 func	pkg/structure	5
 func	pkg/table	18
@@ -273,7 +271,7 @@ test	pkg/expression/fulltext	4
 test	pkg/expression/integration_test	53
 test	pkg/extworkload	2
 test	pkg/extworkload/client	1
-test	pkg/format/textrow	3
+test	pkg/format/textrow	1
 test	pkg/importinto/jobstats	2
 test	pkg/importsdk	30
 test	pkg/inference	9
@@ -380,7 +378,6 @@ test	pkg/server/handler/extractorhandler	1
 test	pkg/server/handler/optimizor	9
 test	pkg/server/handler/tikvhandler	13
 test	pkg/server/internal/advertisedstatus	8
-test	pkg/server/internal/column	1
 test	pkg/server/internal/dump	1
 test	pkg/server/internal/packetio	24
 test	pkg/server/internal/parse	2

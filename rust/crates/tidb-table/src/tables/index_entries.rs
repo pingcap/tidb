@@ -33,7 +33,7 @@ use tidb_tablecodec::table_key::encode_index_seek_key;
 use tidb_codec::Encoder;
 use tidb_datatype::{is_bin_collation, Datum, SessionTimeZone};
 use tidb_tablecodec::{
-    datum_with_prefix_len, decode_handle_in_index_value, decode_index_values_from_columns,
+    datum_with_prefix_len, decode_handle_in_index_value, decode_index_values_from_columns, TempIndexValueElem,
     encode_truncated_index_key_refs, generate_index_value_with_columns, render_index_values_from_columns,
     skip_index_key_columns,
     index_kv_is_unique, IndexColumn as CodecIndexColumn, IndexInfo as CodecIndexInfo,
@@ -44,6 +44,8 @@ use tidb_kv::{AssertionOp, CommonHandle, Key};
 use tidb_datatype::UNSPECIFIED_LENGTH;
 use tidb_kv::storage::{StorageError, TableStorage};
 
+use super::index_states::{encode_temp_value, gen_temp_idx_key_by_state, txn_handle, with_states};
+use super::table_meta::IndexState;
 use super::{datum_text, Index, TableCommon, KvTableError, TableHandle};
 
 /// One index entry `ADMIN CHECK` reads back.
@@ -1072,43 +1074,25 @@ impl TableCommon {
     ) -> Result<(), KvTableError> {
         // A partition being reorganized carries its own index set.
         let (indexes, nonpublic) = self.partition_index_sets(physical_id);
-        for index in indexes.iter() {
+        for (index, state) in with_states(&indexes, &nonpublic) {
             // A clustered PRIMARY's key IS the record handle; there is no
             // separate `_i` entry to write.
-            if index.clustered_primary {
+            if !state.is_index_writable() || index.clustered_primary {
                 continue;
             }
             if !self.index_condition_holds(index, row, zone)? {
                 continue;
             }
-            self.create_index_entries(store, 
+            self.create_index_entries(
+                store,
                 index,
-                row,
-                handle,
-                physical_id,
-                zone,
-                false,
-                lazy_dup_check,
-                pessimistic,
-                check_in_prewrite,
-            )?;
-        }
-        // Go `addIndices` walks `WritableIndices`, which include an index
-        // a DDL is still adding.
-        for index in nonpublic.iter() {
-            if !index.is_index_writable() || index.index.clustered_primary {
-                continue;
-            }
-            if !self.index_condition_holds(&index.index, row, zone)? {
-                continue;
-            }
-            self.create_nonpublic_index_entries(store, 
-                index,
+                state,
                 row,
                 handle,
                 physical_id,
                 zone,
                 connection_id,
+                false,
                 lazy_dup_check,
                 pessimistic,
                 check_in_prewrite,
@@ -1125,14 +1109,16 @@ impl TableCommon {
     /// unless the transaction's buffer already holds a live value for the key
     /// ("should not overwrite the key with un-commit flag").
     #[allow(clippy::too_many_arguments)]
-    pub fn create_index_entries(
+    pub(super) fn create_index_entries(
         &self,
         store: &dyn TableStorage,
         index: &Index,
+        state: IndexState,
         row: &[Datum],
         handle: &TableHandle,
         physical_id: i64,
         zone: &SessionTimeZone,
+        connection_id: Option<u64>,
         mut untouched: bool,
         lazy_dup_check: bool,
         pessimistic: bool,
@@ -1159,14 +1145,28 @@ impl TableCommon {
                 _ => None,
             }
         };
-        let duplicate_hint = || {
+        let duplicate_hint = || -> (Cow<'_, str>, Cow<'_, str>) {
             (
                 Cow::Owned(self.index_duplicate_value_text(index, row)),
                 Cow::Owned(self.qualified_key(index.read().name.original())),
             )
         };
+        let key_exists = || {
+            let (value, key) = duplicate_hint();
+            KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
+                &tidb_kv::kv_errors::ERR_KEY_EXISTS
+                    .fast_gen_by_args(&[value.into_owned().into(), key.into_owned().into()]),
+            ))
+        };
         for entry in self.index_entries_for_write(index, row, handle, physical_id, zone)? {
-            let key = Key::from_bytes(entry.key);
+            let (key, temp_key, key_version) = gen_temp_idx_key_by_state(state, entry.key)?;
+            // While the backfill runs, the temporary key is the one key
+            // written.
+            let (key, temp_key, key_is_temp) = match key {
+                Some(key) => (key, temp_key, false),
+                None => (temp_key.expect("a running backfill has a temporary key"), None, true),
+            };
+            let key = Key::from_bytes(key);
             if untouched {
                 match store.get_local(&key) {
                     Ok(staged) if !staged.is_empty() => continue,
@@ -1182,6 +1182,11 @@ impl TableCommon {
                     Err(error) => return Err(KvTableError::from(error)),
                 }
             }
+            if untouched && (key_is_temp || temp_key.is_some()) {
+                // Untouched entries never reach the storage, and nobody reads
+                // the temporary index's.
+                continue;
+            }
             let value = self.index_entry_value_marked(
                 index,
                 &entry.values,
@@ -1194,6 +1199,51 @@ impl TableCommon {
             )?;
             if untouched {
                 store.set(key, value).map_err(KvTableError::from)?;
+                continue;
+            }
+            // DDL may write the same non-distinct key, without locking the
+            // record; the statement locks the key itself.
+            let ddl_race_flags: &[tidb_kv::FlagsOp] = if !entry.distinct && state.may_ddl_merging_temp_index() {
+                &[tidb_kv::FlagsOp::SetNeedLocked]
+            } else {
+                &[]
+            };
+            if key_is_temp || temp_key.is_some() {
+                // The memory buffer alone cannot answer for a temporary key:
+                // a lazily checked value could overwrite its history.
+                let previous = if entry.distinct {
+                    let probe = temp_key.as_deref().unwrap_or(key.as_bytes());
+                    let (duplicate, previous) =
+                        self.fetch_duplicated_handle_for_temp_index_key(store, probe, key_version)?;
+                    if duplicate.is_some() {
+                        return Err(key_exists());
+                    }
+                    previous.unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let element = |value| TempIndexValueElem {
+                    value,
+                    handle: None,
+                    key_version,
+                    delete: false,
+                    distinct: entry.distinct,
+                    global: false,
+                };
+                if let Some(temp_key) = temp_key {
+                    let history = encode_temp_value(&previous, &element(value.clone()))?;
+                    store
+                        .set_with_flags(key, value, ddl_race_flags, AssertionOp::AssertNone)
+                        .map_err(KvTableError::from)?;
+                    store
+                        .set(Key::from_bytes(temp_key), history)
+                        .map_err(KvTableError::from)?;
+                } else {
+                    store
+                        .set(key, encode_temp_value(&previous, &element(value))?)
+                        .map_err(KvTableError::from)?;
+                }
+                self.add_one_temp_index_write(connection_id, !key_is_temp);
                 continue;
             }
             let overwritable_partitions = if entry.distinct { overwritable_partitions() } else { None };
@@ -1217,12 +1267,7 @@ impl TableCommon {
                         _ => None,
                     };
                     if !old_partition.is_some_and(|pid| ignored.contains(&pid)) {
-                        return Err(KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
-                            &tidb_kv::kv_errors::ERR_KEY_EXISTS.fast_gen_by_args(&[
-                                self.index_duplicate_value_text(index, row).into(),
-                                self.qualified_key(index.read().name.original()).into(),
-                            ]),
-                        )));
+                        return Err(key_exists());
                     }
                     // "Simply overwrite it": the first assertion set wins.
                     store
@@ -1237,18 +1282,22 @@ impl TableCommon {
             } else {
                 lazy_dup_check
             };
-            let assertion = if lazy_check && !pessimistic {
-                AssertionOp::AssertUnknown
-            } else {
-                AssertionOp::AssertNotExist
-            };
+            let (flags, assertion) = (
+                if entry.distinct {
+                    deferred_check_flags(lazy_check, pessimistic && check_in_prewrite)
+                } else {
+                    ddl_race_flags
+                },
+                if !state.is_public() {
+                    AssertionOp::AssertNone
+                } else if lazy_check && !pessimistic {
+                    AssertionOp::AssertUnknown
+                } else {
+                    AssertionOp::AssertNotExist
+                },
+            );
             store
-                .set_with_flags(
-                    key,
-                    value,
-                    deferred_check_flags(entry.distinct && lazy_check, pessimistic && check_in_prewrite),
-                    assertion,
-                )
+                .set_with_flags(key, value, flags, assertion)
                 .map_err(KvTableError::from)?;
         }
         Ok(())
@@ -1259,12 +1308,8 @@ impl TableCommon {
     /// non-distinct one while a DDL may be merging the temporary index into it
     /// (`mayDDLMergingTempIndex`: DDL writes that key without locking the
     /// record).
-    fn index_delete_flags(index: &Index, distinct: bool) -> &'static [tidb_kv::FlagsOp] {
-        let merging = matches!(
-            index.read().backfill_state,
-            tidb_model::BackfillState::READY_TO_MERGE | tidb_model::BackfillState::MERGING
-        );
-        if distinct || merging {
+    fn index_delete_flags(state: IndexState, distinct: bool) -> &'static [tidb_kv::FlagsOp] {
+        if distinct || state.may_ddl_merging_temp_index() {
             &[tidb_kv::FlagsOp::SetNeedLocked]
         } else {
             &[]
@@ -1272,21 +1317,94 @@ impl TableCommon {
     }
 
     /// Go `index.Delete` for one index over `row`: removes every entry key it
-    /// filed.
-    fn remove_index_entries(
+    /// filed (a distinct key only when it still names this row while a
+    /// backfill runs, #52914), and files a delete element in the temporary
+    /// index.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn remove_index_entries(
         &self,
         store: &dyn TableStorage,
         index: &Index,
+        state: IndexState,
         row: &[Datum],
         handle: &TableHandle,
         physical_id: i64,
         zone: &SessionTimeZone,
+        connection_id: Option<u64>,
     ) -> Result<(), KvTableError> {
+        // Go `fullHandle`: a global index's delete names the row's partition
+        // too.
+        let full_handle = || -> Result<tidb_kv::Handle, KvTableError> {
+            let handle = txn_handle(handle)?;
+            Ok(if index.read().global {
+                tidb_kv::PartitionHandle::new(physical_id, Some(handle)).into()
+            } else {
+                handle
+            })
+        };
         for (key, distinct) in self.index_keys_for_row(index, row, handle, physical_id, zone)? {
-            let flags = Self::index_delete_flags(index, distinct);
-            store
-                .delete_with_flags(Key::from_bytes(key), flags, AssertionOp::AssertExist)
-                .map_err(KvTableError::from)?;
+            let (key, temp_key, key_version) = gen_temp_idx_key_by_state(state, key)?;
+            // Read before the index key goes, as the history to append to.
+            let history = match &temp_key {
+                None => None,
+                Some(temp_key) => {
+                    let previous = if index.read().unique {
+                        self.get_key_in_txn(store, temp_key)?.unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let element = TempIndexValueElem {
+                        value: Vec::new(),
+                        handle: Some(full_handle()?),
+                        key_version,
+                        delete: true,
+                        distinct,
+                        global: index.read().global,
+                    };
+                    Some(encode_temp_value(if distinct { &previous } else { &[] }, &element)?)
+                }
+            };
+            if let Some(key) = key {
+                // The key may belong to an ingested row now. A global index
+                // value always encodes the partition, so the full handle is
+                // compared: the same handle in another partition is another
+                // row.
+                let replaced = distinct
+                    && state.backfill != tidb_model::BackfillState::INAPPLICABLE
+                    && match self.get_key_in_txn(store, &key)? {
+                        None => false,
+                        Some(origin) => {
+                            let origin = decode_handle_in_index_value(&origin)
+                                .map_err(|error| KvTableError::Encode(format!("{error:?}")))?;
+                            let full_handle = full_handle()?;
+                            !origin.is_some_and(|origin| full_handle.equal(&origin))
+                        }
+                    };
+                if !replaced {
+                    let assertion = if state.is_public() {
+                        AssertionOp::AssertExist
+                    } else {
+                        // The entry need not exist yet.
+                        AssertionOp::AssertNone
+                    };
+                    store
+                        .delete_with_flags(
+                            Key::from_bytes(key),
+                            Self::index_delete_flags(state, distinct),
+                            assertion,
+                        )
+                        .map_err(KvTableError::from)?;
+                }
+            }
+            if let (Some(temp_key), Some(history)) = (temp_key, history) {
+                store
+                    .set(Key::from_bytes(temp_key), history)
+                    .map_err(KvTableError::from)?;
+                self.add_one_temp_index_write(
+                    connection_id,
+                    key_version == tidb_tablecodec::TEMP_INDEX_KEY_TYPE_MERGE,
+                );
+            }
         }
         Ok(())
     }
@@ -1301,8 +1419,10 @@ impl TableCommon {
         zone: &SessionTimeZone,
         connection_id: Option<u64>,
     ) -> Result<(), KvTableError> {
+        // Go `removeRowIndices` walks `DeletableIndices`: every index that
+        // is not `StateNone`, a DDL's half-built ones included.
         let (indexes, nonpublic) = self.partition_index_sets(physical_id);
-        for index in indexes.iter() {
+        for (index, state) in with_states(&indexes, &nonpublic) {
             // A clustered PRIMARY's key IS the record handle; deleting the
             // row already removed it.
             if index.clustered_primary {
@@ -1311,18 +1431,7 @@ impl TableCommon {
             if !self.index_condition_holds(index, row, zone)? {
                 continue;
             }
-            self.remove_index_entries(store, index, row, handle, physical_id, zone)?;
-        }
-        // Go `removeRowIndices` walks `DeletableIndices`: every index that
-        // is not `StateNone`, a DDL's half-built ones included.
-        for index in nonpublic.iter() {
-            if index.index.clustered_primary {
-                continue;
-            }
-            if !self.index_condition_holds(&index.index, row, zone)? {
-                continue;
-            }
-            self.remove_nonpublic_index_entries(store, index, row, handle, physical_id, zone, connection_id)?;
+            self.remove_index_entries(store, index, state, row, handle, physical_id, zone, connection_id)?;
         }
         Ok(())
     }
@@ -1363,18 +1472,6 @@ impl TableCommon {
         // RPCs for `MemBuffer.Get()`.
         let write_untouched = write_untouched && store.filters_untouched_index_values() && !store.is_pipelined();
         let (indexes, nonpublic) = self.partition_index_sets(physical_id);
-        self.rebuild_update_record_indices(store, 
-            &nonpublic,
-            old_row,
-            new_row,
-            handle,
-            physical_id,
-            zone,
-            connection_id,
-            lazy_dup_check,
-            pessimistic,
-            check_in_prewrite,
-        )?;
         // Under case-insensitive or PAD SPACE collations a common-handle column
         // can change its raw bytes (`'ABC'` -> `'abc'`) while keeping the exact
         // same collation-encoded `TableHandle`. Secondary index values embed
@@ -1384,21 +1481,29 @@ impl TableCommon {
             .common_handle_offsets
             .iter()
             .all(|offset| old_row.get(*offset) == new_row.get(*offset));
-        let create = |index, untouched| {
+        let create = |index, state: IndexState, untouched| {
+            if !state.is_index_writable() {
+                return Ok(());
+            }
             self.create_index_entries(
                 store,
                 index,
+                state,
                 new_row,
                 handle,
                 physical_id,
                 zone,
+                connection_id,
                 untouched,
                 lazy_dup_check,
                 pessimistic,
                 check_in_prewrite,
             )
         };
-        for index in indexes.iter() {
+        let remove = |index, state| {
+            self.remove_index_entries(store, index, state, old_row, handle, physical_id, zone, connection_id)
+        };
+        for (index, state) in with_states(&indexes, &nonpublic) {
             // A clustered PRIMARY's key IS the record handle; updating the row
             // already rewrote it.
             if index.clustered_primary {
@@ -1409,11 +1514,11 @@ impl TableCommon {
             match (old_holds, new_holds) {
                 (false, false) => continue,
                 (false, true) => {
-                    create(index, false)?;
+                    create(index, state, false)?;
                     continue;
                 }
                 (true, false) => {
-                    self.remove_index_entries(store, index, old_row, handle, physical_id, zone)?;
+                    remove(index, state)?;
                     continue;
                 }
                 (true, true) => {}
@@ -1433,7 +1538,7 @@ impl TableCommon {
                 // (`rebuildUpdateRecordIndices` without
                 // `SkipWriteUntouchedIndices`).
                 if write_untouched {
-                    create(index, true)?;
+                    create(index, state, true)?;
                 }
                 continue;
             }
@@ -1441,10 +1546,11 @@ impl TableCommon {
             // arrays may share. Go `rebuildUpdateRecordIndices` removes every
             // old key and then creates every new one; a shared key keeps the
             // delete's AssertExist because the first assertion wins
-            // (`setAssertion`).
-            if self.mv_index(index) {
-                self.remove_index_entries(store, index, old_row, handle, physical_id, zone)?;
-                create(index, false)?;
+            // (`setAssertion`). The entries of an index a DDL is still adding
+            // are always filed anew: its temporary index records each change.
+            if self.mv_index(index) || !state.is_public() {
+                remove(index, state)?;
+                create(index, state, false)?;
                 continue;
             }
             let old_values: Vec<_> = self.projected_index_values(index, old_row).collect();
@@ -1481,7 +1587,7 @@ impl TableCommon {
                     // one it leaves the entry in the membuffer, where the
                     // transaction's `UnionScanExec` reads it.
                     if write_untouched {
-                        let old_flags = Self::index_delete_flags(index, old_distinct);
+                        let old_flags = Self::index_delete_flags(state, old_distinct);
                         store
                             .delete_with_flags(
                                 Key::from_bytes(old_key),
@@ -1538,7 +1644,7 @@ impl TableCommon {
             } else {
                 false
             };
-            let old_flags = Self::index_delete_flags(index, old_distinct);
+            let old_flags = Self::index_delete_flags(state, old_distinct);
             store
                 .delete_with_flags(
                     Key::from_bytes(old_key),
@@ -1876,12 +1982,12 @@ pub fn duplicate_value_text(values: &[Datum]) -> String {
 pub(super) fn duplicate_value_text_parts(values: impl Iterator<Item = impl Borrow<Datum>>) -> String {
     values
         .map(|value| match value.borrow() {
-            Datum::Bytes(bytes) => super::fmt_non_ascii_printable_char_to_hex(bytes),
+            Datum::Bytes(bytes) => tidb_stringutil::fmt_non_ascii_printable_char_to_hex(bytes, bytes.len(), true),
             Datum::Bit(literal) | Datum::BinaryLiteral(literal) => {
-                super::fmt_non_ascii_printable_char_to_hex(literal.as_bytes())
+                tidb_stringutil::fmt_non_ascii_printable_char_to_hex(literal.as_bytes(), literal.as_bytes().len(), true)
             }
             Datum::String(text) if text.collation() == tidb_charset::Collation::Binary => {
-                super::fmt_non_ascii_printable_char_to_hex(text.bytes())
+                tidb_stringutil::fmt_non_ascii_printable_char_to_hex(text.bytes(), text.bytes().len(), true)
             }
             value => datum_text(value),
         })

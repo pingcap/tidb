@@ -55,6 +55,9 @@ pub struct PreparedAst {
     charset_info: tidb_variable::vars::CharsetInfo,
     /// Go `PlanCacheStmt.dbName` / `tblName`.
     table_names: PreparedTableNames,
+    /// The tables the build resolved (`StmtCtx.RelatedTableIDs`), a view's
+    /// base tables included, as `(database, name)`.
+    related_tables: Arc<[(tidb_ast::Name, tidb_ast::Name)]>,
     /// The statement's parameter markers in binding order, once asked
     /// ([`Self::marker_orders`]); shared by clones.
     marker_orders: Arc<std::sync::OnceLock<Vec<usize>>>,
@@ -131,37 +134,6 @@ pub fn check_related_tables(
 }
 
 impl PreparedAst {
-    /// Go `ast.Prepared` of a statement parsed from `sql` under `schema_version`.
-    pub fn from_parsed(
-        schema_version: u64,
-        sql: String,
-        statement: Stmt,
-        parameter_count: usize,
-        privilege_requests: Vec<crate::table_privilege::TablePrivilegeRequest>,
-        dml_plan: Option<PlanCacheStmt>,
-        select_plan: Option<PlanCacheStmt>,
-        cacheable: Result<(), String>,
-        snapshot_ts_evaluator: Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
-        charset_info: tidb_variable::vars::CharsetInfo,
-    ) -> Self {
-        Self {
-            schema_version: Arc::new(std::sync::atomic::AtomicU64::new(schema_version)),
-            sql: sql.into(),
-            lock_clauses: crate::access_path::LockClauses::of(&statement),
-            statement: Arc::new(statement),
-            parameter_count,
-            privilege_requests: privilege_requests.into(),
-            dml_plan: dml_plan.map(Arc::new),
-            select_plan: select_plan.map(Arc::new),
-            stmt_cacheable: cacheable.is_ok(),
-            uncacheable_reason: cacheable.err().map(Arc::from),
-            snapshot_ts_evaluator,
-            charset_info,
-            table_names: PreparedTableNames::default(),
-            marker_orders: Arc::default(),
-        }
-    }
-
     /// The order in which binding visits this statement's parameter markers
     /// ([`tidb_planner::plan_cache::statement_marker_orders`]): an EXECUTE
     /// that serves a cached plan checks its values against it
@@ -183,6 +155,12 @@ impl PreparedAst {
     #[must_use]
     pub fn table_names(&self) -> &PreparedTableNames {
         &self.table_names
+    }
+
+    /// The tables the build resolved, as `(database, name)`.
+    #[must_use]
+    pub fn related_tables(&self) -> &[(tidb_ast::Name, tidb_ast::Name)] {
+        &self.related_tables
     }
 
     /// Go `PlanCacheStmt.SnapshotTSEvaluator`.
@@ -337,121 +315,129 @@ pub trait PreparedAstCompile: super::CompilerSession {
 
     /// [`Self::prepare_ast`] over the statement the front end already parsed
     /// from `sql` (Go `PrepareExec` works on the node `ParseSQL` produced).
-    fn prepare_ast_parsed(
-        &mut self,
-        sql: &str,
-        mut statement: Stmt,
-    ) -> Result<PreparedAst, DriverError> {
+    fn prepare_ast_parsed(&mut self, sql: &str, statement: Stmt) -> Result<PreparedAst, DriverError> {
         // Go `PrepareExec.needReset`: the binary protocol's PREPARE resets
         // the statement context itself.
         self.reset_statement_related_table_ids();
-        // Go `GeneratePlanCacheStmtWithAST`: DDL statements can not accept
-        // parameters.
-        if matches!(statement, Stmt::Ddl(_)) && crate::parsed_parameter_count(&statement) > 0 {
+        self.generate_plan_cache_stmt_with_ast(sql, statement, true)
+    }
+
+    /// Go `GeneratePlanCacheStmtWithAST` for PREPARE. Under `need_reset`
+    /// (Go `PrepareExec.needReset`, the binary protocol) the statement is
+    /// planned in its own context; the SQL `PREPARE` plans it in PREPARE's,
+    /// which `ResetContextOfStmt`'s default arm lets ignore truncation.
+    fn generate_plan_cache_stmt_with_ast(
+        &mut self,
+        sql: &str,
+        mut statement: Stmt,
+        need_reset: bool,
+    ) -> Result<PreparedAst, DriverError> {
+        use super::prepared::PrepareExec as _;
+        let parameter_count = crate::parsed_parameter_count(&statement);
+        // DDL statements can not accept parameters.
+        if matches!(statement, Stmt::Ddl(_)) && parameter_count > 0 {
             return Err(DriverError::from(
                 tidb_plannererrors::ERR_PREPARE_DDL.gen_with_stack_by_args(&[]),
             ));
         }
-        // Go `GeneratePlanCacheStmtWithAST` preprocesses the node first
-        // (`handleTableName` pins every unqualified name to the current
-        // database), then collects the `VisitInfos` from it -- so the retained
-        // statement, its requests and every EXECUTE name the same tables.
+        if super::prepared::is_unpreparable(&statement) {
+            return Err(DriverError::from(
+                tidb_plannererrors::ERR_UNSUPPORTED_PS.gen_with_stack_by_args(&[]),
+            ));
+        }
+        // The PREPARE response counts the parameters in two bytes.
+        if parameter_count > usize::from(u16::MAX) {
+            return Err(DriverError::from(
+                tidb_plannererrors::ERR_PS_MANY_PARAM.gen_with_stack_by_args(&[]),
+            ));
+        }
+        // `handleTableName` pins every unqualified name to the database
+        // current now, so the retained statement, its requests and every
+        // EXECUTE after a `USE` name the same tables.
         let preprocessed =
             tidb_planner::preprocess::preprocess_in_prepare(&mut statement, self.preprocess_context())
                 .map_err(crate::driver::planner_error_to_driver)?;
         self.append_noop_warnings(&preprocessed);
+        self.deny_missing_tables_without_privileges(&statement)?;
         let (snapshot_ts_evaluator, stale_info_schema) =
             self.prepare_stale_read(&statement, &preprocessed)?;
-        let parameter_count = crate::parsed_parameter_count(&statement);
-        let privilege_requests = self.collect_prepared_privileges(&statement, false)?;
-        let planner_context =
-            self.statement_context_for_stmt(&statement, false).without_optimize_engine_removal();
-        // Go `GeneratePlanCacheStmtWithAST`'s build: a PREPARE of what does
-        // not plan is refused now, against the schema it resolves in. The
-        // entry keys on the tables the build resolved
-        // (`StmtCtx.RelatedTableIDs`), a view's base tables included.
-        let cacheable;
-        let related_tables: Vec<tidb_infoschema::CatalogTableKey> = {
-            use super::prepared::PrepareExec as _;
-            let validated_query = self.prepare_validated_query(&statement)?;
-            let catalog = match &stale_info_schema {
-                Some(catalog) => catalog.clone(),
-                None => self.with_catalog_scope(true, |catalog| Ok(catalog.clone()))?,
-            };
-            self.check_prepared_tables(&statement, &catalog)?;
-            cacheable = self.plan_cache_stmt_cacheable(&mut statement.clone(), &catalog);
-            self.check_prepare_plan(&statement, validated_query.as_ref(), parameter_count, &catalog, &planner_context)?;
-            self.statement_related_table_ids()
-                .into_iter()
-                .filter_map(|id| {
-                    let (database, table) = catalog.table_by_id(id)?;
-                    let name = table.read_meta().name.original().to_owned();
-                    Some(tidb_infoschema::CatalogTableKey::new(database, &name))
-                })
-                .collect()
+        let validated_query = self.prepare_validated_query(&statement)?;
+        // The context's sequence and key-decode snapshots consult the
+        // catalog, so it is built before the catalog is locked.
+        let planner_context = if need_reset {
+            self.statement_context_for_stmt(&statement, false)
+        } else {
+            self.statement_context(false).with_truncate_level(tidb_exprctx::ErrorLevel::Ignore)
+        }
+        .without_optimize_engine_removal();
+        let reads_stale = stale_info_schema.is_some();
+        // PREPARE resolves against the session's infoschema, LOCAL temporary
+        // tables included, under the open transaction.
+        let catalog = match stale_info_schema {
+            Some(catalog) => catalog,
+            None => self.with_catalog_scope(true, |catalog| Ok(catalog.clone()))?,
         };
-        let (dml_plan, select_plan) = {
-            let guard;
-            let catalog = match &stale_info_schema {
-                Some(catalog) => catalog,
-                None => {
-                    guard = self.lock_catalog()?;
-                    &*guard
-                }
-            };
+        self.check_prepared_tables(&statement, &catalog)?;
+        let cacheable = self.plan_cache_stmt_cacheable(&mut statement, &catalog);
+        self.check_prepare_plan(&statement, validated_query.as_ref(), parameter_count, &catalog, &planner_context)?;
+        // The entry keys on the tables the build resolved.
+        let related_tables: Vec<(tidb_ast::Name, tidb_ast::Name)> = self
+            .statement_related_table_ids()
+            .into_iter()
+            .filter_map(|id| {
+                let (database, table) = catalog.table_by_id(id)?;
+                Some((database.into(), table.read_meta().name.original().into()))
+            })
+            .collect();
+        let retain = |plan: PlanCacheStmt| {
+            let tables = related_tables
+                .iter()
+                .map(|(database, name)| tidb_infoschema::CatalogTableKey::new(database, name));
+            Arc::new(plan.with_related_tables(tables).with_sql(sql))
+        };
+        let (select_plan, dml_plan) = if cacheable.is_ok() {
+            let current_db = self.session_vars().current_db.as_str();
             (
-                if cacheable.is_ok() {
-                    crate::build_prepared_dml_plan(
-                        &statement,
-                        parameter_count,
-                        &catalog,
-                        self.session_vars().current_db.as_str(),
-                    )?
-                    .map(|plan| plan.with_related_tables(related_tables.iter().cloned()).with_sql(sql))
-                } else {
-                    None
-                },
-                cacheable
-                    .is_ok()
-                    .then(|| {
-                        crate::build_prepared_select_plan(
-                            &statement,
-                            parameter_count,
-                            &catalog,
-                            self.session_vars().current_db.as_str(),
-                            &planner_context,
-                        )
-                        .map(|plan| plan.with_related_tables(related_tables.iter().cloned()).with_sql(sql))
-                    })
-                    .flatten(),
+                crate::build_prepared_select_plan(&statement, parameter_count, &catalog, current_db, &planner_context)
+                    .map(retain),
+                crate::build_prepared_dml_plan(&statement, parameter_count, &catalog, current_db)?.map(retain),
             )
+        } else {
+            (None, None)
         };
-        // Go `GeneratePlanCacheStmtWithAST` ends with `checkPreparedPriv`:
-        // PREPARE itself is refused without the statement's privileges.
+        // The build reads each variable as its value now, and its visit infos
+        // are what `checkPreparedPriv` checks: PREPARE itself is refused
+        // without the statement's privileges.
+        let built = match &validated_query {
+            Some(bound @ Stmt::Dml(_)) => bound,
+            _ => &statement,
+        };
+        let privilege_requests = self.collect_prepared_privileges(built, !need_reset)?;
         self.check_table_privilege_requests(&privilege_requests)?;
-        let schema_version = match &stale_info_schema {
-            Some(catalog) => catalog.schema_version(),
-            None => self.lock_catalog()?.schema_version(),
+        // The version PREPARE planned against, a stale read's included.
+        let schema_version = if reads_stale {
+            catalog.schema_version()
+        } else {
+            self.with_catalog_mut(|catalog| Ok(catalog.schema_version()))?
         };
-        Ok(PreparedAst::from_parsed(
-            schema_version,
-            sql.to_owned(),
-            statement,
+        Ok(PreparedAst {
+            schema_version: Arc::new(std::sync::atomic::AtomicU64::new(schema_version)),
+            sql: sql.into(),
+            lock_clauses: crate::access_path::LockClauses::of(&statement),
+            statement: Arc::new(statement),
             parameter_count,
-            privilege_requests,
+            privilege_requests: privilege_requests.into(),
             dml_plan,
             select_plan,
-            cacheable,
+            stmt_cacheable: cacheable.is_ok(),
+            uncacheable_reason: cacheable.err().map(Arc::from),
             snapshot_ts_evaluator,
-            self.session_vars().charset_info(),
-        ))
+            charset_info: self.session_vars().charset_info(),
+            table_names: PreparedTableNames::default(),
+            related_tables: related_tables.into(),
+            marker_orders: Arc::default(),
+        })
     }
-
-
-
-
-
-
 }
 
 impl<T: super::CompilerSession> PreparedAstCompile for T {}

@@ -24,7 +24,7 @@ use super::{AggDescError, AggFunctionMode, BaseFuncDesc};
 use tidb_expr::column::Column;
 use tidb_expr::constant::Constant;
 use tidb_exprctx::context::Columns;
-use tidb_expr::expr_util::{evaluate_expr_with_null, RealFunctionBuilder, SubstituteOptions};
+use tidb_expr::expr_util::{evaluate_expr_with_null, FunctionBuilder, SubstituteOptions};
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode, FieldTypeFlags};
@@ -308,13 +308,13 @@ impl AggFuncDesc {
     /// arm becomes [`AggDescError::UnsupportedAggFunction`].
     pub fn eval_null_value_in_outer_join(
         &self,
-        ctx: &impl Columns,
+        builder: &dyn FunctionBuilder,
         schema: &Schema,
     ) -> Result<(Datum, bool), AggDescError> {
         match self.base.name.as_str() {
             names::COUNT | names::MAX_COUNT | names::MIN_COUNT => {
                 for arg in &self.base.args {
-                    let (value, ok) = self.const_of_null_input(ctx, schema, arg)?;
+                    let (value, ok) = self.const_of_null_input(builder, schema, arg)?;
                     if !ok || value.is_null() {
                         return Ok((Datum::Null, ok));
                     }
@@ -323,7 +323,7 @@ impl AggFuncDesc {
             }
             names::SUM | names::SUM_INT | names::MAX | names::MIN | names::FIRST_ROW => {
                 let arg = self.first_arg()?;
-                let (value, ok) = self.const_of_null_input(ctx, schema, arg)?;
+                let (value, ok) = self.const_of_null_input(builder, schema, arg)?;
                 if !ok || value.is_null() {
                     return Ok((Datum::Null, ok));
                 }
@@ -332,7 +332,7 @@ impl AggFuncDesc {
             names::AVG | names::GROUP_CONCAT => Ok((Datum::Null, false)),
             names::BIT_AND => {
                 let arg = self.first_arg()?;
-                let (value, ok) = self.const_of_null_input(ctx, schema, arg)?;
+                let (value, ok) = self.const_of_null_input(builder, schema, arg)?;
                 if !ok || value.is_null() {
                     return Ok((Datum::new_uint(u64::MAX), true));
                 }
@@ -340,7 +340,7 @@ impl AggFuncDesc {
             }
             names::BIT_OR | names::BIT_XOR => {
                 let arg = self.first_arg()?;
-                let (value, ok) = self.const_of_null_input(ctx, schema, arg)?;
+                let (value, ok) = self.const_of_null_input(builder, schema, arg)?;
                 if !ok || value.is_null() {
                     return Ok((Datum::new_int(0), true));
                 }
@@ -360,13 +360,12 @@ impl AggFuncDesc {
     /// `*Constant` type assertion. The bool is Go's `ok`.
     fn const_of_null_input(
         &self,
-        ctx: &impl Columns,
+        builder: &dyn FunctionBuilder,
         schema: &Schema,
         arg: &Expression,
     ) -> Result<(Datum, bool), AggDescError> {
-        let builder = RealFunctionBuilder::new(ctx);
-        let options = SubstituteOptions::new(&builder);
-        let result = evaluate_expr_with_null(arg, schema, true, ctx, &options)
+        let options = SubstituteOptions::new(builder);
+        let result = evaluate_expr_with_null(arg, schema, true, false, &options)
             .map_err(|_| AggDescError::MissingArgument("evaluate_expr_with_null"))?;
         match result {
             Expression::Constant(Constant { value, .. }) => Ok((value, true)),

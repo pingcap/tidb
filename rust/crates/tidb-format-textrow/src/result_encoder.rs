@@ -12,16 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Source-shaped result charset policy.
-//!
-//! This leaf ports the decision boundary in
-//! `pkg/format/textrow/result_encoder.go`.  It deliberately does not pretend
-//! to be a general character-set conversion library: the currently registered
-//! binary/UTF-8/Latin-1 paths are byte preserving (which is also what TiDB's
-//! Go implementations do for those paths), while other supported encodings
-//! use the complete `pkg/parser/charset` authority in `tidb-datatype`.
+//! Go `pkg/format/textrow/result_encoder.go`: which character set a result's
+//! metadata and row data are encoded in.
 
-use std::{borrow::Cow, fmt};
+use std::borrow::Cow;
 
 use tidb_charset::{Charset, Encoding, TransformOp};
 
@@ -51,18 +45,6 @@ pub const BINARY_DEFAULT_COLLATION_ID: u16 = 63;
 pub const GBK_DEFAULT_COLLATION_ID: u16 = 28;
 /// MySQL's GB18030 default collation ID.
 pub const GB18030_DEFAULT_COLLATION_ID: u16 = 248;
-
-/// Errors for result charset state that is outside the currently ported
-/// column/data registry boundary. Unknown session charset names follow Go's
-/// binary fallback and therefore are not errors here.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ResultEncoderError {
-    /// A column collation ID is not registered by the datatype leaf.
-    UnsupportedCollationId(u16),
-    /// Data encoding was requested before `update_data_encoding` supplied a
-    /// column collation.
-    DataEncodingUnset,
-}
 
 /// Character sets that can be emitted by the result protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,17 +94,6 @@ impl ResultCharset {
     }
 }
 
-impl fmt::Display for ResultEncoderError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnsupportedCollationId(id) => write!(f, "unsupported result collation id {id}"),
-            Self::DataEncodingUnset => f.write_str("result data charset was not initialized"),
-        }
-    }
-}
-
-impl std::error::Error for ResultEncoderError {}
-
 /// Go `IsStringColumnType`: whether a MySQL field type is a non-binary
 /// string-like type for text-protocol metadata charset rewriting. A vector
 /// column pretends to be a non-binary string to the client.
@@ -149,17 +120,15 @@ pub fn is_string_column_type(type_code: u8) -> bool {
     )
 }
 
-/// Encodes text-protocol metadata and row bytes using TiDB's result charset
-/// policy.
-///
-/// `result_charset` is the session `@@character_set_results` value.  An empty
-/// value models Go's `isNull` state and therefore leaves data in its column
-/// charset.  Callers must call [`Self::update_data_encoding`] once per column
-/// before encoding a non-null/non-binary result.
+/// Go `ResultEncoder`: encodes column names and values in
+/// `@@character_set_results`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResultEncoder {
+    /// `None` is Go's `isNull`: the variable is unset.
     result_charset: Option<ResultCharset>,
-    data_charset: Option<ResultCharset>,
+    /// Go `dataEncoding`: the character set of the column being encoded.
+    data_charset: ResultCharset,
+    /// Go `dataIsBinary`.
     data_is_binary: bool,
 }
 
@@ -170,38 +139,22 @@ impl ResultEncoder {
     pub const fn null() -> Self {
         Self {
             result_charset: None,
-            data_charset: None,
+            data_charset: ResultCharset::Binary,
             data_is_binary: false,
         }
     }
 
-    /// Creates an encoder from a session charset name.
-    ///
-    /// The empty string is the source null-result state. Charset aliases such
-    /// as `utf8mb3` are resolved through the datatype registry. An unknown
-    /// spelling follows Go's `FindEncodingTakeUTF8AsNoop` binary fallback and
-    /// is retained as [`ResultCharset::Unknown`] for its metadata number.
-    pub fn new(result_charset: &str) -> Result<Self, ResultEncoderError> {
-        let result_charset = if result_charset.is_empty() {
-            None
-        } else {
-            // Go's FindEncodingTakeUTF8AsNoop returns the binary encoder for
-            // an unknown name instead of refusing construction. Keep that
-            // fallback distinct from an explicit `binary` result charset:
-            // ColumnCharsetID still asks CharsetNameToID and therefore emits
-            // zero for an unknown spelling, while binary data uses the
-            // column's own charset.
-            Some(
+    /// Go `NewResultEncoder`. An unknown name encodes as binary and is
+    /// advertised as character set 0, as Go's lookups answer for it.
+    #[must_use]
+    pub fn new(result_charset: &str) -> Self {
+        Self {
+            result_charset: (!result_charset.is_empty()).then(|| {
                 Charset::from_name(result_charset)
-                    .map(ResultCharset::from_datatype)
-                    .unwrap_or(ResultCharset::Unknown),
-            )
-        };
-        Ok(Self {
-            result_charset,
-            data_charset: None,
-            data_is_binary: false,
-        })
+                    .map_or(ResultCharset::Unknown, ResultCharset::from_datatype)
+            }),
+            ..Self::null()
+        }
     }
 
     /// Returns the registered session result charset, or `None` for Go's
@@ -237,78 +190,48 @@ impl ResultEncoder {
         charset_default_collation_id(result_charset)
     }
 
-    /// Updates the data charset from a source column collation ID.
-    ///
-    /// TiDB's current result registry supports the binary/ASCII/Latin-1,
-    /// UTF-8, and GBK collation rows represented here. Other IDs return an
-    /// explicit error until their registry rows and conversion
-    /// implementations are ported.
-    pub fn update_data_encoding(&mut self, collation_id: u16) -> Result<(), ResultEncoderError> {
-        let charset = Charset::from_collation_id(i32::from(collation_id))
-            .map(ResultCharset::from_datatype)
-            .ok_or(ResultEncoderError::UnsupportedCollationId(collation_id))?;
-        self.data_is_binary = charset == ResultCharset::Binary;
-        self.data_charset = Some(charset);
-        Ok(())
+    /// Go `UpdateDataEncoding`: the collation ID of the column whose values
+    /// [`Self::encode_data`] encodes next.
+    pub fn update_data_encoding(&mut self, collation_id: u16) {
+        self.data_charset = Charset::from_collation_id(i32::from(collation_id)).map_or_else(
+            || {
+                tidb_logutil::bg_logger().warn(
+                    "unknown charset ID",
+                    &[tidb_logutil::zap_error(&format!("Unknown collation id {collation_id}"))],
+                );
+                ResultCharset::Utf8Mb4
+            },
+            ResultCharset::from_datatype,
+        );
+        self.data_is_binary = collation_id == BINARY_DEFAULT_COLLATION_ID;
     }
 
-    /// Encodes metadata bytes with `@@character_set_results`.
-    ///
-    /// Binary and UTF-8 are source no-op paths. ASCII uses Go's replacement
-    /// mode (`OpEncodeReplace`) and therefore emits `?` for an invalid group;
-    /// the Go implementation logs the conversion error and still returns the
-    /// replacement bytes, so this API preserves that behavior.
-    pub fn encode_meta(&self, src: &[u8]) -> Result<Vec<u8>, ResultEncoderError> {
-        Ok(self.encode_meta_cow(src)?.into_owned())
+    /// Go `EncodeMeta`: encodes metadata such as a column name.
+    #[must_use]
+    pub fn encode_meta<'a>(&self, src: &'a [u8]) -> Cow<'a, [u8]> {
+        encode_with(src, self.result_charset.unwrap_or(ResultCharset::Binary))
     }
 
-    /// Encodes metadata bytes, borrowing `src` when they pass through unchanged.
-    pub fn encode_meta_cow<'a>(&self, src: &'a [u8]) -> Result<Cow<'a, [u8]>, ResultEncoderError> {
-        let charset = self.result_charset.unwrap_or(ResultCharset::Binary);
-        Ok(match charset.encoding() {
-            Encoding::Binary => Cow::Borrowed(src),
-            encoding => encoding.transform_cow(src, TransformOp::ENCODE_REPLACE).0,
-        })
+    /// Go `EncodeData`: encodes a row value. The column's character set is
+    /// used instead of `@@character_set_results` when that is unset or
+    /// binary, or when the column is binary.
+    #[must_use]
+    pub fn encode_data<'a>(&self, src: &'a [u8]) -> Cow<'a, [u8]> {
+        encode_with(
+            src,
+            match self.result_charset {
+                Some(result) if result != ResultCharset::Binary && !self.data_is_binary => result,
+                _ => self.data_charset,
+            },
+        )
     }
+}
 
-    /// Encodes row data using the source column/session precedence rule.
-    ///
-    /// A null result, a binary session result, or a binary column uses the
-    /// column charset. All other columns use the session result charset.
-    pub fn encode_data(&self, src: &[u8]) -> Result<Vec<u8>, ResultEncoderError> {
-        Ok(self.encode_data_cow(src)?.into_owned())
-    }
-
-    /// Encodes row data, borrowing the source bytes when they pass through unchanged.
-    pub fn encode_data_cow<'a>(&self, src: &'a [u8]) -> Result<Cow<'a, [u8]>, ResultEncoderError> {
-        Ok(match self.data_encoding()? {
-            Encoding::Binary => Cow::Borrowed(src),
-            encoding => encoding.transform_cow(src, TransformOp::ENCODE_REPLACE).0,
-        })
-    }
-
-    /// Owned counterpart of [`Self::encode_data`].  The binary prepared-result
-    /// writer already owns string cells, so the UTF-8/binary no-op encodings
-    /// can retain that allocation instead of cloning every cell once more.
-    pub fn encode_data_owned(&self, src: Vec<u8>) -> Result<Vec<u8>, ResultEncoderError> {
-        Ok(match self.data_encoding()? {
-            Encoding::Binary => src,
-            encoding => encoding
-                .transform_owned(src, TransformOp::ENCODE_REPLACE)
-                .into_parts()
-                .0,
-        })
-    }
-
-    fn data_encoding(&self) -> Result<Encoding, ResultEncoderError> {
-        let column = self
-            .data_charset
-            .ok_or(ResultEncoderError::DataEncodingUnset)?;
-        let charset = match self.result_charset {
-            Some(result) if result != ResultCharset::Binary && !self.data_is_binary => result,
-            _ => column,
-        };
-        Ok(charset.encoding())
+/// Go `encodeWith`: bytes `charset` cannot represent are replaced.
+fn encode_with(src: &[u8], charset: ResultCharset) -> Cow<'_, [u8]> {
+    match charset.encoding() {
+        Encoding::Binary => Cow::Borrowed(src),
+        encoding => encoding.transform_cow(src, TransformOp::ENCODE_REPLACE).0,
     }
 }
 
@@ -328,14 +251,14 @@ fn charset_default_collation_id(charset: ResultCharset) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_string_column_type, ResultEncoder, ResultEncoderError, ASCII_DEFAULT_COLLATION_ID,
+        is_string_column_type, ResultEncoder, ASCII_DEFAULT_COLLATION_ID,
         BINARY_DEFAULT_COLLATION_ID, GBK_DEFAULT_COLLATION_ID, LATIN1_DEFAULT_COLLATION_ID,
         UTF8MB4_DEFAULT_COLLATION_ID,
     };
 
     #[test]
     fn source_column_charset_id_preserves_binary_and_non_string_columns() {
-        let encoder = ResultEncoder::new("utf8mb4").expect("registered charset");
+        let encoder = ResultEncoder::new("utf8mb4");
         assert_eq!(
             encoder.column_charset_id(47, true),
             UTF8MB4_DEFAULT_COLLATION_ID
@@ -345,7 +268,7 @@ mod tests {
             encoder.column_charset_id(BINARY_DEFAULT_COLLATION_ID, true),
             BINARY_DEFAULT_COLLATION_ID
         );
-        let null_encoder = ResultEncoder::new("").expect("null result charset");
+        let null_encoder = ResultEncoder::new("");
         assert_eq!(null_encoder.column_charset_id(47, true), 47);
     }
 
@@ -361,13 +284,11 @@ mod tests {
 
     #[test]
     fn source_meta_and_utf8_data_are_byte_preserving() {
-        let mut encoder = ResultEncoder::new("utf8mb4").expect("registered charset");
-        encoder
-            .update_data_encoding(47)
-            .expect("latin1 registry row");
+        let mut encoder = ResultEncoder::new("utf8mb4");
+        encoder.update_data_encoding(47);
         let bytes = [0xff, 0x00, 0xc3, 0x28];
-        assert_eq!(encoder.encode_meta(&bytes).unwrap(), bytes);
-        assert_eq!(encoder.encode_data(&bytes).unwrap(), bytes);
+        assert_eq!(encoder.encode_meta(&bytes).as_ref(), bytes);
+        assert_eq!(encoder.encode_data(&bytes).as_ref(), bytes);
     }
 
     #[test]
@@ -375,37 +296,30 @@ mod tests {
         // Go `encodingLatin1.Transform` returns its source: UTF-8 server text
         // (EXPLAIN's tree glyphs) and raw latin1 bytes both go out unchanged
         // under `character_set_results = latin1`.
-        let mut encoder = ResultEncoder::new("latin1").expect("registered charset");
-        encoder
-            .update_data_encoding(UTF8MB4_DEFAULT_COLLATION_ID)
-            .expect("utf8mb4 registry row");
+        let mut encoder = ResultEncoder::new("latin1");
+        encoder.update_data_encoding(UTF8MB4_DEFAULT_COLLATION_ID);
         for bytes in ["└─é".as_bytes(), b"\xe9", b"\xff\x00\xc3\x28"] {
-            assert_eq!(encoder.encode_meta(bytes).unwrap(), bytes);
-            assert_eq!(encoder.encode_data(bytes).unwrap(), bytes);
-            assert_eq!(encoder.encode_data_owned(bytes.to_vec()).unwrap(), bytes);
+            assert_eq!(encoder.encode_meta(bytes).as_ref(), bytes);
+            assert_eq!(encoder.encode_data(bytes).as_ref(), bytes);
         }
     }
 
     #[test]
     fn source_binary_result_uses_column_charset_and_ascii_replaces_invalid() {
-        let mut binary = ResultEncoder::new("binary").expect("registered charset");
-        binary
-            .update_data_encoding(ASCII_DEFAULT_COLLATION_ID)
-            .expect("ascii registry row");
+        let mut binary = ResultEncoder::new("binary");
+        binary.update_data_encoding(ASCII_DEFAULT_COLLATION_ID);
         // Go's UTF-8 lead-byte grouping treats the truncated `0xffa` suffix
         // as one invalid group, so replacement emits one `?` for the pair.
-        assert_eq!(binary.encode_data(b"\xffa").unwrap(), b"?");
+        assert_eq!(binary.encode_data(b"\xffa").as_ref(), b"?");
 
-        let mut session_utf8 = ResultEncoder::new("utf8mb4").expect("registered charset");
-        session_utf8
-            .update_data_encoding(BINARY_DEFAULT_COLLATION_ID)
-            .expect("binary registry row");
-        assert_eq!(session_utf8.encode_data(b"\xffa").unwrap(), b"\xffa");
+        let mut session_utf8 = ResultEncoder::new("utf8mb4");
+        session_utf8.update_data_encoding(BINARY_DEFAULT_COLLATION_ID);
+        assert_eq!(session_utf8.encode_data(b"\xffa").as_ref(), b"\xffa");
     }
 
     #[test]
     fn source_gbk_meta_and_column_precedence_match_go() {
-        let encoder = ResultEncoder::new("gbk").expect("GBK is a supported result charset");
+        let encoder = ResultEncoder::new("gbk");
         assert_eq!(
             encoder.column_charset_id(47, true),
             GBK_DEFAULT_COLLATION_ID
@@ -415,66 +329,55 @@ mod tests {
             encoder.column_charset_id(BINARY_DEFAULT_COLLATION_ID, true),
             63
         );
-        assert_eq!(encoder.encode_meta("一".as_bytes()).unwrap(), [0xd2, 0xbb]);
+        assert_eq!(encoder.encode_meta("一".as_bytes()).as_ref(), [0xd2, 0xbb]);
     }
 
     #[test]
     fn source_gbk_replaces_unmappable_euro_and_malformed_utf8() {
-        let encoder = ResultEncoder::new("gbk").expect("GBK is a supported result charset");
+        let encoder = ResultEncoder::new("gbk");
         assert_eq!(
-            encoder.encode_meta("一二三123".as_bytes()).unwrap(),
+            encoder.encode_meta("一二三123".as_bytes()).as_ref(),
             [0xd2, 0xbb, 0xb6, 0xfe, 0xc8, 0xfd, b'1', b'2', b'3']
         );
-        assert_eq!(encoder.encode_meta("€aÀ".as_bytes()).unwrap(), b"?a?");
+        assert_eq!(encoder.encode_meta("€aÀ".as_bytes()).as_ref(), b"?a?");
         // `encodingUTF8.Peek` groups the invalid 0x80 lead with the following
         // byte before GBK replacement, exactly like `encodingBase.Foreach`.
-        assert_eq!(encoder.encode_meta(b"a\x80b").unwrap(), b"a?");
+        assert_eq!(encoder.encode_meta(b"a\x80b").as_ref(), b"a?");
     }
 
     #[test]
     fn source_gbk_data_obeys_session_and_column_precedence() {
-        let mut session_gbk = ResultEncoder::new("gbk").expect("GBK is a supported result charset");
-        session_gbk
-            .update_data_encoding(LATIN1_DEFAULT_COLLATION_ID)
-            .expect("latin1 column");
+        let mut session_gbk = ResultEncoder::new("gbk");
+        session_gbk.update_data_encoding(LATIN1_DEFAULT_COLLATION_ID);
         assert_eq!(
-            session_gbk.encode_data("一".as_bytes()).unwrap(),
+            session_gbk.encode_data("一".as_bytes()).as_ref(),
             [0xd2, 0xbb]
         );
 
-        let mut binary_session = ResultEncoder::new("binary").expect("binary charset");
-        binary_session
-            .update_data_encoding(GBK_DEFAULT_COLLATION_ID)
-            .expect("GBK column");
+        let mut binary_session = ResultEncoder::new("binary");
+        binary_session.update_data_encoding(GBK_DEFAULT_COLLATION_ID);
         assert_eq!(
-            binary_session.encode_data("一".as_bytes()).unwrap(),
+            binary_session.encode_data("一".as_bytes()).as_ref(),
             [0xd2, 0xbb]
         );
 
-        let mut null_session = ResultEncoder::new("").expect("NULL result charset");
-        null_session
-            .update_data_encoding(GBK_DEFAULT_COLLATION_ID)
-            .expect("GBK column");
+        let mut null_session = ResultEncoder::new("");
+        null_session.update_data_encoding(GBK_DEFAULT_COLLATION_ID);
         assert_eq!(
-            null_session.encode_data("一".as_bytes()).unwrap(),
+            null_session.encode_data("一".as_bytes()).as_ref(),
             [0xd2, 0xbb]
         );
     }
 
+    /// Go's `GetCharsetInfoByID` answers utf8mb4 with its error, so the
+    /// result character set still applies to such a column.
     #[test]
-    fn unsupported_state_is_explicit() {
-        let mut encoder = ResultEncoder::new("utf8").expect("registered charset");
-        encoder
-            .update_data_encoding(33)
-            .expect("registered utf8 general-ci row");
-        assert_eq!(
-            encoder.update_data_encoding(999),
-            Err(ResultEncoderError::UnsupportedCollationId(999))
-        );
-        let unset = ResultEncoder::new("utf8").expect("registered charset");
-        assert_eq!(
-            unset.encode_data(b"x"),
-            Err(ResultEncoderError::DataEncodingUnset)
-        );
+    fn a_column_of_an_unknown_collation_is_read_as_utf8mb4() {
+        let mut encoder = ResultEncoder::new("gbk");
+        encoder.update_data_encoding(999);
+        assert_eq!(encoder.encode_data("一".as_bytes()).as_ref(), [0xd2, 0xbb]);
+        let mut encoder = ResultEncoder::new("");
+        encoder.update_data_encoding(999);
+        assert_eq!(encoder.encode_data("一".as_bytes()).as_ref(), "一".as_bytes());
     }
 }

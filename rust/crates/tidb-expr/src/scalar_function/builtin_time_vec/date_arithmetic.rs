@@ -61,7 +61,7 @@ pub(super) fn eval(
         .expect("date arithmetic type")
         .eval_type();
     let Some(unit) = crate::arg_eval_type::eval_string(&unit)? else {
-        crate::chunk_executor::allocate(target, input.num_rows(), result);
+        result.allocate_for_eval_type(target, input.num_rows());
         for row in 0..input.num_rows() {
             vec_eval::put(result, row, target, &Datum::Null)?;
         }
@@ -114,7 +114,7 @@ pub(super) fn eval(
     if reuse {
         // Go `vecGetDateFromDatetime` / the duration kernel: `result.Resize
         // {Time,GoDuration}(n, false)` before the date column is copied in.
-        crate::chunk_executor::allocate(domain, input.num_rows(), result);
+        result.allocate_for_eval_type(domain, input.num_rows());
     }
     vec_eval::eval_into(
         &function.args[0],
@@ -124,7 +124,7 @@ pub(super) fn eval(
         if reuse { &mut *result } else { &mut dates },
     )?;
     if !reuse {
-        crate::chunk_executor::allocate(target, input.num_rows(), result);
+        result.allocate_for_eval_type(target, input.num_rows());
     }
     // Date parsing is a complete column step before any date arithmetic.
     let mut parsed = Vec::with_capacity(input.num_rows());
@@ -157,7 +157,7 @@ fn datetime_integer(
     result: &mut Column,
 ) -> Result<(), EvalError> {
     let amounts = vec_eval::read_argument(&function.args[1], EvalType::Int, ctx, input)?;
-    crate::chunk_executor::allocate(domain, input.num_rows(), result);
+    result.allocate_for_eval_type(domain, input.num_rows());
     vec_eval::eval_into(&function.args[0], domain, ctx, input, result)?;
     let amounts = amounts.cells();
     let clock = tidb_datatype::is_clock_unit(unit);

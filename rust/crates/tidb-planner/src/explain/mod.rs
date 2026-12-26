@@ -17,6 +17,7 @@ use tidb_ast::{LoadDataFields, LoadDataLines};
 use tidb_texttree::{indent_4_child, pretty_identifier};
 
 use tidb_planner_core_access::AccessObject;
+use tidb_sessionctx::explain_format::ExplainFormat;
 
 /// `LineFieldsInfo` defaults and overrides shared by LOAD DATA/SELECT INTO.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,83 +79,6 @@ pub fn new_line_fields_info(
         }
     }
     info
-}
-
-/// Valid format spellings from `pkg/types/explain_format.go`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExplainFormat {
-    /// Compact row format with operator names instead of numbered IDs.
-    Brief,
-    /// Graphviz DOT output.
-    Dot,
-    /// Optimizer-hint output.
-    Hint,
-    /// MySQL-compatible JSON output.
-    Json,
-    /// Traditional tabular row output.
-    Row,
-    /// Tabular output including estimated cost.
-    Verbose,
-    /// Cost output evaluated with runtime cardinalities.
-    TrueCardCost,
-    /// Encoded binary-plan output.
-    Binary,
-    /// TiDB-specific JSON output.
-    TidbJson,
-    /// Tabular output including the cost formula.
-    CostTrace,
-    /// Compact output used for plan-cache diagnostics.
-    PlanCache,
-    /// Text tree output without row estimates.
-    PlanTree,
-    /// Go `ExplainFormatRU`: per-operator RU of `EXPLAIN ANALYZE`.
-    Ru,
-}
-
-impl ExplainFormat {
-    /// Validates a format case-insensitively. `traditional` normalizes to ROW,
-    /// exactly where Go's `Explain.prepareSchema` performs the conversion.
-    pub fn parse(value: &str) -> Result<Self, ExplainError> {
-        match value.to_ascii_lowercase().as_str() {
-            "brief" => Ok(Self::Brief),
-            "dot" => Ok(Self::Dot),
-            "hint" => Ok(Self::Hint),
-            "json" => Ok(Self::Json),
-            "row" | "traditional" => Ok(Self::Row),
-            "verbose" => Ok(Self::Verbose),
-            "true_card_cost" => Ok(Self::TrueCardCost),
-            "binary" => Ok(Self::Binary),
-            "tidb_json" => Ok(Self::TidbJson),
-            "cost_trace" => Ok(Self::CostTrace),
-            "plan_cache" => Ok(Self::PlanCache),
-            "plan_tree" => Ok(Self::PlanTree),
-            "ru" => Ok(Self::Ru),
-            _ => Err(ExplainError::UnsupportedFormat {
-                format: value.to_owned(),
-                analyze: false,
-            }),
-        }
-    }
-
-    #[must_use]
-    /// Returns the canonical lowercase spelling accepted by TiDB.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Brief => "brief",
-            Self::Dot => "dot",
-            Self::Hint => "hint",
-            Self::Json => "json",
-            Self::Row => "row",
-            Self::Verbose => "verbose",
-            Self::TrueCardCost => "true_card_cost",
-            Self::Binary => "binary",
-            Self::TidbJson => "tidb_json",
-            Self::CostTrace => "cost_trace",
-            Self::PlanCache => "plan_cache",
-            Self::PlanTree => "plan_tree",
-            Self::Ru => "ru",
-        }
-    }
 }
 
 /// Statement-context fields mutated by Go before any operator ExplainInfo call.
@@ -459,6 +383,7 @@ impl Explain {
             // Go: `TODO: Populate RU-specific columns after per-operator RU
             // attribution is available.`
             (ExplainFormat::Ru, _) => crate::common_plans::EXPLAIN_RU_FIELD_NAMES.to_vec(),
+            (ExplainFormat::Vars, _) => vec!["type", "name", "value", "default"],
             (ExplainFormat::Json, _) => {
                 return Err(ExplainError::UnsupportedFormat {
                     format: self.format.as_str().to_owned(),

@@ -314,7 +314,7 @@ fn show_out_of_domain() -> bool {
 ///
 /// A recording is what mysql-tester read off the wire, so the comparison has
 /// to render the same way the wire does --
-/// [`tidb_format_textrow::format_datum_text`], which the server's own row writer
+/// [`tidb_format_textrow::format_value_text`], which the server's own row writer
 /// uses. Rendering the `Datum` alone agrees for most types and then quietly
 /// disagrees for the ones whose text depends on the COLUMN: a `FLOAT` prints
 /// `2.77311e38` where the value alone prints every digit, and only the
@@ -329,14 +329,25 @@ fn cell_bytes(
     if value.is_null() {
         return b"NULL".to_vec();
     }
+    let types = [field_type.clone()];
+    let mut chunk = tidb_chunk::chunk::Chunk::new(&types, 1, 1);
+    chunk.append_datum(0, value);
     // `table_is_empty` is Go's `ColumnInfo.Table == ""`, which decides
     // whether a DOUBLE/FLOAT's FIXED decimal precision is honoured.
-    let column = tidb_format_textrow::TextColumn::from_field_type(field_type, table_is_empty);
+    let column = tidb_format_textrow::TextColumn {
+        table_is_empty,
+        // The recorder compares the server's own bytes.
+        charset: tidb_server_internal_column::BINARY_DEFAULT_COLLATION_ID,
+        flag: field_type.flags() as u16,
+        decimal: u8::try_from(field_type.decimal())
+            .unwrap_or(tidb_format_textrow::NOT_FIXED_DECIMAL),
+        type_code: field_type.code().mysql_type(),
+    };
     let mut text = Vec::new();
-    match tidb_format_textrow::append_datum_text_owned(&mut text, column, value.clone()) {
-        Ok(tidb_format_textrow::OwnedDatumText::Bytes(bytes)) => bytes,
-        Ok(tidb_format_textrow::OwnedDatumText::Plain) => text,
-        Ok(tidb_format_textrow::OwnedDatumText::Null) => b"NULL".to_vec(),
+    let mut encoder = tidb_format_textrow::result_encoder::ResultEncoder::null();
+    let values = chunk.column(0);
+    match tidb_format_textrow::format_value_text(&mut text, &values, 0, column, &mut encoder) {
+        Ok(()) => text,
         // A value the protocol cannot render is not something to paper over
         // with a different spelling: fall back to what the datum says, which
         // is what this did for every cell before.

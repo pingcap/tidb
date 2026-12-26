@@ -316,7 +316,7 @@ pub(crate) fn from_binary(
     .fast_gen(
         tidb_errno::errname::ErrCannotConvertString.raw,
         &[
-            tidb_mysql::errors::FormatArg::from(fmt_non_ascii_printable_char_to_hex(
+            tidb_mysql::errors::FormatArg::from(tidb_stringutil::fmt_non_ascii_printable_char_to_hex(
                 bytes,
                 MAX_BYTES_TO_SHOW,
                 false,
@@ -336,32 +336,6 @@ pub(crate) fn from_binary(
         if vectorized { bytes.to_vec() } else { decoded },
         target_charset,
     ))
-}
-
-/// Go `util.FmtNonASCIIPrintableCharToHex`: printable ASCII as itself,
-/// anything else as `\xHH`, at most `max_bytes_to_show` bytes then `...`.
-/// `0x7f` is skipped unless `display_delete_character`.
-fn fmt_non_ascii_printable_char_to_hex(
-    bytes: &[u8],
-    max_bytes_to_show: usize,
-    display_delete_character: bool,
-) -> String {
-    let mut out = String::with_capacity(max_bytes_to_show * 2);
-    for (index, &byte) in bytes.iter().enumerate() {
-        if index >= max_bytes_to_show {
-            out.push_str("...");
-            break;
-        }
-        if (0x20..=0x7e).contains(&byte) {
-            out.push(byte as char);
-            continue;
-        }
-        if byte == 0x7f && !display_delete_character {
-            continue;
-        }
-        out.push_str(&format!("\\x{byte:02X}"));
-    }
-    out
 }
 
 /// Go `builtinConvertSig`: `CONVERT(expr USING charset)`.

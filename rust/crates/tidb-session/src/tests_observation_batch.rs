@@ -136,7 +136,7 @@ fn observation_batch_streaming_result_publishes_once_at_close() {
         crate::tests_support::execute_stmt(&mut session, sql).expect("query result expected");
     assert_eq!(summary_execution_count(sql), before);
     let source = result.source();
-    let mut chunk = source.new_chunk().expect("an executor's chunk");
+    let mut chunk = source.new_chunk();
     source.next_chunk(&mut chunk).unwrap();
     source.next_chunk(&mut chunk).unwrap();
     source.finish().unwrap();

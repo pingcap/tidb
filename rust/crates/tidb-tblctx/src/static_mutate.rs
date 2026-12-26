@@ -152,11 +152,7 @@ impl StaticMutateContext {
             } else {
                 ErrorLevel::Ignore
             },
-            date_modes: DateModes {
-                no_zero_date: mode.has_no_zero_date_mode(),
-                no_zero_in_date: mode.has_no_zero_in_date_mode(),
-                allow_invalid_dates: mode.has_allow_invalid_dates_mode(),
-            },
+            date_modes: DateModes::from(mode),
             zone: vars.zone.clone(),
             clock: Some(clock),
             import: Some(Arc::new(ImportSettings {
@@ -233,11 +229,7 @@ impl StaticMutateContext {
             } else {
                 ErrorLevel::Ignore
             },
-            date_modes: DateModes {
-                no_zero_date: mode.has_no_zero_date_mode(),
-                no_zero_in_date: mode.has_no_zero_in_date_mode(),
-                allow_invalid_dates: mode.has_allow_invalid_dates_mode(),
-            },
+            date_modes: DateModes::from(mode),
             reorg: true,
             ..self.clone()
         }

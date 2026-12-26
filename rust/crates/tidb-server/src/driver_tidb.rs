@@ -267,7 +267,7 @@ impl QuerySession for Session {
         self.node_conn().rebuild_catalog_if_stale();
         let fields = Session::field_list(self, table).map_err(map_error)?;
         Ok(fields
-            .iter()
+            .into_iter()
             .map(|(field, column)| crate::column_convert::convert_field_list_column(field, &column.read()))
             .collect())
     }

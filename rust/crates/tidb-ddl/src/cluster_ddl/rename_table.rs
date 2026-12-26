@@ -388,7 +388,7 @@ fn referred_foreign_keys(
     schema: &str,
     table: &str,
 ) -> Vec<(String, String, String)> {
-    crate::foreign_key_build::get_table_referred_foreign_keys(catalog, schema, table)
+    catalog.get_table_referred_foreign_keys(schema, table)
         .into_iter()
         .map(|referred| {
             (

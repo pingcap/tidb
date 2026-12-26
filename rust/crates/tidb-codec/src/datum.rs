@@ -218,7 +218,7 @@ impl Encoder {
     }
 }
 
-fn binary_literal_uint(literal: &tidb_datatype::BinaryLiteral) -> Result<u64, CodecError> {
+pub(crate) fn binary_literal_uint(literal: &tidb_datatype::BinaryLiteral) -> Result<u64, CodecError> {
     match literal.to_int() {
         BinaryLiteralIntOutcome::Exact(value) => Ok(value),
         BinaryLiteralIntOutcome::Truncated { .. } => {

@@ -656,7 +656,7 @@ fn render_physical_plan(
     let mut rows = Vec::new();
     let mut columns = Vec::new();
     for root in roots {
-        let mut explain = PlannerExplain::new(planner_explain_format(format), analyze, root);
+        let mut explain = PlannerExplain::new(format, analyze, root);
         let mut explain_context = PlannerExplainContext::default();
         let schema = explain
             .prepare_schema(&mut explain_context)
@@ -937,7 +937,7 @@ pub fn explain_ddl_plan(
     format: ExplainFormat,
     analyze: bool,
 ) -> Result<SelectMeta, DriverError> {
-    let explain = PlannerExplain::new(planner_explain_format(format), analyze, ExplainOperator::new(String::new(), 0));
+    let explain = PlannerExplain::new(format, analyze, ExplainOperator::new(String::new(), 0));
     let schema = explain
         .prepare_schema(&mut PlannerExplainContext::default())
         .map_err(|error| DriverError::unsupported(error.to_string()))?;
@@ -954,7 +954,7 @@ pub fn explain_ddl_plan(
 
 fn explain_field_types(format: ExplainFormat, analyze: bool) -> Result<Vec<FieldType>, DriverError> {
     let explain = PlannerExplain::new(
-        planner_explain_format(format),
+        format,
         analyze,
         ExplainOperator::new(String::new(), 0),
     );
@@ -972,7 +972,7 @@ pub fn explain_connection_brief_plan(
     runtime: bool,
 ) -> Result<SelectMeta, DriverError> {
     let mut explain = PlannerExplain::new(
-        planner_explain_format(format),
+        format,
         false,
         ExplainOperator::new(String::new(), 0),
     );
@@ -988,7 +988,7 @@ pub fn explain_connection_brief_plan(
         .collect();
     let rows = tidb_plancodec::decode_binary_plan_for_connection(
         brief_binary_plan,
-        planner_explain_format(format).as_str(),
+        format.as_str(),
         false,
     )
     .map_err(|error| DriverError::unsupported(error.to_string()))?

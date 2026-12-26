@@ -493,7 +493,7 @@ impl StatsInfo {
     /// Go `StatsInfo.Scale` (`property/stats_info.go:69-86`).
     ///
     /// Every column NDV is re-scaled through
-    /// `scale_ndv` (the planner's `cardinality::derive_stats::scale_ndv`) against the
+    /// `scale_ndv` (the planner's `cardinality::ndv::scale_ndv`) against the
     /// row count BEFORE the factor was applied — not multiplied by the
     /// factor. At the default skew ratio of `1.0` the two happen to coincide,
     /// because the skewed branch is `ndv * selectedRows / originalRows` and
@@ -573,11 +573,11 @@ impl StatsInfo {
     /// Derives limit statistics by capping row count and every column NDV.
     #[must_use]
     pub fn derive_limit_stats(&self, limit_count: f64) -> Self {
-        let row_count = source_min(limit_count, self.row_count);
+        let row_count = tidb_mathutil::math_min(limit_count, self.row_count);
         let col_ndvs = self
             .col_ndvs()
             .iter()
-            .map(|(id, ndv)| (*id, source_min(*ndv, row_count)))
+            .map(|(id, ndv)| (*id, tidb_mathutil::math_min(*ndv, row_count)))
             .collect::<BTreeMap<_, _>>();
         Self {
             row_count,
@@ -626,22 +626,6 @@ pub fn group_ndvs_to_string(groups: &[GroupNdv]) -> String {
 /// Go `DeriveLimitStats`.
 pub fn derive_limit_stats(child: &StatsInfo, limit_count: f64) -> StatsInfo {
     child.derive_limit_stats(limit_count)
-}
-
-// Go's math.Min returns NaN for NaN inputs and otherwise follows ordered
-// comparison semantics, including signed zero.
-fn source_min(left: f64, right: f64) -> f64 {
-    if left.is_nan() || right.is_nan() {
-        return f64::NAN;
-    }
-    if left == 0.0 && right == 0.0 {
-        return if left.is_sign_negative() || right.is_sign_negative() {
-            -0.0
-        } else {
-            0.0
-        };
-    }
-    if left < right { left } else { right }
 }
 
 #[cfg(test)]

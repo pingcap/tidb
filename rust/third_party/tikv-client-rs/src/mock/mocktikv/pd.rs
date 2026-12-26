@@ -413,13 +413,13 @@ impl PdClient for MockPdClient {
         _keyspace_id: u32,
         barrier_id: &str,
         barrier_ts: u64,
-        ttl_seconds: i64,
+        ttl: std::time::Duration,
     ) -> Result<pdpb::GcBarrierInfo> {
         let barrier = MockPdClient::set_gc_barrier(&self, barrier_id, barrier_ts)?;
         Ok(pdpb::GcBarrierInfo {
             barrier_id: barrier.id,
             barrier_ts: barrier.timestamp,
-            ttl_seconds,
+            ttl_seconds: crate::pd::round_up_duration_to_seconds(ttl),
         })
     }
 

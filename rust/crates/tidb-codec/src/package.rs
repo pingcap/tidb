@@ -350,7 +350,7 @@ fn hash_datum_payload<'a>(
         (FieldTypeCode::Bit, Datum::Bit(value))
         | (FieldTypeCode::Bit, Datum::BinaryLiteral(value)) => (
             UVARINT_FLAG,
-            Word(binary_literal_to_u64(value)?.to_le_bytes()),
+            Word(crate::datum::binary_literal_uint(value)?.to_le_bytes()),
         ),
         (FieldTypeCode::Json, Datum::Json(value)) => (
             JSON_FLAG,
@@ -494,7 +494,7 @@ pub fn append_hash_group_key_in_timezone<TZ: TimeZone + 'static>(
         }
         (EvalType::Int, Datum::Bit(value) | Datum::BinaryLiteral(value)) => {
             output.push(VARINT_FLAG);
-            encode_varint(output, binary_literal_to_u64(value)? as i64);
+            encode_varint(output, crate::datum::binary_literal_uint(value)? as i64);
         }
         (EvalType::Real, Datum::Real(value) | Datum::Float32(value)) => {
             output.push(FLOAT_FLAG);
@@ -1066,13 +1066,4 @@ pub fn decode_one_typed_in_timezone<'a, TZ: TimeZone>(
         (_, value) => value,
     };
     Ok((remain, value))
-}
-
-fn binary_literal_to_u64(value: &BinaryLiteral) -> Result<u64, CodecError> {
-    match value.to_int() {
-        tidb_datatype::BinaryLiteralIntOutcome::Exact(value) => Ok(value),
-        tidb_datatype::BinaryLiteralIntOutcome::Truncated { .. } => {
-            Err(CodecError::InvalidEncoding("binary literal exceeds uint64"))
-        }
-    }
 }

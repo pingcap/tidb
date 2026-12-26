@@ -585,11 +585,22 @@ impl EvaluatorProgram {
 pub fn get_optional_eval_props_for_expr(expr: &Expression) -> OptionalEvalPropKeySet {
     match expr {
         Expression::ScalarFunction(function) => function.get_args().iter().fold(
-            builtin_required_optional_eval_props(&function.func_name.lowercase()),
+            required_optional_eval_props(function),
             |props, arg| OptionalEvalPropKeySet(props.0 | get_optional_eval_props_for_expr(arg).0),
         ),
         _ => OptionalEvalPropKeySet::default(),
     }
+}
+
+/// Go `builtinFunc.RequiredOptionalEvalProps` of a function's own signature.
+#[must_use]
+pub fn required_optional_eval_props(function: &crate::scalar_function::ScalarFunction) -> OptionalEvalPropKeySet {
+    if function.is_extension_func() {
+        return OptionalEvalPropKeySet::default()
+            .add(OptionalEvalPropKey::SessionVars)
+            .add(OptionalEvalPropKey::PrivilegeChecker);
+    }
+    builtin_required_optional_eval_props(function.func_name.lowercase())
 }
 
 /// Go `builtinFunc.RequiredOptionalEvalProps`, keyed by the function name

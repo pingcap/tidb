@@ -6033,7 +6033,7 @@ fn build_create_table_info(
     // Go `checkTTLInfoValid`'s foreign-key half, which reads the infoschema
     // the builder does not see.
     if info.ttl_info.is_some()
-        && !crate::foreign_key_build::get_table_referred_foreign_keys(catalog, schema, table)
+        && !catalog.get_table_referred_foreign_keys(schema, table)
             .is_empty()
     {
         let error = tidb_terror::MysqlError::from_terror(

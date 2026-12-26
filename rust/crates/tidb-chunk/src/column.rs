@@ -530,15 +530,22 @@ impl Column {
     /// Go exported `Reset(EvalType)`: clear the column and reset its physical
     /// element shape for the requested evaluation type.
     pub fn reset_for_eval_type(&mut self, eval_type: EvalType) {
+        self.allocate_for_eval_type(eval_type, 0);
+    }
+
+    /// `Resize*(n, false)` for a fixed-width evaluation type, `Reserve*(n)`
+    /// for a variable-width one: Go `genVecFromConstExpr` and builtins with
+    /// their own result buffers.
+    pub fn allocate_for_eval_type(&mut self, eval_type: EvalType, n: usize) {
         match eval_type {
-            EvalType::Int => self.resize_int64(0, false),
-            EvalType::Real => self.resize_float64(0, false),
-            EvalType::Decimal => self.resize_decimal(0, false),
-            EvalType::String => self.reserve_string(0),
-            EvalType::Datetime | EvalType::Timestamp => self.resize_time(0, false),
-            EvalType::Duration => self.resize_go_duration(0, false),
-            EvalType::Json => self.reserve_json(0),
-            EvalType::VectorFloat32 => self.reserve_vector_float32(0),
+            EvalType::Int => self.resize_int64(n, false),
+            EvalType::Real => self.resize_float64(n, false),
+            EvalType::Decimal => self.resize_decimal(n, false),
+            EvalType::String => self.reserve_string(n),
+            EvalType::Datetime | EvalType::Timestamp => self.resize_time(n, false),
+            EvalType::Duration => self.resize_go_duration(n, false),
+            EvalType::Json => self.reserve_json(n),
+            EvalType::VectorFloat32 => self.reserve_vector_float32(n),
         }
     }
 

@@ -27,16 +27,17 @@ use tidb_memory::{
 
 use crate::connection_writers::{write_eof_or_ok, write_packet_to, ConnectionPacketOutput};
 use crate::mysql_connection::MysqlConnectionError;
+use crate::resultset_writer::RowDumper;
 use tidb_session::domain::resultset_source::ResultSetSource;
+use tidb_server_internal_column::ColumnInfo;
 use crate::sql_node::{CursorMaterializationAuthority, QueryResult};
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
 pub(crate) struct CursorState {
     current_tso: Option<tidb_exprctx::CurrentTso>,
     _start_ts_guard: Option<Arc<tidb_kv::StartTsGuard>>,
-    columns: Vec<tidb_server_internal_column::ColumnInfo>,
+    columns: Arc<Vec<ColumnInfo>>,
     field_types: Arc<[tidb_datatype::FieldType]>,
-    init_chunk_size: usize,
     max_chunk_size: usize,
     memory: tidb_executor::StatementMemory,
     rows: RowContainer,
@@ -47,9 +48,8 @@ pub(crate) struct CursorState {
 }
 
 pub(crate) enum CursorFetchError {
-    Protocol { message: String, sequence: u8 },
-    /// Go `iter.Error()`: the detached executor failed while a lazy cursor
-    /// fetched, answered with the error's own code.
+    /// The rows could not be read or encoded: the answer after the packet
+    /// before `sequence`.
     Execution {
         error: tidb_terror::MysqlError,
         sequence: u8,
@@ -93,8 +93,7 @@ impl CursorResultSet {
 /// the detached record set one chunk at a time, as FETCH asks for them.
 pub(crate) struct LazyCursorState {
     source: Box<dyn ResultSetSource>,
-    columns: Vec<tidb_server_internal_column::ColumnInfo>,
-    field_types: Vec<tidb_datatype::FieldType>,
+    columns: Arc<Vec<ColumnInfo>>,
     /// Go `lazyRowIterator.chk`.
     chk: Chunk,
     /// Go `lazyRowIterator.idxInChk`.
@@ -115,15 +114,13 @@ impl LazyCursorState {
     ) -> Result<Self, SqlQueryError> {
         let columns = source
             .fields()
-            .map(|fields| crate::column_convert::convert_column_infos(&fields))
+            .map(|fields| Arc::new(crate::column_convert::convert_column_infos(fields)))
             .map_err(SqlQueryError::from)?;
-        let field_types = source.field_types().to_vec();
         let max_chunk_size = max_chunk_size.max(1);
-        let chk = Chunk::new(&field_types, capacity.max(1).min(max_chunk_size), max_chunk_size);
+        let chk = Chunk::new(source.field_types(), capacity.max(1).min(max_chunk_size), max_chunk_size);
         Ok(Self {
             source,
             columns,
-            field_types,
             chk,
             idx_in_chk: 0,
             started: false,
@@ -131,7 +128,7 @@ impl LazyCursorState {
         })
     }
 
-    pub(crate) fn columns(&self) -> &[tidb_server_internal_column::ColumnInfo] {
+    pub(crate) fn columns(&self) -> &[ColumnInfo] {
         &self.columns
     }
 
@@ -171,24 +168,14 @@ impl LazyCursorState {
         open: crate::resultset::ResultSetOptions,
         exhausted: crate::resultset::ResultSetOptions,
     ) -> Result<bool, CursorFetchError> {
-        let protocol = |message: String, sequence: u8| CursorFetchError::Protocol { message, sequence };
-        let mut stream =
-            crate::prepared_statement::BinaryResultSetStream::new(self.columns.clone(), open.clone())
-                .map_err(|error| protocol(error.to_string(), 1))?;
-        let _ = stream
-            .metadata_packets()
-            .map_err(|error| protocol(error.to_string(), 1))?;
-        stream
-            .validate_chunk_types(&self.field_types)
-            .map_err(|error| protocol(error.to_string(), 1))?;
+        let mut rows = RowDumper::new(Arc::clone(&self.columns), open.result_encoder, true);
         let mut sequence = 1_u8;
         let mut packet = Vec::with_capacity(1024);
         // Send the rows to the client according to fetchSize.
         let mut written = 0_u32;
         while written < fetch_size && self.current() {
-            stream
-                .row_packet_chunk_into(self.chk.get_row(self.idx_in_chk), &mut packet)
-                .map_err(|error| protocol(error.to_string(), sequence))?;
+            rows.dump(self.chk.get_row(self.idx_in_chk), &mut packet)
+                .map_err(|error| CursorFetchError::Execution { error, sequence })?;
             write_packet_to(output, sequence, &packet).map_err(CursorFetchError::Transport)?;
             sequence = sequence.wrapping_add(1);
             written += 1;
@@ -203,7 +190,7 @@ impl LazyCursorState {
         // Tell the client COM_STMT_FETCH has finished by setting the proper
         // status once the iterator reached its end.
         let end = !self.current();
-        write_eof_or_ok(output, sequence, if end { exhausted } else { open })
+        write_eof_or_ok(output, sequence, if end { &exhausted } else { &open })
             .map_err(CursorFetchError::Transport)?;
         Ok(end)
     }
@@ -246,9 +233,9 @@ impl CursorState {
             current_tso,
             start_ts_guard,
             field_types,
-            init_chunk_size,
             max_chunk_size,
             memory,
+            ..
         } = authority;
         let mut rows =
             RowContainer::new(&field_types, max_chunk_size.max(1), memory.spill_storage());
@@ -274,9 +261,8 @@ impl CursorState {
         let mut cursor = Self {
             current_tso,
             _start_ts_guard: start_ts_guard,
-            columns: Vec::new(),
+            columns: Arc::default(),
             field_types,
-            init_chunk_size: init_chunk_size.max(1).min(max_chunk_size.max(1)),
             max_chunk_size: max_chunk_size.max(1),
             memory,
             rows,
@@ -317,55 +303,27 @@ impl CursorState {
     }
 
     fn materialize_source(&mut self, result: &mut QueryResult<'_>) -> Result<(), SqlQueryError> {
-        let mut native = result.source().new_chunk();
+        let mut chunk = result.source().new_chunk();
         loop {
-            if let Some(chunk) = &mut native {
-                result
-                    .source()
-                    .next_chunk(chunk)
-                    .map_err(|error| SqlQueryError::from(error))?;
-                self.retain_activated_snapshot();
-                if chunk.num_rows() == 0 {
-                    break;
-                }
-                self.total_rows = self.total_rows.saturating_add(chunk.num_rows());
-                let next = chunk.renew(self.max_chunk_size);
-                self.rows
-                    .add(std::mem::replace(chunk, next))
-                    .map_err(cursor_disk_error)?;
-                self.memory.check().map_err(|stop| cursor_exec_error(stop.into()))?;
-                continue;
-            }
-            let batch = result
+            result
                 .source()
-                .next_batch(self.max_chunk_size)
-                .map_err(|error| SqlQueryError::from(error))?;
+                .next_chunk(&mut chunk)
+                .map_err(SqlQueryError::from)?;
             self.retain_activated_snapshot();
-            if batch.is_empty() {
+            if chunk.num_rows() == 0 {
                 break;
             }
-            let mut chunk =
-                Chunk::new(&self.field_types, self.init_chunk_size, self.max_chunk_size);
-            for row in batch {
-                if row.len() != self.field_types.len() {
-                    return Err(SqlQueryError::unknown(format!(
-                        "cursor row has {} values for {} columns",
-                        row.len(),
-                        self.field_types.len()
-                    )));
-                }
-                for (column, datum) in row.iter().enumerate() {
-                    chunk.append_datum(column, datum);
-                }
-            }
             self.total_rows = self.total_rows.saturating_add(chunk.num_rows());
-            self.rows.add(chunk).map_err(cursor_disk_error)?;
+            let next = chunk.renew(self.max_chunk_size);
+            self.rows
+                .add(std::mem::replace(&mut chunk, next))
+                .map_err(cursor_disk_error)?;
             self.memory.check().map_err(|stop| cursor_exec_error(stop.into()))?;
         }
         self.columns = result
             .source()
             .fields()
-            .map(|fields| crate::column_convert::convert_column_infos(&fields))
+            .map(|fields| Arc::new(crate::column_convert::convert_column_infos(fields)))
             .map_err(|error| SqlQueryError::from(error))?;
         if self.columns.len() != self.field_types.len() {
             return Err(SqlQueryError::unknown(format!(
@@ -380,7 +338,7 @@ impl CursorState {
             .map_err(|error| SqlQueryError::from(error))
     }
 
-    pub(crate) fn columns(&self) -> &[tidb_server_internal_column::ColumnInfo] {
+    pub(crate) fn columns(&self) -> &[ColumnInfo] {
         &self.columns
     }
 
@@ -396,59 +354,35 @@ impl CursorState {
         row_count: usize,
         options: crate::resultset::ResultSetOptions,
     ) -> Result<(), CursorFetchError> {
-        let mut stream =
-            crate::prepared_statement::BinaryResultSetStream::new(self.columns.clone(), options.clone())
-                .map_err(|error| CursorFetchError::Protocol {
-                    message: error.to_string(),
-                    sequence: 1,
-                })?;
-        let _ = stream
-            .metadata_packets()
-            .map_err(|error| CursorFetchError::Protocol {
-                message: error.to_string(),
-                sequence: 1,
-            })?;
-        stream
-            .validate_chunk_types(&self.field_types)
-            .map_err(|error| CursorFetchError::Protocol {
-                message: error.to_string(),
-                sequence: 1,
-            })?;
+        let mut rows = RowDumper::new(Arc::clone(&self.columns), options.result_encoder, true);
         let mut sequence = 1_u8;
         let mut packet = Vec::with_capacity(1024);
+        let reader = self
+            .reader
+            .as_mut()
+            .expect("materialized cursor has a reader");
+        let failed = |message: &str, sequence| CursorFetchError::Execution {
+            error: message.into(),
+            sequence,
+        };
         for _ in 0..row_count {
-            let reader = self
-                .reader
-                .as_mut()
-                .expect("materialized cursor has a reader");
             if let Some(error) = reader.error() {
-                return Err(CursorFetchError::Protocol {
-                    message: error.to_owned(),
-                    sequence,
-                });
+                return Err(failed(error, sequence));
             }
-            let row = reader.current().ok_or_else(|| CursorFetchError::Protocol {
-                message: "cursor ended before its retained row count".to_owned(),
-                sequence,
-            })?;
-            stream
-                .row_packet_chunk_into(row, &mut packet)
-                .map_err(|error| CursorFetchError::Protocol {
-                    message: error.to_string(),
-                    sequence,
-                })?;
+            let row = reader
+                .current()
+                .ok_or_else(|| failed("cursor ended before its retained row count", sequence))?;
+            rows.dump(row, &mut packet)
+                .map_err(|error| CursorFetchError::Execution { error, sequence })?;
             write_packet_to(output, sequence, &packet).map_err(CursorFetchError::Transport)?;
             sequence = sequence.wrapping_add(1);
             reader.next_row();
             self.next_row += 1;
-            if let Some(error) = reader.error() {
-                return Err(CursorFetchError::Protocol {
-                    message: error.to_owned(),
-                    sequence,
-                });
-            }
         }
-        write_eof_or_ok(output, sequence, options).map_err(CursorFetchError::Transport)
+        if let Some(error) = reader.error() {
+            return Err(failed(error, sequence));
+        }
+        write_eof_or_ok(output, sequence, &options).map_err(CursorFetchError::Transport)
     }
 
     fn finish_materialization(&mut self) {
@@ -509,19 +443,28 @@ mod tests {
     struct CountingRows {
         current_tso: tidb_exprctx::CurrentTso,
         fields: Vec<tidb_executor::adapter::ResultFieldMetadata>,
+        field_types: Vec<FieldType>,
         rows: VecDeque<Vec<Datum>>,
         lifecycle: Arc<Mutex<SourceLifecycle>>,
     }
 
     impl ResultSetSource for CountingRows {
-        fn next_batch(
-            &mut self,
-            max_rows: usize,
-        ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
+        fn new_chunk(&self) -> Chunk {
+            Chunk::new(self.field_types(), 8, 8)
+        }
+
+        fn field_types(&self) -> &[FieldType] {
+            &self.field_types
+        }
+
+        fn next_chunk(&mut self, chunk: &mut Chunk) -> Result<(), tidb_terror::MysqlError> {
             self.current_tso.publish(765432109);
-            Ok((0..max_rows.max(1))
-                .map_while(|_| self.rows.pop_front())
-                .collect())
+            chunk.reset();
+            while chunk.num_rows() < 8 {
+                let Some(row) = self.rows.pop_front() else { break };
+                chunk.append_datum(0, &row[0]);
+            }
+            Ok(())
         }
 
         fn fields(&mut self) -> Result<Vec<tidb_executor::adapter::ResultFieldMetadata>, tidb_terror::MysqlError> {
@@ -576,6 +519,7 @@ mod tests {
         let source = CountingRows {
             current_tso: current_tso.clone(),
             fields: select_fields(&[("v".to_owned(), fields[0].clone())]),
+            field_types: fields.clone(),
             rows: (0..64).map(|value| vec![Datum::Int(value)]).collect(),
             lifecycle: Arc::clone(&lifecycle),
         };
@@ -587,7 +531,7 @@ mod tests {
                 current_tso: Some(current_tso),
                 start_ts_guard: None,
                 field_types: fields.into(),
-                init_chunk_size: 2,
+                init_chunk_size: 8,
                 max_chunk_size: 8,
                 memory,
             },

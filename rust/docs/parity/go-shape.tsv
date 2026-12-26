@@ -24,7 +24,7 @@ long	tidb-ddl::commit_cluster_ddl_phase	202
 long	tidb-ddl::dispatch_persisted_action	245
 long	tidb-ddl::new_with_min_job_id_refresher	170
 long	tidb-ddl::on_rename_table	213
-long	tidb-ddl::on_reorganize_partition	524
+long	tidb-ddl::on_reorganize_partition	522
 long	tidb-ddl::plan_persisted_add_index_job_step	158
 long	tidb-ddl::plan_persisted_alter_table_job_step	808
 long	tidb-ddl::plan_persisted_check_constraint_job_step	374
@@ -100,7 +100,7 @@ long	tidb-planner-core-operator-logicalop::predicate_push_down_local	233
 long	tidb-planner-core-operator-physicalop::adjust_three_stage_multi_distinct_with_group_ndv_skew_ratio	209
 long	tidb-planner-core-operator-physicalop::build_final_mode_aggregation_of	214
 long	tidb-planner-core-operator-physicalop::build_index_look_up_task	162
-long	tidb-planner-core-operator-physicalop::clone_shallow	461
+long	tidb-planner-core-operator-physicalop::clone_shallow	458
 long	tidb-planner-core-operator-physicalop::convert_expanded_to_root_task	250
 long	tidb-planner-core-operator-physicalop::get_stream_aggs	169
 long	tidb-planner-core-operator-physicalop::go_node_memory_usage	195
@@ -133,7 +133,7 @@ long	tidb-privilege::load_tables	215
 long	tidb-server::authenticate	153
 long	tidb-server::cluster_session_stack	267
 long	tidb-server::handle_com_query	338
-long	tidb-server::handle_other_command	397
+long	tidb-server::handle_other_command	389
 long	tidb-server::handle_stmt_execute	342
 long	tidb-server::new_cluster_domain	371
 long	tidb-server::route_response_with_context	189
@@ -141,7 +141,6 @@ long	tidb-server::run_cluster_session_node_with_spill	152
 long	tidb-server::run_connection_commands	249
 long	tidb-server::run_unistore_cluster_session	154
 long	tidb-server::serve_connection_inner	563
-long	tidb-server::write_binary_result_set_tracked	166
 long	tidb-session::decode_states	151
 long	tidb-session::execute_general	393
 long	tidb-session::on_extension_stmt_end	166
@@ -157,7 +156,7 @@ long	tidb-stmtsummary::column_factory	332
 long	tidb-stmtsummary::column_value_factory	416
 long	tidb-stmtsummary::serialize_entries	237
 long	tidb-table::func_call_default	328
-long	tidb-table::rewrite_changed_index_entries	184
+long	tidb-table::rewrite_changed_index_entries	180
 long	tidb-table::table_from_meta_impl	335
 long	tidb-table::update_record_staged	240
 long	tidb-unistore-cophandler::execute	299

@@ -1141,19 +1141,19 @@ mod meta_txn_tests {
     /// pair the RU statistics writer depends on.
     #[test]
     fn the_meta_mutator_round_trips_ru_stats_through_real_storage() {
-        use tidb_meta::transaction::{DailyRuStats, GroupRuStats, RuConsumption, RuStats};
+        use tidb_meta::transaction::{DailyRuStats, GroupRuStats, Consumption, RuStats};
         let stack = stack();
         let opener = &stack.opener;
         let mut storage = MetaTxnStorage::new(opener, IN_PROCESS_TIMEOUT);
         let stats = RuStats {
-            latest: Some(Box::new(DailyRuStats {
+            latest: Some(DailyRuStats {
                 end_time: chrono::DateTime::parse_from_rfc3339("2026-10-08T00:00:00+08:00").unwrap(),
                 stats: Some(vec![GroupRuStats {
                     id: 3,
                     name: "rg1".to_owned(),
-                    ru_consumption: Some(RuConsumption::default()),
+                    ru_consumption: Some(Consumption::default()),
                 }]),
-            })),
+            }),
             previous: None,
         };
         run_in_new_txn(&RunInNewTxnContext::default(), &mut storage, true, |txn| {

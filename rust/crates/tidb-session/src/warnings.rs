@@ -673,7 +673,7 @@ impl Session {
     /// named `name` parsed.
     #[must_use]
     pub fn prepared_stmt_by_name(&self, name: &str) -> Option<&Stmt> {
-        self.prepared_statements.get(name).map(|prepared| &prepared.statement)
+        self.prepared_statements.get(name).map(|prepared| prepared.ast.statement())
     }
 
     /// Go `clientConn.initResultEncoder`'s read:

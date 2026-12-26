@@ -14,30 +14,14 @@
 
 #![allow(missing_docs)]
 
-use tidb_server::resultset::encode_eof_packet;
-use tidb_server::resultset::encode_ok_packet;
-use tidb_server::resultset::encode_text_result_set;
-use tidb_server::resultset::EofPacket;
-use tidb_server::resultset::OkPacket;
-use tidb_server::resultset::ResultSetError;
-use tidb_server::resultset::ResultSetOptions;
-use tidb_server_internal_column::ColumnInfo;
-use tidb_server_internal_column::TYPE_NEW_DATE;
+use tidb_server::resultset::{
+    append_eof_packet, encode_ok_packet, OkPacket, ResultSetOptions,
+};
 
-fn source_column() -> ColumnInfo {
-    ColumnInfo {
-        schema: "testSchema".into(),
-        table: "testTable".into(),
-        org_table: "testOrgTable".into(),
-        name: "testName".into(),
-        org_name: "testOrgName".into(),
-        column_length: 1,
-        charset: 106,
-        flag: 0,
-        decimal: 1,
-        type_code: TYPE_NEW_DATE,
-        default_value: None,
-    }
+fn eof(options: ResultSetOptions) -> Vec<u8> {
+    let mut packet = Vec::new();
+    append_eof_packet(&mut packet, &options);
+    packet
 }
 
 #[test]
@@ -49,19 +33,19 @@ fn test_ok_eof() {
     });
     assert_eq!(ok, vec![0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
 
-    let eof_as_ok = encode_eof_packet(&EofPacket {
+    let eof_as_ok = eof(ResultSetOptions {
         status_flags: 2,
         deprecate_eof: true,
         protocol_41: true,
-        ..EofPacket::default()
+        ..ResultSetOptions::default()
     });
     assert_eq!(eof_as_ok, vec![0xfe, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
 
-    let legacy_eof = encode_eof_packet(&EofPacket {
+    let legacy_eof = eof(ResultSetOptions {
         status_flags: 2,
         deprecate_eof: false,
         protocol_41: true,
-        ..EofPacket::default()
+        ..ResultSetOptions::default()
     });
     assert_eq!(legacy_eof, vec![0xfe, 0x00, 0x00, 0x02, 0x00]);
 }
@@ -81,78 +65,26 @@ fn test_ok_info_is_length_encoded() {
 
 #[test]
 fn deprecate_eof_preserves_statement_output_like_go_write_eof() {
-    let packet = encode_eof_packet(&EofPacket {
+    let packet = eof(ResultSetOptions {
         affected_rows: 7,
         last_insert_id: 9,
         status_flags: 2,
         deprecate_eof: true,
         info: b"done".to_vec(),
-        ..EofPacket::default()
+        ..ResultSetOptions::default()
     });
     assert_eq!(
         packet,
         vec![0xfe, 7, 9, 2, 0, 0, 0, 4, b'd', b'o', b'n', b'e']
     );
 
-    let legacy = encode_eof_packet(&EofPacket {
+    let legacy = eof(ResultSetOptions {
         affected_rows: 7,
         last_insert_id: 9,
         status_flags: 2,
         deprecate_eof: false,
         info: b"done".to_vec(),
-        ..EofPacket::default()
+        ..ResultSetOptions::default()
     });
     assert_eq!(legacy, vec![0xfe, 0, 0, 2, 0]);
-}
-
-#[test]
-fn text_result_set_sequence_matches_write_chunks() {
-    let packets = encode_text_result_set(
-        &[source_column()],
-        &[vec![Some(b"10".to_vec())], vec![None]],
-        ResultSetOptions {
-            status_flags: 2,
-            ..ResultSetOptions::default()
-        },
-    )
-    .unwrap();
-
-    assert_eq!(packets[0], vec![0x01]);
-    assert_eq!(packets[1][0], 0x03); // lenenc "def" metadata prefix
-    assert_eq!(packets[2], vec![0xfe, 0x00, 0x00, 0x02, 0x00]);
-    assert_eq!(packets[3], vec![0x02, b'1', b'0']);
-    assert_eq!(packets[4], vec![0xfb]);
-    assert_eq!(packets[5], packets[2]);
-}
-
-#[test]
-fn text_result_set_deprecate_eof_uses_ok_shaped_terminal_packet() {
-    let packets = encode_text_result_set(
-        &[source_column()],
-        &[],
-        ResultSetOptions {
-            status_flags: 2,
-            deprecate_eof: true,
-            protocol_41: true,
-            ..ResultSetOptions::default()
-        },
-    )
-    .unwrap();
-
-    assert_eq!(packets.len(), 3);
-    assert_eq!(packets[2], vec![0xfe, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
-}
-
-#[test]
-fn text_result_set_rejects_row_column_mismatch() {
-    let error = encode_text_result_set(&[source_column()], &[vec![]], ResultSetOptions::default())
-        .unwrap_err();
-    assert_eq!(
-        error,
-        ResultSetError::RowColumnCount {
-            row: 0,
-            expected: 1,
-            actual: 0,
-        }
-    );
 }

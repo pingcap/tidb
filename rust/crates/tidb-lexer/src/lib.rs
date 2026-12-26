@@ -1303,7 +1303,7 @@ pub fn keyword_lookup(word: &str) -> KeywordId {
 
 /// Go `scanQuotedIdent`'s buffer: the surrounding backticks stripped, a
 /// doubled backtick collapsed, and a client multibyte character copied whole.
-fn unquote_backticks(raw: &str, client: Encoding) -> Cow<'_, str> {
+pub fn unquote_backticks(raw: &str, client: Encoding) -> Cow<'_, str> {
     let inner = raw
         .strip_prefix('`')
         .and_then(|s| s.strip_suffix('`'))

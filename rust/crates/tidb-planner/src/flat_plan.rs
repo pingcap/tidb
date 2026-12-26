@@ -17,7 +17,7 @@
 //! `ExplainInfo` / access object (`explain.go`), `NormalizeFlatPlan` and the
 //! binary and JSON plan encodings (`encode.go`, `binary_plan.go`).
 
-use crate::explain::{ExplainFormat as PlannerExplainFormat, ExplainOperator, ExplainTask};
+use crate::explain::{ExplainOperator, ExplainTask};
 use crate::find_best_task::coster::Ver2Coster;
 use prost::Message;
 use tidb_hack::GoToLower;
@@ -27,7 +27,6 @@ use tidb_planner_core_access::{AccessObject, IndexAccess, OtherAccessObject, Sca
 use tidb_planner_core_operator_physicalop::{PhysicalPlan, RedactMode};
 use tidb_proto::tipb::{ExplainData, ExplainOperator as PbExplainOperator, OperatorLabel};
 use tidb_sessionctx::StmtContext;
-use tidb_sessionctx::explain_format::ExplainFormat;
 
 // Go `FlatPhysicalPlan` / `FlattenPhysicalPlan`, part of `flat_plan.go`.
 #[path = "flat_plan_flatten.rs"]
@@ -35,31 +34,6 @@ mod flatten;
 pub use flatten::{
     flatten_analyze_plan, flatten_physical_plan, FlatOperator, FlatOperatorLabel, FlatOrigin, FlatPhysicalPlan, FlatPlanTree,
 };
-
-/// The plan a finished trace recorded, or the refusal a build site left in it.
-pub fn planner_explain_format(format: ExplainFormat) -> PlannerExplainFormat {
-    match format {
-        ExplainFormat::Row => PlannerExplainFormat::Row,
-        ExplainFormat::Verbose => PlannerExplainFormat::Verbose,
-        ExplainFormat::Brief => PlannerExplainFormat::Brief,
-        ExplainFormat::PlanTree => PlannerExplainFormat::PlanTree,
-        // Dot renders through `explain_dot_rows`, never the row planner.
-        ExplainFormat::Dot => PlannerExplainFormat::Row,
-        // Hint renders through the empty hint pair, never the row planner.
-        ExplainFormat::Hint => PlannerExplainFormat::Row,
-        ExplainFormat::CostTrace => PlannerExplainFormat::CostTrace,
-        ExplainFormat::TrueCardCost => PlannerExplainFormat::TrueCardCost,
-        ExplainFormat::Json => PlannerExplainFormat::Json,
-        ExplainFormat::PlanCache => PlannerExplainFormat::Row,
-        // Both render through their own encoders in `render_physical_plan`.
-        ExplainFormat::TidbJson | ExplainFormat::Binary => PlannerExplainFormat::Row,
-        // The schema only: RU rows render from the flat plan
-        // (`explain_ru_format_rows`).
-        ExplainFormat::Ru => PlannerExplainFormat::Ru,
-        // The session answers with what planning consulted.
-        ExplainFormat::Vars => PlannerExplainFormat::Row,
-    }
-}
 
 fn expression_text(
     eval_ctx: &dyn tidb_exprctx::Columns,

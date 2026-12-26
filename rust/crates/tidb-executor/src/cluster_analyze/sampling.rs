@@ -16,8 +16,8 @@
 use prost::Message;
 use tidb_datatype::CollationCollator;
 use super::{AnalyzeError, AnalyzeOptions, AnalyzePlan};
-use tidb_distsql::remote_scan::PushdownScanColumn;
 use tidb_model::table_info::TableInfo;
+use tidb_model::{ColumnInfo, GoShared};
 use tidb_proto::{analyze_input, tipb};
 
 pub(super) struct EncodedColumnRequest {
@@ -26,7 +26,11 @@ pub(super) struct EncodedColumnRequest {
 }
 
 pub(super) struct SamplingSchema {
-    pub columns: Vec<PushdownScanColumn>,
+    /// Go `AnalyzeColumnsExec.colsInfo`: the analyzed columns, then the
+    /// handle columns that are not among them.
+    pub columns: Vec<GoShared<ColumnInfo>>,
+    pk_is_handle: bool,
+    table_name: String,
     pub handle_positions: Vec<usize>,
     pub common_handle: bool,
     /// The handle ranges the sampling request reads; see
@@ -44,16 +48,18 @@ impl SamplingSchema {
             .then(|| table.get_pk_col_info())
             .flatten()
             .map(|column| column.read().id);
-        let mut columns: Vec<_> = plan
+        let column_info = |id: i64| {
+            table
+                .columns
+                .iter_deref()
+                .find(|column| column.read().id == id)
+                .ok_or_else(|| AnalyzeError::unsupported("handle column is missing".to_owned()))
+        };
+        let mut columns = plan
             .columns()
             .iter()
-            .map(|column| PushdownScanColumn {
-                id: column.id,
-                field_type: column.field_type.clone(),
-                is_handle: integer_pk == Some(column.id),
-                origin_default: Some(column.absent_value.clone()),
-            })
-            .collect();
+            .map(|column| column_info(column.id))
+            .collect::<Result<Vec<_>, _>>()?;
         let mut primary_ids = Vec::new();
         let mut primary_prefix_ids = Vec::new();
         let mut primary_lengths = Vec::new();
@@ -76,39 +82,20 @@ impl SamplingSchema {
         } else if let Some(id) = integer_pk {
             primary_ids.push(id);
         } else {
-            columns.push(PushdownScanColumn {
-                id: -1,
-                field_type: tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
-                is_handle: true,
-                origin_default: None,
-            });
-            primary_ids.push(-1);
+            columns.push(GoShared::new(ColumnInfo::new_extra_handle_col_info()));
+            primary_ids.push(tidb_model::column::EXTRA_HANDLE_ID);
         }
         let mut handle_positions = Vec::new();
         for id in &primary_ids {
-            if !columns.iter().any(|column| column.id == *id) {
-                let column = table
-                    .cols()
-                    .iter_deref()
-                    .find(|column| column.read().id == *id)
-                    .ok_or_else(|| {
-                        AnalyzeError::unsupported("handle column is missing".to_owned())
-                    })?;
-                let column = column.read();
-                columns.push(PushdownScanColumn {
-                    id: *id,
-                    field_type: column.field_type.clone(),
-                    is_handle: integer_pk == Some(*id),
-                    origin_default: Some(
-                        super::origin_default(&column, table.name.original())
-                            .map_err(|e| AnalyzeError::unsupported(e.to_string()))?,
-                    ),
-                });
+            if !columns.iter().any(|column| column.read().id == *id) {
+                columns.push(column_info(*id)?);
             }
-            handle_positions.push(columns.iter().position(|column| column.id == *id).unwrap());
+            handle_positions.push(columns.iter().position(|column| column.read().id == *id).unwrap());
         }
         Ok(Self {
             columns,
+            pk_is_handle: table.pk_is_handle,
+            table_name: table.name.original().to_owned(),
             handle_positions,
             common_handle: table.is_common_handle,
             ranges: analyze_handle_ranges(table),
@@ -150,7 +137,7 @@ impl SamplingSchema {
             }
             tidb_tablecodec::decode_column_value_in_place(
                 datum,
-                &column.field_type,
+                &column.read().field_type,
                 Some(timezone),
             )
             .map_err(|e| Error::Encode(e.to_string()))?;
@@ -166,7 +153,7 @@ impl SamplingSchema {
         }
         let mut values = Vec::with_capacity(self.handle_positions.len());
         for (key_position, position) in self.handle_positions.iter().copied().enumerate() {
-            let column = &self.columns[position];
+            let column = self.columns[position].read();
             let mut value = row[position].clone();
             tidb_tablecodec::truncate_index_value(
                 &mut value,
@@ -257,22 +244,21 @@ impl SamplingSchema {
         options: &AnalyzeOptions,
         rate: f64,
         flags: u64,
-        offset: i64,
+        zone: &tidb_datatype::SessionTimeZone,
     ) -> Result<EncodedColumnRequest, AnalyzeError> {
         let sample_rate = if options.num_samples > 0 { 0.0 } else { rate };
-        let columns_info = self
-            .columns
-            .iter()
-            .map(|column| {
-                crate::cop_reader::column_to_proto(column)
-                    .map(crate::dag_request::column_into_pb)
-                    .ok_or_else(|| AnalyzeError::unsupported(format!("ANALYZE cannot encode column {}", column.id)))
-            })
-            .collect::<Result<_, _>>()?;
+        let mut columns_info = tidb_util::misc::columns_to_proto(&self.columns, self.pk_is_handle, false, false);
+        tidb_table::tables::scan_from_infos::set_pb_columns_default_value(
+            zone,
+            &mut columns_info,
+            &self.columns,
+            &self.table_name,
+        )
+        .map_err(|error| crate::analyze::AnalyzeError::from(crate::DriverError::Mysql(error)))?;
         let data = tipb::AnalyzeReq {
             tp: Some(tipb::AnalyzeType::TypeFullSampling as i32),
             flags: Some(flags),
-            time_zone_offset: Some(offset),
+            time_zone_offset: Some(zone.dag_zone().1),
             col_req: Some(tipb::AnalyzeColumnsReq {
                 bucket_size: Some(options.num_buckets as i64),
                 sample_size: Some(options.num_samples as i64),
@@ -465,7 +451,7 @@ where
         options,
         rate,
         statement.eval_context.push_down_flags(),
-        statement.eval_context.session_zone().dag_zone().1,
+        &statement.eval_context.session_zone(),
     )?;
     // Go `AnalyzeColumnsExec.open`: `memTracker = memory.NewTracker(PlanID, -1)`
     // attached to the statement's tracker, which ANALYZE attached to
@@ -1051,12 +1037,12 @@ mod tests {
     #[test]
     fn sample_decoding_restores_unsigned_integer_handle() {
         use tidb_datatype::{Datum, FieldType, FieldTypeCode};
-        let mut schema = SamplingSchema::new(
+        let schema = SamplingSchema::new(
             &TableInfo::default(),
             &AnalyzePlan::new(Vec::new(), Vec::new(), "t").unwrap(),
         )
         .unwrap();
-        schema.columns[0].field_type = FieldType::new(FieldTypeCode::LongLong)
+        schema.columns[0].write().field_type = FieldType::new(FieldTypeCode::LongLong)
             .with_flags(tidb_datatype::FieldTypeFlags::UNSIGNED);
         let mut row = vec![Datum::Bytes(
             tidb_codec::encode_value(&[Datum::UInt(u64::MAX)]).unwrap(),
@@ -1075,7 +1061,6 @@ mod tests {
                 id: 7,
                 name: "a".to_owned(),
                 field_type: tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
-                absent_value: tidb_datatype::Datum::Null,
                 collation: None,
             }],
             vec![crate::analyze::AnalyzedIndex {
@@ -1087,7 +1072,16 @@ mod tests {
             "t",
         )
         .unwrap();
-        let schema = SamplingSchema::new(&TableInfo::default(), &plan).unwrap();
+        let table = TableInfo {
+            columns: vec![tidb_model::ColumnInfo::new(
+                7,
+                "a",
+                tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
+            )]
+            .into(),
+            ..TableInfo::default()
+        };
+        let schema = SamplingSchema::new(&table, &plan).unwrap();
         let raw = analyze_input::RowSampleCollector {
             count: Some(100),
             null_counts: vec![2, 0, 3],

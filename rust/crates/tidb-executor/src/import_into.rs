@@ -191,52 +191,13 @@ fn validate_import_into_col_assignments_with_encode_ctx(
 /// no optional property.
 fn check_expr_with_provided_props(idx: usize, expr: &tidb_expr::expression::Expression) -> Result<(), DriverError> {
     let tidb_expr::expression::Expression::ScalarFunction(function) = expr else { return Ok(()) };
-    if requires_optional_eval_props(function.func_name.lowercase()) {
+    if !tidb_expr::evaluator::required_optional_eval_props(function).is_empty() {
         return Err(other(format!(
             "FUNCTION {} is not supported in IMPORT INTO column assignment, index {idx}",
             function.func_name.original()
         )));
     }
     function.args.iter().try_for_each(|arg| check_expr_with_provided_props(idx, arg))
-}
-
-/// Whether the function's Go signature has a `RequiredOptionalEvalProps` that
-/// is not empty.
-fn requires_optional_eval_props(func_name: &str) -> bool {
-    matches!(
-        func_name,
-        "validate_password_strength"
-            | "embed_text"
-            | "found_rows"
-            | "current_user"
-            | "current_role"
-            | "current_resource_group"
-            | "user"
-            | "session_user"
-            | "system_user"
-            | "connection_id"
-            | "last_insert_id"
-            | "row_count"
-            | "tidb_is_ddl_owner"
-            | "tidb_mvcc_info"
-            | "tidb_encode_record_key"
-            | "tidb_encode_index_key"
-            | "tidb_decode_key"
-            | "tidb_decode_sql_digests"
-            | "nextval"
-            | "lastval"
-            | "setval"
-            | "sleep"
-            | "get_lock"
-            | "release_lock"
-            | "is_free_lock"
-            | "is_used_lock"
-            | "release_all_locks"
-            | "setvar"
-            | "values"
-            | "tidb_bounded_staleness"
-            | "tidb_current_tso"
-    )
 }
 
 /// The columns of a planned statement's result schema.

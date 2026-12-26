@@ -224,7 +224,7 @@ impl TestKit {
             .prepared_statements
             .get(name)
             .unwrap_or_else(|| panic!("prepared statement {name} not found"));
-        (prepared.snapshot_ts_evaluator, prepared.schema_version)
+        (prepared.ast.snapshot_ts_evaluator(), prepared.ast.schema_version())
     }
 
     /// Go `tk.Session().DropPreparedStmt(stmtID)`.

@@ -118,7 +118,7 @@ fn an_execute_in_a_transaction_locks_the_tables_prepare_named() {
     session.run("SET @id = 1").unwrap();
     let schema_version = |session: &Session| session.lock_catalog().unwrap().schema_version();
     let kept = |session: &Session, version: u64| {
-        session.prepared_statements.get("s").unwrap().table_names.with(version, <[(tidb_ast::Name, tidb_ast::Name)]>::to_vec)
+        session.prepared_statements.get("s").unwrap().ast.table_names().with(version, <[(tidb_ast::Name, tidb_ast::Name)]>::to_vec)
     };
 
     let locked = |session: &mut Session| {

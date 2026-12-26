@@ -3369,7 +3369,7 @@ impl Session {
                 tidb_ast::SessionStmt::Execute { name, .. } => self
                     .prepared_statements
                     .get(name)
-                    .is_some_and(|prepared| prepared.statement.is_read_only(false)),
+                    .is_some_and(|prepared| prepared.ast.statement().is_read_only(false)),
                 _ => false,
             },
             Stmt::Admin(admin) => match admin.as_ref() {
@@ -3418,7 +3418,7 @@ impl Session {
             if let Stmt::Session(session) = stmt {
                 if let tidb_ast::SessionStmt::Execute { name, .. } = session.as_ref() {
                     return self.validate_execute_read_only_in_staleness(
-                        self.prepared_statements.get(name).map(|prepared| &prepared.statement),
+                        self.prepared_statements.get(name).map(|prepared| prepared.ast.statement()),
                     );
                 }
             }

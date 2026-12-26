@@ -11,6 +11,7 @@ description = "TiDB pkg/planner/property (Rust)."
 workspace = true
 
 [dependencies]
+tidb-mathutil = { path = "../tidb-mathutil" }
 tidb-model = { path = "../tidb-model" }
 tidb-stats = { path = "../tidb-stats" }
 tidb-intset = { path = "../tidb-intset" }

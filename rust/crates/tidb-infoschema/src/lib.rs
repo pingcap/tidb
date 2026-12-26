@@ -667,6 +667,48 @@ impl SessionExtendedInfoSchema {
         })
     }
 
+    /// Go `InfoSchema.GetTableReferredForeignKeys`: the foreign keys that
+    /// cite `schema`.`table`, by child schema, child table and key name.
+    #[must_use]
+    pub fn get_table_referred_foreign_keys(&self, schema: &str, table: &str) -> Vec<tidb_model::table::ReferredFKInfo> {
+        if !self.has_foreign_keys() {
+            return Vec::new();
+        }
+        let (schema, table) = (schema.go_to_lower(), table.go_to_lower());
+        if let Some(v2) = self.v2() {
+            return v2.get_table_referred_foreign_keys(&schema, &table);
+        }
+        let mut referred = Vec::new();
+        for database in &self.stored_schemas() {
+            let database = database.read();
+            for child in database.deprecated_tables.iter_deref() {
+                let child = child.read();
+                for fk in child.foreign_keys.iter_deref() {
+                    let fk = fk.read();
+                    if fk.version < tidb_model::table::FK_VERSION1
+                        || *fk.ref_schema.lowercase() != *schema
+                        || *fk.ref_table.lowercase() != *table
+                    {
+                        continue;
+                    }
+                    referred.push(tidb_model::table::ReferredFKInfo {
+                        cols: fk.ref_cols.snapshot().into(),
+                        child_schema: database.name.clone(),
+                        child_table: child.name.clone(),
+                        child_fk_name: fk.name.clone(),
+                    });
+                }
+            }
+        }
+        referred.sort_by(|left, right| {
+            let key = |fk: &tidb_model::table::ReferredFKInfo| {
+                [&fk.child_schema, &fk.child_table, &fk.child_fk_name].map(|name| name.lowercase().to_owned())
+            };
+            key(left).cmp(&key(right))
+        });
+        referred
+    }
+
     /// Go `InfoSchema.SchemaSimpleTableInfos`: enumerate IDs and names without loads.
     pub fn schema_simple_table_infos(&self, schema: &str) -> Vec<infoschema_v2::TableItem> {
         if let Some(v2) = self.v2() { return v2.schema_simple_table_infos(schema); }
@@ -1722,6 +1764,13 @@ impl SessionExtendedInfoSchema {
             schema.set_policy(policy);
         }
         for database in databases {
+            for table in database.read().deprecated_tables.iter_deref() {
+                let (locked, mode, foreign_keys) = table_flags_from_meta(&table.read());
+                let schema = schema.schema_mut();
+                schema.table_locks_present |= locked;
+                schema.table_modes_present |= mode;
+                schema.foreign_keys_present |= foreign_keys;
+            }
             schema.create_schema_tables_for_db(database);
         }
         schema

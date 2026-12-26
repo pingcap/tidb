@@ -30,7 +30,7 @@ use tidb_meta::transaction::{
     split_range_int64_max, is_table_info_must_load, unescape_name, unescape_name_bytes, AutoIdGroup,
     DailyRuStats, DdlJobCodec, DdlTableVersion, GroupRuStats, MemoryTransaction, MetaSnapshotStore,
     MustLoadFilterAttr, Mutator, MutatorOption,
-    NextGenBootTableVersion, RuConsumption, RuStats,
+    NextGenBootTableVersion, Consumption, RuStats,
     NAME_EXTRACT_REGEXP,
 };
 use tidb_meta::{key, value, MetaError, Result};
@@ -2114,7 +2114,7 @@ fn dxf_and_ru_stats_match_go_json_shapes_including_null() {
     );
 
     let stats = RuStats {
-        latest: Some(Box::new(DailyRuStats {
+        latest: Some(DailyRuStats {
             end_time: chrono::FixedOffset::east_opt(8 * 3600)
                 .unwrap()
                 .with_ymd_and_hms(2026, 8, 7, 1, 2, 3)
@@ -2122,14 +2122,14 @@ fn dxf_and_ru_stats_match_go_json_shapes_including_null() {
             stats: Some(vec![GroupRuStats {
                 id: 7,
                 name: "<rg>".to_owned(),
-                ru_consumption: Some(RuConsumption {
-                    read_request_units: 1.25,
+                ru_consumption: Some(Consumption {
+                    rru: 1.25,
                     read_cross_az_traffic_bytes: 9,
                     tiflash_ru_v2: 0.5,
                     ..Default::default()
                 }),
             }]),
-        })),
+        }),
         previous: None,
     };
     meta.set_ru_stats(Some(&stats)).unwrap();

@@ -2054,11 +2054,68 @@ fn static_pruning_loads_the_partitions_statistics() {
         assert_eq!(row_text(session.run("SELECT * FROM l2 WHERE d = 1 AND a > 0")), [["1", "1", "1", "1"]]);
         if !sync {
             assert_eq!(partition_load_status(&mut session), evicted, "not loaded before the node's loader runs");
-            use tidb_stats_handle::catalog_statistics::CatalogStatistics as _;
-            let shared = session.shared_catalog();
-            let catalog = shared.lock().unwrap();
-            catalog.load_needed_histograms(&shared.stats_handle()).unwrap();
+            crate::domain::mock_store::domain_of(&session).unwrap().load_needed_histograms().unwrap();
         }
         assert_eq!(partition_load_status(&mut session), loaded, "sync: {sync}");
     }
+}
+
+/// Go `storage.LoadNeededHistograms`: a column is loaded as it was asked for
+/// and an index always whole; an item the schema lost is skipped, a failed
+/// read is the pass's error, and every item leaves the queue.
+#[test]
+fn the_async_load_takes_each_queued_item_once() {
+    crate::domain::mock_store::set_stats_lease_for_test(Some(std::time::Duration::from_secs(3)));
+    let mut session = Session::new();
+    crate::domain::mock_store::set_stats_lease_for_test(None);
+    for sql in [
+        "create table async_load (a int, b int, c int, key ia (a))",
+        "insert into async_load values (1, 1, 1), (2, 2, 2)",
+        "flush stats_delta *.*",
+        "analyze table async_load all columns",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let domain = crate::domain::mock_store::domain_of(&session).unwrap();
+    let table_id: i64 = scalar_text(
+        &mut session,
+        "select tidb_table_id from information_schema.tables where table_schema = 'test' and table_name = 'async_load'",
+    )
+    .unwrap()
+    .parse()
+    .unwrap();
+    let needed = &tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS;
+    let item = |table_id, id, is_index| tidb_model::TableItemID { table_id, id, is_index, is_sync_load_failed: false };
+    let mut status = || {
+        row_text(session.run("show stats_histograms where table_name = 'async_load'"))
+            .into_iter()
+            .map(|row| format!("{} {}", row[3], row[10]))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(status(), ["a allEvicted", "b allEvicted", "c allEvicted", "ia allEvicted"]);
+    for (queued, full) in [
+        (item(table_id, 1, false), true),
+        (item(table_id, 2, false), false),
+        (item(table_id, 1, true), false),
+        // Dropped after they were queued.
+        (item(table_id, 99, false), true),
+        (item(table_id, 99, true), true),
+        (item(table_id + 1000, 1, false), true),
+    ] {
+        needed.insert(queued, full);
+    }
+    domain.load_needed_histograms().unwrap();
+    assert_eq!(status(), ["a allLoaded", "b allEvicted", "c allEvicted", "ia allLoaded"]);
+    assert!(needed.all_items().is_empty());
+
+    // A bound that is no value of the column.
+    session
+        .run(&format!("update mysql.stats_histograms set cm_sketch = null where table_id = {table_id}"))
+        .unwrap();
+    session
+        .run(&format!("insert into mysql.stats_buckets (table_id, is_index, hist_id, bucket_id, count, repeats, upper_bound, lower_bound) values ({table_id}, 0, 3, 0, 1, 1, 'x', 'x')"))
+        .unwrap();
+    needed.insert(item(table_id, 3, false), true);
+    assert!(domain.load_needed_histograms().is_err());
+    assert!(needed.all_items().is_empty());
 }

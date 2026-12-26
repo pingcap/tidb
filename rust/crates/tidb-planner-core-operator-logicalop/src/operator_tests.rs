@@ -36,7 +36,7 @@ use super::aggregation::{
 };
 use super::apply::{find_child_full_schema, LogicalApply};
 use super::cte::{
-    extract_correlated_cols_for_plan, get_has_tiflash, CteClass, CtePredicatePushDown, LogicalCTE,
+    get_has_tiflash, CteClass, CtePredicatePushDown, LogicalCTE,
     LogicalCTETable,
 };
 use super::data_source::{DataSource};
@@ -441,10 +441,10 @@ fn aggregation_can_pull_up_needs_no_grouping_and_null_arguments() {
         vec![agg("sum", vec![col_expr(1)])],
         Vec::new(),
     );
-    assert!(sum.can_pull_up(&child));
+    assert!(sum.can_pull_up(&tidb_expr::expr_util::RealFunctionBuilder::new(&tidb_exprctx::NoColumns), &child));
     sum.group_by_items = vec![col_expr(1)].into();
     assert!(
-        !sum.can_pull_up(&child),
+        !sum.can_pull_up(&tidb_expr::expr_util::RealFunctionBuilder::new(&tidb_exprctx::NoColumns), &child),
         "a grouping makes the pull-up unsound"
     );
 
@@ -454,7 +454,7 @@ fn aggregation_can_pull_up_needs_no_grouping_and_null_arguments() {
         Vec::new(),
     );
     assert!(
-        !count.can_pull_up(&child),
+        !count.can_pull_up(&tidb_expr::expr_util::RealFunctionBuilder::new(&tidb_exprctx::NoColumns), &child),
         "COUNT's constant argument is not NULL over an empty input"
     );
 }
@@ -2942,7 +2942,7 @@ fn cte_extracts_correlated_cols_from_the_seed_subtree() {
         vec![eq(cor_expr(1), one())],
     )));
     // The walk reaches BOTH levels.
-    assert_eq!(extract_correlated_cols_for_plan(&seed).len(), 2);
+    assert_eq!(crate::correlated_misc::extract_correlated_cols_4_logical_plan(&seed).len(), 2);
 
     let c = cte(cte_class(|class| {
         class.seed_part_logical_plan = Some(Box::new(seed));
@@ -4312,4 +4312,22 @@ fn possible_properties_take_the_session_tiflash_and_mpp_switches() {
 
 fn grouping_set(ids: &[i64]) -> GroupingSet {
     GroupingSet(vec![GroupingExprs(ids.iter().map(|id| Expression::Column(column(*id))).collect())])
+}
+
+/// Go `coreusage.ExtractCorrelatedCols4LogicalPlan` appends a plan's own
+/// columns, then its children's from left to right.
+#[test]
+fn correlated_cols_of_a_plan_come_from_left_to_right() {
+    let selection = |id, column, children| {
+        let mut base = BaseLogicalPlan::with_id(id, LogicalSelection::TYPE, 0);
+        base.set_children(children);
+        LogicalPlan::Selection(Box::new(LogicalSelection::new(base, vec![eq(cor_expr(column), one())])))
+    };
+    let plan = selection(1, 1, vec![selection(2, 2, vec![selection(3, 3, vec![])]), selection(4, 4, vec![])]);
+    let order: Vec<i64> = crate::correlated_misc::extract_correlated_cols_4_logical_plan(&plan)
+        .iter()
+        .map(|column| column.column.unique_id)
+        .collect();
+    assert_eq!(order, [1, 2, 3, 4]);
+    plan.dismantle();
 }

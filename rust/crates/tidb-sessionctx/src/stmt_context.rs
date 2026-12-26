@@ -4177,7 +4177,7 @@ context_configuration! {
         before: tidb_mysql::SqlMode,
         hinted: tidb_mysql::SqlMode,
     ) -> Self {
-        self.type_flag_date_modes = Some(date_modes_of(before));
+        self.type_flag_date_modes = Some(before.into());
         self.set_sql_mode_bits(
             tidb_mysql::consts::ModeAllowInvalidDates,
             before.has_allow_invalid_dates_mode(),
@@ -8352,7 +8352,7 @@ impl StmtContext {
     /// The SQL mode's temporal bits; see Go `pkg/table`'s zero-date checks.
     #[must_use]
     pub fn date_modes(&self) -> tidb_datatype::DateModes {
-        date_modes_of(self.session_sql_mode())
+        self.session_sql_mode().into()
     }
 
     /// The date modes the statement's type flags were built from.
@@ -9728,15 +9728,6 @@ impl Columns for StmtContext {
 
 
 
-}
-
-/// The three date bits of a SQL mode.
-fn date_modes_of(mode: tidb_mysql::SqlMode) -> tidb_datatype::DateModes {
-    tidb_datatype::DateModes {
-        no_zero_date: mode.has_no_zero_date_mode(),
-        no_zero_in_date: mode.has_no_zero_in_date_mode(),
-        allow_invalid_dates: mode.has_allow_invalid_dates_mode(),
-    }
 }
 
 /// A sequence error as its producer raised it.

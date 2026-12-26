@@ -30,6 +30,7 @@ use tidb_ast::{ColumnOrUserVar, LoadDataOnDuplicate, LoadDataStmt};
 use tidb_datatype::Datum;
 
 use crate::{SessionExtendedInfoSchema, DriverError, TableEntry};
+use tidb_lightning_mydump::{parse_compression_on_file_extension, Compression};
 use tidb_lightning_mydump::{CharsetConvertor, CsvConfig, CsvError, CsvParser};
 use tidb_hack::GoCaseCompare;
 use tidb_hack::GoToLower;
@@ -305,35 +306,6 @@ pub fn build_load_data(
     })
 }
 
-/// Go `mydump.Compression` in declaration order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Compression {
-    None,
-    Gz,
-    Lz4,
-    Zstd,
-    Xz,
-    Lzo,
-    Snappy,
-}
-
-/// Go `ParseCompressionOnFileExtension`.
-fn compression_of(path: &str) -> Compression {
-    let extension = std::path::Path::new(path)
-        .extension()
-        .map(|extension| extension.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    match extension.trim() {
-        "gz" | "gzip" => Compression::Gz,
-        "lz4" => Compression::Lz4,
-        "zstd" | "zst" => Compression::Zstd,
-        "xz" => Compression::Xz,
-        "lzo" => Compression::Lzo,
-        "snappy" => Compression::Snappy,
-        _ => Compression::None,
-    }
-}
-
 /// Go `LoadDataReaderBuilder`: asks the client for its file and reads it from
 /// the connection as the client sends it.
 pub trait LoadDataReaderBuilder: Send + Sync {
@@ -406,14 +378,14 @@ fn decompress_reader(
         })?;
         Ok(Box::new(SimpleSeekerOnRead { reader, pos: 0 }))
     }
-    match compression_of(path) {
+    match parse_compression_on_file_extension(path) {
         Compression::None => Ok(Box::new(SimpleSeekerOnRead { reader: file, pos: 0 })),
-        Compression::Gz => opened(flate2::read::MultiGzDecoder::new(file)),
-        Compression::Zstd => {
+        Compression::GZ => opened(flate2::read::MultiGzDecoder::new(file)),
+        Compression::ZStd => {
             opened(zstd::stream::read::Decoder::new(file).map_err(|error| plain_error(error.to_string()))?)
         }
         Compression::Snappy => opened(snap::read::FrameDecoder::new(file)),
-        compression @ (Compression::Lz4 | Compression::Xz | Compression::Lzo) => Err(plain_error(format!(
+        compression @ (Compression::LZ4 | Compression::XZ | Compression::LZO) => Err(plain_error(format!(
             "compression {} doesn't have related storage compressType",
             compression as u8
         ))),

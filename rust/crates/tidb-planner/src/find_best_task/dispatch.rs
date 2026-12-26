@@ -2824,7 +2824,7 @@ pub(super) fn adjust_index_scan_count_by_expected(
         return count_after_access;
     }
     let selectivity = datasource_rows / count_after_access;
-    let mut row_count = count_after_access.min(expected_count / selectivity);
+    let mut row_count = tidb_mathutil::float_min(count_after_access, expected_count / selectivity);
     if count_after_access > row_count && ordering_ratio > 0.0 && has_residual_filters {
         row_count += (count_after_access - row_count) * ordering_ratio;
     }
@@ -3277,16 +3277,16 @@ pub(super) fn adjust_row_count_for_table_scan_by_limit(
     let ds_rows = ds.base.base.stats_info().map_or(0.0, |stats| stats.row_count());
     if expected_cnt < ds_rows {
         let selectivity = ds_rows / count_after_access;
-        let uniform_est = count_after_access.min(expected_cnt / selectivity);
+        let uniform_est = tidb_mathutil::float_min(count_after_access, expected_cnt / selectivity);
         let (corr_est, ok, correlation) =
             cross_estimate_table_row_count(ds, path, count_after_access, expected_cnt, desc, ctx);
         if ok {
             // To reduce the risk of the correlation adjustment, the larger
             // estimate counts.
-            row_count = uniform_est.max(corr_est);
+            row_count = tidb_mathutil::float_max(uniform_est, corr_est);
         } else if correlation.abs() < 1.0 {
             let correlation_factor = (1.0 - correlation.abs()).powf(ctx.correlation_options.exponent as f64);
-            row_count = count_after_access.min(uniform_est / correlation_factor);
+            row_count = tidb_mathutil::float_min(count_after_access, uniform_est / correlation_factor);
         }
     }
     if is_match_prop && count_after_access > row_count {

@@ -83,9 +83,9 @@ fn subset_index_cardinality_after_async_statistics_load() {
         "EXPLAIN FORMAT='brief' SELECT a,b FROM t WHERE a=1 AND b=1 AND c=1",
     );
     assert!(queued(), "planning must enqueue evicted statistics");
+    tidb_session::domain::mock_store::domain_of(&session).unwrap().load_needed_histograms().unwrap();
     {
         let catalog = shared.lock().unwrap();
-        catalog.load_needed_histograms(&shared.stats_handle()).unwrap();
         let loaded = catalog.table_statistics_in(&shared.stats_handle(), table_id).unwrap();
         for id in column_ids {
             assert!(loaded.hist_coll.get_column(id).unwrap().is_full_load());
@@ -152,9 +152,9 @@ fn datetime_range_overflow_survives_async_statistics_load() {
             .any(|item| item.table_item_id.table_id == table_id)
     };
     assert!(queued(), "the first query must request evicted statistics");
+    tidb_session::domain::mock_store::domain_of(&session).unwrap().load_needed_histograms().unwrap();
     {
         let catalog = shared.lock().unwrap();
-        catalog.load_needed_histograms(&shared.stats_handle()).unwrap();
         assert!(catalog
             .table_statistics_in(&shared.stats_handle(), table_id)
             .unwrap()

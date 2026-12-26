@@ -1669,39 +1669,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         self.stmt_ctx_shared().set_reading_rows();
         crate::trace::refuse_trace_plan(trace)
             .map_err(|message| DriverError::Mysql(crate::MysqlError::unknown(message)))?;
-        let inner_sql = crate::trace::statement_text(&trace.statement);
-        let inner = (*trace.statement).clone();
-        let recorder = crate::trace::StatementTrace::start();
-        let entered = recorder.enter();
-        // Go `session.ExecuteStmt`; this path drains the record set
-        // inside it.
-        let execute_stmt = tidb_tracing::begin_thread_region_scope("session.ExecuteStmt");
-        let outcome = self.execute_statement_owned(inner, &inner_sql);
-        drop(execute_stmt);
-        drop(entered);
-        // Go `executeChild` and `drainRecordSet`'s events.
-        let affected = match outcome {
-            Ok(StmtOutput::Rows { rows, .. }) => {
-                recorder.event(&format!(
-                    "execute done, ReturnRow: {}, ModifyRow: 0",
-                    rows.len()
-                ));
-                0
-            }
-            Ok(StmtOutput::Affected(count)) => count,
-            Ok(_) => 0,
-            Err(error) => {
-                let mysql = error.to_mysql_error();
-                recorder.event(&format!(
-                    "execute with error({}): {}",
-                    mysql.code, mysql.message
-                ));
-                0
-            }
-        };
-        recorder.event(&format!("execute done, modify row: {affected}"));
-        let (spans, started) = recorder.finish();
-        let (columns, rows) = crate::trace::render(&trace.format, &spans, started)
+        let (columns, rows) = crate::trace::trace_exec_next(&mut TraceSession(self), trace)
             .map_err(|message| DriverError::Mysql(crate::MysqlError::unknown(message)))?;
         Ok(Some(StmtOutput::Rows { columns, rows }))
     }
@@ -1751,6 +1719,38 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         }
         self.pushdown_blacklists().publish_rules(loaded);
         Ok(())
+    }
+}
+
+/// Go `TraceExec`'s `sctx` over a session that answers a statement with its
+/// whole result.
+struct TraceSession<'a, E: ?Sized>(&'a mut E);
+
+impl<E: AdminExec + ?Sized> crate::trace::TraceExecSession for TraceSession<'_, E> {
+    fn execute_child(
+        &mut self,
+        sql: &str,
+        stmt: &tidb_ast::Stmt,
+    ) -> Result<crate::trace::TraceChild<'_>, crate::trace::TraceChildError> {
+        let _execute_stmt = tidb_tracing::begin_thread_region_scope("session.ExecuteStmt");
+        match self.0.execute_statement_owned(stmt.clone(), sql) {
+            Ok(StmtOutput::Rows { rows, .. }) => Ok(crate::trace::TraceChild::Rows(Box::new(ReadRows(rows.len())))),
+            Ok(StmtOutput::Affected(count)) => Ok(crate::trace::TraceChild::Done(count)),
+            Ok(_) => Ok(crate::trace::TraceChild::Done(0)),
+            Err(error) => {
+                let error = error.to_mysql_error();
+                Err(crate::trace::TraceChildError { code: error.code, message: error.message })
+            }
+        }
+    }
+}
+
+/// The rows of a record set that was read already.
+struct ReadRows(usize);
+
+impl crate::trace::TraceChildRows for ReadRows {
+    fn next_batch(&mut self) -> Result<usize, crate::trace::TraceChildError> {
+        Ok(std::mem::take(&mut self.0))
     }
 }
 

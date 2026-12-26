@@ -247,25 +247,24 @@ impl<S: tikv_client::PdClient> PdClient for TikvPdClient<S> {
     fn set_gc_barrier(
         &self,
         _: &Context,
-        _keyspace_id: u32,
+        keyspace_id: u32,
         barrier_id: &str,
         barrier_ts: u64,
         ttl: std::time::Duration,
     ) -> Result<(String, u64, std::time::Duration)> {
         let pd = self.store.store().pd_client();
         let id = barrier_id.to_owned();
-        let ttl_seconds = ttl.as_secs() as i64;
         let info = self
             .store
-            .block_on(async move { pd.set_gc_barrier(&id, barrier_ts, ttl_seconds).await })
+            .block_on(async move { pd.set_keyspace_gc_barrier(keyspace_id, &id, barrier_ts, ttl).await })
             .map_err(from_client_error)?;
         Ok((info.barrier_id, info.barrier_ts, std::time::Duration::from_secs(info.ttl_seconds.max(0) as u64)))
     }
 
-    fn delete_gc_barrier(&self, _: &Context, _keyspace_id: u32, barrier_id: &str) -> Result<()> {
+    fn delete_gc_barrier(&self, _: &Context, keyspace_id: u32, barrier_id: &str) -> Result<()> {
         let pd = self.store.store().pd_client();
         let id = barrier_id.to_owned();
-        self.store.block_on(async move { pd.delete_gc_barrier(&id).await }).map_err(from_client_error)
+        self.store.block_on(async move { pd.delete_keyspace_gc_barrier(keyspace_id, &id).await }).map_err(from_client_error)
     }
 
     fn get_store(&self, _: &Context, store_id: u64) -> Result<metapb::Store> {

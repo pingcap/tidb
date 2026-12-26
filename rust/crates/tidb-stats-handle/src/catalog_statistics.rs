@@ -30,8 +30,6 @@ use crate::StatsHandle;
 pub trait CatalogStatistics {
     /// Drops the satisfied needed items; the count left.
     fn clean_needed_statistics_items(&self, handle: &StatsHandle) -> i64;
-    /// Go `LoadNeededHistograms`.
-    fn load_needed_histograms(&self, handle: &StatsHandle) -> Result<(), String>;
     /// Which items a statement's `usage` needs, and whether each is full.
     fn statistics_demand(
         &self,
@@ -80,64 +78,6 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
             }
         }
         really_needed
-    }
-
-    /// Go `storage.LoadNeededHistograms`: drains the process-wide asynchronous
-    /// demand on the domain tick. Each item is attempted at most once and is
-    /// removed even when storage returns an error; a later item remains queued
-    /// when an earlier load fails.
-    fn load_needed_histograms(&self, handle: &StatsHandle) -> Result<(), String> {
-        let loader = handle
-            .loader
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let Some(loader) = loader else {
-            return Ok(());
-        };
-        let needed = &tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS;
-        for requested in needed.all_items() {
-            let item = requested.table_item_id;
-            // Go `TableInfoGetter.TableInfoByID`: a partition's statistics have
-            // its table's columns and indexes.
-            let valid_metadata = self.table_by_id(item.table_id).is_some_and(|(_, table)| {
-                if item.is_index {
-                    table.indexes().iter().any(|index| index.read().id == item.id)
-                } else {
-                    item.id > 0 && table.columns().iter().any(|column| column.read().id == item.id)
-                }
-            });
-            let load_needed = handle
-                .table_statistics(item.table_id, || self.statistics_schema(item.table_id))
-                .is_some_and(|statistics| {
-                    if item.is_index {
-                        statistics.index_load_needed(item.id).1
-                    } else {
-                        // Go also proceeds for an unanalyzed column, to
-                        // publish its fake `EmptyColumn`; the loader makes it.
-                        statistics.column_load_needed(item.id, true).1
-                    }
-                });
-            if !valid_metadata || !load_needed {
-                needed.delete(item);
-                continue;
-            }
-            let requested = tidb_model::StatsLoadItem {
-                table_item_id: item,
-                full_load: item.is_index || requested.full_load,
-            };
-            let loaded = loader.load_items(std::slice::from_ref(&requested));
-            needed.delete(item);
-            let tables = loaded?;
-            let mut values = handle
-                .values
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (table_id, statistics) in tables {
-                values.insert(table_id, statistics);
-            }
-        }
-        Ok(())
     }
 
     /// Go `CollectPredicateColumnsPoint`'s demand after `collectSyncIndices`

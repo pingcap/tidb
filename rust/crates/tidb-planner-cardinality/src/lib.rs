@@ -25,7 +25,6 @@ pub mod cross_estimation;
 pub mod derive_stats;
 pub mod index_range_policy;
 pub mod join;
-pub mod live_index_optimizer;
 pub mod ndv;
 pub mod out_of_range;
 pub mod pseudo;
@@ -44,43 +43,6 @@ pub mod virtual_column;
 /// deliberately caps the calculation at four values.
 pub const MAX_EXPONENTIAL_BACKOFF_COLS: usize = 4;
 
-// Go's math.Max/math.Min differ from Rust's primitive methods for NaN and
-// signed zero. Keep the source operation's special cases local to this leaf
-// instead of silently inheriting a different clamp contract.
-fn go_max(x: f64, y: f64) -> f64 {
-    if x == f64::INFINITY || y == f64::INFINITY {
-        return f64::INFINITY;
-    }
-    if x.is_nan() || y.is_nan() {
-        return f64::NAN;
-    }
-    if x == 0.0 && x == y {
-        return if x.is_sign_negative() { y } else { x };
-    }
-    if x > y {
-        x
-    } else {
-        y
-    }
-}
-
-fn go_min(x: f64, y: f64) -> f64 {
-    if x == f64::NEG_INFINITY || y == f64::NEG_INFINITY {
-        return f64::NEG_INFINITY;
-    }
-    if x.is_nan() || y.is_nan() {
-        return f64::NAN;
-    }
-    if x == 0.0 && x == y {
-        return if x.is_sign_negative() { x } else { y };
-    }
-    if x < y {
-        x
-    } else {
-        y
-    }
-}
-
 /// Apply exponential backoff to pre-sorted values, then enforce bounds.
 ///
 /// This is a direct port of Go's `ApplyExponentialBackoff`.  The first value
@@ -94,7 +56,7 @@ pub fn apply_exponential_backoff(sorted_values: &[f64], lower_bound: f64, upper_
     }
 
     if len == 1 {
-        return go_max(lower_bound, go_min(sorted_values[0], upper_bound));
+        return tidb_mathutil::math_max(lower_bound, tidb_mathutil::math_min(sorted_values[0], upper_bound));
     }
 
     let mut result = sorted_values[0];
@@ -109,5 +71,5 @@ pub fn apply_exponential_backoff(sorted_values: &[f64], lower_bound: f64, upper_
         result *= backed_off;
     }
 
-    go_max(lower_bound, go_min(result, upper_bound))
+    tidb_mathutil::math_max(lower_bound, tidb_mathutil::math_min(result, upper_bound))
 }

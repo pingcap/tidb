@@ -38,15 +38,15 @@ impl Session {
         let stale = self
             .prepared_statements
             .get(name)
-            .is_some_and(|prepared| prepared.schema_version != current);
+            .is_some_and(|prepared| prepared.ast.schema_version() != current);
         let result = self.execute_prepared_statement_inner(name, using, !stale);
         if !stale {
             return result;
         }
         match result {
             Ok(pending) => {
-                if let Some(prepared) = self.prepared_statements.get_mut(name) {
-                    prepared.schema_version = current;
+                if let Some(prepared) = self.prepared_statements.get(name) {
+                    prepared.ast.set_schema_version(current);
                 }
                 Ok(pending)
             }
@@ -67,18 +67,19 @@ impl Session {
             .ok_or(DriverError::from(
                 tidb_plannererrors::ERR_STMT_NOT_FOUND.gen_with_stack_by_args(&[]),
             ))?;
-        self.set_executing_prepared(prepared.snapshot_ts_evaluator, Some(prepared.charset_info.clone()), schema_unchanged);
+        let ast = &prepared.ast;
+        self.set_executing_prepared(ast.snapshot_ts_evaluator(), Some(ast.charset_info().clone()), schema_unchanged);
         // Go `planCachePreprocess` step 1, before any value is evaluated.
-        if using.len() != prepared.param_count {
+        if using.len() != ast.parameter_count() {
             return Err(DriverError::from(
                 tidb_plannererrors::ERR_WRONG_PARAM_COUNT.gen_with_stack_by_args(&[]),
             ));
         }
         // Go `planCachePreprocess` step 3. The version tells whether a name
         // can be gone; a stale read resolves its tables in its own schema.
-        if !schema_unchanged && prepared.snapshot_ts_evaluator.is_none() {
+        if !schema_unchanged && ast.snapshot_ts_evaluator().is_none() {
             self.with_catalog_mut(|catalog| {
-                tidb_executor::compiler::prepared_ast::check_related_tables(catalog, &prepared.related_tables)
+                tidb_executor::compiler::prepared_ast::check_related_tables(catalog, ast.related_tables())
             })?;
         }
         // Go `SetParameterValuesIntoSCtx`: each `USING` entry is evaluated to
@@ -97,10 +98,10 @@ impl Session {
         // (`runStmt`'s `currentPlan = stmt.Plan`), not the prepared one.
         self.in_execute = true;
         // Go summarizes an EXECUTE under the digest of the statement text as
-        // PREPAREd, not under the marker-aliased text the port runs.
-        self.retarget_prepared_statement_observation_with_digest(&prepared.original_sql, &prepared.normalized_sql, &prepared.sql_digest);
+        // PREPAREd.
+        self.retarget_prepared_statement_observation_with_digest(ast.sql(), &prepared.normalized_sql, &prepared.sql_digest);
         let (effective_statement, binding) =
-            self.prepared_statement_with_binding(&prepared.statement, |_| values.clone());
+            self.prepared_statement_with_binding(ast.statement(), |_| values.clone());
         let binding_sql = binding.as_ref().map(|binding| binding.bind_sql.as_str());
         let effective_statement = effective_statement.into_owned();
         // go's plan cache re-checks the stored verdict on every EXECUTE and
@@ -116,20 +117,19 @@ impl Session {
         // lookup's `RelateVersion` reads it.
         self.update_prepared_tables_for_plan_cache(
             &effective_statement,
-            binding_sql.is_none().then_some(&prepared.table_names),
+            binding_sql.is_none().then_some(ast.table_names()),
         )?;
-        self.pending_plan_cache_refusal = prepared
-            .cacheable
-            .is_ok()
-            .then(|| self.prepared_plan_cache_refusal(&prepared.statement, &effective_statement))
+        self.pending_plan_cache_refusal = ast
+            .stmt_cacheable()
+            .then(|| self.prepared_plan_cache_refusal(ast.statement(), &effective_statement))
             .flatten();
         // A stale read plans afresh, as every other stale read here does
         // (`prepared_plan_cache_environment`).
-        if prepared.cacheable.is_ok()
-            && prepared.snapshot_ts_evaluator.is_none()
+        if ast.stmt_cacheable()
+            && ast.snapshot_ts_evaluator().is_none()
             && self.prepared_plan_cache_allowed_for_statement(&effective_statement)
         {
-            let cached = match prepared.select_plan.as_ref() {
+            let cached = match ast.select_plan_ref() {
                 Some(plan) => self.get_plan_from_plan_cache(
                     plan,
                     &values,
@@ -147,15 +147,15 @@ impl Session {
             if let Some(cached) = cached {
                 let result = self.prepare_cached_select_execution(
                     &cached,
-                    &prepared.sql,
-                    &prepared.privilege_requests,
+                    ast.sql(),
+                    ast.privilege_requests(),
                 );
                 if let Some(binding) = &binding {
                     self.note_prepared_binding(binding);
                 }
                 return result;
             }
-            let cached = match prepared.dml_plan.as_ref() {
+            let cached = match ast.dml_plan_ref() {
                 Some(plan) => self.get_plan_from_plan_cache(
                     plan,
                     &values,
@@ -173,8 +173,8 @@ impl Session {
             if let Some(cached) = cached {
                 let result = self.execute_cached_prepared_dml(
                     &cached,
-                    &prepared.sql,
-                    &prepared.privilege_requests,
+                    ast.sql(),
+                    ast.privilege_requests(),
                 );
                 if let Some(binding) = &binding {
                     self.note_prepared_binding(binding);
@@ -190,10 +190,10 @@ impl Session {
         // (captured).
         let result =
             self.prepare_bound_execution(
-                &prepared.sql,
+                ast.sql(),
                 bound,
-                &prepared.privilege_requests,
-                prepared.cacheable.as_ref().err().map(String::as_str),
+                ast.privilege_requests(),
+                ast.uncacheable_reason(),
             );
         if let Some(binding) = &binding {
             self.note_prepared_binding(binding);

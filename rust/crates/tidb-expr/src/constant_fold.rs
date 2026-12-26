@@ -157,23 +157,18 @@ fn fold_constant_in_mode_inner(
         }
     }
     let replacement = match replacement {
-        // Go `ifNullFoldHandler` (issue 51765): an IFNULL whose first
-        // argument folds to NULL takes the charset and collation of its
-        // second argument before the fold keeps them.
-        Some(Folded::IfNullSecond(second)) => {
-            if let Expression::ScalarFunction(function) = expr {
-                let second_type = function.args[1].static_type().cloned();
-                if let (Some(ret_type), Some(second_type)) = (function.ret_type.as_deref_mut(), second_type) {
-                    ret_type.set_charset_name(second_type.charset_name());
-                    ret_type.set_collation_name(second_type.collation_name());
-                }
+        // The charset and collation the fold keeps are the ones IFNULL took.
+        Some(Folded::IfNullSecond(second, taken)) => {
+            if let (Some(ret_type), Some(taken)) = (crate::collation_derive::ret_type_mut(expr), taken) {
+                ret_type.set_charset_name(taken.charset_name());
+                ret_type.set_collation_name(taken.collation_name());
             }
             Some(*second)
         }
         other => other,
     };
     match replacement {
-        Some(Folded::IfNullSecond(_)) => unreachable!("peeled above"),
+        Some(Folded::IfNullSecond(..)) => unreachable!("peeled above"),
         Some(Folded::Constant(folded, is_deferred)) => {
             let mut folded = Expression::Constant(folded);
             crate::collation_derive::keep_collation_after_fold(expr, &mut folded);
@@ -200,8 +195,22 @@ enum Folded {
     /// One of the node's own arguments: a special handler picked the branch
     /// a constant condition decides.
     Branch(Expression),
-    /// IFNULL's second argument, picked because the first folds to NULL.
-    IfNullSecond(Box<Folded>),
+    /// IFNULL's second argument, picked because the first folds to NULL, and
+    /// the type whose charset and collation the result takes instead of the
+    /// IFNULL's own (issue 51765): the argument's, or what an IFNULL in its
+    /// place took.
+    IfNullSecond(Box<Folded>, Option<tidb_datatype::FieldType>),
+}
+
+impl Folded {
+    /// The replacement without IFNULL's type, which only an enclosing IFNULL
+    /// passes on.
+    fn without_type(self) -> Self {
+        match self {
+            Folded::IfNullSecond(second, _) => *second,
+            folded => folded,
+        }
+    }
 }
 
 fn fold_current_value_in(
@@ -226,7 +235,7 @@ fn fold_current_value_in(
     if func.is_extension_func() {
         return None;
     }
-    if let Some(folded) = special_fold(expr, func, ctx) {
+    if let Some(folded) = special_fold(expr, func, ctx, preserve_warning_casts) {
         return folded;
     }
     let mut has_null_arg = false;
@@ -280,15 +289,17 @@ fn fold_current_value_in(
     Some(Folded::Constant(folded, is_deferred_const || deferred_self))
 }
 
-/// Go `specialFoldHandler` (`constant_fold.go:31-37`): `if`, `ifnull`,
-/// `case` and `isnull` fold on their deciding argument alone, so a constant
+/// Go `specialFoldHandler` (`ifFoldHandler`, `ifNullFoldHandler`,
+/// `caseWhenHandler`, `isNullHandler`): `if`, `ifnull`, `case` and `isnull` fold on their deciding argument alone, so a constant
 /// condition selects its branch and `isnull` of a NOT NULL argument is 0.
 /// The outer `None` falls through to the ordinary fold; `Some(None)` keeps
-/// the node. Arguments arrive already folded, as Go's recursion leaves them.
+/// the node. The handlers fold the argument they pick: a rewrite that puts an
+/// expression in a column's place does not rebuild the functions around it.
 fn special_fold(
     expr: &Expression,
     func: &crate::scalar_function::ScalarFunction,
     ctx: &dyn crate::Columns,
+    preserve_warning_casts: bool,
 ) -> Option<Option<Folded>> {
     let name = func.func_name.lowercase();
     if !matches!(name, "if" | "ifnull" | "case" | "isnull") {
@@ -317,12 +328,8 @@ fn special_fold(
     let folded_condition = |argument: &Expression| -> Option<crate::constant::Constant> {
         match argument {
             Expression::Constant(constant) => Some(constant.clone()),
-            other => match fold_current_value_in(other, ctx, false) {
-                Some(Folded::Constant(constant, _)) => Some(constant),
-                Some(Folded::IfNullSecond(second)) => match *second {
-                    Folded::Constant(constant, _) => Some(constant),
-                    _ => None,
-                },
+            other => match fold_current_value_in(other, ctx, false)?.without_type() {
+                Folded::Constant(constant, _) => Some(constant),
                 _ => None,
             },
         }
@@ -333,7 +340,8 @@ fn special_fold(
                 let deferred = constant.literal_value().is_none();
                 Folded::Constant(constant.clone(), deferred)
             }
-            other => Folded::Branch(other.clone()),
+            other => fold_current_value_in(other, ctx, preserve_warning_casts)
+                .unwrap_or_else(|| Folded::Branch(other.clone())),
         }
     };
     Some(match name {
@@ -370,7 +378,7 @@ fn special_fold(
             let Some(value) = truth(&condition) else {
                 return Some(None);
             };
-            Some(branch(if value == Some(true) { then } else { otherwise }))
+            Some(branch(if value == Some(true) { then } else { otherwise }).without_type())
         }
         "ifnull" => {
             let [first, second] = func.args.as_slice() else {
@@ -380,7 +388,10 @@ fn special_fold(
                 return Some(None);
             };
             if constant.value.is_null() {
-                Some(Folded::IfNullSecond(Box::new(branch(second))))
+                Some(match branch(second) {
+                    folded @ Folded::IfNullSecond(..) => folded,
+                    folded => Folded::IfNullSecond(Box::new(folded), second.static_type().cloned()),
+                })
             } else {
                 let deferred = constant.literal_value().is_none();
                 Some(Folded::Constant(constant, deferred))
@@ -409,12 +420,12 @@ fn special_fold(
                     return Some(None);
                 };
                 if value == Some(true) {
-                    return Some(Some(with_decimal(branch(&arguments[index + 1]))));
+                    return Some(Some(with_decimal(branch(&arguments[index + 1]).without_type())));
                 }
                 index += 2;
             }
             if arguments.len() % 2 == 1 {
-                Some(with_decimal(branch(&arguments[arguments.len() - 1])))
+                Some(with_decimal(branch(&arguments[arguments.len() - 1]).without_type()))
             } else {
                 None
             }

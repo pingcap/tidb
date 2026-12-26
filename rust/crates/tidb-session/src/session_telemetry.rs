@@ -214,7 +214,7 @@ impl Session {
             tidb_ast::Stmt::Session(session) => match &**session {
                 tidb_ast::SessionStmt::Execute { name, .. } => {
                     match self.prepared_statements.get(name) {
-                        Some(prepared) => &prepared.statement,
+                        Some(prepared) => prepared.ast.statement(),
                         // Go `GetPreparedStmt` fails `Compile`.
                         None => return None,
                     }

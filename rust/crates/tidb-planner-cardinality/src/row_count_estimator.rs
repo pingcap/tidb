@@ -55,7 +55,7 @@ use super::pseudo::{
 };
 use tidb_stats::RowEstimate;
 use super::uniform::{estimate_uniform_equality, UniformEqualityStats};
-use super::{apply_exponential_backoff, go_max, go_min, MAX_EXPONENTIAL_BACKOFF_COLS};
+use super::{apply_exponential_backoff, MAX_EXPONENTIAL_BACKOFF_COLS};
 use tidb_planner_core_cost::TOLERANCE_FACTOR;
 
 /// Go `statistics.Version1`.
@@ -1018,7 +1018,7 @@ fn pseudo_row_count(
     {
         let equality_count = pseudo_equal_count(table_row_count);
         let row_count = (0..ranges.len()).fold(0.0_f64, |total, _| total + equality_count);
-        return row_count.min(table_row_count);
+        return tidb_mathutil::float_min(row_count, table_row_count);
     }
     let scalar: Vec<ScalarRange> = ranges
         .iter()
@@ -1594,7 +1594,7 @@ pub fn exp_backoff_estimation_by_col_ids(
                         };
                         let candidate_realtime = candidate.row_counts.index_realtime as f64;
                         selectivity = count.est / candidate_realtime;
-                        max_sel = go_min(max_sel, count.max_est / candidate_realtime);
+                        max_sel = tidb_mathutil::float_min(max_sel, count.max_est / candidate_realtime);
                         found_stats = true;
                         break;
                     }
@@ -1622,7 +1622,7 @@ pub fn exp_backoff_estimation_by_col_ids(
             options,
         )?;
         let selectivity = count.est / realtime_row_count as f64;
-        max_sel = go_min(max_sel, count.max_est / realtime_row_count as f64);
+        max_sel = tidb_mathutil::float_min(max_sel, count.max_est / realtime_row_count as f64);
         single_column_results.push(selectivity);
         min_sel *= selectivity;
     }
@@ -1646,12 +1646,12 @@ pub fn exp_backoff_estimation_by_col_ids(
     if len < num_idx_cols {
         idx_low_bound /= 0.9;
     }
-    max_sel = go_max(idx_low_bound, max_sel);
-    min_sel = go_max(min_bound, min_sel);
+    max_sel = tidb_mathutil::float_max(idx_low_bound, max_sel);
+    min_sel = tidb_mathutil::float_max(min_bound, min_sel);
 
     let max_cols = MAX_EXPONENTIAL_BACKOFF_COLS.min(len);
     for value in single_column_results.iter().take(max_cols) {
-        min_bound = go_min(min_bound, *value);
+        min_bound = tidb_mathutil::float_min(min_bound, *value);
     }
     let result = apply_exponential_backoff(&single_column_results, min_bound, 1.0);
     Ok(Some((result, min_sel, max_sel)))
@@ -1774,7 +1774,7 @@ pub fn get_index_row_count_for_stats_v2(
                 // floor.
                 if backoff.est < lower_limit {
                     backoff.est = lower_limit;
-                    backoff.max_est = backoff.max_est.max(lower_limit);
+                    backoff.max_est = tidb_mathutil::float_max(backoff.max_est, lower_limit);
                 }
                 count.add(backoff);
             }

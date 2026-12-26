@@ -223,7 +223,7 @@ impl Session {
         if let Stmt::Session(session) = stmt {
             if let tidb_ast::SessionStmt::Execute { name, .. } = &**session {
                 if let Some(prepared) = self.prepared_statements.get(name) {
-                    return &prepared.statement;
+                    return prepared.ast.statement();
                 }
             }
         }
@@ -235,7 +235,7 @@ impl Session {
     pub(crate) fn executed_uncacheable_reason(&self, stmt: &Stmt) -> Option<String> {
         let Stmt::Session(session) = stmt else { return None };
         let tidb_ast::SessionStmt::Execute { name, .. } = &**session else { return None };
-        self.prepared_statements.get(name)?.cacheable.as_ref().err().map(ToString::to_string)
+        self.prepared_statements.get(name)?.ast.uncacheable_reason().map(str::to_owned)
     }
 
     /// Classifies an already-bound prepared statement without replacing its

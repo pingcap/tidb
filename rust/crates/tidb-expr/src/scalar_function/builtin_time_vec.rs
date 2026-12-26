@@ -220,7 +220,7 @@ pub(super) fn eval(
             .get_static_type()
             .expect("time result type")
             .eval_type();
-        crate::chunk_executor::allocate(domain, input.num_rows(), result);
+        result.allocate_for_eval_type(domain, input.num_rows());
         for row in 0..input.num_rows() {
             vec_eval::put(result, row, domain, &Datum::Null)?;
         }
@@ -235,7 +235,7 @@ pub(super) fn eval(
             .get_static_type()
             .expect("time result type")
             .eval_type();
-        crate::chunk_executor::allocate(domain, input.num_rows(), result);
+        result.allocate_for_eval_type(domain, input.num_rows());
         for row in 0..input.num_rows() {
             vec_eval::put(result, row, domain, &value)?;
         }
@@ -384,7 +384,7 @@ fn clock_duration(
         6,
         false,
     );
-    crate::chunk_executor::allocate(EvalType::Duration, input.num_rows(), result);
+    result.allocate_for_eval_type(EvalType::Duration, input.num_rows());
     for row in 0..input.num_rows() {
         if utc && precision.is_null(row) {
             result.set_null(row, true);

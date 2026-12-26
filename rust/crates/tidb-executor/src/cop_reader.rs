@@ -44,7 +44,7 @@ use std::sync::Arc;
 
 use prost::{Message, bytes::Bytes};
 
-use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+use tidb_datatype::FieldType;
 use tidb_distsql::ExecutorKind;
 use tidb_distsql::ExecutorShape;
 use tidb_distsql::PagingConfig;
@@ -54,9 +54,8 @@ use tidb_distsql::RequestEnvelope;
 use tidb_distsql::SelectInput;
 use tidb_distsql::select_response::SelectResponseIter;
 use tidb_kv::PartitionedKeyRanges;
-use tidb_planner_core_operator_logicalop::tikv_scan_spec::ScanColumnInfo;
 
-use tidb_distsql::remote_scan::{PushdownScanColumn, PushdownStatementContext};
+use tidb_distsql::remote_scan::PushdownStatementContext;
 use tidb_kv::storage::StorageError;
 
 /// The per-process wire receipt behind `cluster-session-smoke --cop`:
@@ -91,10 +90,6 @@ pub mod scan_receipt {
     }
 }
 
-/// Go `mysql.NotNullFlag`.
-const NOT_NULL_FLAG: i32 = 1;
-/// Go `mysql.PriKeyFlag`.
-const PRI_KEY_FLAG: i32 = 2;
 /// One reader's request (Go `buildKVReq`), beside what the statement gives
 /// every one of them. [`TableRead::new`] is a plain `kv.TiKV` read; a reader
 /// names only what it adds.
@@ -411,7 +406,7 @@ fn send_request(
 
 /// Go `RequestBuilder.SetDAGRequest`'s view of `dag`: its list executors'
 /// kinds and a Limit's count (a tree-based request has none).
-fn dag_envelope(dag: &tidb_proto::tipb::DagRequest) -> RequestEnvelope {
+pub(crate) fn dag_envelope(dag: &tidb_proto::tipb::DagRequest) -> RequestEnvelope {
     use tidb_proto::tipb::ExecType;
     RequestEnvelope::new(
         dag.executors
@@ -495,95 +490,17 @@ pub(crate) fn select_response_error(error: tidb_copr::response_channel::Response
     }
 }
 
-/// Go `util.ColumnToProto`: the coprocessor descriptor of one scanned column,
-/// or `None` for a type with no stable TiPB interpretation.
-pub fn column_to_proto(column: &PushdownScanColumn) -> Option<ScanColumnInfo> {
-    column_parts_to_proto(
-        column.id,
-        &column.field_type,
-        column.is_handle,
-        column.origin_default.as_ref(),
-    )
-}
-
-pub(crate) fn column_parts_to_proto(
-    column_id: i64,
-    field_type: &FieldType,
-    is_handle: bool,
-    origin_default: Option<&Datum>,
-) -> Option<ScanColumnInfo> {
-    let code = field_type.code();
-    // `FieldTypeCode::Unknown` and `Unspecified` have no stable TiPB
-    // interpretation. Every named code below is accepted by Go's
-    // `ColumnToProto`, including the integer, temporal, floating-point,
-    // JSON, ENUM/SET, BIT, geometry and vector families.
-    if matches!(code, FieldTypeCode::Unknown(_) | FieldTypeCode::Unspecified) {
-        return None;
-    }
-    let tp = i32::from(code.mysql_type());
-    // Go writes `int32(c.GetFlen())`/`int32(c.GetDecimal())` verbatim.  The
-    // parser deliberately leaves some concrete types (for example a bare
-    // `GEOMETRY`) at `-1`, and very wide lengths such as JSON's max width also
-    // narrow to `-1` in the protobuf field.  Preserve that metadata instead
-    // of treating it as an unsupported column.
-    let column_len = field_type.flen() as i32;
-    let decimal = field_type.decimal() as i32;
-    let mut flag = i32::try_from(field_type.flags()).ok()?;
-    if is_handle {
-        flag |= NOT_NULL_FLAG | PRI_KEY_FLAG;
-    }
-    // Go `util.ColumnToProto`:
-    // `collate.RewriteNewCollationIDIfNeeded(mysql.CollationNames[c.GetCollate()])`.
-    // An integer column's collation is `binary`, rewritten like any other
-    // (`-63` under the new collation framework); a string column's is its
-    // own, and it is what tells TiKV which collator to compare and case-fold
-    // with.
-    let collation = if matches!(
-        code,
-        FieldTypeCode::Varchar
-            | FieldTypeCode::VarString
-            | FieldTypeCode::String
-            | FieldTypeCode::TinyBlob
-            | FieldTypeCode::Blob
-            | FieldTypeCode::MediumBlob
-            | FieldTypeCode::LongBlob
-            | FieldTypeCode::Enum
-            | FieldTypeCode::Set
-    ) {
-        let collation = field_type.collation();
-        let name = field_type.collation_name();
-        let canonical_name = collation.name();
-        if std::ptr::eq(name, canonical_name) || name == canonical_name {
-            tidb_datatype::rewrite_new_collation_id_if_needed(collation.id())
-        } else {
-            tidb_datatype::collation_to_proto(name)
-        }
-    } else {
-        tidb_datatype::rewrite_new_collation_id_if_needed(tidb_charset::Collation::Binary.id())
-    };
-    // Go `util.ColumnToProto`: the origin default fills rows written
-    // before the column existed.
-    let default_val = match origin_default {
-        Some(datum) => Some(tidb_codec::encode_value_as_bytes_in_timezone(&chrono::Utc, datum).ok()?),
-        None => None,
-    };
-    Some(ScanColumnInfo {
-        column_id,
-        tp,
-        collation,
-        column_len,
-        decimal,
-        flag,
-        elems: field_type.elems().into(),
-        pk_handle: is_handle,
-        default_val,
-        array: field_type.is_array(),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tidb_datatype::FieldTypeCode;
+
+    fn limit_executor(limit: u64) -> tidb_proto::tipb::Executor {
+        tidb_proto::tipb::Executor {
+            limit: Some(Box::new(tidb_proto::tipb::Limit { limit: Some(limit), ..Default::default() })),
+            ..crate::dag_request::go_executor(tidb_proto::tipb::ExecType::TypeLimit)
+        }
+    }
 
     /// Go `selectRespError`: TiKV stopping at `tidb_max_keys_read` is TiDB's
     /// own error, whatever TiKV calls it; another code keeps TiKV's text.
@@ -685,7 +602,7 @@ mod tests {
             let dag = DagRequest {
                 executors: vec![
                     crate::dag_request::go_executor(ExecType::TypeTableScan),
-                    crate::dag_request::limit_to_pb(limit),
+                    limit_executor(limit),
                 ],
                 ..Default::default()
             };
@@ -718,7 +635,7 @@ mod tests {
                     }),
                     ..crate::dag_request::go_executor(ExecType::TypeIndexScan)
                 },
-                crate::dag_request::limit_to_pb(3),
+                limit_executor(3),
             ],
             output_offsets: vec![0],
             ..Default::default()
@@ -756,35 +673,6 @@ mod tests {
             assert_eq!(range.start_key.as_slice(), &[key]);
             assert_eq!(range.end_key.as_slice(), &[key + 1]);
         }
-    }
-
-    #[test]
-    fn scan_column_retains_source_labels_and_shares_default_bytes() {
-        let mut column = PushdownScanColumn {
-            id: 12,
-            field_type: FieldType::new(FieldTypeCode::Enum)
-                .with_elems(["界".as_bytes().to_vec(), vec![0xe2, 0x82]]),
-            is_handle: false,
-            origin_default: Some(Datum::new_bytes_datum(vec![0x80; 4096])),
-        };
-        let descriptor = column_to_proto(&column).unwrap();
-        let label = column.field_type.with_elems_visible(|labels| labels[0].as_bytes().as_ptr());
-        assert_eq!(
-            descriptor.elems.with_visible(|labels| labels[0].as_bytes().as_ptr()),
-            label
-        );
-        let default = descriptor.default_val.as_ref().unwrap().as_ptr();
-        let borrowed = crate::dag_request::column_to_pb(&descriptor);
-        let owned = crate::dag_request::column_into_pb(descriptor.clone());
-        assert_eq!(owned, borrowed);
-        assert_eq!(owned.elems, ["界", "\u{fffd}\u{fffd}"]);
-        assert_eq!(owned.default_val.as_ref().unwrap().as_ptr(), default);
-        assert_eq!(borrowed.default_val.as_ref().unwrap().as_ptr(), default);
-
-        column.field_type.set_elem(0, "updated");
-        column.field_type = column.field_type.with_elems(["replacement"]);
-        let retained = crate::dag_request::column_into_pb(descriptor);
-        assert_eq!(retained.elems, ["updated", "\u{fffd}\u{fffd}"]);
     }
 
     #[test]

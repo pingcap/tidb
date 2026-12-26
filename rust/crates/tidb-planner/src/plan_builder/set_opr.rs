@@ -99,20 +99,6 @@ use super::{snapshot_schema_and_names, PlanBuilder};
 /// Go `mysql.MaxIntWidth` (`parser/mysql/type.go`).
 const MAX_INT_WIDTH: i64 = 20;
 
-/// Go `types.TryToFixFlenOfDatetime` (`types/field_type.go`).
-///
-/// Transcribed rather than imported: `tidb_expr`'s copy lives inside
-/// `rewriter::control_type` and is private there. Both are the same four
-/// lines, and Go likewise has one function called from several packages.
-fn try_to_fix_flen_of_datetime(ft: &mut FieldType) {
-    /// Go `mysql.MaxDatetimeWidthNoFsp`.
-    const MAX_DATETIME_WIDTH_NO_FSP: i64 = 19;
-    if ft.code() == FieldTypeCode::Datetime {
-        let decimal = ft.decimal();
-        ft.set_flen(MAX_DATETIME_WIDTH_NO_FSP + if decimal > 0 { decimal + 1 } else { 0 });
-    }
-}
-
 /// Go `unionJoinFieldType(a, b)` (`logical_plan_builder.go:2001`): "finds the
 /// type which can carry the given types in Union".
 ///
@@ -151,7 +137,7 @@ pub fn union_join_field_type(a: &FieldType, b: &FieldType) -> FieldType {
             (a.flen() - a.decimal()).max(b.flen() - b.decimal()) + result.decimal(),
         );
     }
-    try_to_fix_flen_of_datetime(&mut result);
+    tidb_datatype::try_to_fix_flen_of_datetime(&mut result);
     if result.eval_type() != tidb_datatype::EvalType::Int
         && (a.eval_type() == tidb_datatype::EvalType::Int
             || b.eval_type() == tidb_datatype::EvalType::Int)

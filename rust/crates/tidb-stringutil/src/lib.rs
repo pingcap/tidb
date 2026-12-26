@@ -966,6 +966,33 @@ fn json_string_span(bytes: &[u8]) -> usize {
     bytes.len()
 }
 
+/// Go `util.FmtNonASCIIPrintableCharToHex`: printable ASCII as itself,
+/// anything else as `\xHH`, at most `max_bytes_to_show` bytes then `...`.
+/// `0x7f` is skipped unless `display_delete_character`.
+#[must_use]
+pub fn fmt_non_ascii_printable_char_to_hex(
+    bytes: &[u8],
+    max_bytes_to_show: usize,
+    display_delete_character: bool,
+) -> String {
+    let mut out = String::with_capacity(max_bytes_to_show * 2);
+    for (index, &byte) in bytes.iter().enumerate() {
+        if index >= max_bytes_to_show {
+            out.push_str("...");
+            break;
+        }
+        if (0x20..=0x7e).contains(&byte) {
+            out.push(byte as char);
+            continue;
+        }
+        if byte == 0x7f && !display_delete_character {
+            continue;
+        }
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\x{byte:02X}"));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;

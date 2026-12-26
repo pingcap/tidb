@@ -419,83 +419,9 @@ fn join_strings<E: GoStringSource>(items: &[&E], separator: u8) -> GoString {
     GoString::from(output)
 }
 
-/// Exact unsigned subset of Go 1.25 `strconv.ParseUint(s, 0, 64)`.
+/// Go `strconv.ParseUint(s, 0, 64)`.
 fn parse_go_uint64_base_zero(source: &[u8]) -> Option<u64> {
-    if source.is_empty() || matches!(source[0], b'+' | b'-') {
-        return None;
-    }
-    let (base, digits) = if source[0] == b'0' {
-        if source.len() >= 3 {
-            match source[1].to_ascii_lowercase() {
-                b'b' => (2_u64, &source[2..]),
-                b'o' => (8, &source[2..]),
-                b'x' => (16, &source[2..]),
-                _ => (8, &source[1..]),
-            }
-        } else {
-            (8, &source[1..])
-        }
-    } else {
-        (10, source)
-    };
-
-    let mut number = 0_u64;
-    let mut saw_underscore = false;
-    for byte in digits.iter().copied() {
-        if byte == b'_' {
-            saw_underscore = true;
-            continue;
-        }
-        let digit = match byte {
-            b'0'..=b'9' => u64::from(byte - b'0'),
-            b'a'..=b'z' => u64::from(byte - b'a' + 10),
-            b'A'..=b'Z' => u64::from(byte - b'A' + 10),
-            _ => return None,
-        };
-        if digit >= base {
-            return None;
-        }
-        number = number.checked_mul(base)?.checked_add(digit)?;
-    }
-    if saw_underscore && !go_underscore_ok(source) {
-        return None;
-    }
-    Some(number)
-}
-
-fn go_underscore_ok(source: &[u8]) -> bool {
-    let bytes = source;
-    let mut index = 0;
-    let mut previous = b'^';
-    let mut hexadecimal = false;
-    if bytes.len() >= 2
-        && bytes[0] == b'0'
-        && matches!(bytes[1].to_ascii_lowercase(), b'b' | b'o' | b'x')
-    {
-        index = 2;
-        previous = b'0';
-        hexadecimal = bytes[1].eq_ignore_ascii_case(&b'x');
-    }
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if byte.is_ascii_digit()
-            || (hexadecimal && matches!(byte.to_ascii_lowercase(), b'a'..=b'f'))
-        {
-            previous = b'0';
-        } else if byte == b'_' {
-            if previous != b'0' {
-                return false;
-            }
-            previous = b'_';
-        } else {
-            if previous == b'_' {
-                return false;
-            }
-            previous = b'!';
-        }
-        index += 1;
-    }
-    previous != b'_'
+    tidb_go_strconv::parse_uint(std::str::from_utf8(source).ok()?, 0, 64).ok()
 }
 
 #[cfg(test)]

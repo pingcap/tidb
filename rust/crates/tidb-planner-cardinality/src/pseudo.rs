@@ -439,7 +439,7 @@ pub fn pseudo_selectivity(
         };
         match kind {
             PseudoFunctionKind::Equality => {
-                min_factor = min_factor.min(1.0 / PSEUDO_EQUAL_RATE);
+                min_factor = tidb_mathutil::math_min(min_factor, 1.0 / PSEUDO_EQUAL_RATE);
                 let Some(column) = column else {
                     continue;
                 };
@@ -451,7 +451,7 @@ pub fn pseudo_selectivity(
                 }
             }
             PseudoFunctionKind::Ordering => {
-                min_factor = min_factor.min(1.0 / PSEUDO_LESS_RATE);
+                min_factor = tidb_mathutil::math_min(min_factor, 1.0 / PSEUDO_LESS_RATE);
             }
             PseudoFunctionKind::Other => {}
         }

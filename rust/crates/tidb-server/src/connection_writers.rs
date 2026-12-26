@@ -33,8 +33,9 @@ use crate::resultset::ResultSetOptions;
 use crate::mysql_connection::MysqlConnectionError;
 use crate::mysql_connection::ER_UNKNOWN_STMT_HANDLER;
 use crate::mysql_tls::ClientStream;
-use crate::resultset_writer::{ResultSetSink, SinkWriteError};
+use crate::resultset_writer::ResultSetSink;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_terror::MysqlError;
 use tidb_variable::wire_status::WireStatus;
 
 /// Writes an OK packet with the Go-compatible length-encoded info string.
@@ -131,17 +132,10 @@ pub(crate) fn write_packet_to<O: ConnectionPacketOutput + ?Sized>(
 pub(crate) fn write_eof_or_ok<O: ConnectionPacketOutput + ?Sized>(
     output: &mut O,
     sequence: u8,
-    options: ResultSetOptions,
+    options: &ResultSetOptions,
 ) -> Result<(), MysqlConnectionError> {
-    let payload = crate::resultset::encode_eof_packet(&crate::resultset::EofPacket {
-        affected_rows: options.affected_rows,
-        last_insert_id: options.last_insert_id,
-        warnings: options.warnings,
-        status_flags: options.status_flags,
-        deprecate_eof: options.deprecate_eof,
-        protocol_41: options.protocol_41,
-        info: options.info,
-    });
+    let mut payload = Vec::new();
+    crate::resultset::append_eof_packet(&mut payload, options);
     write_packet_to(output, sequence, &payload)
 }
 
@@ -456,7 +450,6 @@ impl<W: Write + ClientErrorRecorder> ConnectionPacketOutput for PacketIoWriter<W
 pub(crate) struct TcpResultSetSink<'a, W: Write> {
     output: &'a mut PacketIoWriter<W>,
     sequence: u8,
-    packets: usize,
     /// PacketIoWriter owns the bytes; the result sink only bounds admission.
     /// Count headers too so even empty logical packets eventually flush.
     pending_bytes: usize,
@@ -474,7 +467,6 @@ impl<'a, W: Write> TcpResultSetSink<'a, W> {
         Self {
             output,
             sequence,
-            packets: 0,
             pending_bytes: 0,
         }
     }
@@ -487,23 +479,19 @@ impl<'a, W: Write> TcpResultSetSink<'a, W> {
     }
 
     /// Sends any remaining frames and flushes the transport.
-    fn flush_pending(&mut self) -> Result<(), SinkWriteError> {
+    fn flush_pending(&mut self) -> Result<(), MysqlError> {
         if self.pending_bytes == 0 {
             return Ok(());
         }
         let result = self.output.flush();
         crate::packet_io::count_written(self.pending_bytes);
         self.pending_bytes = 0;
-        result.map_err(|error| SinkWriteError {
-            message: error.to_string(),
-            bytes_escaped: true,
-        })
+        Ok(result.map_err(|error| error.to_string())?)
     }
 }
 
 impl<W: Write> ResultSetSink for TcpResultSetSink<'_, W> {
-    fn write_payload(&mut self, payload: &[u8]) -> Result<(), SinkWriteError> {
-        self.packets += 1;
+    fn write_payload(&mut self, payload: &[u8]) -> Result<(), MysqlError> {
         // A compressed flush synchronizes PacketIoWriter's inner/outer
         // counters. Preserve this response's logical sequence across bounded
         // flushes, just as the former connection-output adapter did.
@@ -513,10 +501,7 @@ impl<W: Write> ResultSetSink for TcpResultSetSink<'_, W> {
         } else {
             self.output.buffer_packet(payload)
         };
-        result.map_err(|error| SinkWriteError {
-            message: error.to_string(),
-            bytes_escaped: true,
-        })?;
+        result.map_err(|error| error.to_string())?;
         self.sequence = self.output.sequence();
         self.pending_bytes += payload.len().saturating_add(4);
         if self.pending_bytes >= SINK_COALESCE_FLUSH_BYTES {
@@ -525,11 +510,7 @@ impl<W: Write> ResultSetSink for TcpResultSetSink<'_, W> {
         Ok(())
     }
 
-    fn packets_written(&self) -> usize {
-        self.packets
-    }
-
-    fn flush(&mut self) -> Result<(), SinkWriteError> {
+    fn flush(&mut self) -> Result<(), MysqlError> {
         self.flush_pending()
     }
 }
@@ -595,7 +576,6 @@ mod tests {
             sink.write_payload(b"terminal").unwrap();
             sink.flush().unwrap();
             assert_eq!(sink.next_sequence(), 2);
-            assert_eq!(sink.packets_written(), 4);
             drop(sink);
             let mut reader =
                 PacketIoReader::new(Cursor::new(output.into_inner()), algorithm).unwrap();

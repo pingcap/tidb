@@ -241,7 +241,7 @@ pub fn render_index_values_from_columns(
         let datum = decode_column_value(encoded, field_type, timezone)?;
         let mut rendered = datum.sql_bytes().unwrap_or_else(|_| encoded.to_vec());
         if field_type.is_binary_string() || field_type.code() == FieldTypeCode::Bit {
-            rendered = format_non_ascii_printable_to_hex(&rendered);
+            rendered = tidb_stringutil::fmt_non_ascii_printable_char_to_hex(&rendered, rendered.len(), true).into_bytes();
         }
         Ok(rendered)
     })
@@ -273,25 +273,6 @@ fn map_index_values<T>(
         .zip(columns)
         .map(|(encoded, column)| project(encoded, &column.field_type))
         .collect()
-}
-
-fn format_non_ascii_printable_to_hex(bytes: &[u8]) -> Vec<u8> {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-
-    let mut rendered = Vec::with_capacity(bytes.len());
-    for &byte in bytes {
-        if (32..127).contains(&byte) {
-            rendered.push(byte);
-        } else {
-            rendered.extend_from_slice(&[
-                b'\\',
-                b'x',
-                HEX[usize::from(byte >> 4)],
-                HEX[usize::from(byte & 0x0f)],
-            ]);
-        }
-    }
-    rendered
 }
 
 /// Whether `decode_index_kv` should materialize the row handle.

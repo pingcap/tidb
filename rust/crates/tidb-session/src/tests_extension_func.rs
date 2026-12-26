@@ -491,3 +491,21 @@ fn forced_plan_cache_keeps_an_extension_function_plan() {
     assert_eq!(row_text(tk.run("execute s")), [["zzz"]]);
     assert_eq!(row_text(tk.run("select @@last_plan_from_cache")), [["1"]]);
 }
+
+/// Go `extensionFuncSig.RequiredOptionalEvalProps` (session variables and the
+/// privilege checker) makes `checkExprWithProvidedProps` refuse an extension
+/// function in an IMPORT INTO assignment.
+#[test]
+fn an_import_assignment_refuses_an_extension_function() {
+    let _registered = Registered::new(&[int_func("import_ext_func", vec![], |_, _| Ok((1, false)))], &[]);
+    let mut session = Session::new();
+    session.run("create table import_ext (a int)").unwrap();
+    let error = session
+        .run("import into import_ext set a=import_ext_func() from '/file.csv'")
+        .unwrap_err()
+        .to_mysql_error();
+    assert_eq!(
+        error.message,
+        "FUNCTION import_ext_func is not supported in IMPORT INTO column assignment, index 0"
+    );
+}

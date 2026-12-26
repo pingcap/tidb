@@ -17,9 +17,16 @@ pub fn is_retryable_error(error: &(dyn Error + 'static)) -> bool {
     // Go `errors.Cause`: a gRPC status is a cause itself, whatever transport
     // error it was made from.
     let mut cause = error;
+    let mut annotated = false;
     while !cause.is::<tonic::Status>() {
         let Some(source) = cause.source() else { break };
+        annotated |= cause.is::<tidb_terror::WithMessage>();
         cause = source;
+    }
+    // Go `errors.Errors(err)`: every error of a group must be retryable. It
+    // looks only at the error itself, not below an annotation.
+    if let Some(group) = cause.downcast_ref::<tidb_terror::MultiError>().filter(|_| !annotated) {
+        return group.errors().iter().all(|error| is_retryable_error(error.as_ref()));
     }
     if cause.is::<WriteTooSlow>() {
         return true;
@@ -121,6 +128,18 @@ fn retryable_mysql_code(code: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Go `IsRetryableError` over `errors.Errors(err)`: a retried call's
+    /// combined error is retryable when each attempt's error is.
+    #[test]
+    fn a_group_is_retryable_when_each_error_is() {
+        use std::sync::Arc;
+        let retryable: Arc<dyn Error + Send + Sync> = Arc::new(ERR_KV_NOT_LEADER.clone());
+        let other: Arc<dyn Error + Send + Sync> = Arc::new(tidb_gocontext::CtxError::Canceled);
+        let group = tidb_terror::MultiError::new(vec![retryable.clone(), retryable.clone()]);
+        assert!(is_retryable_error(&group));
+        assert!(!is_retryable_error(&tidb_terror::annotate(Arc::new(group), "outer")));
+        assert!(!is_retryable_error(&tidb_terror::MultiError::new(vec![retryable, other])));
+    }
     /// Go `retry_test.go:TestIsRetryableError`, native error representations
     /// exercised by ImportSST and distributed backfill.
     #[test]

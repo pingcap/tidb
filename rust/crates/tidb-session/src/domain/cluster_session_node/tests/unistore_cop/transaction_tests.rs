@@ -6034,3 +6034,60 @@ fn drop_sequence_waits_for_a_transaction_that_used_it() {
     rows(&mut reader, "commit");
     drop.join().unwrap();
 }
+
+/// Go `decideTxnMode` with `pessimistic-auto-commit = true`: only a user
+/// session's INSERT / UPDATE / DELETE (`isDMLStatement`) runs its implicit
+/// transaction pessimistically. LOAD DATA and an internal session's DML stay
+/// optimistic and lock no key before the commit.
+#[test]
+fn only_a_users_dml_is_pessimistic_under_pessimistic_auto_commit() {
+    struct ConfigGuard;
+    impl Drop for ConfigGuard {
+        fn drop(&mut self) {
+            tidb_config::config_tree::config::update_global(|config| {
+                config.pessimistic_txn.pessimistic_auto_commit = tidb_config::config_tree::AtomicBool::new(false);
+            });
+        }
+    }
+
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(1936)).unwrap();
+    let mut internal = stack.factory.open_system_session().unwrap();
+    rows(&mut session, "USE test");
+    rows(&mut session, "CREATE TABLE auto_mode (id INT PRIMARY KEY, v INT)");
+    let _guard = ConfigGuard;
+    tidb_config::config_tree::config::update_global(|config| {
+        config.pessimistic_txn.pessimistic_auto_commit = tidb_config::config_tree::AtomicBool::new(true);
+    });
+    let table_id = displayed(rows(
+        &mut session,
+        "SELECT tidb_table_id FROM information_schema.tables WHERE table_schema='test' AND table_name='auto_mode'",
+    ))[0][0]
+        .parse::<i64>()
+        .unwrap();
+    let locked: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+    let recorded = Arc::clone(&locked);
+    let prefix = tidb_tablecodec::table_key::encode_table_prefix(table_id);
+    stack.rpc.set_send_hook(Some(Arc::new(move |request| {
+        if let Some(request) = request.as_any().downcast_ref::<tikv_client::proto::kvrpcpb::PessimisticLockRequest>() {
+            let keys = request.mutations.iter().filter(|mutation| logical_rpc_key(&mutation.key).starts_with(prefix.as_ref())).count();
+            recorded.fetch_add(keys, std::sync::atomic::Ordering::Relaxed);
+        }
+    })));
+    let took = |locked: &std::sync::atomic::AtomicUsize| locked.swap(0, std::sync::atomic::Ordering::Relaxed);
+
+    rows(&mut session, "INSERT INTO auto_mode VALUES (1, 1)");
+    assert_eq!(took(&locked), 1, "a user's INSERT locks its row");
+
+    let sql = "LOAD DATA LOCAL INFILE '/tmp/auto_mode.txt' INTO TABLE auto_mode";
+    let stmt = session.parse_at_statement_boundary(sql).unwrap();
+    assert!(session.node_conn().execute_stmt(sql, &stmt).unwrap().is_none());
+    session.node_conn().finish_local_infile(Arc::new(b"2\t2\n3\t3\n".to_vec())).unwrap();
+    assert_eq!(took(&locked), 0, "LOAD DATA is optimistic");
+
+    rows(&mut internal, "UPDATE test.auto_mode SET v = v + 1 WHERE v > 0");
+    assert_eq!(took(&locked), 0, "an internal session's UPDATE is optimistic");
+
+    stack.rpc.set_send_hook(None);
+    assert_eq!(displayed(rows(&mut session, "SELECT id, v FROM auto_mode ORDER BY id")), [["1", "2"], ["2", "3"], ["3", "4"]]);
+}

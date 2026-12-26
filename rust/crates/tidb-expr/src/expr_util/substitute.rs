@@ -588,9 +588,11 @@ pub fn substitute_cor_col_2_constant(
         Expression::Constant(constant) if constant.deferred_expr.is_some() => {
             // Go folds the deferred expression and REWRAPS the value with the
             // constant's own type, dropping the deferral.
-            let value = super::fold::fold_constant_value(expr, ctx)?;
+            let Expression::Constant(folded) = super::fold::fold_constant(expr, opts.builder) else {
+                unreachable!("a constant folds to a constant")
+            };
             let mut folded = Constant::new(
-                value,
+                folded.value,
                 constant.ret_type.clone().map_or_else(tiny_int_type, tidb_datatype::SharedFieldType::into_inner),
             );
             folded.ret_type = constant.ret_type.clone();
@@ -608,17 +610,15 @@ pub fn substitute_cor_col_2_constant(
 /// FALSE or NULL once the inner side is nulled, the outer join can be
 /// rewritten as an inner join.
 ///
-/// `in_null_reject_check` selects Go's second walk
-/// (`evaluateExprWithNullInNullRejectCheck`, `expression.go:993`), which
+/// `in_null_reject_check` is Go's `ctx.IsInNullRejectCheck()`, false in the
+/// statement's own context. It selects the walk
+/// `evaluateExprWithNullInNullRejectCheck` (`expression.go:993`), which
 /// tracks WHICH NULLs came from the schema so that `AND`/`OR` do not swallow
 /// an unrelated one.
 ///
-/// `// narrowing:` Go also calls `ctx.SetSkipPlanCache(...)` when
-/// `skipPlanCacheCheck` is set and the expression holds a mutable constant.
-/// That is a side effect on the session's plan-cache decision, not part of the
-/// returned expression, and this crate has no plan-cache context to set it on.
-/// [`super::predicates::maybe_over_optimized_4_plan_cache`] is the predicate
-/// Go tests, and is ported; the caller performs the marking.
+/// `skip_plan_cache_check` is for callers that change the plan by the answer:
+/// an expression that holds a parameter then keeps the statement out of the
+/// plan cache.
 ///
 /// # Errors
 ///
@@ -626,28 +626,34 @@ pub fn substitute_cor_col_2_constant(
 pub fn evaluate_expr_with_null(
     expr: &Expression,
     schema: &Schema,
+    skip_plan_cache_check: bool,
     in_null_reject_check: bool,
-    ctx: &impl Columns,
     opts: &SubstituteOptions<'_>,
 ) -> Result<Expression, SubstituteError> {
-    if in_null_reject_check {
-        return Ok(evaluate_expr_with_null_in_null_reject_check(expr, schema, ctx, opts)?.0);
+    let ctx = opts.builder.fold_context();
+    if skip_plan_cache_check
+        && super::predicates::maybe_over_optimized_4_plan_cache(ctx.use_plan_cache(), std::slice::from_ref(expr))
+    {
+        let text = crate::scalar_function::string_with_ctx(expr, ctx).unwrap_or_default();
+        ctx.set_skip_plan_cache(&format!("{text} affects null check"));
     }
-    evaluate_expr_with_null_plain(expr, schema, ctx, opts)
+    if in_null_reject_check {
+        return Ok(evaluate_expr_with_null_in_null_reject_check(expr, schema, opts)?.0);
+    }
+    evaluate_expr_with_null_plain(expr, schema, opts)
 }
 
 /// Go `evaluateExprWithNull` (`expression.go:964`).
 fn evaluate_expr_with_null_plain(
     expr: &Expression,
     schema: &Schema,
-    ctx: &impl Columns,
     opts: &SubstituteOptions<'_>,
 ) -> Result<Expression, SubstituteError> {
     match expr {
         Expression::ScalarFunction(function) => {
             let mut args = Vec::with_capacity(function.get_args().len());
             for arg in function.get_args() {
-                args.push(evaluate_expr_with_null_plain(arg, schema, ctx, opts)?);
+                args.push(evaluate_expr_with_null_plain(arg, schema, opts)?);
             }
             Ok(opts.builder.new_function(
                 function.func_name.lowercase(),
@@ -663,7 +669,7 @@ fn evaluate_expr_with_null_plain(
             }
         }
         Expression::Constant(constant) if constant.deferred_expr.is_some() => {
-            Ok(super::fold::fold_constant(expr, ctx, opts))
+            Ok(super::fold::fold_constant(expr, opts.builder))
         }
         other => Ok(other.clone()),
     }
@@ -676,7 +682,6 @@ fn evaluate_expr_with_null_plain(
 fn evaluate_expr_with_null_in_null_reject_check(
     expr: &Expression,
     schema: &Schema,
-    ctx: &impl Columns,
     opts: &SubstituteOptions<'_>,
 ) -> Result<(Expression, bool), SubstituteError> {
     match expr {
@@ -685,7 +690,7 @@ fn evaluate_expr_with_null_in_null_reject_check(
             let mut null_from_sets = Vec::with_capacity(function.get_args().len());
             for arg in function.get_args() {
                 let (res, null_from_set) =
-                    evaluate_expr_with_null_in_null_reject_check(arg, schema, ctx, opts)?;
+                    evaluate_expr_with_null_in_null_reject_check(arg, schema, opts)?;
                 args.push(res);
                 null_from_sets.push(null_from_set);
             }
@@ -736,7 +741,7 @@ fn evaluate_expr_with_null_in_null_reject_check(
             }
         }
         Expression::Constant(constant) if constant.deferred_expr.is_some() => {
-            Ok((super::fold::fold_constant(expr, ctx, opts), false))
+            Ok((super::fold::fold_constant(expr, opts.builder), false))
         }
         other => Ok((other.clone(), false)),
     }

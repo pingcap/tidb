@@ -162,22 +162,22 @@ fn handle_has_next(handle: &TableHandle) -> bool {
 /// The DAG Go's admin executors build (`buildDAGPB`): the session zone, the
 /// push-down flags, every output offset, the executors, `SetEncodeType`.
 fn admin_dag(
+    ctx: &crate::StmtContext,
     statement: &tidb_distsql::remote_scan::PushdownStatementContext,
     width: usize,
     executors: Vec<tipb::Executor>,
 ) -> tipb::DagRequest {
     let (time_zone_name, time_zone_offset) = statement.location.dag_zone();
-    let (encode_type, chunk_memory_layout) = crate::dag_request::encode_type_pb(tidb_distsql::EncodeType::Chunk);
-    tipb::DagRequest {
+    let mut dag = tipb::DagRequest {
         time_zone_name: Some(time_zone_name),
         time_zone_offset: Some(time_zone_offset),
         flags: Some(statement.push_down_flags),
         output_offsets: (0..width).map(|i| u32::try_from(i).expect("an output offset fits u32")).collect(),
         executors,
-        encode_type: Some(encode_type as i32),
-        chunk_memory_layout,
         ..tipb::DagRequest::default()
-    }
+    };
+    crate::builder_utils::set_encode_type(ctx, &mut dag);
+    dag
 }
 
 /// Go `constructLimitPB`.
@@ -314,7 +314,7 @@ impl RecoverIndexExec {
             tbl_scan: Some(tbl_scan),
             ..crate::dag_request::go_executor(tipb::ExecType::TypeTableScan)
         };
-        Ok(admin_dag(&statement, self.columns.len(), vec![scan, limit_pb(limit_cnt)]))
+        Ok(admin_dag(&self.admin.ctx, &statement, self.columns.len(), vec![scan, limit_pb(limit_cnt)]))
     }
 
     /// Go `buildRecoverIndexKeyRanges`: `(startHandle, unlimited)`.
@@ -682,7 +682,7 @@ impl CleanupIndexExec {
             idx_scan: Some(idx_scan),
             ..crate::dag_request::go_executor(tipb::ExecType::TypeIndexScan)
         };
-        Ok(admin_dag(&statement, self.columns.len(), vec![scan, limit_pb(self.batch_size)]))
+        Ok(admin_dag(&self.admin.ctx, &statement, self.columns.len(), vec![scan, limit_pb(self.batch_size)]))
     }
 
     /// Go `fetchIndex`.

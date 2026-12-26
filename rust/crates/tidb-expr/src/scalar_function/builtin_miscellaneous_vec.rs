@@ -134,7 +134,7 @@ pub(super) fn eval(
     // Go's fixed-width results: the argument's NULLs merged into the result,
     // every other row computed in place.
     if domain != EvalType::String {
-        crate::chunk_executor::allocate(domain, n, result);
+        result.allocate_for_eval_type(domain, n);
         result.merge_nulls(&[&bufs[0]]);
         for i in 0..n {
             if result.is_null(i) {

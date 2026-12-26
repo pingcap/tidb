@@ -295,14 +295,6 @@ impl TimeSeriesValues {
     }
 }
 
-/// Go's builtin `max` over two floats: a NaN operand is the answer.
-fn go_max(left: f64, right: f64) -> f64 {
-    if left.is_nan() || right.is_nan() {
-        return f64::NAN;
-    }
-    left.max(right)
-}
-
 /// Go `getTiDBQuota` over the series its three queries read: the RU the
 /// window's workload would reach at full CPU.
 ///
@@ -339,7 +331,7 @@ pub fn get_tidb_quota(
         let valuable = tikv_quota > VALUABLE_USAGE_THRESHOLD || tidb_quota > VALUABLE_USAGE_THRESHOLD;
         let low = tikv_quota < LOW_USAGE_THRESHOLD || tidb_quota < LOW_USAGE_THRESHOLD;
         if valuable || !low {
-            quotas.push(rus.get_value() / go_max(tikv_quota, tidb_quota));
+            quotas.push(rus.get_value() / tidb_mathutil::float_max(tikv_quota, tidb_quota));
         }
         rus.next();
         tidb_cpus.next();

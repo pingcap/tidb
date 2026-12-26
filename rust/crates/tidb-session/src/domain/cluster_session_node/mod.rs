@@ -1151,8 +1151,8 @@ impl<'s> ClusterServerSession<'s> {
             .session
             .prepared_statements
             .get(name)
-            .filter(|prepared| classify_transaction_control_stmt(&prepared.statement).is_some())
-            .map(|prepared| prepared.statement.clone())
+            .filter(|prepared| classify_transaction_control_stmt(prepared.ast.statement()).is_some())
+            .map(|prepared| prepared.ast.statement().clone())
         else {
             return Ok(None);
         };
@@ -1384,7 +1384,7 @@ impl<'s> ClusterServerSession<'s> {
         let columns = crate::domain::pipeline_session::select_fields(&columns);
         Ok(QueryResult::new(Box::new(
             crate::domain::pipeline_session::MaterializedResultSetSource::new(columns, result_rows)
-                .with_write_chunk(chunk, field_types),
+                .with_write_chunk(chunk),
         )))
     }
 

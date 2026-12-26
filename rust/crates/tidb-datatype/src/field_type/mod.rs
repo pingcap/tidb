@@ -46,6 +46,16 @@ impl RuntimeCollator for FieldType {
     }
 }
 
+/// Go `types.TryToFixFlenOfDatetime`: a DATETIME is as wide as its
+/// fractional digits make it.
+pub fn try_to_fix_flen_of_datetime(result_tp: &mut FieldType) {
+    if result_tp.code() == FieldTypeCode::Datetime {
+        let decimal = result_tp.decimal();
+        let fraction = if decimal > 0 { decimal + 1 } else { 0 };
+        result_tp.set_flen(tidb_mysql::consts::MaxDatetimeWidthNoFsp as i64 + fraction);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{default_field_type_for_value, FieldTypeCode, FieldTypeValue};

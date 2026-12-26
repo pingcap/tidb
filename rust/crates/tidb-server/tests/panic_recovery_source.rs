@@ -9,6 +9,8 @@
 //! panics ends ITS connection, and the server lives to serve the next one.
 //! Recovery writes through the retained PacketIO before transport/session cleanup.
 
+use crate::result_rows::{bigint, fill};
+use tidb_chunk::chunk::Chunk;
 use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -102,12 +104,21 @@ struct PanickingRows {
 }
 
 impl ResultSetSource for PanickingRows {
-    fn next_batch(&mut self, _: usize) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
+    fn new_chunk(&self) -> Chunk {
+        Chunk::new(self.field_types(), 8, 8)
+    }
+
+    fn field_types(&self) -> &[tidb_datatype::FieldType] {
+        bigint()
+    }
+
+    fn next_chunk(&mut self, chunk: &mut Chunk) -> Result<(), tidb_terror::MysqlError> {
         self.pulls += 1;
-        if self.pulls == 3 {
+        if self.pulls == 2 {
             panic!("injected command panic");
         }
-        Ok(vec![vec![Datum::Int(7)]])
+        fill(chunk, [vec![Datum::Int(7)]]);
+        Ok(())
     }
 
     fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {

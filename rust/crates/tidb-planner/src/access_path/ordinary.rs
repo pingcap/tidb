@@ -186,6 +186,7 @@ pub(crate) fn split_index_filter_conditions(
 /// left when any does, and the positions of the full-length columns the
 /// equalities pin, for [`mark_const_cols`].
 fn split_correlated_access(
+    context: &AccessPathDerivationContext<'_>,
     access_count: usize,
     remained: &[Expression],
     eq_or_in_count: usize,
@@ -195,12 +196,16 @@ fn split_correlated_access(
         return Default::default();
     }
     let (cols, lengths): (Vec<_>, Vec<_>) = columns.iter().cloned().unzip();
-    tidb_planner_core_operator_logicalop::data_source_paths::split_correlated_access_conditions(
+    let split = tidb_planner_core_operator_logicalop::data_source_paths::split_correlated_access_conditions(
         remained,
         &cols,
         &lengths,
         eq_or_in_count,
-    )
+    );
+    if let (false, Some(marker)) = (split.0.is_empty(), context.plan_cache_marker) {
+        marker.set_skip_plan_cache("Correlated subquery is not cached currently");
+    }
+    split
 }
 
 /// Go `markConstCol`: the columns at `positions` hold one value.
@@ -261,6 +266,7 @@ pub(crate) fn derive_index_path_stats(
     // Go `deriveIndexPathStats`: with every access condition an equality or
     // IN, `SplitCorColAccessCondFromFilters` extends the access prefix.
     let (moved, remained, pinned) = split_correlated_access(
+        context,
         path.access_conds.len(),
         &path.table_filters,
         path.eq_or_in_cond_count,
@@ -449,6 +455,7 @@ pub(crate) fn detach_table_path(
                 .map_err(map_error)?;
             if correlated_access {
                 let (moved, remained, pinned) = split_correlated_access(
+                    context,
                     detached.access_conds.len(),
                     &detached.remained_conds,
                     detached.eq_or_in_count,

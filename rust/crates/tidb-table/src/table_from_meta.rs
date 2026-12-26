@@ -767,7 +767,7 @@ fn table_from_meta_impl(
             let Ok(nonpublic) = kv_index(&shared, kv_table.deletable_columns()) else {
                 continue;
             };
-            kv_table.add_nonpublic_index(nonpublic, index.state, index.backfill_state);
+            kv_table.add_nonpublic_index(nonpublic);
             if index.has_condition() {
                 let condition = index.condition_expr().map_err(|error| {
                     format!(

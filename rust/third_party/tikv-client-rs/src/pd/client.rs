@@ -291,17 +291,6 @@ pub trait PdClient: Send + Sync + 'static {
     }
 
     /// pd-client `GetGCStatesClient(keyspaceID).SetGCBarrier` for the
-    /// client's keyspace: the barrier PD set.
-    async fn set_gc_barrier(
-        self: Arc<Self>,
-        _barrier_id: &str,
-        _barrier_ts: u64,
-        _ttl_seconds: i64,
-    ) -> Result<pdpb::GcBarrierInfo> {
-        Err(crate::Error::Unimplemented)
-    }
-
-    /// pd-client `GetGCStatesClient(keyspaceID).SetGCBarrier` for the
     /// keyspace `keyspace_id`, which need not be the client's: the barrier
     /// PD set.
     async fn set_keyspace_gc_barrier(
@@ -309,14 +298,8 @@ pub trait PdClient: Send + Sync + 'static {
         _keyspace_id: u32,
         _barrier_id: &str,
         _barrier_ts: u64,
-        _ttl_seconds: i64,
+        _ttl: Duration,
     ) -> Result<pdpb::GcBarrierInfo> {
-        Err(crate::Error::Unimplemented)
-    }
-
-    /// pd-client `GetGCStatesClient(keyspaceID).DeleteGCBarrier` for the
-    /// client's keyspace.
-    async fn delete_gc_barrier(self: Arc<Self>, _barrier_id: &str) -> Result<()> {
         Err(crate::Error::Unimplemented)
     }
 
@@ -2194,24 +2177,14 @@ where
             .await
     }
 
-    async fn set_gc_barrier(
-        self: Arc<Self>,
-        barrier_id: &str,
-        barrier_ts: u64,
-        ttl_seconds: i64,
-    ) -> Result<pdpb::GcBarrierInfo> {
-        let keyspace_id = self.gc_keyspace_id()?;
-        self.set_keyspace_gc_barrier(keyspace_id, barrier_id, barrier_ts, ttl_seconds)
-            .await
-    }
-
     async fn set_keyspace_gc_barrier(
         self: Arc<Self>,
         keyspace_id: u32,
         barrier_id: &str,
         barrier_ts: u64,
-        ttl_seconds: i64,
+        ttl: Duration,
     ) -> Result<pdpb::GcBarrierInfo> {
+        let ttl_seconds = round_up_duration_to_seconds(ttl);
         self.pd
             .clone()
             .set_gc_barrier(keyspace_id, barrier_id.to_owned(), barrier_ts, ttl_seconds)
@@ -2220,11 +2193,6 @@ where
             .ok_or_else(|| {
                 crate::Error::StringError("PD SetGCBarrier response has no barrier".to_owned())
             })
-    }
-
-    async fn delete_gc_barrier(self: Arc<Self>, barrier_id: &str) -> Result<()> {
-        let keyspace_id = self.gc_keyspace_id()?;
-        self.delete_keyspace_gc_barrier(keyspace_id, barrier_id).await
     }
 
     async fn delete_keyspace_gc_barrier(self: Arc<Self>, keyspace_id: u32, barrier_id: &str) -> Result<()> {
@@ -3276,6 +3244,36 @@ fn make_key_range(start_key: Vec<u8>, end_key: Vec<u8>) -> kvrpcpb::KeyRange {
     key_range.start_key = start_key;
     key_range.end_key = end_key;
     key_range
+}
+
+/// pd-client `roundUpDurationToSeconds`: whole seconds, rounded up; Go's
+/// longest duration means "never expires".
+pub(crate) fn round_up_duration_to_seconds(d: Duration) -> i64 {
+    if d.as_nanos() >= i64::MAX as u128 {
+        return i64::MAX;
+    }
+    d.as_secs() as i64 + i64::from(d.subsec_nanos() != 0)
+}
+
+#[cfg(test)]
+mod duration_tests {
+    use super::*;
+
+    /// pd-client `roundUpDurationToSeconds`.
+    #[test]
+    fn a_barriers_ttl_is_rounded_up_to_seconds() {
+        for (ttl, seconds) in [
+            (Duration::ZERO, 0),
+            (Duration::from_nanos(1), 1),
+            (Duration::from_millis(500), 1),
+            (Duration::from_secs(1), 1),
+            (Duration::from_millis(1001), 2),
+            (Duration::from_nanos(i64::MAX as u64), i64::MAX),
+            (Duration::MAX, i64::MAX),
+        ] {
+            assert_eq!(round_up_duration_to_seconds(ttl), seconds, "{ttl:?}");
+        }
+    }
 }
 
 #[cfg(test)]

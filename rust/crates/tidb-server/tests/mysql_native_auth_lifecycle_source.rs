@@ -5,6 +5,8 @@
 
 #![allow(missing_docs)]
 
+use crate::result_rows::{bigint, fill};
+use tidb_chunk::chunk::Chunk;
 use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
 use std::collections::VecDeque;
 use std::net::{TcpListener, TcpStream};
@@ -95,11 +97,17 @@ struct Rows {
 }
 
 impl ResultSetSource for Rows {
-    fn next_batch(
-        &mut self,
-        max_rows: usize,
-    ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
-        Ok((0..max_rows).map_while(|_| self.rows.pop_front()).collect())
+    fn new_chunk(&self) -> Chunk {
+        Chunk::new(self.field_types(), 8, 8)
+    }
+
+    fn field_types(&self) -> &[tidb_datatype::FieldType] {
+        bigint()
+    }
+
+    fn next_chunk(&mut self, chunk: &mut Chunk) -> Result<(), tidb_terror::MysqlError> {
+        fill(chunk, self.rows.drain(..));
+        Ok(())
     }
 
     fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {

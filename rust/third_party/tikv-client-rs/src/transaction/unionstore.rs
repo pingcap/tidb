@@ -1536,15 +1536,15 @@ impl UnionIterator {
     }
 
     fn dirty_next(&mut self) -> Result<(), &'static str> {
-        self.dirty.next()?;
+        let result = self.dirty.next();
         self.dirty_valid = self.dirty.valid();
-        Ok(())
+        result
     }
 
     fn snapshot_next(&mut self) -> Result<(), &'static str> {
-        self.snapshot.next()?;
+        let result = self.snapshot.next();
         self.snapshot_valid = self.snapshot.valid();
-        Ok(())
+        result
     }
 
     fn update_current(&mut self) -> Result<(), &'static str> {
@@ -1574,12 +1574,14 @@ impl UnionIterator {
                     }
                     match ordering {
                         std::cmp::Ordering::Equal => {
-                            let deleted = is_tombstone(self.dirty.value());
-                            self.snapshot_next()?;
-                            if deleted {
+                            if is_tombstone(self.dirty.value()) {
+                                // The snapshot has a record that this
+                                // transaction deleted.
                                 self.dirty_next()?;
+                                self.snapshot_next()?;
                                 continue;
                             }
+                            self.snapshot_next()?;
                             self.current_is_dirty = true;
                             return Ok(());
                         }
@@ -1589,6 +1591,7 @@ impl UnionIterator {
                         }
                         std::cmp::Ordering::Less => {
                             if is_tombstone(self.dirty.value()) {
+                                log::warn!(key = crate::redact::key(self.dirty.key()); "delete a record not exists?");
                                 self.dirty_next()?;
                                 continue;
                             }
@@ -3029,6 +3032,43 @@ mod tests {
                 (b"d".to_vec(), b"new".to_vec())
             ]
         );
+    }
+
+    /// Go `UnionIter.updateCur`: over a record this transaction deleted, the
+    /// buffer moves before the snapshot, so its error is the one returned; an
+    /// iterator that failed to move still reports whether it is valid.
+    #[test]
+    fn union_iterator_moves_the_buffer_first_over_a_deleted_record() {
+        struct Failing(&'static str, bool);
+        impl KvIterator for Failing {
+            fn valid(&self) -> bool {
+                self.1
+            }
+            fn key(&self) -> &[u8] {
+                b"a"
+            }
+            fn value(&mut self) -> &[u8] {
+                if self.0 == "dirty" { b"" } else { b"old" }
+            }
+            fn next(&mut self) -> Result<(), &'static str> {
+                self.1 = false;
+                Err(self.0)
+            }
+            fn close(&mut self) {}
+        }
+        let error = UnionIterator::new(
+            Box::new(Failing("dirty", true)),
+            Box::new(Failing("snapshot", true)),
+            false,
+        )
+        .err();
+        assert_eq!(error, Some("dirty"));
+
+        let dirty = Box::new(VecIterator::new(std::iter::empty(), false));
+        let mut iterator =
+            UnionIterator::new(dirty, Box::new(Failing("snapshot", true)), false).unwrap();
+        assert_eq!(iterator.next(), Err("snapshot"));
+        assert!(!iterator.snapshot_valid);
     }
 
     #[test]

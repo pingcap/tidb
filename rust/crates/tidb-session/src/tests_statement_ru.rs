@@ -162,13 +162,7 @@ fn explain_analyze_ru_format_matches_go_recording() {
         assert_eq!(columns, ["id", "task", "actRows", "selfRU", "cumRU", "cumRU%", "detail"], "{sql}");
         rows.iter()
             .map(|row| {
-                row.iter()
-                    .map(|datum| match datum {
-                        tidb_datatype::Datum::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-                        other => panic!("{sql}: {other:?}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\t")
+                row.iter().map(crate::tests_support::cell_text).collect::<Vec<_>>().join("\t")
             })
             .collect()
     };

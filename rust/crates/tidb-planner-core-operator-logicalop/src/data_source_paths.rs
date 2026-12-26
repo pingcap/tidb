@@ -17,7 +17,7 @@
 
 /// Go AccessPath.SplitCorColAccessCondFromFilters. Extends an equality
 /// prefix through correlated equalities, optionally ending in a range.
-/// The caller also records Go's correlated-subquery plan-cache exclusion.
+/// The caller marks the statement as Go's `SetSkipPlanCache` does.
 pub fn split_correlated_access_conditions(
     filters: &[tidb_expr::expression::Expression],
     columns: &[tidb_expr::column::Column],

@@ -26,9 +26,9 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
 This section orders the lettered items below; their details stay there.
 Measured on 2026-12-26 (`docs/parity/go-shape.tsv`, `go-copy.tsv`):
 
-- Copies: 1,436 known: 298 idle ports, and 1,138 others, including the helper names
-  and messages that several crates repeat.
-- Shape: 259 known: oversized functions, functions that merge several Go functions,
+- Copies: 1,939 known: 280 idle ports, and 1,659 others, including the helper names
+  and messages that several crates repeat, and look-alikes not yet judged.
+- Shape: 256 known: oversized functions, functions that merge several Go functions,
   and Go functions ported twice (the last judged: what is left are the layers of one
   port that name the same Go function).
 - Layers: a transaction has four layers (Go two); statement state is copied
@@ -72,7 +72,7 @@ Steps:
 - [ ] P1 Copies between crates (G6), bugs first. It starts by rechecking the 36
   groups found by reading (12 already lost at least one copy) and listing the
   open ones here:
-  a. the 298 idle ports, those with a live twin first;
+  a. the 280 idle ports, those with a live twin first;
   b. statement semantics written twice between planner, executor and DDL;
   c. standard-library behaviour still written in place: quoting, times, varints;
   d. autoid, statistics, import and task-framework helpers, with B4 (the second
@@ -226,6 +226,13 @@ of this plan.
 - [ ] G5 Files: `tidb-sessionctx/src/stmt_context.rs`,
   `tidb-executor/src/driver/physical_builder.rs`, then `tidb-session`: one Rust
   file per Go file.
+- [ ] G7 ADD INDEX reads its rows as Go does. Go's `tableScanWorker` sends a
+  coprocessor table scan (`buildTableScan`, `buildDAGPB`) with the index condition
+  and the generated columns' cheap expressions pushed down
+  (`pkg/ddl/copr/projection.go`), and its ingest worker encodes the chunk. Rust
+  scans whole rows as KV pairs (`table_backfill.rs`, `fetch_ingest_rows`) and
+  decodes them on the node; `tidb-ddl-copr` holds an older `CopContext` that
+  nothing uses. `buildOneRowTableScan` (`reorg.go`) belongs to it.
 - [ ] G6 The copies `go-copy-audit.py --list` reports between crates, each moved
   to the lowest crate its callers share, a wrong copy replaced by the right one.
 - [ ] H3 Port Go master's commits after the pinned one, then move the pin.

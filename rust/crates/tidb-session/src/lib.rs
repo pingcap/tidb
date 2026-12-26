@@ -4302,27 +4302,6 @@ impl std::fmt::Debug for PipelinedDmlDecision {
     }
 }
 
-impl PipelinedDmlDecision {
-    /// Go `GetTableReferredForeignKeys(db, table)` is not empty.
-    fn table_is_referred(is: &SessionExtendedInfoSchema, db: &str, table: &str) -> bool {
-        use tidb_hack::{GoCaseCompare as _, GoToLower as _};
-        if let Some(v2) = is.v2() {
-            return !v2.get_table_referred_foreign_keys(&db.go_to_lower(), &table.go_to_lower()).is_empty();
-        }
-        is.table_entries().any(|(_, _, entry)| {
-            let tidb_infoschema::TableEntry::Kv(child) = entry else {
-                return false;
-            };
-            child.read_meta().foreign_keys.iter_deref().any(|fk| {
-                let fk = fk.read();
-                fk.version >= tidb_model::table::FK_VERSION1
-                    && fk.ref_schema.original().go_lower_eq(db)
-                    && fk.ref_table.original().go_lower_eq(table)
-            })
-        })
-    }
-}
-
 impl tidb_sessionctx::SessionTxnFuture for PipelinedDmlDecision {
     fn bulk_dml_enabled(&self) -> bool {
         self.bulk_dml_enabled
@@ -4400,7 +4379,7 @@ impl tidb_sessionctx::SessionTxnFuture for PipelinedDmlDecision {
             };
             let info = info.read();
             if ctx.foreign_key_checks()
-                && (!info.foreign_keys.is_empty() || Self::table_is_referred(is, &table.db, &table.table))
+                && (!info.foreign_keys.is_empty() || !is.get_table_referred_foreign_keys(&table.db, &table.table).is_empty())
             {
                 warn("Pipelined DML can not be used on table with foreign keys when foreign_key_checks = ON. Fallback to standard mode");
                 return None;

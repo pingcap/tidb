@@ -1461,6 +1461,37 @@ pub struct PlanFromCache {
 }
 
 impl PlanCacheStmt {
+    /// The `PlanCacheStmt` of Go `GeneratePlanCacheStmtWithAST` over a
+    /// statement whose names `handleTableName` pinned to `current_database`,
+    /// reading `table_names`.
+    fn new(
+        stmt: &Stmt,
+        parameter_count: usize,
+        current_database: &str,
+        table_names: Vec<(tidb_ast::Name, tidb_ast::Name)>,
+    ) -> Self {
+        let table_keys: Vec<tidb_infoschema::CatalogTableKey> = table_names
+            .iter()
+            .map(|(database, table)| tidb_infoschema::CatalogTableKey::new(database, table))
+            .collect();
+        Self {
+            current_database: current_database.to_owned(),
+            stats_table_keys: table_keys.clone(),
+            table_keys,
+            parameter_count,
+            limit_parameter_orders: crate::plan_cache_utils::prepared_limit_parameter_orders(stmt),
+            stmt_info: crate::plan_cache_utils::PlanCacheStmtInfo::of(stmt),
+            statement: stmt.clone(),
+            last_limit_values: tidb_goruntime::sync::Mutex::default(),
+            resolved_tables: tidb_goruntime::sync::Mutex::default(),
+            cache_key: statement_key(current_database, &stmt.restore()).into(),
+            table_names,
+            contains_sequence_functions: crate::plan_cache_utils::statement_contains_sequence_functions(stmt),
+            read_only: stmt.is_read_only(true),
+            exact_decimal_param_offsets: Vec::new(),
+        }
+    }
+
     /// Retains Go's original or parameterized SQL identity.
     pub fn set_sql(&mut self, sql: &str) {
         self.cache_key = statement_key(&self.current_database, sql).into();
@@ -2167,7 +2198,7 @@ pub fn build_prepared_select_plan(
     }
     let mut table_names = Vec::new();
     collect_prepared_table_names(query, current_database, &mut table_names);
-    Some(crate::plan_cache_utils::generate_plan_cache_stmt_with_ast(
+    Some(PlanCacheStmt::new(
         stmt,
         parameter_count,
         current_database,
@@ -2194,7 +2225,7 @@ pub fn build_prepared_dml_plan(
     }
     let table_names = prepared_dml_table_names(statement, current_db);
     Ok(Some(
-        crate::plan_cache_utils::generate_plan_cache_stmt_with_ast(
+        PlanCacheStmt::new(
             statement,
             parameter_count,
             current_db,

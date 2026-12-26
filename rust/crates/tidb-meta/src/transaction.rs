@@ -513,13 +513,13 @@ pub const FOREIGN_KEY_ATTRIBUTES_ZERO: &[u8] = br#""fk_info":[]"#;
 
 /// Go protobuf `resource_manager.Consumption` as seen by `encoding/json`.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-pub struct RuConsumption {
+pub struct Consumption {
     /// Read request units.
     #[serde(rename = "r_r_u", default, skip_serializing_if = "is_zero_f64")]
-    pub read_request_units: f64,
+    pub rru: f64,
     /// Write request units.
     #[serde(rename = "w_r_u", default, skip_serializing_if = "is_zero_f64")]
-    pub write_request_units: f64,
+    pub wru: f64,
     /// Read bytes.
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub read_bytes: f64,
@@ -563,7 +563,7 @@ pub struct GroupRuStats {
     /// Resource-group name.
     pub name: String,
     /// Optional protobuf consumption record.
-    pub ru_consumption: Option<RuConsumption>,
+    pub ru_consumption: Option<Consumption>,
 }
 
 /// Go `DailyRUStats`.
@@ -586,9 +586,9 @@ pub struct DailyRuStats {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct RuStats {
     /// Latest daily record.
-    pub latest: Option<Box<DailyRuStats>>,
+    pub latest: Option<DailyRuStats>,
     /// Previous daily record.
-    pub previous: Option<Box<DailyRuStats>>,
+    pub previous: Option<DailyRuStats>,
 }
 
 /// Go `meta.Mutator`, sharing one transaction across clonable handles.

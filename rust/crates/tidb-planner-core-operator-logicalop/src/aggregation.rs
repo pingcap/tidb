@@ -28,7 +28,7 @@ use tidb_expression_aggregation::AggFuncDesc;
 use tidb_expression_aggregation::AggFunctionMode;
 use tidb_expr::column::Column;
 use tidb_expr::expr_util::substitute::{evaluate_expr_with_null, SubstituteOptions};
-use tidb_expr::expr_util::RealFunctionBuilder;
+use tidb_expr::expr_util::FunctionBuilder;
 use tidb_expr::expression::{ConstLevel, CorrelatedColumn, Expression};
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{column_refs, extract_cor_columns};
@@ -361,8 +361,7 @@ impl LogicalAggregation {
                 if let Some(schema) = &const_result_schema {
                     cnf_item = fold_constant(
                         &column_substitute(&cnf_item, schema, &const_result_exprs, opts),
-                        &NoColumns,
-                        opts,
+                        opts.builder,
                     );
                 }
                 let (sub_conds_to_push, sub_ret) = pusher.push_down_dnf_predicates(
@@ -535,24 +534,16 @@ impl LogicalAggregation {
     /// NULL child row may be pulled above an apply. That is exactly what makes
     /// the pull-up sound: an empty input contributes no value, so the outer
     /// join's NULL extension is the same answer.
-    ///
-    /// # Narrowing
-    ///
-    /// Go evaluates through the statement's `ExprContext`; this port has no
-    /// `Columns` value here, so the substitution/evaluation uses
-    /// [`NoColumns`]. An argument that needs the session context therefore
-    /// answers `false`, which only keeps the apply correlated.
     #[must_use]
-    pub fn can_pull_up(&self, child_schema: &Schema) -> bool {
+    pub fn can_pull_up(&self, builder: &dyn FunctionBuilder, child_schema: &Schema) -> bool {
         if !self.group_by_items.is_empty() {
             return false;
         }
-        let builder = RealFunctionBuilder::new(&NoColumns);
-        let options = SubstituteOptions::new(&builder);
+        let options = SubstituteOptions::new(builder);
         for func in &self.agg_funcs {
             for arg in func.args() {
                 let Ok(result) =
-                    evaluate_expr_with_null(arg, child_schema, true, &NoColumns, &options)
+                    evaluate_expr_with_null(arg, child_schema, true, false, &options)
                 else {
                     return false;
                 };

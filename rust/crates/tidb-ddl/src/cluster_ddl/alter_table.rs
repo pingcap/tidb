@@ -634,8 +634,7 @@ pub(crate) fn alter_table_ttl_info<S: MetaSnapshot>(
             Some(ttl) => {
                 let mut candidate = stored.clone_like_go();
                 candidate.ttl_info = Some(GoShared::new((**ttl).clone()));
-                let referred = !crate::foreign_key_build::get_table_referred_foreign_keys(
-                    catalog, schema, table,
+                let referred = !catalog.get_table_referred_foreign_keys(schema, table,
                 )
                 .is_empty();
                 tidb_ddl_build::table_info_build::check_ttl_info_valid(&candidate, referred)
@@ -1448,28 +1447,14 @@ fn partition_of(table: &TableInfo, physical_id: i64) -> bool {
 
 /// Go `tables.FindPartitionByName` for a partition-management statement.
 fn find_partition_id(table: &TableInfo, partition: &str) -> Result<i64, DdlPlanError> {
-    let Some(partitioning) = table.get_partition_info() else {
+    if table.get_partition_info().is_none() {
         return Err(driver_refusal(tidb_terror::MysqlError::from_terror(
             &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED
                 .gen_with_stack_by_args(&[]),
         )));
-    };
-    let name = partition.go_to_lower();
-    let found = partitioning
-        .read()
-        .definitions
-        .snapshot()
-        .iter()
-        .find(|definition| definition.name.lowercase() == name)
-        .map(|definition| definition.id);
-    found.ok_or_else(|| {
-        driver_refusal(tidb_terror::MysqlError::from_terror(
-            &tidb_table::table_errors::ERR_UNKNOWN_PARTITION.gen_with_stack_by_args(&[
-                name.to_string().into(),
-                (table.name.original().to_owned()).to_string().into(),
-            ]),
-        ))
-    })
+    }
+    tidb_table::partition_routing::find_partition_by_name(table, partition)
+        .map_err(|error| driver_refusal(tidb_terror::MysqlError::from_terror(&error)))
 }
 
 /// Go's "Can't reset AUTO_INCREMENT" message.
@@ -1641,7 +1626,7 @@ fn revertible_point(
 
 /// Go: a multi-schema sub-job stops at its revertible point first, storing
 /// the table as it stands without a new version.
-fn revertible_point_with_table(
+pub(super) fn revertible_point_with_table(
     txn: &mut JobTxn<'_>,
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     info: &mut TableInfo,

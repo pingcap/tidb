@@ -22,7 +22,7 @@ use tidb_planner::optimize::SqlBinding;
 use tidb_ast::Stmt;
 use tidb_driver_error::DriverError;
 
-use tidb_bindinfo::binding::{self, Binding};
+use tidb_bindinfo::binding;
 use crate::Session;
 
 use tidb_bindinfo::binding::BIND_INFO_COLUMNS;
@@ -241,7 +241,7 @@ impl Session {
         })?;
         let mut loaded = binding::SessionBindings::default();
         for row in rows {
-            if let Some(binding) = Binding::from_storage_row(&row, self.scanner_sql_mode()) {
+            if let Some(binding) = tidb_bindinfo::binding_utils::new_binding_from_storage(&row) {
                 if binding.status != binding::STATUS_DELETED {
                     loaded.create(binding);
                 }

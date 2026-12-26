@@ -81,11 +81,7 @@ impl Domain {
         if holder.is_empty() {
             return Err("cross keyspace runtime holderID must not be empty".into());
         }
-        self.validate_cross_ks(target)?;
-        let runtimes = self
-            .cross_ks_runtimes
-            .get()
-            .ok_or_else(|| "cross keyspace session factory is not initialized".to_owned())?;
+        let runtimes = self.cross_ks_runtimes(target)?;
         runtimes
             .manager
             .acquire_with_context(ctx, target, holder, |ctx, ks| (runtimes.factory)(ctx, ks))
@@ -96,11 +92,7 @@ impl Domain {
         &self,
         target: &str,
     ) -> Result<Arc<dyn tidb_kv::kv_storage::Storage>, String> {
-        self.validate_cross_ks(target)?;
-        let runtimes = self
-            .cross_ks_runtimes
-            .get()
-            .ok_or_else(|| "cross keyspace session factory is not initialized".to_owned())?;
+        let runtimes = self.cross_ks_runtimes(target)?;
         Ok(runtimes
             .manager
             .get_or_create(target, |ctx, ks| (runtimes.factory)(ctx, ks))?
@@ -112,11 +104,7 @@ impl Domain {
         &self,
         target: &str,
     ) -> Result<Arc<tidb_infoschema_issyncer::catalog_watch::InfoCache>, String> {
-        self.validate_cross_ks(target)?;
-        let runtimes = self
-            .cross_ks_runtimes
-            .get()
-            .ok_or_else(|| "cross keyspace session factory is not initialized".to_owned())?;
+        let runtimes = self.cross_ks_runtimes(target)?;
         Ok(runtimes
             .manager
             .get_or_create(target, |ctx, ks| (runtimes.factory)(ctx, ks))?
@@ -128,11 +116,7 @@ impl Domain {
         &self,
         target: &str,
     ) -> Result<Arc<dyn tidb_syssession::Pool<dyn SessionContext>>, String> {
-        self.validate_cross_ks(target)?;
-        let runtimes = self
-            .cross_ks_runtimes
-            .get()
-            .ok_or_else(|| "cross keyspace session factory is not initialized".to_owned())?;
+        let runtimes = self.cross_ks_runtimes(target)?;
         Ok(runtimes
             .manager
             .get_or_create(target, |ctx, ks| (runtimes.factory)(ctx, ks))?
@@ -151,13 +135,12 @@ impl Domain {
             .map(|runtimes| runtimes.manager.clone())
     }
 
-    /// Go `Manager.validateTargetKS` before any store/session construction.
-    fn validate_cross_ks(&self, target: &str) -> Result<(), String> {
-        if tidb_config_kerneltype::is_classic() || self.store_keyspace() == target {
-            return Err(
-                "cross keyspace is not available in classic kernel or current keyspace".into(),
-            );
-        }
-        Ok(())
+    /// The runtimes that can serve `target`: the manager's own check comes
+    /// first, as in Go, where a classic kernel has a manager too.
+    fn cross_ks_runtimes(&self, target: &str) -> Result<&CrossKsRuntimes, String> {
+        tidb_domain_crossks::cross_ks::validate_target_ks(self.store_keyspace(), target)?;
+        self.cross_ks_runtimes
+            .get()
+            .ok_or_else(|| "cross keyspace session factory is not initialized".to_owned())
     }
 }

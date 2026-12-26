@@ -287,7 +287,7 @@ impl InterestingColumnPruner<'_> {
         // re-scales the group NDVs, so the live profile gets the group NDVs
         // scaled from the TABLE row count to the plan's own row count.
         if let Some(stats) = source.base.base.stats_info().cloned() {
-            let scale_ndv = tidb_planner_cardinality::derive_stats::scale_ndv;
+            let scale_ndv = tidb_planner_cardinality::ndv::scale_ndv;
             let mut stats = stats;
             let scaled = group_ndvs
                 .iter()

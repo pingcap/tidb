@@ -310,7 +310,7 @@ fn autocommit_publishes_each_statement_and_takes_a_fresh_snapshot() {
         .execute("SELECT id, v FROM t ORDER BY id DESC")
         .unwrap();
     let source = result.source();
-    let mut chunk = source.new_chunk().expect("query owns native chunks");
+    let mut chunk = source.new_chunk();
     source.next_chunk(&mut chunk).unwrap();
     assert_eq!(
         cluster.live.load(Ordering::Acquire),
@@ -326,13 +326,13 @@ fn autocommit_publishes_each_statement_and_takes_a_fresh_snapshot() {
     source.finish().unwrap();
     assert_eq!(cluster.live.load(Ordering::Acquire), 0);
     // Go adapter_internal_test: metadata/NewChunk survive Finish; Next does not.
-    assert_eq!(source.new_chunk().unwrap().num_cols(), 2);
+    assert_eq!(source.new_chunk().num_cols(), 2);
     assert_eq!(source.next_chunk(&mut chunk).unwrap_err().code, 1317);
     source.close().unwrap();
     drop(result);
     // The same result owner closes its snapshot if the client abandons rows.
     let mut result = session.node_conn().execute("SELECT id FROM t").unwrap();
-    let mut chunk = result.source().new_chunk().unwrap();
+    let mut chunk = result.source().new_chunk();
     result.source().next_chunk(&mut chunk).unwrap();
     assert_eq!(cluster.live.load(Ordering::Acquire), 1);
     drop(result);

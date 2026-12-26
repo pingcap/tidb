@@ -477,7 +477,7 @@ impl Session {
                 SessionStmt::Execute { name, .. } => self
                     .prepared_statements
                     .get(name)
-                    .is_some_and(|prepared| self.is_pessimistic_auto_commit_dml(&prepared.statement)),
+                    .is_some_and(|prepared| self.is_pessimistic_auto_commit_dml(prepared.ast.statement())),
                 _ => false,
             },
             _ => false,
@@ -661,7 +661,7 @@ impl Session {
             if let SessionStmt::Execute { name, .. } = control.as_ref() {
                 let prepared = self.prepared_statements.get(name).ok_or_else(|| DriverError::from(
                     tidb_plannererrors::ERR_STMT_NOT_FOUND.gen_with_stack_by_args(&[])))?;
-                return self.check_txn_aborted(&prepared.statement);
+                return self.check_txn_aborted(prepared.ast.statement());
             }
         }
         if matches!(stmt, Stmt::Session(control) if matches!(&**control, SessionStmt::Commit(_) | SessionStmt::Rollback { .. })) {

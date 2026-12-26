@@ -517,6 +517,20 @@ fn a_global_binding_is_a_row_every_session_on_the_catalog_reads() {
     assert_eq!(joined(&mut peer, "show global bindings"), "");
 }
 
+/// Go `newBindingFromStorage`: a row of an old version's `using` status is an
+/// enabled binding.
+#[test]
+fn a_using_binding_is_enabled() {
+    let mut session = binding_session();
+    session
+        .run("create global binding for select * from t where a = 1 using select * from t use index(kb) where a = 1")
+        .unwrap();
+    session.run("update mysql.bind_info set status = 'using' where status = 'enabled'").unwrap();
+    let mut peer = Session::with_catalog(session.shared_catalog());
+    let status = query_text(&mut peer, "show global bindings").1.into_iter().map(|row| row[3].clone()).collect::<Vec<_>>();
+    assert_eq!(status, ["enabled"]);
+}
+
 /// A SESSION binding shadows a GLOBAL one for the session that holds it,
 /// which is Go's lookup order in `planner.optimize`.
 #[test]

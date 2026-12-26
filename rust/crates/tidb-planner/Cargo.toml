@@ -16,6 +16,7 @@ test-util = []
 workspace = true
 
 [dependencies]
+tidb-mathutil = { path = "../tidb-mathutil" }
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-go-time-layout = { path = "../tidb-go-time-layout" }
 hashbrown.workspace = true

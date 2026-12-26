@@ -608,20 +608,20 @@ pub fn selectivity(
     if mask > 0 {
         let mut min_selectivity = 1.0_f64;
         if !not_covered_constants.is_empty() || !not_covered_dnf.is_empty() || not_covered_other {
-            min_selectivity = min_selectivity.min(ctx.options.selectivity_factor);
+            min_selectivity = tidb_mathutil::math_min(min_selectivity, ctx.options.selectivity_factor);
         }
         for (_, condition) in &not_covered_str_match {
-            min_selectivity = min_selectivity.min(str_match_default_selectivity(ctx, condition, false));
+            min_selectivity = tidb_mathutil::math_min(min_selectivity, str_match_default_selectivity(ctx, condition, false));
         }
         for (_, condition) in &not_covered_negate_str_match {
-            min_selectivity = min_selectivity.min(str_match_default_selectivity(ctx, condition, true));
+            min_selectivity = tidb_mathutil::math_min(min_selectivity, str_match_default_selectivity(ctx, condition, true));
         }
         ret *= min_selectivity;
         tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_SELECTIVITY_FACTOR);
     }
 
     // Don't allow the result to be less than one row.
-    Ok(ret.max(1.0 / realtime))
+    Ok(tidb_mathutil::float_max(ret, 1.0 / realtime))
 }
 
 /// Go `isColEqCorCol`: `col = correlated` in either order.
@@ -964,10 +964,10 @@ pub fn adjust_row_count_for_appended_handle_columns(
         adjusted.est *= factor;
         // Damping should not push the estimate below 1 row unless the prefix
         // estimate is already < 1.
-        adjusted.est = adjusted.est.max(prefix_count.est.min(1.0));
+        adjusted.est = tidb_mathutil::float_max(adjusted.est, tidb_mathutil::float_min(prefix_count.est, 1.0));
         // Full independence gives the most optimistic count; the unadjusted
         // prefix estimate remains the upper bound in MaxEst.
-        adjusted.min_est = (adjusted.min_est * indep_factor).min(adjusted.est);
+        adjusted.min_est = tidb_mathutil::float_min(adjusted.min_est * indep_factor, adjusted.est);
     }
     // A point range over the declared columns plus the full handle identifies
     // at most one row, because the physical key of a non-unique index ends
@@ -979,9 +979,9 @@ pub fn adjust_row_count_for_appended_handle_columns(
     });
     if full_points {
         let point_cap = ranges.len() as f64;
-        adjusted.est = adjusted.est.min(point_cap);
-        adjusted.min_est = adjusted.min_est.min(adjusted.est);
-        adjusted.max_est = adjusted.max_est.min(point_cap);
+        adjusted.est = tidb_mathutil::float_min(adjusted.est, point_cap);
+        adjusted.min_est = tidb_mathutil::float_min(adjusted.min_est, adjusted.est);
+        adjusted.max_est = tidb_mathutil::float_min(adjusted.max_est, point_cap);
     }
     adjusted
 }
@@ -1088,7 +1088,7 @@ pub fn get_selectivity_by_filter(
                 repeat_selected += bucket.repeat;
             }
         }
-        let upper_bounds_ratio = (repeat_total as f64 / hist_total).min(1.0);
+        let upper_bounds_ratio = tidb_mathutil::float_min(repeat_total as f64 / hist_total, 1.0);
         let lower_bounds_ratio = 1.0 - upper_bounds_ratio;
         let upper_bounds_selectivity = if repeat_total > 0 {
             repeat_selected as f64 / repeat_total as f64

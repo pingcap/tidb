@@ -20,7 +20,7 @@
 
 use super::*;
 use crate::column::Column;
-use tidb_datatype::{FieldType, FieldTypeCode};
+use tidb_datatype::{Datum, FieldType, FieldTypeCode, SessionTimeZone};
 use tidb_kv::storage::MemTableStorage;
 use tidb_model::{BackfillState, ColumnInfo, GoShared, IndexColumn, IndexInfo, SchemaState};
 
@@ -62,36 +62,32 @@ impl Fixture {
         Self { table, store: MemTableStorage::new() }
     }
 
-    fn index(state: SchemaState, backfill_state: BackfillState) -> NonPublicIndex {
-        NonPublicIndex {
-            index: super::super::Index {
-                info: GoShared::new(IndexInfo {
-                    id: 1,
-                    name: tidb_ast::CiString::new("idx"),
-                    unique: true,
-                    columns: vec![IndexColumn {
-                        offset: 1,
-                        length: tidb_datatype::UNSPECIFIED_LENGTH,
-                        ..IndexColumn::default()
-                    }]
-                    .into(),
-                    state,
-                    backfill_state,
-                    ..IndexInfo::default()
-                }),
-                column_offsets: vec![1],
-                clustered_primary: false,
+    fn index(state: SchemaState, backfill_state: BackfillState) -> Index {
+        Index::new(
+            IndexInfo {
+                id: 1,
+                name: tidb_ast::CiString::new("idx"),
+                unique: true,
+                columns: vec![IndexColumn {
+                    offset: 1,
+                    length: tidb_datatype::UNSPECIFIED_LENGTH,
+                    ..IndexColumn::default()
+                }]
+                .into(),
+                state,
+                backfill_state,
+                ..IndexInfo::default()
             },
-            state,
-            backfill_state,
-        }
+            vec![1],
+        )
     }
 
-    fn create(&self, index: &NonPublicIndex, value: i64, handle: i64) -> Duplicate {
+    fn create(&self, index: &Index, value: i64, handle: i64) -> Duplicate {
         let zone = SessionTimeZone::utc();
-        let written = self.table.create_nonpublic_index_entries(
+        let written = self.table.create_index_entries(
             &self.store,
             index,
+            IndexState::of(index),
             &[Datum::Int(handle), Datum::Int(value)],
             &TableHandle::Int(handle),
             TABLE_ID,
@@ -100,11 +96,12 @@ impl Fixture {
             false,
             false,
             false,
+            false,
         );
         match written {
             Ok(()) => None,
             Err(KvTableError::Mysql(error)) if error.equal(&tidb_kv::kv_errors::ERR_KEY_EXISTS) => {
-                let (key, version) = index.check_key(self.normal_key(value)).unwrap();
+                let (key, version) = IndexState::of(index).check_key(self.normal_key(value)).unwrap();
                 let owner = self.table.fetch_duplicated_handle(&self.store, &key, version).unwrap();
                 Some(int_handle(&owner.expect("the duplicate's owner")))
             }
@@ -112,11 +109,12 @@ impl Fixture {
         }
     }
 
-    fn delete(&self, index: &NonPublicIndex, value: i64, handle: i64) {
+    fn delete(&self, index: &Index, value: i64, handle: i64) {
         self.table
-            .remove_nonpublic_index_entries(
+            .remove_index_entries(
                 &self.store,
                 index,
+                IndexState::of(index),
                 &[Datum::Int(handle), Datum::Int(value)],
                 &TableHandle::Int(handle),
                 TABLE_ID,
@@ -130,7 +128,7 @@ impl Fixture {
         let index = Self::index(SchemaState::WRITE_REORGANIZATION, BackfillState::MERGING);
         self.table
             .index_keys_for_row(
-                &index.index,
+                &index,
                 &[Datum::Int(0), Datum::Int(value)],
                 &TableHandle::Int(0),
                 TABLE_ID,
@@ -167,19 +165,19 @@ impl Fixture {
     }
 }
 
-fn inapplicable() -> NonPublicIndex {
+fn inapplicable() -> Index {
     Fixture::index(SchemaState::WRITE_REORGANIZATION, BackfillState::INAPPLICABLE)
 }
 
-fn running() -> NonPublicIndex {
+fn running() -> Index {
     Fixture::index(SchemaState::WRITE_REORGANIZATION, BackfillState::RUNNING)
 }
 
-fn merging() -> NonPublicIndex {
+fn merging() -> Index {
     Fixture::index(SchemaState::WRITE_REORGANIZATION, BackfillState::MERGING)
 }
 
-fn delete_only() -> NonPublicIndex {
+fn delete_only() -> Index {
     Fixture::index(SchemaState::DELETE_ONLY, BackfillState::RUNNING)
 }
 
@@ -337,7 +335,7 @@ fn test_unique_index_merge_delete_marker_same_handle() {
 fn test_prefetch_unique_indices_with_retained_temp_puts() {
     let mut t = Fixture::new();
     let index = merging();
-    t.table.add_nonpublic_index(index.index.clone(), index.state, index.backfill_state);
+    t.table.add_nonpublic_index(index.clone());
     let rows: Vec<[Datum; 2]> = (0..4).map(|i| [Datum::Int(100 + i), Datum::Int(i)]).collect();
     for i in 0..4 {
         assert_eq!(t.create(&index, i, i + 1), None);

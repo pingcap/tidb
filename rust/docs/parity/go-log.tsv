@@ -576,7 +576,6 @@ pkg/expression	util.go	Warn	eval deferred expr failed
 pkg/expression	util.go	Warn	get param failed
 pkg/expression	util.go	Warn	not a constant expression
 pkg/format/textrow	result_encoder.go	Debug	encode error
-pkg/format/textrow	result_encoder.go	Warn	unknown charset ID
 pkg/importsdk	file_scanner.go	Warn	skipping table due to invalid files
 pkg/importsdk	file_scanner.go	Warn	skipping table during size estimation
 pkg/importsdk	file_scanner.go	Warn	table has no data files

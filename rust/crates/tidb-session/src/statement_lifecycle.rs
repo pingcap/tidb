@@ -434,11 +434,6 @@ impl StatementLifecycle<'_> {
         )
     }
 
-    /// Go `decideTxnMode` for an autocommit DML's implicit transaction.
-    pub fn autocommit_write_is_pessimistic(&self, retrying: bool) -> bool {
-        autocommit_dml_is_pessimistic(self.session, retrying)
-    }
-
     /// Installs (or, with `false`, clears) an autocommit statement's
     /// pessimistic mode: Go `TxnCtx.IsPessimistic`, and the session lock wait
     /// its locking point reads take (`getLockWaitTime`).
@@ -994,26 +989,6 @@ impl StatementLifecycle<'_> {
     }
 }
 
-/// Go `decideTxnMode` for an autocommit DML's implicit transaction:
-/// pessimistic under `pessimistic-auto-commit` (bulk DML excepted), or for a
-/// retry.
-pub fn autocommit_dml_is_pessimistic(session: &Session, retrying: bool) -> bool {
-    let vars = session.vars();
-    crate::txn_mode::decide_txn_mode(
-        crate::txn_mode::StatementTxnModeInputs {
-            txn_mode_var: vars.txn_mode().as_str(),
-            retrying,
-            autocommit: true,
-            pessimistic_auto_commit: tidb_config::config_tree::config::get_global_config()
-                .pessimistic_txn
-                .pessimistic_auto_commit
-                .load(),
-            is_dml: !vars.bulk_dml_enabled(),
-        },
-    )
-    .is_pessimistic()
-}
-
 /// The slot every table of a session reads through.
 pub type SnapshotSlot = Arc<SwappableSnapshot>;
 
@@ -1163,7 +1138,7 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
     }
 
     fn decide_autocommit_pessimistic(&self, retrying: bool) -> bool {
-        StatementLifecycle::autocommit_write_is_pessimistic(self, retrying)
+        retrying || self.session.statement_is_pessimistic()
     }
 
     fn begin_autocommit_locks(&mut self, pessimistic: bool) {

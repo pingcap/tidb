@@ -139,6 +139,54 @@ where
     result
 }
 
+/// Go's builtin `max` over two floats: NaN if either operand is NaN, and
+/// `+0` over `-0`. Rust's `f64::max` drops a NaN.
+#[inline]
+#[must_use]
+pub fn float_max(x: f64, y: f64) -> f64 {
+    if x.is_nan() || y.is_nan() {
+        return f64::NAN;
+    }
+    if x == 0.0 && y == 0.0 {
+        return if x.is_sign_negative() { y } else { x };
+    }
+    if x > y { x } else { y }
+}
+
+/// Go's builtin `min` over two floats: NaN if either operand is NaN, and
+/// `-0` under `+0`.
+#[inline]
+#[must_use]
+pub fn float_min(x: f64, y: f64) -> f64 {
+    if x.is_nan() || y.is_nan() {
+        return f64::NAN;
+    }
+    if x == 0.0 && y == 0.0 {
+        return if x.is_sign_negative() { x } else { y };
+    }
+    if x < y { x } else { y }
+}
+
+/// Go `math.Max`: the builtin's answer, except that `+Inf` wins over NaN.
+#[inline]
+#[must_use]
+pub fn math_max(x: f64, y: f64) -> f64 {
+    if x == f64::INFINITY || y == f64::INFINITY {
+        return f64::INFINITY;
+    }
+    float_max(x, y)
+}
+
+/// Go `math.Min`: the builtin's answer, except that `-Inf` wins over NaN.
+#[inline]
+#[must_use]
+pub fn math_min(x: f64, y: f64) -> f64 {
+    if x == f64::NEG_INFINITY || y == f64::NEG_INFINITY {
+        return f64::NEG_INFINITY;
+    }
+    float_min(x, y)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,5 +277,28 @@ mod tests {
         let empty = divide_2_batches(-3, 4);
         assert!(empty.is_empty());
         assert_eq!(empty.capacity(), 4);
+    }
+
+    /// Go 1.26 `math.Max(math.Inf(1), math.NaN())` is `+Inf` where the builtin
+    /// `max` is NaN; both take `+0` over `-0`. `min` mirrors them.
+    #[test]
+    fn float_extremes_follow_go() {
+        use super::{float_max, float_min, math_max, math_min};
+        let (inf, nan) = (f64::INFINITY, f64::NAN);
+        for (x, y) in [(1.0, nan), (nan, 1.0), (nan, nan)] {
+            for f in [float_max, float_min, math_max, math_min] {
+                assert!(f(x, y).is_nan());
+            }
+        }
+        for (x, y) in [(inf, nan), (nan, inf)] {
+            assert!(float_max(x, y).is_nan() && float_min(-x, -y).is_nan());
+            assert_eq!((math_max(x, y), math_min(-x, -y)), (inf, -inf));
+        }
+        for (x, y) in [(0.0, -0.0), (-0.0, 0.0)] {
+            for (max, min) in [(float_max as fn(f64, f64) -> f64, float_min as fn(f64, f64) -> f64), (math_max, math_min)] {
+                assert!(max(x, y).is_sign_positive() && min(x, y).is_sign_negative());
+            }
+        }
+        assert_eq!((float_max(1.0, 2.0), float_min(1.0, 2.0)), (2.0, 1.0));
     }
 }

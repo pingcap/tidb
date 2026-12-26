@@ -497,9 +497,7 @@ pub(super) fn on_reorganize_partition(
                     .foreign_keys
                     .iter_deref()
                     .any(|fk| fk.read().version >= tidb_model::table::FK_VERSION1)
-                    || !crate::foreign_key_build::get_table_referred_foreign_keys(
-                        catalog,
-                        &schema,
+                    || !catalog.get_table_referred_foreign_keys(&schema,
                         info.name.lowercase(),
                     )
                     .is_empty())

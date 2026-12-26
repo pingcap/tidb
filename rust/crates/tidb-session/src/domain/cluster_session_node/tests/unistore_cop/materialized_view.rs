@@ -45,8 +45,6 @@ fn answer(session: &mut Session, sql: &str) -> String {
         Err(error) => return format!("ERR {} {}", error.code, error.message),
     };
     let source = result.source();
-    // An OK packet's statement has no result columns.
-    let is_query = !source.field_types().is_empty();
     let mut rows = Vec::new();
     loop {
         match source.next_batch(8) {
@@ -55,9 +53,11 @@ fn answer(session: &mut Session, sql: &str) -> String {
             Err(error) => return format!("ERR {} {}", error.code, error.message),
         }
     }
+    // A statement the wire answers with an OK packet.
+    let is_write = source.fields().expect("fields").iter().any(|field| field.name.as_str() == "affected_rows");
     source.finish().expect("finish");
     source.close().expect("close");
-    if !is_query {
+    if is_write {
         return "OK".to_owned();
     }
     let nulls: Vec<Vec<bool>> = rows.iter().map(|row| row.iter().map(Datum::is_null).collect()).collect();

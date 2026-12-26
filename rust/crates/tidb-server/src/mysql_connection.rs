@@ -41,9 +41,6 @@ use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 
 use crate::auth_exchange::AuthSwitchRequest;
 use crate::configured_user_store::{AuthenticatedIdentity, AuthenticationFailure, ConfiguredUserStore};
-use crate::connection_resultset::{
-    write_connection_binary_result_set_to_sink, write_connection_result_set_to_sink,
-};
 use crate::connection_writers::{
     access_denied_message, account_locked_message, prepared_parameter_column,
     write_affected_rows_ok_with_info, write_malformed_packet,
@@ -61,7 +58,7 @@ use crate::handshake::{
 };
 use crate::mysql_tls::{ClientStream, MysqlServerTls};
 use crate::native_password::new_auth_salt;
-use crate::resultset_writer::ResultSetSink;
+use crate::resultset_writer::{write_result_set, ResultSetSink};
 use crate::secure_transport::TransportKind;
 use tidb_ast::{DmlStmt, Stmt};
 
@@ -112,7 +109,7 @@ fn open_prepared_cursor<O: ConnectionPacketOutput + ?Sized>(
         info,
         result_encoder,
     );
-    write_execute_result_with_cursor(cursor.columns(), options, output, framing)?;
+    write_execute_result_with_cursor(cursor.columns(), &options, output)?;
     Ok(CursorResultSet::Eager(cursor))
 }
 
@@ -138,7 +135,7 @@ fn open_lazy_cursor<O: ConnectionPacketOutput + ?Sized>(
         warnings,
         result_encoder,
     );
-    write_execute_result_with_cursor(cursor.columns(), options, output, framing)?;
+    write_execute_result_with_cursor(cursor.columns(), &options, output)?;
     Ok(CursorResultSet::Lazy(cursor))
 }
 
@@ -146,31 +143,22 @@ fn open_lazy_cursor<O: ConnectionPacketOutput + ?Sized>(
 /// cursor: the column info and an EOF advertising the open cursor.
 fn write_execute_result_with_cursor<O: ConnectionPacketOutput + ?Sized>(
     columns: &[tidb_server_internal_column::ColumnInfo],
-    options: crate::resultset::ResultSetOptions,
+    options: &crate::resultset::ResultSetOptions,
     output: &mut O,
-    framing: WireFraming,
 ) -> Result<(), PreparedCursorOpenError> {
-    let mut stream =
-        crate::prepared_statement::BinaryResultSetStream::new(columns.to_vec(), options.clone())
-            .map_err(|error| {
-                PreparedCursorOpenError::Query(SqlQueryError::unknown(error.to_string()))
-            })?;
-    let metadata = stream.metadata_packets().map_err(|error| {
-        PreparedCursorOpenError::Query(SqlQueryError::unknown(error.to_string()))
-    })?;
-    let mut sequence = 1;
-    for packet in metadata {
-        write_packet_to(output, sequence, &packet).map_err(PreparedCursorOpenError::Transport)?;
-        sequence = sequence.wrapping_add(1);
-    }
-    // Legacy metadata framing already includes its EOF. Under
-    // CLIENT_DEPRECATE_EOF the stream intentionally omits it, so cursor
-    // execute supplies the one OK-as-EOF terminator that advertises the open
-    // cursor without sending a row.
-    if framing.deprecate_eof {
-        write_eof_or_ok(output, sequence, options).map_err(PreparedCursorOpenError::Transport)?;
-    }
-    Ok(())
+    let mut sequence = 1_u8;
+    crate::resultset_writer::write_column_info(
+        columns,
+        &options.result_encoder,
+        &mut Vec::new(),
+        |payload| {
+            write_packet_to(output, sequence, payload)?;
+            sequence = sequence.wrapping_add(1);
+            Ok(())
+        },
+    )
+    .map_err(PreparedCursorOpenError::Transport)?;
+    write_eof_or_ok(output, sequence, options).map_err(PreparedCursorOpenError::Transport)
 }
 
 
@@ -234,7 +222,6 @@ const ER_MUST_CHANGE_PASSWORD_LOGIN: u16 = 1862;
 pub(crate) const ER_UNKNOWN_ERROR: u16 = 1105;
 const ER_WRONG_ARGUMENTS: u16 = 1210;
 pub(crate) const ER_UNKNOWN_STMT_HANDLER: u16 = 1243;
-pub(crate) const RESULT_BATCH_SIZE: usize = 128;
 
 /// Go `clientConn.dispatch`'s default arm (`pkg/server/conn.go:1592-1593`)
 /// for a command byte with no owner. This is deliberately distinct from
@@ -1302,7 +1289,7 @@ fn handle_field_list<S: QuerySession, O: ConnectionPacketOutput + ?Sized>(
         column.dump_with_default(&mut packet, &encoder);
         sequence = output.write_packet(sequence, &packet)?;
     }
-    write_eof_or_ok(output, sequence, framing.result_set(engine.wire_status(), engine.warning_count(), encoder))?;
+    write_eof_or_ok(output, sequence, &framing.result_set(engine.wire_status(), engine.warning_count(), encoder))?;
     Ok(())
 }
 
@@ -2859,8 +2846,7 @@ fn run_connection_commands<S: QuerySession>(
         // An unregistered name falls back to Go's unset state, which is what
         // `initResultEncoder` does when the read fails.
         let result_charset = engine.result_charset();
-        let result_encoder =
-            ResultEncoder::new(result_charset.as_ref()).unwrap_or_else(|_| ResultEncoder::null());
+        let result_encoder = ResultEncoder::new(result_charset.as_ref());
         let mut command_metrics = crate::query_metrics::CommandMetrics::start(
             payload.first().copied().unwrap_or(0),
             engine.metrics_resource_group(),
@@ -3356,11 +3342,11 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                 result_encoder,
                             );
                             let mut sink = TcpResultSetSink::new(output, sequence);
-                            let written = write_connection_result_set_to_sink(
+                            let written = write_result_set(
                                 result.source(),
                                 &mut sink,
                                 statement_options,
-                                RESULT_BATCH_SIZE,
+                                false,
                             );
                             (written, sink.next_sequence())
                         };
@@ -3378,7 +3364,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                 let error = match stmt_retry_after_error(
                                     engine,
                                     SqlQueryError::from(error.cause),
-                                    error.retryable && !error.bytes_escaped,
+                                    error.retryable,
                                     retried,
                                 ) {
                                     StmtRetry::Retry => {
@@ -3745,11 +3731,11 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                     result_encoder,
                                 );
                                 let mut sink = TcpResultSetSink::new(output, 1);
-                                let written = write_connection_binary_result_set_to_sink(
+                                let written = write_result_set(
                                     result.source(),
                                     &mut sink,
                                     statement_options,
-                                    RESULT_BATCH_SIZE,
+                                    true,
                                 );
                                 (written, sink.next_sequence())
                             };
@@ -3766,7 +3752,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                     unanswered = Some((
                                         SqlQueryError::from(error.cause),
                                         false,
-                                        error.retryable && !error.bytes_escaped,
+                                        error.retryable,
                                     ));
                                 }
                             }
@@ -3993,7 +3979,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                             session.current_database().to_owned()
                         })
                         .unwrap_or_default();
-                    let result_columns = crate::column_convert::convert_column_infos(statement.result_fields());
+                    let result_columns = crate::column_convert::convert_column_infos(statement.result_fields().to_vec());
                     let parameter_count = statement.parameter_count();
                     let statement_id = match prepared.insert(statement) {
                         Ok(statement_id) => statement_id,
@@ -4190,16 +4176,6 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                 protocol_41,
                             )?;
                         }
-                        Err(CursorFetchError::Protocol { message, sequence }) => {
-                            write_error(
-                                output,
-                                sequence,
-                                ER_UNKNOWN_ERROR,
-                                *b"HY000",
-                                message,
-                                protocol_41,
-                            )?;
-                        }
                         Err(CursorFetchError::Transport(error)) => return Err(error),
                     }
                 }
@@ -4255,7 +4231,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                     write_eof_or_ok(
                         output,
                         1,
-                        framing.result_set(
+                        &framing.result_set(
                             engine.wire_status(),
                             engine.warning_count(),
                             result_encoder,

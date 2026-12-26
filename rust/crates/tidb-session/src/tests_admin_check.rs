@@ -1275,3 +1275,35 @@ fn test_fast_admin_check_propagate_session_vars_to_sys_session() {
     assert_check_passes(&mut session, "admin check table t");
     assert_eq!(seen.lock().unwrap().take().expect("failpoint callback not triggered"), expected);
 }
+
+/// Go `distsql.SetEncodeType`: the index an ADMIN statement reads comes back
+/// as the session's `tidb_enable_chunk_rpc` says, as every other read's rows.
+#[test]
+fn admin_index_reads_follow_the_chunk_rpc_switch() {
+    use tidb_proto::tipb;
+    let mut session = Session::new();
+    session.run("create table t (id int primary key, k int, key ik (k))").unwrap();
+    session.run("insert into t values (1, 1), (2, 2)").unwrap();
+    for (switch, encoding) in [(0, tipb::EncodeType::TypeDefault), (1, tipb::EncodeType::TypeChunk)] {
+        session.run(&format!("set tidb_enable_chunk_rpc = {switch}")).unwrap();
+        for sql in ["admin recover index t ik", "admin cleanup index t ik", "admin check index t ik (0, 10)"] {
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sent = std::sync::Arc::clone(&seen);
+            session.set_store_send_hook(Some(std::sync::Arc::new(move |request| {
+                let Some(request) = request.as_any().downcast_ref::<tikv_client::proto::coprocessor::Request>() else {
+                    return;
+                };
+                let internal = request.context.as_ref().is_some_and(|context| context.request_source.starts_with("internal"));
+                if !internal {
+                    let dag: tipb::DagRequest = prost::Message::decode(&request.data[..]).unwrap();
+                    sent.lock().unwrap().push(dag.encode_type());
+                }
+            })));
+            session.run(sql).unwrap();
+            session.set_store_send_hook(None);
+            let seen = seen.lock().unwrap();
+            assert!(!seen.is_empty(), "{sql}");
+            assert!(seen.iter().all(|sent| *sent == encoding), "{sql}: {seen:?}");
+        }
+    }
+}

@@ -1595,7 +1595,7 @@ pub fn convert_point_in_place(
         // local DST-gap times.
         if new_tp.code() == FieldTypeCode::Timestamp && !t.is_zero() {
             if let Err(error) = t.go_time(&chrono::Utc) {
-                *skip_plan_cache_reason = Some(format!("{error} when converting {:?}", p.value));
+                *skip_plan_cache_reason = Some(format!("{error} when converting {}", p.value.string()));
                 return Err(PointBuilderError::InvalidTimestampRange);
             }
         }
@@ -1616,7 +1616,7 @@ pub fn convert_point_in_place(
             Some(error) => {
                 // skip plan cache in this case for safety.
                 *skip_plan_cache_reason =
-                    Some(format!("{} when converting {:?}", error.message(), p.value));
+                    Some(format!("{error} when converting {}", p.value.string()));
                 let is = |proto: &tidb_terror::TerrorError| proto.equal(Some(&error));
                 if (new_tp.code() == FieldTypeCode::Year
                     && is(&tidb_datatype::types_errors::ERR_WARN_DATA_OUT_OF_RANGE))
@@ -1670,7 +1670,7 @@ pub fn convert_point_in_place(
             }
         },
         Err(error) => {
-            *skip_plan_cache_reason = Some(format!("{error} when converting {:?}", p.value));
+            *skip_plan_cache_reason = Some(format!("{error} when converting {}", p.value.string()));
             match error {
                 // Go issue #28424: a DATE[TIME] point outside TIMESTAMP's
                 // range (or an impossible date) cannot match a point select,

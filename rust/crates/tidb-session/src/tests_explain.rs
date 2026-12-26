@@ -11635,6 +11635,11 @@ fn explain_of_alter_table_follows_go() {
     let columns = |session: &mut Session| row_text(session.run("SHOW COLUMNS FROM t")).len();
     assert!(row_text(session.run("EXPLAIN ALTER TABLE t ADD COLUMN c INT")).is_empty());
     assert_eq!(row_text(session.run("EXPLAIN FORMAT = 'hint' ALTER TABLE t ADD COLUMN c INT")), vec![vec![""]]);
+    for (format, column) in [("hint", "hint"), ("binary", "binary plan"), ("tidb_json", "TiDB_JSON"), ("dot", "dot contents")] {
+        let sql = format!("EXPLAIN FORMAT = '{format}' ALTER TABLE t ADD COLUMN c INT");
+        let Ok(StmtOutput::Rows { columns, .. }) = session.run_with_columns(&sql) else { panic!("{sql}") };
+        assert_eq!(columns.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), [column], "{sql}");
+    }
     assert_eq!(row_text(session.run("EXPLAIN FORMAT = 'tidb_json' ALTER TABLE t ADD COLUMN c INT")), vec![vec!["null\n"]]);
     assert_eq!(columns(&mut session), 1, "plain EXPLAIN runs nothing");
     assert!(row_text(session.run("EXPLAIN ANALYZE ALTER TABLE t ADD COLUMN b INT")).is_empty());
@@ -12264,4 +12269,95 @@ fn ifnull_of_not_null_column_is_the_column() {
             ["  └─TableFullScan", "10000.00", "cop[tikv]", "table:t", "keep order:false, stats:pseudo"],
         ]
     );
+}
+
+/// Go's `estRows` on a table without statistics: every condition's estimate
+/// is a pseudo one, and `Selectivity` combines them.
+#[test]
+fn unanalyzed_predicates_estimate_rows_as_go() {
+    let mut session = Session::new();
+    session.run("create table pseudo_est (a int, b int, c varchar(32), d int unique, e int, f int)").unwrap();
+    // Past 63 conditions `pseudoSelectivity` answers.
+    let many = (100..164).map(|k| format!("a != {k}")).collect::<Vec<_>>().join(" and ");
+    let (many_unique, many_range) = (format!("{many} and d = 7"), format!("{many} and b > 3"));
+    for (predicate, rows) in [
+        ("a = 1", "10.00"),
+        // Never below one row.
+        ("a = 1 and b = 2", "1.00"),
+        ("a = 1 and b = 2 and e = 3", "1.00"),
+        ("a in (1,2,3)", "30.00"),
+        ("a in (1,2,3) and b in (4,5)", "1.00"),
+        ("a > 1", "3333.33"),
+        ("a > 1 and b > 2", "1111.11"),
+        ("a between 1 and 5", "250.00"),
+        ("a between 1 and 5 and b between 2 and 9", "6.25"),
+        ("c like 'a%'", "250.00"),
+        ("a = 1 and c like 'a%'", "1.00"),
+        ("c like '%a%'", "8000.00"),
+        ("c not like '%a%'", "2000.00"),
+        // The default is charged once for all conditions left.
+        ("c like '%a%' and c like '%b%'", "8000.00"),
+        ("a = 1 and c like '%a%'", "8.00"),
+        ("a + b > 1", "8000.00"),
+        ("a = 1 or b = 2", "19.99"),
+        (many.as_str(), "8000.00"),
+        (many_unique.as_str(), "1.00"),
+        (many_range.as_str(), "3333.33"),
+    ] {
+        let plan = row_text(session.run(&format!("explain format = 'brief' select * from pseudo_est where {predicate}")));
+        assert_eq!(plan[0][1], rows, "{predicate}: {plan:?}");
+    }
+    // `GetStrMatchDefaultSelectivity` / `GetNegateStrMatchDefaultSelectivity`:
+    // 0.8 is both sides' value, any other one is negated.
+    for (setting, like, not_like) in [("0.8", "8000.00", "8000.00"), ("0.25", "2500.00", "7500.00")] {
+        session.run(&format!("set tidb_default_string_match_selectivity = {setting}")).unwrap();
+        for (operator, rows) in [("like", like), ("not like", not_like)] {
+            let plan = row_text(session.run(&format!("explain format = 'brief' select * from pseudo_est where c {operator} '%a%'")));
+            assert_eq!(plan[0][1], rows, "{setting} {operator}: {plan:?}");
+        }
+    }
+}
+
+/// Go `GetTableReferredForeignKeys` answers by child schema, child table and
+/// key name in both information schemas, so a parent's write runs its foreign
+/// keys in that order, whatever order the child declares them in.
+#[test]
+fn a_parents_foreign_keys_run_by_name_in_both_schemas() {
+    for cache_size in ["0", "536870912"] {
+        let mut session = Session::new();
+        session.run(&format!("set global tidb_schema_cache_size = {cache_size}")).unwrap();
+        session.run("create table fk_parent (id int primary key)").unwrap();
+        session
+            .run("create table fk_child (x int, y int, constraint z_fk foreign key (x) references fk_parent (id) on delete cascade, constraint a_fk foreign key (y) references fk_parent (id) on delete cascade)")
+            .unwrap();
+        let plan = row_text(session.run("explain format = 'brief' delete from fk_parent where id = 1"));
+        let keys: Vec<_> = plan
+            .iter()
+            .filter_map(|row| row[4].split("foreign_key:").nth(1)?.split(',').next().map(str::to_owned))
+            .collect();
+        assert_eq!(keys, ["a_fk", "z_fk"], "tidb_schema_cache_size {cache_size}: {plan:?}");
+    }
+}
+
+/// Go `dealWithPossibleHybridType`: a constant an ENUM column of the outer
+/// side equals takes that column's place in the ON condition.
+#[test]
+fn an_enum_constant_of_the_outer_side_reaches_the_join_condition() {
+    let mut session = Session::new();
+    for sql in [
+        "create table en (e enum('a','b','c'), k int, key (e))",
+        "create table en2 (e enum('a','b','c'), k int)",
+    ] {
+        session.run(sql).unwrap();
+    }
+    for (on, filter) in [("en.e = en2.e", "eq(test.en2.e, \"b\")"), ("en.e < en2.e", "lt(\"b\", test.en2.e)")] {
+        let plan = crate::tests_support::query_text(
+            &mut session,
+            &format!("explain format = 'brief' select * from en left join en2 on {on} where en.e = 'b'"),
+        )
+        .1;
+        let selection: Vec<_> = plan.iter().filter(|row| row[0].contains("Selection")).collect();
+        assert_eq!(selection.len(), 1, "{plan:?}");
+        assert_eq!(selection[0][4], filter, "{plan:?}");
+    }
 }

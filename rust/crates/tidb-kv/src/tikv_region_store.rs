@@ -425,13 +425,12 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
         ttl: std::time::Duration,
     ) -> Result<(), String> {
         let pd = self.store.store().pd_client();
-        let ttl_seconds = i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX);
         self.block_on(tikv_client::PdClient::set_keyspace_gc_barrier(
             pd,
             keyspace_id,
             barrier_id,
             barrier_ts,
-            ttl_seconds,
+            ttl,
         ))
         .map(|_| ())
         .map_err(|error| error.to_string())

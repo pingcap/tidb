@@ -5,6 +5,8 @@
 
 #![allow(missing_docs)]
 
+use crate::result_rows::bigint;
+use tidb_chunk::chunk::Chunk;
 use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -14,7 +16,7 @@ use tidb_goruntime::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use sha1::{Digest, Sha1};
-use tidb_datatype::{Datum, FieldTypeCode};
+use tidb_datatype::FieldTypeCode;
 use tidb_protocol::PacketReader;
 use tidb_protocol::PacketWriter;
 use tidb_server::command::COM_PING;
@@ -230,10 +232,16 @@ struct BlockingResultSet {
 }
 
 impl ResultSetSource for BlockingResultSet {
-    fn next_batch(
-        &mut self,
-        _max_rows: usize,
-    ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
+    fn new_chunk(&self) -> Chunk {
+        Chunk::new(self.field_types(), 8, 8)
+    }
+
+    fn field_types(&self) -> &[tidb_datatype::FieldType] {
+        bigint()
+    }
+
+    fn next_chunk(&mut self, chunk: &mut Chunk) -> Result<(), tidb_terror::MysqlError> {
+        let _ = chunk;
         self.state.entered.store(true, Ordering::Release);
         let mut cancelled = self.state.cancelled.lock().unwrap();
         while !*cancelled {

@@ -499,7 +499,7 @@ fn fraction_of_base_points_inner(
     let Ok(matched) = base_row_count(ctx, coll, base, base_type, &matched_ranges) else {
         return -1.0;
     };
-    (matched / total).min(1.0)
+    tidb_mathutil::float_min(matched / total, 1.0)
 }
 
 /// Go's dedup key in `fractionOfBasePoints`: the value's kind and text, the

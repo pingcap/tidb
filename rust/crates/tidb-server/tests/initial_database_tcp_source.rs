@@ -33,6 +33,8 @@
 
 #![allow(missing_docs)]
 
+use crate::result_rows::{bigint, fill};
+use tidb_chunk::chunk::Chunk;
 use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
 use std::collections::HashSet;
 use std::net::{TcpListener, TcpStream};
@@ -66,15 +68,18 @@ struct Rows {
 }
 
 impl ResultSetSource for Rows {
-    fn next_batch(
-        &mut self,
-        _max_rows: usize,
-    ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
-        if self.sent {
-            return Ok(Vec::new());
-        }
-        self.sent = true;
-        Ok(vec![vec![Datum::Int(7)]])
+    fn new_chunk(&self) -> Chunk {
+        Chunk::new(self.field_types(), 8, 8)
+    }
+
+    fn field_types(&self) -> &[tidb_datatype::FieldType] {
+        bigint()
+    }
+
+    fn next_chunk(&mut self, chunk: &mut Chunk) -> Result<(), tidb_terror::MysqlError> {
+        let row = (!std::mem::replace(&mut self.sent, true)).then(|| vec![Datum::Int(7)]);
+        fill(chunk, row);
+        Ok(())
     }
 
     fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {

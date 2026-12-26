@@ -86,18 +86,15 @@ impl CheckIndexRangeExec {
             )
             .map_err(ExecError::Mysql)?;
         }
-        // Go `distsql.SetEncodeType`.
-        let (encode_type, chunk_memory_layout) = crate::dag_request::encode_type_pb(tidb_distsql::EncodeType::Chunk);
-        let dag = tipb::DagRequest {
+        let mut dag = tipb::DagRequest {
             time_zone_name: Some(time_zone_name),
             time_zone_offset: Some(time_zone_offset),
             flags: Some(statement.push_down_flags),
             output_offsets,
             executors: vec![exec_pb],
-            encode_type: Some(encode_type as i32),
-            chunk_memory_layout,
             ..tipb::DagRequest::default()
         };
+        crate::builder_utils::set_encode_type(&self.ctx, &mut dag);
         PreparedTableReadDag::new(&dag).map_err(|error| ExecError::Internal(error.into()))
     }
 

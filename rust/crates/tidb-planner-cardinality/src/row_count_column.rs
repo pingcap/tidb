@@ -55,23 +55,6 @@ fn clamp_value(value: f64, lower: f64, upper: f64) -> f64 {
     }
 }
 
-// Go's built-in min propagates NaN and preserves a deterministic signed-zero
-// result. Keep this helper local so primitive f64::min cannot silently
-// alter the source arithmetic.
-fn go_min(left: f64, right: f64) -> f64 {
-    if left.is_nan() || right.is_nan() {
-        return f64::NAN;
-    }
-    if left == 0.0 && left == right {
-        return if left.is_sign_negative() { left } else { right };
-    }
-    if left < right {
-        left
-    } else {
-        right
-    }
-}
-
 /// Combines per-column estimates when an index has no histogram but column
 /// statistics are available.
 ///
@@ -114,7 +97,7 @@ pub fn pseudo_row_count_with_partial_stats(
         for count in &range.column_row_counts {
             let temp_selectivity = *count / table_row_count;
             selectivity *= temp_selectivity;
-            correlated_selectivity = go_min(correlated_selectivity, temp_selectivity);
+            correlated_selectivity = tidb_mathutil::float_min(correlated_selectivity, temp_selectivity);
         }
         total_count += selectivity * table_row_count;
         max_count += correlated_selectivity * table_row_count;
@@ -124,6 +107,6 @@ pub fn pseudo_row_count_with_partial_stats(
     // skew allowance.
     PartialStatsRowCount {
         total_count,
-        max_count: go_min(max_count, table_row_count),
+        max_count: tidb_mathutil::float_min(max_count, table_row_count),
     }
 }

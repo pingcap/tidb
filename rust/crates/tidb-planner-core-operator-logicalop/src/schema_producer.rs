@@ -230,7 +230,7 @@ pub fn expression_lists_equal(left: &[Expression], right: &[Expression]) -> bool
 }
 
 /// Go `Column.Hash64` as the schema hash consumes it: the identity triple.
-fn hash_column(hasher: &mut impl Hasher, column: &Column) {
+pub(crate) fn hash_column(hasher: &mut impl Hasher, column: &Column) {
     hasher.hash_int64(column.id);
     hasher.hash_int64(column.unique_id);
     hasher.hash_int64(column.index);

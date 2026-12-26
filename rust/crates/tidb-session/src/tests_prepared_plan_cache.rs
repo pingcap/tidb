@@ -3782,3 +3782,42 @@ fn a_prepared_statement_does_not_inherit_the_tables_of_the_ones_before_it() {
     assert!(session.bind_cached_prepared(&plan, &[Datum::Int(1)]).unwrap().cache_hit());
     session.run("ROLLBACK").unwrap();
 }
+
+/// The reasons Go's planner gives (`EvaluateExprWithNull`,
+/// `SplitCorColAccessCondFromFilters`, `convertPointInPlace`) for a plan that
+/// holds for this execution's parameters only.
+#[test]
+fn a_plan_chosen_by_a_parameters_value_names_why_it_is_not_cached() {
+    let mut session = Session::new();
+    for sql in [
+        "create table t1 (a int primary key, b int)",
+        "create table t2 (a int, b int, key (b))",
+        "create table r (d decimal(4,2), f float, ts timestamp, key (d), key (f), key (ts))",
+        "insert into t1 values (1, 1), (2, 2)",
+        "insert into t2 values (2, 2)",
+        "set tidb_enable_prepared_plan_cache = 1",
+    ] {
+        session.run(sql).unwrap();
+    }
+    for (query, value, reason) in [
+        // Pulled above the join, this aggregate reads NULL for a row without
+        // a match; `if(0, a, 1)` would answer 1 there.
+        ("select t1.a, (select sum(if(?, t2.a, 1)) from t2 where t2.b = t1.b) from t1", "1", "if(1, test.t2.a, 1) affects null check"),
+        ("select t1.a, (select sum(if(?, t2.a, 1)) from t2 where t2.b = t1.b) from t1", "0", "if(0, test.t2.a, 1) affects null check"),
+        ("select t1.a, x.c from t1 left join lateral (select t2.a + ? c from t2 where t2.b = t1.b) x on true", "1", "plus(test.t2.a, 1) affects null check"),
+        ("select t1.a, (select t2.a + ? from t2 where t2.b = t1.b limit 1) from t1", "1", "Correlated subquery is not cached currently"),
+        ("select * from r use index (d) where d = ?", "1000", "[types:1690]DECIMAL value is out of range in '(4, 2)' when converting KindMysqlDecimal 1000"),
+        ("select * from r use index (f) where f = ?", "1e39", "[types:1690]constant 1e+39 overflows float when converting KindFloat64 1e+39"),
+        ("select * from r use index (ts) where ts = ?", "'1960-01-01'", "[types:1292]Incorrect timestamp value: '1960-01-01 00:00:00.000000' when converting KindMysqlTime 1960-01-01 00:00:00.000000"),
+    ] {
+        session.run(&format!("prepare p from '{query}'")).unwrap();
+        session.run(&format!("set @x = {value}")).unwrap();
+        session.run("execute p using @x").unwrap();
+        let warnings = crate::tests_support::query_text(&mut session, "show warnings").1;
+        assert_eq!(
+            warnings,
+            [["Warning", "1105", &format!("skip prepared plan-cache: {reason}")]],
+            "{query} using {value}"
+        );
+    }
+}

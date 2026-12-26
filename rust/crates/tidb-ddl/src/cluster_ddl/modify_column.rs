@@ -34,6 +34,7 @@ use super::add_index::{
     AddIndexSubmission, ColumnDataCheck, ColumnReorgSpec, CreateIndexReorg, ReorgOutcome,
     ReorgResult, ReorgStageRequest,
 };
+use super::alter_table::revertible_point_with_table;
 use super::*;
 
 /// Go `mysql.TypeNull`, the `ModifyColumnType` older versions submitted.
@@ -2057,7 +2058,7 @@ fn adjust_foreign_key_children(
     // Go: `is.GetTableReferredForeignKeys`, each child loaded once
     // (`fkh.getTableFromStorage`), a vanished child skipped.
     let mut children: Vec<(i64, TableInfo)> = Vec::new();
-    for referred in crate::foreign_key_build::get_table_referred_foreign_keys(catalog, &schema, &table_name) {
+    for referred in catalog.get_table_referred_foreign_keys(&schema, &table_name) {
         let Some((database, child)) = catalog.table_info_by_name(
             referred.child_schema.original(),
             referred.child_table.original(),
@@ -2272,14 +2273,8 @@ fn revertible_point(
     args: &tidb_model::ModifyColumnArgs,
     start_ts: u64,
 ) -> Result<Option<PersistedDdlActionStep>, DdlPlanError> {
-    if !is_revertible_sub_job(&active.job) {
-        return Ok(None);
-    }
-    active.job.mark_non_revertible();
-    let database_id = active.job.schema_id;
-    check_table_info_or_cancel(active, &mut target.info)?;
-    let write = update_version_and_table_info(txn, active, database_id, &target.info, false, start_ts)?;
-    Ok(Some(with_args(active, args, action_step(write))))
+    let step = revertible_point_with_table(txn, active, &mut target.info, true, start_ts)?;
+    Ok(step.map(|step| with_args(active, args, step)))
 }
 
 /// The first visit of the checked courses: the old column refuses NULL and

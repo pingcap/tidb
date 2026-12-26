@@ -1917,10 +1917,9 @@ impl<S: StoreClient> tidb_dxf_scheduler::DaemonPdClient for RealDaemonPdClient<S
         let store = self.opener.store();
         let pd = store.store().pd_client();
         let barrier_id = barrier_id.to_owned();
-        let ttl_seconds = i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX);
         store
             .block_on(async move {
-                tikv_client::PdClient::set_keyspace_gc_barrier(pd, keyspace_id, &barrier_id, barrier_ts, ttl_seconds).await
+                tikv_client::PdClient::set_keyspace_gc_barrier(pd, keyspace_id, &barrier_id, barrier_ts, ttl).await
             })
             .map(|_| ())
             .map_err(|error| error.to_string())

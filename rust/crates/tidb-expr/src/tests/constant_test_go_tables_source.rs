@@ -29,8 +29,7 @@ use crate::constant::Constant;
 use crate::evaluator::EvaluatorSuite;
 use crate::expr_util::FunctionBuilder;
 use crate::expr_util::{
-    fold_constant_with, FoldOptions, RealFunctionBuilder,
-    SubstituteOptions,
+    RealFunctionBuilder,
 };
 use crate::expression::Expression;
 use crate::scalar_function::ScalarFunction;
@@ -64,12 +63,7 @@ fn build(name: &str, args: Vec<Expression>) -> Expression {
 
 /// Go `FoldConstant(ctx, expr)` over a freshly built tree.
 fn fold(expr: &Expression) -> Expression {
-    let opts = SubstituteOptions::new({
-            static BUILDER: RealFunctionBuilder<'static, crate::NoColumns> =
-                RealFunctionBuilder::new(&crate::NoColumns);
-            &BUILDER
-        });
-    crate::expr_util::fold_constant(expr, &NoColumns, &opts)
+    crate::expr_util::fold_constant(expr, &RealFunctionBuilder::new(&NoColumns))
 }
 
 /// The integer a wholly-folded subtree collapsed to.
@@ -187,11 +181,10 @@ fn constant_folding_isnull_and_unary_not_reduce() {
 
 /// Rows 7-8 of `pkg/expression/constant_test.go:198 TestConstantFolding`
 /// (`nullRejectCheck` builds): `concat_ws(Column#0, NULL)` and
-/// `field(Column#0, 0.0, NULL)` RETAIN their shape both inside and outside the
-/// null-reject-check context -- neither folds to a bare NULL because a NULL
-/// argument does not force a NULL outcome for these two functions.
+/// `field(Column#0, 0.0, NULL)` RETAIN their shape: a NULL argument does not
+/// force a NULL outcome for these two functions.
 #[test]
-fn null_reject_conditions_survive_both_fold_modes() {
+fn null_reject_conditions_survive_folding() {
     let mut nullable_column = Column::new(0, varchar_type());
     nullable_column.index = 0;
     let concat_args = vec![
@@ -212,24 +205,13 @@ fn null_reject_conditions_survive_both_fold_modes() {
         ).unwrap()
     };
 
-    for in_null_reject_check in [false, true] {
-        let opts = FoldOptions {
-            builder: {
-            static BUILDER: RealFunctionBuilder<'static, crate::NoColumns> =
-                RealFunctionBuilder::new(&crate::NoColumns);
-            &BUILDER
-        },
-            use_plan_cache: false,
-            in_null_reject_check,
-        };
-        let folded = fold_constant_with(&concat_ws(concat_args.clone()), &NoColumns, &opts);
-        let root = expect_scalar_function(&folded, "concat_ws", 2);
-        assert!(matches!(&root.args[0], Expression::Column(_)));
-        assert!(
-            matches!(&root.args[1], Expression::Constant(c) if c.value == Datum::Null),
-            "the NULL separator argument must be retained verbatim"
-        );
-    }
+    let folded = fold(&concat_ws(concat_args));
+    let root = expect_scalar_function(&folded, "concat_ws", 2);
+    assert!(matches!(&root.args[0], Expression::Column(_)));
+    assert!(
+        matches!(&root.args[1], Expression::Constant(c) if c.value == Datum::Null),
+        "the NULL separator argument must be retained verbatim"
+    );
 
     // field(Column#0, Double(0), NULL): same retention contract.
     let mut double_column = Column::new(
@@ -253,16 +235,7 @@ fn null_reject_conditions_survive_both_fold_modes() {
         field_ft,
         field_args,
     ).unwrap();
-    let opts = FoldOptions {
-        builder: {
-            static BUILDER: RealFunctionBuilder<'static, crate::NoColumns> =
-                RealFunctionBuilder::new(&crate::NoColumns);
-            &BUILDER
-        },
-        use_plan_cache: false,
-        in_null_reject_check: true,
-    };
-    let folded = fold_constant_with(&field_expr, &NoColumns, &opts);
+    let folded = fold(&field_expr);
     let root = expect_scalar_function(&folded, "field", 3);
     assert!(matches!(&root.args[0], Expression::Column(_)));
     assert!(matches!(&root.args[2], Expression::Constant(c) if c.value == Datum::Null));
@@ -876,4 +849,52 @@ fn test_null_sensitive_outer_join_propagates_only_over_not_null_schema_keys() {
     assert!(derives_inner_filter(true, true));
     assert!(!derives_inner_filter(false, true), "null-extended outer key");
     assert!(!derives_inner_filter(true, false), "nullable inner key");
+}
+
+/// Go `ifNullFoldHandler` (issue 51765): `FoldConstant` gives an IFNULL whose
+/// first argument is NULL the collation of its second, that of an IFNULL in
+/// the second's place included, while IF keeps its own.
+#[test]
+fn folding_ifnull_takes_the_collation_of_the_value_it_returns() {
+    let null = || Expression::Constant(Constant::new(Datum::Null, varchar_type()));
+    // As a function keeps the type it was built with when a rewrite replaces
+    // its arguments.
+    let call = |name: &str, args: Vec<Expression>| {
+        let mut call = crate::new_function::new_function_base(&crate::NoColumns, name, varchar_type(), args).unwrap();
+        let Expression::ScalarFunction(function) = &mut call else { panic!("a function") };
+        function.ret_type.as_deref_mut().unwrap().set_collation_name("utf8mb4_bin");
+        call
+    };
+    let text = || tagged_string_const("x", "utf8mb4", "utf8mb4_general_ci");
+    for (expr, collation) in [
+        (call("ifnull", vec![null(), text()]), "utf8mb4_general_ci"),
+        (call("ifnull", vec![null(), call("ifnull", vec![null(), text()])]), "utf8mb4_general_ci"),
+        (call("if", vec![int_const(1), text(), null()]), "utf8mb4_bin"),
+        (call("if", vec![int_const(1), call("ifnull", vec![null(), text()]), null()]), "utf8mb4_bin"),
+        (call("ifnull", vec![null(), call("if", vec![int_const(1), text(), null()])]), "utf8mb4_bin"),
+        (call("case", vec![int_const(1), call("ifnull", vec![null(), text()])]), "utf8mb4_bin"),
+    ] {
+        let folded = fold(&expr);
+        assert!(matches!(folded, Expression::Constant(_)), "{expr:?} -> {folded:?}");
+        assert_eq!(folded.static_type().unwrap().collation_name(), collation, "{expr:?}");
+    }
+}
+
+/// Go `skipNotNullFolding`: while a result that masking may change is built,
+/// `isnull` of a NOT NULL column stays, for a later `FoldConstant` too.
+#[test]
+fn folding_keeps_isnull_of_a_column_masking_may_replace() {
+    let mut not_null = longlong_type();
+    not_null.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
+    let isnull = crate::new_function::new_function_base(
+        &crate::NoColumns,
+        "isnull",
+        longlong_type(),
+        vec![Expression::Column(Column::new(1, not_null))],
+    )
+    .unwrap();
+    let guard = crate::constant_fold::skip_not_null_folding_scope(true);
+    assert!(matches!(fold(&isnull), Expression::ScalarFunction(_)));
+    drop(guard);
+    assert_eq!(expect_int_constant(&fold(&isnull), "isnull"), 0);
 }

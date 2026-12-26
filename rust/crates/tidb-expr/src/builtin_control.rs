@@ -31,8 +31,6 @@ use tidb_proto::tipb::ScalarFuncSig;
 
 /// Go `mysql.MaxRealWidth`.
 const MAX_REAL_WIDTH: i64 = 23;
-/// Go `mysql.MaxDatetimeWidthNoFsp`: `YYYY-MM-DD HH:MM:SS`.
-const MAX_DATETIME_WIDTH_NO_FSP: i64 = 19;
 /// Go `mysql.DefaultCharset`.
 const DEFAULT_CHARSET: &str = "utf8mb4";
 /// Go `mysql.DefaultCollationName`.
@@ -216,15 +214,6 @@ fn add_collate_and_charset_and_flag_from_args(
     Ok(())
 }
 
-/// Go `types.TryToFixFlenOfDatetime`.
-fn try_to_fix_flen_of_datetime(result_tp: &mut FieldType) {
-    if result_tp.code() == FieldTypeCode::Datetime {
-        result_tp.set_flen(MAX_DATETIME_WIDTH_NO_FSP);
-        if result_tp.decimal() > 0 {
-            result_tp.set_flen(result_tp.flen() + result_tp.decimal() + 1);
-        }
-    }
-}
 
 /// Go `InferType4ControlFuncs`: the result type of `IF`, `IFNULL`, `NULLIF`,
 /// `CASE`, `COALESCE`, `LEAD` and `LAG`.
@@ -292,7 +281,7 @@ pub fn infer_type_4_control_funcs(
         }
     }
     // Fix the flen for datetime.
-    try_to_fix_flen_of_datetime(&mut result_field_type);
+    tidb_datatype::try_to_fix_flen_of_datetime(&mut result_field_type);
     Ok(result_field_type)
 }
 

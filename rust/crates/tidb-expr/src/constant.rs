@@ -828,9 +828,8 @@ mod tests {
 
     #[test]
     fn prepared_public_folding_keeps_nested_lazy_branches_live() {
-        let builder = crate::expr_util::RealFunctionBuilder::new(&crate::NoColumns);
-        let mut options = crate::expr_util::FoldOptions::new(&builder);
-        options.use_plan_cache = true;
+        let ctx = Parameters(vec![Datum::Int(1)]);
+        let builder = crate::expr_util::RealFunctionBuilder::new(&ctx);
         // Go EXECUTE results for parameters [0, 1, NULL, -2]. Compare with
         // those answers as well as the unfurled tree, not just two Rust paths.
         for (original, answers) in [
@@ -862,11 +861,7 @@ mod tests {
                 [Some(14), Some(10), Some(14), Some(10)],
             ),
         ] {
-            let folded = crate::expr_util::fold_constant_with(
-                &original,
-                &Parameters(vec![Datum::Int(1)]),
-                &options,
-            );
+            let folded = crate::expr_util::fold_constant(&original, &builder);
             for (value, expected) in [Datum::Int(0), Datum::Int(1), Datum::Null, Datum::Int(-2)]
                 .into_iter()
                 .zip(answers)

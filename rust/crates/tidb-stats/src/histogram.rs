@@ -1043,7 +1043,7 @@ impl Histogram {
         let (hist_row_count, _) = self.equal_row_count(value, false, collation);
         let gt_count =
             self.not_null_count() - self.less_row_count(value, collation) - hist_row_count;
-        gt_count.max(0.0)
+        tidb_mathutil::math_max(0.0, gt_count)
     }
 
     /// Estimates the row count in `[a, b)`, Go `BetweenRowCount`.
@@ -1063,9 +1063,9 @@ impl Histogram {
         let mut range_est = default_row_est(less_count_b - less_count_a);
         let (low_equal, _) = self.equal_row_count(a, false, collation);
         let ndv_avg = self.not_null_count() / self.ndv as f64;
-        if range_est.est < low_equal.max(ndv_avg) && self.ndv > 0 {
-            let result = less_count_b.min(self.not_null_count() - less_count_a);
-            range_est = default_row_est(result.min(low_equal + ndv_avg));
+        if range_est.est < tidb_mathutil::float_max(low_equal, ndv_avg) && self.ndv > 0 {
+            let result = tidb_mathutil::float_min(less_count_b, self.not_null_count() - less_count_a);
+            range_est = default_row_est(tidb_mathutil::float_min(result, low_equal + ndv_avg));
         }
         // Equal less-counts mean no valid bucket was crossed (or both bounds
         // are out of range), so there is no in-bucket skew to account for.
@@ -1082,11 +1082,11 @@ impl Histogram {
                 if skew_ratio > 0.0 {
                     range_est = crate::row_estimate::calculate_skew_ratio_counts(
                         range_est.est,
-                        (range_est.est * 2.0).min(skew_estimate),
+                        tidb_mathutil::float_min(range_est.est * 2.0, skew_estimate),
                         skew_ratio,
                     );
                 }
-                range_est.max_est = range_est.max_est.max(skew_estimate);
+                range_est.max_est = tidb_mathutil::float_max(range_est.max_est, skew_estimate);
             }
         }
         range_est
@@ -1150,9 +1150,10 @@ impl Histogram {
             return default_row_est(one_value);
         }
         if (hist_ndv as f64) < OUT_OF_RANGE_BETWEEN_RATE {
-            one_value = one_value
-                .min(realtime_row_count as f64 / OUT_OF_RANGE_BETWEEN_RATE)
-                .max(1.0);
+            one_value = tidb_mathutil::float_max(
+                tidb_mathutil::float_min(one_value, realtime_row_count as f64 / OUT_OF_RANGE_BETWEEN_RATE),
+                1.0,
+            );
         }
 
         // A range whose upper bound is NULL or MinNotNull holds only NULLs,
@@ -1215,8 +1216,8 @@ impl Histogram {
             crate::overlap_geometry::left_overlap_percent(l, r, bound_l, hist_l, hist_width);
         let right_percent =
             crate::overlap_geometry::right_overlap_percent(l, r, hist_r, bound_r, hist_width);
-        let total_percent = (left_percent * 0.5 + right_percent * 0.5).min(1.0);
-        let max_total_percent = (left_percent + right_percent).min(1.0);
+        let total_percent = tidb_mathutil::float_min(left_percent * 0.5 + right_percent * 0.5, 1.0);
+        let max_total_percent = tidb_mathutil::float_min(left_percent + right_percent, 1.0);
 
         let added_rows = self.abs_row_count_difference(realtime_row_count);
         let mut max_added_rows = added_rows;
@@ -1235,7 +1236,7 @@ impl Histogram {
                 realtime_row_count = self.total_row_count() as i64;
             }
             max_added_rows =
-                max_added_rows.max(realtime_row_count as f64 / OUT_OF_RANGE_BETWEEN_RATE);
+                tidb_mathutil::float_max(max_added_rows, realtime_row_count as f64 / OUT_OF_RANGE_BETWEEN_RATE);
         }
         if max_total_percent > 0.0 {
             max_added_rows *= max_total_percent;
@@ -1245,7 +1246,7 @@ impl Histogram {
         // the whole estimate, so a positive skew ratio drops that assignment.
         let mut result = RowEstimate {
             est: 0.0,
-            min_est: est_rows.min(one_value),
+            min_est: tidb_mathutil::float_min(est_rows, one_value),
             max_est: 0.0,
         };
         if skew_ratio > 0.0 {
@@ -1257,8 +1258,8 @@ impl Histogram {
         } else {
             result.est = est_rows;
         }
-        result.est = result.est.max(one_value);
-        result.max_est = result.est.max(max_added_rows);
+        result.est = tidb_mathutil::float_max(result.est, one_value);
+        result.max_est = tidb_mathutil::float_max(result.est, max_added_rows);
         result
     }
 }

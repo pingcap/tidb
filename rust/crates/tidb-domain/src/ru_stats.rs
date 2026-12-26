@@ -55,8 +55,6 @@
 //!   [`ResourceGroupWithRuStats`] carries exactly those. `RUStats` is a
 //!   `*rmpb.Consumption` and the nil case is load-bearing (`generateSQL`
 //!   skips such a group and logs), so it is an `Option`, per rule 3.
-//! - `// boundary:` Go `rmpb.Consumption` → [`Consumption`]. That protobuf
-//!   has a dozen fields; this file reads `RRU` and `WRU` and nothing else.
 //! - `// boundary:` Go `infoschema.InfoCache.GetLatest()` plus
 //!   `InfoSchema.ResourceGroupByName(ast.NewCIStr(g.Name))` →
 //!   [`RuStatsDeps::resource_group_by_name`]. `ast.NewCIStr` builds a
@@ -151,6 +149,7 @@ use std::fmt::Write as _;
 
 use chrono::{DateTime, Datelike as _, Duration, LocalResult, NaiveDate, Offset as _, TimeZone};
 use tidb_log::{Field, Value};
+use tidb_meta::transaction::{Consumption, DailyRuStats, GroupRuStats, RuStats};
 
 /// Go `maxRetryCount` (`ru_stats.go:37`). The write is retried while
 /// `count > maxRetryCount` is false, i.e. eleven attempts in total.
@@ -198,79 +197,6 @@ impl std::fmt::Display for RuStatsError {
 }
 
 impl std::error::Error for RuStatsError {}
-
-/// Go `rmpb.Consumption`, persisted whole in the `RUStats` meta key.
-///
-/// boundary: Go `github.com/pingcap/kvproto/pkg/resource_manager.Consumption`.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Consumption {
-    /// Go `Consumption.RRU`: read request units.
-    pub rru: f64,
-    /// Go `Consumption.WRU`: write request units.
-    pub wru: f64,
-    /// Go `Consumption.ReadBytes`.
-    pub read_bytes: f64,
-    /// Go `Consumption.WriteBytes`.
-    pub write_bytes: f64,
-    /// Go `Consumption.TotalCpuTimeMs`.
-    pub total_cpu_time_ms: f64,
-    /// Go `Consumption.SqlLayerCpuTimeMs`.
-    pub sql_layer_cpu_time_ms: f64,
-    /// Go `Consumption.KvReadRpcCount`.
-    pub kv_read_rpc_count: f64,
-    /// Go `Consumption.KvWriteRpcCount`.
-    pub kv_write_rpc_count: f64,
-    /// Go `Consumption.ReadCrossAzTrafficBytes`.
-    pub read_cross_az_traffic_bytes: u64,
-    /// Go `Consumption.WriteCrossAzTrafficBytes`.
-    pub write_cross_az_traffic_bytes: u64,
-    /// Go `Consumption.TikvRUV2`.
-    pub tikv_ru_v2: f64,
-    /// Go `Consumption.TidbRUV2`.
-    pub tidb_ru_v2: f64,
-    /// Go `Consumption.TiflashRUV2`.
-    pub tiflash_ru_v2: f64,
-}
-
-impl Consumption {
-    /// Go's `g.RUConsumption.RRU + g.RUConsumption.WRU` (`ru_stats.go:278`).
-    #[must_use]
-    pub fn total(&self) -> f64 {
-        self.rru + self.wru
-    }
-}
-
-/// Go `meta.GroupRUStats` (`pkg/meta/meta.go:2154`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct GroupRuStats {
-    /// Go `GroupRUStats.ID`, taken from the infoschema group, not from PD.
-    pub id: i64,
-    /// Go `GroupRUStats.Name`, the infoschema group's original-case name.
-    pub name: String,
-    /// Go `GroupRUStats.RUConsumption *rmpb.Consumption`. Nil is meaningful:
-    /// `generateSQL` warns and skips such a group, and a nil *previous*
-    /// consumption means no delta is subtracted.
-    pub ru_consumption: Option<Consumption>,
-}
-
-/// Go `meta.DailyRUStats` (`pkg/meta/meta.go:2161`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct DailyRuStats {
-    /// Go `DailyRUStats.EndTime`. Kept with its offset because every use of
-    /// it — SQL rendering and the `!=` probe — is offset-sensitive.
-    pub end_time: DateTime<chrono::FixedOffset>,
-    /// Go `DailyRUStats.Stats`.
-    pub stats: Vec<GroupRuStats>,
-}
-
-/// Go `meta.RUStats` (`pkg/meta/meta.go:2167`).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct RuStats {
-    /// Go `RUStats.Latest`.
-    pub latest: Option<DailyRuStats>,
-    /// Go `RUStats.Previous`.
-    pub previous: Option<DailyRuStats>,
-}
 
 /// One entry of Go's `ListResourceGroups(ctx, pd.WithRUStats)` result, cut
 /// down to the two fields `fetchResourceGroupStats` reads.
@@ -518,7 +444,7 @@ impl<D: RuStatsDeps, Tz: TimeZone> RuStatsWriter<D, Tz> {
             let mut ru_stats = RuStats {
                 latest: Some(DailyRuStats {
                     end_time: last_end_time,
-                    stats,
+                    stats: Some(stats),
                 }),
                 previous: None,
             };
@@ -746,7 +672,7 @@ pub fn generate_sql(stats: &RuStats) -> Result<Option<String>, RuStatsError> {
     let mut prev_stats: std::collections::HashMap<&str, &GroupRuStats> =
         std::collections::HashMap::new();
     if let Some(previous) = stats.previous.as_ref() {
-        for g in &previous.stats {
+        for g in previous.stats.iter().flatten() {
             if g.ru_consumption.is_some() {
                 prev_stats.insert(g.name.as_str(), g);
             }
@@ -758,8 +684,8 @@ pub fn generate_sql(stats: &RuStats) -> Result<Option<String>, RuStatsError> {
         .format(GO_DATE_TIME_LAYOUT)
         .to_string();
     let mut count = 0usize;
-    for g in &latest.stats {
-        let Some(consumption) = g.ru_consumption else {
+    for g in latest.stats.iter().flatten() {
+        let Some(consumption) = &g.ru_consumption else {
             // Go warns with the group's name and id, then skips it
             // (`ru_stats.go:274-276`). A fresh cluster's `default` group has
             // no consumption yet, so this is the line such a round logs.
@@ -772,11 +698,11 @@ pub fn generate_sql(stats: &RuStats) -> Result<Option<String>, RuStatsError> {
             );
             continue;
         };
-        let mut ru = consumption.total();
+        let mut ru = consumption.rru + consumption.wru;
         if let Some(prev) = prev_stats.get(g.name.as_str()) {
-            if let Some(prev_consumption) = prev.ru_consumption {
+            if let Some(prev_consumption) = &prev.ru_consumption {
                 if g.id == prev.id {
-                    ru -= prev_consumption.total();
+                    ru -= prev_consumption.rru + prev_consumption.wru;
                 }
             }
         }
@@ -1299,11 +1225,11 @@ mod tests {
         let stats = RuStats {
             latest: Some(DailyRuStats {
                 end_time: fixed(2024, 5, 2),
-                stats: vec![group(7, "g", 100.0, 0.0)],
+                stats: Some(vec![group(7, "g", 100.0, 0.0)]),
             }),
             previous: Some(DailyRuStats {
                 end_time: fixed(2024, 5, 1),
-                stats: vec![group(3, "g", 90.0, 0.0)],
+                stats: Some(vec![group(3, "g", 90.0, 0.0)]),
             }),
         };
         let sql = generate_sql(&stats).unwrap().unwrap();
@@ -1317,22 +1243,22 @@ mod tests {
         let stats = RuStats {
             latest: Some(DailyRuStats {
                 end_time: fixed(2024, 5, 2),
-                stats: vec![
+                stats: Some(vec![
                     GroupRuStats {
                         id: 1,
                         name: "empty".to_owned(),
                         ru_consumption: None,
                     },
                     group(2, "kept", 10.0, 5.0),
-                ],
+                ]),
             }),
             previous: Some(DailyRuStats {
                 end_time: fixed(2024, 5, 1),
-                stats: vec![GroupRuStats {
+                stats: Some(vec![GroupRuStats {
                     id: 2,
                     name: "kept".to_owned(),
                     ru_consumption: None,
-                }],
+                }]),
             }),
         };
         let sql = generate_sql(&stats).unwrap().unwrap();
@@ -1347,15 +1273,15 @@ mod tests {
         let stats = RuStats {
             latest: Some(DailyRuStats {
                 end_time: fixed(2024, 5, 2),
-                stats: vec![
+                stats: Some(vec![
                     group(1, "tiny", 0.75, 0.0),
                     group(2, "shrunk", 5.0, 0.0),
                     group(3, "frac", 9.99, 0.0),
-                ],
+                ]),
             }),
             previous: Some(DailyRuStats {
                 end_time: fixed(2024, 5, 1),
-                stats: vec![group(2, "shrunk", 50.0, 0.0)],
+                stats: Some(vec![group(2, "shrunk", 50.0, 0.0)]),
             }),
         };
         let sql = generate_sql(&stats).unwrap().unwrap();
@@ -1371,7 +1297,7 @@ mod tests {
         let stats = RuStats {
             latest: Some(DailyRuStats {
                 end_time: fixed(2024, 5, 2),
-                stats: vec![group(1, "tiny", 0.5, 0.0)],
+                stats: Some(vec![group(1, "tiny", 0.5, 0.0)]),
             }),
             previous: None,
         };
@@ -1430,11 +1356,11 @@ mod tests {
         *deps.stored.borrow_mut() = Some(RuStats {
             latest: Some(DailyRuStats {
                 end_time: fixed(2024, 4, 30),
-                stats: vec![group(1, "default", 1.0, 1.0)],
+                stats: Some(vec![group(1, "default", 1.0, 1.0)]),
             }),
             previous: Some(DailyRuStats {
                 end_time: fixed(2024, 4, 29),
-                stats: vec![group(1, "default", 0.0, 0.0)],
+                stats: Some(vec![group(1, "default", 0.0, 0.0)]),
             }),
         });
         let w = writer(deps, at(tz, 2024, 5, 1, 3, 0, 0), tz);
@@ -1456,7 +1382,7 @@ mod tests {
         let same = RuStats {
             latest: Some(DailyRuStats {
                 end_time: fixed(2024, 5, 1),
-                stats: vec![],
+                stats: Some(vec![]),
             }),
             previous: None,
         };

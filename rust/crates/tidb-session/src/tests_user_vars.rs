@@ -109,6 +109,15 @@ fn a_bare_word_value_is_stored_as_its_text() {
     assert_eq!(one_row(&mut session, "SELECT @x"), ["ANSI_QUOTES"]);
 }
 
+/// Go `scanQuotedIdent` halves a doubled backtick once, wherever it stands:
+/// ``@```x` `` names "`x", not "x".
+#[test]
+fn a_quoted_user_variable_keeps_its_leading_backtick() {
+    let mut session = Session::new();
+    session.run("SET @```x` = 1").unwrap();
+    assert_eq!(one_row(&mut session, "SELECT @```x`, @x"), ["1", "NULL"]);
+}
+
 /// A user variable is an ordinary operand anywhere a literal could be,
 /// including a WHERE clause over a real table, and it is session-scoped
 /// rather than transactional -- a later ROLLBACK does not take it back.

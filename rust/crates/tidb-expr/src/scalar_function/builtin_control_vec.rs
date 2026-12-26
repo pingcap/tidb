@@ -19,7 +19,7 @@ pub(super) fn fallback(
         .get_static_type()
         .expect("control type")
         .eval_type();
-    crate::chunk_executor::allocate(domain, input.num_rows(), result);
+    result.allocate_for_eval_type(domain, input.num_rows());
     fallback_rows(function, ctx, input, result, domain)
 }
 
@@ -158,7 +158,7 @@ pub(super) fn eval(
     }
     let cells: Vec<_> = (0..buffers.len()).map(argument).collect();
     let rows = input.num_rows();
-    crate::chunk_executor::allocate(domain, rows, result);
+    result.allocate_for_eval_type(domain, rows);
     match kernel {
         Kernel::If(_) => {
             let condition = cells[0].fixed::<8>();

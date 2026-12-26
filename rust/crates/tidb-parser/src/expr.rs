@@ -671,8 +671,8 @@ impl<'sql> Parser<'sql> {
     fn decode_variable_name(&self, raw: &str) -> String {
         if matches!(raw.as_bytes().first(), Some(b'\'') | Some(b'"')) {
             self.decode_string(raw)
-        } else if raw.starts_with('`') && raw.ends_with('`') && raw.len() >= 2 {
-            raw[1..raw.len() - 1].replace("``", "`")
+        } else if raw.starts_with('`') {
+            tidb_lexer::unquote_backticks(raw, self.charset_client).into_owned()
         } else {
             raw.to_string()
         }

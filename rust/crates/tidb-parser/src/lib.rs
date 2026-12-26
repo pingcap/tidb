@@ -1350,7 +1350,9 @@ impl<'sql> Parser<'sql> {
             Some(b'\'') | Some(b'"') => {
                 decode_string_with_mode(rest, self.no_backslash_escapes, self.charset_client)
             }
-            Some(b'`') => rest.trim_matches('`').replace("``", "`"),
+            Some(b'`') => {
+                tidb_lexer::unquote_backticks(rest, self.charset_client).into_owned()
+            }
             _ => rest.to_string(),
         }
     }

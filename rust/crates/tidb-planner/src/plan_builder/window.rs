@@ -895,7 +895,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     ) -> Result<(), PlanError> {
         let (inner, hint_flags) = self.build_expression_subquery(plan, query, ctx)?;
         let correlated =
-            tidb_planner_core_operator_logicalop::cte::extract_correlated_cols_for_plan(&inner);
+            tidb_planner_core_operator_logicalop::correlated_misc::extract_correlated_cols_4_logical_plan(&inner);
         let kind = match ctx {
             SubQueryCtx::Scalar => Some(SubqueryKind::Scalar),
             SubQueryCtx::Exists => Some(SubqueryKind::Exists),
@@ -1897,7 +1897,7 @@ fn param_marker_in_prepare(args: &[Expr]) -> bool {
 
 /// Whether `expr` holds a subquery anywhere, which only a rewrite with a plan
 /// (Go `planCtx`) can build.
-pub(super) fn has_subquery(expr: &Expr) -> bool {
+pub(crate) fn has_subquery(expr: &Expr) -> bool {
     struct Finder(bool);
     impl tidb_ast::VisitorRef for Finder {
         fn enter(&mut self, node: &dyn std::any::Any) -> bool {

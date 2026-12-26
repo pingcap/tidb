@@ -1906,8 +1906,7 @@ impl OwnedRewrite for PushDownTopN<'_> {
                             &op.exprs,
                             &opts,
                         ),
-                        &tidb_exprctx::NoColumns,
-                        &opts,
+                        self.builder,
                     );
                     // "if the order-by expression is un-deterministic like
                     // 'order by rand()', stop pushing down."

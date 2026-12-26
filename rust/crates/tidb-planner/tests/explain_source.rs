@@ -13,8 +13,9 @@
 use tidb_ast::{DmlStmt, Stmt};
 use tidb_planner_core_access::{AccessObject, IndexAccess, ScanAccessObject};
 use tidb_planner::explain::{
-    new_line_fields_info, Explain, ExplainContext, ExplainFormat, ExplainOperator, ExplainTask,
+    new_line_fields_info, Explain, ExplainContext, ExplainOperator, ExplainTask,
 };
+use tidb_sessionctx::explain_format::ExplainFormat;
 
 #[test]
 fn explain_format_schema_and_context_leaf() {
@@ -30,6 +31,7 @@ fn explain_format_schema_and_context_leaf() {
         ("cost_trace", 7),
         ("plan_cache", 5),
         ("plan_tree", 4),
+        ("vars", 4),
     ];
     for (written, field_count) in cases {
         let format = ExplainFormat::parse(written).expect("valid Go format spelling");

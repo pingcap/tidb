@@ -23,37 +23,29 @@ use tidb_server_internal_column::ColumnDefault;
 use tidb_server_internal_column::ColumnInfo;
 use tidb_server_internal_column::TYPE_VAR_STRING;
 
-/// Converts one resolved result field to protocol column metadata.
-///
-/// The arithmetic and type remapping mirror `ConvertColumnInfo` exactly for
-/// the dependency-closed type/collation registry currently present in the
-/// Rust workspace. Typed Datum formatting, session charset conversion, and
-/// executor-side field resolution remain outside this leaf.
-pub fn convert_column_info(field: &ResultFieldMetadata) -> ColumnInfo {
+/// Go `ConvertColumnInfo`.
+pub fn convert_column_info(field: ResultFieldMetadata) -> ColumnInfo {
     let code = field.field_type.code;
-    let type_code = if code == FieldTypeCode::Varchar {
-        // Keep old clients compatible, as Go's server conversion does.
-        TYPE_VAR_STRING
-    } else {
-        code.mysql_type()
-    };
-    let org_name = if field.empty_org_name {
-        tidb_ast::Name::default()
-    } else {
-        field.org_name.clone()
-    };
-
     ColumnInfo {
-        schema: field.schema.clone(),
-        table: field.table.clone(),
-        org_table: field.org_table.clone(),
-        name: field.name.clone(),
-        org_name,
+        schema: field.schema,
+        table: field.table,
+        org_table: field.org_table,
+        name: field.name,
+        org_name: if field.empty_org_name {
+            tidb_ast::Name::default()
+        } else {
+            field.org_name
+        },
         column_length: column_length(&field.field_type),
         charset: charset_default_collation_id(field.field_type.collation),
         flag: field.field_type.flags,
         decimal: decimal_places(&field.field_type),
-        type_code,
+        // Keep things compatible for old clients.
+        type_code: if code == FieldTypeCode::Varchar {
+            TYPE_VAR_STRING
+        } else {
+            code.mysql_type()
+        },
         // Only `COM_FIELD_LIST` writes the default: `convert_field_list_column`.
         default_value: None,
     }
@@ -63,7 +55,7 @@ pub fn convert_column_info(field: &ResultFieldMetadata) -> ColumnInfo {
 /// with the column's `GetDefaultValue()`. A view's column has no charset,
 /// whose collation ID is 0.
 pub fn convert_field_list_column(
-    field: &ResultFieldMetadata,
+    field: ResultFieldMetadata,
     column: &tidb_model::ColumnInfo,
 ) -> ColumnInfo {
     let mut info = convert_column_info(field);
@@ -80,48 +72,10 @@ pub fn convert_field_list_column(
     info
 }
 
-/// Owned counterpart of [`convert_column_info`] that moves string fields
-/// instead of cloning them.
-pub fn convert_column_info_owned(field: ResultFieldMetadata) -> ColumnInfo {
-    let code = field.field_type.code;
-    let type_code = if code == FieldTypeCode::Varchar {
-        TYPE_VAR_STRING
-    } else {
-        code.mysql_type()
-    };
-    let org_name = if field.empty_org_name {
-        tidb_ast::Name::default()
-    } else {
-        field.org_name
-    };
-    let column_length = column_length(&field.field_type);
-    let charset = charset_default_collation_id(field.field_type.collation);
-    let decimal = decimal_places(&field.field_type);
-
-    ColumnInfo {
-        schema: field.schema,
-        table: field.table,
-        org_table: field.org_table,
-        name: field.name,
-        org_name,
-        column_length,
-        charset,
-        flag: field.field_type.flags,
-        decimal,
-        type_code,
-        default_value: None,
-    }
-}
-
 /// Go `tidbResultSet.Columns()`: [`convert_column_info`] over the record
 /// set's fields.
-pub fn convert_column_infos(fields: &[ResultFieldMetadata]) -> Vec<ColumnInfo> {
-    fields.iter().map(convert_column_info).collect()
-}
-
-/// Owned counterpart of [`convert_column_infos`].
-pub fn convert_column_infos_owned(fields: Vec<ResultFieldMetadata>) -> Vec<ColumnInfo> {
-    fields.into_iter().map(convert_column_info_owned).collect()
+pub fn convert_column_infos(fields: Vec<ResultFieldMetadata>) -> Vec<ColumnInfo> {
+    fields.into_iter().map(convert_column_info).collect()
 }
 
 fn column_length(field: &ResultFieldTypeMetadata) -> u32 {
@@ -245,7 +199,7 @@ use tidb_charset::Collation;
     fn conversion_preserves_names_flags_and_varchar_compatibility() {
         let mut input = field(FieldTypeCode::Varchar);
         input.field_type.flen = Some(10);
-        let output = convert_column_info(&input);
+        let output = convert_column_info(input.clone());
 
         assert_eq!(output.schema, "test");
         assert_eq!(output.table, "alias");
@@ -259,7 +213,7 @@ use tidb_charset::Collation;
         assert_eq!(output.decimal, NOT_FIXED_DEC);
 
         input.empty_org_name = true;
-        assert!(convert_column_info(&input).org_name.is_empty());
+        assert!(convert_column_info(input.clone()).org_name.is_empty());
     }
 
     #[test]
@@ -267,25 +221,25 @@ use tidb_charset::Collation;
         let mut decimal = field(FieldTypeCode::NewDecimal);
         decimal.field_type.flen = Some(10);
         decimal.field_type.decimal = Some(2);
-        assert_eq!(convert_column_info(&decimal).column_length, 12);
+        assert_eq!(convert_column_info(decimal.clone()).column_length, 12);
         decimal.field_type.decimal = Some(0);
-        assert_eq!(convert_column_info(&decimal).column_length, 11);
+        assert_eq!(convert_column_info(decimal.clone()).column_length, 11);
 
         let mut gbk_string = field(FieldTypeCode::Varchar);
         gbk_string.field_type.flen = Some(10);
         gbk_string.field_type.collation = Collation::GbkBin;
-        assert_eq!(convert_column_info(&gbk_string).column_length, 20);
+        assert_eq!(convert_column_info(gbk_string.clone()).column_length, 20);
 
-        let duration = convert_column_info(&field(FieldTypeCode::Duration));
+        let duration = convert_column_info(field(FieldTypeCode::Duration));
         assert_eq!(duration.column_length, 10);
         assert_eq!(duration.decimal, 0);
 
-        let integer = convert_column_info(&field(FieldTypeCode::Long));
+        let integer = convert_column_info(field(FieldTypeCode::Long));
         assert_eq!(integer.column_length, 11);
         assert_eq!(integer.decimal, NOT_FIXED_DEC);
 
         assert_eq!(
-            convert_column_info(&field(FieldTypeCode::Null)).column_length,
+            convert_column_info(field(FieldTypeCode::Null)).column_length,
             0,
             "mysql.GetDefaultFieldLengthAndDecimal(TypeNull) returns zero"
         );
@@ -299,6 +253,6 @@ use tidb_charset::Collation;
 
         // Go's ConvertColumnInfo calls CharsetNameToID("utf8mb4"), so the wire
         // charset number remains utf8mb4_bin (46), not the column collation (45).
-        assert_eq!(convert_column_info(&input).charset, 46);
+        assert_eq!(convert_column_info(input.clone()).charset, 46);
     }
 }

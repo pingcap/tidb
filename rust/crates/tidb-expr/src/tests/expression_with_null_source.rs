@@ -82,7 +82,7 @@ fn evaluate_expr_with_null_neutralizes_only_schema_columns() {
         Expression::Column(column) => column,
         _ => unreachable!(),
     }]);
-    let result = evaluate_expr_with_null(&outer, &truncated, false, &ctx, &options)
+    let result = evaluate_expr_with_null(&outer, &truncated, false, false, &options)
         .expect("the walk must succeed");
 
     // The surviving node wraps the UNNULLED column and the literal.
@@ -115,7 +115,7 @@ fn evaluate_expr_with_null_neutralizes_only_schema_columns() {
         },
         full_schema_column,
     ]);
-    let folded = evaluate_expr_with_null(&result, &full, false, &ctx, &options)
+    let folded = evaluate_expr_with_null(&result, &full, false, false, &options)
         .expect("the walk must succeed");
     let Expression::Constant(constant) = &folded else {
         panic!("expected a fully folded constant, got {folded:?}")
@@ -158,9 +158,9 @@ fn evaluate_expr_with_null_meets_rebuild_error() {
 
     let schema = Schema::new(vec![Column::new(0, longlong())]);
     // Plain walk: the rebuild error surfaces.
-    assert!(evaluate_expr_with_null(&outer, &schema, false, &ctx, &options).is_err());
+    assert!(evaluate_expr_with_null(&outer, &schema, false, false, &options).is_err());
     // Null-reject-check walk: same failure.
-    assert!(evaluate_expr_with_null(&outer, &schema, true, &ctx, &options).is_err());
+    assert!(evaluate_expr_with_null(&outer, &schema, false, true, &options).is_err());
 }
 
 /// GO PORT of `pkg/expression/expression_test.go:85
@@ -198,7 +198,7 @@ fn evaluate_expr_with_null_folds_a_column_against_a_literal() {
         .expect("construction must succeed");
 
     let schema = Schema::new(vec![Column::new(0, longlong())]);
-    let result = evaluate_expr_with_null(&lt, &schema, false, &ctx, &options)
+    let result = evaluate_expr_with_null(&lt, &schema, false, false, &options)
         .expect("the walk must succeed");
     let Expression::Constant(constant) = &result else {
         panic!("expected lt(NULL, 1) to fold, got {result:?}")

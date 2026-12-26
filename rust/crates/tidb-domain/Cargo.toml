@@ -11,6 +11,7 @@ description = "Go pkg/domain (seed): sysvar cache, schema checker, domain contex
 workspace = true
 
 [dependencies]
+tidb-meta = { path = "../tidb-meta" }
 tidb-util = { path = "../tidb-util" }
 tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-go-http = { path = "../tidb-go-http" }

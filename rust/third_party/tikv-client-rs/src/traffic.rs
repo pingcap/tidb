@@ -1,99 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! Per-operation network traffic details collected by region-routed RPCs.
-//!
-//! This is the native async context counterpart of client-go's
-//! `util.ExecDetails` traffic fields consumed by `internal/locate`.
-
-use std::future::Future;
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Arc;
-
-/// Atomic traffic totals shared by every physical RPC in one operation.
-#[derive(Debug, Default)]
-pub struct NetworkTrafficDetails {
-    sent_kv_total: AtomicI64,
-    received_kv_total: AtomicI64,
-    sent_kv_cross_zone: AtomicI64,
-    received_kv_cross_zone: AtomicI64,
-    sent_mpp_total: AtomicI64,
-    received_mpp_total: AtomicI64,
-    sent_mpp_cross_zone: AtomicI64,
-    received_mpp_cross_zone: AtomicI64,
-}
-
-/// A consistent-enough source-style observation of independently atomic
-/// traffic counters. Concurrent RPCs may advance later fields during a read,
-/// exactly as with client-go's independent atomic loads.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct NetworkTrafficSnapshot {
-    pub sent_kv_total: i64,
-    pub received_kv_total: i64,
-    pub sent_kv_cross_zone: i64,
-    pub received_kv_cross_zone: i64,
-    pub sent_mpp_total: i64,
-    pub received_mpp_total: i64,
-    pub sent_mpp_cross_zone: i64,
-    pub received_mpp_cross_zone: i64,
-}
-
-impl NetworkTrafficDetails {
-    pub fn snapshot(&self) -> NetworkTrafficSnapshot {
-        NetworkTrafficSnapshot {
-            sent_kv_total: self.sent_kv_total.load(Ordering::Relaxed),
-            received_kv_total: self.received_kv_total.load(Ordering::Relaxed),
-            sent_kv_cross_zone: self.sent_kv_cross_zone.load(Ordering::Relaxed),
-            received_kv_cross_zone: self.received_kv_cross_zone.load(Ordering::Relaxed),
-            sent_mpp_total: self.sent_mpp_total.load(Ordering::Relaxed),
-            received_mpp_total: self.received_mpp_total.load(Ordering::Relaxed),
-            sent_mpp_cross_zone: self.sent_mpp_cross_zone.load(Ordering::Relaxed),
-            received_mpp_cross_zone: self.received_mpp_cross_zone.load(Ordering::Relaxed),
-        }
-    }
-
-    pub(crate) fn add_request(&self, size: i64, mpp: bool, cross_zone: bool) {
-        let (total, cross_zone_total) = if mpp {
-            (&self.sent_mpp_total, &self.sent_mpp_cross_zone)
-        } else {
-            (&self.sent_kv_total, &self.sent_kv_cross_zone)
-        };
-        total.fetch_add(size, Ordering::Relaxed);
-        if cross_zone {
-            cross_zone_total.fetch_add(size, Ordering::Relaxed);
-        }
-    }
-
-    pub(crate) fn add_response(&self, size: i64, mpp: bool, cross_zone: bool) {
-        let (total, cross_zone_total) = if mpp {
-            (&self.received_mpp_total, &self.received_mpp_cross_zone)
-        } else {
-            (&self.received_kv_total, &self.received_kv_cross_zone)
-        };
-        total.fetch_add(size, Ordering::Relaxed);
-        if cross_zone {
-            cross_zone_total.fetch_add(size, Ordering::Relaxed);
-        }
-    }
-}
-
-static NETWORK_TRAFFIC_DETAILS: crate::go::TaskLocal<Arc<NetworkTrafficDetails>> = crate::go::TaskLocal::new();
-
-/// Collect network details from all physical RPCs awaited by `future`.
-pub async fn with_network_traffic_details<F>(
-    details: Arc<NetworkTrafficDetails>,
-    future: F,
-) -> F::Output
-where
-    F: Future,
-{
-    NETWORK_TRAFFIC_DETAILS.scope(details, future).await
-}
-
-pub(crate) fn current_network_traffic_details() -> Option<Arc<NetworkTrafficDetails>> {
-    NETWORK_TRAFFIC_DETAILS
-        .try_with(Arc::<NetworkTrafficDetails>::clone)
-        .ok()
-}
+//! client-go `locate/metrics_collector.go`: the traffic of one physical RPC,
+//! charged to its statement's `ExecDetails` and to the client's metrics.
 
 pub(crate) struct NetworkCollector<'a> {
     pub(crate) stale_read: bool,
@@ -101,15 +9,11 @@ pub(crate) struct NetworkCollector<'a> {
     pub(crate) endpoint_type: crate::store::EndpointType,
     /// client-go's `details *util.ExecDetails`: the statement's traffic.
     pub(crate) exec_details: Option<&'a crate::util::ExecDetails>,
-    /// The legacy [`with_network_traffic_details`] scope, charged only when
-    /// the statement has no `ExecDetails`, so a caller that installs both and
-    /// adds them never counts a byte twice.
-    pub(crate) details: Option<Arc<NetworkTrafficDetails>>,
 }
 
 impl NetworkCollector<'_> {
     pub(crate) fn observes_traffic(&self) -> bool {
-        self.stale_read || self.exec_details.is_some() || self.details.is_some()
+        self.stale_read || self.exec_details.is_some()
     }
 
     #[cfg(test)]
@@ -134,8 +38,6 @@ impl NetworkCollector<'_> {
         let mpp = self.endpoint_type == crate::store::EndpointType::TiFlash;
         if let Some(exec_details) = &self.exec_details {
             exec_details.traffic.add_request(size_i64, mpp, cross_zone);
-        } else if let Some(details) = &self.details {
-            details.add_request(size_i64, mpp, cross_zone);
         }
         if self.stale_read {
             crate::stats::observe_stale_read_request(size, cross_zone);
@@ -166,8 +68,6 @@ impl NetworkCollector<'_> {
         let mpp = self.endpoint_type == crate::store::EndpointType::TiFlash;
         if let Some(exec_details) = &self.exec_details {
             exec_details.traffic.add_response(size_i64, mpp, cross_zone);
-        } else if let Some(details) = &self.details {
-            details.add_response(size_i64, mpp, cross_zone);
         }
         if self.stale_read {
             crate::stats::observe_stale_read_response(size, cross_zone);
@@ -193,20 +93,20 @@ mod tests {
     use crate::kv::AccessLocationType;
     use crate::proto::{kvrpcpb, mpp};
     use crate::store::{EndpointType, Request};
+    use crate::util::ExecDetails;
     use serial_test::serial;
 
     fn collector(
-        details: Arc<NetworkTrafficDetails>,
+        details: &ExecDetails,
         stale_read: bool,
         access_location: AccessLocationType,
         endpoint_type: EndpointType,
-    ) -> NetworkCollector<'static> {
+    ) -> NetworkCollector<'_> {
         NetworkCollector {
             stale_read,
             access_location,
             endpoint_type,
-            exec_details: None,
-            details: Some(details),
+            exec_details: Some(details),
         }
     }
 
@@ -214,7 +114,7 @@ mod tests {
     #[serial]
     #[allow(non_snake_case)]
     fn source_go_metrics_collector_TestNetworkCollectorOnReq() {
-        let details = Arc::new(NetworkTrafficDetails::default());
+        let details = ExecDetails::default();
         let ordinary = kvrpcpb::GetRequest {
             context: Some(kvrpcpb::Context {
                 busy_threshold_ms: 50,
@@ -235,7 +135,7 @@ mod tests {
         assert_eq!(stale.network_request_size(), 10);
 
         collector(
-            details.clone(),
+            &details,
             false,
             AccessLocationType::LocalZone,
             EndpointType::TiKv,
@@ -244,14 +144,14 @@ mod tests {
         let stale_request_before = crate::stats::stale_read_request_count("local");
         let stale_out_before = crate::stats::stale_read_bytes("local", "out");
         collector(
-            details.clone(),
+            &details,
             true,
             AccessLocationType::LocalZone,
             EndpointType::TiKv,
         )
         .on_request(&stale);
-        assert_eq!(details.snapshot().sent_kv_total, 20);
-        assert_eq!(details.snapshot().sent_kv_cross_zone, 0);
+        assert_eq!(details.traffic.snapshot().sent_kv_total, 20);
+        assert_eq!(details.traffic.snapshot().sent_kv_cross_zone, 0);
         assert_eq!(
             crate::stats::stale_read_request_count("local") - stale_request_before,
             1
@@ -266,7 +166,7 @@ mod tests {
     #[serial]
     #[allow(non_snake_case)]
     fn source_go_metrics_collector_TestNetworkCollectorOnResp() {
-        let details = Arc::new(NetworkTrafficDetails::default());
+        let details = ExecDetails::default();
         let ordinary = kvrpcpb::GetRequest {
             key: b"key".to_vec(),
             ..Default::default()
@@ -290,7 +190,7 @@ mod tests {
         assert_eq!(crate::store::network_response_size(&ordinary_response), 7);
         assert_eq!(crate::store::network_response_size(&stale_response), 13);
         collector(
-            details.clone(),
+            &details,
             false,
             AccessLocationType::LocalZone,
             EndpointType::TiKv,
@@ -298,14 +198,14 @@ mod tests {
         .on_response(&ordinary, &ordinary_response, None, None);
         let stale_in_before = crate::stats::stale_read_bytes("local", "in");
         collector(
-            details.clone(),
+            &details,
             true,
             AccessLocationType::LocalZone,
             EndpointType::TiKv,
         )
         .on_response(&stale, &stale_response, None, None);
-        assert_eq!(details.snapshot().received_kv_total, 20);
-        assert_eq!(details.snapshot().received_kv_cross_zone, 0);
+        assert_eq!(details.traffic.snapshot().received_kv_total, 20);
+        assert_eq!(details.traffic.snapshot().received_kv_cross_zone, 0);
         assert_eq!(
             crate::stats::stale_read_bytes("local", "in") - stale_in_before,
             13
@@ -316,7 +216,7 @@ mod tests {
     #[serial]
     #[allow(non_snake_case)]
     fn source_go_region_request3_TestStaleReadMetrics() {
-        let details = Arc::new(NetworkTrafficDetails::default());
+        let details = ExecDetails::default();
         let mpp_request = mpp::DispatchTaskRequest {
             encoded_plan: vec![1, 2],
             ..Default::default()
@@ -329,14 +229,14 @@ mod tests {
             ..Default::default()
         };
         let mpp = collector(
-            details.clone(),
+            &details,
             false,
             AccessLocationType::CrossZone,
             EndpointType::TiFlash,
         );
         let request_size = mpp.on_request(&mpp_request);
         mpp.on_response(&mpp_request, &mpp_response, request_size, None);
-        let snapshot = details.snapshot();
+        let snapshot = details.traffic.snapshot();
         assert_eq!(
             snapshot.sent_mpp_total,
             mpp_request.network_request_size() as i64
@@ -365,7 +265,7 @@ mod tests {
         };
         let before = crate::stats::read_request_bytes_samples("follower", "cross-zone");
         let follower_traffic = collector(
-            details,
+            &details,
             false,
             AccessLocationType::CrossZone,
             EndpointType::TiKv,

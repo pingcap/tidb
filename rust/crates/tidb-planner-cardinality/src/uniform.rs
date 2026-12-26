@@ -20,7 +20,7 @@
 //! and preserves only the source arithmetic.  It does not create a histogram,
 //! inspect a session, or publish the risk variable to a plan context.
 
-use super::{go_max, go_min, out_of_range::out_of_range_full_ndv};
+use super::out_of_range::out_of_range_full_ndv;
 use tidb_stats::RowEstimate;
 
 /// Caller-owned statistics required by the source uniform equality helper.
@@ -77,7 +77,7 @@ pub fn estimate_uniform_equality(stats: UniformEqualityStats) -> RowEstimate {
         if hist_ndv > 0.0 && stats.modify_count == 0 {
             let min_topn = stats.topn_min_count.unwrap_or(0.0);
             let min_topn_minus_one = (min_topn as u64).wrapping_sub(1) as f64;
-            return tidb_stats::default_row_est(go_max(min_topn_minus_one, 1.0));
+            return tidb_stats::default_row_est(tidb_mathutil::float_max(min_topn_minus_one, 1.0));
         }
 
         // An empty histogram has no non-NULL count; derive it from the
@@ -103,7 +103,7 @@ pub fn estimate_uniform_equality(stats: UniformEqualityStats) -> RowEstimate {
         let mut skew_estimate = not_null_count - (hist_ndv - 1.0);
         if let Some(min_topn) = stats.topn_min_count {
             if min_topn > 0.0 {
-                skew_estimate = go_min(skew_estimate, min_topn);
+                skew_estimate = tidb_mathutil::float_min(skew_estimate, min_topn);
             }
         }
         return tidb_stats::calculate_skew_ratio_counts(

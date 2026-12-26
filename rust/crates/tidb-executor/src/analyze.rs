@@ -287,16 +287,6 @@ pub struct AnalyzedColumn {
     pub name: String,
     /// The declared type, used by Go's prefix-index truncation rule.
     pub field_type: FieldType,
-    /// What a row with no entry for this column at all reads as.
-    ///
-    /// Not NULL: a row written before an `ALTER TABLE ... ADD COLUMN` carries
-    /// nothing for the added column, and TiDB substitutes the column's
-    /// `OriginDefaultValue` on read -- Go encodes it into the analyze scan
-    /// request itself (`pkg/executor/builder.go:3246`
-    /// `tables.SetPBColumnsDefaultValue`). Reading those rows as NULL would
-    /// give the column a `null_count` of every old row and no bucket covering
-    /// the default, so `WHERE c = <default>` would estimate ~0 rows.
-    pub absent_value: Datum,
     /// The collation whose sort key replaces the value, when the column has
     /// one. `None` covers every non-string column and `ENUM`/`SET`, whose
     /// order is their declaration order rather than any collation's.
@@ -1124,7 +1114,6 @@ mod tests {
                 id: 1,
                 name: "a".to_owned(),
                 field_type: FieldType::new(FieldTypeCode::LongLong),
-                absent_value: Datum::Null,
                 collation: None,
             }],
             Vec::new(),
@@ -1153,7 +1142,6 @@ mod tests {
             id: position as i64 + 1,
             name: format!("c{position}"),
             field_type: FieldType::new(code),
-            absent_value: Datum::Null,
             collation: (position == 0).then_some(Collation::Utf8Mb4GeneralCi),
         })
         .collect();

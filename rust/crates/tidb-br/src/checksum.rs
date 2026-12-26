@@ -18,16 +18,17 @@
 //! key prefix to the new one in TiKV (`ChecksumRewriteRule`).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use prost::Message;
 use tidb_distsql::RequestBuilder;
 use tidb_gocontext::Context;
 use tidb_model::{IndexInfo, SchemaState, TableInfo};
 use tidb_proto::tipb;
-use tidb_kv::TransportRequest;
+use tidb_kv::{KvRequestMetadata, TransportRequest};
 
 use crate::errors::{self, Result};
-use crate::utils::backoff::new_checksum_backoff_strategy;
+use crate::utils::backoff::{new_checksum_backoff_strategy, CHECKSUM_WAIT_INTERVAL};
 use crate::utils::retry::with_retry;
 
 /// Go `vardef.DefDistSQLScanConcurrency`.
@@ -112,6 +113,13 @@ impl<'a> ExecutorBuilder<'a> {
         self
     }
 
+    /// Go `SetRequestSource`.
+    #[must_use]
+    pub fn set_request_source(mut self, source: tidb_kv::RequestSource) -> Self {
+        self.request_source = source;
+        self
+    }
+
     /// Go `Build`.
     ///
     /// # Errors
@@ -121,11 +129,12 @@ impl<'a> ExecutorBuilder<'a> {
         Ok(Executor {
             reqs: self.build_checksum_request()?,
             backoff_weight: self.backoff_weight,
+            retry_wait: CHECKSUM_WAIT_INTERVAL,
         })
     }
 
     /// Go `buildChecksumRequest`.
-    fn build_checksum_request(&self) -> Result<Vec<TransportRequest>> {
+    fn build_checksum_request(&self) -> Result<Vec<KvRequestMetadata>> {
         let mut reqs = Vec::new();
         let old_table_id = self.old_table.map_or(0, |t| t.id);
         reqs.extend(self.build_request(self.table.id, old_table_id)?);
@@ -147,7 +156,7 @@ impl<'a> ExecutorBuilder<'a> {
 
     /// Go `buildRequest`: the record range, then each public index. Go
     /// panics when the old table lacks an index of the new one.
-    fn build_request(&self, table_id: i64, old_table_id: i64) -> Result<Vec<TransportRequest>> {
+    fn build_request(&self, table_id: i64, old_table_id: i64) -> Result<Vec<KvRequestMetadata>> {
         let mut reqs = vec![self.build_table_request(table_id, old_table_id)?];
         for index in self.table.indices.iter_deref() {
             let index = index.read();
@@ -182,7 +191,7 @@ impl<'a> ExecutorBuilder<'a> {
     }
 
     /// Go `buildTableRequest`.
-    fn build_table_request(&self, table_id: i64, old_table_id: i64) -> Result<TransportRequest> {
+    fn build_table_request(&self, table_id: i64, old_table_id: i64) -> Result<KvRequestMetadata> {
         let rule = self.old_table.map(|_| tipb::ChecksumRewriteRule {
             old_prefix: Some(
                 [
@@ -223,7 +232,7 @@ impl<'a> ExecutorBuilder<'a> {
         index: &IndexInfo,
         old_table_id: i64,
         old_index: Option<&IndexInfo>,
-    ) -> Result<TransportRequest> {
+    ) -> Result<KvRequestMetadata> {
         let rule = old_index.map(|old| tipb::ChecksumRewriteRule {
             old_prefix: Some(
                 [
@@ -260,7 +269,7 @@ impl<'a> ExecutorBuilder<'a> {
         &self,
         mut builder: RequestBuilder,
         checksum: &tipb::ChecksumRequest,
-    ) -> Result<TransportRequest> {
+    ) -> Result<KvRequestMetadata> {
         builder
             .set_start_ts(self.ts)
             .set_checksum_request(checksum.encode_to_vec())
@@ -269,7 +278,7 @@ impl<'a> ExecutorBuilder<'a> {
             .set_resource_group_name(self.resource_group_name.clone())
             .set_request_source(self.request_source.clone());
         builder
-            .build_transport_request(Arc::new(tidb_kv::CancelHandle::default()))
+            .build()
             .map_err(|e| errors::errorf(format!("checksum request: {e:?}")))
     }
 }
@@ -315,21 +324,34 @@ fn send_checksum_request(
     let mut res = tidb_distsql::checksum(client, req).map_err(errors::errorf)?;
     let mut resp = tipb::ChecksumResponse::default();
     let read = (|| {
-        while let Some(data) = res.next_raw().map_err(|e| errors::errorf(e.to_string()))? {
+        while let Some(data) = res.next_raw().map_err(response_error)? {
             let checksum = tipb::ChecksumResponse::decode(data.as_slice())
-                .map_err(|e| errors::errorf(e.to_string()))?;
+                .map_err(|e| Arc::new(e) as errors::Error)?;
             update_checksum_response(&mut resp, &checksum);
         }
         Ok(())
     })();
-    res.close().map_err(|e| errors::errorf(e.to_string()))?;
+    res.close().map_err(response_error)?;
     read.map(|()| resp)
+}
+
+/// Go `ToTiDBErr`'s identity, kept for `IsRetryableError`.
+fn response_error(error: tidb_kv::QueryResponseError) -> errors::Error {
+    match error {
+        tidb_kv::QueryResponseError::Sql { code, message } => {
+            Arc::new(tidb_terror::MysqlError::sql_error(code, message))
+        }
+        tidb_kv::QueryResponseError::Cancelled => Arc::new(tidb_gocontext::CtxError::Canceled),
+        error => Arc::new(error),
+    }
 }
 
 /// Go `Executor`.
 pub struct Executor {
-    reqs: Vec<TransportRequest>,
+    reqs: Vec<KvRequestMetadata>,
     backoff_weight: i32,
+    /// Go `utils.ChecksumWaitInterval`.
+    retry_wait: Duration,
 }
 
 impl Executor {
@@ -345,6 +367,17 @@ impl Executor {
         self.reqs.is_empty()
     }
 
+    /// Go `Each`, whose callers only change the requests.
+    pub fn each(&mut self, f: impl FnMut(&mut KvRequestMetadata)) {
+        self.reqs.iter_mut().for_each(f);
+    }
+
+    /// Lets a test retry without the seconds between two attempts.
+    #[doc(hidden)]
+    pub fn set_retry_wait(&mut self, wait: Duration) {
+        self.retry_wait = wait;
+    }
+
     /// Go `RawRequests`.
     ///
     /// # Errors
@@ -353,7 +386,7 @@ impl Executor {
         self.reqs
             .iter()
             .map(|r| {
-                tipb::ChecksumRequest::decode(r.metadata().data.as_deref().unwrap_or_default())
+                tipb::ChecksumRequest::decode(r.data.as_deref().unwrap_or_default())
                     .map_err(|e| errors::errorf(e.to_string()))
             })
             .collect()
@@ -370,11 +403,16 @@ impl Executor {
         client: &dyn tidb_kv::Client,
         mut update: impl FnMut(),
     ) -> Result<tipb::ChecksumResponse> {
-        let _ = self.backoff_weight;
+        let mut variables = tikv_client::Variables::default();
+        if self.backoff_weight > 0 {
+            variables.backoff_weight = self.backoff_weight;
+        }
+        let variables = Arc::new(variables);
         let mut total = tipb::ChecksumResponse::default();
         for req in &self.reqs {
             // Go sends each request with `ctx`, whose end aborts it.
-            let req = &TransportRequest::new(req.metadata().clone(), tidb_kv::CancelHandle::under(ctx));
+            let req = &TransportRequest::new(req.clone(), tidb_kv::CancelHandle::under(ctx))
+                .with_variables(Arc::clone(&variables));
             let mut resp = None;
             with_retry(
                 ctx,
@@ -390,7 +428,7 @@ impl Executor {
                     resp = Some(r?);
                     Ok(())
                 },
-                &mut new_checksum_backoff_strategy(),
+                &mut new_checksum_backoff_strategy(self.retry_wait),
             )?;
             update_checksum_response(&mut total, resp.as_ref().unwrap());
             update();

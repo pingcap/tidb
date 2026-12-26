@@ -780,92 +780,6 @@ fn sort_handles_for_keep_order(
     });
 }
 
-/// Go `MaxOneRowExec`: emit one row (NULL when the child is empty) and reject
-/// a second row. The retained physical operator caps its child request at two;
-/// this executor still performs the second pull because not every child fills
-/// a requested chunk.
-struct MaxOneRowExec {
-    meta: ExecutorMeta,
-    child: Box<dyn Executor>,
-    evaluated: bool,
-}
-
-impl MaxOneRowExec {
-    fn new(meta: ExecutorMeta, child: Box<dyn Executor>) -> Self {
-        Self {
-            meta,
-            child,
-            evaluated: false,
-        }
-    }
-}
-
-impl Executor for MaxOneRowExec {
-    fn open(&mut self) -> Result<(), crate::ExecError> {
-        self.evaluated = false;
-        self.child.open()
-    }
-
-    fn next(&mut self, req: &mut Chunk) -> Result<(), crate::ExecError> {
-        req.reset();
-        if self.evaluated {
-            return Ok(());
-        }
-        self.evaluated = true;
-        self.child.next(req)?;
-        match req.num_rows() {
-            0 => {
-                if self.meta.schema().is_empty() {
-                    req.set_num_virtual_rows(1);
-                } else {
-                    for column in 0..self.meta.schema().len() {
-                        req.append_null(column);
-                    }
-                }
-                Ok(())
-            }
-            1 => {
-                let mut extra = self.child.new_chunk();
-                self.child.next(&mut extra)?;
-                if extra.num_rows() == 0 {
-                    Ok(())
-                } else {
-                    Err(tidb_exeerrors::ERR_SUBQUERY_MORE_THAN1_ROW
-                        .gen_with_stack_by_args(&[])
-                        .into())
-                }
-            }
-            _ => Err(tidb_exeerrors::ERR_SUBQUERY_MORE_THAN1_ROW
-                .gen_with_stack_by_args(&[])
-                .into()),
-        }
-    }
-
-    fn close(&mut self) -> Result<(), crate::ExecError> {
-        self.child.close()
-    }
-
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
-    }
-}
-
 /// Go `buildCheckTable`'s lookups: each reader built by
 /// `buildNoRangeIndexLookUpReader` and armed by `buildIndexLookUpChecker`.
 ///
@@ -7362,7 +7276,7 @@ fn build_with_state(
             // `newBaseExecutor`, whose `AllocPool` is the session's.
             let executor_meta = ExecutorMeta::new(plan_schema_owned(plan)?, i64::from(plan.base().base.id()), 2, 2)
                 .with_alloc_pool(ctx.chunk_allocator());
-            Ok(Box::new(MaxOneRowExec::new(executor_meta, child)) as Box<dyn Executor>)
+            Ok(Box::new(crate::max_one_row::MaxOneRowExec::new(executor_meta, child)) as Box<dyn Executor>)
         }
         PhysicalPlan::NominalSort(_) => build_with_state(only_child(plan)?, catalog, ctx, state),
         PhysicalPlan::UnionScan(union_scan) => {

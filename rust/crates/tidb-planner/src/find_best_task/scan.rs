@@ -93,7 +93,6 @@ pub(super) fn new_physical_table_scan(
         by_items: Vec::new(),
         access_condition: Default::default(),
         range_info: String::new(),
-        tikv_pushdown: None,
         plan_part_info: None,
         filter_condition: Default::default(),
         late_materialization_filter_condition: Vec::new(),
@@ -219,8 +218,6 @@ pub(super) fn new_physical_index_scan(
         grouped_ranges: Vec::new(),
         by_items: Vec::new(),
         range_info: String::new(),
-        covering_ranges: Vec::new(),
-        tikv_pushdown: None,
         prop: None,
     })
 }

@@ -521,11 +521,7 @@ struct ScheduleEvalContext {
 
 impl ScheduleEvalContext {
     fn date_modes(&self) -> tidb_datatype::DateModes {
-        tidb_datatype::DateModes {
-            no_zero_date: self.sql_mode.has_no_zero_date_mode(),
-            no_zero_in_date: self.sql_mode.has_no_zero_in_date_mode(),
-            allow_invalid_dates: self.sql_mode.has_allow_invalid_dates_mode(),
-        }
+        self.sql_mode.into()
     }
 }
 

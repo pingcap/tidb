@@ -48,7 +48,7 @@ impl Session {
         let statement = match stmt {
             tidb_ast::Stmt::Session(session) => match &**session {
                 tidb_ast::SessionStmt::Execute { name, .. } => {
-                    &self.prepared_statements.get(name)?.statement
+                    self.prepared_statements.get(name)?.ast.statement()
                 }
                 _ => stmt,
             },
@@ -224,7 +224,7 @@ impl Session {
                 statement.id,
                 PreparedStmtInfo {
                     name: name.clone(),
-                    stmt_text: statement.original_sql.clone(),
+                    stmt_text: statement.ast.sql().to_owned(),
                     stmt_db: statement.database.clone(),
                     param_types: Vec::new(),
                 },

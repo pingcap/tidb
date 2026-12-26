@@ -28,10 +28,6 @@ use std::sync::Arc;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::FieldType;
 use tidb_distsql::select_response::SelectResponseIter;
-use tidb_distsql::{
-    ExecutorKind, ExecutorShape,
-    RequestEnvelope,
-};
 use tidb_driver_error::ExecError;
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_expr::schema::Schema;
@@ -194,27 +190,6 @@ mod paging_size_bytes_tests {
         assert_eq!((allowed, denied, first, second, rc_off), (4_194_304, 0, 4_194_304, 4_194_304, 0));
         assert_eq!(schema_answers, [1_048_576, 0, 0, 0]);
     }
-}
-
-/// The executor shapes `RequestBuilder.SetDAGRequest` reads off the DAG.
-pub(crate) fn executor_shapes(dag: &tipb::DagRequest) -> RequestEnvelope {
-    RequestEnvelope::new(
-        dag.executors
-            .iter()
-            .map(|executor| {
-                match executor.tp.and_then(|tp| tipb::ExecType::try_from(tp).ok()) {
-                    Some(tipb::ExecType::TypeTableScan) => {
-                        ExecutorShape::new(ExecutorKind::TableScan)
-                    }
-                    Some(tipb::ExecType::TypeLimit) => ExecutorShape::limit(
-                        executor.limit.as_ref().and_then(|limit| limit.limit).unwrap_or(0),
-                        None,
-                    ),
-                    _ => ExecutorShape::new(ExecutorKind::Other),
-                }
-            })
-            .collect(),
-    )
 }
 
 /// The `kv.TiDB` store's request facts of a [`TableReaderExecutor`].

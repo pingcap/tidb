@@ -343,13 +343,10 @@ impl<PdC: PdClient> Client<PdC> {
     }
 
     fn column_family_from_name(cf: &str) -> Option<ColumnFamily> {
-        match cf {
-            "" => None,
-            "default" => Some(ColumnFamily::Default),
-            "lock" => Some(ColumnFamily::Lock),
-            "write" => Some(ColumnFamily::Write),
-            custom => Some(ColumnFamily::Custom(custom.to_owned())),
+        if cf.is_empty() {
+            return None;
         }
+        ColumnFamily::try_from(cf).ok()
     }
 
     fn with_cf_option(&self, cf: Option<ColumnFamily>) -> Self {

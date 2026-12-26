@@ -602,7 +602,7 @@ fn variable_literal(raw: &str) -> Cow<'_, str> {
     };
     let suffix = &raw[start..];
     let name = if suffix.starts_with('`') {
-        Cow::Owned(suffix[1..suffix.len() - 1].replace("``", "`"))
+        tidb_lexer::unquote_backticks(suffix, tidb_charset::Encoding::Utf8)
     } else {
         string_literal(suffix)
     };

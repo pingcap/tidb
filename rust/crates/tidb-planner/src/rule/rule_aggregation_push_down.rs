@@ -324,10 +324,10 @@ fn make_new_agg(
 /// Go `getDefaultValues` (`rule_aggregation_push_down.go:293`): one value per
 /// aggregate for the outer-join NULL row; `None` when any function cannot
 /// produce one (evaluation error or the avg/group_concat arm).
-fn get_default_values(agg: &LogicalAggregation, child_schema: &Schema) -> Option<Vec<Datum>> {
+fn get_default_values(ctx: &RuleContext<'_>, agg: &LogicalAggregation, child_schema: &Schema) -> Option<Vec<Datum>> {
     let mut default_values = Vec::with_capacity(agg.agg_funcs.len());
     for agg_func in &agg.agg_funcs {
-        match agg_func.eval_null_value_in_outer_join(&NoColumns, child_schema) {
+        match agg_func.eval_null_value_in_outer_join(ctx.builder, child_schema) {
             Ok((value, true)) => default_values.push(value),
             // Go treats an evaluation error as "no default value".
             _ => return None,
@@ -403,7 +403,7 @@ fn try_to_push_down_agg(
     if (child_idx == 0 && join_type == LogicalJoinType::RightOuter)
         || (child_idx == 1 && join_type == LogicalJoinType::LeftOuter)
     {
-        match get_default_values(agg, &child_schema) {
+        match get_default_values(ctx, agg, &child_schema) {
             Some(values) => join.default_values = values,
             None => {
                 join.default_values = Vec::new();

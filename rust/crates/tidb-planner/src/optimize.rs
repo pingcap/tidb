@@ -2051,9 +2051,7 @@ pub fn gen_brief_plan(
     let mut plan_text: Vec<Vec<String>> = Vec::new();
     for root in roots.into_iter().map(crate::flat_plan::into_plan_order) {
         let mut explain = crate::explain::Explain::new(
-            crate::flat_plan::planner_explain_format(
-                tidb_sessionctx::explain_format::ExplainFormat::Brief,
-            ),
+            tidb_sessionctx::explain_format::ExplainFormat::Brief,
             false,
             root,
         );

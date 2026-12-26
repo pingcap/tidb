@@ -1305,6 +1305,7 @@ dependencies = [
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
+ "tidb-chunk",
  "tidb-config",
  "tidb-copr",
  "tidb-cpu",
@@ -6653,6 +6654,7 @@ dependencies = [
  "tidb-logutil",
  "tidb-mathutil",
  "tidb-memory",
+ "tidb-meta",
  "tidb-metrics",
  "tidb-model",
  "tidb-mysql",
@@ -9421,8 +9423,11 @@ dependencies = [
  "itoa",
  "tidb-cgroup",
  "tidb-charset",
+ "tidb-chunk",
  "tidb-datatype",
  "tidb-dev-unify",
+ "tidb-disk",
+ "tidb-encrypt",
  "tidb-failpoint",
  "tidb-go-strconv",
  "tidb-goruntime",
@@ -9431,7 +9436,7 @@ dependencies = [
  "tidb-logutil",
  "tidb-memory",
  "tidb-mysql",
- "tidb-server-internal-column",
+ "tidb-spill-storage",
  "tidb-sqlkiller",
  "tidb-tracing",
 ]
@@ -13910,7 +13915,13 @@ version = "0.0.0"
 dependencies = [
  "smol_str",
  "tidb-cgroup",
+ "tidb-charset",
+ "tidb-chunk",
+ "tidb-datatype",
  "tidb-dev-unify",
+ "tidb-disk",
+ "tidb-encrypt",
+ "tidb-errno",
  "tidb-failpoint",
  "tidb-format-textrow",
  "tidb-goruntime",
@@ -13919,9 +13930,11 @@ dependencies = [
  "tidb-jemalloc",
  "tidb-logutil",
  "tidb-memory",
- "tidb-protocol",
+ "tidb-server-err",
  "tidb-server-internal-dump",
+ "tidb-spill-storage",
  "tidb-sqlkiller",
+ "tidb-terror",
  "tidb-tracing",
 ]
 
@@ -13929,8 +13942,17 @@ dependencies = [
 name = "tidb-server-internal-dump"
 version = "0.0.0"
 dependencies = [
+ "tidb-cgroup",
+ "tidb-datatype",
  "tidb-dev-unify",
+ "tidb-failpoint",
+ "tidb-goruntime",
+ "tidb-intest",
  "tidb-jemalloc",
+ "tidb-logutil",
+ "tidb-memory",
+ "tidb-sqlkiller",
+ "tidb-tracing",
 ]
 
 [[package]]
@@ -16022,6 +16044,7 @@ dependencies = [
  "tidb-sqlkiller",
  "tidb-store-driver-error",
  "tidb-store-driver-txn",
+ "tidb-stringutil",
  "tidb-structure",
  "tidb-table",
  "tidb-tablecodec",
@@ -16378,6 +16401,7 @@ dependencies = [
  "tidb-rowcodec",
  "tidb-spill-storage",
  "tidb-sqlkiller",
+ "tidb-stringutil",
  "tidb-terror",
  "tidb-tracing",
 ]

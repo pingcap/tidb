@@ -56,11 +56,9 @@ pub mod error_packet;
 pub mod command;
 /// Result-set packets: column definitions, rows and EOF.
 pub mod resultset;
-pub mod resultset_stream;
 pub mod server_errors;
 pub mod plugin_errors;
 pub mod column_convert;
-pub mod connection_resultset;
 mod connection_writers;
 mod cursor_state;
 pub mod driver;

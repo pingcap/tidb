@@ -22,98 +22,42 @@
 //!
 //! Like Go, `PREPARE` retains the parsed statement and `EXECUTE` installs each
 //! execute-time value on a cloned `?` marker before the ordinary statement
-//! planner/executor runs it. SQL PREPARE and the binary protocol therefore
-//! share the same bound-AST execution path. Two consequences are handled here:
+//! planner/executor runs it. SQL PREPARE and the binary protocol share
+//! [`super::prepared_ast::PreparedAst`].
 //!
 //! * The value comes from the USER VARIABLE's datum at execute time, which is
 //!   Go's `usingParam.Eval` over the `ast.VariableExpr` the parser put in the
 //!   `USING` list. An unset variable is NULL, captured from TiDB:
 //!   `EXECUTE st USING @never_set` returns NULL rather than failing.
-//! * An unaliased select field's COLUMN NAME is the field's original text, so
-//!   Go answers `PREPARE st FROM 'select ?+1, ?'` with the headers `?+1` and
-//!   `?` -- not the bound literals. [`alias_marker_fields`] pins those names
-//!   at prepare time, before any value exists to substitute.
 //!
 //! Marker-free queries validate their plans at PREPARE. Marker-bearing queries
 //! still defer some planning errors until EXECUTE.
-//!
-//! # Two divergences this exposed that are NOT the binding's
-//!
-//! Making these statements run reveals gaps that a written statement has
-//! equally, and both were checked in that written form before being attributed
-//! elsewhere:
-//!
-//! * `SELECT * FROM t WHERE pk = 1.0` over `t(pk int primary key)` holding
-//!   `pk = 1` returns NO ROW here while TiDB returns the row. The written
-//!   literal behaves identically to the bound parameter, so the gap is in
-//!   comparing an integer column against a decimal or a numeric string, not in
-//!   binding (`planner/core/tests/prepare/prepare`'s `execute stmt using @a3`
-//!   and `@a4`).
-//! * An unaliased `row_number() over ()` reports the column name `__window_0`
-//!   rather than its source text. That is the window projection's own naming,
-//!   which [`pin_field_names`] cannot reach: the statement carries no marker,
-//!   so it is never restored.
 
 #[allow(unused_imports)]
 use super::*;
 use std::collections::HashMap;
 use tidb_variable::user_vars::UserVarsReader;
 
-use tidb_ast::{Expr, PrepareSource, QueryStmt, SelectField, Stmt};
+use tidb_ast::{PrepareSource, QueryStmt, Stmt};
 use tidb_datatype::Datum;
 use crate::DriverError;
 
 
-/// One prepared statement of a session: Go's retained `PlanCacheStmt` input
-/// plus the cache-owned physical SELECT descriptor.
+/// One statement a SQL `PREPARE` named: Go's `PlanCacheStmt` in
+/// `SessionVars.PreparedStmts`, found through `PreparedStmtNameToID`.
 #[derive(Debug, Clone)]
 pub struct PreparedStatement {
     /// The statement id `PREPARE` returned to the client.
     pub id: u32,
-    /// The statement text as the client prepared it.
-    pub original_sql: String,
     /// Go `PlanCacheStmt.NormalizedSQL`: computed once at `PREPARE` so
     /// `EXECUTE` does not re-normalize the prepared SQL text.
     pub normalized_sql: String,
     /// Go `PlanCacheStmt.SQLDigest`: computed once at `PREPARE`.
     pub sql_digest: tidb_parser::Digest,
-    /// The current database at `PREPARE`.
+    /// Go `PlanCacheStmt.StmtDB`: the current database at `PREPARE`.
     pub database: String,
-    /// The statement text to run, with every unaliased marker-bearing select
-    /// field already carrying its Go column name (see [`alias_marker_fields`]).
-    pub sql: String,
-    /// Go `PlanCacheStmt.PreparedAst`: the one PREPARE-time parse cloned and
-    /// bound on every EXECUTE. No execute reparses restored SQL.
-    pub statement: Stmt,
-    /// Go `PlanCacheStmt.VisitInfos`: derived once at PREPARE against the
-    /// database current then, checked by every EXECUTE.
-    pub privilege_requests: Vec<crate::table_privilege::TablePrivilegeRequest>,
-    /// Go `PlanCacheStmt.ParamCount`: the number of `?` markers the statement
-    /// carries, which fixes exactly how many values an `EXECUTE` must supply.
-    pub param_count: usize,
-    /// Go `PlanCacheStmt.StmtCacheable` and `UncacheableReason`, decided ONCE
-    /// at `PREPARE` by `IsASTCacheable` -- an uncacheable statement never
-    /// reports a hit, and never pays the walk again.
-    pub cacheable: Result<(), String>,
-    /// SELECT syntax and cache-key metadata. Physical entries belong to the
-    /// session cache; hits rebuild its tree in place before execution.
-    pub select_plan: Option<std::sync::Arc<crate::PlanCacheStmt>>,
-    /// INSERT/UPDATE/DELETE syntax and cache-key metadata. The ordinary DML
-    /// executor consumes the physical root from the same session cache.
-    pub dml_plan: Option<std::sync::Arc<crate::PlanCacheStmt>>,
-    /// Go `PlanCacheStmt.SchemaVersion`: the schema version the statement was
-    /// last preprocessed against. An EXECUTE under another version
-    /// re-preprocesses, and a failure there is `ErrSchemaChanged`.
-    pub schema_version: u64,
-    /// Go `PlanCacheStmt.SnapshotTSEvaluator`.
-    pub snapshot_ts_evaluator: Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
-    /// The charset the statement was parsed with, which its literals keep.
-    pub charset_info: tidb_variable::vars::CharsetInfo,
-    /// Go `PlanCacheStmt.dbName` / `tblName`.
-    pub table_names: crate::compiler::prepared_ast::PreparedTableNames,
-    /// The tables the build resolved (`StmtCtx.RelatedTableIDs`), a view's
-    /// base tables included, as `(database, name)`.
-    pub related_tables: Vec<(tidb_ast::Name, tidb_ast::Name)>,
+    /// What `GeneratePlanCacheStmtWithAST` kept of the statement.
+    pub ast: super::prepared_ast::PreparedAst,
 }
 
 /// SQL names retain their shared connection-wide prepared statement ID.
@@ -131,7 +75,7 @@ pub type PreparedStore = HashMap<String, PreparedStatement>;
 /// `prepare pe from 'execute ob using @one'` is
 /// `[executor:1295]This command is not supported in the prepared statement
 /// protocol yet`, and so is `prepare stmt from "load data local infile ..."`.
-fn is_unpreparable(stmt: &Stmt) -> bool {
+pub(super) fn is_unpreparable(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Session(session) => matches!(
             &**session,
@@ -153,77 +97,7 @@ fn is_unpreparable(stmt: &Stmt) -> bool {
     }
 }
 
-/// Pins the column name of every unaliased top-level select field to the text
-/// the user wrote, so the restore that binding performs cannot rename it.
-///
-/// Go names an unaliased field after its OWN SOURCE TEXT
-/// (`ast.SelectField.Text()`), and nothing about executing a prepared
-/// statement changes that text. This tier binds by restoring the statement,
-/// and restore is a canonical printer rather than the source: it writes
-/// `SUM(`b`)` where the user wrote `sum(b)`, and it writes the bound literal
-/// where the user wrote `?`. Either would rename the column.
-///
-/// Both halves are captured from TiDB:
-///
-/// ```text
-/// prepare stmt from 'select ?+1, ?';  execute stmt using @i, @i  -- @i = 7
-///   RS[?+1|?]      8|7
-/// prepare stmt2 from 'select sum(b) from t ... = ?';  execute stmt2 using @v
-///   RS[sum(b)]     10
-/// ```
-///
-/// # A bare COLUMN REFERENCE is not named from the source text, and must not
-/// be pinned
-///
-/// The source-text rule above is `buildProjectionFieldNameFromExpressions`,
-/// and `buildProjectionField` only reaches it for a field that is NOT a
-/// column reference. A field whose expression is an `ast.ColumnNameExpr`
-/// takes `buildProjectionFieldNameFromColumns` instead, which names it
-/// `colNameField.Name.Name` -- the column IDENTIFIER, with the qualifier
-/// dropped. So `select m1.a` is the column `a` however it is printed, and
-/// restore cannot rename it.
-///
-/// Pinning such a field is therefore not a no-op, it is a REGRESSION: it
-/// installs `m1.a` as an explicit alias, and an explicit alias is the one
-/// thing that DOES override the column identifier
-/// (`if origField.AsName.L == ""`). `executor/jointest/join`'s
-/// `execute stmt1 using @a` over `select m1.a from t as m1 where m1.a in
-/// (select m2.b+? from t as m2)` is recorded with the header `a`; this tier
-/// printed `m1.a` for exactly that reason, and printed the correct `a` for
-/// the same statement prepared WITHOUT a `?` (which pins nothing).
-///
-/// Returns whether anything was pinned, which tells the caller whether the
-/// statement has to be restored rather than kept as written.
-fn pin_field_names(stmt: &mut Stmt) -> bool {
-    let Stmt::Query(query) = stmt else {
-        return false;
-    };
-    let QueryStmt::Select(select) = &mut **query else {
-        return false;
-    };
-    // The parser's per-field source bytes, read before the loop takes the
-    // fields mutably. A field whose source was not recorded falls back to its
-    // restored form, which is what the name would have been anyway.
-    let source: Vec<Option<tidb_ast::Name>> = (0..select.fields.fields().len())
-        .map(|index| {
-            select
-                .fields
-                .original_text(index)
-                .map(|bytes| tidb_ast::Name::new(tidb_hack::raw_bytes::bytes_to_str(bytes).trim()))
-                .filter(|text| !text.is_empty())
-        })
-        .collect();
-    let mut pinned = false;
-    for (field, source) in select.fields.fields_mut().iter_mut().zip(source) {
-        if let SelectField::Expr { expr, alias } = field {
-            if alias.is_none() && !matches!(expr, Expr::Column(_)) {
-                *alias = Some(source.unwrap_or_else(|| expr.restore().into()));
-                pinned = true;
-            }
-        }
-    }
-    pinned
-}
+use super::prepared_ast::PreparedAstCompile as _;
 
 /// Go `PrepareExec`, `ExecuteExec` and `DeallocateExec` (`executor/prepared.go`).
 pub trait PrepareExec: super::CompilerSession {
@@ -330,14 +204,14 @@ pub trait PrepareExec: super::CompilerSession {
     fn prepared_statement_sql(&self, name: &str) -> Option<&str> {
         self.prepared_statements_ref()
             .get(name)
-            .map(|prepared| prepared.sql.as_str())
+            .map(|prepared| prepared.ast.sql())
     }
 
     /// The statement a prepared name holds, if this session holds that name.
     fn prepared_statement_node(&self, name: &str) -> Option<&Stmt> {
         self.prepared_statements_ref()
             .get(name)
-            .map(|prepared| &prepared.statement)
+            .map(|prepared| prepared.ast.statement())
     }
 
     /// One `EXECUTE ... USING @name` value: Go `SetParameterValuesIntoSCtx`
@@ -388,7 +262,7 @@ pub trait PrepareExec: super::CompilerSession {
             return None;
         }
         let prepared = self.prepared_statements_ref().get(name)?;
-        let node_runs_it = match &prepared.statement {
+        let node_runs_it = match prepared.ast.statement() {
             Stmt::Ddl(_) => true,
             Stmt::Admin(admin) => match admin.as_ref() {
                 tidb_ast::AdminStmt::AnalyzeTable(_)
@@ -406,10 +280,10 @@ pub trait PrepareExec: super::CompilerSession {
             },
             _ => false,
         };
-        if prepared.param_count != 0 || !node_runs_it {
+        if prepared.ast.parameter_count() != 0 || !node_runs_it {
             return None;
         }
-        Some((prepared.sql.clone(), prepared.statement.clone()))
+        Some((prepared.ast.sql().to_owned(), prepared.ast.statement().clone()))
     }
 
     /// Go `PrepareExec.Next`: parses the statement text and stores it under
@@ -460,147 +334,15 @@ pub trait PrepareExec: super::CompilerSession {
                 tidb_exeerrors::ERR_PREPARE_MULTI.gen_with_stack_by_args(&[]),
             ));
         }
-        let mut statement = statements.remove(0);
-        // Go `GeneratePlanCacheStmtWithAST`: DDL statements can not accept
-        // parameters.
-        if matches!(statement, Stmt::Ddl(_)) && crate::parsed_parameter_count(&statement) > 0 {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_PREPARE_DDL.gen_with_stack_by_args(&[]),
-            ));
-        }
-        // Go `GeneratePlanCacheStmtWithAST`'s own switch, before any planning.
-        if is_unpreparable(&statement) {
-            return Err(DriverError::from(
-                tidb_exeerrors::ERR_UNSUPPORTED_PS.gen_with_stack_by_args(&[]),
-            ));
-        }
-        // Go `Preprocess` at PREPARE (`handleTableName`): the retained
-        // statement names its tables by the database current NOW, so its
-        // requests below and every EXECUTE after a `USE` agree.
-        let preprocessed =
-            tidb_planner::preprocess::preprocess_in_prepare(&mut statement, self.preprocess_context())
-                .map_err(crate::driver::planner_error_to_driver)?;
-        self.append_noop_warnings(&preprocessed);
-        self.deny_missing_tables_without_privileges(&statement)?;
-        let (snapshot_ts_evaluator, stale_info_schema) =
-            self.prepare_stale_read(&statement, &preprocessed)?;
-        let param_count = crate::parsed_parameter_count(&statement);
-        let validated_query = self.prepare_validated_query(&statement)?;
-        // Build statement-local planner state before locking the catalog: the
-        // context's sequence/key-decode snapshots consult that same catalog.
-        // It is PREPARE's own context (Go `ResetContextOfStmt`'s default
-        // arm), which ignores truncation.
-        let planner_context = self
-            .statement_context(false)
-            .with_truncate_level(tidb_exprctx::ErrorLevel::Ignore)
-            .without_optimize_engine_removal();
-        // Go `GeneratePlanCacheStmtWithAST` runs `CacheableWithCtx` here, at
-        // PREPARE, and stores the verdict on the `PlanCacheStmt`.
-        // Go's PREPARE preprocesses against the session's infoschema, LOCAL
-        // temporary tables included, and reads under the open transaction.
-        let reads_stale = stale_info_schema.is_some();
-        let catalog = match stale_info_schema {
-            Some(catalog) => catalog,
-            None => self.with_catalog_scope(true, |catalog| Ok(catalog.clone()))?,
-        };
-        self.check_prepared_tables(&statement, &catalog)?;
-        let (cacheable, select_plan, dml_plan, related_names) = {
-            let cacheable = self.plan_cache_stmt_cacheable(&mut statement, &catalog);
-            self.check_prepare_plan(&statement, validated_query.as_ref(), param_count, &catalog, &planner_context)?;
-            // Go `GeneratePlanCacheStmtWithAST` keys the entry on the tables
-            // the build resolved (`StmtCtx.RelatedTableIDs`), a view's base
-            // tables included.
-            let related_names: Vec<(tidb_ast::Name, tidb_ast::Name)> = self
-                .statement_related_table_ids()
-                .into_iter()
-                .filter_map(|id| {
-                    let (database, table) = catalog.table_by_id(id)?;
-                    let name = table.read_meta().name.original().into();
-                    Some((database.into(), name))
-                })
-                .collect();
-            let related_tables: Vec<tidb_infoschema::CatalogTableKey> = related_names
-                .iter()
-                .map(|(database, name)| tidb_infoschema::CatalogTableKey::new(database, name))
-                .collect();
-            let select_plan = if cacheable.is_ok() {
-                crate::build_prepared_select_plan(
-                    &statement,
-                    param_count,
-                    &catalog,
-                    self.session_vars().current_db.as_str(),
-                    &planner_context,
-                )
-                .map(|plan| std::sync::Arc::new(plan.with_related_tables(related_tables.iter().cloned()).with_sql(&text)))
-            } else {
-                None
-            };
-            let dml_plan = if cacheable.is_ok() {
-                crate::build_prepared_dml_plan(
-                    &statement,
-                    param_count,
-                    &catalog,
-                    self.session_vars().current_db.as_str(),
-                )?
-                .map(|plan| std::sync::Arc::new(plan.with_related_tables(related_tables.iter().cloned()).with_sql(&text)))
-            } else {
-                None
-            };
-            (cacheable, select_plan, dml_plan, related_names)
-        };
-        // Only a statement that CARRIES markers is ever restored (that is what
-        // binding does), so only that statement needs its column names pinned
-        // against the restore. A marker-free statement keeps the text the user
-        // wrote and runs through the ordinary path, names and all.
-        let original_sql = text.clone();
-        let sql = if param_count > 0 && pin_field_names(&mut statement) {
-            statement.restore()
-        } else {
-            text
-        };
-        // The build reads each variable as its value now, as above.
-        let built = match &validated_query {
-            Some(bound @ tidb_ast::Stmt::Dml(_)) => bound,
-            _ => &statement,
-        };
-        let privilege_requests = self.collect_prepared_privileges(built, true)?;
-        // Go `GeneratePlanCacheStmtWithAST` ends with `checkPreparedPriv`:
-        // PREPARE itself is refused without the statement's privileges.
-        self.check_table_privilege_requests(&privilege_requests)?;
+        let ast = self.generate_plan_cache_stmt_with_ast(&text, statements.remove(0), false)?;
         let id = self.allocate_prepared_statement_id();
-        // Go `PlanCacheStmt.SchemaVersion`: the version PREPARE planned
-        // against, a stale read's included.
-        let schema_version = if reads_stale {
-            catalog.schema_version()
-        } else {
-            self.with_catalog_mut(|catalog| Ok(catalog.schema_version()))?
-        };
         // Go `PrepareExec`'s `vars.AddPreparedStmt`.
         self.session_vars_mut().add_prepared_stmt().map_err(DriverError::from)?;
         let database = self.session_vars().current_db.clone();
-        let (normalized_sql, sql_digest) = tidb_parser::normalize_digest(&original_sql);
-        let charset_info = self.session_vars().charset_info();
+        let (normalized_sql, sql_digest) = tidb_parser::normalize_digest(&text);
         self.prepared_statements_mut().insert(
             name.to_owned(),
-            PreparedStatement {
-                id,
-                original_sql,
-                normalized_sql,
-                sql_digest,
-                database,
-                sql,
-                statement,
-                privilege_requests,
-                param_count,
-                cacheable,
-                select_plan,
-                dml_plan,
-                schema_version,
-                snapshot_ts_evaluator,
-                charset_info,
-                table_names: Default::default(),
-                related_tables: related_names,
-            },
+            PreparedStatement { id, normalized_sql, sql_digest, database, ast },
         );
         Ok(())
     }
@@ -628,8 +370,8 @@ pub trait PrepareExec: super::CompilerSession {
                 // Go `DeallocateExec`'s `vars.RemovePreparedStmt`.
                 self.session_vars_mut().remove_prepared_stmt();
                 self.release_prepared_plans(
-                    prepared.select_plan.as_deref(),
-                    prepared.dml_plan.as_deref(),
+                    prepared.ast.select_plan_ref().map(std::sync::Arc::as_ref),
+                    prepared.ast.dml_plan_ref().map(std::sync::Arc::as_ref),
                 );
                 Ok(())
             }

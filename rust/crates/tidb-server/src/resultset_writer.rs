@@ -12,95 +12,62 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Incremental MySQL result-set writer lifecycle.
+//! Go `clientConn.writeResultSet` and `writeChunks`: a result set's packets,
+//! in the text or the binary protocol.
+
+use std::cell::Cell;
+use std::sync::Arc;
+use std::time::Duration;
 
 use tidb_chunk::row::Row;
-use tidb_datatype::{FieldType, FieldTypeCode};
-use crate::resultset_stream::{ResultSetStream, ResultSetStreamError, TextRowWriter};
-use tidb_format_textrow::TextScalar;
+use tidb_format_textrow::result_encoder::ResultEncoder;
+use tidb_goruntime::time::Instant;
 use tidb_protocol::PacketWriter;
-use crate::resultset::ResultSetOptions;
+use tidb_server_internal_column::{
+    dump_binary_bigint_row, dump_binary_row, dump_text_row, ColumnInfo,
+};
+use tidb_server_internal_dump::append_length_encoded_int;
+use tidb_session::domain::resultset_source::{ResultSetSource, StatementStatus};
+use tidb_terror::MysqlError;
 
-use tidb_session::domain::resultset_source::ResultSetSource;
+use crate::resultset::{append_eof_packet, ResultSetOptions};
 
-/// A packet sink that can report whether a failed write may have escaped.
+/// Where a result set's packets go.
 pub trait ResultSetSink {
-    /// Writes one logical packet payload.
-    fn write_payload(&mut self, payload: &[u8]) -> Result<(), SinkWriteError>;
+    /// Go `clientConn.writePacket`: writes one packet, which may stay
+    /// buffered until [`Self::flush`].
+    fn write_payload(&mut self, payload: &[u8]) -> Result<(), MysqlError>;
 
-    /// Writes several payloads while allowing a connection sink to coalesce
-    /// their transport flush. In-memory sinks retain the one-packet behavior.
-    fn write_payloads(&mut self, payloads: &[&[u8]]) -> Result<(), SinkWriteError> {
-        for payload in payloads {
-            self.write_payload(payload)?;
-        }
+    /// Go `clientConn.flush`.
+    fn flush(&mut self) -> Result<(), MysqlError> {
         Ok(())
     }
-
-    /// Writes owned logical packets without forcing a sink that already owns
-    /// its transport queue to clone each payload. The default keeps the
-    /// borrowed behavior for in-memory/test sinks.
-    fn write_payload_owned(&mut self, payload: Vec<u8>) -> Result<(), SinkWriteError> {
-        self.write_payload(&payload)
-    }
-
-    /// Writes several owned payloads while retaining ownership transfer to
-    /// sinks that can queue the packet buffers directly.
-    fn write_payloads_owned(&mut self, payloads: Vec<Vec<u8>>) -> Result<(), SinkWriteError> {
-        for payload in payloads {
-            self.write_payload_owned(payload)?;
-        }
-        Ok(())
-    }
-
-    /// Flushes any connection-owned result-set buffering.
-    ///
-    /// In-memory sinks do not need a flush. A socket sink uses this boundary
-    /// after the terminal EOF/OK packet so one result set is sent with a
-    /// single transport flush rather than one flush per MySQL packet.
-    fn flush(&mut self) -> Result<(), SinkWriteError> {
-        Ok(())
-    }
-
-    /// Returns the number of complete logical packets written so far.
-    fn packets_written(&self) -> usize;
 }
 
-/// Failure from a connection-owned packet sink.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SinkWriteError {
-    /// Source error text.
-    pub message: String,
-    /// Whether any bytes from the failed write may have escaped.
-    pub bytes_escaped: bool,
-}
-
-/// In-memory framed sink used by the connected server boundary and tests.
+/// An in-memory sink of uncompressed MySQL frames.
 #[derive(Debug)]
 pub struct FramedResultSetSink {
     framed: Vec<u8>,
     sequence: u8,
-    packets: usize,
 }
 
 impl FramedResultSetSink {
-    /// Creates a response sink beginning at the supplied server sequence.
+    /// A sink whose first packet carries `sequence`.
     #[must_use]
     pub fn new(sequence: u8) -> Self {
         Self {
             framed: Vec::new(),
             sequence,
-            packets: 0,
         }
     }
 
-    /// Returns the complete uncompressed MySQL frames.
+    /// The frames written so far.
     #[must_use]
     pub fn framed(&self) -> &[u8] {
         &self.framed
     }
 
-    /// Consumes the sink and returns the complete frames.
+    /// Takes the frames.
     #[must_use]
     pub fn into_framed(self) -> Vec<u8> {
         self.framed
@@ -108,451 +75,233 @@ impl FramedResultSetSink {
 }
 
 impl ResultSetSink for FramedResultSetSink {
-    fn write_payload(&mut self, payload: &[u8]) -> Result<(), SinkWriteError> {
+    fn write_payload(&mut self, payload: &[u8]) -> Result<(), MysqlError> {
         let mut writer = PacketWriter::with_sequence(&mut self.framed, self.sequence);
-        writer
-            .write_packet(payload)
-            .map_err(|error| SinkWriteError {
-                message: error.to_string(),
-                bytes_escaped: true,
-            })?;
+        writer.write_packet(payload).map_err(|error| error.to_string())?;
         self.sequence = writer.sequence();
-        self.packets += 1;
         Ok(())
     }
+}
 
-    fn packets_written(&self) -> usize {
-        self.packets
+/// Why a result set was not written whole.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResultSetWriteError {
+    /// The statement's, the encoder's or the sink's error.
+    pub cause: MysqlError,
+    /// Whether the first `Next` failed, which leaves the client without a
+    /// packet of this result: only then may the statement run again.
+    pub retryable: bool,
+}
+
+impl From<MysqlError> for ResultSetWriteError {
+    fn from(cause: MysqlError) -> Self {
+        Self {
+            cause,
+            retryable: false,
+        }
     }
 }
 
-/// Successful incremental write accounting.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ResultSetWriteOutcome {
-    /// Number of row packets emitted.
-    pub rows_written: usize,
-    /// Number of logical packets emitted, including metadata and EOF packets.
-    pub packets_written: usize,
-}
-
-/// Result-set failure plus source-shaped retry classification.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ResultSetWriteError {
-    /// Typed SQL error from the source, protocol encoder, or packet sink.
-    pub cause: tidb_terror::MysqlError,
-    /// True only when the first `Next` failed before any packet escaped.
-    pub retryable: bool,
-    /// Whether any response bytes may already be visible to the client.
-    pub bytes_escaped: bool,
-}
-
-/// Internal failure state used to avoid repeating a Finish attempt in cleanup.
-pub(crate) struct TrackedResultSetWriteError {
-    /// Client-visible write failure.
-    pub(crate) error: ResultSetWriteError,
-    /// Whether statement Finish was already attempted before the failure.
-    pub(crate) finish_attempted: bool,
-}
-
-/// Pulls and writes a result set without buffering all rows.
+/// Go `writeResultSet`, and its caller's `defer rs.Close()`: writes `source`
+/// in the text or the `binary` protocol, and closes it.
+///
+/// # Errors
+/// The first failure of the statement, an encoder or `sink`.
 pub fn write_result_set<S: ResultSetSource, W: ResultSetSink>(
     source: &mut S,
     sink: &mut W,
     options: ResultSetOptions,
-    batch_size: usize,
-) -> Result<ResultSetWriteOutcome, ResultSetWriteError> {
-    write_result_set_tracked(source, sink, options, batch_size).map_err(|tracked| tracked.error)
+    binary: bool,
+) -> Result<(), ResultSetWriteError> {
+    let mut timer = WriteTimer::default();
+    let written = with_payload_buffer(|payload| {
+        write_chunks(source, sink, options, binary, payload, &mut timer)?;
+        Ok(sink.flush()?)
+    });
+    timer.finish();
+    // Before `Close` finishes the statement and writes its slow log.
+    source.add_write_sql_resp_duration(timer.total);
+    // The client has its answer: Go drops the error of `rs.Close()`, which
+    // the statement recorded.
+    let _ = source.close();
+    written
 }
 
-/// Writes a result set while retaining the cleanup-relevant Finish boundary.
-pub(crate) fn write_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
-    source: &mut S,
-    sink: &mut W,
-    options: ResultSetOptions,
-    batch_size: usize,
-) -> Result<ResultSetWriteOutcome, TrackedResultSetWriteError> {
-    if let Some(chunk) = source.new_write_chunk() {
-        return write_chunk_result_set(source, sink, options, chunk);
-    }
-    let batch_size = batch_size.max(1);
-    let mut batch = source
-        .next_batch(batch_size)
-        .map_err(|message| TrackedResultSetWriteError {
-            error: ResultSetWriteError {
-                cause: message.into(),
-                retryable: true,
-                bytes_escaped: false,
-            },
-            finish_attempted: false,
-        })?;
-
-    // Go deliberately calls Next before Columns because lazy execution can
-    // finalize field metadata during the first pull.
-    let columns = source
-        .fields()
-        .map(|fields| crate::column_convert::convert_column_infos(&fields))
-        .map_err(|message| tracked_after_pull(message, sink, false))?;
-    let mut options = options;
-    if let Some(status) = source.statement_status() {
-        apply_statement_status(&status, &mut options);
-    }
-    let mut stream = ResultSetStream::new(columns, options);
-    // One coalesced transport write for ALL metadata packets. A socket sink
-    // flushes per `write_payload`, which used to send every column definition
-    // as its own segment; batching them here (and letting the first row
-    // batch's boundary below carry them onto the wire together) turns a
-    // small SELECT into two segments instead of one per packet. Framed sinks
-    // keep the identical byte sequence either way.
-    let mut metadata_buf = Vec::with_capacity(1024);
-    stream
-        .write_metadata_into(&mut metadata_buf, |frame| {
-            write_payload(sink, frame).map_err(|error| tracked(error, false))
-        })
-        .map_err(|error| tracked_after_pull(error, sink, false))??;
-
-    // A zero-row answer never enters the row loop below. Its terminal EOF is
-    // still owed to the client: skipping the loop left the buffered metadata
-    // unflushed forever and the client waiting on bytes that never come
-    // (the regression `88ff511` shipped).
-    if batch.is_empty() {
-        source
-            .finish()
-            .map_err(|message| tracked_after_pull(message, sink, true))?;
-        if let Some(status) = source.statement_status() {
-            stream.update_statement_status(|options| apply_statement_status(&status, options));
-        }
-        let terminal = stream
-            .finish_packet()
-            .map_err(|error| tracked_after_pull(error, sink, true))?;
-        write_payload(sink, &terminal).map_err(|error| tracked(error, true))?;
-        flush_sink(sink).map_err(|error| tracked(error, true))?;
-        return Ok(ResultSetWriteOutcome {
-            rows_written: stream.row_count(),
-            packets_written: sink.packets_written(),
-        });
-    }
-
-    // An empty first pull still has a complete result-set lifecycle. The
-    // prefetch path below emits the terminal packet when the *next* pull is
-    // empty, but there is no row batch to enter that loop for an empty result
-    // set. Finish the source and write EOF explicitly so clients do not wait
-    // forever for the response terminator.
-    loop {
-        // Go streams a result set through a bufio.Writer that flushes only
-        // when it fills, so 90k rows leave the server as a few megabyte-scale
-        // transport writes. Flushing PER PACKET here turned every row into
-        // its own TCP syscall -- the dominant cost of any wide streaming
-        // read. Coalesce one batch of row packets into a single coalesced
-        // transport write, then flush once at the batch boundary so the
-        // client still sees progressive delivery while the source fetches
-        // its next chunk.
-        let rows = std::mem::take(&mut batch);
-        let mut payloads = Vec::with_capacity(rows.len());
-        for row in rows {
-            let payload = stream
-                .row_packet_datums_owned(row)
-                .map_err(|error| tracked_after_pull(error, sink, false))?;
-            payloads.push(payload);
-        }
-        // Prefetch the NEXT batch before writing this one: when it comes
-        // back empty this batch is the last, and the terminal packet can join
-        // its coalesced write instead of forcing a second segment. A small
-        // result set therefore leaves as ONE transport write, which is what
-        // Go's buffered connection gives a small SELECT.
-        batch = match source.next_batch(batch_size) {
-            Ok(batch) => batch,
-            Err(message) => {
-                // Rows this batch already formatted still belong to the wire:
-                // go streams them ahead of the later pull's error, and the
-                // retry classifier reads them back as escaped bytes.
-                sink.write_payloads_owned(payloads)
-                    .map_err(|error| payloads_failed(error, sink))?;
-                flush_sink(sink).map_err(|error| tracked(error, false))?;
-                return Err(tracked_after_pull(message, sink, false));
-            }
-        };
-        if batch.is_empty() {
-            if let Err(message) = source.finish() {
-                // The same duty to the wire when finishing fails mid-stream.
-                sink.write_payloads_owned(payloads)
-                    .map_err(|error| payloads_failed(error, sink))?;
-                flush_sink(sink).map_err(|error| tracked(error, false))?;
-                return Err(tracked_after_pull(message, sink, true));
-            }
-            if let Some(status) = source.statement_status() {
-                stream.update_statement_status(|options| apply_statement_status(&status, options));
-            }
-            let terminal = stream
-                .finish_packet()
-                .map_err(|error| tracked_after_pull(error, sink, true))?;
-            payloads.push(terminal);
-        }
-        sink.write_payloads_owned(payloads)
-            .map_err(|error| payloads_failed(error, sink))?;
-        flush_sink(sink).map_err(|error| tracked(error, false))?;
-        if batch.is_empty() {
-            return Ok(ResultSetWriteOutcome {
-                rows_written: stream.row_count(),
-                packets_written: sink.packets_written(),
-            });
-        }
-    }
-}
-
-/// One reusable chunk and one row buffer, in Go writeChunks order.
-fn write_chunk_result_set<S: ResultSetSource, W: ResultSetSink>(
+/// Go `writeChunks`.
+fn write_chunks<S: ResultSetSource, W: ResultSetSink>(
     source: &mut S,
     sink: &mut W,
     mut options: ResultSetOptions,
-    mut chunk: tidb_chunk::chunk::Chunk,
-) -> Result<ResultSetWriteOutcome, TrackedResultSetWriteError> {
-    source
-        .next_chunk(&mut chunk)
-        .map_err(|cause| TrackedResultSetWriteError {
-            error: ResultSetWriteError {
-                cause,
-                retryable: true,
-                bytes_escaped: false,
-            },
-            finish_attempted: false,
-        })?;
-    let columns = source
-        .fields()
-        .map(|fields| crate::column_convert::convert_column_infos(&fields))
-        .map_err(|error| tracked_after_pull(error, sink, false))?;
+    binary: bool,
+    payload: &mut Vec<u8>,
+    timer: &mut WriteTimer,
+) -> Result<(), ResultSetWriteError> {
+    let mut chunk = source.new_write_chunk();
+    source.next_chunk(&mut chunk).map_err(|cause| ResultSetWriteError {
+        cause,
+        retryable: true,
+    })?;
+    // We need to call Next before we get columns.
+    // Otherwise, we will get incorrect columns info.
+    let mut rows = RowDumper::new(columns(source)?, options.result_encoder, binary);
     if let Some(status) = source.statement_status() {
         apply_statement_status(&status, &mut options);
     }
-    let mut stream = ResultSetStream::new(columns, options);
-    let mut payload = Vec::with_capacity(1024);
-    stream
-        .write_metadata_into(&mut payload, |frame| {
-            write_payload(sink, frame).map_err(|error| tracked(error, false))
-        })
-        .map_err(|error| tracked_after_pull(error, sink, false))??;
+    timer.begin();
+    write_column_info(&rows.columns, &options.result_encoder, payload, |payload| {
+        sink.write_payload(payload)
+    })?;
+    if !options.deprecate_eof {
+        // metadata only needs EOF marker for old clients without ClientDeprecateEOF
+        write_eof(sink, &options, payload)?;
+    }
+    timer.finish();
     while chunk.num_rows() != 0 {
+        timer.begin();
         for index in 0..chunk.num_rows() {
-            let row = chunk.get_row(index);
-            let mut writer = stream
-                .text_row_with_buffer(std::mem::take(&mut payload))
-                .map_err(|error| tracked_after_pull(error, sink, false))?;
-            for (column, field) in source.field_types().iter().enumerate() {
-                append_chunk_cell(&mut writer, row, column, field)
-                    .map_err(|error| tracked_after_pull(error, sink, false))?;
-            }
-            payload = writer
-                .finish()
-                .map_err(|error| tracked_after_pull(error, sink, false))?;
-            write_payload(sink, &payload).map_err(|error| tracked(error, false))?;
+            rows.dump(chunk.get_row(index), payload)?;
+            sink.write_payload(payload)?;
         }
-        source
-            .next_chunk(&mut chunk)
-            .map_err(|error| tracked_after_pull(error, sink, false))?;
+        timer.finish();
+        source.next_chunk(&mut chunk)?;
     }
-    source
-        .finish()
-        .map_err(|error| tracked_after_pull(error, sink, true))?;
+    source.finish()?;
     if let Some(status) = source.statement_status() {
-        stream.update_statement_status(|options| apply_statement_status(&status, options));
+        apply_statement_status(&status, &mut options);
     }
-    stream
-        .finish_packet_into(&mut payload)
-        .map_err(|error| tracked_after_pull(error, sink, true))?;
-    write_payload(sink, &payload).map_err(|error| tracked(error, true))?;
-    flush_sink(sink).map_err(|error| tracked(error, true))?;
-    Ok(ResultSetWriteOutcome {
-        rows_written: stream.row_count(),
-        packets_written: sink.packets_written(),
-    })
+    timer.begin();
+    write_eof(sink, &options, payload)?;
+    timer.finish();
+    Ok(())
 }
 
-fn tracked(error: ResultSetWriteError, finish_attempted: bool) -> TrackedResultSetWriteError {
-    TrackedResultSetWriteError {
-        error,
-        finish_attempted,
+/// Go `tidbResultSet.Columns`: a cached prepared plan's column descriptions
+/// are converted by its first execution and reused after.
+fn columns(source: &mut impl ResultSetSource) -> Result<Arc<Vec<ColumnInfo>>, MysqlError> {
+    let slot = source.column_infos();
+    if let Some(columns) = slot.as_ref().and_then(|slot| slot.get::<Vec<ColumnInfo>>()) {
+        return Ok(columns);
+    }
+    let columns = Arc::new(crate::column_convert::convert_column_infos(source.fields()?));
+    if let Some(slot) = slot {
+        slot.set(Arc::clone(&columns));
+    }
+    Ok(columns)
+}
+
+/// Go `writeColumnInfo`: the number of columns and each one's description.
+pub(crate) fn write_column_info<E>(
+    columns: &[ColumnInfo],
+    encoder: &ResultEncoder,
+    payload: &mut Vec<u8>,
+    mut write_payload: impl FnMut(&[u8]) -> Result<(), E>,
+) -> Result<(), E> {
+    payload.clear();
+    append_length_encoded_int(payload, columns.len() as u64);
+    write_payload(payload)?;
+    for column in columns {
+        payload.clear();
+        column.dump(payload, encoder);
+        write_payload(payload)?;
+    }
+    Ok(())
+}
+
+/// Go `writeEOF`.
+fn write_eof(
+    sink: &mut impl ResultSetSink,
+    options: &ResultSetOptions,
+    payload: &mut Vec<u8>,
+) -> Result<(), MysqlError> {
+    payload.clear();
+    append_eof_packet(payload, options);
+    sink.write_payload(payload)
+}
+
+/// Writes a result's rows, in one protocol, as packet payloads.
+pub(crate) struct RowDumper {
+    columns: Arc<Vec<ColumnInfo>>,
+    encoder: ResultEncoder,
+    binary: bool,
+    /// The binary rows are BIGINTs only, and wide enough to write in bulk.
+    bigints: bool,
+}
+
+impl RowDumper {
+    pub(crate) fn new(
+        columns: Arc<Vec<ColumnInfo>>,
+        encoder: ResultEncoder,
+        binary: bool,
+    ) -> Self {
+        let bigints = columns.len() >= 16
+            && columns
+                .iter()
+                .all(|column| column.type_code == tidb_format_textrow::TYPE_LONGLONG);
+        Self {
+            columns,
+            encoder,
+            binary,
+            bigints,
+        }
+    }
+
+    /// Replaces `payload` with the packet of `row`.
+    pub(crate) fn dump(&mut self, row: Row<'_>, payload: &mut Vec<u8>) -> Result<(), MysqlError> {
+        payload.clear();
+        if !self.binary {
+            dump_text_row(payload, &self.columns, row, &mut self.encoder)
+        } else if self.bigints {
+            dump_binary_bigint_row(payload, row);
+            Ok(())
+        } else {
+            dump_binary_row(payload, &self.columns, row, &mut self.encoder)
+        }
     }
 }
 
-fn tracked_after_pull<W: ResultSetSink>(
-    message: impl Into<tidb_terror::MysqlError>,
-    sink: &W,
-    finish_attempted: bool,
-) -> TrackedResultSetWriteError {
-    tracked(failed_after_pull(message, sink), finish_attempted)
+/// Go `WriteSQLRespDuration`: the time spent describing, encoding and writing
+/// the result, without the statement's `Next` and `Finish`.
+#[derive(Default)]
+struct WriteTimer {
+    total: Duration,
+    start: Option<Instant>,
 }
 
-fn write_payload<W: ResultSetSink>(
-    sink: &mut W,
-    payload: &[u8],
-) -> Result<(), ResultSetWriteError> {
-    sink.write_payload(payload).map_err(|error| {
-        let bytes_escaped = sink.packets_written() > 0 || error.bytes_escaped;
-        ResultSetWriteError {
-            cause: error.message.into(),
-            retryable: false,
-            bytes_escaped,
+impl WriteTimer {
+    /// Go `beginWriteSQLRespDuration`.
+    fn begin(&mut self) {
+        self.start = Some(Instant::now());
+    }
+
+    /// Go `finishWriteSQLRespDuration`.
+    fn finish(&mut self) {
+        if let Some(start) = self.start.take() {
+            self.total += start.elapsed();
         }
-    })
-}
-
-/// A failed coalesced `write_payloads` classifies exactly like a failed
-/// single-packet write: never retryable, and escaped only when the sink says
-/// so or any packet already left.
-fn payloads_failed<W: ResultSetSink>(
-    error: SinkWriteError,
-    sink: &W,
-) -> TrackedResultSetWriteError {
-    tracked(
-        ResultSetWriteError {
-            cause: error.message.into(),
-            retryable: false,
-            bytes_escaped: error.bytes_escaped || sink.packets_written() > 0,
-        },
-        false,
-    )
-}
-
-fn flush_sink<W: ResultSetSink>(sink: &mut W) -> Result<(), ResultSetWriteError> {
-    sink.flush().map_err(|error| ResultSetWriteError {
-        cause: error.message.into(),
-        retryable: false,
-        bytes_escaped: sink.packets_written() > 0 || error.bytes_escaped,
-    })
-}
-
-fn failed_after_pull<W: ResultSetSink>(
-    message: impl Into<tidb_terror::MysqlError>,
-    sink: &W,
-) -> ResultSetWriteError {
-    ResultSetWriteError {
-        cause: message.into(),
-        retryable: false,
-        bytes_escaped: sink.packets_written() > 0,
     }
 }
 
-/// Appends one typed chunk cell with Go `DumpTextRow` formatting.
-fn append_chunk_cell(
-    writer: &mut TextRowWriter<'_>,
-    row: Row<'_>,
-    column: usize,
-    field_type: &FieldType,
-) -> Result<(), ResultSetStreamError> {
-    if row.is_null(column) {
-        return writer.append(TextScalar::Null);
+/// Go `cc.alloc.AllocWithLen(4, 1024)`: the packet buffer a connection's
+/// thread keeps between results, unless a wide row grew it.
+fn with_payload_buffer<R>(write: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+    const KEPT_CAPACITY: usize = 64 * 1024;
+    thread_local! {
+        static PAYLOAD: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
     }
-    let value = match field_type.code() {
-        FieldTypeCode::Tiny | FieldTypeCode::Short | FieldTypeCode::Int24 | FieldTypeCode::Long => {
-            TextScalar::Signed(row.get_int64(column))
-        }
-        FieldTypeCode::LongLong => {
-            if field_type.is_unsigned() {
-                TextScalar::Unsigned(row.get_uint64(column))
-            } else {
-                TextScalar::Signed(row.get_int64(column))
-            }
-        }
-        FieldTypeCode::Year => TextScalar::Signed(row.get_int64(column)),
-        FieldTypeCode::Float => TextScalar::Float {
-            value: f64::from(row.get_float32(column)),
-            bit_size: 32,
-        },
-        FieldTypeCode::Double => TextScalar::Float {
-            value: row.get_float64(column),
-            bit_size: 64,
-        },
-        FieldTypeCode::NewDecimal => {
-            // Go `DumpTextRow` calls `MyDecimal.String()`, which rounds to the
-            // value's result fraction before writing.  Keep the raw MyDecimal
-            // layout and use its source-shaped clone/round/ToString boundary;
-            // reconstructing a value-layer Decimal here would allocate a
-            // second digit representation for every decimal cell.
-            return writer.append_my_decimal(&row.get_my_decimal(column));
-        }
-        FieldTypeCode::Varchar
-        | FieldTypeCode::VarString
-        | FieldTypeCode::String
-        | FieldTypeCode::Blob
-        | FieldTypeCode::TinyBlob
-        | FieldTypeCode::MediumBlob
-        | FieldTypeCode::LongBlob
-        | FieldTypeCode::Bit => {
-            let bytes = row.get_bytes(column);
-            return writer.append(TextScalar::Bytes(bytes.as_ref()));
-        }
-        FieldTypeCode::Json => {
-            return append_owned_chunk_text(
-                writer,
-                row.get_json(column).to_string(),
-                OwnedTextKind::Bytes,
-            )
-        }
-        FieldTypeCode::Enum => {
-            return append_owned_chunk_text(
-                writer,
-                row.get_enum(column).name_bytes().to_vec(),
-                OwnedTextKind::Bytes,
-            )
-        }
-        FieldTypeCode::Set => {
-            return append_owned_chunk_text(
-                writer,
-                row.get_set(column).name_bytes().to_vec(),
-                OwnedTextKind::Bytes,
-            )
-        }
-        FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp => {
-            return append_owned_chunk_text(
-                writer,
-                row.get_time(column).to_string(),
-                OwnedTextKind::Temporal,
-            )
-        }
-        FieldTypeCode::Duration => {
-            return append_owned_chunk_text(
-                writer,
-                row.get_duration(column, field_type.decimal()).to_string(),
-                OwnedTextKind::Temporal,
-            )
-        }
-        FieldTypeCode::VectorFloat32 => {
-            return append_owned_chunk_text(
-                writer,
-                row.get_vector_float32(column).to_string(),
-                OwnedTextKind::Bytes,
-            )
-        }
-        _ => TextScalar::Bytes(&[]),
-    };
-    writer.append(value)
-}
-
-#[derive(Clone, Copy)]
-enum OwnedTextKind {
-    Bytes,
-    Temporal,
-}
-
-fn append_owned_chunk_text(
-    writer: &mut TextRowWriter<'_>,
-    value: impl Into<Vec<u8>>,
-    kind: OwnedTextKind,
-) -> Result<(), ResultSetStreamError> {
-    let value = value.into();
-    let scalar = match kind {
-        OwnedTextKind::Bytes => TextScalar::Bytes(&value),
-        OwnedTextKind::Temporal => TextScalar::Temporal(&value),
-    };
-    writer.append(scalar)
+    let mut payload = PAYLOAD.take();
+    payload.clear();
+    payload.reserve(1024);
+    let result = write(&mut payload);
+    if payload.capacity() <= KEPT_CAPACITY {
+        PAYLOAD.set(payload);
+    }
+    result
 }
 
 /// Go `writeResultSet`/`writeEOF`'s status word and OK fields: the statement's
 /// live session bits and counters over the command-owned flags (more results,
 /// cursor) the options already carry.
-pub(crate) fn apply_statement_status(
-    status: &tidb_session::domain::resultset_source::StatementStatus<'_>,
-    options: &mut crate::resultset::ResultSetOptions,
-) {
+fn apply_statement_status(status: &StatementStatus<'_>, options: &mut ResultSetOptions) {
     const SESSION_BITS: u16 = tidb_variable::wire_status::SERVER_STATUS_IN_TRANS
         | tidb_variable::wire_status::SERVER_STATUS_AUTOCOMMIT
         | tidb_variable::wire_status::SERVER_STATUS_NO_BACKSLASH_ESCAPED;

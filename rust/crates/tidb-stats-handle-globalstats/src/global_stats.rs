@@ -160,7 +160,7 @@ pub fn merge_partition_stats_2_global_stats_by_table_id<TZ: TimeZone + Sync + 's
     if !global_stats.missing_partition_stats.is_empty() {
         let item = if is_index {
             match hist_ids.first() {
-                Some(id) => format!("index {}", find_index_name_by_id(global_table_info, *id)),
+                Some(id) => format!("index {}", global_table_info.find_index_name_by_id(*id)),
                 None => "index".to_owned(),
             }
         } else {
@@ -237,30 +237,6 @@ pub fn write_global_stats_to_storage(
         }
     }
     result
-}
-
-/// Go `TableInfo.FindIndexNameByID`.
-fn find_index_name_by_id(table: &TableInfo, id: i64) -> String {
-    table
-        .indices
-        .iter_deref()
-        .find_map(|index| {
-            let index = index.read();
-            (index.id == id).then(|| index.name.lowercase().to_owned())
-        })
-        .unwrap_or_default()
-}
-
-/// Go `TableInfo.FindColumnNameByID`.
-fn find_column_name_by_id(table: &TableInfo, id: i64) -> String {
-    table
-        .cols()
-        .iter_deref()
-        .find_map(|column| {
-            let column = column.read();
-            (column.id == id).then(|| column.name.lowercase().to_owned())
-        })
-        .unwrap_or_default()
 }
 
 /// Go `mergeItem`.
@@ -385,12 +361,12 @@ impl<'a> GlobalStatsMerger<'a> {
         let missing_part = if is_index {
             format!(
                 "partition `{partition}` index `{}`",
-                find_index_name_by_id(self.global_table_info, self.hist_ids[idx])
+                self.global_table_info.find_index_name_by_id(self.hist_ids[idx])
             )
         } else {
             format!(
                 "partition `{partition}` column `{}`",
-                find_column_name_by_id(self.global_table_info, self.hist_ids[idx])
+                self.global_table_info.find_column_name_by_id(self.hist_ids[idx])
             )
         };
         if !self.skip_missing_partition_stats {

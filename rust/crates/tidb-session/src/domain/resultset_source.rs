@@ -14,7 +14,8 @@
 
 //! Server-facing result-set source contracts.
 
-use tidb_datatype::Datum;
+use tidb_chunk::chunk::Chunk;
+use tidb_datatype::{Datum, FieldType};
 use tidb_executor::adapter::ResultFieldMetadata;
 
 /// The type-erased slot a cached plan keeps its result's wire column
@@ -55,33 +56,32 @@ pub trait ResultSetSource {
         None
     }
 
-    /// Native chunk shape, or None for a row-oriented compatibility source.
-    fn new_chunk(&self) -> Option<tidb_chunk::chunk::Chunk> {
-        None
-    }
+    /// Go `ResultSet.NewChunk(nil)`: a chunk of the result's shape.
+    fn new_chunk(&self) -> Chunk;
 
     /// The chunk the connection writes the result through (Go
     /// `writeChunks`' `rs.NewChunk(sessVars.GetChunkAllocator())`).
-    fn new_write_chunk(&self) -> Option<tidb_chunk::chunk::Chunk> {
+    fn new_write_chunk(&mut self) -> Chunk {
         self.new_chunk()
     }
 
-    /// Fills the source's reusable chunk.
-    fn next_chunk(
-        &mut self,
-        _chunk: &mut tidb_chunk::chunk::Chunk,
-    ) -> Result<(), tidb_terror::MysqlError> {
-        Err("result source does not produce chunks".into())
-    }
+    /// Go `ResultSet.Next`: fills `chunk` with the next rows; none are left
+    /// when it comes back empty.
+    fn next_chunk(&mut self, chunk: &mut Chunk) -> Result<(), tidb_terror::MysqlError>;
 
-    /// Types of native chunk cells.
-    fn field_types(&self) -> &[tidb_datatype::FieldType] {
-        &[]
-    }
+    /// Types of the chunk's cells.
+    fn field_types(&self) -> &[FieldType];
 
-    /// Pulls a bounded row batch.
-    fn next_batch(&mut self, max_rows: usize)
-        -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError>;
+    /// The next rows as datums, `max_rows` of them when the executor can
+    /// bound its batch.
+    fn next_batch(&mut self, max_rows: usize) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
+        let mut chunk = self.new_chunk();
+        chunk.set_required_rows(max_rows as isize, max_rows);
+        self.next_chunk(&mut chunk)?;
+        Ok((0..chunk.num_rows())
+            .map(|index| chunk.get_row(index).get_datum_row(self.field_types()))
+            .collect())
+    }
 
     /// Go `RecordSet.Fields()`: the result fields, read after the first pull
     /// has established a dynamic schema.
@@ -111,100 +111,4 @@ pub trait ResultSetSource {
     fn try_detach(&mut self) -> TryDetach {
         TryDetach::NotDetached
     }
-}
-
-/// Times the pulls a result-set writer makes on `inner`, so the writer's
-/// remaining time -- column info, row encoding, packet writes, the terminal
-/// packet and the flush -- is Go `writeChunks`' `WriteSQLRespDuration`, which
-/// leaves `rs.Next` and `rs.Finish` out.
-pub struct PullTimedResultSetSource<'a, S: ResultSetSource + ?Sized> {
-    inner: &'a mut S,
-    pulled: std::time::Duration,
-    /// Go `writeChunks`' `columnCount`, once the writer has the columns.
-    column_count: usize,
-}
-
-impl<'a, S: ResultSetSource + ?Sized> PullTimedResultSetSource<'a, S> {
-    /// Times the pulls from `inner`.
-    pub fn new(inner: &'a mut S) -> Self {
-        Self {
-            inner,
-            pulled: std::time::Duration::ZERO,
-            column_count: 0,
-        }
-    }
-
-    /// The number of result columns the writer read.
-    pub fn column_count(&self) -> usize {
-        self.column_count
-    }
-
-    /// The time spent inside `inner`'s pulls so far.
-    pub fn pulled(&self) -> std::time::Duration {
-        self.pulled
-    }
-
-    fn timed<T>(&mut self, pull: impl FnOnce(&mut S) -> T) -> T {
-        let started = tidb_goruntime::time::Instant::now();
-        let result = pull(self.inner);
-        self.pulled += started.elapsed();
-        result
-    }
-}
-
-impl<S: ResultSetSource + ?Sized> ResultSetSource for PullTimedResultSetSource<'_, S> {
-    fn statement_status(&self) -> Option<StatementStatus<'_>> {
-        self.inner.statement_status()
-    }
-
-    fn new_chunk(&self) -> Option<tidb_chunk::chunk::Chunk> {
-        self.inner.new_chunk()
-    }
-
-    fn new_write_chunk(&self) -> Option<tidb_chunk::chunk::Chunk> {
-        self.inner.new_write_chunk()
-    }
-
-    fn next_chunk(
-        &mut self,
-        chunk: &mut tidb_chunk::chunk::Chunk,
-    ) -> Result<(), tidb_terror::MysqlError> {
-        self.timed(|inner| inner.next_chunk(chunk))
-    }
-
-    fn field_types(&self) -> &[tidb_datatype::FieldType] {
-        self.inner.field_types()
-    }
-
-    fn next_batch(
-        &mut self,
-        max_rows: usize,
-    ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
-        self.timed(|inner| inner.next_batch(max_rows))
-    }
-
-    fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {
-        let fields = self.timed(|inner| inner.fields());
-        if let Ok(fields) = &fields {
-            self.column_count = fields.len();
-        }
-        fields
-    }
-
-    fn column_infos(&self) -> Option<std::sync::Arc<ColumnInfoSlot>> {
-        self.inner.column_infos()
-    }
-
-    fn finish(&mut self) -> Result<(), tidb_terror::MysqlError> {
-        self.timed(|inner| inner.finish())
-    }
-
-    fn close(&mut self) -> Result<(), tidb_terror::MysqlError> {
-        self.timed(|inner| inner.close())
-    }
-
-    fn add_write_sql_resp_duration(&mut self, duration: std::time::Duration) {
-        self.inner.add_write_sql_resp_duration(duration);
-    }
-
 }

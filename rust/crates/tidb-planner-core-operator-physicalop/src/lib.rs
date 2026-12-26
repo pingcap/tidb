@@ -1661,9 +1661,6 @@ pub struct PhysicalTableScan {
     pub range_info: String,
     /// Go `getTableScanPenalty`'s table/session inputs.
     pub table_scan_penalty: tidb_planner_core_operator_logicalop::data_source::TableScanPenaltyInput,
-    /// Schema-resolved fields consumed by the TiKV protobuf lowering path.
-    /// Go reads these values from this operator's `Table` and `Columns`.
-    pub tikv_pushdown: Option<tidb_planner_core_operator_logicalop::tikv_scan_spec::TiKvTableScanSpec>,
     /// The resolved table metadata behind Go's `Table` pointer. The Rust
     /// schema boundary retains only the fields needed by this scan.
     pub resolved_descriptor: Option<tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableDescriptor>,
@@ -1794,23 +1791,6 @@ impl PhysicalTableScan {
         })
     }
 
-    /// Initializes one wired table scan from its resolved TiKV fields.
-    #[must_use]
-    pub fn init(
-        plan_id: i32,
-        query_block_offset: i32,
-        pushdown: tidb_planner_core_operator_logicalop::tikv_scan_spec::TiKvTableScanSpec,
-    ) -> Self {
-        Self {
-            base: BasePhysicalPlan::with_id(plan_id, "TableScan", query_block_offset),
-            physical_table_id: pushdown.table_id,
-            keep_order: pushdown.keep_order,
-            desc: pushdown.desc,
-            tikv_pushdown: Some(pushdown),
-            ..Self::default()
-        }
-    }
-
     /// Installs Go `CountAfterAccess` as this physical operator's statistics.
     pub fn try_with_source_estimated_rows(mut self, rows: f64) -> Option<Self> {
         if !rows.is_finite() || rows < 0.0 {
@@ -1818,13 +1798,6 @@ impl PhysicalTableScan {
         }
         self.base.base.set_stats(Some(StatsInfo::new(rows, [])));
         Some(self)
-    }
-
-    /// Returns the pre-resolved TiKV scan fields, when this plan is executable
-    /// by the bounded TiKV DAG path.
-    #[must_use]
-    pub const fn pushdown(&self) -> Option<&tidb_planner_core_operator_logicalop::tikv_scan_spec::TiKvTableScanSpec> {
-        self.tikv_pushdown.as_ref()
     }
 
     /// Returns the source-authoritative table descriptor.
@@ -3156,12 +3129,6 @@ pub struct PhysicalIndexScan {
     pub idx_cols: Vec<tidb_expr::column::Column>,
     /// Go `IdxColLens`: each of `idx_cols`' prefix length.
     pub idx_col_lens: Vec<i64>,
-    /// Normalized source ranges used by the bounded `checkCoverIndex` bridge.
-    /// They represent the same Go `Ranges` as [`Self::ranges`] until that
-    /// cardinality adapter consumes the full ranger type.
-    pub covering_ranges: Vec<tidb_planner_cardinality::index_range_policy::IndexRangeShape>,
-    /// Schema-validated fields consumed by TiKV protobuf lowering.
-    pub tikv_pushdown: Option<tidb_planner_core_operator_logicalop::tikv_scan_spec::ValidatedIndexPushdown>,
     /// Go `DBName`.
     pub db_name: tidb_ast::Name,
     /// Go `Prop`.
@@ -3320,45 +3287,6 @@ impl PhysicalIndexScan {
         }
     }
 
-    /// Initializes one wired index scan from the source candidate and
-    /// `CountAfterAccess` used by task comparison.
-    #[must_use]
-    pub fn init(
-        plan_id: i32,
-        query_block_offset: i32,
-        candidate: &tidb_planner_cardinality::live_index_optimizer::LiveIndexCandidate,
-        count_after_access: f64,
-    ) -> Self {
-        let choice = tidb_planner_cardinality::live_index_optimizer::live_index_choice(
-            candidate,
-            count_after_access,
-        );
-        let mut base = BasePhysicalPlan::with_id(plan_id, "IndexScan", query_block_offset);
-        base.base.set_stats(Some(StatsInfo::new(choice.rows, [])));
-        base.plan_cost_init = true;
-        base.plan_cost = choice.cost;
-        Self {
-            base,
-            index_id: choice.index_id,
-            covering_ranges: candidate.ranges.clone(),
-            ..Self::default()
-        }
-    }
-
-    /// Validates and attaches schema-resolved TiKV fields.
-    pub fn try_with_pushdown(
-        mut self,
-        descriptor: tidb_planner_core_operator_logicalop::tikv_scan_spec::ResolvedIndexDescriptor,
-        pushdown: tidb_planner_core_operator_logicalop::tikv_scan_spec::TiKvIndexScanSpec,
-    ) -> Result<Self, tidb_planner_core_operator_logicalop::tikv_scan_spec::IndexPushdownMetadataError> {
-        self.tikv_pushdown = Some(tidb_planner_core_operator_logicalop::tikv_scan_spec::ValidatedIndexPushdown::new(
-            self.index_id,
-            descriptor,
-            pushdown,
-        )?);
-        Ok(self)
-    }
-
     /// Returns the row count installed in the physical operator's statistics.
     #[must_use]
     pub fn estimated_rows(&self) -> f64 {
@@ -3372,27 +3300,6 @@ impl PhysicalIndexScan {
     #[must_use]
     pub const fn index_id(&self) -> i64 {
         self.index_id
-    }
-
-    /// Returns the task-comparison cost stored on the physical base.
-    #[must_use]
-    pub const fn cost(&self) -> f64 {
-        self.base.plan_cost
-    }
-
-    /// Returns normalized range endpoints used by `checkCoverIndex`.
-    #[must_use]
-    pub fn ranges(&self) -> &[tidb_planner_cardinality::index_range_policy::IndexRangeShape] {
-        &self.covering_ranges
-    }
-
-    /// Returns the schema-validated TiKV fields, if supplied.
-    #[must_use]
-    pub const fn pushdown(&self) -> Option<&tidb_planner_core_operator_logicalop::tikv_scan_spec::TiKvIndexScanSpec> {
-        match self.tikv_pushdown.as_ref() {
-            Some(pushdown) => Some(pushdown.spec()),
-            None => None,
-        }
     }
 }
 
@@ -6455,7 +6362,6 @@ impl PhysicalPlan {
                 access_condition: op.access_condition.clone(),
                 range_info: op.range_info.clone(),
                 table_scan_penalty: op.table_scan_penalty,
-                tikv_pushdown: op.tikv_pushdown.clone(),
                 resolved_descriptor: op.resolved_descriptor,
                 plan_part_info: op.plan_part_info.clone(),
                 filter_condition: op.filter_condition.clone(),
@@ -6637,8 +6543,6 @@ impl PhysicalPlan {
                 range_info: op.range_info.clone(),
                 idx_cols: op.idx_cols.clone(),
                 idx_col_lens: op.idx_col_lens.clone(),
-                covering_ranges: op.covering_ranges.clone(),
-                tikv_pushdown: op.tikv_pushdown.clone(),
                 db_name: op.db_name.clone(),
                 prop: op.prop.clone(),
                 pk_is_handle_col: op.pk_is_handle_col.clone(),

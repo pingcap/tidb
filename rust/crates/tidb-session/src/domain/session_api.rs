@@ -664,10 +664,10 @@ impl ResultSetSource for ProcessTrackedResultSet<'_> {
     fn statement_status(&self) -> Option<crate::domain::resultset_source::StatementStatus<'_>> {
         self.inner.statement_status()
     }
-    fn new_chunk(&self) -> Option<tidb_chunk::chunk::Chunk> {
+    fn new_chunk(&self) -> tidb_chunk::chunk::Chunk {
         self.inner.new_chunk()
     }
-    fn new_write_chunk(&self) -> Option<tidb_chunk::chunk::Chunk> {
+    fn new_write_chunk(&mut self) -> tidb_chunk::chunk::Chunk {
         self.inner.new_write_chunk()
     }
     fn next_chunk(
@@ -678,13 +678,6 @@ impl ResultSetSource for ProcessTrackedResultSet<'_> {
     }
     fn field_types(&self) -> &[tidb_datatype::FieldType] {
         self.inner.field_types()
-    }
-
-    fn next_batch(
-        &mut self,
-        max_rows: usize,
-    ) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_terror::MysqlError> {
-        self.inner.next_batch(max_rows)
     }
 
     fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {
@@ -731,10 +724,10 @@ impl ResultSetSource for BoxedResultSetSource<'_> {
     fn statement_status(&self) -> Option<crate::domain::resultset_source::StatementStatus<'_>> {
         self.inner.statement_status()
     }
-    fn new_chunk(&self) -> Option<tidb_chunk::chunk::Chunk> {
+    fn new_chunk(&self) -> tidb_chunk::chunk::Chunk {
         self.inner.new_chunk()
     }
-    fn new_write_chunk(&self) -> Option<tidb_chunk::chunk::Chunk> {
+    fn new_write_chunk(&mut self) -> tidb_chunk::chunk::Chunk {
         self.inner.new_write_chunk()
     }
     fn next_chunk(
@@ -745,13 +738,6 @@ impl ResultSetSource for BoxedResultSetSource<'_> {
     }
     fn field_types(&self) -> &[tidb_datatype::FieldType] {
         self.inner.field_types()
-    }
-
-    fn next_batch(
-        &mut self,
-        max_rows: usize,
-    ) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_terror::MysqlError> {
-        self.inner.next_batch(max_rows)
     }
 
     fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {

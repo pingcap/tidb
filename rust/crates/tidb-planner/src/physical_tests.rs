@@ -50,7 +50,6 @@ fn scan(id: i32, columns: &[i64]) -> PhysicalPlan {
         desc: false,
         ranges: tidb_ranger::types::Ranges::new().into(),
         table_scan_penalty: Default::default(),
-        tikv_pushdown: None,
         resolved_descriptor: None,
         ..Default::default()
     }))
@@ -190,8 +189,6 @@ fn cached_plan_rebuilds_normal_and_reader_scan_trees_without_mutating_template()
         keep_order: false,
         desc: false,
         ranges: vec![point_range(0)].into(),
-        covering_ranges: Vec::new(),
-        tikv_pushdown: None,
         ..Default::default()
     }));
     let PhysicalPlan::IndexScan(scan) = &mut index_scan else {

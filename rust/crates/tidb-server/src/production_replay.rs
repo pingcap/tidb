@@ -65,10 +65,6 @@ fn driver_error(error: SqlQueryError) -> DriverError {
     )
 }
 
-fn source_error(error: MysqlError) -> DriverError {
-    DriverError::Mysql(error)
-}
-
 impl ReplaySession for UnistoreSession {
     fn split_statements(
         &mut self,
@@ -102,25 +98,27 @@ impl ReplaySession for UnistoreSession {
         // is decoded as mysql-tester decodes it.
         // Go `clientConn.dispatch`'s `initResultEncoder`, once per command:
         // the session's `@@character_set_results`, as `mysql_connection`
-        // builds it (an unregistered name is Go's unset state).
+        // builds it.
         let result_encoder = tidb_format_textrow::result_encoder::ResultEncoder::new(
             QuerySession::result_charset(&self.session).as_ref(),
-        )
-        .unwrap_or_else(|_| tidb_format_textrow::result_encoder::ResultEncoder::null());
+        );
         let response = match QuerySession::execute_stmt(&mut self.session, sql, &stmt)
             .map_err(driver_error)?
         {
-            Some(mut result) => Some(
-                crate::connection_resultset::write_connection_result_set(
+            Some(mut result) => {
+                let mut sink = crate::resultset_writer::FramedResultSetSink::new(1);
+                crate::resultset_writer::write_result_set(
                     result.source(),
+                    &mut sink,
                     crate::resultset::ResultSetOptions {
                         result_encoder,
                         ..crate::resultset::ResultSetOptions::default()
                     },
-                    1024,
+                    false,
                 )
-                .map_err(|error| source_error(error.cause))?,
-            ),
+                .map_err(|error| DriverError::Mysql(error.cause))?;
+                Some(sink.into_framed())
+            }
             None => None,
         };
         let Some(response) = response else {
@@ -145,7 +143,7 @@ impl ReplaySession for UnistoreSession {
         if let Some(session) = QuerySession::migration_session(&mut self.session) {
             self.output_names = session.last_result_output_names().0.to_vec();
         }
-        decode_text_result_set(&response.framed)
+        decode_text_result_set(&response)
     }
 
     fn last_result_output_names(&self) -> Vec<tidb_datatype::FieldNameMetadata> {

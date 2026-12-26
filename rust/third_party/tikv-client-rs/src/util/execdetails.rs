@@ -2616,31 +2616,5 @@ mod tests {
             transaction(false).get(vec![5_u8]).await.unwrap();
             assert_eq!(untouched.snapshot(), Default::default());
         }
-
-        /// The legacy traffic scope only collects when the statement has no
-        /// `ExecDetails`, so a caller summing both never double counts.
-        #[tokio::test(flavor = "multi_thread")]
-        async fn traffic_goes_to_exec_details_before_the_legacy_scope() {
-            let details = Arc::new(ExecDetails::default());
-            let network = Arc::new(crate::traffic::NetworkTrafficDetails::default());
-            let context =
-                context_with_exec_details(&crate::trace::TraceContext::new(), details.clone());
-            let txn = transaction(false);
-            crate::trace::with_trace_context(
-                context,
-                crate::traffic::with_network_traffic_details(network.clone(), txn.get(vec![5_u8])),
-            )
-            .await
-            .unwrap();
-            assert!(details.snapshot().traffic.sent_kv_total > 0);
-            assert_eq!(network.snapshot(), Default::default());
-
-            let network = Arc::new(crate::traffic::NetworkTrafficDetails::default());
-            let txn = transaction(false);
-            crate::traffic::with_network_traffic_details(network.clone(), txn.get(vec![5_u8]))
-                .await
-                .unwrap();
-            assert!(network.snapshot().sent_kv_total > 0);
-        }
     }
 }

@@ -618,15 +618,6 @@ pub trait ClusterDdl: Send + Sync {
     fn tiflash_store_count(&self) -> Result<u64, SqlQueryError>;
 }
 
-/// A named thread with the SQL worker's stack, for every background worker
-/// that runs a transaction or a catalog reload (the same stack the server's
-/// `sql_worker_thread` gives its own).
-pub(crate) fn sql_worker_thread(name: impl Into<String>) -> tidb_goruntime::go::Builder {
-    tidb_goruntime::go::Builder::new()
-        .name(name.into())
-        .stack_size(tidb_worker_stack::WORKER_STACK_BYTES)
-}
-
 pub(crate) use tidb_logutil::zap_error;
 
 /// Go `jobV2FirstVer`: every TiDB at or above it runs job version 2.
@@ -780,7 +771,7 @@ fn init_ingest_env(
     }
     let (stop, stopped) = unbounded::<()>();
     let session_pool = Arc::clone(session_pool);
-    let worker = sql_worker_thread("ddl-clean-up-temp-dir")
+    let worker = tidb_worker_stack::sql_worker_thread("ddl-clean-up-temp-dir")
         .spawn(move || clean_up_temp_dir_loop(&stopped, session_pool.as_ref(), &ingest_data_dir))
         .ok()?;
     Some((stop, worker))
@@ -858,7 +849,7 @@ fn detect_and_update_classic_compatibility(
     }
     let (stop, stopped) = unbounded::<()>();
     let server_info = Arc::clone(server_info);
-    let worker = sql_worker_thread("ddl-detect-job-version")
+    let worker = tidb_worker_stack::sql_worker_thread("ddl-detect-job-version")
         .spawn(move || loop {
             match stopped.recv_timeout(Duration::from_nanos(
                 DETECT_CLASSIC_COMPATIBILITY_INTERVAL.load(std::sync::atomic::Ordering::SeqCst),
@@ -1897,7 +1888,7 @@ where
             .init(&server_state_context)
             .map_err(|error| error.to_string())?;
         let (min_job_id_stop, min_job_id_stopped) = unbounded();
-        let min_job_id_worker = sql_worker_thread("ddl-min-job-id-refresher")
+        let min_job_id_worker = tidb_worker_stack::sql_worker_thread("ddl-min-job-id-refresher")
             .spawn({
                 let refresher = Arc::clone(&min_job_id_refresher);
                 let session_pool = Arc::clone(&session_pool);
@@ -1996,7 +1987,7 @@ where
             Some(etcd) if tidb_config::config_tree::config::table_lock_enabled() => {
                 let cleaner = dead_table_lock_cleaner(&scheduler, submitter.clone(), Arc::clone(&catalog));
                 let (owner, etcd) = (Arc::clone(&owner), Arc::clone(etcd));
-                let worker = sql_worker_thread("ddl-clean-dead-table-lock")
+                let worker = tidb_worker_stack::sql_worker_thread("ddl-clean-dead-table-lock")
                     .spawn(tidb_util::misc::recovered("ddl", "startCleanDeadTableLock", move || cleaner.run(owner.as_ref(), &etcd)))
                     .map_err(|error| error.to_string())?;
                 Some(worker)

@@ -784,13 +784,14 @@ fn a_nonpublic_index_is_written_by_its_backfill_state() {
                     })
                     .collect::<Vec<_>>()
                     .into(),
-                state: tidb_model::SchemaState::PUBLIC,
+                state,
+                backfill_state: backfill,
                 ..tidb_model::IndexInfo::default()
             }),
             column_offsets: vec![0],
             clustered_primary: false,
         };
-        table.add_nonpublic_index(index.clone(), state, backfill);
+        table.add_nonpublic_index(index.clone());
         let row = [Datum::Int(7), Datum::Null];
         table.insert_row(&mut store, &row, &tidb_exprctx::NoColumns).unwrap();
         // No reader sees an index a DDL has not made public.
@@ -837,6 +838,54 @@ fn a_nonpublic_index_is_written_by_its_backfill_state() {
             .unwrap();
             assert!(history.last().unwrap().delete, "{state:?} {backfill:?}");
         }
+    }
+}
+
+/// Go `index.create` and `index.Delete` (`mayDDLMergingTempIndex`): while a
+/// DDL may merge the temporary index, it writes the same non-distinct keys
+/// without locking the records, so a pessimistic statement locks the keys.
+#[test]
+fn a_key_a_ddl_may_be_merging_is_locked() {
+    use tidb_model::{BackfillState, SchemaState};
+    for (backfill, locked) in [
+        (BackfillState::INAPPLICABLE, false),
+        (BackfillState::READY_TO_MERGE, true),
+        (BackfillState::MERGING, true),
+    ] {
+        let mut store = tidb_store_driver_txn::cluster_storage_test_util::storage(&[]).0;
+        let mut table = test_table();
+        table.set_pk_handle_offset(0);
+        let index = Index::new(
+            tidb_model::IndexInfo {
+                id: 1,
+                name: tidb_ast::CiString::new("k"),
+                columns: vec![tidb_model::IndexColumn {
+                    offset: 1,
+                    length: tidb_datatype::UNSPECIFIED_LENGTH,
+                    ..tidb_model::IndexColumn::default()
+                }]
+                .into(),
+                state: SchemaState::WRITE_REORGANIZATION,
+                backfill_state: backfill,
+                ..tidb_model::IndexInfo::default()
+            },
+            vec![1],
+        );
+        table.add_nonpublic_index(index.clone());
+        let handle = TableHandle::Int(1);
+        let rows = [[Datum::Int(1), Datum::Null], [Datum::Int(1), Datum::Int(20)]];
+        let keys = rows.each_ref().map(|row| {
+            let zone = tidb_datatype::SessionTimeZone::utc();
+            let entries = table.index_entry_keys(&index, row, &handle, table.table_id(), &zone).unwrap();
+            tidb_kv::Key::from_bytes(entries[0].key.clone())
+        });
+        let is_locked = |store: &dyn TableStorage, key| store.get_flags(key).is_some_and(|flags| flags.has_need_locked());
+        table.insert_row(&mut store, &rows[0], &tidb_exprctx::NoColumns).unwrap();
+        assert_eq!(is_locked(&store, &keys[0]), locked, "inserted, {backfill:?}");
+        table
+            .update_row_with_context(&mut store, &handle, &rows[1], &crate::StmtContext::for_dml(false, false, false))
+            .unwrap();
+        assert_eq!(keys.each_ref().map(|key| is_locked(&store, key)), [locked; 2], "updated, {backfill:?}");
     }
 }
 

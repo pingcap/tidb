@@ -256,8 +256,8 @@ impl ResultSetSource for PreparedRecordSet<'_> {
         })
     }
 
-    fn new_chunk(&self) -> Option<Chunk> {
-        Some(self.state.new_chunk())
+    fn new_chunk(&self) -> Chunk {
+        self.state.new_chunk()
     }
 
     fn field_types(&self) -> &[FieldType] {
@@ -268,18 +268,6 @@ impl ResultSetSource for PreparedRecordSet<'_> {
         self.state
             .next(chunk)
             .map_err(|error| error.to_mysql_error())
-    }
-
-    fn next_batch(
-        &mut self,
-        max_rows: usize,
-    ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
-        let mut chunk = self.state.new_chunk();
-        chunk.set_required_rows(max_rows as isize, max_rows);
-        self.next_chunk(&mut chunk)?;
-        Ok((0..chunk.num_rows())
-            .map(|index| chunk.get_row(index).get_datum_row(&self.field_types))
-            .collect())
     }
 
     fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {
@@ -307,55 +295,56 @@ impl ResultSetSource for PreparedRecordSet<'_> {
 
 }
 
-/// A fully materialized result-set source: the pipeline returns complete row
-/// vectors, so batching only replays them to the incremental wire writer.
+/// A result whose rows are already computed.
 pub struct MaterializedResultSetSource {
     fields: Vec<ResultFieldMetadata>,
     rows: std::vec::IntoIter<Vec<Datum>>,
     /// The chunk an executor took from the allocator for this result's
-    /// writer (Go `ExplainExec`'s record set), with its cells' types.
-    write_chunk: tidb_goruntime::sync::Mutex<Option<Chunk>>,
+    /// writer (Go `ExplainExec`'s record set).
+    write_chunk: Option<Chunk>,
     field_types: Vec<FieldType>,
-    max_chunk_size: usize,
 }
 
 impl MaterializedResultSetSource {
     /// Wraps already-computed fields and rows.
     #[must_use]
     pub fn new(fields: Vec<ResultFieldMetadata>, rows: Vec<Vec<Datum>>) -> Self {
+        let field_types = fields.iter().map(|field| field_type_of(&field.field_type)).collect();
         Self {
             fields,
             rows: rows.into_iter(),
-            write_chunk: tidb_goruntime::sync::Mutex::new(None),
-            field_types: Vec::new(),
-            max_chunk_size: 0,
+            write_chunk: None,
+            field_types,
         }
     }
 
     /// Writes the rows through `chunk`, which the statement's executor took
     /// from the session's allocator.
     #[must_use]
-    pub fn with_write_chunk(mut self, chunk: Option<Chunk>, field_types: Vec<FieldType>) -> Self {
-        // `Alloc` leaves `requiredRows` at the executor's `MaxChunkSize`.
-        self.max_chunk_size = chunk.as_ref().map_or(0, Chunk::required_rows);
-        self.write_chunk = tidb_goruntime::sync::Mutex::new(chunk);
-        self.field_types = field_types;
+    pub fn with_write_chunk(mut self, chunk: Option<Chunk>) -> Self {
+        self.write_chunk = chunk;
         self
     }
 }
 
 impl ResultSetSource for MaterializedResultSetSource {
-    fn new_write_chunk(&self) -> Option<Chunk> {
-        self.write_chunk
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+    fn new_chunk(&self) -> Chunk {
+        Chunk::new(
+            &self.field_types,
+            tidb_vardef::defaults::DEF_INIT_CHUNK_SIZE as usize,
+            tidb_vardef::defaults::DEF_MAX_CHUNK_SIZE as usize,
+        )
+    }
+
+    fn new_write_chunk(&mut self) -> Chunk {
+        self.write_chunk.take().unwrap_or_else(|| self.new_chunk())
     }
 
     /// Go `ExplainExec.Next`: `GrowAndReset(MaxChunkSize)`, then as many
     /// rows as the chunk's capacity holds.
     fn next_chunk(&mut self, chunk: &mut Chunk) -> Result<(), tidb_terror::MysqlError> {
-        chunk.grow_and_reset(self.max_chunk_size);
+        // A new chunk's `requiredRows` is its `MaxChunkSize`.
+        chunk.grow_and_reset(chunk.required_rows());
         for row in self.rows.by_ref().take(chunk.capacity()) {
             for (column, datum) in row.iter().enumerate() {
                 chunk.append_datum(column, datum);
@@ -366,13 +355,6 @@ impl ResultSetSource for MaterializedResultSetSource {
 
     fn field_types(&self) -> &[FieldType] {
         &self.field_types
-    }
-
-    fn next_batch(
-        &mut self,
-        max_rows: usize,
-    ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
-        Ok(self.rows.by_ref().take(max_rows.max(1)).collect())
     }
 
     fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {

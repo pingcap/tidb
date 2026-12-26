@@ -792,7 +792,7 @@ pub fn try_update_point_plan(update: &tidb_ast::UpdateStmt) -> bool {
     !update
         .assignments
         .iter()
-        .any(|assignment| expr_has_subquery(&assignment.value))
+        .any(|assignment| crate::plan_builder::window::has_subquery(&assignment.value))
 }
 
 /// Go `tryUpdatePointPlan`'s `buildOrderedList`: the assignments of a point
@@ -1485,8 +1485,8 @@ pub fn delete_targets(
         .resolve_delete_targets(delete)
 }
 
-/// Go `buildFKCheckForReferredFK`'s index, computed on demand: every
-/// `(schema, table, foreign key)` whose constraint REFERS to `database.table`.
+/// Every `(schema, table, foreign key)` of Go
+/// `GetTableReferredForeignKeys(database, table)` the catalog still holds.
 pub fn referring(
     catalog: &SessionExtendedInfoSchema,
     database: &str,
@@ -1496,75 +1496,36 @@ pub fn referring(
     String,
     tidb_model::GoShared<tidb_model::table::FKInfo>,
 )> {
-    // Sysbench and the normal TiDB bootstrap have no foreign-key declarations.
-    // Avoid rebuilding and sorting the complete catalog path list for every
-    // UPDATE/DELETE in that case; catalogs that do declare one retain the
-    // deterministic scan below.
-    if !catalog.has_foreign_keys() {
-        return Vec::new();
-    }
-    if let Some(v2) = catalog.v2() {
-        let mut found = Vec::new();
-        // Go buildOnDeleteOrUpdateFKTrigger resolves only indexed children
-        // and deliberately ignores a TableByName error at this boundary.
-        for referred in
-            v2.get_table_referred_foreign_keys(&database.go_to_lower(), &table.go_to_lower())
-        {
-            let Some(TableEntry::Kv(child)) = catalog.get_in(
-                referred.child_schema.original(),
-                referred.child_table.original(),
-            ) else {
-                continue;
-            };
-            if catalog.gone_foreign_key_tables().contains(&child.table_id()) {
-                continue;
-            }
-            if let Some(fk) = child.read_meta().foreign_keys.iter_deref().find(|fk| {
-                let fk = fk.read();
-                // Go `fkMatchesReferredParent`: the child may be a newer
-                // definition than the index that found it.
-                fk.name.lowercase() == referred.child_fk_name.lowercase()
-                    && fk.version >= tidb_model::table::FK_VERSION1
-                    && fk.ref_schema.original().go_lower_eq(database)
-                    && fk.ref_table.original().go_lower_eq(table)
-            }) {
-                found.push((
-                    referred.child_schema.lowercase().to_owned(),
-                    referred.child_table.lowercase().to_owned(),
-                    fk,
-                ));
-            }
-        }
-        return found;
-    }
     let mut found = Vec::new();
-    for (child_db, child_table, entry) in catalog.table_entries() {
-        let TableEntry::Kv(child) = entry else {
+    // Go buildOnDeleteOrUpdateFKTrigger resolves only indexed children
+    // and deliberately ignores a TableByName error at this boundary.
+    for referred in catalog.get_table_referred_foreign_keys(database, table) {
+        let Some(TableEntry::Kv(child)) =
+            catalog.get_in(referred.child_schema.original(), referred.child_table.original())
+        else {
             continue;
         };
         if catalog.gone_foreign_key_tables().contains(&child.table_id()) {
             continue;
         }
-        for foreign_key in child.read_meta().foreign_keys.iter_deref() {
-            let key = foreign_key.read();
-            if key.version >= tidb_model::table::FK_VERSION1
-                && key.ref_schema.original().go_lower_eq(database)
-                && key.ref_table.original().go_lower_eq(table)
-            {
-                drop(key);
-                found.push((child_db.clone(), child_table, foreign_key));
-            }
+        let fk = child.read_meta().foreign_keys.iter_deref().find(|fk| {
+            let fk = fk.read();
+            // Go `fkMatchesReferredParent`: the child may be a newer
+            // definition than the index that found it.
+            fk.name.lowercase() == referred.child_fk_name.lowercase()
+                && fk.version >= tidb_model::table::FK_VERSION1
+                && fk.ref_schema.original().go_lower_eq(database)
+                && fk.ref_table.original().go_lower_eq(table)
+        });
+        if let Some(fk) = fk {
+            found.push((
+                referred.child_schema.lowercase().to_owned(),
+                referred.child_table.lowercase().to_owned(),
+                fk,
+            ));
         }
     }
-    // Preserve the existing schema/table cascade order and declaration order
-    // within each child. Only matching constraints need owned metadata: the
-    // cascade mutates the catalog after this borrow ends. Unrelated tables
-    // contribute no name, column, or constraint copies.
-    found.sort_by(|left, right| (&left.0, left.1).cmp(&(&right.0, right.1)));
     found
-        .into_iter()
-        .map(|(database, table, key)| (database, table.to_owned(), key))
-        .collect()
 }
 
 /// One write of a table, as the foreign keys see it: the operator
@@ -1748,40 +1709,6 @@ pub enum FKCascadeStmt {
     Delete(tidb_ast::DeleteStmt),
     /// `GenCascadeSetNullAST` / `GenCascadeUpdateAST`.
     Update(tidb_ast::UpdateStmt),
-}
-
-/// Whether `expr` contains a subquery.
-#[must_use]
-pub fn expr_has_subquery(expr: &tidb_ast::Expr) -> bool {
-    use tidb_ast::Expr;
-    match expr {
-        Expr::Subquery(_)
-        | Expr::Exists { .. }
-        | Expr::InSubquery { .. }
-        | Expr::CompareSubquery { .. } => true,
-        Expr::Paren(inner) | Expr::Unary(_, inner) | Expr::Is { expr: inner, .. } => {
-            expr_has_subquery(inner)
-        }
-        Expr::Binary(_, lhs, rhs) => expr_has_subquery(lhs) || expr_has_subquery(rhs),
-        Expr::In { expr, list, .. } => {
-            expr_has_subquery(expr) || list.iter().any(expr_has_subquery)
-        }
-        Expr::Case {
-            value,
-            when_clauses,
-            else_clause,
-        } => {
-            value.as_deref().is_some_and(expr_has_subquery)
-                || when_clauses.iter().any(|(condition, result)| {
-                    expr_has_subquery(condition) || expr_has_subquery(result)
-                })
-                || else_clause.as_deref().is_some_and(expr_has_subquery)
-        }
-        Expr::Func { args, .. } | Expr::Aggregate { args, .. } => {
-            args.iter().any(expr_has_subquery)
-        }
-        _ => false,
-    }
 }
 
 /// The single table a cascade statement writes (`genTableRefsAST`).

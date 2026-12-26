@@ -348,7 +348,6 @@ pub(crate) struct DispatchEnv<Req: KvRequest> {
     /// Source request context captured before this dispatch may move into a
     /// fan-out task. It supplies client events and TiKV trace metadata.
     pub(crate) trace_context: crate::trace::TraceContext,
-    pub(crate) network_traffic_details: Option<Arc<crate::traffic::NetworkTrafficDetails>>,
     /// The `with_exec_details` scope's `ExecDetails` captured when the
     /// request was built, for shards sent from spawned tasks.
     pub(crate) exec_details: Option<Arc<crate::util::ExecDetails>>,
@@ -375,7 +374,6 @@ impl<Req: KvRequest> Clone for DispatchEnv<Req> {
             execution_details_trace_handler: self.execution_details_trace_handler.clone(),
             client_span_context: self.client_span_context.clone(),
             trace_context: self.trace_context.clone(),
-            network_traffic_details: self.network_traffic_details.clone(),
             exec_details: self.exec_details.clone(),
             resource_control: self.resource_control.clone(),
             response_codec: self.response_codec.clone(),
@@ -400,7 +398,6 @@ impl<Req: KvRequest> Default for DispatchEnv<Req> {
             execution_details_trace_handler: Default::default(),
             client_span_context: Default::default(),
             trace_context: Default::default(),
-            network_traffic_details: Default::default(),
             exec_details: Default::default(),
             resource_control: Default::default(),
             response_codec: Default::default(),
@@ -1247,10 +1244,6 @@ impl<Req: KvRequest> Dispatch<Req> {
             access_location: self.resource_control_access_location,
             endpoint_type: self.physical_endpoint_type,
             exec_details,
-            details: self
-                .env.network_traffic_details
-                .clone()
-                .or_else(crate::traffic::current_network_traffic_details),
         };
         // The size of what was sent: the request with its patch applied.
         // Measured only when something accounts for traffic; an unpatched
@@ -6790,9 +6783,10 @@ mod test {
                 ..Default::default()
             }))
         });
-        let details = Arc::new(crate::traffic::NetworkTrafficDetails::default());
+        let details = Arc::new(crate::util::ExecDetails::default());
         let captured = details.clone();
-        crate::traffic::with_network_traffic_details(details.clone(), async move {
+        let context = crate::util::context_with_exec_details(&crate::trace::TraceContext::new(), details);
+        crate::trace::with_trace_context(context, async move {
             let route = RegionStore::new(MockPdClient::region1(), Arc::new(client))
                 .with_resource_control_access_location(
                     "zone-a",
@@ -6827,7 +6821,7 @@ mod test {
         })
         .await;
 
-        let snapshot = captured.snapshot();
+        let snapshot = captured.traffic.snapshot();
         assert_eq!(
             snapshot.sent_kv_total,
             observed_request_size.load(Ordering::SeqCst) as i64

@@ -82,23 +82,6 @@ pub struct FullJoinRowCountInput {
     pub join_reorder_threshold: i32,
 }
 
-// Keep Go's floating-point max behavior at the source boundary. In
-// particular, a NaN NDV must not be silently discarded by Rust's primitive
-// `max`, and the signed-zero result is observable when an estimate is zero.
-fn go_max(x: f64, y: f64) -> f64 {
-    if x.is_nan() || y.is_nan() {
-        return f64::NAN;
-    }
-    if x == 0.0 && x == y {
-        return if x.is_sign_negative() { y } else { x };
-    }
-    if x > y {
-        x
-    } else {
-        y
-    }
-}
-
 /// Estimates the row count of a full join.
 ///
 /// This is the arithmetic body of Go's `EstimateFullJoinRowCount`: Cartesian
@@ -120,7 +103,7 @@ pub fn estimate_full_join_row_count(input: &FullJoinRowCountInput) -> f64 {
     };
 
     let count =
-        input.left_row_count * input.right_row_count / go_max(left_keys.ndv, right_keys.ndv);
+        input.left_row_count * input.right_row_count / tidb_mathutil::float_max(left_keys.ndv, right_keys.ndv);
     if input.join_reorder_threshold <= 0 {
         return count;
     }
@@ -129,7 +112,7 @@ pub fn estimate_full_join_row_count(input: &FullJoinRowCountInput) -> f64 {
     // non-equi fallback supplied the NDVs: that is the exact source expression
     // `len(leftJoinKeys)-max(leftColCnt,rightColCnt)`.
     let remaining_keys = input.left_join_keys.key_len as f64
-        - go_max(
+        - tidb_mathutil::float_max(
             input.left_join_keys.matched_len as f64,
             input.right_join_keys.matched_len as f64,
         );

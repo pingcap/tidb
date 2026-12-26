@@ -198,7 +198,7 @@ impl<'s> ClusterServerSession<'s> {
                             crate::domain::pipeline_session::select_fields(&columns),
                             rows,
                         )
-                        .with_write_chunk(chunk, field_types)
+                        .with_write_chunk(chunk)
                     }
                     StmtOutput::Affected(count) => {
                         crate::domain::pipeline_session::affected_rows_source(count)
@@ -231,11 +231,11 @@ impl ResultSetSource for ClusterRecordSet<'_> {
             info: session.statement_message().as_bytes(),
         })
     }
-    fn new_chunk(&self) -> Option<Chunk> {
-        Some(self.state.new_chunk())
+    fn new_chunk(&self) -> Chunk {
+        self.state.new_chunk()
     }
-    fn new_write_chunk(&self) -> Option<Chunk> {
-        Some(self.state.new_write_chunk())
+    fn new_write_chunk(&mut self) -> Chunk {
+        self.state.new_write_chunk()
     }
     fn field_types(&self) -> &[FieldType] {
         &self.field_types
@@ -244,17 +244,6 @@ impl ResultSetSource for ClusterRecordSet<'_> {
         let result = self.state.next(&mut *self.owner.session, chunk);
         self.failed |= result.is_err();
         result.map_err(|error| error.to_mysql_error())
-    }
-    fn next_batch(
-        &mut self,
-        max_rows: usize,
-    ) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_terror::MysqlError> {
-        let mut chunk = self.state.new_chunk();
-        chunk.set_required_rows(max_rows as isize, max_rows);
-        self.next_chunk(&mut chunk)?;
-        Ok((0..chunk.num_rows())
-            .map(|index| chunk.get_row(index).get_datum_row(&self.field_types))
-            .collect())
     }
     fn fields(&mut self) -> Result<Vec<tidb_executor::adapter::ResultFieldMetadata>, tidb_terror::MysqlError> {
         Ok(crate::domain::pipeline_session::result_set_fields(
@@ -385,8 +374,8 @@ struct DetachedRecordSet {
 }
 
 impl ResultSetSource for DetachedRecordSet {
-    fn new_chunk(&self) -> Option<Chunk> {
-        Some(self.record_set.new_chunk())
+    fn new_chunk(&self) -> Chunk {
+        self.record_set.new_chunk()
     }
     fn field_types(&self) -> &[FieldType] {
         &self.field_types
@@ -395,17 +384,6 @@ impl ResultSetSource for DetachedRecordSet {
         self.record_set
             .next(chunk)
             .map_err(|error| error.to_mysql_error())
-    }
-    fn next_batch(
-        &mut self,
-        max_rows: usize,
-    ) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_terror::MysqlError> {
-        let mut chunk = self.record_set.new_chunk();
-        chunk.set_required_rows(max_rows as isize, max_rows);
-        self.next_chunk(&mut chunk)?;
-        Ok((0..chunk.num_rows())
-            .map(|index| chunk.get_row(index).get_datum_row(&self.field_types))
-            .collect())
     }
     fn fields(&mut self) -> Result<Vec<tidb_executor::adapter::ResultFieldMetadata>, tidb_terror::MysqlError> {
         Ok(self.fields.clone())

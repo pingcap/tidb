@@ -17,27 +17,127 @@
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 
-use tidb_server_internal_column::TYPE_ENUM;
-use tidb_server_internal_column::TYPE_JSON;
-use tidb_server_internal_column::TYPE_SET;
-use tidb_server_internal_column::TYPE_TIDB_VECTOR_FLOAT32;
-use tidb_format_textrow::append_format_float;
-use tidb_format_textrow::format_text_value;
-use tidb_format_textrow::TextColumn;
-use tidb_format_textrow::TextFormatError;
-use tidb_format_textrow::TextScalar;
-use tidb_format_textrow::TYPE_DATE;
-use tidb_format_textrow::TYPE_DATETIME;
-use tidb_format_textrow::TYPE_DOUBLE;
-use tidb_format_textrow::TYPE_DURATION;
-use tidb_format_textrow::TYPE_FLOAT;
-use tidb_format_textrow::TYPE_GEOMETRY;
-use tidb_format_textrow::TYPE_LONGLONG;
-use tidb_format_textrow::TYPE_NEW_DECIMAL;
-use tidb_format_textrow::TYPE_TIMESTAMP;
-use tidb_format_textrow::TYPE_YEAR;
+use tidb_charset::Collation;
+use tidb_chunk::chunk::Chunk;
+use tidb_datatype::{
+    BinaryJSON, CoreTime, Datum, Decimal, FieldType, FieldTypeCode, MySqlDuration, MysqlEnum,
+    MysqlSet, Time, TimeType,
+};
 use tidb_format_textrow::result_encoder::ResultEncoder;
-use tidb_format_textrow::UNSIGNED_FLAG;
+use tidb_format_textrow::{
+    append_format_float, format_value_text, InvalidTypeError, TextColumn, NOT_FIXED_DECIMAL,
+    TYPE_DATETIME, TYPE_DOUBLE, TYPE_DURATION, TYPE_FLOAT, TYPE_GEOMETRY, TYPE_LONG, TYPE_LONGLONG,
+    TYPE_NEW_DECIMAL, TYPE_YEAR, UNSIGNED_FLAG,
+};
+use tidb_mysql::{TypeBlob, TypeEnum, TypeJSON, TypeSet, TypeVarchar};
+
+/// Go `textrow.ColumnInfo{Type: type_code}`.
+const fn column(type_code: u8) -> TextColumn {
+    TextColumn {
+        table_is_empty: true,
+        charset: 0,
+        flag: 0,
+        decimal: 0,
+        type_code,
+    }
+}
+
+fn format(
+    column: TextColumn,
+    encoder: &mut ResultEncoder,
+    value: &Datum,
+) -> Result<Vec<u8>, InvalidTypeError> {
+    let field_type = FieldType::new(FieldTypeCode::from_mysql_type(column.type_code));
+    let mut chunk = Chunk::new(&[field_type], 1, 1);
+    chunk.append_datum(0, value);
+    // The value is appended to what the packet already holds.
+    let mut buffer = b"-0.".to_vec();
+    format_value_text(&mut buffer, &chunk.column(0), 0, column, encoder)?;
+    assert_eq!(&buffer[..3], b"-0.");
+    Ok(buffer.split_off(3))
+}
+
+/// Go `TestFormatValueText`.
+#[test]
+fn test_format_value_text() {
+    let mut utf8 = ResultEncoder::new("utf8mb4");
+    let decimal = |type_code, decimal| TextColumn { decimal, ..column(type_code) };
+    let unsigned = TextColumn { flag: UNSIGNED_FLAG, ..column(TYPE_LONGLONG) };
+    let time = Time::new(
+        CoreTime::from_date(2017, 1, 6, 0, 0, 0, 0),
+        TimeType::DateTime,
+        0,
+    )
+    .unwrap();
+    let duration =
+        MySqlDuration::from_nanoseconds((11 * 3600 + 30 * 60 + 45) * 1_000_000_000, 0).unwrap();
+    let table = TextColumn { table_is_empty: false, ..decimal(TYPE_DOUBLE, 2) };
+    let cases = [
+        (decimal(TYPE_LONGLONG, NOT_FIXED_DECIMAL), Datum::Int(10), "10"),
+        (unsigned, Datum::UInt(11), "11"),
+        // Go reads an UNSIGNED BIGINT cell with `GetUint64` whatever its
+        // producer appended: SPLIT TABLE's `TOTAL_SPLIT_REGION` is an int64.
+        (unsigned, Datum::Int(4), "4"),
+        (unsigned, Datum::Int(-1), "18446744073709551615"),
+        (column(TYPE_LONG), Datum::Int(-10), "-10"),
+        (decimal(TYPE_FLOAT, 1), Datum::Float32(1.2), "1.2"),
+        (decimal(TYPE_FLOAT, 2), Datum::Float32(1.2), "1.20"),
+        (decimal(TYPE_DOUBLE, 1), Datum::Real(2.2), "2.2"),
+        (decimal(TYPE_DOUBLE, 2), Datum::Real(2.2), "2.20"),
+        // A table's column keeps its full precision.
+        (table, Datum::Real(2.2), "2.2"),
+        (column(TypeBlob), Datum::Bytes(b"foo".to_vec()), "foo"),
+        (column(TypeVarchar), Datum::new_string_datum("bar"), "bar"),
+        (column(TYPE_DATETIME), Datum::Time(time), "2017-01-06 00:00:00"),
+        (column(TYPE_DURATION), Datum::Duration(duration), "11:30:45"),
+        (column(TYPE_NEW_DECIMAL), Datum::Decimal(Decimal::from_literal("1.23")), "1.23"),
+        (column(TYPE_NEW_DECIMAL), Datum::Decimal(Decimal::from_literal("-1.2300")), "-1.2300"),
+        (column(TYPE_YEAR), Datum::Int(0), "0000"),
+        (column(TYPE_YEAR), Datum::Int(1984), "1984"),
+        (column(TypeEnum), Datum::new_enum(MysqlEnum::new("ename", 0), Collation::DEFAULT), "ename"),
+        (column(TypeSet), Datum::new_set(MysqlSet::new("sname", 0), Collation::DEFAULT), "sname"),
+        (
+            column(TypeJSON),
+            Datum::Json(BinaryJSON::parse(r#"{"a": 1, "b": 2}"#).unwrap()),
+            r#"{"a": 1, "b": 2}"#,
+        ),
+    ];
+    for (column, value, expected) in cases {
+        let text = format(column, &mut utf8, &value).unwrap();
+        assert_eq!(String::from_utf8(text).unwrap(), expected, "{column:?} {value:?}");
+    }
+    let bytes = Datum::Bytes(vec![0xff, 0]);
+    assert_eq!(format(column(TypeVarchar), &mut utf8, &bytes).unwrap(), [0xff, 0]);
+
+    let mut gbk = ResultEncoder::new("gbk");
+    let text = Datum::new_string_datum("一");
+    assert_eq!(format(column(TypeVarchar), &mut gbk, &text).unwrap(), [0xd2, 0xbb]);
+}
+
+/// Go `TestFormatValueTextInvalidType`.
+#[test]
+fn test_format_value_text_invalid_type() {
+    let value = Datum::Bytes(vec![1]);
+    let error = format(column(TYPE_GEOMETRY), &mut ResultEncoder::new("utf8mb4"), &value).unwrap_err();
+    assert_eq!(error.to_string(), "invalid column type for text serialization");
+}
+
+/// Go `TestResultEncoder`.
+#[test]
+fn test_result_encoder() {
+    // An unknown name encodes as binary and is advertised as character set 0.
+    let encoder = ResultEncoder::new("utf-8");
+    assert_eq!(encoder.encode_meta(b"test_string").as_ref(), b"test_string");
+    assert_eq!(encoder.column_charset_id(47, true), 0);
+    assert_eq!(
+        ResultEncoder::new("gbk").encode_meta("一".as_bytes()).as_ref(),
+        [0xd2, 0xbb]
+    );
+    assert_eq!(
+        ResultEncoder::new("binary").encode_meta("一".as_bytes()).as_ref(),
+        "一".as_bytes()
+    );
+}
 
 #[test]
 fn test_append_format_float() {
@@ -91,165 +191,4 @@ fn test_append_format_float() {
     let mut prefixed = b"-0.00e+04:".to_vec();
     append_format_float(&mut prefixed, 1e20, 5, 64);
     assert_eq!(prefixed, b"-0.00e+04:1e20");
-}
-
-#[test]
-fn source_scalar_formatter_keeps_numeric_and_byte_boundaries() {
-    for type_code in [1, 2, 9, 3] {
-        assert_eq!(
-            format_text_value(TextColumn::new(type_code), TextScalar::Signed(-10)).unwrap(),
-            Some(b"-10".to_vec()),
-            "signed integer type={type_code}"
-        );
-    }
-    assert_eq!(
-        format_text_value(TextColumn::new(TYPE_LONGLONG), TextScalar::Signed(-10)).unwrap(),
-        Some(b"-10".to_vec())
-    );
-    assert_eq!(
-        format_text_value(
-            TextColumn {
-                type_code: TYPE_LONGLONG,
-                flag: UNSIGNED_FLAG,
-                ..TextColumn::new(TYPE_LONGLONG)
-            },
-            TextScalar::Unsigned(11),
-        )
-        .unwrap(),
-        Some(b"11".to_vec())
-    );
-    assert_eq!(
-        format_text_value(TextColumn::new(TYPE_YEAR), TextScalar::Signed(0)).unwrap(),
-        Some(b"0000".to_vec())
-    );
-    for (decimal, expected) in [
-        (b"-1.2300".as_slice(), b"-1.2300".as_slice()),
-        (b"0.00".as_slice(), b"0.00".as_slice()),
-    ] {
-        assert_eq!(
-            format_text_value(
-                TextColumn::new(TYPE_NEW_DECIMAL),
-                TextScalar::Decimal(decimal)
-            )
-            .unwrap(),
-            Some(expected.to_vec()),
-            "decimal={decimal:?}"
-        );
-    }
-    assert_eq!(
-        format_text_value(
-            TextColumn {
-                type_code: TYPE_DOUBLE,
-                decimal: 2,
-                ..TextColumn::new(TYPE_DOUBLE)
-            },
-            TextScalar::Float {
-                value: 2.2,
-                bit_size: 64,
-            },
-        )
-        .unwrap(),
-        Some(b"2.20".to_vec())
-    );
-    assert_eq!(
-        format_text_value(
-            TextColumn::new(tidb_server_internal_column::TYPE_VARCHAR),
-            TextScalar::Bytes(&[0xff, 0]),
-        )
-        .unwrap(),
-        Some(vec![0xff, 0])
-    );
-    assert_eq!(
-        format_text_value(TextColumn::new(TYPE_FLOAT), TextScalar::Null).unwrap(),
-        None
-    );
-}
-
-#[test]
-fn result_encoder_unknown_charset_keeps_go_binary_fallback() {
-    // Go's FindEncodingTakeUTF8AsNoop falls back to the binary encoder for an
-    // unregistered spelling (pkg/parser/charset/encoding.go:38-45). The
-    // result path therefore preserves the source bytes instead of refusing
-    // the encoder construction; this is also the behavior exercised by
-    // pkg/format/textrow/result_encoder_test.go with "utf-8".
-    let mut encoder = ResultEncoder::new("utf-8").expect("Go falls back to binary");
-    assert_eq!(encoder.column_charset_id(47, true), 0);
-    assert_eq!(encoder.encode_meta("一".as_bytes()).unwrap(), "一".as_bytes());
-    encoder
-        .update_data_encoding(47)
-        .expect("the source column charset is registered");
-    assert_eq!(encoder.encode_data("一".as_bytes()).unwrap(), "一".as_bytes());
-}
-
-#[test]
-fn source_scalar_formatter_rejects_mismatched_and_invalid_branches() {
-    assert_eq!(
-        format_text_value(TextColumn::new(TYPE_NEW_DECIMAL), TextScalar::Signed(1)).unwrap_err(),
-        TextFormatError::ScalarTypeMismatch(TYPE_NEW_DECIMAL)
-    );
-    assert_eq!(
-        format_text_value(
-            TextColumn::new(tidb_server_internal_column::TYPE_VARCHAR),
-            TextScalar::Signed(1),
-        )
-        .unwrap_err(),
-        TextFormatError::ScalarTypeMismatch(tidb_server_internal_column::TYPE_VARCHAR)
-    );
-
-    // The temporal branches are connected now, and they take their OWN
-    // scalar: Go renders them with `Time.String()`/`Duration.String()` and
-    // never runs the result encoder over the text, which is what lets this
-    // charset-free leaf carry them. A `Bytes` scalar in a temporal column is
-    // still a mismatch, so the two carriers cannot be confused.
-    for type_code in [TYPE_DATE, TYPE_DATETIME, TYPE_TIMESTAMP, TYPE_DURATION] {
-        assert_eq!(
-            format_text_value(TextColumn::new(type_code), TextScalar::Bytes(b"12:00:00"))
-                .unwrap_err(),
-            TextFormatError::ScalarTypeMismatch(type_code),
-            "temporal type={type_code}"
-        );
-        assert_eq!(
-            format_text_value(TextColumn::new(type_code), TextScalar::Temporal(b"12:00:00"))
-                .unwrap(),
-            Some(b"12:00:00".to_vec()),
-            "temporal type={type_code}"
-        );
-    }
-
-    // The result-set stream owns charset conversion. The scalar formatter
-    // therefore preserves the raw rendered bytes for all four string-shaped
-    // branches and lets the stream apply the column/session policy once.
-    for type_code in [TYPE_ENUM, TYPE_SET, TYPE_JSON, TYPE_TIDB_VECTOR_FLOAT32] {
-        assert_eq!(
-            format_text_value(TextColumn::new(type_code), TextScalar::Bytes(b"value")).unwrap(),
-            Some(b"value".to_vec()),
-            "string-shaped type={type_code}"
-        );
-    }
-}
-
-#[test]
-fn test_format_value_text_invalid_type() {
-    let error =
-        format_text_value(TextColumn::new(TYPE_GEOMETRY), TextScalar::Signed(1)).unwrap_err();
-    assert_eq!(error, TextFormatError::UnsupportedType(TYPE_GEOMETRY));
-    assert!(error.to_string().contains("invalid column type"));
-}
-
-/// Go `dumpTextRow` reads an UNSIGNED BIGINT cell with `GetUint64` whatever
-/// its producer appended -- `appendSplitRegionResultToChunk` appends an int64
-/// to SPLIT TABLE's UNSIGNED `TOTAL_SPLIT_REGION` -- so a signed datum there
-/// is written as its bits read unsigned, not refused.
-#[test]
-fn an_unsigned_bigint_column_reads_a_signed_datum_as_unsigned() {
-    let column = TextColumn {
-        type_code: TYPE_LONGLONG,
-        flag: UNSIGNED_FLAG,
-        ..TextColumn::new(TYPE_LONGLONG)
-    };
-    for (value, text) in [(4, "4"), (-1, "18446744073709551615")] {
-        let mut buffer = Vec::new();
-        tidb_format_textrow::append_datum_text_owned(&mut buffer, column, tidb_datatype::Datum::Int(value)).unwrap();
-        assert_eq!(String::from_utf8(buffer).unwrap(), text);
-    }
 }

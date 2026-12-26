@@ -14,172 +14,150 @@
 
 #![allow(missing_docs)]
 
-use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
 use std::collections::VecDeque;
+use std::time::Duration;
 
-use tidb_datatype::{BinaryJSON, BinaryLiteral, CoreTime, Datum, Decimal, MySqlDuration, MysqlEnum, MysqlSet, Time, TimeType, VectorFloat32};
 use tidb_charset::Collation;
+use tidb_chunk::chunk::Chunk;
+use tidb_datatype::{
+    BinaryJSON, BinaryLiteral, CoreTime, Datum, Decimal, FieldType, MySqlDuration, MysqlEnum,
+    MysqlSet, Time, TimeType, VectorFloat32,
+};
+use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
+use tidb_format_textrow::{
+    TYPE_DATETIME, TYPE_DOUBLE, TYPE_DURATION, TYPE_FLOAT, TYPE_GEOMETRY, TYPE_LONG, TYPE_LONGLONG,
+    TYPE_NEW_DECIMAL, TYPE_YEAR, UNSIGNED_FLAG,
+};
 use tidb_server::resultset::ResultSetOptions;
-use tidb_server_internal_column::TYPE_BIT;
-use tidb_server_internal_column::TYPE_ENUM;
-use tidb_server_internal_column::TYPE_JSON;
-use tidb_server_internal_column::TYPE_SET;
-use tidb_server_internal_column::TYPE_TIDB_VECTOR_FLOAT32;
-use tidb_server_internal_column::TYPE_VAR_STRING;
+use tidb_server::resultset_writer::{write_result_set, ResultSetSink, ResultSetWriteError};
+use tidb_server_internal_column::{
+    TYPE_BIT, TYPE_ENUM, TYPE_JSON, TYPE_SET, TYPE_TIDB_VECTOR_FLOAT32, TYPE_VAR_STRING,
+};
 use tidb_server_internal_dump::append_length_encoded_bytes;
-use tidb_format_textrow::TYPE_DATETIME;
-use tidb_format_textrow::TYPE_DOUBLE;
-use tidb_format_textrow::TYPE_DURATION;
-use tidb_format_textrow::TYPE_FLOAT;
-use tidb_format_textrow::TYPE_GEOMETRY;
-use tidb_format_textrow::TYPE_LONG;
-use tidb_format_textrow::TYPE_LONGLONG;
-use tidb_format_textrow::TYPE_NEW_DECIMAL;
-use tidb_format_textrow::TYPE_YEAR;
-use tidb_format_textrow::UNSIGNED_FLAG;
-use tidb_server::connection_resultset::write_connection_result_set_to_sink;
-use tidb_session::domain::resultset_source::ResultSetSource;
-use tidb_server::resultset_writer::{write_result_set, ResultSetSink, SinkWriteError};
+use tidb_session::domain::resultset_source::{ResultSetSource, StatementStatus};
+use tidb_terror::MysqlError;
 
-#[derive(Default)]
+use crate::result_rows::fill;
+
+/// A result set that answers each `Next` with the next batch and logs its
+/// calls.
 struct Source {
-    events: VecDeque<Result<Vec<Vec<Datum>>, tidb_terror::MysqlError>>,
+    batches: VecDeque<Result<Vec<Vec<Datum>>, MysqlError>>,
+    columns: Vec<ResultFieldMetadata>,
+    field_types: Vec<FieldType>,
     log: Vec<&'static str>,
-    columns: Option<Vec<ResultFieldMetadata>>,
-    columns_calls: usize,
-    finish_error: Option<String>,
-    close_calls: usize,
-    field_types: Vec<tidb_datatype::FieldType>,
+    finish_error: Option<MysqlError>,
+    close_error: Option<MysqlError>,
     live_status: bool,
+    pull_delay: Duration,
+    write_sql_resp: Option<Duration>,
 }
 
 impl Source {
-    fn native(mut self) -> Self {
-        self.field_types = self
-            .columns
-            .clone()
-            .unwrap_or_else(|| vec![column()])
+    fn new(
+        columns: Vec<ResultFieldMetadata>,
+        batches: impl IntoIterator<Item = Result<Vec<Vec<Datum>>, MysqlError>>,
+    ) -> Self {
+        let field_types = columns
             .iter()
             .map(|column| {
-                let mut field = tidb_datatype::FieldType::new(column.field_type.code);
+                let mut field = FieldType::new(column.field_type.code);
                 field.add_flags(u32::from(column.field_type.flags));
                 field.set_decimal(column.field_type.decimal.map_or(-1, i64::from));
                 field
             })
             .collect();
-        self
+        Self {
+            batches: batches.into_iter().collect(),
+            columns,
+            field_types,
+            log: Vec::new(),
+            finish_error: None,
+            close_error: None,
+            live_status: false,
+            pull_delay: Duration::ZERO,
+            write_sql_resp: None,
+        }
+    }
+
+    /// One LONG column.
+    fn long(batches: impl IntoIterator<Item = Result<Vec<Vec<Datum>>, MysqlError>>) -> Self {
+        Self::new(vec![typed_column(TYPE_LONG, 0)], batches)
     }
 }
 
 impl ResultSetSource for Source {
-    fn statement_status(&self) -> Option<tidb_session::domain::resultset_source::StatementStatus<'_>> {
-        self.live_status
-            .then(|| tidb_session::domain::resultset_source::StatementStatus {
-                warnings: if self.log.contains(&"finish") { 7 } else { 3 },
-                status: tidb_variable::wire_status::WireStatus::AUTOCOMMIT,
-                affected_rows: 0,
-                last_insert_id: 0,
-                info: &[],
-            })
+    fn statement_status(&self) -> Option<StatementStatus<'_>> {
+        self.live_status.then(|| StatementStatus {
+            warnings: if self.log.contains(&"finish") { 7 } else { 3 },
+            status: tidb_variable::wire_status::WireStatus::AUTOCOMMIT,
+            affected_rows: 0,
+            last_insert_id: 0,
+            info: &[],
+        })
     }
 
-    fn new_chunk(&self) -> Option<tidb_chunk::chunk::Chunk> {
-        (!self.field_types.is_empty())
-            .then(|| tidb_chunk::chunk::Chunk::new(&self.field_types, 8, 8))
+    fn new_chunk(&self) -> Chunk {
+        Chunk::new(&self.field_types, 8, 8)
     }
-    fn field_types(&self) -> &[tidb_datatype::FieldType] {
+
+    fn field_types(&self) -> &[FieldType] {
         &self.field_types
     }
-    fn next_chunk(
-        &mut self,
-        chunk: &mut tidb_chunk::chunk::Chunk,
-    ) -> Result<(), tidb_terror::MysqlError> {
-        chunk.reset();
-        for row in self.next_batch(8)? {
-            for (i, datum) in row.iter().enumerate() {
-                chunk.append_datum(i, datum);
-            }
-        }
-        Ok(())
-    }
 
-    fn next_batch(&mut self, _: usize) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
+    fn next_chunk(&mut self, chunk: &mut Chunk) -> Result<(), MysqlError> {
         self.log.push("next");
-        self.events.pop_front().unwrap_or(Ok(Vec::new()))
-    }
-
-    fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {
-        self.log.push("columns");
-        self.columns_calls += 1;
-        Ok(self.columns.clone().unwrap_or_else(|| vec![column()]))
-    }
-
-    fn finish(&mut self) -> Result<(), tidb_terror::MysqlError> {
-        self.log.push("finish");
-        self.finish_error
-            .clone()
-            .map_or(Ok(()), |error| Err(error.into()))
-    }
-
-    fn close(&mut self) -> Result<(), tidb_terror::MysqlError> {
-        self.log.push("close");
-        self.close_calls += 1;
+        tidb_goruntime::proc::sleep(self.pull_delay);
+        fill(chunk, self.batches.pop_front().unwrap_or(Ok(Vec::new()))?);
         Ok(())
+    }
+
+    fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, MysqlError> {
+        self.log.push("columns");
+        Ok(self.columns.clone())
+    }
+
+    fn finish(&mut self) -> Result<(), MysqlError> {
+        self.log.push("finish");
+        self.finish_error.clone().map_or(Ok(()), Err)
+    }
+
+    fn close(&mut self) -> Result<(), MysqlError> {
+        self.log.push("close");
+        self.close_error.clone().map_or(Ok(()), Err)
+    }
+
+    fn add_write_sql_resp_duration(&mut self, duration: Duration) {
+        assert!(self.write_sql_resp.replace(duration).is_none());
     }
 }
 
 #[derive(Default)]
 struct Sink {
     payloads: Vec<Vec<u8>>,
+    /// Where each payload's buffer was.
+    buffers: Vec<usize>,
     fail_at: Option<usize>,
     flushes: usize,
 }
 
-#[derive(Default)]
-struct CountingSink {
-    packets: usize,
-    flushes: usize,
-}
-
-impl ResultSetSink for CountingSink {
-    fn write_payload(&mut self, _: &[u8]) -> Result<(), SinkWriteError> {
-        self.packets += 1;
-        Ok(())
-    }
-
-    fn flush(&mut self) -> Result<(), SinkWriteError> {
-        self.flushes += 1;
-        Ok(())
-    }
-
-    fn packets_written(&self) -> usize {
-        self.packets
-    }
-}
-
 impl ResultSetSink for Sink {
-    fn write_payload(&mut self, payload: &[u8]) -> Result<(), SinkWriteError> {
+    fn write_payload(&mut self, payload: &[u8]) -> Result<(), MysqlError> {
         if self.fail_at == Some(self.payloads.len()) {
-            return Err(SinkWriteError {
-                message: "write failed".to_owned(),
-                bytes_escaped: true,
-            });
+            return Err("write failed".into());
         }
         self.payloads.push(payload.to_vec());
+        self.buffers.push(payload.as_ptr() as usize);
         Ok(())
     }
 
-    fn flush(&mut self) -> Result<(), SinkWriteError> {
+    fn flush(&mut self) -> Result<(), MysqlError> {
         self.flushes += 1;
         Ok(())
     }
-
-    fn packets_written(&self) -> usize {
-        self.payloads.len()
-    }
 }
 
-fn column() -> ResultFieldMetadata {
+fn typed_column(type_code: u8, decimal: u8) -> ResultFieldMetadata {
     ResultFieldMetadata {
         schema: Default::default(),
         table: Default::default(),
@@ -188,348 +166,167 @@ fn column() -> ResultFieldMetadata {
         org_name: Default::default(),
         empty_org_name: true,
         field_type: ResultFieldTypeMetadata {
-            code: tidb_datatype::FieldTypeCode::Long,
+            code: tidb_datatype::FieldTypeCode::from_mysql_type(type_code),
             flags: 0,
             flen: Some(11),
-            decimal: Some(0),
-            collation: tidb_charset::Collation::Binary,
+            decimal: Some(decimal),
+            collation: Collation::Binary,
         },
     }
 }
 
-fn typed_column(type_code: u8, decimal: u8) -> ResultFieldMetadata {
-    let mut field = column();
-    field.field_type.code = tidb_datatype::FieldTypeCode::from_mysql_type(type_code);
-    field.field_type.decimal = Some(decimal);
-    field
+fn write(source: &mut Source, sink: &mut Sink, binary: bool) -> Result<(), ResultSetWriteError> {
+    write_result_set(source, sink, ResultSetOptions::default(), binary)
 }
 
+/// Go pkg/expression/builtin_math_test.go: TestCot, carried through both
+/// result protocols without changing code, SQLSTATE or message.
 #[test]
-fn first_next_error_is_retryable_and_never_reads_columns_or_writes() {
-    // Go pkg/expression/builtin_math_test.go: TestCot, carried through both
-    // result protocols without changing code, SQLSTATE or message.
-    for (index, write) in
-        [
-            write_result_set::<Source, Sink>,
-            tidb_server::connection_resultset::write_connection_binary_result_set_to_sink::<
-                Source,
-                Sink,
-            >,
-        ]
-        .into_iter()
-        .enumerate()
-    {
-        let expected = tidb_terror::MysqlError::from_terror(
+fn a_failed_first_next_may_run_again_and_writes_nothing() {
+    for binary in [false, true] {
+        let expected = MysqlError::from_terror(
             &tidb_datatype::types_errors::ERR_OVERFLOW
                 .gen_with_stack("DOUBLE value is out of range in 'cot(0)'"),
         );
-        let mut source = Source {
-            events: [Err(expected.clone())].into(),
-            ..Source::default()
-        };
+        let mut source = Source::long([Err(expected.clone())]);
         let mut sink = Sink::default();
-        let error = write(&mut source, &mut sink, ResultSetOptions::default(), 32).unwrap_err();
+        let error = write(&mut source, &mut sink, binary).unwrap_err();
         assert_eq!(error.cause, expected);
         assert_eq!(error.cause.state, *b"22003");
         assert!(error.retryable);
-        assert!(!error.bytes_escaped);
-        assert_eq!(source.columns_calls, 0);
         assert!(sink.payloads.is_empty());
-        let expected_log: &[&str] = if index == 0 {
-            &["next"]
-        } else {
-            &["next", "finish", "close"]
-        };
-        assert_eq!(source.log, expected_log);
+        assert_eq!(sink.flushes, 0);
+        assert_eq!(source.log, ["next", "close"]);
     }
 }
 
 #[test]
-fn empty_first_next_still_emits_metadata_then_finishes_and_emits_eof() {
-    let mut source = Source::default();
-    let mut sink = Sink::default();
-    let outcome =
-        write_result_set(&mut source, &mut sink, ResultSetOptions::default(), 32).unwrap();
-    assert_eq!(source.log, ["next", "columns", "finish"]);
-    assert_eq!(outcome.rows_written, 0);
-    assert_eq!(sink.payloads.len(), 4);
-    assert_eq!(sink.flushes, 1);
-    assert_eq!(sink.payloads.first().unwrap(), &[1]);
-    assert_eq!(sink.payloads.last().unwrap()[0], 0xfe);
-
-    // Go writeChunks reads live WarningCount at metadata and after Finish.
+fn an_empty_result_has_columns_and_both_terminators() {
     for binary in [false, true] {
-        let mut source = Source {
-            live_status: true,
-            ..Source::default()
-        }
-        .native();
+        let mut source = Source::long([]);
+        source.live_status = true;
         let mut sink = Sink::default();
         let options = ResultSetOptions {
+            // The command's own "more results" flag stays.
             status_flags: 8,
             ..ResultSetOptions::default()
         };
-        if binary {
-            tidb_server::connection_resultset::write_connection_binary_result_set_to_sink(
-                &mut source,
-                &mut sink,
-                options,
-                8,
-            )
-            .unwrap();
-        } else {
-            write_connection_result_set_to_sink(&mut source, &mut sink, options, 8).unwrap();
-        }
+        write_result_set(&mut source, &mut sink, options, binary).unwrap();
+        assert_eq!(source.log, ["next", "columns", "finish", "close"]);
+        assert_eq!(sink.flushes, 1);
+        assert_eq!(sink.payloads.len(), 4);
+        assert_eq!(sink.payloads[0], [1]);
+        // The warnings are read when each terminator is written.
         assert_eq!(sink.payloads[2], [0xfe, 3, 0, 10, 0]);
         assert_eq!(sink.payloads[3], [0xfe, 7, 0, 10, 0]);
     }
 }
 
+/// `ClientDeprecateEOF` drops the terminator of the columns.
 #[test]
-fn connection_empty_result_finishes_closes_and_emits_terminal_eof() {
-    let mut source = Source::default();
-    let mut sink = Sink::default();
-    let outcome = write_connection_result_set_to_sink(
-        &mut source,
-        &mut sink,
-        ResultSetOptions::default(),
-        32,
-    )
-    .unwrap();
-
-    assert_eq!(source.log, ["next", "columns", "finish", "close"]);
-    assert_eq!(outcome.rows_written, 0);
-    assert_eq!(sink.payloads.len(), 4);
-    assert_eq!(sink.flushes, 1);
-    assert_eq!(sink.payloads.last().unwrap()[0], 0xfe);
+fn deprecate_eof_has_one_terminator() {
+    for binary in [false, true] {
+        let mut source = Source::long([]);
+        let mut sink = Sink::default();
+        let options = ResultSetOptions {
+            status_flags: 2,
+            deprecate_eof: true,
+            ..ResultSetOptions::default()
+        };
+        write_result_set(&mut source, &mut sink, options, binary).unwrap();
+        assert_eq!(sink.payloads.len(), 3);
+        assert_eq!(sink.payloads[2], [0xfe, 0, 0, 2, 0, 0, 0]);
+    }
 }
 
 #[test]
-fn second_next_error_is_nonretryable_after_metadata_and_rows_escape() {
-    let mut source = Source {
-        events: [
+fn a_later_error_may_not_run_again() {
+    for binary in [false, true] {
+        let mut source = Source::long([
             Ok(vec![vec![Datum::Int(7)]]),
             Err("second next failed".into()),
-        ]
-        .into(),
-        ..Source::default()
-    };
-    let mut sink = Sink::default();
-    let error =
-        write_result_set(&mut source, &mut sink, ResultSetOptions::default(), 1).unwrap_err();
-    assert!(!error.retryable);
-    assert!(error.bytes_escaped);
-    assert_eq!(source.log, ["next", "columns", "next"]);
-    assert!(sink
-        .payloads
-        .iter()
-        .any(|payload| payload.as_slice() == b"\x017"));
-}
-
-#[test]
-fn connection_finishes_before_close_on_early_error_without_double_finish() {
-    let mut source = Source {
-        events: [Err("first next failed".into())].into(),
-        ..Source::default()
-    };
-    let mut sink = Sink::default();
-    let error = write_connection_result_set_to_sink(
-        &mut source,
-        &mut sink,
-        ResultSetOptions::default(),
-        32,
-    )
-    .unwrap_err();
-    assert!(error.retryable);
-    assert_eq!(source.log, ["next", "finish", "close"]);
-    assert_eq!(source.close_calls, 1);
-
-    let mut source = Source {
-        finish_error: Some("finish failed".to_owned()),
-        ..Source::default()
-    };
-    let mut sink = Sink::default();
-    let error = write_connection_result_set_to_sink(
-        &mut source,
-        &mut sink,
-        ResultSetOptions::default(),
-        32,
-    )
-    .unwrap_err();
-    assert_eq!(error.cause.message, "finish failed");
-    assert_eq!(source.log, ["next", "columns", "finish", "close"]);
-    assert_eq!(source.close_calls, 1);
-}
-
-#[test]
-fn first_pulled_row_format_error_is_nonretryable_and_connection_is_cleaned_up() {
-    let mut source = Source {
-        events: [Ok(vec![vec![Datum::MinNotNull]])].into(),
-        ..Source::default()
-    };
-    let mut sink = Sink::default();
-    let error = write_connection_result_set_to_sink(
-        &mut source,
-        &mut sink,
-        ResultSetOptions::default(),
-        32,
-    )
-    .unwrap_err();
-    assert_eq!(error.cause.message, "cannot render MinNotNull as a SQL row");
-    assert!(!error.retryable);
-    assert!(error.bytes_escaped);
-    assert_eq!(source.log, ["next", "columns", "finish", "close"]);
-    assert_eq!(source.close_calls, 1);
-}
-
-#[test]
-fn caller_owned_sink_receives_packets_without_a_response_vec() {
-    let mut source = Source {
-        events: [Ok(vec![vec![Datum::Int(7)]]), Ok(Vec::new())].into(),
-        ..Source::default()
-    };
-    let mut sink = CountingSink::default();
-    let outcome =
-        write_connection_result_set_to_sink(&mut source, &mut sink, ResultSetOptions::default(), 1)
-            .unwrap();
-    assert_eq!(outcome.rows_written, 1);
-    assert_eq!(outcome.packets_written, sink.packets);
-    assert_eq!(sink.flushes, 1);
-    assert_eq!(source.log, ["next", "columns", "next", "finish", "close"]);
-    assert_eq!(source.close_calls, 1);
-}
-
-#[test]
-fn binary_rows_reuse_one_encoding_buffer_across_batches() {
-    #[derive(Default)]
-    struct RowBufferSink {
-        packets: usize,
-        row_buffers: Vec<usize>,
-    }
-    impl ResultSetSink for RowBufferSink {
-        fn write_payload(&mut self, payload: &[u8]) -> Result<(), SinkWriteError> {
-            // One-column binary LONG rows have a header, bitmap and four bytes.
-            if payload.len() == 6 && payload[0] == 0 {
-                self.row_buffers.push(payload.as_ptr() as usize);
-            }
-            self.packets += 1;
-            Ok(())
-        }
-        fn packets_written(&self) -> usize {
-            self.packets
-        }
-    }
-    let source = Source {
-        events: [
-            Ok(vec![vec![Datum::Int(7)], vec![Datum::Int(8)]]),
-            Ok(vec![vec![Datum::Int(9)], vec![Datum::Int(10)]]),
-        ]
-        .into(),
-        ..Source::default()
-    };
-    let mut source = source.native();
-    let mut sink = RowBufferSink::default();
-    let outcome = tidb_server::connection_resultset::write_connection_binary_result_set_to_sink(
-        &mut source,
-        &mut sink,
-        ResultSetOptions::default(),
-        2,
-    )
-    .unwrap();
-    assert_eq!(outcome.rows_written, 4);
-    assert_eq!(sink.row_buffers.len(), 4);
-    assert!(sink
-        .row_buffers
-        .iter()
-        .all(|ptr| *ptr == sink.row_buffers[0]));
-    assert_eq!(source.close_calls, 1);
-}
-
-#[test]
-fn binary_row_errors_preserve_preceding_rows_and_reject_extra_cells() {
-    for invalid_row in [
-        vec![],
-        vec![Datum::Int(8), Datum::Int(9)],
-        vec![Datum::MinNotNull],
-    ] {
-        let mut source = Source {
-            events: [Ok(vec![vec![Datum::Int(7)], invalid_row])].into(),
-            ..Source::default()
-        };
+        ]);
         let mut sink = Sink::default();
-        let error = tidb_server::connection_resultset::write_connection_binary_result_set_to_sink(
-            &mut source,
-            &mut sink,
-            ResultSetOptions::default(),
-            32,
-        )
-        .unwrap_err();
-        assert!(!error.retryable);
-        assert!(error.bytes_escaped);
+        let error = write(&mut source, &mut sink, binary).unwrap_err();
+        assert_eq!(error, MysqlError::from("second next failed").into());
+        assert_eq!(source.log, ["next", "columns", "next", "close"]);
+        let row: &[u8] = if binary { &[0, 0, 7, 0, 0, 0] } else { b"\x017" };
+        assert_eq!(sink.payloads[3], row);
+
+        // Neither may a failed Finish, which leaves out the terminator.
+        let mut source = Source::long([]);
+        source.finish_error = Some("finish failed".into());
+        let mut sink = Sink::default();
+        let error = write(&mut source, &mut sink, binary).unwrap_err();
+        assert_eq!(error, MysqlError::from("finish failed").into());
         assert_eq!(source.log, ["next", "columns", "finish", "close"]);
-        assert_eq!(sink.payloads.len(), 4, "metadata and exactly the valid row");
-        assert_eq!(sink.payloads.last().unwrap(), &[0, 0, 7, 0, 0, 0]);
+        assert_eq!(sink.payloads.len(), 3);
+    }
+}
+
+/// Go's `defer rs.Close()` drops the error: the client already has the whole
+/// result.
+#[test]
+fn a_failed_close_does_not_fail_the_written_result() {
+    for binary in [false, true] {
+        let mut source = Source::long([Ok(vec![vec![Datum::Int(7)]])]);
+        source.close_error = Some("close failed".into());
+        let mut sink = Sink::default();
+        assert_eq!(write(&mut source, &mut sink, binary), Ok(()));
+        assert_eq!(source.log, ["next", "columns", "next", "finish", "close"]);
+        assert_eq!(sink.payloads.len(), 5);
     }
 }
 
 #[test]
-fn finish_error_suppresses_terminal_eof_and_write_failure_is_nonretryable() {
-    let mut source = Source {
-        finish_error: Some("finish failed".to_owned()),
-        ..Source::default()
-    };
-    let mut sink = Sink::default();
-    let error =
-        write_result_set(&mut source, &mut sink, ResultSetOptions::default(), 32).unwrap_err();
-    assert_eq!(error.cause.message, "finish failed");
-    assert!(!error.retryable);
-    // The third packet is the metadata terminator and is itself an EOF packet.
-    // A successful empty result has a fourth, terminal EOF packet; Finish
-    // failure must stop before that packet is emitted.
-    assert_eq!(sink.payloads.len(), 3);
-    assert_eq!(sink.payloads.last().unwrap()[0], 0xfe);
-
-    let mut source = Source::default();
-    let mut sink = Sink {
-        fail_at: Some(0),
-        ..Sink::default()
-    };
-    let error =
-        write_result_set(&mut source, &mut sink, ResultSetOptions::default(), 32).unwrap_err();
-    assert!(!error.retryable);
-    assert!(error.bytes_escaped);
+fn a_failed_write_ends_the_result() {
+    // The number of columns, a column, a terminator and a row.
+    for fail_at in 0..4 {
+        for binary in [false, true] {
+            let mut source = Source::long([Ok(vec![vec![Datum::Int(7)]])]);
+            let mut sink = Sink {
+                fail_at: Some(fail_at),
+                ..Sink::default()
+            };
+            let error = write(&mut source, &mut sink, binary).unwrap_err();
+            assert_eq!(error, MysqlError::from("write failed").into());
+            assert_eq!(sink.payloads.len(), fail_at);
+            assert_eq!(source.log, ["next", "columns", "close"]);
+        }
+    }
 }
 
-/// A `NULL` cell is the one-byte `0xfb` sentinel in a text-protocol row, per
-/// MySQL's `ProtocolText::ResultsetRow`. It is distinct from the empty string,
-/// which is a zero-length-encoded string (`0x00`), so a client can tell them
-/// apart.
+/// Go's `DumpTextRow` and `DumpBinaryRow` both return `err.ErrInvalidType`.
 #[test]
-fn a_null_cell_is_the_text_protocol_0xfb_sentinel() {
-    let mut source = Source {
-        columns: Some(vec![typed_column(TYPE_VAR_STRING, 0)]),
-        events: [Ok(vec![
+fn an_unsupported_column_type_fails_at_its_first_row() {
+    for binary in [false, true] {
+        let mut source = Source::new(
+            vec![typed_column(TYPE_GEOMETRY, 0)],
+            [Ok(vec![vec![Datum::new_bytes_datum(b"point".to_vec())]])],
+        );
+        let mut sink = Sink::default();
+        let error = write(&mut source, &mut sink, binary).unwrap_err();
+        assert_eq!(error.cause.message, "invalid type 255");
+        assert_eq!(error.cause.code, tidb_errno::errcode::ErrInvalidType);
+        assert!(!error.retryable);
+        assert_eq!(sink.payloads.len(), 3, "no row and no terminator");
+    }
+}
+
+/// NULL is the bare `0xfb`, the empty string a zero length.
+#[test]
+fn null_and_the_empty_string_differ_in_a_text_row() {
+    let mut source = Source::new(
+        vec![typed_column(TYPE_VAR_STRING, 0)],
+        [Ok(vec![
             vec![Datum::Null],
             vec![Datum::new_bytes_datum(Vec::new())],
             vec![Datum::new_string_datum("7")],
-        ])]
-        .into(),
-        ..Source::default()
-    };
-    let mut sink = Sink::default();
-    let outcome = write_result_set(&mut source, &mut sink, ResultSetOptions::default(), 8)
-        .expect("rows write");
-    assert_eq!(outcome.rows_written, 3);
-
-    // Column count, one column definition, EOF, then the three row packets.
-    let rows = &sink.payloads[sink.payloads.len() - 4..sink.payloads.len() - 1];
-    assert_eq!(rows[0], vec![0xfb], "NULL is the bare 0xfb sentinel");
-    assert_eq!(
-        rows[1],
-        vec![0x00],
-        "an empty string is a zero-length string"
+        ])],
     );
-    assert_eq!(rows[2], vec![0x01, b'7']);
+    let mut sink = Sink::default();
+    write(&mut source, &mut sink, false).unwrap();
+    assert_eq!(sink.payloads[3..6], [&[0xfb][..], &[0], &[1, b'7']]);
 }
 
 #[test]
@@ -539,50 +336,25 @@ fn text_rows_use_column_type_and_precision_metadata() {
         6,
     )
     .unwrap();
-    let mut source = Source {
-        columns: Some(vec![
+    let mut source = Source::new(
+        vec![
             typed_column(TYPE_DOUBLE, 2),
             typed_column(TYPE_YEAR, 0),
             typed_column(TYPE_DURATION, 0),
-        ]),
-        events: [
-            Ok(vec![vec![
-                Datum::new_real(2.2),
-                Datum::new_int(0),
-                Datum::new_duration(duration),
-            ]]),
-            Ok(Vec::new()),
-        ]
-        .into(),
-        ..Source::default()
-    };
+        ],
+        [Ok(vec![vec![
+            Datum::new_real(2.2),
+            Datum::new_int(0),
+            Datum::new_duration(duration),
+        ]])],
+    );
     let mut sink = Sink::default();
-    write_result_set(&mut source, &mut sink, ResultSetOptions::default(), 8).unwrap();
-
-    let row = &sink.payloads[sink.payloads.len() - 2];
-    assert_eq!(row, b"\x042.20\x040000\x0811:30:45");
+    write(&mut source, &mut sink, false).unwrap();
+    assert_eq!(sink.payloads[sink.payloads.len() - 2], b"\x042.20\x040000\x0811:30:45");
 }
 
 #[test]
-fn unsupported_column_type_fails_before_a_row_packet_is_written() {
-    let mut source = Source {
-        columns: Some(vec![typed_column(TYPE_GEOMETRY, 0)]),
-        events: [Ok(vec![vec![Datum::new_bytes_datum(b"point".to_vec())]])].into(),
-        ..Source::default()
-    };
-    let mut sink = Sink::default();
-    let error =
-        write_result_set(&mut source, &mut sink, ResultSetOptions::default(), 8).unwrap_err();
-
-    assert_eq!(error.cause.message, "invalid type 255");
-    assert_eq!(error.cause.code, tidb_errno::errcode::ErrInvalidType);
-    assert!(!error.retryable);
-    assert!(error.bytes_escaped, "metadata was already written");
-    assert_eq!(sink.payloads.len(), 3, "no row packet or terminal EOF");
-}
-
-#[test]
-fn text_rows_connect_every_supported_datum_family_to_the_wire_formatter() {
+fn a_text_row_holds_a_value_of_every_type() {
     let mut unsigned = typed_column(TYPE_LONGLONG, 0);
     unsigned.field_type.flags = UNSIGNED_FLAG;
     let columns = vec![
@@ -634,160 +406,43 @@ fn text_rows_connect_every_supported_datum_family_to_the_wire_formatter() {
     ] {
         append_length_encoded_bytes(&mut expected, Some(value));
     }
-    for native in [false, true] {
-        let mut source = Source {
-            columns: Some(columns.clone()),
-            events: [Ok(vec![row.clone()]), Ok(Vec::new())].into(),
-            ..Source::default()
-        };
-        if native {
-            source = source.native();
-        }
+    let mut source = Source::new(columns, [Ok(vec![row])]);
+    let mut sink = Sink::default();
+    write(&mut source, &mut sink, false).unwrap();
+    assert_eq!(sink.payloads[sink.payloads.len() - 2], expected);
+}
+
+/// Go's `writeChunks` writes every packet through one buffer.
+#[test]
+fn every_packet_is_encoded_in_one_buffer() {
+    for binary in [false, true] {
+        let columns = vec![typed_column(TYPE_LONG, 0); 8];
+        let row: Vec<Datum> = (0..8).map(|index| Datum::Int(100 + index)).collect();
+        let mut source = Source::new(
+            columns,
+            [Ok(vec![row.clone(), row.clone()]), Ok(vec![row])],
+        );
         let mut sink = Sink::default();
-        write_result_set(&mut source, &mut sink, ResultSetOptions::default(), 8).unwrap();
-
-        assert_eq!(sink.payloads[sink.payloads.len() - 2], expected);
+        write(&mut source, &mut sink, binary).unwrap();
+        assert_eq!(sink.payloads.len(), 1 + 8 + 1 + 3 + 1);
+        assert!(sink.buffers.iter().all(|buffer| *buffer == sink.buffers[0]));
     }
 }
 
+/// Go `writeChunks`: `WriteSQLRespDuration` is the writer's own time (columns,
+/// rows and the terminators), not that of `rs.Next`.
 #[test]
-fn metadata_headers_reuse_one_scratch_buffer_across_columns_in_text_and_binary() {
-    #[derive(Default)]
-    struct HeaderBufferSink {
-        ptrs: Vec<usize>,
-        payloads: Vec<Vec<u8>>,
-    }
-
-    impl ResultSetSink for HeaderBufferSink {
-        fn write_payload(&mut self, payload: &[u8]) -> Result<(), SinkWriteError> {
-            self.ptrs.push(payload.as_ptr() as usize);
-            self.payloads.push(payload.to_vec());
-            Ok(())
-        }
-
-        fn packets_written(&self) -> usize {
-            self.payloads.len()
-        }
-    }
-
-    let columns: Vec<ResultFieldMetadata> = (0..8)
-        .map(|index| {
-            let mut field = column();
-            field.name = format!("c{index:02}").into();
-            field
-        })
-        .collect();
-    let row: Vec<Datum> = (0..8).map(|index| Datum::Int(100 + index)).collect();
-
-    for deprecate_eof in [false, true] {
-        let mut options = ResultSetOptions::default();
-        options.deprecate_eof = deprecate_eof;
-        let expected_meta_packets = if deprecate_eof { 9 } else { 10 };
-
-        let converted = tidb_server::column_convert::convert_column_infos(&columns);
-        let mut text_ref =
-            tidb_server::resultset_stream::ResultSetStream::new(converted.clone(), options.clone());
-        let expected_text_meta = text_ref.metadata_packets().unwrap();
-        let mut binary_ref =
-            tidb_server::prepared_statement::BinaryResultSetStream::new(converted, options.clone())
-                .unwrap();
-        let expected_binary_meta = binary_ref.metadata_packets().unwrap();
-        assert_eq!(expected_text_meta.len(), expected_meta_packets);
-        assert_eq!(expected_binary_meta, expected_text_meta);
-
-        for (is_binary, native) in [(false, false), (false, true), (true, false), (true, true)] {
-            let mut source = Source {
-                columns: Some(columns.clone()),
-                events: [Ok(vec![row.clone()]), Ok(Vec::new())].into(),
-                ..Source::default()
-            };
-            if native {
-                source = source.native();
-            }
-            let mut sink = HeaderBufferSink::default();
-            let outcome = if is_binary {
-                tidb_server::connection_resultset::write_connection_binary_result_set_to_sink(
-                    &mut source,
-                    &mut sink,
-                    options.clone(),
-                    8,
-                )
-                .unwrap()
-            } else {
-                write_result_set(&mut source, &mut sink, options.clone(), 8).unwrap()
-            };
-            assert_eq!(outcome.rows_written, 1);
-            assert_eq!(
-                &sink.payloads[..expected_meta_packets],
-                expected_text_meta.as_slice(),
-                "wire parity mismatch for binary={is_binary} native={native} deprecate_eof={deprecate_eof}"
-            );
-            let meta_ptrs = &sink.ptrs[..expected_meta_packets];
-            assert!(
-                meta_ptrs.iter().all(|ptr| *ptr == meta_ptrs[0]),
-                "metadata header packets must reuse one scratch buffer (binary={is_binary} native={native} deprecate_eof={deprecate_eof}), got {meta_ptrs:x?}"
-            );
-            if is_binary || native {
-                assert!(
-                    sink.ptrs.iter().all(|ptr| *ptr == sink.ptrs[0]),
-                    "metadata, rows, and terminal EOF should reuse one scratch buffer (binary={is_binary} native={native}), got {:x?}",
-                    sink.ptrs
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn metadata_partial_write_failure_reports_bytes_escaped_after_first_header_frame() {
-    let columns: Vec<ResultFieldMetadata> = (0..4)
-        .map(|index| {
-            let mut field = column();
-            field.name = format!("c{index:02}").into();
-            field
-        })
-        .collect();
-    let row: Vec<Datum> = (0..4).map(|index| Datum::Int(index)).collect();
-
-    for deprecate_eof in [false, true] {
-        let mut options = ResultSetOptions::default();
-        options.deprecate_eof = deprecate_eof;
-        for fail_at in [1usize, 3usize] {
-            for (is_binary, native) in [(false, false), (false, true), (true, false), (true, true)]
-            {
-                let mut source = Source {
-                    columns: Some(columns.clone()),
-                    events: [Ok(vec![row.clone()]), Ok(Vec::new())].into(),
-                    ..Source::default()
-                };
-                if native {
-                    source = source.native();
-                }
-                let mut sink = Sink {
-                    fail_at: Some(fail_at),
-                    ..Sink::default()
-                };
-                let error = if is_binary {
-                    tidb_server::connection_resultset::write_connection_binary_result_set_to_sink(
-                        &mut source,
-                        &mut sink,
-                        options.clone(),
-                        8,
-                    )
-                    .unwrap_err()
-                } else {
-                    write_result_set(&mut source, &mut sink, options.clone(), 8).unwrap_err()
-                };
-                assert!(
-                    !error.retryable,
-                    "failure after header frame escaped must not be retryable"
-                );
-                assert!(
-                    error.bytes_escaped,
-                    "failure after header frame escaped must report bytes_escaped"
-                );
-                assert_eq!(sink.payloads.len(), fail_at);
-            }
-        }
-    }
+fn the_statement_learns_the_write_time_without_its_pulls() {
+    let pull_delay = Duration::from_millis(30);
+    let mut source = Source::long([
+        Ok(vec![vec![Datum::Int(1)], vec![Datum::Int(2)]]),
+        Ok(vec![vec![Datum::Int(3)]]),
+    ]);
+    source.pull_delay = pull_delay;
+    let started = tidb_goruntime::time::Instant::now();
+    write(&mut source, &mut Sink::default(), true).unwrap();
+    let total = started.elapsed();
+    let write = source.write_sql_resp.expect("the writer reported its time");
+    assert!(write > Duration::ZERO);
+    assert!(write + pull_delay * 3 <= total, "{write:?} of {total:?}");
 }

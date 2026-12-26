@@ -47,8 +47,8 @@ pub fn calculate_skew_ratio_counts(
     skew_ratio: f64,
 ) -> RowEstimate {
     let skew_diff = skew_estimate - estimate;
-    let skew_amount = source_max(0.0, skew_diff * skew_ratio);
-    let max_skew_amount = source_min(skew_diff, 2.0 * skew_amount);
+    let skew_amount = tidb_mathutil::float_max(0.0, skew_diff * skew_ratio);
+    let max_skew_amount = tidb_mathutil::float_min(skew_diff, 2.0 * skew_amount);
     RowEstimate {
         est: estimate + skew_amount,
         min_est: estimate,
@@ -105,42 +105,10 @@ impl RowEstimate {
     /// Clamps all fields and preserves the source min/default/max ordering.
     pub fn clamp(&mut self, lower: f64, upper: f64) {
         self.est = clamp(self.est, lower, upper);
-        self.min_est = source_min(self.min_est, self.est);
+        self.min_est = tidb_mathutil::float_min(self.min_est, self.est);
         self.min_est = clamp(self.min_est, lower, upper);
-        self.max_est = source_max(self.max_est, self.est);
+        self.max_est = tidb_mathutil::float_max(self.max_est, self.est);
         self.max_est = clamp(self.max_est, lower, upper);
     }
 }
 
-// Go's built-in min/max return NaN when either operand is NaN.
-fn source_min(left: f64, right: f64) -> f64 {
-    if left.is_nan() || right.is_nan() {
-        f64::NAN
-    } else if left == 0.0 && right == 0.0 {
-        if left.is_sign_negative() || right.is_sign_negative() {
-            -0.0
-        } else {
-            0.0
-        }
-    } else if left < right {
-        left
-    } else {
-        right
-    }
-}
-
-fn source_max(left: f64, right: f64) -> f64 {
-    if left.is_nan() || right.is_nan() {
-        f64::NAN
-    } else if left == 0.0 && right == 0.0 {
-        if left.is_sign_positive() || right.is_sign_positive() {
-            0.0
-        } else {
-            -0.0
-        }
-    } else if left > right {
-        left
-    } else {
-        right
-    }
-}

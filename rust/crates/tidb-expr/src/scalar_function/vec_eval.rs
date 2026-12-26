@@ -176,11 +176,11 @@ pub(crate) fn eval_into(
                 EvalType::String | EvalType::Json | EvalType::VectorFloat32
             );
             if variable {
-                crate::chunk_executor::allocate(target, input.num_rows(), result);
+                result.allocate_for_eval_type(target, input.num_rows());
             }
             let value = constant.eval_typed_as_on_row(ctx, Row::empty(), target)?;
             if !variable {
-                crate::chunk_executor::allocate(target, input.num_rows(), result);
+                result.allocate_for_eval_type(target, input.num_rows());
             }
             for i in 0..input.num_rows() {
                 put(result, i, target, &value)?;
@@ -197,11 +197,11 @@ pub(crate) fn eval_into(
                 EvalType::String | EvalType::Json | EvalType::VectorFloat32
             );
             if variable {
-                crate::chunk_executor::allocate(target, input.num_rows(), result);
+                result.allocate_for_eval_type(target, input.num_rows());
             }
             let value = column.eval_typed(ctx, target)?;
             if !variable {
-                crate::chunk_executor::allocate(target, input.num_rows(), result);
+                result.allocate_for_eval_type(target, input.num_rows());
             }
             for i in 0..input.num_rows() {
                 put(result, i, target, &value)?;
@@ -258,7 +258,7 @@ pub(crate) fn eval_into(
         }
         return Ok(());
     }
-    crate::chunk_executor::allocate(target, input.num_rows(), result);
+    result.allocate_for_eval_type(target, input.num_rows());
     for i in 0..input.num_rows() {
         let value = super::eval_numeric_row(expression, ctx, input.get_row(i), target)?;
         put(result, i, target, &value)?;
@@ -405,7 +405,7 @@ pub(super) fn map_arguments_in_order(
         buffers[i] = buffer;
     }
     if reuse.is_none() {
-        crate::chunk_executor::allocate(domain, input.num_rows(), result);
+        result.allocate_for_eval_type(domain, input.num_rows());
     }
     for i in 0..input.num_rows() {
         let values = function

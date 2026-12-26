@@ -58,7 +58,7 @@ fn strategy(name: &str) -> Box<dyn BackoffStrategy> {
         "backup" => Box::new(new_backup_sst_backoff_strategy()),
         "pd" => Box::new(new_aggressive_pd_backoff_strategy()),
         "disk" => Box::new(new_disk_check_backoff_strategy()),
-        "checksum" => Box::new(new_checksum_backoff_strategy()),
+        "checksum" => Box::new(new_checksum_backoff_strategy(CHECKSUM_WAIT_INTERVAL)),
         "flashback" => Box::new(new_flashback_backoff_strategy()),
         "raw" => Box::new(new_raw_client_backoff_strategy()),
         "all" => Box::new(new_backoff_retry_all_error_strategy(3, s, 3 * s)),

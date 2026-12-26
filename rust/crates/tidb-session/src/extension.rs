@@ -218,7 +218,7 @@ impl Session {
         });
         let prepared = binary
             .and_then(|(p, _)| p.template().cloned())
-            .or_else(|| text_prepared.map(|p| p.statement.clone()));
+            .or_else(|| text_prepared.map(|p| p.ast.statement().clone()));
         let parse_failed = node.is_none() && binary.is_none();
         let original_text = if parse_failed {
             sql.to_owned()
@@ -227,7 +227,7 @@ impl Session {
                 .as_ref()
                 .map(|f| f.original_text.clone())
                 .or_else(|| binary.map(|(p, _)| p.sql().to_string()))
-                .or_else(|| text_prepared.map(|p| p.original_sql.clone()))
+                .or_else(|| text_prepared.map(|p| p.ast.sql().to_owned()))
                 .unwrap_or_else(|| sql.to_owned())
         };
         let (normalized, digest) = if parse_failed {

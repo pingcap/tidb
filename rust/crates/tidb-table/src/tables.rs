@@ -3309,10 +3309,10 @@ impl TableCommon {
         }
         // Go walks `t.Indices()` keeping the writable ones: an index a DDL is
         // still adding counts too.
-        for (index, nonpublic) in self.writable_unique_check_indexes() {
+        for (index, state) in self.writable_unique_check_indexes() {
             if !index.read().unique
                 || index.clustered_primary
-                || !self.index_condition_holds(&index, row, &zone)?
+                || !self.index_condition_holds(index, row, &zone)?
             {
                 continue;
             }
@@ -3321,15 +3321,12 @@ impl TableCommon {
             // A multi-valued index checks every element key (Go
             // `getKeysNeedCheckOneRow` iterates `GenIndexKVIter`).
             for (key, distinct) in
-                self.index_keys_for_row(&index, row, &TableHandle::Int(0), physical_id, &zone)?
+                self.index_keys_for_row(index, row, &TableHandle::Int(0), physical_id, &zone)?
             {
                 if !distinct {
                     continue;
                 }
-                let (key, temp_key_ver) = match &nonpublic {
-                    Some(nonpublic) => nonpublic.check_key(key)?,
-                    None => (key, tidb_tablecodec::TEMP_INDEX_KEY_TYPE_NONE),
-                };
+                let (key, temp_key_ver) = state.check_key(key)?;
                 let Some(duplicated) = self.fetch_duplicated_handle(store, &key, temp_key_ver)? else {
                     continue;
                 };
@@ -3350,10 +3347,10 @@ impl TableCommon {
                                 // `GenIndexKVIter`'s `Next` cut them in place.
                                 match text {
                                     DuplicateText::BatchChecker => {
-                                        batch_check_key_text(self.projected_index_values(&index, row))
+                                        batch_check_key_text(self.projected_index_values(index, row))
                                     }
                                     DuplicateText::TableLayer => {
-                                        self.index_duplicate_value_text(&index, row)
+                                        self.index_duplicate_value_text(index, row)
                                     }
                                 }
                                 .into(),
@@ -3390,21 +3387,18 @@ impl TableCommon {
             None
         };
         let mut unique_keys = Vec::new();
-        for (index, nonpublic) in self.writable_unique_check_indexes() {
+        for (index, state) in self.writable_unique_check_indexes() {
             if !index.read().unique
                 || index.clustered_primary
-                || !self.index_condition_holds(&index, row, &zone)?
+                || !self.index_condition_holds(index, row, &zone)?
             {
                 continue;
             }
             for (key, distinct) in
-                self.index_keys_for_row(&index, row, &TableHandle::Int(0), physical_id, &zone)?
+                self.index_keys_for_row(index, row, &TableHandle::Int(0), physical_id, &zone)?
             {
                 if distinct {
-                    unique_keys.push(Key::from_bytes(match &nonpublic {
-                        Some(nonpublic) => nonpublic.check_key(key)?.0,
-                        None => key,
-                    }));
+                    unique_keys.push(Key::from_bytes(state.check_key(key)?.0));
                 }
             }
         }
@@ -3679,18 +3673,10 @@ impl TableCommon {
     /// Adds an index a DDL is still adding or dropping, which only the write
     /// path maintains (by its state, as Go's `TableFromMeta` keeps every
     /// index that is not `StateNone`).
-    pub fn add_nonpublic_index(
-        &mut self,
-        index: Index,
-        state: tidb_model::SchemaState,
-        backfill_state: tidb_model::BackfillState,
-    ) {
+    pub fn add_nonpublic_index(&mut self, index: Index) {
         self.record_mv_key_part_source(&index);
-        Arc::make_mut(&mut self.nonpublic_indexes).push(NonPublicIndex {
-            index,
-            state,
-            backfill_state,
-        });
+        let state = table_meta::IndexState::of(&index);
+        Arc::make_mut(&mut self.nonpublic_indexes).push(NonPublicIndex { index, state });
     }
 
     /// Go `completeError`'s lookup: the name of the index whose key part is
@@ -4994,23 +4980,10 @@ fn batch_check_key_text(values: impl Iterator<Item = impl std::borrow::Borrow<Da
                 let kept = bytes.iter().rposition(|byte| *byte != 0).map_or(0, |last| last + 1);
                 bytes = if kept == 0 { &[0] } else { &bytes[..kept] };
             }
-            fmt_non_ascii_printable_char_to_hex(bytes)
+            tidb_stringutil::fmt_non_ascii_printable_char_to_hex(bytes, bytes.len(), true)
         })
         .collect::<Vec<_>>()
         .join("-")
-}
-
-/// Go `util.FmtNonASCIIPrintableCharToHex(str, len(str), true)`.
-fn fmt_non_ascii_printable_char_to_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        if (0x20..=0x7e).contains(&byte) {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("\\x{byte:02X}"));
-        }
-    }
-    out
 }
 
 /// The text a clustered-key duplicate reports: the key columns joined by `-`,

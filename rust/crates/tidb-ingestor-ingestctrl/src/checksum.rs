@@ -833,6 +833,15 @@ impl TiKVChecksumManager {
         info: &tidb_model::TableInfo,
         ts: u64,
     ) -> Result<RemoteChecksum> {
+        let source = Error::Source;
+        let mut executor = tidb_br::checksum::ExecutorBuilder::new(info, ts)
+            .set_concurrency(self.concurrency)
+            .set_backoff_weight(self.backoff_weight)
+            .set_resource_group_name(&self.resource_group_name)
+            .set_request_source(self.request_source.clone())
+            .build()
+            .map_err(source)?;
+        executor.set_retry_wait(self.checksum_retry_interval);
         let mut concurrency = self.concurrency;
         let mut last = None;
         for retry in 0..3 {
@@ -845,12 +854,16 @@ impl TiKVChecksumManager {
                     Field::new("backoffWeight", Value::I64(self.backoff_weight.into())),
                 ],
             );
-            let requests = self.build_checksum_requests(info, ts, concurrency)?;
-            match self.execute(ctx, requests) {
-                Ok(mut checksum) => {
-                    checksum.schema = schema.into();
-                    checksum.table = table.into();
-                    return Ok(checksum);
+            executor.each(|request| request.concurrency = concurrency as isize);
+            match executor.execute(ctx, self.client.as_ref(), || {}).map_err(source) {
+                Ok(checksum) => {
+                    return Ok(RemoteChecksum {
+                        schema: schema.into(),
+                        table: table.into(),
+                        checksum: checksum.checksum(),
+                        total_kvs: checksum.total_kvs(),
+                        total_bytes: checksum.total_bytes(),
+                    });
                 }
                 Err(error) => {
                     tidb_log::warn(
@@ -877,170 +890,11 @@ impl TiKVChecksumManager {
         }
         Err(last.unwrap())
     }
-    /// Go `checksum.ExecutorBuilder.Build` for ingestion's no-rewrite request.
-    /// The parent checksum package's backup/restore rewrite rules are not used
-    /// by ingestctrl; all logical/partition record and public index ranges are.
-    fn build_checksum_requests(
-        &self,
-        table: &tidb_model::TableInfo,
-        ts: u64,
-        concurrency: u64,
-    ) -> Result<Vec<tidb_kv::KvRequestMetadata>> {
-        use prost::Message;
-        use tidb_proto::tipb;
-        let mut requests = Vec::new();
-        for id in crate::duplicate::physical_table_ids(table) {
-            let mut indexes = vec![None];
-            for index in table.indices.iter_deref() {
-                if index.read().state == tidb_model::SchemaState::PUBLIC {
-                    indexes.push(Some(index.read().id));
-                }
-            }
-            for index in indexes {
-                let mut builder = tidb_distsql::RequestBuilder::new();
-                let scan_on = if let Some(index) = index {
-                    builder.set_index_ranges(None, id, index, &tidb_ranger::points::full_range());
-                    tipb::ChecksumScanOn::Index
-                } else {
-                    let ranges = if table.is_common_handle {
-                        tidb_ranger::points::full_not_null_range()
-                    } else {
-                        tidb_ranger::points::full_int_range(false)
-                    };
-                    builder.set_handle_ranges(None, id, table.is_common_handle, &ranges);
-                    tipb::ChecksumScanOn::Table
-                };
-                let checksum = tipb::ChecksumRequest {
-                    scan_on: Some(scan_on as i32),
-                    algorithm: Some(tipb::ChecksumAlgorithm::Crc64Xor as i32),
-                    ..Default::default()
-                };
-                builder
-                    .set_checksum_request(checksum.encode_to_vec())
-                    .set_start_ts(ts)
-                    .set_concurrency(concurrency)
-                    .set_resource_group_name(self.resource_group_name.clone())
-                    .set_request_source(self.request_source.clone())
-                    .set_paging(false);
-                let mut request = builder
-                    .build()
-                    .map_err(|error| Error::Other(format!("{error:?}")))?;
-                request.priority = tidb_kv::Priority::Low;
-                requests.push(request);
-            }
-        }
-        Ok(requests)
-    }
-    /// Go `checksum.Executor.Execute` / `sendChecksumRequest`: consume and
-    /// close each raw coprocessor response, with BR's eight-attempt backoff.
-    fn execute(
-        &self,
-        ctx: &Context,
-        requests: Vec<tidb_kv::KvRequestMetadata>,
-    ) -> Result<RemoteChecksum> {
-        use prost::Message;
-        let cancellation = Arc::new(tidb_kv::CancelHandle::default());
-        let (stop, stopped) = tidb_goruntime::chan::bounded::<()>(0);
-        tidb_goruntime::thread::scope(|scope| {
-            let cancellation = &cancellation;
-            scope.spawn(|| { tidb_goruntime::select! { recv(ctx.done()) -> _ => cancellation.cancel(),recv(stopped) -> _ => {} } });
-            let result = (|| {
-                let mut total = RemoteChecksum::default();
-                let mut variables = tikv_client::Variables::default();
-                if self.backoff_weight > 0 {
-                    variables.backoff_weight = self.backoff_weight;
-                }
-                let variables = Arc::new(variables);
-                for request in requests {
-                    let mut response = None;
-                    for attempt in 0..8 {
-                        if let Some(error) = ctx.err() {
-                            return Err(Error::Source(Arc::new(error)));
-                        }
-                        let request = tidb_kv::TransportRequest::new(
-                            request.clone(),
-                            cancellation.clone(),
-                        )
-                        .with_variables(variables.clone());
-                        let result = (|| {
-                            let mut raw = tidb_distsql::checksum(self.client.as_ref(), &request)
-                                .map_err(Error::Other)?;
-                            let read = (|| {
-                                let mut checksum = RemoteChecksum::default();
-                                while let Some(bytes) =
-                                    raw.next_raw().map_err(checksum_response_error)?
-                                {
-                                    let part = tidb_proto::tipb::ChecksumResponse::decode(
-                                        bytes.as_slice(),
-                                    )
-                                    .map_err(|error| Error::Source(Arc::new(error)))?;
-                                    checksum.checksum ^= part.checksum();
-                                    checksum.total_kvs =
-                                        checksum.total_kvs.wrapping_add(part.total_kvs());
-                                    checksum.total_bytes =
-                                        checksum.total_bytes.wrapping_add(part.total_bytes());
-                                }
-                                Ok(checksum)
-                            })();
-                            let closed = raw.close().map_err(checksum_response_error);
-                            match closed {
-                                Err(error) => Err(error),
-                                Ok(()) => read,
-                            }
-                        })();
-                        match result {
-                            Ok(checksum) => {
-                                response = Some(checksum);
-                                break;
-                            }
-                            Err(error) => {
-                                if attempt == 7
-                                    || ctx.err().is_some()
-                                    || matches!(&error,Error::Source(source) if source.downcast_ref::<tidb_gocontext::CtxError>() == Some(&tidb_gocontext::CtxError::Canceled))
-                                {
-                                    return Err(error);
-                                }
-                                if ctx.sleep(
-                                    (self.checksum_retry_interval * (1 << (attempt + 1)))
-                                        .min(Duration::from_secs(10)),
-                                ) {
-                                    return Err(Error::Source(Arc::new(ctx.err().unwrap())));
-                                }
-                            }
-                        }
-                    }
-                    let response = response.unwrap();
-                    total.checksum ^= response.checksum;
-                    total.total_kvs = total.total_kvs.wrapping_add(response.total_kvs);
-                    total.total_bytes = total.total_bytes.wrapping_add(response.total_bytes);
-                }
-                if let Some(error) = ctx.err() {
-                    return Err(Error::Source(Arc::new(error)));
-                }
-                Ok(total)
-            })();
-            drop(stop);
-            result
-        })
-    }
     /// Go `TiKVChecksumManager.Close`.
     pub fn close(&self) {
         self.manager.close();
     }
 }
-/// Go `ToTiDBErr` identity retained across the raw response boundary.
-fn checksum_response_error(error: tidb_kv::QueryResponseError) -> Error {
-    match error {
-        tidb_kv::QueryResponseError::Sql { code, message } => {
-            Error::Source(Arc::new(tidb_terror::MysqlError::sql_error(code, message)))
-        }
-        tidb_kv::QueryResponseError::Cancelled => {
-            Error::Source(Arc::new(tidb_gocontext::CtxError::Canceled))
-        }
-        error => Error::Source(Arc::new(error)),
-    }
-}
-
 #[cfg(test)]
 mod tikv_tests {
     use super::*;
@@ -1147,6 +1001,24 @@ mod tikv_tests {
         fn is_request_type_supported(&self, _: i64, _: i64) -> bool {
             true
         }
+    }
+    /// Go `utils.WithRetry`: a request that never succeeds reports every
+    /// attempt's error, and the manager runs the whole checksum three times.
+    #[test]
+    fn a_failed_checksum_names_every_attempt() {
+        let client = Arc::new(Client {
+            failures: AtomicUsize::new(usize::MAX),
+            requests: Mutex::new(vec![]),
+            closes: Default::default(),
+        });
+        let mut manager =
+            TiKVChecksumManager::new(client.clone(), Arc::new(Pd::default()), 16, 0, String::new(), String::new());
+        manager.checksum_retry_interval = Duration::from_millis(1);
+        let table = tidb_model::TableInfo { id: 999, ..Default::default() };
+        let error = manager.checksum_table(&Context::background(), "test", "t", &table).unwrap_err().to_string();
+        assert_eq!(client.requests.lock().unwrap().len(), 24);
+        assert_eq!(error.matches("PD server timeout").count(), 8, "{error}");
+        assert_eq!(error.matches("; ").count(), 7, "{error}");
     }
     /// Go `TestDoChecksumWithTikv`: retry errors, preserve the read timestamp
     /// in PD, release active jobs, and retry a PD leader change.

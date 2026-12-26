@@ -4,90 +4,19 @@
 //! ranges, plus the small Go standard-library encoders this package relies on
 //! (`url.QueryEscape` and `encoding/hex`).
 
-use crate::util::strconv::quote;
 use crate::{Error, Result};
 
-const ENC_GROUP_SIZE: usize = 8;
-const ENC_MARKER: u8 = 0xFF;
-const ENC_PAD: u8 = 0x0;
-
-/// Go `encodeBytes`: the encoded value is in ascending order for comparison,
-/// encoding with the following rule:
-///
-/// ```text
-/// [group1][marker1]...[groupN][markerN]
-/// group is 8 bytes slice which is padding with 0.
-/// marker is `0xFF - padding 0 count`
-/// ```
-///
-/// For example:
-///
-/// ```text
-/// [] -> [0, 0, 0, 0, 0, 0, 0, 0, 247]
-/// [1, 2, 3] -> [1, 2, 3, 0, 0, 0, 0, 0, 250]
-/// [1, 2, 3, 0] -> [1, 2, 3, 0, 0, 0, 0, 0, 251]
-/// [1, 2, 3, 4, 5, 6, 7, 8] -> [1, 2, 3, 4, 5, 6, 7, 8, 255, 0, 0, 0, 0, 0, 0, 0, 0, 247]
-/// ```
-///
-/// Refer: <https://github.com/facebook/mysql-5.6/wiki/MyRocks-record-format#memcomparable-format>
+/// Go `encodeBytes`: the memcomparable encoding of a byte string.
 pub(super) fn encode_bytes(data: &[u8]) -> Vec<u8> {
-    // Allocate more space to avoid unnecessary slice growing.
-    let d_len = data.len();
-    let mut result = Vec::with_capacity((d_len / ENC_GROUP_SIZE + 1) * (ENC_GROUP_SIZE + 1));
-    let mut idx = 0;
-    while idx <= d_len {
-        let remain = d_len - idx;
-        let mut pad_count = 0;
-        if remain >= ENC_GROUP_SIZE {
-            result.extend_from_slice(&data[idx..idx + ENC_GROUP_SIZE]);
-        } else {
-            pad_count = ENC_GROUP_SIZE - remain;
-            result.extend_from_slice(&data[idx..]);
-            result.extend(std::iter::repeat_n(ENC_PAD, pad_count));
-        }
-        result.push(ENC_MARKER - pad_count as u8);
-        idx += ENC_GROUP_SIZE;
-    }
+    let mut result = Vec::new();
+    crate::kv::codec::encode_bytes(&mut result, data);
     result
 }
 
 /// Go `decodeBytes`.
-pub(super) fn decode_bytes(mut b: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn decode_bytes(b: &[u8]) -> Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(b.len());
-    loop {
-        if b.len() < ENC_GROUP_SIZE + 1 {
-            return Err(Error::StringError(
-                "insufficient bytes to decode value".to_owned(),
-            ));
-        }
-
-        let group_bytes = &b[..ENC_GROUP_SIZE + 1];
-        let group = &group_bytes[..ENC_GROUP_SIZE];
-        let marker = group_bytes[ENC_GROUP_SIZE];
-
-        let pad_count = (ENC_MARKER - marker) as usize;
-        if pad_count > ENC_GROUP_SIZE {
-            return Err(Error::StringError(format!(
-                "invalid marker byte, group bytes {}",
-                quote(group_bytes)
-            )));
-        }
-
-        let real_group_size = ENC_GROUP_SIZE - pad_count;
-        buf.extend_from_slice(&group[..real_group_size]);
-        b = &b[ENC_GROUP_SIZE + 1..];
-
-        if pad_count != 0 {
-            // Check validity of padding bytes.
-            if group[real_group_size..].iter().any(|&v| v != ENC_PAD) {
-                return Err(Error::StringError(format!(
-                    "invalid padding byte, group bytes {}",
-                    quote(group_bytes)
-                )));
-            }
-            break;
-        }
-    }
+    crate::kv::codec::decode_bytes(b, &mut buf)?;
     Ok(buf)
 }
 
