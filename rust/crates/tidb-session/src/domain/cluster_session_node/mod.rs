@@ -2443,7 +2443,6 @@ impl<'s> ClusterServerSession<'s> {
             });
             (Some(effective), binding)
         });
-        let binding_sql = binding.as_ref().map(|binding| binding.bind_sql.as_str());
         let effective = effective_template.as_deref();
         // Go `Compile` of the EXECUTE counts the prepared statement once its
         // `Optimize` planned it: a cached plan when it binds, a rebuilt one
@@ -2630,7 +2629,7 @@ impl<'s> ClusterServerSession<'s> {
                             plan,
                             &params,
                             effective.expect("cacheable prepared SELECT retains a statement"),
-                            binding_sql,
+                            binding.as_ref(),
                         ) {
                             Ok(cached) => cached,
                             // Go `generateNewPlan`'s error is the statement's.
@@ -2664,6 +2663,9 @@ impl<'s> ClusterServerSession<'s> {
                                 &params,
                             )?,
                         };
+                        if let Some(retained) = retained {
+                            session.hand_over_prepared_binding(binding.as_ref(), retained, &params)?;
+                        }
                         session.open_bound_record_set_for(
                             bound,
                             prepared_ast
@@ -2724,7 +2726,7 @@ impl<'s> ClusterServerSession<'s> {
                 let template = effective.expect("cacheable prepared DML retains a statement");
                 let prepared = prepared_ast
                     .expect("direct prepared DML has its retained definition");
-                match session.get_plan_from_plan_cache(plan, &params, template, binding_sql) {
+                match session.get_plan_from_plan_cache(plan, &params, template, binding.as_ref()) {
                     Ok(Some(cached)) => {
                         return session.execute_cached_prepared_dml_for(&cached, prepared).map_err(map_error);
                     }
@@ -2738,11 +2740,17 @@ impl<'s> ClusterServerSession<'s> {
                     Ok(None) => {
                         let bound = tidb_executor::bind_statement(template.clone(), &params)
                             .map_err(|error| map_error(error.into()))?;
+                        if let Some(retained) = retained {
+                            session.hand_over_prepared_binding(binding.as_ref(), retained, &params).map_err(map_error)?;
+                        }
                         return session.run_parsed_bound_owned_for(bound, prepared).map_err(map_error);
                     }
                 }
             }
             if let Some(bound) = bound_template.as_ref().cloned() {
+                if let Some(retained) = retained {
+                    session.hand_over_prepared_binding(binding.as_ref(), retained, &params).map_err(map_error)?;
+                }
                 session
                     .run_parsed_bound_owned_for(
                         bound,

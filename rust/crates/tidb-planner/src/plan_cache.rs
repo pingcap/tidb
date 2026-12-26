@@ -2148,6 +2148,14 @@ impl PlanCacheExecution {
         )
     }
 
+    /// Puts `warnings` before those the plan left: what the attempt before
+    /// this plan (Go `optimizeNoCache`'s with a binding) warned of.
+    pub(crate) fn prepend_planning_warnings(&self, mut warnings: Vec<tidb_context::SqlWarn>) {
+        let mut planning = self.planning_warnings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        warnings.append(&mut planning);
+        *planning = warnings;
+    }
+
     /// The immutable statement whose schema identity gates this execution.
     #[must_use]
     pub fn plan(&self) -> &PlanCacheStmt {

@@ -201,6 +201,26 @@ struct RetainedSelectPlan<'a> {
     used: &'a mut bool,
 }
 
+/// What one statement's compiles, with a binding's hints and without them,
+/// have in common.
+#[derive(Clone, Copy)]
+struct CompileInputs<'a> {
+    sql: &'a str,
+    table_names: Option<&'a [(tidb_ast::Name, tidb_ast::Name)]>,
+    /// The privilege requests of a prepared statement.
+    prepared: Option<&'a [tidb_executor::table_privilege::TablePrivilegeRequest]>,
+    /// The statement as the non-prepared plan cache parameterizes it.
+    non_prepared: Option<&'a tidb_planner::plan_cacheable_checker::ParameterizedSelect>,
+    privileges_checked: bool,
+    warnings_start: usize,
+}
+
+fn settle_binding(binding: Option<&tidb_planner::optimize::SqlBinding>) {
+    if let Some(binding) = binding {
+        binding.settle();
+    }
+}
+
 // The statement compiles this thread is inside, innermost last: whether each
 // compiles an EXECUTE, and whether it is the prepared statement an EXECUTE
 // runs (which Go plans inside the EXECUTE's compile).
@@ -2207,32 +2227,31 @@ impl Session {
     fn execute_non_prepared_cached_dml(
         &mut self,
         stmt: &Stmt,
-        prepared: Option<&[tidb_executor::table_privilege::TablePrivilegeRequest]>,
-        binding_sql: Option<&str>,
+        parameterized: Option<&tidb_planner::plan_cacheable_checker::ParameterizedSelect>,
+        binding: Option<&tidb_planner::optimize::SqlBinding>,
         sql: &str,
     ) -> Result<Option<PendingExecution>, DriverError> {
-        let non_prepared_dml = prepared
-            .is_none()
-            .then(|| self.parameterize_non_prepared(stmt))
-            .flatten();
-        let Some(parameterized) = non_prepared_dml.as_ref() else {
+        let Some(parameterized) = parameterized else {
             return Ok(None);
         };
         let mut effective_parameterized = parameterized.statement.clone();
-        if binding_sql.is_some() {
+        if binding.is_some() {
             let binding_hints = tidb_bindinfo::binding::collect_hints(stmt);
             tidb_bindinfo::binding::bind_hints(&mut effective_parameterized, &binding_hints);
         }
-        let Some((execution, requests)) =
-            self.bind_non_prepared_dml(parameterized, &effective_parameterized, binding_sql, false)?
+        let Some((execution, requests)) = self
+            .bind_non_prepared_dml(parameterized, &effective_parameterized, binding, false)
+            .inspect_err(|_| settle_binding(binding))?
         else {
             return Ok(None);
         };
         // The cache entry's requests, Go's `PlanCacheStmt.VisitInfos`, which
         // `checkPreparedPriv` reads on every use.
-        let output = self.execute_cached_prepared_dml(&execution, sql, &requests)?;
-        // Go `adjustCachedPlan`: `len(bindSQL) > 0`.
-        self.vars.found_in_binding |= self.vars.found_in_plan_cache && binding_sql.is_some();
+        let output = self.execute_cached_prepared_dml(&execution, sql, &requests).inspect_err(|_| settle_binding(binding))?;
+        if let Some(binding) = binding {
+            self.note_prepared_binding(binding);
+            binding.settle();
+        }
         Ok(Some(PendingExecution::Complete(output)))
     }
 
@@ -2257,6 +2276,7 @@ impl Session {
     fn compile_dml(
         &mut self,
         stmt: Stmt,
+        binding: Option<&tidb_planner::optimize::SqlBinding>,
         warnings_start: usize,
     ) -> Result<(CompiledDml, tidb_sessionctx::StmtContext), DriverError> {
         let current_db = self.statement_db();
@@ -2302,6 +2322,7 @@ impl Session {
                 return Err(tidb_executor::adapter::redact_exec_error(&ctx, error));
             }
         };
+        self.planned_with_binding(binding, &ctx);
         let stmt_hints = self.stmt_hints.clone();
         Ok((
             CompiledDml {
@@ -2395,6 +2416,7 @@ impl Session {
     fn compile_locking_query(
         &mut self,
         stmt: Stmt,
+        binding: Option<&tidb_planner::optimize::SqlBinding>,
         warnings_start: usize,
     ) -> Result<(CompiledQuery, tidb_sessionctx::StmtContext), DriverError> {
         let current_db = self.statement_db();
@@ -2408,6 +2430,7 @@ impl Session {
             })
             // The warnings planning raised stay when it fails afterwards.
             .inspect_err(|_| self.drain_eval_warnings(&ctx))?;
+        self.planned_with_binding(binding, &ctx);
         let stmt_hints = self.stmt_hints.clone();
         Ok((
             CompiledQuery {
@@ -2533,10 +2556,11 @@ impl Session {
         &mut self,
         query: &tidb_ast::QueryStmt,
         select_plan: &mut Option<RetainedSelectPlan<'_>>,
+        binding: Option<&tidb_planner::optimize::SqlBinding>,
         current_db: &str,
         ctx: &tidb_sessionctx::StmtContext,
     ) -> Result<tidb_executor::driver::RecordSet, DriverError> {
-        self.compile_and_open_query_inner(query, select_plan, current_db, ctx).map_err(|error| {
+        self.compile_and_open_query_inner(query, select_plan, binding, current_db, ctx).map_err(|error| {
             // No record set takes the warnings raised before the failure.
             self.drain_eval_warnings(ctx);
             // Go `ExecuteStmt`: the compile's and the run's errors are
@@ -2549,6 +2573,7 @@ impl Session {
         &mut self,
         query: &tidb_ast::QueryStmt,
         select_plan: &mut Option<RetainedSelectPlan<'_>>,
+        binding: Option<&tidb_planner::optimize::SqlBinding>,
         current_db: &str,
         ctx: &tidb_sessionctx::StmtContext,
     ) -> Result<tidb_executor::driver::RecordSet, DriverError> {
@@ -2560,6 +2585,7 @@ impl Session {
             };
             Ok(())
         })?;
+        self.planned_with_binding(binding, ctx);
         self.with_catalog_retrieving(ctx, |catalog| match (compiled.as_mut(), select_plan.as_mut()) {
             (Some(physical), _) => {
                 tidb_executor::driver::open_compiled_query(query, physical, catalog, ctx)
@@ -2800,10 +2826,10 @@ impl Session {
     fn plan_and_execute_parsed_statement(
         &mut self,
         sql: &str,
-        mut stmt: Stmt,
+        stmt: Stmt,
         table_names: Option<&[(tidb_ast::Name, tidb_ast::Name)]>,
         prepared: Option<&[tidb_executor::table_privilege::TablePrivilegeRequest]>,
-        mut select_plan: Option<RetainedSelectPlan<'_>>,
+        select_plan: Option<RetainedSelectPlan<'_>>,
         dml_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
     ) -> Result<PendingExecution, DriverError> {
         // Where the statement's warnings begin: what a pessimistic retry
@@ -2849,7 +2875,7 @@ impl Session {
         // `parameterize_non_prepared` (Go's
         // `GetNonPrepPlanCacheUnsupportedCounter`), which distinguishes
         // counted checker-walk refusals from clause-level fast-check ones.
-        let non_prepared = (prepared.is_none() && matches!(stmt, Stmt::Query(_)))
+        let non_prepared = (prepared.is_none() && matches!(stmt, Stmt::Query(_) | Stmt::Dml(_)))
             .then(|| self.parameterize_non_prepared(&stmt))
             .flatten();
         // A query or a write meets only the checks every statement does; any
@@ -2876,22 +2902,69 @@ impl Session {
         // optimizing the replacement tree. Prepared execution has already
         // performed this match in order to construct its binding-aware cache
         // key, so only an ordinary statement matches here.
-        let binding_sql = if prepared.is_none() && matches!(stmt, Stmt::Query(_) | Stmt::Dml(_)) {
-            if let Some(binding) = self.bind_statement_hints_with_sql(&stmt) {
-                if let Some(warning) = binding.replaced_hints_warning() {
-                    self.append_warning(crate::WarningLevel::Warning, 1105, warning);
-                }
-                if let Some(bound) = binding.statement {
-                    self.apply_set_var_hints(&bound)?;
-                    stmt = bound;
-                }
-                Some(binding.bind_sql)
-            } else {
-                None
-            }
+        let matched = if prepared.is_none() && matches!(stmt, Stmt::Query(_) | Stmt::Dml(_)) {
+            self.bind_statement_hints_with_sql(&stmt)
         } else {
             None
         };
+        let run = CompileInputs {
+            sql,
+            table_names,
+            prepared,
+            non_prepared: non_prepared.as_ref(),
+            privileges_checked,
+            warnings_start,
+        };
+        let (binding, origin, bound) = match (matched, self.statement_handles.prepared_binding.take()) {
+            (Some(mut binding), _) => match binding.statement.take() {
+                Some(bound) => (binding, stmt, bound),
+                None => return self.compile_and_execute(run, stmt, Some(&binding), select_plan, dml_plan),
+            },
+            (None, Some(handed_over)) => {
+                let (binding, origin) = *handed_over;
+                (binding, origin, stmt)
+            }
+            (None, None) => return self.compile_and_execute(run, stmt, None, select_plan, dml_plan),
+        };
+        // Go `optimizeNoCache` plans the statement with the binding's hints,
+        // and when they give no plan, as it was written.
+        let own_hints = match prepared {
+            None => {
+                let own_hints = self.stmt_hints.clone();
+                self.apply_set_var_hints(&bound)?;
+                Some(own_hints)
+            }
+            Some(_) => None,
+        };
+        let error = match self.compile_and_execute(run, bound, Some(&binding), select_plan, dml_plan) {
+            Err(error) if binding.pending() => error,
+            result => return result,
+        };
+        for warning in binding.fail(&error) {
+            self.append_sql_warning(warning);
+        }
+        match own_hints {
+            Some(own_hints) => self.stmt_hints = own_hints,
+            None => {
+                self.stmt_hints = tidb_hint::StmtHints::default();
+                self.apply_set_var_hints(&origin)?;
+            }
+        }
+        self.compile_and_execute(CompileInputs { non_prepared: None, ..run }, origin, None, None, None)
+    }
+
+    /// Plans `stmt`, the statement as written or with the hints of `binding`,
+    /// and executes it. While `binding` is still pending after an error, its
+    /// hints gave no plan and nothing ran.
+    fn compile_and_execute(
+        &mut self,
+        run: CompileInputs<'_>,
+        mut stmt: Stmt,
+        binding: Option<&tidb_planner::optimize::SqlBinding>,
+        mut select_plan: Option<RetainedSelectPlan<'_>>,
+        dml_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
+    ) -> Result<PendingExecution, DriverError> {
+        let CompileInputs { sql, table_names, prepared, non_prepared, privileges_checked, warnings_start } = run;
         // Go applies the effective statement's RESOURCE_GROUP hint only
         // after binding selection.  Activating the original tree first can
         // leak its group (and warning) when a binding supplies another hint.
@@ -2959,11 +3032,11 @@ impl Session {
         // again ([`Self::exec_compiled_dml_retry`]) without compiling.
         if dml_plan.is_none() && compiles_to_dml_plan(&stmt) {
             if let Some(cached) =
-                self.execute_non_prepared_cached_dml(&stmt, prepared, binding_sql.as_deref(), sql)?
+                self.execute_non_prepared_cached_dml(&stmt, non_prepared, binding, sql)?
             {
                 return Ok(cached);
             }
-            let (compiled, ctx) = self.compile_dml(stmt, warnings_start)?;
+            let (compiled, ctx) = self.compile_dml(stmt, binding, warnings_start)?;
             return self
                 .exec_compiled_dml(compiled, Some(ctx))
                 .map(PendingExecution::Complete);
@@ -2976,7 +3049,7 @@ impl Session {
                 tidb_ast::QueryStmt::Select(select) if select.into_outfile.is_none()))
             && self.statement_read_shape_bound(&stmt) == tidb_executor::access_path::StatementReadShape::LockingRead
         {
-            let (compiled, ctx) = self.compile_locking_query(stmt, warnings_start)?;
+            let (compiled, ctx) = self.compile_locking_query(stmt, binding, warnings_start)?;
             return self
                 .open_compiled_locking_query(compiled, Some(ctx))
                 .map(PendingExecution::Query);
@@ -3016,24 +3089,26 @@ impl Session {
                 };
                 let tidb_ast::QueryStmt::Select(_) = &**query else {
                     let record_set =
-                        self.compile_and_open_query(query, &mut select_plan, &current_db, &ctx)?;
+                        self.compile_and_open_query(query, &mut select_plan, binding, &current_db, &ctx)?;
                     return Ok(PendingExecution::Query(PendingQuery::new(record_set, ctx)));
                 };
-                if let Some(parameterized) = non_prepared.as_ref() {
+                if let Some(parameterized) = non_prepared {
                     let mut effective_parameterized = parameterized.statement.clone();
-                    if binding_sql.is_some() {
+                    if binding.is_some() {
                         let binding_hints = tidb_bindinfo::binding::collect_hints(&stmt);
                         tidb_bindinfo::binding::bind_hints(
                             &mut effective_parameterized,
                             &binding_hints,
                         );
                     }
-                    if let Some(execution) = self.bind_non_prepared_select(
-                        parameterized,
-                        &effective_parameterized,
-                        binding_sql.as_deref(),
-                    )? {
+                    if let Some(execution) = self
+                        .bind_non_prepared_select(parameterized, &effective_parameterized, binding)
+                        .inspect_err(|_| settle_binding(binding))?
+                    {
                         let cache_hit = execution.cache_hit();
+                        for warning in execution.take_planning_warnings() {
+                            self.append_sql_warning(warning);
+                        }
                         let schema_version = execution.schema_version();
                         // Go `PlanCacheParams`: the cached plan's markers read
                         // this statement's literals.
@@ -3062,13 +3137,17 @@ impl Session {
                         if let Some(Some(record_set)) = result.transpose()? {
                             self.vars.found_in_plan_cache = cache_hit;
                             // Go `adjustCachedPlan`: `len(bindSQL) > 0`.
-                            self.vars.found_in_binding |= cache_hit && binding_sql.is_some();
+                            self.vars.found_in_binding |= cache_hit && binding.is_some();
+                            if cache_hit {
+                                settle_binding(binding);
+                            }
+                            self.planned_with_binding(binding, &ctx);
                             return finish_select(self, record_set, ctx);
                         }
                     }
                 }
                 let record_set =
-                    self.compile_and_open_query(query, &mut select_plan, &current_db, &ctx)?;
+                    self.compile_and_open_query(query, &mut select_plan, binding, &current_db, &ctx)?;
                 return finish_select(self, record_set, ctx);
             }
             Stmt::Dml(dml) => {
@@ -3077,7 +3156,7 @@ impl Session {
                 // by default) and sends the retained marker-bearing statement
                 // through the same plan cache as PREPARE.
                 if let Some(cached) =
-                    self.execute_non_prepared_cached_dml(&stmt, prepared, binding_sql.as_deref(), sql)?
+                    self.execute_non_prepared_cached_dml(&stmt, non_prepared, binding, sql)?
                 {
                     return Ok(cached);
                 }

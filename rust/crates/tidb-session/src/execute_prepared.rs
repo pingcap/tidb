@@ -134,7 +134,7 @@ impl Session {
                     plan,
                     &values,
                     &effective_statement,
-                    binding_sql,
+                    binding.as_ref(),
                 ),
                 None => Ok(None),
             };
@@ -160,7 +160,7 @@ impl Session {
                     plan,
                     &values,
                     &effective_statement,
-                    binding_sql,
+                    binding.as_ref(),
                 ),
                 None => Ok(None),
             };
@@ -188,6 +188,7 @@ impl Session {
         // dispatch every other statement does -- including DDL's implicit
         // commit, which is why `EXECUTE` of a prepared `CREATE TABLE` works
         // (captured).
+        self.hand_over_prepared_binding(binding.as_ref(), ast.statement(), &values)?;
         let result =
             self.prepare_bound_execution(
                 ast.sql(),

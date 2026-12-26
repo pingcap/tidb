@@ -155,28 +155,40 @@ pub trait ExplainCompile: super::CompilerSession {
         // normalizing), so `EXPLAIN <query>` shows the plan the binding
         // produces -- which is how TiDB's own `bindinfo` suite checks that a
         // binding took effect at all.
-        let mut binding = self.bind_explained_statement(target);
-        let mut notes_binding = None;
-        let bound = binding.as_mut().and_then(|binding| {
-            notes_binding = Some((format!("Using the bindSQL: {}", binding.bind_sql), binding.replaced_hints_warning()));
-            binding.statement.take()
-        });
-        // Go `optimizeNoCache` reports the binding once the statement is
-        // planned with it.
-        let note_binding = |ctx: &crate::StmtContext| {
-            if let Some((note, warning)) = &notes_binding {
-                ctx.append_planner_note(note.clone());
-                if let Some(warning) = warning {
-                    ctx.append_warning_parts(1105, warning);
-                }
-            }
+        let matched = self.bind_explained_statement(target);
+        let Some((binding, bound)) =
+            matched.as_ref().and_then(|binding| Some((binding, binding.statement.as_ref()?)))
+        else {
+            return self.explain_with_binding(explain, target, None, format);
         };
-        if let Some(bound) = bound.as_ref() {
-            self.apply_set_var_hints(bound)?;
+        // Go `optimizeNoCache` plans the statement with the binding's hints,
+        // and when they give no plan, as it was written.
+        let own_hints = self.stmt_hints_ref().clone();
+        self.apply_set_var_hints(bound)?;
+        let error = match self.explain_with_binding(explain, bound, Some(binding), format) {
+            Err(error) if binding.pending() => error,
+            result => return result,
+        };
+        for warning in binding.fail(&error) {
+            self.append_sql_warning(warning);
         }
+        *self.stmt_hints_mut() = own_hints;
+        self.explain_with_binding(explain, target, None, format)
+    }
+
+    /// Explains `target`, the statement as written or with the hints of
+    /// `binding`. While `binding` is still pending after an error, its hints
+    /// gave no plan and nothing ran.
+    fn explain_with_binding(
+        &mut self,
+        explain: &tidb_ast::ExplainStmt,
+        target: &Stmt,
+        binding: Option<&tidb_planner::optimize::SqlBinding>,
+        format: crate::ExplainFormat,
+    ) -> Result<Option<StmtOutput>, DriverError> {
         // Go `planner.Optimize`: "add the extra Limit after matching the bind
         // record" -- `TryAddExtraLimit` caps the statement the EXPLAIN wraps.
-        let mut target = bound.unwrap_or_else(|| target.clone());
+        let mut target = target.clone();
         self.try_add_extra_limit(&mut target);
         let target = &target;
         // EXPLAIN follows the same resolved privilege boundary as execution;
@@ -270,8 +282,10 @@ pub trait ExplainCompile: super::CompilerSession {
             None => (target, ctx, None),
         };
         let explained = self.explain_target(explain, target, &ctx, planned, &current_db, format);
-        if explained.is_ok() {
-            note_binding(&ctx);
+        // An EXPLAIN ANALYZE that fails while it runs was planned.
+        if let Some(binding) = binding.filter(|_| explained.is_ok() || explain.analyze && ctx.stmt_plan().is_some()) {
+            self.session_vars_mut().found_in_binding = true;
+            binding.planned(&ctx);
         }
         // Planning an `EXPLAIN` raises the same plan-time warnings planning
         // the statement itself does -- an inapplicable optimizer hint is 1815

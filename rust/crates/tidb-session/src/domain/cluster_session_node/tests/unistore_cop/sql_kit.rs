@@ -204,6 +204,7 @@ pub(super) fn replay_go_answers(recorded: &str, name: &str) {
     let mut lines = recorded.lines().skip_while(|line| line.strip_prefix("## ") != Some(name)).skip(1).peekable();
     assert!(lines.peek().is_some(), "no section {name}");
     let mut differences = Vec::new();
+    let mut previous = "";
     while let Some(sql) = lines.next_if(|line| !line.starts_with("## ")) {
         let mut expected = lines.next_if(|line| line.starts_with("=> ") && !line.starts_with("=> NEXTGEN ")).map(str::to_owned);
         if let Some(next_gen) = lines.next_if(|line| line.starts_with("=> NEXTGEN ")) {
@@ -228,8 +229,9 @@ pub(super) fn replay_go_answers(recorded: &str, name: &str) {
             None => !got.starts_with("ERR "),
         };
         if !same {
-            differences.push(format!("{sql}\n    go:   {}\n    rust: {got}", expected.map_or("OK", |expected| &expected[3..])));
+            differences.push(format!("{sql} (after: {previous})\n    go:   {}\n    rust: {got}", expected.map_or("OK", |expected| &expected[3..])));
         }
+        previous = sql;
     }
     assert!(differences.is_empty(), "{name}: {} differences\n{}", differences.len(), differences.join("\n"));
 }

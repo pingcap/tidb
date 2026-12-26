@@ -311,6 +311,7 @@ impl tidb_planner::optimize::PlanCacheContext for Session {
 
     fn apply_hints_of_new_plan(&mut self, statement: &tidb_ast::Stmt) -> Result<Vec<tidb_context::SqlWarn>, DriverError> {
         let kept = self.warnings.len();
+        self.stmt_hints = tidb_hint::StmtHints::default();
         Session::apply_set_var_hints(self, statement)?;
         Ok(self.warnings.split_off(kept))
     }

@@ -4617,6 +4617,10 @@ pub(crate) struct StatementHandles {
     /// enter the compile funnel ([`Session::stage_cached_dml_preprocess`]);
     /// taken there or cleared.
     pub(crate) staged_preprocess: Option<StagedPreprocess>,
+    /// The binding whose hints the EXECUTE about to enter the compile funnel
+    /// carries, and the statement with its own
+    /// ([`Session::hand_over_prepared_binding`]); taken there.
+    pub(crate) prepared_binding: Option<Box<(tidb_planner::optimize::SqlBinding, Stmt)>>,
     /// The last statement's per-statement state, which the next statement
     /// resets in place where nothing else holds it.
     pub(crate) spent_observation: Option<SpentObservation>,
@@ -4794,6 +4798,7 @@ impl Default for StatementHandles {
             statement_chunk_pool_allocator: std::cell::RefCell::default(),
             mdl_recorder: std::cell::RefCell::new(None),
             staged_preprocess: None,
+            prepared_binding: None,
             spent_observation: None,
             restricted_sql_issuer_refreshed: std::cell::Cell::new(None),
         }

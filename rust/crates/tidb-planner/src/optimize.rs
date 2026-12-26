@@ -1209,29 +1209,103 @@ pub trait PlannerBindingContext: BindingMatchContext {
     fn set_binding_match_duration(&mut self, elapsed: std::time::Duration);
     /// Go `StatementContext.AppendWarning` of a 1105 warning.
     fn append_binding_warning(&mut self, message: String);
-    /// Go `SessionVars.FoundInBinding = true`.
-    fn set_found_in_binding(&mut self);
+}
+
+/// How far the statement of a [`SqlBinding`] got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BindingPlan {
+    /// The statement keeps its own hints: `Optimize` has a point plan for it
+    /// before it looks for a binding, which then only keys the plan cache.
+    KeyOnly,
+    /// The statement is still to be planned with the binding's hints.
+    Pending,
+    /// A plan runs, or somebody else plans the statement and reports it.
+    Settled,
+    /// The binding's hints gave no plan.
+    Failed,
 }
 
 /// The binding a statement matched.
 pub struct SqlBinding {
-    /// The statement with the binding's hints; `None` when `Optimize` has a
-    /// point plan for the statement before it looks for a binding, which then
-    /// only keys the plan cache.
+    /// The statement with the binding's hints, unless the binding only keys
+    /// the plan cache.
     pub statement: Option<Stmt>,
+    plan: std::cell::Cell<BindingPlan>,
     /// Go `Binding.BindSQL`.
     pub bind_sql: String,
     /// Go `originStmtHints.QueryHasHints`: the statement wrote hints of its
     /// own, which the binding's replace.
-    pub replaces_hints: bool,
+    replaces_hints: bool,
 }
 
 impl SqlBinding {
-    /// What Go `Optimize` warns of once it planned the statement with this
-    /// binding.
+    /// Whether the statement is still to be planned with the binding's hints.
+    #[must_use]
+    pub fn pending(&self) -> bool {
+        self.plan.get() == BindingPlan::Pending
+    }
+
+    /// The statement is planned from the start again.
+    fn restart(&self) {
+        if self.plan.get() != BindingPlan::KeyOnly {
+            self.plan.set(BindingPlan::Pending);
+        }
+    }
+
+    /// Nothing is left to report of this binding: a cached plan runs, or the
+    /// statement failed outside its planning.
+    pub fn settle(&self) {
+        if self.pending() {
+            self.plan.set(BindingPlan::Settled);
+        }
+    }
+
+    /// This binding for the compile of the bound statement, which plans it
+    /// from the start and reports what became of it; `None` when the
+    /// statement keeps its own hints.
+    #[must_use]
+    pub fn hand_over(&self) -> Option<Self> {
+        self.restart();
+        self.pending().then(|| {
+            self.settle();
+            Self {
+                statement: None,
+                plan: std::cell::Cell::new(BindingPlan::Pending),
+                bind_sql: self.bind_sql.clone(),
+                replaces_hints: self.replaces_hints,
+            }
+        })
+    }
+
+    /// Go `optimizeNoCache` once it planned the statement with the binding's
+    /// hints: what it notes and warns of.
+    pub fn planned(&self, ctx: &StmtContext) {
+        if !self.pending() {
+            return;
+        }
+        ctx.append_planner_note(format!("Using the bindSQL: {}", self.bind_sql));
+        if let Some(warning) = self.replaced_hints_warning() {
+            ctx.append_warning_parts(1105, &warning);
+        }
+        self.settle();
+    }
+
+    /// Go `optimizeNoCache` once the binding's hints gave no plan: the
+    /// warnings it leaves before it plans the statement as it was written.
+    pub fn fail(&self, error: &DriverError) -> [tidb_context::SqlWarn; 2] {
+        self.plan.set(BindingPlan::Failed);
+        [
+            format!("binding {} failed: {}", self.bind_sql, error.error_string()),
+            "no plan generated from bindings".to_owned(),
+        ]
+        .map(|message| tidb_context::SqlWarn::with_code(tidb_context::WarningLevel::Warning, 1105, message))
+    }
+
+    /// The warning of a statement planned with this binding whose own hints
+    /// it replaced.
     #[must_use]
     pub fn replaced_hints_warning(&self) -> Option<String> {
-        (self.statement.is_some() && self.replaces_hints).then(|| {
+        (self.pending() && self.replaces_hints).then(|| {
             format!(
                 "The system ignores the hints in the current query and uses the hints \
                  specified in the bindSQL: {}",
@@ -1262,16 +1336,15 @@ pub fn bind_sql_binding<C: PlannerBindingContext + ?Sized>(
     ctx.set_binding_match_duration(begin_binding_match.elapsed());
     let (hints, bind_sql) = matched?;
     if takes_point_plan(ctx) {
-        return Some(SqlBinding { statement: None, bind_sql, replaces_hints: false });
+        return Some(SqlBinding { statement: None, plan: std::cell::Cell::new(BindingPlan::KeyOnly), bind_sql, replaces_hints: false });
     }
     let mut bound = stmt.clone();
     binding::bind_hints(&mut bound, &hints);
     for warning in filter_sem_restricted_hints(&mut bound) {
         ctx.append_binding_warning(warning);
     }
-    ctx.set_found_in_binding();
     let replaces_hints = !tidb_hint::extract_table_hints_from_stmt_node(stmt).0.is_empty();
-    Some(SqlBinding { statement: Some(bound), bind_sql, replaces_hints })
+    Some(SqlBinding { statement: Some(bound), plan: std::cell::Cell::new(BindingPlan::Pending), bind_sql, replaces_hints })
 }
 
 /// Go `hint.RegisterRestrictedHintChecker(semv2.IsRestrictedHint)`
@@ -1532,7 +1605,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         plan: &std::sync::Arc<PlanCacheStmt>,
         values: &[tidb_datatype::Datum],
         statement: &Stmt,
-        binding_sql: Option<&str>,
+        binding: Option<&SqlBinding>,
     ) -> Result<
         Option<crate::plan_cache::PlanCacheExecution>,
         crate::plan_cache::GenerateNewPlanError,
@@ -1545,12 +1618,16 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         {
             return Ok(None);
         }
-        let Some(environment) =
-            crate::plan_cache_utils::prepared_plan_cache_environment_for_binding(self, binding_sql)
-        else {
+        let Some(environment) = crate::plan_cache_utils::prepared_plan_cache_environment_for_binding(
+            self,
+            binding.map(|binding| binding.bind_sql.as_str()),
+        ) else {
             return Ok(None);
         };
         self.configure_session_plan_cache();
+        if let Some(binding) = binding {
+            binding.restart();
+        }
         let lookup_start = tidb_goruntime::time::Instant::now();
         {
             let Ok(catalog) = self.plan_cache_catalog() else {
@@ -1578,23 +1655,94 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
                 return Ok(Some(cached));
             }
         }
-        // The key above holds the session's own variables; the new plan is
-        // built under the statement's `SET_VAR`s.
-        let mut hint_warnings = self
-            .apply_hints_of_new_plan(statement)
-            .map_err(|error| crate::plan_cache::GenerateNewPlanError { error, warnings: Vec::new() })?;
-        let limited = self.with_extra_limit(statement);
+        // Go's miss arm: the replan is recorded on the miss counter
+        // (plan_cache.go:366).
+        tidb_planner_core_metrics::plan_cache_miss_counter(false).inc();
+        self.generate_new_plan(plan, values, &environment, statement, binding, None)
+    }
+
+    /// Go `generateNewPlan`: a new plan over `statement`, the one a matched
+    /// binding rewrote; when its hints give no plan, one over the statement
+    /// as it was written (Go `optimizeNoCache`). `non_prepared` is the
+    /// non-prepared plan cache's `SetAlwaysWarnSkipCache`.
+    ///
+    /// # Errors
+    /// The optimizer's.
+    fn generate_new_plan(
+        &mut self,
+        plan: &std::sync::Arc<PlanCacheStmt>,
+        values: &[tidb_datatype::Datum],
+        environment: &std::sync::Arc<crate::plan_cache_utils::PreparedPlanCacheEnvironment>,
+        statement: &Stmt,
+        binding: Option<&SqlBinding>,
+        non_prepared: Option<bool>,
+    ) -> Result<Option<crate::plan_cache::PlanCacheExecution>, crate::plan_cache::GenerateNewPlanError> {
+        let generated = self.optimize_for_plan_cache(plan, values, environment, statement, non_prepared);
+        let (failure, binding) = match (generated, binding.filter(|binding| binding.pending())) {
+            (Err(failure), Some(binding)) => (failure, binding),
+            (generated, _) => return generated,
+        };
+        let mut warnings = failure.warnings;
+        warnings.extend(binding.fail(&failure.error));
+        match self.optimize_for_plan_cache(plan, values, environment, plan.statement(), non_prepared) {
+            Ok(Some(execution)) => {
+                execution.prepend_planning_warnings(warnings);
+                Ok(Some(execution))
+            }
+            // A statement the cache does not plan is planned outside it, from
+            // the start.
+            Ok(None) => {
+                binding.restart();
+                Ok(None)
+            }
+            Err(mut failure) => {
+                binding.restart();
+                warnings.append(&mut failure.warnings);
+                failure.warnings = warnings;
+                Err(failure)
+            }
+        }
+    }
+
+    /// [`Self::generate_new_plan`] over `statement` alone.
+    ///
+    /// # Errors
+    /// The optimizer's.
+    fn optimize_for_plan_cache(
+        &mut self,
+        plan: &std::sync::Arc<PlanCacheStmt>,
+        values: &[tidb_datatype::Datum],
+        environment: &std::sync::Arc<crate::plan_cache_utils::PreparedPlanCacheEnvironment>,
+        statement: &Stmt,
+        non_prepared: Option<bool>,
+    ) -> Result<Option<crate::plan_cache::PlanCacheExecution>, crate::plan_cache::GenerateNewPlanError> {
+        // The cache key holds the session's own variables; the new plan is
+        // built under the statement's `SET_VAR`s. A non-prepared statement
+        // applied its hints before it reached the cache.
+        let mut hint_warnings = match non_prepared {
+            Some(_) => Vec::new(),
+            None => self
+                .apply_hints_of_new_plan(statement)
+                .map_err(|error| crate::plan_cache::GenerateNewPlanError { error, warnings: Vec::new() })?,
+        };
+        let limited = match non_prepared {
+            Some(_) => std::borrow::Cow::Borrowed(statement),
+            None => self.with_extra_limit(statement),
+        };
         // The statement context snapshots sequence/key-decode metadata from
         // this same catalog: build it after releasing the cache-probe guard,
         // as the PREPARE path does, then reacquire the catalog.
-        let planner_context = self.prepared_miss_statement_context(statement);
+        let planner_context = match non_prepared {
+            Some(always_warn) => {
+                let ctx = self.non_prepared_statement_context().with_non_prepared_plan_cache();
+                if always_warn { ctx.with_always_warn_skip_plan_cache() } else { ctx }
+            }
+            None => self.prepared_miss_statement_context(statement),
+        };
         let Ok(catalog) = self.plan_cache_catalog() else {
             return Ok(None);
         };
         let hooks = self.planning_hooks(&catalog);
-        // Go's miss arm: the replan is recorded on the miss counter
-        // (plan_cache.go:366).
-        tidb_planner_core_metrics::plan_cache_miss_counter(false).inc();
         plan.bind_for_statement(
             &*hooks,
             self.plan_cache_rebuild(),
@@ -1603,7 +1751,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
             self.get_session_vars().current_db.as_str(),
             &planner_context,
             &crate::plan_cache_utils::plan_cache_dirty_tables(self),
-            &environment,
+            environment,
             &limited,
         )
         .map_err(|error| {
@@ -1690,7 +1838,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         &mut self,
         parameterized: &ParameterizedSelect,
         effective_statement: &Stmt,
-        binding_sql: Option<&str>,
+        binding: Option<&SqlBinding>,
         always_warn: bool,
     ) -> Result<Option<(crate::plan_cache::PlanCacheExecution, NonPreparedPrivileges)>, DriverError>
     {
@@ -1698,7 +1846,10 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
             return Ok(None);
         }
         let Some(environment) =
-            crate::plan_cache_utils::prepared_plan_cache_environment_for_binding(self, binding_sql)
+            crate::plan_cache_utils::prepared_plan_cache_environment_for_binding(
+                self,
+                binding.map(|binding| binding.bind_sql.as_str()),
+            )
         else {
             return Ok(None);
         };
@@ -1748,6 +1899,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
                 &plan,
                 parameterized,
                 effective_statement,
+                binding,
                 &environment,
                 lookup_start,
                 always_warn,
@@ -1761,6 +1913,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         plan: &std::sync::Arc<PlanCacheStmt>,
         parameterized: &ParameterizedSelect,
         effective_statement: &Stmt,
+        binding: Option<&SqlBinding>,
         environment: &std::sync::Arc<crate::plan_cache_utils::PreparedPlanCacheEnvironment>,
         lookup_start: tidb_goruntime::time::Instant,
         always_warn: bool,
@@ -1791,27 +1944,10 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         }
         // Go's miss arm re-plans; its miss counter records the replan.
         tidb_planner_core_metrics::plan_cache_miss_counter(true).inc();
-        let mut ctx = self
-            .non_prepared_statement_context()
-            .with_non_prepared_plan_cache();
-        if always_warn {
-            ctx = ctx.with_always_warn_skip_plan_cache();
-        }
-        let catalog = self.plan_cache_catalog().ok()?;
-        let hooks = self.planning_hooks(&catalog);
-        plan.bind_for_statement(
-            &*hooks,
-            self.plan_cache_rebuild(),
-            &parameterized.values,
-            &catalog,
-            self.get_session_vars().current_db.as_str(),
-            &ctx,
-            &crate::plan_cache_utils::plan_cache_dirty_tables(self),
-            &environment,
-            effective_statement,
-        )
-        .ok()
-        .flatten()
+        // A statement the cache cannot plan reports why on the ordinary path.
+        self.generate_new_plan(plan, &parameterized.values, environment, effective_statement, binding, Some(always_warn))
+            .ok()
+            .flatten()
     }
 
     /// Generates or recursively rebuilds the physical plan owned by one
@@ -1822,12 +1958,12 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         &mut self,
         parameterized: &ParameterizedSelect,
         effective_statement: &Stmt,
-        binding_sql: Option<&str>,
+        binding: Option<&SqlBinding>,
     ) -> Result<Option<crate::plan_cache::PlanCacheExecution>, DriverError> {
         self.bind_non_prepared_select_warning(
             parameterized,
             effective_statement,
-            binding_sql,
+            binding,
             false,
         )
     }
@@ -1840,7 +1976,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         &mut self,
         parameterized: &ParameterizedSelect,
         effective_statement: &Stmt,
-        binding_sql: Option<&str>,
+        binding: Option<&SqlBinding>,
         always_warn: bool,
     ) -> Result<Option<crate::plan_cache::PlanCacheExecution>, DriverError> {
         if !self.non_prepared_plan_cache_allowed(effective_statement) {
@@ -1848,7 +1984,10 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         }
         let lookup_start = tidb_goruntime::time::Instant::now();
         let Some(environment) =
-            crate::plan_cache_utils::prepared_plan_cache_environment_for_binding(self, binding_sql)
+            crate::plan_cache_utils::prepared_plan_cache_environment_for_binding(
+                self,
+                binding.map(|binding| binding.bind_sql.as_str()),
+            )
         else {
             return Ok(None);
         };
@@ -1898,6 +2037,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
             &plan,
             parameterized,
             effective_statement,
+            binding,
             &environment,
             lookup_start,
             always_warn,
@@ -1911,6 +2051,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         plan: &std::sync::Arc<PlanCacheStmt>,
         parameterized: &ParameterizedSelect,
         effective_statement: &Stmt,
+        binding: Option<&SqlBinding>,
         environment: &std::sync::Arc<crate::plan_cache_utils::PreparedPlanCacheEnvironment>,
         lookup_start: tidb_goruntime::time::Instant,
         always_warn: bool,
@@ -1945,26 +2086,10 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         }
         // Go's miss arm re-plans; its miss counter records the replan.
         tidb_planner_core_metrics::plan_cache_miss_counter(true).inc();
-        let mut ctx = self
-            .non_prepared_statement_context()
-            .with_non_prepared_plan_cache();
-        if always_warn {
-            ctx = ctx.with_always_warn_skip_plan_cache();
-        }
-        let catalog = self.plan_cache_catalog().ok()?;
-        let hooks = self.planning_hooks(&catalog);
-        let execution = plan.bind_for_statement(
-            &*hooks,
-            self.plan_cache_rebuild(),
-            &parameterized.values,
-            &catalog,
-            self.get_session_vars().current_db.as_str(),
-            &ctx,
-            &crate::plan_cache_utils::plan_cache_dirty_tables(self),
-            &environment,
-            effective_statement,
-        );
-        execution.ok().flatten()
+        // A statement the cache cannot plan reports why on the ordinary path.
+        self.generate_new_plan(plan, &parameterized.values, environment, effective_statement, binding, Some(always_warn))
+            .ok()
+            .flatten()
     }
 
     /// Whether `@@last_plan_from_cache` should report a hit, which is the
