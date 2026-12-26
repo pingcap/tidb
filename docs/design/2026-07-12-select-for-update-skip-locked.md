@@ -215,8 +215,10 @@ lock request that is executed after it. What is different for skip-locked is the
 effect: other skip-locked statements skip the row during that time instead of
 waiting for it. The rule is not covered by the benchmark prototype. A trial
 implementation has tests for it that lose the response of the first attempt, as a
-send error and as `StaleCommand`; without the rule they show the unknown lock and
-the two primaries described above.
+send error and as `StaleCommand`. With the rule they pass on unistore and on TiKV.
+Without the rule, the send-error tests show the unknown lock and the two primaries
+described above (run on unistore), and the `StaleCommand` test shows the unknown
+lock (run on unistore and on TiKV).
 
 Two contract details implementations must uphold:
 
