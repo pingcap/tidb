@@ -45,18 +45,18 @@ fn plan() -> PhysicalPlan {
     }));
     let reader = PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableReader {
         base: node(2, "TableReader", Vec::new()),
-        table_plan: Some(Box::new(selection)),
+        table_plan: Some(selection),
         store_type: StoreType::TiKv,
         read_req_type: ReadReqType::Cop,
         ..Default::default()
     }));
     let lookup = PhysicalPlan::IndexLookUpReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalIndexLookUpReader {
         base: node(5, "IndexLookUp", Vec::new()),
-        index_plan: Some(Box::new(PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalIndexScan {
+        index_plan: Some(PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalIndexScan {
             base: node(6, "IndexRangeScan", Vec::new()),
             ..Default::default()
-        })))),
-        table_plan: Some(Box::new(table_scan(7))),
+        }))),
+        table_plan: Some(table_scan(7)),
         ..Default::default()
     }));
     PhysicalPlan::HashJoin(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalHashJoin {

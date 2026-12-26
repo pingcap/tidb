@@ -58,7 +58,7 @@ use tidb_planner_property::PhysicalProperty;
 use tidb_planner_core_base::{PlanError, PlanIdAllocator};
 use tidb_planner_core_operator_physicalop::task::Task;
 use tidb_planner_property::task_type::TaskType;
-use tidb_planner_cardinality::derive_stats::StatsInfoScale;
+use tidb_planner_cardinality::derive_stats::{ScaleByExpectCnt, StatsInfoScale};
 
 /// Go `getTaskPlanCost`'s pricing half: what a built task costs.
 ///
@@ -431,7 +431,7 @@ impl<'a> DispatchContext<'a> {
         source: &tidb_planner_core_operator_logicalop::DataSource,
         input: Option<&tidb_planner_property::stats_info::StatsInfo>,
         filters: &[tidb_expr::expression::Expression],
-    ) -> Option<tidb_planner_property::stats_info::StatsInfo> {
+    ) -> Option<tidb_hack::shared::Shared<tidb_planner_property::stats_info::StatsInfo>> {
         let record_used_item =
             |item_id, is_index| source.record_used_item(self.used_stats_recorder, item_id, is_index);
         // Go `addPushedDownSelection4Physical{Table,Index}Scan`:
@@ -444,7 +444,7 @@ impl<'a> DispatchContext<'a> {
             Some(&record_used_item),
         )
         .unwrap_or(self.selectivity_factor);
-        input.map(|stats| stats.scale(selectivity, self.skew_ratio))
+        input.map(|stats| stats.scale(selectivity, self.skew_ratio).into())
     }
 
     /// Retain the same statement settings for ordinary and merge task conversion.
@@ -1513,12 +1513,11 @@ fn exhaust_physical_plans(
                 // Without the scaling an anti-semi join's ×0.8 logical stats
                 // stayed unscaled and the displayed rows diverged from GO's
                 // expectation-scaled ones (q78: 115203811.2 vs 144004764).
-                base.base.set_stats(
+                base.base.set_stats_shared(
                     op.base
                         .base
-                        .stats_info()
-                        .map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, ctx.skew_ratio))
-                        .or_else(|| op.base.base.stats_info().cloned()),
+                        .stats_shared()
+                        .map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, ctx.skew_ratio)),
                 );
                 base.base.set_schema_shared(op.base.base.schema_shared().cloned());
                 base.set_children_req_props(child_props.into_iter().map(Some).collect());
@@ -1742,9 +1741,9 @@ fn exhaust_physical_plans(
 
             let outer_stats = plan.children().first().and_then(LogicalPlan::stats_info);
             let outer_rows = outer_stats.map_or(0.0, tidb_planner_property::stats_info::StatsInfo::row_count);
-            let stats = op.base().base.stats_info().cloned();
+            let stats = op.base().base.stats_shared().cloned();
             let apply_rows = stats
-                .as_ref()
+                .as_deref()
                 .map_or(0.0, tidb_planner_property::stats_info::StatsInfo::row_count);
             // Go only adjusts an Apply's outer requirement for ordered output.
             // Reuse the same helper as index and natural merge joins.
@@ -1810,7 +1809,7 @@ fn exhaust_physical_plans(
                 tidb_planner_core_operator_logicalop::LogicalApply::TYPE,
                 op.base().base.query_block_offset(),
             );
-            base.base.set_stats(
+            base.base.set_stats_shared(
                 stats.map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, ctx.skew_ratio)),
             );
             base.base.set_schema_shared(op.base().base.schema_shared().cloned());
@@ -1950,22 +1949,22 @@ fn reader_cost_side_effects_pending(plan: &PhysicalPlan, enable_paging: bool) ->
     let pending = match plan {
         PhysicalPlan::TableReader(reader) => reader
             .table_plan
-            .as_deref()
+            .as_ref()
             .is_some_and(|child| reader_cost_side_effects_pending(child, enable_paging)),
         PhysicalPlan::IndexReader(reader) => reader
             .index_plan
-            .as_deref()
+            .as_ref()
             .is_some_and(|child| reader_cost_side_effects_pending(child, enable_paging)),
         PhysicalPlan::IndexLookUpReader(reader) => {
             reader.paging
                 != (enable_paging && reader.expected_cnt > 0 && reader.expected_cnt <= tidb_paging::THRESHOLD)
                 || reader
                     .index_plan
-                    .as_deref()
+                    .as_ref()
                     .is_some_and(|child| reader_cost_side_effects_pending(child, enable_paging))
                 || reader
                     .table_plan
-                    .as_deref()
+                    .as_ref()
                     .is_some_and(|child| reader_cost_side_effects_pending(child, enable_paging))
         }
         PhysicalPlan::IndexMergeReader(reader) => {
@@ -1975,7 +1974,7 @@ fn reader_cost_side_effects_pending(plan: &PhysicalPlan, enable_paging: bool) ->
                 .any(|child| reader_cost_side_effects_pending(child, enable_paging))
                 || reader
                     .table_plan
-                    .as_deref()
+                    .as_ref()
                     .is_some_and(|child| reader_cost_side_effects_pending(child, enable_paging))
         }
         _ => false,
@@ -1993,12 +1992,12 @@ fn apply_reader_cost_side_effects(plan: &mut PhysicalPlan, enable_paging: bool) 
     }
     match plan {
         PhysicalPlan::TableReader(reader) => {
-            if let Some(child) = reader.table_plan.as_deref_mut() {
+            if let Some(child) = reader.table_plan.as_mut() {
                 apply_reader_cost_side_effects(child, enable_paging);
             }
         }
         PhysicalPlan::IndexReader(reader) => {
-            if let Some(child) = reader.index_plan.as_deref_mut() {
+            if let Some(child) = reader.index_plan.as_mut() {
                 apply_reader_cost_side_effects(child, enable_paging);
             }
         }
@@ -2006,10 +2005,10 @@ fn apply_reader_cost_side_effects(plan: &mut PhysicalPlan, enable_paging: bool) 
             reader.paging = enable_paging
                 && reader.expected_cnt > 0
                 && reader.expected_cnt <= tidb_paging::THRESHOLD;
-            if let Some(child) = reader.index_plan.as_deref_mut() {
+            if let Some(child) = reader.index_plan.as_mut() {
                 apply_reader_cost_side_effects(child, enable_paging);
             }
-            if let Some(child) = reader.table_plan.as_deref_mut() {
+            if let Some(child) = reader.table_plan.as_mut() {
                 apply_reader_cost_side_effects(child, enable_paging);
             }
         }
@@ -2017,7 +2016,7 @@ fn apply_reader_cost_side_effects(plan: &mut PhysicalPlan, enable_paging: bool) 
             for child in &mut reader.partial_plans_raw {
                 apply_reader_cost_side_effects(child, enable_paging);
             }
-            if let Some(child) = reader.table_plan.as_deref_mut() {
+            if let Some(child) = reader.table_plan.as_mut() {
                 apply_reader_cost_side_effects(child, enable_paging);
             }
         }
@@ -3071,7 +3070,7 @@ mod cross_estimate_dispatch_tests {
             handle_is_int: true,
             pushed_down_conds: vec![filter].into(),
             all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
-            table_stats: Some(stats),
+            table_stats: Some(stats.into()),
             ..DataSource::default()
         };
         let source = crate::find_best_task::test_fixtures::derive_paths(source);
@@ -3087,7 +3086,7 @@ mod cross_estimate_dispatch_tests {
         let Task::Cop(cop) = task else {
             panic!("the single-read table path remains a cop task");
         };
-        let mut node = cop.table_plan.as_deref().expect("table plan");
+        let mut node = cop.table_plan.as_ref().expect("table plan");
         while !matches!(node, tidb_planner_core_operator_physicalop::PhysicalPlan::TableScan(_)) {
             node = node.children().first().expect("table scan below selection");
         }
@@ -3318,7 +3317,7 @@ fn cross_estimate_table_row_count(
     ctx: &DispatchContext<'_>,
 ) -> (f64, bool, f64) {
     let options = ctx.correlation_options;
-    let Some(table_stats) = ds.table_stats.as_ref().filter(|stats| {
+    let Some(table_stats) = ds.table_stats.as_deref().filter(|stats| {
         options.enabled && !path.table_filters.is_empty() && !stats.hist_coll().is_some_and(|hist| hist.pseudo)
     }) else {
         return (0.0, false, 0.0);
@@ -4268,7 +4267,7 @@ mod tests {
                 plan.children()
             );
         };
-        let Some(PhysicalPlan::TableScan(scan)) = reader.table_plan.as_deref() else {
+        let Some(PhysicalPlan::TableScan(scan)) = reader.table_plan.as_ref() else {
             panic!("the scan hangs off TablePlan");
         };
         assert_eq!(scan.physical_table_id, 42);
@@ -4490,7 +4489,7 @@ mod tests {
         let Some(PhysicalPlan::TableReader(reader)) = task.plan() else {
             panic!("a TableReader, got {:?}", task.plan());
         };
-        let Some(PhysicalPlan::TableScan(scan)) = reader.table_plan.as_deref() else {
+        let Some(PhysicalPlan::TableScan(scan)) = reader.table_plan.as_ref() else {
             panic!("the scan hangs off TablePlan");
         };
         assert!(scan.keep_order && scan.desc);
@@ -4551,7 +4550,7 @@ mod tests {
             reader.read_req_type,
             tidb_planner_core_operator_physicalop::physical_table_reader::ReadReqType::Mpp
         );
-        let Some(PhysicalPlan::ExchangeSender(sender)) = reader.table_plan.as_deref() else {
+        let Some(PhysicalPlan::ExchangeSender(sender)) = reader.table_plan.as_ref() else {
             panic!("the TiFlash fragment hangs off TablePlan");
         };
         assert_eq!(
@@ -4660,7 +4659,7 @@ mod tests {
         let Some(PhysicalPlan::TableReader(reader)) = task.plan() else {
             panic!("a TableReader, got {:?}", task.plan());
         };
-        let scan = match reader.table_plan.as_deref() {
+        let scan = match reader.table_plan.as_ref() {
             Some(PhysicalPlan::TableScan(scan)) => scan,
             Some(PhysicalPlan::Selection(selection)) => {
                 let Some(PhysicalPlan::TableScan(scan)) = selection.base.children().first() else {
@@ -4689,7 +4688,7 @@ mod tests {
         let Some(PhysicalPlan::TableReader(reader)) = task.plan() else {
             panic!("a TableReader, got {:?}", task.plan());
         };
-        let scan = match reader.table_plan.as_deref() {
+        let scan = match reader.table_plan.as_ref() {
             Some(PhysicalPlan::TableScan(scan)) => scan,
             Some(PhysicalPlan::Selection(selection)) => {
                 let Some(PhysicalPlan::TableScan(scan)) = selection.base.children().first() else {
@@ -4744,7 +4743,7 @@ mod tests {
             let Some(PhysicalPlan::TableReader(reader)) = task.plan() else {
                 panic!("table reader")
             };
-            let mut scan = reader.table_plan.as_deref().unwrap();
+            let mut scan = reader.table_plan.as_ref().unwrap();
             while let [child] = scan.children() {
                 scan = child;
             }
@@ -4910,8 +4909,8 @@ mod tests {
         let task = find_best_task(&source, &PhysicalProperty::default(), &mut ctx).expect("plans");
 
         let index_plan = match task.plan().expect("physical plan") {
-            PhysicalPlan::IndexLookUpReader(reader) => reader.index_plan.as_deref(),
-            PhysicalPlan::IndexReader(reader) => reader.index_plan.as_deref(),
+            PhysicalPlan::IndexLookUpReader(reader) => reader.index_plan.as_ref(),
+            PhysicalPlan::IndexReader(reader) => reader.index_plan.as_ref(),
             other => panic!("expected an index reader, got {other:?}"),
         };
         let Some(PhysicalPlan::IndexScan(scan)) = index_plan else {
@@ -5083,7 +5082,7 @@ mod tests {
 
         ds.all_possible_access_paths = vec![tidb_planner_util::path::AccessPath::index_path(index.clone()).into()];
         ds.set_table_indices(vec![index]);
-        ds.table_stats = Some(StatsInfo::new(10.0, []));
+        ds.table_stats = Some(StatsInfo::new(10.0, []).into());
         let mut plan = LogicalPlan::DataSource(Box::new(ds));
         let context = crate::rule::rule_tests::test_context(&allocator);
         plan.recursive_derive_stats_with_context(&[], &context)
@@ -5247,12 +5246,12 @@ mod tests {
         };
         assert!(lookup.keep_order, "the double read carries the order");
         assert!(
-            matches!(lookup.index_plan.as_deref(), Some(PhysicalPlan::IndexScan(scan)) if scan.keep_order),
+            matches!(lookup.index_plan.as_ref(), Some(PhysicalPlan::IndexScan(scan)) if scan.keep_order),
             "the index side keeps order"
         );
         assert!(
             matches!(
-                lookup.table_plan.as_deref(),
+                lookup.table_plan.as_ref(),
                 Some(PhysicalPlan::TableScan(_))
             ),
             "the table side reads rows back"
@@ -5390,7 +5389,7 @@ mod tests {
         assert_eq!(result.prefix_col.expect("prefix column").unique_id, 11);
         assert_eq!(result.prefix_len, 4);
         assert!(matches!(
-            cop.index_plan.as_deref(),
+            cop.index_plan.as_ref(),
             Some(PhysicalPlan::IndexScan(scan)) if scan.keep_order && !scan.desc
         ));
 
@@ -5703,7 +5702,7 @@ mod tests {
                 plan.children()
             );
         };
-        let Some(PhysicalPlan::Limit(pushed)) = reader.table_plan.as_deref() else {
+        let Some(PhysicalPlan::Limit(pushed)) = reader.table_plan.as_ref() else {
             panic!("the pushed partial limit inside the reader");
         };
         assert_eq!(
@@ -5776,7 +5775,7 @@ mod tests {
         let Some(PhysicalPlan::TableReader(reader)) = plan.children().first() else {
             panic!("a TableReader, got {:?}", plan.children());
         };
-        let Some(PhysicalPlan::Limit(pushed)) = reader.table_plan.as_deref() else {
+        let Some(PhysicalPlan::Limit(pushed)) = reader.table_plan.as_ref() else {
             panic!("the pushed partial limit inside the reader");
         };
         assert_eq!((pushed.offset, pushed.count), (0, 3));
@@ -5839,7 +5838,7 @@ mod tests {
         let Some(PhysicalPlan::TableReader(reader)) = plan.children().first() else {
             panic!("a TableReader, got {:?}", plan.children());
         };
-        let Some(PhysicalPlan::TopN(pushed)) = reader.table_plan.as_deref() else {
+        let Some(PhysicalPlan::TopN(pushed)) = reader.table_plan.as_ref() else {
             panic!("the pushed partial TopN inside the reader");
         };
         assert_eq!((pushed.offset, pushed.count), (0, 4));
@@ -5888,7 +5887,7 @@ mod tests {
         let Some(PhysicalPlan::TableReader(reader)) = plan.children().first() else {
             panic!("a TableReader, got {:?}", plan.children());
         };
-        let Some(PhysicalPlan::HashAgg(_)) = reader.table_plan.as_deref() else {
+        let Some(PhysicalPlan::HashAgg(_)) = reader.table_plan.as_ref() else {
             panic!("the partial aggregate rides inside the reader");
         };
 
@@ -5977,7 +5976,7 @@ mod tests {
         };
         assert!(
             matches!(
-                reader.table_plan.as_deref(),
+                reader.table_plan.as_ref(),
                 Some(PhysicalPlan::StreamAgg(_))
             ),
             "the partial stage keeps the same family"

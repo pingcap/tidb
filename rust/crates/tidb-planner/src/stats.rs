@@ -26,7 +26,7 @@ mod derive_stats_tests;
 
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
-use tidb_planner_cardinality::derive_stats::StatsInfoScale;
+use tidb_planner_cardinality::derive_stats::{ScaleByExpectCnt, StatsInfoScale};
 use tidb_planner_core_base::PlanError;
 use tidb_planner_property::stats_info::StatsInfo;
 
@@ -333,13 +333,13 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
                         if stats.row_count() > max_rows {
                             let scaled =
                                 table_stats.scale_by_expect_cnt(max_rows, env.scale_ndv_skew_ratio);
-                            op.base.base.set_stats(Some(scaled.clone()));
-                            *stats = scaled;
+                            op.base.base.set_stats_shared(Some(scaled.clone()));
+                            *stats = scaled.into_inner();
                         }
                     }
                     let (min_selectivity, index_force) = get_general_attributes_from_paths(
                         op.possible_paths().into_iter().flatten(),
-                        op.table_stats.as_ref().map_or(0.0, StatsInfo::row_count),
+                        op.table_stats.as_deref().map_or(0.0, StatsInfo::row_count),
                     );
                     op.access_path_min_selectivity = min_selectivity;
                     if index_force {

@@ -589,6 +589,12 @@ pub trait TableSource {
         0
     }
 
+    /// Whether no column has a masking policy, known without loading any
+    /// ([`Self::masking_policy_by_table_column`] would find none).
+    fn known_without_masking_policies(&self) -> bool {
+        false
+    }
+
     /// Go `b.is.MaskingPolicyByTableColumn(ctx, tableID, columnID)`: the
     /// masking policy on a table column. A catalog without the masking policy
     /// cache has none.

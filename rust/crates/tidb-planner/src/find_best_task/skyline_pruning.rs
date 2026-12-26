@@ -421,10 +421,10 @@ pub(super) fn skyline_pruning<'a>(
     } else {
         None
     };
-    let table_rows = ds.table_stats.as_ref().map_or(0.0, |stats| stats.row_count());
+    let table_rows = ds.table_stats.as_deref().map_or(0.0, |stats| stats.row_count());
     let table_pseudo = ds
         .table_stats
-        .as_ref()
+        .as_deref()
         .and_then(tidb_planner_property::stats_info::StatsInfo::hist_coll)
         .is_none_or(|hist| hist.pseudo);
     let mut candidates = Vec::with_capacity(paths.len());

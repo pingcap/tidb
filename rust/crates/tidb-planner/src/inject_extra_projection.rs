@@ -52,7 +52,7 @@ use tidb_exprctx::NoColumns;
 use tidb_planner_core_base::ColumnIdAllocator;
 use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, PhysicalPlan, PhysicalProjection};
 use tidb_planner_core_base::PlanIdAllocator;
-use tidb_planner_cardinality::derive_stats::StatsInfoScale;
+use tidb_planner_cardinality::derive_stats::ScaleByExpectCnt;
 
 /// The allocators and stats context Go reaches through `plan.SCtx()`.
 pub struct InjectContext<'a> {
@@ -108,7 +108,7 @@ fn inject(ctx: &InjectContext<'_>, plan: PhysicalPlan) -> PhysicalPlan {
     if let PhysicalPlan::TableReader(reader) = &mut plan {
         if reader.store_type == tidb_kv::store_type::StoreType::TiFlash {
             if let Some(table_plan) = reader.table_plan.take() {
-                reader.table_plan = Some(Box::new(inject(ctx, *table_plan)));
+                reader.table_plan = Some(inject(ctx, table_plan));
             }
         }
     }
@@ -286,14 +286,14 @@ fn inject_proj_below_agg(
         .next()
         .expect("aggregate projection injection requires one child");
     let stats = child
-        .stats_info()
+        .stats_shared()
         .map(|stats| stats.scale_by_expect_cnt(child_prop.expected_cnt, ctx.skew_ratio));
     let mut base = BasePhysicalPlan::new(
         ctx.plan_ids,
         tidb_planner_core_operator_logicalop::LogicalProjection::TYPE,
         block_offset,
     );
-    base.base.set_stats(stats);
+    base.base.set_stats_shared(stats);
     base.base.set_schema(Some(Schema::new(proj_schema_cols)));
     base.set_children(vec![child]);
     base.set_children_req_props(vec![Some(child_prop)]);
@@ -422,14 +422,14 @@ fn inject_proj_below_sort(ctx: &InjectContext<'_>, p: PhysicalPlan) -> PhysicalP
     }
 
     let bottom_stats = child_plan
-        .stats_info()
+        .stats_shared()
         .map(|stats| stats.scale_by_expect_cnt(child_prop.expected_cnt, ctx.skew_ratio));
     let mut bottom_base = BasePhysicalPlan::new(
         ctx.plan_ids,
         tidb_planner_core_operator_logicalop::LogicalProjection::TYPE,
         block_offset,
     );
-    bottom_base.base.set_stats(bottom_stats);
+    bottom_base.base.set_stats_shared(bottom_stats);
     bottom_base
         .base
         .set_schema(Some(Schema::new(bottom_proj_schema_cols)));
@@ -536,7 +536,7 @@ fn turn_nominal_sort_into_proj(
         refine_4_neighbour_proj_exprs(&mut bottom_proj_exprs, orig_child_exprs);
     }
 
-    let child_stats = child_plan.stats_info().cloned();
+    let child_stats = child_plan.stats_shared().cloned();
     let bottom_stats = child_stats
         .as_ref()
         .map(|stats| stats.scale_by_expect_cnt(child_prop.expected_cnt, ctx.skew_ratio));
@@ -545,7 +545,7 @@ fn turn_nominal_sort_into_proj(
         tidb_planner_core_operator_logicalop::LogicalProjection::TYPE,
         block_offset,
     );
-    bottom_base.base.set_stats(bottom_stats);
+    bottom_base.base.set_stats_shared(bottom_stats);
     bottom_base
         .base
         .set_schema(Some(Schema::new(bottom_proj_schema_cols)));
@@ -576,7 +576,7 @@ fn turn_nominal_sort_into_proj(
         tidb_planner_core_operator_logicalop::LogicalProjection::TYPE,
         block_offset,
     );
-    top_base.base.set_stats(top_stats);
+    top_base.base.set_stats_shared(top_stats);
     top_base.base.set_schema(Some(child_schema));
     top_base.set_children(vec![bottom_proj]);
     top_base.set_children_req_props(vec![None]);

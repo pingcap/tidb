@@ -477,6 +477,19 @@ impl StatsInfo {
         self.group_ndvs = group_ndvs;
     }
 
+    /// The factor Go `StatsInfo.ScaleByExpectCnt` (`property/stats_info.go:91`)
+    /// scales down to `expect_cnt` by — but only when it is genuinely smaller,
+    /// and only when the row count is above 1.0, Go's own overflow guard ("if
+    /// s.RowCount is too small, it will cause overflow"). `None`: the
+    /// statistics stay as they are.
+    #[must_use]
+    pub fn expect_cnt_factor(&self, expect_cnt: f64) -> Option<f64> {
+        if expect_cnt >= self.row_count {
+            return None;
+        }
+        (self.row_count > 1.0).then(|| expect_cnt / self.row_count)
+    }
+
     /// Go `StatsInfo.Scale` (`property/stats_info.go:69-86`).
     ///
     /// Every column NDV is re-scaled through
@@ -487,25 +500,7 @@ impl StatsInfo {
     /// `selectedRows` is exactly `originalRows * factor`. That equivalence is
     /// a property of the default, not of the rule, which is why the source
     /// expression is kept rather than folded into a multiplication.
-    /// Go `StatsInfo.ScaleByExpectCnt` (`property/stats_info.go:91`): scale
-    /// down to `expect_cnt` — but only when it is genuinely smaller, and only
-    /// when the row count is above 1.0, Go's own overflow guard ("if
-    /// s.RowCount is too small, it will cause overflow").
-    pub fn scale_by_expect_cnt_with(
-        &self,
-        expect_cnt: f64,
-        skew_ratio: f64,
-        scale_ndv: ScaleNdvFunc,
-    ) -> Self {
-        if expect_cnt >= self.row_count {
-            return self.clone();
-        }
-        if self.row_count > 1.0 {
-            return self.scale_with(expect_cnt / self.row_count, skew_ratio, scale_ndv);
-        }
-        self.clone()
-    }
-
+    ///
     /// Scale row count and every NDV through `scale_ndv` (Go's `ScaleNDVFunc`,
     /// which `cardinality` registers to avoid the import cycle).
     pub fn scale_with(&self, factor: f64, skew_ratio: f64, scale_ndv: ScaleNdvFunc) -> Self {

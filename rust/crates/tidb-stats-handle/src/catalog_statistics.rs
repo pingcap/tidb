@@ -205,7 +205,6 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
             }
         }
 
-        let mut items: HashMap<tidb_model::TableItemID, bool> = columns.clone();
         // Go `CollectDependingVirtualCols` is used only to discover expression
         // indexes; virtual columns themselves are not load items.
         // Go `indexedColumns` (e55756b2312): a column there only as the base
@@ -218,21 +217,18 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
             let Some(table) = self.kv_table_by_id(column.table_id) else {
                 continue;
             };
-            let Some(name) = table
-                .columns()
-                .iter()
-                .find(|metadata| metadata.read().id == column.id)
-                .map(|metadata| metadata.read().name.original().to_owned())
-            else {
+            let Some(source_column) = table.columns().iter().find(|metadata| metadata.read().id == column.id) else {
                 continue;
             };
+            let source_column = source_column.read();
+            let name = source_column.name.original();
             index_source_columns.extend(table.columns().iter().filter_map(|metadata| {
                 let generated = metadata.generated.as_ref()?;
                 (!generated.stored
                     && generated
                         .dependencies
                         .iter()
-                        .any(|dependency| dependency.go_lower_eq(&name)))
+                        .any(|dependency| dependency.go_lower_eq(name)))
                 .then_some(tidb_model::TableItemID {
                     table_id: column.table_id,
                     id: metadata.read().id,
@@ -241,6 +237,7 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
                 })
             }));
         }
+        let mut items: HashMap<tidb_model::TableItemID, bool> = columns;
         for column in index_source_columns {
             let Some(table) = self.kv_table_by_id(column.table_id) else {
                 continue;
@@ -286,6 +283,9 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
 
         // Go expands the combined column/index demand after collection. The
         // map is populated only by static-pruning partition data sources.
+        if usage.table_partition_ids.is_empty() {
+            return items;
+        }
         let logical_items = items.clone();
         for (item, full_load) in logical_items {
             if let Some(partition_ids) = usage.table_partition_ids.get(&item.table_id) {

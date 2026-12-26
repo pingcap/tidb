@@ -176,6 +176,11 @@ impl Constant {
         if field.code() == FieldTypeCode::Null || value.is_null() {
             return Ok(Datum::Null);
         }
+        // An integer constant's value is its `EvalInt`; the conversions below
+        // read the statement's flags and zone.
+        if target == EvalType::Int && matches!(value, Datum::Int(_) | Datum::UInt(_)) && !field.is_hybrid() {
+            return Ok(Datum::Int(value.get_int64()));
+        }
         let warnings = ConversionWarnings(ctx);
         let zone = ctx.time_zone();
         let context = tidb_datatype::ConversionContext::new(

@@ -14,10 +14,11 @@
 //! `convertToIndexScan`) and the index join's inner builders
 //! (`constructDS2TableScanTask`, `constructDS2IndexScanTask`).
 
+use tidb_hack::shared::Shared;
 use tidb_expr::expression::{Expression, SharedConditions};
 use tidb_expr::schema::Schema;
 use tidb_kv::store_type::StoreType;
-use tidb_planner_cardinality::derive_stats::StatsInfoScale;
+use tidb_planner_cardinality::derive_stats::ScaleByExpectCnt;
 use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::data_source_paths::{
     ResolvedTableDescriptor, ResolvedTableScanKind, TableScanExplainIdSuffix,
@@ -81,7 +82,7 @@ pub(super) fn new_physical_table_scan(ds: &DataSource, ctx: &DispatchContext<'_>
 /// in the rest.
 pub(super) fn new_lookup_table_scan(ds: &DataSource, ctx: &DispatchContext<'_>) -> PhysicalTableScan {
     let mut ts = new_physical_table_scan(ds, ctx);
-    let stats_version = ds.table_stats.as_ref().map_or(0, StatsInfo::stats_version);
+    let stats_version = ds.table_stats.as_deref().map_or(0, StatsInfo::stats_version);
     ts.base.base.set_stats(Some(StatsInfo::new(0.0, []).with_stats_version(stats_version)));
     ts
 }
@@ -187,12 +188,12 @@ pub(super) fn new_selection(
     ds: &DataSource,
     ctx: &DispatchContext<'_>,
     conditions: SharedConditions,
-    stats: Option<StatsInfo>,
+    stats: Option<Shared<StatsInfo>>,
     child: PhysicalPlan,
 ) -> PhysicalPlan {
     let mut base = BasePhysicalPlan::new(ctx.allocator, "Selection", ds.base.base.query_block_offset());
     base.base.set_schema_shared(child.schema_shared().cloned());
-    base.base.set_stats(stats);
+    base.base.set_stats_shared(stats);
     base.set_children(vec![child]);
     PhysicalPlan::Selection(PlanBox::new(PhysicalSelection { base, conditions, from_data_source: false }))
 }
@@ -208,7 +209,7 @@ pub(super) fn pushed_down_selection_conditions(
     if ts.store_type != StoreType::TiFlash || ts.filter_condition.is_empty() {
         return ts.filter_condition.clone();
     }
-    let table_stats = ds.table_stats.as_ref().or_else(|| ds.base.base.stats_info());
+    let table_stats = ds.table_stats.as_deref().or_else(|| ds.base.base.stats_info());
     tiflash_predicate_push_down::handle_tiflash_predicate_push_down(
         ts,
         table_stats.and_then(StatsInfo::hist_coll).map_or(0, |hist_coll| hist_coll.realtime_count),
@@ -236,7 +237,7 @@ pub(super) fn add_pushed_down_selection_4_physical_table_scan(
     mut ts: PhysicalTableScan,
     cop: &mut CopTask,
     ds: &DataSource,
-    stats: Option<StatsInfo>,
+    stats: Option<Shared<StatsInfo>>,
     ctx: &DispatchContext<'_>,
 ) {
     let (pushed, root_task_conds) = split_scan_filters(
@@ -260,7 +261,7 @@ pub(super) fn add_pushed_down_selection_4_physical_table_scan(
         };
         new_selection(ds, ctx, pushed, stats, scan)
     };
-    cop.table_plan = Some(Box::new(plan));
+    cop.table_plan = Some(plan);
 }
 
 /// The `AccessPath` fields `addPushedDownSelection4PhysicalIndexScan` reads.
@@ -281,7 +282,7 @@ pub(super) fn add_pushed_down_selection_4_physical_index_scan(
     cop: &mut CopTask,
     ds: &DataSource,
     filters: IndexScanFilters,
-    final_stats: Option<StatsInfo>,
+    final_stats: Option<Shared<StatsInfo>>,
     ctx: &DispatchContext<'_>,
 ) {
     let (table_conds, root_task_conds) = split_virtual_column_filters(filters.table_filters);
@@ -324,7 +325,7 @@ pub(super) fn add_pushed_down_selection_4_physical_index_scan(
         let stats = ds.table_stats.as_ref().map(|stats| stats.scale_by_expect_cnt(count, ctx.skew_ratio));
         new_selection(ds, ctx, index_conds, stats, scan)
     };
-    cop.index_plan = Some(Box::new(index_plan));
+    cop.index_plan = Some(index_plan);
 
     if !table_conds.is_empty() {
         cop.finish_index_plan();
@@ -334,7 +335,7 @@ pub(super) fn add_pushed_down_selection_4_physical_index_scan(
             } else {
                 ctx.pushed_filter_stats(ds, table_plan.stats_info(), &table_conds)
             };
-            cop.table_plan = Some(Box::new(new_selection(ds, ctx, table_conds, stats, *table_plan)));
+            cop.table_plan = Some(new_selection(ds, ctx, table_conds, stats, table_plan));
         }
     }
 }

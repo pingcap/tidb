@@ -205,15 +205,15 @@ pub fn repertoire_of(expr: &Expression) -> Repertoire {
 /// `utf8mb4`/`utf8mb4_bin` for a JSON argument and `binary`/`binary` for a BIT
 /// one, so neither drags its storage charset into the result.
 fn arg_charset_collation(expr: &Expression) -> (tidb_charset::CharsetName, tidb_charset::CharsetName) {
-    use tidb_charset::CharsetName;
     let ft = ret_type_of(expr);
     if ft.eval_type() == EvalType::Json {
-        return (CharsetName::from(CHARSET_UTF8MB4), CharsetName::from(COLLATION_UTF8MB4));
+        return (tidb_charset::Charset::Utf8Mb4.into(), Collation::Utf8Mb4Bin.into());
     }
     if is_type_bit(&ft) {
-        return (CharsetName::from(CHARSET_BIN), CharsetName::from(COLLATION_BIN));
+        return (tidb_charset::Charset::Binary.into(), Collation::Binary.into());
     }
-    (CharsetName::from(ft.charset_name()), CharsetName::from(ft.collation_name()))
+    let (charset, collation) = ft.charset_and_collation();
+    (charset.clone(), collation.clone())
 }
 
 /// Go `GetDisplayName`: the spelling a user sees in an error. This crate's
@@ -279,8 +279,8 @@ pub fn infer_collation(exprs: &[Expression]) -> Option<ExprCollation> {
         return Some(ExprCollation {
             coer: Coercibility::IGNORABLE,
             repe: Repertoire::UNICODE,
-            charset: tidb_charset::CharsetName::from(CHARSET_UTF8MB4),
-            collation: tidb_charset::CharsetName::from(COLLATION_UTF8MB4),
+            charset: tidb_charset::Charset::Utf8Mb4.into(),
+            collation: Collation::Utf8Mb4Bin.into(),
         });
     };
 
@@ -353,8 +353,8 @@ pub fn infer_collation(exprs: &[Expression]) -> Option<ExprCollation> {
             // Cannot apply conversion: wait for an explicit COLLATE clause.
             repertoire = merge(repertoire);
             coercibility = Coercibility::NONE;
-            dst_charset = tidb_charset::CharsetName::from(CHARSET_BIN);
-            dst_collation = tidb_charset::CharsetName::from(COLLATION_BIN);
+            dst_charset = tidb_charset::Charset::Binary.into();
+            dst_collation = Collation::Binary.into();
             unknown_cs = true;
         } else {
             // Same charset: the lower coercibility wins; a tie between two
@@ -390,8 +390,8 @@ pub fn infer_collation(exprs: &[Expression]) -> Option<ExprCollation> {
     Some(ExprCollation {
         coer: coercibility,
         repe: repertoire,
-        charset: tidb_charset::CharsetName::from(dst_charset),
-        collation: tidb_charset::CharsetName::from(dst_collation),
+        charset: dst_charset,
+        collation: dst_collation,
     })
 }
 
@@ -713,15 +713,16 @@ pub(crate) fn derive_collation_with_arg_tps(
             // generic string aggregation would turn NUMERIC into COERCIBLE.
             let argument_type = ret_type_of(&args[0]);
             let (charset, collation) = if ret_type == EvalType::String {
-                connection
+                (connection.0.into(), connection.1.into())
             } else {
-                (argument_type.charset_name(), argument_type.collation_name())
+                let (charset, collation) = argument_type.charset_and_collation();
+                (charset.clone(), collation.clone())
             };
             Ok(ExprCollation {
                 coer: coercibility_of(&args[0]),
                 repe: repertoire_of(&args[0]),
-                charset: tidb_charset::CharsetName::from(charset),
-                collation: tidb_charset::CharsetName::from(collation),
+                charset,
+                collation,
             })
         }
         "in" if !args.is_empty() => {
@@ -748,8 +749,8 @@ pub(crate) fn derive_collation_with_arg_tps(
         | "current_resource_group" => Ok(ExprCollation {
             coer: Coercibility::SYSCONST,
             repe: Repertoire::UNICODE,
-            charset: tidb_charset::CharsetName::from(CHARSET_UTF8MB4),
-            collation: tidb_charset::CharsetName::from(COLLATION_UTF8MB4),
+            charset: tidb_charset::Charset::Utf8Mb4.into(),
+            collation: Collation::Utf8Mb4Bin.into(),
         }),
         // Pure-ASCII producers: the connection charset with ASCII repertoire.
         "format" | "space" | "to_base64" | "uuid" | "hex" | "md5" | "sha" | "sha2"
@@ -766,8 +767,8 @@ pub(crate) fn derive_collation_with_arg_tps(
         "json_pretty" | "json_quote" => Ok(ExprCollation {
             coer: Coercibility::COERCIBLE,
             repe: Repertoire::UNICODE,
-            charset: tidb_charset::CharsetName::from(CHARSET_UTF8MB4),
-            collation: tidb_charset::CharsetName::from(COLLATION_UTF8MB4),
+            charset: tidb_charset::Charset::Utf8Mb4.into(),
+            collation: Collation::Utf8Mb4Bin.into(),
         }),
         _ => Ok(default_collation(ret_type, connection)),
     }
@@ -779,8 +780,8 @@ fn default_collation(ret_type: EvalType, connection: (&str, &str)) -> ExprCollat
     let mut ec = ExprCollation {
         coer: Coercibility::NUMERIC,
         repe: Repertoire::ASCII,
-        charset: tidb_charset::CharsetName::from(CHARSET_BIN),
-        collation: tidb_charset::CharsetName::from(COLLATION_BIN),
+        charset: tidb_charset::Charset::Binary.into(),
+        collation: Collation::Binary.into(),
     };
     if ret_type == EvalType::String {
         let (chs, coll) = connection;
@@ -874,10 +875,7 @@ pub fn keep_collation_after_fold(original: &Expression, folded: &mut Expression)
     let coercibility = coercibility_of(original);
     let repertoire = repertoire_of(original);
     let original_type = ret_type_of(original);
-    let (charset, collation) = (
-        original_type.charset_name().to_owned(),
-        original_type.collation_name().to_owned(),
-    );
+    let (charset, collation) = original_type.charset_and_collation();
     if let Some(field_type) = ret_type_mut(folded) {
         field_type.set_charset_name(charset);
         field_type.set_collation_name(collation);
@@ -906,29 +904,19 @@ pub fn set_repertoire(expr: &mut Expression, repertoire: Repertoire) {
 /// `RetType` is shared plan metadata; here every node is owned by exactly one
 /// expression tree, so the write cannot alias.)
 pub fn set_explicit_collation(expr: &mut Expression, collation: Collation) {
-    let charset = charset_of_collation(collation);
     if let Some(ft) = ret_type_mut(expr) {
-        ft.set_charset_name(charset);
-        ft.set_collation_name(collation.name());
+        ft.set_collation(collation);
     }
     let info = collation_info_mut(expr);
     info.set_coercibility(Coercibility::EXPLICIT);
-    info.set_charset_and_collation(charset, collation.name());
+    info.set_charset_and_collation(collation.charset(), collation);
     info.set_explicit_charset(true);
 }
 
 /// The charset a collation belongs to (Go `charset.GetCollationByName().CharsetName`).
 #[must_use]
 pub fn charset_of_collation(collation: Collation) -> &'static str {
-    match collation {
-        Collation::Binary => "binary",
-        Collation::AsciiBin => "ascii",
-        Collation::Latin1Bin => "latin1",
-        Collation::Utf8Bin | Collation::Utf8GeneralCi | Collation::Utf8UnicodeCi => CHARSET_UTF8,
-        Collation::GbkBin | Collation::GbkChineseCi => "gbk",
-        Collation::Gb18030Bin | Collation::Gb18030ChineseCi => "gb18030",
-        _ => CHARSET_UTF8MB4,
-    }
+    collation.charset().name()
 }
 
 /// Whether `collation` may follow `COLLATE` on a value of `charset` -- Go's

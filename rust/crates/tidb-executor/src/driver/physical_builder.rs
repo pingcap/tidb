@@ -2564,15 +2564,15 @@ impl DataReaderBuilder {
             };
         }
         let index_plan = match leaf {
-            PhysicalPlan::IndexReader(reader) => reader.index_plan.as_deref(),
-            PhysicalPlan::IndexLookUpReader(reader) => reader.index_plan.as_deref(),
+            PhysicalPlan::IndexReader(reader) => reader.index_plan.as_ref(),
+            PhysicalPlan::IndexLookUpReader(reader) => reader.index_plan.as_ref(),
             _ => None,
         };
         // The scanned table and the index whose usage `Close` reports.
         let (table_id, usage_index_id) = match (leaf, index_plan.and_then(embedded_index_scan)) {
             (_, Some(scan)) => (scan.physical_table_id, Some(scan.index_id)),
             (PhysicalPlan::TableReader(reader), None) if reader.store_type == tidb_kv::store_type::StoreType::TiKv => {
-                let Some(ts) = reader.table_plan.as_deref().and_then(embedded_table_scan) else {
+                let Some(ts) = reader.table_plan.as_ref().and_then(embedded_table_scan) else {
                     return Ok(None);
                 };
                 (ts.physical_table_id, None)
@@ -5728,7 +5728,7 @@ fn build_index_merge_reader(
             ));
         }
     }
-    let table_plan = reader.table_plan.as_deref().ok_or_else(|| {
+    let table_plan = reader.table_plan.as_ref().ok_or_else(|| {
         DriverError::unsupported("a physical index-merge reader has no final table plan")
     })?;
     if retained_table_id(table_plan)? != table_id {
@@ -5993,7 +5993,7 @@ pub(crate) fn build_for_explain(
     let target = match plan {
         PhysicalPlan::Dml(root) => {
             crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
-            match root.select_plan.as_deref() {
+            match root.select_plan.as_ref() {
                 Some(select) => select,
                 None => return Ok(()),
             }
@@ -6127,7 +6127,7 @@ fn build_cluster_table_reader(
             };
             let table_plan = table_reader
                 .table_plan
-                .as_deref()
+                .as_ref()
                 .ok_or_else(|| DriverError::unsupported("a TiDB-store reader has no pushed plan"))?;
             let executor = crate::table_reader::TableReaderExecutor::over_plan_with_client(
                 meta,
@@ -6263,20 +6263,20 @@ fn prepare_execution_plan_node(
             prepare_execution_plan_node(&mut receiver.data_source, catalog, ctx, retrieve)?;
         }
         PhysicalPlan::TableReader(reader) => {
-            if let Some(plan) = reader.table_plan.as_deref_mut() {
+            if let Some(plan) = reader.table_plan.as_mut() {
                 prepare_execution_plan_node(plan, catalog, ctx, retrieve)?;
             }
         }
         PhysicalPlan::IndexReader(reader) => {
-            if let Some(plan) = reader.index_plan.as_deref_mut() {
+            if let Some(plan) = reader.index_plan.as_mut() {
                 prepare_execution_plan_node(plan, catalog, ctx, retrieve)?;
             }
         }
         PhysicalPlan::IndexLookUpReader(reader) => {
-            if let Some(plan) = reader.index_plan.as_deref_mut() {
+            if let Some(plan) = reader.index_plan.as_mut() {
                 prepare_execution_plan_node(plan, catalog, ctx, retrieve)?;
             }
-            if let Some(plan) = reader.table_plan.as_deref_mut() {
+            if let Some(plan) = reader.table_plan.as_mut() {
                 prepare_execution_plan_node(plan, catalog, ctx, retrieve)?;
             }
         }
@@ -6284,18 +6284,18 @@ fn prepare_execution_plan_node(
             for partial in &mut reader.partial_plans_raw {
                 prepare_execution_plan_node(partial, catalog, ctx, retrieve)?;
             }
-            if let Some(plan) = reader.table_plan.as_deref_mut() {
+            if let Some(plan) = reader.table_plan.as_mut() {
                 prepare_execution_plan_node(plan, catalog, ctx, retrieve)?;
             }
         }
         PhysicalPlan::Dml(root) => {
-            if let Some(plan) = root.select_plan.as_deref_mut() {
+            if let Some(plan) = root.select_plan.as_mut() {
                 prepare_execution_plan_node(plan, catalog, ctx, retrieve)?;
             }
         }
         PhysicalPlan::CTE(cte) => {
             prepare_execution_plan_node(&mut cte.seed_plan, catalog, ctx, retrieve)?;
-            if let Some(plan) = cte.recur_plan.as_deref_mut() {
+            if let Some(plan) = cte.recur_plan.as_mut() {
                 prepare_execution_plan_node(plan, catalog, ctx, retrieve)?;
             }
         }
@@ -6385,10 +6385,10 @@ fn build_cte(
 
     let recursive = cte
         .recur_plan
-        .as_deref()
+        .as_ref()
         .map(|recursive| build_with_state(recursive, catalog, ctx, state))
         .transpose()?;
-    if let Some(recursive) = cte.recur_plan.as_deref() {
+    if let Some(recursive) = cte.recur_plan.as_ref() {
         cor_cols.extend(tidb_planner_core_operator_physicalop::extract_outer_apply_correlated_cols(recursive));
     }
     let producer = Arc::new(Mutex::new(CteProducer::new(
@@ -6613,7 +6613,7 @@ fn build_reader_node(
             // `indexUsageReporter.ReportCopIndexUsageForHandle`.
             let scan = reader
                 .table_plan
-                .as_deref()
+                .as_ref()
                 .and_then(embedded_table_scan)
                 .ok_or_else(|| DriverError::unsupported("a TiKV table reader has no table scan"))?;
             let table = catalog
@@ -6630,7 +6630,7 @@ fn build_reader_node(
         }
         PhysicalPlan::IndexReader(reader) => {
             // Go `buildIndexReader`.
-            let scan = reader.index_plan.as_deref().and_then(embedded_index_scan);
+            let scan = reader.index_plan.as_ref().and_then(embedded_index_scan);
             let scan = scan.ok_or_else(|| DriverError::unsupported("an index reader has no index scan"))?;
             let executor: Box<dyn Executor> = if state.dummy_reader {
                 let mut e = crate::index_reader::IndexReaderExecutor::build_no_range(
@@ -7548,7 +7548,7 @@ fn build_mem_index_merge_reader(
     // Under static pruning the reader's table is one partition.
     let (columns, physical_table_id) = merge
         .table_plan
-        .as_deref()
+        .as_ref()
         .and_then(embedded_table_scan)
         .map(|scan| (scan.columns.clone(), scan.physical_table_id))
         .ok_or_else(|| DriverError::unsupported("an index merge's table plan has no table scan"))?;
@@ -7859,7 +7859,7 @@ fn union_scan_reader(plan: &PhysicalPlan) -> Result<Option<UnionScanReader>, Dri
         PhysicalPlan::TableReader(reader)
             if reader.store_type != tidb_kv::store_type::StoreType::TiDb =>
         {
-            let Some(scan) = reader.table_plan.as_deref().and_then(embedded_table_scan) else {
+            let Some(scan) = reader.table_plan.as_ref().and_then(embedded_table_scan) else {
                 return Ok(None);
             };
             Some(UnionScanReader {
@@ -7871,7 +7871,7 @@ fn union_scan_reader(plan: &PhysicalPlan) -> Result<Option<UnionScanReader>, Dri
             })
         }
         PhysicalPlan::IndexReader(reader) => {
-            let Some(scan) = reader.index_plan.as_deref().and_then(embedded_index_scan) else {
+            let Some(scan) = reader.index_plan.as_ref().and_then(embedded_index_scan) else {
                 return Ok(None);
             };
             Some(UnionScanReader {
@@ -7883,7 +7883,7 @@ fn union_scan_reader(plan: &PhysicalPlan) -> Result<Option<UnionScanReader>, Dri
             })
         }
         PhysicalPlan::IndexLookUpReader(reader) => {
-            let Some(scan) = reader.index_plan.as_deref().and_then(embedded_index_scan) else {
+            let Some(scan) = reader.index_plan.as_ref().and_then(embedded_index_scan) else {
                 return Ok(None);
             };
             Some(UnionScanReader {
@@ -7895,7 +7895,7 @@ fn union_scan_reader(plan: &PhysicalPlan) -> Result<Option<UnionScanReader>, Dri
             })
         }
         PhysicalPlan::IndexMergeReader(reader) => {
-            let Some(scan) = reader.table_plan.as_deref().and_then(embedded_table_scan) else {
+            let Some(scan) = reader.table_plan.as_ref().and_then(embedded_table_scan) else {
                 return Ok(None);
             };
             // Go `buildUnionScanFromReader`: an index merge with `byItems`
@@ -8203,9 +8203,9 @@ fn build_union_scan_from_reader(
     // decodes the stored columns, and the union scan evaluates the virtual
     // ones over every row it returns.
     let table_plan = match reader_plan {
-        PhysicalPlan::TableReader(table_reader) => table_reader.table_plan.as_deref(),
-        PhysicalPlan::IndexLookUpReader(lookup) => lookup.table_plan.as_deref(),
-        PhysicalPlan::IndexMergeReader(merge) => merge.table_plan.as_deref(),
+        PhysicalPlan::TableReader(table_reader) => table_reader.table_plan.as_ref(),
+        PhysicalPlan::IndexLookUpReader(lookup) => lookup.table_plan.as_ref(),
+        PhysicalPlan::IndexMergeReader(merge) => merge.table_plan.as_ref(),
         _ => None,
     };
     let virtual_column_index = table_plan
@@ -9622,8 +9622,8 @@ use super::*;
         base.base.set_schema(Some(empty_schema()));
         PhysicalPlan::CTE(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalCTE {
             base,
-            seed_plan: Box::new(seed),
-            recur_plan: recursive.map(Box::new),
+            seed_plan: seed,
+            recur_plan: recursive,
 
             cte_as_name: "r".to_owned(),
             cte_name: "r".to_owned(),
@@ -9776,7 +9776,7 @@ use super::*;
         base.base.set_schema(scan.schema().cloned());
         let plan = PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableReader {
             base,
-            table_plan: Some(Box::new(scan)),
+            table_plan: Some(scan),
             store_type: tidb_kv::store_type::StoreType::TiKv,
             is_common_handle: false,
             read_req_type: tidb_planner_core_operator_physicalop::physical_table_reader::ReadReqType::Cop,

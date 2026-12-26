@@ -582,7 +582,7 @@ impl ResolveIndicesItself for PhysicalPlan {
                     plan.resolve_indices()?;
                 }
                 if let Some(column) = &mut op.extra_handle_col {
-                    let schema = op.table_plan.as_deref().and_then(PhysicalPlan::schema).ok_or_else(|| {
+                    let schema = op.table_plan.as_ref().and_then(PhysicalPlan::schema).ok_or_else(|| {
                         PlanError::internal("IndexLookUpReader table plan has no schema")
                     })?;
                     bind_column(column, schema)?;

@@ -2762,9 +2762,14 @@ impl SessionExtendedInfoSchema {
     }
 
     /// Resolves a logical or partition table ID to its owning database name.
-    pub fn physical_kv_table_database_by_id(&self, physical_id: i64) -> Option<String> {
+    pub fn physical_kv_table_database_by_id(&self, physical_id: i64) -> Option<tidb_ast::Name> {
         let (database, _) = self.table_by_id(physical_id)?;
-        Some(self.schema.databases.get(database)?.name())
+        self.database_name(database)
+    }
+
+    /// Go `DBInfo.Name.O` of the database with this folded name.
+    pub fn database_name(&self, database: &str) -> Option<tidb_ast::Name> {
+        Some(self.schema.databases.get(database)?.info.read().name.original_name())
     }
 
     /// A table of the default database, for tests that inspect the entry.

@@ -142,7 +142,7 @@ pub trait ColumnResolver {
 
     /// Go `er.planCtx.builder.ctx.BuiltinFunctionUsageInc`. A rewrite with no
     /// plan builder behind it (Go's nil `planCtx`) counts nothing.
-    fn builtin_function_usage_inc(&self, _scalar_func_sig_name: &str) {}
+    fn builtin_function_usage_inc(&self, _scalar_func_sig_name: &'static str) {}
 
     /// The current typed value of a prepared marker. Its absolute order is
     /// retained in the compiled expression, independently of this snapshot.
@@ -410,7 +410,7 @@ impl<T: ColumnResolver + ?Sized> ColumnResolver for &T {
     fn user_vars(&self) -> Option<&tidb_variable::user_vars::UserVars> {
         (**self).user_vars()
     }
-    fn builtin_function_usage_inc(&self, scalar_func_sig_name: &str) {
+    fn builtin_function_usage_inc(&self, scalar_func_sig_name: &'static str) {
         (**self).builtin_function_usage_inc(scalar_func_sig_name);
     }
     fn allow_build_cast_array(&self) -> bool {

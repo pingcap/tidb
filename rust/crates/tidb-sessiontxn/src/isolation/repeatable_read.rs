@@ -252,7 +252,7 @@ pub fn not_need_get_latest_ts_from_pd(plan: &PhysicalPlan, in_lock_or_write_stmt
             "Insert" => root.select_plan.is_none(),
             _ => root
                 .select_plan
-                .as_deref()
+                .as_ref()
                 .is_some_and(|select| not_need_get_latest_ts_from_pd(select, true)),
         },
         _ => {

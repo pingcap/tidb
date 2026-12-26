@@ -49,7 +49,7 @@ use tidb_expr::expression::{CorrelatedColumn, Expression};
 use tidb_expr::column_resolver::ColumnResolver;
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{
-    extract_columns_from_expressions, extract_cor_columns, parse_simple_expr, BuildOptions,
+    columns_of, extract_cor_columns, parse_simple_expr, BuildOptions,
 };
 
 use crate::schema_producer;
@@ -296,7 +296,7 @@ pub struct DataSource {
     /// `TIFLASH_LM_FILTER` forces as late-materialization filter columns.
     pub tiflash_lm_filter_column_ids: Vec<i64>,
     /// Go `TableStats`: the table-level profile before any filtering.
-    pub table_stats: Option<StatsInfo>,
+    pub table_stats: Option<tidb_hack::shared::Shared<StatsInfo>>,
     /// Go `TblColHists` (`StatisticTable.ID2UniqueID(TblCols)`): every
     /// table column's statistics, which the scans price their rows by.
     pub tbl_col_hists: Option<std::sync::Arc<tidb_stats::table::TableColHists>>,
@@ -1399,8 +1399,8 @@ impl DataSource {
         schema: &mut Schema,
     ) -> bool {
         let used = schema_producer::get_used_list(parent_used_cols, schema);
-        let expr_cols = extract_columns_from_expressions(&self.all_conds, None);
-        let expr_used = schema_producer::get_used_list(&expr_cols, schema);
+        let expr_cols = columns_of(&self.all_conds);
+        let expr_used = schema_producer::get_used_list(expr_cols.iter().copied(), schema);
 
         self.cols_requiring_full_len = Some(
             schema
@@ -2056,7 +2056,7 @@ fn index_covers_column(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_planner_cardinality::derive_stats::StatsInfoScale;
+    use tidb_planner_cardinality::derive_stats::ScaleByExpectCnt;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_stats::histogram::{Bucket, Histogram};
 
@@ -2153,7 +2153,7 @@ mod tests {
 
     #[test]
     fn not_isnull_uses_histogram_realtime_count_after_expected_count_scaling() {
-        let table_stats = profile(1_000.0, 100);
+        let table_stats = tidb_hack::shared::Shared::new(profile(1_000.0, 100));
         // Go StatsInfo.ScaleByExpectCnt retains the HistColl; cardinality
         // selectivity still estimates against HistColl.RealtimeCount.
         let scaled_stats = table_stats.scale_by_expect_cnt(100.0, 1.0);

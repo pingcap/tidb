@@ -1127,7 +1127,7 @@ mod tests {
         with_schema(
             PhysicalPlan::CTE(crate::PlanBox::new(crate::PhysicalCTE {
                 base: node(id, "CTEFullScan", vec![]),
-                seed_plan: Box::new(scan(id + 1000)),
+                seed_plan: scan(id + 1000),
                 recur_plan: None,
 
                 cte_as_name: String::new(),

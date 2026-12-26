@@ -161,7 +161,8 @@ pub fn init_stats(
                 statistics
                     .filter(|statistics| !statistics.hist_coll.pseudo)
                     .map_or(tidb_stats::PSEUDO_VERSION, |statistics| statistics.version),
-            ),
+            )
+            .into(),
     );
 }
 
@@ -357,7 +358,7 @@ use tidb_charset::Collation;
             );
             let hist = source
                 .table_stats
-                .as_ref()
+                .as_deref()
                 .and_then(|stats| stats.hist_coll())
                 .expect("initStats attaches the collection");
             let range = Range {

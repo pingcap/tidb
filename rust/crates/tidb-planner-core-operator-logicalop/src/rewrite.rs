@@ -1150,7 +1150,7 @@ impl PruneColumns<'_, '_> {
             // Go `LogicalSelection.PruneColumns` (`logical_selection.go:127`).
             LogicalPlan::Selection(op) => {
                 self.stash.push(PendingColumns::Nothing);
-                Descend::Children(crate::fold::Downs::from_iter([op.child_used_cols(&parent_used_cols)]))
+                Descend::Children(crate::fold::Downs::from_iter([op.child_used_cols(parent_used_cols)]))
             }
             // Go `LogicalProjection.PruneColumns` (`logical_projection.go:105`).
             LogicalPlan::Projection(op) => {

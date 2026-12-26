@@ -51,7 +51,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let (select_plan, insert_select) = if insert.source.is_some() {
             let (plan, output) =
                 self.build_select_plan_of_insert(insert, &target, &mut do_optimize)?;
-            (Some(Box::new(plan)), Some(output))
+            (Some(plan), Some(output))
         } else {
             (None, None)
         };
@@ -71,7 +71,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         fk_triggers.sort_by_key(|node| node.operator == "Foreign_Key_Cascade");
         let plan_id = self.plan_ids.current();
         let select = select_plan
-            .as_deref()
+            .as_ref()
             .and_then(PhysicalPlan::schema)
             .zip(insert_select.as_ref());
         let expressions = self.build_insert_expressions(insert, &target, select)?;

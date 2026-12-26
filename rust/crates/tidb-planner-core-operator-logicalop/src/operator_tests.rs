@@ -270,7 +270,7 @@ fn selection_adds_its_own_columns_to_the_child_request() {
         BaseLogicalPlan::with_id(1, LogicalSelection::TYPE, 0),
         vec![eq(col_expr(5), one())],
     );
-    let requested = selection.child_used_cols(&[column(2)]);
+    let requested = selection.child_used_cols(vec![column(2)]);
     let ids: Vec<i64> = requested.iter().map(|c| c.unique_id).collect();
     assert_eq!(ids, vec![2, 5]);
 }

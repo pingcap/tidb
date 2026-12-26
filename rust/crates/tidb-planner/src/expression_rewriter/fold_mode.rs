@@ -66,7 +66,7 @@ impl ColumnResolver for FoldModeResolver<'_> {
         self.base.user_vars()
     }
 
-    fn builtin_function_usage_inc(&self, scalar_func_sig_name: &str) {
+    fn builtin_function_usage_inc(&self, scalar_func_sig_name: &'static str) {
         self.base.builtin_function_usage_inc(scalar_func_sig_name);
     }
 

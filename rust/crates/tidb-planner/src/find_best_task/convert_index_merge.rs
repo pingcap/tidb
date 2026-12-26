@@ -14,9 +14,10 @@
 //! `convertToIndexMergeScan`): the partial scans, the table scan that reads
 //! the handles they find, and the filters between them.
 
+use tidb_hack::shared::Shared;
 use tidb_expr::expression::{Expression, SharedConditions};
 use tidb_expression_aggregation::ByItems;
-use tidb_planner_cardinality::derive_stats::StatsInfoScale;
+use tidb_planner_cardinality::derive_stats::ScaleByExpectCnt;
 use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::DataSource;
 use tidb_planner_core_operator_physicalop::enforce::push_down_reporter;
@@ -134,13 +135,13 @@ pub(super) fn convert_to_index_merge_scan(
             cop.need_extra_proj = true;
             cop.origin_schema = ds.base.base.schema().cloned();
         }
-        cop.table_plan = Some(Box::new(table_side.plan));
+        cop.table_plan = Some(table_side.plan);
     }
     cop.stats_context = ctx.task_stats_context(ds, &root_task_conds);
     cop.root_task_conds = root_task_conds;
     // A pure table scan can still take what the parent pushes to the index
     // side, such as a Limit.
-    cop.index_plan_finished = is_root || !matches!(cop.table_plan.as_deref(), Some(PhysicalPlan::TableScan(_)));
+    cop.index_plan_finished = is_root || !matches!(cop.table_plan.as_ref(), Some(PhysicalPlan::TableScan(_)));
     let task = Task::Cop(Box::new(cop));
     if is_root {
         return task.into_root_task_in(ctx.allocator, ctx.expression_evaluator);
@@ -206,7 +207,7 @@ fn convert_to_partial_table_scan(
         ts.group_by_col_idxs.clone_from(&order.group_by_col_idxs);
     }
     ts.filter_condition = conditions.clone();
-    let stats = selection_stats(ds, ts.base.base.stats_info(), &conditions, row_count, ctx);
+    let stats = selection_stats(ds, ts.base.base.stats_shared(), &conditions, row_count, ctx);
     let scan = PhysicalPlan::TableScan(PlanBox::new(ts));
     Ok(if conditions.is_empty() { scan } else { new_selection(ds, ctx, conditions, stats, scan) })
 }
@@ -214,11 +215,11 @@ fn convert_to_partial_table_scan(
 /// `input.ScaleByExpectCnt(selectivity of conditions * row_count)`.
 fn selection_stats(
     ds: &DataSource,
-    input: Option<&StatsInfo>,
+    input: Option<&Shared<StatsInfo>>,
     conditions: &[Expression],
     row_count: f64,
     ctx: &DispatchContext<'_>,
-) -> Option<StatsInfo> {
+) -> Option<Shared<StatsInfo>> {
     if conditions.is_empty() {
         return None;
     }
@@ -267,9 +268,9 @@ fn convert_to_partial_index_scan(
         0.0
     };
     let stats = StatsInfo::new(row_count * selectivity, [])
-        .with_stats_version(ds.table_stats.as_ref().map_or(0, StatsInfo::stats_version));
+        .with_stats_version(ds.table_stats.as_deref().map_or(0, StatsInfo::stats_version));
     // The Selection is there even when it keeps no condition.
-    Ok((new_selection(ds, ctx, pushed_filters.into(), Some(stats), scan), remaining_filters))
+    Ok((new_selection(ds, ctx, pushed_filters.into(), Some(stats.into()), scan), remaining_filters))
 }
 
 /// What Go `BuildIndexMergeTableScan` returns.
@@ -294,7 +295,7 @@ fn build_index_merge_table_scan(
     ts.handle_cols = index_merge_table_scan_handle_cols(ds, ctx);
     ts.base
         .base
-        .set_stats(ds.table_stats.as_ref().map(|stats| stats.scale_by_expect_cnt(total_row_count, ctx.skew_ratio)));
+        .set_stats_shared(ds.table_stats.as_ref().map(|stats| stats.scale_by_expect_cnt(total_row_count, ctx.skew_ratio)));
     let (pushed_filters, remaining_filters) = split_index_merge_table_filters(
         table_filters.to_vec(),
         &ctx.expr_pushdown_blacklist,
@@ -302,7 +303,7 @@ fn build_index_merge_table_scan(
     );
     // An ordered merge reads the columns it sorts and routes by.
     let more_column = match_prop && append_index_merge_scan_columns(ds, ctx, &mut ts);
-    let stats = selection_stats(ds, ts.base.base.stats_info(), &pushed_filters, total_row_count, ctx);
+    let stats = selection_stats(ds, ts.base.base.stats_shared(), &pushed_filters, total_row_count, ctx);
     let scan = PhysicalPlan::TableScan(PlanBox::new(ts));
     let plan = if pushed_filters.is_empty() {
         scan
@@ -884,7 +885,7 @@ mod tests {
         let mut logical_source = choices.clone();
         logical_source.table_stats = Some(
             tidb_planner_property::stats_info::StatsInfo::new(1000.0, [])
-                .with_hist_coll(tidb_planner_property::stats_info::loaded_hist_coll_for_test(true, 1000, 0, [], [])),
+                .with_hist_coll(tidb_planner_property::stats_info::loaded_hist_coll_for_test(true, 1000, 0, [], [])).into(),
         );
         logical_source
             .base
@@ -967,13 +968,13 @@ mod tests {
             for scan in cop
                 .idx_merge_part_plans
                 .iter()
-                .chain(cop.table_plan.as_deref())
+                .chain(cop.table_plan.as_ref())
             {
                 assert_eq!(
                     scan.stats_info().unwrap().hist_coll().map(std::sync::Arc::as_ptr),
                     derived_source
                         .table_stats
-                        .as_ref()
+                        .as_deref()
                         .unwrap()
                         .hist_coll()
                         .map(std::sync::Arc::as_ptr),
@@ -989,7 +990,7 @@ mod tests {
             "physical convergence must not destroy another property's alternatives"
         );
         let mut ordinary_source = choices.clone();
-        ordinary_source.table_stats = Some(tidb_planner_property::stats_info::StatsInfo::new(1000.0, []));
+        ordinary_source.table_stats = Some(tidb_planner_property::stats_info::StatsInfo::new(1000.0, []).into());
         ordinary_source
             .base
             .base
@@ -1055,7 +1056,7 @@ mod tests {
             "a skyline-dominated index must not allocate a physical task"
         );
         let mut table_source = choices.clone();
-        table_source.table_stats = Some(tidb_planner_property::stats_info::StatsInfo::new(1000.0, []));
+        table_source.table_stats = Some(tidb_planner_property::stats_info::StatsInfo::new(1000.0, []).into());
         table_source.pushed_down_conds = vec![eq(1)].into();
         table_source.all_conds = table_source.pushed_down_conds.clone();
         table_source.index_merge_hints.clear();

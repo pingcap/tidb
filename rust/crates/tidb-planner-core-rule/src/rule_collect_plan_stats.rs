@@ -224,7 +224,10 @@ pub fn refresh_source_group_ndvs_with_scale_ratio(source: &mut DataSource, ratio
 
 impl InterestingColumnPruner<'_> {
     fn record_asked_groups(source: &mut DataSource, groups: &[Vec<Column>], scale_ndv_skew_ratio: f64) {
-        if tidb_filter::is_system_schema(&tidb_mysql::to_lowercase(&source.db_name)) {
+        if groups.is_empty() {
+            return;
+        }
+        if tidb_filter::is_system_schema(&tidb_mysql::to_lowercase_cow(&source.db_name)) {
             return;
         }
         let Some(schema) = source.base.base.schema() else {
@@ -248,6 +251,9 @@ impl InterestingColumnPruner<'_> {
         let Some(table_stats) = source.table_stats.as_mut() else {
             return;
         };
+        if source.asked_column_group.is_empty() && table_stats.group_ndvs().is_empty() {
+            return;
+        }
         let index_ndvs = table_stats
             .hist_coll()
             .map(|hist_coll| hist_coll.index_ndvs().values().cloned().collect::<Vec<_>>())
@@ -569,7 +575,7 @@ impl Collector {
     }
 
     fn collect_data_source(&mut self, source: &DataSource) {
-        if tidb_filter::is_system_schema(&tidb_mysql::to_lowercase(&source.db_name)) {
+        if tidb_filter::is_system_schema(&tidb_mysql::to_lowercase_cow(&source.db_name)) {
             return;
         }
         self.result
@@ -1350,7 +1356,7 @@ mod tests {
             [(5, index(5, 800, 2), vec![2, 1]), (6, index(6, 900, 1), vec![1])],
         );
         source.table_stats =
-            Some(StatsInfo::new(1_000.0, [(1, 500.0), (2, 400.0)]).with_hist_coll(hist_coll));
+            Some(StatsInfo::new(1_000.0, [(1, 500.0), (2, 400.0)]).with_hist_coll(hist_coll).into());
         // The plan profile is the table profile already scaled by a filter;
         // Go's single `StatsInfo.Scale` call is what scales the group NDVs.
         source

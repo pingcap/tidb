@@ -13,10 +13,11 @@
 //! `find_best_task.go`'s `convertToTableScan`, `convertToIndexScan` and
 //! `convertToSampleTable`).
 
+use tidb_hack::shared::Shared;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_kv::store_type::StoreType;
-use tidb_planner_cardinality::derive_stats::StatsInfoScale;
+use tidb_planner_cardinality::derive_stats::{ScaleByExpectCnt, StatsInfoScale};
 use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableScanKind;
 use tidb_planner_core_operator_logicalop::DataSource;
@@ -47,8 +48,8 @@ use crate::access_path::ordinary::table_path_handle;
 
 /// `ds.StatsInfo().ScaleByExpectCnt(prop.ExpectedCnt)`: what the filters of
 /// a scan leave for `prop`.
-fn filtered_stats(ds: &DataSource, prop: &PhysicalProperty, ctx: &DispatchContext<'_>) -> Option<StatsInfo> {
-    ds.base.base.stats_info().map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, ctx.skew_ratio))
+fn filtered_stats(ds: &DataSource, prop: &PhysicalProperty, ctx: &DispatchContext<'_>) -> Option<Shared<StatsInfo>> {
+    ds.base.base.stats_shared().map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, ctx.skew_ratio))
 }
 
 /// Whether `ds` reads the partitions of its table in one scan.
@@ -110,9 +111,9 @@ pub(super) fn get_original_physical_table_scan(
         if reads_all { ResolvedTableScanKind::Full } else { ResolvedTableScanKind::Range },
     ));
     let desc = is_match_prop && prop.sort_items.first().is_some_and(|item| item.desc);
-    let table_stats = ds.table_stats.as_ref().or_else(|| ds.base.base.stats_info());
+    let table_stats = ds.table_stats.as_ref().or_else(|| ds.base.base.stats_shared());
     let mut row_count =
-        path.count_after_access().unwrap_or_else(|| table_stats.map_or(0.0, StatsInfo::row_count));
+        path.count_after_access().unwrap_or_else(|| table_stats.map_or(0.0, |stats| stats.row_count()));
     let orig_row_count = ds.base.base.stats_info().map_or(0.0, StatsInfo::row_count);
     // Add an arbitrary tolerance factor to account for comparison with
     // floating point.
@@ -122,7 +123,7 @@ pub(super) fn get_original_physical_table_scan(
         row_count =
             adjust_row_count_for_table_scan_by_limit(ds, path, row_count, prop.expected_cnt, is_match_prop, desc, ctx);
     }
-    ts.base.base.set_stats(table_stats.map(|stats| stats.scale_by_expect_cnt(row_count, ctx.skew_ratio)));
+    ts.base.base.set_stats_shared(table_stats.map(|stats| stats.scale_by_expect_cnt(row_count, ctx.skew_ratio)));
     if is_match_prop && prop.vector_prop.search_info.is_none() {
         ts.desc = desc;
         ts.keep_order = true;
@@ -146,8 +147,8 @@ pub(super) fn get_original_physical_index_scan(
     is.ranges = path.ranges.clone();
     is.access_condition = path.access_conds.clone();
     is.prop = Some(Box::new(prop.clone()));
-    let table_stats = ds.table_stats.as_ref().or_else(|| ds.base.base.stats_info());
-    let table_rows = table_stats.map_or(0.0, StatsInfo::row_count);
+    let table_stats = ds.table_stats.as_ref().or_else(|| ds.base.base.stats_shared());
+    let table_rows = table_stats.map_or(0.0, |stats| stats.row_count());
     let mut row_count = path.count_after_access().unwrap_or(table_rows);
     let ds_rows = ds.base.base.stats_info().map_or(0.0, StatsInfo::row_count);
     let has_filters = !path.index_filters.is_empty() || !path.table_filters.is_empty();
@@ -171,9 +172,9 @@ pub(super) fn get_original_physical_index_scan(
     // table total row count. But an MV index range scan can read more index
     // rows than the table has rows.
     let reads_mv_index = path.index.as_ref().is_some_and(|index| index.read().mv_index);
-    is.base.base.set_stats(table_stats.map(|stats| {
+    is.base.base.set_stats_shared(table_stats.map(|stats| {
         if reads_mv_index && row_count > table_rows {
-            stats.scale(row_count / table_rows, ctx.skew_ratio)
+            stats.scale(row_count / table_rows, ctx.skew_ratio).into()
         } else {
             stats.scale_by_expect_cnt(row_count, ctx.skew_ratio)
         }
@@ -299,7 +300,7 @@ pub(super) fn convert_to_index_scan(
     if cop.need_extra_proj {
         cop.origin_schema = ds.base.base.schema().cloned();
     }
-    cop.table_plan = lookup.map(|ts| Box::new(PhysicalPlan::TableScan(PlanBox::new(ts))));
+    cop.table_plan = lookup.map(|ts| PhysicalPlan::TableScan(PlanBox::new(ts)));
     let count_after_access = path.count_after_access().unwrap_or(0.0);
     let filters = IndexScanFilters {
         index_filters: path.index_filters.clone(),

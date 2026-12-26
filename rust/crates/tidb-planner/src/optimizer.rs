@@ -1722,7 +1722,7 @@ mod statistics_initialization_tests {
     use tidb_expr::constant::{Constant, ParamMarker};
     use tidb_expr::expression::Expression;
     use tidb_expr::schema::Schema;
-    use tidb_planner_cardinality::derive_stats::StatsInfoScale as _;
+    use tidb_planner_cardinality::derive_stats::StatsInfoScale;
     use tidb_planner_core_operator_logicalop::DataSource;
     use tidb_planner_property::stats_info::HistCollExt as _;
     use tidb_table::tables::Index;
@@ -2008,7 +2008,7 @@ mod statistics_initialization_tests {
             let LogicalPlan::DataSource(returned) = plan else {
                 panic!("lost datasource");
             };
-            let hist = returned.table_stats.as_ref().unwrap().hist_coll().unwrap();
+            let hist = returned.table_stats.as_deref().unwrap().hist_coll().unwrap();
             assert_eq!(hist.index_ids_for_column(1), &[9, 11]);
             assert!(hist.index_columns(10).is_empty());
             assert_eq!(
@@ -2052,7 +2052,7 @@ mod statistics_initialization_tests {
                 if ndv > 0 { 0.1 } else { 100.0 },
                 "Go NULL estimate after snapshot for NDV {ndv}"
             );
-            let scaled = returned.table_stats.as_ref().unwrap().scale(0.1, 1.0);
+            let scaled = returned.table_stats.as_deref().unwrap().scale(0.1, 1.0);
             assert_eq!(
                 scaled
                     .hist_coll()

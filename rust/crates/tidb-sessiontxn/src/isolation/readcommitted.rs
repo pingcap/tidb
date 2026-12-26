@@ -338,7 +338,7 @@ pub fn plan_skip_get_tso_from_pd(
         PhysicalPlan::PointGet(point) => rc_write_check_ts && (point.lock || in_lock_or_write_stmt),
         PhysicalPlan::Dml(root) => match root.go_operator.as_str() {
             "Insert" => root.select_plan.is_none() && !insert_replace_or_on_duplicate,
-            _ => root.select_plan.as_deref().is_some_and(|select| {
+            _ => root.select_plan.as_ref().is_some_and(|select| {
                 plan_skip_get_tso_from_pd(select, rc_write_check_ts, false, true)
             }),
         },

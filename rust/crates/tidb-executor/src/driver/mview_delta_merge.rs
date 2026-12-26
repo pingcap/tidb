@@ -333,8 +333,8 @@ pub fn plan_mview_delta_merge(
             base: tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(&plan_ids, "MViewDeltaMerge", 0),
             go_operator: "MViewDeltaMerge".to_owned(),
             explain_info: Some(explain_info(build, full_update.is_some())),
-            select_plan: Some(Box::new(source)),
-            full_update_inner: full_update.as_ref().map(|lookup| Box::new(lookup.inner.clone())),
+            select_plan: Some(source),
+            full_update_inner: full_update.as_ref().map(|lookup| lookup.inner.clone()),
             ..Default::default()
         })),
         empty,
@@ -486,7 +486,7 @@ pub fn run_mview_delta_merge(
     let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root_plan) = &mut root else {
         unreachable!("an MViewDeltaMerge plan is a DML root")
     };
-    let physical = root_plan.select_plan.as_deref_mut().expect("the merge source");
+    let physical = root_plan.select_plan.as_mut().expect("the merge source");
     let source = super::physical_builder::build_dml_source(physical, catalog, ctx)?;
     let source_types = source.ret_field_types().to_vec();
     // Go `buildMViewDeltaMerge`.

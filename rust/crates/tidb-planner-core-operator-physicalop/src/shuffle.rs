@@ -127,7 +127,7 @@ pub struct PhysicalShuffleReceiverStub {
     /// Schema, statistics and ID; the receiver has no normal child executors.
     pub base: BasePhysicalPlan,
     /// Go DataSource, rendered below the receiver but built outside its worker.
-    pub data_source: Box<PhysicalPlan>,
+    pub data_source: PhysicalPlan,
     /// Go `Receiver`: executorBuilder sets the pointer before building each worker.
     pub receiver: tidb_goruntime::sync::Mutex<Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>>,
 }
@@ -197,7 +197,7 @@ pub fn install_receivers(
         tail.set_children(vec![PhysicalPlan::ShuffleReceiver(
             crate::PlanBox::new(PhysicalShuffleReceiverStub {
                 base,
-                data_source: Box::new(source),
+                data_source: source,
                 receiver: Default::default(),
             }),
         )]);

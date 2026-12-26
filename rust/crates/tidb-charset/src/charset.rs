@@ -68,13 +68,47 @@ impl From<&str> for CharsetName {
         if name.is_empty() {
             return Self::default();
         }
-        if let Some(charset) = Charset::from_name(name).filter(|charset| charset.name() == name) {
+        if let Some(charset) = exact_charset(name) {
             return charset.into();
         }
-        if let Some(collation) = Collation::from_name(name).filter(|collation| collation.name() == name) {
+        if let Some(collation) = exact_new_collation(name) {
             return collation.into();
         }
         Self(NameBacking::Shared(std::sync::Arc::new(name.into())))
+    }
+}
+
+impl From<&CharsetName> for CharsetName {
+    fn from(name: &CharsetName) -> Self {
+        name.clone()
+    }
+}
+
+impl From<&String> for CharsetName {
+    fn from(name: &String) -> Self {
+        Self::from(name.as_str())
+    }
+}
+
+impl CharsetName {
+    /// The supported charset this spells, as [`Charset::from_name`] finds it.
+    #[must_use]
+    pub fn charset(&self) -> Option<Charset> {
+        match &self.0 {
+            NameBacking::Charset(charset) => Some(*charset),
+            NameBacking::Empty => None,
+            NameBacking::Collation(_) | NameBacking::Shared(_) => Charset::from_name(self),
+        }
+    }
+
+    /// The collation this spells exactly, as [`exact_new_collation`] finds it.
+    #[must_use]
+    pub fn exact_collation(&self) -> Option<Collation> {
+        match &self.0 {
+            NameBacking::Collation(collation) => Some(*collation),
+            NameBacking::Charset(_) | NameBacking::Shared(_) => exact_new_collation(self),
+            NameBacking::Empty => None,
+        }
     }
 }
 
@@ -1243,6 +1277,20 @@ mod tests {
     }
 }
 
+
+/// The charset a spelling names, if it names one exactly.
+fn exact_charset(name: &str) -> Option<Charset> {
+    Some(match name {
+        "binary" => Charset::Binary,
+        "ascii" => Charset::Ascii,
+        "latin1" => Charset::Latin1,
+        "utf8" => Charset::Utf8,
+        "utf8mb4" => Charset::Utf8Mb4,
+        "gbk" => Charset::Gbk,
+        "gb18030" => Charset::Gb18030,
+        _ => return None,
+    })
+}
 
 /// Go `collate`'s exact name lookup under new collations: the collation a
 /// spelling names, if it names one exactly.

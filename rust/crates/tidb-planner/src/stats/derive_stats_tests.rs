@@ -67,7 +67,7 @@ fn stated_source(
     ndvs: &[(i64, f64)],
 ) -> LogicalPlan {
     let mut source = DataSource::new(base(allocator, "DataSource", Some(schema_of(ids))), 1, "t");
-    source.table_stats = Some(StatsInfo::new(row_count, ndvs.iter().copied()));
+    source.table_stats = Some(StatsInfo::new(row_count, ndvs.iter().copied()).into());
     LogicalPlan::DataSource(Box::new(source))
 }
 
@@ -143,7 +143,7 @@ fn attach_pseudo_collection(op: &mut DataSource) {
     }
     op.table_stats = Some(
         StatsInfo::new(rows, profile.col_ndvs().iter().map(|(id, ndv)| (*id, *ndv)))
-            .with_hist_coll(std::sync::Arc::new(coll)),
+            .with_hist_coll(std::sync::Arc::new(coll)).into(),
     );
 }
 
@@ -877,7 +877,7 @@ fn derive_stats_by_filter_uses_mlog_commit_ts_selectivity() {
         materialized_view_log: Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewLogInfo::default())),
         ..tidb_model::TableInfo::default()
     }));
-    source.table_stats = Some(StatsInfo::new(100.0, []));
+    source.table_stats = Some(StatsInfo::new(100.0, []).into());
     let bound = |name: &str, tso: u64| {
         tidb_expr::new_function_base(
             &tidb_exprctx::NoColumns,

@@ -22,7 +22,7 @@ use tidb_planner_property::MppPartitionType;
 use tidb_kv::store_type::StoreType;
 use tidb_planner_core_base::PlanError;
 use tidb_expr::expression::Expression;
-use tidb_planner_cardinality::derive_stats::StatsInfoScale;
+use tidb_planner_cardinality::derive_stats::{ScaleByExpectCnt, StatsInfoScale};
 use tidb_planner_core_operator_physicalop::task::*;
 
 // ---------------------------------------------------------------------------
@@ -119,19 +119,19 @@ pub fn attach_plan_2_task(mut plan: PhysicalPlan, mut task: Task) -> Task {
             root.set_plan(plan);
         }
         Task::Mpp(mpp) => {
-            let child = mpp.plan.take().map(|boxed| *boxed);
+            let child = mpp.plan.take().map(|boxed| boxed);
             plan.base_mut().set_children(child.into_iter().collect());
-            mpp.plan = Some(Box::new(plan));
+            mpp.plan = Some(plan);
         }
         Task::Cop(cop) => {
             if cop.index_plan_finished {
-                let child = cop.table_plan.take().map(|boxed| *boxed);
+                let child = cop.table_plan.take().map(|boxed| boxed);
                 plan.base_mut().set_children(child.into_iter().collect());
-                cop.table_plan = Some(Box::new(plan));
+                cop.table_plan = Some(plan);
             } else {
-                let child = cop.index_plan.take().map(|boxed| *boxed);
+                let child = cop.index_plan.take().map(|boxed| boxed);
                 plan.base_mut().set_children(child.into_iter().collect());
-                cop.index_plan = Some(Box::new(plan));
+                cop.index_plan = Some(plan);
             }
         }
     }
@@ -386,7 +386,7 @@ fn attach_hash_agg_to_mpp(
                     return Ok(Task::invalid_task());
                 };
                 if let Some(grouping_sets) = multi_distinct_grouping_sets {
-                    let child = mpp.plan.as_deref().ok_or_else(|| {
+                    let child = mpp.plan.as_ref().ok_or_else(|| {
                         PlanError::internal("scalar MPP aggregate has no child plan")
                     })?;
                     let Some(split) =
@@ -584,7 +584,7 @@ fn sink_into_index_look_up(
             Some(reader) => {
                 // Only a bare table scan admits the sink: a Selection on the
                 // table side must see every row.
-                let ts_stats = match reader.table_plan.as_deref() {
+                let ts_stats = match reader.table_plan.as_ref() {
                     Some(PhysicalPlan::TableScan(scan)) => scan.base.base.stats_info().cloned(),
                     _ => {
                         root.set_plan(plan);
@@ -597,7 +597,7 @@ fn sink_into_index_look_up(
                     count: limit.count,
                 });
                 let limit_rows = limit_stats.as_ref().map_or(0.0, |stats| stats.row_count());
-                if let Some(PhysicalPlan::TableScan(scan)) = reader.table_plan.as_deref_mut() {
+                if let Some(PhysicalPlan::TableScan(scan)) = reader.table_plan.as_mut() {
                     if ts_stats
                         .as_ref()
                         .is_some_and(|stats| stats.row_count() >= limit_rows)
@@ -675,7 +675,7 @@ fn sink_into_index_merge(
     };
     let sunk = if let Some(reader) = reader {
         if matches!(
-            reader.table_plan.as_deref(),
+            reader.table_plan.as_ref(),
             Some(PhysicalPlan::TableScan(_))
         ) {
             reader.pushed_limit = Some(tidb_planner_core_operator_physicalop::PushedDownLimit {
@@ -763,7 +763,7 @@ fn attach_limit_to_index_merge(
     if cop.root_task_conds.is_empty() {
         if cop.index_plan_finished && (cop.idx_merge_is_intersection || !cop.keep_order) {
             if let Some(table) = cop.table_plan.take() {
-                cop.table_plan = Some(Box::new(push_limit(*table)));
+                cop.table_plan = Some(push_limit(table));
             }
         } else if !cop.idx_merge_is_intersection && !cop.index_plan_finished {
             cop.idx_merge_part_plans = std::mem::take(&mut cop.idx_merge_part_plans)
@@ -833,7 +833,7 @@ fn attach_advisory_topn_to_index_merge(
     }
     cop.idx_merge_part_plans = partials;
     if let Some(table) = cop.table_plan.take() {
-        cop.table_plan = Some(Box::new(merge_partial_topn(topn, *table, allocator)));
+        cop.table_plan = Some(merge_partial_topn(topn, table, allocator));
     }
     let converted = Task::Cop(cop).into_root_task_in(allocator, evaluate)?;
     if !topn.partition_by.is_empty() {
@@ -903,7 +903,7 @@ fn push_limit_down_to_tidb_cop(
     // Walk to the leaf, remembering whether a Selection sits right above it.
     let mut selectivity_source: Option<f64> = None;
     let (scan_rows, desc) = {
-        let Some(table_plan) = cop.table_plan.as_deref() else {
+        let Some(table_plan) = cop.table_plan.as_ref() else {
             return Ok(Err(cop));
         };
         let mut node = table_plan;
@@ -957,7 +957,7 @@ fn push_limit_down_to_tidb_cop(
             }
         }
     }
-    let mut table_plan = *cop.table_plan.take().expect("the table plan was checked above");
+    let mut table_plan = cop.table_plan.take().expect("the table plan was checked above");
     mark_scan(&mut table_plan, desc);
     let new_count = topn.offset.wrapping_add(topn.count);
     let child_profile = table_plan.stats_info().cloned();
@@ -973,9 +973,9 @@ fn push_limit_down_to_tidb_cop(
     // statistics to the pushed row count, then the scan's back up by the
     // selection's selectivity.
     let scaled = table_plan
-        .stats_info()
+        .stats_shared()
         .map(|stats| stats.scale_by_expect_cnt(new_count as f64, skew_ratio));
-    table_plan.base_mut().base.set_stats(scaled);
+    table_plan.base_mut().base.set_stats_shared(scaled);
     if let Some(selectivity) = selectivity_source.filter(|s| *s > 0.0 && *s < 1.0) {
         let scaled_row_count = table_plan
             .stats_info()
@@ -985,9 +985,9 @@ fn push_limit_down_to_tidb_cop(
             match plan {
                 PhysicalPlan::TableScan(_) => {
                     let scaled = plan
-                        .stats_info()
+                        .stats_shared()
                         .map(|stats| stats.scale_by_expect_cnt(expect, skew_ratio));
-                    plan.base_mut().base.set_stats(scaled);
+                    plan.base_mut().base.set_stats_shared(scaled);
                 }
                 other => {
                     if let Some(child) = other.base_mut().children_mut().first_mut() {
@@ -999,14 +999,14 @@ fn push_limit_down_to_tidb_cop(
         rescale_scan(&mut table_plan, scaled_row_count, skew_ratio);
     }
     base.set_children(vec![table_plan]);
-    cop.table_plan = Some(Box::new(PhysicalPlan::Limit(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalLimit {
+    cop.table_plan = Some(PhysicalPlan::Limit(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalLimit {
         base,
         partition_by: Vec::new(),
         offset: 0,
         count: new_count,
         prefix_col: None,
         prefix_len: 0,
-    }))));
+    })));
     let root = Task::Cop(cop).into_root_task_in(allocator, evaluate)?;
     Ok(Ok(attach_plan_2_task(PhysicalPlan::TopN(tidb_planner_core_operator_physicalop::PlanBox::new(topn.clone())), root)))
 }
@@ -1075,8 +1075,8 @@ fn attach_agg_over_cop(
                 cop.index_join_info.is_some(),
                 Some(&table_plan),
             );
-            partial.base_mut().set_children(vec![*table_plan]);
-            cop.table_plan = Some(Box::new(partial));
+            partial.base_mut().set_children(vec![table_plan]);
+            cop.table_plan = Some(partial);
             // Go: the pushed agg's schema replaces the extra projection a
             // double read would otherwise re-add above the reader.
             cop.need_extra_proj = false;
@@ -1086,8 +1086,8 @@ fn attach_agg_over_cop(
                 cop.index_join_info.is_some(),
                 Some(&index_plan),
             );
-            partial.base_mut().set_children(vec![*index_plan]);
-            cop.index_plan = Some(Box::new(partial));
+            partial.base_mut().set_children(vec![index_plan]);
+            cop.index_plan = Some(partial);
         } else {
             return Err(PlanError::internal(
                 "an aggregate cop push over a task with neither half",
@@ -1661,7 +1661,7 @@ pub(crate) fn attach2_task_in(
                         None,
                     );
                     if !cop.index_plan_finished
-                        && !can_push_to_index_plan(cop.index_plan.as_deref(), &columns)
+                        && !can_push_to_index_plan(cop.index_plan.as_ref(), &columns)
                     {
                         cop.finish_index_plan();
                     }
@@ -1760,7 +1760,7 @@ pub(crate) fn attach2_task_in(
                     let new_count = limit.offset.wrapping_add(limit.count);
                     let stats = mpp
                         .plan
-                        .as_deref()
+                        .as_ref()
                         .and_then(PhysicalPlan::stats_info)
                         .map(|profile| profile.derive_limit_stats(new_count as f64));
                     let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
@@ -1770,7 +1770,7 @@ pub(crate) fn attach2_task_in(
                     );
                     base.base.set_stats(stats);
                     base.base
-                        .set_schema(mpp.plan.as_deref().and_then(PhysicalPlan::schema).cloned());
+                        .set_schema(mpp.plan.as_ref().and_then(PhysicalPlan::schema).cloned());
                     let pushed = PhysicalPlan::Limit(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalLimit {
                         base,
                         partition_by: limit.partition_by.clone(),
@@ -1857,7 +1857,7 @@ pub(crate) fn attach2_task_in(
                     let Some(child) = mpp.plan.take() else {
                         return Ok(Task::invalid_task());
                     };
-                    child_plans.push(*child);
+                    child_plans.push(child);
                 }
                 if child_plans.is_empty() {
                     return Ok(Task::invalid_task());
@@ -1973,7 +1973,7 @@ pub(crate) fn attach2_task_in(
                 let Some(child) = mpp.plan.take() else {
                     return Ok(Task::invalid_task());
                 };
-                child_plans.push(*child);
+                child_plans.push(child);
                 warnings.push(mpp.warnings);
             }
             let mut sequence = plan;
@@ -2042,8 +2042,8 @@ pub(crate) fn attach2_task_in(
                         );
                         base.base.set_stats(stats);
                         base.base.set_schema_shared(child.schema_shared().cloned());
-                        base.set_children(vec![*child]);
-                        cop.index_plan = Some(Box::new(PhysicalPlan::Limit(
+                        base.set_children(vec![child]);
+                        cop.index_plan = Some(PhysicalPlan::Limit(
                             tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalLimit {
                                 base,
                                 partition_by: Vec::new(),
@@ -2052,7 +2052,7 @@ pub(crate) fn attach2_task_in(
                                 prefix_col: Some(prefix_col.unique_id),
                                 prefix_len: match_result.prefix_len,
                             }),
-                        )));
+                        ));
                     }
 
                     let converted = Task::Cop(cop).into_root_task_in(allocator, evaluate)?;
@@ -2097,7 +2097,7 @@ pub(crate) fn attach2_task_in(
                             }
                         }
                         if !cop.index_plan_finished
-                            && !can_push_to_index_plan(cop.index_plan.as_deref(), &columns)
+                            && !can_push_to_index_plan(cop.index_plan.as_ref(), &columns)
                         {
                             cop.finish_index_plan();
                         }
@@ -2109,7 +2109,7 @@ pub(crate) fn attach2_task_in(
                             return Ok(attach_plan_2_task(plan, converted));
                         }
                         if cop.index_plan_finished
-                            && cop.table_plan.as_deref().is_some_and(|table| contains_virtual_column_in_plan(&by_exprs, table))
+                            && cop.table_plan.as_ref().is_some_and(|table| contains_virtual_column_in_plan(&by_exprs, table))
                         {
                             // Keep TopN at root when it would be pushed to the
                             // table/probe side of an IndexLookUp on a virtual
@@ -2127,9 +2127,9 @@ pub(crate) fn attach2_task_in(
                         if let Some((projection, pushed, global)) = heavy_topn_split(
                             topn,
                             if cop.index_plan_finished {
-                                cop.table_plan.as_deref_mut()
+                                cop.table_plan.as_mut()
                             } else {
-                                cop.index_plan.as_deref_mut()
+                                cop.index_plan.as_mut()
                             }
                             .expect("cop plan was checked above"),
                             store_type,
@@ -2197,14 +2197,14 @@ pub(crate) fn attach2_task_in(
                         && tidb_expr::infer_pushdown::can_exprs_push_down_reporting(&by_exprs, tidb_kv::store_type::StoreType::TiFlash, blacklist, &tidb_planner_core_operator_physicalop::enforce::push_down_reporter(session))
                         && !contains_virtual_column_in_plan(
                             &by_exprs,
-                            mpp.plan.as_deref().ok_or_else(|| {
+                            mpp.plan.as_ref().ok_or_else(|| {
                                 PlanError::internal("MPP TopN attachment received an empty task")
                             })?,
                         );
                     if pushable {
                         if let Some((projection, pushed, global)) = heavy_topn_split(
                             topn,
-                            mpp.plan.as_deref_mut().ok_or_else(|| {
+                            mpp.plan.as_mut().ok_or_else(|| {
                                 PlanError::internal("MPP TopN attachment received an empty task")
                             })?,
                             StoreType::TiFlash,
@@ -2231,7 +2231,7 @@ pub(crate) fn attach2_task_in(
                         let new_count = topn.offset.wrapping_add(topn.count);
                         let stats = mpp
                             .plan
-                            .as_deref()
+                            .as_ref()
                             .and_then(PhysicalPlan::stats_info)
                             .map(|profile| profile.derive_limit_stats(new_count as f64));
                         let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
@@ -2243,7 +2243,7 @@ pub(crate) fn attach2_task_in(
                         // Go `PhysicalTopN{...}.Init(..., p.GetChildReqProps(0))`.
                         base.set_children_req_props(vec![topn.base.child_req_prop(0).cloned()]);
                         base.base.set_schema(
-                            mpp.plan.as_deref().and_then(PhysicalPlan::schema).cloned(),
+                            mpp.plan.as_ref().and_then(PhysicalPlan::schema).cloned(),
                         );
                         let pushed = PhysicalPlan::TopN(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTopN {
                             base,
@@ -2611,7 +2611,7 @@ mod attach_tests {
         let Some(PhysicalPlan::TableReader(reader)) = root_limit.base.children().first() else {
             panic!("root Limit reads through a TableReader");
         };
-        let Some(PhysicalPlan::ExchangeSender(sender)) = reader.table_plan.as_deref() else {
+        let Some(PhysicalPlan::ExchangeSender(sender)) = reader.table_plan.as_ref() else {
             panic!("the MPP reader owns the pass-through sender");
         };
         let Some(PhysicalPlan::Limit(pushed_limit)) = sender.base.children().first() else {
@@ -2649,7 +2649,7 @@ mod attach_tests {
         let Some(PhysicalPlan::TableReader(reader)) = root_topn.base.children().first() else {
             panic!("root TopN reads through a TableReader");
         };
-        let Some(PhysicalPlan::ExchangeSender(sender)) = reader.table_plan.as_deref() else {
+        let Some(PhysicalPlan::ExchangeSender(sender)) = reader.table_plan.as_ref() else {
             panic!("the MPP reader owns the pass-through sender");
         };
         let Some(PhysicalPlan::TopN(pushed_topn)) = sender.base.children().first() else {
@@ -2733,7 +2733,7 @@ mod attach_tests {
         let Some(PhysicalPlan::TableReader(reader)) = global.base.children().first() else {
             panic!("global TopN reads through a TableReader");
         };
-        let Some(PhysicalPlan::ExchangeSender(sender)) = reader.table_plan.as_deref() else {
+        let Some(PhysicalPlan::ExchangeSender(sender)) = reader.table_plan.as_ref() else {
             panic!("the MPP reader owns the pass-through sender");
         };
         let Some(PhysicalPlan::TopN(pushed)) = sender.base.children().first() else {
@@ -3712,7 +3712,7 @@ mod attach_tests {
             ..PhysicalSelection::default()
         }));
         let cop = Task::Cop(Box::new(CopTask {
-            table_plan: Some(Box::new(scan)),
+            table_plan: Some(scan),
             index_plan_finished: true,
             ..CopTask::default()
         }));
@@ -3749,7 +3749,7 @@ mod attach_tests {
                         }));
                     }
                     let cop = CopTask {
-                        table_plan: Some(Box::new(table)),
+                        table_plan: Some(table),
                         index_plan_finished: filtered,
                         keep_order,
                         idx_merge_part_plans: vec![scan(), scan()],
@@ -3788,7 +3788,7 @@ mod attach_tests {
                         }
                     }
                     assert_eq!(
-                        matches!(reader.table_plan.as_deref(), Some(PhysicalPlan::Limit(_))),
+                        matches!(reader.table_plan.as_ref(), Some(PhysicalPlan::Limit(_))),
                         filtered && (intersection || !keep_order)
                     );
                 }
@@ -3815,7 +3815,7 @@ mod attach_tests {
         };
         for root_filter in [false, true] {
             let mut cop = CopTask {
-                table_plan: Some(Box::new(scan())),
+                table_plan: Some(scan()),
                 idx_merge_part_plans: vec![scan(), scan()],
                 ..Default::default()
             };
@@ -3876,7 +3876,7 @@ mod attach_tests {
             }))
         };
         let task = CopTask {
-            table_plan: Some(Box::new(scan(3, 5.0))),
+            table_plan: Some(scan(3, 5.0)),
             index_plan_finished: true,
             keep_order: true,
             idx_merge_part_plans: vec![scan(1, 3.0), scan(2, 2.0)],
@@ -3990,12 +3990,12 @@ mod task_tests {
             tidb_planner_property::stats_info::loaded_hist_coll_for_test(false, 100, 0, [(1, std::sync::Arc::unwrap_or_clone(histogram))], []),
         )));
         let mpp = Task::Mpp(Box::new(MppTask {
-            plan: Some(Box::new(plan.clone())),
+            plan: Some(plan.clone()),
             root_task_conds: vec![condition.clone()],
             ..Default::default()
         }));
         let task = Task::Cop(Box::new(CopTask {
-            table_plan: Some(Box::new(plan)),
+            table_plan: Some(plan),
             root_task_conds: vec![condition],
             ..Default::default()
         }));
@@ -4094,7 +4094,7 @@ mod task_tests {
         };
         assert_eq!(reader.store_type, StoreType::TiFlash);
         assert_eq!(reader.read_req_type, ReadReqType::Mpp);
-        let Some(PhysicalPlan::ExchangeSender(sender)) = reader.table_plan.as_deref() else {
+        let Some(PhysicalPlan::ExchangeSender(sender)) = reader.table_plan.as_ref() else {
             panic!("the table reader must own the pass-through sender");
         };
         assert_eq!(
@@ -4246,18 +4246,18 @@ mod task_tests {
             tidb_expr::schema::Schema::new(vec![column_with_id(2), column_with_id(1)]);
 
         let simple = Task::Cop(Box::new(CopTask {
-            index_plan: Some(Box::new(scan_with_schema(
+            index_plan: Some(scan_with_schema(
                 &allocator,
                 "IndexScan",
                 index_schema.clone(),
                 1_000.0,
-            ))),
-            table_plan: Some(Box::new(scan_with_schema(
+            )),
+            table_plan: Some(scan_with_schema(
                 &allocator,
                 "TableScan",
                 table_schema.clone(),
                 1_000.0,
-            ))),
+            )),
             index_lookup_push_down_by: tidb_planner_util::path::IndexLookUpPushDownByType::Hint,
             ..CopTask::default()
         }))
@@ -4274,18 +4274,18 @@ mod task_tests {
         check(&cloned, false);
 
         let common_handle = Task::Cop(Box::new(CopTask {
-            index_plan: Some(Box::new(scan_with_schema(
+            index_plan: Some(scan_with_schema(
                 &allocator,
                 "IndexScan",
                 index_schema.clone(),
                 1_000.0,
-            ))),
-            table_plan: Some(Box::new(scan_with_schema(
+            )),
+            table_plan: Some(scan_with_schema(
                 &allocator,
                 "TableScan",
                 table_schema.clone(),
                 1_000.0,
-            ))),
+            )),
             common_handle_cols: vec![column_with_id(1), column_with_id(2)],
             index_lookup_push_down_by: tidb_planner_util::path::IndexLookUpPushDownByType::Hint,
             ..CopTask::default()
@@ -4341,8 +4341,8 @@ mod task_tests {
             ..tidb_planner_core_operator_physicalop::PhysicalLimit::default()
         }));
         let complex = Task::Cop(Box::new(CopTask {
-            index_plan: Some(Box::new(limit)),
-            table_plan: Some(Box::new(table_scan)),
+            index_plan: Some(limit),
+            table_plan: Some(table_scan),
             index_lookup_push_down_by: tidb_planner_util::path::IndexLookUpPushDownByType::Hint,
             ..CopTask::default()
         }))
@@ -4377,7 +4377,7 @@ mod task_tests {
             ..Default::default()
         }));
         let mut cop = CopTask {
-            table_plan: Some(Box::new(scan)),
+            table_plan: Some(scan),
             index_plan_finished: true,
             ..CopTask::default()
         };
@@ -4398,7 +4398,7 @@ mod task_tests {
         );
         assert!(
             matches!(
-                reader.table_plan.as_deref(),
+                reader.table_plan.as_ref(),
                 Some(PhysicalPlan::TableScan(_))
             ),
             "the pushed-down side hangs off TablePlan, not the child list"
@@ -4423,7 +4423,7 @@ mod task_tests {
         for is_topn in [false, true] {
             let allocator = PlanIdAllocator::new();
             let child = Task::Cop(Box::new(CopTask {
-                table_plan: Some(Box::new(table_scan_with_rows(100.0))),
+                table_plan: Some(table_scan_with_rows(100.0)),
                 index_plan_finished: true,
                 ..CopTask::default()
             }));
@@ -4459,7 +4459,7 @@ mod task_tests {
             let PhysicalPlan::TableReader(reader) = &root.children()[0] else {
                 panic!("expected table reader");
             };
-            assert_eq!(bound(reader.table_plan.as_deref().unwrap()), (0, 7));
+            assert_eq!(bound(reader.table_plan.as_ref().unwrap()), (0, 7));
         }
     }
 
@@ -4469,18 +4469,18 @@ mod task_tests {
             let allocator = PlanIdAllocator::new();
             let schema = tidb_expr::schema::Schema::new(vec![column_with_id(1)]);
             let cop = Task::Cop(Box::new(CopTask {
-                index_plan: Some(Box::new(scan_with_schema(
+                index_plan: Some(scan_with_schema(
                     &allocator,
                     "IndexScan",
                     schema.clone(),
                     100.0,
-                ))),
-                table_plan: Some(Box::new(scan_with_schema(
+                )),
+                table_plan: Some(scan_with_schema(
                     &allocator,
                     "TableScan",
                     schema.clone(),
                     100.0,
-                ))),
+                )),
                 partial_order_match_result: Some(
                     tidb_planner_property::PartialOrderMatchResult {
                         matched: true,
@@ -4523,7 +4523,7 @@ mod task_tests {
             else {
                 panic!("the cop task converts to an index lookup reader");
             };
-            let Some(PhysicalPlan::Limit(limit)) = reader.index_plan.as_deref() else {
+            let Some(PhysicalPlan::Limit(limit)) = reader.index_plan.as_ref() else {
                 panic!("the prefix limit is pushed to the index plan");
             };
             assert_eq!((limit.offset, limit.count), (0, 5));
@@ -4545,8 +4545,8 @@ mod task_tests {
         // Limit operator survives — and the reader plus its bare table scan
         // adopt the limit's stats.
         let double = Task::Cop(Box::new(CopTask {
-            index_plan: Some(Box::new(dual_with_rows(100.0))),
-            table_plan: Some(Box::new(table_scan_with_rows(100.0))),
+            index_plan: Some(dual_with_rows(100.0)),
+            table_plan: Some(table_scan_with_rows(100.0)),
             keep_order: true,
             ..CopTask::default()
         }));
@@ -4574,7 +4574,7 @@ mod task_tests {
         assert!(
             (reader.base.base.stats_info().expect("stats").row_count() - 5.0).abs() < f64::EPSILON
         );
-        let Some(PhysicalPlan::TableScan(scan)) = reader.table_plan.as_deref() else {
+        let Some(PhysicalPlan::TableScan(scan)) = reader.table_plan.as_ref() else {
             panic!("the bare table side");
         };
         assert!(
@@ -4592,24 +4592,24 @@ mod task_tests {
             let origin = Schema::new(vec![column_with_id(11)]);
             let expanded = Schema::new(vec![column_with_id(11), column_with_id(12)]);
             let mut cop = CopTask {
-                table_plan: Some(Box::new(scan_with_schema(
+                table_plan: Some(scan_with_schema(
                     &allocator,
                     "TableScan",
                     expanded.clone(),
                     20.0,
-                ))),
+                )),
                 need_extra_proj: true,
                 origin_schema: Some(origin),
                 root_task_conds: vec![Expression::Column(column_with_id(11))],
                 ..Default::default()
             };
             if kind == "lookup" {
-                cop.index_plan = Some(Box::new(scan_with_schema(
+                cop.index_plan = Some(scan_with_schema(
                     &allocator,
                     "IndexScan",
                     expanded.clone(),
                     20.0,
-                )));
+                ));
             } else if kind == "merge" {
                 cop.idx_merge_part_plans.push(scan_with_schema(
                     &allocator,
@@ -4676,9 +4676,9 @@ mod task_tests {
                     }))
                 };
                 let cop = CopTask {
-                    table_plan: Some(Box::new(aggregate)),
+                    table_plan: Some(aggregate),
                     index_plan: double_read
-                        .then(|| Box::new(scan_with_schema(&allocator, "IndexScan", input, 20.0))),
+                        .then(|| scan_with_schema(&allocator, "IndexScan", input, 20.0)),
                     need_extra_proj: true,
                     origin_schema: Some(Schema::new(vec![column_with_id(11)])),
                     ..Default::default()
@@ -4701,12 +4701,12 @@ mod task_tests {
         let mut generated = column_with_id(12);
         generated.virtual_expr = Some(Box::new(Expression::Column(column_with_id(11))));
         let cop = CopTask {
-            table_plan: Some(Box::new(scan_with_schema(
+            table_plan: Some(scan_with_schema(
                 &allocator,
                 "TableScan",
                 Schema::new(vec![generated.clone()]),
                 20.0,
-            ))),
+            )),
             root_task_conds: vec![Expression::Column(generated)],
             ..Default::default()
         };
@@ -4736,7 +4736,7 @@ mod task_tests {
             FieldType::new(FieldTypeCode::LongLong),
         ));
         let task = Task::Cop(Box::new(CopTask {
-            index_plan: Some(Box::new(dual_with_rows(10.0))),
+            index_plan: Some(dual_with_rows(10.0)),
             root_task_conds: vec![cond],
             ..CopTask::default()
         }));
@@ -4804,7 +4804,7 @@ mod task_tests {
             ).unwrap()
         };
         let task = Task::Cop(Box::new(CopTask {
-            table_plan: Some(Box::new(scan)),
+            table_plan: Some(scan),
             root_task_conds: vec![compare("gt", 10), compare("lt", 1)],
             ..CopTask::default()
         }));
@@ -4835,26 +4835,26 @@ mod task_tests {
             let conditions = vec![Expression::Column(column_with_id(1))];
             let tasks = [
                 Task::Cop(Box::new(CopTask {
-                    table_plan: Some(Box::new(scan.clone())),
+                    table_plan: Some(scan.clone()),
                     root_task_conds: conditions.clone(),
                     stats_context: stats_context.clone(),
                     ..Default::default()
                 })),
                 Task::Cop(Box::new(CopTask {
-                    index_plan: Some(Box::new(scan.clone())),
+                    index_plan: Some(scan.clone()),
                     root_task_conds: conditions.clone(),
                     stats_context: stats_context.clone(),
                     ..Default::default()
                 })),
                 Task::Cop(Box::new(CopTask {
-                    table_plan: Some(Box::new(scan.clone())),
+                    table_plan: Some(scan.clone()),
                     idx_merge_part_plans: vec![scan.clone()],
                     root_task_conds: conditions.clone(),
                     stats_context: stats_context.clone(),
                     ..Default::default()
                 })),
                 Task::Cop(Box::new(CopTask {
-                    table_plan: Some(Box::new(scan.clone())),
+                    table_plan: Some(scan.clone()),
                     idx_merge_part_plans: vec![scan.clone(), scan.clone()],
                     idx_merge_is_intersection: true,
                     root_task_conds: conditions.clone(),
@@ -4862,7 +4862,7 @@ mod task_tests {
                     ..Default::default()
                 })),
                 Task::Mpp(Box::new(MppTask {
-                    plan: Some(Box::new(scan)),
+                    plan: Some(scan),
                     root_task_conds: conditions,
                     stats_context: stats_context.clone(),
                     ..Default::default()
@@ -4928,7 +4928,7 @@ mod task_tests {
                 table_stats.scale(input_rows / table_stats.row_count(), 1.0),
             ));
             let task = CopTask {
-                table_plan: Some(Box::new(scan)),
+                table_plan: Some(scan),
                 root_task_conds: conditions.clone(),
                 stats_context: TaskStatsContext {
                     tbl_col_hists: Some(Arc::new(tidb_planner_property::stats_info::TableColHists::from(table_stats.hist_coll().unwrap().as_ref().clone()))),
@@ -4982,7 +4982,7 @@ mod task_tests {
         // `BuildIndexLookUpTask`'s reader, schema and stats from the TABLE
         // side (`Init`, `physical_indexlookup_reader.go:205`).
         let task = Task::Cop(Box::new(CopTask {
-            index_plan: Some(Box::new(dual_with_rows(4.0))),
+            index_plan: Some(dual_with_rows(4.0)),
             ..CopTask::default()
         }));
         let converted = task
@@ -5006,8 +5006,8 @@ mod task_tests {
         );
 
         let double = Task::Cop(Box::new(CopTask {
-            index_plan: Some(Box::new(dual_with_rows(1.0))),
-            table_plan: Some(Box::new(dual_with_rows(3.0))),
+            index_plan: Some(dual_with_rows(1.0)),
+            table_plan: Some(dual_with_rows(3.0)),
             keep_order: true,
             ..CopTask::default()
         }));
@@ -5083,8 +5083,8 @@ mod task_tests {
     fn lookup_pushdown_is_applied_only_without_keep_order() {
         let build = |keep_order| {
             Task::Cop(Box::new(CopTask {
-                index_plan: Some(Box::new(dual_with_rows(1.0))),
-                table_plan: Some(Box::new(dual_with_rows(1.0))),
+                index_plan: Some(dual_with_rows(1.0)),
+                table_plan: Some(dual_with_rows(1.0)),
                 index_lookup_push_down_by: tidb_planner_util::path::IndexLookUpPushDownByType::Hint,
                 keep_order,
                 ..CopTask::default()
@@ -5123,8 +5123,8 @@ mod task_tests {
         // `CopTask.Count` (`task_base.go:455-461`): the index half before
         // FinishIndexPlan, the table half after.
         let mut task = CopTask {
-            index_plan: Some(Box::new(dual_with_rows(7.0))),
-            table_plan: Some(Box::new(dual_with_rows(99.0))),
+            index_plan: Some(dual_with_rows(7.0)),
+            table_plan: Some(dual_with_rows(99.0)),
             ..CopTask::default()
         };
         assert!((task.count() - 7.0).abs() < f64::EPSILON);
@@ -5323,7 +5323,7 @@ fn convert_mpp_join_partition_keys_if_need(
             });
         }
         let mut converted = task.copy();
-        converted.plan = Some(Box::new(PhysicalPlan::Projection(tidb_planner_core_operator_physicalop::PlanBox::new(projection))));
+        converted.plan = Some(PhysicalPlan::Projection(tidb_planner_core_operator_physicalop::PlanBox::new(projection)));
         converted.enforce_exchanger(
             &tidb_planner_property::PhysicalProperty {
                 task_tp: tidb_planner_property::TaskType::Mpp,
@@ -5554,7 +5554,7 @@ mod mpp_hash_key_tests {
         let mut base = BasePhysicalPlan::new(allocator, "TableFullScan", 0);
         base.base.set_schema(Some(Schema::new(cols.to_vec())));
         MppTask {
-            plan: Some(Box::new(PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableScan { base, ..PhysicalTableScan::default() })))),
+            plan: Some(PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableScan { base, ..PhysicalTableScan::default() }))),
             part_tp: MppPartitionType::Hash,
             hash_cols: keys,
             ..MppTask::default()

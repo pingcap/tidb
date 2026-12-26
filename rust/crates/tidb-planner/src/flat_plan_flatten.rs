@@ -403,7 +403,7 @@ impl<'a> FlatPhysicalPlan<'a> {
                 child_ctx.req_type = reader.read_req_type;
                 child_ctx.label = Empty;
                 child_ctx.is_last_child = true;
-                if let Some(child) = reader.table_plan.as_deref() {
+                if let Some(child) = reader.table_plan.as_ref() {
                     child_idxs.push(self.flatten_recursively(FlatOrigin::Plan(child), child_ctx, target));
                 }
             }
@@ -413,7 +413,7 @@ impl<'a> FlatPhysicalPlan<'a> {
                 child_ctx.store_type = StoreType::TiKv;
                 child_ctx.label = Empty;
                 child_ctx.is_last_child = true;
-                if let Some(child) = reader.index_plan.as_deref() {
+                if let Some(child) = reader.index_plan.as_ref() {
                     child_idxs.push(self.flatten_recursively(FlatOrigin::Plan(child), child_ctx, target));
                 }
             }
@@ -423,14 +423,14 @@ impl<'a> FlatPhysicalPlan<'a> {
                 child_ctx.store_type = StoreType::TiKv;
                 child_ctx.label = BuildSide;
                 child_ctx.is_last_child = false;
-                if let Some(child) = reader.index_plan.as_deref() {
+                if let Some(child) = reader.index_plan.as_ref() {
                     child_idxs.push(self.flatten_recursively(FlatOrigin::Plan(child), child_ctx.clone(), target));
                 }
                 child_ctx.label = ProbeSide;
                 child_ctx.is_last_child = true;
                 // The index lookup child signal.
                 child_ctx.is_inl_probe_child = true;
-                if let Some(child) = reader.table_plan.as_deref() {
+                if let Some(child) = reader.table_plan.as_ref() {
                     child_idxs.push(self.flatten_recursively(FlatOrigin::Plan(child), child_ctx, target));
                 }
             }
@@ -444,7 +444,7 @@ impl<'a> FlatPhysicalPlan<'a> {
                     child_ctx.is_last_child = !has_probe && i == reader.partial_plans_raw.len() - 1;
                     child_idxs.push(self.flatten_recursively(FlatOrigin::Plan(child), child_ctx.clone(), target));
                 }
-                if let Some(child) = reader.table_plan.as_deref() {
+                if let Some(child) = reader.table_plan.as_ref() {
                     child_ctx.label = ProbeSide;
                     child_ctx.is_last_child = true;
                     // The index merge child signal.
@@ -475,11 +475,11 @@ impl<'a> FlatPhysicalPlan<'a> {
                 // inner source (MViewDeltaMerge) or foreign-key children;
                 // the checks precede the cascades, sorted by table id.
                 let no_triggers = root.fk_triggers.is_empty();
-                if let Some(child) = root.select_plan.as_deref() {
+                if let Some(child) = root.select_plan.as_ref() {
                     child_ctx.is_last_child = root.full_update_inner.is_none() && no_triggers;
                     child_idxs.push(self.flatten_recursively(FlatOrigin::Plan(child), child_ctx.clone(), target));
                 }
-                if let Some(child) = root.full_update_inner.as_deref() {
+                if let Some(child) = root.full_update_inner.as_ref() {
                     child_ctx.is_last_child = no_triggers;
                     child_idxs.push(self.flatten_recursively(FlatOrigin::Plan(child), child_ctx.clone(), target));
                 }
@@ -512,7 +512,7 @@ impl<'a> FlatPhysicalPlan<'a> {
             is_inl_probe_child: false,
         };
         let mut child_idxs = vec![self.flatten_recursively(FlatOrigin::Plan(&cte.seed_plan), child_info.clone(), target)];
-        if let Some(recursive) = cte.recur_plan.as_deref() {
+        if let Some(recursive) = cte.recur_plan.as_ref() {
             child_info.label = FlatOperatorLabel::RecursivePart;
             child_info.is_last_child = true;
             child_idxs.push(self.flatten_recursively(FlatOrigin::Plan(recursive), child_info, target));

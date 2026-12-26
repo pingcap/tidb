@@ -140,7 +140,7 @@ fn node_at<'p>(mut plan: &'p mut PhysicalPlan, path: &[usize]) -> &'p mut Physic
             };
             reader
                 .table_plan
-                .as_deref_mut()
+                .as_mut()
                 .expect("a recorded table plan exists")
         } else {
             &mut plan.base_mut().children_mut()[step]
@@ -169,7 +169,7 @@ impl Walk<'_> {
     /// Go `setupFineGrainedShuffle`.
     fn setup(&mut self, plan: &PhysicalPlan, path: &mut Vec<usize>) {
         if let PhysicalPlan::TableReader(reader) = plan {
-            if let Some(table_plan @ PhysicalPlan::ExchangeSender(_)) = reader.table_plan.as_deref() {
+            if let Some(table_plan @ PhysicalPlan::ExchangeSender(_)) = reader.table_plan.as_ref() {
                 let mut helper = Helper::new(ShuffleTarget::Unknown);
                 path.push(TABLE_PLAN);
                 self.setup_internal(table_plan, &mut helper, path);
@@ -465,7 +465,7 @@ mod tests {
         }));
         PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableReader {
             base: node(8, "TableReader", Vec::new()),
-            table_plan: Some(Box::new(pass_through)),
+            table_plan: Some(pass_through),
             ..Default::default()
         }))
     }
@@ -476,7 +476,7 @@ mod tests {
             unreachable!("the test plan is a reader");
         };
         let mut counts = Vec::new();
-        let mut current = reader.table_plan.as_deref();
+        let mut current = reader.table_plan.as_ref();
         while let Some(plan) = current {
             counts.push((plan.tp().to_owned(), plan.base().tiflash_fine_grained_shuffle_stream_count));
             current = plan.children().first();

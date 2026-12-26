@@ -180,7 +180,7 @@ impl IndexReaderExecutor {
     ) -> Result<Option<Self>, ExecError> {
         let index_plan = v
             .index_plan
-            .as_deref()
+            .as_ref()
             .ok_or_else(|| ExecError::Internal("the index reader has no plan".into()))?;
         let plans = tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(index_plan);
         let PhysicalPlan::IndexScan(scan) = plans[0] else {

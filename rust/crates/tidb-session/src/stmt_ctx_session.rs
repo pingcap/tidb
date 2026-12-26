@@ -255,7 +255,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &self.vars.rng
     }
 
-    fn builtin_function_usage_inc_fn(&self) -> Arc<dyn Fn(&str) + Send + Sync> {
+    fn builtin_function_usage_inc_fn(&self) -> Arc<dyn Fn(&'static str) + Send + Sync> {
         Arc::clone(self.statement_handles.builtin_function_usage_inc.get_or_init(|| {
             let usage = self.builtin_function_usage_cell();
             Arc::new(move |scalar_func_sig_name| {

@@ -738,18 +738,18 @@ fn prepare_task_dot(plan: &PhysicalPlan, is_child_of_inl: bool, task_tp: &str, b
         let first = cop_tasks.len();
         match current {
             PhysicalPlan::TableReader(reader) => {
-                cop_tasks.extend(reader.table_plan.as_deref().map(|plan| (plan, false)));
+                cop_tasks.extend(reader.table_plan.as_ref().map(|plan| (plan, false)));
             }
             PhysicalPlan::IndexReader(reader) => {
-                cop_tasks.extend(reader.index_plan.as_deref().map(|plan| (plan, false)));
+                cop_tasks.extend(reader.index_plan.as_ref().map(|plan| (plan, false)));
             }
             PhysicalPlan::IndexLookUpReader(reader) => {
-                cop_tasks.extend(reader.table_plan.as_deref().map(|plan| (plan, true)));
-                cop_tasks.extend(reader.index_plan.as_deref().map(|plan| (plan, false)));
+                cop_tasks.extend(reader.table_plan.as_ref().map(|plan| (plan, true)));
+                cop_tasks.extend(reader.index_plan.as_ref().map(|plan| (plan, false)));
             }
             PhysicalPlan::IndexMergeReader(reader) => {
                 cop_tasks.extend(reader.partial_plans_raw.iter().map(|plan| (plan, false)));
-                cop_tasks.extend(reader.table_plan.as_deref().map(|plan| (plan, true)));
+                cop_tasks.extend(reader.table_plan.as_ref().map(|plan| (plan, true)));
             }
             _ => {}
         }
@@ -868,7 +868,7 @@ pub fn explain_import_into(
     format: ExplainFormat,
 ) -> Result<SelectMeta, DriverError> {
     let select_plan = import.select_plan.as_deref().map(|select| match select {
-        tidb_planner::common_plans::Plan::Physical(select) => Box::new(select.deep_clone()),
+        tidb_planner::common_plans::Plan::Physical(select) => select.deep_clone(),
         _ => unreachable!("the SELECT of an import is optimized"),
     });
     let mut physical = PhysicalPlan::Dml(tidb_planner_core_operator_physicalop::PlanBox::new(
@@ -1163,7 +1163,7 @@ pub fn explain_insert_stmt(
     tidb_planner::privilege_check::check_table_mode_check_tables(&planned.table_mode_check_tables)?;
     // The source's own width: Go appends ON DUPLICATE fields past it.
     let select_width = match &physical {
-        PhysicalPlan::Dml(root) => root.select_plan.as_deref().and_then(|select| {
+        PhysicalPlan::Dml(root) => root.select_plan.as_ref().and_then(|select| {
             root.insert_select
                 .as_ref()
                 .and_then(|output| output.actual_col_len)

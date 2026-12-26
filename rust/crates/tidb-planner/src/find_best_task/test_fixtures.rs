@@ -25,7 +25,7 @@ pub(crate) fn derive_paths(source: DataSource) -> DataSource {
 /// parameter values.
 pub(crate) fn derive_paths_in(mut source: DataSource, eval_context: &dyn tidb_exprctx::Columns) -> DataSource {
     if source.table_stats.is_none() {
-        source.table_stats = source.base.base.stats_info().cloned();
+        source.table_stats = source.base.base.stats_shared().cloned();
     }
     if source.all_conds.is_empty() {
         source.all_conds = source.pushed_down_conds.clone();

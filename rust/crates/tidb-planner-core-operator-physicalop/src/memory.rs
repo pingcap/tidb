@@ -219,15 +219,15 @@ pub(super) fn go_node_memory_usage(node: &PhysicalPlan) -> i64 {
                 + SIZE_OF_UINT8 * 2
                 + SIZE_OF_BOOL
                 + part_info_memory_usage(op.plan_part_info.as_ref())
-                + optional_subtree_usage(op.table_plan.as_deref())
-                + mpp_scan_infos_usage(op.table_plan.as_deref())
+                + optional_subtree_usage(op.table_plan.as_ref())
+                + mpp_scan_infos_usage(op.table_plan.as_ref())
         }
         PhysicalPlan::IndexScan(op) => index_scan_usage(op),
         PhysicalPlan::IndexReader(op) => {
             op.base.go_schema_producer_memory_usage()
                 + part_info_memory_usage(op.plan_part_info.as_ref())
                 // Go computes `IndexPlan.MemoryUsage()` and drops the result.
-                + op.index_plan.as_deref().map_or(0, flat_usage)
+                + op.index_plan.as_ref().map_or(0, flat_usage)
                 + columns_memory_usage(&op.output_columns)
         }
         PhysicalPlan::IndexLookUpReader(op) => {
@@ -236,19 +236,19 @@ pub(super) fn go_node_memory_usage(node: &PhysicalPlan) -> i64 {
                 + part_info_memory_usage(op.plan_part_info.as_ref())
                 + SIZE_OF_UINT64
                 + SIZE_OF_INT * op.index_plans().1.len() as i64
-                + optional_subtree_usage(op.index_plan.as_deref())
-                + optional_subtree_usage(op.table_plan.as_deref())
+                + optional_subtree_usage(op.index_plan.as_ref())
+                + optional_subtree_usage(op.table_plan.as_ref())
                 + op.pushed_limit.map_or(0, |_| GO_PUSHED_DOWN_LIMIT_SIZE)
                 + columns_memory_usage(&op.common_handle_cols)
         }
         PhysicalPlan::IndexMergeReader(op) => {
             op.base.go_schema_producer_memory_usage()
                 + part_info_memory_usage(op.plan_part_info.as_ref())
-                + optional_subtree_usage(op.table_plan.as_deref())
+                + optional_subtree_usage(op.table_plan.as_ref())
                 // `PartialPlans`, the flattened chains.
                 + op.partial_plans_raw.iter().map(flat_usage).sum::<i64>()
                 // `TablePlans`, the flattened table chain.
-                + op.table_plan.as_deref().map_or(0, flat_usage)
+                + op.table_plan.as_ref().map_or(0, flat_usage)
                 // `PartialPlansRaw`.
                 + op.partial_plans_raw.iter().map(subtree_usage).sum::<i64>()
         }
@@ -360,7 +360,7 @@ pub(super) fn go_node_memory_usage(node: &PhysicalPlan) -> i64 {
         PhysicalPlan::CTE(op) => {
             op.base.go_schema_producer_memory_usage() + ci_str_memory_usage(&op.cte_as_name)
                 + subtree_usage(&op.seed_plan)
-                + optional_subtree_usage(op.recur_plan.as_deref())
+                + optional_subtree_usage(op.recur_plan.as_ref())
                 + op.cte.read().unwrap().memory_usage()
         }
         PhysicalPlan::CTEStorage(op) => {
@@ -386,7 +386,7 @@ pub(super) fn go_node_memory_usage(node: &PhysicalPlan) -> i64 {
                                 * std::mem::size_of::<usize>()) as i64
                     })
                     .sum::<i64>()
-                + optional_subtree_usage(root.select_plan.as_deref())
+                + optional_subtree_usage(root.select_plan.as_ref())
         }
         PhysicalPlan::ShuffleReceiver(receiver) => {
             receiver.base.go_schema_producer_memory_usage()
@@ -579,25 +579,25 @@ impl PhysicalPlan {
             }
             match node {
                 PhysicalPlan::TableReader(reader) => {
-                    if let Some(plan) = reader.table_plan.as_deref() {
+                    if let Some(plan) = reader.table_plan.as_ref() {
                         walk(plan, depth + 1, out);
                     }
                 }
                 PhysicalPlan::IndexReader(reader) => {
-                    if let Some(plan) = reader.index_plan.as_deref() {
+                    if let Some(plan) = reader.index_plan.as_ref() {
                         walk(plan, depth + 1, out);
                     }
                 }
                 PhysicalPlan::IndexLookUpReader(reader) => {
-                    if let Some(plan) = reader.index_plan.as_deref() {
+                    if let Some(plan) = reader.index_plan.as_ref() {
                         walk(plan, depth + 1, out);
                     }
-                    if let Some(plan) = reader.table_plan.as_deref() {
+                    if let Some(plan) = reader.table_plan.as_ref() {
                         walk(plan, depth + 1, out);
                     }
                 }
                 PhysicalPlan::IndexMergeReader(reader) => {
-                    if let Some(plan) = reader.table_plan.as_deref() {
+                    if let Some(plan) = reader.table_plan.as_ref() {
                         walk(plan, depth + 1, out);
                     }
                     for plan in &reader.partial_plans_raw {

@@ -344,8 +344,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let extra_handle_col = extra.map(|(_, column)| column);
         let common_handle_cols = common.map(|(_, cols)| cols).unwrap_or_default();
         let cop = CopTask {
-            index_plan: Some(Box::new(PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PlanBox::new(is)))),
-            table_plan: Some(Box::new(PhysicalPlan::TableScan(ts))),
+            index_plan: Some(PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PlanBox::new(is))),
+            table_plan: Some(PhysicalPlan::TableScan(ts)),
             extra_handle_col,
             common_handle_cols,
             ..CopTask::default()

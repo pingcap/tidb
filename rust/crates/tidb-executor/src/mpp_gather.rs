@@ -40,7 +40,7 @@ pub fn use_mpp_execution(ctx: &crate::StmtContext, tr: &PhysicalTableReader) -> 
     if !ctx.cost_session().mpp_allowed {
         return false;
     }
-    matches!(tr.table_plan.as_deref(), Some(PhysicalPlan::ExchangeSender(_)))
+    matches!(tr.table_plan.as_ref(), Some(PhysicalPlan::ExchangeSender(_)))
 }
 
 /// Go `collectPlanIDs`.
@@ -160,7 +160,7 @@ impl MppGather {
             })?;
         let original_plan = v
             .table_plan
-            .as_deref()
+            .as_ref()
             .cloned()
             .ok_or_else(|| ExecError::Internal("the MPP reader has no plan".into()))?;
         let has_virtual_col = meta

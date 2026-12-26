@@ -25,7 +25,7 @@ use tidb_planner_core_base::PlanIdAllocator;
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::grouping_sets::GroupingSets;
-use tidb_planner_cardinality::derive_stats::StatsInfoScale;
+use tidb_planner_cardinality::derive_stats::ScaleByExpectCnt;
 
 /// Go `PhysicalExpand`.
 #[derive(Clone, Debug, Default)]
@@ -90,11 +90,11 @@ fn candidate(
     let mut base =
         BasePhysicalPlan::new(allocator, "Expand", expand.base.base.query_block_offset());
     base.base.set_schema_shared(expand.base.base.schema_shared().cloned());
-    base.base.set_stats(
+    base.base.set_stats_shared(
         expand
             .base
             .base
-            .stats_info()
+            .stats_shared()
             .map(|s| s.scale_by_expect_cnt(prop.expected_cnt, skew_ratio)),
     );
     let mut child_prop = prop.clone_essential_fields();

@@ -614,7 +614,7 @@ pub(crate) fn calc_total_selectivity_for_mv_idx_path(
     partials: &[tidb_planner_util::path::SharedAccessPath],
     is_intersection: bool,
 ) -> f64 {
-    let stats = ds.table_stats.as_ref();
+    let stats = ds.table_stats.as_deref();
     let table_rows = stats.map_or(0.0, |stats| stats.row_count());
     let hist_coll = stats.and_then(|stats| stats.hist_coll());
     let index_entries = |path: &AccessPath| {
@@ -655,7 +655,7 @@ fn build_partial_path_up_for_mv_index(
     is_intersection: bool,
     table_filters: Vec<Expression>,
 ) -> AccessPath {
-    let realtime_count = ds.table_stats.as_ref().map_or(0.0, |stats| stats.row_count());
+    let realtime_count = ds.table_stats.as_deref().map_or(0.0, |stats| stats.row_count());
     let count_after_access =
         realtime_count * calc_total_selectivity_for_mv_idx_path(ds, &partials, is_intersection);
     AccessPath {
@@ -893,7 +893,7 @@ fn generate_mv_index_merge_partial_paths_for_and(
         }
         all_hash_codes.sort();
         let key = all_hash_codes.concat();
-        let count_after_access = ds.table_stats.as_ref().map_or(0.0, |stats| stats.row_count())
+        let count_after_access = ds.table_stats.as_deref().map_or(0.0, |stats| stats.row_count())
             * calc_total_selectivity_for_mv_idx_path(ds, &paths_for_index, true);
         let replace = by_access_filters
             .get(&key)

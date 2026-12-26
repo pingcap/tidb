@@ -1076,8 +1076,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             }
             if let Some(separator) = separator {
                 let mut field_type = FieldType::parser(FieldTypeCode::VarString);
-                field_type.set_charset_name(separator.charset.clone());
-                field_type.set_collation_name(separator.collation.clone());
+                field_type.set_charset_name(separator.charset.as_str());
+                field_type.set_collation_name(separator.collation.as_str());
                 built_args.push(Expression::Constant(tidb_expr::constant::Constant::new(
                     tidb_datatype::Datum::new_string_datum(separator.value.as_bytes()),
                     field_type,

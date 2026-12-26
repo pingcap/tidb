@@ -89,7 +89,7 @@ fn logical_range_derivation_uses_current_statement_parameters() {
             );
             coll.pseudo = true;
             std::sync::Arc::new(coll)
-        })),
+        }).into()),
         pushed_down_conds: vec![bound("ge", 0), bound("le", 1)].into(),
         ..Default::default()
     };
@@ -195,7 +195,7 @@ fn analyzed_derivation_evaluates_parameters_like_literal_predicates() {
     let estimate = |predicates| {
         let mut source = tidb_planner_core_operator_logicalop::data_source::DataSource {
             table_columns: std::sync::Arc::new(columns.to_vec()),
-            table_stats: Some(profile.clone()),
+            table_stats: Some(profile.clone().into()),
             pushed_down_conds: predicates,
             ..Default::default()
         };

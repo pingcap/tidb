@@ -172,7 +172,7 @@ impl ColumnResolver for ScopeResolver<'_> {
         self.scope.constant_context.as_ref()?.user_vars()
     }
 
-    fn builtin_function_usage_inc(&self, scalar_func_sig_name: &str) {
+    fn builtin_function_usage_inc(&self, scalar_func_sig_name: &'static str) {
         if let Some(context) = &self.scope.constant_context {
             tidb_exprctx::Columns::builtin_function_usage_inc(context, scalar_func_sig_name);
         }

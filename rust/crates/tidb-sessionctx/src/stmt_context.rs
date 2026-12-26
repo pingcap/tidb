@@ -1772,7 +1772,7 @@ pub struct StmtSessionHandles {
     pub rand_session: Option<Arc<MysqlRng>>,
     /// Go `session.BuiltinFunctionUsageInc`, lent by the session that owns
     /// the counts. `None` is a context with no session behind it.
-    pub builtin_function_usage_inc: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    pub builtin_function_usage_inc: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
     /// Go `StatementContext.LastInsertID`/`LastInsertIDSet`: the id this
     /// statement publishes as `LAST_INSERT_ID()`.
     ///
@@ -9516,7 +9516,7 @@ impl Columns for StmtContext {
         self.user_vars.as_ref()
     }
 
-    fn builtin_function_usage_inc(&self, scalar_func_sig_name: &str) {
+    fn builtin_function_usage_inc(&self, scalar_func_sig_name: &'static str) {
         if let Some(inc) = &self.handles.builtin_function_usage_inc {
             inc(scalar_func_sig_name);
         }

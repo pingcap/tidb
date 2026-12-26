@@ -59,13 +59,17 @@ pub type UsedList = smallvec::SmallVec<[bool; 32]>;
 /// every other column with an EQUAL virtual expression and an equal result
 /// type is used too, because they are the same generated value.
 #[must_use]
-pub fn get_used_list(used_cols: &[Column], schema: &Schema) -> UsedList {
+pub fn get_used_list<'a, I>(used_cols: I, schema: &Schema) -> UsedList
+where
+    I: IntoIterator<Item = &'a Column, IntoIter: ExactSizeIterator + Clone>,
+{
+    let used_cols = used_cols.into_iter();
     // Membership is decided by UniqueID only, so a set of UniqueIDs gives
     // the same answer as Schema.Contains, without scanning usedCols for every
     // schema column (93855ad9651). Below the threshold the linear scan avoids
     // building and probing a set.
     let used_ids: Option<hashbrown::HashSet<i64>> = (used_cols.len() >= USED_LIST_SET_THRESHOLD)
-        .then(|| used_cols.iter().map(|col| col.unique_id).collect());
+        .then(|| used_cols.clone().map(|col| col.unique_id).collect());
     let mut used: UsedList = smallvec::smallvec![false; schema.len()];
     for i in 0..schema.columns.len() {
         if used[i] {
@@ -74,7 +78,7 @@ pub fn get_used_list(used_cols: &[Column], schema: &Schema) -> UsedList {
         let column = &schema.columns[i];
         used[i] = match &used_ids {
             Some(ids) => ids.contains(&column.unique_id),
-            None => used_cols.iter().any(|candidate| candidate.unique_id == column.unique_id),
+            None => used_cols.clone().any(|candidate| candidate.unique_id == column.unique_id),
         };
         if !used[i] {
             continue;

@@ -56,10 +56,10 @@ fn plan_tree_renderer_leaf() {
     let mut build = ExplainOperator::new("IndexRangeScan", 2)
         .with_task(task.clone())
         .with_access_object(AccessObject::Scan(ScanAccessObject {
-            table: "t".to_owned(),
+            table: "t".into(),
             indexes: vec![IndexAccess {
-                name: "idx".to_owned(),
-                cols: vec!["a".to_owned()],
+                name: "idx".into(),
+                cols: vec!["a".into()],
                 is_clustered_index: false,
             }],
             ..ScanAccessObject::default()
@@ -70,7 +70,7 @@ fn plan_tree_renderer_leaf() {
     let mut probe = ExplainOperator::new("TableRowIDScan", 3)
         .with_task(task)
         .with_access_object(AccessObject::Scan(ScanAccessObject {
-            table: "t".to_owned(),
+            table: "t".into(),
             ..ScanAccessObject::default()
         }))
         .with_operator_info("keep order:false, stats:pseudo");

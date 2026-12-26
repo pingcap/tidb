@@ -16,7 +16,7 @@
 
 use tidb_expr::column::Column;
 use tidb_expr::expression::{Expression, SharedConditions};
-use tidb_planner_cardinality::derive_stats::StatsInfoScale;
+use tidb_planner_cardinality::derive_stats::{ScaleByExpectCnt, StatsInfoScale};
 use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::data_source::{index_covers_condition, TableScanPenaltyInput};
 use tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableScanKind;
@@ -249,7 +249,7 @@ fn index_join_probe_access_rows_floor(
     result: &IndexJoinPathResult<'_>,
     ctx: &DispatchContext<'_>,
 ) -> f64 {
-    let Some(table_stats) = ds.table_stats.as_ref() else {
+    let Some(table_stats) = ds.table_stats.as_deref() else {
         return 0.0;
     };
     if result.eq_used_cols_ndv <= 0.0 {
@@ -288,7 +288,7 @@ fn probe_selectivity(ds: &DataSource, ctx: &DispatchContext<'_>, filters: &[Expr
     }
     let record_used_item = |item_id, is_index| ds.record_used_item(ctx.used_stats_recorder, item_id, is_index);
     crate::stats::analyzed_filter_selectivity_in(
-        ds.table_stats.as_ref().and_then(|stats| stats.hist_coll()).map(std::convert::AsRef::as_ref),
+        ds.table_stats.as_deref().and_then(|stats| stats.hist_coll()).map(std::convert::AsRef::as_ref),
         filters,
         &ctx.access_path_derivation_context(),
         Some(&ds.possible_filled_paths()),
@@ -382,7 +382,7 @@ fn construct_ds_2_table_scan_task(
         root_task_conds,
         ..CopTask::default()
     };
-    add_pushed_down_selection_4_physical_table_scan(ts, &mut cop, ds, Some(selection_stats), ctx);
+    add_pushed_down_selection_4_physical_table_scan(ts, &mut cop, ds, Some(selection_stats.into()), ctx);
     cop.stats_context = ctx.task_stats_context(ds, &cop.root_task_conds);
     Some(cop)
 }
@@ -429,9 +429,9 @@ fn construct_ds_2_index_scan_task(
             cop.origin_schema = ds.base.base.schema().cloned();
         }
         cop.common_handle_cols = ds.common_handle_cols.clone();
-        cop.table_plan = Some(Box::new(tidb_planner_core_operator_physicalop::PhysicalPlan::TableScan(
+        cop.table_plan = Some(tidb_planner_core_operator_physicalop::PhysicalPlan::TableScan(
             tidb_planner_core_operator_physicalop::PlanBox::new(ts),
-        )));
+        ));
     }
     // Go `splitIndexFilterConditions`.
     let (index_conds, table_conds): (Vec<_>, Vec<_>) = result
@@ -448,7 +448,7 @@ fn construct_ds_2_index_scan_task(
     tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_44855, "OFF");
     let row_count_upper_bound = ds
         .table_stats
-        .as_ref()
+        .as_deref()
         .filter(|_| ctx.index_join_row_count_upper_bound)
         .and_then(|stats| {
             // Only columns that are used to probe as join key, and are not a
@@ -497,7 +497,7 @@ fn construct_ds_2_index_scan_task(
         count_after_index = access_rows_floor * scale;
     }
     let scaled = |count| ds.table_stats.as_ref().map(|stats| stats.scale_by_expect_cnt(count, ctx.skew_ratio));
-    is.base.base.set_stats(scaled(count_after_access));
+    is.base.base.set_stats_shared(scaled(count_after_access));
 
     // Only apply this gate to residual filters (not range builders) for
     // IndexJoin probe side.

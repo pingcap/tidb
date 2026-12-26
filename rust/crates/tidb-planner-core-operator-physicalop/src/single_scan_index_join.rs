@@ -19,7 +19,7 @@ pub fn has_single_scan_index_join(plan: &PhysicalPlan) -> bool {
             has_single_scan_index_join(&cte.seed_plan)
                 || cte
                     .recur_plan
-                    .as_deref()
+                    .as_ref()
                     .is_some_and(has_single_scan_index_join)
         }
         _ => false,
