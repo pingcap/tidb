@@ -31,6 +31,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -3627,6 +3628,22 @@ func TestConnAddMetrics(t *testing.T) {
 	checkQuery("execute missing_statement", "Error", "Other")
 	// The earlier execution inserted this key, so it still fails in the named group.
 	checkOutcome(execute, "StmtExecute", "Error", "Insert")
+
+	// Reusing metric labels must not keep the first query packet alive.
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(c *config.Config) { c.Status.RecordDBLabel = true })
+	const query = "select /*+ resource_group(query_total_test) */ id from test.query_total_test where id = 1"
+	data := []byte(query + " /*" + strings.Repeat("x", 64<<10) + "*/")
+	checkOutcome(packetio.Command{Type: mysql.ComQuery, Data: data}, "Query", "OK", "Select")
+	checkQuery(query, "OK", "Select")
+	t.Run("database label", func(t *testing.T) {
+		require.Equal(t, "test", cc.cmdMetrics.db)
+		require.NotSame(t, &data[strings.Index(query, "test.query_total_test")], unsafe.StringData(cc.cmdMetrics.db))
+	})
+	t.Run("resource group label", func(t *testing.T) {
+		require.Equal(t, metricGroup, cc.cmdMetrics.group)
+		require.NotSame(t, &data[strings.Index(query, metricGroup)], unsafe.StringData(cc.cmdMetrics.group))
+	})
 
 	count, err := promtestutils.GatherAndCount(prometheus.DefaultGatherer, "tidb_server_query_by_sql_type_total")
 	require.NoError(t, err)

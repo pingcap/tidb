@@ -1446,8 +1446,15 @@ type commandMetrics struct {
 }
 
 func (m *commandMetrics) bind(sqlType, commandType, db, group string) {
-	if m.sqlType == sqlType && m.commandType == commandType && m.db == db && m.group == group && m.duration != nil {
-		return
+	if m.db == db && m.group == group {
+		if m.sqlType == sqlType && m.commandType == commandType && m.duration != nil {
+			return
+		}
+		db, group = m.db, m.group
+	} else {
+		// Qualified database names and RESOURCE_GROUP hints can be slices
+		// of a much larger query packet. Keep only the labels.
+		db, group = strings.Clone(db), strings.Clone(group)
 	}
 	*m = commandMetrics{
 		sqlType: sqlType, commandType: commandType, db: db, group: group,
@@ -1534,7 +1541,7 @@ func (cc *clientConn) addQueryMetrics(cmd byte, startTime time.Time, err error) 
 			m.segments.Add(float64(iaStats.Count))
 			m.bytes.Add(float64(iaStats.Bytes))
 			if iaStats.WaitTime > 0 {
-				metrics.IARemoteReadSegmentWaitDuration.WithLabelValues(sqlType, dbName).Observe(iaStats.WaitTime.Seconds())
+				metrics.IARemoteReadSegmentWaitDuration.WithLabelValues(m.sqlType, m.db).Observe(iaStats.WaitTime.Seconds())
 			}
 		}
 	}

@@ -38,7 +38,7 @@ type BufferedReadConn struct {
 	done            chan struct{} // Closed under mu; also records that Close has begun.
 	terminalReadErr error         // Only the reader accesses this retained terminal error.
 	deadline        time.Time     // Requested read deadline, protected by mu.
-	armed           time.Time     // Transport deadline, protected by mu.
+	netDeadline     time.Time     // Read deadline set on the underlying net.Conn, protected by mu.
 	readLoopWG      tidbutil.WaitGroupWrapper
 	mu              sync.Mutex // Serializes Close, deadlines, and permanent interruption.
 	alive           atomic.Int32
@@ -69,7 +69,12 @@ func (conn *BufferedReadConn) Read(data []byte) (int, error) {
 		return 0, conn.terminalReadErr
 	}
 	n, err := conn.rb.Read(data)
-	if n == 0 && conn.shouldRetryReadTimeout(err) {
+	if err != nil && conn.shouldRetryReadTimeout(err) {
+		// Large reads can bypass bufio's buffer and return bytes together
+		// with an earlier packet's timeout. Let ReadFull keep those bytes.
+		if n > 0 {
+			return n, nil
+		}
 		n, err = conn.rb.Read(data)
 	}
 	conn.observeReadError(err)
@@ -205,7 +210,7 @@ func (conn *BufferedReadConn) SetPacketReadTimeout(timeout time.Duration) error 
 	}
 	now := time.Now()
 	deadline := now.Add(timeout)
-	if conn.armed.After(now) && !conn.armed.After(deadline) {
+	if conn.netDeadline.After(now) && !conn.netDeadline.After(deadline) {
 		conn.deadline = deadline
 		return nil
 	}
@@ -220,11 +225,15 @@ func (conn *BufferedReadConn) PrepareIdleRead() error {
 	if err := conn.readStopped(); err != nil {
 		return err
 	}
-	return conn.applyReadDeadlineLocked(conn.deadline)
+	// A peer may have closed during the idle delay. If clearing the timer
+	// fails, Peek won't run to record the transport error.
+	err := conn.applyReadDeadlineLocked(conn.deadline)
+	conn.observeReadError(err)
+	return err
 }
 
 func (conn *BufferedReadConn) applyReadDeadlineLocked(deadline time.Time) error {
-	if conn.armed == deadline {
+	if conn.netDeadline == deadline {
 		return nil
 	}
 	return conn.setReadDeadlineLocked(deadline)
@@ -234,7 +243,7 @@ func (conn *BufferedReadConn) setReadDeadlineLocked(deadline time.Time) error {
 	if err := conn.Conn.SetReadDeadline(deadline); err != nil {
 		return err
 	}
-	conn.armed = deadline
+	conn.netDeadline = deadline
 	conn.deadline = deadline
 	return nil
 }

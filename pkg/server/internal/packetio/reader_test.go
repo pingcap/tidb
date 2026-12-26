@@ -126,6 +126,17 @@ func (c *deadlineTrackingConn) deadlineUpdates() (int, time.Time) {
 	return len(c.deadlines), c.deadlines[len(c.deadlines)-1]
 }
 
+// A transport such as TLS can return bytes and a timeout together. Coalesce
+// direct reads so the pipe deadline can expire after a partial payload.
+type partialTimeoutConn struct{ net.Conn }
+
+func (c *partialTimeoutConn) Read(data []byte) (int, error) {
+	if len(data) > util.DefaultReaderSize {
+		return io.ReadFull(c.Conn, data)
+	}
+	return c.Conn.Read(data)
+}
+
 func TestPacketIOReadLoopDeadline(t *testing.T) {
 	pingPacket := func(p *PacketIO, compression int) []byte {
 		packet := []byte{1, 0, 0, 0, mysql.ComPing}
@@ -135,6 +146,65 @@ func TestPacketIOReadLoopDeadline(t *testing.T) {
 		p.SetCompressionAlgorithm(compression)
 		return append([]byte{5, 0, 0, 0, 0, 0, 0}, packet...)
 	}
+
+	t.Run("peer closes before idle prefetch", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			conn := util.NewBufferedReadConn(server)
+			defer conn.Close()
+			p := New(conn)
+			p.SetReadTimeout(time.Second)
+			p.StartReadLoop()
+			packet := pingPacket(p, mysql.CompressionNone)
+			go func() { _, _ = client.Write(packet) }()
+			_, err := p.ReadCommand()
+			require.NoError(t, err)
+			require.NoError(t, client.Close())
+			time.Sleep(idlePrefetchDelay)
+			synctest.Wait()
+			require.Equal(t, 0, conn.IsAlive())
+		})
+	})
+
+	t.Run("earlier timer with partial envelope data", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			conn := util.NewBufferedReadConn(&partialTimeoutConn{server})
+			defer conn.Close()
+			p := New(conn)
+			ping := pingPacket(p, mysql.CompressionZlib)
+			p.SetReadTimeout(10 * time.Millisecond)
+			p.StartReadLoop()
+			go func() { _, _ = client.Write(ping) }()
+			_, err := p.ReadCommand()
+			require.NoError(t, err)
+			time.Sleep(4 * time.Millisecond)
+
+			// Read the envelope header separately so bufio reads the payload
+			// directly. The old timer fires at 10ms, the new one at 14ms.
+			p.SetSequence(0)
+			p.SetCompressedSequence(0)
+			packet := append([]byte{0, 0, 0, 0, mysql.ComQuery}, bytes.Repeat([]byte{'x'}, conn.Size())...)
+			putUint24(packet, len(packet)-4)
+			var header [7]byte
+			putUint24(header[:], len(packet))
+			go func() {
+				_, _ = client.Write(header[:])
+				_, _ = client.Write(packet[:5])
+				select {
+				case <-time.After(7 * time.Millisecond):
+					_, _ = client.Write(packet[5:])
+				case <-conn.Done():
+				}
+			}()
+			command, err := p.ReadCommand()
+			require.NoError(t, err)
+			require.Equal(t, mysql.ComQuery, command.Type)
+			require.Equal(t, packet[5:], command.Data)
+		})
+	})
 
 	testIdleBetweenCommands := func(t *testing.T, compression int) {
 		synctest.Test(t, func(t *testing.T) {
@@ -232,7 +302,7 @@ func TestPacketIOReadLoopDeadline(t *testing.T) {
 				require.Equal(t, mysql.ComPing, cmd.Type)
 			}
 
-			// A smaller wait_timeout must shorten the armed deadline.
+			// A smaller wait_timeout must shorten the transport deadline.
 			p.SetReadTimeout(time.Millisecond)
 			start := time.Now()
 			_, err = p.ReadCommand()
